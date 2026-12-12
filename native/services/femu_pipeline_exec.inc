@@ -1,3 +1,4 @@
+#include "femu_pipeline_remove.h"
 #include "femu_pipeline_sort_name.h"
 
 /* Initial ExecutePipeline source: documents in the reference's CRC32 scan order. */
@@ -25,7 +26,7 @@ static int fs_pipeline_sort_cmp(const void *a, const void *b) {
 }
 
 static bool fs_pipeline_encode_doc(const femu_fs_doc_t *doc, bool selected, svc_buf_t *b) {
-  bool ok = selected || (sbuf_put_tag_len(b, 1U, doc->name.len) && sbuf_put(b, doc->name.ptr, doc->name.len));
+  bool ok = selected || doc->name.len == 0U || (sbuf_put_tag_len(b, 1U, doc->name.len) && sbuf_put(b, doc->name.ptr, doc->name.len));
   for (size_t i = 0U; i < doc->fields_map.u.map_val.count && ok; i++)
     ok = encode_pb_map_entry_mode(b, doc->fields_map.u.map_val.entries[i].key, doc->fields_map.u.map_val.entries[i].value, 2U, 0U, true);
   if (ok && !selected)
@@ -156,6 +157,37 @@ static void fs_pipeline_apply_window(fs_pipeline_window_t window, femu_fs_doc_t 
   *count -= (size_t)window.start;
 }
 
+/* Validate the entire stage even when an earlier window yields no documents. */
+static bool fs_pipeline_remove_valid(const femu_json_val_t *params) {
+  for (size_t i = 0U; i < params->u.array_val.count; i++) {
+    const femu_json_val_t *arg = &params->u.array_val.items[i];
+    const femu_json_val_t *field = femu_json_object_get(arg, femu_slice_from_cstr("fieldReferenceValue"));
+    if (arg->kind != FEMU_JSON_OBJECT || arg->u.object_val.count != 1U || !field ||
+        field->kind != FEMU_JSON_STRING || !fs_field_path_is_valid(field->u.str_val) ||
+        memchr(field->u.str_val.ptr, '\\', field->u.str_val.len)) return false;
+    femu_slice_t segments[32];
+    if (!femu_pipeline_remove_target(split_field_path(field->u.str_val, segments), false)) return false;
+  }
+  return params->u.array_val.count != 0U;
+}
+
+static bool fs_pipeline_remove_field(femu_fs_doc_t *doc, femu_slice_t path, femu_arena_t *arena) {
+  femu_slice_t segments[32];
+  size_t depth = split_field_path(path, segments);
+  bool name = depth && femu_slice_eq(segments[0], femu_slice_from_cstr("__name__"));
+  switch (femu_pipeline_remove_target(depth, name)) {
+    case 2U: doc->name = femu_slice_from_cstr(""); return true;
+    case 1U: return map_set_path(&doc->fields_map, segments, depth, NULL, arena);
+    default: return false;
+  }
+}
+
+static bool fs_pipeline_json_time(svc_buf_t *b, femu_timestamp_t ts) {
+  char text[FEMU_RFC3339_MAX_BYTES];
+  return femu_format_rfc3339(femu_i128_from_sec_nanos(ts.seconds, ts.nanos), true, text, NULL) == FEMU_CLOCK_OK &&
+         sbuf_put_json_str(b, femu_slice_from_cstr(text));
+}
+
 static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
     femu_slice_t body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
     uint16_t *status, const char **reason, const char **ct, femu_slice_t *out, femu_grpc_producer_t *producer) {
@@ -188,13 +220,21 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   fs_pipeline_window_t before = {0U, UINT64_MAX}, after = {0U, UINT64_MAX};
   bool has_sort = false, descending = false, sort_name = false, missing_name = false;
   femu_slice_t sort_field = femu_slice_from_cstr("");
-  const femu_json_val_t *selection = NULL;
+  const femu_json_val_t *selection = NULL, *removal = NULL;
   for (size_t i = 1U; i < stages->u.array_val.count; i++) {
     const femu_json_val_t *step = &stages->u.array_val.items[i];
     const femu_json_val_t *op = femu_json_object_get(step, femu_slice_from_cstr("name"));
     const femu_json_val_t *params = femu_json_object_get(step, femu_slice_from_cstr("args"));
     if (!fs_pipeline_empty_options(step, 2U) ||
-        !op || op->kind != FEMU_JSON_STRING || !params || params->kind != FEMU_JSON_ARRAY || params->u.array_val.count != 1U)
+        !op || op->kind != FEMU_JSON_STRING || !params || params->kind != FEMU_JSON_ARRAY)
+      return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+    if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("remove_fields"))) {
+      if (selection || removal || !fs_pipeline_remove_valid(params))
+        return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+      removal = params;
+      continue;
+    }
+    if (params->u.array_val.count != 1U)
       return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
     const femu_json_val_t *param = &params->u.array_val.items[0];
     bool offset = femu_slice_eq(op->u.str_val, femu_slice_from_cstr("offset"));
@@ -218,7 +258,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
       uint64_t boundary = femu_pipeline_boundary(window->start, window->end, (uint64_t)n);
       if (offset) window->start = boundary;
       else window->end = boundary;
-    } else if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("select")) && selection == NULL) {
+    } else if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("select")) && selection == NULL && !removal) {
       const femu_json_val_t *map = femu_json_object_get(param, femu_slice_from_cstr("mapValue"));
       const femu_json_val_t *fields = femu_json_object_get(map, femu_slice_from_cstr("fields"));
       if (param->kind != FEMU_JSON_OBJECT || param->u.object_val.count != 1U ||
@@ -271,7 +311,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
           return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
       }
       selection = fields;
-    } else if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("sort")) && !has_sort) {
+    } else if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("sort")) && !has_sort && !removal) {
       if (param->kind == FEMU_JSON_OBJECT && param->u.object_val.count == 1U &&
           femu_json_object_get(param, femu_slice_from_cstr("functionValue")) != NULL)
         return fs_pipeline_invalid(svc, arena, "Expected ordering[0] to be MAP_VALUE, but was FUNCTION_VALUE.", femu_slice_from_cstr(""), !fs_pipeline_sort_refusal_recorded(stages, param), status, reason, ct, out);
@@ -353,7 +393,17 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   for (size_t i = 0U; i < count; i++) {
     femu_fs_doc_t encoded_doc = docs[i];
     femu_value_t fields = {.kind = FEMU_VAL_MAP};
-    if (selection != NULL) {
+    if (removal) {
+      for (size_t j = 0U; j < removal->u.array_val.count; j++) {
+        const femu_json_val_t *arg = &removal->u.array_val.items[j];
+        const femu_json_val_t *field = femu_json_object_get(arg, femu_slice_from_cstr("fieldReferenceValue"));
+        if (!fs_pipeline_remove_field(&encoded_doc, field->u.str_val, arena)) {
+          sbuf_free(&b);
+          return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+        }
+      }
+      fields = encoded_doc.fields_map;
+    } else if (selection != NULL) {
       for (size_t j = 0U; j < selection->u.object_val.count; j++) {
         const femu_json_member_t *entry = &selection->u.object_val.members[j];
         const femu_json_val_t *source = femu_json_object_get(entry->value, femu_slice_from_cstr("fieldReferenceValue"));
@@ -392,9 +442,9 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     else (void)sbuf_put_byte(&b, ',');
     batch_bytes = femu_pipeline_sat_add(batch_bytes, weight);
     batch_count++;
-    if (selection == NULL) {
+    if (encoded_doc.name.len != 0U) {
       femu_slice_t doc;
-      if (!femu_fs_doc_to_json(&docs[i], NULL, arena, &doc)) { sbuf_free(&b); return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out); }
+      if (!femu_fs_doc_to_json(&encoded_doc, NULL, arena, &doc)) { sbuf_free(&b); return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out); }
       (void)sbuf_put(&b, doc.ptr, doc.len);
     } else {
       (void)sbuf_put_byte(&b, '{');
@@ -407,6 +457,11 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
           if (!write_value_json(&b, fields.u.map_val.entries[j].value)) b.oom = true;
         }
         (void)sbuf_put_byte(&b, '}');
+      }
+      if (!selection) {
+        if (fields.u.map_val.count > 0U) (void)sbuf_put_byte(&b, ',');
+        if (!sbuf_puts(&b, "\"createTime\":") || !fs_pipeline_json_time(&b, encoded_doc.create_time) ||
+            !sbuf_puts(&b, ",\"updateTime\":") || !fs_pipeline_json_time(&b, encoded_doc.update_time)) b.oom = true;
       }
       (void)sbuf_put_byte(&b, '}');
     }
