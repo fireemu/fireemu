@@ -129,6 +129,48 @@ def owner_trial(address, index, case):
     return history
 
 
+def email_trial(address, index, case):
+    prefix = f"mail-{index}-"
+    first, second = prefix + "z", prefix + "a"
+    suffix = "@example.test"
+    width = {"Basic": 32, "At320": 320, "At321": 321, "Long": 1024, "Utf8": 319}[case["Address"]]
+    email = prefix.ljust(width - (0 if case["Address"] == "Utf8" else len(suffix)), "x")
+    email += ("é" if case["Address"] == "Utf8" else "") + suffix
+    alternate = "M" + email[1:]
+    history = []
+
+    def add(uid, spelling):
+        response = request(address, ":batchCreate", {"allowOverwrite": True, "users": [{"localId": uid, "email": spelling}]})
+        assert response[0] == 200, response
+        history.append(response)
+
+    def inspect():
+        for query in ({"email": [email]}, {"localId": [second], "email": [alternate, email]}):
+            status, result = request(address, ":lookup", query)
+            assert status == 200, result
+            history.append([(user["localId"], user.get("email")) for user in result.get("users", [])])
+
+    add(first, email)
+    add(second, alternate)
+    inspect()
+    if case["Profile"] == "Emulator":
+        add(prefix + "duplicate", email)
+    action = case["Action"]
+    if action.startswith("Delete"):
+        targets = [first, second] if action == "DeleteBoth" else [second if action == "DeleteLast" else first]
+        for uid in targets:
+            response = request(address, ":batchDelete", {"localIds": [uid], "force": True})
+            assert response[0] == 200, response
+            history.append(response)
+            inspect()
+    else:
+        add(first, alternate if action == "Refresh" else prefix + "moved" + suffix)
+        inspect()
+    add(prefix + "last", email)
+    inspect()
+    return history
+
+
 def bulk(address, size):
     ids = [f"bulk-{size}-{i}" for i in range(size)]
     status, body = request(address, ":batchCreate", {"users": [{"localId": uid} for uid in ids]})
@@ -141,7 +183,14 @@ def check(engine, reference, config, cases, portctl, boundaries):
     with running(engine, reference, config, ["--storage-port", "0"], portctl) as address:
         result = []
         for index, case in enumerate(cases):
-            run = field_trial if "Field" in case else owner_trial if "Action" in case else trial
+            if "Address" in case:
+                run = email_trial
+            elif "Field" in case:
+                run = field_trial
+            elif "Action" in case:
+                run = owner_trial
+            else:
+                run = trial
             result.append(run(address, index, case))
         result.extend(bulk(address, size) for size in boundaries)
         return result
@@ -157,10 +206,10 @@ def main():
     with (ROOT / "verification/pict/auth-batch-sanity.tsv").open() as table:
         for row in csv.DictReader(table, delimiter="\t"):
             groups[row["Profile"], row["DuplicateEmails"]].append(row)
-    for suffix in ("owners", "fields"):
+    for suffix in ("owners", "fields", "emails"):
         with (ROOT / f"verification/pict/auth-batch-sanity-{suffix}.tsv").open() as table:
             for row in csv.DictReader(table, delimiter="\t"):
-                groups[row["Profile"], "No"].append(row)
+                groups[row["Profile"], row.get("DuplicateEmails", "No")].append(row)
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "config.json"
