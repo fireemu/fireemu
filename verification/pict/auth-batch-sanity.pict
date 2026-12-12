@@ -1,0 +1,6 @@
+Profile: Emulator, Strict, Exact
+DuplicateEmails: No, Yes
+Sanity: Enabled, Disabled, Absent, Text
+Overwrite: Absent, Allowed, Denied, Invalid
+Keys: Unique, Email, Fold, EmailOrder, EmptyEmail, Provider, Nested, Delimiter, ProviderOrder, Id, LongId, EmptyId, NonString, Combined, Existing
+Decode: Ok, BadTime

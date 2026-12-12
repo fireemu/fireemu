@@ -1,0 +1,57 @@
+#define FEMU_SCALAR_SCANS 1
+#include <assert.h>
+#include "../../native/services/femu_auth.c"
+
+_Bool nondet_bool(void);
+size_t nondet_size(void);
+uint8_t nondet_byte(void);
+int32_t nondet_order(void);
+
+void proof_auth_batch_sanity(void) {
+  bool strict = nondet_bool(), sanity = nondet_bool(), duplicates = nondet_bool(), overwrite = nondet_bool();
+  assert(femu_auth_batch_check_key(0U, strict, sanity, duplicates, overwrite) ==
+         (strict ? sanity : (sanity && !duplicates)));
+  assert(femu_auth_batch_check_key(1U, strict, sanity, duplicates, overwrite) == (!strict && sanity));
+  assert(femu_auth_batch_check_key(2U, strict, sanity, duplicates, overwrite) == (!strict && !overwrite));
+
+  bool canonical = nondet_bool();
+  uint32_t mode = femu_auth_batch_email_mode(strict, canonical, sanity, duplicates);
+  assert(mode == (strict || !canonical ? 1U : (sanity && !duplicates ? 2U : 0U)));
+
+  int32_t order = nondet_order();
+  assert(femu_auth_owner_change(order) == (order > 0 ? 2U : (order < 0 ? 1U : 0U)));
+
+  size_t provider = nondet_size(), raw = nondet_size(), limit = nondet_size();
+  assert(femu_auth_batch_provider_fits(provider, raw, limit) == (raw < limit && provider < limit - raw));
+  size_t index = nondet_size(), earliest = nondet_size();
+  bool same = nondet_bool();
+  assert(femu_auth_batch_earlier_repeat(same, index, earliest) == (same && index < earliest));
+
+  /* The C library sort is trusted. Check its comparator and the selection scan against all earlier entries. */
+  uint8_t bytes[4];
+  auth_batch_key_t entries[4];
+  size_t count = nondet_size();
+  __CPROVER_assume(count <= 4U);
+  for (size_t i = 0U; i < count; i++) {
+    bytes[i] = nondet_byte();
+    entries[i].key = femu_slice_from_bytes(&bytes[i], 1U);
+    entries[i].index = nondet_byte();
+    entries[i].split = 0U;
+    if (i != 0U) {
+      __CPROVER_assume(bytes[i - 1U] < bytes[i] ||
+                       (bytes[i - 1U] == bytes[i] && entries[i - 1U].index < entries[i].index));
+      assert(auth_batch_key_cmp(&entries[i - 1U], &entries[i]) < 0);
+      assert(auth_batch_key_cmp(&entries[i], &entries[i - 1U]) > 0);
+    }
+    assert(auth_batch_key_cmp(&entries[i], &entries[i]) == 0);
+  }
+  size_t expected = SIZE_MAX;
+  for (size_t i = 0U; i < count; i++) {
+    for (size_t j = 0U; j < i; j++) {
+      if (bytes[i] == bytes[j] && entries[i].index < expected) expected = entries[i].index;
+    }
+  }
+  const auth_batch_key_t *found = auth_batch_first_repeat(entries, count);
+  assert((found == NULL) == (expected == SIZE_MAX));
+  if (found != NULL) assert(found->index == expected);
+}
