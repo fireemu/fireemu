@@ -26,19 +26,37 @@ ACCOUNT = {
 HEADERS = {"Content-Type": "application/json", "Authorization": "Bearer owner"}
 
 
+class AuthClient:
+    """Send sequential account requests within one emulator process."""
+
+    def __init__(self, address):
+        assert address.startswith("127.0.0.1:"), "expected the loopback Auth endpoint"
+        self.connection = http.client.HTTPConnection(address, timeout=5)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.connection.close()
+
+    def request(self, operation, body):
+        return self.request_json_text(operation, json.dumps(body))
+
+    def request_json_text(self, operation, text):
+        self.connection.request("POST", ROUTE + operation, text, HEADERS)
+        response = self.connection.getresponse()
+        # Reading the full response lets http.client reuse the socket if the peer permits it.
+        return response.status, json.loads(response.read())
+
+
 def request(address, operation, body):
-    return request_json_text(address, operation, json.dumps(body))
+    with AuthClient(address) as client:
+        return client.request(operation, body)
 
 
 def request_json_text(address, operation, text):
-    assert address.startswith("127.0.0.1:"), "expected the loopback Auth endpoint"
-    connection = http.client.HTTPConnection(address, timeout=5)
-    try:
-        connection.request("POST", ROUTE + operation, text, HEADERS)
-        response = connection.getresponse()
-        return response.status, json.loads(response.read())
-    finally:
-        connection.close()
+    with AuthClient(address) as client:
+        return client.request_json_text(operation, text)
 
 
 def launch(binary, reference, config, ready, flags, portctl):

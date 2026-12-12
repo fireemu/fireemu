@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 
 from cli_auth_exact_sidecar import profile
-from cli_auth_file_roundtrip import ROOT, request, request_json_text, running
+from cli_auth_file_roundtrip import AuthClient, ROOT, running
 
 # These are JSON tokens. Serializing them as Python numbers would lose the original kind.
 RAW = {"NegativeZero": "-0", "Exponent": "0e0", "Nested": "[-0,18446744073709551615]"}
@@ -28,23 +28,23 @@ ENVELOPES = (
 )
 
 
-def envelopes(address):
+def envelopes(client):
     old = "old@example.test"
     seed = {"users": [{"localId": "anchor", "email": old}]}
-    assert request(address, ":batchCreate", seed)[0] == 200
+    assert client.request(":batchCreate", seed)[0] == 200
     results = []
     for raw in ENVELOPES:
-        status, body = request_json_text(address, ":batchCreate", raw)
-        lookup, result = request(address, ":lookup", {"localId": ["anchor"]})
+        status, body = client.request_json_text(":batchCreate", raw)
+        lookup, result = client.request(":lookup", {"localId": ["anchor"]})
         assert status == 400 and lookup == 200 and result["users"][0]["email"] == old, raw
         results.append((status, body))
     return results
 
 
-def trial(address, index, case):
+def trial(client, index, case):
     uid = f"row-{index}"
     previous = f"old-{uid}@example.test"
-    status, result = request(address, ":batchCreate", {"users": [{"localId": uid, "email": previous}]})
+    status, result = client.request(":batchCreate", {"users": [{"localId": uid, "email": previous}]})
     assert status == 200 and not result.get("error"), result
     field = case["Time"]
     target = {"localId": uid, "email": f"new-{uid}@example.test"}
@@ -65,8 +65,8 @@ def trial(address, index, case):
     if case["Value"] in RAW:
         assert text.count('"__raw_number__"') == 1
         text = text.replace('"__raw_number__"', RAW[case["Value"]])
-    status, response = request_json_text(address, ":batchCreate", text)
-    lookup, result = request(address, ":lookup", {"localId": [u["localId"] for u in users]})
+    status, response = client.request_json_text(":batchCreate", text)
+    lookup, result = client.request(":lookup", {"localId": [u["localId"] for u in users]})
     assert lookup == 200 and status in (200, 400), (case, status, lookup)
     found = {item["localId"]: item.get("email") for item in result["users"]}
     if status == 400:
@@ -77,8 +77,8 @@ def trial(address, index, case):
 
 
 def run(engine, reference, config, cases, portctl):
-    with running(engine, reference, config, ["--storage-port", "0"], portctl) as address:
-        return envelopes(address) + [trial(address, i, case) for i, case in enumerate(cases)]
+    with running(engine, reference, config, ["--storage-port", "0"], portctl) as address, AuthClient(address) as client:
+        return envelopes(client) + [trial(client, i, case) for i, case in enumerate(cases)]
 
 
 def main():

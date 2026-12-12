@@ -8,15 +8,15 @@ from pathlib import Path
 import tempfile
 
 from cli_auth_exact_sidecar import profile
-from cli_auth_file_roundtrip import ROOT, request, running
+from cli_auth_file_roundtrip import AuthClient, ROOT, running
 
 
-def trial(address, index, case):
+def trial(client, index, case):
     prefix = f"case{index}"
     first, second = {"localId": prefix + "-one"}, {"localId": prefix + "-two"}
     email = f"{prefix}@example.test"
     previous = {"localId": prefix + "-old", "email": f"old-{email}"}
-    status, body = request(address, ":batchCreate", {"users": [previous]})
+    status, body = client.request(":batchCreate", {"users": [previous]})
     assert status == 200 and not body.get("error"), body
     rows = [first, second]
     key = case["Keys"]
@@ -60,10 +60,10 @@ def trial(address, index, case):
         payload["allowOverwrite"] = {"Allowed": True, "Denied": False, "Invalid": 1}[case["Overwrite"]]
     if case["Overwrite"] == "Allowed" and key != "Existing":
         users.insert(0, {"localId": previous["localId"], "email": "replaced-" + email})
-    status, body = request(address, ":batchCreate", payload)
+    status, body = client.request(":batchCreate", payload)
     assert status in (200, 400), (case, status, body)
     ids = {previous["localId"]} | {row["localId"] for row in users if isinstance(row.get("localId"), str)}
-    lookup, result = request(address, ":lookup", {"localId": sorted(ids)})
+    lookup, result = client.request(":lookup", {"localId": sorted(ids)})
     assert lookup == 200, result
     found = {item["localId"]: item.get("email") for item in result["users"]}
     if status == 400:
@@ -73,7 +73,7 @@ def trial(address, index, case):
     return status, body, found
 
 
-def field_trial(address, index, case):
+def field_trial(client, index, case):
     uid = f"field-{index}"
     provider = {"providerId": "google.com", "rawId": uid}
     values = {"Null": None, "Bool": False, "Number": 4, "Nul": "a\0b", "Del": "a\x7fb", "C1": "a\x9fb", "Text": "value"}
@@ -85,23 +85,23 @@ def field_trial(address, index, case):
     if case["Context"] == "WrongTime":
         row["lastLoginAt"] = "invalid"
     marker = uid + "-marker"
-    status, body = request(address, ":batchCreate", {"sanityCheck": True, "users": [{"localId": marker}, row]})
+    status, body = client.request(":batchCreate", {"sanityCheck": True, "users": [{"localId": marker}, row]})
     assert status in (200, 400), (case, status, body)
-    lookup, result = request(address, ":lookup", {"localId": [marker, uid]})
+    lookup, result = client.request(":lookup", {"localId": [marker, uid]})
     assert lookup == 200, result
     found = sorted(user["localId"] for user in result.get("users", []))
     assert (marker in found) == (status == 200), (case, found)
     return status, body, found
 
 
-def owner_trial(address, index, case):
+def owner_trial(client, index, case):
     prefix = f"owner-{index}-"
     ids = [prefix + suffix for suffix in "abc"]
     order = {"Ascending": ids, "Descending": ids[::-1], "Middle": [ids[1], ids[0], ids[2]]}[case["Order"]]
     raw = {"Simple": "x", "Path": "x/y%2F", "Colon": "a:b"}[case["Value"]]
     identity = {"providerId": "google.com", "rawId": prefix + raw}
     users = [{"localId": uid, "providerUserInfo": [identity]} for uid in order]
-    status, body = request(address, ":batchCreate", {"sanityCheck": case["Check"] == "Enabled", "users": users})
+    status, body = client.request(":batchCreate", {"sanityCheck": case["Check"] == "Enabled", "users": users})
     history = [(status, body)]
     assert status in (200, 400), history
     action = case["Action"]
@@ -109,7 +109,7 @@ def owner_trial(address, index, case):
 
     def inspect():
         for selector in ({"federatedUserId": [identity]}, {"localId": ids}):
-            code, result = request(address, ":lookup", selector)
+            code, result = client.request(":lookup", selector)
             assert code == 200, (case, selector, result)
             history.append(sorted(user["localId"] for user in result.get("users", [])))
 
@@ -117,19 +117,19 @@ def owner_trial(address, index, case):
     if status == 200:
         for uid in targets:
             if action.startswith("Delete"):
-                response = request(address, ":batchDelete", {"localIds": [uid], "force": True})
+                response = client.request(":batchDelete", {"localIds": [uid], "force": True})
             else:
                 user = {"localId": uid}
                 if action == "Refresh":
                     user["providerUserInfo"] = [identity]
-                response = request(address, ":batchCreate", {"allowOverwrite": True, "users": [user]})
+                response = client.request(":batchCreate", {"allowOverwrite": True, "users": [user]})
             assert response[0] == 200, (case, response)
             history.append(response)
             inspect()
     return history
 
 
-def email_trial(address, index, case):
+def email_trial(client, index, case):
     prefix = f"mail-{index}-"
     first, second = prefix + "z", prefix + "a"
     suffix = "@example.test"
@@ -140,13 +140,13 @@ def email_trial(address, index, case):
     history = []
 
     def add(uid, spelling):
-        response = request(address, ":batchCreate", {"allowOverwrite": True, "users": [{"localId": uid, "email": spelling}]})
+        response = client.request(":batchCreate", {"allowOverwrite": True, "users": [{"localId": uid, "email": spelling}]})
         assert response[0] == 200, response
         history.append(response)
 
     def inspect():
         for query in ({"email": [email]}, {"localId": [second], "email": [alternate, email]}):
-            status, result = request(address, ":lookup", query)
+            status, result = client.request(":lookup", query)
             assert status == 200, result
             history.append([(user["localId"], user.get("email")) for user in result.get("users", [])])
 
@@ -159,7 +159,7 @@ def email_trial(address, index, case):
     if action.startswith("Delete"):
         targets = [first, second] if action == "DeleteBoth" else [second if action == "DeleteLast" else first]
         for uid in targets:
-            response = request(address, ":batchDelete", {"localIds": [uid], "force": True})
+            response = client.request(":batchDelete", {"localIds": [uid], "force": True})
             assert response[0] == 200, response
             history.append(response)
             inspect()
@@ -171,14 +171,14 @@ def email_trial(address, index, case):
     return history
 
 
-def profile_trial(address, index, case):
+def profile_trial(client, index, case):
     prefix = f"profile-{index}"
     prior = case["Prior"]
     uid = prefix + "-target"
     email = prefix + "@example.test"
     previous = {"localId": uid if prior == "UidTaken" else prefix + "-old", "displayName": "Old",
                 "email": email if prior == "EmailTaken" else "old-" + email}
-    status, body = request(address, ":batchCreate", {"users": [previous]})
+    status, body = client.request(":batchCreate", {"users": [previous]})
     assert status == 200 and not body.get("error"), body
     row = {"localId": uid, "email": email}
     member, value = case["Member"], case["Value"]
@@ -204,10 +204,10 @@ def profile_trial(address, index, case):
     if prior == "Preflight":
         marker["email"] = "same-" + email
         rows.append({"localId": prefix + "-second", "email": marker["email"]})
-    status, body = request(address, ":batchCreate", {"users": rows, "sanityCheck": True})
+    status, body = client.request(":batchCreate", {"users": rows, "sanityCheck": True})
     assert status in (200, 400), (case, status, body)
     ids = {item["localId"] for item in [previous] + rows if isinstance(item.get("localId"), str)}
-    lookup, result = request(address, ":lookup", {"localId": sorted(ids)})
+    lookup, result = client.request(":lookup", {"localId": sorted(ids)})
     assert lookup == 200, result
     found = {user["localId"]: {key: user[key] for key in ("email", "displayName", "photoUrl") if key in user}
              for user in result.get("users", [])}
@@ -215,16 +215,16 @@ def profile_trial(address, index, case):
     return status, body, found
 
 
-def bulk(address, size):
+def bulk(client, size):
     ids = [f"bulk-{size}-{i}" for i in range(size)]
-    status, body = request(address, ":batchCreate", {"users": [{"localId": uid} for uid in ids]})
-    lookup, result = request(address, ":lookup", {"localId": [ids[0], ids[-1]]})
+    status, body = client.request(":batchCreate", {"users": [{"localId": uid} for uid in ids]})
+    lookup, result = client.request(":lookup", {"localId": [ids[0], ids[-1]]})
     assert lookup == 200
     return status, body, sorted(row["localId"] for row in result.get("users", []))
 
 
 def check(engine, reference, config, cases, portctl, boundaries):
-    with running(engine, reference, config, ["--storage-port", "0"], portctl) as address:
+    with running(engine, reference, config, ["--storage-port", "0"], portctl) as address, AuthClient(address) as client:
         result = []
         for index, case in enumerate(cases):
             if "Member" in case:
@@ -237,8 +237,8 @@ def check(engine, reference, config, cases, portctl, boundaries):
                 run = owner_trial
             else:
                 run = trial
-            result.append(run(address, index, case))
-        result.extend(bulk(address, size) for size in boundaries)
+            result.append(run(client, index, case))
+        result.extend(bulk(client, size) for size in boundaries)
         return result
 
 

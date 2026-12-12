@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 
 from cli_auth_exact_sidecar import profile
-from cli_auth_file_roundtrip import ROOT, request, running
+from cli_auth_file_roundtrip import AuthClient, ROOT, running
 
 
 def field(key, shape, valid):
@@ -33,12 +33,12 @@ def trial(engine, reference, config, rows, portctl):
         user.update(field("providerUserInfo", case["Provider"], {"providerId": "phone"}))
         users.append(user)
     users.append({"localId": "last"})
-    with running(engine, reference, config, ["--storage-port", "0"], portctl) as address:
-        status, body = request(address, ":batchCreate", {"users": existing})
+    with running(engine, reference, config, ["--storage-port", "0"], portctl) as address, AuthClient(address) as client:
+        status, body = client.request(":batchCreate", {"users": existing})
         assert status == 200 and not body.get("error"), body
-        status, response = request(address, ":batchCreate", {"users": users, "allowOverwrite": True})
+        status, response = client.request(":batchCreate", {"users": users, "allowOverwrite": True})
         assert status == 200, response
-        status, result = request(address, ":lookup", {"localId": ids})
+        status, result = client.request(":lookup", {"localId": ids})
         assert status == 200, result
         found = {item["localId"]: item.get("email") for item in result["users"]}
         assert {"first", "last"} <= found.keys()
