@@ -16,6 +16,7 @@
 #include "femu_storage_upload_type.h"
 #include "femu_storage_event.h"
 #include "femu_storage_version_target.h"
+#include "femu_storage_entry.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -5665,7 +5666,7 @@ static bool se_collect_listing(se_ctx_t *c,
   scan.arena = c->arena;
   scan.key_prefix = lo;
   scan.prefix = prefix;
-  scan.hide_empty_segs = hide_empty_segments;
+  /* Firebase checks the folded entry. A hidden item can still contribute a visible prefix. */
   (void)femu_btree_range_scan(&c->svc->storage_store, (femu_range_bound_t){FEMU_BOUND_INCLUDED, lo},
                               (femu_range_bound_t){FEMU_BOUND_EXCLUDED, hi}, false, 0U, 0U, st_list_scan_cb, &scan);
   if (scan.oom) return false;
@@ -5685,6 +5686,11 @@ static bool se_collect_listing(se_ctx_t *c,
           break;
         }
       }
+    }
+    if (hide_empty_segments) {
+      bool slash = entry.len > 0U && entry.ptr[entry.len - 1U] == '/';
+      size_t length = femu_storage_entry_length(entry.len, folded, slash);
+      if (length == 0U || se_has_empty_path_segment(femu_slice_from_bytes(entry.ptr, length))) continue;
     }
     if (out->count > 0U && femu_slice_eq(out->entries[out->count - 1U], entry)) continue;
     out->entries[out->count] = entry;
