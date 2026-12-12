@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Transport: rest, grpc
+Source: empty, collection, omitted
+{Profile, Transport}@2

@@ -942,3 +942,5 @@ Storage comparisons cover explicit empty metadata on multipart uploads and subse
 ### Default snapshot restore replies
 
 The server retains the validated checkpoint name in its dispatch frame before flushing outstanding streams. The PAL snapshot validator bounds names at 64 bytes. A successful slot lookup additionally establishes that the name fits the configured checkpoint slot. CBMC checks length and arbitrary byte preservation for the production copy with lengths from 1 through 64. RestoreReply checks the ordering of the copy, scratch reuse, worker restart and response. Its borrowed-name variant fails CorrectName. The model abstracts transport and worker behavior. The live Listen test covers the HTTP response name and gRPC stream termination under ASan.
+
+The Enterprise pipeline source check treats an absent repeated stages field like an empty array. PAL and CBMC verify the status for every stage count in both profiles. REST and gRPC comparisons cover the wire diagnostics and the collection-only success case. In protobuf an omitted and an empty repeated field share the same encoding.

@@ -1,0 +1,13 @@
+Profile	Transport	Source
+emulator	grpc	collection
+strict	grpc	empty
+strict	grpc	collection
+emulator	grpc	omitted
+strict	rest	empty
+strict	rest	collection
+strict	rest	omitted
+emulator	rest	collection
+emulator	rest	omitted
+emulator	grpc	empty
+emulator	rest	empty
+strict	grpc	omitted

@@ -109,9 +109,8 @@ static bool fs_pipeline_sort_refusal_recorded(const femu_json_val_t *stages, con
   return arg->kind == FEMU_JSON_OBJECT && arg->u.object_val.count == 1U && str && str->kind == FEMU_JSON_STRING;
 }
 
-static bool fs_pipeline_invalid(femu_services_t *svc, femu_arena_t *arena, const char *message,
-    femu_slice_t overlap, bool unobserved, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
-  bool strict_refusal = unobserved && svc->profile.kind == FEMU_PROFILE_STRICT;
+static bool fs_pipeline_error(femu_services_t *svc, femu_arena_t *arena, const char *message,
+    femu_slice_t overlap, bool strict_refusal, const char *suffix, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
   svc_buf_t text, b;
   sbuf_init(&text, arena, 256U);
   if (overlap.len == 0U) (void)sbuf_puts(&text, message);
@@ -120,8 +119,7 @@ static bool fs_pipeline_invalid(femu_services_t *svc, femu_arena_t *arena, const
     (void)sbuf_put(&text, overlap.ptr, overlap.len);
     (void)sbuf_puts(&text, "' overlaps with a child field already being configured in this stage.\n\nTo fix this issue, either set only the parent document reference, or explicitly set all the child fields individually.");
   }
-  if (strict_refusal)
-    (void)sbuf_puts(&text, "; production has not refused a request of this shape with this text, so this refusal is not observed locally");
+  if (suffix) (void)sbuf_puts(&text, suffix);
   femu_slice_t msg;
   if (!sbuf_finish_arena(&text, &msg))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
@@ -140,6 +138,13 @@ static bool fs_pipeline_invalid(femu_services_t *svc, femu_arena_t *arena, const
   *status = strict_refusal ? 501U : 400U;
   *reason = strict_refusal ? "Not Implemented" : "Bad Request"; *ct = "application/json";
   return true;
+}
+
+static bool fs_pipeline_invalid(femu_services_t *svc, femu_arena_t *arena, const char *message,
+    femu_slice_t overlap, bool unobserved, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
+  bool strict = unobserved && svc->profile.kind == FEMU_PROFILE_STRICT;
+  const char *suffix = strict ? "; production has not refused a request of this shape with this text, so this refusal is not observed locally" : NULL;
+  return fs_pipeline_error(svc, arena, message, overlap, strict, suffix, status, reason, ct, out);
 }
 
 typedef struct {
@@ -228,9 +233,18 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   const femu_json_val_t *pipeline = femu_json_object_get(structured, femu_slice_from_cstr("pipeline"));
   const femu_json_val_t *stages = femu_json_object_get(pipeline, femu_slice_from_cstr("stages"));
   if (root.u.object_val.count != 1U || !fs_pipeline_empty_options(structured, 1U) ||
-      !pipeline || pipeline->kind != FEMU_JSON_OBJECT || pipeline->u.object_val.count != 1U ||
-      !stages || stages->kind != FEMU_JSON_ARRAY || stages->u.array_val.count < 1U)
+      !pipeline || pipeline->kind != FEMU_JSON_OBJECT || pipeline->u.object_val.count != (stages ? 1U : 0U) ||
+      (stages && stages->kind != FEMU_JSON_ARRAY))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+  uint32_t source_status = femu_pipeline_source_status(stages ? stages->u.array_val.count : 0U,
+                                                     svc->profile.kind == FEMU_PROFILE_STRICT);
+  if (source_status != 0U) {
+    const char *message = source_status == 501U ?
+        "a pipeline needs at least an input stage; this text is not observed locally" :
+        "a pipeline needs at least an input stage";
+    return fs_pipeline_error(svc, arena, message, femu_slice_from_cstr(""), source_status == 501U, NULL,
+                             status, reason, ct, out);
+  }
   const femu_json_val_t *stage = &stages->u.array_val.items[0];
   const femu_json_val_t *name = femu_json_object_get(stage, femu_slice_from_cstr("name"));
   const femu_json_val_t *args = femu_json_object_get(stage, femu_slice_from_cstr("args"));
