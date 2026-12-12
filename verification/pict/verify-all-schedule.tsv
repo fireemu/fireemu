@@ -1,21 +1,35 @@
-Mode	Cli	Fail	Diff
-default	current	none	pass
-overlap	current	none	pass
-overlap	current	none	fail
-overlap	current	test	pass
-overlap	current	test-asan	fail
-overlap	current	test-leaks	pass
-overlap	current	fuzz-replay	pass
-overlap	stale	none	pass
-overlap	unknown	none	pass
-default	unknown	test	fail
-default	stale	fuzz-replay	fail
-overlap	stale	proof	pass
-default	stale	test-asan	pass
-default	unknown	test-leaks	fail
-default	current	proof	fail
-default	unknown	test-asan	fail
-default	stale	test-leaks	fail
-overlap	unknown	fuzz-replay	pass
-default	unknown	proof	pass
-default	stale	test	fail
+Mode	Cli	Fail	Diff	Golden
+default	current	none	pass	none
+overlap	current	none	pass	none
+overlap	current	none	fail	none
+overlap	current	test	pass	none
+overlap	current	test-asan	fail	none
+overlap	current	test-leaks	pass	none
+overlap	current	fuzz-replay	pass	none
+overlap	stale	none	pass	none
+overlap	unknown	none	pass	none
+overlap	current	none	pass	tree
+overlap	current	none	pass	query
+overlap	current	none	pass	json
+overlap	current	none	pass	regex
+default	stale	proof	fail	none
+default	unknown	test	fail	regex
+overlap	unknown	proof	fail	tree
+default	stale	proof	fail	json
+default	unknown	fuzz-replay	fail	json
+overlap	current	proof	pass	regex
+default	unknown	test-leaks	fail	query
+default	stale	fuzz-replay	fail	regex
+overlap	stale	test-leaks	fail	json
+overlap	stale	proof	fail	query
+default	unknown	test-asan	pass	query
+default	stale	test	fail	tree
+default	stale	test	fail	query
+default	stale	test-asan	fail	json
+default	current	test	fail	json
+overlap	current	test-leaks	fail	tree
+default	stale	test-asan	pass	tree
+default	current	test-leaks	pass	regex
+default	current	fuzz-replay	pass	tree
+overlap	stale	fuzz-replay	fail	query
+default	stale	test-asan	fail	regex

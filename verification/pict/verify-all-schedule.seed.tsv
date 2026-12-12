@@ -1,10 +1,14 @@
-Mode	Cli	Fail	Diff
-default	current	none	pass
-overlap	current	none	pass
-overlap	current	none	fail
-overlap	current	test	pass
-overlap	current	test-asan	fail
-overlap	current	test-leaks	pass
-overlap	current	fuzz-replay	pass
-overlap	stale	none	pass
-overlap	unknown	none	pass
+Mode	Cli	Fail	Diff	Golden
+default	current	none	pass	none
+overlap	current	none	pass	none
+overlap	current	none	fail	none
+overlap	current	test	pass	none
+overlap	current	test-asan	fail	none
+overlap	current	test-leaks	pass	none
+overlap	current	fuzz-replay	pass	none
+overlap	stale	none	pass	none
+overlap	unknown	none	pass	none
+overlap	current	none	pass	tree
+overlap	current	none	pass	query
+overlap	current	none	pass	json
+overlap	current	none	pass	regex

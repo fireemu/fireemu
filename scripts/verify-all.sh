@@ -55,14 +55,21 @@ run_layer() {
   fi
 }
 
+can_overlap_diff() {
+  [ "${FEMU_VERIFY_OVERLAP_DIFF:-0}" = 1 ] || return 1
+  # Golden regeneration writes fixtures that are read by the suite processes.
+  [ -z "${FEMU_RTDB_GOLDEN_OUT+x}${FEMU_RTDB_QUERY_GOLDEN_OUT+x}${FEMU_RTDB_JSON_GOLDEN_OUT+x}${FEMU_RTDB_REGEX_GOLDEN_OUT+x}" ] || return 1
+  # The remaining builds use separate object trees. Share the release CLI
+  # for reading only when make confirms it has nothing to rebuild.
+  make -q build/femu_cli
+}
+
 run_make_chain() {
   run_layer test make test
   grep -q '^ok ' "$logs/test.status" || return 0
 
-  # The remaining builds use separate object trees. Only share the release CLI
-  # for reading when make confirms it has nothing to rebuild (including -B).
   diff_pid=""
-  if [ "${FEMU_VERIFY_OVERLAP_DIFF:-0}" = 1 ] && make -q build/femu_cli; then
+  if can_overlap_diff; then
     run_layer diff-test make diff-test &
     diff_pid=$!
   fi

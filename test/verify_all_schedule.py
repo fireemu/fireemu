@@ -8,6 +8,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CHAIN = ["test", "test-asan", "test-leaks", "fuzz-replay"]
+OUTPUTS = {"tree": "FEMU_RTDB_GOLDEN_OUT", "query": "FEMU_RTDB_QUERY_GOLDEN_OUT",
+           "json": "FEMU_RTDB_JSON_GOLDEN_OUT", "regex": "FEMU_RTDB_REGEX_GOLDEN_OUT"}
 MAKE = """#!/bin/sh
 set -eu
 if [ "$1" = -q ]; then
@@ -32,7 +34,15 @@ if [ "$ExpectOverlap" = yes ]; then
     done
   fi
 fi
-if [ "$1" = diff-test ] && [ "$Diff" = fail ]; then exit 1; fi
+if [ "$1" = diff-test ]; then
+  if [ "$ExpectOverlap" = no ] && [ ! -f fuzz-replay.done ]; then touch stalled; fi
+  if [ "$Fail" = test-asan ]; then
+    # Keep the oracle alive after the failing foreground command has returned.
+    sleep 0.25
+    touch joined
+  fi
+  if [ "$Diff" = fail ]; then exit 1; fi
+fi
 [ "$1" != "$Fail" ] || exit 1
 touch "$1.done"
 """
@@ -55,7 +65,11 @@ def run(case):
         env["PATH"] = f"{directory}:{env['PATH']}"
         if case["Mode"] == "overlap":
             env["FEMU_VERIFY_OVERLAP_DIFF"] = "1"
-        overlap = case["Mode"] == "overlap" and case["Cli"] == "current"
+        for name in OUTPUTS.values():
+            env.pop(name, None)
+        if case["Golden"] != "none":
+            env[OUTPUTS[case["Golden"]]] = "" if case["Golden"] == "json" else "golden.tsv"
+        overlap = case["Mode"] == "overlap" and case["Cli"] == "current" and case["Golden"] == "none"
         env["ExpectOverlap"] = "yes" if overlap else "no"
         result = subprocess.run(["sh", "scripts/verify-all.sh"], cwd=root, env=env,
                                 capture_output=True, text=True, timeout=15)
@@ -66,6 +80,8 @@ def run(case):
             expected.append("diff-test")
         called = (root / "called").read_text().splitlines()
         assert not (root / "stalled").exists(), (case, "no overlap", called)
+        if overlap and failure == "test-asan":
+            assert (root / "joined").exists(), (case, "oracle left running")
         assert sorted(called) == sorted(expected), (case, called, expected)
         assert [x for x in called if x != "diff-test"] == [x for x in expected if x != "diff-test"]
         if not overlap:
