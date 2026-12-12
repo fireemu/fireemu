@@ -46,9 +46,11 @@ def exercise(root, info, reference, row, index):
         assert code == 200, (path, code, body)
         return body
 
-    def idle(scope, timeout=0):
-        code, _, body = call(control, SESSION + ":awaitIdle", token, method="POST",
-                             payload={"scope": scope, "compact": True, "timeoutSeconds": timeout})
+    def idle(scope=None, timeout=0):
+        payload = {"compact": True, "timeoutSeconds": timeout}
+        if scope is not None:
+            payload["scope"] = scope
+        code, _, body = call(control, SESSION + ":awaitIdle", token, method="POST", payload=payload)
         if code == 200:
             assert body["idle"], body
         else:
@@ -115,6 +117,7 @@ def exercise(root, info, reference, row, index):
     result["runnable"] = idle("runnable", 5)
     assert result["runnable"] == 200, result
     result["all"] = idle("all")
+    assert idle() == result["all"], result
     result["order"] = runs.read_text().splitlines() if runs.exists() else []
     if select_one and result.get("released") == 1:
         assert command("/functions/work:run", {"task": peer})["released"] == 1
