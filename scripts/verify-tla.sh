@@ -178,6 +178,9 @@ schedule_tlc_violation StorageBlobOwnership premature-delete NoDanglingBlob
 schedule_tlc FunctionsConfiguredManifest "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsUiStatus "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsWorkerLogs "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionsOutboxResources "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsOutboxResources count_tasks PublicCountsAgree
+schedule_tlc_violation FunctionsOutboxResources omit_retry PublicCountsAgree
 schedule_tlc FunctionsInventoryHistory "$TLC_WORKERS_LIGHT"
 schedule_tlc ResourcesSessionScope "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ResourcesSessionScope foreign Scoped
@@ -482,6 +485,7 @@ schedule_tlc PubsubScopeClone "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubScopeClone alias Independent
 schedule_tlc_violation PubsubScopeClone rollback Ownership
 schedule_tlc PubsubRestUnsigned "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubRestUnsigned negative_zero_is_integer ExactAdmission
 schedule_tlc_violation PubsubRestUnsigned float_is_integer ExactAdmission
 schedule_tlc_violation PubsubRestUnsigned commit_rejected RejectedRequestsPreserveBroker
 schedule_tlc_violation PubsubRestUnsigned stale_ack StaleAckPreservesBroker
