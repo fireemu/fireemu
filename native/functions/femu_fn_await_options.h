@@ -41,6 +41,31 @@ static inline bool femu_fn_await_before(int32_t queue_cmp, bool retry, uint64_t 
   return seq < other_seq;
 }
 
+#define FEMU_FN_AWAIT_READY 0U
+#define FEMU_FN_AWAIT_HTTP 1U
+#define FEMU_FN_AWAIT_RETRY 2U
+#define FEMU_FN_AWAIT_SCHEDULE 3U
+#define FEMU_FN_AWAIT_CONCURRENCY 4U
+#define FEMU_FN_AWAIT_RATE 5U
+
+/* Pending tasks report a future schedule before queue saturation and rate limits. */
+static inline uint32_t femu_fn_await_reason(bool active, bool backoff, bool scheduled, bool saturated, bool limited)
+  _ensures(return <= 5U)
+  _ensures(return == (active ? 1U : backoff ? 2U : scheduled ? 3U : saturated ? 4U : limited ? 5U : 0U))
+{
+  if (active) return FEMU_FN_AWAIT_HTTP;
+  if (backoff) return FEMU_FN_AWAIT_RETRY;
+  if (scheduled) return FEMU_FN_AWAIT_SCHEDULE;
+  if (saturated) return FEMU_FN_AWAIT_CONCURRENCY;
+  return limited ? FEMU_FN_AWAIT_RATE : FEMU_FN_AWAIT_READY;
+}
+
+static inline size_t femu_fn_await_excluded(bool all, size_t future)
+  _ensures(return == (all ? 0 : future))
+{
+  return all ? 0U : future;
+}
+
 #ifndef C2PULSE
 #include "femu_json.h"
 

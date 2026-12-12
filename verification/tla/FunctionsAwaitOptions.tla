@@ -1,15 +1,16 @@
 ---- MODULE FunctionsAwaitOptions ----
 EXTENDS Naturals
 
-CONSTANTS WrongOrder, DropFlags, SkipBroker
+CONSTANTS WrongOrder, DropFlags, SkipBroker, CompactDeadline
 VARIABLES request, state, saved, work, push, result
 vars == <<request, state, saved, work, push, result>>
 
 Requests == [scope : {"all", "runnable", "invalid"}, compact : {"yes", "no", "invalid"},
-             broker : {"yes", "no", "invalid"}]
-Defaults == [scope |-> "all", compact |-> "no", broker |-> "no"]
+             broker : {"yes", "no", "invalid"}, runtime : BOOLEAN]
+Defaults == [scope |-> "all", compact |-> "no", broker |-> "no", runtime |-> request.runtime]
 PushStates == {"empty", "delivering", "deferred"}
-Response(r) == [scope |-> r.scope, status |-> r.compact = "no", tasks |-> TRUE, broker |-> r.broker = "yes"]
+Response(r) == [scope |-> r.scope, status |-> r.runtime /\ r.compact = "no", tasks |-> r.runtime,
+                note |-> ~r.runtime, broker |-> r.broker = "yes"]
 Error(r) ==
   CASE r.scope = "invalid" -> "scope"
     [] r.scope # "invalid" /\ r.broker = "invalid" -> "broker"
@@ -20,7 +21,7 @@ Valid(r) == Error(r) = "none"
 Init == /\ request \in Requests
         /\ state = "start"
         /\ saved = Defaults
-        /\ work \in BOOLEAN
+        /\ work \in IF request.runtime THEN BOOLEAN ELSE {FALSE}
         /\ push \in PushStates
         /\ result = "none"
 
@@ -50,16 +51,27 @@ Reply == /\ state \in {"wait", "resume"}
 Drain == /\ state = "resume" /\ Blocked
          /\ push' = "empty"
          /\ UNCHANGED <<request, saved, work, result, state>>
-Reuse == /\ state \in {"ok", "refused"}
+Deadline == /\ state \in {"wait", "resume"}
+            /\ work \/ Blocked
+            /\ state' = "expired"
+            /\ result' = [scope |-> saved.scope, tasks |-> saved.runtime,
+                          status |-> saved.runtime /\ (~CompactDeadline \/ saved.compact = "no"),
+                          broker |-> saved.broker = "yes", note |-> FALSE]
+            /\ UNCHANGED <<request, saved, work, push>>
+Reuse == /\ state \in {"ok", "refused", "expired"}
          /\ state' = "start"
          /\ request' = Defaults
          /\ result' = "none"
          /\ UNCHANGED <<saved, work, push>>
-Next == Admit \/ Progress \/ Reply \/ Drain \/ Reuse
+Next == Admit \/ Progress \/ Reply \/ Drain \/ Deadline \/ Reuse
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 ValidationOrder == state = "refused" => result = Error(request)
 ResumeOptions == state = "ok" => Valid(request) /\ result = Response(request)
 BrokerScope == state = "ok" => ~work /\ (request.broker = "no" \/ push = "empty" \/
                 (request.scope = "runnable" /\ push = "deferred"))
-Settles == (state = "start") ~> (state \in {"refused", "ok"})
+DeadlineStatus == state = "expired" =>
+    /\ result.status = request.runtime /\ result.tasks = request.runtime
+    /\ result.scope = request.scope /\ ~result.note
+    /\ result.broker = (request.broker = "yes")
+Settles == (state = "start") ~> (state \in {"refused", "ok", "expired"})
 ====
