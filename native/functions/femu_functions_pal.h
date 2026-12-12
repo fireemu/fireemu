@@ -18,6 +18,12 @@
 #define FEMU_FN_MAX_ACTIVE_BYTES 67108864ULL
 #endif
 
+static inline bool femu_fn_unserved_refused(bool report, bool unsupported)
+  _ensures(return == (!report && !unsupported))
+{
+  return !(report || unsupported);
+}
+
 static inline uint64_t femu_fn_task_retry_gap(bool production, uint32_t gap, uint64_t declared)
   _ensures(return >= declared)
   _ensures(!production || gap < 12 ==> return == declared)

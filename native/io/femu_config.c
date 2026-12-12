@@ -915,6 +915,14 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   const femu_json_val_t *runner = member(f, "runner");
   if (runner != NULL && !read_functions_runner(c, runner)) return false;
+  const femu_json_val_t *unserved = member(f, "unservedTriggers");
+  if (unserved) {
+    if (unserved->kind == FEMU_JSON_STRING && femu_slice_eq(unserved->u.str_val, femu_slice_from_cstr("report"))) {
+      p->functions_report_unserved = true;
+    } else if (unserved->kind != FEMU_JSON_STRING || !femu_slice_eq(unserved->u.str_val, femu_slice_from_cstr("refuse"))) {
+      return cfg_fail(c, "functions.unservedTriggers must be \"refuse\" or \"report\"");
+    }
+  }
   const femu_json_val_t *isolation = member(f, "isolation");
   if (runner != NULL && isolation != NULL && isolation->kind == FEMU_JSON_STRING &&
       femu_slice_eq(isolation->u.str_val, femu_slice_from_cstr("function"))) {
@@ -978,7 +986,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
       !read_task_retry_mode(c, f, "taskRetryBackoff", "declared", FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_BACKOFF,
                             &p->functions_task_retry_backoff_production)) return false;
   static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds", "taskRetryDefaults",
-                                      "taskRetryBackoff", "maxGlobalConcurrency"};
+                                      "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;
 }

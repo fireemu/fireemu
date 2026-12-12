@@ -5,6 +5,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
+#include "femu_functions_pal.h"
 #include "femu_functions.h"
 #include "femu_fn_clock.h"
 #include "femu_fn_message_data.h"
@@ -1459,6 +1460,67 @@ static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *r
   return settled;
 }
 
+/* Use the final registry so a manifest override replaces the discovery warnings too. */
+static bool rt_check_ignored(const femu_fn_registry_t *reg, bool report, femu_arena_t *arena,
+                             char *error, size_t cap) {
+  if (!reg->ignored_json) return true;
+  femu_json_val_t entries;
+  if (femu_json_parse(femu_slice_from_cstr(reg->ignored_json), arena, &entries) != FEMU_JSON_OK ||
+      entries.kind != FEMU_JSON_ARRAY) {
+    snprintf(error, cap, "cannot read ignored functions");
+    return false;
+  }
+  fn_dynbuf_t warnings, failures;
+  fn_db_init(&warnings, 0U);
+  fn_db_init(&failures, 0U);
+  size_t fatal = 0U;
+  for (size_t i = 0U; i < entries.u.array_val.count; ++i) {
+    const femu_json_val_t *item = &entries.u.array_val.items[i];
+    const char *const keys[] = {"scope", "region", "name", "triggerType", "reason"};
+    femu_slice_t fields[5];
+    for (size_t j = 0U; j < 5U; ++j) {
+      const femu_json_val_t *text = femu_json_object_get(item, femu_slice_from_cstr(keys[j]));
+      if (!text || text->kind != FEMU_JSON_STRING) {
+        snprintf(error, cap, "invalid ignored function");
+        goto done;
+      }
+      fields[j] = text->u.str_val;
+    }
+    bool reject = femu_fn_unserved_refused(report, femu_slice_eq(fields[0], femu_slice_from_cstr("unsupported")));
+    fn_dynbuf_t *out = reject ? &failures : &warnings;
+    if (reject) {
+      if (fatal++ != 0U) fn_db_puts(out, "; ");
+    } else {
+      fn_db_puts(out, "warning: functions[");
+      fn_db_append(out, (const char *)fields[1].ptr, fields[1].len);
+      fn_db_puts(out, "-");
+    }
+    fn_db_append(out, (const char *)fields[2].ptr, fields[2].len);
+    fn_db_puts(out, reject ? " (" : "]: function ignored (");
+    fn_db_append(out, (const char *)fields[3].ptr, fields[3].len);
+    fn_db_puts(out, "): ");
+    fn_db_append(out, (const char *)fields[4].ptr, fields[4].len);
+    if (!reject) fn_db_puts(out, "\n");
+  }
+  if (failures.oom || warnings.oom) {
+    snprintf(error, cap, "out of memory reporting ignored functions");
+  } else if (fatal != 0U) {
+    /* The complete list can exceed the fixed-size startup error buffer. */
+    fprintf(stderr, "the functions codebase exports %zu trigger(s) that belong to a product fireemu does not serve, so they would never run: ", fatal);
+    (void)fwrite(failures.buf, 1U, failures.len, stderr);
+    fputs(". Remove them, or set functions.unservedTriggers = \"report\" to start anyway with each one named\n", stderr);
+    snprintf(error, cap, "unserved function triggers");
+  } else if (warnings.len != 0U) {
+    (void)fwrite(warnings.buf, 1U, warnings.len, stderr);
+    fprintf(stderr, "warning: functions: %zu export(s) are not served and will never run locally, although a deploy may serve them in production\n",
+            entries.u.array_val.count);
+  }
+done:
+  fn_db_free(&warnings);
+  fn_db_free(&failures);
+  return error[0] == '\0';
+}
+
 static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload, size_t len) {
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 8192U)) return;
@@ -1488,6 +1550,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
         femu_fn_registry_t next_reg;
         femu_fn_registry_init(&next_reg);
         if (rt_load_worker_manifest(rt, &next_reg, man_json, merr, sizeof(merr)) &&
+            rt_check_ignored(&next_reg, rt->srv->services.profile.functions_report_unserved, &arena, merr, sizeof(merr)) &&
             !rt_refuse_callable_app_check(rt, &next_reg, &root, merr, sizeof(merr)) &&
             rt_capture_task_definitions(rt, &next_reg, merr, sizeof(merr))) {
           if (rt->ever_discovered) {

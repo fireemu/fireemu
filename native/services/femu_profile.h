@@ -156,6 +156,7 @@ typedef struct {
   bool database_default_access_locked;
   bool functions_auth_blocking_token_production;
   uint32_t functions_task_dispatch_deadline_seconds;
+  bool functions_report_unserved;
   bool functions_task_retry_defaults_production;
   bool functions_task_retry_backoff_production;
   bool functions_isolation_function;  /* `functions.isolation`: `function` (true) or `codebase` */
