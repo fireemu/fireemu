@@ -60,6 +60,88 @@ def unknown_keys():
         yield json.dumps(dict(schemaVersion=1, appCheck={key: 1})), "unknown config key appCheck." + key
 
 
+def settings():
+    signing = {"valid": "instance-rsa", "typo": "HS256", "wrongType": False, "control": 'x"\0\n\\\u200b\u0301',
+               "unicode": "雪" * 200 + "🙂"}
+    ttl = {"min": 1800, "max": 604800, "below": 1799, "above": 604801, "string": "3600",
+           "float": 1800.0, "unsigned": 2**63}
+    digest = "0123456789abcdef" * 4
+    hashes = {"valid": [digest], "invalid": [digest, digest.upper()], "wrongType": digest,
+              "wrongEntry": [digest, None], "excess": [digest] * 129}
+    with TABLE.with_name("appcheck-config-text-values.tsv").open(newline="") as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            second = app(1)
+            registration = row["Registration"]
+            if registration == "missing":
+                del second["projectId"]
+            elif registration == "empty":
+                second["appId"] = ""
+            elif registration == "long":
+                second["appId"] = "x\0" + "雪" * 300 + "🙂"
+            elif registration == "project":
+                second.update(projectId="雪" * 22, appId="x\0y\u202e")
+            elif registration == "number":
+                second["projectNumber"] = "01"
+            elif registration == "mismatch":
+                second["appId"] = "1:1:web:"
+            elif registration == "duplicate":
+                second = app()
+            if row["Digest"] != "absent":
+                second["debugTokenSha256"] = hashes[row["Digest"]]
+            block = {"apps": [app(), second]}
+            if row["Signing"] != "absent":
+                block["tokenSigning"] = signing[row["Signing"]]
+            if row["TTL"] != "absent":
+                block["tokenTtlSeconds"] = ttl[row["TTL"]]
+            if row["Service"] != "absent":
+                block["services"] = {"auth": "enforced" if row["Service"] == "disabled" else "bad"}
+            yield block
+
+    for value in ("", None, "instance-rsa\0", "x\"\\'\n\t\r\x01", "\u00a0\u200d\u200b\u0301\U000e0001"):
+        yield {"tokenSigning": value}
+    for value in (0, -1, 1, None, True, [], {}, 1801, 604799, 2**63 - 1, -(2**63), 2**64):
+        yield {"tokenTtlSeconds": value}
+    for value in ("", "0" * 63, "0" * 65, "f" * 64, "a" * 64, "0" * 64, "9" * 64, "a" * 63 + "g",
+                  "a" * 63 + "\0", "a" * 63 + "/", "a" * 63 + ":", "a" * 63 + "`", "a" * 61 + "雪"):
+        yield {"apps": [dict(app(), debugTokenSha256=[value])]}
+    yield {"apps": [dict(app(), debugTokenSha256=[digest] * 128)]}
+    yield {"apps": [dict(app(), debugTokenSha256=[digest] * 129 + [None])]}
+    yield {"apps": [{"debugTokenSha256": [None], "enabled": 1}]}
+    yield {"apps": [{"debugTokenSha256": 0, "z": True}]}
+    yield {"apps": [dict(app(), projectId=""), {"debugTokenSha256": [None]}]}
+    yield {"apps": [dict(app(), projectId="", projectNumber="0", appId="")]}
+    yield {"apps": [dict(app(), projectNumber="0", appId="")]}
+    for number in ("", "0", "0" * 32, "9" * 32, "1" * 33, "1\0", "１２", "1/", "1:", "1a"):
+        yield {"apps": [dict(app(), projectNumber=number)]}
+    for identity in ("1:1:web:x", "1:1::", "1::web:x", "1:2:web:x", "1:02:web:x", "1:2:web:x:", "1:2:::",
+                     "1:2:", "1:2a:web:x", "2:2:web:x", "1:2:web:\0x", "x" * 256, "x" * 257):
+        yield {"apps": [dict(app(), appId=identity)]}
+    for last in (dict(app(), projectNumber="2"), dict(app(1), projectId="p0"), dict(app(1), projectNumber="1"),
+                 dict(app(1), appId="a0"), dict(app(1), projectNumber="1", appId="a0"), dict(app(), appId="next")):
+        yield {"apps": [app(), last]}
+    yield {"apps": [app(), app(1), dict(app(1), projectNumber="1")]}
+    yield {"apps": [app(), app(1), dict(app(1), projectNumber="1", appId="a0")]}
+    yield {"apps": [dict(app(), appId="a\0b"), dict(app(), appId="a\0b")]}
+    yield {"apps": [dict(app(), appId="a\0b"), dict(app(), appId="a\0c")]}
+
+
+def value_documents():
+    for block in settings():
+        yield json.dumps(dict(schemaVersion=1, appCheck=block))
+    for members in ('"tokenTtlSeconds":-0', '"tokenTtlSeconds":0,"tokenTtlSeconds":-0',
+                    '"tokenTtlSeconds":-0,"tokenTtlSeconds":1800', '"tokenTtlSeconds":1.8e3'):
+        yield '{"schemaVersion":1,"appCheck":{' + members + '}}'
+
+
+def outcome(binary, args):
+    result = subprocess.run([binary, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    if args[0] == "config" and result.returncode == 0:
+        rows = [row for row in json.loads(result.stdout) if row["key"].startswith("appCheck.")]
+        assert any(row["key"] == "appCheck.apps" for row in rows)
+        return 0, rows, result.stderr
+    return result.returncode, result.stdout, result.stderr
+
+
 def main():
     native, reference = (Path(arg).resolve() for arg in sys.argv[1:])
     compared = 0
@@ -83,8 +165,20 @@ def main():
                     elif actual != expected:
                         failures.append((args[0], message[:60], len(expected[2]), result.returncode, len(actual[2]), actual[2][:160]))
                 compared += 1
+        for text in value_documents():
+            path.write_text(text)
+            expected = outcome(reference, show)
+            if expected[0]:
+                assert expected[:2] == (1, b"") and expected[2].startswith(f"error: {diagnostic(str(path))}: ".encode()), expected
+                assert b"appCheck." in expected[2], expected
+                assert outcome(reference, start) == expected and not ready.exists()
+            for args in ([show, start] if expected[0] else [show]):
+                actual = outcome(native, args)
+                if actual != expected or ready.exists():
+                    failures.append((args[0], text[:130], str(expected)[:220], str(actual)[:220]))
+                compared += 1
     assert not failures, (len(failures), failures[:2])
-    print(f"{compared} App Check text diagnostics matched byte for byte")
+    print(f"{compared} App Check settings and diagnostics matched")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "femu_appcheck.h"
@@ -584,9 +585,11 @@ int femu_cli_config_show(int argc, char **argv) {
   }
   femu_sbuf_t output;
   femu_sbuf_init(&output, &arena, 4096U);
-  appcheck_view_t appcheck = {&output, path, &cfg, show_member(&document, "appCheck"), selection.appcheck_targets};
+  char *display_path = femu_config_display_path(path);
+  appcheck_view_t appcheck = {&output, display_path, &cfg, show_member(&document, "appCheck"), selection.appcheck_targets};
   const bool implicit = cfg.profile.kind == FEMU_PROFILE_STRICT && !cfg.profile.production_exact;
-  bool ok = femu_appcheck_inspect_config(appcheck.section, appcheck.targets, implicit, show_appcheck, &appcheck, err, sizeof(err));
+  bool ok = display_path != NULL && femu_appcheck_inspect_config(appcheck.section, appcheck.targets, implicit, show_appcheck, &appcheck, err, sizeof(err));
+  free(display_path);
   if (ok) {
     show_document_t view = {&output, path, &document};
     show_priority(view, &cfg);

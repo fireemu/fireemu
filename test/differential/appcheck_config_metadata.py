@@ -29,12 +29,14 @@ def configuration(row):
     return {"schemaVersion": 1, "profile": row["Profile"], "appCheck": {"apps": apps}}
 
 
-def show(binary, path, native=False):
+def show(binary, path, native=False, errors=None):
     result = subprocess.run([binary, "config", "show", "--config", path, "--json"], capture_output=True, timeout=10)
     if result.returncode:
         assert result.returncode > 0 and not result.stdout and result.stderr, result
         if native:
-            assert b"appCheck:" in result.stderr, result.stderr
+            assert b"appCheck.apps (" in result.stderr, result.stderr
+        if errors is not None:
+            errors.append((result.returncode, result.stderr))
         return None
     rows = [row for row in json.loads(result.stdout) if row["key"] == "appCheck.apps"]
     assert len(rows) == 1
@@ -52,13 +54,14 @@ def main():
         for row in rows:
             config = configuration(row)
             path.write_text(json.dumps(config))
-            expected = show(reference, path)
+            expected_errors, actual_errors = [], []
+            expected = show(reference, path, errors=expected_errors)
             valid = row["Pair"] in ("single", "sibling") and row["Text"] != "empty" and row["Size"] != "over"
             assert (expected is not None) == valid, (row, expected)
             if valid:
                 apps = [dict(a, enabled=True, debugTokenSha256=[]) for a in config["appCheck"]["apps"]]
                 assert expected["value"] == apps, (row, expected)
-            if show(native, path, native=True) != expected:
+            if show(native, path, native=True, errors=actual_errors) != expected or actual_errors != expected_errors:
                 differences.append(row)
     assert not differences, (len(differences), differences)
     print(f"{len(rows)} App Check configuration metadata cases match")
