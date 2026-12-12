@@ -2372,7 +2372,7 @@ async function invokeBackground(functionsMap, manifest, msg, httpServer) {
         const ev = { ...msg.event, params: msg.params || msg.event?.params || {} };
         if (ev.datacontenttype === "application/protobuf" && typeof ev.data === "string") {
           ev.data = Buffer.from(ev.data, "base64");
-        } else if (!fn.__femuTrigger && ev.datacontenttype === "application/json" &&
+        } else if (callableSdkInstalled && !fn.__femuTrigger && ev.datacontenttype === "application/json" &&
                    (ev.type === "google.cloud.firestore.document.v1.written" ||
                     ev.type === "google.cloud.firestore.document.v1.written.withAuthContext")) {
           ev.data = encodeWrittenEvent(ev.data);

@@ -74,6 +74,12 @@ def observe(info, root, rows):
                 stamp = {"timestampValue": "2026-01-02T03:04:05.123456Z"}
                 body["fields"]["types"] = {"mapValue": {"fields": {
                     "list": {"arrayValue": {"values": [{"nullValue": None}, stamp]}}}}}
+            if "Single" in row:
+                body["fields"] = {"a.b": {"integerValue": str(version)}}
+            if "Rename" in row:
+                body["fields"] = {("b" if version else "a"): {"integerValue": "1"}}
+            if "Move" in row:
+                body["fields"] = {"geo": {"geoPointValue": {row["Move"]: float(version)}}}
             if "Point" in row:
                 zero = -0.0 if version else 0.0
                 coords = {"latitude": 1.0, "longitude": 2.0, row["Point"]: zero}
@@ -121,6 +127,9 @@ def main(native, reference, sdk):
         rows = [row for row in table if row["Profile"] == profile] + [{"Width": n, "Profile": profile} for n in (255, 256, 257)]
         rows.append({"Profile": profile, "Small": True})
         rows.extend({"Profile": profile, "Point": axis, "Small": True} for axis in ("latitude", "longitude"))
+        rows += [{"Profile": profile, "Move": axis, "Count": 1, "Small": True} for axis in ("latitude", "longitude")]
+        rows += [{"Profile": profile, "Single": True, "Count": 1, "Small": True},
+                 {"Profile": profile, "Rename": True, "Count": 2, "Small": True}]
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             sample(native, False, sdk, root / "custom", profile, [], STANDALONE, standalone, products="functions,firestore")
@@ -129,11 +138,11 @@ def main(native, reference, sdk):
                                 for cli, ref, name in ((reference, True, "rust"), (native, False, "native")))
         assert len(rows) == len(expected) == len(actual)
         for row, left, right in zip(rows, expected, actual):
-            assert len(left) == row.get("Width", 2 if "Small" in row else 3), row
+            assert len(left) == row.get("Width", row.get("Count", 2 if "Small" in row else 3)), row
             if left != right:
                 errors.append((row, left[:3], right[:3], len(left), len(right)))
     assert not errors, (len(errors), errors[:2], errors[-1])
-    print(f"{len(table) + 12} Firestore update masks match in JSON and protobuf")
+    print(f"{len(table) + 20} Firestore update masks match in JSON and protobuf")
 
 
 if __name__ == "__main__":
