@@ -5416,7 +5416,7 @@ static const char *se_apply_patch(se_ctx_t *c,
 static bool se_parse_metadata_json(se_ctx_t *c, femu_slice_t body, bool preserve_number_kinds, const femu_json_val_t **out) {
   static const femu_json_val_t k_empty = {.kind = FEMU_JSON_OBJECT};
   *out = &k_empty;
-  if (trim_ascii_ws(body).len == 0U) return true;
+  if (body.len == 0U) return true;
   if (body.len > (size_t)FEMU_MAX_STORAGE_META_JSON_BYTES) return false;
   femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
   femu_slice_t copy = femu_svc_arena_dup(c->arena, body);
@@ -5429,6 +5429,8 @@ static bool se_parse_metadata_json(se_ctx_t *c, femu_slice_t body, bool preserve
 }
 
 static bool se_parse_body_json(se_ctx_t *c, femu_slice_t body, const femu_json_val_t **out) {
+  /* Other routes still treat whitespace-only optional documents as absent. */
+  if (trim_ascii_ws(body).len == 0U) body.len = 0U;
   return se_parse_metadata_json(c, body, false, out);
 }
 
@@ -6245,7 +6247,7 @@ static bool se_fb_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
 
 static bool se_fb_patch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   const femu_json_val_t *doc = NULL;
-  if (!se_parse_body_json(c, c->req->body, &doc)) return se_prod_err(c, 400U, "Parser Error");
+  if (!se_parse_metadata_json(c, c->req->body, false, &doc)) return se_prod_err(c, 400U, "Parser Error");
   se_obj_meta_t existing, patched;
   bool found = false;
   if (!se_load(c, bucket, name, &existing, &found)) return se_oom(c);
@@ -6791,12 +6793,11 @@ static bool se_gcs_body_parse_error(se_ctx_t *c) {
   return se_gcs_parse_error(c);
 }
 
-/* Parse nonempty whitespace as JSON on GCS object PATCH, preserving the reference's EOF position. */
+/* GCS object PATCH and PUT report the EOF position of a blank document, even beyond the JSON allocation limit. */
 static bool se_gcs_object_document(se_ctx_t *c, bool patch, const femu_json_val_t **doc) {
   femu_slice_t body = c->req->body;
   uint32_t line, column;
-  bool patch_body_too_large = patch && body.len > FEMU_MAX_STORAGE_META_JSON_BYTES;
-  if (patch && !patch_body_too_large &&
+  if (body.len < UINT32_MAX &&
       femu_storage_patch_blank_position(body.ptr, (uint32_t)body.len, &line, &column)) {
     char message[112];
     (void)snprintf(message, sizeof(message), "metadata JSON: EOF while parsing a value at line %" PRIu32 " column %" PRIu32,
@@ -6804,7 +6805,7 @@ static bool se_gcs_object_document(se_ctx_t *c, bool patch, const femu_json_val_
     (void)se_prod_gcs_err(c, 400U, femu_slice_from_cstr(message), "invalid", NULL, NULL);
     return false;
   }
-  if (!patch_body_too_large && se_parse_metadata_json(c, body, patch, doc)) return true;
+  if (se_parse_metadata_json(c, body, patch, doc)) return true;
   (void)se_gcs_body_parse_error(c);
   return false;
 }

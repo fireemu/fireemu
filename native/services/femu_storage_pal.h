@@ -127,6 +127,11 @@ static inline bool femu_storage_patch_blank_position(_array const uint8_t *body,
                                                       _out uint32_t *line, _out uint32_t *column)
   _requires(body._length == len && len < 4294967295U)
   _ensures(len == 0U ==> !return)
+  _ensures(!return ==> (*line == 1U && *column == 0U))
+  _ensures((len > 0U && _forall(uint32_t k, (k < len) ==>
+                           (body[k] == 32U || body[k] == 9U || body[k] == 13U || body[k] == 10U))) ==> return)
+  _ensures(return ==> (*line == 1U || *column < len))
+  _ensures(return && *column < len ==> *line > 1U)
   _ensures(return ==> (len > 0U && 1U <= *line && *line <= len + 1U && *column <= len))
   _ensures(return ==> _forall(uint32_t k, (k < len) ==>
                             (body[k] == 32U || body[k] == 9U || body[k] == 13U || body[k] == 10U)))
@@ -141,6 +146,8 @@ static inline bool femu_storage_patch_blank_position(_array const uint8_t *body,
   while (i < len)
     _invariant(i <= len && start <= i && 1U <= next_line && next_line <= i + 1U)
     _invariant(start > 0U ==> body[start - 1U] == 10U)
+    _invariant(start > 0U ==> next_line > 1U)
+    _invariant(start == 0U ==> next_line == 1U)
     _invariant(_forall(uint32_t k, (start <= k && k < i) ==> body[k] != 10U))
     _invariant(_forall(uint32_t k, (k < i) ==>
                       (body[k] == 32U || body[k] == 9U || body[k] == 13U || body[k] == 10U)))
