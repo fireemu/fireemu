@@ -1,0 +1,29 @@
+#include <assert.h>
+#include "../../native/io/femu_control_diagnostics.h"
+
+size_t nondet_size(void);
+bool nondet_bool(void);
+
+void proof_control_diagnostics(void) {
+  bool primary = nondet_bool(), runtime = nondet_bool();
+  uint32_t status = femu_control_function_action(primary, runtime);
+  assert(status == (primary ? (runtime ? 0U : 404U) : 400U));
+
+  size_t n = nondet_size(), k = nondet_size();
+  size_t offset = femu_control_suffix_offset(n, k);
+  assert(offset <= n);
+  assert(k <= n ? n - offset == k : offset == n);
+
+  /* An arbitrary byte string up to the length of a default-session history path, plus a delimiter. */
+  uint8_t bytes[39];
+  size_t len = nondet_size();
+  __CPROVER_assume(len <= sizeof(bytes));
+  bool session = len >= 13U && memcmp(bytes, "/v1/sessions/", 13U) == 0;
+  bool expected = false;
+  if (session && len >= 15U) {
+    expected = memcmp(bytes + (len - 15U), "/functions/logs", 15U) == 0;
+    if (len >= 18U && memcmp(bytes + (len - 18U), "/functions/history", 18U) == 0)
+      expected = true;
+  }
+  assert(femu_control_function_diagnostic(femu_slice_from_bytes(bytes, len)) == expected);
+}

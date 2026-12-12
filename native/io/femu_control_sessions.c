@@ -1,4 +1,5 @@
 #include "femu_control_sessions.h"
+#include "femu_control_diagnostics.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -1084,7 +1085,16 @@ bool femu_control_sessions_route(femu_server_t *srv,
   const char *project = femu_sessions_project(reg, session);
   if (project == NULL) return femu_control_session_not_found(srv, reply, session);
   if (action_len > 0U) {
-    if (strcmp(project, reg->default_project) == 0) return false; /* the server's own routes */
+    bool is_default = strcmp(project, reg->default_project) == 0;
+    static const char functions[] = "/functions";
+    if (action_len >= sizeof(functions) - 1U && memcmp(rest.ptr + name_len, functions, sizeof(functions) - 1U) == 0) {
+      uint32_t status = femu_control_function_action(is_default, srv->fn_rt != NULL);
+      if (status == 400U)
+        return route_error(srv, reply, 400U, "FAILED_PRECONDITION : functions and Pub/Sub topics belong to the default session; use /v1/sessions/default/...");
+      if (status == 404U)
+        return route_error(srv, reply, 404U, "NOT_FOUND : no functions runtime is configured");
+    }
+    if (is_default) return false; /* the server's own routes */
     return named_session_route(srv, req, reply, reg, session, project,
                                femu_slice_from_bytes(rest.ptr + name_len, rest.len - name_len), now);
   }
