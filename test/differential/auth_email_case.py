@@ -138,6 +138,7 @@ def main():
             actual = run(Path(tmp), cases, mode, args.native.resolve(), False, args.portctl)
             for i in expected:
                 if expected[i] != actual[i]:
+                    assert len(expected[i]) == len(actual[i]), (mode, i)
                     for step, (left, right) in enumerate(zip(expected[i], actual[i])):
                         if left != right:
                             errors.append((mode, cases[i] if isinstance(i, int) else i, step,
