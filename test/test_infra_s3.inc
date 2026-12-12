@@ -994,6 +994,24 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   char auth[128];
   femu_server_t srv;
   femu_server_config_t cfg;
+  /* File timestamps and the instant at which the server installs the accounts are independent. */
+  static const char accounts[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
+      "{\"localId\":\"earlier\",\"createdAt\":\"-1001\"},"
+      "{\"localId\":\"later\",\"createdAt\":\"1000\",\"validSince\":\"251\"}]}";
+  const int64_t starts[] = {-2, 1700003000};
+  for (size_t i = 0U; i < sizeof(starts) / sizeof(starts[0]); i++) {
+    s3_config(&cfg, false, false);
+    cfg.clock_start = femu_i128_from_sec_nanos(starts[i], 999999999U);
+    CHECK(femu_server_init_with_auth_import(&srv, &cfg, femu_slice_from_cstr(accounts), NULL));
+    femu_slice_t earlier, later;
+    CHECK(femu_btree_get(&srv.services.auth_store, femu_slice_from_cstr("uid/earlier"), &earlier));
+    CHECK(femu_btree_get(&srv.services.auth_store, femu_slice_from_cstr("uid/later"), &later));
+    CHECK(fsc_has(earlier, "\"validSince\":\"-1\"") && fsc_has(later, "\"validSince\":\"251\""));
+    char installed[64];
+    snprintf(installed, sizeof(installed), "\"emulatorValidSince\":%" PRId64 ",", starts[i]);
+    CHECK(fsc_has(earlier, installed) && fsc_has(later, installed));
+    femu_server_destroy(&srv);
+  }
   s3_config(&cfg, false, false);
   CHECK(femu_server_init(&srv, &cfg));
   s3_bearer(&srv, auth);
