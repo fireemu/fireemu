@@ -9,6 +9,7 @@
 
 #include "femu_services.h"
 #include "femu_wc_target_capacity.h"
+#include "femu_listen_ids.h"
 #include "femu_listen_backlog.h"
 #include "femu_fs_sum_pal.h"
 #include "femu_map_key_policy.h"
@@ -19318,6 +19319,7 @@ typedef struct {
 
 typedef struct {
   bool active;
+  bool assigned;
   int32_t target_id;
   bool is_docs_target;
   char **doc_names;
@@ -19334,6 +19336,7 @@ typedef struct {
 struct femu_grpc_listen_stream {
   femu_grpc_appcheck_context_t *appcheck;
   bool webchannel;
+  bool id_refused;
   uint8_t wc_database_tag[8];
   uint64_t wc_seen_version;
   bool bound_db;
@@ -19726,6 +19729,10 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
                                              out_grpc_msg, out_framed_heap, out_framed_len, NULL);
 }
 
+bool femu_services_listen_id_refused(const femu_grpc_listen_stream_t *ls) {
+  return ls->id_refused;
+}
+
 bool femu_services_listen_stream_step_to(femu_services_t *svc,
                                       femu_grpc_listen_stream_t *ls,
                                       femu_slice_t auth_header,
@@ -19740,6 +19747,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
   *out_framed_heap = NULL;
   *out_framed_len = 0U;
   if (svc == NULL || ls == NULL) return false;
+  ls->id_refused = false;
   s_fs_map_detail = NULL;
   svc->fs_err_detail = NULL;
 
@@ -20018,73 +20026,71 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
       }
     }
 
-    if (tid < 0 || (!has_qt && !has_dt)) {
-      sbuf_free(&wire);
-      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = "Invalid Target";
-      return true;
-    }
-    if (tid == 0) {
-      /* Auto-assign smallest unused positive `int32_t` */
-      for (int32_t cand = 1; cand <= 10000; cand++) {
-        bool used = false;
-        for (size_t i = 0U; i < ls->target_capacity; i++) {
-          if (ls->targets[i].active && ls->targets[i].target_id == cand) {
-            used = true;
-            break;
-          }
-        }
-        if (!used) {
-          tid = cand;
-          break;
-        }
-      }
-    } else {
-      for (size_t i = 0U; i < ls->target_capacity; i++) {
-        if (ls->targets[i].active && ls->targets[i].target_id == tid) {
-          /* Duplicate active `target_id` keeps stream alive and emits `REMOVE` with `ALREADY_EXISTS` */
-          char duplicate[64];
-          (void)snprintf(duplicate, sizeof(duplicate), "Target ID already exists: %" PRId32, tid);
-          if (!encode_listen_target_change_frame(&wire,
-                                                 arena,
-                                                 2U, /* REMOVE */
-                                                 &tid,
-                                                 1U,
-                                                 true,
-                                                 6U, /* ALREADY_EXISTS */
-                                                 duplicate,
-                                                 femu_slice_from_bytes(NULL, 0U),
-                                                 false,
-                                                 (femu_timestamp_t){0}) ||
-              !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
-            sbuf_free(&wire);
-            *out_grpc_status = FEMU_GRPC_INTERNAL;
-            *out_grpc_msg = "Out of memory";
-            return true;
-          }
-          *out_grpc_status = FEMU_GRPC_OK;
-          *out_grpc_msg = "";
-          return true;
-        }
-      }
-    }
-
+    /* Track only IDs up to the slot count. Larger explicit IDs cannot affect the first gap. */
+    bool automatic = tid == 0;
+    bool has_assigned = false, duplicate = false;
+    uint8_t used[FEMU_MAX_LISTEN_TARGETS];
+    if (automatic) memset(used, 0, ls->target_capacity);
     listen_target_t *slot = NULL;
     for (size_t i = 0U; i < ls->target_capacity; i++) {
-      if (!ls->targets[i].active) {
-        slot = &ls->targets[i];
-        break;
+      listen_target_t *current = &ls->targets[i];
+      if (!current->active) {
+        if (slot == NULL) slot = current;
+        continue;
       }
+      if (current->assigned) has_assigned = true;
+      if (current->target_id == tid) duplicate = true;
+      if (automatic && current->target_id > 0 && (uint32_t)current->target_id <= ls->target_capacity)
+        used[current->target_id - 1] = 1U;
     }
+    uint32_t decision = femu_listen_admission(tid, svc->profile.kind == FEMU_PROFILE_STRICT, has_assigned,
+                                               duplicate, slot == NULL && ls->target_capacity == FEMU_MAX_LISTEN_TARGETS,
+                                               !has_qt && !has_dt);
+    if (decision == FEMU_LISTEN_NEGATIVE_ID || decision == FEMU_LISTEN_MIXED_IDS) {
+      sbuf_free(&wire);
+      ls->id_refused = true;
+      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+      *out_grpc_msg = decision == FEMU_LISTEN_NEGATIVE_ID ? "target_id must not be negative" :
+          "an explicit target_id cannot follow a server-assigned one on this stream";
+      return true;
+    }
+    if (decision == FEMU_LISTEN_FULL) {
+      sbuf_free(&wire);
+      *out_grpc_status = FEMU_GRPC_RESOURCE_EXHAUSTED;
+      *out_grpc_msg = "this Listen stream already holds 1000 targets";
+      return true;
+    }
+    if (automatic) tid = 1 + (int32_t)femu_listen_first_gap(used, ls->target_capacity);
+    if (decision == FEMU_LISTEN_DUPLICATE_ID || decision == FEMU_LISTEN_MISSING_TYPE) {
+      char message[64];
+      const char *cause = "target without target_type";
+      uint32_t code = FEMU_GRPC_INVALID_ARGUMENT;
+      if (decision == FEMU_LISTEN_DUPLICATE_ID) {
+        (void)snprintf(message, sizeof(message), "Target ID already exists: %" PRId32, tid);
+        cause = message;
+        code = FEMU_GRPC_ALREADY_EXISTS;
+      }
+      if (!encode_listen_target_change_frame(&wire, arena, 2U, &tid, 1U, true, code, cause,
+                                             femu_slice_from_bytes(NULL, 0U), false, (femu_timestamp_t){0}) ||
+          !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
+        sbuf_free(&wire);
+        *out_grpc_status = FEMU_GRPC_INTERNAL;
+        *out_grpc_msg = "Out of memory";
+        return true;
+      }
+      *out_grpc_status = FEMU_GRPC_OK;
+      *out_grpc_msg = "";
+      return true;
+    }
+
     if (slot == NULL) {
       /* Document buffers, query arena chunks and views live outside the relocatable slot table. */
       uint32_t previous = ls->target_capacity;
       listen_target_t *grown = femu_wc_grow_targets(ls->targets, &ls->target_capacity, sizeof(*grown));
       if (grown == NULL) {
         sbuf_free(&wire);
-        bool full = ls->target_capacity == FEMU_MAX_LISTEN_TARGETS;
-        *out_grpc_status = full ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INTERNAL;
-        *out_grpc_msg = full ? "this Listen stream already holds 1000 targets" : "Out of memory";
+        *out_grpc_status = FEMU_GRPC_INTERNAL;
+        *out_grpc_msg = "Out of memory";
         return true;
       }
       ls->targets = grown;
@@ -20092,6 +20098,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     }
     memset(slot, 0, sizeof(*slot));
     slot->target_id = tid;
+    slot->assigned = automatic;
 
     if (has_dt) {
       /* `DocumentsTarget { repeated string documents = 2 }` (note: field 2, NOT 1!) */
@@ -20758,23 +20765,32 @@ static bool wc_listen_known_keys(const femu_json_val_t *object, const char *cons
   return true;
 }
 
-static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena_t *arena, svc_buf_t *target) {
+static bool wc_listen_int32(const femu_json_val_t *value, int64_t *id) {
+  bool present;
+  return fs_json_query_count(value, &present, id) && *id >= INT32_MIN && *id <= INT32_MAX;
+}
+
+static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena_t *arena, svc_buf_t *target,
+                                          const char **id_error) {
   if (add->kind != FEMU_JSON_OBJECT) return FEMU_GRPC_INVALID_ARGUMENT;
   static const char *const keys[] = {"documents", "targetId", "resumeToken", "query", "readTime", "once", "expectedCount"};
   if (!wc_listen_known_keys(add, keys, sizeof(keys) / sizeof(keys[0]))) return FEMU_GRPC_INVALID_ARGUMENT;
   const femu_json_val_t *doc = femu_json_object_get(add, femu_slice_from_cstr("documents"));
   const femu_json_val_t *query = femu_json_object_get(add, femu_slice_from_cstr("query"));
-  if (doc && query) return FEMU_GRPC_INVALID_ARGUMENT;
-  for (size_t i = 3U; i < sizeof(keys) / sizeof(keys[0]); i++) {
+  if (doc && doc->kind == FEMU_JSON_NULL) doc = NULL;
+  if (query && query->kind != FEMU_JSON_NULL)
+    return doc ? FEMU_GRPC_INVALID_ARGUMENT : FEMU_GRPC_UNIMPLEMENTED;
+  for (size_t i = 4U; i < sizeof(keys) / sizeof(keys[0]); i++) {
     if (femu_json_object_get(add, femu_slice_from_cstr(keys[i]))) return FEMU_GRPC_UNIMPLEMENTED;
   }
   const femu_json_val_t *id = femu_json_object_get(add, femu_slice_from_cstr("targetId"));
   const femu_json_val_t *list = doc ? femu_json_object_get(doc, femu_slice_from_cstr("documents")) : NULL;
-  if (!doc || doc->kind != FEMU_JSON_OBJECT || doc->u.object_val.count != 1U || !list || list->kind != FEMU_JSON_ARRAY ||
-      !id || id->kind != FEMU_JSON_INT64 || id->u.int64_val <= 0 || id->u.int64_val > INT32_MAX)
-    return FEMU_GRPC_INVALID_ARGUMENT;
-  if (list->u.array_val.count != 1U) return FEMU_GRPC_UNIMPLEMENTED;
-  if (list->u.array_val.items[0].kind != FEMU_JSON_STRING) return FEMU_GRPC_INVALID_ARGUMENT;
+  if (doc) {
+    if (doc->kind != FEMU_JSON_OBJECT || doc->u.object_val.count != 1U || !list || list->kind != FEMU_JSON_ARRAY)
+      return FEMU_GRPC_INVALID_ARGUMENT;
+    if (list->u.array_val.count != 1U) return FEMU_GRPC_UNIMPLEMENTED;
+    if (list->u.array_val.items[0].kind != FEMU_JSON_STRING) return FEMU_GRPC_INVALID_ARGUMENT;
+  }
   const femu_json_val_t *token = femu_json_object_get(add, femu_slice_from_cstr("resumeToken"));
   femu_slice_t raw_token = {0};
   bool has_token = token && token->kind != FEMU_JSON_NULL;
@@ -20784,15 +20800,21 @@ static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena
     if (error == FEMU_CRYPTO_ERR_OOM) return FEMU_GRPC_RESOURCE_EXHAUSTED;
     if (error != FEMU_CRYPTO_OK) return FEMU_GRPC_INVALID_ARGUMENT;
   }
-  femu_slice_t name = list->u.array_val.items[0].u.str_val;
-  svc_buf_t documents;
-  sbuf_init(&documents, arena, 128U);
-  (void)sbuf_put_tag_len(&documents, 2U, name.len);
-  (void)sbuf_put(&documents, name.ptr, name.len);
-  bool ok = !documents.oom && sbuf_put_tag_len(target, 3U, documents.len) &&
-      sbuf_put(target, documents.buf, documents.len) && sbuf_put_byte(target, 40U) &&
-      sbuf_put_varint(target, (uint64_t)id->u.int64_val);
-  sbuf_free(&documents);
+  int64_t target_id;
+  if (!wc_listen_int32(id, &target_id)) {
+    *id_error = "targetId must be an int32";
+    return FEMU_GRPC_INVALID_ARGUMENT;
+  }
+  bool ok = sbuf_put_byte(target, 40U) && sbuf_put_varint(target, (uint64_t)target_id);
+  if (ok && doc) {
+    femu_slice_t name = list->u.array_val.items[0].u.str_val;
+    svc_buf_t documents;
+    sbuf_init(&documents, arena, 128U);
+    (void)sbuf_put_tag_len(&documents, 2U, name.len);
+    (void)sbuf_put(&documents, name.ptr, name.len);
+    ok = !documents.oom && sbuf_put_tag_len(target, 3U, documents.len) && sbuf_put(target, documents.buf, documents.len);
+    sbuf_free(&documents);
+  }
   if (ok && has_token) {
     ok = sbuf_put_tag_len(target, 4U, raw_token.len) && sbuf_put(target, raw_token.ptr, raw_token.len);
   }
@@ -20801,7 +20823,9 @@ static uint32_t wc_listen_document_target(const femu_json_val_t *add, femu_arena
 
 /* WebChannel carries the ProtoJSON form of a ListenRequest. Share the existing
  * protobuf stream and reject target or resume features this adapter cannot serve. */
-uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena, femu_slice_t *out, femu_slice_t *project) {
+uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena, femu_slice_t *out, femu_slice_t *project,
+                                          const char **id_error) {
+  *id_error = NULL;
   femu_json_val_t root;
   femu_json_err_t error = femu_json_parse(json, arena, &root);
   if (error == FEMU_JSON_ERR_OOM) return FEMU_GRPC_RESOURCE_EXHAUSTED;
@@ -20828,16 +20852,18 @@ uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena,
     (void)sbuf_put(&request, db->u.str_val.ptr, db->u.str_val.len);
   }
   if (rem) {
-    if (rem->kind != FEMU_JSON_INT64 || rem->u.int64_val <= 0 || rem->u.int64_val > INT32_MAX) {
+    int64_t target_id;
+    if (!wc_listen_int32(rem, &target_id)) {
+      *id_error = "removeTarget must be an int32";
       status = FEMU_GRPC_INVALID_ARGUMENT;
     } else {
       (void)sbuf_put_byte(&request, 24U);
-      (void)sbuf_put_varint(&request, (uint64_t)rem->u.int64_val);
+      (void)sbuf_put_varint(&request, (uint64_t)target_id);
     }
   } else {
     svc_buf_t target;
     sbuf_init(&target, arena, 128U);
-    status = wc_listen_document_target(add, arena, &target);
+    status = wc_listen_document_target(add, arena, &target, id_error);
     if (status == FEMU_GRPC_OK) {
       (void)sbuf_put_tag_len(&request, 2U, target.len);
       (void)sbuf_put(&request, target.buf, target.len);
