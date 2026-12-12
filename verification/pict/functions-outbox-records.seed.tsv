@@ -1,0 +1,8 @@
+Profile	Phase	Tasks
+strict	empty	absent
+emulator	empty	present
+strict	running	present
+emulator	pending	present
+strict	retry	present
+emulator	running_again	absent
+strict	complete	present
