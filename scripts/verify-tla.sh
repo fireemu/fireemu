@@ -448,8 +448,10 @@ schedule_tlc FunctionsJsonBatch "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsJsonBatch partial Atomic
 schedule_tlc FunctionsRetryDefaults "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsRetryGaps "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionsUnserved "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsRetryDefaults zero Policy
 schedule_tlc_violation FunctionsRetryGaps early Schedule
+schedule_tlc_violation FunctionsUnserved worker Publication
 schedule_tlc FunctionsPublishIds "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsPublishIds refused Position
 schedule_tlc FunctionsTaskManualState "$TLC_WORKERS_LIGHT"
