@@ -307,6 +307,7 @@ harness verification/cbmc/verify_fs_query_cardinality.c proof_fs_query_cardinali
 harness verification/cbmc/verify_create_collection_path.c proof_create_collection_path 0 "" "--unwind 13 --unsigned-overflow-check"
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_context 0 "" "--unwind 17 --unsigned-overflow-check"
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_method 0 "" "--unwind 34 --unsigned-overflow-check"
+harness verification/cbmc/verify_control_browser_refusal.c proof_control_browser_refusal 0 "-Inative/pubsub -Inative/ui" "--unsigned-overflow-check --unwind 52 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_appcheck_ui_summary.c proof_appcheck_ui_summary 0 "" "--unwind 2"
 
 # Firestore's index accounting arithmetic (native/services/femu_fs_index_charge.h): saturation, entry sizes, the
