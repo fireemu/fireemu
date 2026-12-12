@@ -134,7 +134,7 @@ UI_SRCS := native/ui/femu_ui.c native/ui/femu_ui_assets.c native/ui/generated/fe
 LIB_SRCS += $(UI_SRCS)
 CPPFLAGS += -Inative/ui
 
-.PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test diff-test-firestore-pipeline bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
+.PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test diff-test-firestore-pipeline diff-test-public-rest bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
 
 # ASan+UBSan build of the full test suite (any report aborts the run).
 SAN_CFLAGS ?= -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -260,6 +260,20 @@ diff-test: build/femu_cli
 diff-test-firestore-pipeline: build/femu_cli
 	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
 	python3 test/differential/firestore_standard_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+
+# Use the same Rust checkout for the executable, fixtures and Functions SDK.
+diff-test-public-rest: build/femu_cli
+	@test -n "$(FEMU_REFERENCE_REPO)" && test -x "$(FEMU_REFERENCE_REPO)/target/debug/fireemu" || { echo "Set FEMU_REFERENCE_REPO to a Rust checkout with a debug fireemu build" >&2; exit 1; }
+	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
+	for name in control_browser_refusal firestore_rest_names firestore_rest_value_errors storage_copy_generation; do \
+		python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
+	done; \
+	python3 test/differential/firestore_batch_write.py build/femu_cli "$$rust" --conformance "$$repo/conformance"; \
+	python3 test/differential/firestore_query_diagnostics.py build/femu_cli "$$rust" "$$repo"; \
+	python3 test/differential/cli_auth_phone_accounts.py --native build/femu_cli --reference "$$rust"; \
+	python3 test/differential/cli_auth_shared_phone_writes.py --native build/femu_cli --reference "$$rust"; \
+	python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli; \
+	python3 test/differential/functions_ui_history.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"
 
 bench: build/femu_cli
 	sh scripts/run-bench.sh
