@@ -191,6 +191,7 @@ harness verification/cbmc/verify_storage_auth.c proof_storage_replay_prefix 0 ""
 harness verification/cbmc/verify_storage_auth.c proof_storage_patch_blank_position 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_worker_logs.c proof_functions_worker_log_retention 0 "" \
   "--object-bits 12 --unwind 5 --memory-leak-check --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_functions_activity.c proof_functions_activity 0 "" "--object-bits 12 --unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_ui_history.c proof_functions_ui_history_retention 0 "" \
   "--object-bits 12 --unwind 5 --memory-leak-check --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_functions.c proof_functions_dotenv_space_width 0 "" "--object-bits 12 --unwind 6"
