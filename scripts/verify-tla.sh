@@ -286,6 +286,9 @@ schedule_tlc ListenRefresh "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenRefresh Overbook Credit
 schedule_tlc_violation ListenRefresh Reorder Ordered
 schedule_tlc_violation ListenRefresh Leak Retained
+schedule_tlc ListenIds "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ListenIds highest FirstFree
+schedule_tlc_violation ListenIds forget Ownership
 schedule_tlc ListenCoalescing "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenCoalescing Forget FinalValue
 schedule_tlc_violation ListenCoalescing Mix Snapshot
@@ -293,12 +296,17 @@ schedule_tlc_violation ListenCoalescing Revive Cancelled
 schedule_tlc StorageUploadType "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageUploadType late RuleInput
 schedule_tlc_violation StorageUploadType stale FinalizedType
+schedule_tlc_violation StorageUploadType lost StoredType
+schedule_tlc_violation StorageUploadType untagged Admission
 schedule_tlc ControlPortPick "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ControlPortPick admit Fresh
 schedule_tlc_violation ControlPortPick drop Retained
 schedule_tlc AuthMfaBatch "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthMfaBatch overwrite Retained
 schedule_tlc_violation AuthMfaBatch priority Priority
+schedule_tlc AuthBatchDecode "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthBatchDecode EarlyWrite Retained
+schedule_tlc_violation AuthBatchDecode SkipTime Validated
 schedule_tlc StorageMetadataBlank "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageMetadataBlank accept ParseFirst
 schedule_tlc_violation StorageMetadataBlank publish NoPublication
