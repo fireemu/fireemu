@@ -1,0 +1,4 @@
+Transport: webchannel, grpc
+Profile: emulator, strict
+Sequence: grow, full, overflow, reuse
+Order: sequential, shuffled
