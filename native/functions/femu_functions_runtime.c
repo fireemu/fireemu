@@ -287,7 +287,7 @@ struct femu_fn_runtime {
   bool ever_discovered;
   bool shutting_down;
   bool startup_failed;
-  char startup_err[256];
+  char startup_err[FEMU_FN_STARTUP_ERROR_CAP];
 
   /* Worker IPC write queue (`stdin_fd`) */
   uint8_t *ipc_wbuf;
@@ -1239,7 +1239,7 @@ static bool rt_refuse_callable_app_check(const femu_fn_runtime_t *rt,
              (int)(instr->u.str_val.len > 160U ? 160U : instr->u.str_val.len), (const char *)instr->u.str_val.ptr);
     return true;
   }
-  char names[96]; /* keeps the whole message within the 256-byte startup error */
+  char names[96]; /* keeps the whole message within the startup error buffer */
   size_t used = 0U;
   bool any = false;
   names[0] = '\0';
@@ -1566,7 +1566,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
         jport->u.int64_val <= 65535 && jman && jman->kind == FEMU_JSON_OBJECT) {
       femu_slice_t man_json;
       if (femu_json_write(jman, &arena, &man_json) == FEMU_JSON_OK) {
-        char merr[256] = {0};
+        char merr[FEMU_FN_STARTUP_ERROR_CAP] = {0};
         femu_fn_registry_t next_reg;
         femu_fn_registry_init(&next_reg);
         if (rt_load_worker_manifest(rt, &next_reg, man_json, merr, sizeof(merr)) &&

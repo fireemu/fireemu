@@ -5,6 +5,7 @@
 #include "femu_functions.h"
 #include "femu_calendar_zone.h"
 #include "femu_functions_task_lookup.h"
+#include "femu_fn_schedule_limits.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -2510,6 +2511,9 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
     goto fail;
   }
 
+  const char *refusal = NULL;
+  /* A later definition can reallocate the registry before validation finishes. */
+  uint32_t refused_index = 0U;
   for (size_t i = 0U; i < fns_arr->u.array_val.count; i++) {
     if (reg->count >= FEMU_FN_MAX_FUNCTIONS) {
       fn_set_err(err_buf, err_cap, "too many functions in manifest");
@@ -2768,6 +2772,16 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
               def->schedule_expr, def->schedule_tz, &def->schedule, err_buf, err_cap)) {
         goto fail;
       }
+      if (refusal == NULL) {
+        const double seconds = fn_task_number(fn_jget(trig, "retryConfig"), "maxRetrySeconds", 0.0);
+        const femu_fn_schedule_retry_t retry = def->schedule_retry;
+        const uint8_t reason = femu_fn_schedule_refusal(strict, retry.retry_count, isfinite(seconds) && trunc(seconds) != seconds,
+                                                       retry.min_backoff_seconds, retry.max_backoff_seconds);
+        if (reason == 1U) refusal = "invalid retry count. The retry_count must be a positive integer less than 5: invalid argument";
+        if (reason == 2U) refusal = "retryConfig.max_retry_duration.nanos cannot be set: invalid argument";
+        if (reason == 3U) refusal = "retryConfig.min_backoff_duration must be less than or equal to retryConfig.max_backoff_duration: invalid argument";
+        refused_index = reg->count;
+      }
       def->has_last_scheduled = true;
       def->last_scheduled_ms = anchor_now_ms;
     } else {
@@ -2778,6 +2792,11 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
   }
 
   if (!fn_read_ignored(reg, &root, &arena, err_buf, err_cap)) goto fail;
+  if (refusal != NULL) {
+    fn_set_err(err_buf, err_cap, "manifest: function \"%s\": Cloud Scheduler refuses this schedule's job (HTTP 400 INVALID_ARGUMENT): %s",
+               reg->defs[refused_index].name, refusal);
+    goto fail;
+  }
   femu_arena_destroy(&arena);
   return true;
 
