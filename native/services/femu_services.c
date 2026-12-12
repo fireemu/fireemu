@@ -14375,24 +14375,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_slice_eq(rp.custom_method, femu_slice_from_cstr("commit")) &&
         rp.segment_count == 6U) {
       femu_json_val_t jbody;
-      femu_json_err_t jerr = femu_json_parse(req->body, arena, &jbody);
-      if (jerr == FEMU_JSON_ERR_MAX_DEPTH) {
-        /* A Firestore map occupies three JSON levels. Inspect enough of a refused
-         * Commit to name the property crossing the value-depth limit. */
-        enum { DIAGNOSTIC_DEPTH = 6U + 3U * (FEMU_MAX_NESTING_DEPTH + 1U) };
-        _Static_assert(DIAGNOSTIC_DEPTH <= FEMU_JSON_HARD_MAX_DEPTH, "Commit diagnostic stays within the JSON parser limit");
-        femu_json_parse_opts_t diagnostic = {DIAGNOSTIC_DEPTH, false};
-        femu_json_err_t retry = femu_json_parse_ex(req->body, arena, diagnostic, &jbody, NULL);
-        bool oom = retry == FEMU_JSON_ERR_OOM;
-        if (retry == FEMU_JSON_OK && jbody.kind == FEMU_JSON_OBJECT) {
-          const femu_json_val_t *writes = femu_json_object_get(&jbody, femu_slice_from_cstr("writes"));
-          if (writes && writes->kind == FEMU_JSON_ARRAY) {
-            const char *problem = fs_writes_value_problem(writes, arena, &oom);
-            if (problem) fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
-          }
-        }
-        if (oom) jerr = FEMU_JSON_ERR_OOM;
-      }
+      /* Commit adds six JSON levels around a scalar and three per nested map or array. Leave room for the first rejected value so the field decoder can report its path. */
+      enum { COMMIT_JSON_DEPTH = 6U + 3U * (FEMU_MAX_NESTING_DEPTH + 1U) };
+      _Static_assert(COMMIT_JSON_DEPTH <= FEMU_JSON_HARD_MAX_DEPTH, "Commit must stay within the JSON parser limit");
+      const femu_json_parse_opts_t opts = {COMMIT_JSON_DEPTH, false};
+      femu_json_err_t jerr = femu_json_parse_ex(req->body, arena, opts, &jbody, NULL);
       if (jerr == FEMU_JSON_ERR_OOM) {
         return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
