@@ -185,6 +185,12 @@ static size_t json_format_f64(double v, char out[FEMU_JSON_F64_MAX_BYTES], bool 
   long length = (long)nd;
   long kk = e10 + 1L;
   long k = kk - length;
+  /* Rust Debug rounds an exact tie away from zero. For p = -k > 0, a binary fraction scaled by 10^p is a half-integer exactly when scaling it by 2^p gives a half-integer, since 5^p is odd.
+   * The scaled value then ends in 2.5 or 7.5, so ties-to-even needs a correction only for 2.5. The power-of-two scaling is exact. */
+  if (femu_attributes_tie_candidate(attributes, k, (uint8_t)digits[nd - 1U])) {
+    double whole;
+    if (modf(ldexp(fabs(v), (int)-k), &whole) == 0.5) digits[nd - 1U] = '3';
+  }
   size_t n = 0U;
   if (signbit(v)) out[n++] = '-';
   if (k >= 0 && kk <= 16) {
