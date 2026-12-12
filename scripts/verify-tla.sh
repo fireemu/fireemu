@@ -346,9 +346,13 @@ schedule_tlc_violation CliTomlNumber collapse CorrectResult
 schedule_tlc CliAuthFileAttributes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthFileAttributes raw Canonical
 schedule_tlc_violation CliAuthFileAttributes partial Preserved
+schedule_tlc_violation CliAuthFileAttributes oversize Size
 schedule_tlc StorageEventData "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageEventData omit_delete EventOrder
 schedule_tlc_violation StorageEventData early_payload EventMetadata
+schedule_tlc_violation StorageEventData silent_mint TokenUpdate
+schedule_tlc FirestorePartitionUnary "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePartitionUnary skip IndexBeforePage
 schedule_tlc RtdbRegexRuns "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbRegexRuns fixedTarget SameSubset
 schedule_tlc_violation RtdbRegexRuns missingEnd SameSubset

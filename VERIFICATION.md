@@ -798,3 +798,7 @@ CliTomlNumber models the preservation of numeric kinds up to configuration valid
 StorageEventData checks the event order on replacement and the choice of metadata. The public fixture compares the SDK-visible events and their dates for the two trigger generations. Trace context is outside this model.
 
 FemuRtdbRuns proves properties of interval projections. RtdbRegexRuns compares the union of projected runs to explicit subsets in a finite model. The four bounded harnesses exercise alignment, shape, merging and target selection on production code. Agreement on the 56,790-file rules corpus is independent of the remaining decisions in the expression fixtures.
+
+The Auth file reader accepts attribute JSON up to its own depth limit. A private store record adds one enclosing level. The public request parser keeps its existing limit. The file model also checks refusal on reimport if canonical escaping expands a previously valid input beyond the byte limit.
+
+FirestorePartitionUnary checks that REST partition queries validate the request and enforce index requirements before producing a page. Its bounded decision checks do not cover the gRPC implementation. StorageEventData also models the first metadata update on a Firebase read of an object created through the GCS interface.
