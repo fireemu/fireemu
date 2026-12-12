@@ -18,6 +18,7 @@
 #include "femu_storage_version_target.h"
 #include "femu_storage_entry.h"
 #include "femu_storage_copy_empty.h"
+#include "femu_storage_optional_text.h"
 #include "femu_storage_list_cursor.h"
 
 #include <ctype.h>
@@ -3664,6 +3665,8 @@ typedef struct {
   bool empty_content_disposition;
   femu_slice_t content_encoding;
   femu_slice_t content_language;
+  bool has_content_encoding;
+  bool has_content_language;
   femu_slice_t cache_control;
   femu_slice_t crc32c_b64;
   femu_slice_t md5_b64;
@@ -3779,9 +3782,11 @@ static bool se_extract_download_tokens(femu_arena_t *arena, se_obj_meta_t *m) {
   return femu_sbuf_finish_arena(&b, &m->download_tokens);
 }
 
-static void se_load_str(const femu_json_val_t *jobj, const char *key, femu_slice_t *out) {
+static bool se_load_str(const femu_json_val_t *jobj, const char *key, femu_slice_t *out) {
   const femu_json_val_t *v = femu_json_object_get(jobj, femu_slice_from_cstr(key));
-  if (v != NULL && v->kind == FEMU_JSON_STRING) *out = v->u.str_val;
+  if (v == NULL || v->kind != FEMU_JSON_STRING) return false;
+  *out = v->u.str_val;
+  return true;
 }
 
 static bool se_load_flag(const femu_json_val_t *jobj, const char *key) {
@@ -3820,8 +3825,8 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
     out->content_type = marked_empty ? femu_slice_from_cstr("") : ct;
   }
   se_load_str(jobj, "contentDisposition", &out->content_disposition);
-  se_load_str(jobj, "contentEncoding", &out->content_encoding);
-  se_load_str(jobj, "contentLanguage", &out->content_language);
+  out->has_content_encoding = se_load_str(jobj, "contentEncoding", &out->content_encoding);
+  out->has_content_language = se_load_str(jobj, "contentLanguage", &out->content_language);
   se_load_str(jobj, "cacheControl", &out->cache_control);
   out->empty_content_disposition = se_load_flag(jobj, "gcsEmptyContentDisposition");
   out->gcs_empty_cache_control = se_load_flag(jobj, "gcsEmptyCacheControl");
@@ -3924,8 +3929,8 @@ static bool se_serialize_stored(const se_obj_meta_t *m, femu_arena_t *arena, fem
   se_put_u64_field(&b, "size", m->size);
   se_put_field(&b, "contentType", m->content_type);
   se_put_opt_field(&b, "contentDisposition", m->content_disposition);
-  se_put_opt_field(&b, "contentEncoding", m->content_encoding);
-  se_put_opt_field(&b, "contentLanguage", m->content_language);
+  if (m->has_content_encoding) se_put_field(&b, "contentEncoding", m->content_encoding);
+  if (m->has_content_language) se_put_field(&b, "contentLanguage", m->content_language);
   se_put_opt_field(&b, "cacheControl", m->cache_control);
   /* Keep the historical marker name so old snapshots and newly written records have the same format. */
   if (m->content_type.len == 0U) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentType\":true");
@@ -3966,12 +3971,12 @@ static bool se_firebase_json(const se_obj_meta_t *m, femu_arena_t *arena, femu_s
   se_put_field(&b, "crc32c", m->crc32c_b64);
   se_put_field(&b, "etag", se_etag(arena, m));
   se_put_field(&b, "contentEncoding",
-               m->content_encoding.len > 0U ? m->content_encoding : femu_slice_from_cstr("identity"));
+               m->has_content_encoding ? m->content_encoding : femu_slice_from_cstr("identity"));
   se_put_opt_field(&b, "downloadTokens", m->download_tokens);
   se_put_custom(&b, m, false);
   se_put_opt_field(&b, "cacheControl", m->cache_control);
   if (m->empty_content_disposition || m->content_disposition.len > 0U) se_put_field(&b, "contentDisposition", m->content_disposition);
-  se_put_opt_field(&b, "contentLanguage", m->content_language);
+  if (m->has_content_language) se_put_field(&b, "contentLanguage", m->content_language);
   (void)femu_sbuf_put_byte(&b, '}');
   return femu_sbuf_finish_arena(&b, out_json);
 }
@@ -4059,8 +4064,8 @@ static bool se_gcs_json(const se_obj_meta_t *m, femu_slice_t host, femu_arena_t 
   se_put_custom(&b, m, true);
   if (m->gcs_empty_cache_control || m->cache_control.len > 0U) se_put_field(&b, "cacheControl", m->cache_control);
   if (m->empty_content_disposition || m->content_disposition.len > 0U) se_put_field(&b, "contentDisposition", m->content_disposition);
-  se_put_opt_field(&b, "contentEncoding", m->content_encoding);
-  se_put_opt_field(&b, "contentLanguage", m->content_language);
+  if (m->has_content_encoding) se_put_field(&b, "contentEncoding", m->content_encoding);
+  if (m->has_content_language) se_put_field(&b, "contentLanguage", m->content_language);
   (void)femu_sbuf_put_byte(&b, '}');
   return femu_sbuf_finish_arena(&b, out_json);
 }
@@ -5348,8 +5353,14 @@ static const char *se_apply_patch(se_ctx_t *c,
         kind == SE_PATCH_COPY, kind == SE_PATCH_UPLOAD, disposition != NULL && disposition->kind == FEMU_JSON_STRING,
         m->content_disposition.len);
   }
-  se_patch_text(doc, "contentEncoding", replace, &m->content_encoding);
-  se_patch_text(doc, "contentLanguage", replace, &m->content_language);
+  const femu_json_val_t *encoding = se_patch_text(doc, "contentEncoding", replace, &m->content_encoding);
+  m->has_content_encoding = femu_storage_optional_text(
+      m->has_content_encoding, encoding != NULL, encoding != NULL && encoding->kind == FEMU_JSON_STRING,
+      replace, gcs_patch, m->content_encoding.len);
+  const femu_json_val_t *language = se_patch_text(doc, "contentLanguage", replace, &m->content_language);
+  m->has_content_language = femu_storage_optional_text(
+      m->has_content_language, language != NULL, language != NULL && language->kind == FEMU_JSON_STRING,
+      replace, gcs_patch, m->content_language.len);
   const femu_json_val_t *cache = se_patch_text(doc, "cacheControl", replace, &m->cache_control);
   if (cache != NULL || replace) {
     m->gcs_empty_cache_control = femu_storage_empty_header(
