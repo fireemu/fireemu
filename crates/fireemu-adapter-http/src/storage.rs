@@ -6319,6 +6319,7 @@ fn gcs_list(
             state,
             &b,
             &VersionsQuery {
+                trailing,
                 prefix: &prefix,
                 delimiter: &delimiter,
                 token: page_token.as_deref(),
@@ -6597,6 +6598,7 @@ pub fn uses_match_glob(strict: bool, method: &str, path: &str, query: &str) -> b
 
 /// The parts of a versions listing that decide its page.
 struct VersionsQuery<'a> {
+    trailing: bool,
     prefix: &'a str,
     delimiter: &'a str,
     token: Option<&'a str>,
@@ -6633,7 +6635,14 @@ fn list_versions_page(
     // profile keeps the single read of the store.
     let (entries, next) = if state.is_strict() {
         let scan = versions_scan(state, bucket, query, from.as_ref())?;
-        let next = scan.get(query.max).cloned();
+        // Resume at the whole group if the first marker belongs on the next page.
+        // An item cursor inside the group resumes after its prefix has already appeared.
+        let next = scan.get(query.max).map(|entry| match &entry.cursor {
+            VersionsCursor::Item { name, .. } if entry.emit_prefix => {
+                VersionsCursor::Prefix(name.clone())
+            }
+            cursor => cursor.clone(),
+        });
         let shown = scan[..scan.len().min(query.max)].to_vec();
         (shown, next)
     } else {
@@ -6666,9 +6675,12 @@ fn list_versions_page(
     let mut items = Vec::new();
     let mut prefixes = Vec::new();
     for entry in &entries {
-        match entry {
+        match &entry.cursor {
             VersionsCursor::Prefix(prefix) => prefixes.push(prefix.clone()),
             VersionsCursor::Item { name, generation } => {
+                if entry.emit_prefix {
+                    prefixes.push(name.clone());
+                }
                 // A generation deleted since the scan leaves the page and nothing else does.
                 let found = ObjectName::try_new(name)
                     .ok()
@@ -6693,6 +6705,13 @@ fn list_versions_page(
     Ok(StorageResponse::json(200, &body))
 }
 
+#[derive(Clone)]
+struct ScannedVersion {
+    cursor: VersionsCursor,
+    /// The first generation of a marker shares its page slot with the prefix.
+    emit_prefix: bool,
+}
+
 /// Reads the generations under the prefix from `from` (or the start) on, a batch per lock
 /// acquisition, and keeps the entries the offsets and the glob accept (a folded prefix once), until
 /// they are one more than the page holds or the generations run out. The same scan as
@@ -6702,13 +6721,19 @@ fn versions_scan(
     bucket: &BucketName,
     query: &VersionsQuery<'_>,
     from: Option<&VersionsCursor>,
-) -> Result<Vec<VersionsCursor>, StorageResponse> {
+) -> Result<Vec<ScannedVersion>, StorageResponse> {
     let mut start: Option<(String, u64)> = match from {
         Some(VersionsCursor::Item { name, generation }) => Some((name.clone(), *generation)),
         Some(VersionsCursor::Prefix(prefix)) => Some((prefix.clone(), 0)),
         None => None,
     };
-    let mut entries: Vec<VersionsCursor> = Vec::new();
+    let mut entries = Vec::new();
+    let mut last_prefix = match from {
+        Some(VersionsCursor::Item { name, .. }) if query.trailing => {
+            fold_entry(query.prefix, query.delimiter, name)
+        }
+        _ => None,
+    };
     let mut matcher = query.glob.map(fireemu_core_storage::glob::Glob::matcher);
     loop {
         let batch = {
@@ -6750,19 +6775,29 @@ fn versions_scan(
                     Some(true) => {}
                 }
             }
-            let entry = match fold_entry(query.prefix, query.delimiter, name) {
-                Some(prefix) => {
-                    if entries.last() == Some(&VersionsCursor::Prefix(prefix.clone())) {
+            let folded = fold_entry(query.prefix, query.delimiter, name);
+            let mut emit_prefix = false;
+            let cursor = match folded {
+                Some(prefix) if !query.trailing || *name != prefix => {
+                    if last_prefix.as_ref() == Some(&prefix) {
                         continue;
                     }
+                    last_prefix = Some(prefix.clone());
                     VersionsCursor::Prefix(prefix)
                 }
-                None => VersionsCursor::Item {
-                    name: name.clone(),
-                    generation: *generation,
-                },
+                marker => {
+                    emit_prefix = marker.is_some() && marker != last_prefix;
+                    last_prefix = marker;
+                    VersionsCursor::Item {
+                        name: name.clone(),
+                        generation: *generation,
+                    }
+                }
             };
-            entries.push(entry);
+            entries.push(ScannedVersion {
+                cursor,
+                emit_prefix,
+            });
             if entries.len() > query.max {
                 return Ok(entries);
             }

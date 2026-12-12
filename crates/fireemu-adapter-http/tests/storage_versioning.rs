@@ -1520,3 +1520,40 @@ mod bucket_existence_properties {
         }
     }
 }
+
+#[test]
+fn versions_listing_preserves_trailing_generations_and_one_prefix_across_pages() {
+    for (trailing, child, size) in [
+        (true, true, 1),
+        (false, false, 10),
+        (true, true, 10),
+        (true, false, 2),
+        (false, false, 1),
+        (false, true, 2),
+    ] {
+        let (s, _) = state(TokenAcceptance::Verified);
+        set_versioning(&s, true);
+        let generations = upload_twice(&s, &["a", "dir/", "z"]);
+        if child {
+            upload(&s, "dir/child", "data");
+        }
+        let extra = format!("&delimiter=%2F&includeTrailingDelimiter={trailing}&maxResults={size}");
+        if trailing && size == 1 {
+            let page = body(&call(
+                &s,
+                "GET",
+                &format!("/storage/v1/b/{BUCKET}/o?versions=true{extra}&startOffset=dir/"),
+                b"",
+            ));
+            assert_eq!(page["prefixes"][0], "dir/");
+            assert_eq!(gen(&page["items"][0]), generations["dir/"][0]);
+        }
+        let (items, prefixes) = versions_listing(&s, &extra);
+        assert_eq!(prefixes, ["dir/"], "{extra}");
+        assert_eq!(
+            items,
+            expected_versions(&generations, |name| trailing || name != "dir/"),
+            "{extra}"
+        );
+    }
+}
