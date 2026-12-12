@@ -2030,6 +2030,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_document_name_refusals(vo
     n = sf4_fill(rel, CAP, 0U, 'c', 1500U);
     (void)sf4_appendf(rel, CAP, n, "/d");
     CHECK(sf4_name_case(&c, rel, 200U, NULL));
+    (void)sf4_appendf(rel, CAP, n, "/..");
+    CHECK(sf4_name_case(&c, rel, 400U, "invalid parent: segment 1: identifier must not be '.' or '..'"));
     n = sf4_fill(rel, CAP, 0U, 'c', 1501U);
     (void)sf4_appendf(rel, CAP, n, "/d");
     CHECK(sf4_name_case(&c, rel, 400U, "The key path element kind is longer than 1500 bytes."));
@@ -2150,6 +2152,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_document_name_refusals(vo
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchGet", "", "owner", "{\"documents\":[\"not/a/valid/name/at/all/x\"]}", &rb) == 400U);
     CHECK(fsc_has(rb, "invalid parent: not/a/valid/name/at/all/x"));
     CHECK(sf4_name_case(&c, "", 400U, "invalid parent: path is empty"));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchGet", "", "owner", "{\"documents\":[\"projects/p1/databases/(default)/documents\"]}", &rb) == 400U);
+    CHECK(fsc_has(rb, "invalid parent: projects/p1/databases/(default)/documents is not a document name"));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchGet", "", "owner", "{\"documents\":[\"projects/p1/databases/(default)/invalid/documents/a\"]}", &rb) == 400U);
+    CHECK(fsc_has(rb, "invalid parent: projects/p1/databases/(default)/invalid/documents/a"));
     sf_close(&c);
   }
   free(text);

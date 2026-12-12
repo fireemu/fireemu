@@ -48,6 +48,11 @@ def observe(binary, profile, reference, rows):
             for n in (8191, 8192, 8193):
                 relative = "é" + "x" * (n - len(RESOURCE) - 3)
                 observations[method, "echo", n] = operation(host, method, relative)
+        for name in ("", "projects", "projects/", RESOURCE, RESOURCE + "x",
+                     RESOURCE.replace("/documents", "/invalid/documents") + "/a/b",
+                     RESOURCE.replace("/documents", "/invalid/documents") + "/a"):
+            observations["BatchGet", "parent", name] = request(host, "POST", DOCS + ":batchGet", {"documents": [name]})
+        observations["BatchGet", "collection-limit"] = operation(host, "BatchGet", "c" * 1500 + "/..")
         rng = random.Random(154)
         for i in range(16):
             rel = "x/é/" * rng.randrange(6) + "items/" + rng.choice([".", "..", "__reserved__", "ø" * 751])
