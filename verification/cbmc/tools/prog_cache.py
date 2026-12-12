@@ -92,8 +92,8 @@ def commands(out):
     return jobs
 
 
-def scan(out, ordered, missing, cached):
-    paths = [out / "prog" / name for name in missing]
+def scan(out, run_dir, ordered, missing, cached):
+    paths = [run_dir / name for name in missing]
     tables = []
     for scanner in SCANNERS:
         rows = dict(cached) if scanner == SCANNERS[0] else dict.fromkeys(cached, b"")
@@ -114,7 +114,7 @@ def scan(out, ordered, missing, cached):
     return first
 
 
-def run(out, cache, lock_fd):
+def run(out, cache, run_dir, lock_fds):
     jobs = commands(out)
     identity = environment() if cache is not None else None
     keys = {}
@@ -129,8 +129,8 @@ def run(out, cache, lock_fd):
             if receipt:
                 sizes[name], cached[name] = receipt
                 return 0
-        with (out / "prog" / name).open("wb+") as stream:
-            status = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, pass_fds=(lock_fd,)).returncode
+        with (run_dir / name).open("xb+") as stream:
+            status = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, pass_fds=lock_fds).returncode
             stream.seek(0)
             sizes[name] = subprocess.check_output(["wc", "-c"], stdin=stream).rstrip()
         return status
@@ -151,13 +151,17 @@ def run(out, cache, lock_fd):
         locale.setlocale(locale.LC_COLLATE, "")
         ordered = sorted(jobs, key=locale.strxfrm)
         missing = [name for name in ordered if name not in cached]
-        clean = scan(out, ordered, missing, cached)
+        clean = scan(out, run_dir, ordered, missing, cached)
         if clean is None:
             return 2
         if identity and environment() != identity:
             raise ValueError("program scan tools changed during verification")
         if not clean:
             return 0
+
+        # Publish diagnostics before evidence. The shell retains all other SSA on early exit.
+        for name in missing:
+            (run_dir / name).replace(out / "prog" / name)
 
         def record(name):
             key = keys[name]
@@ -171,7 +175,7 @@ def run(out, cache, lock_fd):
 if __name__ == "__main__":
     directory = open_cache()
     try:
-        sys.exit(run(Path(sys.argv[1]), directory, int(sys.argv[2])))
+        sys.exit(run(Path(sys.argv[1]), directory, Path(sys.argv[2]), tuple(map(int, sys.argv[3:]))))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         sys.exit(f"run_prog: {exc}")
     finally:

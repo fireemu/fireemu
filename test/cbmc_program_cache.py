@@ -189,28 +189,41 @@ if not Path("release").exists():
         if failed:
             (case / "fail").touch()
         out = case / "output"
+        (out / "prog").mkdir(parents=True)
+        (out / "prog/obsolete.ssa").write_text(SUSPICIOUS)
+        previous = out / "prog/proof_m.ssa"
+        previous.write_text("old program")
+        shared = case / "shared"
+        shared.mkdir()
+        (shared / "prog").symlink_to(out / "prog")
+        other = case / "other/prog/proof_m.ssa"
+        other.parent.mkdir(parents=True)
+        os.link(previous, other)
         with subprocess.Popen(["bash", TOOLS / "run_prog.sh", out], cwd=case, env=environment(case, owner),
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as first:
             try:
                 assert select.select([first.stderr], [], [], 15)[0]
                 assert first.stderr.readline() == "scanning\n"
-                before = (out / "prog/proof_m.ssa").read_bytes()
                 (case / "m.c.h").write_text(DIRECT)
                 (case / "bad-program").touch()
                 (case / "alias").symlink_to(out)
-                second = subprocess.run(["bash", TOOLS / "run_prog.sh", case / "alias"], cwd=case,
-                                        env=environment(case, contender), text=True, capture_output=True, timeout=15)
-                assert second.returncode == 2 and "output directory is busy" in second.stderr, second
+                for alias in [case / "alias", shared]:
+                    second = subprocess.run(["bash", TOOLS / "run_prog.sh", alias], cwd=case,
+                                            env=environment(case, contender), text=True, capture_output=True, timeout=15)
+                    assert second.returncode == 2 and "output directory is busy" in second.stderr, second
                 independent = subprocess.run(["bash", TOOLS / "run_prog.sh", case / "other"], cwd=case,
                                              env=environment(case, contender), text=True, capture_output=True, timeout=15)
                 assert independent.returncode == 1 and "rc=7" in independent.stdout, independent
-                assert (out / "prog/proof_m.ssa").read_bytes() == before
+                assert previous.read_text() == "old program"
+                assert other.read_text() == DIRECT
                 (case / "m.c.h").write_text(BENIGN)
                 (case / "bad-program").unlink()
             finally:
                 (case / "release").touch()
                 _, errors = first.communicate(timeout=15)
         assert first.returncode == (2 if failed else 0), errors
+        assert previous.read_text() == BENIGN and other.read_text() == DIRECT
+        assert not list((out / "prog").glob(".run.*"))
         assert bool(list((case / CACHE).glob("*.ok"))) == (owner == "Cached" and not failed)
         assert len(run(case, contender, jobs="0")[1]) == 1
 

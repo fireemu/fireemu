@@ -1,11 +1,13 @@
 ------------------------- MODULE CbmcProgramCache -------------------------
-CONSTANTS PublishEarly, IgnoreKey, IgnoreLock
+CONSTANTS PublishEarly, IgnoreKey, IgnoreLock, SharedProgram
 
 Writers == {"first", "second", "other"}
 Keys == {"original", "changed"}
 Outputs == {"shared", "independent"}
 Key(w) == IF w = "other" THEN "changed" ELSE "original"
 Output(w) == IF w = "second" THEN "independent" ELSE "shared"
+\* Without private SSA files two different output directories can share the input to a scanner.
+ImageSlot(w) == IF SharedProgram THEN "shared" ELSE Output(w)
 Missing == [writer |-> "none", source |-> "none", complete |-> FALSE]
 Active == {"program", "scan", "scan2"}
 VARIABLES stage, image, cache, used
@@ -26,9 +28,9 @@ Begin(w) ==
 Advance(w, step, destination) ==
   /\ stage[w] = step
   /\ stage' = [stage EXCEPT ![w] = destination]
-  /\ image' = IF step = "program" THEN [image EXCEPT ![Output(w)] = w] ELSE image
+  /\ image' = IF step = "program" THEN [image EXCEPT ![ImageSlot(w)] = w] ELSE image
   /\ cache' = IF destination = "published" \/ (PublishEarly /\ destination = "scan2")
-               THEN [cache EXCEPT ![Key(w)] = [writer |-> w, source |-> image[Output(w)], complete |-> destination = "published"]]
+               THEN [cache EXCEPT ![Key(w)] = [writer |-> w, source |-> image[ImageSlot(w)], complete |-> destination = "published"]]
                ELSE cache
   /\ UNCHANGED used
 

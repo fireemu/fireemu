@@ -11,13 +11,28 @@ cd "$repo" || exit 2
 [ -x /usr/bin/clang ] && export PATH="/usr/bin:$PATH"
 # Hold the directory lock through generation, both scans and final reporting. Aliases share the same inode.
 exec 9< "$out" || exit 2
+exec 8< "$out/prog" || exit 2
 python3 -I -c '
 import fcntl, sys
 try:
-    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for fd in (9, 8):
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit("run_prog: output directory is busy")
 ' || exit 2
+# Both modes scan fresh files only. Preserve diagnostic SSA on failure without truncating pre-existing links.
+run_dir=$(mktemp -d "$out/prog/.run.XXXXXX") || exit 2
+save_programs() {
+  local status=$?
+  shopt -s nullglob
+  local files=("$run_dir"/*.ssa)
+  if [ "${#files[@]}" -gt 0 ]; then
+    mv -f "${files[@]}" "$out/prog/" || status=2
+  fi
+  rmdir "$run_dir" || status=2
+  exit "$status"
+}
+trap save_programs EXIT
 COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
 INC_FLAGS="-Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated -Inative/pubsub -Inative/rtdb"
 LIST=$out/jobs.txt
@@ -34,15 +49,15 @@ run_one() {
     printf '%s\0' "$@" ""
     return
   fi
-  "$@" > "$out/prog/$fn.ssa" 2>&1
-  echo "$fn rc=$? $(wc -c < "$out/prog/$fn.ssa")B"
+  "$@" > "$run_dir/$fn.ssa" 2>&1
+  echo "$fn rc=$? $(wc -c < "$run_dir/$fn.ssa")B"
 }
 if [ "${FEMU_CBMC_PROG_CACHE:-0}" = 1 ] && [ "${FEMU_VERIFY_NOCACHE:-0}" = 0 ]; then
   while IFS= read -r row; do run_one "$row" emit; done < "$LIST" |
-    python3 -I "$repo/verification/cbmc/tools/prog_cache.py" "$out" 9 || exit $?
+    python3 -I "$repo/verification/cbmc/tools/prog_cache.py" "$out" "$run_dir" 9 8 || exit $?
 else
   export -f run_one
-  export out COMMON_FLAGS INC_FLAGS PATH
+  export run_dir COMMON_FLAGS INC_FLAGS PATH
   # BSD xargs -I silently skipped seven rows longer than 255 bytes. Pass one complete record per process.
   tr '\n' '\0' < "$LIST" | xargs -0 -n 1 -P "${CBMC_PROG_JOBS:-4}" bash -c 'run_one "$1"' _ > "$out/jobs.log"
   cat "$out/jobs.log"
@@ -52,11 +67,11 @@ else
     echo "run_prog: ${want}件のハーネスのうち、rc=0で終わったのは${done_ok}件" >&2
     exit 1
   fi
-  if ! python3 -I "$repo/verification/cbmc/tools/scan.py" "$out"/prog/*.ssa > "$out/scan.tsv"; then
+  if ! python3 -I "$repo/verification/cbmc/tools/scan.py" "$run_dir"/*.ssa > "$out/scan.tsv"; then
     echo "run_prog: scan.py failed" >&2
     exit 2
   fi
-  if ! python3 -I "$repo/verification/cbmc/tools/scan2.py" "$out"/prog/*.ssa > "$out/scan2.tsv"; then
+  if ! python3 -I "$repo/verification/cbmc/tools/scan2.py" "$run_dir"/*.ssa > "$out/scan2.tsv"; then
     echo "run_prog: scan2.py failed" >&2
     exit 2
   fi
