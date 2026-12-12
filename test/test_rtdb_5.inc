@@ -1192,14 +1192,15 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_limits(void) {
   CHECK(rt5_do(db, "GET", "/c/x.json?download=a%22b%0D%0Ac%7F%C2%85d.txt", NULL, NULL) == 200U);
   CHECK(strcmp(femu_rtdb_response_header(&g_rt5_resp, "Content-Disposition"), "attachment; filename=\"abcd.txt\"") == 0);
   CHECK(strcmp(femu_rtdb_response_header(&g_rt5_resp, "Content-Type"), "application/octet-stream; charset=utf-8") == 0);
-  /* Query parameters: 64 distinct names are read, the 65th is refused. */
+  /* The reference ignores unknown query names on reads and writes beyond 64 distinct names. */
   static char many[2048];
   size_t at = (size_t)snprintf(many, sizeof(many), "/c/x.json?p0=1");
   for (unsigned i = 1U; i < 64U; i++) at += (size_t)snprintf(many + at, sizeof(many) - at, "&p%u=1", i);
   CHECK(rt5_send(db, false, "GET", many, at, NULL, NULL, 0U) == 200U);
   at += (size_t)snprintf(many + at, sizeof(many) - at, "&p64=1");
-  CHECK(rt5_refused(rt5_send(db, false, "GET", many, at, NULL, NULL, 0U), 400U, "Too many query parameters"));
-  CHECK(rt5_refused(rt5_send(db, false, "PUT", many, at, NULL, "1", 1U), 400U, "Too many query parameters"));
+  CHECK(rt5_send(db, false, "GET", many, at, NULL, NULL, 0U) == 200U && rt5_body_is("\"</script>\""));
+  CHECK(rt5_send(db, false, "PUT", many, at, NULL, "1", 1U) == 200U && rt5_body_is("1"));
+  CHECK(rt5_do(db, "GET", "/c/x.json", NULL, NULL) == 200U && rt5_body_is("1"));
   rt5_end(db);
 
   /* The strict profile lists the sizes as production does. */
@@ -1613,16 +1614,44 @@ static void rt5_parameter_counts(void) {
     tested++;
   }
   CHECK(fclose(rows) == 0 && tested >= 6U);
+  uint32_t seed = 27U;
+  for (size_t trial = 0U; trial < 32U; trial++) {
+    seed = (seed * 251U + 17U) % 65521U;
+    char target[2048] = "/items.json?shallow=true";
+    size_t used = strlen(target);
+    for (size_t i = 0U; i < seed % 200U; i++) {
+      int n = snprintf(target + used, sizeof(target) - used, "&&x%zu", i);
+      CHECK(n > 0 && (size_t)n < sizeof(target) - used);
+      used += (size_t)n;
+    }
+    CHECK(used + sizeof("&limitToFirst=1") <= sizeof(target));
+    memcpy(target + used, "&limitToFirst=1", sizeof("&limitToFirst=1"));
+    CHECK(rt5_do(db, "GET", target, NULL, NULL) == 200U && rt5_body_is("{\"a\":true}"));
+  }
   rt5_end(db);
 }
 
 static FEMU_TEST_NOINLINE void test_rtdb_5_request_table(void) {
   rt5_parameter_counts();
+  femu_rtdb_params_t params;
+  femu_slice_t path;
+  femu_arena_t small;
+  CHECK(femu_arena_init_bounded(&small, 16U, 16U));
+  CHECK(femu_rtdb_split_target(femu_slice_from_cstr("/a?&&"), &small, &path, &params));
+  CHECK(params.count == 0U && params.items == NULL);
+  CHECK(!femu_rtdb_split_target(femu_slice_from_cstr("/a?x&y&z"), &small, &path, &params));
+  CHECK(params.count == 0U && params.items == NULL);
+  femu_arena_destroy(&small);
   FILE *fp = rt1_open_corpus("request-table.tsv");
   static char line[4096];
   static uint8_t in[1024], want[1024];
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 64U * 1024U));
+  CHECK(femu_rtdb_split_target(femu_slice_from_cstr("/a?z=1&&a&%7A=2&"), &arena, &path, &params));
+  CHECK(femu_slice_eq(path, femu_slice_from_cstr("/a")) && params.count == 2U);
+  CHECK(femu_slice_eq(params.items[0].name, femu_slice_from_cstr("z")));
+  CHECK(femu_slice_eq(params.items[0].value, femu_slice_from_cstr("2")));
+  CHECK(femu_slice_eq(params.items[1].name, femu_slice_from_cstr("a")) && params.items[1].value.len == 0U);
   size_t durations = 0U, decodes = 0U, differ = 0U;
   while (fgets(line, sizeof(line), fp) != NULL) {
     line[strcspn(line, "\n")] = '\0';

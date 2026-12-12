@@ -1736,7 +1736,6 @@ static void dispatch(rest_call_t *call) {
   uint8_t *upper = (uint8_t *)femu_arena_alloc(call->arena, raw_method.len + 1U);
   femu_rtdb_params_t *params = (femu_rtdb_params_t *)femu_arena_alloc(call->arena, sizeof(*params));
   femu_slice_t raw_path;
-  bool too_many = false;
   if (upper == NULL || params == NULL) {
     answer_out_of_memory(call->response);
     return;
@@ -1746,12 +1745,8 @@ static void dispatch(rest_call_t *call) {
     upper[i] = (b >= (uint8_t)'a' && b <= (uint8_t)'z') ? (uint8_t)(b - 32U) : b;
   }
   femu_slice_t method = femu_slice_from_bytes(upper, raw_method.len);
-  if (!femu_rtdb_split_target(request->target, call->arena, &raw_path, params, &too_many)) {
-    if (too_many) {
-      answer_error(call->response, 400U, "Too many query parameters");
-    } else {
-      answer_out_of_memory(call->response);
-    }
+  if (!femu_rtdb_split_target(request->target, call->arena, &raw_path, params)) {
+    answer_out_of_memory(call->response);
     return;
   }
   uint8_t *ns = (uint8_t *)femu_arena_alloc(call->arena, FEMU_RTDB_NAMESPACE_MAX_BYTES);

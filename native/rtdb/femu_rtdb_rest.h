@@ -44,8 +44,6 @@
 #define FEMU_RTDB_REST_ARENA_MAX_BYTES ((size_t)2U * 1024U * 1024U * 1024U)
 /* The longest namespace name kept (a DNS name is at most 253 bytes; the reference keeps any length). */
 #define FEMU_RTDB_NAMESPACE_MAX_BYTES 253U
-/* The query parameters of one target (a target is at most the request head, 32 KiB). */
-#define FEMU_RTDB_REST_MAX_PARAMS 64U
 
 /* --- Namespaces (femu_rtdb_namespace.c) --- */
 
@@ -79,9 +77,9 @@ typedef struct {
   femu_slice_t value;
 } femu_rtdb_param_t;
 
-/* The decoded query parameters of a target, sorted by name, the last of a repeated name kept. */
+/* The decoded query parameters of a target, in first occurrence order, the last of a repeated name kept. */
 typedef struct {
-  femu_rtdb_param_t items[FEMU_RTDB_REST_MAX_PARAMS];
+  femu_rtdb_param_t *items;
   size_t count;
 } femu_rtdb_params_t;
 
@@ -98,10 +96,8 @@ bool femu_rtdb_escapes_well_formed(const uint8_t *text, size_t len);
 bool femu_rtdb_percent_decode(const uint8_t *text, size_t len, bool plus_is_space, femu_arena_t *arena,
                               femu_slice_t *out);
 
-/* `split_target`: the path of `target` in `*path` and its decoded parameters in `*params`. False when memory ran out
- * or the target holds more than FEMU_RTDB_REST_MAX_PARAMS parameters (`*too_many`). */
-bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice_t *path, femu_rtdb_params_t *params,
-                            bool *too_many);
+/* Store the raw path and decoded parameters in request-local storage. False on arena exhaustion. */
+bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice_t *path, femu_rtdb_params_t *params);
 
 /* The value of parameter `name`; false when it is absent. */
 bool femu_rtdb_param(const femu_rtdb_params_t *params, const char *name, femu_slice_t *value);
