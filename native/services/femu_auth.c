@@ -5052,14 +5052,15 @@ static const char *auth_batch_stored_factor_refusal(const femu_json_val_t *items
 
 static const char *auth_read_import_profile(const femu_json_val_t *row, auth_user_rec_t *rec,
                                             femu_slice_t *claims_text) {
-  if (!auth_opt_str(row, "localId", &rec->uid) || !auth_opt_str(row, "email", &rec->email) ||
-      !auth_opt_str(row, "phoneNumber", &rec->phone_number) || !auth_opt_str(row, "displayName", &rec->display_name) ||
+  if (!auth_opt_str(row, "localId", &rec->uid)) return "INVALID_ARGUMENT : localId must be a string";
+  if (rec->uid.len == 0U) return "localId is missing";
+  if (!auth_opt_str(row, "email", &rec->email)) return "INVALID_ARGUMENT : email must be a string";
+  if (!auth_opt_str(row, "phoneNumber", &rec->phone_number) || !auth_opt_str(row, "displayName", &rec->display_name) ||
       !auth_opt_str(row, "photoUrl", &rec->photo_url) || !auth_opt_str(row, "customAttributes", claims_text) ||
       !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
       !auth_opt_bool(row, "disabled", false, &rec->disabled)) {
     return "INVALID_ARGUMENT : a member has the wrong type";
   }
-  if (rec->uid.len == 0U) return "localId is missing";
   if (auth_utf16_units(rec->uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS || auth_has_control_character(rec->uid)) {
     return "invalid local id";
   }
@@ -5118,6 +5119,10 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   femu_slice_t claims_text;
   const char *profile_refusal = auth_read_import_profile(row, rec, &claims_text);
   if (profile_refusal != NULL) return profile_refusal;
+  if (rec->email.len == 0U) {
+    const femu_json_val_t *email = femu_json_object_get(row, femu_slice_from_cstr("email"));
+    if (email != NULL && email->kind == FEMU_JSON_STRING) return "email is invalid";
+  }
   if (claims_text.len > 0U && svc->profile.kind == FEMU_PROFILE_STRICT) {
     const char *claims_refusal = auth_strict_custom_claims(claims_text, arena, &rec->custom_claims);
     if (claims_refusal != NULL) return claims_refusal;
@@ -5475,20 +5480,19 @@ const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_
   return femu_sbuf_finish_arena(&output, out) ? NULL : "out of memory";
 }
 
-/* Why a row that parsed is still not imported, or NULL: its address (unless `shares_email`: production's import
- * takes an address another account holds, `allow_shared_email`) or federated identity belongs to another
- * account, or its uid exists and the request does not overwrite. */
+/* An active email owner takes precedence over the non-overwrite check. */
 static const char *auth_batch_row_conflict(const femu_cow_btree_t *tree,
                                            const auth_user_rec_t *rec,
                                            bool exists,
                                            bool allow_overwrite,
-                                           bool shares_email,
+                                           uint32_t email_mode,
                                            femu_arena_t *arena,
                                            char *why,
                                            size_t why_cap) {
   femu_slice_t owner;
-  if (!shares_email && rec->email.len > 0U && auth_index_names(tree, auth_email_key(arena, rec->email), &owner) &&
+  if (email_mode != FEMU_BATCH_EMAIL_SHARE && rec->email.len > 0U && auth_index_names(tree, auth_email_key(arena, rec->email), &owner) &&
       !femu_slice_eq(owner, rec->uid)) {
+    if (email_mode == FEMU_BATCH_EMAIL_SANITY) return "email exists in other account in database";
     snprintf(why, why_cap, "((Auth Emulator does not support importing duplicate email: %.*s))",
              (int)(rec->email.len > 320U ? 320U : rec->email.len), (const char *)rec->email.ptr);
     return why;
@@ -5560,7 +5564,17 @@ static bool auth_admin_batch_create(femu_services_t *svc,
     if (refusal == NULL) {
       oom = !load_user_by_uid(&staged, rec.uid, arena, &exists, &previous, NULL);
       if (oom) break;
-      refusal = auth_batch_row_conflict(&staged, &rec, exists, allow_overwrite || strict, strict, arena, why, sizeof(why));
+      femu_slice_t spelling = rec.email;
+      if (spelling.len > 0U) {
+        femu_slice_t key = auth_email_key(arena, spelling);
+        if (key.ptr == NULL) {
+          oom = true;
+          break;
+        }
+        rec.email = femu_slice_from_bytes(key.ptr + 6U, spelling.len);
+      }
+      uint32_t mode = femu_auth_batch_email_mode(strict, femu_slice_eq(spelling, rec.email), sanity, duplicates);
+      refusal = auth_batch_row_conflict(&staged, &rec, exists, allow_overwrite || strict, mode, arena, why, sizeof(why));
     }
     if (refusal == NULL) {
       const femu_json_val_t *factors = femu_json_object_get(&rows->u.array_val.items[i], femu_slice_from_cstr("mfaInfo"));
@@ -5598,7 +5612,7 @@ static bool auth_admin_batch_create(femu_services_t *svc,
     oom = exists && !auth_staged_remove_user(&staged, &previous, arena);
     /* An address another account holds: both are its owners from now on, the imported one the lookup's
      * (`add_email_owner`, store.rs 2016-2023). */
-    if (!oom && strict && rec.email.len > 0U && auth_email_taken(&staged, arena, rec.email, rec.uid)) {
+    if (!oom && rec.email.len > 0U && auth_email_taken(&staged, arena, rec.email, rec.uid)) {
       femu_slice_t active;
       if (auth_index_names(&staged, auth_email_key(arena, rec.email), &active)) {
         active = femu_svc_arena_dup(arena, active);

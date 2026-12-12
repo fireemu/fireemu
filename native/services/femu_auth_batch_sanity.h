@@ -33,4 +33,18 @@ static inline bool femu_auth_batch_provider_fits(size_t provider, size_t raw, si
   return provider < limit && raw <= limit - provider - 1U;
 }
 
+#define FEMU_BATCH_EMAIL_CONFLICT 0U
+#define FEMU_BATCH_EMAIL_SHARE 1U
+#define FEMU_BATCH_EMAIL_SANITY 2U
+
+/* Only an address already spelled in canonical form can collide with the emulator's active owner. */
+static inline uint32_t femu_auth_batch_email_mode(bool strict, bool canonical, bool sanity, bool duplicates)
+  _ensures((return == 1) == (strict || !canonical))
+  _ensures((return == 2) == (!strict && canonical && sanity && !duplicates))
+  _ensures((return == 0) == (!strict && canonical && (!sanity || duplicates)))
+{
+  if (strict || !canonical) return FEMU_BATCH_EMAIL_SHARE;
+  return sanity && !duplicates ? FEMU_BATCH_EMAIL_SANITY : FEMU_BATCH_EMAIL_CONFLICT;
+}
+
 #endif
