@@ -343,6 +343,8 @@ schedule_tlc_violation FunctionsAwaitOptions broker BrokerScope
 schedule_tlc_violation FunctionsAwaitOptions deadline DeadlineStatus
 schedule_tlc CliTomlNumber "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliTomlNumber collapse CorrectResult
+schedule_tlc AppCheckToml "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AppCheckToml reuse IndependentRows
 schedule_tlc CliAuthFileAttributes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthFileAttributes raw Canonical
 schedule_tlc_violation CliAuthFileAttributes partial Preserved

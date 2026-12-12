@@ -802,3 +802,7 @@ FemuRtdbRuns proves properties of interval projections. RtdbRegexRuns compares t
 The Auth file reader accepts attribute JSON up to its own depth limit. A private store record adds one enclosing level. The public request parser keeps its existing limit. The file model also checks refusal on reimport if canonical escaping expands a previously valid input beyond the byte limit.
 
 FirestorePartitionUnary checks that REST partition queries validate the request and enforce index requirements before producing a page. Its bounded decision checks do not cover the gRPC implementation. StorageEventData also models the first metadata update on a Firebase read of an object created through the GCS interface.
+
+AppCheckToml checks that array entries are independent. One bounded harness checks the two path components, and another checks two registrations, serialization and allocation failure with four nodes. With the same inputs the combined check took 20.43 seconds and the two independent checks took 1.29 seconds in total.
+
+The decimal midpoint check for Auth attribute files covers the mode, exponent and candidate digit in PAL and an eight-bit arithmetic model in CBMC. The conversion functions and the choice of the shortest digits rely on the platform and are tested at runtime. Run `make test-auth-attribute-numbers` to compare both writers directly.
