@@ -350,12 +350,12 @@ const char *femu_rtdb_response_header(const femu_rtdb_response_t *response, cons
 void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,
                            femu_rtdb_response_t *response);
 
-/* Recheck an existing anonymous stream against the current namespace and the write's logical time. */
+/* Recheck an anonymous stream with its original query, current namespace and the write's logical time. */
 bool femu_rtdb_rest_anonymous_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path,
-                                         int64_t now_ms);
+                                         const femu_rtdb_query_t *query, int64_t now_ms);
 
 /* Hooks run in the reactor while the request and its borrowed values are alive. prepare_stream is only called
- * for an authorized owner or unfiltered anonymous stream. The optional query is normalized and borrowed.
+ * for an authorized owner or anonymous stream. The optional query is normalized and borrowed.
  * A false return refuses the initial response. committed_set observes an ordinary PUT, DELETE or POST before
  * its response body is built. A push counts for unfiltered subscriptions containing that child. */
 typedef struct {

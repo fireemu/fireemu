@@ -13,7 +13,8 @@
   X(test_rtdb_7_stream_post) \
   X(test_rtdb_7_stream_patch) \
   X(test_rtdb_7_stream_filtered_owner) \
-  X(test_rtdb_7_stream_anonymous_rules)
+  X(test_rtdb_7_stream_anonymous_rules) \
+  X(test_rtdb_7_stream_filtered_anonymous)
 
 static void rt7_initial_stream_case(const char *profile, const char *view, const char *access, const char *method) {
   static const char owner[] = "Authorization: Bearer owner\r\n";
@@ -1199,12 +1200,15 @@ static void rt7_filtered_lifetime(void) {
   CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
   rt7_notify_write(&srv, "PUT", "/window/c/.priority.json?ns=demo-test", owner, "2", 200U);
   rt7_expect_update(&srv, fd, "/c/.priority", "2");
+  rt7_expect_update(&srv, public_fd, "/c/.priority", "2");
   rt7_notify_write(&srv, "PUT", "/window/c/v.json?ns=demo-test", owner, "1.0", 200U);
   CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
   rt7_notify_write(&srv, "PATCH", target, owner, "{\"c/v\":3}", 200U);
   rt7_expect_update(&srv, fd, "/", "{\"c\":{\".priority\":2,\"v\":3}}");
+  rt7_expect_update(&srv, public_fd, "/", "{\"c\":{\".priority\":2,\"v\":3}}");
   rt7_notify_write(&srv, "PUT", "/.json?ns=demo-test", owner, "{\"window\":{\"a\":4,\"b\":2,\"d\":3,\"e\":5}}", 200U);
   rt7_expect_update(&srv, fd, "/", "{\"b\":2,\"d\":3}");
+  rt7_expect_update(&srv, public_fd, "/", "{\"b\":2,\"d\":3}");
   CHECK(si_quiet(&srv, public_fd, 2, &closed) == 0U && !closed);
   close(fd);
   int plain = rt7_open_listener(&srv, target, owner, "{\"a\":4,\"b\":2,\"d\":3,\"e\":5}");
@@ -1301,7 +1305,7 @@ static void rt7_anonymous_rules_case(const char *profile_kind, const char *trigg
   bool cancelled = true;
   if (strcmp(trigger, "write") == 0) {
     rt7_notify_write(&srv, "PUT", "/watched/v.json?ns=demo-test", "", "2", 200U);
-    if (anonymous || opaque || as_owner) rt7_expect_update(&srv, fd, "/v", "2");
+    if (anonymous || opaque || as_owner || filtered) rt7_expect_update(&srv, fd, "/v", "2");
     cancelled = false;
   } else if (strcmp(trigger, "overlap") == 0) {
     rt7_notify_write(&srv, "PATCH", location, "", "{\"gate\":false,\"v\":2}", 200U);
@@ -1330,7 +1334,7 @@ static void rt7_anonymous_rules_case(const char *profile_kind, const char *trigg
     if (empty) rt7_notify_write(&srv, "PATCH", location, owner_empty ? owner : "", "{}", 200U);
     else rt7_notify_write(&srv, "PUT", settings, owner, rules, 200U);
   }
-  if (cancelled && (anonymous || opaque)) {
+  if (cancelled && (anonymous || opaque || filtered)) {
     /* The next bytes are a cancel, never the data that made this stream lose access. */
     rt7_expect_rules_end(&srv, fd, true, strict);
     rt7_notify_write(&srv, "GET", location, "", NULL, 401U);
@@ -1401,4 +1405,90 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_anonymous_rules(void) {
   }
   CHECK(fclose(rows) == 0 && count >= 40U);
   rt7_anonymous_cancel_queue();
+}
+
+static void rt7_filtered_anonymous_case(bool strict, bool query, const char *trigger) {
+  static const char owner[] = "Authorization: Bearer owner\r\n";
+  static const char settings[] = "/.settings/rules.json?ns=demo-test";
+  static const char target[] = "/rows.json?ns=demo-test";
+  static const char child[] = "/rows/b.json?ns=demo-test";
+  static const char stream[] = "/rows.json?ns=demo-test&orderBy=%22%24key%22&startAt=%22b%22&limitToFirst=2";
+  static const char public_rules[] = "{\"rules\":{\"rows\":{\".read\":true,\".write\":true}}}";
+  static const char query_rules[] =
+      "{\"rules\":{\"gate\":{\".write\":true},\"rows\":{\".read\":\"root.child('gate').val() === true && "
+      "query.orderByKey && query.startAt === 'b' && query.limitToFirst == 2\",\".write\":true}}}";
+  const char *rules = query ? query_rules : public_rules;
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false, false);
+  rt7_notify_write(&srv, "PUT", settings, owner, rules, 200U);
+  rt7_notify_write(&srv, "PUT", "/.json?ns=demo-test", owner,
+                   "{\"gate\":true,\"rows\":{\"a\":0,\"b\":1,\"c\":2,\"d\":3}}", 200U);
+  int fd = rt7_open_listener(&srv, stream, "", "{\"b\":1,\"c\":2}");
+  bool closed = false;
+  if (strcmp(trigger, "put") == 0) {
+    rt7_notify_write(&srv, "PUT", child, "", "4", 200U);
+    rt7_expect_update(&srv, fd, "/b", "4");
+  } else if (strcmp(trigger, "delete") == 0) {
+    rt7_notify_write(&srv, "DELETE", child, "", NULL, 200U);
+    rt7_expect_update(&srv, fd, "/", "{\"c\":2,\"d\":3}");
+  } else if (strcmp(trigger, "patch") == 0) {
+    rt7_notify_write(&srv, "PATCH", target, "", "{\"b\":4,\"c\":5}", 200U);
+    rt7_expect_update(&srv, fd, "/", "{\"b\":4,\"c\":5}");
+  } else if (strcmp(trigger, "rules") == 0) {
+    rt7_notify_write(&srv, "PUT", settings, owner, rules, 200U);
+    rt7_notify_write(&srv, "PUT", child, "", "4", 200U);
+    rt7_expect_update(&srv, fd, "/b", "4");
+    rt7_notify_write(&srv, "PUT", settings, owner,
+                     "{\"rules\":{\"rows\":{\".read\":\"query.limitToFirst == 3\"}}}", 200U);
+    rt7_expect_rules_end(&srv, fd, true, strict);
+  } else if (strcmp(trigger, "revoke") == 0) {
+    /* A single committed PATCH changes the permission and would change the visible window. */
+    rt7_notify_write(&srv, "PATCH", "/.json?ns=demo-test", owner, "{\"gate\":false,\"rows/b\":4}", 200U);
+    rt7_notify_write(&srv, "PUT", child, owner, "5", 200U);
+    rt7_expect_rules_end(&srv, fd, true, strict);
+  } else if (strcmp(trigger, "failSet") == 0 || strcmp(trigger, "failPatch") == 0) {
+    femu_rtdb_query_debug_fail_at(1U);
+    if (strcmp(trigger, "failSet") == 0) {
+      rt7_notify_write(&srv, "PUT", child, "", "4", 200U);
+    } else {
+      rt7_notify_write(&srv, "PATCH", target, "", "{\"b\":4}", 200U);
+    }
+    femu_rtdb_query_debug_fail_at(0U);
+    rt7_notify_write(&srv, "PUT", child, "", "5", 200U);
+    rt7_expect_rules_end(&srv, fd, false, strict);
+  } else {
+    if (strcmp(trigger, "outside") == 0) {
+      rt7_notify_write(&srv, "PUT", "/rows/a.json?ns=demo-test", "", "4", 200U);
+    } else if (strcmp(trigger, "foreign") == 0) {
+      rt7_notify_write(&srv, "PUT", "/rows/b.json?ns=demo-other", owner, "4", 200U);
+    } else {
+      CHECK(strcmp(trigger, "denied") == 0);
+      rt7_notify_write(&srv, "PUT", "/private.json?ns=demo-test", "", "4", 401U);
+    }
+    rt7_notify_write(&srv, "PUT", child, "", "5", 200U);
+    rt7_expect_update(&srv, fd, "/b", "5");
+  }
+  CHECK(si_quiet(&srv, fd, 2, &closed) == 0U);
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_7_stream_filtered_anonymous(void) {
+  FILE *rows = fopen("verification/pict/rtdb-sse-filtered-anonymous.tsv", "r");
+  CHECK(rows != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), rows) != NULL);
+  size_t count = 0U;
+  while (fgets(line, sizeof(line), rows) != NULL) {
+    char profile[16], permission[16], trigger[16];
+    CHECK(sscanf(line, "%15s %15s %15s", profile, permission, trigger) == 3);
+    bool strict = strcmp(profile, "strict") == 0;
+    bool query = strcmp(permission, "query") == 0;
+    CHECK(strict || strcmp(profile, "emulator") == 0);
+    CHECK(query || strcmp(permission, "public") == 0);
+    rt7_filtered_anonymous_case(strict, query, trigger);
+    count++;
+  }
+  CHECK(fclose(rows) == 0 && count > 0U);
 }

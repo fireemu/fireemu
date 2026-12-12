@@ -847,9 +847,9 @@ static bool may_read(const rest_call_t *call, const femu_rtdb_query_t *query, fe
 }
 
 bool femu_rtdb_rest_anonymous_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path,
-                                         int64_t now_ms) {
+                                         const femu_rtdb_query_t *query, int64_t now_ms) {
   rest_call_t read = {.db = db, .ns = ns, .path = *path, .now_ms = now_ms, .access = FEMU_RTDB_ACCESS_ANONYMOUS};
-  return may_read(&read, NULL, FEMU_RTDB_READ_STREAM);
+  return may_read(&read, query, FEMU_RTDB_READ_STREAM);
 }
 
 static void observe_read_permissions(const rest_call_t *call) {
@@ -1166,7 +1166,7 @@ static void answer_initial_stream(rest_call_t *call, const femu_rtdb_query_t *qu
   }
   bool anonymous = call->access == FEMU_RTDB_ACCESS_ANONYMOUS;
   if (response_within_limit(call) && call->observer != NULL && call->observer->prepare_stream != NULL && !priority &&
-      (call->access == FEMU_RTDB_ACCESS_OWNER || (anonymous && query == NULL))) {
+      (call->access == FEMU_RTDB_ACCESS_OWNER || anonymous)) {
     if (!call->observer->prepare_stream(call->observer->ctx, call->ns, &call->path, format, query, anonymous)) {
       answer_out_of_memory(response);
       return;

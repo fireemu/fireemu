@@ -1,0 +1,11 @@
+profile	permission	trigger
+emulator	public	put
+strict	query	put
+emulator	query	patch
+strict	query	rules
+emulator	query	revoke
+strict	public	outside
+emulator	query	denied
+strict	query	foreign
+emulator	query	failPatch
+emulator	query	failSet
