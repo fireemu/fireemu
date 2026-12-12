@@ -452,6 +452,7 @@ harness verification/cbmc/verify_fs_map_key_policy.c proof_fs_map_ascii_key 0 "-
 harness verification/cbmc/verify_fs_map_key_policy.c proof_fs_map_key_policy 0 "-DFEMU_SCALAR_SCANS" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fs_reference_diagnostic.c proof_fs_reference_diagnostic 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fs_exact_sum.c proof_fs_exact_sum 0 "" ""
+harness verification/cbmc/verify_storage_glob_cursor.c proof_storage_glob_cursor 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_storage_marker.c proof_storage_marker 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_functions_schedule_order.c proof_functions_schedule_order 0 "" "--object-bits 12 --unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_fs_create_bytes.c proof_fs_create_bytes 0 "" "--unwind 67 --unsigned-overflow-check"

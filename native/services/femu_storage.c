@@ -12,6 +12,7 @@
 #include "femu_storage_versions.h"
 #include "femu_storage_glob.h"
 #include "femu_storage_pal.h"
+#include "femu_storage_glob_cursor.h"
 #include "femu_storage_marker_pal.h"
 #include "femu_storage_upload_type.h"
 #include "femu_storage_event.h"
@@ -6073,7 +6074,9 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, co
       femu_utf8_step(cursor.name.ptr, cursor.name.len, prefix.len) != 0U) {
     last_prefix = se_fold(cursor.name, prefix, delimiter);
   }
-  bool resume = has_token && !versions && token.len >= prefix.len && memcmp(token.ptr, prefix.ptr, prefix.len) == 0;
+  bool in_prefix = has_token && token.len >= prefix.len && memcmp(token.ptr, prefix.ptr, prefix.len) == 0;
+  bool by_name;
+  bool resume = femu_storage_glob_cursor(versions, has_token, filter.glob != NULL, in_prefix, &by_name);
   while (li < live.count || oi < old.count) {
     se_found_t f;
     if (oi < old.count && (li >= live.count || femu_slice_cmp(old.items[oi].name, live.items[li].name) <= 0)) {
@@ -6096,7 +6099,8 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, co
     bool emit_prefix, marker;
     if (!femu_storage_marker_slot(folded.ptr != NULL, trailing, f.name.len == folded.len, seen, &emit_prefix, &marker)) continue;
     se_gcs_scan_entry_t e = {folded.ptr != NULL ? folded : f.name, emit_prefix, marker, f.generation, f.noncurrent};
-    if (resume && femu_slice_cmp(e.key, token) < 0) continue;
+    /* glob_scan starts at the original name. Only accepted entries contribute to last_prefix. */
+    if (resume && femu_slice_cmp(by_name ? f.name : e.key, token) < 0) continue;
     last_prefix = folded;
     entries[count++] = e;
     if ((uint64_t)count > max) break;
