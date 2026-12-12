@@ -28,7 +28,11 @@ def scenario(row):
         random.Random(793).shuffle(ids)
     requests = [add_target(i) for i in ids]
     if row["Sequence"] != "overflow":
-        requests.append(add_target(ids[-1], DOCUMENT + "-other"))
+        duplicate = ids[0] if row["Sequence"] == "full" else ids[-1]
+        requests.append(add_target(duplicate, DOCUMENT + "-other"))
+    if row["Sequence"] == "full":
+        # Exercise the final slot, then remove its now-absent ID before filling the table again.
+        requests.extend([{"removeTarget": ids[-1]}, {"removeTarget": ids[-1]}, add_target(ids[-1])])
     if row["Sequence"] in ("reuse", "grow"):
         requests.extend([{"removeTarget": ids[0]}, add_target(size + 1)])
     if row["Sequence"] in ("reuse", "overflow"):
@@ -43,8 +47,9 @@ def expected(requests):
     for item in requests:
         if "removeTarget" in item:
             target_id = item["removeTarget"]
-            active.remove(target_id)
-            events.append(("REMOVE", target_id))
+            if target_id in active:
+                active.remove(target_id)
+                events.append(("REMOVE", target_id))
             continue
         target_id = item["addTarget"]["targetId"]
         if target_id == 0:

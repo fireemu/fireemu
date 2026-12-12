@@ -4,8 +4,12 @@
 #include "../../native/services/femu_wc_target_capacity.h"
 
 uint32_t nondet_u32(void);
+size_t nondet_size(void);
 
 void proof_wc_target_capacity(void) {
+  size_t width = nondet_size();
+  size_t bound = nondet_size();
+  assert(femu_wc_target_width_fits(width, bound) == (width != 0U && width <= bound));
   uint32_t capacity = nondet_u32();
   uint32_t next = femu_wc_next_target_capacity(capacity);
   if (capacity >= 1000U) {
