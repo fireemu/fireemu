@@ -25,6 +25,7 @@
 #include "femu_fs_rest_json_syntax.h"
 #include "femu_fs_query_cardinality.h"
 #include "femu_fs_partition_policy.h"
+#include "femu_partition_grpc.h"
 #include "femu_fs_create_collection_path.h"
 #include "femu_fs_document_name.h"
 #include "femu_fs_batch_write.h"
@@ -16561,7 +16562,8 @@ static bool pb_parse_structured_query_counted(femu_slice_t pb,
                                               femu_slice_t parent_rel,
                                               femu_arena_t *arena,
                                               femu_structured_query_t *out,
-                                              size_t *selectors) {
+                                              size_t *selectors,
+                                              bool partition) {
   memset(out, 0, sizeof(*out));
   if (parent_rel.len > 0U) {
     out->parent_doc = svc_arena_dup(arena, parent_rel);
@@ -16714,6 +16716,7 @@ static bool pb_parse_structured_query_counted(femu_slice_t pb,
       (void)FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)owned.ptr, lim, pos, lim, &pf, &pl);
       pos = pl;
       memset(&ords[ord_idx], 0, sizeof(ords[ord_idx]));
+      uint64_t direction = 0U;
       uint32_t sp = pf;
       while (sp < pl) {
         uint32_t sf = 0U, sn = 0U;
@@ -16725,18 +16728,17 @@ static bool pb_parse_structured_query_counted(femu_slice_t pb,
         if (sf == 1U && sw == 2U) {
           uint32_t spf = 0U, spl = 0U;
           if (FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)owned.ptr, lim, sp, pl, &spf, &spl) != 0U ||
-              !pb_parse_field_ref_msg(
-                  femu_slice_from_bytes(owned.ptr + spf, (size_t)(spl - spf)), arena, &ords[ord_idx].field_path)) {
+              !pb_decode_field_ref(
+                  femu_slice_from_bytes(owned.ptr + spf, (size_t)(spl - spf)), arena, &ords[ord_idx].field_path) ||
+              (!partition && ords[ord_idx].field_path.len == 0U)) {
             return false;
           }
           sp = spl;
         } else if (sf == 2U && sw == 0U) {
-          uint64_t dir = 0ULL;
           uint32_t vn = 0U;
-          if (FemuPbWire_pb_read_varint64((uint8_t *)(uintptr_t)owned.ptr, lim, sp, pl, &dir, &vn) != 0U) {
+          if (FemuPbWire_pb_read_varint64((uint8_t *)(uintptr_t)owned.ptr, lim, sp, pl, &direction, &vn) != 0U) {
             return false;
           }
-          ords[ord_idx].descending = (dir == 2ULL);
           sp = vn;
         } else {
           uint32_t ssn = 0U;
@@ -16746,7 +16748,18 @@ static bool pb_parse_structured_query_counted(femu_slice_t pb,
           sp = ssn;
         }
       }
-      if (ords[ord_idx].field_path.len == 0U) return false;
+      if (partition) {
+        /* A repeated enum uses the final int32 value, as in the generated protobuf decoder. */
+        int32_t value = (int32_t)(uint32_t)direction;
+        uint32_t order = femu_partition_grpc_order(value, ords[ord_idx].field_path.len != 0U);
+        if (order == FEMU_PARTITION_BAD_DIRECTION)
+          return fs_decode_refuse(fs_fmt(arena, "invalid query: unknown order direction %d", (int)value));
+        if (order == FEMU_PARTITION_EMPTY_FIELD) return fs_decode_refuse(FS_DECODE_EMPTY_PATH);
+        ords[ord_idx].descending = order == FEMU_PARTITION_DESC;
+      } else {
+        if (ords[ord_idx].field_path.len == 0U) return false;
+        ords[ord_idx].descending = direction == 2U;
+      }
       ord_idx++;
     } else if (fno == 5U && wt == 2U) {
       uint32_t pf = 0U, pl = 0U;
@@ -16888,7 +16901,7 @@ static bool pb_parse_structured_query_counted(femu_slice_t pb,
 
 static bool pb_parse_structured_query_msg(femu_slice_t pb, femu_slice_t parent_rel,
                                           femu_arena_t *arena, femu_structured_query_t *out) {
-  return pb_parse_structured_query_counted(pb, parent_rel, arena, out, NULL);
+  return pb_parse_structured_query_counted(pb, parent_rel, arena, out, NULL, false);
 }
 
 static bool pb_parse_structured_agg_query_msg(femu_slice_t pb,
@@ -17337,13 +17350,18 @@ static void grpc_partition_query(femu_services_t *svc,
   femu_structured_query_t sq;
   s_fs_map_detail = NULL;
   s_fs_decode_detail = NULL;
-  if (!pb_parse_structured_query_msg(sq_pb, req.parent_rel, arena, &sq)) {
+  size_t selectors = 0U;
+  bool parsed = pb_parse_structured_query_counted(sq_pb, req.parent_rel, arena, &sq, &selectors, true);
+  uint32_t scope = femu_partition_grpc_scope(selectors, sq.all_descendants);
+  if (!parsed) {
     *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-    *out_grpc_msg = s_fs_map_detail ? s_fs_map_detail : svc->profile.kind == FEMU_PROFILE_STRICT && s_fs_decode_detail != NULL
-                        ? s_fs_decode_detail
-                        : "Invalid PartitionQueryRequest";
+    if (scope == FEMU_PARTITION_MULTIPLE)
+      *out_grpc_msg = "StructuredQuery.from cannot have more than one collection selector.";
+    else if (s_fs_map_detail != NULL) *out_grpc_msg = s_fs_map_detail;
+    else *out_grpc_msg = s_fs_decode_detail != NULL ? s_fs_decode_detail : "Invalid PartitionQueryRequest";
     return;
   }
+  sq.all_descendants = scope == FEMU_PARTITION_DESCENDANTS;
   fs_partition_page_t page;
   femu_svc_err_t err = fs_partition_page(svc, proj, db, &req, &sq, now, arena, &page, &refusal);
   if (refusal != NULL) {
@@ -20447,7 +20465,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
       }
       slot->has_q_arena = true;
       size_t selectors = 0U;
-      bool decoded = !has_sq || pb_parse_structured_query_counted(sq_pb, parent_rel, &slot->q_arena, &slot->sq, &selectors);
+      bool decoded = !has_sq || pb_parse_structured_query_counted(sq_pb, parent_rel, &slot->q_arena, &slot->sq, &selectors, false);
       if (ls->webchannel) {
         uint32_t scope = femu_listen_query_scope(parent_valid, same_project, same_database, has_sq, selectors,
                                                  slot->sq.all_descendants);
