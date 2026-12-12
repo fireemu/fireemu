@@ -38,6 +38,8 @@ ERRORS = {
     "conflicting-operations": INVALID_PAYLOAD,
     "conflict-before-value": INVALID_PAYLOAD,
     "empty-before-conflict": INVALID_PAYLOAD,
+    "empty-valid-before-value": 'Invalid value at \'writes[2].update.fields[0].value.integer_value\' (TYPE_INT64), "bad"',
+    "empty-valid-before-transform-conflict": INVALID_PAYLOAD,
     "root-before-conflict": INVALID_PAYLOAD,
     "conflicting-precondition": INVALID_PAYLOAD,
     "empty-precondition": "invalid query: precondition without condition_type",
@@ -107,6 +109,12 @@ def writes_for(row, target, neighbor):
         return [conflict, {"update": invalid}]
     if shape == "empty-before-conflict":
         return [{"currentDocument": {"exists": True}}, conflict]
+    if shape == "empty-valid-before-value":
+        return [{}, update(neighbor), {"update": {"name": RESOURCE + target,
+                                                 "fields": {"v": {"integerValue": "bad"}}}}]
+    if shape == "empty-valid-before-transform-conflict":
+        return [{}, update(neighbor), {**update(target),
+                                       "updateTransforms": [{**increment(1), **server_value("REQUEST_TIME")}]}]
     if shape == "root-before-conflict":
         invalid = {"name": RESOURCE + neighbor, "fields": {"": {"integerValue": "1"}}}
         return [{"update": invalid}, conflict]
@@ -114,9 +122,9 @@ def writes_for(row, target, neighbor):
         value = 0 if shape == "unset-server-before-conflict" else 2
         return [{**update(neighbor), "updateTransforms": [server_value(value)]}, conflict]
     timestamp = [server_value("REQUEST_TIME")]
-    increment = {**update(target), "updateTransforms": [{"fieldPath": "v", "increment": {"stringValue": "1"}}]}
+    bad_increment = {**update(target), "updateTransforms": [{"fieldPath": "v", "increment": {"stringValue": "1"}}]}
     if shape == "row-errors":
-        return [increment, {"verify": RESOURCE + neighbor, "updateTransforms": timestamp}]
+        return [bad_increment, {"verify": RESOURCE + neighbor, "updateTransforms": timestamp}]
     conditions = {"exists": True, "updateTime": STAMP}
     if row["Position"] == "first":
         conditions = dict(reversed(tuple(conditions.items())))
@@ -135,7 +143,7 @@ def writes_for(row, target, neighbor):
         "invalid-transform-path": {**update(target), "updateTransforms": [
             {"fieldPath": "max-missing", "maximum": {"integerValue": "3"}},
         ]},
-        "nonnumeric-increment": increment,
+        "nonnumeric-increment": bad_increment,
         "transform-on-delete": {"delete": RESOURCE + target, "updateTransforms": timestamp},
         "transform-on-verify": {"verify": RESOURCE + target, "updateTransforms": timestamp},
         "missing-field-transform": {"transform": {"document": RESOURCE + target, "fieldTransforms": [
