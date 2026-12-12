@@ -200,6 +200,8 @@ typedef struct {
   femu_i128_t tx_wait_virtual_start; /* the virtual clock when the wait began (the strict profile counts it too) */
   bool in_event_loop;
   bool await_idle_scope_all;
+  bool await_idle_compact;
+  bool await_idle_include_broker;
   bool await_idle_keep_alive;
   uint64_t await_idle_deadline_mono_ms;
   bool peer_eof;

@@ -7,6 +7,7 @@
 
 #include "femu_functions.h"
 #include "femu_fn_clock.h"
+#include "femu_fn_await_options.h"
 #include "femu_functions_control_test.h"
 #include "femu_functions_control_view.h"
 #include "femu_functions_task_lookup.h"
@@ -101,6 +102,10 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_crypto.h"
 #include "femu_json.h"
 #include "femu_product_registry.h"
+#include "femu_ps_name.h"
+#include "femu_ps_port.h"
+#include "femu_ps_pusher.h"
+#include "femu_session_scope.h"
 #include "femu_services_internal.h"
 #include "femu_tzdb_bundle.h"
 
@@ -4262,14 +4267,97 @@ static bool rt_scheduler_configured(const femu_fn_runtime_t *rt) {
          scheduler.max_catch_up_runs != 0U;
 }
 
-static void rt_reply_await_idle(femu_fn_runtime_t *rt, femu_conn_t *conn, bool idle, bool scope_all,
+typedef struct {
+  femu_slice_t name;
+  int64_t at;
+  uint32_t failures;
+} rt_await_push_t;
+
+typedef struct {
+  size_t count;
+  int64_t earliest;
+  rt_await_push_t rows[FEMU_FN_AWAIT_LIMIT];
+} rt_await_broker_t;
+
+/* The reactor handles both products synchronously. No delivery transition can interleave these reads.
+ * Only deferred subscriptions can appear in a successful response, and only in runnable scope. */
+static bool rt_await_settled(femu_fn_runtime_t *rt, const femu_conn_t *conn, rt_await_broker_t *broker) {
+  if (!femu_fn_runtime_is_quiescent(rt, conn->await_idle_scope_all)) return false;
+  if (!conn->await_idle_include_broker) return true;
+  broker->count = 0U;
+  femu_ps_service_t *svc = femu_ps_port_service(rt->srv);
+  if (svc == NULL) return true;
+  femu_ps_pusher_t *pusher = femu_ps_port_pusher(rt->srv);
+  __int128 instant = femu_i128_to_native(femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
+  int64_t now = instant > INT64_MAX ? INT64_MAX : instant < INT64_MIN ? INT64_MIN : (int64_t)instant;
+  size_t total = femu_ps_registry_subscription_count(svc->reg);
+  for (size_t i = 0U; i < total; i++) {
+    femu_ps_sub_ref_t sub;
+    femu_ps_registry_sub_ref_at(svc->reg, i, &sub);
+    if (sub.config->push_endpoint.len == 0U) continue;
+    femu_slice_t name = sub.config->name, project, id;
+    if (!femu_ps_name_split(name, "subscriptions", &project, &id) ||
+        femu_session_is_named(&rt->srv->services, project)) continue;
+    bool in_flight = femu_ps_sub_outstanding_count(sub.state) != 0U;
+    int64_t due = now;
+    if (!in_flight && !femu_ps_sub_next_available_at(sub.state, sub.config, &due)) continue;
+    int64_t resume;
+    uint32_t failures = 0U;
+    if (femu_ps_pusher_backoff(pusher, name, &resume, &failures) && resume > due) due = resume;
+    if (femu_fn_await_push_blocks(conn->await_idle_scope_all, in_flight, due, now)) return false;
+    if (broker->count == 0U || due < broker->earliest) broker->earliest = due;
+    if (broker->count < FEMU_FN_AWAIT_LIMIT) {
+      broker->rows[broker->count] = (rt_await_push_t){name, due, failures};
+    }
+    broker->count++;
+  }
+  return true;
+}
+
+static void rt_await_push_time(fn_dynbuf_t *out, int64_t nanos) {
+  char at[FEMU_RFC3339_MAX_BYTES];
+  if (femu_format_rfc3339(femu_i128_from_i64(nanos), false, at, NULL) == FEMU_CLOCK_OK) {
+    fn_db_put_json_str(out, at, strlen(at));
+  } else {
+    fn_db_puts(out, "null");
+  }
+}
+
+static void rt_await_broker_json(fn_dynbuf_t *out, const rt_await_broker_t *broker) {
+  const size_t listed = femu_fn_await_listed(broker->count);
+  fn_db_printf(out, ",\"broker\":{\"inFlight\":0,\"ready\":0,\"deferred\":%zu,\"truncated\":%zu,\"nextEligibleRetryAt\":",
+               broker->count, broker->count - listed);
+  if (broker->count == 0U) fn_db_puts(out, "null");
+  else rt_await_push_time(out, broker->earliest);
+  fn_db_puts(out, ",\"subscriptions\":[");
+  for (size_t i = 0U; i < listed; i++) {
+    const rt_await_push_t *row = &broker->rows[i];
+    if (i != 0U) fn_db_puts(out, ",");
+    fn_db_puts(out, "{\"subscription\":");
+    fn_db_put_json_str(out, (const char *)row->name.ptr, row->name.len);
+    fn_db_printf(out, ",\"state\":\"deferred\",\"consecutiveFailures\":%u,\"nextRetryAt\":", row->failures);
+    rt_await_push_time(out, row->at);
+    fn_db_puts(out, "}");
+  }
+  fn_db_puts(out, "]}");
+}
+
+static void rt_runtime_status(const femu_fn_runtime_t *rt, fn_dynbuf_t *out);
+static void rt_await_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out);
+
+static void rt_reply_await_idle(femu_fn_runtime_t *rt, femu_conn_t *conn, bool idle, const rt_await_broker_t *broker,
                                 bool keep_alive, bool immediate) {
   fn_dynbuf_t body;
   fn_db_init(&body, 384U);
-  const char *scope = scope_all ? "all" : "runnable";
+  const char *scope = conn->await_idle_scope_all ? "all" : "runnable";
   if (idle) {
-    fn_db_printf(&body, "{\"idle\":true,\"scope\":\"%s\",\"diagnostics\":", scope);
-    rt_format_diagnostics_json(rt, &body);
+    fn_db_printf(&body, "{\"idle\":true,\"scope\":\"%s\",", scope);
+    rt_await_tasks(rt, &body);
+    if (!conn->await_idle_compact) {
+      fn_db_puts(&body, ",\"status\":");
+      rt_runtime_status(rt, &body);
+    }
+    if (conn->await_idle_include_broker) rt_await_broker_json(&body, broker);
     fn_db_puts(&body, "}");
   } else if (rt_scheduler_configured(rt)) {
     fn_db_printf(&body, "{\"error\":{\"code\":504,\"message\":\"DEADLINE_EXCEEDED : work is still outstanding\","
@@ -4284,8 +4372,12 @@ static void rt_reply_await_idle(femu_fn_runtime_t *rt, femu_conn_t *conn, bool i
     rt_format_diagnostics_json(rt, &body);
     fn_db_puts(&body, "}");
   }
-  femu_server_send_conn_json(rt->srv, conn, idle ? 200U : 504U, idle ? "OK" : "Gateway Timeout",
-                             body.buf ? body.buf : "{}", keep_alive);
+  if (body.oom) {
+    femu_server_send_conn_json(rt->srv, conn, 503U, "Service Unavailable",
+                               "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE\"}}", keep_alive);
+  } else {
+    femu_server_send_conn_json(rt->srv, conn, idle ? 200U : 504U, idle ? "OK" : "Gateway Timeout", body.buf, keep_alive);
+  }
   fn_db_free(&body);
 }
 
@@ -4294,10 +4386,11 @@ static void rt_check_await_idle_waiters(femu_fn_runtime_t *rt) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) {
     femu_conn_t *c = &rt->srv->conns[i];
     if (!c->active || !c->paused_await_idle) continue;
-    bool idle = femu_fn_runtime_is_quiescent(rt, c->await_idle_scope_all);
+    rt_await_broker_t broker;
+    bool idle = rt_await_settled(rt, c, &broker);
     if (!idle && now_m < c->await_idle_deadline_mono_ms) continue;
     c->paused_await_idle = false;
-    rt_reply_await_idle(rt, c, idle, c->await_idle_scope_all, c->await_idle_keep_alive, false);
+    rt_reply_await_idle(rt, c, idle, &broker, c->await_idle_keep_alive, false);
     femu_server_resume_conn(rt->srv, c);
   }
 }
@@ -4762,6 +4855,80 @@ static void rt_ui_task_schedule(fn_dynbuf_t *out, const femu_fn_event_record_t *
     }
   }
   femu_arena_destroy(&arena);
+}
+
+/* At settlement every remaining task is a future schedule or a task retry in backoff.
+ * Compute totals and the earliest deadline over the whole outbox, retaining only the first 32 rows. */
+static void rt_await_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
+  const femu_fn_event_record_t *rows[FEMU_FN_AWAIT_LIMIT];
+  size_t schedules = 0U, retries = 0U;
+  uint64_t next = 0U;
+  uint64_t task_now = rt_task_now_ms(rt);
+  femu_i128_t now = rt_task_schedule_clock(rt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
+  for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
+    const femu_fn_event_record_t *task = &rt->outbox.active[i];
+    if (!task->task_dispatch) continue;
+    bool retry = task->state == FEMU_FN_EV_RETRY_WAITING;
+    uint64_t wait = 0U;
+    if (retry) {
+      retries++;
+      if (task->next_due_ms > task_now) wait = task->next_due_ms - task_now;
+    } else {
+      schedules++;
+      femu_i128_t delta;
+      if (femu_i128_checked_sub(task->task_schedule, now, &delta) && delta.hi >= 0) {
+        /* Both timestamps are in the RFC 3339 range. Round a positive fraction up to one millisecond. */
+        wait = (uint64_t)((femu_i128_to_native(delta) + 999999) / 1000000);
+      }
+    }
+    if (wait != 0U && (next == 0U || wait < next)) next = wait;
+
+    size_t pos = femu_fn_await_listed(schedules + retries - 1U);
+    while (pos > 0U) {
+      const femu_fn_event_record_t *other = rows[pos - 1U];
+      if (!femu_fn_await_before(strcmp(task->function_name, other->function_name), retry, task->seq_id,
+                                other->state == FEMU_FN_EV_RETRY_WAITING, other->seq_id)) break;
+      if (pos < FEMU_FN_AWAIT_LIMIT) rows[pos] = other;
+      pos--;
+    }
+    if (pos < FEMU_FN_AWAIT_LIMIT) rows[pos] = task;
+  }
+
+  size_t count = schedules + retries, listed = femu_fn_await_listed(count);
+  fn_db_printf(out, "\"tasks\":{\"clock\":\"%s\",\"runnable\":0,\"future\":%zu,\"excluded\":%zu,\"omitted\":%zu,"
+                    "\"failedTotal\":%" PRIu64 ",\"nextEligibleMillis\":",
+               rt->srv->functions_tasks_virtual ? "tasks" : "real", count, count, count - listed, rt->outbox.failed_tasks_total);
+  if (next == 0U) fn_db_puts(out, "null");
+  else fn_db_printf(out, "\"%" PRIu64 "\"", next);
+  fn_db_puts(out, ",\"reasons\":{");
+  if (schedules) fn_db_printf(out, "\"scheduleTime\":%zu", schedules);
+  if (retries) fn_db_printf(out, "%s\"retryBackoff\":%zu", schedules ? "," : "", retries);
+  fn_db_puts(out, "},\"waiting\":[");
+  for (size_t i = 0U; i < listed; i++) {
+    const femu_fn_event_record_t *task = rows[i];
+    if (i != 0U) fn_db_puts(out, ",");
+    fn_db_puts(out, "{\"excluded\":true");
+    rt_ui_string(out, "function", task->function_name);
+    rt_ui_string(out, "queue", task->function_name);
+    if (task->state == FEMU_FN_EV_RETRY_WAITING) {
+      uint64_t wait = task->next_due_ms > task_now ? task->next_due_ms - task_now : 0U;
+      fn_db_printf(out, ",\"reason\":\"retryBackoff\",\"scheduleTime\":null,\"waitMillis\":\"%" PRIu64
+                        "\",\"elapsedDeadlineNanos\":", wait);
+      if (rt->srv->functions_tasks_virtual) {
+        char nanos[48];
+        rt_format_i128_decimal(femu_i128_from_sec_nanos((int64_t)(task->next_due_ms / 1000U),
+                               (uint32_t)(task->next_due_ms % 1000U) * 1000000U), nanos);
+        fn_db_put_json_str(out, nanos, strlen(nanos));
+      } else {
+        fn_db_puts(out, "null");
+      }
+    } else {
+      fn_db_puts(out, ",\"reason\":\"scheduleTime\",\"waitMillis\":null,\"elapsedDeadlineNanos\":null,\"scheduleTime\":");
+      rt_ui_task_schedule(out, task);
+    }
+    fn_db_puts(out, "}");
+  }
+  fn_db_puts(out, "]}");
 }
 
 static void rt_ui_pending_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, const femu_fn_def_t *def) {
@@ -6303,54 +6470,50 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       femu_slice_eq(rp.segments[1], femu_slice_from_cstr("sessions")) &&
       femu_slice_eq(rp.segments[2], femu_slice_from_cstr("default")) &&
       femu_slice_eq(rp.custom_method, femu_slice_from_cstr("awaitIdle"))) {
-    if (!rt) {
-      femu_arena_destroy(&arena);
-      return false; /* Let `femu_server.c` run basic timer-only `awaitIdle` when Functions disabled */
-    }
-    bool scope_all = true;
-    bool scheduler_configured = rt_scheduler_configured(rt);
-    uint64_t timeout_ms = scheduler_configured ? 30000ULL : 5000ULL;
+    uint64_t timeout_ms = 30000ULL;
+    femu_fn_await_options_t options = {.all = true};
     if (req->body.len > 0U) {
       femu_json_val_t jb;
-      if (femu_json_parse(req->body, &arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
+      if (femu_json_parse(req->body, &arena, &jb) != FEMU_JSON_OK) {
         femu_arena_destroy(&arena);
         femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
-                                   "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
+                                   "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}", ka);
         return true;
       }
-      const femu_json_val_t *jsc = femu_json_object_get(&jb, femu_slice_from_cstr("scope"));
-      if (jsc && jsc->kind == FEMU_JSON_STRING) {
-        if (femu_slice_eq(jsc->u.str_val, femu_slice_from_cstr("runnable"))) {
-          scope_all = false;
-        } else if (!femu_slice_eq(jsc->u.str_val, femu_slice_from_cstr("all"))) {
-          femu_arena_destroy(&arena);
-          femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
-                                     "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
-          return true;
-        }
+      uint32_t err = femu_fn_await_decode(rt_task_field(&jb, "scope"), rt_task_field(&jb, "includeBroker"),
+                                          rt_task_field(&jb, "compact"), &options);
+      if (err != 0U) {
+        const char *message = err == 1U
+          ? "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : scope must be all or runnable\"}}"
+          : err == 2U
+          ? "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : includeBroker must be a boolean\"}}"
+          : "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : compact must be a boolean\"}}";
+        femu_arena_destroy(&arena);
+        femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request", message, ka);
+        return true;
       }
-      const femu_json_val_t *jtms = femu_json_object_get(&jb, femu_slice_from_cstr("timeoutMillis"));
-      const femu_json_val_t *jtsec = femu_json_object_get(&jb, femu_slice_from_cstr("timeoutSeconds"));
-      if (jtms && jtms->kind == FEMU_JSON_INT64 && jtms->u.int64_val >= 0) {
-        timeout_ms = (uint64_t)jtms->u.int64_val;
-      } else if (jtsec && scheduler_configured &&
-                 (jtsec->kind == FEMU_JSON_DOUBLE || jtsec->kind == FEMU_JSON_INT64)) {
-        double seconds = jtsec->kind == FEMU_JSON_DOUBLE ? jtsec->u.double_val : (double)jtsec->u.int64_val;
+      const femu_json_val_t *timeout = rt_task_field(&jb, "timeoutSeconds");
+      if (timeout != NULL) {
+        double seconds = 30.0;
+        if (timeout->kind == FEMU_JSON_INT64) seconds = (double)timeout->u.int64_val;
+        if (timeout->kind == FEMU_JSON_UINT64) seconds = (double)timeout->u.uint64_val;
+        if (timeout->kind == FEMU_JSON_DOUBLE) seconds = timeout->u.double_val;
         timeout_ms = seconds <= 0.0 ? 0ULL : seconds >= 600.0 ? 600000ULL : (uint64_t)(seconds * 1000.0);
-      } else if (jtsec && jtsec->kind == FEMU_JSON_INT64 && jtsec->u.int64_val >= 0) {
-        timeout_ms = (uint64_t)jtsec->u.int64_val * 1000ULL;
       }
     }
     femu_arena_destroy(&arena);
 
     femu_fn_runtime_tick(rt);
-    bool idle = femu_fn_runtime_is_quiescent(rt, scope_all);
+    client_conn->await_idle_scope_all = options.all;
+    client_conn->await_idle_compact = options.compact;
+    client_conn->await_idle_include_broker = options.broker;
+    rt_await_broker_t broker;
+    bool idle = rt_await_settled(rt, client_conn, &broker);
     if (idle || timeout_ms == 0ULL) {
-      rt_reply_await_idle(rt, client_conn, idle, scope_all, ka, true);
+      rt_reply_await_idle(rt, client_conn, idle, &broker, ka, true);
       return true;
     }
     client_conn->paused_await_idle = true;
-    client_conn->await_idle_scope_all = scope_all;
     client_conn->await_idle_keep_alive = ka;
     client_conn->await_idle_deadline_mono_ms = rt_mono_ms() + timeout_ms;
     femu_server_sync_conn_events(rt->srv, client_conn);

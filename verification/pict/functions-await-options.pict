@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Scope: omitted, all, runnable, null, number, badCase
+Broker: omitted, yes, no, null, number, text
+Compact: omitted, yes, no, null, number, text
