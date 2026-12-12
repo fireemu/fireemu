@@ -28,6 +28,20 @@ void proof_storage_upload_type(void) {
     }
     start = i + 1;
   }
+  /* At every offset, compare the escape decision to decoding a two-byte UTF-8 code point in U+0080..U+009F. */
+  if (len > 0) {
+    size_t pos = nondet_size();
+    __CPROVER_assume(pos < len);
+    bool c1 = false;
+    if (pos + 1 < len && (name[pos] & 0xe0) == 0xc0 && (name[pos + 1] & 0xc0) == 0x80) {
+      unsigned scalar = ((name[pos] & 0x1fU) << 6) | (name[pos + 1] & 0x3fU);
+      c1 = scalar >= 128 && scalar < 160;
+    }
+    bool escape = femu_storage_debug_c1(name, len, pos);
+    assert(escape == c1);
+    if (escape) assert(name[pos + 1] >= 128 && name[pos + 1] <= 159);
+  }
+
   size_t observed = femu_storage_upload_name_end(name, len);
   assert(observed == end);
   assert(femu_storage_upload_txt(name, observed) == text);

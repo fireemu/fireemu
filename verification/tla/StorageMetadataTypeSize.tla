@@ -1,50 +1,53 @@
 -------------------------- MODULE StorageMetadataTypeSize --------------------------
 EXTENDS Naturals
 CONSTANT Mode
-VARIABLES request, phase, accepted, saved, observed
-vars == <<request, phase, accepted, saved, observed>>
+VARIABLES request, phase, accepted, issued, finalized, saved, observed
+vars == <<request, phase, accepted, issued, finalized, saved, observed>>
 
-\* Model the byte length of a type named in a JSON document. A missing field, null and HTTP header inputs are separate cases in the public tests.
-Requests == [length : {0, 1, 255, 256, 257, 4096}, clean : BOOLEAN, session : BOOLEAN]
+\* A checksum mismatch only becomes visible on finalization. Invalid JSON header values must fail before a URL is issued.
+Requests == {r \in [length : {0, 1, 255, 256, 257, 4096}, clean : BOOLEAN, session : BOOLEAN, mismatch : BOOLEAN] :
+             r.mismatch => r.session}
 Init ==
   /\ request \in Requests
   /\ phase = "received"
   /\ accepted = FALSE
+  /\ issued = FALSE
+  /\ finalized = FALSE
   /\ saved = "previous"
   /\ observed = "unread"
 
-Stage ==
+Validate ==
   /\ phase = "received"
-  /\ phase' = IF request.session THEN "staged" ELSE "validate"
-  /\ UNCHANGED <<request, accepted, saved, observed>>
+  /\ accepted' = (request.clean /\ (Mode # "limit" \/ request.length <= 255))
+  /\ issued' = (request.session /\ (accepted' \/ Mode = "late"))
+  /\ phase' = IF issued' THEN "staged" ELSE "checked"
+  /\ UNCHANGED <<request, finalized, saved, observed>>
 
 Finalize ==
   /\ phase = "staged"
-  /\ phase' = "validate"
-  /\ UNCHANGED <<request, accepted, saved, observed>>
-
-Validate ==
-  /\ phase = "validate"
+  /\ finalized' = TRUE
   /\ phase' = "checked"
-  /\ accepted' = (request.clean /\ (Mode # "limit" \/ request.length <= 255))
-  /\ UNCHANGED <<request, saved, observed>>
+  /\ UNCHANGED <<request, accepted, issued, saved, observed>>
 
 Publish ==
   /\ phase = "checked"
   /\ phase' = "published"
-  /\ saved' = IF ~accepted THEN saved
+  /\ saved' = IF ~accepted \/ request.mismatch THEN saved
               ELSE IF Mode = "crop" /\ request.length > 255 THEN 255 ELSE request.length
-  /\ UNCHANGED <<request, accepted, observed>>
+  /\ UNCHANGED <<request, accepted, issued, finalized, observed>>
 
 Read ==
   /\ phase \in {"published", "read"}
   /\ phase' = "read"
   /\ observed' = saved
-  /\ UNCHANGED <<request, accepted, saved>>
+  /\ UNCHANGED <<request, accepted, issued, finalized, saved>>
 
-Next == Stage \/ Finalize \/ Validate \/ Publish \/ Read
+Next == Validate \/ Finalize \/ Publish \/ Read
 Spec == Init /\ [][Next]_vars
-Admission == phase \in {"checked", "published", "read"} => accepted = request.clean
-NoEarlyWrite == phase \notin {"published", "read"} \/ ~request.clean => saved = "previous"
-Readback == phase = "read" => observed = IF request.clean THEN request.length ELSE "previous"
+Admission == phase # "received" => accepted = request.clean
+StartAdmission ==
+  /\ issued = (request.session /\ accepted)
+  /\ finalized = (issued /\ phase # "staged")
+NoEarlyWrite == phase \notin {"published", "read"} \/ ~request.clean \/ request.mismatch => saved = "previous"
+Readback == phase = "read" => observed = IF request.clean /\ ~request.mismatch THEN request.length ELSE "previous"
 =================================================================================

@@ -6384,6 +6384,8 @@ typedef struct {
   uint8_t crc[4];
 } se_hashes_t;
 
+static femu_slice_t se_debug_quote(se_ctx_t *c, femu_slice_t s);
+static bool se_session_metadata_ok(se_ctx_t *c, const femu_json_val_t *doc, bool gcs);
 static bool se_session_declared(se_ctx_t *c, const femu_json_val_t *doc, bool gcs, se_hashes_t *out);
 static void se_session_expect(femu_storage_upload_t *u, const se_hashes_t *h);
 static bool se_session_hashes_hold(se_ctx_t *c, femu_storage_upload_t *u, bool gcs);
@@ -6574,6 +6576,7 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
       return se_fb_err(c, 400U, femu_slice_from_cstr("metadata JSON: the body is not a JSON document"));
     }
     if (!se_upload_name_ok(c, bucket, name, true)) return true;
+    if (!se_session_metadata_ok(c, doc, false)) return true;
     femu_slice_t ct = femu_slice_from_cstr("");
     const femu_json_val_t *jct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
     if (jct == NULL || jct->kind != FEMU_JSON_STRING) (void)se_hdr(c, "x-goog-upload-header-content-type", &ct);
@@ -7337,6 +7340,47 @@ static bool se_dialect_err(se_ctx_t *c, bool gcs, femu_slice_t message) {
   return gcs ? se_gcs_err(c, 400U, message, "invalid") : se_fb_err(c, 400U, message);
 }
 
+static bool se_session_control_error(se_ctx_t *c, bool gcs, femu_slice_t field) {
+  femu_slice_t message = se_fmt(c, "%.*s contains a control character", (int)field.len, (const char *)field.ptr);
+  if (field.len == 0U || message.len == 0U) (void)se_oom(c);
+  else (void)se_dialect_err(c, gcs, message);
+  return false;
+}
+
+/* Both dialects check JSON metadata before issuing a resumable URL. Rust checks custom entries first, then the
+ * five standard strings in declaration order. The decoded header values exclude tabs and C1 controls. */
+static bool se_session_metadata_ok(se_ctx_t *c, const femu_json_val_t *doc, bool gcs) {
+  const femu_json_val_t *custom = femu_json_object_get(doc, femu_slice_from_cstr("metadata"));
+  if (custom != NULL && custom->kind == FEMU_JSON_OBJECT) {
+    for (size_t i = 0U; i < custom->u.object_val.count; i++) {
+      const femu_json_member_t *mem = &custom->u.object_val.members[i];
+      femu_slice_t key = mem->key;
+      if (femu_utf8_has_control_char(key)) {
+        femu_slice_t quoted = se_debug_quote(c, key);
+        return se_session_control_error(c, gcs, se_fmt(c, "metadata key %.*s", (int)quoted.len, (const char *)quoted.ptr));
+      }
+      if (mem->value->kind == FEMU_JSON_NULL) continue;
+      femu_slice_t text;
+      if (!se_stringify_json_scalar(c, mem->value, &text)) {
+        (void)se_oom(c);
+        return false;
+      }
+      if (femu_utf8_has_control_char(text)) {
+        return se_session_control_error(c, gcs, se_fmt(c, "metadata.%.*s", (int)key.len, (const char *)key.ptr));
+      }
+    }
+  }
+  static const char *const headers[] = {"contentType", "contentDisposition", "contentEncoding", "contentLanguage", "cacheControl"};
+  for (size_t i = 0U; i < sizeof(headers) / sizeof(headers[0]); i++) {
+    femu_slice_t key = femu_slice_from_cstr(headers[i]);
+    const femu_json_val_t *v = femu_json_object_get(doc, key);
+    if (v != NULL && v->kind == FEMU_JSON_STRING && femu_utf8_has_control_char(v->u.str_val)) {
+      return se_session_control_error(c, gcs, key);
+    }
+  }
+  return true;
+}
+
 /* Strict: the checksums a resumable start declares (its headers and metadata `doc`), which the session is held to
  * (reference `resumable_declared_hashes`). `false` after the 400 that refuses a malformed declaration; the emulator
  * profile declares nothing. Called before the session is opened, so a refusal opens none. */
@@ -7520,8 +7564,6 @@ static bool se_copy_crosses_projects_refused(se_ctx_t *c, femu_slice_t src_bucke
   (void)se_gcs_err(c, 403U, femu_slice_from_cstr("the destination bucket belongs to another project"), "forbidden");
   return true;
 }
-
-static femu_slice_t se_debug_quote(se_ctx_t *c, femu_slice_t s);
 
 /* Rust collects form-decoded pairs into a map, so the last occurrence wins in both profiles. */
 static const femu_slice_t *se_copy_source_value(const femu_st_query_t *query) {
@@ -8156,6 +8198,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
    * STORAGE-RULES-S9; reference `gcs_upload` `strip_leading`), and so does strict. */
   if (!c->strict && name.len > 1U && name.ptr[0] == '/') name = femu_slice_from_bytes(name.ptr + 1U, name.len - 1U);
   if (!se_upload_name_ok(c, bucket, name, false)) return true;
+  if (se_is(upload_type, "resumable") && !se_session_metadata_ok(c, doc, true)) return true;
   se_pre_t pre;
   if (!se_preconditions(c, "if", &pre)) return true;
   if (doc != NULL) {
@@ -8288,6 +8331,9 @@ static femu_slice_t se_debug_quote(se_ctx_t *c, femu_slice_t s) {
       (void)snprintf(esc, sizeof(esc), "\\r");
     } else if (ch < 0x20U || ch == 0x7FU) {
       (void)snprintf(esc, sizeof(esc), "\\u{%x}", (unsigned)ch);
+    } else if (femu_storage_debug_c1(s.ptr, s.len, i)) {
+      i++;
+      (void)snprintf(esc, sizeof(esc), "\\u{%x}", (unsigned)s.ptr[i]);
     } else {
       esc[0] = (char)ch;
       esc[1] = '\0';
