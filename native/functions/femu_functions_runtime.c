@@ -16,6 +16,7 @@
 #include "femu_functions_worker_logs.h"
 #include "femu_functions_ui_history.h"
 #include "femu_functions_activity.h"
+#include "femu_functions_event_trace.h"
 
 static inline uint16_t femu_fn_worker_storage_port(bool storage_disabled, uint16_t dedicated_port, uint16_t shared_port)
   _ensures(storage_disabled ==> return == 0U)
@@ -633,6 +634,29 @@ static bool rt_fill_random_secret(char out_hex[65]) {
   }
   out_hex[64] = '\0';
   return true;
+}
+
+/* Queued events are compact objects without a traceparent. Append the extension only to this attempt's frame. */
+static bool rt_append_delivery_event(fn_dynbuf_t *frame, const femu_fn_event_record_t *rec, bool strict) {
+  const char *event = rec->event_json;
+  size_t len = rec->event_json_len;
+  if (!femu_fn_event_trace_enabled(strict, rec->generation, strcmp(rec->trigger_type, "remoteConfig") == 0)) {
+    fn_db_append(frame, event, len);
+    return !frame->oom;
+  }
+  size_t prefix = femu_fn_event_trace_prefix((const uint8_t *)event, len);
+  if (prefix == 0U) return false;
+
+  /* Disjoint slices of one fresh draw supply a 128-bit trace ID and a 64-bit parent ID. */
+  char hex[65];
+  do {
+    if (!rt_fill_random_secret(hex)) return false;
+  } while (!femu_fn_event_trace_nonzero((const uint8_t *)hex, 32U) ||
+           !femu_fn_event_trace_nonzero((const uint8_t *)hex + 32U, 16U));
+
+  fn_db_append(frame, event, prefix);
+  fn_db_printf(frame, "%s\"traceparent\":\"00-%.32s-%.16s-01\"}", prefix == 1U ? "" : ",", hex, hex + 32U);
+  return !frame->oom;
 }
 
 /* --- Worker Stdio Framing & Process Lifecycle --- */
@@ -4604,14 +4628,14 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       if (rec->task_previous_response != 0U) fn_db_printf(&inv, ",\"taskPreviousResponse\":%u", (unsigned)rec->task_previous_response);
     }
     fn_db_puts(&inv, ",\"event\":");
-    fn_db_append(&inv, rec->event_json, rec->event_json_len);
+    bool event_ready = rt_append_delivery_event(&inv, rec, rt_strict(rt));
     if (rec->params_json && rec->params_json_len > 0U) {
       fn_db_puts(&inv, ",\"params\":");
       fn_db_append(&inv, rec->params_json, rec->params_json_len);
     }
     fn_db_puts(&inv, "}");
 
-    if (!inv.oom && rt_send_ipc_json(rt, inv.buf, inv.len)) {
+    if (event_ready && !inv.oom && rt_send_ipc_json(rt, inv.buf, inv.len)) {
       if (rec->task_strict) {
         rec->task_last_dispatch = schedule_clock;
         if (rec->task_dispatch_count++ == 0U) rec->task_first_dispatch = schedule_clock;

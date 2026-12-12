@@ -104,7 +104,6 @@ def exercise(descriptor, events, profile, rows, retries):
     host = descriptor["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
 
     previous_id = None
-
     traces, parents = set(), set()
 
     def retry_pending():
@@ -126,7 +125,7 @@ def exercise(descriptor, events, profile, rows, retries):
             assert status == 200 and result["idle"], result
         records = [json.loads(line) for line in events.read_text().splitlines()]
         events.write_text("")
-        # The starting offset belongs to the session. Each delivery advances the same 17-digit sequence.
+        # The starting offset belongs to the session. Only new events advance the 17-digit sequence.
         for event in records:
             check_trace(event, profile, traces, parents)
             event_id = event.pop("id")
