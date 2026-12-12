@@ -22,6 +22,7 @@ import { scheduleTaskDeadline } from "./femu_task_deadline.mjs";
 import { localTaskAuthorization } from "./femu_task_identity.mjs";
 
 const {
+  setImmediate: nativeImmediate,
   setTimeout: nativeSetTimeout,
   clearTimeout: nativeClearTimeout,
   setInterval: nativeSetInterval,
@@ -711,7 +712,7 @@ function createVirtualClock() {
       }
       ran++;
       Reflect.apply(nextEntry.cb, nextEntry, nextEntry.args);
-      await new Promise((r) => setImmediate(r));
+      await new Promise((resolve) => nativeImmediate(resolve));
     }
     const elapsed = currentElapsedNanos();
     let due = 0;

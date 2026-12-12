@@ -16,6 +16,16 @@ const {onRequest} = require("firebase-functions/v2/https");
 const seen = [];
 let handle;
 exports.probe = onRequest(async (req, res) => {
+  if (req.query.immediate) {
+    const original = globalThis.setImmediate;
+    setTimeout(() => {
+      globalThis.setImmediate = (...args) => {
+        seen.push("application immediate");
+        return original(...args);
+      };
+    }, 1);
+    setTimeout(() => { globalThis.setImmediate = original; }, 1);
+  }
   if (req.query.cross) {
     const tag = req.query.cross;
     const delay = tag === "auto" ? 20 : 60000;
@@ -200,6 +210,11 @@ def observe(info, root, virtual):
                         "1969-12-31T23:59:59.999000000Z"):
             post("set", {"instant": instant, "allowBackwards": True})
             invoke("?date=1")
+        invoke("?immediate=1")
+        post("advance", {"millis": 1})
+        post("runDue", {})
+        invoke()
+        assert "application immediate" not in results[-1]
         invoke("?cross=auto")
         post("resume", {"syncToRealTime": False})
         deadline = time.monotonic() + 3
