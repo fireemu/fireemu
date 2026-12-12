@@ -1,5 +1,7 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_defaults.h"
+#include "femu_auth_accounts_document.h"
+#include "femu_auth_factor_year.h"
 #include "femu_auth_artifact_providers.h"
 #include "femu_auth_stored_json.h"
 #include "femu_json_attributes.h"
@@ -805,6 +807,29 @@ static void auth_mfa_display_order(size_t count, const femu_i128_t *times, const
   }
 }
 
+/* The public date can be empty at either end of the four-digit UTC range. */
+static bool auth_factor_instant(const femu_json_val_t *factor, femu_i128_t *when) {
+  femu_slice_t text = auth_json_str_member(factor, "enrolledAt");
+  if (text.len != 0U) return femu_parse_rfc3339(text, when, NULL) == FEMU_CLOCK_OK;
+  int64_t sec, nanos;
+  if (!auth_json_int_member(factor, "utcSeconds", &sec) || femu_auth_factor_edge(sec) == 0U ||
+      !auth_json_int_member(factor, "utcNanos", &nanos) || nanos < 0 || nanos >= 1000000000LL) return false;
+  *when = femu_i128_from_sec_nanos(sec, (uint32_t)nanos);
+  return true;
+}
+
+static size_t auth_factor_export_time(femu_i128_t when, char out[FEMU_RFC3339_MAX_BYTES + 8U]) {
+  femu_timestamp_t ts = femu_services_i128_to_ts(when);
+  uint32_t edge = femu_auth_factor_edge(ts.seconds);
+  if (edge == 0U) return auth_format_millis_rfc3339(auth_timestamp_millis(ts), false, out);
+  int64_t midnight = edge == 1U ? -62167305600LL : 253402300800LL;
+  unsigned seconds = (unsigned)(ts.seconds - midnight);
+  int n = snprintf(out, FEMU_RFC3339_MAX_BYTES + 8U, "%sT%02u:%02u:%02u.%03uZ",
+                   edge == 1U ? "-001-12-31" : "10000-01-01", seconds / 3600U, seconds / 60U % 60U,
+                   seconds % 60U, (unsigned)(ts.nanos / 1000000U));
+  return n > 0 && (size_t)n < FEMU_RFC3339_MAX_BYTES + 8U ? (size_t)n : 0U;
+}
+
 /* Rust collects TOTP before phone factors, then performs a stable sort by enrollment instant. */
 static void auth_put_mfa_info(femu_sbuf_t *b, const femu_json_val_t *factors, bool redacted) {
   size_t count = factors != NULL ? factors->u.array_val.count : 0U;
@@ -816,7 +841,7 @@ static void auth_put_mfa_info(femu_sbuf_t *b, const femu_json_val_t *factors, bo
   if (sortable) {
     for (size_t i = 0U; i < count; i++) {
       const femu_json_val_t *f = &factors->u.array_val.items[i];
-      valid[i] = femu_parse_rfc3339(auth_json_str_member(f, "enrolledAt"), &times[i], NULL) == FEMU_CLOCK_OK;
+      valid[i] = auth_factor_instant(f, &times[i]);
       phone[i] = auth_json_str_member(f, "phoneInfo").ptr != NULL;
     }
     auth_mfa_display_order(count, times, valid, phone, order);
@@ -858,8 +883,8 @@ static bool auth_put_artifact_mfa_info(femu_sbuf_t *b, const femu_json_val_t *fa
       if ((phone.ptr == NULL) != (pass == 1U)) continue;
       femu_i128_t when;
       char text[FEMU_RFC3339_MAX_BYTES + 8U];
-      if (femu_parse_rfc3339(auth_json_str_member(factor, "enrolledAt"), &when, NULL) != FEMU_CLOCK_OK) return false;
-      size_t len = auth_format_millis_rfc3339(auth_instant_millis(when), false, text);
+      if (!auth_factor_instant(factor, &when)) return false;
+      size_t len = auth_factor_export_time(when, text);
       if (len == 0U) return false;
       if (comma) (void)femu_sbuf_put_byte(b, ',');
       comma = true;
@@ -907,8 +932,7 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   auth_put_profile_str(b, ",\"photoUrl\":", u->photo_url, u->photo_url_empty);
   auth_put_optional_str(b, ",\"phoneNumber\":", u->phone_number);
   if (u->disabled || u->admin_created) (void)femu_sbuf_puts(b, u->disabled ? ",\"disabled\":true" : ",\"disabled\":false");
-  /* `attributes_text`: the text the claims were set from when there is one (strict keeps it, and reports even an
-   * empty object), else their canonical JSON when there are any. */
+  /* Management views preserve source text, even for an empty object. File exports use canonical JSON. */
   if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT &&
       femu_auth_attributes_original(cli_artifact, u->custom_attributes_text.ptr != NULL)) {
     (void)femu_sbuf_puts(b, ",\"customAttributes\":");
@@ -916,8 +940,7 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   } else if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT &&
              u->custom_claims->u.object_val.count > 0U) {
     femu_slice_t claims_text;
-    femu_json_err_t err = cli_artifact ? femu_json_write_attributes(u->custom_claims, arena, &claims_text)
-                                       : femu_json_write(u->custom_claims, arena, &claims_text);
+    femu_json_err_t err = femu_json_write_attributes(u->custom_claims, arena, &claims_text);
     if (err != FEMU_JSON_OK) return false;
     (void)femu_sbuf_puts(b, ",\"customAttributes\":");
     (void)femu_sbuf_put_json_str(b, claims_text);
@@ -4452,7 +4475,7 @@ static bool auth_admin_create(femu_services_t *svc,
   return true;
 }
 
-/* --- Strict `customAttributes` (`parse_custom_claims`) --- */
+/* --- Management API `customAttributes` (`parse_custom_claims`) --- */
 
 static bool auth_ascii_space(uint8_t c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
@@ -4498,18 +4521,24 @@ static const char *auth_malformed_custom_attributes(femu_slice_t a, femu_arena_t
   return message;
 }
 
-/* Strict: `text` as an account's custom claims, or production's refusal ("" when out of memory). The attributes
- * are an object without a reserved name, of at most FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES as written (so padding cannot
- * carry more than the limit). */
-static const char *auth_strict_custom_claims(femu_slice_t text, femu_arena_t *arena, const femu_json_val_t **out_claims) {
+/* Both management routes parse the same object. The batch limit is reported as a row error. */
+static const char *auth_account_claims(femu_slice_t text, femu_arena_t *arena, bool batch, auth_user_rec_t *user) {
+  if (!femu_auth_attributes_parse(batch, text.ptr != NULL, text.len)) return NULL;
   femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
   femu_slice_t copy = femu_svc_arena_dup(arena, text);
   if (claims == NULL || copy.ptr == NULL) return "";
-  if (femu_json_parse(copy, arena, claims) != FEMU_JSON_OK) {
-    const char *message = auth_malformed_custom_attributes(text, arena);
-    return message != NULL ? message : "";
-  }
-  if (claims->kind != FEMU_JSON_OBJECT) {
+  const femu_json_parse_opts_t input = {FEMU_JSON_DEFAULT_MAX_DEPTH, true};
+  femu_json_err_t parsed = femu_json_parse_ex(copy, arena, input, claims, NULL);
+  if (parsed == FEMU_JSON_ERR_OOM) return "";
+  if (parsed != FEMU_JSON_OK || claims->kind != FEMU_JSON_OBJECT) {
+    /* Rust formats a second parse of the rejected text using serde_json, including unsigned integers and -0. */
+    const femu_json_parse_opts_t diagnostic = {127U, false};
+    femu_json_err_t detail = femu_json_parse_preserve_number_kinds_ex(copy, arena, diagnostic, claims);
+    if (detail == FEMU_JSON_ERR_OOM) return "";
+    if (detail != FEMU_JSON_OK) {
+      const char *message = auth_malformed_custom_attributes(text, arena);
+      return message != NULL ? message : "";
+    }
     static const char kNotObject[] = "INVALID_CLAIMS : Not a JSON Object: ";
     femu_slice_t shown;
     if (femu_json_write(claims, arena, &shown) != FEMU_JSON_OK) return "";
@@ -4522,6 +4551,7 @@ static const char *auth_strict_custom_claims(femu_slice_t text, femu_arena_t *ar
   }
   for (size_t i = 0U; i < claims->u.object_val.count; i++) {
     femu_slice_t name = claims->u.object_val.members[i].key;
+    if (name.len == 0U) return "FORBIDDEN_CLAIM : ";
     if (!auth_custom_claim_name_reserved(name)) continue;
     /* Production names only the claim. */
     char *message = (char *)femu_arena_alloc(arena, name.len + 24U);
@@ -4529,8 +4559,8 @@ static const char *auth_strict_custom_claims(femu_slice_t text, femu_arena_t *ar
     snprintf(message, name.len + 24U, "FORBIDDEN_CLAIM : %.*s", (int)name.len, (const char *)name.ptr);
     return message;
   }
-  if (text.len > FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) return "CLAIMS_TOO_LARGE";
-  *out_claims = claims;
+  user->custom_claims = claims;
+  user->custom_attributes_text = text;
   return NULL;
 }
 
@@ -4857,6 +4887,14 @@ static void auth_put_stored_phone_factor(femu_sbuf_t *b,
   }
   (void)femu_sbuf_puts(b, ",\"enrolledAt\":");
   (void)femu_sbuf_put_json_str(b, femu_slice_from_bytes((const uint8_t *)when, when_len));
+  if (when_len == 0U) {
+    femu_timestamp_t ts = femu_services_i128_to_ts(enrolled_at);
+    if (femu_auth_factor_edge(ts.seconds) != 0U) {
+      char parts[96];
+      (void)snprintf(parts, sizeof(parts), ",\"utcSeconds\":%" PRId64 ",\"utcNanos\":%u", ts.seconds, (unsigned)ts.nanos);
+      (void)femu_sbuf_puts(b, parts);
+    }
+  }
   (void)femu_sbuf_puts(b, ",\"phoneInfo\":");
   (void)femu_sbuf_put_json_str(b, phone);
   (void)femu_sbuf_put_byte(b, '}');
@@ -5114,11 +5152,11 @@ static const char *auth_batch_stored_factor_refusal(const femu_json_val_t *items
 
 /* Decode row fields in adapter order. The store checks control characters after the emulator's conflicts. */
 static const char *auth_read_import_profile(const femu_json_val_t *row, auth_user_rec_t *rec,
-                                            femu_slice_t *claims_text, bool artifact) {
+                                            femu_slice_t *claims_text) {
   if (!auth_opt_str(row, "localId", &rec->uid)) return "INVALID_ARGUMENT : localId must be a string";
   if (rec->uid.len == 0U) return "localId is missing";
   if (!auth_opt_str(row, "email", &rec->email)) return "INVALID_ARGUMENT : email must be a string";
-  if (rec->email.ptr != NULL && (!artifact || rec->email.len > 0U) &&
+  if (rec->email.ptr != NULL &&
       memchr(rec->email.ptr, '@', rec->email.len) == NULL) return "email is invalid";
   if (rec->email.ptr == NULL) rec->email = femu_slice_from_cstr("");
   if (!auth_opt_str(row, "phoneNumber", &rec->phone_number)) return "INVALID_ARGUMENT : phoneNumber must be a string";
@@ -5170,9 +5208,7 @@ static const char *auth_batch_array_refusal(const femu_json_val_t *field, bool p
   return auth_batch_shape_refusal(provider, FEMU_JSON_ARRAY, field->u.array_val.items, field->u.array_val.count);
 }
 
-/* One imported row as an account (`batch_row_user`), or the row's refusal ("" when out of memory). The emulator
- * profile imports no password and stamps the import's instant; strict (`svc` strict) takes the row's password
- * credential and its `createdAt` and `lastLoginAt`. */
+/* One imported row as an account, or the row refusal (an empty message means allocation failure). */
 static const char *auth_batch_row_user(const femu_services_t *svc,
                                        const femu_json_val_t *row,
                                        const femu_pwhash_spec_t *spec,
@@ -5187,25 +5223,10 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   shape = auth_batch_array_refusal(femu_json_object_get(row, femu_slice_from_cstr("providerUserInfo")), true);
   if (shape != NULL) return shape;
   femu_slice_t claims_text;
-  const char *profile_refusal = auth_read_import_profile(row, rec, &claims_text, false);
+  const char *profile_refusal = auth_read_import_profile(row, rec, &claims_text);
   if (profile_refusal != NULL) return profile_refusal;
-  if (claims_text.len > 0U && svc->profile.kind == FEMU_PROFILE_STRICT) {
-    const char *claims_refusal = auth_strict_custom_claims(claims_text, arena, &rec->custom_claims);
-    if (claims_refusal != NULL) return claims_refusal;
-    rec->custom_attributes_text = claims_text;
-  } else if (claims_text.len > 0U) {
-    femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
-    femu_slice_t copy = femu_svc_arena_dup(arena, claims_text);
-    if (claims == NULL || copy.ptr == NULL) return "";
-    if (claims_text.len > FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES || femu_json_parse(copy, arena, claims) != FEMU_JSON_OK ||
-        claims->kind != FEMU_JSON_OBJECT) {
-      return "INVALID_CLAIMS";
-    }
-    for (size_t i = 0U; i < claims->u.object_val.count; i++) {
-      if (auth_custom_claim_name_reserved(claims->u.object_val.members[i].key)) return "FORBIDDEN_CLAIM";
-    }
-    rec->custom_claims = claims;
-  }
+  const char *claims_refusal = auth_account_claims(claims_text, arena, true, rec);
+  if (claims_refusal != NULL) return claims_refusal;
   const char *refusal = auth_batch_row_providers(row, rec);
   if (refusal != NULL) return refusal;
   if (!auth_opt_bool(row, "emailVerified", false, &rec->email_verified)) return "INVALID_ARGUMENT : emailVerified must be a boolean";
@@ -5394,7 +5415,7 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
   memset(rec, 0, sizeof(*rec));
   femu_slice_t attributes, phone, created, since;
   if (!auth_artifact_optional_text(row, "phoneNumber", &phone) ||
-      auth_read_import_profile(row, rec, &attributes, true) != NULL || !auth_artifact_providers(row, rec) ||
+      auth_read_import_profile(row, rec, &attributes) != NULL || !auth_artifact_providers(row, rec) ||
       !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
       auth_read_import_display(row, rec) != NULL || auth_stored_import_profile(rec) != NULL ||
       rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES ||
@@ -5441,13 +5462,12 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
                                                femu_services_t *svc, const femu_i128_t *imported_at) {
   femu_json_val_t parsed;
   const char *invalid = "invalid ordinary Auth account artifact";
-  if (femu_json_parse(document, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT ||
-      parsed.u.object_val.count != 2U ||
-      !femu_slice_eq(auth_json_str_member(&parsed, "kind"), femu_slice_from_cstr("identitytoolkit#DownloadAccountResponse"))) {
-    return invalid;
-  }
+  if (femu_json_parse(document, arena, &parsed) != FEMU_JSON_OK) return invalid;
+  /* AccountsFile::parse only reads users. The download kind belongs to the canonical export. */
+  const bool object = parsed.kind == FEMU_JSON_OBJECT;
   const femu_json_val_t *users = femu_json_object_get(&parsed, femu_slice_from_cstr("users"));
-  if (users == NULL || users->kind != FEMU_JSON_ARRAY) return invalid;
+  if (!femu_auth_accounts_shape(object, users != NULL, users != NULL && users->kind == FEMU_JSON_ARRAY)) return invalid;
+  if (users == NULL) return NULL;
   femu_cow_btree_t staged;
   if (svc != NULL) femu_btree_fork_view(&svc->auth_store, &staged);
   else femu_btree_init(&staged);
@@ -5628,6 +5648,12 @@ static const char *auth_batch_row_conflict(const femu_cow_btree_t *tree,
     const femu_slice_t fields[] = {p->provider_id, p->raw_id, p->email, p->display_name, p->photo_url};
     const char *error = auth_federated_text_error(fields);
     if (error != NULL) return error + sizeof("INVALID_ARGUMENT : ") - 1U;
+  }
+  /* The store checks the size after identity conflicts and profile validation. */
+  if (femu_auth_attributes_input(rec->custom_attributes_text.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) == 2U) {
+    snprintf(why, why_cap, "limit exceeded: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: %zu exceeds maximum %u (InclusiveMaximum, BoundaryConformance)",
+             rec->custom_attributes_text.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES);
+    return why;
   }
   return NULL;
 }
@@ -11964,6 +11990,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return auth_reply_invalid(arena, "USER_NOT_FOUND", out_status, out_reason, out_content_type, out_body);
     }
 
+    femu_slice_t attributes;
+    if (!auth_opt_str(&jb, "customAttributes", &attributes)) {
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT : customAttributes must be a string", AUTH_OUT);
+    }
+    const char *claims_refusal = auth_account_claims(attributes, arena, false, &urec);
+    if (claims_refusal != NULL && claims_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
+    if (claims_refusal != NULL) return auth_reply_invalid(arena, claims_refusal, AUTH_OUT);
+
     femu_slice_t old_email = urec.email;
     femu_slice_t old_phone = urec.phone_number;
     auth_idp_info_t old_provs[FEMU_AUTH_MAX_PROVIDERS];
@@ -12144,27 +12178,6 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       auth_mark_password_set(&urec, now);
     }
 
-    femu_json_val_t parsed_claims;
-    const femu_json_val_t *jca = femu_json_object_get(&jb, femu_slice_from_cstr("customAttributes"));
-    if (jca != NULL && svc->profile.kind == FEMU_PROFILE_STRICT && (jca->kind == FEMU_JSON_STRING || jca->kind == FEMU_JSON_NULL)) {
-      /* Production's refusals, and the attributes read back as they were set (`parse_custom_claims`). */
-      if (jca->kind == FEMU_JSON_STRING) {
-        femu_slice_t text = jca->u.str_val.ptr != NULL ? jca->u.str_val : femu_slice_from_cstr("");
-        const char *refusal = auth_strict_custom_claims(text, arena, &urec.custom_claims);
-        if (refusal != NULL && refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
-        if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
-        urec.custom_attributes_text = text;
-      }
-    } else if (jca != NULL) {
-      if (jca->kind != FEMU_JSON_STRING ||
-          femu_json_parse(jca->u.str_val, arena, &parsed_claims) != FEMU_JSON_OK ||
-          parsed_claims.kind != FEMU_JSON_OBJECT) {
-        return auth_reply_invalid(arena, "INVALID_CUSTOM_ATTRIBUTES", out_status, out_reason, out_content_type, out_body);
-      }
-      urec.custom_claims = &parsed_claims;
-      urec.custom_attributes_text = femu_slice_from_bytes(NULL, 0U);
-    }
-
     /* The deletions (`update`): the address after a new one was set, so both go (`clear_email`), with its
      * verification, which the administrator's removal keeps when it was true and the request's `emailVerified`
      * still sets; the password before a new one is set, so a new one stays (`clear_password`). */
@@ -12228,6 +12241,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (femu_btree_get(&svc->auth_store, lk, &link_owner) && !femu_slice_eq(link_owner, uid)) {
         return auth_reply_invalid(arena, "FEDERATED_USER_ID_ALREADY_LINKED", AUTH_OUT);
       }
+    }
+
+    if (femu_auth_attributes_input(attributes.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) == 2U) {
+      return auth_reply_invalid(arena, "CLAIMS_TOO_LARGE", AUTH_OUT);
     }
 
     /* A new password or address ends the sessions issued before it (`update`: `implicit_revocation`), and

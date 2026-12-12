@@ -255,6 +255,8 @@ schedule_tlc StorageMarkerPages "$TLC_WORKERS_LIGHT"
 schedule_tlc SchedulerOrder "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation SchedulerOrder bypass OldestFirst
 schedule_tlc_violation StorageMarkerPages repeated TypeOK
+schedule_tlc StorageEntryPages "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageEntryPages early Correct
 schedule_tlc StorageGcsAclMetadata "$TLC_WORKERS_LIGHT"
 schedule_tlc StorageGcsUploadEvents "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageGcsUploadEvents split_publish AtomicPublication
@@ -336,6 +338,10 @@ schedule_tlc_violation CliAuthFileDefaults clock Defaults
 schedule_tlc CliAuthFileProviders "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthFileProviders partial Preserved
 schedule_tlc_violation CliAuthFileProviders reorder Ordered
+schedule_tlc AuthAttributeText "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthAttributeText drop Original
+schedule_tlc_violation AuthAttributeText stale Original
+schedule_tlc_violation AuthAttributeText priority ErrorOrder
 schedule_tlc AuthUpdatedSettings "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthUpdatedSettings drop Written
 schedule_tlc CliConfigNumber "$TLC_WORKERS_LIGHT"
@@ -346,6 +352,9 @@ schedule_tlc_violation FunctionsAwaitOptions order ValidationOrder
 schedule_tlc_violation FunctionsAwaitOptions resume ResumeOptions
 schedule_tlc_violation FunctionsAwaitOptions broker BrokerScope
 schedule_tlc_violation FunctionsAwaitOptions deadline DeadlineStatus
+schedule_tlc FunctionsNamedWait "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsNamedWait shared Settled
+schedule_tlc_violation FunctionsNamedWait live Settled
 schedule_tlc FunctionsEventTrace "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsEventTrace reuse TraceFresh
 schedule_tlc_violation FunctionsEventTrace leak TraceScope
@@ -364,6 +373,9 @@ schedule_tlc_violation StorageEventData early_payload EventMetadata
 schedule_tlc_violation StorageEventData silent_mint TokenUpdate
 schedule_tlc FirestorePartitionUnary "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestorePartitionUnary skip IndexBeforePage
+schedule_tlc FirestoreGrpcPartition "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreGrpcPartition skip IndexFirst
+schedule_tlc_violation FirestoreGrpcPartition late Allowed
 schedule_tlc RtdbRegexRuns "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbRegexRuns fixedTarget SameSubset
 schedule_tlc_violation RtdbRegexRuns missingEnd SameSubset
@@ -388,6 +400,9 @@ schedule_tlc PubsubProjectReset "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubProjectReset scope Scope
 schedule_tlc_violation PubsubProjectReset partial Whole
 schedule_tlc_violation PubsubProjectReset links Attachments
+schedule_tlc PubsubSnapshotClock "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubSnapshotClock skip Expired
+schedule_tlc_violation PubsubSnapshotClock noWake Wake
 schedule_tlc ListenBoundary "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenBoundary EarlyAdd Consistent
 schedule_tlc_violation ListenBoundary LateClose LastVersion
@@ -442,6 +457,8 @@ schedule_tlc StorageDeclaredBucket "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageDeclaredBucket stale Selection
 schedule_tlc StorageCopyGeneration "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageCopyGeneration ignore_selector Selection
+schedule_tlc StorageVersionTarget "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageVersionTarget live Isolated
 schedule_tlc StorageCopyContentType "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageCopyContentType length_limit CopyAgrees
 schedule_tlc_violation StorageCopyContentType lose_empty CopyAgrees

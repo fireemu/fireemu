@@ -1,0 +1,4 @@
+Profile: emulator, strict
+History: overwrite, firebase, gcs
+Method: PATCH, PUT
+Target: old, live, absent

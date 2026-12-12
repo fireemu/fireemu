@@ -13,6 +13,9 @@ void proof_cli_auth_file_attributes(void) {
   assert(depth - 1U == FEMU_JSON_DEFAULT_MAX_DEPTH);
   size_t bytes = nondet_size(), name = nondet_size();
   bool reserved = nondet_bool(), publish = nondet_bool(), remembered = nondet_bool();
+  bool batch = nondet_bool(), present = nondet_bool();
+  bool parse = femu_auth_attributes_parse(batch, present, bytes);
+  assert((!parse) == (!present || (batch && bytes == 0U)));
   uint32_t action = femu_auth_attributes_input(bytes, 1000U);
   assert((action == 0U) == (bytes == 0U));
   assert((action == 1U) == (bytes >= 1U && bytes < 1001U));

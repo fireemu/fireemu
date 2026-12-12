@@ -19,6 +19,8 @@ extern const femu_product_ops_t femu_ps_product_ops;
 femu_ps_service_t *femu_ps_port_service(femu_server_t *srv);
 /* Commit a named project reset, or all projects outside named sessions when `project` is NULL. */
 void femu_ps_port_reset_scope(femu_server_t *srv, const femu_slice_t *project);
+/* Apply a committed shared-clock change before any observer can enqueue another one. */
+void femu_ps_port_clock_changed(femu_server_t *srv);
 /* Rescans streaming and push deliveries on the next event-loop tick after a control-plane commit. */
 void femu_ps_port_invalidate_delivery(femu_server_t *srv);
 /* Its push dispatcher (NULL when the port is not open). For tests. */

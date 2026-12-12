@@ -48,4 +48,11 @@ static inline bool femu_auth_attributes_original(bool publishing, bool source)
   return !publishing && source;
 }
 
+/* A batch ignores the empty string. An explicit update must parse it. */
+static inline bool femu_auth_attributes_parse(bool batch, bool present, size_t bytes)
+  _ensures(return == (present && (!batch || bytes > 0)))
+{
+  return present && (!batch || bytes != 0U);
+}
+
 #endif

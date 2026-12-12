@@ -3186,7 +3186,7 @@ static void sa5_cli_phone_provider_artifacts(void) {
       "{\"localId\":\"%s\",\"phoneNumber\":\"+15550100101\",\"createdAt\":\"0\",\"validSince\":\"0\",\"providerUserInfo\":%s}]}";
   static const char metadata[] = "[{\"providerId\":\"phone\",\"rawId\":\"+15550100202\",\"phoneNumber\":\"+15550100202\"}]";
   static const char *const invalid[] = {
-      "{}", "[null]", "[{\"providerId\":\"phone\"},{\"providerId\":\"phone\",\"rawId\":null}]",
+      "{}", "[null]", "[{\"rawId\":\"profile\"}]", "[{\"providerId\":\"phone\"},{\"providerId\":\"phone\",\"rawId\":null}]",
       "[{\"providerId\":\"phone\",\"rawId\":123}]", "[{\"providerId\":\"phone\",\"rawId\":\"bad\\ntext\"}]"};
   sac_env_t e;
   sac_open(&e, SAC_STRICT);
@@ -3223,21 +3223,72 @@ static void sa5_cli_phone_provider_artifacts(void) {
   sac_close(&e);
 }
 
+/* A duplicate local ID makes the next validation step observable even if little space remains. */
+static void sa5_attribute_limits(void) {
+  sac_env_t e;
+  sac_open(&e, SAC_EMULATOR);
+  CHECK(sa5_ok(&e, sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchCreate",
+      "{\"users\":[{\"localId\":\"x\",\"customAttributes\":\"{\\\"x\\\":\\\"\\\\b\\\\f\\\"}\"}]}")));
+  const char *expected = "\"customAttributes\":\"{\\\"x\\\":\\\"\\\\b\\\\f\\\"}\"";
+  CHECK(sa5_lookup_has(&e, "x", expected));
+  uint64_t before = e.svc.next_token_version;
+  femu_slice_t row = femu_slice_from_cstr("{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
+                                        "{\"localId\":\"x\",\"customAttributes\":\"{\\\"p\\\":[1,2]}\"}]}");
+  femu_arena_t measure;
+  CHECK(femu_arena_init(&measure, 4096U));
+  femu_json_val_t outer;
+  CHECK(femu_json_parse(row, &measure, &outer) == FEMU_JSON_OK);
+  /* Leave space for an index lookup, first before allocating the attribute object and then before parsing it. */
+  size_t outer_bytes = measure.total_used;
+  CHECK(femu_arena_alloc(&measure, sizeof(femu_json_val_t)) != NULL);
+  size_t caps[] = {outer_bytes + 8U, measure.total_used + 8U};
+  femu_arena_destroy(&measure);
+  for (size_t i = 0U; i < sizeof(caps) / sizeof(caps[0]); i++) {
+    femu_arena_t tight;
+    CHECK(femu_arena_init_bounded(&tight, caps[i], caps[i]));
+    const char *error = femu_auth_artifact_import_accounts(&e.svc, row, &tight);
+    CHECK(tight.allocation_failed && error != NULL && strcmp(error, "out of memory") == 0);
+    femu_arena_destroy(&tight);
+  }
+  const char *duplicate = femu_auth_artifact_import_accounts(&e.svc, row, &e.arena);
+  CHECK(duplicate != NULL && strcmp(duplicate, "duplicate Auth account localId") == 0);
+  CHECK(e.svc.next_token_version == before);
+  CHECK(sa5_lookup_has(&e, "x", expected));
+  sac_close(&e);
+}
+
 static void sa5_cli_attribute_files(void) {
   const char *format = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
       "{\"localId\":\"first\"},{\"localId\":\"second\",\"customAttributes\":\"%s\"}]}";
   sac_env_t e;
   sac_open(&e, SAC_STRICT);
   uint64_t before = e.svc.next_token_version;
-  static const char *const bad[] = {"[]", "false", "{", "{\\\"\\\":true}", "{\\\"a\\\":1,\\\"email\\\":0}"};
+  static const char *const bad[] = {"[]", "false", "{", "{}x", "{\\\"\\\":true}", "{\\\"a\\\":1,\\\"email\\\":0}"};
   for (size_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); i++) {
     const char *doc = sa5_fmt(&e, format, bad[i]);
     const char *err = femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(doc), &e.arena);
     CHECK(err != NULL && strcmp(err, "invalid ordinary Auth account artifact") == 0);
     CHECK(e.svc.next_token_version == before);
+    femu_slice_t ignored;
+    CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/first"), &ignored));
   }
   const char *doc = sa5_fmt(&e, format, " {\\\"z\\\":1e20, \\\"b\\\":\\\"\\\\b\\\\f\\\",\\\"a\\\":[1e-5,1e-4]} ");
   CHECK(femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(doc), &e.arena) == NULL);
+  /* A writer that runs out of space while encoding the attributes must discard the entire export. */
+  bool failed_during_write = false;
+  for (size_t cap = 256U; cap <= 65536U; cap += 64U) {
+    femu_arena_t tight;
+    CHECK(femu_arena_init_bounded(&tight, cap, cap));
+    femu_slice_t partial = {0};
+    const char *error = femu_auth_artifact_export_accounts(&e.svc, &tight, &partial);
+    if (error != NULL) {
+      CHECK(tight.allocation_failed && partial.ptr == NULL);
+      failed_during_write = strcmp(error, "could not serialize the Auth account or its MFA factors") == 0;
+    }
+    femu_arena_destroy(&tight);
+    if (failed_during_write || error == NULL) break;
+  }
+  CHECK(failed_during_write);
   femu_slice_t saved, again;
   CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &saved) == NULL);
   CHECK(fsc_has(saved, "\"customAttributes\":\"{\\\"a\\\":[1e-5,0.0001],\\\"b\\\":\\\"\\\\u0008\\\\u000c\\\",\\\"z\\\":1e20}\""));
@@ -3250,7 +3301,51 @@ static void sa5_cli_attribute_files(void) {
   sac_close(&e);
 }
 
+/* The ordinary file cannot represent every stored account. Do not silently omit a field or publish a partial file. */
+static void sa5_cli_provider_file_boundaries(void) {
+  sac_env_t e;
+  sac_open(&e, SAC_STRICT);
+  static const char unsupported[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
+      "{\"localId\":\"early\"},{\"localId\":\"late\",\"providerUserInfo\":["
+      "{\"providerId\":\"oidc.example\",\"rawId\":\"profile\"},{\"providerId\":\"emailLink\"}]}]}";
+  uint64_t version = e.svc.next_token_version;
+  const char *error = femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(unsupported), &e.arena);
+  CHECK(error != NULL && strcmp(error, "invalid ordinary Auth account artifact") == 0);
+  CHECK(e.svc.next_token_version == version);
+  femu_slice_t ignored;
+  CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/early"), &ignored));
+  CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/late"), &ignored));
+
+  static const char ordinary[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":[{\"localId\":\"first\"}]}";
+  CHECK(femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(ordinary), &e.arena) == NULL);
+  /* Supply a synthetic stored row for each independent reason that an export must fail. */
+  static const char *const fields[] = {
+      "\"createdAt\":\"0\",\"validSince\":\"0\",\"passwordHash\":\"marker\"",
+      "\"createdAt\":\"0\",\"validSince\":\"0\",\"customAuth\":true",
+      "\"createdAt\":\"0\",\"validSince\":\"0\",\"passwordUpdatedAt\":0",
+      "\"validSince\":\"0\"",
+      "\"createdAt\":\"0\"",
+  };
+  femu_slice_t key = femu_slice_from_cstr("uid/last");
+  for (size_t i = 0U; i < sizeof(fields) / sizeof(fields[0]); i++) {
+    const char *row = sa5_fmt(&e, "{\"localId\":\"last\",%s}", fields[i]);
+    CHECK(femu_btree_upsert(&e.svc.auth_store, key, femu_slice_from_cstr(row), NULL) == FEMU_STORE_OK);
+    femu_slice_t partial = {0};
+    error = femu_auth_artifact_export_accounts(&e.svc, &e.arena, &partial);
+    CHECK(error != NULL && strcmp(error, "unsupported Auth account fields") == 0);
+    CHECK(partial.ptr == NULL && partial.len == 0U);
+  }
+  femu_slice_t supported = femu_slice_from_cstr("{\"localId\":\"last\",\"createdAt\":\"0\",\"validSince\":\"0\",\"customAuth\":false}");
+  CHECK(femu_btree_upsert(&e.svc.auth_store, key, supported, NULL) == FEMU_STORE_OK);
+  femu_slice_t saved;
+  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &saved) == NULL);
+  CHECK(fsc_has(saved, "\"localId\":\"first\"") && fsc_has(saved, "\"localId\":\"last\""));
+  sac_close(&e);
+}
+
 static FEMU_TEST_NOINLINE void test_strict_auth_5_cli_phone_owners(void) {
+  sa5_cli_provider_file_boundaries();
+  sa5_attribute_limits();
   sa5_cli_attribute_files();
   sa5_cli_phone_provider_artifacts();
   static const char doc[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["

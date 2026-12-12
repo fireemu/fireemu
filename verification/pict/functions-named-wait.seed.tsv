@@ -1,0 +1,16 @@
+Profile	Runtime	Target	Scope	Broker	Compact
+strict	Disabled	Owned	Omitted	Omitted	Omitted
+emulator	Disabled	Owned	Omitted	Omitted	Omitted
+strict	Enabled	Owned	All	Yes	Yes
+strict	Enabled	Peer	Runnable	Yes	No
+emulator	Enabled	Owned	Runnable	Yes	No
+emulator	Enabled	Default	All	Yes	Yes
+strict	Disabled	Default	All	Yes	No
+strict	Enabled	Gone	Invalid	Invalid	Invalid
+strict	Disabled	Absent	All	Yes	No
+emulator	Enabled	Encoded	All	Yes	No
+emulator	Disabled	Empty	Omitted	Omitted	Omitted
+strict	Enabled	Nested	Omitted	Omitted	Omitted
+strict	Enabled	Owned	Invalid	Invalid	Invalid
+strict	Enabled	Owned	All	Invalid	Invalid
+strict	Enabled	Owned	All	Yes	Invalid

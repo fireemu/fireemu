@@ -1258,16 +1258,16 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
   snprintf(b, sizeof(b), "\"localId\":\"d2\",\"photoUrl\":\"%s\"", a);
   CHECK(strcmp(mauth_import_one(m, b), "") == 0);
   /* customAttributes: a JSON object of at most 1000 bytes, without reserved names. */
-  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"c0\",\"customAttributes\":\"1\""), "INVALID_CLAIMS") == 0);
+  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"c0\",\"customAttributes\":\"1\""), "INVALID_CLAIMS : Not a JSON Object: 1") == 0);
   mauth_fill(a, 'v', 992U); /* {\"k\":\"...\"} is 8 bytes more */
   snprintf(b, sizeof(b), "\"localId\":\"c1\",\"customAttributes\":\"{\\\"k\\\":\\\"%s\\\"}\"", a);
   CHECK(strcmp(mauth_import_one(m, b), "") == 0);
   mauth_fill(a, 'v', 993U);
   snprintf(b, sizeof(b), "\"localId\":\"c2\",\"customAttributes\":\"{\\\"k\\\":\\\"%s\\\"}\"", a);
-  CHECK(strcmp(mauth_import_one(m, b), "INVALID_CLAIMS") == 0);
+  CHECK(strcmp(mauth_import_one(m, b), "limit exceeded: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: 1001 exceeds maximum 1000 (InclusiveMaximum, BoundaryConformance)") == 0);
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"c3\",\"customAttributes\":\"{\\\"a\\\":1,\\\"sub\\\":\\\"x\\\"}\""),
-               "FORBIDDEN_CLAIM") == 0);
-  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"c4\",\"customAttributes\":\"{\\\"iss\\\":1}\""), "FORBIDDEN_CLAIM") == 0);
+               "FORBIDDEN_CLAIM : sub") == 0);
+  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"c4\",\"customAttributes\":\"{\\\"iss\\\":1}\""), "FORBIDDEN_CLAIM : iss") == 0);
 
   /* mfaInfo: an enrollment id and a uid of at most 128 bytes, the given enrollment time, every factor kept. */
   mauth_fill(a, 'f', 128U);

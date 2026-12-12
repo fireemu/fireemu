@@ -15,6 +15,8 @@
 #include "femu_storage_marker_pal.h"
 #include "femu_storage_upload_type.h"
 #include "femu_storage_event.h"
+#include "femu_storage_version_target.h"
+#include "femu_storage_entry.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -5664,7 +5666,7 @@ static bool se_collect_listing(se_ctx_t *c,
   scan.arena = c->arena;
   scan.key_prefix = lo;
   scan.prefix = prefix;
-  scan.hide_empty_segs = hide_empty_segments;
+  /* Firebase checks the folded entry. A hidden item can still contribute a visible prefix. */
   (void)femu_btree_range_scan(&c->svc->storage_store, (femu_range_bound_t){FEMU_BOUND_INCLUDED, lo},
                               (femu_range_bound_t){FEMU_BOUND_EXCLUDED, hi}, false, 0U, 0U, st_list_scan_cb, &scan);
   if (scan.oom) return false;
@@ -5684,6 +5686,11 @@ static bool se_collect_listing(se_ctx_t *c,
           break;
         }
       }
+    }
+    if (hide_empty_segments) {
+      bool slash = entry.len > 0U && entry.ptr[entry.len - 1U] == '/';
+      size_t length = femu_storage_entry_length(entry.len, folded, slash);
+      if (length == 0U || se_has_empty_path_segment(femu_slice_from_bytes(entry.ptr, length))) continue;
     }
     if (out->count > 0U && femu_slice_eq(out->entries[out->count - 1U], entry)) continue;
     out->entries[out->count] = entry;
@@ -6250,7 +6257,7 @@ static bool se_fb_delete(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     return true;
   }
   if (!found) return se_fb_object_not_found(c);
-  if (!se_remove_live(c, &m, c->strict)) return true;
+  if (!se_remove_live(c, &m, true)) return true;
   /* Production frames the 204 with `Content-Length: 0` (recorded STORAGE-STRICTNESS-OBS ss-48adbd8e, F2; reference
    * storage.rs:10266); the official emulator sends none. */
   if (c->strict) se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
@@ -7421,6 +7428,17 @@ static bool se_gcs_remove_object(se_ctx_t *c, const se_obj_meta_t *m, bool has_g
   return has_gen ? se_remove(c, m) : se_remove_live(c, m, true);
 }
 
+static bool se_save_gcs_metadata(se_ctx_t *c, se_obj_meta_t *m) {
+  if (m->time_deleted.len > 0U) {
+    if (!se_put_version(c, m)) return true;
+    /* Only the update response omits the archive timestamp. */
+    m->time_deleted = femu_slice_from_cstr("");
+  } else if (!se_put(c, m, SE_EV_METADATA, NULL)) {
+    return true;
+  }
+  return se_reply_gcs_object(c, m);
+}
+
 static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media) {
   femu_slice_t method = c->req->method;
   se_obj_meta_t m;
@@ -7464,8 +7482,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   m.updated = se_now_rfc3339(c);
   if (!noncurrent) se_acl_request(c, &m, "predefinedAcl", false, doc);
   /* A noncurrent generation changes alone and announces nothing; the live object is untouched. */
-  if (noncurrent ? !se_put_version(c, &m) : !se_put(c, &m, SE_EV_METADATA, NULL)) return true;
-  return se_reply_gcs_object(c, &m);
+  return se_save_gcs_metadata(c, &m);
 }
 
 /* An upload's guards against the live object it would replace; `false` after writing the refusal. */
@@ -7486,7 +7503,7 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   /* Both /storage and /download select media only with alt=media. */
   bool media = c->shape.media;
   if (c->strict) return se_gcs_object_strict(c, bucket, name, media);
-  femu_slice_t method = c->req->method, want_gen;
+  femu_slice_t method = c->req->method;
   se_obj_meta_t m;
   bool found = false;
   uint64_t gen = 0ULL;
@@ -7501,22 +7518,21 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     if (!se_gcs_remove_object(c, &m, has_gen)) return true;
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
-  if (!se_load(c, bucket, name, &m, &found)) return se_oom(c);
-  bool has_gen = se_q(c, "generation", &want_gen) && want_gen.len > 0U;
-  if (found && has_gen && (!femu_svc_parse_u64_strict(want_gen, &gen) || gen != m.generation)) {
-    found = false;
-  }
   const femu_json_val_t *doc = NULL;
   bool patch = se_is(method, "PATCH");
   if (!se_gcs_object_document(c, patch, &doc)) return true;
+  bool selected = false;
+  if (!se_generation_param(c, &selected, &gen)) return true;
+  if (selected && !se_load_generation(c, bucket, name, gen, &m, &found)) return se_oom(c);
+  if ((!selected || femu_storage_retry_live(c->strict, selected, found)) &&
+      !se_load(c, bucket, name, &m, &found)) return se_oom(c);
   if (!found) return se_gcs_no_such_object(c, bucket, name, false);
   const char *refusal = se_apply_patch(c, &m, doc, patch ? SE_PATCH_GCS : SE_PATCH_REPLACE);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
   if (patch && !se_gcs_patch_budget(c, &m)) return true;
   m.metageneration++;
   m.updated = se_now_rfc3339(c);
-  if (!se_put(c, &m, SE_EV_METADATA, NULL)) return true;
-  return se_reply_gcs_object(c, &m);
+  return se_save_gcs_metadata(c, &m);
 }
 
 /* The project that owns `bucket` (`project_of_bucket`): the session registry's answer, or this service's project. */
