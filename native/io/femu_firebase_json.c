@@ -404,7 +404,8 @@ bool femu_firebase_json_parse(femu_slice_t text,
   femu_json_val_t root;
   femu_json_parse_opts_t opts = {32U, false};
   bool ok = true;
-  if (femu_json_parse_ex(text, &arena, opts, &root, NULL) != FEMU_JSON_OK) {
+  /* Emulator ports must be unsigned JSON integers. Serde treats a bare -0 as a float. */
+  if (femu_json_parse_preserve_number_kinds_ex(text, &arena, opts, &root) != FEMU_JSON_OK) {
     ok = fbj_fail(&c, "%s: firebase.json does not parse", label);
   } else if (root.kind == FEMU_JSON_OBJECT && fbj_member(&root, "schemaVersion") != NULL) {
     ok = fbj_fail(&c,
