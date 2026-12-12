@@ -55,14 +55,16 @@ def daemon(binary, profile, reference):
 
 
 def request(host, method, path, body=None, token="owner", content_type="application/json"):
-    connection = http.client.HTTPConnection(host, timeout=5)
+    owned = not isinstance(host, http.client.HTTPConnection)
+    connection = http.client.HTTPConnection(host, timeout=5) if owned else host
     try:
         headers = {"Authorization": f"Bearer {token}", "Content-Type": content_type}
         connection.request(method, path, body, headers)
         response = connection.getresponse()
         return response.status, dict((key.lower(), val) for key, val in response.getheaders()), response.read()
     finally:
-        connection.close()
+        if owned:
+            connection.close()
 
 
 def frames(body):
