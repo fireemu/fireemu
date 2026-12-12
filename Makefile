@@ -184,6 +184,12 @@ build/femu_cli: $(CLI_OBJS)
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
+.PHONY: test-fn-remote-config
+test-fn-remote-config:
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) test/test_fn_remote_config.c $(JSON_SRCS) $(BASE_SRCS) native/io/femu_clock.c $(LDFLAGS) -o build/test_fn_remote_config
+	./build/test_fn_remote_config
+
 .PHONY: test-auth-attribute-numbers test-auth-updated-settings
 test-auth-updated-settings:
 	@mkdir -p build
@@ -195,12 +201,12 @@ test-auth-attribute-numbers:
 	$(CC) $(CPPFLAGS) $(CFLAGS) test/test_cli_auth_attribute_numbers.c $(JSON_SRCS) $(BASE_SRCS) $(LDFLAGS) -o build/test_cli_auth_attribute_numbers
 	./build/test_cli_auth_attribute_numbers
 
-test: test-auth-attribute-numbers test-auth-updated-settings
+test: test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	sh scripts/run-suites.sh ./build/test_main
 
-test-serial: test-auth-attribute-numbers test-auth-updated-settings
+test-serial: test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	./build/test_main
@@ -295,6 +301,8 @@ diff-test-public-rest: build/femu_cli
 	python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --offset-only; \
 	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --sort-name-only; \
 	python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --sort-name-only; \
+	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --remove-only; \
+	python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --remove-only; \
 	python3 -B test/differential/auth_mfa_config_show.py build/femu_cli "$$rust" --show-only; \
 	python3 test/differential/firestore_batch_write.py build/femu_cli "$$rust" --conformance "$$repo/conformance"; \
 	python3 test/differential/firestore_query_diagnostics.py build/femu_cli "$$rust" "$$repo"; \
@@ -340,6 +348,7 @@ diff-test-public-rest: build/femu_cli
 	python3 -B test/differential/functions_clock_mode.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_unserved.py build/femu_cli "$$rust"; \
 	python3 -B test/differential/functions_products.py build/femu_cli "$$rust"; \
+	python3 -B test/differential/functions_remote_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_publish_ids.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_task_lookup.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_task_route.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
