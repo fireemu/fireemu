@@ -558,8 +558,8 @@ async fn all_after_a_long_jump_admits_at_most_the_cap_per_job_and_keeps_the_rest
         ],
         "the cap's worth of the oldest runs, not a sample of the jump"
     );
-    assert_eq!(times_of(&admitted, "nightly").len(), 5);
-    assert_eq!(times_of(&admitted, "failSchedule").len(), 5);
+    assert_eq!(times_of(&admitted, "nightly").len(), 0);
+    assert_eq!(times_of(&admitted, "failSchedule").len(), 0);
     assert!(pending(&runtime), "the rest of the backlog stays due");
     assert!(
         outcomes(&runtime, "tick").is_empty(),
@@ -621,28 +621,30 @@ async fn latest_and_none_also_answer_a_schedule_written_as_cron_fields() {
 }
 
 #[tokio::test]
-async fn a_small_cap_applies_per_job_so_one_backlog_cannot_starve_another() {
-    use super::OverlapPolicy;
-    let (runtime, clock) = runtime_with(CatchUpPolicy::All, OverlapPolicy::Allow, 2, START).await;
-    // 03:05 the next day: 181 runs of `tick`, one each of the 03:00 jobs.
-    advance(&clock, 15 * 3600 + 4 * 60);
-    runtime.on_clock_changed();
-    let admitted = admitted(&runtime);
-    assert_eq!(
-        times_of(&admitted, "tick"),
-        vec!["2026-08-29T12:05:00Z", "2026-08-29T12:10:00Z"]
-    );
-    assert_eq!(
-        times_of(&admitted, "nightly"),
-        vec!["2026-08-30T03:00:00Z"],
-        "the busy job does not hold the others back"
-    );
-    assert_eq!(
-        times_of(&admitted, "failSchedule"),
-        vec!["2026-08-30T03:00:00Z"]
-    );
-    assert!(pending(&runtime), "the rest of the tick backlog stays due");
-    finish(&runtime).await;
+async fn a_small_cap_preserves_global_order_and_eventually_admits_every_job() {
+    let jump = 15 * 3600 + 4 * 60;
+    let expected = model(START + jump, 1);
+    for cap in [1, 2, 5] {
+        let (runtime, clock) =
+            runtime_with(CatchUpPolicy::All, super::OverlapPolicy::Allow, cap, START).await;
+        advance(&clock, jump);
+        let mut order = Vec::new();
+        for _ in 0..=expected.len() {
+            runtime.on_clock_changed();
+            let batch = admitted(&runtime);
+            assert!(times_of(&batch, "tick").len() <= cap);
+            order.extend(batch.into_iter().map(|(name, at)| (name, seconds(&at))));
+            if !pending(&runtime) {
+                break;
+            }
+            runtime.inner.lock().unwrap().payloads.clear();
+        }
+        assert!(!pending(&runtime));
+        assert!(order.windows(2).all(|w| w[0].1 <= w[1].1), "cap={cap}");
+        order.sort();
+        assert_eq!(order, expected);
+        finish(&runtime).await;
+    }
 }
 
 // ----- clock moves and boundaries -------------------------------------------------------

@@ -5243,6 +5243,7 @@ impl FunctionsRuntime {
                 let mut pending = false;
                 let mut steps = 0u64;
                 let mut runs = Vec::new();
+                let mut first_deferred = None;
                 let mut skipped: Vec<(String, RunCount)> = Vec::new();
                 let jobs: &mut [_] = if backlog_held {
                     &mut []
@@ -5265,7 +5266,12 @@ impl FunctionsRuntime {
                                 .filter_map(|at| at.checked_add(job.phase))
                                 .collect::<Vec<_>>();
                             if due.len() > chunk {
-                                // Beyond the cap: enqueue `chunk` runs now and leave the cursor at
+                                let boundary = (due[chunk], job_index);
+                                first_deferred = Some(
+                                    first_deferred
+                                        .map_or(boundary, |old| std::cmp::min(old, boundary)),
+                                );
+                                // Beyond the cap: consider `chunk` runs now and leave the cursor at
                                 // the last one so the rest stays due instead of vanishing.
                                 let kept: Vec<LogicalInstant> =
                                     due.into_iter().take(chunk).collect();
@@ -5329,6 +5335,18 @@ impl FunctionsRuntime {
                 // the sweep stops at the first capacity refusal, so freed capacity always goes to the
                 // oldest due run, whatever its job and however many copies it needs.
                 runs.sort_by_key(|(_, at)| at.as_nanos());
+                // A later job must not pass an earlier occurrence omitted by the per-job
+                // cap. Keep the same tie order across sweeps as within a single sweep.
+                if let Some(boundary) = first_deferred {
+                    let keep = runs.partition_point(|&(index, at)| (at, index) < boundary);
+                    for &(index, at) in &runs[keep..] {
+                        let job = &mut inner.jobs[index];
+                        job.cursor = job
+                            .cursor
+                            .min(LogicalInstant::from_nanos(at.as_nanos() - 1));
+                    }
+                    runs.truncate(keep);
+                }
                 // The handlers executing before this sweep: under `skip-in-flight` only these suppress an occurrence, never a
                 // run this same sweep admitted (a jump over several occurrences runs each, as each would have run when it came).
                 let executing: BTreeSet<String> = inner.running.values().cloned().collect();
