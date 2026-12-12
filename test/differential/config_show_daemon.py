@@ -8,7 +8,8 @@ import sys
 import tempfile
 
 
-PRODUCTS = ("storage", "database", "pubsub", "tasks")
+PRODUCTS = ("storage", "database", "pubsub", "tasks", "auth", "firestore", "functions")
+KEYS = {name: ("http" if name == "auth" else name) + "Port" for name in PRODUCTS}
 PORTS = {"zero": 0, "fixed": 9274, "max": 65535}
 
 
@@ -35,7 +36,7 @@ def write_case(root, row):
             port = PORTS[base] if overlay == "same" else 9285 if overlay == "fixed" else PORTS[overlay]
             emulators[product] = {"port": port}
         (root / "firebase.json").write_text(json.dumps({"emulators": emulators}))
-    daemon = {} if base == "absent" else {product + "Port": PORTS[base]}
+    daemon = {} if base == "absent" else {KEYS[product]: PORTS[base]}
     path = root / ("fireemu." + row["Format"])
     if row["Format"] == "toml":
         lines = [f"{k} = {json.dumps(v)}" for k, v in doc.items()]
@@ -57,17 +58,17 @@ def main(native, reference):
             path = write_case(pathlib.Path(folder), case)
             expected, actual = show(reference, path), show(native, path)
             for product in PRODUCTS:
-                key = "daemon." + product + "Port"
+                key = "daemon." + KEYS[product]
                 if actual.get(key) != expected[key] or type(actual[key]["value"]) is not int:
                     errors.append((case, key, expected[key], actual.get(key)))
         project = pathlib.Path(folder) / "firebase.json"
         config = pathlib.Path(folder) / "fireemu.json"
-        doc = {"schemaVersion": 1, "firebaseJson": project.name, "daemon": {k + "Port": 0 for k in PRODUCTS}}
+        doc = {"schemaVersion": 1, "firebaseJson": project.name, "daemon": {k: 0 for k in KEYS.values()}}
         config.write_text(json.dumps(doc))
         project.write_text(json.dumps({"functions": {"source": "worker"},
                                        "emulators": {k: {"port": i + 8900} for i, k in enumerate(PRODUCTS)}}))
         expected, actual = show(reference, config), show(native, config)
-        for key in ["functions.source", *(f"daemon.{p}Port" for p in PRODUCTS)]:
+        for key in ["functions.source", *(f"daemon.{k}" for k in KEYS.values())]:
             if actual.get(key) != expected[key]:
                 errors.append(("combined", key, expected[key], actual.get(key)))
         for name in PRODUCTS:

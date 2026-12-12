@@ -458,10 +458,17 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
       femu_slice_from_cstr("{\"emulators\":{\"ui\":{\"enabled\":true},\"firestore\":{\"port\":8080},\"database\":{},"
                            "\"singleProjectMode\":true}}"),
       "firebase.json", "/w", &fb, ci_collect_note, notes, err, sizeof(err)));
-  CHECK(strcmp(notes, "emulators.firestore in firebase.json is not read by femu_cli and is ignored\n"
-                      "emulators.singleProjectMode in firebase.json is not read by femu_cli and is ignored\n"
+  CHECK(fb.has_firestore_port && fb.firestore_port == 8080U);
+  CHECK(strcmp(notes, "emulators.singleProjectMode in firebase.json is not read by femu_cli and is ignored\n"
                       "emulators.ui in firebase.json is not read by femu_cli and is ignored\n") == 0);
   CHECK(fb.has_database && !fb.has_database_port);
+
+  CHECK(femu_firebase_json_parse(
+      femu_slice_from_cstr("{\"emulators\":{\"auth\":{\"port\":0},\"firestore\":{\"host\":\"localhost\"},"
+                           "\"functions\":{\"port\":65535}}}"),
+      "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
+  CHECK(fb.has_http_port && fb.http_port == 0U);
+  CHECK(!fb.has_firestore_port && fb.has_functions_port && fb.functions_port == 65535U);
 
   static const struct {
     const char *doc;
