@@ -721,13 +721,32 @@ static void s3_copy_source_generation(bool strict) {
   char q[64], want[128], target[256];
   s3_open_profile(&s, strict);
   s3_set_versioning(&s, true);
-  /* Restoring an old generation: copy it over the live name. */
   uint64_t one = s3_upload(&s, "o.txt", "one");
   uint64_t two = s3_upload(&s, "o.txt", "two");
+  (void)s3_drain();
+
+  /* An exhausted query arena must not turn a numbered copy into a live one. */
+  char large[2048];
+  size_t prefix = (size_t)snprintf(large, sizeof(large), S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/refused.txt?sourceGeneration=%" PRIu64, one);
+  CHECK(prefix < sizeof(large));
+  memset(large + prefix, '&', sizeof(large) - prefix - 1U);
+  large[sizeof(large) - 1U] = '\0';
+  uint64_t next = s.e.svc.next_storage_gen;
+  femu_arena_t original = s.e.arena;
+  CHECK(femu_arena_init_bounded(&s.e.arena, 16384U, 16384U));
+  uint16_t status = s3_call(&s, "POST", large, "{}");
+  CHECK(s.e.arena.allocation_failed);
+  femu_arena_destroy(&s.e.arena);
+  s.e.arena = original;
+  CHECK(status == 500U && s3_events_are("") && s.e.svc.next_storage_gen == next);
+  CHECK(s3_object(&s, "GET", "refused.txt", "", "") == 404U && s3_media_is(&s, "o.txt", "", "two"));
+
   /* A generation selector for an ordinary GET does not select the copy source. */
   snprintf(target, sizeof(target), S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/live.txt?generation=%" PRIu64, one);
   CHECK(s3_call(&s, "POST", target, "{}") == 200U && s3_media_is(&s, "live.txt", "", "two"));
   (void)s3_drain();
+
+  /* Restore the archived contents over the live name. */
   snprintf(target, sizeof(target), S3_B "/o/o.txt/copyTo/b/" S3_BUCKET "/o/o.txt?sourceGeneration=%" PRIu64 "&other=1", one);
   CHECK(s3_call(&s, "POST", target, "{}") == 200U);
   uint64_t restored = s3_gen_of(s3_body(&s));
