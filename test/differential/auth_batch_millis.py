@@ -32,7 +32,10 @@ def trial(address, index, case):
         target["salt"] = "!"
     users = [{"localId": f"left-{uid}"}, {"localId": f"right-{uid}"}]
     users.insert(("First", "Middle", "Last").index(case["Position"]), target)
-    status, response = request(address, ":batchCreate", {"users": users, "allowOverwrite": True})
+    body = {"users": users, "allowOverwrite": True}
+    if case["Context"] == "InvalidOption":
+        body["hashAlgorithm"] = "unsupported-option"
+    status, response = request(address, ":batchCreate", body)
     lookup, result = request(address, ":lookup", {"localId": [u["localId"] for u in users]})
     assert lookup == 200 and status in (200, 400), (case, status, lookup)
     found = {item["localId"]: item.get("email") for item in result["users"]}

@@ -14,3 +14,9 @@ Emulator	lastLoginAt	Null	InvalidBytes	First
 Strict	lastLoginAt	Null	InvalidBytes	First
 Strict	Both	Bool	RowShape	Middle
 Emulator	createdAt	Signed	Plain	First
+Emulator	createdAt	Zero	InvalidOption	First
+Emulator	lastLoginAt	Overflow	InvalidOption	Last
+Strict	createdAt	Zero	InvalidOption	First
+Strict	lastLoginAt	Overflow	InvalidOption	Last
+Exact	createdAt	Zero	InvalidOption	First
+Exact	lastLoginAt	Overflow	InvalidOption	Last
