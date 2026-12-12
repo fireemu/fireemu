@@ -285,8 +285,10 @@ bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_fi
                                         femu_storage_targets_t *targets, char *err, size_t err_cap) {
   fbj_ctx_t c = {NULL, NULL, err, err_cap, NULL, NULL};
   if (targets != NULL) targets->count = 0U;
-  char path[FEMU_FIREBASE_JSON_MAX_PATH] = ".firebaserc";
-  if (firebase_path != NULL && !femu_firebase_json_join(firebase_path, ".firebaserc", path, sizeof(path))) {
+  /* A valid Firebase file name can be shorter than the sibling name. Keep room for the full directory and both the separator and terminator. */
+  static const char rc_name[] = ".firebaserc";
+  char path[FEMU_FIREBASE_JSON_MAX_PATH + sizeof(rc_name)];
+  if (!femu_firebase_json_join(firebase_path != NULL ? firebase_path : ".", rc_name, path, sizeof(path))) {
     return fbj_fail(&c, "the .firebaserc path is too long");
   }
   /* Like read_firebaserc, treat unreadable or non-UTF-8 files as absent. Invalid JSON is a startup error. */
