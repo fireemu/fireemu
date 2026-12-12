@@ -4,9 +4,25 @@
 #define FEMU_BTREE_MAX_SNAPSHOTS 2U
 
 #include <assert.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdbool.h>
 
-#include "../../native/base/femu_arena.c"
+#undef memcpy
+#undef memmove
+#undef memset
+
+static bool capture_oom;
+
+static void *capture_malloc(size_t size) {
+  void *p = malloc(size);
+  if (p == NULL) capture_oom = true;
+  return p;
+}
+
+#define malloc capture_malloc
 #include "../../native/store/femu_cow_btree.c"
+#undef malloc
 #include "../../native/io/femu_control_sessions.c"
 #include "../../native/services/femu_session_scope.c"
 
@@ -19,6 +35,21 @@ static void expect_key_bytes(const femu_btree_kv_t *record, femu_slice_t expecte
   const uint8_t byte = nondet_u8();
   __CPROVER_assume(byte < expected.len);
   assert(key.ptr[byte] == expected.ptr[byte]);
+}
+
+/* Construct the assumed live leaf directly. Its records are dynamic so the production release path must still free them. */
+static femu_btree_kv_t *fixture_record(femu_slice_t key, femu_slice_t value) {
+  femu_btree_kv_t *record = __CPROVER_allocate(sizeof(*record), 0);
+  uint8_t *bytes = __CPROVER_allocate(key.len + value.len, 0);
+  memcpy(bytes, key.ptr, key.len);
+  memcpy(bytes + key.len, value.ptr, value.len);
+  record->bytes = bytes;
+  record->refcount = 1U;
+  record->key_len = (uint32_t)key.len;
+  record->val_len = (uint32_t)value.len;
+  record->attachment = NULL;
+  record->key_prefix_be = femu_btree_key_prefix_be64(key.ptr, key.len);
+  return record;
 }
 
 static void check_capture_membership(femu_slice_t named_key) {
@@ -39,12 +70,12 @@ static void check_capture_membership(femu_slice_t named_key) {
   static const uint8_t content[] = "value";
   const femu_slice_t default_key = femu_slice_from_bytes(default_config, sizeof(default_config) - 1U);
   const femu_slice_t value = femu_slice_from_bytes(content, sizeof(content) - 1U);
-  femu_btree_node_t *root = node_alloc(true, 1U);
-  __CPROVER_assume(root != NULL);
-  femu_btree_kv_t *default_record = kv_alloc(default_key, value, NULL);
-  __CPROVER_assume(default_record != NULL);
-  femu_btree_kv_t *named_record = kv_alloc(named_key, value, NULL);
-  __CPROVER_assume(named_record != NULL);
+  femu_btree_node_t *root = __CPROVER_allocate(sizeof(*root), 1);
+  root->refcount = 1U;
+  root->height = 1U;
+  root->is_leaf = true;
+  femu_btree_kv_t *default_record = fixture_record(default_key, value);
+  femu_btree_kv_t *named_record = fixture_record(named_key, value);
   root->count = 2U;
   root->keys[0] = default_record;
   root->keys[1] = named_record;
@@ -55,6 +86,7 @@ static void check_capture_membership(femu_slice_t named_key) {
 
   femu_cow_btree_t staged;
   const bool ok = femu_session_scope_stage_default_storage(&services, &staged);
+  assert(ok == !capture_oom);
   assert(services.storage_store.root == root && services.storage_store.entry_count == 2U);
   assert(root->is_leaf && root->count == 2U);
   assert(root->keys[0] == default_record && root->keys[1] == named_record);
