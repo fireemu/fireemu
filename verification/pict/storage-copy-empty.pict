@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Verb: copyTo, rewriteTo
+Source: bare, populated, empty
+Disposition: omitted, null, empty, text
+Cache: omitted, null, empty, text
