@@ -1,0 +1,18 @@
+#ifndef FEMU_AUTH_ARTIFACT_DEFAULTS_H
+#define FEMU_AUTH_ARTIFACT_DEFAULTS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "pal.h"
+
+/* The file codec reports seconds by truncating a signed instant toward zero. */
+static inline int64_t femu_auth_artifact_since(bool supplied, int64_t seconds, int64_t created_ms)
+  _ensures(supplied ==> return == seconds)
+  _ensures(!supplied && created_ms >= 0 ==> return == created_ms / 1000)
+  _ensures(!supplied && created_ms < 0 ==> return == -((-created_ms) / 1000))
+{
+  return supplied ? seconds : created_ms / 1000LL;
+}
+
+#endif

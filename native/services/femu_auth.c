@@ -1,4 +1,5 @@
 #include "femu_auth_internal.h"
+#include "femu_auth_artifact_defaults.h"
 #include "femu_auth_batch_sanity.h"
 #include "femu_auth_email_case.h"
 #include "femu_auth_mfa_batch.h"
@@ -200,23 +201,8 @@ static bool valid_email_identifier(femu_slice_t s) {
 #define FEMU_AUTH_TOTP_SESSION_TTL_SECONDS 900LL
 #define FEMU_AUTH_TOTP_SECRET_BYTES 20U
 
-/* A stored millisecond epoch: an optional minus sign (an instant before 1970) and decimal digits, as this
- * file writes it, within int64. */
-static bool auth_parse_millis(femu_slice_t s, int64_t *out) {
-  bool negative = s.len > 0U && s.ptr[0] == (uint8_t)'-';
-  size_t first = negative ? 1U : 0U;
-  if (s.len == first || s.len - first > 18U) return false;
-  int64_t v = 0;
-  for (size_t i = first; i < s.len; i++) {
-    if (s.ptr[i] < (uint8_t)'0' || s.ptr[i] > (uint8_t)'9') return false;
-    v = v * 10 + (int64_t)(s.ptr[i] - (uint8_t)'0');
-  }
-  *out = negative ? -v : v;
-  return true;
-}
-
-/* File lastLoginAt is a signed decimal i64, with an optional sign and no surrounding whitespace. */
-static bool auth_parse_login_millis(femu_slice_t s, int64_t *out) {
+/* File and store timestamps are signed decimal i64 values without surrounding whitespace. */
+static bool auth_parse_file_time(femu_slice_t s, int64_t *out) {
   if (s.len == 0U) return false;
   bool negative = s.ptr[0] == '-';
   size_t first = negative || s.ptr[0] == '+' ? 1U : 0U;
@@ -407,11 +393,11 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("createdAt"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) {
-    out->has_created_at = auth_parse_millis(v->u.str_val, &out->created_at_ms);
+    out->has_created_at = auth_parse_file_time(v->u.str_val, &out->created_at_ms);
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("lastLoginAt"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) {
-    out->has_last_login_at = auth_parse_login_millis(v->u.str_val, &out->last_login_at_ms);
+    out->has_last_login_at = auth_parse_file_time(v->u.str_val, &out->last_login_at_ms);
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("lastRefreshAt"));
   if (v != NULL) {
@@ -430,7 +416,7 @@ void parse_stored_user(const femu_json_val_t *ju, auth_user_rec_t *out) {
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("validSince"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) {
-    out->has_valid_since = auth_parse_millis(v->u.str_val, &out->valid_since_sec);
+    out->has_valid_since = auth_parse_file_time(v->u.str_val, &out->valid_since_sec);
   }
   v = femu_json_object_get(ju, femu_slice_from_cstr("customAuth"));
   if (v != NULL && v->kind == FEMU_JSON_BOOL) out->custom_auth = v->u.bool_val;
@@ -5220,8 +5206,7 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   if (refusal != NULL) return refusal;
   auth_mark_created(rec, now);
   auth_decode_last_refresh_at(auth_json_str_member(row, "lastRefreshAt"), rec);
-  /* The row's own times (`millis_field`); `validSince` stays the import's second. A time the account cannot store
-   * (beyond 18 digits, `auth_parse_millis`) is read but not taken. */
+  /* The row's own times (`millis_field`); `validSince` stays the import's second. The batch route still limits times to 18 digits. */
   bool present = false;
   int64_t millis = 0;
   const int64_t limit = 1000000000000000000LL;
@@ -5346,7 +5331,7 @@ static bool auth_artifact_read_factors(const femu_json_val_t *row, auth_user_rec
 static const char *auth_artifact_read_activity(const femu_json_val_t *row, auth_user_rec_t *rec) {
   femu_slice_t login, refresh;
   if (!auth_artifact_optional_text(row, "lastLoginAt", &login) ||
-      (login.ptr != NULL && !auth_parse_login_millis(login, &rec->last_login_at_ms))) return "invalid lastLoginAt";
+      (login.ptr != NULL && !auth_parse_file_time(login, &rec->last_login_at_ms))) return "invalid lastLoginAt";
   if (!auth_artifact_optional_text(row, "lastRefreshAt", &refresh) ||
       (refresh.ptr != NULL && !auth_decode_last_refresh_at(refresh, rec))) return "invalid lastRefreshAt";
   rec->has_last_login_at = login.ptr != NULL;
@@ -5381,17 +5366,24 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
       "lastLoginAt", "lastRefreshAt", "phoneNumber", "providerUserInfo",
   };
   if (!auth_artifact_fields_known(row, keys, sizeof(keys) / sizeof(keys[0]))) return "unsupported Auth account fields";
+  /* The HTTP import helpers accept null as missing. The file codec requires a value of the declared type. */
+  for (size_t i = 0U; i < row->u.object_val.count; i++) {
+    if (row->u.object_val.members[i].value->kind == FEMU_JSON_NULL) return invalid;
+  }
   memset(rec, 0, sizeof(*rec));
-  femu_slice_t unused_claims, phone;
+  femu_slice_t unused_claims, phone, created, since;
   if (!auth_artifact_optional_text(row, "phoneNumber", &phone) || !auth_artifact_phone_providers(row) ||
       auth_read_import_profile(row, rec, &unused_claims, true) != NULL ||
       !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
       auth_read_import_display(row, rec) != NULL || auth_stored_import_profile(rec) != NULL ||
       rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES ||
-      !auth_parse_millis(auth_json_str_member(row, "createdAt"), &rec->created_at_ms) ||
-      !auth_parse_millis(auth_json_str_member(row, "validSince"), &rec->valid_since_sec)) {
+      !auth_artifact_optional_text(row, "createdAt", &created) ||
+      !auth_artifact_optional_text(row, "validSince", &since) ||
+      (created.ptr != NULL && !auth_parse_file_time(created, &rec->created_at_ms)) ||
+      (since.ptr != NULL && !auth_parse_file_time(since, &rec->valid_since_sec))) {
     return invalid;
   }
+  rec->valid_since_sec = femu_auth_artifact_since(since.ptr != NULL, rec->valid_since_sec, rec->created_at_ms);
   const char *activity_refusal = auth_artifact_read_activity(row, rec);
   if (activity_refusal != NULL) return activity_refusal;
   if (!auth_artifact_read_factors(row, rec, production, arena)) return "invalid Auth MFA artifact";
