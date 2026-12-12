@@ -231,6 +231,7 @@ verify_kernel "femu_ps_clock" "native/pubsub/femu_ps_clock.c" \
   femu_ps_clock_offset_add femu_ps_clock_delivery_at
 verify_kernel "femu_ps_delivery" "native/pubsub/femu_ps_delivery.c" \
   femu_ps_splitmix_next_state femu_ps_retention_fits femu_ps_index_capacity femu_ps_ct_equal
+verify_kernel "femu_ps_rest_unsigned" "native/pubsub/femu_ps_rest.c" femu_ps_rest_unsigned_fits
 # 15e. femu_ps_dead_letter.{h,c}: the attempt limit, the fraction digits of the strict publish-time attribute, the project number check (3 kernels)
 verify_kernel "femu_ps_dead_letter" "native/pubsub/femu_ps_dead_letter.c" \
   femu_ps_dead_letter_exhausted femu_ps_fraction_digits femu_ps_project_number_ok

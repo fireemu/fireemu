@@ -476,6 +476,10 @@ schedule_tlc_violation PubsubPush no_cap WorkerCap
 schedule_tlc_violation PubsubPush keep_rest NoStrandedLease
 schedule_tlc_violation PubsubPush ignore_backoff NoSendWhileHeld
 schedule_tlc_violation PubsubPush by_address NoStaleSend
+schedule_tlc PubsubRestUnsigned "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubRestUnsigned float_is_integer ExactAdmission
+schedule_tlc_violation PubsubRestUnsigned commit_rejected RejectedRequestsPreserveBroker
+schedule_tlc_violation PubsubRestUnsigned stale_ack StaleAckPreservesBroker
 # Pub/Subのデッドレター転送（native/pubsub/femu_ps_dead_letter.c）: 転送が1度だけ、権限の再確認、順序キーの保留、ack・シークとの交錯。
 schedule_tlc PubsubDeadLetter "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubDeadLetter split_commit ForwardOnce

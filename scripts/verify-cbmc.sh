@@ -274,6 +274,7 @@ harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_clock 0 "-Inati
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 22"
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_ack_index 1 "-Inative/pubsub" "--object-bits 12 --unwind 9 --unwindset femu_ps_ct_equal.0:21"
 # Pub/Sub dead-letter forwarding: the attempt limit and the project number check against the reference's rule (the fraction digits have a complete PAL contract).
+harness verification/cbmc/verify_ps_rest_unsigned.c proof_ps_rest_unsigned_admission 0 "-Inative/pubsub" "--object-bits 12 --unwind 8 --unwindset strlen.0:40 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_ps_dead_letter.c proof_ps_dead_letter_attempt_limit 0 "-Inative/pubsub" "--object-bits 12 --unwind 24"
 harness verification/cbmc/verify_ps_dead_letter.c proof_ps_dead_letter_project_number 0 "-Inative/pubsub" "--object-bits 12 --unwind 24"
 
