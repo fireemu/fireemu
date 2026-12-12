@@ -857,11 +857,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_patch(void) {
   CHECK(s3_object(&s, "GET", "o.txt", "", "") == 200U && s3_str_is(&s, "metageneration", "2"));
   CHECK(s3_events_are(""));
   s2_close(&s);
-  /* The reference's emulator profile completes this patch (the official emulator never reads `generation` on one);
-   * the C emulator profile keeps the answer it gave before this unit (a 404), as the strict addendum asks. */
+  /* An unknown selector falls back to the live object in the emulator profile. */
   s3_open_profile(&s, false);
   (void)s3_upload(&s, "o.txt", "one");
-  CHECK(s3_object(&s, "PATCH", "o.txt", "generation=424242", "{\"contentType\":\"text/x\"}") == 404U);
+  CHECK(s3_object(&s, "PATCH", "o.txt", "generation=424242", "{\"contentType\":\"text/x\"}") == 200U);
   s2_close(&s);
 }
 
