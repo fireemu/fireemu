@@ -20367,7 +20367,7 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
   femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
   static const struct { const char *value, *diagnostic; } cases[] = {
     {"{\"doubleValue\":{}}", "doubleValue must be a number"},
-    {"{\"doubleValue\":\"bad\"}", "is not a number"},
+    {"{\"doubleValue\":\"bad\"}", "doubleValue \\\"bad\\\" is not a number"},
     {"{\"nullValue\":1}", "nullValue must be null, a string, or an integer"},
     {"{\"nullValue\":\"null_value\"}", "nullValue must be null, a string, or an integer"},
     {"{\"fooValue\":1}", "writes[0].update.fields[0].value': Cannot find field."},
@@ -20385,6 +20385,9 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
     {"{\"arrayValue\":{\"values\":[],\"other\":true}}", "Payload isn't valid for request."},
     {"{\"mapValue\":{\"other\":null}}", "Payload isn't valid for request."},
     {"{\"mapValue\":{\"fields\":{},\"other\":true}}", "Payload isn't valid for request."},
+    {"{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":1}}}}", "arrayValue must be an object"},
+    {"{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"weird\":false}]}}}}}", "fields[0].value.map_value.fields[1].value.array_value.values[0]"},
+    {"{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":\"wrong\"}}}}}", "arrayValue.values must be an array"},
   };
   for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
     char request[512];
@@ -20416,6 +20419,32 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
   femu_arena_reset_state(&arena);
   CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/items/value", "", "owner", NULL, &response) == 200U);
   CHECK(fsc_has(response, "\"arrayValue\":{}") && fsc_has(response, "\"mapValue\":{}"));
+  /* A valid first value must let conversion reach the malformed second field. */
+  static const char *const valid[] = {
+    "{\"doubleValue\":12}",
+    "{\"doubleValue\":-0.25}",
+    "{\"nullValue\":\"NULL_VALUE\"}",
+    "{\"nullValue\":0}",
+    "{\"nullValue\":null}",
+  };
+  for (size_t i = 0U; i < sizeof(valid) / sizeof(valid[0]); ++i) {
+    char request[512];
+    int n = snprintf(request, sizeof(request),
+        "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/value\","
+        "\"fields\":{\"a\":%s,\"b\":{\"bogusValue\":1}}}}]}", valid[i]);
+    CHECK(n > 0 && (size_t)n < sizeof(request));
+    femu_arena_reset_state(&arena);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", request, &response) == 400U);
+    CHECK(fsc_has(response, "fields[1].value"));
+  }
+  femu_arena_reset_state(&arena);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner",
+                "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/value\","
+                "\"fields\":{\"a\":{\"nullValue\":0},\"b\":{\"nullValue\":\"NULL_VALUE\"},\"c\":{\"nullValue\":null}}}}]}", &response) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/items/value", "", "owner", NULL, &response) == 200U);
+  CHECK(fsc_has(response, "\"a\":{\"nullValue\":null}"));
+  CHECK(fsc_has(response, "\"b\":{\"nullValue\":null}"));
+  CHECK(fsc_has(response, "\"c\":{\"nullValue\":null}"));
   /* A valid document may have more JSON wrappers than the generic parser permits. */
   static const char *const leaves[] = {
     "{\"integerValue\":\"20\"}",
@@ -20451,6 +20480,15 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
       CHECK(fsc_has(response, levels == 19U ? "\"integerValue\":\"19\"" : "\"integerValue\":\"20\""));
       CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/items/deep", "", "owner", NULL, &response) == 200U);
       if (levels <= 20U) CHECK(fsc_has(response, nested));
+      if (which == 1U && levels == 20U) {
+        int n = snprintf(request, sizeof(request),
+            "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/deep\","
+            "\"fields\":{\"a\":%s,\"b\":{\"bogusValue\":1}}}}]}", nested);
+        CHECK(n > 0 && (size_t)n < sizeof(request));
+        femu_arena_reset_state(&arena);
+        CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", request, &response) == 400U);
+        CHECK(fsc_has(response, "fields[1].value"));
+      }
     }
   }
   femu_services_destroy(&svc);
