@@ -55,6 +55,8 @@ void proof_storage_patch_blank_position(void) {
   if (blank) {
     assert(line == lines);
     assert(column == trailing);
+  } else {
+    assert(line == 1U && column == 0U);
   }
 }
 

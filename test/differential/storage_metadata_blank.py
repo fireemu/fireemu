@@ -32,6 +32,13 @@ def exercise(host, index, case):
     inputs = {"space": b" ", "empty": b"", "object": b' \t{"cacheControl":"public"}\n', "tab": b"\t",
               "cr": b"\r", "lf": b"\n", "mixed": b" \r\n\t \n\t ", "atLimit": b" " * 65536,
               "aboveLimit": b" " * 65537, "random": bytes(generator.choices(b" \t\r\n", k=generator.randrange(1, 513)))}
+    # Copy accepts an absent override, including an all-space body. It uses the optional parser shared with uploads.
+    if present and case["Body"] in ("space", "tab", "object"):
+        destination = f"{target}/copyTo/b/{BUCKET}/o/copy-{index}"
+        copied, _, data = request(host, "POST", destination, inputs[case["Body"]], JSON)
+        assert copied == 200, (case, data)
+        assert json.loads(data)["cacheControl"] == ("public" if case["Body"] == "object" else "no-cache")
+
     path = FIREBASE + "/" + name if case["Route"] == "firebase" else target
     verb = "PUT" if case["Route"] == "put" else "PATCH"
     status, headers, body = request(host, verb, path, inputs[case["Body"]], JSON)
