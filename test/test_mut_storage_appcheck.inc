@@ -2469,8 +2469,7 @@ static bool mst_on_event(void *ctx, uint8_t kind, femu_slice_t bucket, femu_slic
 static void mst_on_commit(void *ctx) { ((mst_events_t *)ctx)->commits++; }
 static void mst_on_abort(void *ctx) { ((mst_events_t *)ctx)->aborts++; }
 
-/* Cloud Functions storage events: a finalize on upload, a metadata event on a patch, none for the token a first
- * read mints, one batch commit per event; and the next generation follows the last finalized object only. */
+/* A patch and the first download token each announce a metadata update. Neither consumes a generation. */
 static FEMU_TEST_NOINLINE void test_mut_storage_events(void) {
   femu_arena_t arena;
   femu_cow_btree_t fs_store;
@@ -2500,13 +2499,15 @@ static FEMU_TEST_NOINLINE void test_mut_storage_events(void) {
   CHECK(strtoull(gen_b, NULL, 10) == strtoull(gen_a, NULL, 10) + 1ULL);
   CHECK(strtoull(gen_c, NULL, 10) == strtoull(gen_b, NULL, 10) + 1ULL);
   CHECK(ev.staged[0] == 3 && ev.commits == 4);
-  /* The token a first Firebase read mints is written without an event. */
-  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/c", "", "Bearer owner", NULL, NULL) == 200U);
-  CHECK(sp_body_has(&w, "\"downloadTokens\":\""));
-  CHECK(ev.staged[0] == 3 && ev.staged[1] == 0 && ev.staged[2] == 1 && ev.commits == 4 && ev.aborts == 0);
-  /* A delete stages a delete event. */
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o/c", "alt=media", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(ev.staged[2] == 1 && ev.commits == 4);
+  for (unsigned i = 0; i < 2; i++) {
+    CHECK(sp_text(&w, "GET", "/v0/b/b1/o/c", "", "Bearer owner", NULL, NULL) == 200U);
+    CHECK(sp_body_has(&w, "\"downloadTokens\":\""));
+    CHECK(ev.staged[0] == 3 && ev.staged[1] == 0 && ev.staged[2] == 2 && ev.commits == 5 && ev.aborts == 0);
+  }
   CHECK(sp_text(&w, "DELETE", "/storage/v1/b/b1/o/c", "", NULL, NULL, NULL) == 204U);
-  CHECK(ev.staged[1] == 1 && ev.commits == 5 && ev.aborts == 0);
+  CHECK(ev.staged[1] == 1 && ev.commits == 6 && ev.aborts == 0);
 
   svc.on_st_stage_event = NULL;
   svc.on_trigger_batch_commit = NULL;

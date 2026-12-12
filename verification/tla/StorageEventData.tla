@@ -2,8 +2,8 @@
 EXTENDS Naturals, Sequences
 
 CONSTANT Mode
-VARIABLES versioned, subscribed, disposition, step, phase, live, archive, events, batch
-vars == <<versioned, subscribed, disposition, step, phase, live, archive, events, batch>>
+VARIABLES versioned, subscribed, disposition, step, phase, live, archive, events, batch, read, token, updates
+vars == <<versioned, subscribed, disposition, step, phase, live, archive, events, batch, read, token, updates>>
 
 Object(n, d) == [generation |-> n, field |-> d]
 Empty == Object(0, "missing")
@@ -14,12 +14,22 @@ Final(obj) == Event("finalized", obj)
 Remove(obj) == Event(IF versioned THEN "archived" ELSE "deleted", obj)
 
 Init ==
+  /\ read = "media" /\ token = FALSE /\ updates = 0
   /\ versioned \in BOOLEAN
   /\ subscribed \in BOOLEAN
   /\ disposition \in {"missing", "empty", "explicit"}
   /\ step = 0 /\ phase = "ready"
   /\ live = Empty /\ archive = <<>>
   /\ events = <<>> /\ batch = <<>>
+
+\* A separate GCS object starts without a download token. A media read precedes two metadata reads.
+ReadObject ==
+  /\ read # "done"
+  /\ LET mint == read # "media" /\ ~token
+     IN /\ token' = (token \/ mint)
+        /\ updates' = IF subscribed /\ mint /\ Mode # "silent_mint" THEN updates + 1 ELSE updates
+  /\ read' = CASE read = "media" -> "metadata" [] read = "metadata" -> "again" [] OTHER -> "done"
+  /\ UNCHANGED <<versioned, subscribed, disposition, step, phase, live, archive, events, batch>>
 
 StagePrevious ==
   /\ phase = "ready" /\ step < 3
@@ -54,8 +64,14 @@ Abort ==
   /\ phase' = "ready" /\ batch' = <<>>
   /\ UNCHANGED <<versioned, subscribed, disposition, step, live, archive, events>>
 
-Next == StagePrevious \/ StageNew \/ StageArchive \/ Commit \/ Abort \/ (step = 3 /\ UNCHANGED vars)
+Next == ReadObject
+        \/ (read = "done" /\ UNCHANGED <<read, token, updates>>
+            /\ (StagePrevious \/ StageNew \/ StageArchive \/ Commit \/ Abort \/ (step = 3 /\ UNCHANGED vars)))
 Spec == Init /\ [][Next]_vars
+
+TokenUpdate ==
+  /\ token = (read \in {"again", "done"})
+  /\ updates = (IF subscribed /\ token THEN 1 ELSE 0)
 
 AtomicStorage ==
   /\ live = CASE step = 0 \/ step = 3 -> Empty [] step = 1 -> Old [] OTHER -> New
