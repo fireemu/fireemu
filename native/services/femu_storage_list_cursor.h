@@ -21,4 +21,22 @@ static inline size_t femu_storage_empty_cursor(size_t first, size_t candidate, b
   return exact && !prefix ? candidate : first;
 }
 
+#ifndef C2PULSE
+#include "femu_slice.h"
+#include "femu_storage_pal.h"
+
+/* Entries are sorted and already filtered by the requested prefix and Firebase visibility rules. */
+static inline size_t femu_storage_empty_start(const femu_slice_t *entries, const bool *prefixes, size_t count,
+                                              femu_slice_t token) {
+  if (count == 0U) return 0U;
+  size_t first = femu_storage_first_unfolded_index(prefixes, count, 0U);
+  if (token.len == 0U) return first;
+  for (size_t i = first; i < count; i++) {
+    int order = femu_slice_cmp(entries[i], token);
+    if (order >= 0) return femu_storage_empty_cursor(first, i, order == 0, prefixes[i]);
+  }
+  return first;
+}
+#endif
+
 #endif

@@ -1649,6 +1649,21 @@ static FEMU_TEST_NOINLINE void test_mut_storage_fb_list(void) {
       CHECK(false);
     }
   }
+  /* Exercise non-slash delimiters independently of the list rule shape. */
+  static const struct {
+    const char *query;
+    const char *body;
+  } k_owner_lists[] = {
+      {"prefix=l%2F&maxResults=0&pageToken=l%2Fd%2Fx", "{\"prefixes\":[],\"items\":[],\"nextPageToken\":\"l/d/x\"}"},
+      {"prefix=l%2F&maxResults=0&pageToken=z", "{\"prefixes\":[],\"items\":[],\"nextPageToken\":\"l/a\"}"},
+      {"prefix=l%2F&delimiter=a&maxResults=0", "{\"prefixes\":[\"l/a\"],\"items\":[],\"nextPageToken\":\"l/b\"}"},
+      {"prefix=e%2F&delimiter=o&maxResults=0", "{\"prefixes\":[\"e/o\"],\"items\":[]}"},
+      {"prefix=l%2F&pageToken=eg", "{\"prefixes\":[],\"items\":[]}"},
+  };
+  for (size_t i = 0U; i < sizeof(k_owner_lists) / sizeof(k_owner_lists[0]); i++) {
+    CHECK(sp_text(&w, "GET", "/v0/b/b1/o", k_owner_lists[i].query, "Bearer owner", NULL, NULL) == 200U);
+    CHECK(femu_slice_eq(w.body, femu_slice_from_cstr(k_owner_lists[i].body)));
+  }
   /* Prefix shapes: one byte without the slash, and the slash alone (an empty segment). */
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o", "prefix=a&delimiter=%2F", NULL, NULL, NULL) == 400U);
   CHECK(sp_body_has(&w, "The prefix parameter is required to be empty or ends with a single / character."));

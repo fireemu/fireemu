@@ -5782,14 +5782,9 @@ static bool se_fb_list(se_ctx_t *c, femu_slice_t bucket) {
   se_listing_t l;
   if (!se_collect_listing(c, bucket, prefix, delimiter, true, &l)) return se_oom(c);
   size_t from = 0U;
-  if (max == 0U && l.count > 0U) {
+  if (max == 0U) {
     /* Empty pages use a raw, inclusive object name and expose every folded prefix. */
-    from = femu_storage_first_unfolded_index(l.is_prefix, l.count, 0U);
-    if (has_token) {
-      size_t at = from;
-      while (at < l.count && femu_slice_cmp(l.entries[at], token) < 0) at++;
-      if (at < l.count) from = femu_storage_empty_cursor(from, at, femu_slice_eq(l.entries[at], token), l.is_prefix[at]);
-    }
+    from = femu_storage_empty_start(l.entries, l.is_prefix, l.count, has_token ? token : femu_slice_from_cstr(""));
   } else if (after.len > 0U) {
     while (from < l.count && femu_slice_cmp(l.entries[from], after) <= 0) from++;
   }
