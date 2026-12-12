@@ -1,0 +1,6 @@
+Body	First	Last
+Json	OK	OK
+Raw	Reject	OK
+Empty	RejectClose	OK
+Json	OK	Disconnect
+Raw	Close	Malformed
