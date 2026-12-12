@@ -1,0 +1,5 @@
+Seed	Profile	First	Count
+zero	strict	empty	batch
+ordinary	emulator	invalid	one
+max	strict	accepted	batch
+high	emulator	accepted	one
