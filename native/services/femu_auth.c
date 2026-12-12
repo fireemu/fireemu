@@ -1,5 +1,6 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_defaults.h"
+#include "femu_auth_artifact_diagnostic.h"
 #include "femu_auth_accounts_document.h"
 #include "femu_auth_factor_year.h"
 #include "femu_auth_artifact_providers.h"
@@ -5285,9 +5286,10 @@ static bool auth_artifact_totp_key(femu_slice_t in, femu_arena_t *arena, femu_sl
          byte_count >= 16U && femu_base32_encode(femu_slice_from_bytes(bytes, byte_count), arena, out) == FEMU_CRYPTO_OK;
 }
 
-static bool auth_artifact_read_factor(const femu_json_val_t *factor, const auth_user_rec_t *rec,
-                                      bool production, size_t index, femu_sbuf_t *buffer, femu_arena_t *arena,
-                                      femu_slice_t *id) {
+static const char *auth_artifact_read_factor(const femu_json_val_t *factor, const auth_user_rec_t *rec,
+                                             bool production, size_t index, femu_sbuf_t *buffer, femu_arena_t *arena,
+                                             femu_slice_t *id) {
+  const char *invalid = "invalid Auth MFA artifact";
   static const char *const keys[] = {"mfaEnrollmentId", "displayName", "phoneInfo", "unobfuscatedPhoneInfo",
                                      "enrolledAt", "totpInfo"};
   femu_slice_t name, phone, clear_phone, time;
@@ -5296,68 +5298,81 @@ static bool auth_artifact_read_factor(const femu_json_val_t *factor, const auth_
       !auth_artifact_optional_text(factor, "displayName", &name) ||
       !auth_artifact_optional_text(factor, "phoneInfo", &phone) ||
       !auth_artifact_optional_text(factor, "unobfuscatedPhoneInfo", &clear_phone) ||
-      !auth_artifact_optional_text(factor, "enrolledAt", &time)) return false;
+      !auth_artifact_optional_text(factor, "enrolledAt", &time)) return invalid;
   if (auth_has_control_character(*id) || auth_has_control_character(name) ||
-      auth_has_control_character(phone) || auth_has_control_character(clear_phone)) return false;
+      auth_has_control_character(phone) || auth_has_control_character(clear_phone)) return invalid;
   if (id->len == 0U) {
     char suffix[32];
     int n = snprintf(suffix, sizeof(suffix), "-factor-%zu", index);
-    if (n <= 0 || (size_t)n >= sizeof(suffix)) return false;
+    if (n <= 0 || (size_t)n >= sizeof(suffix)) return invalid;
     femu_sbuf_t generated;
     femu_sbuf_init(&generated, arena, 128U);
     (void)femu_sbuf_put(&generated, rec->uid.ptr, rec->uid.len);
     (void)femu_sbuf_put(&generated, (const uint8_t *)suffix, (size_t)n);
-    if (!femu_sbuf_finish_arena(&generated, id)) return false;
+    if (!femu_sbuf_finish_arena(&generated, id)) return invalid;
   }
   int64_t millis = rec->created_at_ms % 1000LL;
   if (millis < 0LL) millis += 1000LL;
   femu_i128_t when = femu_i128_from_sec_nanos(auth_millis_whole_second(rec->created_at_ms), (uint32_t)millis * 1000000U);
-  if (time.ptr != NULL && femu_parse_rfc3339(time, &when, NULL) != FEMU_CLOCK_OK) return false;
+  bool valid_time = time.ptr == NULL || femu_parse_rfc3339(time, &when, NULL) == FEMU_CLOCK_OK;
   const femu_json_val_t *totp = femu_json_object_get(factor, femu_slice_from_cstr("totpInfo"));
   femu_slice_t secret = {0};
   if (totp != NULL) {
     static const char *const totp_fields[] = {"sharedSecretKey"};
     if (!auth_artifact_fields_known(totp, totp_fields, 1U) ||
-        !auth_artifact_optional_text(totp, "sharedSecretKey", &secret)) return false;
+        !auth_artifact_optional_text(totp, "sharedSecretKey", &secret)) return invalid;
+  }
+  if (clear_phone.ptr != NULL) phone = clear_phone;
+  uint32_t diagnostic = femu_auth_artifact_diagnostic(valid_time, phone.ptr != NULL, secret.ptr != NULL);
+  if (diagnostic != 0U) {
+    femu_sbuf_t message;
+    femu_sbuf_init(&message, arena, 128U);
+    (void)femu_sbuf_puts(&message, "account ");
+    (void)femu_sbuf_put(&message, rec->uid.ptr, rec->uid.len);
+    (void)femu_sbuf_puts(&message, diagnostic == 1U ? ": invalid mfaInfo.enrolledAt"
+                                                   : ": a second factor is neither a phone nor a TOTP factor");
+    femu_slice_t text;
+    if (!femu_sbuf_finish_arena(&message, &text)) return "out of memory";
+    return (const char *)text.ptr;
   }
   if (secret.ptr == NULL) {
-    if (clear_phone.ptr != NULL) phone = clear_phone;
-    if (phone.ptr == NULL) return false;
     auth_put_stored_phone_factor(buffer, *id, name, when, production, phone);
   } else {
     char when_text[FEMU_RFC3339_MAX_BYTES];
     size_t len;
     if (!auth_artifact_totp_key(secret, arena, &secret) ||
-        femu_format_rfc3339(when, production, when_text, &len) != FEMU_CLOCK_OK) return false;
+        femu_format_rfc3339(when, production, when_text, &len) != FEMU_CLOCK_OK) return invalid;
     auth_put_stored_totp_factor(buffer, *id, name, femu_slice_from_bytes((const uint8_t *)when_text, len), secret, NULL);
   }
-  return true;
+  return NULL;
 }
 
-static bool auth_artifact_read_factors(const femu_json_val_t *row, auth_user_rec_t *rec,
-                                       bool production, femu_arena_t *arena) {
+static const char *auth_artifact_read_factors(const femu_json_val_t *row, auth_user_rec_t *rec,
+                                              bool production, femu_arena_t *arena) {
+  const char *invalid = "invalid Auth MFA artifact";
   const femu_json_val_t *items = femu_json_object_get(row, femu_slice_from_cstr("mfaInfo"));
-  if (items == NULL) return true;
-  if (items->kind != FEMU_JSON_ARRAY || items->u.array_val.count > FEMU_AUTH_MAX_FACTORS_PER_USER) return false;
+  if (items == NULL) return NULL;
+  if (items->kind != FEMU_JSON_ARRAY || items->u.array_val.count > FEMU_AUTH_MAX_FACTORS_PER_USER) return invalid;
   size_t count = items->u.array_val.count;
-  if (count == 0U) return true;
+  if (count == 0U) return NULL;
   femu_slice_t ids[FEMU_AUTH_MAX_FACTORS_PER_USER];
   femu_sbuf_t buffer;
   femu_sbuf_init(&buffer, arena, 256U);
   (void)femu_sbuf_put_byte(&buffer, '[');
   for (size_t i = 0U; i < count; i++) {
     if (i > 0U) (void)femu_sbuf_put_byte(&buffer, ',');
-    if (!auth_artifact_read_factor(&items->u.array_val.items[i], rec, production, i, &buffer, arena, &ids[i])) {
+    const char *refusal = auth_artifact_read_factor(&items->u.array_val.items[i], rec, production, i, &buffer, arena, &ids[i]);
+    if (refusal != NULL) {
       femu_sbuf_free(&buffer);
-      return false;
+      return refusal;
     }
   }
   if (auth_import_duplicate_factor_ids(ids, count)) {
     femu_sbuf_free(&buffer);
-    return false;
+    return invalid;
   }
   (void)femu_sbuf_put_byte(&buffer, ']');
-  return femu_sbuf_finish_arena(&buffer, &rec->mfa_factors_json);
+  return femu_sbuf_finish_arena(&buffer, &rec->mfa_factors_json) ? NULL : invalid;
 }
 
 static const char *auth_artifact_read_activity(const femu_json_val_t *row, auth_user_rec_t *rec) {
@@ -5443,9 +5458,10 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
     rec->custom_attributes_text = attributes;
   }
   rec->valid_since_sec = femu_auth_artifact_since(since.ptr != NULL, rec->valid_since_sec, rec->created_at_ms);
+  const char *factor_refusal = auth_artifact_read_factors(row, rec, production, arena);
+  if (factor_refusal != NULL) return factor_refusal;
   const char *activity_refusal = auth_artifact_read_activity(row, rec);
   if (activity_refusal != NULL) return activity_refusal;
-  if (!auth_artifact_read_factors(row, rec, production, arena)) return "invalid Auth MFA artifact";
   rec->has_created_at = true;
   rec->has_valid_since = true;
   rec->admin_created = true;
