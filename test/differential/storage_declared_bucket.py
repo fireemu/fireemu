@@ -213,11 +213,11 @@ def observations(binary, reference, rows):
             results["ports", "implicit" if port is None else "occupied"] = run(
                 binary, reference, "emulator", "absent", None, None, ports, "auth", port)
     def no_files(desc, host):
-        if not reference:
-            assert host == desc["environment"]["FIRESTORE_EMULATOR_HOST"]
+        assert host == "127.0.0.1:9199", host
+        assert host != desc["environment"].get("FIRESTORE_EMULATOR_HOST")
         return anonymous_upload(host, "primary.bucket")
 
-    results["empty", "shared"] = run(binary, reference, "emulator", "empty", None, None, no_files, port=None)
+    results["empty", "default"] = run(binary, reference, "emulator", "empty", None, None, no_files, port=None)
     missing = {"rules": "missing.rules"}
     for i, (storage, mapping) in enumerate(((missing, MAPPING), ([dict(missing, target="assets")], MAPPING))):
         results["unselected", i] = run(binary, reference, "strict", "targets", storage, mapping, only="auth")

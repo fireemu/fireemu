@@ -18,7 +18,7 @@ APP_KEYS = {
 PRIORITY_KEYS = {
     "$schema", "schemaVersion", "profile", "productionExact", "projects.requireDemoPrefix",
     "projects.unknownProjects", "daemon.clockStart", "daemon.clock",
-    "daemon.httpPort", "daemon.firestorePort", "daemon.functionsPort", "daemon.databasePort",
+    "daemon.httpPort", "daemon.firestorePort", "daemon.functionsPort", "daemon.databasePort", "daemon.storagePort",
     "daemon.pubsubPort", "daemon.tasksPort", "firestore.edition", "firestore.databaseCreateTime",
     "firestore.deletedDatabaseIdCooldownSeconds", "firestore.missingIndexes", "auth.idTokenSigning",
     "auth.improvedEmailPrivacy", "storage.undeclaredBuckets", "functions.clock.tasks", "functions.clock.date",

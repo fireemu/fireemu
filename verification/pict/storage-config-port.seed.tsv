@@ -11,3 +11,9 @@ override	fixed	fixed	fixed	auth
 flag	absent	fixed	absent	auth
 reference	fixed	empty	absent	storage
 flag	absent	absent	absent	auth
+flag	absent	absent	absent	storage
+flag	absent	empty	absent	default
+reference	absent	empty	absent	mixed
+reference	absent	absent	absent	default
+override	absent	absent	absent	storage
+override	absent	empty	absent	mixed

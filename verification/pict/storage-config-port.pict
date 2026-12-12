@@ -4,4 +4,3 @@ Daemon: absent, fixed, auto
 Firebase: absent, empty, fixed, auto
 CLI: absent, fixed, auto
 Selection: storage, default, mixed, auth
-IF [Daemon] = "absent" AND [Firebase] IN {"absent", "empty"} AND [CLI] = "absent" THEN [Selection] = "auth";

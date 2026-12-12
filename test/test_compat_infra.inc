@@ -1116,7 +1116,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(fp != NULL);
   fprintf(fp, "{\"schemaVersion\":1,\"profile\":\"strict\",\"rules\":{\"source\":\"%s\"},\"auth\":{\"logActionCodes\":true}}", rules);
   CHECK(fclose(fp) == 0);
-  const char *const k_strict[] = {"femu_cli", "up", "--config", strict_cfg, "--http-port", "0", "--firestore-port", "0",
+  const char *const k_strict[] = {"femu_cli", "up", "--config", strict_cfg, "--http-port", "0", "--firestore-port", "0", "--storage-port", "0",
                                   "--ready-file", ready, "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 2);
   CHECK(strstr(errout, "does not compile") != NULL && access(ready, F_OK) != 0);
@@ -1132,7 +1132,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   snprintf(want, sizeof(want), "note: %s: auth.logActionCodes is not implemented by femu_cli and is ignored\n", strict_cfg);
   CHECK(strstr(errout, want) != NULL);
   /* Without a configuration the banner names the strict development profile. */
-  const char *const k_plain[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--owner-stdin", NULL};
+  const char *const k_plain[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_plain, out, sizeof(out), errout, sizeof(errout)) == 0);
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
   CHECK(strstr(out, banner) != NULL);

@@ -58,10 +58,6 @@ def main(native, reference):
             expected, actual = show(reference, path), show(native, path)
             for product in PRODUCTS:
                 key = "daemon." + product + "Port"
-                # Native Storage shares a listener until a dedicated port is requested.
-                if product == "storage" and expected[key]["source"] == "default":
-                    assert key not in actual, (case, actual[key])
-                    continue
                 if actual.get(key) != expected[key] or type(actual[key]["value"]) is not int:
                     errors.append((case, key, expected[key], actual.get(key)))
         project = pathlib.Path(folder) / "firebase.json"
