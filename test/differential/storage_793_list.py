@@ -73,7 +73,7 @@ def observe(binary, reference, profile, rows):
                     results.append(pages)
                 if profile == "strict":
                     changes = (("ab/", "xy", "/"), ("ab/dir/", "xy", "/dir/"), ("ab/", "é", "/"),
-                               ("aé/", "xy", "/"), ("é/", "字字", "/"))
+                               ("aé/", "xy", "/"), ("é/", "字字", "/"), ("ab/", "xyz", "/"))
                     for i, (old, new, suffix) in enumerate(changes):
                         base = f"switch{i}/"
                         upload(base + "a")
@@ -82,9 +82,10 @@ def observe(binary, reference, profile, rows):
                         query = "versions=true&maxResults=1&prefix="
                         first, token = read_page(query + quote(base, safe=""))
                         assert token and token.startswith("i:") and token.endswith(":" + base + old), first
-                        next_query = query + quote(base + new, safe="") + "&delimiter=%2F&includeTrailingDelimiter=true"
-                        second, _ = read_page(next_query, token)
-                        results.append((first, second))
+                        for trailing in ("true", "false"):
+                            next_query = query + quote(base + new, safe="") + "&delimiter=%2F&includeTrailingDelimiter=" + trailing
+                            second, _ = read_page(next_query, token)
+                            results.append((first, second))
                 return results
             finally:
                 child.stdin.close()
@@ -106,7 +107,7 @@ def main():
         assert len(expected) == len(actual)
         for i, (left, right) in enumerate(zip(expected, actual)):
             assert left == right, (profile, selected[i] if i < len(selected) else f"changed query {i - len(selected)}", left, right)
-    print(f"{len(rows)} GCS listing cases and 5 cursor changes match")
+    print(f"{len(rows)} GCS listing cases and 12 cursor changes match")
 
 
 if __name__ == "__main__":

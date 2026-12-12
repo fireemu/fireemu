@@ -6047,7 +6047,7 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions) {
   if (entries == NULL) return se_oom(c);
   size_t count = 0U, li = 0U, oi = 0U;
   femu_slice_t last_prefix = femu_slice_from_bytes(NULL, 0U);
-  if (versions && trailing && has_token && !cursor.prefix && prefix.len < cursor.name.len &&
+  if (versions && has_token && femu_storage_marker_resume(trailing, cursor.prefix, cursor.name.len, prefix.len) &&
       femu_utf8_step(cursor.name.ptr, cursor.name.len, prefix.len) != 0U) {
     last_prefix = se_fold(cursor.name, prefix, delimiter);
   }
