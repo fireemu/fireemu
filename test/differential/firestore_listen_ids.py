@@ -2,6 +2,7 @@
 
 import csv
 from pathlib import Path
+import random
 import sys
 
 from firestore_webchannel_capacity import LIMIT_MESSAGE, batch, grpc
@@ -114,6 +115,37 @@ def check(host, row):
     assert actual == want, (row, actual[0][-6:], actual[1], want[0][-6:], want[1])
 
 
+def check_json_ids(host, strict):
+    cases = [(None, 0), ("-0", 0), ("+0000001", 1), ("2147483647", 2147483647),
+             (-2147483648, -2147483648), ("-2147483648", -2147483648),
+             ({}, 0), ({"value": {"value": "00002"}}, 2), ({"value": None}, 0)]
+    invalid = [2147483648, -2147483649, "2147483648", "-2147483649", "1.2", "", " 2", False, 1.5, []]
+    for key in ("targetId", "removeTarget"):
+        def change(value):
+            return add_target(value) if key == "targetId" else {key: value}
+
+        prefix = [add_target(2), add_target(0)]
+        for raw, parsed in cases + [(raw, None) for raw in invalid]:
+            if parsed is None:
+                want = expected(prefix, strict)[0], (3, f"{key} must be an int32")
+            else:
+                want = expected(prefix + [change(parsed), add_target(0)], strict)
+            actual = webchannel(host, prefix + [change(raw), add_target(0)], want)
+            assert actual == want, (key, raw, strict, actual, want)
+
+
+def check_gaps(host, strict):
+    rng = random.Random(793)
+    for _ in range(8):
+        keys = rng.sample(range(1, 16), 10) + [rng.randrange(1000, 2147483648)]
+        requests = [add_target(i) for i in keys]
+        requests.extend({"removeTarget": i} for i in rng.sample(keys, 4))
+        requests.extend(add_target(0) for _ in range(8))
+        want = expected(requests, strict)
+        assert grpc(host, requests) == want, keys
+        assert webchannel(host, requests, want) == want, keys
+
+
 def exercise(binary, reference, rows):
     for profile in ("strict", "emulator"):
         with daemon(Path(binary).resolve(), profile, reference) as ready:
@@ -121,7 +153,9 @@ def exercise(binary, reference, rows):
             for row in rows:
                 if row["Profile"] == profile:
                     check(host, row)
-    print(f"{len(rows)} Listen ID histories matched for {Path(binary).name}", flush=True)
+            check_json_ids(host, profile == "strict")
+            check_gaps(host, profile == "strict")
+    print(f"{len(rows)} Listen ID histories, ProtoJSON boundaries and seeded gaps matched for {Path(binary).name}", flush=True)
 
 
 def main():
