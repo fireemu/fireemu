@@ -1,0 +1,7 @@
+Config	DatabaseFiles	Listener
+absent	absent	on
+relative	absent	on
+relative	default	on
+absent	named	on
+escaped	fallback	on
+absolute	both	off

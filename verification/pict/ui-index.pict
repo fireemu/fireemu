@@ -1,0 +1,3 @@
+Config: absent, relative, absolute, escaped
+DatabaseFiles: absent, named, default, both, fallback
+Listener: on, off
