@@ -3523,11 +3523,7 @@ static bool se_header_safe(femu_slice_t v) {
 
 /* `HeaderValue::to_str`: visible ASCII and tab only. A value that is not text is left out, as the reference does. */
 static bool se_header_text(femu_slice_t v) {
-  for (size_t i = 0U; i < v.len; i++) {
-    uint8_t ch = v.ptr[i];
-    if ((ch < 0x20U && ch != '\t') || ch >= 0x7FU) return false;
-  }
-  return true;
+  return femu_storage_header_text(v.ptr, v.len, true);
 }
 
 /* Returns `false` (after writing the 400) when the bucket or the object name is refused. */
@@ -6386,7 +6382,7 @@ typedef struct {
 } se_hashes_t;
 
 static femu_slice_t se_debug_quote(se_ctx_t *c, femu_slice_t s);
-static bool se_session_metadata_ok(se_ctx_t *c, const femu_json_val_t *doc, bool gcs);
+static bool se_session_metadata_ok(se_ctx_t *c, const femu_json_val_t *doc, bool gcs, femu_slice_t fallback);
 static bool se_session_declared(se_ctx_t *c, const femu_json_val_t *doc, bool gcs, se_hashes_t *out);
 static void se_session_expect(femu_storage_upload_t *u, const se_hashes_t *h);
 static bool se_session_hashes_hold(se_ctx_t *c, femu_storage_upload_t *u, bool gcs);
@@ -6577,8 +6573,8 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
       return se_fb_err(c, 400U, femu_slice_from_cstr("metadata JSON: the body is not a JSON document"));
     }
     if (!se_upload_name_ok(c, bucket, name, true)) return true;
-    if (!se_session_metadata_ok(c, doc, false)) return true;
     femu_slice_t ct = femu_slice_from_cstr("");
+    if (!se_session_metadata_ok(c, doc, false, ct)) return true;
     const femu_json_val_t *jct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
     if (jct == NULL || jct->kind != FEMU_JSON_STRING) (void)se_hdr(c, "x-goog-upload-header-content-type", &ct);
     if (!se_header_safe(ct) || ct.len > 255U) ct = femu_slice_from_cstr("");
@@ -7350,7 +7346,7 @@ static bool se_session_control_error(se_ctx_t *c, bool gcs, femu_slice_t field) 
 
 /* Both dialects check JSON metadata before issuing a resumable URL. Rust checks custom entries first, then the
  * five standard strings in declaration order. The decoded header values exclude tabs and C1 controls. */
-static bool se_session_metadata_ok(se_ctx_t *c, const femu_json_val_t *doc, bool gcs) {
+static bool se_session_metadata_ok(se_ctx_t *c, const femu_json_val_t *doc, bool gcs, femu_slice_t fallback) {
   const femu_json_val_t *custom = femu_json_object_get(doc, femu_slice_from_cstr("metadata"));
   if (custom != NULL && custom->kind == FEMU_JSON_OBJECT) {
     for (size_t i = 0U; i < custom->u.object_val.count; i++) {
@@ -7370,6 +7366,10 @@ static bool se_session_metadata_ok(se_ctx_t *c, const femu_json_val_t *doc, bool
         return se_session_control_error(c, gcs, se_fmt(c, "metadata.%.*s", (int)key.len, (const char *)key.ptr));
       }
     }
+  }
+  /* A JSON string, even an empty one, has already displaced the GCS header. Validate the fallback before any size limit. */
+  if (!femu_storage_header_text(fallback.ptr, fallback.len, false)) {
+    return se_session_control_error(c, gcs, femu_slice_from_cstr("contentType"));
   }
   static const char *const headers[] = {"contentType", "contentDisposition", "contentEncoding", "contentLanguage", "cacheControl"};
   for (size_t i = 0U; i < sizeof(headers) / sizeof(headers[0]); i++) {
@@ -8145,7 +8145,8 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t bytes = c->req->body;
   bool from_data_part = false;
   const femu_json_val_t *doc = NULL;
-  if (se_is(upload_type, "resumable")) {
+  bool resumable = se_is(upload_type, "resumable");
+  if (resumable) {
     if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
   } else if (se_is(upload_type, "multipart")) {
     femu_slice_t boundary, meta_part, media_ct;
@@ -8199,25 +8200,27 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
    * STORAGE-RULES-S9; reference `gcs_upload` `strip_leading`), and so does strict. */
   if (!c->strict && name.len > 1U && name.ptr[0] == '/') name = femu_slice_from_bytes(name.ptr + 1U, name.len - 1U);
   if (!se_upload_name_ok(c, bucket, name, false)) return true;
-  if (se_is(upload_type, "resumable") && !se_session_metadata_ok(c, doc, true)) return true;
-  se_pre_t pre;
-  if (!se_preconditions(c, "if", &pre)) return true;
   if (doc != NULL) {
     const femu_json_val_t *jct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
     if (jct != NULL && jct->kind == FEMU_JSON_STRING) {
       content_type = femu_slice_from_cstr("");
       from_data_part = false;
+    } else if (resumable) {
+      (void)se_fwd(c, "x-upload-content-type", &content_type);
     } else if (!from_data_part) {
       (void)se_hdr(c, "x-upload-content-type", &content_type);
     }
   } else {
     (void)se_hdr(c, "content-type", &content_type);
   }
+  if (resumable && !se_session_metadata_ok(c, doc, true, content_type)) return true;
+  se_pre_t pre;
+  if (!se_preconditions(c, "if", &pre)) return true;
   if (!femu_storage_content_type_fits(from_data_part, content_type.len) || !se_header_safe(content_type)) {
     content_type = femu_slice_from_cstr("");
     from_data_part = false;
   }
-  if (se_is(upload_type, "resumable")) {
+  if (resumable) {
     se_hashes_t declared;
     if (!se_session_declared(c, doc, true, &declared)) return true;
     femu_storage_upload_t *u = se_open_session(c, true, bucket, name, content_type, trim_ascii_ws(c->req->body));
