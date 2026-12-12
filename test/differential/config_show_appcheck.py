@@ -161,7 +161,7 @@ with tempfile.TemporaryDirectory() as directory:
         reference = run(args.reference.resolve(), config, row["Only"])
         native = run(args.native.resolve(), config, row["Only"])
         assert APP_KEYS | PRIORITY_KEYS <= reference.keys() and APP_KEYS | PRIORITY_KEYS <= native.keys(), row
-        assert native.keys() <= reference.keys() and not RUNTIME_GAPS & native.keys(), row
+        assert list(native) == list(reference), row
         omissions.update(reference.keys() - native.keys())
         for key in native:
             assert native[key] == reference[key], (row, key, reference[key], native[key])
@@ -185,8 +185,8 @@ with tempfile.TemporaryDirectory() as directory:
             for name, value in options.items():
                 key = f"{prefix}.{name}"
                 assert reference[key]["value"] == value and reference[key]["source"] == "explicit", (exact, reference[key])
-        assert not RUNTIME_GAPS & native.keys(), (exact, RUNTIME_GAPS & native.keys())
-    print("Runtime gaps: explicit Rust configuration verified and excluded from C metadata")
+        assert all(native[key] == reference[key] for key in RUNTIME_GAPS), exact
+    print("Explicit Functions and Pub/Sub metadata matches independently of runtime support")
     toml = pathlib.Path(directory) / "fireemu.toml"
     toml.write_text(
         'schemaVersion = 1\nprofile = "strict"\n'
@@ -196,16 +196,16 @@ with tempfile.TemporaryDirectory() as directory:
     )
     reference = run(args.reference.resolve(), toml, "all")
     native = run(args.native.resolve(), toml, "all")
-    assert native.keys() == APP_KEYS | PRIORITY_KEYS
-    assert native == {key: reference[key] for key in native}
+    assert list(native) == list(reference)
+    assert native == reference
     print("TOML retained input: all displayed rows match")
     config.write_text(json.dumps({"schemaVersion": 1, "profile": "strict", "firebaseJson": "firebase.json"}))
     (config.parent / "firebase.json").write_text(json.dumps({"emulators": {"firestore": {"port": 8282}}}))
     reference = run(args.reference.resolve(), config, "all")
     native = run(args.native.resolve(), config, "all")
-    assert native.keys() == APP_KEYS | PRIORITY_KEYS
+    assert list(native) == list(reference)
     assert reference["daemon.firestorePort"]["value"] == 8282
-    assert native == {key: reference[key] for key in native}
+    assert native == reference
     print("Firebase overlay: all displayed rows and port origins match")
     verify_schema(args, config)
 
