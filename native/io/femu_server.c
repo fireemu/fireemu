@@ -1211,6 +1211,15 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     return;
   }
 
+  /* The asynchronous verb binds the complete raw name before ordinary session dispatch. */
+  static const char await_suffix[] = ":awaitIdle";
+  const size_t await_len = sizeof(await_suffix) - 1U;
+  if (femu_slice_eq(m, femu_slice_from_cstr("POST")) && p.len >= prefix_len + await_len &&
+      memcmp(p.ptr, k_session_prefix, prefix_len) == 0 && femu_control_diagnostic_ends_with(p, await_suffix, await_len)) {
+    femu_fn_await_idle(srv, c, req, femu_slice_from_bytes(p.ptr + prefix_len, p.len - prefix_len - await_len));
+    return;
+  }
+
   {
     femu_server_route_reply_t reply;
     if (run_http1_routes(srv, FEMU_SERVER_TABLE_CONTROL_HTTP1, req, request_token_matches(srv, req), &reply)) {
@@ -1574,12 +1583,6 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
              "{\"clock\":\"%s\",\"revision\":%" PRIu64 ",\"backwardsSets\":%u,\"firedTimers\":%u}",
              rfc, srv->clock.revision, srv->clock.backwards_sets, fired);
     send_http1_json(srv, c, 200U, "OK", body, ka);
-    return;
-  }
-
-  if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
-      femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default:awaitIdle"))) {
-    femu_fn_await_idle(srv, c, req);
     return;
   }
 

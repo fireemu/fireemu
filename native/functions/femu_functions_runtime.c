@@ -107,7 +107,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_ps_name.h"
 #include "femu_ps_port.h"
 #include "femu_ps_pusher.h"
-#include "femu_session_scope.h"
+#include "femu_session_registry.h"
 #include "femu_services_internal.h"
 #include "femu_tzdb_bundle.h"
 
@@ -4314,7 +4314,7 @@ static void rt_await_push_add(rt_await_broker_t *broker, rt_await_push_t row) {
 /* The reactor handles both products synchronously. No delivery transition can interleave these reads.
  * Before expiry we can stop at the first blocker. An expired request needs the full diagnostic counts. */
 static bool rt_await_settled(femu_server_t *srv, const femu_conn_t *conn, bool expired, rt_await_broker_t *broker) {
-  bool idle = femu_fn_runtime_is_quiescent(srv->fn_rt, conn->await_idle_scope_all);
+  bool idle = conn->await_idle_named || femu_fn_runtime_is_quiescent(srv->fn_rt, conn->await_idle_scope_all);
   if (!conn->await_idle_include_broker || (!idle && !expired)) return idle;
   *broker = (rt_await_broker_t){0};
   femu_ps_service_t *svc = femu_ps_port_service(srv);
@@ -4381,7 +4381,7 @@ static void rt_runtime_status_fields(const femu_fn_runtime_t *rt, fn_dynbuf_t *o
 static void rt_await_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, bool all);
 
 static void rt_reply_await_idle(femu_server_t *srv, femu_conn_t *conn, bool idle, const rt_await_broker_t *broker) {
-  const femu_fn_runtime_t *rt = srv->fn_rt;
+  const femu_fn_runtime_t *rt = conn->await_idle_named ? NULL : srv->fn_rt;
   fn_dynbuf_t body;
   fn_db_init(&body, 384U);
   const char *scope = conn->await_idle_scope_all ? "all" : "runnable";
@@ -6508,7 +6508,29 @@ static void rt_control_read(femu_fn_runtime_t *rt, femu_conn_t *conn, uint8_t vi
   fn_db_free(&out);
 }
 
-void femu_fn_await_idle(femu_server_t *srv, femu_conn_t *client_conn, const femu_http1_req_t *req) {
+static void rt_await_unknown(femu_server_t *srv, femu_conn_t *conn, femu_slice_t session, bool valid_name, bool ka) {
+  fn_dynbuf_t message, body;
+  fn_db_init(&message, 128U);
+  fn_db_init(&body, 192U);
+  fn_db_puts(&message, "NOT_FOUND : unknown session");
+  if (valid_name) {
+    fn_db_puts(&message, " ");
+    fn_db_put_json_str(&message, (const char *)session.ptr, session.len);
+  }
+  fn_db_puts(&body, "{\"error\":{\"code\":404,\"message\":");
+  if (!message.oom) fn_db_put_json_str(&body, message.buf, message.len);
+  fn_db_puts(&body, "}}");
+  if (message.oom || body.oom) {
+    femu_server_send_conn_json(srv, conn, 503U, "Service Unavailable",
+                               "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE\"}}", ka);
+  } else {
+    femu_server_send_conn_json(srv, conn, 404U, "Not Found", body.buf, ka);
+  }
+  fn_db_free(&message);
+  fn_db_free(&body);
+}
+
+void femu_fn_await_idle(femu_server_t *srv, femu_conn_t *client_conn, const femu_http1_req_t *req, femu_slice_t session) {
   bool ka = req->keep_alive;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 8192U)) {
@@ -6518,14 +6540,22 @@ void femu_fn_await_idle(femu_server_t *srv, femu_conn_t *client_conn, const femu
   }
   uint64_t timeout_ms = 30000ULL;
   femu_fn_await_options_t options = {.all = true};
+  femu_json_val_t jb;
+  if (req->body.len > 0U && femu_json_parse(req->body, &arena, &jb) != FEMU_JSON_OK) {
+    femu_arena_destroy(&arena);
+    femu_server_send_conn_json(srv, client_conn, 400U, "Bad Request",
+                               "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}", ka);
+    return;
+  }
+  bool named = !femu_slice_eq(session, femu_slice_from_cstr("default"));
+  bool valid_name = session.len != 0U && memchr(session.ptr, '/', session.len) == NULL;
+  const char *project = named && valid_name && srv->sessions != NULL ? femu_sessions_project(srv->sessions, session) : NULL;
+  if (named && project == NULL) {
+    femu_arena_destroy(&arena);
+    rt_await_unknown(srv, client_conn, session, valid_name, ka);
+    return;
+  }
   if (req->body.len > 0U) {
-    femu_json_val_t jb;
-    if (femu_json_parse(req->body, &arena, &jb) != FEMU_JSON_OK) {
-      femu_arena_destroy(&arena);
-      femu_server_send_conn_json(srv, client_conn, 400U, "Bad Request",
-                                 "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}", ka);
-      return;
-    }
     uint32_t err = femu_fn_await_decode(rt_task_field(&jb, "scope"), rt_task_field(&jb, "includeBroker"),
                                         rt_task_field(&jb, "compact"), &options);
     if (err != 0U) {
@@ -6549,7 +6579,8 @@ void femu_fn_await_idle(femu_server_t *srv, femu_conn_t *client_conn, const femu
   }
   femu_arena_destroy(&arena);
 
-  femu_fn_runtime_tick(srv->fn_rt);
+  if (!named) femu_fn_runtime_tick(srv->fn_rt);
+  client_conn->await_idle_named = named;
   client_conn->await_idle_scope_all = options.all;
   client_conn->await_idle_compact = options.compact;
   client_conn->await_idle_include_broker = options.broker;

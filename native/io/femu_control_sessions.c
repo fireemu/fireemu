@@ -950,7 +950,7 @@ static bool named_session_route(femu_server_t *srv, const femu_http1_req_t *req,
     if (slice_is(m, "DELETE")) return reply_snapshot_drop(srv, reply, reg, session, name);
     return route_error(srv, reply, 404U, "NOT_FOUND");
   }
-  /* Custom verbs (`:awaitIdle`) and the other routes of a session are served for the default session only. */
+  /* The asynchronous wait route is handled before dispatch to this table. */
   return route_error(srv, reply, 404U, "NOT_FOUND : femu_cli serves this route for the default session only");
 }
 
@@ -1010,7 +1010,9 @@ bool femu_control_sessions_route(femu_server_t *srv,
   if (action_len > 0U) {
     bool is_default = strcmp(project, reg->default_project) == 0;
     static const char functions[] = "/functions";
-    if (action_len >= sizeof(functions) - 1U && memcmp(rest.ptr + name_len, functions, sizeof(functions) - 1U) == 0) {
+    static const char topics[] = "/pubsub/topics/";
+    if ((action_len >= sizeof(functions) - 1U && memcmp(rest.ptr + name_len, functions, sizeof(functions) - 1U) == 0) ||
+        (!is_default && action_len >= sizeof(topics) - 1U && memcmp(rest.ptr + name_len, topics, sizeof(topics) - 1U) == 0)) {
       uint32_t status = femu_control_function_action(is_default, srv->fn_rt != NULL);
       if (status == 400U)
         return route_error(srv, reply, 400U, "FAILED_PRECONDITION : functions and Pub/Sub topics belong to the default session; use /v1/sessions/default/...");
