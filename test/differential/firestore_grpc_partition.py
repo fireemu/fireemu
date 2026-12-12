@@ -1,7 +1,9 @@
 """Check the validation order of Firestore PartitionQuery through public gRPC."""
 
 import argparse
+import csv
 from pathlib import Path
+import random
 from tempfile import TemporaryDirectory
 
 from firestore_create_collection_id import RESOURCE, server
@@ -9,16 +11,37 @@ from firestore_grpc_kindless_list import lf, vf
 from firestore_map_content import grpc
 
 
-def query(scope="group", predicate="none", order="implicit", cursor="none", option="normal"):
+TABLES = Path(__file__).resolve().parents[2] / "verification/pict"
+
+
+def query(scope="group", predicate="none", order="implicit", cursor="none", option="normal", name="n"):
     selector = lf(2, lf(2, "items") + vf(3, 1))
-    body = selector
-    if predicate == "isNull":
-        body += lf(3, lf(3, vf(1, 3) + lf(2, lf(2, "n"))))
-    if order == "key":
-        body += lf(4, lf(1, lf(2, "__name__")) + vf(2, 1))
-    request = lf(1, RESOURCE) + lf(2, body) + vf(3, 2)
+    body = {"group": selector, "multiple": selector * 2, "collection": lf(2, lf(2, "items")),
+            "omitted": b"", "kindless": lf(2, vf(3, 1))}[scope]
+    if predicate == "field":
+        body += lf(3, lf(2, lf(1, lf(2, name)) + vf(2, 5) + lf(3, vf(2, 1))))
+    elif predicate != "none":
+        operator = {"invalid": 1, "notNull": 5}.get(predicate, 3)
+        operand = b"" if predicate == "missing" else lf(2, lf(2, name))
+        body += lf(3, lf(3, vf(1, operator) + operand))
+    if order != "implicit":
+        direction = {"zero": 0, "desc": 2, "bad": 3, "negative": -1}.get(order, 1)
+        path = name if order == "field" else "__name__"
+        field = b"" if order == "missing" else lf(1, lf(2, path))
+        body += lf(4, field + vf(2, direction))
+        if order in ("keyThenField", "duplicate"):
+            body += lf(4, lf(1, lf(2, name if order == "keyThenField" else path)))
+    if cursor == "endTwo":
+        body += lf(8, lf(1, vf(2, 1)) * 2)
+    elif cursor != "none":
+        value = lf(5, RESOURCE + "/items/a") if cursor == "startReference" else vf(2, 1)
+        body += lf(7, lf(1, value))
+    parent = RESOURCE + ("/a/b" if option == "ancestor" else "")
+    request = lf(1, parent) + lf(2, body) + vf(3, 0 if option == "zeroCount" else 2)
     if option == "badToken":
         request += lf(4, "bad")
+    if option == "negativeSize":
+        request += vf(5, -1)
     return request
 
 
@@ -31,19 +54,40 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path)
     parser.add_argument("reference", type=Path)
+    parser.add_argument("--required-cases", action="store_true")
     args = parser.parse_args()
-    inputs = [query(predicate="isNull"), query(predicate="isNull", option="badToken"), query(order="key")]
+    table = "firestore-grpc-partition" + (".seed" if args.required_cases else "") + ".tsv"
+    with (TABLES / table).open() as stream:
+        next(stream)
+        rows = list(csv.reader(stream, delimiter="\t"))
+    rng = random.Random(793)
+    total = mismatches = 0
     for profile in ("strict", "emulator"):
+        cases = [case for p, *case in rows if p == profile]
+        if not args.required_cases:
+            for _ in range(24):
+                cases.append(["group", rng.choice(["none", "isNull", "notNull", "field"]),
+                              rng.choice(["implicit", "key", "field", "keyThenField"]),
+                              rng.choice(["none", "startNumber", "endTwo"]), rng.choice(["normal", "badToken"]),
+                              "nested.n" + str(rng.randrange(10000))])
+        inputs = [query(*case) for case in cases]
         expected = observe(args.reference.resolve(), profile, True, inputs)
         actual = observe(args.native.resolve(), profile, False, inputs)
+        first, token = (expected[inputs.index(query(predicate="isNull", option=opt))] for opt in ("normal", "badToken"))
         if profile == "strict":
-            assert expected[0][0] == 9 and expected[0] == expected[1], expected
-            assert "COLLECTION_GROUP_ASC index for collection items and field n." in expected[0][1]
-            assert "?create_exemption=" in expected[0][1]
+            assert first[0] == 9 and first == token, (first, token)
+            assert "COLLECTION_GROUP_ASC index for collection items and field n." in first[1]
+            assert "?create_exemption=" in first[1]
         else:
-            assert expected[0][0] == 0, expected
-        assert expected[2][0] == 0, expected
-        assert actual == expected, (profile, actual, expected)
+            assert first[0] == 0 and token[0] == 3, (first, token)
+        assert expected[inputs.index(query(order="key"))] == (0, "", [[]])
+        total += len(cases)
+        for case, want, got in zip(cases, expected, actual):
+            if want != got:
+                print("mismatch", profile, case, want, got)
+                mismatches += 1
+    assert not mismatches, f"{mismatches} of {total} gRPC partition queries differ"
+    print(f"{total} gRPC PartitionQuery responses match, including {len(rows)} required or generated cases")
 
 
 if __name__ == "__main__":
