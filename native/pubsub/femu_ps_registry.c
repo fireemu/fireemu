@@ -2183,8 +2183,10 @@ static bool scope_merge_vector(vec_t *next, const vec_t *live, const vec_t *rest
       next->items[count + (*retired)++] = entry;
       continue;
     }
-    // tmt:ignore[comparison-boundary][comparison-margin:slice_cmp(key(restored->items[saved]), key(entry)) < 1] A resource key encodes its owner and cannot be both selected and foreign.
-    while (key != NULL && saved < restored->count && slice_cmp(key(restored->items[saved]), key(entry)) < 0) {
+    while (key != NULL && saved < restored->count) {
+      int order = slice_cmp(key(restored->items[saved]), key(entry));
+      // tmt:ignore[comparison-boundary,integer-threshold:order >= 1] A resource key encodes its owner and cannot be both selected and foreign.
+      if (order >= 0) break;
       next->items[next->count++] = restored->items[saved++];
     }
     next->items[next->count++] = entry;
