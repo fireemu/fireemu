@@ -317,6 +317,9 @@ schedule_tlc_violation CbmcProgramCache partial CompleteResults
 schedule_tlc_violation CbmcProgramCache wrong_key CompleteResults
 schedule_tlc_violation CbmcProgramCache output_race CompleteResults
 schedule_tlc_violation CbmcProgramCache shared_program CompleteResults
+schedule_tlc RtdbIndexedRepeat "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbIndexedRepeat missingCopy PrefixRanks
+schedule_tlc_violation RtdbIndexedRepeat tailRestart PrefixRanks
 schedule_tlc AuthAdminQuery "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthAdminQuery paging Complete
 schedule_tlc_violation AuthAdminQuery expression Rejected
