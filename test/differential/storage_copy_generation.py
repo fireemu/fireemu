@@ -1,4 +1,4 @@
-"""Compare GCS copy and rewrite generation selection through the public Storage listener."""
+"""Compare GCS copy and rewrite generation selection and optional metadata through the public Storage listener."""
 
 import csv
 import json
@@ -57,6 +57,42 @@ def exercise(host, index, case):
     return status, shape, readback
 
 
+def exercise_headers(host, index, case):
+    source = f"headers-{index}"
+    destination = f"result-{index}"
+    payload = random.Random(index).randbytes(12)
+    created = request(host, "POST", f"/upload{BASE}/o?uploadType=media&name={source}", payload)
+    assert created[0] == 200, (case, created)
+    if case["Source"] == "populated":
+        initial = b'{"contentDisposition":"inline","cacheControl":"private"}'
+        assert request(host, "PATCH", f"{BASE}/o/{source}", initial, JSON)[0] == 200
+    elif case["Source"] == "empty":
+        initial = b'{"contentDisposition":"","cacheControl":""}'
+        path = f"{BASE}/o/{source}/copyTo/b/{BUCKET}/o/empty-{index}"
+        assert request(host, "POST", path, initial, JSON)[0] == 200
+        source = f"empty-{index}"
+
+    def fields(resource):
+        return {key: resource[key] for key in ("contentDisposition", "cacheControl") if key in resource}
+
+    patch = {}
+    for key, axis, text in (("contentDisposition", "Disposition", "attachment"), ("cacheControl", "Cache", "no-cache")):
+        if case[axis] != "omitted":
+            patch[key] = {"empty": "", "null": None, "text": text}[case[axis]]
+    path = f"{BASE}/o/{source}/{case['Verb']}/b/{BUCKET}/o/{destination}"
+    status, _, body = request(host, "POST", path, json.dumps(patch).encode(), JSON)
+    assert status == 200, (case, body)
+    result = json.loads(body)
+    resource = result["resource"] if case["Verb"] == "rewriteTo" else result
+    target = f"{BASE}/o/{destination}"
+    status, _, body = request(host, "GET", target)
+    assert status == 200, (case, body)
+    stored = json.loads(body)
+    assert stored["generation"] == resource["generation"]
+    assert request(host, "GET", target + "?alt=media")[2] == payload
+    return fields(resource), fields(stored)
+
+
 def observe(binary, reference, profile, cases):
     with tempfile.TemporaryDirectory() as directory:
         config, ready = Path(directory) / "config.json", Path(directory) / "ready.json"
@@ -71,7 +107,8 @@ def observe(binary, reference, profile, cases):
                 host = json.loads(ready.read_text())["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
                 setup = request(host, "PATCH", BASE, b'{"versioning":{"enabled":true}}', JSON)
                 assert setup[0] == 200, setup
-                return [exercise(host, i, case) for i, case in enumerate(cases)]
+                return [exercise_headers(host, i, case) if "Disposition" in case else exercise(host, i, case)
+                        for i, case in enumerate(cases)]
             finally:
                 child.stdin.close()
                 try:
@@ -86,14 +123,17 @@ def main():
     table = Path(__file__).resolve().parents[2] / "verification/pict/storage-copy-generation.tsv"
     with table.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
+    with table.with_name("storage-copy-empty.tsv").open(newline="") as stream:
+        headers = list(csv.DictReader(stream, delimiter="\t"))
     differences = []
     for profile in ("emulator", "strict"):
-        cases = [row for row in rows if row["Profile"] == profile]
+        cases = [row for row in rows + headers if row["Profile"] == profile]
         expected = observe(rust, True, profile, cases)
         actual = observe(native, False, profile, cases)
+        assert len(expected) == len(actual) == len(cases)
         differences.extend((case, left, right) for case, left, right in zip(cases, expected, actual) if left != right)
     assert not differences, (len(differences), differences)
-    print(f"{len(rows)} Storage generation selection cases match")
+    print(f"{len(rows)} Storage generation selection and {len(headers)} header cases match")
 
 
 if __name__ == "__main__":
