@@ -1,12 +1,16 @@
 #include <assert.h>
 #include "femu_auth_artifact_defaults.h"
 #include "femu_json_attributes.h"
+#include "femu_auth_stored_json.h"
 
 size_t nondet_size(void);
 _Bool nondet_bool(void);
 int64_t nondet_i64(void);
 
 void proof_cli_auth_file_attributes(void) {
+  uint32_t depth = femu_auth_stored_depth(FEMU_JSON_DEFAULT_MAX_DEPTH);
+  assert(depth <= FEMU_JSON_HARD_MAX_DEPTH);
+  assert(depth - 1U == FEMU_JSON_DEFAULT_MAX_DEPTH);
   size_t bytes = nondet_size(), name = nondet_size();
   bool reserved = nondet_bool(), publish = nondet_bool(), remembered = nondet_bool();
   uint32_t action = femu_auth_attributes_input(bytes, 1000U);

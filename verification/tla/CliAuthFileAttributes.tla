@@ -3,11 +3,11 @@ EXTENDS Sequences, Naturals
 CONSTANT Fault
 VARIABLES input, position, phase, staged, published, visible
 vars == <<input, position, phase, staged, published, visible>>
-Inputs == {"absent", "blank", "empty", "padded", "normal", "invalid"}
+Inputs == {"absent", "blank", "empty", "padded", "normal", "invalid", "expands"}
 Prior == <<"previous">>
 Visible(v) == IF v = "blank" THEN "absent" ELSE v
-Export(v) == CASE v = "empty" -> "absent" [] v = "padded" -> "normal" [] OTHER -> v
-Expected(v) == CASE v \in {"absent", "blank", "empty"} -> "absent" [] OTHER -> "normal"
+Export(v) == CASE v = "empty" -> "absent" [] v = "padded" -> "normal" [] v = "expands" -> "oversize" [] OTHER -> v
+Expected(v) == CASE v \in {"absent", "blank", "empty"} -> "absent" [] v = "expands" -> "oversize" [] OTHER -> "normal"
 Init == /\ input \in [1..2 -> Inputs]
         /\ position = 1 /\ phase = "reading"
         /\ staged = <<>> /\ published = Prior /\ visible = <<>>
@@ -30,16 +30,20 @@ Publish ==
   /\ published' = IF Fault = "raw" THEN visible ELSE [i \in 1..2 |-> Export(visible[i])]
   /\ UNCHANGED <<input, position, staged, visible>>
 Reload ==
-  /\ phase = "published" /\ phase' = "reloaded"
-  /\ visible' = [i \in 1..2 |-> Visible(published[i])]
+  /\ phase = "published"
+  /\ IF Fault # "oversize" /\ (\E i \in 1..2 : published[i] = "oversize")
+     THEN /\ phase' = "reloadRefused" /\ UNCHANGED visible
+     ELSE /\ phase' = "reloaded" /\ visible' = [i \in 1..2 |-> Visible(published[i])]
   /\ UNCHANGED <<input, position, staged, published>>
-Done == phase \in {"refused", "reloaded"}
+Done == phase \in {"refused", "reloaded", "reloadRefused"}
 Advance == Read \/ Install \/ Publish \/ Reload
 Next == Advance \/ (Done /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Advance)
 Preserved == phase \in {"reading", "refused", "installed"} => published = Prior
 Original == phase = "installed" => visible = [i \in 1..2 |-> Visible(input[i])]
-Canonical == phase \in {"published", "reloaded"} => published = [i \in 1..2 |-> Expected(input[i])]
+Canonical == phase \in {"published", "reloaded", "reloadRefused"} => published = [i \in 1..2 |-> Expected(input[i])]
 RoundTrip == phase = "reloaded" => visible = published
+Size == phase \in {"reloaded", "reloadRefused"} =>
+          ((phase = "reloadRefused") <=> (\E i \in 1..2 : input[i] = "expands"))
 Complete == <>Done
 ===============================================================================

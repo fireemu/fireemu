@@ -1020,6 +1020,7 @@ static femu_json_err_t jw_write_val_rec(json_writer_t *w, const femu_json_val_t 
     }
     case FEMU_JSON_DOUBLE: {
       if (!isfinite(v->u.double_val)) {
+      if (w->attributes) return jw_put_bytes(w, "null", 4U) ? FEMU_JSON_OK : FEMU_JSON_ERR_OOM;
         return FEMU_JSON_ERR_NUMBER_RANGE;
       }
       /* As the reference's services write a JSON double (serde_json `to_string`): shortest
