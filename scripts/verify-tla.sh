@@ -285,6 +285,16 @@ schedule_tlc_violation FsWebChannelCapacity lose PreserveAllocation
 schedule_tlc ControlPortPick "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ControlPortPick admit Fresh
 schedule_tlc_violation ControlPortPick drop Retained
+schedule_tlc AuthMfaBatch "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthMfaBatch overwrite Retained
+schedule_tlc_violation AuthMfaBatch priority Priority
+schedule_tlc StorageMetadataBlank "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageMetadataBlank accept ParseFirst
+schedule_tlc_violation StorageMetadataBlank publish NoPublication
+schedule_tlc FunctionsRetryIdle "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsRetryIdle event EventWait
+schedule_tlc_violation FunctionsRetryIdle early FutureTask
+schedule_tlc_violation FunctionsRetryIdle due DueTask
 schedule_tlc FunctionsTaskManualState "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsTaskManualState priority OutboxFirst
 schedule_tlc_violation FunctionsTaskManualState scope IdleScopes
