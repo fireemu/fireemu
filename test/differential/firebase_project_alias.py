@@ -1,4 +1,4 @@
-"""Compare the active project's ID for explicit Firebase settings and adjacent .firebaserc files."""
+"""Compare project selection with and without an explicit Firebase settings file."""
 import csv
 import json
 from pathlib import Path
@@ -22,8 +22,10 @@ def settings(root, row, custom=None):
     cfg_dir = root / "config"
     cfg_dir.mkdir()
     cfg = cfg_dir / "fireemu.json"
-    # Both of these files are outside the Firebase project and must not participate.
-    for wrong in ([cfg_dir] if row["Source"] == "configOnly" else [root, cfg_dir]):
+    # With no Firebase file, .firebaserc belongs to the working directory.
+    # The parent and the directory containing the canonical settings must not participate.
+    local = row["Source"] in ("configOnly", "bare")
+    for wrong in [root.parent, cfg_dir] + ([] if local else [root]):
         (wrong / ".firebaserc").write_text('{"projects":{"default":"demo-wrong","staging":"demo-wrong"}}')
     (cfg_dir / "shadow.json").write_text("{}")
     canonical = {"schemaVersion": 1, "appCheck": {"enabled": False}}
@@ -35,8 +37,8 @@ def settings(root, row, custom=None):
     elif row["Source"] == "override":
         canonical["firebaseJson"] = "shadow.json"
     cfg.write_text(json.dumps(canonical))
-    args = [] if row["Source"] == "solo" else ["--config", cfg]
-    if row["Source"] not in ("linked", "configOnly"):
+    args = [] if row["Source"] in ("solo", "bare") else ["--config", cfg]
+    if not local and row["Source"] != "linked":
         args.extend(["--firebase-json", project])
     requested = FLAGS.get(row["Project"])
     if requested is not None:
@@ -52,14 +54,15 @@ def settings(root, row, custom=None):
     data = {}
     if custom:
         rc, data = custom
+    rc_file = (root if local else folder) / ".firebaserc"
     if mapping != "absent":
         if mapping == "directory":
-            (folder / ".firebaserc").mkdir()
+            rc_file.mkdir()
         elif isinstance(rc, bytes):
-            (folder / ".firebaserc").write_bytes(rc)
+            rc_file.write_bytes(rc)
         else:
             text = "{" if mapping == "malformed" else rc if isinstance(rc, str) else json.dumps(rc)
-            (folder / ".firebaserc").write_text(text)
+            rc_file.write_text(text)
     project.write_text(json.dumps(data))
     (folder / "allow.rules").write_text(ALLOW)
     (folder / "deny.rules").write_text(DENY)
@@ -68,11 +71,14 @@ def settings(root, row, custom=None):
 
 def observe(binary, reference, row, custom=None):
     with tempfile.TemporaryDirectory(prefix="femu-project-") as tmp:
-        root = Path(tmp)
+        root = Path(tmp) / "work"
+        root.mkdir()
         ready = root / "ready.json"
         only = "auth,storage" if row["Service"] == "authStorage" else row["Service"]
         args = [binary, "up", "--only", only, "--owner-stdin", "--ready-file", ready, "--http-port", "0",
                 "--firestore-port", "0", "--storage-port", "0", "--ui-port", "auto", *settings(root, row, custom)]
+        if only == "pubsub":
+            args.extend(["--pubsub-port", "0"])
         if reference:
             args += ["--hub-port", "auto", "--logging-port", "0", "--eventarc-port", "0"]
         log = root / "daemon.log"
@@ -136,6 +142,8 @@ def main(native, reference):
         expected = None
         if row["Canonical"] == "nonString":
             expected = ("rejected", "daemon.authProject must be a string")
+        elif row["Mapping"] == "absent" and row["Project"] == "omitted":
+            expected = ("started", "demo-conf" if row["Canonical"] == "set" else "demo-app")
         elif row["Mapping"] == "valid":
             expected = ("started", PROJECTS.get(FLAGS.get(row["Project"], "default"), "demo-literal"))
         compare(row, expected=expected)
@@ -149,8 +157,8 @@ def main(native, reference):
                 expected=("rejected", "invalid project"))
     for mode, expected in [("omitted", "demo-default"), ("named", "demo-staging"), ("literal", "demo-literal")]:
         compare({**alias, "Canonical": "absent", "Source": "solo", "Project": mode}, expected=("started", expected))
-    compare({**alias, "Source": "configOnly", "Project": "omitted"}, expected=("started", "demo-conf"))
-    compare({**alias, "Source": "configOnly", "Project": "named"}, expected=("started", "staging"))
+    compare({**alias, "Source": "configOnly", "Mapping": "absent", "Project": "omitted"}, expected=("started", "demo-conf"))
+    compare({**alias, "Source": "configOnly", "Mapping": "absent", "Project": "named"}, expected=("started", "staging"))
     for text in ["null", "true", "3", "[]", "{}", b"\xff"]:
         compare(alias, (text, {}), ("started", "staging"))
     compare(alias, ("", {}), ("rejected", "does not parse"))
@@ -181,7 +189,7 @@ def main(native, reference):
             compare(row, (rc, targeted), ("started", project))
             compare(row, ({"projects": rc["projects"], "targets": {}}, targeted))
     assert not errors, (len(errors), errors[:5])
-    print(f"{count} explicit Firebase project resolutions match, including {len(rows)} PICT rows")
+    print(f"{count} Firebase project resolutions match, including {len(rows)} PICT rows")
 
 
 if __name__ == "__main__":
