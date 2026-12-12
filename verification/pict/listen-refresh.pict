@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Order: ascending, descending
+Size: pair, oldLimit, overflow, full
+Window: normal, small

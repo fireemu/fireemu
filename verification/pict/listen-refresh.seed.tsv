@@ -1,0 +1,7 @@
+Profile	Order	Size	Window
+emulator	ascending	pair	normal
+strict	descending	pair	normal
+emulator	ascending	oldLimit	normal
+emulator	ascending	overflow	normal
+strict	descending	overflow	small
+emulator	descending	full	small
