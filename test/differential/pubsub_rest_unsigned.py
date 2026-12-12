@@ -9,7 +9,7 @@ import random
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 
 PROJECT = "demo-pubsub-unsigned"
@@ -75,20 +75,17 @@ def server(binary, profile, reference):
                     child.wait()
 
 
-def request(host, method, path, body=None, number=None):
+def request(conn, method, path, body=None, number=None):
     raw = body
     if body is not None and not isinstance(body, str):
         raw = json.dumps(body)
     if number is not None:
         assert raw.count(f'"{TOKEN}"') == 1
         raw = raw.replace(f'"{TOKEN}"', number)
-    conn = http.client.HTTPConnection(host, timeout=5)
-    try:
-        conn.request(method, path, raw, {"Content-Type": "application/json"})
-        response = conn.getresponse()
-        return response.status, json.loads(response.read())
-    finally:
-        conn.close()
+    conn.request(method, path, raw, {"Content-Type": "application/json"})
+    response = conn.getresponse()
+    # Read the complete response even on HTTP errors so the next request can reuse the socket.
+    return response.status, json.loads(response.read())
 
 
 def payloads(response):
@@ -112,18 +109,18 @@ def dead_letter_policy(number):
     return with_number({"deadLetterTopic": DEAD_LETTER_TOPIC[4:]}, "maxDeliveryAttempts", number)
 
 
-def create(host, sub, options, number=None):
-    return request(host, "PUT", sub, {"topic": TOPIC[4:], **options}, number)
+def create(conn, sub, options, number=None):
+    return request(conn, "PUT", sub, {"topic": TOPIC[4:], **options}, number)
 
 
-def pull(host, sub, number="10"):
+def pull(conn, sub, number="10"):
     body = with_number({"returnImmediately": True}, "maxMessages", number)
-    return request(host, "POST", sub + ":pull", body, number)
+    return request(conn, "POST", sub + ":pull", body, number)
 
 
-def publish(host):
+def publish(conn):
     messages = [{"data": "YQ=="}, {"data": "Yg=="}]
-    result = request(host, "POST", TOPIC + ":publish", {"messages": messages})
+    result = request(conn, "POST", TOPIC + ":publish", {"messages": messages})
     assert result[0] == 200 and len(result[1]["messageIds"]) == 2, result
 
 
@@ -139,59 +136,59 @@ def pull_body(row):
     return "{" + ",".join(fields) + "}"
 
 
-def quoted_attribute(host, sub):
+def quoted_attribute(conn, sub):
     literal = r'-0 inside a string with a "quote" and a backslash: \ path'
     body = json.dumps({"messages": [{"data": "QQ==", "attributes": {"literal": literal}}]})
-    result = request(host, "POST", TOPIC + ":publish", body[:-1] + ',"ignored":-0}')
+    result = request(conn, "POST", TOPIC + ":publish", body[:-1] + ',"ignored":-0}')
     assert result[0] == 200, result
-    pulled = pull(host, sub)
+    pulled = pull(conn, sub)
     assert payloads(pulled) == (200, ("QQ==",)), pulled
     assert pulled[1]["receivedMessages"][0]["message"]["attributes"]["literal"] == literal, pulled
     return result[0]
 
 
-def exercise(host, sub, operation, number):
+def exercise(conn, sub, operation, number):
     dead_letter = operation.endswith("DeadLetter")
     field = "deadLetterPolicy" if dead_letter else "ackDeadlineSeconds"
     options = {field: dead_letter_policy(number)} if dead_letter else with_number({}, field, number)
     if operation.startswith("Create"):
-        return create(host, sub, options, number), request(host, "GET", sub)
+        return create(conn, sub, options, number), request(conn, "GET", sub)
     initial_options = {"ackDeadlineSeconds": 30}
     if dead_letter:
         initial_options[field] = {"deadLetterTopic": DEAD_LETTER_TOPIC[4:], "maxDeliveryAttempts": 6}
-    initial = create(host, sub, initial_options)
+    initial = create(conn, sub, initial_options)
     assert initial[0] == 200 and initial[1]["ackDeadlineSeconds"] == 30, initial
     if dead_letter:
         assert initial[1][field] == initial_options[field], initial
     if operation.startswith("Patch"):
-        response = request(host, "PATCH", sub, {"subscription": options, "updateMask": field}, number)
-        return response, request(host, "GET", sub)
+        response = request(conn, "PATCH", sub, {"subscription": options, "updateMask": field}, number)
+        return response, request(conn, "GET", sub)
     if operation == "QuotedAttribute":
-        return quoted_attribute(host, sub)
-    publish(host)
+        return quoted_attribute(conn, sub)
+    publish(conn)
     if operation == "PullBody":
-        return payloads(request(host, "POST", sub + ":pull", number)), payloads(pull(host, sub))
+        return payloads(request(conn, "POST", sub + ":pull", number)), payloads(pull(conn, sub))
     if operation == "Pull":
-        return payloads(pull(host, sub, number)), payloads(pull(host, sub))
-    initial_pull = pull(host, sub)
+        return payloads(pull(conn, sub, number)), payloads(pull(conn, sub))
+    initial_pull = pull(conn, sub)
     assert payloads(initial_pull) == (200, ("YQ==", "Yg==")), initial_pull
     ack_ids = [entry["ackId"] for entry in initial_pull[1]["receivedMessages"]]
     body = with_number({"ackIds": ack_ids}, "ackDeadlineSeconds", number)
-    response = request(host, "POST", sub + ":modifyAckDeadline", body, number)
-    delivered = pull(host, sub)
+    response = request(conn, "POST", sub + ":modifyAckDeadline", body, number)
+    delivered = pull(conn, sub)
     renewed = delivered[1].get("receivedMessages", [])
     assert all(entry["ackId"] not in ack_ids for entry in renewed), delivered
     used_ack_ids = [entry["ackId"] for entry in renewed] if renewed else ack_ids
-    ack = request(host, "POST", sub + ":acknowledge", {"ackIds": used_ack_ids})
-    return response, payloads(delivered), ack, payloads(pull(host, sub))
+    ack = request(conn, "POST", sub + ":acknowledge", {"ackIds": used_ack_ids})
+    return response, payloads(delivered), ack, payloads(pull(conn, sub))
 
 
 def observe(binary, profile, reference, cases):
-    with server(binary, profile, reference) as host:
+    with server(binary, profile, reference) as host, closing(http.client.HTTPConnection(host, timeout=5)) as conn:
         for name in (TOPIC, DEAD_LETTER_TOPIC):
-            topic = request(host, "PUT", name, {})
+            topic = request(conn, "PUT", name, {})
             assert topic[0] == 200, topic
-        return [exercise(host, ROOT + f"/subscriptions/case-{i:03}", operation, number)
+        return [exercise(conn, ROOT + f"/subscriptions/case-{i:03}", operation, number)
                 for i, (operation, number) in enumerate(cases)]
 
 
