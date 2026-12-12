@@ -1,6 +1,7 @@
 """Match the session selected by awaitIdle, including a missing or deleted name."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+import base64
 import csv
 from http.client import HTTPConnection
 import json
@@ -11,12 +12,12 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 
-from functions_await_options import ROOT, sample, unique_keys
+from functions_await_options import PROJECT, ROOT, sample, unique_keys, wait_for
 from resources_session_scope import call
 
 TABLE = ROOT / "verification/pict/functions-named-wait.tsv"
 SESSIONS = "/v1/sessions/"
-OWNED = "demo-owned"
+OWNED = "demo-" + "a" * 58
 PEER = "demo-peer"
 NAMES = {"Owned": "a", "Peer": "peer", "Default": "default", "Gone": "gone", "Absent": "missing",
          "Encoded": "%61", "Empty": "", "Nested": "a/extra"}
@@ -46,6 +47,16 @@ def pushes(info, host, headers, request, seen, project):
         response = client.getresponse()
         return response.status, json.loads(response.read(), object_pairs_hook=unique_keys)
 
+    @contextmanager
+    def accepted(listener, expected):
+        with listener.accept()[0] as push:
+            push.settimeout(5)
+            with push.makefile("rb") as stream:
+                assert stream.readline().startswith(b"POST /push ")
+                fields = dict(line.lower().strip().split(b": ", 1) for line in iter(stream.readline, b"\r\n"))
+                assert json.loads(stream.read(int(fields[b"content-length"])))["subscription"] == expected
+            yield push
+
     with socket.create_server(("127.0.0.1", 0)) as listener, closing(HTTPConnection(host, timeout=10)) as waiting:
         listener.settimeout(5)
         endpoint = f"http://127.0.0.1:{listener.getsockname()[1]}/push"
@@ -53,31 +64,37 @@ def pushes(info, host, headers, request, seen, project):
         send("PUT", subscription, {"topic": topic, "pushConfig": {"pushEndpoint": endpoint}})
         send("POST", topic + ":publish", {"messages": [{"data": "YQ=="}]})
         for status in ("503 Unavailable", "204 No Content"):
-            with listener.accept()[0] as push:
-                push.settimeout(5)
-                with push.makefile("rb") as stream:
-                    assert stream.readline().startswith(b"POST /push ")
-                    fields = dict(line.lower().strip().split(b": ", 1) for line in iter(stream.readline, b"\r\n"))
-                    assert json.loads(stream.read(int(fields[b"content-length"])))["subscription"] == subscription
+            with accepted(listener, subscription) as push:
                 if status.startswith("503"):
                     for name in ("default", "a", "peer"):
                         seen[project, "in flight", name] = wait(name)
                     seen[project, "ignored"] = wait(owner, includeBroker=False)
                     seen[project, "deadline"] = wait(owner, timeoutSeconds=0.025)
+                    with closing(HTTPConnection(host, timeout=10)) as abandoned:
+                        abandoned.request("POST", SESSIONS + owner + ":awaitIdle", json.dumps(options | {"timeoutSeconds": 5}), headers)
+                        seen[project, "abandoned"] = not select.select([abandoned.sock], [], [], 0.04)[0]
                 else:
                     waiting.request("POST", SESSIONS + owner + ":awaitIdle", json.dumps(options | {"timeoutSeconds": 5}), headers)
                     seen[project, "paused"] = not select.select([waiting.sock], [], [], 0.08)[0]
                     if project != OWNED:
-                        # The old default wait still includes this subscription. A new wait excludes it.
-                        assert request("POST", "", {"name": "late", "project": project})[0] == 200
-                        seen[project, "new default"] = wait("default")
-                        seen[project, "late"] = wait("late")
-                        seen[project, "still paused"] = not select.select([waiting.sock], [], [], 0.08)[0]
+                        # The old default wait includes the new project. A later default wait excludes it.
+                        assert request("POST", "", {"name": "late", "project": "demo-registered"})[0] == 200
+                        new_topic = "projects/demo-registered/topics/events"
+                        new_sub = "projects/demo-registered/subscriptions/outgoing"
+                        send("PUT", new_topic, {})
+                        send("PUT", new_sub, {"topic": new_topic, "pushConfig": {"pushEndpoint": endpoint}})
+                        send("POST", new_topic + ":publish", {"messages": [{"data": "YQ=="}]})
                 push.sendall(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
             if status.startswith("503"):
                 seen[project, "deferred"] = wait(owner, scope="runnable", timeoutSeconds=3)
                 seen[project, "all"] = wait(owner)
                 assert request("POST", "/default/clock:advance", {"seconds": 2})[0] == 200
+        if project != OWNED:
+            with accepted(listener, new_sub) as push:
+                seen[project, "new default"] = wait("default", timeoutSeconds=2)
+                seen[project, "late"] = wait("late")
+                seen[project, "still paused"] = not select.select([waiting.sock], [], [], 0.08)[0]
+                push.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         seen[project, "resumed"] = receive(waiting)
         waiting.request("POST", SESSIONS + "peer:awaitIdle", "{}", headers)
         seen[project, "peer after resume"] = receive(waiting)
@@ -105,6 +122,27 @@ def exercise(info, rows, broker, enabled, root):
             seen[name, data] = request("POST", "/" + name + ":awaitIdle?x=y", data)
     for suffix in ("/functions", "/pubsub/topics/events:publish", "/pubsub/topics/"):
         seen[suffix] = request("POST", "/a" + suffix, {"messages": [{"data": "YQ=="}]})
+    if enabled:
+        # With a frozen clock the emulator queue needs its first dispatch credit.
+        assert request("POST", "/default/clock:advance", {"seconds": 1})[0] == 200
+        queue = f"projects/{PROJECT}/locations/us-central1/queues/queue/tasks"
+        data = base64.b64encode(json.dumps({"data": {"hold": True}}).encode()).decode()
+        task = {"name": queue + "/busy", "httpRequest": {"body": data}}
+        status, _, body = call("http://" + info["environment"]["CLOUD_TASKS_EMULATOR_HOST"], "/" + queue, None,
+                               method="POST", payload={"task": task})
+        assert status == 200, body
+        wait_for((root / "holding").exists, "running task")
+        try:
+            seen["busy"] = request("POST", "/default:awaitIdle", {"timeoutSeconds": 0, "compact": True})
+            seen["named"] = request("POST", "/a:awaitIdle", {"timeoutSeconds": 0, "includeBroker": True})
+            with closing(HTTPConnection(host, timeout=10)) as client:
+                for name in ("peer", "default", "a"):
+                    client.request("POST", SESSIONS + name + ":awaitIdle", '{"timeoutSeconds":0}', headers)
+                    response = client.getresponse()
+                    seen["keep-alive", name] = response.status, json.loads(response.read(), object_pairs_hook=unique_keys)
+        finally:
+            (root / "release").touch()
+        assert request("POST", "/default:awaitIdle", {"timeoutSeconds": 5})[0] == 200
     if broker and not enabled:
         for project in (OWNED, "demo-late"):
             pushes(info, host, headers, request, seen, project)
@@ -123,6 +161,17 @@ def main():
                 root = Path(tmp)
                 rust = sample(reference, True, sdk, root / "rust", profile, rows, enabled, exercise)
                 actual = sample(native, False, sdk, root / "native", profile, rows, enabled, exercise)
+            if enabled:
+                assert rust["busy"][0] == rust["keep-alive", "default"][0] == 504
+                assert rust["named"][0] == 200 and "tasks" not in rust["named"][1]
+                assert rust["keep-alive", "peer"][0] == rust["keep-alive", "a"][0] == 200
+            elif profile == "strict":
+                assert rust[OWNED, "in flight", "a"][0] == rust[OWNED, "all"][0] == 504
+                assert rust[OWNED, "deferred"][1]["broker"]["deferred"] == 1
+                assert rust["demo-late", "new default"][0] == 200 and rust["demo-late", "late"][0] == 504
+                assert rust["demo-late", "still paused"]
+                for project in (OWNED, "demo-late"):
+                    assert rust[project, "paused"] and rust[project, "abandoned"] and rust[project, "resumed"][0] == 200
             for label, expected in rust.items():
                 if json.dumps(actual[label], sort_keys=True) != json.dumps(expected, sort_keys=True):
                     failures += 1
