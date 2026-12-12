@@ -1,0 +1,4 @@
+Format: json, toml
+CatchUp: omitted, all, latest, none, unknown, boolean
+Clock: omitted, virtual, wall, unknown, boolean
+Cap: omitted, invalid

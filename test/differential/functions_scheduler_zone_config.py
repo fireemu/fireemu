@@ -1,4 +1,4 @@
-"""Compare scheduler.defaultTimeZone validation and schedule discovery with the Rust CLI."""
+"""Compare scheduler settings and schedule discovery with the Rust CLI."""
 
 import csv
 import json
@@ -14,13 +14,42 @@ TABLE = Path(__file__).resolve().parents[2] / "verification/pict/functions-sched
 KEY = "scheduler.defaultTimeZone"
 
 
-def show(cli, config):
+def show(cli, config, keys=(KEY,)):
     result = subprocess.run([cli, "config", "show", "--json", "--config", config], capture_output=True, text=True)
     if result.returncode:
-        assert result.returncode == 1 and not result.stdout and KEY in result.stderr, result
+        assert result.returncode == 1 and not result.stdout and any(key in result.stderr for key in keys), result
         return result.stderr
     assert not result.stderr, result.stderr
-    return next(row for row in json.loads(result.stdout) if row["key"] == KEY)
+    return {row["key"]: row for row in json.loads(result.stdout) if row["key"] in keys}
+
+
+def modes(root, native, reference):
+    keys = ("scheduler.catchUp", "scheduler.clock", "scheduler.maxCatchUpRuns")
+
+    def check(settings, fmt="json"):
+        config = root / f"settings.{fmt}"
+        if fmt == "json":
+            config.write_text(json.dumps({"schemaVersion": 1, "scheduler": settings}))
+        else:
+            fields = "".join(f"{key} = {json.dumps(value)}\n" for key, value in settings.items())
+            config.write_text("schemaVersion = 1\n[scheduler]\n" + fields)
+        expected = show(reference, config, keys)
+        actual = show(native, config, keys)
+        assert actual == expected, (config.read_text(), actual, expected)
+        if isinstance(expected, dict):
+            assert expected.keys() == set(keys), expected
+
+    with TABLE.with_name("functions-scheduler-modes.tsv").open(newline="") as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            settings = {}
+            for field, key in (("CatchUp", "catchUp"), ("Clock", "clock"), ("Cap", "maxCatchUpRuns")):
+                if row[field] != "omitted":
+                    settings[key] = {"boolean": False, "invalid": 0}.get(row[field], row[field])
+            check(settings, row["Format"])
+    for key, valid in (("catchUp", "all"), ("clock", "virtual")):
+        for invalid in (None, 1, [], {}, "", valid.upper(), valid + "\0suffix"):
+            check({key: invalid})
+    check({"clock": "wall\0suffix"})
 
 
 def validation(root, native, reference):
@@ -32,7 +61,7 @@ def validation(root, native, reference):
         config.write_text(json.dumps({"schemaVersion": 1, "scheduler": {"defaultTimeZone": zone}}))
         expected = show(reference, config)
         if zone in valid:
-            assert expected["value"] == zone and expected["source"] == "explicit", expected
+            assert expected[KEY]["value"] == zone and expected[KEY]["source"] == "explicit", expected
         else:
             assert isinstance(expected, str), expected
         actual = show(native, config)
@@ -46,6 +75,7 @@ def validation(root, native, reference):
 def main():
     native, reference, sdk = (Path(arg).resolve() for arg in sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="scheduler-settings-") as directory:
+        modes(Path(directory), native, reference)
         validation(Path(directory), native, reference)
     with TABLE.open(newline="") as stream:
         table = list(csv.DictReader(stream, delimiter="\t"))
