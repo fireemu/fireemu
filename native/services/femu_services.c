@@ -7,6 +7,7 @@
 #ifndef C2PULSE
 
 #include "femu_services.h"
+#include "femu_fs_sum_pal.h"
 #include "femu_map_key_policy.h"
 #include "femu_services_internal.h"
 #include "femu_fs_create_bytes.h"
@@ -6896,9 +6897,8 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
   /* Filter `docs` by `required_fields` index existence (`store.rs:6480-6534`):
    * Documents missing any `SUM`/`AVG` target field are excluded from ALL aggregations in the query! */
   uint64_t matched_rows = 0ULL;
-  bool sum_has_num[5] = {false};
   bool sum_is_double[5] = {false};
-  int64_t sum_i64[5] = {0LL};
+  femu_i128_t sum_int[5] = {{0}};
   double sum_f64[5] = {0.0};
   uint64_t avg_cnt[5] = {0ULL};
 
@@ -6921,32 +6921,18 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
       if (fv == NULL) continue;
       if (fv->kind == FEMU_VAL_INT64) {
         avg_cnt[i]++;
-        if (!sum_has_num[i]) {
-          sum_has_num[i] = true;
-          sum_i64[i] = fv->u.int64_val;
-        } else if (!sum_is_double[i]) {
-          int64_t exact = 0LL;
-          if (FemuTxAggSpec_tx_i64_checked_add(sum_i64[i], fv->u.int64_val, &exact)) {
-            sum_i64[i] = exact;
-          } else {
-            sum_is_double[i] = true;
-            sum_f64[i] = (double)sum_i64[i] + (double)fv->u.int64_val;
-          }
-        } else {
+        if (sum_is_double[i]) {
           sum_f64[i] += (double)fv->u.int64_val;
+        } else {
+          femu_fs_sum_add(sum_int[i].hi, sum_int[i].lo, fv->u.int64_val, &sum_int[i].hi, &sum_int[i].lo);
         }
       } else if (fv->kind == FEMU_VAL_DOUBLE) {
         avg_cnt[i]++;
-        if (!sum_has_num[i]) {
-          sum_has_num[i] = true;
+        if (!sum_is_double[i]) {
           sum_is_double[i] = true;
-          sum_f64[i] = fv->u.double_val;
-        } else if (!sum_is_double[i]) {
-          sum_is_double[i] = true;
-          sum_f64[i] = (double)sum_i64[i] + fv->u.double_val;
-        } else {
-          sum_f64[i] += fv->u.double_val;
+          sum_f64[i] = (double)femu_i128_to_native(sum_int[i]);
         }
+        sum_f64[i] += fv->u.double_val;
       }
     }
   }
@@ -6957,21 +6943,18 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
       vals[i].kind = FEMU_VAL_INT64;
       vals[i].u.int64_val = femu_agg_clamp_up_to(matched_rows, aggs[i].has_up_to, aggs[i].up_to);
     } else if (aggs[i].op == FEMU_AGG_SUM) {
-      if (!sum_has_num[i]) {
+      if (!sum_is_double[i] && femu_fs_sum_fits_i64(sum_int[i].hi, sum_int[i].lo)) {
         vals[i].kind = FEMU_VAL_INT64;
-        vals[i].u.int64_val = 0LL;
-      } else if (sum_is_double[i]) {
-        vals[i].kind = FEMU_VAL_DOUBLE;
-        vals[i].u.double_val = sum_f64[i];
+        vals[i].u.int64_val = (int64_t)femu_i128_to_native(sum_int[i]);
       } else {
-        vals[i].kind = FEMU_VAL_INT64;
-        vals[i].u.int64_val = sum_i64[i];
+        vals[i].kind = FEMU_VAL_DOUBLE;
+        vals[i].u.double_val = sum_is_double[i] ? sum_f64[i] : (double)femu_i128_to_native(sum_int[i]);
       }
     } else {
       if (avg_cnt[i] == 0ULL) {
         vals[i].kind = FEMU_VAL_NULL;
       } else {
-        double total = sum_is_double[i] ? sum_f64[i] : (double)sum_i64[i];
+        double total = sum_is_double[i] ? sum_f64[i] : (double)femu_i128_to_native(sum_int[i]);
         vals[i].kind = FEMU_VAL_DOUBLE;
         vals[i].u.double_val = total / (double)avg_cnt[i];
       }
