@@ -1,0 +1,7 @@
+Transport: grpc, webchannel
+Profile: emulator, strict
+History: empty, explicit, assigned, released, remaining, gap, full, fullAuto
+Requested: zero, omitted, first, fresh, max, negative
+Kind: documents, missing
+IF [History] = "fullAuto" THEN [Requested] IN {"first", "fresh", "zero"};
+IF [History] = "full" THEN [Requested] IN {"first", "fresh", "omitted"};
