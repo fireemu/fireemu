@@ -1874,9 +1874,7 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
         verifiedAppCheck = null;
       }
     }
-    const rawInvocationId = req.headers["x-fireemu-invocation-id"];
     stripInternalHeader(req, "x-fireemu-invocation-id");
-    const invocationId = typeof rawInvocationId === "string" ? rawInvocationId : "";
 
     const origUrl = req.url || "/";
     const qAt = origUrl.indexOf("?");
@@ -1933,7 +1931,8 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
     const isBlocking = spec.trigger.type === "blockingAuth";
     const isCallable = spec.trigger.type === "http" && spec.trigger.callable === true;
 
-    await withScopedExecution(spec, invocationId, async () => {
+    // HTTP calls, including task deliveries, have no background invocation ID in runner logs.
+    await withScopedExecution(spec, undefined, async () => {
       if (isBlocking) {
         try {
           const user = req.body?.data?.user;
@@ -2056,7 +2055,6 @@ function invokeTask(spec, msg, server) {
   if (msg.taskStrict && msg.event.oidc) {
     headers.authorization = localTaskAuthorization(msg.event.oidc, msg.taskEpochSeconds);
   }
-  headers["x-fireemu-invocation-id"] = msg.invocationId;
   headers["x-fireemu-runner-secret"] = process.env.FIREEMU_RUNNER_SECRET || "";
   headers["x-fireemu-task-dispatch"] = "1";
   headers["content-length"] = String(body.length);
@@ -2387,7 +2385,10 @@ async function main() {
         })
         .catch((err) => {
           const diag = formatDiagnostic(err);
-          emitLog("ERROR", diag, false, msg.function, msg.logInvocationId ?? msg.invocationId, "error");
+          // A task's HTTP failure is already reported by its SDK handler.
+          if (msg.trigger !== "tasks") {
+            emitLog("ERROR", diag, false, msg.function, msg.logInvocationId ?? msg.invocationId, "error");
+          }
           sendFrame({
             type: "result",
             invocationId: msg.invocationId,

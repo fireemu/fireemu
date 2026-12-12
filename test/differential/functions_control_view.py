@@ -15,11 +15,14 @@ from resources_session_scope import call
 
 TABLE = ROOT / "verification/pict/functions-control-view.tsv"
 ROUTES = {"status": "", "history": "/history", "logs": "/logs"}
-PHASES = ("waiting", "http", "long", "overflow", "failed", "reset")
+PHASES = ("waiting", "http", "long", "overflow", "failed", "task_success", "task_failure", "reset")
 EXTRA = """
 const {onTaskDispatched} = require("firebase-functions/v2/tasks");
 const {onSchedule} = require("firebase-functions/v2/scheduler");
-exports.mQueue = onTaskDispatched(() => {});
+exports.mQueue = onTaskDispatched({retryConfig: {maxAttempts: 1}}, request => {
+    console.log("task", request.data.id);
+    if (request.data.id === "z-job") throw new Error("failed-task");
+});
 // Make Error stacks independent of temporary source and runner directory names.
 Error.prepareStackTrace = (error) => error.name + ": " + error.message;
 exports.failure = onSchedule({schedule: "0 0 * * *", timeZone: "UTC"}, event => {
@@ -80,6 +83,7 @@ def sample(binary, reference, root, profile, sdk, rows):
         def invoke(route, suffix):
             with urlopen(probe + "/" + route, timeout=10) as response:
                 assert response.read() == b"ok"
+
             def observed():
                 lines = read()[1]["logs"]
                 return lines and lines[-1].endswith(suffix)
@@ -96,6 +100,10 @@ def sample(binary, reference, root, profile, sdk, rows):
         assert post("/functions/failure:run", {})["enqueued"]
         assert post(":awaitIdle", {"scope": "runnable"})["idle"]
         observe("failed")
+        for phase, seconds in (("task_success", 31), ("task_failure", 30)):
+            post("/clock:advance", {"seconds": seconds})
+            assert post(":awaitIdle", {"scope": "runnable"})["idle"]
+            observe(phase)
         post("/reset", {"waitForFunctions": True})
         wait_for(lambda: read()[1]["status"]["runnerAlive"], "worker restart")
         observe("reset")
@@ -129,7 +137,10 @@ def main():
         assert event["eventId"] == "5" and event["source"] == "manual"
         assert actual["failed", "logs"]["logs"][-1]["invocationId"] == "5-1"
         assert actual["failed", "history"]["deadLetters"] == actual["failed", "history"]["history"][-1:]
-        assert actual["reset", "history"] == actual["failed", "history"]
+        assert actual["task_success", "logs"]["lines"][-1] == "info task a-job"
+        assert actual["task_failure", "logs"]["logs"][-1]["invocationId"] is None
+        assert actual["task_failure", "history"]["history"][-1]["outcome"] == "http 500"
+        assert actual["reset", "history"] == actual["task_failure", "history"]
         assert actual["reset", "logs"] == {"lines": [], "logs": []}
         print(profile, len(rows), "Functions control views matched")
 

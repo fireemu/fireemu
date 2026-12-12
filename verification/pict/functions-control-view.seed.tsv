@@ -9,3 +9,5 @@ emulator	overflow	logs
 strict	failed	history
 strict	reset	history
 emulator	reset	logs
+strict	task_success	logs
+emulator	task_failure	logs
