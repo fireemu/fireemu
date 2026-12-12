@@ -553,6 +553,11 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
     cfg->has_clock_start = true;
   }
+  const femu_json_val_t *project = member(d, "authProject");
+  if (project != NULL) {
+    if (project->kind != FEMU_JSON_STRING) return cfg_fail(c, "daemon.authProject must be a string, found %s", kind_phrase(project));
+    if (!auth_copy(c, project->u.str_val, &cfg->auth_project)) return cfg_fail(c, "out of memory");
+  }
   const femu_json_val_t *numbers = member(d, "authProjectNumbers");
   if (numbers != NULL && !read_auth_project_numbers(c, numbers)) return false;
   /* `clock_frozen`: `daemon.clock` decides; without it a pinned start stands still. */
@@ -568,7 +573,7 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
   }
   static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "pubsubPort",
-                                       "databasePort", "clockStart", "clock", "callerTimes", "authProjectNumbers", "tasksPort"};
+                                       "databasePort", "clockStart", "clock", "callerTimes", "authProject", "authProjectNumbers", "tasksPort"};
   note_unimplemented(c, "daemon", d, k_read, COUNT_OF(k_read));
   return true;
 }

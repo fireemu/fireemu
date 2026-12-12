@@ -1086,7 +1086,7 @@ typedef struct {
   char *firestore_rules;
   char *storage_rules;
   femu_storage_targets_t *storage_targets;
-  char storage_project[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
+  char project[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
   char *appcheck_config;
   /* The `firebase.json` read (`--firebase-json`, else the configuration's `firebaseJson`). */
   bool has_firebase_json;
@@ -1207,10 +1207,28 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
   return true;
 }
 
-/* Select a single source of Storage rules before starting the server. Target mode never installs a global fallback. */
-static bool apply_up_storage_rules(femu_server_config_t *cfg, up_owned_t *o, const char *requested_project) {
+/* Resolve the project before selecting Storage rules, including when Storage is not requested. */
+static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const char *requested_project) {
   const femu_firebase_json_t *fb = &o->firebase_json;
-  if (fb->storage_count == 0U || fb->storage[0].target[0] == '\0') {
+  bool targeted = fb->storage_count > 0U && fb->storage[0].target[0] != '\0';
+  if (targeted) {
+    o->storage_targets = calloc(1U, sizeof(*o->storage_targets));
+    if (o->storage_targets == NULL) {
+      fprintf(stderr, "error: out of memory\n");
+      return false;
+    }
+  }
+  if (o->has_firebase_json || o->config.auth_project.ptr != NULL) {
+    char err[1400] = {0};
+    const char *path = o->has_firebase_json ? o->firebase_json_path : NULL;
+    if (!femu_firebase_json_resolve_project(path, fb, requested_project, o->config.auth_project, o->project,
+                                            sizeof(o->project), o->storage_targets, err, sizeof(err))) {
+      fprintf(stderr, "error: %s\n", err);
+      return false;
+    }
+    cfg->project_id = o->project;
+  }
+  if (!targeted) {
     const char *path = fb->storage_count == 0U ? o->config.storage_rules : fb->storage[0].rules;
     if (cfg->storage_disabled || path[0] == '\0') return true;
     size_t n = 0U;
@@ -1220,26 +1238,6 @@ static bool apply_up_storage_rules(femu_server_config_t *cfg, up_owned_t *o, con
     return true;
   }
 
-  char path[FEMU_FIREBASE_JSON_MAX_PATH], err[1400] = {0};
-  if (!femu_firebase_json_join(o->firebase_json_path, ".firebaserc", path, sizeof(path))) {
-    fprintf(stderr, "error: the .firebaserc path is too long\n");
-    return false;
-  }
-  char *rc = read_appcheck_config(path);
-  if (rc == NULL) {
-    fprintf(stderr, "error: firebase.json declares Storage targets but the project has no .firebaserc\n");
-    return false;
-  }
-  o->storage_targets = calloc(1U, sizeof(*o->storage_targets));
-  bool ok = o->storage_targets != NULL &&
-            femu_firebase_json_resolve_storage(fb, femu_slice_from_cstr(rc), requested_project, o->storage_project,
-                                                sizeof(o->storage_project), o->storage_targets, err, sizeof(err));
-  free(rc);
-  if (!ok) {
-    fprintf(stderr, "error: %s\n", o->storage_targets == NULL ? "out of memory" : err);
-    return false;
-  }
-  cfg->project_id = o->storage_project;
   /* The project mapping is part of configuration validation. Compiling releases requires a selected service. */
   if (cfg->storage_disabled) return true;
   for (size_t i = 0U; i < fb->storage_count; i++) {
@@ -1532,7 +1530,7 @@ static int cmd_up(int argc, char **argv) {
   cfg.auth_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_AUTH) == 0U;
   cfg.firestore_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FIRESTORE) == 0U;
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
-  if (!apply_up_storage_rules(&cfg, &owned, requested_project)) {
+  if (!apply_up_project(&cfg, &owned, requested_project)) {
     free(appcheck_config);
     up_owned_free(&owned);
     return 2;

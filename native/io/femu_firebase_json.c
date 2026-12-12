@@ -8,6 +8,7 @@
 
 #include "femu_json.h"
 #include "femu_config_port_source.h"
+#include "femu_project_selection.h"
 
 /* Reference `crates/fireemu/src/config.rs`: `FIRESTORE_ENTRY_KEYS` (3227), `apply_firebase_json` (3956),
  * `apply_firestore` (4172), `apply_functions` (4543); `main.rs` `firebase_json_document` (2340) and `project_dir`
@@ -207,8 +208,8 @@ static int fbj_binding_cmp(const void *a, const void *b) {
   return femu_slice_cmp(femu_storage_binding_name(a), femu_storage_binding_name(b));
 }
 
-static bool fbj_bind_storage(fbj_ctx_t *c, const femu_firebase_json_t *fb, const femu_json_val_t *root,
-                             const char *requested, char *project, size_t cap, femu_storage_targets_t *out) {
+static bool fbj_select_project(fbj_ctx_t *c, const femu_json_val_t *root, const char *requested,
+                               femu_slice_t configured, char *project, size_t cap) {
   const femu_json_val_t *projects = fbj_member(root, "projects");
   if (projects != NULL && projects->kind != FEMU_JSON_OBJECT) return fbj_fail(c, ".firebaserc: projects must be an object");
   const char *alias = requested == NULL ? "default" : requested;
@@ -216,10 +217,22 @@ static bool fbj_bind_storage(fbj_ctx_t *c, const femu_firebase_json_t *fb, const
   if (resolved != NULL && resolved->kind != FEMU_JSON_STRING) {
     return fbj_fail(c, ".firebaserc: projects.%s must be a string", alias);
   }
-  femu_slice_t id = resolved != NULL ? resolved->u.str_val : femu_slice_from_cstr(requested == NULL ? "demo-app" : requested);
-  if (id.len == 0U || id.len >= cap || fbj_has_control(id)) return fbj_fail(c, ".firebaserc: invalid project id");
+  femu_slice_t id;
+  switch (femu_project_source(configured.ptr != NULL, requested != NULL, resolved != NULL)) {
+    case FEMU_PROJECT_ALIAS: id = resolved->u.str_val; break;
+    case FEMU_PROJECT_LITERAL: id = femu_slice_from_cstr(requested); break;
+    case FEMU_PROJECT_CONFIG: id = configured; break;
+    default: id = femu_slice_from_cstr("demo-app"); break;
+  }
+  if (!femu_project_fits(id.len, cap) || fbj_has_control(id)) return fbj_fail(c, "invalid project id");
   memcpy(project, id.ptr, id.len);
   project[id.len] = '\0';
+  return true;
+}
+
+static bool fbj_bind_storage(fbj_ctx_t *c, const femu_firebase_json_t *fb, const femu_json_val_t *root,
+                             const char *project, femu_storage_targets_t *out) {
+  if (root == NULL) return fbj_fail(c, "firebase.json declares Storage targets but the project has no .firebaserc");
   const femu_json_val_t *targets = fbj_member(root, "targets");
   if (targets == NULL || targets->kind != FEMU_JSON_OBJECT) return fbj_fail(c, ".firebaserc: targets must be an object");
   const femu_json_val_t *scope = fbj_member(targets, project);
@@ -267,19 +280,47 @@ static bool fbj_bind_storage(fbj_ctx_t *c, const femu_firebase_json_t *fb, const
   return true;
 }
 
-bool femu_firebase_json_resolve_storage(const femu_firebase_json_t *fb, femu_slice_t rc, const char *requested,
-                                        char *project, size_t project_cap, femu_storage_targets_t *out,
-                                        char *err, size_t err_cap) {
+bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_firebase_json_t *fb,
+                                        const char *requested, femu_slice_t configured, char *project, size_t project_cap,
+                                        femu_storage_targets_t *targets, char *err, size_t err_cap) {
   fbj_ctx_t c = {NULL, NULL, err, err_cap, NULL, NULL};
+  if (targets != NULL) targets->count = 0U;
+  char path[FEMU_FIREBASE_JSON_MAX_PATH];
+  if (firebase_path != NULL && !femu_firebase_json_join(firebase_path, ".firebaserc", path, sizeof(path))) {
+    return fbj_fail(&c, "the .firebaserc path is too long");
+  }
+  /* Like read_firebaserc, treat unreadable or non-UTF-8 files as absent. Invalid JSON is a startup error. */
+  FILE *fp = firebase_path == NULL ? NULL : fopen(path, "rb");
   femu_arena_t arena;
-  if (!femu_arena_init(&arena, 65536U)) return fbj_fail(&c, ".firebaserc: out of memory");
-  femu_json_val_t root;
-  out->count = 0U;
-  bool ok = femu_json_parse_ex(rc, &arena, (femu_json_parse_opts_t){32U, false}, &root, NULL) == FEMU_JSON_OK
-                ? fbj_bind_storage(&c, fb, &root, requested, project, project_cap, out)
-                : fbj_fail(&c, ".firebaserc does not parse");
+  if (!femu_arena_init(&arena, 65536U)) {
+    if (fp != NULL) fclose(fp);
+    return fbj_fail(&c, ".firebaserc: out of memory");
+  }
+  femu_json_val_t document;
+  const femu_json_val_t *root = NULL;
+  bool ok = true;
+  if (fp != NULL) {
+    uint8_t *text = (uint8_t *)femu_arena_alloc(&arena, FEMU_FIREBASE_JSON_MAX_BYTES + 1U);
+    size_t n = text == NULL ? 0U : fread(text, 1U, FEMU_FIREBASE_JSON_MAX_BYTES + 1U, fp);
+    bool readable = !ferror(fp);
+    fclose(fp);
+    if (text == NULL) ok = fbj_fail(&c, ".firebaserc: out of memory");
+    else if (n > FEMU_FIREBASE_JSON_MAX_BYTES) ok = fbj_fail(&c, ".firebaserc is larger than %u bytes", FEMU_FIREBASE_JSON_MAX_BYTES);
+    else if (readable && femu_utf8_validate(text, n)) {
+      femu_slice_t json = femu_slice_from_bytes(text, n);
+      if (femu_json_parse_unsigned(json, &arena, (femu_json_parse_opts_t){127U, false}, &document) != FEMU_JSON_OK) {
+        ok = fbj_fail(&c, "%s does not parse", path);
+      } else {
+        root = &document;
+      }
+    }
+  }
+  if (ok) ok = fbj_select_project(&c, root, requested, configured, project, project_cap);
+  if (ok && targets != NULL) {
+    ok = fbj_bind_storage(&c, fb, root, project, targets);
+    if (!ok) targets->count = 0U;
+  }
   femu_arena_destroy(&arena);
-  if (!ok) out->count = 0U;
   return ok;
 }
 
