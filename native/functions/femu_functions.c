@@ -1,4 +1,5 @@
 #include "femu_functions_pal.h"
+#include "femu_fn_schedule_retry.h"
 
 #ifndef C2PULSE
 
@@ -3151,6 +3152,19 @@ static bool fn_outbox_init_staged_record(femu_fn_event_record_t *rec,
   rec->generation = def->generation;
   rec->timeout_ms = def->timeout_ms;
   rec->retry = def->retry_policy;
+  if (def->kind == FEMU_FN_TRIG_SCHEDULE && def->retry_enabled) {
+    const femu_fn_schedule_retry_t *config = &def->schedule_retry;
+    bool first = def->generation == 1U;
+    bool defaults = config->min_backoff_seconds == 0U && config->max_backoff_seconds == 0U;
+    uint64_t minimum = defaults ? 5U : config->min_backoff_seconds;
+    uint64_t maximum = defaults ? 3600U : config->max_backoff_seconds;
+    rec->retry.max_attempts = femu_fn_schedule_attempts(first, config->retry_count);
+    rec->retry.min_backoff_ms = femu_fn_schedule_millis(minimum);
+    rec->retry.max_backoff_ms = femu_fn_schedule_millis(maximum < minimum ? minimum : maximum);
+    rec->retry.max_doublings = config->max_doublings == 0U ? 5U : config->max_doublings;
+    rec->schedule_retry_window_ms = first ? 0U : femu_fn_schedule_millis(config->max_retry_seconds);
+    rec->schedule_retry_origin_ms = now_ms;
+  }
   rec->state = FEMU_FN_EV_PENDING;
   rec->attempt = 0U;
   rec->created_ms = now_ms;
@@ -3559,6 +3573,15 @@ bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, 
     uint8_t st = (uint8_t)rec->state;
     uint32_t att = rec->attempt;
     bool retry = rec->attempt < rec->retry.max_attempts;
+    if (!ok && !retry && rec->schedule_retry_window_ms != 0U) {
+      uint64_t origin = rec->schedule_retry_origin_ms;
+      uint64_t elapsed = now_ms < origin ? 0U : now_ms - origin;
+      uint64_t delay = femu_fn_retry_backoff_for_failure(&rec->retry, rec->attempt);
+      if (femu_fn_schedule_extend(rec->attempt, elapsed, delay, rec->schedule_retry_window_ms)) {
+        rec->retry.max_attempts = rec->attempt + 1U;
+        retry = true;
+      }
+    }
     bool extended_task_retry = rec->task_dispatch && rec->attempt >= rec->task_attempt_limit;
     if (extended_task_retry) {
       retry = retry && rec->task_retry_budget_ms > 0U && task_now_ms <= rec->task_retry_expiry_ms;

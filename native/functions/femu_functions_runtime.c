@@ -4205,6 +4205,7 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
     if (i == first) {
       record->causal_event_type = "google.cloud.scheduler.job.v1.executed";
       record->causal_at = schedule.at;
+      record->schedule_retry_origin_ms = femu_fn_clock_outbox_ms(rt_i128_to_epoch_ms(schedule.at));
     }
     record->ui_event_id = rt_ui_next_event(rt);
     rt_causal_register(rt, record, i == first && schedule.manual);
@@ -4218,6 +4219,7 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
       char reason[FEMU_PS_MAX_PROJECT_LEN + FEMU_PS_MAX_ID_LEN + 96U];
       snprintf(reason, sizeof(reason), "%s: %s", femu_ps_code_name(err.code), femu_ps_error_message(&err));
       failed->retry.max_attempts = 1U;
+      failed->schedule_retry_window_ms = 0U;
       (void)rt_complete_attempt_inner(rt, false, failed, false, reason, schedule.now_ms, 0U, false, false, NULL);
     }
     if (refusal != NULL) {
