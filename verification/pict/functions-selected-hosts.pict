@@ -1,0 +1,5 @@
+Profile: strict, emulator
+Auth: on, off
+Firestore: on, off
+Storage: on, off
+Dotenv: absent, fixture

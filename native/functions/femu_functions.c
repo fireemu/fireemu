@@ -3219,7 +3219,8 @@ bool femu_fn_outbox_enqueue(femu_fn_outbox_t *ob,
 }
 
 bool femu_fn_event_waiting_for_schedule(const femu_fn_event_record_t *rec, femu_i128_t instant) {
-  return rec->attempt == 0U && rec->task_has_schedule && femu_i128_cmp(instant, rec->task_schedule) < 0;
+  bool future = rec->task_has_schedule && femu_i128_cmp(instant, rec->task_schedule) < 0;
+  return femu_fn_task_waits_for_schedule(rec->attempt, rec->task_run_now, future);
 }
 
 const femu_fn_event_record_t *femu_fn_outbox_lease_and_start_next(femu_fn_outbox_t *ob,
@@ -3404,6 +3405,20 @@ femu_fn_event_record_t *femu_fn_outbox_lease_selected(femu_fn_outbox_t *ob,
     return rec;
   }
   return NULL;
+}
+
+uint32_t femu_fn_outbox_run_tasks_now(femu_fn_outbox_t *ob, uint32_t queue, femu_slice_t id) {
+  uint32_t released = 0U;
+  for (uint32_t i = 0U; i < ob->active_count; i++) {
+    femu_fn_event_record_t *rec = &ob->active[i];
+    if (!femu_fn_task_can_release(rec->task_dispatch, rec->state == FEMU_FN_EV_PENDING, rec->attempt,
+                                  rec->task_run_now, rec->task_queue_index, queue)) continue;
+    const char *stored = rec->task_extended_id != NULL ? rec->task_extended_id : rec->event_id;
+    if (id.ptr != NULL && !femu_slice_eq(id, femu_slice_from_cstr(stored))) continue;
+    rec->task_run_now = true;
+    released++;
+  }
+  return released;
 }
 
 bool femu_fn_outbox_cancel_pending_task(femu_fn_outbox_t *ob, uint64_t seq_id, uint64_t now_ms,
