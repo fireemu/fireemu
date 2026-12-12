@@ -6,6 +6,8 @@
 
 #include "femu_ps_snapshot.h"
 
+#include "test_ps_named_failures.inc"
+
 #define FEMU_TEST_SUITES_PS_SCOPE_REGISTRY(X) \
   X(test_ps_scope_registry_capture)          \
   X(test_ps_scope_registry_capture_oom)      \
@@ -14,7 +16,9 @@
   X(test_ps_scope_registry_restore)          \
   X(test_ps_scope_registry_restore_oom)      \
   X(test_ps_scope_registry_restore_limit)    \
-  X(test_ps_scope_registry_restore_seek_budget)
+  X(test_ps_scope_registry_restore_seek_budget) \
+  X(test_ps_named_capture_failures)             \
+  X(test_ps_named_restore_without_listener)
 
 static femu_slice_t ps_scope_registry_slice(const char *text) {
   return femu_slice_from_bytes((const uint8_t *)text, strlen(text));
