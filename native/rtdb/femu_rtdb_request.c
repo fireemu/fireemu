@@ -212,14 +212,39 @@ static void split_query(femu_slice_t target, femu_slice_t *path, femu_slice_t *q
   *query = femu_slice_from_bytes(mark + 1, target.len - path->len - 1U);
 }
 
-bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice_t *path, femu_rtdb_params_t *params,
-                            bool *too_many) {
+/* Treat the start of the query as an implicit ampersand. Empty pairs take no space. */
+static size_t param_count_step(size_t count, size_t length, uint8_t previous, uint8_t current)
+  _requires(count < length)
+  _ensures(return <= length)
+  _ensures(previous == 38 && current != 38 ==> return == count + 1)
+  _ensures(previous != 38 || current == 38 ==> return == count)
+{
+  (void)length;
+  if (previous == 38U && current != 38U) return count + 1U;
+  return count;
+}
+
+static size_t param_capacity(femu_slice_t query) {
+  size_t count = 0U;
+  uint8_t previous = '&';
+  for (size_t i = 0U; i < query.len; i++) {
+    count = param_count_step(count, query.len, previous, query.ptr[i]);
+    previous = query.ptr[i];
+  }
+  return count;
+}
+
+bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice_t *path, femu_rtdb_params_t *params) {
   femu_slice_t query, raw_name, raw_value;
   bool has_value;
   size_t at = 0U;
   split_query(target, path, &query);
   params->count = 0U;
-  *too_many = false;
+  params->items = NULL;
+  size_t capacity = param_capacity(query);
+  if (capacity == 0U) return true;
+  params->items = (femu_rtdb_param_t *)femu_arena_calloc(arena, capacity, sizeof(*params->items));
+  if (params->items == NULL) return false;
   while (next_pair(query, &at, &raw_name, &has_value, &raw_value)) {
     femu_slice_t name, value;
     if (!femu_rtdb_percent_decode(raw_name.ptr, raw_name.len, false, arena, &name)) return false;
@@ -229,13 +254,7 @@ bool femu_rtdb_split_target(femu_slice_t target, femu_arena_t *arena, femu_slice
     for (size_t i = 0U; i < params->count; i++) {
       if (femu_slice_eq(params->items[i].name, name)) slot = i; /* the last of a repeated name wins */
     }
-    if (slot == params->count) {
-      if (params->count == FEMU_RTDB_REST_MAX_PARAMS) {
-        *too_many = true;
-        return false;
-      }
-      params->count++;
-    }
+    if (slot == params->count) params->count++;
     params->items[slot].name = name;
     params->items[slot].value = value;
   }
