@@ -51,6 +51,7 @@ static const char kStorageDescription[] =
 
 /* Descriptions from the Rust config schema for the fields this command renders. */
 static const struct { const char *key; const char *description; } kPriorityMetadata[] = {
+    {"firebaseJson", "Firebase project configuration loaded relative to this canonical file."},
     {"auth.mfa.state", "The project's multi-factor state. Under the strict profile it is ENABLED when auth.mfa is absent (a development default), and unset under productionExact; a declared auth.mfa decides."},
     {"auth.improvedEmailPrivacy",
      "Email enumeration protection, as production enables it for every new project: wrong-password and unknown-address sign-ins answer INVALID_LOGIN_CREDENTIALS and a password reset for an unknown address is acknowledged. Defaults to true under the strict profile and to false, the official Auth emulator's default, under the emulator profile; false gives the official Auth emulator's EMAIL_NOT_FOUND and INVALID_PASSWORD answers."},
@@ -586,6 +587,7 @@ static bool show_project_settings(show_document_t view, const femu_config_t *cfg
     }
     femu_firebase_json_t firebase;
     if (!femu_firebase_json_load(path, &firebase, NULL, NULL, err, err_cap)) return false;
+    show_priority_text(view, "firebaseJson", NULL, path);
     show_product_ports(view, cfg, path, &firebase);
     if (firebase.functions_source[0] != '\0') {
       femu_sbuf_t *out = view.out;
@@ -604,7 +606,7 @@ static bool show_project_settings(show_document_t view, const femu_config_t *cfg
       }
       return femu_sbuf_put_byte(out, '}');
     }
-  }
+  } else show_priority_text(view, "firebaseJson", NULL, NULL);
   show_priority_text(view, key, NULL, canonical);
   return !view.out->oom;
 }
@@ -662,17 +664,105 @@ static bool show_text_row(femu_sbuf_t *out, const femu_json_val_t *row, const ch
 }
 
 /* Apply the filter after deriving origins, including overrides from firebase.json. */
+typedef struct {
+  const char *key, *description, *base, *strict, *exact;
+} show_field_t;
+
+static const show_field_t show_fields[] = {
+#include "femu_config_schema.inc"
+};
+#define SHOW_FIELD_COUNT (sizeof(show_fields) / sizeof(show_fields[0]))
+
+static bool show_flag(const femu_json_val_t *object, const char *key) {
+  const femu_json_val_t *value = object ? show_member(object, key) : NULL;
+  return value && value->kind == FEMU_JSON_BOOL && value->u.bool_val;
+}
+
+static void show_providers(show_document_t view, const femu_json_val_t *providers) {
+  static const char *const strings[] = {"clientId", "displayName", "issuer", "name"};
+  if (providers->kind != FEMU_JSON_ARRAY) {
+    show_string(view.out, "[redacted]");
+    return;
+  }
+  (void)femu_sbuf_put_byte(view.out, '[');
+  for (size_t i = 0U; i < providers->u.array_val.count; ++i) {
+    const femu_json_val_t *item = &providers->u.array_val.items[i];
+    if (i != 0U) (void)femu_sbuf_put_byte(view.out, ',');
+    const femu_json_val_t *secret = show_member(item, "clientSecret");
+    const femu_json_val_t *response = show_member(item, "responseType");
+    (void)femu_sbuf_puts(view.out, "{\"clientSecret\":");
+    (void)femu_sbuf_puts(view.out, secret && secret->kind != FEMU_JSON_NULL ? "\"[redacted]\"" : "null");
+    for (size_t j = 0U; j < sizeof(strings) / sizeof(strings[0]); ++j) {
+      const femu_json_val_t *value = show_member(item, strings[j]);
+      (void)femu_sbuf_put_byte(view.out, ',');
+      show_string(view.out, strings[j]);
+      (void)femu_sbuf_put_byte(view.out, ':');
+      if (value && value->kind == FEMU_JSON_STRING) show_value(view, *value);
+      else (void)femu_sbuf_puts(view.out, "null");
+    }
+    (void)femu_sbuf_puts(view.out, ",\"enabled\":");
+    (void)femu_sbuf_puts(view.out, show_flag(item, "enabled") ? "true" : "false");
+    (void)femu_sbuf_puts(view.out, ",\"responseType\":{\"code\":");
+    (void)femu_sbuf_puts(view.out, show_flag(response, "code") ? "true" : "false");
+    (void)femu_sbuf_puts(view.out, ",\"idToken\":");
+    (void)femu_sbuf_puts(view.out, !response || show_flag(response, "idToken") ? "true" : "false");
+    (void)femu_sbuf_puts(view.out, ",\"token\":");
+    (void)femu_sbuf_puts(view.out, show_flag(response, "token") ? "true" : "false");
+    (void)femu_sbuf_puts(view.out, "}}");
+  }
+  (void)femu_sbuf_put_byte(view.out, ']');
+}
+
+/* The report includes schema settings even when no service has been started. */
+static void show_schema_settings(show_document_t view, const femu_profile_t *profile) {
+  for (size_t i = 0U; i < SHOW_FIELD_COUNT; ++i) {
+    const show_field_t *field = &show_fields[i];
+    if (!field->base) continue;
+    const char *key = field->key;
+    const femu_json_val_t *value = show_setting(view.document, key);
+    const char *fallback = profile->kind == FEMU_PROFILE_STRICT && field->strict ? field->strict : field->base;
+    const char *source;
+    if (femu_config_show_exact(value != NULL, profile->production_exact, field->exact != NULL)) {
+      fallback = field->exact;
+      source = "productionExact";
+    } else if (value) source = "explicit";
+    else if (strcmp(key, "firestore.enforceLimits") == 0) source = "derived from profile";
+    else if (strcmp(key, "firestore.history.maxBytes") == 0) source = "default (schema)";
+    else if (strcmp(key, "auth.multiTenant.allowTenants") == 0) source = "default";
+    else source = strcmp(fallback, "null") == 0 ? "unset" : "default";
+    (void)femu_sbuf_put_byte(view.out, ',');
+    show_row(view.out, view.path, key, field->description, source);
+    if (!value) (void)femu_sbuf_puts(view.out, fallback);
+    else if (value->kind == FEMU_JSON_NULL) (void)femu_sbuf_puts(view.out, "null");
+    else if (strcmp(key, "auth.customTokenSigners") == 0) show_string(view.out, "[redacted]");
+    else if (strcmp(key, "auth.providers.oidc") == 0) show_providers(view, value);
+    else show_value(view, *value);
+    (void)femu_sbuf_put_byte(view.out, '}');
+  }
+}
+
 static bool show_filtered(femu_sbuf_t *out, femu_arena_t *arena, bool explicit_only, bool changed,
                           bool json, const char *only, const char *path) {
   femu_json_val_t rows;
   if (femu_json_parse_preserve_number_kinds(femu_slice_from_bytes(out->buf, out->len), arena, &rows) != FEMU_JSON_OK ||
       rows.kind != FEMU_JSON_ARRAY) return false;
+  if (rows.u.array_val.count != SHOW_FIELD_COUNT) return false;
+  const femu_json_val_t *ordered[SHOW_FIELD_COUNT] = {0};
+  for (size_t i = 0U; i < SHOW_FIELD_COUNT; ++i) {
+    const femu_json_val_t *key = show_member(&rows.u.array_val.items[i], "key");
+    if (!key || key->kind != FEMU_JSON_STRING) return false;
+    size_t j = 0U;
+    while (j < SHOW_FIELD_COUNT && !femu_slice_eq(key->u.str_val, femu_slice_from_cstr(show_fields[j].key))) ++j;
+    if (j == SHOW_FIELD_COUNT || ordered[j]) return false;
+    ordered[j] = &rows.u.array_val.items[i];
+  }
+  bool ok = false;
   femu_sbuf_t filtered;
   femu_sbuf_init(&filtered, arena, 4096U);
   for (size_t i = 0U; i < rows.u.array_val.count; i++) {
-    const femu_json_val_t *row = &rows.u.array_val.items[i];
+    const femu_json_val_t *row = ordered[i];
     const femu_json_val_t *source = show_member(row, "source"), *value = show_member(row, "value");
-    if (source == NULL || source->kind != FEMU_JSON_STRING) return false;
+    if (source == NULL || source->kind != FEMU_JSON_STRING) goto done;
     femu_slice_t src = source->u.str_val;
     bool written = (src.len >= 8U && memcmp(src.ptr, "explicit", 8U) == 0) || femu_slice_eq(src, femu_slice_from_cstr(".firebaserc"));
     bool standard = femu_slice_eq(src, femu_slice_from_cstr("default")) || femu_slice_eq(src, femu_slice_from_cstr("unset")) ||
@@ -680,15 +770,18 @@ static bool show_filtered(femu_sbuf_t *out, femu_arena_t *arena, bool explicit_o
     bool ignored = femu_slice_eq(src, femu_slice_from_cstr("accepted, no effect"));
     if ((explicit_only || changed) && !femu_config_show_keep(explicit_only, written, standard, ignored, value != NULL && value->kind != FEMU_JSON_NULL)) continue;
     if (!json) {
-      if (!show_text_row(&filtered, row, only, path)) return false;
+      if (!show_text_row(&filtered, row, only, path)) goto done;
       continue;
     }
     femu_slice_t text;
-    if (femu_json_write(row, arena, &text) != FEMU_JSON_OK) return false;
-    if (!femu_sbuf_put_byte(&filtered, filtered.len == 0U ? '[' : ',') || !femu_sbuf_put(&filtered, text.ptr, text.len)) return false;
+    if (femu_json_write(row, arena, &text) != FEMU_JSON_OK) goto done;
+    if (!femu_sbuf_put_byte(&filtered, filtered.len == 0U ? '[' : ',') || !femu_sbuf_put(&filtered, text.ptr, text.len)) goto done;
   }
-  if (json && !femu_sbuf_puts(&filtered, filtered.len == 0U ? "[]\n" : "]\n")) return false;
-  return fwrite(filtered.buf, 1U, filtered.len, stdout) == filtered.len;
+  if (json && !femu_sbuf_puts(&filtered, filtered.len == 0U ? "[]\n" : "]\n")) goto done;
+  ok = !filtered.oom && (filtered.len == 0U || fwrite(filtered.buf, 1U, filtered.len, stdout) == filtered.len);
+done:
+  femu_sbuf_free(&filtered);
+  return ok;
 }
 
 int femu_cli_config_show(int argc, char **argv) {
@@ -738,9 +831,9 @@ int femu_cli_config_show(int argc, char **argv) {
     show_document_t view = {&output, path, &document};
     show_priority(view, &cfg);
     show_ignored_settings(view);
+    show_schema_settings(view, &cfg.profile);
     ok = show_project_settings(view, &cfg, err, sizeof(err)) && femu_sbuf_puts(&output, "]\n") &&
-         (!json || explicit_only || changed ? show_filtered(&output, &arena, explicit_only, changed, json, only, display_path)
-                                   : fwrite(output.buf, 1U, output.len, stdout) == output.len) && fflush(stdout) == 0;
+         show_filtered(&output, &arena, explicit_only, changed, json, only, display_path) && fflush(stdout) == 0;
   }
   free(display_path);
   femu_sbuf_free(&output);

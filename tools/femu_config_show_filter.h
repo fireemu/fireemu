@@ -19,4 +19,10 @@ static inline bool femu_config_show_origin(bool same_key, bool same_file, bool s
 {
   return shadow || !same_key || !same_file;
 }
+
+static inline bool femu_config_show_exact(bool written, bool production_exact, bool governed)
+  _ensures(return == (!written && production_exact && governed))
+{
+  return production_exact && governed && !written;
+}
 #endif
