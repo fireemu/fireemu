@@ -1,0 +1,5 @@
+# pict-order: 4
+Profile: emulator, strict
+Source: sdk, manifest
+Generation: v1, v2
+Zone: implicit, absent, utc, named

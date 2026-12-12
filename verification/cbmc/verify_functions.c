@@ -49,10 +49,15 @@ void proof_functions_dotenv_space_width(void) {
 }
 
 void proof_functions_outbox_and_pal_kernels(void) {
+  const bool strict = nondet_bool(), unset = nondet_bool();
+  const uint8_t generation = nondet_u8();
+  const bool pacific = femu_fn_schedule_default_pacific(strict, generation, unset);
+  assert(pacific == (strict && generation == 1U && unset));
+
   /* The console must distinguish implicit UTC from an explicit UTC declaration. */
   const bool declared = nondet_bool();
   const femu_fn_def_t job = {.schedule_tz = "UTC", .has_schedule_tz = declared};
-  const char *zone = femu_fn_declared_schedule_zone(&job);
+  const char *zone = femu_fn_inventory_schedule_zone(&job);
   if (declared) assert(zone == job.schedule_tz);
   else assert(zone == NULL);
 

@@ -1202,7 +1202,7 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
   int64_t now = (int64_t)rt_now_virtual_ms(rt);
   bool production = rt->srv->services.profile.functions_task_retry_defaults_production;
   if (rt->configured_manifest.buf == NULL) {
-    return femu_fn_registry_load_worker(next, false, production, (const char *)discovery.ptr, discovery.len,
+    return femu_fn_registry_load_worker(next, false, production, rt_strict(rt), (const char *)discovery.ptr, discovery.len,
                                                default_bucket, now, err, err_cap);
   }
 
@@ -1210,7 +1210,7 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
   femu_fn_registry_init(&discovered);
   bool ok = femu_fn_registry_load_manifest_json(&discovered, (const char *)discovery.ptr, discovery.len,
                                                 default_bucket, now, err, err_cap) &&
-            femu_fn_registry_load_worker(next, true, production, rt->configured_manifest.buf,
+            femu_fn_registry_load_worker(next, true, production, rt_strict(rt), rt->configured_manifest.buf,
                                                            rt->configured_manifest.len, default_bucket, now,
                                                            err, err_cap) &&
             rt_configured_manifest_agrees(rt, next, &discovered, err, err_cap);
@@ -5022,7 +5022,7 @@ static void rt_ui_trigger(fn_dynbuf_t *out, const femu_fn_def_t *def) {
     }
     case FEMU_FN_TRIG_REMOTE_CONFIG: break;
     case FEMU_FN_TRIG_SCHEDULE: {
-      const char *zone = femu_fn_declared_schedule_zone(def);
+      const char *zone = femu_fn_inventory_schedule_zone(def);
       rt_ui_string(out, "schedule", def->schedule_expr);
       if (zone) rt_ui_string(out, "timeZone", zone);
       else fn_db_puts(out, ",\"timeZone\":null");
