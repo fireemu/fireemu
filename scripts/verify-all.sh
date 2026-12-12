@@ -5,7 +5,7 @@
 #   sh scripts/verify-all.sh --no-cache すべて検証し直す（リリース前・ツール更新後）
 #
 # 形式検証（PICT / TLA+ / SMT / F* / PAL / CBMC）は互いに独立なので同時に走らせる。
-# ビルドを共有する make 系（test → test-asan → test-leaks → fuzz-replay → diff-test）は1本の列で順に実行する。
+# The default build order is serial. An up-to-date CLI can also serve the differential oracle while sanitizer checks run.
 set -u
 cd "$(dirname "$0")/.."
 
@@ -55,13 +55,33 @@ run_layer() {
   fi
 }
 
+can_overlap_diff() {
+  [ "${FEMU_VERIFY_OVERLAP_DIFF:-0}" = 1 ] || return 1
+  # Golden regeneration writes fixtures that are read by the suite processes.
+  [ -z "${FEMU_RTDB_GOLDEN_OUT+x}${FEMU_RTDB_QUERY_GOLDEN_OUT+x}${FEMU_RTDB_JSON_GOLDEN_OUT+x}${FEMU_RTDB_REGEX_GOLDEN_OUT+x}" ] || return 1
+  # Share the CLI for reading only when make confirms it has nothing to rebuild.
+  make -q build/femu_cli
+}
+
 run_make_chain() {
-  for target in test test-asan test-leaks fuzz-replay diff-test; do
+  run_layer test make test
+  grep -q '^ok ' "$logs/test.status" || return 0
+
+  diff_pid=""
+  if can_overlap_diff; then
+    run_layer diff-test make diff-test &
+    diff_pid=$!
+  fi
+  for target in test-asan test-leaks fuzz-replay; do
     run_layer "$target" make "$target"
-    if ! grep -q '^ok' "$logs/$target.status"; then
-      return 0 # 後続はビルドを共有するので、失敗したらそこで止める
-    fi
+    grep -q '^ok ' "$logs/$target.status" || break
   done
+  if [ -n "$diff_pid" ]; then
+    # Always join the oracle, including when a sanitizer check failed.
+    wait "$diff_pid"
+  elif grep -q '^ok ' "$logs/$target.status"; then
+    run_layer diff-test make diff-test
+  fi
 }
 
 # 重い層に並列度を譲るため、同時に走る層の数だけ各層の並列度を控えめにする。

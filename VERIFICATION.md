@@ -530,3 +530,7 @@ The FirestoreCommitDepth model checks atomic publication of two writes with scal
 ### Storage source generation selection
 
 GCS copy and rewrite honor an explicit source generation in both profiles. The StorageCopyGeneration model uses two object names, an archived generation, a newer generation that can be live or deleted, and a fresh destination generation. It checks the selected source, the absence of writes after a refusal and the archive and event sequence after publication. Ignoring the selector in the emulator profile violates the selection invariant. The model abstracts the query parser and file I/O. The public comparison covers both verbs, including a copy back to the same object name.
+
+### Verification schedule
+
+The optional differential overlap changes the order of work after a successful native test. The VerifyAllSchedule model checks that normal completion waits for every started branch and reports success only when the build checks and the oracle succeed. The negative control skips the join. The driver test runs a PICT table against substitute tools to cover failures, stale build inputs and golden output requests. The model abstracts the six independent proof checks, build timestamps, process signals and external tool behavior. A comparison of two runs should check the actual oracle cases and verdicts, including the number of unanswered regex cases. Cargo's build times and the count of equivalent protobuf map reorderings can vary.

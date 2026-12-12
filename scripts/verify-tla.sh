@@ -596,6 +596,9 @@ schedule_tlc_violation FirestorePipelineLimit extra Bound
 schedule_tlc FirestoreCommitDepth "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreCommitDepth generic Acceptance
 schedule_tlc_violation FirestoreCommitDepth partial AllOrNothing
+
+schedule_tlc VerifyAllSchedule "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation VerifyAllSchedule early Joined
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
 if [ -n "$TLC_SHARED_CACHE" ]; then
