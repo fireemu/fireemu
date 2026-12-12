@@ -3,6 +3,7 @@
 #endif
 #include "femu_http_drain_policy.h"
 #include "femu_server.h"
+#include "femu_config_port_source.h"
 #include "femu_grpc_appcheck_context.h"
 #include "femu_storage_http_budget.h"
 
@@ -4414,19 +4415,21 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     return false;
   }
 
-  srv->control_listen_fd = femu_tcp_listen_loopback(cfg->http_port, &srv->bound_http_port);
-  srv->firestore_listen_fd =
-      femu_tcp_listen_loopback(cfg->firestore_port, &srv->bound_firestore_port);
-  if (srv->control_listen_fd < 0 || srv->firestore_listen_fd < 0) {
+  srv->auth_disabled = cfg->auth_disabled;
+  uint16_t control_port = femu_selected_port(cfg->auth_disabled, cfg->http_port);
+  srv->control_listen_fd = femu_tcp_listen_loopback(control_port, &srv->bound_http_port);
+  if (srv->control_listen_fd < 0 ||
+      !femu_event_loop_add(&srv->loop, srv->control_listen_fd, FEMU_EV_READ, TAG_LISTEN_CONTROL)) {
     femu_server_destroy(srv);
     return false;
   }
-
-  if (!femu_event_loop_add(&srv->loop, srv->control_listen_fd, FEMU_EV_READ, TAG_LISTEN_CONTROL) ||
-      !femu_event_loop_add(
-          &srv->loop, srv->firestore_listen_fd, FEMU_EV_READ, TAG_LISTEN_FIRESTORE)) {
-    femu_server_destroy(srv);
-    return false;
+  if (!cfg->firestore_disabled) {
+    srv->firestore_listen_fd = femu_tcp_listen_loopback(cfg->firestore_port, &srv->bound_firestore_port);
+    if (srv->firestore_listen_fd < 0 ||
+        !femu_event_loop_add(&srv->loop, srv->firestore_listen_fd, FEMU_EV_READ, TAG_LISTEN_FIRESTORE)) {
+      femu_server_destroy(srv);
+      return false;
+    }
   }
 
   if (!init_product_ports(srv, cfg)) {
@@ -4528,46 +4531,33 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
         return false;
       }
     }
-    int dn;
-    if (srv->fn_rt != NULL) {
-      dn = snprintf(
-          desc,
-          sizeof(desc),
-          "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":null,"
-          "\"hostingSites\":[],\"uiUrl\":null,\"functionsUrl\":\"http://127.0.0.1:%u\","
-          "\"controlUrl\":\"http://127.0.0.1:%u\",\"controlToken\":\"%s\","
-          "\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\"%s,"
-          "\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:%u\"%s%s}}",
-          (long)getpid(),
-          srv->project_id,
-          (unsigned)srv->bound_functions_port,
-          (unsigned)srv->bound_http_port,
-          srv->control_token,
-          (unsigned)srv->bound_firestore_port,
-          (unsigned)srv->bound_firestore_port,
-          storage_env,
-          (unsigned)srv->bound_functions_port,
-          product_env,
-          appcheck_env);
-    } else {
-      dn = snprintf(
-          desc,
-          sizeof(desc),
-          "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":null,"
-          "\"hostingSites\":[],\"uiUrl\":null,\"controlUrl\":\"http://127.0.0.1:%u\","
-          "\"controlToken\":\"%s\",\"environment\":{\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-          "\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\"%s%s%s}}",
-          (long)getpid(),
-          srv->project_id,
-          (unsigned)srv->bound_http_port,
-          srv->control_token,
-          (unsigned)srv->bound_firestore_port,
-          (unsigned)srv->bound_firestore_port,
-          storage_env,
-          product_env,
-          appcheck_env);
+    char firestore_env[112] = "", auth_env[64] = "", functions_env[64] = "", functions_url[64] = "";
+    unsigned fs = (unsigned)srv->bound_firestore_port;
+    unsigned auth = (unsigned)femu_selected_port(srv->auth_disabled, srv->bound_http_port);
+    unsigned fn = (unsigned)srv->bound_functions_port;
+    int nf = fs ? snprintf(firestore_env, sizeof(firestore_env),
+                           ",\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
+                           "\"FIREBASE_FIRESTORE_EMULATOR_ADDRESS\":\"127.0.0.1:%u\"", fs, fs) : 0;
+    int na = auth ? snprintf(auth_env, sizeof(auth_env), ",\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\"", auth) : 0;
+    int ne = fn ? snprintf(functions_env, sizeof(functions_env), ",\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:%u\"", fn) : 0;
+    int nu = fn ? snprintf(functions_url, sizeof(functions_url), ",\"functionsUrl\":\"http://127.0.0.1:%u\"", fn) : 0;
+    /* Each nonempty fragment has its own leading comma. Skip exactly one, including for a single product. */
+    char env[sizeof(firestore_env) + sizeof(auth_env) + sizeof(storage_env) + sizeof(functions_env) +
+             sizeof(product_env) + sizeof(appcheck_env)];
+    int count = snprintf(env, sizeof(env), "%s%s%s%s%s%s",
+                         firestore_env, auth_env, storage_env, functions_env, product_env, appcheck_env);
+    int dn = -1;
+    if ((size_t)nf < sizeof(firestore_env) && (size_t)na < sizeof(auth_env) &&
+        (size_t)ne < sizeof(functions_env) && (size_t)nu < sizeof(functions_url) && (size_t)count < sizeof(env)) {
+      dn = snprintf(desc, sizeof(desc),
+                    "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":null,"
+                    "\"hostingSites\":[],\"uiUrl\":null%s,\"controlUrl\":\"http://127.0.0.1:%u\","
+                    "\"controlToken\":\"%s\",\"environment\":{%s}}",
+                    (long)getpid(), srv->project_id, functions_url, (unsigned)srv->bound_http_port,
+                    srv->control_token, count > 0 ? env + 1 : env);
     }
+    wipe_bytes(env, sizeof(env));
+    wipe_bytes(storage_env, sizeof(storage_env));
     wipe_bytes(st_userinfo, sizeof(st_userinfo));
     bool published = dn > 0 && (size_t)dn < sizeof(desc) &&
                      femu_ready_file_publish(&srv->ready_file, cfg->ready_file,

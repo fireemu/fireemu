@@ -41,4 +41,11 @@ static inline uint16_t femu_storage_configured_port(bool canonical, uint16_t por
   return FEMU_STORAGE_DEFAULT_PORT;
 }
 
+/* The control endpoint is mandatory. An excluded Auth listener cannot reserve its configured port. */
+static inline uint16_t femu_selected_port(bool excluded, uint16_t port)
+  _ensures(return == (excluded ? 0 : port))
+{
+  return excluded ? 0U : port;
+}
+
 #endif

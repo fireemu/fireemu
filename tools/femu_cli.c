@@ -1529,6 +1529,8 @@ static int cmd_up(int argc, char **argv) {
   }
   femu_firebase_json_storage_port(&owned.firebase_json, storage_flag_given, storage_flag_port,
                                   &cfg.storage_port_enabled, &cfg.storage_port);
+  cfg.auth_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_AUTH) == 0U;
+  cfg.firestore_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FIRESTORE) == 0U;
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
   if (!apply_up_storage_rules(&cfg, &owned, requested_project)) {
     free(appcheck_config);
