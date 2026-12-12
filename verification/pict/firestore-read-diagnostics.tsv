@@ -1,109 +1,144 @@
-Profile	Database	Method	Time
-emulator	Named	get	omitted
-emulator	Named	runQuery	omitted
-strict	Named	runQuery	omitted
-emulator	default	runQuery	future
-strict	default	runQuery	future
-emulator	default	runQuery	now
-strict	default	batchGet	future
-emulator	absent	get	omitted
-strict	absent	get	omitted
-emulator	Named	runQuery	future
-strict	absent	runQuery	future
-emulator	default	get	omitted
-strict	default	get	future
-strict	absent	get	future
-strict	absent	batchGet	future
-strict	default	get	after
-strict	default	get	submicro
-strict	default	get	before
-strict	absent	get	submicro
-emulator	Named	batchGet	submicro
-strict	Named	runQuery	before
-strict	default	batchGet	before
-emulator	default	batchGet	future
-emulator	Named	runQuery	submicro
-strict	Named	runQuery	after
-strict	default	batchGet	now
-strict	default	runQuery	now
-emulator	default	batchGet	before
-emulator	Named	get	now
-emulator	absent	get	before
-emulator	absent	get	after
-strict	Named	batchGet	now
-emulator	Named	batchGet	now
-strict	default	get	now
-emulator	default	get	before
-strict	Named	runQuery	future
-emulator	Named	get	future
-strict	Named	get	future
-emulator	Named	runQuery	now
-emulator	Named	runQuery	after
-strict	absent	batchGet	submicro
-emulator	absent	batchGet	before
-emulator	absent	batchGet	future
-emulator	default	batchGet	omitted
-emulator	default	runQuery	omitted
-emulator	default	runQuery	before
-emulator	absent	runQuery	after
-strict	absent	runQuery	now
-emulator	absent	get	submicro
-emulator	Named	get	before
-strict	absent	get	before
-emulator	default	get	submicro
-strict	Named	batchGet	after
-strict	Named	get	now
-emulator	absent	runQuery	before
-strict	Named	batchGet	future
-emulator	absent	batchGet	after
-emulator	absent	batchGet	submicro
-strict	absent	get	now
-emulator	absent	runQuery	future
-strict	absent	batchGet	before
-strict	absent	runQuery	submicro
-emulator	default	get	after
-emulator	Named	get	after
-emulator	default	batchGet	submicro
-strict	absent	runQuery	after
-emulator	default	runQuery	after
-emulator	default	get	now
-emulator	Named	get	submicro
-strict	Named	get	omitted
-strict	Named	get	after
-strict	Named	batchGet	submicro
-emulator	Named	batchGet	future
-strict	Named	get	before
-emulator	absent	get	now
-emulator	default	batchGet	after
-emulator	absent	batchGet	omitted
-emulator	Named	batchGet	before
-strict	default	runQuery	after
-emulator	absent	runQuery	omitted
-emulator	absent	get	future
-emulator	Named	batchGet	omitted
-strict	absent	get	after
-strict	default	batchGet	omitted
-strict	default	batchGet	after
-emulator	default	runQuery	submicro
-strict	absent	runQuery	omitted
-emulator	default	batchGet	now
-strict	absent	batchGet	omitted
-strict	default	runQuery	omitted
-emulator	absent	runQuery	submicro
-emulator	absent	batchGet	now
-strict	absent	batchGet	after
-strict	default	runQuery	submicro
-emulator	Named	batchGet	after
-strict	default	batchGet	submicro
-strict	absent	batchGet	now
-strict	Named	batchGet	omitted
-emulator	default	get	future
-strict	Named	runQuery	submicro
-strict	default	runQuery	before
-strict	absent	runQuery	before
-strict	Named	runQuery	now
-emulator	absent	runQuery	now
-strict	Named	batchGet	before
-strict	Named	get	submicro
-emulator	Named	runQuery	before
-strict	default	get	omitted
+Profile	Database	Method	Time	Request
+emulator	Named	get	omitted	valid
+emulator	Named	runQuery	omitted	valid
+strict	Named	runQuery	omitted	valid
+emulator	default	runQuery	future	valid
+strict	default	runQuery	future	valid
+emulator	default	runQuery	now	valid
+strict	default	batchGet	future	valid
+emulator	absent	get	omitted	valid
+strict	absent	get	omitted	valid
+emulator	Named	runQuery	future	valid
+strict	absent	runQuery	future	valid
+emulator	default	get	omitted	valid
+strict	default	get	future	valid
+strict	absent	get	future	valid
+strict	absent	batchGet	future	valid
+strict	default	get	after	valid
+strict	default	get	submicro	valid
+strict	default	get	before	valid
+strict	absent	get	omitted	invalidPath
+strict	absent	get	future	invalidPath
+strict	absent	runQuery	omitted	missingQuery
+strict	absent	runQuery	future	missingQuery
+strict	absent	runQuery	omitted	malformedQuery
+strict	absent	runQuery	future	malformedQuery
+strict	absent	runQuery	omitted	invalidCollection
+strict	absent	runQuery	future	invalidCollection
+strict	absent	runQuery	omitted	newTransaction
+strict	absent	batchGet	omitted	foreignDocument
+strict	absent	batchGet	future	foreignDocument
+strict	absent	batchGet	omitted	newTransaction
+strict	absent	list	omitted	valid
+strict	absent	list	future	valid
+strict	absent	list	omitted	negativePage
+strict	absent	list	future	negativePage
+strict	absent	list	omitted	showMissingOrder
+strict	absent	list	future	showMissingOrder
+strict	absent	list	omitted	malformedToken
+strict	absent	list	future	malformedToken
+strict	absent	list	omitted	invalidOrder
+strict	absent	list	future	invalidOrder
+strict	absent	runAggregationQuery	omitted	valid
+strict	absent	runAggregationQuery	future	valid
+strict	absent	runAggregationQuery	omitted	emptyAggregations
+strict	absent	runAggregationQuery	future	emptyAggregations
+strict	absent	runAggregationQuery	omitted	newTransaction
+emulator	Named	get	now	valid
+strict	default	get	omitted	valid
+strict	absent	runAggregationQuery	before	valid
+emulator	default	get	before	valid
+emulator	default	runQuery	before	valid
+emulator	default	get	after	valid
+emulator	absent	get	before	valid
+strict	Named	runQuery	submicro	valid
+emulator	absent	batchGet	future	valid
+emulator	absent	get	now	valid
+strict	Named	runQuery	before	valid
+emulator	Named	runQuery	before	valid
+strict	Named	get	omitted	valid
+emulator	default	batchGet	after	valid
+strict	absent	runQuery	now	valid
+strict	default	runQuery	before	valid
+strict	absent	list	before	valid
+strict	default	batchGet	now	valid
+strict	Named	batchGet	submicro	valid
+emulator	Named	runQuery	after	valid
+strict	absent	get	submicro	valid
+emulator	default	get	future	valid
+strict	Named	get	submicro	valid
+emulator	default	batchGet	omitted	valid
+strict	Named	batchGet	future	valid
+emulator	absent	get	future	valid
+emulator	default	batchGet	before	valid
+strict	absent	get	now	valid
+emulator	Named	get	future	valid
+strict	default	runQuery	now	valid
+strict	default	batchGet	submicro	valid
+strict	absent	batchGet	after	valid
+strict	Named	get	future	valid
+emulator	absent	batchGet	before	valid
+emulator	Named	get	submicro	valid
+strict	absent	runAggregationQuery	after	valid
+strict	absent	runQuery	before	valid
+strict	default	batchGet	omitted	valid
+emulator	absent	get	submicro	valid
+emulator	default	runQuery	after	valid
+emulator	absent	batchGet	submicro	valid
+strict	absent	runQuery	submicro	valid
+emulator	Named	batchGet	now	valid
+emulator	Named	batchGet	before	valid
+emulator	default	runQuery	omitted	valid
+emulator	Named	get	before	valid
+emulator	Named	get	after	valid
+emulator	Named	batchGet	after	valid
+strict	default	get	now	valid
+strict	absent	batchGet	submicro	valid
+strict	Named	runQuery	after	valid
+emulator	default	batchGet	now	valid
+strict	Named	get	now	valid
+strict	default	batchGet	after	valid
+emulator	default	get	submicro	valid
+emulator	absent	batchGet	now	valid
+emulator	absent	runQuery	submicro	valid
+strict	absent	list	submicro	valid
+emulator	default	get	now	valid
+emulator	absent	batchGet	omitted	valid
+strict	absent	runAggregationQuery	now	valid
+emulator	absent	runQuery	before	valid
+emulator	default	runQuery	submicro	valid
+strict	default	runQuery	submicro	valid
+strict	absent	list	after	valid
+strict	Named	get	before	valid
+strict	absent	runAggregationQuery	submicro	valid
+emulator	Named	batchGet	future	valid
+emulator	absent	get	after	valid
+emulator	Named	batchGet	submicro	valid
+emulator	Named	batchGet	omitted	valid
+strict	default	runQuery	after	valid
+strict	absent	list	now	valid
+strict	absent	runQuery	omitted	valid
+strict	absent	runQuery	after	valid
+strict	default	runQuery	omitted	valid
+emulator	absent	runQuery	omitted	valid
+emulator	default	batchGet	submicro	valid
+emulator	absent	runQuery	future	valid
+emulator	absent	batchGet	after	valid
+strict	default	batchGet	before	valid
+emulator	Named	runQuery	now	valid
+strict	Named	batchGet	now	valid
+emulator	absent	runQuery	after	valid
+strict	absent	batchGet	before	valid
+strict	Named	batchGet	after	valid
+strict	Named	batchGet	before	valid
+strict	absent	batchGet	now	valid
+strict	absent	batchGet	omitted	valid
+strict	Named	runQuery	now	valid
+strict	Named	runQuery	future	valid
+emulator	Named	runQuery	submicro	valid
+strict	absent	get	after	valid
+strict	Named	get	after	valid
+emulator	absent	runQuery	now	valid
+strict	Named	batchGet	omitted	valid
+emulator	default	batchGet	future	valid
+strict	absent	get	before	valid

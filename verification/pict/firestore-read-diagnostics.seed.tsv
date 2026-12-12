@@ -1,19 +1,46 @@
-Profile	Database	Method	Time
-emulator	Named	get	omitted
-emulator	Named	runQuery	omitted
-strict	Named	runQuery	omitted
-emulator	default	runQuery	future
-strict	default	runQuery	future
-emulator	default	runQuery	now
-strict	default	batchGet	future
-emulator	absent	get	omitted
-strict	absent	get	omitted
-emulator	Named	runQuery	future
-strict	absent	runQuery	future
-emulator	default	get	omitted
-strict	default	get	future
-strict	absent	get	future
-strict	absent	batchGet	future
-strict	default	get	after
-strict	default	get	submicro
-strict	default	get	before
+Profile	Database	Method	Time	Request
+emulator	Named	get	omitted	valid
+emulator	Named	runQuery	omitted	valid
+strict	Named	runQuery	omitted	valid
+emulator	default	runQuery	future	valid
+strict	default	runQuery	future	valid
+emulator	default	runQuery	now	valid
+strict	default	batchGet	future	valid
+emulator	absent	get	omitted	valid
+strict	absent	get	omitted	valid
+emulator	Named	runQuery	future	valid
+strict	absent	runQuery	future	valid
+emulator	default	get	omitted	valid
+strict	default	get	future	valid
+strict	absent	get	future	valid
+strict	absent	batchGet	future	valid
+strict	default	get	after	valid
+strict	default	get	submicro	valid
+strict	default	get	before	valid
+strict	absent	get	omitted	invalidPath
+strict	absent	get	future	invalidPath
+strict	absent	runQuery	omitted	missingQuery
+strict	absent	runQuery	future	missingQuery
+strict	absent	runQuery	omitted	malformedQuery
+strict	absent	runQuery	future	malformedQuery
+strict	absent	runQuery	omitted	invalidCollection
+strict	absent	runQuery	future	invalidCollection
+strict	absent	runQuery	omitted	newTransaction
+strict	absent	batchGet	omitted	foreignDocument
+strict	absent	batchGet	future	foreignDocument
+strict	absent	batchGet	omitted	newTransaction
+strict	absent	list	omitted	valid
+strict	absent	list	future	valid
+strict	absent	list	omitted	negativePage
+strict	absent	list	future	negativePage
+strict	absent	list	omitted	showMissingOrder
+strict	absent	list	future	showMissingOrder
+strict	absent	list	omitted	malformedToken
+strict	absent	list	future	malformedToken
+strict	absent	list	omitted	invalidOrder
+strict	absent	list	future	invalidOrder
+strict	absent	runAggregationQuery	omitted	valid
+strict	absent	runAggregationQuery	future	valid
+strict	absent	runAggregationQuery	omitted	emptyAggregations
+strict	absent	runAggregationQuery	future	emptyAggregations
+strict	absent	runAggregationQuery	omitted	newTransaction

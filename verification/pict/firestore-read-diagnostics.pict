@@ -1,5 +1,16 @@
-# pict-order: 4
+# pict-order: 5
 Profile: emulator, strict
 Database: default, Named, absent
-Method: get, runQuery, batchGet
+Method: get, runQuery, batchGet, list, runAggregationQuery
 Time: omitted, now, future, after, submicro, before
+Request: valid, invalidPath, missingQuery, malformedQuery, invalidCollection, foreignDocument, negativePage, showMissingOrder, malformedToken, invalidOrder, emptyAggregations, newTransaction
+
+IF [Request] <> "valid" THEN [Profile] = "strict" AND [Database] = "absent";
+IF [Request] <> "valid" THEN [Time] IN {"omitted", "future"};
+IF [Request] = "invalidPath" THEN [Method] = "get";
+IF [Request] IN {"missingQuery", "malformedQuery", "invalidCollection"} THEN [Method] = "runQuery";
+IF [Request] = "foreignDocument" THEN [Method] = "batchGet";
+IF [Request] IN {"negativePage", "showMissingOrder", "malformedToken", "invalidOrder"} THEN [Method] = "list";
+IF [Request] = "emptyAggregations" THEN [Method] = "runAggregationQuery";
+IF [Request] = "newTransaction" THEN [Method] IN {"runQuery", "batchGet", "runAggregationQuery"} AND [Time] = "omitted";
+IF [Method] IN {"list", "runAggregationQuery"} THEN [Profile] = "strict" AND [Database] = "absent";
