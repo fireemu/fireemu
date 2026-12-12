@@ -2,9 +2,9 @@
 EXTENDS Naturals
 
 CONSTANT Fault
-VARIABLES source, field, token, earlierError, phase, kind, result, applied
+VARIABLES source, field, token, earlierError, phase, kind, result, applied, pending, sent
 
-vars == <<source, field, token, earlierError, phase, kind, result, applied>>
+vars == <<source, field, token, earlierError, phase, kind, result, applied, pending, sent>>
 SchemaFields == {"port", "concurrency"}
 ZeroAllowed == {"port", "cooldown"}
 Fields == SchemaFields \cup {"cooldown", "size"}
@@ -19,6 +19,8 @@ Init ==
     /\ kind = "unknown"
     /\ result = "pending"
     /\ applied = FALSE
+    /\ pending \in 0..2
+    /\ sent = 0
 
 Parse ==
     /\ phase = "parse"
@@ -26,7 +28,7 @@ Parse ==
                         IF source = "toml" \/ Fault = "collapse" THEN "zero" ELSE "integralFloat"
                   [] OTHER -> token
     /\ phase' = "fields"
-    /\ UNCHANGED <<source, field, token, earlierError, result, applied>>
+    /\ UNCHANGED <<source, field, token, earlierError, result, applied, pending, sent>>
 
 CheckFields ==
     /\ phase = "fields"
@@ -34,7 +36,8 @@ CheckFields ==
                   ELSE IF field \in SchemaFields \/ kind = "valid" \/ (kind = "zero" /\ field \in ZeroAllowed)
                        THEN "pending" ELSE "fieldError"
     /\ phase' = IF result' = "pending" THEN "schema" ELSE "done"
-    /\ UNCHANGED <<source, field, token, earlierError, kind, applied>>
+    /\ sent' = IF Fault = "early" THEN pending ELSE 0
+    /\ UNCHANGED <<source, field, token, earlierError, kind, applied, pending>>
 
 CheckSchema ==
     /\ phase = "schema"
@@ -45,7 +48,8 @@ CheckSchema ==
                     [] OTHER -> "ok"
     /\ applied' = (result' = "ok")
     /\ phase' = "done"
-    /\ UNCHANGED <<source, field, token, earlierError, kind>>
+    /\ sent' = IF applied' THEN pending ELSE sent
+    /\ UNCHANGED <<source, field, token, earlierError, kind, pending>>
 
 Done == phase = "done" /\ UNCHANGED vars
 Next == Parse \/ CheckFields \/ CheckSchema \/ Done
@@ -64,5 +68,6 @@ Expected ==
 
 CorrectResult == phase = "done" => result = Expected
 NoInvalidWrite == applied = (phase = "done" /\ ~earlierError /\ Fits)
+ValidatedNotes == sent = (IF applied THEN pending ELSE 0)
 Terminates == <>(phase = "done")
 =================================================================================

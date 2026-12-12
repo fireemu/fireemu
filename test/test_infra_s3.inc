@@ -91,6 +91,9 @@ static FEMU_TEST_NOINLINE void test_infra_s3_config_ports(void) {
     if (strcmp(err, k_bad[i].error) != 0) fprintf(stderr, "ports %zu: %s\n", i, err);
     CHECK(strcmp(err, k_bad[i].error) == 0);
   }
+  CHECK(!s3_parse("{\"schemaVersion\":1,\"daemon\":{\"httpPort\":65536},\"functions\":{\"isolation\":\"codebase\"}}",
+                  &cfg, err, sizeof(err), notes));
+  CHECK(strcmp(err, "daemon.httpPort must be at most 65535") == 0 && notes[0] == '\0');
   /* TOML reads the same keys. */
   err[0] = '\0';
   CHECK(femu_config_parse(femu_slice_from_cstr("schemaVersion = 1\n[daemon]\ndatabasePort = 9100\npubsubPort = 8185\n"),
