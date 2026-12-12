@@ -552,23 +552,25 @@ int femu_cli_config_show(int argc, char **argv) {
   bool json = false;
   for (int i = 3; i < argc; i++) {
     if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) path = argv[++i];
-    else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) only = argv[++i];
-    else if (strcmp(argv[i], "--json") == 0) json = true;
+    else if (strcmp(argv[i], "--only") == 0) {
+      if (i + 1 == argc) {
+        fprintf(stderr, "error: --only needs a value\n");
+        return 2;
+      }
+      only = argv[++i];
+    } else if (strcmp(argv[i], "--json") == 0) json = true;
     else {
       fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] --json\n");
       return 2;
     }
   }
+  femu_product_selection_t selection;
+  if (!femu_product_selection_cli(only, &selection, "error: --only: ")) return 2;
   if (argc < 3 || strcmp(argv[2], "show") != 0 || path == NULL || !json) {
     fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] --json\n");
     return 2;
   }
   char err[512] = {0};
-  femu_product_selection_t selection;
-  if (!femu_product_selection_parse(only, &selection, err, sizeof(err))) {
-    fprintf(stderr, "error: %s\n", err);
-    return 1;
-  }
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 16384U)) {
     fprintf(stderr, "error: %s: out of memory\n", path);
