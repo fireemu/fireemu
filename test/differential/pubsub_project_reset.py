@@ -75,6 +75,10 @@ def scenario(desc, case, suffix):
             snapshots.append(snap)
             call(host, "PUT", snap, {"subscription": subscriptions[i]})
 
+        before = observe()
+        assert all(code == 200 for code, _, _ in before), (case, before)
+        call(control, "DELETE", "sessions/default", statuses=(400,))
+        assert observe() == before, (case, "default deletion changed resources")
         if action == "Create":
             status = create(OWNED, "owned")
         elif action == "Duplicate":
@@ -102,7 +106,8 @@ def scenario(desc, case, suffix):
                 if resources[len(topics) + i][0] == 200:
                     _, pull = call(host, "POST", sub + ":pull", {"maxMessages": 1, "returnImmediately": True})
                     messages.append((sub, [m["message"]["data"] for m in pull.get("receivedMessages", [])]))
-        return status, resources, repeats, recreated, after, messages
+        return {"before": before, "status": status, "resources": resources, "repeats": repeats,
+                "recreated": recreated, "after": after, "messages": messages}
     finally:
         for conn in clients.values():
             conn.close()
@@ -131,7 +136,7 @@ def run(binary, reference, case, suffix):
 
 
 def main():
-    native, reference = map(lambda name: Path(name).resolve(), sys.argv[1:])
+    native, reference = (Path(name).resolve() for name in sys.argv[1:])
     rng = random.Random(793)
     failures = []
     with TABLE.open(newline="") as table:
@@ -141,7 +146,8 @@ def main():
         expected = run(reference, True, row, suffix)
         actual = run(native, False, row, suffix)
         if actual != expected:
-            failures.append((row, expected, actual))
+            field = next(name for name in expected if expected[name] != actual[name])
+            failures.append((row, field, expected[field], actual[field]))
     print(f"Pub/Sub project transitions: {len(rows)} cases and {len(failures)} differences")
     assert not failures, failures[:1]
 
