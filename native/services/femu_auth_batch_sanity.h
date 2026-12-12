@@ -47,4 +47,20 @@ static inline uint32_t femu_auth_batch_email_mode(bool strict, bool canonical, b
   return sanity && !duplicates ? FEMU_BATCH_EMAIL_SANITY : FEMU_BATCH_EMAIL_CONFLICT;
 }
 
+#define FEMU_OWNER_PRESENT 0U
+#define FEMU_OWNER_FIRST 1U
+#define FEMU_OWNER_OTHER 2U
+
+/* A shared phone number or provider key resolves to the lexicographically smallest local ID. */
+static inline uint32_t femu_auth_owner_change(int32_t order)
+  _ensures((return == 0) == (order == 0))
+  _ensures((return == 1) == (order < 0))
+  _ensures((return == 2) == (order > 0))
+{
+  uint32_t change = FEMU_OWNER_PRESENT;
+  if (order < 0) change = FEMU_OWNER_FIRST;
+  if (order > 0) change = FEMU_OWNER_OTHER;
+  return change;
+}
+
 #endif

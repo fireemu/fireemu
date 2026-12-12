@@ -5,6 +5,7 @@
 _Bool nondet_bool(void);
 size_t nondet_size(void);
 uint8_t nondet_byte(void);
+int32_t nondet_order(void);
 
 void proof_auth_batch_sanity(void) {
   bool strict = nondet_bool(), sanity = nondet_bool(), duplicates = nondet_bool(), overwrite = nondet_bool();
@@ -16,6 +17,9 @@ void proof_auth_batch_sanity(void) {
   bool canonical = nondet_bool();
   uint32_t mode = femu_auth_batch_email_mode(strict, canonical, sanity, duplicates);
   assert(mode == (strict || !canonical ? 1U : (sanity && !duplicates ? 2U : 0U)));
+
+  int32_t order = nondet_order();
+  assert(femu_auth_owner_change(order) == (order > 0 ? 2U : (order < 0 ? 1U : 0U)));
 
   size_t provider = nondet_size(), raw = nondet_size(), limit = nondet_size();
   assert(femu_auth_batch_provider_fits(provider, raw, limit) == (raw < limit && provider < limit - raw));
