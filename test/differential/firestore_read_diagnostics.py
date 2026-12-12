@@ -100,6 +100,8 @@ def partition_pages(binary, profile, reference):
         assert status == 200, body
         commit_time = body["commitTime"]
         populated_before_epoch = partition(readTime=pre_epoch)
+        exact = request(host, "GET", root + "/items/item613?" + urlencode({"readTime": commit_time}))
+        listed = request(host, "GET", root + "/items?" + urlencode({"readTime": commit_time}))
 
         advance(1)
         status, future_first = partition(readTime=future, pageSize=1)
@@ -107,6 +109,12 @@ def partition_pages(binary, profile, reference):
         status, body = request(host, "DELETE", root + "/items/item613")
         assert status == 200, body
         future_continued = partition(readTime=future, pageToken=future_first["nextPageToken"])
+        previous = request(host, "POST", root + ":batchGet", {
+            "documents": [writes[1]["update"]["name"]], "readTime": commit_time,
+        })
+        status, old_first = partition(readTime=commit_time, pageSize=1)
+        assert status == 200 and "nextPageToken" in old_first, old_first
+        old_continued = partition(readTime=commit_time, pageToken=old_first["nextPageToken"])
         status, body = request(host, "POST", root + ":commit", {"writes": [writes[1]]})
         assert status == 200, body
         status, first = partition(pageSize=1)
@@ -130,6 +138,10 @@ def partition_pages(binary, profile, reference):
 
         return {
             "empty before epoch": empty_before_epoch,
+            "exact commit": exact,
+            "list at commit": listed,
+            "previous batch": previous,
+            "old continued": old_continued,
             "empty latest": empty_latest,
             "populated before epoch": populated_before_epoch,
             "commit after empty partition": commit_time,
@@ -167,6 +179,9 @@ def main():
             assert expected[key] == (200, {}), expected
         assert expected["latest continued"] == expected["future continued"] == expected["continued"], expected
         assert expected["future"] == expected["latest"], expected
+        assert expected["exact commit"][0] == expected["list at commit"][0] == 200, expected
+        assert expected["previous batch"][0] == 200 and "found" in expected["previous batch"][1][0], expected
+        assert expected["old continued"] == expected["continued"], expected
         assert expected["continued"][1]["partitions"] != expected["latest"][1]["partitions"], expected
         assert expected["ordinary"][0] == 400, expected
         partition_differences += [(profile, key, expected[key], actual[key]) for key in expected if expected[key] != actual[key]]
