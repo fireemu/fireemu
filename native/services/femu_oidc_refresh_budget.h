@@ -13,7 +13,7 @@
 /* Charge fixed-size index overhead together with the stored key and value. */
 static inline bool femu_oidc_refresh_budget_fits(uint64_t rows, uint64_t charged, uint64_t next,
                                                 uint64_t row_limit, uint64_t byte_limit)
-  _ensures(return <==> (rows < row_limit && charged + next <= byte_limit))
+  _ensures((return == (rows < row_limit && (_specint)charged + (_specint)next <= (_specint)byte_limit)))
 {
   return rows < row_limit && charged <= byte_limit && next <= byte_limit - charged;
 }

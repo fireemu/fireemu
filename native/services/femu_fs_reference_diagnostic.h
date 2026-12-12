@@ -7,9 +7,9 @@
  * path only after the reference reaches the minimum number of segments. */
 static inline uint32_t femu_fs_reference_error_kind(bool missing_resource_parts, bool improper_descendant,
                                                    bool has_doc_separator)
-  _ensures(return == 0 <==> !missing_resource_parts && !improper_descendant)
-  _ensures(return == 1 <==> missing_resource_parts || (improper_descendant && !has_doc_separator))
-  _ensures(return == 2 <==> !missing_resource_parts && improper_descendant && has_doc_separator)
+  _ensures(((return == 0) == (!missing_resource_parts && !improper_descendant)))
+  _ensures(((return == 1) == (missing_resource_parts || (improper_descendant && !has_doc_separator))))
+  _ensures(((return == 2) == (!missing_resource_parts && improper_descendant && has_doc_separator)))
   _ensures(return <= 2)
 {
   if (missing_resource_parts) return 1U;
