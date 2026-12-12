@@ -267,7 +267,8 @@ static void rtdb_recheck_anonymous(void *ctx, femu_slice_t ns) {
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
     next = sub->next; /* Closing a stream may release the current subscription. */
     if (!sub->anonymous || !femu_slice_eq(femu_slice_from_bytes(sub->ns, sub->ns_len), ns)) continue;
-    if (!femu_rtdb_rest_anonymous_can_stream(server->db, ns, &sub->path, observation->now_ms)) {
+    const femu_rtdb_query_t *query = sub->filter != NULL ? &sub->filter->query : NULL;
+    if (!femu_rtdb_rest_anonymous_can_stream(server->db, ns, &sub->path, query, observation->now_ms)) {
       rtdb_cancel_stream(server, sub->conn);
     }
   }
@@ -488,7 +489,10 @@ static void rtdb_observe_patch(void *ctx, femu_slice_t ns, const femu_rtdb_path_
     if (sub->filter != NULL) {
       for (size_t i = 0U; i < count; i++) {
         if (!femu_rtdb_path_contains(&paths[i], &sub->path) && !femu_rtdb_path_contains(&sub->path, &paths[i])) continue;
-        if (!rtdb_stream_filter_change(server, sub, NULL, before, after)) femu_product_stream_exhaust(server->srv, conn);
+        bool anonymous = sub->anonymous;
+        if (!rtdb_stream_filter_change(server, sub, NULL, before, after)) {
+          rtdb_update_delivery_failed(server, conn, anonymous);
+        }
         break;
       }
       continue;
