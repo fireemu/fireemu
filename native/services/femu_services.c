@@ -10242,7 +10242,11 @@ static bool parse_json_write_payload(const femu_json_val_t *wi,
     return false;
   }
   if (jum != NULL) {
-    if (jum->kind != FEMU_JSON_OBJECT) return false;
+    static const char *const mask_keys[] = {"fieldPaths"};
+    if (jum->kind != FEMU_JSON_OBJECT || !fs_json_keys_within(jum, mask_keys, sizeof(mask_keys) / sizeof(mask_keys[0]))) {
+      *out_problem = kFsPayloadInvalid;
+      return false;
+    }
     out_op->has_update_mask = true;
     const femu_json_val_t *jfps = fs_json_nonnull_field(jum, "fieldPaths");
     if (jfps != NULL) {

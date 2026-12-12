@@ -24,3 +24,6 @@ strict	batchWrite	null-field-transform	only
 emulator	batchWrite	row-errors	only
 emulator	commit	root-before-conflict	only
 strict	batchWrite	root-before-conflict	only
+emulator	commit	null-operation-unknown-mask	first
+strict	batchWrite	null-operation-unknown-mask	last
+emulator	batchWrite	null-operation-valid-mask	first

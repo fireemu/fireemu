@@ -10,7 +10,7 @@ ORIGINAL = {"v": {"integerValue": "1"}}
 CHANGED = {"v": {"integerValue": "2"}}
 INVALID_PAYLOAD = "Payload isn't valid for request."
 TRANSFORMED = {"v": {"integerValue": "5"}}
-ACCEPTED = {"null-condition", "null-precondition", "null-operation", "null-field-transform"}
+ACCEPTED = {"null-condition", "null-precondition", "null-operation", "null-operation-valid-mask", "null-field-transform"}
 ROW_ERRORS = {
     "nonnumeric-increment": "Input must be a number.",
     "transform-on-delete": "a delete must not specify a update transform.",
@@ -19,6 +19,7 @@ ROW_ERRORS = {
 ERRORS = {
     "empty": "empty write operation",
     "metadata": "empty write operation",
+    "null-operation-unknown-mask": INVALID_PAYLOAD,
     "conflicting-operations": INVALID_PAYLOAD,
     "conflict-before-value": INVALID_PAYLOAD,
     "empty-before-conflict": INVALID_PAYLOAD,
@@ -59,6 +60,9 @@ def writes_for(row, target, neighbor):
         "metadata": {"currentDocument": {"exists": True}},
         "conflicting-operations": conflict,
         "null-operation": {**update(target), "delete": None},
+        "null-operation-valid-mask": {**update(target), "delete": None, "updateMask": {"fieldPaths": ["v"]}},
+        "null-operation-unknown-mask": {**update(target), "delete": None,
+                                        "updateMask": {"fieldPaths": ["v"], "unknown": True}},
         "null-precondition": {**update(target), "currentDocument": None},
         "null-condition": {**update(target), "currentDocument": {"exists": True, "updateTime": None}},
         "empty-precondition": {**update(target), "currentDocument": {}},
