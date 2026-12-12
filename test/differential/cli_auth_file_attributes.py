@@ -17,7 +17,7 @@ VALUES = {
     "Blank": "", "Empty": " { } ", "Padded": ' { "theme" : "night" } ',
     "Nested": '{"z":[true,{"b":2,"a":1}],"a":null}', "Duplicate": '{"theme":1,"theme":2}',
     "Escapes": r'{"preferences":"a\n\t\b\f\r\u001d\"\\b"}', "Unicode": '{"色":"緑","size":"大"}',
-    "Decimal": '{"width":1.0,"height":-0.5}', "Exponent": '{"big":1.2e20,"small":1.2e-7}',
+    "Decimal": '{"width":1.0,"height":-0.5}', "Exponent": '{"v":[1e-4,1e-5,1e-6,-0.0,1.2e-7,1e15,1e16,1.2e20]}',
     "Thousand": '{"x":"' + "é" * 496 + '"}', "Over": '{"x":"' + "é" * 496 + 'a"}',
     "EmptyName": '{"":1}', "Reserved": '{"email":"none"}', "Malformed": '{',
     "Array": "[]", "Null": None, "Object": {"theme": "day"},
