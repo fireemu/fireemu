@@ -1189,6 +1189,17 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
   CHECK(mauth_has(m, "\"federatedId\":\"z\",\"displayName\":\"\",\"photoUrl\":\"\"},{\"providerId\":\"oidc.alpha\""));
   CHECK(mauth_has(m, "\"federatedId\":\"a\"},{\"providerId\":\"oidc.beta\""));
   CHECK(mauth_has(m, "\"federatedId\":\"b\",\"displayName\":\"Beta\",\"photoUrl\":\"image\"}"));
+  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"bad-display\",\"providerUserInfo\":["
+      "{\"providerId\":\"oidc.test\",\"rawId\":\"n\",\"displayName\":42,\"photoUrl\":{}}]"),
+      "INVALID_ARGUMENT : displayName must be a string") == 0);
+  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"bad-photo\",\"providerUserInfo\":["
+      "{\"providerId\":\"oidc.test\",\"rawId\":\"p\",\"displayName\":null,\"photoUrl\":[]}]"),
+      "INVALID_ARGUMENT : photoUrl must be a string") == 0);
+  CHECK(strcmp(mauth_import_one(m, "\"localId\":\"null-profile\",\"providerUserInfo\":["
+      "{\"providerId\":\"oidc.test\",\"rawId\":\"ok\",\"displayName\":null,\"photoUrl\":null}]"), "") == 0);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts:lookup", "{\"localId\":[\"bad-display\",\"bad-photo\",\"null-profile\"]}") == 200U);
+  CHECK(!mauth_has(m, "bad-display") && !mauth_has(m, "bad-photo"));
+  CHECK(mauth_has(m, "\"federatedId\":\"ok\"}"));
   /* localId: at most 256 UTF-16 units. */
   mauth_fill(a, 'i', 256U);
   snprintf(b, sizeof(b), "\"localId\":\"%s\"", a);

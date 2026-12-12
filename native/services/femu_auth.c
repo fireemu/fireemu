@@ -4675,6 +4675,14 @@ static bool auth_batch_duplicate_local_id(const femu_json_val_t *rows, char *why
 }
 
 /* The federated identities of an imported row; `password` and `phone` entries are derived, not stored. */
+static const char *auth_batch_provider_display(const femu_json_val_t *item, auth_idp_info_t *dst) {
+  if (!auth_opt_str(item, "displayName", &dst->display_name)) return "INVALID_ARGUMENT : displayName must be a string";
+  if (!auth_opt_str(item, "photoUrl", &dst->photo_url)) return "INVALID_ARGUMENT : photoUrl must be a string";
+  dst->display_name_empty = dst->display_name.ptr != NULL && dst->display_name.len == 0U;
+  dst->photo_url_empty = dst->photo_url.ptr != NULL && dst->photo_url.len == 0U;
+  return NULL;
+}
+
 static const char *auth_batch_row_providers(const femu_json_val_t *row, auth_user_rec_t *rec) {
   const femu_json_val_t *items = femu_json_object_get(row, femu_slice_from_cstr("providerUserInfo"));
   if (items == NULL || items->kind != FEMU_JSON_ARRAY) return NULL;
@@ -4692,7 +4700,8 @@ static const char *auth_batch_row_providers(const femu_json_val_t *row, auth_use
     dst->provider_id = provider_id;
     dst->raw_id = raw_id;
     dst->email = auth_json_str_member(item, "email");
-    auth_read_provider_display(dst, item);
+    const char *error = auth_batch_provider_display(item, dst);
+    if (error != NULL) return error;
   }
   return NULL;
 }
