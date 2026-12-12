@@ -1,0 +1,13 @@
+Profile	Phase	Route
+strict	waiting	status
+strict	waiting	history
+strict	waiting	logs
+emulator	http	history
+emulator	http	logs
+strict	long	logs
+emulator	overflow	logs
+strict	failed	history
+strict	reset	history
+emulator	reset	logs
+strict	task_success	logs
+emulator	task_failure	logs
