@@ -1090,6 +1090,8 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/sessions/default", NULL, NULL, resp, sizeof(resp)), 200U,
               "{\"clock\":{\"backwardsSets\":0,\"clock\":\"2023-11-14T23:03:21.123456789Z\",\"running\":false},\"edition\":"
               "\"standard\",\"requireDemoPrefix\":true,\"session\":\"default\"}"));
+  s3_ctl(&srv, "GET", "/v1/sessions/two/snapshots", auth, NULL, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 200 ") == resp && strstr(resp, "\"session\":\"two\",\"snapshots\":[]") != NULL);
   /* A successful clock reply remains owned by its dispatch frame across worker notifications. */
   femu_http1_req_t advance = {0};
   advance.method = femu_slice_from_cstr("POST");
@@ -1102,6 +1104,35 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   uintptr_t frame_addr = (uintptr_t)&owned;
   CHECK(body_addr >= frame_addr && body_addr - frame_addr < sizeof(owned));
   CHECK(owned.body.len <= sizeof(owned) - (body_addr - frame_addr));
+  /* Even a rejected method is handled here, before the outer router can substitute its own 404. */
+  femu_http1_req_t get = advance;
+  get.method = femu_slice_from_cstr("GET");
+  get.body = femu_slice_from_cstr("");
+  femu_server_route_reply_t rejected = {0};
+  CHECK(femu_control_sessions_route(&srv, &get, true, due, &rejected));
+  CHECK(rejected.status == 404U);
+  CHECK(femu_slice_eq(rejected.body, femu_slice_from_cstr("{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}")));
+  /* The quoted zone makes the error exactly fill the frame buffer, then exceed it by one byte. */
+  for (size_t extra = 0; extra <= 1U; extra++) {
+    char zone[38], body[128], expected[160];
+    memset(zone, 'X', 36U + extra);
+    zone[36U + extra] = '\0';
+    snprintf(body, sizeof(body), "{\"duration\":\"P1D\",\"timeZone\":\"%s\"}", zone);
+    snprintf(expected, sizeof(expected), "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : unknown time zone \\\"%s\\\"\"}}", zone);
+    advance.body = femu_slice_from_cstr(body);
+    femu_server_route_reply_t error = {0};
+    CHECK(femu_control_sessions_route(&srv, &advance, true, due, &error));
+    CHECK(error.status == 400U && error.body.len == sizeof(error.clock_body) + extra);
+    if (extra == 0U) {
+      CHECK(error.body.ptr == (const uint8_t *)error.clock_body);
+    } else {
+      uintptr_t addr = (uintptr_t)error.body.ptr;
+      CHECK(addr < (uintptr_t)&error || addr - (uintptr_t)&error >= sizeof(error));
+    }
+    CHECK(femu_slice_eq(error.body, femu_slice_from_cstr(expected)));
+  }
+  CHECK(femu_slice_eq(owned.body, femu_slice_from_cstr(
+      "{\"backwardsSets\":0,\"clock\":\"2023-11-14T23:03:21.123456789Z\",\"running\":false}")));
   /* A custom verb belongs to the session it names. */
   CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/two:awaitIdle", auth, "{}", resp, sizeof(resp)), 200U,
               "{\"idle\":true,\"scope\":\"all\",\"note\":\"no functions runtime is configured\"}"));
