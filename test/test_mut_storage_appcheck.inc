@@ -1668,6 +1668,10 @@ static FEMU_TEST_NOINLINE void test_mut_storage_fb_list(void) {
     CHECK(sp_text(&w, "GET", "/v0/b/b1/o", k_owner_lists[i].query, "Bearer owner", NULL, NULL) == 200U);
     CHECK(femu_slice_eq(w.body, femu_slice_from_cstr(k_owner_lists[i].body)));
   }
+  /* A failed UTF-8 decode keeps the original escapes but still replaces raw plus signs with spaces. */
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=%25FF%20%2Fa", NULL, "text/plain", "x") == 200U);
+  CHECK(sp_text(&w, "GET", "/v0/b/b1/o", "prefix=%FF+/", "Bearer owner", NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "%FF /a"));
   /* Prefix shapes: one byte without the slash, and the slash alone (an empty segment). */
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o", "prefix=a&delimiter=%2F", NULL, NULL, NULL) == 400U);
   CHECK(sp_body_has(&w, "The prefix parameter is required to be empty or ends with a single / character."));

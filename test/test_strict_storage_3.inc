@@ -1486,13 +1486,14 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_list_filters(void) {
     /* Without versioning, `versions=true` lists the live objects (filtered in strict). */
     CHECK(s3_list(&s, "versions=true&endOffset=b.txt", "") == 200U);
     CHECK(s3_names_are(&s, "items", strict ? "a.txt" : all));
-    /* The page size: `+2` reads as 2 in strict; above 1000 is 1000; a size that is no number is the default. */
+    /* The page size: `+2` reads as 2 in both profiles; above 1000 is 1000; a size that is no number is the default. */
     CHECK(s3_list(&s, "maxResults=%2B2", "") == 200U);
-    CHECK(s3_names_are(&s, "items", strict ? "a.txt,b.txt" : all));
+    CHECK(s3_names_are(&s, "items", "a.txt,b.txt") && s3_str_is(&s, "nextPageToken", "dir/c.txt"));
     CHECK(s3_list(&s, "maxResults=99999", "") == 200U && s3_names_are(&s, "items", all));
     CHECK(s3_list(&s, "maxResults=x", "") == 200U && s3_names_are(&s, "items", all));
     CHECK(s3_list(&s, "maxResults=%2B0", "") == 200U);
-    CHECK(strict ? s2_body_is("{\n  \"kind\": \"storage#objects\"\n}\n") : s3_has(&s, "items"));
+    CHECK(strict ? s2_body_is("{\n  \"kind\": \"storage#objects\"\n}\n") :
+                   !s3_has(&s, "items") && s3_str_is(&s, "nextPageToken", "a.txt"));
     CHECK(s3_list(&s, "maxResults=2&prefix=dir", "") == 200U);
     CHECK(s3_names_are(&s, "items", "dir/c.txt,dir/d.txt") && s3_str_is(&s, "nextPageToken", "dir2/e.txt"));
     s2_close(&s);
