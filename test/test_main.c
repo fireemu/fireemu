@@ -20393,6 +20393,30 @@ static FEMU_TEST_NOINLINE void test_fs_rest_value_errors(void) {
   CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/items/value", "", "owner",
                 "{\"fields\":{\"coord\":{\"geoPointValue\":{\"latitude\":-90,\"longitude\":-180}}}}", &response) == 200U);
   CHECK(fsc_has(response, "\"latitude\":-90") && fsc_has(response, "\"longitude\":-180"));
+  /* A valid document may have more JSON wrappers than the generic parser permits. */
+  for (unsigned levels = 19U; levels <= 21U; ++levels) {
+    char nested[1024], request[2048];
+    const char *open = "{\"mapValue\":{\"fields\":{\"a\":";
+    const char *leaf = "{\"integerValue\":\"20\"}";
+    CHECK(levels * (strlen(open) + 3U) + strlen(leaf) < sizeof(nested));
+    nested[0] = '\0';
+    for (unsigned i = 0U; i < levels; ++i) strcat(nested, open);
+    strcat(nested, leaf);
+    for (unsigned i = 0U; i < levels; ++i) strcat(nested, "}}}");
+    int bytes = snprintf(request, sizeof(request),
+        "{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/first\","
+        "\"fields\":{\"n\":{\"integerValue\":\"%u\"}}}},{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/deep\","
+        "\"fields\":{\"a\":%s}}}]}", levels, nested);
+    CHECK(bytes > 0 && (size_t)bytes < sizeof(request));
+    femu_arena_reset_state(&arena);
+    uint16_t code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", request, &response);
+    CHECK(code == (levels <= 20U ? 200U : 400U));
+    if (levels == 21U) CHECK(fsc_has(response, "maximum 20, got 21"));
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/items/first", "", "owner", NULL, &response) == 200U);
+    CHECK(fsc_has(response, levels == 19U ? "\"integerValue\":\"19\"" : "\"integerValue\":\"20\""));
+    CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/items/deep", "", "owner", NULL, &response) == 200U);
+    if (levels <= 20U) CHECK(fsc_has(response, nested));
+  }
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);
   femu_arena_destroy(&arena);

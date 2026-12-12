@@ -18,3 +18,7 @@ emulator	commit	reference-before-conversion
 strict	commit	geo-boundary
 strict	commit	empty-reference
 emulator	commit	marker-reference
+strict	commit	depth-19
+strict	commit	depth-20
+emulator	commit	depth-20
+emulator	commit	depth-21

@@ -520,3 +520,9 @@ An update that leaves a primary phone number unchanged preserves every shared ow
 ### Browser refusal response selection
 
 The control server selects a response format after the existing browser request check has refused a POST. CBMC compares this selection with a separate path grammar over arbitrary methods of up to 5 bytes and paths of up to 48 bytes. The harness models the C library byte search with a bounded scalar loop. This proof covers selection and memory access within those bounds. The public comparison checks HTTP status, cache policy and JSON for observations, snapshot creation and restore, and control requests that retain their existing format. The proof does not cover authorization, full HTTP parsing or unbounded paths.
+
+### Firestore Commit nesting depth
+
+A REST Commit can carry a scalar under 20 nested maps. The scalar payload is then 66 JSON levels below the request root. The Commit parser uses its existing 69-level diagnostic budget on the first pass. The Firestore decoder still enforces the 20-level map and array limit. Other routes retain their own parsing budgets. A static assertion checks the Commit budget against the JSON parser ceiling.
+
+The FirestoreCommitDepth model checks atomic publication of two writes with scalar map depths drawn from 0, 19, 20 and 21. It detects a 64-level JSON cap and premature publication of the first row. This model does not prove arbitrary JSON decoding. The native regression and public Rust comparison exercise levels 19 through 21, including the contents visible after a refused write.
