@@ -3,6 +3,7 @@
 #ifndef C2PULSE
 
 #include "femu_functions.h"
+#include "femu_calendar_zone.h"
 #include "femu_functions_task_lookup.h"
 
 #include <ctype.h>
@@ -1990,6 +1991,23 @@ static bool fn_tz_utc_of(const femu_fn_schedule_t *sched, int64_t local_secs, in
     *out_utc_secs = best_utc;
   }
   return any_valid;
+}
+
+bool femu_calendar_zone_open(const char *name, femu_fn_schedule_t *zone) {
+  return name && name[0] && fn_resolve_tz_rules(name, &zone->tz_rule, &zone->tz_offset_sec, &zone->tz_zone);
+}
+
+int64_t femu_calendar_local(const femu_fn_schedule_t *zone, int64_t utc) {
+  return fn_tz_local_of(zone, utc);
+}
+
+int64_t femu_calendar_utc(const femu_fn_schedule_t *zone, int64_t local) {
+  int64_t utc;
+  if (fn_tz_utc_of(zone, local, &utc)) return utc;
+  /* Unlike cron, calendar arithmetic carries a skipped wall time forward by the gap.
+   * A probe 30 hours earlier precedes the jump even for a date-line change. */
+  int32_t before = fn_sched_offset_at(zone, fn_sat_add_i64(local, -108000));
+  return fn_sat_add_i64(local, -(int64_t)before);
 }
 
 bool femu_fn_schedule_next_after(const femu_fn_schedule_t *sched,
