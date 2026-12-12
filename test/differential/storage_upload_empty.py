@@ -16,7 +16,7 @@ def exercise(host, index, case):
     doc = {"name": name}
     for key, (axis, value) in fields.items():
         if case[axis] != "omitted":
-            doc[key] = {"null": None, "empty": "", "text": value, "number": 3}[case[axis]]
+            doc[key] = {"null": None, "empty": "", "text": value, "number": 3, "single": "x"}[case[axis]]
     body = ("--part\r\nContent-Type: application/json\r\n\r\n" + json.dumps(doc) +
             "\r\n--part\r\nContent-Type: text/plain\r\n\r\nx\r\n--part--\r\n").encode()
     headers = {"Content-Type": "multipart/related; boundary=part"}

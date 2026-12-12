@@ -9,3 +9,4 @@ strict	firebase	empty	empty	empty
 emulator	firebase	empty	empty	empty
 strict	gcs	text	text	text
 emulator	firebase	text	text	text
+strict	gcs	omitted	omitted	single
