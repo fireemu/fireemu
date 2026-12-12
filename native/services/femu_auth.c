@@ -4792,18 +4792,22 @@ static const char *auth_batch_row_providers(const femu_json_val_t *row, auth_use
   if (items == NULL || items->kind != FEMU_JSON_ARRAY) return NULL;
   for (size_t i = 0U; i < items->u.array_val.count; i++) {
     const femu_json_val_t *item = &items->u.array_val.items[i];
-    femu_slice_t provider_id = auth_json_str_member(item, "providerId");
-    femu_slice_t raw_id = auth_json_str_member(item, "rawId");
-    if (femu_slice_eq(provider_id, femu_slice_from_cstr("password")) ||
-        femu_slice_eq(provider_id, femu_slice_from_cstr("phone"))) {
-      continue;
-    }
-    if (provider_id.len == 0U || raw_id.len == 0U) return "federatedId or (providerId & rawId) is required";
+    femu_slice_t provider_id, raw_id, email;
+    if (!auth_opt_str(item, "providerId", &provider_id)) return "INVALID_ARGUMENT : providerId must be a string";
+    bool derived = femu_slice_eq(provider_id, femu_slice_from_cstr("password")) ||
+                   femu_slice_eq(provider_id, femu_slice_from_cstr("phone"));
+    bool raw_text = auth_opt_str(item, "rawId", &raw_id);
+    bool email_text = auth_opt_str(item, "email", &email);
+    uint32_t issue = femu_auth_batch_provider_issue(derived, raw_text, provider_id.len > 0U && raw_id.len > 0U, email_text);
+    if (issue == 1U) continue;
+    if (issue == 2U) return "INVALID_ARGUMENT : rawId must be a string";
+    if (issue == 3U) return "federatedId or (providerId & rawId) is required";
+    if (issue == 4U) return "INVALID_ARGUMENT : email must be a string";
     if (rec->provider_count == FEMU_AUTH_MAX_PROVIDERS) return "PROVIDER_LIMIT_EXCEEDED";
     auth_idp_info_t *dst = &rec->providers[rec->provider_count++];
     dst->provider_id = provider_id;
     dst->raw_id = raw_id;
-    dst->email = auth_json_str_member(item, "email");
+    dst->email = email;
     const char *error = auth_batch_provider_display(item, dst);
     if (error != NULL) return error;
   }
@@ -5521,6 +5525,14 @@ static const char *auth_batch_row_conflict(const femu_cow_btree_t *tree,
   }
   /* Strict passes `allow_overwrite`: production upserts by localId whatever the request says. */
   if (exists && !allow_overwrite) return "localId belongs to an existing account - can not overwrite.";
+  /* The store validates provider text after the emulator checks existing accounts.
+   * Row errors omit the prefix used by the corresponding HTTP request errors. */
+  for (size_t i = 0U; i < rec->provider_count; i++) {
+    const auth_idp_info_t *p = &rec->providers[i];
+    const femu_slice_t fields[] = {p->provider_id, p->raw_id, p->email, p->display_name, p->photo_url};
+    const char *error = auth_federated_text_error(fields);
+    if (error != NULL) return error + sizeof("INVALID_ARGUMENT : ") - 1U;
+  }
   return NULL;
 }
 
