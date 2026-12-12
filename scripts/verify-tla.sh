@@ -319,6 +319,11 @@ schedule_tlc AuthEmailLinks "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthEmailLinks raw StoredLink
 schedule_tlc_violation AuthEmailLinks match Match
 schedule_tlc_violation AuthEmailLinks provider StoredProvider
+schedule_tlc CliAuthFileDefaults "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CliAuthFileDefaults early Preserved
+schedule_tlc_violation CliAuthFileDefaults floor Defaults
+schedule_tlc FunctionsSchedulePrecision "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsSchedulePrecision truncate ExactOccurrence
 schedule_tlc AuthBatchTransport "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchTransport leak ClosedBeforeStop
 schedule_tlc CliOnly "$TLC_WORKERS_LIGHT"
