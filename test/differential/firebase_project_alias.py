@@ -1,6 +1,7 @@
 """Compare project selection with and without an explicit Firebase settings file."""
 import csv
 import json
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -11,8 +12,36 @@ import time
 from storage_declared_bucket import ALLOW, DENY, anonymous_upload, bucket
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/firebase-project-alias.tsv"
+DISCOVERY = TABLE.with_name("firebase-project-discovery.tsv")
 FLAGS = {"named": "staging", "literal": "demo-literal", "default": "default"}
 PROJECTS = {"default": "demo-default", "staging": "demo-staging"}
+
+
+def set_discovery_file(root, path, row):
+    parent = row["Parent"]
+    if parent == "ancestor":
+        root.parent.chmod(0o777)
+    path.parent.chmod({"group": 0o770, "world": 0o777}.get(parent, 0o700))
+    kind = row["Kind"]
+    if kind == "absent":
+        return
+    if kind == "directory":
+        path.mkdir()
+        return
+    if kind == "fifo":
+        os.mkfifo(path)
+        return
+    if kind in ("link", "broken"):
+        target = root.parent / "target"
+        path.symlink_to(target)
+        if kind == "broken":
+            return
+        path = target
+    if kind == "invalid":
+        path.write_bytes(b"\xff")
+    else:
+        path.write_text(json.dumps({"projects": PROJECTS}))
+    path.chmod({"owner": 0o600, "group": 0o660, "world": 0o666, "unreadable": 0}[row["Mode"]])
 
 
 def settings(root, row, custom=None):
@@ -24,7 +53,7 @@ def settings(root, row, custom=None):
     cfg = cfg_dir / "fireemu.json"
     # With no Firebase file, .firebaserc belongs to the working directory.
     # The parent and the directory containing the canonical settings must not participate.
-    local = row["Source"] in ("configOnly", "bare")
+    local = row["Source"] in ("configOnly", "bare", "off")
     for wrong in [root.parent, cfg_dir] + ([] if local else [root]):
         (wrong / ".firebaserc").write_text('{"projects":{"default":"demo-wrong","staging":"demo-wrong"}}')
     (cfg_dir / "shadow.json").write_text("{}")
@@ -37,7 +66,9 @@ def settings(root, row, custom=None):
     elif row["Source"] == "override":
         canonical["firebaseJson"] = "shadow.json"
     cfg.write_text(json.dumps(canonical))
-    args = [] if row["Source"] in ("solo", "bare") else ["--config", cfg]
+    args = [] if row["Source"] in ("solo", "bare", "off") else ["--config", cfg]
+    if row["Source"] == "off":
+        args.append("--no-config-discovery")
     if not local and row["Source"] != "linked":
         supplied = project
         if "RcPathBytes" in row:
@@ -62,7 +93,9 @@ def settings(root, row, custom=None):
     if custom:
         rc, data = custom
     rc_file = (root if local else folder) / ".firebaserc"
-    if mapping != "absent":
+    if "Kind" in row:
+        set_discovery_file(root, rc_file, row)
+    elif mapping != "absent":
         if mapping == "directory":
             rc_file.mkdir()
         elif isinstance(rc, bytes):
@@ -97,6 +130,8 @@ def observe(binary, reference, row, custom=None):
                     if child.poll() is not None:
                         error = log.read_text(errors="replace")
                         assert child.returncode > 0 and "Sanitizer" not in error and not ready.exists(), (binary, row)
+                        if "cannot read ./.firebaserc:" in error:
+                            return ("rejected", error.strip(), child.returncode)
                         if any(reason in error for reason in ("project id:", "invalid project id", "failed to initialize server")):
                             return ("rejected", "invalid project")
                         for key in (".firebaserc is larger", "daemon.authProject must be a string", "projects must be an object",
@@ -107,6 +142,9 @@ def observe(binary, reference, row, custom=None):
                                     return ("rejected", error.partition(" does not parse")[0])
                                 return ("rejected", key)
                         return ("rejected", "other")
+                    if row.get("Kind") == "fifo" and time.monotonic() + 12 > deadline:
+                        child.terminate()
+                        return ("blocked", "fifo")
                     assert time.monotonic() < deadline, (binary, row)
                     time.sleep(.005)
                 info = json.loads(ready.read_text())
@@ -120,6 +158,10 @@ def observe(binary, reference, row, custom=None):
                         assert anonymous_upload(host, "primary.bucket") == 200
                     else:
                         assert anonymous_upload(host, "primary.bucket") == 403
+                if "Kind" in row:
+                    warnings = [line.replace(str(root.resolve()), "<cwd>") for line in log.read_text().splitlines()
+                                if line.startswith("warning: config discovery skipped ")]
+                    return ("started", info["projectId"], warnings)
                 return ("started", info["projectId"])
             finally:
                 child.stdin.close()
@@ -204,8 +246,20 @@ def main(native, reference):
                   "targets": {project: {"storage": {"assets": ["primary.bucket"]}}}}
             compare(row, (rc, targeted), ("started", project))
             compare(row, ({"projects": rc["projects"], "targets": {}}, targeted))
+    with DISCOVERY.open() as stream:
+        files = list(csv.DictReader(stream, delimiter="\t"))
+    auto = {**alias, "Source": "bare", "Canonical": "absent", "Service": "pubsub"}
+    for item in files:
+        compare({**auto, **item})
+    # A FIFO with no writer must be ignored during discovery. The explicit Rust reader may wait for a writer.
+    compare({**auto, "Kind": "fifo", "Mode": "owner", "Parent": "owner"}, expected=("started", "staging", []))
+    for invalid in (b"   \xe2", b"abc\xe1\x80!", b"\xf0\x90\x80!"):
+        compare(auto, (invalid, {}))
+    largest_auto = largest.rjust(16 * 1024 * 1024)
+    compare(auto, (largest_auto, {}), ("started", "demo-staging"))
+    compare(auto, (" " + largest_auto, {}))
     assert not errors, (len(errors), errors[:5])
-    print(f"{count} Firebase project resolutions match, including {len(rows)} PICT rows")
+    print(f"{count} Firebase project resolutions match, including {len(rows) + len(files)} PICT rows")
 
 
 if __name__ == "__main__":
