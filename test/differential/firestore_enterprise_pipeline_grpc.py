@@ -126,6 +126,9 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
             header_lines = headers.read_text().splitlines()
             status = next((line.split(':', 1)[1].strip() for line in header_lines if line.lower().startswith('grpc-status:')), None)
             message = next((line.split(':', 1)[1].strip() for line in header_lines if line.lower().startswith('grpc-message:')), '')
+            if kind == "NoStages":
+                metadata = [line for line in header_lines if line.lower().startswith(("fireemu-code:", "grpc-status-details-bin:"))]
+                return (status, message, metadata), body.read_bytes()
             return (status, message), body.read_bytes()
         finally:
             child.stdin.close()

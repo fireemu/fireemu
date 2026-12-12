@@ -219,6 +219,9 @@ static bool fs_pipeline_json_time(svc_buf_t *b, femu_timestamp_t ts) {
          sbuf_put_json_str(b, femu_slice_from_cstr(text));
 }
 
+static const char kPipelineEmptyEmulator[] = "a pipeline needs at least an input stage";
+static const char kPipelineEmptyStrict[] = "a pipeline needs at least an input stage; this text is not observed locally";
+
 static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
     femu_slice_t body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
     uint16_t *status, const char **reason, const char **ct, femu_slice_t *out, femu_grpc_producer_t *producer) {
@@ -239,9 +242,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   size_t stage_count = stages && stages->kind == FEMU_JSON_ARRAY ? stages->u.array_val.count : 0U;
   uint32_t source_status = femu_pipeline_source_status(stage_count, svc->profile.kind == FEMU_PROFILE_STRICT);
   if (source_status != 0U) {
-    const char *message = source_status == 501U ?
-        "a pipeline needs at least an input stage; this text is not observed locally" :
-        "a pipeline needs at least an input stage";
+    const char *message = source_status == 501U ? kPipelineEmptyStrict : kPipelineEmptyEmulator;
     return fs_pipeline_error(svc, arena, message, femu_slice_from_cstr(""), source_status == 501U, NULL,
                              status, reason, ct, out);
   }
