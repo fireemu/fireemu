@@ -33,6 +33,7 @@
 #include "femu_cel.h"
 #include "femu_product_registry.h"
 #include "femu_functions.h"
+#include "femu_functions_activity.h"
 #include "femu_functions_runtime.h"
 #include "femu_tzdb_bundle.h"
 #include "femu_server.h"
@@ -11862,8 +11863,7 @@ static FEMU_TEST_NOINLINE void run_pict_functions_triggers_outbox(void) {
       CHECK(leased != NULL && leased->attempt == 1U);
       CHECK(femu_fn_outbox_complete(&ob, seq, false, "transient", 1000ULL));
       CHECK(ob.retry_waiting_count == 1U);
-      /* `scope_all = true` (snapshot quiescence gate!) sees `RetryWaiting` as non-quiescent,
-       * while `scope_all = false` (`runnable`) sees zero runnable work! */
+      /* The aggregate helper can ignore retries. The runtime first excludes only deferred tasks. */
       CHECK(!femu_fn_outbox_is_quiescent(&ob, true, 0U));
       CHECK(femu_fn_outbox_is_quiescent(&ob, false, 0U));
       CHECK(femu_fn_outbox_promote_due_retries(&ob, 11000ULL) == 1U);
@@ -13317,15 +13317,20 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
 
-  /* Wait for runnable work (`scope:"runnable"`) so attempt 1 has failed and parked in `RetryWaiting` */
-  static const char kAwaitRunnable[] = "{\"scope\":\"runnable\",\"timeoutSeconds\":5}";
+  /* An ordinary retry stays active in both scopes until delivery succeeds or terminates. */
+  static const char kAwaitRunnable[] = "{\"scope\":\"runnable\",\"timeoutSeconds\":0}";
   n = snprintf(req, sizeof(req),
                "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kAwaitRunnable) - 1U, kAwaitRunnable);
-  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL &&
-        strstr((const char *)resp, "\"retryWaiting\":1") != NULL);
+  for (int poll = 0; poll < 5000; poll++) {
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, "504 Gateway Timeout") != NULL &&
+          strstr((const char *)resp, "\"code\":504") != NULL);
+    if (strstr((const char *)resp, "\"retryWaiting\":1") != NULL) break;
+    (void)femu_server_step(&srv, 1);
+  }
+  CHECK(strstr((const char *)resp, "\"retryWaiting\":1") != NULL);
 
   /* Snapshot creation MUST return `409 FAILED_PRECONDITION` while `retryWaiting == 1`! */
   static const char kSnapBlocked[] = "{\"name\":\"m7-nonq\"}";
@@ -14268,6 +14273,22 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     CHECK(femu_fn_registry_find_blocking(&reg, FEMU_FN_BLOCK_BEFORE_SEND_SMS) != NULL);
     CHECK(femu_fn_registry_find_blocking(&reg, FEMU_FN_BLOCK_BEFORE_CREATE) == NULL);
     femu_fn_registry_destroy(&reg);
+  }
+
+  /* Inspect the deadline before the dispatcher promotes a retry to pending. */
+  {
+    femu_fn_event_record_t records[] = {
+        {.state = FEMU_FN_EV_RETRY_WAITING, .task_dispatch = true, .next_due_ms = 10U},
+        {.state = FEMU_FN_EV_RETRY_WAITING, .next_due_ms = 20U},
+        {.state = FEMU_FN_EV_PENDING, .task_dispatch = true, .task_has_schedule = true,
+         .task_schedule = femu_i128_from_i64(1)}};
+    femu_fn_outbox_t box = {.active = records, .active_count = 3U, .pending_count = 1U, .retry_waiting_count = 2U};
+    for (uint64_t now = 9U; now <= 11U; now++) {
+      femu_fn_outbox_t ready = box;
+      femu_fn_exclude_future_tasks(&box, &ready, femu_i128_zero(), now);
+      CHECK(ready.pending_count == 0U && ready.retry_waiting_count == (now == 9U ? 1U : 2U));
+      CHECK(box.pending_count == 1U && box.retry_waiting_count == 2U);
+    }
   }
 
   /* 6. `EventOutbox` exact boundaries:
@@ -26027,10 +26048,8 @@ static FEMU_TEST_NOINLINE void test_appcheck_configuration(void) {
       "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"\"}]}}",
       /* The project number inside a standard app ID must be the app's project number. */
       "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"1:2:web:x\"}]}}",
-      /* NUL and control characters are never stored. */
+      /* A configured ID must not alias a shorter C string. */
       "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\\u0000b\"}]}}",
-      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\\n\",\"projectNumber\":\"1\",\"appId\":\"a\"}]}}",
-      "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\\u007f\"}]}}",
       /* Digests: exactly 64 lowercase hexadecimal characters. */
       "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\","
       "\"debugTokenSha256\":[\"05F74B7CC5A65141F960E5BCEB0291194480025A6579FE21B0D051979D47CE57\"]}]}}",
@@ -26062,6 +26081,21 @@ static FEMU_TEST_NOINLINE void test_appcheck_configuration(void) {
     /* A refused document changes nothing. */
     CHECK(!femu_appcheck_is_served(ac));
     CHECK(femu_appcheck_service_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == FEMU_APPCHECK_MODE_OFF);
+  }
+
+  /* Configuration preserves nonzero controls in both identifiers, including a final byte. */
+  {
+    const char *documents[] = {
+        "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\\n\",\"projectNumber\":\"1\",\"appId\":\"a\"}]}}",
+        "{\"appCheck\":{\"enabled\":true,\"apps\":[{\"projectId\":\"p\",\"projectNumber\":\"1\",\"appId\":\"a\\u007f\"}]}}",
+    };
+    for (size_t i = 0U; i < 2U; i++) {
+      femu_appcheck_app_summary_t app;
+      CHECK(femu_appcheck_configure(ac, femu_slice_from_cstr(documents[i]), err, sizeof(err)));
+      CHECK(femu_appcheck_app_summary(ac, 0U, &app));
+      CHECK(app.project_id_len == (i == 0U ? 2U : 1U) && strcmp(app.project_id, i == 0U ? "p\n" : "p") == 0);
+      CHECK(app.app_id_len == (i == 0U ? 1U : 2U) && strcmp(app.app_id, i == 0U ? "a" : "a\x7f") == 0);
+    }
   }
 
   /* An app ID one byte over the limit is refused; one at the limit is stored. */
