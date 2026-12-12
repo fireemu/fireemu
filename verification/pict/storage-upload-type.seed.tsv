@@ -25,3 +25,11 @@ strict	multipart	explicit	txt
 emulator	multipart	generic	txt
 strict	resumable	generic	txt
 strict	gcs	generic	txt
+strict	multipart	namedEmpty	txt
+emulator	multipart	namedEmpty	txt
+strict	multipart	namedEmpty	binary
+emulator	multipart	namedEmpty	binary
+strict	multipart	namedNull	txt
+emulator	multipart	namedNull	txt
+strict	multipart	namedFalse	txt
+emulator	multipart	namedFalse	txt

@@ -1,0 +1,5 @@
+Profile: Emulator, Strict, Exact
+Time: createdAt, lastLoginAt, Both
+Value: Null, Zero, Min, Max, Overflow, Underflow, Bad, Float, Bool, List, Object, Signed
+Context: Plain, RowShape, InvalidBytes, InvalidOption
+Position: First, Middle, Last

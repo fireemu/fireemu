@@ -955,11 +955,14 @@ static bool extract_multipart_boundary(femu_slice_t ct_hdr, femu_slice_t *out_bo
   return false;
 }
 
+static const char k_storage_missing_part_type[] = "Failed to parse multipart request body part. Missing content type.";
+
 static bool parse_multipart_two_parts(femu_slice_t body,
                                       femu_slice_t boundary,
                                       femu_slice_t *out_meta_body,
                                       femu_slice_t *out_part1_ct,
-                                      femu_slice_t *out_media_body) {
+                                      femu_slice_t *out_media_body,
+                                      bool *out_typed) {
   *out_meta_body = femu_slice_from_cstr("");
   *out_part1_ct = femu_slice_from_cstr("");
   *out_media_body = femu_slice_from_bytes((const uint8_t *)"", 0U);
@@ -1018,6 +1021,7 @@ static bool parse_multipart_two_parts(femu_slice_t body,
     raw_parts[pk] = femu_slice_from_bytes(body.ptr + ps, pe - ps);
   }
 
+  bool typed[2] = {false, false};
   for (size_t pk = 0U; pk < 2U; pk++) {
     femu_slice_t rp = raw_parts[pk];
     size_t hend = 0U, bstart = 0U;
@@ -1050,14 +1054,16 @@ static bool parse_multipart_two_parts(femu_slice_t body,
       if (col < le) {
         femu_slice_t hn = trim_ascii_ws(femu_slice_from_bytes(rp.ptr + ls, col - ls));
         femu_slice_t hv = trim_ascii_ws(femu_slice_from_bytes(rp.ptr + col + 1U, le - col - 1U));
-        if (pk == 1U && ascii_ieq_cstr(hn, "content-type")) {
-          *out_part1_ct = hv;
+        if (ascii_ieq_cstr(hn, "content-type")) {
+          typed[pk] = true;
+          if (pk == 1U) *out_part1_ct = hv;
         }
       }
     }
     if (pk == 0U) *out_meta_body = femu_slice_from_bytes(rp.ptr + bstart, rp.len - bstart);
     else *out_media_body = femu_slice_from_bytes(rp.ptr + bstart, rp.len - bstart);
   }
+  if (out_typed != NULL) *out_typed = femu_storage_multipart_typed(typed[0], typed[1]);
   return true;
 }
 
@@ -2768,7 +2774,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t meta_part, part1_ct, media_part;
-    if (!parse_multipart_two_parts(req->body, boundary, &meta_part, &part1_ct, &media_part)) {
+    if (!parse_multipart_two_parts(req->body, boundary, &meta_part, &part1_ct, &media_part, NULL)) {
       return reply_storage_err(is_gcs, arena, 400U, "Bad Request", "invalid",
                                "Malformed multipart/related payload",
                                out_status, out_reason, out_content_type, out_body);
@@ -3674,7 +3680,7 @@ typedef struct {
   femu_slice_t val;
 } se_kv_t;
 
-/* Outside GCS metadata JSON, an empty optional header is unset and an empty content type uses the default. */
+/* An explicit empty content type is distinct from the default on both Storage APIs. */
 typedef struct {
   femu_slice_t bucket;
   femu_slice_t name;
@@ -3693,7 +3699,6 @@ typedef struct {
   femu_slice_t updated;
   femu_slice_t download_tokens; /* Comma-separated */
   bool custom_defined;
-  bool gcs_empty_content_type;
   bool gcs_empty_cache_control;
   se_kv_t *custom;
   size_t custom_count;
@@ -3837,12 +3842,15 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
 
   femu_slice_t ct = femu_slice_from_cstr("");
   se_load_str(jobj, "contentType", &ct);
-  if (ct.len > 0U) out->content_type = ct;
+  bool marked_empty = se_load_flag(jobj, "gcsEmptyContentType");
+  if (!femu_storage_default_content_type(marked_empty, ct.len)) {
+    /* Earlier GCS patches persisted the default type alongside the marker. */
+    out->content_type = marked_empty ? femu_slice_from_cstr("") : ct;
+  }
   se_load_str(jobj, "contentDisposition", &out->content_disposition);
   se_load_str(jobj, "contentEncoding", &out->content_encoding);
   se_load_str(jobj, "contentLanguage", &out->content_language);
   se_load_str(jobj, "cacheControl", &out->cache_control);
-  out->gcs_empty_content_type = se_load_flag(jobj, "gcsEmptyContentType");
   out->gcs_empty_content_disposition = se_load_flag(jobj, "gcsEmptyContentDisposition");
   out->gcs_empty_cache_control = se_load_flag(jobj, "gcsEmptyCacheControl");
   se_load_str(jobj, "crc32c", &out->crc32c_b64);
@@ -3947,8 +3955,8 @@ static bool se_serialize_stored(const se_obj_meta_t *m, femu_arena_t *arena, fem
   se_put_opt_field(&b, "contentEncoding", m->content_encoding);
   se_put_opt_field(&b, "contentLanguage", m->content_language);
   se_put_opt_field(&b, "cacheControl", m->cache_control);
-  /* Older records use an empty string as unset. These markers are only written for explicit GCS values. */
-  if (m->gcs_empty_content_type) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentType\":true");
+  /* Keep the historical marker name so old snapshots and newly written records have the same format. */
+  if (m->content_type.len == 0U) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentType\":true");
   if (m->gcs_empty_content_disposition) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentDisposition\":true");
   if (m->gcs_empty_cache_control) (void)femu_sbuf_puts(&b, ",\"gcsEmptyCacheControl\":true");
   se_put_field(&b, "timeCreated", m->time_created);
@@ -4064,7 +4072,7 @@ static bool se_gcs_json(const se_obj_meta_t *m, femu_slice_t host, femu_arena_t 
   se_put_field(&b, "bucket", m->bucket);
   se_put_u64_field(&b, "generation", m->generation);
   se_put_u64_field(&b, "metageneration", m->metageneration);
-  se_put_field(&b, "contentType", m->gcs_empty_content_type ? femu_slice_from_cstr("") : m->content_type);
+  se_put_field(&b, "contentType", m->content_type);
   se_put_field(&b, "storageClass", femu_slice_from_cstr("STANDARD"));
   se_put_u64_field(&b, "size", m->size);
   se_put_field(&b, "md5Hash", m->md5_b64);
@@ -5366,10 +5374,7 @@ static const char *se_apply_patch(se_ctx_t *c,
   bool gcs_content_type = gcs_patch || kind == SE_PATCH_COPY;
   const femu_json_val_t *ct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
   if (ct != NULL) {
-    m->gcs_empty_content_type = gcs_content_type && ct->kind == FEMU_JSON_STRING && ct->u.str_val.len == 0U;
-    m->content_type = (ct->kind == FEMU_JSON_STRING && ct->u.str_val.len > 0U)
-                          ? ct->u.str_val
-                          : femu_slice_from_cstr("application/octet-stream");
+    m->content_type = ct->kind == FEMU_JSON_STRING ? ct->u.str_val : femu_slice_from_cstr("application/octet-stream");
   }
   const femu_json_val_t *disposition = se_patch_text(doc, "contentDisposition", replace, &m->content_disposition);
   if (disposition != NULL || replace) {
@@ -5589,13 +5594,13 @@ static bool se_firebase_range_not_satisfiable(se_ctx_t *c, const se_obj_meta_t *
   return se_reply(c, 416U, "application/xml; charset=UTF-8", out);
 }
 
-static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style, bool gcs_alt_media);
+static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style);
 
 static bool se_send_media(se_ctx_t *c, const se_obj_meta_t *m) {
-  return se_send_media_as(c, m, SE_MEDIA_EMULATOR, false);
+  return se_send_media_as(c, m, SE_MEDIA_EMULATOR);
 }
 
-static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style, bool gcs_alt_media) {
+static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style) {
   femu_slice_t bytes = {0};
   if (m->blob == NULL && !se_object_bytes(c, m, &bytes)) return se_oom(c);
   const size_t total = m->blob != NULL ? m->blob->len : bytes.len;
@@ -5645,6 +5650,11 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
   const char *ct = (const char *)se_fmt(c, "%.*s", (int)m->content_type.len, (const char *)m->content_type.ptr).ptr;
   if (ct == NULL || ct[0] == '\0' || !se_header_safe(m->content_type)) ct = "application/octet-stream";
   if (style != SE_MEDIA_EMULATOR) se_production_media_headers(c, m, style);
+  if (m->content_type.len == 0U) {
+    /* The wire formatter omits an empty primary Content-Type. Extra headers preserve it on 200 and 206. */
+    se_hdr_out(c, "Content-Type", m->content_type);
+    ct = NULL;
+  }
   if (range == SE_RANGE_EMPTY_SUFFIX && style == SE_MEDIA_GCS) {
     /* A nonzero suffix of an empty object: an empty 206 with the checksum of no bytes alone. */
     se_hdr_out(c, "content-range", femu_slice_from_cstr("bytes 0-0/0"));
@@ -5665,11 +5675,6 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
     return se_reply(c, 206U, ct, bytes);
   }
   if (m->blob != NULL && !se_blob_read(m->blob, 0U, total, c->arena, &bytes)) return se_oom(c);
-  if (gcs_alt_media && m->gcs_empty_content_type) {
-    /* The wire formatter omits an empty primary Content-Type. Extra headers can carry the empty value. */
-    se_hdr_out(c, "Content-Type", femu_slice_from_cstr(""));
-    return se_reply(c, 200U, NULL, bytes);
-  }
   return se_reply(c, 200U, ct, bytes);
 }
 
@@ -6235,7 +6240,7 @@ static bool se_fb_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (!found) return se_fb_object_not_found(c);
   femu_slice_t alt;
   if (se_q(c, "alt", &alt) && se_is(alt, "media")) {
-    return se_send_media_as(c, &m, c->strict ? SE_MEDIA_FIREBASE : SE_MEDIA_EMULATOR, false);
+    return se_send_media_as(c, &m, c->strict ? SE_MEDIA_FIREBASE : SE_MEDIA_EMULATOR);
   }
   if (m.download_tokens.len == 0U) {
     /* The Firebase SDK builds download URLs from this field, so the first read mints a token. */
@@ -6738,7 +6743,9 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
                                           (const char *)content_type.ptr));
     }
     const femu_json_val_t *doc = NULL;
-    bool split = parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes);
+    bool typed;
+    bool split = parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes, &typed);
+    if (split && !typed) return se_html_text(c, 400U, femu_slice_from_cstr(k_storage_missing_part_type));
     if (!split || !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
       if (c->strict) {
         /* Production (recorded, lean-v5; reference `fb_upload`): a body that is not two parts is a plain-text 400,
@@ -6755,8 +6762,8 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
     /* Production types the object by its data part when the metadata names no type (recorded, lean-v5). */
     const femu_json_val_t *named = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
     declared = named != NULL && named->kind == FEMU_JSON_STRING ? named->u.str_val : media_ct;
-    if (c->strict && (named == NULL || named->kind != FEMU_JSON_STRING) && media_ct.len > 0U && media_ct.len <= 255U &&
-        se_header_safe(media_ct)) {
+    if (c->strict && (named == NULL || named->kind != FEMU_JSON_STRING) &&
+        femu_storage_content_type_fits(true, media_ct.len) && se_header_safe(media_ct)) {
       m.content_type = media_ct;
     }
   } else if (content_type.len > 0U && content_type.len <= 255U && se_header_safe(content_type)) {
@@ -7397,7 +7404,7 @@ static bool se_gcs_remove_object(se_ctx_t *c, const se_obj_meta_t *m, bool has_g
   return has_gen ? se_remove(c, m) : se_remove_live(c, m, true);
 }
 
-static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media, bool gcs_alt_media) {
+static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media) {
   femu_slice_t method = c->req->method;
   se_obj_meta_t m;
   bool found = false, has_gen = false;
@@ -7416,7 +7423,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     if (!se_preconditions(c, "if", &pre)) return true;
     se_pre_outcome_t outcome = se_pre_check(&pre, &m);
     if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, media);
-    return media ? se_send_media_as(c, &m, SE_MEDIA_GCS, gcs_alt_media) : se_reply_gcs_object(c, &m);
+    return media ? se_send_media_as(c, &m, SE_MEDIA_GCS) : se_reply_gcs_object(c, &m);
   }
   if (!se_preconditions(c, "if", &pre)) return true;
   if (!se_generation_param(c, &has_gen, &gen)) return true;
@@ -7458,12 +7465,10 @@ static bool se_upload_guard(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name,
   return false;
 }
 
-static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, bool media_route) {
-  femu_slice_t alt = femu_slice_from_cstr("");
-  (void)se_q(c, "alt", &alt);
-  bool gcs_alt_media = !media_route && se_is(alt, "media");
-  bool media = media_route || gcs_alt_media;
-  if (c->strict) return se_gcs_object_strict(c, bucket, name, media, gcs_alt_media);
+static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
+  /* Both /storage and /download select media only with alt=media. */
+  bool media = c->shape.media;
+  if (c->strict) return se_gcs_object_strict(c, bucket, name, media);
   femu_slice_t method = c->req->method, want_gen;
   se_obj_meta_t m;
   bool found = false;
@@ -7475,7 +7480,7 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, b
     bool loaded = has_gen ? se_load_generation(c, bucket, name, gen, &m, &found) : se_load(c, bucket, name, &m, &found);
     if (!loaded) return se_oom(c);
     if (!found) return se_gcs_no_such_object(c, bucket, name, get && media);
-    if (get) return media ? se_send_media_as(c, &m, SE_MEDIA_EMULATOR, gcs_alt_media) : se_reply_gcs_object(c, &m);
+    if (get) return media ? se_send_media_as(c, &m, SE_MEDIA_EMULATOR) : se_reply_gcs_object(c, &m);
     if (!se_gcs_remove_object(c, &m, has_gen)) return true;
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
@@ -8096,6 +8101,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t content_type = femu_slice_from_cstr("");
   se_obj_meta_t m;
   femu_slice_t bytes = c->req->body;
+  bool from_data_part = false;
   const femu_json_val_t *doc = NULL;
   if (se_is(upload_type, "resumable")) {
     if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
@@ -8103,7 +8109,9 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     femu_slice_t boundary, meta_part, media_ct;
     (void)se_hdr(c, "content-type", &content_type);
     bool bounded = extract_multipart_boundary(content_type, &boundary);
-    bool split = bounded && parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes);
+    bool typed;
+    bool split = bounded && parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes, &typed);
+    if (split && !typed) return se_fb_err(c, 400U, femu_slice_from_cstr(k_storage_missing_part_type));
     if (!split || !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
       if (c->strict && bounded && !split) {
         /* Production (recorded, lean-v4; reference `gcs_upload`): a body that is not two parts is
@@ -8135,6 +8143,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     }
     /* Production falls back to the data part when the resource does not name a type. */
     content_type = c->strict ? media_ct : femu_slice_from_cstr("");
+    from_data_part = c->strict;
   }
   if (doc != NULL && !has_name) {
     const femu_json_val_t *jname = femu_json_object_get(doc, femu_slice_from_cstr("name"));
@@ -8152,12 +8161,19 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   if (!se_preconditions(c, "if", &pre)) return true;
   if (doc != NULL) {
     const femu_json_val_t *jct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
-    if (jct != NULL && jct->kind == FEMU_JSON_STRING) content_type = femu_slice_from_cstr("");
-    else if (content_type.len == 0U) (void)se_hdr(c, "x-upload-content-type", &content_type);
+    if (jct != NULL && jct->kind == FEMU_JSON_STRING) {
+      content_type = femu_slice_from_cstr("");
+      from_data_part = false;
+    } else if (!from_data_part) {
+      (void)se_hdr(c, "x-upload-content-type", &content_type);
+    }
   } else {
     (void)se_hdr(c, "content-type", &content_type);
   }
-  if (content_type.len > 255U || !se_header_safe(content_type)) content_type = femu_slice_from_cstr("");
+  if (!femu_storage_content_type_fits(from_data_part, content_type.len) || !se_header_safe(content_type)) {
+    content_type = femu_slice_from_cstr("");
+    from_data_part = false;
+  }
   if (se_is(upload_type, "resumable")) {
     se_hashes_t declared;
     if (!se_session_declared(c, doc, true, &declared)) return true;
@@ -8179,7 +8195,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   se_new_meta(&m, bucket, name);
   const char *refusal = se_apply_patch(c, &m, doc, SE_PATCH_GCS_UPLOAD);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
-  if (content_type.len > 0U) m.content_type = content_type;
+  if (content_type.len > 0U || from_data_part) m.content_type = content_type;
   if (!se_hashes_verified(c, doc, bytes)) return true;
   se_acl_request(c, &m, "predefinedAcl", false, doc);
   if ((uint64_t)bytes.len > femu_storage_object_limit(&c->svc->profile)) {
@@ -8808,7 +8824,7 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
   if (object_route) se_gate(c, SE_SURFACE_JSON, bucket, femu_slice_from_cstr(""), false);
   if (copy_route) se_gate(c, SE_SURFACE_JSON, bucket, p->seg[base + 6U], true);
   if (!se_principal(c, true)) return true;
-  if (object_route) return se_gcs_object(c, bucket, name, false);
+  if (object_route) return se_gcs_object(c, bucket, name);
   if (copy_route) {
     return se_gcs_copy(c, bucket, name, p->seg[base + 6U], p->seg[base + 8U], se_seg_is(p, base + 4U, "rewriteTo"));
   }
@@ -9013,7 +9029,7 @@ static bool se_route(se_ctx_t *c) {
     se_shape(c, FEMU_ST_WIRE_GCS, false, true);
     se_gate(c, SE_SURFACE_JSON, p.seg[4], femu_slice_from_cstr(""), false);
     if (!se_principal(c, true)) return true;
-    return se_gcs_object(c, p.seg[4], p.seg[6], true);
+    return se_gcs_object(c, p.seg[4], p.seg[6]);
   }
   if (p.count == 6U && (post || put || del) && se_seg_is(&p, 0U, "upload") && se_seg_is(&p, 1U, "storage") &&
       se_seg_is(&p, 2U, "v1") && se_seg_is(&p, 3U, "b") && se_seg_is(&p, 5U, "o")) {

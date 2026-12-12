@@ -120,8 +120,13 @@ def encode_request(item):
     if "removeTarget" in item:
         return vf(3, item["removeTarget"])
     target = item["addTarget"]
-    name, = target["documents"]["documents"]
-    return lf(2, lf(3, lf(2, name)) + vf(5, target["targetId"]))
+    body = b""
+    if "documents" in target:
+        name, = target["documents"]["documents"]
+        body += lf(3, lf(2, name))
+    if "targetId" in target:
+        body += vf(5, target["targetId"])
+    return lf(2, body)
 
 
 def grpc(host, requests):

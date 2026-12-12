@@ -1301,6 +1301,31 @@ static bool read_appcheck_apps(cfg_ctx_t *c, const femu_json_val_t *apps) {
   return true;
 }
 
+/* JSON object keys are sorted. The first non-off service is therefore auth, firestore or storage in that order. */
+static bool read_appcheck_services(cfg_ctx_t *c, const femu_json_val_t *services, bool enabled) {
+  if (services == NULL) return true;
+  if (services->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "appCheck.services must be an object");
+  static const char *const keys[] = {"auth", "firestore", "storage"};
+  const femu_json_member_t *disabled = NULL;
+  for (size_t i = 0U; i < services->u.object_val.count; ++i) {
+    const femu_json_member_t *entry = &services->u.object_val.members[i];
+    femu_slice_t key = entry->key;
+    bool known = key_in(key, keys, COUNT_OF(keys));
+    femu_appcheck_mode_t mode = FEMU_APPCHECK_MODE_OFF;
+    bool valid = femu_appcheck_parse_mode(entry->value, &mode);
+    uint32_t problem = femu_appcheck_service_problem(known, valid, enabled, mode == FEMU_APPCHECK_MODE_OFF, disabled != NULL);
+    if (problem == 1U) return cfg_fail(c, "unknown config key appCheck.services.%.*s", (int)key.len, (const char *)key.ptr);
+    if (problem == 2U) {
+      return cfg_fail(c, "appCheck.services.%.*s must be one of off, unenforced, enforced", (int)key.len, (const char *)key.ptr);
+    }
+    if (problem == 3U) disabled = entry;
+  }
+  if (disabled == NULL) return true;
+  femu_slice_t value = disabled->value->u.str_val;
+  return cfg_fail(c, "appCheck.services.%.*s is %.*s while appCheck.enabled is false",
+                  (int)disabled->key.len, (const char *)disabled->key.ptr, (int)value.len, (const char *)value.ptr);
+}
+
 /* The service validates the registry bindings and the remaining runtime settings. */
 static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
   femu_profile_t *p = &c->cfg->profile;
@@ -1327,6 +1352,7 @@ static bool read_appcheck(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
     p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_APPCHECK_DEBUG_TOKENS;
   }
   if (!read_appcheck_apps(c, member(ac, "apps"))) return false;
+  if (!read_appcheck_services(c, member(ac, "services"), enabled != NULL && enabled->u.bool_val)) return false;
   p->appcheck_debug_tokens = tokens;
   p->appcheck_block = true;
   femu_slice_t block;

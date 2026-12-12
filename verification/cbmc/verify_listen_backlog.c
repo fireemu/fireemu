@@ -12,7 +12,7 @@ size_t nondet_size(void);
 /* One anonymous file, with independently fallible creation, seeks and short transfers. */
 static uint8_t contents[6], handle;
 static size_t pos, end;
-static bool opened;
+static bool opened, positioned;
 
 static FILE *file_create(void) {
   assert(!opened);
@@ -31,12 +31,14 @@ static int file_seek(FILE *file, long at, int origin) {
   assert(opened && file == (FILE *)&handle && origin == SEEK_SET);
   assert(at >= 0 && (size_t)at <= end);
   if (nondet_bool()) return -1;
+  positioned = true;
   pos = (size_t)at;
   return 0;
 }
 
 static size_t file_write(const void *src, size_t size, size_t n, FILE *file) {
-  assert(opened && file == (FILE *)&handle && size == 1U && pos == 0U && n == 6U);
+  assert(opened && positioned && file == (FILE *)&handle && size == 1U && pos == 0U && n == 6U);
+  positioned = false;
   if (nondet_bool()) return 0U;
   for (size_t i = 0U; i < n; i++) contents[pos++] = ((const uint8_t *)src)[i];
   end = pos;
@@ -50,6 +52,8 @@ static size_t file_read(void *out, size_t size, size_t n, FILE *file) {
   return n;
 }
 
+#include "../../native/wire/generated/FemuWireSpec.c"
+
 #define fclose file_close
 #define fseek file_seek
 #define fwrite file_write
@@ -59,6 +63,8 @@ static size_t file_read(void *out, size_t size, size_t n, FILE *file) {
 void proof_listen_backlog(void) {
   size_t used = nondet_size(), added = nondet_size(), cap = nondet_size();
   assert(femu_listen_block_full(used, added, cap) == (used > cap || added > cap - used));
+  bool stored = nondet_bool();
+  if (used <= cap) assert(femu_listen_defer_refresh(used, cap, stored) == (stored || cap != used));
   uint64_t bytes = nondet_u64(), count = nondet_u64(), limit = nondet_u64();
   assert(femu_listen_record_fits(bytes, count, limit) ==
          (bytes <= limit && count >= 5U && count <= 16777216U && count <= limit - bytes));

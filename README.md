@@ -114,6 +114,8 @@ make verify-mutation # Run targeted-mutation-fstar and targeted-mutation-c
 make bench           # Run head-to-head benchmarks against Rust fireemu
 ```
 
+Run `make mutation-listen-backlog` in a separate checkout to mutate the Listen queue. Each trial compiles the same queue test as the ordinary suite, runs the bounded proof without a cache and exercises real temporary files. The full verification suite still runs separately. With two replay workers on an 18-core Mac, isolating the driver reduced a fixed 140-mutant comparison from 416.36 to 59.87 seconds. All 140 verdicts matched. The target also rechecks survivors with sanitizers and permits Clang to compile tautological comparisons introduced by mutations.
+
 For repeated mutation runs on generated PAL kernels, run `cache=$(sh scripts/prepare-pal-mutation-cache.sh)` once per toolchain and support library revision. The script prints a fresh cache directory under `build/`. It verifies common PAL dependencies with F* and checks that the requested outputs are nonempty. Verify each unchanged kernel separately using the flags in `scripts/verify-pal.sh` and `--cache_checked_modules --cache_dir "$cache"` before passing `--cache-dir "$cache" --timeout 120 --fail-on-timeout --fail-on-gaps` to `targeted-mutation-fstar analyze`. Version 0.17.0 rejects an empty cache. Supplying a prebuilt cache skips its baseline verification and automatic timeout scaling. Choose the timeout from the measured baseline on your host.
 
 On an 18-core macOS host, preparing 22 support files took 26.89 seconds. Four generated service modules verified in 41.78 seconds with an empty cache and 2.88 seconds with the prepared cache. Both measured mutation runs with verified dependencies rejected the same 25 mutants. The standard verification gates use their own caches.
@@ -147,6 +149,8 @@ After changing a harness, run `CBMC_PROG_JOBS=6 bash verification/cbmc/tools/run
 By default, `make verify-cbmc` sends selected expensive proofs to CaDiCaL when it is installed, then falls back to Kissat or the built-in MiniSAT solver. Other proofs use MiniSAT in auto mode. Set `FEMU_CBMC_SOLVER=builtin` to use MiniSAT for every proof, or select an installed external solver explicitly with `FEMU_CBMC_SOLVER=cadical` or `FEMU_CBMC_SOLVER=kissat`.
 
 On macOS arm64 with CBMC 6.11.0, the RTDB regex table lookup proved all 2,715 properties in 2.04 seconds with CaDiCaL 3.1.0 and in 2.96 seconds with Kissat 4.0.4. The earlier run of that same proof with MiniSAT was stopped after 38 minutes and had no verdict at that point. The selected solver uses the same checked properties, source, safety flags, and unwind bound.
+
+The Storage multipart proof varies the presence of two headers in a fixed input. Use `cbmc --show-loops` with the harness and the same include paths to match each loop to its bound in `scripts/verify-cbmc.sh`. Recheck the bounds when the parser or fixture changes. On macOS, replacing bounds of 20 for the header scans with 16 and 14 reduced verification from 8.07 to 5.52 seconds. All 19,203 property IDs and results matched, including unwinding assertions. This comparison covers the four header combinations in the harness.
 
 The Pub/Sub single-topic capture proof uses `--paths lifo` to explore each branch separately. With CBMC 6.11.0 on macOS arm64, a merged-path run was still expanding the empty message tables after 180 seconds. The separate paths proved all 7,494 properties in 35.42 seconds with the original unwind bound of 12. A one-byte accounting error and an excessive loop each failed the proof.
 

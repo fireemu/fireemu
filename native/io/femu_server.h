@@ -147,6 +147,7 @@ typedef struct {
   /* Chunked / flow-controlled gRPC response `HEADERS` + `DATA` + `TRAILERS` (unary, server-stream, & bidi) */
   bool is_bidi;
   bool bidi_is_listen;
+  bool listen_refresh_due;
   bool bidi_close_after_data;
   uint32_t bidi_close_status;
   /* A product route's status messages echo resource names and documentation links (Pub/Sub's run past 200 bytes). */

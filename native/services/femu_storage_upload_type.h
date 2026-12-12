@@ -54,4 +54,26 @@ static inline bool femu_storage_upload_txt(_array const uint8_t *name, size_t en
          (second == 'x' || second == 'X') && (last == 't' || last == 'T');
 }
 
+/* Old unmarked records used a zero-length type for an unset field. */
+static inline bool femu_storage_default_content_type(bool marked_empty, size_t length)
+  _ensures(return == (!marked_empty && length == 0U))
+{
+  return !marked_empty && length == 0U;
+}
+
+/* An empty Content-Type line counts as a present header in either part. */
+static inline bool femu_storage_multipart_typed(bool metadata, bool data)
+  _ensures(return == (metadata && data))
+{
+  return metadata && data;
+}
+
+/* A one-shot data part never enters the fixed-width session field. Its type still needs to fit a printf precision. */
+static inline bool femu_storage_content_type_fits(bool data_part, uint64_t length)
+  _ensures(data_part ==> (return == (length <= 2147483647ULL)))
+  _ensures(!data_part ==> (return == (length <= 255ULL)))
+{
+  return data_part ? length <= 2147483647ULL : length <= 255ULL;
+}
+
 #endif

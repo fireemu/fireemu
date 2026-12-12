@@ -4547,10 +4547,10 @@ static bool auth_batch_millis(const femu_json_val_t *row, const char *name, bool
   return v->kind == FEMU_JSON_STRING && auth_text_i64(v->u.str_val, out);
 }
 
-/* Strict: the int64 and bytes fields of the rows are decoded with the request, before any row is judged
- * (`decode_batch_rows`); a malformed one refuses the whole request. `true` when a reply was written. A hash in the
- * emulator's `fakeHash:` form is not bytes to decode. */
+/* Decode timestamps in both profiles and byte fields only in strict. A malformed field
+ * rejects the whole request before any row is imported. Return true when a reply was written. */
 static bool auth_batch_rows_undecodable(const femu_json_val_t *rows,
+                                        bool strict,
                                         femu_arena_t *arena,
                                         uint16_t *out_status,
                                         const char **out_reason,
@@ -4558,6 +4558,7 @@ static bool auth_batch_rows_undecodable(const femu_json_val_t *rows,
                                         femu_slice_t *out_body) {
   static const char *const kMillis[2][2] = {{"createdAt", "created_at"}, {"lastLoginAt", "last_login_at"}};
   static const char *const kBytes[2][2] = {{"passwordHash", "password"}, {"salt", "salt"}};
+  size_t byte_count = femu_auth_batch_byte_count(strict);
   for (size_t i = 0U; i < rows->u.array_val.count; i++) {
     const femu_json_val_t *row = &rows->u.array_val.items[i];
     if (row->kind != FEMU_JSON_OBJECT) continue;
@@ -4572,7 +4573,7 @@ static bool auth_batch_rows_undecodable(const femu_json_val_t *rows,
       member = kMillis[k][1];
       value = femu_json_object_get(row, femu_slice_from_cstr(kMillis[k][0]));
     }
-    for (size_t k = 0U; k < 2U && type == NULL; k++) {
+    for (size_t k = 0U; k < byte_count && type == NULL; k++) {
       const femu_json_val_t *v = femu_json_object_get(row, femu_slice_from_cstr(kBytes[k][0]));
       if (v == NULL || v->kind != FEMU_JSON_STRING || auth_batch_has_prefix(v->u.str_val, femu_slice_from_cstr("fakeHash:")) ||
           femu_pwhash_base64_valid(v->u.str_val)) {
@@ -5016,7 +5017,7 @@ static const char *auth_batch_shape_refusal(bool provider, femu_json_kind_t kind
 static const char *auth_batch_array_refusal(const femu_json_val_t *field, bool provider) {
   if (field == NULL) return NULL;
   if (field->kind != FEMU_JSON_ARRAY) return auth_batch_shape_refusal(provider, field->kind, NULL, 0U);
-  return auth_batch_shape_refusal(provider, field->kind, field->u.array_val.items, field->u.array_val.count);
+  return auth_batch_shape_refusal(provider, FEMU_JSON_ARRAY, field->u.array_val.items, field->u.array_val.count);
 }
 
 /* One imported row as an account (`batch_row_user`), or the row's refusal ("" when out of memory). The emulator
@@ -5472,7 +5473,9 @@ static bool auth_admin_batch_create(femu_services_t *svc,
         return auth_reply_invalid(arena, message, AUTH_OUT);
       }
     }
-    if (auth_batch_rows_undecodable(rows, arena, AUTH_OUT)) return true;
+  }
+  if (auth_batch_rows_undecodable(rows, strict, arena, AUTH_OUT)) return true;
+  if (strict) {
     const femu_json_val_t *algorithm = femu_json_object_get(jb, femu_slice_from_cstr("hashAlgorithm"));
     if (algorithm != NULL && algorithm->kind != FEMU_JSON_NULL) {
       const char *refusal = femu_pwhash_spec_from_options(jb, arena, &spec);

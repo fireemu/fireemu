@@ -128,8 +128,19 @@ async function listen() {
     if (++waiting === clients) write(first).then(release, fail);
     await written;
     const all = [];
-    for (const text of mode === 'slow' ? [first] : [first, 'second']) {
-      if (text === 'second' && mode !== 'overlap') await write(text);
+    const barrier = mode === 'attach' || mode === 'finish';
+    async function afterCommit() {
+      await write('second');
+      if (mode === 'attach') {
+        await new Promise(resolve => request.write(add(count + 1), resolve));
+      } else {
+        await new Promise(resolve => request.end(resolve));
+      }
+      await new Promise((resolve, reject) => session.ping(error => error ? reject(error) : resolve()));
+      if (mode === 'finish') await write('after-end');
+    }
+    for (const text of mode === 'slow' || barrier ? [first] : [first, 'second']) {
+      if (text === 'second' && mode !== 'overlap' && mode !== 'burst') await write(text);
       const seen = [];
       for (let i = 0; i < count; i++) {
         const change = fields((await receive()).get(3));
@@ -139,7 +150,13 @@ async function listen() {
         assert.equal(entry.get(1).toString(), 'v');
         assert(fields(entry.get(2)).get(17).equals(Buffer.from(text)));
         seen.push(singleId(change.get(5)));
+        if (i === 0 && barrier) await afterCommit();
         if (i === 0 && text === first && mode === 'overlap') await write('second');
+        if (i === 0 && text === first && mode === 'burst') {
+          // This snapshot still has 999 large frames queued while the client holds its receive window.
+          for (let n = 0; n < 5; n++) await write('intermediate-' + n);
+          await write('second');
+        }
         if (i === 0 && mode === 'cancel') {
           request.close(http2.constants.NGHTTP2_CANCEL);
           const probe = session.request({':method': 'POST', ':path': '/google.firestore.v1.Firestore/UnknownMethod',
@@ -157,7 +174,49 @@ async function listen() {
       await boundary(0);
       all.push(seen);
     }
-    request.end();
+    if (barrier) {
+      const changes = [];
+      let added = false;
+      let current = false;
+      for (;;) {
+        const next = await replies.next();
+        if (next.done) {
+          assert.fail('no complete snapshot before close');
+        }
+        const message = next.value;
+        if (message.has(3)) {
+          const change = fields(message.get(3));
+          const doc = fields(change.get(1));
+          assert.equal(doc.get(1).toString(), path);
+          const entry = fields(doc.get(2));
+          assert.equal(fields(entry.get(2)).get(17).toString(), 'second');
+          const id = singleId(change.get(5));
+          assert(id <= count || (added && !current && id === count + 1));
+          changes.push(id);
+          continue;
+        }
+        const event = fields(message.get(2));
+        const kind = event.get(1) ?? 0;
+        if (kind === 1 || kind === 3) {
+          assert.equal(mode, 'attach');
+          assert.equal(singleId(event.get(2)), count + 1);
+          assert.equal(added, kind === 3);
+          assert(!current);
+          added = true;
+          current = kind === 3;
+          continue;
+        }
+        assert.equal(kind, 0);
+        assert(!event.has(2));
+        assert.equal(added, current);
+        // A single global boundary must cover every target current at that point.
+        const expected = Array.from({length: count + Number(added)}, (_, i) => i + 1);
+        assert.deepEqual(changes, expected, 'inconsistent snapshot at global NO_CHANGE');
+        if (mode === 'finish' || added) break;
+      }
+      all.push(changes);
+    }
+    if (mode !== 'finish') request.end();
     assert((await replies.next()).done);
     assert.deepEqual(status, ['0']);
     return all;

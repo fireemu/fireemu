@@ -2,6 +2,7 @@
 #include "femu_storage_upload_type.h"
 
 size_t nondet_size(void);
+uint64_t nondet_u64(void);
 uint8_t nondet_byte(void);
 
 void proof_storage_upload_type(void) {
@@ -30,4 +31,17 @@ void proof_storage_upload_type(void) {
   size_t observed = femu_storage_upload_name_end(name, len);
   assert(observed == end);
   assert(femu_storage_upload_txt(name, observed) == text);
+
+  size_t length = nondet_size();
+  assert(!femu_storage_default_content_type(true, length));
+  assert(femu_storage_default_content_type(false, length) == (length == 0));
+
+  assert(!femu_storage_multipart_typed(false, false));
+  assert(!femu_storage_multipart_typed(false, true));
+  assert(!femu_storage_multipart_typed(true, false));
+  assert(femu_storage_multipart_typed(true, true));
+
+  uint64_t field = nondet_u64();
+  assert(femu_storage_content_type_fits(true, field) == (field < 2147483648ULL));
+  assert(femu_storage_content_type_fits(false, field) == (field < 256ULL));
 }

@@ -44,19 +44,7 @@
 #include "femu_slice.h"
 #include "femu_wire.h"
 
-#if defined(__GNUC__) || defined(__clang__)
-#define FEMU_TEST_NOINLINE __attribute__((noinline))
-#else
-#define FEMU_TEST_NOINLINE
-#endif
-
-#define CHECK(cond)                                                               \
-  do {                                                                            \
-    if (!(cond)) {                                                                \
-      fprintf(stderr, "TEST FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
-      exit(1);                                                                    \
-    }                                                                             \
-  } while (0)
+#include "test_check.h"
 
 static int sign_int(int x) {
   return x < 0 ? -1 : (x > 0 ? 1 : 0);
@@ -25654,6 +25642,18 @@ static void storage_media_type_row(const char *profile_name, const char *record,
   char value[64];
   CHECK(og_header(reply, "Content-Type", value, sizeof(value)));
   CHECK(strcmp(value, normal ? "text/x-fixture" : empty && !legacy ? "" : "application/octet-stream") == 0);
+  if (legacy && empty) {
+    /* The previous writer retained a fallback value next to the explicit empty marker. */
+    const char *marked = "{\"name\":\"media.txt\",\"bucket\":\"demo-app.appspot.com\",\"generation\":\"1\","
+                         "\"size\":\"3\",\"dataB64\":\"b2xk\",\"contentType\":\"application/octet-stream\",\"gcsEmptyContentType\":true}";
+    CHECK(femu_btree_upsert(&srv.services.storage_store, femu_slice_from_cstr("obj/demo-app.appspot.com/media.txt"),
+                            femu_slice_from_cstr(marked), NULL) == FEMU_STORE_OK);
+    reply = ao_send(&srv, port, "GET", target, k_owner, "", resp, sizeof(resp));
+    CHECK(strncmp(reply, "HTTP/1.1 200 OK\r\n", 17U) == 0);
+    CHECK(og_header(reply, "Content-Type", value, sizeof(value)) && value[0] == '\0');
+    body = strstr(reply, "\r\n\r\n");
+    CHECK(body != NULL && strcmp(body + 4, "old") == 0);
+  }
   if (empty && strcmp(record, "Current") == 0) {
     const char *alias = "/download/storage/v1/b/demo-app.appspot.com/o/media.txt";
     reply = ao_send(&srv, port, "GET", k_object, k_owner, "", resp, sizeof(resp));
@@ -25663,14 +25663,21 @@ static void storage_media_type_row(const char *profile_name, const char *record,
     reply = ao_send(&srv, port, "GET", target, "Authorization: Bearer owner\r\nRange: bytes=0-0\r\n", "", resp,
                     sizeof(resp));
     CHECK(strncmp(reply, "HTTP/1.1 206 ", 13U) == 0);
-    CHECK(og_header(reply, "Content-Type", value, sizeof(value)) && strcmp(value, "application/octet-stream") == 0);
+    CHECK(og_header(reply, "Content-Type", value, sizeof(value)) && value[0] == '\0');
+    body = strstr(reply, "\r\n\r\n");
+    CHECK(body != NULL && strcmp(body + 4, "o") == 0);
     for (unsigned with_alt = 0U; with_alt < 2U; with_alt++) {
       snprintf(target, sizeof(target), "%s%s", alias, with_alt ? "?alt=media" : "");
       reply = ao_send(&srv, port, "GET", target, k_owner, "", resp, sizeof(resp));
       CHECK(strncmp(reply, "HTTP/1.1 200 OK\r\n", 17U) == 0);
       body = strstr(reply, "\r\n\r\n");
-      CHECK(body != NULL && strcmp(body + 4, "old") == 0);
-      CHECK(og_header(reply, "Content-Type", value, sizeof(value)) && strcmp(value, "application/octet-stream") == 0);
+      CHECK(body != NULL && og_header(reply, "Content-Type", value, sizeof(value)));
+      if (with_alt) {
+        CHECK(value[0] == '\0' && strcmp(body + 4, "old") == 0);
+      } else {
+        CHECK(strncmp(value, "application/json", 16U) == 0);
+        CHECK(strstr(body + 4, "\"contentType\":\"\"") != NULL || strstr(body + 4, "\"contentType\": \"\"") != NULL);
+      }
     }
     if (strcmp(profile_name, "Strict") == 0) {
       const char *firebase = "/v0/b/demo-app.appspot.com/o/media.txt?alt=media";

@@ -275,7 +275,7 @@ diff-test-firestore-pipeline: build/femu_cli
 diff-test-public-rest: build/femu_cli
 	@test -n "$(FEMU_REFERENCE_REPO)" && test -x "$(FEMU_REFERENCE_REPO)/target/debug/fireemu" || { echo "Set FEMU_REFERENCE_REPO to a Rust checkout with a debug fireemu build" >&2; exit 1; }
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
-	for name in control_browser_refusal ui_service_selection exec_selected_hosts firebase_project_alias cli_port_flags config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields auth_signup_display firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors storage_copy_generation storage_793_list storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_upload_type listener_selection pubsub_rest_unsigned pubsub_named_control; do \
+	for name in control_browser_refusal ui_service_selection exec_selected_hosts firebase_project_alias cli_port_flags config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_service_fields auth_signup_display firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh firestore_listen_ids firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors storage_copy_generation storage_793_list storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_upload_type storage_type_readback storage_multipart_type listener_selection pubsub_rest_unsigned pubsub_named_control; do \
 		python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
 	done; \
 	python3 test/differential/firestore_batch_write.py build/femu_cli "$$rust" --conformance "$$repo/conformance"; \
@@ -284,6 +284,7 @@ diff-test-public-rest: build/femu_cli
 	python3 test/differential/auth_lookup_string_selectors.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_mfa_import_display.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_batch_row_shapes.py --native build/femu_cli --reference "$$rust"; \
+	python3 -B test/differential/auth_batch_millis.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/auth_provider_display_types.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/auth_provider_display.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/auth_batch_primary_phones.py --native build/femu_cli --reference "$$rust"; \
@@ -298,6 +299,7 @@ diff-test-public-rest: build/femu_cli
 	python3 -B test/differential/functions_task_run_now.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_task_manual_state.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_retry_idle.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	python3 -B test/differential/functions_task_lookup.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_schedule_order.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 test/differential/functions_ui_history.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"
 
@@ -337,6 +339,29 @@ mutation-storage-capture:
 	  --sanitizer-build-cmd 'make storage-capture-asan-bin CAPTURE_MUTATION_FLAGS=-Wno-error=unused-variable' \
 	  --sanitizer-test-cmd 'ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./build/test_storage_capture_asan' \
 	  --parse-arg -std=c11 $(foreach arg,$(CPPFLAGS),--parse-arg $(arg)) -j 3 --format json --out build/storage-capture-mutation.json
+
+.PHONY: listen-backlog-bin listen-backlog-proof mutation-listen-backlog
+# Compile the same queue checks without rebuilding the all-services test driver for each mutant.
+listen-backlog-bin:
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LISTEN_MUTATION_FLAGS) test/test_listen_backlog.c native/wire/generated/FemuWireSpec.c $(LDFLAGS) -o build/test_listen_backlog
+
+listen-backlog-proof:
+	cbmc $(CPPFLAGS) --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check \
+	  --unwinding-assertions --malloc-may-fail --malloc-fail-null --unwind 8 --unsigned-overflow-check \
+	  --memory-leak-check --function proof_listen_backlog verification/cbmc/verify_listen_backlog.c
+
+mutation-listen-backlog:
+	@mkdir -p build
+	@set -eu; src=native/io/femu_listen_backlog.h; \
+	flags="-Wno-error=unused-variable -Wno-error=unused-parameter"; \
+	if $(CC) --version | grep -qi clang; then flags="$$flags -Wno-error=tautological-overlap-compare"; fi; \
+	"$${TMTC_EXE:-tmtc}" analyze --no-config --source-only --deterministic --lines "$$src:1-$$(awk 'END {print NR}' "$$src")" \
+	  --build-cmd "make listen-backlog-bin LISTEN_MUTATION_FLAGS='$$flags'" \
+	  --test-cmd 'make listen-backlog-proof >build/listen-backlog-proof.log && ./build/test_listen_backlog' \
+	  --sanitizer-build-cmd "make listen-backlog-bin CC='$(SAN_CC)' CFLAGS='$(SAN_CFLAGS)' LISTEN_MUTATION_FLAGS='$$flags'" \
+	  --sanitizer-test-cmd 'ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 ./build/test_listen_backlog' \
+	  --parse-arg -std=c11 $(foreach arg,$(CPPFLAGS),--parse-arg $(arg)) -j 2 --timeout 60 --format json --out build/listen-backlog-mutation.json
 
 verify-fstar:
 	sh scripts/verify-fstar.sh

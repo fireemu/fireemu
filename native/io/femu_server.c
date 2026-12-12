@@ -2285,6 +2285,8 @@ static size_t grpc_appcheck_denial_header(const femu_h2_stream_t *st, uint32_t s
   return 1U;
 }
 
+static bool refresh_listen_stream(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st, femu_i128_t now);
+
 /* Emit flow-controlled gRPC response (`HEADERS` + chunked `DATA` + optional `TRAILERS`), splitting
  * `DATA` across `min(peer_conn_window, stream_peer_window, peer_max_frame_size)` so small windows
  * never deadlock, and keeping bidirectional (`Listen` / `Write`) streams open until closed! */
@@ -2400,6 +2402,12 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
 
   /* A socket drain or WINDOW_UPDATE resumes this stream after other ready streams can run. */
   if (st->listen_backlog) return;
+  if (st->listen_refresh_due) {
+    /* Clear the bit before queuing data. The queue can flush immediately on the same stack. */
+    st->listen_refresh_due = false;
+    if (!st->bidi_close_after_data &&
+        refresh_listen_stream(srv, c, st, femu_vclock_sample(&srv->clock, os_monotonic_ns()))) return;
+  }
   if (st->response_producer != NULL && producer_error == NULL &&
       !femu_grpc_producer_done(st->response_producer)) return;
 
@@ -2660,6 +2668,37 @@ static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *
   }
 }
 
+static bool refresh_listen_stream(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st, femu_i128_t now) {
+  femu_arena_reset_state(&srv->scratch_arena);
+  uint32_t status = FEMU_GRPC_OK;
+  const char *message = "";
+  uint8_t *framed = NULL;
+  size_t len = 0U;
+  listen_output_t output = {srv, st};
+  const femu_listen_sink_t sink = {&output, append_listen_output};
+  if (!femu_services_listen_stream_sync_to(&srv->services, st->listen_state, now, &srv->scratch_arena,
+                                          &status, &message, &framed, &len, &sink)) return false;
+  if (status != FEMU_GRPC_OK) {
+    free(framed);
+    close_bidi_stream_with_status(srv, c, st, status, message);
+  } else if (len) {
+    queue_framed_grpc_or_wait_window(srv, c, st, framed, len);
+  } else {
+    free(framed);
+    return false;
+  }
+  return true;
+}
+
+/* An inbound Listen command can publish a global boundary. Queue any earlier changes before
+ * that boundary, or before a clean half-close fixes the last version the client may see. */
+static bool settle_listen_refresh(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
+  if (!st->listen_refresh_due) return true;
+  st->listen_refresh_due = false;
+  (void)refresh_listen_stream(srv, c, st, femu_vclock_sample(&srv->clock, os_monotonic_ns()));
+  return c->active && st->active && !st->bidi_close_after_data;
+}
+
 static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_t *exclude_flush) {
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   femu_fs_webchannel_notify(srv, now);
@@ -2673,31 +2712,10 @@ static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_
           ost->bidi_close_after_data || ost->listen_state == NULL) {
         continue;
       }
-      femu_arena_reset_state(&srv->scratch_arena);
-      uint32_t gstatus = FEMU_GRPC_OK;
-      const char *gmsg = "";
-      uint8_t *framed = NULL;
-      size_t framed_len = 0U;
-      listen_output_t output = {srv, ost};
-      const femu_listen_sink_t sink = {&output, append_listen_output};
-      if (femu_services_listen_stream_sync_to(&srv->services,
-                                           ost->listen_state,
-                                           now,
-                                           &srv->scratch_arena,
-                                           &gstatus,
-                                           &gmsg,
-                                           &framed,
-                                           &framed_len, &sink)) {
-        if (gstatus != FEMU_GRPC_OK) {
-          free(framed);
-          close_bidi_stream_with_status(srv, oc, ost, gstatus, gmsg);
-          touched = true;
-        } else if (framed_len > 0U) {
-          queue_framed_grpc_or_wait_window(srv, oc, ost, framed, framed_len);
-          touched = true;
-        } else {
-          free(framed);
-        }
+      if (femu_listen_defer_refresh(ost->resp_wire_pos, ost->resp_wire_len, ost->listen_backlog != NULL)) {
+        ost->listen_refresh_due = true;
+      } else if (refresh_listen_stream(srv, oc, ost, now)) {
+        touched = true;
       }
     }
     if (touched && oc->active && oc != exclude_flush) {
@@ -2826,6 +2844,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
       break; /* Wait for remaining bytes of this gRPC message */
     }
 
+    if (!settle_listen_refresh(srv, c, st)) return;
     femu_arena_reset_state(&srv->scratch_arena);
     femu_slice_t auth_hdr = femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len);
     femu_slice_t pb_msg = femu_slice_from_bytes(st->data_buf + 5U, (size_t)mlen);
@@ -2965,6 +2984,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
         st->route->on_half_close(srv, ref, st->route_state);
       }
     } else {
+      if (!settle_listen_refresh(srv, c, st)) return;
       close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_OK, "");
     }
   }

@@ -329,7 +329,12 @@ static void wc_listen_apply(wc_server_state_t *st, femu_wc_hub_t *hub, femu_wc_s
   const char *message = "Internal error";
   if (json) {
     femu_slice_t pb, project;
-    code = femu_services_wc_listen_request(*json, arena, &pb, &project);
+    const char *int32_error;
+    code = femu_services_wc_listen_request(*json, arena, &pb, &project, &int32_error);
+    if (int32_error) {
+      femu_wc_session_fail(hub, s, code, int32_error, now_ms);
+      return;
+    }
     if (code != FEMU_GRPC_OK) {
       message = code == FEMU_GRPC_INVALID_ARGUMENT ? "Invalid Listen request" :
           code == FEMU_GRPC_UNIMPLEMENTED ? "Unsupported Listen request" : "Out of memory";
@@ -355,8 +360,8 @@ static void wc_listen_apply(wc_server_state_t *st, femu_wc_hub_t *hub, femu_wc_s
     code = FEMU_GRPC_INTERNAL;
     (void)femu_services_listen_stream_step(&st->srv->services, listen->stream, femu_wc_session_authorization(s),
                                            pb, now, arena, &code, &message, &framed, &len);
-    if (code == FEMU_GRPC_RESOURCE_EXHAUSTED) {
-      /* A Listen target limit follows all accepted maps. Access refusals still discard pending data. */
+    if (code == FEMU_GRPC_RESOURCE_EXHAUSTED || femu_services_listen_id_refused(listen->stream)) {
+      /* Listen target limits and invalid IDs follow accepted maps. Access refusals still discard pending data. */
       femu_wc_session_fail(hub, s, code, message, now_ms);
       free(framed);
       return;
