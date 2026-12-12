@@ -836,9 +836,13 @@ static void test_rtdb_12_regex_guard(void) {
   rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/^[{]{2147483647,2}*{1}K\\ue000|(\\uff41*|.?|()?.{1,}.){1}|((.+)\\u4e2d.)?[^\\u007f][c-Z\\u4e2d]?{132}/i)\"}}", "ok");
   rt12_expect("{\"rules\":{\".read\":\"'x'.matches(/^([\\ud7ff-\\ue000]+[\\u0000K\\ufffe-~][^\\\\^a]{3}\\\\W)|\\u0130?+{2,}\\ufffe*{2,3}9{2}.{1}?|~?(\\\\n[\\u00e9\\u0130\\\\w]{2,21}[\\ud83d\\ude00\\ufffe]|.)\\\\W{8,}{1}+(9{29}?[b-`\\ud83d\\ude00]\\\\(?z{1203}{1,2})/i)\"}}", "ok");
 
-  /* This implementation's bounds (the strict side: the reference admits these, slowly): refused with a text that
-     names the bound and not the pattern. */
+  /* A homogeneous optional chain has a compact representation. A mixed chain still uses the bounded graph. */
   char *optionals = rt12_repeat("^", "a?", 1200U, "$");
+  CHECK(strcmp(rt12_admit(optionals, false), "") == 0);
+  free(optionals);
+  CHECK(strcmp(rt12_admit("^(a?a?a?a?){1}b{4995}$", false), "") == 0);
+  CHECK(strcmp(rt12_admit("^(a?[a]?a?[a]?){1}b{4996}$", false), guard) == 0);
+  optionals = rt12_repeat("^b?", "a?", 1200U, "$");
   CHECK(strcmp(rt12_admit(optionals, false), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
   free(optionals);
   optionals = rt12_repeat("^", "a?", 300U, "$");
@@ -865,10 +869,10 @@ static void test_rtdb_12_regex_guard(void) {
   CHECK(strstr(FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT, "160000000 steps") != NULL);
   /* The steps are counted over one load: literals that each pass alone are refused once the file as a whole has
      taken the budget, and the next load starts afresh. */
-  char *one = rt12_repeat("{\"rules\":{\"k\":{\".read\":\"'x'.matches(/^", "a?", 500U, "$/)\"}}}");
+  char *one = rt12_repeat("{\"rules\":{\"k\":{\".read\":\"'x'.matches(/^b?", "a?", 500U, "$/)\"}}}");
   rt12_expect(one, "ok");
   free(one);
-  char *unit = rt12_repeat(",\"k\":{\".read\":\"'x'.matches(/^", "a?", 500U, "$/)\"}");
+  char *unit = rt12_repeat(",\"k\":{\".read\":\"'x'.matches(/^b?", "a?", 500U, "$/)\"}");
   size_t unit_len = strlen(unit);
   char *file = (char *)malloc(unit_len * 3U + 64U);
   CHECK(file != NULL);
@@ -1074,6 +1078,7 @@ static void test_rtdb_12_regex_steps(void) {
     bool ignore_case;
     uint64_t steps;
   } cases[] = {
+      {"^a?b?$", false, 296U},
       {"^(a|b)*a(a|b){11}$", false, 934577U},
       {"^[a-z]+@[a-z]+\\.(com|org|net)$", false, 1980U},
       {"(ab|cd|ef)*g{3,7}", false, 6784U},
