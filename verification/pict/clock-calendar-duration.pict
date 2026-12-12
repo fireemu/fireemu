@@ -1,0 +1,4 @@
+Date: January, Leap, Gap, Fold, Epoch
+Duration: PT0S, PT36H, PT1H2M3S, P1D, P1M, P1Y1M, P2W3DT12H, -PT1S, -P1M
+Zone: default, America/New_York, Asia/Tokyo, Europe/Paris
+Rewind: no, yes

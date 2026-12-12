@@ -31,6 +31,7 @@
 #include "femu_functions_runtime.h"
 #include "femu_fn_await.h"
 #include "femu_json.h"
+#include "femu_calendar_duration.h"
 #include "femu_control_sessions.h"
 #include "femu_firestore_admin.h"
 #include "femu_product_port.h"
@@ -1517,7 +1518,26 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
     femu_vclock_t trial = srv->clock;
     femu_clock_err_t ce = FEMU_CLOCK_ERR_INVALID_INPUT;
-    if (femu_slice_eq(op, femu_slice_from_cstr("advance"))) {
+    const bool advance = femu_slice_eq(op, femu_slice_from_cstr("advance"));
+    const bool calendar = advance && femu_calendar_requested(&jbody);
+    if (calendar) {
+      char detail[768];
+      const char *error = femu_calendar_advance(&jbody, srv->scheduler.default_time_zone, &trial, reading, detail);
+      if (error) {
+        char message[832], response[2048];
+        snprintf(message, sizeof(message), "INVALID_ARGUMENT : %s", error);
+        femu_json_val_t value = {.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr(message)};
+        femu_slice_t quoted;
+        if (femu_json_write(&value, &srv->scratch_arena, &quoted) != FEMU_JSON_OK) {
+          send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"message\":\"INTERNAL\"}}", ka);
+          return;
+        }
+        snprintf(response, sizeof(response), "{\"error\":{\"code\":400,\"message\":%.*s}}", (int)quoted.len, (const char *)quoted.ptr);
+        send_http1_json(srv, c, 400U, "Bad Request", response, ka);
+        return;
+      }
+      ce = FEMU_CLOCK_OK;
+    } else if (advance) {
       const femu_json_val_t *jms = femu_json_object_get(&jbody, femu_slice_from_cstr("millis"));
       const femu_json_val_t *jsec = femu_json_object_get(&jbody, femu_slice_from_cstr("seconds"));
       femu_i128_t delta = femu_i128_zero();
@@ -1583,6 +1603,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
     char rfc[FEMU_RFC3339_MAX_BYTES];
     uint32_t fired;
+    const unsigned backwards = trial.backwards_sets;
+    const bool running = trial.following;
     if (publish_clock_transition(srv, &trial, reading, rfc, &fired) != FEMU_CLOCK_OK) {
       send_http1_json(srv, c, 400U, "Bad Request",
                       "{\"error\":{\"code\":400,\"status\":\"OUT_OF_RANGE\",\"message\":\"clock instant outside RFC 3339 years 0000-9999\"}}",
@@ -1590,6 +1612,12 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       return;
     }
     char body[256];
+    if (calendar) {
+      snprintf(body, sizeof(body), "{\"clock\":\"%s\",\"backwardsSets\":%u,\"running\":%s}",
+               rfc, backwards, running ? "true" : "false");
+      send_http1_json(srv, c, 200U, "OK", body, ka);
+      return;
+    }
     snprintf(body, sizeof(body),
              "{\"clock\":\"%s\",\"revision\":%" PRIu64 ",\"backwardsSets\":%u,\"firedTimers\":%u}",
              rfc, srv->clock.revision, srv->clock.backwards_sets, fired);
