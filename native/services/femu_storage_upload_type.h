@@ -61,4 +61,11 @@ static inline bool femu_storage_default_content_type(bool marked_empty, size_t l
   return !marked_empty && length == 0U;
 }
 
+/* An empty Content-Type line counts as a present header in either part. */
+static inline bool femu_storage_multipart_typed(bool metadata, bool data)
+  _ensures(return == (metadata && data))
+{
+  return metadata && data;
+}
+
 #endif

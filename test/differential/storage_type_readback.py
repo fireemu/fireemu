@@ -48,7 +48,7 @@ def exercise(host, index, case):
     types = reply.get_all("Content-Type")
     if not media and data.startswith(b"{"):
         data = json.loads(data)["contentType"]
-    return saved, status, types, data
+    return saved, status, types, data, reply.get_all("Content-Disposition") if media and case["Read"] != "firebase" else None
 
 
 if __name__ == "__main__":
