@@ -127,6 +127,7 @@ femu_ps_stored_t *femu_ps_stored_new(const femu_ps_message_t *message, femu_slic
   if (message->attr_count > 1U) qsort(attrs, message->attr_count, sizeof(attrs[0]), attr_cmp);
   stored->message.attrs = message->attr_count > 0U ? attrs : NULL;
   stored->message.attr_count = message->attr_count;
+  stored->message.reference_wire_slack = message->reference_wire_slack;
   return stored;
 }
 

@@ -81,6 +81,18 @@ int64_t femu_ps_pb_int32_from_varint(uint64_t value)
   return (int64_t)low;
 }
 
+static uint64_t rust_byte_capacity(uint32_t capacity, uint32_t length)
+  _ensures(length <= capacity ==> return == capacity)
+  _ensures(length > capacity ==> return >= 8 && return >= length && return >= 2ULL * capacity)
+  _ensures(length > capacity ==> (return == 8 || return == length || return == 2ULL * capacity))
+{
+  if (length <= capacity) return capacity;
+  uint64_t grown = 2ULL * capacity;
+  if (grown < 8ULL) grown = 8ULL;
+  if (grown < length) grown = length;
+  return grown;
+}
+
 #ifndef C2PULSE
 
 #include <stdio.h>
@@ -244,13 +256,15 @@ static bool slot_push(femu_arena_t *arena, femu_ps_pb_slot_t *slot, femu_ps_pb_v
 }
 
 static bool slot_push_entry(femu_arena_t *arena, femu_ps_pb_slot_t *slot, femu_slice_t key,
-                            femu_ps_pb_value_t value) {
+                            femu_ps_pb_value_t value, uint32_t key_slack, uint32_t value_slack) {
   femu_ps_pb_entry_t *entries = slot_grow(arena, slot, slot->u.entries, sizeof(*entries));
   if (entries == NULL) return false;
   slot->u.entries = entries;
   entries[slot->count].key = key;
   entries[slot->count].value = value;
   entries[slot->count].seq = slot->count;
+  entries[slot->count].key_slack = key_slack;
+  entries[slot->count].value_slack = value_slack;
   slot->count++;
   slot->unsorted = true;
   return true;
@@ -315,6 +329,8 @@ static bool dec_scalar(dec_t *d, uint8_t kind, uint8_t wire, femu_ps_pb_value_t 
 /* prost `hash_map::merge` / `btree_map::merge`: one map entry. The field's own wire type is not checked. */
 static bool dec_map_entry(dec_t *d, const femu_ps_pb_field_t *field, femu_ps_pb_slot_t *slot, uint32_t budget) {
   femu_slice_t key = femu_slice_from_bytes(d->buf, 0U);
+  uint32_t key_cap = 0U;
+  uint32_t value_cap = 0U;
   femu_ps_pb_value_t value;
   memset(&value, 0, sizeof(value));
   if (field->kind == FEMU_PS_PB_KIND_MESSAGE) {
@@ -332,18 +348,22 @@ static bool dec_map_entry(dec_t *d, const femu_ps_pb_field_t *field, femu_ps_pb_
     if (!dec_key(d, &tag, &wire)) return false;
     if (tag == 1U) {
       if (!dec_bytes(d, wire, true, &key)) return false;
+      key_cap = (uint32_t)rust_byte_capacity(key_cap, (uint32_t)key.len);
     } else if (tag == 2U) {
       if (field->kind == FEMU_PS_PB_KIND_MESSAGE) {
         if (!dec_message(d, wire, value.msg, budget - 1U)) return false;
       } else if (!dec_bytes(d, wire, field->kind == FEMU_PS_PB_KIND_STRING, &value.bytes)) {
         return false;
+      } else {
+        value_cap = (uint32_t)rust_byte_capacity(value_cap, (uint32_t)value.bytes.len);
       }
     } else if (!dec_skip(d, wire, tag, budget - 1U)) {
       return false;
     }
   }
   if (d->pos != end) return dec_fail(d, "delimited length exceeded");
-  return slot_push_entry(d->arena, slot, key, value) || dec_oom(d);
+  uint32_t value_slack = field->kind == FEMU_PS_PB_KIND_MESSAGE ? 0U : value_cap - (uint32_t)value.bytes.len;
+  return slot_push_entry(d->arena, slot, key, value, key_cap - (uint32_t)key.len, value_slack) || dec_oom(d);
 }
 
 static bool kind_is_varint(uint8_t kind) {
@@ -401,6 +421,9 @@ static bool dec_field(dec_t *d, femu_ps_pb_msg_t *msg, uint32_t index, uint8_t w
     slot->u.one.msg = target;
   } else if (!dec_scalar(d, field->kind, wire, &slot->u.one)) {
     return false;
+  }
+  if (field->kind == FEMU_PS_PB_KIND_STRING || field->kind == FEMU_PS_PB_KIND_BYTES) {
+    slot->cap = (uint32_t)rust_byte_capacity(slot->cap, (uint32_t)slot->u.one.bytes.len);
   }
   if (field->card == FEMU_PS_PB_CARD_ONEOF) {
     oneof_select(msg, index);
@@ -487,9 +510,15 @@ static void map_normalize(femu_ps_pb_slot_t *slot) {
   if (slot->count < 2U) return;
   qsort(slot->u.entries, slot->count, sizeof(slot->u.entries[0]), entry_cmp);
   uint32_t kept = 0U;
+  uint32_t first_of_key = 0U;
   for (uint32_t i = 0U; i < slot->count; i++) {
     bool last_of_key = i + 1U == slot->count || slice_cmp(slot->u.entries[i].key, slot->u.entries[i + 1U].key) != 0;
-    if (last_of_key) slot->u.entries[kept++] = slot->u.entries[i];
+    if (last_of_key) {
+      /* Like HashMap::insert, keep the first allocation of an equal key and the last value. */
+      slot->u.entries[i].key_slack = slot->u.entries[first_of_key].key_slack;
+      slot->u.entries[kept++] = slot->u.entries[i];
+      first_of_key = i + 1U;
+    }
   }
   slot->count = kept;
   for (uint32_t i = 0U; i < kept; i++) slot->u.entries[i].seq = i;
@@ -758,6 +787,11 @@ bool femu_ps_pb_bool(const femu_ps_pb_msg_t *msg, uint32_t field) {
   return femu_ps_pb_i64(msg, field) != 0;
 }
 
+uint32_t femu_ps_pb_scalar_slack(const femu_ps_pb_msg_t *msg, uint32_t field) {
+  const femu_ps_pb_slot_t *slot = single_slot(msg, field, kind_is_bytes);
+  return slot != NULL && slot->cap > slot->u.one.bytes.len ? slot->cap - (uint32_t)slot->u.one.bytes.len : 0U;
+}
+
 femu_slice_t femu_ps_pb_str(const femu_ps_pb_msg_t *msg, uint32_t field) {
   const femu_ps_pb_slot_t *slot = single_slot(msg, field, kind_is_bytes);
   return slot != NULL ? slot->u.one.bytes : femu_slice_from_bytes(NULL, 0U);
@@ -882,7 +916,7 @@ bool femu_ps_pb_map_put_str(femu_arena_t *arena, femu_ps_pb_msg_t *msg, uint32_t
   femu_ps_pb_value_t v;
   memset(&v, 0, sizeof(v));
   v.bytes = value;
-  return slot != NULL && slot_push_entry(arena, slot, key, v);
+  return slot != NULL && slot_push_entry(arena, slot, key, v, 0U, 0U);
 }
 
 femu_ps_pb_msg_t *femu_ps_pb_map_put_sub(femu_arena_t *arena, femu_ps_pb_msg_t *msg, uint32_t field,
@@ -892,7 +926,7 @@ femu_ps_pb_msg_t *femu_ps_pb_map_put_sub(femu_arena_t *arena, femu_ps_pb_msg_t *
   femu_ps_pb_value_t v;
   memset(&v, 0, sizeof(v));
   v.msg = msg_new(arena, msg->desc->fields[field].sub);
-  if (v.msg == NULL || !slot_push_entry(arena, slot, key, v)) return NULL;
+  if (v.msg == NULL || !slot_push_entry(arena, slot, key, v, 0U, 0U)) return NULL;
   return v.msg;
 }
 

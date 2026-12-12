@@ -530,7 +530,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
       bool dup = femu_ps_attr_find(attrs, count, parts[i]) != NULL;
       if (!dup) attrs[count++] = (femu_ps_attr_t){parts[i], parts[i + 1U]};
     }
-    femu_ps_message_t msg = {parts[0], attrs, count, n % 2U == 0U && n > 0U ? parts[n - 1U] : parts[0]};
+    femu_ps_message_t msg = {parts[0], attrs, count, n % 2U == 0U && n > 0U ? parts[n - 1U] : parts[0], 0U};
     if (femu_ps_message_validate(&msg, &err)) {
       for (size_t i = 0U; i < count; i++) {
         FUZZ_REQUIRE(attrs[i].key.len > 0U && memchr(attrs[i].key.ptr, 0, attrs[i].key.len) == NULL);

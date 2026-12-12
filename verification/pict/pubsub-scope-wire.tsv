@@ -1,0 +1,10 @@
+Protocol	ScalarReplacement	MapReplacement
+rest0	absent	absent
+rest1	absent	absent
+rest2	absent	absent
+grpc	shrink	present
+grpc	grow	present
+grpc	grow	absent
+grpc	absent	absent
+grpc	absent	present
+grpc	shrink	absent

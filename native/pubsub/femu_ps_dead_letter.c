@@ -336,6 +336,8 @@ bool femu_ps_prepare_dead_letter_publication(femu_ps_registry_t *reg, const femu
     return femu_ps_fail(err, FEMU_PS_FAILED_PRECONDITION, "dead-letter forwarding authority is absent");
   }
   femu_ps_message_t message = forward->message->message;
+  /* Rust clones the data, ordering key and attributes, discarding spare capacity. */
+  message.reference_wire_slack = 0U;
   femu_ps_attr_t *attrs = NULL;
   if (femu_ps_dead_letter_iam_enforced(reg)) {
     /* The source's attributes, with the four source fields set (a source attribute of the same name is replaced). */

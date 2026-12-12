@@ -417,7 +417,7 @@ static bool ps1_msg_ok(const femu_ps_message_t *m) {
 static FEMU_TEST_NOINLINE void test_ps_1_message_limits(void) {
   static uint8_t big[10000002];
   memset(big, 'x', sizeof(big));
-  femu_ps_message_t m = {ps1_s("x"), NULL, 0U, ps1_s("")};
+  femu_ps_message_t m = {ps1_s("x"), NULL, 0U, ps1_s(""), 0U};
   CHECK(ps1_msg_ok(&m));
   m.data = ps1_b(big, 10000000U);
   CHECK(ps1_msg_ok(&m));
@@ -471,7 +471,7 @@ static FEMU_TEST_NOINLINE void test_ps_1_message_limits(void) {
 static FEMU_TEST_NOINLINE void test_ps_1_message_diagnostics(void) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
-  femu_ps_message_t m = {ps1_s(""), NULL, 0U, ps1_s("")};
+  femu_ps_message_t m = {ps1_s(""), NULL, 0U, ps1_s(""), 0U};
   CHECK(!femu_ps_message_validate(&m, &err));
   CHECK(ps1_msg_is(&err, "One or more messages in the publish request is empty. Each message must contain either "
                          "non-empty data, or at least one attribute."));
@@ -1187,7 +1187,7 @@ static FEMU_TEST_NOINLINE void test_ps_1_boundaries(void) {
 
   /* Attributes are reported in key byte order, a key that is a prefix of another first. */
   femu_ps_attr_t two[2] = {{ps1_s("googx"), ps1_s("")}, {ps1_s("goog"), ps1_s("")}};
-  femu_ps_message_t m = {ps1_s("x"), two, 2U, ps1_s("")};
+  femu_ps_message_t m = {ps1_s("x"), two, 2U, ps1_s(""), 0U};
   CHECK(!femu_ps_message_validate(&m, &err));
   CHECK(ps1_msg_is(&err, "The request contains an attribute key that is not valid (key=goog). Attribute keys must "
                          "be non-empty and must not begin with 'goog' (case-insensitive)."));

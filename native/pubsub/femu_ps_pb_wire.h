@@ -90,11 +90,13 @@ typedef struct {
   femu_slice_t key;
   femu_ps_pb_value_t value;
   uint32_t seq; /* insertion order, so the last of two equal keys wins */
+  uint32_t key_slack;   /* spare Rust string capacity at decode */
+  uint32_t value_slack; /* spare Rust string capacity at decode */
 } femu_ps_pb_entry_t;
 
 typedef struct {
   uint32_t count; /* repeated and map fields */
-  uint32_t cap;
+  uint32_t cap; /* list storage capacity, or Rust capacity for a decoded scalar string/bytes slot */
   bool set;      /* optional and oneof fields: present */
   bool unsorted; /* map fields: entries were appended since the last normalization */
   union {
@@ -183,6 +185,8 @@ bool femu_ps_pb_has(const femu_ps_pb_msg_t *msg, uint32_t field);
 int64_t femu_ps_pb_i64(const femu_ps_pb_msg_t *msg, uint32_t field);
 bool femu_ps_pb_bool(const femu_ps_pb_msg_t *msg, uint32_t field);
 /* String or bytes; the empty slice when unset. */
+/* Spare decoder capacity of a singular string or byte field. */
+uint32_t femu_ps_pb_scalar_slack(const femu_ps_pb_msg_t *msg, uint32_t field);
 femu_slice_t femu_ps_pb_str(const femu_ps_pb_msg_t *msg, uint32_t field);
 /* NULL when the message field is unset. */
 femu_ps_pb_msg_t *femu_ps_pb_sub(const femu_ps_pb_msg_t *msg, uint32_t field);

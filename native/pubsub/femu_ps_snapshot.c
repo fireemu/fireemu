@@ -75,6 +75,7 @@ uint64_t femu_ps_snapshot_shared_message_bytes(const femu_ps_stored_t *message) 
   const femu_ps_message_t *m = &message->message;
   uint64_t total = RUST_STORED_MESSAGE + 2U * RUST_USIZE + m->data.len + m->ordering_key.len;
   total = sat_add(total, femu_ps_snapshot_label_bytes(m->attrs, m->attr_count));
+  total = sat_add(total, m->reference_wire_slack);
   /* The reference count index owns one more copy of the id. */
   return sat_add(total, femu_ps_snapshot_string_bytes(message->message_id.len));
 }
