@@ -7,6 +7,43 @@ size_t nondet_size(void);
 uint8_t nondet_byte(void);
 int32_t nondet_order(void);
 
+/* The codec has its own bounded proof. Model its two outcomes after successful validation. */
+static bool decodable, room, called;
+static const uint8_t source[] = "YQ==", decoded[] = "a";
+
+bool femu_pwhash_base64_valid(femu_slice_t input) {
+  assert(input.ptr == source && input.len == 4U);
+  return decodable;
+}
+
+bool femu_pwhash_base64_decode(femu_slice_t input, femu_arena_t *arena, femu_slice_t *out) {
+  (void)arena;
+  assert(decodable && input.ptr == source && input.len == 4U && !called);
+  called = true;
+  if (room) *out = femu_slice_from_bytes(decoded, 1U);
+  return room;
+}
+
+static void check_import_bytes(bool strict) {
+  static const femu_pwhash_spec_t spec;
+  const femu_pwhash_spec_t *selected = &spec;
+  femu_slice_t data = {0};
+  static const char error[] = "bad";
+  decodable = nondet_bool();
+  room = nondet_bool();
+  const char *result = auth_batch_import_bytes(femu_slice_from_bytes(source, 4U), strict, error, NULL, &selected, &data);
+  assert(called == decodable);
+  if (decodable) {
+    assert(selected == &spec);
+    if (room) assert(result == NULL && data.ptr == decoded && data.len == 1U);
+    else assert(result != NULL && result[0] == 0);
+  } else if (strict) {
+    assert(result == error && selected == &spec);
+  } else {
+    assert(result == NULL && selected == NULL && data.ptr == source && data.len == 4U);
+  }
+}
+
 void proof_auth_batch_sanity(void) {
   bool strict = nondet_bool(), sanity = nondet_bool(), duplicates = nondet_bool(), overwrite = nondet_bool();
   assert(femu_auth_batch_check_key(0U, strict, sanity, duplicates, overwrite) ==
@@ -14,6 +51,7 @@ void proof_auth_batch_sanity(void) {
   assert(femu_auth_batch_check_key(1U, strict, sanity, duplicates, overwrite) == (!strict && sanity));
   assert(femu_auth_batch_check_key(2U, strict, sanity, duplicates, overwrite) == (!strict && !overwrite));
 
+  check_import_bytes(strict);
   bool encoded = nondet_bool();
   assert(femu_auth_batch_byte_mode(strict, encoded) == (encoded ? 0U : (strict ? 2U : 1U)));
 

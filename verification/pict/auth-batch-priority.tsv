@@ -54,3 +54,11 @@ Emulator	LiteralWrongSalt	None	Factor
 Emulator	LiteralSalt	Photo	Factor
 Emulator	LiteralWrongSalt	Photo	Factor
 Emulator	Literal	Photo	None
+Strict	MarkerSalt	None	None
+Exact	MarkerSalt	Display	None
+Strict	MarkerHash	Photo	None
+Emulator	MarkerHash	None	None
+Exact	MarkerHash	Disabled	Factor
+Emulator	MarkerSalt	Photo	Factor
+Strict	MarkerHash	Display	Factor
+Emulator	MarkerSalt	Disabled	Factor

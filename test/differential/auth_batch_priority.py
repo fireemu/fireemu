@@ -15,6 +15,8 @@ INPUT = {
     "RawControl": {"rawPassword": "\x01"},
     "HashType": {"passwordHash": 7},
     "EmptyHash": {"passwordHash": "", "salt": 7},
+    "MarkerHash": {"passwordHash": "fakeHash:other"},
+    "MarkerSalt": {"passwordHash": "YQ==", "salt": "fakeHash:other"},
     "SaltType": {"passwordHash": "YQ==", "salt": 7},
     "RawSaltType": {"rawPassword": "fixture", "salt": 7},
     "IgnoredHash": {"rawPassword": "fixture", "passwordHash": 7},

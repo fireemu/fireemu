@@ -46,3 +46,15 @@ Emulator	Literal	None	None
 Emulator	LiteralSalt	None	None
 Emulator	Literal	Disabled	None
 Emulator	LiteralWrongSalt	Display	None
+Emulator	LiteralSalt	Display	Factor
+Emulator	Literal	Display	Factor
+Emulator	LiteralSalt	Disabled	Factor
+Emulator	LiteralWrongSalt	Disabled	Factor
+Emulator	LiteralWrongSalt	None	Factor
+Emulator	LiteralSalt	Photo	Factor
+Emulator	LiteralWrongSalt	Photo	Factor
+Emulator	Literal	Photo	None
+Strict	MarkerSalt	None	None
+Exact	MarkerSalt	Display	None
+Strict	MarkerHash	Photo	None
+Emulator	MarkerHash	None	None
