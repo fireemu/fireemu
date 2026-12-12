@@ -6,6 +6,7 @@
 #endif
 
 #include "femu_functions.h"
+#include "femu_fn_clock.h"
 #include "femu_functions_control_test.h"
 #include "femu_functions_control_view.h"
 #include "femu_functions_task_lookup.h"
@@ -463,18 +464,9 @@ static femu_i128_t rt_mono_ns(void) {
   return femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
 }
 
-static int64_t rt_i128_to_epoch_ms(femu_i128_t inst) {
-  __int128 v = femu_i128_to_native(inst);
-  __int128 q = v / 1000000;
-  __int128 r = v % 1000000;
-  if (r < 0) q -= 1;
-  return (int64_t)q;
-}
-
 static uint64_t rt_now_virtual_ms(const femu_fn_runtime_t *rt) {
   femu_i128_t now = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
-  int64_t ms = rt_i128_to_epoch_ms(now);
-  return ms >= 0 ? (uint64_t)ms : 0ULL;
+  return femu_fn_clock_outbox_ms(rt_i128_to_epoch_ms(now));
 }
 
 static uint64_t rt_task_now_ms(const femu_fn_runtime_t *rt) {
@@ -4002,13 +3994,9 @@ static bool rt_cb_auth_stage_event(void *ctx, uint8_t auth_event_kind,
 
 static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
                                     const femu_fn_def_t *def,
-                                    int64_t sched_epoch_ms,
-                                    uint64_t now_ms, bool manual) {
-  femu_i128_t inst = femu_i128_from_sec_nanos(
-      sched_epoch_ms >= 0 ? (sched_epoch_ms / 1000) : ((sched_epoch_ms - 999) / 1000),
-      (uint32_t)((sched_epoch_ms % 1000 + 1000) % 1000) * 1000000U);
+                                    femu_fn_schedule_time_t schedule) {
   char rfc[FEMU_RFC3339_MAX_BYTES];
-  if (femu_format_rfc3339(inst, false, rfc, NULL) != FEMU_CLOCK_OK) {
+  if (femu_format_rfc3339(schedule.at, false, rfc, NULL) != FEMU_CLOCK_OK) {
     strcpy(rfc, "1970-01-01T00:00:00Z");
   }
   uint64_t trial_seq = rt->next_sched_event_seq + 1ULL;
@@ -4038,14 +4026,14 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
   uint64_t sequence = 0U;
   bool ok = !ce.oom &&
             femu_fn_outbox_enqueue(
-                &rt->outbox, def, "schedule", ev_id, ce.buf, ce.len, NULL, 0U, now_ms, &sequence);
+                &rt->outbox, def, "schedule", ev_id, ce.buf, ce.len, NULL, 0U, schedule.now_ms, &sequence);
   fn_db_free(&ce);
   if (sequence != 0U) {
     femu_fn_event_record_t *record = &rt->outbox.active[rt->outbox.active_count - 1U];
     record->causal_event_type = "google.cloud.scheduler.job.v1.executed";
-    record->causal_at = inst;
+    record->causal_at = schedule.at;
     record->ui_event_id = rt_ui_next_event(rt);
-    rt_causal_register(rt, record, manual);
+    rt_causal_register(rt, record, schedule.manual);
   }
   if (ok) rt->next_sched_event_seq = trial_seq;
   return ok;
@@ -4153,7 +4141,8 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
     if (settings.catch_up == FEMU_SCHED_CATCH_UP_LATEST) {
       int64_t latest;
       if (!rt_schedule_latest(&def->schedule, def->last_scheduled_ms, now_ms_i64, &latest) ||
-          rt_schedule_rejects_overlap(rt, def, overlap) || rt_enqueue_schedule_run(rt, def, latest, now_ms, false)) {
+          rt_schedule_rejects_overlap(rt, def, overlap) ||
+          rt_enqueue_schedule_run(rt, def, femu_fn_clock_due(latest, now_ms))) {
         def->last_scheduled_ms = now_ms_i64;
       } else {
         rt->catch_up_backlog_pending = true;
@@ -4181,7 +4170,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
         break;
       }
       if (!in_flight && !rt_schedule_rejects_overlap(rt, def, overlap) &&
-          !rt_enqueue_schedule_run(rt, def, next_ms, now_ms, false)) {
+          !rt_enqueue_schedule_run(rt, def, femu_fn_clock_due(next_ms, now_ms))) {
         more_due = true;
         retry_admission = true;
         break;
@@ -4199,7 +4188,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
     if (first == count) break;
     femu_fn_schedule_head_t *head = &heads[first];
     femu_fn_def_t *def = &rt->registry.defs[head->job];
-    if (!rt_enqueue_schedule_run(rt, def, head->at_ms, now_ms, false)) {
+    if (!rt_enqueue_schedule_run(rt, def, femu_fn_clock_due(head->at_ms, now_ms))) {
       retry_admission = true;
       break;
     }
@@ -6225,8 +6214,8 @@ static void rt_manual_run(femu_fn_runtime_t *rt, femu_conn_t *client_conn,
     fn_db_free(&answer);
     return;
   }
-  uint64_t now_ms = rt_now_virtual_ms(rt);
-  if (!rt_enqueue_schedule_run(rt, def, (int64_t)now_ms, now_ms, true)) {
+  femu_i128_t now = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
+  if (!rt_enqueue_schedule_run(rt, def, femu_fn_clock_manual(now))) {
     femu_server_send_conn_json(
         rt->srv,
         client_conn,

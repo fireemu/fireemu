@@ -118,8 +118,10 @@ def main():
         for case, want, got in zip(cases, expected, actual):
             source, now, stamp = case
             # Both fixture dates are winter dates in Los Angeles. Keep all nine digits outside datetime.
-            local = datetime.fromisoformat(stamp[:19]) - timedelta(hours=8)
-            callback = local.isoformat() + stamp[19:-1].rstrip("0") + "-08:00"
+            callback = stamp
+            if profile == "strict":
+                local = datetime.fromisoformat(stamp[:19]) - timedelta(hours=8)
+                callback = local.isoformat() + stamp[19:-1].rstrip("0") + "-08:00"
             assert want == (source, callback, stamp), (profile, now, want)
             assert got == want, (profile, now, want, got)
         print(profile, len(cases), "schedule timestamps matched")
