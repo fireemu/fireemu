@@ -860,11 +860,23 @@ static void test_rtdb_12_regex_guard(void) {
   optionals = rt12_repeat("^", "a?", 300U, "$");
   CHECK(strcmp(rt12_admit(optionals, false), "") == 0);
   free(optionals);
-  /* Sorting counts against the steps (eight comparisons to a step): wide classes under nested counts spend most
-     of their time sorting, and uncounted these took 4 to 6 s of CPU before the bound stopped them (the reference
-     answers the guard or does not answer). */
-  CHECK(strcmp(rt12_admit(".{1,20}{5,570}$", false), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
-  CHECK(strcmp(rt12_admit(".{1,50}{5,570}$", true), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
+  /* Counted children with a longest word must visit all its prefixes and a dead subset. */
+  CHECK(strcmp(rt12_admit(".{1,20}{5,570}$", false), guard) == 0);
+  CHECK(strcmp(rt12_admit(".{1,50}{5,570}$", true), guard) == 0);
+  CHECK(strcmp(rt12_admit(".(a|aa){5000}c", true), guard) == 0);
+  CHECK(strcmp(rt12_admit("b(a|aa){2500,5001}.$", true), guard) == 0);
+  CHECK(strcmp(rt12_admit("^[a-a]{5,4999}{1,5}$", false), guard) == 0);
+  CHECK(strcmp(rt12_admit("^([^\\W]\\DA*\\w*){5002}\\W$", false), guard) == 0);
+  CHECK(strcmp(rt12_admit("^(a+){5001,}$", false), guard) == 0);
+  CHECK(strcmp(rt12_admit("^(a*){5001,}$", false), "") == 0);
+  CHECK(strcmp(rt12_admit("^[b-a]{5001,}$", false), "") == 0);
+  /* A reduced work budget still distinguishes the proof from an expensive subset walk. */
+  femu_rtdb_rules_regex_debug_max_work(10000U);
+  CHECK(strcmp(rt12_admit("^(a|aa){2500}$", true), guard) == 0);
+  CHECK(strcmp(rt12_admit("^(a|aa){2499}$", true), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
+  CHECK(strcmp(rt12_admit("^(.+){5000}$", false), FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT) == 0);
+  CHECK(strcmp(rt12_admit("^(a+){5001,}$", false), guard) == 0);
+  femu_rtdb_rules_regex_debug_max_work(0U);
   /* Splitting a block of the minimization costs what moves, not the whole block: twenty long optional runs side by
      side are admitted, as the reference admits them in 0.2 s (scanning each block whole took 98 million steps). */
   char alternatives[512];

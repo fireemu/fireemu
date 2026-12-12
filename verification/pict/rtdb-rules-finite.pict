@@ -1,0 +1,7 @@
+Child: literal, wide, word, prefix, optional, empty, branch, loop, nullable-loop, disjoint
+Repeat: zero, noop, reverse, few, positive, at, past, open, open-large, max
+Fold: off, on
+
+IF [Repeat] IN {"at", "past", "max"} THEN [Child] IN {"literal", "wide", "word", "optional", "empty", "disjoint", "nullable-loop"};
+IF [Repeat] = "open-large" THEN [Child] IN {"literal", "wide", "word", "optional", "empty", "disjoint", "nullable-loop"};
+IF [Child] = "empty" THEN [Fold] = "off";
