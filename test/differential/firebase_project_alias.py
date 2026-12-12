@@ -1,0 +1,152 @@
+"""Compare the active project's ID for explicit Firebase settings and adjacent .firebaserc files."""
+import csv
+import json
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+import time
+
+from storage_declared_bucket import ALLOW
+
+TABLE = Path(__file__).resolve().parents[2] / "verification/pict/firebase-project-alias.tsv"
+FLAGS = {"named": "staging", "literal": "demo-literal", "default": "default"}
+PROJECTS = {"default": "demo-default", "staging": "demo-staging"}
+
+
+def settings(root, row, custom=None):
+    folder = root / "project with spaces"
+    folder.mkdir()
+    project = folder / "firebase.json"
+    cfg_dir = root / "config"
+    cfg_dir.mkdir()
+    cfg = cfg_dir / "fireemu.json"
+    # Both of these files are outside the Firebase project and must not participate.
+    for wrong in [root, cfg_dir]:
+        (wrong / ".firebaserc").write_text('{"projects":{"default":"demo-wrong","staging":"demo-wrong"}}')
+    (cfg_dir / "shadow.json").write_text("{}")
+    canonical = {"schemaVersion": 1, "appCheck": {"enabled": False}}
+    if row["Canonical"] != "absent":
+        value = {"set": "demo-conf", "nonString": 4}.get(row["Canonical"], row["Canonical"])
+        canonical["daemon"] = {"authProject": value}
+    if row["Source"] == "linked":
+        canonical["firebaseJson"] = "../project with spaces/firebase.json"
+    elif row["Source"] == "override":
+        canonical["firebaseJson"] = "shadow.json"
+    cfg.write_text(json.dumps(canonical))
+    args = ["--config", cfg]
+    if row["Source"] != "linked":
+        args.extend(["--firebase-json", project])
+    requested = FLAGS.get(row["Project"])
+    if requested is not None:
+        args.extend(["--project", requested])
+    alias = requested or "default"
+    mapping = row["Mapping"]
+    projects = {
+        "absent": {}, "empty": {}, "valid": PROJECTS, "self": {alias: alias},
+        "invalidProjects": [], "invalidSelected": {alias: 1},
+        "invalidUnused": {**PROJECTS, "unused": []}, "malformed": {},
+    }[mapping]
+    rc = {"projects": projects}
+    data = {}
+    if custom:
+        rc, data = custom
+    if mapping != "absent":
+        text = "{" if mapping == "malformed" else rc if isinstance(rc, str) else json.dumps(rc)
+        (folder / ".firebaserc").write_text(text)
+    project.write_text(json.dumps(data))
+    (folder / "allow.rules").write_text(ALLOW)
+    return args
+
+
+def observe(binary, reference, row, custom=None):
+    with tempfile.TemporaryDirectory(prefix="femu-project-") as tmp:
+        root = Path(tmp)
+        ready = root / "ready.json"
+        only = "auth,storage" if row["Service"] == "authStorage" else row["Service"]
+        args = [binary, "up", "--only", only, "--owner-stdin", "--ready-file", ready, "--http-port", "0",
+                "--firestore-port", "0", "--storage-port", "0", "--ui-port", "auto", *settings(root, row, custom)]
+        if reference:
+            args += ["--hub-port", "auto", "--logging-port", "0", "--eventarc-port", "0"]
+        log = root / "daemon.log"
+        with log.open("wb") as output:
+            child = subprocess.Popen(args, cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=output)
+            try:
+                deadline = time.monotonic() + 15
+                while not ready.exists():
+                    if child.poll() is not None:
+                        error = log.read_text(errors="replace")
+                        assert child.returncode > 0 and "Sanitizer" not in error and not ready.exists(), (binary, row)
+                        for key in ("daemon.authProject must be a string", "projects must be an object",
+                                    "must be a string", "does not parse",
+                                    "no .firebaserc", "storage is required"):
+                            if key in error:
+                                return ("rejected", key)
+                        return ("rejected", "other")
+                    assert time.monotonic() < deadline, (binary, row)
+                    time.sleep(.005)
+                return ("started", json.loads(ready.read_text())["projectId"])
+            finally:
+                child.stdin.close()
+                try:
+                    child.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                    raise
+                if child.returncode == 0:
+                    assert not ready.exists()
+
+
+def main(native, reference):
+    with TABLE.open() as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    errors = []
+    count = 0
+
+    def compare(row, custom=None, expected=None):
+        nonlocal count
+        rust = observe(reference, True, row, custom)
+        if expected is not None:
+            assert rust == expected, (row, rust, expected)
+        actual = observe(native, False, row, custom)
+        if rust != actual:
+            errors.append((row, rust, actual))
+        count += 1
+
+    for row in rows:
+        expected = None
+        if row["Canonical"] == "nonString":
+            expected = ("rejected", "daemon.authProject must be a string")
+        elif row["Mapping"] == "valid":
+            expected = ("started", PROJECTS.get(FLAGS.get(row["Project"], "default"), "demo-literal"))
+        compare(row, expected=expected)
+    alias = {"Mapping": "valid", "Source": "flag", "Project": "named", "Service": "auth", "Canonical": "set"}
+    for bad in ["", "p" * 64, "demo-x\x00extra", "demo-x\n", "-head", "tail-", "Capital"]:
+        compare(alias, ({"projects": {"staging": bad}}, {}), ("rejected", "other"))
+    compare(alias, ('{"a":1}\x00', {}), ("rejected", "does not parse"))
+    for invalid in ["", "bad-", "demo-x\x00extra", "x" * 64]:
+        compare({**alias, "Canonical": invalid}, expected=("started", "demo-staging"))
+        compare({**alias, "Canonical": invalid, "Mapping": "empty", "Project": "omitted"},
+                expected=("rejected", "other"))
+    rng = random.Random(793)
+    for length in (1, 7, 31, 63):
+        project_id = "".join(rng.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=length))
+        compare(alias, ({"projects": {"staging": project_id}}, {}), ("started", project_id))
+    compare(alias, ('{"projects":{"staging":"demo-old","staging":"demo-new"}}', {}), ("started", "demo-new"))
+    compare(alias, ({"projects": PROJECTS}, {"storage": {"rules": "allow.rules"}}), ("started", "demo-staging"))
+    targeted = {"storage": [{"target": "assets", "rules": "allow.rules"}]}
+    for service in ("auth", "storage"):
+        for project, source in [("demo-staging", "named"), ("demo-conf", "omitted")]:
+            row = {**alias, "Service": service, "Project": source}
+            rc = {"projects": {"staging": "demo-staging"},
+                  "targets": {project: {"storage": {"assets": ["primary.bucket"]}}}}
+            compare(row, (rc, targeted), ("started", project))
+            compare(row, ({"projects": rc["projects"], "targets": {}}, targeted))
+    assert not errors, (len(errors), errors[:5])
+    print(f"{count} explicit Firebase project resolutions match, including {len(rows)} PICT rows")
+
+
+if __name__ == "__main__":
+    main(*(Path(arg).resolve() for arg in sys.argv[1:]))
