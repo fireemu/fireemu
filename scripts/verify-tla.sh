@@ -339,6 +339,7 @@ schedule_tlc_violation CliAuthFileProviders reorder Ordered
 schedule_tlc AuthAttributeText "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthAttributeText drop Original
 schedule_tlc_violation AuthAttributeText stale Original
+schedule_tlc_violation AuthAttributeText priority ErrorOrder
 schedule_tlc AuthUpdatedSettings "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthUpdatedSettings drop Written
 schedule_tlc CliConfigNumber "$TLC_WORKERS_LIGHT"
@@ -349,6 +350,9 @@ schedule_tlc_violation FunctionsAwaitOptions order ValidationOrder
 schedule_tlc_violation FunctionsAwaitOptions resume ResumeOptions
 schedule_tlc_violation FunctionsAwaitOptions broker BrokerScope
 schedule_tlc_violation FunctionsAwaitOptions deadline DeadlineStatus
+schedule_tlc FunctionsNamedWait "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsNamedWait shared Settled
+schedule_tlc_violation FunctionsNamedWait live Settled
 schedule_tlc FunctionsEventTrace "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsEventTrace reuse TraceFresh
 schedule_tlc_violation FunctionsEventTrace leak TraceScope

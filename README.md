@@ -343,3 +343,5 @@ The verification driver runs the two CBMC program scan tests in order, alongside
 The live Functions task tests read complete awaitIdle replies and check the body length against Content-Length. The responses reached 25,176 bytes. Increasing the receive buffer from 16 to 64 KiB avoided repeated waits for EOF after a full buffer and reduced the task suite from 69.67 seconds to 6.09 seconds on the test machine.
 
 The three Storage capture harnesses share the production session lookup without including the HTTP server type. This keeps their inputs stable when unrelated server flags change. Generating the three SSA programs took 39.65 seconds before and 30.07 seconds after the change. All 1,152,910 normalized constraint lines matched after removing source locations and unused constants.
+
+The gRPC PartitionQuery comparison groups requests by server with curl's `--next` and `--fail-early`. Across 316 requests the median elapsed time fell from 2.56 to 0.37 seconds and CPU time from 1.91 to 0.24 seconds. The request bytes, status codes, messages and response frames matched across three runs of each implementation.
