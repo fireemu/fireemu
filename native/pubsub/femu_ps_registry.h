@@ -294,6 +294,8 @@ typedef struct femu_ps_scope_snapshot femu_ps_scope_snapshot_t;
 /* Captures resource state selected by `owns` (a stable predicate for the duration of the call). The caller serializes access to the registry. Returns NULL on allocation failure. */
 femu_ps_scope_snapshot_t *femu_ps_registry_capture_scope(const femu_ps_registry_t *reg, femu_ps_project_pred_t owns,
                                                          void *ctx, femu_ps_error_t *err);
+/* The 64-bit Rust reference's estimate for the captured Pub/Sub state, for session admission and reporting. */
+uint64_t femu_ps_scope_snapshot_retained_bytes(const femu_ps_scope_snapshot_t *capture);
 void femu_ps_scope_snapshot_free(femu_ps_scope_snapshot_t *capture);
 
 typedef struct femu_ps_scope_restore femu_ps_scope_restore_t;

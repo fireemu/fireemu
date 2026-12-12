@@ -6,6 +6,7 @@
 #define FEMU_TEST_SUITES_PS_SCOPE_REGISTRY(X) \
   X(test_ps_scope_registry_capture)          \
   X(test_ps_scope_registry_capture_oom)      \
+  X(test_ps_scope_registry_budget)           \
   X(test_ps_scope_registry_restore)          \
   X(test_ps_scope_registry_restore_oom)      \
   X(test_ps_scope_registry_restore_limit)    \
@@ -185,6 +186,79 @@ static FEMU_TEST_NOINLINE void test_ps_scope_registry_capture(void) {
     rows++;
   }
   CHECK(!ferror(table) && rows >= 9U);
+  fclose(table);
+}
+
+static void ps_scope_registry_budget_row(const char *attachment, const char *delivery, const char *holders, uint64_t expected) {
+  femu_ps_registry_t *reg = femu_ps_registry_new();
+  CHECK(reg != NULL);
+  const char *destination = PS_SCOPE_TOPIC;
+  if (strcmp(attachment, "external") == 0) destination = PS_SCOPE_FOREIGN;
+  if (strcmp(attachment, "long") == 0) destination = "projects/foreign-project-with-a-long-name/topics/long-name";
+  femu_ps_attr_t label = {ps_scope_registry_slice("label"), ps_scope_registry_slice("value")};
+  femu_ps_attr_t tag = {ps_scope_registry_slice("tag"), label.value};
+  femu_ps_topic_t topic = {.name = ps_scope_registry_slice(destination), .labels = &label, .label_count = 1U,
+                           .tags = &tag, .tag_count = 1U, .kms_key_name = ps_scope_registry_slice("kms")};
+  CHECK(femu_ps_registry_create_topic(reg, &topic, NULL));
+
+  femu_ps_attr_t push = {ps_scope_registry_slice("x-goog-version"), ps_scope_registry_slice("v1")};
+  femu_slice_t first = ps_scope_registry_slice(PS_SCOPE_SUB);
+  femu_ps_subscription_config_t sub = {
+      .name = first, .topic = topic.name, .ack_deadline_seconds = 10U, .labels = &label, .label_count = 1U,
+      .filter = ps_scope_registry_slice("attributes.class = \"fixture\""),
+      .push_endpoint = ps_scope_registry_slice("http://localhost/push"),
+      .push_attributes = &push, .push_attribute_count = 1U};
+  CHECK(femu_ps_registry_create_subscription(reg, &sub, NULL));
+  if (strcmp(holders, "fanout") == 0 || strcmp(holders, "shared") == 0) {
+    sub.name = ps_scope_registry_slice("projects/owned/subscriptions/other");
+    CHECK(femu_ps_registry_create_subscription(reg, &sub, NULL));
+  }
+
+  if (strcmp(delivery, "empty") != 0) {
+    femu_ps_attr_t attribute = {ps_scope_registry_slice("class"), ps_scope_registry_slice("fixture")};
+    femu_ps_message_t messages[] = {
+        {.data = ps_scope_registry_slice("data"), .ordering_key = ps_scope_registry_slice("order"),
+         .attrs = &attribute, .attr_count = 1U},
+        {.attrs = &attribute, .attr_count = 1U}};
+    CHECK(femu_ps_publish(reg, topic.name, messages, 2U, 100, NULL, NULL));
+  }
+  if (strcmp(delivery, "leased") == 0) {
+    femu_ps_pull_request_t request = {.max = 1U};
+    femu_ps_pull_result_t result;
+    femu_ps_pull_result_init(&result);
+    CHECK(femu_ps_pull(reg, first, &request, femu_ps_times_logical(100), &result, NULL));
+    CHECK(result.received_count == 1U);
+    femu_ps_pull_result_free(&result);
+  }
+  if (strcmp(holders, "shared") == 0 || strcmp(holders, "seek") == 0) {
+    CHECK(femu_ps_create_snapshot(reg, ps_scope_registry_slice(PS_SCOPE_SNAPSHOT), first, &label, 1U, 100, NULL, NULL));
+  }
+  if (strcmp(attachment, "detached") == 0) CHECK(femu_ps_registry_delete_topic(reg, topic.name, NULL));
+  if (strcmp(holders, "seek") == 0) CHECK(femu_ps_registry_delete_subscription(reg, first, NULL));
+
+  char scope[] = "one";
+  femu_ps_scope_snapshot_t *capture = femu_ps_registry_capture_scope(reg, ps_scope_registry_owns, scope, NULL);
+  CHECK(capture != NULL);
+  femu_ps_registry_free(reg);
+  CHECK(femu_ps_scope_snapshot_retained_bytes(capture) == expected);
+  femu_ps_scope_snapshot_free(capture);
+}
+
+static FEMU_TEST_NOINLINE void test_ps_scope_registry_budget(void) {
+  FILE *table = fopen("verification/pict/pubsub-scope-budget.expected.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL);
+  CHECK(strcmp(line, "Attachment\tDelivery\tHolders\tBytes\n") == 0);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char attachment[10], delivery[10], holders[10];
+    unsigned long long bytes;
+    CHECK(sscanf(line, "%9s %9s %9s %llu", attachment, delivery, holders, &bytes) == 4);
+    ps_scope_registry_budget_row(attachment, delivery, holders, bytes);
+    rows++;
+  }
+  CHECK(!ferror(table) && rows == 48U);
   fclose(table);
 }
 

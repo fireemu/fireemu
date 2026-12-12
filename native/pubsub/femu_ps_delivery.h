@@ -226,6 +226,8 @@ bool femu_ps_sub_is_outstanding(const femu_ps_sub_state_t *state, femu_slice_t a
 /* --- Snapshots and seek (femu_ps_snapshot.h) --- */
 
 struct femu_ps_snap_capture;
+/* Borrow the message at a valid log index for the duration of serialized access. */
+femu_ps_stored_t *femu_ps_sub_message_at(const femu_ps_sub_state_t *state, size_t index);
 /* `retained_messages` and `unacknowledged_message_ids` (subscription.rs:1226-1251): every entry in log order, and which
  * were not acknowledged. False when memory runs out (`out` is then empty). */
 bool femu_ps_sub_capture(const femu_ps_sub_state_t *state, struct femu_ps_snap_capture *out);
