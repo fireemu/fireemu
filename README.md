@@ -250,7 +250,7 @@ The adapter passes the configuration to `femu_cli up --config` and prints nothin
 
 ### Profiles and the configuration file
 
-When a Firebase project file is supplied explicitly or referenced from the main configuration, the CLI reads the adjacent `.firebaserc` to resolve project aliases and the default project, even with Storage disabled. The daemon uses the resulting project for Storage target mappings.
+When a Firebase project file is supplied explicitly or referenced from the main configuration, the CLI reads the adjacent `.firebaserc` to resolve project aliases and the default project, even with Storage disabled. Without a Firebase project file, the CLI checks the working directory for `.firebaserc`. The default project is `demo-app`. The daemon uses the selected project for Storage target mappings and publishes it as `projectId`, `environment.GCLOUD_PROJECT` and `environment.GOOGLE_CLOUD_PROJECT` in the ready file.
 
 The ready file lists the Auth and Firestore SDK endpoints only when selected. Auth shares the HTTP control endpoint. With Auth excluded, the control endpoint uses an available port. The conformance adapter clears inherited SDK endpoints for disabled services to isolate tests from other daemons. Rust's general-purpose exec command preserves those inherited values. The adapter comparison runs four independent rows at a time on OS-assigned ports. Its 33 cases took 9.82 seconds instead of 32.81 seconds on the development Mac, with identical output.
 

@@ -4609,7 +4609,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     return false;
   }
   if (cfg->ready_file != NULL && cfg->ready_file[0] != '\0') {
-    char desc[1536];
+    char desc[1536 + 2 * sizeof(srv->project_id) + 64];
     char product_env[FEMU_SERVER_MAX_PRODUCT_PORTS * 96U];
     if (!format_product_env(srv, cfg, product_env, sizeof(product_env))) {
       femu_server_destroy(srv);
@@ -4654,7 +4654,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     int na = auth ? snprintf(auth_env, sizeof(auth_env), ",\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\"", auth) : 0;
     int ne = fn ? snprintf(functions_env, sizeof(functions_env), ",\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:%u\"", fn) : 0;
     int nu = fn ? snprintf(functions_url, sizeof(functions_url), ",\"functionsUrl\":\"http://127.0.0.1:%u\"", fn) : 0;
-    /* Each nonempty fragment has its own leading comma. Skip exactly one, including for a single product. */
+    /* Each enabled product contributes a leading comma after the two project variables. */
     char env[sizeof(firestore_env) + sizeof(auth_env) + sizeof(storage_env) + sizeof(functions_env) +
              sizeof(product_env) + sizeof(appcheck_env)];
     int count = snprintf(env, sizeof(env), "%s%s%s%s%s%s",
@@ -4665,9 +4665,10 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       dn = snprintf(desc, sizeof(desc),
                     "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":null,"
                     "\"hostingSites\":[],\"uiUrl\":null%s,\"controlUrl\":\"http://127.0.0.1:%u\","
-                    "\"controlToken\":\"%s\",\"environment\":{%s}}",
+                    "\"controlToken\":\"%s\",\"environment\":{"
+                    "\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"%s}}",
                     (long)getpid(), srv->project_id, functions_url, (unsigned)srv->bound_http_port,
-                    srv->control_token, count > 0 ? env + 1 : env);
+                    srv->control_token, srv->project_id, srv->project_id, env);
     }
     wipe_bytes(env, sizeof(env));
     wipe_bytes(storage_env, sizeof(storage_env));

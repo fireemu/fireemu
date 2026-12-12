@@ -1,6 +1,6 @@
 ----------------------------- MODULE FirebaseProjectAlias -----------------------------
 EXTENDS TLC
-CONSTANTS SkipResolution, BindStale
+CONSTANTS SkipResolution, BindStale, PublishStale
 VARIABLES configured, requested, alias, target, storage, phase, project, bound, ready
 settings == <<configured, requested, alias, target, storage>>
 vars == <<settings, phase, project, bound, ready>>
@@ -31,7 +31,7 @@ Validate ==
 
 Publish ==
   /\ phase = "checked"
-  /\ phase' = "ready" /\ ready' = project
+  /\ phase' = "ready" /\ ready' = [id |-> project, gcloud |-> project, googleCloud |-> IF PublishStale THEN Fallback ELSE project]
   /\ UNCHANGED <<settings, project, bound>>
 
 Stop ==
@@ -41,9 +41,10 @@ Stop ==
 
 Next == Resolve \/ Validate \/ Publish \/ Stop
 Selection == /\ phase # "ready" => ready = "none"
-             /\ phase = "ready" => ready = Resolved /\ alias # "invalid"
+             /\ phase = "ready" => ready.id = Resolved /\ alias # "invalid"
+ProjectVariables == phase = "ready" => ready.id = ready.gcloud /\ ready.id = ready.googleCloud
 TargetAgreement == /\ phase \in {"checked", "ready"} => target = "none" \/ target = Resolved
                    /\ phase = "refused" => alias = "invalid" \/ (target # "none" /\ target # Resolved)
                    /\ bound # "none" => storage /\ bound = Resolved /\ bound = target
-                   /\ phase = "ready" /\ storage /\ target # "none" => bound = ready
+                   /\ phase = "ready" /\ storage /\ target # "none" => bound = ready.id
 =========================================================================================

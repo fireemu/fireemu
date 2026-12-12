@@ -278,6 +278,7 @@ schedule_tlc_violation ReentrantControl hold Callback
 schedule_tlc FirebaseProjectAlias "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirebaseProjectAlias skip Selection
 schedule_tlc_violation FirebaseProjectAlias stale TargetAgreement
+schedule_tlc_violation FirebaseProjectAlias env ProjectVariables
 schedule_tlc FsWebChannelCapacity "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelCapacity fullFirst DuplicateFirst
 schedule_tlc_violation FsWebChannelCapacity discard RetainReplies
