@@ -285,6 +285,7 @@ typedef struct {
   bool auth_disabled;
   uint16_t bound_http_port;
   uint16_t bound_firestore_port;
+  const char *firestore_index_file; /* Default database path borrowed from the CLI until server teardown, or NULL. */
   uint16_t bound_functions_port;
   uint16_t bound_storage_port; /* `0` while the Storage port is not open */
   size_t storage_buffered_body_bytes;

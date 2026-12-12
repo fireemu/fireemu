@@ -456,8 +456,10 @@ static void build_config(ui_buf_t *b, const femu_server_t *srv, const femu_json_
   put_addr(b, "databaseAddr", database_port, database_port != 0U);
   buf_putf(b, "\"databaseEnabled\":%s,\"edition\":\"standard\",", database_port != 0U ? "true" : "false");
   put_addr(b, "firestoreAddr", srv->bound_firestore_port, firestore);
-  buf_putf(b, "\"firestoreEnabled\":%s,\"firestoreIndexesFile\":null,\"firestoreMissingIndexesMode\":\"%s\",",
-           firestore ? "true" : "false", missing_indexes_mode(&srv->services.profile));
+  buf_putf(b, "\"firestoreEnabled\":%s,\"firestoreIndexesFile\":", firestore ? "true" : "false");
+  if (srv->firestore_index_file != NULL) buf_json_str(b, femu_slice_from_cstr(srv->firestore_index_file));
+  else buf_puts(b, "null");
+  buf_putf(b, ",\"firestoreMissingIndexesMode\":\"%s\",", missing_indexes_mode(&srv->services.profile));
   put_addr(b, "functionsAddr", srv->bound_functions_port, functions);
   buf_putf(b, "\"functionsClockDate\":\"real\",\"functionsConfigured\":%s,\"functionsSource\":null,", functions ? "true" : "false");
   buf_puts(b, "\"hostingAddr\":null,\"hostingServed\":false,");
