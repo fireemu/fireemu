@@ -266,6 +266,7 @@ harness verification/cbmc/verify_storage_entry.c proof_storage_entry 0 "" "--uns
 harness verification/cbmc/verify_auth_accounts_document.c proof_auth_accounts_document 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_auth_factor_year.c proof_auth_factor_year 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fn_message_data.c proof_fn_message_data 0 "" "--unsigned-overflow-check"
+harness verification/cbmc/verify_fn_message_ids.c proof_fn_message_ids 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_config_show_filter.c proof_config_show_filter 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_http_budget_target 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_chunk_progress 0 "" "--unwind 6 --unsigned-overflow-check"
