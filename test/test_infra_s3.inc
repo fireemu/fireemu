@@ -2173,12 +2173,20 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   CHECK(strcmp(errout, "femu_cli up: --only: \"database\" takes no `:main` qualifier; only `functions:<codebase>` and "
                        "`storage:<target>` do\n") == 0);
 
+  /* A single positive sign and arbitrary leading zeroes are valid even on a shadowed flag. */
+  const char *const k_decimal[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0",
+                                   "--database-port", "+1", "--pubsub-port", "+0000065535", "--tasks-port", "0000000",
+                                   "--database-port", "+000000", "--pubsub-port", "+0", "--ui-port", "+0000000",
+                                   "--only", "database,pubsub", "--ready-file", ready, "--owner-stdin", NULL};
+  CHECK(s3_cli_live(k_decimal, ready, text, sizeof(text), k_vars, ports, status, 2U) == 0);
+  CHECK(ports[0] != 0U && ports[1] != 0U && ports[0] != ports[1]);
+
   /* A port that is not a port stops the start. */
-  static const char *const k_bad_ports[] = {"", "x", "-1", "65536", "1.5", " 1", "1 ", "+1", "0x10", "999999", "12a"};
+  static const char *const k_bad_ports[] = {"", "x", "-1", "65536", "1.5", " 1", "1 ", "+", "++1", "-0", "+00065536", "0x10", "999999", "12a"};
   for (size_t i = 0U; i < sizeof(k_bad_ports) / sizeof(k_bad_ports[0]); i++) {
     for (int which = 0; which < 2; which++) {
       const char *flag = which == 0 ? "--database-port" : "--pubsub-port";
-      const char *const k_args[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", flag, k_bad_ports[i],
+      const char *const k_args[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", flag, k_bad_ports[i],
                                     "--owner-stdin", NULL};
       char want[128];
       CHECK(ci_run_cli(k_args, out, sizeof(out), errout, sizeof(errout)) == 2);
