@@ -1,0 +1,8 @@
+Profile	Time	Order
+Emulator	Below	After
+Strict	Above	Before
+Exact	Below	After
+Strict	Fraction	After
+Emulator	First	After
+Exact	Last	Before
+Strict	Normal	Before
