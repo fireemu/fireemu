@@ -23,7 +23,7 @@ static void *capture_malloc(size_t size) {
 #define malloc capture_malloc
 #include "../../native/store/femu_cow_btree.c"
 #undef malloc
-#include "../../native/io/femu_control_sessions.c"
+#include "../../native/io/femu_session_lookup.inc"
 #include "../../native/services/femu_session_scope.c"
 
 bool nondet_bool(void);
