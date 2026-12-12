@@ -1,11 +1,12 @@
 """Compare unary Firestore query subscriptions on public WebChannel and gRPC streams."""
 import argparse
 import csv
+import json
 import random
 from pathlib import Path
 
 from firestore_listen_filter import (
-    ADD, CURRENT, DOCUMENT, END, FIELD, ROOT, Subscription, change, commit, daemon, listen, query, record,
+    ADD, CURRENT, DOCUMENT, END, FIELD, ROOT, SELECTOR, Subscription, change, commit, daemon, listen, query, record, request,
 )
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/firestore-listen-unary.tsv"
@@ -71,6 +72,13 @@ def check_errors(binary, reference, profile):
     wrong_type = "unaryFilter.op must be a string or enum number"
     with daemon(binary, profile, reference) as ready:
         host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+        # REST shares this parser. Out-of-range integers fail before the semantic operator check.
+        where = {"unaryFilter": {"field": FIELD, "op": 2147483648}}
+        payload = json.dumps({"structuredQuery": {**SELECTOR, "where": where}})
+        status, _, reply = request(host, "POST", "/v1/" + ROOT + ":runQuery", payload)
+        assert status == 400 and json.loads(reply) == [
+            {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": wrong_type}}
+        ], (profile, status, reply)
         doc = {"n": {"nullValue": None}}
         at = commit(host, {DOCUMENT: doc})
         for transport in ("webchannel", "grpc"):
