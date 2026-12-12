@@ -518,6 +518,8 @@ schedule_tlc_violation AuthImportLastRefresh outside OutsideValuePresent
 schedule_tlc CliAuthEffectiveSettings "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthEffectiveSettings drop_named NamedKeepsInitialValues
 schedule_tlc_violation CliAuthEffectiveSettings drop_reset ResetKeepsLiveConfig
+schedule_tlc AuthBatchPrimaryPhones "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthBatchPrimaryPhones reject-shared RowsAgree
 schedule_tlc CliAuthPhoneOwners "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthPhoneOwners no-promotion OwnersAgree
 schedule_tlc_violation CliAuthPhoneOwners skip-extra AssignmentAgrees
