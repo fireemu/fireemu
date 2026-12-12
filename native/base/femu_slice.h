@@ -160,7 +160,8 @@ bool femu_utf8_validate(_array const uint8_t *text, size_t size)
 
 bool femu_utf8_utf16_units(_array const uint8_t *text, size_t size, _out size_t *out_units)
   _requires(text._length == size)
-  _ensures(return ==> *out_units <= size);
+  _ensures(*out_units <= size)
+  _ensures(return == (size == 0 || *out_units > 0));
 
 bool femu_is_dunder_reserved(_array const uint8_t *seg, size_t len)
   _requires(seg._length == len)
