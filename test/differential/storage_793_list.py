@@ -27,31 +27,64 @@ def observe(binary, reference, profile, rows):
                     time.sleep(.02)
                 host = json.loads(ready.read_text())["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
                 assert request(host, "PATCH", BASE, b'{"versioning":{"enabled":true}}', {"Content-Type": "application/json"})[0] == 200
+                def upload(name):
+                    status, _, body = request(host, "POST", f"/upload{BASE}/o?uploadType=media&name={quote(name, safe='')}", b"x")
+                    assert status == 200, body
+                    generations[json.loads(body)["generation"]] = len(generations)
+
+                def read_page(query, token=None):
+                    path = f"{BASE}/o?{query}"
+                    if token:
+                        path += f"&pageToken={quote(token, safe='')}"
+                    status, _, body = request(host, "GET", path)
+                    assert status == 200, body
+                    page = json.loads(body)
+                    token = page.get("nextPageToken")
+                    cursor = token
+                    if token and token.startswith("i:"):
+                        _, generation, name = token.split(":", 2)
+                        cursor = ("i", generations[generation], name)
+                    items = [(obj["name"], generations[obj["generation"]]) for obj in page.get("items", [])]
+                    return (page.get("prefixes", []), items, cursor), token
+
                 results = []
+                generations = {}
                 for i, row in enumerate(rows):
                     prefix = f"case{i}/"
-                    generations = {}
-                    def upload(name):
-                        status, _, body = request(host, "POST", f"/upload{BASE}/o?uploadType=media&name={quote(name, safe='')}", b"x")
-                        assert status == 200, body
-                        generations[json.loads(body)["generation"]] = len(generations)
+                    if row["Leading"] == "yes":
+                        upload(prefix + "a")
                     for _ in range({"none": 0, "one": 1, "two": 2}[row["Markers"]]):
                         upload(prefix + "dir/")
                     upload(prefix + "dir/child")
                     upload(prefix + "z")
                     query = f"prefix={quote(prefix, safe='')}&delimiter=%2F&versions={'true' if row['Versions'] == 'yes' else 'false'}&includeTrailingDelimiter={'true' if row['Trailing'] == 'yes' else 'false'}&maxResults={1 if row['Page'] == 'one' else 1000}"
+                    if row["Filter"] == "offset":
+                        query += "&startOffset=" + quote(prefix + "dir/child", safe="")
+                    elif row["Filter"] == "glob":
+                        query += "&matchGlob=" + quote(prefix + "{a,dir/child,z}", safe="")
                     pages, token = [], None
                     for _ in range(10):
-                        status, _, body = request(host, "GET", f"{BASE}/o?{query}" + (f"&pageToken={quote(token, safe='')}" if token else ""))
-                        assert status == 200, body
-                        page = json.loads(body)
-                        pages.append((page.get("prefixes", []), [(o["name"], generations[o["generation"]]) for o in page.get("items", [])]))
-                        token = page.get("nextPageToken")
+                        page, token = read_page(query, token)
+                        pages.append(page)
                         if not token:
                             break
                     else:
                         raise AssertionError("listing did not terminate")
                     results.append(pages)
+                if profile == "strict":
+                    changes = (("ab/", "xy", "/"), ("ab/dir/", "xy", "/dir/"), ("ab/", "é", "/"),
+                               ("aé/", "xy", "/"), ("é/", "字字", "/"))
+                    for i, (old, new, suffix) in enumerate(changes):
+                        base = f"switch{i}/"
+                        upload(base + "a")
+                        upload(base + old)
+                        upload(base + new + suffix + "child")
+                        query = "versions=true&maxResults=1&prefix="
+                        first, token = read_page(query + quote(base, safe=""))
+                        assert token and token.startswith("i:") and token.endswith(":" + base + old), first
+                        next_query = query + quote(base + new, safe="") + "&delimiter=%2F&includeTrailingDelimiter=true"
+                        second, _ = read_page(next_query, token)
+                        results.append((first, second))
                 return results
             finally:
                 child.stdin.close()
@@ -70,8 +103,10 @@ def main():
     for profile in ("emulator", "strict"):
         selected = [row for row in rows if row["Profile"] == profile]
         expected, actual = observe(rust, True, profile, selected), observe(native, False, profile, selected)
-        assert expected == actual, [(row, left, right) for row, left, right in zip(selected, expected, actual) if left != right]
-    print(f"{len(rows)} GCS listing cases match")
+        assert len(expected) == len(actual)
+        for i, (left, right) in enumerate(zip(expected, actual)):
+            assert left == right, (profile, selected[i] if i < len(selected) else f"changed query {i - len(selected)}", left, right)
+    print(f"{len(rows)} GCS listing cases and 5 cursor changes match")
 
 
 if __name__ == "__main__":

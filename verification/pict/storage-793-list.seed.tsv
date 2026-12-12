@@ -1,5 +1,8 @@
-Profile	Versions	Trailing	Markers	Page
-strict	yes	yes	two	one
-strict	yes	yes	two	all
-strict	no	yes	one	one
-emulator	yes	yes	two	one
+Profile	Versions	Trailing	Markers	Page	Leading	Filter
+strict	yes	yes	two	one	no	none
+strict	yes	yes	two	all	no	none
+strict	no	yes	one	one	no	none
+emulator	yes	yes	two	one	no	none
+strict	yes	yes	two	one	yes	none
+strict	yes	yes	two	one	yes	offset
+strict	yes	yes	two	one	yes	glob

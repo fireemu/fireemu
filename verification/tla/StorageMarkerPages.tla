@@ -1,12 +1,12 @@
 -------------------------- MODULE StorageMarkerPages --------------------------
 EXTENDS Naturals, Sequences, FiniteSets
-CONSTANT N
+CONSTANTS N, RepeatPrefix
 VARIABLES cursor, seen, prefixCount
 vars == <<cursor, seen, prefixCount>>
 Init == /\ cursor = 1 /\ seen = {} /\ prefixCount = 0
 Next == /\ cursor <= N
         /\ seen' = seen \cup {cursor}
-        /\ prefixCount' = prefixCount + IF cursor = 1 THEN 1 ELSE 0
+        /\ prefixCount' = prefixCount + IF cursor = 1 \/ RepeatPrefix THEN 1 ELSE 0
         /\ cursor' = cursor + 1
 Done == /\ cursor = N + 1 /\ UNCHANGED vars
 Spec == Init /\ [][Next \/ Done]_vars

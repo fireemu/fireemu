@@ -3,3 +3,5 @@ Versions: yes, no
 Trailing: yes, no
 Markers: none, one, two
 Page: one, all
+Leading: yes, no
+Filter: none, offset, glob

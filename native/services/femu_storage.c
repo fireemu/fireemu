@@ -12,6 +12,7 @@
 #include "femu_storage_versions.h"
 #include "femu_storage_glob.h"
 #include "femu_storage_pal.h"
+#include "femu_storage_marker_pal.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -6004,8 +6005,7 @@ static bool se_listed_json(se_ctx_t *c, femu_slice_t bucket, const se_gcs_scan_e
 }
 
 /* A versions listing in either profile orders entries by name then generation and uses typed cursor tokens.
- * Strict filters names by offsets and glob before folding; for a live listing the strict trailing delimiter
- * option can emit the object named like its prefix in the same page entry. */
+ * Strict filters names by offsets and glob before folding. A trailing delimiter marker shares the first slot with its prefix. */
 static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions) {
   femu_slice_t prefix = femu_slice_from_cstr(""), delimiter = femu_slice_from_cstr(""), raw, token, pattern;
   (void)se_q(c, "prefix", &prefix);
@@ -6047,7 +6047,10 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions) {
   if (entries == NULL) return se_oom(c);
   size_t count = 0U, li = 0U, oi = 0U;
   femu_slice_t last_prefix = femu_slice_from_bytes(NULL, 0U);
-  if (versions && trailing && has_token && !cursor.prefix) last_prefix = se_fold(cursor.name, prefix, delimiter);
+  if (versions && trailing && has_token && !cursor.prefix && prefix.len < cursor.name.len &&
+      femu_utf8_step(cursor.name.ptr, cursor.name.len, prefix.len) != 0U) {
+    last_prefix = se_fold(cursor.name, prefix, delimiter);
+  }
   bool resume = has_token && !versions && token.len >= prefix.len && memcmp(token.ptr, prefix.ptr, prefix.len) == 0;
   while (li < live.count || oi < old.count) {
     se_found_t f;
@@ -6065,11 +6068,12 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions) {
     }
     if (versions && has_token && se_before_cursor(&f, &cursor)) continue;
     femu_slice_t folded = se_fold(f.name, prefix, delimiter);
-    bool marker = trailing && folded.ptr != NULL && femu_slice_eq(f.name, folded);
-    bool seen_prefix = folded.ptr != NULL && last_prefix.ptr != NULL && femu_slice_eq(last_prefix, folded);
-    if (folded.ptr != NULL && !marker && seen_prefix) continue;
-    se_gcs_scan_entry_t e = {folded.ptr != NULL ? folded : f.name, folded.ptr != NULL && !seen_prefix,
-                             marker, f.generation, f.noncurrent};
+    /* Rust prepends the current request prefix to the folded cursor suffix. All candidates already carry this prefix. */
+    size_t n = femu_storage_marker_span(last_prefix.len, folded.len, prefix.len);
+    bool seen = n != 0U && memcmp(last_prefix.ptr + prefix.len, folded.ptr + prefix.len, n) == 0;
+    bool emit_prefix, marker;
+    if (!femu_storage_marker_slot(folded.ptr != NULL, trailing, f.name.len == folded.len, seen, &emit_prefix, &marker)) continue;
+    se_gcs_scan_entry_t e = {folded.ptr != NULL ? folded : f.name, emit_prefix, marker, f.generation, f.noncurrent};
     if (resume && femu_slice_cmp(e.key, token) < 0) continue;
     last_prefix = folded;
     entries[count++] = e;
