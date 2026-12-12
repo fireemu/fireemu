@@ -588,6 +588,8 @@ schedule_tlc FirestorePipelineBatch "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestorePipelineBatch nocut Bound
 schedule_tlc FirestorePipelineLimit "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestorePipelineLimit extra Bound
+schedule_tlc VerifyAllSchedule "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation VerifyAllSchedule early Joined
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
 if [ -n "$TLC_SHARED_CACHE" ]; then
