@@ -1,0 +1,7 @@
+Transport: webchannel, grpc
+Profile: emulator, strict
+Initial: match, different, missing
+Field: integer, string, nested
+Operator: name, number
+Order: implicit, ascending
+IF [Transport] = "grpc" THEN [Operator] = "number";
