@@ -5,7 +5,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "femu_functions.h"
 #include "femu_server.h"
 
 #define FEMU_FN_MAX_HTTP_PROXIES 16U

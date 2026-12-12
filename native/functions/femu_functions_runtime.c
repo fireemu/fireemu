@@ -5,6 +5,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
+#include "femu_functions.h"
 #include "femu_functions_runtime.h"
 #include "femu_functions_worker_logs.h"
 #include "femu_functions_ui_history.h"
