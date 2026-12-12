@@ -1,0 +1,14 @@
+// Compile only the two JVM policies. No Android runtime or Firebase client is needed.
+buildscript {
+    repositories { mavenCentral { metadataSources { gradleMetadata(); mavenPom() } } }
+    dependencies { classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0' }
+}
+apply plugin: 'org.jetbrains.kotlin.jvm'
+
+repositories { mavenCentral { metadataSources { gradleMetadata(); mavenPom() } } }
+dependencies { testImplementation 'junit:junit:4.13.2' }
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }

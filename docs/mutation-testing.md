@@ -126,3 +126,14 @@ The Test World helpers under `sdks/` use the targeted-mutation implementation of
 
 The Swift run passes `--timeout-as-killed` because a mutant that never accepts the ready file makes the lifecycle tests wait for the startup timeout. A survivor that no test can tell apart (for example the exact instant of a deadline) carries a `tmt:ignore` comment with its reason on the line above; do not add one for a survivor a test could kill.
 
+## Android smoke policies (Kotlin)
+
+With JDK 21 and curl, run the following command from the repository root in a credential-free environment.
+
+```sh
+./tools/sdk-smoke-android/mutation.sh
+```
+
+The script downloads [targeted-mutation-kotlin 0.3.7](https://github.com/t-k/targeted-mutation-kotlin/releases/tag/v0.3.7) and verifies its SHA-256. To reuse a downloaded release, set `TMT_KOTLIN_JAR` to the path of `targeted-mutation-kotlin-0.3.7-all.jar`. The same checksum applies. The Gradle wrapper and Maven dependencies also need network access on a cold cache.
+
+Two independent campaigns exercise the endpoint host selection, port bounds and capture groups in `EndpointGuard`, then the key and status checks in `CaseReport`. Each campaign requires a nonempty selection and test reachability. Investigate surviving edits or timeouts before accepting a change. The temporary JVM project uses the Android tool's dependency verification metadata. It includes only the two policies and their JUnit tests, so it needs no Android SDK, emulator or Firebase connection.

@@ -22,6 +22,10 @@ Build fireemu from the same checkout with `cargo build --locked -p fireemu` firs
 
 Each invocation creates one disposable AVD, caps it at 2 GiB and 2 cores, starts an isolated ADB server and selects only that emulator serial. Boot has a 3-minute deadline; the backend/client has a 12-minute outer deadline and each case has a 30-second deadline. The launcher monitors its owned process tree against an 8 GiB RSS limit and stops owned processes by verified PID and command. It removes the AVD and preserves local diagnostics under `build/diagnostics`. Only the sanitized JSON files under `reports` should be uploaded or shared; raw logs can contain local paths and fixture identities.
 
+## Kotlin mutation tests
+
+Run `./mutation.sh` with JDK 21 to exercise `EndpointGuard` and `CaseReport` against `GuardTest` and `CaseReportTest`. This local check runs separately from the instrumented client smoke. See the [mutation testing guide](../../docs/mutation-testing.md#android-smoke-policies-kotlin) for prerequisites and scope.
+
 ## Required cases
 
 | Product | Assertions |
