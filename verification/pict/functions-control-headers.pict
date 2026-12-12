@@ -1,0 +1,5 @@
+Route: history, logs, status, trailing, other, nested
+Session: default, named, missing
+Method: GET, POST
+Query: none, added
+Client: direct, page, permitted
