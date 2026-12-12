@@ -2926,10 +2926,8 @@ static bool cfg_artifact_write_settings(femu_slice_t project, const femu_json_va
                                         femu_arena_t *arena, femu_slice_t *out) {
   if (!cj_is_obj(members)) return false;
   if (members->u.object_val.count == 0U) return true;
-  /* The private tenant marker is derived on import. Rebuild it and check the entire stored object before publication. */
+  /* The private tenant marker is derived on import. */
   const femu_json_val_t *raw = cj_setc(arena, members, kAllowTenants, NULL);
-  const femu_json_val_t *restored = cfg_artifact_restore_members(project, raw, arena);
-  if (!femu_json_value_eq(members, restored)) return false;
   const femu_json_val_t *record = cj_setc(arena, NULL, "configMembers", raw);
   const femu_json_val_t *doc = cj_setc(arena, NULL, "namespaces", cj_arr(arena, NULL, 0U));
   doc = cj_setc(arena, doc, "project", record);
@@ -2937,7 +2935,10 @@ static bool cfg_artifact_write_settings(femu_slice_t project, const femu_json_va
   doc = cj_setc(arena, doc, "version", cj_int(arena, 2));
   if (arena->allocation_failed) return false;
   *out = cj_text(arena, doc);
-  return out->ptr != NULL;
+  /* The sidecar envelope adds a level of nesting. Check the actual bytes with the startup parser before replacing any file. */
+  femu_auth_artifact_project_t restored = {0};
+  return out->ptr != NULL && femu_auth_artifact_read_settings(project, *out, arena, &restored) &&
+         femu_json_value_eq(members, restored.members);
 }
 
 bool auth_config_reply_invalid_project(femu_arena_t *arena,

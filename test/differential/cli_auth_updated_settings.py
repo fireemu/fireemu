@@ -141,6 +141,43 @@ def refusals(root, initial, native, portctl):
     assert "unsupported Auth project settings edited during the run" in (folder / "daemon.log").read_text()
 
 
+def publication_limits(root, initial, native, portctl):
+    folder = root / "bounds"
+    folder.mkdir()
+    cfg, source = folder / "fireemu.json", folder / "source"
+    profile(cfg, "Emulator")
+    write_seed(source, initial, "Absent")
+    flags = ["--import", str(source), "--export-on-exit"]
+    settings = source / SIDECAR
+    # The notification starts at depth three under project.configMembers. The store document is one level shallower.
+    value = True
+    for _ in range(61):
+        value = {"child": value}
+    with running(native, False, cfg, flags, portctl) as address:
+        request(address, ADMIN + "?updateMask=notification", {"notification": value})
+    assert json.loads(settings.read_text()) == envelope({"notification": value})
+    before = snapshot(source)
+    with running(native, False, cfg, flags, portctl, exit_codes=(1,)) as address:
+        request(address, ADMIN + "?updateMask=notification", {"notification": {"child": value}})
+    assert snapshot(source) == before
+    assert "unsupported Auth project settings" in (folder / "daemon.log").read_text()
+
+    # A valid file at the import limit must remain intact when an edit would make its successor too large.
+    document = envelope({"notification": {"defaultLocale": ""}})
+    limit = 128 * 1024
+    padding = limit - len(json.dumps(document, separators=(",", ":")))
+    document["project"]["configMembers"]["notification"]["defaultLocale"] = "x" * padding
+    settings.write_text(json.dumps(document, separators=(",", ":")))
+    with running(native, False, cfg, flags, portctl):
+        pass
+    assert settings.stat().st_size == limit and json.loads(settings.read_text()) == document
+    before = snapshot(source)
+    with running(native, False, cfg, flags, portctl, exit_codes=(1,)) as address:
+        request(address, ADMIN + "?updateMask=" + TENANT, {"multiTenant": {"allowTenants": True}})
+    assert snapshot(source) == before
+    assert "exceed the supported file size" in (folder / "daemon.log").read_text()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True)
@@ -166,6 +203,7 @@ def main():
                         for slot, engine in enumerate(engines)]
             assert restored[0] == restored[1], (case, restored)
         refusals(root, initial, engines[1][0], args.portctl)
+        publication_limits(root, initial, engines[1][0], args.portctl)
     print(f"Auth project edits matched in {len(cases)} rows including cross-import and refusal checks")
 
 
