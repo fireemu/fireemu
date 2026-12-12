@@ -6538,8 +6538,9 @@ static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   femu_structured_query_t q_oom;
   memset(&q_oom, 0, sizeof(q_oom));
   q_oom.collection_id = femu_slice_from_cstr("scores");
-  femu_fs_doc_t *qdocs = NULL;
-  size_t qcnt = 0U;
+  femu_fs_doc_t previous_doc = {0};
+  femu_fs_doc_t *qdocs = &previous_doc;
+  size_t qcnt = 1U;
   CHECK(femu_fs_run_query(&svc,
                           femu_slice_from_cstr("p1"),
                           femu_slice_from_cstr("(default)"),
@@ -6550,6 +6551,7 @@ static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
                           &tight,
                           &qdocs,
                           &qcnt) == FEMU_SVC_ERR_OOM);
+  CHECK(qdocs == NULL && qcnt == 0U);
   CHECK(femu_fs_run_query(&svc, femu_slice_from_cstr("p1"), femu_slice_from_cstr("(default)"), &q_oom, NULL,
                           true, now, &arena, NULL, &qcnt) == FEMU_SVC_ERR_INVALID_ARGUMENT);
 
