@@ -20,13 +20,15 @@ function requireStockDifference(log, exitCode) {
   requireMatch(exitCode === 1, `unexpected stock storage probe exit ${exitCode}`);
   const summaries = [...log.matchAll(/^(\d+) storage-probe failure\(s\):$/gm)];
   const markers = [...log.matchAll(/^- (.+)$/gm)];
-  const rows = [...log.matchAll(/^- (.+): parity drift\n  matrix: (.+)\n  run:    (.+)$/gm)];
+  const rows = [...log.matchAll(/^- (.+): (?:parity drift|documented divergence drifted from its recorded fireemu value\n  documents: (.+))\n  matrix: (.+)\n  run:    (.+)$/gm)];
   requireMatch(summaries.length === 1 && Number(summaries[0][1]) === differences.size &&
     markers.length === differences.size && sameIds(rows.map((row) => row[1]), differences.keys()),
   "stock storage probe did not report exactly the reviewed differences");
-  for (const [, key, recorded, observed] of rows) {
+  for (const [, key, documents, recorded, observed] of rows) {
     const expected = differences.get(key);
-    requireMatch(isDeepStrictEqual(JSON.parse(recorded), expected.official) &&
+    const documented = expected.status === "documented-divergence";
+    requireMatch(documents === expected.documents &&
+      isDeepStrictEqual(JSON.parse(recorded), documented ? expected.fireemu : expected.official) &&
       isDeepStrictEqual(JSON.parse(observed), expected.rust), `stock storage probe reported different values: ${key}`);
   }
 }
@@ -51,8 +53,14 @@ export function auditStorageProbe({ matrix, observed, log, exitCode }) {
       const value = actual.steps[step.id];
       const difference = differences.get(key);
       if (difference) {
-        requireMatch(step.status === "parity" && isDeepStrictEqual(step.value, difference.official),
-          `official storage recording changed: ${key}`);
+        requireMatch(step.status === difference.status, `reviewed storage classification changed: ${key}`);
+        if (step.status === "documented-divergence") {
+          requireMatch(step.documents === difference.documents && isDeepStrictEqual(step.fireemu, difference.fireemu),
+            `documented storage divergence changed: ${key}`);
+          requireMatch(isDeepStrictEqual(step.oracle, difference.official), `official storage recording changed: ${key}`);
+        } else {
+          requireMatch(isDeepStrictEqual(step.value, difference.official), `official storage recording changed: ${key}`);
+        }
         requireMatch(isDeepStrictEqual(value, difference.rust), `storage probe differs from the reviewed Rust response: ${key}`);
         reviewed++;
       } else {
@@ -81,6 +89,10 @@ function main([directory, code]) {
   writeFileSync(files("result.json"), JSON.stringify({ ...result, stockExit: Number(code), allowance }, null, 2) + "\n");
   console.log(`storage-probe ok: ${result.checked} checks, ${result.recordedMatches} unchanged expectations, ${result.reviewed} reviewed Rust matches against differing official recordings`);
   for (const row of differences.values()) {
+    if (row.status === "documented-divergence") {
+      console.log(`  ${keyOf(row)}: Rust ${row.rust.events.length} events, recorded fireemu ${row.fireemu.events.length}, official recording ${row.official.events.length}`);
+      continue;
+    }
     const rustMeta = row.rust.headers["x-goog-metadatageneration"];
     const officialMeta = row.official.headers["x-goog-metadatageneration"];
     const metadata = rustMeta === officialMeta ? "" : `, metageneration Rust ${rustMeta}, official ${officialMeta}`;
