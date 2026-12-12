@@ -48,6 +48,10 @@ def cases(rows, profile):
         yield "query", {"compositeFilter": {"op": "AND", "filters": filters}}
     yield "aggregate", {"unaryFilter": {"field": FIELDS["alias"], "op": "is_null"}}
     yield "query", {"unaryFilter": {"field": {"fieldPath": "x", "field_path": "n"}, "op": "IS_NULL"}}
+    # A later parse error must still be reported after a valid unary filter, including in an aggregation.
+    for shape in ("cursor", "aggregateCursor"):
+        for op in ("BAD", "IS_NULL"):
+            yield shape, {"unaryFilter": {"field": FIELDS["path"], "op": op}}
     yield "wrongShape", None
     yield "query", {"unaryFilter": {"field": FIELDS["path"], "op": "IS_NULL"}}
 
@@ -64,9 +68,11 @@ def exercise(host, shape, where):
     if shape == "composite":
         where = {"compositeFilter": {"op": "AND", "filters": [where]}}
     body = {"structuredQuery": {"from": [{"collectionId": "items"}], "where": where}}
-    if shape == "aggregate":
+    if shape in ("cursor", "aggregateCursor"):
+        body["structuredQuery"]["startAt"] = False
+    if shape in ("aggregate", "aggregateCursor"):
         body = {"structuredAggregationQuery": {**body, "aggregations": [{"alias": "total", "count": {}}]}}
-    method = "runAggregationQuery" if shape == "aggregate" else "runQuery"
+    method = "runAggregationQuery" if "structuredAggregationQuery" in body else "runQuery"
     return request(host, "POST", DOCS + ":" + method, body)
 
 
