@@ -282,6 +282,13 @@ schedule_tlc FsWebChannelCapacity "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelCapacity fullFirst DuplicateFirst
 schedule_tlc_violation FsWebChannelCapacity discard RetainReplies
 schedule_tlc_violation FsWebChannelCapacity lose PreserveAllocation
+schedule_tlc ListenRefresh "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ListenRefresh Overbook Credit
+schedule_tlc_violation ListenRefresh Reorder Ordered
+schedule_tlc_violation ListenRefresh Leak Retained
+schedule_tlc StorageUploadType "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageUploadType late RuleInput
+schedule_tlc_violation StorageUploadType stale FinalizedType
 schedule_tlc ControlPortPick "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ControlPortPick admit Fresh
 schedule_tlc_violation ControlPortPick drop Retained
