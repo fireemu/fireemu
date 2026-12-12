@@ -1382,7 +1382,7 @@ static int cmd_up(int argc, char **argv) {
     }
     if (!apply_up_config(argv[i + 1], &cfg, &owned)) {
       up_owned_free(&owned);
-      return 2;
+      return 1;
     }
     config_path = argv[i + 1];
     i++;
