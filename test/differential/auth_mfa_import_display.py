@@ -18,6 +18,7 @@ VALUES = {"Null": None, "Empty": "", "Number": 7, "Bool": False, "Array": [], "O
 
 
 def cases():
+    yield "Strict", "Valid", "Overwrite", TEXT | {"displayName": "desk\tA"}
     with (ROOT / "verification/pict/auth-mfa-import-display.tsv").open() as table:
         rows = list(csv.DictReader(table, delimiter="\t"))
     for row in rows:
@@ -59,7 +60,7 @@ def exercise(engine, reference, config, mode, rows, portctl):
         users.append(user)
     users.append({"localId": "after"})
 
-    with running(engine, reference, config, [], portctl) as address:
+    with running(engine, reference, config, ["--storage-port", "0"], portctl) as address:
         status, response = request(address, ":batchCreate", {"users": old})
         assert status == 200 and not response.get("error"), response
         status, response = request(address, ":batchCreate", {"users": users, "allowOverwrite": True})
