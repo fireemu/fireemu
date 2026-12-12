@@ -56,6 +56,7 @@ static inline size_t femu_config_note_next(_array const uint8_t *bytes, size_t l
 #include "femu_appcheck_fields.h"
 #include "femu_appcheck_text.h"
 #include "femu_appcheck_toml.h"
+#include "femu_toml_tables.h"
 #include "femu_appcheck_metadata_pal.h"
 #include "femu_ps_error.h"
 #include "femu_config_number.h"
@@ -2315,6 +2316,8 @@ static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const femu_slice_t *
         return NULL;
       }
       node_append(cur, next);
+    } else if (femu_toml_visit_row(next->kind == TOML_TABLE_ARRAY, i + 1U < count, next->last != NULL)) {
+      next = next->last;
     } else if (next->kind != TOML_TABLE) {
       char name[256];
       key_name(parts, i + 1U, name, sizeof(name));
@@ -2594,28 +2597,37 @@ static bool toml_serialize(const toml_node_t *table, toml_buf_t *out) {
   return true;
 }
 
-/* Each registration has its own key namespace. Keep the array in declaration order. */
-static bool toml_appcheck_app(toml_t *t, toml_node_t *root, const femu_slice_t *parts, size_t at,
-                              toml_node_t **current) {
-  toml_node_t *parent = toml_walk(t, root, parts, 1U, at);
+/* Array entries have independent keys and preserve declaration order. */
+static bool toml_append_table(toml_t *t, toml_node_t *root, const femu_slice_t *parts, size_t count,
+                              size_t at, toml_node_t **current) {
+  toml_node_t *parent = toml_walk(t, root, parts, count - 1U, at);
   if (parent == NULL) return false;
-  toml_node_t *apps = node_child(parent, parts[1]);
-  if (apps != NULL && apps->kind != TOML_TABLE_ARRAY) {
-    return toml_fail_at(t, at, "appCheck.apps is already defined");
+  femu_slice_t key = parts[count - 1U];
+  toml_node_t *array = node_child(parent, key);
+  if (array != NULL && array->kind != TOML_TABLE_ARRAY) {
+    char name[256];
+    key_name(parts, count, name, sizeof(name));
+    return toml_fail_at(t, at, "%s is already defined", name);
   }
-  toml_node_t *app = node_new(t, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
-  if (app == NULL) return toml_fail_at(t, at, "out of memory");
-  if (apps == NULL) {
-    apps = node_new(t, parts[1], TOML_TABLE_ARRAY);
-    if (apps == NULL) return toml_fail_at(t, at, "out of memory");
-    node_append(parent, apps);
+  toml_node_t *row = node_new(t, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
+  if (row == NULL) return toml_fail_at(t, at, "out of memory");
+  if (array == NULL) {
+    array = node_new(t, key, TOML_TABLE_ARRAY);
+    if (array == NULL) return toml_fail_at(t, at, "out of memory");
+    node_append(parent, array);
   }
-  node_append(apps, app);
-  *current = app;
+  node_append(array, row);
+  *current = row;
   return true;
 }
 
-/* Open a named table once or append a new App Check registration. */
+static bool toml_table_array_path(const femu_slice_t *parts, size_t count) {
+  if (count == 2U) return femu_appcheck_toml_path(parts[0].ptr, parts[0].len, parts[1].ptr, parts[1].len);
+  return count == 3U && femu_slice_eq(parts[0], femu_slice_from_cstr("auth")) &&
+         femu_slice_eq(parts[1], femu_slice_from_cstr("mfa")) &&
+         femu_slice_eq(parts[2], femu_slice_from_cstr("providerConfigs"));
+}
+
 static bool toml_header(toml_t *t, toml_node_t *root, toml_node_t **current) {
   size_t at = t->pos;
   bool array = toml_peek(t, 1U) == '[';
@@ -2624,12 +2636,12 @@ static bool toml_header(toml_t *t, toml_node_t *root, toml_node_t **current) {
   size_t count = 0U;
   if (!toml_key(t, parts, &count)) return false;
   if (array) {
-    if (count != 2U || !femu_appcheck_toml_path(parts[0].ptr, parts[0].len, parts[1].ptr, parts[1].len)) {
+    if (!toml_table_array_path(parts, count)) {
       return toml_fail_at(t, at, "arrays of tables are not supported");
     }
     if (toml_peek(t, 0U) != ']' || toml_peek(t, 1U) != ']') return toml_fail_at(t, t->pos, "expected ]]");
     t->pos += 2U;
-    return toml_end_of_line(t) && toml_appcheck_app(t, root, parts, at, current);
+    return toml_end_of_line(t) && toml_append_table(t, root, parts, count, at, current);
   }
   if (toml_peek(t, 0U) != ']') return toml_fail_at(t, t->pos, "expected ]");
   t->pos++;

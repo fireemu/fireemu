@@ -19,7 +19,7 @@ static void check_rows(void) {
   toml_t parser = {0};
   toml_node_t root = {.kind = TOML_TABLE};
   toml_node_t *current = &root;
-  bool ok = toml_appcheck_app(&parser, &root, path, 0U, &current);
+  bool ok = toml_append_table(&parser, &root, path, 2U, 0U, &current);
   assert(ok == (capacity >= 3U) && parser.failed != ok);
   if (!ok) {
     assert(current == &root && (root.first == NULL || root.first->first == NULL));
@@ -30,7 +30,7 @@ static void check_rows(void) {
   assert(apps->kind == TOML_TABLE_ARRAY && apps->first == first && first == apps->last);
   toml_node_t one = {.key = femu_slice_from_cstr("i"), .kind = TOML_VALUE, .value_json = femu_slice_from_cstr("1")};
   node_append(first, &one);
-  ok = toml_appcheck_app(&parser, &root, path, 0U, &current);
+  ok = toml_append_table(&parser, &root, path, 2U, 0U, &current);
   assert(ok == (capacity == 4U) && parser.failed != ok);
   assert(apps->first == first && first->first == &one && first->last == &one);
   if (!ok) {
@@ -100,7 +100,7 @@ static void check_conflict(toml_kind_t kind) {
   toml_node_t *current = &root;
   used = 0U;
   capacity = 4U;
-  assert(!toml_appcheck_app(&parser, &root, path, 0U, &current));
+  assert(!toml_append_table(&parser, &root, path, 2U, 0U, &current));
   assert(parser.failed && current == &root && old.first == NULL && used == 0U);
 
   toml_t ordinary = {0};

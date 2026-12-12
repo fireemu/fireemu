@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Format: inline, dotted, child
+Window: zero, middle, high, over
+Quote: plain, basic, literal
