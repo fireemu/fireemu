@@ -48,13 +48,18 @@ def cases():
         "_1", "1_", "1_.0", "1._0", "1e_2", "1e+_2", "1.2_", "1e2_", "1.", ".1", "1e", "1e+",
         "1.0.0", "1e2e3", "+", "-", "-9223372036854775809", "18446744073709551615",
         "18446744073709551616", "0x10000000000000000", str(2**127), str(2**128 - 1), str(2**128),
-        str(-(2**127)), str(-(2**127) - 1),
+        str(-(2**127)), str(-(2**127) - 1), "", "+-1", "-+1", "++1", "--1", "NaN", "+INF", "-Inf", "nanx",
+        "0a", "09", "e1", "1._", "1e_", "1e_9", "1e_a", "1e+_", "1.0e", "0b1_2", "0o7_8", "0x+1", "0x1-1",
     ):
         yield document("httpPort", token)
 
     for token in ("0x1", "0b1", "0o1", "+1", "1.0", "1e0"):
         yield f"schemaVersion = {token}\n[daemon]\nhttpPort = 8_080\n", "daemon.httpPort"
     yield "schemaVersion = 1\n[daemon]\nhttpPort = [0x1, -inf]\n", "daemon.httpPort"
+
+    yield 'schemaVersion = 1\n"x." = [nan]\ny = { k = [42] }\n', "daemon.httpPort"
+    yield 'schemaVersion = 1\n"α" = 1__2\n', "daemon.httpPort"
+    yield 'schemaVersion = 1\na = nan\nb = [nan, -inf]\n', "daemon.httpPort"
 
     rng = random.Random(793)
     for _ in range(36):

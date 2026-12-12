@@ -789,7 +789,49 @@ static const ci_toml_case_t k_ci_toml_edges[] = {
     {"a = 0x1_", NULL, "t.toml:1:8: `_` may only go between digits, expected nothing"},
     {"a = 1.0e+", NULL, "t.toml:1:10: invalid exponent, expected digits"},
     {"a = +0b1", NULL, "t.toml:1:5: integers with a radix cannot be signed, expected nothing"},
+    {"a = 0", "{\"a\":0}", NULL},
+    {"a = 09", NULL, "t.toml:1:5: unexpected leading zero, expected nothing"},
+    {"a = 0a", NULL, "t.toml:1:5: string values must be quoted, expected literal string"},
+    {"a = e1", NULL, "t.toml:1:5: string values must be quoted, expected literal string"},
+    {"a = ", NULL, "t.toml:1:5: string values must be quoted, expected literal string"},
+    {"a = ++1", NULL, "t.toml:1:6: redundant numeric sign, expected nothing"},
+    {"a = -Inf", NULL, "t.toml:1:6: invalid float, expected `inf`"},
+    {"a = NaN", NULL, "t.toml:1:5: invalid float, expected `nan`"},
+    {"a = 1.0_", NULL, "t.toml:1:8: `_` may only go between digits, expected nothing"},
+    {"a = 1e0_", NULL, "t.toml:1:8: `_` may only go between digits, expected nothing"},
+    {"a = 1.0e", NULL, "t.toml:1:9: invalid exponent, expected digits"},
+    {"a = 1e_9", NULL, "t.toml:1:7: `_` may only go between digits, expected nothing"},
+    {"a = 1e_a", NULL, "t.toml:1:7: invalid exponent, expected digits"},
+    {"a = 1e_", NULL, "t.toml:1:7: invalid exponent, expected digits"},
+    {"a = 1._", NULL, "t.toml:1:7: invalid fraction, expected digits"},
+    {"a = 0b1_2", NULL, "t.toml:1:9: invalid binary number"},
+    {"a = 0o7_8", NULL, "t.toml:1:9: invalid octal number"},
+    {"a = 0x1-1", NULL, "t.toml:1:8: invalid hexadecimal number"},
+    {"a = 170141183460469231731687303715884105728", NULL,
+     "t.toml:1:5: invalid type: integer `170141183460469231731687303715884105728` as u128, expected any valid TOML value"},
+    {"schemaVersion = 1\n\"x.\" = [nan]\ny = { k = [42] }", NULL, "\"x.\"[0]: non-finite TOML numbers are not supported"},
     {"a = 1e309", NULL, "t.toml:1:5: floating-point number overflowed"},
+    {"a = +1e2", "{\"a\":1e2}", NULL},
+    {"a = -1E-1", "{\"a\":-1E-1}", NULL},
+    {"a = 1e+_2", NULL, "t.toml:1:8: `_` may only go between digits, expected nothing"},
+    {"a = 1._2", NULL, "t.toml:1:7: `_` may only go between digits, expected nothing"},
+    {"a = 1.", NULL, "t.toml:1:7: invalid fraction, expected digits"},
+    {"a = .1", NULL, "t.toml:1:5: invalid mantissa, expected digits"},
+    {"a = 1e2e3", NULL, "t.toml:1:8: invalid float, expected nothing"},
+    {"a = 0X1", NULL, "t.toml:1:5: radix must be lowercase, expected `0x`"},
+    {"a = 0b", NULL, "t.toml:1:5: integer number overflowed"},
+    {"a = 0b2", NULL, "t.toml:1:7: invalid binary number"},
+    {"a = 0o8", NULL, "t.toml:1:7: invalid octal number"},
+    {"a = 0xG", NULL, "t.toml:1:7: invalid hexadecimal number"},
+    {"a = 0x+1", NULL, "t.toml:1:7: unexpected sign, expected nothing"},
+    {"a = 0x1_00000000_00000000_00000000_00000000", NULL, "t.toml:1:5: integer number overflowed"},
+    {"a = 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", NULL,
+     "t.toml:1:5: invalid type: integer `340282366920938463463374607431768211455` as u128, expected any valid TOML value"},
+    {"a = -170141183460469231731687303715884105728", NULL,
+     "t.toml:1:5: invalid type: integer `-170141183460469231731687303715884105728` as i128, expected any valid TOML value"},
+    {"schemaVersion = 1\na = nan\nb.x = [inf, -inf, 2]\nc = 42", NULL, "b.x[1]: non-finite TOML numbers are not supported"},
+    {"schemaVersion = 1\n\"x.y\" = { k = +nan }", NULL, "\"x.y\".k: non-finite TOML numbers are not supported"},
+    {"a = inf", NULL, "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)"},
     {"a = 1 ", "{\"a\":1}", NULL},
     {"a = 1 # c", "{\"a\":1}", NULL},
     {"a = 1 b", NULL, "t.toml:1:7: expected the end of the line"},
@@ -822,23 +864,23 @@ static FEMU_TEST_NOINLINE void test_compat_infra_toml_edges(void) {
 
   /* The reader stays inside the slice it is given: every case, and every case of the main table, reads the same
    * when the byte after the slice is not a NUL but text that would change the answer. */
-  static const char k_poisons[] = {'X', ' ', '\n', '"', ']', '}', '1', '_', '\r', '#'};
+  static const char k_poisons[][3] = {"XX", "  ", "\n\n", "\"\"", "]]", "}}", "11", "__", "\r\r", "##",
+                                      "ee", "xx", "++", "--", "_1", "+1", "-1"};
   for (size_t table = 0U; table < 2U; table++) {
     const ci_toml_case_t *cases = table == 0U ? k_ci_toml : k_ci_toml_edges;
     size_t count = table == 0U ? sizeof(k_ci_toml) / sizeof(k_ci_toml[0]) : sizeof(k_ci_toml_edges) / sizeof(k_ci_toml_edges[0]);
     for (size_t i = 0U; i < count; i++) {
       size_t n = strlen(cases[i].toml);
-      for (size_t pi = 0U; pi < sizeof(k_poisons); pi++) {
+      for (size_t pi = 0U; pi < sizeof(k_poisons) / sizeof(k_poisons[0]); pi++) {
         uint8_t *copy = (uint8_t *)malloc(n + 2U);
         CHECK(copy != NULL);
         memcpy(copy, cases[i].toml, n);
-        copy[n] = (uint8_t)k_poisons[pi];
-        copy[n + 1U] = (uint8_t)k_poisons[pi];
+        memcpy(copy + n, k_poisons[pi], 2U);
         femu_slice_t json;
         char err[256] = {0};
         bool ok = femu_config_toml_to_json(femu_slice_from_bytes(copy, n), "t.toml", &arena, &json, err, sizeof(err));
         if (ok != (cases[i].json != NULL) || (!ok && strcmp(err, cases[i].error) != 0)) {
-          fprintf(stderr, "poisoned toml %zu/%zu '%c': %s\n", table, i, k_poisons[pi], ok ? "(accepted)" : err);
+          fprintf(stderr, "poisoned toml %zu/%zu '%s': %s\n", table, i, k_poisons[pi], ok ? "(accepted)" : err);
         }
         CHECK(ok == (cases[i].json != NULL));
         if (!ok) CHECK(strcmp(err, cases[i].error) == 0);

@@ -2348,21 +2348,32 @@ static bool toml_integer(toml_t *t, toml_buf_t *out, size_t at, size_t first, ui
   return true;
 }
 
+/* A missing digit group takes precedence over a leading separator when there are no digits at all. */
+static bool toml_float_digits(toml_t *t, size_t *cursor, const char *part) {
+  size_t first = *cursor;
+  size_t i = femu_toml_digits_end(t->s, t->pos, first, 10U);
+  if (i == first) {
+    size_t k = first;
+    while (k < t->pos && t->s[k] == '_') ++k;
+    if (k == t->pos || femu_toml_digit(t->s[k]) >= 10U) {
+      return toml_fail_at(t, first, "invalid %s, expected digits", part);
+    }
+  }
+  if (i < t->pos && t->s[i] == '_') return toml_separator_error(t, i);
+  *cursor = i;
+  return true;
+}
+
 /* A fraction or exponent always denotes a float. Preserve that lexical marker, including on negative zero. */
 static bool toml_float(toml_t *t, toml_buf_t *out, size_t at, size_t i) {
   if (t->s[i] == '.') {
-    size_t first = ++i;
-    i = femu_toml_digits_end(t->s, t->pos, first, 10U);
-    if (i < t->pos && t->s[i] == '_') return toml_separator_error(t, i);
-    if (i == first) return toml_fail_at(t, i, "invalid fraction, expected digits");
+    ++i;
+    if (!toml_float_digits(t, &i, "fraction")) return false;
   }
   if (i < t->pos && (t->s[i] == 'e' || t->s[i] == 'E')) {
     ++i;
     if (i < t->pos && (t->s[i] == '+' || t->s[i] == '-')) ++i;
-    size_t first = i;
-    i = femu_toml_digits_end(t->s, t->pos, first, 10U);
-    if (i < t->pos && t->s[i] == '_') return toml_separator_error(t, i);
-    if (i == first) return toml_fail_at(t, i, "invalid exponent, expected digits");
+    if (!toml_float_digits(t, &i, "exponent")) return false;
   }
   if (i != t->pos) return toml_fail_at(t, i, "invalid float, expected nothing");
   size_t offset = out->len;
@@ -2381,16 +2392,19 @@ static bool toml_float(toml_t *t, toml_buf_t *out, size_t at, size_t i) {
 static bool toml_number(toml_t *t, toml_buf_t *out, size_t at) {
   const uint8_t *s = t->s;
   size_t end = t->pos;
-  bool negative = at < end && s[at] == '-';
-  size_t first = at;
-  if (first < end && (negative || s[first] == '+')) ++first;
+  if (at == end) return toml_fail_at(t, at, "string values must be quoted, expected literal string");
+  bool negative = s[at] == '-';
+  size_t first = at + (negative || s[at] == '+');
+  if (first == end) return toml_fail_at(t, at, "string values must be quoted, expected literal string");
+  if (s[first] == '+' || s[first] == '-') return toml_fail_at(t, first, "redundant numeric sign, expected nothing");
   if (end - first == 3U && (memcmp(s + first, "nan", 3U) == 0 || memcmp(s + first, "inf", 3U) == 0)) {
     /* TOML has no null. A temporary marker lets us report the full key after parsing all tables. */
     t->nonfinite = true;
     tb_puts(out, "null");
     return true;
   }
-  if (first == end) return toml_fail_at(t, at, "string values must be quoted, expected literal string");
+  if (s[first] == 'i' || s[first] == 'I') return toml_fail_at(t, first, "invalid float, expected `inf`");
+  if (s[first] == 'n' || s[first] == 'N') return toml_fail_at(t, first, "invalid float, expected `nan`");
   if (s[first] == '.') return toml_fail_at(t, at, "invalid mantissa, expected digits");
   uint32_t radix = 10U;
   if (s[first] == '0' && end - first >= 2U) {
@@ -2412,13 +2426,21 @@ static bool toml_number(toml_t *t, toml_buf_t *out, size_t at) {
   }
   size_t i = femu_toml_digits_end(s, end, first, radix);
   if (i == end) return toml_integer(t, out, at, first, radix, negative);
-  if (s[i] == '_') return toml_separator_error(t, i);
   if (radix != 10U) {
-    if (s[i] == '+' || s[i] == '-') return toml_fail_at(t, i, "unexpected sign, expected nothing");
-    return toml_fail_at(t, i, "invalid %s number", radix == 2U ? "binary" : radix == 8U ? "octal" : "hexadecimal");
+    if (i == first && (s[i] == '+' || s[i] == '-')) return toml_fail_at(t, i, "unexpected sign, expected nothing");
+    for (size_t k = i; k < end; ++k) {
+      if (s[k] != '_' && femu_toml_digit(s[k]) >= radix) {
+        return toml_fail_at(t, k, "invalid %s number", radix == 2U ? "binary" : radix == 8U ? "octal" : "hexadecimal");
+      }
+    }
+    return toml_separator_error(t, i);
   }
+  if (s[i] == '_') return toml_separator_error(t, i);
   if (i > first && (s[i] == '.' || s[i] == 'e' || s[i] == 'E')) return toml_float(t, out, at, i);
-  return toml_fail_at(t, at, "unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)");
+  if (s[i] == '-' || s[i] == ':') {
+    return toml_fail_at(t, at, "unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)");
+  }
+  return toml_fail_at(t, at, "string values must be quoted, expected literal string");
 }
 
 static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
