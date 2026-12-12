@@ -140,6 +140,8 @@ By default, `make verify-cbmc` sends selected expensive proofs to CaDiCaL when i
 
 On macOS arm64 with CBMC 6.11.0, the RTDB regex table lookup proved all 2,715 properties in 2.04 seconds with CaDiCaL 3.1.0 and in 2.96 seconds with Kissat 4.0.4. The earlier run of that same proof with MiniSAT was stopped after 38 minutes and had no verdict at that point. The selected solver uses the same checked properties, source, safety flags, and unwind bound.
 
+The Pub/Sub single-topic capture proof uses `--paths lifo` to explore each branch separately. With CBMC 6.11.0 on macOS arm64, a merged-path run was still expanding the empty message tables after 180 seconds. The separate paths proved all 7,494 properties in 35.42 seconds with the original unwind bound of 12. A one-byte accounting error and an excessive loop each failed the proof.
+
 ### Reusing verified CBMC results across worktrees
 
 After the source worktree completes `make verify-cbmc` with the current verifier, seed a new worktree on the same machine with its recorded successful proofs.
