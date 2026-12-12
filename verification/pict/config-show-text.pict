@@ -1,0 +1,4 @@
+Profile: emulator, strict, exact
+Filter: all, explicit, changed
+Scope: default, appcheck, all, storage
+Origin: defaults, direct, shadow, overlay
