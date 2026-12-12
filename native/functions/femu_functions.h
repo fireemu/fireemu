@@ -338,10 +338,10 @@ typedef struct {
 } femu_fn_def_t;
 
 /* Strict Gen1 jobs inherit the deployment zone only when the manifest omits it or sets it to null. */
-static inline bool femu_fn_schedule_default_pacific(bool strict, uint8_t generation, bool unset)
-  _ensures(return == (strict && generation == 1 && unset))
+static inline bool femu_fn_schedule_default_pacific(bool strict, uint8_t generation, bool unset, bool configured)
+  _ensures(return == (strict && generation == 1 && unset && !configured))
 {
-  return strict && generation == 1U && unset;
+  return strict && generation == 1U && unset && !configured;
 }
 
 /* The console includes deployment defaults but omits the scheduler's internal UTC fallback. */
@@ -367,6 +367,7 @@ bool femu_fn_registry_load_manifest_json(femu_fn_registry_t *reg,
                                          size_t err_cap);
 bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
                                   bool configured_manifest, bool production_defaults, bool strict,
+                                  const char *default_zone,
                                   const char *manifest_json,
                                   size_t manifest_len,
                                   const char *default_bucket,

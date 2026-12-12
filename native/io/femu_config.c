@@ -1,5 +1,21 @@
 #include "femu_config.h"
 
+/* The bundled lookup uses C strings, so the complete byte sequence must fit and contain no NUL. */
+static inline bool femu_config_zone_input(_array const uint8_t *text, size_t len)
+  _requires(text._length == len)
+  _ensures(return ==> len > 0 && len < 64)
+{
+  if (len == 0U || len >= 64U) return false;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(text._length == len && i <= len)
+  {
+    if (text[i] == 0U) return false;
+    i = i + 1U;
+  }
+  return true;
+}
+
 bool femu_config_release_number(_array const uint8_t *text, size_t len)
   _requires(text._length == len)
   _ensures(len < 5 ==> !return)
@@ -52,6 +68,7 @@ static inline size_t femu_config_note_next(_array const uint8_t *bytes, size_t l
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_tzdb_bundle.h"
 #include "femu_appcheck.h"
 #include "femu_appcheck_fields.h"
 #include "femu_appcheck_text.h"
@@ -325,6 +342,33 @@ static bool read_unimplemented_section(cfg_ctx_t *c, const femu_json_val_t *root
   return true;
 }
 
+static bool read_scheduler_zone(cfg_ctx_t *c, const femu_json_val_t *value) {
+  if (value == NULL) return true;
+  if (value->kind != FEMU_JSON_STRING) return cfg_fail(c, "scheduler.defaultTimeZone must be a time zone name");
+  const femu_slice_t name = value->u.str_val;
+  char zone[sizeof(c->cfg->scheduler.default_time_zone)];
+  _Static_assert(sizeof(zone) == 64U, "The zone input bound must match the scheduler buffer");
+  if (femu_config_zone_input(name.ptr, name.len)) {
+    memcpy(zone, name.ptr, name.len);
+    zone[name.len] = 0;
+    const uint8_t *bytes;
+    size_t length;
+    if (strcmp(zone, "Factory") != 0 && femu_tzdb_lookup(zone, &bytes, &length)) {
+      memcpy(c->cfg->scheduler.default_time_zone, zone, name.len + 1U);
+      return true;
+    }
+  }
+  static const char prefix[] = "scheduler.defaultTimeZone: unknown time zone ";
+  if (c->detail != NULL) {
+    femu_ps_buf_str(c->detail, prefix);
+    femu_ps_buf_debug_str(c->detail, name.ptr, name.len);
+    return false;
+  }
+  char quoted[160];
+  debug_quote(name, quoted, sizeof(quoted));
+  return cfg_fail(c, "%s%s", prefix, quoted);
+}
+
 static bool read_scheduler(cfg_ctx_t *c, const femu_json_val_t *root) {
   const femu_json_val_t *section = member(root, "scheduler");
   if (section == NULL) return true;
@@ -363,7 +407,8 @@ static bool read_scheduler(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
     scheduler->max_catch_up_runs = (uint32_t)cap->u.int64_val;
   }
-  static const char *const implemented[] = {"overlap", "catchUp", "maxCatchUpRuns"};
+  if (!read_scheduler_zone(c, member(section, "defaultTimeZone"))) return false;
+  static const char *const implemented[] = {"overlap", "catchUp", "maxCatchUpRuns", "defaultTimeZone"};
   note_unimplemented(c, "scheduler", section, implemented, COUNT_OF(implemented));
   return true;
 }

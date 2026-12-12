@@ -33,7 +33,7 @@ def schedules(binary, reference, root):
     return {entry["name"]: entry["trigger"] for entry in body["functions"]}
 
 
-def compare(root, profile, source, rows, native, reference, sdk):
+def compare(root, profile, source, rows, native, reference, sdk, configured=None):
     (root / "node_modules").symlink_to(sdk, target_is_directory=True)
     (root / "package.json").write_text('{"name":"schedule-zone","main":"index.cjs"}')
     (root / "index.cjs").write_text(FIXTURE)
@@ -51,12 +51,13 @@ def compare(root, profile, source, rows, native, reference, sdk):
             definition["generation"] = 1 if generation == "v1" else 2
         definitions.append(definition)
         default = "America/Los_Angeles" if generation == "v1" and profile == "strict" else None
-        expected[name] = ZONES[zone] or default
+        expected[name] = ZONES[zone] or configured or default
     if source == "manifest":
         functions["manifest"] = "manifest.json"
         (root / "manifest.json").write_text(json.dumps({"functions": definitions}))
     (root / "settings.json").write_text(json.dumps({
         "schemaVersion": 1, "profile": profile, "functions": functions,
+        **({"scheduler": {"defaultTimeZone": configured}} if configured else {}),
     }))
     rust = schedules(reference, True, root)
     actual = schedules(native, False, root)
