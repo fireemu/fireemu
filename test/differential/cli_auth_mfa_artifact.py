@@ -23,13 +23,13 @@ TOTP = {"totpInfo": {"sharedSecretKey": SYNTHETIC_SECRET.lower()}, "mfaEnrollmen
 USER = ACCOUNT | {"createdAt": "1700000000123", "validSince": "1700000000"}
 
 
-def seed(folder, factors):
+def seed(folder, factors, user=USER):
     (folder / ACCOUNTS_PATH.parent).mkdir(parents=True)
     (folder / "firebase-export-metadata.json").write_text(json.dumps({
         "version": "15.28.2", "auth": {"version": "15.28.2", "path": "auth_export"}}))
     (folder / "auth_export/config.json").write_text("{}")
     (folder / ACCOUNTS_PATH).write_text(json.dumps({
-        "kind": "identitytoolkit#DownloadAccountResponse", "users": [USER | {"mfaInfo": factors}]}))
+        "kind": "identitytoolkit#DownloadAccountResponse", "users": [user | {"mfaInfo": factors}]}))
 
 
 def read_factors(address):
@@ -91,17 +91,43 @@ def restore(root, case, source, engine, portctl):
     return lookup
 
 
-def refuse(root, engine, portctl, label, factors):
+def refuse(root, engine, portctl, label, factors, mode="Strict", user=USER):
     root.mkdir()
     config, source, output = root / "fireemu.json", root / "input", root / "absent"
-    profile(config, "Strict")
-    seed(source, factors)
+    profile(config, mode)
+    seed(source, factors, user)
     before = artifact(source)
     ready = root / "ready.json"
     command = launch(*engine, config, ready, ["--import", str(source), "--export-on-exit", str(output)], portctl)
     run = subprocess.run(command, cwd=root, input=b"", capture_output=True, timeout=10)
     assert run.returncode != 0 and not ready.exists(), label
     assert not output.exists() and artifact(source) == before, label
+    return run.returncode, run.stderr.decode()
+
+
+def diagnostics(root, engines, portctl):
+    with (ROOT / "verification/pict/cli-auth-mfa-diagnostic.tsv").open() as table:
+        cases = list(csv.DictReader(table, delimiter="\t"))
+    for index, case in enumerate(cases):
+        user = USER | {"localId": f"sample-{index}"}
+        if case["Activity"] == "Invalid":
+            user["lastLoginAt"] = "invalid"
+        factor = {"mfaEnrollmentId": "sample"}
+        if case["Error"] == "Time":
+            factor["phoneInfo"] = PHONE["phoneInfo"]
+        if case["Error"] != "Missing":
+            factor["enrolledAt"] = "invalid"
+        factors = [PHONE, factor] if case["Position"] == "Second" else [factor]
+        results = []
+        for slot, engine in enumerate(engines):
+            code, stderr = refuse(root / f"diagnostic-{index}-{slot}", engine, portctl,
+                                  case, factors, case["Profile"], user)
+            marker = f"account {user['localId']}: "
+            reasons = [line.partition(marker)[2] for line in stderr.splitlines() if marker in line]
+            assert len(reasons) == 1 and reasons[0], (case, stderr)
+            results.append((code, reasons[0]))
+        assert results[0] == results[1], (case, results)
+    return len(cases)
 
 
 def main():
@@ -121,6 +147,7 @@ def main():
                "null field": [PHONE | {"displayName": None}]}
     with tempfile.TemporaryDirectory(prefix="cli-mfa-artifact-") as temp:
         root = Path(temp)
+        count = diagnostics(root, engines, args.portctl)
         for i, case in enumerate(cases):
             trials = [initial(root / f"initial-{i}-{slot}", case, engine, args.portctl)
                       for slot, engine in enumerate(engines)]
@@ -139,7 +166,7 @@ def main():
                     {"index": 0, "message": "Importing TOTP MFA is not supported."}], "strict REST TOTP"
             for i, (label, factors) in enumerate(invalid.items()):
                 refuse(root / f"invalid-{slot}-{i}", engine, args.portctl, label, factors)
-    print(f"Auth MFA file round trips matched in all {len(cases)} rows and {len(invalid)} invalid cases")
+    print(f"Auth MFA file round trips matched in all {len(cases)} rows and {len(invalid)} invalid cases, plus {count} diagnostics")
 
 
 if __name__ == "__main__":
