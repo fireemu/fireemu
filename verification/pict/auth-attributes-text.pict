@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Route: Batch, Update
+Value: Spaced, Empty, Escapes, Duplicate, Exponent, Unicode, Newlines, Sorted
+Next: Read, Display, Replace, Invalid
