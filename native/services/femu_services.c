@@ -2847,16 +2847,7 @@ static bool svc_doc_lookup_cb(void *user_ctx,
 
 /* --- `request.query` of a Firestore `list` (`rules.rs:2078` `query_value`) --- */
 
-static bool field_segment_is_simple(const uint8_t *seg, size_t len) {
-  if (len == 0U) return false;
-  for (size_t i = 0U; i < len; i++) {
-    uint8_t c = seg[i];
-    bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-    bool digit = c >= '0' && c <= '9';
-    if (!(alpha || (digit && i > 0U))) return false;
-  }
-  return true;
-}
+#include "femu_fs_segment.h"
 
 /* Canonical dotted form of a field path (`field_path.rs:326` `canonical`): a simple segment
  * (`[A-Za-z_][A-Za-z0-9_]*`) is written plain, any other in backticks with a backslash before
@@ -2889,16 +2880,11 @@ static bool canonical_field_path(femu_slice_t fp, femu_arena_t *arena, femu_slic
     if (i < fp.len && fp.ptr[i] == '.') i++;
     if (!first) buf[o++] = '.';
     first = false;
-    if (field_segment_is_simple(seg, sl)) {
+    if (femu_fs_segment_simple(seg, sl)) {
       memcpy(buf + o, seg, sl);
       o += sl;
     } else {
-      buf[o++] = '`';
-      for (size_t k = 0U; k < sl; k++) {
-        if (seg[k] == '`' || seg[k] == '\\') buf[o++] = '\\';
-        buf[o++] = seg[k];
-      }
-      buf[o++] = '`';
+      o += femu_fs_quote_segment(buf + o, seg, sl);
     }
   }
   *out = femu_slice_from_bytes(buf, o);

@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Key: simple, dot, tick, slash, digit, unicode, space
+Change: add, remove, change
