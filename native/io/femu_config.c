@@ -2623,7 +2623,9 @@ static bool toml_append_table(toml_t *t, toml_node_t *root, const femu_slice_t *
 
 static bool toml_table_array_path(const femu_slice_t *parts, size_t count) {
   if (count == 2U) return femu_appcheck_toml_path(parts[0].ptr, parts[0].len, parts[1].ptr, parts[1].len);
-  return count == 3U && femu_slice_eq(parts[0], femu_slice_from_cstr("auth")) &&
+  if (count != 3U) return false;
+  if (femu_toml_cors_path(parts[0].ptr, parts[0].len, parts[1].ptr, parts[1].len)) return true;
+  return femu_slice_eq(parts[0], femu_slice_from_cstr("auth")) &&
          femu_slice_eq(parts[1], femu_slice_from_cstr("mfa")) &&
          femu_slice_eq(parts[2], femu_slice_from_cstr("providerConfigs"));
 }
