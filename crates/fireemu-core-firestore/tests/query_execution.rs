@@ -3095,3 +3095,58 @@ fn document_name_lookups_honor_the_snapshot_version_and_the_scope() {
     assert_eq!(docs.len(), 1);
     assert_eq!(docs[0].path, path("owners/m/items/x"));
 }
+
+#[test]
+fn integer_aggregation_only_promotes_on_final_overflow() {
+    let max = i64::MAX;
+    for (values, sum, average) in [
+        ([max, 1, -max], Value::Integer(1), 1.0 / 3.0),
+        ([-max, 1, max], Value::Integer(1), 1.0 / 3.0),
+        ([i64::MIN, -1, max], Value::Integer(-2), -2.0 / 3.0),
+        (
+            [max, 1, 0],
+            Value::Double(2_f64.powi(63)),
+            2_f64.powi(63) / 3.0,
+        ),
+    ] {
+        let result = aggregate_integers(values);
+        assert_eq!(result, vec![sum, Value::Double(average)], "{values:?}");
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn integer_aggregation_cancels_in_either_order(x in proptest::num::i64::ANY) {
+        let max = i64::MAX;
+        for values in [[max, x, -max], [-max, x, max]] {
+            let result = aggregate_integers(values);
+            proptest::prop_assert!(matches!(result[0], Value::Integer(sum) if sum == x));
+            #[allow(clippy::cast_precision_loss)]
+            let expected = Value::Double(x as f64 / 3.0);
+            proptest::prop_assert_eq!(&result[1], &expected);
+        }
+    }
+}
+
+fn aggregate_integers(values: [i64; 3]) -> Vec<Value> {
+    let mut db = FirestoreState::new();
+    let writes: Vec<_> = values
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| {
+            set(
+                &format!("items/{i}"),
+                BTreeMap::from([("x".to_owned(), Value::Integer(x))]),
+            )
+        })
+        .collect();
+    db.commit(&writes, None, LogicalInstant::UNIX_EPOCH)
+        .unwrap();
+    let query = Query::new(QueryScope::collection(None, collection("items")));
+    db.run_aggregation(
+        &query,
+        &[Aggregation::Sum(fp("x")), Aggregation::Avg(fp("x"))],
+        None,
+    )
+    .unwrap()
+}

@@ -6654,48 +6654,51 @@ enum Consumption {
 struct Accumulator {
     /// Selected documents (`count`).
     count: u64,
-    /// Running numeric sum (`sum`, `avg`); integers saturate, as documented.
-    sum: Option<Value>,
+    /// Even `u64::MAX` signed 64-bit contributions fit before final conversion.
+    integer_sum: i128,
+    /// Once a double contributes, subsequent additions use floating-point arithmetic.
+    double_sum: Option<f64>,
     /// Documents that contributed a numeric value to `sum`.
     contributors: u64,
 }
 
 impl Accumulator {
+    #[allow(clippy::cast_precision_loss)]
     fn fold(&mut self, aggregation: &Aggregation, doc: &Document) {
         match aggregation {
             Aggregation::Count { .. } => self.count += 1,
             Aggregation::Sum(field) | Aggregation::Avg(field) => {
-                if let Some(v) = get_field(&doc.fields, field) {
-                    if is_number(v) {
-                        let sum = self.sum.take().unwrap_or(Value::Integer(0));
-                        self.sum = Some(add_aggregated(&sum, v));
-                        self.contributors += 1;
+                match get_field(&doc.fields, field) {
+                    Some(Value::Integer(x)) => match &mut self.double_sum {
+                        Some(sum) => *sum += *x as f64,
+                        None => self.integer_sum += i128::from(*x),
+                    },
+                    Some(Value::Double(x)) => {
+                        *self.double_sum.get_or_insert(self.integer_sum as f64) += x;
                     }
+                    _ => return,
                 }
+                self.contributors += 1;
             }
         }
     }
 
+    #[allow(clippy::cast_precision_loss)]
     fn finish(self, aggregation: &Aggregation) -> Value {
         match aggregation {
             Aggregation::Count { up_to } => {
                 let n = self.count;
                 Value::Integer(i64::try_from(up_to.map_or(n, |cap| n.min(cap))).unwrap_or(i64::MAX))
             }
-            Aggregation::Sum(_) => self.sum.unwrap_or(Value::Integer(0)),
+            Aggregation::Sum(_) => match (self.double_sum, i64::try_from(self.integer_sum)) {
+                (Some(sum), _) => Value::Double(sum),
+                (None, Ok(sum)) => Value::Integer(sum),
+                (None, Err(_)) => Value::Double(self.integer_sum as f64),
+            },
+            Aggregation::Avg(_) if self.contributors == 0 => Value::Null,
             Aggregation::Avg(_) => {
-                if self.contributors == 0 {
-                    return Value::Null;
-                }
-                #[allow(clippy::cast_precision_loss)]
-                let total = match self.sum {
-                    Some(Value::Integer(i)) => i as f64,
-                    Some(Value::Double(d)) => d,
-                    _ => 0.0,
-                };
-                #[allow(clippy::cast_precision_loss)]
-                let divisor = self.contributors as f64;
-                Value::Double(total / divisor)
+                let total = self.double_sum.unwrap_or(self.integer_sum as f64);
+                Value::Double(total / self.contributors as f64)
             }
         }
     }
@@ -7378,18 +7381,6 @@ fn add_numbers(a: &Value, b: &Value) -> Value {
         }
         (Value::Double(x), Value::Double(y)) => Value::Double(x + y),
         (_, other) => other.clone(),
-    }
-}
-
-/// Addition for `sum` / `avg`: an integer sum that overflows becomes a double, as the
-/// backend and the official emulator report it (a transform increment saturates instead).
-#[allow(clippy::cast_precision_loss)]
-fn add_aggregated(a: &Value, b: &Value) -> Value {
-    match (a, b) {
-        (Value::Integer(x), Value::Integer(y)) => x
-            .checked_add(*y)
-            .map_or_else(|| Value::Double(*x as f64 + *y as f64), Value::Integer),
-        _ => add_numbers(a, b),
     }
 }
 
