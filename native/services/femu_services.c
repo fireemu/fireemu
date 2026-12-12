@@ -12,6 +12,7 @@
 #include "femu_fs_create_bytes.h"
 #include "femu_fs_reference_diagnostic.h"
 #include "femu_fs_rest_precondition.h"
+#include "femu_fs_rest_write_shape.h"
 #include "femu_fs_rest_mask.h"
 #include "femu_fs_json_container.h"
 #include "femu_fs_query_cardinality.h"
@@ -8136,7 +8137,8 @@ static bool apply_field_transforms_ast(const femu_field_transform_t *tfs,
                                        femu_arena_t *arena,
                                        femu_value_t **out_results,
                                        size_t *out_result_count,
-                                       bool *out_oom) {
+                                       bool *out_oom,
+                                       const char **out_problem) {
   if (out_oom != NULL) *out_oom = false;
   if (out_results != NULL) *out_results = NULL;
   if (out_result_count != NULL) *out_result_count = 0U;
@@ -8170,7 +8172,10 @@ static bool apply_field_transforms_ast(const femu_field_transform_t *tfs,
       results[t] = tv;
     } else if (tf->kind == FEMU_FT_INCREMENT) {
       const femu_value_t *inc_v = &tf->operand;
-      if (inc_v->kind != FEMU_VAL_INT64 && inc_v->kind != FEMU_VAL_DOUBLE) return false;
+      if (inc_v->kind != FEMU_VAL_INT64 && inc_v->kind != FEMU_VAL_DOUBLE) {
+        *out_problem = "Input must be a number.";
+        return false;
+      }
       femu_value_t res_v = *inc_v;
       if (old_v != NULL && old_v->kind == FEMU_VAL_INT64 && inc_v->kind == FEMU_VAL_INT64) {
         res_v.kind = FEMU_VAL_INT64;
@@ -8190,7 +8195,10 @@ static bool apply_field_transforms_ast(const femu_field_transform_t *tfs,
       results[t] = res_v;
     } else if (tf->kind == FEMU_FT_MAXIMUM || tf->kind == FEMU_FT_MINIMUM) {
       const femu_value_t *op_v = &tf->operand;
-      if (op_v->kind != FEMU_VAL_INT64 && op_v->kind != FEMU_VAL_DOUBLE) return false;
+      if (op_v->kind != FEMU_VAL_INT64 && op_v->kind != FEMU_VAL_DOUBLE) {
+        *out_problem = "maximum / minimum operand must be numeric";
+        return false;
+      }
       femu_value_t res_v = *op_v;
       bool old_is_num =
           (old_v != NULL && (old_v->kind == FEMU_VAL_INT64 || old_v->kind == FEMU_VAL_DOUBLE));
@@ -8333,6 +8341,7 @@ static bool parse_doc_fields_object(const femu_json_val_t *root,
                                     femu_value_t *out_fields_map,
                                     bool *out_is_legacy_raw,
                                     bool *out_oom,
+                                    bool validate_root_names,
                                     const char **create_problem) {
   memset(out_fields_map, 0, sizeof(*out_fields_map));
   out_fields_map->kind = FEMU_VAL_MAP;
@@ -8349,7 +8358,7 @@ static bool parse_doc_fields_object(const femu_json_val_t *root,
     }
     for (size_t i = 0U; i < cnt; i++) {
       femu_slice_t k = jf->u.object_val.members[i].key;
-      if (femu_firestore_validate_field_name(k, false) != FEMU_PATH_OK ||
+      if ((validate_root_names && femu_firestore_validate_field_name(k, false) != FEMU_PATH_OK) ||
           !fs_json_to_value_ex(jf->u.object_val.members[i].value, arena, &vs[i], out_oom)) {
         if (create_problem && !*out_oom)
           *create_problem = fs_document_value_problem(jf, NULL, arena, out_oom, NULL);
@@ -8395,7 +8404,7 @@ static bool parse_doc_fields_body_ex(femu_slice_t body,
     if (jerr == FEMU_JSON_ERR_OOM && out_oom != NULL) *out_oom = true;
     return false;
   }
-  return parse_doc_fields_object(&jroot, arena, out_fields_map, out_is_legacy_raw, out_oom, create_problem);
+  return parse_doc_fields_object(&jroot, arena, out_fields_map, out_is_legacy_raw, out_oom, true, create_problem);
 }
 
 static bool parse_doc_fields_body(femu_slice_t body,
@@ -8470,26 +8479,40 @@ static bool extract_query_masks_and_precond(const femu_qparams_t *qp, const char
   return extract_query_mask_entries(&params, mask_key, NULL, arena, out_mask, out_precond);
 }
 
-static bool parse_json_precond(const femu_json_val_t *jcd, femu_fs_precond_t *out_pc) {
-  memset(out_pc, 0, sizeof(*out_pc));
-  if (jcd == NULL) return true;
-  if (jcd->kind != FEMU_JSON_OBJECT) return false;
-  for (size_t i = 0U; i < jcd->u.object_val.count; i++) {
-    femu_slice_t k = jcd->u.object_val.members[i].key;
-    const femu_json_val_t *v = jcd->u.object_val.members[i].value;
-    if (femu_slice_eq(k, femu_slice_from_cstr("exists"))) {
-      if (v->kind != FEMU_JSON_BOOL || out_pc->has_update_time || out_pc->has_exists) return false;
-      out_pc->has_exists = true;
-      out_pc->exists = v->u.bool_val;
-    } else if (femu_slice_eq(k, femu_slice_from_cstr("updateTime"))) {
-      if (v->kind != FEMU_JSON_STRING || out_pc->has_exists || out_pc->has_update_time) return false;
-      femu_i128_t ui;
-      if (femu_parse_rfc3339(v->u.str_val, &ui, NULL) != FEMU_CLOCK_OK) return false;
-      out_pc->has_update_time = true;
-      out_pc->update_time = i128_to_ts(ui);
-    } else {
+static const char kFsPayloadInvalid[] = "Payload isn't valid for request.";
+
+static const femu_json_val_t *fs_json_nonnull_field(const femu_json_val_t *obj, const char *key) {
+  const femu_json_val_t *field = femu_json_object_get(obj, femu_slice_from_cstr(key));
+  return field != NULL && field->kind != FEMU_JSON_NULL ? field : NULL;
+}
+
+static bool fs_json_keys_within(const femu_json_val_t *obj, const char *const *allowed, size_t allowed_cnt);
+
+static bool parse_json_precond(const femu_json_val_t *jcd, femu_fs_precond_t *out_pc, const char **out_problem) {
+  static const char *const keys[] = {"exists", "updateTime"};
+  if (jcd->kind != FEMU_JSON_OBJECT || !fs_json_keys_within(jcd, keys, sizeof(keys) / sizeof(keys[0]))) {
+    *out_problem = kFsPayloadInvalid;
+    return false;
+  }
+  const femu_json_val_t *exists = fs_json_nonnull_field(jcd, "exists");
+  const femu_json_val_t *update_time = fs_json_nonnull_field(jcd, "updateTime");
+  if (femu_fs_rest_oneof_count(exists != NULL, update_time != NULL, false, false, false, false) > 1U) {
+    *out_problem = kFsPayloadInvalid;
+    return false;
+  }
+  if (exists != NULL) {
+    if (exists->kind != FEMU_JSON_BOOL) {
+      *out_problem = "currentDocument.exists must be a boolean";
       return false;
     }
+    out_pc->has_exists = true;
+    out_pc->exists = exists->u.bool_val;
+  } else if (update_time != NULL) {
+    femu_i128_t ui;
+    if (update_time->kind != FEMU_JSON_STRING ||
+        femu_parse_rfc3339(update_time->u.str_val, &ui, NULL) != FEMU_CLOCK_OK) return false;
+    out_pc->has_update_time = true;
+    out_pc->update_time = i128_to_ts(ui);
   }
   return true;
 }
@@ -9516,6 +9539,7 @@ static femu_svc_err_t parse_json_read_consistency(femu_services_t *svc,
 }
 
 typedef enum {
+  FEMU_WOP_NONE = 0,
   FEMU_WOP_UPDATE = 1,
   FEMU_WOP_DELETE = 2,
   FEMU_WOP_TRANSFORM = 3,
@@ -9663,7 +9687,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
                                         bool *out_has_mutation,
                                         femu_tx_entry_t **out_tx,
                                         femu_slice_t *out_rest_precond_target,
-                                        bool rest_transaction_diagnostics) {
+                                        bool rest) {
   *out_staged = NULL;
   *out_has_mutation = false;
   *out_tx = NULL;
@@ -9692,8 +9716,8 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         tx->commit_refused = true;
       }
       const char *detail = "Cannot modify entities in a read-only transaction.";
-      return rest_transaction_diagnostics ? fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, detail)
-                                          : fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, detail);
+      return rest ? fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, detail)
+                  : fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, detail);
     }
     if (tx->state == FEMU_TX_SLOT_ACTIVE_RW && tx->snapshot_pinned) {
       for (size_t k = 0U; k < tx->read_key_count; k++) {
@@ -9743,8 +9767,10 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   for (size_t i = 0U; i < wcnt; i++) {
     if (fs_update_mask_refused(svc, arena, &ops[i].update_mask)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
     if (!fs_mask_paths_are_valid(&ops[i].update_mask)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-    for (size_t t = 0U; t < ops[i].transform_count; t++) {
-      if (!fs_field_path_is_valid(ops[i].transforms[t].field_path)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    if (!rest) {
+      for (size_t t = 0U; t < ops[i].transform_count; t++) {
+        if (!fs_field_path_is_valid(ops[i].transforms[t].field_path)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      }
     }
   }
 
@@ -9781,15 +9807,9 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
-    if (op->kind == FEMU_WOP_DELETE) {
-      if (op->has_update_mask || op->transform_count > 0U) {
-        femu_btree_destroy(out_final_tree);
-        if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
-        return FEMU_SVC_ERR_INVALID_ARGUMENT;
-      }
-    } else if (op->kind == FEMU_WOP_VERIFY) {
+    if (op->kind == FEMU_WOP_DELETE || op->kind == FEMU_WOP_VERIFY) {
       /* A verify needs neither a transaction nor a precondition (`store.rs` apply_write). */
-      if (op->has_update_mask || op->transform_count > 0U) {
+      if (op->has_update_mask || (!rest && op->transform_count > 0U)) {
         femu_btree_destroy(out_final_tree);
         if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -9834,6 +9854,13 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       femu_btree_destroy(out_final_tree);
       if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
       return fs_precond_refusal(svc, perr, op->doc_name, arena, out_rest_precond_target);
+    }
+
+    if ((is_del || is_ver) && op->transform_count > 0U && perr == FEMU_SVC_OK) {
+      femu_btree_destroy(out_final_tree);
+      if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
+      return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                             is_del ? "a delete must not specify a update transform." : "transforms on a verify");
     }
 
     if (op->kind == FEMU_WOP_DELETE) {
@@ -9899,6 +9926,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       }
 
       bool tf_oom = false;
+      const char *problem = NULL;
       if (!apply_field_transforms_ast(op->transforms,
                                       op->transform_count,
                                       commit_ts,
@@ -9906,9 +9934,11 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
                                       arena,
                                       &staged[i].transform_results,
                                       &staged[i].transform_result_count,
-                                      &tf_oom)) {
+                                      &tf_oom,
+                                      &problem)) {
         femu_btree_destroy(out_final_tree);
         if (!tf_oom && tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
+        if (rest && problem != NULL) return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
         return tf_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT;
       }
       if (fs_fields_refused(svc, arena, op->doc_name, &merged, true) || !validate_fields_map_write(&merged) ||
@@ -10119,7 +10149,8 @@ static bool parse_json_transforms_array(const femu_json_val_t *jarr,
                                         femu_arena_t *arena,
                                         const femu_field_transform_t **out_tfs,
                                         size_t *out_cnt,
-                                        bool *out_oom) {
+                                        bool *out_oom,
+                                        const char **out_problem) {
   *out_tfs = NULL;
   *out_cnt = 0U;
   if (jarr == NULL) return true;
@@ -10139,18 +10170,24 @@ static bool parse_json_transforms_array(const femu_json_val_t *jarr,
     if (tf->kind != FEMU_JSON_OBJECT) return false;
     memset(&tfs[t], 0, sizeof(tfs[t]));
     const femu_json_val_t *jfp = femu_json_object_get(tf, femu_slice_from_cstr("fieldPath"));
-    if (jfp == NULL || jfp->kind != FEMU_JSON_STRING) return false;
+    if (jfp == NULL || jfp->kind != FEMU_JSON_STRING) {
+      *out_problem = "fieldTransform.fieldPath is required";
+      return false;
+    }
     tfs[t].field_path = jfp->u.str_val;
 
-    const femu_json_val_t *jsv = femu_json_object_get(tf, femu_slice_from_cstr("setToServerValue"));
-    const femu_json_val_t *jinc = femu_json_object_get(tf, femu_slice_from_cstr("increment"));
-    const femu_json_val_t *jmax = femu_json_object_get(tf, femu_slice_from_cstr("maximum"));
-    const femu_json_val_t *jmin = femu_json_object_get(tf, femu_slice_from_cstr("minimum"));
-    const femu_json_val_t *japp = femu_json_object_get(tf, femu_slice_from_cstr("appendMissingElements"));
-    const femu_json_val_t *jrem = femu_json_object_get(tf, femu_slice_from_cstr("removeAllFromArray"));
-    int n_ops = (jsv != NULL) + (jinc != NULL) + (jmax != NULL) + (jmin != NULL) +
-                (japp != NULL) + (jrem != NULL);
-    if (n_ops != 1) return false;
+    const femu_json_val_t *jsv = fs_json_nonnull_field(tf, "setToServerValue");
+    const femu_json_val_t *jinc = fs_json_nonnull_field(tf, "increment");
+    const femu_json_val_t *jmax = fs_json_nonnull_field(tf, "maximum");
+    const femu_json_val_t *jmin = fs_json_nonnull_field(tf, "minimum");
+    const femu_json_val_t *japp = fs_json_nonnull_field(tf, "appendMissingElements");
+    const femu_json_val_t *jrem = fs_json_nonnull_field(tf, "removeAllFromArray");
+    const uint32_t operation_count = femu_fs_rest_oneof_count(jsv != NULL, jinc != NULL, jmax != NULL,
+                                                            jmin != NULL, japp != NULL, jrem != NULL);
+    if (operation_count != 1U) {
+      *out_problem = operation_count == 0U ? "fieldTransform without a transform" : kFsPayloadInvalid;
+      return false;
+    }
 
     if (jsv != NULL) {
       bool ok_sv =
@@ -10162,9 +10199,6 @@ static bool parse_json_transforms_array(const femu_json_val_t *jarr,
     } else if (jinc != NULL || jmax != NULL || jmin != NULL) {
       const femu_json_val_t *jop = jinc != NULL ? jinc : (jmax != NULL ? jmax : jmin);
       if (!fs_json_to_value_ex(jop, arena, &tfs[t].operand, out_oom)) return false;
-      if (tfs[t].operand.kind != FEMU_VAL_INT64 && tfs[t].operand.kind != FEMU_VAL_DOUBLE) {
-        return false;
-      }
       tfs[t].kind = jinc != NULL ? FEMU_FT_INCREMENT
                                  : (jmax != NULL ? FEMU_FT_MAXIMUM : FEMU_FT_MINIMUM);
     } else {
@@ -10180,33 +10214,37 @@ static bool parse_json_transforms_array(const femu_json_val_t *jarr,
   return true;
 }
 
-static bool parse_json_write_op(const femu_json_val_t *wi,
-                                femu_arena_t *arena,
-                                fs_write_op_t *out_op,
-                                bool *out_oom) {
+static bool parse_json_write_payload(const femu_json_val_t *wi,
+                                     femu_arena_t *arena,
+                                     fs_write_op_t *out_op,
+                                     bool *out_oom,
+                                     const char **out_problem) {
   if (out_oom != NULL) *out_oom = false;
-  if (wi == NULL || wi->kind != FEMU_JSON_OBJECT) return false;
+  static const char *const keys[] = {"delete", "update", "transform", "verify", "updateMask", "updateTransforms",
+                                    "currentDocument"};
+  if (wi == NULL || wi->kind != FEMU_JSON_OBJECT || !fs_json_keys_within(wi, keys, sizeof(keys) / sizeof(keys[0]))) {
+    *out_problem = kFsPayloadInvalid;
+    return false;
+  }
   memset(out_op, 0, sizeof(*out_op));
 
-  const femu_json_val_t *jcd = femu_json_object_get(wi, femu_slice_from_cstr("currentDocument"));
-  if (jcd != NULL) {
-    if (!parse_json_precond(jcd, &out_op->precond)) return false;
-    out_op->has_precond = (out_op->precond.has_exists || out_op->precond.has_update_time);
+  const femu_json_val_t *jdel = fs_json_nonnull_field(wi, "delete");
+  const femu_json_val_t *jupd = fs_json_nonnull_field(wi, "update");
+  const femu_json_val_t *jtr = fs_json_nonnull_field(wi, "transform");
+  const femu_json_val_t *jver = fs_json_nonnull_field(wi, "verify");
+  const femu_json_val_t *jum = fs_json_nonnull_field(wi, "updateMask");
+  const femu_json_val_t *jutr = fs_json_nonnull_field(wi, "updateTransforms");
+
+  const uint32_t operation_count = femu_fs_rest_oneof_count(jdel != NULL, jupd != NULL, jtr != NULL, jver != NULL,
+                                                          false, false);
+  if (operation_count > 1U) {
+    *out_problem = kFsPayloadInvalid;
+    return false;
   }
-
-  const femu_json_val_t *jdel = femu_json_object_get(wi, femu_slice_from_cstr("delete"));
-  const femu_json_val_t *jupd = femu_json_object_get(wi, femu_slice_from_cstr("update"));
-  const femu_json_val_t *jtr = femu_json_object_get(wi, femu_slice_from_cstr("transform"));
-  const femu_json_val_t *jver = femu_json_object_get(wi, femu_slice_from_cstr("verify"));
-  const femu_json_val_t *jum = femu_json_object_get(wi, femu_slice_from_cstr("updateMask"));
-  const femu_json_val_t *jutr = femu_json_object_get(wi, femu_slice_from_cstr("updateTransforms"));
-
-  if ((jdel != NULL) + (jupd != NULL) + (jtr != NULL) + (jver != NULL) != 1) return false;
-
-  if (jum != NULL && jum->kind != FEMU_JSON_NULL) {
+  if (jum != NULL) {
     if (jum->kind != FEMU_JSON_OBJECT) return false;
     out_op->has_update_mask = true;
-    const femu_json_val_t *jfps = femu_json_object_get(jum, femu_slice_from_cstr("fieldPaths"));
+    const femu_json_val_t *jfps = fs_json_nonnull_field(jum, "fieldPaths");
     if (jfps != NULL) {
       if (jfps->kind != FEMU_JSON_ARRAY) return false;
       size_t mcnt = jfps->u.array_val.count;
@@ -10227,41 +10265,61 @@ static bool parse_json_write_op(const femu_json_val_t *wi,
   }
 
   if (jdel != NULL) {
-    if (jdel->kind != FEMU_JSON_STRING || jutr != NULL) return false;
+    if (jdel->kind != FEMU_JSON_STRING) return false;
     out_op->kind = FEMU_WOP_DELETE;
     out_op->doc_name = jdel->u.str_val;
-    return true;
-  }
-  if (jver != NULL) {
-    if (jver->kind != FEMU_JSON_STRING || jutr != NULL) return false;
+  } else if (jver != NULL) {
+    if (jver->kind != FEMU_JSON_STRING) return false;
     out_op->kind = FEMU_WOP_VERIFY;
     out_op->doc_name = jver->u.str_val;
-    return true;
-  }
-  if (jupd != NULL) {
+  } else if (jupd != NULL) {
     if (jupd->kind != FEMU_JSON_OBJECT) return false;
     const femu_json_val_t *jn = femu_json_object_get(jupd, femu_slice_from_cstr("name"));
     if (jn == NULL || jn->kind != FEMU_JSON_STRING) return false;
     out_op->kind = FEMU_WOP_UPDATE;
     out_op->doc_name = jn->u.str_val;
-    /* The enclosing request has already parsed the document with the correct JSON budget. */
-    if (!parse_doc_fields_object(jupd, arena, &out_op->update_fields, NULL, out_oom, NULL)) return false;
-    if (jutr != NULL &&
-        !parse_json_transforms_array(jutr, arena, &out_op->transforms, &out_op->transform_count, out_oom)) {
-      return false;
+    /* Decoding stored root names happens after conversion of the request's JSON values. */
+    if (!parse_doc_fields_object(jupd, arena, &out_op->update_fields, NULL, out_oom, false, NULL)) return false;
+  } else if (jtr != NULL) {
+    if (jtr->kind != FEMU_JSON_OBJECT || out_op->has_update_mask || jutr != NULL) return false;
+    const femu_json_val_t *jdn = femu_json_object_get(jtr, femu_slice_from_cstr("document"));
+    if (jdn == NULL || jdn->kind != FEMU_JSON_STRING) return false;
+    out_op->kind = FEMU_WOP_TRANSFORM;
+    out_op->doc_name = jdn->u.str_val;
+    jutr = fs_json_nonnull_field(jtr, "fieldTransforms");
+  }
+  return parse_json_transforms_array(jutr, arena, &out_op->transforms, &out_op->transform_count,
+                                     out_oom, out_problem);
+}
+
+static bool parse_json_write_op(const femu_json_val_t *wi, femu_arena_t *arena, fs_write_op_t *out_op,
+                                bool *out_oom, const char **out_problem) {
+  if (!parse_json_write_payload(wi, arena, out_op, out_oom, out_problem)) return false;
+  const femu_json_val_t *condition = fs_json_nonnull_field(wi, "currentDocument");
+  out_op->has_precond = condition != NULL;
+  return condition == NULL || parse_json_precond(condition, &out_op->precond, out_problem);
+}
+
+/* A decoded write shape is checked only after the entire request converts from JSON. */
+static const char *fs_rest_write_decode_problem(const fs_write_op_t *op, femu_arena_t *arena) {
+  if (op->has_precond && !op->precond.has_exists && !op->precond.has_update_time) {
+    return "invalid query: precondition without condition_type";
+  }
+  for (size_t t = 0U; t < op->transform_count; t++) {
+    const femu_slice_t path = op->transforms[t].field_path;
+    fs_fp_fault_t fault;
+    if (!fs_field_path_scan(path, &fault, false)) {
+      if (fault.kind == FS_FP_EMPTY_SEGMENT) {
+        return fs_fmt(arena, "invalid field path: field path segment %zu is empty", fault.segment);
+      }
+      return fs_rest_mask_fault_message(arena, path, fault);
     }
-    return true;
   }
-  if (jtr->kind != FEMU_JSON_OBJECT || out_op->has_update_mask || jutr != NULL) return false;
-  const femu_json_val_t *jdn = femu_json_object_get(jtr, femu_slice_from_cstr("document"));
-  const femu_json_val_t *jfts = femu_json_object_get(jtr, femu_slice_from_cstr("fieldTransforms"));
-  if (jdn == NULL || jdn->kind != FEMU_JSON_STRING || jfts == NULL) return false;
-  out_op->kind = FEMU_WOP_TRANSFORM;
-  out_op->doc_name = jdn->u.str_val;
-  if (!parse_json_transforms_array(jfts, arena, &out_op->transforms, &out_op->transform_count, out_oom)) {
-    return false;
+  if (op->kind == FEMU_WOP_NONE) return "empty write operation";
+  if (op->kind == FEMU_WOP_TRANSFORM && op->transform_count == 0U) {
+    return "invalid query: document transform without field transforms";
   }
-  return out_op->transform_count > 0U;
+  return NULL;
 }
 
 /* A delete or verify cannot carry an update mask, even when its list of paths is empty. */
@@ -11349,8 +11407,6 @@ static femu_svc_err_t fs_collection_ids_page(const femu_services_t *svc,
 }
 
 /* REST `:listCollectionIds` below the database root (`parent_rel` empty) or a document. */
-static const char kFsPayloadInvalid[] = "Payload isn't valid for request.";
-
 static bool fs_tc_integer(const femu_json_val_t *v, int64_t min, int64_t max, int64_t *out);
 static bool fs_reply_collection_ids_transcoder_refusal(const femu_json_val_t *body,
                                                        femu_arena_t *arena,
@@ -11879,8 +11935,10 @@ static femu_svc_err_t fs_batch_write_check(femu_services_t *svc,
         fs_update_mask_refused(svc, arena, &ops[i].update_mask) || !fs_mask_paths_are_valid(&ops[i].update_mask)) {
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
-    for (size_t t = 0U; t < ops[i].transform_count; t++) {
-      if (!fs_field_path_is_valid(ops[i].transforms[t].field_path)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    if (!rest) {
+      for (size_t t = 0U; t < ops[i].transform_count; t++) {
+        if (!fs_field_path_is_valid(ops[i].transforms[t].field_path)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      }
     }
   }
   /* "the same document cannot be written more than once in a single request". The reference sets
@@ -11928,9 +11986,10 @@ static void fs_batch_write_apply(femu_services_t *svc,
     femu_i128_t commit_ns = now;
     bool has_mut = false;
     femu_tx_entry_t *matched_tx = NULL;
+    svc->fs_err_detail = NULL;
     femu_svc_err_t werr = stage_write_batch(svc, FEMU_FS_ROUTE_BATCH_WRITE, proj, db, &ops[i], 1U, false, femu_slice_from_bytes(NULL, 0U),
                                             auth, admin_bypass, now, arena, &final_tree, &staged, &commit_ns,
-                                            &has_mut, &matched_tx, NULL, false);
+                                            &has_mut, &matched_tx, NULL, !as_pb);
     /* A batch is not atomic and does not wait: a write refused for contention keeps ABORTED in its
      * status (reference `local.rs` batch_write). */
     svc->tx_wait_contended = false;
@@ -11981,8 +12040,7 @@ static void fs_batch_write_apply(femu_services_t *svc,
   }
 }
 
-/* Only invoked for a malformed REST batch. A conversion error in any row precedes backend validation
- * of document keys and empty operations. Only the outer update.fields map uses source order. */
+/* Only invoked for a malformed REST batch. Only the outer update.fields map uses source order. */
 static const char *fs_batch_value_problem(const femu_json_val_t *value, size_t row, size_t field, femu_arena_t *arena) {
   static const char *const keys[] = {"nullValue", "booleanValue", "integerValue", "doubleValue", "timestampValue",
                                      "stringValue", "bytesValue", "referenceValue", "geoPointValue", "arrayValue", "mapValue"};
@@ -12017,15 +12075,10 @@ static const char *fs_batch_value_problem(const femu_json_val_t *value, size_t r
   return fs_json_value_problem(value, &path, arena);
 }
 
-static const char *fs_batch_write_problem(const femu_json_val_t *writes, size_t refused, femu_arena_t *arena) {
-  static const char *const metadata[] = {"updateMask", "updateTransforms", "currentDocument"};
-  const char *decode = NULL;
+static const char *fs_batch_write_problem(const femu_json_val_t *writes, femu_arena_t *arena) {
   for (size_t i = 0U; i < writes->u.array_val.count; ++i) {
     const femu_json_val_t *write = &writes->u.array_val.items[i];
     if (write->kind != FEMU_JSON_OBJECT) continue;
-    if (i == refused && fs_json_keys_within(write, metadata, sizeof(metadata) / sizeof(metadata[0]))) {
-      decode = "empty write operation";
-    }
     const femu_json_val_t *update = femu_json_object_get(write, femu_slice_from_cstr("update"));
     const femu_json_val_t *fields = femu_json_object_get(update, femu_slice_from_cstr("fields"));
     if (!fields || fields->kind != FEMU_JSON_OBJECT) continue;
@@ -12041,16 +12094,42 @@ static const char *fs_batch_write_problem(const femu_json_val_t *writes, size_t 
     for (size_t j = 0U; j < n; ++j) {
       const char *problem = fs_batch_value_problem(members[j].value, i, j, arena);
       if (problem || arena->allocation_failed) return problem;
-      if (i == refused && !decode) {
-        femu_slice_t key = members[j].key;
-        femu_path_err_t err = femu_firestore_validate_field_name(key, false);
-        if (err == FEMU_PATH_ERR_EMPTY_ID) decode = "The property.name is the empty string.";
-        if (err == FEMU_PATH_ERR_DOUBLE_UNDERSCORE_RESERVED)
-          decode = fs_fmt(arena, "field name %.*s is reserved", (int)key.len, (const char *)key.ptr);
-      }
     }
   }
-  return decode;
+  return NULL;
+}
+
+static femu_svc_err_t fs_rest_decode_writes(femu_services_t *svc, const femu_json_val_t *writes,
+                                           const fs_write_op_t *ops, size_t count, femu_arena_t *arena) {
+  for (size_t i = 0U; i < count; i++) {
+    const char *problem = fs_rest_write_decode_problem(&ops[i], arena);
+    if (problem == NULL && !arena->allocation_failed && ops[i].kind == FEMU_WOP_UPDATE) {
+      problem = fs_rest_stored_root_refusal(&writes->u.array_val.items[i], arena);
+    }
+    if (arena->allocation_failed) return FEMU_SVC_ERR_OOM;
+    if (problem != NULL) return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
+    const femu_svc_err_t mask_error = fs_rest_write_mask_check(svc, arena, &ops[i]);
+    if (mask_error != FEMU_SVC_OK) return mask_error;
+  }
+  return FEMU_SVC_OK;
+}
+
+static femu_svc_err_t fs_rest_parse_writes(femu_services_t *svc, const femu_json_val_t *writes, fs_write_op_t *ops,
+                                          size_t count, femu_arena_t *arena, bool batch) {
+  /* The reference converts every write's JSON before reporting any protobuf decode error. */
+  for (size_t i = 0U; i < count; i++) {
+    const femu_json_val_t *write = &writes->u.array_val.items[i];
+    const char *problem = NULL;
+    bool oom = false;
+    if (parse_json_write_op(write, arena, &ops[i], &oom, &problem)) continue;
+    if (!oom && problem == NULL) {
+      problem = batch ? fs_batch_write_problem(writes, arena) : fs_writes_value_problem(writes, arena, &oom);
+    }
+    if (oom || arena->allocation_failed) return FEMU_SVC_ERR_OOM;
+    if (problem != NULL) return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
+    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
+  return fs_rest_decode_writes(svc, writes, ops, count, arena);
 }
 
 /* REST `:batchWrite`: every write is its own commit and reports its own status. A request that
@@ -12099,18 +12178,8 @@ static bool rest_batch_write(femu_services_t *svc,
     ops = (fs_write_op_t *)femu_arena_alloc(arena, wcnt * sizeof(fs_write_op_t));
     if (ops == NULL) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
   }
-  for (size_t i = 0U; i < wcnt; i++) {
-    bool op_oom = false;
-    if (!parse_json_write_op(&jwrites->u.array_val.items[i], arena, &ops[i], &op_oom) ||
-        fs_rest_write_mask_check(svc, arena, &ops[i]) != FEMU_SVC_OK) {
-      if (!op_oom) {
-        const char *problem = fs_batch_write_problem(jwrites, i, arena);
-        if (arena->allocation_failed) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
-        if (problem) fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
-      }
-      FS_LIST_FAIL(op_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT);
-    }
-  }
+  femu_svc_err_t parse_err = fs_rest_parse_writes(svc, jwrites, ops, wcnt, arena, true);
+  if (parse_err != FEMU_SVC_OK) FS_LIST_FAIL(parse_err);
   femu_svc_err_t check_err = fs_batch_write_check(svc, proj, db, ops, wcnt, arena, true);
   if (check_err != FEMU_SVC_OK) FS_LIST_FAIL(check_err);
 
@@ -14680,21 +14749,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         if (ops == NULL) {
           return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
-        for (size_t i = 0U; i < wcnt; i++) {
-          bool op_oom = false;
-          bool parsed = parse_json_write_op(&jwrites->u.array_val.items[i], arena, &ops[i], &op_oom);
-          if (!parsed || fs_rest_write_mask_check(svc, arena, &ops[i]) != FEMU_SVC_OK) {
-            if (!op_oom) {
-              const char *problem = fs_writes_value_problem(jwrites, arena, &op_oom);
-              if (!problem && !op_oom && !parsed) {
-                problem = fs_rest_stored_root_refusal(&jwrites->u.array_val.items[i], arena);
-              }
-              op_oom = op_oom || arena->allocation_failed;
-              if (problem) fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
-            }
-            return reply_svc_err(svc, op_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
-                                 arena, out_status, out_reason, out_content_type, out_body);
-          }
+        femu_svc_err_t parse_err = fs_rest_parse_writes(svc, jwrites, ops, wcnt, arena, false);
+        if (parse_err != FEMU_SVC_OK) {
+          return reply_svc_err(svc, parse_err, arena, out_status, out_reason, out_content_type, out_body);
         }
       }
 
