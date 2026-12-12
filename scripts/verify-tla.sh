@@ -278,6 +278,16 @@ schedule_tlc_violation ReentrantControl hold Callback
 schedule_tlc FirebaseProjectAlias "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirebaseProjectAlias skip Selection
 schedule_tlc_violation FirebaseProjectAlias stale TargetAgreement
+schedule_tlc FsWebChannelCapacity "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FsWebChannelCapacity fullFirst DuplicateFirst
+schedule_tlc_violation FsWebChannelCapacity discard RetainReplies
+schedule_tlc_violation FsWebChannelCapacity lose PreserveAllocation
+schedule_tlc ControlPortPick "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ControlPortPick admit Fresh
+schedule_tlc_violation ControlPortPick drop Retained
+schedule_tlc FunctionsTaskManualState "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsTaskManualState priority OutboxFirst
+schedule_tlc_violation FunctionsTaskManualState scope IdleScopes
 schedule_tlc ListenerSelection "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenerSelection reserve Reservation
 schedule_tlc_violation ListenerSelection announce Publication
