@@ -1,5 +1,6 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_defaults.h"
+#include "femu_auth_accounts_document.h"
 #include "femu_auth_artifact_providers.h"
 #include "femu_auth_stored_json.h"
 #include "femu_json_attributes.h"
@@ -5429,13 +5430,12 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
                                                femu_services_t *svc, const femu_i128_t *imported_at) {
   femu_json_val_t parsed;
   const char *invalid = "invalid ordinary Auth account artifact";
-  if (femu_json_parse(document, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT ||
-      parsed.u.object_val.count != 2U ||
-      !femu_slice_eq(auth_json_str_member(&parsed, "kind"), femu_slice_from_cstr("identitytoolkit#DownloadAccountResponse"))) {
-    return invalid;
-  }
+  if (femu_json_parse(document, arena, &parsed) != FEMU_JSON_OK) return invalid;
+  /* AccountsFile::parse only reads users. The download kind belongs to the canonical export. */
+  const bool object = parsed.kind == FEMU_JSON_OBJECT;
   const femu_json_val_t *users = femu_json_object_get(&parsed, femu_slice_from_cstr("users"));
-  if (users == NULL || users->kind != FEMU_JSON_ARRAY) return invalid;
+  if (!femu_auth_accounts_shape(object, users != NULL, users != NULL && users->kind == FEMU_JSON_ARRAY)) return invalid;
+  if (users == NULL) return NULL;
   femu_cow_btree_t staged;
   if (svc != NULL) femu_btree_fork_view(&svc->auth_store, &staged);
   else femu_btree_init(&staged);
