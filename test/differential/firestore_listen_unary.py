@@ -63,6 +63,9 @@ def check_errors(binary, reference, profile):
     cases = [({}, absent), ({"op": 3}, absent), ({"field": {"fieldPath": ""}}, empty),
              ({"field": {"fieldPath": ""}, "op": 3}, empty), ({"field": FIELD}, unknown)]
     cases.append(({"field": {"fieldPath": "n" * 1501}, "op": 1}, "property path is longer than 1500 bytes."))
+    grammar = ('Invalid property path "a..b". Unquoted property paths must match regex ([a-zA-Z_][a-zA-Z_0-9]*), '
+               r'and quoted property paths must match regex (`(?:[^`\\]|(?:\\.))+`)')
+    cases.append(({"field": {"fieldPath": "a..b"}, "op": 1}, grammar))
     cases.extend(({"field": FIELD, "op": op}, unknown) for op in (-2147483648, -1, 0, 1, 6, 2147483647))
     valid = {"field": FIELD, "op": 3}
     wrong_type = "unaryFilter.op must be a string or enum number"
