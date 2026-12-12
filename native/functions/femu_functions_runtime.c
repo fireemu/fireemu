@@ -8,6 +8,7 @@
 #include "femu_functions_pal.h"
 #include "femu_functions.h"
 #include "femu_fs_segment.h"
+#include "femu_fn_event_format.h"
 #include "femu_fn_clock.h"
 #include "femu_fn_remote_config.h"
 #include "femu_fn_message_data.h"
@@ -3808,7 +3809,7 @@ static bool rt_cb_fs_stage_mutated(void *ctx,
       }
     }
 
-    if (def->fs_protobuf_payload && def->generation == 2U) {
+    if (femu_fn_event_binary(def->generation, rt_strict(rt), def->fs_standalone, def->fs_protobuf_payload)) {
       /* Encode `google.events.cloud.firestore.v1.DocumentEventData` protobuf (tags 1, 2, 3) -> base64 */
       fn_dynbuf_t pb;
       fn_db_init(&pb, 512U);

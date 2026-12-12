@@ -1090,7 +1090,7 @@ function describeFunction(name, entryPoint, fn) {
       ...(ft.timeoutSeconds ? { timeoutSeconds: Number(ft.timeoutSeconds) } : {}),
       retry: Boolean(ft.retry),
       ...(ft.secrets ? { secrets: ft.secrets } : {}),
-      trigger: ft.trigger,
+      trigger: ft.trigger?.type === "firestore" ? {...ft.trigger, standalone: true} : ft.trigger,
     };
   }
 
@@ -1178,8 +1178,6 @@ function describeFunction(name, entryPoint, fn) {
         const docPat = resolveVal(patterns.document) ?? resolveVal(filters.document) ?? "";
         const db = resolveVal(filters.database) ?? "(default)";
         const ns = resolveVal(filters.namespace) ?? "(default)";
-        // Real `firebase-functions/v2/firestore` wrapper decodes protobuf unless standalone.
-        const isSdkWrapper = typeof fn.run === "function" && fn.run !== fn;
         return {
           ...base,
           retry,
@@ -1189,7 +1187,6 @@ function describeFunction(name, entryPoint, fn) {
             database: String(db),
             namespace: String(ns),
             document: String(docPat),
-            protobuf: isSdkWrapper,
           },
         };
       }
@@ -2300,6 +2297,50 @@ async function deliverSchedule(fn, { jobName, scheduleTime }) {
 }
 
 // --- Background Event Invocation (`invoke` -> `result`) ---
+let firestoreRequire;
+let firestoreCodec;
+
+function eventTimestamp(text) {
+  if (typeof text !== "string") return text;
+  const parsed = Date.parse(text);
+  if (!Number.isFinite(parsed)) throw new Error("Invalid Firestore timestamp");
+  const fraction = /\.(\d{1,9})/.exec(text)?.[1] ?? "";
+  return {seconds: Math.floor(parsed / 1000), nanos: Number(fraction.padEnd(9, "0"))};
+}
+
+function eventFields(fields) {
+  return Object.fromEntries(Object.entries(fields ?? {}).map(([key, value]) => [key, eventValue(value)]));
+}
+
+function eventValue(value) {
+  if (value.nullValue === null) return {nullValue: 0};
+  if (value.timestampValue !== undefined) return {timestampValue: eventTimestamp(value.timestampValue)};
+  if (value.mapValue) return {mapValue: {fields: eventFields(value.mapValue.fields)}};
+  if (value.arrayValue) return {arrayValue: {values: (value.arrayValue.values ?? []).map(eventValue)}};
+  return value;
+}
+
+// Written events enter the emulator queue as JSON. Convert at delivery so capacity is charged for the queued data.
+function encodeWrittenEvent(data) {
+  if (!firestoreCodec) {
+    let dir = dirname(firestoreRequire.resolve("firebase-functions/v2/firestore"));
+    while (!existsSync(join(dir, "package.json")) && dirname(dir) !== dir) dir = dirname(dir);
+    const types = firestoreRequire(join(dir, "protos/compiledFirestore.js"));
+    firestoreCodec = types.google.events.cloud.firestore.v1.DocumentEventData;
+  }
+  const payload = {...data};
+  for (const key of ["oldValue", "value"]) {
+    const doc = payload[key];
+    if (!doc) continue;
+    payload[key] = {...doc, fields: eventFields(doc.fields),
+      createTime: eventTimestamp(doc.createTime), updateTime: eventTimestamp(doc.updateTime)};
+  }
+  const message = firestoreCodec.fromObject(payload);
+  const error = firestoreCodec.verify(message);
+  if (error) throw new Error(error);
+  return Buffer.from(firestoreCodec.encode(message).finish());
+}
+
 async function invokeBackground(functionsMap, manifest, msg, httpServer) {
   const spec = manifest.functions.find((f) => f.name === msg.function);
   if (!spec) throw new Error(`unknown function ${msg.function}`);
@@ -2331,6 +2372,11 @@ async function invokeBackground(functionsMap, manifest, msg, httpServer) {
         const ev = { ...msg.event, params: msg.params || msg.event?.params || {} };
         if (ev.datacontenttype === "application/protobuf" && typeof ev.data === "string") {
           ev.data = Buffer.from(ev.data, "base64");
+        } else if (!fn.__femuTrigger && ev.datacontenttype === "application/json" &&
+                   (ev.type === "google.cloud.firestore.document.v1.written" ||
+                    ev.type === "google.cloud.firestore.document.v1.written.withAuthContext")) {
+          ev.data = encodeWrittenEvent(ev.data);
+          ev.datacontenttype = "application/protobuf";
         }
         await fn(ev);
         return;
@@ -2593,6 +2639,7 @@ async function main() {
   callableAppCheckOptionsOf = callableInstrumentation.optionsOf;
   callableSdkInstalled = callableInstrumentation.sdkInstalled;
   const adminAppCheck = await instrumentAdminAppCheck(args.source, adminChannel);
+  firestoreRequire = createRequire(join(args.source, "package.json"));
   const modNs = await loadUserModule(args.source);
   const httpsErrorCtors = await resolveHttpsErrorCtors(args.source);
   const collected = collectFunctions(modNs);

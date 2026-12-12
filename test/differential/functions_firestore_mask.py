@@ -12,18 +12,43 @@ from functions_retry_idle import PROJECT, ROOT, SESSION, call, sample
 
 FIXTURE = """
 const {appendFileSync} = require("node:fs");
-for (const wire of ["json", "proto"]) {
-    const fn = event => appendFileSync(state + "/" + wire, JSON.stringify(
-        Buffer.isBuffer(event.data) ? event.data.toString("base64") : event.data.updateMask.fieldPaths) + "\\n");
+for (const wire of ["plain", "wrapper", "written"]) {
+    const fn = event => appendFileSync(state + "/" + wire, JSON.stringify([event.datacontenttype,
+        Buffer.isBuffer(event.data) ? event.data.toString("base64") : event.data.updateMask?.fieldPaths]) + "\\n");
     fn.__endpoint = {platform: "gcfv2", eventTrigger: {
-        eventType: "google.cloud.firestore.document.v1.updated",
+        eventType: "google.cloud.firestore.document.v1." + (wire === "written" ? "written" : "updated"),
         eventFilterPathPatterns: {document: "items/{id}"},
         eventFilters: {database: "(default)"}
     }};
-    if (wire === "proto") fn.run = () => {};
+    if (wire === "wrapper") fn.run = () => {};
     exports[wire] = fn;
 }
 """
+
+STANDALONE = r"""
+const {appendFileSync} = require("node:fs");
+for (const [name, format] of [["bare", {}], ["text", {protobuf:false}], ["binary", {protobuf:true}]]) {
+    const fn = event => appendFileSync(state + "/" + name, JSON.stringify([event.datacontenttype, Buffer.isBuffer(event.data)]) + "\n");
+    fn.__femuTrigger = {generation: 2, trigger: {type: "firestore", document: "items/{id}",
+        eventType: "google.cloud.firestore.document.v1.written", ...format}};
+    exports[name] = fn;
+}
+"""
+
+
+def standalone(info, root, rows):
+    host = info["environment"]["FIRESTORE_EMULATOR_HOST"]
+    url = f"/v1/projects/{PROJECT}/databases/(default)/documents/items/one"
+    assert request(host, "PATCH", url, {"fields": {"x": {"integerValue": "2"}}})[0] == 200
+    control = info["controlUrl"].split("/v1", 1)[0].rstrip("/")
+    code, _, idle = call(control, SESSION + ":awaitIdle", info["controlToken"], method="POST",
+                         payload={"compact": True, "timeoutSeconds": 6})
+    assert code == 200 and idle["idle"], idle
+    for name in ("bare", "text", "binary"):
+        expected = ["application/protobuf", True] if name == "binary" else ["application/json", False]
+        actual = json.loads((root / name).read_text())
+        assert actual == expected, (name, actual)
+
 
 KEYS = {"simple": "z0", "dot": "a.b", "tick": "a`b", "slash": "a\\b", "digit": "0x",
         "unicode": "雪", "space": "a b"}
@@ -36,7 +61,9 @@ def observe(info, root, rows):
     for i, row in enumerate(rows):
         url = f"/v1/projects/{PROJECT}/databases/(default)/documents/items/doc{i}"
         for version in (0, 1):
-            if "Width" in row:
+            if "Small" in row:
+                data = {"a": version, "z.z": version}
+            elif "Width" in row:
                 data = {f"k{n:04}": version for n in range(row["Width"])}
             else:
                 data = {"A": version, "m": version, "constant": 77}
@@ -49,14 +76,20 @@ def observe(info, root, rows):
                              payload={"compact": True, "timeoutSeconds": 6})
         assert code == 200 and idle["idle"], idle
         pair = []
-        for wire in ("json", "proto"):
+        for wire in ("plain", "wrapper", "written"):
             lines = (root / wire).read_text().splitlines()
+            if wire == "written":
+                assert len(lines) == (i + 1) * 2, (row, len(lines))
+                lines = [line for line in lines if one(base64.b64decode(json.loads(line)[1]), 3)]
             assert len(lines) == i + 1, (wire, row, len(lines))
-            item = json.loads(lines[-1])
+            content_type, item = json.loads(lines[-1])
+            binary = row["Profile"] == "strict" or wire == "written"
+            expected_type = "application/protobuf" if binary else "application/json"
+            assert (content_type, isinstance(item, str)) == (expected_type, binary), (row, wire, content_type)
             if isinstance(item, str):
                 item = [v.decode() for n, v in fields(one(base64.b64decode(item), 3)) if n == 1]
             pair.append(item)
-        assert pair[0] == pair[1], (row, pair)
+        assert pair[0] == pair[1] == pair[2], (row, pair)
         results.append(pair[0])
     return results
 
@@ -66,19 +99,21 @@ def main(native, reference, sdk):
         table = list(csv.DictReader(stream, delimiter="\t"))
     errors = []
     for profile in ("emulator", "strict"):
-        rows = [row for row in table if row["Profile"] == profile] + [{"Width": n} for n in (255, 256, 257)]
+        rows = [row for row in table if row["Profile"] == profile] + [{"Width": n, "Profile": profile} for n in (255, 256, 257)]
+        rows.append({"Profile": profile, "Small": True})
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
+            sample(native, False, sdk, root / "custom", profile, [], STANDALONE, standalone, products="functions,firestore")
             expected, actual = (sample(cli, ref, sdk, root / name, profile, rows, FIXTURE, observe,
                                        products="functions,firestore")
                                 for cli, ref, name in ((reference, True, "rust"), (native, False, "native")))
         assert len(rows) == len(expected) == len(actual)
         for row, left, right in zip(rows, expected, actual):
-            assert len(left) == row.get("Width", 3), row
+            assert len(left) == row.get("Width", 2 if "Small" in row else 3), row
             if left != right:
                 errors.append((row, left[:3], right[:3], len(left), len(right)))
     assert not errors, (len(errors), errors[:2], errors[-1])
-    print(f"{len(table) + 6} Firestore update masks match in JSON and protobuf")
+    print(f"{len(table) + 8} Firestore update masks match in JSON and protobuf")
 
 
 if __name__ == "__main__":

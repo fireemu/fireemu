@@ -297,6 +297,7 @@ typedef struct {
   femu_fn_fs_event_t fs_event;
   bool fs_with_auth_context;
   bool fs_protobuf_payload;
+  bool fs_standalone;
   char fs_database[64];
   char fs_namespace[64];
   char fs_document_raw[256];
