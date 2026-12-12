@@ -4,6 +4,7 @@
 #include "femu_http_drain_policy.h"
 #include "femu_control_diagnostics.h"
 #include "femu_server.h"
+#include "femu_auth_artifact_import.h"
 #include "femu_config_port_source.h"
 #include "femu_listener_policy.h"
 #include "femu_listen_backlog.h"
@@ -4533,7 +4534,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     return false;
   }
   if (auth_accounts.ptr != NULL) {
-    const char *refusal = femu_auth_artifact_import_accounts(&srv->services, auth_accounts, &srv->scratch_arena);
+    const char *refusal = femu_auth_artifact_import_accounts_at(&srv->services, auth_accounts, &srv->scratch_arena, start);
     if (refusal != NULL) {
       fprintf(stderr, "femu_cli up: cannot import Auth accounts: %s\n", refusal);
       femu_server_destroy(srv);

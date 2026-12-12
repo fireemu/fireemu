@@ -997,6 +997,8 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   /* File timestamps and the instant at which the server installs the accounts are independent. */
   static const char accounts[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
       "{\"localId\":\"earlier\",\"createdAt\":\"-1001\"},"
+      "{\"localId\":\"fraction\",\"createdAt\":\"1234\"},"
+      "{\"localId\":\"equal\",\"createdAt\":\"-1001\",\"validSince\":\"-2\"},"
       "{\"localId\":\"later\",\"createdAt\":\"1000\",\"validSince\":\"251\"}]}";
   const int64_t starts[] = {-2, 1700003000};
   for (size_t i = 0U; i < sizeof(starts) / sizeof(starts[0]); i++) {
@@ -1010,6 +1012,12 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
     char installed[64];
     snprintf(installed, sizeof(installed), "\"emulatorValidSince\":%" PRId64 ",", starts[i]);
     CHECK(fsc_has(earlier, installed) && fsc_has(later, installed));
+    femu_slice_t fraction, equal;
+    CHECK(femu_btree_get(&srv.services.auth_store, femu_slice_from_cstr("uid/fraction"), &fraction));
+    CHECK(femu_btree_get(&srv.services.auth_store, femu_slice_from_cstr("uid/equal"), &equal));
+    CHECK(fsc_has(fraction, installed) && fsc_has(equal, installed));
+    CHECK(fsc_has(fraction, "\"tokensRevoked\":true") && fsc_has(earlier, "\"tokensRevoked\":true"));
+    CHECK(fsc_has(later, "\"tokensRevoked\":true") && !fsc_has(equal, "\"tokensRevoked\":true"));
     femu_server_destroy(&srv);
   }
   s3_config(&cfg, false, false);

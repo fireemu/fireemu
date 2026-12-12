@@ -1,5 +1,6 @@
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_defaults.h"
+#include "femu_auth_artifact_import.h"
 #include "femu_auth_batch_sanity.h"
 #include "femu_auth_email_case.h"
 #include "femu_auth_mfa_batch.h"
@@ -5392,13 +5393,15 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
   rec->admin_created = true;
   rec->email_verified_recorded = true;
   rec->has_emulator_valid_since = true;
-  rec->emulator_valid_since_sec = rec->valid_since_sec;
-  rec->tokens_revoked = rec->valid_since_sec > auth_millis_whole_second(rec->created_at_ms);
+  int64_t floor_sec = auth_millis_whole_second(rec->created_at_ms);
+  rec->emulator_valid_since_sec = since.ptr != NULL ? rec->valid_since_sec : floor_sec;
+  rec->tokens_revoked = femu_auth_artifact_after_creation(since.ptr != NULL, rec->valid_since_sec, floor_sec,
+                                                         rec->created_at_ms % 1000LL != 0LL);
   return NULL;
 }
 
 static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena_t *arena, bool production,
-                                               femu_services_t *svc) {
+                                               femu_services_t *svc, const femu_i128_t *imported_at) {
   femu_json_val_t parsed;
   const char *invalid = "invalid ordinary Auth account artifact";
   if (femu_json_parse(document, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT ||
@@ -5417,6 +5420,7 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
     auth_user_rec_t rec;
     refusal = auth_read_artifact_row(&users->u.array_val.items[i], arena, production, &rec);
     if (refusal != NULL) break;
+    if (imported_at != NULL) auth_assign_emulator_valid_since(&rec, *imported_at);
     femu_slice_t key = auth_uid_key(arena, rec.uid);
     femu_slice_t previous;
     if (key.ptr == NULL) { refusal = "out of memory"; break; }
@@ -5441,11 +5445,16 @@ static const char *auth_read_artifact_accounts(femu_slice_t document, femu_arena
 }
 
 const char *femu_auth_artifact_check_accounts(femu_slice_t document, femu_arena_t *arena) {
-  return auth_read_artifact_accounts(document, arena, false, NULL);
+  return auth_read_artifact_accounts(document, arena, false, NULL, NULL);
 }
 
 const char *femu_auth_artifact_import_accounts(femu_services_t *svc, femu_slice_t document, femu_arena_t *arena) {
-  return auth_read_artifact_accounts(document, arena, auth_mfa_production(svc), svc);
+  return auth_read_artifact_accounts(document, arena, auth_mfa_production(svc), svc, NULL);
+}
+
+const char *femu_auth_artifact_import_accounts_at(femu_services_t *svc, femu_slice_t document,
+                                                  femu_arena_t *arena, femu_i128_t imported_at) {
+  return auth_read_artifact_accounts(document, arena, auth_mfa_production(svc), svc, &imported_at);
 }
 
 typedef struct {
