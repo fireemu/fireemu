@@ -5,29 +5,38 @@ import { auditStorageProbe, allowance } from "./storage-probe-audit.mjs";
 
 function evidence() {
   const { project, firebaseTools, differences } = allowance;
-  const { program } = differences[0];
   const other = Array.from({ length: 219 - differences.length }, (_, i) => {
     const id = "step-" + i;
     const body = { value: i };
     return i < 110 - differences.length ? { id, status: "parity", value: body } :
       { id, status: "documented-divergence", oracle: { value: "official" }, fireemu: body };
   });
-  const targets = differences.map(({ step, official }) => ({ id: step, status: "parity", value: structuredClone(official) }));
-  const matrix = {
-    version: 1, recordedAgainst: { firebaseTools }, project,
-    programs: [{ id: program, faults: [], steps: targets }, { id: "other", faults: [], steps: other }],
-  };
-  const observed = {
-    project,
-    programs: {
-      [program]: { fault: null, order: targets.map(({ id }) => id),
-        steps: Object.fromEntries(differences.map(({ step, rust }) => [step, structuredClone(rust)])) },
-      other: { fault: null, order: other.map((row) => row.id),
-        steps: Object.fromEntries(other.map((row) => [row.id, structuredClone(row.value ?? row.fireemu)])) },
-    },
-  };
-  const log = `${differences.length} storage-probe failure(s):\n\n` + differences.map(({ program, step, official, rust }) =>
-    `- ${program}#${step}: parity drift\n  matrix: ${JSON.stringify(official)}\n  run:    ${JSON.stringify(rust)}\n`).join("\n");
+  const matrix = { version: 1, recordedAgainst: { firebaseTools }, project, programs: [] };
+  const observed = { project, programs: {} };
+  let log = "5 storage-probe failure(s):\n\n";
+  for (const program of ["gcs-unsupported-surface", "triggers"]) {
+    const steps = [];
+    const actual = { fault: null, order: [], steps: {} };
+    for (const row of differences.filter((row) => row.program === program)) {
+      const { step: id, status, documents, official, fireemu, rust } = structuredClone(row);
+      log += `- ${program}#${id}: `;
+      if (program === "triggers") {
+        steps.push({ id, status, documents, oracle: official, fireemu });
+        log += `documented divergence drifted from its recorded fireemu value\n  documents: ${documents}\n  matrix: ${JSON.stringify(fireemu)}\n`;
+      } else {
+        steps.push({ id, status, value: official });
+        log += `parity drift\n  matrix: ${JSON.stringify(official)}\n`;
+      }
+      log += `  run:    ${JSON.stringify(rust)}\n\n`;
+      actual.order.push(id);
+      actual.steps[id] = rust;
+    }
+    matrix.programs.push({ id: program, faults: [], steps });
+    observed.programs[program] = actual;
+  }
+  matrix.programs.push({ id: "other", faults: [], steps: other });
+  observed.programs.other = { fault: null, order: other.map((row) => row.id),
+    steps: Object.fromEntries(other.map((row) => [row.id, structuredClone(row.value ?? row.fireemu)])) };
   return { matrix, observed, log, exitCode: 1 };
 }
 
@@ -67,7 +76,7 @@ const remaining = {
   "unexpected step": (e) => { e.observed.programs.other.steps.new = {}; },
   "duplicate order entry": (e) => { e.observed.programs.other.order[1] = "step-0"; },
   "program fault": (e) => { e.observed.programs.other.fault = "crash"; },
-  "debt classification": (e) => { e.matrix.programs[1].steps[0].status = "debt"; },
+  "debt classification": (e) => { e.matrix.programs.at(-1).steps[0].status = "debt"; },
   "unexpected stock failure": (e) => { e.log += "\n- other#step-0: parity drift\n"; },
   "misleading stock output": (e) => { e.log = e.log.replace(allowance.differences[0].step, "other-step"); },
   "different official value in stock output": (e) => { e.log = e.log.replace('"status":404', '"status":500'); },
@@ -76,6 +85,55 @@ for (const [name, mutate] of Object.entries(remaining)) {
   test(name, () => {
     const e = evidence();
     mutate(e);
+    assert.throws(() => auditStorageProbe(e));
+  });
+}
+
+const triggers = readFileSync(new URL("../../verification/pict/storage-audit.tsv", import.meta.url), "utf8");
+for (const line of triggers.trim().split("\n").slice(1)) {
+  const [write, api, source, change] = line.split("\t");
+  test(line.replaceAll("\t", " "), () => {
+    const e = evidence();
+    const id = write === "Upload" ? "finalize-on-firebase-media-upload" : "finalize-on-overwrite";
+    const recorded = e.observed.programs.triggers.steps[id];
+    const payload = source === "Observed" ? recorded : structuredClone(recorded);
+    const events = payload.events;
+    assert.equal(events.length, write === "Upload" ? 2 : 4);
+    const i = events.findIndex((event) => event.api === api.toLowerCase());
+    assert.notEqual(i, -1);
+    assert.match(events[i].eventType ?? events[i].type, write === "Upload" ? /\.finalized?$/ : /\.deleted?$/);
+    assert.equal(events[i].data.contentDisposition, "inline; filename*=utf-8''doc.txt");
+    if (change === "Omit") events.splice(i, 1);
+    if (change === "Duplicate") events.push(events[i]);
+    if (change === "Disposition") delete events[i].data.contentDisposition;
+    if (change === "Digest") events[i].data.crc32c = "changed";
+    if (source === "Log") e.log = e.log.replace(JSON.stringify(recorded), JSON.stringify(payload));
+    if (change === "None") {
+      assert.deepEqual(auditStorageProbe(e), { checked: 219, recordedMatches: 214, reviewed: 5 });
+    } else {
+      assert.throws(() => auditStorageProbe(e), /reviewed Rust response|stock storage probe reported different values/);
+    }
+  });
+}
+
+const invalidEvidence = {
+  "changed trigger authority": (e, step) => { step.documents += " changed"; },
+  "changed trigger classification": (e, step) => { step.status = "parity"; },
+  "changed trigger oracle": (e, step) => { step.oracle.events.pop(); },
+  "changed recorded fireemu events": (e, step) => { step.fireemu.events.pop(); },
+  "old recorded events as current result": (e, step) => { e.observed.programs.triggers.steps[step.id] = step.fireemu; },
+  "missing new generation finalize": (e) => { e.observed.programs.triggers.steps["finalize-on-overwrite"].events.pop(); },
+  "wrong trigger authority in log": (e) => { e.log = e.log.replace("FN-EVT-1", "FN-EVT-2"); },
+  "misclassified trigger in log": (e) => { e.log = e.log.replace(/documented divergence.*\n  documents: .*/, "parity drift"); },
+  "missing trigger authority in log": (e) => { e.log = e.log.replace(/  documents: .*\n/, ""); },
+  "wrong recorded payload in log": (e, step) => { e.log = e.log.replace(JSON.stringify(step.fireemu), "{}"); },
+  "wrong summary count": (e) => { e.log = e.log.replace("5 storage", "3 storage"); },
+  "duplicate trigger in log": (e) => { e.log = e.log.replace("finalize-on-overwrite", "finalize-on-firebase-media-upload"); },
+};
+for (const [name, mutate] of Object.entries(invalidEvidence)) {
+  test(name, () => {
+    const e = evidence();
+    mutate(e, e.matrix.programs.find(({ id }) => id === "triggers").steps[0]);
     assert.throws(() => auditStorageProbe(e));
   });
 }
