@@ -3,6 +3,20 @@
 
 /* --- C-with-PAL kernels (scripts/verify-pal.sh) --- */
 
+uint32_t femu_ps_reset_action(bool owned, bool loses_topic)
+  _ensures(owned ==> return == 1)
+  _ensures((!owned && loses_topic) ==> return == 2)
+  _ensures((!owned && !loses_topic) ==> return == 0)
+{
+  if (owned) {
+    return 1U;
+  }
+  if (loses_topic) {
+    return 2U;
+  }
+  return 0U;
+}
+
 bool femu_ps_page_size_ok(bool strict, int32_t page_size)
   _ensures(return == (!strict || (page_size >= 0 && page_size <= 1000)))
 {
@@ -1848,44 +1862,6 @@ void femu_ps_registry_expire_snapshots(femu_ps_registry_t *reg, int64_t now_nano
   remove_expired_snapshots(reg, now_nanos);
 }
 
-/* --- Project reset (state.rs:699-762) --- */
-
-/* `projects/{project}/...` */
-static bool context_in_project(femu_slice_t context, const void *arg) {
-  const femu_slice_t *project = arg;
-  femu_slice_t prefix = lit("projects/");
-  if (!slice_starts_with(context, prefix)) return false;
-  femu_slice_t rest = femu_slice_from_bytes(context.ptr + prefix.len, context.len - prefix.len);
-  return rest.len > project->len && slice_starts_with(rest, *project) && rest.ptr[project->len] == '/';
-}
-
-void femu_ps_registry_clear_project(femu_ps_registry_t *reg, femu_slice_t project) {
-  issued_retain(reg, context_in_project, &project);
-  size_t kept = 0U;
-  for (size_t i = 0U; i < reg->subs.count; i++) {
-    sub_entry_t *sub = reg->subs.items[i];
-    if (slice_eq(sub->project, project)) {
-      sub_free(sub);
-    } else {
-      reg->subs.items[kept++] = sub;
-    }
-  }
-  reg->subs.count = kept;
-  for (size_t i = reg->topics.count; i > 0U; i--) {
-    if (slice_eq(((const topic_entry_t *)reg->topics.items[i - 1U])->project, project)) remove_topic_at(reg, i - 1U);
-  }
-  kept = 0U;
-  for (size_t i = 0U; i < reg->snapshots.count; i++) {
-    snapshot_entry_t *snapshot = reg->snapshots.items[i];
-    if (slice_eq(snapshot->view.owner_project, project)) {
-      snapshot_drop(reg, snapshot);
-    } else {
-      reg->snapshots.items[kept++] = snapshot;
-    }
-  }
-  reg->snapshots.count = kept;
-}
-
 /* The project a list context belongs to (`context.split('/').nth(1)`), for contexts `clear_project` can remove. */
 static bool context_project(const issued_context_t *c, femu_slice_t *project) {
   femu_slice_t context = femu_slice_from_bytes((const uint8_t *)c->context, c->context_len);
@@ -2387,37 +2363,68 @@ void femu_ps_scope_restore_commit(femu_ps_scope_restore_t *restore) {
   free(restore);
 }
 
-/* One project that owns something and that `matches` accepts. */
-static bool next_matching_project(const femu_ps_registry_t *reg, femu_ps_project_pred_t matches, void *ctx,
-                                  femu_slice_t *project) {
-  for (size_t i = 0U; i < reg->issued.count; i++) {
-    if (context_project(reg->issued.items[i], project) && matches(ctx, *project)) return true;
-  }
-  for (size_t i = 0U; i < reg->topics.count; i++) {
-    *project = ((const topic_entry_t *)reg->topics.items[i])->project;
-    if (matches(ctx, *project)) return true;
-  }
-  for (size_t i = 0U; i < reg->subs.count; i++) {
-    *project = ((const sub_entry_t *)reg->subs.items[i])->project;
-    if (matches(ctx, *project)) return true;
-  }
-  for (size_t i = 0U; i < reg->snapshots.count; i++) {
-    *project = ((const snapshot_entry_t *)reg->snapshots.items[i])->view.owner_project;
-    if (matches(ctx, *project)) return true;
-  }
-  return false;
+/* --- Project reset (state.rs:699-762) --- */
+
+static bool same_project(void *ctx, femu_slice_t owner) {
+  return slice_eq(*(const femu_slice_t *)ctx, owner);
+}
+
+void femu_ps_registry_clear_project(femu_ps_registry_t *reg, femu_slice_t project) {
+  (void)femu_ps_registry_clear_projects_where(reg, same_project, &project);
 }
 
 bool femu_ps_registry_clear_projects_where(femu_ps_registry_t *reg, femu_ps_project_pred_t matches, void *ctx) {
-  /* Each round clears everything the chosen project owns, so the project cannot be chosen again; the copy keeps its
-   * name alive while its own entries are freed. */
-  femu_slice_t project;
-  while (next_matching_project(reg, matches, ctx, &project)) {
-    char *copy = dup_bytes(project);
-    if (copy == NULL) return false;
-    femu_ps_registry_clear_project(reg, femu_slice_from_bytes((const uint8_t *)copy, project.len));
-    free(copy);
+  /* Compact each sorted vector in place. No project names need copying and no allocation can fail after a deletion. */
+  scope_selection_t selection = {matches, ctx};
+  size_t kept = 0U;
+  for (size_t i = 0U; i < reg->issued.count; i++) {
+    issued_context_t *entry = reg->issued.items[i];
+    if (scope_selects(selection, context_owner_key(entry))) {
+      issued_context_free(entry);
+    } else {
+      reg->issued.items[kept++] = entry;
+    }
   }
+  reg->issued.count = kept;
+
+  /* Resolve attachments while the topic index is still intact. Detachment keeps the consumer's queued messages. */
+  kept = 0U;
+  for (size_t i = 0U; i < reg->subs.count; i++) {
+    sub_entry_t *sub = reg->subs.items[i];
+    bool owned = matches(ctx, sub->project);
+    const topic_entry_t *source = !owned && sub->attached ? find_topic(reg, sub->view.config.topic) : NULL;
+    uint32_t action = femu_ps_reset_action(owned, source != NULL && matches(ctx, source->project));
+    if (action == 1U) {
+      sub_free(sub);
+    } else {
+      if (action == 2U) {
+        sub->attached = false;
+        sub->view.config.topic = sentinel_topic();
+      }
+      reg->subs.items[kept++] = sub;
+    }
+  }
+  reg->subs.count = kept;
+  kept = 0U;
+  for (size_t i = 0U; i < reg->topics.count; i++) {
+    topic_entry_t *topic = reg->topics.items[i];
+    if (matches(ctx, topic->project)) {
+      topic_free(topic);
+    } else {
+      reg->topics.items[kept++] = topic;
+    }
+  }
+  reg->topics.count = kept;
+  kept = 0U;
+  for (size_t i = 0U; i < reg->snapshots.count; i++) {
+    snapshot_entry_t *snapshot = reg->snapshots.items[i];
+    if (matches(ctx, snapshot->view.owner_project)) {
+      snapshot_drop(reg, snapshot);
+    } else {
+      reg->snapshots.items[kept++] = snapshot;
+    }
+  }
+  reg->snapshots.count = kept;
   return true;
 }
 

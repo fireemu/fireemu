@@ -31,6 +31,7 @@
 #include "femu_control_sessions.h"
 #include "femu_firestore_admin.h"
 #include "femu_product_port.h"
+#include "femu_ps_port.h"
 #include "femu_stream_initial.h"
 
 #define TAG_LISTEN_CONTROL   ((void *)(uintptr_t)1U)
@@ -1235,6 +1236,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
     (void)femu_btree_reset_state(&srv->store);
     femu_btree_adopt_fork(&srv->store, &fs_next);
+    femu_ps_port_reset_scope(srv, NULL);
     abort_active_h2_bidi_streams(srv, c);
     femu_timer_queue_init(&srv->timers);
     if (srv->fn_rt != NULL &&
