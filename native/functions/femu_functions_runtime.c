@@ -107,7 +107,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_ps_name.h"
 #include "femu_ps_port.h"
 #include "femu_ps_pusher.h"
-#include "femu_session_registry.h"
+#include "femu_fn_await_scope.h"
 #include "femu_services_internal.h"
 #include "femu_tzdb_bundle.h"
 
@@ -4313,7 +4313,8 @@ static void rt_await_push_add(rt_await_broker_t *broker, rt_await_push_t row) {
 
 /* The reactor handles both products synchronously. No delivery transition can interleave these reads.
  * Before expiry we can stop at the first blocker. An expired request needs the full diagnostic counts. */
-static bool rt_await_settled(femu_server_t *srv, const femu_conn_t *conn, bool expired, rt_await_broker_t *broker) {
+static bool rt_await_settled(femu_server_t *srv, const femu_conn_t *conn, const femu_await_project_t *projects,
+                             bool expired, rt_await_broker_t *broker) {
   bool idle = conn->await_idle_named || femu_fn_runtime_is_quiescent(srv->fn_rt, conn->await_idle_scope_all);
   if (!conn->await_idle_include_broker || (!idle && !expired)) return idle;
   *broker = (rt_await_broker_t){0};
@@ -4329,7 +4330,7 @@ static bool rt_await_settled(femu_server_t *srv, const femu_conn_t *conn, bool e
     if (sub.config->push_endpoint.len == 0U) continue;
     femu_slice_t name = sub.config->name, project, id;
     if (!femu_ps_name_split(name, "subscriptions", &project, &id) ||
-        femu_session_is_named(&srv->services, project)) continue;
+        !femu_fn_await_has_project(projects, conn->await_idle_project_count, conn->await_idle_named, project)) continue;
     bool in_flight = femu_ps_sub_outstanding_count(sub.state) != 0U;
     int64_t due = now;
     if (!in_flight && !femu_ps_sub_next_available_at(sub.state, sub.config, &due)) continue;
@@ -4418,8 +4419,10 @@ void femu_fn_await_poll(femu_server_t *srv) {
     if (!c->active || !c->paused_await_idle) continue;
     rt_await_broker_t broker;
     bool expired = now_m >= c->await_idle_deadline_mono_ms;
-    bool idle = rt_await_settled(srv, c, expired, &broker);
+    bool idle = rt_await_settled(srv, c, c->await_idle_projects, expired, &broker);
     if (!idle && !expired) continue;
+    free(c->await_idle_projects);
+    c->await_idle_projects = NULL;
     c->paused_await_idle = false;
     rt_reply_await_idle(srv, c, idle, &broker);
     femu_server_resume_conn(srv, c);
@@ -6508,6 +6511,19 @@ static void rt_control_read(femu_fn_runtime_t *rt, femu_conn_t *conn, uint8_t vi
   fn_db_free(&out);
 }
 
+/* A default wait excludes the projects registered when it started, even if ownership later changes. */
+static bool rt_await_projects(const femu_session_registry_t *registry, const char *named, femu_await_project_t *rows,
+                              size_t *count) {
+  if (named != NULL) return femu_fn_await_append(rows, FEMU_SESSIONS_MAX, count, femu_slice_from_cstr(named));
+  if (registry == NULL) return true;
+  for (size_t i = 0U; i < femu_sessions_count(registry); i++) {
+    const char *project = femu_sessions_project_at(registry, i);
+    if (strcmp(project, femu_sessions_default_project(registry)) == 0) continue;
+    if (!femu_fn_await_append(rows, FEMU_SESSIONS_MAX, count, femu_slice_from_cstr(project))) return false;
+  }
+  return true;
+}
+
 static void rt_await_unknown(femu_server_t *srv, femu_conn_t *conn, femu_slice_t session, bool valid_name, bool ka) {
   fn_dynbuf_t message, body;
   fn_db_init(&message, 128U);
@@ -6579,6 +6595,13 @@ void femu_fn_await_idle(femu_server_t *srv, femu_conn_t *client_conn, const femu
   }
   femu_arena_destroy(&arena);
 
+  femu_await_project_t projects[FEMU_SESSIONS_MAX];
+  client_conn->await_idle_project_count = 0U;
+  if (options.broker && !rt_await_projects(srv->sessions, project, projects, &client_conn->await_idle_project_count)) {
+    femu_server_send_conn_json(srv, client_conn, 503U, "Service Unavailable",
+                               "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE\"}}", ka);
+    return;
+  }
   if (!named) femu_fn_runtime_tick(srv->fn_rt);
   client_conn->await_idle_named = named;
   client_conn->await_idle_scope_all = options.all;
@@ -6586,10 +6609,21 @@ void femu_fn_await_idle(femu_server_t *srv, femu_conn_t *client_conn, const femu
   client_conn->await_idle_include_broker = options.broker;
   client_conn->await_idle_keep_alive = ka;
   rt_await_broker_t broker;
-  bool idle = rt_await_settled(srv, client_conn, timeout_ms == 0ULL, &broker);
+  bool idle = rt_await_settled(srv, client_conn, projects, timeout_ms == 0ULL, &broker);
   if (idle || timeout_ms == 0ULL) {
     rt_reply_await_idle(srv, client_conn, idle, &broker);
     return;
+  }
+  /* Immediate replies never allocate a retained scope. Only suspended waits own a copy. */
+  if (client_conn->await_idle_project_count != 0U) {
+    size_t bytes = client_conn->await_idle_project_count * sizeof(projects[0]);
+    client_conn->await_idle_projects = malloc(bytes);
+    if (client_conn->await_idle_projects == NULL) {
+      femu_server_send_conn_json(srv, client_conn, 503U, "Service Unavailable",
+                                 "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE\"}}", ka);
+      return;
+    }
+    memcpy(client_conn->await_idle_projects, projects, bytes);
   }
   client_conn->paused_await_idle = true;
   client_conn->await_idle_deadline_mono_ms = rt_mono_ms() + timeout_ms;
@@ -7149,6 +7183,8 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
   if (rt->srv) {
     for (size_t i = 0U; i < rt->srv->max_conns; i++) {
       if (rt->srv->conns[i].active && rt->srv->conns[i].paused_await_idle) {
+        free(rt->srv->conns[i].await_idle_projects);
+        rt->srv->conns[i].await_idle_projects = NULL;
         rt->srv->conns[i].paused_await_idle = false;
       }
     }

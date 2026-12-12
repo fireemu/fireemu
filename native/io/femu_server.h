@@ -199,6 +199,9 @@ typedef struct {
   uint64_t tx_wait_deadline_ms;
   femu_i128_t tx_wait_virtual_start; /* the virtual clock when the wait began (the strict profile counts it too) */
   bool in_event_loop;
+  /* A paused broker wait keeps the projects selected at admission. */
+  struct femu_await_project *await_idle_projects;
+  size_t await_idle_project_count;
   bool await_idle_named;
   bool await_idle_scope_all;
   bool await_idle_compact;

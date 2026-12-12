@@ -364,6 +364,7 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   for (size_t i = 0U; i < c->h2_stream_slots; i++) {
     h2_stream_free(srv, &c->h2_streams[i]);
   }
+  free(c->await_idle_projects);
   free(c->h2_streams);
   free(c->h2_discard_hdr_buf);
   free(c->h2_hpack);
