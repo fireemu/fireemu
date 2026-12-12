@@ -46,9 +46,11 @@ def exercise(root, info, reference, row, index):
         assert code == 200, (path, code, body)
         return body
 
-    def idle(scope, timeout=0):
-        code, _, body = call(control, SESSION + ":awaitIdle", token, method="POST",
-                             payload={"scope": scope, "compact": True, "timeoutSeconds": timeout})
+    def idle(scope=None, timeout=0):
+        payload = {"compact": True, "timeoutSeconds": timeout}
+        if scope is not None:
+            payload["scope"] = scope
+        code, _, body = call(control, SESSION + ":awaitIdle", token, method="POST", payload=payload)
         if code == 200:
             assert body["idle"], body
         else:
@@ -98,6 +100,12 @@ def exercise(root, info, reference, row, index):
         else:
             schedule()
             enqueue_tasks()
+        if row["Profile"] == "strict" and not enabled:
+            # A manual run occupies one of two catch-up slots. Defer the second minute.
+            command("/clock:advance", {"seconds": 120})
+            code, _, body = call(control, SESSION + ":awaitIdle", token, method="POST",
+                                 payload={"scope": "all", "compact": True, "timeoutSeconds": 0})
+            assert code == 504 and body["error"]["status"]["catchUpPending"], body
         assert not runs.exists() and idle("all") == idle("runnable") == 504
         release.touch()
         response = client.getresponse()
@@ -107,7 +115,9 @@ def exercise(root, info, reference, row, index):
         client.close()
 
     result["runnable"] = idle("runnable", 5)
+    assert result["runnable"] == 200, result
     result["all"] = idle("all")
+    assert idle() == result["all"], result
     result["order"] = runs.read_text().splitlines() if runs.exists() else []
     if select_one and result.get("released") == 1:
         assert command("/functions/work:run", {"task": peer})["released"] == 1
@@ -129,7 +139,7 @@ def sample(binary, reference, sdk, root, profile, rows):
         "schemaVersion": 1, "profile": profile, "appCheck": {"enabled": False},
         "daemon": {"clock": "frozen", "clockStart": "2026-02-01T08:00:00Z"},
         "functions": {"source": "functions", "maxGlobalConcurrency": 1, "clock": {"tasks": "virtual"}},
-        "scheduler": {"overlap": "allow", "catchUp": "all", "maxCatchUpRuns": 1},
+        "scheduler": {"overlap": "queue" if profile == "strict" else "allow", "catchUp": "all", "maxCatchUpRuns": 2},
     }))
     args = [binary, "up", "--only", "functions", "--project", PROJECT, "--config", config,
             "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",
@@ -176,10 +186,11 @@ def main():
             c = sample(native, False, sdk, root / "native", profile, rows)
         for index, row in enumerate(rows):
             count = 1 if row["Release"] == "one" else 2
-            runs = ["job", f"first-{index}", f"peer-{index}"]
+            jobs = 3 if profile == "strict" and row["Background"] == "disabled" else 1
+            runs = ["job"] * jobs + [f"first-{index}", f"peer-{index}"]
             want = {"created": [200, 200], "released": count, "scheduled": True,
                     "runnable": 200, "all": 504 if count == 1 else 200,
-                    "order": runs[:1 + count], "complete": runs + ["job"]}
+                    "order": runs[:jobs + count], "complete": runs + ["job"]}
             print(json.dumps({**row, "rust": rust[index], "native": c[index]}), flush=True)
             if rust[index] != want or c[index] != want:
                 failures.append(row)
