@@ -1,0 +1,10 @@
+Mode	Receipt	Input
+Default	Missing	Same
+Default	Valid	Same
+Cached	Missing	Same
+Cached	Valid	Same
+Cached	Damaged	Same
+Cached	Valid	Header
+Cached	Valid	Args
+Cached	Valid	Environment
+Bypass	Valid	Same
