@@ -5076,28 +5076,36 @@ static const char *auth_batch_stored_factor_refusal(const femu_json_val_t *items
   return errors[femu_auth_mfa_batch_error(auth_import_duplicate_factor_ids(ids, count), control_name)];
 }
 
+/* Decode row fields in adapter order. The store checks control characters after the emulator's conflicts. */
 static const char *auth_read_import_profile(const femu_json_val_t *row, auth_user_rec_t *rec,
-                                            femu_slice_t *claims_text) {
+                                            femu_slice_t *claims_text, bool artifact) {
   if (!auth_opt_str(row, "localId", &rec->uid)) return "INVALID_ARGUMENT : localId must be a string";
   if (rec->uid.len == 0U) return "localId is missing";
   if (!auth_opt_str(row, "email", &rec->email)) return "INVALID_ARGUMENT : email must be a string";
-  if (!auth_opt_str(row, "phoneNumber", &rec->phone_number) || !auth_opt_str(row, "displayName", &rec->display_name) ||
-      !auth_opt_str(row, "photoUrl", &rec->photo_url) || !auth_opt_str(row, "customAttributes", claims_text) ||
-      !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
-      !auth_opt_bool(row, "disabled", false, &rec->disabled)) {
-    return "INVALID_ARGUMENT : a member has the wrong type";
-  }
-  if (auth_utf16_units(rec->uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS || auth_has_control_character(rec->uid)) {
-    return "invalid local id";
-  }
+  if (rec->email.ptr != NULL && (!artifact || rec->email.len > 0U) &&
+      memchr(rec->email.ptr, '@', rec->email.len) == NULL) return "email is invalid";
   if (rec->email.ptr == NULL) rec->email = femu_slice_from_cstr("");
-  if (rec->email.ptr != NULL && rec->email.len > 0U && !auth_email_storable(rec->email)) return "email is invalid";
+  if (!auth_opt_str(row, "phoneNumber", &rec->phone_number)) return "INVALID_ARGUMENT : phoneNumber must be a string";
   if (rec->phone_number.ptr != NULL && !auth_phone_is_e164(rec->phone_number)) return "phone number format is invalid";
-  if (auth_has_control_character(rec->display_name) || auth_has_control_character(rec->photo_url) ||
-      rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES) {
-    return "INVALID_ARGUMENT : a profile member must not contain control characters";
-  }
+  if (!auth_opt_str(row, "customAttributes", claims_text)) return "INVALID_ARGUMENT : customAttributes must be a string";
   return NULL;
+}
+
+static const char *auth_read_import_display(const femu_json_val_t *row, auth_user_rec_t *rec) {
+  if (!auth_opt_str(row, "displayName", &rec->display_name)) return "INVALID_ARGUMENT : displayName must be a string";
+  if (!auth_opt_str(row, "photoUrl", &rec->photo_url)) return "INVALID_ARGUMENT : photoUrl must be a string";
+  if (!auth_opt_bool(row, "disabled", false, &rec->disabled)) return "INVALID_ARGUMENT : disabled must be a boolean";
+  rec->display_name_empty = rec->display_name.ptr != NULL && rec->display_name.len == 0U;
+  rec->photo_url_empty = rec->photo_url.ptr != NULL && rec->photo_url.len == 0U;
+  return NULL;
+}
+
+static const char *auth_stored_import_profile(const auth_user_rec_t *rec) {
+  static const char *const errors[] = {NULL, "invalid local id", "invalid email"};
+  bool invalid_uid = auth_utf16_units(rec->uid) > FEMU_AUTH_MAX_LOCAL_ID_UTF16_UNITS || auth_has_control_character(rec->uid);
+  bool invalid_email = rec->email.len > 0U && !auth_email_storable(rec->email);
+  bool invalid_text = auth_has_control_character(rec->display_name) || auth_has_control_character(rec->photo_url);
+  return errors[femu_auth_batch_profile_issue(invalid_uid, invalid_email, invalid_text)];
 }
 
 static const char *auth_batch_shape_refusal(bool provider, femu_json_kind_t kind,
@@ -5143,12 +5151,8 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   shape = auth_batch_array_refusal(femu_json_object_get(row, femu_slice_from_cstr("providerUserInfo")), true);
   if (shape != NULL) return shape;
   femu_slice_t claims_text;
-  const char *profile_refusal = auth_read_import_profile(row, rec, &claims_text);
+  const char *profile_refusal = auth_read_import_profile(row, rec, &claims_text, false);
   if (profile_refusal != NULL) return profile_refusal;
-  if (rec->email.len == 0U) {
-    const femu_json_val_t *email = femu_json_object_get(row, femu_slice_from_cstr("email"));
-    if (email != NULL && email->kind == FEMU_JSON_STRING) return "email is invalid";
-  }
   if (claims_text.len > 0U && svc->profile.kind == FEMU_PROFILE_STRICT) {
     const char *claims_refusal = auth_strict_custom_claims(claims_text, arena, &rec->custom_claims);
     if (claims_refusal != NULL) return claims_refusal;
@@ -5167,7 +5171,11 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
     rec->custom_claims = claims;
   }
   const char *refusal = auth_batch_row_providers(row, rec);
-  if (refusal == NULL) refusal = auth_batch_row_factors(svc, row, now, arena, next_enrollment_seq, rec);
+  if (refusal != NULL) return refusal;
+  if (!auth_opt_bool(row, "emailVerified", false, &rec->email_verified)) return "INVALID_ARGUMENT : emailVerified must be a boolean";
+  refusal = auth_batch_row_factors(svc, row, now, arena, next_enrollment_seq, rec);
+  if (refusal != NULL) return refusal;
+  refusal = auth_read_import_display(row, rec);
   if (refusal != NULL) return refusal;
   auth_mark_created(rec, now);
   auth_decode_last_refresh_at(auth_json_str_member(row, "lastRefreshAt"), rec);
@@ -5338,7 +5346,10 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
   memset(rec, 0, sizeof(*rec));
   femu_slice_t unused_claims, phone;
   if (!auth_artifact_optional_text(row, "phoneNumber", &phone) || !auth_artifact_phone_providers(row) ||
-      auth_read_import_profile(row, rec, &unused_claims) != NULL ||
+      auth_read_import_profile(row, rec, &unused_claims, true) != NULL ||
+      !auth_opt_bool(row, "emailVerified", false, &rec->email_verified) ||
+      auth_read_import_display(row, rec) != NULL || auth_stored_import_profile(rec) != NULL ||
+      rec->display_name.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES || rec->photo_url.len > FEMU_AUTH_MAX_ACCOUNT_TEXT_BYTES ||
       !auth_parse_millis(auth_json_str_member(row, "createdAt"), &rec->created_at_ms) ||
       !auth_parse_millis(auth_json_str_member(row, "validSince"), &rec->valid_since_sec)) {
     return invalid;
@@ -5350,8 +5361,6 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, femu_arena
   rec->has_valid_since = true;
   rec->admin_created = true;
   rec->email_verified_recorded = true;
-  rec->display_name_empty = rec->display_name.ptr != NULL && rec->display_name.len == 0U;
-  rec->photo_url_empty = rec->photo_url.ptr != NULL && rec->photo_url.len == 0U;
   rec->has_emulator_valid_since = true;
   rec->emulator_valid_since_sec = rec->valid_since_sec;
   rec->tokens_revoked = rec->valid_since_sec > auth_millis_whole_second(rec->created_at_ms);
@@ -5534,6 +5543,8 @@ static const char *auth_batch_row_conflict(const femu_cow_btree_t *tree,
   }
   /* Strict passes `allow_overwrite`: production upserts by localId whatever the request says. */
   if (exists && !allow_overwrite) return "localId belongs to an existing account - can not overwrite.";
+  const char *profile_error = auth_stored_import_profile(rec);
+  if (profile_error != NULL) return profile_error;
   /* The store validates provider text after the emulator checks existing accounts.
    * Row errors omit the prefix used by the corresponding HTTP request errors. */
   for (size_t i = 0U; i < rec->provider_count; i++) {

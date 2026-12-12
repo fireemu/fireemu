@@ -22,6 +22,10 @@ void proof_auth_batch_sanity(void) {
   uint32_t issue = femu_auth_batch_provider_issue(derived, raw_text, pair, email_text);
   assert(issue == (derived ? 1U : (!raw_text ? 2U : (!pair ? 3U : (!email_text ? 4U : 0U)))));
 
+  bool invalid_uid = nondet_bool(), invalid_email = nondet_bool(), invalid_text = nondet_bool();
+  uint32_t profile = femu_auth_batch_profile_issue(invalid_uid, invalid_email, invalid_text);
+  assert(profile == (invalid_uid ? 1U : (invalid_email ? 2U : (invalid_text ? 1U : 0U))));
+
   int32_t order = nondet_order();
   assert(femu_auth_owner_change(order) == (order > 0 ? 2U : (order < 0 ? 1U : 0U)));
 
