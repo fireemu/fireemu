@@ -438,6 +438,9 @@ schedule_tlc_violation TokenAdmission stale StorageAdmitsOnlyLive
 schedule_tlc_violation TokenAdmission reach StorageNeverAdmitsTenant
 schedule_tlc StorageNamedSnapshotOwnership "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageNamedSnapshotOwnership foreign ForeignReleased
+schedule_tlc StorageDefaultCapture "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageDefaultCapture unfiltered ScopedRestore
+schedule_tlc_violation StorageDefaultCapture partial FailedCaptureUnchanged
 schedule_tlc StorageObjectByteLimit "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageObjectByteLimit early RefusalPreservesObject
 schedule_tlc_violation StorageObjectByteLimit boundary ResponseMatchesLimit
@@ -553,6 +556,8 @@ schedule_tlc_violation CliAuthEffectiveSettings drop_named NamedKeepsInitialValu
 schedule_tlc_violation CliAuthEffectiveSettings drop_reset ResetKeepsLiveConfig
 schedule_tlc AuthProviderDisplayTypes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthProviderDisplayTypes accept-invalid RowsAgree
+schedule_tlc AuthSignupDisplay "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthSignupDisplay skip-display DisplayWins
 schedule_tlc AuthProviderDisplay "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthProviderDisplay drop-empty DisplayAgrees
 schedule_tlc AuthBatchPrimaryPhones "$TLC_WORKERS_LIGHT"

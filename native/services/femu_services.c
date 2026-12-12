@@ -839,14 +839,21 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
 
   femu_fs_timeline_t *captured = NULL;
   if (!femu_fs_timeline_capture(svc, NULL, &captured)) return FEMU_STORE_ERR_OOM;
+  femu_cow_btree_t storage;
+  if (!femu_session_scope_stage_default_storage(svc, &storage)) {
+    femu_fs_timeline_list_destroy(captured);
+    return FEMU_STORE_ERR_OOM;
+  }
   if (!femu_appcheck_capture_dynamic_tokens(svc->appcheck, (size_t)slot)) {
+    femu_btree_destroy(&storage);
     femu_fs_timeline_list_destroy(captured);
     return FEMU_STORE_ERR_OOM;
   }
 
   /* The root updates allocate nothing after the slot checks and fallible service captures. */
   (void)femu_btree_checkpoint(&svc->auth_store, name);
-  (void)femu_btree_checkpoint(&svc->storage_store, name);
+  (void)femu_btree_checkpoint_view(&svc->storage_store, name, &storage);
+  femu_btree_destroy(&storage);
   svc->snap_valid[slot] = true;
   svc->snap_name_len[slot] = (uint8_t)name.len;
   memcpy(svc->snap_name[slot], name.ptr, name.len);
