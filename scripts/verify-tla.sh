@@ -514,6 +514,7 @@ schedule_tlc_violation CliAuthEffectiveSettings drop_named NamedKeepsInitialValu
 schedule_tlc_violation CliAuthEffectiveSettings drop_reset ResetKeepsLiveConfig
 schedule_tlc CliAuthPhoneOwners "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthPhoneOwners no-promotion OwnersAgree
+schedule_tlc_violation CliAuthPhoneOwners skip-extra AssignmentAgrees
 schedule_tlc CliAuthMultipleAccounts "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliAuthMultipleAccounts partial NoPartialPublication
 schedule_tlc CliAuthMfaArtifact "$TLC_WORKERS_LIGHT"

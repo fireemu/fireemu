@@ -1,0 +1,3 @@
+Profile: Strict, Emulator, Exact
+Owner: First, Second
+Operation: Keep, Null, Same, New, Clear, SetClear

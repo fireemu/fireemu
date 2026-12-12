@@ -739,7 +739,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_temporary_proof(void) {
     const char *other_token = sa5_account(&e, "tp-other", "tp-other@example.com");
 
     CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", "{\"sessionInfo\":\"vsess-999-00000000\",\"code\":\"123456\"}"),
-                           strict ? "INVALID_SESSION_INFO" : "SESSION_EXPIRED"));
+                           "INVALID_SESSION_INFO"));
 
     session = sa5_phone_session(&e, "+16505550101");
     uint16_t st = sac_client(&e, "signInWithPhoneNumber",
@@ -3189,6 +3189,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_cli_phone_owners(void) {
   static const char invalid[] = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
       "{\"localId\":\"aaa\",\"phoneNumber\":\"+1234567\",\"createdAt\":\"0\",\"validSince\":\"0\"},"
       "{\"localId\":\"bad\",\"phoneNumber\":\"1234567\",\"createdAt\":\"0\",\"validSince\":\"0\"}]}";
+  CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"zulu\",\"displayName\":\"Nonprimary\"}")));
+  CHECK(sa5_lookup_has(&e, "zulu", "Nonprimary"));
+  CHECK(sac_is(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"alpha\",\"phoneNumber\":\"+1234567\"}"),
+               400U, "PHONE_NUMBER_EXISTS"));
   uint64_t version = e.svc.next_token_version;
   CHECK(femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(invalid), &e.arena) != NULL);
   CHECK(e.svc.next_token_version == version);
