@@ -55,8 +55,8 @@ def inventory(binary, fixture, scratch, reference, *, configured=True, enqueue=T
                 request = Request(control + "/v1/sessions/default/functions", headers=auth)
                 with urlopen(request, timeout=5) as response:
                     functions = json.load(response)["functions"]
-                control_names = [entry if reference else entry["name"] for entry in functions]
-                assert [entry["name"] for entry in snapshots[0][1]["functions"]] == control_names
+                assert all(isinstance(entry, str) for entry in functions)
+                assert [entry["name"] for entry in snapshots[0][1]["functions"]] == functions
             if not configured or not enqueue:
                 return snapshots
             # Insertion order differs from alphabetical name and schedule order.

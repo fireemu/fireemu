@@ -985,11 +985,23 @@ static FEMU_TEST_NOINLINE void test_mut_server_fn_timeout_log(void) {
                "GET /v1/sessions/default/functions/logs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
   got = loopback_exchange_eof(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(got > 0U && strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strstr((const char *)resp, "\"lines\":") != NULL && strstr((const char *)resp, "\"logs\":") != NULL);
+  CHECK(strstr((const char *)resp, "timed out after") == NULL);
   static const char kWarn[] =
-      "\"severity\":\"WARN\",\"function\":\"slow\",\"invocationId\":\"\",\"message\":\"Your function \\\"slow\\\" "
-      "timed out after ~1s. To configure this timeout, see\\n      "
-      "https://firebase.google.com/docs/functions/manage-functions#set_timeout_and_memory_allocation.\"}";
-  CHECK(strstr((const char *)resp, kWarn) != NULL);
+      "Your function \"slow\" timed out after ~1s. To configure this timeout, see\n      "
+      "https://firebase.google.com/docs/functions/manage-functions#set_timeout_and_memory_allocation.";
+  const femu_fn_outbox_t *box = femu_fn_test_outbox(srv.fn_rt);
+  unsigned warnings = 0U;
+  for (uint32_t i = 0U; i < box->log_count; i++) {
+    uint32_t slot = femu_fn_ring_slot_index(box->log_head, i, FEMU_FN_MAX_LOG_RECORDS);
+    const femu_fn_log_entry_t *entry = &box->logs[slot];
+    if (strcmp(entry->severity, "WARN") != 0) continue;
+    CHECK(strcmp(entry->function_name, "slow") == 0 && entry->invocation_id[0] == '\0');
+    CHECK(entry->message != NULL && entry->message_len == sizeof(kWarn) - 1U);
+    CHECK(memcmp(entry->message, kWarn, sizeof(kWarn) - 1U) == 0);
+    warnings++;
+  }
+  CHECK(warnings == 1U);
   femu_server_destroy(&srv);
   char p[384];
   snprintf(p, sizeof(p), "%s/package.json", fn_dir);

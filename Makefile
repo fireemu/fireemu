@@ -287,6 +287,9 @@ diff-test-public-rest: build/femu_cli
 	python3 -B test/differential/auth_batch_row_shapes.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_batch_millis.py --native build/femu_cli --reference "$$rust"; \
 	python3 -B test/differential/auth_batch_sanity.py --native build/femu_cli --reference "$$rust"; \
+	python3 -B test/differential/auth_batch_priority.py --native build/femu_cli --reference "$$rust"; \
+	python3 -B test/differential/auth_email_case.py --native build/femu_cli --reference "$$rust"; \
+	python3 -B scripts/gen-auth-lowercase.py --check --reference "$$repo"; \
 	python3 test/differential/auth_provider_display_types.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/auth_provider_display.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/auth_batch_primary_phones.py --native build/femu_cli --reference "$$rust"; \
@@ -303,6 +306,7 @@ diff-test-public-rest: build/femu_cli
 	python3 -B test/differential/functions_retry_idle.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_task_lookup.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_task_route.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	python3 -B test/differential/functions_control_view.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 -B test/differential/functions_schedule_order.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	python3 test/differential/functions_ui_history.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"
 

@@ -34,6 +34,7 @@
 #include "femu_product_registry.h"
 #include "femu_functions.h"
 #include "femu_functions_activity.h"
+#include "femu_functions_control_test.h"
 #include "femu_functions_runtime.h"
 #include "femu_tzdb_bundle.h"
 #include "femu_server.h"
@@ -12870,21 +12871,25 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "\"api-echoCall\"") != NULL);
 
+  /* The public status lists names. Check the loaded SDK options in the live registry. */
+  const femu_fn_registry_t *registry = femu_fn_test_registry(srv.fn_rt);
   for (unsigned i = 0U; i < task_count; i++) {
-    char expected[192];
-    CHECK(snprintf(expected, sizeof(expected),
-                   "\"name\":\"task%u\",\"entryPoint\":\"task%u\",\"region\":\"us-central1\",\"generation\":%u,\"kind\":\"tasks\"",
-                   i, i, task_generation[i]) > 0);
-    const char *entry = strstr((const char *)resp, expected);
-    CHECK(entry != NULL);
-    const char *config = strstr(entry, ",\"taskQueue\":");
-    CHECK(config != NULL && config < strchr(entry, '}'));
-    const char *expected_config = task_custom[i]
-        ? ",\"taskQueue\":{\"maxAttempts\":7,\"minBackoffMs\":250,\"maxBackoffMs\":3600000,\"maxDoublings\":16,"
-          "\"maxRetryMs\":42125,\"maxConcurrentDispatches\":1000,\"maxDispatchesPerSecond\":1.5}"
-        : ",\"taskQueue\":{\"maxAttempts\":3,\"minBackoffMs\":100,\"maxBackoffMs\":3600000,\"maxDoublings\":16,"
-          "\"maxRetryMs\":null,\"maxConcurrentDispatches\":1000,\"maxDispatchesPerSecond\":500}";
-    CHECK(strncmp(config, expected_config, strlen(expected_config)) == 0);
+    char name[32], quoted[40];
+    CHECK(snprintf(name, sizeof(name), "task%u", i) > 0);
+    CHECK(snprintf(quoted, sizeof(quoted), "\"%s\"", name) > 0);
+    CHECK(strstr((const char *)resp, quoted) != NULL);
+    const femu_fn_def_t *def = femu_fn_registry_find(registry, name);
+    CHECK(def != NULL && strcmp(def->name, name) == 0 && strcmp(def->entry_point, name) == 0);
+    CHECK(strcmp(def->region, "us-central1") == 0 && def->generation == task_generation[i]);
+    CHECK(def->kind == FEMU_FN_TRIG_TASKS);
+    const femu_fn_task_queue_options_t *queue = &def->task_queue;
+    CHECK(queue->max_attempts == (task_custom[i] ? 7U : 3U));
+    CHECK(queue->min_backoff_ms == (task_custom[i] ? 250U : 100U));
+    CHECK(queue->max_backoff_ms == 3600000U && queue->max_doublings == 16U);
+    CHECK(queue->has_max_retry_ms == task_custom[i]);
+    CHECK(!task_custom[i] || queue->max_retry_ms == 42125U);
+    CHECK(queue->max_concurrent_dispatches == 1000U);
+    CHECK(queue->max_dispatches_per_second == (task_custom[i] ? 1.5 : 500.0));
   }
   const char *inventory_body = strstr((const char *)resp, "\r\n\r\n");
   CHECK(inventory_body != NULL);
@@ -13573,10 +13578,17 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   for (unsigned poll = 0U; poll < 600U; poll++) {
     rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)late_history, sizeof(late_history) - 1U, resp, sizeof(resp));
     CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
-    if (strstr((const char *)resp, "\"function\":\"taskLate\",\"trigger\":\"tasks\",\"state\":\"running\",\"attempt\":2") != NULL) {
-      running_retry = true;
-      break;
+    CHECK(strstr((const char *)resp, "\"active\":") == NULL);
+    const femu_fn_outbox_t *box = femu_fn_test_outbox(srv.fn_rt);
+    for (uint32_t i = 0U; i < box->active_count; i++) {
+      const femu_fn_event_record_t *record = &box->active[i];
+      if (record->state == FEMU_FN_EV_RUNNING && record->attempt == 2U && record->task_dispatch &&
+          strcmp(record->function_name, "taskLate") == 0 && strcmp(record->trigger_type, "tasks") == 0) {
+        running_retry = true;
+        break;
+      }
     }
+    if (running_retry) break;
     (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
   }
   char release_path[384];
@@ -13587,7 +13599,13 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)task_await, sizeof(task_await) - 1U, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)late_history, sizeof(late_history) - 1U, resp, sizeof(resp));
-  CHECK(rlen > 0U && strstr((const char *)resp, "\"function\":\"taskLate\",\"trigger\":\"tasks\",\"state\":\"succeeded\",\"attempt\":2") != NULL);
+  CHECK(rlen > 0U && strstr((const char *)resp, "\"attempt\":2,\"function\":\"taskLate\",\"outcome\":\"http 204\",\"httpMethod\":\"POST\"") != NULL);
+  const femu_fn_outbox_t *finished = femu_fn_test_outbox(srv.fn_rt);
+  CHECK(finished->history_count != 0U);
+  uint32_t last_slot = femu_fn_ring_slot_index(finished->history_head, finished->history_count - 1U, FEMU_FN_MAX_HISTORY_RECORDS);
+  const femu_fn_event_record_t *last_attempt = &finished->history[last_slot];
+  CHECK(last_attempt->state == FEMU_FN_EV_SUCCEEDED && last_attempt->attempt == 2U && last_attempt->task_dispatch);
+  CHECK(strcmp(last_attempt->function_name, "taskLate") == 0 && strcmp(last_attempt->trigger_type, "tasks") == 0);
   static const char late_get[] =
       "GET /demo-m7/us-central1/taskLateReadback HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)late_get, sizeof(late_get) - 1U, resp, sizeof(resp));
@@ -13842,9 +13860,18 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   for (unsigned p = 0U; p < 300U; p++) {
     rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)late_history, sizeof(late_history) - 1U, resp, sizeof(resp));
     CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
-    if (strstr((const char *)resp, "background function execution timed out") != NULL) {
-      event_timed_out = true;
-      break;
+    if (strstr((const char *)resp, "\"attempt\":1,\"function\":\"concurrencyOrdinary\",\"outcome\":\"timeout\"") != NULL) {
+      const femu_fn_outbox_t *box = femu_fn_test_outbox(srv.fn_rt);
+      for (uint32_t i = 0U; i < box->active_count; i++) {
+        const femu_fn_event_record_t *record = &box->active[i];
+        if (record->attempt == 1U && record->state == FEMU_FN_EV_RETRY_WAITING &&
+            strcmp(record->function_name, "concurrencyOrdinary") == 0 &&
+            strcmp(record->last_error, "background function execution timed out") == 0) {
+          event_timed_out = true;
+          break;
+        }
+      }
+      if (event_timed_out) break;
     }
     (void)nanosleep(&(struct timespec){.tv_nsec = 10000000L}, NULL);
   }

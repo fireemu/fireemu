@@ -65,7 +65,8 @@ def start_runner(binary, directory, is_rust, *, appcheck=False, refusal=None):
             with urlopen(request, timeout=5) as response:
                 inventory = json.load(response)
             argv = json.loads((directory / "codebase" / "observed.json").read_text())
-            names = [entry if is_rust else entry["name"] for entry in inventory["functions"]]
+            names = inventory["functions"]
+            assert all(isinstance(entry, str) for entry in names)
             return argv, sorted(names)
         finally:
             child.stdin.close()

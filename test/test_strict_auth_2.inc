@@ -964,9 +964,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
     CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\"}"));
     /* An identifier is enough even when it matches nothing. */
     CHECK(sac_owner_post(&e, kLookup, "{\"initialEmail\":[\"x@example.com\"]}") == 200U);
-    /* Strict stores an address in its canonical lowercase form (`canonicalize_email`); the emulator profile keeps
-     * it as given. Either finds it in any case. */
-    const char *want_case = strict ? "\"email\":\"mixed.case@example.com\"" : "\"email\":\"Mixed.Case@Example.COM\"";
+    /* Both profiles store the lowercase address. Admin creation alone echoes the request spelling. */
+    const char *want_case = "\"email\":\"mixed.case@example.com\"";
     CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
                   "{\"email\":\"Mixed.Case@Example.COM\",\"password\":\"secret-1\",\"returnSecureToken\":true}") == 200U);
     CHECK(sac_has(&e, want_case));
@@ -977,7 +976,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
     CHECK(sac_has(&e, want_case));
     CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
                          "{\"localId\":\"admin-case\",\"email\":\"Admin.Case@Example.com\"}") == 200U);
-    CHECK(sac_has(&e, strict ? "\"email\":\"admin.case@example.com\"" : "\"email\":\"Admin.Case@Example.com\""));
+    CHECK(sac_has(&e, "\"email\":\"Admin.Case@Example.com\""));
+    CHECK(sac_owner_post(&e, kLookup, "{\"localId\":[\"admin-case\"]}") == 200U);
+    CHECK(sac_has(&e, "\"email\":\"admin.case@example.com\""));
     /* The same address in another case is still the same account. */
     CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
                   "{\"email\":\"mixed.case@EXAMPLE.com\",\"password\":\"secret-1\"}") == 400U);

@@ -294,6 +294,13 @@ schedule_tlc ListenQuery "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenQuery widen Scoped
 schedule_tlc FunctionsControlHeaders "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsControlHeaders stale PerRequest
+schedule_tlc FunctionsControlView "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsControlView clear HistoryRetained
+schedule_tlc AuthEmailCase "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthEmailCase raw StoredLower
+schedule_tlc_violation AuthEmailCase width Lookup
+schedule_tlc AuthBatchPriority "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthBatchPriority late Priority
 schedule_tlc AuthBatchTransport "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchTransport leak ClosedBeforeStop
 schedule_tlc CliOnly "$TLC_WORKERS_LIGHT"
@@ -323,6 +330,7 @@ schedule_tlc_violation StorageUploadType untagged Admission
 schedule_tlc StorageMetadataTypeSize "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageMetadataTypeSize limit Admission
 schedule_tlc_violation StorageMetadataTypeSize crop Readback
+schedule_tlc_violation StorageMetadataTypeSize late StartAdmission
 schedule_tlc ControlPortPick "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ControlPortPick admit Fresh
 schedule_tlc_violation ControlPortPick drop Retained
