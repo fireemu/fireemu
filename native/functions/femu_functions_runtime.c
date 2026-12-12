@@ -18,6 +18,15 @@ static inline uint16_t femu_fn_worker_storage_port(bool storage_disabled, uint16
   return dedicated_port != 0U ? dedicated_port : shared_port;
 }
 
+/* User-supplied endpoint variables remain visible only when their emulator is absent. */
+static inline bool femu_fn_worker_keep_dotenv_host(bool firestore_key, uint16_t firestore_port,
+                                                  bool storage_key, uint16_t storage_port)
+  _ensures(return == (!(firestore_key && firestore_port != 0U) && !(storage_key && storage_port != 0U)))
+{
+  if (firestore_key && firestore_port != 0U) return false;
+  return !storage_key || storage_port == 0U;
+}
+
 typedef struct {
   int64_t at_ms;
   uint32_t job;
@@ -82,6 +91,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include <unistd.h>
 
 #include "femu_appcheck.h"
+#include "femu_config_port_source.h"
 #include "femu_crypto.h"
 #include "femu_json.h"
 #include "femu_product_registry.h"
@@ -893,6 +903,8 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     }
   }
 
+  const uint16_t auth_port = femu_selected_port(rt->srv->auth_disabled, rt->srv->bound_http_port);
+  const uint16_t firestore_port = rt->srv->bound_firestore_port;
   const uint16_t storage_port = femu_fn_worker_storage_port(
       rt->srv->services.storage_disabled, rt->srv->bound_storage_port, rt->srv->bound_firestore_port);
 
@@ -920,8 +932,8 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
       fn_db_put_json_str(&sec_json, e->key, strlen(e->key));
       fn_db_puts(&sec_json, ":");
       fn_db_put_json_str(&sec_json, e->value, strlen(e->value));
-    } else if (storage_port == 0U || strcmp(e->key, "STORAGE_EMULATOR_HOST") != 0) {
-      /* A selected emulator's endpoint takes precedence over dotenv. */
+    } else if (femu_fn_worker_keep_dotenv_host(strcmp(e->key, "FIRESTORE_EMULATOR_HOST") == 0, firestore_port,
+                                                strcmp(e->key, "STORAGE_EMULATOR_HOST") == 0, storage_port)) {
       size_t need = strlen(e->key) + 1U + strlen(e->value) + 1U;
       char *kv = (char *)malloc(need);
       if (kv) {
@@ -940,7 +952,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   rt_format_i128_decimal(now_inst, inst_dec);
   rt_format_u128_decimal(now_el, el_dec);
 
-  /* Seventeen entries are unconditional. Storage adds two, and Tasks, Date and App Check can each add one. */
+  /* Fourteen entries are unconditional. Firestore and Storage add two each, Auth, Tasks, Date and App Check one each. */
   char fixed_vars[22][512];
   size_t n_fixed = 0U;
   snprintf(fixed_vars[n_fixed++], 512U, "FUNCTIONS_EMULATOR=true");
@@ -956,9 +968,13 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
            "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.appspot.com\"}",
            rt->srv->project_id,
            rt->srv->project_id);
-  snprintf(fixed_vars[n_fixed++], 512U, "FIRESTORE_EMULATOR_HOST=127.0.0.1:%u", (unsigned)rt->srv->bound_firestore_port);
-  snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_FIRESTORE_EMULATOR_ADDRESS=127.0.0.1:%u", (unsigned)rt->srv->bound_firestore_port);
-  snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:%u", (unsigned)rt->srv->bound_firestore_port);
+  if (firestore_port != 0U) {
+    snprintf(fixed_vars[n_fixed++], 512U, "FIRESTORE_EMULATOR_HOST=127.0.0.1:%u", (unsigned)firestore_port);
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_FIRESTORE_EMULATOR_ADDRESS=127.0.0.1:%u", (unsigned)firestore_port);
+  }
+  if (auth_port != 0U) {
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:%u", (unsigned)auth_port);
+  }
   if (storage_port != 0U) {
     snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:%u", (unsigned)storage_port);
     snprintf(fixed_vars[n_fixed++], 512U, "STORAGE_EMULATOR_HOST=http://127.0.0.1:%u", (unsigned)storage_port);
