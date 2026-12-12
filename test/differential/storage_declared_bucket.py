@@ -83,7 +83,7 @@ def control_transition(desc, host, reference, profile):
             anonymous_upload(host, "denied.bucket"))
 
 
-def run(binary, reference, profile, style, storage, mapping, action=None, only="storage", port=0):
+def run(binary, reference, profile, style, storage, mapping, action=None, only="storage", port=0, spill=False):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         folder = root / "project"
@@ -92,13 +92,17 @@ def run(binary, reference, profile, style, storage, mapping, action=None, only="
         (folder / "allow.rules").write_text(ALLOW)
         (folder / "deny.rules").write_text(DENY)
         (folder / "invalid.rules").write_text("invalid")
-        fb.write_text(json.dumps({} if style == "absent" else {"storage": storage}))
+        fb.write_text(json.dumps({} if style in ("absent", "empty") else {"storage": storage}))
         if mapping is not None:
             rc = {"projects": {"alias": PROJECT, "default": PROJECT}, "targets": {
                 PROJECT: {"storage": mapping}, "demo-other": {"storage": {"assets": ["foreign.bucket"]}}}}
             (folder / ".firebaserc").write_text(json.dumps(rc))
         canonical = {"schemaVersion": 1, "profile": profile, "storage": {
             "rules": str(folder / "deny.rules"), "buckets": ["canonical.bucket"]}}
+        if style == "empty":
+            del canonical["storage"]
+        if spill:
+            canonical["storage"]["spillObjectBytes"] = 64
         command = launch_command(binary, config, ready, reference)
         idx = command.index("--only")
         if only is None:
@@ -159,14 +163,14 @@ def invalid_cases():
     yield TARGETS[0], MAPPING, "valid only when storage is an array"
     yield [{"rules": "allow.rules"}], MAPPING, "target is required"
     yield [dict(TARGETS[0], bucket="primary.bucket")], MAPPING, "unknown key"
-    for target in ("", 1, None):
+    for target in ("", 1, None, ["assets"]):
         yield [dict(TARGETS[0], target=target)], MAPPING, "target is required"
     yield [TARGETS[0], dict(TARGETS[1], rules="invalid.rules")], MAPPING, "invalid rules"
     yield [TARGETS[0]] * 2, MAPPING, "declares target"
     yield TARGETS, None, "no .firebaserc"
     for mapping in ({}, {"assets": ["a"]}, dict(MAPPING, assets=[]), dict(MAPPING, assets="primary.bucket")):
         yield TARGETS, mapping, "must be a non-empty array"
-    for resource in (1, "", None):
+    for resource in (1, "", None, ["bucket"]):
         yield TARGETS, dict(MAPPING, assets=[resource]), "must be a non-empty string"
     for resource in ("Uppercase", "x" * 223):
         yield TARGETS, dict(MAPPING, assets=[resource]), "not a valid bucket name"
@@ -208,6 +212,12 @@ def observations(binary, reference, rows):
         for port in (None, occupied.getsockname()[1]):
             results["ports", "implicit" if port is None else "occupied"] = run(
                 binary, reference, "emulator", "absent", None, None, ports, "auth", port)
+    def no_files(desc, host):
+        if not reference:
+            assert host == desc["environment"]["FIRESTORE_EMULATOR_HOST"]
+        return anonymous_upload(host, "primary.bucket")
+
+    results["empty", "shared"] = run(binary, reference, "emulator", "empty", None, None, no_files, port=None)
     missing = {"rules": "missing.rules"}
     for i, (storage, mapping) in enumerate(((missing, MAPPING), ([dict(missing, target="assets")], MAPPING))):
         results["unselected", i] = run(binary, reference, "strict", "targets", storage, mapping, only="auth")
@@ -244,6 +254,9 @@ def main():
         differences = [(k, expected[k], value) for k, value in actual.items() if expected[k] != value]
         assert not differences, (len(differences), differences[:2])
     for (profile, style), result in actual.items():
+        if profile == "empty":
+            assert result == 200, result
+            continue
         if profile == "ports":
             enabled = style in (None, "storage", "storage:assets", "auth,storage")
             assert result == ((True, True, 200, 403) if enabled else (False, False, None, None)), (style, result)
