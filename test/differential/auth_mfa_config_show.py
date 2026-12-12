@@ -134,9 +134,22 @@ def enrollment(binary, path, reference, kind, lifecycle=False):
 
 
 def main():
-    native, rust = map(Path, sys.argv[1:])
+    native, rust = map(Path, sys.argv[1:3])
+    show_only = sys.argv[3:] == ["--show-only"]
+    if sys.argv[3:] and not show_only:
+        raise SystemExit("expected two binaries and optionally --show-only")
     with (ROOT / "verification/pict/auth-mfa-config-show.tsv").open() as table:
         rows = list(csv.DictReader(table, delimiter="\t"))
+    with (ROOT / "verification/pict/auth-mfa-window.tsv").open() as table:
+        for index, case in enumerate(csv.DictReader(table, delimiter="\t")):
+            window = {"missing": {}, "zero": {"adjacentIntervals": 0}, "one": {"adjacentIntervals": 1},
+                      "ten": {"adjacentIntervals": 10}}[case["Window"]]
+            providers = [{"state": "ENABLED", "totpProviderConfig": window}]
+            if case["Extra"] != "none":
+                providers.insert(int(case["Extra"] == "after"), {"state": "ENABLED"})
+            name = f"window_case_{index}"
+            DECLARATIONS[name] = {"state": case["State"], "providerConfigs": providers}
+            rows.append({"Profile": case["Profile"], "Declaration": name, "Surface": "show"})
     failures = []
     with tempfile.TemporaryDirectory(prefix="mfa-config-show-") as scratch:
         path = Path(scratch) / "config.json"
@@ -153,7 +166,7 @@ def main():
             expected, actual = inspect(rust, path), inspect(native, path)
             if actual != expected:
                 failures.append({"case": row, "rust": expected, "native": actual})
-            if row["Surface"] != "show":
+            if not show_only and row["Surface"] != "show":
                 life = row == {"Profile": "strict", "Declaration": "sms", "Surface": "phone"}
                 expected_enrollment = enrollment(rust, path, True, row["Surface"], life)
                 actual_enrollment = enrollment(native, path, False, row["Surface"], life)

@@ -1,0 +1,5 @@
+Profile	State	Window	Extra
+strict	MANDATORY	zero	before
+strict	ENABLED	missing	none
+exact	ENABLED	ten	after
+emulator	DISABLED	one	before
