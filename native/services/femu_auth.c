@@ -3580,19 +3580,13 @@ static size_t auth_lookup_identifier_count(const femu_json_val_t *body) {
   return total;
 }
 
-/* A lookup selector as a list: under strict one string is a list of one (`id_list`). The value itself otherwise,
- * and a null when there is none or memory is out. */
-static const femu_json_val_t *auth_selector_list(const femu_json_val_t *v, bool strict, femu_arena_t *arena) {
-  static const femu_json_val_t kNone = {.kind = FEMU_JSON_NULL};
-  if (v == NULL) return &kNone;
-  if (!strict || v->kind != FEMU_JSON_STRING) return v;
-  femu_json_val_t *list = (femu_json_val_t *)femu_arena_alloc(arena, 2U * sizeof(femu_json_val_t));
-  if (list == NULL) return &kNone;
-  list[1] = *v;
-  list[0].kind = FEMU_JSON_ARRAY;
-  list[0].u.array_val.items = &list[1];
-  list[0].u.array_val.count = 1U;
-  return &list[0];
+/* A scalar string is a one-item list containing the original JSON value. */
+static const femu_json_val_t *auth_selector_list(const femu_json_val_t *value, femu_json_val_t *singleton) {
+  if (value == NULL || value->kind != FEMU_JSON_STRING) return value;
+  singleton->kind = FEMU_JSON_ARRAY;
+  singleton->u.array_val.items = value;
+  singleton->u.array_val.count = 1U;
+  return singleton;
 }
 
 /* Records a stored record as reported; `false` when it already was. */
@@ -9677,8 +9671,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     femu_sbuf_init(&rb, arena, 256U);
     (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\",\"users\":[");
     size_t em = 0U;
-    /* Production takes one string for a list of one (`id_list`). */
-    const femu_json_val_t *jlids = auth_selector_list(femu_json_object_get(&jb, femu_slice_from_cstr("localId")), strict_lookup, arena);
+    femu_json_val_t singleton;
+    const femu_json_val_t *jlids = auth_selector_list(femu_json_object_get(&jb, femu_slice_from_cstr("localId")), &singleton);
     /* An account named by several identifiers is reported once: its stored record is one place in the tree. */
     size_t seen_cap = auth_json_array_count(&jb, "localId") + auth_json_array_count(&jb, "email") +
                       auth_json_array_count(&jb, "phoneNumber") + auth_json_array_count(&jb, "federatedUserId") + 4U;
@@ -9703,7 +9697,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         }
       }
     }
-    const femu_json_val_t *jems = auth_selector_list(femu_json_object_get(&jb, femu_slice_from_cstr("email")), strict_lookup, arena);
+    const femu_json_val_t *jems = auth_selector_list(femu_json_object_get(&jb, femu_slice_from_cstr("email")), &singleton);
     if (jems != NULL && jems->kind == FEMU_JSON_ARRAY) {
       for (size_t i = 0U; i < jems->u.array_val.count; i++) {
         if (jems->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
@@ -9752,7 +9746,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         }
       }
     }
-    const femu_json_val_t *jphs = auth_selector_list(femu_json_object_get(&jb, femu_slice_from_cstr("phoneNumber")), strict_lookup, arena);
+    const femu_json_val_t *jphs = auth_selector_list(femu_json_object_get(&jb, femu_slice_from_cstr("phoneNumber")), &singleton);
     if (jphs != NULL && jphs->kind == FEMU_JSON_ARRAY) {
       for (size_t i = 0U; i < jphs->u.array_val.count; i++) {
         if (jphs->u.array_val.items[i].kind != FEMU_JSON_STRING) continue;
