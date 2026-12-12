@@ -10205,6 +10205,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     uint64_t next_seq_after = svc->next_uid_seq;
     bool used_auto_uid = false;
 
+    /* Keep the provider and account spellings identical to the email index, even when the UTF-8 length changes. */
+    femu_slice_t provider_email_key = {0};
+    if (a_email.len != 0U) {
+      provider_email_key = auth_email_key(arena, a_email);
+      if (provider_email_key.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
+      a_email = auth_stored_email(provider_email_key);
+    }
+
     if (has_session_tok) {
       femu_slice_t sess_uid;
       const char *terr = "INVALID_ID_TOKEN";
@@ -10251,10 +10259,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
        * provider the account already has (which keeps its identity). */
       if (oidc_verified) {
         femu_slice_t owner_ref;
-        femu_slice_t owner_key = a_email.len > 0U ? auth_email_key(arena, a_email) : femu_slice_from_cstr("");
-        if (a_email.len > 0U && owner_key.ptr == NULL) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
         const char *refusal = NULL;
-        if (a_email.len > 0U && femu_btree_get(&svc->auth_store, owner_key, &owner_ref) && !femu_slice_eq(owner_ref, target_u.uid)) {
+        if (a_email.len > 0U && femu_btree_get(&svc->auth_store, provider_email_key, &owner_ref) && !femu_slice_eq(owner_ref, target_u.uid)) {
           refusal = "EMAIL_EXISTS";
         }
         for (size_t i = 0U; refusal == NULL && i < target_u.provider_count; i++) {
@@ -10278,11 +10284,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     bool match_email = !oidc_verified || !auth_load_project_config(svc).allow_duplicate_emails;
     if (!has_session_tok && !has_existing_idp) {
       femu_slice_t em_uid_ref;
-      femu_slice_t lookup_ek = a_email.len > 0U ? auth_email_key(arena, a_email) : femu_slice_from_cstr("");
-      if (a_email.len > 0U && lookup_ek.ptr == NULL) {
-        return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      if (match_email && a_email.len > 0U && femu_btree_get(&svc->auth_store, lookup_ek, &em_uid_ref)) {
+      if (match_email && a_email.len > 0U && femu_btree_get(&svc->auth_store, provider_email_key, &em_uid_ref)) {
         if (!a_ev && oidc_verified) {
           /* The owner must confirm before linking: its ID and the providers it links (an empty list left out). */
           bool owner_found = false;
@@ -10874,6 +10876,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (email.len == 0U) {
         return auth_reply_invalid(arena, "MISSING_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
+      femu_slice_t link_key = auth_email_key(arena, email);
+      if (link_key.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
+      email = auth_stored_email(link_key);
     } else if (femu_slice_eq(rtype, femu_slice_from_cstr("VERIFY_EMAIL"))) {
       kind_id = 3U;
       mode_str = "verifyEmail";
@@ -11296,18 +11301,17 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
     }
     const femu_json_val_t *jo_em = femu_json_object_get(&jo, femu_slice_from_cstr("email"));
-    if (jo_em == NULL || jo_em->kind != FEMU_JSON_STRING || !ascii_case_eq(jo_em->u.str_val, jem->u.str_val)) {
-      return auth_reply_invalid(arena, "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
+    femu_slice_t lek = auth_email_key(arena, jem->u.str_val);
+    if (lek.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
+    femu_slice_t email = auth_stored_email(lek);
+    if (jo_em == NULL || jo_em->kind != FEMU_JSON_STRING || !femu_slice_eq(jo_em->u.str_val, email)) {
+      return auth_reply_invalid(arena, "INVALID_EMAIL : The email provided does not match the sign-in email address.", AUTH_OUT);
     }
     auth_user_rec_t urec;
     memset(&urec, 0, sizeof(urec));
     bool is_new = false, used_auto = false;
     uint64_t next_seq_after = svc->next_uid_seq;
     femu_slice_t uid_r;
-    femu_slice_t lek = auth_email_key(arena, jem->u.str_val);
-    if (lek.ptr == NULL) {
-      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-    }
     if (femu_btree_get(&svc->auth_store, lek, &uid_r)) {
       bool found = false;
       if (!load_user_by_uid(&svc->auth_store, femu_svc_arena_dup(arena, uid_r), arena, &found, &urec, NULL) || !found) {
@@ -11329,7 +11333,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (!alloc_unique_auto_uid(svc->jwt_secret, &svc->auth_store, svc->next_uid_seq, arena, &urec.uid, &next_seq_after)) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      urec.email = auth_stored_email(lek);
+      urec.email = email;
       urec.token_version = svc->next_token_version;
       is_new = true;
       used_auto = true;
@@ -11384,7 +11388,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         if (!still_found || !email_live || !femu_slice_eq(live_ref, live_u.uid) ||
-            !ascii_case_eq(live_u.email, jem->u.str_val)) {
+            !femu_slice_eq(live_u.email, email)) {
           return auth_reply_invalid(arena, "BLOCKING_FUNCTION_ERROR_RESPONSE : identity changed while the hook was running", out_status, out_reason, out_content_type, out_body);
         }
         if (live_u.token_version != el_pre_tver) {
