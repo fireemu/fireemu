@@ -250,6 +250,42 @@ void femu_ps_sub_state_free(femu_ps_sub_state_t *state) {
   free(state);
 }
 
+femu_ps_sub_state_t *femu_ps_sub_state_clone(const femu_ps_sub_state_t *source, femu_ps_error_t *err) {
+  femu_ps_sub_state_t *copy = femu_ps_sub_state_new();
+  if (copy == NULL) goto out_of_memory;
+
+  /* Only initialized entries are needed. Keep the index layout because its slots refer to unchanged log positions. */
+  const size_t entry_bytes = source->count * sizeof(*source->entries);
+  const size_t index_bytes = (size_t)source->index_cap * sizeof(*source->index);
+  if (entry_bytes != 0U) {
+    copy->entries = femu_ps_alloc(entry_bytes);
+    if (copy->entries == NULL) goto out_of_memory;
+  }
+  if (index_bytes != 0U) {
+    copy->index = femu_ps_alloc(index_bytes);
+    if (copy->index == NULL) goto out_of_memory;
+  }
+
+  /* Until every allocation succeeds, count is zero and the partial copy owns no message references. */
+  entry_t *entries = copy->entries;
+  uint32_t *index = copy->index;
+  *copy = *source;
+  copy->entries = entries;
+  copy->cap = source->count;
+  copy->index = index;
+  for (size_t i = 0U; i < copy->count; i++) {
+    entries[i] = source->entries[i];
+    femu_ps_stored_retain(entries[i].stored);
+  }
+  for (uint32_t i = 0U; i < copy->index_cap; i++) index[i] = source->index[i];
+  return copy;
+
+out_of_memory:
+  femu_ps_sub_state_free(copy);
+  fail_oom(err);
+  return NULL;
+}
+
 void femu_ps_sub_set_push_minimum(femu_ps_sub_state_t *state, int64_t nanos) { state->push_minimum = nanos; }
 
 int64_t femu_ps_sub_push_minimum(const femu_ps_sub_state_t *state) { return state->push_minimum; }
