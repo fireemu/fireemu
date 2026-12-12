@@ -299,6 +299,7 @@ done
 harness verification/cbmc/verify_ui_path.c proof_ui_path_classify 0 "-Inative/ui" "--unwind 18"
 harness verification/cbmc/verify_appcheck_firestore_operation.c proof_appcheck_firestore_operation 0 "" "--unwind 9 --drop-unused-functions --slice-formula"
 
+harness verification/cbmc/verify_fs_rest_precondition.c proof_fs_rest_precondition 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fs_scalar_payload.c proof_fs_scalar_payload 0 "-Inative/pubsub -Inative/ui" "--unwind 14 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_fs_document_name.c proof_fs_document_name 0 "-DFEMU_SCALAR_SCANS" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fs_batch_write.c proof_fs_batch_write 0 "-DFEMU_SCALAR_SCANS" "--unwind 26 --unsigned-overflow-check"
