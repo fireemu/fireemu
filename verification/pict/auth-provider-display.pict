@@ -1,0 +1,4 @@
+Profile: Strict, Emulator, Exact
+Order: Forward, Reverse
+Name: Missing, Empty, Text
+Photo: Missing, Empty, Text
