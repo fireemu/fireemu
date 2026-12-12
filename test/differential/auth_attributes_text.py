@@ -9,6 +9,8 @@ from cli_auth_exact_sidecar import profile
 from cli_auth_file_roundtrip import AuthClient, ROOT, running
 
 VALUES = {
+    "Existing": '{ "b": 1,  "a" : [ 2 ] }',
+    "Braces": "{}",
     "Spaced": ' { "z": 2, "a" : 1 } ',
     "Empty": " { } ",
     "Escapes": r' {"x":"\b\f\u0020"} ',
@@ -52,7 +54,7 @@ def observe(client, case, uid):
     fields = {
         "Replace": {"customAttributes": ' { "next":true } '},
         "Display": {"displayName": "Changed"},
-        "Invalid": {"customAttributes": "[]"},
+        "Invalid": {"customAttributes": "[1,2]" if case["Value"] == "Existing" else "[]"},
     }.get(case["Next"])
     if fields is not None:
         responses.extend([update(fields), read()])

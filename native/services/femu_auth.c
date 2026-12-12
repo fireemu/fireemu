@@ -907,8 +907,7 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   auth_put_profile_str(b, ",\"photoUrl\":", u->photo_url, u->photo_url_empty);
   auth_put_optional_str(b, ",\"phoneNumber\":", u->phone_number);
   if (u->disabled || u->admin_created) (void)femu_sbuf_puts(b, u->disabled ? ",\"disabled\":true" : ",\"disabled\":false");
-  /* `attributes_text`: the text the claims were set from when there is one (strict keeps it, and reports even an
-   * empty object), else their canonical JSON when there are any. */
+  /* Management views preserve source text, even for an empty object. File exports use canonical JSON. */
   if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT &&
       femu_auth_attributes_original(cli_artifact, u->custom_attributes_text.ptr != NULL)) {
     (void)femu_sbuf_puts(b, ",\"customAttributes\":");
@@ -916,8 +915,7 @@ static bool auth_put_account_info(femu_sbuf_t *b, const auth_user_rec_t *u, femu
   } else if (u->custom_claims != NULL && u->custom_claims->kind == FEMU_JSON_OBJECT &&
              u->custom_claims->u.object_val.count > 0U) {
     femu_slice_t claims_text;
-    femu_json_err_t err = cli_artifact ? femu_json_write_attributes(u->custom_claims, arena, &claims_text)
-                                       : femu_json_write(u->custom_claims, arena, &claims_text);
+    femu_json_err_t err = femu_json_write_attributes(u->custom_claims, arena, &claims_text);
     if (err != FEMU_JSON_OK) return false;
     (void)femu_sbuf_puts(b, ",\"customAttributes\":");
     (void)femu_sbuf_put_json_str(b, claims_text);
@@ -4452,7 +4450,7 @@ static bool auth_admin_create(femu_services_t *svc,
   return true;
 }
 
-/* --- Strict `customAttributes` (`parse_custom_claims`) --- */
+/* --- Management API `customAttributes` (`parse_custom_claims`) --- */
 
 static bool auth_ascii_space(uint8_t c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
@@ -4498,14 +4496,15 @@ static const char *auth_malformed_custom_attributes(femu_slice_t a, femu_arena_t
   return message;
 }
 
-/* Strict: `text` as an account's custom claims, or production's refusal ("" when out of memory). The attributes
- * are an object without a reserved name, of at most FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES as written (so padding cannot
- * carry more than the limit). */
-static const char *auth_strict_custom_claims(femu_slice_t text, femu_arena_t *arena, const femu_json_val_t **out_claims) {
+/* Both management routes parse the same object. The batch limit is reported as a row error. */
+static const char *auth_account_claims(femu_slice_t text, femu_arena_t *arena, bool batch, auth_user_rec_t *user) {
+  if (!femu_auth_attributes_parse(batch, text.ptr != NULL, text.len)) return NULL;
   femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
   femu_slice_t copy = femu_svc_arena_dup(arena, text);
   if (claims == NULL || copy.ptr == NULL) return "";
-  if (femu_json_parse(copy, arena, claims) != FEMU_JSON_OK) {
+  femu_json_err_t parsed = femu_json_parse(copy, arena, claims);
+  if (parsed == FEMU_JSON_ERR_OOM) return "";
+  if (parsed != FEMU_JSON_OK) {
     const char *message = auth_malformed_custom_attributes(text, arena);
     return message != NULL ? message : "";
   }
@@ -4522,6 +4521,7 @@ static const char *auth_strict_custom_claims(femu_slice_t text, femu_arena_t *ar
   }
   for (size_t i = 0U; i < claims->u.object_val.count; i++) {
     femu_slice_t name = claims->u.object_val.members[i].key;
+    if (name.len == 0U) return "FORBIDDEN_CLAIM : ";
     if (!auth_custom_claim_name_reserved(name)) continue;
     /* Production names only the claim. */
     char *message = (char *)femu_arena_alloc(arena, name.len + 24U);
@@ -4529,8 +4529,16 @@ static const char *auth_strict_custom_claims(femu_slice_t text, femu_arena_t *ar
     snprintf(message, name.len + 24U, "FORBIDDEN_CLAIM : %.*s", (int)name.len, (const char *)name.ptr);
     return message;
   }
-  if (text.len > FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) return "CLAIMS_TOO_LARGE";
-  *out_claims = claims;
+  if (text.len > FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) {
+    if (!batch) return "CLAIMS_TOO_LARGE";
+    char *message = (char *)femu_arena_alloc(arena, 192U);
+    if (message == NULL) return "";
+    snprintf(message, 192U, "limit exceeded: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: %zu exceeds maximum %u (InclusiveMaximum, BoundaryConformance)",
+             text.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES);
+    return message;
+  }
+  user->custom_claims = claims;
+  user->custom_attributes_text = text;
   return NULL;
 }
 
@@ -5170,9 +5178,7 @@ static const char *auth_batch_array_refusal(const femu_json_val_t *field, bool p
   return auth_batch_shape_refusal(provider, FEMU_JSON_ARRAY, field->u.array_val.items, field->u.array_val.count);
 }
 
-/* One imported row as an account (`batch_row_user`), or the row's refusal ("" when out of memory). The emulator
- * profile imports no password and stamps the import's instant; strict (`svc` strict) takes the row's password
- * credential and its `createdAt` and `lastLoginAt`. */
+/* One imported row as an account, or the row refusal (an empty message means allocation failure). */
 static const char *auth_batch_row_user(const femu_services_t *svc,
                                        const femu_json_val_t *row,
                                        const femu_pwhash_spec_t *spec,
@@ -5189,23 +5195,8 @@ static const char *auth_batch_row_user(const femu_services_t *svc,
   femu_slice_t claims_text;
   const char *profile_refusal = auth_read_import_profile(row, rec, &claims_text, false);
   if (profile_refusal != NULL) return profile_refusal;
-  if (claims_text.len > 0U && svc->profile.kind == FEMU_PROFILE_STRICT) {
-    const char *claims_refusal = auth_strict_custom_claims(claims_text, arena, &rec->custom_claims);
-    if (claims_refusal != NULL) return claims_refusal;
-    rec->custom_attributes_text = claims_text;
-  } else if (claims_text.len > 0U) {
-    femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
-    femu_slice_t copy = femu_svc_arena_dup(arena, claims_text);
-    if (claims == NULL || copy.ptr == NULL) return "";
-    if (claims_text.len > FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES || femu_json_parse(copy, arena, claims) != FEMU_JSON_OK ||
-        claims->kind != FEMU_JSON_OBJECT) {
-      return "INVALID_CLAIMS";
-    }
-    for (size_t i = 0U; i < claims->u.object_val.count; i++) {
-      if (auth_custom_claim_name_reserved(claims->u.object_val.members[i].key)) return "FORBIDDEN_CLAIM";
-    }
-    rec->custom_claims = claims;
-  }
+  const char *claims_refusal = auth_account_claims(claims_text, arena, true, rec);
+  if (claims_refusal != NULL) return claims_refusal;
   const char *refusal = auth_batch_row_providers(row, rec);
   if (refusal != NULL) return refusal;
   if (!auth_opt_bool(row, "emailVerified", false, &rec->email_verified)) return "INVALID_ARGUMENT : emailVerified must be a boolean";
@@ -12144,26 +12135,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       auth_mark_password_set(&urec, now);
     }
 
-    femu_json_val_t parsed_claims;
-    const femu_json_val_t *jca = femu_json_object_get(&jb, femu_slice_from_cstr("customAttributes"));
-    if (jca != NULL && svc->profile.kind == FEMU_PROFILE_STRICT && (jca->kind == FEMU_JSON_STRING || jca->kind == FEMU_JSON_NULL)) {
-      /* Production's refusals, and the attributes read back as they were set (`parse_custom_claims`). */
-      if (jca->kind == FEMU_JSON_STRING) {
-        femu_slice_t text = jca->u.str_val.ptr != NULL ? jca->u.str_val : femu_slice_from_cstr("");
-        const char *refusal = auth_strict_custom_claims(text, arena, &urec.custom_claims);
-        if (refusal != NULL && refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
-        if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
-        urec.custom_attributes_text = text;
-      }
-    } else if (jca != NULL) {
-      if (jca->kind != FEMU_JSON_STRING ||
-          femu_json_parse(jca->u.str_val, arena, &parsed_claims) != FEMU_JSON_OK ||
-          parsed_claims.kind != FEMU_JSON_OBJECT) {
-        return auth_reply_invalid(arena, "INVALID_CUSTOM_ATTRIBUTES", out_status, out_reason, out_content_type, out_body);
-      }
-      urec.custom_claims = &parsed_claims;
-      urec.custom_attributes_text = femu_slice_from_bytes(NULL, 0U);
+    femu_slice_t attributes;
+    if (!auth_opt_str(&jb, "customAttributes", &attributes)) {
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT : customAttributes must be a string", AUTH_OUT);
     }
+    const char *claims_refusal = auth_account_claims(attributes, arena, false, &urec);
+    if (claims_refusal != NULL && claims_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
+    if (claims_refusal != NULL) return auth_reply_invalid(arena, claims_refusal, AUTH_OUT);
 
     /* The deletions (`update`): the address after a new one was set, so both go (`clear_email`), with its
      * verification, which the administrator's removal keeps when it was true and the request's `emailVerified`

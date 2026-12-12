@@ -35,3 +35,5 @@ Exact	Batch	Over	Read
 Emulator	Batch	Over	Invalid
 Emulator	Batch	Null	Display
 Strict	Update	Number	Read
+Emulator	Update	Existing	Invalid
+Emulator	Update	Braces	Read
