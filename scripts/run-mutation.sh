@@ -3,6 +3,8 @@
 # 1. test/suites/*.suiteが全スイートを1回ずつ含むことを確かめる（tmtcはこの単位で到達したものだけを流す）。
 # 2. Prebuild objects with the same compiler that tmtc uses for source replay. The replay copies reuse unchanged objects.
 # For direct source replay with sanitizer checks, also prebuild build/test_main_asan before tmtc copies the tree.
+# For custom --build-cmd targets, prepare the exact targets at the current revision with the same CFLAGS.
+# For example: make -j2 CC="$TMT_REAL_CC" build/test_main_iter build/femu_cli
 # On the 95-mutant RTDB sample with tmtc 0.5.0 this reduced total time from 599 to 216 seconds including preparation.
 # With tmtc 0.8.0, --source-only also builds objects under build/obj/tmt-source-cc. Keep them for repeat runs
 # with the same flags and pass --parse-arg for any required parser flags the incremental build skips.
