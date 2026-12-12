@@ -62,7 +62,7 @@ def case(binary, profile):
                         assert original[0] == 200 and len(original[1][0]["results"]) == 2, original
                         result["source_collection"] = original
                     else:
-                        pipeline = {} if row["Source"] == "omitted" else {"stages": []}
+                        pipeline = {} if row["Source"] == "omitted" else {"stages": None if row["Source"] == "null" else []}
                         result["source_" + row["Source"]] = request(
                             host, "POST", path + ":executePipeline", {"structuredPipeline": {"pipeline": pipeline}})
                 for row in removal.cases():

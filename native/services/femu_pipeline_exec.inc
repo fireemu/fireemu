@@ -234,10 +234,10 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   const femu_json_val_t *stages = femu_json_object_get(pipeline, femu_slice_from_cstr("stages"));
   if (root.u.object_val.count != 1U || !fs_pipeline_empty_options(structured, 1U) ||
       !pipeline || pipeline->kind != FEMU_JSON_OBJECT || pipeline->u.object_val.count != (stages ? 1U : 0U) ||
-      (stages && stages->kind != FEMU_JSON_ARRAY))
+      (stages && stages->kind != FEMU_JSON_ARRAY && stages->kind != FEMU_JSON_NULL))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
-  uint32_t source_status = femu_pipeline_source_status(stages ? stages->u.array_val.count : 0U,
-                                                     svc->profile.kind == FEMU_PROFILE_STRICT);
+  size_t stage_count = stages && stages->kind == FEMU_JSON_ARRAY ? stages->u.array_val.count : 0U;
+  uint32_t source_status = femu_pipeline_source_status(stage_count, svc->profile.kind == FEMU_PROFILE_STRICT);
   if (source_status != 0U) {
     const char *message = source_status == 501U ?
         "a pipeline needs at least an input stage; this text is not observed locally" :
