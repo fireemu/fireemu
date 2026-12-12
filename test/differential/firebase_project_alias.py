@@ -110,6 +110,8 @@ def observe(binary, reference, row, custom=None):
                     assert time.monotonic() < deadline, (binary, row)
                     time.sleep(.005)
                 info = json.loads(ready.read_text())
+                for key in ("GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"):
+                    assert info["environment"].get(key) == info["projectId"], (binary, row, key, info["projectId"])
                 if only == "storage" and custom and "storage" in custom[1]:
                     host = info["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
                     rules = custom[1]["storage"]
