@@ -8999,18 +8999,23 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     return false;
   }
 
+  bool is_batch_create = is_project_accounts && femu_slice_eq(rp->custom_method, femu_slice_from_cstr("batchCreate"));
   femu_json_val_t jb;
   memset(&jb, 0, sizeof(jb));
   if (req->body.len == 0U) {
     jb.kind = FEMU_JSON_OBJECT;
-  } else if (femu_json_parse(req->body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
-    return auth_reply_invalid(arena, "Malformed JSON", out_status, out_reason, out_content_type, out_body);
+  } else {
+    /* Imported timestamps distinguish the token -0 from integer zero and quote unsigned values exactly in errors. */
+    femu_json_err_t parsed = is_batch_create ? femu_json_parse_preserve_number_kinds(req->body, arena, &jb)
+                                             : femu_json_parse(req->body, arena, &jb);
+    if (parsed != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
+      return auth_reply_invalid(arena, "Malformed JSON", out_status, out_reason, out_content_type, out_body);
+    }
   }
 
   /* The administrator's own routes: creation, the session cookie, import and bulk deletion. */
-  if (is_admin_create || is_session_cookie ||
-      (is_project_accounts && (femu_slice_eq(rp->custom_method, femu_slice_from_cstr("batchCreate")) ||
-                               femu_slice_eq(rp->custom_method, femu_slice_from_cstr("batchDelete"))))) {
+  if (is_admin_create || is_session_cookie || is_batch_create ||
+      (is_project_accounts && femu_slice_eq(rp->custom_method, femu_slice_from_cstr("batchDelete")))) {
     if (!admin_bypass) {
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
@@ -9019,7 +9024,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (is_session_cookie) {
       return auth_create_session_cookie(svc, &jb, eff_proj, now, arena, out_status, out_reason, out_content_type, out_body);
     }
-    if (femu_slice_eq(rp->custom_method, femu_slice_from_cstr("batchCreate"))) {
+    if (is_batch_create) {
       return auth_admin_batch_create(svc, &jb, now, arena, out_status, out_reason, out_content_type, out_body);
     }
     return auth_admin_batch_delete(svc, &jb, arena, out_status, out_reason, out_content_type, out_body);
