@@ -17,6 +17,7 @@
 #include "femu_storage_event.h"
 #include "femu_storage_version_target.h"
 #include "femu_storage_entry.h"
+#include "femu_storage_copy_empty.h"
 #include "femu_storage_list_cursor.h"
 
 #include <ctype.h>
@@ -5343,14 +5344,16 @@ static const char *se_apply_patch(se_ctx_t *c,
   }
   const femu_json_val_t *disposition = se_patch_text(doc, "contentDisposition", replace, &m->content_disposition);
   if (disposition != NULL || replace) {
-    m->empty_content_disposition = kind == SE_PATCH_UPLOAD && disposition != NULL &&
-                                   disposition->kind == FEMU_JSON_STRING && disposition->u.str_val.len == 0U;
+    m->empty_content_disposition = femu_storage_empty_header(
+        kind == SE_PATCH_COPY, kind == SE_PATCH_UPLOAD, disposition != NULL && disposition->kind == FEMU_JSON_STRING,
+        m->content_disposition.len);
   }
   se_patch_text(doc, "contentEncoding", replace, &m->content_encoding);
   se_patch_text(doc, "contentLanguage", replace, &m->content_language);
   const femu_json_val_t *cache = se_patch_text(doc, "cacheControl", replace, &m->cache_control);
   if (cache != NULL || replace) {
-    m->gcs_empty_cache_control = gcs_patch && cache != NULL && cache->kind == FEMU_JSON_STRING && m->cache_control.len == 0U;
+    m->gcs_empty_cache_control = femu_storage_empty_header(
+        kind == SE_PATCH_COPY, gcs_patch, cache != NULL && cache->kind == FEMU_JSON_STRING, m->cache_control.len);
   }
   /* A JSON type stays in the metadata document, including when the document belongs to a resumable upload. */
   if (!femu_storage_content_type_fits(true, m->content_type.len) || !se_header_safe(m->content_type) ||
