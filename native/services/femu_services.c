@@ -1,5 +1,6 @@
 #include "femu_wc_document_resume_policy.h"
 #include "femu_tx_pal.h"
+#include "femu_fs_rest_transaction.h"
 #include "femu_pipeline_pal.h"
 #include "femu_storage_pal.h"
 
@@ -7917,7 +7918,7 @@ static bool reply_svc_err(const femu_services_t *svc,
                             out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_ABORTED:
       return reply_json_err(arena, 409U, "Conflict", "ABORTED",
-                            "Transaction was aborted due to a concurrent modification or expiry.",
+                            fs_err_text(svc, err, "Transaction was aborted due to a concurrent modification or expiry."),
                             out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_CONTENTION:
       return reply_json_err(arena, 409U, "Conflict", "ABORTED", FS_TX_TOO_MUCH_CONTENTION,
@@ -9034,7 +9035,7 @@ static femu_svc_err_t tx_rollback(femu_services_t *svc,
     return FEMU_SVC_OK;
   }
   if (tx == NULL || tx->state == FEMU_TX_SLOT_TERMINATED) {
-    return FEMU_SVC_ERR_ABORTED;
+    return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
   }
   if (tx->state == FEMU_TX_SLOT_ROLLED_BACK) {
     tx_remember_rolled_back(svc, tx_id);
@@ -9043,7 +9044,7 @@ static femu_svc_err_t tx_rollback(femu_services_t *svc,
   if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns)) {
     tx_slot_release_resources(tx);
     tx->state = FEMU_TX_SLOT_TERMINATED;
-    return FEMU_SVC_ERR_ABORTED;
+    return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
   }
   tx_slot_release_resources(tx);
   tx->state = FEMU_TX_SLOT_ROLLED_BACK;
@@ -9444,7 +9445,7 @@ static bool fs_parse_json_read_selector(const femu_json_val_t *jbody,
   if (jtx != NULL && jtx->kind == FEMU_JSON_NULL) jtx = NULL;
   if (jntx != NULL && jntx->kind == FEMU_JSON_NULL) jntx = NULL;
   if (jrt != NULL && jrt->kind == FEMU_JSON_NULL) jrt = NULL;
-  if ((jtx != NULL) + (jntx != NULL) + (jrt != NULL) > 1) return false;
+  if (femu_fs_rest_selectors_conflict(jtx != NULL, jrt != NULL, jntx != NULL)) return false;
 
   if (jtx != NULL) {
     selector->kind = FS_READ_TRANSACTION;
@@ -9661,7 +9662,8 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
                                         femu_i128_t *out_commit_ns,
                                         bool *out_has_mutation,
                                         femu_tx_entry_t **out_tx,
-                                        femu_slice_t *out_rest_precond_target) {
+                                        femu_slice_t *out_rest_precond_target,
+                                        bool rest_transaction_diagnostics) {
   *out_staged = NULL;
   *out_has_mutation = false;
   *out_tx = NULL;
@@ -9674,12 +9676,13 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     tx = tx_find_slot(svc, tx_id);
     if (tx != NULL && tx->commit_refused) return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTxGone);
     if (tx == NULL || (tx->state != FEMU_TX_SLOT_ACTIVE_RW && tx->state != FEMU_TX_SLOT_ACTIVE_RO)) {
-      return tx != NULL && tx->deadlock_victim ? FEMU_SVC_ERR_DEADLOCK : FEMU_SVC_ERR_ABORTED;
+      if (tx != NULL && tx->deadlock_victim) return FEMU_SVC_ERR_DEADLOCK;
+      return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
     }
     if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns)) {
       tx_slot_release_resources(tx);
       tx->state = FEMU_TX_SLOT_TERMINATED;
-      return FEMU_SVC_ERR_ABORTED;
+      return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
     }
     if (tx->state == FEMU_TX_SLOT_ACTIVE_RO && wcnt > 0U) {
       /* Production ends the transaction it refused (reference `store.rs` `validate_transaction_commit`). */
@@ -9688,7 +9691,9 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         tx->state = FEMU_TX_SLOT_TERMINATED;
         tx->commit_refused = true;
       }
-      return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Cannot modify entities in a read-only transaction.");
+      const char *detail = "Cannot modify entities in a read-only transaction.";
+      return rest_transaction_diagnostics ? fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, detail)
+                                          : fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, detail);
     }
     if (tx->state == FEMU_TX_SLOT_ACTIVE_RW && tx->snapshot_pinned) {
       for (size_t k = 0U; k < tx->read_key_count; k++) {
@@ -11925,7 +11930,7 @@ static void fs_batch_write_apply(femu_services_t *svc,
     femu_tx_entry_t *matched_tx = NULL;
     femu_svc_err_t werr = stage_write_batch(svc, FEMU_FS_ROUTE_BATCH_WRITE, proj, db, &ops[i], 1U, false, femu_slice_from_bytes(NULL, 0U),
                                             auth, admin_bypass, now, arena, &final_tree, &staged, &commit_ns,
-                                            &has_mut, &matched_tx, NULL);
+                                            &has_mut, &matched_tx, NULL, false);
     /* A batch is not atomic and does not wait: a write refused for contention keeps ABORTED in its
      * status (reference `local.rs` batch_write). */
     svc->tx_wait_contended = false;
@@ -12066,9 +12071,23 @@ static bool rest_batch_write(femu_services_t *svc,
   femu_json_val_t jbody;
   femu_json_err_t jerr = femu_json_parse(body, arena, &jbody);
   if (jerr == FEMU_JSON_ERR_OOM) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
-  if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT ||
-      !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
-    FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  femu_slice_t unknown = {0};
+  for (size_t i = 0U; i < jbody.u.object_val.count; i++) {
+    femu_slice_t key = jbody.u.object_val.members[i].key;
+    if (femu_slice_eq(key, femu_slice_from_cstr(kKeys[0])) ||
+        femu_slice_eq(key, femu_slice_from_cstr(kKeys[1]))) continue;
+    if (!unknown.ptr || femu_slice_cmp(key, unknown) < 0) unknown = key;
+  }
+  if (unknown.ptr) {
+    if (!femu_slice_eq(unknown, femu_slice_from_cstr("transaction"))) {
+      fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Payload isn't valid for request.");
+      FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+    }
+    svc_buf_t message;
+    sbuf_init(&message, arena, 128U);
+    (void)sbuf_puts(&message, "Invalid JSON payload received. Unknown name \"transaction\": Cannot find field.");
+    return fs_reply_list_diagnostic(&message, "", out_status, out_reason, out_content_type, out_body);
   }
   if (fs_owner_only_refuses(svc, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
 
@@ -14414,8 +14433,40 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
+      static const char *const kBatchGetKeys[] = {"documents", "mask", "transaction", "newTransaction", "readTime"};
+      if (!fs_json_keys_within(&jbody, kBatchGetKeys, sizeof(kBatchGetKeys) / sizeof(kBatchGetKeys[0]))) {
+        fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Payload isn't valid for request.");
+        return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+      }
       const femu_json_val_t *jdocs = femu_json_object_get(&jbody, femu_slice_from_cstr("documents"));
-      if (jdocs != NULL && jdocs->kind != FEMU_JSON_ARRAY) {
+      if (jdocs != NULL && jdocs->kind == FEMU_JSON_NULL) jdocs = NULL;
+      const char *documents_error = NULL;
+      if (jdocs != NULL) {
+        if (jdocs->kind != FEMU_JSON_ARRAY) {
+          documents_error = "documents must be an array";
+        } else {
+          for (size_t i = 0U; i < jdocs->u.array_val.count; i++) {
+            if (jdocs->u.array_val.items[i].kind != FEMU_JSON_STRING) {
+              documents_error = fs_fmt(arena, "documents[%zu] must be a string", i);
+              if (!documents_error) {
+                return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+              }
+              break;
+            }
+          }
+        }
+      }
+      if (documents_error) {
+        fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, documents_error);
+        return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      const femu_json_val_t *jtx = femu_json_object_get(&jbody, femu_slice_from_cstr("transaction"));
+      const femu_json_val_t *jrt = femu_json_object_get(&jbody, femu_slice_from_cstr("readTime"));
+      const femu_json_val_t *jntx = femu_json_object_get(&jbody, femu_slice_from_cstr("newTransaction"));
+      if (femu_fs_rest_selectors_conflict(jtx && jtx->kind != FEMU_JSON_NULL, jrt && jrt->kind != FEMU_JSON_NULL,
+                                          jntx && jntx->kind != FEMU_JSON_NULL)) {
+        fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                        "transaction, readTime and newTransaction are mutually exclusive");
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       /* No documents is an empty stream. */
@@ -14466,9 +14517,6 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
 
       /* Pre-validate all document paths and enforce `(proj, db)` scope boundary */
       for (size_t i = 0U; i < bg_cnt; i++) {
-        if (jdocs->u.array_val.items[i].kind != FEMU_JSON_STRING) {
-          return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
-        }
         bg_names[i] = jdocs->u.array_val.items[i].u.str_val;
         femu_doc_path_view_t dvw;
         if (fs_parse_doc_name(arena, jdocs->u.array_val.items[i].u.str_val, &dvw) != FEMU_PATH_OK ||
@@ -14596,18 +14644,33 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       const femu_json_val_t *jwrites = femu_json_object_get(&jbody, femu_slice_from_cstr("writes"));
+      if (jwrites != NULL && jwrites->kind == FEMU_JSON_NULL) jwrites = NULL;
       if (jwrites != NULL && jwrites->kind != FEMU_JSON_ARRAY) {
+        fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "writes must be an array");
         return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       bool has_tx = false;
       femu_slice_t tx_tok = femu_slice_from_bytes(NULL, 0U);
       const femu_json_val_t *jtx = femu_json_object_get(&jbody, femu_slice_from_cstr("transaction"));
       if (jtx != NULL && jtx->kind != FEMU_JSON_NULL) {
-        if (jtx->kind != FEMU_JSON_STRING || jtx->u.str_val.len == 0U ||
-            femu_base64_std_decode(jtx->u.str_val, arena, &tx_tok) != FEMU_CRYPTO_OK) {
+        if (jtx->kind != FEMU_JSON_STRING) {
+          fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "transaction must be a base64 string");
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
-        has_tx = true;
+        if (jtx->u.str_val.len != 0U) {
+          femu_crypto_err_t decoded = femu_base64_std_decode(jtx->u.str_val, arena, &tx_tok);
+          if (decoded == FEMU_CRYPTO_ERR_OOM) {
+            return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+          }
+          if (decoded != FEMU_CRYPTO_OK) {
+            svc_buf_t message;
+            sbuf_init(&message, arena, 128U);
+            (void)sbuf_puts(&message, "Invalid value at 'transaction' (TYPE_BYTES), Base64 decoding failed for ");
+            (void)sbuf_put_json_str(&message, jtx->u.str_val);
+            return fs_reply_list_diagnostic(&message, NULL, out_status, out_reason, out_content_type, out_body);
+          }
+          has_tx = true;
+        }
       }
 
       size_t wcnt = jwrites != NULL ? jwrites->u.array_val.count : 0U;
@@ -14657,7 +14720,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                               &commit_ns,
                                               &has_mut,
                                               &matched_tx,
-                                              has_tx ? NULL : &precond_target);
+                                              has_tx ? NULL : &precond_target, true);
       if (serr != FEMU_SVC_OK) {
         if (precond_target.ptr) (void)fs_rest_write_precond_refusal(svc, serr, precond_target, false, arena);
         return reply_svc_err(svc, serr, arena, out_status, out_reason, out_content_type, out_body);
@@ -17763,7 +17826,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
                                             &staged,
                                             &commit_ns,
                                             &has_mut,
-                                            &matched_tx, NULL);
+                                            &matched_tx, NULL, false);
     if (serr != FEMU_SVC_OK) {
       *out_grpc_status = svc_err_to_grpc_code(svc, serr, out_grpc_msg);
       return true;
@@ -18832,7 +18895,7 @@ bool femu_services_write_stream_step(femu_services_t *svc,
                                             &staged,
                                             &commit_ns,
                                             &has_mut,
-                                            &unused_tx, NULL);
+                                            &unused_tx, NULL, false);
     if (serr != FEMU_SVC_OK) {
       *out_grpc_status = svc_err_to_grpc_code(svc, serr, out_grpc_msg);
       return true;
