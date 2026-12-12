@@ -20,6 +20,20 @@ static inline uint32_t femu_calendar_clamp_day(uint32_t day, uint32_t last)
   return day < last ? day : last;
 }
 
+static inline uint32_t femu_calendar_next_month(uint32_t month)
+  _requires(month >= 1 && month <= 12)
+  _ensures(return >= 1 && return <= 12)
+  _ensures(return == (month == 12 ? 1 : month + 1))
+{
+  return month == 12U ? 1U : month + 1U;
+}
+
+static inline bool femu_calendar_can_rewind(bool forward_only, bool requested)
+  _ensures(return == (!forward_only && requested))
+{
+  return !forward_only && requested;
+}
+
 #ifndef C2PULSE
 #include "femu_slice.h"
 
@@ -68,10 +82,25 @@ static const char *femu_calendar_parse(femu_slice_t text, femu_calendar_duration
 #include "femu_json.h"
 #include "femu_ps_error.h"
 
+typedef enum {
+  CAL_NONE, CAL_DAY_START, CAL_DAY_END, CAL_MONTH_START, CAL_MONTH_END, CAL_NEXT_MONTH, CAL_YEAR_START, CAL_YEAR_END
+} femu_calendar_anchor_t;
+
+static femu_calendar_anchor_t femu_calendar_anchor(const femu_json_val_t *to) {
+  static const char *const names[] = {
+      "startOfDay", "endOfDay", "startOfMonth", "endOfMonth", "startOfNextMonth", "startOfYear", "endOfYear"};
+  if (to->kind == FEMU_JSON_STRING) {
+    for (size_t i = 0U; i < sizeof(names) / sizeof(names[0]); i++) {
+      if (femu_slice_eq(to->u.str_val, femu_slice_from_cstr(names[i]))) return (femu_calendar_anchor_t)(i + 1U);
+    }
+  }
+  return CAL_NONE;
+}
+
 /* All sums of seven uint64 components fit signed 128 bits when expressed in months, days or seconds.
  * Only narrow to int64 after the civil range check. Preserve the subsecond remainder before 1970. */
 static bool femu_calendar_target(femu_i128_t start, const femu_calendar_duration_t *d,
-                                 const femu_fn_schedule_t *zone, femu_i128_t *target) {
+                                 const femu_fn_schedule_t *zone, femu_calendar_anchor_t anchor, femu_i128_t *target) {
   __int128 nanos = femu_i128_to_native(start);
   __int128 whole = nanos / 1000000000;
   if (whole < -62167219200LL || whole > 253402300799LL) return false;
@@ -104,6 +133,26 @@ static bool femu_calendar_target(femu_i128_t start, const femu_calendar_duration
   }
   __int128 exact = (__int128)v[CAL_HOURS] * 3600 + (__int128)v[CAL_MINUTES] * 60 + v[CAL_SECONDS];
   __int128 result = utc + sign * exact;
+  if (anchor != CAL_NONE) {
+    /* Apply the complete duration before choosing a boundary in local time. */
+    if (result < -62167219200LL || result > 253433923199LL) return false;
+    int64_t local = femu_calendar_local(zone, (int64_t)result);
+    int64_t year;
+    uint32_t month, day;
+    femu_civil_from_days(local / 86400 - (local % 86400 < 0), &year, &month, &day);
+    if (year < 1 || year > 9999) return false;
+    bool end = anchor == CAL_DAY_END || anchor == CAL_MONTH_END || anchor == CAL_YEAR_END;
+    if (anchor == CAL_NEXT_MONTH) {
+      if (month == 12U && ++year > 9999) return false;
+      month = femu_calendar_next_month(month);
+    }
+    if (anchor == CAL_YEAR_START) month = 1U;
+    if (anchor == CAL_YEAR_END) month = 12U;
+    if (anchor != CAL_DAY_START && anchor != CAL_DAY_END)
+      day = end ? femu_days_in_month_u32((uint32_t)year, month) : 1U;
+    result = femu_calendar_utc(zone, femu_days_from_civil(year, month, day) * 86400 + (end ? 86399 : 0));
+    fraction = end ? 999999000 : 0;
+  }
   if (result < -62135596800LL || result > 253402300799LL) return false;
   *target = femu_i128_from_sec_nanos((int64_t)result, (uint32_t)fraction);
   return true;
@@ -118,7 +167,7 @@ static bool femu_calendar_requested(const femu_json_val_t *body) {
   return femu_calendar_field(body, "duration") || femu_calendar_field(body, "timeZone") || femu_calendar_field(body, "to");
 }
 
-static const char *femu_calendar_advance(const femu_json_val_t *body, const char *fallback,
+static const char *femu_calendar_move(const femu_json_val_t *body, const char *fallback, bool advance, bool forward_only,
                                          femu_vclock_t *trial, femu_i128_t reading, char detail[768]) {
   const femu_json_val_t *to = femu_calendar_field(body, "to");
   const femu_json_val_t *duration = femu_calendar_field(body, "duration");
@@ -134,7 +183,7 @@ static const char *femu_calendar_advance(const femu_json_val_t *body, const char
              (to || duration) && zone ? " and " : "", zone ? "timeZone" : "");
     return detail;
   }
-  femu_calendar_duration_t parsed;
+  femu_calendar_duration_t parsed = {0};
   if (duration) {
     if (duration->kind != FEMU_JSON_STRING) return "duration must be a string ISO 8601 duration such as P1M, PT36H or -P3D";
     const char *expected = femu_calendar_parse(duration->u.str_val, &parsed);
@@ -143,8 +192,16 @@ static const char *femu_calendar_advance(const femu_json_val_t *body, const char
       return detail;
     }
   }
-  if (to) return "to is accepted by clock:set and clock:advanceTo";
-  if (!duration) return "duration required";
+  femu_calendar_anchor_t anchor = CAL_NONE;
+  if (advance) {
+    if (to) return "to is accepted by clock:set and clock:advanceTo";
+    if (!duration) return "duration required";
+  } else {
+    if (!to) return "duration on clock:set and clock:advanceTo needs to; clock:advance moves by a duration alone";
+    anchor = femu_calendar_anchor(to);
+    if (anchor == CAL_NONE)
+      return "to must be one of startOfDay, endOfDay, startOfMonth, endOfMonth, startOfNextMonth, startOfYear, endOfYear";
+  }
   if (zone && (zone->kind != FEMU_JSON_STRING || zone->u.str_val.len > 64U)) {
     return "timeZone must be an IANA time zone name of at most 64 bytes";
   }
@@ -163,9 +220,9 @@ static const char *femu_calendar_advance(const femu_json_val_t *body, const char
   }
 
   const femu_json_val_t *allow = femu_calendar_field(body, "allowBackwards");
-  bool rewind = allow && allow->kind == FEMU_JSON_BOOL && allow->u.bool_val;
+  bool rewind = femu_calendar_can_rewind(forward_only, allow && allow->kind == FEMU_JSON_BOOL && allow->u.bool_val);
   femu_i128_t start = femu_vclock_sample(trial, reading), target;
-  if (!femu_calendar_target(start, &parsed, &rules, &target)) return "the result is outside years 0001 through 9999";
+  if (!femu_calendar_target(start, &parsed, &rules, anchor, &target)) return "the result is outside years 0001 through 9999";
   femu_clock_err_t result = femu_vclock_set(trial, target, rewind, reading);
   if (result == FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS) {
     char a[FEMU_RFC3339_MAX_BYTES], b[FEMU_RFC3339_MAX_BYTES];

@@ -5,6 +5,11 @@ uint64_t nondet_u64(void);
 uint8_t nondet_u8(void);
 
 void proof_calendar_duration(void) {
+  uint32_t month = nondet_u8();
+  __CPROVER_assume(month >= 1U && month <= 12U);
+  assert(femu_calendar_next_month(month) == month % 12U + 1U);
+  bool forward = nondet_u8() != 0U, allow = nondet_u8() != 0U;
+  assert(femu_calendar_can_rewind(forward, allow) == (forward ? false : allow));
   uint64_t value = nondet_u64();
   uint8_t digit = nondet_u8();
   __CPROVER_assume(digit <= 9U);
