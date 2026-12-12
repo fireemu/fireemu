@@ -18,6 +18,16 @@
 #define FEMU_FN_MAX_ACTIVE_BYTES 67108864ULL
 #endif
 
+/* A second-generation envelope adds the data member to the supplied context. */
+static inline size_t femu_fn_remote_fields(bool object, size_t members)
+  _ensures(return <= 7)
+  _ensures(object && members <= 6 ==> return == members + 1)
+  _ensures(!object || members > 6 ==> return == 0)
+{
+  if (!object || members > 6U) return 0U;
+  return members + 1U;
+}
+
 static inline bool femu_fn_remote_ready(bool first, bool second, bool v1, bool v2)
   _ensures(return == ((!first || v1) && (!second || v2)))
 {

@@ -81,6 +81,7 @@ def observe(info, root, rows):
         assert code == 200, reply
         result = request("/functions/remoteConfig:publish", "POST", payload(i, row))
         results.append(result)
+    results.append(request("/functions/remoteConfig:publish", "POST"))
     code, idle = request(":awaitIdle", "POST", {"compact": True, "timeoutSeconds": 6})
     assert code == 200 and idle["idle"], idle
     events = root / "events"

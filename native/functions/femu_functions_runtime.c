@@ -6511,8 +6511,9 @@ static bool rt_remote_event(const femu_json_val_t *data, const femu_json_val_t *
     fields[1] = (femu_json_member_t){femu_slice_from_cstr("data"), data};
   } else {
     /* All six allowed context keys sort after "data". */
-    if (context->kind != FEMU_JSON_OBJECT || context->u.object_val.count > 6U) return false;
-    count = context->u.object_val.count + 1U;
+    bool object = context->kind == FEMU_JSON_OBJECT;
+    count = femu_fn_remote_fields(object, object ? context->u.object_val.count : 0U);
+    if (!count) return false;
     fields[0] = (femu_json_member_t){femu_slice_from_cstr("data"), data};
     for (size_t i = 1U; i < count; i++) fields[i] = context->u.object_val.members[i - 1U];
   }
