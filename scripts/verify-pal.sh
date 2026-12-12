@@ -196,6 +196,7 @@ verify_kernel "femu_storage_spill_bounds" "native/services/femu_services.c" \
   femu_storage_spill_range_ok femu_storage_spill_budget_admits
 
 # 13. femu_functions_pal.h + femu_functions.c (6 kernels)
+verify_kernel "femu_functions_storage_endpoint" "native/functions/femu_functions_runtime.c" femu_fn_worker_storage_port
 verify_kernel "femu_functions_activity" "native/functions/femu_functions_activity.h" femu_fn_outbox_event_count
 verify_kernel "femu_functions" "native/functions/femu_functions.c" \
   femu_fn_outbox_can_admit femu_fn_is_doc_pattern_arity femu_fn_dotenv_user_key_shaped femu_fn_dotenv_space_width femu_fn_blocking_claims_size_ok femu_fn_ring_slot_index
