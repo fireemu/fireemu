@@ -14335,6 +14335,12 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       return true;
     }
 
+    /* The reference treats "/documents/" and "/documents" as the same document target. */
+    if (collection_route && femu_fs_document_root_slash(rp.segment_count, rp.segments[rp.segment_count - 1U].len == 0U)) {
+      rp.segment_count = 6U;
+      collection_route = false;
+    }
+
     /* 5d. Collection routes (`rp.segment_count >= 7`, odd segment count: `CreateDocument` & `ListDocuments`) */
     if (collection_route) {
       femu_slice_t parent_rel = femu_slice_from_cstr("");
@@ -14415,8 +14421,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       }
     }
 
-    /* A DELETE on a collection needs the decoded name for its path diagnostic too. */
-    if (rp.custom_method.len == 0U && rp.segment_count >= 7U &&
+    /* Decode the root and DELETE on a collection for the same path diagnostics as a document. */
+    if (rp.custom_method.len == 0U &&
         (!collection_route || femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")))) {
       svc_buf_t dn;
       sbuf_init(&dn, arena, 256U);
@@ -14577,7 +14583,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     }
 
     /* No other method on a collection or document path is routed. */
-    if (rp.custom_method.len == 0U && rp.segment_count >= 7U) {
+    if (rp.custom_method.len == 0U) {
       return reply_not_found_text(out_status, out_reason, out_content_type, out_body);
     }
   }

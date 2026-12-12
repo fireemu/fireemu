@@ -505,7 +505,7 @@ The public differential test replays 20 Rust conformance requests over REST unde
 
 ### Firestore REST document name diagnostics
 
-PAL and F* verify the inclusive 8192-byte limit for quoting a resource name and the even index of collection segments in `native/services/femu_fs_document_name.h`. CBMC checks both predicates against independent expressions for arbitrary unsigned 64-bit inputs. These proofs cover the two scalar decisions. Name splitting, diagnostic precedence, formatting, arena lifetimes and routing remain in the C trust boundary. Run `python3 -B test/differential/firestore_rest_names.py build/femu_cli ~/work/firebase-emulator/target/debug/fireemu` to compare both REST profiles with Rust on PICT rows, byte boundaries and randomized invalid names, including document readback after rejected writes.
+PAL and F* verify the inclusive 8192-byte limit for quoting a resource name, the even index of collection segments and the test for a trailing slash at the documents root in `native/services/femu_fs_document_name.h`. CBMC checks these three predicates against independent expressions for arbitrary unsigned 64-bit inputs and either value of the empty-tail flag. Name splitting, diagnostic precedence, formatting, arena lifetimes and routing remain in the C trust boundary. Run `python3 -B test/differential/firestore_rest_names.py build/femu_cli ~/work/firebase-emulator/target/debug/fireemu` to compare both REST profiles with Rust on PICT rows, byte boundaries and randomized invalid names, including document readback after rejected writes.
 
 ### Auth account phone numbers in CLI artifacts
 

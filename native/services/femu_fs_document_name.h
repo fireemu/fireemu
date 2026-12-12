@@ -16,4 +16,12 @@ static inline bool femu_fs_document_segment_is_collection(uint64_t index)
   return index % 2U == 0U;
 }
 
+/* Only the slash immediately after the documents root is optional. */
+static inline bool femu_fs_document_root_slash(uint64_t segments, bool empty_tail)
+  _ensures(return ==> segments == 7 && empty_tail)
+  _ensures(segments == 7 && empty_tail ==> return)
+{
+  return segments == 7U && empty_tail;
+}
+
 #endif
