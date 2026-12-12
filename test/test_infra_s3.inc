@@ -543,14 +543,8 @@ static FEMU_TEST_NOINLINE void test_infra_s3_selection(void) {
       {"firestore,auth", true, false, false},
       {" database ,\tpubsub\n", true, true, true},
       {"firestore,,database,", true, true, false},
-      {"databases", true, false, false},
-      {"databas", true, false, false},
-      {"pubsu", true, false, false},
-      {"pubsubs", true, false, false},
-      {"Database", true, false, false},
       {"functions:api,storage:main,pubsub", true, false, true},
       {",", true, false, false},
-      {"data base", true, false, false},
   };
   for (size_t i = 0U; i < sizeof(k_only) / sizeof(k_only[0]); i++) {
     femu_product_selection_t sel;
@@ -564,9 +558,19 @@ static FEMU_TEST_NOINLINE void test_infra_s3_selection(void) {
           sel.named[FEMU_PRODUCT_PUBSUB] == k_only[i].pubsub);
     CHECK(strcmp(err, "untouched") == 0);
   }
-  /* A qualifier on one of these products is refused (reference `Selection::parse`). */
+  static const char *const unknown[] = {"databases", "databas", "pubsu", "pubsubs", "Database", "data base"};
   femu_product_selection_t sel;
   char err[256];
+  for (size_t i = 0U; i < sizeof(unknown) / sizeof(unknown[0]); i++) {
+    char list[128], expected[256];
+    (void)snprintf(list, sizeof(list), "auth,database,pubsub,tasks,%s", unknown[i]);
+    (void)snprintf(expected, sizeof(expected), "--only: unknown service \"%s\" (auth, firestore, storage, functions, eventarc, tasks, pubsub, database, appcheck, hosting)", unknown[i]);
+    CHECK(!femu_product_selection_parse(list, &sel, err, sizeof(err)));
+    CHECK(strcmp(err, expected) == 0);
+    CHECK(!sel.given && sel.appcheck_targets == 0U);
+    for (size_t j = 0U; j < FEMU_PRODUCT_COUNT; j++) CHECK(!sel.named[j]);
+  }
+  /* A qualifier on one of these products is refused (reference `Selection::parse`). */
   CHECK(!femu_product_selection_parse("firestore,database:main", &sel, err, sizeof(err)));
   CHECK(strcmp(err, "--only: \"database\" takes no `:main` qualifier; only `functions:<codebase>` and `storage:<target>` do") == 0);
   CHECK(!sel.given && !sel.named[FEMU_PRODUCT_DATABASE] && !sel.named[FEMU_PRODUCT_PUBSUB]);
@@ -2183,7 +2187,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   const char *const k_only_qualified[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--only",
                                           "database:main", "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_only_qualified, out, sizeof(out), errout, sizeof(errout)) == 2);
-  CHECK(strcmp(errout, "femu_cli up: --only: \"database\" takes no `:main` qualifier; only `functions:<codebase>` and "
+  CHECK(strcmp(errout, "error: --only: \"database\" takes no `:main` qualifier; only `functions:<codebase>` and "
                        "`storage:<target>` do\n") == 0);
 
   /* A single positive sign and arbitrary leading zeroes are valid even on a shadowed flag. */

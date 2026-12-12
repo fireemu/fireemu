@@ -290,6 +290,14 @@ schedule_tlc_violation ListenRefresh Leak Retained
 schedule_tlc ListenIds "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenIds highest FirstFree
 schedule_tlc_violation ListenIds forget Ownership
+schedule_tlc ListenQuery "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ListenQuery widen Scoped
+schedule_tlc FunctionsControlHeaders "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsControlHeaders stale PerRequest
+schedule_tlc AuthBatchTransport "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthBatchTransport leak ClosedBeforeStop
+schedule_tlc CliOnly "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CliOnly partial PublishOnlyComplete
 schedule_tlc FunctionsTaskLookup "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsTaskLookup alias NameOwnership
 schedule_tlc_violation FunctionsTaskLookup selector Selection

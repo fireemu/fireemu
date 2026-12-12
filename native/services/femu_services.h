@@ -17,6 +17,9 @@
 #include "femu_slice.h"
 #include "femu_wire.h"
 
+/* Format a Rust Debug string for a diagnostic. The caller frees the result. Returns NULL on allocation failure. */
+char *femu_services_debug_string(femu_slice_t text);
+
 typedef bool (*femu_csprng_fn_t)(uint8_t *out, size_t len);
 typedef struct femu_fs_doc femu_fs_doc_t;
 typedef struct femu_storage_blob femu_storage_blob_t;
@@ -941,9 +944,9 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
                                       uint8_t **out_framed_heap,
                                       size_t *out_framed_len);
 
-/* Proto3 JSON adapters for single-document Listen. The project borrows from the request arena. */
+/* Proto3 JSON adapters for document and query Listen targets. The project borrows from the request arena. */
 uint32_t femu_services_wc_listen_request(femu_slice_t json, femu_arena_t *arena, femu_slice_t *out, femu_slice_t *project,
-                                          const char **int32_error);
+                                          const char **request_error);
 bool femu_services_listen_id_refused(const femu_grpc_listen_stream_t *ls);
 bool femu_services_wc_listen_response(femu_slice_t pb, bool strict, femu_arena_t *arena, femu_slice_t *out);
 

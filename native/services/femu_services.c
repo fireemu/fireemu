@@ -12825,6 +12825,17 @@ static void fs_put_rust_debug_str(svc_buf_t *b, femu_slice_t s) {
   (void)sbuf_put_byte(b, '"');
 }
 
+char *femu_services_debug_string(femu_slice_t text) {
+  svc_buf_t b;
+  sbuf_init(&b, NULL, 0U);
+  fs_put_rust_debug_str(&b, text);
+  if (!sbuf_put_byte(&b, 0U)) {
+    sbuf_free(&b);
+    return NULL;
+  }
+  return (char *)b.buf;
+}
+
 static const char *fs_rq_order_direction(const femu_json_val_t *v, femu_arena_t *arena) {
   if (fs_jnull(v)) return NULL;
   /* Decide before allocating: an accepted direction returns with nothing to free. */

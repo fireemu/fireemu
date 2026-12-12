@@ -329,10 +329,10 @@ static void wc_listen_apply(wc_server_state_t *st, femu_wc_hub_t *hub, femu_wc_s
   const char *message = "Internal error";
   if (json) {
     femu_slice_t pb, project;
-    const char *int32_error;
-    code = femu_services_wc_listen_request(*json, arena, &pb, &project, &int32_error);
-    if (int32_error) {
-      femu_wc_session_fail(hub, s, code, int32_error, now_ms);
+    const char *request_error;
+    code = femu_services_wc_listen_request(*json, arena, &pb, &project, &request_error);
+    if (request_error) {
+      femu_wc_session_fail(hub, s, code, request_error, now_ms);
       return;
     }
     if (code != FEMU_GRPC_OK) {
