@@ -1,0 +1,5 @@
+# pict-order: 4
+Profile: emulator, strict
+Database: default, Named, absent
+Method: get, runQuery, batchGet
+Time: omitted, now, future, after, submicro, before
