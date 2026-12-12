@@ -14,13 +14,18 @@ size_t nondet_size_t(void);
 bool nondet_bool(void);
 
 void proof_appcheck_ui_summary(void) {
-  ac_project_t projects[2] = {{.id = "a", .number = "1"}, {.id = "b", .number = "2"}};
-  char alphabet[] = "a";
+  size_t bytes = nondet_size_t();
+  bool project = nondet_bool();
+  bool accepted = femu_appcheck_metadata_size(bytes, project);
+  assert(accepted == (bytes != 0U && bytes <= (project ? FEMU_APPCHECK_MAX_PROJECT_ID_BYTES : FEMU_APPCHECK_MAX_APP_ID_BYTES)));
+  if (accepted && project) assert((uint8_t)bytes == bytes);
+  ac_project_t projects[2] = {{.id = "p\0a", .id_len = 3U, .number = "1"}, {.id = "p\0b", .id_len = 3U, .number = "2"}};
+  char alphabet[] = "a\0b";
   char digits[] = "1";
   ac_app_t apps[2] = {
-      {.project = nondet_bool() ? 0U : 1U, .app_id = alphabet, .enabled = nondet_bool(),
+      {.project = nondet_bool() ? 0U : 1U, .app_id = alphabet, .app_id_len = 3U, .enabled = nondet_bool(),
        .static_count = nondet_size_t(), .dynamic_count = nondet_size_t()},
-      {.project = nondet_bool() ? 0U : 1U, .app_id = digits, .enabled = nondet_bool(),
+      {.project = nondet_bool() ? 0U : 1U, .app_id = digits, .app_id_len = 1U, .enabled = nondet_bool(),
        .static_count = nondet_size_t(), .dynamic_count = nondet_size_t()},
   };
   size_t count = nondet_size_t();
@@ -29,6 +34,8 @@ void proof_appcheck_ui_summary(void) {
   femu_appcheck_t ac = {.reg = {.projects = projects, .project_count = 2U, .apps = apps, .app_count = count,
                                 .ttl_seconds = FEMU_APPCHECK_DEFAULT_TOKEN_TTL_SECONDS},
                         .kid = "key-id"};
+  assert(ac_project_by_id(&ac.reg, femu_slice_from_cstr("p")) == NULL);
+  assert(ac_project_by_id(&ac.reg, femu_slice_from_bytes((const uint8_t *)"p\0b", 3U)) == &projects[1]);
   atomic_init(&ac.key_state, ready ? AC_KEY_READY : (nondet_bool() ? AC_KEY_PREPARING : AC_KEY_FAILED));
   const femu_appcheck_t *registry = nondet_bool() ? &ac : NULL;
   femu_appcheck_summary_t summary = femu_appcheck_summary(registry);
@@ -44,6 +51,8 @@ void proof_appcheck_ui_summary(void) {
   if (visible) {
     const ac_app_t *app = &apps[index];
     assert(view.app_id == app->app_id);
+    assert(view.app_id_len == app->app_id_len);
+    assert(view.project_id_len == projects[app->project].id_len);
     assert(view.project_id == projects[app->project].id);
     assert(view.project_number == projects[app->project].number);
     assert(view.enabled == app->enabled);

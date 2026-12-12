@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_appcheck.h"
+#include "femu_appcheck_metadata_pal.h"
 
 #include <pthread.h>
 #include <signal.h>
@@ -23,6 +24,7 @@
 
 typedef struct {
   char id[FEMU_APPCHECK_MAX_PROJECT_ID_BYTES + 1U];
+  uint8_t id_len;
   char number[FEMU_APPCHECK_MAX_PROJECT_NUMBER_BYTES + 1U];
   uint8_t epoch[AC_EPOCH_BYTES]; /* Session epoch: rotated by reset and restore */
   uint64_t jti_counter;          /* Per epoch */
@@ -58,6 +60,7 @@ typedef struct {
   uint64_t next_debug_token_seq; /* Registry-wide; snapshots only restore registrations. */
   bool enabled;
   bool enabled_named;
+  bool metadata_only; /* Set only on the temporary configuration view. */
   bool has_block;
   int64_t ttl_seconds;
   femu_appcheck_mode_t modes[3]; /* auth, firestore, storage */
@@ -309,7 +312,8 @@ static void ac_registry_free(ac_registry_t *reg) {
 
 static ac_project_t *ac_project_by_id(const ac_registry_t *reg, femu_slice_t id) {
   for (size_t i = 0U; i < reg->project_count; i++) {
-    if (ac_slice_is(id, reg->projects[i].id)) return &reg->projects[i];
+    ac_project_t *project = &reg->projects[i];
+    if (femu_slice_eq(id, femu_slice_from_bytes((const uint8_t *)project->id, project->id_len))) return project;
   }
   return NULL;
 }
@@ -346,6 +350,14 @@ static bool ac_app_known_anywhere(const ac_registry_t *reg, femu_slice_t app_id)
   return false;
 }
 
+_Static_assert(FEMU_APPCHECK_MAX_PROJECT_ID_BYTES == 63U && FEMU_APPCHECK_MAX_APP_ID_BYTES == 256U,
+               "App Check metadata bounds must agree with the registry");
+
+static bool ac_registration_id_ok(const ac_registry_t *reg, femu_slice_t id, bool project) {
+  if (reg->metadata_only) return femu_appcheck_metadata_size(id.len, project) && femu_utf8_validate(id.ptr, id.len);
+  return ac_text_ok(id, project ? FEMU_APPCHECK_MAX_PROJECT_ID_BYTES : FEMU_APPCHECK_MAX_APP_ID_BYTES);
+}
+
 /* Registers one app, creating its project on first use. `relaxed` is the control plane's test mint: the
  * app ID need not embed the project number and may also exist in another project. Returns `NULL` or the
  * reason for the refusal; a refusal changes nothing. */
@@ -358,9 +370,9 @@ static const char *ac_register_app(ac_registry_t *reg,
                                    size_t digest_count,
                                    bool relaxed,
                                    ac_app_t **out_app) {
-  if (!ac_text_ok(project_id, FEMU_APPCHECK_MAX_PROJECT_ID_BYTES)) return "invalid projectId";
+  if (!ac_registration_id_ok(reg, project_id, true)) return "invalid projectId";
   if (!ac_project_number_ok(project_number)) return "invalid projectNumber";
-  if (!ac_text_ok(app_id, FEMU_APPCHECK_MAX_APP_ID_BYTES)) return "invalid appId";
+  if (!ac_registration_id_ok(reg, app_id, false)) return "invalid appId";
   if (digest_count > FEMU_APPCHECK_MAX_DEBUG_TOKENS_PER_APP) return "too many debug tokens for one app";
   femu_slice_t embedded;
   if (!relaxed && ac_embedded_project_number(app_id, &embedded) && !femu_slice_eq(embedded, project_number)) {
@@ -402,6 +414,7 @@ static const char *ac_register_app(ac_registry_t *reg,
     project = &reg->projects[reg->project_count++];
     memset(project, 0, sizeof(*project));
     memcpy(project->id, project_id.ptr, project_id.len);
+    project->id_len = (uint8_t)project_id.len;
     memcpy(project->number, project_number.ptr, project_number.len);
     memcpy(project->epoch, epoch, sizeof(epoch));
     project->generation = 1U;
@@ -679,6 +692,8 @@ bool femu_appcheck_app_summary(const femu_appcheck_t *ac, size_t index, femu_app
   const ac_project_t *project = &ac->reg.projects[app->project];
   *out = (femu_appcheck_app_summary_t){.app_id = app->app_id,
                                     .project_id = project->id,
+                                    .project_id_len = project->id_len,
+                                    .app_id_len = app->app_id_len,
                                     .project_number = project->number,
                                     .enabled = app->enabled,
                                     .static_digest_count = app->static_count,
@@ -992,6 +1007,24 @@ static const char *ac_configure_section(ac_registry_t *reg, const femu_json_val_
     }
   }
   return NULL;
+}
+
+bool femu_appcheck_inspect_config(const femu_json_val_t *section, unsigned targets, bool implicit,
+                                  femu_appcheck_config_visitor_t visit, void *context, char *err, size_t err_cap) {
+  if (visit == NULL) return ac_fail(err, err_cap, "missing configuration visitor");
+  femu_appcheck_t *view = femu_appcheck_create();
+  if (view == NULL) return ac_fail(err, err_cap, "out of memory");
+  view->reg.metadata_only = true;
+  const char *refusal = section == NULL ? NULL : ac_configure_section(&view->reg, section);
+  bool ok = false;
+  if (refusal != NULL) {
+    (void)ac_fail(err, err_cap, refusal);
+  } else {
+    femu_appcheck_select(view, targets, implicit);
+    ok = visit(view, context);
+  }
+  femu_appcheck_destroy(view);
+  return ok;
 }
 
 bool femu_appcheck_configure(femu_appcheck_t *ac, femu_slice_t config_json, char *err, size_t err_cap) {

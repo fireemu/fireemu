@@ -150,7 +150,15 @@ typedef struct {
   bool enabled;
   size_t static_digest_count;
   size_t dynamic_token_count;
+  size_t project_id_len;
+  size_t app_id_len;
 } femu_appcheck_app_summary_t;
+
+/* Visit a temporary, read-only configuration view. The view and its borrowed metadata live only during the callback.
+ * IDs in a configuration view can contain embedded zero bytes. Use the lengths in the summary. */
+typedef bool (*femu_appcheck_config_visitor_t)(const femu_appcheck_t *view, void *context);
+bool femu_appcheck_inspect_config(const femu_json_val_t *section, unsigned targets, bool implicit,
+                                  femu_appcheck_config_visitor_t visit, void *context, char *err, size_t err_cap);
 
 /* Public registry metadata. A NULL key ID means the signing key has not been prepared. Strings are borrowed
  * until reconfiguration or destruction. App indices follow configuration order. */

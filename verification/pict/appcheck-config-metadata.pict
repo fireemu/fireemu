@@ -1,0 +1,7 @@
+Field: projectId, appId
+Text: plain, nul, c0, del, c1, unicode, empty
+Size: short, exact, over
+Profile: strict, emulator
+Pair: single, duplicate, sibling, numberConflict
+IF [Text] = "empty" THEN [Size] = "short";
+IF [Size] = "over" OR [Text] = "empty" THEN [Pair] = "single";

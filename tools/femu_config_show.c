@@ -188,9 +188,9 @@ static bool show_apps(femu_sbuf_t *out, const femu_appcheck_t *ac, size_t count)
     if (!femu_appcheck_app_summary(ac, i, &app)) return false;
     if (i != 0U) (void)femu_sbuf_put_byte(out, ',');
     (void)femu_sbuf_puts(out, "{\"appId\":");
-    show_string(out, app.app_id);
+    (void)femu_sbuf_put_json_str(out, femu_slice_from_bytes((const uint8_t *)app.app_id, app.app_id_len));
     (void)femu_sbuf_puts(out, ",\"projectId\":");
-    show_string(out, app.project_id);
+    (void)femu_sbuf_put_json_str(out, femu_slice_from_bytes((const uint8_t *)app.project_id, app.project_id_len));
     (void)femu_sbuf_puts(out, ",\"projectNumber\":");
     show_string(out, app.project_number);
     (void)femu_sbuf_puts(out, app.enabled ? ",\"enabled\":true" : ",\"enabled\":false");
@@ -204,18 +204,27 @@ static bool show_apps(femu_sbuf_t *out, const femu_appcheck_t *ac, size_t count)
   return femu_sbuf_put_byte(out, ']');
 }
 
-static bool show_appcheck(femu_sbuf_t *out, const char *path, const femu_config_t *cfg,
-                          const femu_json_val_t *document, femu_appcheck_t *ac, unsigned targets) {
-  const femu_json_val_t *section = show_member(document, "appCheck");
+typedef struct {
+  femu_sbuf_t *out;
+  const char *path;
+  const femu_config_t *cfg;
+  const femu_json_val_t *section;
+  unsigned targets;
+} appcheck_view_t;
+
+static bool show_appcheck(const femu_appcheck_t *ac, void *context) {
+  const appcheck_view_t *view = context;
+  femu_sbuf_t *out = view->out;
+  const char *path = view->path;
+  const femu_config_t *cfg = view->cfg;
+  const femu_json_val_t *section = view->section;
   const femu_json_val_t *enabled = show_member(section, "enabled");
-  const bool implicit = cfg->profile.kind == FEMU_PROFILE_STRICT && !cfg->profile.production_exact;
   const bool open = cfg->profile.appcheck_debug_tokens == FEMU_APPCHECK_DEBUG_TOKENS_ANY;
-  femu_appcheck_select(ac, targets, implicit);
   femu_appcheck_summary_t summary = femu_appcheck_summary(ac);
   (void)femu_sbuf_put_byte(out, '[');
   show_row(out, path, "appCheck.enabled", kEnabledDescription, show_source(section, "enabled"));
   (void)femu_sbuf_puts(out, enabled != NULL && enabled->u.bool_val ? "true" : "false");
-  show_effective(out, ac, targets, open, summary.app_count);
+  show_effective(out, ac, view->targets, open, summary.app_count);
   (void)femu_sbuf_puts(out, "},");
 
   show_row(out, path, "appCheck.debugTokens", kDebugDescription,
@@ -533,20 +542,17 @@ int femu_cli_config_show(int argc, char **argv) {
     femu_arena_destroy(&arena);
     return 1;
   }
-  femu_appcheck_t *ac = femu_appcheck_create();
   femu_sbuf_t output;
   femu_sbuf_init(&output, &arena, 4096U);
-  bool ok = ac != NULL &&
-            (cfg.appcheck_json == NULL ||
-             femu_appcheck_configure(ac, femu_slice_from_cstr(cfg.appcheck_json), err, sizeof(err))) &&
-            show_appcheck(&output, path, &cfg, &document, ac, selection.appcheck_targets);
+  appcheck_view_t appcheck = {&output, path, &cfg, show_member(&document, "appCheck"), selection.appcheck_targets};
+  const bool implicit = cfg.profile.kind == FEMU_PROFILE_STRICT && !cfg.profile.production_exact;
+  bool ok = femu_appcheck_inspect_config(appcheck.section, appcheck.targets, implicit, show_appcheck, &appcheck, err, sizeof(err));
   if (ok) {
     show_document_t view = {&output, path, &document};
     show_priority(view, &cfg);
     ok = show_functions_source(view, &cfg, err, sizeof(err)) && femu_sbuf_puts(&output, "]\n") && fwrite(output.buf, 1U, output.len, stdout) == output.len && fflush(stdout) == 0;
   }
   femu_sbuf_free(&output);
-  femu_appcheck_destroy(ac);
   femu_config_destroy(&cfg);
   femu_arena_destroy(&arena);
   if (!ok) fprintf(stderr, "error: %s: %s\n", path, err[0] != '\0' ? err : "cannot render configuration");
