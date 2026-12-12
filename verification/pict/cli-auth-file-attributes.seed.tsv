@@ -21,3 +21,4 @@ Strict	Deep	Last
 Emulator	TooDeep	Last
 Exact	Overflow	First
 Emulator	Expansion	Only
+Strict	Trailing	Last

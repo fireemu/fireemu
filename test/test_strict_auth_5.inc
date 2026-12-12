@@ -3229,12 +3229,14 @@ static void sa5_cli_attribute_files(void) {
   sac_env_t e;
   sac_open(&e, SAC_STRICT);
   uint64_t before = e.svc.next_token_version;
-  static const char *const bad[] = {"[]", "false", "{", "{\\\"\\\":true}", "{\\\"a\\\":1,\\\"email\\\":0}"};
+  static const char *const bad[] = {"[]", "false", "{", "{}x", "{\\\"\\\":true}", "{\\\"a\\\":1,\\\"email\\\":0}"};
   for (size_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); i++) {
     const char *doc = sa5_fmt(&e, format, bad[i]);
     const char *err = femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(doc), &e.arena);
     CHECK(err != NULL && strcmp(err, "invalid ordinary Auth account artifact") == 0);
     CHECK(e.svc.next_token_version == before);
+    femu_slice_t ignored;
+    CHECK(!femu_btree_get(&e.svc.auth_store, femu_slice_from_cstr("uid/first"), &ignored));
   }
   const char *doc = sa5_fmt(&e, format, " {\\\"z\\\":1e20, \\\"b\\\":\\\"\\\\b\\\\f\\\",\\\"a\\\":[1e-5,1e-4]} ");
   CHECK(femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(doc), &e.arena) == NULL);
