@@ -193,6 +193,7 @@ typedef struct {
   uint64_t auth_quota_sim_max_buckets;
   /* `auth.forwardInboundCredentials` and `auth.blockingFunctions`. */
   bool auth_forward_inbound_credentials;
+  bool rules_denial_log;
   bool auth_blocking_functions_configured;
   bool auth_blocking_triggers_present;
   bool auth_blocking_before_create_present;

@@ -1,0 +1,6 @@
+# PICT model for rules.denialLog configuration and profile/productionExact interaction.
+Profile: strict, emulator
+ProductionExact: omit, false, true
+DenialLog: omit, summary, off
+
+IF [ProductionExact] = "true" THEN [Profile] = "strict";
