@@ -164,6 +164,14 @@ def observe(info, root, virtual):
         with urlopen("http://" + info["environment"]["FIREEMU_FUNCTIONS_HOST"] + "/demo-app/us-central1/probe" + query, timeout=5) as response:
             results.append(json.load(response))
 
+    # The first request must reach the worker without a preceding session read or registration.
+    post("runDue", {})
+    assert results[0][0] == (200 if virtual else 503), results[0]
+    if virtual:
+        timers = results[0][1]["codebases"][0]["timers"]
+        assert timers["due"] == timers["executed"] == timers["pending"] == 0, timers
+    post("runDue", {})
+    assert results[0] == results[1], results[:2]
     for budget in (0, 10001, -1, 1.5, 1.0, "1", None, False, 10000):
         post("runDue", {"budget": budget})
     if virtual:
