@@ -739,11 +739,34 @@ static void show_schema_settings(show_document_t view, const femu_profile_t *pro
     else if (strcmp(key, "firestore.enforceLimits") == 0) source = "derived from profile";
     else if (strcmp(key, "firestore.history.maxBytes") == 0) source = "default (schema)";
     else if (strcmp(key, "auth.multiTenant.allowTenants") == 0) source = "default";
-    else source = strcmp(fallback, "null") == 0 ? "unset" : "default";
+    else if (profile->auth_totp_configured &&
+             (strcmp(key, "auth.totp.periodSeconds") == 0 || strcmp(key, "auth.totp.digits") == 0 ||
+              strcmp(key, "auth.totp.windowSteps") == 0 || strcmp(key, "auth.totp.enrollmentSessionTtlSeconds") == 0)) {
+      source = "default";
+    } else source = strcmp(fallback, "null") == 0 ? "unset" : "default";
     (void)femu_sbuf_put_byte(view.out, ',');
     show_row(view.out, view.path, key, field->description, source);
-    if (!value) (void)femu_sbuf_puts(view.out, fallback);
-    else if (value->kind == FEMU_JSON_NULL) (void)femu_sbuf_puts(view.out, "null");
+    if (!value) {
+      if (profile->auth_totp_configured && strcmp(key, "auth.totp.periodSeconds") == 0) {
+        char num[32];
+        snprintf(num, sizeof(num), "%u", (unsigned)profile->auth_totp_period_seconds);
+        (void)femu_sbuf_puts(view.out, num);
+      } else if (profile->auth_totp_configured && strcmp(key, "auth.totp.digits") == 0) {
+        char num[32];
+        snprintf(num, sizeof(num), "%u", (unsigned)profile->auth_totp_digits);
+        (void)femu_sbuf_puts(view.out, num);
+      } else if (profile->auth_totp_configured && strcmp(key, "auth.totp.windowSteps") == 0) {
+        char num[32];
+        snprintf(num, sizeof(num), "%u", (unsigned)profile->auth_totp_window_steps);
+        (void)femu_sbuf_puts(view.out, num);
+      } else if (profile->auth_totp_configured && strcmp(key, "auth.totp.enrollmentSessionTtlSeconds") == 0) {
+        char num[32];
+        snprintf(num, sizeof(num), "%" PRId64, profile->auth_totp_enrollment_session_ttl_seconds);
+        (void)femu_sbuf_puts(view.out, num);
+      } else {
+        (void)femu_sbuf_puts(view.out, fallback);
+      }
+    } else if (value->kind == FEMU_JSON_NULL) (void)femu_sbuf_puts(view.out, "null");
     else if (strcmp(key, "auth.authorizedDomains") == 0 && profile->auth_authorized_domains_present) {
       (void)femu_sbuf_put_byte(view.out, '[');
       for (size_t di = 0U; di < profile->auth_authorized_domain_count; ++di) {

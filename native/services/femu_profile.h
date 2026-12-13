@@ -163,6 +163,11 @@ typedef struct {
   bool auth_allow_unsigned_custom_tokens;
   bool auth_allow_unsigned_id_tokens;
   bool auth_totp_reveal_codes;
+  bool auth_totp_configured;
+  uint32_t auth_totp_period_seconds;
+  uint8_t auth_totp_digits;
+  uint8_t auth_totp_window_steps;
+  int64_t auth_totp_enrollment_session_ttl_seconds;
   bool caller_times_clock;           /* `daemon.callerTimes`: `clock` (true) or `clockOrWall` */
   bool auth_idp_assertions_signed;   /* `auth.idpAssertions`: `signed` (true) or `fixture` */
   bool eventarc_authentication_production;
