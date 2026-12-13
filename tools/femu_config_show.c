@@ -1885,11 +1885,20 @@ static int inspect_command(int argc, char **argv, bool manifest) {
       memcpy(base, o.firebase, n);
       base[n] = 0;
     }
-    if (!fb_label || !femu_firebase_json_parse_network(cfg.allow_non_loopback_hosts, fb_text, fb_label, base,
-                                                       &fb, NULL, NULL, err, sizeof(err))) goto done;
+    if (!fb_label) goto done;
+    if (!femu_firebase_json_parse_network(cfg.allow_non_loopback_hosts, fb_text, fb_label, base,
+                                          &fb, NULL, NULL, err, sizeof(err))) {
+      if (!selection.given && strstr(err, "emulators.hosting.") != NULL) {
+        snprintf(reason, sizeof(reason), "%s", err);
+        skip = reason;
+        err[0] = '\0';
+      } else {
+        goto done;
+      }
+    }
     if (femu_json_parse(fb_text, &arena, &fb_root) != FEMU_JSON_OK || !check_firebase_keys(&fb_root, fb_label, hint)) goto done;
     bool oom = false;
-    if (!selection.given || selection.hosting) skip = hosting_error(&fb_root, cfg.allow_non_loopback_hosts, reason, sizeof(reason), &oom);
+    if (!skip && (!selection.given || selection.hosting)) skip = hosting_error(&fb_root, cfg.allow_non_loopback_hosts, reason, sizeof(reason), &oom);
     if (skip && (selection.given || oom)) {
       fprintf(stderr, "error: %s%s\n", skip, hint);
       goto done;

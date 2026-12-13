@@ -1164,10 +1164,6 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
       snprintf(fixed_vars[n_fixed++], 512U, "PUBSUB_EMULATOR_HOST=%s:%u",
                femu_server_connect_host(rt->srv->bind_hosts.pubsub, host_buf),
                (unsigned)rt->srv->bound_product_port[FEMU_PRODUCT_PUBSUB]);
-    if (rt->srv->bound_product_port[FEMU_HUB_SLOT])
-      snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_EMULATOR_HUB=%s:%u",
-               femu_server_connect_host(rt->srv->bind_hosts.hub, host_buf),
-               (unsigned)rt->srv->bound_product_port[FEMU_HUB_SLOT]);
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_SANDBOX=%s", rt->sandbox_dir);
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_WATCH=1");
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_ISOLATE=%d", isolated);
@@ -1176,6 +1172,10 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
              rt->srv->functions_date_virtual ? "virtual" : "real", inst_dec, el_dec,
              rt->srv->clock.following ? "true" : "false");
   }
+  if (rt->srv->bound_product_port[FEMU_HUB_SLOT])
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_EMULATOR_HUB=%s:%u",
+             femu_server_connect_host(rt->srv->bind_hosts.hub, host_buf),
+             (unsigned)rt->srv->bound_product_port[FEMU_HUB_SLOT]);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_MODE=virtual");
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_TIMERS_MODE=%s", rt->srv->functions_timers_virtual ? "virtual" : "real");
   if (rt->srv->functions_date_configured) {

@@ -5037,33 +5037,43 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       return false;
     }
   }
+  int logging_fd = -1;
+  uint16_t logging_port = 0;
+  char logging_host_buf[64];
+  const char *logging_name = NULL;
+  if (cfg->logging_enabled) {
+    logging_name = connectable_host(cfg->logging_host, logging_host_buf);
+    if (strcmp(logging_name, "127.0.0.1") && strcmp(logging_name, "[::1]")) {
+      femu_server_destroy(srv);
+      return false;
+    }
+    if (cfg->logging_pinned) {
+      logging_fd = femu_tcp_listen_host(*logging_name == '[' ? "::1" : "127.0.0.1", cfg->logging_port, &logging_port);
+      if (logging_fd < 0) {
+        fprintf(stderr, "error: cannot bind %s:%u: %s\n", logging_name, (unsigned)cfg->logging_port, strerror(errno));
+        femu_server_destroy(srv);
+        return false;
+      }
+    }
+  }
   if (!femu_hosting_start(srv, cfg, configured, configured_count)) {
+    if (logging_fd >= 0) close(logging_fd);
     femu_server_destroy(srv);
     return false;
   }
   if (cfg->logging_enabled) {
-    uint16_t port;
     char host[64];
-    const char *name = connectable_host(cfg->logging_host, host);
-    if (strcmp(name, "127.0.0.1") && strcmp(name, "[::1]")) {
-      femu_server_destroy(srv);
-      return false;
-    }
-    int fd = femu_tcp_listen_host(*name == '[' ? "::1" : "127.0.0.1", cfg->logging_port, &port);
-    if (fd < 0 && cfg->logging_pinned) {
-      fprintf(stderr, "error: cannot bind %s:%u: %s\n", name, (unsigned)cfg->logging_port, strerror(errno));
-      femu_server_destroy(srv);
-      return false;
-    }
-    if (fd >= 0) {
+    if (logging_fd < 0)
+      logging_fd = femu_tcp_listen_host(*logging_name == '[' ? "::1" : "127.0.0.1", cfg->logging_port, &logging_port);
+    if (logging_fd >= 0) {
       srv->services.logging = femu_log_create();
-      if (!srv->services.logging || !femu_log_start(srv->services.logging, fd)) {
-        close(fd);
+      if (!srv->services.logging || !femu_log_start(srv->services.logging, logging_fd)) {
+        close(logging_fd);
         femu_server_destroy(srv);
         return false;
       }
-      srv->bound_logging_port = port;
-      snprintf(srv->logging_addr, sizeof(srv->logging_addr), "%s:%u", name, (unsigned)port);
+      srv->bound_logging_port = logging_port;
+      snprintf(srv->logging_addr, sizeof(srv->logging_addr), "%s:%u", logging_name, (unsigned)logging_port);
       const struct { const char *name, *host; uint16_t port; } started[] = {
         {"firestore", cfg->hosts.firestore, srv->bound_firestore_port},
         {"auth", cfg->hosts.auth, cfg->auth_disabled ? 0 : srv->bound_http_port},
