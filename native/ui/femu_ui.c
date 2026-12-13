@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "femu_appcheck.h"
@@ -21,6 +22,7 @@
 #include "femu_json.h"
 #include "femu_profile.h"
 #include "femu_rtdb_rest.h"
+#include "femu_session_registry.h"
 #include "femu_storage_config.h"
 #include "femu_ui_assets.h"
 #include "femu_ui_selection.h"
@@ -1051,13 +1053,85 @@ static femu_product_verdict_t front_firestore(femu_server_t *srv, ui_ctx_t *ctx,
                       k_owner);
 }
 
+static femu_product_verdict_t front_auth_mint_id_token(femu_server_t *srv, femu_conn_ref_t conn,
+                                                       const femu_http1_req_t *req, femu_slice_t project) {
+  if (!method_is(req, "POST")) return answered_error(srv, conn, req, 405U, "METHOD_NOT_ALLOWED");
+  bool known = srv->sessions != NULL ? femu_sessions_has_project(srv->sessions, project)
+                                     : femu_slice_eq(project, femu_slice_from_cstr(srv->project_id));
+  if (!known) {
+    ui_buf_t b = {0};
+    buf_puts(&b, "NOT_FOUND : no session owns project ");
+    buf_debug_str(&b, (const char *)project.ptr, project.len);
+    femu_product_verdict_t v =
+        !b.oom ? answered_error(srv, conn, req, 404U, b.p) : answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
+    buf_free(&b);
+    return v;
+  }
+  if (req->body.len > FEMU_UI_MAX_JSON_BODY_BYTES) return answered_error(srv, conn, req, 413U, "PAYLOAD_TOO_LARGE");
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 4096U)) return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
+  femu_json_val_t root;
+  if (req->body.len == 0U || femu_json_parse(req->body, &arena, &root) != FEMU_JSON_OK || root.kind != FEMU_JSON_OBJECT) {
+    femu_arena_destroy(&arena);
+    return answered_error(srv, conn, req, 400U, "INVALID_ARGUMENT : body must be a JSON object");
+  }
+  const femu_json_val_t *juid = femu_json_object_get(&root, femu_slice_from_cstr("localId"));
+  if (juid == NULL || juid->kind != FEMU_JSON_STRING || juid->u.str_val.len == 0U) {
+    femu_arena_destroy(&arena);
+    return answered_error(srv, conn, req, 400U, "INVALID_ARGUMENT : localId is required");
+  }
+  const femu_cow_btree_t *store = NULL;
+  if (femu_slice_eq(project, femu_slice_from_cstr(srv->project_id))) {
+    store = &srv->services.auth_store;
+  } else if (srv->sessions != NULL) {
+    store = femu_sessions_auth_store(srv->sessions, project);
+  }
+  if (store == NULL) {
+    femu_arena_destroy(&arena);
+    return answered_error(srv, conn, req, 404U, "USER_NOT_FOUND");
+  }
+  struct timespec ts;
+  femu_i128_t mono = femu_i128_zero();
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+    __int128 ns = (__int128)ts.tv_sec * 1000000000 + (__int128)ts.tv_nsec;
+    mono.hi = (int64_t)((unsigned __int128)ns >> 64);
+    mono.lo = (uint64_t)(unsigned __int128)ns;
+  }
+  femu_i128_t now = femu_vclock_sample(&srv->clock, mono);
+  femu_slice_t id_tok = femu_slice_from_bytes(NULL, 0U);
+  femu_auth_mint_err_t err =
+      femu_auth_mint_id_token(&srv->services, store, project, juid->u.str_val, now, &arena, &id_tok);
+  if (err != FEMU_AUTH_MINT_OK) {
+    femu_arena_destroy(&arena);
+    if (err == FEMU_AUTH_MINT_USER_NOT_FOUND) return answered_error(srv, conn, req, 404U, "USER_NOT_FOUND");
+    if (err == FEMU_AUTH_MINT_USER_DISABLED) return answered_error(srv, conn, req, 400U, "USER_DISABLED");
+    return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
+  }
+  ui_buf_t out = {0};
+  buf_puts(&out, "{\"expiresIn\":\"3600\",\"idToken\":");
+  buf_json_str(&out, id_tok);
+  buf_puts(&out, ",\"localId\":");
+  buf_json_str(&out, juid->u.str_val);
+  buf_puts(&out, "}");
+  femu_arena_destroy(&arena);
+  femu_product_verdict_t v =
+      !out.oom ? answered_json(srv, conn, req, 200U, out.p, false) : answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
+  buf_free(&out);
+  return v;
+}
+
 static femu_product_verdict_t front_auth(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
                                          const femu_http1_req_t *req, femu_slice_t path) {
   if (!femu_ui_forward_path_ok(path)) return refuse_dot_segment(srv, conn, req);
   if (starts_with(path, "emulator/v1/projects/") && ends_with(path, "/accounts:mintIdToken")) {
-    if (!method_is(req, "POST")) return answered_error(srv, conn, req, 405U, "METHOD_NOT_ALLOWED");
-    return answered_error(srv, conn, req, 501U,
-                          "UNIMPLEMENTED : this build does not mint ID tokens for the Emulator UI");
+    static const size_t k_pref = 21U;
+    static const size_t k_suff = 21U;
+    if (path.len > k_pref + k_suff) {
+      femu_slice_t proj = femu_slice_from_bytes(path.ptr + k_pref, path.len - k_pref - k_suff);
+      if (memchr(proj.ptr, '/', proj.len) == NULL) {
+        return front_auth_mint_id_token(srv, conn, req, proj);
+      }
+    }
   }
   if (!starts_with(path, "identitytoolkit.googleapis.com/v1/projects/") && !starts_with(path, "emulator/v1/projects/")) {
     return answered_error(srv, conn, req, 404U,

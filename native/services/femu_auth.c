@@ -13451,3 +13451,26 @@ static bool auth_dispatch_routes(femu_services_t *svc,
   /* `accounts:<a method that is none>` on either route. */
   return auth_reply_not_found(out_status, out_reason, out_content_type, out_body);
 }
+
+femu_auth_mint_err_t femu_auth_mint_id_token(const femu_services_t *svc,
+                                             const femu_cow_btree_t *store,
+                                             femu_slice_t project_id,
+                                             femu_slice_t local_id,
+                                             femu_i128_t now,
+                                             femu_arena_t *arena,
+                                             femu_slice_t *out_id_tok) {
+  if (svc == NULL || arena == NULL || out_id_tok == NULL) return FEMU_AUTH_MINT_OOM;
+  *out_id_tok = femu_slice_from_bytes(NULL, 0U);
+  const femu_cow_btree_t *tree = store != NULL ? store : &svc->auth_store;
+  bool found = false;
+  auth_user_rec_t u;
+  if (!load_user_by_uid(tree, local_id, arena, &found, &u, NULL)) return FEMU_AUTH_MINT_OOM;
+  if (!found) return FEMU_AUTH_MINT_USER_NOT_FOUND;
+  if (u.disabled) return FEMU_AUTH_MINT_USER_DISABLED;
+  femu_slice_t refresh_tok = femu_slice_from_bytes(NULL, 0U);
+  if (!issue_user_tokens(svc, project_id, &u, NULL, NULL, auth_record_provider(&u), NULL, false, NULL, now, arena,
+                         out_id_tok, &refresh_tok)) {
+    return FEMU_AUTH_MINT_OOM;
+  }
+  return FEMU_AUTH_MINT_OK;
+}
