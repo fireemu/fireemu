@@ -8,6 +8,7 @@
 #include "femu_functions_pal.h"
 #include "femu_auth_blocking.h"
 #include "femu_functions.h"
+#include "femu_functions_discovery.h"
 #include "femu_fs_segment.h"
 #include "femu_fn_event_format.h"
 #include "femu_fn_clock.h"
@@ -255,7 +256,8 @@ typedef struct rt_auth_pending {
 struct femu_fn_runtime {
   femu_server_t *srv;
   char functions_dir[1024];
-  char runner_script[1024];
+  char runner_script[PATH_MAX];
+  char resolved_node[PATH_MAX];
   char *functions_source;
   char **runner_argv;
   size_t runner_argc;
@@ -888,29 +890,18 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
   rt->worker_pgid = -1;
 }
 
-static bool rt_resolve_node_exe(char *out_path, size_t out_cap) {
-  const char *path_env = getenv("PATH");
-  if (path_env) {
-    const char *p = path_env;
-    while (*p) {
-      const char *colon = strchr(p, ':');
-      size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
-      if (dlen > 0U && dlen + 6U < out_cap) {
-        snprintf(out_path, out_cap, "%.*s/node", (int)dlen, p);
-        if (access(out_path, X_OK) == 0) return true;
-      }
-      if (!colon) break;
-      p = colon + 1;
-    }
+static bool rt_resolve_node_exe(char *path, size_t capacity) {
+  femu_node_location_t node;
+  if (femu_find_node(&node) && strlen(node.path) < capacity) {
+    strcpy(path, node.path);
+    return true;
   }
-  static const char *const k_fallbacks[] = {
-      "/opt/homebrew/bin/node",
-      "/usr/local/bin/node",
-      "/usr/bin/node",
-  };
+  const char *env_node = getenv("FIREEMU_NODE");
+  if (env_node != NULL && env_node[0] != '\0') return false;
+  static const char *const k_fallbacks[] = {"/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"};
   for (size_t i = 0U; i < sizeof(k_fallbacks) / sizeof(k_fallbacks[0]); i++) {
-    if (access(k_fallbacks[i], X_OK) == 0) {
-      snprintf(out_path, out_cap, "%s", k_fallbacks[i]);
+    if (strlen(k_fallbacks[i]) < capacity && access(k_fallbacks[i], X_OK) == 0) {
+      strcpy(path, k_fallbacks[i]);
       return true;
     }
   }
@@ -950,8 +941,16 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
 
   char executable[PATH_MAX];
   bool custom = rt->runner_argv != NULL;
-  bool resolved = custom ? rt_resolve_custom_runner(rt, executable, sizeof(executable))
-                         : rt_resolve_node_exe(executable, sizeof(executable));
+  bool resolved = false;
+  if (custom) {
+    resolved = rt_resolve_custom_runner(rt, executable, sizeof(executable));
+  } else if (rt->resolved_node[0] != '\0') {
+    strcpy(executable, rt->resolved_node);
+    resolved = true;
+  } else if (rt_resolve_node_exe(executable, sizeof(executable))) {
+    strcpy(rt->resolved_node, executable);
+    resolved = true;
+  }
   if (!resolved) {
     if (err_buf && err_cap > 0U) {
       snprintf(err_buf, err_cap, "%s", custom ? "functions.runner executable not found in PATH"
@@ -8476,31 +8475,12 @@ static bool rt_locate_runner_script(const char *override_path, char *out_buf, si
     }
     return false;
   }
-  const char *env_override = getenv("FIREEMU_RUNNER_SCRIPT");
-  if (env_override && env_override[0] != '\0' && access(env_override, R_OK) == 0) {
-    char *rp = realpath(env_override, NULL);
-    if (rp) {
-      snprintf(out_buf, out_cap, "%s", rp);
-      free(rp);
-      return true;
-    }
-  }
-  static const char *const k_candidates[] = {
-      "tools/runner-node/femu_runner.mjs",
-      "../tools/runner-node/femu_runner.mjs",
-      "../../tools/runner-node/femu_runner.mjs",
-  };
-  for (size_t i = 0U; i < sizeof(k_candidates) / sizeof(k_candidates[0]); i++) {
-    if (access(k_candidates[i], R_OK) == 0) {
-      char *rp = realpath(k_candidates[i], NULL);
-      if (rp) {
-        snprintf(out_buf, out_cap, "%s", rp);
-        free(rp);
-        return true;
-      }
-    }
-  }
-  return false;
+  femu_runner_location_t runner;
+  femu_find_runner(&runner);
+  if (!runner.source || strlen(runner.path) >= out_cap)
+    return false;
+  strcpy(out_buf, runner.path);
+  return true;
 }
 
 static bool rt_read_configured_manifest(const char *path, fn_dynbuf_t *text, char *err, size_t err_cap) {

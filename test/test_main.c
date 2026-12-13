@@ -19,6 +19,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../tools/femu_cli_doctor.h"
+#include "../tools/femu_cli_loopback.h"
 #include "FemuPbWire.h"
 #include "FemuWireSpec.h"
 #include "femu_appcheck.h"
@@ -28939,11 +28941,28 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
 #include "test_config_lint.inc"
 #include "test_cli_exec.inc"
 
+static void test_cli_doctor(void) {
+  struct sockaddr_in v4 = {.sin_family = AF_INET};
+  struct sockaddr_in6 v6 = {.sin6_family = AF_INET6};
+  CHECK(inet_pton(AF_INET, "127.255.0.2", &v4.sin_addr) == 1);
+  CHECK(femu_cli_loopback((struct sockaddr *)&v4, sizeof v4));
+  CHECK(!femu_cli_loopback((struct sockaddr *)&v4, sizeof v4 - 1));
+  CHECK(inet_pton(AF_INET, "128.0.0.1", &v4.sin_addr) == 1);
+  CHECK(!femu_cli_loopback((struct sockaddr *)&v4, sizeof v4));
+  CHECK(inet_pton(AF_INET6, "::1", &v6.sin6_addr) == 1);
+  CHECK(femu_cli_loopback((struct sockaddr *)&v6, sizeof v6));
+  CHECK(inet_pton(AF_INET6, "::ffff:127.0.0.1", &v6.sin6_addr) == 1);
+  CHECK(!femu_cli_loopback((struct sockaddr *)&v6, sizeof v6));
+  for (unsigned i = 0; i < 8; ++i)
+    CHECK(femu_doctor_ok((i & 1) != 0, (i & 2) != 0, (i & 4) != 0) == (i == 3));
+}
+
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
    test/suites/<group>.suite separately, records which mutation sites each one reaches, and replays a mutant against only
    those. `FEMU_TEST_LIST_SUITES=1` prints the names (scripts/check-test-suites.sh checks the files cover each once). */
 #define FEMU_TEST_SUITES(X) \
+  X(test_cli_doctor) \
   X(test_config_lint_policy) \
   X(test_cli_exec) \
   X(test_arena_lifecycle_and_checkpoints) \
