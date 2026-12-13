@@ -1,0 +1,8 @@
+Profile	Domains	ContinueUrl
+emulator	unset	localhost
+strict	unset	localhost
+strict	null	unlisted
+strict	empty	localhost
+strict	custom	listed
+strict	custom	unlisted
+emulator	custom	unlisted

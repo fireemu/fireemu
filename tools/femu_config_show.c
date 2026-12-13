@@ -744,7 +744,17 @@ static void show_schema_settings(show_document_t view, const femu_profile_t *pro
     show_row(view.out, view.path, key, field->description, source);
     if (!value) (void)femu_sbuf_puts(view.out, fallback);
     else if (value->kind == FEMU_JSON_NULL) (void)femu_sbuf_puts(view.out, "null");
-    else if (strcmp(key, "auth.customTokenSigners") == 0) show_string(view.out, "[redacted]");
+    else if (strcmp(key, "auth.authorizedDomains") == 0 && profile->auth_authorized_domains_present) {
+      (void)femu_sbuf_put_byte(view.out, '[');
+      for (size_t di = 0U; di < profile->auth_authorized_domain_count; ++di) {
+        if (di != 0U) (void)femu_sbuf_put_byte(view.out, ',');
+        femu_json_val_t item;
+        item.kind = FEMU_JSON_STRING;
+        item.u.str_val = profile->auth_authorized_domains[di];
+        show_value(view, item);
+      }
+      (void)femu_sbuf_put_byte(view.out, ']');
+    } else if (strcmp(key, "auth.customTokenSigners") == 0) show_string(view.out, "[redacted]");
     else if (strcmp(key, "auth.providers.oidc") == 0) show_providers(view, value);
     else show_value(view, *value);
     (void)femu_sbuf_put_byte(view.out, '}');

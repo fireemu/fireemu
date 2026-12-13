@@ -17,7 +17,8 @@
   X(test_strict_auth_config_sign_in_effects)    \
   X(test_strict_auth_config_client_permissions) \
   X(test_strict_auth_config_continue_url)       \
-  X(test_strict_auth_config_mfa_seed)
+  X(test_strict_auth_config_mfa_seed)           \
+  X(test_strict_auth_config_signin_and_domains)
 
 typedef struct {
   const char *method;
@@ -608,5 +609,149 @@ static FEMU_TEST_NOINLINE void test_strict_auth_config_mfa_seed(void) {
     CHECK(sac_owner(&e, "GET", kSacConfig, "", "") == 200U && !sac_has(&e, "\"enabledProviders\""));
     CHECK(p == SAC_EMULATOR || sac_has(&e, "\"mfa\":{\"state\":\"DISABLED\"}"));
     sac_close(&e);
+  }
+}
+
+/* Native C unit coverage for `auth.signIn` and `auth.authorizedDomains` config parsing, validation, profile
+ * copying, Admin v2 seeding, and runtime enforcement. */
+static FEMU_TEST_NOINLINE void test_strict_auth_config_signin_and_domains(void) {
+  char err[512];
+  femu_config_t cfg;
+
+  /* 1. auth.signIn valid parsing + seeding + runtime enforcement. */
+  const char *signin_ok =
+      "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"signIn\":{"
+      "\"email\":{\"enabled\":true,\"passwordRequired\":false},"
+      "\"anonymous\":{\"enabled\":true},"
+      "\"phoneNumber\":{\"enabled\":true,\"testPhoneNumbers\":{\"+16505550101\":\"123456\"}}}}}";
+  CHECK(femu_config_parse(femu_slice_from_cstr(signin_ok), false, "mem.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(cfg.profile.auth_signin_email_enabled == FEMU_TRISTATE_TRUE);
+  CHECK(cfg.profile.auth_signin_password_required == FEMU_TRISTATE_FALSE);
+  CHECK(cfg.profile.auth_signin_anonymous_enabled == FEMU_TRISTATE_TRUE);
+  CHECK(cfg.profile.auth_signin_phone_enabled == FEMU_TRISTATE_TRUE);
+  CHECK(cfg.profile.auth_signin_test_phones_present && cfg.profile.auth_signin_test_phone_count == 1U);
+  CHECK(strcmp(cfg.profile.auth_signin_test_phones[0].phone, "+16505550101") == 0);
+  CHECK(cfg.profile.auth_signin_test_phones[0].code.len == 6U &&
+        memcmp(cfg.profile.auth_signin_test_phones[0].code.ptr, "123456", 6U) == 0);
+
+  {
+    sac_env_t e;
+    sac_open(&e, SAC_STRICT);
+    e.svc.profile = cfg.profile;
+    CHECK(sac_owner(&e, "GET", kSacConfig, "", "") == 200U);
+    CHECK(sac_has(&e, "\"email\":{\"enabled\":true}"));
+    CHECK(sac_has(&e, "\"anonymous\":{\"enabled\":true}"));
+    CHECK(sac_has(&e, "\"testPhoneNumbers\":{\"+16505550101\":\"123456\"}"));
+    /* Anonymous sign-in enabled. */
+    CHECK(sac_client(&e, "signUp", "{}") == 200U);
+    /* Email link sign-in works because passwordRequired=false. */
+    CHECK(sac_client(&e, "sendOobCode",
+                     "{\"requestType\":\"EMAIL_SIGNIN\",\"email\":\"a@example.com\","
+                     "\"continueUrl\":\"http://localhost/finish\"}") == 200U);
+    /* Phone test number verification and sign-in. */
+    CHECK(sac_client(&e, "sendVerificationCode", "{\"phoneNumber\":\"+16505550101\"}") == 200U);
+    char sess_info[128];
+    CHECK(m6_json_extract_string_field((const char *)e.c.body.ptr, "sessionInfo", sess_info, sizeof(sess_info)));
+    CHECK(sac_client(&e, "signInWithPhoneNumber",
+                     mf_fmt("{\"sessionInfo\":\"%s\",\"code\":\"123456\"}", sess_info)) == 200U);
+    /* Seed a named session store and verify femu_auth_seed_session_config succeeds cleanly. */
+    femu_cow_btree_t named_store;
+    femu_btree_init(&named_store);
+    CHECK(femu_auth_seed_session_config(&e.svc, &named_store));
+    femu_btree_destroy(&named_store);
+    sac_close(&e);
+  }
+  femu_config_destroy(&cfg);
+
+  /* 2. auth.signIn error cases (type errors, unknown keys, E.164, >10 limit, empty code). */
+  const char *signin_bad[] = {
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":true}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"bogus\":1}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"email\":1}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"email\":{\"enabled\":\"yes\"}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"email\":{\"passwordRequired\":1}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"email\":{\"extra\":true}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"anonymous\":1}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"anonymous\":{\"enabled\":1}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"anonymous\":{\"extra\":1}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"phoneNumber\":1}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"phoneNumber\":{\"enabled\":1}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"phoneNumber\":{\"testPhoneNumbers\":[]}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"phoneNumber\":{\"testPhoneNumbers\":{\"123456\":\"111111\"}}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"phoneNumber\":{\"testPhoneNumbers\":{\"+0123456\":\"111111\"}}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"phoneNumber\":{\"testPhoneNumbers\":{\"+1\":\"111111\"}}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"phoneNumber\":{\"testPhoneNumbers\":{\"+16505550101\":123456}}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"email\":null}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"phoneNumber\":{\"extra\":1}}}}",
+      "{\"schemaVersion\":1,\"auth\":{\"signIn\":{\"phoneNumber\":{\"testPhoneNumbers\":{"
+      "\"+16505550101\":\"1\",\"+16505550102\":\"1\",\"+16505550103\":\"1\",\"+16505550104\":\"1\","
+      "\"+16505550105\":\"1\",\"+16505550106\":\"1\",\"+16505550107\":\"1\",\"+16505550108\":\"1\","
+      "\"+16505550109\":\"1\",\"+16505550110\":\"1\",\"+16505550111\":\"1\"}}}}}",
+  };
+  for (size_t i = 0; i < sizeof(signin_bad) / sizeof(signin_bad[0]); i++) {
+    err[0] = '\0';
+    CHECK(!femu_config_parse(femu_slice_from_cstr(signin_bad[i]), false, "mem.json", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(err[0] != '\0');
+  }
+  /* Empty signIn object leaves all sub-switches unset. */
+  CHECK(femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"auth\":{\"signIn\":{}}}"),
+                          false, "mem.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(cfg.profile.auth_signin_email_enabled == FEMU_TRISTATE_UNSET &&
+        cfg.profile.auth_signin_anonymous_enabled == FEMU_TRISTATE_UNSET &&
+        cfg.profile.auth_signin_phone_enabled == FEMU_TRISTATE_UNSET);
+  femu_config_destroy(&cfg);
+
+  /* 3. auth.authorizedDomains valid normalization (strict + emulator) and runtime seeding. */
+  const char *dom_strict =
+      "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"authorizedDomains\":[1,true,null,\"UPPER.test\",\"upper.test\",\"allowed.example\"]}}";
+  CHECK(femu_config_parse(femu_slice_from_cstr(dom_strict), false, "mem.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(cfg.profile.auth_authorized_domains_present && cfg.profile.auth_authorized_domain_count == 5U);
+  {
+    sac_env_t e;
+    sac_open(&e, SAC_STRICT);
+    e.svc.profile = cfg.profile;
+    CHECK(sac_owner(&e, "GET", kSacConfig, "", "") == 200U);
+    CHECK(sac_has(&e, "\"authorizedDomains\":[\"1\",\"true\",\"UPPER.test\",\"upper.test\",\"allowed.example\"]"));
+    CHECK(sac_client(&e, "sendOobCode",
+                     "{\"requestType\":\"EMAIL_SIGNIN\",\"email\":\"a@example.com\","
+                     "\"continueUrl\":\"https://allowed.example/finish\"}") == 200U);
+    CHECK(sac_client(&e, "sendOobCode",
+                     "{\"requestType\":\"EMAIL_SIGNIN\",\"email\":\"a@example.com\","
+                     "\"continueUrl\":\"https://evil.example/finish\"}") == 400U);
+    sac_close(&e);
+  }
+  femu_config_destroy(&cfg);
+
+  /* Emulator profile accepts URL/wildcard entries; strict rejects them. */
+  const char *dom_emu =
+      "{\"schemaVersion\":1,\"profile\":\"emulator\",\"auth\":{\"authorizedDomains\":[\"https://app.test\",\"*.test\"]}}";
+  CHECK(femu_config_parse(femu_slice_from_cstr(dom_emu), false, "mem.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(cfg.profile.auth_authorized_domains_present && cfg.profile.auth_authorized_domain_count == 2U);
+  femu_config_destroy(&cfg);
+
+  /* Null is accepted as unset; empty array is accepted as present-empty. */
+  CHECK(femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"auth\":{\"authorizedDomains\":null}}"),
+                          false, "mem.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(!cfg.profile.auth_authorized_domains_present);
+  femu_config_destroy(&cfg);
+  CHECK(femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"auth\":{\"authorizedDomains\":[]}}"),
+                          false, "mem.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(cfg.profile.auth_authorized_domains_present && cfg.profile.auth_authorized_domain_count == 0U);
+  femu_config_destroy(&cfg);
+
+  /* 4. auth.authorizedDomains error cases. */
+  const char *dom_bad[] = {
+      "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"authorizedDomains\":[\"https://app.test\"]}}",
+      "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"authorizedDomains\":[\"\"]}}",
+      "{\"schemaVersion\":1,\"profile\":\"emulator\",\"auth\":{\"authorizedDomains\":[\"\"]}}",
+      "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"authorizedDomains\":[{}]}}",
+      "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"authorizedDomains\":false}}",
+      "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"authorizedDomains\":\"app.test\"}}",
+      "{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"authorizedDomains\":{}}}",
+  };
+  for (size_t i = 0; i < sizeof(dom_bad) / sizeof(dom_bad[0]); i++) {
+    err[0] = '\0';
+    CHECK(!femu_config_parse(femu_slice_from_cstr(dom_bad[i]), false, "mem.json", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(err[0] != '\0');
   }
 }

@@ -489,6 +489,14 @@ typedef struct {
 /* Copy the ordinary project configuration into a staged default reset. */
 bool femu_auth_copy_project_config(const femu_cow_btree_t *source, femu_cow_btree_t *staged);
 bool femu_auth_parse_mfa_seed(const femu_json_val_t *value, femu_profile_t *profile, char *err, size_t err_cap);
+bool femu_auth_parse_authorized_domains_seed(const femu_json_val_t *value,
+                                             bool strict,
+                                             femu_arena_t *out_arena,
+                                             femu_arena_t *scratch,
+                                             const femu_slice_t **out_domains,
+                                             size_t *out_count,
+                                             char *err,
+                                             size_t err_cap);
 bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t *store);
 
 /* Declares a named Firestore database (a lowercase id of at most 63 bytes): it exists from now on under either

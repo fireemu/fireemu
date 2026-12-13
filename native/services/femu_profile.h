@@ -151,6 +151,9 @@ typedef struct {
   bool auth_signin_test_phones_present;
   uint8_t auth_signin_test_phone_count;
   femu_auth_test_phone_t auth_signin_test_phones[10];
+  bool auth_authorized_domains_present;
+  const femu_slice_t *auth_authorized_domains;
+  size_t auth_authorized_domain_count;
   bool auth_client_permissions_explicit;
   bool auth_disable_user_signup;
   bool auth_disable_user_deletion;
