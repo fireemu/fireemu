@@ -685,7 +685,8 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
        (stored.ptr[1] != '0' && stored.ptr[1] != '1'))) return unsupported;
   femu_json_val_t parsed;
   const femu_json_val_t *document;
-  if (femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &stored)) {
+  bool has_stored = femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &stored);
+  if (has_stored) {
     if (femu_json_parse(stored, arena, &parsed) != FEMU_JSON_OK) return unsupported;
     document = &parsed;
   } else {
@@ -698,8 +699,9 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
       if (!cfg_artifact_permissions(member->value, out)) return unsupported;
     } else if (femu_slice_eq(member->key, CFG_S("members"))) {
       if (!cfg_artifact_write_settings(svc->project_id, member->value, arena, &out->sidecar)) return unsupported;
-    } else if (femu_slice_eq(member->key, CFG_S("signIn")) || femu_slice_eq(member->key, CFG_S("authorizedDomains"))) {
-      /* Rust Auth export does not serialize signIn provider switches or authorizedDomains; allow export. */
+    } else if (femu_slice_eq(member->key, CFG_S("signIn")) ||
+               (!has_stored && femu_slice_eq(member->key, CFG_S("authorizedDomains")))) {
+      /* Config-seeded signIn/authorizedDomains allow export; runtime Admin PATCH of authorizedDomains is refused. */
     } else {
       return unsupported;
     }
