@@ -960,3 +960,5 @@ A successful child edit replaces its entry array, including removal of the final
 ### Enterprise REST request envelopes
 
 The ExecutePipeline error path uses the query transcoder's message, repeated field and value schemas. PAL and CBMC check status selection from the profile and the recorded-refusal flag. The schema walk, selection of recorded shapes and rendering are outside the scalar proof. REST comparisons cover omitted fields, nulls, malformed containers, a recorded collection-only unknown member and nearby unrecorded shapes, multiple unknown keys, and the 1,024-byte UTF-8 echo boundary. This does not establish coverage of every stage, request option or refusal shape.
+
+For REST ExecutePipeline requests, PAL and CBMC check the priority of database mismatch, a present consistency selector and an auto-commit request without a selector over all Boolean combinations. The public differential matrix checks JSON and protobuf spellings, explicit nulls, request tags and URL database agreement. JSON decoding, database resource parsing and error rendering remain outside this Boolean proof. Non-null consistency selectors do not enable transactional reads.

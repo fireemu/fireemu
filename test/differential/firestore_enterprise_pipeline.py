@@ -85,6 +85,26 @@ def case(binary, profile):
                         structured["options"] = {"key": {"integerValue": "1"}}
                     result["unknown_" + label] = request(host, "POST", path + ":executePipeline",
                                                         {"structuredPipeline": structured, **extra})
+                table = table.with_name("enterprise-pipeline-options.tsv")
+                with table.open() as handle:
+                    for row in csv.DictReader(handle, delimiter="\t"):
+                        if row["Profile"] != profile:
+                            continue
+                        proto = row["Spelling"] == "proto"
+                        root = {"structured_pipeline" if proto else "structuredPipeline": {"pipeline": {"stages": [collection]}}}
+                        if row["Database"] != "absent":
+                            root["database"] = {"same": "projects/demo-pipeline/databases/(default)", "null": None,
+                                                "other": "projects/demo-pipeline/databases/other"}[row["Database"]]
+                        if row["Tags"] != "absent":
+                            tags = {"request_tags" if proto else "requestTags": ["batch"]}
+                            root["request_options" if proto else "requestOptions"] = {"empty": {}, "value": tags, "null": None}[row["Tags"]]
+                        if row["Selector"] != "absent":
+                            selector = {"read": "read_time" if proto else "readTime", "transaction": "transaction",
+                                        "new": "new_transaction" if proto else "newTransaction"}[row["Selector"]]
+                            root[selector] = None
+                        if row["Commit"] != "absent":
+                            root["auto_commit_transaction" if proto else "autoCommitTransaction"] = json.loads(row["Commit"])
+                        result["options_" + "_".join(row.values())] = request(host, "POST", path + ":executePipeline", root)
                 for row in removal.sources("rest"):
                     if row["Profile"] != profile:
                         continue

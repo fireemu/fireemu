@@ -6,6 +6,18 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Only the absence of a consistency selector permits the ordinary read path. */
+static inline uint32_t femu_pipeline_option_error(bool database_matches, bool selector, bool commit)
+  _ensures(!database_matches ==> return == 1)
+  _ensures(database_matches && selector ==> return == 2)
+  _ensures(database_matches && !selector && commit ==> return == 3)
+  _ensures(database_matches && !selector && !commit ==> return == 0)
+{
+  if (!database_matches) return 1U;
+  if (selector) return 2U;
+  return commit ? 3U : 0U;
+}
+
 /* A recorded wire error carries BadRequest details only in the strict profile. */
 static inline uint32_t femu_pipeline_envelope_status(bool strict, bool recorded)
   _ensures((return == 501) == (strict && !recorded))
