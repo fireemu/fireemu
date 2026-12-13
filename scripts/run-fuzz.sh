@@ -80,7 +80,8 @@ case "$mode" in
       fi
     fi
     if [ -z "$fcc" ]; then
-      for cand in /opt/homebrew/opt/llvm/bin/clang /opt/homebrew/opt/llvm@*/bin/clang /usr/local/opt/llvm/bin/clang \
+      for cand in "${FEMU_TF_CC:-$HOME/work/targeted-fuzzing/bin/tf-cc}" \
+                  /opt/homebrew/opt/llvm/bin/clang /opt/homebrew/opt/llvm@*/bin/clang /usr/local/opt/llvm/bin/clang \
                   "$(command -v clang 2>/dev/null || true)"; do
         if [ -n "$cand" ] && [ -x "$cand" ] && \
            echo 'int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { (void)d; (void)n; return 0; }' | \
