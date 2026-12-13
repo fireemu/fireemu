@@ -7572,6 +7572,41 @@ static bool rt_remote_event(const femu_json_val_t *data, const femu_json_val_t *
   return femu_json_write(&event, arena, out) == FEMU_JSON_OK;
 }
 
+static bool rt_stage_remote(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx, femu_slice_t one, femu_slice_t two) {
+  femu_i128_t at = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
+  uint64_t now = rt_now_virtual_ms(rt);
+  for (uint32_t i = 0; i < rt->registry.count; i++) {
+    const femu_fn_def_t *def = &rt->registry.defs[i];
+    if (def->kind != FEMU_FN_TRIG_REMOTE_CONFIG) continue;
+    femu_slice_t event = def->generation == 1U ? one : two;
+    const char *type = def->generation == 1U ? "google.firebase.remoteconfig.update"
+                                             : "google.firebase.remoteconfig.remoteConfig.v1.updated";
+    uint64_t metadata = femu_fn_remote_metadata((uint32_t)strlen(def->name), (uint32_t)strlen(type),
+                                                (uint32_t)strlen(rt->srv->project_id));
+    if (!femu_fn_outbox_stage_add(&rt->outbox, tx, def, "remoteConfig", NULL,
+                                  (const char *)event.ptr, event.len, NULL, 0U, now) ||
+        !femu_fn_outbox_can_admit(rt->outbox.active_count, tx->count, rt->outbox.active_bytes, tx->bytes + metadata)) {
+      return false;
+    }
+    tx->bytes += metadata;
+    tx->items[tx->count - 1U].retained_metadata_bytes = metadata;
+    rt_causal_mark_staged(tx, type, at);
+  }
+  return true;
+}
+
+int femu_fn_runtime_remote_update(femu_fn_runtime_t *rt, femu_slice_t one, femu_slice_t two) {
+  if (!rt->outbox.background_triggers_enabled) return 0;
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  if (!rt_stage_remote(rt, &tx, one, two)) {
+    femu_fn_outbox_stage_abort(&tx);
+    return 429;
+  }
+  rt_commit_trigger_batch(rt, &tx);
+  return 0;
+}
+
 static void rt_remote_publish(femu_fn_runtime_t *rt, femu_conn_t *client, const femu_http1_req_t *req,
                               femu_arena_t *arena, const femu_json_val_t *body) {
   const femu_json_val_t *v1 = femu_fn_remote_get(body, "v1Context");
@@ -7603,27 +7638,11 @@ static void rt_remote_publish(femu_fn_runtime_t *rt, femu_conn_t *client, const 
           "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE : the functions runtime cannot admit events\"}}", req->keep_alive);
       return;
     }
-    femu_i128_t at = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
-    uint64_t now = rt_now_virtual_ms(rt);
-    for (uint32_t i = 0; i < rt->registry.count; i++) {
-      const femu_fn_def_t *def = &rt->registry.defs[i];
-      if (def->kind != FEMU_FN_TRIG_REMOTE_CONFIG) continue;
-      femu_slice_t event = def->generation == 1U ? one : two;
-      const char *type = def->generation == 1U ? "google.firebase.remoteconfig.update"
-                                               : "google.firebase.remoteconfig.remoteConfig.v1.updated";
-      uint64_t metadata = femu_fn_remote_metadata((uint32_t)strlen(def->name), (uint32_t)strlen(type),
-                                                  (uint32_t)strlen(rt->srv->project_id));
-      if (!femu_fn_outbox_stage_add(&rt->outbox, &tx, def, "remoteConfig", NULL,
-                                    (const char *)event.ptr, event.len, NULL, 0U, now) ||
-          !femu_fn_outbox_can_admit(rt->outbox.active_count, tx.count, rt->outbox.active_bytes, tx.bytes + metadata)) {
-        femu_fn_outbox_stage_abort(&tx);
-        femu_server_send_conn_json(rt->srv, client, 429U, "Too Many Requests",
-            "{\"error\":{\"code\":429,\"message\":\"RESOURCE_EXHAUSTED : the functions event queue is at capacity\"}}", req->keep_alive);
-        return;
-      }
-      tx.bytes += metadata;
-      tx.items[tx.count - 1U].retained_metadata_bytes = metadata;
-      rt_causal_mark_staged(&tx, type, at);
+    if (!rt_stage_remote(rt, &tx, one, two)) {
+      femu_fn_outbox_stage_abort(&tx);
+      femu_server_send_conn_json(rt->srv, client, 429U, "Too Many Requests",
+          "{\"error\":{\"code\":429,\"message\":\"RESOURCE_EXHAUSTED : the functions event queue is at capacity\"}}", req->keep_alive);
+      return;
     }
   }
   char response[48];

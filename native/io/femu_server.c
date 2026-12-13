@@ -4,6 +4,7 @@
 #include "femu_http_drain_policy.h"
 #include "femu_control_diagnostics.h"
 #include "femu_server.h"
+#include "femu_remote_config.h"
 #include "femu_restore_reply.h"
 #include "femu_auth_artifact_import.h"
 #include "femu_config_port_source.h"
@@ -1445,6 +1446,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
     (void)femu_btree_reset_state(&srv->store);
     femu_btree_adopt_fork(&srv->store, &fs_next);
+    femu_rc_destroy(srv);
+    srv->remote_generation++;
     femu_ps_port_reset_scope(srv, NULL);
     abort_active_h2_bidi_streams(srv, c);
     femu_timer_queue_init(&srv->timers);
@@ -1946,6 +1949,10 @@ static bool prepare_data_request(femu_server_t *srv, femu_conn_t *c, const femu_
     }
   }
   return true;
+}
+
+femu_i128_t femu_rc_now(femu_server_t *srv) {
+  return femu_vclock_sample(&srv->clock, os_monotonic_ns());
 }
 
 static femu_i128_t server_auth_now(void *ctx) {
@@ -4294,6 +4301,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       femu_server_sync_conn_events(srv, c);
       break;
     }
+    femu_rc_reply_t rc;
     bool control_route = c->is_control && !auth_route && !project_management_route(req.path_raw);
     if (control_route && gate_origin.len <= sizeof(c->cors_origin)) {
       if (gate_origin.len > 0U) memcpy(c->cors_origin, gate_origin.ptr, gate_origin.len);
@@ -4313,6 +4321,9 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       send_cors_preflight(srv, c, &req, false);
     } else if (c->is_control && serve_appcheck_route(srv, c, &req)) {
       /* App Check exchange, JWKS or debug-token management, served before the control API */
+    } else if (control_route && femu_rc_dispatch(srv, &req, request_token_matches(srv, &req), false, &rc)) {
+      femu_http_header_t tag = {femu_slice_from_cstr("ETag"), rc.tag};
+      send_http1_slice(srv, c, rc.status, rc.reason, rc.type, &tag, rc.tag.len ? 1U : 0U, rc.body, req.keep_alive);
     } else if (control_route) {
       handle_control_http1(srv, c, &req);
     } else if (c->is_control && srv->require_control_auth && req.path_raw.len >= 10U &&
@@ -5127,6 +5138,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
 
 void femu_server_destroy(femu_server_t *srv) {
   if (srv == NULL) return;
+  femu_rc_destroy(srv);
   femu_ready_file_withdraw(&srv->ready_file);
   femu_ready_file_withdraw(&srv->hub_locator);
   if (srv->fn_rt != NULL) {

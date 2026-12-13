@@ -450,7 +450,7 @@ static FEMU_TEST_NOINLINE void test_ui_1_index_page(void) {
   CHECK(strstr(body, "\"hosts\":{\"allowNonLoopbackHosts\":false,\"allowed\":[],\"defaultNames\":[\"localhost\"],"
                      "\"defaultSuffixes\":[\".localhost\",\".internal\",\".firebaseio.com\",\".firebasedatabase.app\","
                      "\".cloudworkstations.dev\",\".test\",\".local\",\".home.arpa\",\".app.github.dev\"]},") != NULL);
-  CHECK(strstr(body, "\"project\":\"demo-ui\",\"pubsubAddr\":null,\"pubsubEnabled\":false,\"remoteConfigEnabled\":false,"
+  CHECK(strstr(body, "\"project\":\"demo-ui\",\"pubsubAddr\":null,\"pubsubEnabled\":false,\"remoteConfigEnabled\":true,"
                      "\"rulesEnforced\":true,\"sessions\":[{\"name\":\"default\",\"project\":\"demo-ui\"}],") != NULL);
   CHECK(strstr(body, "\"storageDefaultBucket\":\"both\",\"storageEnabled\":true,") != NULL);
   CHECK(strstr(body, "\"uiBundled\":true,\"version\":\"" FEMU_VERSION "\"}") != NULL);
@@ -993,8 +993,7 @@ static FEMU_TEST_NOINLINE void test_ui_1_unwired(void) {
   CHECK(ui1_is(g_ui1_resp, 503U,
                "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE : Pub/Sub is not running (include pubsub in --only)\"}}"));
   ui1_api(&srv, "GET", "/ui/api/remoteconfig/v1/projects/demo-ui/remoteConfig", NULL, UI1_RESP);
-  CHECK(ui1_is(g_ui1_resp, 503U,
-               "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE : Remote Config template store is not attached\"}}"));
+  CHECK(ui1_is(g_ui1_resp, 200U, "{}\n"));
   ui1_api(&srv, "GET", "/ui/api/functions", NULL, UI1_RESP);
   CHECK(ui1_is(g_ui1_resp, 200U, "{\"configured\":false,\"deadLetters\":[],\"functions\":[],\"history\":[]}"));
   static const char k_no_runtime[] = "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no functions runtime is configured\"}}";
@@ -2362,7 +2361,7 @@ static FEMU_TEST_NOINLINE void test_ui_1_body_bounds(void) {
   big[FEMU_UI_MAX_JSON_BODY_BYTES - 1U] = '}';
   big[FEMU_UI_MAX_JSON_BODY_BYTES] = '\0';
   ui1_api(&srv, "POST", "/ui/api/remoteconfig/v1/projects/demo-ui/remoteConfig", big, UI1_RESP);
-  CHECK(ui1_status(g_ui1_resp) == 503U);
+  CHECK(ui1_status(g_ui1_resp) == 405U);
   femu_server_destroy(&srv);
 }
 

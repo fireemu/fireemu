@@ -315,7 +315,6 @@ static const cfg_section_t k_sections_before_firestore[] = {
 };
 static const cfg_section_t k_sections_after_database[] = {
     {"hosting", k_hosting_keys, COUNT_OF(k_hosting_keys)},
-    {"remoteConfig", k_remote_config_keys, COUNT_OF(k_remote_config_keys)},
     {"trace", k_trace_keys, COUNT_OF(k_trace_keys)},
 };
 
@@ -355,6 +354,37 @@ static bool read_unimplemented_section(cfg_ctx_t *c, const femu_json_val_t *root
   if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object, found %s", s->name, kind_phrase(v));
   if (!check_known(c, s->name, v, s->keys, s->count)) return false;
   note_unimplemented(c, s->name, v, NULL, 0U);
+  return true;
+}
+
+static bool read_remote_config(cfg_ctx_t *c, const femu_json_val_t *root) {
+  const femu_json_val_t *section = member(root, "remoteConfig");
+  if (!section) return true;
+  if (section->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "remoteConfig must be an object, found %s", kind_phrase(section));
+  if (!check_known(c, "remoteConfig", section, k_remote_config_keys, COUNT_OF(k_remote_config_keys))) return false;
+  const femu_json_val_t *user = member(section, "updateUser");
+  if (!user) return true;
+  if (user->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "remoteConfig.updateUser must be an object");
+  static const char *const fields[] = {"email", "name", "imageUrl"};
+  if (!check_known(c, "remoteConfig.updateUser", user, fields, COUNT_OF(fields))) return false;
+  for (size_t i = 0; i < COUNT_OF(fields); i++) {
+    const femu_json_val_t *v = member(user, fields[i]);
+    if (!v && i) continue;
+    if (!v) return cfg_fail(c, "remoteConfig.updateUser.email is required");
+    femu_slice_t text = v->kind == FEMU_JSON_STRING ? v->u.str_val : (femu_slice_t){0};
+    size_t count = 0;
+    bool valid = text.len && text.len <= 2048;
+    for (size_t j = 0; valid && j < text.len; j++) {
+      uint8_t b = text.ptr[j];
+      count += (b & 192U) != 128U;
+      valid = b >= 32 && b != 127 && !(j && text.ptr[j-1] == 194 && b <= 159);
+    }
+    if (!valid || count > 512) return cfg_fail(c, "remoteConfig.updateUser.%s must be a string of 1 to 512 characters without control characters", fields[i]);
+    if (!i && !memchr(text.ptr, '@', text.len)) return cfg_fail(c, "remoteConfig.updateUser.email must be an email address");
+    char *dst = c->cfg->profile.remote_update_user[i];
+    memcpy(dst, text.ptr, text.len);
+    dst[text.len] = 0;
+  }
   return true;
 }
 
@@ -2952,7 +2982,7 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_database); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_database[i])) return false;
   }
-  if (!read_auth(c, root, arena) || !read_appcheck(c, root, arena)) return false;
+  if (!read_remote_config(c, root) || !read_auth(c, root, arena) || !read_appcheck(c, root, arena)) return false;
   if (!read_schema_numbers(c, root)) return false;
   static const char *const k_noted[] = {"bind"};
   for (size_t i = 0U; i < COUNT_OF(k_noted); i++) {

@@ -1,0 +1,130 @@
+#include "femu_remote_config.h"
+
+static FEMU_TEST_NOINLINE void test_remote_config(void) {
+  femu_server_t *srv = calloc(1, sizeof(*srv));
+  CHECK(srv != NULL);
+  strcpy(srv->project_id, "p");
+  femu_vclock_init_frozen(&srv->clock, femu_i128_zero(), true);
+  CHECK(femu_arena_init(&srv->scratch_arena, 4096));
+  const char *base = "/v1/projects/p/remoteConfig";
+  const char *doc = "{\"conditions\":[{\"name\":\"yes\",\"expression\":\"percent <= 100\"}],"
+                    "\"parameters\":{\"x\":{\"defaultValue\":{\"value\":\"<&\"},\"conditionalValues\":{\"yes\":{\"value\":\"win\"}}}}}";
+  femu_http1_req_t req = {0};
+  femu_rc_reply_t reply;
+#define RC_RUN(method_, path_, query_, data_, status_) do { \
+    req.method = femu_slice_from_cstr(method_); req.path_raw = femu_slice_from_cstr(path_); \
+    req.query_raw = femu_slice_from_cstr(query_); req.body = femu_slice_from_cstr(data_); \
+    CHECK(femu_rc_dispatch(srv, &req, true, false, &reply)); CHECK(reply.status == status_); \
+  } while (0)
+#define RC_HAS(s) CHECK(strstr((const char *)reply.body.ptr, s) != NULL)
+  RC_RUN("GET", base, "", "", 200);
+  CHECK(!reply.tag.len);
+  RC_RUN("PUT", base, "", doc, 400);
+  req.header_count = 1;
+  req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("if-match"), femu_slice_from_cstr("*")};
+  RC_RUN("PUT", base, "", "{\"parameters\":{\"bad-key\":{}}}", 400);
+  RC_HAS("INVALID_KEY");
+  RC_RUN("PUT", base, "", "{\"parameters\":{\"flag\":{\"valueType\":\"BOOLEAN\",\"defaultValue\":{\"value\":\"bad\"}}}}", 400);
+  RC_HAS("PARAM_VALUE_TYPE_MISMATCH");
+  RC_RUN("PUT", base, "", "{\"parameters\":{\"flag\":{\"valueType\":\"INVALID\"}}}", 400);
+  RC_HAS("fieldViolations");
+  srv->services.profile.kind = FEMU_PROFILE_STRICT;
+  RC_RUN("PUT", base, "", "{\"conditions\":[{\"name\":\"bad\",\"expression\":\"percent <= 101\"}]}", 400);
+  RC_HAS("out of range");
+  RC_RUN("PUT", base, "", "{\"conditions\":[{\"name\":\"bad\",\"expression\":\"device.country in ['invalid']\"}]}", 400);
+  RC_HAS("Invalid country code");
+  RC_RUN("PUT", base, "", "{\"conditions\":[{\"name\":\"bad\",\"expression\":\"app.firebaseInstallationId in ['bad']\"}]}", 400);
+  RC_HAS("Invalid firebase installation ids");
+  RC_RUN("PUT", base, "", "{\"conditions\":[{\"name\":\"bad\",\"expression\":\"dateTime < dateTime('2026-01-01T00:00:00','Bad/Zone')\"}]}", 400);
+  RC_HAS("Invalid time zone");
+  srv->services.profile.kind = FEMU_PROFILE_EMULATOR;
+  RC_RUN("PUT", base, "validateOnly=true", doc, 200);
+  RC_RUN("PUT", base, "", doc, 200);
+  RC_HAS("\"versionNumber\": \"1\"");
+  femu_slice_t first = reply.tag;
+  RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{}", 200);
+  RC_HAS("\"x\": \"win\"");
+  RC_RUN("GET", "/v1/projects/p/remoteConfig:downloadDefaults", "format=XML", "", 200);
+  RC_HAS("&lt;&amp;");
+  RC_RUN("GET", "/v1/projects/p/remoteConfig:downloadDefaults", "format=PLIST", "", 200);
+  RC_HAS("<![CDATA[<&]]>");
+  RC_RUN("GET", "/v1/projects/p/namespaces/firebase-server/remoteConfig", "", "", 200);
+  CHECK(reply.tag.len);
+  const char *plane = "/v1/projects/p/namespaces/firebase-server/serverRemoteConfig";
+  RC_RUN("GET", plane, "", "", 404);
+  RC_RUN("PUT", "/v1/projects/p/namespaces/firebase-server/remoteConfig", "", doc, 200);
+  RC_RUN("GET", plane, "", "", 200);
+  RC_HAS("microPercent");
+  RC_HAS("isLegacy");
+  RC_HAS("\"versionNumber\": \"1\"");
+  req.headers[0].value = first;
+  RC_RUN("PUT", base, "", "{}", 200);
+  RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"app_id\":\"1:123:web:demo\"}", 200);
+  RC_HAS("EMPTY_CONFIG");
+  RC_RUN("PUT", base, "", doc, 412);
+  RC_RUN("POST", "/v1/projects/p/remoteConfig:rollback", "", "{\"versionNumber\":1}", 200);
+  RC_HAS("ROLLBACK");
+  RC_RUN("GET", "/v1/projects/p/remoteConfig:listVersions", "pageSize=1", "", 200);
+  RC_HAS("\"nextPageToken\": \"2\"");
+  req.headers[0].value = femu_slice_from_cstr("*");
+  RC_RUN("GET", "/v1/projects/p/remoteConfig:listVersions", "startTime=1970-01-01T00:00:01Z", "", 200);
+  CHECK(rc_eq(reply.body,"{}\n"));
+  const char *signals = "{\"conditions\":[{\"name\":\"a\",\"expression\":\"(app.customSignal['k'].exactlyMatches(['yes']))\"}],"
+                        "\"parameters\":{\"x\":{\"conditionalValues\":{\"a\":{\"value\":\"hit\"}}}}}";
+  strcpy(srv->services.profile.remote_update_user[0],"test@example.org");
+  RC_RUN("PUT", base, "", signals, 200);
+  RC_HAS("test@example.org");
+  RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"customSignals\":{\"k\":\"yes\"}}", 200);
+  RC_HAS("\"x\": \"hit\"");
+  req.headers[1] = (femu_http_header_t){femu_slice_from_cstr("if-none-match"), reply.tag};
+  req.header_count = 2;
+  RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"customSignals\":{\"k\":\"yes\"}}", 200);
+  RC_HAS("NO_CHANGE");
+  req.headers[1] = (femu_http_header_t){femu_slice_from_cstr("content-encoding"),femu_slice_from_cstr("gzip")};
+  RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{}", 400);
+  static const uint8_t compressed[] = {31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 46, 45, 46, 201, 207, 13, 206, 76, 207, 75, 204, 41, 86, 178, 170, 86, 202, 86, 178, 82, 170, 76, 45, 86, 170, 173, 5, 0, 203, 162, 41, 146, 29, 0, 0, 0};
+  req.body = femu_slice_from_bytes(compressed,sizeof(compressed));
+  CHECK(femu_rc_dispatch(srv,&req,false,false,&reply));
+  CHECK(reply.status == 200);
+  RC_HAS("\"x\": \"hit\"");
+  req.header_count = 1;
+  for (unsigned i = 0; i < 299; ++i) {
+    femu_arena_destroy(&srv->scratch_arena);
+    CHECK(femu_arena_init(&srv->scratch_arena, 4096));
+    RC_RUN("PUT", base, "", "{}", 200);
+  }
+  RC_RUN("POST", "/v1/projects/p/remoteConfig:rollback", "", "{\"versionNumber\":3}", 404);
+  RC_RUN("POST", "/v1/projects/p/remoteConfig:rollback", "", "{\"versionNumber\":4}", 200);
+  RC_RUN("GET", base, "versionNumber=305", "", 200);
+  CHECK(rc_eq(reply.body, "{}\n"));
+  RC_RUN("GET", base, "versionNumber=5", "", 200);
+  RC_HAS("\"versionNumber\": \"5\"");
+  FILE *table = fopen("verification/pict/remote-config.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL);
+  unsigned rows = 0;
+  while (fgets(line, sizeof(line), table)) {
+    char ns[24], validate[8], match[16], path[96], query[32];
+    CHECK(sscanf(line, "%23s %7s %15s", ns, validate, match) == 3);
+    snprintf(path, sizeof(path), "/v1/projects/p/namespaces/%s/remoteConfig", ns);
+    snprintf(query, sizeof(query), "validateOnly=%s", validate);
+    RC_RUN("GET", path, "", "", 200);
+    femu_slice_t before = reply.tag;
+    bool stale = !strcmp(match, "stale"), missing = !strcmp(match, "missing");
+    req.header_count = missing ? 0 : 1;
+    req.headers[0].value = !strcmp(match, "exact") ? before : femu_slice_from_cstr(stale ? "stale" : "*");
+    unsigned expected = missing ? 400 : stale ? 412 : 200;
+    RC_RUN("PUT", path, query, doc, expected);
+    RC_RUN("GET", path, "", "", 200);
+    CHECK(femu_slice_eq(before, reply.tag) == (stale || missing || !strcmp(validate, "true")));
+    rows++;
+  }
+  CHECK(rows >= 9);
+  fclose(table);
+  femu_rc_destroy(srv);
+  femu_arena_destroy(&srv->scratch_arena);
+  free(srv);
+#undef RC_RUN
+#undef RC_HAS
+}

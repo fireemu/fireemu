@@ -15,6 +15,7 @@ CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generat
             -Inative/services -Inative/services/generated \
             -Inative/functions -Inative/functions/generated
 LDFLAGS ?= -lm
+LDLIBS += -lz
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
@@ -43,7 +44,7 @@ SERVICES_SRCS += native/services/femu_auth_public.c
 SERVICES_SRCS += native/services/femu_auth_providers.c
 SERVICES_SRCS += native/services/femu_auth_saml_config.c
 SERVICES_SRCS += native/services/femu_auth_oidc.c
-SERVICES_SRCS += native/services/femu_auth_config.c
+SERVICES_SRCS += native/services/femu_auth_config.c native/services/femu_remote_config.c native/services/femu_remote_config_http.c
 SERVICES_SRCS += native/services/femu_auth_import.c
 SERVICES_SRCS += native/services/femu_auth_tenant.c
 SERVICES_SRCS += native/services/femu_auth_session.c
@@ -173,15 +174,15 @@ $(ITER_DRIVER): test/test_main.c
 	$(CC) $(CFLAGS) -O0 -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
 
 build/test_main_iter: $(filter-out $(OBJ_ROOT)/test/test/test_main.o,$(TEST_OBJS)) $(ITER_DRIVER)
-	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
 build/test_main: $(TEST_OBJS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(TEST_OBJS) $(LDFLAGS) -o build/test_main
+	$(CC) $(CFLAGS) $(TEST_OBJS) $(LDFLAGS) $(LDLIBS) -o build/test_main
 
 build/femu_cli: $(CLI_OBJS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) -o build/femu_cli
+	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) $(LDLIBS) -o build/femu_cli
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
@@ -224,7 +225,7 @@ $(SAN_OBJ_ROOT)/%.o: %.c
 
 build/test_main_asan: $(SAN_OBJS)
 	@mkdir -p build
-	$(SAN_CC) $(SAN_CFLAGS) $(SAN_OBJS) $(LDFLAGS) -o build/test_main_asan
+	$(SAN_CC) $(SAN_CFLAGS) $(SAN_OBJS) $(LDFLAGS) $(LDLIBS) -o build/test_main_asan
 
 # The live Functions E2E suites spawn build/femu_cli and the Node worker, so the release CLI must exist too.
 test-asan:
@@ -269,7 +270,7 @@ $(FUZZ_OBJ_ROOT)/harness_%.o: test/fuzz/fuzz_targets.c
 
 build/fuzz/replay_%: $(FUZZ_LIB_OBJS) $(FUZZ_OBJ_ROOT)/harness_%.o
 	@mkdir -p build/fuzz
-	$(SAN_CC) $(SAN_CFLAGS) $^ $(LDFLAGS) -o $@
+	$(SAN_CC) $(SAN_CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
 fuzz-replay-bins: $(patsubst %,build/fuzz/replay_%,$(FUZZ_TARGETS))
 

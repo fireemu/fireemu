@@ -110,6 +110,8 @@ verify_kernel "femu_stream_initial" "native/io/femu_product_port.c" \
 verify_kernel "femu_stream_keepalive" "native/io/femu_product_port.c" \
   femu_stream_keepalive_due femu_stream_keepalive_mark femu_stream_keepalive_admit
 
+verify_kernel "femu_remote_config" "native/services/femu_remote_config.h" femu_rc_slot
+
 verify_kernel "femu_http_drain" "native/io/femu_server.c" \
   femu_http_drain_take femu_defer_control_request
 

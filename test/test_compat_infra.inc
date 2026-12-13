@@ -605,10 +605,12 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
     else snprintf(want, sizeof(want), "%s must be an object, found an array", k_sections[i]);
     CHECK(strcmp(err, want) == 0);
     bool scheduler = strcmp(k_sections[i], "scheduler") == 0;
-    const char *value = scheduler ? "\"virtual\"" : eventarc ? "\"permissive\"" : "1";
+    bool remote = strcmp(k_sections[i], "remoteConfig") == 0;
+    const char *value = remote ? "{\"email\":\"test@example.org\"}" : scheduler ? "\"virtual\"" : eventarc ? "\"permissive\"" : "1";
     snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":{\"%s\":%s}}", k_sections[i], k_known[i], value);
     CHECK(femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
-    if (scheduler || eventarc) want[0] = '\0';
+    if (remote) CHECK(strcmp(cfg.profile.remote_update_user[0], "test@example.org") == 0);
+    if (scheduler || eventarc || remote) want[0] = '\0';
     else snprintf(want, sizeof(want), "%s.%s is not implemented by femu_cli and is ignored\n", k_sections[i], k_known[i]);
     if (strcmp(notes, want) != 0) fprintf(stderr, "section %s: %s", k_sections[i], notes);
     CHECK(strcmp(notes, want) == 0);
@@ -634,12 +636,11 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
     char err[256] = {0}, notes[4096] = {0};
     CHECK(femu_config_parse(
         femu_slice_from_cstr("{\"schemaVersion\":1,\"network\":{\"allowedHosts\":[]},\"limits\":{\"catalog\":1},"
-                             "\"trace\":{\"enabled\":true},\"remoteConfig\":{\"updateUser\":1},\"bind\":\"x\","
+                             "\"trace\":{\"enabled\":true},\"remoteConfig\":{\"updateUser\":{\"email\":\"test@example.org\"}},\"bind\":\"x\","
                              "\"firebaseJson\":\"f\"}"),
         false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
     CHECK(strcmp(notes,
                  "limits.catalog is not implemented by femu_cli and is ignored\n"
-                 "remoteConfig.updateUser is not implemented by femu_cli and is ignored\n"
                  "trace.enabled is not implemented by femu_cli and is ignored\n"
                  "bind is not implemented by femu_cli and is ignored\n") == 0);
     CHECK(strcmp(cfg.firebase_json, "f") == 0);

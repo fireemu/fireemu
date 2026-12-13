@@ -185,6 +185,7 @@ typedef struct {
   bool end_user_transactions;                /* Firestore: an end user may open a read-write transaction */
   bool official_query_answers;               /* Firestore Rules: answer shapes production has not been recorded on */
   femu_task_name_reuse_t functions_task_name_reuse;
+  char remote_update_user[3][2049]; /* Email, name and image URL, each at most 512 Unicode scalars. */
   femu_appcheck_debug_tokens_t appcheck_debug_tokens;
   bool auth_improved_email_privacy;
   bool auth_require_client_api_key;
