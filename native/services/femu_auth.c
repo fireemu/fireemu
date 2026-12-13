@@ -8668,6 +8668,25 @@ static bool auth_reply_unregistered(femu_arena_t *arena,
   return true;
 }
 
+/* `ClientApiKeyPolicy::EmulatorRequired` (identity_toolkit.rs 5451-5463): official Auth emulator 403, always
+ * including the `errors` list even on Secure Token. */
+static bool auth_reply_emulator_missing_api_key(femu_arena_t *arena,
+                                                uint16_t *out_status,
+                                                const char **out_reason,
+                                                const char **out_content_type,
+                                                femu_slice_t *out_body) {
+  static const char kBody[] =
+      "{\"error\":{\"code\":403,\"message\":\"The request is missing a valid API key.\","
+      "\"errors\":[{\"message\":\"The request is missing a valid API key.\",\"reason\":\"forbidden\","
+      "\"domain\":\"global\"}],\"status\":\"PERMISSION_DENIED\"}}";
+  (void)arena;
+  *out_status = 403U;
+  *out_reason = "Forbidden";
+  *out_content_type = "application/json";
+  *out_body = femu_slice_from_cstr(kBody);
+  return true;
+}
+
 /* `invalid_api_key` (identity_toolkit.rs 1626-1660): Identity Toolkit adds its `errors` list, Secure Token does not. */
 static bool auth_reply_invalid_api_key(femu_arena_t *arena,
                                        const char *service,
@@ -8720,6 +8739,10 @@ static bool auth_refuse_caller(const femu_services_t *svc,
   if (svc->profile.kind == FEMU_PROFILE_STRICT && !has_key && !auth_header_present(req, "authorization") &&
       auth_is_end_user_route(rp)) {
     return auth_reply_unregistered(arena, strcmp(service, "securetoken.googleapis.com") != 0, AUTH_OUT);
+  }
+  if (svc->profile.kind == FEMU_PROFILE_EMULATOR && svc->profile.auth_require_client_api_key && !has_key &&
+      !auth_header_present(req, "authorization") && auth_is_end_user_route(rp)) {
+    return auth_reply_emulator_missing_api_key(arena, AUTH_OUT);
   }
   /* An administrative route without an `Authorization` header answers by what the request still carries
    * (`caller_identity_check` 5418-5465, `admin_request_guard` 1735-1752): session management refuses a key in

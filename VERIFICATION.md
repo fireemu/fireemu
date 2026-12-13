@@ -1028,3 +1028,7 @@ The isolated Functions process limit is checked at the CLI with 64 and 65 SDK ex
 ### Auth sign-in provider configuration (`auth.signIn`)
 
 PAL and CBMC verify `femu_auth_test_phone_count_ok` (the 10-number bound on `auth.signIn.phoneNumber.testPhoneNumbers`), `femu_auth_e164_valid` (config parse: leading `+`, nonzero first digit, 2..=15 ASCII digits), and `femu_auth_e164_runtime_valid` (`up` startup: 7..=15 ASCII digits) over unbounded and bounded symbolic inputs respectively. The public differential test `test/differential/auth_signin_config.py` compares 19 invalid configuration rejections, compound error precedence, `config show` vs `up` short-number rejection, `--export-on-exit`, named-session isolation, arbitrary-length/NUL test codes, `config show --json`, `GET /admin/v2/projects/{p}/config`, runtime Auth API enforcement (`signUp`, `sendOobCode` `EMAIL_SIGNIN`, anonymous `signUp`, `sendVerificationCode`, `signInWithPhoneNumber`), and persistence across `/v1/sessions/default/reset` across all 11 PICT rows (`verification/pict/auth-signin-config.tsv`) against Rust 0.79.3. JSON parsing, profile copying, and HTTP routing remain outside the PAL and CBMC proofs.
+
+### Auth emulator client API key requirement (`auth.requireClientApiKey`)
+
+The public differential test `test/differential/auth_require_api_key.py` compares 6 invalid type rejections and precedence cases, `config show --json`, and runtime Identity Toolkit / Secure Token responses across all 12 PICT rows (`verification/pict/auth-require-api-key.tsv`) against Rust 0.79.3.
