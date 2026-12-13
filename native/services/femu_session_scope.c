@@ -313,7 +313,7 @@ static bool scope_reset_auth(const femu_services_t *svc, femu_cow_btree_t *stage
   for (size_t i = 0U; i < keys.count; i++) {
     if (!scope_reset_keeps(svc, keys.keys[i]) && femu_btree_remove(staged, keys.keys[i], NULL) != FEMU_STORE_OK) return false;
   }
-  return true;
+  return femu_auth_restore_authorized_domains_seed(svc, staged);
 }
 
 typedef enum { SCOPE_RESET, SCOPE_RESTORE, SCOPE_REMOVE } scope_change_t;

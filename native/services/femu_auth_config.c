@@ -748,6 +748,42 @@ bool femu_auth_copy_project_config(const femu_cow_btree_t *source, femu_cow_btre
   return true;
 }
 
+bool femu_auth_restore_authorized_domains_seed(const femu_services_t *svc, femu_cow_btree_t *staged) {
+  if (!svc->profile.auth_authorized_domains_present) return true;
+  femu_slice_t stored;
+  if (!femu_btree_get(staged, CFG_S(kAuthDocKey), &stored)) return true;
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 8192U)) return false;
+  femu_json_val_t parsed;
+  bool ok = false;
+  if (femu_json_parse(stored, &arena, &parsed) == FEMU_JSON_OK && parsed.kind == FEMU_JSON_OBJECT) {
+    femu_json_val_t *arr = (femu_json_val_t *)femu_arena_alloc(&arena, sizeof(*arr));
+    if (arr != NULL) {
+      arr->kind = FEMU_JSON_ARRAY;
+      arr->u.array_val.items = NULL;
+      arr->u.array_val.count = 0U;
+      if (svc->profile.auth_authorized_domain_count > 0U) {
+        femu_json_val_t *items =
+            (femu_json_val_t *)femu_arena_alloc(&arena, svc->profile.auth_authorized_domain_count * sizeof(*items));
+        if (items != NULL) {
+          for (size_t i = 0U; i < svc->profile.auth_authorized_domain_count; i++) {
+            items[i].kind = FEMU_JSON_STRING;
+            items[i].u.str_val = svc->profile.auth_authorized_domains[i];
+          }
+          arr->u.array_val.items = items;
+          arr->u.array_val.count = svc->profile.auth_authorized_domain_count;
+        }
+      }
+      const femu_json_val_t *next = cj_setc(&arena, &parsed, "authorizedDomains", arr);
+      femu_slice_t text = cj_text(&arena, next);
+      ok = !arena.allocation_failed && text.ptr != NULL &&
+           femu_btree_upsert(staged, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
+    }
+  }
+  femu_arena_destroy(&arena);
+  return ok;
+}
+
 bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t *store) {
   if (!cfg_save_project_flags(store, auth_load_project_config(svc))) return false;
   femu_slice_t stored;
@@ -1246,7 +1282,8 @@ static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_sli
         *out = v;
         return true;
       }
-      if (v->kind == FEMU_JSON_INT64 || v->kind == FEMU_JSON_DOUBLE || v->kind == FEMU_JSON_BOOL) {
+      if (v->kind == FEMU_JSON_INT64 || v->kind == FEMU_JSON_UINT64 || v->kind == FEMU_JSON_DOUBLE ||
+          v->kind == FEMU_JSON_BOOL) {
         *out = cj_str(arena, cj_text(arena, v));
         return *out != NULL || cfg_fail(e, CFG_ERR_OOM);
       }
@@ -2331,12 +2368,11 @@ bool femu_auth_parse_authorized_domains_seed(const femu_json_val_t *value,
                                              femu_arena_t *scratch,
                                              const femu_slice_t **out_domains,
                                              size_t *out_count,
-                                             char *err,
-                                             size_t err_cap) {
-  if (err != NULL && err_cap > 0U) err[0] = '\0';
+                                             femu_slice_t *out_err) {
+  if (out_err != NULL) *out_err = femu_slice_from_bytes(NULL, 0U);
   const femu_json_val_t *wrapped = cj_setc(scratch, cj_obj(scratch), "authorizedDomains", value);
   if (wrapped == NULL || scratch->allocation_failed) {
-    if (err != NULL && err_cap > 0U) (void)snprintf(err, err_cap, "out of memory");
+    if (out_err != NULL) *out_err = CFG_S("out of memory");
     return false;
   }
   cfg_err_t cerr;
@@ -2344,12 +2380,8 @@ bool femu_auth_parse_authorized_domains_seed(const femu_json_val_t *value,
   const femu_json_val_t *body = cfg_parse_config_body(wrapped, scratch, &cerr);
   const femu_slice_t field = CFG_S("authorizedDomains");
   if (body == NULL || !cfg_validate_values(body, &field, 1U, strict, scratch, &cerr)) {
-    if (err != NULL && err_cap > 0U) {
-      if (cerr.message.len > 0U) {
-        (void)snprintf(err, err_cap, "%.*s", (int)cerr.message.len, (const char *)cerr.message.ptr);
-      } else {
-        (void)snprintf(err, err_cap, "INVALID_ARGUMENT");
-      }
+    if (out_err != NULL) {
+      *out_err = cerr.message.len > 0U ? cerr.message : CFG_S("INVALID_ARGUMENT");
     }
     return false;
   }
@@ -2359,7 +2391,7 @@ bool femu_auth_parse_authorized_domains_seed(const femu_json_val_t *value,
   if (count > 0U) {
     dst = (femu_slice_t *)femu_arena_alloc(out_arena, count * sizeof(femu_slice_t));
     if (dst == NULL) {
-      if (err != NULL && err_cap > 0U) (void)snprintf(err, err_cap, "out of memory");
+      if (out_err != NULL) *out_err = CFG_S("out of memory");
       return false;
     }
     for (size_t i = 0U; i < count; i++) {
@@ -2367,7 +2399,7 @@ bool femu_auth_parse_authorized_domains_seed(const femu_json_val_t *value,
       femu_slice_t s = item->kind == FEMU_JSON_STRING ? item->u.str_val : femu_slice_from_bytes(NULL, 0U);
       uint8_t *copy = (uint8_t *)femu_arena_alloc(out_arena, s.len + 1U);
       if (copy == NULL) {
-        if (err != NULL && err_cap > 0U) (void)snprintf(err, err_cap, "out of memory");
+        if (out_err != NULL) *out_err = CFG_S("out of memory");
         return false;
       }
       if (s.len > 0U) memcpy(copy, s.ptr, s.len);
@@ -3748,7 +3780,8 @@ femu_slice_t auth_config_stored_text(femu_arena_t *arena, const femu_json_val_t 
   return cj_text(arena, doc);
 }
 
-bool auth_config_install_tenant(femu_cow_btree_t *tree, const femu_json_val_t *doc, femu_arena_t *arena) {
+bool auth_config_install_tenant(const femu_services_t *svc, femu_cow_btree_t *tree, const femu_json_val_t *doc,
+                                femu_arena_t *arena) {
   /* Every provider switch on: the tenant's own switches are judged before a route runs
    * (`tenant_policy_denial_with_metadata`); its test phone numbers, permissions and policy are the tenant's. */
   cfg_sign_in_t sign_in;
@@ -3765,6 +3798,11 @@ bool auth_config_install_tenant(femu_cow_btree_t *tree, const femu_json_val_t *d
   const femu_json_val_t *stored = cj_setc(arena, cj_obj(arena), "signIn", cfg_sign_in_stored(arena, &sign_in));
   stored = cj_setc(arena, stored, "permissions", p);
   stored = cj_setc(arena, stored, "passwordPolicyConfig", cj_get(doc, "passwordPolicyConfig"));
+  /* Tenant sendOobCode continueUrl checks the parent project's live authorizedDomains list. */
+  const femu_json_val_t *parent_domains = cj_get(cfg_load_doc(svc, arena), "authorizedDomains");
+  if (parent_domains != NULL && parent_domains->kind == FEMU_JSON_ARRAY) {
+    stored = cj_setc(arena, stored, "authorizedDomains", parent_domains);
+  }
   femu_slice_t text = cj_text(arena, stored);
   if (text.ptr == NULL) return false;
   /* A tenant inherits neither duplicate addresses nor the project's privacy. */

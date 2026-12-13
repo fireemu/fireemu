@@ -6,7 +6,7 @@ uint8_t nondet_u8(void);
 size_t nondet_size(void);
 
 void proof_auth_domain(void) {
-  uint8_t buf[10];
+  uint8_t buf[65];
   for (size_t i = 0U; i < sizeof(buf); i++) buf[i] = nondet_u8();
   size_t start = nondet_size();
   size_t end = nondet_size();

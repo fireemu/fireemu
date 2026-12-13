@@ -711,7 +711,7 @@ bool auth_config_tenant_answer(femu_arena_t *arena,
 const femu_json_val_t *auth_config_parse_stored(femu_arena_t *arena, femu_slice_t text);
 femu_slice_t auth_config_stored_text(femu_arena_t *arena, const femu_json_val_t *doc);
 /* Writes the tenant's configuration keys into its own store. */
-bool auth_config_install_tenant(femu_cow_btree_t *tree, const femu_json_val_t *doc, femu_arena_t *arena);
+bool auth_config_install_tenant(const femu_services_t *svc, femu_cow_btree_t *tree, const femu_json_val_t *doc, femu_arena_t *arena);
 bool auth_config_known_writable_tenant_path(femu_slice_t path);
 /* Production's v2 refusal: 400 `INVALID_ARGUMENT` or 404 `NOT_FOUND` with `message`. */
 bool auth_config_reply_v2(femu_arena_t *arena,

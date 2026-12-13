@@ -1513,23 +1513,24 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   if (mfa != NULL && mfa->kind != FEMU_JSON_NULL && !femu_auth_parse_mfa_seed(mfa, p, mfa_err, sizeof(mfa_err))) {
     return cfg_fail(c, "auth.mfa: %s", mfa_err);
   }
-  const femu_json_val_t *domains = member(a, "authorizedDomains");
-  if (domains != NULL && domains->kind != FEMU_JSON_NULL) {
-    char dom_err[512];
-    femu_arena_t *owned = auth_arena(c);
-    if (owned == NULL ||
-        !femu_auth_parse_authorized_domains_seed(domains, p->kind == FEMU_PROFILE_STRICT, owned, scratch,
-                                                 &p->auth_authorized_domains, &p->auth_authorized_domain_count,
-                                                 dom_err, sizeof(dom_err))) {
-      return cfg_fail(c, "auth.authorizedDomains: %s", dom_err[0] ? dom_err : "out of memory");
-    }
-    p->auth_authorized_domains_present = true;
-  }
   const femu_json_val_t *privacy = member(a, "improvedEmailPrivacy");
   if (privacy != NULL) {
     if (privacy->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.improvedEmailPrivacy must be a boolean");
     p->auth_improved_email_privacy = privacy->u.bool_val;
     p->auth_improved_email_privacy_explicit = true;
+  }
+  const femu_json_val_t *domains = member(a, "authorizedDomains");
+  if (domains != NULL && domains->kind != FEMU_JSON_NULL) {
+    femu_arena_t *owned = auth_arena(c);
+    if (owned == NULL) return cfg_fail(c, "auth.authorizedDomains: out of memory");
+    femu_slice_t dom_err = femu_slice_from_bytes(NULL, 0U);
+    if (!femu_auth_parse_authorized_domains_seed(domains, p->kind == FEMU_PROFILE_STRICT, owned, scratch,
+                                                 &p->auth_authorized_domains, &p->auth_authorized_domain_count,
+                                                 &dom_err)) {
+      return cfg_fail_text(c, "auth.authorizedDomains: ",
+                           dom_err.len > 0U ? dom_err : femu_slice_from_cstr("out of memory"), "");
+    }
+    p->auth_authorized_domains_present = true;
   }
   if (!read_auth_project_switches(c, a, p)) return false;
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "apiKeys", "customTokenSigners",

@@ -955,7 +955,7 @@ static bool tn_install(femu_services_t *svc, femu_slice_t id, uint64_t inc, cons
   for (size_t i = 0U; ok && i < s.count; i++) {
     ok = femu_btree_upsert(&tree, femu_slice_from_bytes(s.keys[i].ptr + lo.len, s.keys[i].len - lo.len), s.vals[i], NULL) == FEMU_STORE_OK;
   }
-  ok = ok && auth_config_install_tenant(&tree, doc, arena);
+  ok = ok && auth_config_install_tenant(svc, &tree, doc, arena);
   if (!ok) {
     femu_btree_destroy(&tree);
     return false;
