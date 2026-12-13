@@ -993,6 +993,10 @@ ExecutePipeline decodes transaction, new transaction, read time and auto-commit 
 
 PAL and CBMC check the action for every combination of ownership, previous emission and disposal. FirestorePipelineStream checks the two-frame abstract model with cancellation and a negative configuration that transfers ownership too early. The gRPC differential cases compare status and message, frame boundaries and payload digests after replacing the server-specific token. They exercise reuse and Rollback with the original token. Native tests also drop producers before and after the first pull and reset the request arena. The model abstracts token identity, snapshot storage, wire parsing, allocation and HTTP/2 delivery.
 
+### Firebase metadata responses
+
+PAL verifies the distinction between a Firebase response, a GCS response and stored metadata. CBMC combines it with the encoding presence rule for arbitrary lengths and flags. The public differential compares the native shared and dedicated listeners against the Rust Storage listener, including upload, GET and PATCH responses. Only a Firebase response supplies `identity` when the encoding is absent. The shared listener is a native extension. Wire routing and JSON output are tested outside the proofs.
+
 ### Storage event metadata
 
 For Storage event metadata, PAL and CBMC verify the presence rule for all field lengths and both values of the explicit presence flag. The rule preserves empty strings and omits absent fields. The differential suite compares Firebase Functions v1 and v2 callbacks with Rust across multipart and resumable uploads, overwrites, deletion and archival. Field extraction, JSON rendering and SDK delivery remain integration checks.

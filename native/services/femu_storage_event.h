@@ -31,4 +31,11 @@ static inline bool femu_storage_event_text(bool present, size_t length)
   return present || length != 0U;
 }
 
+/* Only Firebase metadata responses supply a default for an absent encoding. */
+static inline bool femu_storage_public_firebase(bool stored, bool gcs)
+  _ensures(return == (!stored && !gcs))
+{
+  return !stored && !gcs;
+}
+
 #endif
