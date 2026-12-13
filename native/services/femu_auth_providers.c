@@ -575,8 +575,7 @@ static bool idp_create_ex(femu_services_t *svc,
   bool found = false;
   uint64_t seq = 0U;
   if (!idp_load(svc, id, arena, &found, &seq, &c)) return auth_reply_oom(arena, AUTH_OUT);
-  if (found) {
-    if (!strict) return auth_idp_reply_v2(arena, 409U, "ALREADY_EXISTS", AUTH_OUT);
+  if (strict && found) {
     femu_sbuf_t b;
     femu_sbuf_init(&b, arena, 128U + id.len);
     (void)femu_sbuf_puts(&b, "CONFIGURATION_EXISTS : The OAuthIdpConfig already exists with config_id: ");
@@ -623,6 +622,7 @@ static bool idp_create_ex(femu_services_t *svc,
       !idp_parse_response_type(jtypes, &c) || !idp_valid_config(&c)) {
     return idp_reply_invalid(arena, AUTH_OUT);
   }
+  if (!strict && found) return auth_idp_reply_v2(arena, 409U, "ALREADY_EXISTS", AUTH_OUT);
   idp_list_t l;
   if (!idp_list_all(svc, arena, &l)) return auth_reply_oom(arena, AUTH_OUT);
   if (l.count >= AUTH_IDP_MAX_CONFIGS) return auth_idp_reply_v2(arena, 400U, "QUOTA_EXCEEDED : too many provider configurations", AUTH_OUT);
@@ -791,7 +791,7 @@ static bool idp_format_oidc_show(const idp_oidc_t *c, femu_arena_t *arena, femu_
   (void)femu_sbuf_puts(&b, "{\"clientId\":");
   (void)femu_sbuf_put_json_str(&b, c->client_id);
   (void)femu_sbuf_puts(&b, ",\"clientSecret\":");
-  if (c->has_client_secret) (void)femu_sbuf_put_json_str(&b, c->client_secret);
+  if (c->has_client_secret) (void)femu_sbuf_puts(&b, "\"[redacted]\"");
   else (void)femu_sbuf_puts(&b, "null");
   (void)femu_sbuf_puts(&b, ",\"displayName\":");
   if (c->has_display_name) (void)femu_sbuf_put_json_str(&b, c->display_name);
@@ -1014,7 +1014,8 @@ bool femu_auth_parse_provider_seeds(const femu_json_val_t *value,
       }
       uint16_t status = 0U;
       femu_slice_t resp_body = femu_slice_from_bytes(NULL, 0U);
-      if (!idp_seed_apply_one(tmp_svc, kind, name, body_json, strict, scratch, &status, &resp_body) || status != 200U) {
+      if (!idp_seed_apply_one(tmp_svc, kind, name, body_json, strict, scratch, &status, &resp_body) || status != 200U ||
+          scratch->allocation_failed) {
         femu_slice_t msg;
         (void)idp_seed_extract_error(resp_body, scratch, &msg);
         (void)snprintf(err, err_cap, "auth.providers.%s[%zu]: %.*s", k_names[kind], i, (int)msg.len,
@@ -1161,4 +1162,35 @@ bool femu_auth_seed_providers(const femu_services_t *svc, femu_cow_btree_t *stor
   }
   free(tmp_svc);
   return ok;
+}
+
+typedef struct {
+  femu_cow_btree_t *staged;
+  bool ok;
+} idp_copy_ctx_t;
+
+static bool idp_copy_row_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
+  idp_copy_ctx_t *c = (idp_copy_ctx_t *)ctx;
+  c->ok = femu_btree_upsert(c->staged, key, val, NULL) == FEMU_STORE_OK;
+  return c->ok;
+}
+
+static bool idp_copy_prefix_and_seq(const femu_cow_btree_t *src, femu_cow_btree_t *dst,
+                                    const char *lo_s, const char *hi_s, const char *seq_s) {
+  idp_copy_ctx_t ctx = {dst, true};
+  femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(lo_s)};
+  femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(hi_s)};
+  (void)femu_btree_range_scan(src, lo, hi, false, 0U, 0U, idp_copy_row_cb, &ctx);
+  if (!ctx.ok) return false;
+  femu_slice_t seq_val;
+  if (femu_btree_get(src, femu_slice_from_cstr(seq_s), &seq_val) &&
+      femu_btree_upsert(dst, femu_slice_from_cstr(seq_s), seq_val, NULL) != FEMU_STORE_OK) {
+    return false;
+  }
+  return true;
+}
+
+bool auth_oidc_and_didp_config_copy(const femu_cow_btree_t *source, femu_cow_btree_t *staged) {
+  return idp_copy_prefix_and_seq(source, staged, kKeyPrefix, kKeyEnd, kSeqKey) &&
+         idp_copy_prefix_and_seq(source, staged, "didp/", "didp0", "didpseq");
 }

@@ -27,8 +27,9 @@ VALID_OIDC = {
     "displayName": "Okta",
     "enabled": True,
     "clientId": "okta-client",
+    "clientSecret": "super-secret-value",
     "issuer": "https://issuer.example.test",
-    "responseType": {"idToken": True},
+    "responseType": {"code": True},
 }
 
 VALID_SAML = {
