@@ -6,6 +6,8 @@
 #include <stdint.h>
 
 #include "femu_server.h"
+#include "femu_functions.h"
+#include "femu_json.h"
 
 /* Keep a full function name and the longest scheduler refusal through cold start. */
 #define FEMU_FN_STARTUP_ERROR_CAP 512U
@@ -50,6 +52,20 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
 
 /* Runnable scope excludes only future task schedules and task backoff. Event retries block both scopes. */
 bool femu_fn_runtime_is_quiescent(const femu_fn_runtime_t *rt, bool scope_all);
+
+typedef struct {
+  uint64_t generation, sequence, runner, log_cursor;
+  bool alive;
+} femu_fn_ui_cursor_t;
+
+/* The caller owns the returned SSE batch and the enqueue response. */
+char *femu_fn_ui_events(const femu_fn_runtime_t *rt, femu_fn_ui_cursor_t *cursor, bool initial);
+const femu_fn_def_t *femu_fn_ui_lookup(const femu_fn_runtime_t *rt, femu_slice_t name);
+uint16_t femu_fn_ui_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *def, const femu_json_val_t *request,
+                            femu_arena_t *arena, char **body);
+
+bool femu_fn_ui_alert(femu_fn_runtime_t *rt, femu_slice_t type, femu_slice_t app, femu_slice_t event,
+                      uint32_t *delivered);
 
 /* Serialize a read-only Functions console inventory; the caller frees the result. */
 char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt);

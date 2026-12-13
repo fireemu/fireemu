@@ -9,6 +9,7 @@
 
 typedef struct {
   uint64_t event_id;
+  uint64_t sequence;
   uint32_t attempt;
   char function[128];
   char http_method[32];

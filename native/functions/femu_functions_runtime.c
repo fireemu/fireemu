@@ -317,6 +317,7 @@ struct femu_fn_runtime {
 
   femu_worker_logs_t worker_logs, starting_worker_logs;
   femu_ui_history_t ui_history, ui_dead_letters;
+  uint64_t ui_sequence, ui_last_history;
   uint64_t next_ui_event_id;
 
   /* Worker `stderr_fd` diagnostic line buffer */
@@ -1481,8 +1482,16 @@ static uint64_t rt_ui_next_event(femu_fn_runtime_t *rt) {
 
 static void rt_ui_record_invocation(femu_fn_runtime_t *rt, const femu_ui_invocation_t *record,
                                     bool history, bool dead_letter) {
-  if (history) femu_ui_history_append(&rt->ui_history, FEMU_UI_HISTORY_LIMIT, record);
-  if (dead_letter) femu_ui_history_append(&rt->ui_dead_letters, FEMU_UI_DEAD_LETTER_LIMIT, record);
+  femu_ui_invocation_t entry = *record;
+  if (history) {
+    entry.sequence = ++rt->ui_sequence;
+    femu_ui_history_append(&rt->ui_history, FEMU_UI_HISTORY_LIMIT, &entry);
+    if (rt->ui_history.count != 0U) rt->ui_last_history = entry.sequence;
+  }
+  if (dead_letter) {
+    entry.sequence = ++rt->ui_sequence;
+    femu_ui_history_append(&rt->ui_dead_letters, FEMU_UI_DEAD_LETTER_LIMIT, &entry);
+  }
 }
 
 static void rt_ui_history_http(femu_fn_runtime_t *rt, const femu_fn_http_proxy_t *proxy, const char *outcome) {
@@ -3228,6 +3237,80 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
 
   bool is_callable = (def->kind == FEMU_FN_TRIG_CALLABLE);
   bool is_preflight = femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"));
+  if (rt_strict(rt) && def->invoker_restricted) {
+    const char *ctl = rt->srv->control_token;
+    size_t ctl_len = strlen(ctl);
+    bool owner_ok = false;
+    bool saw_auth = false;
+    bool auth_ok = false;
+    for (size_t i = 0U; i < req->header_count; i++) {
+      if (rt_hdr_ieq(req->headers[i].name, "x-fireemu-owner-token")) {
+        femu_slice_t v = req->headers[i].value;
+        if (ctl_len > 0U && v.len == ctl_len) {
+          uint8_t diff = 0U;
+          for (size_t j = 0U; j < ctl_len; j++) diff |= (uint8_t)(v.ptr[j] ^ (uint8_t)ctl[j]);
+          if (diff == 0U) owner_ok = true;
+        }
+      } else if (rt_hdr_ieq(req->headers[i].name, "authorization")) {
+        saw_auth = true;
+        femu_slice_t v = req->headers[i].value;
+        if (v.len > 7U && strncasecmp((const char *)v.ptr, "Bearer ", 7U) == 0) {
+          femu_slice_t tok = {v.ptr + 7U, v.len - 7U};
+          const uint8_t *d1 = memchr(tok.ptr, '.', tok.len);
+          const uint8_t *d2 = d1 ? memchr(d1 + 1, '.', (size_t)(tok.ptr + tok.len - (d1 + 1))) : NULL;
+          const uint8_t *d3 = d2 ? memchr(d2 + 1, '.', (size_t)(tok.ptr + tok.len - (d2 + 1))) : NULL;
+          if (d1 && d2 && !d3 && d1 > tok.ptr && d2 > d1 + 1 && (tok.ptr + tok.len) > d2 + 1) {
+            femu_slice_t pay_b64 = {d1 + 1, (size_t)(d2 - (d1 + 1))};
+            femu_slice_t pay_dec;
+            femu_json_val_t claims;
+            if (femu_base64url_decode(pay_b64, &arena, &pay_dec) == FEMU_CRYPTO_OK &&
+                femu_json_parse(pay_dec, &arena, &claims) == FEMU_JSON_OK && claims.kind == FEMU_JSON_OBJECT) {
+              const femu_json_val_t *iss = femu_json_object_get(&claims, femu_slice_from_cstr("iss"));
+              if (iss && iss->kind == FEMU_JSON_STRING &&
+                  (femu_slice_eq(iss->u.str_val, femu_slice_from_cstr("https://accounts.google.com")) ||
+                   femu_slice_eq(iss->u.str_val, femu_slice_from_cstr("accounts.google.com")))) {
+                auth_ok = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!owner_ok && !auth_ok) {
+      if (!saw_auth) {
+        fn_dynbuf_t page;
+        fn_db_init(&page, req->path_raw.len + 320U);
+        fn_db_puts(&page,
+                   "<html><head>\n<meta http-equiv=\"content-type\" content=\"text/html;charset=utf-8\">\n"
+                   "<title>403 Forbidden</title>\n</head>\n<body text=#000000 bgcolor=#ffffff>\n"
+                   "<h1>Error: Forbidden</h1>\n<h2>Your client does not have permission to get URL <code>");
+        for (size_t i = 0U; i < req->path_raw.len; i++) {
+          uint8_t ch = req->path_raw.ptr[i];
+          if (ch == '&') fn_db_puts(&page, "&amp;");
+          else if (ch == '<') fn_db_puts(&page, "&lt;");
+          else if (ch == '>') fn_db_puts(&page, "&gt;");
+          else fn_db_append(&page, (const char *)&ch, 1U);
+        }
+        fn_db_puts(&page, "</code> from this server.</h2>\n<h2></h2>\n</body></html>\n");
+        femu_arena_destroy(&arena);
+        if (!page.oom) {
+          rt_send_http_text(rt, client_conn, 403U, "Forbidden", "text/html; charset=UTF-8", page.buf, page.len, ka);
+        } else {
+          femu_server_send_conn_json(rt->srv, client_conn, 500U, "Internal Server Error", "{\"error\":\"OOM\"}", ka);
+        }
+        fn_db_free(&page);
+        return;
+      }
+      static const char k_invoker_unauth[] =
+          "\n<html><head>\n<meta http-equiv=\"content-type\" content=\"text/html;charset=utf-8\">\n<title>401 "
+          "Unauthorized</title>\n</head>\n<body text=#000000 bgcolor=#ffffff>\n<h1>Error: Unauthorized</h1>\n<h2>Your "
+          "client does not have permission to the requested URL <code>/</code>.</h2>\n<h2></h2>\n</body></html>\n";
+      femu_arena_destroy(&arena);
+      rt_send_http_text(rt, client_conn, 401U, "Unauthorized", "text/html; charset=UTF-8", k_invoker_unauth,
+                        sizeof(k_invoker_unauth) - 1U, ka);
+      return;
+    }
+  }
   /* Reference `http.rs` `respond`: a second-generation callable streams for exactly `Accept: text/event-stream`
    * (never its CORS preflight), a second-generation HTTP function for any caller that accepts an event stream. */
   uint8_t stream_policy = RT_STREAM_NONE;
@@ -3434,6 +3517,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
         rt_hdr_ieq(hn, "x-fireemu-blocking-request-id") ||
         rt_hdr_ieq(hn, "x-fireemu-task-dispatch") ||
         rt_hdr_ieq(hn, "x-fireemu-verified-auth") || rt_hdr_ieq(hn, "x-fireemu-verified-appcheck") ||
+        rt_hdr_ieq(hn, "x-fireemu-owner-token") ||
         rt_hdr_ieq(hn, "x-callable-context-auth") || rt_hdr_ieq(hn, "x-original-auth")) {
       continue;
     }
@@ -5691,6 +5775,7 @@ static const char *rt_trigger_kind_name(femu_fn_trigger_kind_t k) {
     case FEMU_FN_TRIG_AUTH: return "auth";
     case FEMU_FN_TRIG_AUTH_BLOCKING: return "blockingAuth";
     case FEMU_FN_TRIG_PUBSUB: return "pubsub";
+    case FEMU_FN_TRIG_ALERT: return "eventarc";
     case FEMU_FN_TRIG_REMOTE_CONFIG: return "remoteConfig";
     case FEMU_FN_TRIG_SCHEDULE: return "schedule";
     case FEMU_FN_TRIG_TASKS: return "tasks";
@@ -5750,6 +5835,14 @@ static void rt_ui_trigger(fn_dynbuf_t *out, const femu_fn_def_t *def) {
                    def->blocking_refresh_token ? "true" : "false");
       break;
     }
+    case FEMU_FN_TRIG_ALERT:
+      rt_ui_string(out, "event", FEMU_FN_ALERT_EVENT);
+      rt_ui_string(out, "channel", "google");
+      fn_db_puts(out, ",\"filters\":{\"alerttype\":");
+      fn_db_put_json_str(out, def->alert_type, strlen(def->alert_type));
+      if (def->alert_has_app) rt_ui_string(out, "appid", def->alert_app);
+      fn_db_puts(out, "}");
+      break;
     case FEMU_FN_TRIG_REMOTE_CONFIG: break;
     case FEMU_FN_TRIG_SCHEDULE: {
       const char *zone = femu_fn_inventory_schedule_zone(def);
@@ -6061,6 +6154,25 @@ static void rt_worker_log_text(fn_dynbuf_t *out, femu_slice_t value) {
   else fn_db_put_json_str(out, (const char *)value.ptr, value.len);
 }
 
+static void rt_log_record(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, bool ui, size_t i) {
+  const femu_worker_logs_t *logs = &rt->worker_logs;
+  uint64_t first_cursor = logs->next_cursor - logs->count;
+  const femu_worker_log_record_t *record = femu_worker_logs_at(logs, i);
+  fn_db_puts(out, "{\"codebase\":\"default\"");
+  if (ui) {
+    fn_db_printf(out, ",\"runner\":\"%" PRIu64 "\",\"cursor\":\"%" PRIu64 "\"", logs->runner, first_cursor + i);
+  }
+  fn_db_printf(out, ",\"truncated\":%s", record->truncated ? "true" : "false");
+  if (ui) rt_ui_string(out, "project", rt->srv->project_id);
+  fn_db_puts(out, ",\"line\":");
+  rt_worker_log_text(out, record->display);
+  fn_db_puts(out, ",\"invocationId\":");
+  rt_worker_log_text(out, record->invocation);
+  fn_db_puts(out, ",\"function\":");
+  rt_worker_log_text(out, record->function);
+  fn_db_puts(out, "}");
+}
+
 /* Only the UI includes cursor metadata and a synthetic line for an evicted prefix. */
 static void rt_worker_logs_json(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, bool ui) {
   const femu_worker_logs_t *logs = &rt->worker_logs;
@@ -6074,21 +6186,8 @@ static void rt_worker_logs_json(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, b
   }
   fn_db_puts(out, ui ? "],\"logRecords\":[" : "],\"logs\":[");
   for (size_t i = 0U; i < logs->count; i++) {
-    const femu_worker_log_record_t *record = femu_worker_logs_at(logs, i);
     if (i != 0U) fn_db_puts(out, ",");
-    fn_db_puts(out, "{\"codebase\":\"default\"");
-    if (ui) {
-      fn_db_printf(out, ",\"runner\":\"%" PRIu64 "\",\"cursor\":\"%" PRIu64 "\"", logs->runner, first_cursor + i);
-    }
-    fn_db_printf(out, ",\"truncated\":%s", record->truncated ? "true" : "false");
-    if (ui) rt_ui_string(out, "project", rt->srv->project_id);
-    fn_db_puts(out, ",\"line\":");
-    rt_worker_log_text(out, record->display);
-    fn_db_puts(out, ",\"invocationId\":");
-    rt_worker_log_text(out, record->invocation);
-    fn_db_puts(out, ",\"function\":");
-    rt_worker_log_text(out, record->function);
-    fn_db_puts(out, "}");
+    rt_log_record(rt, out, ui, i);
   }
   fn_db_puts(out, "]");
   if (!ui) return;
@@ -6131,16 +6230,21 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
   return out.buf;
 }
 
+static void rt_invocation_fields(fn_dynbuf_t *out, const femu_ui_invocation_t *record) {
+  fn_db_printf(out, "\"eventId\":\"%" PRIu64 "\",\"attempt\":%u", record->event_id, record->attempt);
+  rt_ui_string(out, "function", record->function);
+  rt_ui_string(out, "outcome", record->outcome);
+  if (record->http_method[0] != '\0') rt_ui_string(out, "httpMethod", record->http_method);
+  fn_db_puts(out, "}");
+}
+
 static void rt_history_array(fn_dynbuf_t *out, const femu_ui_history_t *history, size_t capacity) {
   fn_db_puts(out, "[");
   for (size_t i = 0U; i < history->count; i++) {
     const femu_ui_invocation_t *record = femu_ui_history_at(history, capacity, i);
     if (i != 0U) fn_db_puts(out, ",");
-    fn_db_printf(out, "{\"eventId\":\"%" PRIu64 "\",\"attempt\":%u", record->event_id, record->attempt);
-    rt_ui_string(out, "function", record->function);
-    rt_ui_string(out, "outcome", record->outcome);
-    if (record->http_method[0] != '\0') rt_ui_string(out, "httpMethod", record->http_method);
-    fn_db_puts(out, "}");
+    fn_db_puts(out, "{");
+    rt_invocation_fields(out, record);
   }
   fn_db_puts(out, "]");
 }
@@ -6931,10 +7035,149 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   if (!accepted) {
     free(long_id);
     free(emulator_key.ptr);
+    answer->len = 0U;
+    if (answer->buf != NULL) answer->buf[0] = '\0';
     *error = "the local task queue capacity is exhausted";
     return 429U;
   }
   return 200U;
+}
+
+bool femu_fn_ui_alert(femu_fn_runtime_t *rt, femu_slice_t type, femu_slice_t app, femu_slice_t event,
+                      uint32_t *delivered) {
+  *delivered = 0U;
+  if (!rt->outbox.background_triggers_enabled) return true;
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  femu_i128_t at = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
+  uint64_t now = rt_now_virtual_ms(rt);
+  for (uint32_t i = 0; i < rt->registry.count; i++) {
+    const femu_fn_def_t *def = &rt->registry.defs[i];
+    if (def->kind != FEMU_FN_TRIG_ALERT || !rt_slice_eq_cstr(type, def->alert_type) ||
+        (def->alert_has_app && (!app.ptr || !rt_slice_eq_cstr(app, def->alert_app)))) continue;
+    if (!femu_fn_outbox_stage_add(&rt->outbox, &tx, def, "eventarc", "ui-alert",
+                                  (const char *)event.ptr, event.len, NULL, 0U, now)) {
+      femu_fn_outbox_stage_abort(&tx);
+      return false;
+    }
+    rt_causal_mark_staged(&tx, FEMU_FN_ALERT_EVENT, at);
+  }
+  *delivered = tx.count;
+  rt_commit_trigger_batch(rt, &tx);
+  return true;
+}
+
+const femu_fn_def_t *femu_fn_ui_lookup(const femu_fn_runtime_t *rt, femu_slice_t name) {
+  for (uint32_t i = 0; i < rt->registry.count; i++) {
+    if (rt_slice_eq_cstr(name, rt->registry.defs[i].name)) return &rt->registry.defs[i];
+  }
+  return NULL;
+}
+
+uint16_t femu_fn_ui_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *def, const femu_json_val_t *request,
+                            femu_arena_t *arena, char **body) {
+  fn_dynbuf_t answer;
+  fn_db_init(&answer, 0U);
+  const char *error = "Tried to queue a task from a non-existent queue";
+  uint16_t status = 404U;
+  for (uint32_t i = 0; i < rt->task_definition_count; i++) {
+    const femu_fn_def_t *queue = &rt->task_definitions[i];
+    if (strcmp(queue->name, def->name) || strcmp(queue->region, def->region)) continue;
+    status = rt_task_enqueue(rt, queue, request, arena, &answer, &error);
+    break;
+  }
+  if (status != 200U && !answer.len) {
+    if (rt_strict(rt)) rt_task_strict_error(&answer, status, error);
+    else fn_db_puts(&answer, error);
+  }
+  /* The Tasks port renders production errors as pretty JSON. The console embeds the compact value in its message. */
+  if (status != 200U && rt_strict(rt) && !answer.oom && answer.buf) {
+    femu_json_val_t value;
+    femu_slice_t compact;
+    if (femu_json_parse(femu_slice_from_cstr(answer.buf), arena, &value) != FEMU_JSON_OK ||
+        femu_json_write(&value, arena, &compact) != FEMU_JSON_OK) {
+      answer.oom = true;
+    } else {
+      answer.len = 0;
+      fn_db_append(&answer, (const char *)compact.ptr, compact.len);
+    }
+  }
+  if (answer.oom) fn_db_free(&answer);
+  *body = answer.buf;
+  return status;
+}
+
+static void rt_event_start(fn_dynbuf_t *out, const char *event, const char *project) {
+  fn_db_printf(out, "event: %s\ndata: {\"project\":", event);
+  fn_db_put_json_str(out, project, strlen(project));
+}
+
+char *femu_fn_ui_events(const femu_fn_runtime_t *rt, femu_fn_ui_cursor_t *cursor, bool initial) {
+  const femu_worker_logs_t *logs = &rt->worker_logs;
+  const char *project = rt->srv->project_id;
+  uint64_t generation = rt->outbox.epoch - 1U;
+  const femu_ui_history_t *history = &rt->ui_history;
+  uint64_t base = history->count ? femu_ui_history_at(history, FEMU_UI_HISTORY_LIMIT, 0)->sequence - 1U
+                                 : rt->ui_last_history;
+  uint64_t first = logs->next_cursor - logs->count;
+  bool alive = rt->worker_pid > 0 && rt->hello_received;
+  bool replaced = cursor->runner != logs->runner;
+  bool resync = initial || cursor->generation != generation || cursor->sequence < base;
+  fn_dynbuf_t out;
+  fn_db_init(&out, 0U);
+  if (!initial) {
+    if (replaced || alive != cursor->alive) {
+      rt_event_start(&out, "status", project);
+      fn_db_puts(&out, ",\"status\":");
+      rt_runtime_status(rt, &out);
+      fn_db_puts(&out, "}\n\n");
+    }
+    uint64_t next = replaced ? 0U : cursor->log_cursor;
+    if (replaced || next < first) {
+      rt_event_start(&out, "log-state", project);
+      fn_db_printf(&out, ",\"logScopes\":[{\"codebase\":\"default\",\"runner\":\"%" PRIu64
+                         "\",\"nextCursor\":\"%" PRIu64 "\",\"truncated\":%s,\"replaced\":%s}]}\n\n",
+                   logs->runner, logs->next_cursor, next < first ? "true" : "false", replaced ? "true" : "false");
+      rt_event_start(&out, "log", project);
+      fn_db_puts(&out, ",\"line\":\"[fireemu] earlier function logs were truncated\",\"record\":null}\n\n");
+      next = first;
+    }
+    for (; next < logs->next_cursor; next++) {
+      size_t i = (size_t)(next - first);
+      rt_event_start(&out, "log", project);
+      fn_db_puts(&out, ",\"line\":");
+      rt_worker_log_text(&out, femu_worker_logs_at(logs, i)->display);
+      fn_db_puts(&out, ",\"record\":");
+      rt_log_record(rt, &out, true, i);
+      fn_db_puts(&out, "}\n\n");
+    }
+  }
+  if (resync) {
+    rt_event_start(&out, initial ? "snapshot" : "resync", project);
+    if (initial) {
+      fn_db_puts(&out, ",");
+      rt_worker_logs_json(rt, &out, true);
+    }
+    fn_db_printf(&out, ",\"generation\":%" PRIu64 ",\"invocations\":[", generation);
+  }
+  size_t start = history->count;
+  while (start && (resync || femu_ui_history_at(history, FEMU_UI_HISTORY_LIMIT, start - 1U)->sequence > cursor->sequence))
+    start--;
+  for (size_t n = start; n < history->count; n++) {
+    const femu_ui_invocation_t *record = femu_ui_history_at(history, FEMU_UI_HISTORY_LIMIT, n);
+    if (resync) fn_db_puts(&out, n == start ? "{" : ",{");
+    else {
+      rt_event_start(&out, "invocation", project);
+      fn_db_puts(&out, ",");
+    }
+    fn_db_printf(&out, "\"sequence\":%" PRIu64 ",", record->sequence);
+    rt_invocation_fields(&out, record);
+    if (!resync) fn_db_puts(&out, "\n\n");
+  }
+  if (resync) fn_db_puts(&out, "]}\n\n");
+  if (out.oom) fn_db_free(&out);
+  else *cursor = (femu_fn_ui_cursor_t){generation, rt->ui_last_history, logs->runner, logs->next_cursor, alive};
+  return out.buf;
 }
 
 static void rt_task_stats(femu_fn_runtime_t *rt, fn_dynbuf_t *result) {

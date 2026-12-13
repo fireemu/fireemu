@@ -1,0 +1,5 @@
+Runtime	Route	Method
+on	logs	GET
+on	alerts	POST
+on	echo:invoke	POST
+on	job:enqueue	POST
