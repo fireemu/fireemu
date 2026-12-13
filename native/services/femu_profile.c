@@ -14,6 +14,9 @@ void femu_profile_init(femu_profile_t *p) {
   p->auth_totp_window_steps = 1U;
   p->auth_totp_enrollment_session_ttl_seconds = 900LL;
   p->firestore_location = femu_slice_from_cstr("nam5");
+  p->auth_quota_sim_mode = 0U;
+  p->auth_quota_sim_default_per_hour = 100ULL;
+  p->auth_quota_sim_max_buckets = 4096ULL;
   femu_profile_set(p, FEMU_PROFILE_EMULATOR);
   femu_profile_set_production_exact(p, false);
 }

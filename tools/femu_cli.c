@@ -1697,6 +1697,17 @@ static int cmd_up(int argc, char **argv) {
       return 1;
     }
   }
+  if (cfg.profile->auth_signup_quota_present) {
+    const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
+    __int128 start_ns = femu_i128_to_native(cfg.profile->auth_signup_quota_start);
+    __int128 dur_ns = femu_i128_to_native(cfg.profile->auth_signup_quota_duration);
+    if (start_ns > max_i128 - dur_ns) {
+      fprintf(stderr, "error: auth.quota.signUpQuotaConfig: IntervalOverflow\n");
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 1;
+    }
+  }
 
   artifact_destination_t destination = {.parent = -1};
   if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir, cfg.project_id)) {
