@@ -2066,6 +2066,8 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     srv->services.auth_clock_frozen = !srv->clock.following;
     srv->services.auth_now_fn = server_auth_now;
     srv->services.auth_now_ctx = srv;
+    char saved_peer_ip[sizeof(srv->services.auth_peer_ip)];
+    memcpy(saved_peer_ip, srv->services.auth_peer_ip, sizeof(saved_peer_ip));
     {
       struct sockaddr_storage ss;
       socklen_t sslen = sizeof(ss);
@@ -2091,6 +2093,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                                                       extra,
                                                       &extra_cnt,
                                                       &rbody);
+    memcpy(srv->services.auth_peer_ip, saved_peer_ip, sizeof(saved_peer_ip));
     c->paused_reentrant = prev_paused;
     if (tx_wait_settle(srv, tx_saved, &c->tx_wait_owner, &c->tx_wait_deadline_ms, c->tx_wait_virtual_start)) {
       /* Held: the request stays unconsumed in `rbuf` and is dispatched again (`retry_tx_lock_waiters`). */

@@ -2618,7 +2618,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_project_edges(void) {
   sac_env_t e;
   sat_open(&e, SAC_STRICT);
   femu_session_registry_t *reg = sa5_other_session();
+  static const femu_slice_t k_sa5_default_key = {(const uint8_t *)"fake-api-key", 12U};
   e.svc.profile.auth_sessions = reg;
+  e.svc.profile.auth_api_keys = &k_sa5_default_key;
+  e.svc.profile.auth_api_key_count = 1U;
   /* `admin/v2/projects/demo-other/...` is the session's. */
   CHECK(sac_owner(&e, "POST", kOtherAdmin, "idpId=github.com", "{}") == 200U);
   CHECK(sac_owner(&e, "GET", sa5_fmt(&e, "%s/github.com", kOtherAdmin), "", "") == 200U);

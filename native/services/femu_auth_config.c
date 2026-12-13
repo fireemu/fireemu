@@ -2304,7 +2304,7 @@ static bool cfg_policy_from_update(const cfg_policy_t *current, const femu_json_
 
 /* --- The Sign-up Quota (`quota_config_from_*`) ---
  * Production's `signUpQuotaConfig` is stored as `with_derived_members` normalizes it; fireemu's own
- * `quotaSimulation` is kept for the emulator profile's document. This build runs no quota simulation. */
+ * `quotaSimulation` is kept for the emulator profile's document and enforced by `auth_signup_quota_reserve`. */
 
 typedef struct {
   int mode; /* 0 off, 1 observe, 2 enforce */
@@ -2381,6 +2381,12 @@ bool auth_config_load_signup_quota(const femu_services_t *svc, femu_arena_t *are
   out->mode = (uint8_t)(sim.mode >= 0 && sim.mode <= 2 ? sim.mode : 0);
   out->default_quota_per_hour = sim.default_quota_per_hour;
   out->max_tracked_buckets = sim.max_tracked_buckets;
+  {
+    const femu_json_val_t *jg = cj_get(doc, "_quotaGeneration");
+    if (jg != NULL && jg->kind == FEMU_JSON_INT64 && jg->u.int64_val > 0) {
+      out->generation = (uint64_t)jg->u.int64_val;
+    }
+  }
   const femu_json_val_t *tq = cj_get(doc, "temporaryQuota");
   if (cj_is_obj(tq)) {
     const femu_json_val_t *jq = cj_get(tq, "quota");
@@ -3997,7 +4003,6 @@ static bool cfg_admin_patch(femu_services_t *svc,
   if (next != NULL && policy_changed) next = cj_setc(arena, next, "passwordPolicyConfig", policy.configured ? cfg_policy_json(arena, &policy) : NULL);
   if (next != NULL && quota_changed) {
     next = cj_setc(arena, next, "quotaSimulation", cfg_quota_sim_json(arena, &sim));
-    svc->auth_quota_generation++;
   }
   bool temp_quota_masked = false;
   for (size_t i = 0U; i < count; i++) {
@@ -4010,7 +4015,14 @@ static bool cfg_admin_patch(femu_services_t *svc,
     const femu_json_val_t *next_temp = cfg_temporary_quota_from_patch(arena, body);
     if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
     next = cj_setc(arena, next, "temporaryQuota", next_temp);
-    svc->auth_quota_generation++;
+  }
+  if (next != NULL && (quota_changed || temp_quota_masked)) {
+    int64_t cur_gen = 0;
+    const femu_json_val_t *jg = cj_get(doc, "_quotaGeneration");
+    if (jg != NULL && jg->kind == FEMU_JSON_INT64 && jg->u.int64_val >= 0 && jg->u.int64_val < INT64_MAX) {
+      cur_gen = jg->u.int64_val;
+    }
+    next = cj_setc(arena, next, "_quotaGeneration", cj_int(arena, cur_gen + 1));
   }
   if (next != NULL) next = cj_setc(arena, next, "members", members);
   femu_slice_t doc_text = cj_text(arena, next);

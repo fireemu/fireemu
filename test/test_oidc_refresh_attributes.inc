@@ -96,7 +96,10 @@ static void ora_pict_row(const char *scope, const char *claims, const char *surf
   femu_session_registry_t *registry = femu_sessions_create("p1", false);
   CHECK(registry != NULL);
   a7_register(registry, A7_P, "second-key");
+  static const femu_slice_t k_ora_default_key = {(const uint8_t *)"fake-api-key", 12U};
   x.e.svc.profile.auth_sessions = registry;
+  x.e.svc.profile.auth_api_keys = &k_ora_default_key;
+  x.e.svc.profile.auth_api_key_count = 1U;
   if (named) {
     CHECK(sac_owner(&x.e, "POST", "/identitytoolkit.googleapis.com/v2/projects/" A7_P "/oauthIdpConfigs",
                     "oauthIdpConfigId=" A8_PROVIDER,
@@ -306,7 +309,10 @@ static FEMU_TEST_NOINLINE void test_oidc_refresh_attributes_deleted_tenant(void)
   femu_session_registry_t *registry = femu_sessions_create("p1", false);
   CHECK(registry != NULL);
   a7_register(registry, A7_P, "second-key");
+  static const femu_slice_t k_ora_default_key = {(const uint8_t *)"fake-api-key", 12U};
   x.e.svc.profile.auth_sessions = registry;
+  x.e.svc.profile.auth_api_keys = &k_ora_default_key;
+  x.e.svc.profile.auth_api_key_count = 1U;
   const char *tenant_doc = "{\"displayName\":\"refresh-tenant\"}";
   const char *tenant = sat_create(&x.e, tenant_doc);
   CHECK(sac_owner(&x.e, "PATCH", "/identitytoolkit.googleapis.com/admin/v2/projects/" A7_P "/config",

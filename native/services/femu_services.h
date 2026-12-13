@@ -387,6 +387,7 @@ typedef struct femu_auth_quota_res {
   bool committed;
   bool would_exceed;
   uint8_t mode;
+  uint64_t token;
   uint64_t limit;
   uint64_t generation;
   femu_i128_t window_start;
@@ -405,7 +406,7 @@ typedef struct {
   femu_auth_quota_bucket_t *auth_quota_buckets;
   size_t auth_quota_bucket_count;
   size_t auth_quota_bucket_cap;
-  uint64_t auth_quota_generation;
+  uint64_t auth_quota_next_token;
   femu_auth_quota_res_t *auth_quota_res;
   femu_i128_t (*auth_now_fn)(void *ctx);
   void *auth_now_ctx;

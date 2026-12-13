@@ -3626,6 +3626,7 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
   }
   if (is_new && !auth_signup_quota_commit(svc, now, arena)) {
     femu_btree_destroy(&staged);
+    if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
     return auth_reply_quota_unavailable(arena, out_status, out_reason, out_content_type, out_body);
   }
   femu_btree_adopt_fork(&svc->auth_store, &staged);
@@ -9199,10 +9200,25 @@ static bool auth_emulator_body_refused(const femu_http1_req_t *req,
   return true;
 }
 
-static bool auth_req_has_id_token_tenant(const femu_http1_req_t *req, femu_arena_t *arena) {
+static bool auth_req_has_tenant_selector(const femu_http1_req_t *req, const femu_qparams_t *qp, femu_arena_t *arena) {
+  femu_slice_t q_tid;
+  if (femu_svc_get_qparam(qp, "tenantId", &q_tid) && q_tid.len > 0U) return true;
   if (req->body.len == 0U || req->body.len > AUTH_STRICT_MAX_BODY_BYTES) return false;
+  /* Form-encoded securetoken refresh token prefixed with tenant (`t:` / `femu-t-` etc.) */
+  if (req->body.len > 0U && req->body.ptr[0] != '{') {
+    static const char k_rt[] = "refresh_token=";
+    const size_t k_len = sizeof(k_rt) - 1U;
+    for (size_t i = 0U; i + k_len <= req->body.len; i++) {
+      if (memcmp(req->body.ptr + i, k_rt, k_len) == 0) return true;
+    }
+    return false;
+  }
   femu_json_val_t jb;
   if (femu_json_parse(req->body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) return false;
+  const femu_json_val_t *jtid = femu_json_object_get(&jb, femu_slice_from_cstr("tenantId"));
+  if (jtid != NULL && jtid->kind == FEMU_JSON_STRING && jtid->u.str_val.len > 0U) return true;
+  const femu_json_val_t *jrt = femu_json_object_get(&jb, femu_slice_from_cstr("refresh_token"));
+  if (jrt != NULL && jrt->kind == FEMU_JSON_STRING && jrt->u.str_val.len > 0U) return true;
   const femu_json_val_t *jit = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
   if (jit == NULL || jit->kind != FEMU_JSON_STRING || jit->u.str_val.len == 0U) return false;
   femu_slice_t tok = jit->u.str_val;
@@ -9249,22 +9265,40 @@ bool femu_auth_preflight_emulator_api_key(const femu_services_t *svc,
   if (out_appcheck_project != NULL) {
     *out_appcheck_project = auth_project_resolve_target(svc, req, rp, qp, default_project_id, arena);
   }
+  /* Body size (413) and JSON syntax (400) precede App Check and API-key checks in Rust server.rs regardless of
+   * auth.requireClientApiKey or multi-project key routing. */
+  if (svc->profile.kind == FEMU_PROFILE_STRICT && req->body.len > AUTH_STRICT_MAX_BODY_BYTES) {
+    *out_status = 413U;
+    *out_reason = "Payload Too Large";
+    *out_content_type = "application/json";
+    *out_body = femu_slice_from_cstr("{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}");
+    return true;
+  }
+  if (svc->profile.kind == FEMU_PROFILE_EMULATOR && auth_is_end_user_route(rp) &&
+      auth_emulator_body_refused(req, rp, arena, AUTH_OUT)) {
+    return true;
+  }
   /* Multi-project unknown-API-key refusal (`api_key_project`, identity_toolkit.rs:3478-3499) runs during store
    * selection BEFORE App Check in both strict and emulator profiles, regardless of `requireClientApiKey`.
-   * Requests carrying a tenant-scoped ID token defer to `auth_tenant_enter` so `TENANT_DELETED`/`USER_NOT_FOUND`
+   * Requests carrying a tenant selector defer to `auth_tenant_enter` so `TENANT_DELETED`/`USER_NOT_FOUND`
    * keeps its Rust precedence. */
   {
     femu_slice_t mp_key = femu_slice_from_bytes(NULL, 0U);
     if (svc->profile.auth_api_key_count == 0U && auth_project_has_named_sessions(svc) &&
         !auth_project_path_has_project(rp) && auth_resolve_api_key(svc, req, qp, arena, &mp_key) &&
-        !auth_project_api_key_registered(svc, mp_key) && !auth_req_has_id_token_tenant(req, arena)) {
+        !auth_project_api_key_registered(svc, mp_key) && !auth_req_has_tenant_selector(req, qp, arena)) {
+      if (svc->profile.kind == FEMU_PROFILE_STRICT && req->body.len > 0U &&
+          femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
+          strcmp(service, "identitytoolkit.googleapis.com") == 0) {
+        femu_json_val_t jb_chk;
+        if (femu_json_parse(req->body, arena, &jb_chk) != FEMU_JSON_OK || jb_chk.kind != FEMU_JSON_OBJECT) {
+          return auth_reply_invalid(arena, "INVALID_JSON_PAYLOAD", AUTH_OUT);
+        }
+      }
       return auth_reply_invalid_api_key(arena, service, AUTH_OUT);
     }
   }
   if (svc->profile.kind != FEMU_PROFILE_EMULATOR || !auth_is_end_user_route(rp)) return false;
-  /* Body size (413) and JSON syntax (400) precede App Check and API-key checks in Rust server.rs regardless of
-   * auth.requireClientApiKey. */
-  if (auth_emulator_body_refused(req, rp, arena, AUTH_OUT)) return true;
   if (!svc->profile.auth_require_client_api_key) return false;
   if (auth_header_present(req, "authorization")) return false;
   femu_slice_t key = femu_slice_from_bytes(NULL, 0U);
@@ -9466,7 +9500,8 @@ static const char *auth_signup_quota_reserve(femu_services_t *svc, femu_slice_t 
     res->tracked = false;
     res->committed = false;
     res->mode = 0U;
-    res->generation = svc->auth_quota_generation;
+    res->token = 0ULL;
+    res->generation = qcfg.generation;
     return NULL;
   }
   const char *peer = svc->auth_peer_ip[0] != '\0' ? svc->auth_peer_ip : "127.0.0.1";
@@ -9529,8 +9564,9 @@ static const char *auth_signup_quota_reserve(femu_services_t *svc, femu_slice_t 
   res->committed = false;
   res->would_exceed = (dec == 1U);
   res->mode = qcfg.mode;
+  res->token = ++svc->auth_quota_next_token;
   res->limit = limit;
-  res->generation = svc->auth_quota_generation;
+  res->generation = qcfg.generation;
   res->window_start = win;
   memcpy(res->project, proj_buf, plen + 1U);
   (void)snprintf(res->peer_ip, sizeof(res->peer_ip), "%s", peer);
@@ -9547,7 +9583,7 @@ static bool auth_signup_quota_commit(femu_services_t *svc, femu_i128_t fallback_
     return false;
   }
   if (!res->tracked) {
-    if (res->generation != svc->auth_quota_generation || res->mode != qcfg.mode || qcfg.mode != 0U) {
+    if (res->token != 0ULL || res->generation != qcfg.generation || res->mode != qcfg.mode || qcfg.mode != 0U) {
       res->active = false;
       return false;
     }
@@ -9557,7 +9593,8 @@ static bool auth_signup_quota_commit(femu_services_t *svc, femu_i128_t fallback_
   }
   femu_i128_t cur_win = auth_quota_window_start(live_now);
   uint64_t cur_limit = auth_quota_temp_active(&qcfg, live_now) ? qcfg.temp_quota : qcfg.default_quota_per_hour;
-  if (res->generation != svc->auth_quota_generation ||
+  if (res->token == 0ULL ||
+      res->generation != qcfg.generation ||
       !femu_i128_eq(res->window_start, cur_win) ||
       res->limit != cur_limit ||
       res->mode != qcfg.mode) {
@@ -9569,7 +9606,11 @@ static bool auth_signup_quota_commit(femu_services_t *svc, femu_i128_t fallback_
     if (femu_i128_eq(b->window_start, res->window_start) &&
         strcmp(b->project, res->project) == 0 &&
         strcmp(b->peer_ip, res->peer_ip) == 0) {
-      if (b->reserved > 0ULL) b->reserved--;
+      if (b->reserved == 0ULL) {
+        res->active = false;
+        return false;
+      }
+      b->reserved--;
       b->committed = femu_auth_quota_sat_inc(b->committed);
       if (res->would_exceed) b->observed_over_limit = femu_auth_quota_sat_inc(b->observed_over_limit);
       res->committed = true;
@@ -10449,6 +10490,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     if (!auth_signup_quota_commit(svc, now, arena)) {
       femu_btree_destroy(&staged);
+      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
       return auth_reply_quota_unavailable(arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
@@ -11737,6 +11779,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     if (is_new_user && !auth_signup_quota_commit(svc, now, arena)) {
       femu_btree_destroy(&staged);
+      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
       return auth_reply_quota_unavailable(arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
@@ -12465,6 +12508,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     if (is_new && !auth_signup_quota_commit(svc, now, arena)) {
       femu_btree_destroy(&staged);
+      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
       return auth_reply_quota_unavailable(arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
@@ -12759,6 +12803,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     if (is_new && !auth_signup_quota_commit(svc, now, arena)) {
       femu_btree_destroy(&staged);
+      if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
       return auth_reply_quota_unavailable(arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);

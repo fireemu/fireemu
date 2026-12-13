@@ -85,7 +85,10 @@ static void a7_open(a7_env_t *a, bool strict, bool signing, bool third) {
   CHECK(a->reg != NULL);
   a7_register(a->reg, A7_P, "second-key");
   if (third) a7_register(a->reg, A7_Q, "third-key");
+  static const femu_slice_t k_a7_default_key = {(const uint8_t *)"fake-api-key", 12U};
   a->x.e.svc.profile.auth_sessions = a->reg;
+  a->x.e.svc.profile.auth_api_keys = &k_a7_default_key;
+  a->x.e.svc.profile.auth_api_key_count = 1U;
   a->x.e.svc.storage_bucket_project = a7_bucket_project;
   a->x.e.svc.storage_bucket_project_ctx = a->reg;
   a7_seed(a, A7_P);

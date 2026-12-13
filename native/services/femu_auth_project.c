@@ -123,25 +123,79 @@ bool auth_project_has_named_sessions(const femu_services_t *svc) {
   return reg != NULL && femu_sessions_count(reg) > 1U;
 }
 
-static bool pj_known_project_resource(femu_slice_t seg) {
-  static const char *const k_res[] = {
-      "accounts", "tenants", "config", "oauthIdpConfigs", "defaultSupportedIdpConfigs",
-      "inboundSamlConfigs", "passwordPolicy", "oobCodes", "smsVerificationCodes", "totpCodes",
+static bool pj_known_accounts_method(femu_slice_t cm) {
+  if (cm.len == 0U) return true;
+  static const char *const k_cm[] = {
+      "lookup", "batchCreate", "batchGet", "batchDelete", "delete", "update", "query", "sendOobCode",
   };
-  for (size_t i = 0U; i < sizeof(k_res) / sizeof(k_res[0]); i++) {
-    if (pj_is(seg, k_res[i])) return true;
+  for (size_t i = 0U; i < sizeof(k_cm) / sizeof(k_cm[0]); i++) {
+    if (pj_is(cm, k_cm[i])) return true;
   }
   return false;
 }
 
+static bool pj_known_v2_idp_collection(femu_slice_t seg) {
+  return pj_is(seg, "oauthIdpConfigs") || pj_is(seg, "defaultSupportedIdpConfigs") || pj_is(seg, "inboundSamlConfigs");
+}
+
+static bool pj_known_emulator_resource(femu_slice_t seg) {
+  return pj_is(seg, "accounts") || pj_is(seg, "config") || pj_is(seg, "oobCodes") ||
+         pj_is(seg, "smsVerificationCodes") || pj_is(seg, "totpCodes");
+}
+
+/* Exact match for project/tenant-scoped routes in Rust `identity_toolkit/routes.rs` (Pattern::Project, Tenant,
+ * ProjectResource, TenantResource) so unknown paths like `/v1/projects/p/noSuchRoute` or `/v1/projects/p/accounts:bad`
+ * are NOT treated as project-scoped. */
 bool auth_project_path_has_project(const femu_rest_path_t *rp) {
-  for (size_t i = 0U; i + 1U < rp->segment_count && i <= 3U; i++) {
-    if (pj_is(rp->segments[i], "projects") && rp->segments[i + 1U].len > 0U) {
-      if (i + 2U < rp->segment_count) {
-        return pj_known_project_resource(rp->segments[i + 2U]);
-      }
-      return pj_is(rp->custom_method, "createSessionCookie");
+  if (rp->segment_count < 4U || !pj_is(rp->segments[0], "identitytoolkit.googleapis.com")) return false;
+  const femu_slice_t *s = rp->segments;
+  /* v1/projects/{p}... */
+  if (pj_is(s[1], "v1") && pj_is(s[2], "projects") && s[3].len > 0U) {
+    if (rp->segment_count == 4U) {
+      return pj_is(rp->custom_method, "createSessionCookie") || pj_is(rp->custom_method, "queryAccounts");
     }
+    if (rp->segment_count == 5U && pj_is(s[4], "accounts")) {
+      return pj_known_accounts_method(rp->custom_method);
+    }
+    if (rp->segment_count == 7U && pj_is(s[4], "tenants") && s[5].len > 0U && pj_is(s[6], "accounts")) {
+      return pj_known_accounts_method(rp->custom_method);
+    }
+    return false;
+  }
+  /* v2/projects/{p}... */
+  if (pj_is(s[1], "v2") && pj_is(s[2], "projects") && s[3].len > 0U) {
+    if (rp->custom_method.len != 0U) return false;
+    if (rp->segment_count == 5U) {
+      return pj_is(s[4], "tenants") || pj_is(s[4], "config") || pj_known_v2_idp_collection(s[4]);
+    }
+    if (rp->segment_count == 6U) {
+      return (pj_is(s[4], "tenants") || pj_known_v2_idp_collection(s[4])) && s[5].len > 0U;
+    }
+    if (rp->segment_count == 7U && pj_is(s[4], "tenants") && s[5].len > 0U) {
+      return pj_known_v2_idp_collection(s[6]);
+    }
+    if (rp->segment_count == 8U && pj_is(s[4], "tenants") && s[5].len > 0U && s[7].len > 0U) {
+      return pj_known_v2_idp_collection(s[6]);
+    }
+    return false;
+  }
+  /* admin/v2/projects/{p}... */
+  if (rp->segment_count >= 5U && pj_is(s[1], "admin") && pj_is(s[2], "v2") && pj_is(s[3], "projects") &&
+      s[4].len > 0U && rp->custom_method.len == 0U) {
+    if (rp->segment_count == 6U) {
+      return pj_is(s[5], "config") || pj_known_v2_idp_collection(s[5]);
+    }
+    if (rp->segment_count == 7U) {
+      return pj_known_v2_idp_collection(s[5]) && s[6].len > 0U;
+    }
+    return false;
+  }
+  /* emulator/v1/projects/{p}... */
+  if (rp->segment_count >= 5U && pj_is(s[1], "emulator") && pj_is(s[2], "v1") && pj_is(s[3], "projects") &&
+      s[4].len > 0U && rp->custom_method.len == 0U) {
+    if (rp->segment_count == 6U) return pj_known_emulator_resource(s[5]);
+    if (rp->segment_count == 8U && pj_is(s[5], "tenants") && s[6].len > 0U) return pj_known_emulator_resource(s[7]);
+    return false;
   }
   return false;
 }

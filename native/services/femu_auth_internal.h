@@ -469,6 +469,7 @@ typedef struct {
   uint8_t mode; /* 0 = off, 1 = observe, 2 = enforce */
   uint64_t default_quota_per_hour;
   uint64_t max_tracked_buckets;
+  uint64_t generation;
   bool has_temporary;
   uint64_t temp_quota;
   femu_i128_t temp_start;
