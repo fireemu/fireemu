@@ -947,8 +947,8 @@ static void finish_relay(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a) 
   const char *content_type = k_json_type;
   char ct[256];
   if (f->kind == UI_FWD_STORAGE || download) {
-    /* Reference `storage`: the port's own headers, a download saved rather than rendered. */
-    for (size_t i = 0U; i < a->header_count; i++) {
+    /* Reference `storage`: the port's own headers (capped at 32 so `h[40]` never overflows). */
+    for (size_t i = 0U; i < a->header_count && n < 32U; i++) {
       if (relayed_header(a->headers[i].name, download)) h[n++] = a->headers[i];
     }
     content_type = NULL;
