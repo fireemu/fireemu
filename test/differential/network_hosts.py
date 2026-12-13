@@ -191,7 +191,57 @@ def main() -> int:
                         print(f"LIVE HOST MISMATCH [{name}] key={k}:\n  native={got_live.get(k)}\n  ref   ={exp_live.get(k)}", file=sys.stderr)
                 return 1
 
-    print(f"network_hosts: {len(config_cases)} config cases + {len(live_policies) * len(hosts)} live Host checks matched Rust")
+        # 3. Execute all rows from verification/pict/network-hosts.tsv against Rust 0.79.3.
+        entry_map = {
+            "none": [],
+            "exact": ["App.Example.COM."],
+            "suffix": [".Corp.Example"],
+            "wildcard": ["*"],
+            "invalid_ip": ["127.0.0.1"],
+            "invalid_syntax": ["http://example.com"],
+        }
+        req_host_map = {
+            "localhost": "localhost:8080",
+            "ipv4": "127.0.0.1:8080",
+            "ipv6": "[::1]:8080",
+            "internal": "host.docker.internal",
+            "single_label": "fireemu",
+            "exact_match": "app.example.com",
+            "suffix_root": "corp.example",
+            "suffix_sub": "api.corp.example",
+            "evil_com": "evil.com",
+            "bad_port": "evil.com:99999",
+        }
+        with TABLE.open(encoding="utf-8") as fh:
+            pict_rows = list(csv.DictReader(fh, delimiter="\t"))
+        pict_groups: dict[tuple[str, str], list[str]] = {}
+        for row in pict_rows:
+            key = (row["AllowNonLoopback"], row["AllowedEntry"])
+            pict_groups.setdefault(key, []).append(req_host_map[row["RequestHost"]])
+        for gidx, ((anl, ae), g_hosts) in enumerate(sorted(pict_groups.items())):
+            cfg: dict = {"schemaVersion": 1, "network": {"allowNonLoopbackHosts": anl == "true"}}
+            if entry_map[ae]:
+                cfg["network"]["allowedHosts"] = entry_map[ae]
+            if ae in ("invalid_ip", "invalid_syntax"):
+                got = run_show(native, cfg, tdir / f"pict-cfg-n{gidx}")
+                exp = run_show(reference, cfg, tdir / f"pict-cfg-r{gidx}")
+                if got != exp:
+                    print(f"PICT CONFIG MISMATCH [{anl}/{ae}]:\n  native={got}\n  ref   ={exp}", file=sys.stderr)
+                    return 1
+            else:
+                uniq_hosts = list(dict.fromkeys(g_hosts))
+                got_live = run_live_checks(native, cfg, uniq_hosts, tdir / f"pict-n-{gidx}")
+                exp_live = run_live_checks(reference, cfg, uniq_hosts, tdir / f"pict-r-{gidx}")
+                if got_live != exp_live:
+                    for k in sorted(set(got_live) | set(exp_live)):
+                        if got_live.get(k) != exp_live.get(k):
+                            print(f"PICT LIVE MISMATCH [{anl}/{ae}] host={k}:\n  native={got_live.get(k)}\n  ref   ={exp_live.get(k)}", file=sys.stderr)
+                    return 1
+
+    print(
+        f"network_hosts: {len(config_cases)} config cases + {len(live_policies) * len(hosts)} boundary live checks "
+        f"+ {len(pict_rows)} PICT rows matched Rust"
+    )
     return 0
 
 
