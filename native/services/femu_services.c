@@ -19783,10 +19783,23 @@ static void listen_target_clear(listen_target_t *t) {
   memset(t, 0, sizeof(*t));
 }
 
-void femu_services_listen_stream_set_opened(femu_grpc_listen_stream_t *ls, femu_i128_t opened_at) {
+void femu_services_listen_stream_open(femu_services_t *svc,
+                                      femu_grpc_listen_stream_t *ls,
+                                      femu_slice_t auth_header,
+                                      femu_slice_t default_project,
+                                      femu_i128_t opened_at,
+                                      femu_arena_t *arena) {
   if (ls == NULL) return;
   ls->opened_at = opened_at;
   ls->has_opened_at = true;
+  if (svc != NULL && !ls->webchannel && auth_header.len > 0U && arena != NULL) {
+    femu_cel_auth_t auth;
+    bool admin_bypass = false;
+    femu_svc_err_t auth_err = FEMU_SVC_OK;
+    if (fs_extract_bearer(svc, auth_header, default_project, opened_at, arena, &auth, &admin_bypass, &auth_err, NULL)) {
+      ls->is_end_user = femu_listen_is_end_user_grpc(ls->webchannel, auth.present, admin_bypass);
+    }
+  }
 }
 
 bool femu_services_listen_stream_is_end_user(const femu_grpc_listen_stream_t *ls) {
@@ -19797,8 +19810,8 @@ bool femu_services_listen_stream_deadline_reached(const femu_services_t *svc,
                                                   const femu_grpc_listen_stream_t *ls,
                                                   femu_i128_t now) {
   if (svc == NULL || ls == NULL) return false;
-  if (!svc->profile.listen_stream_lifetime_one_hour || !femu_services_listen_stream_is_end_user(ls) ||
-      !ls->has_opened_at) {
+  if (svc->rules_disabled || !svc->profile.listen_stream_lifetime_one_hour ||
+      !femu_services_listen_stream_is_end_user(ls) || !ls->has_opened_at) {
     return false;
   }
   femu_i128_t deadline;

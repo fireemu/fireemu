@@ -1650,7 +1650,16 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
 
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
       femu_slice_eq(p, femu_slice_from_cstr("/v1/firestore/listen:expire"))) {
-    if (srv->firestore_listen_fd < 0) {
+    if (req->body.len > 0U) {
+      femu_arena_reset_state(&srv->scratch_arena);
+      femu_json_val_t parsed;
+      if (femu_json_parse(req->body, &srv->scratch_arena, &parsed) != FEMU_JSON_OK) {
+        send_http1_json(srv, c, 400U, "Bad Request",
+                        "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}", ka);
+        return;
+      }
+    }
+    if (srv->firestore_listen_fd < 0 || srv->services.rules_disabled) {
       send_http1_json(
           srv, c, 409U, "Conflict",
           "{\"error\":{\"code\":409,\"message\":\"FAILED_PRECONDITION : no Firestore Security Rules enforcer runs (rules.executionMode is disabled or Firestore is not selected), so no end-user Listen stream is held\"}}",
@@ -3417,7 +3426,11 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
         send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INTERNAL, "Out of memory");
         return c->active;
       }
-      femu_services_listen_stream_set_opened(st->listen_state, femu_vclock_sample(&srv->clock, os_monotonic_ns()));
+      femu_arena_reset_state(&srv->scratch_arena);
+      femu_services_listen_stream_open(&srv->services, st->listen_state,
+                                       femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len),
+                                       femu_slice_from_cstr(srv->project_id),
+                                       femu_vclock_sample(&srv->clock, os_monotonic_ns()), &srv->scratch_arena);
     } else {
       st->write_state = femu_services_write_stream_create(&srv->services);
       if (st->write_state == NULL) {
@@ -4600,6 +4613,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   srv->services.storage_bucket_project_ctx = srv;
   /* Rules from the configuration are in force before the ready file says the server is up. */
   uint32_t rules_line = 0U, rules_col = 0U;
+  srv->services.rules_disabled = cfg->rules_disabled;
   if ((cfg->firestore_rules.len > 0U &&
        femu_services_set_rules(&srv->services, cfg->firestore_rules, &rules_line, &rules_col) != FEMU_CEL_OK) ||
       (cfg->storage_rules.len > 0U &&

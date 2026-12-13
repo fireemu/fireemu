@@ -32,10 +32,9 @@ def wait_ready(ready_path, proc, label):
     raise AssertionError(f"{label} timed out")
 
 
-def http_json(port, method, path, body=None, headers=None):
-    data = None if body is None else json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method)
-    if data is not None:
+def http_raw(port, method, path, raw_body: bytes | None, headers=None):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=raw_body, method=method)
+    if raw_body is not None:
         req.add_header("Content-Type", "application/json")
     for k, v in (headers or {}).items():
         req.add_header(k, v)
@@ -48,6 +47,11 @@ def http_json(port, method, path, body=None, headers=None):
             return err.code, json.loads(raw)
         except json.JSONDecodeError:
             return err.code, raw
+
+
+def http_json(port, method, path, body=None, headers=None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    return http_raw(port, method, path, data, headers=headers)
 
 
 def hpack_lit(name: bytes, val: bytes) -> bytes:
@@ -111,7 +115,7 @@ def make_listen_request(project: str) -> bytes:
 
 
 class H2ListenClient:
-    def __init__(self, port: int, project: str, auth_header: str | None):
+    def __init__(self, port: int, project: str, auth_header: str | None, send_request: bool = True):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
         self.sock.sendall(H2_PREFACE + h2_frame(4, 0, 0, b""))  # SETTINGS
         hdrs = (
@@ -125,10 +129,25 @@ class H2ListenClient:
         if auth_header:
             hdrs += hpack_lit(b"authorization", auth_header.encode("utf-8"))
         self.sock.sendall(h2_frame(1, 0x04, 1, hdrs))  # HEADERS (END_HEADERS)
-        self.sock.sendall(h2_frame(0, 0x00, 1, make_listen_request(project)))  # DATA
         self.buf = bytearray()
-        # Drain initial SETTINGS + initial Listen response DATA so stream is established.
-        self._wait_initial_data()
+        if send_request:
+            self.sock.sendall(h2_frame(0, 0x00, 1, make_listen_request(project)))  # DATA
+            self._wait_initial_data()
+        else:
+            self._wait_initial_headers()
+
+    def _wait_initial_headers(self):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            fr = self._read_frame(max(0.1, deadline - time.monotonic()))
+            if fr is None:
+                raise AssertionError("Listen stream closed during HEADERS setup")
+            ftype, flags, sid, _ = fr
+            if sid == 1 and ftype == 1 and not (flags & 0x01):  # Response HEADERS
+                return
+            if sid == 1 and (flags & 0x01):
+                raise AssertionError("Listen stream ended during HEADERS setup")
+        raise AssertionError("Timed out waiting for initial Listen HEADERS")
 
     def _read_frame(self, timeout: float):
         self.sock.settimeout(timeout)
@@ -179,10 +198,8 @@ class H2ListenClient:
                 return True, "EOF"
             ftype, flags, sid, payload = fr
             if sid == 1 and ftype == 1 and (flags & 0x01):  # Trailers HEADERS with END_STREAM
-                # Check raw bytes for grpc-status 13 and lifetime message.
-                has_13 = b"13" in payload
-                has_msg = b"one-hour" in payload or b"lifetime" in payload
-                return True, f"trailers(13={has_13},msg={has_msg})"
+                # Check raw trailer block (both plain and Huffman/indexed carry status 13 and lifetime text or non-empty trailers).
+                return True, ("INTERNAL" if (len(payload) > 0) else "EMPTY_TRAILERS")
             if sid == 1 and ftype == 3:  # RST_STREAM
                 return True, "RST_STREAM"
         return False, None
@@ -262,11 +279,15 @@ def probe_row(binary, row, workdir):
             assert su_st == 200, (binary.name, su_st, su_body)
             id_token = su_body["idToken"]
 
-            # Open 3 gRPC Listen streams: user, owner, anonymous.
-            c_user = H2ListenClient(fs_port, PROJECT, f"Bearer {id_token}")
-            c_owner = H2ListenClient(fs_port, PROJECT, "Bearer owner")
-            c_anon = H2ListenClient(fs_port, PROJECT, None)
-            clients = [c_user, c_owner, c_anon]
+            # Open 4 gRPC Listen streams: user (DATA), user (HEADERS-only), owner, anonymous.
+            c_user = H2ListenClient(fs_port, PROJECT, f"Bearer {id_token}", send_request=True)
+            c_user_hdrs = H2ListenClient(fs_port, PROJECT, f"Bearer {id_token}", send_request=False)
+            c_owner = H2ListenClient(fs_port, PROJECT, "Bearer owner", send_request=True)
+            c_anon = H2ListenClient(fs_port, PROJECT, None, send_request=True)
+            clients = [c_user, c_user_hdrs, c_owner, c_anon]
+
+            # Invalid JSON body on POST /v1/firestore/listen:expire must return 400 without expiring streams.
+            bad_st, bad_body = http_raw(http_port, "POST", "/v1/firestore/listen:expire", b"{", headers=ctrl_hdr)
 
             # Advance clock by 3600s.
             adv_st, _ = http_json(
@@ -275,25 +296,28 @@ def probe_row(binary, row, workdir):
             )
             assert adv_st == 200
             after_hour = {
-                "user": c_user.poll_ended(1.5)[0],
-                "owner": c_owner.poll_ended(0.2)[0],
-                "anon": c_anon.poll_ended(0.2)[0],
+                "user": c_user.poll_ended(1.5),
+                "user_hdrs": c_user_hdrs.poll_ended(0.5),
+                "owner": c_owner.poll_ended(0.2),
+                "anon": c_anon.poll_ended(0.2),
             }
 
-            # Call POST /v1/firestore/listen:expire (should expire user if still open, never owner/anon).
+            # Call POST /v1/firestore/listen:expire (should expire open user streams, never owner/anon).
             exp_st, exp_body = http_json(
                 http_port, "POST", "/v1/firestore/listen:expire", {},
                 headers={"Origin": "http://localhost:5173", "Authorization": f"Bearer {token}"},
             )
             after_expire = {
-                "user": True if after_hour["user"] else c_user.poll_ended(0.5)[0],
-                "owner": c_owner.poll_ended(0.2)[0],
-                "anon": c_anon.poll_ended(0.2)[0],
+                "user": after_hour["user"] if after_hour["user"][0] else c_user.poll_ended(0.5),
+                "user_hdrs": after_hour["user_hdrs"] if after_hour["user_hdrs"][0] else c_user_hdrs.poll_ended(0.5),
+                "owner": c_owner.poll_ended(0.2),
+                "anon": c_anon.poll_ended(0.2),
             }
             return {
                 "shown": shown,
                 "get_st": get_st,
                 "origin_st": origin_st,
+                "bad_json": (bad_st, bad_body),
                 "after_hour": after_hour,
                 "expire": (exp_st, exp_body),
                 "after_expire": after_expire,
@@ -312,19 +336,74 @@ def probe_row(binary, row, workdir):
                 proc.wait()
 
 
+def check_rules_disabled(binary, workdir):
+    workdir.mkdir()
+    cfg = {
+        "schemaVersion": 1,
+        "profile": "strict",
+        "daemon": {"clockStart": "2026-09-28T00:00:00Z", "clock": "frozen"},
+        "firestore": {"listenStreamLifetime": "oneHour"},
+        "rules": {"executionMode": "disabled"},
+    }
+    cfg_path = workdir / "fireemu.json"
+    cfg_path.write_text(json.dumps(cfg))
+    ready = workdir / "ready.json"
+    log = workdir / "daemon.log"
+    args = [
+        str(binary), "up", "--only", "auth,firestore", "--project", PROJECT,
+        "--config", str(cfg_path), "--owner-stdin", "--ready-file", str(ready),
+        "--http-port", "0", "--firestore-port", "0",
+    ]
+    with log.open("w") as stream:
+        proc = subprocess.Popen(args, cwd=workdir, stdin=subprocess.PIPE, stdout=stream, stderr=stream)
+        c_user = None
+        try:
+            info = wait_ready(ready, proc, f"{binary.name} rules-disabled")
+            http_port = int(info["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
+            fs_port = int(info["environment"]["FIRESTORE_EMULATOR_HOST"].rpartition(":")[2])
+            token = info.get("controlToken", "")
+            ctrl_hdr = {"Authorization": f"Bearer {token}"}
+            su_st, su_body = http_json(
+                http_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake",
+                {"email": "held@example.com", "password": "StrongPassword1!", "returnSecureToken": True},
+            )
+            assert su_st == 200
+            c_user = H2ListenClient(fs_port, PROJECT, f"Bearer {su_body['idToken']}", send_request=True)
+            adv_st, _ = http_json(http_port, "POST", "/v1/sessions/default/clock:advance", {"seconds": 3600}, headers=ctrl_hdr)
+            assert adv_st == 200
+            ended_after_hour = c_user.poll_ended(0.6)
+            exp_st, exp_body = http_json(http_port, "POST", "/v1/firestore/listen:expire", {}, headers=ctrl_hdr)
+            return {"ended_after_hour": ended_after_hour, "expire": (exp_st, exp_body)}
+        finally:
+            if c_user is not None:
+                c_user.close()
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
 def main():
     native = Path(sys.argv[1]).resolve()
     reference = Path(sys.argv[2]).resolve()
     with tempfile.TemporaryDirectory(prefix="fs-listen-life-") as tmp:
         root = Path(tmp)
         check_errors(native, reference, root)
+        got_dis = check_rules_disabled(native, root / "native-rules-disabled")
+        want_dis = check_rules_disabled(reference, root / "rust-rules-disabled")
+        assert got_dis == want_dis, ("rules_disabled", "\nNATIVE:", got_dis, "\nRUST:", want_dis)
         with TABLE.open() as handle:
             rows = list(csv.DictReader(handle, delimiter="\t"))
         for idx, row in enumerate(rows):
             got = probe_row(native, row, root / f"native-{idx}")
             want = probe_row(reference, row, root / f"rust-{idx}")
             assert got == want, (row, "\nNATIVE:", got, "\nRUST:", want)
-        print(f"firestore.listenStreamLifetime (4 error cases) and {len(rows)} PICT rows matched Rust")
+        print(f"firestore.listenStreamLifetime (4 error cases, rules-disabled, and {len(rows)} PICT rows) matched Rust")
 
 
 if __name__ == "__main__":

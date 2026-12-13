@@ -765,7 +765,19 @@ static bool read_rules(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (!check_known(c, "rules", r, k_rules_keys, COUNT_OF(k_rules_keys))) return false;
   const femu_json_val_t *source = member(r, "source");
   if (source != NULL && !read_path(c, "rules.source", source, c->cfg->rules_source)) return false;
-  static const char *const k_read[] = {"source"};
+  const femu_json_val_t *exec_mode = member(r, "executionMode");
+  if (exec_mode != NULL && exec_mode->kind == FEMU_JSON_STRING) {
+    if (femu_slice_eq(exec_mode->u.str_val, femu_slice_from_cstr("disabled"))) {
+      c->cfg->rules_disabled = true;
+    } else if (!femu_slice_eq(exec_mode->u.str_val, femu_slice_from_cstr("native")) &&
+               !femu_slice_eq(exec_mode->u.str_val, femu_slice_from_cstr("admin-bypass"))) {
+      char quoted[256];
+      debug_quote(exec_mode->u.str_val, quoted, sizeof(quoted));
+      return cfg_fail(c, "rules.executionMode %s is declared but not implemented; use \"native\" or \"disabled\"",
+                      quoted);
+    }
+  }
+  static const char *const k_read[] = {"source", "executionMode"};
   note_unimplemented(c, "rules", r, k_read, COUNT_OF(k_read));
   return true;
 }

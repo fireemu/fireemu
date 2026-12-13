@@ -99,6 +99,7 @@ typedef struct {
   const unsigned *appcheck_targets; /* Daemon's selected App Check targets; NULL keeps embedded defaults. */
   const femu_profile_t *profile;    /* The compatibility profile (`NULL` = the emulator profile); copied */
   femu_slice_t firestore_rules;     /* Security Rules loaded before the server is ready (empty = none) */
+  bool rules_disabled;              /* `rules.executionMode == "disabled"` */
   femu_slice_t storage_rules;       /* Storage's own ruleset loaded likewise (empty = none) */
   const struct femu_storage_settings *storage_settings; /* The configuration's `storage` settings, borrowed (`NULL` = defaults) */
   /* Connections the shared ports (control, data, Functions, Storage) hold at once (`0` = FEMU_SERVER_MAX_CONNS, at
