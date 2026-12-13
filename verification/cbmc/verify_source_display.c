@@ -10,6 +10,11 @@ void proof_source_display(void) {
   assert(femu_function_timer_rows(isolated, array) == (requested && !custom && array));
   if (custom) assert(!isolated);
   else assert(isolated == requested);
+  bool waiting = nondet_bool();
+  assert(femu_function_wait_recovery(requested, custom, waiting) == (isolated && !waiting));
+  bool supervisor = nondet_bool(), started = nondet_bool(), alive = nondet_bool();
+  bool available = femu_function_alive(supervisor, started, alive);
+  assert(available == (supervisor && !(started && !alive)));
   bool inspection = nondet_bool();
   bool text = nondet_bool();
   bool check_path = !femu_source_from_document(inspection, text);

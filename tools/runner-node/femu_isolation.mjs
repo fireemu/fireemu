@@ -239,7 +239,7 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
           upstream.on("error", () => res.destroy());
           upstream.pipe(res);
         });
-        proxy.on("error", () => res.headersSent ? res.destroy() : res.writeHead(502).end());
+        proxy.on("error", () => res.headersSent ? res.destroy() : res.writeHead(502, { "content-type": "text/plain; charset=utf-8" }).end("malformed response from the functions runner"));
         res.once("close", () => proxy.destroy());
         req.pipe(proxy);
       } catch {
