@@ -6,21 +6,25 @@
 #include <stdint.h>
 #include "pal.h"
 
-/* A read timestamp does not suppress the empty source diagnostic. */
-static inline bool femu_pipeline_selector_blocks(bool transaction, bool read_time, size_t stages)
-  _ensures(return == (transaction || (read_time && stages > 0)))
+/* The reference normalizes in sorted key order, skipping nulls. The snake_case alias sorts last. */
+static inline uint32_t femu_pipeline_option_spelling(bool json, bool proto)
+  _ensures((return == 2) == proto)
+  _ensures((return == 1) == (json && !proto))
+  _ensures((return == 0) == (!json && !proto))
 {
-  return transaction || (read_time && stages != 0U);
+  if (proto) return 2U;
+  return json ? 1U : 0U;
 }
 
-static inline uint32_t femu_pipeline_option_error(bool database_matches, bool selector, bool commit)
+/* A read timestamp is not a transaction selector for auto-commit. */
+static inline uint32_t femu_pipeline_option_error(bool database_matches, bool transaction, bool commit)
   _ensures(!database_matches ==> return == 1)
-  _ensures(database_matches && selector ==> return == 2)
-  _ensures(database_matches && !selector && commit ==> return == 3)
-  _ensures(database_matches && !selector && !commit ==> return == 0)
+  _ensures(database_matches && transaction ==> return == 2)
+  _ensures(database_matches && !transaction && commit ==> return == 3)
+  _ensures(database_matches && !transaction && !commit ==> return == 0)
 {
   if (!database_matches) return 1U;
-  if (selector) return 2U;
+  if (transaction) return 2U;
   return commit ? 3U : 0U;
 }
 
