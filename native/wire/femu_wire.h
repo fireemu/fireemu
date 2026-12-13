@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "femu_arena.h"
+#include "femu_host_guard.h"
 #include "femu_slice.h"
 #include "pal.h"
 
@@ -223,6 +224,14 @@ femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
                                             bool allow_single_label_host,
                                             bool accept_chunked,
                                             femu_http1_req_t *out_req);
+
+/* As `femu_http1_parse_request_ex`, using a full `femu_host_policy_t` (`network.allowedHosts` +
+ * `network.allowNonLoopbackHosts`). When `policy == NULL`, only default names/IPs are admitted. */
+femu_wire_err_t femu_http1_parse_request_with_policy(femu_slice_t buf,
+                                                     size_t max_body_bytes,
+                                                     const femu_host_policy_t *host_policy,
+                                                     bool accept_chunked,
+                                                     femu_http1_req_t *out_req);
 
 /* Decode chunked framing that `femu_http1_parse_request_ex` accepted into `dst` (at least `chunked_decoded_len`
  * bytes; may be `raw.ptr` itself to decode in place). Returns the decoded length, 0 for framing that does not

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "femu_clock.h"
+#include "femu_host_guard.h"
 #include "femu_scheduler_config.h"
 #include "femu_json.h"
 #include "femu_profile.h"
@@ -104,6 +105,10 @@ typedef struct {
   /* `storage.buckets`, `publicBuckets`, `defaultBucket`, `cors` and `signedUrlKeys` (`femu_storage_config.h`), owned;
    * `NULL` when the configuration sets none of them. The key files are read by `femu_storage_settings_load_keys`. */
   struct femu_storage_settings *storage_settings;
+
+  /* `network.allowNonLoopbackHosts` and `network.allowedHosts` (DNS-rebinding Host guard). */
+  bool allow_non_loopback_hosts;
+  femu_host_policy_t host_policy;
 
   /* Owns the Auth settings `profile` points at (`daemon.authProjectNumbers`, `auth.apiKeys`,
    * `auth.customTokenSigners`); `NULL` when the configuration declares none. */
