@@ -1075,6 +1075,14 @@ malformed:
   ws_malformed(ws);
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+bool femu_test_fail_ws_handshake;
+#endif
+
+bool femu_rtdb_ws_failed(const ws_t *ws) {
+  return ws->failed;
+}
+
 ws_t *femu_rtdb_ws_open(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t host, int64_t now,
                         femu_rtdb_ws_send_t send, void *ctx) {
   if (!db || !send || ns.len > FEMU_RTDB_NAMESPACE_MAX_BYTES) return NULL;
@@ -1098,7 +1106,12 @@ ws_t *femu_rtdb_ws_open(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t host, 
   for (size_t i = 0; i < 32; i++) session[i] = alphabet[femu_rtdb_split_mix(&db->sessions) % 62U];
   snprintf(prefix, sizeof(prefix), "{\"t\":\"c\",\"d\":{\"t\":\"h\",\"d\":{\"ts\":%lld,\"v\":\"5\",\"h\":", (long long)now);
   ws_text_t out = {0};
-  bool ok = ws_append(&out, prefix) && ws_quote(&out, host.ptr, host.len) &&
+  bool fail_alloc = false;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  fail_alloc = femu_test_fail_ws_handshake;
+  femu_test_fail_ws_handshake = false;
+#endif
+  bool ok = !fail_alloc && ws_append(&out, prefix) && ws_quote(&out, host.ptr, host.len) &&
             ws_append(&out, ",\"s\":\"") && ws_append(&out, session) && ws_append(&out, "\"}}}");
   ws_flush(ws, &out, ok);
   return ws;

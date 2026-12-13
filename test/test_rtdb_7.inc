@@ -1921,6 +1921,19 @@ static const char *rt_lp_read(int peer, const char *expected) {
   return found + strlen(expected);
 }
 
+extern bool femu_test_fail_reply_alloc, femu_test_fail_lp_append, femu_test_fail_ws_handshake;
+
+static int rt_lp_connect(femu_server_t *srv, size_t index) {
+  int pair[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  CHECK(fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0 && fcntl(pair[1], F_SETFL, O_NONBLOCK) == 0);
+  femu_conn_t *c = &srv->conns[index];
+  CHECK(!c->active);
+  *c = (femu_conn_t){.active = true, .fd = pair[0], .gen = c->gen + 1, .product_port = FEMU_PRODUCT_DATABASE + 1U};
+  CHECK(femu_product_port_on_accept(srv, c, FEMU_PRODUCT_DATABASE));
+  return pair[1];
+}
+
 static FEMU_TEST_NOINLINE void test_rtdb_lp_port(void) {
   const uint32_t max = ((FEMU_RTDB_WS_LIMIT + 2U) / 3U) * 4U;
   CHECK(femu_rtdb_lp_fits(max, 0, 65535U) && femu_rtdb_lp_fits(1, max - 1, 0));
@@ -1940,17 +1953,8 @@ static FEMU_TEST_NOINLINE void test_rtdb_lp_port(void) {
   srv.max_conns = 2;
   femu_product_port_set_clock(si_clock);
   g_si_now = 1000U;
-  for (size_t i = 0; i < 2; i++) {
-    int pair[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-    CHECK(fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0 && fcntl(pair[1], F_SETFL, O_NONBLOCK) == 0);
-    peers[i] = pair[1];
-    conns[i].active = true;
-    conns[i].fd = pair[0];
-    conns[i].gen = 1;
-    conns[i].product_port = (uint8_t)(port + 1U);
-    CHECK(srv.product_ctx[port] && femu_product_port_on_accept(&srv, &conns[i], port));
-  }
+  CHECK(srv.product_ctx[port]);
+  for (size_t i = 0; i < 2; i++) peers[i] = rt_lp_connect(&srv, i);
   rt_lp_get(&srv, 0, peers[0], "start=t&cb=007&v=5&ns=demo-test");
   const char *body = rt_lp_read(peers[0], "pLPCommand7");
   const char *start = strstr(body, "pLPCommand('start','1','");
@@ -1991,19 +1995,77 @@ static FEMU_TEST_NOINLINE void test_rtdb_lp_port(void) {
   CHECK(sscanf(start, "%10[0-9A-Za-z]", pw) == 1);
   snprintf(query, sizeof(query), "id=3&pw=%s", pw);
   rt_lp_get(&srv, 0, peers[0], query);
-  femu_server_close_conn(&srv, &conns[0]);
-  femu_rtdb_product_ops.on_tick(&srv, srv.product_ctx[port], UINT64_MAX - 5000U);
   if (!conns[1].active) {
     close(peers[1]);
-    int pair[2];
-    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-    CHECK(fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0 && fcntl(pair[1], F_SETFL, O_NONBLOCK) == 0);
-    peers[1] = pair[1];
-    conns[1] = (femu_conn_t){.active = true, .fd = pair[0], .gen = 2, .product_port = (uint8_t)(port + 1U)};
-    CHECK(femu_product_port_on_accept(&srv, &conns[1], port));
+    peers[1] = rt_lp_connect(&srv, 1);
+  }
+  rt_lp_get(&srv, 1, peers[1], "start&v=5&ns=demo-test");
+  start = rt_lp_read(peers[1], "pLPCommand('start','4','");
+  CHECK(sscanf(start, "%10[0-9A-Za-z]", pw) == 1);
+  snprintf(query, sizeof(query), "id=4&pw=%s&seg0=0&ts0=1&d0=eyJ0IjoiZCIsImQiOnsiciI6MSwiYSI6InEiLCJiIjp7InAiOiJ4IiwiaCI6IiJ9fX0.", pw);
+  rt_lp_get(&srv, 1, peers[1], query);
+  rt_lp_read(peers[1], "pRTLPCB(1,[");
+  snprintf(query, sizeof(query), "id=4&pw=%s", pw);
+  rt_lp_get(&srv, 0, peers[0], query);
+  g_si_now += 90000U;
+  femu_product_port_tick(&srv);
+  rt_lp_read(peers[0], "<!-- -->");
+  CHECK(conns[0].active);
+  close(peers[1]);
+  peers[1] = rt_lp_connect(&srv, 1);
+  char put[] = "PUT /x.json?ns=demo-test HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n8";
+  for (unsigned i = 0; i < 2; i++) {
+    if (i) {
+      rt_lp_get(&srv, 0, peers[0], query);
+      femu_test_fail_reply_alloc = true;
+      put[sizeof(put) - 2] = '9';
+    }
+    CHECK(write(peers[1], put, sizeof(put) - 1) == (ssize_t)sizeof(put) - 1);
+    femu_product_port_on_readable(&srv, &conns[1]);
+    rt_lp_read(peers[1], "200 OK");
+    if (!i) {
+      CHECK(strstr(rt_lp_read(peers[0], "pRTLPCB(2,["), "\"d\":8"));
+    } else {
+      CHECK(!conns[0].active && !femu_test_fail_reply_alloc);
+      rt_lp_get(&srv, 1, peers[1], query);
+      CHECK(strstr(rt_lp_read(peers[1], "pRTLPCB(3,["), "\"d\":9"));
+    }
+  }
+  /* Observe the idle session without refreshing its activity time. */
+  char pending[384];
+  snprintf(pending, sizeof(pending), "%s&seg0=1&ts0=1&d0=eyJ0IjoiZCIsImQiOnsiciI6MiwiYSI6Im8iLCJiIjp7InAiOiJ4IiwiZCI6N319fQ..", query);
+  rt_lp_get(&srv, 1, peers[1], pending);
+  rt_lp_read(peers[1], "pRTLPCB(4,[");
+  rt_lp_get(&srv, 1, peers[1], query);
+  femu_server_close_conn(&srv, &conns[1]);
+  close(peers[1]);
+  peers[1] = rt_lp_connect(&srv, 1);
+  g_si_now += 99999U;
+  for (unsigned i = 0; i < 2; i++) {
+    g_si_now += i;
+    femu_rtdb_product_ops.on_tick(&srv, srv.product_ctx[port], si_clock());
+    CHECK(write(peers[1], get, sizeof(get) - 1) == (ssize_t)sizeof(get) - 1);
+    femu_product_port_on_readable(&srv, &conns[1]);
+    rt_lp_read(peers[1], i ? "\r\n\r\n7" : "\r\n\r\n9");
   }
   rt_lp_get(&srv, 1, peers[1], query);
   rt_lp_read(peers[1], "pLPCommand('close');");
+  rt_lp_get(&srv, 1, peers[1], "start&v=5");
+  start = rt_lp_read(peers[1], "pLPCommand('start','5','");
+  CHECK(sscanf(start, "%10[0-9A-Za-z]", pw) == 1);
+  /* Fill both branches, ignore duplicate data and close the gap with segment zero. */
+  snprintf(query, sizeof(query), "id=5&pw=%s&seg0=1&ts0=4&d0=YyIsImQi&seg1=3&ts1=4&d1=InAifX0.&seg2=2&ts2=4&d2=OnsidCI6&seg3=1&ts3=4&d3=ignored", pw);
+  rt_lp_get(&srv, 1, peers[1], query);
+  close(peers[0]);
+  peers[0] = rt_lp_connect(&srv, 0);
+  femu_test_fail_lp_append = true;
+  snprintf(query, sizeof(query), "id=5&pw=%s&seg0=0&ts0=4&d0=eyJ0Ijoi&seg1=4&ts1=1&d1=eyJ0IjoiYyIsImQiOnsidCI6InAifX0.", pw);
+  rt_lp_get(&srv, 0, peers[0], query);
+  rt_lp_read(peers[1], "pRTLPCB(1,[]);");
+  rt_lp_read(peers[0], "pRTLPCB(2,[{\"t\":\"c\",\"d\":{\"t\":\"o\",\"d\":null}}]);");
+  femu_test_fail_ws_handshake = true;
+  rt_lp_get(&srv, 1, peers[1], "start&v=5");
+  CHECK(!strstr(rt_lp_read(peers[1], "500 Internal Server Error"), "pRTLPCB("));
   for (size_t i = 0; i < 2; i++) {
     if (conns[i].active) femu_server_close_conn(&srv, &conns[i]);
     close(peers[i]);

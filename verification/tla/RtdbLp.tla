@@ -16,12 +16,15 @@ Push == /\ pushed < 3 /\ pushed' = pushed + 1 /\ held' = FALSE
         /\ next' = next + (IF held THEN 1 ELSE 0)
         /\ delivered' = delivered + (IF held THEN 1 ELSE 0)
         /\ UNCHANGED <<live, age, applied>>
+FailedPush == /\ held /\ pushed < 3 /\ held' = FALSE
+              /\ pushed' = pushed + 1 /\ queued' = queued + 1
+              /\ UNCHANGED <<live, next, delivered, applied, sent, age>>
 Tick == /\ age < 2 /\ age' = age + 1
         /\ UNCHANGED <<live, held, next, delivered, applied, queued, pushed, sent>>
 Close == /\ live' = FALSE /\ held' = FALSE /\ applied' = applied + 1 /\ queued' = 0
          /\ UNCHANGED <<next, delivered, pushed, sent, age>>
 Expired == IF held THEN age >= 1 ELSE age >= 2
-Next == \/ live /\ (Close \/ (~Expired /\ (Poll \/ Cancel \/ Push \/ Tick)))
+Next == \/ live /\ (Close \/ (~Expired /\ (Poll \/ Cancel \/ FailedPush \/ Push \/ Tick)))
         \/ ~live /\ UNCHANGED vars
 Safe == /\ next = delivered + 1 /\ applied <= 1 /\ (held => queued = 0)
         /\ (live => pushed = sent + queued)

@@ -1,7 +1,7 @@
 /* The database reactor serializes polls with REST and WebSocket dispatch. A held HTTP request owns no session. */
 typedef femu_rtdb_text_t lp_text_t;
 typedef struct lp_segment {
-  struct lp_segment *next;
+  struct lp_segment *next, *child[2];
   uint64_t number, total;
   size_t len;
   uint8_t bytes[];
@@ -10,7 +10,6 @@ typedef struct lp_segment {
 typedef struct lp_reply {
   struct lp_reply *next;
   femu_conn_ref_t conn;
-  lp_text_t body;
 } lp_reply_t;
 
 typedef struct lp_session {
@@ -19,7 +18,8 @@ typedef struct lp_session {
   femu_rtdb_ws_t *ws;
   uint64_t id, packet, expected, last, reap;
   char password[11];
-  lp_segment_t *waiting, *tail;
+  lp_segment_t *pending, *waiting, *tail;
+  uint64_t contiguous_end;
   uint32_t bytes, count;
   lp_reply_t *held;
   lp_text_t out;
@@ -34,21 +34,18 @@ static bool lp_append(lp_text_t *out, const char *s) {
   return femu_rtdb_text_append(out, (const uint8_t *)s, strlen(s));
 }
 
-static uint64_t lp_now(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (uint64_t)ts.tv_sec * 1000U + (uint64_t)ts.tv_nsec / 1000000U;
-}
-
 static bool lp_packet(lp_session_t *lp, lp_text_t *body) {
   char prefix[48];
   snprintf(prefix, sizeof(prefix), "pRTLPCB(%llu,[", (unsigned long long)lp->packet);
   if (!lp_append(body, prefix) || !femu_rtdb_text_append(body, lp->out.bytes, lp->out.len) ||
       !lp_append(body, "]);\n")) return false;
+  return true;
+}
+
+static void lp_commit(lp_session_t *lp) {
   lp->packet++;
   lp->messages = lp->message_bytes = 0;
   femu_rtdb_text_free(&lp->out);
-  return true;
 }
 
 /* A reply can synchronously dispatch pipelined input. Detach it before leaving the database operation. */
@@ -56,10 +53,16 @@ static void lp_release(lp_session_t *lp, const char *literal) {
   lp_reply_t *reply = lp->held;
   if (!reply) return;
   lp->held = NULL;
-  if (!(literal ? lp_append(&reply->body, literal) : lp_packet(lp, &reply->body))) {
-    lp->closed = true;
-    femu_rtdb_text_free(&reply->body);
+  lp_text_t body = {0};
+  bool ok = literal ? lp_append(&body, literal) : lp_packet(lp, &body);
+  if (ok) ok = femu_product_queue_held(lp->server->srv, reply->conn, lp_script, femu_slice_from_bytes(body.bytes, body.len));
+  femu_rtdb_text_free(&body);
+  if (!ok) {
+    (void)femu_product_close(lp->server->srv, reply->conn);
+    free(reply);
+    return;
   }
+  if (!literal) lp_commit(lp);
   reply->next = lp->server->ready;
   lp->server->ready = reply;
 }
@@ -68,21 +71,32 @@ static void lp_flush(rtdb_server_t *server) {
   while (server->ready) {
     lp_reply_t *reply = server->ready;
     server->ready = reply->next;
-    (void)femu_product_reply(server->srv, reply->conn, 200, "OK", lp_script, NULL, 0,
-                             femu_slice_from_bytes(reply->body.bytes, reply->body.len), true);
-    femu_rtdb_text_free(&reply->body);
+    femu_product_resume_held(server->srv, reply->conn);
     free(reply);
   }
 }
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+bool femu_test_fail_lp_append;
+#endif
 
 static bool lp_send(void *ctx, femu_slice_t frame) {
   lp_session_t *lp = ctx;
   size_t budget = 64U * 1024U * 1024U;
   if (lp->closed) return false;
+  size_t before = lp->out.len;
+  bool fail_append = false;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (lp->messages && femu_test_fail_lp_append) {
+    fail_append = true;
+    femu_test_fail_lp_append = false;
+  }
+#endif
   if ((!lp->answering && lp->messages && (lp->messages >= 1024U || frame.len > budget ||
        lp->message_bytes > budget - frame.len)) ||
       (lp->messages && !lp_append(&lp->out, ",")) ||
-      !femu_rtdb_text_append(&lp->out, frame.ptr, frame.len)) {
+      fail_append || !femu_rtdb_text_append(&lp->out, frame.ptr, frame.len)) {
+    lp->out.len = before;
     lp->closed = true;
     return false;
   }
@@ -90,6 +104,35 @@ static bool lp_send(void *ctx, femu_slice_t frame) {
   lp->message_bytes += frame.len;
   lp_release(lp, NULL);
   return !lp->closed;
+}
+
+/* Each level consumes one low-order bit. Distinct keys diverge within 64 steps. */
+static lp_segment_t **lp_slot(lp_session_t *lp, uint64_t number) {
+  lp_segment_t **slot = &lp->pending;
+  uint64_t bits = number;
+  while (*slot && (*slot)->number != number) {
+    slot = &(*slot)->child[bits & 1U];
+    bits >>= 1;
+  }
+  return slot;
+}
+
+/* A descendant leaf shares the entire prefix of the removed node. */
+static lp_segment_t *lp_take(lp_segment_t **slot) {
+  lp_segment_t *node = *slot;
+  lp_segment_t **leaf = slot;
+  while ((*leaf)->child[0] || (*leaf)->child[1]) {
+    leaf = &(*leaf)->child[(*leaf)->child[0] ? 0 : 1];
+  }
+  lp_segment_t *replacement = *leaf;
+  *leaf = NULL;
+  if (leaf != slot) {
+    replacement->child[0] = node->child[0];
+    replacement->child[1] = node->child[1];
+    node->child[0] = node->child[1] = NULL;
+    *slot = replacement;
+  }
+  return node;
 }
 
 static void lp_free_segments(lp_segment_t *s) {
@@ -109,6 +152,7 @@ static bool lp_dispose_closed(rtdb_server_t *server) {
     rtdb_observation_t obs = {.server = server, .now_ms = now_millis(server->srv)};
     femu_rtdb_rest_observer_t observer = rtdb_observer(&obs);
     femu_rtdb_ws_disconnect(lp->ws, obs.now_ms, &observer);
+    while (lp->pending) free(lp_take(&lp->pending));
     lp_free_segments(lp->waiting);
     femu_rtdb_text_free(&lp->out);
     free(lp);
@@ -201,20 +245,27 @@ static bool lp_decode(lp_segment_t *message) {
 }
 
 static bool lp_insert(lp_session_t *lp, uint64_t number, uint64_t total, femu_slice_t data) {
-  if (number < lp->expected) return true;
-  lp_segment_t **slot = &lp->waiting;
-  if (lp->tail && number > lp->tail->number) slot = &lp->tail->next;
-  while (*slot && (*slot)->number < number) slot = &(*slot)->next;
-  if (*slot && (*slot)->number == number) return true;
+  if (number < lp->contiguous_end) return true;
+  lp_segment_t **slot = lp_slot(lp, number);
+  if (*slot) return true;
   if (data.len > UINT32_MAX || !femu_rtdb_lp_fits(lp->bytes, (uint32_t)data.len, lp->count)) return false;
   lp_segment_t *s = malloc(sizeof(*s) + data.len);
   if (!s) return false;
-  *s = (lp_segment_t){.next = *slot, .number = number, .total = total ? total : 1, .len = data.len};
+  *s = (lp_segment_t){.number = number, .total = total ? total : 1, .len = data.len};
   if (data.len) memcpy(s->bytes, data.ptr, data.len);
-  if (!s->next) lp->tail = s;
   *slot = s;
   lp->count++;
   lp->bytes += (uint32_t)data.len;
+  if (number != lp->contiguous_end) return true;
+  while (*slot) {
+    if (lp->contiguous_end == UINT64_MAX) return false;
+    s = lp_take(slot);
+    if (lp->tail) lp->tail->next = s;
+    else lp->waiting = s;
+    lp->tail = s;
+    lp->contiguous_end++;
+    slot = lp_slot(lp, lp->contiguous_end);
+  }
   return true;
 }
 
@@ -235,11 +286,10 @@ static bool lp_collect(lp_session_t *lp, const femu_rtdb_params_t *params, lp_se
   while (lp->waiting && lp->waiting->number == lp->expected) {
     uint64_t total = lp->waiting->total;
     if (total > UINT64_MAX - lp->expected) return false;
-    if (total > lp->count) break;
+    if (total > lp->contiguous_end - lp->expected) break;
     size_t bytes = 0;
     lp_segment_t *s = lp->waiting;
     for (uint64_t i = 0; i < total; i++, s = s->next) {
-      if (s->number != lp->expected + i) return true;
       bytes += s->len;
     }
     lp_segment_t *message = malloc(sizeof(*message) + bytes);
@@ -300,7 +350,18 @@ static bool lp_frame(lp_text_t *body, femu_slice_t id, femu_slice_t password) {
                          "else if(window.attachEvent)\nwindow.attachEvent('onunload',EnvDisconnect);\n</script></body></html>");
 }
 
-static bool lp_start(rtdb_server_t *server, const femu_rtdb_params_t *params, femu_slice_t host,
+/* The port delays pipelined input until on_request returns. A failed enqueue closes this connection. */
+static bool lp_answer_packet(lp_session_t *lp, femu_conn_ref_t conn, femu_rtdb_response_t *response) {
+  lp_text_t *body = &response->body;
+  if (!lp_packet(lp, body)) return false;
+  bool sent = femu_product_reply(lp->server->srv, conn, 200, "OK", lp_script, NULL, 0,
+                                 femu_slice_from_bytes(body->bytes, body->len), true);
+  femu_rtdb_response_free(response);
+  if (sent) lp_commit(lp);
+  return sent;
+}
+
+static bool lp_start(rtdb_server_t *server, femu_conn_ref_t conn, const femu_rtdb_params_t *params, femu_slice_t host,
                      femu_rtdb_response_t *response) {
   uint8_t ns[FEMU_RTDB_NAMESPACE_MAX_BYTES];
   size_t len;
@@ -330,17 +391,24 @@ static bool lp_start(rtdb_server_t *server, const femu_rtdb_params_t *params, fe
   }
   lp_session_t *lp = calloc(1, sizeof(*lp));
   if (!lp) return false;
-  lp->next = server->polls;
-  server->polls = lp;
   lp->server = server;
-  lp->last = lp_now();
+  lp->last = femu_product_now_ms();
   lp->reap = lp->last + 5000U;
   memcpy(lp->password, password, sizeof(password));
   lp->ws = femu_rtdb_ws_open(server->db, femu_slice_from_bytes(ns, len), host, now_millis(server->srv), lp_send, lp);
-  if (lp->ws) lp->id = femu_rtdb_ws_for_long_polling(lp->ws);
-  snprintf(text, sizeof(text), "pLPCommand('start','%llu','%s');\n", (unsigned long long)lp->id, password);
-  if (!lp->ws || lp->closed || !lp_append(body, text) || !lp_packet(lp, body)) lp->closed = true;
-  return !lp->closed;
+  if (lp->ws && !femu_rtdb_ws_failed(lp->ws)) {
+    lp->id = femu_rtdb_ws_for_long_polling(lp->ws);
+    snprintf(text, sizeof(text), "pLPCommand('start','%llu','%s');\n", (unsigned long long)lp->id, password);
+    if (lp_append(body, text) && lp_answer_packet(lp, conn, response)) {
+      lp->next = server->polls;
+      server->polls = lp;
+      return true;
+    }
+  }
+  femu_rtdb_ws_disconnect(lp->ws, now_millis(server->srv), NULL);
+  femu_rtdb_text_free(&lp->out);
+  free(lp);
+  return response->status == 0;
 }
 
 static bool lp_poll(lp_session_t *lp, femu_conn_ref_t conn, const femu_rtdb_params_t *params, femu_rtdb_response_t *response) {
@@ -351,7 +419,7 @@ static bool lp_poll(lp_session_t *lp, femu_conn_ref_t conn, const femu_rtdb_para
     femu_rtdb_rest_error(response, 400, "Bad Request");
     return true;
   }
-  lp->last = lp_now();
+  lp->last = femu_product_now_ms();
   lp_release(lp, NULL);
   lp->answering = true;
   for (lp_segment_t *m = messages; m && !lp->closed; m = m->next) {
@@ -361,11 +429,7 @@ static bool lp_poll(lp_session_t *lp, femu_conn_ref_t conn, const femu_rtdb_para
   }
   lp->answering = false;
   lp_free_segments(messages);
-  if (lp->messages) {
-    if (lp_packet(lp, &response->body)) return true;
-    lp->closed = true;
-    return false;
-  }
+  if (lp->messages) return lp_answer_packet(lp, conn, response) || response->status == 0;
   if (lp->closed) return lp_append(&response->body, lp_nothing);
   lp_reply_t *reply = calloc(1, sizeof(*reply));
   if (!reply || !femu_product_hold(lp->server->srv, conn, 90000U)) {
@@ -384,7 +448,7 @@ static bool lp_answer(rtdb_server_t *server, femu_conn_ref_t conn, const femu_rt
   response->headers[0].name = "Content-Type";
   response->headers[0].value = lp_script;
   response->header_count = 1;
-  if (femu_rtdb_param(params, "start", NULL)) return lp_start(server, params, host, response);
+  if (femu_rtdb_param(params, "start", NULL)) return lp_start(server, conn, params, host, response);
   femu_slice_t id = {0}, password = {0};
   femu_rtdb_param(params, "id", &id);
   bool has_pw = femu_rtdb_param(params, "pw", &password);
