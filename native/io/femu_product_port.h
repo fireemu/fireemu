@@ -106,6 +106,11 @@ bool femu_product_reply(femu_server_t *srv, femu_conn_ref_t conn, uint16_t statu
                         const char *content_type, const femu_http_header_t *headers, size_t header_count,
                         femu_slice_t body, bool keep_alive);
 
+/* Queue a held answer during dispatch, then resume pipelined input once the caller has committed its state. */
+bool femu_product_queue_held(femu_server_t *srv, femu_conn_ref_t conn, const char *type, femu_slice_t body);
+void femu_product_resume_held(femu_server_t *srv, femu_conn_ref_t conn);
+uint64_t femu_product_now_ms(void);
+
 /* Holds the current request (call from `on_request`, then return FEMU_PRODUCT_HELD); `hold_ms` 0 = the port's. */
 bool femu_product_hold(femu_server_t *srv, femu_conn_ref_t conn, uint32_t hold_ms);
 

@@ -2,8 +2,9 @@
  * database_rules.rs `credentials`): the daemon's options, and HTTP in and out around `femu_rtdb_rest_handle`.
  *
  * The Host and Origin guards and the body limit are the
- * product port's (femu_product_port.c). Only long polling (`/.lp`) still uses the interim refusal. */
+ * product port's (femu_product_port.c). */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -11,6 +12,7 @@
 #include "femu_bearer.h"
 #include "femu_crypto.h"
 #include "femu_product_port.h"
+#include "femu_rtdb_lp.h"
 #include "femu_rtdb_rest.h"
 #include "femu_rtdb_ws.h"
 #include "femu_rtdb_sse_query.h"
@@ -43,6 +45,8 @@ typedef struct {
   femu_server_t *srv;
   rtdb_socket_t *sockets, *closed;
   bool dispatching;
+  struct lp_session *polls;
+  struct lp_reply *ready;
   femu_rtdb_db_t *db;
   rtdb_subscription_t *subscriptions;
 } rtdb_server_t;
@@ -174,9 +178,12 @@ static void *rtdb_create(femu_server_t *srv) {
   return server;
 }
 
+static void lp_destroy(rtdb_server_t *server);
+
 static void rtdb_destroy(void *ctx) {
   rtdb_server_t *server = (rtdb_server_t *)ctx;
   if (server == NULL) return;
+  lp_destroy(server);
   femu_rtdb_db_destroy(server->db);
   free(server);
 }
@@ -193,6 +200,7 @@ static const char *reason_of(uint16_t status) {
     case 405U: return "Method Not Allowed";
     case 412U: return "Precondition Failed";
     case 413U: return "Payload Too Large";
+    case 503U: return "Service Unavailable";
     default: return "Internal Server Error";
   }
 }
@@ -524,11 +532,15 @@ static femu_rtdb_rest_observer_t rtdb_observer(rtdb_observation_t *obs) {
   };
 }
 
+static void rtdb_drain_closed(rtdb_server_t *server);
+#include "femu_rtdb_lp.inc"
+
 /* A flush can synchronously close any recipient. Finish the current fanout before publishing disconnect writes. */
 static void rtdb_drain_closed(rtdb_server_t *server) {
   if (server->dispatching) return;
   server->dispatching = true;
   for (;;) {
+    if (lp_dispose_closed(server)) continue;
     /* Finish any subscriber whose outbound notification failed (e.g. OOM during fanout). */
     bool reaped = false;
     for (rtdb_socket_t *s = server->sockets; s != NULL; ) {
@@ -554,6 +566,7 @@ static void rtdb_drain_closed(rtdb_server_t *server) {
     }
   }
   server->dispatching = false;
+  lp_flush(server);
 }
 
 static void rtdb_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, void *user) {
@@ -568,6 +581,7 @@ static void rtdb_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, v
     rtdb_drain_closed(server);
     return;
   }
+  lp_abandon(server, conn);
   remove_subscription(server, user);
 }
 
@@ -663,14 +677,16 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   request.headers = headers;
   request.header_count = req->header_count;
   request.body = req->body;
+  bool held = false;
+  server->dispatching = true;
   if (path_is(req->path_raw, "/.lp")) {
-    femu_rtdb_rest_pending(FEMU_RTDB_PENDING_STREAM, &response);
+    held = lp_request(server, conn, req, &response);
   } else {
-    server->dispatching = true;
     femu_rtdb_rest_handle_observed(server->db, &request, observation.now_ms, srv->conns[conn.index].remote_peer, &observer, &response);
-    server->dispatching = false;
-    rtdb_drain_closed(server);
   }
+  server->dispatching = false;
+  rtdb_drain_closed(server);
+  if (held) return lp_holder(server, conn) ? FEMU_PRODUCT_HELD : FEMU_PRODUCT_REPLIED;
   femu_http_header_t out[FEMU_RTDB_RESPONSE_MAX_HEADERS];
   const char *content_type = NULL;
   size_t count = 0U;
@@ -737,6 +753,8 @@ const femu_product_ops_t femu_rtdb_product_ops = {
     .create = rtdb_create,
     .destroy = rtdb_destroy,
     .on_request = rtdb_on_request,
+    .on_tick = lp_tick,
+    .on_hold_expired = lp_expire,
     .on_stream_exhausted = rtdb_on_stream_exhausted,
     .on_ws_message = rtdb_on_message,
     .on_close = rtdb_on_close,

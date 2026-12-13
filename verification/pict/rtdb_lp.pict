@@ -1,0 +1,3 @@
+method: GET, POST, OPTIONS
+route: start, dframe, disconn, poll
+value: valid, invalid, empty, overflow
