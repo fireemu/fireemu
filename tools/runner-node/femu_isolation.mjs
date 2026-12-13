@@ -52,6 +52,8 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
   let stopped = false;
   let server;
   const specs = new Map();
+  let resolvePlan;
+  const plan = new Promise(resolve => { resolvePlan = resolve; });
 
   function start(spec) {
     if (stopped) throw new Error("Functions runtime is stopping");
@@ -161,7 +163,9 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
 
   async function dispatch(message) {
     const { type, invocationId } = message;
-    if (type === "appCheck:verdict") {
+    if (type === "isolation:plan") {
+      resolvePlan(message.names);
+    } else if (type === "appCheck:verdict") {
       const route = pendingAdmin.get(message.requestId);
       pendingAdmin.delete(message.requestId);
       if (route) route.worker.write({ ...message, requestId: route.id });
@@ -213,17 +217,21 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
 
   const discovery = start(null);
   const hello = await discovery.ready;
-  if (!hello.manifest.functions.length) {
+  send({ ...hello, type: "isolation:discovery" });
+  const names = await plan;
+  if (stopped) return;
+  if (!names.length) {
     send(hello);
     return;
   }
   const retired = new Promise(resolve => discovery.child.once("close", resolve));
   discovery.child.kill("SIGKILL");
   await retired;
-  for (const spec of hello.manifest.functions) specs.set(spec.name, spec);
-  if (specs.size > 64) {
-    send({ type: "isolation:limit", count: specs.size });
-    return;
+  const exported = new Map(hello.manifest.functions.map(spec => [spec.name, spec]));
+  for (const name of names) {
+    const spec = exported.get(name);
+    if (!spec) throw new Error("Configured function missing from worker manifest: " + name);
+    specs.set(name, spec);
   }
   await Promise.all([...specs.values()].filter(spec => spec.trigger.type === "blockingAuth").map(spec => acquire(spec.name)));
   if (stopped) return;

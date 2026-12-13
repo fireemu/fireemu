@@ -1561,6 +1561,44 @@ done:
   return error[0] == '\0';
 }
 
+static bool rt_sync_worker_clock(femu_fn_runtime_t *rt, femu_i128_t now_inst, femu_u128_t now_el) {
+  char inst_dec[48];
+  char el_dec[48];
+  rt_format_i128_decimal(now_inst, inst_dec);
+  rt_format_u128_decimal(now_el, el_dec);
+  char frame[256];
+  int n = snprintf(frame,
+                   sizeof(frame),
+                   "{\"type\":\"clock:set\",\"invocationId\":\"clk-%" PRIu64
+                   "\",\"instantNanos\":\"%s\",\"elapsedNanos\":\"%s\",\"revision\":\"%" PRIu64
+                   "\",\"following\":%s}",
+                   rt->srv->clock.revision,
+                   inst_dec,
+                   el_dec,
+                   rt->srv->clock.revision,
+                   rt->srv->clock.following ? "true" : "false");
+  return n > 0 && (size_t)n < sizeof(frame) && rt_send_ipc_json(rt, frame, (size_t)n);
+}
+
+/* The configured registry, not the list of SDK exports, determines which processes to start. */
+static bool rt_plan_function_workers(femu_fn_runtime_t *rt, const femu_fn_registry_t *registry) {
+  fn_dynbuf_t plan;
+  fn_db_init(&plan, 512U);
+  fn_db_puts(&plan, "{\"type\":\"isolation:plan\",\"names\":[");
+  for (uint32_t i = 0U; i < registry->count; i++) {
+    if (i != 0U) fn_db_puts(&plan, ",");
+    const char *name = registry->defs[i].name;
+    fn_db_put_json_str(&plan, name, strlen(name));
+  }
+  fn_db_puts(&plan, "]}");
+  femu_i128_t mono = rt_mono_ns();
+  bool ok = !plan.oom && rt_sync_worker_clock(rt, femu_vclock_sample(&rt->srv->clock, mono),
+                                               femu_vclock_elapsed_nanos(&rt->srv->clock, mono)) &&
+            rt_send_ipc_json(rt, plan.buf, plan.len);
+  fn_db_free(&plan);
+  return ok;
+}
+
 static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload, size_t len) {
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 8192U)) return;
@@ -1579,7 +1617,9 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
   }
   femu_slice_t mtype = jtype->u.str_val;
 
-  if (femu_slice_eq(mtype, femu_slice_from_cstr("hello"))) {
+  bool planning = !rt->hello_received && femu_slice_eq(mtype, femu_slice_from_cstr("isolation:discovery")) &&
+                  femu_function_workers(rt->srv->services.profile.functions_isolation_function, rt->runner_argv != NULL);
+  if (planning || femu_slice_eq(mtype, femu_slice_from_cstr("hello"))) {
     const femu_json_val_t *jport = femu_json_object_get(&root, femu_slice_from_cstr("httpPort"));
     const femu_json_val_t *jman = femu_json_object_get(&root, femu_slice_from_cstr("manifest"));
     if (jport && jport->kind == FEMU_JSON_INT64 && jport->u.int64_val >= 0 &&
@@ -1592,7 +1632,20 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
         if (rt_load_worker_manifest(rt, &next_reg, man_json, merr, sizeof(merr)) &&
             rt_check_ignored(&next_reg, rt->srv->services.profile.functions_report_unserved, &arena, merr, sizeof(merr)) &&
             !rt_refuse_callable_app_check(rt, &next_reg, &root, merr, sizeof(merr)) &&
-            rt_capture_task_definitions(rt, &next_reg, merr, sizeof(merr))) {
+            (planning || rt_capture_task_definitions(rt, &next_reg, merr, sizeof(merr)))) {
+          if (planning) {
+            if (femu_function_limit(true, next_reg.count)) {
+              rt->srv->refused_function_count = next_reg.count;
+              rt->startup_failed = true;
+              snprintf(rt->startup_err, sizeof(rt->startup_err), "too many isolated functions");
+            } else if (!rt_plan_function_workers(rt, &next_reg)) {
+              rt->startup_failed = true;
+              snprintf(rt->startup_err, sizeof(rt->startup_err), "failed to send Functions worker plan");
+            }
+            femu_fn_registry_destroy(&next_reg);
+            femu_arena_destroy(&arena);
+            return;
+          }
           if (rt->ever_discovered) {
             for (uint32_t ni = 0U; ni < next_reg.count; ni++) {
               if (next_reg.defs[ni].kind == FEMU_FN_TRIG_SCHEDULE) {
@@ -1620,14 +1673,6 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           snprintf(rt->startup_err, sizeof(rt->startup_err), "%s", merr[0] ? merr : "invalid manifest");
         }
       }
-    }
-  } else if (!rt->hello_received && femu_slice_eq(mtype, femu_slice_from_cstr("isolation:limit"))) {
-    const femu_json_val_t *count = femu_json_object_get(&root, femu_slice_from_cstr("count"));
-    bool isolated = femu_function_workers(rt->srv->services.profile.functions_isolation_function, rt->runner_argv != NULL);
-    if (count && count->kind == FEMU_JSON_INT64 && femu_function_limit(isolated, count->u.int64_val)) {
-      rt->srv->refused_function_count = (uint64_t)count->u.int64_val;
-      rt->startup_failed = true;
-      snprintf(rt->startup_err, sizeof(rt->startup_err), "too many isolated functions");
     }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("worker:state"))) {
     const femu_json_val_t *name = femu_json_object_get(&root, femu_slice_from_cstr("name"));
@@ -4921,24 +4966,7 @@ void femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progre
 
   /* 1. Sync `clock:set` frame to the Node worker so `Date.now()` & virtual timers update */
   if (rt->hello_received && rt->stdin_fd >= 0) {
-    char inst_dec[48];
-    char el_dec[48];
-    rt_format_i128_decimal(now_inst, inst_dec);
-    rt_format_u128_decimal(now_el, el_dec);
-    char frame[256];
-    int n = snprintf(frame,
-                     sizeof(frame),
-                     "{\"type\":\"clock:set\",\"invocationId\":\"clk-%" PRIu64
-                     "\",\"instantNanos\":\"%s\",\"elapsedNanos\":\"%s\",\"revision\":\"%" PRIu64
-                     "\",\"following\":%s}",
-                     rt->srv->clock.revision,
-                     inst_dec,
-                     el_dec,
-                     rt->srv->clock.revision,
-                     rt->srv->clock.following ? "true" : "false");
-    if (n > 0 && (size_t)n < sizeof(frame)) {
-      (void)rt_send_ipc_json(rt, frame, (size_t)n);
-    }
+    (void)rt_sync_worker_clock(rt, now_inst, now_el);
   }
 
   /* 2. Promote any `RetryWaiting` events whose `next_due_ms <= now_ms` */
