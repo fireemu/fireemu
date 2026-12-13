@@ -372,6 +372,8 @@ typedef struct {
   uint64_t next_storage_gen;
   uint64_t next_upload_seq;
   uint64_t db_incarnation;
+  uint64_t stream_epoch;
+  femu_grpc_listen_stream_t *listeners;
   uint64_t mutation_seq;
   uint64_t next_tx_id;
   uint64_t next_write_stream_seq;
@@ -520,6 +522,7 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name);
 femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slice_t name);
 bool femu_services_reset_all(femu_services_t *svc); /* A preparation failure leaves the old state live. */
 void femu_services_bump_incarnation(femu_services_t *svc);
+void femu_services_replace_project(femu_services_t *svc, femu_slice_t project);
 
 /* Firestore clock/history ownership for the session checkpoint and named-project lifecycle. */
 bool femu_fs_timeline_capture(const femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t **out);
@@ -882,8 +885,8 @@ bool femu_services_write_stream_step(femu_services_t *svc,
                                      size_t *out_framed_len,
                                      bool *out_mutated);
 
-femu_grpc_listen_stream_t *femu_services_listen_stream_create(const femu_services_t *svc);
-femu_grpc_listen_stream_t *femu_services_wc_listen_stream_create(const femu_services_t *svc);
+femu_grpc_listen_stream_t *femu_services_listen_stream_create(femu_services_t *svc);
+femu_grpc_listen_stream_t *femu_services_wc_listen_stream_create(femu_services_t *svc);
 void femu_services_listen_stream_destroy(femu_grpc_listen_stream_t *ls);
 bool femu_services_listen_stream_step(femu_services_t *svc,
                                       femu_grpc_listen_stream_t *ls,

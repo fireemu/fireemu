@@ -181,11 +181,11 @@ class WebChannel:
 
 
 @contextmanager
-def listen(host, transport):
+def listen(host, transport, method="Listen"):
     if transport == "webchannel":
         yield WebChannel(host)
         return
-    with subprocess.Popen(["node", Path(__file__).with_suffix(".mjs"), host],
+    with subprocess.Popen(["node", Path(__file__).with_suffix(".mjs"), host, method],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         try:
             yield Grpc(process)

@@ -711,6 +711,7 @@ static bool reply_session_reset(femu_server_t *srv, femu_server_route_reply_t *r
                                 femu_slice_t session, const char *project) {
   uint16_t st = femu_session_scope_reset(&srv->services, reg, session);
   if (st != 200U) return route_error(srv, reply, st, st == 404U ? "NOT_FOUND" : "INTERNAL");
+  reply->notify_listeners = true;
   femu_slice_t owner = femu_slice_from_cstr(project);
   femu_ps_port_reset_scope(srv, &owner);
   char body[96U + 4U * (FEMU_SESSION_ID_MAX + 1U)];
@@ -845,6 +846,7 @@ static bool reply_snapshot_restore(femu_server_t *srv, femu_server_route_reply_t
   }
   if (st == 404U) return reply_no_snapshot(srv, reply, name);
   if (st != 200U) return route_error(srv, reply, st, "INTERNAL");
+  reply->notify_listeners = true;
   if (pubsub != NULL) femu_ps_port_invalidate_delivery(srv);
   char text[256U + FEMU_SESSION_SNAPSHOT_NAME_MAX + FEMU_SESSION_ID_MAX];
   (void)snprintf(text, sizeof(text), "{\"clock\":\"%s\",\"name\":\"%.*s\",\"restored\":true,\"session\":\"%.*s\"}", clock,
@@ -992,6 +994,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
     /* What the session owns goes with it (sessions.rs `remove`). */
     uint16_t status = femu_session_scope_remove(&srv->services, reg, session);
     if (status != 200U) return route_error(srv, reply, status, "INTERNAL");
+    reply->notify_listeners = true;
     femu_slice_t owner = femu_slice_from_cstr(project_copy);
     femu_ps_port_reset_scope(srv, &owner);
     out_t o;

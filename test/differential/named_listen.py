@@ -6,12 +6,21 @@ from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 
-from firestore_listen_filter import END, Grpc, lf, listen, vf
+from firestore_grpc_kindless_list import lf, one, vf
+from firestore_listen_filter import END, Grpc, listen
 from firestore_webchannel_document import DATABASE, Subscription, boundary, daemon, request, target_change
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/named-listen.tsv"
 PROJECT = "demo-named"
 NAMED = f"projects/{PROJECT}/databases/(default)"
+
+
+def exchange(writer, message):
+    writer.process.stdin.write(base64.b64encode(message) + b"\n")
+    writer.process.stdin.flush()
+    response = writer.process.stdout.readline()
+    assert response, "Write closed before acknowledgement"
+    return base64.b64decode(response.strip(), validate=True)
 
 
 def run(binary, reference, row):
@@ -37,7 +46,10 @@ def run(binary, reference, row):
             command("/owned/snapshots", {"name": "saved"})
         if action != "unchanged":
             write(2)
-        with listen(host, row["Transport"]) as stream:
+        with listen(host, row["Transport"]) as stream, listen(host, "grpc", "Write") as writer:
+            handshake = exchange(writer, lf(1, database))
+            token = one(handshake, 2)
+            assert one(handshake, 1) and token
             if isinstance(stream, Grpc):
                 target = lf(1, database) + lf(2, lf(3, lf(2, doc)) + vf(5, 2))
                 stream.process.stdin.write(base64.b64encode(target) + b"\n")
@@ -71,7 +83,11 @@ def run(binary, reference, row):
                 command("/owned/reset")
             if database == NAMED:
                 observed.append(snapshot())
-            write(3)
+            document = lf(1, doc) + lf(2, lf(1, "n") + lf(2, vf(2, 3)))
+            ack = exchange(writer, lf(3, lf(1, document)) + lf(4, token))
+            assert one(ack, 2) and one(ack, 3), ack
+            observed.append(snapshot())
+            write(4)
             observed.append(snapshot())
             return observed
 
