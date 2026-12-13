@@ -1,6 +1,8 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "femu_cli_help.h"
+#include "femu_cli_init.h"
 #include <arpa/inet.h>
 #include <inttypes.h>
 #include "femu_listener_policy.h"
@@ -1849,6 +1851,9 @@ static int cmd_up(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+  int help = femu_cli_help(argc, argv);
+  if (help >= 0) return help;
+  if (argc >= 2 && strcmp(argv[1], "init") == 0) return femu_cli_init(argc, argv);
   if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0 || strcmp(argv[1], "version") == 0)) {
     if (argc != 2) {
       fprintf(stderr, "usage: femu_cli --version\n");
@@ -1860,7 +1865,7 @@ int main(int argc, char **argv) {
   if (argc >= 2 && strcmp(argv[1], "config") == 0) {
     return femu_cli_config_show(argc, argv);
   }
-  if (argc >= 2 && strcmp(argv[1], "up") == 0) {
+  if (argc >= 2 && (strcmp(argv[1], "up") == 0 || strcmp(argv[1], "emulators:start") == 0)) {
     return cmd_up(argc, argv);
   }
   if (argc >= 2 && strcmp(argv[1], "diff-pubsub") == 0) {
