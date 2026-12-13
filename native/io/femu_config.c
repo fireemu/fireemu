@@ -2303,6 +2303,17 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   const femu_json_val_t *idp_signers = member(a, "idpSigners");
   if (idp_signers != NULL && !read_idp_signers(c, idp_signers, scratch)) return false;
   if (!read_idp_assertions(c, a, idp_signers != NULL)) return false;
+  const femu_json_val_t *providers = member(a, "providers");
+  if (providers != NULL) {
+    femu_arena_t *owned = auth_arena(c);
+    if (owned == NULL) return cfg_fail(c, "auth.providers: out of memory");
+    char prov_err[512];
+    prov_err[0] = '\0';
+    if (!femu_auth_parse_provider_seeds(providers, p->kind == FEMU_PROFILE_STRICT, owned, scratch, p, prov_err,
+                                        sizeof(prov_err))) {
+      return cfg_fail(c, "%s", prov_err[0] != '\0' ? prov_err : "auth.providers: invalid");
+    }
+  }
   const femu_json_val_t *fwd_in = member(a, "forwardInboundCredentials");
   if (fwd_in != NULL) {
     if (fwd_in->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.forwardInboundCredentials must be a boolean");
@@ -2385,10 +2396,10 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   }
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
                                        "tenantIdFormat", "allowUnsignedCustomTokens", "allowUnsignedIdTokens",
-                                       "customTokenSigners", "idpSigners", "idpAssertions", "signIn", "client",
-                                       "configOverrides", "passwordPolicy", "passwordPolicyOverrides", "totp", "quota",
-                                       "quotaSimulation", "mfa", "authorizedDomains", "multiTenant", "tenants",
-                                       "forwardInboundCredentials", "blockingFunctions", "logActionCodes"};
+                                       "customTokenSigners", "idpSigners", "idpAssertions", "providers", "signIn",
+                                       "client", "configOverrides", "passwordPolicy", "passwordPolicyOverrides",
+                                       "totp", "quota", "quotaSimulation", "mfa", "authorizedDomains", "multiTenant",
+                                       "tenants", "forwardInboundCredentials", "blockingFunctions", "logActionCodes"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }

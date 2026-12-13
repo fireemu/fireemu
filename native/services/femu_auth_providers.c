@@ -1,4 +1,5 @@
 #include "femu_auth_internal.h"
+#include "femu_auth_provider_seeds.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -553,27 +554,28 @@ static uint64_t idp_next_seq(const femu_services_t *svc) {
 }
 
 /* `ProviderCreate`: production's refusals first (`strict_oidc_create_refusal`), then the reference's parse. */
-static bool idp_create(femu_services_t *svc,
-                       femu_slice_t project,
-                       const femu_http1_req_t *req,
-                       const femu_qparams_t *qp,
-                       femu_arena_t *arena,
-                       uint16_t *out_status,
-                       const char **out_reason,
-                       const char **out_content_type,
-                       femu_slice_t *out_body) {
+static bool idp_create_ex(femu_services_t *svc,
+                          femu_slice_t project,
+                          const femu_http1_req_t *req,
+                          const femu_qparams_t *qp,
+                          bool strict,
+                          femu_arena_t *arena,
+                          uint16_t *out_status,
+                          const char **out_reason,
+                          const char **out_content_type,
+                          femu_slice_t *out_body) {
   femu_json_val_t body;
   bool object = femu_json_parse(req->body, arena, &body) == FEMU_JSON_OK && body.kind == FEMU_JSON_OBJECT;
   femu_slice_t id;
   if (!femu_svc_get_qparam(qp, "oauthIdpConfigId", &id) || !idp_valid_id(id)) {
-    return auth_idp_reply_v2(arena, 400U, kInvalidConfigId, AUTH_OUT);
+    return strict ? auth_idp_reply_v2(arena, 400U, kInvalidConfigId, AUTH_OUT) : idp_reply_invalid(arena, AUTH_OUT);
   }
   if (!object) return idp_reply_invalid(arena, AUTH_OUT);
   idp_oidc_t c;
   bool found = false;
   uint64_t seq = 0U;
   if (!idp_load(svc, id, arena, &found, &seq, &c)) return auth_reply_oom(arena, AUTH_OUT);
-  if (found) {
+  if (strict && found) {
     femu_sbuf_t b;
     femu_sbuf_init(&b, arena, 128U + id.len);
     (void)femu_sbuf_puts(&b, "CONFIGURATION_EXISTS : The OAuthIdpConfig already exists with config_id: ");
@@ -583,29 +585,31 @@ static bool idp_create(femu_services_t *svc,
     if (!femu_sbuf_finish_arena(&b, &message)) return auth_reply_oom(arena, AUTH_OUT);
     return auth_idp_reply_v2(arena, 409U, (const char *)message.ptr, AUTH_OUT);
   }
-  const femu_json_val_t *jclient = femu_json_object_get(&body, femu_slice_from_cstr("clientId"));
-  if (jclient == NULL || jclient->kind != FEMU_JSON_STRING || jclient->u.str_val.len == 0U) {
-    return auth_idp_reply_v2(arena, 400U, "MISSING_OAUTH_CLIENT_ID : Client_id in OAuthIdpConfig cannot be empty.", AUTH_OUT);
-  }
-  const femu_json_val_t *jissuer = femu_json_object_get(&body, femu_slice_from_cstr("issuer"));
-  if (jissuer != NULL && jissuer->kind == FEMU_JSON_STRING && !auth_idp_valid_url(jissuer->u.str_val, true)) {
-    return auth_idp_reply_v2(arena, 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL.", AUTH_OUT);
-  }
   const femu_json_val_t *jtypes = femu_json_object_get(&body, femu_slice_from_cstr("responseType"));
-  const femu_json_val_t *jid = jtypes != NULL && jtypes->kind == FEMU_JSON_OBJECT ? femu_json_object_get(jtypes, femu_slice_from_cstr("idToken")) : NULL;
-  const femu_json_val_t *jcode = jtypes != NULL && jtypes->kind == FEMU_JSON_OBJECT ? femu_json_object_get(jtypes, femu_slice_from_cstr("code")) : NULL;
-  bool wants_id = jid != NULL && jid->kind == FEMU_JSON_BOOL && jid->u.bool_val;
-  bool wants_code = jcode != NULL && jcode->kind == FEMU_JSON_BOOL && jcode->u.bool_val;
-  if (wants_id && wants_code) {
-    return auth_idp_reply_v2(arena, 400U,
-                        "INVALID_CONFIG : response_type should have exactly one of 'idToken' and 'code' being true. Setting both "
-                        "types to be true ('{code: true, idToken: true}') is not yet supported.",
-                        AUTH_OUT);
-  }
-  if (wants_code) {
-    const femu_json_val_t *jsecret = femu_json_object_get(&body, femu_slice_from_cstr("clientSecret"));
-    if (jsecret == NULL || jsecret->kind != FEMU_JSON_STRING || jsecret->u.str_val.len == 0U) {
-      return auth_idp_reply_v2(arena, 400U, "INVALID_CONFIG : client_secret cannot be empty for code flow.", AUTH_OUT);
+  if (strict) {
+    const femu_json_val_t *jclient = femu_json_object_get(&body, femu_slice_from_cstr("clientId"));
+    if (jclient == NULL || jclient->kind != FEMU_JSON_STRING || jclient->u.str_val.len == 0U) {
+      return auth_idp_reply_v2(arena, 400U, "MISSING_OAUTH_CLIENT_ID : Client_id in OAuthIdpConfig cannot be empty.", AUTH_OUT);
+    }
+    const femu_json_val_t *jissuer = femu_json_object_get(&body, femu_slice_from_cstr("issuer"));
+    if (jissuer != NULL && jissuer->kind == FEMU_JSON_STRING && !auth_idp_valid_url(jissuer->u.str_val, true)) {
+      return auth_idp_reply_v2(arena, 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL.", AUTH_OUT);
+    }
+    const femu_json_val_t *jid = jtypes != NULL && jtypes->kind == FEMU_JSON_OBJECT ? femu_json_object_get(jtypes, femu_slice_from_cstr("idToken")) : NULL;
+    const femu_json_val_t *jcode = jtypes != NULL && jtypes->kind == FEMU_JSON_OBJECT ? femu_json_object_get(jtypes, femu_slice_from_cstr("code")) : NULL;
+    bool wants_id = jid != NULL && jid->kind == FEMU_JSON_BOOL && jid->u.bool_val;
+    bool wants_code = jcode != NULL && jcode->kind == FEMU_JSON_BOOL && jcode->u.bool_val;
+    if (wants_id && wants_code) {
+      return auth_idp_reply_v2(arena, 400U,
+                          "INVALID_CONFIG : response_type should have exactly one of 'idToken' and 'code' being true. Setting both "
+                          "types to be true ('{code: true, idToken: true}') is not yet supported.",
+                          AUTH_OUT);
+    }
+    if (wants_code) {
+      const femu_json_val_t *jsecret = femu_json_object_get(&body, femu_slice_from_cstr("clientSecret"));
+      if (jsecret == NULL || jsecret->kind != FEMU_JSON_STRING || jsecret->u.str_val.len == 0U) {
+        return auth_idp_reply_v2(arena, 400U, "INVALID_CONFIG : client_secret cannot be empty for code flow.", AUTH_OUT);
+      }
     }
   }
   /* `parse_oidc` (8359-8370). */
@@ -618,12 +622,25 @@ static bool idp_create(femu_services_t *svc,
       !idp_parse_response_type(jtypes, &c) || !idp_valid_config(&c)) {
     return idp_reply_invalid(arena, AUTH_OUT);
   }
+  if (!strict && found) return auth_idp_reply_v2(arena, 409U, "ALREADY_EXISTS", AUTH_OUT);
   idp_list_t l;
   if (!idp_list_all(svc, arena, &l)) return auth_reply_oom(arena, AUTH_OUT);
   if (l.count >= AUTH_IDP_MAX_CONFIGS) return auth_idp_reply_v2(arena, 400U, "QUOTA_EXCEEDED : too many provider configurations", AUTH_OUT);
   uint64_t next = idp_next_seq(svc);
   if (!idp_store(svc, &c, next, true, arena)) return auth_reply_oom(arena, AUTH_OUT);
   return idp_reply_config(svc, project, &c, arena, AUTH_OUT);
+}
+
+static bool idp_create(femu_services_t *svc,
+                       femu_slice_t project,
+                       const femu_http1_req_t *req,
+                       const femu_qparams_t *qp,
+                       femu_arena_t *arena,
+                       uint16_t *out_status,
+                       const char **out_reason,
+                       const char **out_content_type,
+                       femu_slice_t *out_body) {
+  return idp_create_ex(svc, project, req, qp, true, arena, AUTH_OUT);
 }
 
 /* A nested boolean the mask names (`nested_bool` 8560-8566): it must be there. */
@@ -750,4 +767,430 @@ bool femu_auth_providers_route(femu_services_t *svc,
   if (!idp_patch(&body, mask, &c)) return idp_reply_invalid(arena, AUTH_OUT);
   if (!idp_store(svc, &c, seq, false, arena)) return auth_reply_oom(arena, AUTH_OUT);
   return idp_reply_config(svc, project, &c, arena, AUTH_OUT);
+}
+
+static bool idp_seed_extract_error(femu_slice_t resp_body, femu_arena_t *arena, femu_slice_t *out_msg) {
+  *out_msg = femu_slice_from_cstr("INVALID_ARGUMENT");
+  femu_json_val_t parsed;
+  if (resp_body.len > 0U && femu_json_parse(resp_body, arena, &parsed) == FEMU_JSON_OK && parsed.kind == FEMU_JSON_OBJECT) {
+    const femu_json_val_t *e = femu_json_object_get(&parsed, femu_slice_from_cstr("error"));
+    if (e != NULL && e->kind == FEMU_JSON_OBJECT) {
+      const femu_json_val_t *m = femu_json_object_get(e, femu_slice_from_cstr("message"));
+      if (m != NULL && m->kind == FEMU_JSON_STRING && m->u.str_val.len > 0U) {
+        *out_msg = m->u.str_val;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool idp_format_oidc_show(const idp_oidc_t *c, femu_arena_t *arena, femu_slice_t *out) {
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 256U);
+  (void)femu_sbuf_puts(&b, "{\"clientId\":");
+  (void)femu_sbuf_put_json_str(&b, c->client_id);
+  (void)femu_sbuf_puts(&b, ",\"clientSecret\":");
+  if (c->has_client_secret) (void)femu_sbuf_puts(&b, "\"[redacted]\"");
+  else (void)femu_sbuf_puts(&b, "null");
+  (void)femu_sbuf_puts(&b, ",\"displayName\":");
+  if (c->has_display_name) (void)femu_sbuf_put_json_str(&b, c->display_name);
+  else (void)femu_sbuf_puts(&b, "null");
+  (void)femu_sbuf_puts(&b, ",\"enabled\":");
+  (void)femu_sbuf_puts(&b, c->enabled ? "true" : "false");
+  (void)femu_sbuf_puts(&b, ",\"issuer\":");
+  (void)femu_sbuf_put_json_str(&b, c->issuer);
+  (void)femu_sbuf_puts(&b, ",\"name\":");
+  (void)femu_sbuf_put_json_str(&b, c->id);
+  (void)femu_sbuf_puts(&b, ",\"responseType\":{\"code\":");
+  (void)femu_sbuf_puts(&b, c->code ? "true" : "false");
+  (void)femu_sbuf_puts(&b, ",\"idToken\":");
+  (void)femu_sbuf_puts(&b, c->id_token ? "true" : "false");
+  (void)femu_sbuf_puts(&b, ",\"token\":");
+  (void)femu_sbuf_puts(&b, c->token ? "true}}": "false}}");
+  return femu_sbuf_finish_arena(&b, out);
+}
+
+static bool idp_format_saml_show(femu_slice_t id, femu_slice_t resp_body, femu_arena_t *arena, femu_slice_t *out) {
+  femu_json_val_t doc;
+  if (femu_json_parse(resp_body, arena, &doc) != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) return false;
+  const femu_json_val_t *dn = femu_json_object_get(&doc, femu_slice_from_cstr("displayName"));
+  const femu_json_val_t *en = femu_json_object_get(&doc, femu_slice_from_cstr("enabled"));
+  const femu_json_val_t *idp = femu_json_object_get(&doc, femu_slice_from_cstr("idpConfig"));
+  const femu_json_val_t *sp = femu_json_object_get(&doc, femu_slice_from_cstr("spConfig"));
+  if (idp == NULL || idp->kind != FEMU_JSON_OBJECT || sp == NULL || sp->kind != FEMU_JSON_OBJECT) return false;
+  const femu_json_val_t *certs = femu_json_object_get(idp, femu_slice_from_cstr("idpCertificates"));
+  const femu_json_val_t *idp_ent = femu_json_object_get(idp, femu_slice_from_cstr("idpEntityId"));
+  const femu_json_val_t *sign_req = femu_json_object_get(idp, femu_slice_from_cstr("signRequest"));
+  const femu_json_val_t *sso = femu_json_object_get(idp, femu_slice_from_cstr("ssoUrl"));
+  const femu_json_val_t *cb = femu_json_object_get(sp, femu_slice_from_cstr("callbackUri"));
+  const femu_json_val_t *sp_ent = femu_json_object_get(sp, femu_slice_from_cstr("spEntityId"));
+  if (certs == NULL || certs->kind != FEMU_JSON_ARRAY ||
+      idp_ent == NULL || idp_ent->kind != FEMU_JSON_STRING ||
+      sso == NULL || sso->kind != FEMU_JSON_STRING ||
+      cb == NULL || cb->kind != FEMU_JSON_STRING ||
+      sp_ent == NULL || sp_ent->kind != FEMU_JSON_STRING) {
+    return false;
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 512U);
+  (void)femu_sbuf_puts(&b, "{\"displayName\":");
+  if (dn != NULL && dn->kind == FEMU_JSON_STRING) (void)femu_sbuf_put_json_str(&b, dn->u.str_val);
+  else (void)femu_sbuf_puts(&b, "null");
+  (void)femu_sbuf_puts(&b, ",\"enabled\":");
+  (void)femu_sbuf_puts(&b, (en != NULL && en->kind == FEMU_JSON_BOOL && en->u.bool_val) ? "true" : "false");
+  (void)femu_sbuf_puts(&b, ",\"idpConfig\":{\"idpCertificates\":[");
+  for (size_t i = 0U; i < certs->u.array_val.count; i++) {
+    if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
+    const femu_json_val_t *ci = &certs->u.array_val.items[i];
+    const femu_json_val_t *x509 = ci->kind == FEMU_JSON_OBJECT ? femu_json_object_get(ci, femu_slice_from_cstr("x509Certificate")) : NULL;
+    if (x509 == NULL || x509->kind != FEMU_JSON_STRING) return false;
+    (void)femu_sbuf_puts(&b, "{\"x509Certificate\":");
+    (void)femu_sbuf_put_json_str(&b, x509->u.str_val);
+    (void)femu_sbuf_put_byte(&b, '}');
+  }
+  (void)femu_sbuf_puts(&b, "],\"idpEntityId\":");
+  (void)femu_sbuf_put_json_str(&b, idp_ent->u.str_val);
+  (void)femu_sbuf_puts(&b, ",\"signRequest\":");
+  (void)femu_sbuf_puts(&b, (sign_req != NULL && sign_req->kind == FEMU_JSON_BOOL && sign_req->u.bool_val) ? "true" : "false");
+  (void)femu_sbuf_puts(&b, ",\"ssoUrl\":");
+  (void)femu_sbuf_put_json_str(&b, sso->u.str_val);
+  (void)femu_sbuf_puts(&b, "},\"name\":");
+  (void)femu_sbuf_put_json_str(&b, id);
+  (void)femu_sbuf_puts(&b, ",\"spConfig\":{\"callbackUri\":");
+  (void)femu_sbuf_put_json_str(&b, cb->u.str_val);
+  (void)femu_sbuf_puts(&b, ",\"spEntityId\":");
+  (void)femu_sbuf_put_json_str(&b, sp_ent->u.str_val);
+  (void)femu_sbuf_puts(&b, "}}");
+  return femu_sbuf_finish_arena(&b, out);
+}
+
+static bool idp_seed_percent_encode(femu_slice_t s, femu_arena_t *arena, femu_slice_t *out) {
+  static const char kHex[] = "0123456789ABCDEF";
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, s.len * 3U + 16U);
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t ch = s.ptr[i];
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+        ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+      (void)femu_sbuf_put_byte(&b, ch);
+    } else {
+      char enc[3] = {'%', kHex[ch >> 4], kHex[ch & 0x0FU]};
+      (void)femu_sbuf_put(&b, enc, 3U);
+    }
+  }
+  return femu_sbuf_finish_arena(&b, out);
+}
+
+static bool idp_seed_apply_one(femu_services_t *svc,
+                               uint8_t kind,
+                               femu_slice_t id,
+                               femu_slice_t body_json,
+                               bool strict,
+                               femu_arena_t *arena,
+                               uint16_t *out_status,
+                               femu_slice_t *out_body) {
+  if (!femu_auth_provider_seed_kind_ok(kind)) return false;
+  femu_slice_t enc_id;
+  if (!idp_seed_percent_encode(id, arena, &enc_id)) return false;
+  femu_sbuf_t qb;
+  femu_sbuf_init(&qb, arena, enc_id.len + 32U);
+  (void)femu_sbuf_puts(&qb, kind == 0U ? "oauthIdpConfigId=" : "inboundSamlConfigId=");
+  (void)femu_sbuf_put(&qb, enc_id.ptr, enc_id.len);
+  femu_slice_t query_raw;
+  if (!femu_sbuf_finish_arena(&qb, &query_raw)) return false;
+  femu_http1_req_t fake_req;
+  memset(&fake_req, 0, sizeof(fake_req));
+  fake_req.method = femu_slice_from_cstr("POST");
+  fake_req.query_raw = query_raw;
+  fake_req.body = body_json;
+  const char *reason = NULL;
+  const char *ct = NULL;
+  femu_slice_t project = femu_slice_from_cstr("config-validation");
+  if (kind == 0U) {
+    femu_qparams_t qp;
+    memset(&qp, 0, sizeof(qp));
+    qp.count = 1U;
+    qp.keys[0] = femu_slice_from_cstr("oauthIdpConfigId");
+    qp.vals[0] = id;
+    return idp_create_ex(svc, project, &fake_req, &qp, strict, arena, out_status, &reason, &ct, out_body);
+  }
+  return auth_saml_config_handle(svc, &fake_req, project, false, femu_slice_from_bytes(NULL, 0U), arena, out_status,
+                                 &reason, &ct, out_body);
+}
+
+bool femu_auth_parse_provider_seeds(const femu_json_val_t *value,
+                                    bool strict,
+                                    femu_arena_t *out_arena,
+                                    femu_arena_t *scratch,
+                                    femu_profile_t *profile,
+                                    char *err,
+                                    size_t err_cap) {
+  profile->auth_provider_oidc_present = false;
+  profile->auth_provider_oidc_seeds = NULL;
+  profile->auth_provider_oidc_count = 0U;
+  profile->auth_provider_saml_present = false;
+  profile->auth_provider_saml_seeds = NULL;
+  profile->auth_provider_saml_count = 0U;
+  if (value == NULL || value->kind == FEMU_JSON_NULL) return true;
+  if (value->kind != FEMU_JSON_OBJECT) {
+    (void)snprintf(err, err_cap, "auth.providers must be an object");
+    return false;
+  }
+  for (size_t i = 0U; i < value->u.object_val.count; i++) {
+    femu_slice_t k = value->u.object_val.members[i].key;
+    if (!idp_is(k, "oidc") && !idp_is(k, "saml")) {
+      char *quoted = femu_services_debug_string(k);
+      size_t qlen = quoted != NULL ? strlen(quoted) : 0U;
+      if (quoted != NULL && qlen >= 2U && quoted[0] == '"' && quoted[qlen - 1U] == '"') {
+        quoted[qlen - 1U] = '\0';
+        (void)snprintf(err, err_cap,
+                       "unknown config key auth.providers.%s; accepts only oidc and saml. "
+                       "anonymous/emailPassword/googleSignIn are firebase.json deployment settings; use auth.signIn for Fireemu sign-in methods",
+                       quoted + 1);
+      } else {
+        (void)snprintf(err, err_cap,
+                       "unknown config key auth.providers.%.*s; accepts only oidc and saml. "
+                       "anonymous/emailPassword/googleSignIn are firebase.json deployment settings; use auth.signIn for Fireemu sign-in methods",
+                       (int)k.len, (const char *)k.ptr);
+      }
+      free(quoted);
+      return false;
+    }
+  }
+  femu_services_t *tmp_svc = (femu_services_t *)calloc(1U, sizeof(*tmp_svc));
+  if (tmp_svc == NULL) {
+    (void)snprintf(err, err_cap, "out of memory");
+    return false;
+  }
+  femu_btree_init(&tmp_svc->auth_store);
+  tmp_svc->profile.kind = strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+  static const char *const k_names[2] = {"oidc", "saml"};
+  bool ok = true;
+  for (uint8_t kind = 0U; ok && kind < 2U; kind++) {
+    const femu_json_val_t *arr = femu_json_object_get(value, femu_slice_from_cstr(k_names[kind]));
+    if (arr == NULL || arr->kind == FEMU_JSON_NULL) continue;
+    if (arr->kind != FEMU_JSON_ARRAY) {
+      (void)snprintf(err, err_cap, "auth.providers.%s must be an array", k_names[kind]);
+      ok = false;
+      break;
+    }
+    size_t count = arr->u.array_val.count;
+    femu_auth_provider_seed_t *rows = NULL;
+    if (count > 0U) {
+      rows = (femu_auth_provider_seed_t *)femu_arena_alloc(out_arena, count * sizeof(*rows));
+      if (rows == NULL) {
+        (void)snprintf(err, err_cap, "out of memory");
+        ok = false;
+        break;
+      }
+    }
+    for (size_t i = 0U; i < count; i++) {
+      const femu_json_val_t *entry = &arr->u.array_val.items[i];
+      const femu_json_val_t *jname =
+          entry->kind == FEMU_JSON_OBJECT ? femu_json_object_get(entry, femu_slice_from_cstr("name")) : NULL;
+      if (jname == NULL || jname->kind != FEMU_JSON_STRING) {
+        (void)snprintf(err, err_cap, "auth.providers.%s[%zu].name must use the provider id form (%s.<id>)",
+                       k_names[kind], i, k_names[kind]);
+        ok = false;
+        break;
+      }
+      femu_slice_t name = jname->u.str_val;
+      for (size_t bi = 0U; bi < name.len; bi++) {
+        if (!femu_auth_provider_name_byte_ok(name.ptr[bi])) {
+          (void)snprintf(err, err_cap,
+                         "auth.providers.%s[%zu].name must use the provider id form (%s.<id>), not a full resource name",
+                         k_names[kind], i, k_names[kind]);
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) break;
+      femu_slice_t body_json;
+      if (femu_json_write(entry, scratch, &body_json) != FEMU_JSON_OK) {
+        (void)snprintf(err, err_cap, "out of memory");
+        ok = false;
+        break;
+      }
+      uint16_t status = 0U;
+      femu_slice_t resp_body = femu_slice_from_bytes(NULL, 0U);
+      if (!idp_seed_apply_one(tmp_svc, kind, name, body_json, strict, scratch, &status, &resp_body) || status != 200U ||
+          scratch->allocation_failed) {
+        femu_slice_t msg;
+        (void)idp_seed_extract_error(resp_body, scratch, &msg);
+        (void)snprintf(err, err_cap, "auth.providers.%s[%zu]: %.*s", k_names[kind], i, (int)msg.len,
+                       (const char *)msg.ptr);
+        ok = false;
+        break;
+      }
+      femu_slice_t show_json = femu_slice_from_bytes(NULL, 0U);
+      if (kind == 0U) {
+        idp_oidc_t c;
+        bool found = false;
+        uint64_t seq = 0U;
+        if (!idp_load(tmp_svc, name, scratch, &found, &seq, &c) || !found ||
+            !idp_format_oidc_show(&c, scratch, &show_json)) {
+          (void)snprintf(err, err_cap, "out of memory");
+          ok = false;
+          break;
+        }
+      } else {
+        if (!idp_format_saml_show(name, resp_body, scratch, &show_json)) {
+          (void)snprintf(err, err_cap, "out of memory");
+          ok = false;
+          break;
+        }
+      }
+      rows[i].id = femu_svc_arena_dup(out_arena, name);
+      rows[i].body_json = femu_svc_arena_dup(out_arena, body_json);
+      rows[i].show_json = femu_svc_arena_dup(out_arena, show_json);
+      if ((name.len > 0U && rows[i].id.ptr == NULL) ||
+          (body_json.len > 0U && rows[i].body_json.ptr == NULL) ||
+          (show_json.len > 0U && rows[i].show_json.ptr == NULL)) {
+        (void)snprintf(err, err_cap, "out of memory");
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) break;
+    if (kind == 0U) {
+      profile->auth_provider_oidc_present = true;
+      profile->auth_provider_oidc_seeds = rows;
+      profile->auth_provider_oidc_count = count;
+    } else {
+      profile->auth_provider_saml_present = true;
+      profile->auth_provider_saml_seeds = rows;
+      profile->auth_provider_saml_count = count;
+    }
+  }
+  femu_btree_destroy(&tmp_svc->auth_store);
+  free(tmp_svc);
+  return ok;
+}
+
+typedef struct {
+  femu_arena_t *arena;
+  femu_slice_t *keys;
+  size_t count;
+  size_t cap;
+  bool oom;
+} idp_clear_keys_t;
+
+static bool idp_clear_collect_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
+  (void)val;
+  idp_clear_keys_t *c = (idp_clear_keys_t *)ctx;
+  if (c->count == c->cap) {
+    size_t cap = c->cap == 0U ? 16U : c->cap * 2U;
+    femu_slice_t *next = (femu_slice_t *)femu_arena_alloc(c->arena, cap * sizeof(femu_slice_t));
+    if (next == NULL) {
+      c->oom = true;
+      return false;
+    }
+    if (c->count > 0U) memcpy(next, c->keys, c->count * sizeof(femu_slice_t));
+    c->keys = next;
+    c->cap = cap;
+  }
+  femu_slice_t dup = femu_svc_arena_dup(c->arena, key);
+  if (key.len > 0U && dup.ptr == NULL) {
+    c->oom = true;
+    return false;
+  }
+  c->keys[c->count++] = dup;
+  return true;
+}
+
+static bool idp_clear_prefix(femu_cow_btree_t *tree, const char *lo_s, const char *hi_s, const char *seq_s,
+                             femu_arena_t *arena) {
+  idp_clear_keys_t col;
+  memset(&col, 0, sizeof(col));
+  col.arena = arena;
+  femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(lo_s)};
+  femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(hi_s)};
+  (void)femu_btree_range_scan(tree, lo, hi, false, 0U, 0U, idp_clear_collect_cb, &col);
+  if (col.oom || arena->allocation_failed) return false;
+  for (size_t i = 0U; i < col.count; i++) {
+    if (femu_btree_remove(tree, col.keys[i], NULL) != FEMU_STORE_OK) return false;
+  }
+  femu_slice_t seq_key = femu_slice_from_cstr(seq_s);
+  femu_slice_t existing;
+  if (femu_btree_get(tree, seq_key, &existing) && femu_btree_remove(tree, seq_key, NULL) != FEMU_STORE_OK) {
+    return false;
+  }
+  return true;
+}
+
+bool femu_auth_seed_providers(const femu_services_t *svc, femu_cow_btree_t *store, femu_arena_t *arena) {
+  if (svc == NULL || store == NULL || arena == NULL) return false;
+  if (!femu_auth_provider_seed_present(svc->profile.auth_provider_oidc_present, svc->profile.auth_provider_saml_present)) {
+    return true;
+  }
+  femu_services_t *tmp_svc = (femu_services_t *)calloc(1U, sizeof(*tmp_svc));
+  if (tmp_svc == NULL) return false;
+  tmp_svc->profile = svc->profile;
+  femu_btree_fork_view(store, &tmp_svc->auth_store);
+  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  bool ok = true;
+  if (svc->profile.auth_provider_oidc_present) {
+    ok = idp_clear_prefix(&tmp_svc->auth_store, kKeyPrefix, kKeyEnd, kSeqKey, arena);
+    for (size_t i = 0U; ok && i < svc->profile.auth_provider_oidc_count; i++) {
+      const femu_auth_provider_seed_t *s = &svc->profile.auth_provider_oidc_seeds[i];
+      uint16_t status = 0U;
+      femu_slice_t resp_body = femu_slice_from_bytes(NULL, 0U);
+      if (!idp_seed_apply_one(tmp_svc, 0U, s->id, s->body_json, strict, arena, &status, &resp_body) || status != 200U ||
+          arena->allocation_failed) {
+        ok = false;
+      }
+    }
+  }
+  if (ok && svc->profile.auth_provider_saml_present) {
+    ok = idp_clear_prefix(&tmp_svc->auth_store, "saml/", "saml0", "samlseq", arena);
+    for (size_t i = 0U; ok && i < svc->profile.auth_provider_saml_count; i++) {
+      const femu_auth_provider_seed_t *s = &svc->profile.auth_provider_saml_seeds[i];
+      uint16_t status = 0U;
+      femu_slice_t resp_body = femu_slice_from_bytes(NULL, 0U);
+      if (!idp_seed_apply_one(tmp_svc, 1U, s->id, s->body_json, strict, arena, &status, &resp_body) || status != 200U ||
+          arena->allocation_failed) {
+        ok = false;
+      }
+    }
+  }
+  if (ok && !arena->allocation_failed) {
+    femu_btree_adopt_fork(store, &tmp_svc->auth_store);
+  } else {
+    femu_btree_destroy(&tmp_svc->auth_store);
+    ok = false;
+  }
+  free(tmp_svc);
+  return ok;
+}
+
+typedef struct {
+  femu_cow_btree_t *staged;
+  bool ok;
+} idp_copy_ctx_t;
+
+static bool idp_copy_row_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
+  idp_copy_ctx_t *c = (idp_copy_ctx_t *)ctx;
+  c->ok = femu_btree_upsert(c->staged, key, val, NULL) == FEMU_STORE_OK;
+  return c->ok;
+}
+
+static bool idp_copy_prefix_and_seq(const femu_cow_btree_t *src, femu_cow_btree_t *dst,
+                                    const char *lo_s, const char *hi_s, const char *seq_s) {
+  idp_copy_ctx_t ctx = {dst, true};
+  femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(lo_s)};
+  femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(hi_s)};
+  (void)femu_btree_range_scan(src, lo, hi, false, 0U, 0U, idp_copy_row_cb, &ctx);
+  if (!ctx.ok) return false;
+  femu_slice_t seq_val;
+  if (femu_btree_get(src, femu_slice_from_cstr(seq_s), &seq_val) &&
+      femu_btree_upsert(dst, femu_slice_from_cstr(seq_s), seq_val, NULL) != FEMU_STORE_OK) {
+    return false;
+  }
+  return true;
+}
+
+bool auth_oidc_and_didp_config_copy(const femu_cow_btree_t *source, femu_cow_btree_t *staged) {
+  return idp_copy_prefix_and_seq(source, staged, kKeyPrefix, kKeyEnd, kSeqKey) &&
+         idp_copy_prefix_and_seq(source, staged, "didp/", "didp0", "didpseq");
 }

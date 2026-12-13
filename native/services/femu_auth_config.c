@@ -1023,7 +1023,9 @@ bool femu_auth_seed_session_config_for(const femu_services_t *svc, femu_slice_t 
   femu_slice_t stored;
   bool has_src_doc = femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &stored);
   bool ov_perms = cfg_ov != NULL && cfg_ov->has_client_permissions;
-  if (!has_src_doc && !ov_perms && pw_ov == NULL && svc->profile.auth_tenant_seed_count == 0U) return true;
+  bool has_seeds = svc->profile.auth_tenant_seed_count > 0U || svc->profile.auth_provider_oidc_present ||
+                   svc->profile.auth_provider_saml_present;
+  if (!has_src_doc && !ov_perms && pw_ov == NULL && !has_seeds) return true;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return false;
   bool ok = true;
@@ -1057,6 +1059,9 @@ bool femu_auth_seed_session_config_for(const femu_services_t *svc, femu_slice_t 
   }
   if (ok && svc->profile.auth_tenant_seed_count > 0U) {
     ok = femu_auth_seed_tenants(svc, store, svc->auth_seed_clock_ns, &arena);
+  }
+  if (ok && (svc->profile.auth_provider_oidc_present || svc->profile.auth_provider_saml_present)) {
+    ok = femu_auth_seed_providers(svc, store, &arena);
   }
   femu_arena_destroy(&arena);
   return ok;

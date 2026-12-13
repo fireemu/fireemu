@@ -162,6 +162,12 @@ typedef struct {
 } femu_auth_tenant_seed_t;
 
 typedef struct {
+  femu_slice_t id;
+  femu_slice_t body_json;
+  femu_slice_t show_json;
+} femu_auth_provider_seed_t;
+
+typedef struct {
   femu_profile_kind_t kind;
   bool production_exact;
 
@@ -235,6 +241,12 @@ typedef struct {
   size_t auth_pw_override_count;
   const femu_auth_tenant_seed_t *auth_tenant_seeds;
   size_t auth_tenant_seed_count;
+  bool auth_provider_oidc_present;
+  const femu_auth_provider_seed_t *auth_provider_oidc_seeds;
+  size_t auth_provider_oidc_count;
+  bool auth_provider_saml_present;
+  const femu_auth_provider_seed_t *auth_provider_saml_seeds;
+  size_t auth_provider_saml_count;
   bool auth_log_action_codes;
   bool rules_denial_log;
   bool auth_blocking_functions_configured;

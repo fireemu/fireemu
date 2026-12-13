@@ -995,13 +995,15 @@ bool femu_services_reset_all(femu_services_t *svc) {
     femu_btree_destroy(&auth_next);
     return false;
   }
-  if (svc->profile.auth_tenant_seed_count > 0U) {
+  if (svc->profile.auth_tenant_seed_count > 0U || svc->profile.auth_provider_oidc_present ||
+      svc->profile.auth_provider_saml_present) {
     femu_arena_t seed_arena;
     if (!femu_arena_init(&seed_arena, 4096U)) {
       femu_btree_destroy(&auth_next);
       return false;
     }
-    bool seeded = femu_auth_seed_tenants(svc, &auth_next, svc->auth_seed_clock_ns, &seed_arena);
+    bool seeded = femu_auth_seed_tenants(svc, &auth_next, svc->auth_seed_clock_ns, &seed_arena) &&
+                  femu_auth_seed_providers(svc, &auth_next, &seed_arena);
     femu_arena_destroy(&seed_arena);
     if (!seeded) {
       femu_btree_destroy(&auth_next);

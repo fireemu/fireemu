@@ -525,6 +525,16 @@ bool femu_auth_seed_tenants(const femu_services_t *svc,
                             femu_cow_btree_t *store,
                             femu_i128_t now,
                             femu_arena_t *arena);
+bool femu_auth_parse_provider_seeds(const femu_json_val_t *value,
+                                    bool strict,
+                                    femu_arena_t *out_arena,
+                                    femu_arena_t *scratch,
+                                    femu_profile_t *profile,
+                                    char *err,
+                                    size_t err_cap);
+bool femu_auth_seed_providers(const femu_services_t *svc,
+                              femu_cow_btree_t *store,
+                              femu_arena_t *arena);
 bool femu_auth_seed_session_config_for(const femu_services_t *svc, femu_slice_t project, femu_cow_btree_t *store);
 bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t *store);
 

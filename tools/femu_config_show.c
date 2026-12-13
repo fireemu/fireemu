@@ -876,6 +876,22 @@ static void show_schema_settings(show_document_t view, const femu_profile_t *pro
         (void)femu_sbuf_put(view.out, raw.ptr, raw.len);
       }
       (void)femu_sbuf_put_byte(view.out, ']');
+    } else if (strcmp(key, "auth.providers.oidc") == 0 && profile->auth_provider_oidc_present) {
+      (void)femu_sbuf_put_byte(view.out, '[');
+      for (size_t pi = 0U; pi < profile->auth_provider_oidc_count; ++pi) {
+        if (pi != 0U) (void)femu_sbuf_put_byte(view.out, ',');
+        femu_slice_t s = profile->auth_provider_oidc_seeds[pi].show_json;
+        (void)femu_sbuf_put(view.out, s.ptr, s.len);
+      }
+      (void)femu_sbuf_put_byte(view.out, ']');
+    } else if (strcmp(key, "auth.providers.saml") == 0 && profile->auth_provider_saml_present) {
+      (void)femu_sbuf_put_byte(view.out, '[');
+      for (size_t pi = 0U; pi < profile->auth_provider_saml_count; ++pi) {
+        if (pi != 0U) (void)femu_sbuf_put_byte(view.out, ',');
+        femu_slice_t s = profile->auth_provider_saml_seeds[pi].show_json;
+        (void)femu_sbuf_put(view.out, s.ptr, s.len);
+      }
+      (void)femu_sbuf_put_byte(view.out, ']');
     } else if (strcmp(key, "auth.passwordPolicy") == 0 && profile->auth_password_policy_present) {
       char num[32];
       (void)femu_sbuf_puts(view.out, "{\"constraints\":{\"maxLength\":");
