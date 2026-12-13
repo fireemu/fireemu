@@ -199,9 +199,11 @@ def compare_config(native, reference):
         fb = Path(directory) / "firebase.json"
         for port in (None, 0, 4567):
             settings = {"schemaVersion": 1, "profile": "strict", "daemon": {} if port is None else {"loggingPort": port}}
-            for replacement in (None, 0, 4568):
-                fb.write_text(json.dumps({"emulators": {"logging": {"port": replacement}}}))
-                path.write_text(json.dumps(settings if replacement is None else dict(settings, firebaseJson=fb.name)))
+            for logging in (None, {"port": 0}, {"port": 4568}, {"enabled": False},
+                            {"port": 0, "enabled": True}, {"port": 4568, "enabled": False},
+                            {"port": 4568, "enabled": "ignored"}):
+                fb.write_text(json.dumps({"emulators": {"logging": logging}}))
+                path.write_text(json.dumps(settings if logging is None else dict(settings, firebaseJson=fb.name)))
                 a, b = config_rows(native, path), config_rows(reference, path)
                 assert a == b, (a, b)
     print("Logging config differential passed")
@@ -213,10 +215,8 @@ def main():
     compare_config(native, reference)
     if "--config-only" in sys.argv:
         return
-    with daemon(native, firebase={"enabled": False}) as desc:
-        assert ENV not in desc["environment"]
     for binary in (native, reference):
-        for options in ({"flag": 0}, {"config": 0}, {"firebase": {"port": 0}}):
+        for options in ({"flag": 0}, {"config": 0}, {"firebase": {"port": 0}}, {"firebase": {"port": 0, "enabled": True}}):
             with daemon(binary, **options) as desc:
                 assert ENV not in desc["environment"]
         with socket.socket() as official:
@@ -235,7 +235,8 @@ def main():
             port = guard.getsockname()[1]
             with daemon(binary, port, busy=True):
                 pass
-        for options in ({"flag": port}, {"config": port}, {"config": 0, "firebase": {"host": "127.0.0.1", "port": port}}):
+        for options in ({"flag": port}, {"config": port}, {"firebase": {"port": port, "enabled": False}},
+                        {"firebase": {"port": port, "enabled": "ignored"}}, {"config": 0, "firebase": {"host": "127.0.0.1", "port": port}}):
             with daemon(binary, **options) as desc:
                 assert desc["environment"][ENV] == f"127.0.0.1:{port}"
     a, b = observe(native), observe(reference)

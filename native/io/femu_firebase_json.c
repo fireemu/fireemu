@@ -642,12 +642,6 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
     } else if (femu_slice_eq(key, femu_slice_from_cstr("logging"))) {
       if (!fbj_emulator_port(c, entry, "logging", &c->out->has_logging_port, &c->out->logging_port)) return false;
       c->out->has_logging = true;
-      const femu_json_val_t *en = femu_json_object_get(entry, femu_slice_from_cstr("enabled"));
-      if (en) {
-        if (en->kind != FEMU_JSON_BOOL) return fbj_fail(c, "firebase.json: emulators.logging.enabled must be a boolean");
-        c->out->has_logging_enabled = true;
-        c->out->logging_enabled = en->u.bool_val;
-      }
     } else if (femu_slice_eq(key, femu_slice_from_cstr("ui"))) {
       if (!fbj_emulator_port(c, entry, "ui", &c->out->has_ui_port, &c->out->ui_port)) {
         return false;

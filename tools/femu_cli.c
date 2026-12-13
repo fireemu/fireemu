@@ -1531,7 +1531,7 @@ static int cmd_up(int argc, char **argv) {
   cfg.logging_pinned = owned.config.has_logging_port || owned.firebase_json.has_logging;
   cfg.logging_host = owned.firebase_json.logging_host;
   if (owned.firebase_json.has_logging_port) cfg.logging_port = owned.firebase_json.logging_port;
-  cfg.logging_enabled = cfg.logging_port && (!owned.firebase_json.has_logging_enabled || owned.firebase_json.logging_enabled);
+  cfg.logging_enabled = cfg.logging_port != 0;
   for (int i = 2; i < argc; i++) {
     size_t product_id = 0U;
     while (product_id < (size_t)FEMU_PRODUCT_COUNT && strcmp(argv[i], k_product_port_flags[product_id]) != 0) {

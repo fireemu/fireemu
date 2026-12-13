@@ -506,9 +506,12 @@ static femu_i128_t rt_mono_ns(void) {
   return femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
 }
 
+static int64_t rt_epoch_ms(const femu_fn_runtime_t *rt) {
+  return rt_i128_to_epoch_ms(femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
+}
+
 static uint64_t rt_now_virtual_ms(const femu_fn_runtime_t *rt) {
-  femu_i128_t now = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
-  return femu_fn_clock_outbox_ms(rt_i128_to_epoch_ms(now));
+  return femu_fn_clock_outbox_ms(rt_epoch_ms(rt));
 }
 
 static uint64_t rt_task_now_ms(const femu_fn_runtime_t *rt) {
@@ -1989,7 +1992,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     }
     if (fields && fields->kind != FEMU_JSON_OBJECT) fields = NULL;
     femu_log_publish(rt->srv->services.logging, &(femu_log_input_t){
-        severity, femu_slice_from_bytes((const uint8_t *)mptr, mlen), (int64_t)rt_now_virtual_ms(rt),
+        severity, femu_slice_from_bytes((const uint8_t *)mptr, mlen), rt_epoch_ms(rt),
         "functions", *fn_name ? fn_name : NULL, user && user->kind == FEMU_JSON_BOOL && user->u.bool_val, fields});
     femu_worker_logs_structured(rt_current_worker_log_input(rt),
         level != NULL && level->kind == FEMU_JSON_STRING ? level->u.str_val :
@@ -2196,7 +2199,7 @@ static void rt_publish_stderr(femu_fn_runtime_t *rt, const char *bytes, size_t n
   for (size_t i = logs->count - count; i < logs->count; i++) {
     const femu_worker_log_record_t *line = femu_worker_logs_at(logs, i);
     femu_log_publish(rt->srv->services.logging, &(femu_log_input_t){
-        "info", line->display, (int64_t)rt_now_virtual_ms(rt), "functions", NULL, false, NULL});
+        "info", line->display, rt_epoch_ms(rt), "functions", NULL, false, NULL});
   }
 }
 

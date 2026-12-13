@@ -1,4 +1,6 @@
 #include "femu_logging_emulator.h"
+#include "femu_event_loop.h"
+#include "femu_fn_clock.h"
 
 static FEMU_TEST_NOINLINE void test_logging_emulator(void) {
   femu_arena_t a;
@@ -27,6 +29,9 @@ static FEMU_TEST_NOINLINE void test_logging_emulator(void) {
     in.timestamp = i;
     femu_log_publish(bus, &in);
   }
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  CHECK(femu_log_debug_retained(bus) == FEMU_LOG_HISTORY_CAP);
+#endif
   femu_log_subscription_t *sub = femu_log_subscribe(bus);
   CHECK(sub);
   for (int i = 1; i <= 1001; i++) {
@@ -59,7 +64,13 @@ static FEMU_TEST_NOINLINE void test_logging_emulator(void) {
   CHECK(json && strstr(json, "\"timestamp\":1003}"));
   free(json);
   femu_log_unsubscribe(paused);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  CHECK(femu_log_debug_retained(bus) == 4096);
+#endif
   femu_log_unsubscribe(sub);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  CHECK(femu_log_debug_retained(bus) == FEMU_LOG_HISTORY_CAP);
+#endif
   femu_log_destroy(bus);
   femu_arena_destroy(&a);
 }
@@ -67,12 +78,13 @@ static FEMU_TEST_NOINLINE void test_logging_emulator(void) {
 #include <pthread.h>
 #include <poll.h>
 
-typedef struct { femu_log_bus_t *bus; int fd; } log_test_client_t;
+typedef struct { femu_log_bus_t *bus; int fd, done; } log_test_client_t;
 
 static void *log_test_server(void *arg) {
   log_test_client_t *client = arg;
   femu_log_serve(client->bus, client->fd, 1000);
   close(client->fd);
+  if (client->done >= 0) close(client->done);
   return NULL;
 }
 
@@ -95,6 +107,47 @@ static void log_test_text(int fd, const char *text) {
   char payload[256] = {0};
   log_test_read(fd, payload, header[1]);
   CHECK(!strcmp(payload, text));
+}
+
+static void log_test_limits(femu_log_bus_t *bus, const char *request) {
+  int peers[FEMU_LOG_CLIENT_CAP];
+  for (size_t i = 0; i <= FEMU_LOG_CLIENT_CAP; i++) {
+    int pair[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    CHECK(femu_set_nonblocking_cloexec(pair[1]));
+    CHECK(femu_log_dispatch(bus, pair[1]) == (i < FEMU_LOG_CLIENT_CAP));
+    if (i < FEMU_LOG_CLIENT_CAP) peers[i] = pair[0];
+    else {
+      char byte;
+      CHECK(read(pair[0], &byte, 1) == 0);
+      close(pair[0]);
+    }
+  }
+  for (size_t i = 0; i < FEMU_LOG_CLIENT_CAP; i++) close(peers[i]);
+
+  int pair[2], small = 4096;
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  CHECK(femu_set_nonblocking_cloexec(pair[1]));
+  CHECK(setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+  char large[65536];
+  memset(large, 'x', sizeof(large));
+  femu_log_input_t in = {"info", femu_slice_from_bytes((const uint8_t *)large, sizeof(large)), -1, NULL, NULL, false, NULL};
+  femu_log_publish(bus, &in);
+  CHECK(write(pair[0], request, strlen(request)) == (ssize_t)strlen(request));
+  pthread_t thread;
+  int done[2];
+  CHECK(pipe(done) == 0);
+  log_test_client_t client = {bus, pair[1], done[1]};
+  CHECK(!pthread_create(&thread, NULL, log_test_server, &client));
+  char status[13] = {0};
+  log_test_read(pair[0], status, 12);
+  CHECK(!strcmp(status, "HTTP/1.1 101"));
+  struct pollfd closed = {done[0], POLLIN, 0};
+  CHECK(poll(&closed, 1, 100) == 0);
+  CHECK(poll(&closed, 1, 3000) == 1 && (closed.revents & POLLHUP));
+  CHECK(!pthread_join(thread, NULL));
+  close(done[0]);
+  close(pair[0]);
 }
 
 static FEMU_TEST_NOINLINE void test_logging_websocket(void) {
@@ -122,6 +175,19 @@ static FEMU_TEST_NOINLINE void test_logging_websocket(void) {
     close(pair[1]);
   }
   fclose(table);
+  for (size_t i = 0; i < 3; i++) {
+    char bad[] = "GET / HTTP/1.1\r\nX-Test: a!b\r\nUpgrade: websocket\r\nSec-WebSocket-Key: test\r\n\r\n";
+    *strchr(bad, '!') = "\0\r\n"[i];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    CHECK(write(pair[0], bad, sizeof(bad) - 1) == (ssize_t)sizeof(bad) - 1);
+    CHECK(shutdown(pair[0], SHUT_WR) == 0);
+    femu_log_serve(bus, pair[1], 1000);
+    close(pair[1]);
+    char reply[384] = {0};
+    CHECK(read(pair[0], reply, sizeof(reply) - 1) > 0);
+    CHECK(!strncmp(reply, "HTTP/1.1 400 Bad Request", 24) && strstr(reply, "\r\n\r\nmalformed handshake"));
+    close(pair[0]);
+  }
   const char *heads[] = {"GET / HTTP/1.1\r\nHost: remote.example\r\n\r\n",
                          "GET / HTTP/1.1\r\nOrigin: https://remote.example\r\n\r\n",
                          "GET / HTTP/1.1\r\nOrigin: http://localhost\r\nOrigin: http://localhost\r\n\r\n",
@@ -133,7 +199,7 @@ static FEMU_TEST_NOINLINE void test_logging_websocket(void) {
     if (i < 4) CHECK(write(pair[0], heads[i], strlen(heads[i])) == (ssize_t)strlen(heads[i]));
     if (i == 4) {
       pthread_t writer;
-      log_test_client_t server = {bus, pair[1]};
+      log_test_client_t server = {bus, pair[1], -1};
       CHECK(!pthread_create(&writer, NULL, log_test_server, &server));
       CHECK(write(pair[0], oversized, sizeof(oversized)) == (ssize_t)sizeof(oversized));
       CHECK(!pthread_join(writer, NULL));
@@ -147,9 +213,9 @@ static FEMU_TEST_NOINLINE void test_logging_websocket(void) {
     close(pair[0]);
   }
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-  femu_log_input_t in = {"info", femu_slice_from_cstr("old"), 1, NULL, NULL, false, NULL};
+  femu_log_input_t in = {"info", femu_slice_from_cstr("old"), rt_i128_to_epoch_ms(femu_i128_from_sec_nanos(-1, 999999999)), NULL, NULL, false, NULL};
   femu_log_publish(bus, &in);
-  log_test_client_t client = {bus, pair[1]};
+  log_test_client_t client = {bus, pair[1], -1};
   pthread_t thread;
   CHECK(!pthread_create(&thread, NULL, log_test_server, &client));
   const char request[] = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
@@ -157,10 +223,10 @@ static FEMU_TEST_NOINLINE void test_logging_websocket(void) {
   char response[256] = {0};
   for (size_t i = 0; i < sizeof(response) - 1 && !strstr(response, "\r\n\r\n"); i++) log_test_read(pair[0], response + i, 1);
   CHECK(strstr(response, "101 Switching Protocols") && strstr(response, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
-  log_test_text(pair[0], "{\"data\":{},\"level\":\"info\",\"message\":\"old\",\"timestamp\":1}");
+  log_test_text(pair[0], "{\"data\":{},\"level\":\"info\",\"message\":\"old\",\"timestamp\":-1}");
   in.message = femu_slice_from_cstr("new");
   femu_log_publish(bus, &in);
-  log_test_text(pair[0], "{\"data\":{},\"level\":\"info\",\"message\":\"new\",\"timestamp\":1}");
+  log_test_text(pair[0], "{\"data\":{},\"level\":\"info\",\"message\":\"new\",\"timestamp\":-1}");
   uint8_t controls[] = {137,129,1,2,3,4,64,136,128,1,2,3,4};
   CHECK(write(pair[0], controls, sizeof(controls)) == (ssize_t)sizeof(controls));
   uint8_t reply[7], expected[] = {138,1,65,136,2,3,232};
@@ -168,5 +234,6 @@ static FEMU_TEST_NOINLINE void test_logging_websocket(void) {
   CHECK(!memcmp(reply, expected, sizeof(reply)));
   close(pair[0]);
   CHECK(!pthread_join(thread, NULL));
+  log_test_limits(bus, request);
   femu_log_destroy(bus);
 }

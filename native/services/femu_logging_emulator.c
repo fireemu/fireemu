@@ -249,7 +249,8 @@ struct femu_log_bus {
   pthread_t thread;
   int listener;
   unsigned clients;
-  uint64_t seq;
+  size_t subscribers;
+  uint64_t first, seq;
   log_entry_t *ring[LIVE_CAP];
 };
 
@@ -274,6 +275,16 @@ femu_log_bus_t *femu_log_create(void) {
   return b;
 }
 
+/* Under lock, drop only the ring references. Snapshots own separate references. */
+static void trim_history(femu_log_bus_t *b) {
+  uint64_t first = log_first(b->seq, FEMU_LOG_HISTORY_CAP);
+  while (b->first < first) {
+    size_t slot = b->first++ % LIVE_CAP;
+    release_entry(b->ring[slot]);
+    b->ring[slot] = NULL;
+  }
+}
+
 void femu_log_publish(femu_log_bus_t *b, const femu_log_input_t *in) {
   if (!b) return;
   char *json = femu_log_bundle(in);
@@ -284,13 +295,21 @@ void femu_log_publish(femu_log_bus_t *b, const femu_log_input_t *in) {
   entry->text = json;
   pthread_mutex_lock(&b->lock);
   size_t slot = b->seq++ % LIVE_CAP;
-  release_entry(b->ring[slot]);
+  if (b->ring[slot]) {
+    release_entry(b->ring[slot]);
+    b->first++;
+  }
   b->ring[slot] = entry;
+  if (!b->subscribers) trim_history(b);
   pthread_mutex_unlock(&b->lock);
 }
 
 void femu_log_unsubscribe(femu_log_subscription_t *s) {
   if (!s) return;
+  femu_log_bus_t *b = s->bus;
+  pthread_mutex_lock(&b->lock);
+  if (--b->subscribers == 0) trim_history(b);
+  pthread_mutex_unlock(&b->lock);
   while (s->pos < s->count) release_entry(s->history[s->pos++]);
   free(s);
 }
@@ -300,6 +319,7 @@ femu_log_subscription_t *femu_log_subscribe(femu_log_bus_t *b) {
   if (!s) return NULL;
   s->bus = b;
   pthread_mutex_lock(&b->lock);
+  b->subscribers++;
   s->cursor = b->seq;
   uint64_t start = log_first(b->seq, FEMU_LOG_HISTORY_CAP);
   for (uint64_t i = start; i < b->seq; i++) {
@@ -313,8 +333,7 @@ static log_entry_t *next_entry(femu_log_subscription_t *s) {
   if (s->pos < s->count) return s->history[s->pos++];
   femu_log_bus_t *b = s->bus;
   pthread_mutex_lock(&b->lock);
-  uint64_t first = log_first(b->seq, LIVE_CAP);
-  if (s->cursor < first) s->cursor = first;
+  if (s->cursor < b->first) s->cursor = b->first;
   log_entry_t *entry = s->cursor == b->seq ? NULL : retain_entry(b->ring[s->cursor++ % LIVE_CAP]);
   pthread_mutex_unlock(&b->lock);
   return entry;
@@ -364,16 +383,27 @@ typedef struct {
   int fd;
 } client_t;
 
+static int64_t mono_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 static bool send_all(client_t *c, const void *bytes, size_t len) {
   const uint8_t *p = bytes;
+  int64_t stalled = -1;
   while (len && !atomic_load(&c->bus->stop)) {
     ssize_t n = send(c->fd, p, len, 0);
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      int64_t now = mono_ms();
+      if (stalled < 0) stalled = now;
+      if (now - stalled >= 1000) return false;
       struct pollfd f = {c->fd, POLLOUT, 0};
       if (poll(&f, 1, 50) >= 0) continue;
     }
     if (n <= 0) return false;
+    stalled = -1;
     p += n;
     len -= (size_t)n;
   }
@@ -409,7 +439,8 @@ static bool accept_key(const char *key, char out[29]) {
   return ok;
 }
 
-static bool upgrade(client_t *c, char *head) {
+static bool upgrade(client_t *c, char *head, size_t len) {
+  if (memchr(head, 0, len)) goto malformed;
   char *line = strstr(head, "\r\n");
   if (!line) goto malformed;
   *line = 0;
@@ -421,11 +452,11 @@ static bool upgrade(client_t *c, char *head) {
   bool websocket = false, hosts = false, origins = false;
   for (line += 2; *line;) {
     char *end = strstr(line, "\r\n");
-    if (!end) goto malformed;
+    if (!end || strpbrk(line, "\r\n") != end) goto malformed;
     *end = 0;
     if (!*line) break;
     char *v = strchr(line, ':');
-    if (!v || v == line || strpbrk(line, "\r\n")) goto malformed;
+    if (!v || v == line) goto malformed;
     *v++ = 0;
     for (char *p = line; *p; p++)
       if (!isalnum((unsigned char)*p) && !strchr("!#$%&'*+-.^_`|~", *p)) goto malformed;
@@ -448,12 +479,6 @@ static bool upgrade(client_t *c, char *head) {
   return (size_t)n < sizeof(response) && send_all(c, response, (size_t)n);
 malformed:
   return refuse(c, "400 Bad Request", "malformed handshake");
-}
-
-static int64_t mono_ms(void) {
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static bool frame(client_t *c, uint8_t opcode, const void *bytes, size_t n) {
@@ -493,7 +518,7 @@ void femu_log_serve(femu_log_bus_t *bus, int socket_fd, uint32_t timeout_ms) {
     }
   }
   head[used] = 0;
-  if (memchr(head, 0, used) || !upgrade(c, head)) return;
+  if (!upgrade(c, head, used)) return;
   femu_log_subscription_t *s = femu_log_subscribe(c->bus);
   if (!s) return;
   size_t cap = 8192;
@@ -559,6 +584,25 @@ static void *connection(void *arg) {
   return NULL;
 }
 
+bool femu_log_dispatch(femu_log_bus_t *b, int sock) {
+  client_t *c = malloc(sizeof(*c));
+  if (!c) { close(sock); return false; }
+  *c = (client_t){b, sock};
+  pthread_t t;
+  pthread_mutex_lock(&b->lock);
+  bool accepted = b->clients < FEMU_LOG_CLIENT_CAP && !pthread_create(&t, NULL, connection, c);
+  if (accepted) {
+    b->clients++;
+    pthread_detach(t);
+  }
+  pthread_mutex_unlock(&b->lock);
+  if (!accepted) {
+    free(c);
+    close(sock);
+  }
+  return accepted;
+}
+
 static void *accept_loop(void *arg) {
   femu_log_bus_t *b = arg;
   struct pollfd fd = {b->listener, POLLIN, 0};
@@ -566,21 +610,12 @@ static void *accept_loop(void *arg) {
     if (poll(&fd, 1, 50) <= 0) continue;
     bool remote;
     int sock = femu_tcp_accept_nonblocking(fd.fd, &remote);
-    if (sock < 0) continue;
-    if (remote) { close(sock); continue; }
-    client_t *c = malloc(sizeof(*c));
-    if (!c) { close(sock); continue; }
-    *c = (client_t){b, sock};
-    pthread_t t;
-    pthread_mutex_lock(&b->lock);
-    if (!pthread_create(&t, NULL, connection, c)) {
-      b->clients++;
-      pthread_detach(t);
-    } else {
-      free(c);
-      close(sock);
+    if (sock < 0) {
+      if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) (void)poll(NULL, 0, 50);
+      continue;
     }
-    pthread_mutex_unlock(&b->lock);
+    if (remote) { close(sock); continue; }
+    (void)femu_log_dispatch(b, sock);
   }
   return NULL;
 }
@@ -591,6 +626,16 @@ bool femu_log_start(femu_log_bus_t *b, int listener) {
   b->listener = -1;
   return false;
 }
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+size_t femu_log_debug_retained(femu_log_bus_t *b) {
+  size_t count = 0;
+  pthread_mutex_lock(&b->lock);
+  for (size_t i = 0; i < LIVE_CAP; i++) count += b->ring[i] != NULL;
+  pthread_mutex_unlock(&b->lock);
+  return count;
+}
+#endif
 
 void femu_log_destroy(femu_log_bus_t *b) {
   if (!b) return;
