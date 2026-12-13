@@ -185,8 +185,7 @@ static char *artifact_load_auth_at(int root, const char *project, femu_slice_t *
   int auth = openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   char *data = NULL;
   if (auth >= 0 && femu_arena_init(&config->arena, 4096U)) {
-    if (artifact_entries_known(root, k_artifact_manifest, k_artifact_auth, NULL) &&
-        artifact_entries_known(auth, k_artifact_accounts, k_artifact_config, k_artifact_settings) &&
+    if (artifact_entries_known(auth, k_artifact_accounts, k_artifact_config, k_artifact_settings) &&
         artifact_read_manifest(root, &config->arena) && artifact_load_config_at(auth, &config->arena, config) &&
         artifact_load_settings_at(auth, project, &config->arena, &config->project)) {
       data = artifact_read_at(auth, k_artifact_accounts, accounts);
@@ -219,11 +218,90 @@ typedef struct {
   char name[NAME_MAX + 1U];
   char missing_parents[PATH_MAX];
   bool present;
+  bool below_shared;
+  unsigned sections;
+  const char *auth_project;
   struct stat expected;
 } artifact_destination_t;
 
+enum { ART_AUTH = 1, ART_FIRESTORE = 2, ART_STORAGE = 4, ART_DATABASE = 8 };
+
+static bool artifact_parent_trusted(int fd, bool *below_shared);
+static bool artifact_trusted(const struct stat *st, bool parent);
+
+/* Keep the walked trust history even when an absolute link or ".." leaves a shared directory. */
+static int artifact_walk_parent(char *text, char *missing, bool *shared) {
+  const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+  int fd = open(*text == '/' ? "/" : ".", flags);
+  if (fd < 0) return -1;
+  if (!artifact_parent_trusted(fd, shared)) goto fail;
+  unsigned links = 0;
+  /* Only the original suffix may contain parents that need to be created. */
+  char *original = text;
+  char *part = text;
+  for (;;) {
+    part += strspn(part, "/");
+    if (!*part) return fd;
+    char *rest = part + strcspn(part, "/");
+    if (*rest) *rest++ = 0;
+    if (strlen(part) > NAME_MAX) { errno = ENAMETOOLONG; goto fail; }
+    if (!strcmp(part, ".")) { part = rest; continue; }
+    struct stat st;
+    if (*missing || fstatat(fd, part, &st, AT_SYMLINK_NOFOLLOW)) {
+      if (part < original || (!*missing && errno != ENOENT)) goto fail;
+      if (!strcmp(part, "..")) { errno = EINVAL; goto fail; }
+      size_t used = strlen(missing);
+      if (used + (used != 0) + strlen(part) >= PATH_MAX) { errno = ENAMETOOLONG; goto fail; }
+      if (used) missing[used++] = '/';
+      strcpy(missing + used, part);
+    } else if (S_ISLNK(st.st_mode)) {
+      struct stat holder;
+      if (++links > 40) { errno = ELOOP; goto fail; }
+      if (fstat(fd, &holder)) goto fail;
+      if (st.st_uid != 0 && (st.st_uid != geteuid() || (holder.st_mode & 022))) { errno = EACCES; goto fail; }
+      char link[PATH_MAX];
+      ssize_t n = readlinkat(fd, part, link, sizeof(link));
+      if (n < 0) goto fail;
+      if (!n) { errno = EINVAL; goto fail; }
+      if (part >= original) {
+        const char *next = rest + strspn(rest, "/");
+        while (next[0] == '.' && next[1] == '/') next += 2 + strspn(next + 2, "/");
+        if (!strncmp(next, "..", 2) && (!next[2] || next[2] == '/')) { errno = EINVAL; goto fail; }
+      }
+      size_t tail = strlen(rest);
+      if ((size_t)n + tail + 2 > PATH_MAX) { errno = ENAMETOOLONG; goto fail; }
+      original = text + n + 1 + (rest < original ? original - rest : 0);
+      memmove(text + n + 1, rest, tail + 1);
+      memcpy(text, link, (size_t)n);
+      text[n] = '/';
+      if (*text == '/') {
+        int root = open("/", flags);
+        if (root < 0) goto fail;
+        close(fd);
+        fd = root;
+      }
+      part = text;
+      continue;
+    } else {
+      int next = openat(fd, part, flags);
+      if (next < 0) goto fail;
+      close(fd);
+      fd = next;
+      if (fstat(fd, &st) || !artifact_trusted(&st, true)) goto fail;
+      *shared |= (st.st_mode & 022) != 0;
+    }
+    part = rest;
+  }
+fail: {
+    int error = errno;
+    close(fd);
+    errno = error;
+    return -1;
+  }
+}
+
 /* Capture the nearest existing parent and record the remaining components without creating them. */
-static int artifact_open_parent(const char *path, char name[NAME_MAX + 1U], char missing[PATH_MAX]) {
+static int artifact_open_parent(const char *path, char name[NAME_MAX + 1U], char missing[PATH_MAX], bool *shared) {
   char text[PATH_MAX];
   size_t length = strlen(path);
   if (length == 0U || length >= sizeof(text)) { errno = EINVAL; return -1; }
@@ -238,6 +316,13 @@ static int artifact_open_parent(const char *path, char name[NAME_MAX + 1U], char
   }
   memcpy(name, leaf, size + 1U);
   missing[0] = '\0';
+  if (shared) {
+    if (!slash) text[0] = 0;
+    else if (slash == text) text[1] = 0;
+    else *slash = 0;
+    return artifact_walk_parent(text, missing, shared);
+  }
+  /* Read-only imports retain normal filesystem path resolution. */
   if (slash == NULL) return open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (slash == text) return open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   *slash = '\0';
@@ -288,30 +373,72 @@ static bool artifact_open_same_identity(int directory, const char *name, const s
          S_ISDIR(current.st_mode) && current.st_dev == expected->st_dev && current.st_ino == expected->st_ino;
 }
 
-static bool artifact_target_allowed(int root, const char *project) {
-  if (artifact_entries_known(root, NULL, NULL, NULL)) return true;
-  femu_slice_t accounts = {0};
-  artifact_auth_config_t config = {0};
-  char *data = artifact_load_auth_at(root, project, &accounts, &config);
-  bool accepted = false;
-  femu_arena_t arena;
-  if (data != NULL && femu_arena_init(&arena, 4096U)) {
-    accepted = femu_auth_artifact_check_accounts(accounts, &arena) == NULL;
-    femu_arena_destroy(&arena);
-  }
-  femu_arena_destroy(&config.arena);
-  free(data);
-  return accepted;
+static bool artifact_trusted(const struct stat *st, bool parent) {
+  bool sticky = parent && st->st_uid == 0 && (st->st_mode & S_ISVTX);
+  bool owner = st->st_uid == geteuid() || st->st_uid == 0;
+  if (S_ISDIR(st->st_mode) && femu_hub_trusted_directory(owner, (st->st_mode & 022) != 0, sticky)) return true;
+  errno = EACCES;
+  return false;
 }
 
-static bool artifact_prepare_destination(artifact_destination_t *target, const char *path,
-                                         const char *project) {
-  target->parent = artifact_open_parent(path, target->name, target->missing_parents);
+static bool artifact_parent_trusted(int fd, bool *below_shared) {
+  if (below_shared) *below_shared = false;
+  int cur = dup(fd);
+  if (cur < 0) return false;
+  struct stat prev = {0};
+  bool have_prev = false;
+  for (size_t hops = 0U; hops < 256U; hops++) {
+    struct stat st;
+    if (fstat(cur, &st) != 0 || !artifact_trusted(&st, true)) {
+      int err = errno;
+      (void)close(cur);
+      errno = err;
+      return false;
+    }
+    if (below_shared && (st.st_mode & 022) != 0) *below_shared = true;
+    if (have_prev && st.st_dev == prev.st_dev && st.st_ino == prev.st_ino) {
+      (void)close(cur);
+      return true;
+    }
+    prev = st;
+    have_prev = true;
+    int up = openat(cur, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int err = errno;
+    (void)close(cur);
+    if (up < 0) {
+      errno = err;
+      return false;
+    }
+    cur = up;
+  }
+  (void)close(cur);
+  errno = ELOOP;
+  return false;
+}
+
+static bool artifact_target_allowed(int root, const char *auth_project) {
+  if (artifact_entries_known(root, NULL, NULL, NULL)) return true;
+  struct stat manifest;
+  if (fstatat(root, k_artifact_manifest, &manifest, AT_SYMLINK_NOFOLLOW) || !S_ISREG(manifest.st_mode)) return false;
+  if (!auth_project) return true;
+  /* The Auth-only CLI must still refuse to overwrite accounts that it cannot represent. */
+  femu_slice_t accounts = {0};
+  artifact_auth_config_t config = {0};
+  char *data = artifact_load_auth_at(root, auth_project, &accounts, &config);
+  bool valid = data && !femu_auth_artifact_check_accounts(accounts, &config.arena);
+  free(data);
+  femu_arena_destroy(&config.arena);
+  return valid;
+}
+
+static bool artifact_prepare_destination(artifact_destination_t *target, const char *path) {
+  target->parent = artifact_open_parent(path, target->name, target->missing_parents, &target->below_shared);
   if (target->parent < 0) return false;
   if (target->missing_parents[0] != '\0') return true;
   if (fstatat(target->parent, target->name, &target->expected, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
   target->present = true;
   if (!S_ISDIR(target->expected.st_mode)) { errno = ENOTDIR; return false; }
+  if (target->below_shared && !artifact_trusted(&target->expected, false)) return false;
   char current[PATH_MAX], resolved[PATH_MAX];
   if (getcwd(current, sizeof(current)) == NULL || realpath(path, resolved) == NULL) return false;
   size_t n = strlen(resolved);
@@ -321,7 +448,7 @@ static bool artifact_prepare_destination(artifact_destination_t *target, const c
   }
   int root = openat(target->parent, target->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (root < 0) return false;
-  bool allowed = artifact_target_allowed(root, project);
+  bool allowed = artifact_target_allowed(root, target->auth_project);
   (void)close(root);
   if (!allowed) errno = EEXIST;
   return allowed;
@@ -331,7 +458,7 @@ static bool artifact_prepare_destination(artifact_destination_t *target, const c
 static bool artifact_load_auth(const char *path, const char *project, const artifact_destination_t *target,
                                femu_slice_t *accounts, char **data, artifact_auth_config_t *config) {
   char name[NAME_MAX + 1U], missing[PATH_MAX];
-  int parent = artifact_open_parent(path, name, missing);
+  int parent = artifact_open_parent(path, name, missing, NULL);
   if (parent < 0) return false;
   int root = missing[0] == '\0' ? openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
   if (missing[0] != '\0') errno = ENOENT;
@@ -353,27 +480,103 @@ static bool artifact_load_auth(const char *path, const char *project, const arti
   return allowed;
 }
 
-static bool artifact_unlink_if_present(int parent, const char *name, int flags) {
-  return unlinkat(parent, name, flags) == 0 || errno == ENOENT;
+static bool artifact_managed(int root, const char *name, unsigned sections) {
+  if (!strcmp(name, k_artifact_manifest)) return true;
+  if (!strcmp(name, k_artifact_auth)) return sections & ART_AUTH;
+  if (!strcmp(name, "storage_export")) return sections & ART_STORAGE;
+  if (!strcmp(name, "database_export")) return sections & ART_DATABASE;
+  if (!(sections & ART_FIRESTORE)) return false;
+  if (!strcmp(name, "firestore_export") || !strcmp(name, "fireemu-firestore-field-config.json")) return true;
+  if (strncmp(name, "firestore_export_", 17)) return false;
+  int db = openat(root, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (db < 0) return false;
+  struct stat st;
+  bool managed = !fstatat(db, "firestore_export.overall_export_metadata", &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode);
+  close(db);
+  return managed;
 }
 
-static bool artifact_remove_known_tree(int parent, const char *name) {
-  int root = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (root < 0) return errno == ENOENT;
-  int auth = openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  bool ok = auth >= 0 ? artifact_unlink_if_present(auth, k_artifact_accounts, 0) &&
-                        artifact_unlink_if_present(auth, k_artifact_config, 0) &&
-                        artifact_unlink_if_present(auth, k_artifact_settings, 0) : errno == ENOENT;
-  int failure = errno;
-  if (auth >= 0) (void)close(auth);
-  if (ok) {
-    ok = artifact_unlink_if_present(root, k_artifact_auth, AT_REMOVEDIR) &&
-         artifact_unlink_if_present(root, k_artifact_manifest, 0);
-    failure = errno;
+typedef struct {
+  size_t entries;
+  uint64_t bytes;
+  unsigned sections;
+} artifact_budget_t;
+
+static bool artifact_copy_file(int source, int dest, const char *name, artifact_budget_t *budget) {
+  int in = openat(source, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+  if (in < 0) return false;
+  struct stat st;
+  int out = fstat(in, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+            st.st_size >= 0 && (uint64_t)st.st_size <= budget->bytes
+      ? openat(dest, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+  bool ok = out >= 0;
+  uint8_t buf[16384];
+  uint64_t copied = 0;
+  while (ok) {
+    ssize_t n = read(in, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) continue;
+    if (!n) break;
+    if (n < 0 || (uint64_t)n > budget->bytes) { ok = false; break; }
+    budget->bytes -= (uint64_t)n;
+    copied += (uint64_t)n;
+    for (ssize_t sent = 0; sent < n;) {
+      ssize_t w = write(out, buf + sent, (size_t)(n - sent));
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) { ok = false; break; }
+      sent += w;
+    }
   }
-  (void)close(root);
-  if (!ok) errno = failure;
-  return ok && artifact_unlink_if_present(parent, name, AT_REMOVEDIR);
+  close(in);
+  if (ok && (copied != (uint64_t)st.st_size || fsync(out))) ok = false;
+  if (out >= 0 && close(out)) ok = false;
+  return ok;
+}
+
+/* With a destination, copy only unmanaged trees. Without one, unlink a private, identity-checked stage. */
+static bool artifact_walk(int source, int dest, unsigned depth, artifact_budget_t *budget) {
+  if (depth > 64) { errno = ELOOP; return false; }
+  struct stat parent;
+  if (fstat(source, &parent)) return false;
+  int fd = openat(source, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) return false;
+  DIR *dir = fdopendir(fd);
+  if (!dir) { close(fd); return false; }
+  bool ok = true, manifest = false;
+  while (ok) {
+    errno = 0;
+    struct dirent *entry = readdir(dir);
+    if (!entry) { ok = !errno; break; }
+    const char *name = entry->d_name;
+    if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+    struct stat st;
+    if (fstatat(source, name, &st, AT_SYMLINK_NOFOLLOW)) { ok = false; break; }
+    if (dest < 0 && !depth && !strcmp(name, k_artifact_manifest) && S_ISREG(st.st_mode)) {
+      manifest = true;
+      continue;
+    }
+    if (dest >= 0) {
+      if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) { errno = EINVAL; ok = false; break; }
+      if (!depth && artifact_managed(source, name, budget->sections)) continue;
+      if (!budget->entries) { errno = EFBIG; ok = false; break; }
+      --budget->entries;
+    }
+    if (S_ISDIR(st.st_mode)) {
+      if (st.st_dev != parent.st_dev) { errno = EXDEV; ok = false; break; }
+      int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+      int sub = openat(source, name, flags);
+      int copy = dest >= 0 && !mkdirat(dest, name, 0700) ? openat(dest, name, flags) : -1;
+      struct stat opened;
+      ok = sub >= 0 && (dest < 0 || copy >= 0) && !fstat(sub, &opened) && opened.st_dev == st.st_dev &&
+           opened.st_ino == st.st_ino && artifact_walk(sub, copy, depth + 1, budget);
+      if (copy >= 0) close(copy);
+      if (sub >= 0) close(sub);
+      if (ok && dest < 0) ok = !unlinkat(source, name, AT_REMOVEDIR);
+    } else {
+      ok = dest < 0 ? !unlinkat(source, name, 0) : artifact_copy_file(source, dest, name, budget);
+    }
+  }
+  closedir(dir);
+  return ok && (!manifest || unlinkat(source, k_artifact_manifest, 0) == 0);
 }
 
 static bool artifact_atomic_publish(int parent, const char *stage, const char *name, bool exchange) {
@@ -391,109 +594,72 @@ static bool artifact_atomic_publish(int parent, const char *stage, const char *n
 #endif
 }
 
-static bool artifact_fill_stage(int parent, const char *stage,
-                                const femu_auth_artifact_project_t *settings_values, femu_slice_t accounts) {
-  int root = openat(parent, stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (root < 0) return false;
-  int auth = mkdirat(root, k_artifact_auth, 0700) == 0
-                 ? openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
-  char config_json[256];
-  bool ok = auth >= 0 && artifact_write_project_json(settings_values, config_json, sizeof(config_json)) &&
-            artifact_write_at(auth, k_artifact_accounts, accounts) &&
-            artifact_write_at(auth, k_artifact_config, femu_slice_from_cstr(config_json)) &&
-            (settings_values->sidecar.len == 0U || artifact_write_at(auth, k_artifact_settings, settings_values->sidecar)) &&
-            artifact_write_at(root, k_artifact_manifest, femu_slice_from_cstr(k_artifact_manifest_json));
-  int failure = errno;
-  if (auth >= 0) (void)close(auth);
-  (void)close(root);
-  if (!ok) errno = failure == 0 ? EIO : failure;
-  return ok;
+static bool artifact_check_target(int parent, const artifact_destination_t *target, bool *below_shared_out) {
+  bool below_shared = false;
+  if (!artifact_parent_trusted(parent, &below_shared)) return false;
+  below_shared |= target->below_shared;
+  if (below_shared_out) *below_shared_out = below_shared;
+  if (!target->present) return true;
+  struct stat st;
+  return !fstatat(parent, target->name, &st, AT_SYMLINK_NOFOLLOW) &&
+         (!below_shared || artifact_trusted(&st, false)) &&
+         st.st_dev == target->expected.st_dev && st.st_ino == target->expected.st_ino;
 }
 
-static void artifact_report_stage_error(const char *operation, const char *path, const char *stage, int failure) {
-  fprintf(stderr, "femu_cli up: %s beside '%s' at '%s': %s\n", operation, path, stage, strerror(failure));
-}
+typedef const char *(*artifact_writer_t)(int root, void *ctx);
 
-static void artifact_discard_work_stage(int parent, const char *stage, const char *path) {
-  if (!artifact_remove_known_tree(parent, stage)) {
-    artifact_report_stage_error("cannot remove the private Auth artifact stage", path, stage, errno);
-  }
-}
-
-/* Write privately, then either reserve the destination or exchange it atomically with the captured target. */
-static bool artifact_publish_auth_at(const artifact_destination_t *target, int parent, const char *path,
-                                     const char *project, const femu_auth_artifact_project_t *settings_values,
-                                     femu_slice_t accounts,
-                                     const char **operation) {
-  if (target->present) {
-    if (!artifact_open_same_identity(parent, target->name, &target->expected)) { errno = ESTALE; return false; }
-    int root = openat(parent, target->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (root < 0) return false;
-    bool allowed = artifact_target_allowed(root, project);
-    (void)close(root);
-    if (!allowed) { errno = EEXIST; return false; }
-  }
-  uint64_t nonce;
-  if (!femu_crypto_random_bytes((uint8_t *)&nonce, sizeof(nonce))) { errno = EIO; return false; }
+static const char *artifact_publish(const artifact_destination_t *target, artifact_writer_t writer, void *ctx) {
+  if (!artifact_parent_trusted(target->parent, NULL)) return "untrusted export parent directory";
+  int parent = artifact_make_parents(target->parent, target->missing_parents);
+  if (parent < 0) return "cannot create the export parent directory";
+  int previous = -1, root = -1;
   char stage[64];
-  (void)snprintf(stage, sizeof(stage), ".femu-auth-artifact-%016" PRIx64, nonce);
-  if (mkdirat(parent, stage, 0700) != 0) return false;
-  if (!artifact_fill_stage(parent, stage, settings_values, accounts) ||
-      !artifact_atomic_publish(parent, stage, target->name, target->present)) {
-    int failure = errno;
-    artifact_discard_work_stage(parent, stage, path);
-    errno = failure;
-    return false;
+  struct stat identity;
+  int failure = 0;
+  const char *error = "the export destination changed or is not trusted";
+  bool below_shared = false;
+  if (!artifact_check_target(parent, target, &below_shared)) goto done;
+  if (target->present) {
+    previous = openat(parent, target->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat opened;
+    if (previous < 0 || fstat(previous, &opened) || opened.st_dev != target->expected.st_dev ||
+        opened.st_ino != target->expected.st_ino || (below_shared && !artifact_trusted(&opened, false)) ||
+        !artifact_target_allowed(previous, target->auth_project)) goto done;
   }
+  error = "cannot create the private export stage";
+  uint64_t nonce;
+  if (!femu_crypto_random_bytes((uint8_t *)&nonce, sizeof(nonce))) goto done;
+  snprintf(stage, sizeof(stage), ".femu-export-%016" PRIx64, nonce);
+  if (mkdirat(parent, stage, 0700)) goto done;
+  root = openat(parent, stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (root < 0 || fstat(root, &identity)) { (void)unlinkat(parent, stage, AT_REMOVEDIR); goto done; }
+  artifact_budget_t budget = {25000, UINT64_C(1073741824), target->auth_project ? ART_AUTH : target->sections};
+  error = "cannot preserve unmanaged export entries";
+  if (previous >= 0 && !artifact_walk(previous, root, 0, &budget)) goto discard;
+  errno = 0;
+  error = writer(root, ctx);
+  if (error) goto discard;
+  error = "cannot publish the staged export";
+  if (!artifact_check_target(parent, target, NULL) || !artifact_open_same_identity(parent, stage, &identity) ||
+      !artifact_atomic_publish(parent, stage, target->name, target->present)) goto discard;
   if (target->present && !artifact_open_same_identity(parent, stage, &target->expected)) {
-    /* A replacement appeared between the identity check and exchange. Leave the displaced directory if rollback fails. */
-    if (artifact_atomic_publish(parent, stage, target->name, true)) {
-      artifact_discard_work_stage(parent, stage, path);
-    } else {
-      artifact_report_stage_error("cannot restore the Auth artifact after an unexpected exchange", path, stage, errno);
-    }
-    errno = ESTALE;
-    return false;
+    error = "the export target changed during publication";
+    if (!artifact_atomic_publish(parent, stage, target->name, true)) goto done;
+    goto discard;
   }
-  if (target->present && !artifact_remove_known_tree(parent, stage)) {
-    int failure = errno;
-    artifact_report_stage_error("cannot remove the displaced Auth artifact", path, stage, failure);
-    *operation = "cleanup after publishing the new Auth artifact";
-    errno = failure;
-    return false;
-  }
-  return true;
-}
-
-static bool artifact_export_auth(const femu_server_t *srv, const artifact_destination_t *target,
-                                 const char *path) {
-  femu_arena_t arena;
-  if (!femu_arena_init(&arena, 4096U)) {
-    fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': out of memory\n", path);
-    return false;
-  }
-  femu_slice_t accounts;
-  femu_auth_artifact_project_t settings_values;
-  const char *refusal = femu_auth_artifact_export_project(&srv->services, &arena, &settings_values);
-  if (refusal == NULL && settings_values.sidecar.len > AUTH_ARTIFACT_MAX_FILE) {
-    refusal = "Auth project settings exceed the supported file size";
-  }
-  if (refusal == NULL) refusal = femu_auth_artifact_export_accounts(&srv->services, &arena, &accounts);
-  bool ok = false;
-  const char *operation = NULL;
-  if (refusal == NULL) {
-    int parent = artifact_make_parents(target->parent, target->missing_parents);
-    if (parent >= 0) {
-      ok = artifact_publish_auth_at(target, parent, path, srv->project_id,
-                                    &settings_values, accounts, &operation);
-      int failure = errno;
-      (void)close(parent);
-      errno = failure;
-    }
-  }
-  if (!ok) fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': %s%s%s\n",
-                   path, operation != NULL ? operation : "", operation != NULL ? ": " : "",
-                   refusal != NULL ? refusal : strerror(errno));
-  femu_arena_destroy(&arena);
-  return ok;
+  error = NULL;
+  if (previous >= 0 && (!artifact_walk(previous, -1, 0, NULL) || unlinkat(parent, stage, AT_REMOVEDIR) != 0))
+    error = target->auth_project ? "cannot remove the displaced Auth artifact" : "cannot remove the displaced export";
+  goto done;
+discard:
+  failure = errno;
+  if (artifact_open_same_identity(parent, stage, &identity) && artifact_walk(root, -1, 0, NULL))
+    (void)unlinkat(parent, stage, AT_REMOVEDIR);
+done:
+  if (error && !failure) failure = errno;
+  if (root >= 0) close(root);
+  if (previous >= 0) close(previous);
+  close(parent);
+  errno = failure;
+  return error;
 }

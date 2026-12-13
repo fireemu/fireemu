@@ -8229,8 +8229,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       bool enable = femu_slice_eq(leaf, femu_slice_from_cstr("enableBackgroundTriggers"));
       femu_arena_destroy(&arena);
       if (rt) {
-        rt->outbox.background_triggers_enabled = enable;
-        if (!enable) rt_auth_pending_clear(rt);
+        femu_fn_runtime_set_background_triggers(rt, enable);
       }
       femu_server_send_conn_json(
           rt->srv,
@@ -8731,6 +8730,11 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   srv->services.on_trigger_batch_abort = rt_cb_trigger_batch_abort;
   srv->admission_closed_for_startup = false;
   return rt;
+}
+
+void femu_fn_runtime_set_background_triggers(femu_fn_runtime_t *rt, bool enabled) {
+  rt->outbox.background_triggers_enabled = enabled;
+  if (!enabled) rt_auth_pending_clear(rt);
 }
 
 void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {

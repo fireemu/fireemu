@@ -42,6 +42,8 @@
 #include "femu_services.h"
 #include "femu_slice.h"
 #include "femu_ui.h"
+#include "femu_hub.h"
+#include "femu_hub_policy.h"
 #include "femu_ui_index.h"
 #include "femu_wire.h"
 
@@ -1404,6 +1406,10 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
 
 #include "femu_cli_auth_artifact.inc"
 
+#include "femu_cli_hub_export.inc"
+
+static const femu_hub_export_fn hub_exporter = hub_export;
+
 static void up_profile_banner(femu_profile_kind_t kind) {
   /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */
   printf("%s\n", femu_profile_banner_line(kind));
@@ -1505,6 +1511,8 @@ static int cmd_up(int argc, char **argv) {
     }
     if (config_path != NULL) owned.config_discovered = true;
   }
+  bool has_hub_port_flag = false, hub_auto = false;
+  uint16_t hub_port = 4400U;
   bool has_ui_port_flag = false;
   if (config_path != NULL && !apply_up_config(&cfg, &owned)) {
     up_owned_free(&owned);
@@ -1599,6 +1607,16 @@ static int cmd_up(int argc, char **argv) {
         return 2;
       }
       cfg.appcheck_config_json = appcheck_config;
+    } else if (strcmp(argv[i], "--hub-port") == 0) {
+      has_hub_port_flag = true;
+      hub_auto = i + 1 < argc && strcmp(argv[i + 1], "auto") == 0;
+      if (i + 1 == argc || (!hub_auto && !femu_cli_parse_port(argv[i + 1], &hub_port))) {
+        fprintf(stderr, "femu_cli up: --hub-port must be a port from 0 to 65535 or auto\n");
+        free(appcheck_config);
+        up_owned_free(&owned);
+        return 2;
+      }
+      ++i;
     } else if (strcmp(argv[i], "--ui-port") == 0 && i + 1 < argc) {
       /* The Emulator UI (reference `main.rs` 2096-2100): a port, `auto` (any free port) or 0 (off); defaults to best-effort 4000. */
       uint16_t ui_port = 0U;
@@ -1733,6 +1751,18 @@ static int cmd_up(int argc, char **argv) {
     requests[FEMU_PRODUCT_TASKS].configured = starts_tasks;
     selection.named[FEMU_PRODUCT_TASKS] = starts_tasks;
     femu_product_ports_apply(&cfg, &selection, requests);
+    bool hub_config = owned.has_config && owned.config.has_hub_port;
+    bool hub_firebase = owned.has_firebase_json && owned.firebase_json.has_hub;
+    if (!has_hub_port_flag) {
+      if (hub_config) hub_port = owned.config.hub_port;
+      if (hub_firebase && owned.firebase_json.has_hub_port) hub_port = owned.firebase_json.hub_port;
+    }
+    if (hub_auto || hub_port != 0U) {
+      cfg.product_ports[FEMU_HUB_SLOT] = (femu_server_product_port_t){
+          .enabled = true, .port = hub_auto ? 0U : hub_port, .ops = &femu_hub_ops,
+          .settings = &hub_exporter, .ready_env = "FIREBASE_EMULATOR_HUB",
+          .best_effort = femu_hub_best_effort(has_hub_port_flag, hub_config, hub_firebase)};
+    }
     if (!has_ui_port_flag) {
       bool ui_en = true;
       bool ui_explicit = false;
@@ -1846,8 +1876,8 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
 
-  artifact_destination_t destination = {.parent = -1};
-  if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir, cfg.project_id)) {
+  artifact_destination_t destination = {.parent = -1, .auth_project = cfg.project_id};
+  if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir)) {
     fprintf(stderr, "femu_cli up: unsupported Auth artifact destination '%s': %s\n", export_dir, strerror(errno));
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
@@ -1921,7 +1951,12 @@ static int cmd_up(int argc, char **argv) {
   int rc = femu_server_run(&srv);
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
-    if (!artifact_export_auth(&srv, &destination, export_dir)) rc = 1;
+    const char *error = artifact_publish(&destination, hub_write_auth_only, &srv);
+    if (error) {
+      fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': %s%s%s\n", export_dir, error,
+              errno ? ": " : "", errno ? strerror(errno) : "");
+      rc = 1;
+    }
   }
   if (destination.parent >= 0) (void)close(destination.parent);
   femu_server_destroy(&srv);

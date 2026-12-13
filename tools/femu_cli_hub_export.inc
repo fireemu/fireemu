@@ -1,0 +1,442 @@
+/* Hub exports use the CLI artifact writer's private parent descriptors and atomic publication. */
+#include "femu_fs_managed_export_codec.h"
+#include "femu_services_internal.h"
+#include "femu_storage_versions.h"
+#include "femu_rtdb_rest.h"
+#include "femu_ps_rest_json.h"
+
+typedef struct {
+  femu_arena_t arena;
+  femu_fs_managed_doc_t *docs;
+  size_t count, capacity;
+  bool failed;
+  femu_hub_omissions_t *lost;
+} hub_stage_t;
+
+static int hub_dir(int parent, const char *name) {
+  if (!*name || strchr(name, '/') || mkdirat(parent, name, 0700)) return -1;
+  return openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+static bool hub_file(int parent, const char *name, femu_slice_t data) {
+  return !strchr(name, '/') && artifact_write_at(parent, name, data);
+}
+
+static const char *hub_auth(hub_stage_t *stage, int root, const femu_services_t *svc) {
+  femu_auth_artifact_project_t project;
+  femu_slice_t accounts;
+  char config[256];
+  const char *error = femu_auth_artifact_export_project(svc, &stage->arena, &project);
+  if (error) return error;
+  if (project.sidecar.len > AUTH_ARTIFACT_MAX_FILE) return "Auth project settings exceed the supported file size";
+  error = femu_auth_artifact_export_accounts(svc, &stage->arena, &accounts);
+  if (error) return error;
+  int auth = hub_dir(root, k_artifact_auth);
+  if (auth < 0) return "cannot create the Auth export directory";
+  bool ok = artifact_write_project_json(&project, config, sizeof(config)) &&
+            hub_file(auth, k_artifact_accounts, accounts) &&
+            hub_file(auth, k_artifact_config, femu_slice_from_cstr(config)) &&
+            (!project.sidecar.len || hub_file(auth, k_artifact_settings, project.sidecar));
+  close(auth);
+  return ok ? NULL : "cannot write Auth artifacts";
+}
+
+static const char *hub_write_auth_only(int root, void *ctx) {
+  femu_server_t *srv = ctx;
+  hub_stage_t stage = {0};
+  if (!femu_arena_init(&stage.arena, 4096)) return "out of memory";
+  const char *error = hub_auth(&stage, root, &srv->services);
+  if (!error && !hub_file(root, k_artifact_manifest, femu_slice_from_cstr(k_artifact_manifest_json)))
+    error = "cannot write the export manifest";
+  femu_arena_destroy(&stage.arena);
+  return error;
+}
+
+static bool hub_collect_doc(femu_slice_t key, femu_slice_t value, void *ctx) {
+  hub_stage_t *stage = ctx;
+  if (key.len < 10 || memcmp(key.ptr, "projects/", 9)) return true;
+  const uint8_t *slash = memchr(key.ptr + 9, '/', key.len - 9);
+  stage->failed = true;
+  const uint8_t *end = key.ptr + key.len;
+  if (!slash || end - slash <= 11 || memcmp(slash, "/databases/", 11)) return false;
+  const uint8_t *db = slash + 11;
+  const uint8_t *docs = memchr(db, '/', (size_t)(end - db));
+  if (!docs || docs == db || end - docs <= 11 || memcmp(docs, "/documents/", 11) || stage->count >= stage->capacity)
+    return false;
+  femu_fs_managed_doc_t *doc = &stage->docs[stage->count++];
+  size_t project_len = (size_t)(slash - key.ptr) - 9;
+  uint8_t *app = femu_arena_alloc(&stage->arena, project_len + 4);
+  if (!app) return false;
+  memcpy(app, "dev~", 4);
+  memcpy(app + 4, key.ptr + 9, project_len);
+  doc->project = femu_slice_from_bytes(app, project_len + 4);
+  doc->database = femu_slice_from_bytes(db, (size_t)(docs - db));
+  size_t prefix = (size_t)(docs - key.ptr) + 11;
+  doc->rel_path = femu_slice_from_bytes(key.ptr + prefix, key.len - prefix);
+  stage->failed = !femu_fs_managed_decode_doc(key, value, &stage->arena, &doc->fields_map);
+  return !stage->failed;
+}
+
+static int hub_doc_cmp(const void *a, const void *b) {
+  const femu_fs_managed_doc_t *x = a, *y = b;
+  int order = femu_slice_cmp(x->database, y->database);
+  if (!order) order = femu_slice_cmp(x->project, y->project);
+  return order ? order : femu_slice_cmp(x->rel_path, y->rel_path);
+}
+
+static bool hub_section(hub_stage_t *stage, int root, femu_slice_t db, const femu_fs_managed_doc_t *docs,
+                        size_t n, uint64_t micros, femu_ps_jv_t *named) {
+  femu_arena_t *arena = &stage->arena;
+  char path[NAME_MAX + 1] = "firestore_export";
+  if (named) {
+    size_t len = strlen(path);
+    path[len++] = '_';
+    for (size_t i = 0; i < db.len; ++i) {
+      uint8_t c = db.ptr[i];
+      if ((c & 0xc0) == 0x80) continue;
+      if (len >= NAME_MAX) return false;
+      path[len++] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' ? (char)c : '_';
+    }
+    path[len] = 0;
+    char metadata[NAME_MAX + 64];
+    snprintf(metadata, sizeof(metadata), "%s/firestore_export.overall_export_metadata", path);
+    femu_ps_jv_t *item = femu_ps_jv_obj(arena);
+    femu_slice_t dir = femu_ps_jv_copy(arena, femu_slice_from_cstr(path));
+    femu_slice_t file = femu_ps_jv_copy(arena, femu_slice_from_cstr(metadata));
+    if (!dir.len || !file.len || !femu_ps_jv_put(item, "database", femu_ps_jv_str(arena, db)) ||
+        !femu_ps_jv_put(item, "path", femu_ps_jv_str(arena, dir)) ||
+        !femu_ps_jv_put(item, "metadata_file", femu_ps_jv_str(arena, file)) ||
+        !femu_ps_jv_push(named, item)) return false;
+  }
+  femu_fs_managed_file_t *files;
+  size_t count;
+  uint64_t documents, bytes;
+  /* Emulator sections carry the database in the manifest. Suppress the managed key's database field. */
+  if (!femu_fs_managed_encode_export(femu_slice_from_cstr("firestore_export"), femu_slice_from_cstr("(default)"),
+      NULL, 0, NULL, 0,
+      micros, micros, docs, n, arena, &files, &count, &documents, &bytes) || count != 3 || documents != n) return false;
+  int fs = hub_dir(root, path);
+  int ns = fs < 0 ? -1 : hub_dir(fs, "all_namespaces");
+  int kinds = ns < 0 ? -1 : hub_dir(ns, "all_kinds");
+  bool ok = kinds >= 0 && hub_file(fs, "firestore_export.overall_export_metadata", files[0].bytes) &&
+            hub_file(kinds, "all_namespaces_all_kinds.export_metadata", files[1].bytes) &&
+            hub_file(kinds, "output-0", files[2].bytes);
+  if (kinds >= 0) close(kinds);
+  if (ns >= 0) close(ns);
+  if (fs >= 0) close(fs);
+  return ok;
+}
+
+static int hub_database_cmp(const void *a, const void *b) {
+  return femu_slice_cmp(*(const femu_slice_t *)a, *(const femu_slice_t *)b);
+}
+
+static bool hub_firestore(hub_stage_t *stage, int root, femu_server_t *srv, femu_ps_jv_t *named) {
+  const femu_cow_btree_t *tree = srv->services.firestore_store;
+  stage->capacity = tree->entry_count;
+  stage->docs = femu_arena_calloc(&stage->arena, stage->capacity, sizeof(*stage->docs));
+  if (stage->capacity && !stage->docs) return false;
+  femu_range_bound_t all = {0};
+  femu_btree_range_scan(tree, all, all, false, 0, SIZE_MAX, hub_collect_doc, stage);
+  if (stage->failed || !named) return false;
+  if (stage->count > 1) qsort(stage->docs, stage->count, sizeof(*stage->docs), hub_doc_cmp);
+  __int128 time = femu_i128_to_native(srv->clock.now) / 1000;
+  uint64_t micros = time > 0 && time <= UINT64_MAX ? (uint64_t)time : 0;
+  femu_slice_t def = femu_slice_from_cstr("(default)");
+  size_t cursor = 0;
+  femu_slice_t db;
+  while (femu_fs_admin_next_database(&srv->services, &cursor, &db)) {}
+  femu_slice_t *names = femu_arena_calloc(&stage->arena, cursor + stage->count + 1, sizeof(*names));
+  if (!names) return false;
+  size_t count = 0;
+  names[count++] = def;
+  cursor = 0;
+  while (femu_fs_admin_next_database(&srv->services, &cursor, &db)) names[count++] = db;
+  for (size_t i = 0; i < stage->count; ++i)
+    if (!i || !femu_slice_eq(stage->docs[i].database, stage->docs[i - 1].database))
+      names[count++] = stage->docs[i].database;
+  qsort(names, count, sizeof(*names), hub_database_cmp);
+  size_t doc = 0;
+  for (size_t i = 0; i < count; ++i) {
+    db = names[i];
+    if (i && femu_slice_eq(db, names[i - 1])) continue;
+    size_t start = doc;
+    while (doc < stage->count && femu_slice_eq(stage->docs[doc].database, db)) ++doc;
+    if (!hub_section(stage, root, db, start == doc ? NULL : stage->docs + start, doc - start, micros,
+                     femu_slice_eq(db, def) ? NULL : named)) return false;
+  }
+  return true;
+}
+
+static bool hub_database(hub_stage_t *stage, int dir, const femu_rtdb_db_t *db) {
+  if (!db) return false;
+  for (size_t i = 0; i < femu_rtdb_db_namespace_count(db); ++i) {
+    femu_slice_t name = femu_rtdb_db_namespace_at(db, i);
+    const femu_rtdb_tree_t *tree = femu_rtdb_db_tree(db, name);
+    const femu_rtdb_json_t *json;
+    femu_rtdb_path_t path = {0};
+    femu_rtdb_text_t text = {0};
+    char file[NAME_MAX + 1];
+    if (!tree || name.len > NAME_MAX - 5 || memchr(name.ptr, 0, name.len)) return false;
+    snprintf(file, sizeof(file), "%.*s.json", (int)name.len, (const char *)name.ptr);
+    bool ok = femu_rtdb_json_output(tree, &path, FEMU_RTDB_FORMAT_EXPORT, &stage->arena, &json) == FEMU_RTDB_OK &&
+              femu_rtdb_json_render(json, FEMU_RTDB_JSON_COMPACT, &text) &&
+              ((text.len == 4 && !memcmp(text.bytes, "null", 4)) ||
+               hub_file(dir, file, femu_slice_from_bytes(text.bytes, text.len)));
+    femu_rtdb_text_free(&text);
+    if (!ok) return false;
+  }
+  return true;
+}
+
+typedef struct {
+  hub_stage_t *stage;
+  femu_server_t *srv;
+  int blobs, metadata;
+  femu_slice_t *names;
+  size_t count;
+  bool failed;
+} hub_storage_t;
+
+static int hub_name_cmp(const void *a, const void *b) {
+  return femu_slice_cmp(*(const femu_slice_t *)a, *(const femu_slice_t *)b);
+}
+
+/* The reference's blob_id hashes each zero-terminated name and the little-endian generation. */
+static void hub_blob_id(char id[33], femu_slice_t bucket, femu_slice_t name, uint64_t generation) {
+  uint64_t hashes[] = {UINT64_C(0xcbf29ce484222325), UINT64_C(0x9e3779b97f4a7c15)};
+  femu_slice_t parts[] = {bucket, name};
+  for (size_t i = 0; i < 2; ++i) {
+    for (size_t j = 0; j < 2; ++j) {
+      for (size_t k = 0; k < parts[j].len; ++k)
+        hashes[i] = (hashes[i] ^ parts[j].ptr[k]) * UINT64_C(0x100000001b3);
+      hashes[i] *= UINT64_C(0x100000001b3);
+    }
+    for (unsigned shift = 0; shift < 64; shift += 8)
+      hashes[i] = (hashes[i] ^ (uint8_t)(generation >> shift)) * UINT64_C(0x100000001b3);
+  }
+  snprintf(id, 33, "%016" PRIx64 "%016" PRIx64, hashes[0], hashes[1]);
+}
+
+static bool hub_json_file(int dir, const char *name, const femu_ps_jv_t *json) {
+  femu_ps_buf_t buf;
+  femu_ps_buf_init(&buf);
+  bool ok = femu_ps_jv_write(json, false, FEMU_PS_SCHEMA_MAP, &buf) &&
+            hub_file(dir, name, femu_slice_from_bytes((const uint8_t *)buf.ptr, buf.len));
+  femu_ps_buf_free(&buf);
+  return ok;
+}
+
+static bool hub_field_config(hub_stage_t *stage, int root, const femu_services_t *svc) {
+  const femu_fs_ttl_catalog_t *catalog = femu_fs_admin_ttl_catalogs(svc);
+  if (!catalog) return true;
+  femu_arena_t *arena = &stage->arena;
+  femu_ps_jv_t *doc = femu_ps_jv_obj(arena), *databases = femu_ps_jv_arr(arena);
+  if (!doc || !databases) return false;
+  int version = 1;
+  for (; catalog; catalog = catalog->next) {
+    if (!catalog->count) continue;
+    femu_ps_jv_t *db = femu_ps_jv_obj(arena), *fields = femu_ps_jv_arr(arena);
+    if (!femu_ps_jv_put(db, "project", femu_ps_jv_cstr(arena, catalog->project)) ||
+        !femu_ps_jv_put(db, "database", femu_ps_jv_cstr(arena, catalog->database)) ||
+        !femu_ps_jv_put(db, "ttlFields", fields) || !femu_ps_jv_push(databases, db)) return false;
+    for (size_t i = 0; i < catalog->count; ++i) {
+      const femu_fs_ttl_field_t *field = &catalog->fields[i];
+      femu_ps_jv_t *item = femu_ps_jv_obj(arena);
+      if (!femu_ps_jv_put(item, "collectionGroup", femu_ps_jv_cstr(arena, field->group)) ||
+          !femu_ps_jv_put(item, "field", femu_ps_jv_cstr(arena, field->field)) || !femu_ps_jv_push(fields, item)) return false;
+      if (*field->offset) {
+        version = 2;
+        if (!femu_ps_jv_put(item, "expirationOffset", femu_ps_jv_cstr(arena, field->offset))) return false;
+      }
+    }
+  }
+  return !databases->count || (femu_ps_jv_put(doc, "version", femu_ps_jv_int(arena, version)) &&
+      femu_ps_jv_put(doc, "databases", databases) && hub_json_file(root, "fireemu-firestore-field-config.json", doc));
+}
+
+static bool hub_save_object(hub_storage_t *store, femu_slice_t key, femu_slice_t record, femu_arena_t *arena) {
+  const uint8_t *slash = memchr(key.ptr + 4, '/', key.len - 4);
+  if (!slash) return false;
+  femu_slice_t bucket = femu_slice_from_bytes(key.ptr + 4, (size_t)(slash - key.ptr) - 4);
+  femu_slice_t name = femu_slice_from_bytes(slash + 1, key.len - bucket.len - 5);
+  store->names[store->count++] = bucket;
+  femu_json_val_t root;
+  femu_slice_t bytes;
+  bool found;
+  if (femu_json_parse(record, arena, &root) != FEMU_JSON_OK ||
+      !femu_storage_managed_get(&store->srv->services, femu_slice_from_cstr(store->srv->project_id), bucket,
+                                name, 0, arena, &bytes, &found, NULL) || !found) return false;
+  const femu_json_val_t *acl = femu_json_object_get(&root, femu_slice_from_cstr("publicRead"));
+  if (acl && acl->kind == FEMU_JSON_BOOL && acl->u.bool_val) ++store->stage->lost->public_read;
+  femu_ps_jv_t *obj = femu_ps_jv_obj(arena), *tokens = femu_ps_jv_arr(arena);
+  if (!femu_ps_jv_put(obj, "storageClass", femu_ps_jv_cstr(arena, "STANDARD")) ||
+      !femu_ps_jv_put(obj, "downloadTokens", tokens)) return false;
+  const char *fields[] = {"name", "bucket", "contentType", "cacheControl", "contentDisposition",
+                          "contentEncoding", "contentLanguage", "etag", "timeCreated", "updated", "md5Hash"};
+  for (size_t i = 0; i < sizeof(fields)/sizeof(fields[0]); ++i) {
+    const femu_json_val_t *v = femu_json_object_get(&root, femu_slice_from_cstr(fields[i]));
+    if (v && (v->kind != FEMU_JSON_STRING || !femu_ps_jv_put(obj, fields[i], femu_ps_jv_str(arena, v->u.str_val)))) return false;
+  }
+  const char *numbers[] = {"generation", "metageneration", "size"};
+  uint64_t generation = 0;
+  for (size_t i = 0; i < 3; ++i) {
+    const femu_json_val_t *v = femu_json_object_get(&root, femu_slice_from_cstr(numbers[i]));
+    uint64_t number;
+    if (!v || v->kind != FEMU_JSON_STRING || !femu_svc_parse_u64_strict(v->u.str_val, &number) || number > INT64_MAX ||
+        !femu_ps_jv_put(obj, numbers[i], femu_ps_jv_int(arena, (int64_t)number))) return false;
+    if (!i) generation = number;
+    if (i == 2 && number != bytes.len) return false;
+  }
+  const femu_json_val_t *list = femu_json_object_get(&root, femu_slice_from_cstr("downloadTokens"));
+  if (list && list->kind == FEMU_JSON_STRING) {
+    femu_slice_t s = list->u.str_val;
+    while (s.len) {
+      const uint8_t *comma = memchr(s.ptr, ',', s.len);
+      size_t n = comma ? (size_t)(comma - s.ptr) : s.len;
+      if (!femu_ps_jv_push(tokens, femu_ps_jv_str(arena, femu_slice_from_bytes(s.ptr, n)))) return false;
+      if (!comma) break;
+      s = femu_slice_from_bytes(comma + 1, s.len - n - 1);
+    }
+  }
+  const femu_json_val_t *meta = femu_json_object_get(&root, femu_slice_from_cstr("metadata"));
+  if (meta && meta->kind == FEMU_JSON_OBJECT && meta->u.object_val.count) {
+    femu_ps_jv_t *custom = femu_ps_jv_obj(arena);
+    for (size_t i = 0; i < meta->u.object_val.count; ++i) {
+      const femu_json_member_t *member = &meta->u.object_val.members[i];
+      if (member->value->kind != FEMU_JSON_STRING ||
+          !femu_ps_jv_put_slice(custom, member->key, femu_ps_jv_str(arena, member->value->u.str_val))) return false;
+    }
+    if (!femu_ps_jv_put(obj, "customMetadata", custom)) return false;
+  }
+  char crc[16], id[33], file[38];
+  snprintf(crc, sizeof(crc), "%" PRIu32, femu_crc32c(bytes));
+  hub_blob_id(id, bucket, name, generation);
+  snprintf(file, sizeof(file), "%s.json", id);
+  return femu_ps_jv_put(obj, "crc32c", femu_ps_jv_cstr(arena, crc)) &&
+         hub_file(store->blobs, id, bytes) && hub_json_file(store->metadata, file, obj);
+}
+
+static bool hub_storage_visit(femu_slice_t key, femu_slice_t value, void *ctx) {
+  hub_storage_t *store = ctx;
+  if (key.len <= 4) return true;
+  femu_hub_omissions_t *lost = store->stage->lost;
+  if (!memcmp(key.ptr, "ver/", 4)) {
+    ++lost->noncurrent;
+  } else if (!memcmp(key.ptr, "bkt/", 4)) {
+    femu_st_bucket_conf_t conf;
+    if (!femu_st_bucket_conf_parse(value, &store->stage->arena, &conf)) {
+      store->failed = true;
+      return false;
+    }
+    if (conf.versioning >= 0) ++lost->versioned;
+    if (conf.label_count || conf.metageneration > 1) ++lost->labeled;
+    if (conf.uniform_access >= 0) store->names[store->count++] = femu_slice_from_bytes(key.ptr + 4, key.len - 4);
+  } else if (!memcmp(key.ptr, "obj/", 4)) {
+    femu_arena_t arena = {0};
+    store->failed = !femu_arena_init(&arena, 4096) || !hub_save_object(store, key, value, &arena);
+    femu_arena_destroy(&arena);
+  }
+  return !store->failed;
+}
+
+static bool hub_storage(hub_stage_t *stage, int dir, femu_server_t *srv) {
+  femu_arena_t *arena = &stage->arena;
+  const femu_cow_btree_t *tree = &srv->services.storage_store;
+  char bucket[sizeof(srv->project_id) + 16];
+  snprintf(bucket, sizeof(bucket), "%s.appspot.com", srv->project_id);
+  hub_storage_t store = {.srv = srv, .stage = stage, .metadata = hub_dir(dir, "metadata"), .blobs = hub_dir(dir, "blobs")};
+  store.names = femu_arena_calloc(arena, tree->entry_count + 1, sizeof(*store.names));
+  if (store.names && store.metadata >= 0 && store.blobs >= 0) {
+    store.names[store.count++] = femu_slice_from_cstr(bucket);
+    femu_range_bound_t all = {0};
+    femu_btree_range_scan(tree, all, all, false, 0, SIZE_MAX, hub_storage_visit, &store);
+  } else store.failed = true;
+  if (store.metadata >= 0) close(store.metadata);
+  if (store.blobs >= 0) close(store.blobs);
+  if (store.failed) return false;
+  qsort(store.names, store.count, sizeof(*store.names), hub_name_cmp);
+  femu_ps_jv_t *doc = femu_ps_jv_obj(arena), *buckets = femu_ps_jv_arr(arena);
+  for (size_t i = 0; i < store.count; ++i) {
+    femu_slice_t name = store.names[i], key, stored;
+    if (i && femu_slice_eq(store.names[i - 1], name)) continue;
+    femu_st_bucket_conf_t conf;
+    femu_st_bucket_conf_init(&conf);
+    if (!femu_st_bucket_conf_key(name, arena, &key) ||
+        (femu_btree_get(tree, key, &stored) && !femu_st_bucket_conf_parse(stored, arena, &conf))) return false;
+    femu_ps_jv_t *item = femu_ps_jv_obj(arena);
+    if (!femu_ps_jv_put(item, "id", femu_ps_jv_str(arena, name)) ||
+        !femu_ps_jv_put(item, "uniformBucketLevelAccess", femu_ps_jv_bool(arena, conf.uniform_access > 0)) ||
+        !femu_ps_jv_push(buckets, item)) return false;
+  }
+  return femu_ps_jv_put(doc, "buckets", buckets) && hub_json_file(dir, "buckets.json", doc);
+}
+
+typedef struct {
+  femu_server_t *srv;
+  femu_hub_omissions_t *lost;
+} hub_export_ctx_t;
+
+static const char *hub_write_suite(int root, void *ctx) {
+  hub_export_ctx_t *export = ctx;
+  femu_server_t *srv = export->srv;
+  bool fs = srv->bound_firestore_port != 0, auth = !srv->auth_disabled;
+  bool storage = !srv->services.storage_disabled, db = srv->bound_product_port[FEMU_PRODUCT_DATABASE] != 0;
+  if (auth && !fs && !storage && !db) return hub_write_auth_only(root, srv);
+  hub_stage_t stage = {.lost = export->lost};
+  if (!femu_arena_init(&stage.arena, 4096)) return "out of memory";
+  femu_ps_jv_t *named = femu_ps_jv_arr(&stage.arena);
+  const char *error = NULL;
+  if (fs && !hub_firestore(&stage, root, srv, named)) error = "cannot write Firestore artifacts";
+  if (!error && fs && !hub_field_config(&stage, root, &srv->services)) error = "cannot write Firestore TTL policies";
+  if (!error && auth) error = hub_auth(&stage, root, &srv->services);
+  if (!error && storage) {
+    int dir = hub_dir(root, "storage_export");
+    if (dir < 0 || !hub_storage(&stage, dir, srv)) error = "cannot write Storage artifacts";
+    if (dir >= 0) close(dir);
+  }
+  if (!error && db) {
+    int dir = hub_dir(root, "database_export");
+    if (dir < 0 || !hub_database(&stage, dir, femu_rtdb_server_db(srv->product_ctx[FEMU_PRODUCT_DATABASE])))
+      error = "cannot write Realtime Database artifacts";
+    if (dir >= 0) close(dir);
+  }
+  femu_ps_buf_t manifest;
+  femu_ps_buf_init(&manifest);
+  femu_ps_buf_str(&manifest, "{\"version\":\"15.28.2\"");
+  if (fs) femu_ps_buf_str(&manifest, ",\"firestore\":{\"version\":\"1.22.0\",\"path\":\"firestore_export\","
+                           "\"metadata_file\":\"firestore_export/firestore_export.overall_export_metadata\"}");
+  if (auth) femu_ps_buf_str(&manifest, ",\"auth\":{\"path\":\"auth_export\",\"version\":\"15.28.2\"}");
+  if (storage) femu_ps_buf_str(&manifest, ",\"storage\":{\"path\":\"storage_export\",\"version\":\"15.28.2\"}");
+  if (db) femu_ps_buf_str(&manifest, ",\"database\":{\"path\":\"database_export\",\"version\":\"4.11.2\"}");
+  if (!error && named && named->count) {
+    femu_ps_buf_str(&manifest, ",\"fireemu\":{\"version\":\"0.79.3\",\"firestoreDatabases\":");
+    if (!femu_ps_jv_write(named, false, FEMU_PS_SCHEMA_MAP, &manifest)) error = "cannot encode the Firestore manifest";
+    femu_ps_buf_str(&manifest, "}");
+  }
+  femu_ps_buf_str(&manifest, "}");
+  if (!error && (manifest.failed || !hub_file(root, k_artifact_manifest,
+      femu_slice_from_bytes((const uint8_t *)manifest.ptr, manifest.len)))) error = "cannot write the export manifest";
+  femu_ps_buf_free(&manifest);
+  femu_arena_destroy(&stage.arena);
+  return error;
+}
+
+static const char *hub_export(femu_server_t *srv, const char *path, femu_hub_omissions_t *lost) {
+  artifact_destination_t target = {.parent = -1};
+  if (!srv->auth_disabled) target.sections |= ART_AUTH;
+  if (srv->bound_firestore_port) target.sections |= ART_FIRESTORE;
+  if (!srv->services.storage_disabled) target.sections |= ART_STORAGE;
+  if (srv->bound_product_port[FEMU_PRODUCT_DATABASE]) target.sections |= ART_DATABASE;
+  hub_export_ctx_t ctx = {srv, lost};
+  const char *error;
+  if (artifact_prepare_destination(&target, path)) error = artifact_publish(&target, hub_write_suite, &ctx);
+  else if (target.present && S_ISLNK(target.expected.st_mode)) error = "the export target is a symlink, which an export never follows";
+  else if (errno == ENOTDIR) error = "the export target is not a directory";
+  else if (errno == EACCES) error = "the export directory or its parent is not trusted";
+  else if (errno == EEXIST) error = "the export directory is not empty and holds no firebase-export-metadata.json";
+  else error = "cannot prepare the export destination";
+  if (target.parent >= 0) close(target.parent);
+  return error;
+}

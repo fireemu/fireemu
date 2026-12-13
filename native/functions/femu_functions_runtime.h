@@ -28,6 +28,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
                                           size_t err_cap);
 
 /* Cleanly terminate the worker process group (`SIGTERM` -> `SIGKILL` + `waitpid`), remove sandbox, free memory. */
+void femu_fn_runtime_set_background_triggers(femu_fn_runtime_t *rt, bool enabled);
 void femu_fn_runtime_destroy(femu_fn_runtime_t *rt);
 
 /* Check whether an `femu_event_loop_t` `user_data` pointer belongs to `rt` (pipes or upstream proxy sockets). */

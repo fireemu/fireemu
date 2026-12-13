@@ -194,6 +194,11 @@ const femu_rtdb_tree_t *femu_rtdb_db_tree(const femu_rtdb_db_t *db, femu_slice_t
 }
 
 size_t femu_rtdb_db_namespace_count(const femu_rtdb_db_t *db) { return db->namespace_count; }
+femu_slice_t femu_rtdb_db_namespace_at(const femu_rtdb_db_t *db, size_t index) {
+  if (index >= db->namespace_count) return femu_slice_from_bytes(NULL, 0U);
+  const rest_namespace_t *ns = db->namespaces[index];
+  return femu_slice_from_bytes(ns->name, ns->name_len);
+}
 
 /* `Database::namespace`: the tree of `ns`, created empty on first use; NULL when memory ran out. */
 static femu_rtdb_tree_t *namespace_tree(femu_rtdb_db_t *db, femu_slice_t ns) {

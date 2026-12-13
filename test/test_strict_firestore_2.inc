@@ -2186,6 +2186,12 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_fields(v
   sf_open(&c, FEMU_PROFILE_STRICT);
   char err[1024] = {0};
   const femu_fs_index_def_t *defs = NULL;
+  femu_slice_t db = femu_slice_from_cstr("(default)");
+  const char *valid_ttl = "{\"indexes\":[],\"fieldOverrides\":[{\"collectionGroup\":\"items\",\"fieldPath\":\"expires\",\"ttl\":true,\"indexes\":[]}]}";
+  const char *invalid_ttl = "{\"indexes\":[],\"fieldOverrides\":[{\"collectionGroup\":\"items\",\"fieldPath\":\"__name__\",\"ttl\":true,\"indexes\":[]}]}";
+  CHECK(femu_fs_admin_configure_indexes(&c.svc, db, femu_slice_from_cstr(valid_ttl), "indexes.json", err, sizeof(err)));
+  CHECK(!femu_fs_admin_configure_indexes(&c.svc, db, femu_slice_from_cstr(invalid_ttl), "indexes.json", err, sizeof(err)));
+  CHECK(strstr(err, "invalid or conflicting TTL policy") != NULL);
   /* No mode at all. */
   CHECK(!sf2_cfg_one(&c, "{\"fieldPath\":\"a\"}", err, sizeof(err)));
   CHECK(strcmp(err, "index field a has no mode") == 0);
