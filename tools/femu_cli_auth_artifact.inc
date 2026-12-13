@@ -218,7 +218,6 @@ typedef struct {
   char name[NAME_MAX + 1U];
   char missing_parents[PATH_MAX];
   const char *path;
-  bool advanced;
   bool present;
   bool below_shared;
   unsigned sections;
@@ -400,7 +399,6 @@ static int artifact_make_parents(int anchor, const char *missing, artifact_desti
       } else {
         close(on_exit->parent);
         on_exit->parent = pinned;
-        on_exit->advanced = true;
         char *rest = on_exit->missing_parents + n;
         if (*rest) ++rest;
         memmove(on_exit->missing_parents, rest, strlen(rest) + 1);

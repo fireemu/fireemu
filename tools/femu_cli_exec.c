@@ -561,8 +561,9 @@ static bool prepare(const execution *x, femu_slice_t bytes, femu_ready_file_t *p
     else if (x->deny && x->values[i] && !x->allowed[i]) {
       fprintf(stderr, "error: %s was not replaced by a bound listener\n", routes[i].key);
       ok = false;
-    } else if (!x->quiet && routes[i].service == HUB && x->started[HUB] && x->warnings[i]) {
-      fprintf(stderr, "warning: %s\n", x->warnings[i]);
+    } else if (!x->quiet && x->started[routes[i].service] && x->values[i] && !x->allowed[i]) {
+      if (x->warnings[i]) fprintf(stderr, "warning: %s\n", x->warnings[i]);
+      else fprintf(stderr, "warning: %s was not replaced by a bound listener\n", routes[i].key);
     }
   }
   femu_arena_destroy(&arena);
