@@ -67,15 +67,15 @@ def observe(address, prefix, markers, dedicated):
         trace = sorted((job.result() for job in pending), key=lambda body: body["count"])
     trace.append(beta)
     trace.extend(invoke(name) for name in ("alpha", "beta", "alpha"))
-    crash = None
-    if dedicated:
-        try:
-            invoke("alpha?crash=1")
-            raise AssertionError("the worker exited without failing the request")
-        except HTTPError as error:
-            crash = error.code
-            error.close()
-        trace.extend(invoke(name) for name in ("beta", "alpha", "alpha"))
+    try:
+        invoke("alpha?crash=1")
+        raise AssertionError("the worker exited without failing the request")
+    except HTTPError as error:
+        crash = error.code
+        assert error.headers["Content-Type"] == "text/plain; charset=utf-8"
+        assert error.read() == b"malformed response from the functions runner"
+        error.close()
+    trace.extend(invoke(name) for name in ("beta", "alpha", "alpha"))
 
     processes = {}
     for body in trace:
@@ -147,7 +147,8 @@ def expected(row, prefix):
     return [
         response("alpha", 1), response("alpha", 2, resumed_as="beta"), response("beta", 3),
         response("alpha", 4), response("beta", 5), response("alpha", 6),
-    ], None
+        response("beta", 1, 1), response("alpha", 2, 1), response("alpha", 3, 1),
+    ], 502
 
 
 def main():

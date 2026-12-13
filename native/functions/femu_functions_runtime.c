@@ -287,6 +287,7 @@ struct femu_fn_runtime {
   uint16_t worker_http_port;
   bool hello_received;
   bool ever_discovered;
+  bool waiting_recovery;
   bool shutting_down;
   bool startup_failed;
   char startup_err[FEMU_FN_STARTUP_ERROR_CAP];
@@ -762,7 +763,21 @@ static void rt_proxy_close_slot(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px)
   if (rt->active_http_count > 0U) rt->active_http_count--;
 }
 
-static void rt_abort_all_http_proxies(femu_fn_runtime_t *rt, const char *err_json) {
+static void rt_send_http_text(femu_fn_runtime_t *rt,
+                              femu_conn_t *c,
+                              uint16_t status,
+                              const char *reason,
+                              const char *content_type,
+                              const char *body,
+                              size_t body_len,
+                              bool keep_alive);
+
+static void rt_bad_runner_response(femu_fn_runtime_t *rt, femu_conn_t *c, bool keep_alive) {
+  static const char message[] = "malformed response from the functions runner";
+  rt_send_http_text(rt, c, 502U, "Bad Gateway", "text/plain; charset=utf-8", message, sizeof(message) - 1U, keep_alive);
+}
+
+static void rt_abort_all_http_proxies(femu_fn_runtime_t *rt, bool worker_died) {
   bool closing_down = rt->shutting_down || (rt->srv && rt->srv->stop_requested);
   for (uint32_t i = 0U; i < FEMU_FN_MAX_HTTP_PROXIES; i++) {
     femu_fn_http_proxy_t *px = &rt->proxies[i];
@@ -772,8 +787,8 @@ static void rt_abort_all_http_proxies(femu_fn_runtime_t *rt, const char *err_jso
     rt_proxy_close_slot(rt, px);
     if (c && c->active) {
       c->paused_fn_proxy = false;
-      femu_server_send_conn_json(
-          rt->srv, c, 500U, "Internal Server Error", err_json ? err_json : "{\"code\":\"ECONNRESET\"}", ka);
+      if (worker_died) rt_bad_runner_response(rt, c, ka);
+      else femu_server_send_conn_json(rt->srv, c, 500U, "Internal Server Error", "{\"code\":\"ECONNRESET\"}", ka);
       if (!closing_down) {
         femu_server_resume_conn(rt->srv, c);
       }
@@ -1719,7 +1734,7 @@ static bool rt_is_stopping(const femu_fn_runtime_t *rt) {
 
 static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *reason) {
   uint64_t now_v_ms = rt_now_virtual_ms(rt);
-  rt_abort_all_http_proxies(rt, "{\"code\":\"ECONNRESET\"}");
+  rt_abort_all_http_proxies(rt, true);
   uint64_t task_now_ms = rt_task_now_ms(rt);
   uint32_t i = 0U;
   while (i < rt->outbox.active_count) {
@@ -2244,9 +2259,15 @@ static void rt_fail_http_proxy(femu_fn_runtime_t *rt,
   } else {
     orig_len = 0U;
   }
+  bool empty_response = px->resp_len == 0U && status == 502U;
   rt_proxy_close_slot(rt, px);
   if (c && c->active) {
     c->paused_fn_proxy = false;
+    if (empty_response) {
+      rt_bad_runner_response(rt, c, ka);
+      femu_server_resume_conn(rt->srv, c);
+      return;
+    }
     femu_server_send_conn_json_cors(
         rt->srv,
         c,
@@ -2258,15 +2279,6 @@ static void rt_fail_http_proxy(femu_fn_runtime_t *rt,
     femu_server_resume_conn(rt->srv, c);
   }
 }
-
-static void rt_send_http_text(femu_fn_runtime_t *rt,
-                              femu_conn_t *c,
-                              uint16_t status,
-                              const char *reason,
-                              const char *content_type,
-                              const char *body,
-                              size_t body_len,
-                              bool keep_alive);
 
 /* Ends an exchange whose head the caller may already have: nothing more is sent and its connection is closed, so the
  * caller sees the body stop before its end (reference `pump_stream`: a stream's terminal error aborts the response
@@ -2844,6 +2856,11 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
           false);
     }
     return;
+  }
+  if (femu_function_wait_recovery(rt->ever_discovered && rt->worker_pid > 0, rt->hello_received, rt->waiting_recovery)) {
+    rt->waiting_recovery = true;
+    (void)rt_wait_for_hello(rt, 5000ULL, NULL, 0U);
+    rt->waiting_recovery = false;
   }
   if (!rt->hello_received || rt->worker_http_port == 0U) {
     femu_server_send_conn_json_cors(
@@ -4922,7 +4939,7 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
                                              bool wait_for_hello) {
   if (!rt) return true;
   uint64_t now_ms = rt_now_virtual_ms(rt);
-  rt_abort_all_http_proxies(rt, "{\"code\":\"ECONNRESET\"}");
+  rt_abort_all_http_proxies(rt, false);
   rt_stop_worker(rt);
   femu_fn_outbox_bump_epoch_and_clear(&rt->outbox, session_reset, now_ms);
   rt_auth_pending_clear(rt);
@@ -7747,7 +7764,7 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
     broker->publish_prepared = NULL;
   }
   rt_cb_trigger_batch_abort(rt);
-  rt_abort_all_http_proxies(rt, "{\"code\":\"ECONNRESET\"}");
+  rt_abort_all_http_proxies(rt, false);
   if (rt->srv) {
     for (size_t i = 0U; i < rt->srv->max_conns; i++) {
       if (rt->srv->conns[i].active && rt->srv->conns[i].paused_await_idle) {

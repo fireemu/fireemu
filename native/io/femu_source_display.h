@@ -24,4 +24,10 @@ static inline bool femu_function_timer_rows(bool isolated, bool array)
   return isolated && array;
 }
 
+static inline bool femu_function_wait_recovery(bool restarting, bool ready, bool waiting)
+  _ensures(return == (restarting && !ready && !waiting))
+{
+  return restarting && !ready && !waiting;
+}
+
 #endif
