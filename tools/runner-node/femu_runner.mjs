@@ -1136,7 +1136,8 @@ function describeFunction(name, entryPoint, fn) {
 
   const ep = fn.__endpoint;
   if (ep && typeof ep === "object" && Object.keys(ep).length > 0) {
-    const generation = ep.platform === "gcfv2" ? 2 : 1;
+    const platform = ep.platform;
+    const generation = platform === "gcfv2" ? 2 : 1;
     const rawRegion = resolveVal(ep.region);
     const region = Array.isArray(rawRegion) ? String(resolveVal(rawRegion[0]) || "us-central1") : String(rawRegion || "us-central1");
     const timeoutSec = Number(resolveVal(ep.timeoutSeconds) || 0);
@@ -1156,14 +1157,12 @@ function describeFunction(name, entryPoint, fn) {
     };
 
     if (resolveVal(ep.omit) === true) return { ...base, omitted: true };
-    if (ep.taskQueueTrigger) {
-      if (ep.platform !== "gcfv1" && ep.platform !== "gcfv2") {
-        observeAsyncTaskOption(ep.taskQueueTrigger);
-        return { ...base, region: "us-central1", ignored: { triggerType: "unknown", scope: "unsupported",
-          reason: "endpoint platform is not recognised" } };
-      }
-      return describeTaskQueue(base, ep.taskQueueTrigger);
+    if (platform !== "gcfv1" && platform !== "gcfv2" && ("scheduleTrigger" in ep || ep.taskQueueTrigger)) {
+      observeAsyncTaskOption(ep.taskQueueTrigger);
+      return { ...base, region: "us-central1", ignored: { triggerType: "unknown", scope: "unsupported",
+        reason: "endpoint platform is not recognised" } };
     }
+    if (ep.taskQueueTrigger) return describeTaskQueue(base, ep.taskQueueTrigger);
     if (ep.httpsTrigger) {
       return { ...base, trigger: { type: "http", callable: false } };
     }
@@ -1189,6 +1188,11 @@ function describeFunction(name, entryPoint, fn) {
       };
     }
     if (ep.scheduleTrigger) return describeSchedule(base, ep.scheduleTrigger);
+    if ("scheduleTrigger" in ep && !ep.eventTrigger) {
+      if (generation === 1) return unservedEvent(base, "", "v1");
+      return { ...base, ignored: { triggerType: "unknown", scope: "unsupported",
+        reason: "the endpoint declares no trigger this runner recognises" } };
+    }
     if (ep.eventTrigger) {
       const et = ep.eventTrigger;
       const evType = String(et.eventType || "");
