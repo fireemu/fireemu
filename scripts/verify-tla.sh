@@ -475,6 +475,14 @@ schedule_tlc_violation FunctionsHandle revive NoRevival
 schedule_tlc FunctionsClockMode "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionWorkers "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionWorkers duplicate SingleOwner
+schedule_tlc FunctionWorkerStop "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionWorkerStop manifest NoDeadEntry
+schedule_tlc_violation FunctionWorkerStop pending AllRejected
+schedule_tlc_violation FunctionWorkerStop invoke CurrentWorker
+schedule_tlc_violation FunctionWorkerStop stale CurrentWorker
+schedule_tlc_violation FunctionWorkerStop restart NoRestart
+schedule_tlc_violation FunctionWorkerStop input NoInput
+schedule_tlc_violation FunctionWorkerStop send NoSend
 schedule_tlc FunctionsInterval "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsInterval skip Cadence
 schedule_tlc FunctionsUnserved "$TLC_WORKERS_LIGHT"
