@@ -995,6 +995,19 @@ bool femu_services_reset_all(femu_services_t *svc) {
     femu_btree_destroy(&auth_next);
     return false;
   }
+  if (svc->profile.auth_tenant_seed_count > 0U) {
+    femu_arena_t seed_arena;
+    if (!femu_arena_init(&seed_arena, 4096U)) {
+      femu_btree_destroy(&auth_next);
+      return false;
+    }
+    bool seeded = femu_auth_seed_tenants(svc, &auth_next, svc->auth_seed_clock_ns, &seed_arena);
+    femu_arena_destroy(&seed_arena);
+    if (!seeded) {
+      femu_btree_destroy(&auth_next);
+      return false;
+    }
+  }
   /* The named sessions of the control API keep what they own (`Scope::AllExcept`), staged with the rest. */
   femu_btree_init(&storage_next);
   /* Their Auth stores are their rows' (`femu_sessions_auth_store`) and are not in the daemon's tree. */

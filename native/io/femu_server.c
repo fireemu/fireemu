@@ -1418,11 +1418,6 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
     (void)femu_btree_reset_state(&srv->store);
     femu_btree_adopt_fork(&srv->store, &fs_next);
-    if (srv->services.profile.auth_tenant_seed_count > 0U) {
-      femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
-      (void)femu_auth_seed_tenants(&srv->services, &srv->services.auth_store, now, &srv->scratch_arena);
-      femu_arena_reset_state(&srv->scratch_arena);
-    }
     femu_ps_port_reset_scope(srv, NULL);
     abort_active_h2_bidi_streams(srv, c);
     femu_timer_queue_init(&srv->timers);
@@ -4672,6 +4667,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   srv->services.has_grpc_fs_created_ns = true;
   srv->services.grpc_fs_created_ns = cfg->has_firestore_create_time ? cfg->firestore_create_time
                                                                      : femu_vclock_sample(&srv->clock, init_mono);
+  srv->services.auth_seed_clock_ns = start;
 
   if (!femu_auth_artifact_restore_project(&srv->services, &srv->scratch_arena, auth_settings)) {
     fprintf(stderr, "femu_cli up: cannot restore Auth artifact settings\n");

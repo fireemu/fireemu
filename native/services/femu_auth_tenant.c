@@ -709,7 +709,12 @@ bool femu_auth_seed_tenants(const femu_services_t *svc,
   for (size_t i = 0U; i < count; i++) {
     const femu_auth_tenant_seed_t *seed = &svc->profile.auth_tenant_seeds[i];
     uint64_t existing_inc = 0ULL;
-    if (tn_load(&staged, seed->id, arena, &existing_inc, NULL)) {
+    bool exists = tn_load(&staged, seed->id, arena, &existing_inc, NULL);
+    if (arena->allocation_failed) {
+      femu_btree_destroy(&staged);
+      return false;
+    }
+    if (exists) {
       /* Preserve an existing (e.g. imported) tenant with the same ID. */
       continue;
     }
@@ -724,7 +729,7 @@ bool femu_auth_seed_tenants(const femu_services_t *svc,
     femu_slice_t resp_body = femu_slice_from_bytes(NULL, 0U);
     if (auth_config_tenant_write(NULL, &fake_req, NULL, true, strict, now, arena, &doc, &status, &reason, &ct,
                                  &resp_body) ||
-        doc == NULL) {
+        doc == NULL || arena->allocation_failed) {
       femu_btree_destroy(&staged);
       return false;
     }
@@ -734,9 +739,22 @@ bool femu_auth_seed_tenants(const femu_services_t *svc,
       uint64_t cur = 0ULL;
       if (tn_parse_u64(seq_raw, &cur, NULL) && cur > 0ULL) inc = cur;
     }
+    uint64_t gone_inc = 0ULL;
+    if (tn_gone(&staged, seed->id, arena, &gone_inc)) {
+      if (gone_inc >= inc) inc = gone_inc + 1ULL;
+      femu_slice_t gone_key = tn_key(arena, kGonePrefix, seed->id, femu_slice_from_bytes(NULL, 0U));
+      if (gone_key.ptr == NULL || femu_btree_remove(&staged, gone_key, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return false;
+      }
+    }
+    if (arena->allocation_failed) {
+      femu_btree_destroy(&staged);
+      return false;
+    }
     char next_seq[24];
     int n = snprintf(next_seq, sizeof(next_seq), "%" PRIu64, (uint64_t)(inc + 1ULL));
-    if (!tn_store_record(&staged, seed->id, inc, doc, arena) ||
+    if (!tn_store_record(&staged, seed->id, inc, doc, arena) || arena->allocation_failed ||
         femu_btree_upsert(&staged, femu_slice_from_cstr(kSeqKey),
                           femu_slice_from_bytes((const uint8_t *)next_seq, (size_t)n), NULL) != FEMU_STORE_OK) {
       femu_btree_destroy(&staged);

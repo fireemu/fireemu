@@ -960,7 +960,7 @@ bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t 
     }
   }
   if (ok && svc->profile.auth_tenant_seed_count > 0U) {
-    ok = femu_auth_seed_tenants(svc, store, svc->grpc_fs_created_ns, &arena);
+    ok = femu_auth_seed_tenants(svc, store, svc->auth_seed_clock_ns, &arena);
   }
   femu_arena_destroy(&arena);
   return ok;
@@ -4150,7 +4150,7 @@ bool auth_config_tenant_write(const femu_json_val_t *current,
     const femu_json_val_t *stored = NULL, *time = NULL, *options = NULL;
     if (!cj_is_null(written)) {
       cfg_policy_t policy;
-      if (!cfg_policy_from_json(written, strict, &policy, &e)) return cfg_reply_err(&e, arena, AUTH_OUT);
+      if (!cfg_policy_from_json(written, false, &policy, &e)) return cfg_reply_err(&e, arena, AUTH_OUT);
       stored = cfg_policy_json(arena, &policy);
       char buf[FEMU_RFC3339_MAX_BYTES];
       size_t len = 0U;
@@ -4158,7 +4158,7 @@ bool auth_config_tenant_write(const femu_json_val_t *current,
         time = cj_str(arena, femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)buf, len)));
       }
       options = cfg_tenant_policy_options(arena, written);
-      if (stored == NULL) return auth_reply_oom(arena, AUTH_OUT);
+      if (stored == NULL || arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
     }
     doc = cj_setc(arena, doc, "passwordPolicyConfig", stored);
     doc = cj_setc(arena, doc, "_policyTime", time);
