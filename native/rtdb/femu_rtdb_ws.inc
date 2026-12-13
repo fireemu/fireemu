@@ -853,6 +853,12 @@ static bool ws_save_pending(ws_pending_t **head, const ws_path_t *path, const ws
   return true;
 }
 
+static int ws_member_name_cmp(const void *a, const void *b) {
+  const femu_rtdb_member_t *x = (const femu_rtdb_member_t *)a;
+  const femu_rtdb_member_t *y = (const femu_rtdb_member_t *)b;
+  return femu_rtdb_name_compare(x->key, x->key_len, y->key, y->key_len);
+}
+
 static bool ws_split_cancel(ws_pending_t **head, const ws_path_t *at, const ws_json_t *value, const ws_path_t *path) {
   if (at->depth == path->depth) return true;
   const uint8_t *key;
@@ -860,16 +866,28 @@ static bool ws_split_cancel(ws_pending_t **head, const ws_path_t *at, const ws_j
   if (!femu_rtdb_path_key(path, at->depth, &key, &len)) return false;
   if (value->kind != FEMU_RTDB_JSON_OBJECT || ws_get(value, ".value") || !ws_child(value, key, len))
     return ws_save_pending(head, at, value);
-  for (size_t i = value->count; i > 0; i--) {
-    femu_rtdb_member_t m = value->members[i - 1U];
+  /* Match Rust on_disconnect.rs: split children in RTDB key order (integer keys numerically). */
+  femu_rtdb_member_t *ordered = value->count ? malloc(value->count * sizeof(*ordered)) : NULL;
+  if (value->count && !ordered) return false;
+  if (value->count) {
+    memcpy(ordered, value->members, value->count * sizeof(*ordered));
+    qsort(ordered, value->count, sizeof(*ordered), ws_member_name_cmp);
+  }
+  bool ok = true;
+  for (size_t i = value->count; ok && i > 0; i--) {
+    femu_rtdb_member_t m = ordered[i - 1U];
     if (m.value->kind == FEMU_RTDB_JSON_NULL) continue;
     ws_path_t child;
-    if (femu_rtdb_path_child(at, m.key, m.key_len, &child) != FEMU_RTDB_OK) return false;
-    if (m.key_len == len && !memcmp(key, m.key, len)) {
-      if (!ws_split_cancel(head, &child, m.value, path)) return false;
-    } else if (!ws_save_pending(head, &child, m.value)) return false;
+    if (femu_rtdb_path_child(at, m.key, m.key_len, &child) != FEMU_RTDB_OK) {
+      ok = false;
+    } else if (m.key_len == len && !memcmp(key, m.key, len)) {
+      ok = ws_split_cancel(head, &child, m.value, path);
+    } else {
+      ok = ws_save_pending(head, &child, m.value);
+    }
   }
-  return true;
+  free(ordered);
+  return ok;
 }
 
 static bool ws_register(ws_pending_t **head, femu_arena_t *arena, const ws_path_t *path, const ws_json_t *value) {
@@ -995,6 +1013,35 @@ fail:
   ws->failed = true;
 }
 
+static void ws_appcheck(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *body) {
+  const ws_json_t *tok = ws_get(body, "token");
+  femu_slice_t raw = (tok && tok->kind == FEMU_RTDB_JSON_STRING)
+                         ? femu_slice_from_bytes(tok->text, tok->text_len)
+                         : femu_slice_from_bytes(NULL, 0U);
+  const uint8_t *d1 = raw.len ? (const uint8_t *)memchr(raw.ptr, '.', raw.len) : NULL;
+  const uint8_t *d2 = d1 ? (const uint8_t *)memchr(d1 + 1, '.', (size_t)(raw.ptr + raw.len - (d1 + 1))) : NULL;
+  const uint8_t *d3 = d2 ? (const uint8_t *)memchr(d2 + 1, '.', (size_t)(raw.ptr + raw.len - (d2 + 1))) : NULL;
+  if (!d1 || !d2 || d3) {
+    ws_error(ws, r, "invalid_token", "Could not parse token.");
+    return;
+  }
+  femu_slice_t hdr_dec = {0}, pay_dec = {0};
+  femu_rtdb_json_read_t hdr_json, pay_json;
+  if (femu_base64url_decode(femu_slice_from_bytes(raw.ptr, (size_t)(d1 - raw.ptr)), call->arena, &hdr_dec) != FEMU_CRYPTO_OK ||
+      femu_base64url_decode(femu_slice_from_bytes(d1 + 1, (size_t)(d2 - (d1 + 1))), call->arena, &pay_dec) != FEMU_CRYPTO_OK ||
+      femu_rtdb_json_read(pay_dec.ptr, pay_dec.len, NULL, call->arena, &pay_json) != FEMU_RTDB_JSON_READ_OK ||
+      pay_json.json->kind != FEMU_RTDB_JSON_OBJECT) {
+    ws_error(ws, r, "invalid_token", "Could not parse token.");
+    return;
+  }
+  if (femu_rtdb_json_read(hdr_dec.ptr, hdr_dec.len, NULL, call->arena, &hdr_json) == FEMU_RTDB_JSON_READ_OK &&
+      hdr_json.json->kind == FEMU_RTDB_JSON_OBJECT && ws_is(ws_get(hdr_json.json, "alg"), "none")) {
+    ws_error(ws, r, "invalid_token", "Unsupported jwt algorithm: none");
+    return;
+  }
+  ws_answer(ws, r, "ok", &ws_ok);
+}
+
 static void ws_dispatch(ws_t *ws, rest_call_t *call, const femu_rtdb_json_read_t *read) {
   const ws_json_t *type = ws_get(read->json, "t"), *d = ws_get(read->json, "d");
   if (!d || d->kind != FEMU_RTDB_JSON_OBJECT) goto malformed;
@@ -1009,6 +1056,10 @@ static void ws_dispatch(ws_t *ws, rest_call_t *call, const femu_rtdb_json_read_t
   int64_t r = request ? request->number.i : 0;
   if (ws_is(a, "auth") || ws_is(a, "gauth") || ws_is(a, "unauth")) {
     ws_auth(ws, call, r, body, ws_is(a, "gauth"), ws_is(a, "unauth"));
+    return;
+  }
+  if (ws_is(a, "appcheck")) {
+    ws_appcheck(ws, call, r, body);
     return;
   }
   if (ws_is(a, "s")) {
@@ -1159,6 +1210,10 @@ static void ws_apply_pending(ws_t *ws, rest_call_t *call) {
     handle_patch(call, &body);
     femu_rtdb_response_free(&response);
   }
+}
+
+bool femu_rtdb_ws_failed(const ws_t *ws) {
+  return ws != NULL && ws->failed;
 }
 
 void femu_rtdb_ws_disconnect(ws_t *ws, int64_t now, const femu_rtdb_rest_observer_t *observer) {

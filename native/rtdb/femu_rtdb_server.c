@@ -36,6 +36,7 @@ typedef struct rtdb_socket {
   femu_server_t *srv;
   femu_conn_ref_t conn;
   femu_rtdb_ws_t *ws;
+  bool finishing;
 } rtdb_socket_t;
 
 typedef struct {
@@ -527,13 +528,30 @@ static femu_rtdb_rest_observer_t rtdb_observer(rtdb_observation_t *obs) {
 static void rtdb_drain_closed(rtdb_server_t *server) {
   if (server->dispatching) return;
   server->dispatching = true;
-  while (server->closed) {
-    rtdb_socket_t *socket = server->closed;
-    server->closed = socket->next;
-    rtdb_observation_t obs = {.server = server, .now_ms = now_millis(server->srv)};
-    femu_rtdb_rest_observer_t observer = rtdb_observer(&obs);
-    femu_rtdb_ws_disconnect(socket->ws, obs.now_ms, &observer);
-    free(socket);
+  for (;;) {
+    /* Finish any subscriber whose outbound notification failed (e.g. OOM during fanout). */
+    bool reaped = false;
+    for (rtdb_socket_t *s = server->sockets; s != NULL; ) {
+      rtdb_socket_t *next = s->next;
+      if (!s->finishing && femu_rtdb_ws_failed(s->ws)) {
+        s->finishing = true;
+        femu_product_ws_finish(server->srv, s->conn);
+        reaped = true;
+      }
+      s = next;
+    }
+    if (!server->closed) {
+      if (!reaped) break;
+      continue;
+    }
+    while (server->closed) {
+      rtdb_socket_t *socket = server->closed;
+      server->closed = socket->next;
+      rtdb_observation_t obs = {.server = server, .now_ms = now_millis(server->srv)};
+      femu_rtdb_rest_observer_t observer = rtdb_observer(&obs);
+      femu_rtdb_ws_disconnect(socket->ws, obs.now_ms, &observer);
+      free(socket);
+    }
   }
   server->dispatching = false;
 }

@@ -18,5 +18,6 @@ femu_rtdb_ws_t *femu_rtdb_ws_open(femu_rtdb_db_t *db, femu_slice_t ns, femu_slic
                                    femu_rtdb_ws_send_t send, void *ctx);
 /* Zero continues, -1 drops the socket, a positive result is a WebSocket close code. */
 int femu_rtdb_ws_receive(femu_rtdb_ws_t *ws, femu_slice_t frame, int64_t now, const femu_rtdb_rest_observer_t *observer);
+bool femu_rtdb_ws_failed(const femu_rtdb_ws_t *ws);
 void femu_rtdb_ws_disconnect(femu_rtdb_ws_t *ws, int64_t now, const femu_rtdb_rest_observer_t *observer);
 #endif

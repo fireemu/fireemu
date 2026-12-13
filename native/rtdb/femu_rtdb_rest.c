@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_crypto.h"
 #include "femu_rtdb_ws.h"
 #include "femu_rtdb_key.h"
 #include "femu_rtdb_push_id.h"

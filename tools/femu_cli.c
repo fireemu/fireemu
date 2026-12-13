@@ -1519,7 +1519,7 @@ static int cmd_up(int argc, char **argv) {
       }
       cfg.appcheck_config_json = appcheck_config;
     } else if (strcmp(argv[i], "--ui-port") == 0 && i + 1 < argc) {
-      /* The Emulator UI (reference `main.rs` 2096-2100): a port, `auto` (any free port) or 0 (off); off by default. */
+      /* The Emulator UI (reference `main.rs` 2096-2100): a port, `auto` (any free port) or 0 (off); defaults to best-effort 4000. */
       uint16_t ui_port = 0U;
       has_ui_port_flag = true;
       if (strcmp(argv[i + 1], "auto") == 0) {
