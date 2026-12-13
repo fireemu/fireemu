@@ -35,7 +35,10 @@ cases = dict(env=[], shell=["--shell"], json=["--json"], get=["get"], freeze=["f
 
 
 def compare(root, server):
-    binaries = [Path(p).resolve() for p in sys.argv[1:3]]
+    paths = [p for p in sys.argv[1:] if p != "--offline"]
+    binaries = [Path(p).resolve() for p in paths] if paths else [
+        Path("build/femu_cli").resolve(), Path.home() / "work/firebase-emulator/target/debug/fireemu"]
+    assert len(binaries) == 2
     url = "http://127.0.0.1:%d" % (server.server_port if server else 1)
     locator = dict(origins=[url], fireemuControlUrl=url, fireemuControlToken="fixture",
                    fireemuEnvironment={"GCLOUD_PROJECT": "demo-app", "PATH": "ignored",
@@ -45,7 +48,7 @@ def compare(root, server):
         del locator["origins"]
     file = root / "hub-demo-app.json"
 
-    def check(args, available, expected):
+    def check(args, available, expected, diagnostic=None):
         if available:
             file.write_text(json.dumps(locator))
         else:
@@ -57,9 +60,13 @@ def compare(root, server):
                 server.discovery = []
             run = subprocess.run([binary] + args, cwd=root, env=dict(os.environ, TMPDIR=str(root)),
                                  capture_output=True, timeout=10)
-            if server and args[0] == "env" and available and expected == 0 and binary == binaries[0]:
-                assert server.discovery == [("GET", None)], server.discovery
-            results.append((run.returncode, run.stdout, run.stderr, list(server.calls) if server else []))
+            if server and (args[0] == "env" or args[:2] == ["emulators:export", ""]):
+                assert not server.discovery and not server.calls, (binary, args, server.discovery, server.calls)
+            stderr = run.stderr
+            if diagnostic:
+                assert diagnostic in stderr and b"firebase.json" in stderr and not run.stdout, (binary, run)
+                stderr = diagnostic
+            results.append((run.returncode, run.stdout, stderr, list(server.calls) if server else []))
         assert results[0] == results[1] and results[0][0] == expected, (args, results)
 
     table = Path(__file__).resolve().parents[2] / "verification/pict/cli_hub_clients.tsv"
@@ -76,12 +83,32 @@ def compare(root, server):
         check(args, True, 2)
     for flag in ("--json", "--shell", "--export"):
         check(["env", flag, "-P", "dev"], True, 0)
+    for flags in ([], ["--force"]):
+        check(["emulators:export", ""] + flags, True, 1)
+    locator["origins"] = ["invalid"]
+    check(["env", "--json"], True, 0)
+    locator["origins"] = [url]
+    environment = locator.pop("fireemuEnvironment")
+    check(["env"], True, 1)
+    locator["fireemuEnvironment"] = environment
     config = root / "fireemu.json"
     config.write_text('{"schemaVersion":1,"daemon":{"authProject":"from-config"}}')
+    config.chmod(0o664)
+    file.unlink(missing_ok=True)
     file = root / "hub-from-config.json"
     check(["env"], True, 0)
     check(["env"], False, 1)
+    file = root / "hub-demo-app.json"
+    firebase = root / "firebase.json"
+    config.write_text('{"schemaVersion":1,"firebaseJson":"firebase.json"}')
+    check(["env"], True, 1, b"cannot read")
+    firebase.write_text("{")
+    check(["env"], True, 1, b"does not parse")
     config.unlink()
+    check(["env"], True, 1, b"does not parse")
+    firebase.write_text("{}")
+    check(["env"], True, 0)
+    firebase.unlink()
     rc = root / ".firebaserc"
     rc.write_text('{"projects":{"default":"from-rc"}}')
     file = root / "hub-from-rc.json"

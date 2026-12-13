@@ -76,7 +76,7 @@ static char *quote(client_t *c, const char *s) {
 static bool trusted(const char *path, bool directory) {
   struct stat st;
   return lstat(path, &st) == 0 && (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)) &&
-         st.st_uid == geteuid() && !(st.st_mode & 022);
+         st.st_uid == geteuid() && !(st.st_mode & S_IWOTH);
 }
 
 static int resolve(client_t *c, const char *requested) {
@@ -105,11 +105,22 @@ static int resolve(client_t *c, const char *requested) {
   if (!cfg) return error(1, "out of memory");
   bool ok = !config || femu_config_load_cli(config, cfg, NULL, NULL, NULL, NULL);
   if (ok && cfg->firebase_json[0]) firebase = cfg->firebase_json;
-  if (ok) ok = femu_firebase_json_resolve_project(firebase, NULL, true, requested, cfg->auth_project,
+  femu_firebase_json_t *fb = NULL;
+  if (ok && firebase) {
+    fb = calloc(1, sizeof(*fb));
+    if (!fb) {
+      snprintf(err, sizeof(err), "out of memory");
+      ok = false;
+    } else {
+      ok = femu_firebase_json_load_network(firebase, cfg->allow_non_loopback_hosts, fb, NULL, NULL, err, sizeof(err));
+    }
+  }
+  if (ok) ok = femu_firebase_json_resolve_project(firebase, fb, true, requested, cfg->auth_project,
                                                   c->project, sizeof(c->project), NULL, err, sizeof(err));
   const char *note = config ? format(c, "%s (found in the working directory)", config) :
                      firebase ? "firebase.json (found in the working directory)" :
                      "none found (no fireemu.toml or fireemu.json in the working directory, no firebase.json in it or the parents the search may enter); built-in defaults apply, so no Security Rules are loaded";
+  free(fb);
   if (config) femu_config_destroy(cfg);
   free(cfg);
   if (!ok) return *err ? error(1, "%s", err) : 1;
@@ -165,9 +176,7 @@ static char *origin_url(client_t *c, char *origin) {
   char *port = strrchr(host, ':');
   if (!port) return NULL;
   *port++ = 0;
-  struct in_addr ip;
-  if (strcmp(host, "localhost") && strcmp(host, "[::1]") &&
-      (inet_pton(AF_INET, host, &ip) != 1 || (ntohl(ip.s_addr) >> 24) != 127)) return NULL;
+  if (strcmp(host, "localhost") && strcmp(host, "[::1]") && strcmp(host, "127.0.0.1")) return NULL;
   if (!*port || port[strspn(port, "0123456789")] || strtoul(port, NULL, 10) > 65535) return NULL;
   return format(c, "http://%s:%s/", host, port);
 }
@@ -216,7 +225,8 @@ static CURLcode request(client_t *c, const char *url, const char *token) {
   SET(URL, url);
   SET(PROXY, "");
   SET(OPENSOCKETFUNCTION, loopback_socket);
-  SET(TIMEOUT_MS, 5000L);
+  SET(CONNECTTIMEOUT_MS, 5000L);
+  SET(TIMEOUT_MS, 120000L);
   SET(HTTP_VERSION, CURL_HTTP_VERSION_1_1);
   SET(HTTPHEADER, headers);
   SET(REQUEST_TARGET, c->path);
@@ -247,76 +257,79 @@ static const char *hub_origin(client_t *c) {
 }
 
 /* Keep byte order identical to the reference's BTreeMap. */
-static const struct { const char *key, *service; } variables[] = {
-  {"CLOUD_EVENTARC_EMULATOR_HOST", "eventarc"},
-  {"CLOUD_TASKS_EMULATOR_HOST", "tasks"},
-  {"DATA_CONNECT_EMULATOR_HOST", "dataconnect"},
-  {"FIREBASE_AUTH_EMULATOR_HOST", "auth"},
-  {"FIREBASE_CONFIG", NULL},
-  {"FIREBASE_DATABASE_EMULATOR_HOST", "database"},
-  {"FIREBASE_DATACONNECT_EMULATOR_HOST", "dataconnect"},
-  {"FIREBASE_DATA_CONNECT_EMULATOR_HOST", "dataconnect"},
-  {"FIREBASE_EMULATOR_HUB", "hub"},
-  {"FIREBASE_FIRESTORE_EMULATOR_ADDRESS", "firestore"},
-  {"FIREBASE_LOGGING_EMULATOR_HOST", "logging"},
-  {"FIREBASE_STORAGE_EMULATOR_ADMIN_CAPABILITY", NULL},
-  {"FIREBASE_STORAGE_EMULATOR_HOST", "storage"},
-  {"FIREEMU_APP_CHECK_EMULATOR_HOST", "appcheck"},
-  {"FIREEMU_APP_CHECK_JWKS_URL", NULL},
-  {"FIREEMU_CONTROL_TOKEN", NULL},
-  {"FIREEMU_CONTROL_URL", NULL},
-  {"FIREEMU_FUNCTIONS_HOST", "functions"},
-  {"FIREEMU_HOSTING_HOST", "hosting"},
-  {"FIRESTORE_EMULATOR_HOST", "firestore"},
-  {"GCLOUD_PROJECT", NULL},
-  {"GOOGLE_CLOUD_PROJECT", NULL},
-  {"GOOGLE_CLOUD_QUOTA_PROJECT", NULL},
-  {"PUBSUB_EMULATOR_HOST", "pubsub"},
-  {"STORAGE_EMULATOR_HOST", "storage"}
+static const char *const variables[] = {
+  "CLOUD_EVENTARC_EMULATOR_HOST",
+  "CLOUD_TASKS_EMULATOR_HOST",
+  "DATA_CONNECT_EMULATOR_HOST",
+  "FIREBASE_AUTH_EMULATOR_HOST",
+  "FIREBASE_CONFIG",
+  "FIREBASE_DATABASE_EMULATOR_HOST",
+  "FIREBASE_DATACONNECT_EMULATOR_HOST",
+  "FIREBASE_DATA_CONNECT_EMULATOR_HOST",
+  "FIREBASE_EMULATOR_HUB",
+  "FIREBASE_FIRESTORE_EMULATOR_ADDRESS",
+  "FIREBASE_LOGGING_EMULATOR_HOST",
+  "FIREBASE_STORAGE_EMULATOR_ADMIN_CAPABILITY",
+  "FIREBASE_STORAGE_EMULATOR_HOST",
+  "FIREEMU_APP_CHECK_EMULATOR_HOST",
+  "FIREEMU_APP_CHECK_JWKS_URL",
+  "FIREEMU_CONTROL_TOKEN",
+  "FIREEMU_CONTROL_URL",
+  "FIREEMU_FUNCTIONS_HOST",
+  "FIREEMU_HOSTING_HOST",
+  "FIRESTORE_EMULATOR_HOST",
+  "GCLOUD_PROJECT",
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_CLOUD_QUOTA_PROJECT",
+  "PUBSUB_EMULATOR_HOST",
+  "STORAGE_EMULATOR_HOST"
 };
 
 static int environment(client_t *c, bool json, bool shell) {
   const femu_json_val_t *map = field(&c->locator, "fireemuEnvironment");
-  const char *url = hub_origin(c);
-  if (field(&c->locator, "origins") && !url) return error(1, "invalid Hub origin");
-  c->method = "GET";
-  c->path = "/emulators";
-  femu_json_val_t services;
-  bool live = url && !request(c, url, NULL) && c->status == 200 &&
-              femu_json_parse(femu_slice_from_bytes((uint8_t *)c->response, c->length), &c->arena, &services) == FEMU_JSON_OK &&
-              services.kind == FEMU_JSON_OBJECT;
-  /* The locator preserves per-run overrides and values that /emulators cannot describe. */
-  if (map && map->kind != FEMU_JSON_OBJECT) map = NULL;
-  if (!map && !live) return error(1, "the running suite locator does not carry fireemuEnvironment (start the suite with a current fireemu build)");
-  bool first = true;
-  if (json) putchar('{');
+  if (!map || map->kind != FEMU_JSON_OBJECT)
+    return error(1, "the running suite locator does not carry fireemuEnvironment (start the suite with a current fireemu build)");
+
+  char *output = NULL;
+  size_t length = 0;
+  FILE *stream = open_memstream(&output, &length);
+  if (!stream) return error(1, "out of memory");
+  bool first = true, ok = true;
+  if (json) fputc('{', stream);
   for (size_t i = 0; i < sizeof(variables)/sizeof(*variables); ++i) {
-    const char *key = variables[i].key;
-    char *value = string(c, field(map, key));
-    if (!map && variables[i].service) {
-      const femu_json_val_t *service = field(&services, variables[i].service);
-      const char *host = string(c, field(service, "host"));
-      const femu_json_val_t *port = field(service, "port");
-      if (host && port && port->kind == FEMU_JSON_INT64 && port->u.int64_val > 0 && port->u.int64_val <= 65535)
-        value = format(c, "%s%s:%d", !strcmp(key, "STORAGE_EMULATOR_HOST") ? "http://" : "", host, (int)port->u.int64_val);
-    }
-    if (!value) continue;
+    const char *key = variables[i];
+    const femu_json_val_t *value = field(map, key);
+    if (!value || value->kind != FEMU_JSON_STRING) continue;
+    femu_slice_t bytes = value->u.str_val;
     if (json) {
-      char *quoted = quote(c, value);
-      if (!quoted) return error(1, "out of memory");
-      printf("%s\n  \"%s\": %s", first ? "" : ",", key, quoted);
-    } else if (shell) {
-      printf("export %s='", key);
-      for (; *value; ++value) {
-        if (*value == '\'') fputs("'\\''", stdout);
-        else putchar((unsigned char)*value);
+      if (femu_json_write(value, &c->arena, &bytes) != FEMU_JSON_OK) {
+        ok = false;
+        break;
       }
-      puts("'");
-    } else printf("%s=%s\n", key, value);
+      fprintf(stream, "%s\n  \"%s\": ", first ? "" : ",", key);
+      fwrite(bytes.ptr, 1, bytes.len, stream);
+    } else if (shell) {
+      fprintf(stream, "export %s='", key);
+      for (size_t j = 0; j < bytes.len; ++j) {
+        if (bytes.ptr[j] == '\'') fputs("'\\''", stream);
+        else fputc(bytes.ptr[j], stream);
+      }
+      fputs("'\n", stream);
+    } else {
+      fprintf(stream, "%s=", key);
+      if (bytes.len) fwrite(bytes.ptr, 1, bytes.len, stream);
+      fputc('\n', stream);
+    }
     first = false;
   }
-  if (json) puts(first ? "}" : "\n}");
-  return 0;
+  if (json) fputs(first ? "}\n" : "\n}\n", stream);
+  if (ferror(stream)) ok = false;
+  if (fclose(stream)) ok = false;
+  int rc = 0;
+  if (!ok) rc = error(1, "out of memory");
+  else if (length && fwrite(output, 1, length, stdout) != length) rc = error(1, "cannot write environment");
+  free(output);
+  return rc;
 }
 
 static int duration(client_t *c, const char *raw) {
@@ -450,6 +463,7 @@ static int run(client_t *c, int argc, char **argv) {
     c->body = args[2];
   } else if (exporting) {
     if (!count) return error(2, "emulators:export needs a directory");
+    if (!*args[0]) return error(1, "%scannot make an empty path absolute", force ? ": " : "");
     if (!force && check_destination(args[0])) return 1;
     char cwd[PATH_MAX];
     if (!getcwd(cwd, sizeof(cwd))) return error(1, "cannot determine working directory");
@@ -475,6 +489,7 @@ static int run(client_t *c, int argc, char **argv) {
     if (rc) return rc;
   }
   CURLcode result = request(c, url, token);
+  if (result == CURLE_OPERATION_TIMEDOUT) return error(1, "request to %s timed out; completion was not confirmed", url);
   if (result) return error(1, "request to %s failed: %s", url, curl_easy_strerror(result));
   if (exporting) return export_result(c, destination);
   char *response = trim(c->response);
