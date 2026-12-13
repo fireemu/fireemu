@@ -12142,12 +12142,21 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (link_refusal != NULL) return auth_reply_invalid(arena, link_refusal, AUTH_OUT);
       has_link = true;
     }
-    /* An enforced policy refuses the administrator's password before the account is looked up when a non-empty
-     * localId is supplied; missing localId and token-selected updates resolve the target first (`update`, 11738-11757). */
+    /* Official emulator privileged update requires non-empty `localId` before anything else, and when a non-empty
+     * `idToken` is also present, the token selects the user and skips the early policy check (`update`, 11703-11752).
+     * Under strict, any string `localId` (including empty) takes the `localId` branch and runs early policy validation. */
     const femu_json_val_t *jearly_lid = femu_json_object_get(&jb, femu_slice_from_cstr("localId"));
+    const femu_json_val_t *jearly_tok = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
     const femu_json_val_t *jearly_pw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
-    if (admin_bypass && jearly_lid != NULL && jearly_lid->kind == FEMU_JSON_STRING && jearly_lid->u.str_val.len > 0U &&
-        jearly_pw != NULL && jearly_pw->kind == FEMU_JSON_STRING &&
+    bool official_privileged = admin_bypass && !strict_update;
+    if (official_privileged &&
+        (jearly_lid == NULL || jearly_lid->kind != FEMU_JSON_STRING || jearly_lid->u.str_val.len == 0U)) {
+      return auth_reply_invalid(arena, "MISSING_LOCAL_ID", AUTH_OUT);
+    }
+    bool token_names_the_user =
+        official_privileged && jearly_tok != NULL && jearly_tok->kind == FEMU_JSON_STRING && jearly_tok->u.str_val.len > 0U;
+    bool use_local_id = admin_bypass && !token_names_the_user && jearly_lid != NULL && jearly_lid->kind == FEMU_JSON_STRING;
+    if (use_local_id && jearly_pw != NULL && jearly_pw->kind == FEMU_JSON_STRING &&
         auth_registration_password_refusal(jearly_pw->u.str_val) == NULL) {
       const char *early_refusal = auth_policy_refusal(svc, jearly_pw->u.str_val, false, arena);
       if (early_refusal != NULL && early_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
@@ -12156,7 +12165,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
     femu_slice_t uid = femu_slice_from_cstr("");
     const char *auth_err = "INVALID_ID_TOKEN";
-    if (!resolve_account_uid(svc, eff_proj, &jb, admin_bypass, now, arena, &uid, &auth_err)) {
+    if (use_local_id) {
+      uid = jearly_lid->u.str_val;
+    } else if (!resolve_account_uid(svc, eff_proj, &jb, admin_bypass, now, arena, &uid, &auth_err)) {
       return auth_reply_invalid(arena, auth_err, out_status, out_reason, out_content_type, out_body);
     }
     if (strict_update && !admin_bypass) {
