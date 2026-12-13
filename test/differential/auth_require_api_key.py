@@ -168,15 +168,26 @@ def probe_edges(binary, workdir):
             r_long_q = raw_post(f"/identitytoolkit.googleapis.com/v1/accounts:signUp?{long_q}", valid_body)
             # 5. Invalid JSON without API key -> 400 INVALID_JSON_PAYLOAD before 403.
             r_bad_json = raw_post("/identitytoolkit.googleapis.com/v1/accounts:signUp", b"{not-json")
-            # 6. >256KiB body without API key -> 413 PAYLOAD_TOO_LARGE before 403.
+            # 6. Invalid JSON WITH valid API key + App Check enforced -> 400 INVALID_JSON_PAYLOAD before App Check 403.
+            r_bad_json_key = raw_post("/identitytoolkit.googleapis.com/v1/accounts:signUp?key=declared-key", b"{not-json")
+            # 7. >256KiB body without API key -> 413 before 403.
             r_big = raw_post("/identitytoolkit.googleapis.com/v1/accounts:signUp", b'{"email":"' + b"a" * 270000 + b'"}')
+            # 8. Query/header conflict precedence matching Rust server.rs + identity_toolkit.rs:
+            #    ?key= + valid header -> 403; ?key=a&key=b + valid header -> 403; ?apiKey=valid + valid header -> 403.
+            r_empty_q_hdr = raw_post("/identitytoolkit.googleapis.com/v1/accounts:signUp?key=", valid_body, {"X-Goog-Api-Key": "declared-key"})
+            r_dup_q_hdr = raw_post("/identitytoolkit.googleapis.com/v1/accounts:signUp?key=a&key=b", valid_body, {"X-Goog-Api-Key": "declared-key"})
+            r_apikey_q_hdr = raw_post("/identitytoolkit.googleapis.com/v1/accounts:signUp?apiKey=declared-key", valid_body, {"X-Goog-Api-Key": "declared-key"})
             return {
                 "appcheck": r_appcheck,
                 "hdr_bad": (r_hdr_bad[0], r_hdr_bad[1].get("error", {}).get("message")),
                 "hdr_ok": (r_hdr_ok[0], r_hdr_ok[1].get("error", {}).get("message")),
                 "long_q": (r_long_q[0], r_long_q[1].get("error", {}).get("message")),
                 "bad_json": (r_bad_json[0], r_bad_json[1].get("error", {}).get("message")),
+                "bad_json_key": (r_bad_json_key[0], r_bad_json_key[1].get("error", {}).get("message")),
                 "big": r_big[0],
+                "empty_q_hdr": (r_empty_q_hdr[0], r_empty_q_hdr[1].get("error", {}).get("message")),
+                "dup_q_hdr": (r_dup_q_hdr[0], r_dup_q_hdr[1].get("error", {}).get("message")),
+                "apikey_q_hdr": (r_apikey_q_hdr[0], r_apikey_q_hdr[1].get("error", {}).get("message")),
             }
         finally:
             try:

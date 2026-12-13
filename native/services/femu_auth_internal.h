@@ -648,8 +648,14 @@ typedef struct {
   femu_cow_btree_t daemon_store;
   uint64_t installed_version;
 } auth_project_scope_t;
+bool auth_resolve_api_key(const femu_services_t *svc,
+                          const femu_http1_req_t *req,
+                          const femu_qparams_t *qp,
+                          femu_arena_t *arena,
+                          femu_slice_t *out_key);
 /* Selects and installs the request's project; `false` when out of memory (nothing installed). */
 bool auth_project_enter(femu_services_t *svc,
+                        const femu_http1_req_t *req,
                         const femu_rest_path_t *rp,
                         const femu_qparams_t *qp,
                         femu_slice_t default_project_id,
