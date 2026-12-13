@@ -127,6 +127,40 @@ def probe_row(binary, row, workdir):
             strong_def = check_signup("fake", "s@example.com", "Abcdef123456")
             bad_email_weak = check_signup("fake", "invalid", "abcdef")
 
+            # Admin update: missing localId must fail with MISSING_LOCAL_ID before policy check;
+            # with localId, enforced policy must refuse before account lookup.
+            st_no_lid, b_no_lid = http_json(
+                port, "POST", f"/identitytoolkit.googleapis.com/v1/projects/{PROJECT}/accounts:update",
+                {"password": "abcdef"}, headers=owner_hdr,
+            )
+            admin_upd_no_lid = (st_no_lid, b_no_lid.get("error", {}).get("message", "") if isinstance(b_no_lid, dict) else b_no_lid)
+            st_with_lid, b_with_lid = http_json(
+                port, "POST", f"/identitytoolkit.googleapis.com/v1/projects/{PROJECT}/accounts:update",
+                {"localId": "nonexistent-uid", "password": "abcdef"}, headers=owner_hdr,
+            )
+            admin_upd_with_lid = (st_with_lid, b_with_lid.get("error", {}).get("message", "") if isinstance(b_with_lid, dict) else b_with_lid)
+
+            # Password reset: short (<6) and policy-violating passwords must be refused without consuming OOB code.
+            oob_send_st, _ = http_json(
+                port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=fake",
+                {"requestType": "PASSWORD_RESET", "email": "s@example.com"},
+            )
+            assert oob_send_st == 200
+            oob_list_st, oob_list = http_json(port, "GET", f"/emulator/v1/projects/{PROJECT}/oobCodes", headers=owner_hdr)
+            assert oob_list_st == 200
+            oob_code = oob_list["oobCodes"][-1]["oobCode"]
+
+            def check_reset(pw):
+                st, body = http_json(
+                    port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:resetPassword?key=fake",
+                    {"oobCode": oob_code, "newPassword": pw},
+                )
+                return st, ("OK" if st == 200 else body.get("error", {}).get("message", ""))
+
+            reset_tiny = check_reset("abc")
+            reset_weak = check_reset("abcdef")
+            reset_strong = check_reset("NewStrong123")
+
             # Reset default session and verify policy still applies.
             rst_st, _ = http_json(port, "POST", "/v1/sessions/default/reset", {}, headers=ctrl_hdr)
             assert rst_st == 200
@@ -143,6 +177,11 @@ def probe_row(binary, row, workdir):
                 "weak_def": weak_def,
                 "strong_def": strong_def,
                 "bad_email_weak": bad_email_weak,
+                "admin_upd_no_lid": admin_upd_no_lid,
+                "admin_upd_with_lid": admin_upd_with_lid,
+                "reset_tiny": reset_tiny,
+                "reset_weak": reset_weak,
+                "reset_strong": reset_strong,
                 "weak_after_rst": weak_after_rst,
                 "named_pol": (ncfg_st, ncfg_body.get("passwordPolicyConfig") if isinstance(ncfg_body, dict) else ncfg_body),
                 "weak_named": weak_named,
