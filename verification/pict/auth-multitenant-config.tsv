@@ -1,0 +1,16 @@
+Profile	ProductionExact	AllowTenants
+strict	unset	unset
+strict	true	unset
+strict	true	true
+strict	false	false
+emulator	unset	true
+emulator	unset	false
+strict	unset	empty_obj
+strict	unset	null_obj
+emulator	false	unset
+strict	true	empty_obj
+emulator	false	empty_obj
+strict	true	null_obj
+strict	false	true
+strict	true	false
+emulator	false	null_obj

@@ -1040,3 +1040,7 @@ The public differential test `test/differential/auth_token_flags.py` compares 12
 ### Auth emulator client API key requirement (`auth.requireClientApiKey`)
 
 The public differential test `test/differential/auth_require_api_key.py` compares 6 invalid type rejections and precedence cases, 10 edge cases (`X-Goog-Api-Key`, >32 query params, 400/413 body pre-check, App Check ordering), `config show --json`, and runtime Identity Toolkit / Secure Token responses across all 12 PICT rows (`verification/pict/auth-require-api-key.tsv`) against Rust 0.79.3.
+
+### Auth multi-tenant configuration (`auth.multiTenant.allowTenants`)
+
+The public differential test `test/differential/auth_multitenant_config.py` compares 10 invalid configuration rejections, `config show --json` value/source reporting, Admin v2 `multiTenant` state, tenant creation enforcement, `/v1/sessions/default/reset`, and named session seeding across all 15 PICT rows (`verification/pict/auth-multitenant-config.tsv`) against Rust 0.79.3.

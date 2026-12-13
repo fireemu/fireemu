@@ -1550,9 +1550,26 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
     }
     p->auth_authorized_domains_present = true;
   }
+  const femu_json_val_t *mt = member(a, "multiTenant");
+  if (mt != NULL && mt->kind != FEMU_JSON_NULL) {
+    if (mt->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.multiTenant must be an object");
+    for (size_t i = 0U; i < mt->u.object_val.count; i++) {
+      femu_slice_t k = mt->u.object_val.members[i].key;
+      const femu_json_val_t *v = mt->u.object_val.members[i].value;
+      if (!femu_slice_eq(k, femu_slice_from_cstr("allowTenants"))) {
+        char quoted[160];
+        debug_quote(k, quoted, sizeof(quoted));
+        return cfg_fail(c, "auth.multiTenant: unknown key %s", quoted);
+      }
+      if (v->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.multiTenant.allowTenants must be a boolean");
+      p->auth_allow_tenants_configured = v->u.bool_val ? FEMU_TRISTATE_TRUE : FEMU_TRISTATE_FALSE;
+      p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_MULTI_TENANT_ALLOW_TENANTS;
+    }
+  }
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
                                        "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "customTokenSigners",
-                                       "idpSigners", "idpAssertions", "signIn", "client", "mfa", "authorizedDomains"};
+                                       "idpSigners", "idpAssertions", "signIn", "client", "mfa", "authorizedDomains",
+                                       "multiTenant"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }
