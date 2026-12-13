@@ -29,15 +29,15 @@ static femu_slice_t pj_path_project(const femu_rest_path_t *rp) {
 }
 
 /* The project a request is for, when it is a registered project other than `default_project_id`. */
-static femu_slice_t pj_selected(const femu_services_t *svc, const femu_rest_path_t *rp, const femu_qparams_t *qp,
-                                femu_slice_t default_project_id) {
+static femu_slice_t pj_selected(const femu_services_t *svc, const femu_http1_req_t *req, const femu_rest_path_t *rp,
+                                const femu_qparams_t *qp, femu_slice_t default_project_id, femu_arena_t *arena) {
   const femu_session_registry_t *reg = (const femu_session_registry_t *)svc->profile.auth_sessions;
   femu_slice_t none = femu_slice_from_bytes(NULL, 0U);
   if (reg == NULL) return none;
   femu_slice_t project = pj_path_project(rp);
   if (project.ptr == NULL) {
     femu_slice_t key;
-    if (!femu_svc_get_qparam(qp, "key", &key) || key.len == 0U) return none;
+    if (!auth_resolve_api_key(svc, req, qp, arena, &key) || key.len == 0U) return none;
     const char *owner = femu_sessions_project_of_api_key(reg, key);
     if (owner == NULL) return none;
     project = femu_slice_from_cstr(owner);
@@ -57,13 +57,14 @@ bool auth_project_build_store(const femu_services_t *svc, femu_slice_t project, 
 }
 
 bool auth_project_enter(femu_services_t *svc,
+                        const femu_http1_req_t *req,
                         const femu_rest_path_t *rp,
                         const femu_qparams_t *qp,
                         femu_slice_t default_project_id,
                         femu_arena_t *arena,
                         auth_project_scope_t *scope) {
   memset(scope, 0, sizeof(*scope));
-  femu_slice_t project = pj_selected(svc, rp, qp, default_project_id);
+  femu_slice_t project = pj_selected(svc, req, rp, qp, default_project_id, arena);
   if (project.ptr == NULL) return true;
   femu_cow_btree_t tree;
   if (!auth_project_build_store(svc, project, arena, &tree)) return false;

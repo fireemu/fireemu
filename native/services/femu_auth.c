@@ -8610,47 +8610,6 @@ static bool auth_is_project_route(const femu_rest_path_t *rp) {
          femu_slice_eq(s[2], femu_slice_from_cstr("projects"));
 }
 
-/* The API key a request names (`query_selectors_reading`: `key` or `apiKey`, once, with a value), scanning the full
- * raw query string so queries with >32 parameters still find `key=` and malformed percent-encodings are rejected. */
-static bool auth_request_api_key_raw(const femu_http1_req_t *req, const femu_qparams_t *qp, femu_arena_t *arena,
-                                     femu_slice_t *out_key) {
-  if (req != NULL && req->query_raw.len > 0U) {
-    bool found = false;
-    size_t pos = 0U;
-    while (pos < req->query_raw.len) {
-      size_t amp = pos;
-      while (amp < req->query_raw.len && req->query_raw.ptr[amp] != '&') amp++;
-      size_t eq = pos;
-      while (eq < amp && req->query_raw.ptr[eq] != '=') eq++;
-      femu_slice_t raw_k = femu_slice_from_bytes(req->query_raw.ptr + pos, eq - pos);
-      femu_slice_t dec_k;
-      if (!femu_svc_percent_decode_ex(raw_k, true, arena, &dec_k)) {
-        dec_k = raw_k;
-      }
-      if (femu_slice_eq(dec_k, femu_slice_from_cstr("key")) || femu_slice_eq(dec_k, femu_slice_from_cstr("apiKey"))) {
-        if (found || eq >= amp) return false;
-        femu_slice_t raw_v = femu_slice_from_bytes(req->query_raw.ptr + eq + 1U, amp - (eq + 1U));
-        femu_slice_t dec_v;
-        if (!femu_svc_percent_decode_ex(raw_v, true, arena, &dec_v) || dec_v.len == 0U) return false;
-        *out_key = dec_v;
-        found = true;
-      }
-      pos = amp < req->query_raw.len ? amp + 1U : amp;
-    }
-    return found;
-  }
-  bool found = false;
-  for (size_t i = 0U; qp != NULL && i < qp->count; i++) {
-    if (!femu_slice_eq(qp->keys[i], femu_slice_from_cstr("key")) && !femu_slice_eq(qp->keys[i], femu_slice_from_cstr("apiKey"))) {
-      continue;
-    }
-    if (found || qp->vals[i].len == 0U) return false;
-    *out_key = qp->vals[i];
-    found = true;
-  }
-  return found;
-}
-
 static bool auth_header_value(const femu_http1_req_t *req, const char *lower_name, femu_slice_t *out_val) {
   size_t n = strlen(lower_name);
   for (size_t i = 0U; i < req->header_count; i++) {
@@ -8671,6 +8630,76 @@ static bool auth_header_value(const femu_http1_req_t *req, const char *lower_nam
 
 static bool auth_header_present(const femu_http1_req_t *req, const char *lower_name) {
   return auth_header_value(req, lower_name, NULL);
+}
+
+static bool auth_raw_query_has_key(femu_slice_t qraw) {
+  size_t pos = 0U;
+  while (pos < qraw.len) {
+    size_t amp = pos;
+    while (amp < qraw.len && qraw.ptr[amp] != '&') amp++;
+    size_t eq = pos;
+    while (eq < amp && qraw.ptr[eq] != '=') eq++;
+    if (eq - pos == 3U && memcmp(qraw.ptr + pos, "key", 3U) == 0) return true;
+    pos = amp < qraw.len ? amp + 1U : amp;
+  }
+  return false;
+}
+
+static bool auth_path_allows_api_key_header(femu_slice_t path_raw) {
+  static const char kIdtk[] = "/identitytoolkit.googleapis.com/";
+  static const char kSec[] = "/securetoken.googleapis.com/";
+  return (path_raw.len >= sizeof(kIdtk) - 1U && memcmp(path_raw.ptr, kIdtk, sizeof(kIdtk) - 1U) == 0) ||
+         (path_raw.len >= sizeof(kSec) - 1U && memcmp(path_raw.ptr, kSec, sizeof(kSec) - 1U) == 0);
+}
+
+/* Unified API-key selector matching Rust server.rs:143-165 + identity_toolkit.rs:10044-10094:
+ * shared by caller guard, App Check preflight, and project selection (`femu_auth_project.c`). */
+bool auth_resolve_api_key(const femu_services_t *svc, const femu_http1_req_t *req, const femu_qparams_t *qp,
+                          femu_arena_t *arena, femu_slice_t *out_key) {
+  femu_slice_t injected_hdr = femu_slice_from_bytes(NULL, 0U);
+  bool has_injected = false;
+  if (req != NULL && svc->profile.kind == FEMU_PROFILE_EMULATOR && !auth_header_present(req, "authorization") &&
+      auth_path_allows_api_key_header(req->path_raw) && !auth_raw_query_has_key(req->query_raw)) {
+    if (auth_header_value(req, "x-goog-api-key", &injected_hdr)) has_injected = true;
+  }
+  bool found = false;
+  if (req != NULL && req->query_raw.len > 0U) {
+    size_t pos = 0U;
+    while (pos < req->query_raw.len) {
+      size_t amp = pos;
+      while (amp < req->query_raw.len && req->query_raw.ptr[amp] != '&') amp++;
+      size_t eq = pos;
+      while (eq < amp && req->query_raw.ptr[eq] != '=') eq++;
+      femu_slice_t raw_k = femu_slice_from_bytes(req->query_raw.ptr + pos, eq - pos);
+      femu_slice_t dec_k;
+      if (!femu_svc_percent_decode_ex(raw_k, true, arena, &dec_k)) dec_k = raw_k;
+      if (femu_slice_eq(dec_k, femu_slice_from_cstr("key")) || femu_slice_eq(dec_k, femu_slice_from_cstr("apiKey"))) {
+        if (found || eq >= amp) return false;
+        femu_slice_t raw_v = femu_slice_from_bytes(req->query_raw.ptr + eq + 1U, amp - (eq + 1U));
+        femu_slice_t dec_v;
+        if (!femu_svc_percent_decode_ex(raw_v, true, arena, &dec_v) || dec_v.len == 0U) return false;
+        *out_key = dec_v;
+        found = true;
+      }
+      pos = amp < req->query_raw.len ? amp + 1U : amp;
+    }
+  } else {
+    for (size_t i = 0U; qp != NULL && i < qp->count; i++) {
+      if (!femu_slice_eq(qp->keys[i], femu_slice_from_cstr("key")) &&
+          !femu_slice_eq(qp->keys[i], femu_slice_from_cstr("apiKey"))) {
+        continue;
+      }
+      if (found || qp->vals[i].len == 0U) return false;
+      *out_key = qp->vals[i];
+      found = true;
+    }
+  }
+  if (has_injected) {
+    if (found || injected_hdr.len == 0U) return false;
+    *out_key = injected_hdr;
+    found = true;
+  }
+  return found;
 }
 
 /* `unregistered_caller` (identity_toolkit.rs 1722); Secure Token's has no `errors` (`secure_token_error_shape`). */
@@ -8776,7 +8805,11 @@ static bool auth_emulator_body_refused(const femu_http1_req_t *req,
     return false;
   }
   femu_json_val_t parsed;
-  if (femu_json_parse(req->body, arena, &parsed) == FEMU_JSON_OK) return false;
+  femu_json_err_t jerr = femu_json_parse(req->body, arena, &parsed);
+  if (jerr == FEMU_JSON_OK) return false;
+  if (jerr == FEMU_JSON_ERR_OOM || arena->allocation_failed) {
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
   bool is_v2 = rp->segment_count >= 2U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
                (femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v2")) ||
                 (rp->segment_count >= 3U && femu_slice_eq(rp->segments[1], femu_slice_from_cstr("admin")) &&
@@ -8801,26 +8834,18 @@ bool femu_auth_preflight_emulator_api_key(const femu_services_t *svc,
                                           femu_slice_t *out_body) {
   if (svc->profile.kind != FEMU_PROFILE_EMULATOR || !svc->profile.auth_require_client_api_key) return false;
   if (auth_api_service(rp) == NULL || !auth_is_end_user_route(rp)) return false;
+  if (auth_emulator_body_refused(req, rp, arena, AUTH_OUT)) return true;
   if (auth_header_present(req, "authorization")) return false;
   femu_slice_t key = femu_slice_from_bytes(NULL, 0U);
-  bool has_key = auth_request_api_key_raw(req, qp, arena, &key);
-  if (!has_key) {
-    femu_slice_t hdr_key = femu_slice_from_bytes(NULL, 0U);
-    if (auth_header_value(req, "x-goog-api-key", &hdr_key) && hdr_key.len > 0U) {
-      key = hdr_key;
-      has_key = true;
-    }
-  }
+  bool has_key = auth_resolve_api_key(svc, req, qp, arena, &key);
   if (has_key) {
     if (svc->profile.auth_api_key_count == 0U) return false;
     for (size_t i = 0U; i < svc->profile.auth_api_key_count; i++) {
       if (femu_slice_eq(svc->profile.auth_api_keys[i], key)) return false;
     }
     if (auth_project_api_key_registered(svc, key)) return false;
-    if (auth_emulator_body_refused(req, rp, arena, AUTH_OUT)) return true;
     return auth_reply_invalid_api_key(arena, auth_api_service(rp), AUTH_OUT);
   }
-  if (auth_emulator_body_refused(req, rp, arena, AUTH_OUT)) return true;
   return auth_reply_emulator_missing_api_key(arena, AUTH_OUT);
 }
 
@@ -8840,14 +8865,7 @@ static bool auth_refuse_caller(const femu_services_t *svc,
   const char *service = auth_api_service(rp);
   if (service == NULL) return false;
   femu_slice_t key = femu_slice_from_bytes(NULL, 0U);
-  bool has_key = auth_request_api_key_raw(req, qp, arena, &key);
-  if (!has_key && svc->profile.kind == FEMU_PROFILE_EMULATOR && !auth_header_present(req, "authorization")) {
-    femu_slice_t hdr_key = femu_slice_from_bytes(NULL, 0U);
-    if (auth_header_value(req, "x-goog-api-key", &hdr_key) && hdr_key.len > 0U) {
-      key = hdr_key;
-      has_key = true;
-    }
-  }
+  bool has_key = auth_resolve_api_key(svc, req, qp, arena, &key);
   if (svc->profile.kind == FEMU_PROFILE_STRICT && !has_key && !auth_header_present(req, "authorization") &&
       auth_is_end_user_route(rp)) {
     return auth_reply_unregistered(arena, strcmp(service, "securetoken.googleapis.com") != 0, AUTH_OUT);
@@ -8961,7 +8979,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   }
   /* A request for another project a session registered runs in that project's store (`femu_auth_project.c`). */
   auth_project_scope_t project;
-  if (!auth_project_enter(svc, rp, qp, default_project_id, arena, &project)) return auth_reply_oom(arena, AUTH_OUT);
+  if (!auth_project_enter(svc, req, rp, qp, default_project_id, arena, &project)) return auth_reply_oom(arena, AUTH_OUT);
   auth_oidc_request_t idp;
   memset(&idp, 0, sizeof(idp));
   idp.outer = svc->oidc_request;

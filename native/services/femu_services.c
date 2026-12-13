@@ -14644,10 +14644,6 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   }
 
   /* 2. Identity Toolkit Auth REST, Secure Token JWT refresh, & Auth Emulator Inspection / Wipe */
-  bool femu_auth_preflight_emulator_api_key(const femu_services_t *svc, const femu_http1_req_t *req,
-                                            const femu_rest_path_t *rp, const femu_qparams_t *qp, femu_arena_t *arena,
-                                            uint16_t *out_status, const char **out_reason, const char **out_content_type,
-                                            femu_slice_t *out_body);
   if (femu_auth_preflight_emulator_api_key(svc, req, &rp, &qp, arena, out_status, out_reason, out_content_type,
                                            out_body)) {
     return true;
