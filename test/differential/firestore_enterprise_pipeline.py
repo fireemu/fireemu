@@ -1,6 +1,7 @@
 import argparse, csv, json, pathlib, random, subprocess, tempfile, time, urllib.request, urllib.error
 
 import firestore_enterprise_pipeline_remove as removal
+import firestore_enterprise_pipeline_sort as sorting
 
 parser = argparse.ArgumentParser(description="Compare Enterprise REST pipeline behavior with the Rust reference.")
 parser.add_argument("native", type=pathlib.Path)
@@ -34,6 +35,8 @@ def case(binary, profile):
             path='/v1/projects/demo-pipeline/databases/(default)/documents'
             for name, n in [('a',2),('b',1)]:
                 doc = removal.document(n) if cli_args.remove_only else {'fields':{'v':{'integerValue':str(n)}}}
+                if cli_args.sort_name_only:
+                    doc = sorting.document(n)
                 code, _ = request(host,'PATCH',path+'/items/'+name,doc)
                 assert code == 200, (binary, code)
             collection={'name':'collection','args':[{'referenceValue':'/items'}]}
@@ -175,7 +178,7 @@ def case(binary, profile):
                 return result
             if cli_args.sort_name_only:
                 for name, n in [("aa", 4), ("z", 3)]:
-                    code, _ = request(host, "PATCH", path + "/items/" + name, {"fields": {"v": {"integerValue": str(n)}}})
+                    code, _ = request(host, "PATCH", path + "/items/" + name, sorting.document(n))
                     assert code == 200, (binary, code)
                 offset = {"name": "offset", "args": [{"integerValue": "1"}]}
                 project = {"name": "select", "args": [{"mapValue": {"fields": {"v": {"fieldReferenceValue": "v"}}}}]}
@@ -184,9 +187,10 @@ def case(binary, profile):
                     for row in csv.DictReader(handle, delimiter="\t"):
                         if row["Profile"] != profile:
                             continue
-                        field = {"plain": "__name__", "quoted": "`__name__`", "ordinary": "v"}[row["Field"]]
-                        fields = {"direction": {"stringValue": row["Direction"]}, "expression": {"fieldReferenceValue": field}}
-                        ordering = {"name": "sort", "args": [{"mapValue": {"fields": fields}}]}
+                        def argument(name, direction):
+                            fields = {"direction": {"stringValue": direction}, "expression": {"fieldReferenceValue": name}}
+                            return {"mapValue": {"fields": fields}}
+                        ordering = {"name": "sort", "args": [argument(*key) for key in sorting.keys(row)]}
                         plans = {"full": [ordering], "window": [offset, ordering, limit], "after": [ordering, offset],
                                  "projected": [project, ordering], "projectLast": [ordering, project],
                                  "singleton": [limit, ordering], "empty": [{"name": "offset", "args": [{"integerValue": "4"}]}, ordering]}

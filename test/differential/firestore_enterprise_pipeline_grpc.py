@@ -9,6 +9,7 @@ import time
 import urllib.request
 
 import firestore_enterprise_pipeline_remove as removal
+import firestore_enterprise_pipeline_sort as sorting
 
 
 def varint(n):
@@ -49,9 +50,10 @@ def request_bytes(kind, row=None):
     elif row is not None:
         def entry(key, value):
             return field(1, field(1, key) + field(2, value))
-        name = {"plain": b"__name__", "quoted": b"`__name__`", "ordinary": b"v"}[row["Field"]]
-        fields = entry(b"direction", field(17, row["Direction"].encode())) + entry(b"expression", field(19, name))
-        ordering = stage("sort", [field(6, fields)])
+        def argument(name, direction):
+            fields = entry(b"direction", field(17, direction.encode())) + entry(b"expression", field(19, name.encode()))
+            return field(6, fields)
+        ordering = stage("sort", [argument(*key) for key in sorting.keys(row)])
         project = stage("select", [field(6, entry(b"v", field(19, b"v")))])
         offset = stage("offset", [b"\x10\x01"])
         limit = stage("limit", [b"\x10\x01"])
@@ -108,6 +110,8 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
                 url = 'http://' + host + '/v1/projects/demo-pipeline/databases/(default)/documents/items/' + name
                 if kind == "Remove":
                     doc = removal.document(n)
+                elif kind == "SortName":
+                    doc = sorting.document(n)
                 elif 'Depth' in kind:
                     depth = int(kind.split('Depth')[1])
                     nested = {'stringValue': 'leaf'}
