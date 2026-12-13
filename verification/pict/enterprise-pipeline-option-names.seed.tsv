@@ -1,0 +1,12 @@
+Profile	Spelling	Location	Key	Value
+emulator	camel	structured	unknown	integer
+strict	camel	structured	unknown	integer
+emulator	camel	collection	unknown	integer
+strict	proto	collection	unknown	integer
+strict	proto	select	escaped	map
+emulator	camel	structured	indexMode	text
+strict	proto	structured	indexMode	text
+strict	camel	structured	indexMode	integer
+emulator	proto	structured	indexMode	field
+emulator	proto	structured	escaped	text
+strict	camel	structured	empty	text
