@@ -530,7 +530,7 @@ static int find_store_snap_slot(const femu_cow_btree_t *tree, femu_slice_t name)
   return -1;
 }
 
-static void save_snap_clock(femu_server_t *srv, femu_slice_t name, femu_vclock_checkpoint_t cp) {
+static void save_snap_clock(femu_server_t *srv, femu_rc_store_t *saved[2], femu_slice_t name, femu_vclock_checkpoint_t cp) {
   int idx = find_snap_clock_slot(srv, name);
   if (idx < 0) {
     for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
@@ -541,6 +541,8 @@ static void save_snap_clock(femu_server_t *srv, femu_slice_t name, femu_vclock_c
     }
   }
   if (idx >= 0) {
+    femu_rc_clear(srv->rc_snapshots[idx]);
+    memcpy(srv->rc_snapshots[idx], saved, sizeof(srv->rc_snapshots[idx]));
     srv->snap_clock_valid[idx] = true;
     srv->snap_clock_name_len[idx] = (uint8_t)name.len;
     memcpy(srv->snap_clock_name[idx], name.ptr, name.len);
@@ -1551,13 +1553,16 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                       "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
-    if (femu_services_checkpoint(&srv->services, jname->u.str_val) != FEMU_STORE_OK) {
+    femu_rc_store_t *saved[2] = {0};
+    if (!femu_rc_copy(saved, srv->remote_config) ||
+        femu_services_checkpoint(&srv->services, jname->u.str_val) != FEMU_STORE_OK) {
+      femu_rc_clear(saved);
       send_http1_json(srv, c, 500U, "Internal Server Error",
                       "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
     (void)femu_btree_checkpoint(&srv->store, jname->u.str_val);
-    save_snap_clock(srv, jname->u.str_val, cp);
+    save_snap_clock(srv, saved, jname->u.str_val, cp);
     char body[256];
     snprintf(body, sizeof(body), "{\"name\":\"%.*s\",\"clock\":\"%s\"}",
              (int)jname->u.str_val.len, (const char *)jname->u.str_val.ptr, rfc);
@@ -1610,13 +1615,19 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         femu_btree_destroy(&fs_next);
         fs_staged = false;
       }
-      if (!fs_staged || femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
+      femu_rc_store_t *rc_next[2] = {0};
+      if (!fs_staged || !femu_rc_copy(rc_next, srv->rc_snapshots[cidx]) ||
+          femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
+        femu_rc_clear(rc_next);
         if (fs_staged) femu_btree_destroy(&fs_next);
         send_http1_json(srv, c, 500U, "Internal Server Error",
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
         return;
       }
       /* Cannot fail: `sidx` found this checkpoint under a valid name, and a restore only swaps the root. */
+      femu_rc_clear(srv->remote_config);
+      memcpy(srv->remote_config, rc_next, sizeof(rc_next));
+      srv->remote_generation++;
       (void)femu_btree_restore(&srv->store, sname);
       femu_btree_adopt_fork(&srv->store, &fs_next);
       bool wait_for_fn = true;
@@ -1666,7 +1677,10 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                         "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
         return;
       }
-      if (cidx >= 0) srv->snap_clock_valid[cidx] = false;
+      if (cidx >= 0) {
+        femu_rc_clear(srv->rc_snapshots[cidx]);
+        srv->snap_clock_valid[cidx] = false;
+      }
       (void)femu_services_delete_checkpoint(&srv->services, sname);
       send_http1_json(srv, c, 200U, "OK", "{\"deleted\":true}", ka);
       return;
@@ -4322,8 +4336,12 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     } else if (c->is_control && serve_appcheck_route(srv, c, &req)) {
       /* App Check exchange, JWKS or debug-token management, served before the control API */
     } else if (control_route && femu_rc_dispatch(srv, &req, request_token_matches(srv, &req), false, &rc)) {
-      femu_http_header_t tag = {femu_slice_from_cstr("ETag"), rc.tag};
-      send_http1_slice(srv, c, rc.status, rc.reason, rc.type, &tag, rc.tag.len ? 1U : 0U, rc.body, req.keep_alive);
+      femu_http_header_t headers[5];
+      size_t count;
+      if (femu_rc_wire(&srv->scratch_arena, &req, &rc, headers, &count))
+        send_http1_slice(srv, c, rc.status, rc.reason, rc.type, headers, count, rc.body, req.keep_alive);
+      else
+        send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", req.keep_alive);
     } else if (control_route) {
       handle_control_http1(srv, c, &req);
     } else if (c->is_control && srv->require_control_auth && req.path_raw.len >= 10U &&

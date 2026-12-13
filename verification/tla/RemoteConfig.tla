@@ -1,11 +1,14 @@
 ---- MODULE RemoteConfig ----
 EXTENDS Naturals, Sequences
-VARIABLES head, history, events, lastSource, copied
+VARIABLES head, history, events, lastSource, copied, saved
 
 Wildcard == 7
 Stale == 8
 
-Init == /\ head = 0 /\ history = <<>> /\ events = 0
+Live == <<head, history, events, lastSource, copied>>
+
+Init == /\ saved = <<>>
+        /\ head = 0 /\ history = <<>> /\ events = 0
         /\ lastSource = 0 /\ copied = 0
 
 Commit(src) ==
@@ -23,8 +26,13 @@ Request(tag, validate, src) ==
   THEN Commit(src)
   ELSE UNCHANGED <<head, history, events, lastSource, copied>>
 
-Next == \E tag \in {head, Wildcard, Stale}, validate \in BOOLEAN, src \in 0..4 :
-          Request(tag, validate, src)
+Next == \/ /\ head <= 2 /\ saved' = Live /\ UNCHANGED Live
+        \/ /\ saved # <<>> /\ head' = saved[1] /\ history' = saved[2]
+           /\ events' = saved[3] /\ lastSource' = saved[4] /\ copied' = saved[5]
+           /\ UNCHANGED saved
+        \/ /\ UNCHANGED saved
+           /\ \E tag \in {head, Wildcard, Stale}, validate \in BOOLEAN, src \in 0..4 :
+                 Request(tag, validate, src)
 
 Safe == /\ Len(history) = (IF head < 3 THEN head ELSE 3)
         /\ events = head

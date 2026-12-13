@@ -349,6 +349,7 @@ typedef struct {
   /* Each product port's `settings` (`femu_server_product_port_t`), readable from its `create`. */
   const void *product_settings[FEMU_SERVER_MAX_PRODUCT_PORTS];
   struct femu_rc_store *remote_config[2];
+  struct femu_rc_store *rc_snapshots[FEMU_BTREE_MAX_SNAPSHOTS][2];
   uint64_t remote_generation;
   struct femu_fn_runtime *fn_rt;
   uint64_t refused_function_count; /* Startup diagnostic retained after the runtime is torn down. */

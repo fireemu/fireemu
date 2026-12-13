@@ -20,17 +20,18 @@ typedef struct {
   const char *reason;
   const char *type;
   femu_slice_t body, tag;
-  bool project_mismatch;
+  bool project_mismatch, client;
 } femu_rc_reply_t;
 
 typedef struct {
   femu_arena_t arena;
   femu_slice_t raw;
   femu_json_val_t root;
-  uint64_t number, source;
+  uint64_t number, source, generation;
   femu_i128_t time;
   char timestamp[FEMU_RFC3339_MAX_BYTES];
   bool forced;
+  unsigned extra_owners;
 } femu_rc_version_t;
 
 typedef struct femu_rc_store {
@@ -41,11 +42,15 @@ typedef struct femu_rc_store {
 
 femu_i128_t femu_rc_now(femu_server_t *srv);
 bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool authorized, bool ui, femu_rc_reply_t *out);
+bool femu_rc_wire(femu_arena_t *arena, const femu_http1_req_t *req, femu_rc_reply_t *reply, femu_http_header_t headers[5], size_t *count);
+bool femu_rc_copy(femu_rc_store_t *dst[2], femu_rc_store_t *const src[2]);
+void femu_rc_clear(femu_rc_store_t *stores[2]);
 void femu_rc_destroy(femu_server_t *srv);
 void femu_rc_release(femu_rc_version_t *version);
 femu_rc_version_t *femu_rc_find(femu_rc_store_t *store, uint64_t number);
 void femu_rc_append(femu_rc_store_t *store, femu_rc_version_t *version);
-const char *femu_rc_validate(femu_rc_version_t *version, char *message, size_t size, char field[128]);
+const char *femu_rc_validate_fields(femu_rc_version_t *version, char *message, size_t size, char field[128]);
+const char *femu_rc_validate(femu_rc_version_t *version, char *message, size_t size);
 bool femu_rc_matches(femu_slice_t expression, const femu_json_val_t *signals, femu_slice_t instance, femu_arena_t *arena);
 
 typedef const femu_json_val_t rc_json_t;

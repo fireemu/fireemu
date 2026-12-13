@@ -25,10 +25,10 @@ TEMPLATE = {"conditions": [{"name": "vip", "expression": "app.customSignal['tier
 def exercise(state, port):
     results = []
 
-    def call(path=ADMIN, method="GET", data=None, match=None, ui=False):
+    def call(path=ADMIN, method="GET", data=None, match=None, ui=False, encoding="gzip"):
         url = (f"http://127.0.0.1:{port}/ui/api/remoteconfig" if ui else state["controlUrl"].split("/v1", 1)[0].rstrip("/")) + BASE + path
         headers = {"Authorization": "Bearer " + state["controlToken"], "Content-Type": "application/json",
-                   "Accept-Encoding": "gzip"}
+                   "Accept-Encoding": encoding}
         if match:
             headers["If-None-Match" if path == FETCH else "If-Match"] = match
         try:
@@ -42,17 +42,42 @@ def exercise(state, port):
                 body = gzip.decompress(body)
             if "downloadDefaults" not in path or res.status >= 400:
                 body = json.loads(body)
-            results.append((path, res.status, re.sub(r"etag-fireemu-[a-f0-9]{32}-", "store-", tag or ""), body))
+            wire = () if ui else tuple(res.headers.get(k) for k in ("content-encoding", "access-control-expose-headers", "content-type"))
+            results.append((path, res.status, wire, re.sub(r"etag-fireemu-[a-f0-9]{32}-", "store-", tag or ""), body))
             return tag
 
+    def snapshot(action, data):
+        url = state["controlUrl"].split("/v1", 1)[0].rstrip("/") + "/v1/sessions/default/snapshots" + action
+        headers = {"Authorization": "Bearer " + state["controlToken"], "Content-Type": "application/json"}
+        with urlopen(Request(url, json.dumps(data).encode(), headers), timeout=5) as res:
+            assert res.status == 200
+
     call()
+    call(ADMIN + ":downloadDefaults?format=JSON")
     server = "namespaces/firebase-server/"
     call(server + "serverRemoteConfig")
-    call(server + ADMIN, "PUT", TEMPLATE, "*")
+    server_first = call(server + ADMIN, "PUT", TEMPLATE, "*")
     call(server + "serverRemoteConfig")
     call(FETCH, "POST", {})
     call(ADMIN + "?validateOnly=true", "PUT", TEMPLATE, "*")
     first = call(ADMIN, "PUT", TEMPLATE, "*")
+    call(encoding="identity")
+    call(encoding="*, gzip;q=0")
+    call(ADMIN + ":downloadDefaults?format=JSON", encoding="identity")
+    for suffix in ("", "?validateOnly=true"):
+        for match in (None, "stale", first):
+            call(ADMIN + suffix, "PUT", {"parameters": {"flag": {"conditionalValues": []}}}, match)
+    snapshot("", {"name": "saved"})
+    numeric = dict(TEMPLATE, conditions=[{"name": "vip", "expression": "app.customSignal['age'] >= 5"}])
+    call(ADMIN, "PUT", numeric, "*")
+    call(server + ADMIN, "PUT", {}, "*")
+    for age in (" 5 ", "5", 5):
+        call(FETCH, "POST", {"customSignals": {"age": age}})
+    snapshot("/saved:restore", {})
+    for path, saved_tag in ((ADMIN, first), (server + ADMIN, server_first)):
+        restored_tag = call(path)
+        assert saved_tag and restored_tag == saved_tag
+        call(path + ":listVersions")
     call(ui=True)
     fetch = {"customSignals": {"tier": "gold"}, "appInstanceId": "id"}
     tag = call(FETCH, "POST", fetch)

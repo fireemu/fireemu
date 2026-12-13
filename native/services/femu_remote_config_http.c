@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include "femu_tzdb_bundle.h"
 #include <strings.h>
+#include <limits.h>
 #include <zlib.h>
 
 typedef struct {
@@ -162,7 +163,9 @@ static femu_slice_t etag(request_t *r, uint64_t number, bool validate) {
   if (r->project_number && (validate || number || r->store->head))
     print(&b, "etag-%" PRIu64 "-%" PRIu64, r->project_number, validate ? UINT64_C(0) : number);
   else print(&b, "etag-fireemu-%s-%" PRIu64 "%s", r->store->id, number, validate ? "-0" : "");
-  if (!validate && number && r->srv->remote_generation) print(&b, "-g%" PRIu64, r->srv->remote_generation);
+  femu_rc_version_t *ver = number ? femu_rc_find(r->store, number) : NULL;
+  uint64_t gen = ver ? ver->generation : r->srv->remote_generation;
+  if (!validate && number && gen) print(&b, "-g%" PRIu64, gen);
   femu_slice_t tag;
   if (!femu_sbuf_finish_arena(&b, &tag)) return (femu_slice_t){0};
   return tag;
@@ -1020,10 +1023,9 @@ static bool write_version(request_t *r, bool rollback) {
     femu_rc_release(v);
     return invalid(r, "Invalid JSON payload");
   }
-  if (!r->server) normalize(v);
   char field[128] = {0}, message[4096];
-  const char *error = femu_rc_validate(v, message, sizeof(message), field);
-  if (error && (*field || v->root.kind != FEMU_JSON_OBJECT)) {
+  const char *error = femu_rc_validate_fields(v, message, sizeof(message), field);
+  if (error) {
     femu_rc_release(v);
     return error_detail(r,400,"INVALID_ARGUMENT",error,field);
   }
@@ -1038,11 +1040,13 @@ static bool write_version(request_t *r, bool rollback) {
       return stale(r,match);
     }
   }
+  error = femu_rc_validate(v,message,sizeof(message));
   if (!error && !rollback) error = strict_error(r,&v->root,message,sizeof(message));
   if (error) {
     femu_rc_release(v);
     return invalid(r,error);
   }
+  if (!r->server) normalize(v);
   v->source = source;
   v->number = r->store->head + (validate ? 0 : 1);
   v->time = femu_rc_now(r->srv);
@@ -1071,6 +1075,7 @@ static bool write_version(request_t *r, bool rollback) {
     return failure == 429 ? error_reply(r,429,"RESOURCE_EXHAUSTED","the functions event queue is at capacity") :
                             error_reply(r,503,"UNAVAILABLE","the functions runtime cannot admit events");
   }
+  v->generation = r->srv->remote_generation;
   femu_rc_append(r->store,v);
   return true;
 }
@@ -1111,7 +1116,7 @@ bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool auth
   bool rollback = rc_eq(path,"remoteConfig:rollback"), defaults = rc_eq(path,"remoteConfig:downloadDefaults");
   bool plane = rc_eq(ns,"firebase-server") && rc_eq(path,"serverRemoteConfig");
   if (!client && !admin && !list && !rollback && !defaults && !plane) return false;
-  *out = (femu_rc_reply_t){.status=200,.reason="OK",.type="application/json; charset=UTF-8"};
+  *out = (femu_rc_reply_t){.client=client,.status=200,.reason="OK",.type="application/json; charset=UTF-8"};
   request_t r = {.srv=srv,.arena=&srv->scratch_arena,.out=out,.req=req,.server=rc_eq(ns,"firebase-server"),.client=client};
   if (!ui && get && admin && !authorized && !headers(req,"authorization")) {
     out->status = 401;
@@ -1186,5 +1191,75 @@ bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool auth
   if (head || (r.server && !n)) out->tag = etag(&r,v ? v->number : 0,false);
   if (v) return document(&r,v,true,false);
   out->body = femu_slice_from_cstr("{}\n");
+  return true;
+}
+
+static femu_slice_t encoding_part(femu_slice_t *rest, uint8_t delimiter) {
+  size_t n = 0;
+  while (n < rest->len && rest->ptr[n] != delimiter) n++;
+  femu_slice_t part = femu_slice_from_bytes(rest->ptr,n);
+  size_t consumed = n + (n < rest->len);
+  rest->ptr += consumed;
+  rest->len -= consumed;
+  while (part.len && isspace(*part.ptr)) { part.ptr++; part.len--; }
+  while (part.len && isspace(part.ptr[part.len-1])) part.len--;
+  return part;
+}
+
+static bool accepts_gzip(const femu_http1_req_t *req) {
+  bool explicit_gzip = false, gzip = false, wildcard = false;
+  for (size_t i = 0; i < req->header_count; i++) {
+    femu_slice_t key = req->headers[i].name, rest = req->headers[i].value;
+    if (key.len != 15 || strncasecmp((const char *)key.ptr,"accept-encoding",15)) continue;
+    while (rest.len) {
+      femu_slice_t item = encoding_part(&rest,',');
+      femu_slice_t coding = encoding_part(&item,';');
+      bool named = coding.len == 4 && !strncasecmp((const char *)coding.ptr,"gzip",4);
+      if (!named && !rc_eq(coding,"*")) continue;
+      bool enabled = true;
+      while (item.len) {
+        femu_slice_t param = encoding_part(&item,';');
+        if (param.len <= 2 || param.len >= 64 || strncasecmp((const char *)param.ptr,"q=",2)) continue;
+        char buf[64], *end;
+        memcpy(buf,param.ptr+2,param.len-2);
+        buf[param.len-2] = 0;
+        double q = strtod(buf,&end);
+        if (end == buf+param.len-2) enabled = q > 0;
+      }
+      if (named) { explicit_gzip = true; gzip |= enabled; }
+      else wildcard |= enabled;
+    }
+  }
+  return explicit_gzip ? gzip : wildcard;
+}
+
+bool femu_rc_wire(femu_arena_t *arena, const femu_http1_req_t *req, femu_rc_reply_t *reply,
+                  femu_http_header_t out[5], size_t *count) {
+  size_t n = 0;
+  if (!reply->client) {
+    out[n++] = (femu_http_header_t){femu_slice_from_cstr("Cache-Control"),femu_slice_from_cstr("no-store")};
+    out[n++] = (femu_http_header_t){femu_slice_from_cstr("Vary"),femu_slice_from_cstr("accept-encoding")};
+    if (!reply->body.len || !accepts_gzip(req)) {
+      *count = n;
+      return true;
+    }
+    if (reply->body.len > UINT_MAX) return false;
+    z_stream stream = {.next_in=(Bytef *)reply->body.ptr,.avail_in=(uInt)reply->body.len};
+    if (deflateInit2(&stream,Z_NO_COMPRESSION,Z_DEFLATED,16+MAX_WBITS,8,Z_DEFAULT_STRATEGY) != Z_OK) return false;
+    uLong capacity = deflateBound(&stream,stream.avail_in);
+    stream.next_out = capacity <= UINT_MAX ? femu_arena_alloc(arena,capacity) : NULL;
+    stream.avail_out = (uInt)capacity;
+    Bytef *bytes = stream.next_out;
+    bool ok = bytes && deflate(&stream,Z_FINISH) == Z_STREAM_END;
+    deflateEnd(&stream);
+    if (!ok) return false;
+    reply->body = femu_slice_from_bytes(bytes,stream.total_out);
+    out[n++] = (femu_http_header_t){femu_slice_from_cstr("Content-Encoding"),femu_slice_from_cstr("gzip")};
+  }
+  if (reply->tag.len) out[n++] = (femu_http_header_t){femu_slice_from_cstr("ETag"),reply->tag};
+  if (reply->client || reply->tag.len) {
+    out[n++] = (femu_http_header_t){femu_slice_from_cstr("Access-Control-Expose-Headers"),femu_slice_from_cstr("etag")};
+  }
+  *count = n;
   return true;
 }

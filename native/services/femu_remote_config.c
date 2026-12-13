@@ -6,19 +6,49 @@
 
 void femu_rc_release(femu_rc_version_t *v) {
   if (v) {
+    if (v->extra_owners) {
+      v->extra_owners--;
+      return;
+    }
     femu_arena_destroy(&v->arena);
     free(v);
   }
 }
 
-void femu_rc_destroy(femu_server_t *srv) {
+void femu_rc_clear(femu_rc_store_t *stores[2]) {
   for (unsigned ns = 0; ns < 2; ns++) {
-    femu_rc_store_t *s = srv->remote_config[ns];
+    femu_rc_store_t *s = stores[ns];
     if (!s) continue;
     for (unsigned i = 0; i < FEMU_RC_LIMIT; i++) femu_rc_release(s->versions[i]);
     free(s);
-    srv->remote_config[ns] = NULL;
+    stores[ns] = NULL;
   }
+}
+
+void femu_rc_destroy(femu_server_t *srv) {
+  femu_rc_clear(srv->remote_config);
+  for (size_t i = 0; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) femu_rc_clear(srv->rc_snapshots[i]);
+}
+
+/* Published versions are immutable. Each snapshot owns a private ring and shares the version arenas. */
+bool femu_rc_copy(femu_rc_store_t *dst[2], femu_rc_store_t *const src[2]) {
+  femu_rc_store_t *next[2] = {0};
+  for (unsigned ns = 0; ns < 2; ns++) {
+    if (!src[ns]) continue;
+    next[ns] = malloc(sizeof(*next[ns]));
+    if (!next[ns]) {
+      femu_rc_clear(next);
+      return false;
+    }
+    *next[ns] = *src[ns];
+    for (unsigned i = 0; i < FEMU_RC_LIMIT; i++) {
+      femu_rc_version_t *v = next[ns]->versions[i];
+      if (v) v->extra_owners++;
+    }
+  }
+  femu_rc_clear(dst);
+  memcpy(dst, next, sizeof(next));
+  return true;
 }
 
 femu_rc_version_t *femu_rc_find(femu_rc_store_t *s, uint64_t n) {
@@ -78,7 +108,7 @@ static bool known(rc_json_t *conditions, size_t end, femu_slice_t name) {
 
 #define FAIL(...) do { snprintf(message, size, __VA_ARGS__); return message; } while (0)
 #define INVALID(fmt, ...) FAIL("[VALIDATION_ERROR]: " fmt, __VA_ARGS__)
-const char *femu_rc_validate(femu_rc_version_t *v, char *message, size_t size, char field[128]) {
+const char *femu_rc_validate_fields(femu_rc_version_t *v, char *message, size_t size, char field[128]) {
   rc_json_t *root = &v->root, *conditions = rc_get(root, "conditions"), *groups = rc_get(root, "parameterGroups");
   rc_json_t *params = rc_get(root, "parameters"), *version = rc_get(root, "version");
   if (root->kind != FEMU_JSON_OBJECT) return "template must be an object";
@@ -99,6 +129,59 @@ const char *femu_rc_validate(femu_rc_version_t *v, char *message, size_t size, c
   rc_json_t *description = rc_get(version, "description");
   if (description && description->kind != FEMU_JSON_NULL && description->kind != FEMU_JSON_STRING)
     return "version description must be a string";
+  for (size_t i = 0; i < rc_count(conditions); i++) {
+    rc_json_t *c = &conditions->u.array_val.items[i];
+    if (c->kind != FEMU_JSON_OBJECT) return "condition must be an object";
+    if (wrong_text(c,"name")) return "condition name must be a string";
+    if (wrong_text(c,"expression")) return "condition expression must be a string";
+    if (wrong_text(c,"tagColor")) return "condition tagColor must be a string";
+  }
+  for (size_t i = 0; i < rc_count(groups); i++) {
+    const femu_json_member_t *g = &groups->u.object_val.members[i];
+    rc_json_t *map = rc_get(g->value, "parameters");
+    if (g->value->kind != FEMU_JSON_OBJECT || (map && map->kind != FEMU_JSON_OBJECT)) return "invalid parameter group";
+    if (wrong_text(g->value,"description")) return "parameter group description must be a string";
+  }
+  for (size_t g = 0; g <= rc_count(groups); g++) {
+    rc_json_t *map = g ? rc_get(groups->u.object_val.members[g-1].value, "parameters") : params;
+    for (size_t i = 0; i < rc_count(map); i++) {
+      const femu_json_member_t *entry = &map->u.object_val.members[i];
+      femu_slice_t key = entry->key;
+      rc_json_t *p = entry->value, *refs = rc_get(p, "conditionalValues");
+      if (p->kind != FEMU_JSON_OBJECT) return "parameter must be an object";
+      if (refs && refs->kind != FEMU_JSON_OBJECT) FAIL("parameter \"%.*s\" conditionalValues must be an object", RC_FMT(key));
+      if (wrong_text(p,"description")) return "parameter description must be a string";
+      if (wrong_text(p,"valueType")) return "parameter valueType must be a string";
+      femu_slice_t t = rc_text(rc_get(p, "valueType"));
+      if (rc_get(p, "valueType") && !rc_eq(t,"STRING") && !rc_eq(t,"PARAMETER_VALUE_TYPE_UNSPECIFIED") &&
+          !rc_eq(t,"BOOLEAN") && !rc_eq(t,"NUMBER") && !rc_eq(t,"JSON")) {
+        if (g) FAIL("parameter \"%.*s\" has an unknown valueType \"%.*s\"", RC_FMT(key), RC_FMT(t));
+        snprintf(field, 128, "remote_config.parameters[%zu].value.value_type", i);
+        FAIL("Invalid value at '%s' (type.googleapis.com/google.firebase.remoteconfig.v1.RemoteConfigParameter.ParameterValueType), \"%.*s\"", field, RC_FMT(t));
+      }
+      for (size_t j = 0; j <= rc_count(refs); j++) {
+        rc_json_t *item = j ? refs->u.object_val.members[j-1].value : rc_get(p, "defaultValue");
+        if (item && item->kind != FEMU_JSON_OBJECT) FAIL("parameter \"%.*s\" value must be an object", RC_FMT(key));
+        rc_json_t *value = rc_get(item, "value"), *use = rc_get(item, "useInAppDefault");
+        if (use && use->kind != FEMU_JSON_BOOL) FAIL("parameter \"%.*s\" useInAppDefault must be a boolean", RC_FMT(key));
+        if (value && value->kind != FEMU_JSON_STRING) {
+          femu_slice_t wire;
+          if (!g && !j && femu_json_write(value, &v->arena, &wire) == FEMU_JSON_OK) {
+            snprintf(field, 128, "remote_config.parameters[%zu].value.default_value.value", i);
+            FAIL("Invalid value at '%s' (TYPE_STRING), %.*s", field, RC_FMT(wire));
+          }
+          return "parameter value must be a string";
+        }
+      }
+    }
+  }
+  return NULL;
+}
+
+/* Field types are checked before If-Match. Semantic errors follow the precondition. */
+const char *femu_rc_validate(femu_rc_version_t *v, char *message, size_t size) {
+  rc_json_t *root = &v->root, *conditions = rc_get(root, "conditions"), *groups = rc_get(root, "parameterGroups");
+  rc_json_t *params = rc_get(root, "parameters"), *description = rc_get(rc_get(root, "version"), "description");
   if (characters(rc_text(description)) > 1024)
     return "[VALIDATION_ERROR]: DESCRIPTION_EXCEEDS_MAXIMUM_SIZE Template version description is larger than the maximum size 1024.";
   size_t total = rc_count(params);
@@ -106,17 +189,12 @@ const char *femu_rc_validate(femu_rc_version_t *v, char *message, size_t size, c
     const femu_json_member_t *g = &groups->u.object_val.members[i];
     if (characters(g->key) > 256) INVALID("KEY_TOO_LONG Group name %.*s is larger than the maximum name size 256", RC_FMT(g->key));
     rc_json_t *map = rc_get(g->value, "parameters");
-    if (g->value->kind != FEMU_JSON_OBJECT || (map && map->kind != FEMU_JSON_OBJECT)) return "invalid parameter group";
-    if (wrong_text(g->value,"description")) return "parameter group description must be a string";
     total += rc_count(map);
   }
   if (total > 3000) INVALID("PARAM_COUNT_TOO_LARGE The template has %zu parameters. The maximum number allowed is 3000.", total);
   if (rc_count(conditions) > 2000) INVALID("CONDITION_COUNT_TOO_LARGE The template has %zu conditions. The maximum number allowed is 2000.", rc_count(conditions));
   for (size_t i = 0; i < rc_count(conditions); ++i) {
     rc_json_t *c = &conditions->u.array_val.items[i];
-    if (wrong_text(c,"name")) return "condition name must be a string";
-    if (wrong_text(c,"expression")) return "condition expression must be a string";
-    if (wrong_text(c,"tagColor")) return "condition tagColor must be a string";
     femu_slice_t name = rc_text(rc_get(c, "name"));
     if (!name.len) return "[VALIDATION_ERROR]: INVALID_CONDITION_NAME Invalid condition name: []";
     if (characters(name) > 256) INVALID("INVALID_CONDITION_NAME Condition name '%.*s' exceeds the maximum length of 256 characters", RC_FMT(name));
@@ -141,35 +219,15 @@ const char *femu_rc_validate(femu_rc_version_t *v, char *message, size_t size, c
         if (femu_slice_eq(keys[j], key)) INVALID("DUPLICATE_KEY Duplicate parameter key: %.*s", RC_FMT(key));
       keys[used++] = key;
       rc_json_t *p = entry->value, *refs = rc_get(p, "conditionalValues");
-      if (p->kind != FEMU_JSON_OBJECT) return "parameter must be an object";
-      if (refs && refs->kind != FEMU_JSON_OBJECT) FAIL("parameter \"%.*s\" conditionalValues must be an object", RC_FMT(key));
-      if (wrong_text(p,"description")) return "parameter description must be a string";
-      if (wrong_text(p,"valueType")) return "parameter valueType must be a string";
       femu_slice_t t = rc_text(rc_get(p, "valueType"));
-      if (rc_get(p, "valueType") && !rc_eq(t,"STRING") && !rc_eq(t,"PARAMETER_VALUE_TYPE_UNSPECIFIED") &&
-          !rc_eq(t,"BOOLEAN") && !rc_eq(t,"NUMBER") && !rc_eq(t,"JSON")) {
-        if (g) FAIL("parameter \"%.*s\" has an unknown valueType \"%.*s\"", RC_FMT(key), RC_FMT(t));
-        snprintf(field, 128, "remote_config.parameters[%zu].value.value_type", i);
-        FAIL("Invalid value at '%s' (type.googleapis.com/google.firebase.remoteconfig.v1.RemoteConfigParameter.ParameterValueType), \"%.*s\"", field, RC_FMT(t));
-      }
       for (size_t j = 0; j <= rc_count(refs); j++) {
         const femu_json_member_t *ref = j ? &refs->u.object_val.members[j-1] : NULL;
         if (ref && !known(conditions, rc_count(conditions), ref->key))
           INVALID("[%.*s] are not valid condition names. All keys in all conditional value maps must be valid condition names.", RC_FMT(ref->key));
         rc_json_t *item = ref ? ref->value : rc_get(p, "defaultValue");
-        if (item && item->kind != FEMU_JSON_OBJECT) FAIL("parameter \"%.*s\" value must be an object", RC_FMT(key));
         rc_json_t *value = rc_get(item, "value"), *use = rc_get(item, "useInAppDefault");
-        if (use && use->kind != FEMU_JSON_BOOL) FAIL("parameter \"%.*s\" useInAppDefault must be a boolean", RC_FMT(key));
         if (use && value && ref) FAIL("parameter \"%.*s\" has an invalid value for condition \"%.*s\"", RC_FMT(key), RC_FMT(ref->key));
         if (use && value) FAIL("parameter \"%.*s\" has an invalid defaultValue", RC_FMT(key));
-        if (value && value->kind != FEMU_JSON_STRING) {
-          femu_slice_t wire;
-          if (!g && !j && femu_json_write(value, &v->arena, &wire) == FEMU_JSON_OK) {
-            snprintf(field, 128, "remote_config.parameters[%zu].value.default_value.value", i);
-            FAIL("Invalid value at '%s' (TYPE_STRING), %.*s", field, RC_FMT(wire));
-          }
-          return "parameter value must be a string";
-        }
         if ((value || (!j && !rc_count(item))) && !literal_ok(&v->arena, t, rc_text(value)))
           INVALID("PARAM_VALUE_TYPE_MISMATCH Parameter [%.*s] is of type %.*s, which does not match value [%.*s]", RC_FMT(key), RC_FMT(t), RC_FMT(rc_text(value)));
       }
@@ -274,6 +332,8 @@ static bool signal_matches(femu_slice_t *s, rc_json_t *signals, femu_arena_t *ar
   while (digits < s->len && isdigit(s->ptr[digits])) digits++;
   target = femu_slice_from_bytes(s->ptr, digits);
   skip(s, digits);
+  while (actual.len && isspace(actual.ptr[0])) skip(&actual, 1);
+  while (actual.len && isspace(actual.ptr[actual.len-1])) actual.len--;
   double x, y;
   if (op == 6 || !numeric(actual, &x) || !numeric(target, &y)) return false;
   return (bool[]){x <= y, x >= y, x == y, x != y, x < y, x > y}[op];
