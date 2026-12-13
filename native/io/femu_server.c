@@ -1152,16 +1152,17 @@ static void clock_response(femu_server_t *srv, femu_server_route_reply_t *reply,
 void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, femu_slice_t op,
                                femu_server_route_reply_t *reply) {
   femu_i128_t reading = os_monotonic_ns();
-  femu_json_val_t jbody;
-  memset(&jbody, 0, sizeof(jbody));
-  if (req->body.len > 0U) {
-    if (femu_json_parse(req->body, &srv->scratch_arena, &jbody) != FEMU_JSON_OK ||
-        jbody.kind != FEMU_JSON_OBJECT) {
-      clock_response(srv, reply, 400U, "Bad Request",
-                      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}");
-      return;
-    }
+  /* Control requests decode JSON before method dispatch. Field lookups on a scalar or array find no keys. */
+  femu_json_val_t jbody = {.kind = FEMU_JSON_OBJECT};
+  if (req->body.len != 0U && femu_json_parse(req->body, &srv->scratch_arena, &jbody) != FEMU_JSON_OK) {
+    clock_response(srv, reply, 400U, "Bad Request", "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}");
+    return;
   }
+  if (!femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) {
+    clock_response(srv, reply, 404U, "Not Found", "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}");
+    return;
+  }
+  if (jbody.kind != FEMU_JSON_OBJECT) jbody = (femu_json_val_t){.kind = FEMU_JSON_OBJECT};
   femu_vclock_t trial = srv->clock;
   femu_clock_err_t ce = FEMU_CLOCK_ERR_INVALID_INPUT;
   const bool advance = femu_slice_eq(op, femu_slice_from_cstr("advance"));
@@ -1216,6 +1217,13 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
         return;
       }
     }
+  } else if (srv->fn_rt == NULL && femu_slice_eq(op, femu_slice_from_cstr("runDue"))) {
+    clock_response(srv, reply, 400U, "Bad Request",
+                   "{\"error\":{\"code\":400,\"message\":\"virtual application timers are unavailable\"}}");
+    return;
+  } else {
+    clock_response(srv, reply, 404U, "Not Found", "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}");
+    return;
   }
 
   if (ce == FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS) {

@@ -28,6 +28,12 @@ static inline bool femu_control_clock_action(femu_slice_t action) {
   return action.len >= sizeof(prefix) - 1U && memcmp(action.ptr, prefix, sizeof(prefix) - 1U) == 0;
 }
 
+/* Only the default session has an asynchronous Functions dispatcher. */
+static inline bool femu_control_runtime_due(bool is_default, bool has_runtime, femu_slice_t method, femu_slice_t action) {
+  return has_runtime && is_default && femu_slice_eq(method, femu_slice_from_cstr("POST")) &&
+         femu_slice_eq(action, femu_slice_from_cstr("/clock:runDue"));
+}
+
 static inline bool femu_control_diagnostic_ends_with(femu_slice_t path, const char *suffix, size_t len) {
   size_t offset = femu_control_suffix_offset(path.len, len);
   return offset < path.len && memcmp(path.ptr + offset, suffix, len) == 0;

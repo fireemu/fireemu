@@ -874,8 +874,6 @@ static bool named_session_route(femu_server_t *srv, const femu_http1_req_t *req,
                                 femu_session_registry_t *reg, femu_slice_t session, const char *project, femu_slice_t action,
                                 femu_i128_t now) {
   femu_slice_t m = req->method;
-  if (femu_control_clock_action(action))
-    return route_error(srv, reply, 404U, "NOT_FOUND");
   if (slice_is(action, "/reset")) {
     if (!slice_is(m, "POST")) return route_error(srv, reply, 404U, "NOT_FOUND");
     return reply_session_reset(srv, reply, reg, session, project);
@@ -968,10 +966,8 @@ bool femu_control_sessions_route(femu_server_t *srv,
         return route_error(srv, reply, 404U, "NOT_FOUND : no functions runtime is configured");
     }
     femu_slice_t action = femu_slice_from_bytes(rest.ptr + name_len, action_len);
-    if (slice_is(action, "/clock:advance") || slice_is(action, "/clock:advanceTo") ||
-        slice_is(action, "/clock:set") || slice_is(action, "/clock:preview") ||
-        slice_is(action, "/clock:freeze") || slice_is(action, "/clock:resume")) {
-      if (!slice_is(m, "POST")) return route_error(srv, reply, 404U, "NOT_FOUND");
+    if (femu_control_clock_action(action)) {
+      if (femu_control_runtime_due(is_default, srv->fn_rt != NULL, m, action)) return false;
       const size_t prefix = sizeof("/clock:") - 1U;
       femu_slice_t op = femu_slice_from_bytes(action.ptr + prefix, femu_control_suffix_offset(action.len, prefix));
       femu_server_clock_command(srv, req, op, reply);

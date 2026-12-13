@@ -17,12 +17,20 @@ void proof_control_diagnostics(void) {
   assert(offset <= n);
   assert(k <= n ? n - offset == k : offset == n);
 
-  uint8_t action[9];
+  uint8_t action[15];
   size_t length = nondet_size();
   __CPROVER_assume(length <= sizeof(action));
   bool clock = length >= 7U && action[0] == '/' && action[1] == 'c' && action[2] == 'l' &&
                action[3] == 'o' && action[4] == 'c' && action[5] == 'k' && action[6] == ':';
   assert(femu_control_clock_action(femu_slice_from_bytes(action, length)) == clock);
+
+  uint8_t method[6];
+  size_t m = nondet_size();
+  __CPROVER_assume(m <= sizeof(method));
+  bool due = length == 13U && memcmp(action, "/clock:runDue", 13U) == 0;
+  bool post = m == 4U && memcmp(method, "POST", 4U) == 0;
+  assert(femu_control_runtime_due(primary, runtime, femu_slice_from_bytes(method, m), femu_slice_from_bytes(action, length))
+         == (primary && runtime && due && post));
 
   /* A logical prefix must not borrow even one byte past its allocation. */
   size_t short_len = nondet_size();
