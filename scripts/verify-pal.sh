@@ -337,7 +337,7 @@ verify_kernel "femu_config_number" "native/io/femu_config_number.h" femu_config_
 verify_kernel "cli_toml_number" "native/io/femu_toml_number.h" femu_toml_digit femu_toml_digits_end femu_toml_append
 verify_kernel "femu_toml_text" "native/io/femu_toml_text.h" femu_toml_quote_content femu_toml_escape_digits femu_toml_break_width femu_toml_comment_byte
 verify_kernel "femu_toml_tables" "native/io/femu_toml_tables.h" femu_toml_visit_row femu_toml_cors_path
-verify_kernel "femu_source_display" "native/io/femu_source_display.h" femu_source_from_document femu_function_workers
+verify_kernel "femu_source_display" "native/io/femu_source_display.h" femu_source_from_document femu_function_workers femu_function_timer_rows
 verify_kernel "femu_appcheck_toml" "native/io/femu_appcheck_toml.h" femu_appcheck_toml_path
 verify_kernel "femu_storage_event" "native/services/femu_storage_event.h" femu_storage_event_previous femu_storage_event_default_disposition femu_storage_event_text
 verify_kernel "femu_json_attributes" "native/json/femu_json_attributes.h" femu_attributes_fixed_fraction femu_attributes_tie_candidate

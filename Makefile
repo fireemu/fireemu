@@ -202,12 +202,12 @@ test-auth-attribute-numbers:
 	./build/test_cli_auth_attribute_numbers
 
 test: test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
-	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
+	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	sh scripts/run-suites.sh ./build/test_main
 
 test-serial: test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
-	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
+	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	./build/test_main
 

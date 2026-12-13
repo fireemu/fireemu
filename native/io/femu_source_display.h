@@ -18,4 +18,10 @@ static inline bool femu_function_workers(bool requested, bool custom)
   return requested && !custom;
 }
 
+static inline bool femu_function_timer_rows(bool isolated, bool array)
+  _ensures(return == (isolated && array))
+{
+  return isolated && array;
+}
+
 #endif

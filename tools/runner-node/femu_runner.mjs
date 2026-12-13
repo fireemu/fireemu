@@ -16,6 +16,7 @@ import timerPromises from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { TextDecoder, format as utilFormat, promisify } from "node:util";
 
+import { signature, supervise } from "./femu_isolation.mjs";
 import { createAdminChannel, instrumentAdminAppCheck } from "./femu_admin_app_check.mjs";
 import { instrumentCallables } from "./femu_callable_app_check.mjs";
 import { scheduleTaskDeadline } from "./femu_task_deadline.mjs";
@@ -692,7 +693,7 @@ function createVirtualClock() {
 
   async function executeDue(budget) {
     let ran = 0;
-    const cap = Math.min(Math.max(0, budget), 10_000);
+    const cap = Math.min(Math.max(1, budget), 10_000);
     while (ran < cap) {
       const nowEl = currentElapsedNanos();
       let nextEntry = null;
@@ -1486,12 +1487,20 @@ function restoreLocalSecrets(saved) {
   }
 }
 
+const dedicatedTarget = process.argv.at(-2) === "--function" ? process.argv.at(-1) : null;
+
 function withScopedExecution(spec, invocationId, taskFn) {
   const boundSecrets = (Array.isArray(spec.secrets) ? spec.secrets : []).filter((name) =>
     localSecrets.has(name),
   );
-  const runInvocation = () =>
-    invocationAls.run({ functionName: spec.name, invocationId: invocationId || "" }, taskFn);
+  const runInvocation = () => {
+    if (!dedicatedTarget) {
+      process.env.FUNCTION_TARGET = spec.name;
+      process.env.K_SERVICE = spec.name;
+      process.env.FUNCTION_SIGNATURE_TYPE = signature(spec);
+    }
+    return invocationAls.run({ functionName: spec.name, invocationId: invocationId || "" }, taskFn);
+  };
   if (localSecrets.size === 0) return runInvocation();
 
   const shared = boundSecrets.length === 0;
@@ -2573,7 +2582,6 @@ async function loadUserModule(sourceDir) {
 
 async function main() {
   if (process.argv.at(-1) === "--isolate") {
-    const { supervise } = await import("./femu_isolation.mjs");
     const secret = Buffer.from(process.env.FIREEMU_RUNNER_SECRET || "", "utf8");
     return supervise({ Reader: StdinFrameReader, send: sendFrame, localSecrets,
       admitted: req => constantTimeSecretMatch(req.headers["x-fireemu-runner-secret"], secret) });
@@ -2702,6 +2710,7 @@ async function main() {
   const specs = [];
   const ignored = [];
   for (const [name, item] of collected.functions.entries()) {
+    if (dedicatedTarget && name !== dedicatedTarget) continue;
     let desc;
     try {
       desc = describeFunction(name, item.entryPoint, item.fn);

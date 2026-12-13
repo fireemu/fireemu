@@ -2,7 +2,22 @@
 import { spawn } from "node:child_process";
 import { createServer, request } from "node:http";
 
-function signature(spec) {
+export class RestartBudget {
+  #since;
+  #attempts = 0;
+
+  next(now) {
+    if (this.#since === undefined || now - this.#since >= 30000) {
+      this.#since = now;
+      this.#attempts = 0;
+    }
+    if (this.#attempts >= 5) throw new Error("functions runner restart limit reached");
+    const index = this.#attempts++;
+    return index === 0 ? 0 : 100 * 2 ** (index - 1);
+  }
+}
+
+export function signature(spec) {
   const type = spec.trigger.type;
   if (["http", "blockingAuth", "tasks"].includes(type) || (type === "schedule" && spec.generation !== 1)) return "http";
   return spec.generation === 1 ? "event" : "cloudevent";
@@ -16,8 +31,24 @@ function frame(message) {
 export async function supervise({ Reader, send, localSecrets, admitted }) {
   const workers = new Map();
   const pendingAdmin = new Map();
+  const starts = new Map();
+  const budgets = new Map();
+  let published = false;
+  function report(name, alive) {
+    if (published && name) send({ type: "worker:state", name, alive });
+  }
   let serial = 0;
-  let latestClock;
+  let latestClock = {
+    instantNanos: process.env.FIREEMU_CLOCK_INSTANT_NANOS,
+    elapsedNanos: process.env.FIREEMU_CLOCK_ELAPSED_NANOS,
+    following: process.env.FIREEMU_CLOCK_FOLLOWING === "1",
+  };
+  let sampled = process.hrtime.bigint();
+  function sample() {
+    const delta = latestClock.following ? process.hrtime.bigint() - sampled : 0n;
+    return { ...latestClock, instantNanos: String(BigInt(latestClock.instantNanos) + delta),
+      elapsedNanos: String(BigInt(latestClock.elapsedNanos) + delta) };
+  }
   let stopped = false;
   let server;
   const specs = new Map();
@@ -25,7 +56,13 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
   function start(spec) {
     if (stopped) throw new Error("Functions runtime is stopping");
     const env = { ...process.env };
+    const clock = sample();
+    env.FIREEMU_CLOCK_INSTANT_NANOS = clock.instantNanos;
+    env.FIREEMU_CLOCK_ELAPSED_NANOS = clock.elapsedNanos;
+    env.FIREEMU_CLOCK_FOLLOWING = clock.following ? "1" : "0";
     if (spec) {
+      for (const name of localSecrets.keys()) delete env[name];
+      for (const name of spec.secrets ?? []) delete env[name];
       for (const key of spec.secrets ?? []) {
         if (localSecrets.has(key)) env[key] = localSecrets.get(key);
       }
@@ -33,7 +70,8 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
       env.K_SERVICE = spec.name;
       env.FUNCTION_SIGNATURE_TYPE = signature(spec);
     }
-    const args = process.argv.slice(1).filter(arg => arg !== "--isolate");
+    const args = process.argv.slice(1, -1);
+    if (spec) args.push("--function", spec.name);
     const child = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "inherit"] });
     const pending = new Map();
     const key = spec?.name;
@@ -42,7 +80,11 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
     const worker = { child, ready, pending, write: msg => child.stdin.write(frame(msg)) };
     workers.set(key, worker);
     const deadline = setTimeout(() => child.kill("SIGKILL"), 15000);
+    let failed = false;
     const fail = error => {
+      if (failed) return;
+      failed = true;
+      report(key, false);
       clearTimeout(deadline);
       if (workers.get(key) === worker) workers.delete(key);
       rejectHello(error);
@@ -62,7 +104,8 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
           return;
         }
         worker.port = message.httpPort;
-        if (latestClock) worker.write(latestClock);
+        report(key, true);
+        if (latestClock.type) worker.write(sample());
         resolveHello(message);
       } else if (message.type === "appCheck:verify") {
         const requestId = "worker-" + ++serial;
@@ -82,12 +125,31 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
     return worker;
   }
 
+  async function launch(spec) {
+    let budget = budgets.get(spec.name);
+    if (!budget) {
+      budget = new RestartBudget();
+      budgets.set(spec.name, budget);
+    }
+    const delay = budget.next(performance.now());
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    const worker = start(spec);
+    await worker.ready;
+    return worker;
+  }
+
   async function acquire(name) {
     const spec = specs.get(name);
     if (!spec) throw new Error("Unknown function");
-    const worker = workers.get(name) ?? start(spec);
-    await worker.ready;
-    return worker;
+    if (starts.has(name)) return starts.get(name);
+    if (workers.has(name)) return workers.get(name);
+    const job = launch(spec);
+    starts.set(name, job);
+    try {
+      return await job;
+    } finally {
+      starts.delete(name);
+    }
   }
 
   function invoke(worker, message) {
@@ -109,23 +171,27 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
       send(await invoke(await acquire(message.function), message));
     } else if (type === "clock:set") {
       latestClock = message;
+      sampled = process.hrtime.bigint();
       for (const worker of workers.values()) if (worker.port !== undefined) worker.write(message);
       send({ type: "result", invocationId, ok: true });
     } else if (type === "clock:runDue") {
-      const timers = { executed: 0, pending: 0, due: 0, elapsedNanos: latestClock?.elapsedNanos ?? "0",
-        instantNanos: latestClock?.instantNanos ?? "0" };
+      if (!specs.size) {
+        send(await invoke(discovery, message));
+        return;
+      }
+      const codebases = [];
       for (const name of specs.keys()) {
         const worker = workers.get(name);
-        if (!worker) continue;
-        await worker.ready;
-        const budget = (message.budget ?? 1000) - timers.executed;
-        const reply = await invoke(worker, { ...message, budget });
-        if (reply.error) throw new Error(reply.error);
-        for (const k of ["executed", "pending", "due"]) timers[k] += reply.timers[k];
-        timers.elapsedNanos = reply.timers.elapsedNanos;
-        timers.instantNanos = reply.timers.instantNanos;
+        const row = { codebase: hello.manifest.codebase, function: name, timers: null };
+        if (worker) {
+          await worker.ready;
+          const reply = await invoke(worker, message);
+          if (reply.error) throw new Error(reply.error);
+          row.timers = reply.timers;
+        }
+        codebases.push(row);
       }
-      send({ type: "clock:ran", invocationId, timers });
+      send({ type: "clock:ran", invocationId, codebases });
     }
   }
 
@@ -147,6 +213,10 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
 
   const discovery = start(null);
   const hello = await discovery.ready;
+  if (!hello.manifest.functions.length) {
+    send(hello);
+    return;
+  }
   const retired = new Promise(resolve => discovery.child.once("close", resolve));
   discovery.child.kill("SIGKILL");
   await retired;
@@ -161,14 +231,15 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
         const name = decodeURIComponent(req.url.split("?")[0].split("/")[3] ?? "");
         if (!specs.has(name)) return res.writeHead(404).end();
         const worker = await acquire(name);
-        if (!worker.port || res.destroyed) return res.writeHead(503).end();
+        if (res.destroyed) return;
+        if (!worker.port) return res.writeHead(503).end();
         const proxy = request({ host: "127.0.0.1", port: worker.port, method: req.method,
           path: req.url, headers: req.headers, agent: false }, upstream => {
           res.writeHead(upstream.statusCode, upstream.rawHeaders);
           upstream.on("error", () => res.destroy());
           upstream.pipe(res);
         });
-        proxy.on("error", () => res.headersSent ? res.destroy() : res.writeHead(503).end());
+        proxy.on("error", () => res.headersSent ? res.destroy() : res.writeHead(502).end());
         res.once("close", () => proxy.destroy());
         req.pipe(proxy);
       } catch {
@@ -181,5 +252,7 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
     });
     hello.httpPort = server.address().port;
   }
+  published = true;
   send(hello);
+  for (const name of workers.keys()) report(name, true);
 }
