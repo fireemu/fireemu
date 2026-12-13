@@ -2770,6 +2770,15 @@ uint64_t femu_fs_document_name_size(femu_slice_t name) { return fs_name_size(nam
 
 uint64_t femu_fs_field_value_size(const femu_value_t *value) { return fs_value_size(value, 0U); }
 
+bool femu_fs_stored_doc_bytes(femu_slice_t doc_name, femu_slice_t raw, femu_arena_t *arena, uint64_t *out_bytes) {
+  *out_bytes = 0ULL;
+  femu_fs_doc_t doc;
+  bool oom = false;
+  if (!decode_stored_doc_bytes_ex(doc_name, raw, arena, &doc, &oom)) return !oom;
+  *out_bytes = fs_name_size(doc_name) + 32ULL + fs_value_size(&doc.fields_map, 0U);
+  return true;
+}
+
 /* Document size = name size + 32 + the fields map's size. */
 static bool fs_document_within_size_limit(femu_slice_t doc_name, const femu_value_t *fields_map) {
   return fs_name_size(doc_name) + 32U + fs_value_size(fields_map, 0U) <= (uint64_t)FEMU_FS_MAX_DOCUMENT_BYTES;

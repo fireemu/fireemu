@@ -551,6 +551,8 @@ bool femu_services_canonical_field_path(femu_slice_t field_path, femu_arena_t *a
  * value's too) and a value's (`field_value_size`). */
 uint64_t femu_fs_document_name_size(femu_slice_t name);
 uint64_t femu_fs_field_value_size(const femu_value_t *value);
+/* Computes stored bytes (`name + 32 + fields`) of a B-tree encoded Firestore document. Returns false only on OOM. */
+bool femu_fs_stored_doc_bytes(femu_slice_t doc_name, femu_slice_t raw, femu_arena_t *arena, uint64_t *out_bytes);
 
 bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_cow_btree_t *firestore_store,

@@ -1,5 +1,8 @@
 #include "femu_firestore_admin.h"
+#include "femu_fs_bulk_delete.h"
 #include "femu_fs_index.h"
+
+#include <inttypes.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -52,7 +55,7 @@ typedef struct {
   femu_i128_t delete_time;
 } fsa_db_t;
 
-typedef enum { FSA_OP_CREATE_DB, FSA_OP_UPDATE_DB, FSA_OP_DELETE_DB, FSA_OP_INDEX } fsa_op_kind_t;
+typedef enum { FSA_OP_CREATE_DB, FSA_OP_UPDATE_DB, FSA_OP_DELETE_DB, FSA_OP_INDEX, FSA_OP_BULK_DELETE } fsa_op_kind_t;
 
 typedef struct {
   char project[FSA_ID_MAX];
@@ -713,7 +716,7 @@ static char *fsa_strdup_slice(femu_slice_t s) {
 static bool fsa_record_db_op(femu_fs_admin_t *a, femu_slice_t project, femu_slice_t database, fsa_op_kind_t kind,
                              const char *metadata_type, femu_slice_t response, femu_arena_t *arena, femu_slice_t *out) {
   char seed[256];
-  static const char *const k_kinds[] = {"CreateDatabase", "UpdateDatabase", "DeleteDatabase", "CreateIndex"};
+  static const char *const k_kinds[] = {"CreateDatabase", "UpdateDatabase", "DeleteDatabase", "CreateIndex", "BulkDeleteDocuments"};
   (void)snprintf(seed, sizeof(seed), "%.*s/%.*s/%s/%llu", (int)project.len, (const char *)project.ptr, (int)database.len,
                  (const char *)database.ptr, k_kinds[kind], (unsigned long long)a->op_ordinal++);
   fsa_op_t *op = fsa_push_op(a, project, database);
@@ -1908,6 +1911,232 @@ static bool fsa_not_found_text(fsa_ctx_t *c) {
   return true;
 }
 
+typedef struct {
+  femu_arena_t *arena;
+  femu_slice_t *keys;
+  femu_slice_t *vals;
+  size_t count;
+  size_t cap;
+  bool oom;
+} fsa_kv_list_t;
+
+static bool fsa_collect_kv(femu_slice_t key, femu_slice_t val, void *ctx) {
+  fsa_kv_list_t *l = (fsa_kv_list_t *)ctx;
+  if (l->count == l->cap) {
+    size_t ncap = l->cap == 0U ? 16U : l->cap * 2U;
+    femu_slice_t *nk = (femu_slice_t *)femu_arena_alloc(l->arena, ncap * sizeof(*nk));
+    femu_slice_t *nv = (femu_slice_t *)femu_arena_alloc(l->arena, ncap * sizeof(*nv));
+    if (nk == NULL || nv == NULL) {
+      l->oom = true;
+      return false;
+    }
+    if (l->count > 0U) {
+      memcpy(nk, l->keys, l->count * sizeof(*nk));
+      memcpy(nv, l->vals, l->count * sizeof(*nv));
+    }
+    l->keys = nk;
+    l->vals = nv;
+    l->cap = ncap;
+  }
+  uint8_t *kp = (uint8_t *)femu_arena_alloc(l->arena, key.len);
+  uint8_t *vp = val.len > 0U ? (uint8_t *)femu_arena_alloc(l->arena, val.len) : NULL;
+  if ((key.len > 0U && kp == NULL) || (val.len > 0U && vp == NULL)) {
+    l->oom = true;
+    return false;
+  }
+  if (key.len > 0U) memcpy(kp, key.ptr, key.len);
+  if (val.len > 0U) memcpy(vp, val.ptr, val.len);
+  l->keys[l->count] = femu_slice_from_bytes(kp, key.len);
+  l->vals[l->count] = femu_slice_from_bytes(vp, val.len);
+  l->count++;
+  return true;
+}
+
+static void fsa_put_str_array(femu_sbuf_t *b, const femu_slice_t *items, size_t count) {
+  (void)femu_sbuf_puts(b, "[");
+  for (size_t i = 0U; i < count; i++) {
+    if (i > 0U) (void)femu_sbuf_puts(b, ",");
+    (void)femu_sbuf_put_json_str(b, items[i]);
+  }
+  (void)femu_sbuf_puts(b, "]");
+}
+
+static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database) {
+  const femu_json_val_t *jcols =
+      (c->body != NULL && c->body->kind == FEMU_JSON_OBJECT)
+          ? femu_json_object_get(c->body, femu_slice_from_cstr("collectionIds"))
+          : NULL;
+  const femu_json_val_t *jnss =
+      (c->body != NULL && c->body->kind == FEMU_JSON_OBJECT)
+          ? femu_json_object_get(c->body, femu_slice_from_cstr("namespaceIds"))
+          : NULL;
+  size_t col_count = 0U, ns_count = 0U;
+  femu_slice_t *cols = NULL, *nss = NULL;
+  if (jcols != NULL && jcols->kind == FEMU_JSON_ARRAY && jcols->u.array_val.count > 0U) {
+    cols = (femu_slice_t *)femu_arena_alloc(c->arena, jcols->u.array_val.count * sizeof(*cols));
+    if (cols == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+    for (size_t i = 0U; i < jcols->u.array_val.count; i++) {
+      if (jcols->u.array_val.items[i].kind == FEMU_JSON_STRING) {
+        cols[col_count++] = jcols->u.array_val.items[i].u.str_val;
+      }
+    }
+  }
+  if (jnss != NULL && jnss->kind == FEMU_JSON_ARRAY && jnss->u.array_val.count > 0U) {
+    nss = (femu_slice_t *)femu_arena_alloc(c->arena, jnss->u.array_val.count * sizeof(*nss));
+    if (nss == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+    for (size_t i = 0U; i < jnss->u.array_val.count; i++) {
+      if (jnss->u.array_val.items[i].kind == FEMU_JSON_STRING) {
+        nss[ns_count++] = jnss->u.array_val.items[i].u.str_val;
+      }
+    }
+  }
+  if (fsa_get(c->svc, c->a, project, database) == NULL) return fsa_missing_database(c, project, database);
+  if (!femu_fs_bulk_delete_filter_valid(col_count, ns_count)) {
+    return fsa_error(&c->r, "INVALID_ARGUMENT",
+                     "Empty entity filter. To delete all entities, Use database deletion instead.");
+  }
+
+  char lo[200], hi[200];
+  size_t n = 0U;
+  fsa_db_prefix(project, database, lo, hi, sizeof(lo), &n);
+  uint64_t deleted_docs = 0ULL;
+  uint64_t deleted_bytes = 0ULL;
+  if (ns_count == 0U && n > 0U && c->svc->firestore_store != NULL) {
+    femu_range_bound_t blo = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes((const uint8_t *)lo, n)};
+    femu_range_bound_t bhi = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes((const uint8_t *)hi, n)};
+    fsa_kv_list_t all;
+    memset(&all, 0, sizeof(all));
+    all.arena = c->arena;
+    (void)femu_btree_range_scan(c->svc->firestore_store, blo, bhi, false, 0U, SIZE_MAX, fsa_collect_kv, &all);
+    if (all.oom) return fsa_error(&c->r, "INTERNAL", "out of memory");
+
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(c->svc->firestore_store, &staged);
+    for (size_t i = 0U; i < all.count; i++) {
+      femu_slice_t k = all.keys[i];
+      if (k.len <= n) continue;
+      const uint8_t *rel = k.ptr + n;
+      size_t rel_len = k.len - n;
+      size_t cs = 0U, ce = 0U;
+      if (!femu_fs_bulk_delete_last_collection(rel, rel_len, &cs, &ce)) continue;
+      femu_slice_t col_seg = femu_slice_from_bytes(rel + cs, ce - cs);
+      bool matched = false;
+      for (size_t j = 0U; j < col_count; j++) {
+        if (femu_slice_eq(col_seg, cols[j])) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) continue;
+      uint64_t dbytes = 0ULL;
+      if (!femu_fs_stored_doc_bytes(k, all.vals[i], c->arena, &dbytes)) {
+        femu_btree_destroy(&staged);
+        return fsa_error(&c->r, "INTERNAL", "out of memory");
+      }
+      if (femu_btree_remove(&staged, k, NULL) != FEMU_STORE_OK) {
+        femu_btree_destroy(&staged);
+        return fsa_error(&c->r, "INTERNAL", "out of memory");
+      }
+      deleted_docs++;
+      deleted_bytes += dbytes;
+    }
+    if (deleted_docs > 0ULL) {
+      femu_btree_adopt_fork(c->svc->firestore_store, &staged);
+      c->svc->mutation_seq++;
+      femu_services_bump_incarnation(c->svc);
+      if (c->mutated != NULL) *c->mutated = true;
+    } else {
+      femu_btree_destroy(&staged);
+    }
+  }
+
+  femu_i128_t start_ns = c->now;
+  const __int128 minute_ns = (__int128)60000000000LL;
+  __int128 s_native = femu_i128_to_native(start_ns);
+  __int128 snap_native = (s_native / minute_ns + 1) * minute_ns;
+  __int128 end_native = s_native + 1000000;
+  femu_i128_t snap_ns = {.hi = (int64_t)((unsigned __int128)snap_native >> 64), .lo = (uint64_t)(unsigned __int128)snap_native};
+  femu_i128_t end_ns = {.hi = (int64_t)((unsigned __int128)end_native >> 64), .lo = (uint64_t)(unsigned __int128)end_native};
+  char start_str[FEMU_RFC3339_MAX_BYTES], end_str[FEMU_RFC3339_MAX_BYTES], snap_str[FEMU_RFC3339_MAX_BYTES];
+  if (femu_format_rfc3339(start_ns, true, start_str, NULL) != FEMU_CLOCK_OK) start_str[0] = '\0';
+  if (femu_format_rfc3339(end_ns, true, end_str, NULL) != FEMU_CLOCK_OK) end_str[0] = '\0';
+  if (femu_format_rfc3339(snap_ns, true, snap_str, NULL) != FEMU_CLOCK_OK) snap_str[0] = '\0';
+
+  char seed[256];
+  (void)snprintf(seed, sizeof(seed), "%.*s/%.*s/BulkDeleteDocuments/%llu", (int)project.len, (const char *)project.ptr,
+                 (int)database.len, (const char *)database.ptr, (unsigned long long)c->a->op_ordinal++);
+  fsa_op_t *op = fsa_push_op(c->a, project, database);
+  if (op == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+  op->kind = FSA_OP_BULK_DELETE;
+  fsa_opaque_id(seed, 24U, op->id);
+
+  char op_name[256];
+  (void)snprintf(op_name, sizeof(op_name), "projects/%.*s/databases/%.*s/operations/%s", (int)project.len,
+                 (const char *)project.ptr, (int)database.len, (const char *)database.ptr, op->id);
+
+  femu_sbuf_t b_init, b_done;
+  femu_sbuf_init(&b_init, c->arena, 512U);
+  (void)femu_sbuf_puts(&b_init, "{\"name\":");
+  (void)femu_sbuf_put_json_str(&b_init, femu_slice_from_cstr(op_name));
+  (void)femu_sbuf_puts(&b_init, ",\"metadata\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.BulkDeleteDocumentsMetadata\",\"startTime\":");
+  (void)femu_sbuf_put_json_str(&b_init, femu_slice_from_cstr(start_str));
+  (void)femu_sbuf_puts(&b_init, ",\"operationState\":\"PROCESSING\"");
+  if (col_count > 0U) {
+    (void)femu_sbuf_puts(&b_init, ",\"collectionIds\":");
+    fsa_put_str_array(&b_init, cols, col_count);
+  }
+  if (ns_count > 0U) {
+    (void)femu_sbuf_puts(&b_init, ",\"namespaceIds\":");
+    fsa_put_str_array(&b_init, nss, ns_count);
+  }
+  (void)femu_sbuf_puts(&b_init, ",\"snapshotTime\":");
+  (void)femu_sbuf_put_json_str(&b_init, femu_slice_from_cstr(snap_str));
+  (void)femu_sbuf_puts(&b_init, "}}");
+
+  femu_sbuf_init(&b_done, c->arena, 640U);
+  (void)femu_sbuf_puts(&b_done, "{\"name\":");
+  (void)femu_sbuf_put_json_str(&b_done, femu_slice_from_cstr(op_name));
+  (void)femu_sbuf_puts(&b_done, ",\"metadata\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.BulkDeleteDocumentsMetadata\",\"startTime\":");
+  (void)femu_sbuf_put_json_str(&b_done, femu_slice_from_cstr(start_str));
+  (void)femu_sbuf_puts(&b_done, ",\"endTime\":");
+  (void)femu_sbuf_put_json_str(&b_done, femu_slice_from_cstr(end_str));
+  (void)femu_sbuf_puts(&b_done, ",\"operationState\":\"SUCCESSFUL\"");
+  if (deleted_docs > 0ULL) {
+    char pbuf[96];
+    (void)snprintf(pbuf, sizeof(pbuf), ",\"progressDocuments\":{\"completedWork\":\"%" PRIu64 "\"}", deleted_docs);
+    (void)femu_sbuf_puts(&b_done, pbuf);
+  } else {
+    (void)femu_sbuf_puts(&b_done, ",\"progressDocuments\":{}");
+  }
+  if (deleted_bytes > 0ULL) {
+    char pbuf[96];
+    (void)snprintf(pbuf, sizeof(pbuf), ",\"progressBytes\":{\"completedWork\":\"%" PRIu64 "\"}", deleted_bytes);
+    (void)femu_sbuf_puts(&b_done, pbuf);
+  } else {
+    (void)femu_sbuf_puts(&b_done, ",\"progressBytes\":{}");
+  }
+  if (col_count > 0U) {
+    (void)femu_sbuf_puts(&b_done, ",\"collectionIds\":");
+    fsa_put_str_array(&b_done, cols, col_count);
+  }
+  if (ns_count > 0U) {
+    (void)femu_sbuf_puts(&b_done, ",\"namespaceIds\":");
+    fsa_put_str_array(&b_done, nss, ns_count);
+  }
+  (void)femu_sbuf_puts(&b_done, ",\"snapshotTime\":");
+  (void)femu_sbuf_put_json_str(&b_done, femu_slice_from_cstr(snap_str));
+  (void)femu_sbuf_puts(&b_done, "},\"done\":true,\"response\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.BulkDeleteDocumentsResponse\"}}");
+
+  femu_slice_t init_s, done_s;
+  if (!femu_sbuf_finish_arena(&b_init, &init_s) || !femu_sbuf_finish_arena(&b_done, &done_s)) {
+    return fsa_error(&c->r, "INTERNAL", "out of memory");
+  }
+  op->initial = fsa_strdup_slice(init_s);
+  op->current = fsa_strdup_slice(done_s);
+  if (op->initial == NULL || op->current == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+  return fsa_ok(&c->r, init_s);
+}
+
 bool femu_fs_admin_http1(femu_services_t *svc,
                          femu_slice_t method,
                          femu_slice_t path_raw,
@@ -2068,9 +2297,13 @@ bool femu_fs_admin_http1(femu_services_t *svc,
   }
   if (database.len >= FSA_ID_MAX) return fsa_missing_database(&c, project, database);
   if (nseg == 3U) {
-    /* exportDocuments / importDocuments / bulkDeleteDocuments: not served by this build yet. */
+    if (femu_slice_eq(action, femu_slice_from_cstr("bulkDeleteDocuments"))) {
+      if (!femu_slice_eq(method, femu_slice_from_cstr("POST"))) return fsa_not_found_text(&c);
+      return fsa_bulk_delete_documents(&c, project, database);
+    }
+    /* exportDocuments / importDocuments: not served by this build yet. */
     if (fsa_get(svc, c.a, project, database) == NULL) return fsa_missing_database(&c, project, database);
-    return fsa_error(&c.r, "UNIMPLEMENTED", "femu_cli does not serve exportDocuments, importDocuments or bulkDeleteDocuments");
+    return fsa_error(&c.r, "UNIMPLEMENTED", "femu_cli does not serve exportDocuments or importDocuments");
   }
   if (femu_slice_eq(seg[3], femu_slice_from_cstr("changeStreams")) || femu_slice_eq(seg[3], femu_slice_from_cstr("userCreds"))) {
     if (fsa_get(svc, c.a, project, database) == NULL) return fsa_missing_database(&c, project, database);
