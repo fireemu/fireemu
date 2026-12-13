@@ -692,7 +692,7 @@ function createVirtualClock() {
 
   async function executeDue(budget) {
     let ran = 0;
-    const cap = Math.min(Math.max(1, budget), 10_000);
+    const cap = Math.min(Math.max(0, budget), 10_000);
     while (ran < cap) {
       const nowEl = currentElapsedNanos();
       let nextEntry = null;
@@ -2572,6 +2572,15 @@ async function loadUserModule(sourceDir) {
 }
 
 async function main() {
+  if (process.argv.at(-1) === "--isolate") {
+    const { supervise } = await import("./femu_isolation.mjs");
+    const secret = Buffer.from(process.env.FIREEMU_RUNNER_SECRET || "", "utf8");
+    return supervise({ Reader: StdinFrameReader, send: sendFrame, localSecrets,
+      admitted: req => constantTimeSecretMatch(req.headers["x-fireemu-runner-secret"], secret) });
+  }
+  process.env.FUNCTION_TARGET ??= "";
+  process.env.K_SERVICE ??= "";
+  process.env.FUNCTION_SIGNATURE_TYPE ??= "";
   const args = parseCliArgs(process.argv.slice(2));
   const vclock = createVirtualClock();
   vclock.install();

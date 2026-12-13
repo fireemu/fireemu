@@ -10,6 +10,7 @@
 #include "femu_fs_segment.h"
 #include "femu_fn_event_format.h"
 #include "femu_fn_clock.h"
+#include "femu_source_display.h"
 #include "femu_fn_remote_config.h"
 #include "femu_fn_message_data.h"
 #include "FemuCrypto.h"
@@ -918,7 +919,8 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     }
     return false;
   }
-  char *default_argv[] = {executable, rt->runner_script, "--source", rt->functions_dir, NULL};
+  bool isolated = femu_function_workers(rt->srv->services.profile.functions_isolation_function, custom);
+  char *default_argv[] = {executable, rt->runner_script, "--source", rt->functions_dir, isolated ? "--isolate" : NULL, NULL};
   char **argv_exec = custom ? rt->runner_argv : default_argv;
 
   int p_in[2] = {-1, -1};

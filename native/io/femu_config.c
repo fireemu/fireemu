@@ -997,10 +997,17 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
   }
   const femu_json_val_t *isolation = member(f, "isolation");
-  if (runner != NULL && isolation != NULL && isolation->kind == FEMU_JSON_STRING &&
-      femu_slice_eq(isolation->u.str_val, femu_slice_from_cstr("function"))) {
-    return cfg_fail(c, "functions.isolation \"function\" cannot be combined with functions.runner: "
-                       "a custom runner command is started once per codebase");
+  if (isolation != NULL) {
+    bool dedicated = isolation->kind == FEMU_JSON_STRING &&
+                     femu_slice_eq(isolation->u.str_val, femu_slice_from_cstr("function"));
+    if (!dedicated && (isolation->kind != FEMU_JSON_STRING ||
+                       !femu_slice_eq(isolation->u.str_val, femu_slice_from_cstr("codebase"))))
+      return cfg_fail(c, "functions.isolation must be \"codebase\" or \"function\"");
+    if (dedicated && runner != NULL)
+      return cfg_fail(c, "functions.isolation \"function\" cannot be combined with functions.runner: "
+                         "a custom runner command is started once per codebase");
+    p->functions_isolation_function = dedicated;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_ISOLATION;
   }
   const femu_json_val_t *clock = member(f, "clock");
   if (clock != NULL) {
@@ -1055,7 +1062,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
       !read_task_retry_mode(c, f, "taskRetryBackoff", "declared", FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_BACKOFF,
                             &p->functions_task_retry_backoff_production)) return false;
   static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds", "taskRetryDefaults",
-                                      "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency"};
+                                      "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "isolation"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;
 }

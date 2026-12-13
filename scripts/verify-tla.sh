@@ -467,6 +467,8 @@ schedule_tlc_violation PublicRestGroups partial AllRequired
 schedule_tlc FunctionsHandle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsHandle revive NoRevival
 schedule_tlc FunctionsClockMode "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionWorkers "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionWorkers duplicate SingleOwner
 schedule_tlc FunctionsInterval "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsInterval skip Cadence
 schedule_tlc FunctionsUnserved "$TLC_WORKERS_LIGHT"

@@ -1,0 +1,7 @@
+Profile	Isolation	Runner
+emulator	absent	absent
+strict	function	custom
+exact	absent	custom
+exact	codebase	absent
+exact	function	absent
+emulator	null	custom

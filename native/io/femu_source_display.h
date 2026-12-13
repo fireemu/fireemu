@@ -11,4 +11,11 @@ static inline bool femu_source_from_document(bool inspection, bool string_value)
   return inspection && string_value;
 }
 
+/* A custom command is always shared. Explicit incompatible requests fail at parse time. */
+static inline bool femu_function_workers(bool requested, bool custom)
+  _ensures(return == (requested && !custom))
+{
+  return requested && !custom;
+}
+
 #endif

@@ -170,9 +170,6 @@ def check_notes(native, reference, directory):
                 expected_notes = notes
                 assert len(notes) == int("firestore" in settings), (row, notes)
             else:
-                # The native CLI also names supported reference settings that it ignores.
-                if "functions" in settings:
-                    expected_notes = expected_notes + ["functions.isolation is not implemented by femu_cli and is ignored"]
                 assert notes == expected_notes, (row, notes, expected_notes)
     return len(rows)
 
