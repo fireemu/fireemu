@@ -5,7 +5,8 @@
 #include "femu_rtdb_rules.h"
 #include "femu_slice.h"
 
-bool femu_rtdb_coverage_report(const femu_rtdb_rules_t *rules, femu_slice_t source, femu_rtdb_text_t *out);
+bool femu_rtdb_coverage_report(const femu_rtdb_rules_t *rules, femu_slice_t source, bool require_observations,
+                               size_t max_bytes, femu_rtdb_text_t *out, bool *out_too_large);
 
 /* Only primitive JSON values survive an evaluation. String bytes follow the entry. */
 typedef struct coverage_entry {

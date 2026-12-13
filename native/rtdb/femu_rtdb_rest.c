@@ -1615,8 +1615,20 @@ static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice
 
 #include "femu_rtdb_coverage_viewer.h"
 
-static bool coverage_html(const femu_rtdb_text_t *report, femu_rtdb_text_t *out) {
-  if (!femu_rtdb_text_append(out, (const uint8_t *)coverage_before, sizeof(coverage_before) - 1U)) return false;
+static bool coverage_append_bounded(femu_rtdb_text_t *out, const uint8_t *src, size_t len, size_t max_bytes,
+                                    bool *too_large) {
+  if (max_bytes > 0U && (len > max_bytes || out->len > max_bytes - len)) {
+    *too_large = true;
+    return false;
+  }
+  return femu_rtdb_text_append(out, src, len);
+}
+
+static bool coverage_html(const femu_rtdb_text_t *report, size_t max_bytes, femu_rtdb_text_t *out, bool *too_large) {
+  if (!coverage_append_bounded(out, (const uint8_t *)coverage_before, sizeof(coverage_before) - 1U, max_bytes,
+                               too_large)) {
+    return false;
+  }
   const uint8_t *p = report->bytes;
   size_t start = 0;
   for (size_t i = 0; i < report->len; i++) {
@@ -1628,35 +1640,51 @@ static bool coverage_html(const femu_rtdb_text_t *report, femu_rtdb_text_t *out)
       escape = p[i+2] == 0xa8 ? "\\u2028" : "\\u2029";
       width = 3;
     } else continue;
-    if (!femu_rtdb_text_append(out, p + start, i - start) ||
-        !femu_rtdb_text_append(out, (const uint8_t *)escape, 6U)) return false;
+    if (!coverage_append_bounded(out, p + start, i - start, max_bytes, too_large) ||
+        !coverage_append_bounded(out, (const uint8_t *)escape, 6U, max_bytes, too_large)) return false;
     start = i + width;
     i = start - 1U;
   }
-  return femu_rtdb_text_append(out, p + start, report->len - start) &&
-         femu_rtdb_text_append(out, (const uint8_t *)coverage_after, sizeof(coverage_after) - 1U);
+  return coverage_append_bounded(out, p + start, report->len - start, max_bytes, too_large) &&
+         coverage_append_bounded(out, (const uint8_t *)coverage_after, sizeof(coverage_after) - 1U, max_bytes,
+                                 too_large);
 }
 
 static void answer_coverage(rest_call_t *call, bool html) {
   femu_slice_t text = default_rules(call);
   const femu_rtdb_rules_t *rules = femu_rtdb_rules_store_get(call->db->loaded, call->ns, &text);
   femu_rtdb_rules_t *fallback = rules ? NULL : femu_rtdb_rules_load(text.ptr, text.len);
+  size_t max_bytes = call->db->options.response_max_bytes;
   femu_rtdb_text_t report = {0};
-  bool ok = femu_rtdb_coverage_report(rules ? rules : fallback, text, &report);
+  bool too_large = false;
+  bool ok = femu_rtdb_coverage_report(rules ? rules : fallback, text, rules != NULL, max_bytes, &report, &too_large);
   femu_rtdb_rules_free(fallback);
   femu_rtdb_response_t *response = call->response;
   reset_answer(response);
   response->status = 200U;
   if (html) {
     add_header(response, "Content-Type", "text/html; charset=UTF-8");
-    ok = ok && coverage_html(&report, &response->body);
+    ok = ok && coverage_html(&report, max_bytes, &response->body, &too_large);
   } else {
     json_headers(response);
-    femu_rtdb_json_t value = {.kind = FEMU_RTDB_JSON_STRING, .text = report.bytes, .text_len = report.len};
-    ok = ok && femu_rtdb_json_render(&value, FEMU_RTDB_JSON_COMPACT, &response->body);
+    if (ok && max_bytes > 0U && report.len + 2U > max_bytes) {
+      too_large = true;
+      ok = false;
+    }
+    if (ok) {
+      femu_rtdb_json_t value = {.kind = FEMU_RTDB_JSON_STRING, .text = report.bytes, .text_len = report.len};
+      ok = femu_rtdb_json_render(&value, FEMU_RTDB_JSON_COMPACT, &response->body);
+      if (ok && max_bytes > 0U && response->body.len > max_bytes) {
+        too_large = true;
+        ok = false;
+      }
+    }
   }
   femu_rtdb_text_free(&report);
-  if (!ok) answer_out_of_memory(response);
+  if (!ok) {
+    if (too_large) answer_error(response, 500U, "The answer is larger than this server sends");
+    else answer_out_of_memory(response);
+  }
 }
 
 /* `inspect`: `databases.json` lists every namespace a request reached, the one asked about included. */

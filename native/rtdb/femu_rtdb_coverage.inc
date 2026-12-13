@@ -1,16 +1,37 @@
-/* Compact report in BTreeMap order. Flattened chains are emitted iteratively, preserving the diagnostic binary tree. */
-static bool cov_append(femu_rtdb_text_t *out, const char *s) {
-  return femu_rtdb_text_append(out, (const uint8_t *)s, strlen(s));
+/* Compact report in RTDB key order (integer keys numerically first, then UTF-16 code unit order).
+ * Flattened chains are emitted iteratively, preserving the diagnostic binary tree, and bounded by `max_bytes`. */
+typedef struct {
+  femu_rtdb_text_t *out;
+  size_t max_bytes;
+  bool too_large;
+} cov_sink_t;
+
+static bool cov_append(cov_sink_t *s, const char *str) {
+  size_t len = strlen(str);
+  if (s->max_bytes > 0U && (len > s->max_bytes || s->out->len > s->max_bytes - len)) {
+    s->too_large = true;
+    return false;
+  }
+  return femu_rtdb_text_append(s->out, (const uint8_t *)str, len);
 }
 
-static bool cov_quote(femu_rtdb_text_t *out, const uint8_t *text, size_t len) {
+static bool cov_quote(cov_sink_t *s, const uint8_t *text, size_t len) {
+  if (s->max_bytes > 0U && (len + 2U > s->max_bytes || s->out->len > s->max_bytes - (len + 2U))) {
+    s->too_large = true;
+    return false;
+  }
   femu_rtdb_json_t value = {.kind = FEMU_RTDB_JSON_STRING, .text = text, .text_len = len};
-  return femu_rtdb_json_render(&value, FEMU_RTDB_JSON_COMPACT, out);
+  if (!femu_rtdb_json_render(&value, FEMU_RTDB_JSON_COMPACT, s->out)) return false;
+  if (s->max_bytes > 0U && s->out->len > s->max_bytes) {
+    s->too_large = true;
+    return false;
+  }
+  return true;
 }
 
 typedef struct {
   const femu_rtdb_rules_rule_t *rule;
-  femu_rtdb_text_t *out;
+  cov_sink_t *sink;
   uint8_t *text;
   struct cov_position {
     uint32_t line, column;
@@ -24,19 +45,23 @@ static bool cov_fields(cov_writer_t *w, uint32_t start, uint32_t end, const hist
   char buf[128];
   snprintf(buf, sizeof(buf), "\"location-end\":\"%u:%u\",\"location-start\":\"%u:%u\",\"text\":",
            b->line, b->column + femu_rtdb_rules_utf16_len(w->rule->text[end - 1U]) - 1U, a->line, a->column);
-  if (!cov_append(w->out, buf) || !cov_quote(w->out, w->text + a->offset, w->positions[end].offset - a->offset) ||
-      !cov_append(w->out, ",\"values\":[")) return false;
+  if (!cov_append(w->sink, buf) || !cov_quote(w->sink, w->text + a->offset, w->positions[end].offset - a->offset) ||
+      !cov_append(w->sink, ",\"values\":[")) return false;
   for (coverage_entry_t *e = h->first; e; e = e->next) {
     snprintf(buf, sizeof(buf), "%s{\"count\":%lld,\"value\":", e == h->first ? "" : ",", (long long)e->count);
-    if (!cov_append(w->out, buf) || !femu_rtdb_json_render(&e->value, FEMU_RTDB_JSON_COMPACT, w->out) ||
-        !cov_append(w->out, "}")) return false;
+    if (!cov_append(w->sink, buf) || !femu_rtdb_json_render(&e->value, FEMU_RTDB_JSON_COMPACT, w->sink->out)) return false;
+    if (w->sink->max_bytes > 0U && w->sink->out->len > w->sink->max_bytes) {
+      w->sink->too_large = true;
+      return false;
+    }
+    if (!cov_append(w->sink, "}")) return false;
   }
-  if (!cov_append(w->out, "]")) return false;
+  if (!cov_append(w->sink, "]")) return false;
   if (h->omitted) {
     snprintf(buf, sizeof(buf), ",\"values-omitted\":%lld", (long long)h->omitted);
-    if (!cov_append(w->out, buf)) return false;
+    if (!cov_append(w->sink, buf)) return false;
   }
-  return cov_append(w->out, "}");
+  return cov_append(w->sink, "}");
 }
 
 static const observation_t *cov_at(const cov_writer_t *w, uint32_t index) {
@@ -47,33 +72,34 @@ static const observation_t *cov_at(const cov_writer_t *w, uint32_t index) {
 static bool cov_expression(cov_writer_t *w, uint32_t index) {
   const femu_rtdb_rules_expr_t *nodes = w->rule->nodes, *node = &nodes[index];
   const observation_t *obs = cov_at(w, index);
-  if (!cov_append(w->out, "{")) return false;
+  if (!cov_append(w->sink, "{")) return false;
   if (node->child_count) {
-    if (!cov_append(w->out, "\"children\":[")) return false;
+    if (!cov_append(w->sink, "\"children\":[")) return false;
     bool chain = node->kind == FEMU_RTDB_RULES_EXPR_CHAIN;
     if (chain) {
       for (uint32_t i = 2; i < node->child_count; i++)
-        if (!cov_append(w->out, "{\"children\":[")) return false;
+        if (!cov_append(w->sink, "{\"children\":[")) return false;
     }
     for (uint32_t c = node->first_child; c != FEMU_RTDB_RULES_NONE; c = nodes[c].next_sibling) {
-      if (c != node->first_child && !cov_append(w->out, ",")) return false;
+      if (c != node->first_child && !cov_append(w->sink, ",")) return false;
       if (!cov_expression(w, c)) return false;
       if (chain && c != node->first_child && c != node->last_child) {
-        if (!cov_append(w->out, "],") ||
+        if (!cov_append(w->sink, "],") ||
             !cov_fields(w, nodes[c].prefix_start, nodes[c].prefix_end, &cov_at(w, c)->prefix)) return false;
       }
     }
     if (node->kind == FEMU_RTDB_RULES_EXPR_MEMBER &&
-        (!cov_append(w->out, ",{") || !cov_fields(w, node->name_start, node->name_end, &obs->name))) return false;
-    if (!cov_append(w->out, "],")) return false;
+        (!cov_append(w->sink, ",{") || !cov_fields(w, node->name_start, node->name_end, &obs->name))) return false;
+    if (!cov_append(w->sink, "],")) return false;
   }
   return cov_fields(w, node->diag_start, node->diag_end, &obs->result);
 }
 
-static bool cov_rule(femu_rtdb_text_t *out, const femu_rtdb_rules_rule_t *rule) {
+static bool cov_rule(cov_sink_t *sink, const femu_rtdb_rules_rule_t *rule, bool require_observations) {
+  if (require_observations && rule->node_count > 0U && rule->observations == NULL) return false;
   size_t n = rule->text_len;
   if (n > (SIZE_MAX - 1U) / 4U) return false;
-  cov_writer_t w = {rule, out, malloc(n * 4U + 1U), calloc(n + 1U, sizeof(struct cov_position))};
+  cov_writer_t w = {rule, sink, malloc(n * 4U + 1U), calloc(n + 1U, sizeof(struct cov_position))};
   bool ok = w.text && w.positions;
   if (ok) {
     struct cov_position pos = {rule->anchor.line - 1U, rule->anchor.column - 1U, 0};
@@ -94,32 +120,64 @@ static bool cov_rule(femu_rtdb_text_t *out, const femu_rtdb_rules_rule_t *rule) 
   return ok;
 }
 
-static bool cov_level(femu_rtdb_text_t *out, const femu_rtdb_rules_level_t *level) {
-  static const char *const names[] = {".read", ".validate", ".write"};
-  const femu_rtdb_rules_rule_t *rules[] = {level->read, level->validate, level->write};
-  if (!cov_append(out, "{")) return false;
-  bool comma = false;
-  size_t child = 0;
-  for (size_t i = 0; i <= 3; i++) {
-    while (child < level->child_count) {
-      const femu_rtdb_rules_child_t *c = &level->children[child];
-      /* A child key cannot contain a dot. */
-      if (i < 3 && c->key_len && c->key[0] > '.') break;
-      if ((comma && !cov_append(out, ",")) || !cov_quote(out, c->key, c->key_len) ||
-          !cov_append(out, ":") || !cov_level(out, c->level)) return false;
-      comma = true;
-      child++;
-    }
-    if (i < 3 && rules[i]) {
-      if ((comma && !cov_append(out, ",")) || !cov_quote(out, (const uint8_t *)names[i], strlen(names[i])) ||
-          !cov_append(out, ":") || !cov_rule(out, rules[i])) return false;
-      comma = true;
-    }
-  }
-  return cov_append(out, "}");
+typedef struct {
+  const uint8_t *key;
+  size_t key_len;
+  const femu_rtdb_rules_level_t *child;
+  const femu_rtdb_rules_rule_t *rule;
+} cov_level_item_t;
+
+static int cov_level_item_cmp(const void *a, const void *b) {
+  const cov_level_item_t *ia = (const cov_level_item_t *)a;
+  const cov_level_item_t *ib = (const cov_level_item_t *)b;
+  return femu_rtdb_name_compare(ia->key, ia->key_len, ib->key, ib->key_len);
 }
 
-bool femu_rtdb_coverage_report(const femu_rtdb_rules_t *rules, femu_slice_t source, femu_rtdb_text_t *out) {
-  return rules && rules->ok && cov_append(out, "{\"report\":") && cov_level(out, rules->root) &&
-         cov_append(out, ",\"rules\":") && cov_quote(out, source.ptr, source.len) && cov_append(out, "}");
+static bool cov_level(cov_sink_t *sink, const femu_rtdb_rules_level_t *level, bool require_observations) {
+  static const char *const names[] = {".read", ".validate", ".write"};
+  const femu_rtdb_rules_rule_t *rules[] = {level->read, level->validate, level->write};
+  size_t total = level->child_count + 3U;
+  cov_level_item_t stack_items[16];
+  cov_level_item_t *items = total <= 16U ? stack_items : (cov_level_item_t *)malloc(total * sizeof(*items));
+  if (items == NULL) return false;
+  size_t count = 0U;
+  for (size_t i = 0U; i < level->child_count; i++) {
+    items[count].key = level->children[i].key;
+    items[count].key_len = level->children[i].key_len;
+    items[count].child = level->children[i].level;
+    items[count].rule = NULL;
+    count++;
+  }
+  for (size_t i = 0U; i < 3U; i++) {
+    if (rules[i] != NULL) {
+      items[count].key = (const uint8_t *)names[i];
+      items[count].key_len = strlen(names[i]);
+      items[count].child = NULL;
+      items[count].rule = rules[i];
+      count++;
+    }
+  }
+  if (count > 1U) qsort(items, count, sizeof(*items), cov_level_item_cmp);
+
+  bool ok = cov_append(sink, "{");
+  for (size_t i = 0U; ok && i < count; i++) {
+    if (i > 0U && !cov_append(sink, ",")) { ok = false; break; }
+    if (!cov_quote(sink, items[i].key, items[i].key_len) || !cov_append(sink, ":")) { ok = false; break; }
+    if (items[i].child != NULL) ok = cov_level(sink, items[i].child, require_observations);
+    else ok = cov_rule(sink, items[i].rule, require_observations);
+  }
+  if (ok) ok = cov_append(sink, "}");
+  if (items != stack_items) free(items);
+  return ok;
+}
+
+bool femu_rtdb_coverage_report(const femu_rtdb_rules_t *rules, femu_slice_t source, bool require_observations,
+                               size_t max_bytes, femu_rtdb_text_t *out, bool *out_too_large) {
+  if (out_too_large != NULL) *out_too_large = false;
+  cov_sink_t sink = {out, max_bytes, false};
+  bool ok = rules && rules->ok && cov_append(&sink, "{\"report\":") &&
+            cov_level(&sink, rules->root, require_observations) &&
+            cov_append(&sink, ",\"rules\":") && cov_quote(&sink, source.ptr, source.len) && cov_append(&sink, "}");
+  if (out_too_large != NULL) *out_too_large = sink.too_large;
+  return ok;
 }

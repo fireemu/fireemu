@@ -40,7 +40,9 @@ static void observations(femu_rtdb_rules_level_t *level, bool enable) {
     femu_rtdb_rules_rule_t *rule = rules[i];
     if (rule == NULL) continue;
     if (enable) {
-      rule->observations = calloc(rule->node_count, sizeof(observation_t));
+      if (rule->observations == NULL && rule->node_count > 0U) {
+        rule->observations = calloc(rule->node_count, sizeof(observation_t));
+      }
     } else if (rule->observations != NULL) {
       for (size_t j = 0; j < rule->node_count; j++) {
         observation_t *o = &rule->observations[j];
@@ -49,9 +51,22 @@ static void observations(femu_rtdb_rules_level_t *level, bool enable) {
         free_histogram(&o->prefix);
       }
       free(rule->observations);
+      rule->observations = NULL;
     }
   }
   for (size_t i = 0; i < level->child_count; i++) observations(level->children[i].level, enable);
+}
+
+static bool observations_complete(const femu_rtdb_rules_level_t *level) {
+  if (level == NULL) return true;
+  const femu_rtdb_rules_rule_t *rules[] = {level->read, level->write, level->validate};
+  for (size_t i = 0; i < 3; i++) {
+    if (rules[i] != NULL && rules[i]->node_count > 0U && rules[i]->observations == NULL) return false;
+  }
+  for (size_t i = 0; i < level->child_count; i++) {
+    if (!observations_complete(level->children[i].level)) return false;
+  }
+  return true;
 }
 
 void femu_rtdb_rules_store_destroy(femu_rtdb_rules_store_t *store) {
@@ -157,7 +172,8 @@ femu_rtdb_rules_set_t femu_rtdb_rules_store_set(femu_rtdb_rules_store_t *store, 
   loaded_t *at = find(store, ns);
   if (at != NULL) {
     if (at->text_len == text_len && (text_len == 0U || memcmp(at->text, text, text_len) == 0)) {
-      /* The same text: what is loaded stays. */
+      /* The same text: what is loaded stays, retrying any observation array missed under transient OOM. */
+      if (!observations_complete(at->rules->root)) observations(at->rules->root, true);
       femu_rtdb_rules_free(rules);
       free(text);
       return FEMU_RTDB_RULES_SET_OK;

@@ -1764,7 +1764,10 @@ static void record_result(histogram_t *h, const femu_rtdb_json_t *value) {
     return;
   }
   coverage_entry_t *entry = malloc(sizeof(*entry) + bytes);
-  if (entry == NULL) return;
+  if (entry == NULL) {
+    increment_count(&h->omitted);
+    return;
+  }
   entry->value = *value;
   if (bytes != 0) memcpy(entry->bytes, value->text, bytes);
   entry->value.text = entry->bytes;
