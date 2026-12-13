@@ -58,7 +58,9 @@ def request(host, method, path, body=None, token="owner", content_type="applicat
     owned = not isinstance(host, http.client.HTTPConnection)
     connection = http.client.HTTPConnection(host, timeout=5) if owned else host
     try:
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": content_type}
+        headers = {"Content-Type": content_type}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
         connection.request(method, path, body, headers)
         response = connection.getresponse()
         return response.status, dict((key.lower(), val) for key, val in response.getheaders()), response.read()
@@ -80,7 +82,8 @@ def frames(body):
 
 
 class Subscription:
-    def __init__(self, host, target, database=DATABASE):
+    def __init__(self, host, target, database=DATABASE, token="owner"):
+        self.token = token
         self.host = host
         self.aid = 0
         self.offset = 1
@@ -95,7 +98,7 @@ class Subscription:
             "count": 1, "ofs": offset, "req0___data__": json.dumps(target, separators=(",", ":")),
         })
         return request(self.host, method, CHANNEL + "?" + urlencode(params), form,
-                       content_type="application/x-www-form-urlencoded")
+                       token=self.token, content_type="application/x-www-form-urlencoded")
 
     def forward(self, target):
         status, _, body = self.http("POST", {"VER": 8, "RID": self.offset + 1, "SID": self.sid, "AID": self.aid},
