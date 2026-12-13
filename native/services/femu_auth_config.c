@@ -535,6 +535,44 @@ static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_aren
   if (svc->profile.auth_client_permissions_explicit) {
     doc = cfg_write_permissions(arena, doc, svc->profile.auth_disable_user_signup, svc->profile.auth_disable_user_deletion);
   }
+  const femu_profile_t *p = &svc->profile;
+  if (p->auth_signin_email_enabled != FEMU_TRISTATE_UNSET || p->auth_signin_password_required != FEMU_TRISTATE_UNSET ||
+      p->auth_signin_anonymous_enabled != FEMU_TRISTATE_UNSET || p->auth_signin_phone_enabled != FEMU_TRISTATE_UNSET ||
+      p->auth_signin_test_phones_present) {
+    const femu_json_val_t *sign_in = cj_obj(arena);
+    if (p->auth_signin_email_enabled != FEMU_TRISTATE_UNSET || p->auth_signin_password_required != FEMU_TRISTATE_UNSET) {
+      const femu_json_val_t *email = cj_obj(arena);
+      if (p->auth_signin_email_enabled != FEMU_TRISTATE_UNSET) {
+        email = cj_setc(arena, email, "enabled", cj_bool(arena, p->auth_signin_email_enabled == FEMU_TRISTATE_TRUE));
+      }
+      if (p->auth_signin_password_required != FEMU_TRISTATE_UNSET) {
+        email = cj_setc(arena, email, "passwordRequired",
+                        cj_bool(arena, p->auth_signin_password_required == FEMU_TRISTATE_TRUE));
+      }
+      sign_in = cj_setc(arena, sign_in, "email", email);
+    }
+    if (p->auth_signin_anonymous_enabled != FEMU_TRISTATE_UNSET) {
+      const femu_json_val_t *anon =
+          cj_setc(arena, cj_obj(arena), "enabled", cj_bool(arena, p->auth_signin_anonymous_enabled == FEMU_TRISTATE_TRUE));
+      sign_in = cj_setc(arena, sign_in, "anonymous", anon);
+    }
+    if (p->auth_signin_phone_enabled != FEMU_TRISTATE_UNSET || p->auth_signin_test_phones_present) {
+      const femu_json_val_t *phone = cj_obj(arena);
+      if (p->auth_signin_phone_enabled != FEMU_TRISTATE_UNSET) {
+        phone = cj_setc(arena, phone, "enabled", cj_bool(arena, p->auth_signin_phone_enabled == FEMU_TRISTATE_TRUE));
+      }
+      if (p->auth_signin_test_phones_present) {
+        const femu_json_val_t *nums = cj_obj(arena);
+        for (uint8_t i = 0U; i < p->auth_signin_test_phone_count; i++) {
+          nums = cj_setc(arena, nums, p->auth_signin_test_phones[i].phone,
+                         cj_str(arena, CFG_S(p->auth_signin_test_phones[i].code)));
+        }
+        phone = cj_setc(arena, phone, "testPhoneNumbers", nums);
+      }
+      sign_in = cj_setc(arena, sign_in, "phoneNumber", phone);
+    }
+    doc = cj_setc(arena, doc, "signIn", sign_in);
+  }
   return doc;
 }
 

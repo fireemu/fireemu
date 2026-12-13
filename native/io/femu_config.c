@@ -1,3 +1,4 @@
+#include "femu_auth_signin_config.h"
 #include "femu_config.h"
 
 /* The bundled lookup uses C strings, so the complete byte sequence must fit and contain no NUL. */
@@ -1383,11 +1384,33 @@ static bool read_idp_assertions(cfg_ctx_t *c, const femu_json_val_t *a, bool has
   return true;
 }
 
+static bool read_auth_signin_flag(cfg_ctx_t *c, const femu_json_val_t *obj, const char *section, const char *key,
+                                  femu_tristate_t *out) {
+  if (obj == NULL) return true;
+  const femu_json_val_t *v = member(obj, key);
+  if (v == NULL) return true;
+  if (v->kind != FEMU_JSON_BOOL) return cfg_fail(c, "%s.%s must be a boolean", section, key);
+  *out = v->u.bool_val ? FEMU_TRISTATE_TRUE : FEMU_TRISTATE_FALSE;
+  return true;
+}
+
+static bool read_auth_signin_member(cfg_ctx_t *c, const femu_json_val_t *sign_in, const char *name,
+                                    const char *const *keys, size_t count, const femu_json_val_t **out) {
+  *out = NULL;
+  const femu_json_val_t *v = member(sign_in, name);
+  if (v == NULL) return true;
+  char section[64];
+  snprintf(section, sizeof(section), "auth.signIn.%s", name);
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", section);
+  if (!check_known(c, section, v, keys, count)) return false;
+  *out = v;
+  return true;
+}
+
 static bool read_auth_project_switches(cfg_ctx_t *c, const femu_json_val_t *auth, femu_profile_t *profile) {
   const femu_json_val_t *sign_in = member(auth, "signIn");
   if (sign_in != NULL) {
     static const char *const keys[] = {"allowDuplicateEmails", "email", "anonymous", "phoneNumber"};
-    static const char *const handled[] = {"allowDuplicateEmails"};
     if (sign_in->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.signIn must be an object");
     if (!check_known(c, "auth.signIn", sign_in, keys, COUNT_OF(keys))) return false;
     const femu_json_val_t *duplicate = member(sign_in, "allowDuplicateEmails");
@@ -1395,7 +1418,51 @@ static bool read_auth_project_switches(cfg_ctx_t *c, const femu_json_val_t *auth
       if (duplicate->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.signIn.allowDuplicateEmails must be a boolean");
       profile->auth_duplicate_emails_configured = duplicate->u.bool_val ? FEMU_TRISTATE_TRUE : FEMU_TRISTATE_FALSE;
     }
-    note_unimplemented(c, "auth.signIn", sign_in, handled, COUNT_OF(handled));
+    static const char *const email_keys[] = {"enabled", "passwordRequired"};
+    static const char *const anon_keys[] = {"enabled"};
+    static const char *const phone_keys[] = {"enabled", "testPhoneNumbers"};
+    const femu_json_val_t *email = NULL, *anon = NULL, *phone = NULL;
+    if (!read_auth_signin_member(c, sign_in, "email", email_keys, COUNT_OF(email_keys), &email) ||
+        !read_auth_signin_member(c, sign_in, "anonymous", anon_keys, COUNT_OF(anon_keys), &anon) ||
+        !read_auth_signin_member(c, sign_in, "phoneNumber", phone_keys, COUNT_OF(phone_keys), &phone)) {
+      return false;
+    }
+    if (phone != NULL) {
+      const femu_json_val_t *numbers = member(phone, "testPhoneNumbers");
+      if (numbers != NULL) {
+        static const char k_path[] = "auth.signIn.phoneNumber.testPhoneNumbers";
+        if (numbers->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", k_path);
+        if (!femu_auth_test_phone_count_ok(numbers->u.object_val.count)) {
+          return cfg_fail(c, "%s holds at most ten numbers", k_path);
+        }
+        profile->auth_signin_test_phones_present = true;
+        profile->auth_signin_test_phone_count = 0U;
+        for (size_t i = 0U; i < numbers->u.object_val.count; i++) {
+          femu_slice_t num = numbers->u.object_val.members[i].key;
+          const femu_json_val_t *code = numbers->u.object_val.members[i].value;
+          if (!femu_auth_e164_valid(num.ptr, num.len)) {
+            return cfg_fail(c, "%s: %.*s is not an E.164 number", k_path, (int)num.len, (const char *)num.ptr);
+          }
+          if (code->kind != FEMU_JSON_STRING) {
+            return cfg_fail(c, "%s: the code of %.*s is not text", k_path, (int)num.len, (const char *)num.ptr);
+          }
+          if (code->u.str_val.len >= sizeof(profile->auth_signin_test_phones[0].code)) {
+            return cfg_fail(c, "%s: the code of %.*s is too long", k_path, (int)num.len, (const char *)num.ptr);
+          }
+          femu_auth_test_phone_t *dst = &profile->auth_signin_test_phones[profile->auth_signin_test_phone_count++];
+          memcpy(dst->phone, num.ptr, num.len);
+          dst->phone[num.len] = '\0';
+          memcpy(dst->code, code->u.str_val.ptr, code->u.str_val.len);
+          dst->code[code->u.str_val.len] = '\0';
+        }
+      }
+    }
+    if (!read_auth_signin_flag(c, email, "auth.signIn.email", "enabled", &profile->auth_signin_email_enabled) ||
+        !read_auth_signin_flag(c, email, "auth.signIn.email", "passwordRequired", &profile->auth_signin_password_required) ||
+        !read_auth_signin_flag(c, anon, "auth.signIn.anonymous", "enabled", &profile->auth_signin_anonymous_enabled) ||
+        !read_auth_signin_flag(c, phone, "auth.signIn.phoneNumber", "enabled", &profile->auth_signin_phone_enabled)) {
+      return false;
+    }
   }
   const femu_json_val_t *client = member(auth, "client");
   if (client == NULL) return true;

@@ -115,6 +115,11 @@ typedef struct {
   bool has_scopes;
 } femu_profile_idp_issuer_t;
 
+typedef struct {
+  char phone[20];
+  char code[128];
+} femu_auth_test_phone_t;
+
 /* Every value the profile and `productionExact` decide, in one place, so each product reads its own switches from
  * `femu_services_t.profile` (reference `RuntimeConfig` fields written by `set_profile` and `set_production_exact`).
  * Settings of products this build does not have (Eventarc, Pub/Sub, Realtime Database, Hosting, Cloud Tasks) are
@@ -139,6 +144,13 @@ typedef struct {
   femu_appcheck_debug_tokens_t appcheck_debug_tokens;
   bool auth_improved_email_privacy;
   femu_tristate_t auth_duplicate_emails_configured;
+  femu_tristate_t auth_signin_email_enabled;
+  femu_tristate_t auth_signin_password_required;
+  femu_tristate_t auth_signin_anonymous_enabled;
+  femu_tristate_t auth_signin_phone_enabled;
+  bool auth_signin_test_phones_present;
+  uint8_t auth_signin_test_phone_count;
+  femu_auth_test_phone_t auth_signin_test_phones[10];
   bool auth_client_permissions_explicit;
   bool auth_disable_user_signup;
   bool auth_disable_user_deletion;
