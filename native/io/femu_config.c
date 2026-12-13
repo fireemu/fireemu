@@ -1077,19 +1077,6 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
       return cfg_fail(c, "functions.unservedTriggers must be \"refuse\" or \"report\"");
     }
   }
-  const femu_json_val_t *isolation = member(f, "isolation");
-  if (isolation != NULL) {
-    bool dedicated = isolation->kind == FEMU_JSON_STRING &&
-                     femu_slice_eq(isolation->u.str_val, femu_slice_from_cstr("function"));
-    if (!dedicated && (isolation->kind != FEMU_JSON_STRING ||
-                       !femu_slice_eq(isolation->u.str_val, femu_slice_from_cstr("codebase"))))
-      return cfg_fail(c, "functions.isolation must be \"codebase\" or \"function\"");
-    if (dedicated && runner != NULL)
-      return cfg_fail(c, "functions.isolation \"function\" cannot be combined with functions.runner: "
-                         "a custom runner command is started once per codebase");
-    p->functions_isolation_function = dedicated;
-    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_ISOLATION;
-  }
   const femu_json_val_t *abt = member(f, "authBlockingToken");
   if (abt != NULL) {
     bool prod = abt->kind == FEMU_JSON_STRING && femu_slice_eq(abt->u.str_val, femu_slice_from_cstr("production"));
@@ -1102,6 +1089,19 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
     p->functions_auth_blocking_token_production = prod;
     p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_AUTH_BLOCKING_TOKEN;
+  }
+  const femu_json_val_t *isolation = member(f, "isolation");
+  if (isolation != NULL) {
+    bool dedicated = isolation->kind == FEMU_JSON_STRING &&
+                     femu_slice_eq(isolation->u.str_val, femu_slice_from_cstr("function"));
+    if (!dedicated && (isolation->kind != FEMU_JSON_STRING ||
+                       !femu_slice_eq(isolation->u.str_val, femu_slice_from_cstr("codebase"))))
+      return cfg_fail(c, "functions.isolation must be \"codebase\" or \"function\"");
+    if (dedicated && runner != NULL)
+      return cfg_fail(c, "functions.isolation \"function\" cannot be combined with functions.runner: "
+                         "a custom runner command is started once per codebase");
+    p->functions_isolation_function = dedicated;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_ISOLATION;
   }
   const femu_json_val_t *clock = member(f, "clock");
   if (clock != NULL) {
@@ -2632,6 +2632,7 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
                                   femu_arena_t *inspection_arena, femu_json_val_t *inspection_root) {
   femu_config_t *out = c->cfg;
   memset(out, 0, sizeof(*out));
+  femu_profile_init(&out->profile);
   femu_profile_set(&out->profile, FEMU_PROFILE_STRICT);
   femu_profile_set_production_exact(&out->profile, false);
   out->require_demo_prefix = true;

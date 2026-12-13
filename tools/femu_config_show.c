@@ -734,6 +734,12 @@ static void show_schema_settings(show_document_t view, const femu_profile_t *pro
       (void)femu_sbuf_put_byte(view.out, '}');
       continue;
     }
+    if (strcmp(key, "auth.logActionCodes") == 0) {
+      (void)femu_sbuf_put_byte(view.out, ',');
+      show_row(view.out, view.path, key, field->description, value ? "explicit" : "default");
+      (void)femu_sbuf_puts(view.out, profile->auth_log_action_codes ? "true}" : "false}");
+      continue;
+    }
     const char *fallback = profile->kind == FEMU_PROFILE_STRICT && field->strict ? field->strict : field->base;
     const char *source;
     if (femu_config_show_exact(value != NULL, profile->production_exact, field->exact != NULL)) {

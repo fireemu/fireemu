@@ -1379,6 +1379,7 @@ static int cmd_up(int argc, char **argv) {
   const char *firebase_json_flag = NULL;
   const char *config_path = NULL;
   /* Validate every --only occurrence before loading files. The last valid occurrence selects the products. */
+  bool log_quiet = false;
   for (int i = 2; i < argc; i++) {
     if (strcmp(argv[i], "--only") == 0) {
       if (i + 1 == argc) {
@@ -1516,6 +1517,7 @@ static int cmd_up(int argc, char **argv) {
       }
       ++i;
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
+      log_quiet = strcmp(argv[i + 1], "quiet") == 0;
       ++i; /* Accepted for CLI parity with `fireemu up --log-verbosity quiet` */
     } else {
       fprintf(stderr, "femu_cli up: unknown or incomplete option '%s'\n", argv[i]);
@@ -1757,6 +1759,7 @@ static int cmd_up(int argc, char **argv) {
   if (owned.has_config && owned.config.has_deleted_database_id_cooldown) {
     femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned.config.deleted_database_id_cooldown_seconds);
   }
+  srv.services.auth_log_action_codes_active = srv.services.profile.auth_log_action_codes && !log_quiet;
   if (!up_declare_firebase_json(&srv, &owned)) {
     if (destination.parent >= 0) (void)close(destination.parent);
     femu_server_destroy(&srv);

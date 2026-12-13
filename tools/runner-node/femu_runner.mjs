@@ -2152,8 +2152,16 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
     await withScopedExecution(spec, undefined, async () => {
       if (isBlocking) {
         try {
-          const user = req.body?.data?.user;
-          const context = req.body?.data?.context || {};
+          let user = req.body?.data?.user;
+          let context = req.body?.data?.context || {};
+          if (typeof req.body?.data?.jwt === "string") {
+            const parts = req.body.data.jwt.split(".");
+            if (parts.length >= 2) {
+              const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+              user = claims.user_record;
+              context = claims.event_context || {};
+            }
+          }
           const target = typeof fn.run === "function" ? fn.run : fn;
           const val = await (spec.generation === 1
             ? target(user, context)

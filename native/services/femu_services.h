@@ -367,6 +367,7 @@ typedef struct femu_fs_timeline femu_fs_timeline_t;
 
 typedef struct {
   femu_cow_btree_t *firestore_store; /* Borrows `srv->store` (or standalone tree) */
+  bool auth_log_action_codes_active; /* True when `auth.logActionCodes` is enabled and `--log-verbosity` is not quiet. */
   femu_cow_btree_t auth_store;       /* Users indexed by `"uid/..."`, `"email/..."`, `"phone/..."`, `"idp/..."`, `"oob/..."`, `"vcode/..."` */
   bool auth_named_project_active;    /* True while `auth_project_enter` has swapped in a non-default project store. */
   femu_cow_btree_t storage_store;    /* Objects indexed by `"obj/{bucket}/{name}"` */
