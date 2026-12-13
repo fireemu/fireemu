@@ -268,7 +268,7 @@ def check_edge_cases(native, reference, root):
                 "shown": shown,
                 "default_quota": (st1, b1.get("quota") if isinstance(b1, dict) else b1),
                 "named_quota": (st_named, b_named.get("quota") if isinstance(b_named, dict) else b_named),
-                "sidecar_project": (sidecar.get("project") if isinstance(sidecar, dict) else None) if name == "leading_zero_frac" else None,
+                "sidecar_project": sidecar.get("project") if isinstance(sidecar, dict) else None,
                 "reimport_quota": reimport_quota,
             }
         assert results["native"] == results["rust"], (name, "\nNATIVE:", results["native"], "\nRUST:", results["rust"])
