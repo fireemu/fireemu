@@ -22,6 +22,11 @@ def cases():
                       "continuation": "a\\ \t" + nl + nl + "  b"}[row["Body"]]
             tail = {"zero": 0, "one": 1, "two": 2}[row["Tail"]]
             yield q * 3 + prefix + middle + q * (3 + tail), True
+    for escape in (r"\x41", r"\x7F", r"\x80", r"\xFF", r"\e", r"\x414", r"\x5c"):
+        for q in ('"', '"' * 3, "'"):
+            yield q + escape + q, True
+    for escape in (r"\x", r"\xA", r"\xG0", r"\x0G", r"\X41"):
+        yield '"' + escape + '"', False
     rng = random.Random(2046)
     for quote in ('"', "'"):
         delimiter = quote * 3
@@ -37,9 +42,35 @@ def cases():
             yield delimiter + body, False
 
 
+def inline_cases():
+    table = Path(__file__).resolve().parents[2] / "verification/pict/cli-toml11.tsv"
+    with table.open() as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            gap = {"oneLine": " ", "lf": "\n", "crlf": "\r\n", "comment": " # } ,\n"}[row["Spacing"]]
+            tail = "," if row["Tail"] == "comma" else ""
+            key = {"bare": "firestore", "hex": r'"\x66irestore"', "literal": "'firestore'"}[row["Key"]]
+            modes = "{" + gap + key + gap + "=" + gap + '"off"' + gap + tail + gap + "}"
+            yield {"root": "appCheck.services = " + modes, "section": "[appCheck]\nservices = " + modes,
+                   "nested": "appCheck = {" + gap + "services = " + modes + tail + gap + "}"}[row["Layout"]]
+
+
+def verify_inline(path, native, rust):
+    for text in inline_cases():
+        path.write_text("schemaVersion = 1\n" + text + "\n")
+        expected, actual = (outcome(cli, path, "appCheck.services.firestore") for cli in (rust, native))
+        assert expected[0] == 0 and json.loads(expected[1])[0]["source"] == "explicit", (text, expected)
+        assert actual == expected, (text, expected, actual)
+    for text in ("{,}", "{enabled=true,,}", "{enabled=true\n enabled=false}", "{enabled=true,\n enabled=false}",
+                 "{enabled=true # }", "{enabled=true\r}", "{enabled=true,\n,}", "{enabled=true,\n"):
+        path.write_bytes(("schemaVersion = 1\nappCheck = " + text + "\n").encode())
+        for cli in (rust, native):
+            assert outcome(cli, path, "appCheck.enabled")[:2] == (1, b""), (cli, text)
+
+
 def main(native, rust):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "settings.toml"
+        verify_inline(path, native, rust)
         for count, (text, valid) in enumerate(cases(), start=1):
             path.write_bytes(("schemaVersion = 1\n[functions]\nrunner = [\"node\", " + text + "]\n").encode())
             expected, actual = (outcome(cli, path, "functions.runner") for cli in (rust, native))
