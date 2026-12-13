@@ -1306,22 +1306,28 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
   int64_t now = (int64_t)rt_now_virtual_ms(rt);
   bool production = rt->srv->services.profile.functions_task_retry_defaults_production;
   const char *default_zone = rt->srv->scheduler.default_time_zone;
+  bool ok = false;
   if (rt->configured_manifest.buf == NULL) {
-    return femu_fn_registry_load_worker(next, false, production, rt_strict(rt), default_zone,
-                                        (const char *)discovery.ptr, discovery.len, default_bucket, now, err, err_cap) &&
-           rt_validate_blocking_selections(rt, next, err, err_cap);
+    ok = femu_fn_registry_load_worker(next, false, production, rt_strict(rt), default_zone,
+                                      (const char *)discovery.ptr, discovery.len, default_bucket, now, err, err_cap) &&
+         rt_validate_blocking_selections(rt, next, err, err_cap);
+  } else {
+    femu_fn_registry_t discovered;
+    femu_fn_registry_init(&discovered);
+    ok = femu_fn_registry_load_manifest_json(&discovered, (const char *)discovery.ptr, discovery.len,
+                                             default_bucket, now, err, err_cap) &&
+         femu_fn_registry_load_worker(next, true, production, rt_strict(rt), default_zone,
+                                      rt->configured_manifest.buf, rt->configured_manifest.len, default_bucket, now,
+                                      err, err_cap) &&
+         rt_configured_manifest_agrees(rt, next, &discovered, err, err_cap) &&
+         rt_validate_blocking_selections(rt, next, err, err_cap);
+    femu_fn_registry_destroy(&discovered);
   }
-
-  femu_fn_registry_t discovered;
-  femu_fn_registry_init(&discovered);
-  bool ok = femu_fn_registry_load_manifest_json(&discovered, (const char *)discovery.ptr, discovery.len,
-                                                default_bucket, now, err, err_cap) &&
-            femu_fn_registry_load_worker(next, true, production, rt_strict(rt), default_zone,
-                                         rt->configured_manifest.buf, rt->configured_manifest.len, default_bucket, now,
-                                         err, err_cap) &&
-            rt_configured_manifest_agrees(rt, next, &discovered, err, err_cap) &&
-            rt_validate_blocking_selections(rt, next, err, err_cap);
-  femu_fn_registry_destroy(&discovered);
+  if (ok && rt->srv->events_max_attempts > 0U) {
+    for (uint32_t i = 0U; i < next->count; i++) {
+      if (next->defs[i].retry_enabled) next->defs[i].retry_policy.max_attempts = rt->srv->events_max_attempts;
+    }
+  }
   return ok;
 }
 

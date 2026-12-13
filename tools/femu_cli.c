@@ -1153,6 +1153,7 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
   cfg->functions_timers_virtual = c->functions_timers_virtual;
   cfg->functions_date_virtual = c->functions_date_virtual;
   cfg->functions_task_deadline_seconds = c->functions_task_deadline_seconds;
+  cfg->events_max_attempts = c->events_max_attempts;
   cfg->functions_task_name_hold_ms = c->functions_task_name_hold_ms;
   cfg->functions_task_name_hold_configured = c->functions_task_name_hold_configured;
   cfg->task_clock_only_caller_times = c->task_clock_only_caller_times;

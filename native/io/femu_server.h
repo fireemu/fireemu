@@ -81,6 +81,7 @@ typedef struct {
   bool functions_timers_virtual;
   bool functions_date_configured;
   uint32_t functions_task_deadline_seconds;
+  uint32_t events_max_attempts;
   uint64_t functions_task_name_hold_ms;
   bool functions_task_name_hold_configured;
   bool task_clock_only_caller_times;
@@ -347,6 +348,7 @@ typedef struct {
   bool functions_timers_virtual;
   bool functions_date_configured;
   uint32_t functions_task_deadline_seconds;
+  uint32_t events_max_attempts;
   uint64_t functions_task_name_hold_ms;
   bool functions_task_name_hold_configured;
   bool task_clock_only_caller_times;
