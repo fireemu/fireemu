@@ -2372,11 +2372,22 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
       p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_MULTI_TENANT_ALLOW_TENANTS;
     }
   }
+  const femu_json_val_t *tenants = member(a, "tenants");
+  if (tenants != NULL && tenants->kind != FEMU_JSON_NULL) {
+    femu_arena_t *owned = auth_arena(c);
+    if (owned == NULL) return cfg_fail(c, "auth.tenants: out of memory");
+    char tn_err[512];
+    tn_err[0] = '\0';
+    if (!femu_auth_parse_tenant_seeds(tenants, p, owned, scratch, &p->auth_tenant_seeds,
+                                      &p->auth_tenant_seed_count, tn_err, sizeof(tn_err))) {
+      return cfg_fail(c, "%s", tn_err[0] != '\0' ? tn_err : "auth.tenants: invalid");
+    }
+  }
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
                                        "tenantIdFormat", "allowUnsignedCustomTokens", "allowUnsignedIdTokens",
                                        "customTokenSigners", "idpSigners", "idpAssertions", "signIn", "client",
                                        "configOverrides", "passwordPolicy", "passwordPolicyOverrides", "totp", "quota",
-                                       "quotaSimulation", "mfa", "authorizedDomains", "multiTenant",
+                                       "quotaSimulation", "mfa", "authorizedDomains", "multiTenant", "tenants",
                                        "forwardInboundCredentials", "blockingFunctions", "logActionCodes"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;

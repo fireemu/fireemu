@@ -4701,6 +4701,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   srv->services.has_grpc_fs_created_ns = true;
   srv->services.grpc_fs_created_ns = cfg->has_firestore_create_time ? cfg->firestore_create_time
                                                                      : femu_vclock_sample(&srv->clock, init_mono);
+  srv->services.auth_seed_clock_ns = start;
 
   if (!femu_auth_artifact_restore_project(&srv->services, &srv->scratch_arena, auth_settings)) {
     fprintf(stderr, "femu_cli up: cannot restore Auth artifact settings\n");
@@ -4715,6 +4716,12 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       return false;
     }
   }
+  if (!femu_auth_seed_tenants(&srv->services, &srv->services.auth_store, start, &srv->scratch_arena)) {
+    fprintf(stderr, "femu_cli up: cannot seed Auth tenants\n");
+    femu_server_destroy(srv);
+    return false;
+  }
+  femu_arena_reset_state(&srv->scratch_arena);
 
   if (!femu_event_loop_init(&srv->loop)) {
     femu_server_destroy(srv);

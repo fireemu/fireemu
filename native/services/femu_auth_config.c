@@ -1,5 +1,6 @@
 #include "femu_auth_domain.h"
 #include "femu_auth_quota.h"
+#include "femu_auth_tenant_seed.h"
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_settings.h"
 #include "femu_auth_settings_pal.h"
@@ -1022,7 +1023,7 @@ bool femu_auth_seed_session_config_for(const femu_services_t *svc, femu_slice_t 
   femu_slice_t stored;
   bool has_src_doc = femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &stored);
   bool ov_perms = cfg_ov != NULL && cfg_ov->has_client_permissions;
-  if (!has_src_doc && !ov_perms && pw_ov == NULL) return true;
+  if (!has_src_doc && !ov_perms && pw_ov == NULL && svc->profile.auth_tenant_seed_count == 0U) return true;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return false;
   bool ok = true;
@@ -1053,6 +1054,9 @@ bool femu_auth_seed_session_config_for(const femu_services_t *svc, femu_slice_t 
     femu_slice_t text = cj_text(&arena, doc);
     ok = !arena.allocation_failed && text.ptr != NULL &&
          femu_btree_upsert(store, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
+  }
+  if (ok && svc->profile.auth_tenant_seed_count > 0U) {
+    ok = femu_auth_seed_tenants(svc, store, svc->auth_seed_clock_ns, &arena);
   }
   femu_arena_destroy(&arena);
   return ok;
@@ -4254,7 +4258,7 @@ bool auth_config_tenant_write(const femu_json_val_t *current,
     const femu_json_val_t *stored = NULL, *time = NULL, *options = NULL;
     if (!cj_is_null(written)) {
       cfg_policy_t policy;
-      if (!cfg_policy_from_json(written, strict, &policy, &e)) return cfg_reply_err(&e, arena, AUTH_OUT);
+      if (!cfg_policy_from_json(written, false, &policy, &e)) return cfg_reply_err(&e, arena, AUTH_OUT);
       stored = cfg_policy_json(arena, &policy);
       char buf[FEMU_RFC3339_MAX_BYTES];
       size_t len = 0U;
@@ -4262,7 +4266,7 @@ bool auth_config_tenant_write(const femu_json_val_t *current,
         time = cj_str(arena, femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)buf, len)));
       }
       options = cfg_tenant_policy_options(arena, written);
-      if (stored == NULL) return auth_reply_oom(arena, AUTH_OUT);
+      if (stored == NULL || arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
     }
     doc = cj_setc(arena, doc, "passwordPolicyConfig", stored);
     doc = cj_setc(arena, doc, "_policyTime", time);
@@ -4271,6 +4275,178 @@ bool auth_config_tenant_write(const femu_json_val_t *current,
   if (doc == NULL) return auth_reply_oom(arena, AUTH_OUT);
   *out_doc = doc;
   return false;
+}
+
+static bool cfg_tenant_id_matches_generated(femu_slice_t id, femu_slice_t display_name) {
+  if (id.len != display_name.len + 6U) return false;
+  if (display_name.len > 0U && memcmp(id.ptr, display_name.ptr, display_name.len) != 0) return false;
+  if (id.ptr[display_name.len] != (uint8_t)'-') return false;
+  for (size_t i = 0U; i < 5U; i++) {
+    if (!femu_auth_tenant_gen_suffix_byte_ok(id.ptr[display_name.len + 1U + i])) return false;
+  }
+  return true;
+}
+
+static bool cfg_tenant_id_is_readable(femu_slice_t id) {
+  if (!femu_auth_tenant_readable_id_len_ok(id.len)) return false;
+  if (!femu_auth_tenant_readable_id_first_ok(id.ptr[0])) return false;
+  for (size_t i = 0U; i < id.len; i++) {
+    if (!femu_auth_tenant_readable_id_byte_ok(id.ptr[i])) return false;
+  }
+  return true;
+}
+
+static bool cfg_slice_eq_ascii_ci(femu_slice_t a, femu_slice_t b) {
+  if (a.len != b.len) return false;
+  for (size_t i = 0U; i < a.len; i++) {
+    if (femu_auth_tenant_ascii_lower(a.ptr[i]) != femu_auth_tenant_ascii_lower(b.ptr[i])) return false;
+  }
+  return true;
+}
+
+static femu_slice_t cfg_extract_error_msg(femu_slice_t resp_body, femu_arena_t *arena) {
+  femu_json_val_t parsed;
+  if (resp_body.len > 0U && femu_json_parse(resp_body, arena, &parsed) == FEMU_JSON_OK && parsed.kind == FEMU_JSON_OBJECT) {
+    const femu_json_val_t *err_obj = cj_get(&parsed, "error");
+    const femu_json_val_t *msg = cj_get(err_obj, "message");
+    if (msg != NULL && msg->kind == FEMU_JSON_STRING && msg->u.str_val.len > 0U) {
+      return msg->u.str_val;
+    }
+  }
+  return CFG_S("refused");
+}
+
+bool femu_auth_parse_tenant_seeds(const femu_json_val_t *value,
+                                  const femu_profile_t *profile,
+                                  femu_arena_t *out_arena,
+                                  femu_arena_t *scratch,
+                                  const femu_auth_tenant_seed_t **out_seeds,
+                                  size_t *out_count,
+                                  char *err,
+                                  size_t err_cap) {
+  *out_seeds = NULL;
+  *out_count = 0U;
+  if (value == NULL || value->kind == FEMU_JSON_NULL) return true;
+  if (value->kind != FEMU_JSON_ARRAY) {
+    (void)snprintf(err, err_cap, "auth.tenants must be an array");
+    return false;
+  }
+  size_t count = value->u.array_val.count;
+  if (count == 0U) return true;
+  femu_auth_tenant_seed_t *rows =
+      (femu_auth_tenant_seed_t *)femu_arena_alloc(out_arena, count * sizeof(*rows));
+  if (rows == NULL) {
+    (void)snprintf(err, err_cap, "out of memory");
+    return false;
+  }
+  bool strict = profile->kind == FEMU_PROFILE_STRICT;
+  for (size_t i = 0U; i < count; i++) {
+    const femu_json_val_t *entry = &value->u.array_val.items[i];
+    if (entry->kind != FEMU_JSON_OBJECT) {
+      (void)snprintf(err, err_cap, "auth.tenants[%zu]: a tenant is an object", i);
+      return false;
+    }
+    const femu_json_val_t *jid = cj_get(entry, "tenantId");
+    if (jid == NULL || jid->kind != FEMU_JSON_STRING) {
+      (void)snprintf(err, err_cap, "auth.tenants[%zu]: tenantId is required, a string", i);
+      return false;
+    }
+    femu_slice_t id = jid->u.str_val;
+    const femu_json_val_t *members = cj_setc(scratch, entry, "tenantId", NULL);
+    if (members == NULL) {
+      (void)snprintf(err, err_cap, "out of memory");
+      return false;
+    }
+    cfg_err_t ce;
+    memset(&ce, 0, sizeof(ce));
+    const femu_json_val_t *parsed = NULL;
+    if (!cfg_check(members, &kKTenant, CFG_S("tenant"), scratch, &parsed, &ce)) {
+      femu_slice_t m = ce.message.len > 0U ? ce.message : CFG_S("refused");
+      (void)snprintf(err, err_cap, "auth.tenants[%zu]: %.*s", i, (int)m.len, (const char *)m.ptr);
+      return false;
+    }
+    if (parsed == NULL) parsed = cj_obj(scratch);
+    const femu_json_val_t *jdn = cj_get(parsed, "displayName");
+    const char *dn_refusal = cfg_tenant_name_refusal(jdn);
+    if (dn_refusal != NULL) {
+      (void)snprintf(err, err_cap, "auth.tenants[%zu]: %s", i, dn_refusal);
+      return false;
+    }
+    femu_slice_t display_name = (jdn != NULL && jdn->kind == FEMU_JSON_STRING) ? jdn->u.str_val : femu_slice_from_bytes(NULL, 0U);
+    if (profile->auth_tenant_id_format_generated) {
+      if (!cfg_tenant_id_matches_generated(id, display_name)) {
+        char *qid = femu_services_debug_string(id);
+        char *qdn = femu_services_debug_string(display_name);
+        (void)snprintf(err, err_cap,
+                       "auth.tenants[%zu]: tenantId %s is not the display name %s, a hyphen and five characters of a-z and 0-9, "
+                       "as production generates one (auth.tenantIdFormat \"generated\"; \"readable\" accepts an id such as \"tenant-a\")",
+                       i, qid ? qid : "\"\"", qdn ? qdn : "\"\"");
+        free(qid);
+        free(qdn);
+        return false;
+      }
+    } else {
+      if (!cfg_tenant_id_is_readable(id)) {
+        char *qid = femu_services_debug_string(id);
+        (void)snprintf(err, err_cap,
+                       "auth.tenants[%zu]: tenantId %s must start with a letter and hold only letters, digits and hyphens, at most 63 characters",
+                       i, qid ? qid : "\"\"");
+        free(qid);
+        return false;
+      }
+    }
+    femu_slice_t members_json = cj_text(scratch, members);
+    femu_slice_t raw_json = cj_text(scratch, entry);
+    if (members_json.ptr == NULL || raw_json.ptr == NULL) {
+      (void)snprintf(err, err_cap, "out of memory");
+      return false;
+    }
+    femu_http1_req_t fake_req;
+    memset(&fake_req, 0, sizeof(fake_req));
+    fake_req.method = CFG_S("POST");
+    fake_req.body = members_json;
+    const femu_json_val_t *doc_out = NULL;
+    uint16_t status = 0U;
+    const char *reason = NULL;
+    const char *ct = NULL;
+    femu_slice_t resp_body = femu_slice_from_bytes(NULL, 0U);
+    if (auth_config_tenant_write(NULL, &fake_req, NULL, true, strict, (femu_i128_t){0, 0}, scratch, &doc_out, &status,
+                                 &reason, &ct, &resp_body)) {
+      femu_slice_t m = cfg_extract_error_msg(resp_body, scratch);
+      (void)snprintf(err, err_cap, "auth.tenants[%zu]: %.*s", i, (int)m.len, (const char *)m.ptr);
+      return false;
+    }
+    for (size_t j = 0U; j < i; j++) {
+      if (cfg_slice_eq_ascii_ci(rows[j].id, id)) {
+        char *qid = femu_services_debug_string(id);
+        (void)snprintf(err, err_cap,
+                       "auth.tenants[%zu]: tenantId %s repeats an earlier entry (ids are compared ignoring case)",
+                       i, qid ? qid : "\"\"");
+        free(qid);
+        return false;
+      }
+    }
+    rows[i].id = femu_svc_arena_dup(out_arena, id);
+    rows[i].body_json = femu_svc_arena_dup(out_arena, members_json);
+    rows[i].raw_doc_json = femu_svc_arena_dup(out_arena, raw_json);
+    if ((id.len > 0U && rows[i].id.ptr == NULL) ||
+        (members_json.len > 0U && rows[i].body_json.ptr == NULL) ||
+        (raw_json.len > 0U && rows[i].raw_doc_json.ptr == NULL)) {
+      (void)snprintf(err, err_cap, "out of memory");
+      return false;
+    }
+  }
+  bool emulator = profile->kind == FEMU_PROFILE_EMULATOR;
+  bool effective_allow = femu_profile_effective_allow_tenants(profile) == FEMU_TRISTATE_TRUE;
+  if (!femu_auth_tenants_allow_ok(emulator, count, effective_allow)) {
+    (void)snprintf(err, err_cap,
+                   "auth.tenants needs auth.multiTenant.allowTenants: true under the strict profile with productionExact "
+                   "(or with the switch declared off): production creates tenants only in a project that allows them");
+    return false;
+  }
+  *out_seeds = rows;
+  *out_count = count;
+  return true;
 }
 
 /* The tenant's password policy as production answers it: one `schemaVersion: 1` per version, the time it was

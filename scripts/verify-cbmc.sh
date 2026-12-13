@@ -585,6 +585,7 @@ harness verification/cbmc/verify_fs_rest_transaction.c proof_fs_rest_transaction
 harness verification/cbmc/verify_wc_resume_policy.c proof_wc_resume_action 0 "" "--unwind 2"
 harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cursor 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cover 0 "" "--unwind 5 --unsigned-overflow-check"
+harness verification/cbmc/verify_auth_tenant_seed.c proof_auth_tenant_seed 0 "" ""
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
 if [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then

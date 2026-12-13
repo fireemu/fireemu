@@ -399,6 +399,7 @@ typedef struct {
   femu_i128_t fs_created_ns;
   bool has_grpc_fs_created_ns;
   femu_i128_t grpc_fs_created_ns;
+  femu_i128_t auth_seed_clock_ns;
   femu_tx_entry_t txs[FEMU_MAX_ACTIVE_TX];
   /* Lock contention handshake with the server, for the request being dispatched: the server sets
    * `tx_wait_owner` (`0` = the request cannot wait, so no wait record is kept) and clears
@@ -512,6 +513,18 @@ bool femu_auth_parse_authorized_domains_seed(const femu_json_val_t *value,
                                              const femu_slice_t **out_domains,
                                              size_t *out_count,
                                              femu_slice_t *out_err);
+bool femu_auth_parse_tenant_seeds(const femu_json_val_t *value,
+                                  const femu_profile_t *profile,
+                                  femu_arena_t *out_arena,
+                                  femu_arena_t *scratch,
+                                  const femu_auth_tenant_seed_t **out_seeds,
+                                  size_t *out_count,
+                                  char *err,
+                                  size_t err_cap);
+bool femu_auth_seed_tenants(const femu_services_t *svc,
+                            femu_cow_btree_t *store,
+                            femu_i128_t now,
+                            femu_arena_t *arena);
 bool femu_auth_seed_session_config_for(const femu_services_t *svc, femu_slice_t project, femu_cow_btree_t *store);
 bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t *store);
 
