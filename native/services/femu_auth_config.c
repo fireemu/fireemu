@@ -647,8 +647,9 @@ static const femu_json_val_t *cfg_seed_doc_ex(const femu_services_t *svc, femu_a
     if (members == NULL) return NULL;
   }
   const femu_json_val_t *doc = members == NULL ? cj_obj(arena) : cj_setc(arena, NULL, "members", members);
+  femu_slice_t active_proj = svc->auth_active_project.len > 0U ? svc->auth_active_project : svc->project_id;
   const femu_auth_config_override_t *proj_cfg_ov =
-      cfg_find_config_override(&svc->profile, svc->auth_active_project, femu_slice_from_bytes(NULL, 0U));
+      cfg_find_config_override(&svc->profile, active_proj, femu_slice_from_bytes(NULL, 0U));
   if (proj_cfg_ov != NULL && proj_cfg_ov->has_client_permissions) {
     doc = cfg_write_permissions(arena, doc, proj_cfg_ov->disabled_user_signup, proj_cfg_ov->disabled_user_deletion);
   } else if (svc->profile.auth_client_permissions_explicit) {
@@ -711,7 +712,7 @@ static const femu_json_val_t *cfg_seed_doc_ex(const femu_services_t *svc, femu_a
     if (arena->allocation_failed) return NULL;
   }
   const femu_auth_pw_override_t *proj_pw_ov =
-      cfg_find_pw_override(p, svc->auth_active_project, femu_slice_from_bytes(NULL, 0U));
+      cfg_find_pw_override(p, active_proj, femu_slice_from_bytes(NULL, 0U));
   if (include_signin && proj_pw_ov != NULL) {
     const femu_json_val_t *pol = cfg_seed_pw_policy_obj_json(arena, &proj_pw_ov->policy);
     if (pol == NULL) return NULL;
@@ -789,8 +790,9 @@ auth_project_config_t auth_load_project_config(const femu_services_t *svc) {
     config.allow_duplicate_emails = stored.ptr[0] == (uint8_t)'1';
     config.improved_email_privacy = stored.ptr[1] == (uint8_t)'1';
   } else {
+    femu_slice_t active_proj = svc->auth_active_project.len > 0U ? svc->auth_active_project : svc->project_id;
     const femu_auth_config_override_t *ov =
-        cfg_find_config_override(&svc->profile, svc->auth_active_project, femu_slice_from_bytes(NULL, 0U));
+        cfg_find_config_override(&svc->profile, active_proj, femu_slice_from_bytes(NULL, 0U));
     if (ov != NULL && ov->has_improved_email_privacy) {
       config.improved_email_privacy = ov->improved_email_privacy;
     }
@@ -1113,8 +1115,9 @@ auth_sign_in_switches_t auth_load_sign_in_switches(const femu_services_t *svc, f
   if (!femu_btree_get(&svc->auth_store, femu_slice_from_cstr(kAuthDocKey), &stored)) {
     const femu_profile_t *p = &svc->profile;
     bool use_signin = !svc->auth_named_project_active;
+    femu_slice_t active_proj = svc->auth_active_project.len > 0U ? svc->auth_active_project : svc->project_id;
     const femu_auth_config_override_t *proj_ov =
-        cfg_find_config_override(p, svc->auth_active_project, femu_slice_from_bytes(NULL, 0U));
+        cfg_find_config_override(p, active_proj, femu_slice_from_bytes(NULL, 0U));
     bool dis_signup = (proj_ov != NULL && proj_ov->has_client_permissions)
                           ? proj_ov->disabled_user_signup
                           : (p->auth_client_permissions_explicit && p->auth_disable_user_signup);
@@ -4587,73 +4590,35 @@ const femu_json_val_t *auth_config_apply_tenant_overrides(const femu_services_t 
                                                           femu_slice_t project, femu_slice_t tenant_id,
                                                           const femu_json_val_t *doc, femu_arena_t *arena) {
   if (doc == NULL) return NULL;
-  const femu_cow_btree_t *parent_store = store != NULL ? store : &svc->auth_store;
-  const femu_auth_config_override_t *proj_ov =
-      cfg_find_config_override(&svc->profile, project, femu_slice_from_bytes(NULL, 0U));
-  const femu_auth_config_override_t *cfg_ov = cfg_find_config_override(&svc->profile, project, tenant_id);
-
-  /* Resolve parent's live client permissions from `parent_store` (fallback to `project` override / root profile). */
-  bool parent_signup = (proj_ov != NULL && proj_ov->has_client_permissions)
-                           ? proj_ov->disabled_user_signup
-                           : (svc->profile.auth_client_permissions_explicit && svc->profile.auth_disable_user_signup);
-  bool parent_del = (proj_ov != NULL && proj_ov->has_client_permissions)
-                        ? proj_ov->disabled_user_deletion
-                        : (svc->profile.auth_client_permissions_explicit && svc->profile.auth_disable_user_deletion);
-  femu_slice_t doc_raw;
-  if (femu_btree_get(parent_store, femu_slice_from_cstr(kAuthDocKey), &doc_raw)) {
-    femu_slice_t copy = femu_svc_arena_dup(arena, doc_raw);
-    femu_json_val_t *parsed = cj_new(arena, FEMU_JSON_OBJECT);
-    if (copy.ptr == NULL || parsed == NULL || femu_json_parse(copy, arena, parsed) != FEMU_JSON_OK ||
-        parsed->kind != FEMU_JSON_OBJECT || arena->allocation_failed) {
-      return NULL;
+  /* Reference `prepare_tenant_create` (`identity_toolkit.rs:9088-9103`): under strict, a tenant create/seed writes
+   * `disabledUserSignup`, `disabledUserDeletion` and `enableImprovedEmailPrivacy` as sent or false (never inheriting
+   * project settings or startup `configOverrides`); under emulator, `improvedEmailPrivacy` follows the project /
+   * tenant override when omitted. `passwordPolicyOverrides` applies under either profile when omitted. */
+  if (svc->profile.kind == FEMU_PROFILE_EMULATOR) {
+    const femu_cow_btree_t *parent_store = store != NULL ? store : &svc->auth_store;
+    const femu_auth_config_override_t *proj_ov =
+        cfg_find_config_override(&svc->profile, project, femu_slice_from_bytes(NULL, 0U));
+    const femu_auth_config_override_t *cfg_ov = cfg_find_config_override(&svc->profile, project, tenant_id);
+    bool parent_privacy = (proj_ov != NULL && proj_ov->has_improved_email_privacy)
+                              ? proj_ov->improved_email_privacy
+                              : svc->profile.auth_improved_email_privacy;
+    femu_slice_t flags_raw;
+    if (femu_btree_get(parent_store, femu_slice_from_cstr(kAuthConfigKey), &flags_raw) && flags_raw.len == 2U) {
+      parent_privacy = flags_raw.ptr[1] == (uint8_t)'1';
     }
-    const femu_json_val_t *pperm = cj_get(parsed, "permissions");
-    const femu_json_val_t *psu = cj_get(pperm, "disabledUserSignup");
-    const femu_json_val_t *pde = cj_get(pperm, "disabledUserDeletion");
-    parent_signup = psu != NULL && psu->kind == FEMU_JSON_BOOL && psu->u.bool_val;
-    parent_del = pde != NULL && pde->kind == FEMU_JSON_BOOL && pde->u.bool_val;
-  }
-
-  /* Resolve parent's live improvedEmailPrivacy from `parent_store` (fallback to `project` override / root profile). */
-  bool parent_privacy = (proj_ov != NULL && proj_ov->has_improved_email_privacy)
-                            ? proj_ov->improved_email_privacy
-                            : svc->profile.auth_improved_email_privacy;
-  femu_slice_t flags_raw;
-  if (femu_btree_get(parent_store, femu_slice_from_cstr(kAuthConfigKey), &flags_raw) && flags_raw.len == 2U) {
-    parent_privacy = flags_raw.ptr[1] == (uint8_t)'1';
-  }
-
-  bool eff_signup = (cfg_ov != NULL && cfg_ov->has_client_permissions) ? cfg_ov->disabled_user_signup : parent_signup;
-  bool eff_del = (cfg_ov != NULL && cfg_ov->has_client_permissions) ? cfg_ov->disabled_user_deletion : parent_del;
-  if ((cfg_ov != NULL && cfg_ov->has_client_permissions) || eff_signup || eff_del) {
-    const femu_json_val_t *client = cj_get(doc, "client");
-    const femu_json_val_t *perm = cj_get(client, "permissions");
-    const femu_json_val_t *p = cj_is_obj(perm) ? perm : cj_obj(arena);
-    if (cj_is_null(cj_get(p, "disabledUserSignup"))) {
-      p = cj_setc(arena, p, "disabledUserSignup", cj_bool(arena, eff_signup));
-    }
-    if (cj_is_null(cj_get(p, "disabledUserDeletion"))) {
-      p = cj_setc(arena, p, "disabledUserDeletion", cj_bool(arena, eff_del));
-    }
-    const femu_json_val_t *new_client = cj_setc(arena, cj_is_obj(client) ? client : cj_obj(arena), "permissions", p);
-    doc = cj_setc(arena, doc, "client", new_client);
-    if (eff_signup || eff_del) {
-      doc = cj_setc(arena, doc, "_clientWritten", cj_bool(arena, true));
-    }
-    if (doc == NULL || arena->allocation_failed) return NULL;
-  }
-  bool eff_privacy = (cfg_ov != NULL && cfg_ov->has_improved_email_privacy) ? cfg_ov->improved_email_privacy
-                                                                            : parent_privacy;
-  if ((cfg_ov != NULL && cfg_ov->has_improved_email_privacy) || eff_privacy) {
-    const femu_json_val_t *epc = cj_get(doc, "emailPrivacyConfig");
-    if (cj_is_null(cj_get(epc, "enableImprovedEmailPrivacy"))) {
-      const femu_json_val_t *new_epc = cj_setc(arena, cj_is_obj(epc) ? epc : cj_obj(arena),
-                                               "enableImprovedEmailPrivacy", cj_bool(arena, eff_privacy));
-      doc = cj_setc(arena, doc, "emailPrivacyConfig", new_epc);
-      if (eff_privacy) {
-        doc = cj_setc(arena, doc, "_privacyWritten", cj_bool(arena, true));
+    bool eff_privacy = (cfg_ov != NULL && cfg_ov->has_improved_email_privacy) ? cfg_ov->improved_email_privacy
+                                                                              : parent_privacy;
+    if ((cfg_ov != NULL && cfg_ov->has_improved_email_privacy) || eff_privacy) {
+      const femu_json_val_t *epc = cj_get(doc, "emailPrivacyConfig");
+      if (cj_is_null(cj_get(epc, "enableImprovedEmailPrivacy"))) {
+        const femu_json_val_t *new_epc = cj_setc(arena, cj_is_obj(epc) ? epc : cj_obj(arena),
+                                                 "enableImprovedEmailPrivacy", cj_bool(arena, eff_privacy));
+        doc = cj_setc(arena, doc, "emailPrivacyConfig", new_epc);
+        if (eff_privacy) {
+          doc = cj_setc(arena, doc, "_privacyWritten", cj_bool(arena, true));
+        }
+        if (doc == NULL || arena->allocation_failed) return NULL;
       }
-      if (doc == NULL || arena->allocation_failed) return NULL;
     }
   }
   const femu_auth_pw_override_t *pw_ov = cfg_find_pw_override(&svc->profile, project, tenant_id);

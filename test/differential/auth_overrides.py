@@ -191,6 +191,9 @@ def probe_runtime(binary: Path, workdir: Path) -> dict:
         "auth": {
             "multiTenant": {"allowTenants": True},
             "tenantIdFormat": "readable",
+            "tenants": [
+                {"tenantId": "acme-1", "displayName": "acme", "allowPasswordSignup": True},
+            ],
             "configOverrides": [
                 {
                     "projectId": PROJECT,
@@ -263,11 +266,10 @@ def probe_runtime(binary: Path, workdir: Path) -> dict:
         st_ok, _ = http_json(port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake-key",
                              {"email": "b@example.com", "password": "Uppercase12"})
 
-        # 5. Create tenant `acme-1` (first readable tenant for displayName "acme") and verify tenant overrides.
+        # 5. Verify seeded tenant `acme-1` gets tenant-level configOverrides + passwordPolicyOverrides.
         st_tn, tn_body = http_json(
-            port, "POST",
-            f"/identitytoolkit.googleapis.com/v2/projects/{PROJECT}/tenants",
-            {"displayName": "acme", "allowPasswordSignup": True},
+            port, "GET",
+            f"/identitytoolkit.googleapis.com/v2/projects/{PROJECT}/tenants/acme-1",
             headers=owner,
         )
         tn_id = (tn_body.get("name") or "").rsplit("/", 1)[-1]

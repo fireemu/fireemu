@@ -80,17 +80,17 @@ case "$mode" in
       fi
     fi
     if [ -z "$fcc" ]; then
+      printf '%s\n' 'int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { (void)d; (void)n; return 0; }' > "$out/.probe.c"
       for cand in "${FEMU_TF_CC:-$HOME/work/targeted-fuzzing/bin/tf-cc}" \
                   /opt/homebrew/opt/llvm/bin/clang /opt/homebrew/opt/llvm@*/bin/clang /usr/local/opt/llvm/bin/clang \
                   "$(command -v clang 2>/dev/null || true)"; do
         if [ -n "$cand" ] && [ -x "$cand" ] && \
-           echo 'int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n) { (void)d; (void)n; return 0; }' | \
-             "$cand" $sysroot_flags -x c -fsanitize=fuzzer - -o "$out/.probe" 2>/dev/null; then
+           "$cand" $sysroot_flags -fsanitize=fuzzer "$out/.probe.c" -o "$out/.probe" 2>/dev/null; then
           fcc=$cand
           break
         fi
       done
-      rm -f "$out/.probe"
+      rm -f "$out/.probe" "$out/.probe.c"
     fi
     if [ -z "$fcc" ]; then
       echo "No clang with the libFuzzer runtime found (brew install llvm, or set FEMU_FUZZ_CC)." >&2
