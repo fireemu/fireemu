@@ -1190,6 +1190,15 @@ static bool idp_copy_prefix_and_seq(const femu_cow_btree_t *src, femu_cow_btree_
   return true;
 }
 
+bool auth_oidc_and_didp_config_drop(femu_cow_btree_t *staged) {
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 2048U)) return false;
+  bool ok = idp_clear_prefix(staged, kKeyPrefix, kKeyEnd, kSeqKey, &arena) &&
+            idp_clear_prefix(staged, "didp/", "didp0", "didpseq", &arena);
+  femu_arena_destroy(&arena);
+  return ok;
+}
+
 bool auth_oidc_and_didp_config_copy(const femu_cow_btree_t *source, femu_cow_btree_t *staged) {
   return idp_copy_prefix_and_seq(source, staged, kKeyPrefix, kKeyEnd, kSeqKey) &&
          idp_copy_prefix_and_seq(source, staged, "didp/", "didp0", "didpseq");

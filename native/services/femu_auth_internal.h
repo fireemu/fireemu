@@ -40,6 +40,7 @@ bool femu_auth_public_route(femu_services_t *svc,
                             const char **out_reason,
                             const char **out_content_type,
                             femu_slice_t *out_body);
+bool auth_oidc_and_didp_config_drop(femu_cow_btree_t *staged);
 bool auth_oidc_and_didp_config_copy(const femu_cow_btree_t *source, femu_cow_btree_t *staged);
 bool femu_auth_providers_route(femu_services_t *svc,
                                const femu_http1_req_t *req,

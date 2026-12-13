@@ -4716,7 +4716,8 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       return false;
     }
   }
-  if (!femu_auth_seed_tenants(&srv->services, &srv->services.auth_store, start, &srv->scratch_arena)) {
+  if (!femu_auth_seed_tenants(&srv->services, srv->services.project_id, &srv->services.auth_store, start,
+                              &srv->scratch_arena)) {
     fprintf(stderr, "femu_cli up: cannot seed Auth tenants\n");
     femu_server_destroy(srv);
     return false;

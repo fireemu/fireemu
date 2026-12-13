@@ -5606,6 +5606,9 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
   if (auth_batch_has_prefix(key, femu_slice_from_cstr("phone/")) || auth_batch_has_prefix(key, femu_slice_from_cstr("phoneown/")) ||
       auth_batch_has_prefix(key, femu_slice_from_cstr("email/")) || auth_batch_has_prefix(key, femu_slice_from_cstr("emailown/")) ||
       auth_batch_has_prefix(key, femu_slice_from_cstr("idp/")) || auth_batch_has_prefix(key, femu_slice_from_cstr("idpown/")) ||
+      auth_batch_has_prefix(key, femu_slice_from_cstr("oidc/")) || femu_slice_eq(key, femu_slice_from_cstr("oidcseq")) ||
+      auth_batch_has_prefix(key, femu_slice_from_cstr("saml/")) || femu_slice_eq(key, femu_slice_from_cstr("samlseq")) ||
+      auth_batch_has_prefix(key, femu_slice_from_cstr("didp/")) || femu_slice_eq(key, femu_slice_from_cstr("didpseq")) ||
       femu_slice_eq(key, femu_slice_from_cstr(kAuthEmailOwnerSeq)) || auth_artifact_is_project_config_key(key)) return true;
   if (!auth_batch_has_prefix(key, femu_slice_from_cstr("uid/"))) {
     export->error = auth_batch_has_prefix(key, femu_slice_from_cstr("cfg/"))

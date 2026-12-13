@@ -622,7 +622,7 @@ bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t
   /* Daemon checkpoints may still hold older SAML rows. The live collection wins on restore or reset. */
   bool ok = e == FEMU_STORE_OK && tn_write_history(&before, out_next) &&
             auth_saml_config_drop(out_next) && auth_saml_config_copy(&before, out_next) &&
-            auth_oidc_and_didp_config_copy(&before, out_next) &&
+            auth_oidc_and_didp_config_drop(out_next) && auth_oidc_and_didp_config_copy(&before, out_next) &&
             (checkpoint == NULL || auth_tenant_restore_saml(&before, out_next));
   femu_btree_destroy(&before);
   if (!ok) femu_btree_destroy(out_next);
@@ -700,6 +700,7 @@ static bool tn_delete(femu_services_t *svc, femu_slice_t id, uint64_t inc, femu_
 }
 
 bool femu_auth_seed_tenants(const femu_services_t *svc,
+                            femu_slice_t project,
                             femu_cow_btree_t *store,
                             femu_i128_t now,
                             femu_arena_t *arena) {
@@ -707,6 +708,7 @@ bool femu_auth_seed_tenants(const femu_services_t *svc,
   size_t count = svc->profile.auth_tenant_seed_count;
   if (count == 0U || svc->profile.auth_tenant_seeds == NULL) return true;
   bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  femu_slice_t target_project = project.len > 0U ? project : svc->project_id;
   femu_cow_btree_t staged;
   femu_btree_fork_view(store, &staged);
   for (size_t i = 0U; i < count; i++) {
@@ -736,18 +738,13 @@ bool femu_auth_seed_tenants(const femu_services_t *svc,
       femu_btree_destroy(&staged);
       return false;
     }
-    femu_slice_t proj = svc->auth_active_project.len > 0U ? svc->auth_active_project : svc->project_id;
-    doc = auth_config_apply_tenant_overrides(svc, proj, seed->id, doc, arena);
+    doc = auth_config_apply_tenant_overrides(svc, target_project, seed->id, doc, arena);
     if (doc == NULL || arena->allocation_failed) {
       femu_btree_destroy(&staged);
       return false;
     }
+    /* Fixed-ID tenant seeds do not consume `tseq` (`next_tenant_id`, Rust store.rs:9055-9062). */
     uint64_t inc = 1ULL;
-    femu_slice_t seq_raw;
-    if (femu_btree_get(&staged, femu_slice_from_cstr(kSeqKey), &seq_raw)) {
-      uint64_t cur = 0ULL;
-      if (tn_parse_u64(seq_raw, &cur, NULL) && cur > 0ULL) inc = cur;
-    }
     uint64_t gone_inc = 0ULL;
     if (tn_gone(&staged, seed->id, arena, &gone_inc)) {
       if (gone_inc >= inc) inc = gone_inc + 1ULL;
@@ -757,15 +754,7 @@ bool femu_auth_seed_tenants(const femu_services_t *svc,
         return false;
       }
     }
-    if (arena->allocation_failed) {
-      femu_btree_destroy(&staged);
-      return false;
-    }
-    char next_seq[24];
-    int n = snprintf(next_seq, sizeof(next_seq), "%" PRIu64, (uint64_t)(inc + 1ULL));
-    if (!tn_store_record(&staged, seed->id, inc, doc, arena) || arena->allocation_failed ||
-        femu_btree_upsert(&staged, femu_slice_from_cstr(kSeqKey),
-                          femu_slice_from_bytes((const uint8_t *)next_seq, (size_t)n), NULL) != FEMU_STORE_OK) {
+    if (arena->allocation_failed || !tn_store_record(&staged, seed->id, inc, doc, arena) || arena->allocation_failed) {
       femu_btree_destroy(&staged);
       return false;
     }

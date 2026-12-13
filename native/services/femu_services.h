@@ -522,6 +522,7 @@ bool femu_auth_parse_tenant_seeds(const femu_json_val_t *value,
                                   char *err,
                                   size_t err_cap);
 bool femu_auth_seed_tenants(const femu_services_t *svc,
+                            femu_slice_t project,
                             femu_cow_btree_t *store,
                             femu_i128_t now,
                             femu_arena_t *arena);

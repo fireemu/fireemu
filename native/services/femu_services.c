@@ -1002,7 +1002,7 @@ bool femu_services_reset_all(femu_services_t *svc) {
       femu_btree_destroy(&auth_next);
       return false;
     }
-    bool seeded = femu_auth_seed_tenants(svc, &auth_next, svc->auth_seed_clock_ns, &seed_arena) &&
+    bool seeded = femu_auth_seed_tenants(svc, svc->project_id, &auth_next, svc->auth_seed_clock_ns, &seed_arena) &&
                   femu_auth_seed_providers(svc, &auth_next, &seed_arena);
     femu_arena_destroy(&seed_arena);
     if (!seeded) {
