@@ -121,7 +121,7 @@ static void only_report(only_diagnostic_t diagnostic, const char *format, ...) {
   va_end(args);
 }
 
-static femu_slice_t only_trim(const char *start, const char *end) {
+femu_slice_t femu_cli_trim(const char *start, const char *end) {
   const uint8_t *text = (const uint8_t *)start;
   size_t len = (size_t)(end - start);
   size_t first = len, last = len;
@@ -219,7 +219,7 @@ static bool parse_selection(const char *only, femu_product_selection_t *out, onl
   for (;;) {
     const char *end = strchr(at, ',');
     if (end == NULL) end = at + strlen(at);
-    if (!only_select(only_trim(at, end), &pending, diagnostic)) return false;
+    if (!only_select(femu_cli_trim(at, end), &pending, diagnostic)) return false;
     if (*end == '\0') break;
     at = end + 1;
   }

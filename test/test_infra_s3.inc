@@ -420,14 +420,15 @@ static FEMU_TEST_NOINLINE void test_infra_s3_config_refusals(void) {
     CHECK(strstr(err, "s3-secret") == NULL);
     CHECK(cfg.pubsub_storage == NULL && cfg.pubsub_local_bearer_token == NULL && cfg.pubsub_project_numbers == NULL);
   }
-  /* The sections around the two keep being noted. */
+  /* Only unimplemented settings are noted. */
   femu_config_t cfg;
   char err[256], notes[4096];
-  CHECK(s3_parse("{\"schemaVersion\":1,\"eventarc\":{\"authentication\":1},\"hosting\":{\"cacheControl\":1},"
+  CHECK(!s3_parse("{\"schemaVersion\":1,\"eventarc\":{\"authentication\":1}}", &cfg, err, sizeof(err), NULL));
+  CHECK(s3_parse("{\"schemaVersion\":1,\"eventarc\":{\"authentication\":\"production\"},\"hosting\":{\"cacheControl\":1},"
                  "\"pubsub\":{},\"database\":{},\"trace\":{\"enabled\":true}}",
                  &cfg, err, sizeof(err), notes));
-  CHECK(strcmp(notes, "eventarc.authentication is not implemented by femu_cli and is ignored\n"
-                      "hosting.cacheControl is not implemented by femu_cli and is ignored\n"
+  CHECK(cfg.profile.eventarc_authentication_production);
+  CHECK(strcmp(notes, "hosting.cacheControl is not implemented by femu_cli and is ignored\n"
                       "trace.enabled is not implemented by femu_cli and is ignored\n") == 0);
   femu_config_destroy(&cfg);
 }

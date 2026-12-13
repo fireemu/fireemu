@@ -264,6 +264,7 @@ typedef struct {
   bool caller_times_clock;           /* `daemon.callerTimes`: `clock` (true) or `clockOrWall` */
   bool auth_idp_assertions_signed;   /* `auth.idpAssertions`: `signed` (true) or `fixture` */
   bool eventarc_authentication_production;
+  bool eventarc_from_credentials;
   bool listen_stream_lifetime_one_hour; /* `firestore.listenStreamLifetime`: `oneHour` (true) or `unlimited` */
   bool auth_tenant_id_format_generated; /* `auth.tenantIdFormat`: `generated` (true) or `readable` */
   bool pubsub_dead_letter_iam;

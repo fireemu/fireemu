@@ -10,6 +10,7 @@
 #include "femu_firestore_admin.h"
 #include "femu_services.h"
 #include "femu_slice.h"
+#include "femu_json.h"
 
 /* The Firebase project configuration (`firebase.json`), the part this build reads (reference
  * `crates/fireemu/src/config.rs` `apply_firebase_json` 3956 and `apply_firestore` 4172; `main.rs`
@@ -77,10 +78,16 @@ void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_fl
 /* Receives one note, without a prefix. */
 typedef void (*femu_firebase_json_note_fn_t)(void *ctx, const char *text);
 
+/* Validate a selected Hosting emulator separately so lint can report a skipped service. */
+bool femu_firebase_json_check_hosting(const femu_json_val_t *entry, bool allow, char *err, size_t cap);
+
 /* Parses `text` (a `firebase.json` document). On failure `err` holds the reference's message (`firebase.json: ...`
  * for a section, `<label>: ...` for the document as a whole) and `out` is cleared. A document carrying
  * `schemaVersion` is a canonical configuration and is refused, as the reference refuses it where a `firebase.json`
  * belongs. `note` may be `NULL`. */
+bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char *label, const char *base_dir,
+                                      femu_firebase_json_t *out, femu_firebase_json_note_fn_t note, void *note_ctx,
+                                      char *err, size_t err_cap);
 bool femu_firebase_json_parse(femu_slice_t text,
                               const char *label,
                               const char *base_dir,
@@ -96,6 +103,11 @@ bool femu_firebase_json_parse(femu_slice_t text,
 bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_firebase_json_t *fb, bool discovered,
                                         const char *requested, femu_slice_t configured, char *project, size_t project_cap,
                                         femu_storage_targets_t *targets, char *err, size_t err_cap);
+
+/* Resolve aliases and check selected Hosting and Storage targets without starting a listener. */
+bool femu_firebase_json_inspect_project(const char *path, const femu_firebase_json_t *fb, bool discovered,
+                                         const char *requested, femu_slice_t configured, const femu_json_val_t *hosting,
+                                         char *err, size_t err_cap);
 
 /* Reads and parses the file at `path`, joining its paths to the file's directory. */
 bool femu_firebase_json_load_network(const char *path, bool allow_non_loopback, femu_firebase_json_t *out,

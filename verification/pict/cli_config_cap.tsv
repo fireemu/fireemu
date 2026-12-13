@@ -1,0 +1,9 @@
+Format	Deny	Allow
+plain	off	none
+json	on	file
+json	on	none
+json	off	exact
+plain	on	exact
+json	off	prefix
+plain	on	prefix
+plain	off	file

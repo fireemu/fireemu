@@ -209,6 +209,7 @@ const char *femu_profile_development_default_source(const femu_profile_t *p, fem
   if (key == FEMU_DEVDEF_PUBSUB_DEAD_LETTER_AUTHORIZATION && p->pubsub_dead_letter_from_project_numbers) {
     return "derived from pubsub.projectNumbers";
   }
+  if (key == FEMU_DEVDEF_EVENTARC_AUTHENTICATION && p->eventarc_from_credentials) return "derived from eventarc.oauthCredentials";
   if (p->production_exact) return "productionExact";
   if (key == FEMU_DEVDEF_APPCHECK_DEBUG_TOKENS && p->appcheck_block) return "derived from the appCheck block";
   return "default";

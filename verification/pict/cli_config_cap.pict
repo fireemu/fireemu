@@ -1,0 +1,3 @@
+Format: plain, json
+Deny: off, on
+Allow: none, exact, prefix, file

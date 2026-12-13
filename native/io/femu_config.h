@@ -36,7 +36,7 @@ typedef struct {
 } femu_config_project_number_t;
 
 typedef struct {
-  femu_profile_t profile;
+  femu_profile_t profile; /* Includes resolved Eventarc authentication. Credential scopes are validated but not retained. */
 
   femu_slice_t auth_project; /* Owned by auth_arena. The selected ID is validated after alias resolution. */
   bool has_http_port, has_firestore_port, has_storage_port, has_functions_port;
@@ -145,6 +145,10 @@ char *femu_config_display_path(const char *path);
 /* Loads a CLI configuration and emits one diagnostic on failure. Pass both inspection arguments for config show. */
 bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
                           femu_arena_t *arena, femu_json_val_t *document);
+
+/* Inspect the same bytes whose open handle passed discovery checks. */
+bool femu_config_inspect_text(const char *path, femu_slice_t input, femu_config_t *out, femu_arena_t *arena,
+                              femu_json_val_t *document, const char *hint);
 
 void femu_config_destroy(femu_config_t *cfg);
 

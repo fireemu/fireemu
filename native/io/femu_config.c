@@ -313,9 +313,6 @@ static const char *const k_remote_config_keys[] = {"updateUser"};
 static const cfg_section_t k_sections_before_firestore[] = {
     {"limits", k_limits_keys, COUNT_OF(k_limits_keys)},
 };
-static const cfg_section_t k_sections_after_functions[] = {
-    {"eventarc", k_eventarc_keys, COUNT_OF(k_eventarc_keys)},
-};
 static const cfg_section_t k_sections_after_database[] = {
     {"hosting", k_hosting_keys, COUNT_OF(k_hosting_keys)},
     {"remoteConfig", k_remote_config_keys, COUNT_OF(k_remote_config_keys)},
@@ -2658,6 +2655,63 @@ static char *pubsub_copy(cfg_ctx_t *c, femu_slice_t s) {
   return copy;
 }
 
+static int compare_eventarc_scopes(const void *a, const void *b) {
+  return femu_slice_cmp(*(const femu_slice_t *)a, *(const femu_slice_t *)b);
+}
+
+static bool read_eventarc(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
+  const femu_json_val_t *section = member(root, "eventarc");
+  if (!section) return true;
+  const char *invalid = "eventarc.oauthCredentials must map lowercase SHA-256 digests to objects containing unique nonempty string scopes";
+  if (section->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s", invalid);
+  if (!check_known(c, "eventarc", section, k_eventarc_keys, COUNT_OF(k_eventarc_keys))) return false;
+  femu_profile_t *p = &c->cfg->profile;
+  bool strict = p->kind == FEMU_PROFILE_STRICT;
+  const femu_json_val_t *auth = member(section, "authentication");
+  if (auth) {
+    bool production = auth->kind == FEMU_JSON_STRING && femu_slice_eq(auth->u.str_val, femu_slice_from_cstr("production"));
+    if (!production && (auth->kind != FEMU_JSON_STRING || !femu_slice_eq(auth->u.str_val, femu_slice_from_cstr("permissive"))))
+      return cfg_fail(c, "eventarc.authentication must be \"permissive\" or \"production\"");
+    if (production && !strict) return cfg_fail(c, "eventarc.authentication \"production\" requires the strict profile");
+    p->eventarc_authentication_production = production;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_EVENTARC_AUTHENTICATION;
+  }
+  const femu_json_val_t *catalog = member(section, "oauthCredentials");
+  if (!catalog) return true;
+  if (strict) {
+    if (auth && !p->eventarc_authentication_production)
+      return cfg_fail(c, "eventarc.oauthCredentials requires eventarc.authentication \"production\"");
+    p->eventarc_authentication_production = true;
+    p->eventarc_from_credentials = !auth;
+  }
+  if (catalog->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s", invalid);
+  for (size_t i = 0; i < catalog->u.object_val.count; ++i) {
+    femu_slice_t digest = catalog->u.object_val.members[i].key;
+    const femu_json_val_t *entry = catalog->u.object_val.members[i].value;
+    if (digest.len != 64 || entry->kind != FEMU_JSON_OBJECT || entry->u.object_val.count != 1)
+      return cfg_fail(c, "%s", invalid);
+    for (size_t j = 0; j < digest.len; ++j) {
+      uint8_t ch = digest.ptr[j];
+      if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) return cfg_fail(c, "%s", invalid);
+    }
+    const femu_json_val_t *scopes = member(entry, "scopes");
+    if (!scopes || scopes->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "%s", invalid);
+    size_t n = scopes->u.array_val.count;
+    if (!n) continue;
+    femu_slice_t *names = femu_arena_alloc(arena, n * sizeof(*names));
+    if (!names) return cfg_fail(c, "out of memory");
+    for (size_t j = 0; j < n; ++j) {
+      const femu_json_val_t *scope = &scopes->u.array_val.items[j];
+      if (scope->kind != FEMU_JSON_STRING || !scope->u.str_val.len) return cfg_fail(c, "%s", invalid);
+      names[j] = scope->u.str_val;
+    }
+    qsort(names, n, sizeof(*names), compare_eventarc_scopes);
+    for (size_t j = 1; j < n; ++j)
+      if (femu_slice_eq(names[j - 1], names[j])) return cfg_fail(c, "%s", invalid);
+  }
+  return true;
+}
+
 /* `pubsub.authentication`: only `localBearerToken`, a non-empty string. The token is a secret, so no message
  * repeats it. */
 static bool read_pubsub_authentication(cfg_ctx_t *c, const femu_json_val_t *v) {
@@ -2884,9 +2938,7 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
   if (!read_firestore(c, root) || !read_projects(c, root)) return false;
   if (!read_daemon(c, root) || !read_rules(c, root) || !read_storage(c, root) || !read_functions(c, root) ||
       !read_events(c, root)) return false;
-  for (size_t i = 0U; i < COUNT_OF(k_sections_after_functions); i++) {
-    if (!read_unimplemented_section(c, root, &k_sections_after_functions[i])) return false;
-  }
+  if (!read_eventarc(c, root, arena)) return false;
   if (!read_pubsub(c, root) || !read_database(c, root) || !read_scheduler(c, root)) return false;
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_database); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_database[i])) return false;
@@ -3060,22 +3112,33 @@ char *femu_config_display_path(const char *path) {
   return label.ptr;
 }
 
-bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
-                          femu_arena_t *arena, femu_json_val_t *document) {
+static bool inspect_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
+                        femu_arena_t *arena, femu_json_val_t *document, const femu_slice_t *input, const char *hint) {
   char err[512] = {0};
   femu_ps_buf_t detail;
   femu_ps_buf_init(&detail);
   cfg_ctx_t c = {out, err, sizeof(err), note, note_ctx, &detail, document != NULL};
-  bool ok = config_load_document(path, &c, arena, document);
+  bool ok = input == NULL ? config_load_document(path, &c, arena, document)
+                          : config_parse_document(*input, ends_with_toml(path), path, &c, arena, document);
   if (!ok) {
     char *label = femu_config_display_path(path);
     const char *message = detail.failed ? "out of memory" : (detail.ptr != NULL ? detail.ptr : err);
     const char *separator = message == err && err[0] == ':' ? "" : ": ";
-    fprintf(stderr, "error: %s%s%s\n", label == NULL ? "" : label, separator, message);
+    fprintf(stderr, "error: %s%s%s%s\n", label == NULL ? "" : label, separator, message, hint);
     free(label);
   }
   femu_ps_buf_free(&detail);
   return ok;
+}
+
+bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
+                          femu_arena_t *arena, femu_json_val_t *document) {
+  return inspect_cli(path, out, note, note_ctx, arena, document, NULL, "");
+}
+
+bool femu_config_inspect_text(const char *path, femu_slice_t input, femu_config_t *out, femu_arena_t *arena,
+                              femu_json_val_t *document, const char *hint) {
+  return inspect_cli(path, out, NULL, NULL, arena, document, &input, hint);
 }
 
 /* --- TOML subset --- */

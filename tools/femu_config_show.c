@@ -1,6 +1,13 @@
 #include "femu_config_show.h"
 #include "femu_config_show_filter.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +19,8 @@
 #include "femu_firebase_json.h"
 #include "femu_firestore_admin.h"
 #include "femu_product_registry.h"
+#include "femu_ps_rest_json.h"
+#include "femu_re2.h"
 #include "femu_services_internal.h"
 #include "femu_storage_config.h"
 
@@ -309,47 +318,21 @@ static void show_priority_row(show_document_t view, const char *key, const char 
 }
 
 /* These settings are accepted for compatibility but do not acquire runtime defaults. */
+typedef struct {
+  const char *key;
+  const char *description;
+  femu_json_kind_t kind;
+  bool nullable;
+  const char *choices[5];
+} ignored_setting_t;
+
+#include "femu_config_assets.inc"
+
 static void show_ignored_settings(show_document_t view) {
-  static const struct { const char *key; const char *description; } settings[] = {
-      {"bind", "Currently has no effect. The daemon binds the loopback address; emulators.<name>.host in firebase.json sets a host per service."},
-      {"limits.catalog", NULL},
-      {"limits.queryCatalog", NULL},
-      {"limits.rulesCatalog", NULL},
-      {"limits.enforcement", NULL},
-      {"firestore.rules", "Deprecated, and never read: the Firestore rules file is rules.source in this file or firestore.rules in firebase.json. Kept so that configuration files written with this key keep loading; the daemon says at start-up that it has no effect."},
-      {"firestore.explain", NULL},
-      {"firestore.pipeline.enabled", NULL},
-      {"firestore.pipeline.executionMode", NULL},
-      {"firestore.textSearch.fidelity", NULL},
-      {"firestore.textSearch.analyzer", NULL},
-      {"firestore.textSearch.scorePrecision", NULL},
-      {"firestore.textSearch.multipleIndexPolicy", NULL},
-      {"firestore.textSearch.indexBuildPolicy", NULL},
-      {"firestore.textSearch.visibilityPolicy", NULL},
-      {"firestore.textSearch.visibilityLag", NULL},
-      {"firestore.textSearch.queryLanguagePolicy", NULL},
-      {"firestore.textSearch.backendDefaultLanguageOverride", NULL},
-      {"firestore.textSearch.snapshotPolicy", NULL},
-      {"firestore.textSearch.warnings.broadCandidateCount", NULL},
-      {"firestore.textSearch.warnings.scoreCandidateCount", NULL},
-      {"firestore.textSearch.warnings.warningsAsErrors", NULL},
-      {"rules.staticLimitChecks", NULL},
-      {"rules.runtimeBudgets", NULL},
-      {"rules.compiledSize.mode", NULL},
-      {"rules.compiledSize.oracle", NULL},
-      {"rules.diagnostics.format", NULL},
-      {"rules.diagnostics.largestContributors", NULL},
-      {"auth.enabled", NULL},
-      {"auth.projectIssuer", NULL},
-      {"auth.secretMaterialization", NULL},
-      {"storage.persistence", NULL},
-      {"trace.enabled", NULL},
-      {"trace.canonical", NULL},
-  };
-  for (size_t i = 0U; i < sizeof(settings) / sizeof(settings[0]); i++) {
-    const char *key = settings[i].key;
+  for (size_t i = 0U; i < sizeof(ignored_settings) / sizeof(ignored_settings[0]); i++) {
+    const char *key = ignored_settings[i].key;
     const femu_json_val_t *value = show_setting(view.document, key);
-    const char *description = settings[i].description;
+    const char *description = ignored_settings[i].description;
     (void)femu_sbuf_put_byte(view.out, ',');
     show_row(view.out, view.path, key, description != NULL ? description : "Currently has no effect.", "accepted, no effect");
     if (value == NULL) (void)femu_sbuf_puts(view.out, "null");
@@ -1094,7 +1077,833 @@ done:
   return ok;
 }
 
+#define IGNORED_COUNT (sizeof(ignored_settings) / sizeof(ignored_settings[0]))
+
+static int io_error(const char *action, const char *path, int code) {
+  char *label = femu_config_display_path(path);
+  fprintf(stderr, "error: cannot %s %s: %s (os error %d)\n", action, label ? label : "", strerror(code), code);
+  free(label);
+  return 1;
+}
+
+static int schema_command(int argc, char **argv) {
+  const size_t len = sizeof(config_schema) - 1U;
+  if (argc == 3) {
+    (void)signal(SIGPIPE, SIG_IGN);
+    if ((fwrite(config_schema, 1U, len, stdout) == len && fflush(stdout) == 0) || errno == EPIPE) return 0;
+    return io_error("write", "the schema", errno);
+  }
+  if (strcmp(argv[3], "--out") != 0 || argc > 5) {
+    fprintf(stderr, "error: unknown argument %s\nusage: fireemu config show [--config <path>] [--firebase-json <path>] [--only <services>] [--changed|--explicit] [--json]\n"
+                    "       fireemu config lint [--config <path>] [--firebase-json <path>] [--json] [--deny-ineffective] [--allow <key>]... [--allow-file <path>]\n"
+                    "       fireemu config schema [--out <path>]\n", strcmp(argv[3], "--out") ? argv[3] : argv[5]);
+    return 2;
+  }
+  if (argc == 4) {
+    fprintf(stderr, "error: --out needs a value\n");
+    return 2;
+  }
+  const char *path = argv[4];
+  struct stat st;
+  bool exists = lstat(path, &st) == 0;
+  if (!exists && errno != ENOENT) return io_error("inspect", path, errno);
+  if (exists && !S_ISREG(st.st_mode)) {
+    char *label = femu_config_display_path(path);
+    fprintf(stderr, "error: %s is %s\n", label ? label : "", S_ISLNK(st.st_mode) ?
+            "a symbolic link and will not be replaced" : "not a regular file");
+    free(label);
+    return 1;
+  }
+  const char *slash = strrchr(path, '/');
+  const char *name = slash ? slash + 1 : path;
+  char tmp[PATH_MAX];
+  int n = snprintf(tmp, sizeof(tmp), "%.*s.%s.%ld.0.tmp", (int)(name - path), path, name, (long)getpid());
+  if (n < 0 || (size_t)n >= sizeof(tmp)) return io_error("create", path, ENAMETOOLONG);
+  int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY, 0666);
+  if (fd < 0) return io_error("create", tmp, errno);
+  int error = 0;
+  for (size_t pos = 0; pos < len;) {
+    ssize_t wrote = write(fd, config_schema + pos, len - pos);
+    if (wrote < 0 && errno == EINTR) continue;
+    if (wrote <= 0) {
+      error = wrote == 0 ? EIO : errno;
+      break;
+    }
+    pos += (size_t)wrote;
+  }
+  const char *action = "write";
+  if (!error && exists && fchmod(fd, st.st_mode & 07777) != 0) {
+    error = errno;
+    action = "preserve permissions on";
+  }
+  if (!error && fsync(fd) != 0) {
+    error = errno;
+    action = "sync";
+  }
+  if (close(fd) != 0 && !error) error = errno;
+  if (!error && rename(tmp, path) == 0) return 0;
+  int result = 1;
+  if (error) result = io_error(action, tmp, error);
+  else {
+    int code = errno;
+    char *label = femu_config_display_path(path), *temporary = femu_config_display_path(tmp);
+    fprintf(stderr, "error: cannot replace %s with %s: %s (os error %d)\n", label ? label : "", temporary ? temporary : "", strerror(code), code);
+    free(label);
+    free(temporary);
+  }
+  unlink(tmp);
+  return result;
+}
+
+typedef struct {
+  const char *config, *firebase, *only, *project;
+  bool manifest, discovery, json, deny, deny_skips;
+  bool allowed[IGNORED_COUNT];
+} inspect_options_t;
+
+static bool covers(const char *entry, const char *key) {
+  size_t n = strlen(entry);
+  if (n >= 2 && strcmp(entry + n - 2, ".*") == 0) return strncmp(entry, key, n - 1) == 0;
+  return strcmp(entry, key) == 0;
+}
+
+static bool allow_entry(inspect_options_t *options, const char *entry, size_t len) {
+  bool valid = !memchr(entry, 0, len);
+  for (size_t i = 0; valid && i < SHOW_FIELD_COUNT; ++i) {
+    if (!covers(entry, show_fields[i].key)) continue;
+    for (size_t j = 0; j < IGNORED_COUNT; ++j) {
+      if (covers(entry, ignored_settings[j].key)) options->allowed[j] = true;
+    }
+    return true;
+  }
+  femu_ps_buf_t quoted;
+  femu_ps_buf_init(&quoted);
+  femu_ps_buf_debug_str(&quoted, (const uint8_t *)entry, len);
+  fprintf(stderr, "error: --allow: %s names no configuration key (write a key such as bind or firestore.textSearch.fidelity, or a prefix such as firestore.textSearch.*)\n", quoted.failed ? "" : quoted.ptr);
+  femu_ps_buf_free(&quoted);
+  return false;
+}
+
+static bool allow_file(inspect_options_t *options, const char *path) {
+  FILE *file = fopen(path, "rb");
+  int error = file ? 0 : errno;
+  femu_ps_buf_t data;
+  femu_ps_buf_init(&data);
+  if (file) {
+    char block[4096];
+    size_t n;
+    while ((n = fread(block, 1, sizeof(block), file)) != 0) {
+      femu_ps_buf_bytes(&data, block, n);
+      if (data.failed) break;
+    }
+    if (data.failed) error = ENOMEM;
+    else if (ferror(file)) error = errno ? errno : EIO;
+    fclose(file);
+  }
+  bool ok = !error && (!data.len || femu_utf8_validate((const uint8_t *)data.ptr, data.len));
+  if (!ok) {
+    char *display = femu_config_display_path(path);
+    if (error) fprintf(stderr, "error: --allow-file %s: cannot read: %s (os error %d)\n", display ? display : path, strerror(error), error);
+    else fprintf(stderr, "error: --allow-file %s: the file is not valid UTF-8 (save it as UTF-8, with or without a byte order mark)\n", display ? display : path);
+    free(display);
+  }
+  size_t offset = data.len >= 3 && !memcmp(data.ptr, "\xef\xbb\xbf", 3) ? 3 : 0;
+  while (ok && offset < data.len) {
+    char *start = data.ptr + offset;
+    char *end = memchr(start, '\n', data.len - offset);
+    offset = end ? (size_t)(end - data.ptr) + 1 : data.len;
+    if (!end) end = data.ptr + data.len;
+    char *comment = memchr(start, '#', (size_t)(end - start));
+    femu_slice_t trimmed = femu_cli_trim(start, comment ? comment : end);
+    if (trimmed.len) {
+      char *entry = start + (trimmed.ptr - (const uint8_t *)start);
+      entry[trimmed.len] = 0;
+      ok = allow_entry(options, entry, trimmed.len);
+    }
+  }
+  femu_ps_buf_free(&data);
+  return ok;
+}
+
+static bool parse_inspection(int argc, char **argv, inspect_options_t *o) {
+  for (int i = o->manifest ? 2 : 3; i < argc; ++i) {
+    const char *arg = argv[i];
+    const char **dest = NULL;
+    if (strcmp(arg, "--json") == 0) o->json = true;
+    else if (!o->manifest && strcmp(arg, "--deny-ineffective") == 0) o->deny = true;
+    else if (!o->manifest && strcmp(arg, "--deny-skipped-services") == 0) o->deny_skips = true;
+    else if (o->manifest && strcmp(arg, "--no-config-discovery") == 0) o->discovery = false;
+    else {
+      if (strcmp(arg, "--config") == 0) dest = &o->config;
+      else if (strcmp(arg, "--firebase-json") == 0) dest = &o->firebase;
+      else if (strcmp(arg, "--only") == 0) dest = &o->only;
+      else if (o->manifest && (!strcmp(arg, "-P") || !strcmp(arg, "--project"))) dest = &o->project;
+      else if (o->manifest || (strcmp(arg, "--allow") && strcmp(arg, "--allow-file"))) {
+        fprintf(stderr, "error: unknown argument %s%s\n", arg, o->manifest ? " (run `fireemu capabilities --help` for the options)" : "");
+        return false;
+      }
+      if (++i == argc) {
+        fprintf(stderr, "error: %s needs a value\n", arg);
+        return false;
+      }
+      if (dest) *dest = argv[i];
+      else if (!strcmp(arg, "--allow") ? !allow_entry(o, argv[i], strlen(argv[i])) : !allow_file(o, argv[i])) return false;
+    }
+  }
+  return true;
+}
+
+static bool print_manifest(femu_arena_t *arena, const femu_profile_t *profile) {
+  femu_slice_t defaults;
+  femu_json_val_t rows;
+  if (!femu_profile_development_defaults_json(profile, arena, &defaults) ||
+      femu_json_parse(defaults, arena, &rows) != FEMU_JSON_OK || rows.kind != FEMU_JSON_ARRAY) return false;
+  printf("%s,\n  \"developmentDefaults\": [", manifest_prefix);
+  for (size_t i = 0; i < rows.u.array_val.count; ++i) {
+    const femu_json_val_t *row = &rows.u.array_val.items[i];
+    printf("%s\n    {", i ? "," : "");
+    const char *keys[] = {"key", "source", "value"};
+    for (size_t j = 0; j < 3; ++j) {
+      const femu_json_val_t *value = show_member(row, keys[j]);
+      femu_slice_t text;
+      if (!value || femu_json_write(value, arena, &text) != FEMU_JSON_OK) return false;
+      printf("%s\n      \"%s\": %.*s", j ? "," : "", keys[j], (int)text.len, (const char *)text.ptr);
+    }
+    printf("\n    }");
+  }
+  printf("\n  ],\n  \"productionExact\": %s,\n  \"profile\": \"%s\",\n  \"version\": \"0.79.3\"\n}\n",
+         profile->production_exact ? "true" : "false", femu_profile_name(profile->kind));
+  return true;
+}
+
+static int finish_inspection_output(void) {
+  int error = ferror(stdout) ? errno : 0;
+  if (fflush(stdout) != 0) error = errno;
+  if (!ferror(stdout) && !error) return 0;
+  return error == EPIPE ? 0 : io_error("write", "stdout", error ? error : EIO);
+}
+
+static int report_inspection(const inspect_options_t *o, femu_arena_t *arena, const femu_profile_t *profile,
+                             const femu_json_val_t *doc, const char *path, const char *firebase, const char *skip) {
+  femu_sbuf_t out;
+  femu_sbuf_init(&out, arena, 4096U);
+  size_t denied = 0, count = 0;
+  const char *keys[IGNORED_COUNT];
+  if (o->json) {
+    femu_sbuf_puts(&out, "{\n  \"config\": ");
+    if (path) show_string(&out, path);
+    else femu_sbuf_puts(&out, "null");
+    femu_sbuf_puts(&out, ",\n  \"denied\": [");
+  }
+  for (size_t i = 0; path && i < IGNORED_COUNT; ++i) {
+    const char *key = ignored_settings[i].key;
+    if (o->allowed[i] || !show_explicit(doc, key)) continue;
+    if (o->json) {
+      femu_sbuf_puts(&out, denied ? ",\n    " : "\n    ");
+      show_string(&out, key);
+    }
+    keys[denied++] = key;
+  }
+  if (o->json) {
+    if (denied) femu_sbuf_puts(&out, "\n  ");
+    femu_sbuf_puts(&out, "],\n  \"ineffective\": [");
+  }
+  for (size_t i = 0; path && i < IGNORED_COUNT; ++i) {
+    const char *key = ignored_settings[i].key;
+    if (!show_explicit(doc, key)) continue;
+    char note[256];
+    snprintf(note, sizeof(note), "%s %s", key, !strcmp(key, "firestore.rules") ?
+             "is accepted but never read; set the Firestore rules file with rules.source (or firestore.rules in firebase.json)" :
+             "is accepted for forward compatibility and currently has no effect");
+    if (o->manifest) fprintf(stderr, "note: %s: %s\n", path, note);
+    else if (o->json) {
+      if (count) femu_sbuf_put_byte(&out, ',');
+      femu_sbuf_puts(&out, "\n    {\n      \"allowed\": ");
+      femu_sbuf_puts(&out, o->allowed[i] ? "true" : "false");
+      femu_sbuf_puts(&out, ",\n      \"key\": ");
+      show_string(&out, key);
+      femu_sbuf_puts(&out, ",\n      \"note\": ");
+      show_string(&out, note);
+      femu_sbuf_puts(&out, "\n    }");
+    } else printf("%s: %s (%s)\n", o->allowed[i] ? "allowed" : "ineffective", note, path);
+    ++count;
+  }
+  if (o->manifest) {
+    if (skip) fprintf(stderr, "note: %s: hosting: %s; Hosting is not started (name it in --only to make this an error)\n", firebase, skip);
+    femu_sbuf_free(&out);
+    return print_manifest(arena, profile) ? finish_inspection_output() : 1;
+  }
+  if (o->json) {
+    if (count) femu_sbuf_puts(&out, "\n  ");
+    femu_sbuf_puts(&out, "],\n  \"skippedServices\": [");
+    if (skip) {
+      femu_sbuf_puts(&out, "\n    {\n      \"path\": ");
+      show_string(&out, firebase);
+      femu_sbuf_puts(&out, ",\n      \"reason\": ");
+      show_string(&out, skip);
+      femu_sbuf_puts(&out, ",\n      \"service\": \"hosting\"\n    }\n  ");
+    }
+    femu_sbuf_puts(&out, "]\n}\n");
+    if (out.oom) {
+      femu_sbuf_free(&out);
+      return 1;
+    }
+    if (fwrite(out.buf, 1, out.len, stdout) != out.len && errno != EPIPE) {
+      int error = errno;
+      femu_sbuf_free(&out);
+      return io_error("write", "stdout", error ? error : EIO);
+    }
+  } else {
+    if (path && !count) printf("%s: no ineffective settings\n", path);
+    if (!path && !skip) puts("no fireemu.toml or fireemu.json to lint; nothing is checked");
+    if (skip) {
+      char *display = femu_config_display_path(skip);
+      printf("skipped: hosting: %s (%s)\n", display ? display : "", firebase);
+      free(display);
+    }
+  }
+  femu_sbuf_free(&out);
+  if (finish_inspection_output()) return 1;
+  if (!femu_config_lint_refuse(o->deny, denied != 0, o->deny_skips, skip != NULL)) return 0;
+  if (o->deny && denied) {
+    const char *pronoun = denied == 1 ? "it" : "them";
+    fprintf(stderr, "error: %s: %zu %s no effect (", path, denied,
+            denied == 1 ? "setting is accepted but has" : "settings are accepted but have");
+    for (size_t i = 0; i < denied; ++i) fprintf(stderr, "%s%s", i ? ", " : "", keys[i]);
+    fprintf(stderr, "); remove %s, or allow %s with --allow <key> or --allow-file <path>\n", pronoun, pronoun);
+  } else fprintf(stderr, "error: configured service was skipped due to configuration errors (hosting); fix the configuration or exclude with --only\n");
+  return 1;
+}
+
+static const char *hosting_site(const femu_json_val_t *site, char *message, size_t cap, bool *oom) {
+  if (site->kind != FEMU_JSON_OBJECT) return "hosting site must be an object";
+  const femu_json_val_t *pub = show_member(site, "public");
+  if (!pub || pub->kind != FEMU_JSON_STRING) return "hosting.public must be a string";
+  const char *fields[] = {"site", "target", "cleanUrls", "trailingSlash", "rewrites", "redirects", "headers"};
+  const char *errors[] = {"hosting.site must be a string", "hosting.target must be a string",
+    "hosting.cleanUrls must be a boolean", "hosting.trailingSlash must be a boolean",
+    "hosting.rewrites must be an array", "hosting.redirects must be an array", "hosting.headers must be an array"};
+  for (size_t i = 0; i < sizeof(fields)/sizeof(fields[0]); ++i) {
+    const femu_json_val_t *value = show_member(site, fields[i]);
+    if (!value) continue;
+    if (i < 2) {
+      if (value->kind != FEMU_JSON_STRING || !value->u.str_val.len) return errors[i];
+    } else if (i < 4) {
+      if (value->kind != FEMU_JSON_BOOL) return errors[i];
+    } else {
+      if (value->kind != FEMU_JSON_ARRAY) return errors[i];
+      for (size_t j = 0; j < value->u.array_val.count; ++j) {
+        const femu_json_val_t *rule = &value->u.array_val.items[j];
+        if (rule->kind != FEMU_JSON_OBJECT) {
+          return i == 4 ? "hosting.rewrites entries must be objects" : i == 5 ?
+                 "hosting.redirects entries must be objects" : "hosting.headers entries must be objects";
+        }
+        const femu_json_val_t *regex = show_member(rule, "regex");
+        if (!regex) continue;
+        if (regex->kind != FEMU_JSON_STRING) return "hosting regex must be a string";
+        femu_slice_t pattern = regex->u.str_val;
+        /* Rust regex crate rejects unescaped '{...}' outside character classes unless it is a valid {m}, {m,}, or {m,n}
+         * quantifier attached to a preceding atom (unlike RE2 which treats malformed '{no}' as literal). */
+        const char *brace_err = NULL;
+        size_t brace_pos = 0;
+        {
+          bool in_class = false;
+          bool has_atom = false;
+          for (size_t k = 0; k < pattern.len; ++k) {
+            uint8_t ch = pattern.ptr[k];
+            if (ch == '\\') {
+              if (k + 1U < pattern.len) ++k;
+              if (!in_class) has_atom = true;
+              continue;
+            }
+            if (in_class) {
+              if (ch == ']') {
+                in_class = false;
+                has_atom = true;
+              }
+              continue;
+            }
+            if (ch == '[') {
+              in_class = true;
+              continue;
+            }
+            if (ch == '(' || ch == '|') {
+              has_atom = false;
+              continue;
+            }
+            if (ch == '{') {
+              size_t p = k + 1U;
+              size_t d1 = 0U;
+              while (p < pattern.len && pattern.ptr[p] >= '0' && pattern.ptr[p] <= '9') { ++p; ++d1; }
+              bool valid = false;
+              if (d1 > 0U && p < pattern.len && pattern.ptr[p] == '}') {
+                valid = true;
+              } else if (d1 > 0U && p < pattern.len && pattern.ptr[p] == ',') {
+                ++p;
+                while (p < pattern.len && pattern.ptr[p] >= '0' && pattern.ptr[p] <= '9') ++p;
+                if (p < pattern.len && pattern.ptr[p] == '}') valid = true;
+              }
+              if (!valid) {
+                if (p < pattern.len && (d1 == 0U || pattern.ptr[p] != '}')) {
+                  brace_pos = p;
+                  brace_err = "repetition quantifier expects a valid decimal";
+                } else {
+                  brace_pos = k;
+                  brace_err = "unclosed counted repetition";
+                }
+                break;
+              }
+              if (!has_atom) {
+                brace_pos = k;
+                brace_err = "repetition operator missing expression";
+                break;
+              }
+              k = p;
+              continue;
+            }
+            has_atom = true;
+          }
+        }
+        if (brace_err) {
+          snprintf(message, cap, "hosting regex: regex parse error:\n    %.*s\n    %*s^\nerror: %s",
+                   (int)pattern.len, (const char *)pattern.ptr, (int)brace_pos, "", brace_err);
+          return message;
+        }
+        femu_re2_prog_t prog;
+        femu_re2_err_t status = femu_re2_compile(pattern, &prog);
+        if (status == FEMU_RE2_OK) femu_re2_destroy(&prog);
+        else if (status == FEMU_RE2_ERR_OOM) {
+          *oom = true;
+          return "hosting regex: out of memory";
+        } else {
+          const char *why = "invalid regular expression";
+          size_t pos = 0;
+          for (size_t k = 0; k < pattern.len; ++k) {
+            if (pattern.ptr[k] == '\\') { ++k; continue; }
+            if (k == 0 && (pattern.ptr[k] == '*' || pattern.ptr[k] == '+' || pattern.ptr[k] == '?')) {
+              why = "repetition operator missing expression";
+              break;
+            }
+            if (pattern.ptr[k] == '(' || pattern.ptr[k] == '[') {
+              pos = k;
+              why = pattern.ptr[k] == '(' ? "unclosed group" : "unclosed character class";
+            }
+          }
+          snprintf(message, cap, "hosting regex: regex parse error:\n    %.*s\n    %*s^\nerror: %s",
+                     (int)pattern.len, (const char *)pattern.ptr, (int)pos, "", why);
+          return message;
+        }
+      }
+    }
+  }
+  return NULL;
+}
+
+static const char *hosting_error(const femu_json_val_t *root, bool allow, char *err, size_t cap, bool *oom) {
+  const femu_json_val_t *hosting = show_member(root, "hosting");
+  if (hosting) {
+    bool array = hosting->kind == FEMU_JSON_ARRAY;
+    if (!array && hosting->kind != FEMU_JSON_OBJECT) return "hosting must be an object or an array of site objects";
+    size_t n = array ? hosting->u.array_val.count : 1;
+    if (!n) return "hosting must contain at least one site";
+    for (size_t i = 0; i < n; ++i) {
+      const femu_json_val_t *site = array ? &hosting->u.array_val.items[i] : hosting;
+      char message[768];
+      const char *reason = hosting_site(site, message, sizeof(message), oom);
+      if (reason) {
+        if (!array && reason != message) return reason;
+        if (!array) { snprintf(err, cap, "%s", reason); return err; }
+        snprintf(err, cap, "hosting[%zu]: %s", i, reason);
+        return err;
+      }
+      bool named = show_member(site, "site") != NULL, targeted = show_member(site, "target") != NULL;
+      if (named == targeted && (array || named)) {
+        if (!array) return "hosting must specify either site or target, not both";
+        snprintf(err, cap, "hosting[%zu] must specify %s", i, named ? "either site or target, not both" : "site or target");
+        return err;
+      }
+    }
+  }
+  const femu_json_val_t *entry = show_setting(root, "emulators.hosting");
+  if (entry && !femu_firebase_json_check_hosting(entry, allow, err, cap)) return err;
+  return NULL;
+}
+
+static bool regular_file(const char *path) {
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void discovery_warning(const char *path, const char *reason) {
+  fprintf(stderr, "warning: config discovery skipped %s: it %s, so it may have been put there by someone else; the built-in defaults apply. Load a file explicitly with --config or --firebase-json, or pass --no-config-discovery to silence this warning\n", path, reason);
+}
+
+static bool discover_inspection(inspect_options_t *o, char *parent, size_t cap) {
+  char dir[PATH_MAX];
+  if (!getcwd(dir, sizeof(dir))) return true;
+  bool working = true;
+  for (;;) {
+    struct stat st;
+    if (stat(dir, &st) != 0) break;
+    if ((st.st_mode & S_IWOTH) || (!working && st.st_uid && st.st_uid != geteuid())) {
+      if (working) discovery_warning(dir, "can be written by any user, so it is not searched");
+      break;
+    }
+    if (working) {
+      if (regular_file("fireemu.toml")) o->config = "fireemu.toml";
+      if (regular_file("fireemu.json")) {
+        if (o->config) {
+          fprintf(stderr, "error: both fireemu.toml and fireemu.json exist; remove one or select a file with --config\n");
+          return false;
+        }
+        o->config = "fireemu.json";
+      }
+      if (!o->config && regular_file("firebase.json")) o->firebase = "firebase.json";
+      if (o->config || o->firebase) break;
+    } else {
+      int len = snprintf(parent, cap, "%s/firebase.json", !strcmp(dir, "/") ? "" : dir);
+      if (len > 0 && (size_t)len < cap && regular_file(parent)) {
+        o->firebase = parent;
+        break;
+      }
+    }
+    if (!strcmp(dir, "/")) break;
+    char *slash = strrchr(dir, '/');
+    if (!slash) break;
+    slash[slash == dir ? 1 : 0] = 0;
+    working = false;
+  }
+  return true;
+}
+
+static const char discovered_hint[] = " (this file was found by searching from the working directory, not named on the command line; pass --config or --firebase-json to choose the file, or --no-config-discovery to use none)";
+
+static bool inspect_read(const char *path, bool discovered, femu_arena_t *arena, femu_slice_t *text) {
+  int fd = open(path, O_RDONLY | O_NONBLOCK);
+  if (fd < 0) {
+    io_error("read", path, errno);
+    return false;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    io_error("read", path, EISDIR);
+    return false;
+  }
+  if (discovered && ((st.st_mode & S_IWOTH) || (st.st_uid && st.st_uid != geteuid()))) {
+    char why[100];
+    snprintf(why, sizeof(why), "is owned by an untrusted user (uid %u)", (unsigned)st.st_uid);
+    discovery_warning(path, st.st_uid && st.st_uid != geteuid() ? why : "can be written by any user");
+    close(fd);
+    *text = (femu_slice_t){0};
+    return true;
+  }
+  FILE *fp = fdopen(fd, "rb");
+  if (!fp) {
+    close(fd);
+    return false;
+  }
+  uint8_t *buf = femu_arena_alloc(arena, FEMU_CONFIG_MAX_BYTES + 1U);
+  size_t n = buf ? fread(buf, 1, FEMU_CONFIG_MAX_BYTES + 1U, fp) : 0;
+  int error = !buf ? ENOMEM : ferror(fp) ? errno : 0;
+  fclose(fp);
+  if (error) {
+    io_error("read", path, error);
+    return false;
+  }
+  if (!femu_utf8_validate(buf, n)) {
+    char *label = femu_config_display_path(path);
+    fprintf(stderr, "error: cannot read %s: stream did not contain valid UTF-8%s\n", label ? label : "", discovered ? discovered_hint : "");
+    free(label);
+    return false;
+  }
+  *text = femu_slice_from_bytes(buf, n);
+  return true;
+}
+
+static bool check_firebase_keys(const femu_json_val_t *root, const char *path, const char *hint) {
+  const char *keys[] = {"firebaseJson", "profile", "productionExact", "bind", "projects", "limits", "rules",
+                        "appCheck", "events", "eventarc", "scheduler", "trace", "daemon", "auth.enabled",
+                        "auth.apiKeys", "auth.requireClientApiKey", "auth.projectIssuer", "auth.idTokenSigning",
+                        "auth.customTokenSigners", "auth.allowUnsignedCustomTokens", "auth.allowUnsignedIdTokens",
+                        "auth.idpSigners", "auth.idpAssertions", "auth.totp", "auth.mfa", "auth.authorizedDomains",
+                        "auth.multiTenant", "auth.tenants", "auth.tenantIdFormat", "auth.secretMaterialization",
+                        "auth.forwardInboundCredentials", "auth.improvedEmailPrivacy", "auth.logActionCodes",
+                        "auth.passwordPolicy", "auth.passwordPolicyOverrides", "auth.signIn", "auth.client",
+                        "auth.configOverrides", "auth.blockingFunctions", "auth.quota", "auth.quotaSimulation"};
+  for (size_t i = 0; i < sizeof(keys)/sizeof(keys[0]); ++i) {
+    if (show_explicit(root, keys[i])) {
+      fprintf(stderr, "error: %s: %s requires a fireemu canonical configuration; add \"schemaVersion\": 1 and pass it with --config%s\n", path, keys[i], hint);
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool valid_config_json(femu_slice_t text, const char *path, const char *hint) {
+  femu_ps_buf_t why;
+  femu_ps_buf_init(&why);
+  bool ok = femu_ps_serde_json_check(text, &why);
+  if (!ok) {
+    char *label = femu_config_display_path(path);
+    fprintf(stderr, "error: %s does not parse: %s%s\n", label ? label : "", why.failed ? "out of memory" : why.ptr, hint);
+    free(label);
+  }
+  femu_ps_buf_free(&why);
+  return ok;
+}
+
+static bool catalog_id(femu_slice_t value, const char *prefix) {
+  size_t n = strlen(prefix);
+  if (value.len != n + 10 || memcmp(value.ptr, prefix, n)) return false;
+  for (size_t i = 0; i < 10; ++i) {
+    uint8_t b = value.ptr[n+i];
+    if (i == 4 || i == 7 ? b != '-' : b < '0' || b > '9') return false;
+  }
+  return true;
+}
+
+static bool setting_is(const femu_json_val_t *doc, const char *key, const char *expected) {
+  const femu_json_val_t *value = show_setting(doc, key);
+  return value && value->kind == FEMU_JSON_STRING && femu_slice_eq(value->u.str_val, femu_slice_from_cstr(expected));
+}
+
+/* config_shape::cross_field considers only explicit pairs, never profile defaults. */
+static const char *cross_field_error(const femu_json_val_t *doc, char *message, size_t cap) {
+  const femu_json_val_t *catalog = show_setting(doc, "limits.catalog");
+  const femu_json_val_t *query = show_setting(doc, "limits.queryCatalog");
+  bool standard = setting_is(doc, "firestore.edition", "standard");
+  bool enterprise = setting_is(doc, "firestore.edition", "enterprise");
+  if (catalog && catalog->kind == FEMU_JSON_STRING && (standard || enterprise) &&
+      !catalog_id(catalog->u.str_val, standard ? "firestore-standard-" : "firestore-enterprise-native-")) {
+    snprintf(message, cap, "limits.catalog \"%.*s\" does not belong to firestore.edition \"%s\"",
+             (int)catalog->u.str_val.len, (const char *)catalog->u.str_val.ptr, standard ? "standard" : "enterprise");
+    return message;
+  }
+  if (standard && query && query->kind == FEMU_JSON_NULL)
+    return "firestore.edition \"standard\" needs a limits.queryCatalog; remove the key to leave it unset";
+  if (enterprise && query && query->kind == FEMU_JSON_STRING) {
+    snprintf(message, cap, "firestore.edition \"enterprise\" cannot use the Standard query catalog \"%.*s\"; use null",
+             (int)query->u.str_val.len, (const char *)query->u.str_val.ptr);
+    return message;
+  }
+  if (setting_is(doc, "firestore.pipeline.executionMode", "proxy"))
+    return "firestore.pipeline.executionMode \"proxy\" forwards to a real Firestore backend, which fireemu never does";
+  if (setting_is(doc, "firestore.textSearch.fidelity", "upstream-proxy"))
+    return "firestore.textSearch.fidelity \"upstream-proxy\" forwards to a real Firestore backend, which fireemu never does";
+  const femu_json_val_t *lag = show_setting(doc, "firestore.textSearch.visibilityLag");
+  if (setting_is(doc, "firestore.textSearch.visibilityPolicy", "virtual-lag") && (!lag || lag->kind == FEMU_JSON_NULL))
+    return "firestore.textSearch.visibilityPolicy \"virtual-lag\" needs firestore.textSearch.visibilityLag";
+  if (setting_is(doc, "firestore.textSearch.fidelity", "strict-validation-only") &&
+      setting_is(doc, "firestore.textSearch.scorePrecision", "exact"))
+    return "firestore.textSearch.fidelity \"strict-validation-only\" cannot use scorePrecision \"exact\"";
+  return NULL;
+}
+
+static bool known_child(const char *parent, femu_slice_t child) {
+  size_t n = strlen(parent);
+  for (size_t i = 0; i < SHOW_FIELD_COUNT; ++i) {
+    const char *key = show_fields[i].key;
+    if (strncmp(parent, key, n) || key[n] != '.') continue;
+    const char *name = key + n + 1;
+    if (strcspn(name, ".") == child.len && !memcmp(child.ptr, name, child.len)) return true;
+  }
+  return false;
+}
+
+/* The runtime does not consume these values. Inspection still checks their schema constraints. */
+static bool validate_ignored(const femu_json_val_t *doc, const char *path, const char *hint) {
+  static const char *const kinds[] = {"null", "a boolean", "an integer", "a number", "a string", "an array", "an object", "an integer"};
+  static const char *const parents[] = {"firestore.pipeline", "firestore.textSearch", "firestore.textSearch.warnings",
+                                         "rules.compiledSize", "rules.diagnostics"};
+  for (size_t i = 0; i < sizeof(parents) / sizeof(parents[0]); ++i) {
+    const femu_json_val_t *section = show_setting(doc, parents[i]);
+    if (!section) continue;
+    if (section->kind != FEMU_JSON_OBJECT) {
+      fprintf(stderr, "error: %s: %s must be an object, found %s%s\n", path, parents[i], kinds[section->kind], hint);
+      return false;
+    }
+    for (size_t j = 0; j < section->u.object_val.count; ++j) {
+      femu_slice_t child = section->u.object_val.members[j].key;
+      if (!known_child(parents[i], child)) {
+        fprintf(stderr, "error: %s: unknown config key %s.%.*s%s\n", path, parents[i], (int)child.len, (const char *)child.ptr, hint);
+        return false;
+      }
+    }
+  }
+  for (size_t i = 0; i < IGNORED_COUNT; ++i) {
+    const ignored_setting_t *setting = &ignored_settings[i];
+    const char *key = setting->key;
+    const femu_json_val_t *v = show_setting(doc, key);
+    if (!v || (v->kind == FEMU_JSON_NULL && setting->nullable)) continue;
+    bool limits = !strncmp(key, "limits.", 7);
+    char err[1024] = {0};
+    if (limits && v->kind != FEMU_JSON_STRING) snprintf(err, sizeof(err), "must be a string");
+    else if (limits && !strcmp(key, "limits.enforcement")) {
+      if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr("strict")))
+        snprintf(err, sizeof(err), "is not implemented; use \"observe\"");
+      else if (!femu_slice_eq(v->u.str_val, femu_slice_from_cstr("observe")))
+        snprintf(err, sizeof(err), "has an unsupported value \"%.*s\"", (int)v->u.str_val.len, (const char *)v->u.str_val.ptr);
+    } else if (limits) {
+      bool valid = !strcmp(key, "limits.catalog") ?
+          catalog_id(v->u.str_val, "firestore-standard-") || catalog_id(v->u.str_val, "firestore-enterprise-native-") :
+          catalog_id(v->u.str_val, !strcmp(key, "limits.queryCatalog") ? "firestore-standard-query-" : "firebase-rules-");
+      if (!valid) snprintf(err, sizeof(err), "has an invalid catalog id");
+    } else if (setting->choices[0]) {
+      bool matches = false;
+      femu_ps_buf_t list;
+      femu_ps_buf_init(&list);
+      for (size_t j = 0; setting->choices[j]; ++j) {
+        const char *choice = setting->choices[j];
+        if (v->kind == FEMU_JSON_STRING && femu_slice_eq(v->u.str_val, femu_slice_from_cstr(choice))) matches = true;
+        if (j) femu_ps_buf_str(&list, ", ");
+        femu_ps_buf_debug_str(&list, (const uint8_t *)choice, strlen(choice));
+      }
+      if (list.failed) snprintf(err, sizeof(err), "out of memory");
+      else if (!matches && v->kind == FEMU_JSON_STRING) snprintf(err, sizeof(err), "must be one of %s", list.ptr);
+      else if (!matches) snprintf(err, sizeof(err), "must be a string (one of %s), found %s", list.ptr, kinds[v->kind]);
+      femu_ps_buf_free(&list);
+    } else if (v->kind != setting->kind && !(setting->kind == FEMU_JSON_INT64 && v->kind == FEMU_JSON_UINT64)) {
+      snprintf(err, sizeof(err), "must be %s%s, found %s", setting->nullable ? "null or " : "", kinds[setting->kind], kinds[v->kind]);
+    } else if (!strcmp(key, "bind")) {
+      femu_slice_t host = v->u.str_val;
+      if (!femu_slice_eq(host, femu_slice_from_cstr("localhost")) && !femu_slice_eq(host, femu_slice_from_cstr("127.0.0.1")) &&
+          !femu_slice_eq(host, femu_slice_from_cstr("::1")) && !femu_slice_eq(host, femu_slice_from_cstr("[::1]"))) {
+        femu_ps_buf_t quoted;
+        femu_ps_buf_init(&quoted);
+        femu_ps_buf_debug_str(&quoted, host.ptr, host.len);
+        snprintf(err, sizeof(err), "%s: only loopback hosts are accepted (127.0.0.1, localhost, ::1); fireemu serves without a credential on loopback, so a routable host such as 0.0.0.0 or :: is refused rather than exposing the suite to the network", quoted.failed ? "" : quoted.ptr);
+        femu_ps_buf_free(&quoted);
+      }
+    } else if (v->kind == FEMU_JSON_INT64 && v->u.int64_val < 0) snprintf(err, sizeof(err), "must be at least 0");
+    else if (v->kind == FEMU_JSON_ARRAY) {
+      for (size_t j = 0; j < v->u.array_val.count; ++j) {
+        femu_json_kind_t kind = v->u.array_val.items[j].kind;
+        if (kind != FEMU_JSON_STRING) {
+          fprintf(stderr, "error: %s: %s[%zu] must be a string, found %s%s\n", path, key, j, kinds[kind], hint);
+          return false;
+        }
+      }
+    } else if (v->kind == FEMU_JSON_OBJECT) {
+      for (size_t j = 0; j < v->u.object_val.count; ++j) {
+        femu_slice_t child = v->u.object_val.members[j].key;
+        if (!femu_slice_eq(child, femu_slice_from_cstr("maxLogicalDelayMillis"))) {
+          fprintf(stderr, "error: %s: unknown config key %s.%.*s%s\n", path, key, (int)child.len, (const char *)child.ptr, hint);
+          return false;
+        }
+      }
+      const femu_json_val_t *delay = show_member(v, "maxLogicalDelayMillis");
+      key = "firestore.textSearch.visibilityLag.maxLogicalDelayMillis";
+      if (!delay) snprintf(err, sizeof(err), "is required");
+      else if (delay->kind != FEMU_JSON_INT64 && delay->kind != FEMU_JSON_UINT64)
+        snprintf(err, sizeof(err), "must be an integer, found %s", kinds[delay->kind]);
+      else if (delay->kind == FEMU_JSON_INT64 && delay->u.int64_val < 0) snprintf(err, sizeof(err), "must be at least 0");
+    }
+    if (err[0]) {
+      fprintf(stderr, "error: %s: %s %s%s\n", path, key, err, hint);
+      return false;
+    }
+  }
+  char message[256];
+  const char *reason = cross_field_error(doc, message, sizeof(message));
+  if (reason) {
+    fprintf(stderr, "error: %s: %s%s\n", path, reason, hint);
+    return false;
+  }
+  return true;
+}
+
+static int inspect_command(int argc, char **argv, bool manifest) {
+  inspect_options_t o = {.manifest = manifest, .discovery = true};
+  femu_product_selection_t selection;
+  if (!parse_inspection(argc, argv, &o) ||
+      !femu_product_selection_cli(o.only, &selection, manifest ? "error: " : "error: --only: ")) return 2;
+  bool discovery = o.discovery && !o.config && !o.firebase;
+  char parent[PATH_MAX];
+  if (discovery && !discover_inspection(&o, parent, sizeof(parent))) return 1;
+  const char *hint = discovery && (o.config || o.firebase) ? discovered_hint : "";
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 16384U)) return 1;
+  femu_config_t cfg = {0};
+  femu_profile_init(&cfg.profile);
+  femu_profile_set(&cfg.profile, FEMU_PROFILE_STRICT);
+  femu_profile_set_production_exact(&cfg.profile, false);
+  femu_json_val_t doc = {0}, fb_root = {0};
+  femu_slice_t fb_text = {0};
+  char err[1024] = {0}, reference[PATH_MAX], reason[1024];
+  const char *skip = NULL;
+  char *path = NULL, *fb_label = NULL;
+  int result = 1;
+  if (o.config) {
+    femu_slice_t text;
+    if (!inspect_read(o.config, discovery, &arena, &text)) goto done;
+    const char *ext = strrchr(o.config, '.');
+    if (text.ptr && (!ext || strcasecmp(ext, ".toml")) && !valid_config_json(text, o.config, hint)) goto done;
+    if (!text.ptr) o.config = NULL;
+    else if ((!ext || strcasecmp(ext, ".toml")) && femu_json_parse(text, &arena, &fb_root) == FEMU_JSON_OK &&
+             !show_member(&fb_root, "schemaVersion")) {
+      if (!check_firebase_keys(&fb_root, o.config, hint)) goto done;
+      if (!o.firebase) {
+        o.firebase = o.config;
+        fb_text = text;
+      }
+      o.config = NULL;
+    } else {
+      path = femu_config_display_path(o.config);
+      if (!path || !femu_config_inspect_text(o.config, text, &cfg, &arena, &doc, hint)) goto done;
+      if (!validate_ignored(&doc, path, hint)) goto done;
+      if (!o.firebase && cfg.firebase_json[0]) {
+        if (!femu_firebase_json_join(o.config, cfg.firebase_json, reference, sizeof(reference))) {
+          fprintf(stderr, "error: firebaseJson: the path is too long\n");
+          goto done;
+        }
+        o.firebase = reference;
+      }
+    }
+  }
+  femu_firebase_json_t fb = {0};
+  if (o.firebase && !fb_text.ptr) {
+    if (!inspect_read(o.firebase, discovery && !o.config, &arena, &fb_text)) goto done;
+    if (!fb_text.ptr) o.firebase = NULL;
+    else if (!valid_config_json(fb_text, o.firebase, hint)) goto done;
+  }
+  if (o.firebase) {
+    fb_label = femu_config_display_path(o.firebase);
+    char base[PATH_MAX] = ".";
+    const char *slash = strrchr(o.firebase, '/');
+    if (slash) {
+      size_t n = slash == o.firebase ? 1 : (size_t)(slash - o.firebase);
+      if (n >= sizeof(base)) goto done;
+      memcpy(base, o.firebase, n);
+      base[n] = 0;
+    }
+    if (!fb_label || !femu_firebase_json_parse_network(cfg.allow_non_loopback_hosts, fb_text, fb_label, base,
+                                                       &fb, NULL, NULL, err, sizeof(err))) goto done;
+    if (femu_json_parse(fb_text, &arena, &fb_root) != FEMU_JSON_OK || !check_firebase_keys(&fb_root, fb_label, hint)) goto done;
+    bool oom = false;
+    if (!selection.given || selection.hosting) skip = hosting_error(&fb_root, cfg.allow_non_loopback_hosts, reason, sizeof(reason), &oom);
+    if (skip && (selection.given || oom)) {
+      fprintf(stderr, "error: %s%s\n", skip, hint);
+      goto done;
+    }
+  }
+  const femu_json_val_t *hosting = o.firebase && !skip && (!selection.given || selection.hosting) ? show_member(&fb_root, "hosting") : NULL;
+  if (!femu_firebase_json_inspect_project(o.firebase, &fb, discovery, o.project, cfg.auth_project, hosting, err, sizeof(err))) goto done;
+  (void)signal(SIGPIPE, SIG_IGN);
+  result = report_inspection(&o, &arena, &cfg.profile, &doc, path, fb_label, skip);
+done:
+  if (result && err[0]) fprintf(stderr, "error: %s%s\n", err, hint);
+  free(path);
+  free(fb_label);
+  femu_config_destroy(&cfg);
+  femu_arena_destroy(&arena);
+  return result;
+}
+
 int femu_cli_config_show(int argc, char **argv) {
+  if (argc >= 2 && !strcmp(argv[1], "capabilities")) return inspect_command(argc, argv, true);
+  if (argc >= 3 && !strcmp(argv[2], "schema")) return schema_command(argc, argv);
+  if (argc >= 3 && !strcmp(argv[2], "lint")) return inspect_command(argc, argv, false);
   const char *path = NULL, *only = NULL;
   bool json = false, explicit_only = false, changed = false;
   for (int i = 3; i < argc; i++) {

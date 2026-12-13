@@ -1857,7 +1857,7 @@ int main(int argc, char **argv) {
     printf("femu_cli %s\n", FEMU_VERSION);
     return 0;
   }
-  if (argc >= 2 && strcmp(argv[1], "config") == 0) {
+  if (argc >= 2 && (strcmp(argv[1], "config") == 0 || strcmp(argv[1], "capabilities") == 0)) {
     return femu_cli_config_show(argc, argv);
   }
   if (argc >= 2 && strcmp(argv[1], "up") == 0) {

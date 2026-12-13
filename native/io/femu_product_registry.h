@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "femu_product_port.h"
+#include "femu_slice.h"
 
 typedef enum {
   FEMU_PRODUCT_DATABASE = 0,
@@ -51,6 +52,9 @@ typedef struct {
   bool hosting, eventarc;
   unsigned appcheck_targets; /* Selected shared products, Functions, and App Check. */
 } femu_product_selection_t;
+
+/* Trim Unicode whitespace in an argument or allow-file entry. */
+femu_slice_t femu_cli_trim(const char *start, const char *end);
 
 /* Reads the `--only` list (`NULL`: not given). Names are separated by commas and trimmed; empty ones are skipped.
  * Only functions and storage take a nonempty qualifier. On failure clear the entire selection and report the first invalid item. */
