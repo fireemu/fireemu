@@ -15,7 +15,7 @@
  * - Any error while an expression runs (a member of a non-object, a comparison of different types, the bounds below,
  *   memory running out) makes the rule false, negated or not: a request is never allowed by an error.
  *
- * Evaluation is a pure computation over the trees it is given: it changes nothing and keeps nothing. */
+ * Evaluation leaves the database trees intact. Namespace-owned rules collect diagnostic results. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -91,6 +91,9 @@ bool femu_rtdb_rules_java_int(const uint8_t *text, size_t len, int32_t *out);
  * a charge that does not fit adds nothing and is an error. */
 bool femu_rtdb_rules_charge_fits(uint64_t work, uint64_t amount)
   _ensures(return == (work <= 1073741824 && amount <= 1073741824 - work));
+
+bool femu_rtdb_coverage_fits(uint32_t count, uint32_t used, uint32_t bytes)
+  _ensures(return == (count < 64 && used <= 65536 && bytes <= 65536 - used));
 
 /* Test hook: the most work any one rule evaluation has done since the last reset, and the reset. */
 uint64_t femu_rtdb_rules_debug_work_high_water(void);

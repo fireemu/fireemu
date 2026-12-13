@@ -1,0 +1,5 @@
+Format	Actor	Action	Reload
+json	anonymous	read	none
+html	anonymous	write	same
+json	owner	write	changed
+json	anonymous	read	invalid

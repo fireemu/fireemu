@@ -151,6 +151,10 @@ typedef struct {
   uint32_t at;     /* where an error of this node is reported */
   uint32_t start;  /* where its text starts (an enclosing parenthesis included) */
   uint32_t end;    /* one past where its text ends */
+  /* Diagnostic spans exclude grouping parentheses. The other spans describe a member name and a flattened chain prefix. */
+  uint32_t diag_start, diag_end;
+  uint32_t name_start, name_end;
+  uint32_t prefix_start, prefix_end;
   uint32_t first_child;
   uint32_t last_child;
   uint32_t next_sibling;
@@ -184,6 +188,7 @@ typedef struct {
   uint32_t second_unit_count;
   femu_rtdb_rules_place_t anchor;      /* where the expression starts, for diagnostics of its evaluation */
   femu_rtdb_rules_expr_t *nodes;
+  struct femu_rtdb_observation *observations; /* Owned by the namespace store. */
   uint32_t node_count;
   uint32_t root;
   uint8_t *pool;                       /* the texts of the nodes */

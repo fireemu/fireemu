@@ -2,6 +2,7 @@
 
 #include "femu_rtdb_rules_store.h"
 
+#include "femu_rtdb_coverage.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,11 +24,42 @@ femu_rtdb_rules_store_t *femu_rtdb_rules_store_create(void) {
   return (femu_rtdb_rules_store_t *)calloc(1U, sizeof(femu_rtdb_rules_store_t));
 }
 
+static void free_histogram(histogram_t *h) {
+  while (h->first != NULL) {
+    coverage_entry_t *entry = h->first;
+    h->first = entry->next;
+    free(entry);
+  }
+}
+
+/* Diagnostic allocation failure must never change a rules decision. */
+static void observations(femu_rtdb_rules_level_t *level, bool enable) {
+  if (level == NULL) return;
+  femu_rtdb_rules_rule_t *rules[] = {level->read, level->write, level->validate};
+  for (size_t i = 0; i < 3; i++) {
+    femu_rtdb_rules_rule_t *rule = rules[i];
+    if (rule == NULL) continue;
+    if (enable) {
+      rule->observations = calloc(rule->node_count, sizeof(observation_t));
+    } else if (rule->observations != NULL) {
+      for (size_t j = 0; j < rule->node_count; j++) {
+        observation_t *o = &rule->observations[j];
+        free_histogram(&o->result);
+        free_histogram(&o->name);
+        free_histogram(&o->prefix);
+      }
+      free(rule->observations);
+    }
+  }
+  for (size_t i = 0; i < level->child_count; i++) observations(level->children[i].level, enable);
+}
+
 void femu_rtdb_rules_store_destroy(femu_rtdb_rules_store_t *store) {
   if (store == NULL) return;
   for (size_t i = 0U; i < store->count; i++) {
     free(store->items[i].ns);
     free(store->items[i].text);
+    observations(store->items[i].rules->root, false);
     femu_rtdb_rules_free(store->items[i].rules);
   }
   free(store->items);
@@ -130,6 +162,8 @@ femu_rtdb_rules_set_t femu_rtdb_rules_store_set(femu_rtdb_rules_store_t *store, 
       free(text);
       return FEMU_RTDB_RULES_SET_OK;
     }
+    observations(at->rules->root, false);
+    observations(rules->root, true);
     femu_rtdb_rules_free(at->rules);
     free(at->text);
     at->rules = rules;
@@ -160,6 +194,7 @@ femu_rtdb_rules_set_t femu_rtdb_rules_store_set(femu_rtdb_rules_store_t *store, 
   made->ns_len = ns.len;
   made->text = text;
   made->text_len = text_len;
+  observations(rules->root, true);
   made->rules = rules;
   return FEMU_RTDB_RULES_SET_OK;
 }

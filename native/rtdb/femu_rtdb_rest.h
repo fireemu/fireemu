@@ -15,7 +15,7 @@
  * - femu_rtdb_rules_store.c, femu_rtdb_rules_eval.c: the rules loaded for each namespace and their decisions.
  *
  * Not served yet, and answered by the one interim refusal `femu_rtdb_rest_pending` until their units land: `PATCH`
- * (RTDB-6), event streams (RTDB-7), and the rules coverage report (`/.inspect/coverage`). A namespace whose rules
+ * (RTDB-6) and event streams (RTDB-7). A namespace whose rules
  * were loaded (`PUT /.settings/rules.json`, femu_rtdb_db_load_rules) is judged by them; any other by the rules mode
  * (`RulesMode`).
  *
@@ -314,7 +314,6 @@ typedef enum {
   FEMU_RTDB_PENDING_PATCH,     /* RTDB-6 */
   FEMU_RTDB_PENDING_STREAM,    /* RTDB-7 */
   FEMU_RTDB_PENDING_RULES_PUT, /* RTDB-13 */
-  FEMU_RTDB_PENDING_COVERAGE,  /* RTDB-13 */
 } femu_rtdb_pending_t;
 
 /* `HttpResponse`. Zero it before the first use and release it with femu_rtdb_response_free. Header names and values

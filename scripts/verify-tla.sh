@@ -853,6 +853,7 @@ schedule_tlc_violation FirestoreDatabaseRules keep_on_fail SlotsHoldTheirLoads
 schedule_tlc RtdbMultiPathUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbMultiPathUpdate no_fork AllOrNothing
 schedule_tlc_violation RtdbMultiPathUpdate no_sort NoOverlapWritten
+schedule_tlc RtdbCoverage "$TLC_WORKERS_LIGHT"
 schedule_tlc RtdbPatchRules "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbPatchRules old_snapshot AuthorizedPublication
 schedule_tlc_violation RtdbPatchRules late_limit UnpublishedUnchanged
