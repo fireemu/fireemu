@@ -1274,7 +1274,7 @@ bool femu_test_fail_ws_handshake;
 #endif
 
 bool femu_rtdb_ws_failed(const ws_t *ws) {
-  return ws->failed;
+  return ws != NULL && ws->failed;
 }
 
 ws_t *femu_rtdb_ws_open(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t host, int64_t now,
@@ -1432,10 +1432,6 @@ static void ws_apply_pending(ws_t *ws, rest_call_t *call) {
     call->preserve_patch_order = false;
     femu_rtdb_response_free(&response);
   }
-}
-
-bool femu_rtdb_ws_failed(const ws_t *ws) {
-  return ws != NULL && ws->failed;
 }
 
 void femu_rtdb_ws_disconnect(ws_t *ws, int64_t now, const femu_rtdb_rest_observer_t *observer) {
