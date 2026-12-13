@@ -69,4 +69,12 @@ def compare(host, tmp, profile, large, field, varint, stage, fields):
                     status, text, messages = rpc(method, req)
                     answer.append((status, text, digest(messages)))
             results["_".join(row.values())] = answer
+    if not large:
+        for name, seconds in (("past", 1700000000), ("future", 1900000000)):
+            stamp = b"\x08" + varint(seconds)
+            pipeline = field(2, field(1, field(1, stage("collection", [field(5, b"/items")]))))
+            results[profile + "_new_" + name] = rpc("ExecutePipeline", db + pipeline + field(6, field(2, field(2, stamp))))
+        missing = field(1, b"projects/demo-pipeline/databases/missing")
+        results[profile + "_missing_valid"] = rpc("ExecutePipeline", missing + pipeline)
+        results[profile + "_missing_empty"] = rpc("ExecutePipeline", missing + field(2, field(1, b"")))
     return results

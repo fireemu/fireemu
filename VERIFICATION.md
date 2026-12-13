@@ -981,6 +981,12 @@ For REST ExecutePipeline requests, PAL and CBMC check which non-null spelling wi
 
 PAL and CBMC verify the string requirement for a recognized index_mode key and the choice of stage diagnostic given the profile and unsupported-stage flag. REST comparisons check decoded option names on structured pipelines, collection inputs and nine transforms, including escaping, stage key order and precedence over a missing pipeline. Key recognition, formatting and earlier argument validation remain outside those proofs. With several invalid structured keys, native reports the first in UTF-8 order. The Rust reference iterates a hash map, so the comparisons use at most one invalid structured key. A string-valued index_mode passes validation but remains unsupported for execution.
 
+### Enterprise pipeline validation before database admission
+
+The REST decoder checks the nested read-only timestamp and retry token before validating the source or opening a database. REST and gRPC comparisons cover a missing database with an empty source, a valid collection against that database and a new read-only transaction outside retained history. The nested read-time error follows transaction handling, which can differ from a top-level read time in strict mode.
+
+ExecutePipeline literal bytes allow trailing padding of any length and require a single base64 alphabet, with no whitespace or lone final sextet. Transaction tokens use the separate Firestore bytes syntax. PAL verifies the literal digit classifier for every byte. CBMC compares the production validator against an independent acceptance condition through six bytes, including mixed alphabets and padding. REST comparisons also cover null wrappers and geopoint ranges in option maps. JSON traversal, diagnostic priority, database admission and transport status mapping are outside these scalar and bounded proofs.
+
 ### Enterprise REST collection transactions
 
 REST collection pipelines use the shared query transaction manager. An existing transaction reads its pinned snapshot. A new transaction defaults to read-only, supports an explicit read time or read-write mode, and returns its token only on the first response element, including an empty result. Auto-commit sends a zero-write commit after the result is fully buffered. If evaluation fails, the pipeline rolls back only a transaction that it opened.

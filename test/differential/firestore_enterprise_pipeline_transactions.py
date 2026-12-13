@@ -55,4 +55,55 @@ def compare(request, host, path, profile):
                 result[name].append(execute(source, transaction=token))
                 result[name].append(post("rollback", {"transaction": token}))
                 result[name].append(execute(source, transaction=token))
+    errors = table.with_name("enterprise-pipeline-tx-errors.tsv")
+    with errors.open() as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            if row["Profile"] != profile:
+                continue
+            proto = row["Spelling"] == "proto"
+            fault, source = row["Fault"], row["Source"]
+            target = path.replace("(default)", "missing") if source == "missing" else path
+            collection = {"name": "collection", "args": [{"referenceValue": "/items"}]}
+            stages = [] if source == "empty" else [collection]
+            structured = {"pipeline": {"stages": stages}}
+            body = {"structured_pipeline" if proto else "structuredPipeline": structured}
+            tx_name = "new_transaction" if proto else "newTransaction"
+            times = {"past": "2024-01-01T00:00:00Z", "future": "2030-01-01T00:00:00Z", "badTime": "2026-99-99T00:00:00Z"}
+            if fault in times:
+                body[tx_name] = {"read_only" if proto else "readOnly": {"read_time" if proto else "readTime": times[fault]}}
+            elif fault == "badRetry":
+                body[tx_name] = {"read_write" if proto else "readWrite": {"retry_transaction" if proto else "retryTransaction": '!"!'}}
+            else:
+                key = "bytes_value" if proto else "bytesValue"
+                payloads = {"bytes": "!!!", "padding": "AA====", "mixed": "-/", "url": "-_",
+                            "space": "AA\n", "lone": "A", "nullBytes": None}
+                if fault in payloads:
+                    value = {key: payloads[fault]}
+                elif fault in ("latitude", "longitude"):
+                    value = {"geo_point_value" if proto else "geoPointValue": {fault: 181}}
+                elif fault == "nullStamp":
+                    value = {"timestamp_value" if proto else "timestampValue": None}
+                else:
+                    value = {"arrayValue": {"values": [{"mapValue": {"fields": {"x": {key: "!"}}}}]}}
+                if fault == "badArg":
+                    stages.append({"name": "limit", "args": [value]})
+                else:
+                    structured["options"] = {"k": value}
+            label = "tx_error_" + "_".join(row.values())
+            assert label not in result
+            result[label] = request(host, "POST", target + ":executePipeline", body)
+    source = {"name": "collection", "args": [{"referenceValue": "/items"}]}
+    for label, value in (
+        ("null_literal", {"nullValue": None}),
+        ("geo_boundary", {"geoPointValue": {"latitude": -90, "longitude": 180}}),
+        ("nested_geo", {"mapValue": {"fields": {"a": {"geoPointValue": {"longitude": -181}}}}}),
+        ("bytes_only_padding", {"bytesValue": "====="}),
+        ("bytes_std", {"bytesValue": "+/8="}),
+        ("bytes_embedded_pad", {"bytesValue": "AA=AA"}),
+        ("bytes_bad_before_retry", {"bytesValue": "AA=AA"}),
+    ):
+        body = {"structuredPipeline": {"pipeline": {"stages": [{**source, "options": {"k": value}}]}}}
+        if label == "bytes_bad_before_retry":
+            body["newTransaction"] = {"readWrite": {"retryTransaction": "!"}}
+        result["tx_control_" + label] = post("executePipeline", body)
     return result

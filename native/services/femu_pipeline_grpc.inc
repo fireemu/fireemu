@@ -315,6 +315,12 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
             http_status == 404U ? FEMU_GRPC_NOT_FOUND :
             http_status == 409U ? FEMU_GRPC_ABORTED :
             http_status == 429U ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INTERNAL;
+  if (producer->admission != FEMU_SVC_OK) {
+    /* The response text now lives in the request arena. Preserve the original gRPC status,
+     * including FAILED_PRECONDITION, which shares HTTP 400 with INVALID_ARGUMENT. */
+    const char *unused;
+    *status = svc_err_to_grpc_code(svc, producer->admission, &unused);
+  }
   *message = copy;
   femu_grpc_producer_free(producer);
   return;
