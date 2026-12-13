@@ -28,6 +28,18 @@ static inline uint32_t femu_pipeline_option_error(bool database_matches, bool tr
   return commit ? 3U : 0U;
 }
 
+/* Decide whether to announce, commit or release a transaction after evaluating the answer. */
+static inline uint32_t femu_pipeline_transaction_action(bool owned, bool commit, bool ready)
+  _ensures((return == 0) == (!owned && (!ready || !commit)))
+  _ensures((return == 1) == (owned && ready && !commit))
+  _ensures((return == 2) == (ready && commit))
+  _ensures((return == 3) == (owned && !ready))
+{
+  if (!ready) return owned ? 3U : 0U;
+  if (commit) return 2U;
+  return owned ? 1U : 0U;
+}
+
 /* A recorded wire error carries BadRequest details only in the strict profile. */
 static inline uint32_t femu_pipeline_envelope_status(bool strict, bool recorded)
   _ensures((return == 501) == (strict && !recorded))
