@@ -122,4 +122,9 @@ def compare(request, host, path, profile):
             source, {"name": "limit", "args": [{"integerValue": "1", "stringValue": None}]},
         ]}}
     })
+    result["tx_control_collection_null_sibling"] = post("executePipeline", {
+        "structuredPipeline": {"pipeline": {"stages": [
+            {"name": "collection", "args": [{"referenceValue": "/items", "stringValue": None}]},
+        ]}}
+    })
     return result

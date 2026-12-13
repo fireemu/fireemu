@@ -253,6 +253,11 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
     *message = "'auto_commit_transaction' must be used with a transaction.";
     return;
   }
+  if (input.commit && input.kind == FS_READ_TIME) {
+    *status = svc->profile.kind == FEMU_PROFILE_STRICT ? FEMU_GRPC_UNIMPLEMENTED : FEMU_GRPC_INVALID_ARGUMENT;
+    *message = "auto_commit_transaction requires a transaction or new_transaction consistency selector";
+    return;
+  }
   svc_buf_t request; sbuf_init(&request, arena, 256U);
   if (!fs_pg_stages(&request, pipeline)) {
     bool out_of_memory = request.oom;

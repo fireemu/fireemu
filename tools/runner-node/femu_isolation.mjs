@@ -305,6 +305,7 @@ export async function supervise({
       stop();
     } else if (type === "invoke") {
       const worker = await acquire(message.function);
+      await worker.clockPromise;
       emit(await invoke(worker, message));
     } else if (type === "clock:set") {
       clockVersion++;
@@ -315,8 +316,22 @@ export async function supervise({
         if (!worker.failed && worker.port !== undefined) {
           const step = worker.clockPromise.catch(() => {}).then(async () => {
             if (stopped || worker.failed || workers.get(worker.key) !== worker) return;
-            const reply = await invoke(worker, { ...message, invocationId: "clk-" + ++serial });
-            if (reply && reply.ok === false) throw new Error(reply.error || "Functions worker clock sync failed");
+            let timer = null;
+            try {
+              const reply = await Promise.race([
+                invoke(worker, { ...message, invocationId: "clk-" + ++serial }),
+                new Promise((_, reject) => {
+                  timer = setTimeout(() => reject(new Error("Functions worker clock sync timed out")), 5000);
+                }),
+              ]);
+              if (reply && reply.ok === false) throw new Error(reply.error || "Functions worker clock sync failed");
+            } catch (error) {
+              try { worker.child.kill("SIGKILL"); } catch {}
+              worker.fail(error);
+              throw error;
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
           });
           worker.clockPromise = step;
           acks.push(step);
@@ -326,6 +341,7 @@ export async function supervise({
       emit({ type: "result", invocationId, ok: true });
     } else if (type === "clock:runDue") {
       if (!specs.size) {
+        await discovery.clockPromise;
         emit(await invoke(discovery, message));
         return;
       }
@@ -336,6 +352,7 @@ export async function supervise({
         const row = { codebase: hello.manifest.codebase, function: name, timers: null };
         if (worker && !worker.failed) {
           await worker.ready;
+          await worker.clockPromise;
           const reply = await invoke(worker, message);
           if (reply.error) throw new Error(reply.error);
           row.timers = reply.timers;
@@ -404,7 +421,9 @@ export async function supervise({
     return;
   }
   try { discovery.child.kill("SIGKILL"); } catch {}
-  await discovery.exited;
+  await Promise.race([discovery.exited, sleep(2000).catch(() => {})]);
+  discovery.child.stdout?.destroy?.();
+  discovery.child.stdin?.destroy?.();
   if (stopped) return;
   const exported = new Map(hello.manifest.functions.map(spec => [spec.name, spec]));
   for (const entry of entries) {

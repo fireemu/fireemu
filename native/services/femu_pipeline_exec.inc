@@ -690,7 +690,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
   const femu_json_val_t *arg = &args->u.array_val.items[0];
   const femu_json_val_t *ref = femu_json_object_get(arg, femu_slice_from_cstr("referenceValue"));
-  if (arg->kind != FEMU_JSON_OBJECT || arg->u.object_val.count != 1U || !ref || ref->kind != FEMU_JSON_STRING ||
+  if (arg->kind != FEMU_JSON_OBJECT || fs_pipeline_effective_value_keys(arg, NULL) != 1U || !ref || ref->kind != FEMU_JSON_STRING ||
       ref->u.str_val.len < 2U || ref->u.str_val.ptr[0] != '/' || memchr(ref->u.str_val.ptr + 1U, '/', ref->u.str_val.len - 1U))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
   if (!fs_pipeline_empty_options(stage, 2U)) {
@@ -759,7 +759,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     } else if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("select")) && selection == NULL && !plan.has_removals) {
       const femu_json_val_t *map = femu_json_object_get(param, femu_slice_from_cstr("mapValue"));
       const femu_json_val_t *fields = femu_json_object_get(map, femu_slice_from_cstr("fields"));
-      if (param->kind != FEMU_JSON_OBJECT || param->u.object_val.count != 1U ||
+      if (param->kind != FEMU_JSON_OBJECT || fs_pipeline_effective_value_keys(param, NULL) != 1U ||
           !map || map->kind != FEMU_JSON_OBJECT || map->u.object_val.count != 1U ||
           !fields || fields->kind != FEMU_JSON_OBJECT)
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
