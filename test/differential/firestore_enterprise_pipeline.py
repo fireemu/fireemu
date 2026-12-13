@@ -1,5 +1,6 @@
 import argparse, csv, json, pathlib, random, subprocess, tempfile, time, urllib.request, urllib.error
 
+import firestore_enterprise_pipeline_options as options
 import firestore_enterprise_pipeline_remove as removal
 import firestore_enterprise_pipeline_sort as sorting
 import firestore_enterprise_pipeline_transactions as transactions
@@ -150,6 +151,7 @@ def case(binary, profile):
                         # Keep repeated keys intact through the HTTP transport.
                         raw = "{" + ",".join(json.dumps(k) + ":" + json.dumps(v) for k, v in members) + "}"
                         result["option_values_" + "_".join(row.values())] = request(host, "POST", path + ":executePipeline", raw.encode())
+                result.update(options.compare(request, host, path, profile))
                 result.update(transactions.compare(request, host, path, profile))
                 original = run([])
                 table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-envelope.tsv"
