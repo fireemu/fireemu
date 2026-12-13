@@ -4640,8 +4640,18 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
       if (srv->product_ctx[i] == NULL) return false;
     }
     srv->product_listen_fd[i] = femu_tcp_listen_host(product_host(cfg, i), pp->port, &srv->bound_product_port[i]);
-    if (srv->product_listen_fd[i] < 0 ||
-        !femu_event_loop_add(&srv->loop, srv->product_listen_fd[i], FEMU_EV_READ,
+    if (srv->product_listen_fd[i] < 0) {
+      if (pp->best_effort) {
+        if (pp->ops->destroy != NULL && srv->product_ctx[i] != NULL) pp->ops->destroy(srv->product_ctx[i]);
+        srv->product_ctx[i] = NULL;
+        srv->product_ops[i] = NULL;
+        srv->product_settings[i] = NULL;
+        srv->bound_product_port[i] = 0U;
+        continue;
+      }
+      return false;
+    }
+    if (!femu_event_loop_add(&srv->loop, srv->product_listen_fd[i], FEMU_EV_READ,
                              (void *)(uintptr_t)(TAG_LISTEN_PRODUCT_BASE + i))) {
       return false;
     }
@@ -5013,16 +5023,25 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
         return false;
       }
     }
-    char firestore_env[208] = "", auth_env[112] = "", functions_env[112] = "", functions_url[112] = "";
+    char firestore_env[208] = "", auth_env[112] = "", functions_env[112] = "", functions_url[112] = "", ui_url[64] = "null";
     unsigned fs = (unsigned)srv->bound_firestore_port;
     unsigned auth = (unsigned)femu_selected_port(srv->auth_disabled, srv->bound_http_port);
     unsigned fn = (unsigned)srv->bound_functions_port;
+    unsigned ui_p = 0U;
+    for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+      if (srv->product_ops[i] != NULL && srv->product_ops[i]->name != NULL &&
+          strcmp(srv->product_ops[i]->name, "ui") == 0 && srv->bound_product_port[i] != 0U) {
+        ui_p = (unsigned)srv->bound_product_port[i];
+        break;
+      }
+    }
     int nf = fs ? snprintf(firestore_env, sizeof(firestore_env),
                            ",\"FIRESTORE_EMULATOR_HOST\":\"%s:%u\","
                            "\"FIREBASE_FIRESTORE_EMULATOR_ADDRESS\":\"%s:%u\"", fs_host, fs, fs_host, fs) : 0;
     int na = auth ? snprintf(auth_env, sizeof(auth_env), ",\"FIREBASE_AUTH_EMULATOR_HOST\":\"%s:%u\"", control_host, auth) : 0;
     int ne = fn ? snprintf(functions_env, sizeof(functions_env), ",\"FIREEMU_FUNCTIONS_HOST\":\"%s:%u\"", fn_host, fn) : 0;
     int nu = fn ? snprintf(functions_url, sizeof(functions_url), ",\"functionsUrl\":\"http://%s:%u\"", fn_host, fn) : 0;
+    int nui = ui_p ? snprintf(ui_url, sizeof(ui_url), "\"http://127.0.0.1:%u/ui/\"", ui_p) : 4;
     /* Each enabled product contributes a leading comma after the two project variables. */
     char env[sizeof(firestore_env) + sizeof(auth_env) + sizeof(storage_env) + sizeof(functions_env) +
              sizeof(product_env) + sizeof(appcheck_env)];
@@ -5030,13 +5049,14 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
                          firestore_env, auth_env, storage_env, functions_env, product_env, appcheck_env);
     int dn = -1;
     if ((size_t)nf < sizeof(firestore_env) && (size_t)na < sizeof(auth_env) &&
-        (size_t)ne < sizeof(functions_env) && (size_t)nu < sizeof(functions_url) && (size_t)count < sizeof(env)) {
+        (size_t)ne < sizeof(functions_env) && (size_t)nu < sizeof(functions_url) &&
+        (size_t)nui < sizeof(ui_url) && (size_t)count < sizeof(env)) {
       dn = snprintf(desc, sizeof(desc),
                     "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":null,"
-                    "\"hostingSites\":[],\"uiUrl\":null%s,\"controlUrl\":\"http://%s:%u\","
+                    "\"hostingSites\":[],\"uiUrl\":%s%s,\"controlUrl\":\"http://%s:%u\","
                     "\"controlToken\":\"%s\",\"environment\":{"
                     "\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"%s}}",
-                    (long)getpid(), srv->project_id, functions_url, control_host, (unsigned)srv->bound_http_port,
+                    (long)getpid(), srv->project_id, ui_url, functions_url, control_host, (unsigned)srv->bound_http_port,
                     srv->control_token, srv->project_id, srv->project_id, env);
     }
     wipe_bytes(env, sizeof(env));

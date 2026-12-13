@@ -1442,7 +1442,7 @@ static int cmd_up(int argc, char **argv) {
     }
     if (firebase_json != NULL && !apply_up_firebase_json(firebase_json, &cfg, &owned)) {
       up_owned_free(&owned);
-      return 2;
+      return 1;
     }
   }
 
@@ -1652,24 +1652,31 @@ static int cmd_up(int argc, char **argv) {
     selection.named[FEMU_PRODUCT_TASKS] = starts_tasks;
     femu_product_ports_apply(&cfg, &selection, requests);
     if (!has_ui_port_flag) {
-      bool ui_en = false;
+      bool ui_en = true;
+      bool ui_explicit = false;
       uint16_t ui_p = 4000U;
       if (owned.has_config && owned.config.has_ui_port) {
         ui_p = owned.config.ui_port;
         ui_en = ui_p != 0U;
+        ui_explicit = true;
       }
       if (owned.has_firebase_json && owned.firebase_json.has_ui) {
         if (owned.firebase_json.has_ui_port) {
           ui_p = owned.firebase_json.ui_port;
           ui_en = ui_p != 0U;
+          ui_explicit = true;
         } else if (!owned.firebase_json.has_ui_enabled || owned.firebase_json.ui_enabled) {
           ui_en = ui_p != 0U;
+          ui_explicit = true;
         }
         if (owned.firebase_json.has_ui_enabled && !owned.firebase_json.ui_enabled) {
           ui_en = false;
         }
       }
-      if (ui_en) femu_ui_enable(&cfg, ui_p);
+      if (ui_en) {
+        femu_ui_enable(&cfg, ui_p);
+        cfg.product_ports[FEMU_UI_PRODUCT_SLOT].best_effort = !ui_explicit;
+      }
     }
     if (cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled) {
       /* `configured_pubsub_handle` (daemon.rs:3040): the profile, the token, the dead-letter grant rule, the project

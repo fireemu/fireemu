@@ -69,16 +69,18 @@ def live_ui_status(binary, cfg, fb, extra_args, tdir):
     cfg_path.write_text(json.dumps(cfg))
     proc, ready = start_live(binary, cfg_path, extra_args, tdir)
     try:
-        ui_addr = ready.get("uiAddr")
-        if ui_addr is None:
+        ui_url = ready.get("uiUrl")
+        if ui_url is None:
             return None
+        assert ui_url.startswith("http://") and ui_url.endswith("/ui/"), ui_url
+        ui_addr = ui_url[len("http://"):-len("/ui/")]
         req = urllib.request.Request(
             f"http://{ui_addr}/ui/api/config",
             headers={"Authorization": f"Bearer {ready['controlToken']}"},
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-            return (resp.status, body.get("uiAddr") == ui_addr)
+            return (ui_url, resp.status, body.get("uiAddr") == ui_addr)
     finally:
         stop_proc(proc)
 
@@ -117,21 +119,46 @@ def main():
             else:
                 assert rn.stderr.strip() == rr.stderr.strip(), (name, rn.stderr, rr.stderr)
 
-        # Live startup cases: daemon.uiPort, emulators.ui.port, emulators.ui.enabled=false, --ui-port 0 override.
-        p1, p2, p3 = free_port(), free_port(), free_port()
+        # Verify `up` exit code on invalid emulators.ui.enabled matches Rust (1).
+        bad_dir = root / "cfg-bad_enabled"
+        rn_up = subprocess.run([str(native), "up", "--config", str(bad_dir / "cfg.json"), "--ui-port", "0"], capture_output=True, text=True)
+        rr_up = subprocess.run([str(rust), "up", "--config", str(bad_dir / "cfg.json"), "--ui-port", "0"], capture_output=True, text=True)
+        assert rn_up.returncode == rr_up.returncode == 1, (rn_up.returncode, rr_up.returncode, rn_up.stderr, rr_up.stderr)
+
+        # Live startup cases verifying actual uiUrl and /ui/api/config responses.
+        p1, p2, p3, p4 = free_port(), free_port(), free_port(), free_port()
         live_cases = [
-            ("daemon_ui_port", {"schemaVersion": 1, "daemon": {"uiPort": p1}}, None, []),
-            ("daemon_ui_zero", {"schemaVersion": 1, "daemon": {"uiPort": 0}}, None, []),
-            ("fb_ui_port", {"schemaVersion": 1, "firebaseJson": "fb.json"}, {"emulators": {"ui": {"port": p2}}}, []),
-            ("fb_ui_disabled", {"schemaVersion": 1, "firebaseJson": "fb.json"}, {"emulators": {"ui": {"enabled": False, "port": p3}}}, []),
-            ("cli_zero_override", {"schemaVersion": 1, "daemon": {"uiPort": p1}}, None, ["--ui-port", "0"]),
+            ("daemon_ui_port", {"schemaVersion": 1, "daemon": {"uiPort": p1}}, None, [], f"http://127.0.0.1:{p1}/ui/"),
+            ("daemon_ui_zero", {"schemaVersion": 1, "daemon": {"uiPort": 0}}, None, [], None),
+            ("fb_ui_port", {"schemaVersion": 1, "firebaseJson": "fb.json"}, {"emulators": {"ui": {"port": p2}}}, [], f"http://127.0.0.1:{p2}/ui/"),
+            ("fb_ui_disabled", {"schemaVersion": 1, "firebaseJson": "fb.json"}, {"emulators": {"ui": {"enabled": False, "port": p3}}}, [], None),
+            ("cli_override_port", {"schemaVersion": 1, "daemon": {"uiPort": p1}}, None, ["--ui-port", str(p4)], f"http://127.0.0.1:{p4}/ui/"),
+            ("cli_zero_override", {"schemaVersion": 1, "daemon": {"uiPort": p1}}, None, ["--ui-port", "0"], None),
         ]
-        for name, cfg, fb, extra in live_cases:
+        for name, cfg, fb, extra, expected_url in live_cases:
             got = live_ui_status(native, cfg, fb, extra, root / f"live-n-{name}")
             exp = live_ui_status(rust, cfg, fb, extra, root / f"live-r-{name}")
             assert got == exp, (name, got, exp)
+            if expected_url is None:
+                assert got is None, (name, got)
+            else:
+                assert got == (expected_url, 200, True), (name, got, expected_url)
 
-    print(f"daemon_ui_port: {len(config_cases)} config cases + {len(live_cases)} live cases matched Rust")
+        # Best-effort default port 4000: if 4000 is held busy, default startup still succeeds with uiUrl=None.
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            holder.bind(("127.0.0.1", 4000))
+            holder.listen(1)
+            got_busy = live_ui_status(native, {"schemaVersion": 1}, None, [], root / "live-n-busy4000")
+            exp_busy = live_ui_status(rust, {"schemaVersion": 1}, None, [], root / "live-r-busy4000")
+            assert got_busy is None and exp_busy is None, (got_busy, exp_busy)
+        except OSError:
+            pass
+        finally:
+            holder.close()
+
+    print(f"daemon_ui_port: {len(config_cases)} config cases + {len(live_cases)} live cases + busy-default matched Rust")
     return 0
 
 

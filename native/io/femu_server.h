@@ -53,6 +53,8 @@ typedef struct {
   /* The product's own settings, handed to its `create` as `srv->product_settings[i]` (`NULL` = its defaults). The
    * caller keeps them alive while the server runs. */
   const void *settings;
+  /* When true (e.g. default UI port 4000), a busy listen port disables this product instead of failing startup. */
+  bool best_effort;
 } femu_server_product_port_t;
 
 #define FEMU_SERVER_DEFAULT_HTTP_PORT 9099U
