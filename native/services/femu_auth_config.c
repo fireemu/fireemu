@@ -2562,8 +2562,36 @@ static const femu_json_val_t *cfg_authorized_domains(femu_arena_t *arena, const 
 }
 
 bool auth_config_authorizes_domain(const femu_services_t *svc, femu_slice_t project, femu_slice_t host, femu_arena_t *arena) {
-  const femu_json_val_t *domains = cfg_authorized_domains(arena, cfg_load_doc(svc, arena), project);
-  for (size_t i = 0U; domains != NULL && i < domains->u.array_val.count; i++) {
+  femu_slice_t raw;
+  const femu_json_val_t *doc = NULL;
+  if (femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &raw)) {
+    femu_json_val_t parsed;
+    if (femu_json_parse(raw, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT ||
+        arena->allocation_failed) {
+      return false;
+    }
+    doc = &parsed;
+    const femu_json_val_t *domains = cfg_authorized_domains(arena, doc, project);
+    if (domains == NULL || arena->allocation_failed) return false;
+    for (size_t i = 0U; i < domains->u.array_val.count; i++) {
+      const femu_json_val_t *d = &domains->u.array_val.items[i];
+      if (d->kind != FEMU_JSON_STRING || d->u.str_val.len != host.len) continue;
+      bool same = true;
+      for (size_t k = 0U; same && k < host.len; k++) {
+        uint8_t a = d->u.str_val.ptr[k], b = host.ptr[k];
+        if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = (uint8_t)(b + ('a' - 'A'));
+        same = a == b;
+      }
+      if (same) return true;
+    }
+    return false;
+  }
+  doc = cfg_seed_doc(svc, arena, NULL);
+  if (doc == NULL || arena->allocation_failed) return false;
+  const femu_json_val_t *domains = cfg_authorized_domains(arena, doc, project);
+  if (domains == NULL || arena->allocation_failed) return false;
+  for (size_t i = 0U; i < domains->u.array_val.count; i++) {
     const femu_json_val_t *d = &domains->u.array_val.items[i];
     if (d->kind != FEMU_JSON_STRING || d->u.str_val.len != host.len) continue;
     bool same = true;
