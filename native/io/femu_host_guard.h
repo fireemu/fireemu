@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "pal.h"
@@ -35,13 +37,48 @@ typedef struct {
 typedef struct {
   bool single_label;
   size_t count;
-  femu_host_entry_t entries[FEMU_HOST_MAX_ENTRIES];
+  size_t cap;
+  femu_host_entry_t *entries;
 } femu_host_policy_t;
 
-/* Pure PAL kernel: validates an ASCII decimal TCP port string (`0..=65535`, non-empty, digits only). */
+static inline void femu_host_policy_destroy(femu_host_policy_t *p) {
+  if (p == NULL) return;
+  free(p->entries);
+  p->entries = NULL;
+  p->count = 0U;
+  p->cap = 0U;
+}
+
+static inline bool femu_host_policy_push(femu_host_policy_t *p, const femu_host_entry_t *entry) {
+  if (p->count == p->cap) {
+    size_t ncap = p->cap == 0U ? 8U : p->cap * 2U;
+    if (ncap > (SIZE_MAX / sizeof(femu_host_entry_t))) return false;
+    femu_host_entry_t *ne = (femu_host_entry_t *)realloc(p->entries, ncap * sizeof(*ne));
+    if (ne == NULL) return false;
+    p->entries = ne;
+    p->cap = ncap;
+  }
+  p->entries[p->count++] = *entry;
+  return true;
+}
+
+static inline bool femu_host_policy_clone(femu_host_policy_t *dst, const femu_host_policy_t *src) {
+  memset(dst, 0, sizeof(*dst));
+  dst->single_label = src->single_label;
+  if (src->count == 0U) return true;
+  dst->entries = (femu_host_entry_t *)malloc(src->count * sizeof(*dst->entries));
+  if (dst->entries == NULL) return false;
+  memcpy(dst->entries, src->entries, src->count * sizeof(*dst->entries));
+  dst->count = src->count;
+  dst->cap = src->count;
+  return true;
+}
+
+/* Pure PAL kernel: validates an ASCII decimal TCP port string (`0..=65535`, non-empty, digits only;
+ * leading zeros allowed as in Rust `u16::from_str`). */
 static inline bool femu_host_port_ok(_array const uint8_t *s, size_t len)
   _requires(s._length == len) {
-  if (len == 0U || len > 5U) return false;
+  if (len == 0U) return false;
   uint32_t v = 0U;
   for (size_t i = 0U; i < len; i++) {
     uint8_t c = s[i];
@@ -197,6 +234,44 @@ static inline bool femu_host_policy_admits_name(const femu_host_policy_t *policy
     }
   }
   return false;
+}
+
+/* Formats the exact Rust `HostRefusal::body()` JSON for a refused Host header (or malformed/duplicate Host). */
+static inline void femu_host_format_refusal_json(const uint8_t *host_ptr, size_t host_len, size_t host_count,
+                                                 char *out, size_t out_cap) {
+  char refused_name[FEMU_HOST_MAX_NAME_BYTES + 1U];
+  refused_name[0] = '\0';
+  if (host_count == 1U && host_ptr != NULL && host_len > 0U && host_ptr[0] != (uint8_t)'[') {
+    const uint8_t *colon = (const uint8_t *)memchr(host_ptr, ':', host_len);
+    size_t hlen = colon != NULL ? (size_t)(colon - host_ptr) : host_len;
+    bool port_ok = (colon == NULL) || femu_host_port_ok(colon + 1U, host_len - hlen - 1U);
+    if (port_ok && !femu_host_is_ipv4(host_ptr, hlen)) {
+      size_t nlen = 0U;
+      if (!femu_host_normalize_name(host_ptr, hlen, refused_name, sizeof(refused_name), &nlen)) {
+        refused_name[0] = '\0';
+      }
+    }
+  }
+  if (refused_name[0] != '\0') {
+    (void)snprintf(
+        out, out_cap,
+        "{\"error\":{\"code\":403,\"message\":\"fireemu does not answer Host \\\"%s\\\": as a defence against DNS "
+        "rebinding it answers localhost, IP addresses, names under .internal and the names listed in "
+        "network.allowedHosts (allowedHosts in the [network] section of fireemu.toml, or \\\"network\\\": "
+        "{\\\"allowedHosts\\\": [...]} in fireemu.json) (single-label names too with network.allowNonLoopbackHosts); "
+        "see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer\","
+        "\"status\":\"PERMISSION_DENIED\"}}",
+        refused_name);
+  } else {
+    (void)snprintf(
+        out, out_cap,
+        "{\"error\":{\"code\":403,\"message\":\"fireemu does not answer this Host header: as a defence against DNS "
+        "rebinding it answers localhost, IP addresses, names under .internal and the names listed in "
+        "network.allowedHosts (allowedHosts in the [network] section of fireemu.toml, or \\\"network\\\": "
+        "{\\\"allowedHosts\\\": [...]} in fireemu.json) (single-label names too with network.allowNonLoopbackHosts); "
+        "see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer\","
+        "\"status\":\"PERMISSION_DENIED\"}}");
+  }
 }
 
 #endif

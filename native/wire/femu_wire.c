@@ -204,17 +204,7 @@ femu_conn_proto_t femu_wire_sniff_connection_proto(femu_slice_t buf) {
 /* --- DNS-Rebinding `Host` Guard (`fireemu_core_session::host_guard` exact parity) --- */
 
 static bool host_port_ok(const uint8_t *p, size_t n) {
-  if (n == 0U || n > 5U) {
-    return false;
-  }
-  uint32_t acc = 0U;
-  for (size_t i = 0U; i < n; i++) {
-    if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') {
-      return false;
-    }
-    acc = acc * 10U + (uint32_t)(p[i] - (uint8_t)'0');
-  }
-  return acc <= 65535U;
+  return femu_host_port_ok(p, n);
 }
 
 /* Strict Rust `std::net::Ipv4Addr::from_str` parser (no octal `010`, no hex `0x`, 4 decimal octets) */

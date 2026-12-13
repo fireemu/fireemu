@@ -2816,10 +2816,9 @@ static bool read_network(cfg_ctx_t *c, const femu_json_val_t *root) {
                         "subdomains, or \"*\"",
                         i, quoted);
       }
-      if (c->cfg->host_policy.count >= FEMU_HOST_MAX_ENTRIES) {
-        return cfg_fail(c, "network.allowedHosts exceeds maximum of %u entries", (unsigned)FEMU_HOST_MAX_ENTRIES);
+      if (!femu_host_policy_push(&c->cfg->host_policy, &entry)) {
+        return cfg_fail(c, "out of memory");
       }
-      c->cfg->host_policy.entries[c->cfg->host_policy.count++] = entry;
     }
   }
   return true;
@@ -2906,6 +2905,7 @@ void femu_config_destroy(femu_config_t *cfg) {
   cfg->appcheck_json = NULL;
   femu_storage_settings_free(cfg->storage_settings);
   cfg->storage_settings = NULL;
+  femu_host_policy_destroy(&cfg->host_policy);
   if (cfg->auth_arena != NULL) {
     femu_arena_destroy(cfg->auth_arena);
     free(cfg->auth_arena);

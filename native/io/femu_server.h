@@ -295,6 +295,7 @@ typedef struct {
   uint16_t bound_storage_port; /* `0` while the Storage port is not open */
   size_t storage_buffered_body_bytes;
   bool require_control_auth;
+  bool non_loopback_control_auth;
   femu_host_policy_t host_policy;
   bool stop_requested;
   /* Set while the Functions worker is loading: the data and Functions listeners accept nothing, so no Auth

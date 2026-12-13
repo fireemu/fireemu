@@ -1275,6 +1275,15 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   femu_slice_t m = req->method;
   femu_slice_t p = req->path_raw;
   bool is_health = (p.len >= 8U && memcmp(p.ptr, "/health/", 8U) == 0);
+  if (srv->non_loopback_control_auth && !is_health && !request_token_matches(srv, req)) {
+    static const char k_nl_token_err[] =
+        "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : network.allowNonLoopbackHosts is on, so "
+        "every control request needs Authorization: Bearer <control token> (FIREEMU_CONTROL_TOKEN in a fireemu exec "
+        "command)\",\"status\":\"PERMISSION_DENIED\"}}";
+    send_http1_slice(srv, c, 403U, "Forbidden", "application/json; charset=utf-8", NULL, 0U,
+                     femu_slice_from_cstr(k_nl_token_err), ka);
+    return;
+  }
   bool is_privileged = (!femu_slice_eq(m, femu_slice_from_cstr("GET")) && !is_health);
 
   static const char k_session_prefix[] = "/v1/sessions/";
@@ -4098,8 +4107,8 @@ static bool fs_http_commit_route(femu_server_t *srv, const femu_http1_req_t *req
          femu_slice_eq(path.segments[5], femu_slice_from_cstr("documents"));
 }
 
-/* DNS-rebinding Host header guard on HTTP/1 product listeners (reference `fireemu_core_session::host_guard`). */
-static bool enforce_host_guard_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
+/* DNS-rebinding Host header refusal on HTTP/1 product listeners (reference `fireemu_core_session::host_guard`). */
+static void send_host_refusal_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
   size_t host_count = 0U;
   femu_slice_t host_val = femu_slice_from_bytes(NULL, 0U);
   for (size_t i = 0U; i < req->header_count; i++) {
@@ -4108,72 +4117,10 @@ static bool enforce_host_guard_http1(femu_server_t *srv, femu_conn_t *c, const f
       host_val = req->headers[i].value;
     }
   }
-  if (host_count == 0U) return true; /* HTTP/1.0 without Host is admitted. */
-  bool admitted = false;
-  char refused_name[FEMU_HOST_MAX_NAME_BYTES + 1U];
-  refused_name[0] = '\0';
-  if (host_count == 1U && host_val.len > 0U) {
-    if (host_val.ptr[0] == '[') {
-      const uint8_t *rb = (const uint8_t *)memchr(host_val.ptr + 1U, ']', host_val.len - 1U);
-      if (rb != NULL) {
-        size_t addr_len = (size_t)(rb - (host_val.ptr + 1U));
-        size_t suffix_len = (size_t)((host_val.ptr + host_val.len) - (rb + 1U));
-        bool port_valid = (suffix_len == 0U) ||
-                          (suffix_len > 1U && rb[1] == ':' && femu_host_port_ok(rb + 2U, suffix_len - 1U));
-        if (port_valid && addr_len > 0U && addr_len < 64U) {
-          char ipbuf[64];
-          memcpy(ipbuf, host_val.ptr + 1U, addr_len);
-          ipbuf[addr_len] = '\0';
-          struct in6_addr in6;
-          if (inet_pton(AF_INET6, ipbuf, &in6) == 1) admitted = true;
-        }
-      }
-    } else {
-      const uint8_t *colon = (const uint8_t *)memchr(host_val.ptr, ':', host_val.len);
-      size_t host_len = colon != NULL ? (size_t)(colon - host_val.ptr) : host_val.len;
-      bool port_valid = (colon == NULL) ||
-                        femu_host_port_ok(colon + 1U, (size_t)((host_val.ptr + host_val.len) - (colon + 1U)));
-      if (port_valid) {
-        if (femu_host_is_ipv4(host_val.ptr, host_len)) {
-          admitted = true;
-        } else {
-          char norm[FEMU_HOST_MAX_NAME_BYTES + 1U];
-          size_t nlen = 0U;
-          if (femu_host_normalize_name(host_val.ptr, host_len, norm, sizeof(norm), &nlen)) {
-            if (femu_host_policy_admits_name(&srv->host_policy, norm, nlen)) {
-              admitted = true;
-            } else {
-              memcpy(refused_name, norm, nlen + 1U);
-            }
-          }
-        }
-      }
-    }
-  }
-  if (admitted) return true;
   char body[768];
-  if (refused_name[0] != '\0') {
-    (void)snprintf(
-        body, sizeof(body),
-        "{\"error\":{\"code\":403,\"message\":\"fireemu does not answer Host \\\"%s\\\": as a defence against DNS "
-        "rebinding it answers localhost, IP addresses, names under .internal and the names listed in "
-        "network.allowedHosts (allowedHosts in the [network] section of fireemu.toml, or \\\"network\\\": "
-        "{\\\"allowedHosts\\\": [...]} in fireemu.json) (single-label names too with network.allowNonLoopbackHosts); "
-        "see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer\","
-        "\"status\":\"PERMISSION_DENIED\"}}",
-        refused_name);
-  } else {
-    (void)snprintf(
-        body, sizeof(body),
-        "{\"error\":{\"code\":403,\"message\":\"fireemu does not answer this Host header: as a defence against DNS "
-        "rebinding it answers localhost, IP addresses, names under .internal and the names listed in "
-        "network.allowedHosts (allowedHosts in the [network] section of fireemu.toml, or \\\"network\\\": "
-        "{\\\"allowedHosts\\\": [...]} in fireemu.json) (single-label names too with network.allowNonLoopbackHosts); "
-        "see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer\","
-        "\"status\":\"PERMISSION_DENIED\"}}");
-  }
-  send_http1_json(srv, c, 403U, "Forbidden", body, req->keep_alive);
-  return false;
+  femu_host_format_refusal_json(host_val.ptr, host_val.len, host_count, body, sizeof(body));
+  send_http1_slice(srv, c, 403U, "Forbidden", "application/json; charset=utf-8", NULL, 0U,
+                   femu_slice_from_cstr(body), false);
 }
 
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
@@ -4247,7 +4194,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       break;
     }
     if (we == FEMU_WIRE_ERR_HOST_FORBIDDEN) {
-      (void)enforce_host_guard_http1(srv, c, &req);
+      send_host_refusal_http1(srv, c, &req);
       break;
     }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE && is_wc_head) {
@@ -4288,12 +4235,6 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       break;
     }
     bool control_route = c->is_control && !auth_route && !project_management_route(req.path_raw);
-    if (!enforce_host_guard_http1(srv, c, &req)) {
-      if (!c->active || c->gen != generation) return;
-      consume_http1_request(c, consumed, is_st_head);
-      if (!c->close_after_write) storage_body_release(srv, c);
-      continue;
-    }
     if (control_route && gate_origin.len <= sizeof(c->cors_origin)) {
       if (gate_origin.len > 0U) memcpy(c->cors_origin, gate_origin.ptr, gate_origin.len);
       c->cors_origin_len = gate_origin.len;
@@ -5022,6 +4963,7 @@ void femu_server_destroy(femu_server_t *srv) {
   free(srv->conns);
   srv->conns = NULL;
   srv->max_conns = 0U;
+  femu_host_policy_destroy(&srv->host_policy);
   femu_fs_webchannel_destroy(srv);
   femu_sessions_destroy(srv->sessions);
   srv->sessions = NULL;

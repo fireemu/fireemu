@@ -5,6 +5,7 @@
 void proof_host_guard(void) {
   /* Port validation boundaries */
   assert(femu_host_port_ok((const uint8_t *)"0", 1U));
+  assert(femu_host_port_ok((const uint8_t *)"000080", 6U));
   assert(femu_host_port_ok((const uint8_t *)"8080", 4U));
   assert(femu_host_port_ok((const uint8_t *)"65535", 5U));
   assert(!femu_host_port_ok((const uint8_t *)"65536", 5U));
@@ -38,6 +39,8 @@ void proof_host_guard(void) {
   femu_host_policy_t pol;
   pol.single_label = false;
   pol.count = 0U;
+  pol.cap = 0U;
+  pol.entries = NULL;
   assert(femu_host_policy_admits_name(&pol, "localhost", 9U));
   assert(femu_host_policy_admits_name(&pol, "a.localhost", 11U));
   assert(femu_host_policy_admits_name(&pol, "host.docker.internal", 20U));
@@ -47,8 +50,9 @@ void proof_host_guard(void) {
   pol.single_label = true;
   assert(femu_host_policy_admits_name(&pol, "fireemu", 7U));
   pol.single_label = false;
-  pol.entries[0] = e;
+  pol.entries = &e;
   pol.count = 1U;
+  pol.cap = 1U;
   assert(femu_host_policy_admits_name(&pol, "corp.example", 12U));
   assert(femu_host_policy_admits_name(&pol, "api.corp.example", 16U));
   assert(!femu_host_policy_admits_name(&pol, "badcorp.example", 15U));

@@ -642,10 +642,17 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
       return;
     }
     if (we == FEMU_WIRE_ERR_HOST_FORBIDDEN) {
-      refuse(srv, c, 403U, "Forbidden", "application/json; charset=utf-8",
-             "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"Host refused as a defence against DNS "
-             "rebinding\"}}",
-             false);
+      size_t hcnt = 0U;
+      femu_slice_t hval = femu_slice_from_bytes(NULL, 0U);
+      for (size_t i = 0U; i < req.header_count; i++) {
+        if (req.headers[i].name.len == 4U && strncasecmp((const char *)req.headers[i].name.ptr, "host", 4U) == 0) {
+          hcnt++;
+          hval = req.headers[i].value;
+        }
+      }
+      char hbody[768];
+      femu_host_format_refusal_json(hval.ptr, hval.len, hcnt, hbody, sizeof(hbody));
+      refuse(srv, c, 403U, "Forbidden", "application/json; charset=utf-8", hbody, false);
       return;
     }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) {
