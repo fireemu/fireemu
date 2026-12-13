@@ -6161,7 +6161,9 @@ char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt) {
   char clock[FEMU_RFC3339_MAX_BYTES];
   femu_i128_t now = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
   if (femu_format_rfc3339(now, false, clock, NULL) == FEMU_CLOCK_OK) rt_ui_string(&out, "clock", clock);
-  fn_db_printf(&out, ",\"functionsAddr\":\"127.0.0.1:%u\"", (unsigned)rt->srv->bound_functions_port);
+  char fn_host_buf[64];
+  const char *fn_host = femu_server_connect_host(rt->srv->bind_hosts.functions, fn_host_buf);
+  fn_db_printf(&out, ",\"functionsAddr\":\"%s:%u\"", fn_host, (unsigned)rt->srv->bound_functions_port);
   fn_db_puts(&out, ",\"codebases\":[{\"codebase\":\"default\",\"declared\":null,\"language\":\"node\"}],\"functions\":[");
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
     const femu_fn_def_t *def = &rt->registry.defs[i];
