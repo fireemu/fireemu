@@ -18,6 +18,7 @@
 #include "femu_config_port_source.h"
 #include "femu_auth_signin_config.h"
 #include "femu_config.h"
+#include "femu_cli_hub_clients.h"
 #include "femu_config_show.h"
 #include "femu_storage_config.h"
 #include "femu_firebase_json.h"
@@ -1891,6 +1892,10 @@ int main(int argc, char **argv) {
     }
     printf("femu_cli %s\n", FEMU_VERSION);
     return 0;
+  }
+  if (argc >= 2 && (strcmp(argv[1], "env") == 0 || strcmp(argv[1], "clock") == 0 ||
+                    strcmp(argv[1], "ctl") == 0 || strcmp(argv[1], "emulators:export") == 0)) {
+    return femu_cli_hub_clients(argc, argv);
   }
   if (argc >= 2 && strcmp(argv[1], "config") == 0) {
     return femu_cli_config_show(argc, argv);
