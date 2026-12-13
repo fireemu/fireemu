@@ -97,6 +97,7 @@ typedef struct {
   size_t count;
   femu_fs_index_def_t *defs;
   /* The file's single-field overrides (heap strings and modes). */
+  femu_fs_ttl_catalog_t shared_ttl;
   size_t override_count;
   femu_fs_field_override_t *overrides;
 } fsa_configured_t;
@@ -110,6 +111,7 @@ typedef struct {
 } fsa_withdrawn_t;
 
 struct femu_fs_admin {
+  femu_fs_ttl_catalog_t *ttl;
   int64_t cooldown_seconds;
   bool started;
   femu_i128_t created_at;
@@ -226,10 +228,30 @@ static void fsa_op_free(fsa_op_t *op) {
   op->current = NULL;
 }
 
+const femu_fs_ttl_catalog_t *femu_fs_admin_ttl_catalogs(const femu_services_t *svc) {
+  return svc->fs_admin ? svc->fs_admin->ttl : NULL;
+}
+
+static void fsa_ttl_clear(femu_fs_ttl_catalog_t *catalog) {
+  for (size_t i = 0; i < catalog->count; ++i) {
+    free(catalog->fields[i].group);
+    free(catalog->fields[i].field);
+  }
+  catalog->count = 0;
+}
+
+static void fsa_ttl_drop(femu_fs_ttl_catalog_t **link) {
+  femu_fs_ttl_catalog_t *old = *link;
+  *link = old->next;
+  fsa_ttl_clear(old);
+  free(old);
+}
+
 void femu_fs_admin_reset(femu_fs_admin_t *a) {
   if (a == NULL) return;
   for (size_t i = 0U; i < a->op_count; i++) fsa_op_free(&a->ops[i]);
   for (size_t i = 0U; i < a->index_count; i++) fsa_def_free(&a->indexes[i].def);
+  while (a->ttl) fsa_ttl_drop(&a->ttl);
   free(a->dbs);
   free(a->deleted);
   free(a->ops);
@@ -265,6 +287,7 @@ void femu_fs_admin_destroy(femu_fs_admin_t *a) {
   for (size_t i = 0U; i < a->configured_count; i++) {
     for (size_t k = 0U; k < a->configured[i].count; k++) fsa_def_free(&a->configured[i].defs[k]);
     free(a->configured[i].defs);
+    fsa_ttl_clear(&a->configured[i].shared_ttl);
     fsa_overrides_free(a->configured[i].overrides, a->configured[i].override_count);
   }
   free(a);
@@ -1648,6 +1671,12 @@ static bool fsa_delete_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t
   memmove(&c->a->dbs[at], &c->a->dbs[at + 1U], (c->a->db_count - at - 1U) * sizeof(fsa_db_t));
   c->a->db_count--;
   fsa_drop_indexes(c->a, project, database);
+  for (femu_fs_ttl_catalog_t **p = &c->a->ttl; *p; p = &(*p)->next) {
+    if (fsa_eq((*p)->project, project) && fsa_eq((*p)->database, database)) {
+      fsa_ttl_drop(p);
+      break;
+    }
+  }
   /* A database created again under the id starts without the rules set for this one (reference `admin/rest.rs` 899). */
   femu_services_forget_database_rules(c->svc, database);
   femu_sbuf_t b;
@@ -2900,6 +2929,100 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
   return fsa_ok(&c->r, init_s);
 }
 
+static char *fsa_strdup_cstr(const char *s, size_t n);
+
+static bool fsa_ttl_set(femu_fs_ttl_catalog_t *catalog, femu_slice_t group, femu_slice_t field,
+                        const char *offset, bool enable) {
+  size_t i = 0;
+  while (i < catalog->count && femu_slice_cmp(femu_slice_from_cstr(catalog->fields[i].group), group) < 0) ++i;
+  femu_fs_ttl_field_t *item = &catalog->fields[i];
+  if (i < catalog->count && fsa_eq(item->group, group)) {
+    if (!fsa_eq(item->field, field)) return false;
+    if (!enable) {
+      free(item->group);
+      free(item->field);
+      memmove(item, item + 1, (catalog->count - i - 1) * sizeof(*item));
+      --catalog->count;
+    } else snprintf(item->offset, sizeof(item->offset), "%s", offset);
+    return true;
+  }
+  if (!enable) return true;
+  if (catalog->count == 64) return false;
+  char *g = fsa_strdup_cstr((const char *)group.ptr, group.len);
+  char *f = fsa_strdup_cstr((const char *)field.ptr, field.len);
+  if (!g || !f) { free(g); free(f); return false; }
+  memmove(item + 1, item, (catalog->count - i) * sizeof(*item));
+  *item = (femu_fs_ttl_field_t){.group = g, .field = f};
+  snprintf(item->offset, sizeof(item->offset), "%s", offset);
+  ++catalog->count;
+  return true;
+}
+
+static bool fsa_ttl_offset(femu_slice_t value, char out[16]) {
+  if (value.len < 2 || value.ptr[value.len - 1] != 's') return false;
+  size_t i = value.ptr[0] == '-' ? 1 : 0, start = i;
+  uint64_t seconds = 0;
+  for (; i < value.len - 1 && value.ptr[i] >= '0' && value.ptr[i] <= '9'; ++i) {
+    seconds = seconds * 10 + value.ptr[i] - '0';
+    if (seconds > INT32_MAX) return false;
+  }
+  if (i == start || (start && seconds)) return false;
+  if (i < value.len - 1) {
+    if (value.ptr[i++] != '.' || i == value.len - 1 || value.len - 1 - i > 9) return false;
+    while (i < value.len - 1) if (value.ptr[i++] != '0') return false;
+  }
+  snprintf(out, 16, "%us", (unsigned)seconds);
+  return true;
+}
+
+/* Only the TTL field mask is supported here. A shared declaration becomes project state on first mutation. */
+static bool fsa_patch_ttl(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database, femu_slice_t group, femu_slice_t path) {
+  femu_slice_t mask, field;
+  if (!fsa_param(c, "updateMask", &mask) || !fsa_eq("ttlConfig", mask) || !c->body ||
+      c->body->kind != FEMU_JSON_OBJECT || !fsa_collection_id_ok(group) || fsa_eq("*", path) ||
+      !femu_services_canonical_field_path(path, c->arena, &field))
+    return fsa_error(&c->r, "INVALID_ARGUMENT", "Invalid TTL field or mask");
+  if (!fsa_get(c->svc, c->a, project, database)) return fsa_missing_database(c, project, database);
+  const femu_json_val_t *ttl = femu_json_object_get(c->body, femu_slice_from_cstr("ttlConfig"));
+  if (ttl && ttl->kind != FEMU_JSON_OBJECT) return fsa_error(&c->r, "INVALID_ARGUMENT", "Invalid TTL configuration");
+  const femu_json_val_t *offset = ttl ? femu_json_object_get(ttl, femu_slice_from_cstr("expirationOffset")) : NULL;
+  char duration[16] = "";
+  if (offset && (offset->kind != FEMU_JSON_STRING || !fsa_ttl_offset(offset->u.str_val, duration)))
+    return fsa_error(&c->r, "INVALID_ARGUMENT", "Invalid TTL expiration offset");
+  femu_fs_ttl_catalog_t **link = &c->a->ttl;
+  while (*link) {
+    int cmp = femu_slice_cmp(femu_slice_from_cstr((*link)->project), project);
+    if (!cmp) cmp = femu_slice_cmp(femu_slice_from_cstr((*link)->database), database);
+    if (!cmp) {
+      if (!fsa_ttl_set(*link, group, field, duration, ttl != NULL))
+        return fsa_error(&c->r, "INVALID_ARGUMENT", "Cannot configure TTL field");
+      *c->mutated = true;
+      return fsa_ok_cstr(&c->r, "{\"done\":true}");
+    }
+    if (cmp > 0) break;
+    link = &(*link)->next;
+  }
+  femu_fs_ttl_catalog_t *catalog = calloc(1, sizeof(*catalog));
+  if (!catalog) return fsa_error(&c->r, "INTERNAL", "Out of memory");
+  const fsa_configured_t *cfg = fsa_configured_of(c->a, database);
+  bool ok = fsa_copy_id(catalog->project, project) && fsa_copy_id(catalog->database, database);
+  if (cfg && !fsa_listed(c->a->dropped, c->a->dropped_count, project, database, NULL)) {
+    for (size_t i = 0; ok && i < cfg->shared_ttl.count; ++i) {
+      const femu_fs_ttl_field_t *item = &cfg->shared_ttl.fields[i];
+      ok = fsa_ttl_set(catalog, femu_slice_from_cstr(item->group), femu_slice_from_cstr(item->field), "", true);
+    }
+  }
+  if (!ok || !fsa_ttl_set(catalog, group, field, duration, ttl != NULL)) {
+    fsa_ttl_clear(catalog);
+    free(catalog);
+    return fsa_error(&c->r, "INVALID_ARGUMENT", "Cannot configure TTL field");
+  }
+  catalog->next = *link;
+  *link = catalog;
+  *c->mutated = true;
+  return fsa_ok_cstr(&c->r, "{\"done\":true}");
+}
+
 bool femu_fs_admin_http1_ex(femu_services_t *svc,
                             femu_slice_t method,
                             femu_slice_t path_raw,
@@ -2944,7 +3067,9 @@ bool femu_fs_admin_http1_ex(femu_services_t *svc,
                   (femu_slice_eq(action, femu_slice_from_cstr("restore")) || femu_slice_eq(action, femu_slice_from_cstr("clone")))) ||
                  (databases && nseg >= 4U && SEG_IS(3, "backupSchedules")) || (locations && nseg >= 4U && SEG_IS(3, "backups"));
   /* `is_admin_path`. */
-  bool admin = false;
+  bool ttl_patch = databases && nseg == 7 && action.len == 0 && SEG_IS(3, "collectionGroups") &&
+                   SEG_IS(5, "fields") && fsa_eq("PATCH", method);
+  bool admin = ttl_patch;
   if ((databases || locations) && (nseg == 2U || nseg == 3U) && action.len == 0U) admin = true;
   if (databases && nseg == 3U &&
       (femu_slice_eq(action, femu_slice_from_cstr("exportDocuments")) ||
@@ -3086,6 +3211,7 @@ bool femu_fs_admin_http1_ex(femu_services_t *svc,
     }
     return fsa_not_found_text(&c);
   }
+  if (ttl_patch) return fsa_patch_ttl(&c, project, database, seg[4], seg[6]);
   if (fsa_indexes(&c, method, project, database, seg[4], nseg - 6U, nseg == 7U ? seg[6] : femu_slice_from_bytes(NULL, 0U))) {
     return true;
   }
@@ -3268,7 +3394,7 @@ static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t pat
 /* The `fieldOverrides` of an index file (`parse_field_overrides`; `deploy` under the strict profile): heap entries in
  * `*out`. */
 static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, bool deploy, femu_arena_t *arena,
-                              femu_fs_field_override_t **out, size_t *count, char *err, size_t cap) {
+                              femu_fs_field_override_t **out, size_t *count, femu_fs_ttl_catalog_t *policies, char *err, size_t cap) {
   *out = NULL;
   *count = 0U;
   const femu_json_val_t *list = femu_json_object_get(root, femu_slice_from_cstr("fieldOverrides"));
@@ -3294,6 +3420,14 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, boo
       ok = fsa_cfg_fail(err, cap, "field override %.*s: ttl must be a boolean", (int)(path.len > 200U ? 200U : path.len),
                         (const char *)path.ptr);
       break;
+    }
+    if (ttl && ttl->u.bool_val) {
+      femu_slice_t field;
+      if (!fsa_collection_id_ok(group) || fsa_eq("*", path) || !femu_services_canonical_field_path(path, arena, &field) ||
+          !fsa_ttl_set(policies, group, field, "", true)) {
+        ok = fsa_cfg_fail(err, cap, "%s: invalid or conflicting TTL policy", file);
+        break;
+      }
     }
     const femu_json_val_t *indexes = femu_json_object_get(ov, femu_slice_from_cstr("indexes"));
     fsa_ov_at_t at = {file, i, group};
@@ -3435,12 +3569,14 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
   }
   femu_fs_field_override_t *overrides = NULL;
   size_t override_count = 0U;
+  femu_fs_ttl_catalog_t policies = {0};
   if (ok) {
-    ok = fsa_cfg_overrides(&root, path, svc->profile.kind == FEMU_PROFILE_STRICT, &arena, &overrides, &override_count, err,
+    ok = fsa_cfg_overrides(&root, path, svc->profile.kind == FEMU_PROFILE_STRICT, &arena, &overrides, &override_count, &policies, err,
                            err_cap);
   }
   femu_arena_destroy(&arena);
   if (!ok) {
+    fsa_ttl_clear(&policies);
     for (size_t i = 0U; i < count; i++) fsa_def_free(&defs[i]);
     free(defs);
     return false;
@@ -3454,6 +3590,7 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
       for (size_t i = 0U; i < count; i++) fsa_def_free(&defs[i]);
       free(defs);
       fsa_overrides_free(overrides, override_count);
+      fsa_ttl_clear(&policies);
       return fsa_cfg_fail(err, err_cap, "%s: more index files than femu_cli holds", path);
     }
     slot = &a->configured[a->configured_count++];
@@ -3464,6 +3601,8 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
     free(slot->defs);
     fsa_overrides_free(slot->overrides, slot->override_count);
   }
+  fsa_ttl_clear(&slot->shared_ttl);
+  slot->shared_ttl = policies;
   slot->defs = defs;
   slot->count = count;
   slot->overrides = overrides;

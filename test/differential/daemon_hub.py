@@ -41,6 +41,11 @@ def exercise(binary, reference, mode, ui, origin, port):
         root = Path(d)
         ready = root / "ready.json"
         locator = root / f"hub-{PROJECT}.json"
+        if mode == "live":
+            locator.write_text(json.dumps({"pid": os.getpid()}))
+            locator.chmod(0o600)
+        if mode in ("empty", "corrupt"):
+            locator.write_text("{" if mode == "corrupt" else "")
         if mode == "stale":
             locator.write_text('{"pid":2147483647}')
             locator.chmod(0o600)
@@ -48,6 +53,9 @@ def exercise(binary, reference, mode, ui, origin, port):
         cfg = {"schemaVersion": 1, "appCheck": {"enabled": False}}
         selection = "auth" if mode == "export" else "auth,firestore,storage,database,pubsub"
         if mode == "suite":
+            cfg["firestore"] = {"indexFile": "indexes.json"}
+            (root / "indexes.json").write_text(json.dumps({"indexes": [], "fieldOverrides": [
+                {"collectionGroup": "items", "fieldPath": "expires", "ttl": True, "indexes": []}]}))
             selection = "auth,firestore,storage,database,pubsub"
         if functions:
             source = root / "codebase"
@@ -82,6 +90,8 @@ def exercise(binary, reference, mode, ui, origin, port):
                 time.sleep(.02)
             if mode == "conflict":
                 assert proc.poll() == 1 and not ready.exists(), log.read_text()
+                diagnostic = log.read_text()
+                assert "127.0.0.1:4400" in diagnostic and os.strerror(errno.EADDRINUSE) in diagnostic, diagnostic
                 return "conflict"
             assert ready.exists(), log.read_text()
             info = json.loads(ready.read_text())
@@ -98,6 +108,9 @@ def exercise(binary, reference, mode, ui, origin, port):
             elif mode in ("firebase", "explicit", "daemon"):
                 assert endpoint.port == port
             private = json.loads(locator.read_text())
+            if mode == "live":
+                assert private == {"pid": os.getpid()}
+                return "live"
             assert private["pid"] == proc.pid and private["origins"] == ["http://" + addr]
             assert private["fireemuControlToken"] == info["controlToken"]
             assert private["fireemuControlUrl"] == info["controlUrl"]
@@ -156,10 +169,19 @@ def exercise(binary, reference, mode, ui, origin, port):
                     finally:
                         conn.close()
 
+                seed("storage", "PATCH", f"/storage/v1/b/{PROJECT}.appspot.com",
+                     b'{"versioning":{"enabled":true},"iamConfiguration":{"uniformBucketLevelAccess":{"enabled":true}}}')
+                seed("storage", "POST", f"/upload/storage/v1/b/{PROJECT}.appspot.com/o?uploadType=media&name=sample", b"old")
                 seed("storage", "POST", f"/upload/storage/v1/b/{PROJECT}.appspot.com/o?uploadType=media&name=sample", b"content")
                 seed("database", "PUT", f"/item.json?ns={PROJECT}", b"42")
                 seed("firestore", "PATCH", f"/v1/projects/{PROJECT}/databases/(default)/documents/items/one",
                      b'{"fields":{"value":{"integerValue":"42"}}}')
+                seed("firestore", "POST", f"/v1/projects/{PROJECT}/databases?databaseId=other",
+                     b'{"locationId":"nam5","type":"FIRESTORE_NATIVE"}')
+                seed("firestore", "PATCH", f"/v1/projects/{PROJECT}/databases/(default)/collectionGroups/logs/fields/end?updateMask=ttlConfig",
+                     b'{"ttlConfig":{}}')
+                seed("firestore", "PATCH", f"/v1/projects/{PROJECT}/databases/other/documents/items/two",
+                     b'{"fields":{"value":{"integerValue":"43"}}}')
                 (root / "suite").mkdir(mode=0o700)
                 result = call("POST", "/_admin/export", token, '{"path":"suite"}')
                 assert result[0] == 200, result
@@ -169,6 +191,23 @@ def exercise(binary, reference, mode, ui, origin, port):
                 assert (directory / "firestore_export/all_namespaces/all_kinds/output-0").stat().st_size > 0
                 assert [f.read_bytes() for f in (directory / "storage_export/blobs").iterdir()] == [b"content"]
                 assert json.loads((directory / f"database_export/{PROJECT}.json").read_text()) == {"item": 42}
+                assert result[1]["storageOmitted"]["noncurrentGenerations"] == 1 and result[1]["warnings"]
+                results.append(json.loads((directory / "storage_export/buckets.json").read_text()))
+                results.append(json.loads((directory / "fireemu-firestore-field-config.json").read_text()))
+                named = (directory / "firestore_export_other/all_namespaces/all_kinds/output-0").read_bytes()
+                assert b"dev~" + PROJECT.encode() in named and b"two" in named and b"other" not in named
+                seed("firestore", "PATCH", f"/v1/projects/{PROJECT}/databases/other/collectionGroups/logs/fields/end?updateMask=ttlConfig",
+                     b'{"ttlConfig":{"expirationOffset":"60s"}}')
+                seed("database", "PUT", f"/item.json?ns={PROJECT}", b"43")
+                (directory / "keep").mkdir()
+                (directory / "keep/file").write_text("mine")
+                second = call("POST", "/_admin/export", token, '{"path":"suite"}')
+                assert second == result, second
+                policies = json.loads((directory / "fireemu-firestore-field-config.json").read_text())
+                assert policies["version"] == 2
+                results.append(policies)
+                assert (directory / "keep/file").read_text() == "mine"
+                assert json.loads((directory / f"database_export/{PROJECT}.json").read_text()) == {"item": 43}
             if mode == "export":
                 (root / "file").write_text("preserved")
                 (root / "link").symlink_to(root / "file")
@@ -178,6 +217,24 @@ def exercise(binary, reference, mode, ui, origin, port):
                 results.append(call("POST", "/_admin/export", dict(token, Origin="http://localhost"), "{}"))
                 results.append(call("POST", "/_admin/export", token, '{"path":"out"}'))
                 assert (root / "out/firebase-export-metadata.json").is_file()
+                (root / "out/keep").write_text("mine")
+                boundary = '{"path":"out"}'.ljust(65536)
+                reply = call("POST", "/_admin/export", token, boundary)
+                assert reply[0] == 200, reply
+                assert (root / "out/keep").read_text() == "mine"
+                for extra, status in [(token, 413), ({}, 403), (dict(token, Origin="https://example.org"), 403)]:
+                    for framing in [{"Content-Length": "65537"}, {"Content-Length": "20000000"}, {"Transfer-Encoding": "chunked"}]:
+                        reply = call("POST", "/_admin/export", {**extra, **framing, "Expect": "100-continue"})
+                        assert reply[0] == status, reply
+                        results.append(reply)
+                (root / "out/link").symlink_to(root / "file")
+                assert call("POST", "/_admin/export", token, '{"path":"out"}')[0] == 500
+                assert (root / "out/link").is_symlink() and (root / "out/keep").read_text() == "mine"
+                (root / "out/link").unlink()
+                (root / "out").chmod(0o777)
+                assert call("POST", "/_admin/export", token, json.dumps({"path": "out/sub"}))[0] == 500
+                results.append(call("POST", "/_admin/export", token, json.dumps({"path": "out"}))[0])
+                (root / "out").chmod(0o700)
                 assert (root / "file").read_text() == "preserved" and (root / "link").is_symlink()
             if mode == "replace":
                 replacement = root / "replacement"
@@ -192,7 +249,9 @@ def exercise(binary, reference, mode, ui, origin, port):
                 proc.kill()
                 proc.wait()
                 raise
-            if mode == "replace":
+            if mode == "live":
+                assert json.loads(locator.read_text()) == {"pid": os.getpid()}
+            elif mode == "replace":
                 assert locator.read_text() == '{"pid":1}'
             else:
                 assert not locator.exists(), "locator survived shutdown"
@@ -203,7 +262,7 @@ def main():
     config_cases(binaries)
     with TABLE.open() as table:
         cases = list(csv.reader(table, delimiter="\t"))[1:]
-    for mode, ui, origin in cases + [(name, "0", "absent") for name in ("daemon", "functions", "export", "suite", "stale", "replace")]:
+    for mode, ui, origin in cases + [(name, "0", "absent") for name in ("daemon", "functions", "export", "suite", "stale", "replace", "corrupt", "empty", "live")]:
         with socket.socket() as sock:
             if mode in ("busy", "conflict"):
                 try:

@@ -6,6 +6,7 @@ bool nondet_bool(void);
 void proof_hub_policy(void) {
   bool cli = nondet_bool(), daemon = nondet_bool(), firebase = nondet_bool();
   assert(femu_hub_best_effort(cli, daemon, firebase) == (!cli && !daemon && !firebase));
+  assert(femu_hub_trusted_directory(cli, daemon, firebase) == (cli && (!daemon || firebase)));
   bool browser = nondet_bool(), toggle = nondet_bool();
   assert(femu_hub_requires_token(true, toggle, browser));
   assert(femu_hub_requires_token(false, true, browser) == browser);

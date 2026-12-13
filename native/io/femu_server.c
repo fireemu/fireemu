@@ -4915,6 +4915,9 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
         hub->port == 0U, hub->port, configured, sizeof(configured) / sizeof(configured[0]),
         &srv->bound_product_port[FEMU_HUB_SLOT], pick, femu_fd_close_safe);
     if (srv->product_listen_fd[FEMU_HUB_SLOT] < 0) {
+      int failure = errno;
+      fprintf(stderr, "error: bind %s:%u: %s\n", pick == hub_ipv6_listener ? "[::1]" : "127.0.0.1",
+              (unsigned)hub->port, failure ? strerror(failure) : "no available Hub port");
       femu_server_destroy(srv);
       return false;
     }

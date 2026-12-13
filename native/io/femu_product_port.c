@@ -647,6 +647,16 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
       pc->expect_sent = false;
       continue;
     }
+    /* Let the Hub apply Host, capability and browser checks before rejecting an unread export body. */
+    if (hub && req.headers_complete && (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE || req.body_chunked) &&
+        femu_slice_eq(req.method, femu_slice_from_cstr("POST")) &&
+        femu_slice_eq(req.path_raw, femu_slice_from_cstr("/_admin/export"))) {
+      req.keep_alive = false;
+      req.body = femu_slice_from_bytes(NULL, 0);
+      req.consumed_bytes = 0;
+      req.body_chunked = false;
+      we = FEMU_WIRE_OK;
+    }
     if (we == FEMU_WIRE_NEED_MORE) {
       if (pc->request_since_ms == 0ULL) pc->request_since_ms = product_now_ms();
       if (req.headers_complete && req.http_minor == 1U && req.expects_100_continue && !pc->expect_sent) {

@@ -35,25 +35,24 @@ static void reclaim_locator(const char *path) {
   int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) return;
   if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022) ||
-      st.st_size <= 0 || st.st_size > 65536) {
+      st.st_size < 0 || st.st_size > 65536) {
     close(fd);
     return;
   }
   femu_ready_file_t old = {.dev = st.st_dev, .ino = st.st_ino, .len = (size_t)st.st_size, .active = true};
   if (strlen(path) >= sizeof(old.path)) { close(fd); return; }
   strcpy(old.path, path);
-  old.bytes = malloc(old.len);
+  old.bytes = malloc(old.len ? old.len : 1);
   bool read_ok = old.bytes && read(fd, old.bytes, old.len) == (ssize_t)old.len;
   close(fd);
   femu_arena_t arena;
   if (read_ok && femu_arena_init(&arena, 4096)) {
     femu_json_val_t root;
-    if (femu_json_parse(femu_slice_from_bytes(old.bytes, old.len), &arena, &root) == FEMU_JSON_OK) {
-      const femu_json_val_t *pid = femu_json_object_get(&root, femu_slice_from_cstr("pid"));
-      if (pid && pid->kind == FEMU_JSON_INT64 && pid->u.int64_val > 0 && pid->u.int64_val <= INT32_MAX &&
-          kill((pid_t)pid->u.int64_val, 0) < 0 && errno == ESRCH)
-        femu_ready_file_withdraw(&old);
-    }
+    femu_json_err_t parsed = femu_json_parse(femu_slice_from_bytes(old.bytes, old.len), &arena, &root);
+    const femu_json_val_t *pid = parsed == FEMU_JSON_OK ? femu_json_object_get(&root, femu_slice_from_cstr("pid")) : NULL;
+    if (parsed != FEMU_JSON_ERR_OOM && (!pid || pid->kind != FEMU_JSON_INT64 || pid->u.int64_val <= 0 ||
+        pid->u.int64_val > INT32_MAX || (kill((pid_t)pid->u.int64_val, 0) < 0 && errno == ESRCH)))
+      femu_ready_file_withdraw(&old);
     femu_arena_destroy(&arena);
   }
   free(old.bytes);
@@ -144,11 +143,12 @@ static void message(femu_ps_buf_t *out, bool error, const char *text) {
   femu_ps_buf_str(out, "}");
 }
 
-static void export_report(femu_server_t *srv, femu_ps_buf_t *out) {
+static void export_report(femu_server_t *srv, femu_ps_buf_t *out, femu_hub_omissions_t lost) {
   femu_ps_service_t *ps = femu_ps_port_service(srv);
   bool tasks = srv->bound_product_port[FEMU_PRODUCT_TASKS] != 0;
   bool appcheck = femu_appcheck_is_served(srv->services.appcheck) && !femu_appcheck_is_implicit(srv->services.appcheck);
-  if (!ps && !tasks && !appcheck) {
+  bool storage = lost.noncurrent || lost.versioned || lost.labeled || lost.public_read;
+  if (!ps && !tasks && !appcheck && !storage) {
     message(out, false, "OK");
     return;
   }
@@ -183,11 +183,32 @@ static void export_report(femu_server_t *srv, femu_ps_buf_t *out) {
   bool omitted[] = {ps != NULL, tasks, appcheck};
   femu_ps_buf_t warnings;
   femu_ps_buf_init(&warnings);
-  femu_ps_buf_str(out, "],\"omittedServices\":[");
+  if (storage) {
+    char report[256];
+    snprintf(report, sizeof(report), "],\"storageOmitted\":{\"noncurrentGenerations\":%zu,\"versionedBuckets\":%zu,"
+             "\"labeledBuckets\":%zu,\"publicReadObjects\":%zu}", lost.noncurrent, lost.versioned, lost.labeled, lost.public_read);
+    femu_ps_buf_str(out, report);
+    size_t values[] = {lost.noncurrent, lost.versioned, lost.labeled, lost.public_read};
+    const char *labels[] = {" noncurrent generation(s)", " bucket(s) with versioning configuration",
+                            " bucket(s) with custom bucket metadata/labels", " publicRead object(s)"};
+    femu_ps_buf_str(&warnings, "\"storage export preserves live objects and uniformBucketLevelAccess only; omitted ");
+    bool separator = false;
+    for (size_t i = 0; i < 4; ++i) {
+      if (!values[i]) continue;
+      if (separator) femu_ps_buf_str(&warnings, ", ");
+      femu_ps_buf_u64(&warnings, values[i]);
+      femu_ps_buf_str(&warnings, labels[i]);
+      separator = true;
+    }
+    femu_ps_buf_str(&warnings, " (use Test World checkpoints to preserve historical generations, bucket settings, and publicRead ACLs)\"");
+  } else femu_ps_buf_str(out, "]");
+  femu_ps_buf_str(out, ",\"omittedServices\":[");
+  comma = false;
   for (size_t i = 0; i < 3; ++i) {
     if (!omitted[i]) continue;
+    if (comma) femu_ps_buf_str(out, ",");
+    comma = true;
     if (warnings.len) {
-      femu_ps_buf_str(out, ",");
       femu_ps_buf_str(&warnings, ",");
     }
     femu_ps_buf_str(out, "{\"service\":\"");
@@ -222,7 +243,8 @@ static uint16_t run_export(femu_server_t *srv, const femu_http1_req_t *req, femu
     message(out, false, "No running emulators support import/export.");
     return 400;
   }
-  if (req->body.len > 65536 || header(req, "transfer-encoding", NULL)) {
+  /* The product listener dispatches refused framing with zero consumed bytes and closes after the reply. */
+  if (!req->consumed_bytes || req->body.len > FEMU_HUB_BODY_LIMIT || header(req, "transfer-encoding", NULL)) {
     message(out, false, "the export request body must be at most 65536 bytes");
     return 413;
   }
@@ -237,10 +259,18 @@ static uint16_t run_export(femu_server_t *srv, const femu_http1_req_t *req, femu
   }
   femu_ps_buf_free(&diagnostic);
   femu_arena_t arena;
-  if (!femu_arena_init(&arena, 4096)) return 500;
+  if (!femu_arena_init(&arena, 4096)) {
+    message(out, false, "out of memory");
+    return 500;
+  }
   femu_json_val_t root;
-  const femu_json_val_t *path = femu_json_parse_unsigned(req->body, &arena, (femu_json_parse_opts_t){127, false}, &root) == FEMU_JSON_OK
-      ? femu_json_object_get(&root, femu_slice_from_cstr("path")) : NULL;
+  femu_json_err_t parsed = femu_json_parse_unsigned(req->body, &arena, (femu_json_parse_opts_t){127, false}, &root);
+  if (parsed != FEMU_JSON_OK) {
+    femu_arena_destroy(&arena);
+    message(out, false, parsed == FEMU_JSON_ERR_OOM ? "out of memory" : "the export request body is not JSON: invalid value");
+    return parsed == FEMU_JSON_ERR_OOM ? 500 : 400;
+  }
+  const femu_json_val_t *path = femu_json_object_get(&root, femu_slice_from_cstr("path"));
   uint16_t status = 400;
   if (!path || path->kind != FEMU_JSON_STRING) {
     message(out, false, "the export request has no \"path\"");
@@ -253,17 +283,15 @@ static uint16_t run_export(femu_server_t *srv, const femu_http1_req_t *req, femu
     } else {
       if (s.len) memcpy(dest, s.ptr, s.len);
       dest[s.len] = 0;
-      errno = EINVAL;
-      if (s.len && !memchr(dest, 0, s.len) && (*runner)(srv, dest)) {
+      femu_hub_omissions_t lost = {0};
+      const char *why = !s.len ? "cannot resolve the export path: cannot make an empty path absolute" :
+                        !strcmp(dest, "/") ? "the export path has no parent directory" :
+                        memchr(dest, 0, s.len) ? "the export path contains a null byte" : (*runner)(srv, dest, &lost);
+      if (!why) {
         status = 200;
-        export_report(srv, out);
+        export_report(srv, out, lost);
       } else {
         char text[4608];
-        const char *why = strerror(errno);
-        if (!s.len) why = "cannot resolve the export path: cannot make an empty path absolute";
-        else if (!strcmp(dest, "/")) why = "the export path has no parent directory";
-        else if (errno == ELOOP) why = "the export target is a symlink, which an export never follows";
-        else if (errno == ENOTDIR) why = "the export target is not a directory";
         snprintf(text, sizeof(text), "export: %s: %s", dest, why);
         message(out, false, text);
       }
@@ -394,4 +422,4 @@ static femu_product_verdict_t respond(femu_server_t *srv, void *ctx, femu_conn_r
   return FEMU_PRODUCT_REPLIED;
 }
 
-const femu_product_ops_t femu_hub_ops = {.name = "hub", .on_request = respond};
+const femu_product_ops_t femu_hub_ops = {.name = "hub", .max_body_bytes = FEMU_HUB_BODY_LIMIT, .on_request = respond};

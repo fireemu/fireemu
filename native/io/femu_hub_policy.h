@@ -17,4 +17,11 @@ static inline bool femu_hub_requires_token(bool exporting, bool toggle, bool bro
   return exporting || (toggle && browser);
 }
 
+/* A root-owned sticky parent is the sole exception for a shared directory. */
+static inline bool femu_hub_trusted_directory(bool owner, bool shared, bool sticky_parent)
+  _ensures(return == (owner && (!shared || sticky_parent)))
+{
+  return owner && (!shared || sticky_parent);
+}
+
 #endif
