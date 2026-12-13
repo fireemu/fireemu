@@ -257,6 +257,7 @@ struct femu_fn_runtime {
   femu_server_t *srv;
   char functions_dir[1024];
   char runner_script[PATH_MAX];
+  char resolved_node[PATH_MAX];
   char *functions_source;
   char **runner_argv;
   size_t runner_argc;
@@ -891,10 +892,20 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
 
 static bool rt_resolve_node_exe(char *path, size_t capacity) {
   femu_node_location_t node;
-  if (!femu_find_node(&node) || strlen(node.path) >= capacity)
-    return false;
-  strcpy(path, node.path);
-  return true;
+  if (femu_find_node(&node) && strlen(node.path) < capacity) {
+    strcpy(path, node.path);
+    return true;
+  }
+  const char *env_node = getenv("FIREEMU_NODE");
+  if (env_node != NULL && env_node[0] != '\0') return false;
+  static const char *const k_fallbacks[] = {"/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"};
+  for (size_t i = 0U; i < sizeof(k_fallbacks) / sizeof(k_fallbacks[0]); i++) {
+    if (strlen(k_fallbacks[i]) < capacity && access(k_fallbacks[i], X_OK) == 0) {
+      strcpy(path, k_fallbacks[i]);
+      return true;
+    }
+  }
+  return false;
 }
 
 static bool rt_resolve_custom_runner(const femu_fn_runtime_t *rt, char *path, size_t capacity) {
@@ -930,8 +941,16 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
 
   char executable[PATH_MAX];
   bool custom = rt->runner_argv != NULL;
-  bool resolved = custom ? rt_resolve_custom_runner(rt, executable, sizeof(executable))
-                         : rt_resolve_node_exe(executable, sizeof(executable));
+  bool resolved = false;
+  if (custom) {
+    resolved = rt_resolve_custom_runner(rt, executable, sizeof(executable));
+  } else if (rt->resolved_node[0] != '\0') {
+    strcpy(executable, rt->resolved_node);
+    resolved = true;
+  } else if (rt_resolve_node_exe(executable, sizeof(executable))) {
+    strcpy(rt->resolved_node, executable);
+    resolved = true;
+  }
   if (!resolved) {
     if (err_buf && err_cap > 0U) {
       snprintf(err_buf, err_cap, "%s", custom ? "functions.runner executable not found in PATH"

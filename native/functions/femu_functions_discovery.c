@@ -114,6 +114,12 @@ void femu_find_runner(femu_runner_location_t *r) {
     if (!strcmp(dir, "/"))
       break;
   }
+  if (!env && regular("tools/runner-node/femu_runner.mjs", false) &&
+      absolute_path(r->path, "tools/runner-node/femu_runner.mjs")) {
+    r->workspace = true;
+    r->source = "workspace source tree";
+    r->native = true;
+  }
 }
 
 static bool probe(const char *program, bool feature, char *out, char *error) {
@@ -133,9 +139,10 @@ static bool probe(const char *program, bool feature, char *out, char *error) {
     if (!err) {
       if (!(err = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP)) &&
           !(err = posix_spawnattr_setpgroup(&attributes, 0)) &&
-          !(err = posix_spawn_file_actions_addclose(&actions, fd[0])) &&
-          !(err = posix_spawn_file_actions_adddup2(&actions, fd[1], STDOUT_FILENO)) &&
-          !(err = posix_spawn_file_actions_addclose(&actions, fd[1])) &&
+          (fd[0] == STDOUT_FILENO || !(err = posix_spawn_file_actions_addclose(&actions, fd[0]))) &&
+          (fd[1] == STDOUT_FILENO ||
+           (!(err = posix_spawn_file_actions_adddup2(&actions, fd[1], STDOUT_FILENO)) &&
+            !(err = posix_spawn_file_actions_addclose(&actions, fd[1])))) &&
           !(err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) &&
           !(err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)))
         err = posix_spawn(&pid, program, &actions, &attributes, args, env);
