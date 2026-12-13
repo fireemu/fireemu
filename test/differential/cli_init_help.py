@@ -87,9 +87,9 @@ if __name__ == "__main__":
     cli, rust = map(lambda p: Path(p).resolve(), sys.argv[1:])
     for args in ([], ["unknown"], ["unknown", "extra", "--help"]):
         compare(args)
-    for data in (b"{}\\0junk", b"{}" + b" " * 8190 + b"\\0junk"):
+    for data in (b"{}\x00junk", b"{}" + b" " * 8190 + b"\x00junk"):
         compare(["init"], data)
-    for name in ('a"\\x07b', 'a"\\x7fb', "a'b\\x07"):
+    for name in ('a"\x07b', 'a"\x7fb', "a'b\x07"):
         for binary in (rust, cli):
             status, _, err, files = run(binary, ["init", "--firebase-json", name], name, b"")
             assert status == 0, err

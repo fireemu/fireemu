@@ -1094,6 +1094,7 @@ static char *read_config_rules(const char *path, size_t *out_len) {
 typedef struct {
   femu_config_t config;
   bool has_config;
+  bool config_discovered;
   bool no_config_discovery;
   char *firestore_rules;
   char *storage_rules;
@@ -1123,7 +1124,7 @@ static void up_owned_free(up_owned_t *o) {
 }
 
 static FILE *open_config_candidate(const char *path, struct stat *st) {
-  int fd = open(path, O_RDONLY | O_NONBLOCK);
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
   if (fd < 0) return NULL;
   if (!fstat(fd, st) && S_ISREG(st->st_mode)) {
     FILE *fp = fdopen(fd, "rb");
@@ -1144,15 +1145,16 @@ static bool trusted_config_owner(uid_t owner) {
 static bool discover_up_config(const char **path, up_owned_t *o) {
   struct stat dir, toml_stat, json_stat;
   if (stat(".", &dir)) return true;
+  if (dir.st_mode & S_IWOTH) {
+    struct stat probe;
+    if (!lstat("fireemu.toml", &probe) || !lstat("fireemu.json", &probe)) {
+      fprintf(stderr, "warning: config discovery skipped a directory writable by any user\n");
+    }
+    return true;
+  }
   FILE *toml = open_config_candidate("fireemu.toml", &toml_stat);
   FILE *json = open_config_candidate("fireemu.json", &json_stat);
   if (!toml && !json) return true;
-  if (dir.st_mode & S_IWOTH) {
-    if (toml) fclose(toml);
-    if (json) fclose(json);
-    fprintf(stderr, "warning: config discovery skipped a directory writable by any user\n");
-    return true;
-  }
   if (toml && json) {
     fclose(toml);
     fclose(json);
@@ -1496,9 +1498,12 @@ static int cmd_up(int argc, char **argv) {
       up_owned_free(&owned);
       return 1;
     }
-  } else if (!firebase_json_flag && !owned.no_config_discovery && !discover_up_config(&config_path, &owned)) {
-    up_owned_free(&owned);
-    return 1;
+  } else if (!firebase_json_flag && !owned.no_config_discovery) {
+    if (!discover_up_config(&config_path, &owned)) {
+      up_owned_free(&owned);
+      return 1;
+    }
+    if (config_path != NULL) owned.config_discovered = true;
   }
   bool has_ui_port_flag = false;
   if (config_path != NULL && !apply_up_config(&cfg, &owned)) {
@@ -1627,7 +1632,7 @@ static int cmd_up(int argc, char **argv) {
   cfg.auth_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_AUTH) == 0U;
   cfg.firestore_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FIRESTORE) == 0U;
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
-  bool discovered = !owned.has_config && !owned.has_firebase_json && !owned.no_config_discovery;
+  bool discovered = (!owned.has_config || owned.config_discovered) && !owned.has_firebase_json && !owned.no_config_discovery;
   if (!apply_up_project(&cfg, &owned, requested_project, discovered)) {
     free(appcheck_config);
     up_owned_free(&owned);
