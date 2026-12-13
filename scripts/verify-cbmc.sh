@@ -308,6 +308,7 @@ harness verification/cbmc/verify_auth_mfa_shapes.c proof_auth_mfa_shapes 0 "-Ina
 harness verification/cbmc/verify_appcheck_runtime_id.c proof_appcheck_runtime_id 0 "" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_retry_idle.c proof_functions_retry_idle 0 "" "--object-bits 12 --unwind 5 --unsigned-overflow-check --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_functions_task_manual_state.c proof_functions_task_manual_state 0 "" "--object-bits 12 --unwind 6 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_cli_init.c proof_cli_init 0 "" "--unwind 1 --unsigned-overflow-check"
 harness verification/cbmc/verify_listener_selection.c proof_listener_selection 0 "" "--unwind 1 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_config_port.c proof_storage_config_port 0 "" "--unwind 4 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_targets.c proof_storage_targets 0 "" "--unwind 6 --unsigned-overflow-check"

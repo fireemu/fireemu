@@ -2844,7 +2844,15 @@ static bool read_firebase_json_reference(cfg_ctx_t *c, const femu_json_val_t *ro
   if (v == NULL) return true;
   if (v->kind != FEMU_JSON_STRING) return cfg_fail(c, "firebaseJson must be a string");
   if (v->u.str_val.len == 0U) return cfg_fail(c, "firebaseJson must not be empty");
-  return read_path(c, "firebaseJson", v, c->cfg->firebase_json);
+  if (v->u.str_val.len >= sizeof(c->cfg->firebase_json)) {
+    return cfg_fail(c, "firebaseJson is longer than %zu bytes", sizeof(c->cfg->firebase_json) - 1U);
+  }
+  if (memchr(v->u.str_val.ptr, '\0', v->u.str_val.len) != NULL) {
+    return cfg_fail(c, "firebaseJson must not contain NUL bytes");
+  }
+  memcpy(c->cfg->firebase_json, v->u.str_val.ptr, v->u.str_val.len);
+  c->cfg->firebase_json[v->u.str_val.len] = '\0';
+  return true;
 }
 
 #define FEMU_SCHEMA_PREFIX "https://raw.githubusercontent.com/fireemu/fireemu/"

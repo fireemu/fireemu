@@ -305,11 +305,32 @@ static void fbj_discovery_warning(const char *directory, uint32_t action) {
 /* Match config_discovery::open. Follow ordinary links, inspect the opened handle and keep it for the read. */
 static FILE *fbj_open_project_file(const char *path, bool discovered) {
   char cwd[PATH_MAX];
+  char dir_buf[PATH_MAX];
+  const char *dir_to_stat = ".";
+  const char *slash = strrchr(path, '/');
+  if (slash != NULL) {
+    size_t dlen = (size_t)(slash - path);
+    if (dlen == 0U) {
+      dir_to_stat = "/";
+    } else if (dlen < sizeof(dir_buf)) {
+      memcpy(dir_buf, path, dlen);
+      dir_buf[dlen] = '\0';
+      dir_to_stat = dir_buf;
+    }
+  }
   struct stat directory, file;
-  bool inspected = discovered && stat(".", &directory) == 0;
+  bool inspected = discovered && stat(dir_to_stat, &directory) == 0;
   bool writable = inspected && (directory.st_mode & S_IWOTH) != 0;
-  if (discovered && (getcwd(cwd, sizeof(cwd)) == NULL || femu_utf8_has_control_char(femu_slice_from_cstr(cwd)))) {
-    strcpy(cwd, ".");
+  if (discovered) {
+    if (slash != NULL) {
+      if (strlen(dir_to_stat) < sizeof(cwd) && !femu_utf8_has_control_char(femu_slice_from_cstr(dir_to_stat))) {
+        strcpy(cwd, dir_to_stat);
+      } else {
+        strcpy(cwd, ".");
+      }
+    } else if (getcwd(cwd, sizeof(cwd)) == NULL || femu_utf8_has_control_char(femu_slice_from_cstr(cwd))) {
+      strcpy(cwd, ".");
+    }
   }
   if (writable) fbj_discovery_warning(cwd, FEMU_PROJECT_FILE_ABSENT);
   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
