@@ -25,6 +25,7 @@ static void *unexpected_allocation(femu_arena_t *arena, size_t bytes) {
 #endif
 
 void proof_pipeline_remove(bool nested, bool name, size_t depth, size_t stage, size_t sort) {
+  assert(femu_pipeline_selector_blocks(nested, name, stage) == (nested || (stage > 0U && name)));
   assert(femu_pipeline_option_error(nested, name, stage != 0U) == (!nested ? 1U : name ? 2U : stage ? 3U : 0U));
   assert(femu_pipeline_envelope_status(nested, name) == ((!nested || name) ? 400U : 501U));
   assert(femu_pipeline_source_status(stage, false) == (stage ? 0U : 400U));

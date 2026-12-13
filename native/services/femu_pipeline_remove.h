@@ -6,7 +6,13 @@
 #include <stdint.h>
 #include "pal.h"
 
-/* Only the absence of a consistency selector permits the ordinary read path. */
+/* A read timestamp does not suppress the empty source diagnostic. */
+static inline bool femu_pipeline_selector_blocks(bool transaction, bool read_time, size_t stages)
+  _ensures(return == (transaction || (read_time && stages > 0)))
+{
+  return transaction || (read_time && stages != 0U);
+}
+
 static inline uint32_t femu_pipeline_option_error(bool database_matches, bool selector, bool commit)
   _ensures(!database_matches ==> return == 1)
   _ensures(database_matches && selector ==> return == 2)
