@@ -12,7 +12,7 @@ cli_args = parser.parse_args()
 BINARIES = [str(cli_args.reference.resolve()), str(cli_args.native.resolve())]
 
 def request(host, method, path, body):
-    req = urllib.request.Request('http://' + host + path, data=json.dumps(body).encode(), method=method, headers={'Content-Type':'application/json', 'Authorization':'Bearer owner'})
+    req = urllib.request.Request('http://' + host + path, data=body if isinstance(body, bytes) else json.dumps(body).encode(), method=method, headers={'Content-Type':'application/json', 'Authorization':'Bearer owner'})
     try:
         with urllib.request.urlopen(req, timeout=15) as r: return r.status, json.load(r)
     except urllib.error.HTTPError as e: return e.code, json.load(e)
@@ -77,6 +77,48 @@ def case(binary, profile):
                             "read": {key: empty_pipeline, "read_time" if proto else "readTime": "2026-01-01T00:00:00Z"},
                         }[fault]
                         result["diagnostic_" + fault] = request(host, "POST", path + ":executePipeline", body)
+                option_values = diagnostics.with_name("enterprise-pipeline-option-values.tsv")
+                with option_values.open() as handle:
+                    for row in csv.DictReader(handle, delimiter="\t"):
+                        if row["Profile"] != profile:
+                            continue
+                        kind, other = row["Value"], row["Other"]
+                        structured = {"pipeline": {"stages": [collection]}}
+                        if kind == "pipeline":
+                            keys = ("structuredPipeline", "structured_pipeline")
+                            value = structured
+                        elif kind == "read":
+                            keys = ("readTime", "read_time")
+                            value = "2026-01-01T00:00:00Z"
+                        else:
+                            keys = ("autoCommitTransaction", "auto_commit_transaction")
+                            value = {"trueText": "true", "falseText": "false", "trueBool": True,
+                                     "falseBool": False, "invalid": "TRUE", "null": None}[kind]
+                        key, alias = keys if row["Spelling"] == "camel" else reversed(keys)
+                        members = [(key, value)]
+                        if other == "nullBefore":
+                            members.insert(0, (alias, None))
+                        elif other == "nullAfter":
+                            members.append((alias, None))
+                        elif other != "absent":
+                            members.append((key if other.startswith("duplicate") else alias, other.endswith("True")))
+                        if kind != "pipeline":
+                            members.insert(0, ("structuredPipeline", structured))
+                        selector = row["Selector"]
+                        if selector in ("past", "future", "historical"):
+                            stamp = {"past": "2026-01-01T00:00:00Z", "future": "2027-01-01T00:00:00Z",
+                                     "historical": "2026-08-29T12:01:00Z"}[selector]
+                            members.append(("readTime" if row["Spelling"] == "camel" else "read_time", stamp))
+                        elif selector != "none":
+                            if selector.endswith("Mismatch"):
+                                members.append(("database", "projects/demo-pipeline/databases/other"))
+                            if selector != "newMismatch":
+                                members.append(("transaction", "AQ=="))
+                            if selector != "transactionMismatch":
+                                members.append(("newTransaction" if row["Spelling"] == "camel" else "new_transaction", {}))
+                        # Keep repeated keys intact through the HTTP transport.
+                        raw = "{" + ",".join(json.dumps(k) + ":" + json.dumps(v) for k, v in members) + "}"
+                        result["option_values_" + "_".join(row.values())] = request(host, "POST", path + ":executePipeline", raw.encode())
                 original = run([])
                 table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-envelope.tsv"
                 with table.open() as handle:
