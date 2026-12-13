@@ -494,7 +494,7 @@ static bool firestore_location_valid(femu_slice_t s) {
   while (i < s.len) {
     uint8_t b0 = s.ptr[i];
     if (b0 < 0x80U) {
-      if (!femu_firestore_location_ascii_ok(b0)) return false;
+      if (!femu_firestore_location_cp_ok((uint32_t)b0)) return false;
       i++;
       continue;
     }
@@ -510,10 +510,7 @@ static bool firestore_location_valid(femu_slice_t s) {
       cp = ((uint32_t)(b0 & 0x07U) << 18) | ((uint32_t)(s.ptr[i + 1U] & 0x3FU) << 12) |
            ((uint32_t)(s.ptr[i + 2U] & 0x3FU) << 6) | (uint32_t)(s.ptr[i + 3U] & 0x3FU);
     }
-    if ((cp >= 0x80U && cp <= 0x9FU) || cp == 0xA0U || cp == 0x1680U || (cp >= 0x2000U && cp <= 0x200AU) ||
-        cp == 0x2028U || cp == 0x2029U || cp == 0x202FU || cp == 0x205FU || cp == 0x3000U) {
-      return false;
-    }
+    if (!femu_firestore_location_cp_ok(cp)) return false;
     i += step;
   }
   return true;
@@ -583,11 +580,6 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     copy[location->u.str_val.len] = '\0';
     c->cfg->profile.firestore_location = femu_slice_from_bytes(copy, location->u.str_val.len);
   }
-  /* `firestore.enforceLimits` (reference `config.rs` 6594): boolean overrides profile default. */
-  const femu_json_val_t *enforce = member(fs, "enforceLimits");
-  if (enforce != NULL && enforce->kind == FEMU_JSON_BOOL) {
-    c->cfg->profile.enforce_limits = enforce->u.bool_val;
-  }
   /* `firestore.missingIndexes` (reference `config.rs` 6548): `refuse` requires the strict profile. */
   const femu_json_val_t *missing = member(fs, "missingIndexes");
   if (missing != NULL) {
@@ -604,7 +596,6 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     if (femu_slice_eq(key, femu_slice_from_cstr("databaseCreateTime"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("deletedDatabaseIdCooldownSeconds"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("edition"))) continue;
-    if (femu_slice_eq(key, femu_slice_from_cstr("enforceLimits"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("indexFile"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("location"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("missingIndexes"))) continue;

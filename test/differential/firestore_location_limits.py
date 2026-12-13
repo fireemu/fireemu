@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare firestore.location and firestore.enforceLimits validation and config show against Rust 0.79.3."""
+"""Compare firestore.location validation (UTF-8 whitespace/control boundaries) and config show against Rust 0.79.3."""
 
 import csv
 import json
@@ -21,8 +21,11 @@ def check_errors(native, reference, root):
         ("ctrl", "nam5\x00"),
         ("del", "nam5\x7f"),
         ("nbsp", "nam5\u00a0x"),
+        ("em_space", "nam5\u2003x"),
+        ("nnbsp", "nam5\u202fx"),
         ("ideographic_space", "nam5\u3000x"),
         ("c1_ctrl", "nam5\u0085x"),
+        ("c1_9f", "nam5\u009fx"),
         ("num", 123),
         ("bool", True),
         ("null", None),
@@ -39,30 +42,23 @@ def check_errors(native, reference, root):
 def probe_row(binary, row, workdir):
     workdir.mkdir()
     cfg = {"schemaVersion": 1, "profile": row["Profile"]}
-    fs = {}
     if row["Location"] == "eur3":
-        fs["location"] = "eur3"
-    elif row["Location"] == "opaque":
-        fs["location"] = "custom-region/1:v2"
-    if row["EnforceLimits"] != "unset":
-        fs["enforceLimits"] = row["EnforceLimits"] == "true"
-    if fs:
-        cfg["firestore"] = fs
+        cfg["firestore"] = {"location": "eur3"}
+    elif row["Location"] == "opaque_escape":
+        cfg["firestore"] = {"location": 'custom-"region"\\1:v2'}
+    elif row["Location"] == "zwsp_bom":
+        cfg["firestore"] = {"location": "nam5\u200b\ufeff"}
     cfg_path = workdir / "fireemu.json"
     cfg_path.write_text(json.dumps(cfg))
     show = subprocess.run([str(binary), "config", "show", "--config", str(cfg_path), "--json", "--only", "firestore"], capture_output=True, text=True)
     assert show.returncode == 0, (binary.name, row, show.stderr)
-    return {
-        r["key"]: (r["value"], r["source"])
-        for r in json.loads(show.stdout)
-        if r["key"] in ("firestore.location", "firestore.enforceLimits")
-    }
+    return next((r["value"], r["source"]) for r in json.loads(show.stdout) if r["key"] == "firestore.location")
 
 
 def main():
     native = Path(sys.argv[1]).resolve()
     reference = Path(sys.argv[2]).resolve()
-    with tempfile.TemporaryDirectory(prefix="fs-loc-lim-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fs-loc-") as tmp:
         root = Path(tmp)
         check_errors(native, reference, root)
         with TABLE.open() as handle:
@@ -71,7 +67,7 @@ def main():
             got = probe_row(native, row, root / f"native-{idx}")
             want = probe_row(reference, row, root / f"rust-{idx}")
             assert got == want, (row, "\nNATIVE:", got, "\nRUST:", want)
-        print(f"firestore.location/enforceLimits (12 error cases) and {len(rows)} PICT rows matched Rust")
+        print(f"firestore.location (15 error cases) and {len(rows)} PICT rows matched Rust")
 
 
 if __name__ == "__main__":

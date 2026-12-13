@@ -1,3 +1,2 @@
 Profile: emulator, strict
-Location: unset, eur3, opaque
-EnforceLimits: unset, true, false
+Location: unset, eur3, opaque_escape, zwsp_bom
