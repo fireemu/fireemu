@@ -58,7 +58,7 @@ def daemon(binary, stamp, reference, *, enabled=True, static_digests=(), extra_a
                 headers = {"Content-Type": "application/json"}
                 if control:
                     headers["Authorization"] = "Bearer " + startup["controlToken"]
-                data = json.dumps(body).encode() if body is not None else None
+                data = body if isinstance(body, bytes) or body is None else json.dumps(body).encode()
                 req = urllib.request.Request(base + path, data, headers, method=method)
                 try:
                     with urllib.request.urlopen(req, timeout=10) as response:

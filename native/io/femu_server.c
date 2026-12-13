@@ -1152,16 +1152,17 @@ static void clock_response(femu_server_t *srv, femu_server_route_reply_t *reply,
 void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, femu_slice_t op,
                                femu_server_route_reply_t *reply) {
   femu_i128_t reading = os_monotonic_ns();
-  femu_json_val_t jbody;
-  memset(&jbody, 0, sizeof(jbody));
-  if (req->body.len > 0U) {
-    if (femu_json_parse(req->body, &srv->scratch_arena, &jbody) != FEMU_JSON_OK ||
-        jbody.kind != FEMU_JSON_OBJECT) {
-      clock_response(srv, reply, 400U, "Bad Request",
-                      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}");
-      return;
-    }
+  /* Control requests decode JSON before method dispatch. Field lookups on a scalar or array find no keys. */
+  femu_json_val_t jbody = {.kind = FEMU_JSON_OBJECT};
+  if (req->body.len != 0U && femu_json_parse(req->body, &srv->scratch_arena, &jbody) != FEMU_JSON_OK) {
+    clock_response(srv, reply, 400U, "Bad Request", "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}");
+    return;
   }
+  if (!femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) {
+    clock_response(srv, reply, 404U, "Not Found", "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}");
+    return;
+  }
+  if (jbody.kind != FEMU_JSON_OBJECT) jbody = (femu_json_val_t){.kind = FEMU_JSON_OBJECT};
   femu_vclock_t trial = srv->clock;
   femu_clock_err_t ce = FEMU_CLOCK_ERR_INVALID_INPUT;
   const bool advance = femu_slice_eq(op, femu_slice_from_cstr("advance"));
@@ -1216,6 +1217,13 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
         return;
       }
     }
+  } else if (srv->fn_rt == NULL && femu_slice_eq(op, femu_slice_from_cstr("runDue"))) {
+    clock_response(srv, reply, 400U, "Bad Request",
+                   "{\"error\":{\"code\":400,\"message\":\"virtual application timers are unavailable\"}}");
+    return;
+  } else {
+    clock_response(srv, reply, 404U, "Not Found", "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}");
+    return;
   }
 
   if (ce == FEMU_CLOCK_ERR_WOULD_MOVE_BACKWARDS) {
@@ -1372,9 +1380,9 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   /* `GET /v1/sessions/default` is answered by `femu_control_sessions_route` above. */
 
   /* `POST /v1/sessions/default/reset` (or `/reset`): wipes store AND named snapshots, leaves `VirtualClock` untouched */
+  const bool session_reset = femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/reset"));
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
-      (femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/reset")) ||
-       femu_slice_eq(p, femu_slice_from_cstr("/reset")))) {
+      (session_reset || femu_slice_eq(p, femu_slice_from_cstr("/reset")))) {
     bool wait_for_fn = true;
     if (req->body.len > 0U) {
       femu_json_val_t jres;
@@ -1418,6 +1426,15 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
           "Service Unavailable",
           "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"Functions worker failed to restart\"}}",
           ka);
+      return;
+    }
+    if (session_reset) {
+      /* The reference daemon installs two hooks, for Pub/Sub with Functions and for Remote Config.
+       * Server initialization restricts the project ID to lowercase letters, digits and hyphens. */
+      char response[128U + sizeof(srv->project_id)];
+      snprintf(response, sizeof(response), "{\"hooks\":2,\"project\":\"%s\",\"reset\":true,\"scope\":\"default\",\"session\":\"default\"}",
+               srv->project_id);
+      send_http1_json(srv, c, 200U, "OK", response, ka);
       return;
     }
     femu_i128_t now = femu_vclock_sample(&srv->clock, reading);

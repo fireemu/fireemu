@@ -1145,6 +1145,10 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   /* The default session's own routes still reach the server (`/v1/sessionsX` is not this route either). */
   s3_ctl(&srv, "POST", "/v1/sessions/default/reset", auth, NULL, resp, sizeof(resp));
   CHECK(strstr(resp, "HTTP/1.1 200 ") == resp);
+  /* The unversioned alias still reports its local store epoch. */
+  s3_ctl(&srv, "POST", "/reset", auth, NULL, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 200 ") == resp &&
+        strstr(resp, "{\"reset\":true,\"clock\":\"2023-11-14T23:03:21.123456789Z\",\"epoch\":") != NULL);
   s3_ctl(&srv, "GET", "/v1/sessionsx", NULL, NULL, resp, sizeof(resp));
   CHECK(strstr(resp, "HTTP/1.1 404 ") == resp && strstr(resp, "sessions\":[") == NULL);
   s3_ctl(&srv, "GET", "/v1/session", NULL, NULL, resp, sizeof(resp));

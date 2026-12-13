@@ -2943,7 +2943,14 @@ static FEMU_TEST_NOINLINE void test_m3_live_loopback_server_e2e(void) {
                "Authorization: Bearer %s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                (unsigned)srv.bound_http_port, srv.control_token);
   rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
-  CHECK(strstr((const char *)resp, "2026-08-29T12:01:30Z") != NULL && srv.store.entry_count == 0U);
+  CHECK(srv.store.entry_count == 0U);
+  CHECK(strstr((const char *)resp, "{\"hooks\":2,\"project\":\"demo-fireemu\",\"reset\":true,\"scope\":\"default\",\"session\":\"default\"}") != NULL);
+  n = snprintf(req, sizeof(req),
+               "GET /v1/sessions/default HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+               "Authorization: Bearer %s\r\nConnection: close\r\n\r\n",
+               (unsigned)srv.bound_http_port, srv.control_token);
+  rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(strstr((const char *)resp, "2026-08-29T12:01:30Z") != NULL);
 
   femu_server_destroy(&srv);
   /* `ready.json` MUST be automatically withdrawn on destroy */
