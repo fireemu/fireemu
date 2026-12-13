@@ -3401,6 +3401,35 @@ uint64_t femu_fn_blocking_wait_ms(uint32_t function_timeout_ms, bool strict, boo
   return RT_BLOCKING_AUTH_DEADLINE_MS;
 }
 
+static const femu_fn_def_t *rt_find_blocking_def(const femu_fn_runtime_t *rt, femu_fn_blocking_event_t ev) {
+  if (!rt) return NULL;
+  const femu_profile_t *p = &rt->srv->services.profile;
+  if (!p->auth_blocking_functions_configured || !p->auth_blocking_triggers_present) {
+    return femu_fn_registry_find_blocking(&rt->registry, ev);
+  }
+  bool present = false;
+  femu_slice_t want_fn = femu_slice_from_bytes(NULL, 0U);
+  femu_slice_t want_region = femu_slice_from_bytes(NULL, 0U);
+  if (ev == FEMU_FN_BLOCK_BEFORE_CREATE) {
+    present = p->auth_blocking_before_create_present;
+    want_fn = p->auth_blocking_before_create_function;
+    want_region = p->auth_blocking_before_create_region;
+  } else if (ev == FEMU_FN_BLOCK_BEFORE_SIGN_IN) {
+    present = p->auth_blocking_before_sign_in_present;
+    want_fn = p->auth_blocking_before_sign_in_function;
+    want_region = p->auth_blocking_before_sign_in_region;
+  }
+  if (!present) return NULL;
+  for (uint32_t i = 0U; i < rt->registry.count; i++) {
+    const femu_fn_def_t *d = &rt->registry.defs[i];
+    if (d->kind != FEMU_FN_TRIG_AUTH_BLOCKING || d->blocking_event != ev) continue;
+    if (!femu_slice_eq(femu_slice_from_cstr(d->name), want_fn)) continue;
+    if (want_region.len > 0U && !femu_slice_eq(femu_slice_from_cstr(d->region), want_region)) continue;
+    return d;
+  }
+  return NULL;
+}
+
 static bool rt_cb_auth_blocking(void *ctx,
                                 uint8_t blocking_kind,
                                 femu_slice_t user_record_json,
@@ -3434,7 +3463,7 @@ static bool rt_cb_auth_blocking(void *ctx,
     return false;
   }
   const femu_fn_def_t *def =
-      femu_fn_registry_find_blocking(&rt->registry, (femu_fn_blocking_event_t)blocking_kind);
+      rt_find_blocking_def(rt, (femu_fn_blocking_event_t)blocking_kind);
   if (rt->ever_discovered && !def) {
     return true;
   }
@@ -3450,7 +3479,7 @@ static bool rt_cb_auth_blocking(void *ctx,
         (void)rt_wait_for_hello(rt, 5000ULL, serr, sizeof(serr));
       }
     }
-    def = femu_fn_registry_find_blocking(&rt->registry, (femu_fn_blocking_event_t)blocking_kind);
+    def = rt_find_blocking_def(rt, (femu_fn_blocking_event_t)blocking_kind);
     if (!rt_is_stopping(rt) && rt->ever_discovered && rt->hello_received && !def) {
       return true;
     }

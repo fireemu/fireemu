@@ -800,6 +800,57 @@ static void show_schema_settings(show_document_t view, const femu_profile_t *pro
       show_string(view.out, profile->auth_password_policy_enforce ? "ENFORCE" : "OFF");
       (void)femu_sbuf_puts(view.out, ",\"forceUpgradeOnSignin\":");
       (void)femu_sbuf_puts(view.out, profile->auth_password_policy_force_upgrade ? "true}" : "false}");
+    } else if (strcmp(key, "auth.blockingFunctions") == 0 && profile->auth_blocking_functions_configured) {
+      (void)femu_sbuf_puts(view.out, "{\"forwardInboundCredentials\":");
+      if (profile->auth_blocking_forward_present) {
+        (void)femu_sbuf_puts(view.out, "{\"accessToken\":");
+        (void)femu_sbuf_puts(view.out, profile->auth_blocking_forward_access_token ? "true" : "false");
+        (void)femu_sbuf_puts(view.out, ",\"idToken\":");
+        (void)femu_sbuf_puts(view.out, profile->auth_blocking_forward_id_token ? "true" : "false");
+        (void)femu_sbuf_puts(view.out, ",\"refreshToken\":");
+        (void)femu_sbuf_puts(view.out, profile->auth_blocking_forward_refresh_token ? "true}" : "false}");
+      } else {
+        (void)femu_sbuf_puts(view.out, "null");
+      }
+      (void)femu_sbuf_puts(view.out, ",\"triggers\":");
+      if (profile->auth_blocking_triggers_present) {
+        (void)femu_sbuf_puts(view.out, "{\"beforeCreate\":");
+        if (profile->auth_blocking_before_create_present) {
+          (void)femu_sbuf_puts(view.out, "{\"function\":");
+          femu_json_val_t s = {.kind = FEMU_JSON_STRING, .u.str_val = profile->auth_blocking_before_create_function};
+          show_value(view, s);
+          (void)femu_sbuf_puts(view.out, ",\"region\":");
+          if (profile->auth_blocking_before_create_region.len > 0U) {
+            femu_json_val_t r = {.kind = FEMU_JSON_STRING, .u.str_val = profile->auth_blocking_before_create_region};
+            show_value(view, r);
+          } else {
+            (void)femu_sbuf_puts(view.out, "null");
+          }
+          (void)femu_sbuf_put_byte(view.out, '}');
+        } else {
+          (void)femu_sbuf_puts(view.out, "null");
+        }
+        (void)femu_sbuf_puts(view.out, ",\"beforeSignIn\":");
+        if (profile->auth_blocking_before_sign_in_present) {
+          (void)femu_sbuf_puts(view.out, "{\"function\":");
+          femu_json_val_t s = {.kind = FEMU_JSON_STRING, .u.str_val = profile->auth_blocking_before_sign_in_function};
+          show_value(view, s);
+          (void)femu_sbuf_puts(view.out, ",\"region\":");
+          if (profile->auth_blocking_before_sign_in_region.len > 0U) {
+            femu_json_val_t r = {.kind = FEMU_JSON_STRING, .u.str_val = profile->auth_blocking_before_sign_in_region};
+            show_value(view, r);
+          } else {
+            (void)femu_sbuf_puts(view.out, "null");
+          }
+          (void)femu_sbuf_put_byte(view.out, '}');
+        } else {
+          (void)femu_sbuf_puts(view.out, "null");
+        }
+        (void)femu_sbuf_put_byte(view.out, '}');
+      } else {
+        (void)femu_sbuf_puts(view.out, "null");
+      }
+      (void)femu_sbuf_put_byte(view.out, '}');
     } else if (strcmp(key, "auth.customTokenSigners") == 0) show_string(view.out, "[redacted]");
     else if (strcmp(key, "auth.providers.oidc") == 0) show_providers(view, value);
     else show_value(view, *value);

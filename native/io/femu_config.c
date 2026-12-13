@@ -1,6 +1,7 @@
 #include "femu_auth_signin_config.h"
 #include "femu_auth_password_policy.h"
 #include "femu_auth_totp.h"
+#include "femu_auth_blocking.h"
 #include "femu_config.h"
 
 /* The bundled lookup uses C strings, so the complete byte sequence must fit and contain no NUL. */
@@ -1673,6 +1674,131 @@ static bool read_auth_totp(cfg_ctx_t *c, const femu_json_val_t *totp, femu_profi
   return true;
 }
 
+static bool dup_arena_slice(femu_arena_t *arena, femu_slice_t src, femu_slice_t *dst) {
+  if (src.len == 0U) {
+    *dst = femu_slice_from_bytes(NULL, 0U);
+    return true;
+  }
+  uint8_t *copy = (uint8_t *)femu_arena_alloc(arena, src.len);
+  if (copy == NULL) return false;
+  memcpy(copy, src.ptr, src.len);
+  *dst = femu_slice_from_bytes(copy, src.len);
+  return true;
+}
+
+static bool read_auth_blocking_trigger(cfg_ctx_t *c, const femu_json_val_t *v, const char *path,
+                                       bool *out_present, femu_slice_t *out_fn, femu_slice_t *out_region) {
+  static const char *const k_trigger_keys[] = {"function", "region"};
+  *out_present = false;
+  *out_fn = femu_slice_from_bytes(NULL, 0U);
+  *out_region = femu_slice_from_bytes(NULL, 0U);
+  if (v->kind == FEMU_JSON_NULL) return true;
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object or null", path);
+  if (!check_known(c, path, v, k_trigger_keys, COUNT_OF(k_trigger_keys))) return false;
+  const femu_json_val_t *fn = member(v, "function");
+  if (fn == NULL || fn->kind != FEMU_JSON_STRING || fn->u.str_val.len == 0U) {
+    return cfg_fail(c, "%s.function must be a non-empty string", path);
+  }
+  const femu_json_val_t *reg = member(v, "region");
+  if (reg != NULL && (reg->kind != FEMU_JSON_STRING || reg->u.str_val.len == 0U)) {
+    return cfg_fail(c, "%s.region must be a non-empty string", path);
+  }
+  femu_arena_t *owned = auth_arena(c);
+  if (owned == NULL || !dup_arena_slice(owned, fn->u.str_val, out_fn) ||
+      (reg != NULL && !dup_arena_slice(owned, reg->u.str_val, out_region))) {
+    return cfg_fail(c, "%s: out of memory", path);
+  }
+  *out_present = true;
+  return true;
+}
+
+static bool read_auth_blocking_functions(cfg_ctx_t *c, const femu_json_val_t *blocking, femu_profile_t *p) {
+  static const char *const k_blocking_keys[] = {"triggers", "forwardInboundCredentials"};
+  static const char *const k_trigger_event_keys[] = {"beforeCreate", "beforeSignIn"};
+  static const char *const k_forward_keys[] = {"idToken", "accessToken", "refreshToken"};
+  if (blocking->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.blockingFunctions must be an object");
+  if (!check_known(c, "auth.blockingFunctions", blocking, k_blocking_keys, COUNT_OF(k_blocking_keys))) return false;
+
+  bool triggers_present = false;
+  bool bc_present = false, bsi_present = false;
+  femu_slice_t bc_fn = femu_slice_from_bytes(NULL, 0U), bc_reg = femu_slice_from_bytes(NULL, 0U);
+  femu_slice_t bsi_fn = femu_slice_from_bytes(NULL, 0U), bsi_reg = femu_slice_from_bytes(NULL, 0U);
+  const femu_json_val_t *triggers = member(blocking, "triggers");
+  if (triggers != NULL) {
+    if (triggers->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.blockingFunctions.triggers must be an object");
+    if (!check_known(c, "auth.blockingFunctions.triggers", triggers, k_trigger_event_keys,
+                     COUNT_OF(k_trigger_event_keys))) {
+      return false;
+    }
+    const femu_json_val_t *bc = member(triggers, "beforeCreate");
+    if (bc != NULL && !read_auth_blocking_trigger(c, bc, "auth.blockingFunctions.triggers.beforeCreate", &bc_present,
+                                                  &bc_fn, &bc_reg)) {
+      return false;
+    }
+    const femu_json_val_t *bsi = member(triggers, "beforeSignIn");
+    if (bsi != NULL && !read_auth_blocking_trigger(c, bsi, "auth.blockingFunctions.triggers.beforeSignIn", &bsi_present,
+                                                   &bsi_fn, &bsi_reg)) {
+      return false;
+    }
+    triggers_present = true;
+  }
+
+  bool forward_present = false;
+  bool id_token = false, access_token = false, refresh_token = false;
+  const femu_json_val_t *fwd = member(blocking, "forwardInboundCredentials");
+  if (fwd != NULL) {
+    if (fwd->kind != FEMU_JSON_OBJECT) {
+      return cfg_fail(c, "auth.blockingFunctions.forwardInboundCredentials must be an object");
+    }
+    if (!check_known(c, "auth.blockingFunctions.forwardInboundCredentials", fwd, k_forward_keys,
+                     COUNT_OF(k_forward_keys))) {
+      return false;
+    }
+    const femu_json_val_t *jid = member(fwd, "idToken");
+    if (jid != NULL) {
+      if (jid->kind != FEMU_JSON_BOOL) {
+        return cfg_fail(c, "auth.blockingFunctions.forwardInboundCredentials.idToken must be a boolean");
+      }
+      id_token = jid->u.bool_val;
+    }
+    const femu_json_val_t *jacc = member(fwd, "accessToken");
+    if (jacc != NULL) {
+      if (jacc->kind != FEMU_JSON_BOOL) {
+        return cfg_fail(c, "auth.blockingFunctions.forwardInboundCredentials.accessToken must be a boolean");
+      }
+      access_token = jacc->u.bool_val;
+    }
+    const femu_json_val_t *jref = member(fwd, "refreshToken");
+    if (jref != NULL) {
+      if (jref->kind != FEMU_JSON_BOOL) {
+        return cfg_fail(c, "auth.blockingFunctions.forwardInboundCredentials.refreshToken must be a boolean");
+      }
+      refresh_token = jref->u.bool_val;
+    }
+    if (!femu_auth_blocking_forward_ok(p->auth_forward_inbound_credentials ? 1U : 0U, id_token ? 1U : 0U,
+                                       access_token ? 1U : 0U, refresh_token ? 1U : 0U)) {
+      return cfg_fail(c,
+                      "auth.blockingFunctions.forwardInboundCredentials cannot enable a token while "
+                      "auth.forwardInboundCredentials is false");
+    }
+    forward_present = true;
+  }
+
+  p->auth_blocking_functions_configured = true;
+  p->auth_blocking_triggers_present = triggers_present;
+  p->auth_blocking_before_create_present = bc_present;
+  p->auth_blocking_before_create_function = bc_fn;
+  p->auth_blocking_before_create_region = bc_reg;
+  p->auth_blocking_before_sign_in_present = bsi_present;
+  p->auth_blocking_before_sign_in_function = bsi_fn;
+  p->auth_blocking_before_sign_in_region = bsi_reg;
+  p->auth_blocking_forward_present = forward_present;
+  p->auth_blocking_forward_id_token = id_token;
+  p->auth_blocking_forward_access_token = access_token;
+  p->auth_blocking_forward_refresh_token = refresh_token;
+  return true;
+}
+
 static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *scratch) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *a = member(root, "auth");
@@ -1729,6 +1855,11 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   const femu_json_val_t *idp_signers = member(a, "idpSigners");
   if (idp_signers != NULL && !read_idp_signers(c, idp_signers, scratch)) return false;
   if (!read_idp_assertions(c, a, idp_signers != NULL)) return false;
+  const femu_json_val_t *fwd_in = member(a, "forwardInboundCredentials");
+  if (fwd_in != NULL) {
+    if (fwd_in->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.forwardInboundCredentials must be a boolean");
+    p->auth_forward_inbound_credentials = fwd_in->u.bool_val;
+  }
   const femu_json_val_t *privacy = member(a, "improvedEmailPrivacy");
   if (privacy != NULL) {
     if (privacy->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.improvedEmailPrivacy must be a boolean");
@@ -1736,6 +1867,8 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
     p->auth_improved_email_privacy_explicit = true;
   }
   if (!read_auth_project_switches(c, a, p)) return false;
+  const femu_json_val_t *blocking = member(a, "blockingFunctions");
+  if (blocking != NULL && !read_auth_blocking_functions(c, blocking, p)) return false;
   const femu_json_val_t *policy = member(a, "passwordPolicy");
   if (policy != NULL && !read_auth_password_policy(c, policy, p)) return false;
   const femu_json_val_t *totp = member(a, "totp");
@@ -1779,7 +1912,8 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
                                        "tenantIdFormat", "allowUnsignedCustomTokens", "allowUnsignedIdTokens",
                                        "customTokenSigners", "idpSigners", "idpAssertions", "signIn", "client",
-                                       "passwordPolicy", "totp", "mfa", "authorizedDomains", "multiTenant"};
+                                       "passwordPolicy", "totp", "mfa", "authorizedDomains", "multiTenant",
+                                       "forwardInboundCredentials", "blockingFunctions"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }

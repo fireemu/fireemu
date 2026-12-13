@@ -178,6 +178,20 @@ typedef struct {
   uint8_t auth_totp_digits;
   uint8_t auth_totp_window_steps;
   int64_t auth_totp_enrollment_session_ttl_seconds;
+  /* `auth.forwardInboundCredentials` and `auth.blockingFunctions`. */
+  bool auth_forward_inbound_credentials;
+  bool auth_blocking_functions_configured;
+  bool auth_blocking_triggers_present;
+  bool auth_blocking_before_create_present;
+  femu_slice_t auth_blocking_before_create_function;
+  femu_slice_t auth_blocking_before_create_region;
+  bool auth_blocking_before_sign_in_present;
+  femu_slice_t auth_blocking_before_sign_in_function;
+  femu_slice_t auth_blocking_before_sign_in_region;
+  bool auth_blocking_forward_present;
+  bool auth_blocking_forward_id_token;
+  bool auth_blocking_forward_access_token;
+  bool auth_blocking_forward_refresh_token;
   bool caller_times_clock;           /* `daemon.callerTimes`: `clock` (true) or `clockOrWall` */
   bool auth_idp_assertions_signed;   /* `auth.idpAssertions`: `signed` (true) or `fixture` */
   bool eventarc_authentication_production;
