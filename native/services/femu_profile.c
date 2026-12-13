@@ -18,6 +18,7 @@ void femu_profile_init(femu_profile_t *p) {
   p->auth_quota_sim_default_per_hour = 100ULL;
   p->auth_quota_sim_max_buckets = 4096ULL;
   p->auth_log_action_codes = true;
+  p->rules_denial_log = true;
   femu_profile_set(p, FEMU_PROFILE_EMULATOR);
   femu_profile_set_production_exact(p, false);
 }

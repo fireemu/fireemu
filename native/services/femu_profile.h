@@ -194,6 +194,7 @@ typedef struct {
   /* `auth.forwardInboundCredentials` and `auth.blockingFunctions`. */
   bool auth_forward_inbound_credentials;
   bool auth_log_action_codes;
+  bool rules_denial_log;
   bool auth_blocking_functions_configured;
   bool auth_blocking_triggers_present;
   bool auth_blocking_before_create_present;
