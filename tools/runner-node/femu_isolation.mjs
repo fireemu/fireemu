@@ -1,5 +1,5 @@
 // Keep the daemon's single runner interface while giving each SDK function its own process.
-import { spawn } from "node:child_process";
+import { spawn as defaultSpawn } from "node:child_process";
 import { createServer, request } from "node:http";
 
 export class RestartBudget {
@@ -28,32 +28,83 @@ function frame(message) {
   return Buffer.byteLength(text) + "\n" + text;
 }
 
-export async function supervise({ Reader, send, localSecrets, admitted }) {
+export function rawHeadersObject(raw) {
+  const out = Object.create(null);
+  const canonical = new Map();
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const name = raw[i];
+    const value = raw[i + 1];
+    const lower = name.toLowerCase();
+    const key = canonical.get(lower) ?? name;
+    if (!canonical.has(lower)) {
+      canonical.set(lower, key);
+      out[key] = value;
+    } else if (Array.isArray(out[key])) {
+      out[key].push(value);
+    } else {
+      out[key] = [out[key], value];
+    }
+  }
+  return out;
+}
+
+export async function supervise({
+  Reader,
+  send,
+  localSecrets,
+  admitted,
+  spawnImpl = defaultSpawn,
+  stdin = process.stdin,
+  exit = code => process.exit(code),
+  onSigterm = fn => process.once("SIGTERM", fn),
+  restartDelay = null,
+}) {
   const workers = new Map();
   const pendingAdmin = new Map();
   const starts = new Map();
   const budgets = new Map();
+  const timers = new Set();
   let published = false;
-  function report(name, alive) {
-    if (published && name) send({ type: "worker:state", name, alive });
-  }
-  let serial = 0;
-  let latestClock = {
-    instantNanos: process.env.FIREEMU_CLOCK_INSTANT_NANOS,
-    elapsedNanos: process.env.FIREEMU_CLOCK_ELAPSED_NANOS,
-    following: process.env.FIREEMU_CLOCK_FOLLOWING === "1",
-  };
-  let sampled = process.hrtime.bigint();
-  function sample() {
-    const delta = latestClock.following ? process.hrtime.bigint() - sampled : 0n;
-    return { ...latestClock, instantNanos: String(BigInt(latestClock.instantNanos) + delta),
-      elapsedNanos: String(BigInt(latestClock.elapsedNanos) + delta) };
-  }
   let stopped = false;
   let server;
   const specs = new Map();
   let resolvePlan;
   const plan = new Promise(resolve => { resolvePlan = resolve; });
+
+  function emit(message) {
+    if (!stopped) send(message);
+  }
+  function report(name, alive) {
+    if (published && name) emit({ type: "worker:state", name, alive });
+  }
+  let serial = 0;
+  let latestClock = {
+    instantNanos: process.env.FIREEMU_CLOCK_INSTANT_NANOS ?? "0",
+    elapsedNanos: process.env.FIREEMU_CLOCK_ELAPSED_NANOS ?? "0",
+    following: process.env.FIREEMU_CLOCK_FOLLOWING === "1",
+  };
+  let sampled = process.hrtime.bigint();
+  function sample() {
+    const delta = latestClock.following ? process.hrtime.bigint() - sampled : 0n;
+    return {
+      ...latestClock,
+      instantNanos: String(BigInt(latestClock.instantNanos) + delta),
+      elapsedNanos: String(BigInt(latestClock.elapsedNanos) + delta),
+    };
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve, reject) => {
+      if (stopped) return reject(new Error("Functions runtime is stopping"));
+      const entry = { timer: null, reject };
+      entry.timer = setTimeout(() => {
+        timers.delete(entry);
+        if (stopped) reject(new Error("Functions runtime is stopping"));
+        else resolve();
+      }, ms);
+      timers.add(entry);
+    });
+  }
 
   function start(spec) {
     if (stopped) throw new Error("Functions runtime is stopping");
@@ -64,7 +115,6 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
     env.FIREEMU_CLOCK_FOLLOWING = clock.following ? "1" : "0";
     if (spec) {
       for (const name of localSecrets.keys()) delete env[name];
-      for (const name of spec.secrets ?? []) delete env[name];
       for (const key of spec.secrets ?? []) {
         if (localSecrets.has(key)) env[key] = localSecrets.get(key);
       }
@@ -74,18 +124,29 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
     }
     const args = process.argv.slice(1, -1);
     if (spec) args.push("--function", spec.name);
-    const child = spawn(process.execPath, args, { env, stdio: ["pipe", "pipe", "inherit"] });
+    const child = spawnImpl(process.execPath, args, { env, stdio: ["pipe", "pipe", "inherit"] });
     const pending = new Map();
     const key = spec?.name;
     let resolveHello, rejectHello;
     const ready = new Promise((resolve, reject) => { resolveHello = resolve; rejectHello = reject; });
-    const worker = { child, ready, pending, write: msg => child.stdin.write(frame(msg)) };
+    ready.catch(() => {});
+    const worker = {
+      key,
+      child,
+      ready,
+      pending,
+      failed: false,
+      fail: null,
+      write: msg => child.stdin.write(frame(msg)),
+    };
     workers.set(key, worker);
-    const deadline = setTimeout(() => child.kill("SIGKILL"), 15000);
-    let failed = false;
+    const deadline = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      fail(new Error("Functions worker startup timed out"));
+    }, 15000);
     const fail = error => {
-      if (failed) return;
-      failed = true;
+      if (worker.failed) return;
+      worker.failed = true;
       report(key, false);
       clearTimeout(deadline);
       if (workers.get(key) === worker) workers.delete(key);
@@ -94,100 +155,138 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
       pending.clear();
       for (const [id, route] of pendingAdmin) if (route.worker === worker) pendingAdmin.delete(id);
     };
+    worker.fail = fail;
     child.once("error", fail);
     child.once("close", () => fail(new Error("Functions worker exited")));
-    child.stdin.on("error", () => child.kill("SIGKILL"));
+    child.stdin.on("error", error => {
+      try { child.kill("SIGKILL"); } catch {}
+      fail(error);
+    });
     const reader = new Reader(message => {
+      if (stopped || worker.failed) return;
       if (message.type === "hello") {
         clearTimeout(deadline);
         if (spec && !message.manifest.functions.some(f => f.name === key)) {
-          child.kill("SIGKILL");
-          rejectHello(new Error("Function missing from worker manifest"));
+          try { child.kill("SIGKILL"); } catch {}
+          fail(new Error("Function missing from worker manifest"));
           return;
         }
         worker.port = message.httpPort;
         report(key, true);
-        if (latestClock.type) worker.write(sample());
+        if (latestClock.type) {
+          try { worker.write(sample()); } catch (error) {
+            try { child.kill("SIGKILL"); } catch {}
+            fail(error);
+            return;
+          }
+        }
         resolveHello(message);
       } else if (message.type === "appCheck:verify") {
         const requestId = "worker-" + ++serial;
         pendingAdmin.set(requestId, { worker, id: message.requestId });
-        send({ ...message, requestId });
+        emit({ ...message, requestId });
       } else if (message.type === "result" || message.type === "clock:ran") {
         const job = pending.get(message.invocationId);
         pending.delete(message.invocationId);
         job?.resolve(message);
       } else {
-        send(message);
+        emit(message);
       }
-    });
+    }, () => stopped || worker.failed);
     child.stdout.on("data", chunk => {
-      try { reader.push(chunk); } catch (error) { child.kill("SIGKILL"); fail(error); }
+      if (stopped || worker.failed) return;
+      try { reader.push(chunk); } catch (error) {
+        try { child.kill("SIGKILL"); } catch {}
+        fail(error);
+      }
     });
     return worker;
   }
 
   async function launch(spec) {
+    if (stopped) throw new Error("Functions runtime is stopping");
     let budget = budgets.get(spec.name);
     if (!budget) {
       budget = new RestartBudget();
       budgets.set(spec.name, budget);
     }
-    const delay = budget.next(performance.now());
-    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    const rawDelay = budget.next(performance.now());
+    const delay = restartDelay ? restartDelay(rawDelay) : rawDelay;
+    if (delay) await sleep(delay);
+    if (stopped) throw new Error("Functions runtime is stopping");
     const worker = start(spec);
     await worker.ready;
+    if (stopped) throw new Error("Functions runtime is stopping");
     return worker;
   }
 
   async function acquire(name) {
+    if (stopped) throw new Error("Functions runtime is stopping");
     const spec = specs.get(name);
     if (!spec) throw new Error("Unknown function");
     if (starts.has(name)) return starts.get(name);
-    if (workers.has(name)) return workers.get(name);
+    const existing = workers.get(name);
+    if (existing && !existing.failed) return existing;
     const job = launch(spec);
     starts.set(name, job);
     try {
       return await job;
     } finally {
-      starts.delete(name);
+      if (starts.get(name) === job) starts.delete(name);
     }
   }
 
   function invoke(worker, message) {
+    if (stopped || !worker || worker.failed || worker.port === undefined || workers.get(worker.key) !== worker) {
+      return Promise.reject(new Error(stopped ? "Functions runtime is stopping" : "Functions worker exited"));
+    }
     return new Promise((resolve, reject) => {
       worker.pending.set(message.invocationId, { resolve, reject });
-      worker.write(message);
+      try {
+        worker.write(message);
+      } catch (error) {
+        worker.pending.delete(message.invocationId);
+        reject(error);
+      }
     });
   }
 
   async function dispatch(message) {
+    if (stopped) return;
     const { type, invocationId } = message;
     if (type === "isolation:plan") {
       resolvePlan(message.names);
     } else if (type === "appCheck:verdict") {
       const route = pendingAdmin.get(message.requestId);
       pendingAdmin.delete(message.requestId);
-      if (route) route.worker.write({ ...message, requestId: route.id });
+      if (route && !route.worker.failed && workers.get(route.worker.key) === route.worker) {
+        try { route.worker.write({ ...message, requestId: route.id }); } catch {}
+      }
     } else if (type === "shutdown") {
       stop();
     } else if (type === "invoke") {
-      send(await invoke(await acquire(message.function), message));
+      const worker = await acquire(message.function);
+      emit(await invoke(worker, message));
     } else if (type === "clock:set") {
       latestClock = message;
       sampled = process.hrtime.bigint();
-      for (const worker of workers.values()) if (worker.port !== undefined) worker.write(message);
-      send({ type: "result", invocationId, ok: true });
+      for (const worker of workers.values()) {
+        if (!worker.failed && worker.port !== undefined) {
+          try { worker.write(message); } catch {}
+        }
+      }
+      emit({ type: "result", invocationId, ok: true });
     } else if (type === "clock:runDue") {
       if (!specs.size) {
-        send(await invoke(discovery, message));
+        emit(await invoke(discovery, message));
         return;
       }
       const codebases = [];
       for (const name of specs.keys()) {
+        if (stopped) return;
         const worker = workers.get(name);
         const row = { codebase: hello.manifest.codebase, function: name, timers: null };
-        if (worker) {
+        if (worker && !worker.failed) {
           await worker.ready;
           const reply = await invoke(worker, message);
           if (reply.error) throw new Error(reply.error);
@@ -195,38 +294,69 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
         }
         codebases.push(row);
       }
-      send({ type: "clock:ran", invocationId, codebases });
+      emit({ type: "clock:ran", invocationId, codebases });
     }
   }
 
-  function stop() {
+  function stop(exitCode = 0) {
     if (stopped) return;
     stopped = true;
-    server?.close();
-    for (const { child } of workers.values()) child.kill("SIGKILL");
-    process.stdin.pause();
+    resolvePlan(null);
+    for (const entry of timers) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error("Functions runtime is stopping"));
+    }
+    timers.clear();
+    if (server) {
+      try { server.close(); } catch {}
+      try { server.closeAllConnections?.(); } catch {}
+    }
+    const active = [...workers.values()];
+    workers.clear();
+    const stopError = new Error("Functions runtime is stopping");
+    for (const worker of active) {
+      worker.fail(stopError);
+      try { worker.child.kill("SIGKILL"); } catch {}
+    }
+    stdin.pause?.();
+    setTimeout(() => exit(exitCode), 20).unref?.();
   }
 
   const reader = new Reader(message => {
-    dispatch(message).catch(error => send({ type: message.type === "clock:runDue" ? "clock:ran" : "result",
-      invocationId: message.invocationId, ok: false, error: error.message }));
+    if (stopped) return;
+    dispatch(message).catch(error => emit({
+      type: message.type === "clock:runDue" ? "clock:ran" : "result",
+      invocationId: message.invocationId,
+      ok: false,
+      error: error.message,
+    }));
+  }, () => stopped);
+  stdin.on("data", chunk => {
+    if (stopped) return;
+    try {
+      reader.push(chunk);
+    } catch {
+      stop(2);
+    }
   });
-  process.stdin.on("data", chunk => reader.push(chunk));
-  process.stdin.once("end", stop);
-  process.once("SIGTERM", stop);
+  stdin.once("end", () => stop(0));
+  stdin.once("close", () => stop(0));
+  onSigterm(() => stop(0));
 
   const discovery = start(null);
   const hello = await discovery.ready;
-  send({ ...hello, type: "isolation:discovery" });
-  const names = await plan;
   if (stopped) return;
+  emit({ ...hello, type: "isolation:discovery" });
+  const names = await plan;
+  if (stopped || !names) return;
   if (!names.length) {
-    send(hello);
+    emit(hello);
     return;
   }
   const retired = new Promise(resolve => discovery.child.once("close", resolve));
-  discovery.child.kill("SIGKILL");
+  try { discovery.child.kill("SIGKILL"); } catch {}
   await retired;
+  if (stopped) return;
   const exported = new Map(hello.manifest.functions.map(spec => [spec.name, spec]));
   for (const name of names) {
     const spec = exported.get(name);
@@ -237,24 +367,68 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
   if (stopped) return;
   if (hello.httpPort) {
     server = createServer(async (req, res) => {
-      if (!admitted(req)) return res.writeHead(403).end();
+      if (!admitted(req)) return res.writeHead(403, { "content-length": "0" }).end();
+      let proxy = null;
+      let aborted = false;
+      const abort = () => {
+        aborted = true;
+        proxy?.destroy();
+      };
+      req.on("error", abort);
+      req.on("aborted", abort);
+      req.socket?.once("close", () => {
+        if (!res.writableEnded) abort();
+      });
+      res.once("close", () => {
+        if (!res.writableEnded) abort();
+      });
       try {
-        const name = decodeURIComponent(req.url.split("?")[0].split("/")[3] ?? "");
-        if (!specs.has(name)) return res.writeHead(404).end();
+        let name = "";
+        try {
+          name = decodeURIComponent(req.url.split("?")[0].split("/")[3] ?? "");
+        } catch {
+          if (!aborted && !res.destroyed) res.writeHead(404, { "content-length": "0" }).end();
+          return;
+        }
+        if (!specs.has(name)) {
+          if (!aborted && !res.destroyed) res.writeHead(404, { "content-length": "0" }).end();
+          return;
+        }
         const worker = await acquire(name);
-        if (res.destroyed) return;
-        if (!worker.port) return res.writeHead(503).end();
-        const proxy = request({ host: "127.0.0.1", port: worker.port, method: req.method,
-          path: req.url, headers: req.headers, agent: false }, upstream => {
+        if (aborted || req.destroyed || req.socket?.destroyed || res.destroyed || stopped) return;
+        if (!worker.port || worker.failed) {
+          res.writeHead(503, { "content-length": "0" }).end();
+          return;
+        }
+        proxy = request({
+          host: "127.0.0.1",
+          port: worker.port,
+          method: req.method,
+          path: req.url,
+          headers: rawHeadersObject(req.rawHeaders),
+          agent: false,
+        }, upstream => {
           res.writeHead(upstream.statusCode, upstream.rawHeaders);
           upstream.on("error", () => res.destroy());
           upstream.pipe(res);
         });
-        proxy.on("error", () => res.headersSent ? res.destroy() : res.writeHead(502, { "content-type": "text/plain; charset=utf-8" }).end("malformed response from the functions runner"));
-        res.once("close", () => proxy.destroy());
+        proxy.on("error", () => {
+          if (aborted || res.destroyed) return;
+          if (res.headersSent) {
+            res.destroy();
+          } else {
+            const body = "malformed response from the functions runner";
+            res.writeHead(502, {
+              "content-type": "text/plain; charset=utf-8",
+              "content-length": String(Buffer.byteLength(body)),
+            }).end(body);
+          }
+        });
         req.pipe(proxy);
       } catch {
-        res.writeHead(503).end();
+        if (!aborted && !res.destroyed && !res.headersSent) {
+          res.writeHead(503, { "content-length": "0" }).end();
+        }
       }
     });
     await new Promise((resolve, reject) => {
@@ -263,7 +437,12 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
     });
     hello.httpPort = server.address().port;
   }
+  if (stopped) {
+    try { server?.close(); } catch {}
+    try { server?.closeAllConnections?.(); } catch {}
+    return;
+  }
   published = true;
-  send(hello);
+  emit(hello);
   for (const name of workers.keys()) report(name, true);
 }

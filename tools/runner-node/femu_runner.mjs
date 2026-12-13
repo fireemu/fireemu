@@ -2458,8 +2458,9 @@ async function invokeBackground(functionsMap, manifest, msg, httpServer) {
 
 // --- Length-Prefixed Frame Decoder (`<decimal_len>\n<json>`) ---
 class StdinFrameReader {
-  constructor(onMessage) {
+  constructor(onMessage, isStopped = () => shuttingDown) {
     this.onMessage = onMessage;
+    this.isStopped = isStopped;
     this.length = 0;
     this.digits = 0;
     this.body = null;
@@ -2469,7 +2470,7 @@ class StdinFrameReader {
 
   push(chunk) {
     let at = 0;
-    while (at < chunk.length && !shuttingDown) {
+    while (at < chunk.length && !this.isStopped()) {
       if (this.body === null) {
         const b = chunk[at++];
         if (b !== 10) {

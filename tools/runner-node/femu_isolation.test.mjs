@@ -1,6 +1,54 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { RestartBudget, signature } from "./femu_isolation.mjs";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { createServer, request } from "node:http";
+import { spawn } from "node:child_process";
+import { RestartBudget, rawHeadersObject, signature, supervise } from "./femu_isolation.mjs";
+
+function encodeFrame(msg) {
+  const text = JSON.stringify(msg);
+  return Buffer.from(`${Buffer.byteLength(text)}\n${text}`, "utf8");
+}
+
+class TestReader {
+  constructor(onMessage, isStopped = () => false) {
+    this.onMessage = onMessage;
+    this.isStopped = isStopped;
+    this.buf = Buffer.alloc(0);
+  }
+  push(chunk) {
+    this.buf = Buffer.concat([this.buf, Buffer.from(chunk)]);
+    while (!this.isStopped() && this.buf.length > 0) {
+      const nl = this.buf.indexOf(10);
+      if (nl < 0) return;
+      const lenStr = this.buf.subarray(0, nl).toString("utf8");
+      if (!/^[1-9][0-9]*$/.test(lenStr)) throw new Error("invalid frame length");
+      const len = Number(lenStr);
+      if (this.buf.length < nl + 1 + len) return;
+      const body = this.buf.subarray(nl + 1, nl + 1 + len).toString("utf8");
+      this.buf = this.buf.subarray(nl + 1 + len);
+      this.onMessage(JSON.parse(body));
+    }
+  }
+}
+
+function makeFakeChild(onWrite) {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stdin = new PassThrough();
+  child.killed = false;
+  child.kill = () => {
+    if (child.killed) return true;
+    child.killed = true;
+    queueMicrotask(() => child.emit("close", null, "SIGKILL"));
+    return true;
+  };
+  const inReader = new TestReader(msg => onWrite?.(msg, child));
+  child.stdin.on("data", chunk => inReader.push(chunk));
+  child.sendToParent = msg => child.stdout.write(encodeFrame(msg));
+  return child;
+}
 
 test("worker start delay and cooldown belong to one function", () => {
   const alpha = new RestartBudget();
@@ -20,4 +68,412 @@ test("signature types reflect the trigger and SDK generation", () => {
       assert.equal(signature({ generation, trigger: { type } }), expected);
     }
   }
+});
+
+test("rawHeadersObject preserves header casing and duplicate header values", () => {
+  const headers = rawHeadersObject(["X-Custom", "one", "x-custom", "two", "Content-Type", "text/plain"]);
+  assert.deepEqual(headers["X-Custom"], ["one", "two"]);
+  assert.equal(headers["Content-Type"], "text/plain");
+});
+
+test("manifest mismatch removes dead worker synchronously so the next invoke restarts cleanly", async () => {
+  const stdin = new PassThrough();
+  const sent = [];
+  const children = [];
+  let workerAttempts = 0;
+  const manifest = {
+    codebase: "default",
+    functions: [{ name: "alpha", generation: 2, trigger: { type: "pubsub" } }],
+  };
+  const spawnImpl = (_cmd, args) => {
+    const fnIdx = args.indexOf("--function");
+    const fnName = fnIdx >= 0 ? args[fnIdx + 1] : null;
+    const child = makeFakeChild((msg, c) => {
+      if (msg.type === "invoke") {
+        c.sendToParent({ type: "result", invocationId: msg.invocationId, ok: true });
+      }
+    });
+    children.push({ fnName, child });
+    queueMicrotask(() => {
+      if (!fnName) {
+        child.sendToParent({ type: "hello", httpPort: 0, manifest });
+      } else {
+        workerAttempts++;
+        const fnList = workerAttempts === 1 ? [] : manifest.functions;
+        child.sendToParent({ type: "hello", httpPort: 0, manifest: { codebase: "default", functions: fnList } });
+      }
+    });
+    return child;
+  };
+  const exits = [];
+  const ready = supervise({
+    Reader: TestReader,
+    send: m => sent.push(m),
+    localSecrets: new Map(),
+    admitted: () => true,
+    spawnImpl,
+    stdin,
+    exit: code => exits.push(code),
+    onSigterm: () => {},
+    restartDelay: () => 0,
+  });
+  await new Promise(r => setTimeout(r, 10));
+  stdin.write(encodeFrame({ type: "isolation:plan", names: ["alpha"] }));
+  await ready;
+
+  stdin.write(encodeFrame({ type: "invoke", invocationId: "inv-1", function: "alpha" }));
+  await new Promise(r => setTimeout(r, 20));
+  const first = sent.find(m => m.invocationId === "inv-1");
+  assert.equal(first?.ok, false);
+  assert.match(first?.error ?? "", /missing from worker manifest/);
+
+  stdin.write(encodeFrame({ type: "invoke", invocationId: "inv-2", function: "alpha" }));
+  await new Promise(r => setTimeout(r, 20));
+  const second = sent.find(m => m.invocationId === "inv-2");
+  assert.equal(second?.ok, true);
+  assert.equal(workerAttempts, 2);
+
+  stdin.write(encodeFrame({ type: "shutdown" }));
+});
+
+test("worker exit racing with invoke and clock:runDue rejects immediately without hanging", async () => {
+  const stdin = new PassThrough();
+  const sent = [];
+  let alphaChild = null;
+  const manifest = {
+    codebase: "default",
+    functions: [{ name: "alpha", generation: 2, trigger: { type: "pubsub" } }],
+  };
+  const spawnImpl = (_cmd, args) => {
+    const fnName = args.includes("--function") ? args[args.indexOf("--function") + 1] : null;
+    const child = makeFakeChild((msg, c) => {
+      if (msg.type === "invoke" && msg.invocationId === "warm") {
+        c.sendToParent({ type: "result", invocationId: msg.invocationId, ok: true });
+      } else if (msg.type === "clock:runDue") {
+        // Crash right as clock:runDue arrives
+        c.kill("SIGKILL");
+      }
+    });
+    if (fnName === "alpha") alphaChild = child;
+    queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 0, manifest }));
+    return child;
+  };
+  const ready = supervise({
+    Reader: TestReader,
+    send: m => sent.push(m),
+    localSecrets: new Map(),
+    admitted: () => true,
+    spawnImpl,
+    stdin,
+    exit: () => {},
+    onSigterm: () => {},
+    restartDelay: () => 0,
+  });
+  await new Promise(r => setTimeout(r, 10));
+  stdin.write(encodeFrame({ type: "isolation:plan", names: ["alpha"] }));
+  await ready;
+
+  stdin.write(encodeFrame({ type: "invoke", invocationId: "warm", function: "alpha" }));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(sent.find(m => m.invocationId === "warm")?.ok, true);
+  assert.ok(alphaChild);
+
+  stdin.write(encodeFrame({ type: "clock:runDue", invocationId: "due-1", budget: 100 }));
+  await new Promise(r => setTimeout(r, 25));
+  const due = sent.find(m => m.invocationId === "due-1");
+  assert.equal(due?.type, "clock:ran");
+  assert.equal(due?.ok, false);
+
+  stdin.write(encodeFrame({ type: "shutdown" }));
+});
+
+test("stop suppresses buffered frames, post-stop sends, and pending restart timers", async () => {
+  const stdin = new PassThrough();
+  const sent = [];
+  let spawns = 0;
+  const manifest = {
+    codebase: "default",
+    functions: [{ name: "alpha", generation: 2, trigger: { type: "pubsub" } }],
+  };
+  const spawnImpl = (_cmd, args) => {
+    const fnName = args.includes("--function") ? args[args.indexOf("--function") + 1] : null;
+    if (fnName) spawns++;
+    const child = makeFakeChild();
+    queueMicrotask(() => {
+      if (!fnName) child.sendToParent({ type: "hello", httpPort: 0, manifest });
+      else child.kill("SIGKILL"); // fail first start so second start hits backoff
+    });
+    return child;
+  };
+  const ready = supervise({
+    Reader: TestReader,
+    send: m => sent.push(m),
+    localSecrets: new Map(),
+    admitted: () => true,
+    spawnImpl,
+    stdin,
+    exit: () => {},
+    onSigterm: () => {},
+    restartDelay: ms => (ms > 0 ? 500 : 0),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  stdin.write(encodeFrame({ type: "isolation:plan", names: ["alpha"] }));
+  await ready;
+
+  // First invoke fails (consumes attempt 0, next attempt has 500ms backoff)
+  stdin.write(encodeFrame({ type: "invoke", invocationId: "fail-1", function: "alpha" }));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(spawns, 1);
+
+  // Second invoke enters 500ms backoff sleep
+  stdin.write(encodeFrame({ type: "invoke", invocationId: "backoff-2", function: "alpha" }));
+  await new Promise(r => setTimeout(r, 10));
+  const sentBeforeStop = sent.length;
+
+  // Send shutdown + a buffered clock:set in the exact same stdin chunk
+  stdin.write(Buffer.concat([
+    encodeFrame({ type: "shutdown" }),
+    encodeFrame({ type: "clock:set", invocationId: "after-stop", instantNanos: "1", elapsedNanos: "1", following: false }),
+  ]));
+  await new Promise(r => setTimeout(r, 60));
+
+  assert.equal(sent.length, sentBeforeStop, "no frames emitted after stop()");
+  assert.equal(spawns, 1, "backoff timer canceled, no restart spawned after stop()");
+});
+
+test("invalid stdin frame stops supervisor, kills children, and exits with code 2", async () => {
+  const stdin = new PassThrough();
+  const sent = [];
+  let alphaChild = null;
+  const exits = [];
+  const manifest = {
+    codebase: "default",
+    functions: [{ name: "alpha", generation: 2, trigger: { type: "pubsub" } }],
+  };
+  const spawnImpl = (_cmd, args) => {
+    const fnName = args.includes("--function") ? args[args.indexOf("--function") + 1] : null;
+    const child = makeFakeChild((msg, c) => {
+      if (msg.type === "invoke") c.sendToParent({ type: "result", invocationId: msg.invocationId, ok: true });
+    });
+    if (fnName === "alpha") alphaChild = child;
+    queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 0, manifest }));
+    return child;
+  };
+  const ready = supervise({
+    Reader: TestReader,
+    send: m => sent.push(m),
+    localSecrets: new Map(),
+    admitted: () => true,
+    spawnImpl,
+    stdin,
+    exit: code => exits.push(code),
+    onSigterm: () => {},
+  });
+  await new Promise(r => setTimeout(r, 10));
+  stdin.write(encodeFrame({ type: "isolation:plan", names: ["alpha"] }));
+  await ready;
+
+  stdin.write(encodeFrame({ type: "invoke", invocationId: "warm", function: "alpha" }));
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(alphaChild.killed, false);
+
+  stdin.write(Buffer.from("not-a-length\n{}", "utf8"));
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(alphaChild.killed, true);
+  assert.deepEqual(exits, [2]);
+});
+
+test("HTTP client disconnect during acquire or body upload does not crash supervisor", async () => {
+  const stdin = new PassThrough();
+  const sent = [];
+  let betaCount = 0;
+  const upstreamBeta = createServer((req, res) => {
+    req.on("error", () => {});
+    if (req.url.endsWith("/beta")) betaCount++;
+    req.resume();
+    req.on("end", () => res.writeHead(200, { "content-type": "text/plain" }).end(`beta:${betaCount}:${req.rawHeaders.join(",")}`));
+  });
+  await new Promise(r => upstreamBeta.listen(0, "127.0.0.1", r));
+  const betaPort = upstreamBeta.address().port;
+
+  let resolveAlphaHello;
+  let alphaSpawned;
+  const alphaStarted = new Promise(r => { alphaSpawned = r; });
+  const manifest = {
+    codebase: "default",
+    functions: [
+      { name: "alpha", generation: 2, trigger: { type: "http" } },
+      { name: "beta", generation: 2, trigger: { type: "http" } },
+    ],
+  };
+  const spawnImpl = (_cmd, args) => {
+    const fnName = args.includes("--function") ? args[args.indexOf("--function") + 1] : null;
+    const child = makeFakeChild();
+    if (!fnName) {
+      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 1, manifest }));
+    } else if (fnName === "beta") {
+      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: betaPort, manifest }));
+    } else {
+      resolveAlphaHello = () => child.sendToParent({ type: "hello", httpPort: betaPort, manifest });
+      alphaSpawned();
+    }
+    return child;
+  };
+  const ready = supervise({
+    Reader: TestReader,
+    send: m => sent.push(m),
+    localSecrets: new Map(),
+    admitted: () => true,
+    spawnImpl,
+    stdin,
+    exit: () => {},
+    onSigterm: () => {},
+  });
+  try {
+    await new Promise(r => setTimeout(r, 10));
+    stdin.write(encodeFrame({ type: "isolation:plan", names: ["alpha", "beta"] }));
+    await ready;
+
+    const hello = sent.find(m => m.type === "hello");
+    assert.ok(hello?.httpPort > 0);
+
+    // Abort a POST request while alpha is still cold-starting
+    const abortedReq = request({
+      host: "127.0.0.1",
+      port: hello.httpPort,
+      method: "POST",
+      path: "/proj/us-central1/alpha",
+      headers: { "content-length": "1048576" },
+    });
+    abortedReq.on("error", () => {});
+    abortedReq.write(Buffer.alloc(65536, 65));
+    await alphaStarted;
+    abortedReq.destroy();
+    await new Promise(r => setTimeout(r, 30));
+    resolveAlphaHello?.();
+    await new Promise(r => setTimeout(r, 20));
+
+    // Sibling beta still serves requests cleanly and preserves rawHeaders
+    const body = await new Promise((resolve, reject) => {
+      const req = request({
+        host: "127.0.0.1",
+        port: hello.httpPort,
+        method: "GET",
+        path: "/proj/us-central1/beta",
+        headers: { "X-Case-Check": ["a", "b"] },
+      }, res => {
+        let data = "";
+        res.on("data", d => { data += d; });
+        res.on("end", () => resolve({ status: res.statusCode, data }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(body.status, 200);
+    assert.match(body.data, /beta:1:/);
+    assert.match(body.data, /X-Case-Check,a,X-Case-Check,b/);
+  } finally {
+    stdin.write(encodeFrame({ type: "shutdown" }));
+    upstreamBeta.closeAllConnections?.();
+    await new Promise(r => upstreamBeta.close(r));
+  }
+});
+
+test("dotenv keys referenced in spec.secrets are preserved while .secret.local keys are isolated", async () => {
+  const stdin = new PassThrough();
+  const sent = [];
+  const seenEnvs = new Map();
+  process.env.FEMU_TEST_DOTENV_KEY = "from-dotenv";
+  process.env.FEMU_TEST_SECRET_KEY = "from-secret";
+  const manifest = {
+    codebase: "default",
+    functions: [
+      { name: "alpha", generation: 2, trigger: { type: "pubsub" }, secrets: ["FEMU_TEST_DOTENV_KEY", "FEMU_TEST_SECRET_KEY"] },
+      { name: "beta", generation: 2, trigger: { type: "pubsub" }, secrets: [] },
+    ],
+  };
+  try {
+    const spawnImpl = (_cmd, args, opts) => {
+      const fnName = args.includes("--function") ? args[args.indexOf("--function") + 1] : null;
+      if (fnName) seenEnvs.set(fnName, { ...opts.env });
+      const child = makeFakeChild((msg, c) => {
+        if (msg.type === "invoke") c.sendToParent({ type: "result", invocationId: msg.invocationId, ok: true });
+      });
+      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 0, manifest }));
+      return child;
+    };
+    const ready = supervise({
+      Reader: TestReader,
+      send: m => sent.push(m),
+      localSecrets: new Map([["FEMU_TEST_SECRET_KEY", "from-secret"]]),
+      admitted: () => true,
+      spawnImpl,
+      stdin,
+      exit: () => {},
+      onSigterm: () => {},
+    });
+    await new Promise(r => setTimeout(r, 10));
+    stdin.write(encodeFrame({ type: "isolation:plan", names: ["alpha", "beta"] }));
+    await ready;
+
+    stdin.write(encodeFrame({ type: "invoke", invocationId: "i1", function: "alpha" }));
+    stdin.write(encodeFrame({ type: "invoke", invocationId: "i2", function: "beta" }));
+    await new Promise(r => setTimeout(r, 25));
+
+    assert.equal(seenEnvs.get("alpha").FEMU_TEST_DOTENV_KEY, "from-dotenv");
+    assert.equal(seenEnvs.get("alpha").FEMU_TEST_SECRET_KEY, "from-secret");
+    assert.equal(seenEnvs.get("beta").FEMU_TEST_DOTENV_KEY, "from-dotenv");
+    assert.equal(seenEnvs.get("beta").FEMU_TEST_SECRET_KEY, undefined);
+    stdin.write(encodeFrame({ type: "shutdown" }));
+  } finally {
+    delete process.env.FEMU_TEST_DOTENV_KEY;
+    delete process.env.FEMU_TEST_SECRET_KEY;
+  }
+});
+
+test("stop reaps a real spawned child process", async () => {
+  const stdin = new PassThrough();
+  const sent = [];
+  let realChild = null;
+  const manifest = {
+    codebase: "default",
+    functions: [{ name: "alpha", generation: 2, trigger: { type: "pubsub" } }],
+  };
+  const spawnImpl = (_cmd, args) => {
+    const fnName = args.includes("--function") ? args[args.indexOf("--function") + 1] : null;
+    if (!fnName) {
+      const child = makeFakeChild();
+      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 0, manifest }));
+      return child;
+    }
+    const script = [
+      `const m = ${JSON.stringify({ type: "hello", httpPort: 0, manifest })};`,
+      `const s = JSON.stringify(m);`,
+      `process.stdout.write(Buffer.byteLength(s) + "\\n" + s);`,
+      `setInterval(() => {}, 10000);`,
+    ].join("");
+    realChild = spawn(process.execPath, ["-e", script], { stdio: ["pipe", "pipe", "inherit"] });
+    return realChild;
+  };
+  const ready = supervise({
+    Reader: TestReader,
+    send: m => sent.push(m),
+    localSecrets: new Map(),
+    admitted: () => true,
+    spawnImpl,
+    stdin,
+    exit: () => {},
+    onSigterm: () => {},
+  });
+  await new Promise(r => setTimeout(r, 10));
+  stdin.write(encodeFrame({ type: "isolation:plan", names: ["alpha"] }));
+  await ready;
+
+  stdin.write(encodeFrame({ type: "invoke", invocationId: "i1", function: "alpha" }));
+  await new Promise(r => setTimeout(r, 150));
+  assert.ok(realChild?.pid > 0);
+  const closed = new Promise(resolve => realChild.once("close", (code, sig) => resolve({ code, sig })));
+  stdin.write(encodeFrame({ type: "shutdown" }));
+  const res = await closed;
+  assert.equal(res.sig, "SIGKILL");
 });
