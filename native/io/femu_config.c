@@ -4,6 +4,7 @@
 #include "femu_firestore_location.h"
 #include "femu_auth_quota.h"
 #include "femu_auth_blocking.h"
+#include "femu_auth_overrides.h"
 #include "femu_config.h"
 
 /* The bundled lookup uses C strings, so the complete byte sequence must fit and contain no NUL. */
@@ -1590,26 +1591,24 @@ static bool read_auth_project_switches(cfg_ctx_t *c, const femu_json_val_t *auth
   return true;
 }
 
-static bool read_auth_password_policy(cfg_ctx_t *c, const femu_json_val_t *policy, femu_profile_t *p) {
-  if (policy->kind == FEMU_JSON_NULL) {
-    return cfg_fail(c, "auth.passwordPolicy must be an object when specified");
-  }
+static bool read_auth_pw_policy_obj(cfg_ctx_t *c, const femu_json_val_t *policy, const char *path,
+                                    femu_auth_pw_policy_t *out) {
   if (policy->kind != FEMU_JSON_OBJECT) {
-    return cfg_fail(c, "auth.passwordPolicy must be an object");
+    return cfg_fail(c, "%s must be an object", path);
   }
   static const char *const k_policy_keys[] = {"enforcementState", "forceUpgradeOnSignin", "constraints"};
-  if (!check_known(c, "auth.passwordPolicy", policy, k_policy_keys, COUNT_OF(k_policy_keys))) return false;
+  if (!check_known(c, path, policy, k_policy_keys, COUNT_OF(k_policy_keys))) return false;
   const femu_json_val_t *state = member(policy, "enforcementState");
   if (state == NULL || state->kind != FEMU_JSON_STRING ||
       (!femu_slice_eq(state->u.str_val, femu_slice_from_cstr("OFF")) &&
        !femu_slice_eq(state->u.str_val, femu_slice_from_cstr("ENFORCE")))) {
-    return cfg_fail(c, "auth.passwordPolicy.enforcementState must be OFF or ENFORCE");
+    return cfg_fail(c, "%s.enforcementState must be OFF or ENFORCE", path);
   }
   bool enforce = femu_slice_eq(state->u.str_val, femu_slice_from_cstr("ENFORCE"));
   bool force_upgrade = false;
   const femu_json_val_t *fu = member(policy, "forceUpgradeOnSignin");
   if (fu != NULL) {
-    if (fu->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.passwordPolicy.forceUpgradeOnSignin must be a boolean");
+    if (fu->kind != FEMU_JSON_BOOL) return cfg_fail(c, "%s.forceUpgradeOnSignin must be a boolean", path);
     force_upgrade = fu->u.bool_val;
   }
   uint32_t min_len = 6U;
@@ -1618,29 +1617,31 @@ static bool read_auth_password_policy(cfg_ctx_t *c, const femu_json_val_t *polic
   bool req_upper = false, req_lower = false, req_num = false, req_non_alnum = false;
   const femu_json_val_t *cons = member(policy, "constraints");
   if (cons != NULL) {
-    if (cons->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.passwordPolicy.constraints must be an object");
+    char cpath[192];
+    (void)snprintf(cpath, sizeof(cpath), "%s.constraints", path);
+    if (cons->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", cpath);
     static const char *const k_cons_keys[] = {"minLength", "maxLength", "requireUppercase", "requireLowercase",
                                               "requireNumeric", "requireNonAlphanumeric"};
-    if (!check_known(c, "auth.passwordPolicy.constraints", cons, k_cons_keys, COUNT_OF(k_cons_keys))) return false;
+    if (!check_known(c, cpath, cons, k_cons_keys, COUNT_OF(k_cons_keys))) return false;
     const femu_json_val_t *v_min = member(cons, "minLength");
     if (v_min != NULL) {
       if (v_min->kind != FEMU_JSON_INT64 || v_min->u.int64_val < 0 || v_min->u.int64_val > (int64_t)UINT32_MAX) {
-        return cfg_fail(c, "auth.passwordPolicy.constraints.minLength must be an integer");
+        return cfg_fail(c, "%s.minLength must be an integer", cpath);
       }
       min_len = (uint32_t)v_min->u.int64_val;
     }
     if (!femu_auth_password_min_len_ok(min_len)) {
-      return cfg_fail(c, "auth.passwordPolicy.constraints.minLength must be between 6 and 30");
+      return cfg_fail(c, "%s.minLength must be between 6 and 30", cpath);
     }
     const femu_json_val_t *v_max = member(cons, "maxLength");
     if (v_max != NULL && v_max->kind != FEMU_JSON_NULL) {
       if (v_max->kind != FEMU_JSON_INT64 || v_max->u.int64_val < 0 || v_max->u.int64_val > (int64_t)UINT32_MAX) {
-        return cfg_fail(c, "auth.passwordPolicy.constraints.maxLength must be an integer or null");
+        return cfg_fail(c, "%s.maxLength must be an integer or null", cpath);
       }
       has_max = true;
       max_len = (uint32_t)v_max->u.int64_val;
       if (!femu_auth_password_max_len_ok(min_len, max_len)) {
-        return cfg_fail(c, "auth.passwordPolicy.constraints.maxLength must be between minLength and 4096");
+        return cfg_fail(c, "%s.maxLength must be between minLength and 4096", cpath);
       }
     }
     struct {
@@ -1656,22 +1657,220 @@ static bool read_auth_password_policy(cfg_ctx_t *c, const femu_json_val_t *polic
       const femu_json_val_t *fv = member(cons, flags[i].name);
       if (fv != NULL) {
         if (fv->kind != FEMU_JSON_BOOL) {
-          return cfg_fail(c, "auth.passwordPolicy.constraints.%s must be a boolean", flags[i].name);
+          return cfg_fail(c, "%s.%s must be a boolean", cpath, flags[i].name);
         }
         *flags[i].dst = fv->u.bool_val;
       }
     }
   }
+  out->enforce = enforce;
+  out->force_upgrade = force_upgrade;
+  out->min_length = min_len;
+  out->has_max_length = has_max;
+  out->max_length = max_len;
+  out->require_upper = req_upper;
+  out->require_lower = req_lower;
+  out->require_numeric = req_num;
+  out->require_non_alnum = req_non_alnum;
+  return true;
+}
+
+static bool read_auth_password_policy(cfg_ctx_t *c, const femu_json_val_t *policy, femu_profile_t *p) {
+  if (policy->kind == FEMU_JSON_NULL) {
+    return cfg_fail(c, "auth.passwordPolicy must be an object when specified");
+  }
+  femu_auth_pw_policy_t pol;
+  if (!read_auth_pw_policy_obj(c, policy, "auth.passwordPolicy", &pol)) return false;
   p->auth_password_policy_present = true;
-  p->auth_password_policy_enforce = enforce;
-  p->auth_password_policy_force_upgrade = force_upgrade;
-  p->auth_password_policy_min_length = min_len;
-  p->auth_password_policy_has_max_length = has_max;
-  p->auth_password_policy_max_length = max_len;
-  p->auth_password_policy_require_upper = req_upper;
-  p->auth_password_policy_require_lower = req_lower;
-  p->auth_password_policy_require_numeric = req_num;
-  p->auth_password_policy_require_non_alnum = req_non_alnum;
+  p->auth_password_policy_enforce = pol.enforce;
+  p->auth_password_policy_force_upgrade = pol.force_upgrade;
+  p->auth_password_policy_min_length = pol.min_length;
+  p->auth_password_policy_has_max_length = pol.has_max_length;
+  p->auth_password_policy_max_length = pol.max_length;
+  p->auth_password_policy_require_upper = pol.require_upper;
+  p->auth_password_policy_require_lower = pol.require_lower;
+  p->auth_password_policy_require_numeric = pol.require_numeric;
+  p->auth_password_policy_require_non_alnum = pol.require_non_alnum;
+  return true;
+}
+
+static bool valid_override_ns_id(cfg_ctx_t *c, femu_slice_t s, const char *path) {
+  if (s.len == 0U) return cfg_fail(c, "%s must be a non-empty project or tenant ID", path);
+  for (size_t i = 0U; i < s.len; i++) {
+    if (!femu_auth_override_id_byte_ok(s.ptr[i])) {
+      return cfg_fail(c, "%s must be a non-empty project or tenant ID", path);
+    }
+  }
+  return true;
+}
+
+static bool read_auth_config_overrides(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile_t *p,
+                                       femu_slice_t default_project) {
+  if (v->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "auth.configOverrides must be an array");
+  size_t count = v->u.array_val.count;
+  if (count == 0U) {
+    p->auth_config_overrides = NULL;
+    p->auth_config_override_count = 0U;
+    return true;
+  }
+  femu_arena_t *arena = auth_arena(c);
+  femu_auth_config_override_t *rows =
+      arena != NULL ? (femu_auth_config_override_t *)femu_arena_alloc(arena, count * sizeof(*rows)) : NULL;
+  if (rows == NULL) return cfg_fail(c, "out of memory");
+  static const char *const k_entry_keys[] = {"projectId", "tenantId", "config"};
+  static const char *const k_cfg_keys[] = {"client", "improvedEmailPrivacy"};
+  static const char *const k_client_keys[] = {"permissions"};
+  static const char *const k_perm_keys[] = {"disabledUserSignup", "disabledUserDeletion"};
+  for (size_t i = 0U; i < count; i++) {
+    char epath[96];
+    (void)snprintf(epath, sizeof(epath), "auth.configOverrides[%zu]", i);
+    const femu_json_val_t *entry = &v->u.array_val.items[i];
+    if (entry->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", epath);
+    if (!check_known(c, epath, entry, k_entry_keys, COUNT_OF(k_entry_keys))) return false;
+    const femu_json_val_t *jp = member(entry, "projectId");
+    if (jp == NULL || jp->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s.projectId must be a string", epath);
+    char ppath[128];
+    (void)snprintf(ppath, sizeof(ppath), "%s.projectId", epath);
+    if (!valid_override_ns_id(c, jp->u.str_val, ppath)) return false;
+    femu_slice_t tenant_id = femu_slice_from_bytes(NULL, 0U);
+    const femu_json_val_t *jt = member(entry, "tenantId");
+    if (jt != NULL) {
+      if (jt->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s.tenantId must be a non-empty string", epath);
+      char tpath[128];
+      (void)snprintf(tpath, sizeof(tpath), "%s.tenantId", epath);
+      if (!valid_override_ns_id(c, jt->u.str_val, tpath)) return false;
+      tenant_id = jt->u.str_val;
+    }
+    for (size_t j = 0U; j < i; j++) {
+      if (femu_slice_eq(rows[j].project_id, jp->u.str_val) && femu_slice_eq(rows[j].tenant_id, tenant_id)) {
+        return cfg_fail(c, "duplicate Auth config namespace at %s", epath);
+      }
+    }
+    const femu_json_val_t *jcfg = member(entry, "config");
+    if (jcfg == NULL) return cfg_fail(c, "%s.config is required", epath);
+    char cfgpath[128];
+    (void)snprintf(cfgpath, sizeof(cfgpath), "%s.config", epath);
+    if (jcfg->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", cfgpath);
+    if (!check_known(c, cfgpath, jcfg, k_cfg_keys, COUNT_OF(k_cfg_keys))) return false;
+    bool has_client_perms = false;
+    bool dis_signup = false;
+    bool dis_del = false;
+    const femu_json_val_t *jclient = member(jcfg, "client");
+    if (jclient != NULL) {
+      char clpath[144];
+      (void)snprintf(clpath, sizeof(clpath), "%s.client", cfgpath);
+      if (jclient->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", clpath);
+      if (!check_known(c, clpath, jclient, k_client_keys, COUNT_OF(k_client_keys))) return false;
+      const femu_json_val_t *jperm = member(jclient, "permissions");
+      if (jperm != NULL) {
+        char pmpath[160];
+        (void)snprintf(pmpath, sizeof(pmpath), "%s.permissions", clpath);
+        if (jperm->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", pmpath);
+        if (!check_known(c, pmpath, jperm, k_perm_keys, COUNT_OF(k_perm_keys))) return false;
+        const femu_json_val_t *jds = member(jperm, "disabledUserSignup");
+        if (jds != NULL) {
+          if (jds->kind != FEMU_JSON_BOOL) return cfg_fail(c, "%s.disabledUserSignup must be a boolean", pmpath);
+          dis_signup = jds->u.bool_val;
+        }
+        const femu_json_val_t *jdd = member(jperm, "disabledUserDeletion");
+        if (jdd != NULL) {
+          if (jdd->kind != FEMU_JSON_BOOL) return cfg_fail(c, "%s.disabledUserDeletion must be a boolean", pmpath);
+          dis_del = jdd->u.bool_val;
+        }
+        has_client_perms = true;
+      }
+    }
+    bool has_privacy = false;
+    bool privacy = false;
+    const femu_json_val_t *jpriv = member(jcfg, "improvedEmailPrivacy");
+    if (jpriv != NULL) {
+      if (jpriv->kind != FEMU_JSON_BOOL) return cfg_fail(c, "%s.improvedEmailPrivacy must be a boolean", cfgpath);
+      has_privacy = true;
+      privacy = jpriv->u.bool_val;
+    }
+    if (!femu_auth_override_config_nonempty(has_client_perms ? 1U : 0U, has_privacy ? 1U : 0U)) {
+      return cfg_fail(c, "%s must specify client.permissions or improvedEmailPrivacy", cfgpath);
+    }
+    if (femu_auth_override_duplicates_root(
+            femu_slice_eq(jp->u.str_val, default_project), tenant_id.len > 0U,
+            p->auth_client_permissions_explicit, has_client_perms,
+            p->auth_improved_email_privacy_explicit, has_privacy)) {
+      return cfg_fail(c, "auth config override at %s duplicates explicitly configured default-project settings", epath);
+    }
+    if (!auth_copy(c, jp->u.str_val, &rows[i].project_id)) return cfg_fail(c, "out of memory");
+    if (tenant_id.len > 0U) {
+      if (!auth_copy(c, tenant_id, &rows[i].tenant_id)) return cfg_fail(c, "out of memory");
+    } else {
+      rows[i].tenant_id = femu_slice_from_bytes(NULL, 0U);
+    }
+    rows[i].has_client_permissions = has_client_perms;
+    rows[i].disabled_user_signup = dis_signup;
+    rows[i].disabled_user_deletion = dis_del;
+    rows[i].has_improved_email_privacy = has_privacy;
+    rows[i].improved_email_privacy = privacy;
+  }
+  p->auth_config_overrides = rows;
+  p->auth_config_override_count = count;
+  return true;
+}
+
+static bool read_auth_password_policy_overrides(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile_t *p,
+                                                femu_slice_t default_project) {
+  if (v->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "auth.passwordPolicyOverrides must be an array");
+  size_t count = v->u.array_val.count;
+  if (count == 0U) {
+    p->auth_pw_overrides = NULL;
+    p->auth_pw_override_count = 0U;
+    return true;
+  }
+  femu_arena_t *arena = auth_arena(c);
+  femu_auth_pw_override_t *rows =
+      arena != NULL ? (femu_auth_pw_override_t *)femu_arena_alloc(arena, count * sizeof(*rows)) : NULL;
+  if (rows == NULL) return cfg_fail(c, "out of memory");
+  static const char *const k_entry_keys[] = {"projectId", "tenantId", "passwordPolicy"};
+  for (size_t i = 0U; i < count; i++) {
+    char epath[96];
+    (void)snprintf(epath, sizeof(epath), "auth.passwordPolicyOverrides[%zu]", i);
+    const femu_json_val_t *entry = &v->u.array_val.items[i];
+    if (entry->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", epath);
+    if (!check_known(c, epath, entry, k_entry_keys, COUNT_OF(k_entry_keys))) return false;
+    const femu_json_val_t *jp = member(entry, "projectId");
+    if (jp == NULL || jp->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s.projectId must be a string", epath);
+    char ppath[128];
+    (void)snprintf(ppath, sizeof(ppath), "%s.projectId", epath);
+    if (!valid_override_ns_id(c, jp->u.str_val, ppath)) return false;
+    femu_slice_t tenant_id = femu_slice_from_bytes(NULL, 0U);
+    const femu_json_val_t *jt = member(entry, "tenantId");
+    if (jt != NULL) {
+      if (jt->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s.tenantId must be a non-empty string", epath);
+      char tpath[128];
+      (void)snprintf(tpath, sizeof(tpath), "%s.tenantId", epath);
+      if (!valid_override_ns_id(c, jt->u.str_val, tpath)) return false;
+      tenant_id = jt->u.str_val;
+    }
+    for (size_t j = 0U; j < i; j++) {
+      if (femu_slice_eq(rows[j].project_id, jp->u.str_val) && femu_slice_eq(rows[j].tenant_id, tenant_id)) {
+        return cfg_fail(c, "duplicate password policy namespace at %s", epath);
+      }
+    }
+    if (femu_auth_pw_override_ambiguous(femu_slice_eq(jp->u.str_val, default_project), tenant_id.len > 0U,
+                                        p->auth_password_policy_present)) {
+      return cfg_fail(c, "auth.passwordPolicy and a default-project passwordPolicyOverrides entry are ambiguous");
+    }
+    const femu_json_val_t *jpol = member(entry, "passwordPolicy");
+    if (jpol == NULL) return cfg_fail(c, "%s.passwordPolicy is required", epath);
+    char polpath[144];
+    (void)snprintf(polpath, sizeof(polpath), "%s.passwordPolicy", epath);
+    if (!read_auth_pw_policy_obj(c, jpol, polpath, &rows[i].policy)) return false;
+    if (!auth_copy(c, jp->u.str_val, &rows[i].project_id)) return cfg_fail(c, "out of memory");
+    if (tenant_id.len > 0U) {
+      if (!auth_copy(c, tenant_id, &rows[i].tenant_id)) return cfg_fail(c, "out of memory");
+    } else {
+      rows[i].tenant_id = femu_slice_from_bytes(NULL, 0U);
+    }
+  }
+  p->auth_pw_overrides = rows;
+  p->auth_pw_override_count = count;
   return true;
 }
 
@@ -2121,10 +2320,16 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
     p->auth_log_action_codes = log_codes->u.bool_val;
   }
   if (!read_auth_project_switches(c, a, p)) return false;
+  femu_slice_t default_project =
+      c->cfg->auth_project.len > 0U ? c->cfg->auth_project : femu_slice_from_cstr("demo-app");
+  const femu_json_val_t *cfg_overrides = member(a, "configOverrides");
+  if (cfg_overrides != NULL && !read_auth_config_overrides(c, cfg_overrides, p, default_project)) return false;
   const femu_json_val_t *blocking = member(a, "blockingFunctions");
   if (blocking != NULL && !read_auth_blocking_functions(c, blocking, p)) return false;
   const femu_json_val_t *policy = member(a, "passwordPolicy");
   if (policy != NULL && !read_auth_password_policy(c, policy, p)) return false;
+  const femu_json_val_t *pw_overrides = member(a, "passwordPolicyOverrides");
+  if (pw_overrides != NULL && !read_auth_password_policy_overrides(c, pw_overrides, p, default_project)) return false;
   const femu_json_val_t *totp = member(a, "totp");
   if (totp != NULL && !read_auth_totp(c, totp, p)) return false;
   const femu_json_val_t *quota = member(a, "quota");
@@ -2170,8 +2375,9 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
                                        "tenantIdFormat", "allowUnsignedCustomTokens", "allowUnsignedIdTokens",
                                        "customTokenSigners", "idpSigners", "idpAssertions", "signIn", "client",
-                                       "passwordPolicy", "totp", "quota", "quotaSimulation", "mfa", "authorizedDomains",
-                                       "multiTenant", "forwardInboundCredentials", "blockingFunctions", "logActionCodes"};
+                                       "configOverrides", "passwordPolicy", "passwordPolicyOverrides", "totp", "quota",
+                                       "quotaSimulation", "mfa", "authorizedDomains", "multiTenant",
+                                       "forwardInboundCredentials", "blockingFunctions", "logActionCodes"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }

@@ -793,6 +793,81 @@ static void show_schema_settings(show_document_t view, const femu_profile_t *pro
         show_value(view, item);
       }
       (void)femu_sbuf_put_byte(view.out, ']');
+    } else if (strcmp(key, "auth.client.permissions") == 0) {
+      (void)femu_sbuf_puts(view.out, "{\"disabledUserDeletion\":");
+      (void)femu_sbuf_puts(view.out, profile->auth_disable_user_deletion ? "true" : "false");
+      (void)femu_sbuf_puts(view.out, ",\"disabledUserSignup\":");
+      (void)femu_sbuf_puts(view.out, profile->auth_disable_user_signup ? "true}" : "false}");
+    } else if (strcmp(key, "auth.configOverrides") == 0) {
+      (void)femu_sbuf_put_byte(view.out, '[');
+      for (size_t oi = 0U; oi < profile->auth_config_override_count; ++oi) {
+        const femu_auth_config_override_t *ov = &profile->auth_config_overrides[oi];
+        if (oi != 0U) (void)femu_sbuf_put_byte(view.out, ',');
+        (void)femu_sbuf_puts(view.out, "{\"config\":{\"client\":");
+        if (ov->has_client_permissions) {
+          (void)femu_sbuf_puts(view.out, "{\"permissions\":{\"disabledUserDeletion\":");
+          (void)femu_sbuf_puts(view.out, ov->disabled_user_deletion ? "true" : "false");
+          (void)femu_sbuf_puts(view.out, ",\"disabledUserSignup\":");
+          (void)femu_sbuf_puts(view.out, ov->disabled_user_signup ? "true}}" : "false}}");
+        } else {
+          (void)femu_sbuf_puts(view.out, "null");
+        }
+        (void)femu_sbuf_puts(view.out, ",\"improvedEmailPrivacy\":");
+        if (ov->has_improved_email_privacy) {
+          (void)femu_sbuf_puts(view.out, ov->improved_email_privacy ? "true" : "false");
+        } else {
+          (void)femu_sbuf_puts(view.out, "null");
+        }
+        (void)femu_sbuf_puts(view.out, "},\"projectId\":");
+        (void)femu_sbuf_put_json_str(view.out, ov->project_id);
+        (void)femu_sbuf_puts(view.out, ",\"tenantId\":");
+        if (ov->tenant_id.len > 0U) {
+          (void)femu_sbuf_put_json_str(view.out, ov->tenant_id);
+        } else {
+          (void)femu_sbuf_puts(view.out, "null");
+        }
+        (void)femu_sbuf_put_byte(view.out, '}');
+      }
+      (void)femu_sbuf_put_byte(view.out, ']');
+    } else if (strcmp(key, "auth.passwordPolicyOverrides") == 0) {
+      (void)femu_sbuf_put_byte(view.out, '[');
+      for (size_t oi = 0U; oi < profile->auth_pw_override_count; ++oi) {
+        const femu_auth_pw_override_t *ov = &profile->auth_pw_overrides[oi];
+        const femu_auth_pw_policy_t *pol = &ov->policy;
+        char num[32];
+        if (oi != 0U) (void)femu_sbuf_put_byte(view.out, ',');
+        (void)femu_sbuf_puts(view.out, "{\"passwordPolicy\":{\"constraints\":{\"maxLength\":");
+        if (pol->has_max_length) {
+          (void)snprintf(num, sizeof(num), "%u", pol->max_length);
+          (void)femu_sbuf_puts(view.out, num);
+        } else {
+          (void)femu_sbuf_puts(view.out, "null");
+        }
+        (void)snprintf(num, sizeof(num), ",\"minLength\":%u", pol->min_length);
+        (void)femu_sbuf_puts(view.out, num);
+        (void)femu_sbuf_puts(view.out, ",\"requireLowercase\":");
+        (void)femu_sbuf_puts(view.out, pol->require_lower ? "true" : "false");
+        (void)femu_sbuf_puts(view.out, ",\"requireNonAlphanumeric\":");
+        (void)femu_sbuf_puts(view.out, pol->require_non_alnum ? "true" : "false");
+        (void)femu_sbuf_puts(view.out, ",\"requireNumeric\":");
+        (void)femu_sbuf_puts(view.out, pol->require_numeric ? "true" : "false");
+        (void)femu_sbuf_puts(view.out, ",\"requireUppercase\":");
+        (void)femu_sbuf_puts(view.out, pol->require_upper ? "true" : "false");
+        (void)femu_sbuf_puts(view.out, "},\"enforcementState\":");
+        show_string(view.out, pol->enforce ? "ENFORCE" : "OFF");
+        (void)femu_sbuf_puts(view.out, ",\"forceUpgradeOnSignin\":");
+        (void)femu_sbuf_puts(view.out, pol->force_upgrade ? "true}" : "false}");
+        (void)femu_sbuf_puts(view.out, ",\"projectId\":");
+        (void)femu_sbuf_put_json_str(view.out, ov->project_id);
+        (void)femu_sbuf_puts(view.out, ",\"tenantId\":");
+        if (ov->tenant_id.len > 0U) {
+          (void)femu_sbuf_put_json_str(view.out, ov->tenant_id);
+        } else {
+          (void)femu_sbuf_puts(view.out, "null");
+        }
+        (void)femu_sbuf_put_byte(view.out, '}');
+      }
+      (void)femu_sbuf_put_byte(view.out, ']');
     } else if (strcmp(key, "auth.passwordPolicy") == 0 && profile->auth_password_policy_present) {
       char num[32];
       (void)femu_sbuf_puts(view.out, "{\"constraints\":{\"maxLength\":");

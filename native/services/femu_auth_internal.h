@@ -725,6 +725,11 @@ bool auth_config_tenant_answer(femu_arena_t *arena,
 /* The stored document's text and back. */
 const femu_json_val_t *auth_config_parse_stored(femu_arena_t *arena, femu_slice_t text);
 femu_slice_t auth_config_stored_text(femu_arena_t *arena, const femu_json_val_t *doc);
+/* Applies startup `auth.configOverrides` and `auth.passwordPolicyOverrides` for `(project, tenant_id)` to a newly
+ * created tenant document when the creation body did not set those fields. */
+const femu_json_val_t *auth_config_apply_tenant_overrides(const femu_services_t *svc, femu_slice_t project,
+                                                          femu_slice_t tenant_id, const femu_json_val_t *doc,
+                                                          femu_arena_t *arena);
 /* Writes the tenant's configuration keys into its own store. */
 bool auth_config_install_tenant(const femu_services_t *svc, femu_cow_btree_t *tree, const femu_json_val_t *doc, femu_arena_t *arena);
 bool auth_config_known_writable_tenant_path(femu_slice_t path);

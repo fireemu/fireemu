@@ -657,6 +657,8 @@ static bool tn_create(femu_services_t *svc, const femu_http1_req_t *req, const f
   if (!tn_new_id(&svc->auth_store, femu_json_object_get(doc, femu_slice_from_cstr("displayName")), arena, &id, &seq)) {
     return auth_reply_oom(arena, AUTH_OUT);
   }
+  doc = auth_config_apply_tenant_overrides(svc, project, id, doc, arena);
+  if (doc == NULL) return auth_reply_oom(arena, AUTH_OUT);
   char next[24];
   int n = snprintf(next, sizeof(next), "%" PRIu64, (uint64_t)(seq + 1ULL));
   femu_cow_btree_t staged;

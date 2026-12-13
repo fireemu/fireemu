@@ -240,6 +240,7 @@ harness verification/cbmc/verify_firestore_location.c proof_firestore_location 0
 harness verification/cbmc/verify_fs_query_limits.c proof_fs_query_limits 0 "" "--z3"
 harness verification/cbmc/verify_auth_quota.c proof_auth_quota 0 "" ""
 harness verification/cbmc/verify_auth_blocking.c proof_auth_blocking 0 "" ""
+harness verification/cbmc/verify_auth_overrides.c proof_auth_overrides 0 "" ""
 harness verification/cbmc/verify_functions_task_run_now.c proof_functions_task_run_now 0 "" "--object-bits 12 --unwind 6 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_fn_selected_hosts.c proof_fn_selected_hosts 0 "" "--unwind 3 --unsigned-overflow-check"
 harness verification/cbmc/verify_reentrant_control.c proof_reentrant_control 0 "" "--unwind 1"

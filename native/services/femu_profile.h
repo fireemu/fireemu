@@ -121,6 +121,36 @@ typedef struct {
   femu_slice_t code;
 } femu_auth_test_phone_t;
 
+typedef struct {
+  bool enforce;
+  bool force_upgrade;
+  uint32_t min_length;
+  bool has_max_length;
+  uint32_t max_length;
+  bool require_upper;
+  bool require_lower;
+  bool require_numeric;
+  bool require_non_alnum;
+} femu_auth_pw_policy_t;
+
+typedef struct {
+  femu_slice_t project_id;
+  bool has_tenant;
+  femu_slice_t tenant_id;
+  bool has_client_permissions;
+  bool disabled_user_signup;
+  bool disabled_user_deletion;
+  bool has_improved_email_privacy;
+  bool improved_email_privacy;
+} femu_auth_config_override_t;
+
+typedef struct {
+  femu_slice_t project_id;
+  bool has_tenant;
+  femu_slice_t tenant_id;
+  femu_auth_pw_policy_t policy;
+} femu_auth_pw_override_t;
+
 /* Every value the profile and `productionExact` decide, in one place, so each product reads its own switches from
  * `femu_services_t.profile` (reference `RuntimeConfig` fields written by `set_profile` and `set_production_exact`).
  * Settings of products this build does not have (Eventarc, Pub/Sub, Realtime Database, Hosting, Cloud Tasks) are
@@ -193,6 +223,10 @@ typedef struct {
   uint64_t auth_quota_sim_max_buckets;
   /* `auth.forwardInboundCredentials` and `auth.blockingFunctions`. */
   bool auth_forward_inbound_credentials;
+  const femu_auth_config_override_t *auth_config_overrides;
+  size_t auth_config_override_count;
+  const femu_auth_pw_override_t *auth_pw_overrides;
+  size_t auth_pw_override_count;
   bool auth_log_action_codes;
   bool rules_denial_log;
   bool auth_blocking_functions_configured;

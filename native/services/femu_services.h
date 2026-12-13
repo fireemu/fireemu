@@ -379,6 +379,7 @@ typedef struct {
   bool rules_denial_log_active;      /* True when `rules.denialLog` is `"summary"` and `--log-verbosity` is not quiet. */
   femu_cow_btree_t auth_store;       /* Users indexed by `"uid/..."`, `"email/..."`, `"phone/..."`, `"idp/..."`, `"oob/..."`, `"vcode/..."` */
   bool auth_named_project_active;    /* True while `auth_project_enter` has swapped in a non-default project store. */
+  femu_slice_t auth_active_project;  /* Active project ID during an Auth request (default or named). */
   femu_cow_btree_t storage_store;    /* Objects indexed by `"obj/{bucket}/{name}"` */
   uint64_t next_uid_seq;
   uint64_t next_oob_seq;
