@@ -1040,3 +1040,7 @@ The public differential test `test/differential/auth_token_flags.py` compares 12
 ### Auth emulator client API key requirement (`auth.requireClientApiKey`)
 
 The public differential test `test/differential/auth_require_api_key.py` compares 6 invalid type rejections and precedence cases, 10 edge cases (`X-Goog-Api-Key`, >32 query params, 400/413 body pre-check, App Check ordering), `config show --json`, and runtime Identity Toolkit / Secure Token responses across all 12 PICT rows (`verification/pict/auth-require-api-key.tsv`) against Rust 0.79.3.
+
+### Auth password policy configuration (`auth.passwordPolicy`)
+
+PAL and CBMC verify `femu_auth_password_min_len_ok` (6..=30) and `femu_auth_password_max_len_ok` (`min_len`..=4096) in `native/io/femu_auth_password_policy.h` (`verification/cbmc/verify_auth_password_policy.c`). The public differential test `test/differential/auth_password_policy.py` compares 16 invalid configuration rejections, `config show --json`, Admin v2 `passwordPolicyConfig`, runtime `accounts:signUp` enforcement, and named-session isolation across all 8 PICT rows (`verification/pict/auth-password-policy.tsv`) against Rust 0.79.3. JSON parsing, profile copying, and HTTP routing remain outside the PAL and CBMC proofs.

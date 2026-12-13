@@ -1930,10 +1930,8 @@ static const char *auth_registration_password_refusal(femu_slice_t pw) {
   return NULL;
 }
 
-/* Strict: the project's password policy (`auth_config_password_policy_refusal`); the emulator profile keeps the
- * official emulator's rules only. */
+/* Applies the namespace's configured password policy in both strict and emulator profiles (store.rs validate_password_for). */
 static const char *auth_policy_refusal(const femu_services_t *svc, femu_slice_t pw, bool sign_in, femu_arena_t *arena) {
-  if (svc->profile.kind != FEMU_PROFILE_STRICT) return NULL;
   return auth_config_password_policy_refusal(svc, pw, sign_in, arena);
 }
 

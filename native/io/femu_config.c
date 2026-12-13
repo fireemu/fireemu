@@ -1,4 +1,5 @@
 #include "femu_auth_signin_config.h"
+#include "femu_auth_password_policy.h"
 #include "femu_config.h"
 
 /* The bundled lookup uses C strings, so the complete byte sequence must fit and contain no NUL. */
@@ -1482,6 +1483,91 @@ static bool read_auth_project_switches(cfg_ctx_t *c, const femu_json_val_t *auth
   return true;
 }
 
+static bool read_auth_password_policy(cfg_ctx_t *c, const femu_json_val_t *policy, femu_profile_t *p) {
+  if (policy->kind == FEMU_JSON_NULL) {
+    return cfg_fail(c, "auth.passwordPolicy must be an object when specified");
+  }
+  if (policy->kind != FEMU_JSON_OBJECT) {
+    return cfg_fail(c, "auth.passwordPolicy must be an object");
+  }
+  static const char *const k_policy_keys[] = {"enforcementState", "forceUpgradeOnSignin", "constraints"};
+  if (!check_known(c, "auth.passwordPolicy", policy, k_policy_keys, COUNT_OF(k_policy_keys))) return false;
+  const femu_json_val_t *state = member(policy, "enforcementState");
+  if (state == NULL || state->kind != FEMU_JSON_STRING ||
+      (!femu_slice_eq(state->u.str_val, femu_slice_from_cstr("OFF")) &&
+       !femu_slice_eq(state->u.str_val, femu_slice_from_cstr("ENFORCE")))) {
+    return cfg_fail(c, "auth.passwordPolicy.enforcementState must be OFF or ENFORCE");
+  }
+  bool enforce = femu_slice_eq(state->u.str_val, femu_slice_from_cstr("ENFORCE"));
+  bool force_upgrade = false;
+  const femu_json_val_t *fu = member(policy, "forceUpgradeOnSignin");
+  if (fu != NULL) {
+    if (fu->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.passwordPolicy.forceUpgradeOnSignin must be a boolean");
+    force_upgrade = fu->u.bool_val;
+  }
+  uint32_t min_len = 6U;
+  bool has_max = false;
+  uint32_t max_len = 0U;
+  bool req_upper = false, req_lower = false, req_num = false, req_non_alnum = false;
+  const femu_json_val_t *cons = member(policy, "constraints");
+  if (cons != NULL) {
+    if (cons->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.passwordPolicy.constraints must be an object");
+    static const char *const k_cons_keys[] = {"minLength", "maxLength", "requireUppercase", "requireLowercase",
+                                              "requireNumeric", "requireNonAlphanumeric"};
+    if (!check_known(c, "auth.passwordPolicy.constraints", cons, k_cons_keys, COUNT_OF(k_cons_keys))) return false;
+    const femu_json_val_t *v_min = member(cons, "minLength");
+    if (v_min != NULL) {
+      if (v_min->kind != FEMU_JSON_INT64 || v_min->u.int64_val < 0 || v_min->u.int64_val > (int64_t)UINT32_MAX) {
+        return cfg_fail(c, "auth.passwordPolicy.constraints.minLength must be an integer");
+      }
+      min_len = (uint32_t)v_min->u.int64_val;
+    }
+    if (!femu_auth_password_min_len_ok(min_len)) {
+      return cfg_fail(c, "auth.passwordPolicy.constraints.minLength must be between 6 and 30");
+    }
+    const femu_json_val_t *v_max = member(cons, "maxLength");
+    if (v_max != NULL && v_max->kind != FEMU_JSON_NULL) {
+      if (v_max->kind != FEMU_JSON_INT64 || v_max->u.int64_val < 0 || v_max->u.int64_val > (int64_t)UINT32_MAX) {
+        return cfg_fail(c, "auth.passwordPolicy.constraints.maxLength must be an integer or null");
+      }
+      has_max = true;
+      max_len = (uint32_t)v_max->u.int64_val;
+      if (!femu_auth_password_max_len_ok(min_len, max_len)) {
+        return cfg_fail(c, "auth.passwordPolicy.constraints.maxLength must be between minLength and 4096");
+      }
+    }
+    struct {
+      const char *name;
+      bool *dst;
+    } flags[] = {
+        {"requireUppercase", &req_upper},
+        {"requireLowercase", &req_lower},
+        {"requireNumeric", &req_num},
+        {"requireNonAlphanumeric", &req_non_alnum},
+    };
+    for (size_t i = 0U; i < COUNT_OF(flags); i++) {
+      const femu_json_val_t *fv = member(cons, flags[i].name);
+      if (fv != NULL) {
+        if (fv->kind != FEMU_JSON_BOOL) {
+          return cfg_fail(c, "auth.passwordPolicy.constraints.%s must be a boolean", flags[i].name);
+        }
+        *flags[i].dst = fv->u.bool_val;
+      }
+    }
+  }
+  p->auth_password_policy_present = true;
+  p->auth_password_policy_enforce = enforce;
+  p->auth_password_policy_force_upgrade = force_upgrade;
+  p->auth_password_policy_min_length = min_len;
+  p->auth_password_policy_has_max_length = has_max;
+  p->auth_password_policy_max_length = max_len;
+  p->auth_password_policy_require_upper = req_upper;
+  p->auth_password_policy_require_lower = req_lower;
+  p->auth_password_policy_require_numeric = req_num;
+  p->auth_password_policy_require_non_alnum = req_non_alnum;
+  return true;
+}
+
 static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *scratch) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *a = member(root, "auth");
@@ -1532,6 +1618,8 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
     p->auth_improved_email_privacy_explicit = true;
   }
   if (!read_auth_project_switches(c, a, p)) return false;
+  const femu_json_val_t *policy = member(a, "passwordPolicy");
+  if (policy != NULL && !read_auth_password_policy(c, policy, p)) return false;
   const femu_json_val_t *mfa = member(a, "mfa");
   char mfa_err[512];
   if (mfa != NULL && mfa->kind != FEMU_JSON_NULL && !femu_auth_parse_mfa_seed(mfa, p, mfa_err, sizeof(mfa_err))) {
@@ -1552,7 +1640,8 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   }
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
                                        "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "customTokenSigners",
-                                       "idpSigners", "idpAssertions", "signIn", "client", "mfa", "authorizedDomains"};
+                                       "idpSigners", "idpAssertions", "signIn", "client", "passwordPolicy", "mfa",
+                                       "authorizedDomains"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }

@@ -754,6 +754,29 @@ static void show_schema_settings(show_document_t view, const femu_profile_t *pro
         show_value(view, item);
       }
       (void)femu_sbuf_put_byte(view.out, ']');
+    } else if (strcmp(key, "auth.passwordPolicy") == 0 && profile->auth_password_policy_present) {
+      char num[32];
+      (void)femu_sbuf_puts(view.out, "{\"constraints\":{\"maxLength\":");
+      if (profile->auth_password_policy_has_max_length) {
+        (void)snprintf(num, sizeof(num), "%u", profile->auth_password_policy_max_length);
+        (void)femu_sbuf_puts(view.out, num);
+      } else {
+        (void)femu_sbuf_puts(view.out, "null");
+      }
+      (void)snprintf(num, sizeof(num), ",\"minLength\":%u", profile->auth_password_policy_min_length);
+      (void)femu_sbuf_puts(view.out, num);
+      (void)femu_sbuf_puts(view.out, ",\"requireLowercase\":");
+      (void)femu_sbuf_puts(view.out, profile->auth_password_policy_require_lower ? "true" : "false");
+      (void)femu_sbuf_puts(view.out, ",\"requireNonAlphanumeric\":");
+      (void)femu_sbuf_puts(view.out, profile->auth_password_policy_require_non_alnum ? "true" : "false");
+      (void)femu_sbuf_puts(view.out, ",\"requireNumeric\":");
+      (void)femu_sbuf_puts(view.out, profile->auth_password_policy_require_numeric ? "true" : "false");
+      (void)femu_sbuf_puts(view.out, ",\"requireUppercase\":");
+      (void)femu_sbuf_puts(view.out, profile->auth_password_policy_require_upper ? "true" : "false");
+      (void)femu_sbuf_puts(view.out, "},\"enforcementState\":");
+      show_string(view.out, profile->auth_password_policy_enforce ? "ENFORCE" : "OFF");
+      (void)femu_sbuf_puts(view.out, ",\"forceUpgradeOnSignin\":");
+      (void)femu_sbuf_puts(view.out, profile->auth_password_policy_force_upgrade ? "true}" : "false}");
     } else if (strcmp(key, "auth.customTokenSigners") == 0) show_string(view.out, "[redacted]");
     else if (strcmp(key, "auth.providers.oidc") == 0) show_providers(view, value);
     else show_value(view, *value);
