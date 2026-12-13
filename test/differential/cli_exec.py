@@ -95,6 +95,11 @@ def main(native, rust, plans_only=False):
         snapshot = Path(directory) / "snapshot"
         snapshot.mkdir()
         compare(plan)
+        local = str(Path(native).resolve())
+        (Path(directory) / "link").symlink_to(snapshot, target_is_directory=True)
+        for path in ("link", "link/", "link///"):
+            rejected = observe(local, directory, [*plan[:-2], path, "true"], {}, 1)
+            assert "symlink" in json.dumps(rejected), rejected
         (snapshot / "data").touch()
         compare(plan, 1)
         manifest = snapshot / "firebase-export-metadata.json"
@@ -103,11 +108,26 @@ def main(native, rust, plans_only=False):
         manifest.write_text('{"version":"15.28.2","auth":{"path":"../outside"}}')
         compare(plan, 1)
         manifest.write_text('{"version":"15.28.2"}')
+        # The native importer currently supports only the exact Auth export schema.
+        observe(local, directory, plan, {}, 1)
+        manifest.write_text('{"version":"15.28.2","auth":{"path":"auth_export","version":"15.28.2"}}')
         compare(plan)
-        compare(["exec", "--plan", "--json", *AUTH, "--clock-start", "2020-01-01T00:00:00Z",
-                 "--seed", "true", "--seed-ready-file", "seed.json", "--inspect-functions", "--", "true"])
+        for option in (["--clock-start", "2020-01-01T00:00:00Z"], ["--seed", "true"],
+                       ["--seed-ready-file", "seed.json"], ["--inspect-functions"]):
+            for args in (["up", *option], ["exec", "--plan", *option, "--", "true"],
+                         ["exec", *option, "--", "true"]):
+                assert option[0] in observe(local, directory, args, {}, 2)
         if plans_only:
             return
+        with subprocess.Popen([local, "exec", *AUTH, "--owner-stdin", "--", sys.executable,
+                               "-c", "import os, sys; sys.exit(23 if os.read(0, 1) == b'' else 24)"],
+                              cwd=directory, env=clean_env(), stdin=subprocess.PIPE) as proc:
+            try:
+                proc.stdin.write(b"owner data")
+                proc.stdin.flush()
+                assert proc.wait(timeout=10) == 23, proc.returncode
+            finally:
+                proc.stdin.close()
         with TABLE.open() as rows:
             for row in csv.DictReader(rows, delimiter="\t"):
                 script, status = {"success": ("echo ok", 0), "failure": ("exit 23", 23),

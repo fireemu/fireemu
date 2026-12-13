@@ -106,9 +106,6 @@ static int parse(execution *x, int argc, char **argv) {
     } else if (!strcmp(arg, "--no-config-discovery")) {
       x->no_discovery = true;
       x->up[x->count++] = arg;
-    } else if (!strcmp(arg, "--inspect-functions")) {
-      x->up[x->count++] = arg;
-      if (i + 1 < end && argv[i + 1][0] != '-') x->up[x->count++] = argv[++i];
     } else {
       char *original = arg;
       if (!strcmp(arg, "-P")) arg = "--project";
@@ -118,7 +115,6 @@ static int parse(execution *x, int argc, char **argv) {
       if (service == DATACONNECT && strcmp(arg, "--project") && strcmp(arg, "--only") &&
           strcmp(arg, "--config") && strcmp(arg, "--firebase-json") && strcmp(arg, "--ready-file") &&
           strcmp(arg, "--functions") && strcmp(arg, "--log-verbosity") && strcmp(arg, "--import") &&
-          strcmp(arg, "--clock-start") && strcmp(arg, "--seed") && strcmp(arg, "--seed-ready-file") &&
           strcmp(arg, "--export-on-exit")) {
         fprintf(stderr, "error: unknown argument %s\n", arg);
         return 2;
@@ -444,11 +440,11 @@ static void notify(int sig) {
   errno = saved;
 }
 
-static bool handlers(void (*handler)(int)) {
+static bool handlers(void (*handler)(int), bool ignore_quit) {
   struct sigaction action = {0};
   sigfillset(&action.sa_mask);
-  action.sa_handler = handler;
   for (size_t i = 0; i < sizeof(signals)/sizeof(*signals); ++i) {
+    action.sa_handler = ignore_quit && signals[i] == SIGQUIT ? SIG_IGN : handler;
     if (sigaction(signals[i], &action, NULL)) {
       perror("error: sigaction");
       return false;
@@ -465,8 +461,14 @@ static bool owner_closed(const execution *x) {
   if (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
   if (!(fd.revents & POLLIN)) return false;
   char bytes[512];
+  int flags = fcntl(STDIN_FILENO, F_GETFL);
+  if (flags < 0) return true;
+  bool restore = !(flags & O_NONBLOCK);
+  if (restore && fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) return true;
   ssize_t n = read(STDIN_FILENO, bytes, sizeof(bytes));
-  return n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN);
+  int error = errno;
+  if (restore && fcntl(STDIN_FILENO, F_SETFL, flags) < 0) return true;
+  return n == 0 || (n < 0 && error != EINTR && error != EAGAIN);
 }
 
 static void child_setup(bool group) {
@@ -474,7 +476,7 @@ static void child_setup(bool group) {
     perror("error: setpgid");
     _exit(1);
   }
-  if (!handlers(SIG_DFL)) _exit(1);
+  if (!handlers(SIG_DFL, !group)) _exit(1);
 }
 
 static int status_code(int status) {
@@ -562,6 +564,14 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
   if (!child) {
     close(owner);
     child_setup(group);
+    if (x->owner_stdin) {
+      int input = open("/dev/null", O_RDONLY);
+      if (input < 0 || dup2(input, STDIN_FILENO) < 0) {
+        perror("error: redirect command stdin");
+        _exit(1);
+      }
+      if (input != STDIN_FILENO) close(input);
+    }
     char *shell[] = {"/bin/sh", "-c", x->script, NULL};
     char **args = x->command ? x->command : shell;
     execvp(args[0], args);
@@ -582,7 +592,9 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
     pid_t result = collect(child, &status, WNOHANG);
     if (result < 0) return 1;
     if (result == child) break;
-    if (*daemon > 0 && collect(*daemon, &status, WNOHANG) != 0) {
+    if (*daemon > 0 && (result = collect(*daemon, &status, WNOHANG)) != 0) {
+      if (result < 0) perror("error: cannot wait for emulator daemon");
+      else fprintf(stderr, "error: emulator daemon exited unexpectedly with status %d while the command was running\n", status_code(status));
       *daemon = -1;
     }
     if (forced) {
@@ -593,7 +605,7 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
     }
     if (!until.tv_sec && (pending || *daemon < 0 || owner_closed(x))) {
       int sig = pending && pending != SIGINT ? SIGTERM : SIGINT;
-      if (group || sig != SIGINT) kill(target, sig);
+      if (group || pending != SIGINT) kill(target, sig);
       clock_gettime(CLOCK_MONOTONIC, &until);
       until.tv_sec += 10;
     }
@@ -613,7 +625,7 @@ static int supervise(execution *x) {
   char directory[] = "/tmp/femu-exec-XXXXXX", path[128];
   int owner[2], status, rc = 1;
   femu_ready_file_t published = {0};
-  if (!handlers(notify)) return 1;
+  if (!handlers(notify, false)) return 1;
   if (!mkdtemp(directory)) {
     perror("error: cannot create exec directory");
     return 1;
@@ -933,14 +945,21 @@ static const char *manifest_problem(femu_slice_t data, femu_arena_t *arena, char
       if (problem) return problem;
     }
   }
+  /* Match artifact_read_manifest in the Auth importer. */
+  const femu_json_val_t *auth = field(&doc, "auth");
+  if (!auth) return "the export manifest has no auth section";
+  if (doc.u.object_val.count != 2 || auth->u.object_val.count != 2)
+    return "expected only version and auth with path and version in the export manifest";
+  const femu_json_val_t *auth_version = field(auth, "version");
+  if (!auth_version || auth_version->kind != FEMU_JSON_STRING) return "missing string version in the auth section";
+  if (!femu_slice_eq(field(auth, "path")->u.str_val, femu_slice_from_cstr("auth_export")))
+    return "the auth path must be auth_export";
   return NULL;
 }
 
-static bool check_import(execution *x, const char *cwd) {
-  const char *dir = x->import_dir;
-  if (!dir) return true;
+static bool check_import(execution *x, const char *cwd, const char *dir) {
   if (!cwd) return false;
-  x->resolved = !strcmp(dir, ".") ? strdup(cwd) : absolute_path(dir);
+  x->resolved = !strcmp(x->import_dir, ".") ? strdup(cwd) : absolute_path(x->import_dir);
   if (!x->resolved) return false;
   struct stat st;
   if (lstat(dir, &st)) {
@@ -1142,7 +1161,15 @@ static int execute(execution *x) {
   if (!resolve(x) || !classify(x)) return 1;
   if (x->plan) {
     char *cwd = getcwd(NULL, 0);
-    if (!check_import(x, cwd)) {
+    bool checked = true;
+    if (x->import_dir) {
+      size_t length = strlen(x->import_dir);
+      while (length > 1 && x->import_dir[length - 1] == '/') --length;
+      char *dir = strndup(x->import_dir, length);
+      checked = dir && check_import(x, cwd, dir);
+      free(dir);
+    }
+    if (!checked) {
       perror("error: cannot inspect import");
       free(cwd);
       return 1;
