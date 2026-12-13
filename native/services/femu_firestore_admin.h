@@ -90,6 +90,10 @@ void femu_fs_admin_set_deleted_id_cooldown(femu_services_t *svc, int64_t seconds
 /* Forgets what requests created (databases, indexes, operations); the configured index files and the cooldown stay. */
 void femu_fs_admin_reset(femu_fs_admin_t *admin);
 
+/* Optional pre-commit hook (used by gRPC adapter to pre-encode protobuf + allocate the gRPC frame
+ * before managed operations publish state). Returning false aborts the staged mutation with INTERNAL. */
+typedef bool (*femu_fs_admin_precommit_fn)(void *ctx, femu_slice_t json_reply);
+
 /* Serves `method` `path_raw` (`/v1/projects/...`) when it is an Admin route; `false` for any other request. The reply is
  * JSON in `arena`. */
 bool femu_fs_admin_http1(femu_services_t *svc,
@@ -103,6 +107,20 @@ bool femu_fs_admin_http1(femu_services_t *svc,
                          uint16_t *out_status,
                          femu_slice_t *out_body,
                          bool *out_mutated);
+
+bool femu_fs_admin_http1_ex(femu_services_t *svc,
+                            femu_slice_t method,
+                            femu_slice_t path_raw,
+                            femu_slice_t query_raw,
+                            femu_slice_t body,
+                            femu_slice_t authorization,
+                            femu_i128_t now,
+                            femu_arena_t *arena,
+                            femu_fs_admin_precommit_fn precommit,
+                            void *precommit_ctx,
+                            uint16_t *out_status,
+                            femu_slice_t *out_body,
+                            bool *out_mutated);
 
 /* Serves the gRPC `google.firestore.admin.v1.FirestoreAdmin` and `google.longrunning.Operations` method `path`
  * (`/<service>/<method>`) through `femu_fs_admin_http1`; `false` for another service. The outputs are those of

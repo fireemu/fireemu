@@ -586,13 +586,13 @@ uint64_t femu_fs_document_name_size(femu_slice_t name);
 uint64_t femu_fs_field_value_size(const femu_value_t *value);
 /* Managed bulk-delete bridge between Firestore Admin and the Firestore data plane. */
 femu_svc_err_t femu_fs_managed_admit_database(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
-                                              femu_arena_t *arena, femu_slice_t *out_msg);
+                                              bool check_mode, femu_arena_t *arena, femu_slice_t *out_msg);
 femu_svc_err_t femu_fs_managed_stage_delete(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
                                             const femu_slice_t *keys, const femu_slice_t *vals, size_t count,
                                             femu_i128_t now, femu_arena_t *arena, femu_cow_btree_t *out_staged,
-                                            uint64_t *out_bytes);
+                                            uint64_t *out_bytes, femu_i128_t *out_commit_ns);
 void femu_fs_managed_commit_delete(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
-                                   femu_cow_btree_t *staged, femu_i128_t now);
+                                   femu_cow_btree_t *staged, femu_i128_t commit_ns);
 void femu_fs_managed_abort_delete(femu_services_t *svc, femu_cow_btree_t *staged);
 
 bool femu_services_init_with_csprng(femu_services_t *svc,

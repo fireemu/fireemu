@@ -1140,6 +1140,38 @@ bool femu_fs_admin_grpc_json_to_pb(const char *type_url, femu_slice_t json, femu
   return ok;
 }
 
+typedef struct {
+  const ga_method_t *m;
+  femu_arena_t *arena;
+  ga_buf_t framed;
+  bool encoded;
+  bool encode_err;
+} ga_precommit_ctx_t;
+
+static bool ga_precommit_encode(void *vctx, femu_slice_t json_reply) {
+  ga_precommit_ctx_t *p = (ga_precommit_ctx_t *)vctx;
+  femu_json_val_t root;
+  bool parsed = json_reply.len > 0U && femu_json_parse(json_reply, p->arena, &root) == FEMU_JSON_OK;
+  ga_buf_t reply = {0};
+  if (p->m->response != NULL && (!parsed || !ga_encode(p->m->response, &root, &reply, 0U))) {
+    ga_free(&reply);
+    p->encode_err = true;
+    return false;
+  }
+  uint8_t head[5] = {0U, (uint8_t)(reply.len >> 24), (uint8_t)(reply.len >> 16), (uint8_t)(reply.len >> 8),
+                     (uint8_t)reply.len};
+  ga_put(&p->framed, head, sizeof(head));
+  ga_put(&p->framed, reply.p, reply.len);
+  bool oom = p->framed.oom || reply.oom;
+  ga_free(&reply);
+  if (oom) {
+    ga_free(&p->framed);
+    return false;
+  }
+  p->encoded = true;
+  return true;
+}
+
 bool femu_fs_admin_grpc(femu_services_t *svc,
                         femu_slice_t path,
                         femu_slice_t authorization,
@@ -1163,27 +1195,43 @@ bool femu_fs_admin_grpc(femu_services_t *svc,
   uint16_t status = 500U;
   femu_slice_t answer = femu_slice_from_bytes(NULL, 0U);
   bool mutated = false;
-  if (!femu_fs_admin_http1(svc, femu_slice_from_cstr(m->http), femu_slice_from_bytes(r.path.p, r.path.len),
-                           femu_slice_from_bytes(r.query.p, r.query.len), femu_slice_from_bytes(r.body.p, r.body.len),
-                           authorization, now, arena, &status, &answer, &mutated)) {
+  ga_precommit_ctx_t pre = {0};
+  pre.m = m;
+  pre.arena = arena;
+  if (!femu_fs_admin_http1_ex(svc, femu_slice_from_cstr(m->http), femu_slice_from_bytes(r.path.p, r.path.len),
+                              femu_slice_from_bytes(r.query.p, r.query.len), femu_slice_from_bytes(r.body.p, r.body.len),
+                              authorization, now, arena, ga_precommit_encode, &pre, &status, &answer, &mutated)) {
+    ga_free(&pre.framed);
     code = FEMU_GRPC_UNIMPLEMENTED;
     message = "Method not implemented";
     goto done;
   }
   if (out_mutated != NULL) *out_mutated = mutated;
-  femu_json_val_t root;
-  bool parsed = answer.len > 0U && femu_json_parse(answer, arena, &root) == FEMU_JSON_OK;
   if (status != 200U) {
+    ga_free(&pre.framed);
+    femu_json_val_t root;
+    bool parsed = answer.len > 0U && femu_json_parse(answer, arena, &root) == FEMU_JSON_OK;
     /* The REST error (`{"error": {"code", "message", "status"}}`) as the gRPC status. */
     code = FEMU_GRPC_INTERNAL;
-    message = "Admin request failed";
+    message = pre.encode_err ? "Admin answer could not be encoded" : "Admin request failed";
     const femu_json_val_t *e = parsed ? femu_json_object_get(&root, femu_slice_from_cstr("error")) : NULL;
     const femu_json_val_t *st = e != NULL ? femu_json_object_get(e, femu_slice_from_cstr("status")) : NULL;
     const femu_json_val_t *msg = e != NULL ? femu_json_object_get(e, femu_slice_from_cstr("message")) : NULL;
     if (st != NULL && st->kind == FEMU_JSON_STRING) code = ga_code_of(st->u.str_val);
-    if (msg != NULL && msg->kind == FEMU_JSON_STRING) message = ga_arena_text(arena, msg->u.str_val.ptr, msg->u.str_val.len);
+    if (msg != NULL && msg->kind == FEMU_JSON_STRING && !pre.encode_err) {
+      message = ga_arena_text(arena, msg->u.str_val.ptr, msg->u.str_val.len);
+    }
     goto done;
   }
+  if (pre.encoded) {
+    *out_framed = pre.framed.p;
+    *out_framed_len = pre.framed.len;
+    code = FEMU_GRPC_OK;
+    message = "";
+    goto done;
+  }
+  femu_json_val_t root;
+  bool parsed = answer.len > 0U && femu_json_parse(answer, arena, &root) == FEMU_JSON_OK;
   ga_buf_t reply = {0};
   if (m->response != NULL && (!parsed || !ga_encode(m->response, &root, &reply, 0U))) {
     ga_free(&reply);

@@ -66,6 +66,9 @@ export async function supervise({
   const starts = new Map();
   const budgets = new Map();
   const timers = new Set();
+  const detachedPids = new Set();
+  const activeRequests = new Map();
+  const recentRequests = new Map();
   let published = false;
   let stopped = false;
   let server;
@@ -82,11 +85,19 @@ export async function supervise({
     }
     try { child?.kill("SIGKILL"); } catch {}
   }
-  function report(name, alive, generation) {
+  function report(name, alive, generation, pid) {
     if (published && name) {
       const msg = { type: "worker:state", name, alive };
       if (generation !== undefined) msg.generation = generation;
+      if (typeof pid === "number" && pid > 0) msg.pid = pid;
       emit(msg);
+    }
+  }
+  function recordRecentRequest(reqId, worker) {
+    recentRequests.set(reqId, worker);
+    if (recentRequests.size > 256) {
+      const oldest = recentRequests.keys().next().value;
+      if (oldest !== undefined) recentRequests.delete(oldest);
     }
   }
   let serial = 0;
@@ -140,6 +151,7 @@ export async function supervise({
     const args = process.argv.slice(1, -1);
     if (spec) args.push("--function", spec.name);
     const child = spawnImpl(process.execPath, args, { env, stdio: ["pipe", "pipe", "inherit"], detached: Boolean(spec) });
+    if (spec && typeof child.pid === "number" && child.pid > 0) detachedPids.add(child.pid);
     const exited = new Promise(resolve => {
       child.once("exit", resolve);
       child.once("close", resolve);
@@ -153,6 +165,7 @@ export async function supervise({
     const worker = {
       key,
       generation,
+      detached: Boolean(spec),
       child,
       exited,
       ready,
@@ -164,13 +177,18 @@ export async function supervise({
     };
     workers.set(key, worker);
     const deadline = setTimeout(() => {
-      killWorkerGroup(child);
       fail(new Error("Functions worker startup timed out"));
     }, 15000);
     const fail = error => {
       if (worker.failed) return;
       worker.failed = true;
-      report(key, false, generation);
+      if (worker.detached) {
+        killWorkerGroup(child);
+        if (typeof child.pid === "number" && child.pid > 0) detachedPids.delete(child.pid);
+      } else {
+        try { child.kill("SIGKILL"); } catch {}
+      }
+      report(key, false, generation, child.pid);
       clearTimeout(deadline);
       if (workers.get(key) === worker) workers.delete(key);
       rejectHello(error);
@@ -182,10 +200,7 @@ export async function supervise({
     child.once("error", fail);
     child.once("exit", () => fail(new Error("Functions worker exited")));
     child.once("close", () => fail(new Error("Functions worker exited")));
-    child.stdin.on("error", error => {
-      try { child.kill("SIGKILL"); } catch {}
-      fail(error);
-    });
+    child.stdin.on("error", error => fail(error));
     const syncClockLoop = helloMsg => {
       const targetVersion = clockVersion;
       if (!latestClock.type) {
@@ -198,7 +213,6 @@ export async function supervise({
         resolve: reply => {
           if (stopped || worker.failed) return;
           if (reply && reply.ok === false) {
-            try { child.kill("SIGKILL"); } catch {}
             fail(new Error(reply.error || "Functions worker clock sync failed"));
             return;
           }
@@ -209,16 +223,12 @@ export async function supervise({
           clearTimeout(deadline);
           resolveHello(helloMsg);
         },
-        reject: error => {
-          try { child.kill("SIGKILL"); } catch {}
-          fail(error);
-        },
+        reject: error => fail(error),
       });
       try {
         worker.write({ ...sample(), invocationId: syncId });
       } catch (error) {
         pending.delete(syncId);
-        try { child.kill("SIGKILL"); } catch {}
         fail(error);
       }
     };
@@ -226,12 +236,11 @@ export async function supervise({
       if (stopped || worker.failed) return;
       if (message.type === "hello") {
         if (spec && !message.manifest.functions.some(f => f.name === key)) {
-          try { child.kill("SIGKILL"); } catch {}
           fail(new Error("Function missing from worker manifest"));
           return;
         }
         worker.port = message.httpPort;
-        report(key, true, generation);
+        report(key, true, generation, child.pid);
         syncClockLoop(message);
       } else if (message.type === "appCheck:verify") {
         const requestId = "worker-" + ++serial;
@@ -248,7 +257,6 @@ export async function supervise({
     child.stdout.on("data", chunk => {
       if (stopped || worker.failed) return;
       try { reader.push(chunk); } catch (error) {
-        try { child.kill("SIGKILL"); } catch {}
         fail(error);
       }
     });
@@ -319,11 +327,16 @@ export async function supervise({
     } else if (type === "shutdown") {
       stop();
     } else if (type === "worker:recycle") {
-      const worker = workers.get(message.function);
-      const genMatch = message.generation === undefined || (worker && worker.generation === message.generation);
-      if (worker && !worker.failed && genMatch) {
-        killWorkerGroup(worker.child);
-        worker.fail(new Error("Functions worker recycled"));
+      const current = workers.get(message.function);
+      let target = null;
+      if (message.requestId !== undefined) {
+        const routed = activeRequests.get(message.requestId) ?? recentRequests.get(message.requestId);
+        if (routed && routed === current) target = routed;
+      } else if (message.generation !== undefined && current && current.generation === message.generation) {
+        target = current;
+      }
+      if (target && !target.failed) {
+        target.fail(new Error("Functions worker recycled"));
         const spec = specs.get(message.function);
         if (spec && (spec.blockingAuth ?? spec.trigger?.type === "blockingAuth")) {
           acquire(message.function).catch(() => {});
@@ -352,7 +365,6 @@ export async function supervise({
               ]);
               if (reply && reply.ok === false) throw new Error(reply.error || "Functions worker clock sync failed");
             } catch (error) {
-              try { worker.child.kill("SIGKILL"); } catch {}
               worker.fail(error);
               throw error;
             } finally {
@@ -407,8 +419,9 @@ export async function supervise({
     const stopError = new Error("Functions runtime is stopping");
     for (const worker of active) {
       worker.fail(stopError);
-      killWorkerGroup(worker.child);
     }
+    for (const pid of detachedPids) killWorkerGroup({ pid });
+    detachedPids.clear();
     stdin.pause?.();
     if (exit === defaultExit) process.exitCode = exitCode;
     setTimeout(() => exit(exitCode), 20).unref?.();
@@ -478,8 +491,12 @@ export async function supervise({
       const onSocketClose = () => {
         if (!res.writableEnded) abort();
       };
+      const blockingReqId = typeof req.headers["x-fireemu-blocking-request-id"] === "string"
+        ? req.headers["x-fireemu-blocking-request-id"]
+        : null;
       const cleanup = () => {
         req.socket?.off("close", onSocketClose);
+        if (blockingReqId) activeRequests.delete(blockingReqId);
       };
       req.on("error", abort);
       req.on("aborted", abort);
@@ -508,12 +525,20 @@ export async function supervise({
           res.writeHead(503, { "content-length": "0" }).end();
           return;
         }
+        if (blockingReqId) {
+          activeRequests.set(blockingReqId, worker);
+          recordRecentRequest(blockingReqId, worker);
+        }
+        const fwdHeaders = rawHeadersObject(req.rawHeaders);
+        for (const k of Object.keys(fwdHeaders)) {
+          if (k.toLowerCase() === "x-fireemu-blocking-request-id") delete fwdHeaders[k];
+        }
         proxy = request({
           host: "127.0.0.1",
           port: worker.port,
           method: req.method,
           path: req.url,
-          headers: rawHeadersObject(req.rawHeaders),
+          headers: fwdHeaders,
           agent: false,
         }, upstream => {
           res.writeHead(upstream.statusCode, upstream.rawHeaders);
@@ -552,5 +577,5 @@ export async function supervise({
   }
   published = true;
   emit(hello);
-  for (const [name, worker] of workers.entries()) report(name, true, worker.generation);
+  for (const [name, worker] of workers.entries()) report(name, true, worker.generation, worker.child?.pid);
 }

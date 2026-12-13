@@ -293,6 +293,8 @@ struct femu_fn_runtime {
   bool started[FEMU_FN_MAX_FUNCTIONS];
   bool alive[FEMU_FN_MAX_FUNCTIONS];
   uint64_t worker_gen[FEMU_FN_MAX_FUNCTIONS];
+  pid_t worker_pgids[FEMU_FN_MAX_FUNCTIONS];
+  uint64_t next_blocking_req_id;
   bool shutting_down;
   bool startup_failed;
   char startup_err[FEMU_FN_STARTUP_ERROR_CAP];
@@ -867,6 +869,13 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
     }
     /* Ensure any descendant still in the worker's dedicated process group is reaped/terminated. */
     (void)kill(-pgid, SIGKILL);
+  }
+  /* Also reap any detached per-function worker process groups in case the supervisor died abruptly. */
+  for (uint32_t i = 0U; i < FEMU_FN_MAX_FUNCTIONS; i++) {
+    if (rt->worker_pgids[i] > 1) {
+      (void)kill(-rt->worker_pgids[i], SIGKILL);
+      rt->worker_pgids[i] = 0;
+    }
   }
   rt->worker_pid = -1;
   rt->worker_pgid = -1;
@@ -1833,6 +1842,8 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           rt->registry = next_reg;
           memset(rt->started, 0, sizeof(rt->started));
           memset(rt->alive, 0, sizeof(rt->alive));
+          memset(rt->worker_gen, 0, sizeof(rt->worker_gen));
+          memset(rt->worker_pgids, 0, sizeof(rt->worker_pgids));
           rt->ever_discovered = true;
           rt->startup_failed = false;
           rt->startup_err[0] = '\0';
@@ -1860,6 +1871,13 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
         const femu_json_val_t *gen = femu_json_object_get(&root, femu_slice_from_cstr("generation"));
         if (gen && gen->kind == FEMU_JSON_INT64 && gen->u.int64_val > 0) {
           rt->worker_gen[i] = (uint64_t)gen->u.int64_val;
+        }
+        const femu_json_val_t *jpid = femu_json_object_get(&root, femu_slice_from_cstr("pid"));
+        if (alive->u.bool_val && jpid && jpid->kind == FEMU_JSON_INT64 && jpid->u.int64_val > 1) {
+          rt->worker_pgids[i] = (pid_t)jpid->u.int64_val;
+        } else if (!alive->u.bool_val && jpid && jpid->kind == FEMU_JSON_INT64 &&
+                   rt->worker_pgids[i] == (pid_t)jpid->u.int64_val) {
+          rt->worker_pgids[i] = 0;
         }
         break;
       }
@@ -3975,12 +3993,14 @@ static bool rt_cb_auth_blocking(void *ctx,
     fn_db_puts(&body, "}}");
   }
 
+  uint64_t blocking_req_id = ++rt->next_blocking_req_id;
   fn_dynbuf_t req_wire;
   fn_db_init(&req_wire, body.len + 512U);
   fn_db_printf(&req_wire,
                "POST /%s/%s/%s HTTP/1.1\r\n"
                "Host: 127.0.0.1:%u\r\n"
                "X-Fireemu-Runner-Secret: %s\r\n"
+               "X-Fireemu-Blocking-Request-Id: %" PRIu64 "\r\n"
                "Content-Type: %s\r\n"
                "%s"
                "Connection: close\r\n"
@@ -3990,6 +4010,7 @@ static bool rt_cb_auth_blocking(void *ctx,
                def->name,
                (unsigned)rt->worker_http_port,
                rt->runner_secret,
+               blocking_req_id,
                prod_token ? "application/json; charset=utf-8" : "application/json",
                prod_token ? "User-Agent: Google-Firebase\r\n" : "",
                body.len);
@@ -4005,13 +4026,6 @@ static bool rt_cb_auth_blocking(void *ctx,
   }
 
   bool own_timeout_first = true;
-  uint64_t start_worker_gen = 0ULL;
-  for (uint32_t i = 0U; i < rt->registry.count; i++) {
-    if (&rt->registry.defs[i] == def) {
-      start_worker_gen = rt->worker_gen[i];
-      break;
-    }
-  }
   uint64_t deadline = rt_mono_ms() + femu_fn_blocking_wait_ms(def->timeout_ms, rt_strict(rt), &own_timeout_first);
   size_t wpos = 0U;
   fn_dynbuf_t resp;
@@ -4081,11 +4095,9 @@ static bool rt_cb_auth_blocking(void *ctx,
         fn_db_init(&kill_msg, 128U);
         fn_db_puts(&kill_msg, "{\"type\":\"worker:recycle\",\"function\":");
         fn_db_put_json_str(&kill_msg, def->name, strlen(def->name));
-        if (start_worker_gen > 0ULL) {
-          char gbuf[48];
-          (void)snprintf(gbuf, sizeof(gbuf), ",\"generation\":%" PRIu64, start_worker_gen);
-          fn_db_puts(&kill_msg, gbuf);
-        }
+        char rbuf[64];
+        (void)snprintf(rbuf, sizeof(rbuf), ",\"requestId\":\"%" PRIu64 "\"", blocking_req_id);
+        fn_db_puts(&kill_msg, rbuf);
         fn_db_puts(&kill_msg, "}");
         bool sent = !kill_msg.oom && rt_send_ipc_json(rt, kill_msg.buf, kill_msg.len);
         fn_db_free(&kill_msg);

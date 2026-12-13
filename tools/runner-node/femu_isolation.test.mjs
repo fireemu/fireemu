@@ -748,3 +748,79 @@ test("worker:recycle kills only the target function worker and preserves sibling
   assert.ok(sent.some(m => m.type === "result" && m.invocationId === "a2" && m.ok === true));
   stdin.write(encodeFrame({ type: "shutdown" }));
 });
+
+test("worker:recycle with requestId targets only the worker that actually served that request", async () => {
+  const { createServer, request: httpRequest } = await import("node:http");
+  const stdin = new PassThrough();
+  const sent = [];
+  const children = [];
+  const servers = [];
+  const manifest = {
+    codebase: "default",
+    functions: [{ name: "alpha", generation: 2, trigger: { type: "blockingAuth" } }],
+  };
+  const spawnImpl = (_cmd, args) => {
+    const fnName = args.includes("--function") ? args[args.indexOf("--function") + 1] : null;
+    const child = makeFakeChild(() => {});
+    if (fnName) children.push(child);
+    const srv = createServer((req, res) => {
+      assert.equal(req.headers["x-fireemu-blocking-request-id"], undefined, "internal header must be stripped");
+      res.writeHead(200, { "content-length": "2" }).end("{}");
+    });
+    servers.push(srv);
+    srv.listen(0, "127.0.0.1", () => {
+      child.sendToParent({ type: "hello", httpPort: srv.address().port, manifest });
+    });
+    return child;
+  };
+  const ready = supervise({
+    Reader: TestReader,
+    send: m => sent.push(m),
+    localSecrets: new Map(),
+    admitted: () => true,
+    spawnImpl,
+    stdin,
+    exit: () => {},
+    onSigterm: () => {},
+    restartDelay: () => 0,
+  });
+  await new Promise(r => setTimeout(r, 10));
+  stdin.write(encodeFrame({ type: "isolation:plan", functions: [{ name: "alpha", blockingAuth: true }] }));
+  await ready;
+  const hello = sent.find(m => m.type === "hello");
+  assert.ok(hello && hello.httpPort > 0);
+  assert.equal(children.length, 1);
+
+  // Send request #1 to G1 via supervisor HTTP proxy.
+  await new Promise((resolve, reject) => {
+    const req = httpRequest({
+      host: "127.0.0.1",
+      port: hello.httpPort,
+      method: "POST",
+      path: "/p/us-central1/alpha",
+      headers: { "x-fireemu-blocking-request-id": "req-1", "content-length": "2" },
+    }, res => { res.resume(); res.once("end", resolve); });
+    req.on("error", reject);
+    req.end("{}");
+  });
+
+  // Recycle by requestId "req-1" kills G1 and respawns G2.
+  stdin.write(encodeFrame({ type: "worker:recycle", function: "alpha", requestId: "req-1" }));
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(children[0].killed, true);
+  assert.equal(children.length, 2);
+  assert.equal(children[1].killed, false);
+
+  // Stale recycle for "req-1" must NOT kill G2.
+  stdin.write(encodeFrame({ type: "worker:recycle", function: "alpha", requestId: "req-1" }));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(children[1].killed, false);
+
+  // Unknown requestId must NOT kill G2.
+  stdin.write(encodeFrame({ type: "worker:recycle", function: "alpha", requestId: "req-unknown" }));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(children[1].killed, false);
+
+  stdin.write(encodeFrame({ type: "shutdown" }));
+  for (const s of servers) s.close();
+});

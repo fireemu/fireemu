@@ -1250,6 +1250,8 @@ typedef struct {
   const femu_json_val_t *body; /* NULL: no body or not JSON */
   femu_json_val_t body_val;
   bool *mutated;
+  femu_fs_admin_precommit_fn precommit;
+  void *precommit_ctx;
 } fsa_ctx_t;
 
 static bool fsa_param(const fsa_ctx_t *c, const char *name, femu_slice_t *out) {
@@ -2008,13 +2010,12 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
       }
     }
   }
-  /* Check database admission (exists, Datastore/Native mode, implicit emulator DBs) before empty-filter check. */
+  /* Match Rust precedence: (1) project/DB existence, (2) empty filter, (3) DB data-plane mode refusal. */
   femu_slice_t admit_msg = femu_slice_from_bytes(NULL, 0U);
-  femu_svc_err_t admit_err = femu_fs_managed_admit_database(c->svc, project, database, c->arena, &admit_msg);
+  femu_svc_err_t admit_err = femu_fs_managed_admit_database(c->svc, project, database, false, c->arena, &admit_msg);
   if (admit_err != FEMU_SVC_OK) {
     if (admit_err == FEMU_SVC_ERR_NOT_FOUND) return fsa_missing_database(c, project, database);
     const char *code = admit_err == FEMU_SVC_ERR_PERMISSION_DENIED ? "PERMISSION_DENIED"
-                     : admit_err == FEMU_SVC_ERR_FAILED_PRECONDITION ? "FAILED_PRECONDITION"
                      : admit_err == FEMU_SVC_ERR_INVALID_ARGUMENT ? "INVALID_ARGUMENT"
                      : "INTERNAL";
     return fsa_error(&c->r, code, admit_msg.len > 0U ? (const char *)admit_msg.ptr : "Database operation refused.");
@@ -2023,12 +2024,24 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
     return fsa_error(&c->r, "INVALID_ARGUMENT",
                      "Empty entity filter. To delete all entities, Use database deletion instead.");
   }
+  admit_err = femu_fs_managed_admit_database(c->svc, project, database, true, c->arena, &admit_msg);
+  if (admit_err != FEMU_SVC_OK) {
+    if (admit_err == FEMU_SVC_ERR_NOT_FOUND) return fsa_missing_database(c, project, database);
+    const char *code = admit_err == FEMU_SVC_ERR_PERMISSION_DENIED ? "PERMISSION_DENIED"
+                     : admit_err == FEMU_SVC_ERR_FAILED_PRECONDITION ? "FAILED_PRECONDITION"
+                     : admit_err == FEMU_SVC_ERR_INVALID_ARGUMENT ? "INVALID_ARGUMENT"
+                     : "INTERNAL";
+    return fsa_error(&c->r, code, admit_msg.len > 0U ? (const char *)admit_msg.ptr : "Database operation refused.");
+  }
 
+  /* Intentional atomicity note: Rust commits in 500-doc chunks; fireemu-fstar stages the full bulk delete in a single
+   * CoW B-tree commit so OOM, lock contention, or gRPC frame failure never leaves a partial-delete state. */
   char lo[200], hi[200];
   size_t n = 0U;
   fsa_db_prefix(project, database, lo, hi, sizeof(lo), &n);
   uint64_t deleted_docs = 0ULL;
   uint64_t deleted_bytes = 0ULL;
+  femu_i128_t commit_ns = c->now;
   femu_cow_btree_t staged;
   femu_btree_init(&staged);
   bool has_staged = false;
@@ -2045,10 +2058,18 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
     if (matched.oom) return fsa_error(&c->r, "INTERNAL", "out of memory");
     if (matched.count > 0U) {
       femu_svc_err_t serr = femu_fs_managed_stage_delete(c->svc, project, database, matched.keys, matched.vals,
-                                                         matched.count, c->now, c->arena, &staged, &deleted_bytes);
+                                                         matched.count, c->now, c->arena, &staged, &deleted_bytes,
+                                                         &commit_ns);
       if (serr != FEMU_SVC_OK) {
-        return fsa_error(&c->r, serr == FEMU_SVC_ERR_RESOURCE_EXHAUSTED ? "RESOURCE_EXHAUSTED" : "INTERNAL",
-                         serr == FEMU_SVC_ERR_RESOURCE_EXHAUSTED ? "event queue exhausted" : "out of memory");
+        bool contention = (serr == FEMU_SVC_ERR_ABORTED || serr == FEMU_SVC_ERR_CONTENTION ||
+                           serr == FEMU_SVC_ERR_DEADLOCK);
+        const char *code = serr == FEMU_SVC_ERR_RESOURCE_EXHAUSTED ? "RESOURCE_EXHAUSTED"
+                         : contention ? "ABORTED"
+                         : "INTERNAL";
+        const char *msg = serr == FEMU_SVC_ERR_RESOURCE_EXHAUSTED ? "event queue exhausted"
+                        : contention ? "Aborted due to cross-transaction contention."
+                        : "out of memory";
+        return fsa_error(&c->r, code, msg);
       }
       deleted_docs = (uint64_t)matched.count;
       has_staged = true;
@@ -2138,6 +2159,9 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
   char *done_dup = done_ok ? fsa_strdup_slice(done_s) : NULL;
   bool cap_ok = (init_dup != NULL && done_dup != NULL) &&
                 fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(fsa_op_t), 1U << 20);
+  if (cap_ok && c->precommit != NULL && !c->precommit(c->precommit_ctx, init_s)) {
+    cap_ok = false;
+  }
   if (!cap_ok) {
     free(init_dup);
     free(done_dup);
@@ -2145,10 +2169,10 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
     return fsa_error(&c->r, "INTERNAL", "out of memory");
   }
 
-  /* All fallible allocations succeeded: commit delete, timeline, triggers, and operation atomically. */
+  /* All fallible allocations (including gRPC protobuf/frame encoding) succeeded: commit atomically. */
   c->a->op_ordinal++;
   if (has_staged) {
-    femu_fs_managed_commit_delete(c->svc, project, database, &staged, c->now);
+    femu_fs_managed_commit_delete(c->svc, project, database, &staged, commit_ns);
     if (c->mutated != NULL) *c->mutated = true;
   }
   fsa_op_t *op = fsa_push_op(c->a, project, database);
@@ -2164,17 +2188,19 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
   return fsa_ok(&c->r, init_s);
 }
 
-bool femu_fs_admin_http1(femu_services_t *svc,
-                         femu_slice_t method,
-                         femu_slice_t path_raw,
-                         femu_slice_t query_raw,
-                         femu_slice_t body,
-                         femu_slice_t authorization,
-                         femu_i128_t now,
-                         femu_arena_t *arena,
-                         uint16_t *out_status,
-                         femu_slice_t *out_body,
-                         bool *out_mutated) {
+bool femu_fs_admin_http1_ex(femu_services_t *svc,
+                            femu_slice_t method,
+                            femu_slice_t path_raw,
+                            femu_slice_t query_raw,
+                            femu_slice_t body,
+                            femu_slice_t authorization,
+                            femu_i128_t now,
+                            femu_arena_t *arena,
+                            femu_fs_admin_precommit_fn precommit,
+                            void *precommit_ctx,
+                            uint16_t *out_status,
+                            femu_slice_t *out_body,
+                            bool *out_mutated) {
   *out_mutated = false;
   static const char k_prefix[] = "/v1/projects/";
   if (path_raw.len <= sizeof(k_prefix) - 1U || memcmp(path_raw.ptr, k_prefix, sizeof(k_prefix) - 1U) != 0) return false;
@@ -2234,6 +2260,8 @@ bool femu_fs_admin_http1(femu_services_t *svc,
   c.r.status = out_status;
   c.r.body = out_body;
   c.mutated = out_mutated;
+  c.precommit = precommit;
+  c.precommit_ctx = precommit_ctx;
   if (managed) {
     return fsa_error(&c.r, "UNIMPLEMENTED",
                      "fireemu does not serve backups, backup schedules, restore, clone or point-in-time recovery "
@@ -2346,6 +2374,21 @@ bool femu_fs_admin_http1(femu_services_t *svc,
     return true;
   }
   return fsa_not_found_text(&c);
+}
+
+bool femu_fs_admin_http1(femu_services_t *svc,
+                         femu_slice_t method,
+                         femu_slice_t path_raw,
+                         femu_slice_t query_raw,
+                         femu_slice_t body,
+                         femu_slice_t authorization,
+                         femu_i128_t now,
+                         femu_arena_t *arena,
+                         uint16_t *out_status,
+                         femu_slice_t *out_body,
+                         bool *out_mutated) {
+  return femu_fs_admin_http1_ex(svc, method, path_raw, query_raw, body, authorization, now, arena, NULL, NULL,
+                                out_status, out_body, out_mutated);
 }
 
 void femu_fs_admin_set_deleted_id_cooldown(femu_services_t *svc, int64_t seconds) {
