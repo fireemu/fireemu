@@ -6424,13 +6424,26 @@ bool femu_auth_is_admin_route(const femu_rest_path_t *rp) {
 #define FEMU_AUTH_PENDING_KEY_CHARS 32U
 #define FEMU_AUTH_MAX_PENDING_CREDENTIAL_BYTES 2048U
 
-/* Whether an instant of `created_ms` is past `ttl_seconds` at `now` (`store.rs`, `expired`: strictly after).
- * Uses 128-bit arithmetic so `ttl_seconds` up to `INT64_MAX` never overflows. */
+/* Whether an instant of `created_ms` (+ optional sub-millisecond `sub_ns` in `0..999999`) is strictly past
+ * `ttl_seconds` at `now` (`store.rs`, `expired`). Uses 128-bit nanosecond arithmetic so `ttl_seconds` up to
+ * `INT64_MAX` never overflows and sub-millisecond expiries match Rust's nanosecond clock. */
+static bool auth_expired_ns(int64_t created_ms, int64_t sub_ns, int64_t ttl_seconds, femu_i128_t now) {
+  __int128 created_ns = (__int128)created_ms * (__int128)1000000 + (__int128)sub_ns;
+  __int128 now_ns = (((__int128)now.hi) << 64) | (__int128)now.lo;
+  __int128 ttl_ns = (__int128)ttl_seconds * (__int128)1000000000;
+  return (now_ns - created_ns) > ttl_ns;
+}
+
 static bool auth_expired_ms(int64_t created_ms, int64_t ttl_seconds, femu_i128_t now) {
-  int64_t now_ms = auth_instant_millis(now);
-  __int128 elapsed_ms = (__int128)now_ms - (__int128)created_ms;
-  __int128 ttl_ms = (__int128)ttl_seconds * (__int128)1000;
-  return elapsed_ms > ttl_ms;
+  return auth_expired_ns(created_ms, 0, ttl_seconds, now);
+}
+
+static bool auth_totp_entry_expired(const femu_json_val_t *entry, int64_t ttl_seconds, femu_i128_t now) {
+  int64_t at = 0;
+  if (!auth_json_int_member(entry, "at", &at)) return true;
+  int64_t sub_ns = 0;
+  (void)auth_json_int_member(entry, "atSubNs", &sub_ns);
+  return auth_expired_ns(at, sub_ns, ttl_seconds, now);
 }
 
 bool auth_json_int_member(const femu_json_val_t *obj, const char *name, int64_t *out) {
@@ -6851,9 +6864,7 @@ static size_t auth_live_pending_count(const femu_services_t *svc, const auth_use
   }
   int64_t totp_ttl = auth_totp_ttl_secs(svc);
   for (size_t i = 0U; u->mfa_totp_enroll != NULL && i < u->mfa_totp_enroll->u.array_val.count; i++) {
-    int64_t at = 0;
-    if (auth_json_int_member(&u->mfa_totp_enroll->u.array_val.items[i], "at", &at) &&
-        !auth_expired_ms(at, totp_ttl, now)) {
+    if (!auth_totp_entry_expired(&u->mfa_totp_enroll->u.array_val.items[i], totp_ttl, now)) {
       n++;
     }
   }
@@ -7213,12 +7224,12 @@ static bool auth_totp_sessions_rebuild(const femu_services_t *svc,
   femu_sbuf_init(&b, arena, 128U);
   size_t n = 0U;
   int64_t totp_ttl = auth_totp_ttl_secs(svc);
+  bool keep_expired = svc != NULL && svc->profile.kind == FEMU_PROFILE_STRICT;
   (void)femu_sbuf_put_byte(&b, '[');
   for (size_t i = 0U; u->mfa_totp_enroll != NULL && i < u->mfa_totp_enroll->u.array_val.count; i++) {
     const femu_json_val_t *e = &u->mfa_totp_enroll->u.array_val.items[i];
-    int64_t at = 0;
     femu_slice_t id = auth_json_str_member(e, "session");
-    if (id.ptr == NULL || !auth_json_int_member(e, "at", &at) || auth_expired_ms(at, totp_ttl, now) ||
+    if (id.ptr == NULL || (!keep_expired && auth_totp_entry_expired(e, totp_ttl, now)) ||
         (drop.len > 0U && femu_ct_slice_eq(id, drop))) {
       continue;
     }
@@ -7236,8 +7247,11 @@ static bool auth_totp_sessions_rebuild(const femu_services_t *svc,
     (void)femu_sbuf_put_json_str(&b, add_session);
     (void)femu_sbuf_puts(&b, ",\"secret\":");
     (void)femu_sbuf_put_json_str(&b, add_secret);
-    char at_buf[40];
-    int an = snprintf(at_buf, sizeof(at_buf), ",\"at\":%" PRId64 "}", auth_instant_millis(now));
+    femu_timestamp_t nts = femu_services_i128_to_ts(now);
+    int64_t sub_ns = (int64_t)(nts.nanos % 1000000U);
+    char at_buf[64];
+    int an = snprintf(at_buf, sizeof(at_buf), ",\"at\":%" PRId64 ",\"atSubNs\":%" PRId64 "}",
+                      auth_instant_millis(now), sub_ns);
     (void)femu_sbuf_put(&b, at_buf, (size_t)an);
   }
   (void)femu_sbuf_put_byte(&b, ']');
@@ -7292,8 +7306,10 @@ static void auth_put_totp_code_entry(const femu_services_t *svc,
   int n;
   (void)femu_sbuf_put_byte(b, '{');
   if (already_used) {
-    int64_t next_start = ((int64_t)last + 1) * period;
-    n = snprintf(text, sizeof(text), "\"advanceSeconds\":%" PRId64 ",", next_start > seconds ? next_start - seconds : 0);
+    __int128 next_start = ((__int128)last + (__int128)1) * (__int128)period;
+    __int128 adv = next_start > (__int128)seconds ? (next_start - (__int128)seconds) : (__int128)0;
+    uint64_t adv_u64 = adv > (__int128)UINT64_MAX ? UINT64_MAX : (uint64_t)adv;
+    n = snprintf(text, sizeof(text), "\"advanceSeconds\":%" PRIu64 ",", adv_u64);
     (void)femu_sbuf_put(b, text, (size_t)n);
   }
   n = snprintf(text, sizeof(text), "\"alreadyUsed\":%s,\"clockRunning\":true,\"code\":\"%0*u\"",
@@ -7373,10 +7389,8 @@ static bool auth_emulator_totp_codes(const femu_services_t *svc,
       if (ids == NULL) return auth_reply_oom(arena, AUTH_OUT);
       for (size_t e = 0U; e < u.mfa_totp_enroll->u.array_val.count; e++) {
         const femu_json_val_t *entry = &u.mfa_totp_enroll->u.array_val.items[e];
-        int64_t at = 0;
         femu_slice_t id = auth_json_str_member(entry, "session");
-        if (id.ptr == NULL || !auth_json_int_member(entry, "at", &at) ||
-            auth_expired_ms(at, totp_ttl, now)) {
+        if (id.ptr == NULL || auth_totp_entry_expired(entry, totp_ttl, now)) {
           continue;
         }
         ids[open++] = id;
@@ -7699,13 +7713,20 @@ static bool auth_mfa_enrollment_start(femu_services_t *svc,
   (void)femu_sbuf_put_json_str(&b, secret);
   mn = snprintf(meta, sizeof(meta), ",\"verificationCodeLength\":%u}}", (unsigned)auth_totp_digits_count(svc));
   (void)femu_sbuf_put(&b, meta, (size_t)mn);
+  femu_slice_t resp_body;
+  if (!femu_sbuf_finish_arena(&b, &resp_body)) return auth_reply_oom(arena, AUTH_OUT);
   if (!auth_store_user(svc, &u, arena)) return auth_reply_oom(arena, AUTH_OUT);
   svc->next_oob_seq++;
-  return auth_reply_json_ok(&b, arena, AUTH_OUT);
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "application/json";
+  *out_body = resp_body;
+  return true;
 }
 
 /* The TOTP enrollment's finalize (`finalize_totp_enrollment`): the account's own open session, then its code
- * within the window. A refusal changes nothing, except that an expired session is removed as it is reported. */
+ * within the window. A refusal changes nothing, except that under the emulator profile an expired session is
+ * removed as it is reported (strict retains it so retries still answer `SESSION_EXPIRED`, `store.rs:5729`). */
 static bool auth_mfa_enrollment_finalize_totp(femu_services_t *svc,
                                               const femu_json_val_t *jb,
                                               femu_slice_t project_id,
@@ -7731,12 +7752,13 @@ static bool auth_mfa_enrollment_finalize_totp(femu_services_t *svc,
   }
   const femu_json_val_t *open = auth_find_totp_session(u, session);
   if (open == NULL) return auth_reply_invalid(arena, "INVALID_SESSION_INFO", AUTH_OUT);
-  int64_t opened_at = 0;
-  if (!auth_json_int_member(open, "at", &opened_at) ||
-      auth_expired_ms(opened_at, auth_totp_ttl_secs(svc), now)) {
-    if (!auth_totp_sessions_rebuild(svc, u, session, femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U), now, arena) ||
-        !auth_store_user(svc, u, arena)) {
-      return auth_reply_oom(arena, AUTH_OUT);
+  if (auth_totp_entry_expired(open, auth_totp_ttl_secs(svc), now)) {
+    if (svc->profile.kind != FEMU_PROFILE_STRICT) {
+      if (!auth_totp_sessions_rebuild(svc, u, session, femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U),
+                                      now, arena) ||
+          !auth_store_user(svc, u, arena)) {
+        return auth_reply_oom(arena, AUTH_OUT);
+      }
     }
     return auth_reply_invalid(arena, "SESSION_EXPIRED", AUTH_OUT);
   }
