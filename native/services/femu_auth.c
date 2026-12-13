@@ -8827,14 +8827,23 @@ bool femu_auth_preflight_emulator_api_key(const femu_services_t *svc,
                                           const femu_http1_req_t *req,
                                           const femu_rest_path_t *rp,
                                           const femu_qparams_t *qp,
+                                          femu_slice_t default_project_id,
                                           femu_arena_t *arena,
+                                          femu_slice_t *out_appcheck_project,
                                           uint16_t *out_status,
                                           const char **out_reason,
                                           const char **out_content_type,
                                           femu_slice_t *out_body) {
-  if (svc->profile.kind != FEMU_PROFILE_EMULATOR || !svc->profile.auth_require_client_api_key) return false;
-  if (auth_api_service(rp) == NULL || !auth_is_end_user_route(rp)) return false;
+  if (out_appcheck_project != NULL) *out_appcheck_project = default_project_id;
+  if (auth_api_service(rp) == NULL) return false;
+  if (out_appcheck_project != NULL) {
+    *out_appcheck_project = auth_project_resolve_target(svc, req, rp, qp, default_project_id, arena);
+  }
+  if (svc->profile.kind != FEMU_PROFILE_EMULATOR || !auth_is_end_user_route(rp)) return false;
+  /* Body size (413) and JSON syntax (400) precede App Check and API-key checks in Rust server.rs regardless of
+   * auth.requireClientApiKey. */
   if (auth_emulator_body_refused(req, rp, arena, AUTH_OUT)) return true;
+  if (!svc->profile.auth_require_client_api_key) return false;
   if (auth_header_present(req, "authorization")) return false;
   femu_slice_t key = femu_slice_from_bytes(NULL, 0U);
   bool has_key = auth_resolve_api_key(svc, req, qp, arena, &key);

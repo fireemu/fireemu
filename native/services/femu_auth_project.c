@@ -46,6 +46,16 @@ static femu_slice_t pj_selected(const femu_services_t *svc, const femu_http1_req
   return project;
 }
 
+femu_slice_t auth_project_resolve_target(const femu_services_t *svc,
+                                         const femu_http1_req_t *req,
+                                         const femu_rest_path_t *rp,
+                                         const femu_qparams_t *qp,
+                                         femu_slice_t default_project_id,
+                                         femu_arena_t *arena) {
+  femu_slice_t selected = pj_selected(svc, req, rp, qp, default_project_id, arena);
+  return selected.len > 0U ? selected : default_project_id;
+}
+
 bool auth_project_build_store(const femu_services_t *svc, femu_slice_t project, femu_arena_t *arena, femu_cow_btree_t *out) {
   (void)arena;
   femu_btree_init(out);

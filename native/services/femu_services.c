@@ -14634,11 +14634,12 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   }
 
   /* 2. Identity Toolkit Auth REST, Secure Token JWT refresh, & Auth Emulator Inspection / Wipe */
-  if (femu_auth_preflight_emulator_api_key(svc, req, &rp, &qp, arena, out_status, out_reason, out_content_type,
-                                           out_body)) {
+  femu_slice_t appcheck_project = default_project_id;
+  if (femu_auth_preflight_emulator_api_key(svc, req, &rp, &qp, default_project_id, arena, &appcheck_project,
+                                           out_status, out_reason, out_content_type, out_body)) {
     return true;
   }
-  if (!femu_appcheck_gate_auth_http1(svc->appcheck, req, &rp, default_project_id, admin_bypass, now, arena, out_status,
+  if (!femu_appcheck_gate_auth_http1(svc->appcheck, req, &rp, appcheck_project, admin_bypass, now, arena, out_status,
                                      out_reason, out_content_type, out_body)) {
     return true; /* App Check denied the request before any Auth work */
   }
