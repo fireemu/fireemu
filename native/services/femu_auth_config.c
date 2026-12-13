@@ -559,6 +559,35 @@ static void cfg_format_duration_i128(femu_i128_t dur_ns, char dur[64]) {
   }
 }
 
+static const femu_json_val_t *cfg_build_temp_quota_obj(femu_arena_t *arena, uint64_t qn, femu_i128_t start_ns,
+                                                       femu_i128_t dur_ns) {
+  char start_rfc[FEMU_RFC3339_MAX_BYTES];
+  size_t start_len = 0U;
+  if (femu_format_rfc3339(start_ns, false, start_rfc, &start_len) != FEMU_CLOCK_OK) {
+    start_rfc[0] = '\0';
+    start_len = 0U;
+  }
+  char dur[64];
+  cfg_format_duration_i128(dur_ns, dur);
+  char qbuf[32];
+  (void)snprintf(qbuf, sizeof(qbuf), "%" PRIu64, qn);
+  femu_slice_t q_dup = femu_svc_arena_dup(arena, femu_slice_from_cstr(qbuf));
+  femu_slice_t start_dup = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)start_rfc, start_len));
+  femu_slice_t dur_dup = femu_svc_arena_dup(arena, femu_slice_from_cstr(dur));
+  if (q_dup.ptr == NULL || (start_len > 0U && start_dup.ptr == NULL) || dur_dup.ptr == NULL) return NULL;
+  __int128 s_ns = femu_i128_to_native(start_ns);
+  __int128 s_rem = s_ns % 1000000000;
+  if (s_rem < 0) s_rem += 1000000000;
+  int64_t s_sec = (int64_t)((s_ns - s_rem) / 1000000000);
+  const femu_json_val_t *sq = cj_obj(arena);
+  sq = cj_setc(arena, sq, "quota", cj_str(arena, q_dup));
+  sq = cj_setc(arena, sq, "startTime", cj_str(arena, start_len > 0U ? start_dup : femu_slice_from_cstr("")));
+  sq = cj_setc(arena, sq, "quotaDuration", cj_str(arena, dur_dup));
+  sq = cj_setc(arena, sq, "_startSec", cj_int(arena, s_sec));
+  sq = cj_setc(arena, sq, "_startNanos", cj_int(arena, (int64_t)s_rem));
+  return sq;
+}
+
 static const femu_json_val_t *cfg_public_signup_quota(femu_arena_t *arena, const femu_json_val_t *sq) {
   if (!cj_is_obj(sq)) return sq;
   if (cj_get(sq, "_startSec") == NULL && cj_get(sq, "_startNanos") == NULL) return sq;
@@ -649,30 +678,8 @@ static const femu_json_val_t *cfg_seed_doc_ex(const femu_services_t *svc, femu_a
     if (arena->allocation_failed) return NULL;
   }
   if (include_signin && !svc->auth_named_project_active && p->auth_signup_quota_present) {
-    char start_rfc[FEMU_RFC3339_MAX_BYTES];
-    size_t start_len = 0U;
-    if (femu_format_rfc3339(p->auth_signup_quota_start, false, start_rfc, &start_len) != FEMU_CLOCK_OK) {
-      start_rfc[0] = '\0';
-      start_len = 0U;
-    }
-    char dur[64];
-    cfg_format_duration_i128(p->auth_signup_quota_duration, dur);
-    char qbuf[32];
-    (void)snprintf(qbuf, sizeof(qbuf), "%" PRIu64, p->auth_signup_quota_num);
-    femu_slice_t q_dup = femu_svc_arena_dup(arena, femu_slice_from_cstr(qbuf));
-    femu_slice_t start_dup = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)start_rfc, start_len));
-    femu_slice_t dur_dup = femu_svc_arena_dup(arena, femu_slice_from_cstr(dur));
-    if (q_dup.ptr == NULL || (start_len > 0U && start_dup.ptr == NULL) || dur_dup.ptr == NULL) return NULL;
-    __int128 s_ns = femu_i128_to_native(p->auth_signup_quota_start);
-    __int128 s_rem = s_ns % 1000000000;
-    if (s_rem < 0) s_rem += 1000000000;
-    int64_t s_sec = (int64_t)((s_ns - s_rem) / 1000000000);
-    const femu_json_val_t *sq = cj_obj(arena);
-    sq = cj_setc(arena, sq, "quota", cj_str(arena, q_dup));
-    sq = cj_setc(arena, sq, "startTime", cj_str(arena, start_len > 0U ? start_dup : femu_slice_from_cstr("")));
-    sq = cj_setc(arena, sq, "quotaDuration", cj_str(arena, dur_dup));
-    sq = cj_setc(arena, sq, "_startSec", cj_int(arena, s_sec));
-    sq = cj_setc(arena, sq, "_startNanos", cj_int(arena, (int64_t)s_rem));
+    const femu_json_val_t *sq =
+        cfg_build_temp_quota_obj(arena, p->auth_signup_quota_num, p->auth_signup_quota_start, p->auth_signup_quota_duration);
     if (sq == NULL) return NULL;
     doc = cj_setc(arena, doc, "temporaryQuota", sq);
     if (doc == NULL || arena->allocation_failed) return NULL;
@@ -3299,8 +3306,11 @@ static bool cfg_temporary_quota_valid(const femu_json_val_t *sq, int64_t *out_qu
     qn = qn * 10ULL + d;
   }
   femu_i128_t start_ns, dur_ns;
-  if (sq_sec != NULL && sq_sec->kind == FEMU_JSON_INT64 && sq_nanos != NULL && sq_nanos->kind == FEMU_JSON_INT64 &&
-      sq_nanos->u.int64_val >= 0 && sq_nanos->u.int64_val < 1000000000) {
+  if (sq_sec != NULL || sq_nanos != NULL) {
+    if (sq_sec == NULL || sq_sec->kind != FEMU_JSON_INT64 || sq_nanos == NULL || sq_nanos->kind != FEMU_JSON_INT64 ||
+        sq_nanos->u.int64_val < 0 || sq_nanos->u.int64_val >= 1000000000) {
+      return false;
+    }
     start_ns = femu_i128_from_sec_nanos(sq_sec->u.int64_val, (uint32_t)sq_nanos->u.int64_val);
   } else {
     size_t at = 0U;
@@ -3385,38 +3395,7 @@ static const femu_json_val_t *cfg_temporary_quota_from_patch(femu_arena_t *arena
   if (!cfg_parse_positive_duration_i128(jd->u.str_val, &dur_ns)) return NULL;
   const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
   if (femu_i128_to_native(start_ns) > max_i128 - femu_i128_to_native(dur_ns)) return NULL;
-  char qbuf[32];
-  (void)snprintf(qbuf, sizeof(qbuf), "%" PRIu64, qn);
-  char start_rfc[FEMU_RFC3339_MAX_BYTES];
-  size_t slen = 0U;
-  if (femu_format_rfc3339(start_ns, false, start_rfc, &slen) != FEMU_CLOCK_OK) return NULL;
-  unsigned __int128 total_ns = (unsigned __int128)femu_i128_to_native(dur_ns);
-  unsigned __int128 qsecs = total_ns / 1000000000U;
-  uint32_t qnanos = (uint32_t)(total_ns % 1000000000U);
-  char sec_rev[40];
-  size_t sec_n = 0U;
-  do {
-    sec_rev[sec_n++] = (char)('0' + (int)(qsecs % 10U));
-    qsecs /= 10U;
-  } while (qsecs > 0U && sec_n < sizeof(sec_rev));
-  char dur_buf[64];
-  size_t dpos = 0U;
-  while (sec_n > 0U) dur_buf[dpos++] = sec_rev[--sec_n];
-  if (qnanos == 0U) {
-    dur_buf[dpos++] = 's';
-    dur_buf[dpos] = '\0';
-  } else {
-    (void)snprintf(dur_buf + dpos, sizeof(dur_buf) - dpos, ".%09us", (unsigned)qnanos);
-  }
-  femu_slice_t qdup = femu_svc_arena_dup(arena, femu_slice_from_cstr(qbuf));
-  femu_slice_t sdup = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)start_rfc, slen));
-  femu_slice_t ddup = femu_svc_arena_dup(arena, femu_slice_from_cstr(dur_buf));
-  if (qdup.ptr == NULL || sdup.ptr == NULL || ddup.ptr == NULL) return NULL;
-  const femu_json_val_t *out = cj_obj(arena);
-  out = cj_setc(arena, out, "quota", cj_str(arena, qdup));
-  out = cj_setc(arena, out, "startTime", cj_str(arena, sdup));
-  out = cj_setc(arena, out, "quotaDuration", cj_str(arena, ddup));
-  return out;
+  return cfg_build_temp_quota_obj(arena, qn, start_ns, dur_ns);
 }
 
 /* Reuse the emulator PATCH validation for both profiles. Only accept settings that survive a write without losing any member. */
@@ -3502,24 +3481,7 @@ static bool cfg_artifact_restore_quota(const femu_json_val_t *raw_quota, femu_ar
     if (!cfg_parse_positive_duration_i128(td->u.str_val, &dur_ns)) return false;
     const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
     if (femu_i128_to_native(parsed_ns) > max_i128 - femu_i128_to_native(dur_ns)) return false;
-    char norm[FEMU_RFC3339_MAX_BYTES];
-    size_t nlen = 0U;
-    femu_slice_t start_out = femu_slice_from_cstr("");
-    if (femu_format_rfc3339(parsed_ns, false, norm, &nlen) == FEMU_CLOCK_OK) {
-      start_out = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)norm, nlen));
-      if (start_out.ptr == NULL) return false;
-    }
-    char qbuf[32];
-    (void)snprintf(qbuf, sizeof(qbuf), "%" PRId64, tq->u.int64_val);
-    femu_slice_t qdup = femu_svc_arena_dup(arena, femu_slice_from_cstr(qbuf));
-    char dur_norm[64];
-    cfg_format_duration_i128(dur_ns, dur_norm);
-    femu_slice_t ddup = femu_svc_arena_dup(arena, femu_slice_from_cstr(dur_norm));
-    if (qdup.ptr == NULL || ddup.ptr == NULL) return false;
-    const femu_json_val_t *sq = cj_obj(arena);
-    sq = cj_setc(arena, sq, "quota", cj_str(arena, qdup));
-    sq = cj_setc(arena, sq, "startTime", cj_str(arena, start_out));
-    sq = cj_setc(arena, sq, "quotaDuration", cj_str(arena, ddup));
+    const femu_json_val_t *sq = cfg_build_temp_quota_obj(arena, (uint64_t)tq->u.int64_val, parsed_ns, dur_ns);
     if (sq == NULL || arena->allocation_failed) return false;
     *out_sq = sq;
   }
