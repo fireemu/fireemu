@@ -54,6 +54,29 @@ def case(binary, profile):
                     fields = {"direction": {"stringValue": direction}, "expression": {"fieldReferenceValue": key}}
                     return {"name": "sort", "args": [{"mapValue": {"fields": fields}}]}
 
+                diagnostics = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-diagnostics.tsv"
+                with diagnostics.open() as handle:
+                    for row in csv.DictReader(handle, delimiter="\t"):
+                        if row["Profile"] != profile:
+                            continue
+                        proto = row["Spelling"] == "proto"
+                        key = "structured_pipeline" if proto else "structuredPipeline"
+                        valid = {key: {"pipeline": {"stages": [collection]}}}
+                        empty_pipeline = {"pipeline": {"stages": []}}
+                        fault = row["Fault"]
+                        body = {
+                            "none": valid,
+                            "nul": {key: empty_pipeline, "a\0b": 1, "zz": 2},
+                            "array": [], "number": 3, "null": None,
+                            "stage": {key: {"pipeline": {"stages": [3]}}},
+                            "member": {key: {"pipeline": {"stages": [collection, {"name": "limit", "bogus": 1}]}}},
+                            "options": {key: {**empty_pipeline, "options": 3}},
+                            "entry": {key: {**empty_pipeline, "options": {"k": 3}}},
+                            "missing": {key: {}}, "absent": {},
+                            "recorded": {**valid, "bogus": 1},
+                            "read": {key: empty_pipeline, "read_time" if proto else "readTime": "2026-01-01T00:00:00Z"},
+                        }[fault]
+                        result["diagnostic_" + fault] = request(host, "POST", path + ":executePipeline", body)
                 original = run([])
                 table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-envelope.tsv"
                 with table.open() as handle:
