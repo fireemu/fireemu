@@ -1833,7 +1833,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_edges(void) {
   CHECK(sf2_admin(&c, "GET", "/v1/projects/", NULL, "owner", NULL, &rb) == 0U);
   CHECK(sf2_admin(&c, "GET", "/v1/projects/p1/databases/", NULL, "owner", NULL, &rb) == 400U);
   CHECK(sf2_admin(&c, "POST", "/v1/projects/p1/databases:exportDocuments", NULL, "owner", "{}", &rb) == 0U);
-  CHECK(sf2_admin(&c, "POST", SF2_DBS "/(default):exportDocuments", NULL, "owner", "{}", &rb) == 501U);
+  CHECK(sf2_admin(&c, "POST", SF2_DBS "/(default):exportDocuments", NULL, "owner", "{}", &rb) == 400U);
   CHECK(sf2_admin(&c, "POST", SF2_DBS ":restore", NULL, "owner", "{}", &rb) == 501U);
   CHECK(sf2_admin(&c, "GET", SF2_DBS "/(default)/backupSchedules", NULL, "owner", NULL, &rb) == 501U);
   /* A one-byte body that does not parse is no body. */
