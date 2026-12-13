@@ -204,17 +204,7 @@ femu_conn_proto_t femu_wire_sniff_connection_proto(femu_slice_t buf) {
 /* --- DNS-Rebinding `Host` Guard (`fireemu_core_session::host_guard` exact parity) --- */
 
 static bool host_port_ok(const uint8_t *p, size_t n) {
-  if (n == 0U || n > 5U) {
-    return false;
-  }
-  uint32_t acc = 0U;
-  for (size_t i = 0U; i < n; i++) {
-    if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') {
-      return false;
-    }
-    acc = acc * 10U + (uint32_t)(p[i] - (uint8_t)'0');
-  }
-  return acc <= 65535U;
+  return femu_host_port_ok(p, n);
 }
 
 /* Strict Rust `std::net::Ipv4Addr::from_str` parser (no octal `010`, no hex `0x`, 4 decimal octets) */
@@ -326,18 +316,11 @@ static bool is_strict_ipv6(const uint8_t *p, size_t n) {
   return seen_double_colon ? (groups < 8U) : (groups == 8U);
 }
 
-static bool ends_with_cstr(const char *s, size_t slen, const char *suffix) {
-  size_t suflen = strlen(suffix);
-  if (slen < suflen) {
-    return false;
-  }
-  return memcmp(s + (slen - suflen), suffix, suflen) == 0;
-}
-
-bool femu_host_guard_admits(bool is_http2,
-                            const femu_slice_t *host_headers,
-                            size_t host_count,
-                            bool allow_single_label) {
+static bool femu_host_guard_admits_ex(bool is_http2,
+                                      const femu_slice_t *host_headers,
+                                      size_t host_count,
+                                      bool allow_single_label,
+                                      const femu_host_policy_t *policy) {
   if (is_http2 || host_count == 0U) {
     return true;
   }
@@ -384,60 +367,24 @@ bool femu_host_guard_admits(bool is_http2,
     return true;
   }
 
-  /* Strip at most one trailing dot, enforce `1..=253` bytes and `[A-Za-z0-9-_]` non-empty labels */
-  if (host_len > 0U && host_ptr[host_len - 1U] == (uint8_t)'.') {
-    host_len -= 1U;
-  }
-  if (host_len == 0U || host_len > 253U) {
-    return false;
-  }
   char lower[256];
-  bool label_empty = true;
-  bool has_dot = false;
-  for (size_t i = 0U; i < host_len; i++) {
-    uint8_t c = host_ptr[i];
-    if (c == (uint8_t)'.') {
-      if (label_empty) return false;
-      label_empty = true;
-      has_dot = true;
-      lower[i] = '.';
-    } else if ((c >= (uint8_t)'A' && c <= (uint8_t)'Z') ||
-               (c >= (uint8_t)'a' && c <= (uint8_t)'z') ||
-               (c >= (uint8_t)'0' && c <= (uint8_t)'9') ||
-               c == (uint8_t)'-' || c == (uint8_t)'_') {
-      label_empty = false;
-      lower[i] = (char)ascii_tolower(c);
-    } else {
-      return false;
-    }
-  }
-  if (label_empty) {
+  size_t lower_len = 0U;
+  if (!femu_host_normalize_name(host_ptr, host_len, lower, sizeof(lower), &lower_len)) {
     return false;
   }
-  lower[host_len] = '\0';
+  if (policy != NULL) {
+    return femu_host_policy_admits_name(policy, lower, lower_len);
+  }
+  femu_host_policy_t fallback = {0};
+  fallback.single_label = allow_single_label;
+  return femu_host_policy_admits_name(&fallback, lower, lower_len);
+}
 
-  if (host_len == 9U && memcmp(lower, "localhost", 9U) == 0) {
-    return true;
-  }
-  static const char *const kDefaultSuffixes[] = {
-      ".localhost",
-      ".internal",
-      ".firebaseio.com",
-      ".firebasedatabase.app",
-      ".cloudworkstations.dev",
-      ".test",
-      ".local",
-      ".home.arpa",
-      ".app.github.dev"};
-  for (size_t i = 0U; i < sizeof(kDefaultSuffixes) / sizeof(kDefaultSuffixes[0]); i++) {
-    if (ends_with_cstr(lower, host_len, kDefaultSuffixes[i])) {
-      return true;
-    }
-  }
-  if (allow_single_label && !has_dot) {
-    return true;
-  }
-  return false;
+bool femu_host_guard_admits(bool is_http2,
+                            const femu_slice_t *host_headers,
+                            size_t host_count,
+                            bool allow_single_label) {
+  return femu_host_guard_admits_ex(is_http2, host_headers, host_count, allow_single_label, NULL);
 }
 
 static bool is_ipv6_loopback_literal(const uint8_t *p, size_t n) {
@@ -718,11 +665,18 @@ size_t femu_http1_dechunk(femu_slice_t raw, uint8_t *dst) {
   return decoded;
 }
 
+static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
+                                                size_t max_body_bytes,
+                                                bool allow_single_label_host,
+                                                const femu_host_policy_t *host_policy,
+                                                bool accept_chunked,
+                                                femu_http1_req_t *out_req);
+
 femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
                                          size_t max_body_bytes,
                                          bool allow_single_label_host,
                                          femu_http1_req_t *out_req) {
-  return femu_http1_parse_request_ex(buf, max_body_bytes, allow_single_label_host, false, out_req);
+  return http1_parse_request_impl(buf, max_body_bytes, allow_single_label_host, NULL, false, out_req);
 }
 
 femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
@@ -730,6 +684,23 @@ femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
                                             bool allow_single_label_host,
                                             bool accept_chunked,
                                             femu_http1_req_t *out_req) {
+  return http1_parse_request_impl(buf, max_body_bytes, allow_single_label_host, NULL, accept_chunked, out_req);
+}
+
+femu_wire_err_t femu_http1_parse_request_with_policy(femu_slice_t buf,
+                                                     size_t max_body_bytes,
+                                                     const femu_host_policy_t *host_policy,
+                                                     bool accept_chunked,
+                                                     femu_http1_req_t *out_req) {
+  return http1_parse_request_impl(buf, max_body_bytes, false, host_policy, accept_chunked, out_req);
+}
+
+static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
+                                                size_t max_body_bytes,
+                                                bool allow_single_label_host,
+                                                const femu_host_policy_t *host_policy,
+                                                bool accept_chunked,
+                                                femu_http1_req_t *out_req) {
   if (out_req == NULL || (buf.len > 0U && buf.ptr == NULL)) {
     return FEMU_WIRE_ERR_INVALID_INPUT;
   }
@@ -898,7 +869,7 @@ femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
   if (out_req->http_minor == 1U && host_count == 0U) {
     return FEMU_WIRE_ERR_BAD_REQUEST;
   }
-  if (!femu_host_guard_admits(false, hosts, host_count, allow_single_label_host)) {
+  if (!femu_host_guard_admits_ex(false, hosts, host_count, allow_single_label_host, host_policy)) {
     return FEMU_WIRE_ERR_HOST_FORBIDDEN;
   }
 

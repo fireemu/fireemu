@@ -10,6 +10,7 @@
 #include "femu_scheduler_config.h"
 #include "femu_cow_btree.h"
 #include "femu_event_loop.h"
+#include "femu_host_guard.h"
 #include "femu_services.h"
 #include "femu_wire.h"
 
@@ -295,6 +296,8 @@ typedef struct {
   uint16_t bound_storage_port; /* `0` while the Storage port is not open */
   size_t storage_buffered_body_bytes;
   bool require_control_auth;
+  bool non_loopback_control_auth;
+  femu_host_policy_t host_policy;
   bool stop_requested;
   /* Set while the Functions worker is loading: the data and Functions listeners accept nothing, so no Auth
    * or Firestore request is served before Blocking Auth hooks and triggers are registered. Connections wait

@@ -756,6 +756,23 @@ static void show_schema_settings(show_document_t view, const femu_config_t *cfg)
       (void)femu_sbuf_puts(view.out, num);
       continue;
     }
+    if (strcmp(key, "network.allowNonLoopbackHosts") == 0) {
+      (void)femu_sbuf_put_byte(view.out, ',');
+      show_row(view.out, view.path, key, field->description, value ? "explicit" : "default");
+      (void)femu_sbuf_puts(view.out, cfg->allow_non_loopback_hosts ? "true}" : "false}");
+      continue;
+    }
+    if (strcmp(key, "network.allowedHosts") == 0) {
+      (void)femu_sbuf_put_byte(view.out, ',');
+      show_row(view.out, view.path, key, field->description, value ? "explicit" : "default");
+      (void)femu_sbuf_put_byte(view.out, '[');
+      for (size_t hi = 0U; hi < cfg->host_policy.count; ++hi) {
+        if (hi != 0U) (void)femu_sbuf_put_byte(view.out, ',');
+        show_string(view.out, cfg->host_policy.entries[hi].value);
+      }
+      (void)femu_sbuf_puts(view.out, "]}");
+      continue;
+    }
     const char *fallback = profile->kind == FEMU_PROFILE_STRICT && field->strict ? field->strict : field->base;
     const char *source;
     if (femu_config_show_exact(value != NULL, profile->production_exact, field->exact != NULL)) {

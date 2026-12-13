@@ -1275,20 +1275,32 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   femu_slice_t m = req->method;
   femu_slice_t p = req->path_raw;
   bool is_health = (p.len >= 8U && memcmp(p.ptr, "/health/", 8U) == 0);
+  bool is_root_get = (femu_slice_eq(m, femu_slice_from_cstr("GET")) && p.len == 1U && p.ptr[0] == (uint8_t)'/');
+  static const char k_session_prefix[] = "/v1/sessions/";
+  static const char k_resources_suffix[] = "/resources";
+  const size_t prefix_len = sizeof(k_session_prefix) - 1U;
+  const size_t suffix_len = sizeof(k_resources_suffix) - 1U;
+  bool is_resources = (p.len >= prefix_len + suffix_len && memcmp(p.ptr, k_session_prefix, prefix_len) == 0 &&
+                       memcmp(p.ptr + p.len - suffix_len, k_resources_suffix, suffix_len) == 0);
+  static const femu_http_header_t k_no_store[] = {
+      {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
+  if (srv->non_loopback_control_auth && !is_health && !is_root_get && !request_token_matches(srv, req)) {
+    static const char k_nl_token_err[] =
+        "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : network.allowNonLoopbackHosts is on, so "
+        "every control request needs Authorization: Bearer <control token> (FIREEMU_CONTROL_TOKEN in a fireemu exec "
+        "command)\"}}";
+    send_http1_slice(srv, c, 403U, "Forbidden", "application/json; charset=utf-8",
+                     is_resources ? k_no_store : NULL, is_resources ? 1U : 0U,
+                     femu_slice_from_cstr(k_nl_token_err), ka);
+    return;
+  }
   bool is_privileged = (!femu_slice_eq(m, femu_slice_from_cstr("GET")) && !is_health);
 
-  static const char k_session_prefix[] = "/v1/sessions/";
   static const char remote_publish[] = "/functions/remoteConfig:publish";
   bool remote = p.len >= sizeof(k_session_prefix) - 1U &&
                 memcmp(p.ptr, k_session_prefix, sizeof(k_session_prefix) - 1U) == 0 &&
                 femu_control_diagnostic_ends_with(p, remote_publish, sizeof(remote_publish) - 1U);
-  static const char k_resources_suffix[] = "/resources";
-  const size_t prefix_len = sizeof(k_session_prefix) - 1U;
-  const size_t suffix_len = sizeof(k_resources_suffix) - 1U;
-  if (p.len >= prefix_len + suffix_len && memcmp(p.ptr, k_session_prefix, prefix_len) == 0 &&
-      memcmp(p.ptr + p.len - suffix_len, k_resources_suffix, suffix_len) == 0) {
-    static const femu_http_header_t k_no_store[] = {
-        {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
+  if (is_resources) {
     if (!enforce_admission_with_headers(srv, c, req, srv->require_control_auth, true, k_minimal_browser_token_error,
                                         k_no_store, 1U)) return;
 
@@ -4098,6 +4110,22 @@ static bool fs_http_commit_route(femu_server_t *srv, const femu_http1_req_t *req
          femu_slice_eq(path.segments[5], femu_slice_from_cstr("documents"));
 }
 
+/* DNS-rebinding Host header refusal on HTTP/1 product listeners (reference `fireemu_core_session::host_guard`). */
+static void send_host_refusal_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
+  size_t host_count = 0U;
+  femu_slice_t host_val = femu_slice_from_bytes(NULL, 0U);
+  for (size_t i = 0U; i < req->header_count; i++) {
+    if (req->headers[i].name.len == 4U && strncasecmp((const char *)req->headers[i].name.ptr, "host", 4U) == 0) {
+      host_count++;
+      host_val = req->headers[i].value;
+    }
+  }
+  char body[768];
+  femu_host_format_refusal_json(host_val.ptr, host_val.len, host_count, body, sizeof(body));
+  send_http1_slice(srv, c, 403U, "Forbidden", "application/json; charset=utf-8", NULL, 0U,
+                   femu_slice_from_cstr(body), false);
+}
+
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->deferred_control && !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
@@ -4123,8 +4151,9 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     bool shared_storage_upload = is_st_head && srv->services.profile.storage_spill_object_bytes != 0U &&
                                  ((c->rlen >= 5U && memcmp(c->rbuf, "POST ", 5U) == 0) ||
                                   (c->rlen >= 4U && memcmp(c->rbuf, "PUT ", 4U) == 0));
-    femu_wire_err_t we = femu_http1_parse_request_ex(
-        femu_slice_from_bytes(c->rbuf, c->rlen), max_body, false, c->is_storage_port || shared_storage_upload, &req);
+    femu_wire_err_t we = femu_http1_parse_request_with_policy(
+        femu_slice_from_bytes(c->rbuf, c->rlen), max_body, &srv->host_policy,
+        c->is_storage_port || shared_storage_upload, &req);
     /* A page on another site drives no route of this server, preflight included (reference `server.rs`, `serve.rs`
      * `has_forbidden_origin`, `storage_server.rs`): 403 as soon as the header block is in, before any route and before
      * the body (no `100 Continue`, no body limit), as hyper hands the request to the reference's service first. A body
@@ -4168,9 +4197,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       break;
     }
     if (we == FEMU_WIRE_ERR_HOST_FORBIDDEN) {
-      send_http1_json(srv, c, 403U, "Forbidden",
-                      "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"Host refused as a defence against DNS rebinding\"}}",
-                      false);
+      send_host_refusal_http1(srv, c, &req);
       break;
     }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE && is_wc_head) {
@@ -4940,6 +4967,7 @@ void femu_server_destroy(femu_server_t *srv) {
   free(srv->conns);
   srv->conns = NULL;
   srv->max_conns = 0U;
+  femu_host_policy_destroy(&srv->host_policy);
   femu_fs_webchannel_destroy(srv);
   femu_sessions_destroy(srv->sessions);
   srv->sessions = NULL;

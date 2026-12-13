@@ -617,8 +617,8 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
   const femu_product_ops_t *ops = port_ops(srv, c);
   while (c->active && !c->close_after_write && pc->mode == FEMU_PRODUCT_CONN_HTTP1 && c->rlen > 0U) {
     femu_http1_req_t req;
-    femu_wire_err_t we =
-        femu_http1_parse_request_ex(femu_slice_from_bytes(c->rbuf, c->rlen), ops_max_body(srv, ops), false, true, &req);
+    femu_wire_err_t we = femu_http1_parse_request_with_policy(
+        femu_slice_from_bytes(c->rbuf, c->rlen), ops_max_body(srv, ops), &srv->host_policy, true, &req);
     /* Reference `server.rs` `answer`: a page on another site is refused before any route, the WebSocket upgrade and
      * long polling included. */
     if (req.headers_complete && origin_forbidden(&req)) {
@@ -642,10 +642,17 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
       return;
     }
     if (we == FEMU_WIRE_ERR_HOST_FORBIDDEN) {
-      refuse(srv, c, 403U, "Forbidden", "application/json; charset=utf-8",
-             "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"Host refused as a defence against DNS "
-             "rebinding\"}}",
-             false);
+      size_t hcnt = 0U;
+      femu_slice_t hval = femu_slice_from_bytes(NULL, 0U);
+      for (size_t i = 0U; i < req.header_count; i++) {
+        if (req.headers[i].name.len == 4U && strncasecmp((const char *)req.headers[i].name.ptr, "host", 4U) == 0) {
+          hcnt++;
+          hval = req.headers[i].value;
+        }
+      }
+      char hbody[768];
+      femu_host_format_refusal_json(hval.ptr, hval.len, hcnt, hbody, sizeof(hbody));
+      refuse(srv, c, 403U, "Forbidden", "application/json; charset=utf-8", hbody, false);
       return;
     }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) {

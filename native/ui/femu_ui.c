@@ -463,7 +463,13 @@ static void build_config(ui_buf_t *b, const femu_server_t *srv, const femu_json_
   put_addr(b, "functionsAddr", srv->bound_functions_port, functions);
   buf_putf(b, "\"functionsClockDate\":\"real\",\"functionsConfigured\":%s,\"functionsSource\":null,", functions ? "true" : "false");
   buf_puts(b, "\"hostingAddr\":null,\"hostingServed\":false,");
-  buf_puts(b, "\"hosts\":{\"allowNonLoopbackHosts\":false,\"allowed\":[],\"defaultNames\":[\"localhost\"],"
+  buf_putf(b, "\"hosts\":{\"allowNonLoopbackHosts\":%s,\"allowed\":[",
+           srv->host_policy.single_label ? "true" : "false");
+  for (size_t hi = 0U; hi < srv->host_policy.count; hi++) {
+    if (hi != 0U) buf_puts(b, ",");
+    buf_json_str(b, femu_slice_from_cstr(srv->host_policy.entries[hi].value));
+  }
+  buf_puts(b, "],\"defaultNames\":[\"localhost\"],"
               "\"defaultSuffixes\":[\".localhost\",\".internal\",\".firebaseio.com\",\".firebasedatabase.app\","
               "\".cloudworkstations.dev\",\".test\",\".local\",\".home.arpa\",\".app.github.dev\"]},");
   put_addr(b, "httpAddr", srv->bound_http_port, true);

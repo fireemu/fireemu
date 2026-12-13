@@ -312,7 +312,6 @@ static const char *const k_remote_config_keys[] = {"updateUser"};
 /* In the reference's reading order around the sections this build reads. */
 static const cfg_section_t k_sections_before_firestore[] = {
     {"limits", k_limits_keys, COUNT_OF(k_limits_keys)},
-    {"network", k_network_keys, COUNT_OF(k_network_keys)},
 };
 static const cfg_section_t k_sections_after_functions[] = {
     {"eventarc", k_eventarc_keys, COUNT_OF(k_eventarc_keys)},
@@ -2807,6 +2806,55 @@ static bool config_accepts_schema(femu_slice_t url) {
   return femu_config_release_number(url.ptr + prefix + 1U, url.len - prefix - suffix - 1U);
 }
 
+static bool read_network(cfg_ctx_t *c, const femu_json_val_t *root) {
+  const femu_json_val_t *net = member(root, "network");
+  if (net == NULL) return true;
+  if (net->kind != FEMU_JSON_OBJECT) {
+    return cfg_fail(c, "network must be an object");
+  }
+  if (!check_known(c, "network", net, k_network_keys, COUNT_OF(k_network_keys))) return false;
+  const femu_json_val_t *allow_nl = member(net, "allowNonLoopbackHosts");
+  if (allow_nl != NULL) {
+    if (allow_nl->kind != FEMU_JSON_BOOL) {
+      return cfg_fail(c, "network.allowNonLoopbackHosts must be a boolean");
+    }
+    c->cfg->allow_non_loopback_hosts = allow_nl->u.bool_val;
+    c->cfg->host_policy.single_label = allow_nl->u.bool_val;
+  }
+  const femu_json_val_t *ah = member(net, "allowedHosts");
+  if (ah != NULL) {
+    if (ah->kind != FEMU_JSON_ARRAY) {
+      return cfg_fail(c, "network.allowedHosts must be an array of strings");
+    }
+    c->cfg->host_policy.count = 0U;
+    for (size_t i = 0U; i < ah->u.array_val.count; i++) {
+      const femu_json_val_t *item = &ah->u.array_val.items[i];
+      if (item->kind != FEMU_JSON_STRING) {
+        return cfg_fail(c, "network.allowedHosts[%zu] must be a string", i);
+      }
+      femu_host_entry_t entry;
+      femu_host_parse_err_t perr = femu_host_parse_entry(item->u.str_val.ptr, item->u.str_val.len, &entry);
+      if (perr != FEMU_HOST_PARSE_OK) {
+        char quoted[160];
+        debug_quote(item->u.str_val, quoted, sizeof(quoted));
+        if (perr == FEMU_HOST_PARSE_ERR_IP) {
+          return cfg_fail(c, "network.allowedHosts[%zu]: %s is an IP address: every IP address is already admitted", i,
+                          quoted);
+        }
+        return cfg_fail(c,
+                        "network.allowedHosts[%zu]: %s is not a host name: write a name without scheme, port or path "
+                        "(letters, digits, '-', '_' and '.'), a name with a leading '.' for a domain and its "
+                        "subdomains, or \"*\"",
+                        i, quoted);
+      }
+      if (!femu_host_policy_push(&c->cfg->host_policy, &entry)) {
+        return cfg_fail(c, "out of memory");
+      }
+    }
+  }
+  return true;
+}
+
 static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
   if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
   for (size_t i = 0U; i < root->u.object_val.count; i++) {
@@ -2830,6 +2878,7 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
   for (size_t i = 0U; i < COUNT_OF(k_sections_before_firestore); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_before_firestore[i])) return false;
   }
+  if (!read_network(c, root)) return false;
   if (!read_firestore(c, root) || !read_projects(c, root)) return false;
   if (!read_daemon(c, root) || !read_rules(c, root) || !read_storage(c, root) || !read_functions(c, root) ||
       !read_events(c, root)) return false;
@@ -2888,6 +2937,7 @@ void femu_config_destroy(femu_config_t *cfg) {
   cfg->appcheck_json = NULL;
   femu_storage_settings_free(cfg->storage_settings);
   cfg->storage_settings = NULL;
+  femu_host_policy_destroy(&cfg->host_policy);
   if (cfg->auth_arena != NULL) {
     femu_arena_destroy(cfg->auth_arena);
     free(cfg->auth_arena);

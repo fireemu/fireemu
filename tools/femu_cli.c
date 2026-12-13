@@ -1763,6 +1763,16 @@ static int cmd_up(int argc, char **argv) {
   }
   srv.services.auth_log_action_codes_active = srv.services.profile.auth_log_action_codes && !log_quiet;
   srv.services.rules_denial_log_active = srv.services.profile.rules_denial_log && !log_quiet;
+  if (owned.has_config) {
+    srv.non_loopback_control_auth = owned.config.allow_non_loopback_hosts;
+    if (!femu_host_policy_clone(&srv.host_policy, &owned.config.host_policy)) {
+      if (destination.parent >= 0) (void)close(destination.parent);
+      femu_server_destroy(&srv);
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 1;
+    }
+  }
   if (!up_declare_firebase_json(&srv, &owned)) {
     if (destination.parent >= 0) (void)close(destination.parent);
     femu_server_destroy(&srv);
