@@ -14,6 +14,7 @@
 #include "femu_cli_port_parser.h"
 #include "femu_cli_only.h"
 #include "femu_config_port_source.h"
+#include "femu_auth_signin_config.h"
 #include "femu_config.h"
 #include "femu_config_show.h"
 #include "femu_storage_config.h"
@@ -1663,6 +1664,18 @@ static int cmd_up(int argc, char **argv) {
         fprintf(stderr, "note: femu_cli opens the %s port but does not implement the product yet (every request is "
                         "answered 501)\n",
                 femu_product_name((femu_product_id_t)id));
+      }
+    }
+  }
+
+  if (cfg.profile->auth_signin_test_phones_present) {
+    for (uint8_t i = 0U; i < cfg.profile->auth_signin_test_phone_count; i++) {
+      const char *num = cfg.profile->auth_signin_test_phones[i].phone;
+      if (!femu_auth_e164_runtime_valid((const uint8_t *)num, strlen(num))) {
+        fprintf(stderr, "error: auth.signIn: InvalidPhoneNumber\n");
+        free(appcheck_config);
+        up_owned_free(&owned);
+        return 1;
       }
     }
   }
