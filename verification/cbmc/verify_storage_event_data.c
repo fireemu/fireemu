@@ -24,6 +24,9 @@ void proof_storage_event_data(void) {
   size_t patched_length = text ? length : 0U;
   bool marker = femu_storage_empty_header(false, gcs, text, patched_length);
   assert(femu_storage_event_text(marker, patched_length) == (text && (gcs || length != 0U)));
+  bool upload_marker = femu_storage_empty_header(false, true, text, patched_length);
+  assert(femu_storage_event_text(upload_marker, patched_length) == text);
+  assert(femu_storage_event_default_disposition(upload_marker, patched_length) == !text);
   if (length != 0U || declared_empty) assert(!fill);
   else assert(fill);
 }

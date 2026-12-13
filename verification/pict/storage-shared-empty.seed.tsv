@@ -1,0 +1,10 @@
+Profile	Upload	Initial	Patch	Remove
+strict	dedicated	empty	keep	shared
+strict	dedicated	empty	clear	dedicated
+strict	dedicated	text	empty	shared
+strict	multipart	empty	keep	dedicated
+strict	resumable	empty	keep	shared
+emulator	multipart	empty	clear	shared
+emulator	resumable	empty	text	dedicated
+strict	fbMultipart	empty	keep	shared
+emulator	fbResumable	empty	keep	dedicated
