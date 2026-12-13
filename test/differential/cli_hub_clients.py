@@ -60,11 +60,15 @@ def compare(root, server):
                 server.discovery = []
             run = subprocess.run([binary] + args, cwd=root, env=dict(os.environ, TMPDIR=str(root)),
                                  capture_output=True, timeout=10)
-            if server and (args[0] == "env" or args[:2] == ["emulators:export", ""]):
+            if server and (args[0] == "env" or (args[0] == "emulators:export" and expected == 1)):
                 assert not server.discovery and not server.calls, (binary, args, server.discovery, server.calls)
             stderr = run.stderr
             if diagnostic:
-                assert diagnostic in stderr and b"firebase.json" in stderr and not run.stdout, (binary, run)
+                assert diagnostic in stderr, (binary, run)
+                if expected:
+                    assert not run.stdout, (binary, run)
+                    if args[0] == "env":
+                        assert b"firebase.json" in stderr, (binary, run)
                 stderr = diagnostic
             results.append((run.returncode, run.stdout, stderr, list(server.calls) if server else []))
         assert results[0] == results[1] and results[0][0] == expected, (args, results)
@@ -91,11 +95,18 @@ def compare(root, server):
     environment = locator.pop("fireemuEnvironment")
     check(["env"], True, 1)
     locator["fireemuEnvironment"] = environment
+    (root / "broken").symlink_to("absent")
+    (root / "regular").touch()
+    check(["emulators:export", "broken/out"], True, 1, b"symlink")
+    check(["emulators:export", "regular/out"], True, 1, b"not a directory")
     config = root / "fireemu.json"
     config.write_text('{"schemaVersion":1,"daemon":{"authProject":"from-config"}}')
     config.chmod(0o664)
     file.unlink(missing_ok=True)
     file = root / "hub-from-config.json"
+    check(["env"], True, 0)
+    config.rename(root / "trusted.json")
+    config.symlink_to("trusted.json")
     check(["env"], True, 0)
     check(["env"], False, 1)
     file = root / "hub-demo-app.json"
@@ -104,8 +115,23 @@ def compare(root, server):
     check(["env"], True, 1, b"cannot read")
     firebase.write_text("{")
     check(["env"], True, 1, b"does not parse")
+    firebase.write_text('{"daemon":{}}')
+    check(["env"], True, 1, b"daemon requires")
+    sibling = root / "sibling"
+    sibling.mkdir()
+    (sibling / "firebase.json").write_text("{}")
+    (sibling / ".firebaserc").write_text('{"projects":{"default":"wrong"}}')
+    sibling.chmod(0o777)
+    config.write_text('{"schemaVersion":1,"firebaseJson":"sibling/firebase.json"}')
+    check(["env"], True, 0, b"written by any user")
     config.unlink()
+    check(["env"], True, 1, b"daemon requires")
+    firebase.write_text("{")
     check(["env"], True, 1, b"does not parse")
+    firebase.write_text('{"auth":{"enabled":false}}')
+    check(["env"], True, 1, b"auth.enabled requires")
+    firebase.write_text('{"auth":{"providers":{}}}')
+    check(["env"], True, 0)
     firebase.write_text("{}")
     check(["env"], True, 0)
     firebase.unlink()

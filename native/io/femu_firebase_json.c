@@ -303,14 +303,24 @@ static void fbj_discovery_warning(const char *directory, uint32_t action) {
 
 /* Match config_discovery::open. Follow ordinary links, inspect the opened handle and keep it for the read. */
 static FILE *fbj_open_project_file(const char *path, bool discovered) {
-  char cwd[PATH_MAX];
-  struct stat directory, file;
-  bool inspected = discovered && stat(".", &directory) == 0;
-  bool writable = inspected && (directory.st_mode & S_IWOTH) != 0;
-  if (discovered && (getcwd(cwd, sizeof(cwd)) == NULL || femu_utf8_has_control_char(femu_slice_from_cstr(cwd)))) {
+  char cwd[FEMU_FIREBASE_JSON_MAX_PATH + 1U];
+  const char *slash = strrchr(path, '/');
+  size_t n = slash == path ? 1U : slash ? (size_t)(slash - path) : 0U;
+  if (n >= sizeof(cwd)) return NULL;
+  if (n) {
+    memcpy(cwd, path, n);
+    cwd[n] = 0;
+  } else {
     strcpy(cwd, ".");
   }
-  if (writable) fbj_discovery_warning(cwd, FEMU_PROJECT_FILE_ABSENT);
+  struct stat directory, file;
+  bool inspected = discovered && stat(cwd, &directory) == 0;
+  bool writable = inspected && (directory.st_mode & S_IWOTH) != 0;
+  bool working = strcmp(cwd, ".") == 0;
+  if (discovered && ((working && !getcwd(cwd, sizeof(cwd))) || femu_utf8_has_control_char(femu_slice_from_cstr(cwd)))) {
+    strcpy(cwd, ".");
+  }
+  if (writable && working) fbj_discovery_warning(cwd, FEMU_PROJECT_FILE_ABSENT);
   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
   if (fd < 0) return NULL;
   bool regular = fstat(fd, &file) == 0 && S_ISREG(file.st_mode);
@@ -582,6 +592,30 @@ void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_fl
   *dedicated = true;
 }
 
+/* Rust treats auth.providers as deployment data when schemaVersion is absent. */
+static bool fbj_check_keys(fbj_ctx_t *c, const femu_json_val_t *root, const char *label) {
+  static const char *const keys[] = {
+    "firebaseJson", "profile", "productionExact", "bind", "projects", "limits", "rules",
+    "appCheck", "events", "eventarc", "scheduler", "trace", "daemon"};
+  static const char *const auth_keys[] = {
+    "enabled", "apiKeys", "requireClientApiKey", "projectIssuer", "idTokenSigning", "customTokenSigners",
+    "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "idpSigners", "idpAssertions", "totp", "mfa",
+    "authorizedDomains", "multiTenant", "tenants", "tenantIdFormat", "secretMaterialization",
+    "forwardInboundCredentials", "improvedEmailPrivacy", "logActionCodes", "passwordPolicy",
+    "passwordPolicyOverrides", "signIn", "client", "configOverrides", "blockingFunctions", "quota",
+    "quotaSimulation"};
+  const femu_json_val_t *auth = fbj_member(root, "auth");
+  const char *key = NULL, *prefix = "";
+  for (size_t i = 0; !key && i < sizeof(keys) / sizeof(keys[0]); ++i)
+    if (fbj_member(root, keys[i])) key = keys[i];
+  if (!key && auth && auth->kind == FEMU_JSON_OBJECT) {
+    prefix = "auth.";
+    for (size_t i = 0; !key && i < sizeof(auth_keys) / sizeof(auth_keys[0]); ++i)
+      if (fbj_member(auth, auth_keys[i])) key = auth_keys[i];
+  }
+  return !key || fbj_fail(c, "%s: %s%s requires a fireemu canonical configuration; add \"schemaVersion\": 1 and pass it with --config", label, prefix, key);
+}
+
 static bool fbj_parse(bool allow, femu_slice_t text, const char *label, const char *base_dir,
                       femu_firebase_json_t *out, femu_firebase_json_note_fn_t note, void *note_ctx,
                       char *err, size_t err_cap) {
@@ -607,7 +641,7 @@ static bool fbj_parse(bool allow, femu_slice_t text, const char *label, const ch
   } else if (root.kind != FEMU_JSON_OBJECT) {
     ok = fbj_fail(&c, "%s: firebase.json must be an object", label);
   } else {
-    ok = fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
+    ok = fbj_check_keys(&c, &root, label) && fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
          fbj_functions(&c, fbj_member(&root, "functions")) &&
          fbj_emulators(&c, fbj_member(&root, "emulators"), allow);
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {

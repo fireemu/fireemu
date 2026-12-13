@@ -73,37 +73,86 @@ static char *quote(client_t *c, const char *s) {
   return format(c, "%.*s", (int)out.len, (const char *)out.ptr);
 }
 
-static bool trusted(const char *path, bool directory) {
-  struct stat st;
-  return lstat(path, &st) == 0 && (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)) &&
-         st.st_uid == geteuid() && !(st.st_mode & S_IWOTH);
+static bool trusted(const struct stat *st, bool working) {
+  return (working || st->st_uid == geteuid() || st->st_uid == 0) && !(st->st_mode & S_IWOTH);
+}
+
+static int open_candidate(const char *path, struct stat *st) {
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+  if (fd >= 0 && (fstat(fd, st) || !S_ISREG(st->st_mode))) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+/* Keep the inspected descriptor until the read completes. A refused regular file ends discovery. */
+static int discover(client_t *c, char *dir, const char **config, const char **firebase) {
+  struct stat st, json_st;
+  bool working = true;
+  while (!stat(dir, &st) && S_ISDIR(st.st_mode) && trusted(&st, working)) {
+    if (working) {
+      int toml = open_candidate("fireemu.toml", &st);
+      int json = open_candidate("fireemu.json", &json_st);
+      if (toml >= 0 && json >= 0) {
+        close(toml);
+        close(json);
+        return -2;
+      }
+      if (toml >= 0 || json >= 0) {
+        int fd = toml >= 0 ? toml : json;
+        if (!trusted(toml >= 0 ? &st : &json_st, false)) {
+          close(fd);
+          return -1;
+        }
+        *config = toml >= 0 ? "fireemu.toml" : "fireemu.json";
+        return fd;
+      }
+    }
+    char *candidate = format(c, "%s/firebase.json", dir);
+    if (!candidate) return -3;
+    int fd = open_candidate(candidate, &st);
+    if (fd >= 0) {
+      if (!trusted(&st, false)) {
+        close(fd);
+        return -1;
+      }
+      *firebase = candidate;
+      return fd;
+    }
+    char *slash = strrchr(dir, '/');
+    if (!slash || slash == dir) break;
+    *slash = 0;
+    working = false;
+  }
+  return -1;
 }
 
 static int resolve(client_t *c, const char *requested) {
   char dir[PATH_MAX], err[1400] = {0};
   if (!getcwd(dir, sizeof(dir))) return error(1, "cannot determine working directory");
   const char *config = NULL, *firebase = NULL;
-  if (trusted(dir, true)) {
-    if (trusted("fireemu.toml", false)) config = "fireemu.toml";
-    if (trusted("fireemu.json", false)) {
-      if (config) return error(1, "both fireemu.toml and fireemu.json exist; remove one or select a file with --config");
-      config = "fireemu.json";
+  int input = discover(c, dir, &config, &firebase);
+  if (input == -2) return error(1, "both fireemu.toml and fireemu.json exist; remove one or select a file with --config");
+  if (input == -3) return error(1, "out of memory");
+  femu_slice_t text = {0};
+  if (input >= 0) {
+    size_t cap = (config ? FEMU_CONFIG_MAX_BYTES : FEMU_FIREBASE_JSON_MAX_BYTES) + 1U;
+    uint8_t *buf = femu_arena_alloc(&c->arena, cap);
+    FILE *fp = fdopen(input, "rb");
+    if (!fp) {
+      close(input);
+      return error(1, "cannot open configuration stream");
     }
-    while (!config && trusted(dir, true)) {
-      char *candidate = format(c, "%s/firebase.json", dir);
-      if (!candidate) return error(1, "out of memory");
-      if (trusted(candidate, false)) {
-        firebase = candidate;
-        break;
-      }
-      char *slash = strrchr(dir, '/');
-      if (!slash || slash == dir) break;
-      *slash = 0;
-    }
+    size_t n = buf ? fread(buf, 1, cap, fp) : 0;
+    bool failed = ferror(fp) != 0;
+    fclose(fp);
+    if (!buf || failed) return error(1, "%s", buf ? "cannot read configuration" : "out of memory");
+    text = femu_slice_from_bytes(buf, n);
   }
   femu_config_t *cfg = calloc(1, sizeof(*cfg));
   if (!cfg) return error(1, "out of memory");
-  bool ok = !config || femu_config_load_cli(config, cfg, NULL, NULL, NULL, NULL);
+  bool ok = !config || femu_config_parse(text, !strcmp(config, "fireemu.toml"), config, cfg, NULL, NULL, err, sizeof(err));
   if (ok && cfg->firebase_json[0]) firebase = cfg->firebase_json;
   femu_firebase_json_t *fb = NULL;
   if (ok && firebase) {
@@ -111,6 +160,8 @@ static int resolve(client_t *c, const char *requested) {
     if (!fb) {
       snprintf(err, sizeof(err), "out of memory");
       ok = false;
+    } else if (!config) {
+      ok = femu_firebase_json_parse(text, firebase, dir, fb, NULL, NULL, err, sizeof(err));
     } else {
       ok = femu_firebase_json_load_network(firebase, cfg->allow_non_loopback_hosts, fb, NULL, NULL, err, sizeof(err));
     }
@@ -126,6 +177,13 @@ static int resolve(client_t *c, const char *requested) {
   if (!ok) return *err ? error(1, "%s", err) : 1;
   if (strchr(c->project, '/')) return error(1, "invalid project id");
   const char *tmp = getenv("TMPDIR");
+#ifdef __APPLE__
+  char user_tmp[PATH_MAX];
+  if (!tmp) {
+    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, user_tmp, sizeof(user_tmp));
+    if (n && n <= sizeof(user_tmp)) tmp = user_tmp;
+  }
+#endif
   if (!tmp || !*tmp) tmp = "/tmp";
   char *path = format(c, "%s%shub-%s.json", tmp, tmp[strlen(tmp)-1] == '/' ? "" : "/", c->project);
   if (!path) return error(1, "out of memory");
@@ -327,7 +385,7 @@ static int environment(client_t *c, bool json, bool shell) {
   if (fclose(stream)) ok = false;
   int rc = 0;
   if (!ok) rc = error(1, "out of memory");
-  else if (length && fwrite(output, 1, length, stdout) != length) rc = error(1, "cannot write environment");
+  else if ((length && fwrite(output, 1, length, stdout) != length) || fflush(stdout) == EOF) rc = error(1, "cannot write environment");
   free(output);
   return rc;
 }
@@ -380,6 +438,21 @@ static int clock_args(client_t *c, const char *action, const char *value, bool b
 }
 
 static int check_destination(const char *path) {
+  char parent[PATH_MAX];
+  if (strlen(path) >= sizeof(parent)) return error(1, "export path is too long");
+  strcpy(parent, path);
+  for (char *slash = parent + 1; (slash = strchr(slash, '/')) != NULL; ++slash) {
+    *slash = 0;
+    struct stat component;
+    if (lstat(parent, &component)) {
+      if (errno != ENOENT) return error(1, "cannot inspect %s: %s", parent, strerror(errno));
+    } else {
+      if (S_ISLNK(component.st_mode) && stat(parent, &component))
+        return error(1, "cannot follow export parent symlink %s: %s", parent, strerror(errno));
+      if (!S_ISDIR(component.st_mode)) return error(1, "the export parent %s is not a directory", parent);
+    }
+    *slash = '/';
+  }
   int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return errno == ENOENT ? 0 : error(1, "cannot inspect %s: %s", path, strerror(errno));
   DIR *dir = fdopendir(fd);
