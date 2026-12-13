@@ -143,6 +143,7 @@ typedef struct {
   femu_task_name_reuse_t functions_task_name_reuse;
   femu_appcheck_debug_tokens_t appcheck_debug_tokens;
   bool auth_improved_email_privacy;
+  bool auth_require_client_api_key;
   femu_tristate_t auth_duplicate_emails_configured;
   femu_tristate_t auth_signin_email_enabled;
   femu_tristate_t auth_signin_password_required;

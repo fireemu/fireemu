@@ -8610,9 +8610,35 @@ static bool auth_is_project_route(const femu_rest_path_t *rp) {
          femu_slice_eq(s[2], femu_slice_from_cstr("projects"));
 }
 
-/* The API key a request names (`query_selectors_reading`: `key` or `apiKey`, once, with a value); none when it names
- * none, or names one in a way production refuses. */
-static bool auth_request_api_key(const femu_qparams_t *qp, femu_slice_t *out_key) {
+/* The API key a request names (`query_selectors_reading`: `key` or `apiKey`, once, with a value), scanning the full
+ * raw query string so queries with >32 parameters still find `key=` and malformed percent-encodings are rejected. */
+static bool auth_request_api_key_raw(const femu_http1_req_t *req, const femu_qparams_t *qp, femu_arena_t *arena,
+                                     femu_slice_t *out_key) {
+  if (req != NULL && req->query_raw.len > 0U) {
+    bool found = false;
+    size_t pos = 0U;
+    while (pos < req->query_raw.len) {
+      size_t amp = pos;
+      while (amp < req->query_raw.len && req->query_raw.ptr[amp] != '&') amp++;
+      size_t eq = pos;
+      while (eq < amp && req->query_raw.ptr[eq] != '=') eq++;
+      femu_slice_t raw_k = femu_slice_from_bytes(req->query_raw.ptr + pos, eq - pos);
+      femu_slice_t dec_k;
+      if (!femu_svc_percent_decode_ex(raw_k, true, arena, &dec_k)) {
+        dec_k = raw_k;
+      }
+      if (femu_slice_eq(dec_k, femu_slice_from_cstr("key")) || femu_slice_eq(dec_k, femu_slice_from_cstr("apiKey"))) {
+        if (found || eq >= amp) return false;
+        femu_slice_t raw_v = femu_slice_from_bytes(req->query_raw.ptr + eq + 1U, amp - (eq + 1U));
+        femu_slice_t dec_v;
+        if (!femu_svc_percent_decode_ex(raw_v, true, arena, &dec_v) || dec_v.len == 0U) return false;
+        *out_key = dec_v;
+        found = true;
+      }
+      pos = amp < req->query_raw.len ? amp + 1U : amp;
+    }
+    return found;
+  }
   bool found = false;
   for (size_t i = 0U; qp != NULL && i < qp->count; i++) {
     if (!femu_slice_eq(qp->keys[i], femu_slice_from_cstr("key")) && !femu_slice_eq(qp->keys[i], femu_slice_from_cstr("apiKey"))) {
@@ -8625,7 +8651,7 @@ static bool auth_request_api_key(const femu_qparams_t *qp, femu_slice_t *out_key
   return found;
 }
 
-static bool auth_header_present(const femu_http1_req_t *req, const char *lower_name) {
+static bool auth_header_value(const femu_http1_req_t *req, const char *lower_name, femu_slice_t *out_val) {
   size_t n = strlen(lower_name);
   for (size_t i = 0U; i < req->header_count; i++) {
     femu_slice_t name = req->headers[i].name;
@@ -8635,9 +8661,16 @@ static bool auth_header_present(const femu_http1_req_t *req, const char *lower_n
       if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch + ('a' - 'A'));
       same = ch == (uint8_t)lower_name[k];
     }
-    if (same) return true;
+    if (same) {
+      if (out_val != NULL) *out_val = req->headers[i].value;
+      return true;
+    }
   }
   return false;
+}
+
+static bool auth_header_present(const femu_http1_req_t *req, const char *lower_name) {
+  return auth_header_value(req, lower_name, NULL);
 }
 
 /* `unregistered_caller` (identity_toolkit.rs 1722); Secure Token's has no `errors` (`secure_token_error_shape`). */
@@ -8665,6 +8698,25 @@ static bool auth_reply_unregistered(femu_arena_t *arena,
   *out_status = 403U;
   *out_reason = "Forbidden";
   *out_content_type = "application/json";
+  return true;
+}
+
+/* `ClientApiKeyPolicy::EmulatorRequired` (identity_toolkit.rs 5451-5463): official Auth emulator 403, always
+ * including the `errors` list even on Secure Token. */
+static bool auth_reply_emulator_missing_api_key(femu_arena_t *arena,
+                                                uint16_t *out_status,
+                                                const char **out_reason,
+                                                const char **out_content_type,
+                                                femu_slice_t *out_body) {
+  static const char kBody[] =
+      "{\"error\":{\"code\":403,\"message\":\"The request is missing a valid API key.\","
+      "\"errors\":[{\"message\":\"The request is missing a valid API key.\",\"reason\":\"forbidden\","
+      "\"domain\":\"global\"}],\"status\":\"PERMISSION_DENIED\"}}";
+  (void)arena;
+  *out_status = 403U;
+  *out_reason = "Forbidden";
+  *out_content_type = "application/json";
+  *out_body = femu_slice_from_cstr(kBody);
   return true;
 }
 
@@ -8700,6 +8752,78 @@ static bool auth_reply_invalid_api_key(femu_arena_t *arena,
   return true;
 }
 
+#define AUTH_STRICT_MAX_BODY_BYTES (256U * 1024U)
+
+/* Pre-check body size (413) and JSON syntax (400) before the emulator missing-API-key 403, matching Rust server.rs. */
+static bool auth_emulator_body_refused(const femu_http1_req_t *req,
+                                       const femu_rest_path_t *rp,
+                                       femu_arena_t *arena,
+                                       uint16_t *out_status,
+                                       const char **out_reason,
+                                       const char **out_content_type,
+                                       femu_slice_t *out_body) {
+  if (req->body.len > AUTH_STRICT_MAX_BODY_BYTES) {
+    *out_status = 413U;
+    *out_reason = "Payload Too Large";
+    *out_content_type = "application/json";
+    *out_body = femu_slice_from_cstr("{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}");
+    return true;
+  }
+  if (req->body.len == 0U) return false;
+  femu_slice_t ct = femu_slice_from_bytes(NULL, 0U);
+  if (auth_header_value(req, "content-type", &ct) && ct.len >= 33U &&
+      strncasecmp((const char *)ct.ptr, "application/x-www-form-urlencoded", 33U) == 0) {
+    return false;
+  }
+  femu_json_val_t parsed;
+  if (femu_json_parse(req->body, arena, &parsed) == FEMU_JSON_OK) return false;
+  bool is_v2 = rp->segment_count >= 2U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
+               (femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v2")) ||
+                (rp->segment_count >= 3U && femu_slice_eq(rp->segments[1], femu_slice_from_cstr("admin")) &&
+                 femu_slice_eq(rp->segments[2], femu_slice_from_cstr("v2"))));
+  *out_status = 400U;
+  *out_reason = "Bad Request";
+  *out_content_type = "application/json";
+  *out_body = femu_slice_from_cstr(
+      is_v2 ? "{\"error\":{\"code\":400,\"message\":\"Invalid JSON payload received.\",\"status\":\"INVALID_ARGUMENT\"}}"
+            : "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}");
+  return true;
+}
+
+bool femu_auth_preflight_emulator_api_key(const femu_services_t *svc,
+                                          const femu_http1_req_t *req,
+                                          const femu_rest_path_t *rp,
+                                          const femu_qparams_t *qp,
+                                          femu_arena_t *arena,
+                                          uint16_t *out_status,
+                                          const char **out_reason,
+                                          const char **out_content_type,
+                                          femu_slice_t *out_body) {
+  if (svc->profile.kind != FEMU_PROFILE_EMULATOR || !svc->profile.auth_require_client_api_key) return false;
+  if (auth_api_service(rp) == NULL || !auth_is_end_user_route(rp)) return false;
+  if (auth_header_present(req, "authorization")) return false;
+  femu_slice_t key = femu_slice_from_bytes(NULL, 0U);
+  bool has_key = auth_request_api_key_raw(req, qp, arena, &key);
+  if (!has_key) {
+    femu_slice_t hdr_key = femu_slice_from_bytes(NULL, 0U);
+    if (auth_header_value(req, "x-goog-api-key", &hdr_key) && hdr_key.len > 0U) {
+      key = hdr_key;
+      has_key = true;
+    }
+  }
+  if (has_key) {
+    if (svc->profile.auth_api_key_count == 0U) return false;
+    for (size_t i = 0U; i < svc->profile.auth_api_key_count; i++) {
+      if (femu_slice_eq(svc->profile.auth_api_keys[i], key)) return false;
+    }
+    if (auth_project_api_key_registered(svc, key)) return false;
+    if (auth_emulator_body_refused(req, rp, arena, AUTH_OUT)) return true;
+    return auth_reply_invalid_api_key(arena, auth_api_service(rp), AUTH_OUT);
+  }
+  if (auth_emulator_body_refused(req, rp, arena, AUTH_OUT)) return true;
+  return auth_reply_emulator_missing_api_key(arena, AUTH_OUT);
+}
+
 /* The caller's identity, before any route reads the request (`handle` 4370-4388): under strict an end-user route
  * without a credential needs an API key (`caller_identity_check`), and a key the configuration did not declare is
  * refused in every profile when it declared any (`declared_api_key_check`). `true` when it answered. */
@@ -8716,10 +8840,22 @@ static bool auth_refuse_caller(const femu_services_t *svc,
   const char *service = auth_api_service(rp);
   if (service == NULL) return false;
   femu_slice_t key = femu_slice_from_bytes(NULL, 0U);
-  bool has_key = auth_request_api_key(qp, &key);
+  bool has_key = auth_request_api_key_raw(req, qp, arena, &key);
+  if (!has_key && svc->profile.kind == FEMU_PROFILE_EMULATOR && !auth_header_present(req, "authorization")) {
+    femu_slice_t hdr_key = femu_slice_from_bytes(NULL, 0U);
+    if (auth_header_value(req, "x-goog-api-key", &hdr_key) && hdr_key.len > 0U) {
+      key = hdr_key;
+      has_key = true;
+    }
+  }
   if (svc->profile.kind == FEMU_PROFILE_STRICT && !has_key && !auth_header_present(req, "authorization") &&
       auth_is_end_user_route(rp)) {
     return auth_reply_unregistered(arena, strcmp(service, "securetoken.googleapis.com") != 0, AUTH_OUT);
+  }
+  if (svc->profile.kind == FEMU_PROFILE_EMULATOR && svc->profile.auth_require_client_api_key && !has_key &&
+      !auth_header_present(req, "authorization") && auth_is_end_user_route(rp)) {
+    if (auth_emulator_body_refused(req, rp, arena, AUTH_OUT)) return true;
+    return auth_reply_emulator_missing_api_key(arena, AUTH_OUT);
   }
   /* An administrative route without an `Authorization` header answers by what the request still carries
    * (`caller_identity_check` 5418-5465, `admin_request_guard` 1735-1752): session management refuses a key in
@@ -8782,7 +8918,7 @@ static bool auth_dispatch_in_project(femu_services_t *svc,
                                      const char **out_content_type,
                                      femu_slice_t *out_body);
 
-#define AUTH_STRICT_MAX_BODY_BYTES (256U * 1024U)
+/* Body size cap defined above (`AUTH_STRICT_MAX_BODY_BYTES`). */
 
 /* Whether the path is Firestore REST's (`v1/projects/{p}/databases/{d}/documents...`), the one service answered after
  * Auth on this port (`femu_services_dispatch_http1` step 5). Auth's body bound is the Auth server's alone (reference

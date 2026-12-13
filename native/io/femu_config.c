@@ -1501,6 +1501,11 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
       return cfg_fail(c, "unknown auth.idTokenSigning %s", quoted);
     }
   }
+  const femu_json_val_t *req_key = member(a, "requireClientApiKey");
+  if (req_key != NULL) {
+    if (req_key->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.requireClientApiKey must be a boolean");
+    p->auth_require_client_api_key = req_key->u.bool_val;
+  }
   const femu_json_val_t *keys = member(a, "apiKeys");
   if (keys != NULL && !read_auth_api_keys(c, keys)) return false;
   const femu_json_val_t *allow_custom = member(a, "allowUnsignedCustomTokens");
@@ -1545,9 +1550,9 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
     }
     p->auth_authorized_domains_present = true;
   }
-  static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "apiKeys", "allowUnsignedCustomTokens",
-                                       "allowUnsignedIdTokens", "customTokenSigners", "idpSigners", "idpAssertions",
-                                       "signIn", "client", "mfa", "authorizedDomains"};
+  static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
+                                       "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "customTokenSigners",
+                                       "idpSigners", "idpAssertions", "signIn", "client", "mfa", "authorizedDomains"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }
