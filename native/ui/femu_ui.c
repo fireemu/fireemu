@@ -3,6 +3,7 @@
 
 #include "femu_ui.h"
 #include "femu_hosting.h"
+#include "femu_remote_config.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -511,7 +512,7 @@ static void build_config(ui_buf_t *b, const femu_server_t *srv, const femu_json_
   buf_json_str(b, femu_slice_from_cstr(srv->project_id));
   buf_puts(b, ",");
   put_addr(b, "pubsubAddr", srv->bind_hosts.pubsub, pubsub_port, pubsub_port != 0U);
-  buf_putf(b, "\"pubsubEnabled\":%s,\"remoteConfigEnabled\":false,\"rulesEnforced\":true,\"sessions\":",
+  buf_putf(b, "\"pubsubEnabled\":%s,\"remoteConfigEnabled\":true,\"rulesEnforced\":true,\"sessions\":",
            pubsub_port != 0U ? "true" : "false");
   put_sessions(b, srv, sessions);
   buf_puts(b, ",");
@@ -2636,7 +2637,20 @@ static femu_product_verdict_t route_api(femu_server_t *srv, ui_ctx_t *ctx, femu_
   if (starts_with(rest, "pubsub/")) return front_services(srv, ctx, conn, req, slice_after(rest, 7U), true);
   if (starts_with(rest, "remoteconfig/")) {
     if (req->body.len > FEMU_UI_MAX_JSON_BODY_BYTES) return answered_error(srv, conn, req, 413U, "PAYLOAD_TOO_LARGE");
-    return answered_error(srv, conn, req, 503U, "UNAVAILABLE : Remote Config template store is not attached");
+    femu_http1_req_t admin = *req;
+    admin.path_raw = slice_after(rest, 12U);
+    femu_rc_reply_t reply;
+    if (!femu_rc_dispatch(srv, &admin, true, true, &reply))
+      return answered_error(srv, conn, req, 404U, "NOT_FOUND : unknown Remote Config route");
+    if (reply.project_mismatch) {
+      char message[160];
+      snprintf(message, sizeof(message), "NOT_FOUND : Remote Config templates belong to the default project (%s)", srv->project_id);
+      return answered_error(srv, conn, req, 404U, message);
+    }
+    femu_http_header_t headers[] = {k_nosniff, k_no_store, {femu_slice_from_cstr("etag"), reply.tag}};
+    (void)femu_product_reply(srv, conn, reply.status, reply.reason, k_json_type, headers, reply.tag.len ? 3U : 2U,
+                             reply.body, req->keep_alive);
+    return FEMU_PRODUCT_REPLIED;
   }
   if (starts_with(rest, "firestore/")) return front_firestore(srv, ctx, conn, req, slice_after(rest, 10U));
   if (starts_with(rest, "auth/")) return front_auth(srv, ctx, conn, req, slice_after(rest, 5U));

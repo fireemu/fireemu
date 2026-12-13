@@ -11,6 +11,7 @@ typedef struct {
 
 typedef const char *(*femu_hub_export_fn)(femu_server_t *, const char *, femu_hub_omissions_t *);
 extern const femu_product_ops_t femu_hub_ops;
+const char *femu_hub_temp_dir(char *user_tmp, size_t capacity);
 void femu_hub_publish(femu_server_t *srv, const char *control_host, const char *env);
 
 #endif

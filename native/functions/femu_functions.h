@@ -664,6 +664,7 @@ void femu_fn_outbox_append_log(femu_fn_outbox_t *ob,
 const char *femu_fn_event_state_name(femu_fn_event_state_t st);
 
 /* 7. Deterministic Event IDs & IPC Helpers */
+void femu_fn_remote_event_id(const char *project, uint64_t version, char out[32]);
 void femu_fn_event_id_uuid(const char *seed, char out_uuid[37]);
 void femu_fn_storage_event_id(const char *seed, char out_id[32]);
 void femu_fn_pubsub_subscription_id(const char *project_id,

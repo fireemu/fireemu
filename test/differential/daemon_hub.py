@@ -74,8 +74,9 @@ def exercise(binary, reference, mode, ui, origin, port):
                 "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",
                 "--storage-port", "0", "--database-port", "0", "--pubsub-port", "0",
                 "--functions-port", "0", "--tasks-port", "0", "--ui-port", ui]
+        args += ["--logging-port", "0"]
         if reference:
-            args += ["--logging-port", "0", "--eventarc-port", "0"]
+            args += ["--eventarc-port", "0"]
         if mode == "firebase":
             cfg.update(firebaseJson="firebase.json", daemon={"hubPort": 0})
             (root / "firebase.json").write_text(json.dumps({"emulators": {"hub": {"host": "::1", "port": port}}}))

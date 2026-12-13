@@ -3850,6 +3850,20 @@ static uint64_t fn_seeded_stream_next(uint64_t *state) {
   return z ^ (z >> 31U);
 }
 
+void femu_fn_remote_event_id(const char *project, uint64_t version, char out[32]) {
+  if (version > UINT32_MAX) {
+    snprintf(out, 32, "v%llu", (unsigned long long)version);
+    return;
+  }
+  char seed[96];
+  snprintf(seed, sizeof(seed), "remote-config/%s/firebase", project);
+  uint64_t state = fn_seeded_stream_init(seed, strlen(seed));
+  uint32_t key = (uint32_t)fn_seeded_stream_next(&state);
+  uint32_t n = (uint32_t)version;
+  uint32_t id = ((n ^ (n >> 16)) * 0x9e3779b1U) ^ key;
+  snprintf(out, 32, "%d", (int32_t)(id ? id : key));
+}
+
 void femu_fn_event_id_uuid(const char *seed, char out_uuid[37]) {
   if (!out_uuid) return;
   const char *s = seed ? seed : "";

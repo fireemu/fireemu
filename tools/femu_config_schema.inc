@@ -123,7 +123,7 @@
 {"daemon.tasksPort", NULL, NULL, NULL, NULL},
 {"daemon.pubsubPort", NULL, NULL, NULL, NULL},
 {"daemon.databasePort", NULL, NULL, NULL, NULL},
-{"daemon.loggingPort", "", "4500", NULL, NULL},
+{"daemon.loggingPort", NULL, NULL, NULL, NULL},
 {"daemon.hubPort", NULL, NULL, NULL, NULL},
 {"daemon.uiPort", NULL, NULL, NULL, NULL},
 {"daemon.clockStart", NULL, NULL, NULL, NULL},

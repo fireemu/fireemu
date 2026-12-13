@@ -38,9 +38,9 @@ FEMU_CLI = Path(os.environ.get("FEMU_CLI", REPO / "build" / "femu_cli"))
 
 # 値を1つ取るオプションのうち、C版がそのまま受け付けるもの。
 PASS_THROUGH = {"--firestore-port", "--http-port", "--auth-port", "--functions-port", "--functions", "--project", "--only",
-                "--storage-port", "--database-port", "--pubsub-port", "--tasks-port"}
+                "--storage-port", "--database-port", "--pubsub-port", "--tasks-port", "--logging-port"}
 # 値を1つ取るが、C版に対応するものが無いオプション（その製品の無いC版では、0を渡されても意味が無い）。
-DROPPED_WITH_VALUE = {"--ui-port", "--hub-port", "--logging-port",
+DROPPED_WITH_VALUE = {"--ui-port", "--hub-port",
                       "--hosting-port", "--import", "--export-on-exit", "--log-verbosity"}
 # A conformance suite must use only this daemon's routes. Rust exec keeps inactive routes from the parent.
 PRODUCT_HOST_VARIABLES = (

@@ -64,6 +64,9 @@ typedef struct {
 
 typedef struct {
   femu_bind_hosts_t hosts;
+  uint16_t logging_port;
+  bool logging_enabled, logging_pinned;
+  const char *logging_host;
   uint16_t http_port;        /* Control HTTP/1.1 port (`0` = OS-assigned ephemeral) */
   uint16_t firestore_port;   /* Multiplexed HTTP/1.1 REST + `h2c` gRPC port (`0` = OS-assigned) */
   const char *project_id;    /* Default `"demo-fireemu"`, `1..=63` `[a-z0-9-]` */
@@ -301,6 +304,8 @@ typedef struct {
   int storage_listen_fd;
   int owner_stdin_fd;
   bool auth_disabled;
+  uint16_t bound_logging_port;
+  char logging_addr[64];
   uint16_t bound_http_port;
   uint16_t bound_firestore_port;
   const char *firestore_index_file; /* Default database path borrowed from the CLI until server teardown, or NULL. */
@@ -357,6 +362,9 @@ typedef struct {
   size_t product_retained_initial_bytes[FEMU_SERVER_MAX_PRODUCT_PORTS];
   /* Each product port's `settings` (`femu_server_product_port_t`), readable from its `create`. */
   const void *product_settings[FEMU_SERVER_MAX_PRODUCT_PORTS];
+  struct femu_rc_store *remote_config[2];
+  struct femu_rc_store *rc_snapshots[FEMU_BTREE_MAX_SNAPSHOTS][2];
+  uint64_t remote_generation;
   struct femu_fn_runtime *fn_rt;
   uint64_t refused_function_count; /* Startup diagnostic retained after the runtime is torn down. */
   bool functions_tasks_virtual;

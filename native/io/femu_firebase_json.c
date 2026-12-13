@@ -304,35 +304,24 @@ static void fbj_discovery_warning(const char *directory, uint32_t action) {
 
 /* Match config_discovery::open. Follow ordinary links, inspect the opened handle and keep it for the read. */
 static FILE *fbj_open_project_file(const char *path, bool discovered) {
-  char cwd[PATH_MAX];
-  char dir_buf[PATH_MAX];
-  const char *dir_to_stat = ".";
+  char cwd[FEMU_FIREBASE_JSON_MAX_PATH + 1U];
   const char *slash = strrchr(path, '/');
-  if (slash != NULL) {
-    size_t dlen = (size_t)(slash - path);
-    if (dlen == 0U) {
-      dir_to_stat = "/";
-    } else if (dlen < sizeof(dir_buf)) {
-      memcpy(dir_buf, path, dlen);
-      dir_buf[dlen] = '\0';
-      dir_to_stat = dir_buf;
-    }
+  size_t n = slash == path ? 1U : slash ? (size_t)(slash - path) : 0U;
+  if (n >= sizeof(cwd)) return NULL;
+  if (n) {
+    memcpy(cwd, path, n);
+    cwd[n] = 0;
+  } else {
+    strcpy(cwd, ".");
   }
   struct stat directory, file;
-  bool inspected = discovered && stat(dir_to_stat, &directory) == 0;
+  bool inspected = discovered && stat(cwd, &directory) == 0;
   bool writable = inspected && (directory.st_mode & S_IWOTH) != 0;
-  if (discovered) {
-    if (slash != NULL) {
-      if (strlen(dir_to_stat) < sizeof(cwd) && !femu_utf8_has_control_char(femu_slice_from_cstr(dir_to_stat))) {
-        strcpy(cwd, dir_to_stat);
-      } else {
-        strcpy(cwd, ".");
-      }
-    } else if (getcwd(cwd, sizeof(cwd)) == NULL || femu_utf8_has_control_char(femu_slice_from_cstr(cwd))) {
-      strcpy(cwd, ".");
-    }
+  bool working = strcmp(cwd, ".") == 0;
+  if (discovered && ((working && !getcwd(cwd, sizeof(cwd))) || femu_utf8_has_control_char(femu_slice_from_cstr(cwd)))) {
+    strcpy(cwd, ".");
   }
-  if (writable) fbj_discovery_warning(cwd, FEMU_PROJECT_FILE_ABSENT);
+  if (writable && working) fbj_discovery_warning(cwd, FEMU_PROJECT_FILE_ABSENT);
   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
   if (fd < 0) return NULL;
   bool regular = fstat(fd, &file) == 0 && S_ISREG(file.st_mode);
@@ -604,7 +593,7 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
     const struct { const char *name; char *dest; } bindings[] = {
         {"auth", hosts->auth}, {"firestore", hosts->firestore}, {"functions", hosts->functions}, {"hosting", hosts->hosting},
         {"storage", hosts->storage}, {"database", hosts->database}, {"pubsub", hosts->pubsub},
-        {"tasks", hosts->tasks}, {"eventarc", ignored}, {"hub", hosts->hub}, {"ui", ignored}, {"logging", ignored}};
+        {"tasks", hosts->tasks}, {"eventarc", ignored}, {"hub", hosts->hub}, {"ui", ignored}, {"logging", c->out->logging_host}};
     for (size_t j = 0; j < sizeof(bindings) / sizeof(bindings[0]); j++) {
       if (femu_slice_eq(key, femu_slice_from_cstr(bindings[j].name))) {
         if (entry->kind == FEMU_JSON_OBJECT && !fbj_host(c, entry, bindings[j].name, allow, bindings[j].dest)) return false;
@@ -641,6 +630,9 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
         return false;
       }
       c->out->has_tasks = true;
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("logging"))) {
+      if (!fbj_emulator_port(c, entry, "logging", &c->out->has_logging_port, &c->out->logging_port)) return false;
+      c->out->has_logging = true;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("hub"))) {
       if (!fbj_emulator_port(c, entry, "hub", &c->out->has_hub_port, &c->out->hub_port)) return false;
       c->out->has_hub = true;
@@ -669,6 +661,30 @@ void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_fl
                                      bool *dedicated, uint16_t *port) {
   *port = femu_storage_configured_port(*dedicated, *port, fb->has_storage_port, fb->storage_port, has_flag, flag);
   *dedicated = true;
+}
+
+/* Rust treats auth.providers as deployment data when schemaVersion is absent. */
+static bool fbj_check_keys(fbj_ctx_t *c, const femu_json_val_t *root, const char *label) {
+  static const char *const keys[] = {
+    "firebaseJson", "profile", "productionExact", "bind", "projects", "limits", "rules",
+    "appCheck", "events", "eventarc", "scheduler", "trace", "daemon"};
+  static const char *const auth_keys[] = {
+    "enabled", "apiKeys", "requireClientApiKey", "projectIssuer", "idTokenSigning", "customTokenSigners",
+    "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "idpSigners", "idpAssertions", "totp", "mfa",
+    "authorizedDomains", "multiTenant", "tenants", "tenantIdFormat", "secretMaterialization",
+    "forwardInboundCredentials", "improvedEmailPrivacy", "logActionCodes", "passwordPolicy",
+    "passwordPolicyOverrides", "signIn", "client", "configOverrides", "blockingFunctions", "quota",
+    "quotaSimulation"};
+  const femu_json_val_t *auth = fbj_member(root, "auth");
+  const char *key = NULL, *prefix = "";
+  for (size_t i = 0; !key && i < sizeof(keys) / sizeof(keys[0]); ++i)
+    if (fbj_member(root, keys[i])) key = keys[i];
+  if (!key && auth && auth->kind == FEMU_JSON_OBJECT) {
+    prefix = "auth.";
+    for (size_t i = 0; !key && i < sizeof(auth_keys) / sizeof(auth_keys[0]); ++i)
+      if (fbj_member(auth, auth_keys[i])) key = auth_keys[i];
+  }
+  return !key || fbj_fail(c, "%s: %s%s requires a fireemu canonical configuration; add \"schemaVersion\": 1 and pass it with --config", label, prefix, key);
 }
 
 static bool fbj_database(fbj_ctx_t *c, const femu_json_val_t *section) {
@@ -742,7 +758,7 @@ bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char 
     const femu_json_val_t *hosting = fbj_member(&root, "hosting");
     out->has_hosting = hosting != NULL;
     out->valid_hosting_public = fbj_hosting_public(hosting);
-    ok = fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
+    ok = fbj_check_keys(&c, &root, label) && fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
          fbj_database(&c, fbj_member(&root, "database")) && fbj_functions(&c, fbj_member(&root, "functions")) &&
          fbj_emulators(&c, fbj_member(&root, "emulators"), allow);
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {

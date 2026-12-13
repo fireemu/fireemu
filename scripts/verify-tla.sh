@@ -180,6 +180,7 @@ schedule_tlc_violation StorageBlobOwnership premature-delete NoDanglingBlob
 schedule_tlc FunctionsConfiguredManifest "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsUiStatus "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsWorkerLogs "$TLC_WORKERS_LIGHT"
+schedule_tlc LoggingBus "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsStorageEndpoint "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsStorageEndpoint always_shared PublishedEndpoint
 schedule_tlc_violation FunctionsStorageEndpoint advertise_excluded PublishedEndpoint
@@ -922,6 +923,7 @@ schedule_tlc_violation FirestoreCommitDepth partial AllOrNothing
 schedule_tlc NamedListen "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation NamedListen clear Isolation
 schedule_tlc_violation NamedListen stale Resumable
+schedule_tlc RemoteConfig "$TLC_WORKERS_LIGHT"
 schedule_tlc PictReceiptPublication "$TLC_WORKERS_LIGHT"
 schedule_tlc VerifyAllSchedule "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation VerifyAllSchedule early Joined

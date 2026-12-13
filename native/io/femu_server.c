@@ -5,6 +5,8 @@
 #include "femu_control_diagnostics.h"
 #include "femu_server.h"
 #include "femu_hosting.h"
+#include "femu_remote_config.h"
+#include "femu_logging_emulator.h"
 #include "femu_restore_reply.h"
 #include "femu_auth_artifact_import.h"
 #include "femu_config_port_source.h"
@@ -557,7 +559,7 @@ static int find_store_snap_slot(const femu_cow_btree_t *tree, femu_slice_t name)
   return -1;
 }
 
-static void save_snap_clock(femu_server_t *srv, femu_slice_t name, femu_vclock_checkpoint_t cp) {
+static void save_snap_clock(femu_server_t *srv, femu_rc_store_t *saved[2], femu_slice_t name, femu_vclock_checkpoint_t cp) {
   int idx = find_snap_clock_slot(srv, name);
   if (idx < 0) {
     for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
@@ -568,6 +570,8 @@ static void save_snap_clock(femu_server_t *srv, femu_slice_t name, femu_vclock_c
     }
   }
   if (idx >= 0) {
+    femu_rc_clear(srv->rc_snapshots[idx]);
+    memcpy(srv->rc_snapshots[idx], saved, sizeof(srv->rc_snapshots[idx]));
     srv->snap_clock_valid[idx] = true;
     srv->snap_clock_name_len[idx] = (uint8_t)name.len;
     memcpy(srv->snap_clock_name[idx], name.ptr, name.len);
@@ -1473,6 +1477,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
     (void)femu_btree_reset_state(&srv->store);
     femu_btree_adopt_fork(&srv->store, &fs_next);
+    femu_rc_destroy(srv);
+    srv->remote_generation++;
     femu_ps_port_reset_scope(srv, NULL);
     abort_active_h2_bidi_streams(srv, c);
     femu_timer_queue_init(&srv->timers);
@@ -1576,13 +1582,16 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                       "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
-    if (femu_services_checkpoint(&srv->services, jname->u.str_val) != FEMU_STORE_OK) {
+    femu_rc_store_t *saved[2] = {0};
+    if (!femu_rc_save(saved, srv) ||
+        femu_services_checkpoint(&srv->services, jname->u.str_val) != FEMU_STORE_OK) {
+      femu_rc_clear(saved);
       send_http1_json(srv, c, 500U, "Internal Server Error",
                       "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
     (void)femu_btree_checkpoint(&srv->store, jname->u.str_val);
-    save_snap_clock(srv, jname->u.str_val, cp);
+    save_snap_clock(srv, saved, jname->u.str_val, cp);
     char body[256];
     snprintf(body, sizeof(body), "{\"name\":\"%.*s\",\"clock\":\"%s\"}",
              (int)jname->u.str_val.len, (const char *)jname->u.str_val.ptr, rfc);
@@ -1635,13 +1644,19 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         femu_btree_destroy(&fs_next);
         fs_staged = false;
       }
-      if (!fs_staged || femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
+      femu_rc_store_t *rc_next[2] = {0};
+      if (!fs_staged || !femu_rc_copy(rc_next, srv->rc_snapshots[cidx]) ||
+          femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
+        femu_rc_clear(rc_next);
         if (fs_staged) femu_btree_destroy(&fs_next);
         send_http1_json(srv, c, 500U, "Internal Server Error",
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
         return;
       }
       /* Cannot fail: `sidx` found this checkpoint under a valid name, and a restore only swaps the root. */
+      femu_rc_clear(srv->remote_config);
+      memcpy(srv->remote_config, rc_next, sizeof(rc_next));
+      srv->remote_generation++;
       (void)femu_btree_restore(&srv->store, sname);
       femu_btree_adopt_fork(&srv->store, &fs_next);
       bool wait_for_fn = true;
@@ -1691,7 +1706,10 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                         "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
         return;
       }
-      if (cidx >= 0) srv->snap_clock_valid[cidx] = false;
+      if (cidx >= 0) {
+        femu_rc_clear(srv->rc_snapshots[cidx]);
+        srv->snap_clock_valid[cidx] = false;
+      }
       (void)femu_services_delete_checkpoint(&srv->services, sname);
       send_http1_json(srv, c, 200U, "OK", "{\"deleted\":true}", ka);
       return;
@@ -1974,6 +1992,10 @@ static bool prepare_data_request(femu_server_t *srv, femu_conn_t *c, const femu_
     }
   }
   return true;
+}
+
+femu_i128_t femu_rc_now(femu_server_t *srv) {
+  return femu_vclock_sample(&srv->clock, os_monotonic_ns());
 }
 
 static femu_i128_t server_auth_now(void *ctx) {
@@ -4322,6 +4344,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       femu_server_sync_conn_events(srv, c);
       break;
     }
+    femu_rc_reply_t rc;
     bool control_route = c->is_control && !auth_route && !project_management_route(req.path_raw);
     if (control_route && gate_origin.len <= sizeof(c->cors_origin)) {
       if (gate_origin.len > 0U) memcpy(c->cors_origin, gate_origin.ptr, gate_origin.len);
@@ -4343,6 +4366,13 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       send_cors_preflight(srv, c, &req, false);
     } else if (c->is_control && serve_appcheck_route(srv, c, &req)) {
       /* App Check exchange, JWKS or debug-token management, served before the control API */
+    } else if (control_route && femu_rc_dispatch(srv, &req, request_token_matches(srv, &req), false, &rc)) {
+      femu_http_header_t headers[5];
+      size_t count;
+      if (femu_rc_wire(&srv->scratch_arena, &req, &rc, headers, &count))
+        send_http1_slice(srv, c, rc.status, rc.reason, rc.type, headers, count, rc.body, req.keep_alive);
+      else
+        send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", req.keep_alive);
     } else if (control_route) {
       handle_control_http1(srv, c, &req);
     } else if (c->is_control && srv->require_control_auth && req.path_raw.len >= 10U &&
@@ -4999,6 +5029,50 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       femu_server_destroy(srv);
       return false;
     }
+  }
+  if (cfg->logging_enabled) {
+    uint16_t port;
+    char host[64];
+    const char *name = connectable_host(cfg->logging_host, host);
+    if (strcmp(name, "127.0.0.1") && strcmp(name, "[::1]")) {
+      femu_server_destroy(srv);
+      return false;
+    }
+    int fd = femu_tcp_listen_host(*name == '[' ? "::1" : "127.0.0.1", cfg->logging_port, &port);
+    if (fd < 0 && cfg->logging_pinned) {
+      fprintf(stderr, "error: cannot bind %s:%u: %s\n", name, (unsigned)cfg->logging_port, strerror(errno));
+      femu_server_destroy(srv);
+      return false;
+    }
+    if (fd >= 0) {
+      srv->services.logging = femu_log_create();
+      if (!srv->services.logging || !femu_log_start(srv->services.logging, fd)) {
+        close(fd);
+        femu_server_destroy(srv);
+        return false;
+      }
+      srv->bound_logging_port = port;
+      snprintf(srv->logging_addr, sizeof(srv->logging_addr), "%s:%u", name, (unsigned)port);
+      const struct { const char *name, *host; uint16_t port; } started[] = {
+        {"firestore", cfg->hosts.firestore, srv->bound_firestore_port},
+        {"auth", cfg->hosts.auth, cfg->auth_disabled ? 0 : srv->bound_http_port},
+        {"storage", cfg->hosts.storage, srv->bound_storage_port},
+        {"functions", cfg->hosts.functions, srv->bound_functions_port},
+        {"tasks", cfg->hosts.tasks, srv->bound_product_port[FEMU_PRODUCT_TASKS]},
+        {"pubsub", cfg->hosts.pubsub, srv->bound_product_port[FEMU_PRODUCT_PUBSUB]},
+        {"database", cfg->hosts.database, srv->bound_product_port[FEMU_PRODUCT_DATABASE]},
+      };
+      for (size_t i = 0; i < sizeof(started) / sizeof(started[0]); i++) {
+        if (!started[i].port) continue;
+        char message[160];
+        snprintf(message, sizeof(message), "%s emulator started on %s:%u", started[i].name,
+                 connectable_host(started[i].host, host), (unsigned)started[i].port);
+        int64_t ms = (int64_t)(femu_i128_to_native(server_auth_now(srv)) / 1000000);
+        femu_log_publish(srv->services.logging, &(femu_log_input_t){"info", femu_slice_from_cstr(message), ms, started[i].name, NULL, false, NULL});
+      }
+    }
+  }
+  if (srv->bound_functions_port) {
     char fn_err[FEMU_FN_STARTUP_ERROR_CAP] = {0};
     srv->fn_rt = femu_fn_runtime_create(
         srv, cfg->functions_dir, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest,
@@ -5109,6 +5183,11 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     int nu = fn ? snprintf(functions_url, sizeof(functions_url), ",\"functionsUrl\":\"http://%s:%u\"", fn_host, fn) : 0;
     int nui = ui_p ? snprintf(ui_url, sizeof(ui_url), "\"http://127.0.0.1:%u/ui/\"", ui_p) : 4;
     /* Each enabled product contributes a leading comma after the two project variables. */
+    char log_env[112] = "", log_urls[192] = "";
+    if (*srv->logging_addr) {
+      snprintf(log_env, sizeof(log_env), ",\"FIREBASE_LOGGING_EMULATOR_HOST\":\"%s\"", srv->logging_addr);
+      snprintf(log_urls, sizeof(log_urls), ",\"loggingAddr\":\"%s\",\"loggingUrl\":\"ws://%s\"", srv->logging_addr, srv->logging_addr);
+    }
     char discovery[768] = "";
     if (hub_running) {
       const char *suffix = femu_storage_default_suffix(srv->services.profile.kind == FEMU_PROFILE_STRICT,
@@ -5127,20 +5206,20 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       snprintf(hosting_env, sizeof(hosting_env), ",\"FIREEMU_HOSTING_HOST\":\"%s:%u\"",
                connectable_host(cfg->hosts.hosting, hosting_host), srv->bound_hosting_port);
     char env[sizeof(hosting_env) + sizeof(firestore_env) + sizeof(auth_env) + sizeof(storage_env) + sizeof(functions_env) +
-             sizeof(product_env) + sizeof(appcheck_env) + sizeof(discovery)];
-    int count = snprintf(env, sizeof(env), "%s%s%s%s%s%s%s%s",
-                         firestore_env, auth_env, storage_env, functions_env, hosting_env, product_env, appcheck_env, discovery);
+             sizeof(product_env) + sizeof(appcheck_env) + sizeof(discovery) + sizeof(log_env)];
+    int count = snprintf(env, sizeof(env), "%s%s%s%s%s%s%s%s%s",
+                         firestore_env, auth_env, storage_env, functions_env, hosting_env, product_env, appcheck_env, discovery, log_env);
     int dn = -1;
     if ((size_t)nf < sizeof(firestore_env) && (size_t)na < sizeof(auth_env) &&
         (size_t)ne < sizeof(functions_env) && (size_t)nu < sizeof(functions_url) &&
         (size_t)nui < sizeof(ui_url) && (size_t)count < sizeof(env)) {
       dn = snprintf(desc, sizeof(desc),
                     "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":%s,"
-                    "\"hostingSites\":%s,\"uiUrl\":%s%s,\"controlUrl\":\"http://%s:%u\","
+                    "\"hostingSites\":%s,\"uiUrl\":%s%s%s,\"controlUrl\":\"http://%s:%u\","
                     "\"controlToken\":\"%s\",\"environment\":{"
                     "\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"%s}}",
                     (long)getpid(), srv->project_id, srv->hosting ? srv->hosting->url : "null",
-                    srv->hosting ? srv->hosting->descriptor : "[]", ui_url, functions_url, control_host, (unsigned)srv->bound_http_port,
+                    srv->hosting ? srv->hosting->descriptor : "[]", ui_url, functions_url, log_urls, control_host, (unsigned)srv->bound_http_port,
                     srv->control_token, srv->project_id, srv->project_id, env);
     }
     if (hub_running && dn > 0 && (size_t)dn < sizeof(desc))
@@ -5164,12 +5243,15 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
 
 void femu_server_destroy(femu_server_t *srv) {
   if (srv == NULL) return;
+  femu_rc_destroy(srv);
   femu_ready_file_withdraw(&srv->ready_file);
   femu_ready_file_withdraw(&srv->hub_locator);
   if (srv->fn_rt != NULL) {
     femu_fn_runtime_destroy(srv->fn_rt);
     srv->fn_rt = NULL;
   }
+  femu_log_destroy(srv->services.logging);
+  srv->services.logging = NULL;
   for (size_t i = 0U; i < srv->max_conns; i++) {
     conn_close(srv, &srv->conns[i]);
   }

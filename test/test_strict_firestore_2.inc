@@ -101,9 +101,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_shapes(void
 
   /* Every other section is named once, in key order. */
   notes[0] = '\0';
-  CHECK(sf2_parse("{\"storage\":{\"rules\":\"s\"},\"emulators\":{},\"hosting\":{}}", "/w", &fb, notes, err, sizeof(err)));
-  /* `emulators` is read now (test_infra_s3.inc); an empty one says nothing. */
-  CHECK(strcmp(notes, "hosting in firebase.json is not read by femu_cli and is ignored\n") == 0);
+  CHECK(sf2_parse("{\"storage\":{\"rules\":\"s\"},\"emulators\":{},\"hosting\":{},\"extensions\":{}}", "/w", &fb, notes, err, sizeof(err)));
+  /* `emulators` and `hosting` are read now; an ignored section like `extensions` is noted once. */
+  CHECK(strcmp(notes, "extensions in firebase.json is not read by femu_cli and is ignored\n") == 0);
   CHECK(fb.storage_count == 1U && fb.storage[0].target[0] == '\0' && strcmp(fb.storage[0].rules, "/w/s") == 0);
 
   /* `firebaseJson` names a file beside the configuration (reference `main.rs` 2733). */
