@@ -28,9 +28,9 @@ static inline bool femu_control_clock_action(femu_slice_t action) {
   return action.len >= sizeof(prefix) - 1U && memcmp(action.ptr, prefix, sizeof(prefix) - 1U) == 0;
 }
 
-/* Only the default session has an asynchronous Functions dispatcher. */
-static inline bool femu_control_runtime_due(bool is_default, bool has_runtime, femu_slice_t method, femu_slice_t action) {
-  return has_runtime && is_default && femu_slice_eq(method, femu_slice_from_cstr("POST")) &&
+/* All registered sessions use the same Functions timer queue. */
+static inline bool femu_control_runtime_due(bool has_runtime, femu_slice_t method, femu_slice_t action) {
+  return has_runtime && femu_slice_eq(method, femu_slice_from_cstr("POST")) &&
          femu_slice_eq(action, femu_slice_from_cstr("/clock:runDue"));
 }
 

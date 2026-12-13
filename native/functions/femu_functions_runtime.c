@@ -123,6 +123,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_ps_pusher.h"
 #include "femu_fn_await_scope.h"
 #include "femu_services_internal.h"
+#include "femu_session_registry.h"
 #include "femu_tzdb_bundle.h"
 
 typedef struct {
@@ -7143,11 +7144,11 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     return false;
   }
 
-  /* 2. `POST /v1/sessions/default/clock:runDue` */
+  /* 2. `POST /v1/sessions/{session}/clock:runDue` */
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) && rp.segment_count == 4U &&
       femu_slice_eq(rp.segments[0], femu_slice_from_cstr("v1")) &&
       femu_slice_eq(rp.segments[1], femu_slice_from_cstr("sessions")) &&
-      femu_slice_eq(rp.segments[2], femu_slice_from_cstr("default")) &&
+      rt->srv->sessions != NULL && femu_sessions_project(rt->srv->sessions, rp.segments[2]) != NULL &&
       femu_slice_eq(rp.segments[3], femu_slice_from_cstr("clock")) &&
       femu_slice_eq(rp.custom_method, femu_slice_from_cstr("runDue"))) {
     femu_json_val_t body = {0};
@@ -7155,7 +7156,12 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     const femu_json_val_t *value = valid ? femu_json_object_get(&body, femu_slice_from_cstr("budget")) : NULL;
     int64_t budget = !value ? 1000 : value->kind == FEMU_JSON_INT64 ? value->u.int64_val : 0;
     femu_arena_destroy(&arena);
-    if (!valid || !femu_fn_timer_budget(budget)) {
+    if (!valid) {
+      femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
+          "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}", ka);
+      return true;
+    }
+    if (!femu_fn_timer_budget(budget)) {
       femu_server_send_conn_json(rt->srv, client_conn, 400U, "Bad Request",
           "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : budget must be 1..10000\"}}", ka);
       return true;

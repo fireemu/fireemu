@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from functions_retry_idle import ROOT, SESSION, call, sample
 
@@ -152,8 +153,8 @@ def observe(info, root, virtual):
     control = info["controlUrl"].split("/v1", 1)[0].rstrip("/")
     results = []
 
-    def post(action, payload):
-        status, _, body = call(control, SESSION + "/clock:" + action, info["controlToken"], method="POST", payload=payload)
+    def post(action, payload, session=SESSION):
+        status, _, body = call(control, session + "/clock:" + action, info["controlToken"], method="POST", payload=payload)
         if action == "runDue":
             results.append((status, body))
         else:
@@ -166,9 +167,29 @@ def observe(info, root, virtual):
     for budget in (0, 10001, -1, 1.5, 1.0, "1", None, False, 10000):
         post("runDue", {"budget": budget})
     if virtual:
+        status, _, created = call(control, "/v1/sessions", info["controlToken"], method="POST",
+                                  payload={"name": "named", "project": "demo-named"})
+        assert status == 200, created
+        malformed = Request(control + "/v1/sessions/named/clock:runDue", b"{",
+                            {"Content-Type": "application/json", "Authorization": "Bearer " + info["controlToken"]})
+        try:
+            with urlopen(malformed, timeout=5) as response:
+                raise AssertionError(response.status)
+        except HTTPError as response:
+            with response:
+                assert response.code == 400 and json.load(response) == {"error": {"code": 400, "message": "INVALID_JSON_PAYLOAD"}}
+        post("runDue", {"budget": 0}, "/v1/sessions/named")
+        assert results[-1][0] == 400, results[-1]
         invoke("?arm=1")
         post("runDue", {})
         post("advance", {"seconds": 1})
+        # A missing session cannot consume a timer. A registered session drains the shared queue.
+        post("runDue", {"budget": 1}, "/v1/sessions/missing")
+        assert results[-1][0] == 404, results[-1]
+        post("runDue", {"budget": 1}, "/v1/sessions/named")
+        assert results[-1][0] == 200, results[-1]
+        assert results[-1][1]["codebases"][0]["timers"]["executed"] == 1
+        invoke()
         post("runDue", {"budget": 1})
         invoke()
         post("runDue", {"budget": 10000})
