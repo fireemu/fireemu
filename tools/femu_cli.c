@@ -1410,8 +1410,6 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
 
 #include "femu_cli_hub_export.inc"
 
-static const femu_hub_export_fn hub_exporter = hub_export;
-
 static void up_profile_banner(femu_profile_kind_t kind) {
   /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */
   printf("%s\n", femu_profile_banner_line(kind));
@@ -1445,6 +1443,8 @@ static int cmd_up(int argc, char **argv) {
   uint16_t product_flag_port[FEMU_PRODUCT_COUNT] = {0U};
   bool storage_flag_given = false;
   uint16_t storage_flag_port = 0U;
+  artifact_destination_t destination = {.parent = -1};
+  const hub_export_settings_t hub_exporter = {hub_export, &destination};
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   femu_profile_t default_profile = {0};
@@ -1878,7 +1878,7 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
 
-  artifact_destination_t destination = {.parent = -1, .auth_project = cfg.project_id};
+  destination.auth_project = cfg.project_id;
   if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir)) {
     fprintf(stderr, "femu_cli up: unsupported Auth artifact destination '%s': %s\n", export_dir, strerror(errno));
     if (destination.parent >= 0) (void)close(destination.parent);
@@ -1953,7 +1953,7 @@ static int cmd_up(int argc, char **argv) {
   int rc = femu_server_run(&srv);
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
-    const char *error = artifact_publish(&destination, hub_write_auth_only, &srv);
+    const char *error = artifact_publish(&destination, hub_write_auth_only, &srv, NULL);
     if (error) {
       fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': %s%s%s\n", export_dir, error,
               errno ? ": " : "", errno ? strerror(errno) : "");

@@ -608,7 +608,19 @@ static bool artifact_check_target(int parent, const artifact_destination_t *targ
 
 typedef const char *(*artifact_writer_t)(int root, void *ctx);
 
-static const char *artifact_publish(const artifact_destination_t *target, artifact_writer_t writer, void *ctx) {
+static const char *artifact_publish(const artifact_destination_t *target, artifact_writer_t writer, void *ctx,
+                                    artifact_destination_t *on_exit) {
+  bool same = false;
+  if (on_exit && on_exit->parent >= 0 && !strcmp(target->name, on_exit->name) &&
+      !strcmp(target->missing_parents, on_exit->missing_parents)) {
+    struct stat a, b;
+    if (fstat(target->parent, &a) || fstat(on_exit->parent, &b)) return "cannot inspect export parents";
+    same = a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    if (same && (target->present != on_exit->present ||
+                 (target->present && (target->expected.st_dev != on_exit->expected.st_dev ||
+                                      target->expected.st_ino != on_exit->expected.st_ino))))
+      return "the export destination changed";
+  }
   if (!artifact_parent_trusted(target->parent, NULL)) return "untrusted export parent directory";
   int parent = artifact_make_parents(target->parent, target->missing_parents);
   if (parent < 0) return "cannot create the export parent directory";
@@ -650,6 +662,15 @@ static const char *artifact_publish(const artifact_destination_t *target, artifa
   error = NULL;
   if (previous >= 0 && (!artifact_walk(previous, -1, 0, NULL) || unlinkat(parent, stage, AT_REMOVEDIR) != 0))
     error = target->auth_project ? "cannot remove the displaced Auth artifact" : "cannot remove the displaced export";
+  if (!error && same) {
+    /* Keep the verified stage identity even if another process replaces the published name. */
+    close(on_exit->parent);
+    on_exit->parent = parent;
+    parent = -1;
+    on_exit->missing_parents[0] = '\0';
+    on_exit->present = true;
+    on_exit->expected = identity;
+  }
   goto done;
 discard:
   failure = errno;
@@ -659,7 +680,7 @@ done:
   if (error && !failure) failure = errno;
   if (root >= 0) close(root);
   if (previous >= 0) close(previous);
-  close(parent);
+  if (parent >= 0) close(parent);
   errno = failure;
   return error;
 }

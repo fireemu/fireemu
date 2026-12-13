@@ -9,6 +9,7 @@
 #include "femu_auth_blocking.h"
 #include "femu_functions.h"
 #include "femu_functions_discovery.h"
+#include "femu_storage_config.h"
 #include "femu_fs_segment.h"
 #include "femu_fn_event_format.h"
 #include "femu_fn_clock.h"
@@ -1062,9 +1063,10 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_CLOUD_PROJECT=%s", rt->srv->project_id);
   snprintf(fixed_vars[n_fixed++],
            512U,
-           "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.appspot.com\"}",
+           "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.%s\"}",
            rt->srv->project_id,
-           rt->srv->project_id);
+           rt->srv->project_id,
+           femu_storage_default_suffix(rt_strict(rt), rt->srv->services.storage_settings));
   char host_buf[64];
   if (firestore_port != 0U) {
     const char *h = femu_server_connect_host(rt->srv->bind_hosts.firestore, host_buf);
@@ -1324,8 +1326,9 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
                                     femu_slice_t discovery,
                                     char *err,
                                     size_t err_cap) {
-  char default_bucket[128];
-  snprintf(default_bucket, sizeof(default_bucket), "%s.appspot.com", rt->srv->project_id);
+  char default_bucket[sizeof(rt->srv->project_id) + sizeof(".firebasestorage.app")];
+  snprintf(default_bucket, sizeof(default_bucket), "%s.%s", rt->srv->project_id,
+           femu_storage_default_suffix(rt_strict(rt), rt->srv->services.storage_settings));
   int64_t now = (int64_t)rt_now_virtual_ms(rt);
   bool production = rt->srv->services.profile.functions_task_retry_defaults_production;
   const char *default_zone = rt->srv->scheduler.default_time_zone;

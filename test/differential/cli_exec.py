@@ -88,6 +88,22 @@ def main(native, rust, plans_only=False):
         config = Path(directory) / "test.json"
         config.write_text(json.dumps({"schemaVersion": 1, "profile": "emulator", "daemon": {"httpPort": 1234}}))
         compare(["exec", "--config", str(config), "--plan", "--json", "true"])
+        config.write_text(json.dumps({"schemaVersion": 1, "daemon": {"hubPort": 0}}))
+        local = str(Path(native).resolve())
+        hub = {"FIREBASE_EMULATOR_HUB": "old.invalid:4400"}
+        disabled = ["exec", "--config", str(config), "--plan", "--json", *AUTH, *DENY, "true"]
+        assert "FIREBASE_EMULATOR_HUB" in str(observe(local, directory, disabled, hub, 1)["errors"])
+        firebase = Path(directory) / "hub.json"
+        firebase.write_text(json.dumps({"emulators": {"hub": {"port": 4444}}}))
+        enabled = observe(local, directory, [*disabled[:-1], "--firebase-json", str(firebase), "true"], hub, 0)
+        assert "127.0.0.1:4444" in str(enabled["services"])
+        missing = ["exec", "--plan", "--json", "--functions", "/nonexistent", "--", "true"]
+        for binary in (local, str(Path(rust).resolve())):
+            failed = observe(binary, directory, missing, {}, 1)
+            assert failed["functions"][0]["error"] in failed["errors"]
+        codebase = ["exec", "--plan", "--json", "--functions", ".", "--", "true"]
+        unavailable = observe(local, directory, codebase, {"FIREEMU_NODE": "/nonexistent", "FIREEMU_RUNNER_NODE": str(config)}, 1)
+        assert "Node.js" in unavailable["errors"][0]
         plan = ["exec", "--plan", "--json", *AUTH, "--import", "snapshot", "true"]
         compare(plan, 1)
         compare(["exec", "--plan", *AUTH, "--import", "./snapshot", "true"], 1)
@@ -95,7 +111,6 @@ def main(native, rust, plans_only=False):
         snapshot = Path(directory) / "snapshot"
         snapshot.mkdir()
         compare(plan)
-        local = str(Path(native).resolve())
         (Path(directory) / "link").symlink_to(snapshot, target_is_directory=True)
         for path in ("link", "link/", "link///"):
             rejected = observe(local, directory, [*plan[:-2], path, "true"], {}, 1)

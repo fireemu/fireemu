@@ -3,6 +3,8 @@
 #endif
 #include "femu_cli_exec.h"
 #include "femu_appcheck.h"
+#include "femu_functions_discovery.h"
+#include "femu_hub_policy.h"
 #include "femu_cli_port_parser.h"
 #include "femu_event_loop.h"
 #include "femu_config.h"
@@ -63,6 +65,10 @@ typedef struct {
   char *values[ROUTES], *display[ROUTES], *warnings[ROUTES];
   char *resolved, *import_error;
   char denial[2048];
+  const char *function_source;
+  char *function_error;
+  femu_runner_location_t runner;
+  femu_node_location_t node;
 } execution;
 
 static int usage(const char *message) {
@@ -314,6 +320,7 @@ static bool resolve(execution *x) {
   APPLY_PORT(PUBSUB, pubsub_port);
   APPLY_PORT(DATABASE, database_port);
   APPLY_PORT(TASKS, tasks_port);
+  APPLY_PORT(HUB, hub_port);
 #undef APPLY_PORT
   femu_product_selection_t sel;
   femu_product_selection_parse(x->only, &sel, NULL, 0);
@@ -321,7 +328,8 @@ static bool resolve(execution *x) {
   x->started[FS] = mask & FEMU_APPCHECK_TARGET_FIRESTORE;
   x->started[AUTH] = mask & FEMU_APPCHECK_TARGET_AUTH;
   x->started[STORAGE] = mask & FEMU_APPCHECK_TARGET_STORAGE;
-  x->started[FUNCTIONS] = (x->functions || *fb->functions_source) && (mask & FEMU_APPCHECK_TARGET_FUNCTIONS);
+  x->function_source = x->functions ? x->functions : *fb->functions_source ? fb->functions_source : cfg->functions_source;
+  x->started[FUNCTIONS] = (x->functions || *x->function_source) && (mask & FEMU_APPCHECK_TARGET_FUNCTIONS);
   x->started[EVENTARC] = x->started[TASKS] = x->started[FUNCTIONS];
   femu_appcheck_t *appcheck = femu_appcheck_create();
   if (!appcheck) return false;
@@ -337,7 +345,7 @@ static bool resolve(execution *x) {
   x->reason[APPCHECK] = "App Check is not available for this selection";
   x->started[PUBSUB] = x->only ? sel.named[FEMU_PRODUCT_PUBSUB] : x->port[PUBSUB] || cfg->has_pubsub_port || fb->has_pubsub;
   x->started[DATABASE] = x->only ? sel.named[FEMU_PRODUCT_DATABASE] : x->port[DATABASE] || cfg->has_database_port || fb->has_database;
-  x->started[HUB] = !x->port[HUB] || strcmp(x->port[HUB], "0");
+  x->started[HUB] = x->port[HUB] ? strcmp(x->port[HUB], "0") != 0 : defaults[HUB] != 0;
   x->started[LOGGING] = !x->port[LOGGING] || strcmp(x->port[LOGGING], "0");
   x->started[UI] = x->port[UI] ? strcmp(x->port[UI], "0") != 0 : x->ui;
   x->reason[FUNCTIONS] = "no Functions codebase is configured (functions in firebase.json, or --functions <dir>)";
@@ -348,7 +356,8 @@ static bool resolve(execution *x) {
   x->reason[HUB] = "--hub-port 0 turns it off";
   x->reason[UI] = "off (exec starts it only with --ui; --ui-port 0 and emulators.ui.port 0 turn it off)";
   x->reason[LOGGING] = "turned off (port 0)";
-  if (!x->port[HUB]) x->note[HUB] = "best effort: a busy default port only disables discovery";
+  if (femu_hub_best_effort(x->port[HUB] != NULL, cfg->has_hub_port, fb->has_hub))
+    x->note[HUB] = "best effort: a busy default port only disables discovery";
   if (!x->port[LOGGING]) x->note[LOGGING] = "best effort unless the port was asked for";
   for (int i = 0; i < DATACONNECT; ++i) {
     if (x->started[i]) x->reason[i] = NULL;
@@ -356,7 +365,8 @@ static bool resolve(execution *x) {
              !(i == APPCHECK && (mask & FEMU_APPCHECK_TARGET_APPCHECK))) x->reason[i] = "not in --only";
     if (i == APPCHECK || (i >= HUB && !x->started[i])) continue;
     unsigned p = x->port[i] ? (unsigned)strtoul(x->port[i], NULL, 10) : defaults[i];
-    snprintf(x->address[i], sizeof(x->address[i]), "127.0.0.1:%u", p);
+    const char *host = i == HUB && *fb->hosts.hub ? fb->hosts.hub : "127.0.0.1";
+    snprintf(x->address[i], sizeof(x->address[i]), strchr(host, ':') ? "[%s]:%u" : "%s:%u", host, p);
     if (x->started[i] && !p && (i < HUB || i == UI)) x->note[i] = "a free port is chosen at start";
   }
   if (x->started[APPCHECK]) {
@@ -396,7 +406,7 @@ static bool classify(execution *x) {
     if (refused(x, i)) {
       if (count++) strcat(keys, ", ");
       strcat(keys, key);
-    } else if (!x->started[routes[i].service] && !x->allowed[i]) {
+    } else if ((!x->started[routes[i].service] || (!x->plan && routes[i].service == HUB)) && !x->allowed[i]) {
       size_t size = strlen(x->display[i]) + 512;
       x->warnings[i] = malloc(size);
       if (!x->warnings[i]) return false;
@@ -517,9 +527,7 @@ static bool firebase_config(const execution *x, femu_arena_t *arena) {
   femu_json_val_t id = {.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr(project)};
   femu_slice_t quoted;
   if (femu_json_write(&id, arena, &quoted) != FEMU_JSON_OK || quoted.len < 2) return false;
-  const char *bucket = x->cfg.profile.kind == FEMU_PROFILE_STRICT &&
-    femu_storage_settings_default_buckets(x->cfg.storage_settings) == FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP
-    ? "firebasestorage.app" : "appspot.com";
+  const char *bucket = femu_storage_default_suffix(x->cfg.profile.kind == FEMU_PROFILE_STRICT, x->cfg.storage_settings);
   const char *escaped = (const char *)quoted.ptr + 1;
   int n = (int)quoted.len - 2;
   char *json = NULL;
@@ -547,6 +555,8 @@ static bool prepare(const execution *x, femu_slice_t bytes, femu_ready_file_t *p
     else if (x->deny && x->values[i] && !x->allowed[i]) {
       fprintf(stderr, "error: %s was not replaced by a bound listener\n", routes[i].key);
       ok = false;
+    } else if (!x->quiet && routes[i].service == HUB && x->started[HUB] && x->warnings[i]) {
+      fprintf(stderr, "warning: %s\n", x->warnings[i]);
     }
   }
   femu_arena_destroy(&arena);
@@ -1051,6 +1061,7 @@ static void plan_json(const execution *x, const char *cwd) {
   end(w, ']');
   environment(w, x);
   begin(w, "errors", '[');
+  if (x->function_error) string(w, NULL, x->function_error);
   if (x->import_error) string(w, NULL, x->import_error);
   if (*x->denial) string(w, NULL, x->denial);
   end(w, ']');
@@ -1063,6 +1074,30 @@ static void plan_json(const execution *x, const char *cwd) {
   }
   end(w, '}');
   begin(w, "functions", '[');
+  if (x->started[FUNCTIONS]) {
+    begin(w, NULL, '{');
+    string(w, "codebase", "default");
+    string(w, "source", x->function_source);
+    string(w, "error", x->function_error);
+    begin(w, "runner", '{');
+    boolean(w, "override", x->cfg.functions_runner != NULL);
+    string(w, "interpreter", x->node.source ? x->node.path : NULL);
+    string(w, "version", x->node.source ? x->node.version : NULL);
+    if (x->function_error) string(w, "command", NULL);
+    else {
+      begin(w, "command", '[');
+      if (x->cfg.functions_runner) {
+        for (size_t i = 0; x->cfg.functions_runner[i]; ++i)
+          string(w, NULL, i ? "[redacted]" : x->cfg.functions_runner[i]);
+      } else {
+        string(w, NULL, x->node.path);
+        string(w, NULL, x->runner.path);
+      }
+      end(w, ']');
+    }
+    end(w, '}');
+    end(w, '}');
+  }
   end(w, ']');
   begin(w, "ineffective", '[');
   end(w, ']');
@@ -1140,6 +1175,13 @@ static void plan_text(const execution *x, const char *cwd) {
     if (x->note[i]) printf(" (%s)", x->note[i]);
     putchar('\n');
   }
+  if (x->started[FUNCTIONS]) {
+    fputs("\nFunctions codebase default: ", stdout);
+    display(x->function_source);
+    putchar('\n');
+    if (x->runner.source) printf("  runner: %s\n", x->runner.path);
+    if (x->node.source) printf("  Node.js: %s (v%s)\n", x->node.path, x->node.version);
+  }
   environment(NULL, x);
   if (x->import_dir) {
     puts("\npaths (resolved as the run opens them)");
@@ -1154,9 +1196,23 @@ static void plan_text(const execution *x, const char *cwd) {
            source, !strcmp(source, "default") && !x->cfg.profile.production_exact ? " relaxed" : "");
   }
   for (size_t i = 0; i < ROUTES; ++i) if (x->warnings[i]) printf("\nwarning: %s\n", x->warnings[i]);
+  if (x->function_error) printf("\nerror: %s\n", x->function_error);
   if (x->import_error) printf("\nerror: %s\n", x->import_error);
   if (*x->denial) printf("\nerror: %s\n", x->denial);
   puts("\nNo port was probed and nothing was started; the run binds its ports when it starts.");
+}
+
+static bool check_functions(execution *x) {
+  struct stat st;
+  if (stat(x->function_source, &st) || !S_ISDIR(st.st_mode))
+    return asprintf(&x->function_error, "the Functions codebase \"default\": source \"%s\" is not a directory",
+                    x->function_source) >= 0;
+  if (x->cfg.functions_runner) return true;
+  femu_find_runner(&x->runner);
+  if (!x->runner.source) x->function_error = strdup("the Functions codebase \"default\": femu_runner.mjs not found");
+  else if (!femu_find_node(&x->node)) x->function_error = strdup("the Functions codebase \"default\": no usable Node.js found");
+  else return true;
+  return x->function_error != NULL;
 }
 
 static int execute(execution *x) {
@@ -1164,6 +1220,7 @@ static int execute(execution *x) {
   if (result) return result;
   if (!resolve(x) || !classify(x)) return 1;
   if (x->plan) {
+    if (x->started[FUNCTIONS] && !check_functions(x)) return 1;
     char *cwd = getcwd(NULL, 0);
     bool checked = true;
     if (x->import_dir) {
@@ -1181,15 +1238,18 @@ static int execute(execution *x) {
     if (x->json) plan_json(x, cwd);
     else plan_text(x, cwd);
     free(cwd);
+    if (x->function_error) fprintf(stderr, "error: %s\n", x->function_error);
     if (x->import_error) fprintf(stderr, "error: %s\n", x->import_error);
   }
   if (*x->denial) {
     fprintf(stderr, "error: %s\n", x->denial);
     return 1;
   }
-  if (x->plan) return x->import_error ? 1 : 0;
-  if (!x->quiet)
-    for (size_t i = 0; i < ROUTES; ++i) if (x->warnings[i]) fprintf(stderr, "warning: %s\n", x->warnings[i]);
+  if (x->plan) return x->import_error || x->function_error ? 1 : 0;
+  if (!x->quiet) {
+    for (size_t i = 0; i < ROUTES; ++i)
+      if (x->warnings[i] && !x->started[routes[i].service]) fprintf(stderr, "warning: %s\n", x->warnings[i]);
+  }
   return supervise(x);
 }
 
@@ -1207,6 +1267,7 @@ int femu_cli_exec(int argc, char **argv) {
   }
   femu_config_destroy(&x.cfg);
   free(x.resolved);
+  free(x.function_error);
   free(x.import_error);
   free(x.fb);
   free(x.canonical);
