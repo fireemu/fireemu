@@ -486,6 +486,7 @@ schedule_tlc_violation FunctionWorkerStop stale CurrentWorker
 schedule_tlc_violation FunctionWorkerStop restart NoRestart
 schedule_tlc_violation FunctionWorkerStop input NoInput
 schedule_tlc_violation FunctionWorkerStop send NoSend
+schedule_tlc FunctionsPython "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsInterval "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsInterval skip Cadence
 schedule_tlc FunctionsUnserved "$TLC_WORKERS_LIGHT"

@@ -17,9 +17,10 @@
 
 typedef struct femu_fn_runtime femu_fn_runtime_t;
 
-/* Create and cold-start the supervised Node.js Functions worker, waiting for its `hello` manifest. */
+/* Create and cold-start the supervised Functions worker, waiting for its `hello` manifest. */
 femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
                                           const char *functions_dir,
+                                          const char *runtime,
                                           const char *runner_script_override,
                                           char *const *runner,
                                           const char *manifest_path,

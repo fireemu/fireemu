@@ -4,6 +4,7 @@
 #include "femu_cli_exec.h"
 #include "femu_appcheck.h"
 #include "femu_functions_discovery.h"
+#include "femu_functions_python.h"
 #include "femu_hub_policy.h"
 #include "femu_cli_port_parser.h"
 #include "femu_event_loop.h"
@@ -67,6 +68,9 @@ typedef struct {
   char denial[2048];
   char auto_fn_dir[512];
   const char *function_source;
+  char absolute_source[PATH_MAX];
+  femu_python_env_t python;
+  bool is_python;
   char *function_error;
   femu_runner_location_t runner;
   femu_node_location_t node;
@@ -1086,10 +1090,22 @@ static void plan_json(const execution *x, const char *cwd) {
     string(w, "codebase", "default");
     string(w, "source", x->function_source);
     string(w, "error", x->function_error);
+    string(w, "language", x->is_python ? "python" : "node");
+    string(w, "declaredRuntime", *x->fb->functions_runtime ? x->fb->functions_runtime : NULL);
+    begin(w, "notes", '[');
+    end(w, ']');
+    begin(w, "sdk", '{');
+    if (x->is_python && !x->function_error) {
+      if (*x->python.admin) string(w, "firebase-admin", x->python.admin);
+      if (*x->python.sdk) string(w, "firebase-functions", x->python.sdk);
+    }
+    end(w, '}');
     begin(w, "runner", '{');
     boolean(w, "override", x->cfg.functions_runner != NULL);
-    string(w, "interpreter", x->node.source ? x->node.path : NULL);
-    string(w, "version", x->node.source ? x->node.version : NULL);
+    const char *interpreter = x->is_python ? x->python.interpreter : x->node.path;
+    const char *version = x->is_python ? x->python.version : x->node.version;
+    string(w, "interpreter", x->function_error || !*interpreter ? NULL : interpreter);
+    string(w, "version", x->function_error || !*version ? NULL : version);
     if (x->function_error) string(w, "command", NULL);
     else {
       begin(w, "command", '[');
@@ -1097,7 +1113,7 @@ static void plan_json(const execution *x, const char *cwd) {
         for (size_t i = 0; x->cfg.functions_runner[i]; ++i)
           string(w, NULL, i ? "[redacted]" : x->cfg.functions_runner[i]);
       } else {
-        string(w, NULL, x->node.path);
+        string(w, NULL, interpreter);
         string(w, NULL, x->runner.path);
       }
       end(w, ']');
@@ -1187,7 +1203,11 @@ static void plan_text(const execution *x, const char *cwd) {
     display(x->function_source);
     putchar('\n');
     if (x->runner.source) printf("  runner: %s\n", x->runner.path);
-    if (x->node.source) printf("  Node.js: %s (v%s)\n", x->node.path, x->node.version);
+    if (x->is_python && x->runner.source) {
+      printf("  python %s (%s)\n", x->python.version, x->python.interpreter);
+      if (*x->python.admin) printf("      firebase-admin %s\n", x->python.admin);
+      printf("      firebase-functions %s\n", x->python.sdk);
+    } else if (x->node.source) printf("  Node.js: %s (v%s)\n", x->node.path, x->node.version);
   }
   environment(NULL, x);
   if (x->import_dir) {
@@ -1210,6 +1230,10 @@ static void plan_text(const execution *x, const char *cwd) {
 }
 
 static bool check_functions(execution *x) {
+  const char *runtime = x->fb->functions_runtime;
+  const char *original_source = x->function_source;
+  x->is_python = femu_functions_python(x->function_source, runtime);
+  if (x->is_python && realpath(x->function_source, x->absolute_source)) x->function_source = x->absolute_source;
   struct stat st;
   if (stat(x->function_source, &st) || !S_ISDIR(st.st_mode))
     return asprintf(&x->function_error, "the Functions codebase \"default\": source \"%s\" is not a directory",
@@ -1220,6 +1244,15 @@ static bool check_functions(execution *x) {
       return true;
     x->function_error = strdup("the Functions codebase \"default\": functions.runner executable not found or not executable");
     return x->function_error != NULL;
+  }
+  if (x->is_python) {
+    char error[8192];
+    if (!femu_python_preflight(original_source, runtime, &x->python, error, sizeof error))
+      return asprintf(&x->function_error, "the Functions codebase \"default\": %s", error) >= 0;
+    if (!femu_find_python_runner(x->runner.path, error, sizeof error))
+      return asprintf(&x->function_error, "the Functions codebase \"default\": %s", error) >= 0;
+    x->runner.source = "python";
+    return true;
   }
   femu_find_runner(&x->runner);
   if (!x->runner.source) x->function_error = strdup("the Functions codebase \"default\": femu_runner.mjs not found");

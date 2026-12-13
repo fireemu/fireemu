@@ -4969,7 +4969,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     }
     char fn_err[FEMU_FN_STARTUP_ERROR_CAP] = {0};
     srv->fn_rt = femu_fn_runtime_create(
-        srv, cfg->functions_dir, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest,
+        srv, cfg->functions_dir, cfg->functions_runtime, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest,
         cfg->has_functions_seed ? &cfg->functions_seed : NULL, fn_err,
         sizeof(fn_err));
     if (srv->fn_rt == NULL) {

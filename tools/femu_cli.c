@@ -1284,6 +1284,7 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
     if (o->firestore_rules == NULL) return false;
     cfg->firestore_rules = femu_slice_from_bytes((const uint8_t *)o->firestore_rules, n);
   }
+  cfg->functions_runtime = o->firebase_json.functions_runtime;
   if (o->firebase_json.functions_source[0] != '\0') cfg->functions_dir = o->firebase_json.functions_source;
   return true;
 }

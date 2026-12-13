@@ -28957,6 +28957,8 @@ static void test_cli_doctor(void) {
     CHECK(femu_doctor_ok((i & 1) != 0, (i & 2) != 0, (i & 4) != 0) == (i == 3));
 }
 
+void test_functions_python(void);
+
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
    test/suites/<group>.suite separately, records which mutation sites each one reaches, and replays a mutant against only
@@ -29014,6 +29016,7 @@ static void test_cli_doctor(void) {
   X(test_m6_r1_review_and_mutation_regressions) \
   X(test_m6_r3_review_regressions) \
   X(test_m6_r4_review_regressions) \
+  X(test_functions_python) \
   X(run_pict_functions_triggers_outbox) \
   X(test_m7_functions_domain_and_live_worker_e2e) \
   X(test_m7_mutation_boundary_edges) \

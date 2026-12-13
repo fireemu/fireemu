@@ -92,6 +92,7 @@ typedef struct {
   bool task_clock_only_caller_times;
   const char *functions_manifest; /* Optional canonical manifest path. */
   const char *functions_dir; /* Optional Functions codebase directory (`NULL` = Functions disabled) */
+  const char *functions_runtime;
   char *const *functions_runner; /* Optional NULL-terminated command, copied at startup. */
   const char *functions_runner_script; /* Optional override path to `femu_runner.mjs` */
   bool extended_appcheck_clock; /* Standalone App Check can display instants beyond year 9999. */

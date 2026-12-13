@@ -495,6 +495,14 @@ static bool fbj_functions(fbj_ctx_t *c, const femu_json_val_t *section) {
     return fbj_fail(c, "firebase.json: functions must be an object or an array");
   }
   if (chosen == NULL) return true;
+  const femu_json_val_t *runtime = fbj_member(chosen, "runtime");
+  if (runtime) {
+    if (runtime->kind != FEMU_JSON_STRING || !runtime->u.str_val.len ||
+        runtime->u.str_val.len >= sizeof(c->out->functions_runtime))
+      return fbj_fail(c, "firebase.json: %s.runtime must be a runtime name", label);
+    memcpy(c->out->functions_runtime, runtime->u.str_val.ptr, runtime->u.str_val.len);
+    c->out->functions_runtime[runtime->u.str_val.len] = 0;
+  }
   const femu_json_val_t *source = fbj_member(chosen, "source");
   if (source == NULL) return true;
   char key[64];

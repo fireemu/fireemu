@@ -7,6 +7,13 @@
 
 #include "pal.h"
 
+static inline bool femu_fn_choose_python(bool declared, bool python, bool package, bool requirements)
+  _ensures(declared ==> return == python)
+  _ensures(!declared ==> return == (!package && requirements))
+{
+  return declared ? python : !package && requirements;
+}
+
 /* --- C-with-PAL Verified Cloud Functions & Event Outbox Kernels (Milestone 7) --- */
 
 /* 1. Two-phase EventOutbox admission check (`MAX_ACTIVE_EVENT_RECORDS = 4096`, `MAX_ACTIVE_EVENT_BYTES = 64 MiB`):

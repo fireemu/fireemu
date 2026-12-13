@@ -1,4 +1,5 @@
 #include "femu_functions_discovery.h"
+#include "femu_functions_pal.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -379,4 +380,45 @@ bool femu_find_node(femu_node_location_t *node) {
 
 bool femu_find_worker_node(femu_node_location_t *node) {
   return find_node(node, true);
+}
+
+bool femu_functions_python(const char *source, const char *runtime) {
+  char path[PATH_MAX];
+  bool declared = runtime && *runtime;
+  bool python = declared && strlen(runtime) == 9 && !strncmp(runtime, "python31", 8) &&
+                runtime[8] >= '0' && runtime[8] <= '4';
+  bool package = !declared && join(path, source, "package.json") && !access(path, F_OK);
+  bool requirements = !declared && join(path, source, "requirements.txt") && !access(path, F_OK);
+  return femu_fn_choose_python(declared, python, package, requirements);
+}
+
+bool femu_find_python_runner(char path[PATH_MAX], char *error, size_t cap) {
+  snprintf(error, cap, "the bundled Python runner (runner-python/runner.py) was not found");
+  const char *override = getenv("FIREEMU_RUNNER_PYTHON");
+  if (override) {
+    if (regular(override, false) && absolute_path(path, override)) return true;
+    snprintf(error, cap, "FIREEMU_RUNNER_PYTHON names %s, which is not a readable file", override);
+    return false;
+  }
+  char exe[PATH_MAX], dir[PATH_MAX];
+#ifdef __APPLE__
+  uint32_t size = sizeof exe;
+  if (_NSGetExecutablePath(exe, &size)) return false;
+#else
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  if (n < 0) return false;
+  exe[n] = 0;
+#endif
+  if (!realpath(exe, dir)) return false;
+  for (int i = 0; i < 2; i++) {
+    parent(dir);
+    if (join(path, dir, "runner-python/runner.py") && regular(path, false)) return true;
+  }
+  if (!realpath(exe, dir)) return false;
+  for (int i = 0; i < 8; ++i) {
+    parent(dir);
+    if (join(path, dir, "tools/runner-python/runner.py") && regular(path, false)) return true;
+    if (!strcmp(dir, "/")) break;
+  }
+  return false;
 }

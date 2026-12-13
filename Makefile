@@ -65,7 +65,7 @@ SERVICES_SRCS += native/services/femu_storage_glob.c
 SERVICES_SRCS += native/services/femu_storage_quota.c
 SERVICES_SRCS += native/services/femu_bearer.c
 SERVICES_SRCS += native/services/femu_auth_view.c
-FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c native/functions/femu_functions_discovery.c native/functions/femu_functions_worker_logs.c native/functions/femu_functions_ui_history.c
+FUNCTIONS_SRCS := native/functions/generated/FemuFunctionsSpec.c native/functions/femu_functions.c native/functions/femu_tzdb_bundle.c native/functions/femu_functions_runtime.c native/functions/femu_functions_discovery.c native/functions/femu_functions_python.c native/functions/femu_functions_worker_logs.c native/functions/femu_functions_ui_history.c
 LIB_SRCS := $(BASE_SRCS) $(CODEC_SRCS) $(STORE_SRCS) $(JSON_SRCS) $(CRYPTO_SRCS) $(IO_SRCS) $(WIRE_SRCS) $(RE2_SRCS) $(CEL_SRCS) $(SERVICES_SRCS) $(FUNCTIONS_SRCS)
 # Pub/Sub (native/pubsub): one file per line.
 CPPFLAGS += -Inative/pubsub
@@ -152,7 +152,7 @@ build:
 # builds (CC=/usr/bin/clang, in an APFS clone of this tree) never reuse each other's objects; a replay then
 # recompiles only the mutated file. Header dependencies come from -MMD.
 OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
-TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c)
+TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c test/test_functions_python.c)
 CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c)
 
 $(OBJ_ROOT)/test/%.o: %.c
@@ -221,7 +221,7 @@ test-serial: test-auth-attribute-numbers test-auth-updated-settings test-fn-remo
 
 # The sanitizer build is incremental too, under its own object tree.
 SAN_OBJ_ROOT := build/obj/asan-$(notdir $(firstword $(SAN_CC)))
-SAN_OBJS := $(patsubst %.c,$(SAN_OBJ_ROOT)/%.o,$(LIB_SRCS) test/test_main.c)
+SAN_OBJS := $(patsubst %.c,$(SAN_OBJ_ROOT)/%.o,$(LIB_SRCS) test/test_main.c test/test_functions_python.c)
 
 $(SAN_OBJ_ROOT)/%.o: %.c
 	@mkdir -p $(dir $@)

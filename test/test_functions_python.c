@@ -1,0 +1,76 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "femu_functions_discovery.h"
+#include "femu_functions_python.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void fixture_file(const char *path, const char *text) {
+  FILE *file = fopen(path, "w");
+  assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+void test_functions_python(void) {
+  char tmp[PATH_MAX], root[PATH_MAX], package[PATH_MAX], requirements[PATH_MAX];
+  const char *base = getenv("TMPDIR");
+  assert(snprintf(tmp, sizeof tmp, "%s/femu-python-XXXXXX", base && *base ? base : "/tmp") < PATH_MAX);
+  assert(mkdtemp(tmp) && realpath(tmp, root));
+  snprintf(package, sizeof package, "%s/package.json", root);
+  snprintf(requirements, sizeof requirements, "%s/requirements.txt", root);
+  FILE *table = fopen("verification/pict/functions-python.tsv", "r");
+  char row[128], runtime[24];
+  assert(table && fgets(row, sizeof row, table));
+  unsigned count = 0;
+  while (fgets(row, sizeof row, table)) {
+    int pkg, req;
+    assert(sscanf(row, "%23s%d%d", runtime, &pkg, &req) == 3);
+    if (pkg) fixture_file(package, "{}");
+    if (req) fixture_file(requirements, "");
+    bool automatic = !strcmp(runtime, "auto");
+    assert(femu_functions_python(root, automatic ? NULL : runtime) ==
+           (automatic ? !pkg && req : !strncmp(runtime, "python", 6)));
+    if (pkg) assert(!unlink(package));
+    if (req) assert(!unlink(requirements));
+    ++count;
+  }
+  assert(count >= 5 && !fclose(table));
+  assert(!femu_functions_python(root, "python315"));
+  assert(!femu_functions_python(root, "python31/"));
+  femu_python_env_t env;
+  char error[4096], bin[PATH_MAX], script[PATH_MAX], link[PATH_MAX];
+  assert(!femu_python_preflight(root, "python312", &env, error, sizeof error));
+  assert(strstr(error, "python3.12 -m venv venv"));
+  snprintf(bin, sizeof bin, "%s/bin", env.venv);
+  snprintf(script, sizeof script, "%s/probe", root);
+  strcpy(link, env.interpreter);
+  assert(!mkdir(env.venv, 0700) && !mkdir(bin, 0700));
+  assert(!symlink("../../probe", link));
+  assert(!femu_python_preflight(root, NULL, &env, error, sizeof error));
+  assert(strstr(error, "Missing virtual environment"));
+  fixture_file(script, "#!/no/such/python\n");
+  assert(!chmod(script, 0600));
+  assert(!femu_python_preflight(root, NULL, &env, error, sizeof error));
+  assert(strstr(error, "Permission denied (os error 13)"));
+  assert(!chmod(script, 0700));
+  assert(!femu_python_preflight(root, NULL, &env, error, sizeof error));
+  assert(strstr(error, "No such file or directory (os error 2)"));
+  fixture_file(script, "#!/bin/sh\necho 3.11; echo missing >&2; exit 1\n");
+  assert(!chmod(script, 0700));
+  assert(!femu_python_preflight(root, "python312", &env, error, sizeof error));
+  assert(strstr(error, "runs Python 3.11"));
+  assert(!femu_python_preflight(root, NULL, &env, error, sizeof error));
+  assert(strstr(error, "requirements.txt'? (missing)"));
+  fixture_file(script, "#!/bin/sh\n[ \"$1 $2 $3\" = '-I -B -c' ] && [ -d \"$CLOUDSDK_CONFIG\" ] || exit 1\nprintf '3.12\\n1.0\\n2.0\\n'\n");
+  assert(femu_python_preflight(root, "python312", &env, error, sizeof error));
+  assert(!strcmp(env.sdk, "1.0") && !strcmp(env.admin, "2.0"));
+  char *argv[7];
+  femu_python_argv(&env, "runner.py", root, argv);
+  assert(!strcmp(argv[0], link) && !strcmp(argv[1], "runner.py") && !strcmp(argv[2], "--source"));
+  assert(argv[3] == root && !strcmp(argv[4], "--codebase") && !strcmp(argv[5], "default") && !argv[6]);
+  assert(!unlink(script) && !unlink(link) && !rmdir(bin) && !rmdir(env.venv) && !rmdir(root));
+}

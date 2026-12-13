@@ -2,6 +2,10 @@
 #define FEMU_FUNCTIONS_DISCOVERY_H
 #include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
+
+bool femu_functions_python(const char *source, const char *runtime);
+bool femu_find_python_runner(char path[PATH_MAX], char *error, size_t cap);
 
 typedef struct {
   char path[PATH_MAX], beside[2][PATH_MAX];
