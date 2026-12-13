@@ -1591,7 +1591,7 @@ static const char *rt_fn_signature_type(const femu_fn_def_t *def) {
   return def->generation == 1U ? "event" : "cloudevent";
 }
 
-static void rt_plan_put_configured_secrets(fn_dynbuf_t *plan,
+static bool rt_plan_put_configured_secrets(fn_dynbuf_t *plan,
                                            const femu_json_val_t *cfg_funcs,
                                            const char *name) {
   fn_db_puts(plan, ",\"secrets\":[");
@@ -1606,13 +1606,12 @@ static void rt_plan_put_configured_secrets(fn_dynbuf_t *plan,
       const femu_json_val_t *sec = (po && po->kind == FEMU_JSON_OBJECT)
                                        ? femu_json_object_get(po, femu_slice_from_cstr("secrets"))
                                        : NULL;
-      if (!sec) sec = femu_json_object_get(item, femu_slice_from_cstr("secrets"));
-      if (sec && sec->kind == FEMU_JSON_ARRAY) {
-        size_t emitted = 0U;
+      if (sec) {
+        if (sec->kind != FEMU_JSON_ARRAY) return false;
         for (size_t j = 0U; j < sec->u.array_val.count; j++) {
           const femu_json_val_t *s = &sec->u.array_val.items[j];
-          if (s->kind != FEMU_JSON_STRING) continue;
-          if (emitted++ != 0U) fn_db_puts(plan, ",");
+          if (s->kind != FEMU_JSON_STRING) return false;
+          if (j != 0U) fn_db_puts(plan, ",");
           fn_db_put_json_str(plan, (const char *)s->u.str_val.ptr, s->u.str_val.len);
         }
       }
@@ -1620,23 +1619,29 @@ static void rt_plan_put_configured_secrets(fn_dynbuf_t *plan,
     }
   }
   fn_db_puts(plan, "]");
+  return true;
 }
 
 /* The configured registry, not the list of SDK exports, determines which processes to start. */
 static bool rt_plan_function_workers(femu_fn_runtime_t *rt, const femu_fn_registry_t *registry) {
   femu_arena_t cfg_arena;
   bool has_cfg_manifest = false;
+  bool cfg_arena_inited = false;
   const femu_json_val_t *cfg_funcs = NULL;
-  if (rt->configured_manifest.buf != NULL && femu_arena_init(&cfg_arena, 8192U)) {
+  if (rt->configured_manifest.buf != NULL) {
+    if (!femu_arena_init(&cfg_arena, 8192U)) return false;
+    cfg_arena_inited = true;
     femu_json_val_t cfg_root;
     if (femu_json_parse(femu_slice_from_bytes((const uint8_t *)rt->configured_manifest.buf,
                                               rt->configured_manifest.len),
                         &cfg_arena,
-                        &cfg_root) == FEMU_JSON_OK &&
-        cfg_root.kind == FEMU_JSON_OBJECT) {
-      cfg_funcs = femu_json_object_get(&cfg_root, femu_slice_from_cstr("functions"));
-      has_cfg_manifest = true;
+                        &cfg_root) != FEMU_JSON_OK ||
+        cfg_root.kind != FEMU_JSON_OBJECT) {
+      femu_arena_destroy(&cfg_arena);
+      return false;
     }
+    cfg_funcs = femu_json_object_get(&cfg_root, femu_slice_from_cstr("functions"));
+    has_cfg_manifest = true;
   }
   fn_dynbuf_t plan;
   fn_db_init(&plan, 512U);
@@ -1647,6 +1652,7 @@ static bool rt_plan_function_workers(femu_fn_runtime_t *rt, const femu_fn_regist
     fn_db_put_json_str(&plan, name, strlen(name));
   }
   fn_db_puts(&plan, "],\"functions\":[");
+  bool secrets_ok = true;
   for (uint32_t i = 0U; i < registry->count; i++) {
     const femu_fn_def_t *def = &registry->defs[i];
     if (i != 0U) fn_db_puts(&plan, ",");
@@ -1659,16 +1665,19 @@ static bool rt_plan_function_workers(femu_fn_runtime_t *rt, const femu_fn_regist
     const char *sig = rt_fn_signature_type(def);
     fn_db_put_json_str(&plan, sig, strlen(sig));
     fn_db_puts(&plan, def->kind == FEMU_FN_TRIG_AUTH_BLOCKING ? ",\"blockingAuth\":true" : ",\"blockingAuth\":false");
-    if (has_cfg_manifest) rt_plan_put_configured_secrets(&plan, cfg_funcs, def->name);
+    if (has_cfg_manifest && !rt_plan_put_configured_secrets(&plan, cfg_funcs, def->name)) {
+      secrets_ok = false;
+      break;
+    }
     fn_db_puts(&plan, "}");
   }
   fn_db_puts(&plan, "]}");
   femu_i128_t mono = rt_mono_ns();
-  bool ok = !plan.oom && rt_sync_worker_clock(rt, femu_vclock_sample(&rt->srv->clock, mono),
-                                               femu_vclock_elapsed_nanos(&rt->srv->clock, mono)) &&
+  bool ok = secrets_ok && !plan.oom && rt_sync_worker_clock(rt, femu_vclock_sample(&rt->srv->clock, mono),
+                                                            femu_vclock_elapsed_nanos(&rt->srv->clock, mono)) &&
             rt_send_ipc_json(rt, plan.buf, plan.len);
   fn_db_free(&plan);
-  if (rt->configured_manifest.buf != NULL) femu_arena_destroy(&cfg_arena);
+  if (cfg_arena_inited) femu_arena_destroy(&cfg_arena);
   return ok;
 }
 

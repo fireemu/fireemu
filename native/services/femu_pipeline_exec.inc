@@ -387,16 +387,31 @@ static const char *fs_pipeline_geopoint_problem(const femu_json_val_t *value) {
 static const char *fs_pipeline_options_problem(const femu_json_val_t *object, femu_arena_t *arena, bool *oom);
 static const char *fs_pipeline_stage_args_problem(const femu_json_val_t *stage, femu_arena_t *arena, bool *oom);
 
+/* Count effective Value discriminator keys after Rust-style null stripping (nullValue itself remains significant). */
+static size_t fs_pipeline_effective_value_keys(const femu_json_val_t *value, const femu_json_member_t **only_out) {
+  if (!value || value->kind != FEMU_JSON_OBJECT) return 0U;
+  size_t count = 0U;
+  const femu_json_member_t *only = NULL;
+  for (size_t i = 0U; i < value->u.object_val.count; ++i) {
+    const femu_json_member_t *m = &value->u.object_val.members[i];
+    if (m->value->kind == FEMU_JSON_NULL &&
+        !femu_slice_eq(m->key, femu_slice_from_cstr("nullValue")) &&
+        !femu_slice_eq(m->key, femu_slice_from_cstr("null_value"))) {
+      continue;
+    }
+    only = m;
+    count++;
+  }
+  if (only_out) *only_out = count == 1U ? only : NULL;
+  return count;
+}
+
 /* The transcoder leaves the shape of each Value map entry to the expression decoder.
  * A map field name is user data, even when it happens to spell a Value discriminator. */
 static const char *fs_pipeline_value_problem(const femu_json_val_t *value, femu_arena_t *arena, bool *oom) {
-  if (value->kind != FEMU_JSON_OBJECT || value->u.object_val.count != 1U)
+  const femu_json_member_t *member = NULL;
+  if (value->kind != FEMU_JSON_OBJECT || fs_pipeline_effective_value_keys(value, &member) != 1U)
     return fs_json_value_problem_ex(value, NULL, arena, oom, NULL);
-  const femu_json_member_t *member = &value->u.object_val.members[0];
-  if (member->value->kind == FEMU_JSON_NULL &&
-      !femu_slice_eq(member->key, femu_slice_from_cstr("nullValue")) &&
-      !femu_slice_eq(member->key, femu_slice_from_cstr("null_value")))
-    return "a value must have exactly one *Value key";
   const femu_json_val_t *point = fs_pipeline_member(value, "geoPointValue", "geo_point_value");
   if (point) return fs_pipeline_geopoint_problem(point);
   const femu_json_val_t *stamp = fs_pipeline_member(value, "timestampValue", "timestamp_value");
@@ -572,6 +587,9 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   const femu_json_val_t *pipeline = femu_json_object_get(structured, femu_slice_from_cstr("pipeline"));
   const femu_json_val_t *stages = femu_json_object_get(pipeline, femu_slice_from_cstr("stages"));
   if (fs_pipeline_wire_error(svc, arena, &root, stages, status, reason, ct, out)) return true;
+  if (producer && producer->input->kind == FS_READ_TIME && producer->input->commit)
+    return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("auto_commit_transaction requires a transaction or new_transaction consistency selector"),
+                               femu_slice_from_cstr(""), true, status, reason, ct, out);
   if (!producer && fs_pipeline_bytes_problem(&root))
     return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(kFsPayloadInvalid), femu_slice_from_cstr(""), true,
                                status, reason, ct, out);
@@ -721,7 +739,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     if (offset || femu_slice_eq(op->u.str_val, femu_slice_from_cstr("limit"))) {
       const femu_json_val_t *number = femu_json_object_get(param, femu_slice_from_cstr("integerValue"));
       int64_t n = 0;
-      if (param->kind != FEMU_JSON_OBJECT || param->u.object_val.count != 1U || !number ||
+      if (param->kind != FEMU_JSON_OBJECT || fs_pipeline_effective_value_keys(param, NULL) != 1U || !number ||
           !((number->kind == FEMU_JSON_INT64 && (n = number->u.int64_val, true)) ||
             (number->kind == FEMU_JSON_STRING && parse_i64_decimal_slice(number->u.str_val, &n))))
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
@@ -833,9 +851,6 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   if (has_options)
     return fs_pipeline_error(svc, arena, femu_slice_from_cstr("pipeline options are unsupported locally"),
                              femu_slice_from_cstr(""), true, NULL, status, reason, ct, out);
-  if (producer && producer->input->kind == FS_READ_TIME && producer->input->commit)
-    return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("auto_commit_transaction requires a transaction or new_transaction consistency selector"),
-                               femu_slice_from_cstr(""), true, status, reason, ct, out);
   bool live = false;
   femu_svc_err_t admission = producer && svc->profile.kind != FEMU_PROFILE_STRICT
       ? fs_admin_refusal(svc, proj, db, arena, &live) : fs_admit_database(svc, proj, db, arena);

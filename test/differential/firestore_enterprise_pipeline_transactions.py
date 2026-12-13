@@ -117,4 +117,9 @@ def compare(request, host, path, profile):
             source, {"name": "limit", "args": [{"functionValue": {"name": "add", "args": [{"geoPointValue": {"longitude": 181}}]}}]},
         ]}}
     })
+    result["tx_control_limit_null_sibling"] = post("executePipeline", {
+        "structuredPipeline": {"pipeline": {"stages": [
+            source, {"name": "limit", "args": [{"integerValue": "1", "stringValue": None}]},
+        ]}}
+    })
     return result

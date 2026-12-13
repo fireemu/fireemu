@@ -80,6 +80,7 @@ export async function supervise({
     if (published && name) emit({ type: "worker:state", name, alive });
   }
   let serial = 0;
+  let clockVersion = 0;
   let latestClock = {
     instantNanos: process.env.FIREEMU_CLOCK_INSTANT_NANOS ?? "0",
     elapsedNanos: process.env.FIREEMU_CLOCK_ELAPSED_NANOS ?? "0",
@@ -128,7 +129,10 @@ export async function supervise({
     const args = process.argv.slice(1, -1);
     if (spec) args.push("--function", spec.name);
     const child = spawnImpl(process.execPath, args, { env, stdio: ["pipe", "pipe", "inherit"] });
-    const closed = new Promise(resolve => child.once("close", resolve));
+    const exited = new Promise(resolve => {
+      child.once("exit", resolve);
+      child.once("close", resolve);
+    });
     const pending = new Map();
     const key = spec?.name;
     let resolveHello, rejectHello;
@@ -137,9 +141,10 @@ export async function supervise({
     const worker = {
       key,
       child,
-      closed,
+      exited,
       ready,
       pending,
+      clockPromise: Promise.resolve(),
       failed: false,
       fail: null,
       write: msg => child.stdin.write(frame(msg)),
@@ -162,15 +167,51 @@ export async function supervise({
     };
     worker.fail = fail;
     child.once("error", fail);
+    child.once("exit", () => fail(new Error("Functions worker exited")));
     child.once("close", () => fail(new Error("Functions worker exited")));
     child.stdin.on("error", error => {
       try { child.kill("SIGKILL"); } catch {}
       fail(error);
     });
+    const syncClockLoop = helloMsg => {
+      const targetVersion = clockVersion;
+      if (!latestClock.type) {
+        clearTimeout(deadline);
+        resolveHello(helloMsg);
+        return;
+      }
+      const syncId = "sync-" + ++serial;
+      pending.set(syncId, {
+        resolve: reply => {
+          if (stopped || worker.failed) return;
+          if (reply && reply.ok === false) {
+            try { child.kill("SIGKILL"); } catch {}
+            fail(new Error(reply.error || "Functions worker clock sync failed"));
+            return;
+          }
+          if (clockVersion !== targetVersion) {
+            syncClockLoop(helloMsg);
+            return;
+          }
+          clearTimeout(deadline);
+          resolveHello(helloMsg);
+        },
+        reject: error => {
+          try { child.kill("SIGKILL"); } catch {}
+          fail(error);
+        },
+      });
+      try {
+        worker.write({ ...sample(), invocationId: syncId });
+      } catch (error) {
+        pending.delete(syncId);
+        try { child.kill("SIGKILL"); } catch {}
+        fail(error);
+      }
+    };
     const reader = new Reader(message => {
       if (stopped || worker.failed) return;
       if (message.type === "hello") {
-        clearTimeout(deadline);
         if (spec && !message.manifest.functions.some(f => f.name === key)) {
           try { child.kill("SIGKILL"); } catch {}
           fail(new Error("Function missing from worker manifest"));
@@ -178,33 +219,7 @@ export async function supervise({
         }
         worker.port = message.httpPort;
         report(key, true);
-        if (latestClock.type) {
-          const syncId = "sync-" + ++serial;
-          pending.set(syncId, {
-            resolve: reply => {
-              if (stopped || worker.failed) return;
-              if (reply && reply.ok === false) {
-                try { child.kill("SIGKILL"); } catch {}
-                fail(new Error(reply.error || "Functions worker clock sync failed"));
-                return;
-              }
-              resolveHello(message);
-            },
-            reject: error => {
-              try { child.kill("SIGKILL"); } catch {}
-              fail(error);
-            },
-          });
-          try {
-            worker.write({ ...sample(), invocationId: syncId });
-          } catch (error) {
-            pending.delete(syncId);
-            try { child.kill("SIGKILL"); } catch {}
-            fail(error);
-          }
-          return;
-        }
-        resolveHello(message);
+        syncClockLoop(message);
       } else if (message.type === "appCheck:verify") {
         const requestId = "worker-" + ++serial;
         pendingAdmin.set(requestId, { worker, id: message.requestId });
@@ -292,12 +307,19 @@ export async function supervise({
       const worker = await acquire(message.function);
       emit(await invoke(worker, message));
     } else if (type === "clock:set") {
+      clockVersion++;
       latestClock = message;
       sampled = process.hrtime.bigint();
       const acks = [];
       for (const worker of workers.values()) {
         if (!worker.failed && worker.port !== undefined) {
-          acks.push(invoke(worker, { ...message, invocationId: "clk-" + ++serial }).catch(() => {}));
+          const step = worker.clockPromise.catch(() => {}).then(async () => {
+            if (stopped || worker.failed || workers.get(worker.key) !== worker) return;
+            const reply = await invoke(worker, { ...message, invocationId: "clk-" + ++serial });
+            if (reply && reply.ok === false) throw new Error(reply.error || "Functions worker clock sync failed");
+          });
+          worker.clockPromise = step;
+          acks.push(step);
         }
       }
       await Promise.all(acks);
@@ -382,7 +404,7 @@ export async function supervise({
     return;
   }
   try { discovery.child.kill("SIGKILL"); } catch {}
-  await discovery.closed;
+  await discovery.exited;
   if (stopped) return;
   const exported = new Map(hello.manifest.functions.map(spec => [spec.name, spec]));
   for (const entry of entries) {
@@ -408,12 +430,18 @@ export async function supervise({
         aborted = true;
         proxy?.destroy();
       };
+      const onSocketClose = () => {
+        if (!res.writableEnded) abort();
+      };
+      const cleanup = () => {
+        req.socket?.off("close", onSocketClose);
+      };
       req.on("error", abort);
       req.on("aborted", abort);
-      req.socket?.once("close", () => {
-        if (!res.writableEnded) abort();
-      });
+      req.socket?.once("close", onSocketClose);
+      res.once("finish", cleanup);
       res.once("close", () => {
+        cleanup();
         if (!res.writableEnded) abort();
       });
       try {
@@ -429,6 +457,7 @@ export async function supervise({
           return;
         }
         const worker = await acquire(name);
+        await worker.clockPromise;
         if (aborted || req.destroyed || req.socket?.destroyed || res.destroyed || stopped) return;
         if (!worker.port || worker.failed) {
           res.writeHead(503, { "content-length": "0" }).end();

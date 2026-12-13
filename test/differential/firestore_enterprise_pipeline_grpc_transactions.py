@@ -80,4 +80,7 @@ def compare(host, tmp, profile, large, field, varint, stage, fields):
         results[profile + "_missing_read_time_autocommit"] = rpc(
             "ExecutePipeline", missing + pipeline + field(7, b"\x08" + varint(1788004860)) + b"\x48\x01"
         )
+        results[profile + "_empty_read_time_autocommit"] = rpc(
+            "ExecutePipeline", db + field(2, field(1, b"")) + field(7, b"\x08" + varint(1788004860)) + b"\x48\x01"
+        )
     return results
