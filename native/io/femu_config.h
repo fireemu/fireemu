@@ -82,6 +82,7 @@ typedef struct {
   /* Paths as written (relative ones are relative to the working directory, as the reference reads them); empty
    * when absent. */
   char rules_source[FEMU_CONFIG_MAX_PATH];
+  bool rules_disabled;
   char storage_rules[FEMU_CONFIG_MAX_PATH];
   char functions_source[FEMU_CONFIG_MAX_PATH];
   char functions_manifest[FEMU_CONFIG_MAX_PATH];

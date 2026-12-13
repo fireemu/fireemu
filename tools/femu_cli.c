@@ -1138,6 +1138,7 @@ static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owne
   }
   cfg->has_firestore_create_time = c->has_firestore_create_time;
   cfg->firestore_create_time = c->firestore_create_time;
+  cfg->rules_disabled = c->rules_disabled;
   if (c->rules_source[0] != '\0') {
     size_t n = 0U;
     o->firestore_rules = read_config_rules(c->rules_source, &n);

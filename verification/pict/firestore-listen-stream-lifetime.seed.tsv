@@ -1,0 +1,7 @@
+Profile	ProductionExact	Lifetime	FirestoreSelected
+emulator	false	unset	true
+strict	false	unset	true
+strict	true	unset	true
+strict	false	oneHour	true
+strict	true	unlimited	true
+strict	false	oneHour	false

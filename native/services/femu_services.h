@@ -411,6 +411,7 @@ typedef struct {
    * (reference `unsigned_mock`). Empty until the server sets it; then no ID token is taken. */
   femu_slice_t project_id;
   femu_cel_ruleset_t *active_rules;  /* Optional loaded Firestore + Storage Security Rules */
+  bool rules_disabled;               /* `rules.executionMode == "disabled"` */
   char *active_rules_source;
   size_t active_rules_source_len;
   /* The named databases' own rulesets (`femu_services_firestore_ruleset` chooses among them and `active_rules`). */
@@ -898,6 +899,16 @@ bool femu_services_write_stream_step(femu_services_t *svc,
 
 femu_grpc_listen_stream_t *femu_services_listen_stream_create(femu_services_t *svc);
 femu_grpc_listen_stream_t *femu_services_wc_listen_stream_create(femu_services_t *svc);
+void femu_services_listen_stream_open(femu_services_t *svc,
+                                      femu_grpc_listen_stream_t *ls,
+                                      femu_slice_t auth_header,
+                                      femu_slice_t default_project,
+                                      femu_i128_t opened_at,
+                                      femu_arena_t *arena);
+bool femu_services_listen_stream_is_end_user(const femu_grpc_listen_stream_t *ls);
+bool femu_services_listen_stream_deadline_reached(const femu_services_t *svc,
+                                                  const femu_grpc_listen_stream_t *ls,
+                                                  femu_i128_t now);
 void femu_services_listen_stream_destroy(femu_grpc_listen_stream_t *ls);
 bool femu_services_listen_stream_step(femu_services_t *svc,
                                       femu_grpc_listen_stream_t *ls,
