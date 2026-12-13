@@ -13,7 +13,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def inventory(binary, fixture, scratch, reference, *, configured=True, enqueue=True, after_enqueue=None):
+def inventory(binary, fixture, scratch, reference, *, configured=True, enqueue=True, after_enqueue=None, console=None):
     ready = scratch / "ready.json"
     argv = [str(binary), "up", "--only", "functions" if configured else "firestore",
             "--project", "demo-app", "--http-port", "0", "--firestore-port", "0",
@@ -49,6 +49,8 @@ def inventory(binary, fixture, scratch, reference, *, configured=True, enqueue=T
                         return response.status, json.load(response)
                 except HTTPError as error:
                     return error.code, json.load(error)
+            if console is not None:
+                return console(endpoint, auth)
             snapshots = [read()]
             if configured and not enqueue:
                 control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/")

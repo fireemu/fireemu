@@ -11,6 +11,7 @@
 
 #include "femu_product_registry.h"
 #include "femu_ui.h"
+#include "femu_ui_console.h"
 #include "femu_ui_assets.h"
 
 #define FEMU_TEST_SUITES_UI_1(X)  \
@@ -302,6 +303,17 @@ static FEMU_TEST_NOINLINE void test_ui_1_asset_resolve(void) {
 
 /* Reference `host_and_control_character_checks` and the forwarded-path rule. */
 static FEMU_TEST_NOINLINE void test_ui_1_pure_checks(void) {
+  for (unsigned c = 0; c <= UINT8_MAX; c++) {
+    bool query = c > ' ' && c != '#' && c != 127;
+    CHECK(femu_ui_target_byte((uint8_t)c, true) == query);
+    CHECK(femu_ui_target_byte((uint8_t)c, false) == (query && c != '?'));
+    CHECK(femu_ui_alert_byte((uint8_t)c) == (c >= ' ' && c <= '~'));
+  }
+  CHECK(femu_ui_inline_bytes(0) == 0);
+  CHECK(femu_ui_inline_bytes(131071) == 131071);
+  CHECK(femu_ui_inline_bytes(131072) == 131072);
+  CHECK(femu_ui_inline_bytes(131073) == 131072);
+  CHECK(femu_ui_inline_bytes(UINT64_MAX) == 131072);
   static const char *const k_local[] = {"localhost:4000", "127.0.0.1", "127.0.0.2", "LOCALHOST:4000", "[::1]:4000",
                                         "localhost", "[::1]", "127.255.255.255:65535", "localhost:+80"};
   for (size_t i = 0U; i < sizeof(k_local) / sizeof(k_local[0]); i++) {

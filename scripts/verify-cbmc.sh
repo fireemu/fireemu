@@ -221,6 +221,7 @@ harness verification/cbmc/verify_tx_agg.c proof_tx_agg_and_pal_kernels 0 "" "--o
 harness verification/cbmc/verify_functions_storage_endpoint.c proof_functions_storage_endpoint 0 "" "--unwind 3 --unsigned-overflow-check"
 harness verification/cbmc/verify_ui_service_selection.c proof_ui_service_selection 0 "-Inative/ui" "--unwind 1"
 harness verification/cbmc/verify_ui_index.c proof_ui_index 0 "-Inative/ui" "--unwind 1"
+harness verification/cbmc/verify_ui_console.c proof_ui_console 0 "-Inative/ui" "--unwind 1"
 harness verification/cbmc/verify_storage_copy_empty.c proof_storage_copy_empty 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_storage_optional_text.c proof_storage_optional_text 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fn_subscription.c proof_fn_subscription 0 "" "--unsigned-overflow-check"

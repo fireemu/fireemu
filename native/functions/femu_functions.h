@@ -9,6 +9,8 @@
 #include "femu_functions_pal.h"
 #include "FemuFunctionsSpec.h"
 
+#define FEMU_FN_ALERT_EVENT "google.firebase.firebasealerts.alerts.v1.published"
+
 /* --- Milestone 7: Firebase Cloud Functions Domain Core, Schedule, Dotenv, & EventOutbox --- */
 
 #ifndef FEMU_FN_MAX_ACTIVE_RECORDS
@@ -235,7 +237,8 @@ typedef enum {
   FEMU_FN_TRIG_PUBSUB = 6,
   FEMU_FN_TRIG_SCHEDULE = 7,
   FEMU_FN_TRIG_TASKS = 8,
-  FEMU_FN_TRIG_REMOTE_CONFIG = 9
+  FEMU_FN_TRIG_REMOTE_CONFIG = 9,
+  FEMU_FN_TRIG_ALERT = 10
 } femu_fn_trigger_kind_t;
 
 typedef enum {
@@ -324,6 +327,8 @@ typedef struct {
 
   /* Pub/Sub trigger options */
   char pubsub_topic[128];
+  char alert_type[129], alert_app[256];
+  bool alert_has_app;
 
   femu_fn_task_queue_options_t task_queue;
 

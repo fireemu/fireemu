@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <time.h>
 
 #include "femu_appcheck.h"
 #include "femu_crypto.h"
@@ -20,9 +21,11 @@
 #include "femu_functions_runtime.h"
 #include "femu_json.h"
 #include "femu_profile.h"
+#include "femu_ps_rest_json.h"
 #include "femu_rtdb_rest.h"
 #include "femu_storage_config.h"
 #include "femu_ui_assets.h"
+#include "femu_ui_console.h"
 #include "femu_ui_selection.h"
 #include "femu_wire.h"
 
@@ -37,6 +40,7 @@
 typedef enum {
   UI_FWD_JSON = 0,     /* Firestore, Auth, control: the answer's body as JSON */
   UI_FWD_JSON_NO_STORE, /* the same, `Cache-Control: no-store` (privileged diagnostics, App Check secrets) */
+  UI_FWD_INVOKE,
   UI_FWD_STORAGE,      /* the Storage JSON API: the answer's own headers */
   UI_FWD_DOWNLOAD,     /* a Storage download: saved, never rendered */
   UI_FWD_INDEX,        /* `GET /v1/sessions` for the page's configuration */
@@ -52,6 +56,7 @@ typedef struct {
   bool keep_alive;
   bool head; /* a HEAD of the page: the head only */
   bool sent;
+  uint64_t started_ms;
   uint8_t *out;
   size_t out_len, out_pos;
   uint8_t *in;
@@ -64,6 +69,9 @@ typedef struct {
 typedef struct {
   bool active;
   femu_conn_ref_t conn;
+  bool functions;
+  femu_fn_ui_cursor_t cursor;
+  uint64_t poll_ms;
   uint64_t seen_seq;
   uint64_t seen_incarnation;
   uint64_t beat_ms; /* the last heartbeat (0: none yet) */
@@ -310,6 +318,7 @@ static const char *reason_of(uint16_t status) {
     case 403U: return "Forbidden";
     case 404U: return "Not Found";
     case 405U: return "Method Not Allowed";
+    case 409U: return "Conflict";
     case 413U: return "Payload Too Large";
     case 429U: return "Too Many Requests";
     case 500U: return "Internal Server Error";
@@ -551,6 +560,12 @@ typedef struct {
   femu_slice_t body;
 } ui_fwd_plan_t;
 
+static uint64_t ui_now_ms(void) {
+  struct timespec ts = {0};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000U + (uint64_t)ts.tv_nsec / 1000000U;
+}
+
 static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
                                         const femu_http1_req_t *req, const ui_fwd_plan_t *plan, ui_fwd_t **out);
 static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f);
@@ -575,8 +590,8 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
     buf_puts(&b, "?");
     buf_put(&b, plan->query.ptr, plan->query.len);
   }
-  buf_putf(&b, " HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\nAuthorization: %s\r\n", (unsigned)plan->host_port,
-           plan->auth);
+  buf_putf(&b, " HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n", (unsigned)plan->host_port);
+  if (plan->auth) buf_putf(&b, "Authorization: %s\r\n", plan->auth);
   if (plan->extra != NULL) buf_puts(&b, plan->extra);
   buf_putf(&b, "Content-Length: %zu\r\n\r\n", plan->body.len);
   buf_put(&b, plan->body.ptr, plan->body.len);
@@ -610,6 +625,8 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
   f->fd = fd;
   f->conn = conn;
   f->kind = plan->kind;
+  f->started_ms = ui_now_ms();
+  f->head = ieq(plan->method, "head");
   f->keep_alive = req->keep_alive;
   f->out = (uint8_t *)b.p;
   f->out_len = b.len;
@@ -625,13 +642,13 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
 typedef struct {
   uint16_t status;
   char reason[64]; /* the status line's reason phrase */
-  femu_http_header_t headers[32];
+  femu_http_header_t headers[FEMU_HTTP1_MAX_HEADERS];
   size_t header_count;
   femu_slice_t content_type;
   femu_slice_t body;
 } ui_answer_t;
 
-static bool parse_answer(const uint8_t *buf, size_t len, ui_answer_t *a) {
+static bool parse_answer(uint8_t *buf, size_t len, ui_answer_t *a, bool invoke, bool head) {
   memset(a, 0, sizeof(*a));
   size_t end = 0U;
   while (end + 4U <= len && memcmp(buf + end, "\r\n\r\n", 4U) != 0) end++;
@@ -657,7 +674,7 @@ static bool parse_answer(const uint8_t *buf, size_t len, ui_answer_t *a) {
     a->reason[i] = (char)c;
   }
   a->reason[rlen] = '\0';
-  bool has_length = false;
+  bool has_length = false, chunked = false;
   uint64_t length = 0U;
   size_t at = line + 2U;
   while (at < end + 2U) {
@@ -671,7 +688,10 @@ static bool parse_answer(const uint8_t *buf, size_t len, ui_answer_t *a) {
     while (v < ve && (buf[v] == ' ' || buf[v] == '\t')) v++;
     while (ve > v && (buf[ve - 1U] == ' ' || buf[ve - 1U] == '\t')) ve--;
     femu_slice_t value = femu_slice_from_bytes(buf + v, ve - v);
-    if (ieq(name, "transfer-encoding")) return false; /* the ports answer these routes with a length */
+    if (ieq(name, "transfer-encoding")) {
+      if (!invoke || !ieq(value, "chunked")) return false;
+      chunked = true;
+    }
     if (ieq(name, "content-length")) {
       if (value.len == 0U || value.len > 12U) return false;
       length = 0U;
@@ -680,7 +700,7 @@ static bool parse_answer(const uint8_t *buf, size_t len, ui_answer_t *a) {
         length = length * 10U + (uint64_t)(value.ptr[i] - '0');
       }
       has_length = true;
-    } else if (ieq(name, "content-type")) {
+    } else if (!invoke && ieq(name, "content-type")) {
       a->content_type = value;
     } else if (a->header_count < sizeof(a->headers) / sizeof(a->headers[0])) {
       a->headers[a->header_count].name = name;
@@ -691,7 +711,10 @@ static bool parse_answer(const uint8_t *buf, size_t len, ui_answer_t *a) {
   }
   size_t body_at = end + 4U;
   size_t avail = len - body_at;
-  if (has_length) {
+  if (invoke && (head || status == 204 || status == 304)) avail = 0;
+  else if (chunked) {
+    avail = femu_http1_dechunk(femu_slice_from_bytes(buf + body_at, avail), buf + body_at);
+  } else if (has_length) {
     if (length > avail) return false;
     avail = (size_t)length;
   }
@@ -886,14 +909,70 @@ static void finish_relay(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a) 
 
 /* The reply below can close the page's connection at once (`Connection: close`), and `ui_on_close` releases the
  * forwards of a closed connection: the forward leaves the table first so it is released here only. */
+static bool ui_header_safe(femu_slice_t key, femu_slice_t value);
+
+static bool ui_hop_header(femu_slice_t name) {
+  return ieq(name, "connection") || ieq(name, "keep-alive") || ieq(name, "proxy-authenticate") ||
+         ieq(name, "proxy-authorization") || ieq(name, "proxy-connection") || ieq(name, "te") ||
+         ieq(name, "trailer") || ieq(name, "transfer-encoding") || ieq(name, "upgrade") || ieq(name, "content-length");
+}
+
+static void finish_invoke(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a) {
+  ui_buf_t out = {0};
+  femu_slice_t shown = a->body;
+  shown.len = (size_t)femu_ui_inline_bytes(shown.len);
+  bool text = femu_utf8_validate(shown.ptr, shown.len);
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 4096U)) {
+    reply_error(srv, f->conn, f->keep_alive, 500U, "INTERNAL : out of memory");
+    return;
+  }
+  if (!text && femu_base64_std_encode(shown, &arena, &shown) != FEMU_CRYPTO_OK) out.oom = true;
+  buf_puts(&out, "{\"body\":");
+  buf_json_str(&out, shown);
+  buf_putf(&out, ",\"bodyEncoding\":\"%s\",\"bodyLength\":%zu,\"durationMs\":%llu,\"status\":%u,\"truncated\":%s,\"headers\":[",
+           text ? "utf8" : "base64", a->body.len, (unsigned long long)(ui_now_ms() - f->started_ms),
+           (unsigned)a->status, a->body.len > 128U * 1024U ? "true" : "false");
+  bool comma = false;
+  for (size_t i = 0; i < a->header_count; i++) {
+    if (ui_hop_header(a->headers[i].name)) continue;
+    if (!ui_header_safe(a->headers[i].name, a->headers[i].value)) {
+      reply_error(srv, f->conn, f->keep_alive, 502U, "BAD_GATEWAY : malformed response header text");
+      buf_free(&out);
+      femu_arena_destroy(&arena);
+      return;
+    }
+    buf_puts(&out, comma ? ",[" : "[");
+    comma = true;
+    /* Hyper serializes response field names in lowercase. */
+    buf_puts(&out, "\"");
+    for (size_t j = 0; j < a->headers[i].name.len; j++) {
+      uint8_t c = a->headers[i].name.ptr[j];
+      if (c >= 'A' && c <= 'Z') c += 32;
+      buf_put(&out, &c, 1U);
+    }
+    buf_puts(&out, "\"");
+    buf_puts(&out, ",");
+    buf_json_str(&out, a->headers[i].value);
+    buf_puts(&out, "]");
+  }
+  buf_puts(&out, "]}");
+  if (out.oom) reply_error(srv, f->conn, f->keep_alive, 500U, "INTERNAL : out of memory");
+  else reply_json(srv, f->conn, f->keep_alive, 200U, femu_slice_from_cstr(out.p), false);
+  buf_free(&out);
+  femu_arena_destroy(&arena);
+}
+
 static void fwd_finish(femu_server_t *srv, ui_fwd_t *f) {
   f->active = false;
   ui_answer_t a;
-  bool parsed = parse_answer(f->in, f->in_len, &a);
+  bool parsed = parse_answer(f->in, f->in_len, &a, f->kind == UI_FWD_INVOKE, f->head);
   if (f->kind == UI_FWD_INDEX || f->kind == UI_FWD_CONFIG || f->kind == UI_FWD_BUCKETS) {
     finish_config(srv, f, parsed ? &a : NULL);
   } else if (!parsed) {
     reply_error(srv, f->conn, f->keep_alive, 502U, "BAD_GATEWAY : the destination port did not answer");
+  } else if (f->kind == UI_FWD_INVOKE) {
+    finish_invoke(srv, f, &a);
   } else {
     finish_relay(srv, f, &a);
   }
@@ -941,7 +1020,8 @@ static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
     (void)femu_event_loop_mod(&srv->loop, f->fd, FEMU_EV_READ, f);
   }
   /* The most bytes an answer may have; the buffer holds one more, so a longer answer is seen as such. */
-  const size_t limit = (size_t)FEMU_UI_MAX_ANSWER_BYTES + UI_HEAD_ROOM;
+  const size_t limit = f->kind == UI_FWD_INVOKE ? FEMU_FN_MAX_RESPONSE_BYTES
+                                                : (size_t)FEMU_UI_MAX_ANSWER_BYTES + UI_HEAD_ROOM;
   for (;;) {
     if (f->in_len == f->in_cap) {
       size_t cap = f->in_cap == 0U ? 65536U : f->in_cap * 2U;
@@ -958,7 +1038,8 @@ static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
     if (r > 0) {
       f->in_len += (size_t)r;
       if (f->in_len > limit) {
-        fwd_fail(srv, f, "BAD_GATEWAY : the answer is too large to relay");
+        fwd_fail(srv, f, f->kind == UI_FWD_INVOKE ? "BAD_GATEWAY : function response exceeds 67108864 bytes"
+                                                 : "BAD_GATEWAY : the answer is too large to relay");
         return;
       }
       continue;
@@ -1294,11 +1375,281 @@ static femu_product_verdict_t front_app_check(femu_server_t *srv, ui_ctx_t *ctx,
   return v;
 }
 
-static femu_product_verdict_t front_functions(femu_server_t *srv, femu_conn_ref_t conn, const femu_http1_req_t *req,
+static const femu_json_val_t *ui_field(const femu_json_val_t *body, const char *key) {
+  const femu_json_val_t *v = femu_json_object_get(body, femu_slice_from_cstr(key));
+  return v && v->kind != FEMU_JSON_NULL ? v : NULL;
+}
+
+static void ui_debug_string(ui_buf_t *out, femu_slice_t value) {
+  femu_ps_buf_t debug;
+  femu_ps_buf_init(&debug);
+  femu_ps_buf_debug_str(&debug, value.ptr, value.len);
+  if (debug.failed) out->oom = true;
+  else buf_put(out, debug.ptr, debug.len);
+  femu_ps_buf_free(&debug);
+}
+
+static bool ui_target_safe(femu_slice_t text, bool query) {
+  for (size_t i = 0; i < text.len; i++) {
+    uint8_t c = text.ptr[i];
+    if (!femu_ui_target_byte(c, query)) return false;
+  }
+  return true;
+}
+
+static bool ui_header_safe(femu_slice_t key, femu_slice_t value) {
+  if (!key.len) return false;
+  for (size_t i = 0; i < key.len; i++) {
+    uint8_t c = key.ptr[i];
+    if (!(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
+        (!c || !strchr("!#$%&'*+-.^_`|~", c))) return false;
+  }
+  for (size_t i = 0; i < value.len; i++) {
+    uint8_t c = value.ptr[i];
+    if (c != '\t' && (c < 32 || c > 126)) return false;
+  }
+  return true;
+}
+
+/* The console ignores padding and ASCII whitespace, including between sextets. */
+static bool ui_decode_body(femu_slice_t input, femu_arena_t *arena, femu_slice_t *body) {
+  uint8_t *raw = femu_arena_alloc(arena, input.len + 1U);
+  if (!raw) return false;
+  const char *alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t len = 0;
+  unsigned bits = 0, acc = 0;
+  for (size_t i = 0; i < input.len; i++) {
+    uint8_t c = input.ptr[i];
+    if (c && strchr("= \t\r\n\f", c)) continue;
+    const char *p = c ? strchr(alphabet, c) : NULL;
+    if (!p) return false;
+    acc = (acc << 6) | (unsigned)(p - alphabet);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      raw[len++] = (uint8_t)(acc >> bits);
+    }
+  }
+  *body = femu_slice_from_bytes(raw, len);
+  return true;
+}
+
+static femu_product_verdict_t ui_action(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
+                                        const femu_http1_req_t *req, femu_slice_t rest, const femu_json_val_t *root,
+                                        femu_arena_t *arena) {
+  ui_buf_t path = {0}, headers = {0}, message = {0};
+  uint16_t status = 400U;
+  const char *error = NULL;
+  char *answer = NULL;
+  femu_product_verdict_t verdict;
+#define UI_INVALID(msg) do { error = "INVALID_ARGUMENT : " msg; goto done; } while (0)
+  if (femu_slice_eq(rest, femu_slice_from_cstr("functions/alerts"))) {
+    const femu_json_val_t *type = ui_field(root, "alertType");
+    femu_slice_t text = type && type->kind == FEMU_JSON_STRING ? type->u.str_val : (femu_slice_t){0};
+    bool valid = text.len && text.len <= 128U;
+    for (size_t i = 0; valid && i < text.len; i++) valid = femu_ui_alert_byte(text.ptr[i]);
+    if (!valid) UI_INVALID("alertType is required (an alerttype such as crashlytics.newFatalIssue)");
+    const femu_json_val_t *app = ui_field(root, "appId");
+    const femu_json_val_t *payload = femu_json_object_get(root, femu_slice_from_cstr("payload"));
+    femu_slice_t app_id = app && app->kind == FEMU_JSON_STRING ? app->u.str_val : (femu_slice_t){0};
+    femu_slice_t data = femu_slice_from_cstr("{}");
+    if (payload && femu_json_write(payload, arena, &data) != FEMU_JSON_OK) goto oom;
+    buf_puts(&path, "{\"specversion\":\"1.0\",\"type\":\"" FEMU_FN_ALERT_EVENT "\",\"id\":\"ui-alert\",\"source\":");
+    buf_putf(&headers, "//firebasealerts.googleapis.com/projects/%s", srv->project_id);
+    if (headers.oom) goto oom;
+    buf_json_str(&path, femu_slice_from_cstr(headers.p));
+    buf_puts(&path, ",\"alerttype\":");
+    buf_json_str(&path, text);
+    if (app_id.ptr) {
+      buf_puts(&path, ",\"appid\":");
+      buf_json_str(&path, app_id);
+    }
+    buf_puts(&path, ",\"data\":");
+    buf_put(&path, data.ptr, data.len);
+    buf_puts(&path, "}");
+    if (path.oom) goto oom;
+    uint32_t delivered;
+    if (!femu_fn_ui_alert(srv->fn_rt, text, app_id, femu_slice_from_cstr(path.p), &delivered)) {
+      status = 429U;
+      error = "RESOURCE_EXHAUSTED : Eventarc delivery capacity exceeded";
+      goto done;
+    }
+    buf_puts(&message, "{\"alertType\":");
+    buf_json_str(&message, text);
+    buf_putf(&message, ",\"delivered\":%u}", delivered);
+    if (message.oom) goto oom;
+    verdict = answered_json(srv, conn, req, 200U, message.p, true);
+    goto cleanup;
+  }
+
+  bool task = ends_with(rest, ":enqueue");
+  femu_slice_t name = femu_slice_from_bytes(rest.ptr + 10U, rest.len - 10U - (task ? 8U : 7U));
+  const femu_fn_def_t *def = femu_fn_ui_lookup(srv->fn_rt, name);
+  if (!def) {
+    status = 404U;
+    buf_puts(&message, "NOT_FOUND : no function named ");
+    ui_debug_string(&message, name);
+    goto done;
+  }
+  if (task ? def->kind != FEMU_FN_TRIG_TASKS :
+             (def->kind != FEMU_FN_TRIG_HTTPS && def->kind != FEMU_FN_TRIG_CALLABLE)) {
+    buf_puts(&message, "INVALID_ARGUMENT : ");
+    ui_debug_string(&message, name);
+    buf_puts(&message, task ? " is not a task-queue function" : " is not an HTTP or callable function");
+    goto done;
+  }
+  uint16_t port = srv->bound_functions_port;
+  const femu_json_val_t *id = ui_field(root, "id");
+  const femu_json_val_t *map = femu_json_object_get(root, femu_slice_from_cstr("headers"));
+  char method[17] = "POST";
+  femu_slice_t query = {0}, body = {0};
+  if (task) {
+    if (id && id->kind != FEMU_JSON_STRING) UI_INVALID("id must be a string");
+    if (map && map->kind == FEMU_JSON_NULL) map = NULL;
+  } else {
+    if (!port) {
+      status = 503U;
+      error = "UNAVAILABLE : the Functions port is not bound, so no function can be invoked";
+      goto done;
+    }
+    const femu_json_val_t *m = ui_field(root, "method");
+    if (m) {
+      if (m->kind != FEMU_JSON_STRING) UI_INVALID("method must be a string");
+      femu_slice_t token = m->u.str_val;
+      if (!token.len || token.len > 16U) UI_INVALID("method must be an HTTP method token");
+      for (size_t i = 0; i < token.len; i++) {
+        uint8_t c = token.ptr[i];
+        if (c >= 'a' && c <= 'z') c -= 32;
+        if (c < 'A' || c > 'Z') UI_INVALID("method must be an HTTP method token");
+        method[i] = (char)c;
+      }
+      method[token.len] = 0;
+    }
+    const femu_json_val_t *p = ui_field(root, "path"), *q = ui_field(root, "query");
+    if (p && p->kind != FEMU_JSON_STRING) UI_INVALID("path must be a string");
+    if (p && p->u.str_val.len && p->u.str_val.ptr[0] != '/') UI_INVALID("path must begin with '/'");
+    buf_putf(&path, "/%s/%s/%s", srv->project_id, def->region, def->name);
+    if (p) buf_put(&path, p->u.str_val.ptr, p->u.str_val.len);
+    if (path.oom) goto oom;
+    if (!ui_target_safe(femu_slice_from_bytes((uint8_t *)path.p, path.len), false))
+      UI_INVALID("path must not contain spaces, control characters, '?' or '#'");
+    if (q && q->kind != FEMU_JSON_STRING) UI_INVALID("query must be a string");
+    if (q) query = q->u.str_val;
+    if (query.len && query.ptr[0] == '?') { query.ptr++; query.len--; }
+    if (!ui_target_safe(query, true)) UI_INVALID("query must not contain spaces, control characters or '#'");
+  }
+  if (map && map->kind != FEMU_JSON_OBJECT) UI_INVALID("headers must be an object of strings");
+  bool content_type = false;
+  for (size_t i = 0; map && i < map->u.object_val.count; i++) {
+    const femu_json_member_t *member = &map->u.object_val.members[i];
+    femu_slice_t key = member->key;
+    bool string = member->value->kind == FEMU_JSON_STRING;
+    if (!string || !ui_header_safe(key, member->value->u.str_val)) {
+      buf_puts(&message, "INVALID_ARGUMENT : header ");
+      ui_debug_string(&message, key);
+      buf_puts(&message, string ? " is not a valid header" : " must be a string");
+      goto done;
+    }
+    femu_slice_t val = member->value->u.str_val;
+    if (task) {
+      if (headers.len) buf_puts(&headers, ",");
+      buf_json_str(&headers, key);
+      buf_puts(&headers, ":");
+      buf_json_str(&headers, val);
+      content_type |= femu_slice_eq(key, femu_slice_from_cstr("Content-Type"));
+    } else if (!ui_hop_header(key) && !ieq(key, "expect") && !ieq(key, "host") && !ieq(key, "x-fireemu-owner-token")) {
+      content_type |= ieq(key, "content-type");
+      buf_put(&headers, key.ptr, key.len);
+      buf_puts(&headers, ": ");
+      buf_put(&headers, val.ptr, val.len);
+      buf_puts(&headers, "\r\n");
+    }
+  }
+  if (headers.oom) goto oom;
+  if (task) {
+    if (id && !femu_fn_task_strict_id_valid(id->u.str_val))
+      UI_INVALID("id can contain only letters ([A-Za-z]), numbers ([0-9]), hyphens (-), or underscores (_). The maximum length is 500 characters.");
+    const femu_json_val_t *when = ui_field(root, "scheduleTime"), *data = ui_field(root, "data");
+    if (when && (when->kind != FEMU_JSON_STRING || !when->u.str_val.len))
+      UI_INVALID("scheduleTime must be an RFC 3339 string");
+    femu_slice_t json = femu_slice_from_cstr("null"), encoded;
+    if (data && femu_json_write(data, arena, &json) != FEMU_JSON_OK) goto oom;
+    buf_puts(&path, "{\"data\":");
+    buf_put(&path, json.ptr, json.len);
+    buf_puts(&path, "}");
+    if (path.oom || femu_base64_std_encode(femu_slice_from_cstr(path.p), arena, &encoded) != FEMU_CRYPTO_OK) goto oom;
+    buf_free(&path);
+    buf_puts(&path, "{\"task\":{\"httpRequest\":{\"url\":\"\",\"body\":");
+    buf_json_str(&path, encoded);
+    buf_puts(&path, ",\"headers\":{");
+    if (!content_type) buf_puts(&path, "\"Content-Type\":\"application/json\"");
+    if (!content_type && headers.len) buf_puts(&path, ",");
+    buf_put(&path, headers.p, headers.len);
+    buf_puts(&path, "}}");
+    if (id) {
+      buf_putf(&path, ",\"name\":\"projects/%s/locations/%s/queues/%s/tasks/", srv->project_id, def->region, def->name);
+      buf_put(&path, id->u.str_val.ptr, id->u.str_val.len);
+      buf_puts(&path, "\"");
+    }
+    if (when) {
+      buf_puts(&path, ",\"scheduleTime\":");
+      buf_json_str(&path, when->u.str_val);
+    }
+    buf_puts(&path, "}}");
+    if (path.oom) goto oom;
+    if (path.len > 100U * 1024U) {
+      status = 413U;
+      error = "PAYLOAD_TOO_LARGE : the task exceeds the Cloud Tasks request size limit";
+      goto done;
+    }
+    femu_json_val_t request;
+    femu_json_parse_opts_t opts = {FEMU_PS_SERDE_MAX_DEPTH + 1U, false};
+    if (femu_json_parse_ex(femu_slice_from_cstr(path.p), arena, opts, &request, NULL) != FEMU_JSON_OK) goto oom;
+    status = femu_fn_ui_enqueue(srv->fn_rt, def, &request, arena, &answer);
+    if (!answer) goto oom;
+    if (status == 200U) {
+      verdict = answered_json(srv, conn, req, status, answer, false);
+      goto cleanup;
+    }
+    error = answer;
+    goto done;
+  }
+  const femu_json_val_t *plain = ui_field(root, "body"), *b64 = ui_field(root, "bodyBase64");
+  if (plain && b64) UI_INVALID("body and bodyBase64 are mutually exclusive");
+  if ((plain && plain->kind != FEMU_JSON_STRING) || (b64 && b64->kind != FEMU_JSON_STRING))
+    UI_INVALID("body must be a string and bodyBase64 must be a base64 string");
+  if (plain) body = plain->u.str_val;
+  if (b64 && !ui_decode_body(b64->u.str_val, arena, &body)) UI_INVALID("bodyBase64 must be standard base64");
+  if (body.len && !content_type) buf_puts(&headers, "content-type: application/json\r\n");
+  if (headers.oom) goto oom;
+  ui_fwd_plan_t plan = {UI_FWD_INVOKE, port, port, femu_slice_from_cstr(method), femu_slice_from_cstr(path.p),
+                        query, NULL, headers.p, body};
+  ui_fwd_t *f = NULL;
+  verdict = fwd_start(srv, ctx, conn, req, &plan, &f);
+  if (f) fwd_pump(srv, ctx, f);
+  goto cleanup;
+done:
+  if (!message.oom) {
+    verdict = answered_error(srv, conn, req, status, error ? error : message.p);
+    goto cleanup;
+  }
+oom:
+  verdict = answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
+cleanup:
+  free(answer);
+  buf_free(&path);
+  buf_free(&headers);
+  buf_free(&message);
+  return verdict;
+#undef UI_INVALID
+}
+
+static femu_product_verdict_t front_stream(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
+                                           const femu_http1_req_t *req, bool functions);
+
+static femu_product_verdict_t front_functions(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn, const femu_http1_req_t *req,
                                               femu_slice_t rest) {
   static const char k_no_runtime[] = "NOT_FOUND : no functions runtime is configured";
-  static const char k_unimplemented[] =
-      "UNIMPLEMENTED : this build does not offer the Functions console through the UI yet";
   bool runtime = srv->fn_rt != NULL;
   if (femu_slice_eq(rest, femu_slice_from_cstr("functions"))) {
     if (!runtime) {
@@ -1313,16 +1664,36 @@ static femu_product_verdict_t front_functions(femu_server_t *srv, femu_conn_ref_
   }
   if (femu_slice_eq(rest, femu_slice_from_cstr("functions/logs"))) {
     if (!method_is(req, "GET")) return answered_error(srv, conn, req, 405U, "METHOD_NOT_ALLOWED");
-    return answered_error(srv, conn, req, runtime ? 501U : 404U, runtime ? k_unimplemented : k_no_runtime);
+    if (!runtime) return answered_error(srv, conn, req, 404U, k_no_runtime);
+    return front_stream(srv, ctx, conn, req, true);
   }
-  if (femu_slice_eq(rest, femu_slice_from_cstr("functions/alerts"))) {
-    if (!method_is(req, "POST")) return answered_error(srv, conn, req, 405U, "METHOD_NOT_ALLOWED");
-    return answered_error(srv, conn, req, runtime ? 501U : 404U, runtime ? k_unimplemented : k_no_runtime);
-  }
-  /* `functions/{name}:invoke` and `:enqueue`: the runtime first, then the method (reference order). */
+  if (femu_slice_eq(rest, femu_slice_from_cstr("functions/alerts")) && !method_is(req, "POST"))
+    return answered_error(srv, conn, req, 405U, "METHOD_NOT_ALLOWED");
   if (!runtime) return answered_error(srv, conn, req, 404U, k_no_runtime);
   if (!method_is(req, "POST")) return answered_error(srv, conn, req, 405U, "METHOD_NOT_ALLOWED");
-  return answered_error(srv, conn, req, 501U, k_unimplemented);
+  if (req->body.len > FEMU_UI_MAX_JSON_BODY_BYTES)
+    return answered_error(srv, conn, req, 413U, "PAYLOAD_TOO_LARGE");
+  femu_slice_t body = req->body.len ? req->body : femu_slice_from_cstr("{}");
+  femu_ps_buf_t why;
+  femu_ps_buf_init(&why);
+  femu_ps_buf_str(&why, "INVALID_JSON_PAYLOAD : ");
+  bool valid = femu_ps_serde_json_check(body, &why);
+  if (!valid || why.failed) {
+    femu_product_verdict_t refusal = why.failed ? answered_error(srv, conn, req, 500U, "INTERNAL : out of memory")
+                                               : answered_error(srv, conn, req, 400U, why.ptr);
+    femu_ps_buf_free(&why);
+    return refusal;
+  }
+  femu_ps_buf_free(&why);
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 4096U)) return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
+  femu_json_val_t root;
+  femu_json_parse_opts_t opts = {FEMU_PS_SERDE_MAX_DEPTH + 1U, false};
+  femu_product_verdict_t result = femu_json_parse_preserve_number_kinds_ex(body, &arena, opts, &root) == FEMU_JSON_OK
+      ? ui_action(srv, ctx, conn, req, rest, &root, &arena)
+      : answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
+  femu_arena_destroy(&arena);
+  return result;
 }
 
 static bool is_function_action(femu_slice_t rest) {
@@ -1333,6 +1704,11 @@ static bool is_function_action(femu_slice_t rest) {
 
 static femu_product_verdict_t front_watch(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
                                           const femu_http1_req_t *req) {
+  return front_stream(srv, ctx, conn, req, false);
+}
+
+static femu_product_verdict_t front_stream(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
+                                           const femu_http1_req_t *req, bool functions) {
   if (!method_is(req, "GET")) return answered_error(srv, conn, req, 405U, "METHOD_NOT_ALLOWED");
   ui_watch_t *w = NULL;
   for (size_t i = 0U; i < FEMU_UI_MAX_STREAMS; i++) {
@@ -1343,6 +1719,18 @@ static femu_product_verdict_t front_watch(femu_server_t *srv, ui_ctx_t *ctx, fem
   }
   if (w == NULL) {
     return answered_error(srv, conn, req, 429U, "RESOURCE_EXHAUSTED : too many event streams are open; close some first");
+  }
+  static const femu_http_header_t k_stream[2] = {UI_HDR("cache-control", "no-cache"), UI_HDR("x-accel-buffering", "no")};
+  if (functions) {
+    memset(w, 0, sizeof(*w));
+    char *batch = femu_fn_ui_events(srv->fn_rt, &w->cursor, true);
+    if (!batch) return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
+    w->conn = conn;
+    w->functions = true;
+    w->active = femu_product_stream_begin(srv, conn, 200U, "OK", "text/event-stream", k_stream, 2U) &&
+                femu_product_stream_chunk(srv, conn, femu_slice_from_cstr(batch));
+    free(batch);
+    return FEMU_PRODUCT_STREAMING;
   }
   char project[FEMU_UI_PROJECT_MAX + 1U], database[FEMU_UI_PROJECT_MAX + 1U];
   size_t project_len = 0U, database_len = 0U;
@@ -1365,7 +1753,6 @@ static femu_product_verdict_t front_watch(femu_server_t *srv, ui_ctx_t *ctx, fem
     buf_free(&data);
     return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
   }
-  static const femu_http_header_t k_stream[2] = {UI_HDR("cache-control", "no-cache"), UI_HDR("x-accel-buffering", "no")};
   if (!femu_product_stream_begin(srv, conn, 200U, "OK", "text/event-stream", k_stream, 2U) ||
       !femu_product_sse_event(srv, conn, "ready", femu_slice_from_bytes((const uint8_t *)data.p, data.len))) {
     buf_free(&data);
@@ -1381,13 +1768,31 @@ static femu_product_verdict_t front_watch(femu_server_t *srv, ui_ctx_t *ctx, fem
 }
 
 static void watch_tick(femu_server_t *srv, ui_watch_t *w, uint64_t now_ms) {
-  if (w->seen_incarnation != srv->services.db_incarnation) {
+  if (w->functions) {
+    if (now_ms - w->poll_ms < 250U) return;
+    w->poll_ms = now_ms;
+    if (!srv->fn_rt) {
+      (void)femu_product_stream_end(srv, w->conn);
+      w->active = false;
+      return;
+    }
+    femu_fn_ui_cursor_t next = w->cursor;
+    char *batch = femu_fn_ui_events(srv->fn_rt, &next, false);
+    if (batch) {
+      if (femu_product_stream_chunk(srv, w->conn, femu_slice_from_cstr(batch))) {
+        w->cursor = next;
+        w->beat_ms = now_ms;
+      }
+      free(batch);
+      return;
+    }
+  } else if (w->seen_incarnation != srv->services.db_incarnation) {
     (void)femu_product_sse_event(srv, w->conn, "reset", femu_slice_from_cstr("{}"));
     (void)femu_product_stream_end(srv, w->conn);
     w->active = false;
     return;
   }
-  if (w->seen_seq != srv->services.mutation_seq) {
+  if (!w->functions && w->seen_seq != srv->services.mutation_seq) {
     w->seen_seq = srv->services.mutation_seq;
     if (!femu_product_sse_event(srv, w->conn, "resync", femu_slice_from_cstr("{}"))) {
       w->active = false;
@@ -1488,7 +1893,7 @@ static femu_product_verdict_t route_api(femu_server_t *srv, ui_ctx_t *ctx, femu_
   if (femu_slice_eq(rest, femu_slice_from_cstr("functions")) ||
       femu_slice_eq(rest, femu_slice_from_cstr("functions/logs")) ||
       femu_slice_eq(rest, femu_slice_from_cstr("functions/alerts")) || is_function_action(rest)) {
-    return front_functions(srv, conn, req, rest);
+    return front_functions(srv, ctx, conn, req, rest);
   }
   if (femu_slice_eq(rest, femu_slice_from_cstr("hosting"))) {
     if (!method_is(req, "GET")) return answered_error(srv, conn, req, 405U, "METHOD_NOT_ALLOWED");
