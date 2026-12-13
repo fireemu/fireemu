@@ -369,7 +369,8 @@ static void reply_error(femu_server_t *srv, femu_conn_ref_t conn, bool ka, uint1
   buf_puts(&b, "}}");
   if (b.oom) {
     buf_free(&b);
-    (void)femu_product_close(srv, conn);
+    static const char fallback[] = "{\"error\":{\"code\":500,\"message\":\"INTERNAL : out of memory\"}}";
+    reply_json(srv, conn, ka, 500U, femu_slice_from_cstr(fallback), false);
     return;
   }
   reply_json(srv, conn, ka, status, femu_slice_from_bytes((const uint8_t *)b.p, b.len), false);
@@ -561,13 +562,24 @@ static void reply_static(femu_server_t *srv, femu_conn_ref_t conn, bool ka, cons
 static bool conn_eq(femu_conn_ref_t a, femu_conn_ref_t b) { return a.index == b.index && a.gen == b.gen; }
 
 /* An active forward always holds its connection (`fwd_start` sets it before anything can release it). */
-static void fwd_release(femu_server_t *srv, ui_fwd_t *f) {
-  femu_event_loop_del(&srv->loop, f->fd);
-  close(f->fd);
+/* Replying can synchronously dispatch a pipelined request into the same slot. */
+static ui_fwd_t fwd_detach(femu_server_t *srv, ui_fwd_t *slot) {
+  ui_fwd_t saved = *slot;
+  femu_event_loop_del(&srv->loop, saved.fd);
+  close(saved.fd);
+  memset(slot, 0, sizeof(*slot));
+  return saved;
+}
+
+static void fwd_free(ui_fwd_t *f) {
   db_free(f->db);
   free(f->out);
   free(f->in);
-  memset(f, 0, sizeof(*f));
+}
+
+static void fwd_release(femu_server_t *srv, ui_fwd_t *slot) {
+  ui_fwd_t saved = fwd_detach(srv, slot);
+  fwd_free(&saved);
 }
 
 /* A forwarded request: `target` is the path (and query) on the destination port; `auth` the whole `Authorization`
@@ -594,13 +606,17 @@ static uint64_t ui_now_ms(void) {
 
 static const char k_db_transport[] = "Database transport failed; a write outcome is unknown";
 
+static const char *ui_loopback(const char *bind_host) {
+  return strchr(bind_host, ':') ? "::1" : "127.0.0.1";
+}
+
 static const char *connect_failure(const femu_server_t *srv, ui_fwd_kind_t kind, int err, char message[512],
                                    const char *fallback) {
   if (kind == UI_FWD_DB || kind == UI_FWD_DISCOVER) return k_db_transport;
   if (kind != UI_FWD_PS) return fallback;
   char host[64];
   snprintf(message, 512U, "BAD_GATEWAY : Pub/Sub transport failed: cannot reach the functions runner at %s:%u: %s (os error %d)",
-           femu_server_connect_host(srv->bind_hosts.pubsub, host), (unsigned)product_port(srv, FEMU_PRODUCT_PUBSUB),
+           femu_server_connect_host(ui_loopback(srv->bind_hosts.pubsub), host), (unsigned)product_port(srv, FEMU_PRODUCT_PUBSUB),
            strerror(err), err);
   return message;
 }
@@ -749,7 +765,9 @@ static bool ui_dechunk_strict(const uint8_t *in, size_t in_len, uint8_t *out, si
   }
 }
 
-static bool parse_answer(uint8_t *buf, size_t len, ui_answer_t *a, bool invoke, bool head) {
+static bool parse_answer(uint8_t *buf, size_t len, ui_answer_t *a, ui_fwd_kind_t kind, bool head) {
+  bool invoke = kind == UI_FWD_INVOKE;
+  bool runner_framing = invoke || kind == UI_FWD_PS || kind == UI_FWD_DB || kind == UI_FWD_DISCOVER;
   memset(a, 0, sizeof(*a));
   size_t end = 0U;
   while (end + 4U <= len && memcmp(buf + end, "\r\n\r\n", 4U) != 0) end++;
@@ -790,7 +808,7 @@ static bool parse_answer(uint8_t *buf, size_t len, ui_answer_t *a, bool invoke, 
     while (ve > v && (buf[ve - 1U] == ' ' || buf[ve - 1U] == '\t')) ve--;
     femu_slice_t value = femu_slice_from_bytes(buf + v, ve - v);
     if (ieq(name, "transfer-encoding")) {
-      if (!invoke || !ieq(value, "chunked")) return false;
+      if (!runner_framing || !ieq(value, "chunked")) return false;
       chunked = true;
     }
     if (ieq(name, "content-length")) {
@@ -812,7 +830,7 @@ static bool parse_answer(uint8_t *buf, size_t len, ui_answer_t *a, bool invoke, 
   }
   size_t body_at = end + 4U;
   size_t avail = len - body_at;
-  if (invoke && (head || status == 204 || status == 304)) avail = 0;
+  if ((invoke && head) || (runner_framing && (status == 204 || status == 304))) avail = 0;
   else if (chunked) {
     if (!ui_dechunk_strict(buf + body_at, avail, buf + body_at, &avail)) return false;
   } else if (has_length) {
@@ -1142,9 +1160,10 @@ static const char *console_limit(ui_fwd_kind_t kind) {
 }
 
 static void fwd_finish(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
-  f->active = false;
+  ui_fwd_t saved = fwd_detach(srv, f);
+  f = &saved;
   ui_answer_t a;
-  bool parsed = parse_answer(f->in, f->in_len, &a, f->kind == UI_FWD_INVOKE, f->head);
+  bool parsed = parse_answer(f->in, f->in_len, &a, f->kind, f->head);
   if (f->kind == UI_FWD_INDEX || f->kind == UI_FWD_CONFIG || f->kind == UI_FWD_BUCKETS) {
     finish_config(srv, f, parsed ? &a : NULL);
   } else if (!parsed) {
@@ -1155,28 +1174,24 @@ static void fwd_finish(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
   } else if (console_limit(f->kind) && a.body.len > 4U * 1024U * 1024U) {
     reply_error(srv, f->conn, f->keep_alive, 502U, console_limit(f->kind));
   } else if (f->kind == UI_FWD_DISCOVER) {
-    /* Detach before starting the next forward, which may immediately reuse this slot. */
-    ui_fwd_t discovery = *f;
-    memset(f, 0, sizeof(*f));
-    db_continue(srv, ctx, &discovery, &a);
-    fwd_release(srv, &discovery);
-    return;
+    db_continue(srv, ctx, f, &a);
   } else if (f->kind == UI_FWD_INVOKE) {
     finish_invoke(srv, f, &a);
   } else {
     finish_relay(srv, f, &a);
   }
-  fwd_release(srv, f);
+  fwd_free(&saved);
 }
 
 static void fwd_fail(femu_server_t *srv, ui_fwd_t *f, uint16_t status, const char *message) {
-  f->active = false; /* as in fwd_finish */
+  ui_fwd_t saved = fwd_detach(srv, f);
+  f = &saved;
   if (f->kind == UI_FWD_INDEX || f->kind == UI_FWD_CONFIG || f->kind == UI_FWD_BUCKETS) {
     finish_config(srv, f, NULL);
   } else {
     reply_error(srv, f->conn, f->keep_alive, status, message);
   }
-  fwd_release(srv, f);
+  fwd_free(&saved);
 }
 
 static void fwd_io_error(femu_server_t *srv, ui_fwd_t *f, int err, bool reading) {
@@ -2383,13 +2398,14 @@ static femu_product_verdict_t front_pubsub(femu_server_t *srv, ui_ctx_t *ctx, fe
     buf_free(&auth);
     return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
   }
-  ui_fwd_plan_t plan = {UI_FWD_PS, port, port, srv->bind_hosts.pubsub, srv->bind_hosts.pubsub,
+  const char *loopback = ui_loopback(srv->bind_hosts.pubsub);
+  ui_fwd_plan_t plan = {UI_FWD_PS, port, port, loopback, loopback,
                         req->method, rooted(path, g_target, sizeof(g_target)), req->query_raw, auth.p,
                         req->body.len ? "Content-Type: application/json\r\n" : NULL, req->body};
   ui_fwd_t *f = NULL;
   femu_product_verdict_t result = fwd_start(srv, ctx, conn, req, &plan, &f);
   buf_free(&auth);
-  if (f) fwd_pump(srv, ctx, f);
+  /* Let ui_on_tick handle even an immediate refusal after the handler has returned HELD. */
   return result;
 }
 
@@ -2546,7 +2562,8 @@ static void db_continue(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f, const ui
   } else if (!member) error = "Unknown database instance for this project";
   else {
     uint16_t port = product_port(srv, FEMU_PRODUCT_DATABASE);
-    ui_fwd_plan_t plan = {UI_FWD_DB, port, port, srv->bind_hosts.database, srv->bind_hosts.database,
+    const char *loopback = ui_loopback(srv->bind_hosts.database);
+    ui_fwd_plan_t plan = {UI_FWD_DB, port, port, loopback, loopback,
                           femu_slice_from_cstr(db->method), femu_slice_from_cstr(db->target), {0},
                           db->admin ? k_owner : NULL, db_headers, db->body};
     femu_http1_req_t req = {.keep_alive = f->keep_alive};
@@ -2600,14 +2617,14 @@ static femu_product_verdict_t front_services(femu_server_t *srv, ui_ctx_t *ctx, 
   db->body = femu_slice_from_bytes(body, req->body.len);
   char inspect[sizeof(seed) + 40U];
   snprintf(inspect, sizeof(inspect), "/.inspect/databases.json?ns=%s", seed);
-  ui_fwd_plan_t plan = {UI_FWD_DISCOVER, port, port, srv->bind_hosts.database, srv->bind_hosts.database,
+  const char *loopback = ui_loopback(srv->bind_hosts.database);
+  ui_fwd_plan_t plan = {UI_FWD_DISCOVER, port, port, loopback, loopback,
                         femu_slice_from_cstr("GET"), femu_slice_from_cstr(inspect), {0}, k_owner, db_headers, {0}};
   ui_fwd_t *f = NULL;
   femu_product_verdict_t v = fwd_start(srv, ctx, conn, req, &plan, &f);
-  if (f) {
-    f->db = db;
-    fwd_pump(srv, ctx, f);
-  } else db_free(db);
+  /* As for Pub/Sub, leave the first pump to ui_on_tick. */
+  if (f) f->db = db;
+  else db_free(db);
   return v;
 }
 

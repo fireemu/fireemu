@@ -36,6 +36,7 @@
   X(test_ui_1_bodies)             \
   X(test_ui_1_firestore_watch)    \
   X(test_ui_1_cli)                \
+  X(test_ui_1_forward_pipeline)   \
   X(test_ui_1_relay_json)         \
   X(test_ui_1_relay_storage)      \
   X(test_ui_1_relay_bad_answers)  \
@@ -1646,6 +1647,43 @@ static void ui1_fake_api(femu_server_t *srv, int lfd, const char *method, const 
                    method, target, ui1_token(srv), extra != NULL ? extra : "", blen, body != NULL ? body : "");
   CHECK(n > 0 && (size_t)n < sizeof(req));
   ui1_fake_exchange(srv, lfd, req, (size_t)n, answer, answer != NULL ? strlen(answer) : 0U);
+}
+
+static FEMU_TEST_NOINLINE void test_ui_1_forward_pipeline(void) {
+  femu_server_t srv;
+  femu_server_config_t cfg = {.project_id = "demo-ui"};
+  femu_ui_enable(&cfg, 0U);
+  cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled = true;
+  cfg.product_ports[FEMU_PRODUCT_PUBSUB].ops = femu_product_ops(FEMU_PRODUCT_PUBSUB);
+  CHECK(femu_server_init(&srv, &cfg));
+  uint16_t port;
+  int lfd = ui1_fake_listen(&port);
+  srv.bound_product_port[FEMU_PRODUCT_PUBSUB] = port;
+  const char *topics = "/ui/api/pubsub/v1/projects/demo-ui/topics";
+  char req[2048];
+  const char *token = ui1_token(&srv);
+  int n = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: localhost\r\n%s\r\n"
+                   "GET " UI1_DOCS "/users/missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%s\r\n",
+                   topics, token, token);
+  CHECK(n > 0 && (size_t)n < sizeof(req));
+  const char *ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+  ui1_fake_exchange(&srv, lfd, req, (size_t)n, ok, strlen(ok));
+  CHECK(strstr(g_ui1_resp, "200 OK") && strstr(g_ui1_resp, "{}HTTP/1.1 404"));
+
+  strcpy(srv.bind_hosts.pubsub, "192.0.2.1");
+  ui1_fake_api(&srv, lfd, "GET", topics, NULL, NULL,
+               "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n");
+  CHECK(strstr(g_ui1_seen, "Host: 127.0.0.1:") && strstr(g_ui1_resp, "\r\n\r\n{}"));
+  ui1_fake_api(&srv, lfd, "GET", topics, NULL, NULL, "HTTP/1.1 304 Not Modified\r\nContent-Length: 99\r\n\r\n");
+  CHECK(strstr(g_ui1_resp, "HTTP/1.1 304"));
+  ui1_fake_api(&srv, lfd, "GET", topics, NULL, NULL, "HTTP/1.1 204 No Content\r\n\r\nignored");
+  CHECK(strstr(g_ui1_resp, "HTTP/1.1 204") && !strstr(g_ui1_resp, "ignored"));
+  close(lfd);
+
+  /* A refused first connection must also leave the second forward alive. */
+  ui1_exchange(&srv, femu_ui_bound_port(&srv), (const uint8_t *)req, (size_t)n, g_ui1_resp, sizeof(g_ui1_resp));
+  CHECK(strstr(g_ui1_resp, "HTTP/1.1 502") && strstr(g_ui1_resp, "HTTP/1.1 404"));
+  femu_server_destroy(&srv);
 }
 
 /* The JSON fronts (reference `UiResponse::json`): the port's status and reason, its body under the JSON type with
