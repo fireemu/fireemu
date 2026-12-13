@@ -275,8 +275,19 @@ static bool fs_pipeline_wire_error(femu_services_t *svc, femu_arena_t *arena, co
 
 static const femu_json_val_t *fs_pipeline_member(const femu_json_val_t *object, const char *json, const char *proto) {
   const femu_json_val_t *v = femu_json_object_get(object, femu_slice_from_cstr(json));
-  if (!v && proto) v = femu_json_object_get(object, femu_slice_from_cstr(proto));
-  return v && v->kind != FEMU_JSON_NULL ? v : NULL;
+  const femu_json_val_t *alias = proto ? femu_json_object_get(object, femu_slice_from_cstr(proto)) : NULL;
+  switch (femu_pipeline_option_spelling(v && v->kind != FEMU_JSON_NULL, alias && alias->kind != FEMU_JSON_NULL)) {
+    case 1U: return v;
+    case 2U: return alias;
+    default: return NULL;
+  }
+}
+
+/* The schema accepts exactly the native booleans and their lowercase JSON strings. */
+static bool fs_pipeline_commit_enabled(const femu_json_val_t *value) {
+  if (!value) return false;
+  if (value->kind == FEMU_JSON_BOOL) return value->u.bool_val;
+  return value->kind == FEMU_JSON_STRING && femu_slice_eq(value->u.str_val, femu_slice_from_cstr("true"));
 }
 
 static bool parse_database_resource_name(femu_slice_t db_res, femu_slice_t *out_proj, femu_slice_t *out_db);
@@ -299,6 +310,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   const femu_json_val_t *stages = femu_json_object_get(pipeline, femu_slice_from_cstr("stages"));
   if (fs_pipeline_wire_error(svc, arena, &root, stages, status, reason, ct, out)) return true;
   size_t stage_count = stages && stages->kind == FEMU_JSON_ARRAY ? stages->u.array_val.count : 0U;
+  const femu_json_val_t *read_time = NULL;
   bool valid_structure = fs_pipeline_empty_options(structured, 1U) && pipeline && pipeline->kind == FEMU_JSON_OBJECT &&
                          pipeline->u.object_val.count == (stages ? 1U : 0U) &&
                          (!stages || stages->kind == FEMU_JSON_ARRAY || stages->kind == FEMU_JSON_NULL);
@@ -307,13 +319,12 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     const femu_json_val_t *commit = fs_pipeline_member(&root, "autoCommitTransaction", "auto_commit_transaction");
     bool transaction = fs_pipeline_member(&root, "transaction", NULL) ||
                        fs_pipeline_member(&root, "newTransaction", "new_transaction");
-    bool read_time = fs_pipeline_member(&root, "readTime", "read_time") != NULL;
-    bool selector = femu_pipeline_selector_blocks(transaction, read_time, stage_count);
+    read_time = fs_pipeline_member(&root, "readTime", "read_time");
     femu_slice_t project_id, database_id;
     bool matches = !database || (database->kind == FEMU_JSON_STRING &&
         parse_database_resource_name(database->u.str_val, &project_id, &database_id) &&
         femu_slice_eq(project_id, proj) && femu_slice_eq(database_id, db));
-    switch (femu_pipeline_option_error(matches, selector, commit && commit->kind == FEMU_JSON_BOOL && commit->u.bool_val)) {
+    switch (femu_pipeline_option_error(matches, transaction, fs_pipeline_commit_enabled(commit))) {
       case 1U: {
         const char *message = fs_fmt(arena, "database must be \"projects/%.*s/databases/%.*s\", the database the URL names",
                                      (int)proj.len, (const char *)proj.ptr, (int)db.len, (const char *)db.ptr);
@@ -512,7 +523,18 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   q.collection_id = femu_slice_from_bytes(ref->u.str_val.ptr + 1U, ref->u.str_val.len - 1U);
   femu_fs_doc_t *docs = NULL;
   size_t count = 0U;
-  femu_svc_err_t err = femu_fs_run_query_ex(svc, proj, db, &q, producer ? &producer->view : NULL, true, false, auth, admin, now, arena, &docs, &count, NULL);
+  const femu_cow_btree_t *view = producer ? &producer->view : NULL;
+  femu_i128_t instant = eff_firestore_now(svc, proj, db, now);
+  if (read_time) {
+    if (read_time->kind != FEMU_JSON_STRING || femu_parse_rfc3339(read_time->u.str_val, &instant, NULL) != FEMU_CLOCK_OK)
+      return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
+    femu_svc_err_t read_error = resolve_read_time_tree(svc, proj, db, instant, now, &view);
+    if (read_error == FEMU_SVC_ERR_INVALID_ARGUMENT && svc->fs_err_detail)
+      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(svc->fs_err_detail), femu_slice_from_cstr(""), true,
+                                 status, reason, ct, out);
+    if (read_error != FEMU_SVC_OK) return reply_svc_err_stream(svc, read_error, arena, status, reason, ct, out);
+  }
+  femu_svc_err_t err = femu_fs_run_query_ex(svc, proj, db, &q, view, true, false, auth, admin, now, arena, &docs, &count, NULL);
   if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
   if (count > 1U) qsort(docs, count, sizeof(*docs), fs_pipeline_scan_cmp);
   fs_pipeline_apply_window(before, &docs, &count);
@@ -550,7 +572,6 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   if (plan.has_removals && !fs_pipeline_apply_removals(&plan, false, docs, count, arena))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
   char at[FEMU_RFC3339_MAX_BYTES];
-  femu_i128_t instant = eff_firestore_now(svc, proj, db, now);
   if (!producer && femu_format_rfc3339(instant, true, at, NULL) != FEMU_CLOCK_OK)
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
   svc_buf_t b;

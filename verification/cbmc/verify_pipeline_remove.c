@@ -40,7 +40,12 @@ static void *unexpected_allocation(femu_arena_t *arena, size_t bytes) {
 #endif
 
 void proof_pipeline_remove(bool nested, bool name, size_t depth, size_t stage, size_t sort) {
-  assert(femu_pipeline_selector_blocks(nested, name, stage) == (nested || (stage > 0U && name)));
+  femu_json_val_t literal = {.kind = FEMU_JSON_BOOL, .u.bool_val = nested};
+  femu_json_val_t quoted = {.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr(name ? "true" : "false")};
+  assert(!fs_pipeline_commit_enabled(NULL));
+  assert(fs_pipeline_commit_enabled(&literal) == nested);
+  assert(fs_pipeline_commit_enabled(&quoted) == name);
+  assert(femu_pipeline_option_spelling(nested, name) == (name ? 2U : nested ? 1U : 0U));
   assert(femu_pipeline_option_error(nested, name, stage != 0U) == (!nested ? 1U : name ? 2U : stage ? 3U : 0U));
   assert(femu_pipeline_envelope_status(nested, name) == ((!nested || name) ? 400U : 501U));
   assert(femu_pipeline_source_status(stage, false) == (stage ? 0U : 400U));
