@@ -619,6 +619,22 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_csprng_fn_t rng_fn);
 bool femu_services_init(femu_services_t *svc, femu_cow_btree_t *firestore_store);
 void femu_services_destroy(femu_services_t *svc);
+typedef enum {
+  FEMU_AUTH_MINT_OK = 0,
+  FEMU_AUTH_MINT_USER_NOT_FOUND = 1,
+  FEMU_AUTH_MINT_USER_DISABLED = 2,
+  FEMU_AUTH_MINT_OOM = 3,
+} femu_auth_mint_err_t;
+
+/* Privileged Emulator UI helper: mints an ID token for an existing Auth user in `store` (`api.rs:250`). */
+femu_auth_mint_err_t femu_auth_mint_id_token(femu_services_t *svc,
+                                             const femu_cow_btree_t *store,
+                                             femu_slice_t project_id,
+                                             femu_slice_t local_id,
+                                             femu_i128_t now,
+                                             femu_arena_t *arena,
+                                             femu_slice_t *out_id_tok);
+
 void femu_services_auth_quota_drop_project(femu_services_t *svc, femu_slice_t project);
 
 /* Trusted daemon lifecycle entry points for the ordinary Auth export subset. Errors never include account values. */
