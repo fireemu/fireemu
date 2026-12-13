@@ -76,13 +76,18 @@ def check_config_show_and_errors(native, reference, root):
             ref_row = next(r for r in json.loads(ref.stdout) if r["key"] == "auth.authorizedDomains")
             assert nat_row["value"] == ref_row["value"], (name, nat_row["value"], ref_row["value"])
 
-    # Precedence: improvedEmailPrivacy error precedes authorizedDomains error.
-    prec_path = root / "cfg-prec.json"
-    prec_path.write_text(json.dumps({"schemaVersion": 1, "profile": "strict", "auth": {"improvedEmailPrivacy": "bad", "authorizedDomains": False}}))
-    nat = subprocess.run([str(native), "config", "show", "--config", str(prec_path), "--json", "--only", "auth"], capture_output=True, text=True)
-    ref = subprocess.run([str(reference), "config", "show", "--config", str(prec_path), "--json", "--only", "auth"], capture_output=True, text=True)
-    assert nat.returncode != 0 and ref.returncode != 0
-    assert nat.stderr.strip().splitlines()[-1] == ref.stderr.strip().splitlines()[-1], (nat.stderr, ref.stderr)
+    # Precedence: improvedEmailPrivacy -> client -> signIn -> mfa -> authorizedDomains.
+    for pname, auth_obj in [
+        ("prec_privacy_mfa_dom", {"improvedEmailPrivacy": "bad", "mfa": 1, "authorizedDomains": False}),
+        ("prec_client_dom", {"client": 1, "authorizedDomains": False}),
+        ("prec_signin_dom", {"signIn": 1, "authorizedDomains": False}),
+    ]:
+        prec_path = root / f"cfg-{pname}.json"
+        prec_path.write_text(json.dumps({"schemaVersion": 1, "profile": "strict", "auth": auth_obj}))
+        nat = subprocess.run([str(native), "config", "show", "--config", str(prec_path), "--json", "--only", "auth"], capture_output=True, text=True)
+        ref = subprocess.run([str(reference), "config", "show", "--config", str(prec_path), "--json", "--only", "auth"], capture_output=True, text=True)
+        assert nat.returncode != 0 and ref.returncode != 0, (pname, nat.returncode, ref.returncode)
+        assert nat.stderr.strip().splitlines()[-1] == ref.stderr.strip().splitlines()[-1], (pname, nat.stderr, ref.stderr)
 
 
 def probe_row(binary, row, workdir):

@@ -989,7 +989,7 @@ bool femu_services_reset_all(femu_services_t *svc) {
   bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t *checkpoint, femu_cow_btree_t *out_next); /* femu_auth_tenant.c */
   femu_cow_btree_t auth_next, storage_next;
   if (!femu_auth_tenant_stage_replacement(svc, NULL, &auth_next)) return false;
-  if (!femu_auth_copy_project_config(&svc->auth_store, &auth_next) ||
+  if (!femu_auth_copy_project_config(svc, &svc->auth_store, &auth_next) ||
       !femu_auth_restore_authorized_domains_seed(svc, &auth_next)) {
     femu_btree_destroy(&auth_next);
     return false;

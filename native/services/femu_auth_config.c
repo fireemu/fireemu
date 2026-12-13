@@ -737,11 +737,18 @@ bool femu_auth_artifact_restore_project(femu_services_t *svc, femu_arena_t *aren
   return ok;
 }
 
-bool femu_auth_copy_project_config(const femu_cow_btree_t *source, femu_cow_btree_t *staged) {
+bool femu_auth_copy_project_config(const femu_services_t *svc, const femu_cow_btree_t *source, femu_cow_btree_t *staged) {
   const femu_slice_t keys[] = {CFG_S(kAuthConfigKey), CFG_S(kAuthDocKey)};
   for (size_t i = 0U; i < sizeof(keys) / sizeof(keys[0]); i++) {
     femu_slice_t value;
     if (femu_btree_get(source, keys[i], &value) && femu_btree_upsert(staged, keys[i], value, NULL) != FEMU_STORE_OK) {
+      return false;
+    }
+  }
+  if (femu_profile_effective_mfa_state(&svc->profile) == FEMU_MFA_STATE_UNSET) {
+    femu_slice_t mfa_val;
+    if (femu_btree_get(source, CFG_S(kAuthMfaConfigKey), &mfa_val) &&
+        femu_btree_upsert(staged, CFG_S(kAuthMfaConfigKey), mfa_val, NULL) != FEMU_STORE_OK) {
       return false;
     }
   }
@@ -3798,11 +3805,30 @@ bool auth_config_install_tenant(const femu_services_t *svc, femu_cow_btree_t *tr
   const femu_json_val_t *stored = cj_setc(arena, cj_obj(arena), "signIn", cfg_sign_in_stored(arena, &sign_in));
   stored = cj_setc(arena, stored, "permissions", p);
   stored = cj_setc(arena, stored, "passwordPolicyConfig", cj_get(doc, "passwordPolicyConfig"));
-  /* Tenant sendOobCode continueUrl checks the parent project's live authorizedDomains list. */
-  const femu_json_val_t *parent_domains = cj_get(cfg_load_doc(svc, arena), "authorizedDomains");
-  if (parent_domains != NULL && parent_domains->kind == FEMU_JSON_ARRAY) {
-    stored = cj_setc(arena, stored, "authorizedDomains", parent_domains);
+  /* Tenant sendOobCode continueUrl checks the parent project's live authorizedDomains list. Fail closed if the
+   * parent's stored config cannot be read or parsed so we never fall back to default domains on OOM. */
+  femu_slice_t parent_raw;
+  const femu_json_val_t *parent_doc = NULL;
+  if (femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &parent_raw)) {
+    femu_json_val_t parsed;
+    if (femu_json_parse(parent_raw, arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT ||
+        arena->allocation_failed) {
+      return false;
+    }
+    parent_doc = &parsed;
+    const femu_json_val_t *parent_domains = cj_get(parent_doc, "authorizedDomains");
+    if (parent_domains != NULL && parent_domains->kind == FEMU_JSON_ARRAY) {
+      stored = cj_setc(arena, stored, "authorizedDomains", parent_domains);
+    }
+  } else {
+    parent_doc = cfg_seed_doc(svc, arena, NULL);
+    if (parent_doc == NULL || arena->allocation_failed) return false;
+    const femu_json_val_t *parent_domains = cj_get(parent_doc, "authorizedDomains");
+    if (parent_domains != NULL && parent_domains->kind == FEMU_JSON_ARRAY) {
+      stored = cj_setc(arena, stored, "authorizedDomains", parent_domains);
+    }
   }
+  if (stored == NULL || arena->allocation_failed) return false;
   femu_slice_t text = cj_text(arena, stored);
   if (text.ptr == NULL) return false;
   /* A tenant inherits neither duplicate addresses nor the project's privacy. */
