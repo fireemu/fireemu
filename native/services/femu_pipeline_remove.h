@@ -6,6 +6,13 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* A null options field and a map with zero entries both decode to an empty map. */
+static inline bool femu_pipeline_empty_map(bool is_null, bool is_map, size_t entries)
+  _ensures(return == (is_null || (is_map && entries == 0)))
+{
+  return is_null || (is_map && entries == 0U);
+}
+
 /* The reference normalizes in sorted key order, skipping nulls. The snake_case alias sorts last. */
 static inline uint32_t femu_pipeline_option_spelling(bool json, bool proto)
   _ensures((return == 2) == proto)

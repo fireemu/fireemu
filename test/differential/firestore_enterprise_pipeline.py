@@ -75,6 +75,9 @@ def case(binary, profile):
                         bad_time = "2026-99-99T00:00:00Z"
                         body = {
                             "none": valid,
+                            "secondStage": {key: {"pipeline": {"stages": [collection, {**limit, "options": {"k": 3}}]}}},
+                            "timestampOption": stage_options({"k": {"timestampValue": bad_time}}),
+                            "unknownProject": valid, "missingDbEmpty": {key: empty_pipeline},
                             "nullStructured": {key: {**valid[key], "options": None}},
                             "nullStage": stage_options(None),
                             "stageEntry": stage_options({"k": 3}),
@@ -98,8 +101,10 @@ def case(binary, profile):
                             "recorded": {**valid, "bogus": 1},
                             "read": {key: empty_pipeline, "read_time" if proto else "readTime": "2026-01-01T00:00:00Z"},
                         }[fault]
-                        database = {"missingDb": "missing", "missingDbMalformed": "missing", "invalidDb": "BAD"}.get(fault, "(default)")
+                        database = "missing" if fault.startswith("missingDb") else "BAD" if fault == "invalidDb" else "(default)"
                         target = path.replace("(default)", database) + ":executePipeline"
+                        if fault == "unknownProject":
+                            target = target.replace("demo-pipeline", "other-project")
                         label = f"diagnostic_{row['Spelling']}_{fault}"
                         assert label not in result, row
                         result[label] = request(host, "POST", target, body)
