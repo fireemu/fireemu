@@ -1,5 +1,6 @@
 """Compare module identity and process reuse across public HTTP function calls."""
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from functions_isolation_timers import compare_timers
@@ -16,35 +18,78 @@ from functions_outbox_records import PROJECT, ROOT, wait_for
 TABLE = ROOT / "verification/pict/functions-isolation.tsv"
 FIXTURE = """
 const {onRequest} = require("firebase-functions/v2/https");
-const target = process.env.FUNCTION_TARGET ?? null;
-const service = process.env.K_SERVICE ?? null;
-const signature = process.env.FUNCTION_SIGNATURE_TYPE ?? null;
+const fs = require("node:fs");
+const path = require("node:path");
+const identity = () => [
+    process.env.FUNCTION_TARGET ?? null,
+    process.env.K_SERVICE ?? null,
+    process.env.FUNCTION_SIGNATURE_TYPE ?? null,
+];
+const initial = identity();
 let count = 0;
-const make = name => onRequest((req, res) => {
-    res.json({name, target, service, signature, pid: process.pid, count: ++count});
+const make = name => onRequest(async (req, res) => {
+    if (req.query.crash) process.exit(33);
+    const entry = identity();
+    const number = ++count;
+    if (req.query.hold) {
+        const marker = key => path.join(__dirname, "..", key);
+        fs.writeFileSync(marker("entered-" + number), "");
+        while (!fs.existsSync(marker("release-" + number))) await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    res.json({name, initial, entry, after: identity(), pid: process.pid, count: number});
 });
 const handlers = {alpha: make("alpha"), beta: make("beta")};
 """
-SEQUENCE = ("alpha", "beta", "alpha")
 
 
-def observe(address, prefix):
-    processes = {}
-    trace = []
-    for name in SEQUENCE:
-        with urlopen(f"http://{address}/{PROJECT}/us-central1/{prefix}{name}", timeout=5) as response:
+def isolated(row):
+    return row["Isolation"] == "function" or (
+        row["Isolation"] == "implicit" and row["ProductionExact"] == "enabled")
+
+
+def observe(address, prefix, markers, dedicated):
+    def invoke(name):
+        with urlopen(f"http://{address}/{PROJECT}/us-central1/{prefix}{name}", timeout=15) as response:
             assert response.status == 200
-            body = json.load(response)
+            return json.load(response)
+
+    # Both requests arrive before the cold worker responds. Keep the second open while beta runs.
+    with ThreadPoolExecutor(2) as pool:
+        pending = [pool.submit(invoke, f"alpha?hold={index}") for index in range(2)]
+        try:
+            wait_for(lambda: (markers / "entered-2").exists(), "cold alpha requests")
+            (markers / "release-1").touch()
+            wait_for(lambda: any(job.done() for job in pending), "first cold response")
+            beta = invoke("beta")
+        finally:
+            (markers / "release-1").touch()
+            (markers / "release-2").touch()
+        trace = sorted((job.result() for job in pending), key=lambda body: body["count"])
+    trace.append(beta)
+    trace.extend(invoke(name) for name in ("alpha", "beta", "alpha"))
+    crash = None
+    if dedicated:
+        try:
+            invoke("alpha?crash=1")
+            raise AssertionError("the worker exited without failing the request")
+        except HTTPError as error:
+            crash = error.code
+            error.close()
+        trace.extend(invoke(name) for name in ("beta", "alpha", "alpha"))
+
+    processes = {}
+    for body in trace:
         pid = body.pop("pid")
         assert type(pid) is int and pid > 0, pid
         # Compare PID equality within each run, since the daemons start different OS processes.
         body["worker"] = processes.setdefault(pid, len(processes))
-        trace.append(body)
-    return trace
+    return trace, crash
 
 
 def sample(binary, reference, sdk, root, row, prefix):
     root.mkdir()
+    for marker in ("entered-1", "entered-2", "release-1", "release-2"):
+        (root.parent / marker).unlink(missing_ok=True)
     (root / "node_modules").symlink_to(sdk, target_is_directory=True)
     (root / "package.json").write_text('{"name":"isolation-fixture","main":"index.cjs"}')
     export = "exports.group = handlers;" if prefix else "module.exports = handlers;"
@@ -73,7 +118,7 @@ def sample(binary, reference, sdk, root, row, prefix):
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, (binary.name, row))
             assert ready.is_file(), (row, log.read_text())
-            return observe(json.loads(ready.read_text())["environment"]["FIREEMU_FUNCTIONS_HOST"], prefix)
+            return observe(json.loads(ready.read_text())["environment"]["FIREEMU_FUNCTIONS_HOST"], prefix, root.parent, isolated(row))
         finally:
             child.stdin.close()
             try:
@@ -84,14 +129,25 @@ def sample(binary, reference, sdk, root, row, prefix):
 
 
 def expected(row, prefix):
-    isolated = row["Isolation"] == "function" or (
-        row["Isolation"] == "implicit" and row["ProductionExact"] == "enabled")
-    trace = []
-    for index, name in enumerate(SEQUENCE):
-        target = prefix + name if isolated else ""
-        trace.append({"name": name, "target": target, "service": target, "signature": "http" if isolated else "",
-                      "worker": int(isolated and name == "beta"), "count": (1, 1, 2)[index] if isolated else index + 1})
-    return trace
+    dedicated = isolated(row)
+
+    def identity(name):
+        return [prefix + name, prefix + name, "http"]
+
+    def response(name, count, worker=0, resumed_as=None):
+        return {"name": name, "initial": identity(name) if dedicated else ["", "", ""],
+                "entry": identity(name), "after": identity(resumed_as or name), "count": count, "worker": worker}
+
+    if dedicated:
+        return [
+            response("alpha", 1), response("alpha", 2), response("beta", 1, 1),
+            response("alpha", 3), response("beta", 2, 1), response("alpha", 4),
+            response("beta", 3, 1), response("alpha", 1, 2), response("alpha", 2, 2),
+        ], 502
+    return [
+        response("alpha", 1), response("alpha", 2, resumed_as="beta"), response("beta", 3),
+        response("alpha", 4), response("beta", 5), response("alpha", 6),
+    ], None
 
 
 def main():
