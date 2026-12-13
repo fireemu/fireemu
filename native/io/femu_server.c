@@ -1275,29 +1275,32 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   femu_slice_t m = req->method;
   femu_slice_t p = req->path_raw;
   bool is_health = (p.len >= 8U && memcmp(p.ptr, "/health/", 8U) == 0);
-  if (srv->non_loopback_control_auth && !is_health && !request_token_matches(srv, req)) {
+  bool is_root_get = (femu_slice_eq(m, femu_slice_from_cstr("GET")) && p.len == 1U && p.ptr[0] == (uint8_t)'/');
+  static const char k_session_prefix[] = "/v1/sessions/";
+  static const char k_resources_suffix[] = "/resources";
+  const size_t prefix_len = sizeof(k_session_prefix) - 1U;
+  const size_t suffix_len = sizeof(k_resources_suffix) - 1U;
+  bool is_resources = (p.len >= prefix_len + suffix_len && memcmp(p.ptr, k_session_prefix, prefix_len) == 0 &&
+                       memcmp(p.ptr + p.len - suffix_len, k_resources_suffix, suffix_len) == 0);
+  static const femu_http_header_t k_no_store[] = {
+      {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
+  if (srv->non_loopback_control_auth && !is_health && !is_root_get && !request_token_matches(srv, req)) {
     static const char k_nl_token_err[] =
         "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : network.allowNonLoopbackHosts is on, so "
         "every control request needs Authorization: Bearer <control token> (FIREEMU_CONTROL_TOKEN in a fireemu exec "
-        "command)\",\"status\":\"PERMISSION_DENIED\"}}";
-    send_http1_slice(srv, c, 403U, "Forbidden", "application/json; charset=utf-8", NULL, 0U,
+        "command)\"}}";
+    send_http1_slice(srv, c, 403U, "Forbidden", "application/json; charset=utf-8",
+                     is_resources ? k_no_store : NULL, is_resources ? 1U : 0U,
                      femu_slice_from_cstr(k_nl_token_err), ka);
     return;
   }
   bool is_privileged = (!femu_slice_eq(m, femu_slice_from_cstr("GET")) && !is_health);
 
-  static const char k_session_prefix[] = "/v1/sessions/";
   static const char remote_publish[] = "/functions/remoteConfig:publish";
   bool remote = p.len >= sizeof(k_session_prefix) - 1U &&
                 memcmp(p.ptr, k_session_prefix, sizeof(k_session_prefix) - 1U) == 0 &&
                 femu_control_diagnostic_ends_with(p, remote_publish, sizeof(remote_publish) - 1U);
-  static const char k_resources_suffix[] = "/resources";
-  const size_t prefix_len = sizeof(k_session_prefix) - 1U;
-  const size_t suffix_len = sizeof(k_resources_suffix) - 1U;
-  if (p.len >= prefix_len + suffix_len && memcmp(p.ptr, k_session_prefix, prefix_len) == 0 &&
-      memcmp(p.ptr + p.len - suffix_len, k_resources_suffix, suffix_len) == 0) {
-    static const femu_http_header_t k_no_store[] = {
-        {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
+  if (is_resources) {
     if (!enforce_admission_with_headers(srv, c, req, srv->require_control_auth, true, k_minimal_browser_token_error,
                                         k_no_store, 1U)) return;
 

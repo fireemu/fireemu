@@ -43,7 +43,7 @@ def run_show(binary: Path, cfg: dict, workdir: Path) -> tuple[int, dict | None, 
     return 0, filtered, ""
 
 
-def send_host_req(port: int, host_header: str, path: str = "/health/ready") -> tuple[int, str, dict]:
+def send_host_req(port: int, host_header: str, path: str = "/health/ready") -> tuple[int, dict[str, str], dict]:
     raw = (
         f"GET {path} HTTP/1.1\r\n"
         f"Host: {host_header}\r\n"
@@ -61,22 +61,23 @@ def send_host_req(port: int, host_header: str, path: str = "/health/ready") -> t
     head, _, body = resp.partition("\r\n\r\n")
     lines = head.splitlines()
     status = int(lines[0].split()[1])
-    ctype = ""
+    hdrs: dict[str, str] = {}
     for line in lines[1:]:
-        if line.lower().startswith("content-type:"):
-            ctype = line.split(":", 1)[1].strip().lower()
-            break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            hdrs[k.strip().lower()] = v.strip().lower()
     parsed = json.loads(body) if body.strip().startswith("{") else {}
-    return status, ctype, parsed
+    return status, hdrs, parsed
 
 
-def run_live_checks(binary: Path, cfg_base: dict, hosts: list[str], workdir: Path, check_control_and_product: bool = False) -> dict[str, tuple[int, str]]:
+def run_live_checks(binary: Path, cfg_base: dict, hosts: list[str], workdir: Path, check_control_and_product: bool = False) -> dict[str, tuple]:
     workdir.mkdir(parents=True, exist_ok=True)
     http_port = free_port()
     fs_port = free_port()
+    rtdb_port = free_port()
     ready_file = workdir / "ready.json"
     cfg = dict(cfg_base)
-    cfg["daemon"] = {"httpPort": http_port, "firestorePort": fs_port}
+    cfg["daemon"] = {"httpPort": http_port, "firestorePort": fs_port, "databasePort": rtdb_port}
     cfg_path = workdir / "fireemu.json"
     cfg_path.write_text(json.dumps(cfg) + "\n", encoding="utf-8")
     proc = subprocess.Popen(
@@ -93,22 +94,27 @@ def run_live_checks(binary: Path, cfg_base: dict, hosts: list[str], workdir: Pat
             if time.monotonic() > deadline:
                 raise RuntimeError(f"{binary} ready file timed out")
             time.sleep(0.05)
-        out = {}
+        out: dict[str, tuple] = {}
         for h in hosts:
-            st, ctype, body = send_host_req(http_port, h)
+            st, hdrs, body = send_host_req(http_port, h)
+            ctype = hdrs.get("content-type", "")
             msg = body.get("error", {}).get("message", "") if st == 403 else "OK"
             if st == 403 and "application/json" not in ctype:
                 msg = f"BAD_CTYPE:{ctype}:{msg}"
             out[h] = (st, msg)
         if check_control_and_product:
+            st_root, _, _ = send_host_req(http_port, "localhost", "/")
+            out["__root__"] = (st_root,)
             st_c, _, body_c = send_host_req(http_port, "localhost", "/v1/status")
-            code_c = body_c.get("error", {}).get("code", "") if st_c == 403 else "OK"
-            out["__control__"] = (st_c, code_c)
-            st_p, ctype_p, body_p = send_host_req(fs_port, "evil.com", "/v1/projects/demo-net/databases/(default)/documents")
+            out["__control__"] = (st_c, body_c if st_c == 403 else "OK")
+            st_res, hdrs_res, body_res = send_host_req(http_port, "localhost", "/v1/sessions/default/resources")
+            out["__resources__"] = (st_res, hdrs_res.get("cache-control", ""), body_res if st_res == 403 else "OK")
+            st_p, hdrs_p, body_p = send_host_req(rtdb_port, "evil.com", "/.json")
+            ctype_p = hdrs_p.get("content-type", "")
             msg_p = body_p.get("error", {}).get("message", "") if st_p == 403 else "OK"
             if st_p == 403 and "application/json" not in ctype_p:
                 msg_p = f"BAD_CTYPE:{ctype_p}:{msg_p}"
-            out["__product_evil__"] = (st_p, msg_p)
+            out["__rtdb_evil__"] = (st_p, msg_p)
         return out
     finally:
         proc.terminate()
