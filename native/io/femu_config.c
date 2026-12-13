@@ -3060,22 +3060,33 @@ char *femu_config_display_path(const char *path) {
   return label.ptr;
 }
 
-bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
-                          femu_arena_t *arena, femu_json_val_t *document) {
+static bool inspect_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
+                        femu_arena_t *arena, femu_json_val_t *document, const femu_slice_t *input, const char *hint) {
   char err[512] = {0};
   femu_ps_buf_t detail;
   femu_ps_buf_init(&detail);
   cfg_ctx_t c = {out, err, sizeof(err), note, note_ctx, &detail, document != NULL};
-  bool ok = config_load_document(path, &c, arena, document);
+  bool ok = input == NULL ? config_load_document(path, &c, arena, document)
+                          : config_parse_document(*input, ends_with_toml(path), path, &c, arena, document);
   if (!ok) {
     char *label = femu_config_display_path(path);
     const char *message = detail.failed ? "out of memory" : (detail.ptr != NULL ? detail.ptr : err);
     const char *separator = message == err && err[0] == ':' ? "" : ": ";
-    fprintf(stderr, "error: %s%s%s\n", label == NULL ? "" : label, separator, message);
+    fprintf(stderr, "error: %s%s%s%s\n", label == NULL ? "" : label, separator, message, hint);
     free(label);
   }
   femu_ps_buf_free(&detail);
   return ok;
+}
+
+bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
+                          femu_arena_t *arena, femu_json_val_t *document) {
+  return inspect_cli(path, out, note, note_ctx, arena, document, NULL, "");
+}
+
+bool femu_config_inspect_text(const char *path, femu_slice_t input, femu_config_t *out, femu_arena_t *arena,
+                              femu_json_val_t *document, const char *hint) {
+  return inspect_cli(path, out, NULL, NULL, arena, document, &input, hint);
 }
 
 /* --- TOML subset --- */

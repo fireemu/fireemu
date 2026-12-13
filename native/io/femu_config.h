@@ -146,6 +146,10 @@ char *femu_config_display_path(const char *path);
 bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
                           femu_arena_t *arena, femu_json_val_t *document);
 
+/* Inspect the same bytes whose open handle passed discovery checks. */
+bool femu_config_inspect_text(const char *path, femu_slice_t input, femu_config_t *out, femu_arena_t *arena,
+                              femu_json_val_t *document, const char *hint);
+
 void femu_config_destroy(femu_config_t *cfg);
 
 /* Recognizes the plain major.minor.patch portion of a release schema URL. */
