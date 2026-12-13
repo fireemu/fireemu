@@ -12,7 +12,7 @@ from threading import Thread
 import time
 
 
-def resource_fixture(compare, env):
+def resource_fixture(compare, env, native):
     observed = []
     payload = json.dumps({"complete": False, "errors": ["partial"], "services": [{
         "service": "auth",
@@ -25,10 +25,12 @@ def resource_fixture(compare, env):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             observed.append((self.path, self.headers.get("Authorization")))
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(payload)))
+            self.send_response_only(200)
             self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def log_message(self, *args):
             pass
@@ -42,6 +44,15 @@ def resource_fixture(compare, env):
             assert observed == [("/v1/sessions/default/resources", "Bearer test-1_2.3")] * 2
             assert code == 0 and b"refused full x3" in out and b"outstanding queue q" in out
             assert b"5 / 7 (reclaimable 2)" in out and b"root list truncated (1 of 2)" in out
+            url = "http://127.0.0.1:%d" % server.server_port
+            payload = b'{"complete":true}\x00junk'
+            assert compare("--connect", url)[0] != 0
+            header = b"HTTP/1.0 200 OK\r\n\r\n"
+            for excess in (0, 1):
+                payload = b'{"complete":true}'.ljust(16 * 1024 * 1024 - len(header) + excess)
+                result = subprocess.run([native, "doctor", "--connect", url], env=env, capture_output=True, timeout=35)
+                assert result.returncode == excess
+                assert (b"16 MiB" in result.stderr) == bool(excess)
         finally:
             env.pop("FIREEMU_CONTROL_TOKEN", None)
             server.shutdown()
@@ -99,12 +110,25 @@ def main(native, rust):
                           "remote": ["--connect", "http://example.invalid:80"]}[row["Mode"]])
         support.write_text("const SUPPORTED_MAJORS = [6, 7];")
         env["FIREEMU_NODE"] = str(node)
+        env["FIREEMU_RUNNER_SCRIPT"] = str(root / "missing.mjs")
         compare()
+        alias = dict(env, FIREEMU_RUNNER_SCRIPT=str(runner))
+        del alias["FIREEMU_RUNNER_NODE"]
+        result = subprocess.run([native, "doctor"], env=alias, cwd=root, capture_output=True, timeout=10)
+        assert result.returncode == 0 and f"{runner} (FIREEMU_RUNNER_SCRIPT)".encode() in result.stdout
+        del env["FIREEMU_RUNNER_SCRIPT"]
         (root / "broken").write_text("#!/bin/sh\nexit 1\n")
         (root / "broken").chmod(0o700)
         env["FIREEMU_NODE"] = str(root / "broken")
         compare()
         env["FIREEMU_NODE"] = str(node)
+        ancestor = root / "search-only"
+        (ancestor / "parent").mkdir(parents=True)
+        ancestor.chmod(0o100)
+        try:
+            assert compare("--export-dir", "search-only/parent/new")[0] == 0
+        finally:
+            ancestor.chmod(0o700)
         (root / "empty").mkdir()
         (root / "link").symlink_to("empty")
         (root / "shared").mkdir()
@@ -118,7 +142,7 @@ def main(native, rust):
         assert compare("--connect", "http://localhost:1", "--export-dir", "fresh")[0] == 2
         for url in ("https://localhost:1", "http://localhost", "http://localhost:65536"):
             compare("--connect", url)
-        resource_fixture(compare, env)
+        resource_fixture(compare, env, native)
         ready = root / "ready"
         with subprocess.Popen([rust, "up", "--only", "firestore", "--project", "demo-doctor",
                                "--owner-stdin", "--ready-file", ready, "--http-port", "0",

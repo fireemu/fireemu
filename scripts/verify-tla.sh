@@ -395,6 +395,7 @@ schedule_tlc FunctionsScheduleRetry "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsScheduleRetry boundary Limits
 schedule_tlc AuthBatchTransport "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchTransport leak ClosedBeforeStop
+schedule_tlc DoctorIO "$TLC_WORKERS_LIGHT"
 schedule_tlc CliOnly "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliOnly partial PublishOnlyComplete
 schedule_tlc FunctionsTaskLookup "$TLC_WORKERS_LIGHT"

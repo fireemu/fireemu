@@ -18,6 +18,8 @@
 
 Each registered translation unit must have a readable diagnostic map with no errors and an empty `TranslationErrors` module. Before any cache lookup, the verifier checks the selected Pulse modules for a matching function definition, rejected contracts and explicit proof escapes. PAL also emits external declarations for functions outside the selection. This check makes no claim about those external implementations. F* checks the selected modules with `--report_assumes error`. The additional checks catch cases where a successful translator and F* exit left a stub or a weaker postcondition in the generated code. They do not establish equivalence of the translator and the C semantics.
 
+`DoctorIO.tla` models the doctor's Node probe and control request with a seven-step budget and a two-unit response limit. It checks that only a loopback resolution can acquire a socket, the buffer stays within the limit, and termination releases the modeled resources. The model assumes each wait consumes budget and cleanup succeeds. OS address resolution, process management, filesystem permissions, monotonic time, and the mapping from these abstract steps to C remain trusted.
+
 PAL and CBMC check that `init --reference` selects reference-only output exactly when neither profile nor Firebase path is explicit and at least one canonical file exists. `CliInit.tla` checks preflight refusal and publication order assuming successful I/O after preflight. The CLI trusts POSIX file operations and terminal I/O. Each file is published atomically, and a failure publishing the second file can leave the first in place. The differential suite compares rendered help, diagnostics and files with fireemu 0.79.3.
 
 ## Milestone 7 (`femu-functions`) and the Verification Cycle

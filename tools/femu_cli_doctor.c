@@ -1,4 +1,9 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "femu_cli_doctor.h"
+#include "femu_cli_loopback.h"
+#include "femu_functions_discovery.h"
 #include "femu_json.h"
 #include "femu_ps_rest_json.h"
 #include "femu_ui_assets.h"
@@ -8,19 +13,16 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
+#include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
-#include <mach-o/dyld.h>
 #include <membership.h>
 #include <sys/acl.h>
 #include <sys/mount.h>
@@ -72,66 +74,7 @@ static bool absolute_path(char *out, const char *path) {
   return getcwd(cwd, sizeof cwd) && join(out, cwd, path);
 }
 
-typedef struct {
-  char path[PATH_MAX], beside[2][PATH_MAX];
-  const char *source;
-  bool native, workspace;
-} Runner;
-
-static void locate(Runner *r) {
-  const char *env = getenv("FIREEMU_RUNNER_NODE");
-  char exe[PATH_MAX], dir[PATH_MAX];
-#ifdef __APPLE__
-  uint32_t size = sizeof exe;
-  if (_NSGetExecutablePath(exe, &size))
-    return;
-#else
-  ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-  if (n < 0)
-    return;
-  exe[n] = 0;
-#endif
-  if (!realpath(exe, dir))
-    return;
-  parent(dir);
-  for (int i = 0; i < 2; i++) {
-    join(r->beside[i], dir, "runner-node/index.mjs");
-    if (!env && regular(r->beside[i], false)) {
-      strcpy(r->path, r->beside[i]);
-      r->source = "bundled beside the binary";
-      return;
-    }
-    parent(dir);
-  }
-  if (env && regular(env, false) && absolute_path(r->path, env)) {
-    r->source = "FIREEMU_RUNNER_NODE";
-    return;
-  }
-  if (!realpath(exe, dir))
-    return;
-  for (int i = 0; i < 8; i++) {
-    parent(dir);
-    char cargo[PATH_MAX];
-    if (join(cargo, dir, "Cargo.toml") && regular(cargo, false) &&
-        join(r->path, dir, "tools/runner-node/index.mjs") && regular(r->path, false)) {
-      r->workspace = true;
-      if (!env)
-        r->source = "workspace source tree";
-      return;
-    }
-    if (join(r->path, dir, "tools/runner-node/femu_runner.mjs") && regular(r->path, false)) {
-      r->workspace = true;
-      if (!env)
-        r->source = "workspace source tree";
-      r->native = true;
-      return;
-    }
-    if (!strcmp(dir, "/"))
-      break;
-  }
-}
-
-static bool majors(const Runner *r) {
+static bool majors(const femu_runner_location_t *r) {
   char dir[PATH_MAX], file[PATH_MAX];
   strcpy(dir, r->path);
   parent(dir);
@@ -168,215 +111,28 @@ static bool majors(const Runner *r) {
   return found;
 }
 
-static bool probe(const char *program, bool feature, char *out, char *error) {
-  const char *label = feature ? "loader feature probe" : "--version";
-  int fd[2];
-  if (pipe(fd))
-    goto failed;
-  pid_t pid;
-  posix_spawn_file_actions_t actions;
-  posix_spawnattr_t attributes;
-  char *const args[] = {(char *)program, feature ? "-p" : "--version",
-                        feature ? "String(process.features?.require_module === true)" : NULL, NULL};
-  char *const env[] = {NULL};
-  int err = posix_spawn_file_actions_init(&actions);
-  if (!err) {
-    err = posix_spawnattr_init(&attributes);
-    if (!err) {
-      if (!(err = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP)) &&
-          !(err = posix_spawnattr_setpgroup(&attributes, 0)) &&
-          !(err = posix_spawn_file_actions_addclose(&actions, fd[0])) &&
-          !(err = posix_spawn_file_actions_adddup2(&actions, fd[1], STDOUT_FILENO)) &&
-          !(err = posix_spawn_file_actions_addclose(&actions, fd[1])) &&
-          !(err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) &&
-          !(err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)))
-        err = posix_spawn(&pid, program, &actions, &attributes, args, env);
-      posix_spawnattr_destroy(&attributes);
-    }
-    posix_spawn_file_actions_destroy(&actions);
-  }
-  close(fd[1]);
-  if (err) {
-    close(fd[0]);
-    errno = err;
-    goto failed;
-  }
-  int status = 0;
-  size_t used = 0;
-  bool done = false, eof = false;
-  fcntl(fd[0], F_SETFL, O_NONBLOCK);
-  struct timespec start, now;
-  clock_gettime(CLOCK_MONOTONIC, &start);
-  for (;;) {
-    if (!eof) {
-      ssize_t n = read(fd[0], out + used, 257 - used);
-      if (n > 0)
-        used += (size_t)n;
-      eof = n == 0 || used == 257;
-    }
-    if (!done)
-      done = waitpid(pid, &status, WNOHANG) == pid;
-    if (done && eof)
-      break;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    if (now.tv_sec - start.tv_sec > 2 || (now.tv_sec - start.tv_sec == 2 && now.tv_nsec >= start.tv_nsec)) {
-      kill(-pid, SIGKILL);
-      if (!done) {
-        kill(pid, SIGKILL);
-        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
-        }
-      }
-      close(fd[0]);
-      snprintf(error, 256, "Node %s timed out", label);
-      return false;
-    }
-    nanosleep(&(struct timespec){0, 10000000}, NULL);
-  }
-  close(fd[0]);
-  if (!WIFEXITED(status))
-    snprintf(error, 256, "Node %s exited with signal: %d", label, WTERMSIG(status));
-  else if (WEXITSTATUS(status))
-    snprintf(error, 256, "Node %s exited with exit status: %d", label, WEXITSTATUS(status));
-  else if (used > 256)
-    snprintf(error, 256, "Node %s output exceeded 256 bytes", label);
-  else {
-    out[used] = 0;
-    return true;
-  }
-  return false;
-failed:
-  snprintf(error, 256, "could not start Node %s: %s (os error %d)", label, strerror(errno), errno);
-  return false;
-}
-
-static bool version_valid(const char *p) {
-  for (int i = 0; i < 3; i++) {
-    if (*p == '+')
-      p++;
-    if (!isdigit((unsigned char)*p))
-      return false;
-    char *end;
-    errno = 0;
-    if (strtoul(p, &end, 10) > UINT32_MAX || errno)
-      return false;
-    if (i == 2)
-      return !*end || *end == '-' || *end == '.';
-    if (*end != '.')
-      return false;
-    p = end + 1;
-  }
-  return false;
-}
-
-typedef struct {
-  char paths[16][PATH_MAX];
-  size_t count;
-} Candidates;
-
-static void candidate(Candidates *c, const char *path) {
-  if (c->count == 16 || !regular(path, true))
-    return;
-  char real[PATH_MAX], other[PATH_MAX];
-  if (realpath(path, real)) {
-    for (size_t i = 0; i < c->count; i++)
-      if (realpath(c->paths[i], other) && !strcmp(real, other))
-        return;
-  }
-  strcpy(c->paths[c->count++], path);
-}
-
-static int by_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
-
-static bool discover(Candidates *c) {
-  const char *path = getenv("PATH"), *home = getenv("VOLTA_HOME");
-  char buf[PATH_MAX], root[PATH_MAX];
-  char *copy = path ? strdup(path) : NULL, *save = NULL;
-  int count = 0;
-  if (copy) {
-    for (char *d = strtok_r(copy, ":", &save); d && !c->count; d = strtok_r(NULL, ":", &save)) {
-      if (*d != '/')
-        continue;
-      if (++count > 64)
-        break;
-      if (join(buf, d, "node"))
-        candidate(c, buf);
-    }
-    free(copy);
-  }
-  bool first = c->count > 0;
-  if (home && *home == '/' && join(root, home, "tools/image/node")) {
-    DIR *dir = opendir(root);
-    if (!dir)
-      return first;
-    char *names[64];
-    size_t n = 0;
-    struct dirent *e;
-    while (n < 64 && (e = readdir(dir))) {
-      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
-        continue;
-      if ((names[n] = strdup(e->d_name)))
-        n++;
-    }
-    closedir(dir);
-    qsort(names, n, sizeof *names, by_name);
-    for (size_t i = 0; i < n; i++) {
-      char sub[PATH_MAX];
-      if (join(sub, root, names[i]) && join(buf, sub, "bin/node"))
-        candidate(c, buf);
-      free(names[i]);
-    }
-  }
-  return first;
-}
-
 enum { OK, ABSENT, PROBLEM };
 static int node(void) {
-  const char *env = getenv("FIREEMU_NODE");
-  Candidates c = {0};
-  bool first = false;
-  if (env) {
-    if (*env != '/' || strlen(env) >= PATH_MAX || !regular(env, true)) {
+  femu_node_location_t found;
+  if (femu_find_node(&found)) {
+    printf(
+        "ok node                        v%s at %s (selected by %s; a codebase's runtime or engines.node can select another installed Node, which `fireemu up --plan` shows per codebase)\n",
+        found.version, found.path, found.source);
+    return OK;
+  }
+  if (!found.failures) {
+    const char *env = getenv("FIREEMU_NODE");
+    if (env) {
       printf("!! node                        unusable: FIREEMU_NODE names %s, which is not an executable file\n",
              env);
       return PROBLEM;
     }
-    candidate(&c, env);
-  } else
-    first = discover(&c);
-  if (!c.count) {
     puts("-- node                        not found on PATH");
     return ABSENT;
   }
-  char errors[16][256];
-  for (size_t i = 0; i < c.count; i++) {
-    char out[258], feature[258];
-    if (!probe(c.paths[i], false, out, errors[i]))
-      continue;
-    char *version = trim(out);
-    if (*version == 'v')
-      version++;
-    if (!version_valid(version)) {
-      strcpy(errors[i], "Node --version returned an unrecognised version");
-      continue;
-    }
-    if (!probe(c.paths[i], true, feature, errors[i]))
-      continue;
-    char *flag = trim(feature);
-    if (strcmp(flag, "true") && strcmp(flag, "false")) {
-      strcpy(errors[i], "Node loader feature probe returned an unrecognised value");
-      continue;
-    }
-    printf(
-        "ok node                        v%s at %s (selected by %s; a codebase's runtime or engines.node can select another installed Node, which `fireemu up --plan` shows per codebase)\n",
-        version, c.paths[i],
-        env           ? "FIREEMU_NODE"
-        : first && !i ? "first node on PATH"
-                      : "VOLTA_HOME");
-    return OK;
-  }
-  printf("!! node                        unusable: Node: %s", errors[0]);
-  for (size_t i = 1; i < c.count; i++)
-    printf("; %s", errors[i]);
+  printf("!! node                        unusable: Node: %s", found.errors[0]);
+  for (size_t i = 1; i < found.failures; i++)
+    printf("; %s", found.errors[i]);
   puts("; install Node, set FIREEMU_NODE, or configure functions.runner explicitly");
   return PROBLEM;
 }
@@ -389,8 +145,8 @@ static bool report(void) {
   bool ui = femu_ui_bundle_file_count != 0;
   puts(ui ? "ok ui bundle                   bundled"
           : "-- ui bundle                   not bundled (placeholder page)");
-  Runner r = {0};
-  locate(&r);
+  femu_runner_location_t r = {0};
+  femu_find_runner(&r);
   bool support = false;
   if (r.source) {
     printf("ok functions runner            %s (%s)\n", r.path, r.source);
@@ -409,8 +165,11 @@ static bool report(void) {
         "ui bundle: this binary was compiled without the single-page app. A release build embeds it; from a source tree run `pnpm -C ui install && pnpm -C ui build` and rebuild");
   if (!r.source) {
     const char *env = getenv("FIREEMU_RUNNER_NODE");
-    if (env)
-      printf("functions runner: FIREEMU_RUNNER_NODE names %s, which is not a readable file", env);
+    const char *key = env ? "FIREEMU_RUNNER_NODE" : "FIREEMU_RUNNER_SCRIPT";
+    if (!env)
+      env = getenv(key);
+    if (env && *env)
+      printf("functions runner: %s names %s, which is not a readable file", key, env);
     else
       printf(
           "functions runner: the bundled Node runner (runner-node/index.mjs) was not found; tried %s, %s. Set FIREEMU_RUNNER_NODE to an index.mjs, or reinstall the platform package that ships it",
@@ -523,12 +282,20 @@ static bool judge(Walk *w) {
   return true;
 }
 
+#if defined(__APPLE__) && defined(O_SEARCH)
+#define ANCESTOR_ACCESS O_SEARCH
+#elif defined(__linux__) && defined(O_PATH)
+#define ANCESTOR_ACCESS O_PATH
+#else
+#define ANCESTOR_ACCESS O_RDONLY
+#endif
+
 /* Expand link targets one hop at a time. Keep the last existing directory open even when the remaining path is
  * absent. */
 static bool walk(Walk *w, char *path, bool own) {
   if (*path == '/') {
     close(w->fd);
-    w->fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    w->fd = open("/", ANCESTOR_ACCESS | O_DIRECTORY | O_CLOEXEC);
     strcpy(w->path, "/");
     w->shared = false;
     if (!judge(w))
@@ -588,7 +355,7 @@ static bool walk(Walk *w, char *path, bool own) {
     }
     if (!S_ISDIR(st.st_mode))
       return refusal("the export parent %s is not a directory", next);
-    int fd = openat(w->fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = openat(w->fd, name, ANCESTOR_ACCESS | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0)
       return refusal("cannot open the export parent %s: %s (os error %d)", next, strerror(errno), errno);
     close(w->fd);
@@ -622,7 +389,11 @@ static bool destination(Walk *w, const char *name) {
           "the export directory %s is writable by other users in a directory other users can write, such as /tmp; make it private (chmod 700) or choose a directory of your own",
           full);
   }
-  if (faccessat(w->fd, ".", W_OK | X_OK, AT_EACCESS))
+  struct stat parent_stat;
+  if (present && fstat(w->fd, &parent_stat))
+    return refusal("cannot inspect the export parent: %s (os error %d)", strerror(errno), errno);
+  bool mount_root = present && st.st_dev != parent_stat.st_dev;
+  if (!mount_root && faccessat(w->fd, ".", W_OK | X_OK, AT_EACCESS))
     return refusal("cannot create an export below %s: %s (os error %d)", full, strerror(errno), errno);
   if (!present)
     return true;
@@ -632,8 +403,21 @@ static bool destination(Walk *w, const char *name) {
     close(fd);
     return refusal("the export target changed while it was inspected");
   }
+  if (fd >= 0 && mount_root) {
+    Walk target = {.fd = fd};
+    strcpy(target.path, full);
+    if (!judge(&target)) {
+      close(fd);
+      return false;
+    }
+    if (faccessat(fd, ".", W_OK | X_OK, AT_EACCESS)) {
+      int err = errno;
+      close(fd);
+      return refusal("cannot create an export below %s: %s (os error %d)", full, strerror(err), err);
+    }
+  }
 #ifdef __APPLE__
-  if (fd >= 0 && !ownership(fd, full)) {
+  if (fd >= 0 && !mount_root && !ownership(fd, full)) {
     close(fd);
     return false;
   }
@@ -780,7 +564,7 @@ static void service_report(const Json *s, femu_arena_t *arena) {
 }
 
 #define RESOURCE_PATH "/v1/sessions/default/resources"
-static bool response(const char *url, char *raw) {
+static bool response(const char *url, char *raw, size_t length) {
   char *body = strstr(raw, "\r\n\r\n");
   if (!body)
     return refusal("the control API answered without a header block");
@@ -795,7 +579,7 @@ static bool response(const char *url, char *raw) {
   Json root;
   if (!femu_arena_init(&arena, 65536))
     return refusal("out of memory");
-  femu_slice_t input = femu_slice_from_cstr(body);
+  femu_slice_t input = femu_slice_from_bytes((const uint8_t *)body, length - (size_t)(body - raw));
   femu_json_parse_opts_t options = {FEMU_PS_SERDE_MAX_DEPTH, false};
   if (femu_json_parse_unsigned(input, &arena, options, &root) != FEMU_JSON_OK) {
     femu_arena_destroy(&arena);
@@ -821,22 +605,76 @@ static bool response(const char *url, char *raw) {
   return true;
 }
 
-static bool exchange(int fd, const char *host, const char *url) {
-  struct timeval timeout = {30, 0};
-  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout))
-    return refusal("%s (os error %d)", strerror(errno), errno);
+static bool wait_socket(int fd, short events, const struct timespec *deadline) {
+  struct pollfd p = {.fd = fd, .events = events};
+  for (;;) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now))
+      return false;
+    int64_t ns = (deadline->tv_sec - now.tv_sec) * INT64_C(1000000000) + deadline->tv_nsec - now.tv_nsec;
+    if (ns <= 0) {
+      errno = ETIMEDOUT;
+      return false;
+    }
+    int ready = poll(&p, 1, (int)((ns + 999999) / 1000000));
+    if (ready > 0)
+      return true;
+    if (ready < 0 && errno != EINTR)
+      return false;
+  }
+}
+
+static bool connect_socket(int fd, const struct addrinfo *it, const struct timespec *deadline) {
+  if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
+    return false;
+  if (!connect(fd, it->ai_addr, it->ai_addrlen))
+    return true;
+  if (errno != EINPROGRESS || !wait_socket(fd, POLLOUT, deadline))
+    return false;
+  int error;
+  socklen_t size = sizeof error;
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size))
+    return false;
+  if (error)
+    errno = error;
+  return !error;
+}
+
+static bool exchange(int fd, const char *host, const char *url, const struct timespec *deadline) {
   const char *t = getenv("FIREEMU_CONTROL_TOKEN");
   if (!t || t[strspn(t, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.")])
     t = "";
-  if (dprintf(fd, "GET " RESOURCE_PATH " HTTP/1.1\r\nHost: %s\r\n%s%s%sConnection: close\r\n\r\n", host,
-              *t ? "Authorization: Bearer " : "", t, *t ? "\r\n" : "") < 0)
-    return refusal("%s (os error %d)", strerror(errno), errno);
-  char *raw = NULL;
+  char *request = NULL, *raw = NULL;
+  int error;
+  int len = asprintf(&request, "GET " RESOURCE_PATH " HTTP/1.1\r\nHost: %s\r\n%s%s%sConnection: close\r\n\r\n", host,
+                     *t ? "Authorization: Bearer " : "", t, *t ? "\r\n" : "");
+  if (len < 0)
+    return refusal("out of memory");
+  size_t sent = 0;
+  while (sent < (size_t)len) {
+    if (!wait_socket(fd, POLLOUT, deadline))
+      goto failed;
+    ssize_t n = send(fd, request + sent, (size_t)len - sent, 0);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+      continue;
+    if (!n)
+      errno = EPIPE;
+    if (n <= 0)
+      goto failed;
+    sent += (size_t)n;
+  }
+  free(request);
+  request = NULL;
+  const size_t limit = 16 * 1024 * 1024;
   size_t used = 0, cap = 0;
   for (;;) {
-    if (cap - used < 2) {
+    if (!wait_socket(fd, POLLIN, deadline))
+      goto failed;
+    if (used == cap) {
       size_t next = cap ? cap * 2 : 8192;
-      char *tmp = next > cap ? realloc(raw, next) : NULL;
+      if (next > limit)
+        next = limit + 1; /* Distinguish EOF at the limit from an oversized response. */
+      char *tmp = realloc(raw, next);
       if (!tmp) {
         free(raw);
         return refusal("out of memory");
@@ -844,22 +682,30 @@ static bool exchange(int fd, const char *host, const char *url) {
       raw = tmp;
       cap = next;
     }
-    ssize_t n = read(fd, raw + used, cap - used - 1);
-    if (n < 0 && errno == EINTR)
+    ssize_t n = recv(fd, raw + used, cap - used, 0);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
       continue;
-    if (n < 0) {
-      free(raw);
-      return refusal("%s (os error %d)", strerror(errno), errno);
-    }
+    if (n < 0)
+      goto failed;
     if (!n)
       break;
     used += (size_t)n;
+    if (used > limit) {
+      free(raw);
+      return refusal("the control response exceeds 16 MiB");
+    }
   }
   raw[used] = 0;
-  bool ok = femu_utf8_validate((const uint8_t *)raw, used) ? response(url, raw)
+  bool ok = femu_utf8_validate((const uint8_t *)raw, used) ? response(url, raw, used)
                                                            : refusal("stream did not contain valid UTF-8");
   free(raw);
   return ok;
+
+failed:
+  error = errno;
+  free(request);
+  free(raw);
+  return refusal("%s (os error %d)", strerror(error), error);
 }
 
 static bool control(const char *url) {
@@ -902,20 +748,35 @@ static bool control(const char *url) {
   int err = getaddrinfo(host[0] == '[' ? "::1" : host, service, &hints, &list);
   if (err)
     return refusal("cannot connect to %s: %s", url, gai_strerror(err));
+  for (struct addrinfo *it = list; it; it = it->ai_next) {
+    if (!femu_cli_loopback(it->ai_addr, it->ai_addrlen) || it->ai_family != it->ai_addr->sa_family) {
+      freeaddrinfo(list);
+      return refusal("only a loopback control API can be inspected");
+    }
+  }
+  struct timespec deadline;
+  if (clock_gettime(CLOCK_MONOTONIC, &deadline)) {
+    int error = errno;
+    freeaddrinfo(list);
+    return refusal("%s (os error %d)", strerror(error), error);
+  }
+  deadline.tv_sec += 30;
   int fd = -1, last = ECONNREFUSED;
   for (struct addrinfo *it = list; it; it = it->ai_next) {
     fd = socket(it->ai_family, SOCK_STREAM, 0);
-    if (fd >= 0 && !connect(fd, it->ai_addr, it->ai_addrlen))
+    if (fd >= 0 && connect_socket(fd, it, &deadline))
       break;
     last = errno;
     if (fd >= 0)
       close(fd);
     fd = -1;
+    if (last == ETIMEDOUT)
+      break;
   }
   freeaddrinfo(list);
   if (fd < 0)
     return refusal("cannot connect to %s: %s (os error %d)", url, strerror(last), last);
-  bool ok = exchange(fd, host, url);
+  bool ok = exchange(fd, host, url, &deadline);
   close(fd);
   return ok;
 }
