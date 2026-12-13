@@ -1913,6 +1913,9 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
 }
 
 static bool rt_wait_for_hello(femu_fn_runtime_t *rt, uint64_t timeout_ms, char *err_buf, size_t err_cap) {
+  /* A reset can pump an HTTP request from the very worker whose hello we await. */
+  bool was_waiting = rt->waiting_recovery;
+  rt->waiting_recovery = true;
   uint64_t deadline = rt_mono_ms() + timeout_ms;
   while (!rt_is_stopping(rt) && !rt->hello_received && !rt->startup_failed && rt_mono_ms() < deadline) {
     if (rt->stdout_fd >= 0) rt_on_stdout_readable(rt);
@@ -1928,6 +1931,7 @@ static bool rt_wait_for_hello(femu_fn_runtime_t *rt, uint64_t timeout_ms, char *
     (void)poll(worker_fds, worker_fd_count, 10);
     femu_server_pump_reentrant_once(rt->srv, 0);
   }
+  rt->waiting_recovery = was_waiting;
   if (!rt->hello_received) {
     if (err_buf && err_cap > 0U) {
       snprintf(err_buf,
@@ -2875,9 +2879,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
     return;
   }
   if (femu_function_wait_recovery(rt->ever_discovered && rt->worker_pid > 0, rt->hello_received, rt->waiting_recovery)) {
-    rt->waiting_recovery = true;
     (void)rt_wait_for_hello(rt, 5000ULL, NULL, 0U);
-    rt->waiting_recovery = false;
   }
   if (!rt->hello_received || rt->worker_http_port == 0U) {
     femu_server_send_conn_json_cors(
