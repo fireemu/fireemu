@@ -967,7 +967,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
     }
     femu_slice_t action = femu_slice_from_bytes(rest.ptr + name_len, action_len);
     if (femu_control_clock_action(action)) {
-      if (femu_control_runtime_due(is_default, srv->fn_rt != NULL, m, action)) return false;
+      if (femu_control_runtime_due(srv->fn_rt != NULL, m, action)) return false;
       const size_t prefix = sizeof("/clock:") - 1U;
       femu_slice_t op = femu_slice_from_bytes(action.ptr + prefix, femu_control_suffix_offset(action.len, prefix));
       femu_server_clock_command(srv, req, op, reply);

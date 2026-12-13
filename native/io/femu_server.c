@@ -1217,7 +1217,7 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
         return;
       }
     }
-  } else if (srv->fn_rt == NULL && femu_slice_eq(op, femu_slice_from_cstr("runDue"))) {
+  } else if (femu_slice_eq(op, femu_slice_from_cstr("runDue"))) {
     clock_response(srv, reply, 400U, "Bad Request",
                    "{\"error\":{\"code\":400,\"message\":\"virtual application timers are unavailable\"}}");
     return;
