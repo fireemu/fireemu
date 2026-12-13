@@ -5649,8 +5649,9 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "OPERATION_NOT_ALLOWED") != NULL);
 
-  /* Admin (`Bearer owner`): empty `{}` -> `MISSING_LOCAL_ID`, mismatched `(localId="b", idToken=tok_a)` -> `INVALID_ID_TOKEN`,
-   * and `idToken`-only (`localId` omitted) -> `200 OK`! */
+  /* Admin (`Bearer owner`, emulator profile): empty `{}` or omitted `localId` -> `MISSING_LOCAL_ID`
+   * (reference `identity_toolkit.rs:11703`, official emulator `operations.js:769`), mismatched
+   * `(localId="b", idToken=tok_a)` -> `INVALID_ID_TOKEN`, and matching `(localId, idToken)` -> `200 OK`! */
   n = snprintf(req, sizeof(req),
                "POST /identitytoolkit.googleapis.com/v1/accounts:update HTTP/1.1\r\n"
                "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
@@ -5675,7 +5676,7 @@ static FEMU_TEST_NOINLINE void test_m4_r1_review_regressions(void) {
                un, ubody);
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
-  CHECK(strstr((const char *)resp, "200 OK") != NULL);
+  CHECK(strstr((const char *)resp, "MISSING_LOCAL_ID") != NULL);
 
   /* Advance virtual clock by `+3599s` (`now == exp - 1`): `tok_a` still valid! Then `+1s` (`now == exp`): `TOKEN_EXPIRED`! */
   n = snprintf(req, sizeof(req),
