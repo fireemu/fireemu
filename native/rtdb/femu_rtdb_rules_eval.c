@@ -1828,7 +1828,10 @@ static void observe(eval_t *ev, histogram_t *h, const femu_rtdb_rules_expr_t *no
         return;
       }
       owned = malloc(3U * v->len + 1U);
-      if (owned == NULL) return;
+      if (owned == NULL) {
+        increment_count(&h->omitted);
+        return;
+      }
       for (size_t i = 0; i < v->len; i++) {
         uint32_t u = v->units[i];
         if (u >= 0xD800U && u <= 0xDBFFU && i + 1 < v->len && v->units[i+1] >= 0xDC00U && v->units[i+1] <= 0xDFFFU)

@@ -6,27 +6,46 @@ typedef struct {
   bool too_large;
 } cov_sink_t;
 
-static bool cov_append(cov_sink_t *s, const char *str) {
-  size_t len = strlen(str);
+static bool cov_append_bytes(cov_sink_t *s, const uint8_t *src, size_t len) {
   if (s->max_bytes > 0U && (len > s->max_bytes || s->out->len > s->max_bytes - len)) {
     s->too_large = true;
     return false;
   }
-  return femu_rtdb_text_append(s->out, (const uint8_t *)str, len);
+  return femu_rtdb_text_append(s->out, src, len);
+}
+
+static bool cov_append(cov_sink_t *s, const char *str) {
+  return cov_append_bytes(s, (const uint8_t *)str, strlen(str));
 }
 
 static bool cov_quote(cov_sink_t *s, const uint8_t *text, size_t len) {
-  if (s->max_bytes > 0U && (len + 2U > s->max_bytes || s->out->len > s->max_bytes - (len + 2U))) {
-    s->too_large = true;
-    return false;
+  static const char hex[] = "0123456789abcdef";
+  if (!cov_append_bytes(s, (const uint8_t *)"\"", 1U)) return false;
+  size_t run = 0U;
+  for (size_t i = 0U; i < len; i++) {
+    uint8_t b = text[i];
+    if (b >= 0x20U && b != (uint8_t)'"' && b != (uint8_t)'\\') continue;
+    if (i > run && !cov_append_bytes(s, text + run, i - run)) return false;
+    char esc[6];
+    size_t elen = 2U;
+    esc[0] = '\\';
+    if (b == (uint8_t)'"') esc[1] = '"';
+    else if (b == (uint8_t)'\\') esc[1] = '\\';
+    else if (b == (uint8_t)'\b') esc[1] = 'b';
+    else if (b == (uint8_t)'\f') esc[1] = 'f';
+    else if (b == (uint8_t)'\n') esc[1] = 'n';
+    else if (b == (uint8_t)'\r') esc[1] = 'r';
+    else if (b == (uint8_t)'\t') esc[1] = 't';
+    else {
+      esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+      esc[4] = hex[(b >> 4U) & 0x0fU]; esc[5] = hex[b & 0x0fU];
+      elen = 6U;
+    }
+    if (!cov_append_bytes(s, (const uint8_t *)esc, elen)) return false;
+    run = i + 1U;
   }
-  femu_rtdb_json_t value = {.kind = FEMU_RTDB_JSON_STRING, .text = text, .text_len = len};
-  if (!femu_rtdb_json_render(&value, FEMU_RTDB_JSON_COMPACT, s->out)) return false;
-  if (s->max_bytes > 0U && s->out->len > s->max_bytes) {
-    s->too_large = true;
-    return false;
-  }
-  return true;
+  if (len > run && !cov_append_bytes(s, text + run, len - run)) return false;
+  return cov_append_bytes(s, (const uint8_t *)"\"", 1U);
 }
 
 typedef struct {
@@ -49,10 +68,15 @@ static bool cov_fields(cov_writer_t *w, uint32_t start, uint32_t end, const hist
       !cov_append(w->sink, ",\"values\":[")) return false;
   for (coverage_entry_t *e = h->first; e; e = e->next) {
     snprintf(buf, sizeof(buf), "%s{\"count\":%lld,\"value\":", e == h->first ? "" : ",", (long long)e->count);
-    if (!cov_append(w->sink, buf) || !femu_rtdb_json_render(&e->value, FEMU_RTDB_JSON_COMPACT, w->sink->out)) return false;
-    if (w->sink->max_bytes > 0U && w->sink->out->len > w->sink->max_bytes) {
-      w->sink->too_large = true;
-      return false;
+    if (!cov_append(w->sink, buf)) return false;
+    if (e->value.kind == FEMU_RTDB_JSON_STRING) {
+      if (!cov_quote(w->sink, e->value.text, e->value.text_len)) return false;
+    } else {
+      femu_rtdb_text_t prim = {0};
+      bool pok = femu_rtdb_json_render(&e->value, FEMU_RTDB_JSON_COMPACT, &prim);
+      bool aok = pok && cov_append_bytes(w->sink, prim.bytes, prim.len);
+      femu_rtdb_text_free(&prim);
+      if (!aok) return false;
     }
     if (!cov_append(w->sink, "}")) return false;
   }
@@ -98,6 +122,10 @@ static bool cov_expression(cov_writer_t *w, uint32_t index) {
 static bool cov_rule(cov_sink_t *sink, const femu_rtdb_rules_rule_t *rule, bool require_observations) {
   if (require_observations && rule->node_count > 0U && rule->observations == NULL) return false;
   size_t n = rule->text_len;
+  if (sink->max_bytes > 0U && (n > sink->max_bytes || sink->out->len > sink->max_bytes - n)) {
+    sink->too_large = true;
+    return false;
+  }
   if (n > (SIZE_MAX - 1U) / 4U) return false;
   cov_writer_t w = {rule, sink, malloc(n * 4U + 1U), calloc(n + 1U, sizeof(struct cov_position))};
   bool ok = w.text && w.positions;

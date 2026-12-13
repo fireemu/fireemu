@@ -1650,6 +1650,40 @@ static bool coverage_html(const femu_rtdb_text_t *report, size_t max_bytes, femu
                                  too_large);
 }
 
+static bool coverage_json_string(const femu_rtdb_text_t *report, size_t max_bytes, femu_rtdb_text_t *out,
+                                 bool *too_large) {
+  static const char hex[] = "0123456789abcdef";
+  if (!coverage_append_bounded(out, (const uint8_t *)"\"", 1U, max_bytes, too_large)) return false;
+  const uint8_t *p = report->bytes;
+  size_t run = 0U;
+  for (size_t i = 0U; i < report->len; i++) {
+    uint8_t b = p[i];
+    if (b >= 0x20U && b != (uint8_t)'"' && b != (uint8_t)'\\') continue;
+    if (i > run && !coverage_append_bounded(out, p + run, i - run, max_bytes, too_large)) return false;
+    char esc[6];
+    size_t elen = 2U;
+    esc[0] = '\\';
+    if (b == (uint8_t)'"') esc[1] = '"';
+    else if (b == (uint8_t)'\\') esc[1] = '\\';
+    else if (b == (uint8_t)'\b') esc[1] = 'b';
+    else if (b == (uint8_t)'\f') esc[1] = 'f';
+    else if (b == (uint8_t)'\n') esc[1] = 'n';
+    else if (b == (uint8_t)'\r') esc[1] = 'r';
+    else if (b == (uint8_t)'\t') esc[1] = 't';
+    else {
+      esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+      esc[4] = hex[(b >> 4U) & 0x0fU]; esc[5] = hex[b & 0x0fU];
+      elen = 6U;
+    }
+    if (!coverage_append_bounded(out, (const uint8_t *)esc, elen, max_bytes, too_large)) return false;
+    run = i + 1U;
+  }
+  if (report->len > run && !coverage_append_bounded(out, p + run, report->len - run, max_bytes, too_large)) {
+    return false;
+  }
+  return coverage_append_bounded(out, (const uint8_t *)"\"", 1U, max_bytes, too_large);
+}
+
 static void answer_coverage(rest_call_t *call, bool html) {
   femu_slice_t text = default_rules(call);
   const femu_rtdb_rules_t *rules = femu_rtdb_rules_store_get(call->db->loaded, call->ns, &text);
@@ -1667,18 +1701,7 @@ static void answer_coverage(rest_call_t *call, bool html) {
     ok = ok && coverage_html(&report, max_bytes, &response->body, &too_large);
   } else {
     json_headers(response);
-    if (ok && max_bytes > 0U && report.len + 2U > max_bytes) {
-      too_large = true;
-      ok = false;
-    }
-    if (ok) {
-      femu_rtdb_json_t value = {.kind = FEMU_RTDB_JSON_STRING, .text = report.bytes, .text_len = report.len};
-      ok = femu_rtdb_json_render(&value, FEMU_RTDB_JSON_COMPACT, &response->body);
-      if (ok && max_bytes > 0U && response->body.len > max_bytes) {
-        too_large = true;
-        ok = false;
-      }
-    }
+    ok = ok && coverage_json_string(&report, max_bytes, &response->body, &too_large);
   }
   femu_rtdb_text_free(&report);
   if (!ok) {
