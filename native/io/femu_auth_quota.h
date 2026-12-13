@@ -21,8 +21,8 @@ static inline uint8_t femu_auth_quota_buckets_ok(uint64_t v)
 
 /* Returns 1 iff appending decimal digit `d` (`0..=9`) to `acc` fits in signed 64-bit (`<= INT64_MAX`). */
 static inline uint8_t femu_auth_quota_int64_digit_ok(uint64_t acc, uint64_t d)
-  _requires(d <= 9U)
-  _ensures(return == (acc <= (9223372036854775807U - d) / 10U ? 1U : 0U))
+  _requires(d <= 9ULL)
+  _ensures(return == (acc <= (9223372036854775807ULL - d) / 10ULL ? 1U : 0U))
 {
   return acc <= (9223372036854775807ULL - d) / 10ULL ? 1U : 0U;
 }
@@ -32,9 +32,9 @@ static inline uint8_t femu_auth_quota_int64_digit_ok(uint64_t acc, uint64_t d)
  * `nanos < 1_000_000_000`. `divmod(2^127 - 1, 10^9) = (9223372036 * 2^64 + 15767830570574293539, 884105727)`. */
 static inline uint8_t femu_auth_quota_duration_fits_i128(uint64_t secs_hi, uint64_t secs_lo, uint32_t nanos)
   _requires(nanos < 1000000000U)
-  _ensures(return == ((secs_hi < 9223372036U ||
-                       (secs_hi == 9223372036U && secs_lo < 15767830570574293539U) ||
-                       (secs_hi == 9223372036U && secs_lo == 15767830570574293539U && nanos <= 884105727U)) ? 1U : 0U))
+  _ensures(return == ((secs_hi < 9223372036ULL ||
+                       (secs_hi == 9223372036ULL && secs_lo < 15767830570574293539ULL) ||
+                       (secs_hi == 9223372036ULL && secs_lo == 15767830570574293539ULL && nanos <= 884105727U)) ? 1U : 0U))
 {
   if (secs_hi < 9223372036ULL) return 1U;
   if (secs_hi > 9223372036ULL) return 0U;
