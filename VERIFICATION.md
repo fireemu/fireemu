@@ -1039,4 +1039,4 @@ The public differential test `test/differential/auth_token_flags.py` compares 12
 
 ### Auth emulator client API key requirement (`auth.requireClientApiKey`)
 
-The public differential test `test/differential/auth_require_api_key.py` compares 6 invalid type rejections and precedence cases, 6 edge cases (`X-Goog-Api-Key`, >32 query params, 400/413 body pre-check, App Check ordering), `config show --json`, and runtime Identity Toolkit / Secure Token responses across all 12 PICT rows (`verification/pict/auth-require-api-key.tsv`) against Rust 0.79.3.
+The public differential test `test/differential/auth_require_api_key.py` compares 6 invalid type rejections and precedence cases, 10 edge cases (`X-Goog-Api-Key`, >32 query params, 400/413 body pre-check, App Check ordering), `config show --json`, and runtime Identity Toolkit / Secure Token responses across all 12 PICT rows (`verification/pict/auth-require-api-key.tsv`) against Rust 0.79.3.
