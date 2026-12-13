@@ -403,6 +403,7 @@ typedef struct {
   bool rules_denial_log_active;      /* True when `rules.denialLog` is `"summary"` and `--log-verbosity` is not quiet. */
   bool auth_clock_frozen;            /* True when daemon clock is frozen (totpCodes.clockRunning = false). */
   char auth_peer_ip[64];             /* Peer IP for the currently dispatched HTTP request (SignupQuota key). */
+  bool current_remote_peer;          /* True when the currently dispatched HTTP request came from a non-loopback peer. */
   femu_auth_quota_bucket_t *auth_quota_buckets;
   size_t auth_quota_bucket_count;
   size_t auth_quota_bucket_cap;

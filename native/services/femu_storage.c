@@ -1957,7 +1957,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
   }
   /* App Check before the rules and any mutation. What it admitted is kept: this dispatcher shares the resumable
    * session table with the Storage port, so a session bound to one app is continued here by that app only. */
-  femu_appcheck_storage_request_t ac_request = {is_gcs, is_gcs, admin_bypass, false, req->method};
+  femu_appcheck_storage_request_t ac_request = {is_gcs, is_gcs, admin_bypass, false, req->method,
+                                                svc->current_remote_peer};
   femu_appcheck_storage_admission_t admitted;
   if (!femu_appcheck_gate_storage_request(svc->appcheck, req, default_project_id, &ac_request, now, arena, &admitted,
                                           out_status, out_reason, out_content_type, out_body)) {
@@ -5179,6 +5180,7 @@ static bool se_ac_gate(se_ctx_t *c) {
   for (size_t i = 0U; i < c->req->header_count; i++) auth_count += ascii_ieq_cstr(c->req->headers[i].name, "authorization") ? 1U : 0U;
   r.owner = auth_count == 1U && se_hdr(c, "authorization", &presented) && se_is(presented, "Bearer owner");
   r.operation = femu_slice_from_cstr(c->ac_operation != NULL ? c->ac_operation : "storage.request");
+  r.remote_peer = c->svc->current_remote_peer;
   /* The download-token bypass reads the object only when a policy exists: an `off` service does no work. */
   femu_slice_t token = femu_slice_from_cstr("");
   if (c->ac_fb_object && se_is(c->req->method, "GET") && se_q(c, "token", &token)) {

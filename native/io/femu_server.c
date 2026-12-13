@@ -2105,6 +2105,8 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
       }
       (void)snprintf(srv->services.auth_peer_ip, sizeof(srv->services.auth_peer_ip), "%s", peer_str);
     }
+    bool saved_remote_peer = srv->services.current_remote_peer;
+    srv->services.current_remote_peer = c->remote_peer;
     bool handled_http1 = femu_services_dispatch_http1(&srv->services,
                                                       &dispatched_req,
                                                       femu_slice_from_cstr(srv->project_id),
@@ -2116,6 +2118,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                                                       extra,
                                                       &extra_cnt,
                                                       &rbody);
+    srv->services.current_remote_peer = saved_remote_peer;
     memcpy(srv->services.auth_peer_ip, saved_peer_ip, sizeof(saved_peer_ip));
     c->paused_reentrant = prev_paused;
     if (tx_wait_settle(srv, tx_saved, &c->tx_wait_owner, &c->tx_wait_deadline_ms, c->tx_wait_virtual_start)) {
@@ -2189,10 +2192,13 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
   femu_slice_t rbody = femu_slice_from_bytes(NULL, 0U);
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   bool prev_paused = c->paused_reentrant;
+  bool saved_remote_peer = srv->services.current_remote_peer;
   c->paused_reentrant = true;
+  srv->services.current_remote_peer = c->remote_peer;
   (void)femu_storage_serve_http1(&srv->services, req, femu_slice_from_cstr(srv->project_id), now, &srv->scratch_arena,
                                  &st_code, &st_reason, &st_ct, extra, sizeof(extra) / sizeof(extra[0]), &extra_cnt,
                                  &rbody);
+  srv->services.current_remote_peer = saved_remote_peer;
   c->paused_reentrant = prev_paused;
   if (!c->is_storage_port) c->storage_response_cap = (size_t)femu_storage_object_limit(&srv->services.profile);
   send_http1_slice(srv, c, st_code, st_reason, st_ct, extra, extra_cnt, rbody, ka);
@@ -4647,6 +4653,19 @@ static const char *connectable_host(const char *host, char buf[INET6_ADDRSTRLEN 
   return buf;
 }
 
+const char *femu_server_connect_host(const char *bind_host, char buf[64]) {
+  return connectable_host(bind_host, buf);
+}
+
+const char *femu_server_connect_addr(const char *bind_host, char buf[64]) {
+  if (bind_host == NULL || !*bind_host || strcmp(bind_host, "0.0.0.0") == 0) return "127.0.0.1";
+  struct in6_addr ip;
+  if (inet_pton(AF_INET6, bind_host, &ip) != 1) return bind_host;
+  if (IN6_IS_ADDR_UNSPECIFIED(&ip)) return "::1";
+  if (inet_ntop(AF_INET6, &ip, buf, 64U) == NULL) return "::1";
+  return buf;
+}
+
 static bool format_product_env(const femu_server_t *srv, const femu_server_config_t *cfg, char *out, size_t cap) {
   size_t len = 0U;
   out[0] = '\0';
@@ -4865,6 +4884,8 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   uint16_t configured[4U + FEMU_SERVER_MAX_PRODUCT_PORTS] = {
       cfg->http_port, cfg->firestore_port, cfg->storage_port, cfg->functions_port};
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) configured[4U + i] = cfg->product_ports[i].port;
+  srv->bind_hosts = cfg->hosts;
+  if (cfg->auth_disabled) srv->bind_hosts.auth[0] = '\0';
   srv->control_listen_fd = !cfg->auth_disabled
       ? femu_tcp_listen_host(cfg->hosts.auth, cfg->http_port, &srv->bound_http_port)
       : femu_choose_control_listener(true, cfg->http_port, configured, sizeof(configured) / sizeof(configured[0]),

@@ -555,6 +555,17 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
                                         const femu_http1_req_t *req, const ui_fwd_plan_t *plan, ui_fwd_t **out);
 static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f);
 
+static const char *ui_port_bind_host(const femu_server_t *srv, uint16_t port) {
+  if (port == srv->bound_http_port) return srv->bind_hosts.auth;
+  if (port == srv->bound_firestore_port) return srv->bind_hosts.firestore;
+  if (port == srv->bound_storage_port) return srv->bind_hosts.storage;
+  if (port == srv->bound_functions_port) return srv->bind_hosts.functions;
+  if (port == srv->bound_product_port[FEMU_PRODUCT_DATABASE]) return srv->bind_hosts.database;
+  if (port == srv->bound_product_port[FEMU_PRODUCT_PUBSUB]) return srv->bind_hosts.pubsub;
+  if (port == srv->bound_product_port[FEMU_PRODUCT_TASKS]) return srv->bind_hosts.tasks;
+  return NULL;
+}
+
 static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
                                         const femu_http1_req_t *req, const ui_fwd_plan_t *plan, ui_fwd_t **out) {
   ui_fwd_t *f = NULL;
@@ -567,6 +578,10 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
   if (f == NULL) {
     return answered_error(srv, conn, req, 503U, "UNAVAILABLE : too many UI requests are in flight");
   }
+  char hdr_host_buf[64], addr_buf[64];
+  const char *host_hdr = femu_server_connect_host(ui_port_bind_host(srv, plan->host_port), hdr_host_buf);
+  const char *dst_addr = femu_server_connect_addr(ui_port_bind_host(srv, plan->port), addr_buf);
+  bool is_v6 = strchr(dst_addr, ':') != NULL;
   ui_buf_t b = {0};
   buf_put(&b, plan->method.ptr, plan->method.len);
   buf_puts(&b, " ");
@@ -575,8 +590,8 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
     buf_puts(&b, "?");
     buf_put(&b, plan->query.ptr, plan->query.len);
   }
-  buf_putf(&b, " HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\nAuthorization: %s\r\n", (unsigned)plan->host_port,
-           plan->auth);
+  buf_putf(&b, " HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\nAuthorization: %s\r\n", host_hdr,
+           (unsigned)plan->host_port, plan->auth);
   if (plan->extra != NULL) buf_puts(&b, plan->extra);
   buf_putf(&b, "Content-Length: %zu\r\n\r\n", plan->body.len);
   buf_put(&b, plan->body.ptr, plan->body.len);
@@ -584,18 +599,27 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
     buf_free(&b);
     return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
   }
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  int fd = socket(is_v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
   if (fd < 0 || !femu_set_nonblocking_cloexec(fd)) {
     if (fd >= 0) close(fd);
     buf_free(&b);
     return answered_error(srv, conn, req, 502U, "BAD_GATEWAY : cannot open a loopback connection");
   }
-  struct sockaddr_in addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = htons(plan->port);
-  if (connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0 && errno != EINPROGRESS) {
+  union {
+    struct sockaddr_in v4;
+    struct sockaddr_in6 v6;
+  } addr = {0};
+  socklen_t alen = is_v6 ? (socklen_t)sizeof(addr.v6) : (socklen_t)sizeof(addr.v4);
+  if (is_v6) {
+    addr.v6.sin6_family = AF_INET6;
+    addr.v6.sin6_port = htons(plan->port);
+    if (inet_pton(AF_INET6, dst_addr, &addr.v6.sin6_addr) != 1) addr.v6.sin6_addr = in6addr_loopback;
+  } else {
+    addr.v4.sin_family = AF_INET;
+    addr.v4.sin_port = htons(plan->port);
+    if (inet_pton(AF_INET, dst_addr, &addr.v4.sin_addr) != 1) addr.v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  }
+  if (connect(fd, (const struct sockaddr *)&addr, alen) != 0 && errno != EINPROGRESS) {
     close(fd);
     buf_free(&b);
     return answered_error(srv, conn, req, 502U, "BAD_GATEWAY : the destination port refused the connection");

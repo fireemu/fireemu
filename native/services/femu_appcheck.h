@@ -373,6 +373,7 @@ typedef struct {
   bool owner;          /* The emulator's exact owner credential, already verified by the caller */
   bool download_token; /* A Firebase object read whose `token` binds, in constant time, to the object it resolved */
   femu_slice_t operation; /* `storage.read`, `storage.upload`, `storage.delete`, `storage.list`, `storage.request` */
+  bool remote_peer;    /* True when the TCP peer is non-loopback (`!req.remote_peer` required for loopback bypass) */
 } femu_appcheck_storage_request_t;
 
 /* What an admitted Storage request may do with a resumable session (reference `AdmittedApp`, `UploadAdmission`). */
