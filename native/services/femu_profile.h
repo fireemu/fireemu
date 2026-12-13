@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "femu_arena.h"
+#include "femu_clock.h"
 #include "femu_slice.h"
 
 /* The version `femu_cli --version` and `GET /v1/capabilities` report. */
@@ -178,6 +179,17 @@ typedef struct {
   uint8_t auth_totp_digits;
   uint8_t auth_totp_window_steps;
   int64_t auth_totp_enrollment_session_ttl_seconds;
+  /* `auth.quota` (`signUpQuotaConfig`) and `auth.quotaSimulation`. */
+  bool auth_signup_quota_explicit;
+  bool auth_signup_quota_present;
+  femu_slice_t auth_signup_quota_value;
+  femu_i128_t auth_signup_quota_start;
+  int64_t auth_signup_quota_duration_secs;
+  uint32_t auth_signup_quota_duration_nanos;
+  bool auth_quota_sim_explicit;
+  uint8_t auth_quota_sim_mode; /* 0 = off, 1 = observe, 2 = enforce */
+  uint64_t auth_quota_sim_default_per_hour;
+  uint64_t auth_quota_sim_max_buckets;
   bool caller_times_clock;           /* `daemon.callerTimes`: `clock` (true) or `clockOrWall` */
   bool auth_idp_assertions_signed;   /* `auth.idpAssertions`: `signed` (true) or `fixture` */
   bool eventarc_authentication_production;

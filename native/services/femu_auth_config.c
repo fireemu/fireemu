@@ -619,6 +619,45 @@ static const femu_json_val_t *cfg_seed_doc_ex(const femu_services_t *svc, femu_a
     doc = cj_setc(arena, doc, "passwordPolicyConfig", pol);
     if (arena->allocation_failed) return NULL;
   }
+  if (include_signin && !svc->auth_named_project_active && p->auth_signup_quota_present) {
+    char start_rfc[FEMU_RFC3339_MAX_BYTES];
+    size_t start_len = 0U;
+    (void)femu_format_rfc3339(p->auth_signup_quota_start, true, start_rfc, &start_len);
+    char dur[64];
+    if (p->auth_signup_quota_duration_nanos == 0U) {
+      (void)snprintf(dur, sizeof(dur), "%" PRId64 "s", p->auth_signup_quota_duration_secs);
+    } else {
+      char frac[10];
+      (void)snprintf(frac, sizeof(frac), "%09u", (unsigned)p->auth_signup_quota_duration_nanos);
+      size_t flen = 9U;
+      while (flen > 1U && frac[flen - 1U] == '0') flen--;
+      frac[flen] = '\0';
+      (void)snprintf(dur, sizeof(dur), "%" PRId64 ".%ss", p->auth_signup_quota_duration_secs, frac);
+    }
+    femu_slice_t start_dup = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)start_rfc, start_len));
+    femu_slice_t dur_dup = femu_svc_arena_dup(arena, femu_slice_from_cstr(dur));
+    if (start_dup.ptr == NULL || dur_dup.ptr == NULL) return NULL;
+    const femu_json_val_t *sq = cj_obj(arena);
+    sq = cj_setc(arena, sq, "quota", cj_str(arena, p->auth_signup_quota_value));
+    sq = cj_setc(arena, sq, "startTime", cj_str(arena, start_dup));
+    sq = cj_setc(arena, sq, "quotaDuration", cj_str(arena, dur_dup));
+    if (sq == NULL) return NULL;
+    members = cj_setc(arena, members, kSignUpQuota, sq);
+    if (members == NULL) return NULL;
+    doc = cj_setc(arena, doc, "members", members);
+    if (doc == NULL || arena->allocation_failed) return NULL;
+  }
+  if (include_signin && !svc->auth_named_project_active && p->auth_quota_sim_explicit) {
+    static const char *const k_modes[3] = {"off", "observe", "enforce"};
+    const femu_json_val_t *sim = cj_obj(arena);
+    sim = cj_setc(arena, sim, "mode", cj_cstr(arena, k_modes[p->auth_quota_sim_mode < 3U ? p->auth_quota_sim_mode : 0U]));
+    sim = cj_setc(arena, sim, "algorithm", cj_cstr(arena, "fixed-window-v1"));
+    sim = cj_setc(arena, sim, "defaultQuotaPerHour", cj_int(arena, (int64_t)p->auth_quota_sim_default_per_hour));
+    sim = cj_setc(arena, sim, "maxTrackedBuckets", cj_int(arena, (int64_t)p->auth_quota_sim_max_buckets));
+    if (sim == NULL) return NULL;
+    doc = cj_setc(arena, doc, "quotaSimulation", sim);
+    if (doc == NULL || arena->allocation_failed) return NULL;
+  }
   return doc;
 }
 

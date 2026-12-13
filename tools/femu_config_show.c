@@ -800,6 +800,39 @@ static void show_schema_settings(show_document_t view, const femu_profile_t *pro
       show_string(view.out, profile->auth_password_policy_enforce ? "ENFORCE" : "OFF");
       (void)femu_sbuf_puts(view.out, ",\"forceUpgradeOnSignin\":");
       (void)femu_sbuf_puts(view.out, profile->auth_password_policy_force_upgrade ? "true}" : "false}");
+    } else if (strcmp(key, "auth.quota") == 0 && profile->auth_signup_quota_explicit) {
+      if (!profile->auth_signup_quota_present) {
+        (void)femu_sbuf_puts(view.out, "{\"signUpQuotaConfig\":null}");
+      } else {
+        char start_rfc[FEMU_RFC3339_MAX_BYTES];
+        size_t start_len = 0U;
+        (void)femu_format_rfc3339(profile->auth_signup_quota_start, true, start_rfc, &start_len);
+        char dur[64];
+        (void)snprintf(dur, sizeof(dur), "%" PRId64 ".%09us", profile->auth_signup_quota_duration_secs,
+                       (unsigned)profile->auth_signup_quota_duration_nanos);
+        (void)femu_sbuf_puts(view.out, "{\"signUpQuotaConfig\":{\"quota\":");
+        femu_json_val_t qv;
+        qv.kind = FEMU_JSON_STRING;
+        qv.u.str_val = profile->auth_signup_quota_value;
+        show_value(view, qv);
+        (void)femu_sbuf_puts(view.out, ",\"quotaDuration\":");
+        show_string(view.out, dur);
+        (void)femu_sbuf_puts(view.out, ",\"startTime\":");
+        femu_json_val_t sv;
+        sv.kind = FEMU_JSON_STRING;
+        sv.u.str_val = femu_slice_from_bytes((const uint8_t *)start_rfc, start_len);
+        show_value(view, sv);
+        (void)femu_sbuf_puts(view.out, "}}");
+      }
+    } else if (strcmp(key, "auth.quotaSimulation") == 0 && profile->auth_quota_sim_explicit) {
+      static const char *const k_modes[3] = {"off", "observe", "enforce"};
+      char buf[160];
+      (void)snprintf(buf, sizeof(buf),
+                     "{\"algorithm\":\"fixed-window-v1\",\"defaultQuotaPerHour\":%" PRIu64
+                     ",\"maxTrackedBuckets\":%" PRIu64 ",\"mode\":\"%s\"}",
+                     profile->auth_quota_sim_default_per_hour, profile->auth_quota_sim_max_buckets,
+                     k_modes[profile->auth_quota_sim_mode < 3U ? profile->auth_quota_sim_mode : 0U]);
+      (void)femu_sbuf_puts(view.out, buf);
     } else if (strcmp(key, "auth.customTokenSigners") == 0) show_string(view.out, "[redacted]");
     else if (strcmp(key, "auth.providers.oidc") == 0) show_providers(view, value);
     else show_value(view, *value);

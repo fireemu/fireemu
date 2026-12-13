@@ -1,6 +1,7 @@
 #include "femu_auth_signin_config.h"
 #include "femu_auth_password_policy.h"
 #include "femu_auth_totp.h"
+#include "femu_auth_quota.h"
 #include "femu_config.h"
 
 /* The bundled lookup uses C strings, so the complete byte sequence must fit and contain no NUL. */
@@ -1673,6 +1674,176 @@ static bool read_auth_totp(cfg_ctx_t *c, const femu_json_val_t *totp, femu_profi
   return true;
 }
 
+/* Parses a positive protobuf duration string (`parse_protobuf_duration`, config.rs 813-860). */
+static bool read_protobuf_duration(cfg_ctx_t *c, const femu_json_val_t *v, const char *path,
+                                   int64_t *out_secs, uint32_t *out_nanos) {
+  if (v->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s must be a protobuf duration string", path);
+  femu_slice_t s = v->u.str_val;
+  if (s.len < 2U || s.ptr[s.len - 1U] != 's' || s.ptr[0] == '+' || s.ptr[0] == '-') {
+    return cfg_fail(c, "%s must be a positive protobuf duration", path);
+  }
+  size_t body_len = s.len - 1U;
+  size_t dot = body_len;
+  for (size_t i = 0U; i < body_len; i++) {
+    if (s.ptr[i] == '.') {
+      dot = i;
+      break;
+    }
+  }
+  size_t sec_len = dot;
+  size_t frac_len = dot < body_len ? (body_len - dot - 1U) : 0U;
+  if ((dot < body_len && frac_len == 0U) || sec_len == 0U || frac_len > 9U) {
+    return cfg_fail(c, "%s must use a decimal protobuf duration such as 86400s", path);
+  }
+  for (size_t i = 0U; i < sec_len; i++) {
+    if (s.ptr[i] < '0' || s.ptr[i] > '9') {
+      return cfg_fail(c, "%s must use a decimal protobuf duration such as 86400s", path);
+    }
+  }
+  for (size_t i = 0U; i < frac_len; i++) {
+    uint8_t ch = s.ptr[dot + 1U + i];
+    if (ch < '0' || ch > '9') {
+      return cfg_fail(c, "%s must use a decimal protobuf duration such as 86400s", path);
+    }
+  }
+  __int128 secs = 0;
+  const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
+  for (size_t i = 0U; i < sec_len; i++) {
+    int d = (int)(s.ptr[i] - '0');
+    if (secs > (max_i128 - d) / 10) {
+      return cfg_fail(c, "%s seconds are outside the supported range", path);
+    }
+    secs = secs * 10 + d;
+  }
+  uint32_t frac = 0U;
+  for (size_t i = 0U; i < 9U; i++) {
+    uint32_t d = i < frac_len ? (uint32_t)(s.ptr[dot + 1U + i] - '0') : 0U;
+    frac = frac * 10U + d;
+  }
+  if (secs > (max_i128 - (__int128)frac) / (__int128)1000000000 || secs > (__int128)INT64_MAX) {
+    return cfg_fail(c, "%s is outside the supported range", path);
+  }
+  if (secs == 0 && frac == 0U) return cfg_fail(c, "%s must be positive", path);
+  *out_secs = (int64_t)secs;
+  *out_nanos = frac;
+  return true;
+}
+
+static bool read_auth_quota(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile_t *p) {
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.quota must be an object");
+  static const char *const k_keys[] = {"signUpQuotaConfig"};
+  if (!check_known(c, "auth.quota", v, k_keys, COUNT_OF(k_keys))) return false;
+  p->auth_signup_quota_explicit = true;
+  p->auth_signup_quota_present = false;
+  const femu_json_val_t *q = member(v, "signUpQuotaConfig");
+  if (q == NULL || q->kind == FEMU_JSON_NULL) return true;
+  if (q->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.quota.signUpQuotaConfig must be an object or null");
+  static const char *const k_sub[] = {"quota", "startTime", "quotaDuration"};
+  if (!check_known(c, "auth.quota.signUpQuotaConfig", q, k_sub, COUNT_OF(k_sub))) return false;
+  const femu_json_val_t *jq = member(q, "quota");
+  bool q_ok = jq != NULL && jq->kind == FEMU_JSON_STRING && jq->u.str_val.len > 0U;
+  uint64_t q_num = 0ULL;
+  for (size_t i = 0U; q_ok && i < jq->u.str_val.len; i++) {
+    uint8_t ch = jq->u.str_val.ptr[i];
+    if (ch < '0' || ch > '9') {
+      q_ok = false;
+      break;
+    }
+    uint64_t d = (uint64_t)(ch - '0');
+    if (q_num > ((uint64_t)INT64_MAX - d) / 10ULL) {
+      q_ok = false;
+      break;
+    }
+    q_num = q_num * 10ULL + d;
+  }
+  if (!q_ok) return cfg_fail(c, "auth.quota.signUpQuotaConfig.quota must be a non-negative decimal int64 string");
+  const femu_json_val_t *jstart = member(q, "startTime");
+  if (jstart == NULL || jstart->kind != FEMU_JSON_STRING) {
+    return cfg_fail(c, "auth.quota.signUpQuotaConfig.startTime must be an RFC3339 string");
+  }
+  femu_i128_t start_ns;
+  size_t at = 0U;
+  if (femu_parse_rfc3339(jstart->u.str_val, &start_ns, &at) != FEMU_CLOCK_OK) {
+    return cfg_fail(c, "auth.quota.signUpQuotaConfig.startTime: invalid RFC 3339 timestamp at byte %zu", at);
+  }
+  const femu_json_val_t *jdur = member(q, "quotaDuration");
+  if (jdur == NULL) return cfg_fail(c, "auth.quota.signUpQuotaConfig.quotaDuration is required");
+  int64_t d_secs = 0;
+  uint32_t d_nanos = 0U;
+  if (!read_protobuf_duration(c, jdur, "auth.quota.signUpQuotaConfig.quotaDuration", &d_secs, &d_nanos)) {
+    return false;
+  }
+  femu_arena_t *owned = auth_arena(c);
+  if (owned == NULL) return cfg_fail(c, "out of memory");
+  uint8_t *qcopy = (uint8_t *)femu_arena_alloc(owned, jq->u.str_val.len + 1U);
+  if (qcopy == NULL) return cfg_fail(c, "out of memory");
+  memcpy(qcopy, jq->u.str_val.ptr, jq->u.str_val.len);
+  qcopy[jq->u.str_val.len] = '\0';
+  p->auth_signup_quota_present = true;
+  p->auth_signup_quota_value = femu_slice_from_bytes(qcopy, jq->u.str_val.len);
+  p->auth_signup_quota_start = start_ns;
+  p->auth_signup_quota_duration_secs = d_secs;
+  p->auth_signup_quota_duration_nanos = d_nanos;
+  return true;
+}
+
+static bool read_auth_quota_simulation(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile_t *p) {
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.quotaSimulation must be an object");
+  static const char *const k_keys[] = {"mode", "algorithm", "defaultQuotaPerHour", "maxTrackedBuckets"};
+  if (!check_known(c, "auth.quotaSimulation", v, k_keys, COUNT_OF(k_keys))) return false;
+  uint8_t mode = 0U;
+  const femu_json_val_t *jmode = member(v, "mode");
+  if (jmode != NULL) {
+    if (jmode->kind != FEMU_JSON_STRING) return cfg_fail(c, "auth.quotaSimulation.mode must be a string");
+    if (femu_slice_eq(jmode->u.str_val, femu_slice_from_cstr("off"))) mode = 0U;
+    else if (femu_slice_eq(jmode->u.str_val, femu_slice_from_cstr("observe"))) mode = 1U;
+    else if (femu_slice_eq(jmode->u.str_val, femu_slice_from_cstr("enforce"))) mode = 2U;
+    else return cfg_fail(c, "auth.quotaSimulation.mode must be off, observe, or enforce");
+  }
+  const femu_json_val_t *jalg = member(v, "algorithm");
+  if (jalg != NULL) {
+    if (jalg->kind != FEMU_JSON_STRING) return cfg_fail(c, "auth.quotaSimulation.algorithm must be a string");
+    if (!femu_slice_eq(jalg->u.str_val, femu_slice_from_cstr("fixed-window-v1"))) {
+      return cfg_fail(c, "auth.quotaSimulation.algorithm must be \"fixed-window-v1\"");
+    }
+  }
+  uint64_t per_hour = 100ULL;
+  const femu_json_val_t *jph = member(v, "defaultQuotaPerHour");
+  if (jph != NULL) {
+    uint64_t val = 0ULL;
+    bool ok = false;
+    if (jph->kind == FEMU_JSON_INT64 && jph->u.int64_val >= 0) {
+      val = (uint64_t)jph->u.int64_val;
+      ok = femu_auth_quota_per_hour_ok(val);
+    } else if (jph->kind == FEMU_JSON_UINT64) {
+      val = jph->u.uint64_val;
+      ok = femu_auth_quota_per_hour_ok(val);
+    }
+    if (!ok) return cfg_fail(c, "auth.quotaSimulation.defaultQuotaPerHour must be an integer from 0 through 1000000");
+    per_hour = val;
+  }
+  uint64_t buckets = 4096ULL;
+  const femu_json_val_t *jbuckets = member(v, "maxTrackedBuckets");
+  if (jbuckets != NULL) {
+    uint64_t val = 0ULL;
+    bool ok = false;
+    if (jbuckets->kind == FEMU_JSON_INT64 && jbuckets->u.int64_val >= 0) {
+      val = (uint64_t)jbuckets->u.int64_val;
+      ok = femu_auth_quota_buckets_ok(val);
+    } else if (jbuckets->kind == FEMU_JSON_UINT64) {
+      val = jbuckets->u.uint64_val;
+      ok = femu_auth_quota_buckets_ok(val);
+    }
+    if (!ok) return cfg_fail(c, "auth.quotaSimulation.maxTrackedBuckets must be an integer from 1 through 65536");
+    buckets = val;
+  }
+  p->auth_quota_sim_explicit = true;
+  p->auth_quota_sim_mode = mode;
+  p->auth_quota_sim_default_per_hour = per_hour;
+  p->auth_quota_sim_max_buckets = buckets;
+  return true;
+}
+
 static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *scratch) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *a = member(root, "auth");
@@ -1740,6 +1911,10 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   if (policy != NULL && !read_auth_password_policy(c, policy, p)) return false;
   const femu_json_val_t *totp = member(a, "totp");
   if (totp != NULL && !read_auth_totp(c, totp, p)) return false;
+  const femu_json_val_t *quota = member(a, "quota");
+  if (quota != NULL && !read_auth_quota(c, quota, p)) return false;
+  const femu_json_val_t *quota_sim = member(a, "quotaSimulation");
+  if (quota_sim != NULL && !read_auth_quota_simulation(c, quota_sim, p)) return false;
   const femu_json_val_t *mfa = member(a, "mfa");
   char mfa_err[512];
   if (mfa != NULL && mfa->kind != FEMU_JSON_NULL && !femu_auth_parse_mfa_seed(mfa, p, mfa_err, sizeof(mfa_err))) {
@@ -1779,7 +1954,8 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
                                        "tenantIdFormat", "allowUnsignedCustomTokens", "allowUnsignedIdTokens",
                                        "customTokenSigners", "idpSigners", "idpAssertions", "signIn", "client",
-                                       "passwordPolicy", "totp", "mfa", "authorizedDomains", "multiTenant"};
+                                       "passwordPolicy", "totp", "quota", "quotaSimulation", "mfa", "authorizedDomains",
+                                       "multiTenant"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }

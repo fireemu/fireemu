@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Compare auth.quota and auth.quotaSimulation validation, config show, Admin v2 /config, and reset against Rust 0.79.3."""
+
+import csv
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[2]
+TABLE = ROOT / "verification/pict/auth-quota-config.tsv"
+PROJECT = "demo-auth-quota"
+
+
+def wait_ready(ready_path, proc, label):
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        if ready_path.is_file():
+            return json.loads(ready_path.read_text())
+        if proc.poll() is not None:
+            raise AssertionError(f"{label} exited early ({proc.returncode})")
+        time.sleep(0.05)
+    raise AssertionError(f"{label} timed out")
+
+
+def http_json(port, method, path, body=None, headers=None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8")
+        try:
+            return err.code, json.loads(raw)
+        except json.JSONDecodeError:
+            return err.code, raw
+
+
+def check_errors(native, reference, root):
+    cases = [
+        ("q_not_obj", {"quota": 1}),
+        ("q_unknown", {"quota": {"extra": 1}}),
+        ("sq_not_obj", {"quota": {"signUpQuotaConfig": []}}),
+        ("sq_unknown", {"quota": {"signUpQuotaConfig": {"extra": 1}}}),
+        ("sq_bad_q", {"quota": {"signUpQuotaConfig": {"quota": -1, "startTime": "2030-01-01T00:00:00Z", "quotaDuration": "3600s"}}}),
+        ("sq_neg_q", {"quota": {"signUpQuotaConfig": {"quota": "-5", "startTime": "2030-01-01T00:00:00Z", "quotaDuration": "3600s"}}}),
+        ("sq_no_start", {"quota": {"signUpQuotaConfig": {"quota": "10", "quotaDuration": "3600s"}}}),
+        ("sq_no_dur", {"quota": {"signUpQuotaConfig": {"quota": "10", "startTime": "2030-01-01T00:00:00Z"}}}),
+        ("sq_zero_dur", {"quota": {"signUpQuotaConfig": {"quota": "10", "startTime": "2030-01-01T00:00:00Z", "quotaDuration": "0s"}}}),
+        ("sq_bad_dur", {"quota": {"signUpQuotaConfig": {"quota": "10", "startTime": "2030-01-01T00:00:00Z", "quotaDuration": "10m"}}}),
+        ("sim_not_obj", {"quotaSimulation": True}),
+        ("sim_unknown", {"quotaSimulation": {"extra": 1}}),
+        ("sim_bad_mode", {"quotaSimulation": {"mode": "strict"}}),
+        ("sim_bad_alg", {"quotaSimulation": {"algorithm": "sliding"}}),
+        ("sim_ph_high", {"quotaSimulation": {"defaultQuotaPerHour": 1000001}}),
+        ("sim_bkt_zero", {"quotaSimulation": {"maxTrackedBuckets": 0}}),
+        ("sim_bkt_high", {"quotaSimulation": {"maxTrackedBuckets": 65537}}),
+    ]
+    for name, auth in cases:
+        cfg_path = root / f"err-{name}.json"
+        cfg_path.write_text(json.dumps({"schemaVersion": 1, "profile": "strict", "auth": auth}))
+        nat = subprocess.run([str(native), "config", "show", "--config", str(cfg_path), "--json", "--only", "auth"], capture_output=True, text=True)
+        ref = subprocess.run([str(reference), "config", "show", "--config", str(cfg_path), "--json", "--only", "auth"], capture_output=True, text=True)
+        assert nat.returncode != 0 and ref.returncode != 0, (name, nat.returncode, ref.returncode)
+        assert nat.stderr.strip().splitlines()[-1] == ref.stderr.strip().splitlines()[-1], (name, "\nNATIVE:", nat.stderr, "\nRUST:", ref.stderr)
+
+
+def probe_row(binary, row, workdir):
+    workdir.mkdir()
+    cfg = {"schemaVersion": 1, "profile": row["Profile"]}
+    auth = {}
+    if row["Quota"] == "empty":
+        auth["quota"] = {}
+    elif row["Quota"] == "null_cfg":
+        auth["quota"] = {"signUpQuotaConfig": None}
+    elif row["Quota"] == "active":
+        auth["quota"] = {
+            "signUpQuotaConfig": {
+                "quota": "250",
+                "startTime": "2030-01-01T00:00:00Z",
+                "quotaDuration": "86400s",
+            }
+        }
+    if row["SimMode"] != "unset":
+        auth["quotaSimulation"] = {
+            "mode": row["SimMode"],
+            "defaultQuotaPerHour": 500,
+            "maxTrackedBuckets": 32,
+        }
+    if auth:
+        cfg["auth"] = auth
+    cfg_path = workdir / "fireemu.json"
+    cfg_path.write_text(json.dumps(cfg))
+
+    show = subprocess.run([str(binary), "config", "show", "--config", str(cfg_path), "--json", "--only", "auth"], capture_output=True, text=True)
+    assert show.returncode == 0, (binary.name, row, show.stderr)
+    shown = {
+        r["key"]: (r["value"], r["source"])
+        for r in json.loads(show.stdout)
+        if r["key"] in ("auth.quota", "auth.quotaSimulation")
+    }
+
+    ready = workdir / "ready.json"
+    log = workdir / "daemon.log"
+    args = [
+        str(binary), "up", "--only", "auth", "--project", PROJECT,
+        "--config", str(cfg_path), "--owner-stdin", "--ready-file", str(ready),
+        "--http-port", "0", "--firestore-port", "0",
+    ]
+    with log.open("w") as stream:
+        proc = subprocess.Popen(args, cwd=workdir, stdin=subprocess.PIPE, stdout=stream, stderr=stream)
+        try:
+            info = wait_ready(ready, proc, f"{binary.name} {row}")
+            port = int(info["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
+            token = info.get("controlToken", "")
+            owner_hdr = {"Authorization": "Bearer owner"}
+            ctrl_hdr = {"Authorization": f"Bearer {token}"}
+
+            st1, b1 = http_json(port, "GET", f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config", headers=owner_hdr)
+            rst_st, _ = http_json(port, "POST", "/v1/sessions/default/reset", {}, headers=ctrl_hdr)
+            assert rst_st == 200
+            st2, b2 = http_json(port, "GET", f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config", headers=owner_hdr)
+            return {
+                "shown": shown,
+                "quota_before": (st1, b1.get("quota") if isinstance(b1, dict) else b1),
+                "quota_after": (st2, b2.get("quota") if isinstance(b2, dict) else b2),
+            }
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def main():
+    native = Path(sys.argv[1]).resolve()
+    reference = Path(sys.argv[2]).resolve()
+    with tempfile.TemporaryDirectory(prefix="auth-quota-") as tmp:
+        root = Path(tmp)
+        check_errors(native, reference, root)
+        with TABLE.open() as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        for idx, row in enumerate(rows):
+            got = probe_row(native, row, root / f"native-{idx}")
+            want = probe_row(reference, row, root / f"rust-{idx}")
+            assert got == want, (row, "\nNATIVE:", got, "\nRUST:", want)
+        print(f"auth.quota/quotaSimulation (17 error cases) and {len(rows)} PICT rows matched Rust")
+
+
+if __name__ == "__main__":
+    main()
