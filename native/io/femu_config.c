@@ -2174,11 +2174,18 @@ static bool toml_comment(toml_t *t) {
   return true;
 }
 
-/* Spaces, a comment, and then the end of the line (or of the document). */
-static bool toml_end_of_line(toml_t *t) {
+static bool toml_skip_line_tail(toml_t *t) {
   toml_skip_spaces(t);
   if (!toml_comment(t)) return false;
-  if (toml_peek(t, 0U) == '\r' && toml_peek(t, 1U) == '\n') t->pos++;
+  if (toml_peek(t, 0U) == '\r' && femu_toml_break_width('\r', (uint8_t)toml_peek(t, 1U)) == 0U)
+    return toml_fail_at(t, t->pos + 1U, "carriage return must be followed by newline, expected newline");
+  return true;
+}
+
+/* Spaces, a comment, and then the end of the line (or of the document). */
+static bool toml_end_of_line(toml_t *t) {
+  if (!toml_skip_line_tail(t)) return false;
+  if (toml_peek(t, 0U) == '\r') t->pos++;
   if (t->pos < t->len && t->s[t->pos] != '\n') return toml_fail_at(t, t->pos, "expected the end of the line");
   if (t->pos < t->len) t->pos++;
   return true;
@@ -2193,8 +2200,7 @@ static bool toml_line_break(toml_t *t) {
 /* Spaces, newlines and comments inside arrays and inline tables. */
 static bool toml_skip_blank(toml_t *t) {
   do {
-    toml_skip_spaces(t);
-    if (!toml_comment(t)) return false;
+    if (!toml_skip_line_tail(t)) return false;
   } while (toml_line_break(t));
   return true;
 }

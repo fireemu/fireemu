@@ -999,7 +999,7 @@ For Storage event metadata, PAL and CBMC verify the presence rule for all field 
 
 PAL checks stage arity, the decision to project before sorting, and the direction and ordinal tie rules. CBMC checks that decision and compares the production comparator with lexicographic ordering for one or two bounded keys with independent directions, a possible prefix, empty first keys and arbitrary input ordinals. REST differential tests cover nested projections, overlapping source and destination names, and indexed function argument errors in both profiles. REST and gRPC tests compare up to three keys with the Rust implementation, including projections, windows, missing fields and ties. Key evaluation, allocation, qsort and arbitrary key counts remain outside the comparator proof.
 
-PAL and CBMC verify the TOML comment byte predicate across all byte values. Newline handling, document UTF-8 checks and error locations are outside that predicate. CLI tests compare diagnostics with Rust in top-level, inline table and array comments, including tabs, line endings, control bytes other than NUL and multibyte characters. NUL remains subject to the earlier whole-document check.
+PAL and CBMC verify the TOML comment byte predicate across all byte values. Newline handling, document UTF-8 checks and error locations are outside that predicate. CLI tests compare diagnostics with Rust in top-level, inline table and array comments, including tabs, line endings, control bytes other than NUL and multibyte characters. For a lone carriage return with or without a preceding comment, tests compare the diagnostic at the following byte or end of input. NUL remains subject to the earlier whole-document check.
 
 ### Functions process isolation
 
