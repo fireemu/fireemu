@@ -758,7 +758,9 @@ bool femu_auth_copy_project_config(const femu_services_t *svc, const femu_cow_bt
 }
 
 bool femu_auth_restore_authorized_domains_seed(const femu_services_t *svc, femu_cow_btree_t *staged) {
-  if (!svc->profile.auth_authorized_domains_present) return true;
+  bool restore_domains = svc->profile.auth_authorized_domains_present;
+  bool restore_tenants = svc->profile.auth_allow_tenants_configured != FEMU_TRISTATE_UNSET;
+  if (!restore_domains && !restore_tenants) return true;
   femu_slice_t stored;
   if (!femu_btree_get(staged, CFG_S(kAuthDocKey), &stored)) return true;
   femu_arena_t arena;
@@ -766,24 +768,40 @@ bool femu_auth_restore_authorized_domains_seed(const femu_services_t *svc, femu_
   femu_json_val_t parsed;
   bool ok = false;
   if (femu_json_parse(stored, &arena, &parsed) == FEMU_JSON_OK && parsed.kind == FEMU_JSON_OBJECT) {
-    femu_json_val_t *arr = (femu_json_val_t *)femu_arena_alloc(&arena, sizeof(*arr));
-    if (arr != NULL) {
-      arr->kind = FEMU_JSON_ARRAY;
-      arr->u.array_val.items = NULL;
-      arr->u.array_val.count = 0U;
-      if (svc->profile.auth_authorized_domain_count > 0U) {
-        femu_json_val_t *items =
-            (femu_json_val_t *)femu_arena_alloc(&arena, svc->profile.auth_authorized_domain_count * sizeof(*items));
-        if (items != NULL) {
-          for (size_t i = 0U; i < svc->profile.auth_authorized_domain_count; i++) {
-            items[i].kind = FEMU_JSON_STRING;
-            items[i].u.str_val = svc->profile.auth_authorized_domains[i];
+    const femu_json_val_t *next = &parsed;
+    if (restore_domains) {
+      femu_json_val_t *arr = (femu_json_val_t *)femu_arena_alloc(&arena, sizeof(*arr));
+      if (arr != NULL) {
+        arr->kind = FEMU_JSON_ARRAY;
+        arr->u.array_val.items = NULL;
+        arr->u.array_val.count = 0U;
+        if (svc->profile.auth_authorized_domain_count > 0U) {
+          femu_json_val_t *items =
+              (femu_json_val_t *)femu_arena_alloc(&arena, svc->profile.auth_authorized_domain_count * sizeof(*items));
+          if (items != NULL) {
+            for (size_t i = 0U; i < svc->profile.auth_authorized_domain_count; i++) {
+              items[i].kind = FEMU_JSON_STRING;
+              items[i].u.str_val = svc->profile.auth_authorized_domains[i];
+            }
+            arr->u.array_val.items = items;
+            arr->u.array_val.count = svc->profile.auth_authorized_domain_count;
           }
-          arr->u.array_val.items = items;
-          arr->u.array_val.count = svc->profile.auth_authorized_domain_count;
         }
+        next = cj_setc(&arena, next, "authorizedDomains", arr);
+      } else {
+        next = NULL;
       }
-      const femu_json_val_t *next = cj_setc(&arena, &parsed, "authorizedDomains", arr);
+    }
+    if (next != NULL && restore_tenants) {
+      bool on = svc->profile.auth_allow_tenants_configured == FEMU_TRISTATE_TRUE;
+      const femu_json_val_t *flag = cj_bool(&arena, on);
+      const femu_json_val_t *members = cj_get(next, "members");
+      const femu_json_val_t *tenant = cj_setc(&arena, cj_get(members, "multiTenant"), "allowTenants", flag);
+      members = cj_setc(&arena, members, "multiTenant", tenant);
+      members = cj_setc(&arena, members, kAllowTenants, on ? flag : NULL);
+      next = cj_setc(&arena, next, "members", members);
+    }
+    if (next != NULL) {
       femu_slice_t text = cj_text(&arena, next);
       ok = !arena.allocation_failed && text.ptr != NULL &&
            femu_btree_upsert(staged, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;

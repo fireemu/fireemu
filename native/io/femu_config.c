@@ -1508,6 +1508,19 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   }
   const femu_json_val_t *keys = member(a, "apiKeys");
   if (keys != NULL && !read_auth_api_keys(c, keys)) return false;
+  const femu_json_val_t *tenant_fmt = member(a, "tenantIdFormat");
+  if (tenant_fmt != NULL) {
+    if (tenant_fmt->kind == FEMU_JSON_STRING &&
+        femu_slice_eq(tenant_fmt->u.str_val, femu_slice_from_cstr("readable"))) {
+      p->auth_tenant_id_format_generated = false;
+    } else if (tenant_fmt->kind == FEMU_JSON_STRING &&
+               femu_slice_eq(tenant_fmt->u.str_val, femu_slice_from_cstr("generated"))) {
+      p->auth_tenant_id_format_generated = true;
+    } else {
+      return cfg_fail(c, "auth.tenantIdFormat must be \"readable\" or \"generated\"");
+    }
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_TENANT_ID_FORMAT;
+  }
   const femu_json_val_t *allow_custom = member(a, "allowUnsignedCustomTokens");
   if (allow_custom != NULL) {
     if (allow_custom->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.allowUnsignedCustomTokens must be a boolean");
@@ -1557,9 +1570,11 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
       femu_slice_t k = mt->u.object_val.members[i].key;
       const femu_json_val_t *v = mt->u.object_val.members[i].value;
       if (!femu_slice_eq(k, femu_slice_from_cstr("allowTenants"))) {
-        char quoted[160];
-        debug_quote(k, quoted, sizeof(quoted));
-        return cfg_fail(c, "auth.multiTenant: unknown key %s", quoted);
+        char *quoted = femu_services_debug_string(k);
+        if (quoted == NULL) return cfg_fail(c, "out of memory");
+        bool r = cfg_fail_text(c, "auth.multiTenant: unknown key ", femu_slice_from_cstr(quoted), "");
+        free(quoted);
+        return r;
       }
       if (v->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.multiTenant.allowTenants must be a boolean");
       p->auth_allow_tenants_configured = v->u.bool_val ? FEMU_TRISTATE_TRUE : FEMU_TRISTATE_FALSE;
@@ -1567,9 +1582,9 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
     }
   }
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
-                                       "allowUnsignedCustomTokens", "allowUnsignedIdTokens", "customTokenSigners",
-                                       "idpSigners", "idpAssertions", "signIn", "client", "mfa", "authorizedDomains",
-                                       "multiTenant"};
+                                       "tenantIdFormat", "allowUnsignedCustomTokens", "allowUnsignedIdTokens",
+                                       "customTokenSigners", "idpSigners", "idpAssertions", "signIn", "client", "mfa",
+                                       "authorizedDomains", "multiTenant"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }

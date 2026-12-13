@@ -52,6 +52,7 @@ def check_errors(native, reference, root):
         ("str", "true"),
         ("arr", []),
         ("unknown_key", {"bogus": True}),
+        ("long_unknown_key", {"x" * 200: True}),
         ("val_null", {"allowTenants": None}),
         ("val_str", {"allowTenants": "true"}),
         ("val_int", {"allowTenants": 1}),
@@ -65,6 +66,13 @@ def check_errors(native, reference, root):
         ref = subprocess.run([str(reference), "config", "show", "--config", str(cfg_path), "--json", "--only", "auth"], capture_output=True, text=True)
         assert nat.returncode != 0 and ref.returncode != 0, (name, nat.returncode, ref.returncode)
         assert nat.stderr.strip().splitlines()[-1] == ref.stderr.strip().splitlines()[-1], (name, nat.stderr, ref.stderr)
+    # Precedence: tenantIdFormat precedes multiTenant.
+    p_path = root / "err-prec-tenant-fmt.json"
+    p_path.write_text(json.dumps({"schemaVersion": 1, "profile": "strict", "auth": {"tenantIdFormat": "short", "multiTenant": True}}))
+    nat = subprocess.run([str(native), "config", "show", "--config", str(p_path), "--json", "--only", "auth"], capture_output=True, text=True)
+    ref = subprocess.run([str(reference), "config", "show", "--config", str(p_path), "--json", "--only", "auth"], capture_output=True, text=True)
+    assert nat.returncode != 0 and ref.returncode != 0
+    assert nat.stderr.strip().splitlines()[-1] == ref.stderr.strip().splitlines()[-1], (nat.stderr, ref.stderr)
 
 
 def probe_row(binary, row, workdir):
@@ -111,13 +119,32 @@ def probe_row(binary, row, workdir):
                 }
 
             before = sample(PROJECT)
+            # Flip allowTenants via Admin PATCH, then reset: declared value must be restored, undeclared keeps PATCH.
+            flip = not bool(before["admin"][1].get("allowTenants")) if isinstance(before["admin"][1], dict) else True
+            pst, _ = http_json(
+                port, "PATCH",
+                f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config?updateMask=multiTenant.allowTenants",
+                {"multiTenant": {"allowTenants": flip}},
+                headers=owner_hdr,
+            )
+            assert pst == 200, (binary.name, row, pst)
             rst_st, _ = http_json(port, "POST", "/v1/sessions/default/reset", {}, headers=ctrl_hdr)
             assert rst_st == 200
             after = sample(PROJECT)
             sess_st, _ = http_json(port, "POST", "/v1/sessions", {"name": "named", "project": "demo-other-mt"}, headers=ctrl_hdr)
             assert sess_st in (200, 201)
-            named = sample("demo-other-mt")
-            return {"shown": shown, "before": before, "after": after, "named": named}
+            named_before = sample("demo-other-mt")
+            npst, _ = http_json(
+                port, "PATCH",
+                "/identitytoolkit.googleapis.com/admin/v2/projects/demo-other-mt/config?updateMask=multiTenant.allowTenants",
+                {"multiTenant": {"allowTenants": flip}},
+                headers=owner_hdr,
+            )
+            assert npst == 200
+            nrst_st, _ = http_json(port, "POST", "/v1/sessions/named/reset", {}, headers=ctrl_hdr)
+            assert nrst_st == 200
+            named_after = sample("demo-other-mt")
+            return {"shown": shown, "before": before, "after": after, "named_before": named_before, "named_after": named_after}
         finally:
             try:
                 proc.stdin.close()
@@ -142,7 +169,7 @@ def main():
             got = probe_row(native, row, root / f"native-{idx}")
             want = probe_row(reference, row, root / f"rust-{idx}")
             assert got == want, (row, "\nNATIVE:", got, "\nRUST:", want)
-        print(f"auth.multiTenant.allowTenants (10 error cases) and {len(rows)} PICT rows matched Rust")
+        print(f"auth.multiTenant.allowTenants (12 error cases) and {len(rows)} PICT rows matched Rust")
 
 
 if __name__ == "__main__":
