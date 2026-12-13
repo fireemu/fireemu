@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "femu_cli_help.h"
+#include "femu_cli_doctor.h"
 #include "femu_cli_init.h"
 #include <arpa/inet.h>
 #include <inttypes.h>
@@ -1933,6 +1934,7 @@ static int cmd_up(int argc, char **argv) {
 int main(int argc, char **argv) {
   int help = femu_cli_help(argc, argv);
   if (help >= 0) return help;
+  if (argc >= 2 && strcmp(argv[1], "doctor") == 0) return femu_cli_doctor(argc, argv);
   if (argc >= 2 && strcmp(argv[1], "init") == 0) return femu_cli_init(argc, argv);
   if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0 || strcmp(argv[1], "version") == 0)) {
     if (argc != 2) {

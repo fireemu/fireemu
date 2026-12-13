@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../tools/femu_cli_doctor.h"
 #include "FemuPbWire.h"
 #include "FemuWireSpec.h"
 #include "femu_appcheck.h"
@@ -28938,11 +28939,17 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
 
 #include "test_config_lint.inc"
 
+static void test_cli_doctor(void) {
+  for (unsigned i = 0; i < 8; ++i)
+    CHECK(femu_doctor_ok((i & 1) != 0, (i & 2) != 0, (i & 4) != 0) == (i == 3));
+}
+
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
    test/suites/<group>.suite separately, records which mutation sites each one reaches, and replays a mutant against only
    those. `FEMU_TEST_LIST_SUITES=1` prints the names (scripts/check-test-suites.sh checks the files cover each once). */
 #define FEMU_TEST_SUITES(X) \
+  X(test_cli_doctor) \
   X(test_config_lint_policy) \
   X(test_arena_lifecycle_and_checkpoints) \
   FEMU_TEST_SUITES_ARENA_ASAN(X) \
