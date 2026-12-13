@@ -1,30 +1,41 @@
 -------------------------- MODULE NamedListen --------------------------
 EXTENDS Naturals
-VARIABLES epoch, generation, delivered, replay, closed, version, seen
-vars == <<epoch, generation, delivered, replay, closed, version, seen>>
+CONSTANT Fault
+VARIABLES closed, generation, delivered, version, seen, replay, transactions, token
+vars == <<closed, generation, delivered, version, seen, replay, transactions, token>>
 Projects == {"owned", "sibling"}
+Zeros == [p \in Projects |-> 0]
+
 Init ==
-    /\ epoch = 0 /\ closed = {}
-    /\ generation = 0 /\ delivered = 0 /\ replay = {}
-    /\ version = 0 /\ seen = 0
-Replace ==
-    /\ epoch = 0 /\ generation < 3
-    /\ generation' = generation + 1
-    /\ version' \in 0..1
-    /\ replay' = replay \cup {"owned"}
-    /\ UNCHANGED <<epoch, delivered, closed, seen>>
-Drain ==
-    /\ epoch = 0
-    /\ version # seen \/ "owned" \in replay
-    /\ delivered' = generation /\ seen' = version /\ replay' = {}
-    /\ UNCHANGED <<epoch, generation, closed, version>>
+    /\ closed = {}
+    /\ generation = Zeros /\ delivered = Zeros /\ replay = {}
+    /\ version = Zeros /\ seen = Zeros /\ token = Zeros
+    /\ transactions = Projects
+
+Replace(p) ==
+    /\ closed = {} /\ generation[p] < 2
+    /\ generation' = [generation EXCEPT ![p] = @ + 1]
+    /\ \E v \in 0..1 : version' = [version EXCEPT ![p] = v]
+    /\ replay' = replay \cup {p}
+    /\ transactions' = IF Fault = "clear" THEN {} ELSE transactions \ {p}
+    /\ UNCHANGED <<delivered, closed, seen, token>>
+
+Drain(p) ==
+    /\ closed = {} /\ p \in replay
+    /\ delivered' = [delivered EXCEPT ![p] = generation[p]]
+    /\ seen' = [seen EXCEPT ![p] = version[p]]
+    /\ token' = IF Fault = "stale" THEN token ELSE [token EXCEPT ![p] = generation[p]]
+    /\ replay' = replay \ {p}
+    /\ UNCHANGED <<generation, closed, version, transactions>>
+
 Default ==
-    /\ epoch = 0 /\ epoch' = 1
-    /\ closed' = Projects /\ replay' = {}
-    /\ UNCHANGED <<generation, delivered, version, seen>>
-Next == Replace \/ Drain \/ Default \/ (epoch = 1 /\ UNCHANGED vars)
-Spec == Init /\ [][Next]_vars /\ WF_vars(Drain)
-Isolation == closed = (IF epoch = 0 THEN {} ELSE Projects)
-Pending == replay = (IF epoch = 0 /\ generation # delivered THEN {"owned"} ELSE {})
-EventuallyCurrent == (generation # delivered) ~> (generation = delivered \/ epoch = 1)
+    /\ closed = {} /\ closed' = Projects /\ replay' = {} /\ transactions' = {}
+    /\ UNCHANGED <<generation, delivered, version, seen, token>>
+
+Next == (\E p \in Projects : Replace(p) \/ Drain(p)) \/ Default \/ (closed = Projects /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars /\ (\A p \in Projects : WF_vars(Drain(p)))
+Isolation == transactions = {p \in Projects : p \notin closed /\ generation[p] = 0}
+Pending == replay = {p \in Projects : p \notin closed /\ generation[p] # delivered[p]}
+Resumable == \A p \in Projects \ (closed \cup replay) : token[p] = generation[p] /\ seen[p] = version[p]
+EventuallyCurrent == \A p \in Projects : (p \in replay) ~> (p \notin replay)
 =============================================================================

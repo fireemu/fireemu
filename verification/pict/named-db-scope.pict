@@ -1,0 +1,4 @@
+Action: reset, restore, delete
+Profile: emulator, strict
+Transport: grpc, webchannel
+Sibling: default, named
