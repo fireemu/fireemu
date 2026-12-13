@@ -35,16 +35,14 @@ def make_unsigned_custom_token(now_s):
     return f"{hdr}.{pay}."
 
 
-def make_unsigned_id_token(now_s):
-    hdr = b64u({"alg": "none", "typ": "JWT"})
+def make_sdk_mock_id_token():
+    # Exact shape written by @firebase/rules-unit-testing createMockUserToken:
+    # alg=none (no typ), aud + sub + user_id, no iss/iat/exp/auth_time.
+    hdr = b64u({"alg": "none"})
     pay = b64u({
-        "iss": f"https://securetoken.google.com/{PROJECT}",
         "aud": PROJECT,
-        "sub": "u1",
-        "user_id": "u1",
-        "auth_time": now_s,
-        "iat": now_s,
-        "exp": now_s + 3600,
+        "sub": "mock-u1",
+        "user_id": "mock-u1",
         "firebase": {"identities": {}, "sign_in_provider": "custom"},
     })
     return f"{hdr}.{pay}."
@@ -155,18 +153,32 @@ def probe_row(binary, row, workdir, rules_path):
             )
             assert seed_st == 200, (binary.name, row, seed_st)
 
+            # Sign up a real user to obtain a valid Auth-issued ID token (must be accepted even when
+            # allowUnsignedIdTokens=false!).
+            su_st, su_body = http_json(
+                auth_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake",
+                {"email": "real@example.com", "password": "password123", "returnSecureToken": True},
+            )
+            assert su_st == 200 and "idToken" in su_body, (binary.name, row, su_st, su_body)
+            real_id_tok = su_body["idToken"]
+
             ct_st, ct_body = http_json(
                 auth_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=fake",
                 {"token": make_unsigned_custom_token(now_s), "returnSecureToken": True},
             )
-            fs_st, fs_body = http_json(
+            fs_mock_st, fs_mock_body = http_json(
                 fs_port, "GET", f"/v1/projects/{PROJECT}/databases/(default)/documents/items/doc1",
-                headers={"Authorization": f"Bearer {make_unsigned_id_token(now_s)}"},
+                headers={"Authorization": f"Bearer {make_sdk_mock_id_token()}"},
+            )
+            fs_real_st, fs_real_body = http_json(
+                fs_port, "GET", f"/v1/projects/{PROJECT}/databases/(default)/documents/items/doc1",
+                headers={"Authorization": f"Bearer {real_id_tok}"},
             )
             return {
                 "shown": shown,
                 "custom": (ct_st, "OK" if ct_st == 200 else ct_body.get("error", {}).get("message")),
-                "id": (fs_st, "OK" if fs_st == 200 else fs_body.get("error", {}).get("status")),
+                "fs_mock": (fs_mock_st, "OK" if fs_mock_st == 200 else fs_mock_body.get("error", {}).get("status")),
+                "fs_real": (fs_real_st, "OK" if fs_real_st == 200 else fs_real_body.get("error", {}).get("status")),
             }
         finally:
             try:

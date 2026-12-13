@@ -4870,7 +4870,8 @@ static bool se_resolve_principal(se_ctx_t *c, bool has_header, femu_slice_t head
   }
   /* A signing session reads a token of any length as a token (and refuses a longer one); an unsigned session's
    * over-long value is no token at all, in either profile, as before. */
-  if (femu_bearer_session_signs(c->svc) || (c->strict && tok.len <= 8192U)) {
+  if (femu_bearer_session_signs(c->svc) ||
+      ((c->strict || !c->svc->profile.auth_allow_unsigned_id_tokens) && tok.len <= 8192U)) {
     return se_resolve_verified_principal(c, tok, header.ptr[0] == 'F');
   }
   if (!c->strict && !se_route_mock_tenant(c, tok)) return false;
