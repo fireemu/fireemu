@@ -363,9 +363,15 @@ typedef struct {
 
 typedef struct femu_fs_timeline femu_fs_timeline_t;
 
+#define FEMU_FS_LIMIT_WARN_NOT_IN (1U << 0)
+#define FEMU_FS_LIMIT_WARN_ARRAY_COMBO (1U << 1)
+#define FEMU_FS_LIMIT_WARN_INEQUALITY_FIELDS (1U << 2)
+#define FEMU_FS_LIMIT_WARN_COMPONENTS (1U << 3)
+
 /* --- Unified Stateful Services Container (CoW document roots and namespace histories) --- */
 
 typedef struct {
+  uint32_t observed_limit_mask;
   femu_cow_btree_t *firestore_store; /* Borrows `srv->store` (or standalone tree) */
   femu_cow_btree_t auth_store;       /* Users indexed by `"uid/..."`, `"email/..."`, `"phone/..."`, `"idp/..."`, `"oob/..."`, `"vcode/..."` */
   bool auth_named_project_active;    /* True while `auth_project_enter` has swapped in a non-default project store. */

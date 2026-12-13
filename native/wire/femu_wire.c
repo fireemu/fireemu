@@ -2012,15 +2012,21 @@ bool femu_h2_encode_status_response(femu_arena_t *arena,
   return true;
 }
 
-bool femu_grpc_encode_response_headers(femu_arena_t *arena,
-                                       uint32_t stream_id,
-                                       femu_slice_t *out_frame) {
+bool femu_grpc_encode_response_headers_with_metadata(femu_arena_t *arena,
+                                                     uint32_t stream_id,
+                                                     const femu_http_header_t *headers,
+                                                     size_t header_count,
+                                                     femu_slice_t *out_frame) {
   if (arena == NULL || out_frame == NULL || stream_id == 0U || stream_id > 2147483647U ||
       (stream_id & 1U) == 0U) {
     return false;
   }
   static const femu_slice_t kContentTypeVal = {(const uint8_t *)"application/grpc", 16U};
-  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 64U);
+  size_t extra = 0U;
+  for (size_t i = 0U; i < header_count; i++) {
+    extra += 16U + headers[i].name.len + headers[i].value.len;
+  }
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, 64U + extra);
   if (buf == NULL) return false;
   size_t hp = 9U;
   buf[hp++] = 0x88U;
@@ -2029,10 +2035,26 @@ bool femu_grpc_encode_response_headers(femu_arena_t *arena,
   hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, kContentTypeVal.len);
   memcpy(buf + hp, kContentTypeVal.ptr, kContentTypeVal.len);
   hp += kContentTypeVal.len;
+  for (size_t i = 0U; i < header_count; i++) {
+    if (headers[i].name.len == 0U) continue;
+    buf[hp++] = 0x00U;
+    hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, headers[i].name.len);
+    memcpy(buf + hp, headers[i].name.ptr, headers[i].name.len);
+    hp += headers[i].name.len;
+    hp += hpack_write_prefix_int(buf + hp, 0x00U, 7U, headers[i].value.len);
+    memcpy(buf + hp, headers[i].value.ptr, headers[i].value.len);
+    hp += headers[i].value.len;
+  }
   femu_h2_write_frame_header(
       buf, (uint32_t)(hp - 9U), FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, stream_id);
   *out_frame = femu_slice_from_bytes(buf, hp);
   return true;
+}
+
+bool femu_grpc_encode_response_headers(femu_arena_t *arena,
+                                       uint32_t stream_id,
+                                       femu_slice_t *out_frame) {
+  return femu_grpc_encode_response_headers_with_metadata(arena, stream_id, NULL, 0U, out_frame);
 }
 
 bool femu_grpc_encode_response_trailers(femu_arena_t *arena,

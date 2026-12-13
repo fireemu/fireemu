@@ -149,19 +149,237 @@ def make_query(kind: str) -> dict:
 
 def check_errors(native: Path, reference: Path, root: Path) -> None:
     cases = [
-        ("str", "false"),
-        ("int", 1),
-        ("null", None),
-        ("arr", []),
-        ("obj", {}),
+        ("str", {"profile": "strict", "firestore": {"enforceLimits": "false"}}),
+        ("int", {"profile": "strict", "firestore": {"enforceLimits": 1}}),
+        ("null", {"profile": "strict", "firestore": {"enforceLimits": None}}),
+        ("arr", {"profile": "strict", "firestore": {"enforceLimits": []}}),
+        ("obj", {"profile": "strict", "firestore": {"enforceLimits": {}}}),
+        ("order_missing_idx", {"profile": "emulator", "firestore": {"missingIndexes": "refuse", "enforceLimits": "yes"}}),
     ]
-    for name, val in cases:
+    for name, body in cases:
         cfg_path = root / f"err-{name}.json"
-        cfg_path.write_text(json.dumps({"schemaVersion": 1, "profile": "strict", "firestore": {"enforceLimits": val}}))
+        cfg_path.write_text(json.dumps({"schemaVersion": 1, **body}))
         nat = subprocess.run([str(native), "config", "show", "--config", str(cfg_path), "--json", "--only", "firestore"], capture_output=True, text=True)
         ref = subprocess.run([str(reference), "config", "show", "--config", str(cfg_path), "--json", "--only", "firestore"], capture_output=True, text=True)
         assert nat.returncode != 0 and ref.returncode != 0, (name, nat.returncode, ref.returncode)
         assert nat.stderr.strip().splitlines()[-1] == ref.stderr.strip().splitlines()[-1], (name, "\nNATIVE:", nat.stderr, "\nRUST:", ref.stderr)
+
+
+def check_edge_cases(native: Path, reference: Path, root: Path) -> None:
+    def run_edge(binary: Path, edition: str, workdir: Path) -> dict:
+        workdir.mkdir()
+        cfg = {"schemaVersion": 1, "profile": "strict", "firestore": {"edition": edition}}
+        cfg_path = workdir / "fireemu.json"
+        cfg_path.write_text(json.dumps(cfg))
+        ready = workdir / "ready.json"
+        log = workdir / "daemon.log"
+        args = [
+            str(binary), "up", "--only", "firestore", "--project", PROJECT,
+            "--config", str(cfg_path), "--owner-stdin", "--ready-file", str(ready),
+            "--http-port", "0", "--firestore-port", "0",
+        ]
+        res: dict = {}
+        with log.open("w") as stream:
+            proc = subprocess.Popen(args, cwd=workdir, stdin=subprocess.PIPE, stdout=stream, stderr=stream)
+            try:
+                info = wait_ready(ready, proc, f"{binary.name} edge/{edition}")
+                port = int(info["environment"]["FIRESTORE_EMULATOR_HOST"].rpartition(":")[2])
+                rq = f"/v1/projects/{PROJECT}/databases/(default)/documents:runQuery"
+                raq = f"/v1/projects/{PROJECT}/databases/(default)/documents:runAggregationQuery"
+
+                # 1. DNF product: IN(26) AND 3 eqs = 104 filter components
+                q_dnf = {
+                    "structuredQuery": {
+                        "from": [{"collectionId": "items"}],
+                        "where": {
+                            "compositeFilter": {
+                                "op": "AND",
+                                "filters": [
+                                    {"fieldFilter": {"field": {"fieldPath": "k"}, "op": "IN", "value": {"arrayValue": {"values": [{"integerValue": str(i)} for i in range(26)]}}}},
+                                    {"fieldFilter": {"field": {"fieldPath": "a"}, "op": "EQUAL", "value": {"integerValue": "1"}}},
+                                    {"fieldFilter": {"field": {"fieldPath": "b"}, "op": "EQUAL", "value": {"integerValue": "2"}}},
+                                    {"fieldFilter": {"field": {"fieldPath": "c"}, "op": "EQUAL", "value": {"integerValue": "3"}}},
+                                ],
+                            }
+                        },
+                    }
+                }
+                res["dnf_product_104"] = normalize_reply(*http_json(port, "POST", rq, q_dnf))
+
+                # 2. 101 duplicate equalities -> deduped to 1
+                q_dup = {
+                    "structuredQuery": {
+                        "from": [{"collectionId": "items"}],
+                        "where": {
+                            "compositeFilter": {
+                                "op": "AND",
+                                "filters": [
+                                    {"fieldFilter": {"field": {"fieldPath": "x"}, "op": "EQUAL", "value": {"integerValue": "1"}}}
+                                    for _ in range(101)
+                                ],
+                            }
+                        },
+                    }
+                }
+                res["dup_101"] = normalize_reply(*http_json(port, "POST", rq, q_dup))
+
+                # 3. SUM aggregation with 100 distinct equalities and no explicit order -> 100 components (accepted)
+                q_agg = {
+                    "structuredAggregationQuery": {
+                        "structuredQuery": {
+                            "from": [{"collectionId": "items"}],
+                            "where": {
+                                "compositeFilter": {
+                                    "op": "AND",
+                                    "filters": [
+                                        {"fieldFilter": {"field": {"fieldPath": f"f{i}"}, "op": "EQUAL", "value": {"integerValue": "1"}}}
+                                        for i in range(100)
+                                    ],
+                                }
+                            },
+                        },
+                        "aggregations": [{"alias": "total", "sum": {"field": {"fieldPath": "amount"}}}],
+                    }
+                }
+                res["agg_100_sum"] = normalize_reply(*http_json(port, "POST", raq, q_agg))
+
+                # 4. OR(AC, ACA) AND x==1 (disjoint branches -> allowed) vs AND(OR(AC, a==1), OR(ACA, b==2)) (same branch -> refused)
+                q_or_ac_aca = {
+                    "structuredQuery": {
+                        "from": [{"collectionId": "items"}],
+                        "where": {
+                            "compositeFilter": {
+                                "op": "AND",
+                                "filters": [
+                                    {
+                                        "compositeFilter": {
+                                            "op": "OR",
+                                            "filters": [
+                                                {"fieldFilter": {"field": {"fieldPath": "tags"}, "op": "ARRAY_CONTAINS", "value": {"stringValue": "a"}}},
+                                                {"fieldFilter": {"field": {"fieldPath": "tags"}, "op": "ARRAY_CONTAINS_ANY", "value": {"arrayValue": {"values": [{"stringValue": "b"}]}}}},
+                                            ],
+                                        }
+                                    },
+                                    {"fieldFilter": {"field": {"fieldPath": "x"}, "op": "EQUAL", "value": {"integerValue": "1"}}},
+                                ],
+                            }
+                        },
+                    }
+                }
+                res["or_ac_aca_and_x"] = normalize_reply(*http_json(port, "POST", rq, q_or_ac_aca))
+
+                q_cross_ac_aca = {
+                    "structuredQuery": {
+                        "from": [{"collectionId": "items"}],
+                        "where": {
+                            "compositeFilter": {
+                                "op": "AND",
+                                "filters": [
+                                    {
+                                        "compositeFilter": {
+                                            "op": "OR",
+                                            "filters": [
+                                                {"fieldFilter": {"field": {"fieldPath": "tags"}, "op": "ARRAY_CONTAINS", "value": {"stringValue": "a"}}},
+                                                {"fieldFilter": {"field": {"fieldPath": "a"}, "op": "EQUAL", "value": {"integerValue": "1"}}},
+                                            ],
+                                        }
+                                    },
+                                    {
+                                        "compositeFilter": {
+                                            "op": "OR",
+                                            "filters": [
+                                                {"fieldFilter": {"field": {"fieldPath": "tags"}, "op": "ARRAY_CONTAINS_ANY", "value": {"arrayValue": {"values": [{"stringValue": "b"}]}}}},
+                                                {"fieldFilter": {"field": {"fieldPath": "b"}, "op": "EQUAL", "value": {"integerValue": "2"}}},
+                                            ],
+                                        }
+                                    },
+                                ],
+                            }
+                        },
+                    }
+                }
+                res["cross_ac_aca"] = normalize_reply(*http_json(port, "POST", rq, q_cross_ac_aca))
+
+                # 5. Cursor arity error before NOT_IN(11)
+                q_cursor = {
+                    "structuredQuery": {
+                        "from": [{"collectionId": "items"}],
+                        "where": {
+                            "fieldFilter": {
+                                "field": {"fieldPath": "x"},
+                                "op": "NOT_IN",
+                                "value": {"arrayValue": {"values": [{"integerValue": str(i)} for i in range(11)]}},
+                            }
+                        },
+                        "startAt": {"values": [{"integerValue": "1"}], "before": True},
+                    }
+                }
+                res["cursor_before_not_in"] = normalize_reply(*http_json(port, "POST", rq, q_cursor))
+
+                # 6. Backticked simple inequality field path normalized in error message
+                q_bt = {
+                    "structuredQuery": {
+                        "from": [{"collectionId": "items"}],
+                        "where": {
+                            "compositeFilter": {
+                                "op": "AND",
+                                "filters": [
+                                    {"fieldFilter": {"field": {"fieldPath": "`f00`" if i == 0 else f"f{i:02d}"}, "op": "GREATER_THAN", "value": {"integerValue": "0"}}}
+                                    for i in range(11)
+                                ],
+                            }
+                        },
+                    }
+                }
+                res["backtick_ineq"] = normalize_reply(*http_json(port, "POST", rq, q_bt))
+
+                # 7. IN(31) (refused on Standard, accepted on Enterprise)
+                q_in31 = {
+                    "structuredQuery": {
+                        "from": [{"collectionId": "items"}],
+                        "where": {
+                            "fieldFilter": {
+                                "field": {"fieldPath": "k"},
+                                "op": "IN",
+                                "value": {"arrayValue": {"values": [{"integerValue": str(i)} for i in range(31)]}},
+                            }
+                        },
+                    }
+                }
+                res["in_31"] = normalize_reply(*http_json(port, "POST", rq, q_in31))
+
+                # 8. >4096 disjunctions (refused on ALL editions including Enterprise)
+                q_4097 = {
+                    "structuredQuery": {
+                        "from": [{"collectionId": "items"}],
+                        "where": {
+                            "compositeFilter": {
+                                "op": "AND",
+                                "filters": [
+                                    {"fieldFilter": {"field": {"fieldPath": f"k{j}"}, "op": "IN", "value": {"arrayValue": {"values": [{"integerValue": str(i)} for i in range(16)]}}}}
+                                    for j in range(4)
+                                ],
+                            }
+                        },
+                    }
+                }
+                res["dnf_65536"] = normalize_reply(*http_json(port, "POST", rq, q_4097))
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        return res
+
+    for edition in ("standard", "enterprise"):
+        got = run_edge(native, edition, root / f"edge-native-{edition}")
+        want = run_edge(reference, edition, root / f"edge-rust-{edition}")
+        assert got == want, (edition, "\nNATIVE:", got, "\nRUST:", want)
 
 
 def normalize_reply(status: int, body: object) -> tuple[int, str | None]:
@@ -227,6 +445,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="fs-enforce-limits-") as tmp:
         root = Path(tmp)
         check_errors(native, reference, root)
+        check_edge_cases(native, reference, root)
         with TABLE.open() as handle:
             rows = list(csv.DictReader(handle, delimiter="\t"))
         grouped: dict[tuple[str, str], list[str]] = {}
@@ -236,7 +455,7 @@ def main() -> None:
             got = probe_combo(native, profile, enforce, kinds, root / f"native-{idx}")
             want = probe_combo(reference, profile, enforce, kinds, root / f"rust-{idx}")
             assert got == want, ((profile, enforce, kinds), "\nNATIVE:", got, "\nRUST:", want)
-        print(f"firestore.enforceLimits (5 error cases) and {len(rows)} PICT rows matched Rust")
+        print(f"firestore.enforceLimits (6 error cases, 18 standard/enterprise edge cases) and {len(rows)} PICT rows matched Rust")
 
 
 if __name__ == "__main__":

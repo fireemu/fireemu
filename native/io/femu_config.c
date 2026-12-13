@@ -583,13 +583,6 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     copy[location->u.str_val.len] = '\0';
     c->cfg->profile.firestore_location = femu_slice_from_bytes(copy, location->u.str_val.len);
   }
-  const femu_json_val_t *enforce_limits = member(fs, "enforceLimits");
-  if (enforce_limits != NULL) {
-    if (enforce_limits->kind != FEMU_JSON_BOOL) {
-      return cfg_fail(c, "firestore.enforceLimits must be a boolean, found %s", kind_phrase(enforce_limits));
-    }
-    c->cfg->profile.enforce_limits = enforce_limits->u.bool_val;
-  }
   /* `firestore.missingIndexes` (reference `config.rs` 6548): `refuse` requires the strict profile. */
   const femu_json_val_t *missing = member(fs, "missingIndexes");
   if (missing != NULL) {
@@ -616,6 +609,13 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
     c->cfg->profile.listen_stream_lifetime_one_hour = one_hour;
     c->cfg->profile.explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FIRESTORE_LISTEN_STREAM_LIFETIME;
+  }
+  const femu_json_val_t *enforce_limits = member(fs, "enforceLimits");
+  if (enforce_limits != NULL) {
+    if (enforce_limits->kind != FEMU_JSON_BOOL) {
+      return cfg_fail(c, "firestore.enforceLimits must be a boolean, found %s", kind_phrase(enforce_limits));
+    }
+    c->cfg->profile.enforce_limits = enforce_limits->u.bool_val;
   }
   for (size_t i = 0U; i < fs->u.object_val.count; i++) {
     femu_slice_t key = fs->u.object_val.members[i].key;

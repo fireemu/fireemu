@@ -170,6 +170,7 @@ typedef struct {
 
   bool resp_waiting_window;
   bool resp_headers_sent;
+  uint32_t fs_limit_warnings_mask;
   femu_grpc_producer_t *response_producer;
   uint8_t *resp_wire;
   size_t resp_wire_len;

@@ -2399,8 +2399,28 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   }
   if (!st->resp_headers_sent) {
     femu_arena_reset_state(&srv->scratch_arena);
+    femu_http_header_t warn_hdrs[4];
+    size_t warn_cnt = 0U;
+    if (st->fs_limit_warnings_mask & FEMU_FS_LIMIT_WARN_NOT_IN) {
+      warn_hdrs[warn_cnt++] = (femu_http_header_t){
+          femu_slice_from_cstr("fireemu-warning"), femu_slice_from_cstr("FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-NOT-IN-VALUES")};
+    }
+    if (st->fs_limit_warnings_mask & FEMU_FS_LIMIT_WARN_ARRAY_COMBO) {
+      warn_hdrs[warn_cnt++] = (femu_http_header_t){
+          femu_slice_from_cstr("fireemu-warning"),
+          femu_slice_from_cstr("FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-ARRAY-CONTAINS-COMBINATION")};
+    }
+    if (st->fs_limit_warnings_mask & FEMU_FS_LIMIT_WARN_INEQUALITY_FIELDS) {
+      warn_hdrs[warn_cnt++] = (femu_http_header_t){
+          femu_slice_from_cstr("fireemu-warning"),
+          femu_slice_from_cstr("FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-INEQUALITY-FIELDS")};
+    }
+    if (st->fs_limit_warnings_mask & FEMU_FS_LIMIT_WARN_COMPONENTS) {
+      warn_hdrs[warn_cnt++] = (femu_http_header_t){
+          femu_slice_from_cstr("fireemu-warning"), femu_slice_from_cstr("FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-COMPONENTS")};
+    }
     femu_slice_t hframe;
-    if (!femu_grpc_encode_response_headers(&srv->scratch_arena, st->sid, &hframe) ||
+    if (!femu_grpc_encode_response_headers_with_metadata(&srv->scratch_arena, st->sid, warn_hdrs, warn_cnt, &hframe) ||
         !conn_queue_write(srv, c, hframe.ptr, hframe.len)) {
       conn_close(srv, c);
       return;
@@ -2528,7 +2548,7 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   femu_slice_t tframe;
   femu_http_header_t header;
   size_t count = grpc_appcheck_denial_header(st, t_status, &header);
-  bool production = srv->services.profile.kind == FEMU_PROFILE_STRICT;
+  bool production = srv->services.profile.kind == FEMU_PROFILE_STRICT || srv->services.profile.enforce_limits;
   bool empty_write = t_status == FEMU_GRPC_INVALID_ARGUMENT && st->write_state != NULL &&
                      femu_services_write_terminal(st->write_state) == FEMU_WRITE_TERMINAL_EMPTY_OPERATION;
   bool transaction_too_big = t_status == FEMU_GRPC_INVALID_ARGUMENT &&
@@ -2592,7 +2612,8 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
   femu_arena_reset_state(&srv->scratch_arena);
   femu_slice_t frames;
   femu_slice_t message = femu_slice_from_bytes((const uint8_t *)msg_copy, msg_len);
-  bool production_scope = c->product_port == 0U && srv->services.profile.kind == FEMU_PROFILE_STRICT;
+  bool production_scope =
+      c->product_port == 0U && (srv->services.profile.kind == FEMU_PROFILE_STRICT || srv->services.profile.enforce_limits);
   bool sent;
   if (production_scope) {
     femu_slice_t initial;
@@ -3213,6 +3234,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     return;
   }
   tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms, &st->tx_wait_virtual_start);
+  srv->services.observed_limit_mask = 0U;
   bool handled = femu_services_dispatch_grpc_streaming(&srv->services,
                                                     path,
                                                     auth_hdr,
@@ -3235,6 +3257,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     (void)pb_extract_field1_string;
     (void)encode_json_doc_to_pb;
     if (gstatus == FEMU_GRPC_OK) {
+      st->fs_limit_warnings_mask = srv->services.observed_limit_mask;
       queue_framed_grpc_or_wait_window(srv, c, st, framed, framed_len);
       if (mutated && c->active) {
         notify_active_h2_listen_streams(srv, c);
