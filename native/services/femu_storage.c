@@ -9632,6 +9632,9 @@ bool femu_storage_managed_put_batch(femu_services_t *svc, femu_slice_t project, 
   uint64_t obj_limit = storage_upload_object_limit(svc);
   for (size_t i = 0U; i < count; i++) {
     if (se_object_name_violation(object_names[i]) != NULL || (uint64_t)bodies[i].len > obj_limit) return false;
+    for (size_t j = 0U; j < i; j++) {
+      if (femu_slice_eq(object_names[i], object_names[j])) return false;
+    }
   }
   se_ctx_t c;
   memset(&c, 0, sizeof(c));
@@ -9708,9 +9711,13 @@ bool femu_storage_managed_put_batch(femu_services_t *svc, femu_slice_t project, 
         return false;
       }
     }
-    bool ok = se_put_value(&staged, key, stored, m.blob) == FEMU_STORE_OK;
-    if (ok && archive) {
+    /* Write archive version BEFORE overwriting live key so archived.blob stays referenced throughout. */
+    bool ok = true;
+    if (archive) {
       ok = se_put_value(&staged, version_key, version_record, archived.blob) == FEMU_STORE_OK;
+    }
+    if (ok) {
+      ok = se_put_value(&staged, key, stored, m.blob) == FEMU_STORE_OK;
     }
     if (m.blob != NULL) se_blob_release(&m.blob->attachment);
     if (!ok) {

@@ -1050,6 +1050,10 @@ static femu_fs_import_err_t me_decode_prop(femu_slice_t pdata, femu_arena_t *are
         else if (!pb_skip(&vr, pf, pw, depth + 1U)) return FEMU_FS_IMP_MALFORMED;
       }
       if (gperr || !closed) return FEMU_FS_IMP_MALFORMED;
+      if (!isfinite(lat) || lat < -90.0 || lat > 90.0 || !isfinite(lng) || lng < -180.0 || lng > 180.0) {
+        *out_err = "geopoint coordinates out of range";
+        return FEMU_FS_IMP_MALFORMED;
+      }
       out->val.kind = FEMU_VAL_GEOPOINT;
       out->val.u.geopoint_val.latitude = lat;
       out->val.u.geopoint_val.longitude = lng;
@@ -1073,6 +1077,12 @@ static femu_fs_import_err_t me_decode_prop(femu_slice_t pdata, femu_arena_t *are
           while (pb_next(&vr, &ef, &ew, &eperr)) {
             if (ew == 4U && ef == 14U) { eclosed = true; break; }
             if (ef == 15U && ew == 2U) { if (!pb_delim(&vr, &cseg)) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; } }
+            else if (ef == 16U && ew == 0U) {
+              uint64_t nid = 0ULL;
+              if (!pb_varint(&vr, &nid)) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; }
+              iseg = me_arena_fmt(arena, "%lld", (long long)(int64_t)nid);
+              if (iseg.ptr == NULL) { me_buf_free(&rpath); return FEMU_FS_IMP_OOM; }
+            }
             else if (ef == 17U && ew == 2U) { if (!pb_delim(&vr, &iseg)) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; } }
             else if (!pb_skip(&vr, ef, ew, depth + 2U)) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; }
           }
@@ -1154,6 +1164,12 @@ static femu_fs_import_err_t me_decode_entity_map(femu_slice_t data, femu_arena_t
               while (pb_next(&pr, &ef, &ew, &eperr)) {
                 if (ew == 4U && ef == 1U) { eclosed = true; break; }
                 if (ef == 2U && ew == 2U) { if (!pb_delim(&pr, &cseg)) { me_buf_free(&rp); return FEMU_FS_IMP_MALFORMED; } }
+                else if (ef == 3U && ew == 0U) {
+                  uint64_t nid = 0ULL;
+                  if (!pb_varint(&pr, &nid)) { me_buf_free(&rp); return FEMU_FS_IMP_MALFORMED; }
+                  iseg = me_arena_fmt(arena, "%lld", (long long)(int64_t)nid);
+                  if (iseg.ptr == NULL) { me_buf_free(&rp); return FEMU_FS_IMP_OOM; }
+                }
                 else if (ef == 4U && ew == 2U) { if (!pb_delim(&pr, &iseg)) { me_buf_free(&rp); return FEMU_FS_IMP_MALFORMED; } }
                 else if (!pb_skip(&pr, ef, ew, depth + 2U)) { me_buf_free(&rp); return FEMU_FS_IMP_MALFORMED; }
               }

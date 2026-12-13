@@ -2682,6 +2682,7 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
 
     for (size_t fi = 0U; fi < out_file_count; fi++) {
       femu_slice_t rel_out = fsa_join_prefix(c->arena, pdir, out_files[fi]);
+      if (rel_out.ptr == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
       femu_slice_t out_obj = fsa_join_prefix(c->arena, prefix, rel_out);
       if (out_obj.ptr == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
       /* M5: Reject duplicate output object across partitions (ImportBudget::admit). */
