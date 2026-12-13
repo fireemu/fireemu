@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -32,6 +34,31 @@ cases = dict(env=[], shell=["--shell"], json=["--json"], get=["get"], freeze=["f
              advance=["advance", "5m"], set=["set", "2030-01-01T00:00:00Z", "--allow-backwards"],
              resume=["resume"], read=["GET", "/v1/sessions/default"], post=["POST", "/test", '{"a":1}'],
              export=["out", "--force"])
+
+
+def check_darwin_locator(binary, root):
+    env = os.environ.copy()
+    env.pop("TMPDIR", None)
+    project = "demo-" + uuid.uuid4().hex[:16]
+    ready = root / "ready.json"
+    args = [binary, "up", "--project", project, "--only", "firestore", "--owner-stdin",
+            "--ready-file", ready, "--http-port", "0", "--firestore-port", "0", "--hub-port", "auto"]
+    with subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE) as hub:
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and hub.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert ready.exists(), hub.poll()
+            result = subprocess.run([binary, "env", "--project", project, "--json"], cwd=root,
+                                    env=env, capture_output=True, timeout=10, check=True)
+            assert json.loads(result.stdout)["GCLOUD_PROJECT"] == project
+        finally:
+            hub.stdin.close()
+            try:
+                hub.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                hub.kill()
+                raise
 
 
 def compare(root, server):
@@ -99,6 +126,17 @@ def compare(root, server):
     (root / "regular").touch()
     check(["emulators:export", "broken/out"], True, 1, b"symlink")
     check(["emulators:export", "regular/out"], True, 1, b"not a directory")
+    shared = root / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    check(["emulators:export", "shared/out"], True, 1, b"writable by other users")
+    for name in ("fireemu.json", "firebase.json"):
+        rejected = root / name
+        rejected.write_text("{")
+        rejected.chmod(0o666)
+        check(["env"], True, 0, f"config discovery skipped {name}: it can be written by any user".encode())
+        check(["env"], False, 1)
+        rejected.unlink()
     config = root / "fireemu.json"
     config.write_text('{"schemaVersion":1,"daemon":{"authProject":"from-config"}}')
     config.chmod(0o664)
@@ -144,6 +182,12 @@ def compare(root, server):
     file = root / "hub-demo-app.json"
     if not server:
         return
+    if sys.platform == "darwin":
+        check_darwin_locator(binaries[0], root)
+    (root / "trusted").mkdir(mode=0o700)
+    (root / "link").symlink_to("trusted")
+    check(["emulators:export", "link/out"], True, 0)
+    assert len(server.calls) == 1 and server.calls[0][:2] == ("POST", "/_admin/export")
     for args in (["ctl", "patch", "/test"], ["ctl", "PUT", "/test"], ["ctl", "DELETE", "/test"],
                  ["env", "--export"], ["clock"], ["emulators:export", "out"]):
         check(args, True, 0)

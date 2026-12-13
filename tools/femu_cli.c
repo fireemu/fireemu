@@ -1340,6 +1340,24 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
 
 #include "femu_cli_auth_artifact.inc"
 
+/* Inspect the destination through the same trusted parent walk as Hub publication. */
+int femu_cli_open_export_directory(const char *path) {
+  char name[NAME_MAX + 1U], missing[PATH_MAX];
+  bool shared;
+  int parent = artifact_open_parent(path, name, missing, &shared);
+  if (parent < 0) {
+    if (errno == ENOENT) errno = ELOOP;
+    return -1;
+  }
+  int fd = -1;
+  if (*missing) errno = ENOENT;
+  else fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  int saved = errno;
+  close(parent);
+  errno = saved;
+  return fd;
+}
+
 #include "femu_cli_hub_export.inc"
 
 static const femu_hub_export_fn hub_exporter = hub_export;

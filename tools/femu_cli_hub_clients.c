@@ -20,10 +20,12 @@
 #include "femu_config.h"
 #include "femu_firebase_json.h"
 #include "femu_json.h"
+#include "femu_hub.h"
 
 typedef struct {
   femu_arena_t arena;
   char project[64];
+  const char *skipped_note;
   femu_json_val_t locator;
   const char *method, *path, *body;
   char *response;
@@ -86,6 +88,17 @@ static int open_candidate(const char *path, struct stat *st) {
   return fd;
 }
 
+static int skip_config(client_t *c, int fd, const char *path, const struct stat *st) {
+  close(fd);
+  const char *reason = st->st_uid && st->st_uid != geteuid()
+      ? format(c, "is owned by an untrusted user (uid %lu)", (unsigned long)st->st_uid)
+      : "can be written by any user";
+  if (!reason) return -3;
+  fprintf(stderr, "warning: config discovery skipped %s: it %s, so it may have been put there by someone else; the built-in defaults apply. Load a file explicitly with --config or --firebase-json, or pass --no-config-discovery to silence this warning\n", path, reason);
+  c->skipped_note = format(c, "none loaded: %s was skipped because it %s (see the warning); built-in defaults apply, so no Security Rules are loaded", path, reason);
+  return c->skipped_note ? -1 : -3;
+}
+
 /* Keep the inspected descriptor until the read completes. A refused regular file ends discovery. */
 static int discover(client_t *c, char *dir, const char **config, const char **firebase) {
   struct stat st, json_st;
@@ -101,11 +114,10 @@ static int discover(client_t *c, char *dir, const char **config, const char **fi
       }
       if (toml >= 0 || json >= 0) {
         int fd = toml >= 0 ? toml : json;
-        if (!trusted(toml >= 0 ? &st : &json_st, false)) {
-          close(fd);
-          return -1;
-        }
-        *config = toml >= 0 ? "fireemu.toml" : "fireemu.json";
+        const struct stat *info = toml >= 0 ? &st : &json_st;
+        const char *name = toml >= 0 ? "fireemu.toml" : "fireemu.json";
+        if (!trusted(info, false)) return skip_config(c, fd, name, info);
+        *config = name;
         return fd;
       }
     }
@@ -113,10 +125,7 @@ static int discover(client_t *c, char *dir, const char **config, const char **fi
     if (!candidate) return -3;
     int fd = open_candidate(candidate, &st);
     if (fd >= 0) {
-      if (!trusted(&st, false)) {
-        close(fd);
-        return -1;
-      }
+      if (!trusted(&st, false)) return skip_config(c, fd, working ? "firebase.json" : candidate, &st);
       *firebase = candidate;
       return fd;
     }
@@ -170,21 +179,15 @@ static int resolve(client_t *c, const char *requested) {
                                                   c->project, sizeof(c->project), NULL, err, sizeof(err));
   const char *note = config ? format(c, "%s (found in the working directory)", config) :
                      firebase ? "firebase.json (found in the working directory)" :
+                     c->skipped_note ? c->skipped_note :
                      "none found (no fireemu.toml or fireemu.json in the working directory, no firebase.json in it or the parents the search may enter); built-in defaults apply, so no Security Rules are loaded";
   free(fb);
   if (config) femu_config_destroy(cfg);
   free(cfg);
   if (!ok) return *err ? error(1, "%s", err) : 1;
   if (strchr(c->project, '/')) return error(1, "invalid project id");
-  const char *tmp = getenv("TMPDIR");
-#ifdef __APPLE__
   char user_tmp[PATH_MAX];
-  if (!tmp) {
-    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, user_tmp, sizeof(user_tmp));
-    if (n && n <= sizeof(user_tmp)) tmp = user_tmp;
-  }
-#endif
-  if (!tmp || !*tmp) tmp = "/tmp";
+  const char *tmp = femu_hub_temp_dir(user_tmp, sizeof(user_tmp));
   char *path = format(c, "%s%shub-%s.json", tmp, tmp[strlen(tmp)-1] == '/' ? "" : "/", c->project);
   if (!path) return error(1, "out of memory");
   int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -438,22 +441,10 @@ static int clock_args(client_t *c, const char *action, const char *value, bool b
 }
 
 static int check_destination(const char *path) {
-  char parent[PATH_MAX];
-  if (strlen(path) >= sizeof(parent)) return error(1, "export path is too long");
-  strcpy(parent, path);
-  for (char *slash = parent + 1; (slash = strchr(slash, '/')) != NULL; ++slash) {
-    *slash = 0;
-    struct stat component;
-    if (lstat(parent, &component)) {
-      if (errno != ENOENT) return error(1, "cannot inspect %s: %s", parent, strerror(errno));
-    } else {
-      if (S_ISLNK(component.st_mode) && stat(parent, &component))
-        return error(1, "cannot follow export parent symlink %s: %s", parent, strerror(errno));
-      if (!S_ISDIR(component.st_mode)) return error(1, "the export parent %s is not a directory", parent);
-    }
-    *slash = '/';
-  }
-  int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  int fd = femu_cli_open_export_directory(path);
+  if (fd < 0 && errno == EACCES) return error(1, "export namespace ancestor is untrusted or writable by other users");
+  if (fd < 0 && errno == ENOTDIR) return error(1, "the export parent is not a directory");
+  if (fd < 0 && errno == ELOOP) return error(1, "cannot follow export symlink");
   if (fd < 0) return errno == ENOENT ? 0 : error(1, "cannot inspect %s: %s", path, strerror(errno));
   DIR *dir = fdopendir(fd);
   if (!dir) {

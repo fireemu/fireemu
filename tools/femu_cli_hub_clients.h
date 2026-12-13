@@ -12,6 +12,7 @@ static inline bool femu_hub_response_fits(uint64_t used, uint64_t incoming)
 }
 
 #ifndef C2PULSE
+int femu_cli_open_export_directory(const char *path);
 int femu_cli_hub_clients(int argc, char **argv);
 #endif
 #endif

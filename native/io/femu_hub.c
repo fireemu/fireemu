@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include "femu_hub.h"
@@ -58,13 +59,29 @@ static void reclaim_locator(const char *path) {
   free(old.bytes);
 }
 
+const char *femu_hub_temp_dir(char *user_tmp, size_t capacity) {
+  const char *tmp = getenv("TMPDIR");
+#ifdef __APPLE__
+  if (!tmp) {
+    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, user_tmp, capacity);
+    if (n && n <= capacity) tmp = user_tmp;
+  }
+#else
+  (void)user_tmp;
+  (void)capacity;
+#endif
+  if (!tmp || !*tmp) tmp = "/tmp";
+  return tmp;
+}
+
 /* Only the private, owner-readable file includes the control capability. */
 void femu_hub_publish(femu_server_t *srv, const char *control_host, const char *env) {
-  const char *tmp = getenv("TMPDIR");
+  char user_tmp[PATH_MAX];
+  const char *tmp = femu_hub_temp_dir(user_tmp, sizeof(user_tmp));
   const char *project = *srv->project_id ? srv->project_id : "demo-no-project";
   if (strchr(project, '/')) return;
   char path[1024], body[8192], address[64];
-  int n = snprintf(path, sizeof(path), "%s/hub-%s.json", tmp && *tmp ? tmp : "/tmp", project);
+  int n = snprintf(path, sizeof(path), "%s%shub-%s.json", tmp, tmp[strlen(tmp)-1] == '/' ? "" : "/", project);
   if (n < 0 || (size_t)n >= sizeof(path)) return;
   n = snprintf(body, sizeof(body),
                "{\"version\":\"" HUB_VERSION "\",\"origins\":[\"http://%s:%u\"],\"pid\":%ld,"
