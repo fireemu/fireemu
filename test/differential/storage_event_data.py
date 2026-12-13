@@ -16,6 +16,7 @@ from resources_session_scope import call
 from storage_gcs_cancel_id import request
 
 
+HEADER_FIELDS = ("contentType", "cacheControl", "contentEncoding", "contentLanguage", "contentDisposition")
 PROJECT = "demo-storage-events"
 BUCKET = PROJECT + ".appspot.com"
 OBJECTS = f"/v0/b/{BUCKET}/o"
@@ -165,6 +166,65 @@ def shared_put_cases(profile, host, shared, drain, advance):
     return observations
 
 
+def shared_empty_cases(profile, host, shared, drain, advance, capture):
+    with (TABLE.parent / "storage-shared-empty.tsv").open(newline="") as stream:
+        cases = [case for case in csv.DictReader(stream, delimiter="\t") if case["Profile"] == profile]
+    assert cases
+    rng = random.Random(431)
+    for i, case in enumerate(cases):
+        name = f"shared-empty-{i}"
+        path = f"/storage/v1/b/{BUCKET}/o/{name}"
+        route, initial = case["Upload"], case["Initial"]
+        disposition = "attachment" if initial == "text" else ""
+        content_type = "text/plain" if initial == "text" else ""
+        payload = rng.getrandbits(64).to_bytes(8, "big")
+        if route.startswith("fb"):
+            created = upload(shared, name, route[2:].lower(), disposition, payload,
+                             "filled" if initial == "text" else initial, content_type)
+        else:
+            endpoint = host if route == "dedicated" else shared
+            doc = {"name": name, "contentType": content_type, "contentDisposition": disposition,
+                   "contentEncoding": "" if initial == "empty" else "identity",
+                   "contentLanguage": "en" if initial == "text" else "",
+                   "cacheControl": "no-cache" if initial == "text" else ""}
+            raw = json.dumps(doc).encode()
+            base = f"/upload/storage/v1/b/{BUCKET}/o"
+            if route == "resumable":
+                status, headers, _ = request(endpoint, "POST", base + "?uploadType=resumable", raw,
+                                             {"Content-Type": "application/json"})
+                assert status == 200, (case, status)
+                target = urlsplit(headers["Location"])
+                status, _, body = request(endpoint, "PUT", target.path + "?" + target.query, payload,
+                                          {"Content-Range": "bytes 0-7/8"})
+            else:
+                data = (b"--part\r\nContent-Type: application/json\r\n\r\n" + raw +
+                        b"\r\n--part\r\nContent-Type: image/png\r\n\r\n" + payload + b"\r\n--part--\r\n")
+                status, _, body = request(endpoint, "POST", base + "?uploadType=multipart", data,
+                                          {"Content-Type": "multipart/related; boundary=part"})
+            assert status == 200, (case, status, body)
+            created = json.loads(body)
+        for action in (FINAL, METADATA):
+            if action == FINAL:
+                resource = created
+            else:
+                patch = {"keep": {}, "clear": {"contentDisposition": None}, "empty": {"contentDisposition": ""},
+                         "text": {"contentDisposition": "inline"}}[case["Patch"]]
+                status, _, body = request(shared, "PATCH", path, json.dumps(patch).encode(), {"Content-Type": "application/json"})
+                assert status == 200, (case, status, body)
+                resource = json.loads(body)
+            observed = capture(action, drain(), name)
+            for listener in (host, shared):
+                status, _, body = request(listener, "GET", path)
+                assert status == 200, (case, status)
+                for obj in (resource, json.loads(body)):
+                    headers = {key: obj[key] for key in HEADER_FIELDS if key in obj}
+                    assert headers == observed, (case, action, headers, observed)
+            advance()
+        status, _, _ = request(shared if case["Remove"] == "shared" else host, "DELETE", path)
+        assert status == 204, (case, status)
+        assert capture(DELETE, drain(), name) == observed, case
+
+
 def exercise(descriptor, events, profile, rows, retries, reference):
     control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/")
     token = descriptor["controlToken"]
@@ -221,7 +281,10 @@ def exercise(descriptor, events, profile, rows, retries, reference):
         assert tuple(event["type"] for event in pair) == kind
         data = pair[0]["data"]
         assert data["name"] == name
-        samples.append({key: data[key] for key in fields if key in data})
+        samples.append({key: data[key] for key in HEADER_FIELDS if key in data})
+        return samples[-1]
+
+    shared_empty_cases(profile, host, shared, drain, advance, capture)
 
     with (TABLE.parent / "storage-event-type.tsv").open(newline="") as stream:
         type_cases = [case for case in csv.DictReader(stream, delimiter="\t") if case["Profile"] == profile]
