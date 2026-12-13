@@ -2,7 +2,9 @@
 #define _GNU_SOURCE
 #endif
 #include "femu_cli_help.h"
+#include "femu_cli_doctor.h"
 #include "femu_cli_init.h"
+#include "femu_cli_exec.h"
 #include <arpa/inet.h>
 #include <inttypes.h>
 #include <fcntl.h>
@@ -23,6 +25,7 @@
 #include "femu_config_port_source.h"
 #include "femu_auth_signin_config.h"
 #include "femu_config.h"
+#include "femu_cli_hub_clients.h"
 #include "femu_config_show.h"
 #include "femu_storage_config.h"
 #include "femu_firebase_json.h"
@@ -42,6 +45,8 @@
 #include "femu_services.h"
 #include "femu_slice.h"
 #include "femu_ui.h"
+#include "femu_hub.h"
+#include "femu_hub_policy.h"
 #include "femu_ui_index.h"
 #include "femu_wire.h"
 
@@ -1003,7 +1008,7 @@ static int cmd_diff_wire(void) {
   return 0;
 }
 
-static void discover_firebase_json_functions_dir(char *out_dir, size_t out_cap) {
+void discover_firebase_json_functions_dir(char *out_dir, size_t out_cap) {
   out_dir[0] = '\0';
   FILE *fp = fopen("firebase.json", "rb");
   if (!fp) return;
@@ -1404,6 +1409,36 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
 
 #include "femu_cli_auth_artifact.inc"
 
+/* Inspect the destination through the same trusted parent walk as Hub publication. */
+int femu_cli_open_export_directory(const char *path) {
+  char name[NAME_MAX + 1U], missing[PATH_MAX];
+  bool shared;
+  int parent = artifact_open_parent(path, name, missing, &shared);
+  if (parent < 0) {
+    if (errno == ENOENT) errno = ELOOP;
+    return -1;
+  }
+  int fd = -1;
+  if (*missing) errno = ENOENT;
+  else {
+    fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0 && shared) {
+      struct stat st;
+      if (fstat(fd, &st) != 0 || !artifact_trusted(&st, false)) {
+        close(fd);
+        fd = -1;
+        errno = EACCES;
+      }
+    }
+  }
+  int saved = errno;
+  close(parent);
+  errno = saved;
+  return fd;
+}
+
+#include "femu_cli_hub_export.inc"
+
 static void up_profile_banner(femu_profile_kind_t kind) {
   /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */
   printf("%s\n", femu_profile_banner_line(kind));
@@ -1437,6 +1472,8 @@ static int cmd_up(int argc, char **argv) {
   uint16_t product_flag_port[FEMU_PRODUCT_COUNT] = {0U};
   bool storage_flag_given = false;
   uint16_t storage_flag_port = 0U;
+  artifact_destination_t destination = {.parent = -1};
+  const hub_export_settings_t hub_exporter = {hub_export, &destination};
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   femu_profile_t default_profile = {0};
@@ -1505,6 +1542,8 @@ static int cmd_up(int argc, char **argv) {
     }
     if (config_path != NULL) owned.config_discovered = true;
   }
+  bool has_hub_port_flag = false, hub_auto = false;
+  uint16_t hub_port = 4400U;
   bool has_ui_port_flag = false;
   if (config_path != NULL && !apply_up_config(&cfg, &owned)) {
     up_owned_free(&owned);
@@ -1615,6 +1654,16 @@ static int cmd_up(int argc, char **argv) {
       }
       cfg.logging_enabled = automatic || cfg.logging_port;
       cfg.logging_pinned = true;
+    } else if (strcmp(argv[i], "--hub-port") == 0) {
+      has_hub_port_flag = true;
+      hub_auto = i + 1 < argc && strcmp(argv[i + 1], "auto") == 0;
+      if (i + 1 == argc || (!hub_auto && !femu_cli_parse_port(argv[i + 1], &hub_port))) {
+        fprintf(stderr, "femu_cli up: --hub-port must be a port from 0 to 65535 or auto\n");
+        free(appcheck_config);
+        up_owned_free(&owned);
+        return 2;
+      }
+      ++i;
     } else if (strcmp(argv[i], "--ui-port") == 0 && i + 1 < argc) {
       /* The Emulator UI (reference `main.rs` 2096-2100): a port, `auto` (any free port) or 0 (off); defaults to best-effort 4000. */
       uint16_t ui_port = 0U;
@@ -1633,7 +1682,7 @@ static int cmd_up(int argc, char **argv) {
       }
       ++i;
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
-      log_quiet = strcmp(argv[i + 1], "quiet") == 0;
+      log_quiet = strcmp(argv[i + 1], "quiet") == 0 || strcmp(argv[i + 1], "silent") == 0;
       ++i; /* Accepted for CLI parity with `fireemu up --log-verbosity quiet` */
     } else {
       fprintf(stderr, "femu_cli up: unknown or incomplete option '%s'\n", argv[i]);
@@ -1749,6 +1798,18 @@ static int cmd_up(int argc, char **argv) {
     requests[FEMU_PRODUCT_TASKS].configured = starts_tasks;
     selection.named[FEMU_PRODUCT_TASKS] = starts_tasks;
     femu_product_ports_apply(&cfg, &selection, requests);
+    bool hub_config = owned.has_config && owned.config.has_hub_port;
+    bool hub_firebase = owned.has_firebase_json && owned.firebase_json.has_hub;
+    if (!has_hub_port_flag) {
+      if (hub_config) hub_port = owned.config.hub_port;
+      if (hub_firebase && owned.firebase_json.has_hub_port) hub_port = owned.firebase_json.hub_port;
+    }
+    if (hub_auto || hub_port != 0U) {
+      cfg.product_ports[FEMU_HUB_SLOT] = (femu_server_product_port_t){
+          .enabled = true, .port = hub_auto ? 0U : hub_port, .ops = &femu_hub_ops,
+          .settings = &hub_exporter, .ready_env = "FIREBASE_EMULATOR_HUB",
+          .best_effort = femu_hub_best_effort(has_hub_port_flag, hub_config, hub_firebase)};
+    }
     if (!has_ui_port_flag) {
       bool ui_en = true;
       bool ui_explicit = false;
@@ -1828,7 +1889,7 @@ static int cmd_up(int argc, char **argv) {
   }
 
   bool defer_banner = cfg.functions_dir && cfg.profile->functions_isolation_function && !cfg.functions_runner;
-  if (!defer_banner) up_profile_banner(cfg.profile->kind);
+  if (!defer_banner && !log_quiet) up_profile_banner(cfg.profile->kind);
 
   if (cfg.has_firestore_create_time) {
     cfg.clock_start = femu_server_config_clock_start(&cfg);
@@ -1862,8 +1923,8 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
 
-  artifact_destination_t destination = {.parent = -1};
-  if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir, cfg.project_id)) {
+  destination.auth_project = cfg.project_id;
+  if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir)) {
     fprintf(stderr, "femu_cli up: unsupported Auth artifact destination '%s': %s\n", export_dir, strerror(errno));
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
@@ -1888,7 +1949,7 @@ static int cmd_up(int argc, char **argv) {
                                                  import_dir != NULL ? &artifact_config.project : NULL);
   femu_arena_destroy(&artifact_config.arena);
   free(import_accounts);
-  if (defer_banner && !srv.refused_function_count) up_profile_banner(cfg.profile->kind);
+  if (defer_banner && !log_quiet && !srv.refused_function_count) up_profile_banner(cfg.profile->kind);
   if (!started) {
     if (destination.parent >= 0) (void)close(destination.parent);
     if (srv.refused_function_count) {
@@ -1931,7 +1992,7 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(&owned);
     return 2;
   }
-  if (femu_ui_bound_port(&srv) != 0U) {
+  if (!log_quiet && femu_ui_bound_port(&srv) != 0U) {
     fprintf(stderr, "Emulator UI: http://127.0.0.1:%u/ui/\n", (unsigned)femu_ui_bound_port(&srv));
   }
   if (!log_quiet) {
@@ -1946,7 +2007,12 @@ static int cmd_up(int argc, char **argv) {
   int rc = femu_server_run(&srv);
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
-    if (!artifact_export_auth(&srv, &destination, export_dir)) rc = 1;
+    const char *error = artifact_publish(&destination, hub_write_auth_only, &srv, NULL);
+    if (error) {
+      fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': %s%s%s\n", export_dir, error,
+              errno ? ": " : "", errno ? strerror(errno) : "");
+      rc = 1;
+    }
   }
   if (destination.parent >= 0) (void)close(destination.parent);
   femu_server_destroy(&srv);
@@ -1958,6 +2024,8 @@ static int cmd_up(int argc, char **argv) {
 int main(int argc, char **argv) {
   int help = femu_cli_help(argc, argv);
   if (help >= 0) return help;
+  if (argc >= 2 && (!strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec"))) return femu_cli_exec(argc, argv);
+  if (argc >= 2 && strcmp(argv[1], "doctor") == 0) return femu_cli_doctor(argc, argv);
   if (argc >= 2 && strcmp(argv[1], "init") == 0) return femu_cli_init(argc, argv);
   if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0 || strcmp(argv[1], "version") == 0)) {
     if (argc != 2) {
@@ -1966,6 +2034,10 @@ int main(int argc, char **argv) {
     }
     printf("femu_cli %s\n", FEMU_VERSION);
     return 0;
+  }
+  if (argc >= 2 && (strcmp(argv[1], "env") == 0 || strcmp(argv[1], "clock") == 0 ||
+                    strcmp(argv[1], "ctl") == 0 || strcmp(argv[1], "emulators:export") == 0)) {
+    return femu_cli_hub_clients(argc, argv);
   }
   if (argc >= 2 && (strcmp(argv[1], "config") == 0 || strcmp(argv[1], "capabilities") == 0)) {
     return femu_cli_config_show(argc, argv);

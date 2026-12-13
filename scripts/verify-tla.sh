@@ -350,6 +350,7 @@ schedule_tlc_violation AuthAttributeText stale Original
 schedule_tlc_violation AuthAttributeText priority ErrorOrder
 schedule_tlc AuthUpdatedSettings "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthUpdatedSettings drop Written
+schedule_tlc CliExec "$TLC_WORKERS_LIGHT"
 schedule_tlc CliConfigNumber "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliConfigNumber collapse CorrectResult
 schedule_tlc_violation CliConfigNumber early ValidatedNotes
@@ -396,6 +397,7 @@ schedule_tlc FunctionsScheduleRetry "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsScheduleRetry boundary Limits
 schedule_tlc AuthBatchTransport "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchTransport leak ClosedBeforeStop
+schedule_tlc DoctorIO "$TLC_WORKERS_LIGHT"
 schedule_tlc CliOnly "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliOnly partial PublishOnlyComplete
 schedule_tlc FunctionsTaskLookup "$TLC_WORKERS_LIGHT"

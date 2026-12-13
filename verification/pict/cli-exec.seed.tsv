@@ -1,0 +1,3 @@
+Alias	Form	Exit
+exec	argv	success
+emulators:exec	shell	signal

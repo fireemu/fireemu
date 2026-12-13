@@ -1,0 +1,445 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include "femu_hub.h"
+#include "femu_hub_policy.h"
+#include "femu_crypto.h"
+#include "femu_functions_runtime.h"
+#include "femu_json.h"
+#include "femu_ps_rest_json.h"
+#include "femu_ui.h"
+#include "femu_appcheck.h"
+#include "femu_ps_port.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+
+_Static_assert(FEMU_HUB_SLOT < FEMU_SERVER_MAX_PRODUCT_PORTS, "Hub needs a dedicated listener");
+#define HUB_VERSION "0.79.3"
+
+static const char *host(const char *bind) {
+  return *bind ? bind : "127.0.0.1";
+}
+
+/* Reclaim only a stale locator from this user. Recheck identity and bytes at removal. */
+static void reclaim_locator(const char *path) {
+  struct stat st;
+  if (lstat(path, &st) || !S_ISREG(st.st_mode)) return;
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return;
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022) ||
+      st.st_size < 0 || st.st_size > 65536) {
+    close(fd);
+    return;
+  }
+  femu_ready_file_t old = {.dev = st.st_dev, .ino = st.st_ino, .len = (size_t)st.st_size, .active = true};
+  if (strlen(path) >= sizeof(old.path)) { close(fd); return; }
+  strcpy(old.path, path);
+  old.bytes = malloc(old.len ? old.len : 1);
+  bool read_ok = old.bytes && read(fd, old.bytes, old.len) == (ssize_t)old.len;
+  close(fd);
+  femu_arena_t arena;
+  if (read_ok && femu_arena_init(&arena, 4096)) {
+    femu_json_val_t root;
+    femu_json_err_t parsed = femu_json_parse(femu_slice_from_bytes(old.bytes, old.len), &arena, &root);
+    const femu_json_val_t *pid = parsed == FEMU_JSON_OK ? femu_json_object_get(&root, femu_slice_from_cstr("pid")) : NULL;
+    if (parsed != FEMU_JSON_ERR_OOM && (!pid || pid->kind != FEMU_JSON_INT64 || pid->u.int64_val <= 0 ||
+        pid->u.int64_val > INT32_MAX || (kill((pid_t)pid->u.int64_val, 0) < 0 && errno == ESRCH)))
+      femu_ready_file_withdraw(&old);
+    femu_arena_destroy(&arena);
+  }
+  free(old.bytes);
+}
+
+const char *femu_hub_temp_dir(char *user_tmp, size_t capacity) {
+  const char *tmp = getenv("TMPDIR");
+#ifdef __APPLE__
+  if (!tmp) {
+    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, user_tmp, capacity);
+    if (n && n <= capacity) tmp = user_tmp;
+  }
+#else
+  (void)user_tmp;
+  (void)capacity;
+#endif
+  if (!tmp || !*tmp) tmp = "/tmp";
+  return tmp;
+}
+
+/* Only the private, owner-readable file includes the control capability. */
+void femu_hub_publish(femu_server_t *srv, const char *control_host, const char *env) {
+  char user_tmp[PATH_MAX];
+  const char *tmp = femu_hub_temp_dir(user_tmp, sizeof(user_tmp));
+  const char *project = *srv->project_id ? srv->project_id : "demo-no-project";
+  if (strchr(project, '/')) return;
+  char path[1024], body[8192], address[64];
+  int n = snprintf(path, sizeof(path), "%s%shub-%s.json", tmp, tmp[strlen(tmp)-1] == '/' ? "" : "/", project);
+  if (n < 0 || (size_t)n >= sizeof(path)) return;
+  n = snprintf(body, sizeof(body),
+               "{\"version\":\"" HUB_VERSION "\",\"origins\":[\"http://%s:%u\"],\"pid\":%ld,"
+               "\"fireemuControlToken\":\"%s\",\"fireemuControlUrl\":\"http://%s:%u\","
+               "\"fireemuEnvironment\":{\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"%s}}",
+               femu_server_connect_host(srv->bind_hosts.hub, address), srv->bound_product_port[FEMU_HUB_SLOT],
+               (long)getpid(), srv->control_token, control_host, srv->bound_http_port,
+               project, project, env);
+  if (n > 0 && (size_t)n < sizeof(body)) {
+    reclaim_locator(path);
+    if (!femu_ready_file_publish(&srv->hub_locator, path, femu_slice_from_cstr(body)))
+      fprintf(stderr, "note: cannot publish Hub locator at %s; discovery may point elsewhere\n", path);
+  }
+}
+
+static void emulator(femu_ps_buf_t *out, const char *name, const char *bind, uint16_t port) {
+  if (!port) return;
+  char entry[512];
+  int n = snprintf(entry, sizeof(entry),
+                   "%s\"%s\":{\"name\":\"%s\",\"host\":\"%s\",\"port\":%u,\"pid\":%ld,"
+                   "\"listen\":[{\"address\":\"%s\",\"family\":\"%s\",\"port\":%u}]}",
+                   out->len > 1 ? "," : "", name, name, host(bind), port, (long)getpid(),
+                   host(bind), strchr(bind, ':') ? "IPv6" : "IPv4", port);
+  if (n < 0 || (size_t)n >= sizeof(entry)) out->failed = true;
+  else femu_ps_buf_str(out, entry);
+}
+
+static void running(const femu_server_t *srv, femu_ps_buf_t *out) {
+  const femu_bind_hosts_t *h = &srv->bind_hosts;
+  femu_ps_buf_str(out, "{");
+  emulator(out, "firestore", h->firestore, srv->bound_firestore_port);
+  if (!srv->auth_disabled) emulator(out, "auth", h->auth, srv->bound_http_port);
+  emulator(out, "storage", h->storage, srv->bound_storage_port);
+  emulator(out, "functions", h->functions, srv->bound_functions_port);
+  emulator(out, "database", h->database, srv->bound_product_port[FEMU_PRODUCT_DATABASE]);
+  emulator(out, "pubsub", h->pubsub, srv->bound_product_port[FEMU_PRODUCT_PUBSUB]);
+  emulator(out, "tasks", h->tasks, srv->bound_product_port[FEMU_PRODUCT_TASKS]);
+  emulator(out, "logging", srv->logging_addr[0] == '[' ? "::1" : "127.0.0.1", srv->bound_logging_port);
+  emulator(out, "ui", "", femu_ui_bound_port(srv));
+  emulator(out, "hub", h->hub, srv->bound_product_port[FEMU_HUB_SLOT]);
+  femu_ps_buf_str(out, "}");
+}
+
+static size_t header(const femu_http1_req_t *req, const char *key, femu_slice_t *value) {
+  size_t count = 0;
+  for (size_t i = 0; i < req->header_count; ++i) {
+    femu_slice_t name = req->headers[i].name;
+    if (name.len == strlen(key) && !strncasecmp((const char *)name.ptr, key, name.len)) {
+      if (value) *value = req->headers[i].value;
+      ++count;
+    }
+  }
+  return count;
+}
+
+static bool eq(femu_slice_t s, const char *key) {
+  return femu_slice_eq(s, femu_slice_from_cstr(key));
+}
+
+static bool authorized(const femu_server_t *srv, const femu_http1_req_t *req) {
+  femu_slice_t auth = {0};
+  return header(req, "authorization", &auth) == 1 && auth.len == 71 && !memcmp(auth.ptr, "Bearer ", 7) &&
+         femu_ct_slice_eq(femu_slice_from_bytes(auth.ptr + 7, 64), femu_slice_from_cstr(srv->control_token));
+}
+
+static bool fetch_allowed(const femu_http1_req_t *req) {
+  femu_slice_t site = {0}, mode = {0};
+  size_t sites = header(req, "sec-fetch-site", &site), modes = header(req, "sec-fetch-mode", &mode);
+  return sites <= 1 && modes <= 1 && (!sites || eq(site, "same-origin") || eq(site, "same-site") || eq(site, "none")) &&
+         (!modes || eq(mode, "cors"));
+}
+
+static void message(femu_ps_buf_t *out, bool error, const char *text) {
+  femu_ps_buf_str(out, error ? "{\"error\":" : "{\"message\":");
+  femu_ps_jv_t value = {.kind = FEMU_PS_JV_STR, .s = femu_slice_from_cstr(text)};
+  if (!femu_ps_jv_write(&value, false, FEMU_PS_SCHEMA_MAP, out)) out->failed = true;
+  femu_ps_buf_str(out, "}");
+}
+
+static void export_report(femu_server_t *srv, femu_ps_buf_t *out, femu_hub_omissions_t lost) {
+  femu_ps_service_t *ps = femu_ps_port_service(srv);
+  bool tasks = srv->bound_product_port[FEMU_PRODUCT_TASKS] != 0;
+  bool appcheck = femu_appcheck_is_served(srv->services.appcheck) && !femu_appcheck_is_implicit(srv->services.appcheck);
+  bool storage = lost.noncurrent || lost.versioned || lost.labeled || lost.public_read;
+  if (!ps && !tasks && !appcheck && !storage) {
+    message(out, false, "OK");
+    return;
+  }
+  femu_ps_buf_str(out, "{\"message\":\"OK\",\"exportedServices\":[");
+  const char *names[] = {"firestore", "auth", "storage", "database"};
+  bool active[] = {srv->bound_firestore_port != 0, !srv->auth_disabled, !srv->services.storage_disabled,
+                   srv->bound_product_port[FEMU_PRODUCT_DATABASE] != 0};
+  bool comma = false;
+  for (size_t i = 0; i < 4; ++i) {
+    if (!active[i]) continue;
+    femu_ps_buf_str(out, comma ? ",\"" : "\"");
+    femu_ps_buf_str(out, names[i]);
+    femu_ps_buf_str(out, "\"");
+    comma = true;
+  }
+  char counts[96] = "";
+  if (ps) {
+    femu_slice_t project = femu_slice_from_cstr(srv->project_id);
+    femu_ps_names_t topics = {0}, subscriptions = {0};
+    if (!femu_ps_registry_list_topics(ps->reg, project, &topics) ||
+        !femu_ps_registry_list_subscriptions(ps->reg, project, &subscriptions)) out->failed = true;
+    snprintf(counts, sizeof(counts), "%zu topic(s), %zu subscription(s)", topics.count, subscriptions.count);
+    femu_ps_names_free(&topics);
+    femu_ps_names_free(&subscriptions);
+  }
+  const char *services[] = {"pubsub", "tasks", "appcheck"};
+  const char *reasons[] = {
+    "CLI export does not include Pub/Sub broker state; use Test World checkpoints to save and restore topics and subscriptions",
+    "CLI export does not include tasks state (scheduled tasks and in-flight events are not preserved by CLI exports or Test World checkpoints)",
+    "CLI export does not include App Check state (debug token registrations and metrics are not preserved by CLI exports)"
+  };
+  bool omitted[] = {ps != NULL, tasks, appcheck};
+  femu_ps_buf_t warnings;
+  femu_ps_buf_init(&warnings);
+  if (storage) {
+    char report[256];
+    snprintf(report, sizeof(report), "],\"storageOmitted\":{\"noncurrentGenerations\":%zu,\"versionedBuckets\":%zu,"
+             "\"labeledBuckets\":%zu,\"publicReadObjects\":%zu}", lost.noncurrent, lost.versioned, lost.labeled, lost.public_read);
+    femu_ps_buf_str(out, report);
+    size_t values[] = {lost.noncurrent, lost.versioned, lost.labeled, lost.public_read};
+    const char *labels[] = {" noncurrent generation(s)", " bucket(s) with versioning configuration",
+                            " bucket(s) with custom bucket metadata/labels", " publicRead object(s)"};
+    femu_ps_buf_str(&warnings, "\"storage export preserves live objects and uniformBucketLevelAccess only; omitted ");
+    bool separator = false;
+    for (size_t i = 0; i < 4; ++i) {
+      if (!values[i]) continue;
+      if (separator) femu_ps_buf_str(&warnings, ", ");
+      femu_ps_buf_u64(&warnings, values[i]);
+      femu_ps_buf_str(&warnings, labels[i]);
+      separator = true;
+    }
+    femu_ps_buf_str(&warnings, " (use Test World checkpoints to preserve historical generations, bucket settings, and publicRead ACLs)\"");
+  } else femu_ps_buf_str(out, "]");
+  femu_ps_buf_str(out, ",\"omittedServices\":[");
+  comma = false;
+  for (size_t i = 0; i < 3; ++i) {
+    if (!omitted[i]) continue;
+    if (comma) femu_ps_buf_str(out, ",");
+    comma = true;
+    if (warnings.len) {
+      femu_ps_buf_str(&warnings, ",");
+    }
+    femu_ps_buf_str(out, "{\"service\":\"");
+    femu_ps_buf_str(out, services[i]);
+    femu_ps_buf_str(out, "\",\"reason\":\"");
+    femu_ps_buf_str(out, reasons[i]);
+    if (i == 0) {
+      femu_ps_buf_str(out, "\",\"details\":\"");
+      femu_ps_buf_str(out, counts);
+      femu_ps_buf_str(&warnings, "\"pubsub is running (");
+      femu_ps_buf_str(&warnings, counts);
+      femu_ps_buf_str(&warnings, ") and is not included in CLI exports; use Test World checkpoints to preserve local broker state\"");
+    } else {
+      femu_ps_buf_str(&warnings, "\"");
+      femu_ps_buf_str(&warnings, services[i]);
+      femu_ps_buf_str(&warnings, " is running: ");
+      femu_ps_buf_str(&warnings, reasons[i]);
+      femu_ps_buf_str(&warnings, "\"");
+    }
+    femu_ps_buf_str(out, "\"}");
+  }
+  femu_ps_buf_str(out, "],\"warnings\":[");
+  if (warnings.failed) out->failed = true;
+  else femu_ps_buf_bytes(out, warnings.ptr, warnings.len);
+  femu_ps_buf_str(out, "]}");
+  femu_ps_buf_free(&warnings);
+}
+
+static uint16_t run_export(femu_server_t *srv, const femu_http1_req_t *req, femu_ps_buf_t *out) {
+  const femu_hub_export_fn *runner = srv->product_settings[FEMU_HUB_SLOT];
+  if (!runner) {
+    message(out, false, "No running emulators support import/export.");
+    return 400;
+  }
+  /* The product listener dispatches refused framing with zero consumed bytes and closes after the reply. */
+  if (!req->consumed_bytes || req->body.len > FEMU_HUB_BODY_LIMIT || header(req, "transfer-encoding", NULL)) {
+    message(out, false, "the export request body must be at most 65536 bytes");
+    return 413;
+  }
+  femu_ps_buf_t diagnostic;
+  femu_ps_buf_init(&diagnostic);
+  if (!femu_ps_serde_json_check(req->body, &diagnostic)) {
+    char text[512];
+    snprintf(text, sizeof(text), "the export request body is not JSON: %s", diagnostic.ptr ? diagnostic.ptr : "");
+    message(out, false, text);
+    femu_ps_buf_free(&diagnostic);
+    return 400;
+  }
+  femu_ps_buf_free(&diagnostic);
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 4096)) {
+    message(out, false, "out of memory");
+    return 500;
+  }
+  femu_json_val_t root;
+  femu_json_err_t parsed = femu_json_parse_unsigned(req->body, &arena, (femu_json_parse_opts_t){127, false}, &root);
+  if (parsed != FEMU_JSON_OK) {
+    femu_arena_destroy(&arena);
+    message(out, false, parsed == FEMU_JSON_ERR_OOM ? "out of memory" : "the export request body is not JSON: invalid value");
+    return parsed == FEMU_JSON_ERR_OOM ? 500 : 400;
+  }
+  const femu_json_val_t *path = femu_json_object_get(&root, femu_slice_from_cstr("path"));
+  uint16_t status = 400;
+  if (!path || path->kind != FEMU_JSON_STRING) {
+    message(out, false, "the export request has no \"path\"");
+  } else {
+    femu_slice_t s = path->u.str_val;
+    char *dest = malloc(s.len + 1);
+    status = 500;
+    if (!dest) {
+      message(out, false, "out of memory");
+    } else {
+      if (s.len) memcpy(dest, s.ptr, s.len);
+      dest[s.len] = 0;
+      femu_hub_omissions_t lost = {0};
+      const char *why = !s.len ? "cannot resolve the export path: cannot make an empty path absolute" :
+                        !strcmp(dest, "/") ? "the export path has no parent directory" :
+                        memchr(dest, 0, s.len) ? "the export path contains a null byte" : (*runner)(srv, dest, &lost);
+      if (!why) {
+        status = 200;
+        export_report(srv, out, lost);
+      } else {
+        size_t capacity = sizeof("export: : ") + s.len + strlen(why);
+        char *text = malloc(capacity);
+        if (text) snprintf(text, capacity, "export: %s: %s", dest, why);
+        message(out, false, text ? text : why);
+        free(text);
+      }
+      free(dest);
+    }
+  }
+  femu_arena_destroy(&arena);
+  return status;
+}
+
+static const char *preflight_headers(femu_slice_t names) {
+  const char *first = NULL;
+  size_t pos = 0;
+  for (;;) {
+    size_t start = pos;
+    while (pos < names.len && names.ptr[pos] != ',') ++pos;
+    size_t end = pos;
+    while (start < end && (names.ptr[start] == ' ' || names.ptr[start] == '\t')) ++start;
+    while (start < end && (names.ptr[end-1] == ' ' || names.ptr[end-1] == '\t')) --end;
+    const char *p = (const char *)names.ptr + start;
+    const char *name = end-start == 13 && !strncasecmp(p, "authorization", 13) ? "authorization" :
+                       end-start == 12 && !strncasecmp(p, "content-type", 12) ? "content-type" : NULL;
+    if (!name) return NULL;
+    if (first) {
+      if (pos != names.len || !strcmp(first, name)) return NULL;
+      return first[0] == 'a' ? "authorization, content-type" : "content-type, authorization";
+    }
+    if (pos == names.len) return name;
+    first = name;
+    ++pos;
+  }
+}
+
+#define HDR(k,v) (femu_http_header_t){femu_slice_from_cstr(k), femu_slice_from_cstr(v)}
+
+static femu_product_verdict_t respond(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, const femu_http1_req_t *req) {
+  (void)ctx;
+  femu_slice_t origin = {0}, authority = {0}, path = req->path_raw;
+  size_t hosts = header(req, "host", &authority);
+  bool local = header(req, "origin", &origin) != 0;
+  bool browser = local || header(req, "sec-fetch-site", NULL) || header(req, "sec-fetch-dest", NULL) ||
+                 header(req, "referer", NULL) || header(req, "cookie", NULL);
+  bool enable = eq(path, "/functions/enableBackgroundTriggers");
+  bool toggle = enable || eq(path, "/functions/disableBackgroundTriggers");
+  bool export_path = eq(path, "/_admin/export");
+  bool put = toggle && eq(req->method, "PUT"), post = export_path && eq(req->method, "POST");
+  femu_http_header_t headers[6];
+  size_t count = 0;
+  headers[count++] = HDR("cache-control", "no-store");
+  femu_ps_buf_t out;
+  femu_ps_buf_init(&out);
+  uint16_t status = 200;
+  const char *vary = "Origin";
+  if (hosts > 1 || (hosts && !femu_ui_host_is_local(authority))) {
+    status = 403;
+    local = false;
+    message(&out, true, "the Emulator Hub answers loopback Hosts only");
+  } else if (eq(req->method, "OPTIONS")) {
+    femu_slice_t method = {0}, names = {0}, network = {0};
+    const char *wanted = export_path ? "POST" : "PUT";
+    const char *allowed = header(req, "access-control-request-headers", &names) == 1 ? preflight_headers(names) : NULL;
+    size_t networks = header(req, "access-control-request-private-network", &network);
+    if (!toggle && !export_path) {
+      status = 404;
+      local = false;
+      femu_ps_buf_str(&out, "{}");
+    } else if (!local || !allowed || header(req, "access-control-request-method", &method) != 1 || !eq(method, wanted) ||
+               networks > 1 || (networks && !eq(network, "true")) || !fetch_allowed(req)) {
+      status = 403;
+      local = false;
+      message(&out, true, "the Hub mutation preflight was not admitted");
+    } else {
+      status = 204;
+      count = 0;
+      headers[count++] = HDR("access-control-allow-methods", wanted);
+      headers[count++] = HDR("access-control-allow-headers", allowed);
+      if (networks) headers[count++] = HDR("access-control-allow-private-network", "true");
+      vary = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers, Access-Control-Request-Private-Network, Sec-Fetch-Site, Sec-Fetch-Mode";
+    }
+  } else if (femu_hub_requires_token(post, put, browser) && (!authorized(srv, req) || (local && !fetch_allowed(req)))) {
+    status = 403;
+    local = false;
+    message(&out, true, "Hub mutations require the control capability");
+  } else if (post && local) {
+    status = 403;
+    origin = femu_slice_from_cstr("browser");
+    message(&out, false, "Export cannot be triggered by external callers.");
+  } else if (post) {
+    status = run_export(srv, req, &out);
+  } else if (put) {
+    vary = "Origin, Sec-Fetch-Site, Sec-Fetch-Mode";
+    if (!srv->fn_rt) {
+      status = 400;
+      message(&out, true, "The Cloud Functions emulator is not running.");
+    } else {
+      femu_fn_runtime_set_background_triggers(srv->fn_rt, enable);
+      femu_ps_buf_str(&out, enable ? "{\"enabled\":true}" : "{\"enabled\":false}");
+    }
+  } else if (eq(req->method, "GET") && eq(path, "/emulators")) {
+    running(srv, &out);
+  } else if (eq(req->method, "GET") && eq(path, "/")) {
+    char body[512], address[64];
+    unsigned port = srv->bound_product_port[FEMU_HUB_SLOT];
+    snprintf(body, sizeof(body), "{\"host\":\"%s\",\"port\":%u,\"version\":\"" HUB_VERSION "\",\"origins\":[\"http://%s:%u\"],\"pid\":%ld}",
+             host(srv->bind_hosts.hub), port, femu_server_connect_host(srv->bind_hosts.hub, address), port, (long)getpid());
+    femu_ps_buf_str(&out, body);
+  } else {
+    status = 404;
+    femu_ps_buf_t text;
+    femu_ps_buf_init(&text);
+    femu_ps_buf_slice(&text, req->method);
+    femu_ps_buf_str(&text, " ");
+    femu_ps_buf_slice(&text, path);
+    femu_ps_buf_str(&text, " is not a Emulator Hub route");
+    if (!text.failed) message(&out, true, text.ptr);
+    femu_ps_buf_free(&text);
+  }
+  if (local) {
+    headers[count++] = (femu_http_header_t){femu_slice_from_cstr("access-control-allow-origin"), origin};
+    headers[count++] = HDR("vary", vary);
+  }
+  if (out.failed) status = 500;
+  const char *reason = status == 200 ? "OK" : status == 204 ? "No Content" : status == 400 ? "Bad Request" :
+                       status == 403 ? "Forbidden" : status == 404 ? "Not Found" : status == 413 ? "Payload Too Large" : "Internal Server Error";
+  femu_product_reply(srv, conn, status, reason, status == 204 ? NULL : "application/json", headers, count,
+                     femu_slice_from_bytes((const uint8_t *)out.ptr, out.failed ? 0 : out.len), req->keep_alive);
+  femu_ps_buf_free(&out);
+  return FEMU_PRODUCT_REPLIED;
+}
+
+const femu_product_ops_t femu_hub_ops = {.name = "hub", .max_body_bytes = FEMU_HUB_BODY_LIMIT, .on_request = respond};

@@ -112,6 +112,11 @@ bool femu_storage_settings_load_keys(femu_storage_settings_t *s, char *err, size
 /* Lookups (`s` may be `NULL`: every default). */
 bool femu_storage_settings_lists(const femu_storage_settings_t *s, femu_storage_list_t list, femu_slice_t name);
 femu_storage_default_buckets_t femu_storage_settings_default_buckets(const femu_storage_settings_t *s);
+static inline const char *femu_storage_default_suffix(bool strict, const femu_storage_settings_t *settings) {
+  return strict && femu_storage_settings_default_buckets(settings) == FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP
+             ? "firebasestorage.app" : "appspot.com";
+}
+
 /* The configured CORS of `bucket`, or `NULL` when `storage.cors` does not list it. */
 const femu_storage_bucket_cors_t *femu_storage_settings_cors(const femu_storage_settings_t *s, femu_slice_t bucket);
 

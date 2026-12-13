@@ -18,6 +18,8 @@
 
 Each registered translation unit must have a readable diagnostic map with no errors and an empty `TranslationErrors` module. Before any cache lookup, the verifier checks the selected Pulse modules for a matching function definition, rejected contracts and explicit proof escapes. PAL also emits external declarations for functions outside the selection. This check makes no claim about those external implementations. F* checks the selected modules with `--report_assumes error`. The additional checks catch cases where a successful translator and F* exit left a stub or a weaker postcondition in the generated code. They do not establish equivalence of the translator and the C semantics.
 
+`DoctorIO.tla` models the doctor's Node probe and control request with a seven-step budget and a two-unit response limit. It checks that only a loopback resolution can acquire a socket, the buffer stays within the limit, and termination releases the modeled resources. The model assumes each wait consumes budget and cleanup succeeds. OS address resolution, process management, filesystem permissions, monotonic time, and the mapping from these abstract steps to C remain trusted.
+
 PAL and CBMC check that `init --reference` selects reference-only output exactly when neither profile nor Firebase path is explicit and at least one canonical file exists. `CliInit.tla` checks preflight refusal and publication order assuming successful I/O after preflight. The CLI trusts POSIX file operations and terminal I/O. Each file is published atomically, and a failure publishing the second file can leave the first in place. The differential suite compares rendered help, diagnostics and files with fireemu 0.79.3.
 
 ## Milestone 7 (`femu-functions`) and the Verification Cycle
@@ -1073,6 +1075,10 @@ PAL and CBMC verify `femu_auth_password_min_len_ok` (6..=30) and `femu_auth_pass
 ### Firebase listener hosts and peer admission
 
 The PAL contract for `femu_peer_loopback` and the symbolic inputs of `verify_control_port_pick.c` check that IPv4 and mapped IPv4 use the first octet and native IPv6 uses the loopback predicate. The OS socket addresses, libc address conversion and classification macros, JSON parsing, listener selection, route matching and HTTP response construction remain outside this proof. The network-hosts differential suite compares Firebase host validation against Rust and checks remote refusals when the machine has a resolvable non-loopback IPv4 interface.
+
+### Emulator Hub
+
+PAL and F* verify the default-listener, mutation-capability and directory trust decisions in `native/io/femu_hub_policy.h`. The CBMC harness checks all Boolean inputs. `verification/tla/DaemonHub.tla` models trigger toggles, corrupt locator recovery, shutdown and export exchange after staging. The model abstracts file identity, parent trust and atomic publication. The directory policy takes ownership, mode and sticky-parent predicates as inputs. Filesystem metadata, ACLs and the mapping from descriptors to those inputs remain trusted. Socket operations, HTTP parsing, token comparison, JSON serialization, filesystem access and export codecs remain outside these proofs. The seeded differential in `test/differential/daemon_hub.py` compares the public Hub routes, listener inventory, readiness and locator lifetime against Rust 0.79.3. The export cases cover repeat publication, unmanaged files, named databases, TTL sidecars, Storage omissions and early rejection of oversized bodies. TTL coverage concerns the exported project catalog after a TTL field mask update, including inherited index-file policies and whole-second offsets. TTL sweeping and the Admin operation lifecycle are outside this guarantee. The Functions case checks the additional Rust Eventarc listener separately because the native daemon does not serve Eventarc.
 
 ## Logging emulator
 

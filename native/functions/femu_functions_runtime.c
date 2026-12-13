@@ -8,6 +8,8 @@
 #include "femu_functions_pal.h"
 #include "femu_auth_blocking.h"
 #include "femu_functions.h"
+#include "femu_functions_discovery.h"
+#include "femu_storage_config.h"
 #include "femu_fs_segment.h"
 #include "femu_fn_event_format.h"
 #include "femu_fn_clock.h"
@@ -256,7 +258,8 @@ typedef struct rt_auth_pending {
 struct femu_fn_runtime {
   femu_server_t *srv;
   char functions_dir[1024];
-  char runner_script[1024];
+  char runner_script[PATH_MAX];
+  char resolved_node[PATH_MAX];
   char *functions_source;
   char **runner_argv;
   size_t runner_argc;
@@ -892,59 +895,6 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
   rt->worker_pgid = -1;
 }
 
-static bool rt_resolve_node_exe(char *out_path, size_t out_cap) {
-  const char *path_env = getenv("PATH");
-  if (path_env) {
-    const char *p = path_env;
-    while (*p) {
-      const char *colon = strchr(p, ':');
-      size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
-      if (dlen > 0U && dlen + 6U < out_cap) {
-        snprintf(out_path, out_cap, "%.*s/node", (int)dlen, p);
-        if (access(out_path, X_OK) == 0) return true;
-      }
-      if (!colon) break;
-      p = colon + 1;
-    }
-  }
-  static const char *const k_fallbacks[] = {
-      "/opt/homebrew/bin/node",
-      "/usr/local/bin/node",
-      "/usr/bin/node",
-  };
-  for (size_t i = 0U; i < sizeof(k_fallbacks) / sizeof(k_fallbacks[0]); i++) {
-    if (access(k_fallbacks[i], X_OK) == 0) {
-      snprintf(out_path, out_cap, "%s", k_fallbacks[i]);
-      return true;
-    }
-  }
-  return false;
-}
-
-static bool rt_resolve_custom_runner(const femu_fn_runtime_t *rt, char *path, size_t capacity) {
-  const char *program = rt->runner_argv[0];
-  if (program[0] == '\0') return false;
-  if (strchr(program, '/') != NULL) {
-    int size = snprintf(path, capacity, "%s", program);
-    return size >= 0 && (size_t)size < capacity;
-  }
-
-  const char *entry = getenv("PATH");
-  if (entry == NULL) entry = "/usr/bin:/bin";
-  for (;;) {
-    const char *end = strchr(entry, ':');
-    size_t length = end == NULL ? strlen(entry) : (size_t)(end - entry);
-    int size = length >= capacity ? -1 : length == 0U
-                   ? snprintf(path, capacity, "%s/%s", rt->functions_dir, program)
-                   : snprintf(path, capacity, "%s%s%.*s/%s",
-                              entry[0] == '/' ? "" : rt->functions_dir, entry[0] == '/' ? "" : "/",
-                              (int)length, entry, program);
-    if (size >= 0 && (size_t)size < capacity && access(path, X_OK) == 0) return true;
-    if (end == NULL) return false;
-    entry = end + 1;
-  }
-}
-
 static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap) {
   rt_stop_worker(rt);
   if (!rt_fill_random_secret(rt->runner_secret)) {
@@ -954,8 +904,20 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
 
   char executable[PATH_MAX];
   bool custom = rt->runner_argv != NULL;
-  bool resolved = custom ? rt_resolve_custom_runner(rt, executable, sizeof(executable))
-                         : rt_resolve_node_exe(executable, sizeof(executable));
+  bool resolved = false;
+  if (custom) {
+    resolved = femu_resolve_custom_runner(rt->runner_argv[0], rt->functions_dir, executable);
+  } else if (rt->resolved_node[0] != '\0') {
+    strcpy(executable, rt->resolved_node);
+    resolved = true;
+  } else {
+    femu_node_location_t node;
+    resolved = femu_find_worker_node(&node);
+    if (resolved) {
+      strcpy(executable, node.path);
+      strcpy(rt->resolved_node, node.path);
+    }
+  }
   if (!resolved) {
     if (err_buf && err_cap > 0U) {
       snprintf(err_buf, err_cap, "%s", custom ? "functions.runner executable not found in PATH"
@@ -1067,9 +1029,10 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_CLOUD_PROJECT=%s", rt->srv->project_id);
   snprintf(fixed_vars[n_fixed++],
            512U,
-           "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.appspot.com\"}",
+           "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.%s\"}",
            rt->srv->project_id,
-           rt->srv->project_id);
+           rt->srv->project_id,
+           femu_storage_default_suffix(rt_strict(rt), rt->srv->services.storage_settings));
   char host_buf[64];
   if (firestore_port != 0U) {
     const char *h = femu_server_connect_host(rt->srv->bind_hosts.firestore, host_buf);
@@ -1331,8 +1294,9 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
                                     femu_slice_t discovery,
                                     char *err,
                                     size_t err_cap) {
-  char default_bucket[128];
-  snprintf(default_bucket, sizeof(default_bucket), "%s.appspot.com", rt->srv->project_id);
+  char default_bucket[sizeof(rt->srv->project_id) + sizeof(".firebasestorage.app")];
+  snprintf(default_bucket, sizeof(default_bucket), "%s.%s", rt->srv->project_id,
+           femu_storage_default_suffix(rt_strict(rt), rt->srv->services.storage_settings));
   int64_t now = (int64_t)rt_now_virtual_ms(rt);
   bool production = rt->srv->services.profile.functions_task_retry_defaults_production;
   const char *default_zone = rt->srv->scheduler.default_time_zone;
@@ -8279,8 +8243,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
       bool enable = femu_slice_eq(leaf, femu_slice_from_cstr("enableBackgroundTriggers"));
       femu_arena_destroy(&arena);
       if (rt) {
-        rt->outbox.background_triggers_enabled = enable;
-        if (!enable) rt_auth_pending_clear(rt);
+        femu_fn_runtime_set_background_triggers(rt, enable);
       }
       femu_server_send_conn_json(
           rt->srv,
@@ -8527,31 +8490,12 @@ static bool rt_locate_runner_script(const char *override_path, char *out_buf, si
     }
     return false;
   }
-  const char *env_override = getenv("FIREEMU_RUNNER_SCRIPT");
-  if (env_override && env_override[0] != '\0' && access(env_override, R_OK) == 0) {
-    char *rp = realpath(env_override, NULL);
-    if (rp) {
-      snprintf(out_buf, out_cap, "%s", rp);
-      free(rp);
-      return true;
-    }
-  }
-  static const char *const k_candidates[] = {
-      "tools/runner-node/femu_runner.mjs",
-      "../tools/runner-node/femu_runner.mjs",
-      "../../tools/runner-node/femu_runner.mjs",
-  };
-  for (size_t i = 0U; i < sizeof(k_candidates) / sizeof(k_candidates[0]); i++) {
-    if (access(k_candidates[i], R_OK) == 0) {
-      char *rp = realpath(k_candidates[i], NULL);
-      if (rp) {
-        snprintf(out_buf, out_cap, "%s", rp);
-        free(rp);
-        return true;
-      }
-    }
-  }
-  return false;
+  femu_runner_location_t runner;
+  femu_find_runner(&runner);
+  if (!runner.source || strlen(runner.path) >= out_cap)
+    return false;
+  strcpy(out_buf, runner.path);
+  return true;
 }
 
 static bool rt_read_configured_manifest(const char *path, fn_dynbuf_t *text, char *err, size_t err_cap) {
@@ -8781,6 +8725,11 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   srv->services.on_trigger_batch_abort = rt_cb_trigger_batch_abort;
   srv->admission_closed_for_startup = false;
   return rt;
+}
+
+void femu_fn_runtime_set_background_triggers(femu_fn_runtime_t *rt, bool enabled) {
+  rt->outbox.background_triggers_enabled = enabled;
+  if (!enabled) rt_auth_pending_clear(rt);
 }
 
 void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {

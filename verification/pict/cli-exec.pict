@@ -1,0 +1,3 @@
+Alias: exec, emulators:exec
+Form: shell, argv
+Exit: success, failure, signal

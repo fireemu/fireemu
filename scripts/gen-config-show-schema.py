@@ -64,7 +64,6 @@ auth.passwordPolicy
 auth.passwordPolicyOverrides
 daemon.hostingPort
 daemon.eventarcPort
-daemon.hubPort
 daemon.callerTimes
 daemon.authProject
 daemon.authProjectNumbers
@@ -109,7 +108,7 @@ DEFAULTS = {
     "auth.quotaSimulation": {"algorithm": "fixed-window-v1", "defaultQuotaPerHour": 100,
                              "maxTrackedBuckets": 4096, "mode": "off"},
     "daemon.hostingPort": 5000, "daemon.eventarcPort": 9299,
-    "daemon.hubPort": 4400, "daemon.authProject": "demo-app",
+    "daemon.authProject": "demo-app",
     "daemon.authProjectNumbers": {}, "storage.mode": "native", "storage.objectNameNormalization": "preserve",
     "storage.cors": {}, "storage.signedUrlKeys": [], "storage.publicBuckets": [],
     "events.delivery": "exactly-once-test", "events.maxAttempts": 4, "pubsub.projectNumbers": {},

@@ -274,6 +274,7 @@ void femu_rtdb_db_destroy(femu_rtdb_db_t *db);
 const femu_rtdb_tree_t *femu_rtdb_db_tree(const femu_rtdb_db_t *db, femu_slice_t ns);
 /* The namespaces a request reached. */
 size_t femu_rtdb_db_namespace_count(const femu_rtdb_db_t *db);
+femu_slice_t femu_rtdb_db_namespace_at(const femu_rtdb_db_t *db, size_t index);
 
 /* `load_rules`: loads `text` (any bytes) as the rules of `ns`, as `PUT /.settings/rules.json` would. False when the
  * name is not one the router answers, the text does not compile (`*detail`, malloc'ed, is the 400 text the request

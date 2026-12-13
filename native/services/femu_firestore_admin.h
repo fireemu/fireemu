@@ -158,6 +158,22 @@ const char *femu_fs_admin_grpc_pb_to_json(const char *type_url, femu_slice_t pb,
  * unknown or the JSON does not parse as an object. */
 bool femu_fs_admin_grpc_json_to_pb(const char *type_url, femu_slice_t json, femu_arena_t *arena, femu_slice_t *out_pb);
 
+/* Project-specific TTL catalogs include inherited policies after the first project override. */
+typedef struct {
+  char *group, *field;
+  char offset[16];
+} femu_fs_ttl_field_t;
+
+typedef struct femu_fs_ttl_catalog {
+  char project[64], database[64];
+  size_t count;
+  femu_fs_ttl_field_t fields[64];
+  struct femu_fs_ttl_catalog *next;
+} femu_fs_ttl_catalog_t;
+
+bool femu_fs_admin_next_database(const femu_services_t *svc, size_t *cursor, femu_slice_t *database);
+const femu_fs_ttl_catalog_t *femu_fs_admin_ttl_catalogs(const femu_services_t *svc);
+
 /* Loads the composite indexes of a `firestore.indexes.json` (`text`, named `path` in messages) as the configured
  * indexes of `database` in every project (reference `control.rs` `parse_indexes_with_notes`, emulator checks: the
  * shape the reference refuses under either profile). `false` with `err` set. A later load for the same database
