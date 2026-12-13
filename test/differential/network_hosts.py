@@ -43,9 +43,9 @@ def run_show(binary: Path, cfg: dict, workdir: Path) -> tuple[int, dict | None, 
     return 0, filtered, ""
 
 
-def send_host_req(port: int, host_header: str) -> tuple[int, dict]:
+def send_host_req(port: int, host_header: str, path: str = "/health/ready") -> tuple[int, str, dict]:
     raw = (
-        f"GET /health/ready HTTP/1.1\r\n"
+        f"GET {path} HTTP/1.1\r\n"
         f"Host: {host_header}\r\n"
         f"Connection: close\r\n\r\n"
     ).encode("utf-8")
@@ -59,12 +59,18 @@ def send_host_req(port: int, host_header: str) -> tuple[int, dict]:
             chunks.append(d)
     resp = b"".join(chunks).decode("utf-8", errors="replace")
     head, _, body = resp.partition("\r\n\r\n")
-    status = int(head.splitlines()[0].split()[1])
+    lines = head.splitlines()
+    status = int(lines[0].split()[1])
+    ctype = ""
+    for line in lines[1:]:
+        if line.lower().startswith("content-type:"):
+            ctype = line.split(":", 1)[1].strip().lower()
+            break
     parsed = json.loads(body) if body.strip().startswith("{") else {}
-    return status, parsed
+    return status, ctype, parsed
 
 
-def run_live_checks(binary: Path, cfg_base: dict, hosts: list[str], workdir: Path) -> dict[str, tuple[int, str]]:
+def run_live_checks(binary: Path, cfg_base: dict, hosts: list[str], workdir: Path, check_control_and_product: bool = False) -> dict[str, tuple[int, str]]:
     workdir.mkdir(parents=True, exist_ok=True)
     http_port = free_port()
     fs_port = free_port()
@@ -89,9 +95,20 @@ def run_live_checks(binary: Path, cfg_base: dict, hosts: list[str], workdir: Pat
             time.sleep(0.05)
         out = {}
         for h in hosts:
-            st, body = send_host_req(http_port, h)
+            st, ctype, body = send_host_req(http_port, h)
             msg = body.get("error", {}).get("message", "") if st == 403 else "OK"
+            if st == 403 and "application/json" not in ctype:
+                msg = f"BAD_CTYPE:{ctype}:{msg}"
             out[h] = (st, msg)
+        if check_control_and_product:
+            st_c, _, body_c = send_host_req(http_port, "localhost", "/v1/status")
+            code_c = body_c.get("error", {}).get("code", "") if st_c == 403 else "OK"
+            out["__control__"] = (st_c, code_c)
+            st_p, ctype_p, body_p = send_host_req(fs_port, "evil.com", "/v1/projects/demo-net/databases/(default)/documents")
+            msg_p = body_p.get("error", {}).get("message", "") if st_p == 403 else "OK"
+            if st_p == 403 and "application/json" not in ctype_p:
+                msg_p = f"BAD_CTYPE:{ctype_p}:{msg_p}"
+            out["__product_evil__"] = (st_p, msg_p)
         return out
     finally:
         proc.terminate()
@@ -130,9 +147,10 @@ def main() -> int:
                 print(f"CONFIG MISMATCH [{idx}] {cfg}:\n  native={got}\n  ref   ={exp}", file=sys.stderr)
                 return 1
 
-        # 2. Live HTTP/1 Host header guard parity across 3 policies.
+        # 2. Live HTTP/1 Host header guard parity across policies.
         hosts = [
             "localhost:8080",
+            "localhost:000080",
             "sub.localhost",
             "127.0.0.1:8080",
             "[::1]:8080",
@@ -142,27 +160,29 @@ def main() -> int:
             "corp.example",
             "api.corp.example",
             "badcorp.example",
+            "h129.example",
             "evil.com",
             "evil.com:99999",
         ]
+        many_hosts = [f"h{i}.example" for i in range(130)]
         live_policies = [
-            ("default", {"schemaVersion": 1}),
+            ("default", {"schemaVersion": 1}, True),
             ("single_label_and_entries", {
                 "schemaVersion": 1,
                 "network": {
                     "allowNonLoopbackHosts": True,
-                    "allowedHosts": ["App.Example.COM.", ".Corp.Example"],
+                    "allowedHosts": ["App.Example.COM.", ".Corp.Example"] + many_hosts,
                 },
-            }),
-            ("wildcard", {"schemaVersion": 1, "network": {"allowedHosts": ["*"]}}),
+            }, True),
+            ("wildcard", {"schemaVersion": 1, "network": {"allowedHosts": ["*"]}}, False),
         ]
-        for name, cfg in live_policies:
-            got_live = run_live_checks(native, cfg, hosts, tdir / f"live-n-{name}")
-            exp_live = run_live_checks(reference, cfg, hosts, tdir / f"live-r-{name}")
+        for name, cfg, extra in live_policies:
+            got_live = run_live_checks(native, cfg, hosts, tdir / f"live-n-{name}", check_control_and_product=extra)
+            exp_live = run_live_checks(reference, cfg, hosts, tdir / f"live-r-{name}", check_control_and_product=extra)
             if got_live != exp_live:
-                for h in hosts:
-                    if got_live[h] != exp_live[h]:
-                        print(f"LIVE HOST MISMATCH [{name}] host={h}:\n  native={got_live[h]}\n  ref   ={exp_live[h]}", file=sys.stderr)
+                for k in sorted(set(got_live) | set(exp_live)):
+                    if got_live.get(k) != exp_live.get(k):
+                        print(f"LIVE HOST MISMATCH [{name}] key={k}:\n  native={got_live.get(k)}\n  ref   ={exp_live.get(k)}", file=sys.stderr)
                 return 1
 
     print(f"network_hosts: {len(config_cases)} config cases + {len(live_policies) * len(hosts)} live Host checks matched Rust")
