@@ -4681,6 +4681,12 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       return false;
     }
   }
+  if (!femu_auth_seed_providers(&srv->services, &srv->services.auth_store, &srv->scratch_arena)) {
+    fprintf(stderr, "femu_cli up: cannot seed Auth providers\n");
+    femu_server_destroy(srv);
+    return false;
+  }
+  femu_arena_reset_state(&srv->scratch_arena);
 
   if (!femu_event_loop_init(&srv->loop)) {
     femu_server_destroy(srv);

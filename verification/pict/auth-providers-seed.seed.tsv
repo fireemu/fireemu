@@ -1,0 +1,4 @@
+Profile	Oidc	Saml
+strict	one	one
+emulator	empty	null
+strict	null	empty

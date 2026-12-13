@@ -937,24 +937,29 @@ bool femu_auth_restore_authorized_domains_seed(const femu_services_t *svc, femu_
 
 bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t *store) {
   if (!cfg_save_project_flags(store, auth_load_project_config(svc))) return false;
-  femu_slice_t stored;
-  if (!femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &stored)) return true;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return false;
-  auth_sign_in_switches_t current = auth_load_sign_in_switches(svc, &arena);
-  const femu_json_val_t *src_doc = cfg_load_doc(svc, &arena);
-  const femu_json_val_t *src_sim = cj_get(src_doc, "quotaSimulation");
-  bool ok = !arena.allocation_failed;
-  bool perms_changed = current.disabled_user_signup != svc->profile.auth_disable_user_signup ||
-                       current.disabled_user_deletion != svc->profile.auth_disable_user_deletion;
-  if (ok && (perms_changed || src_sim != NULL)) {
-    const femu_json_val_t *doc = cfg_seed_doc_ex(svc, &arena, NULL, false);
-    if (perms_changed) {
-      doc = cfg_write_permissions(&arena, doc, current.disabled_user_signup, current.disabled_user_deletion);
+  bool ok = true;
+  femu_slice_t stored;
+  if (femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &stored)) {
+    auth_sign_in_switches_t current = auth_load_sign_in_switches(svc, &arena);
+    const femu_json_val_t *src_doc = cfg_load_doc(svc, &arena);
+    const femu_json_val_t *src_sim = cj_get(src_doc, "quotaSimulation");
+    ok = !arena.allocation_failed;
+    bool perms_changed = current.disabled_user_signup != svc->profile.auth_disable_user_signup ||
+                         current.disabled_user_deletion != svc->profile.auth_disable_user_deletion;
+    if (ok && (perms_changed || src_sim != NULL)) {
+      const femu_json_val_t *doc = cfg_seed_doc_ex(svc, &arena, NULL, false);
+      if (perms_changed) {
+        doc = cfg_write_permissions(&arena, doc, current.disabled_user_signup, current.disabled_user_deletion);
+      }
+      if (src_sim != NULL) doc = cj_setc(&arena, doc, "quotaSimulation", src_sim);
+      femu_slice_t text = cj_text(&arena, doc);
+      ok = text.ptr != NULL && femu_btree_upsert(store, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
     }
-    if (src_sim != NULL) doc = cj_setc(&arena, doc, "quotaSimulation", src_sim);
-    femu_slice_t text = cj_text(&arena, doc);
-    ok = text.ptr != NULL && femu_btree_upsert(store, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
+  }
+  if (ok && (svc->profile.auth_provider_oidc_present || svc->profile.auth_provider_saml_present)) {
+    ok = femu_auth_seed_providers(svc, store, &arena);
   }
   femu_arena_destroy(&arena);
   return ok;

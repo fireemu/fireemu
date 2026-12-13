@@ -126,6 +126,12 @@ typedef struct {
  * Settings of products this build does not have (Eventarc, Pub/Sub, Realtime Database, Hosting, Cloud Tasks) are
  * kept too, so the capability manifest lists the same development defaults as the reference. */
 typedef struct {
+  femu_slice_t id;
+  femu_slice_t body_json;
+  femu_slice_t show_json;
+} femu_auth_provider_seed_t;
+
+typedef struct {
   femu_profile_kind_t kind;
   bool production_exact;
 
@@ -193,6 +199,12 @@ typedef struct {
   uint64_t auth_quota_sim_max_buckets;
   /* `auth.forwardInboundCredentials` and `auth.blockingFunctions`. */
   bool auth_forward_inbound_credentials;
+  bool auth_provider_oidc_present;
+  const femu_auth_provider_seed_t *auth_provider_oidc_seeds;
+  size_t auth_provider_oidc_count;
+  bool auth_provider_saml_present;
+  const femu_auth_provider_seed_t *auth_provider_saml_seeds;
+  size_t auth_provider_saml_count;
   bool auth_log_action_codes;
   bool rules_denial_log;
   bool auth_blocking_functions_configured;

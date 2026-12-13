@@ -1,0 +1,17 @@
+Profile	Oidc	Saml
+strict	one	one
+emulator	empty	null
+strict	null	empty
+emulator	null	one
+strict	empty	one
+strict	null	null
+strict	null	omit
+emulator	empty	omit
+emulator	one	empty
+emulator	omit	one
+strict	omit	null
+emulator	one	omit
+emulator	empty	empty
+strict	omit	omit
+strict	omit	empty
+strict	one	null
