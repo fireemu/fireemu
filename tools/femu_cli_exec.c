@@ -589,14 +589,18 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
   int status;
   struct timespec until = {0};
   for (;;) {
+    int dstatus;
+    if (*daemon > 0) {
+      pid_t dres = collect(*daemon, &dstatus, WNOHANG);
+      if (dres != 0) {
+        if (dres < 0) perror("error: cannot wait for emulator daemon");
+        else fprintf(stderr, "error: emulator daemon exited unexpectedly with status %d while the command was running\n", status_code(dstatus));
+        *daemon = -1;
+      }
+    }
     pid_t result = collect(child, &status, WNOHANG);
     if (result < 0) return 1;
     if (result == child) break;
-    if (*daemon > 0 && (result = collect(*daemon, &status, WNOHANG)) != 0) {
-      if (result < 0) perror("error: cannot wait for emulator daemon");
-      else fprintf(stderr, "error: emulator daemon exited unexpectedly with status %d while the command was running\n", status_code(status));
-      *daemon = -1;
-    }
     if (forced) {
       kill(target, SIGKILL);
       if (*daemon > 0) kill(*daemon, SIGKILL);
