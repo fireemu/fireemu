@@ -1,0 +1,9 @@
+# PICT model for multi-project unknown-API-key refusal (identity_toolkit.rs:3478-3499).
+Profile: strict, emulator
+DefaultKeys: none, declared
+NamedSession: none, registered
+Route: idtk_signup, securetoken, admin_scoped
+KeyKind: default_key, session_key, unknown_key
+
+IF [DefaultKeys] = "none" THEN [KeyKind] <> "default_key";
+IF [NamedSession] = "none" THEN [KeyKind] <> "session_key";

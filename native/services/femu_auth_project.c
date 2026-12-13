@@ -117,3 +117,12 @@ bool auth_project_api_key_registered(const femu_services_t *svc, femu_slice_t ke
   const femu_session_registry_t *reg = (const femu_session_registry_t *)svc->profile.auth_sessions;
   return reg != NULL && femu_sessions_project_of_api_key(reg, key) != NULL;
 }
+
+bool auth_project_has_named_sessions(const femu_services_t *svc) {
+  const femu_session_registry_t *reg = (const femu_session_registry_t *)svc->profile.auth_sessions;
+  return reg != NULL && femu_sessions_count(reg) > 1U;
+}
+
+bool auth_project_path_has_project(const femu_rest_path_t *rp) {
+  return pj_path_project(rp).ptr != NULL;
+}

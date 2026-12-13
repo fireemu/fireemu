@@ -9,6 +9,7 @@
 #include "femu_auth_artifact_import.h"
 #include "femu_auth_batch_sanity.h"
 #include "femu_auth_email_case.h"
+#include "femu_auth_api_key_policy.h"
 #include "femu_auth_mfa_batch.h"
 #include "femu_auth_mfa_import_display.h"
 #include "femu_auth_query.h"
@@ -9211,12 +9212,19 @@ bool femu_auth_preflight_emulator_api_key(const femu_services_t *svc,
   femu_slice_t key = femu_slice_from_bytes(NULL, 0U);
   bool has_key = auth_resolve_api_key(svc, req, qp, arena, &key);
   if (has_key) {
-    if (svc->profile.auth_api_key_count == 0U) return false;
+    bool in_default = false;
     for (size_t i = 0U; i < svc->profile.auth_api_key_count; i++) {
-      if (femu_slice_eq(svc->profile.auth_api_keys[i], key)) return false;
+      if (femu_slice_eq(svc->profile.auth_api_keys[i], key)) {
+        in_default = true;
+        break;
+      }
     }
-    if (auth_project_api_key_registered(svc, key)) return false;
-    return auth_reply_invalid_api_key(arena, auth_api_service(rp), AUTH_OUT);
+    if (femu_auth_api_key_refused(true, svc->profile.auth_api_key_count > 0U, in_default,
+                                  auth_project_api_key_registered(svc, key), auth_project_has_named_sessions(svc),
+                                  auth_project_path_has_project(rp))) {
+      return auth_reply_invalid_api_key(arena, auth_api_service(rp), AUTH_OUT);
+    }
+    return false;
   }
   return auth_reply_emulator_missing_api_key(arena, AUTH_OUT);
 }
@@ -9270,13 +9278,22 @@ static bool auth_refuse_caller(const femu_services_t *svc,
     }
     return auth_reply_invalid(arena, "INSUFFICIENT_PERMISSION : Only authenticated requests can specify target_project_id.", AUTH_OUT);
   }
-  if (!has_key || svc->profile.auth_api_key_count == 0U) return false;
+  if (!has_key) return false;
+  bool in_default = false;
   for (size_t i = 0U; i < svc->profile.auth_api_key_count; i++) {
-    if (femu_slice_eq(svc->profile.auth_api_keys[i], key)) return false;
+    if (femu_slice_eq(svc->profile.auth_api_keys[i], key)) {
+      in_default = true;
+      break;
+    }
   }
   /* A key a session declared selects that session's project (`api_key_project` 3477-3501); any other key is
-   * refused, never taken for the default project's. */
-  if (auth_project_api_key_registered(svc, key)) return false;
+   * refused when `auth.apiKeys` is declared or when named sessions are registered on a non-scoped route, never
+   * silently routed to the default project. */
+  if (!femu_auth_api_key_refused(true, svc->profile.auth_api_key_count > 0U, in_default,
+                                 auth_project_api_key_registered(svc, key), auth_project_has_named_sessions(svc),
+                                 auth_project_path_has_project(rp))) {
+    return false;
+  }
   if (admin_bypass && svc->profile.kind == FEMU_PROFILE_STRICT &&
       auth_tenant_saml_selector_refusal(req, rp, arena, AUTH_OUT)) return true;
   return auth_reply_invalid_api_key(arena, service, AUTH_OUT);
