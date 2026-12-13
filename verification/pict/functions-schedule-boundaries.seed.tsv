@@ -1,0 +1,8 @@
+Platform	Record	Zone
+gcfv2	valid	undefined
+gcfv2	valid	resetExpression
+unknown	valid	undefined
+gcfv1	false	undefined
+gcfv2	null	undefined
+legacy	valid	undefined
+legacy	empty	undefined

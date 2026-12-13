@@ -74,6 +74,18 @@ exports.emptyZone = onSchedule({schedule: "every 5 minutes", timeZone: ""}, () =
 for (const [name, scheduleTrigger] of [["badRecord", []], ["asyncRecord", Promise.resolve({})]]) {
   exports[name] = Object.assign(() => {}, {__endpoint: {platform: "gcfv2", scheduleTrigger}});
 }
+function boundary(name, platform, record, zone) {
+  const timeZone = zone === "undefined" ? undefined : {
+    value: () => ({[Symbol.for("firebase-functions:ResetValue:Tag")]: true}),
+  };
+  const valid = {schedule: "every 5 minutes", timeZone};
+  const scheduleTrigger = {valid, null: null, false: false, empty: "", zero: 0}[record];
+  const eventTrigger = {eventType: "google.pubsub.topic.publish", resource: "projects/demo-app/topics/foo"};
+  const metadata = platform === "legacy"
+    ? {__trigger: {schedule: scheduleTrigger, eventTrigger}}
+    : {__endpoint: {platform, scheduleTrigger}};
+  exports[name] = Object.assign(() => {}, metadata);
+}
 function define(name, platform, field, kind) {
   const trigger = {schedule: "every 5 minutes", timeZone: "Asia/Tokyo"};
   const original = trigger[field];
@@ -115,6 +127,14 @@ def compare_sdk(root, native, reference, sdk):
             source.append(f'define("{name}", "gcf{generation}", "{field}", "{value}");')
             optional = field == "timeZone" and value in ("absent", "null", "reset")
             (expected if optional or value in ("valid", "expression") else rejected).add(name)
+    with TABLE.with_name("functions-schedule-boundaries.tsv").open(newline="") as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            platform, record, zone = row["Platform"], row["Record"], row["Zone"]
+            name = platform + record + zone
+            source.append(f'boundary("{name}", "{platform}", "{record}", "{zone}");')
+            scheduled = platform != "unknown" and record == "valid" and zone == "undefined"
+            pubsub = platform == "legacy" and record != "valid"
+            (expected if scheduled or pubsub else rejected).add(name)
     (root / "index.cjs").write_text("\n".join(source))
 
     def snapshot(binary, rust):
