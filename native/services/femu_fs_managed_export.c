@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define FEMU_FS_MANAGED_MAX_PARTITIONS 10000U
+
 /* EntityProto v1 / LevelDB log / Managed export layout matching Rust `fireemu-core-export`. */
 
 typedef struct {
@@ -626,6 +628,7 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
   ns_count = uns_count;
 
   size_t part_count = ns_count > 0U ? ns_count : (col_count > 0U ? col_count : 1U);
+  if (part_count > FEMU_FS_MANAGED_MAX_PARTITIONS) return false;
   size_t total_files = 1U + part_count * 2U;
   femu_fs_managed_file_t *files = (femu_fs_managed_file_t *)femu_arena_alloc(arena, total_files * sizeof(*files));
   if (files == NULL) return false;
@@ -858,10 +861,10 @@ femu_fs_import_err_t femu_fs_managed_read_overall(femu_slice_t bytes,
           return FEMU_FS_IMP_MALFORMED;
         }
       }
-      if (count >= 10000U) { *out_err = "too many partitions"; return FEMU_FS_IMP_MALFORMED; }
+      if (count >= FEMU_FS_MANAGED_MAX_PARTITIONS) { *out_err = "too many partitions"; return FEMU_FS_IMP_MALFORMED; }
       if (count == cap) {
         size_t ncap = cap == 0U ? 8U : cap * 2U;
-        if (ncap > 10000U) ncap = 10000U;
+        if (ncap > FEMU_FS_MANAGED_MAX_PARTITIONS) ncap = FEMU_FS_MANAGED_MAX_PARTITIONS;
         femu_fs_overall_entry_t *ne = (femu_fs_overall_entry_t *)femu_arena_alloc(arena, ncap * sizeof(*ne));
         if (ne == NULL) return FEMU_FS_IMP_OOM;
         if (count > 0U) memcpy(ne, entries, count * sizeof(*ne));
