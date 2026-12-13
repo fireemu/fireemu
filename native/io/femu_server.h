@@ -76,6 +76,9 @@ typedef struct {
   bool has_firestore_create_time;
   femu_i128_t firestore_create_time;
   bool require_control_auth; /* Require `Authorization: Bearer <controlToken>` on Control routes */
+  const char *hosting_config;
+  uint16_t hosting_port;
+  bool hosting_port_explicit;
   uint16_t functions_port;   /* Dedicated Cloud Functions HTTP/Callable port (`0` = ephemeral) */
   bool has_functions_seed;
   uint64_t functions_seed;
@@ -199,6 +202,7 @@ typedef struct {
   int fd;
   bool remote_peer;
   bool is_control;
+  size_t hosting_slot;
   bool is_functions_port;
   bool is_storage_port;
   bool paused_fn_proxy;
@@ -297,6 +301,8 @@ typedef struct {
   uint16_t bound_http_port;
   uint16_t bound_firestore_port;
   const char *firestore_index_file; /* Default database path borrowed from the CLI until server teardown, or NULL. */
+  struct femu_hosting *hosting;
+  uint16_t bound_hosting_port;
   uint16_t bound_functions_port;
   uint16_t bound_storage_port; /* `0` while the Storage port is not open */
   femu_bind_hosts_t bind_hosts; /* Configured listener bind hosts (empty = 127.0.0.1). */

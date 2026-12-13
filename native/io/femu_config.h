@@ -39,8 +39,8 @@ typedef struct {
   femu_profile_t profile; /* Includes resolved Eventarc authentication. Credential scopes are validated but not retained. */
 
   femu_slice_t auth_project; /* Owned by auth_arena. The selected ID is validated after alias resolution. */
-  bool has_http_port, has_firestore_port, has_storage_port, has_functions_port;
-  uint16_t http_port, firestore_port, storage_port, functions_port;
+  bool has_http_port, has_firestore_port, has_storage_port, has_functions_port, has_hosting_port;
+  uint16_t http_port, firestore_port, storage_port, functions_port, hosting_port;
   /* `daemon.databasePort` and `daemon.pubsubPort`: naming one also enables that product (reference `config.rs`
    * 5450-5457). */
   bool has_database_port, has_pubsub_port, has_tasks_port, has_hub_port, has_ui_port;

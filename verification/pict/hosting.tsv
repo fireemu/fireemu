@@ -1,0 +1,16 @@
+Clean	Slash	Path
+0	-1	/dir
+1	1	/page.html
+1	0	/page/
+0	0	/page.html
+0	-1	/page/
+0	1	/page
+0	0	/dir/
+1	1	/page/
+1	1	/dir
+1	-1	/page.html
+1	0	/page
+0	-1	/page
+1	0	/dir
+1	1	/dir/
+0	-1	/dir/

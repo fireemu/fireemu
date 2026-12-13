@@ -48,6 +48,7 @@
 #include "femu_wire.h"
 
 #include "test_check.h"
+void test_hosting(void);
 
 static int sign_int(int x) {
   return x < 0 ? -1 : (x > 0 ? 1 : 0);
@@ -28970,6 +28971,7 @@ static void test_cli_doctor(void) {
   X(test_utf8_and_firestore_paths) \
   X(test_order_key_tricky_boundaries) \
   X(test_cow_btree_snapshots_and_splits) \
+  X(test_hosting) \
   X(test_json_codec_and_zero_copy) \
   X(test_crypto_hashes_base64_and_jwt) \
   X(test_crypto_sha1_hotp_base32) \

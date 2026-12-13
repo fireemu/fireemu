@@ -2,6 +2,7 @@
  * `server.rs` and `crates/fireemu/src/ui.rs`. */
 
 #include "femu_ui.h"
+#include "femu_hosting.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -494,7 +495,8 @@ static void build_config(ui_buf_t *b, const femu_server_t *srv, const femu_json_
   buf_putf(b, ",\"firestoreMissingIndexesMode\":\"%s\",", missing_indexes_mode(&srv->services.profile));
   put_addr(b, "functionsAddr", srv->bind_hosts.functions, srv->bound_functions_port, functions);
   buf_putf(b, "\"functionsClockDate\":\"real\",\"functionsConfigured\":%s,\"functionsSource\":null,", functions ? "true" : "false");
-  buf_puts(b, "\"hostingAddr\":null,\"hostingServed\":false,");
+  put_addr(b, "hostingAddr", srv->bind_hosts.hosting, srv->bound_hosting_port, srv->hosting != NULL);
+  buf_puts(b, srv->hosting ? "\"hostingServed\":true," : "\"hostingServed\":false,");
   buf_putf(b, "\"hosts\":{\"allowNonLoopbackHosts\":%s,\"allowed\":[",
            srv->host_policy.single_label ? "true" : "false");
   for (size_t hi = 0U; hi < srv->host_policy.count; hi++) {
@@ -2646,7 +2648,7 @@ static femu_product_verdict_t route_api(femu_server_t *srv, ui_ctx_t *ctx, femu_
   }
   if (femu_slice_eq(rest, femu_slice_from_cstr("hosting"))) {
     if (!method_is(req, "GET")) return answered_error(srv, conn, req, 405U, "METHOD_NOT_ALLOWED");
-    return answered_json(srv, conn, req, 200U, "{\"served\":false}", false);
+    return answered_json(srv, conn, req, 200U, srv->hosting ? srv->hosting->ui : "{\"served\":false}", false);
   }
   if (starts_with(rest, "appcheck/")) return front_app_check(srv, ctx, conn, req, slice_after(rest, 9U));
   if (starts_with(rest, "control/")) return front_control(srv, ctx, conn, req, slice_after(rest, 8U));

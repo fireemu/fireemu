@@ -602,7 +602,7 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
     femu_bind_host_t ignored;
     femu_bind_hosts_t *hosts = &c->out->hosts;
     const struct { const char *name; char *dest; } bindings[] = {
-        {"auth", hosts->auth}, {"firestore", hosts->firestore}, {"functions", hosts->functions},
+        {"auth", hosts->auth}, {"firestore", hosts->firestore}, {"functions", hosts->functions}, {"hosting", hosts->hosting},
         {"storage", hosts->storage}, {"database", hosts->database}, {"pubsub", hosts->pubsub},
         {"tasks", hosts->tasks}, {"eventarc", ignored}, {"hub", hosts->hub}, {"ui", ignored}, {"logging", ignored}};
     for (size_t j = 0; j < sizeof(bindings) / sizeof(bindings[0]); j++) {
@@ -615,6 +615,8 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
       if (!fbj_emulator_port(c, entry, "auth", &c->out->has_http_port, &c->out->http_port)) return false;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("firestore"))) {
       if (!fbj_emulator_port(c, entry, "firestore", &c->out->has_firestore_port, &c->out->firestore_port)) return false;
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("hosting"))) {
+      if (!fbj_emulator_port(c, entry, "hosting", &c->out->has_hosting_port, &c->out->hosting_port)) return false;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("functions"))) {
       if (!fbj_emulator_port(c, entry, "functions", &c->out->has_functions_port, &c->out->functions_port)) return false;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("database"))) {
@@ -724,12 +726,13 @@ bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char 
   } else if (root.kind != FEMU_JSON_OBJECT) {
     ok = fbj_fail(&c, "%s: firebase.json must be an object", label);
   } else {
+    out->has_hosting = fbj_member(&root, "hosting") != NULL;
     ok = fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
          fbj_database(&c, fbj_member(&root, "database")) && fbj_functions(&c, fbj_member(&root, "functions")) &&
          fbj_emulators(&c, fbj_member(&root, "emulators"), allow);
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {
       femu_slice_t key = root.u.object_val.members[i].key;
-      if (femu_slice_eq(key, femu_slice_from_cstr("firestore")) || femu_slice_eq(key, femu_slice_from_cstr("functions")) ||
+      if (femu_slice_eq(key, femu_slice_from_cstr("hosting")) || femu_slice_eq(key, femu_slice_from_cstr("firestore")) || femu_slice_eq(key, femu_slice_from_cstr("functions")) ||
           femu_slice_eq(key, femu_slice_from_cstr("emulators")) || femu_slice_eq(key, femu_slice_from_cstr("storage"))) {
         continue;
       }

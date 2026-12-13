@@ -1197,6 +1197,10 @@ static bool apply_up_config(femu_server_config_t *cfg, up_owned_t *o) {
   const femu_config_t *c = &o->config;
   if (c->has_http_port) cfg->http_port = c->http_port;
   if (c->has_firestore_port) cfg->firestore_port = c->firestore_port;
+  if (c->has_hosting_port) {
+    cfg->hosting_port = c->hosting_port;
+    cfg->hosting_port_explicit = true;
+  }
   if (c->has_functions_port) cfg->functions_port = c->functions_port;
   if (c->has_storage_port) {
     cfg->storage_port_enabled = true;
@@ -1269,6 +1273,8 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
   cfg->hosts = fb->hosts;
   cfg->http_port = femu_config_overlay_port(cfg->http_port, fb->has_http_port, fb->http_port);
   cfg->firestore_port = femu_config_overlay_port(cfg->firestore_port, fb->has_firestore_port, fb->firestore_port);
+  if (fb->has_hosting_port) cfg->hosting_port_explicit = true;
+  cfg->hosting_port = femu_config_overlay_port(cfg->hosting_port, fb->has_hosting_port, fb->hosting_port);
   cfg->functions_port = femu_config_overlay_port(cfg->functions_port, fb->has_functions_port, fb->functions_port);
   femu_profile_kind_t kind = cfg->profile != NULL ? cfg->profile->kind : FEMU_PROFILE_EMULATOR;
   if (!femu_firebase_json_check_profile(&o->firebase_json, kind, err, sizeof(err))) {
@@ -1455,6 +1461,7 @@ static int cmd_up(int argc, char **argv) {
   cfg.functions_date_configured = true;
   cfg.http_port = FEMU_SERVER_DEFAULT_HTTP_PORT;
   cfg.firestore_port = FEMU_SERVER_DEFAULT_FIRESTORE_PORT;
+  cfg.hosting_port = 5000U;
   cfg.functions_port = FEMU_SERVER_DEFAULT_FUNCTIONS_PORT;
   const char *requested_project = NULL;
   femu_product_selection_t selection;
@@ -1552,7 +1559,7 @@ static int cmd_up(int argc, char **argv) {
       free(appcheck_config);
       return 2;
     } else if (strcmp(argv[i], "--firestore-port") == 0 || strcmp(argv[i], "--http-port") == 0 ||
-               strcmp(argv[i], "--auth-port") == 0 || strcmp(argv[i], "--functions-port") == 0 ||
+               strcmp(argv[i], "--auth-port") == 0 || strcmp(argv[i], "--functions-port") == 0 || strcmp(argv[i], "--hosting-port") == 0 ||
                strcmp(argv[i], "--storage-port") == 0) {
       const char *option = argv[i];
       const char *digits = i + 1 < argc ? argv[++i] : "";
@@ -1567,6 +1574,10 @@ static int cmd_up(int argc, char **argv) {
         storage_flag_given = true;
         storage_flag_port = port;
       } else if (strcmp(option, "--firestore-port") == 0) cfg.firestore_port = port;
+      else if (strcmp(option, "--hosting-port") == 0) {
+        cfg.hosting_port = port;
+        cfg.hosting_port_explicit = true;
+      }
       else if (strcmp(option, "--functions-port") == 0) cfg.functions_port = port;
       else cfg.http_port = port;
     } else if (product_id < (size_t)FEMU_PRODUCT_COUNT && i + 1 < argc) {
@@ -1665,7 +1676,9 @@ static int cmd_up(int argc, char **argv) {
   for (size_t i = 0U; i < FEMU_PRODUCT_COUNT; i++) {
     if (selection.named[i]) cfg.extended_appcheck_clock = false;
   }
-  if (selection.hosting) {
+  if ((!selection.given || selection.hosting) && owned.firebase_json.has_hosting)
+    cfg.hosting_config = owned.firebase_json_path;
+  if (selection.hosting && !cfg.hosting_config) {
     fprintf(stderr, "error: --only hosting requires hosting.public in firebase.json\n");
     free(appcheck_config);
     up_owned_free(&owned);
@@ -1741,7 +1754,7 @@ static int cmd_up(int argc, char **argv) {
     for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
       if (product_flag_given[id]) femu_product_port_request_set(&requests[id], true, product_flag_port[id]);
     }
-    bool primary = selection.appcheck_targets != 0U || selection.named[FEMU_PRODUCT_DATABASE] || selection.named[FEMU_PRODUCT_PUBSUB];
+    bool primary = cfg.hosting_config != NULL || selection.appcheck_targets != 0U || selection.named[FEMU_PRODUCT_DATABASE] || selection.named[FEMU_PRODUCT_PUBSUB];
     if (!femu_only_startable(primary, selection.named[FEMU_PRODUCT_TASKS], requests[FEMU_PRODUCT_TASKS].configured)) {
       fprintf(stderr, "error: No emulators to start: Eventarc and Cloud Tasks are support emulators and a standalone --only selection must name a configured emulators.eventarc or emulators.tasks entry\n");
       free(appcheck_config);

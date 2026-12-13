@@ -143,6 +143,9 @@ typedef struct {
   bool client_keep_alive;
   bool req_is_head;
   femu_conn_t *client_conn;
+  femu_fn_send_head_t send_head;
+  char *rewrite_path;
+  bool rewrite_options;
   char client_origin[256];
   size_t client_origin_len;
   char function_name[128];
@@ -773,6 +776,7 @@ static void rt_proxy_close_slot(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px)
     femu_fd_close_safe(&px->fd);
   }
   free(px->req_buf);
+  free(px->rewrite_path);
   free(px->resp_buf);
   memset(px, 0, sizeof(*px));
   px->fd = -1;
@@ -2514,6 +2518,22 @@ static void rt_strict_default_content_type(femu_fn_runtime_t *rt, femu_fn_http_p
   if (!px->streaming) px->framed_total_len += add;
 }
 
+/* Keep offsets in the original runner buffer even when the outgoing head changes length. */
+static void rt_relay_http(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, size_t from, size_t end, bool close_after) {
+  femu_conn_t *c = px->client_conn;
+  if (!from && px->send_head) {
+    if (!px->header_end || px->header_end > end ||
+        !px->send_head(rt->srv, c, px->rewrite_path, px->rewrite_options, px->status_code,
+                       femu_slice_from_bytes(px->resp_buf, px->header_end))) {
+      (void)femu_server_send_conn_raw(rt->srv, c, NULL, 0U, true);
+      return;
+    }
+    from = px->header_end;
+  }
+  if (end > from || close_after)
+    (void)femu_server_send_conn_raw(rt->srv, c, px->resp_buf + from, end - from, close_after);
+}
+
 static void rt_complete_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px) {
   char outcome[32];
   snprintf(outcome, sizeof(outcome), "http %u", (unsigned)px->status_code);
@@ -2526,7 +2546,7 @@ static void rt_complete_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *
   size_t from = px->relayed_len < wire_len ? px->relayed_len : wire_len; /* What a stream already relayed */
   if (c && c->active) {
     c->paused_fn_proxy = false;
-    (void)femu_server_send_conn_raw(rt->srv, c, px->resp_buf + from, wire_len - from, close_after);
+    rt_relay_http(rt, px, from, wire_len, close_after);
     femu_server_resume_conn(rt->srv, c);
   }
   rt_proxy_close_slot(rt, px);
@@ -2726,7 +2746,7 @@ static void rt_pump_stream(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, bool
   if (px->resp_len > px->relayed_len && c && c->active) {
     size_t from = px->relayed_len;
     px->relayed_len = px->resp_len;
-    (void)femu_server_send_conn_raw(rt->srv, c, px->resp_buf + from, px->resp_len - from, false);
+    rt_relay_http(rt, px, from, px->resp_len, false);
   }
 }
 
@@ -3110,6 +3130,32 @@ static bool rt_peer_address(const femu_conn_t *c, char *out, size_t cap) {
 void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
                                                  femu_conn_t *client_conn,
                                                  const femu_http1_req_t *req) {
+  femu_fn_runtime_handle_rewrite(rt, client_conn, req, NULL, NULL);
+}
+
+static void rt_route_missing(femu_fn_runtime_t *rt, femu_conn_t *c, const femu_http1_req_t *req,
+                             const char *path, femu_fn_send_head_t send_head, const char *type,
+                             const char *body, size_t len) {
+  if (!send_head) {
+    rt_send_http_text(rt, c, 404U, "Not Found", type, body, len, req->keep_alive);
+    return;
+  }
+  femu_arena_t tmp;
+  femu_slice_t wire;
+  if (!femu_arena_init(&tmp, len + 512U)) return;
+  if (femu_http1_format_response(&tmp, 404U, "Not Found", type, NULL, 0U,
+                                 femu_slice_from_bytes((const uint8_t *)body, len), req->keep_alive, &wire) &&
+      send_head(rt->srv, c, path, rt_hdr_ieq(req->method, "OPTIONS"), 404U,
+                femu_slice_from_bytes(wire.ptr, wire.len - len))) {
+    (void)femu_server_send_conn_raw(rt->srv, c, (const uint8_t *)body, len, !req->keep_alive);
+  } else {
+    (void)femu_server_send_conn_raw(rt->srv, c, NULL, 0U, true);
+  }
+  femu_arena_destroy(&tmp);
+}
+
+void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_conn,
+                                    const femu_http1_req_t *req, const char *path, femu_fn_send_head_t send_head) {
   bool ka = req->keep_alive;
   /* The `Origin` a reply echoes: every field joined with `, `, as Node hands them to the SDK's CORS middleware
    * (reference functions `http.rs` `function_origin`). Nothing is refused here; a set longer than the buffer (the
@@ -3148,14 +3194,12 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
     (void)rt_wait_for_hello(rt, 5000ULL, NULL, 0U);
   }
   if (!rt->hello_received || rt->worker_http_port == 0U) {
-    femu_server_send_conn_json_cors(
-        rt->srv,
-        client_conn,
-        404U,
-        "Not Found",
-        origin_val,
-        "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\",\"message\":\"no HTTP functions active\"}}",
-        ka);
+    static const char missing[] = "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\",\"message\":\"no HTTP functions active\"}}";
+    if (send_head) {
+      rt_route_missing(rt, client_conn, req, path, send_head, "application/json", missing, sizeof(missing) - 1U);
+    } else {
+      femu_server_send_conn_json_cors(rt->srv, client_conn, 404U, "Not Found", origin_val, missing, ka);
+    }
     return;
   }
 
@@ -3168,7 +3212,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
   femu_slice_t route_function;
   if (!rt_split_function_route(req->path_raw, &route_project, &route_region, &route_function) ||
       !rt_slice_eq_cstr(route_project, rt->srv->project_id)) {
-    rt_send_http_text(rt, client_conn, 404U, "Not Found", "text/plain; charset=utf-8", "Not Found", 9U, ka);
+    rt_route_missing(rt, client_conn, req, path, send_head, "text/plain; charset=utf-8", "Not Found", 9U);
     return;
   }
   const femu_fn_def_t *def = rt_find_http_def(&rt->registry, route_region, route_function);
@@ -3185,8 +3229,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
       femu_server_send_conn_json(
           rt->srv, client_conn, 500U, "Internal Server Error", "{\"error\":\"OOM\"}", ka);
     } else {
-      rt_send_http_text(
-          rt, client_conn, 404U, "Not Found", "text/html; charset=utf-8", sentence.buf, sentence.len, ka);
+      rt_route_missing(rt, client_conn, req, path, send_head, "text/html; charset=utf-8", sentence.buf, sentence.len);
     }
     fn_db_free(&sentence);
     return;
@@ -3562,7 +3605,12 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
   px->req_len = ureq.len;
   px->req_pos = 0U;
 
-  if (!femu_event_loop_add(&rt->srv->loop, ufd, FEMU_EV_READ | FEMU_EV_WRITE, px)) {
+  px->send_head = send_head;
+  px->rewrite_options = is_preflight;
+  if (send_head) px->rewrite_path = strdup(path);
+  if ((send_head && !px->rewrite_path) ||
+      !femu_event_loop_add(&rt->srv->loop, ufd, FEMU_EV_READ | FEMU_EV_WRITE, px)) {
+    free(px->rewrite_path);
     free(px->req_buf);
     memset(px, 0, sizeof(*px));
     px->fd = -1;

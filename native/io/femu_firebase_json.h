@@ -60,6 +60,7 @@ typedef struct {
   femu_firebase_storage_entry_t storage[FEMU_STORAGE_RULE_TARGETS];
   size_t database_count;
   femu_firebase_json_database_t databases[FEMU_FIREBASE_JSON_MAX_DATABASES];
+  bool has_hosting;
   char functions_source[FEMU_FIREBASE_JSON_MAX_PATH]; /* empty: no `functions` section */
   /* Each emulator entry records its presence separately from an explicit port. */
   bool has_database, has_database_port;
@@ -67,8 +68,8 @@ typedef struct {
   bool has_tasks, has_tasks_port;
   bool has_storage, has_storage_port;
   bool has_hub, has_ui, has_hub_port, has_ui_port, has_ui_enabled, ui_enabled;
-  bool has_http_port, has_firestore_port, has_functions_port;
-  uint16_t http_port, firestore_port, functions_port;
+  bool has_http_port, has_firestore_port, has_functions_port, has_hosting_port;
+  uint16_t http_port, firestore_port, functions_port, hosting_port;
   uint16_t database_port, pubsub_port, tasks_port, storage_port, hub_port, ui_port;
 } femu_firebase_json_t;
 
