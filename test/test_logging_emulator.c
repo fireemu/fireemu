@@ -1,8 +1,46 @@
 #include "femu_logging_emulator.h"
 #include "femu_event_loop.h"
-#include "femu_fn_clock.h"
+#include "femu_functions_control_test.h"
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static void log_test_worker_frames(void) {
+  femu_server_t *srv = calloc(1, sizeof(*srv));
+  CHECK(srv);
+  femu_log_bus_t *bus = srv->services.logging = femu_log_create();
+  CHECK(bus);
+  const char prefix[] = "{\"type\":\"log\",\"level\":\"info\",\"message\":\"a\",\"functionName\":\"f\",\"user\":true,\"fields\":{\"x\":\"";
+  /* Display, level, message, function and empty field encoding cost 20 bytes. */
+  size_t limit = 1024U * 1024U - 20U;
+  char *frame = malloc(sizeof(prefix) + limit + 4);
+  CHECK(frame);
+  memcpy(frame, prefix, sizeof(prefix) - 1);
+  char *value = frame + sizeof(prefix) - 1;
+  memset(value, 'x', limit + 1);
+  strcpy(value + limit + 1, "\"}}");
+  femu_vclock_init_frozen(&srv->clock, femu_i128_from_sec_nanos(-1, 999999999), false);
+  femu_fn_test_log_frame(srv, femu_slice_from_cstr(frame));
+  femu_log_subscription_t *sub = femu_log_subscribe(bus);
+  CHECK(sub);
+  char *json = femu_log_next(sub);
+  CHECK(json && !strcmp(json, "{\"data\":{\"metadata\":{\"emulator\":{\"name\":\"functions\"}}},\"level\":\"warning\",\"message\":\"[runner log truncated: byte limit]\",\"timestamp\":0}"));
+  free(json);
+  strcpy(value + limit, "\"}}");
+  femu_vclock_init_frozen(&srv->clock, femu_i128_from_sec_nanos(-1, 999000000), false);
+  femu_fn_test_log_frame(srv, femu_slice_from_cstr(frame));
+  json = femu_log_next(sub);
+  CHECK(json && strlen(json) > limit && strstr(json, "\"message\":\"a\",\"timestamp\":-1}"));
+  free(json);
+  free(frame);
+  femu_log_unsubscribe(sub);
+  femu_log_destroy(bus);
+  free(srv);
+}
+#endif
 
 static FEMU_TEST_NOINLINE void test_logging_emulator(void) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  log_test_worker_frames();
+#endif
   femu_arena_t a;
   CHECK(femu_arena_init(&a, 1024));
   femu_json_val_t fields;
@@ -175,9 +213,9 @@ static FEMU_TEST_NOINLINE void test_logging_websocket(void) {
     close(pair[1]);
   }
   fclose(table);
-  for (size_t i = 0; i < 3; i++) {
-    char bad[] = "GET / HTTP/1.1\r\nX-Test: a!b\r\nUpgrade: websocket\r\nSec-WebSocket-Key: test\r\n\r\n";
-    *strchr(bad, '!') = "\0\r\n"[i];
+  for (size_t i = 0; i < 6; i++) {
+    char bad[] = "GET /path HTTP/1.1\r\nX-Test: a!b\r\nUpgrade: websocket\r\nSec-WebSocket-Key: test\r\n\r\n";
+    *(i < 3 ? strchr(bad, '!') : strchr(bad, 'p')) = "\0\r\n"[i % 3];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
     CHECK(write(pair[0], bad, sizeof(bad) - 1) == (ssize_t)sizeof(bad) - 1);
     CHECK(shutdown(pair[0], SHUT_WR) == 0);
@@ -213,7 +251,7 @@ static FEMU_TEST_NOINLINE void test_logging_websocket(void) {
     close(pair[0]);
   }
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
-  femu_log_input_t in = {"info", femu_slice_from_cstr("old"), rt_i128_to_epoch_ms(femu_i128_from_sec_nanos(-1, 999999999)), NULL, NULL, false, NULL};
+  femu_log_input_t in = {"info", femu_slice_from_cstr("old"), -1, NULL, NULL, false, NULL};
   femu_log_publish(bus, &in);
   log_test_client_t client = {bus, pair[1], -1};
   pthread_t thread;

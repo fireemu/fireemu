@@ -64,17 +64,17 @@ static void retain(femu_worker_logs_t *logs, femu_slice_t display, femu_slice_t 
   logs->next_cursor++;
 }
 
-void femu_worker_logs_structured(femu_worker_logs_t *logs, femu_slice_t level, femu_slice_t message,
+femu_slice_t femu_worker_logs_structured(femu_worker_logs_t *logs, femu_slice_t level, femu_slice_t message,
                                 femu_slice_t function, femu_slice_t invocation, size_t fields_bytes) {
   size_t display_len = level.len + 1U + message.len + (invocation.ptr != NULL ? invocation.len + 1U : 0U);
-  size_t accounted = display_len + level.len + message.len + function.len + invocation.len + fields_bytes;
-  if (accounted > WORKER_LOG_ENTRY_BYTES) {
+  size_t accounted = display_len + level.len + message.len + function.len + invocation.len;
+  if (fields_bytes > WORKER_LOG_ENTRY_BYTES || accounted > WORKER_LOG_ENTRY_BYTES - fields_bytes) {
     femu_slice_t marker = femu_slice_from_cstr(k_entry_cut);
     retain(logs, marker, (femu_slice_t){0}, (femu_slice_t){0}, marker.len * 2U + 9U, true);
-    return;
+    return marker;
   }
   char *line = malloc(display_len);
-  if (line == NULL) return;
+  if (line == NULL) return (femu_slice_t){0};
   size_t used = 0U;
   (void)append_metadata(line, &used, level);
   line[used++] = ' ';
@@ -83,8 +83,9 @@ void femu_worker_logs_structured(femu_worker_logs_t *logs, femu_slice_t level, f
     line[used++] = ' ';
   }
   (void)append_metadata(line, &used, message);
-  retain(logs, femu_slice_from_bytes((const uint8_t *)line, display_len), function, invocation, accounted, false);
+  retain(logs, femu_slice_from_bytes((const uint8_t *)line, display_len), function, invocation, accounted + fields_bytes, false);
   free(line);
+  return (femu_slice_t){0};
 }
 
 /* An ill-formed UTF-8 sequence consumes its valid prefix, as from_utf8_lossy does. */

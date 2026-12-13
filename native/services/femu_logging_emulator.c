@@ -442,7 +442,7 @@ static bool accept_key(const char *key, char out[29]) {
 static bool upgrade(client_t *c, char *head, size_t len) {
   if (memchr(head, 0, len)) goto malformed;
   char *line = strstr(head, "\r\n");
-  if (!line) goto malformed;
+  if (!line || strpbrk(head, "\r\n") != line) goto malformed;
   *line = 0;
   char *space = strchr(head, ' ');
   if (!space || !strchr(space + 1, ' ')) goto malformed;
