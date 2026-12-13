@@ -19813,6 +19813,12 @@ static void check_pipeline_transactions(void) {
   CHECK(femu_json_parse(body, &arena, &reply) == FEMU_JSON_OK && reply.kind == FEMU_JSON_ARRAY && reply.u.array_val.count == 1U);
   const femu_json_val_t *token = femu_json_object_get(&reply.u.array_val.items[0], femu_slice_from_cstr("transaction"));
   CHECK(token && token->kind == FEMU_JSON_STRING && token->u.str_val.len > 0U && token->u.str_val.len < 128U);
+  /* A reserved collection fails in the query engine after obtaining the snapshot. */
+  static const char reserved[] = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/.\"}]}]}},";
+  snprintf(request, sizeof(request), "%s\"transaction\":\"%.*s\",\"autoCommitTransaction\":true}", reserved,
+           (int)token->u.str_val.len, (const char *)token->u.str_val.ptr);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 400U);
+  CHECK(svc.txs[0].state == FEMU_TX_SLOT_ACTIVE_RW);
   snprintf(request, sizeof(request), "%s\"transaction\":\"%.*s\",\"autoCommitTransaction\":true}", source,
            (int)token->u.str_val.len, (const char *)token->u.str_val.ptr);
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
@@ -19822,6 +19828,9 @@ static void check_pipeline_transactions(void) {
   snprintf(request, sizeof(request), "%s\"new_transaction\":{\"read_only\":{}},\"auto_commit_transaction\":\"true\"}", source);
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
   CHECK(!fsc_has(body, "\"transaction\"") && svc.txs[1].state == FEMU_TX_SLOT_TERMINATED);
+  snprintf(request, sizeof(request), "%s\"newTransaction\":{},\"autoCommitTransaction\":true}", reserved);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 400U);
+  CHECK(svc.txs[2].state == FEMU_TX_SLOT_ROLLED_BACK && !svc.txs[2].snapshot_pinned);
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);
@@ -20120,6 +20129,15 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_batch(void) {
     size_t batches = 0U; const char *cursor = (const char *)body.ptr;
     while ((cursor = strstr(cursor, "\"executionTime\"")) != NULL) { batches++; cursor++; }
     CHECK(batches == (strcmp(size, "Large") == 0 && strcmp(count, "Two") == 0 ? 2U : 1U));
+    if (batches == 2U) {
+      char transactional[512];
+      snprintf(transactional, sizeof(transactional), "{\"newTransaction\":{},%s", request + 1);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", transactional, &body) == 200U);
+      femu_json_val_t reply;
+      CHECK(femu_json_parse(body, &arena, &reply) == FEMU_JSON_OK && reply.kind == FEMU_JSON_ARRAY && reply.u.array_val.count == 2U);
+      CHECK(femu_json_object_get(&reply.u.array_val.items[0], femu_slice_from_cstr("transaction")) != NULL);
+      CHECK(femu_json_object_get(&reply.u.array_val.items[1], femu_slice_from_cstr("transaction")) == NULL);
+    }
     femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); free(input); rows++;
   }
   CHECK(fclose(matrix) == 0 && rows == 7U);
