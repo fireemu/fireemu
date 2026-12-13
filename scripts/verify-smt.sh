@@ -90,10 +90,19 @@ schedule_smt() {
 }
 
 FEMU_SUMMARY_RE='^smt-summary:'
+# Use PulseEquiv (direct LLVM IR equivalence + F*-verified LRAT proofs) for SIMD scan kernels when installed
+# (12 checked proofs in ~4s cold / <0.3s cached vs ~55s for hand-written Z3 `verify_simd_equiv.smt2`).
+pequiv_root=${FEMU_PEQUIV_ROOT:-$HOME/work/pulse-equiv}
+if [ "${FEMU_NO_PEQUIV:-0}" != "1" ] && [ -f "$pequiv_root/tools/pequiv-suite.py" ] && [ -x "$pequiv_root/build/pair-checker" ] && [ -f "verification/pequiv.json" ]; then
+  echo "[smt] Running PulseEquiv SIMD suite (verification/pequiv.json) ..."
+  python3 "$pequiv_root/tools/pequiv-suite.py" verification/pequiv.json \
+    --cache-dir build/pequiv-cache --report build/pequiv-report.json --markdown build/pequiv-summary.md
+else
+  schedule_smt "verification/smt/verify_simd_equiv.smt2" 5
+fi
 # 重い順に並べる（先に投入したジョブほど早く走り始める）。
 schedule_smt "verification/smt/verify_number_order_equiv.smt2" 6
 schedule_smt "verification/smt/verify_fs_exact_sum.smt2" 3
-schedule_smt "verification/smt/verify_simd_equiv.smt2" 5
 schedule_smt "verification/smt/verify_crypto_equiv.smt2" 4
 schedule_smt "verification/smt/verify_clock_wire_equiv.smt2" 4
 schedule_smt "verification/smt/verify_re2_cel_equiv.smt2" 5
