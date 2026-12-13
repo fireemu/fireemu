@@ -1357,6 +1357,7 @@ static int cmd_up(int argc, char **argv) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   femu_profile_t default_profile = {0};
+  femu_profile_init(&default_profile);
   femu_profile_set(&default_profile, FEMU_PROFILE_STRICT);
   femu_profile_set_production_exact(&default_profile, false);
   cfg.profile = &default_profile;

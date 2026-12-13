@@ -11631,6 +11631,21 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     (void)femu_sbuf_puts(&lb, "&oobCode=");
     (void)femu_sbuf_put(&lb, oob_code.ptr, oob_code.len);
     (void)femu_sbuf_puts(&lb, "&apiKey=fake-api-key");
+    const femu_json_val_t *jcont = femu_json_object_get(&jb, femu_slice_from_cstr("continueUrl"));
+    if (jcont != NULL && jcont->kind == FEMU_JSON_STRING && jcont->u.str_val.len > 0U) {
+      (void)femu_sbuf_puts(&lb, "&continueUrl=");
+      static const char kHex[] = "0123456789ABCDEF";
+      for (size_t ci = 0U; ci < jcont->u.str_val.len; ci++) {
+        uint8_t b = jcont->u.str_val.ptr[ci];
+        if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+            b == '-' || b == '_' || b == '.' || b == '~') {
+          (void)femu_sbuf_put_byte(&lb, b);
+        } else {
+          char esc[3] = {'%', kHex[b >> 4U], kHex[b & 0x0FU]};
+          (void)femu_sbuf_put(&lb, esc, 3U);
+        }
+      }
+    }
     femu_slice_t oob_link;
     if (!femu_sbuf_finish_arena(&lb, &oob_link)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -11689,7 +11704,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     svc->next_oob_seq = seq + 1ULL;
-    if (svc->auth_log_action_codes_active) {
+    if (svc->auth_log_action_codes_active && !want_link) {
       if (kind_id == 1U) {
         fprintf(stdout, "  auth: To reset the password for %.*s, follow this link: %.*s&newPassword=NEW_PASSWORD_HERE\n",
                 (int)email.len, (const char *)email.ptr, (int)oob_link.len, (const char *)oob_link.ptr);

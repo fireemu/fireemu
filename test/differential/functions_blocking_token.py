@@ -21,6 +21,7 @@ ERROR_CASES = [
     ("abt_bad_str", {"profile": "strict", "functions": {"authBlockingToken": "signed"}}),
     ("abt_prod_emu", {"profile": "emulator", "functions": {"authBlockingToken": "production"}}),
     ("abt_before_iso", {"profile": "strict", "functions": {"authBlockingToken": "signed", "isolation": "bad"}}),
+    ("abt_before_unserved", {"profile": "strict", "functions": {"authBlockingToken": "signed", "unservedTriggers": "bad"}}),
     ("log_str", {"profile": "strict", "auth": {"logActionCodes": "no"}}),
     ("log_int", {"profile": "emulator", "auth": {"logActionCodes": 0}}),
     ("log_null", {"profile": "strict", "auth": {"logActionCodes": None}}),
@@ -93,27 +94,29 @@ def http_json(port: int, method: str, path: str, body: dict | None = None) -> tu
     return resp.status, json.loads(data.decode())
 
 
-def probe_action_code_logging(binary: Path, log_setting: bool | None, quiet: bool, workdir: Path) -> dict:
+def probe_action_code_logging(binary: Path, log_setting: bool | None, quiet: bool, workdir: Path, no_config: bool = False) -> dict:
     workdir.mkdir()
-    cfg: dict = {"schemaVersion": 1, "profile": "strict"}
-    if log_setting is not None:
-        cfg["auth"] = {"logActionCodes": log_setting}
-    cfg_path = workdir / "fireemu.json"
-    cfg_path.write_text(json.dumps(cfg))
+    args = [
+        str(binary), "up", "--only", "auth", "--project", PROJECT,
+        "--owner-stdin", "--ready-file", str(workdir / "ready.json"),
+        "--http-port", "0",
+    ]
+    if not no_config:
+        cfg: dict = {"schemaVersion": 1, "profile": "strict"}
+        if log_setting is not None:
+            cfg["auth"] = {"logActionCodes": log_setting}
+        cfg_path = workdir / "fireemu.json"
+        cfg_path.write_text(json.dumps(cfg))
+        args += ["--config", str(cfg_path)]
     ready = workdir / "ready.json"
     out_log = workdir / "stdout.log"
     err_log = workdir / "stderr.log"
-    args = [
-        str(binary), "up", "--only", "auth", "--project", PROJECT,
-        "--config", str(cfg_path), "--owner-stdin", "--ready-file", str(ready),
-        "--http-port", "0",
-    ]
     if quiet:
         args += ["--log-verbosity", "quiet"]
     with out_log.open("w") as sout, err_log.open("w") as serr:
         proc = subprocess.Popen(args, cwd=workdir, stdin=subprocess.PIPE, stdout=sout, stderr=serr)
         try:
-            info = wait_ready(ready, proc, f"{binary.name} log={log_setting} quiet={quiet}")
+            info = wait_ready(ready, proc, f"{binary.name} log={log_setting} quiet={quiet} no_cfg={no_config}")
             port = int(info["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
             st1, _ = http_json(port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=fake", {
                 "requestType": "EMAIL_SIGNIN",
@@ -121,6 +124,22 @@ def probe_action_code_logging(binary: Path, log_setting: bool | None, quiet: boo
                 "continueUrl": "http://localhost/finish",
             })
             assert st1 == 200, (binary.name, st1)
+            # Admin returnOobLink=true must NOT log to stdout
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            raw = json.dumps({
+                "requestType": "EMAIL_SIGNIN",
+                "email": "admin-only@example.com",
+                "continueUrl": "http://localhost/admin",
+                "returnOobLink": True,
+            }).encode()
+            conn.request("POST", f"/identitytoolkit.googleapis.com/v1/projects/{PROJECT}/accounts:sendOobCode", raw, {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer owner",
+            })
+            resp = conn.getresponse()
+            _ = resp.read()
+            conn.close()
+            assert resp.status == 200, (binary.name, resp.status)
             st2, _ = http_json(port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode?key=fake", {
                 "phoneNumber": "+15550101234",
             })
@@ -141,9 +160,13 @@ def probe_action_code_logging(binary: Path, log_setting: bool | None, quiet: boo
                 proc.wait()
     stdout_text = out_log.read_text()
     has_email_log = "To sign in as alice@example.com, follow this link:" in stdout_text
+    has_continue = "continueUrl=http%3A%2F%2Flocalhost%2Ffinish" in stdout_text
+    has_admin_log = "admin-only@example.com" in stdout_text
     has_phone_log = "To verify the phone number +15550101234, use the code " in stdout_text
     return {
         "has_email_log": has_email_log,
+        "has_continue": has_continue,
+        "has_admin_log": has_admin_log,
         "has_phone_log": has_phone_log,
         "oob_count": len(oobs.get("oobCodes", [])),
         "vcode_count": len(vcodes.get("verificationCodes", [])),
@@ -171,12 +194,12 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="abt-log-") as tmp:
         root = Path(tmp)
-        for idx, (setting, quiet) in enumerate([(None, False), (False, False), (True, True)]):
-            got = probe_action_code_logging(native, setting, quiet, root / f"nat-{idx}")
-            want = probe_action_code_logging(reference, setting, quiet, root / f"rust-{idx}")
-            assert got == want, ((setting, quiet), "\nNATIVE:", got, "\nRUST:", want)
+        for idx, (setting, quiet, no_cfg) in enumerate([(None, False, True), (None, False, False), (False, False, False), (True, True, False)]):
+            got = probe_action_code_logging(native, setting, quiet, root / f"nat-{idx}", no_config=no_cfg)
+            want = probe_action_code_logging(reference, setting, quiet, root / f"rust-{idx}", no_config=no_cfg)
+            assert got == want, ((setting, quiet, no_cfg), "\nNATIVE:", got, "\nRUST:", want)
 
-    print(f"functions.authBlockingToken & auth.logActionCodes ({len(ERROR_CASES)} error cases, 3 runtime logging cases) and {len(rows)} PICT rows matched Rust")
+    print(f"functions.authBlockingToken & auth.logActionCodes ({len(ERROR_CASES)} error cases, 4 runtime logging cases) and {len(rows)} PICT rows matched Rust")
 
 
 if __name__ == "__main__":

@@ -3747,12 +3747,25 @@ static bool rt_cb_auth_blocking(void *ctx,
                  "\"iss\":\"https://securetoken.google.com/%s\","
                  "\"iat\":%" PRId64 ",\"exp\":%" PRId64 ","
                  "\"event_id\":\"fireemu-blocking-%" PRIu64 "\","
-                 "\"event_type\":\"%s\",\"user_record\":",
+                 "\"event_type\":\"%s\","
+                 "\"user_agent\":\"fireemu\",\"ip_address\":\"127.0.0.1\",\"locale\":\"und\"",
                  def->region, rt->srv->project_id, def->name, rt->srv->project_id, iat, exp, seq, ev_name);
     if (user_record_json.len > 0U) {
+      femu_arena_t ua;
+      if (femu_arena_init(&ua, user_record_json.len + 256U)) {
+        femu_json_val_t uval;
+        if (femu_json_parse(user_record_json, &ua, &uval) == FEMU_JSON_OK && uval.kind == FEMU_JSON_OBJECT) {
+          const femu_json_val_t *uid = femu_json_object_get(&uval, femu_slice_from_cstr("uid"));
+          if (uid != NULL && uid->kind == FEMU_JSON_STRING && uid->u.str_val.len > 0U) {
+            fn_db_puts(&claims, ",\"sub\":\"");
+            fn_db_append(&claims, (const char *)uid->u.str_val.ptr, uid->u.str_val.len);
+            fn_db_puts(&claims, "\"");
+          }
+        }
+        femu_arena_destroy(&ua);
+      }
+      fn_db_puts(&claims, ",\"user_record\":");
       fn_db_append(&claims, (const char *)user_record_json.ptr, user_record_json.len);
-    } else {
-      fn_db_puts(&claims, "{}");
     }
     fn_db_puts(&claims, ",\"event_context\":");
     fn_db_append(&claims, ctx_buf.buf, ctx_buf.len);

@@ -1067,16 +1067,6 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
         !read_path(c, "functions.manifest", manifest, c->cfg->functions_manifest)) return false;
     c->cfg->has_functions_manifest = true;
   }
-  const femu_json_val_t *runner = member(f, "runner");
-  if (runner != NULL && !read_functions_runner(c, runner)) return false;
-  const femu_json_val_t *unserved = member(f, "unservedTriggers");
-  if (unserved) {
-    if (unserved->kind == FEMU_JSON_STRING && femu_slice_eq(unserved->u.str_val, femu_slice_from_cstr("report"))) {
-      p->functions_report_unserved = true;
-    } else if (unserved->kind != FEMU_JSON_STRING || !femu_slice_eq(unserved->u.str_val, femu_slice_from_cstr("refuse"))) {
-      return cfg_fail(c, "functions.unservedTriggers must be \"refuse\" or \"report\"");
-    }
-  }
   const femu_json_val_t *abt = member(f, "authBlockingToken");
   if (abt != NULL) {
     bool prod = abt->kind == FEMU_JSON_STRING && femu_slice_eq(abt->u.str_val, femu_slice_from_cstr("production"));
@@ -1089,6 +1079,16 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
     p->functions_auth_blocking_token_production = prod;
     p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_AUTH_BLOCKING_TOKEN;
+  }
+  const femu_json_val_t *runner = member(f, "runner");
+  if (runner != NULL && !read_functions_runner(c, runner)) return false;
+  const femu_json_val_t *unserved = member(f, "unservedTriggers");
+  if (unserved) {
+    if (unserved->kind == FEMU_JSON_STRING && femu_slice_eq(unserved->u.str_val, femu_slice_from_cstr("report"))) {
+      p->functions_report_unserved = true;
+    } else if (unserved->kind != FEMU_JSON_STRING || !femu_slice_eq(unserved->u.str_val, femu_slice_from_cstr("refuse"))) {
+      return cfg_fail(c, "functions.unservedTriggers must be \"refuse\" or \"report\"");
+    }
   }
   const femu_json_val_t *isolation = member(f, "isolation");
   if (isolation != NULL) {

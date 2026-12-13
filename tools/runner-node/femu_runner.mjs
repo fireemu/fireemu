@@ -2159,7 +2159,14 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
             if (parts.length >= 2) {
               const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
               user = claims.user_record;
-              context = claims.event_context || {};
+              context = {
+                ...(claims.event_id ? { eventId: claims.event_id } : {}),
+                ...(claims.event_type ? { eventType: claims.event_type } : {}),
+                ...(claims.locale ? { locale: claims.locale } : {}),
+                ...(claims.ip_address ? { ipAddress: claims.ip_address } : {}),
+                ...(claims.user_agent ? { userAgent: claims.user_agent } : {}),
+                ...(claims.event_context || {}),
+              };
             }
           }
           const target = typeof fn.run === "function" ? fn.run : fn;
