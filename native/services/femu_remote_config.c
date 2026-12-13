@@ -1,5 +1,6 @@
 #include "femu_remote_config.h"
 #include "femu_services_internal.h"
+#include "femu_crypto.h"
 #include <ctype.h>
 #include <math.h>
 #include <strings.h>
@@ -28,6 +29,23 @@ void femu_rc_clear(femu_rc_store_t *stores[2]) {
 void femu_rc_destroy(femu_server_t *srv) {
   femu_rc_clear(srv->remote_config);
   for (size_t i = 0; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) femu_rc_clear(srv->rc_snapshots[i]);
+}
+
+femu_rc_store_t *femu_rc_get_store(femu_server_t *srv, bool server) {
+  if (srv->remote_config[server]) return srv->remote_config[server];
+  uint8_t id[16];
+  if (!femu_crypto_random_bytes(id, sizeof(id))) return NULL;
+  femu_rc_store_t *store = calloc(1, sizeof(*store));
+  if (!store) return NULL;
+  for (size_t i = 0; i < sizeof(id); i++) snprintf(store->id + 2*i, 3, "%02x", id[i]);
+  srv->remote_config[server] = store;
+  return store;
+}
+
+/* Even an unpublished template needs a stable identity across restores. */
+bool femu_rc_save(femu_rc_store_t *dst[2], femu_server_t *srv) {
+  return femu_rc_get_store(srv, false) && femu_rc_get_store(srv, true) &&
+         femu_rc_copy(dst, srv->remote_config);
 }
 
 /* Published versions are immutable. Each snapshot owns a private ring and shares the version arenas. */
@@ -166,7 +184,9 @@ const char *femu_rc_validate_fields(femu_rc_version_t *v, char *message, size_t 
         if (use && use->kind != FEMU_JSON_BOOL) FAIL("parameter \"%.*s\" useInAppDefault must be a boolean", RC_FMT(key));
         if (value && value->kind != FEMU_JSON_STRING) {
           femu_slice_t wire;
-          if (!g && !j && femu_json_write(value, &v->arena, &wire) == FEMU_JSON_OK) {
+          bool scalar = value->kind == FEMU_JSON_BOOL || value->kind == FEMU_JSON_INT64 ||
+                        value->kind == FEMU_JSON_UINT64 || value->kind == FEMU_JSON_DOUBLE;
+          if (!g && !j && scalar && femu_json_write(value, &v->arena, &wire) == FEMU_JSON_OK) {
             snprintf(field, 128, "remote_config.parameters[%zu].value.default_value.value", i);
             FAIL("Invalid value at '%s' (TYPE_STRING), %.*s", field, RC_FMT(wire));
           }
@@ -303,6 +323,33 @@ static bool percent(femu_slice_t *s, femu_slice_t instance) {
   return take(s, "between") && micro(s, &lo) && take(s, "and") && micro(s, &hi) && at > lo && at <= hi;
 }
 
+/* Unicode White_Space in UTF-8, matching Rust str::trim for numeric signals. */
+static size_t signal_space_width(const uint8_t *text, size_t len, size_t at) {
+  uint8_t b = text[at];
+  if ((b >= 0x09U && b <= 0x0DU) || b == 0x20U) return 1U;
+  if (b == 0xC2U && len - at >= 2U && (text[at + 1U] == 0x85U || text[at + 1U] == 0xA0U)) return 2U;
+  if (len - at < 3U) return 0U;
+  uint8_t c = text[at + 1U], d = text[at + 2U];
+  if (b == 0xE1U && c == 0x9AU && d == 0x80U) return 3U;                             /* U+1680 */
+  if (b == 0xE2U && c == 0x80U && ((d >= 0x80U && d <= 0x8AU) || d == 0xA8U || d == 0xA9U || d == 0xAFU)) return 3U;
+  if (b == 0xE2U && c == 0x81U && d == 0x9FU) return 3U;                             /* U+205F */
+  if (b == 0xE3U && c == 0x80U && d == 0x80U) return 3U;                             /* U+3000 */
+  return 0U;
+}
+
+static femu_slice_t trim_numeric_signal(femu_slice_t s) {
+  size_t start = 0, width;
+  while (start < s.len && (width = signal_space_width(s.ptr, s.len, start))) start += width;
+  skip(&s, start);
+  while (s.len) {
+    size_t at = s.len - 1;
+    while (at && (s.ptr[at] & 0xc0) == 0x80) at--;
+    if (signal_space_width(s.ptr, s.len, at) != s.len - at) break;
+    s.len = at;
+  }
+  return s;
+}
+
 static bool signal_matches(femu_slice_t *s, rc_json_t *signals, femu_arena_t *arena) {
   femu_slice_t key, target;
   if (!take(s, "app") || !take(s, ".") || !take(s, "customSignal") || !take(s, "[") ||
@@ -332,8 +379,7 @@ static bool signal_matches(femu_slice_t *s, rc_json_t *signals, femu_arena_t *ar
   while (digits < s->len && isdigit(s->ptr[digits])) digits++;
   target = femu_slice_from_bytes(s->ptr, digits);
   skip(s, digits);
-  while (actual.len && isspace(actual.ptr[0])) skip(&actual, 1);
-  while (actual.len && isspace(actual.ptr[actual.len-1])) actual.len--;
+  actual = trim_numeric_signal(actual);
   double x, y;
   if (op == 6 || !numeric(actual, &x) || !numeric(target, &y)) return false;
   return (bool[]){x <= y, x >= y, x == y, x != y, x < y, x > y}[op];

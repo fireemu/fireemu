@@ -18,9 +18,34 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
     CHECK(femu_rc_dispatch(srv, &req, true, false, &reply)); CHECK(reply.status == status_); \
   } while (0)
 #define RC_HAS(s) CHECK(strstr((const char *)reply.body.ptr, s) != NULL)
+  femu_rc_store_t *initial[2] = {0};
+  CHECK(femu_rc_save(initial, srv));
+  const char *server = "/v1/projects/p/namespaces/firebase-server/remoteConfig";
+  RC_RUN("GET", server, "", "", 200);
+  femu_slice_t initial_tag = reply.tag;
+  CHECK(initial_tag.len);
+  RC_RUN("GET", base, "", "", 200);
+  for (unsigned ns = 0; ns < 2; ns++) {
+    CHECK(initial[ns] && initial[ns]->id[0] && !strcmp(initial[ns]->id, srv->remote_config[ns]->id));
+  }
+  CHECK(femu_rc_copy(srv->remote_config, initial));
+  femu_rc_clear(initial);
+  RC_RUN("GET", server, "", "", 200);
+  CHECK(femu_slice_eq(initial_tag, reply.tag));
   RC_RUN("GET", base, "", "", 200);
   CHECK(!reply.tag.len);
   RC_RUN("PUT", base, "", doc, 400);
+  RC_RUN("PUT", base, "", "{\"parameters\":{\"flag\":{\"defaultValue\":{\"value\":[]}}}}", 400);
+  RC_HAS("parameter value must be a string");
+  CHECK(!strstr((const char *)reply.body.ptr, "fieldViolations"));
+  RC_RUN("PUT", base, "", "{\"parameters\":{\"flag\":{\"defaultValue\":{\"value\":{}}}}}", 400);
+  RC_HAS("parameter value must be a string");
+  RC_RUN("PUT", base, "", "{\"parameters\":{\"flag\":{\"defaultValue\":{\"value\":5}}}}", 400);
+  RC_HAS("TYPE_STRING");
+  RC_HAS("fieldViolations");
+  RC_RUN("PUT", base, "", "{\"parameters\":{\"flag\":{\"defaultValue\":{\"value\":true}}}}", 400);
+  RC_HAS("TYPE_STRING");
+  RC_HAS("fieldViolations");
   const char *bad_type = "{\"parameters\":{\"flag\":{\"conditionalValues\":[]}}}";
   RC_RUN("PUT", base, "", bad_type, 400);
   RC_HAS("INVALID_ARGUMENT");
@@ -91,6 +116,10 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   RC_RUN("PUT", base, "", "{\"conditions\":[{\"name\":\"a\",\"expression\":\"app.customSignal['age'] >= 5\"}],\"parameters\":{\"x\":{\"conditionalValues\":{\"a\":{\"value\":\"hit\"}}}}}", 200);
   RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"customSignals\":{\"age\":\" 5 \"}}", 200);
   RC_HAS("hit");
+  femu_slice_t numeric_tag = reply.tag;
+  RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"customSignals\":{\"age\":\"\\u00a05\\u3000\"}}", 200);
+  CHECK(femu_slice_eq(numeric_tag, reply.tag));
+  RC_HAS("hit");
   RC_RUN("PUT", "/v1/projects/p/namespaces/firebase-server/remoteConfig", "", "{}", 200);
   CHECK(femu_rc_copy(srv->remote_config,saved));
   femu_rc_clear(saved);
@@ -114,6 +143,8 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   strcpy(srv->services.profile.remote_update_user[0],"test@example.org");
   RC_RUN("PUT", base, "", signals, 200);
   RC_HAS("test@example.org");
+  RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"customSignals\":{\"k\":\"\\u00a0yes\\u3000\"}}", 200);
+  CHECK(!strstr((const char *)reply.body.ptr, "hit"));
   RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"customSignals\":{\"k\":\"yes\"}}", 200);
   RC_HAS("\"x\": \"hit\"");
   req.headers[1] = (femu_http_header_t){femu_slice_from_cstr("if-none-match"), reply.tag};

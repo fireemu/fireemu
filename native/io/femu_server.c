@@ -1554,7 +1554,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       return;
     }
     femu_rc_store_t *saved[2] = {0};
-    if (!femu_rc_copy(saved, srv->remote_config) ||
+    if (!femu_rc_save(saved, srv) ||
         femu_services_checkpoint(&srv->services, jname->u.str_val) != FEMU_STORE_OK) {
       femu_rc_clear(saved);
       send_http1_json(srv, c, 500U, "Internal Server Error",

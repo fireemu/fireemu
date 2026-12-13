@@ -1149,15 +1149,8 @@ bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool auth
     snprintf(message,sizeof(message),"[VALIDATION_ERROR]: template_id field value %.*s unrecognized.",RC_FMT(ns));
     return invalid(&r,message);
   }
-  if (!srv->remote_config[r.server]) {
-    uint8_t id[16];
-    if (!femu_crypto_random_bytes(id,sizeof(id))) return internal(&r);
-    femu_rc_store_t *store = calloc(1,sizeof(*store));
-    if (!store) return internal(&r);
-    for (size_t i = 0; i < sizeof(id); i++) snprintf(store->id + 2*i,3,"%02x",id[i]);
-    srv->remote_config[r.server] = store;
-  }
-  r.store = srv->remote_config[r.server];
+  r.store = femu_rc_get_store(srv, r.server);
+  if (!r.store) return internal(&r);
   femu_rc_version_t *head = femu_rc_find(r.store,r.store->head);
   rc_json_t *doc = head ? &head->root : NULL;
   if (client) return fetch(&r,doc,femu_slice_from_cstr(srv->project_id));
