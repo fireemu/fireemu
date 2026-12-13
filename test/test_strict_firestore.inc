@@ -673,7 +673,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_token_acceptance(void) {
           {"Bearer abc", 401U, false, kOauth},
       };
       for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        uint16_t want = strict ? cases[i].strict_status : (cases[i].emulator_ok ? 200U : 401U);
+        /* When strict==0 && exact==1, auth_allow_unsigned_id_tokens is false so emulator profile also refuses
+         * unverified/mock tokens with 401 (matching Rust jwt.rs mock_fallback). */
+        uint16_t want = strict ? cases[i].strict_status
+                               : ((exact ? (cases[i].strict_status == 200U) : cases[i].emulator_ok) ? 200U : 401U);
         uint16_t got = sf_get_authz(&c, FSC_DOCS "/c/a", cases[i].authz, &rb);
         if (got != want) fprintf(stderr, "token acceptance: strict %d exact %d case %zu answered %u\n", strict, exact, i, got);
         CHECK(got == want);
@@ -682,9 +685,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_token_acceptance(void) {
       }
       /* gRPC answers the same refusals. */
       const char *msg = NULL;
-      CHECK(sf_grpc_get(&c, sf_id_token(&c, kTyp, e2, "exp"), FSC_NAME "/c/a", &msg) == (strict ? 16U : 0U));
+      CHECK(sf_grpc_get(&c, sf_id_token(&c, kTyp, e2, "exp"), FSC_NAME "/c/a", &msg) == ((strict || exact) ? 16U : 0U));
       if (strict) CHECK(msg != NULL && strcmp(msg, kExpired) == 0);
-      CHECK(sf_grpc_get(&c, sf_id_token(&c, kTyp, "", "iat"), FSC_NAME "/c/a", &msg) == (strict ? 7U : 0U));
+      CHECK(sf_grpc_get(&c, sf_id_token(&c, kTyp, "", "iat"), FSC_NAME "/c/a", &msg) == (strict ? 7U : (exact ? 16U : 0U)));
       CHECK(sf_grpc_get(&c, sf_id_token(&c, kTyp, "", ""), FSC_NAME "/c/a", &msg) == 0U);
       /* A Listen stream keeps its caller's token: a sync after a write is judged as that caller, not anonymously. */
       CHECK(femu_services_set_rules(&c.svc,

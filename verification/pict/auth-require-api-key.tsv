@@ -6,8 +6,8 @@ emulator	true	identitytoolkit	auth_header
 emulator	false	identitytoolkit	none
 strict	true	identitytoolkit	none
 strict	true	securetoken	none
-strict	false	securetoken	api_key
+emulator	unset	identitytoolkit	none
+strict	unset	securetoken	api_key
 strict	unset	securetoken	auth_header
-emulator	unset	identitytoolkit	api_key
-emulator	unset	securetoken	none
-emulator	false	securetoken	auth_header
+strict	false	securetoken	auth_header
+emulator	false	securetoken	api_key
