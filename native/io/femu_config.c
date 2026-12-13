@@ -2154,12 +2154,23 @@ static void toml_skip_spaces(toml_t *t) {
   while (t->pos < t->len && (t->s[t->pos] == ' ' || t->s[t->pos] == '\t')) t->pos++;
 }
 
+static bool toml_comment(toml_t *t) {
+  if (toml_peek(t, 0U) != '#') return true;
+  t->pos++;
+  while (t->pos < t->len) {
+    uint8_t ch = t->s[t->pos];
+    if (ch == '\n' || ch == '\r') break;
+    if (!femu_toml_comment_byte(ch))
+      return toml_fail_at(t, t->pos, "invalid comment character, expected printable characters");
+    t->pos++;
+  }
+  return true;
+}
+
 /* Spaces, a comment, and then the end of the line (or of the document). */
 static bool toml_end_of_line(toml_t *t) {
   toml_skip_spaces(t);
-  if (toml_peek(t, 0U) == '#') {
-    while (t->pos < t->len && t->s[t->pos] != '\n') t->pos++;
-  }
+  if (!toml_comment(t)) return false;
   if (toml_peek(t, 0U) == '\r' && toml_peek(t, 1U) == '\n') t->pos++;
   if (t->pos < t->len && t->s[t->pos] != '\n') return toml_fail_at(t, t->pos, "expected the end of the line");
   if (t->pos < t->len) t->pos++;
@@ -2173,19 +2184,12 @@ static bool toml_line_break(toml_t *t) {
 }
 
 /* Spaces, newlines and comments inside arrays and inline tables. */
-static void toml_skip_blank(toml_t *t) {
-  for (;;) {
+static bool toml_skip_blank(toml_t *t) {
+  do {
     toml_skip_spaces(t);
-    int ch = toml_peek(t, 0U);
-    if (ch == '#') {
-      do {
-        t->pos++;
-        ch = toml_peek(t, 0U);
-      } while (ch != -1 && ch != '\n' && ch != '\r');
-    } else if (!toml_line_break(t)) {
-      return;
-    }
-  }
+    if (!toml_comment(t)) return false;
+  } while (toml_line_break(t));
+  return true;
 }
 
 static int hex_value(uint8_t ch) {
@@ -2400,14 +2404,14 @@ static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const femu_slice_t *
 static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth);
 static bool toml_serialize(const toml_node_t *table, toml_buf_t *out);
 
-/* An inline table on one line, serialized at once (it cannot be extended later). */
+/* An inline table is serialized at once (it cannot be extended later). */
 static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
   t->pos++;
   toml_node_t *root = node_new(t, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
   if (root == NULL) return toml_fail_at(t, t->pos, "out of memory");
   for (;;) {
     size_t after_separator = t->pos;
-    toml_skip_blank(t);
+    if (!toml_skip_blank(t)) return false;
     if (toml_peek(t, 0U) == '}') {
       t->pos++;
       return toml_serialize(root, out);
@@ -2417,10 +2421,10 @@ static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
     femu_slice_t parts[TOML_MAX_KEY_PARTS];
     size_t count = 0U;
     if (!toml_key(t, parts, &count)) return false;
-    toml_skip_blank(t);
+    if (!toml_skip_blank(t)) return false;
     if (toml_peek(t, 0U) != '=') return toml_fail_at(t, t->pos, "expected =");
     t->pos++;
-    toml_skip_blank(t);
+    if (!toml_skip_blank(t)) return false;
     toml_buf_t value = {NULL, 0U, 0U, false};
     if (!toml_value(t, &value, depth)) {
       free(value.buf);
@@ -2444,7 +2448,7 @@ static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
     free(value.buf);
     if (!ok) return false;
     size_t after_value = t->pos;
-    toml_skip_blank(t);
+    if (!toml_skip_blank(t)) return false;
     int ch = toml_peek(t, 0U);
     if (ch == -1) return toml_fail_at(t, after_value, "unclosed inline table, expected `}`");
     if (ch == ',') t->pos++;
@@ -2457,7 +2461,7 @@ static bool toml_array(toml_t *t, toml_buf_t *out, uint32_t depth) {
   tb_puts(out, "[");
   bool first = true;
   for (;;) {
-    toml_skip_blank(t);
+    if (!toml_skip_blank(t)) return false;
     if (t->pos >= t->len) return toml_fail_at(t, t->pos, "unterminated array");
     if (t->s[t->pos] == ']') {
       t->pos++;
@@ -2467,7 +2471,7 @@ static bool toml_array(toml_t *t, toml_buf_t *out, uint32_t depth) {
     if (!first) tb_puts(out, ",");
     first = false;
     if (!toml_value(t, out, depth)) return false;
-    toml_skip_blank(t);
+    if (!toml_skip_blank(t)) return false;
     if (t->pos >= t->len) return toml_fail_at(t, t->pos, "unterminated array");
     if (t->s[t->pos] == ',') {
       t->pos++;

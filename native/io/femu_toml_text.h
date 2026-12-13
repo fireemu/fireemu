@@ -2,6 +2,7 @@
 #define FEMU_TOML_TEXT_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include "pal.h"
 
@@ -26,6 +27,13 @@ static inline size_t femu_toml_escape_digits(uint8_t marker)
   if (marker == 'x') return 2U;
   if (marker == 'u') return 4U;
   return marker == 'U' ? 8U : 0U;
+}
+
+/* The document is UTF-8. Line endings are consumed separately from the comment body. */
+static inline bool femu_toml_comment_byte(uint8_t byte)
+  _ensures(return == (byte == 9 || (byte >= 32 && byte != 127)))
+{
+  return byte == '\t' || (byte >= 32U && byte != 127U);
 }
 
 /* A lone carriage return cannot separate entries in an array or inline table. */

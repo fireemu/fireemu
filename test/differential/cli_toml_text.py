@@ -76,10 +76,23 @@ def verify_inline(path, native, rust):
             assert outcome(cli, path, "appCheck.enabled")[:2] == (1, b""), (cli, text)
 
 
+def verify_comments(path, native, rust):
+    placements = ("#{}\nappCheck.enabled=true", "appCheck.enabled=true #{}",
+                  "appCheck={{enabled=true, #{}\n}}", "appCheck={{enabled #{}\n= true}}",
+                  "appCheck={{enabled= #{}\ntrue}}", 'functions.runner=["node", #{}\n"server.js"]')
+    for layout in placements:
+        for code in (*range(1, 32), 32, 35, 126, 127, 128, 0x3042):
+            path.write_bytes(("schemaVersion=1\n" + layout.format(chr(code)) + "\n").encode())
+            expected, actual = (outcome(cli, path, "appCheck.enabled") for cli in (rust, native))
+            assert expected == actual, (layout, code, expected, actual)
+            assert expected[0] == int((code < 32 and code not in (9, 10, 13)) or code == 127), (layout, code, expected)
+
+
 def main(native, rust):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "settings.toml"
         verify_inline(path, native, rust)
+        verify_comments(path, native, rust)
         for count, (text, valid) in enumerate(cases(), start=1):
             path.write_bytes(("schemaVersion = 1\n[functions]\nrunner = [\"node\", " + text + "]\n").encode())
             expected, actual = (outcome(cli, path, "functions.runner") for cli in (rust, native))

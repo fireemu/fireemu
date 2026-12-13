@@ -2,6 +2,7 @@
 #include "../../native/io/femu_toml_text.h"
 
 void proof_toml_text(size_t length, uint8_t quote, uint8_t next) {
+  assert(femu_toml_comment_byte(quote) == (quote == '\t' || (quote > 31U && quote != 127U)));
   size_t digits = femu_toml_escape_digits(quote);
   assert((digits == 2U) == (quote == 'x'));
   assert((digits == 4U) == (quote == 'u'));
