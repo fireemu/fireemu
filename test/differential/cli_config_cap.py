@@ -172,8 +172,8 @@ def main(native, rust):
             check("config", "lint", "--firebase-json", fb.name)
             check("capabilities", "--firebase-json", fb.name)
         for section in ["rewrites", "headers"]:
-            for bad_re in ["*", "a{no}", "{2}"]:
-                fb.write_text(json.dumps({"hosting": {"public": "x", section: [{"regex": bad_re}]}}))
+            for re_pat in ["*", "a{no}", "{2}", "a{}", r"\({2}", r"\|{2}"]:
+                fb.write_text(json.dumps({"hosting": {"public": "x", section: [{"regex": re_pat}]}}))
                 check("config", "lint", "--firebase-json", fb.name, "--deny-skipped-services")
         fb.write_text('{"hosting":{"source":"."}}')
         for args in [[], ["--only", "auth"], ["--only", "hosting"], ["--json", "--deny-skipped-services"]]:

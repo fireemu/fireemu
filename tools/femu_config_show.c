@@ -1408,18 +1408,27 @@ static const char *hosting_site(const femu_json_val_t *site, char *message, size
         size_t brace_pos = 0;
         {
           bool in_class = false;
+          bool has_atom = false;
           for (size_t k = 0; k < pattern.len; ++k) {
             uint8_t ch = pattern.ptr[k];
             if (ch == '\\') {
               if (k + 1U < pattern.len) ++k;
+              if (!in_class) has_atom = true;
               continue;
             }
             if (in_class) {
-              if (ch == ']') in_class = false;
+              if (ch == ']') {
+                in_class = false;
+                has_atom = true;
+              }
               continue;
             }
             if (ch == '[') {
               in_class = true;
+              continue;
+            }
+            if (ch == '(' || ch == '|') {
+              has_atom = false;
               continue;
             }
             if (ch == '{') {
@@ -1435,7 +1444,7 @@ static const char *hosting_site(const femu_json_val_t *site, char *message, size
                 if (p < pattern.len && pattern.ptr[p] == '}') valid = true;
               }
               if (!valid) {
-                if (p < pattern.len && pattern.ptr[p] != '}') {
+                if (p < pattern.len && (d1 == 0U || pattern.ptr[p] != '}')) {
                   brace_pos = p;
                   brace_err = "repetition quantifier expects a valid decimal";
                 } else {
@@ -1444,13 +1453,15 @@ static const char *hosting_site(const femu_json_val_t *site, char *message, size
                 }
                 break;
               }
-              if (k == 0U || pattern.ptr[k - 1U] == '(' || pattern.ptr[k - 1U] == '|') {
+              if (!has_atom) {
                 brace_pos = k;
                 brace_err = "repetition operator missing expression";
                 break;
               }
               k = p;
+              continue;
             }
+            has_atom = true;
           }
         }
         if (brace_err) {
