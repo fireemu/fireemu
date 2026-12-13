@@ -957,7 +957,7 @@ For a non-versioned strict GCS list with a glob, the continuation token bounds o
 
 ### Missing nested field removals
 
-A successful child edit replaces its entry array, including removal of the final key. When a deletion leaves the array unchanged, the caller can retain its parent. The CBMC no-allocation harness starts after the parent lookup with an empty child and two path components. It asserts that no call to the allocator is reachable and that the edit succeeds. The harness does not verify the lookup through a populated value union. A REST service test checks equal arena consumption for 64 missing leaf and missing parent removals. REST and gRPC comparisons exercise populated maps, repeated removals and sort order.
+A successful child edit replaces its entry array, including removal of the final key. When a deletion leaves the array unchanged, the caller can retain its parent. The CBMC no-allocation harness starts after the parent lookup with two path components and either an empty child or one sibling key. It checks successful deletion without allocation, preservation of the parent and exactly one comparison for the populated child. CBMC 6.11 loses key bytes across the value union. The harness asserts that the comparison receives the address of the fixture key and calls the production comparator through that original address. The parent lookup and the indirect load of key bytes through the union remain outside this proof. A REST service test checks equal arena consumption for 64 missing leaf and missing parent removals. REST and gRPC comparisons exercise populated maps, repeated removals and sort order.
 
 ### Enterprise REST request envelopes
 
