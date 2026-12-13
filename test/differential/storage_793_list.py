@@ -75,7 +75,8 @@ def firebase_pages(host, profile, cases, queries):
 
 
 def glob_queries(rows):
-    tokens = {"absent": None, "before": "a", "marker": "gc/d/", "inside": "gc/d/x", "missing": "gc/d/w", "after": "z"}
+    tokens = {"absent": None, "before": "a", "marker": "gc/d/", "inside": "gc/d/x", "missing": "gc/d/w", "after": "z",
+              "beforeLong": "gb/x", "afterLong": "gd/x"}
     offsets = {"none": None, "lower": "gc/a", "higher": "gc/e"}
     for row in rows:
         params = {"prefix": "gc/", "maxResults": 1}
@@ -83,8 +84,8 @@ def glob_queries(rows):
             params["matchGlob"] = "gc/**" if row["Glob"] == "active" else ""
         if row["Delimiter"] != "none":
             params["delimiter"] = "/"
-        if row["Delimiter"] == "trailing":
-            params["includeTrailingDelimiter"] = "true"
+        if row["Delimiter"] in ("trailing", "plain"):
+            params["includeTrailingDelimiter"] = "true" if row["Delimiter"] == "trailing" else "false"
         if start := offsets[row["Offset"]]:
             params["startOffset"] = start
         yield urlencode(params), tokens[row["Token"]]
@@ -92,6 +93,20 @@ def glob_queries(rows):
     for _ in range(12):
         token = "gc/d/" + rng.choice("abcdefghijklmnopqrstuvwxy")
         yield "prefix=gc/&delimiter=/&matchGlob=gc/**&maxResults=1", token
+
+
+def listing_pages(read_page, query, token=None):
+    pages = []
+    seen = {token}
+    # Each fixture has at most five entries, even counting all marker generations.
+    for _ in range(10):
+        page, token = read_page(query, token)
+        pages.append(page)
+        if token is None:
+            return pages
+        assert token and token not in seen, ("empty or repeated token", query, token, pages)
+        seen.add(token)
+    raise AssertionError(("listing did not terminate", query, pages))
 
 
 def observe(binary, reference, profile, rows, cases, queries, glob_cases):
@@ -141,21 +156,18 @@ def observe(binary, reference, profile, rows, cases, queries, glob_cases):
                         query += "&startOffset=" + quote(prefix + "dir/child", safe="")
                     elif row["Filter"] == "glob":
                         query += "&matchGlob=" + quote(prefix + "{a,dir/child,z}", safe="")
-                    pages, token = [], None
-                    for _ in range(10):
-                        page, token = read_page(query, token)
-                        pages.append(page)
-                        if not token:
-                            break
-                    else:
-                        raise AssertionError("listing did not terminate")
-                    results.append(pages)
+                    results.append((row, listing_pages(read_page, query)))
                 if profile == "strict":
                     for name in ("gc/a", "gc/d/", "gc/d/x", "gc/e", "gc/f"):
                         upload(name)
                     for query, token in glob_cases:
-                        page, _ = read_page(query, token)
-                        results.append((query, token, page))
+                        label = ("glob cursor", query, token)
+                        pages = listing_pages(read_page, query, token)
+                        # Each one-slot continuation starts at the preceding page's advertised name.
+                        for previous, (prefixes, items, _) in zip(pages, pages[1:]):
+                            names = set(prefixes) | {name for name, _ in items}
+                            assert names == {previous[2]}, (label, previous, names)
+                        results.append((label, pages))
                     changes = (("ab/", "xy", "/"), ("ab/dir/", "xy", "/dir/"), ("ab/", "é", "/"),
                                ("aé/", "xy", "/"), ("é/", "字字", "/"), ("ab/", "xyz", "/"))
                     for i, (old, new, suffix) in enumerate(changes):
@@ -169,7 +181,8 @@ def observe(binary, reference, profile, rows, cases, queries, glob_cases):
                         for trailing in ("true", "false"):
                             next_query = query + quote(base + new, safe="") + "&delimiter=%2F&includeTrailingDelimiter=" + trailing
                             second, _ = read_page(next_query, token)
-                            results.append((first, second))
+                            label = ("changed query", i, old, new, suffix, trailing)
+                            results.append((label, (first, second)))
                 return results, firebase_pages(host, profile, cases, queries)
             finally:
                 child.stdin.close()
@@ -201,8 +214,9 @@ def main():
         for left, right in zip(rust_pages, native_pages):
             assert left == right, (profile, left, right)
         assert len(expected) == len(actual)
-        for i, (left, right) in enumerate(zip(expected, actual)):
-            assert left == right, (profile, selected[i] if i < len(selected) else f"changed query {i - len(selected)}", left, right)
+        for (label, left), (actual_label, right) in zip(expected, actual):
+            assert label == actual_label, (profile, label, actual_label)
+            assert left == right, (profile, label, left, right)
     print(f"{len(rows)} GCS listing cases with {len(glob_cases)} glob cursor cases, 12 cursor changes and {len(cursors)} Firebase cases and {len(queries)} list queries match")
 
 
