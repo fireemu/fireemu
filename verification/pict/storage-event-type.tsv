@@ -4,7 +4,6 @@ strict	dedicated	filled	put
 strict	dedicated	filled	patch
 strict	shared	empty	keep
 strict	shared	empty	delete
-strict	shared	empty	overwrite
 strict	shared	filled	patch
 emulator	shared	empty	clear
 emulator	dedicated	empty	put
@@ -19,3 +18,6 @@ strict	dedicated	absent	put
 emulator	shared	empty	patch
 strict	dedicated	filled	clear
 emulator	dedicated	absent	clear
+strict	shared	empty	put
+emulator	shared	filled	put
+strict	shared	empty	overwrite
