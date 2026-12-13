@@ -960,3 +960,5 @@ A successful child edit replaces its entry array, including removal of the final
 ### Enterprise REST request envelopes
 
 The ExecutePipeline error path uses the query transcoder's message, repeated field and value schemas. PAL and CBMC check status selection from the profile and the recorded-refusal flag. The schema walk, selection of recorded shapes and rendering are outside the scalar proof. REST comparisons cover omitted fields, nulls, malformed containers, a recorded collection-only unknown member and nearby unrecorded shapes, multiple unknown keys, and the 1,024-byte UTF-8 echo boundary. This does not establish coverage of every stage, request option or refusal shape.
+
+For Storage event metadata, PAL and CBMC verify the presence rule for all field lengths and both values of the explicit presence flag. The rule preserves empty strings and omits absent fields. The differential suite compares Firebase Functions v1 and v2 callbacks with Rust across multipart and resumable uploads, overwrites, deletion and archival. Field extraction, JSON rendering and SDK delivery remain integration checks.

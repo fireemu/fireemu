@@ -14,6 +14,7 @@ void proof_storage_event_data(void) {
   size_t length = nondet_size();
   bool declared_empty = nondet_bool();
   bool fill = femu_storage_event_default_disposition(declared_empty, length);
+  assert(femu_storage_event_text(declared_empty, length) == !fill);
   if (length != 0U || declared_empty) assert(!fill);
   else assert(fill);
 }
