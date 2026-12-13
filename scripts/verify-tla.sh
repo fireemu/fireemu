@@ -349,6 +349,7 @@ schedule_tlc_violation AuthAttributeText stale Original
 schedule_tlc_violation AuthAttributeText priority ErrorOrder
 schedule_tlc AuthUpdatedSettings "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthUpdatedSettings drop Written
+schedule_tlc CliExec "$TLC_WORKERS_LIGHT"
 schedule_tlc CliConfigNumber "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliConfigNumber collapse CorrectResult
 schedule_tlc_violation CliConfigNumber early ValidatedNotes

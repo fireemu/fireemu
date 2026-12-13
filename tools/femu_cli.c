@@ -3,6 +3,7 @@
 #endif
 #include "femu_cli_help.h"
 #include "femu_cli_init.h"
+#include "femu_cli_exec.h"
 #include <arpa/inet.h>
 #include <inttypes.h>
 #include <fcntl.h>
@@ -1635,7 +1636,7 @@ static int cmd_up(int argc, char **argv) {
       }
       ++i;
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
-      log_quiet = strcmp(argv[i + 1], "quiet") == 0;
+      log_quiet = strcmp(argv[i + 1], "quiet") == 0 || strcmp(argv[i + 1], "silent") == 0;
       ++i; /* Accepted for CLI parity with `fireemu up --log-verbosity quiet` */
     } else {
       fprintf(stderr, "femu_cli up: unknown or incomplete option '%s'\n", argv[i]);
@@ -1842,7 +1843,7 @@ static int cmd_up(int argc, char **argv) {
   }
 
   bool defer_banner = cfg.functions_dir && cfg.profile->functions_isolation_function && !cfg.functions_runner;
-  if (!defer_banner) up_profile_banner(cfg.profile->kind);
+  if (!defer_banner && !log_quiet) up_profile_banner(cfg.profile->kind);
 
   if (cfg.has_firestore_create_time) {
     cfg.clock_start = femu_server_config_clock_start(&cfg);
@@ -1902,7 +1903,7 @@ static int cmd_up(int argc, char **argv) {
                                                  import_dir != NULL ? &artifact_config.project : NULL);
   femu_arena_destroy(&artifact_config.arena);
   free(import_accounts);
-  if (defer_banner && !srv.refused_function_count) up_profile_banner(cfg.profile->kind);
+  if (defer_banner && !log_quiet && !srv.refused_function_count) up_profile_banner(cfg.profile->kind);
   if (!started) {
     if (destination.parent >= 0) (void)close(destination.parent);
     if (srv.refused_function_count) {
@@ -1945,7 +1946,7 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(&owned);
     return 2;
   }
-  if (femu_ui_bound_port(&srv) != 0U) {
+  if (!log_quiet && femu_ui_bound_port(&srv) != 0U) {
     fprintf(stderr, "Emulator UI: http://127.0.0.1:%u/ui/\n", (unsigned)femu_ui_bound_port(&srv));
   }
   int rc = femu_server_run(&srv);
@@ -1968,6 +1969,7 @@ static int cmd_up(int argc, char **argv) {
 int main(int argc, char **argv) {
   int help = femu_cli_help(argc, argv);
   if (help >= 0) return help;
+  if (argc >= 2 && (!strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec"))) return femu_cli_exec(argc, argv);
   if (argc >= 2 && strcmp(argv[1], "init") == 0) return femu_cli_init(argc, argv);
   if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0 || strcmp(argv[1], "version") == 0)) {
     if (argc != 2) {
