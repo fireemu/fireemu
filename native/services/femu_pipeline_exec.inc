@@ -359,6 +359,34 @@ static const char *fs_pipeline_transaction_problem(const femu_json_val_t *option
   return NULL;
 }
 
+/* In ExecutePipeline JSON, Rust's transcoder drops null fields before decoding, so null lat/lng act as omitted 0. */
+static const char *fs_pipeline_geopoint_problem(const femu_json_val_t *value) {
+  if (value->kind != FEMU_JSON_OBJECT) return "geoPointValue must be an object";
+  static const struct {
+    const char *key;
+    const char *type_problem;
+    const char *range_problem;
+    double bound;
+  } coordinates[] = {
+    {"latitude", "geoPointValue.latitude must be a number", "geoPointValue.latitude out of range", 90.0},
+    {"longitude", "geoPointValue.longitude must be a number", "geoPointValue.longitude out of range", 180.0},
+  };
+  for (size_t i = 0U; i < sizeof(coordinates) / sizeof(coordinates[0]); i++) {
+    const femu_json_val_t *item = femu_json_object_get(value, femu_slice_from_cstr(coordinates[i].key));
+    if (!item || item->kind == FEMU_JSON_NULL) continue;
+    double number;
+    if (item->kind == FEMU_JSON_INT64) number = (double)item->u.int64_val;
+    else if (item->kind == FEMU_JSON_DOUBLE) number = item->u.double_val;
+    else return coordinates[i].type_problem;
+    if (!isfinite(number) || number < -coordinates[i].bound || number > coordinates[i].bound)
+      return coordinates[i].range_problem;
+  }
+  return NULL;
+}
+
+static const char *fs_pipeline_options_problem(const femu_json_val_t *object, femu_arena_t *arena, bool *oom);
+static const char *fs_pipeline_stage_args_problem(const femu_json_val_t *stage, femu_arena_t *arena, bool *oom);
+
 /* The transcoder leaves the shape of each Value map entry to the expression decoder.
  * A map field name is user data, even when it happens to spell a Value discriminator. */
 static const char *fs_pipeline_value_problem(const femu_json_val_t *value, femu_arena_t *arena, bool *oom) {
@@ -370,9 +398,28 @@ static const char *fs_pipeline_value_problem(const femu_json_val_t *value, femu_
       !femu_slice_eq(member->key, femu_slice_from_cstr("null_value")))
     return "a value must have exactly one *Value key";
   const femu_json_val_t *point = fs_pipeline_member(value, "geoPointValue", "geo_point_value");
-  if (point) return fs_json_geopoint_problem(point, NULL);
+  if (point) return fs_pipeline_geopoint_problem(point);
   const femu_json_val_t *stamp = fs_pipeline_member(value, "timestampValue", "timestamp_value");
   if (stamp) return fs_json_timestamp_value_problem(arena, NULL, stamp, oom);
+  const femu_json_val_t *fn_val = fs_pipeline_member(value, "functionValue", "function_value");
+  if (fn_val && fn_val->kind == FEMU_JSON_OBJECT) {
+    const char *error = fs_pipeline_stage_args_problem(fn_val, arena, oom);
+    if (error || *oom) return error;
+    return fs_pipeline_options_problem(fn_val, arena, oom);
+  }
+  const femu_json_val_t *pipe_val = fs_pipeline_member(value, "pipelineValue", "pipeline_value");
+  if (pipe_val && pipe_val->kind == FEMU_JSON_OBJECT) {
+    const femu_json_val_t *nested = fs_pipeline_member(pipe_val, "stages", NULL);
+    if (nested && nested->kind == FEMU_JSON_ARRAY) {
+      for (size_t i = 0U; i < nested->u.array_val.count; ++i) {
+        const char *error = fs_pipeline_stage_args_problem(&nested->u.array_val.items[i], arena, oom);
+        if (error || *oom) return error;
+        error = fs_pipeline_options_problem(&nested->u.array_val.items[i], arena, oom);
+        if (error || *oom) return error;
+      }
+    }
+    return NULL;
+  }
   const femu_json_val_t *map = fs_pipeline_member(value, "mapValue", "map_value");
   const femu_json_val_t *array = fs_pipeline_member(value, "arrayValue", "array_value");
   const femu_json_val_t *items = map ? fs_pipeline_member(map, "fields", NULL) : fs_pipeline_member(array, "values", NULL);
@@ -381,6 +428,16 @@ static const char *fs_pipeline_value_problem(const femu_json_val_t *value, femu_
   for (size_t i = 0U; i < count; ++i) {
     const femu_json_val_t *entry = map ? items->u.object_val.members[i].value : &items->u.array_val.items[i];
     const char *error = fs_pipeline_value_problem(entry, arena, oom);
+    if (error || *oom) return error;
+  }
+  return NULL;
+}
+
+static const char *fs_pipeline_stage_args_problem(const femu_json_val_t *stage, femu_arena_t *arena, bool *oom) {
+  const femu_json_val_t *args = fs_pipeline_member(stage, "args", NULL);
+  if (!args || args->kind != FEMU_JSON_ARRAY) return NULL;
+  for (size_t i = 0U; i < args->u.array_val.count; ++i) {
+    const char *error = fs_pipeline_value_problem(&args->u.array_val.items[i], arena, oom);
     if (error || *oom) return error;
   }
   return NULL;
@@ -527,8 +584,10 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
                          (!stages || stages->kind == FEMU_JSON_ARRAY || stages->kind == FEMU_JSON_NULL);
   bool oom = false;
   const char *problem = NULL;
-  for (size_t i = 0U; i < stage_count && !problem && !oom; ++i)
-    problem = fs_pipeline_options_problem(&stages->u.array_val.items[i], arena, &oom);
+  for (size_t i = 0U; i < stage_count && !problem && !oom; ++i) {
+    problem = fs_pipeline_stage_args_problem(&stages->u.array_val.items[i], arena, &oom);
+    if (!problem && !oom) problem = fs_pipeline_options_problem(&stages->u.array_val.items[i], arena, &oom);
+  }
   if (!problem && !oom) problem = fs_pipeline_options_problem(structured, arena, &oom);
   if (oom) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
   bool invalid_database = !producer && !fs_database_id_is_valid(db);
@@ -774,6 +833,9 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   if (has_options)
     return fs_pipeline_error(svc, arena, femu_slice_from_cstr("pipeline options are unsupported locally"),
                              femu_slice_from_cstr(""), true, NULL, status, reason, ct, out);
+  if (producer && producer->input->kind == FS_READ_TIME && producer->input->commit)
+    return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("auto_commit_transaction requires a transaction or new_transaction consistency selector"),
+                               femu_slice_from_cstr(""), true, status, reason, ct, out);
   bool live = false;
   femu_svc_err_t admission = producer && svc->profile.kind != FEMU_PROFILE_STRICT
       ? fs_admin_refusal(svc, proj, db, arena, &live) : fs_admit_database(svc, proj, db, arena);
@@ -789,9 +851,6 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   const femu_cow_btree_t *view = NULL;
   femu_i128_t instant = eff_firestore_now(svc, proj, db, now);
   if (producer && producer->input->kind != FS_READ_LATEST) {
-    if (producer->input->kind == FS_READ_TIME && producer->input->commit)
-      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("auto_commit_transaction requires a transaction or new_transaction consistency selector"),
-                                 femu_slice_from_cstr(""), true, status, reason, ct, out);
     femu_svc_err_t err = fs_pg_acquire(svc, proj, db, producer->input, admin, now, tx, &view, &instant);
     if (err == FEMU_SVC_ERR_INVALID_ARGUMENT && producer->input->kind == FS_READ_TIME && svc->fs_err_detail)
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(svc->fs_err_detail), femu_slice_from_cstr(""), true,

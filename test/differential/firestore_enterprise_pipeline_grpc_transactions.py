@@ -77,4 +77,7 @@ def compare(host, tmp, profile, large, field, varint, stage, fields):
         missing = field(1, b"projects/demo-pipeline/databases/missing")
         results[profile + "_missing_valid"] = rpc("ExecutePipeline", missing + pipeline)
         results[profile + "_missing_empty"] = rpc("ExecutePipeline", missing + field(2, field(1, b"")))
+        results[profile + "_missing_read_time_autocommit"] = rpc(
+            "ExecutePipeline", missing + pipeline + field(7, b"\x08" + varint(1788004860)) + b"\x48\x01"
+        )
     return results

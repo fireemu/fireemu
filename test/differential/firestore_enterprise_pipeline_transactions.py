@@ -101,9 +101,20 @@ def compare(request, host, path, profile):
         ("bytes_std", {"bytesValue": "+/8="}),
         ("bytes_embedded_pad", {"bytesValue": "AA=AA"}),
         ("bytes_bad_before_retry", {"bytesValue": "AA=AA"}),
+        ("geo_null_lat", {"geoPointValue": {"latitude": None}}),
     ):
         body = {"structuredPipeline": {"pipeline": {"stages": [{**source, "options": {"k": value}}]}}}
         if label == "bytes_bad_before_retry":
             body["newTransaction"] = {"readWrite": {"retryTransaction": "!"}}
         result["tx_control_" + label] = post("executePipeline", body)
+    result["tx_control_stage_arg_bad_geo"] = post("executePipeline", {
+        "structuredPipeline": {"pipeline": {"stages": [
+            source, {"name": "limit", "args": [{"geoPointValue": {"latitude": 181}}]},
+        ]}}
+    })
+    result["tx_control_fn_val_bad_geo"] = post("executePipeline", {
+        "structuredPipeline": {"pipeline": {"stages": [
+            source, {"name": "limit", "args": [{"functionValue": {"name": "add", "args": [{"geoPointValue": {"longitude": 181}}]}}]},
+        ]}}
+    })
     return result

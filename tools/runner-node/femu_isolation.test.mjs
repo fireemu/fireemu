@@ -372,6 +372,49 @@ test("HTTP client disconnect during acquire or body upload does not crash superv
     assert.equal(body.status, 200);
     assert.match(body.data, /beta:1:/);
     assert.match(body.data, /X-Case-Check,a,X-Case-Check,b/);
+
+    // Also abort AFTER proxy has already started streaming to a warm worker (alpha)
+    let upstreamSawAbort = false;
+    let resolveUpstreamReq;
+    const upstreamStarted = new Promise(r => { resolveUpstreamReq = r; });
+    upstreamBeta.once("request", req => {
+      if (req.url.endsWith("/alpha")) {
+        resolveUpstreamReq();
+        req.once("aborted", () => { upstreamSawAbort = true; });
+        req.once("close", () => { if (!req.complete) upstreamSawAbort = true; });
+      }
+    });
+    const streamingReq = request({
+      host: "127.0.0.1",
+      port: hello.httpPort,
+      method: "POST",
+      path: "/proj/us-central1/alpha",
+      headers: { "content-length": "1048576" },
+    });
+    streamingReq.on("error", () => {});
+    streamingReq.write(Buffer.alloc(16384, 66));
+    await upstreamStarted;
+    streamingReq.destroy();
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(upstreamSawAbort, true, "upstream must observe abort when client disconnects mid-upload");
+
+    // Sibling beta still serves cleanly after mid-stream abort
+    const body2 = await new Promise((resolve, reject) => {
+      const req = request({
+        host: "127.0.0.1",
+        port: hello.httpPort,
+        method: "GET",
+        path: "/proj/us-central1/beta",
+      }, res => {
+        let data = "";
+        res.on("data", d => { data += d; });
+        res.on("end", () => resolve({ status: res.statusCode, data }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(body2.status, 200);
+    assert.match(body2.data, /beta:2:/);
   } finally {
     stdin.write(encodeFrame({ type: "shutdown" }));
     upstreamBeta.closeAllConnections?.();
@@ -379,16 +422,17 @@ test("HTTP client disconnect during acquire or body upload does not crash superv
   }
 });
 
-test("dotenv keys referenced in spec.secrets are preserved while .secret.local keys are isolated", async () => {
+test("declared secret names are scrubbed from dotenv unless backed by .secret.local (Rust isolation.rs)", async () => {
   const stdin = new PassThrough();
   const sent = [];
   const seenEnvs = new Map();
-  process.env.FEMU_TEST_DOTENV_KEY = "from-dotenv";
+  process.env.FEMU_TEST_DOTENV_ONLY = "from-dotenv";
+  process.env.FEMU_TEST_DECLARED_DOTENV = "dotenv-shadowed";
   process.env.FEMU_TEST_SECRET_KEY = "from-secret";
   const manifest = {
     codebase: "default",
     functions: [
-      { name: "alpha", generation: 2, trigger: { type: "pubsub" }, secrets: ["FEMU_TEST_DOTENV_KEY", "FEMU_TEST_SECRET_KEY"] },
+      { name: "alpha", generation: 2, trigger: { type: "pubsub" }, secrets: ["FEMU_TEST_DECLARED_DOTENV", "FEMU_TEST_SECRET_KEY"] },
       { name: "beta", generation: 2, trigger: { type: "pubsub" }, secrets: [] },
     ],
   };
@@ -413,21 +457,168 @@ test("dotenv keys referenced in spec.secrets are preserved while .secret.local k
       onSigterm: () => {},
     });
     await new Promise(r => setTimeout(r, 10));
-    stdin.write(encodeFrame({ type: "isolation:plan", names: ["alpha", "beta"] }));
+    stdin.write(encodeFrame({
+      type: "isolation:plan",
+      functions: [
+        { name: "alpha", entryPoint: "group.alpha", signature: "cloudevent", blockingAuth: false, secrets: ["FEMU_TEST_DECLARED_DOTENV", "FEMU_TEST_SECRET_KEY"] },
+        { name: "beta", entryPoint: "beta", signature: "cloudevent", blockingAuth: false, secrets: [] },
+      ],
+    }));
     await ready;
 
     stdin.write(encodeFrame({ type: "invoke", invocationId: "i1", function: "alpha" }));
     stdin.write(encodeFrame({ type: "invoke", invocationId: "i2", function: "beta" }));
     await new Promise(r => setTimeout(r, 25));
 
-    assert.equal(seenEnvs.get("alpha").FEMU_TEST_DOTENV_KEY, "from-dotenv");
+    assert.equal(seenEnvs.get("alpha").FUNCTION_TARGET, "group.alpha");
+    assert.equal(seenEnvs.get("alpha").K_SERVICE, "alpha");
+    assert.equal(seenEnvs.get("alpha").FEMU_TEST_DOTENV_ONLY, "from-dotenv");
+    assert.equal(seenEnvs.get("alpha").FEMU_TEST_DECLARED_DOTENV, undefined);
     assert.equal(seenEnvs.get("alpha").FEMU_TEST_SECRET_KEY, "from-secret");
-    assert.equal(seenEnvs.get("beta").FEMU_TEST_DOTENV_KEY, "from-dotenv");
+    assert.equal(seenEnvs.get("beta").FEMU_TEST_DOTENV_ONLY, "from-dotenv");
+    assert.equal(seenEnvs.get("beta").FEMU_TEST_DECLARED_DOTENV, "dotenv-shadowed");
     assert.equal(seenEnvs.get("beta").FEMU_TEST_SECRET_KEY, undefined);
     stdin.write(encodeFrame({ type: "shutdown" }));
   } finally {
-    delete process.env.FEMU_TEST_DOTENV_KEY;
+    delete process.env.FEMU_TEST_DOTENV_ONLY;
+    delete process.env.FEMU_TEST_DECLARED_DOTENV;
     delete process.env.FEMU_TEST_SECRET_KEY;
+  }
+});
+
+test("discovery exiting before plan does not hang non-empty plan and rejects empty plan", async () => {
+  const manifest = {
+    codebase: "default",
+    functions: [{ name: "alpha", generation: 2, trigger: { type: "pubsub" } }],
+  };
+  // Case 1: discovery exits before non-empty plan arrives
+  {
+    const stdin = new PassThrough();
+    const sent = [];
+    let discoveryChild = null;
+    const spawnImpl = (_cmd, args) => {
+      const fnName = args.includes("--function") ? args[args.indexOf("--function") + 1] : null;
+      const child = makeFakeChild();
+      if (!fnName) discoveryChild = child;
+      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 0, manifest }));
+      return child;
+    };
+    const ready = supervise({
+      Reader: TestReader,
+      send: m => sent.push(m),
+      localSecrets: new Map(),
+      admitted: () => true,
+      spawnImpl,
+      stdin,
+      exit: () => {},
+      onSigterm: () => {},
+    });
+    await new Promise(r => setTimeout(r, 15));
+    discoveryChild.kill("SIGKILL");
+    await new Promise(r => setTimeout(r, 15));
+    stdin.write(encodeFrame({ type: "isolation:plan", names: ["alpha"] }));
+    await ready;
+    assert.ok(sent.some(m => m.type === "hello"));
+    stdin.write(encodeFrame({ type: "shutdown" }));
+  }
+  // Case 2: discovery exits before empty plan arrives -> must reject instead of publishing dead discovery
+  {
+    const stdin = new PassThrough();
+    const sent = [];
+    let discoveryChild = null;
+    const spawnImpl = () => {
+      const child = makeFakeChild();
+      discoveryChild = child;
+      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 0, manifest: { codebase: "default", functions: [] } }));
+      return child;
+    };
+    const ready = supervise({
+      Reader: TestReader,
+      send: m => sent.push(m),
+      localSecrets: new Map(),
+      admitted: () => true,
+      spawnImpl,
+      stdin,
+      exit: () => {},
+      onSigterm: () => {},
+    });
+    await new Promise(r => setTimeout(r, 15));
+    discoveryChild.kill("SIGKILL");
+    await new Promise(r => setTimeout(r, 15));
+    stdin.write(encodeFrame({ type: "isolation:plan", names: [] }));
+    await assert.rejects(ready, /discovery worker exited/);
+    assert.ok(!sent.some(m => m.type === "hello"));
+  }
+});
+
+test("cold-start worker waits for clock:set ack before serving the first HTTP request", async () => {
+  const stdin = new PassThrough();
+  const sent = [];
+  const events = [];
+  let ackClockSync = null;
+  const upstream = createServer((req, res) => {
+    events.push("http");
+    res.writeHead(200, { "content-type": "text/plain" }).end("ok");
+  });
+  await new Promise(r => upstream.listen(0, "127.0.0.1", r));
+  const port = upstream.address().port;
+  const manifest = {
+    codebase: "default",
+    functions: [{ name: "alpha", generation: 2, trigger: { type: "http" } }],
+  };
+  const spawnImpl = (_cmd, args) => {
+    const fnName = args.includes("--function") ? args[args.indexOf("--function") + 1] : null;
+    const child = makeFakeChild((msg, c) => {
+      if (msg.type === "clock:set") {
+        if (!fnName) {
+          c.sendToParent({ type: "result", invocationId: msg.invocationId, ok: true });
+        } else {
+          ackClockSync = () => {
+            events.push("clock-ack");
+            c.sendToParent({ type: "result", invocationId: msg.invocationId, ok: true });
+          };
+        }
+      }
+    });
+    queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: fnName ? port : 1, manifest }));
+    return child;
+  };
+  const ready = supervise({
+    Reader: TestReader,
+    send: m => sent.push(m),
+    localSecrets: new Map(),
+    admitted: () => true,
+    spawnImpl,
+    stdin,
+    exit: () => {},
+    onSigterm: () => {},
+  });
+  try {
+    await new Promise(r => setTimeout(r, 10));
+    stdin.write(encodeFrame({ type: "clock:set", invocationId: "c1", instantNanos: "100", elapsedNanos: "0", following: false }));
+    stdin.write(encodeFrame({ type: "isolation:plan", names: ["alpha"] }));
+    await ready;
+    const hello = sent.find(m => m.type === "hello");
+    const responsePromise = new Promise((resolve, reject) => {
+      const req = request({ host: "127.0.0.1", port: hello.httpPort, method: "GET", path: "/p/us-central1/alpha" }, res => {
+        let b = "";
+        res.on("data", d => { b += d; });
+        res.on("end", () => resolve({ status: res.statusCode, b }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    await new Promise(r => setTimeout(r, 40));
+    assert.deepEqual(events, [], "HTTP must not reach upstream before clock:set ack");
+    assert.ok(ackClockSync, "worker must have received clock:set");
+    ackClockSync();
+    const res = await responsePromise;
+    assert.equal(res.status, 200);
+    assert.deepEqual(events, ["clock-ack", "http"]);
+  } finally {
+    stdin.write(encodeFrame({ type: "shutdown" }));
+    upstream.closeAllConnections?.();
+    await new Promise(r => upstream.close(r));
   }
 });
 

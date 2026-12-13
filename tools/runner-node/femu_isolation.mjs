@@ -48,6 +48,8 @@ export function rawHeadersObject(raw) {
   return out;
 }
 
+const defaultExit = code => process.exit(code);
+
 export async function supervise({
   Reader,
   send,
@@ -55,7 +57,7 @@ export async function supervise({
   admitted,
   spawnImpl = defaultSpawn,
   stdin = process.stdin,
-  exit = code => process.exit(code),
+  exit = defaultExit,
   onSigterm = fn => process.once("SIGTERM", fn),
   restartDelay = null,
 }) {
@@ -115,16 +117,18 @@ export async function supervise({
     env.FIREEMU_CLOCK_FOLLOWING = clock.following ? "1" : "0";
     if (spec) {
       for (const name of localSecrets.keys()) delete env[name];
+      for (const name of spec.secrets ?? []) delete env[name];
       for (const key of spec.secrets ?? []) {
         if (localSecrets.has(key)) env[key] = localSecrets.get(key);
       }
-      env.FUNCTION_TARGET = spec.name;
+      env.FUNCTION_TARGET = spec.entryPoint ?? spec.name;
       env.K_SERVICE = spec.name;
-      env.FUNCTION_SIGNATURE_TYPE = signature(spec);
+      env.FUNCTION_SIGNATURE_TYPE = spec.signature ?? signature(spec);
     }
     const args = process.argv.slice(1, -1);
     if (spec) args.push("--function", spec.name);
     const child = spawnImpl(process.execPath, args, { env, stdio: ["pipe", "pipe", "inherit"] });
+    const closed = new Promise(resolve => child.once("close", resolve));
     const pending = new Map();
     const key = spec?.name;
     let resolveHello, rejectHello;
@@ -133,6 +137,7 @@ export async function supervise({
     const worker = {
       key,
       child,
+      closed,
       ready,
       pending,
       failed: false,
@@ -174,11 +179,30 @@ export async function supervise({
         worker.port = message.httpPort;
         report(key, true);
         if (latestClock.type) {
-          try { worker.write(sample()); } catch (error) {
+          const syncId = "sync-" + ++serial;
+          pending.set(syncId, {
+            resolve: reply => {
+              if (stopped || worker.failed) return;
+              if (reply && reply.ok === false) {
+                try { child.kill("SIGKILL"); } catch {}
+                fail(new Error(reply.error || "Functions worker clock sync failed"));
+                return;
+              }
+              resolveHello(message);
+            },
+            reject: error => {
+              try { child.kill("SIGKILL"); } catch {}
+              fail(error);
+            },
+          });
+          try {
+            worker.write({ ...sample(), invocationId: syncId });
+          } catch (error) {
+            pending.delete(syncId);
             try { child.kill("SIGKILL"); } catch {}
             fail(error);
-            return;
           }
+          return;
         }
         resolveHello(message);
       } else if (message.type === "appCheck:verify") {
@@ -255,7 +279,7 @@ export async function supervise({
     if (stopped) return;
     const { type, invocationId } = message;
     if (type === "isolation:plan") {
-      resolvePlan(message.names);
+      resolvePlan(message.functions ?? (message.names ?? []).map(name => ({ name })));
     } else if (type === "appCheck:verdict") {
       const route = pendingAdmin.get(message.requestId);
       pendingAdmin.delete(message.requestId);
@@ -270,11 +294,13 @@ export async function supervise({
     } else if (type === "clock:set") {
       latestClock = message;
       sampled = process.hrtime.bigint();
+      const acks = [];
       for (const worker of workers.values()) {
         if (!worker.failed && worker.port !== undefined) {
-          try { worker.write(message); } catch {}
+          acks.push(invoke(worker, { ...message, invocationId: "clk-" + ++serial }).catch(() => {}));
         }
       }
+      await Promise.all(acks);
       emit({ type: "result", invocationId, ok: true });
     } else if (type === "clock:runDue") {
       if (!specs.size) {
@@ -319,6 +345,7 @@ export async function supervise({
       try { worker.child.kill("SIGKILL"); } catch {}
     }
     stdin.pause?.();
+    if (exit === defaultExit) process.exitCode = exitCode;
     setTimeout(() => exit(exitCode), 20).unref?.();
   }
 
@@ -347,23 +374,30 @@ export async function supervise({
   const hello = await discovery.ready;
   if (stopped) return;
   emit({ ...hello, type: "isolation:discovery" });
-  const names = await plan;
-  if (stopped || !names) return;
-  if (!names.length) {
+  const entries = await plan;
+  if (stopped || !entries) return;
+  if (!entries.length) {
+    if (discovery.failed) throw new Error("Functions discovery worker exited");
     emit(hello);
     return;
   }
-  const retired = new Promise(resolve => discovery.child.once("close", resolve));
   try { discovery.child.kill("SIGKILL"); } catch {}
-  await retired;
+  await discovery.closed;
   if (stopped) return;
   const exported = new Map(hello.manifest.functions.map(spec => [spec.name, spec]));
-  for (const name of names) {
-    const spec = exported.get(name);
-    if (!spec) throw new Error("Configured function missing from worker manifest: " + name);
-    specs.set(name, spec);
+  for (const entry of entries) {
+    const base = exported.get(entry.name);
+    if (!base) throw new Error("Configured function missing from worker manifest: " + entry.name);
+    const spec = { ...base };
+    if (entry.entryPoint !== undefined) spec.entryPoint = entry.entryPoint;
+    if (entry.signature !== undefined) spec.signature = entry.signature;
+    if (entry.blockingAuth !== undefined) spec.blockingAuth = entry.blockingAuth;
+    if (entry.secrets !== undefined) spec.secrets = entry.secrets;
+    specs.set(entry.name, spec);
   }
-  await Promise.all([...specs.values()].filter(spec => spec.trigger.type === "blockingAuth").map(spec => acquire(spec.name)));
+  await Promise.all([...specs.values()]
+    .filter(spec => spec.blockingAuth ?? spec.trigger?.type === "blockingAuth")
+    .map(spec => acquire(spec.name)));
   if (stopped) return;
   if (hello.httpPort) {
     server = createServer(async (req, res) => {
