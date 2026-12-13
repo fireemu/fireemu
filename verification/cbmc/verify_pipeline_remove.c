@@ -10,6 +10,19 @@
 #include "../../native/codec/generated/FemuPbWire.c"
 #include "../../native/json/femu_json.c"
 #ifdef FEMU_PROVE_MISSING_CHILD
+#include "../../native/services/femu_services.h"
+/* CBMC loses the key bytes when dereferencing a pointer loaded through the value union.
+ * Prove that the comparison reads the fixture key before evaluating it through its original address. */
+static femu_map_entry_t fixture_entry;
+static bool compared;
+static bool checked_key(const femu_slice_t *key, femu_slice_t expected) {
+  assert(key == &fixture_entry.key);
+  assert(!compared);
+  compared = true;
+  return femu_slice_eq(fixture_entry.key, expected);
+}
+#define femu_slice_from_bytes(...) ((femu_slice_t[]){(femu_slice_from_bytes)(__VA_ARGS__)})[0]
+#define femu_slice_eq(lhs, rhs) checked_key(&(lhs), (rhs))
 /* The first allocation is itself a violation, regardless of allocator behavior. */
 static void *unexpected_allocation(femu_arena_t *arena, size_t bytes) {
   (void)arena;
@@ -22,6 +35,8 @@ static void *unexpected_allocation(femu_arena_t *arena, size_t bytes) {
 #include "../../native/services/femu_services.c"
 #ifdef FEMU_PROVE_MISSING_CHILD
 #undef femu_arena_alloc
+#undef femu_slice_from_bytes
+#undef femu_slice_eq
 #endif
 
 void proof_pipeline_remove(bool nested, bool name, size_t depth, size_t stage, size_t sort) {
@@ -54,15 +69,24 @@ void proof_pipeline_remove(bool nested, bool name, size_t depth, size_t stage, s
 }
 
 #ifdef FEMU_PROVE_MISSING_CHILD
-void proof_pipeline_missing_child(void) {
+void proof_pipeline_missing_child(bool populated) {
   femu_arena_t arena = {0};
-  femu_value_t child = {.kind = FEMU_VAL_MAP};
+  femu_value_t sibling = {.kind = FEMU_VAL_MAP};
+  fixture_entry = (femu_map_entry_t){.key = femu_slice_from_cstr("y"), .value = &sibling};
+  femu_value_t child = {.kind = FEMU_VAL_MAP,
+                        .u.map_val = {.entries = populated ? &fixture_entry : NULL, .count = populated ? 1U : 0U}};
   /* Start after the parent lookup. CBMC 6.11 loses entry pointers across the value union. */
-  femu_value_t root = {.kind = FEMU_VAL_MAP};
+  femu_map_entry_t parent = {.key = femu_slice_from_cstr("v"), .value = &child};
+  femu_value_t root = {.kind = FEMU_VAL_MAP, .u.map_val = {.entries = &parent, .count = 1U}};
   femu_slice_t path[] = {femu_slice_from_cstr("v"), femu_slice_from_cstr("x")};
   size_t used = arena.total_used;
   assert(map_set_child(&root, path, 2U, NULL, &arena, child));
-  assert(root.u.map_val.count == 0U);
+  assert(compared == populated);
+  assert(root.u.map_val.count == 1U && root.u.map_val.entries == &parent);
+  assert(parent.value == &child);
+  assert(child.u.map_val.count == (populated ? 1U : 0U));
   assert(arena.total_used == used);
+  assert(fixture_entry.value == &sibling);
+  assert(fixture_entry.key.len == 1U && fixture_entry.key.ptr[0] == 'y');
 }
 #endif
