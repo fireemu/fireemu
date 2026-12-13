@@ -112,7 +112,7 @@ def exercise(info, root, rows):
     return results
 
 
-def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe=exercise, seed=None, *, exact=False, backoff=None, clock=None, products="functions"):
+def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe=exercise, seed=None, *, exact=False, backoff=None, clock=None, products="functions", isolation=None):
     source = root / "functions"
     source.mkdir(parents=True)
     (source / "node_modules").symlink_to(sdk, target_is_directory=True)
@@ -122,7 +122,8 @@ def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe
     config.write_text(json.dumps({
         "schemaVersion": 1, "profile": profile, **({"productionExact": True} if exact else {}), "appCheck": {"enabled": False},
         "daemon": {**({"seed": seed} if seed is not None else {}), "clock": "frozen", "clockStart": "2026-02-01T08:00:00Z"},
-        "functions": {**({"taskRetryBackoff": backoff} if backoff is not None else {}),
+        "functions": {**({"isolation": isolation} if isolation is not None else {}),
+                      **({"taskRetryBackoff": backoff} if backoff is not None else {}),
                       "source": "functions", "maxGlobalConcurrency": 3, "clock": {"tasks": "virtual"} if clock is None else clock},
     }))
     args = [binary, "up", "--only", products, "--project", PROJECT, "--config", config,

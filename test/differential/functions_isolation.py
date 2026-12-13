@@ -9,6 +9,7 @@ import sys
 import tempfile
 from urllib.request import urlopen
 
+from functions_isolation_timers import compare_timers
 from functions_outbox_records import PROJECT, ROOT, wait_for
 
 
@@ -95,6 +96,7 @@ def expected(row, prefix):
 
 def main():
     native, reference, sdk = (Path(arg).resolve() for arg in sys.argv[1:])
+    compare_timers(native, reference, sdk)
     with TABLE.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
     failures = []
