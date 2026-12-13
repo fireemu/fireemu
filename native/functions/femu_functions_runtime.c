@@ -292,6 +292,7 @@ struct femu_fn_runtime {
   bool waiting_recovery;
   bool started[FEMU_FN_MAX_FUNCTIONS];
   bool alive[FEMU_FN_MAX_FUNCTIONS];
+  uint64_t worker_gen[FEMU_FN_MAX_FUNCTIONS];
   bool shutting_down;
   bool startup_failed;
   char startup_err[FEMU_FN_STARTUP_ERROR_CAP];
@@ -1856,6 +1857,10 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
         if (!femu_slice_eq(name->u.str_val, femu_slice_from_cstr(rt->registry.defs[i].name))) continue;
         rt->started[i] = true;
         rt->alive[i] = alive->u.bool_val;
+        const femu_json_val_t *gen = femu_json_object_get(&root, femu_slice_from_cstr("generation"));
+        if (gen && gen->kind == FEMU_JSON_INT64 && gen->u.int64_val > 0) {
+          rt->worker_gen[i] = (uint64_t)gen->u.int64_val;
+        }
         break;
       }
     }
@@ -4000,6 +4005,13 @@ static bool rt_cb_auth_blocking(void *ctx,
   }
 
   bool own_timeout_first = true;
+  uint64_t start_worker_gen = 0ULL;
+  for (uint32_t i = 0U; i < rt->registry.count; i++) {
+    if (&rt->registry.defs[i] == def) {
+      start_worker_gen = rt->worker_gen[i];
+      break;
+    }
+  }
   uint64_t deadline = rt_mono_ms() + femu_fn_blocking_wait_ms(def->timeout_ms, rt_strict(rt), &own_timeout_first);
   size_t wpos = 0U;
   fn_dynbuf_t resp;
@@ -4062,7 +4074,25 @@ static bool rt_cb_auth_blocking(void *ctx,
     fn_db_free(&resp);
     bool elapsed = !rt_is_stopping(rt) && !eof_seen && !io_err;
     if (elapsed) {
-      rt_recover_after_worker_death(rt, "blocking auth function timed out");
+      bool isolated = femu_function_workers(rt->srv->services.profile.functions_isolation_function,
+                                            rt->runner_argv != NULL);
+      if (isolated) {
+        fn_dynbuf_t kill_msg;
+        fn_db_init(&kill_msg, 128U);
+        fn_db_puts(&kill_msg, "{\"type\":\"worker:recycle\",\"function\":");
+        fn_db_put_json_str(&kill_msg, def->name, strlen(def->name));
+        if (start_worker_gen > 0ULL) {
+          char gbuf[48];
+          (void)snprintf(gbuf, sizeof(gbuf), ",\"generation\":%" PRIu64, start_worker_gen);
+          fn_db_puts(&kill_msg, gbuf);
+        }
+        fn_db_puts(&kill_msg, "}");
+        bool sent = !kill_msg.oom && rt_send_ipc_json(rt, kill_msg.buf, kill_msg.len);
+        fn_db_free(&kill_msg);
+        if (!sent) rt_recover_after_worker_death(rt, "blocking auth function timed out");
+      } else {
+        rt_recover_after_worker_death(rt, "blocking auth function timed out");
+      }
     }
     if (elapsed && rt_strict(rt)) {
       /* Production's answers (reference `BlockingFunctionFailure::function_timeout` and `::timeout`): the function's

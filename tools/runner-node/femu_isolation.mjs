@@ -76,10 +76,21 @@ export async function supervise({
   function emit(message) {
     if (!stopped) send(message);
   }
-  function report(name, alive) {
-    if (published && name) emit({ type: "worker:state", name, alive });
+  function killWorkerGroup(child) {
+    if (child && typeof child.pid === "number" && child.pid > 0) {
+      try { process.kill(-child.pid, "SIGKILL"); return; } catch {}
+    }
+    try { child?.kill("SIGKILL"); } catch {}
+  }
+  function report(name, alive, generation) {
+    if (published && name) {
+      const msg = { type: "worker:state", name, alive };
+      if (generation !== undefined) msg.generation = generation;
+      emit(msg);
+    }
   }
   let serial = 0;
+  let workerGen = 0;
   let clockVersion = 0;
   let latestClock = {
     instantNanos: process.env.FIREEMU_CLOCK_INSTANT_NANOS ?? "0",
@@ -128,18 +139,20 @@ export async function supervise({
     }
     const args = process.argv.slice(1, -1);
     if (spec) args.push("--function", spec.name);
-    const child = spawnImpl(process.execPath, args, { env, stdio: ["pipe", "pipe", "inherit"] });
+    const child = spawnImpl(process.execPath, args, { env, stdio: ["pipe", "pipe", "inherit"], detached: Boolean(spec) });
     const exited = new Promise(resolve => {
       child.once("exit", resolve);
       child.once("close", resolve);
     });
     const pending = new Map();
     const key = spec?.name;
+    const generation = ++workerGen;
     let resolveHello, rejectHello;
     const ready = new Promise((resolve, reject) => { resolveHello = resolve; rejectHello = reject; });
     ready.catch(() => {});
     const worker = {
       key,
+      generation,
       child,
       exited,
       ready,
@@ -151,13 +164,13 @@ export async function supervise({
     };
     workers.set(key, worker);
     const deadline = setTimeout(() => {
-      try { child.kill("SIGKILL"); } catch {}
+      killWorkerGroup(child);
       fail(new Error("Functions worker startup timed out"));
     }, 15000);
     const fail = error => {
       if (worker.failed) return;
       worker.failed = true;
-      report(key, false);
+      report(key, false, generation);
       clearTimeout(deadline);
       if (workers.get(key) === worker) workers.delete(key);
       rejectHello(error);
@@ -218,7 +231,7 @@ export async function supervise({
           return;
         }
         worker.port = message.httpPort;
-        report(key, true);
+        report(key, true, generation);
         syncClockLoop(message);
       } else if (message.type === "appCheck:verify") {
         const requestId = "worker-" + ++serial;
@@ -242,16 +255,18 @@ export async function supervise({
     return worker;
   }
 
-  async function launch(spec) {
+  async function launch(spec, { consumeBudget = true } = {}) {
     if (stopped) throw new Error("Functions runtime is stopping");
     let budget = budgets.get(spec.name);
     if (!budget) {
       budget = new RestartBudget();
       budgets.set(spec.name, budget);
     }
-    const rawDelay = budget.next(performance.now());
-    const delay = restartDelay ? restartDelay(rawDelay) : rawDelay;
-    if (delay) await sleep(delay);
+    if (consumeBudget) {
+      const rawDelay = budget.next(performance.now());
+      const delay = restartDelay ? restartDelay(rawDelay) : rawDelay;
+      if (delay) await sleep(delay);
+    }
     if (stopped) throw new Error("Functions runtime is stopping");
     const worker = start(spec);
     await worker.ready;
@@ -259,14 +274,14 @@ export async function supervise({
     return worker;
   }
 
-  async function acquire(name) {
+  async function acquire(name, opts) {
     if (stopped) throw new Error("Functions runtime is stopping");
     const spec = specs.get(name);
     if (!spec) throw new Error("Unknown function");
     if (starts.has(name)) return starts.get(name);
     const existing = workers.get(name);
     if (existing && !existing.failed) return existing;
-    const job = launch(spec);
+    const job = launch(spec, opts);
     starts.set(name, job);
     try {
       return await job;
@@ -303,6 +318,17 @@ export async function supervise({
       }
     } else if (type === "shutdown") {
       stop();
+    } else if (type === "worker:recycle") {
+      const worker = workers.get(message.function);
+      const genMatch = message.generation === undefined || (worker && worker.generation === message.generation);
+      if (worker && !worker.failed && genMatch) {
+        killWorkerGroup(worker.child);
+        worker.fail(new Error("Functions worker recycled"));
+        const spec = specs.get(message.function);
+        if (spec && (spec.blockingAuth ?? spec.trigger?.type === "blockingAuth")) {
+          acquire(message.function).catch(() => {});
+        }
+      }
     } else if (type === "invoke") {
       const worker = await acquire(message.function);
       await worker.clockPromise;
@@ -381,7 +407,7 @@ export async function supervise({
     const stopError = new Error("Functions runtime is stopping");
     for (const worker of active) {
       worker.fail(stopError);
-      try { worker.child.kill("SIGKILL"); } catch {}
+      killWorkerGroup(worker.child);
     }
     stdin.pause?.();
     if (exit === defaultExit) process.exitCode = exitCode;
@@ -438,7 +464,7 @@ export async function supervise({
   }
   await Promise.all([...specs.values()]
     .filter(spec => spec.blockingAuth ?? spec.trigger?.type === "blockingAuth")
-    .map(spec => acquire(spec.name)));
+    .map(spec => acquire(spec.name, { consumeBudget: false })));
   if (stopped) return;
   if (hello.httpPort) {
     server = createServer(async (req, res) => {
@@ -526,5 +552,5 @@ export async function supervise({
   }
   published = true;
   emit(hello);
-  for (const name of workers.keys()) report(name, true);
+  for (const [name, worker] of workers.entries()) report(name, true, worker.generation);
 }
