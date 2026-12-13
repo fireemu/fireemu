@@ -19790,6 +19790,47 @@ static void check_pipeline_missing_removals(void) {
   femu_btree_destroy(&tree);
 }
 
+static void check_pipeline_wire_errors(void) {
+  static const char recorded[] = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/items\"}]}]}},\"bogus\":1}";
+  static const char nul[] = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[]}},\"a\\u0000b\":1,\"zz\":2}";
+  static const char suffix[] = "; production has not refused a request of this shape with this text, so this refusal is not observed locally";
+  const struct { const char *request, *message; bool schema; } cases[] = {
+    {nul, "Invalid JSON payload received. Unknown name \\\"a\\u0000b\\\": Cannot find field.\\nInvalid JSON payload received. Unknown name \\\"zz\\\": Cannot find field.", true},
+    {"[]", "Invalid JSON payload received. Unknown name \\\"\\\": Root element must be a message.", true},
+    {"{\"structuredPipeline\":{\"pipeline\":{\"stages\":[3]}}}", "Invalid value at 'structured_pipeline.pipeline.stages[0]' (type.googleapis.com/google.firestore.v1.Pipeline.Stage), 3", true},
+    {"{\"structured_pipeline\":{}}", "structured_pipeline requires a pipeline", false},
+    {"{\"structuredPipeline\":{\"pipeline\":{},\"options\":{\"k\":3}}}", "a value must be an object with exactly one *Value key", false}
+  };
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  for (unsigned strict = 0; strict < 2; strict++) {
+    femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    svc.profile.firestore_enterprise = true;
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 65536U));
+    femu_slice_t body;
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", recorded, &body) == 400U);
+    CHECK(fsc_has(body, "google.rpc.BadRequest") == (strict != 0U));
+    CHECK(fsc_has(body, strict ? "fieldViolations" : "Payload isn't valid for request."));
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{}", &body) == 400U);
+    CHECK(fsc_has(body, "\"Pipeline cannot be empty.\""));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      char expected[512];
+      snprintf(expected, sizeof(expected), "[{\"error\":{\"code\":%u,\"status\":\"%s\",\"message\":\"%s%s\"}}]",
+               strict ? 501U : 400U, strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT",
+               !strict && cases[i].schema ? "Payload isn't valid for request." : cases[i].message, strict ? suffix : "");
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", cases[i].request, &body) == (strict ? 501U : 400U));
+      CHECK(fsc_is(body, expected));
+    }
+    femu_arena_destroy(&arena);
+  }
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 static void check_pipeline_empty_source(void) {
   FILE *table = fopen("verification/pict/enterprise-pipeline-source.tsv", "r");
   char line[96], profile[16], transport[16], source[16];
@@ -19816,7 +19857,10 @@ static void check_pipeline_empty_source(void) {
                                                       "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[]}}}";
       femu_slice_t body;
       CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", json, &body) == (strict ? 501U : 400U));
-      CHECK(fsc_has(body, expected) && fsc_has(body, strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT"));
+      char envelope[192];
+      snprintf(envelope, sizeof(envelope), "[{\"error\":{\"code\":%u,\"status\":\"%s\",\"message\":\"%s\"}}]",
+               strict ? 501U : 400U, strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT", expected);
+      CHECK(fsc_is(body, envelope));
     } else {
       uint8_t request[128], wrapped[] = {0x0aU, 0U};
       size_t n = m5_pb_cstr(request, 1U, "projects/p1/databases/(default)");
@@ -19847,6 +19891,7 @@ static void check_pipeline_empty_source(void) {
 
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_collection(void) {
   check_pipeline_empty_source();
+  check_pipeline_wire_errors();
   check_pipeline_missing_removals();
   CHECK(!femu_pipeline_batch_cut(1048560U, 0U, true));
   CHECK(femu_pipeline_batch_cut(1048561U, 0U, true));

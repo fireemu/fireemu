@@ -13897,6 +13897,15 @@ static void fs_tc_message(fs_tc_checker_t *c, const fs_tc_schema_t *schema, cons
   }
 }
 
+static void fs_tc_root(fs_tc_checker_t *c, const fs_tc_schema_t *schema, const femu_json_val_t *body) {
+  if (body->kind == FEMU_JSON_OBJECT) {
+    fs_tc_message(c, schema, body);
+  } else {
+    c->descriptions[0] = femu_slice_from_cstr("Invalid JSON payload received. Unknown name \"\": Root element must be a message.");
+    c->count = 1U;
+  }
+}
+
 static bool fs_tc_descriptions(const fs_tc_checker_t *c, femu_slice_t *message) {
   svc_buf_t m;
   sbuf_init(&m, c->arena, 256U);
@@ -13924,12 +13933,7 @@ static bool fs_reply_schema_refusal(const femu_json_val_t *body,
   }
   memset(c, 0, sizeof(*c));
   c->arena = arena;
-  if (body->kind == FEMU_JSON_OBJECT) {
-    fs_tc_message(c, schema, body);
-  } else {
-    c->descriptions[0] = femu_slice_from_cstr("Invalid JSON payload received. Unknown name \"\": Root element must be a message.");
-    c->count = 1U;
-  }
+  fs_tc_root(c, schema, body);
   if (c->oom) {
     if (streaming) (void)reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
     else (void)reply_svc_err(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
