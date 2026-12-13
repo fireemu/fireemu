@@ -742,7 +742,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
  * unterminated arrays and tables, long keys in messages, and input that is not NUL-terminated. */
 static const ci_toml_case_t k_ci_toml_edges[] = {
     {"a = 1\r\nb = 2\r\n", "{\"a\":1,\"b\":2}", NULL},
-    {"a = 1\rb = 2\n", NULL, "t.toml:1:6: expected the end of the line"},
+    {"a = 1\rb = 2\n", NULL, "t.toml:1:7: carriage return must be followed by newline, expected newline"},
     {"a = 1\nb", NULL, "t.toml:2:2: expected ="},
     {"a = \"\\u0030\\u0039\\u0061\\u0066\\u0041\\u0046\\u00C9\\u00e9\"",
      "{\"a\":\"09afAF\\u00c9\\u00e9\"}", NULL},
