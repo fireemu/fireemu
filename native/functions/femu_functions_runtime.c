@@ -7112,7 +7112,10 @@ static void rt_event_start(fn_dynbuf_t *out, const char *event, const char *proj
   fn_db_put_json_str(out, project, strlen(project));
 }
 
-char *femu_fn_ui_events(const femu_fn_runtime_t *rt, femu_fn_ui_cursor_t *cursor, bool initial) {
+char *femu_fn_ui_events(const femu_fn_runtime_t *rt, femu_fn_ui_cursor_t *cursor, bool initial,
+                        size_t *out_len, size_t *out_cap) {
+  if (out_len != NULL) *out_len = 0U;
+  if (out_cap != NULL) *out_cap = 0U;
   const femu_worker_logs_t *logs = &rt->worker_logs;
   const char *project = rt->srv->project_id;
   uint64_t generation = rt->outbox.epoch - 1U;
@@ -7175,8 +7178,13 @@ char *femu_fn_ui_events(const femu_fn_runtime_t *rt, femu_fn_ui_cursor_t *cursor
     if (!resync) fn_db_puts(&out, "\n\n");
   }
   if (resync) fn_db_puts(&out, "]}\n\n");
-  if (out.oom) fn_db_free(&out);
-  else *cursor = (femu_fn_ui_cursor_t){generation, rt->ui_last_history, logs->runner, logs->next_cursor, alive};
+  if (out.oom) {
+    fn_db_free(&out);
+  } else {
+    *cursor = (femu_fn_ui_cursor_t){generation, rt->ui_last_history, logs->runner, logs->next_cursor, alive};
+    if (out_len != NULL) *out_len = out.len;
+    if (out_cap != NULL) *out_cap = out.cap;
+  }
   return out.buf;
 }
 

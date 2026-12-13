@@ -860,9 +860,9 @@ static FEMU_TEST_NOINLINE void test_ui_1_auth_front(void) {
   /* A dot segment cannot climb from a project route to a client route. */
   ui1_api(&srv, "POST", UI1_ADMIN "/../../accounts:signUp", "{}", UI1_RESP);
   CHECK(ui1_is(g_ui1_resp, 400U, NULL));
-  /* Minting an ID token is not offered by this build. */
+  /* Minting an ID token for an unknown user returns 404 USER_NOT_FOUND. */
   ui1_api(&srv, "POST", "/ui/api/auth/emulator/v1/projects/demo-ui/accounts:mintIdToken", "{\"localId\":\"x\"}", UI1_RESP);
-  CHECK(ui1_is(g_ui1_resp, 501U, NULL));
+  CHECK(ui1_is(g_ui1_resp, 404U, "{\"error\":{\"code\":404,\"message\":\"USER_NOT_FOUND\"}}"));
   femu_server_destroy(&srv);
 }
 

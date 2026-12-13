@@ -58,8 +58,9 @@ typedef struct {
   bool alive;
 } femu_fn_ui_cursor_t;
 
-/* The caller owns the returned SSE batch and the enqueue response. */
-char *femu_fn_ui_events(const femu_fn_runtime_t *rt, femu_fn_ui_cursor_t *cursor, bool initial);
+/* The caller owns the returned SSE batch (`*out_len` bytes, `*out_cap` allocated capacity) and the enqueue response. */
+char *femu_fn_ui_events(const femu_fn_runtime_t *rt, femu_fn_ui_cursor_t *cursor, bool initial,
+                        size_t *out_len, size_t *out_cap);
 const femu_fn_def_t *femu_fn_ui_lookup(const femu_fn_runtime_t *rt, femu_slice_t name);
 uint16_t femu_fn_ui_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *def, const femu_json_val_t *request,
                             femu_arena_t *arena, char **body);

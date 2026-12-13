@@ -1279,8 +1279,10 @@ static femu_product_verdict_t front_auth_mint_id_token(femu_server_t *srv, femu_
   femu_json_val_t root;
   const femu_json_val_t *juid = NULL;
   if (req->body.len > 0U) {
-    if (femu_json_parse(req->body, &arena, &root) != FEMU_JSON_OK) {
+    femu_json_err_t je = femu_json_parse(req->body, &arena, &root);
+    if (je != FEMU_JSON_OK) {
       femu_arena_destroy(&arena);
+      if (je == FEMU_JSON_ERR_OOM) return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
       return answered_error(srv, conn, req, 400U, "INVALID_JSON_PAYLOAD : invalid JSON payload");
     }
     if (root.kind == FEMU_JSON_OBJECT) {
@@ -1987,13 +1989,13 @@ static femu_product_verdict_t front_stream(femu_server_t *srv, ui_ctx_t *ctx, fe
   static const femu_http_header_t k_stream[2] = {UI_HDR("cache-control", "no-cache"), UI_HDR("x-accel-buffering", "no")};
   if (functions) {
     memset(w, 0, sizeof(*w));
-    char *batch = femu_fn_ui_events(srv->fn_rt, &w->cursor, true);
+    size_t blen = 0U, bcap = 0U;
+    char *batch = femu_fn_ui_events(srv->fn_rt, &w->cursor, true, &blen, &bcap);
     if (!batch) return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
-    size_t blen = strlen(batch);
     uint8_t *owned = (uint8_t *)batch;
     femu_product_initial_result_t r = femu_product_stream_begin_owned_initial(
         srv, conn, 200U, "OK", "text/event-stream", k_stream, 2U, FEMU_PRODUCT_STREAM_CONNECTION_DEFAULT,
-        &owned, blen, blen + 1U);
+        &owned, blen, bcap);
     free(owned);
     if (r == FEMU_PRODUCT_INITIAL_LIMIT) {
       return answered_error(srv, conn, req, 503U, "UNAVAILABLE : stream buffer limit exceeded");
@@ -2048,13 +2050,16 @@ static void watch_tick(femu_server_t *srv, ui_watch_t *w, uint64_t now_ms) {
       return;
     }
     femu_fn_ui_cursor_t next = w->cursor;
-    char *batch = femu_fn_ui_events(srv->fn_rt, &next, false);
+    size_t blen = 0U, bcap = 0U;
+    char *batch = femu_fn_ui_events(srv->fn_rt, &next, false, &blen, &bcap);
     if (batch) {
-      size_t blen = strlen(batch);
       uint8_t *owned = (uint8_t *)batch;
-      if (femu_product_stream_enqueue_owned(srv, w->conn, &owned, blen, blen + 1U)) {
+      if (femu_product_stream_enqueue_owned(srv, w->conn, &owned, blen, bcap)) {
         w->cursor = next;
         w->beat_ms = now_ms;
+      } else {
+        femu_product_stream_exhaust(srv, w->conn);
+        w->active = false;
       }
       free(owned);
       return;
@@ -2081,6 +2086,7 @@ static void watch_tick(femu_server_t *srv, ui_watch_t *w, uint64_t now_ms) {
       if (ka != NULL) {
         if (!femu_product_stream_enqueue_owned(srv, w->conn, &ka, 14U, 15U)) {
           free(ka);
+          femu_product_stream_exhaust(srv, w->conn);
           w->active = false;
         }
       }
