@@ -358,12 +358,24 @@ static bool artifact_same_directory(int a, int b) {
 
 /* A pinned descriptor remains usable after a rename. Check that the configured path still reaches it. */
 static bool artifact_anchor_current(const artifact_destination_t *dest) {
-  if (!dest || !dest->advanced) return true;
+  if (!dest || dest->parent < 0 || !dest->path || !dest->path[0]) return true;
   char name[NAME_MAX + 1U], missing[PATH_MAX];
   bool shared = false;
   int current = artifact_open_parent(dest->path, name, missing, &shared);
   if (current < 0) return false;
-  bool ok = !strcmp(missing, dest->missing_parents) && artifact_same_directory(current, dest->parent);
+  bool ok = !strcmp(name, dest->name) && !strcmp(missing, dest->missing_parents) &&
+            artifact_same_directory(current, dest->parent);
+  close(current);
+  return ok;
+}
+
+static bool artifact_parent_current(const char *path, const char *expected_name, int parent) {
+  if (!path || !path[0] || parent < 0) return true;
+  char name[NAME_MAX + 1U], missing[PATH_MAX];
+  bool shared = false;
+  int current = artifact_open_parent(path, name, missing, &shared);
+  if (current < 0) return false;
+  bool ok = missing[0] == '\0' && !strcmp(name, expected_name) && artifact_same_directory(current, parent);
   close(current);
   return ok;
 }
@@ -690,7 +702,8 @@ static const char *artifact_publish(const artifact_destination_t *target, artifa
   error = writer(root, ctx);
   if (error) goto discard;
   error = "cannot publish the staged export";
-  if (!artifact_anchor_current(on_exit) || !artifact_check_target(parent, target, NULL) ||
+  if (!artifact_anchor_current(on_exit) || !artifact_parent_current(target->path, target->name, parent) ||
+      !artifact_check_target(parent, target, NULL) ||
       !artifact_open_same_identity(parent, stage, &identity) ||
       !artifact_atomic_publish(parent, stage, target->name, target->present)) goto discard;
   if (target->present && !artifact_open_same_identity(parent, stage, &target->expected)) {
