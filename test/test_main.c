@@ -19783,7 +19783,63 @@ static void check_pipeline_missing_removals(void) {
   femu_btree_destroy(&tree);
 }
 
+static void check_pipeline_empty_source(void) {
+  FILE *table = fopen("verification/pict/enterprise-pipeline-source.tsv", "r");
+  char line[96], profile[16], transport[16], source[16];
+  CHECK(table != NULL && fgets(line, sizeof(line), table) != NULL);
+  size_t checked = 0U;
+  while (fgets(line, sizeof(line), table)) {
+    CHECK(sscanf(line, "%15s %15s %15s", profile, transport, source) == 3);
+    if (strcmp(source, "collection") == 0) continue;
+    bool strict = strcmp(profile, "strict") == 0;
+    femu_cow_btree_t tree;
+    femu_btree_init(&tree);
+    femu_services_t svc;
+    CHECK(femu_services_init(&svc, &tree));
+    femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    svc.profile.firestore_enterprise = true;
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 65536U));
+    femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    const char *expected = strict ? "a pipeline needs at least an input stage; this text is not observed locally" :
+                                    "a pipeline needs at least an input stage";
+    if (strcmp(transport, "rest") == 0) {
+      const char *json = strcmp(source, "omitted") == 0 ? "{\"structuredPipeline\":{\"pipeline\":{}}}" :
+                         strcmp(source, "null") == 0 ? "{\"structuredPipeline\":{\"pipeline\":{\"stages\":null}}}" :
+                                                      "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[]}}}";
+      femu_slice_t body;
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", json, &body) == (strict ? 501U : 400U));
+      CHECK(fsc_has(body, expected) && fsc_has(body, strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT"));
+    } else {
+      uint8_t request[128], wrapped[] = {0x0aU, 0U};
+      size_t n = m5_pb_cstr(request, 1U, "projects/p1/databases/(default)");
+      n += m5_pb_bytes(request + n, 2U, wrapped, sizeof(wrapped));
+      uint32_t status = 0U;
+      const char *message = NULL;
+      uint8_t *frames = NULL;
+      size_t length = 0U;
+      bool mutated = false;
+      CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, n), now, &arena,
+          &status, &message, &frames, &length, &mutated));
+      CHECK(status == (strict ? 12U : 3U) && frames == NULL && length == 0U && !mutated);
+      CHECK(message && strcmp(message, expected) == 0);
+      femu_http_header_t headers[2];
+      CHECK(femu_services_grpc_error_headers(message, headers) == 1U);
+      CHECK(fsc_is(headers[0].name, "fireemu-code"));
+      CHECK(fsc_is(headers[0].value, strict ? "FS_PIPE_UNSUPPORTED_STAGE" : "FS_PIPE_INVALID"));
+    }
+    femu_arena_destroy(&arena);
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&tree);
+    checked++;
+  }
+  fclose(table);
+  CHECK(checked == 8U);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_collection(void) {
+  check_pipeline_empty_source();
   check_pipeline_missing_removals();
   CHECK(!femu_pipeline_batch_cut(1048560U, 0U, true));
   CHECK(femu_pipeline_batch_cut(1048561U, 0U, true));
