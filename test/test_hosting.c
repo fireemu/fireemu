@@ -43,7 +43,10 @@ static void hosting_config(int root, const char *tmp) {
   CHECK(!strcmp(srv->hosting->sites[0].name_json, "\"demo-hosting\""));
   femu_hosting_stop(srv);
   cfg.hosting_document = femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"redirects\":[{\"glob\":\"/g\",\"regex\":\"[\",\"destination\":\"/hit\"}]}}");
-  CHECK(femu_hosting_prepare(srv, &cfg));
+  CHECK(!femu_hosting_prepare(srv, &cfg));
+  femu_hosting_stop(srv);
+  cfg.hosting_document = femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"redirects\":[{\"source\":\"/g\",\"regex\":false,\"destination\":\"/hit\"}]}}");
+  CHECK(!femu_hosting_prepare(srv, &cfg));
   femu_hosting_stop(srv);
   cfg.hosting_document = femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"redirects\":[{\"source\":\"\",\"regex\":\"[\",\"destination\":\"/hit\"}]}}");
   CHECK(!femu_hosting_prepare(srv, &cfg));
@@ -288,6 +291,7 @@ static void hosting_requests(int root) {
   exchange_asset(srv, "/big.txt", "if-none-match", sha, 304, sha, "");
   streaming_range(srv, sha);
   srv->services.profile.kind = FEMU_PROFILE_EMULATOR;
+  exchange_asset(srv, "/old/id?", NULL, NULL, 302, "Location: /new/id?\r\n", "Redirecting to /new/id?");
   exchange_request(srv, "HEAD", "/big.txt", NULL, NULL, NULL, NULL, 200, "ETag: 2e6eba2b124d6370b289c4eefee08513", "");
   CHECK(unlinkat(root, "big.txt", 0) == 0);
   for (size_t i = 0; i < 4; i++) CHECK(unlinkat(root, files[i], 0) == 0);

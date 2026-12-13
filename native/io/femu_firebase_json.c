@@ -701,6 +701,19 @@ static bool fbj_database(fbj_ctx_t *c, const femu_json_val_t *section) {
   return true;
 }
 
+static bool fbj_hosting_public(const femu_json_val_t *section) {
+  if (!section) return false;
+  bool multi = section->kind == FEMU_JSON_ARRAY;
+  size_t count = multi ? section->u.array_val.count : 1U;
+  for (size_t i = 0; i < count; i++) {
+    const femu_json_val_t *site = multi ? &section->u.array_val.items[i] : section;
+    if (site->kind != FEMU_JSON_OBJECT) return false;
+    const femu_json_val_t *path = fbj_member(site, "public");
+    if (!path || path->kind != FEMU_JSON_STRING || !path->u.str_val.len) return false;
+  }
+  return count != 0;
+}
+
 bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char *label, const char *base_dir,
                                       femu_firebase_json_t *out, femu_firebase_json_note_fn_t note, void *note_ctx,
                                       char *err, size_t err_cap) {
@@ -726,7 +739,9 @@ bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char 
   } else if (root.kind != FEMU_JSON_OBJECT) {
     ok = fbj_fail(&c, "%s: firebase.json must be an object", label);
   } else {
-    out->has_hosting = fbj_member(&root, "hosting") != NULL;
+    const femu_json_val_t *hosting = fbj_member(&root, "hosting");
+    out->has_hosting = hosting != NULL;
+    out->valid_hosting_public = fbj_hosting_public(hosting);
     ok = fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
          fbj_database(&c, fbj_member(&root, "database")) && fbj_functions(&c, fbj_member(&root, "functions")) &&
          fbj_emulators(&c, fbj_member(&root, "emulators"), allow);

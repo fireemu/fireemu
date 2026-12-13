@@ -1174,7 +1174,7 @@ FILE *femu_discover_firebase(char *path, char *base, size_t cap) {
 }
 
 /* Judge and read the same open file, even when the candidate is a symlink. */
-static bool discover_up_config(const char **path, up_owned_t *o, bool hosting) {
+static bool discover_up_config(const char **path, up_owned_t *o) {
   struct stat dir, toml_stat, json_stat;
   if (stat(".", &dir)) return true;
   if (dir.st_mode & S_IWOTH) {
@@ -1186,7 +1186,7 @@ static bool discover_up_config(const char **path, up_owned_t *o, bool hosting) {
   }
   FILE *toml = open_config_candidate("fireemu.toml", &toml_stat);
   FILE *json = open_config_candidate("fireemu.json", &json_stat);
-  bool firebase = !toml && !json && hosting;
+  bool firebase = !toml && !json;
   char base[FEMU_FIREBASE_JSON_MAX_PATH];
   if (firebase) json = femu_discover_firebase(o->firebase_json_path, base, sizeof(base));
   if (!toml && !json) return true;
@@ -1554,7 +1554,7 @@ static int cmd_up(int argc, char **argv) {
       return 1;
     }
   } else if (!firebase_json_flag && !owned.no_config_discovery) {
-    if (!discover_up_config(&config_path, &owned, selection.hosting)) {
+    if (!discover_up_config(&config_path, &owned)) {
       up_owned_free(&owned);
       return 1;
     }

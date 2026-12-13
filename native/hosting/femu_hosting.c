@@ -100,7 +100,7 @@ static const char *rule_pattern(femu_arena_t *a, const json *rule, bool *regex) 
   return pattern && *pattern ? pattern : NULL;
 }
 
-static bool valid_config(femu_arena_t *a, const json *v) {
+static bool valid_config(const json *v) {
   if ((get(v, "cleanUrls") && flag(v, "cleanUrls") < 0) ||
       (get(v, "trailingSlash") && flag(v, "trailingSlash") < 0)) return false;
   const char *keys[] = {"headers", "rewrites", "redirects"};
@@ -110,11 +110,11 @@ static bool valid_config(femu_arena_t *a, const json *v) {
     for (size_t j = 0; j < count(rules); j++) {
       const json *rule = item(rules, j);
       if (rule->kind != FEMU_JSON_OBJECT) return false;
-      bool regex;
-      const char *pattern = rule_pattern(a, rule, &regex);
-      if (regex && pattern) {
+      const json *regex = get(rule, "regex");
+      if (regex) {
+        if (regex->kind != FEMU_JSON_STRING) return false;
         femu_re2_prog_t re;
-        if (femu_re2_compile(femu_slice_from_cstr(pattern), &re) != FEMU_RE2_OK) return false;
+        if (femu_re2_compile(regex->u.str_val, &re) != FEMU_RE2_OK) return false;
         femu_re2_destroy(&re);
       }
     }
@@ -151,7 +151,7 @@ bool femu_hosting_prepare(femu_server_t *srv, const femu_server_config_t *cfg) {
     h->count++;
     char *pub = str(a, get(v, "public"));
     const json *id = get(v, "site"), *target = get(v, "target");
-    if (!pub || !valid_config(a, v) || (multi && !id && !target) || (id && target)) return false;
+    if (!pub || !*pub || !valid_config(v) || (multi && !id && !target) || (id && target)) return false;
     if (target) {
       char *key = str(a, target);
       const json *list = key && *key ? get(targets, key) : NULL;
@@ -694,7 +694,7 @@ static void redirect(request *r, int status, const char *target, bool configured
   char *location = body + strlen(body), *p = location;
   const char *parts[] = {target, query};
   for (int i = 0; i < 2; i++) {
-    if (i && (*query || (strict(r) && r->req->query_raw.ptr))) *p++ = strchr(target, '?') ? '&' : '?';
+    if (i && (*query || r->req->query_raw.ptr)) *p++ = strchr(target, '?') ? '&' : '?';
     for (const unsigned char *q = (const unsigned char *)parts[i]; *q; q++) {
       if (!configured || (i && strict(r)) || isalnum(*q) || strchr(";/?:@&=+$,#-_.!~*'()", *q)) *p++ = (char)*q;
       else p += sprintf(p, "%%%02X", *q);

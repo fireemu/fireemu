@@ -293,10 +293,6 @@ static int load_configuration(execution *x) {
   snprintf(x->description, sizeof(x->description), "%s%s%s%s%s", config ? config : "",
            config ? (implicit ? found : " (--config)") : "", config && firebase ? "; " : "",
            firebase ? firebase : "", firebase ? how : extra);
-  if (implicit && firebase && !config && !x->plan) {
-    x->up[x->count++] = "--firebase-json";
-    x->up[x->count++] = x->discovered_firebase;
-  }
   bool targeted = fb->storage_count && *fb->storage[0].target;
   femu_storage_targets_t *targets = targeted ? calloc(1, sizeof(*targets)) : NULL;
   if (targeted && !targets) return 1;
@@ -330,8 +326,11 @@ static bool resolve(execution *x) {
   femu_product_selection_t sel;
   femu_product_selection_parse(x->only, &sel, NULL, 0);
   unsigned mask = sel.appcheck_targets;
-  if (sel.hosting && !fb->has_hosting) x->hosting_error = "--only hosting requires hosting.public in firebase.json";
-  x->started[HOSTING] = fb->has_hosting && (!sel.given || sel.hosting);
+  bool hosting = sel.hosting || (!sel.given && fb->has_hosting);
+  if (hosting && !fb->valid_hosting_public)
+    x->hosting_error = sel.hosting ? "--only hosting requires hosting.public in firebase.json"
+                                   : "hosting.public must be a non-empty string for each site in firebase.json";
+  x->started[HOSTING] = hosting && fb->valid_hosting_public;
   x->started[FS] = mask & FEMU_APPCHECK_TARGET_FIRESTORE;
   x->started[AUTH] = mask & FEMU_APPCHECK_TARGET_AUTH;
   x->started[STORAGE] = mask & FEMU_APPCHECK_TARGET_STORAGE;
