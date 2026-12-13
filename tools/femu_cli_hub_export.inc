@@ -344,8 +344,9 @@ static bool hub_storage_visit(femu_slice_t key, femu_slice_t value, void *ctx) {
 static bool hub_storage(hub_stage_t *stage, int dir, femu_server_t *srv) {
   femu_arena_t *arena = &stage->arena;
   const femu_cow_btree_t *tree = &srv->services.storage_store;
-  char bucket[sizeof(srv->project_id) + 16];
-  snprintf(bucket, sizeof(bucket), "%s.appspot.com", srv->project_id);
+  char bucket[sizeof(srv->project_id) + sizeof(".firebasestorage.app")];
+  snprintf(bucket, sizeof(bucket), "%s.%s", srv->project_id,
+           femu_storage_default_suffix(srv->services.profile.kind == FEMU_PROFILE_STRICT, srv->services.storage_settings));
   hub_storage_t store = {.srv = srv, .stage = stage, .metadata = hub_dir(dir, "metadata"), .blobs = hub_dir(dir, "blobs")};
   store.names = femu_arena_calloc(arena, tree->entry_count + 1, sizeof(*store.names));
   if (store.names && store.metadata >= 0 && store.blobs >= 0) {
@@ -423,7 +424,13 @@ static const char *hub_write_suite(int root, void *ctx) {
   return error;
 }
 
+typedef struct {
+  femu_hub_export_fn run; /* The Hub dispatches through the first member. */
+  artifact_destination_t *on_exit;
+} hub_export_settings_t;
+
 static const char *hub_export(femu_server_t *srv, const char *path, femu_hub_omissions_t *lost) {
+  const hub_export_settings_t *settings = srv->product_settings[FEMU_HUB_SLOT];
   artifact_destination_t target = {.parent = -1};
   if (!srv->auth_disabled) target.sections |= ART_AUTH;
   if (srv->bound_firestore_port) target.sections |= ART_FIRESTORE;
@@ -431,7 +438,7 @@ static const char *hub_export(femu_server_t *srv, const char *path, femu_hub_omi
   if (srv->bound_product_port[FEMU_PRODUCT_DATABASE]) target.sections |= ART_DATABASE;
   hub_export_ctx_t ctx = {srv, lost};
   const char *error;
-  if (artifact_prepare_destination(&target, path)) error = artifact_publish(&target, hub_write_suite, &ctx);
+  if (artifact_prepare_destination(&target, path)) error = artifact_publish(&target, hub_write_suite, &ctx, settings->on_exit);
   else if (target.present && S_ISLNK(target.expected.st_mode)) error = "the export target is a symlink, which an export never follows";
   else if (errno == ENOTDIR) error = "the export target is not a directory";
   else if (errno == EACCES) error = "the export directory or its parent is not trusted";

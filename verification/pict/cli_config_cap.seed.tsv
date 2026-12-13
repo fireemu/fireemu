@@ -1,0 +1,4 @@
+Format	Deny	Allow
+plain	off	none
+json	on	file
+json	on	none

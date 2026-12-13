@@ -217,6 +217,7 @@ typedef struct {
   int parent;
   char name[NAME_MAX + 1U];
   char missing_parents[PATH_MAX];
+  const char *path;
   bool present;
   bool below_shared;
   unsigned sections;
@@ -349,7 +350,36 @@ static int artifact_open_parent(const char *path, char name[NAME_MAX + 1U], char
   }
 }
 
-static int artifact_make_parents(int anchor, const char *missing) {
+static bool artifact_same_directory(int a, int b) {
+  struct stat left, right;
+  return !fstat(a, &left) && !fstat(b, &right) && left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+}
+
+/* A pinned descriptor remains usable after a rename. Check that the configured path still reaches it. */
+static bool artifact_anchor_current(const artifact_destination_t *dest) {
+  if (!dest || dest->parent < 0 || !dest->path || !dest->path[0]) return true;
+  char name[NAME_MAX + 1U], missing[PATH_MAX];
+  bool shared = false;
+  int current = artifact_open_parent(dest->path, name, missing, &shared);
+  if (current < 0) return false;
+  bool ok = !strcmp(name, dest->name) && !strcmp(missing, dest->missing_parents) &&
+            artifact_same_directory(current, dest->parent);
+  close(current);
+  return ok;
+}
+
+static bool artifact_parent_current(const char *path, const char *expected_name, int parent) {
+  if (!path || !path[0] || parent < 0) return true;
+  char name[NAME_MAX + 1U], missing[PATH_MAX];
+  bool shared = false;
+  int current = artifact_open_parent(path, name, missing, &shared);
+  if (current < 0) return false;
+  bool ok = missing[0] == '\0' && !strcmp(name, expected_name) && artifact_same_directory(current, parent);
+  close(current);
+  return ok;
+}
+
+static int artifact_make_parents(int anchor, const char *missing, artifact_destination_t *on_exit) {
   int parent = dup(anchor);
   while (parent >= 0 && *missing != '\0') {
     size_t n = strcspn(missing, "/");
@@ -358,6 +388,22 @@ static int artifact_make_parents(int anchor, const char *missing) {
     component[n] = '\0';
     int next = mkdirat(parent, component, 0700) == 0
                    ? openat(parent, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    /* Advance only through components created here, including a partial common prefix. */
+    if (next >= 0 && on_exit && on_exit->parent >= 0 &&
+        strcspn(on_exit->missing_parents, "/") == n && !memcmp(on_exit->missing_parents, component, n) &&
+        artifact_same_directory(parent, on_exit->parent)) {
+      int pinned = fcntl(next, F_DUPFD_CLOEXEC, 0);
+      if (pinned < 0) {
+        close(next);
+        next = -1;
+      } else {
+        close(on_exit->parent);
+        on_exit->parent = pinned;
+        char *rest = on_exit->missing_parents + n;
+        if (*rest) ++rest;
+        memmove(on_exit->missing_parents, rest, strlen(rest) + 1);
+      }
+    }
     int failure = errno;
     (void)close(parent);
     if (next < 0) errno = failure;
@@ -432,6 +478,7 @@ static bool artifact_target_allowed(int root, const char *auth_project) {
 }
 
 static bool artifact_prepare_destination(artifact_destination_t *target, const char *path) {
+  target->path = path;
   target->parent = artifact_open_parent(path, target->name, target->missing_parents, &target->below_shared);
   if (target->parent < 0) return false;
   if (target->missing_parents[0] != '\0') return true;
@@ -608,9 +655,22 @@ static bool artifact_check_target(int parent, const artifact_destination_t *targ
 
 typedef const char *(*artifact_writer_t)(int root, void *ctx);
 
-static const char *artifact_publish(const artifact_destination_t *target, artifact_writer_t writer, void *ctx) {
+static const char *artifact_publish(const artifact_destination_t *target, artifact_writer_t writer, void *ctx,
+                                    artifact_destination_t *on_exit) {
+  if (!artifact_anchor_current(target) || !artifact_anchor_current(on_exit)) return "the export parent changed";
+  bool same = false;
+  if (on_exit && on_exit->parent >= 0 && !strcmp(target->name, on_exit->name) &&
+      !strcmp(target->missing_parents, on_exit->missing_parents)) {
+    struct stat a, b;
+    if (fstat(target->parent, &a) || fstat(on_exit->parent, &b)) return "cannot inspect export parents";
+    same = a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+    if (same && (target->present != on_exit->present ||
+                 (target->present && (target->expected.st_dev != on_exit->expected.st_dev ||
+                                      target->expected.st_ino != on_exit->expected.st_ino))))
+      return "the export destination changed";
+  }
   if (!artifact_parent_trusted(target->parent, NULL)) return "untrusted export parent directory";
-  int parent = artifact_make_parents(target->parent, target->missing_parents);
+  int parent = artifact_make_parents(target->parent, target->missing_parents, on_exit);
   if (parent < 0) return "cannot create the export parent directory";
   int previous = -1, root = -1;
   char stage[64];
@@ -640,7 +700,9 @@ static const char *artifact_publish(const artifact_destination_t *target, artifa
   error = writer(root, ctx);
   if (error) goto discard;
   error = "cannot publish the staged export";
-  if (!artifact_check_target(parent, target, NULL) || !artifact_open_same_identity(parent, stage, &identity) ||
+  if (!artifact_anchor_current(on_exit) || !artifact_parent_current(target->path, target->name, parent) ||
+      !artifact_check_target(parent, target, NULL) ||
+      !artifact_open_same_identity(parent, stage, &identity) ||
       !artifact_atomic_publish(parent, stage, target->name, target->present)) goto discard;
   if (target->present && !artifact_open_same_identity(parent, stage, &target->expected)) {
     error = "the export target changed during publication";
@@ -650,6 +712,15 @@ static const char *artifact_publish(const artifact_destination_t *target, artifa
   error = NULL;
   if (previous >= 0 && (!artifact_walk(previous, -1, 0, NULL) || unlinkat(parent, stage, AT_REMOVEDIR) != 0))
     error = target->auth_project ? "cannot remove the displaced Auth artifact" : "cannot remove the displaced export";
+  if (!error && same) {
+    /* Keep the verified stage identity even if another process replaces the published name. */
+    close(on_exit->parent);
+    on_exit->parent = parent;
+    parent = -1;
+    on_exit->missing_parents[0] = '\0';
+    on_exit->present = true;
+    on_exit->expected = identity;
+  }
   goto done;
 discard:
   failure = errno;
@@ -659,7 +730,7 @@ done:
   if (error && !failure) failure = errno;
   if (root >= 0) close(root);
   if (previous >= 0) close(previous);
-  close(parent);
+  if (parent >= 0) close(parent);
   errno = failure;
   return error;
 }

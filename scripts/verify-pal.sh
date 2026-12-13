@@ -281,6 +281,7 @@ verify_kernel "femu_rtdb_namespace" "native/rtdb/femu_rtdb_namespace.c" \
 verify_kernel "femu_rtdb_request" "native/rtdb/femu_rtdb_request.c" \
   femu_rtdb_percent_value femu_rtdb_timeout_class femu_rtdb_limit_clamp param_count_step
 verify_kernel "femu_rtdb_ws" "native/rtdb/femu_rtdb_ws.h" femu_rtdb_ws_fits
+verify_kernel "femu_rtdb_lp" "native/rtdb/femu_rtdb_lp.h" femu_rtdb_lp_fits
 verify_kernel "femu_rtdb_rest" "native/rtdb/femu_rtdb_rest.c" \
   femu_rtdb_access_allowed femu_rtdb_access_administers
 # 19. Realtime Database rules reader: UTF-16 widths, columns, escapes (4 kernels)
@@ -364,6 +365,7 @@ verify_kernel "functions_await_options" "native/functions/femu_fn_await_options.
 verify_kernel "functions_named_wait" "native/functions/femu_fn_await_scope.h" femu_fn_await_owns femu_fn_await_project_fits
 verify_kernel "femu_functions_event_trace" "native/functions/femu_functions_event_trace.h" femu_fn_event_trace_enabled femu_fn_event_trace_nonzero femu_fn_event_trace_object
 verify_kernel "femu_appcheck_text" "native/io/femu_appcheck_text.h" femu_appcheck_escape_scalar femu_appcheck_hex_value femu_appcheck_ttl_valid femu_appcheck_binding_problem
+verify_kernel "femu_cli_exec" "tools/femu_cli_exec.h" femu_exec_refuse femu_exec_status
 verify_kernel "femu_cli_only" "native/io/femu_cli_only.h" femu_only_qualifier femu_only_space_width femu_only_startable
 verify_kernel "femu_control_diagnostics" "native/io/femu_control_diagnostics.h" femu_control_suffix_offset femu_control_function_action
 verify_kernel "femu_appcheck_fields" "native/io/femu_appcheck_fields.h" femu_appcheck_field_problem femu_appcheck_service_problem
@@ -384,7 +386,9 @@ verify_kernel "femu_pipeline_sort_name" "native/services/femu_pipeline_sort_name
 verify_kernel "femu_storage_list_cursor" "native/services/femu_storage_list_cursor.h" femu_storage_page_limit femu_storage_empty_cursor
 verify_kernel "femu_fn_message_ids" "native/functions/femu_fn_message_ids.h" femu_fn_message_advance femu_fn_message_counter
 verify_kernel "femu_cli_hub_clients" "tools/femu_cli_hub_clients.h" femu_hub_response_fits
-verify_kernel "femu_config_show_filter" "tools/femu_config_show_filter.h" femu_config_show_keep femu_config_show_origin femu_config_show_exact
+verify_kernel "femu_config_show_filter" "tools/femu_config_show_filter.h" femu_config_show_keep femu_config_show_origin femu_config_show_exact femu_config_lint_refuse
+verify_kernel "femu_cli_doctor" "tools/femu_cli_doctor.h" femu_doctor_ok
+verify_kernel "femu_cli_init" "tools/femu_cli_init.h" femu_init_reference_only
 verify_kernel "femu_listener_policy" "native/io/femu_listener_policy.h" femu_control_port_match femu_peer_loopback
 verify_kernel "femu_cli_port_parser" "native/io/femu_cli_port_parser.h" femu_cli_port_step
 verify_kernel "femu_auth_mfa_batch" "native/services/femu_auth_mfa_batch.h" femu_auth_mfa_batch_error femu_auth_batch_shape_error femu_auth_batch_byte_count femu_auth_account_json_issue

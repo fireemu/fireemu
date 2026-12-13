@@ -379,6 +379,9 @@ bool femu_rtdb_sse_view(const femu_rtdb_tree_t *tree, const femu_rtdb_path_t *pa
 /* A compact SSE put or patch event, using a relative path that starts with a slash. */
 bool femu_rtdb_sse_event(bool patch, femu_slice_t path, const femu_rtdb_json_t *value, femu_rtdb_text_t *out);
 
+/* Render the same JSON refusal for HTTP transports and REST. */
+void femu_rtdb_rest_error(femu_rtdb_response_t *response, uint16_t status, const char *message);
+
 /* The interim refusal of what this build does not serve yet: 400 with a JSON error naming the unit, and
  * `response->pending` set. It is the only place such an answer is made. */
 void femu_rtdb_rest_pending(femu_rtdb_pending_t what, femu_rtdb_response_t *response);

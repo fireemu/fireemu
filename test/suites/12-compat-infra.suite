@@ -2,6 +2,8 @@
 # 名前順に実行されるので、速いグループほど番号を小さくする。
 test_compat_infra_profile_derivations
 test_compat_infra_profile_matrix
+test_cli_doctor
+test_config_lint_policy
 test_compat_infra_config_json
 test_compat_infra_config_toml
 test_compat_infra_config_refusals
@@ -12,3 +14,4 @@ test_compat_infra_server_rules_at_init
 test_compat_infra_route_tables_decline
 test_compat_infra_cli
 test_compat_infra_auth_token_flags
+test_cli_exec

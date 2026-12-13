@@ -253,6 +253,7 @@ harness verification/cbmc/verify_cli_port_flags.c proof_cli_port_flags 0 "" "--u
 harness verification/cbmc/verify_listen_backlog.c proof_listen_backlog 0 "" "--unwind 8 --unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_listen_ids.c proof_listen_ids 0 "" "--unwind 6 --unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_listen_query.c proof_listen_query 0 "" "--unsigned-overflow-check --memory-leak-check"
+harness verification/cbmc/verify_cli_exec.c proof_cli_exec 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_cli_only.c proof_cli_only 0 "-Inative/pubsub" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_control_diagnostics.c proof_control_diagnostics 0 "" "--drop-unused-functions --slice-formula --unwind 20 --unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_restore_reply.c proof_restore_reply 0 "" "--drop-unused-functions --slice-formula --unwind 65 --unsigned-overflow-check"
@@ -309,6 +310,8 @@ harness verification/cbmc/verify_auth_mfa_shapes.c proof_auth_mfa_shapes 0 "-Ina
 harness verification/cbmc/verify_appcheck_runtime_id.c proof_appcheck_runtime_id 0 "" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_retry_idle.c proof_functions_retry_idle 0 "" "--object-bits 12 --unwind 5 --unsigned-overflow-check --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_functions_task_manual_state.c proof_functions_task_manual_state 0 "" "--object-bits 12 --unwind 6 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_cli_doctor.c proof_cli_doctor 0 "" "--unwind 1 --unsigned-overflow-check"
+harness verification/cbmc/verify_cli_init.c proof_cli_init 0 "" "--unwind 1 --unsigned-overflow-check"
 harness verification/cbmc/verify_listener_selection.c proof_listener_selection 0 "" "--unwind 1 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_config_port.c proof_storage_config_port 0 "" "--unwind 4 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_targets.c proof_storage_targets 0 "" "--unwind 6 --unsigned-overflow-check"
@@ -577,6 +580,7 @@ harness verification/cbmc/verify_oidc_refresh_attributes.c proof_oidc_refresh_sp
 # Firestore's WebChannel codec (native/services/femu_fs_webchannel.c): UTF-16 units, decimal width, the u64 parse
 # (exact under 20 digits, the u64::MAX boundary at 20) and a frame's layout.
 harness verification/cbmc/verify_rtdb_ws.c proof_rtdb_ws_limit 0 "-Inative/rtdb" "--object-bits 12 --unwind 2"
+harness verification/cbmc/verify_rtdb_lp.c proof_rtdb_lp_limit 0 "-Inative/rtdb" "--object-bits 12 --unwind 2"
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_utf16_units 0 "-Inative/rtdb" "--object-bits 12 --unwind 8"
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_decimal_digits 0 "-Inative/rtdb" "--object-bits 12 --unwind 22"
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64 0 "-Inative/rtdb" "--object-bits 12 --unwind 8"

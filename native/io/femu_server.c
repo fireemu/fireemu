@@ -5079,9 +5079,8 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     /* Each enabled product contributes a leading comma after the two project variables. */
     char discovery[768] = "";
     if (hub_running) {
-      const char *suffix = srv->services.profile.kind == FEMU_PROFILE_STRICT &&
-          femu_storage_settings_default_buckets(cfg->storage_settings) == FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP
-          ? "firebasestorage.app" : "appspot.com";
+      const char *suffix = femu_storage_default_suffix(srv->services.profile.kind == FEMU_PROFILE_STRICT,
+                                                       cfg->storage_settings);
       int used = snprintf(discovery, sizeof(discovery),
                           ",\"FIREEMU_CONTROL_TOKEN\":\"%s\",\"FIREEMU_CONTROL_URL\":\"http://%s:%u/v1/\"",
                           srv->control_token, control_host, (unsigned)srv->bound_http_port);

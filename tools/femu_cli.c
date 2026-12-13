@@ -1,8 +1,15 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "femu_cli_help.h"
+#include "femu_cli_doctor.h"
+#include "femu_cli_init.h"
+#include "femu_cli_exec.h"
 #include <arpa/inet.h>
 #include <inttypes.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "femu_listener_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1001,7 +1008,7 @@ static int cmd_diff_wire(void) {
   return 0;
 }
 
-static void discover_firebase_json_functions_dir(char *out_dir, size_t out_cap) {
+void discover_firebase_json_functions_dir(char *out_dir, size_t out_cap) {
   out_dir[0] = '\0';
   FILE *fp = fopen("firebase.json", "rb");
   if (!fp) return;
@@ -1092,6 +1099,7 @@ static char *read_config_rules(const char *path, size_t *out_len) {
 typedef struct {
   femu_config_t config;
   bool has_config;
+  bool config_discovered;
   bool no_config_discovery;
   char *firestore_rules;
   char *storage_rules;
@@ -1120,11 +1128,72 @@ static void up_owned_free(up_owned_t *o) {
   memset(o, 0, sizeof(*o));
 }
 
-/* Applies `--config <path>` to `cfg` (flags given on the command line win afterwards). `false` after printing
- * the error. */
-static bool apply_up_config(const char *path, femu_server_config_t *cfg, up_owned_t *o) {
+static FILE *open_config_candidate(const char *path, struct stat *st) {
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+  if (fd < 0) return NULL;
+  if (!fstat(fd, st) && S_ISREG(st->st_mode)) {
+    FILE *fp = fdopen(fd, "rb");
+    if (fp) return fp;
+  }
+  close(fd);
+  return NULL;
+}
+
+static bool trusted_config_owner(uid_t owner) {
+  if (owner == 0 || owner == geteuid()) return true;
+  const char *sudo_uid = getenv("SUDO_UID");
+  if (geteuid() != 0 || !sudo_uid || !*sudo_uid || sudo_uid[strspn(sudo_uid, "0123456789")]) return false;
+  return strtoull(sudo_uid, NULL, 10) == owner;
+}
+
+/* Judge and read the same open file, even when the candidate is a symlink. */
+static bool discover_up_config(const char **path, up_owned_t *o) {
+  struct stat dir, toml_stat, json_stat;
+  if (stat(".", &dir)) return true;
+  if (dir.st_mode & S_IWOTH) {
+    struct stat probe;
+    if (!lstat("fireemu.toml", &probe) || !lstat("fireemu.json", &probe)) {
+      fprintf(stderr, "warning: config discovery skipped a directory writable by any user\n");
+    }
+    return true;
+  }
+  FILE *toml = open_config_candidate("fireemu.toml", &toml_stat);
+  FILE *json = open_config_candidate("fireemu.json", &json_stat);
+  if (!toml && !json) return true;
+  if (toml && json) {
+    fclose(toml);
+    fclose(json);
+    fprintf(stderr, "error: both fireemu.toml and fireemu.json exist; remove one or select a file with --config\n");
+    return false;
+  }
+  FILE *fp = toml ? toml : json;
+  const struct stat *st = toml ? &toml_stat : &json_stat;
+  const char *name = toml ? "fireemu.toml" : "fireemu.json";
+  if (!trusted_config_owner(st->st_uid) || (st->st_mode & S_IWOTH)) {
+    fprintf(stderr, "warning: config discovery skipped %s because its owner or permissions are untrusted\n", name);
+    fclose(fp);
+    return true;
+  }
+  size_t cap = (size_t)FEMU_CONFIG_MAX_BYTES + 1;
+  uint8_t *data = malloc(cap);
+  char err[512] = "out of memory";
+  bool ok = false;
+  if (data) {
+    size_t n = fread(data, 1, cap, fp);
+    if (ferror(fp)) snprintf(err, sizeof err, "cannot read: I/O error");
+    else ok = femu_config_parse(femu_slice_from_bytes(data, n), toml != NULL, name, &o->config,
+                                print_config_note, (void *)(uintptr_t)name, err, sizeof err);
+  }
+  free(data);
+  fclose(fp);
+  if (!ok) fprintf(stderr, "error: %s: %s\n", name, err);
+  else *path = name;
+  return ok;
+}
+
+/* Apply the loaded configuration before command-line overrides. */
+static bool apply_up_config(femu_server_config_t *cfg, up_owned_t *o) {
   char err[512] = {0};
-  if (!femu_config_load_cli(path, &o->config, print_config_note, (void *)(uintptr_t)path, NULL, NULL)) return false;
   o->has_config = true;
   const femu_config_t *c = &o->config;
   if (c->has_http_port) cfg->http_port = c->http_port;
@@ -1370,8 +1439,6 @@ int femu_cli_open_export_directory(const char *path) {
 
 #include "femu_cli_hub_export.inc"
 
-static const femu_hub_export_fn hub_exporter = hub_export;
-
 static void up_profile_banner(femu_profile_kind_t kind) {
   /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */
   printf("%s\n", femu_profile_banner_line(kind));
@@ -1405,6 +1472,8 @@ static int cmd_up(int argc, char **argv) {
   uint16_t product_flag_port[FEMU_PRODUCT_COUNT] = {0U};
   bool storage_flag_given = false;
   uint16_t storage_flag_port = 0U;
+  artifact_destination_t destination = {.parent = -1};
+  const hub_export_settings_t hub_exporter = {hub_export, &destination};
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   femu_profile_t default_profile = {0};
@@ -1451,6 +1520,8 @@ static int cmd_up(int argc, char **argv) {
         return 2;
       }
       config_path = argv[++i];
+    } else if (strcmp(argv[i], "--no-config-discovery") == 0) {
+      owned.no_config_discovery = true;
     } else if (strcmp(argv[i], "--owner-stdin") == 0 || strcmp(argv[i], "--require-control-token") == 0) {
       continue;
     } else if (i + 1 < argc) {
@@ -1459,10 +1530,22 @@ static int cmd_up(int argc, char **argv) {
       ++i;
     }
   }
+  if (config_path) {
+    if (!femu_config_load_cli(config_path, &owned.config, print_config_note, (void *)(uintptr_t)config_path, NULL, NULL)) {
+      up_owned_free(&owned);
+      return 1;
+    }
+  } else if (!firebase_json_flag && !owned.no_config_discovery) {
+    if (!discover_up_config(&config_path, &owned)) {
+      up_owned_free(&owned);
+      return 1;
+    }
+    if (config_path != NULL) owned.config_discovered = true;
+  }
   bool has_hub_port_flag = false, hub_auto = false;
   uint16_t hub_port = 4400U;
   bool has_ui_port_flag = false;
-  if (config_path != NULL && !apply_up_config(config_path, &cfg, &owned)) {
+  if (config_path != NULL && !apply_up_config(&cfg, &owned)) {
     up_owned_free(&owned);
     return 1;
   }
@@ -1491,7 +1574,7 @@ static int cmd_up(int argc, char **argv) {
     if ((strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--firebase-json") == 0) && i + 1 < argc) {
       ++i; /* applied above */
     } else if (strcmp(argv[i], "--no-config-discovery") == 0) {
-      owned.no_config_discovery = true;
+      continue; /* applied above */
     } else if (strcmp(argv[i], "--eventarc-port") == 0) {
       fprintf(stderr, "femu_cli up: --eventarc-port: femu_cli has no Eventarc emulator (unsupported)\n");
       up_owned_free(&owned);
@@ -1583,7 +1666,7 @@ static int cmd_up(int argc, char **argv) {
       }
       ++i;
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
-      log_quiet = strcmp(argv[i + 1], "quiet") == 0;
+      log_quiet = strcmp(argv[i + 1], "quiet") == 0 || strcmp(argv[i + 1], "silent") == 0;
       ++i; /* Accepted for CLI parity with `fireemu up --log-verbosity quiet` */
     } else {
       fprintf(stderr, "femu_cli up: unknown or incomplete option '%s'\n", argv[i]);
@@ -1598,7 +1681,8 @@ static int cmd_up(int argc, char **argv) {
   cfg.auth_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_AUTH) == 0U;
   cfg.firestore_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FIRESTORE) == 0U;
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
-  bool discovered = !owned.has_config && !owned.has_firebase_json && !owned.no_config_discovery;
+  bool discovered = (!owned.has_config && !owned.has_firebase_json && !owned.no_config_discovery) ||
+                    (owned.config_discovered && !firebase_json_flag);
   if (!apply_up_project(&cfg, &owned, requested_project, discovered)) {
     free(appcheck_config);
     up_owned_free(&owned);
@@ -1789,7 +1873,7 @@ static int cmd_up(int argc, char **argv) {
   }
 
   bool defer_banner = cfg.functions_dir && cfg.profile->functions_isolation_function && !cfg.functions_runner;
-  if (!defer_banner) up_profile_banner(cfg.profile->kind);
+  if (!defer_banner && !log_quiet) up_profile_banner(cfg.profile->kind);
 
   if (cfg.has_firestore_create_time) {
     cfg.clock_start = femu_server_config_clock_start(&cfg);
@@ -1823,7 +1907,7 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
 
-  artifact_destination_t destination = {.parent = -1, .auth_project = cfg.project_id};
+  destination.auth_project = cfg.project_id;
   if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir)) {
     fprintf(stderr, "femu_cli up: unsupported Auth artifact destination '%s': %s\n", export_dir, strerror(errno));
     if (destination.parent >= 0) (void)close(destination.parent);
@@ -1849,7 +1933,7 @@ static int cmd_up(int argc, char **argv) {
                                                  import_dir != NULL ? &artifact_config.project : NULL);
   femu_arena_destroy(&artifact_config.arena);
   free(import_accounts);
-  if (defer_banner && !srv.refused_function_count) up_profile_banner(cfg.profile->kind);
+  if (defer_banner && !log_quiet && !srv.refused_function_count) up_profile_banner(cfg.profile->kind);
   if (!started) {
     if (destination.parent >= 0) (void)close(destination.parent);
     if (srv.refused_function_count) {
@@ -1892,13 +1976,13 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(&owned);
     return 2;
   }
-  if (femu_ui_bound_port(&srv) != 0U) {
+  if (!log_quiet && femu_ui_bound_port(&srv) != 0U) {
     fprintf(stderr, "Emulator UI: http://127.0.0.1:%u/ui/\n", (unsigned)femu_ui_bound_port(&srv));
   }
   int rc = femu_server_run(&srv);
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
-    const char *error = artifact_publish(&destination, hub_write_auth_only, &srv);
+    const char *error = artifact_publish(&destination, hub_write_auth_only, &srv, NULL);
     if (error) {
       fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': %s%s%s\n", export_dir, error,
               errno ? ": " : "", errno ? strerror(errno) : "");
@@ -1913,6 +1997,11 @@ static int cmd_up(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+  int help = femu_cli_help(argc, argv);
+  if (help >= 0) return help;
+  if (argc >= 2 && (!strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec"))) return femu_cli_exec(argc, argv);
+  if (argc >= 2 && strcmp(argv[1], "doctor") == 0) return femu_cli_doctor(argc, argv);
+  if (argc >= 2 && strcmp(argv[1], "init") == 0) return femu_cli_init(argc, argv);
   if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0 || strcmp(argv[1], "version") == 0)) {
     if (argc != 2) {
       fprintf(stderr, "usage: femu_cli --version\n");
@@ -1925,10 +2014,10 @@ int main(int argc, char **argv) {
                     strcmp(argv[1], "ctl") == 0 || strcmp(argv[1], "emulators:export") == 0)) {
     return femu_cli_hub_clients(argc, argv);
   }
-  if (argc >= 2 && strcmp(argv[1], "config") == 0) {
+  if (argc >= 2 && (strcmp(argv[1], "config") == 0 || strcmp(argv[1], "capabilities") == 0)) {
     return femu_cli_config_show(argc, argv);
   }
-  if (argc >= 2 && strcmp(argv[1], "up") == 0) {
+  if (argc >= 2 && (strcmp(argv[1], "up") == 0 || strcmp(argv[1], "emulators:start") == 0)) {
     return cmd_up(argc, argv);
   }
   if (argc >= 2 && strcmp(argv[1], "diff-pubsub") == 0) {
@@ -2545,8 +2634,5 @@ int main(int argc, char **argv) {
     uint64_t iters = argc >= 3 ? (uint64_t)strtoull(argv[2], NULL, 10) : 500000ULL;
     return cmd_bench(iters);
   }
-  fprintf(stderr,
-          "Usage: %s <--version|up [--config fireemu.json|fireemu.toml] ...|config show --config FILE [--json]|diff-pb-order|diff-path|diff-btree|diff-json|diff-crypto|diff-clock|diff-wire|diff-re2|diff-cel|diff-m5|diff-m6|diff-m7|bench [iters]>\n",
-          argv[0]);
-  return 1;
+  return femu_cli_usage();
 }

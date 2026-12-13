@@ -6,3 +6,4 @@ test_rtdb_ws_edges
 test_rtdb_ws_port
 test_rtdb_ws_protocol
 test_rtdb_ws_oom
+test_rtdb_lp_port

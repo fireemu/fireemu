@@ -50,7 +50,7 @@ def exercise(binary, reference, mode, ui, origin, port):
         if mode == "stale":
             locator.write_text('{"pid":2147483647}')
             locator.chmod(0o600)
-        functions = mode == "functions"
+        functions = mode in ("functions", "strict-bucket")
         cfg = {"schemaVersion": 1, "appCheck": {"enabled": False}}
         selection = "auth" if mode == "export" else "auth,firestore,storage,database,pubsub"
         if mode == "suite":
@@ -61,11 +61,15 @@ def exercise(binary, reference, mode, ui, origin, port):
         if functions:
             source = root / "codebase"
             source.mkdir()
-            (source / "runner.py").write_text(RUNNER)
+            runner = RUNNER
+            if mode == "strict-bucket":
+                cfg.update(profile="strict", storage={"defaultBucket": "firebasestorage.app"})
+                runner = 'import os, pathlib\npathlib.Path("worker.json").write_text(os.environ["FIREBASE_CONFIG"])\n' + RUNNER
+            (source / "runner.py").write_text(runner)
             (source / "package.json").write_text('{"name":"fixture"}')
             (source / "discovery.json").write_text(json.dumps({"functions": [http_function("probe")]}))
             cfg["functions"] = {"source": "codebase", "runner": [sys.executable, "runner.py"]}
-            selection = "functions"
+            selection = "functions,storage" if mode == "strict-bucket" else "functions"
         args = [binary, "up", "--config", "settings.json", "--project", PROJECT, "--only", selection,
                 "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",
                 "--storage-port", "0", "--database-port", "0", "--pubsub-port", "0",
@@ -130,6 +134,12 @@ def exercise(binary, reference, mode, ui, origin, port):
                 finally:
                     conn.close()
 
+            if mode == "strict-bucket":
+                expected = PROJECT + ".firebasestorage.app"
+                assert json.loads((source / "worker.json").read_text())["storageBucket"] == expected
+                assert call("POST", "/_admin/export", token, '{"path":"snapshot"}')[0] == 200
+                buckets = json.loads((root / "snapshot/storage_export/buckets.json").read_text())["buckets"]
+                assert [bucket["id"] for bucket in buckets] == [expected]
             status, public = call("GET", "/")
             assert status == 200 and public == {"version": private["version"], "pid": proc.pid,
                 "origins": ["http://" + addr], "host": endpoint.hostname, "port": endpoint.port}
@@ -287,12 +297,64 @@ def exercise(binary, reference, mode, ui, origin, port):
                 assert not locator.exists(), "locator survived shutdown"
 
 
+def shared_export_parent(binary):
+    for swap in (False, True):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            config = root / "settings.json"
+            config.write_text('{"schemaVersion":1}')
+            flags = ["--export-on-exit", "out/snapshot", "--hub-port", "auto"]
+            snapshot = root / "out/snapshot"
+            with running(binary, False, config, flags, None, exit_codes=(1,) if swap else (0,)):
+                info = json.loads((root / "ready.json").read_text())
+                for path in ("out/other", "out/snapshot"):
+                    conn = http.client.HTTPConnection(info["environment"][KEY], timeout=5)
+                    try:
+                        conn.request("POST", "/_admin/export", json.dumps({"path": path}),
+                                     {"Authorization": "Bearer " + info["controlToken"]})
+                        assert conn.getresponse().status == 200
+                    finally:
+                        conn.close()
+                published = snapshot.stat()
+                if swap:
+                    snapshot.parent.rename(root / "original")
+                    snapshot.parent.mkdir()
+            if swap:
+                assert not list(snapshot.parent.iterdir())
+                assert (root / "original/snapshot").stat().st_ino == published.st_ino
+            else:
+                assert snapshot.stat().st_ino != published.st_ino
+                assert (root / "out/other").is_dir()
+
+
 def auth_exit_export(binary):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         config = root / "settings.json"
         config.write_text('{"schemaVersion":1}')
-        flags = ["--export-on-exit", "snapshot", "--hub-port", "0"]
+        flags = ["--export-on-exit", "snapshot", "--hub-port", "auto"]
+        for swap in (False, False, True):
+            with running(binary, False, config, flags, None, exit_codes=(1,) if swap else (0,)):
+                info = json.loads((root / "ready.json").read_text())
+                conn = http.client.HTTPConnection(info["environment"][KEY], timeout=5)
+                try:
+                    conn.request("POST", "/_admin/export", '{"path":"snapshot"}',
+                                 {"Authorization": "Bearer " + info["controlToken"]})
+                    assert conn.getresponse().status == 200
+                finally:
+                    conn.close()
+                snapshot = root / "snapshot"
+                published = snapshot.stat()
+                if swap:
+                    snapshot.rename(root / "original")
+                    snapshot.mkdir()
+            if swap:
+                assert not list(snapshot.iterdir())
+                snapshot.rmdir()
+                (root / "original").rename(snapshot)
+            else:
+                assert published.st_ino != snapshot.stat().st_ino
+        flags[-1] = "0"
         with running(binary, False, config, flags, None):
             pass
         user_file = root / "snapshot/storage_export"
@@ -318,6 +380,8 @@ def main():
     binaries = [Path(arg).resolve() for arg in sys.argv[1:]]
     config_cases(binaries)
     auth_exit_export(binaries[0])
+    shared_export_parent(binaries[0])
+    exercise(binaries[0], False, "strict-bucket", "0", "absent", 0)
     invalid_ttl_config(binaries[0])
     with TABLE.open() as table:
         cases = list(csv.reader(table, delimiter="\t"))[1:]
@@ -333,6 +397,12 @@ def main():
                         raise
             else:
                 sock.bind(("127.0.0.1", 0))
+            if mode == "busy":
+                with tempfile.TemporaryDirectory() as d:
+                    result = subprocess.run([binaries[0], "exec", "--only", "auth", "--auth-port", "0", "--", "true"],
+                                            cwd=d, env=dict(os.environ, FIREBASE_EMULATOR_HUB="old.invalid:4400"),
+                                            timeout=15, capture_output=True, text=True)
+                    assert result.returncode == 0 and "FIREBASE_EMULATOR_HUB=old.invalid:4400 is inherited" in result.stderr, result
             port = sock.getsockname()[1]
             if mode not in ("busy", "conflict"):
                 sock.close()

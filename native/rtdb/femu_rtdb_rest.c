@@ -500,6 +500,10 @@ static void answer_error(femu_rtdb_response_t *response, uint16_t status, const 
   answer_refusal(response, &refusal);
 }
 
+void femu_rtdb_rest_error(femu_rtdb_response_t *response, uint16_t status, const char *message) {
+  answer_error(response, status, message);
+}
+
 void femu_rtdb_rest_pending(femu_rtdb_pending_t what, femu_rtdb_response_t *response) {
   const char *message = "femu_cli does not serve this request yet";
   switch (what) {

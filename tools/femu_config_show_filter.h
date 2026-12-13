@@ -25,4 +25,10 @@ static inline bool femu_config_show_exact(bool written, bool production_exact, b
 {
   return production_exact && governed && !written;
 }
+
+static inline bool femu_config_lint_refuse(bool deny, bool uncovered, bool deny_skips, bool skipped)
+  _ensures(return == ((deny && uncovered) || (deny_skips && skipped)))
+{
+  return (deny && uncovered) || (deny_skips && skipped);
+}
 #endif
