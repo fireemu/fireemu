@@ -460,7 +460,13 @@ export async function supervise({
   onSigterm(() => stop(0));
 
   const discovery = start(null);
-  const hello = await discovery.ready;
+  let hello;
+  try {
+    hello = await discovery.ready;
+  } catch (err) {
+    if (stopped) return;
+    throw err;
+  }
   if (stopped) return;
   emit({ ...hello, type: "isolation:discovery" });
   const entries = await plan;
@@ -494,6 +500,7 @@ export async function supervise({
     for (const worker of [...workers.values()]) worker.fail(err);
     for (const pid of detachedPids) killWorkerGroup({ pid });
     detachedPids.clear();
+    if (stopped) return;
     throw err;
   }
   if (stopped) return;
