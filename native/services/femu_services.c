@@ -14956,6 +14956,92 @@ static femu_svc_err_t fs_admit_database(femu_services_t *svc, femu_slice_t proj,
   return FEMU_SVC_OK;
 }
 
+femu_svc_err_t femu_fs_managed_admit_database(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                              femu_arena_t *arena, femu_slice_t *out_msg) {
+  if (out_msg != NULL) *out_msg = femu_slice_from_bytes(NULL, 0U);
+  if (svc->profile.kind == FEMU_PROFILE_STRICT && svc->profile.refuse_unknown_projects && svc->project_id.len > 0U &&
+      !femu_slice_eq(proj, svc->project_id) && !femu_session_is_named(svc, proj)) {
+    femu_svc_err_t err = fs_fail(svc, FEMU_SVC_ERR_PERMISSION_DENIED,
+                                 fs_fmt(arena, "Permission denied on resource project %.*s.", (int)proj.len,
+                                        (const char *)proj.ptr));
+    if (out_msg != NULL && svc->fs_err_detail != NULL) *out_msg = femu_slice_from_cstr(svc->fs_err_detail);
+    return err;
+  }
+  bool live = false;
+  femu_svc_err_t refusal = fs_admin_refusal(svc, proj, db, arena, &live);
+  if (refusal != FEMU_SVC_OK) {
+    if (out_msg != NULL && svc->fs_err_detail != NULL) *out_msg = femu_slice_from_cstr(svc->fs_err_detail);
+    return refusal;
+  }
+  if (live) return FEMU_SVC_OK;
+  bool known = fs_database_exists_unprompted(svc, db) ||
+               (svc->profile.implicit_database_creation && fs_timeline_lookup(svc, proj, db) != NULL);
+  if (!fs_database_id_is_valid(db) || !known) {
+    femu_svc_err_t err = fs_record_error(svc, FEMU_SVC_ERR_NOT_FOUND, fs_unknown_database_text(arena, proj, db));
+    if (out_msg != NULL && svc->fs_err_detail != NULL) *out_msg = femu_slice_from_cstr(svc->fs_err_detail);
+    return err;
+  }
+  return FEMU_SVC_OK;
+}
+
+femu_svc_err_t femu_fs_managed_stage_delete(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                            const femu_slice_t *keys, const femu_slice_t *vals, size_t count,
+                                            femu_i128_t now, femu_arena_t *arena, femu_cow_btree_t *out_staged,
+                                            uint64_t *out_bytes) {
+  *out_bytes = 0ULL;
+  femu_btree_init(out_staged);
+  if (count == 0U || svc->firestore_store == NULL) return FEMU_SVC_OK;
+  femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, proj, db);
+  if (timeline == NULL) return FEMU_SVC_ERR_OOM;
+  femu_btree_fork_view(svc->firestore_store, out_staged);
+  uint64_t total_bytes = 0ULL;
+  for (size_t i = 0U; i < count; i++) {
+    femu_fs_doc_t doc;
+    bool oom = false;
+    bool decoded = decode_stored_doc_bytes_ex(keys[i], vals[i], arena, &doc, &oom);
+    if (!decoded && oom) {
+      femu_fs_managed_abort_delete(svc, out_staged);
+      return FEMU_SVC_ERR_OOM;
+    }
+    if (decoded) {
+      total_bytes += fs_name_size(keys[i]) + 32ULL + fs_value_size(&doc.fields_map, 0U);
+    }
+    if (femu_btree_remove(out_staged, keys[i], NULL) != FEMU_STORE_OK) {
+      femu_fs_managed_abort_delete(svc, out_staged);
+      return FEMU_SVC_ERR_OOM;
+    }
+    if (decoded && svc->on_fs_stage_mutated != NULL) {
+      if (!svc->on_fs_stage_mutated(svc->trigger_ctx, keys[i], &doc, NULL, NULL, true, now)) {
+        femu_fs_managed_abort_delete(svc, out_staged);
+        return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+      }
+    }
+  }
+  *out_bytes = total_bytes;
+  return FEMU_SVC_OK;
+}
+
+void femu_fs_managed_commit_delete(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                   femu_cow_btree_t *staged, femu_i128_t now) {
+  femu_fs_timeline_t *timeline = fs_timeline_lookup(svc, proj, db);
+  femu_btree_adopt_fork(svc->firestore_store, staged);
+  if (timeline != NULL) {
+    record_firestore_commit(svc, timeline, now, true);
+  } else {
+    svc->mutation_seq++;
+  }
+  if (svc->on_trigger_batch_commit != NULL) {
+    svc->on_trigger_batch_commit(svc->trigger_ctx);
+  }
+}
+
+void femu_fs_managed_abort_delete(femu_services_t *svc, femu_cow_btree_t *staged) {
+  femu_btree_destroy(staged);
+  if (svc != NULL && svc->on_trigger_batch_abort != NULL) {
+    svc->on_trigger_batch_abort(svc->trigger_ctx);
+  }
+}
+
 /* The project and database of a resource name `projects/{p}/databases/{d}[/...]`; false when it names none. */
 static bool fs_resource_database(femu_slice_t resource, femu_slice_t *out_proj, femu_slice_t *out_db) {
   static const char kPrefix[] = "projects/";

@@ -1,0 +1,14 @@
+Profile	Filter	Database
+strict	empty	default
+strict	single_col	default
+strict	multi_col	default
+strict	subcol	default
+strict	missing_col	default
+strict	namespace_only	default
+strict	single_col	missing
+emulator	single_col	default
+emulator	multi_col	missing
+emulator	subcol	missing
+emulator	missing_col	missing
+emulator	empty	missing
+emulator	namespace_only	missing
