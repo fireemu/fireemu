@@ -77,12 +77,14 @@ bool auth_project_enter(femu_services_t *svc,
     femu_btree_destroy(&tree);
     return false;
   }
+  svc->auth_named_project_active = true;
   return true;
 }
 
 bool auth_project_leave(femu_services_t *svc, auth_project_scope_t *scope, femu_arena_t *arena) {
   (void)arena;
   if (!scope->active) return true;
+  svc->auth_named_project_active = false;
   femu_cow_btree_t tree = svc->auth_store;
   svc->auth_store = scope->daemon_store;
   scope->active = false;

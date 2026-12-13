@@ -536,9 +536,10 @@ static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_aren
     doc = cfg_write_permissions(arena, doc, svc->profile.auth_disable_user_signup, svc->profile.auth_disable_user_deletion);
   }
   const femu_profile_t *p = &svc->profile;
-  if (p->auth_signin_email_enabled != FEMU_TRISTATE_UNSET || p->auth_signin_password_required != FEMU_TRISTATE_UNSET ||
-      p->auth_signin_anonymous_enabled != FEMU_TRISTATE_UNSET || p->auth_signin_phone_enabled != FEMU_TRISTATE_UNSET ||
-      p->auth_signin_test_phones_present) {
+  if (!svc->auth_named_project_active &&
+      (p->auth_signin_email_enabled != FEMU_TRISTATE_UNSET || p->auth_signin_password_required != FEMU_TRISTATE_UNSET ||
+       p->auth_signin_anonymous_enabled != FEMU_TRISTATE_UNSET || p->auth_signin_phone_enabled != FEMU_TRISTATE_UNSET ||
+       p->auth_signin_test_phones_present)) {
     const femu_json_val_t *sign_in = cj_obj(arena);
     if (p->auth_signin_email_enabled != FEMU_TRISTATE_UNSET || p->auth_signin_password_required != FEMU_TRISTATE_UNSET) {
       const femu_json_val_t *email = cj_obj(arena);
@@ -564,14 +565,16 @@ static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_aren
       if (p->auth_signin_test_phones_present) {
         const femu_json_val_t *nums = cj_obj(arena);
         for (uint8_t i = 0U; i < p->auth_signin_test_phone_count; i++) {
-          nums = cj_setc(arena, nums, p->auth_signin_test_phones[i].phone,
-                         cj_str(arena, CFG_S(p->auth_signin_test_phones[i].code)));
+          femu_slice_t code_slice = femu_slice_from_bytes(
+              (const uint8_t *)p->auth_signin_test_phones[i].code, p->auth_signin_test_phones[i].code_len);
+          nums = cj_setc(arena, nums, p->auth_signin_test_phones[i].phone, cj_str(arena, code_slice));
         }
         phone = cj_setc(arena, phone, "testPhoneNumbers", nums);
       }
       sign_in = cj_setc(arena, sign_in, "phoneNumber", phone);
     }
     doc = cj_setc(arena, doc, "signIn", sign_in);
+    if (arena->allocation_failed) return NULL;
   }
   return doc;
 }
@@ -674,6 +677,8 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
       if (!cfg_artifact_permissions(member->value, out)) return unsupported;
     } else if (femu_slice_eq(member->key, CFG_S("members"))) {
       if (!cfg_artifact_write_settings(svc->project_id, member->value, arena, &out->sidecar)) return unsupported;
+    } else if (femu_slice_eq(member->key, CFG_S("signIn"))) {
+      /* Rust Auth export does not serialize signIn provider switches; allow export without failing. */
     } else {
       return unsupported;
     }

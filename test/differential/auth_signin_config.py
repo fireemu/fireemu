@@ -170,6 +170,7 @@ def check_invalid_configs(native, reference, root):
         ("e164_too_short", {"phoneNumber": {"testPhoneNumbers": {"+1": "123456"}}}),
         ("e164_too_long", {"phoneNumber": {"testPhoneNumbers": {"+1234567890123456": "123456"}}}),
         ("e164_non_digit", {"phoneNumber": {"testPhoneNumbers": {"+1650-555-0100": "123456"}}}),
+        ("e164_nul", {"phoneNumber": {"testPhoneNumbers": {"+12\x00z": "123456"}}}),
         ("code_not_text", {"phoneNumber": {"testPhoneNumbers": {"+16505550100": 123456}}}),
     ]
     for name, sign_in in cases:
@@ -182,6 +183,76 @@ def check_invalid_configs(native, reference, root):
         ref_err = ref.stderr.strip().splitlines()[-1] if ref.stderr.strip() else ""
         assert nat_err == ref_err, (name, nat_err, ref_err)
 
+    # Compound error precedence: auth.client > auth.signIn providers > allowDuplicateEmails
+    for name, auth_obj in [
+        ("precedence_client_before_signin", {"signIn": {"allowDuplicateEmails": "bad", "email": {"enabled": "bad"}}, "client": "bad"}),
+        ("precedence_provider_before_dup", {"signIn": {"allowDuplicateEmails": "bad", "email": {"enabled": "bad"}}}),
+    ]:
+        cfg_path = root / f"bad-{name}.json"
+        cfg_path.write_text(json.dumps({"schemaVersion": 1, "auth": auth_obj}))
+        nat = subprocess.run([str(native), "config", "show", "--config", str(cfg_path), "--json"], capture_output=True, text=True)
+        ref = subprocess.run([str(reference), "config", "show", "--config", str(cfg_path), "--json"], capture_output=True, text=True)
+        assert nat.returncode != 0 and ref.returncode != 0, (name, nat.returncode, ref.returncode)
+        assert nat.stderr.strip().splitlines()[-1] == ref.stderr.strip().splitlines()[-1], (name, nat.stderr, ref.stderr)
+
+    # Short E.164 (2..6 digits): accepted by `config show`, rejected by `up` with `error: auth.signIn: InvalidPhoneNumber`
+    for short_num in ("+12", "+123456"):
+        cfg_path = root / f"short-{short_num[1:]}.json"
+        cfg_path.write_text(json.dumps({"schemaVersion": 1, "auth": {"signIn": {"phoneNumber": {"testPhoneNumbers": {short_num: "123456"}}}}}))
+        for b in (native, reference):
+            show = subprocess.run([str(b), "config", "show", "--config", str(cfg_path), "--json"], capture_output=True, text=True)
+            assert show.returncode == 0, (b.name, short_num, show.stderr)
+            up = subprocess.run(
+                [str(b), "up", "--only", "auth", "--project", PROJECT, "--config", str(cfg_path), "--http-port", "0", "--firestore-port", "0"],
+                capture_output=True, text=True, timeout=10,
+            )
+            assert up.returncode == 1, (b.name, short_num, up.returncode, up.stderr)
+            assert up.stderr.strip().splitlines()[-1] == "error: auth.signIn: InvalidPhoneNumber", (b.name, short_num, up.stderr)
+
+
+def check_export_and_named_project(native, reference, root):
+    def run_case(binary, workdir):
+        workdir.mkdir()
+        cfg_path = workdir / "fireemu.json"
+        export_dir = workdir / "exported"
+        cfg_path.write_text(json.dumps({
+            "schemaVersion": 1,
+            "profile": "strict",
+            "auth": {"signIn": {"email": {"enabled": True}, "anonymous": {"enabled": False}}},
+        }))
+        ready = workdir / "ready.json"
+        log = workdir / "daemon.log"
+        args = [
+            str(binary), "up", "--only", "auth", "--project", PROJECT,
+            "--config", str(cfg_path), "--owner-stdin", "--ready-file", str(ready),
+            "--export-on-exit", str(export_dir), "--http-port", "0", "--firestore-port", "0",
+        ]
+        with log.open("w") as stream:
+            proc = subprocess.Popen(args, cwd=workdir, stdin=subprocess.PIPE, stdout=stream, stderr=stream)
+            try:
+                info = wait_ready(ready, proc, f"{binary.name} export-named")
+                port = int(info["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
+                owner_hdr = {"Authorization": "Bearer owner"}
+                default_st, default_cfg = http_json(port, "GET", f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config", headers=owner_hdr)
+                other_st, other_cfg = http_json(port, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/other-proj/config", headers=owner_hdr)
+                return_data = {
+                    "default": (default_st, default_cfg.get("signIn")),
+                    "other": (other_st, other_cfg.get("signIn")),
+                }
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                rc = proc.wait(10)
+            return_data["exit_code"] = rc
+            return_data["exported_exists"] = (export_dir / "auth_export" / "accounts.json").is_file()
+            return return_data
+
+    got = run_case(native, root / "export-native")
+    want = run_case(reference, root / "export-rust")
+    assert got == want, ("\nNATIVE:", got, "\nRUST:", want)
+
 
 def main():
     native = Path(sys.argv[1]).resolve()
@@ -189,6 +260,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="auth-signin-cfg-") as tmp:
         root = Path(tmp)
         check_invalid_configs(native, reference, root)
+        check_export_and_named_project(native, reference, root)
         with TABLE.open() as handle:
             rows = list(csv.DictReader(handle, delimiter="\t"))
         for idx, row in enumerate(rows):

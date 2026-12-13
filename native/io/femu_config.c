@@ -1408,16 +1408,30 @@ static bool read_auth_signin_member(cfg_ctx_t *c, const femu_json_val_t *sign_in
 }
 
 static bool read_auth_project_switches(cfg_ctx_t *c, const femu_json_val_t *auth, femu_profile_t *profile) {
+  const femu_json_val_t *client = member(auth, "client");
+  if (client != NULL) {
+    static const char *const client_keys[] = {"permissions"};
+    if (client->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.client must be an object");
+    if (!check_known(c, "auth.client", client, client_keys, COUNT_OF(client_keys))) return false;
+    const femu_json_val_t *permissions = member(client, "permissions");
+    if (permissions != NULL) {
+      static const char *const permission_keys[] = {"disabledUserSignup", "disabledUserDeletion"};
+      if (permissions->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.client.permissions must be an object");
+      if (!check_known(c, "auth.client.permissions", permissions, permission_keys, COUNT_OF(permission_keys))) return false;
+      const femu_json_val_t *signup = member(permissions, "disabledUserSignup");
+      const femu_json_val_t *deletion = member(permissions, "disabledUserDeletion");
+      if (signup != NULL && signup->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.client.permissions.disabledUserSignup must be a boolean");
+      if (deletion != NULL && deletion->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.client.permissions.disabledUserDeletion must be a boolean");
+      profile->auth_client_permissions_explicit = true;
+      profile->auth_disable_user_signup = signup != NULL && signup->u.bool_val;
+      profile->auth_disable_user_deletion = deletion != NULL && deletion->u.bool_val;
+    }
+  }
   const femu_json_val_t *sign_in = member(auth, "signIn");
   if (sign_in != NULL) {
     static const char *const keys[] = {"allowDuplicateEmails", "email", "anonymous", "phoneNumber"};
     if (sign_in->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.signIn must be an object");
     if (!check_known(c, "auth.signIn", sign_in, keys, COUNT_OF(keys))) return false;
-    const femu_json_val_t *duplicate = member(sign_in, "allowDuplicateEmails");
-    if (duplicate != NULL) {
-      if (duplicate->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.signIn.allowDuplicateEmails must be a boolean");
-      profile->auth_duplicate_emails_configured = duplicate->u.bool_val ? FEMU_TRISTATE_TRUE : FEMU_TRISTATE_FALSE;
-    }
     static const char *const email_keys[] = {"enabled", "passwordRequired"};
     static const char *const anon_keys[] = {"enabled"};
     static const char *const phone_keys[] = {"enabled", "testPhoneNumbers"};
@@ -1441,19 +1455,19 @@ static bool read_auth_project_switches(cfg_ctx_t *c, const femu_json_val_t *auth
           femu_slice_t num = numbers->u.object_val.members[i].key;
           const femu_json_val_t *code = numbers->u.object_val.members[i].value;
           if (!femu_auth_e164_valid(num.ptr, num.len)) {
-            return cfg_fail(c, "%s: %.*s is not an E.164 number", k_path, (int)num.len, (const char *)num.ptr);
+            return cfg_fail_text(c, "auth.signIn.phoneNumber.testPhoneNumbers: ", num, " is not an E.164 number");
           }
           if (code->kind != FEMU_JSON_STRING) {
-            return cfg_fail(c, "%s: the code of %.*s is not text", k_path, (int)num.len, (const char *)num.ptr);
+            return cfg_fail_text(c, "auth.signIn.phoneNumber.testPhoneNumbers: the code of ", num, " is not text");
           }
-          if (code->u.str_val.len >= sizeof(profile->auth_signin_test_phones[0].code)) {
-            return cfg_fail(c, "%s: the code of %.*s is too long", k_path, (int)num.len, (const char *)num.ptr);
+          if (code->u.str_val.len > sizeof(profile->auth_signin_test_phones[0].code)) {
+            return cfg_fail_text(c, "auth.signIn.phoneNumber.testPhoneNumbers: the code of ", num, " is too long");
           }
           femu_auth_test_phone_t *dst = &profile->auth_signin_test_phones[profile->auth_signin_test_phone_count++];
           memcpy(dst->phone, num.ptr, num.len);
           dst->phone[num.len] = '\0';
-          memcpy(dst->code, code->u.str_val.ptr, code->u.str_val.len);
-          dst->code[code->u.str_val.len] = '\0';
+          if (code->u.str_val.len > 0U) memcpy(dst->code, code->u.str_val.ptr, code->u.str_val.len);
+          dst->code_len = (uint16_t)code->u.str_val.len;
         }
       }
     }
@@ -1463,24 +1477,12 @@ static bool read_auth_project_switches(cfg_ctx_t *c, const femu_json_val_t *auth
         !read_auth_signin_flag(c, phone, "auth.signIn.phoneNumber", "enabled", &profile->auth_signin_phone_enabled)) {
       return false;
     }
+    const femu_json_val_t *duplicate = member(sign_in, "allowDuplicateEmails");
+    if (duplicate != NULL) {
+      if (duplicate->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.signIn.allowDuplicateEmails must be a boolean");
+      profile->auth_duplicate_emails_configured = duplicate->u.bool_val ? FEMU_TRISTATE_TRUE : FEMU_TRISTATE_FALSE;
+    }
   }
-  const femu_json_val_t *client = member(auth, "client");
-  if (client == NULL) return true;
-  static const char *const client_keys[] = {"permissions"};
-  if (client->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.client must be an object");
-  if (!check_known(c, "auth.client", client, client_keys, COUNT_OF(client_keys))) return false;
-  const femu_json_val_t *permissions = member(client, "permissions");
-  if (permissions == NULL) return true;
-  static const char *const permission_keys[] = {"disabledUserSignup", "disabledUserDeletion"};
-  if (permissions->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.client.permissions must be an object");
-  if (!check_known(c, "auth.client.permissions", permissions, permission_keys, COUNT_OF(permission_keys))) return false;
-  const femu_json_val_t *signup = member(permissions, "disabledUserSignup");
-  const femu_json_val_t *deletion = member(permissions, "disabledUserDeletion");
-  if (signup != NULL && signup->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.client.permissions.disabledUserSignup must be a boolean");
-  if (deletion != NULL && deletion->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.client.permissions.disabledUserDeletion must be a boolean");
-  profile->auth_client_permissions_explicit = true;
-  profile->auth_disable_user_signup = signup != NULL && signup->u.bool_val;
-  profile->auth_disable_user_deletion = deletion != NULL && deletion->u.bool_val;
   return true;
 }
 

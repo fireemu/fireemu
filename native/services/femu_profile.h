@@ -117,7 +117,8 @@ typedef struct {
 
 typedef struct {
   char phone[20];
-  char code[128];
+  char code[512];
+  uint16_t code_len;
 } femu_auth_test_phone_t;
 
 /* Every value the profile and `productionExact` decide, in one place, so each product reads its own switches from

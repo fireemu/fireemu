@@ -37,4 +37,17 @@ static inline bool femu_auth_e164_valid(_array const uint8_t *buf, size_t len)
   return true;
 }
 
+/* Matches Rust `auth_startup.rs:17` -> `store.rs:3143`: runtime testPhoneNumbers require 7..=15 digits (`len` 8..=16). */
+static inline bool femu_auth_e164_runtime_valid(_array const uint8_t *buf, size_t len)
+  _requires(len <= buf._length)
+  _ensures(return ==> (len >= 8 && len <= 16))
+  _ensures(return ==> (buf[0] == 43 && buf[1] >= 49 && buf[1] <= 57))
+  _ensures(return ==> _forall(size_t k, (1 <= k && k < len) ==> (buf[k] >= 48 && buf[k] <= 57)))
+  _ensures((len >= 8 && len <= 16 && buf[0] == 43 && buf[1] >= 49 && buf[1] <= 57 &&
+            _forall(size_t k, (1 <= k && k < len) ==> (buf[k] >= 48 && buf[k] <= 57))) ==> return)
+{
+  if (len < 8U) return false;
+  return femu_auth_e164_valid(buf, len);
+}
+
 #endif

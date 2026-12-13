@@ -20,4 +20,5 @@ void proof_auth_signin_config(void) {
     if (i < len && !(buf[i] >= (uint8_t)'0' && buf[i] <= (uint8_t)'9')) want = false;
   }
   assert(got == want);
+  assert(femu_auth_e164_runtime_valid(buf, len) == (want && len >= 8U));
 }
