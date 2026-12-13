@@ -92,4 +92,18 @@ def compare(request, host, path, profile):
             label = "tx_error_" + "_".join(row.values())
             assert label not in result
             result[label] = request(host, "POST", target + ":executePipeline", body)
+    source = {"name": "collection", "args": [{"referenceValue": "/items"}]}
+    for label, value in (
+        ("null_literal", {"nullValue": None}),
+        ("geo_boundary", {"geoPointValue": {"latitude": -90, "longitude": 180}}),
+        ("nested_geo", {"mapValue": {"fields": {"a": {"geoPointValue": {"longitude": -181}}}}}),
+        ("bytes_only_padding", {"bytesValue": "====="}),
+        ("bytes_std", {"bytesValue": "+/8="}),
+        ("bytes_embedded_pad", {"bytesValue": "AA=AA"}),
+        ("bytes_bad_before_retry", {"bytesValue": "AA=AA"}),
+    ):
+        body = {"structuredPipeline": {"pipeline": {"stages": [{**source, "options": {"k": value}}]}}}
+        if label == "bytes_bad_before_retry":
+            body["newTransaction"] = {"readWrite": {"retryTransaction": "!"}}
+        result["tx_control_" + label] = post("executePipeline", body)
     return result

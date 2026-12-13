@@ -14299,6 +14299,9 @@ static bool fs_is_streaming_custom_method(femu_slice_t m) {
 
 static femu_svc_err_t fs_admit_database(femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_arena_t *arena);
 
+static femu_svc_err_t fs_admin_refusal(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                        femu_arena_t *arena, bool *out_live);
+
 /* Pipeline execution uses the Firestore decoder and store helpers defined above. */
 #include "femu_pipeline_exec.inc"
 
@@ -17892,6 +17895,10 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       *out_grpc_msg = svc->profile.kind == FEMU_PROFILE_STRICT ? kPipelineStandardStrict : kPipelineStandardEmulator;
       return true;
     }
+    /* Pipeline validation precedes database admission, even for a missing database. */
+    grpc_execute_pipeline(svc, pb_req, &auth, admin_bypass, now, arena, out_grpc_status, out_grpc_msg,
+                          out_producer);
+    return true;
   }
 
   {
@@ -17907,12 +17914,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         return true;
       }
     }
-  }
-
-  if (femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline"))) {
-    grpc_execute_pipeline(svc, pb_req, &auth, admin_bypass, now, arena, out_grpc_status, out_grpc_msg,
-                          out_producer);
-    return true;
   }
 
   /* 1. `GetDocument` (`1: name`, `2: mask`, `3: transaction`, `5: read_time`) */
