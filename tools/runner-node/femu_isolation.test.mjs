@@ -721,17 +721,29 @@ test("worker:recycle kills only the target function worker and preserves sibling
   assert.equal(alphaSpawns, 1);
   assert.equal(betaSpawns, 1);
 
-  stdin.write(encodeFrame({ type: "worker:recycle", function: "alpha" }));
-  await new Promise(r => setTimeout(r, 20));
+  const alphaState = sent.find(m => m.type === "worker:state" && m.name === "alpha" && m.alive === true);
+  assert.ok(alphaState && alphaState.generation > 0, "worker:state must report generation");
+
+  stdin.write(encodeFrame({ type: "worker:recycle", function: "alpha", generation: alphaState.generation }));
+  await new Promise(r => setTimeout(r, 30));
   assert.equal(alphaBefore.killed, true, "target blocking worker must be killed");
   assert.equal(betaBefore.killed, false, "sibling worker must stay alive");
+  assert.equal(alphaSpawns, 2, "blocking worker must respawn in background");
+  const alphaAfter = children.get("alpha");
+  assert.notEqual(alphaAfter, alphaBefore);
 
-  // Sibling beta still responds without respawn; alpha respawns on next invoke.
+  // Stale recycle for the old generation must NOT kill the successor worker.
+  stdin.write(encodeFrame({ type: "worker:recycle", function: "alpha", generation: alphaState.generation }));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(alphaAfter.killed, false, "stale recycle must not kill successor worker");
+  assert.equal(alphaSpawns, 2);
+
+  // Sibling beta still responds without respawn; successor alpha responds cleanly.
   stdin.write(encodeFrame({ type: "invoke", invocationId: "b2", function: "beta" }));
   stdin.write(encodeFrame({ type: "invoke", invocationId: "a2", function: "alpha" }));
   await new Promise(r => setTimeout(r, 30));
   assert.equal(betaSpawns, 1, "sibling beta must not respawn");
-  assert.equal(alphaSpawns, 2, "recycled alpha must respawn on next invoke");
+  assert.equal(alphaSpawns, 2, "successor alpha must stay alive");
   assert.ok(sent.some(m => m.type === "result" && m.invocationId === "b2" && m.ok === true));
   assert.ok(sent.some(m => m.type === "result" && m.invocationId === "a2" && m.ok === true));
   stdin.write(encodeFrame({ type: "shutdown" }));
