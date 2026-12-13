@@ -277,6 +277,28 @@ typedef struct {
   femu_slice_t data_b64;
 } st_obj_meta_t;
 
+static bool se_load_str(const femu_json_val_t *jobj, const char *key, femu_slice_t *out) {
+  const femu_json_val_t *v = femu_json_object_get(jobj, femu_slice_from_cstr(key));
+  if (v == NULL || v->kind != FEMU_JSON_STRING) return false;
+  *out = v->u.str_val;
+  return true;
+}
+
+static bool se_load_flag(const femu_json_val_t *jobj, const char *key) {
+  const femu_json_val_t *v = femu_json_object_get(jobj, femu_slice_from_cstr(key));
+  return v != NULL && v->kind == FEMU_JSON_BOOL && v->u.bool_val;
+}
+
+static void se_load_content_type(const femu_json_val_t *jobj, femu_slice_t *out) {
+  femu_slice_t ct = femu_slice_from_cstr("");
+  se_load_str(jobj, "contentType", &ct);
+  bool marked_empty = se_load_flag(jobj, "gcsEmptyContentType");
+  if (!femu_storage_default_content_type(marked_empty, ct.len)) {
+    /* Earlier GCS patches persisted the default type alongside the marker. */
+    *out = marked_empty ? femu_slice_from_cstr("") : ct;
+  }
+}
+
 static void extract_stored_obj_meta(femu_slice_t bucket,
                                     femu_slice_t name,
                                     const femu_json_val_t *jobj,
@@ -297,18 +319,13 @@ static void extract_stored_obj_meta(femu_slice_t bucket,
   if (jsz != NULL && jsz->kind == FEMU_JSON_STRING) (void)femu_svc_parse_u64_strict(jsz->u.str_val, &out->size);
 
   const femu_json_val_t *v;
-  v = femu_json_object_get(jobj, femu_slice_from_cstr("contentType"));
-  if (v != NULL && v->kind == FEMU_JSON_STRING && v->u.str_val.len > 0U) out->content_type = v->u.str_val;
-  v = femu_json_object_get(jobj, femu_slice_from_cstr("contentDisposition"));
-  if (v != NULL && v->kind == FEMU_JSON_STRING) out->content_disposition = v->u.str_val;
-  v = femu_json_object_get(jobj, femu_slice_from_cstr("gcsEmptyContentDisposition"));
-  out->empty_content_disposition = v != NULL && v->kind == FEMU_JSON_BOOL && v->u.bool_val;
-  v = femu_json_object_get(jobj, femu_slice_from_cstr("contentEncoding"));
-  if (v != NULL && v->kind == FEMU_JSON_STRING) out->content_encoding = v->u.str_val;
-  v = femu_json_object_get(jobj, femu_slice_from_cstr("contentLanguage"));
-  if (v != NULL && v->kind == FEMU_JSON_STRING) out->content_language = v->u.str_val;
-  v = femu_json_object_get(jobj, femu_slice_from_cstr("cacheControl"));
-  if (v != NULL && v->kind == FEMU_JSON_STRING) out->cache_control = v->u.str_val;
+  se_load_content_type(jobj, &out->content_type);
+  se_load_str(jobj, "contentDisposition", &out->content_disposition);
+  out->empty_content_disposition = se_load_flag(jobj, "gcsEmptyContentDisposition");
+  out->event_encoding_present = se_load_str(jobj, "contentEncoding", &out->content_encoding);
+  out->event_language_present = se_load_str(jobj, "contentLanguage", &out->content_language);
+  se_load_str(jobj, "cacheControl", &out->cache_control);
+  out->event_cache_present = se_load_flag(jobj, "gcsEmptyCacheControl");
   v = femu_json_object_get(jobj, femu_slice_from_cstr("crc32c"));
   if (v != NULL && v->kind == FEMU_JSON_STRING) out->crc32c_b64 = v->u.str_val;
   v = femu_json_object_get(jobj, femu_slice_from_cstr("etag"));
@@ -436,15 +453,15 @@ static bool serialize_storage_obj_json(const st_obj_meta_t *m,
     (void)femu_sbuf_puts(&b, ",\"contentDisposition\":");
     (void)femu_sbuf_put_json_str(&b, m->content_disposition);
   }
-  if (m->content_encoding.len > 0U) {
+  if (femu_storage_event_text(m->event_encoding_present, m->content_encoding.len)) {
     (void)femu_sbuf_puts(&b, ",\"contentEncoding\":");
     (void)femu_sbuf_put_json_str(&b, m->content_encoding);
   }
-  if (m->content_language.len > 0U) {
+  if (femu_storage_event_text(m->event_language_present, m->content_language.len)) {
     (void)femu_sbuf_puts(&b, ",\"contentLanguage\":");
     (void)femu_sbuf_put_json_str(&b, m->content_language);
   }
-  if (m->cache_control.len > 0U) {
+  if (femu_storage_event_text(m->event_cache_present, m->cache_control.len)) {
     (void)femu_sbuf_puts(&b, ",\"cacheControl\":");
     (void)femu_sbuf_put_json_str(&b, m->cache_control);
   }
@@ -482,6 +499,8 @@ static bool serialize_storage_obj_json(const st_obj_meta_t *m,
     (void)femu_sbuf_put_json_str(&b, m->download_tokens);
   }
   if (include_data_b64) {
+    if (m->content_type.len == 0U) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentType\":true");
+    if (m->event_cache_present) (void)femu_sbuf_puts(&b, ",\"gcsEmptyCacheControl\":true");
     (void)femu_sbuf_puts(&b, ",\"dataB64\":");
     (void)femu_sbuf_put_json_str(&b, m->data_b64);
   }
@@ -2891,7 +2910,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
 
     const femu_json_val_t *jct = femu_json_object_get(&jpatch, femu_slice_from_cstr("contentType"));
     if (jct != NULL) {
-      if (jct->kind == FEMU_JSON_NULL || (jct->kind == FEMU_JSON_STRING && jct->u.str_val.len == 0U)) {
+      if (jct->kind == FEMU_JSON_NULL) {
         patched.content_type = femu_slice_from_cstr("application/octet-stream");
       } else if (jct->kind == FEMU_JSON_STRING && valid_header_meta_value(jct->u.str_val)) {
         patched.content_type = jct->u.str_val;
@@ -2907,6 +2926,9 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         &patched.content_encoding,
         &patched.content_language,
         &patched.cache_control};
+    /* Nonempty values carry their own presence. Keep explicit empty strings across a subsequent delete. */
+    bool *empty_headers[4] = {
+        NULL, &patched.event_encoding_present, &patched.event_language_present, &patched.event_cache_present};
     for (size_t i = 0U; i < 4U; i++) {
       const femu_json_val_t *jv = femu_json_object_get(&jpatch, femu_slice_from_cstr(k_hfields[i]));
       if (jv != NULL) {
@@ -2917,6 +2939,9 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         } else {
           return reply_storage_err(is_gcs, arena, 400U, "Bad Request", "invalid",
                                    "Invalid header metadata value", out_status, out_reason, out_content_type, out_body);
+        }
+        if (empty_headers[i] != NULL) {
+          *empty_headers[i] = femu_storage_empty_header(false, is_gcs, jv->kind == FEMU_JSON_STRING, targets[i]->len);
         }
       }
     }
@@ -3786,18 +3811,6 @@ static bool se_extract_download_tokens(femu_arena_t *arena, se_obj_meta_t *m) {
   return femu_sbuf_finish_arena(&b, &m->download_tokens);
 }
 
-static bool se_load_str(const femu_json_val_t *jobj, const char *key, femu_slice_t *out) {
-  const femu_json_val_t *v = femu_json_object_get(jobj, femu_slice_from_cstr(key));
-  if (v == NULL || v->kind != FEMU_JSON_STRING) return false;
-  *out = v->u.str_val;
-  return true;
-}
-
-static bool se_load_flag(const femu_json_val_t *jobj, const char *key) {
-  const femu_json_val_t *v = femu_json_object_get(jobj, femu_slice_from_cstr(key));
-  return v != NULL && v->kind == FEMU_JSON_BOOL && v->u.bool_val;
-}
-
 static bool se_extract_stored_meta(femu_slice_t bucket,
                                    femu_slice_t name,
                                    const femu_json_val_t *jobj,
@@ -3821,13 +3834,7 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
   se_load_str(jobj, "size", &num);
   (void)femu_svc_parse_u64_strict(num, &out->size);
 
-  femu_slice_t ct = femu_slice_from_cstr("");
-  se_load_str(jobj, "contentType", &ct);
-  bool marked_empty = se_load_flag(jobj, "gcsEmptyContentType");
-  if (!femu_storage_default_content_type(marked_empty, ct.len)) {
-    /* Earlier GCS patches persisted the default type alongside the marker. */
-    out->content_type = marked_empty ? femu_slice_from_cstr("") : ct;
-  }
+  se_load_content_type(jobj, &out->content_type);
   se_load_str(jobj, "contentDisposition", &out->content_disposition);
   out->has_content_encoding = se_load_str(jobj, "contentEncoding", &out->content_encoding);
   out->has_content_language = se_load_str(jobj, "contentLanguage", &out->content_language);
@@ -4295,9 +4302,6 @@ static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m,
   bool ok = copy.ptr != NULL && femu_json_parse(copy, c->arena, &root) == FEMU_JSON_OK;
   if (ok) {
     extract_stored_obj_meta(m->bucket, m->name, &root, &legacy);
-    legacy.event_cache_present = m->gcs_empty_cache_control;
-    legacy.event_encoding_present = m->has_content_encoding;
-    legacy.event_language_present = m->has_content_language;
     ok = serialize_storage_event_obj_json(&legacy, m->md5_b64, c->arena, &ev_json);
   }
   femu_i128_t created = c->now;

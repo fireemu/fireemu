@@ -165,6 +165,7 @@ def exercise(descriptor, events, profile, rows, retries, reference):
 
     with (TABLE.parent / "storage-event-type.tsv").open(newline="") as stream:
         type_cases = [case for case in csv.DictReader(stream, delimiter="\t") if case["Profile"] == profile]
+    assert type_cases and (reference or shared != host), profile
     for i, case in enumerate(type_cases):
         name = f"event-type-{i}"
         endpoint = shared if case["Listener"] == "shared" else host
@@ -265,7 +266,7 @@ def exercise(descriptor, events, profile, rows, retries, reference):
         old["downloadTokens"], new["downloadTokens"] = "old", "new"
         outcomes.append((old, new, created, replaced, removed))
     minted["downloadTokens"] = "minted"
-    return (minted, first, update, attempts, samples), outcomes
+    return (minted, first, update, attempts), samples, outcomes
 
 
 def check_pair(pair, types, resource, label=None):
@@ -343,16 +344,19 @@ def main():
         assert retries
         with tempfile.TemporaryDirectory(prefix="storage-events-") as scratch:
             root = Path(scratch)
-            rust_control, rust = sample(root / "rust", args.reference.resolve(), True, args.node_modules.resolve(),
+            rust_control, rust_headers, rust = sample(root / "rust", args.reference.resolve(), True, args.node_modules.resolve(),
                                         args.functions_port, profile, cases, retries)
-            native_control, native = sample(root / "native", args.native.resolve(), False, args.node_modules.resolve(),
+            native_control, native_headers, native = sample(root / "native", args.native.resolve(), False, args.node_modules.resolve(),
                                             args.functions_port, profile, cases, retries)
             assert rust_control == native_control, (profile, rust_control, native_control)
+            assert len(rust_headers) == len(native_headers)
+            for index, (expected, actual) in enumerate(zip(rust_headers, native_headers)):
+                assert expected == actual, (profile, index, expected, actual)
             assert len(cases) == len(rust) == len(native) > 0
             for row, expected, actual in zip(cases, rust, native):
                 assert expected == actual, (row, expected, actual)
             repeated = sum(int(row["Failures"]) for row in retries)
-            count = 8 * len(cases) + 4 + 4 * len(retries) + repeated + 2 * len(rust_control[-1])
+            count = 8 * len(cases) + 4 + 4 * len(retries) + repeated + 2 * len(rust_headers)
             print(f"{profile} matched {len(cases)} Firebase object lifecycles and {count} SDK callbacks including {repeated} retries")
 
 

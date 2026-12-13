@@ -815,6 +815,8 @@ CliTomlNumber models the preservation of numeric kinds up to configuration valid
 
 StorageEventData checks the event order on replacement and the choice of metadata. The public fixture compares the SDK-visible events and their dates for the two trigger generations. Trace context is outside this model.
 
+For Storage events, PAL verifies the predicates for default content types and explicit empty header values. CBMC checks their composition for arbitrary field lengths and presence flags. The Storage event fixture compares the four header fields in v1 and v2 callbacks after creation, GCS metadata changes, replacement and deletion. It compares the native shared listener to the Rust Storage listener for PATCH, replacement and deletion. The Rust Firestore listener does not serve Storage. Metadata PUT is exercised on the dedicated listener only. JSON decoding, persistence of the field markers and delivery to Node.js are covered by differential tests outside these proofs.
+
 FemuRtdbRuns proves properties of interval projections. RtdbRegexRuns compares the union of projected runs to explicit subsets in a finite model. The four bounded harnesses exercise alignment, shape, merging and target selection on production code. Agreement on the 56,790-file rules corpus is independent of the remaining decisions in the expression fixtures.
 
 The Auth file reader accepts attribute JSON up to its own depth limit. A private store record adds one enclosing level. The public request parser keeps its existing limit. The file model also checks refusal on reimport if canonical escaping expands a previously valid input beyond the byte limit.
