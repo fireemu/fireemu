@@ -727,9 +727,8 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
     } else if (femu_slice_eq(member->key, CFG_S("members"))) {
       if (!cfg_artifact_write_settings(svc->project_id, member->value, arena, &out->sidecar)) return unsupported;
     } else if (femu_slice_eq(member->key, CFG_S("signIn")) ||
-               (!has_stored && (femu_slice_eq(member->key, CFG_S("authorizedDomains")) ||
-                                femu_slice_eq(member->key, CFG_S("passwordPolicyConfig"))))) {
-      /* Config-seeded signIn/authorizedDomains/passwordPolicyConfig allow export; runtime Admin PATCH is refused. */
+               (!has_stored && femu_slice_eq(member->key, CFG_S("authorizedDomains")))) {
+      /* Config-seeded signIn/authorizedDomains allow export; runtime Admin PATCH of authorizedDomains is refused. */
     } else {
       return unsupported;
     }
@@ -4039,7 +4038,7 @@ const char *auth_config_password_policy_refusal(const femu_services_t *svc,
   bool too_long = p.has_max && units > p.max_length;
   bool missing[4] = {p.lower && !lower, p.upper && !upper, p.numeric && !digit, p.non_alphanumeric && !punct};
   if (!too_short && !too_long && !missing[0] && !missing[1] && !missing[2] && !missing[3]) return NULL;
-  if (too_short && units < 6) return "WEAK_PASSWORD : Password should be at least 6 characters";
+  if (!sign_in && too_short && units < 6) return "WEAK_PASSWORD : Password should be at least 6 characters";
   static const char *const kMissing[4] = {"Password must contain a lower case character",
                                           "Password must contain an upper case character",
                                           "Password must contain a numeric character",

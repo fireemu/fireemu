@@ -9561,15 +9561,15 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                 out_content_type, out_body);
     }
     if (!has_tok) {
-      if (email.len > 0U && !auth_email_storable(email)) {
-        return auth_reply_invalid(arena, "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
-      }
       const char *pw_refusal =
           (!admin_bypass && pw_is_string) ? auth_registration_password_refusal(jpw->u.str_val) : NULL;
       if (pw_refusal == NULL && pw_is_string) pw_refusal = auth_policy_refusal(svc, jpw->u.str_val, false, arena);
       if (pw_refusal != NULL && pw_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
       if (pw_refusal != NULL) {
         return auth_reply_invalid(arena, pw_refusal, out_status, out_reason, out_content_type, out_body);
+      }
+      if (email.len > 0U && !auth_email_storable(email)) {
+        return auth_reply_invalid(arena, "INVALID_EMAIL", out_status, out_reason, out_content_type, out_body);
       }
     }
 
@@ -11449,6 +11449,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return true;
     }
 
+    /* Emulator: validate password policy after OOB code type check and before account lookup, leaving the code
+     * unconsumed on refusal (`identity_toolkit.rs:14273`). */
+    if (svc->profile.kind == FEMU_PROFILE_EMULATOR) {
+      const char *weak = auth_policy_refusal(svc, jnpw->u.str_val, false, arena);
+      if (weak != NULL && weak[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
+      if (weak != NULL) return auth_reply_invalid(arena, weak, AUTH_OUT);
+    }
+
     /* Consume `PASSWORD_RESET` (`trc == 2U`): resolve current owner of `email` (`identity_toolkit.rs:14291`)
      * AND enforce bound `(oob_uid, uid_tver)` epoch + active status (`!urec.disabled`)! */
     femu_slice_t ek = auth_email_key(arena, email);
@@ -12136,7 +12144,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     /* An enforced policy refuses the administrator's password before the account is looked up; the default
      * minimum length is judged after (`update`, 11742-11752). */
     const femu_json_val_t *jearly_pw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
-    if (strict_update && admin_bypass && jearly_pw != NULL && jearly_pw->kind == FEMU_JSON_STRING &&
+    if (admin_bypass && jearly_pw != NULL && jearly_pw->kind == FEMU_JSON_STRING &&
         auth_registration_password_refusal(jearly_pw->u.str_val) == NULL) {
       const char *early_refusal = auth_policy_refusal(svc, jearly_pw->u.str_val, false, arena);
       if (early_refusal != NULL && early_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);

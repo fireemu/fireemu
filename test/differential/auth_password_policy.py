@@ -120,11 +120,17 @@ def probe_row(binary, row, workdir):
                     port, "POST", f"/identitytoolkit.googleapis.com/v1/accounts:signUp?key={key}",
                     {"email": email, "password": pw, "returnSecureToken": True},
                 )
-                return st, ("OK" if st == 200 else body.get("error", {}).get("message", "").split(" : ")[0])
+                return st, ("OK" if st == 200 else body.get("error", {}).get("message", ""))
 
             cfg_st, cfg_body = http_json(port, "GET", f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config", headers=owner_hdr)
             weak_def = check_signup("fake", "w@example.com", "abcdef")
             strong_def = check_signup("fake", "s@example.com", "Abcdef123456")
+            bad_email_weak = check_signup("fake", "invalid", "abcdef")
+
+            # Reset default session and verify policy still applies.
+            rst_st, _ = http_json(port, "POST", "/v1/sessions/default/reset", {}, headers=ctrl_hdr)
+            assert rst_st == 200
+            weak_after_rst = check_signup("fake", "w2@example.com", "abcdef")
 
             # Named session should NOT inherit default project's auth.passwordPolicy.
             sess_st, _ = http_json(port, "POST", "/v1/sessions", {"name": "named", "project": "demo-other-pw", "apiKeys": ["named-key"]}, headers=ctrl_hdr)
@@ -136,6 +142,8 @@ def probe_row(binary, row, workdir):
                 "admin_pol": (cfg_st, cfg_body.get("passwordPolicyConfig") if isinstance(cfg_body, dict) else cfg_body),
                 "weak_def": weak_def,
                 "strong_def": strong_def,
+                "bad_email_weak": bad_email_weak,
+                "weak_after_rst": weak_after_rst,
                 "named_pol": (ncfg_st, ncfg_body.get("passwordPolicyConfig") if isinstance(ncfg_body, dict) else ncfg_body),
                 "weak_named": weak_named,
             }
