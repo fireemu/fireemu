@@ -1697,7 +1697,7 @@ static int cmd_up(int argc, char **argv) {
       return 1;
     }
   }
-  if (!cfg.auth_disabled && cfg.profile->auth_signup_quota_present) {
+  if (cfg.profile->auth_signup_quota_present) {
     const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
     __int128 start_ns = femu_i128_to_native(cfg.profile->auth_signup_quota_start);
     __int128 dur_ns = femu_i128_to_native(cfg.profile->auth_signup_quota_duration);

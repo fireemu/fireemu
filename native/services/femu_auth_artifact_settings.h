@@ -15,6 +15,8 @@ struct femu_auth_artifact_project {
   femu_auth_artifact_flag_t disable_deletion;
   /* Import keeps the validated store representation in the startup arena through service initialization. */
   const femu_json_val_t *members;
+  const femu_json_val_t *quota_simulation;
+  const femu_json_val_t *sign_up_quota;
   /* Export keeps the complete sidecar in the publication arena. An empty slice means no sidecar. */
   femu_slice_t sidecar;
 };

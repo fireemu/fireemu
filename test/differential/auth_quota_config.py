@@ -215,6 +215,15 @@ def check_edge_cases(native, reference, root):
                     owner_hdr = {"Authorization": "Bearer owner"}
                     ctrl_hdr = {"Authorization": f"Bearer {token}"}
                     st1, b1 = http_json(port, "GET", f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config", headers=owner_hdr)
+                    if name == "leading_zero_frac":
+                        # Verify an unrelated Admin PATCH preserves config-seeded quota in export/reimport.
+                        ps, pb = http_json(
+                            port, "PATCH",
+                            f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config?updateMask=client.permissions.disabledUserSignup",
+                            {"client": {"permissions": {"disabledUserSignup": True}}},
+                            headers=owner_hdr,
+                        )
+                        assert ps == 200, (name, label, ps, pb)
                     cs, cb = http_json(port, "POST", "/v1/sessions", {"project": "demo-named"}, headers=ctrl_hdr)
                     assert cs in (200, 201), (name, label, cs, cb)
                     st_named, b_named = http_json(port, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/demo-named/config", headers=owner_hdr)
@@ -225,14 +234,46 @@ def check_edge_cases(native, reference, root):
                         pass
                     rc = proc.wait(10)
             assert rc == 0, (name, label, rc, log.read_text())
+            sidecar_path = export_dir / "auth_export" / "fireemu-auth-settings.json"
+            sidecar = json.loads(sidecar_path.read_text()) if sidecar_path.is_file() else None
+            # Re-import without config file and verify restored quota matches Rust.
+            reimport_quota = None
+            if name == "leading_zero_frac":
+                wd2 = root / f"reimport-{name}-{label}"
+                wd2.mkdir()
+                cfg2_path = wd2 / "bare.json"
+                cfg2_path.write_text(json.dumps({"schemaVersion": 1, "profile": cfg["profile"]}))
+                ready2 = wd2 / "ready.json"
+                log2 = wd2 / "daemon.log"
+                args2 = [
+                    str(binary), "up", "--only", "auth", "--project", PROJECT,
+                    "--config", str(cfg2_path), "--import", str(export_dir),
+                    "--owner-stdin", "--ready-file", str(ready2),
+                    "--http-port", "0", "--firestore-port", "0",
+                ]
+                with log2.open("w") as stream2:
+                    proc2 = subprocess.Popen(args2, cwd=wd2, stdin=subprocess.PIPE, stdout=stream2, stderr=stream2)
+                    try:
+                        info2 = wait_ready(ready2, proc2, f"{label} reimport {name}")
+                        port2 = int(info2["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
+                        st_ri, b_ri = http_json(port2, "GET", f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config", headers={"Authorization": "Bearer owner"})
+                        reimport_quota = (st_ri, b_ri.get("quota") if isinstance(b_ri, dict) else b_ri)
+                    finally:
+                        try:
+                            proc2.stdin.close()
+                        except Exception:
+                            pass
+                        proc2.wait(10)
             results[label] = {
                 "shown": shown,
                 "default_quota": (st1, b1.get("quota") if isinstance(b1, dict) else b1),
                 "named_quota": (st_named, b_named.get("quota") if isinstance(b_named, dict) else b_named),
+                "sidecar_quota": (sidecar["project"].get("quota") if isinstance(sidecar, dict) and "project" in sidecar else None) if name == "leading_zero_frac" else None,
+                "reimport_quota": reimport_quota,
             }
         assert results["native"] == results["rust"], (name, "\nNATIVE:", results["native"], "\nRUST:", results["rust"])
 
-    # Startup IntervalOverflow check: startTime + quotaDuration overflows signed 128-bit nanos.
+    # Startup IntervalOverflow check: startTime + quotaDuration overflows signed 128-bit nanos (both --only auth and --only firestore).
     ovf_cfg = root / "interval-overflow.json"
     ovf_cfg.write_text(json.dumps({
         "schemaVersion": 1,
@@ -247,13 +288,14 @@ def check_edge_cases(native, reference, root):
             }
         },
     }))
-    for label, binary in (("native", native), ("rust", reference)):
-        proc = subprocess.run(
-            [str(binary), "up", "--only", "auth", "--project", PROJECT, "--config", str(ovf_cfg), "--http-port", "0", "--firestore-port", "0"],
-            capture_output=True, text=True, timeout=10,
-        )
-        assert proc.returncode != 0, (label, proc.returncode, proc.stderr)
-        assert "IntervalOverflow" in proc.stderr, (label, proc.stderr)
+    for only in ("auth", "firestore"):
+        for label, binary in (("native", native), ("rust", reference)):
+            proc = subprocess.run(
+                [str(binary), "up", "--only", only, "--project", PROJECT, "--config", str(ovf_cfg), "--http-port", "0", "--firestore-port", "0"],
+                capture_output=True, text=True, timeout=10,
+            )
+            assert proc.returncode != 0, (only, label, proc.returncode, proc.stderr)
+            assert "IntervalOverflow" in proc.stderr, (only, label, proc.stderr)
 
 
 def main():
