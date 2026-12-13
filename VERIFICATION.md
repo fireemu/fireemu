@@ -1071,3 +1071,9 @@ PAL and CBMC verify `femu_auth_password_min_len_ok` (6..=30) and `femu_auth_pass
 ### Firebase listener hosts and peer admission
 
 The PAL contract for `femu_peer_loopback` and the symbolic inputs of `verify_control_port_pick.c` check that IPv4 and mapped IPv4 use the first octet and native IPv6 uses the loopback predicate. The OS socket addresses, libc address conversion and classification macros, JSON parsing, listener selection, route matching and HTTP response construction remain outside this proof. The network-hosts differential suite compares Firebase host validation against Rust and checks remote refusals when the machine has a resolvable non-loopback IPv4 interface.
+
+## Logging emulator
+
+PAL and F* verify the control-code predicate and the first retained sequence number in `native/services/femu_logging_emulator.c`. The CBMC harness checks both properties over their full unsigned input domains. The LoggingBus TLC model checks FIFO retention, ordered replay and monotone delivery with a history of two, a live buffer of three and at most seven publications. Its atomic subscription represents the mutex-protected cursor and snapshot. The model permits skipping overwritten live events.
+
+The socket adapter uses the existing WebSocket framing, SHA-1, base64 and JSON implementations. Header parsing, UTF-8 traversal, field merging and sorting, reference counting, pthread scheduling, OS sockets and daemon integration remain outside these proofs. The logging suites exercise these paths with socket pairs and the PICT table. The daemon differential requires loopback TCP and the Rust 0.79.3 binary. The native descriptor additionally exposes `loggingAddr` and `loggingUrl`, and honors `emulators.logging.enabled` as an extension.

@@ -15,6 +15,7 @@ CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generat
             -Inative/services -Inative/services/generated \
             -Inative/functions -Inative/functions/generated
 LDFLAGS ?= -lm
+LDFLAGS += -pthread
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
@@ -38,7 +39,7 @@ IO_SRCS += native/io/femu_product_port.c
 IO_SRCS += native/io/femu_product_registry.c
 IO_SRCS += native/io/femu_control_sessions.c
 IO_SRCS += native/io/femu_firebase_json.c
-SERVICES_SRCS += native/services/femu_profile.c
+SERVICES_SRCS += native/services/femu_profile.c native/services/femu_logging_emulator.c
 SERVICES_SRCS += native/services/femu_auth_public.c
 SERVICES_SRCS += native/services/femu_auth_providers.c
 SERVICES_SRCS += native/services/femu_auth_saml_config.c

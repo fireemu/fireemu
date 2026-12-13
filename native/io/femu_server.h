@@ -64,6 +64,9 @@ typedef struct {
 
 typedef struct {
   femu_bind_hosts_t hosts;
+  uint16_t logging_port;
+  bool logging_enabled, logging_pinned;
+  const char *logging_host;
   uint16_t http_port;        /* Control HTTP/1.1 port (`0` = OS-assigned ephemeral) */
   uint16_t firestore_port;   /* Multiplexed HTTP/1.1 REST + `h2c` gRPC port (`0` = OS-assigned) */
   const char *project_id;    /* Default `"demo-fireemu"`, `1..=63` `[a-z0-9-]` */
@@ -294,6 +297,7 @@ typedef struct {
   int storage_listen_fd;
   int owner_stdin_fd;
   bool auth_disabled;
+  char logging_addr[64];
   uint16_t bound_http_port;
   uint16_t bound_firestore_port;
   const char *firestore_index_file; /* Default database path borrowed from the CLI until server teardown, or NULL. */

@@ -1527,6 +1527,11 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
+  cfg.logging_port = owned.config.has_logging_port ? owned.config.logging_port : 4500;
+  cfg.logging_pinned = owned.config.has_logging_port || owned.firebase_json.has_logging;
+  cfg.logging_host = owned.firebase_json.logging_host;
+  if (owned.firebase_json.has_logging_port) cfg.logging_port = owned.firebase_json.logging_port;
+  cfg.logging_enabled = cfg.logging_port && (!owned.firebase_json.has_logging_enabled || owned.firebase_json.logging_enabled);
   for (int i = 2; i < argc; i++) {
     size_t product_id = 0U;
     while (product_id < (size_t)FEMU_PRODUCT_COUNT && strcmp(argv[i], k_product_port_flags[product_id]) != 0) {
@@ -1599,6 +1604,17 @@ static int cmd_up(int argc, char **argv) {
         return 2;
       }
       cfg.appcheck_config_json = appcheck_config;
+    } else if (strcmp(argv[i], "--logging-port") == 0) {
+      bool automatic = i + 1 < argc && !strcmp(argv[i + 1], "auto");
+      cfg.logging_port = 0;
+      if (++i == argc || (!automatic && !femu_cli_parse_port(argv[i], &cfg.logging_port))) {
+        fprintf(stderr, "femu_cli up: --logging-port must be a port from 0 to 65535 or auto\n");
+        free(appcheck_config);
+        up_owned_free(&owned);
+        return 2;
+      }
+      cfg.logging_enabled = automatic || cfg.logging_port;
+      cfg.logging_pinned = true;
     } else if (strcmp(argv[i], "--ui-port") == 0 && i + 1 < argc) {
       /* The Emulator UI (reference `main.rs` 2096-2100): a port, `auto` (any free port) or 0 (off); defaults to best-effort 4000. */
       uint16_t ui_port = 0U;
@@ -1917,6 +1933,15 @@ static int cmd_up(int argc, char **argv) {
   }
   if (femu_ui_bound_port(&srv) != 0U) {
     fprintf(stderr, "Emulator UI: http://127.0.0.1:%u/ui/\n", (unsigned)femu_ui_bound_port(&srv));
+  }
+  if (!log_quiet) {
+    if (*srv.logging_addr)
+      printf("  logging (WS):     %s   FIREBASE_LOGGING_EMULATOR_HOST=%s   (EmulatorLog stream)\n", srv.logging_addr, srv.logging_addr);
+    else if (!cfg.logging_enabled)
+      puts("  logging:          disabled (emulators.logging / daemon.loggingPort / --logging-port set to 0)");
+    else
+      printf("  logging:          disabled (cannot bind 127.0.0.1:%u; choose one with --logging-port <n>)\n", (unsigned)cfg.logging_port);
+    fflush(stdout);
   }
   int rc = femu_server_run(&srv);
   if (rc == 0 && export_dir != NULL) {

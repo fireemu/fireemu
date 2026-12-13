@@ -28942,7 +28942,10 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
    test/suites/<group>.suite separately, records which mutation sites each one reaches, and replays a mutant against only
    those. `FEMU_TEST_LIST_SUITES=1` prints the names (scripts/check-test-suites.sh checks the files cover each once). */
+#include "test_logging_emulator.c"
 #define FEMU_TEST_SUITES(X) \
+  X(test_logging_emulator) \
+  X(test_logging_websocket) \
   X(test_config_lint_policy) \
   X(test_arena_lifecycle_and_checkpoints) \
   FEMU_TEST_SUITES_ARENA_ASAN(X) \

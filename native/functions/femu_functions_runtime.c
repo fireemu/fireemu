@@ -23,6 +23,7 @@
 #include "femu_functions_task_route.h"
 #include "femu_functions_runtime.h"
 #include "femu_functions_worker_logs.h"
+#include "femu_logging_emulator.h"
 #include "femu_functions_ui_history.h"
 #include "femu_functions_activity.h"
 #include "femu_functions_event_trace.h"
@@ -1014,7 +1015,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   /* These routes belong to this daemon, whether or not App Check is served: a value from the user's dotenv files
    * never reaches the runner (reference `functions.rs` `is_app_check_route`). */
   static const char *const k_daemon_routes[] = {
-      "FIREEMU_APP_CHECK_EMULATOR_HOST", "FIREEMU_APP_CHECK_JWKS_URL", "FIREEMU_APP_CHECK_ADMIN",
+      "FIREBASE_LOGGING_EMULATOR_HOST", "FIREEMU_APP_CHECK_EMULATOR_HOST", "FIREEMU_APP_CHECK_JWKS_URL", "FIREEMU_APP_CHECK_ADMIN",
       "FIREEMU_AUTH_BLOCKING_JWKS", "FIREEMU_HTTP_PROFILE", "CLOUD_TASKS_EMULATOR_HOST", "FIREEMU_DATE_MODE",
   };
   for (size_t i = 0U; i < rt->user_env.count; i++) {
@@ -1051,7 +1052,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   rt_format_u128_decimal(now_el, el_dec);
 
   /* Fifteen entries are unconditional. Firestore and Storage add two each, Auth, Tasks, Date and App Check one each. */
-  char fixed_vars[23][512];
+  char fixed_vars[24][512];
   size_t n_fixed = 0U;
   snprintf(fixed_vars[n_fixed++], 512U, "FUNCTIONS_EMULATOR=true");
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_RUNNER=1");
@@ -1105,6 +1106,8 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_APP_CHECK_ADMIN=1");
   }
 
+  if (*rt->srv->logging_addr)
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_LOGGING_EMULATOR_HOST=%s", rt->srv->logging_addr);
   for (size_t i = 0U; i < n_fixed; i++) {
     envp[ecnt++] = strdup(fixed_vars[i]);
   }
@@ -1976,6 +1979,18 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     if (fields != NULL && fields->kind == FEMU_JSON_OBJECT) {
       (void)femu_json_write(fields, &arena, &fields_json);
     }
+    const femu_json_val_t *user = femu_json_object_get(&root, femu_slice_from_cstr("user"));
+    char display[32];
+    const char *severity = sev;
+    if (level && level->kind == FEMU_JSON_STRING && level->u.str_val.len < sizeof(display)) {
+      memcpy(display, level->u.str_val.ptr, level->u.str_val.len);
+      display[level->u.str_val.len] = 0;
+      severity = display;
+    }
+    if (fields && fields->kind != FEMU_JSON_OBJECT) fields = NULL;
+    femu_log_publish(rt->srv->services.logging, &(femu_log_input_t){
+        severity, femu_slice_from_bytes((const uint8_t *)mptr, mlen), (int64_t)rt_now_virtual_ms(rt),
+        "functions", *fn_name ? fn_name : NULL, user && user->kind == FEMU_JSON_BOOL && user->u.bool_val, fields});
     femu_worker_logs_structured(rt_current_worker_log_input(rt),
         level != NULL && level->kind == FEMU_JSON_STRING ? level->u.str_val :
         jlev != NULL && jlev->kind == FEMU_JSON_STRING ? jlev->u.str_val : femu_slice_from_cstr("info"),
@@ -2170,6 +2185,21 @@ static void rt_on_stdout_readable(femu_fn_runtime_t *rt) {
   }
 }
 
+/* Reuse the worker log decoder's UTF-8 repair and truncation rules. */
+static void rt_publish_stderr(femu_fn_runtime_t *rt, const char *bytes, size_t n) {
+  femu_worker_logs_t *logs = rt_current_worker_log_input(rt);
+  uint64_t start = logs->next_cursor;
+  if (n) femu_worker_logs_stderr(logs, bytes, n);
+  else femu_worker_logs_stderr_eof(logs);
+  uint64_t added = logs->next_cursor - start;
+  size_t count = added < logs->count ? (size_t)added : logs->count;
+  for (size_t i = logs->count - count; i < logs->count; i++) {
+    const femu_worker_log_record_t *line = femu_worker_logs_at(logs, i);
+    femu_log_publish(rt->srv->services.logging, &(femu_log_input_t){
+        "info", line->display, (int64_t)rt_now_virtual_ms(rt), "functions", NULL, false, NULL});
+  }
+}
+
 static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
   char buf[4096];
   for (int iter = 0; iter < 8 && rt->stderr_fd >= 0; iter++) {
@@ -2182,7 +2212,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       return;
     }
     if (r == 0) {
-      femu_worker_logs_stderr_eof(rt_current_worker_log_input(rt));
+      rt_publish_stderr(rt, NULL, 0);
       if (rt->stderr_len > 0U) {
         if (rt->startup_err[0] == '\0') {
           snprintf(rt->startup_err, sizeof(rt->startup_err), "%.*s", (int)rt->stderr_len, rt->stderr_line);
@@ -2195,7 +2225,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       femu_fd_close_safe(&rt->stderr_fd);
       return;
     }
-    femu_worker_logs_stderr(rt_current_worker_log_input(rt), buf, (size_t)r);
+    rt_publish_stderr(rt, buf, (size_t)r);
     for (ssize_t i = 0; i < r; i++) {
       char c = buf[i];
       if (c == '\n') {

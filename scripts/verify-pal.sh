@@ -213,6 +213,8 @@ verify_kernel "femu_functions_activity" "native/functions/femu_functions_activit
 verify_kernel "femu_functions" "native/functions/femu_functions.c" \
   femu_fn_outbox_can_admit femu_fn_is_doc_pattern_arity femu_fn_dotenv_user_key_shaped femu_fn_dotenv_space_width femu_fn_blocking_claims_size_ok femu_fn_ring_slot_index
 
+verify_kernel "femu_logging" "native/services/femu_logging_emulator.c" log_control log_first
+
 # 14. femu_ws.{h,c} (2 kernels)
 verify_kernel "femu_ws" "native/wire/femu_ws.c" \
   femu_ws_unmask femu_ws_encode_header

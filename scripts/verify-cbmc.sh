@@ -353,6 +353,7 @@ harness verification/cbmc/verify_functions.c proof_functions_task_retry_ignores_
 harness verification/cbmc/verify_functions.c proof_functions_task_pending_retry_expires 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_backoff 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 8"
 harness verification/cbmc/verify_functions.c proof_functions_task_deadline_ms 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 24"
+harness verification/cbmc/verify_logging.c proof_logging 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_ws.c proof_ws_unmask_and_encode 0 "" "--object-bits 12 --unwind 17"
 harness verification/cbmc/verify_ws.c proof_ws_decode_frame 0 "" "--object-bits 12 --unwind 17"
 # Realtime Database keys: the UTF-16 order, integer keys against the reference's algorithm, and the key order.

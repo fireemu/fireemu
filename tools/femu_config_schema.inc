@@ -123,7 +123,7 @@
 {"daemon.tasksPort", NULL, NULL, NULL, NULL},
 {"daemon.pubsubPort", NULL, NULL, NULL, NULL},
 {"daemon.databasePort", NULL, NULL, NULL, NULL},
-{"daemon.loggingPort", "", "4500", NULL, NULL},
+{"daemon.loggingPort", NULL, NULL, NULL, NULL},
 {"daemon.hubPort", "Port of the Emulator Hub, the same setting as emulators.hub.port in firebase.json and --hub-port. The default is the official 4400, best effort: a busy default disables discovery, a busy explicit port is an error. 0 turns the hub off.", "4400", NULL, NULL},
 {"daemon.uiPort", NULL, NULL, NULL, NULL},
 {"daemon.clockStart", NULL, NULL, NULL, NULL},
