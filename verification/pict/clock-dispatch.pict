@@ -1,0 +1,4 @@
+Session: default, named
+Method: POST, GET, PUT, DELETE, PATCH
+Action: advance, advanceTo, set, preview, runDue, advanceX, empty
+Body: absent, object, array, null, broken, scalar
