@@ -158,8 +158,14 @@ def probe_row(binary: Path, row: dict[str, str], workdir: Path) -> dict:
             headers=OWNER,
         )
         poll_st, poll_data = None, None
+        list_done_count = None
         if st_post == 200 and "name" in post_data:
             poll_st, poll_data = http_json(port, "GET", f"/v1/{post_data['name']}", headers=OWNER)
+            st_ld, ld_data = http_json(
+                port, "GET", f"/v1/projects/{PROJECT}/databases/{db}/operations?filter=done%3Dtrue", headers=OWNER
+            )
+            assert st_ld == 200, ld_data
+            list_done_count = len(ld_data.get("operations", []))
 
         remaining = {
             p: doc_exists(port, p)
@@ -170,6 +176,7 @@ def probe_row(binary: Path, row: dict[str, str], workdir: Path) -> dict:
             "post": normalize_op(post_data),
             "poll_st": poll_st,
             "poll": normalize_op(poll_data) if poll_data is not None else None,
+            "list_done_count": list_done_count,
             "remaining": remaining,
         }
     finally:

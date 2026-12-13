@@ -551,8 +551,16 @@ bool femu_services_canonical_field_path(femu_slice_t field_path, femu_arena_t *a
  * value's too) and a value's (`field_value_size`). */
 uint64_t femu_fs_document_name_size(femu_slice_t name);
 uint64_t femu_fs_field_value_size(const femu_value_t *value);
-/* Computes stored bytes (`name + 32 + fields`) of a B-tree encoded Firestore document. Returns false only on OOM. */
-bool femu_fs_stored_doc_bytes(femu_slice_t doc_name, femu_slice_t raw, femu_arena_t *arena, uint64_t *out_bytes);
+/* Managed bulk-delete bridge between Firestore Admin and the Firestore data plane. */
+femu_svc_err_t femu_fs_managed_admit_database(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                              femu_arena_t *arena, femu_slice_t *out_msg);
+femu_svc_err_t femu_fs_managed_stage_delete(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                            const femu_slice_t *keys, const femu_slice_t *vals, size_t count,
+                                            femu_i128_t now, femu_arena_t *arena, femu_cow_btree_t *out_staged,
+                                            uint64_t *out_bytes);
+void femu_fs_managed_commit_delete(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                   femu_cow_btree_t *staged, femu_i128_t now);
+void femu_fs_managed_abort_delete(femu_services_t *svc, femu_cow_btree_t *staged);
 
 bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_cow_btree_t *firestore_store,

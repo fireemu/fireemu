@@ -1859,7 +1859,8 @@ static bool fsa_operations(fsa_ctx_t *c, femu_slice_t method, femu_slice_t proje
     bool any = false;
     for (size_t i = 0U; i < c->a->op_count; i++) {
       const fsa_op_t *op = &c->a->ops[i];
-      if (op->deleted || !fsa_eq(op->project, project) || !fsa_eq(op->database, database) || op->kind != FSA_OP_INDEX) continue;
+      if (op->deleted || !fsa_eq(op->project, project) || !fsa_eq(op->database, database) ||
+          (op->kind != FSA_OP_INDEX && op->kind != FSA_OP_BULK_DELETE)) continue;
       if (filter >= 0 && fsa_operation_done(c, op) != (filter == 1)) continue;
       if (any) (void)femu_sbuf_put_byte(&b, ',');
       (void)fsa_put_operation(c, &b, op);
@@ -1913,6 +1914,9 @@ static bool fsa_not_found_text(fsa_ctx_t *c) {
 
 typedef struct {
   femu_arena_t *arena;
+  size_t prefix_len;
+  const femu_slice_t *cols;
+  size_t col_count;
   femu_slice_t *keys;
   femu_slice_t *vals;
   size_t count;
@@ -1922,6 +1926,20 @@ typedef struct {
 
 static bool fsa_collect_kv(femu_slice_t key, femu_slice_t val, void *ctx) {
   fsa_kv_list_t *l = (fsa_kv_list_t *)ctx;
+  if (key.len <= l->prefix_len) return true;
+  const uint8_t *rel = key.ptr + l->prefix_len;
+  size_t rel_len = key.len - l->prefix_len;
+  size_t cs = 0U, ce = 0U;
+  if (!femu_fs_bulk_delete_last_collection(rel, rel_len, &cs, &ce)) return true;
+  femu_slice_t col_seg = femu_slice_from_bytes(rel + cs, ce - cs);
+  bool matched = false;
+  for (size_t j = 0U; j < l->col_count; j++) {
+    if (femu_slice_eq(col_seg, l->cols[j])) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) return true;
   if (l->count == l->cap) {
     size_t ncap = l->cap == 0U ? 16U : l->cap * 2U;
     femu_slice_t *nk = (femu_slice_t *)femu_arena_alloc(l->arena, ncap * sizeof(*nk));
@@ -1990,7 +2008,17 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
       }
     }
   }
-  if (fsa_get(c->svc, c->a, project, database) == NULL) return fsa_missing_database(c, project, database);
+  /* Check database admission (exists, Datastore/Native mode, implicit emulator DBs) before empty-filter check. */
+  femu_slice_t admit_msg = femu_slice_from_bytes(NULL, 0U);
+  femu_svc_err_t admit_err = femu_fs_managed_admit_database(c->svc, project, database, c->arena, &admit_msg);
+  if (admit_err != FEMU_SVC_OK) {
+    if (admit_err == FEMU_SVC_ERR_NOT_FOUND) return fsa_missing_database(c, project, database);
+    const char *code = admit_err == FEMU_SVC_ERR_PERMISSION_DENIED ? "PERMISSION_DENIED"
+                     : admit_err == FEMU_SVC_ERR_FAILED_PRECONDITION ? "FAILED_PRECONDITION"
+                     : admit_err == FEMU_SVC_ERR_INVALID_ARGUMENT ? "INVALID_ARGUMENT"
+                     : "INTERNAL";
+    return fsa_error(&c->r, code, admit_msg.len > 0U ? (const char *)admit_msg.ptr : "Database operation refused.");
+  }
   if (!femu_fs_bulk_delete_filter_valid(col_count, ns_count)) {
     return fsa_error(&c->r, "INVALID_ARGUMENT",
                      "Empty entity filter. To delete all entities, Use database deletion instead.");
@@ -2001,52 +2029,29 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
   fsa_db_prefix(project, database, lo, hi, sizeof(lo), &n);
   uint64_t deleted_docs = 0ULL;
   uint64_t deleted_bytes = 0ULL;
-  if (ns_count == 0U && n > 0U && c->svc->firestore_store != NULL) {
+  femu_cow_btree_t staged;
+  femu_btree_init(&staged);
+  bool has_staged = false;
+  if (ns_count == 0U && col_count > 0U && n > 0U && c->svc->firestore_store != NULL) {
     femu_range_bound_t blo = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes((const uint8_t *)lo, n)};
     femu_range_bound_t bhi = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes((const uint8_t *)hi, n)};
-    fsa_kv_list_t all;
-    memset(&all, 0, sizeof(all));
-    all.arena = c->arena;
-    (void)femu_btree_range_scan(c->svc->firestore_store, blo, bhi, false, 0U, SIZE_MAX, fsa_collect_kv, &all);
-    if (all.oom) return fsa_error(&c->r, "INTERNAL", "out of memory");
-
-    femu_cow_btree_t staged;
-    femu_btree_fork_view(c->svc->firestore_store, &staged);
-    for (size_t i = 0U; i < all.count; i++) {
-      femu_slice_t k = all.keys[i];
-      if (k.len <= n) continue;
-      const uint8_t *rel = k.ptr + n;
-      size_t rel_len = k.len - n;
-      size_t cs = 0U, ce = 0U;
-      if (!femu_fs_bulk_delete_last_collection(rel, rel_len, &cs, &ce)) continue;
-      femu_slice_t col_seg = femu_slice_from_bytes(rel + cs, ce - cs);
-      bool matched = false;
-      for (size_t j = 0U; j < col_count; j++) {
-        if (femu_slice_eq(col_seg, cols[j])) {
-          matched = true;
-          break;
-        }
+    fsa_kv_list_t matched;
+    memset(&matched, 0, sizeof(matched));
+    matched.arena = c->arena;
+    matched.prefix_len = n;
+    matched.cols = cols;
+    matched.col_count = col_count;
+    (void)femu_btree_range_scan(c->svc->firestore_store, blo, bhi, false, 0U, SIZE_MAX, fsa_collect_kv, &matched);
+    if (matched.oom) return fsa_error(&c->r, "INTERNAL", "out of memory");
+    if (matched.count > 0U) {
+      femu_svc_err_t serr = femu_fs_managed_stage_delete(c->svc, project, database, matched.keys, matched.vals,
+                                                         matched.count, c->now, c->arena, &staged, &deleted_bytes);
+      if (serr != FEMU_SVC_OK) {
+        return fsa_error(&c->r, serr == FEMU_SVC_ERR_RESOURCE_EXHAUSTED ? "RESOURCE_EXHAUSTED" : "INTERNAL",
+                         serr == FEMU_SVC_ERR_RESOURCE_EXHAUSTED ? "event queue exhausted" : "out of memory");
       }
-      if (!matched) continue;
-      uint64_t dbytes = 0ULL;
-      if (!femu_fs_stored_doc_bytes(k, all.vals[i], c->arena, &dbytes)) {
-        femu_btree_destroy(&staged);
-        return fsa_error(&c->r, "INTERNAL", "out of memory");
-      }
-      if (femu_btree_remove(&staged, k, NULL) != FEMU_STORE_OK) {
-        femu_btree_destroy(&staged);
-        return fsa_error(&c->r, "INTERNAL", "out of memory");
-      }
-      deleted_docs++;
-      deleted_bytes += dbytes;
-    }
-    if (deleted_docs > 0ULL) {
-      femu_btree_adopt_fork(c->svc->firestore_store, &staged);
-      c->svc->mutation_seq++;
-      femu_services_bump_incarnation(c->svc);
-      if (c->mutated != NULL) *c->mutated = true;
-    } else {
-      femu_btree_destroy(&staged);
+      deleted_docs = (uint64_t)matched.count;
+      has_staged = true;
     }
   }
 
@@ -2058,21 +2063,20 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
   femu_i128_t snap_ns = {.hi = (int64_t)((unsigned __int128)snap_native >> 64), .lo = (uint64_t)(unsigned __int128)snap_native};
   femu_i128_t end_ns = {.hi = (int64_t)((unsigned __int128)end_native >> 64), .lo = (uint64_t)(unsigned __int128)end_native};
   char start_str[FEMU_RFC3339_MAX_BYTES], end_str[FEMU_RFC3339_MAX_BYTES], snap_str[FEMU_RFC3339_MAX_BYTES];
-  if (femu_format_rfc3339(start_ns, true, start_str, NULL) != FEMU_CLOCK_OK) start_str[0] = '\0';
-  if (femu_format_rfc3339(end_ns, true, end_str, NULL) != FEMU_CLOCK_OK) end_str[0] = '\0';
-  if (femu_format_rfc3339(snap_ns, true, snap_str, NULL) != FEMU_CLOCK_OK) snap_str[0] = '\0';
+  if (femu_format_rfc3339(start_ns, true, start_str, NULL) != FEMU_CLOCK_OK) memcpy(start_str, "1970-01-01T00:00:00Z", 21U);
+  if (femu_format_rfc3339(end_ns, true, end_str, NULL) != FEMU_CLOCK_OK) memcpy(end_str, "1970-01-01T00:00:00Z", 21U);
+  if (femu_format_rfc3339(snap_ns, true, snap_str, NULL) != FEMU_CLOCK_OK) memcpy(snap_str, "1970-01-01T00:00:00Z", 21U);
 
+  /* Prepare operation ID, JSON payloads, heap copies, and op-array capacity BEFORE publishing any state. */
   char seed[256];
   (void)snprintf(seed, sizeof(seed), "%.*s/%.*s/BulkDeleteDocuments/%llu", (int)project.len, (const char *)project.ptr,
-                 (int)database.len, (const char *)database.ptr, (unsigned long long)c->a->op_ordinal++);
-  fsa_op_t *op = fsa_push_op(c->a, project, database);
-  if (op == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
-  op->kind = FSA_OP_BULK_DELETE;
-  fsa_opaque_id(seed, 24U, op->id);
+                 (int)database.len, (const char *)database.ptr, (unsigned long long)c->a->op_ordinal);
+  char op_id[96];
+  fsa_opaque_id(seed, 88U, op_id);
 
-  char op_name[256];
+  char op_name[320];
   (void)snprintf(op_name, sizeof(op_name), "projects/%.*s/databases/%.*s/operations/%s", (int)project.len,
-                 (const char *)project.ptr, (int)database.len, (const char *)database.ptr, op->id);
+                 (const char *)project.ptr, (int)database.len, (const char *)database.ptr, op_id);
 
   femu_sbuf_t b_init, b_done;
   femu_sbuf_init(&b_init, c->arena, 512U);
@@ -2127,13 +2131,36 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
   (void)femu_sbuf_put_json_str(&b_done, femu_slice_from_cstr(snap_str));
   (void)femu_sbuf_puts(&b_done, "},\"done\":true,\"response\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.BulkDeleteDocumentsResponse\"}}");
 
-  femu_slice_t init_s, done_s;
-  if (!femu_sbuf_finish_arena(&b_init, &init_s) || !femu_sbuf_finish_arena(&b_done, &done_s)) {
+  femu_slice_t init_s = femu_slice_from_bytes(NULL, 0U), done_s = femu_slice_from_bytes(NULL, 0U);
+  bool init_ok = femu_sbuf_finish_arena(&b_init, &init_s);
+  bool done_ok = femu_sbuf_finish_arena(&b_done, &done_s);
+  char *init_dup = init_ok ? fsa_strdup_slice(init_s) : NULL;
+  char *done_dup = done_ok ? fsa_strdup_slice(done_s) : NULL;
+  bool cap_ok = (init_dup != NULL && done_dup != NULL) &&
+                fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(fsa_op_t), 1U << 20);
+  if (!cap_ok) {
+    free(init_dup);
+    free(done_dup);
+    if (has_staged) femu_fs_managed_abort_delete(c->svc, &staged);
     return fsa_error(&c->r, "INTERNAL", "out of memory");
   }
-  op->initial = fsa_strdup_slice(init_s);
-  op->current = fsa_strdup_slice(done_s);
-  if (op->initial == NULL || op->current == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+
+  /* All fallible allocations succeeded: commit delete, timeline, triggers, and operation atomically. */
+  c->a->op_ordinal++;
+  if (has_staged) {
+    femu_fs_managed_commit_delete(c->svc, project, database, &staged, c->now);
+    if (c->mutated != NULL) *c->mutated = true;
+  }
+  fsa_op_t *op = fsa_push_op(c->a, project, database);
+  if (op == NULL) {
+    free(init_dup);
+    free(done_dup);
+    return fsa_error(&c->r, "INTERNAL", "out of memory");
+  }
+  op->kind = FSA_OP_BULK_DELETE;
+  memcpy(op->id, op_id, strlen(op_id) + 1U);
+  op->initial = init_dup;
+  op->current = done_dup;
   return fsa_ok(&c->r, init_s);
 }
 
