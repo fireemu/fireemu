@@ -42,6 +42,12 @@ static void hosting_config(int root, const char *tmp) {
   CHECK(femu_hosting_prepare(srv, &cfg));
   CHECK(!strcmp(srv->hosting->sites[0].name_json, "\"demo-hosting\""));
   femu_hosting_stop(srv);
+  cfg.hosting_document = femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"redirects\":[{\"glob\":\"/g\",\"regex\":\"[\",\"destination\":\"/hit\"}]}}");
+  CHECK(femu_hosting_prepare(srv, &cfg));
+  femu_hosting_stop(srv);
+  cfg.hosting_document = femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"redirects\":[{\"source\":\"\",\"regex\":\"[\",\"destination\":\"/hit\"}]}}");
+  CHECK(!femu_hosting_prepare(srv, &cfg));
+  femu_hosting_stop(srv);
   CHECK(unlinkat(root, ".firebaserc", 0) == 0 && unlink(path) == 0);
   free(srv);
 }
@@ -156,7 +162,7 @@ static void exchange_asset(femu_server_t *srv, const char *path, const char *key
   exchange_request(srv, "GET", path, key, value, NULL, NULL, expected, extra, body);
 }
 
-static void streaming_range(femu_server_t *srv) {
+static void streaming_range(femu_server_t *srv, const char *tag) {
   int pair[2], limit = 4096;
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
   CHECK(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &limit, sizeof(limit)) == 0);
@@ -187,6 +193,7 @@ static void streaming_range(femu_server_t *srv) {
   }
   char *body = strstr(wire, "\r\n\r\n");
   CHECK(body && used == (size_t)(body + 4 - wire) + 262144 && !memcmp(wire + used - 3, "end", 3));
+  CHECK(strstr(wire, tag));
   CHECK(c->hosting_fd == -1);
   free(wire);
   femu_server_close_conn(srv, c);
@@ -210,6 +217,26 @@ static void hosting_requests(int root) {
   hosting.sites = &site;
   hosting.count = 1;
   srv->hosting = &hosting;
+  FILE *cases = fopen("verification/pict/hosting_matcher.tsv", "r");
+  char row[512];
+  CHECK(cases && fgets(row, sizeof(row), cases));
+  const char *globs[] = {"", "\"glob\":\"\",", "\"glob\":\"/g\","};
+  const char *sources[] = {"", "\"source\":\"\",", "\"source\":\"/s\","};
+  int g, s, re;
+  while (fscanf(cases, "%d%d%d", &g, &s, &re) == 3) {
+    CHECK(g >= 0 && g <= 2 && s >= 0 && s <= 2 && (re == 0 || re == 1));
+    snprintf(row, sizeof(row), "{\"redirects\":[{%s%s%s\"destination\":\"/hit\",\"type\":302}]}",
+             globs[g], sources[s], re ? "\"regex\":\"^/a$\"," : "");
+    femu_json_val_t rule;
+    CHECK(femu_json_parse(femu_slice_from_cstr(row), &hosting.arena, &rule) == FEMU_JSON_OK);
+    site.config = &rule;
+    const char *winner = g == 2 ? "/g" : s == 2 ? "/s" : re ? "/a" : NULL;
+    if (winner) exchange_asset(srv, winner, NULL, NULL, 302, "Location: /hit", NULL);
+    if (!winner || strcmp(winner, "/a")) exchange_asset(srv, "/a", NULL, NULL, 404, NULL, NULL);
+  }
+  CHECK(feof(cases) && !ferror(cases));
+  fclose(cases);
+  site.config = &config;
   strcpy(srv->project_id, "demo-test");
   const char *files[] = {"page.html", "private.txt", "404.html", "large.txt"};
   for (size_t i = 0; i < 4; i++) {
@@ -242,20 +269,26 @@ static void hosting_requests(int root) {
   exchange_asset(srv, "/page", "if-modified-since", "Fri, 01 Jan 2100 00:00:00 invalid", 200, NULL, "page.html");
   exchange_asset(srv, "/page", "if-none-match", "*", 304, "ETag: \"", "");
   exchange_asset(srv, "/large.txt", "accept-encoding", "gzip", 200, "Content-Encoding: gzip", NULL);
+  exchange_asset(srv, "/old/id?", NULL, NULL, 302, "Location: /new/id?\r\n", "Redirecting to /new/id?");
   exchange_asset(srv, "/old/id?x=%5c", NULL, NULL, 302, "Location: /new/id?x=%5c\r\n", "Redirecting to /new/id?x=%5c");
   exchange_request(srv, "GET", "/large.txt", "accept-encoding", "br", "Accept-Encoding", "gzip", 200, "Content-Encoding: gzip", NULL);
   exchange_request(srv, "GET", "/page", "if-none-match", "", "if-modified-since", "Fri, 01 Jan 2100 00:00:00 GMT", 200, NULL, "page.html");
   exchange_request(srv, "HEAD", "/missing-function", NULL, NULL, NULL, NULL, 404, "Content-Length: 9", "");
   femu_http1_req_t cookies = {.header_count = 2};
-  cookies.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Cookie"), femu_slice_from_cstr("foo=1; __session=a; __session=")};
+  cookies.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Cookie"), femu_slice_from_cstr("foo=1; __session =abc; __session=a; __session=")};
   cookies.headers[1] = (femu_http_header_t){femu_slice_from_cstr("cookie"), femu_slice_from_cstr("__session=b; other=2")};
-  CHECK(!strcmp(femu_hosting_sessions(&srv->scratch_arena, &cookies), "__session=a; __session=; __session=b"));
+  CHECK(!strcmp(femu_hosting_sessions(&srv->scratch_arena, &cookies), "__session=abc; __session=a; __session=; __session=b"));
   int big = openat(root, "big.txt", O_CREAT | O_EXCL | O_WRONLY, 0600);
   CHECK(big >= 0 && pwrite(big, "end", 3, 67108864) == 3);
   close(big);
   exchange_request(srv, "HEAD", "/big.txt", NULL, NULL, NULL, NULL, 200, "Content-Length: 67108867", "");
   exchange_asset(srv, "/big.txt", "range", "bytes=-3", 206, "Content-Range: bytes 67108864-67108866/67108867", "end");
-  streaming_range(srv);
+  const char *sha = "\"f26c0cb900129735694762e6e5e5c3d0427020080644d8dd3b9a3058755c11aa\"";
+  exchange_request(srv, "HEAD", "/big.txt", NULL, NULL, NULL, NULL, 200, sha, "");
+  exchange_asset(srv, "/big.txt", "if-none-match", sha, 304, sha, "");
+  streaming_range(srv, sha);
+  srv->services.profile.kind = FEMU_PROFILE_EMULATOR;
+  exchange_request(srv, "HEAD", "/big.txt", NULL, NULL, NULL, NULL, 200, "ETag: 2e6eba2b124d6370b289c4eefee08513", "");
   CHECK(unlinkat(root, "big.txt", 0) == 0);
   for (size_t i = 0; i < 4; i++) CHECK(unlinkat(root, files[i], 0) == 0);
   femu_arena_destroy(&hosting.arena);

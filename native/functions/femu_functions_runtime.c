@@ -2546,9 +2546,12 @@ static void rt_complete_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *
   size_t wire_len = px->framed_total_len > 0U ? px->framed_total_len : px->resp_len;
   size_t from = px->relayed_len < wire_len ? px->relayed_len : wire_len; /* What a stream already relayed */
   if (c && c->active) {
-    c->paused_fn_proxy = false;
+    /* A header flush must not close a half-closed client before the body is queued. */
     rt_relay_http(rt, px, from, wire_len, close_after);
-    femu_server_resume_conn(rt->srv, c);
+    if (c->active) {
+      c->paused_fn_proxy = false;
+      femu_server_resume_conn(rt->srv, c);
+    }
   }
   rt_proxy_close_slot(rt, px);
 }

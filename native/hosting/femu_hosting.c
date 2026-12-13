@@ -92,6 +92,14 @@ static bool ui_config(hosting *h, const site *s, const char *path) {
       h->url, dir, s->root >= 0 ? "true" : "false", config) < cap;
 }
 
+static const char *rule_pattern(femu_arena_t *a, const json *rule, bool *regex) {
+  const char *pattern = str(a, get(rule, "glob"));
+  if (!pattern || !*pattern) pattern = str(a, get(rule, "source"));
+  *regex = !pattern || !*pattern;
+  if (*regex) pattern = str(a, get(rule, "regex"));
+  return pattern && *pattern ? pattern : NULL;
+}
+
 static bool valid_config(femu_arena_t *a, const json *v) {
   if ((get(v, "cleanUrls") && flag(v, "cleanUrls") < 0) ||
       (get(v, "trailingSlash") && flag(v, "trailingSlash") < 0)) return false;
@@ -102,10 +110,11 @@ static bool valid_config(femu_arena_t *a, const json *v) {
     for (size_t j = 0; j < count(rules); j++) {
       const json *rule = item(rules, j);
       if (rule->kind != FEMU_JSON_OBJECT) return false;
-      if (!get(rule, "source") && get(rule, "regex")) {
-        char *pattern = str(a, get(rule, "regex"));
+      bool regex;
+      const char *pattern = rule_pattern(a, rule, &regex);
+      if (regex && pattern) {
         femu_re2_prog_t re;
-        if (!pattern || femu_re2_compile(femu_slice_from_cstr(pattern), &re) != FEMU_RE2_OK) return false;
+        if (femu_re2_compile(femu_slice_from_cstr(pattern), &re) != FEMU_RE2_OK) return false;
         femu_re2_destroy(&re);
       }
     }
@@ -398,12 +407,10 @@ bool femu_hosting_header_valid(const char *key, const char *value) {
 }
 
 static bool rule_matches(femu_arena_t *a, const json *rule, const char *path, char *out, size_t cap) {
-  const char *regex = get(rule, "source") ? NULL : str(a, get(rule, "regex"));
-  const char *glob = str(a, get(rule, "glob"));
-  if (!glob || !*glob) glob = str(a, get(rule, "source"));
-  const char *pattern = regex ? regex : glob;
+  bool regex;
+  const char *pattern = rule_pattern(a, rule, &regex);
   const char *dest = out ? str(a, get(rule, "destination")) : NULL;
-  return pattern && (!out || dest) && femu_hosting_match(pattern, regex != NULL, path, dest, out, cap);
+  return pattern && (!out || dest) && femu_hosting_match(pattern, regex, path, dest, out, cap);
 }
 
 static const char *header(femu_arena_t *a, const femu_http1_req_t *req, const char *name) {
@@ -574,20 +581,25 @@ static bool gzip_asset(request *r, char **data, size_t *len) {
   return smaller;
 }
 
-static void digest_tag(const char *data, size_t len, bool production, char tag[67]) {
-  uint8_t digest[32];
-  femu_slice_t bytes = femu_slice_from_bytes((const uint8_t *)data, len);
-  if (production) {
-    femu_sha256(bytes, digest);
-    *tag++ = '"';
-  } else femu_md5(bytes, digest);
+static void format_tag(const uint8_t *digest, bool production, char tag[67]) {
+  if (production) *tag++ = '"';
   for (int i = 0; i < (production ? 32 : 16); i++) sprintf(tag + 2*i, "%02x", digest[i]);
   if (production) strcpy(tag + 64, "\"");
 }
 
-static bool digest_file_sha256(int fd, size_t len, char tag[67]) {
-  femu_sha256_ctx_t ctx;
-  femu_sha256_init(&ctx);
+static void digest_tag(const char *data, size_t len, bool production, char tag[67]) {
+  uint8_t digest[32];
+  femu_slice_t bytes = femu_slice_from_bytes((const uint8_t *)data, len);
+  if (production) femu_sha256(bytes, digest);
+  else femu_md5(bytes, digest);
+  format_tag(digest, production, tag);
+}
+
+static bool digest_file(int fd, size_t len, bool production, char tag[67]) {
+  femu_sha256_ctx_t sha;
+  femu_md5_ctx_t md5;
+  if (production) femu_sha256_init(&sha);
+  else femu_md5_init(&md5);
   uint8_t chunk[65536];
   size_t pos = 0;
   while (pos < len) {
@@ -595,14 +607,14 @@ static bool digest_file_sha256(int fd, size_t len, char tag[67]) {
     ssize_t got = pread(fd, chunk, want, (off_t)pos);
     if (got < 0 && errno == EINTR) continue;
     if (got <= 0) return false;
-    femu_sha256_update(&ctx, chunk, (size_t)got);
+    if (production) femu_sha256_update(&sha, chunk, (size_t)got);
+    else femu_md5_update(&md5, chunk, (size_t)got);
     pos += (size_t)got;
   }
   uint8_t digest[32];
-  femu_sha256_final(&ctx, digest);
-  *tag++ = '"';
-  for (int i = 0; i < 32; i++) sprintf(tag + 2 * i, "%02x", digest[i]);
-  strcpy(tag + 64, "\"");
+  if (production) femu_sha256_final(&sha, digest);
+  else femu_md5_final(&md5, digest);
+  format_tag(digest, production, tag);
   return true;
 }
 
@@ -682,7 +694,7 @@ static void redirect(request *r, int status, const char *target, bool configured
   char *location = body + strlen(body), *p = location;
   const char *parts[] = {target, query};
   for (int i = 0; i < 2; i++) {
-    if (i && *query) *p++ = strchr(target, '?') ? '&' : '?';
+    if (i && (*query || (strict(r) && r->req->query_raw.ptr))) *p++ = strchr(target, '?') ? '&' : '?';
     for (const unsigned char *q = (const unsigned char *)parts[i]; *q; q++) {
       if (!configured || (i && strict(r)) || isalnum(*q) || strchr(";/?:@&=+$,#-_.!~*'()", *q)) *p++ = (char)*q;
       else p += sprintf(p, "%%%02X", *q);
@@ -711,7 +723,7 @@ static void file_response(request *r, int fd, const char *path, int status, bool
   bool parsed = strptime(since, "%a, %d %b %Y %H:%M:%S GMT", &date) != NULL;
   const char *requested = strict(r) && status == 200 ? header(r->arena, r->req, "range") : "";
   bool gzip = strict(r) && !r->head && len <= 32U * 1024U * 1024U && accepts_gzip(r);
-  /* Content digests require the entire representation. Keep metadata and seek-only replies independent of file size. */
+  /* Content digests require the entire representation. Stream the digest when the body is not buffered. */
   char *data = NULL;
   if (!r->head && (gzip || (!*requested && len <= 32U * 1024U * 1024U))) {
     data = femu_arena_alloc(r->arena, len + 1);
@@ -727,14 +739,11 @@ static void file_response(request *r, int fd, const char *path, int status, bool
       return message(r, 500, NULL, "");
     }
     digest_tag(data, len, strict(r), tag);
-    set(&f, "ETag", tag);
-  } else if (strict(r) && len <= 64U * 1024U * 1024U) {
-    if (!digest_file_sha256(fd, len, tag)) {
-      close(fd);
-      return message(r, 500, NULL, "");
-    }
-    set(&f, "ETag", tag);
+  } else if (!digest_file(fd, len, strict(r), tag)) {
+    close(fd);
+    return message(r, 500, NULL, "");
   }
+  set(&f, "ETag", tag);
   if (strict(r) && status == 200 &&
       (has_match ? etag_matches(match, tag) : parsed && st.st_mtime <= timegm(&date))) {
     close(fd);
@@ -807,10 +816,14 @@ const char *femu_hosting_sessions(femu_arena_t *arena, const femu_http1_req_t *r
       size_t n = strcspn(p, ";");
       const char *next = p + n;
       while (n && (p[n-1] == ' ' || p[n-1] == '\t')) n--;
-      if (n >= 10 && !memcmp(p, "__session=", 10)) {
+      size_t eq = 9;
+      while (eq < n && (p[eq] == ' ' || p[eq] == '\t')) eq++;
+      if (eq < n && p[eq] == '=' && !memcmp(p, "__session", 9)) {
         if (used) { out[used++] = ';'; out[used++] = ' '; }
-        memcpy(out + used, p, n);
-        used += n;
+        memcpy(out + used, "__session", 9);
+        used += 9;
+        memcpy(out + used, p + eq, n - eq);
+        used += n - eq;
       }
       p = next;
     }

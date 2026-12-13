@@ -19,6 +19,8 @@ static inline uint32_t femu_exec_status(uint8_t code, uint8_t sig)
 
 #ifndef C2PULSE
 #include <stddef.h>
+#include <stdio.h>
+FILE *femu_discover_firebase(char *path, char *base, size_t cap);
 void discover_firebase_json_functions_dir(char *out_dir, size_t out_cap);
 int femu_cli_exec(int argc, char **argv);
 #endif
