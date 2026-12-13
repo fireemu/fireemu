@@ -8804,22 +8804,28 @@ static bool auth_emulator_body_refused(const femu_http1_req_t *req,
       strncasecmp((const char *)ct.ptr, "application/x-www-form-urlencoded", 33U) == 0) {
     return false;
   }
+  const char *svc_name = auth_api_service(rp);
+  if (svc_name != NULL && strcmp(svc_name, "securetoken.googleapis.com") == 0) {
+    size_t p = 0U;
+    while (p < req->body.len && (req->body.ptr[p] == ' ' || req->body.ptr[p] == '\t' || req->body.ptr[p] == '\r' ||
+                                 req->body.ptr[p] == '\n')) {
+      p++;
+    }
+    if (p < req->body.len && req->body.ptr[p] != '{' && req->body.ptr[p] != '[' &&
+        memchr(req->body.ptr + p, '=', req->body.len - p) != NULL) {
+      return false;
+    }
+  }
   femu_json_val_t parsed;
   femu_json_err_t jerr = femu_json_parse(req->body, arena, &parsed);
   if (jerr == FEMU_JSON_OK) return false;
   if (jerr == FEMU_JSON_ERR_OOM || arena->allocation_failed) {
     return auth_reply_oom(arena, AUTH_OUT);
   }
-  bool is_v2 = rp->segment_count >= 2U && femu_slice_eq(rp->segments[0], femu_slice_from_cstr("identitytoolkit.googleapis.com")) &&
-               (femu_slice_eq(rp->segments[1], femu_slice_from_cstr("v2")) ||
-                (rp->segment_count >= 3U && femu_slice_eq(rp->segments[1], femu_slice_from_cstr("admin")) &&
-                 femu_slice_eq(rp->segments[2], femu_slice_from_cstr("v2"))));
   *out_status = 400U;
   *out_reason = "Bad Request";
   *out_content_type = "application/json";
-  *out_body = femu_slice_from_cstr(
-      is_v2 ? "{\"error\":{\"code\":400,\"message\":\"Invalid JSON payload received.\",\"status\":\"INVALID_ARGUMENT\"}}"
-            : "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}");
+  *out_body = femu_slice_from_cstr("{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}");
   return true;
 }
 
