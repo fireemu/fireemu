@@ -10,6 +10,7 @@ import urllib.request
 
 import firestore_enterprise_pipeline_remove as removal
 import firestore_enterprise_pipeline_sort as sorting
+import firestore_enterprise_pipeline_grpc_transactions as transactions
 
 
 def varint(n):
@@ -89,6 +90,25 @@ def request_bytes(kind, row=None):
     return field(1, b'projects/demo-pipeline/databases/(default)') + field(2, field(1, pipeline))
 
 
+def read_varint(data, offset):
+    result = shift = 0
+    while True:
+        byte = data[offset]; offset += 1
+        result |= (byte & 127) << shift
+        if byte < 128: return result, offset
+        shift += 7
+
+def fields(data):
+    result = []
+    offset = 0
+    while offset < len(data):
+        tag, offset = read_varint(data, offset)
+        assert tag & 7 == 2
+        length, offset = read_varint(data, offset)
+        result.append((tag >> 3, data[offset:offset + length]))
+        offset += length
+    return result
+
 def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T12:01:00Z", row=None):
     with tempfile.TemporaryDirectory() as tmp:
         cfg = pathlib.Path(tmp) / 'config.json'
@@ -119,10 +139,12 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
                     for _ in range(depth): nested = {'mapValue': {'fields': {'x': nested}}}
                     doc = {'fields': {'v': nested}}
                 else:
-                    doc = {'fields': {'v': ({'stringValue': 'x' * (600 * 1024)} if kind == 'CollectionLarge' else {'integerValue': str(n)})}}
+                    doc = {'fields': {'v': ({'stringValue': 'x' * (600 * 1024)} if kind in ('CollectionLarge', 'TransactionsLarge') else {'integerValue': str(n)})}}
                 body = json.dumps(doc).encode()
                 req = urllib.request.Request(url, data=body, method='PATCH', headers={'Content-Type': 'application/json', 'Authorization': 'Bearer owner'})
                 with urllib.request.urlopen(req, timeout=5) as response: assert response.status == 200
+            if kind.startswith("Transactions"):
+                return transactions.compare(host, tmp, profile, kind == "TransactionsLarge", field, varint, stage, fields)
             msg = request_bytes(kind, row)
             frame = struct.pack('>BI', 0, len(msg)) + msg
             headers = pathlib.Path(tmp) / 'headers'
@@ -149,6 +171,14 @@ parser.add_argument("--remove-only", action="store_true")
 parser.add_argument("--sort-name-only", action="store_true")
 args = parser.parse_args()
 if args.remove_only:
+    for profile in ("emulator", "strict"):
+        for kind in ("Transactions", "TransactionsLarge"):
+            ref = run(args.reference.resolve(), True, profile, kind, "Many", "Owner")
+            got = run(args.native.resolve(), False, profile, kind, "Many", "Owner")
+            assert ref.keys() == got.keys()
+            for key in ref:
+                assert ref[key] == got[key], (key, ref[key], got[key])
+                print(key, "match")
     for row in removal.sources("grpc"):
         # A repeated field with no elements has no wire bytes, whether omitted or explicitly empty.
         kind = "Collection" if row["Source"] == "collection" else "NoStages"
@@ -220,25 +250,6 @@ for profile in ('emulator', 'strict'):
     got = run(args.native.resolve(), False, profile, 'EmptyThenLimit', 'Empty', 'Owner')
     assert ref == got, (profile, 'EmptyThenLimit', ref, got)
     print(profile, 'EmptyThenLimit match')
-
-def read_varint(data, offset):
-    result = shift = 0
-    while True:
-        byte = data[offset]; offset += 1
-        result |= (byte & 127) << shift
-        if byte < 128: return result, offset
-        shift += 7
-
-def fields(data):
-    result = []
-    offset = 0
-    while offset < len(data):
-        tag, offset = read_varint(data, offset)
-        assert tag & 7 == 2
-        length, offset = read_varint(data, offset)
-        result.append((tag >> 3, data[offset:offset + length]))
-        offset += length
-    return result
 
 def normalized_select(raw):
     result = []

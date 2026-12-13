@@ -823,7 +823,8 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
                                         bool *out_mutated);
 
 /* ExecutePipeline returns a snapshot-backed producer to the transport. Each pull transfers
- * one heap-owned framed message, or NULL and zero bytes at EOF. */
+ * one heap-owned framed message, or NULL and zero bytes at EOF. Free producers before destroying
+ * the service. Dropping an unpolled producer rolls back its unannounced new transaction. */
 typedef struct femu_grpc_producer femu_grpc_producer_t;
 bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, size_t *len, size_t *capacity);
 bool femu_grpc_producer_done(const femu_grpc_producer_t *producer);
