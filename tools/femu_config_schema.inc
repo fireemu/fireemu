@@ -125,7 +125,7 @@
 {"daemon.databasePort", NULL, NULL, NULL, NULL},
 {"daemon.loggingPort", "", "4500", NULL, NULL},
 {"daemon.hubPort", "Port of the Emulator Hub, the same setting as emulators.hub.port in firebase.json and --hub-port. The default is the official 4400, best effort: a busy default disables discovery, a busy explicit port is an error. 0 turns the hub off.", "4400", NULL, NULL},
-{"daemon.uiPort", "Port of the web UI, the same setting as emulators.ui.port in firebase.json and --ui-port. The default is the official 4000, best effort: a busy default disables the UI, a busy explicit port is an error. 0 turns the UI off.", "4000", NULL, NULL},
+{"daemon.uiPort", NULL, NULL, NULL, NULL},
 {"daemon.clockStart", NULL, NULL, NULL, NULL},
 {"daemon.clock", NULL, NULL, NULL, NULL},
 {"daemon.callerTimes", "How a time that a caller minted on its own clock is judged: the iat and exp of a custom token (the Admin SDK stamps them with the host's Date.now()), the date and expiry of a Storage signed URL, and the scheduleTime of a task enqueued with functions.clock.tasks = virtual. clockOrWall accepts a time that holds against the emulator clock or against host wall time, so a pinned or moved clock (daemon.clockStart, clock:advance, every fireemu/testing world) does not refuse what the Admin SDK minted; a refusal names both times. clock judges against the emulator clock alone, as production judges against its one clock. A development default: clockOrWall under the emulator and strict profiles, clock under productionExact; an explicit value wins.", "\"clockOrWall\"", NULL, "\"clock\""},

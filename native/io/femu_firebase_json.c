@@ -552,6 +552,19 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
         return false;
       }
       c->out->has_tasks = true;
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("ui"))) {
+      if (!fbj_emulator_port(c, entry, "ui", &c->out->has_ui_port, &c->out->ui_port)) {
+        return false;
+      }
+      const femu_json_val_t *en = femu_json_object_get(entry, femu_slice_from_cstr("enabled"));
+      if (en != NULL) {
+        if (en->kind != FEMU_JSON_BOOL) {
+          return fbj_fail(c, "firebase.json: emulators.ui.enabled must be a boolean");
+        }
+        c->out->has_ui_enabled = true;
+        c->out->ui_enabled = en->u.bool_val;
+      }
+      c->out->has_ui = true;
     } else {
       fbj_note(c, "emulators.%.*s in firebase.json is not read by femu_cli and is ignored",
                (int)(key.len > 200U ? 200U : key.len), (const char *)key.ptr);

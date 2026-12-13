@@ -1424,6 +1424,7 @@ static int cmd_up(int argc, char **argv) {
       ++i;
     }
   }
+  bool has_ui_port_flag = false;
   if (config_path != NULL && !apply_up_config(config_path, &cfg, &owned)) {
     up_owned_free(&owned);
     return 1;
@@ -1520,6 +1521,7 @@ static int cmd_up(int argc, char **argv) {
     } else if (strcmp(argv[i], "--ui-port") == 0 && i + 1 < argc) {
       /* The Emulator UI (reference `main.rs` 2096-2100): a port, `auto` (any free port) or 0 (off); off by default. */
       uint16_t ui_port = 0U;
+      has_ui_port_flag = true;
       if (strcmp(argv[i + 1], "auto") == 0) {
         femu_ui_enable(&cfg, 0U);
       } else if (!femu_cli_parse_port(argv[i + 1], &ui_port)) {
@@ -1649,6 +1651,26 @@ static int cmd_up(int argc, char **argv) {
     requests[FEMU_PRODUCT_TASKS].configured = starts_tasks;
     selection.named[FEMU_PRODUCT_TASKS] = starts_tasks;
     femu_product_ports_apply(&cfg, &selection, requests);
+    if (!has_ui_port_flag) {
+      bool ui_en = false;
+      uint16_t ui_p = 4000U;
+      if (owned.has_config && owned.config.has_ui_port) {
+        ui_p = owned.config.ui_port;
+        ui_en = ui_p != 0U;
+      }
+      if (owned.has_firebase_json && owned.firebase_json.has_ui) {
+        if (owned.firebase_json.has_ui_port) {
+          ui_p = owned.firebase_json.ui_port;
+          ui_en = ui_p != 0U;
+        } else if (!owned.firebase_json.has_ui_enabled || owned.firebase_json.ui_enabled) {
+          ui_en = ui_p != 0U;
+        }
+        if (owned.firebase_json.has_ui_enabled && !owned.firebase_json.ui_enabled) {
+          ui_en = false;
+        }
+      }
+      if (ui_en) femu_ui_enable(&cfg, ui_p);
+    }
     if (cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled) {
       /* `configured_pubsub_handle` (daemon.rs:3040): the profile, the token, the dead-letter grant rule, the project
        * numbers and the push redelivery floor. */

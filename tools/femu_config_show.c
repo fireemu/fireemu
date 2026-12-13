@@ -123,6 +123,8 @@ static const struct { const char *key; const char *description; } kPriorityMetad
      "Maximum bytes in one Storage object. Defaults to 268435456; the request body limit is this value plus 4194304 bytes."},
     {"storage.maxStoredBytes",
      "The object data the Storage emulator retains, in bytes, a local bound production does not have. Unset, nothing is bounded. A write that would grow the total past it (upload, resumable finalize, copy) is refused with 402 and the message storage.maxStoredBytes limit exceeded, and changes nothing; a resumable session stays open. Each object counts its bytes once (a copy counts again). Import and snapshot restore are not checked against it; an import above it starts with a warning."},
+    {"daemon.uiPort",
+     "Port of the web UI, the same setting as emulators.ui.port in firebase.json and --ui-port. The default is the official 4000, best effort: a busy default disables the UI, a busy explicit port is an error. 0 turns the UI off."},
 };
 
 static const char *show_description(const char *key) {
@@ -414,6 +416,8 @@ static void show_product_ports(show_document_t view, const femu_config_t *cfg, c
             fb && fb->has_pubsub_port, fb ? fb->pubsub_port : 0U, femu_product_default_port(FEMU_PRODUCT_PUBSUB));
   show_port(view, path, "daemon.tasksPort", "emulators.tasks.port", cfg->has_tasks_port, cfg->tasks_port,
             fb && fb->has_tasks_port, fb ? fb->tasks_port : 0U, femu_product_default_port(FEMU_PRODUCT_TASKS));
+  show_port(view, path, "daemon.uiPort", "emulators.ui.port", cfg->has_ui_port, cfg->ui_port,
+            fb && fb->has_ui_port, fb ? fb->ui_port : 0U, 4000U);
 }
 
 static void show_priority_time(show_document_t view, const char *key, bool specified, femu_i128_t time) {

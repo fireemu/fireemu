@@ -700,7 +700,8 @@ static bool read_schema_numbers(cfg_ctx_t *c, const femu_json_val_t *root) {
        (member(d, "seed") != NULL && !read_schema_number(c, member(d, "seed"), "daemon", "seed", 0U, UINT64_MAX,
                                                           &cfg->functions_seed)) ||
        !read_port(c, d, "storagePort", &cfg->has_storage_port, &cfg->storage_port) ||
-       !read_port(c, d, "tasksPort", &cfg->has_tasks_port, &cfg->tasks_port))) return false;
+       !read_port(c, d, "tasksPort", &cfg->has_tasks_port, &cfg->tasks_port) ||
+       !read_port(c, d, "uiPort", &cfg->has_ui_port, &cfg->ui_port))) return false;
   cfg->has_functions_seed = d != NULL && member(d, "seed") != NULL;
   const femu_json_val_t *maximum = member(member(root, "functions"), "maxGlobalConcurrency");
   return maximum == NULL || read_schema_number(c, maximum, "functions", "maxGlobalConcurrency", 1U, UINT64_MAX,
@@ -812,7 +813,8 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
   }
   static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "pubsubPort",
-                                       "databasePort", "clockStart", "clock", "callerTimes", "authProject", "authProjectNumbers", "tasksPort", "seed"};
+                                       "databasePort", "uiPort", "clockStart", "clock", "callerTimes", "authProject",
+                                       "authProjectNumbers", "tasksPort", "seed"};
   note_unimplemented(c, "daemon", d, k_read, COUNT_OF(k_read));
   return true;
 }
