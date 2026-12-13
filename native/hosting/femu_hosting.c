@@ -3,6 +3,7 @@
 #define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 #include "femu_hosting.h"
+#include "femu_listener_policy.h"
 #include "femu_crypto.h"
 #include "femu_firebase_json.h"
 #include "femu_functions_runtime.h"
@@ -176,24 +177,30 @@ bool femu_hosting_prepare(femu_server_t *srv, const femu_server_config_t *cfg) {
   return true;
 }
 
-bool femu_hosting_start(femu_server_t *srv, const femu_server_config_t *cfg) {
+bool femu_hosting_start(femu_server_t *srv, const femu_server_config_t *cfg,
+                        uint16_t *configured, size_t configured_count) {
   if (!cfg->hosting_config) return true;
   if (!femu_hosting_prepare(srv, cfg)) return false;
   for (size_t i = 0; i < srv->hosting->count; i++) {
     site *s = &srv->hosting->sites[i];
     size_t port = cfg->hosting_port;
     if (i && port) port = srv->hosting->sites[0].port + 4 + i;
-    for (; port <= UINT16_MAX; port++) {
-      if ((i || !cfg->hosting_port_explicit) && port == 5001) continue;
-      if (i && port) {
-        bool reserved = port == cfg->http_port || port == cfg->firestore_port ||
-                        port == cfg->storage_port || port == cfg->functions_port;
-        for (size_t j = 0; j < FEMU_SERVER_MAX_PRODUCT_PORTS; j++)
-          if (cfg->product_ports[j].port == port) reserved = true;
-        if (reserved) continue;
+    if (!port) {
+      /* Check the actual ephemeral port for every site, including the primary. */
+      for (size_t attempt = 0; attempt < FEMU_CONTROL_PICK_LIMIT; attempt++) {
+        s->listener = femu_tcp_listen_host(cfg->hosts.hosting, 0, &s->port);
+        if (s->listener < 0 || (s->port != 5001 &&
+            femu_control_port_match(configured, configured_count, s->port) == configured_count)) break;
+        close(s->listener);
+        s->listener = -1;
       }
-      s->listener = femu_tcp_listen_host(cfg->hosts.hosting, (uint16_t)port, &s->port);
-      if (s->listener >= 0 || !port || errno != EADDRINUSE || (!i && cfg->hosting_port_explicit)) break;
+    } else {
+      for (; port <= UINT16_MAX; port++) {
+        if ((i || !cfg->hosting_port_explicit) && port == 5001) continue;
+        if (i && femu_control_port_match(configured, configured_count, (uint16_t)port) != configured_count) continue;
+        s->listener = femu_tcp_listen_host(cfg->hosts.hosting, (uint16_t)port, &s->port);
+        if (s->listener >= 0 || errno != EADDRINUSE || (!i && cfg->hosting_port_explicit)) break;
+      }
     }
     if (s->listener < 0 || !femu_event_loop_add(&srv->loop, s->listener, FEMU_EV_READ,
                                                 (void *)(uintptr_t)(FEMU_HOSTING_TAG + i))) return false;

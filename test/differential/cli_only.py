@@ -60,8 +60,7 @@ def start(binary, root, flags, reference):
             "--pubsub-port", "0", "--ui-port", "0"]
     if "--ready-file" not in flags:
         args += ["--ready-file", ready]
-    if reference:
-        args += ["--hub-port", "0", "--logging-port", "0"]
+    args += ["--hub-port", "0", "--logging-port", "0"]
     with subprocess.Popen(args + flags, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
         try:
             deadline = time.monotonic() + 10

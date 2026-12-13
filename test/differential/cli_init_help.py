@@ -49,8 +49,7 @@ def check_start(binary, root, command, flags, profile):
     ready.unlink(missing_ok=True)
     args = [binary, command, "--only", "auth", "--owner-stdin", "--ready-file", ready,
             "--http-port", "0", "--ui-port", "0", *flags]
-    if binary == rust:
-        args.extend(["--hub-port", "0", "--logging-port", "0"])
+    args.extend(["--hub-port", "0", "--logging-port", "0"])
     with subprocess.Popen(args, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
             deadline = time.monotonic() + 10

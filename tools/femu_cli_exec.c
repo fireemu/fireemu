@@ -326,6 +326,7 @@ static bool resolve(execution *x) {
   APPLY_PORT(DATABASE, database_port);
   APPLY_PORT(TASKS, tasks_port);
   APPLY_PORT(HUB, hub_port);
+  APPLY_PORT(LOGGING, logging_port);
 #undef APPLY_PORT
   femu_product_selection_t sel;
   femu_product_selection_parse(x->only, &sel, NULL, 0);
@@ -361,7 +362,7 @@ static bool resolve(execution *x) {
   x->started[PUBSUB] = x->only ? sel.named[FEMU_PRODUCT_PUBSUB] : x->port[PUBSUB] || cfg->has_pubsub_port || fb->has_pubsub;
   x->started[DATABASE] = x->only ? sel.named[FEMU_PRODUCT_DATABASE] : x->port[DATABASE] || cfg->has_database_port || fb->has_database;
   x->started[HUB] = x->port[HUB] ? strcmp(x->port[HUB], "0") != 0 : defaults[HUB] != 0;
-  x->started[LOGGING] = !x->port[LOGGING] || strcmp(x->port[LOGGING], "0");
+  x->started[LOGGING] = x->port[LOGGING] ? strcmp(x->port[LOGGING], "0") != 0 : defaults[LOGGING] != 0;
   x->started[UI] = x->port[UI] ? strcmp(x->port[UI], "0") != 0 : x->ui;
   x->reason[FUNCTIONS] = "no Functions codebase is configured (functions in firebase.json, or --functions <dir>)";
   x->reason[HOSTING] = "firebase.json has no hosting.public";
@@ -373,7 +374,8 @@ static bool resolve(execution *x) {
   x->reason[LOGGING] = "turned off (port 0)";
   if (femu_hub_best_effort(x->port[HUB] != NULL, cfg->has_hub_port, fb->has_hub))
     x->note[HUB] = "best effort: a busy default port only disables discovery";
-  if (!x->port[LOGGING]) x->note[LOGGING] = "best effort unless the port was asked for";
+  if (x->started[LOGGING] && !x->port[LOGGING] && !cfg->has_logging_port && !fb->has_logging)
+    x->note[LOGGING] = "best effort unless the port was asked for";
   for (int i = 0; i < DATACONNECT; ++i) {
     if (x->started[i]) x->reason[i] = NULL;
     else if (i == HOSTING && sel.hosting) continue;
@@ -381,7 +383,9 @@ static bool resolve(execution *x) {
              !(i == APPCHECK && (mask & FEMU_APPCHECK_TARGET_APPCHECK))) x->reason[i] = "not in --only";
     if (i == APPCHECK || (i >= HUB && !x->started[i])) continue;
     unsigned p = x->port[i] ? (unsigned)strtoul(x->port[i], NULL, 10) : defaults[i];
-    const char *host = i == HOSTING && *fb->hosts.hosting ? fb->hosts.hosting : i == HUB && *fb->hosts.hub ? fb->hosts.hub : "127.0.0.1";
+    const char *host = i == HOSTING && *fb->hosts.hosting ? fb->hosts.hosting :
+                       i == HUB && *fb->hosts.hub ? fb->hosts.hub :
+                       i == LOGGING && *fb->logging_host ? fb->logging_host : "127.0.0.1";
     snprintf(x->address[i], sizeof(x->address[i]), strchr(host, ':') ? "[%s]:%u" : "%s:%u", host, p);
     if (x->started[i] && !p && (i < HUB || i == UI)) x->note[i] = "a free port is chosen at start";
   }

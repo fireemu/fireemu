@@ -4971,15 +4971,17 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     return false;
   }
 
-  uint16_t configured[4U + FEMU_SERVER_MAX_PRODUCT_PORTS] = {
-      cfg->http_port, cfg->firestore_port, cfg->storage_port, cfg->functions_port};
-  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) configured[4U + i] = cfg->product_ports[i].port;
+  uint16_t configured[6U + FEMU_SERVER_MAX_PRODUCT_PORTS] = {
+      cfg->http_port, cfg->firestore_port, cfg->storage_port, cfg->functions_port,
+      cfg->hosting_port, cfg->logging_port};
+  const size_t configured_count = sizeof(configured) / sizeof(configured[0]);
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) configured[6U + i] = cfg->product_ports[i].port;
   /* Reserve an explicit Hub port before any product can obtain it as an ephemeral listener. */
   const femu_server_product_port_t *hub = &cfg->product_ports[FEMU_HUB_SLOT];
   if (hub->enabled && hub->ops == &femu_hub_ops && !hub->best_effort) {
     femu_listen_fn pick = strchr(cfg->hosts.hub, ':') ? hub_ipv6_listener : femu_tcp_listen_loopback;
     srv->product_listen_fd[FEMU_HUB_SLOT] = femu_choose_control_listener(
-        hub->port == 0U, hub->port, configured, sizeof(configured) / sizeof(configured[0]),
+        hub->port == 0U, hub->port, configured, configured_count,
         &srv->bound_product_port[FEMU_HUB_SLOT], pick, femu_fd_close_safe);
     if (srv->product_listen_fd[FEMU_HUB_SLOT] < 0) {
       int failure = errno;
@@ -5003,7 +5005,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   if (cfg->auth_disabled) srv->bind_hosts.auth[0] = '\0';
   srv->control_listen_fd = !cfg->auth_disabled
       ? femu_tcp_listen_host(cfg->hosts.auth, cfg->http_port, &srv->bound_http_port)
-      : femu_choose_control_listener(true, cfg->http_port, configured, sizeof(configured) / sizeof(configured[0]),
+      : femu_choose_control_listener(true, cfg->http_port, configured, configured_count,
                                      &srv->bound_http_port, femu_tcp_listen_loopback, femu_fd_close_safe);
   if (srv->control_listen_fd < 0 ||
       !femu_event_loop_add(&srv->loop, srv->control_listen_fd, FEMU_EV_READ, TAG_LISTEN_CONTROL)) {
@@ -5034,6 +5036,10 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       femu_server_destroy(srv);
       return false;
     }
+  }
+  if (!femu_hosting_start(srv, cfg, configured, configured_count)) {
+    femu_server_destroy(srv);
+    return false;
   }
   if (cfg->logging_enabled) {
     uint16_t port;
@@ -5077,6 +5083,11 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       }
     }
   }
+  /* The first Functions worker inherits the bound Hub and Logging addresses. */
+  if (!init_product_ports(srv, cfg, true)) {
+    femu_server_destroy(srv);
+    return false;
+  }
   if (srv->bound_functions_port) {
     char fn_err[FEMU_FN_STARTUP_ERROR_CAP] = {0};
     srv->fn_rt = femu_fn_runtime_create(
@@ -5090,11 +5101,6 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       femu_server_destroy(srv);
       return false;
     }
-  }
-
-  if (!init_product_ports(srv, cfg, true) || !femu_hosting_start(srv, cfg)) {
-    femu_server_destroy(srv);
-    return false;
   }
 
   if (cfg->owner_stdin) {

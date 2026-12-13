@@ -23,7 +23,7 @@ struct femu_hosting {
 };
 bool femu_hosting_prepare(femu_server_t *, const femu_server_config_t *);
 bool femu_hosting_describe(femu_server_t *, const char *);
-bool femu_hosting_start(femu_server_t *, const femu_server_config_t *);
+bool femu_hosting_start(femu_server_t *, const femu_server_config_t *, uint16_t *, size_t);
 void femu_hosting_stop(femu_server_t *);
 int femu_hosting_listener(const femu_server_t *, size_t);
 void femu_hosting_handle(femu_server_t *, femu_conn_t *, const femu_http1_req_t *);
