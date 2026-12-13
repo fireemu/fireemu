@@ -1,0 +1,7 @@
+Service	Host	Allow
+auth	0.0.0.0	true
+auth	0.0.0.0	false
+auth	192.0.2.1	true
+database	127.0.0.1	false
+hub	::	true
+database	01.0.0.0	true

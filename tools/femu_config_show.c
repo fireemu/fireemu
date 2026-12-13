@@ -586,7 +586,7 @@ static bool show_project_settings(show_document_t view, const femu_config_t *cfg
       return false;
     }
     femu_firebase_json_t firebase;
-    if (!femu_firebase_json_load(path, &firebase, NULL, NULL, err, err_cap)) return false;
+    if (!femu_firebase_json_load_network(path, cfg->allow_non_loopback_hosts, &firebase, NULL, NULL, err, err_cap)) return false;
     show_priority_text(view, "firebaseJson", NULL, path);
     show_product_ports(view, cfg, path, &firebase);
     if (firebase.functions_source[0] != '\0') {
@@ -1145,6 +1145,8 @@ int femu_cli_config_show(int argc, char **argv) {
   femu_sbuf_free(&output);
   femu_config_destroy(&cfg);
   femu_arena_destroy(&arena);
-  if (!ok) fprintf(stderr, "error: %s: %s\n", path, err[0] != '\0' ? err : "cannot render configuration");
+  if (!ok && strncmp(err, "firebase.json: emulators.", sizeof("firebase.json: emulators.") - 1U) == 0)
+    fprintf(stderr, "error: %s\n", err);
+  else if (!ok) fprintf(stderr, "error: %s: %s\n", path, err[0] != '\0' ? err : "cannot render configuration");
   return ok ? 0 : 1;
 }

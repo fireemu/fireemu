@@ -9,6 +9,7 @@
 #include "femu_clock.h"
 #include "femu_scheduler_config.h"
 #include "femu_cow_btree.h"
+#include "femu_bind_hosts.h"
 #include "femu_event_loop.h"
 #include "femu_host_guard.h"
 #include "femu_services.h"
@@ -46,7 +47,7 @@ typedef struct {
   bool enabled;
   uint16_t port;                      /* `0` = OS-assigned */
   const struct femu_product_ops *ops; /* what the port serves (`femu_product_port.h`) */
-  /* The `ready.json` `environment` variable that carries the port's `127.0.0.1:<port>` (`NULL` = none). Only
+  /* The `ready.json` `environment` variable that carries the port's `host:port` (`NULL` = none). Only
    * `[A-Z0-9_]` names are written. */
   const char *ready_env;
   /* The product's own settings, handed to its `create` as `srv->product_settings[i]` (`NULL` = its defaults). The
@@ -60,6 +61,7 @@ typedef struct {
 #define FEMU_SERVER_DEFAULT_FUNCTIONS_CONCURRENCY 8U
 
 typedef struct {
+  femu_bind_hosts_t hosts;
   uint16_t http_port;        /* Control HTTP/1.1 port (`0` = OS-assigned ephemeral) */
   uint16_t firestore_port;   /* Multiplexed HTTP/1.1 REST + `h2c` gRPC port (`0` = OS-assigned) */
   const char *project_id;    /* Default `"demo-fireemu"`, `1..=63` `[a-z0-9-]` */
@@ -193,6 +195,7 @@ typedef struct {
 typedef struct {
   bool active;
   int fd;
+  bool remote_peer;
   bool is_control;
   bool is_functions_port;
   bool is_storage_port;
@@ -294,6 +297,7 @@ typedef struct {
   const char *firestore_index_file; /* Default database path borrowed from the CLI until server teardown, or NULL. */
   uint16_t bound_functions_port;
   uint16_t bound_storage_port; /* `0` while the Storage port is not open */
+  femu_bind_hosts_t bind_hosts; /* Configured listener bind hosts (empty = 127.0.0.1). */
   size_t storage_buffered_body_bytes;
   bool require_control_auth;
   bool non_loopback_control_auth;
@@ -374,6 +378,9 @@ typedef struct {
 
 /* Resolves an explicit or frozen startup clock, or samples realtime for an unpinned default. */
 femu_i128_t femu_server_config_clock_start(const femu_server_config_t *cfg);
+
+const char *femu_server_connect_host(const char *bind_host, char buf[64]);
+const char *femu_server_connect_addr(const char *bind_host, char buf[64]);
 
 bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg);
 /* The CLI's validated artifact file is restored before any listener opens. */

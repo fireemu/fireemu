@@ -27,6 +27,10 @@ static void release_pick(int *fd) {
 }
 
 void proof_control_port_pick(void) {
+  bool v4 = nondet_bool(), mapped = nondet_bool(), local = nondet_bool();
+  uint8_t first = (uint8_t)nondet_port();
+  assert(femu_peer_loopback(v4, mapped, local, first) ==
+         (((v4 || mapped) && first == 127U) || (!v4 && !mapped && local)));
   disabled = nondet_bool();
   requested = nondet_port();
   for (size_t i = 0U; i < 3U; i++) {

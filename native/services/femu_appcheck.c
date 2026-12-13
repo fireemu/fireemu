@@ -2166,7 +2166,8 @@ bool femu_appcheck_gate_storage_request(femu_appcheck_t *ac,
   if (mode == FEMU_APPCHECK_MODE_OFF) return true;
   femu_appcheck_bypass_t bypass = FEMU_APPCHECK_BYPASS_NONE;
   bool authenticated = request->json_api && (request->owner || ac_storage_capability_presented(ac, req));
-  bool server_side = request->json_api_route && (mode != FEMU_APPCHECK_MODE_ENFORCED || ac->reg.storage_loopback) &&
+  bool server_side = request->json_api_route && !request->remote_peer &&
+                     (mode != FEMU_APPCHECK_MODE_ENFORCED || ac->reg.storage_loopback) &&
                      ac_storage_server_side_shape(req);
   if (authenticated || server_side) {
     bypass = FEMU_APPCHECK_BYPASS_STORAGE_JSON_API;

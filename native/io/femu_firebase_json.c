@@ -1,5 +1,6 @@
 #include "femu_firebase_json.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -14,6 +15,7 @@
 #include "femu_json.h"
 #include "femu_config_port_source.h"
 #include "femu_project_selection.h"
+#include "femu_ps_error.h"
 
 /* Reference `crates/fireemu/src/config.rs`: `FIRESTORE_ENTRY_KEYS` (3227), `apply_firebase_json` (3956),
  * `apply_firestore` (4172), `apply_functions` (4543); `main.rs` `firebase_json_document` (2340) and `project_dir`
@@ -432,14 +434,67 @@ static bool fbj_functions(fbj_ctx_t *c, const femu_json_val_t *section) {
   return fbj_path(c, source, key, c->out->functions_source);
 }
 
+/* Some libc implementations accept leading zeroes in dotted IPv4, including the tail of an IPv6 literal. */
+static bool fbj_ipv4_spelling(const char *host) {
+  if (strchr(host, '.') == NULL) return true;
+  const char *colon = strrchr(host, ':');
+  const char *tail = colon ? colon + 1 : host;
+  struct in_addr ip;
+  char canonical[INET_ADDRSTRLEN];
+  return inet_pton(AF_INET, tail, &ip) == 1 && inet_ntop(AF_INET, &ip, canonical, sizeof(canonical)) != NULL &&
+         strcmp(tail, canonical) == 0;
+}
+
+/* Match emulator_host before applying any port override. Never resolve arbitrary DNS names. */
+static bool fbj_host(fbj_ctx_t *c, const femu_json_val_t *entry, const char *name, bool allow, char *dest) {
+  const femu_json_val_t *host = fbj_member(entry, "host");
+  if (host == NULL) return true;
+  if (host->kind != FEMU_JSON_STRING) return fbj_fail(c, "firebase.json: emulators.%s.host must be a string", name);
+  femu_slice_t value = host->u.str_val;
+  if (femu_slice_eq(value, femu_slice_from_cstr("localhost")) || femu_slice_eq(value, femu_slice_from_cstr("127.0.0.1"))) {
+    strcpy(dest, "127.0.0.1");
+    return true;
+  }
+  if (femu_slice_eq(value, femu_slice_from_cstr("::1")) || femu_slice_eq(value, femu_slice_from_cstr("[::1]"))) {
+    strcpy(dest, "::1");
+    return true;
+  }
+  bool product = strcmp(name, "hub") && strcmp(name, "ui") && strcmp(name, "logging");
+  char key[512];
+  femu_ps_buf_t quoted;
+  femu_ps_buf_init(&quoted);
+  femu_ps_buf_debug_str(&quoted, value.ptr, value.len);
+  snprintf(key, sizeof(key), "firebase.json: emulators.%s.host %s", name, quoted.failed ? "" : quoted.ptr);
+  femu_ps_buf_free(&quoted);
+  if (!allow) {
+    return fbj_fail(c, "%s: only loopback hosts are accepted (127.0.0.1, localhost, ::1); fireemu serves without a credential on loopback, so a routable host such as 0.0.0.0 or :: is refused rather than exposing the suite to the network%s",
+                    key, product ? "; to serve a container or another host, set network.allowNonLoopbackHosts to true in fireemu.toml (the control API stays on loopback)" : "");
+  }
+  if (!product) {
+    return fbj_fail(c, "%s: the %s emulator stays on loopback even with network.allowNonLoopbackHosts; only the product emulators (firestore, auth, storage, functions, eventarc, tasks, pubsub, database) may listen on another address", key, name);
+  }
+  if (value.len >= 2U && value.ptr[0] == '[' && value.ptr[value.len - 1U] == ']') {
+    value.ptr++;
+    value.len -= 2U;
+  }
+  struct in6_addr ip6;
+  struct in_addr ip4;
+  if (value.len > 0U && value.len < sizeof(femu_bind_host_t) && !memchr(value.ptr, 0, value.len)) {
+    memcpy(dest, value.ptr, value.len);
+    dest[value.len] = 0;
+    bool v4 = inet_pton(AF_INET, dest, &ip4) == 1;
+    if ((v4 || inet_pton(AF_INET6, dest, &ip6) == 1) && fbj_ipv4_spelling(dest)) {
+      if (strcmp(name, "auth") != 0 || (v4 ? ip4.s_addr == 0U : IN6_IS_ADDR_UNSPECIFIED(&ip6))) return true;
+      return fbj_fail(c, "%s: the Auth port also serves the control API, which answers loopback peers only, so Auth listens on loopback or on every interface (0.0.0.0 or ::), not on one other address", key);
+    }
+  }
+  return fbj_fail(c, "%s: with network.allowNonLoopbackHosts a host must be localhost or an IP address (for example 0.0.0.0 or ::)", key);
+}
+
 /* One `emulators.<name>` entry of a product with its own port (`emulator_addr`). */
 static bool fbj_emulator_port(fbj_ctx_t *c, const femu_json_val_t *entry, const char *name, bool *has_port,
                               uint16_t *port) {
   if (entry->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: emulators.%s must be an object", name);
-  const femu_json_val_t *host = fbj_member(entry, "host");
-  if (host != NULL && host->kind != FEMU_JSON_STRING) {
-    return fbj_fail(c, "firebase.json: emulators.%s.host must be a string", name);
-  }
   const femu_json_val_t *p = fbj_member(entry, "port");
   if (p != NULL) {
     if (p->kind != FEMU_JSON_INT64 || p->u.int64_val < 0 || p->u.int64_val > 65535) {
@@ -451,12 +506,24 @@ static bool fbj_emulator_port(fbj_ctx_t *c, const femu_json_val_t *entry, const 
   return true;
 }
 
-static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section) {
+static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool allow) {
   if (section == NULL) return true;
   if (section->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: emulators must be an object");
   for (size_t i = 0U; i < section->u.object_val.count; i++) {
     femu_slice_t key = section->u.object_val.members[i].key;
     const femu_json_val_t *entry = section->u.object_val.members[i].value;
+    femu_bind_host_t ignored;
+    femu_bind_hosts_t *hosts = &c->out->hosts;
+    const struct { const char *name; char *dest; } bindings[] = {
+        {"auth", hosts->auth}, {"firestore", hosts->firestore}, {"functions", hosts->functions},
+        {"storage", hosts->storage}, {"database", hosts->database}, {"pubsub", hosts->pubsub},
+        {"tasks", hosts->tasks}, {"eventarc", ignored}, {"hub", ignored}, {"ui", ignored}, {"logging", ignored}};
+    for (size_t j = 0; j < sizeof(bindings) / sizeof(bindings[0]); j++) {
+      if (femu_slice_eq(key, femu_slice_from_cstr(bindings[j].name))) {
+        if (entry->kind == FEMU_JSON_OBJECT && !fbj_host(c, entry, bindings[j].name, allow, bindings[j].dest)) return false;
+        break;
+      }
+    }
     if (femu_slice_eq(key, femu_slice_from_cstr("auth"))) {
       if (!fbj_emulator_port(c, entry, "auth", &c->out->has_http_port, &c->out->http_port)) return false;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("firestore"))) {
@@ -499,14 +566,9 @@ void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_fl
   *dedicated = true;
 }
 
-bool femu_firebase_json_parse(femu_slice_t text,
-                              const char *label,
-                              const char *base_dir,
-                              femu_firebase_json_t *out,
-                              femu_firebase_json_note_fn_t note,
-                              void *note_ctx,
-                              char *err,
-                              size_t err_cap) {
+static bool fbj_parse(bool allow, femu_slice_t text, const char *label, const char *base_dir,
+                      femu_firebase_json_t *out, femu_firebase_json_note_fn_t note, void *note_ctx,
+                      char *err, size_t err_cap) {
   memset(out, 0, sizeof(*out));
   fbj_ctx_t c = {out, base_dir, err, err_cap, note, note_ctx};
   if (text.len > FEMU_FIREBASE_JSON_MAX_BYTES) {
@@ -531,7 +593,7 @@ bool femu_firebase_json_parse(femu_slice_t text,
   } else {
     ok = fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
          fbj_functions(&c, fbj_member(&root, "functions")) &&
-         fbj_emulators(&c, fbj_member(&root, "emulators"));
+         fbj_emulators(&c, fbj_member(&root, "emulators"), allow);
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {
       femu_slice_t key = root.u.object_val.members[i].key;
       if (femu_slice_eq(key, femu_slice_from_cstr("firestore")) || femu_slice_eq(key, femu_slice_from_cstr("functions")) ||
@@ -547,12 +609,18 @@ bool femu_firebase_json_parse(femu_slice_t text,
   return ok;
 }
 
-bool femu_firebase_json_load(const char *path,
-                             femu_firebase_json_t *out,
-                             femu_firebase_json_note_fn_t note,
-                             void *note_ctx,
-                             char *err,
-                             size_t err_cap) {
+bool femu_firebase_json_parse(femu_slice_t text, const char *label, const char *base_dir, femu_firebase_json_t *out,
+                              femu_firebase_json_note_fn_t note, void *note_ctx, char *err, size_t err_cap) {
+  return fbj_parse(false, text, label, base_dir, out, note, note_ctx, err, err_cap);
+}
+
+bool femu_firebase_json_load(const char *path, femu_firebase_json_t *out, femu_firebase_json_note_fn_t note,
+                             void *note_ctx, char *err, size_t err_cap) {
+  return femu_firebase_json_load_network(path, false, out, note, note_ctx, err, err_cap);
+}
+
+bool femu_firebase_json_load_network(const char *path, bool allow, femu_firebase_json_t *out,
+                                     femu_firebase_json_note_fn_t note, void *note_ctx, char *err, size_t err_cap) {
   memset(out, 0, sizeof(*out));
   fbj_ctx_t c = {out, ".", err, err_cap, note, note_ctx};
   char base[FEMU_FIREBASE_JSON_MAX_PATH];
@@ -576,7 +644,7 @@ bool femu_firebase_json_load(const char *path,
   bool read_failed = ferror(fp) != 0;
   fclose(fp);
   bool ok = read_failed ? fbj_fail(&c, "%s: cannot read: I/O error", path)
-                        : femu_firebase_json_parse(femu_slice_from_bytes((const uint8_t *)buf, n), path, base, out, note,
+                        : fbj_parse(allow, femu_slice_from_bytes((const uint8_t *)buf, n), path, base, out, note,
                                                    note_ctx, err, err_cap);
   free(buf);
   return ok;

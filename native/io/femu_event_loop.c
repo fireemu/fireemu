@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "femu_event_loop.h"
+#include "femu_listener_policy.h"
 
 #ifndef C2PULSE
 
@@ -56,8 +57,24 @@ static void configure_tcp_nodelay_nosigpipe(int fd) {
 }
 
 int femu_tcp_listen_loopback(uint16_t requested_port, uint16_t *out_bound_port) {
-  /* Guard against embedded NUL or invalid out pointer */
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  return femu_tcp_listen_host(NULL, requested_port, out_bound_port);
+}
+
+int femu_tcp_listen_host(const char *host, uint16_t requested_port, uint16_t *out_bound_port) {
+  if (host == NULL || !*host) host = "127.0.0.1";
+  union { struct sockaddr_in v4; struct sockaddr_in6 v6; } addr = {0};
+  bool v6 = strchr(host, ':') != NULL;
+  socklen_t len = v6 ? sizeof(addr.v6) : sizeof(addr.v4);
+  if (v6) {
+    addr.v6.sin6_family = AF_INET6;
+    addr.v6.sin6_port = htons(requested_port);
+    if (inet_pton(AF_INET6, host, &addr.v6.sin6_addr) != 1) return -1;
+  } else {
+    addr.v4.sin_family = AF_INET;
+    addr.v4.sin_port = htons(requested_port);
+    if (inet_pton(AF_INET, host, &addr.v4.sin_addr) != 1) return -1;
+  }
+  int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     return -1;
   }
@@ -71,36 +88,17 @@ int femu_tcp_listen_loopback(uint16_t requested_port, uint16_t *out_bound_port) 
   }
   configure_tcp_nodelay_nosigpipe(fd);
 
-  struct sockaddr_in addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = htons(requested_port);
-
-  if (bind(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) < 0) {
+  if (bind(fd, (const struct sockaddr *)&addr, len) < 0 || listen(fd, 128) < 0 ||
+      getsockname(fd, (struct sockaddr *)&addr, &len) < 0) {
     close(fd);
     return -1;
   }
-  if (listen(fd, 128) < 0) {
-    close(fd);
-    return -1;
-  }
-
-  struct sockaddr_in bound;
-  socklen_t blen = (socklen_t)sizeof(bound);
-  memset(&bound, 0, sizeof(bound));
-  if (getsockname(fd, (struct sockaddr *)&bound, &blen) < 0) {
-    close(fd);
-    return -1;
-  }
-  if (out_bound_port != NULL) {
-    *out_bound_port = ntohs(bound.sin_port);
-  }
+  if (out_bound_port != NULL) *out_bound_port = ntohs(v6 ? addr.v6.sin6_port : addr.v4.sin_port);
   return fd;
 }
 
-int femu_tcp_accept_nonblocking(int listen_fd) {
-  struct sockaddr_in peer;
+int femu_tcp_accept_nonblocking(int listen_fd, bool *remote) {
+  union { struct sockaddr sa; struct sockaddr_in v4; struct sockaddr_in6 v6; } peer = {0};
   socklen_t plen = (socklen_t)sizeof(peer);
   int cfd = accept(listen_fd, (struct sockaddr *)&peer, &plen);
   if (cfd < 0) {
@@ -110,6 +108,11 @@ int femu_tcp_accept_nonblocking(int listen_fd) {
     close(cfd);
     return -1;
   }
+  bool v4 = peer.sa.sa_family == AF_INET;
+  bool v6 = peer.sa.sa_family == AF_INET6;
+  const struct in6_addr *ip = &peer.v6.sin6_addr;
+  uint8_t first = v4 ? (uint8_t)(ntohl(peer.v4.sin_addr.s_addr) >> 24) : ip->s6_addr[12];
+  *remote = !femu_peer_loopback(v4, v6 && IN6_IS_ADDR_V4MAPPED(ip), v6 && IN6_IS_ADDR_LOOPBACK(ip), first);
   configure_tcp_nodelay_nosigpipe(cfd);
   return cfd;
 }

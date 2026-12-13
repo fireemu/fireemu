@@ -1,7 +1,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include <arpa/inet.h>
 #include <inttypes.h>
+#include "femu_listener_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1186,13 +1188,14 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
     return false;
   }
   memcpy(o->firebase_json_path, path, strlen(path) + 1U);
-  if (!femu_firebase_json_load(o->firebase_json_path, &o->firebase_json, print_config_note,
+  if (!femu_firebase_json_load_network(o->firebase_json_path, o->config.allow_non_loopback_hosts, &o->firebase_json, print_config_note,
                                (void *)(uintptr_t)o->firebase_json_path, err, sizeof(err))) {
     fprintf(stderr, "error: %s\n", err);
     return false;
   }
   o->has_firebase_json = true;
   const femu_firebase_json_t *fb = &o->firebase_json;
+  cfg->hosts = fb->hosts;
   cfg->http_port = femu_config_overlay_port(cfg->http_port, fb->has_http_port, fb->http_port);
   cfg->firestore_port = femu_config_overlay_port(cfg->firestore_port, fb->has_firestore_port, fb->firestore_port);
   cfg->functions_port = femu_config_overlay_port(cfg->functions_port, fb->has_functions_port, fb->functions_port);
@@ -1342,6 +1345,18 @@ static void up_profile_banner(femu_profile_kind_t kind) {
     fprintf(stderr, "note: femu_cli applies the strict profile only where a product implements it; the rest answers as "
                     "the emulator profile\n");
   }
+}
+
+static void warn_exposed_listener(const char *name, const char *host, uint16_t port) {
+  if (!port || !*host) return;
+  struct in_addr ip4;
+  struct in6_addr ip6;
+  bool v4 = inet_pton(AF_INET, host, &ip4) == 1;
+  if (!v4 && inet_pton(AF_INET6, host, &ip6) != 1) return;
+  uint8_t first = v4 ? (uint8_t)(ntohl(ip4.s_addr) >> 24) : ip6.s6_addr[12];
+  if (femu_peer_loopback(v4, !v4 && IN6_IS_ADDR_V4MAPPED(&ip6), !v4 && IN6_IS_ADDR_LOOPBACK(&ip6), first)) return;
+  fprintf(stderr, "warning: %s listens on %s%s%s:%u, reachable from other hosts without a credential (network.allowNonLoopbackHosts); the control API answers loopback peers only\n",
+          name, v4 ? "" : "[", host, v4 ? "" : "]", (unsigned)port);
 }
 
 static int cmd_up(int argc, char **argv) {
@@ -1757,6 +1772,15 @@ static int cmd_up(int argc, char **argv) {
     free(appcheck_config);
     up_owned_free(&owned);
     return 1;
+  }
+  if (!log_quiet) {
+    warn_exposed_listener("firestore", cfg.hosts.firestore, srv.bound_firestore_port);
+    if (!cfg.auth_disabled) warn_exposed_listener("auth", cfg.hosts.auth, srv.bound_http_port);
+    warn_exposed_listener("storage", cfg.hosts.storage, srv.bound_storage_port);
+    warn_exposed_listener("functions", cfg.hosts.functions, srv.bound_functions_port);
+    warn_exposed_listener("tasks", cfg.hosts.tasks, srv.bound_product_port[FEMU_PRODUCT_TASKS]);
+    warn_exposed_listener("pubsub", cfg.hosts.pubsub, srv.bound_product_port[FEMU_PRODUCT_PUBSUB]);
+    warn_exposed_listener("database", cfg.hosts.database, srv.bound_product_port[FEMU_PRODUCT_DATABASE]);
   }
   if (owned.has_config && owned.config.has_deleted_database_id_cooldown) {
     femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned.config.deleted_database_id_cooldown_seconds);

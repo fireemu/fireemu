@@ -69,11 +69,12 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
                          size_t max_events,
                          int timeout_ms);
 
-/* --- Non-blocking Loopback TCP Socket Helpers (`127.0.0.1`) --- */
+/* --- Non-blocking TCP Socket Helpers --- */
 
 bool femu_set_nonblocking_cloexec(int fd);
 int femu_tcp_listen_loopback(uint16_t requested_port, uint16_t *out_bound_port);
-int femu_tcp_accept_nonblocking(int listen_fd);
+int femu_tcp_listen_host(const char *host, uint16_t requested_port, uint16_t *out_bound_port);
+int femu_tcp_accept_nonblocking(int listen_fd, bool *remote);
 void femu_fd_close_safe(int *fd);
 
 /* --- Atomic `ready.json` Descriptor Publication (`readiness.rs` parity) ---

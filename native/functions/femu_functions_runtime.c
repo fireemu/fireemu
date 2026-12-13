@@ -1065,20 +1065,27 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
            "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.appspot.com\"}",
            rt->srv->project_id,
            rt->srv->project_id);
+  char host_buf[64];
   if (firestore_port != 0U) {
-    snprintf(fixed_vars[n_fixed++], 512U, "FIRESTORE_EMULATOR_HOST=127.0.0.1:%u", (unsigned)firestore_port);
-    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_FIRESTORE_EMULATOR_ADDRESS=127.0.0.1:%u", (unsigned)firestore_port);
+    const char *h = femu_server_connect_host(rt->srv->bind_hosts.firestore, host_buf);
+    snprintf(fixed_vars[n_fixed++], 512U, "FIRESTORE_EMULATOR_HOST=%s:%u", h, (unsigned)firestore_port);
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_FIRESTORE_EMULATOR_ADDRESS=%s:%u", h, (unsigned)firestore_port);
   }
   if (auth_port != 0U) {
-    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:%u", (unsigned)auth_port);
+    const char *h = femu_server_connect_host(rt->srv->bind_hosts.auth, host_buf);
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_AUTH_EMULATOR_HOST=%s:%u", h, (unsigned)auth_port);
   }
   if (storage_port != 0U) {
-    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:%u", (unsigned)storage_port);
-    snprintf(fixed_vars[n_fixed++], 512U, "STORAGE_EMULATOR_HOST=http://127.0.0.1:%u", (unsigned)storage_port);
+    const char *sh = rt->srv->bound_storage_port != 0U ? rt->srv->bind_hosts.storage : rt->srv->bind_hosts.firestore;
+    const char *h = femu_server_connect_host(sh, host_buf);
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_STORAGE_EMULATOR_HOST=%s:%u", h, (unsigned)storage_port);
+    snprintf(fixed_vars[n_fixed++], 512U, "STORAGE_EMULATOR_HOST=http://%s:%u", h, (unsigned)storage_port);
   }
-  snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_FUNCTIONS_HOST=127.0.0.1:%u", (unsigned)rt->srv->bound_functions_port);
+  snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_FUNCTIONS_HOST=%s:%u",
+           femu_server_connect_host(rt->srv->bind_hosts.functions, host_buf), (unsigned)rt->srv->bound_functions_port);
   if (rt->srv->bound_product_port[FEMU_PRODUCT_TASKS] != 0U) {
-    snprintf(fixed_vars[n_fixed++], 512U, "CLOUD_TASKS_EMULATOR_HOST=127.0.0.1:%u",
+    snprintf(fixed_vars[n_fixed++], 512U, "CLOUD_TASKS_EMULATOR_HOST=%s:%u",
+             femu_server_connect_host(rt->srv->bind_hosts.tasks, host_buf),
              (unsigned)rt->srv->bound_product_port[FEMU_PRODUCT_TASKS]);
   }
   snprintf(fixed_vars[n_fixed++], 512U, "CLOUDSDK_CONFIG=%s/gcloud", rt->sandbox_dir);
@@ -6154,7 +6161,9 @@ char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt) {
   char clock[FEMU_RFC3339_MAX_BYTES];
   femu_i128_t now = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
   if (femu_format_rfc3339(now, false, clock, NULL) == FEMU_CLOCK_OK) rt_ui_string(&out, "clock", clock);
-  fn_db_printf(&out, ",\"functionsAddr\":\"127.0.0.1:%u\"", (unsigned)rt->srv->bound_functions_port);
+  char fn_host_buf[64];
+  const char *fn_host = femu_server_connect_host(rt->srv->bind_hosts.functions, fn_host_buf);
+  fn_db_printf(&out, ",\"functionsAddr\":\"%s:%u\"", fn_host, (unsigned)rt->srv->bound_functions_port);
   fn_db_puts(&out, ",\"codebases\":[{\"codebase\":\"default\",\"declared\":null,\"language\":\"node\"}],\"functions\":[");
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
     const femu_fn_def_t *def = &rt->registry.defs[i];
@@ -6656,8 +6665,9 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     if (failure != 0U) return failure;
   }
 
-  char uri[512], prefix[512], name[1024], id[501];
-  int uri_len = snprintf(uri, sizeof(uri), "http://127.0.0.1:%u/%s/%s/%s", (unsigned)rt->srv->bound_functions_port,
+  char uri[512], prefix[512], name[1024], id[501], fn_host_buf[64];
+  const char *fn_host = femu_server_connect_host(rt->srv->bind_hosts.functions, fn_host_buf);
+  int uri_len = snprintf(uri, sizeof(uri), "http://%s:%u/%s/%s/%s", fn_host, (unsigned)rt->srv->bound_functions_port,
                          rt->srv->project_id, queue->region, queue->name);
   int prefix_len = snprintf(prefix, sizeof(prefix), "projects/%s/locations/%s/queues/%s/tasks/",
                             rt->srv->project_id, queue->region, queue->name);
