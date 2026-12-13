@@ -301,6 +301,7 @@ harness verification/cbmc/verify_storage_config_port.c proof_storage_config_port
 harness verification/cbmc/verify_storage_targets.c proof_storage_targets 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_copy_generation.c proof_storage_copy_generation 0 "-Inative/pubsub -Inative/ui" "--unwind 20"
 harness verification/cbmc/verify_storage_version_target.c proof_storage_version_target 0 "" "--unsigned-overflow-check"
+harness verification/cbmc/verify_storage_shared_put.c proof_storage_shared_put 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_storage_entry.c proof_storage_entry 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_auth_accounts_document.c proof_auth_accounts_document 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_auth_factor_year.c proof_auth_factor_year 0 "" "--unsigned-overflow-check"

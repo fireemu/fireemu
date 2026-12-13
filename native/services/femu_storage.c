@@ -17,6 +17,7 @@
 #include "femu_storage_upload_type.h"
 #include "femu_storage_event.h"
 #include "femu_storage_version_target.h"
+#include "femu_storage_shared_put.h"
 #include "femu_storage_entry.h"
 #include "femu_storage_copy_empty.h"
 #include "femu_storage_optional_text.h"
@@ -9377,17 +9378,17 @@ static void se_apply_bucket_cors(se_ctx_t *c, const femu_storage_bucket_cors_t *
   se_with_bucket_cors(c, hit ? &matched : NULL);
 }
 
-/* Configured spill uploads use the dedicated commit path, including an inline
- * upload that replaces a spilled generation. The inline legacy surface keeps
- * its original behavior when spilling is disabled. */
+/* Use the Storage handler for metadata PUT before considering upload size or spill attachments. */
 bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, const femu_http1_req_t *req,
                                                 femu_arena_t *arena) {
-  bool upload = se_is(req->method, "POST") || se_is(req->method, "PUT");
+  bool put = se_is(req->method, "PUT");
+  bool upload = se_is(req->method, "POST") || put;
   if (!upload && !se_is(req->method, "GET") && !se_is(req->method, "PATCH") && !se_is(req->method, "DELETE")) {
     return false;
   }
   femu_slice_t bucket, name;
   st_path_kind_t path = classify_storage_path(req->path_raw, arena, &bucket, &name);
+  if (femu_storage_shared_put(path == ST_PATH_GCS_OBJ, name.len, put)) return true;
   /* The upload collection's DELETE always addresses a session. The handler owns
    * the missing-ID and unknown-ID responses even when spilling is disabled. */
   if (se_is(req->method, "DELETE") && path == ST_PATH_GCS_UPLOAD && name.len == 0U) return true;

@@ -260,6 +260,8 @@ schedule_tlc_violation StorageEntryPages early Correct
 schedule_tlc StorageGcsAclMetadata "$TLC_WORKERS_LIGHT"
 schedule_tlc StorageGcsUploadEvents "$TLC_WORKERS_LIGHT"
 schedule_tlc StorageMetadataPut "$TLC_WORKERS_LIGHT"
+schedule_tlc StorageSharedPut "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageSharedPut upload PreservesObject
 schedule_tlc CalendarDuration "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageGcsUploadEvents split_publish AtomicPublication
 schedule_tlc_violation StorageGcsObjectMetadata drop_empty_content MetadataAgrees
