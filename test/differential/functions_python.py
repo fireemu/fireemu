@@ -177,12 +177,26 @@ while True:
             Path(os.environ["RELEASE"]).with_name(f"shutdown-{os.getpid()}").touch()
         break
     if msg["type"] == "clock:set":
+        failure = Path(__file__).with_suffix(".failure")
+        if failure.exists() and msg["invocationId"].startswith("clk-sync-") and names[0] == "a":
+            mode = failure.read_text()
+            failure.unlink()
+            if mode == "eof":
+                sys.exit(1)
+            if mode == "timeout":
+                time.sleep(12)
+            writer.write({"type": "result", "invocationId": msg["invocationId"], "ok": False})
+            continue
         if "RELEASE" in os.environ and revision == "one":
             time.sleep(0.05)
             Path(os.environ["RELEASE"]).with_name(f"clock-{os.getpid()}").touch()
         clock.update(msg)
         writer.write({"type": "result", "invocationId": msg["invocationId"], "ok": True})
     else:
+        if msg["invocationId"] in ("active", "finished", "exit"):
+            writer.write({"type": "worker:request", "requestId": msg["invocationId"]})
+            if msg["invocationId"] == "finished":
+                writer.write({"type": "worker:finished", "requestId": "finished"})
         thread = threading.Thread(target=answer, args=(msg["invocationId"],))
         thread.start()
         threads.append(thread)
@@ -223,7 +237,8 @@ def check_reload(isolated):
             snapshot = root / receive("python:refresh")["snapshot"]
             assert (snapshot / "data.json").read_text() == (source / "data.json").read_text()
             assert (snapshot / ".env.local").read_text() == "TEST=first"
-            send({"type": "python:environment", "variables": {"TEST": value}, "secrets": {}, "ignore": ["data.json"]})
+            send({"type": "python:environment", "variables": {"TEST": value}, "secrets": {}, "ignore": ["data.json", "*.local"]})
+            return snapshot
 
         def invoke(name="a", invocation="fast"):
             send({"type": "invoke", "invocationId": invocation, "trigger": "pubsub", "event": {}, "function": name})
@@ -236,6 +251,7 @@ def check_reload(isolated):
                     {"name": n, "entryPoint": n, "signature": "http"} for n in ("a", "b")]})
             receive("hello")
             send({"type": "python:accept"})
+            assert receive("python:activated")["ok"]
             invoke()
             first = receive("result")
             assert first["value"] == "one" and first["env"] == "first"
@@ -248,15 +264,18 @@ def check_reload(isolated):
                 while not (root / "sibling-started").exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
                 assert (root / "sibling-started").exists()
-                for reason in ("recycle", "exit"):
+                for reason in ("active", "finished", "exit"):
+                    invoke(invocation=reason)
+                    assert receive("result")["pid"] == first["pid"]
                     if reason == "exit":
                         os.kill(first["pid"], 15)
                     else:
-                        send({"type": "worker:recycle", "function": "a"})
+                        send({"type": "worker:recycle", "function": "a", "requestId": reason})
                     state = receive("worker:state")
                     assert state["name"] == "a" and not state["alive"]
                     replacement = receive("worker:state")
                     assert replacement["name"] == "a" and replacement["alive"]
+                    send({"type": "worker:recycle", "function": "a", "requestId": reason})
                     invoke()
                     restarted = receive("result")
                     assert restarted["pid"] == replacement["pid"] != first["pid"]
@@ -268,7 +287,11 @@ def check_reload(isolated):
                 assert completed["invocationId"] == "sibling" and completed["pid"] == sibling
             (source / "data.json").write_text("43")
             revision.write_text("invalid")
-            refresh("invalid")
+            invalid = refresh("invalid")
+            deadline = time.monotonic() + 3
+            while invalid.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert not invalid.exists()
             invoke()
             assert receive("result")["pid"] == first["pid"]
             if not isolated:
@@ -278,16 +301,41 @@ def check_reload(isolated):
                 send({"type": "python:reject"})
                 invoke()
                 assert receive("result")["pid"] == first["pid"]
+                revision.write_text("dying")
+                refresh("dying")
+                receive("hello")
+                dying = int((root / "worker.dying").read_text())
+                os.kill(dying, 15)
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(dying, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.01)
+                send({"type": "python:accept"})
+                assert receive("python:activated")["ok"] is False
+                invoke()
+                assert receive("result")["pid"] == first["pid"]
             send({"type": "clock:set", "invocationId": "clk-7", "instantNanos": "100", "elapsedNanos": "1",
                   "revision": "7", "following": False})
-            assert receive("clock:ack")["invocationId"] == "clk-7"
+            ack = receive("clock:ack")
+            assert ack["invocationId"] == "clk-7" and ack["ok"]
             for pid in {first["pid"], sibling}:
                 assert (root / f"clock-{pid}").exists()
             invoke(invocation="slow")
             revision.write_text("two")
-            refresh("second")
+            receive("python:refresh")
+            (source / ".secret.local").write_text("KEY=new")
+            (source / ".env.local").write_text("TEST=new")
+            send({"type": "python:environment", "variables": {}, "secrets": {}, "ignore": ["data.json", "*.local"]})
+            snapshot = root / receive("python:refresh")["snapshot"]
+            assert (snapshot / ".env.local").read_text() == "TEST=new"
+            assert (snapshot / ".secret.local").read_text() == "KEY=new"
+            send({"type": "python:environment", "variables": {"TEST": "second"}, "secrets": {}, "ignore": ["data.json", "*.local"]})
             receive("hello")
             send({"type": "python:accept"})
+            assert receive("python:activated")["ok"]
             invoke()
             new = receive("result")
             assert new["value"] == "two" and new["revision"] == "7" and new["env"] == "second", new
@@ -301,6 +349,15 @@ def check_reload(isolated):
             (root / "release").touch()
             old = receive("result")
             assert old["invocationId"] == "slow" and old["pid"] == first["pid"] and old["value"] == "one"
+            if isolated:
+                for mode in ("negative", "eof"):
+                    (root / "worker.failure").write_text(mode)
+                    send({"type": "clock:set", "invocationId": mode, "revision": "8", "following": False,
+                          "instantNanos": "200", "elapsedNanos": "2"})
+                    ack = receive("clock:ack")
+                    assert ack["invocationId"] == mode and ack["ok"] is False
+                    assert not receive("worker:state")["alive"]
+                    assert receive("worker:state")["alive"]
         finally:
             child.stdin.close()
             try:
@@ -351,6 +408,19 @@ def check_daemon_reload(args, root, env):
             accepted = pid("two")
             wait_for(lambda: not alive(first))
             assert alive(accepted), log.read_text()
+            if args[0] != REFERENCE:
+                from functions_auth_pending import request
+                descriptor = json.loads((root / "ready.json").read_text())
+                control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/") + "/v1/sessions/default/clock:advance"
+                for mode in ("eof", "negative", "timeout"):
+                    (root / "worker.failure").write_text(mode)
+                    status, body = request(control, {"seconds": 1}, descriptor["controlToken"])
+                    assert status == 503 and "CLOCK_NOT_SETTLED" in body["error"]["message"], (mode, status, body)
+                    assert not (root / "worker.failure").exists()
+                    if mode != "timeout":
+                        wait_for(lambda: pid("two") != accepted)
+                        accepted = pid("two")
+                        wait_for(lambda: request(control, {"seconds": 1}, descriptor["controlToken"])[0] == 200)
         finally:
             daemon.stdin.close()
             try:

@@ -96,9 +96,12 @@ class RunnerRouter:
         secret: str,
         gate: EnvironmentGate | None = None,
         fixed_identity: bool = False,
+        writer=None,
     ):
         self._app = _flask_app()
         self._fixed_identity = fixed_identity
+        self._writer = writer
+        self._blocking = {spec["name"] for spec in manifest["functions"] if spec["trigger"]["type"] == "blockingAuth"}
         self._gate = gate if gate is not None else EnvironmentGate({})
         self._project = project
         self._secret = secret.encode()
@@ -144,8 +147,12 @@ class RunnerRouter:
         # The environment this function is entitled to is held until its response is finished, a streamed body
         # included: the secrets it declares are in the process environment for exactly that long.
         held = contextlib.ExitStack()
-        held.enter_context(self._gate.hold(route[3]))
         try:
+            request_id = environ.pop("HTTP_X_FIREEMU_BLOCKING_REQUEST_ID", None)
+            if self._fixed_identity and self._writer and name in self._blocking and request_id:
+                self._writer.write({"type": "worker:request", "requestId": request_id})
+                held.callback(self._writer.write, {"type": "worker:finished", "requestId": request_id})
+            held.enter_context(self._gate.hold(route[3]))
             if not self._fixed_identity:
                 # The variables a production instance has from its start name the function it serves. One process
                 # serves the whole codebase here, so they name the call that started most recently, as for events.
@@ -166,9 +173,9 @@ class _QuietHandler(WSGIRequestHandler):
         pass
 
 
-def start_server(functions: dict, manifest: dict, secret: str, gate: EnvironmentGate | None = None, fixed_identity: bool = False):
+def start_server(functions: dict, manifest: dict, secret: str, gate: EnvironmentGate | None = None, fixed_identity: bool = False, writer=None):
     """Starts the server on a free loopback port; returns `(server, port)`."""
-    router = RunnerRouter(functions, manifest, os.environ.get("GCLOUD_PROJECT", ""), secret, gate, fixed_identity)
+    router = RunnerRouter(functions, manifest, os.environ.get("GCLOUD_PROJECT", ""), secret, gate, fixed_identity, writer)
     server = make_server("127.0.0.1", 0, router, threaded=True, request_handler=_QuietHandler)
     # ThreadingMixIn.server_close waits for accepted requests, including streaming bodies.
     server.daemon_threads = False

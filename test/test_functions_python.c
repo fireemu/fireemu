@@ -58,22 +58,36 @@ void test_functions_python(void) {
       "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6001,\"manifest\":{\"functions\":[]}}",
       "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6002,\"manifest\":{\"functions\":[{\"name\":\"extra\",\"trigger\":{\"type\":\"http\"}}]}}",
       "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6003,\"manifest\":{\"functions\":[]}}"};
-  femu_fn_test_python_state_t states[3];
+  femu_fn_test_python_state_t states[8];
   assert(!femu_fn_test_python_hellos(hello, 1, true, false, states));
-  assert(femu_fn_test_python_hellos(hello, 3, false, false, states));
-  assert(states[0].port == 6001 && states[1].port == 6001 && states[2].port == 6003);
-  assert(!states[0].local_jwks);
+  const char *activated = "{\"type\":\"python:activated\",\"generation\":1,\"ok\":true}";
+  const char *frames[] = {hello[0], activated, hello[1], hello[2],
+                          "{\"type\":\"python:activated\",\"generation\":2,\"ok\":false}", hello[2],
+                          activated, "{\"type\":\"python:activated\",\"generation\":2,\"ok\":true}"};
+  assert(femu_fn_test_python_hellos(frames, 8, false, false, states));
+  assert(states[0].port == 0 && states[7].port == 6003);
+  for (unsigned i = 1; i < 7; ++i) assert(states[i].port == 6001);
+  assert(!states[1].local_jwks);
+  const char *clocks[] = {hello[0], activated,
+                          "{\"type\":\"clock:ack\",\"invocationId\":\"clk-0\",\"ok\":true}",
+                          "{\"type\":\"clock:ack\",\"invocationId\":\"clk-1\",\"ok\":false}",
+                          "{\"type\":\"clock:ack\",\"invocationId\":\"clk-1\",\"ok\":true}"};
+  assert(femu_fn_test_python_hellos(clocks, 5, false, false, states));
+  assert(!states[2].clock_ack);
+  assert(states[3].clock_ack && !states[3].clock_ok);
+  assert(states[4].clock_ack && states[4].clock_ok);
   const char *isolated[] = {
       "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6002,"
       "\"localJwks\":true,\"ports\":{\"a\":6001,\"b\":6002},\"manifest\":{\"functions\":["
       "{\"name\":\"a\",\"trigger\":{\"type\":\"http\",\"callable\":true}},"
       "{\"name\":\"b\",\"trigger\":{\"type\":\"http\"}}]}}",
+      activated,
       "{\"type\":\"worker:state\",\"name\":\"a\",\"alive\":false}",
       "{\"type\":\"worker:state\",\"name\":\"a\",\"alive\":true,\"httpPort\":6003}"};
-  assert(femu_fn_test_python_hellos(isolated, 3, false, true, states));
-  assert(states[0].local_jwks && states[0].first == 6001 && states[0].second == 6002);
-  assert(states[1].first == 0 && states[1].second == 6002);
-  assert(states[2].first == 6003 && states[2].second == 6002);
+  assert(femu_fn_test_python_hellos(isolated, 4, false, true, states));
+  assert(states[1].local_jwks && states[1].first == 6001 && states[1].second == 6002);
+  assert(states[2].first == 0 && states[2].second == 6002);
+  assert(states[3].first == 6003 && states[3].second == 6002);
   assert(femu_python_clock_supported(true, true, true, true, true));
   assert(!femu_python_clock_supported(false, true, false, false, false));
   assert(femu_python_clock_supported(true, false, true, true, false));

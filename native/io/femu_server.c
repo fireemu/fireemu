@@ -140,16 +140,15 @@ static size_t expire_h2_listen_streams(femu_server_t *srv, bool force_all, femu_
 
 /* Publish only representable clock moves and settle the daemon's existing shared timers. */
 static femu_clock_err_t publish_clock_transition(femu_server_t *srv, femu_vclock_t *trial, femu_i128_t reading,
-                                                 char rfc[FEMU_RFC3339_MAX_BYTES], uint32_t *fired) {
+                                                 char rfc[FEMU_RFC3339_MAX_BYTES], uint32_t *fired, bool *settled) {
   femu_i128_t trial_now = femu_vclock_sample(trial, reading);
   if (femu_format_control_instant(trial_now, rfc) != FEMU_CLOCK_OK) return FEMU_CLOCK_ERR_FORMAT_RANGE;
 
   femu_i128_t prev_now = femu_vclock_sample(&srv->clock, reading);
   srv->clock = *trial;
   femu_ps_port_clock_changed(srv);
-  if (srv->fn_rt != NULL) {
-    femu_fn_runtime_on_clock_changed(srv->fn_rt, femu_i128_cmp(trial_now, prev_now) > 0);
-  }
+  bool synced = femu_fn_runtime_on_clock_changed(srv->fn_rt, femu_i128_cmp(trial_now, prev_now) > 0);
+  if (settled) *settled = synced;
   *fired = femu_timer_queue_run_due(&srv->timers, trial_now, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
   (void)expire_h2_listen_streams(srv, false, trial_now, NULL);
   return FEMU_CLOCK_OK;
@@ -161,7 +160,7 @@ femu_clock_err_t femu_server_advance_clock(femu_server_t *srv, femu_i128_t delta
   femu_clock_err_t result = femu_vclock_advance(&trial, delta, reading);
   if (result != FEMU_CLOCK_OK) return result;
   uint32_t fired;
-  return publish_clock_transition(srv, &trial, reading, rfc, &fired);
+  return publish_clock_transition(srv, &trial, reading, rfc, &fired, NULL);
 }
 
 /* --- Connection & Stream Lifecycle --- */
@@ -1261,9 +1260,15 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
     clock_response(srv, reply, 200U, "OK", proposed);
     return;
   }
-  if (publish_clock_transition(srv, &trial, reading, rfc, &fired) != FEMU_CLOCK_OK) {
+  bool settled;
+  if (publish_clock_transition(srv, &trial, reading, rfc, &fired, &settled) != FEMU_CLOCK_OK) {
     clock_response(srv, reply, 400U, "Bad Request",
                     "{\"error\":{\"code\":400,\"status\":\"OUT_OF_RANGE\",\"message\":\"clock instant outside RFC 3339 years 0000-9999\"}}");
+    return;
+  }
+  if (!settled) {
+    clock_response(srv, reply, 503U, "Service Unavailable",
+                   "{\"error\":{\"code\":503,\"message\":\"CLOCK_NOT_SETTLED : Python clock synchronization failed\"}}");
     return;
   }
   char body[256];

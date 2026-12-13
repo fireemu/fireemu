@@ -44,8 +44,8 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt);
 void femu_fn_runtime_on_client_conn_closed(femu_fn_runtime_t *rt, femu_conn_t *c);
 
 /* Notify runtime when `VirtualClock` changes (`advance`, `advanceTo`, `set`, `freeze`, `resume`):
- * syncs `clock:set` to the Node worker, promotes due `RetryWaiting` events, and enqueues due `Schedule` runs. */
-void femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progress);
+ * Sync the worker clock, promote due retries and enqueue due schedules. Return false if Python synchronization failed. */
+bool femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progress);
 
 /* Cold-reset runtime on `:restore` or `/reset`: bumps outbox `epoch` (`DiscardedStaleEpoch`), kills the
  * running Node worker to wipe module-global JS state, and respawns a clean worker awaiting `hello`. */

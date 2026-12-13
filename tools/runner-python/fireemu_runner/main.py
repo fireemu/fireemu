@@ -84,7 +84,7 @@ def serve(
     server = None
     port = None
     if any(spec["trigger"]["type"] in HTTP_TRIGGERS for spec in manifest["functions"]):
-        server, port = start_server(functions, manifest, secret, gate, function is not None)
+        server, port = start_server(functions, manifest, secret, gate, function is not None, writer)
     hello = {
         "type": "hello",
         "runner": "python",

@@ -111,6 +111,8 @@ class Generation:
         self.launches = {}
         self.hellos = {}
         self.restarting = {}
+        self.requests = {}
+        self.recent_requests = {}
         self.root = Path(self.snapshot.name).resolve()
         self.workers = {}
 
@@ -159,6 +161,8 @@ def supervise(args):
     def restart(name):
         state(name, False)
         old = active.workers.pop(name)
+        active.requests.pop(old, None)
+        active.recent_requests.pop(old, None)
         fail_invocations(old)
         stop(old)
         command, env = active.launches[name]
@@ -198,12 +202,14 @@ def supervise(args):
         stop(active.workers.pop(name))
         print(f"[functions] {name}: replacement failed discovery", file=sys.stderr)
 
-    def acknowledge(worker, key):
+    def acknowledge(worker, key, ok=True):
         original, pending = pending_clocks[key]
+        if worker is not None and worker not in pending:
+            return
         pending.discard(worker)
-        if not pending:
+        if not pending or not ok:
             del pending_clocks[key]
-            writer.write({"type": "clock:ack", "invocationId": original})
+            writer.write({"type": "clock:ack", "invocationId": original, "ok": ok})
 
     def launch_clock():
         current = clock.copy()
@@ -228,10 +234,10 @@ def supervise(args):
     def receive(expected=(), sender=None, timeout=15):
         """Continue servicing the live workers during discovery and the daemon's validation."""
         nonlocal clock_anchor, clock_sequence
-        deadline = time.monotonic() + timeout
+        deadline = None if timeout is None else time.monotonic() + timeout
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
                 raise queue.Empty
             worker, message, payload = inbox.get(timeout=remaining)
             if worker and message is None:
@@ -240,12 +246,12 @@ def supervise(args):
                     worker.kill()
                     worker.wait()
                 for key in list(pending_clocks):
-                    acknowledge(worker, key)
+                    acknowledge(worker, key, False)
             if worker and message and message["type"] == "result" and message.get("invocationId") in pending_clocks:
-                if not message.get("ok"):
+                ok = message.get("ok") is True
+                acknowledge(worker, message["invocationId"], ok)
+                if not ok:
                     worker.kill()
-                else:
-                    acknowledge(worker, message["invocationId"])
                 continue
             if active and worker in active.restarting:
                 replacement(worker, message)
@@ -259,6 +265,9 @@ def supervise(args):
                     restart(next(name for name, child in active.workers.items() if child is worker))
                     continue
                 if candidate and worker in candidate.workers.values():
+                    if "python:accept" in expected:
+                        # Consume the decision for this hello even if the candidate has already exited.
+                        continue
                     raise ValueError("Python worker failed discovery")
                 continue
             kind = message["type"]
@@ -267,6 +276,17 @@ def supervise(args):
             if worker:
                 if kind == "log":
                     writer.write(message)
+                elif kind == "worker:request" and active and worker in active.workers.values():
+                    active.requests.setdefault(worker, set()).add(message["requestId"])
+                elif kind == "worker:finished" and active and worker in active.requests:
+                    request_id = message["requestId"]
+                    if request_id in active.requests[worker]:
+                        active.requests[worker].remove(request_id)
+                        # A timeout can cross the response on the two independent IPC streams.
+                        recent = active.recent_requests.setdefault(worker, {})
+                        recent[request_id] = None
+                        if len(recent) > 256:
+                            del recent[next(iter(recent))]
                 elif kind == "result" and invocations.get(message.get("invocationId")) is worker:
                     del invocations[message["invocationId"]]
                     writer.write(message)
@@ -279,12 +299,14 @@ def supervise(args):
                 key = f"clk-sync-{clock_sequence}"
                 pending = {child for group in (active, candidate) if group for child in group.workers.values()}
                 pending_clocks[key] = message["invocationId"], pending
-                for child in pending:
+                for child in pending.copy():
                     try:
                         FrameWriter(child.stdin).write({**message, "invocationId": key})
                     except BrokenPipeError:
-                        pass  # EOF removes the dead listener from the barrier.
-                acknowledge(None, key)
+                        if key in pending_clocks:
+                            acknowledge(child, key, False)
+                if key in pending_clocks:
+                    acknowledge(None, key)
             elif kind == "python:drain":
                 for old in retired:
                     if old.number == message["generation"]:
@@ -309,7 +331,11 @@ def supervise(args):
                 if not isolated:
                     raise SystemExit(1)
                 name = message["function"]
-                if name in active.workers and active.workers[name] not in active.restarting:
+                child = active.workers.get(name)
+                if ("requestId" in message and message["requestId"] not in active.requests.get(child, ())
+                        and message["requestId"] not in active.recent_requests.get(child, ())):
+                    continue
+                if child and child not in active.restarting:
                     restart(name)
 
     def launch(name, extra):
@@ -349,7 +375,7 @@ def supervise(args):
                 stamp, delay = capture(source, patterns=patterns) if active else (None, delay)
                 if active is None or stamp != previous:
                     candidate = Generation()
-                    capture(source, candidate.root)
+                    full_stamp, _ = capture(source, candidate.root)
                     writer.write({"type": "python:refresh", "snapshot": candidate.root.name})
                     settings = receive(("python:environment",))
                     patterns = settings["ignore"]
@@ -386,13 +412,20 @@ def supervise(args):
                                 hello["localJwks"] = False
                             ports[name] = child["httpPort"] or 0
                         hello.update(ports=ports, httpPort=max(ports.values(), default=0) or None)
-                    if capture(source, patterns=patterns)[0] != snapshot_stamp:
+                    if capture(source)[0] != full_stamp:
+                        previous = None
                         raise ValueError("Python source changed during discovery")
                     writer.write(hello)
-                    decision = receive(("python:accept", "python:reject"))
+                    # Only a decision or daemon EOF can retire this handshake. A late accept must never target another hello.
+                    decision = receive(("python:accept", "python:reject"), timeout=None)
                     if decision["type"] == "python:accept":
+                        number = decision.get("generation", generation + 1)
+                        alive = all(worker.poll() is None for worker in candidate.workers.values())
+                        writer.write({"type": "python:activated", "generation": number, "ok": alive})
+                        if not alive:
+                            raise ValueError("Python worker exited before activation")
                         old, active, candidate = active, candidate, None
-                        generation = decision.get("generation", generation + 1)
+                        generation = number
                         active.number = generation
                         if old:
                             retired.append(old)

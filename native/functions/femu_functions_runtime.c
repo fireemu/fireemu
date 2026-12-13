@@ -278,6 +278,11 @@ struct femu_fn_runtime {
   uint64_t python_clock_sequence;
   char python_clock_id[48];
   bool python_clock_ack;
+  bool python_clock_ok;
+  char *pending_manifest;
+  bool pending_local_jwks;
+  uint16_t pending_http_port;
+  uint16_t pending_ports[FEMU_FN_MAX_FUNCTIONS];
   uint16_t python_ports[FEMU_FN_MAX_FUNCTIONS];
   char declared_runtime[64];
   char runner_script[PATH_MAX];
@@ -896,6 +901,8 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
   rt->frame_reading_body = false;
   rt->frame_body_off = 0U;
   rt->stderr_len = 0U;
+  free(rt->pending_manifest);
+  rt->pending_manifest = NULL;
   rt->hello_received = false;
   rt->planned_current_worker = false;
   rt->worker_http_port = 0U;
@@ -1937,6 +1944,7 @@ static bool rt_python_capabilities(const femu_fn_runtime_t *rt, const femu_json_
 
 static bool rt_python_accept(femu_fn_runtime_t *rt, const femu_json_val_t *hello, femu_slice_t manifest,
                              const femu_fn_registry_t *registry) {
+  if (rt->pending_manifest) return false;
   uint16_t ports[FEMU_FN_MAX_FUNCTIONS] = {0};
   if (rt->srv->services.profile.functions_isolation_function) {
     const femu_json_val_t *map = femu_json_object_get(hello, femu_slice_from_cstr("ports"));
@@ -1955,14 +1963,38 @@ static bool rt_python_accept(femu_fn_runtime_t *rt, const femu_json_val_t *hello
     free(copy);
     return false;
   }
-  free(rt->python_manifest);
-  rt->python_manifest = copy;
-  rt->python_generation++;
-  rt_python_drain(rt, old);
+  rt->pending_manifest = copy;
   const femu_json_val_t *jwks = femu_json_object_get(hello, femu_slice_from_cstr("localJwks"));
-  rt->python_local_jwks = jwks && jwks->kind == FEMU_JSON_BOOL && jwks->u.bool_val;
-  memcpy(rt->python_ports, ports, sizeof ports);
+  rt->pending_local_jwks = jwks && jwks->kind == FEMU_JSON_BOOL && jwks->u.bool_val;
+  memcpy(rt->pending_ports, ports, sizeof ports);
   return true;
+}
+
+static void rt_python_activated(femu_fn_runtime_t *rt, const femu_json_val_t *frame) {
+  const femu_json_val_t *gen = femu_json_object_get(frame, femu_slice_from_cstr("generation"));
+  const femu_json_val_t *ok = femu_json_object_get(frame, femu_slice_from_cstr("ok"));
+  if (!rt->pending_manifest || !gen || gen->kind != FEMU_JSON_INT64 ||
+      gen->u.int64_val <= 0 || (uint64_t)gen->u.int64_val != rt->python_generation + 1U) return;
+  if (!ok || ok->kind != FEMU_JSON_BOOL || !ok->u.bool_val) {
+    free(rt->pending_manifest);
+    rt->pending_manifest = NULL;
+    if (!rt->hello_received) {
+      rt->startup_failed = true;
+      snprintf(rt->startup_err, sizeof rt->startup_err, "Python worker exited before activation");
+      rt_stop_worker(rt);
+    }
+    return;
+  }
+  uint64_t old = rt->python_generation++;
+  free(rt->python_manifest);
+  rt->python_manifest = rt->pending_manifest;
+  rt->pending_manifest = NULL;
+  rt->python_local_jwks = rt->pending_local_jwks;
+  rt->worker_http_port = rt->pending_http_port;
+  memcpy(rt->python_ports, rt->pending_ports, sizeof rt->python_ports);
+  if (!rt->hello_received) rt_adopt_worker_logs(rt);
+  rt->hello_received = true;
+  rt_python_drain(rt, old);
 }
 
 static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload, size_t len) {
@@ -1988,6 +2020,11 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     femu_arena_destroy(&arena);
     return;
   }
+  if (rt->is_python && femu_slice_eq(mtype, femu_slice_from_cstr("python:activated"))) {
+    rt_python_activated(rt, &root);
+    femu_arena_destroy(&arena);
+    return;
+  }
   bool planning = !rt->hello_received && femu_slice_eq(mtype, femu_slice_from_cstr("isolation:discovery")) &&
                   femu_function_workers(rt->srv->services.profile.functions_isolation_function, rt->runner_argv != NULL);
   if (planning || femu_slice_eq(mtype, femu_slice_from_cstr("hello"))) {
@@ -2010,9 +2047,10 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
             !rt_refuse_callable_app_check(rt, &next_reg, &root, merr, sizeof(merr)) &&
             (planning || reload || rt_capture_task_definitions(rt, &next_reg, merr, sizeof(merr))) &&
             (planning || !rt->is_python || rt_python_accept(rt, &root, man_json, &next_reg))) {
+          if (!planning && rt->is_python)
+            rt->pending_http_port = events_only ? 0 : (uint16_t)jport->u.int64_val;
           if (reload) {
             /* The registry is unchanged. Keep schedule state and references held by pending requests. */
-            rt->worker_http_port = events_only ? 0 : (uint16_t)jport->u.int64_val;
             femu_fn_registry_destroy(&next_reg);
             femu_arena_destroy(&arena);
             return;
@@ -2054,9 +2092,11 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           rt->ever_discovered = true;
           rt->startup_failed = false;
           rt->startup_err[0] = '\0';
-          rt->worker_http_port = events_only ? 0 : (uint16_t)jport->u.int64_val;
-          if (!rt->hello_received) rt_adopt_worker_logs(rt);
-          rt->hello_received = true;
+          if (!rt->is_python) {
+            rt->worker_http_port = (uint16_t)jport->u.int64_val;
+            if (!rt->hello_received) rt_adopt_worker_logs(rt);
+            rt->hello_received = true;
+          }
         } else {
           femu_fn_registry_destroy(&next_reg);
           if (reload) {
@@ -2205,8 +2245,11 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     }
   } else if (rt->is_python && femu_slice_eq(mtype, femu_slice_from_cstr("clock:ack"))) {
     const femu_json_val_t *id = femu_json_object_get(&root, femu_slice_from_cstr("invocationId"));
-    if (id && id->kind == FEMU_JSON_STRING && femu_slice_eq(id->u.str_val, femu_slice_from_cstr(rt->python_clock_id)))
+    if (id && id->kind == FEMU_JSON_STRING && femu_slice_eq(id->u.str_val, femu_slice_from_cstr(rt->python_clock_id))) {
+      const femu_json_val_t *ok = femu_json_object_get(&root, femu_slice_from_cstr("ok"));
+      rt->python_clock_ok = ok && ok->kind == FEMU_JSON_BOOL && ok->u.bool_val;
       rt->python_clock_ack = true;
+    }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("clock:ran"))) {
     const femu_json_val_t *id = femu_json_object_get(&root, femu_slice_from_cstr("invocationId"));
     const femu_json_val_t *timers = femu_json_object_get(&root, femu_slice_from_cstr("timers"));
@@ -2420,6 +2463,7 @@ bool femu_fn_test_python_hellos(const char **frames, size_t count, bool timers, 
   }
   rt->srv = srv;
   rt->is_python = true;
+  strcpy(rt->python_clock_id, "clk-1");
   rt->stdin_fd = open("/dev/null", O_WRONLY);
   rt->stdout_fd = rt->stderr_fd = -1;
   srv->functions_date_virtual = true;
@@ -2430,7 +2474,7 @@ bool femu_fn_test_python_hellos(const char **frames, size_t count, bool timers, 
   for (size_t i = 0; i < count; ++i) {
     rt_handle_worker_frame(rt, (const uint8_t *)frames[i], strlen(frames[i]));
     states[i] = (femu_fn_test_python_state_t){rt->worker_http_port, rt->python_ports[0], rt->python_ports[1],
-                                             rt->python_local_jwks};
+                                             rt->python_local_jwks, rt->python_clock_ack, rt->python_clock_ok};
   }
   bool ready = rt->hello_received && !rt->startup_failed && femu_appcheck_is_served(srv->services.appcheck);
   if (rt->stdin_fd >= 0) close(rt->stdin_fd);
@@ -2438,6 +2482,7 @@ bool femu_fn_test_python_hellos(const char **frames, size_t count, bool timers, 
   femu_fn_registry_destroy(&rt->registry);
   femu_worker_logs_destroy(&rt->worker_logs);
   free(rt->ipc_wbuf);
+  free(rt->pending_manifest);
   free(rt->python_manifest);
   free(rt);
   free(srv);
@@ -5931,8 +5976,9 @@ void femu_fn_runtime_on_client_conn_closed(femu_fn_runtime_t *rt, femu_conn_t *c
   }
 }
 
-void femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progress) {
-  if (!rt) return;
+bool femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progress) {
+  if (!rt) return true;
+  bool settled = !rt->is_python;
   femu_i128_t mono = rt_mono_ns();
   femu_i128_t now_inst = femu_vclock_sample(&rt->srv->clock, mono);
   femu_u128_t now_el = femu_vclock_elapsed_nanos(&rt->srv->clock, mono);
@@ -5954,7 +6000,8 @@ void femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progre
         struct pollfd fds[] = {{rt->stdout_fd, POLLIN, 0}, {rt->stdin_fd, rt->ipc_wlen ? POLLOUT : 0, 0}};
         (void)poll(fds, 2, 5);
       }
-      if (!rt->python_clock_ack && rt->hello_received)
+      settled = rt->python_clock_ack && rt->python_clock_ok && rt->hello_received;
+      if (!settled && rt->hello_received)
         rt_recover_after_worker_death(rt, "Python clock synchronization failed");
     }
   }
@@ -5967,6 +6014,7 @@ void femu_fn_runtime_on_clock_changed(femu_fn_runtime_t *rt, bool forward_progre
   rt_advance_due_schedules(rt, now_ms_i64, now_ms, forward_progress, NULL);
 
   femu_fn_runtime_tick(rt);
+  return settled;
 }
 
 static void rt_task_stats_clear(femu_fn_runtime_t *rt) {
@@ -9059,6 +9107,7 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
   rt_task_tombstones_clear(rt);
   rt_auth_pending_clear(rt);
   femu_fn_outbox_destroy(&rt->outbox);
+  free(rt->pending_manifest);
   free(rt->python_manifest);
   femu_fn_env_destroy(&rt->user_env);
   if (rt->blocking_rsa_ready) {

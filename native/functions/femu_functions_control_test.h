@@ -7,7 +7,7 @@
 
 typedef struct {
   uint16_t port, first, second;
-  bool local_jwks;
+  bool local_jwks, clock_ack, clock_ok;
 } femu_fn_test_python_state_t;
 
 bool femu_fn_test_python_hellos(const char **frames, size_t count, bool timers, bool isolated,
