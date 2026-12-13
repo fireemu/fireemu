@@ -6663,8 +6663,9 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     if (failure != 0U) return failure;
   }
 
-  char uri[512], prefix[512], name[1024], id[501];
-  int uri_len = snprintf(uri, sizeof(uri), "http://127.0.0.1:%u/%s/%s/%s", (unsigned)rt->srv->bound_functions_port,
+  char uri[512], prefix[512], name[1024], id[501], fn_host_buf[64];
+  const char *fn_host = femu_server_connect_host(rt->srv->bind_hosts.functions, fn_host_buf);
+  int uri_len = snprintf(uri, sizeof(uri), "http://%s:%u/%s/%s/%s", fn_host, (unsigned)rt->srv->bound_functions_port,
                          rt->srv->project_id, queue->region, queue->name);
   int prefix_len = snprintf(prefix, sizeof(prefix), "projects/%s/locations/%s/queues/%s/tasks/",
                             rt->srv->project_id, queue->region, queue->name);

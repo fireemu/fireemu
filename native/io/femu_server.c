@@ -1277,6 +1277,16 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   femu_slice_t p = req->path_raw;
   bool is_health = (p.len >= 8U && memcmp(p.ptr, "/health/", 8U) == 0);
   bool is_root_get = (femu_slice_eq(m, femu_slice_from_cstr("GET")) && p.len == 1U && p.ptr[0] == (uint8_t)'/');
+  if (c->remote_peer && !is_root_get) {
+    static const char k_remote_refusal[] =
+        "{\"error\":\"this route answers loopback peers only: network.allowNonLoopbackHosts exposes the emulators, "
+        "not the control API, rule loading, data clearing or App Check debug-token management\"}";
+    c->cors_reply = true;
+    c->cors_origin_len = 0U;
+    send_http1_slice(srv, c, 403U, "Forbidden", "application/json; charset=utf-8", NULL, 0U,
+                     femu_slice_from_cstr(k_remote_refusal), ka);
+    return;
+  }
   static const char k_session_prefix[] = "/v1/sessions/";
   static const char k_resources_suffix[] = "/resources";
   const size_t prefix_len = sizeof(k_session_prefix) - 1U;

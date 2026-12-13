@@ -541,8 +541,10 @@ static void fwd_release(femu_server_t *srv, ui_fwd_t *f) {
  * value; `extra` more header lines (`Name: value\r\n`); `body` sent as it is. */
 typedef struct {
   ui_fwd_kind_t kind;
-  uint16_t port;      /* destination */
-  uint16_t host_port; /* the `Host` the destination sees */
+  uint16_t port;              /* destination */
+  uint16_t host_port;         /* the `Host` the destination sees */
+  const char *dst_bind_host;  /* destination listener bind host */
+  const char *hdr_bind_host;  /* listener bind host formatted into `Host` */
   femu_slice_t method;
   femu_slice_t path; /* starts with `/` */
   femu_slice_t query;
@@ -554,17 +556,6 @@ typedef struct {
 static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
                                         const femu_http1_req_t *req, const ui_fwd_plan_t *plan, ui_fwd_t **out);
 static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f);
-
-static const char *ui_port_bind_host(const femu_server_t *srv, uint16_t port) {
-  if (port == srv->bound_http_port) return srv->bind_hosts.auth;
-  if (port == srv->bound_firestore_port) return srv->bind_hosts.firestore;
-  if (port == srv->bound_storage_port) return srv->bind_hosts.storage;
-  if (port == srv->bound_functions_port) return srv->bind_hosts.functions;
-  if (port == srv->bound_product_port[FEMU_PRODUCT_DATABASE]) return srv->bind_hosts.database;
-  if (port == srv->bound_product_port[FEMU_PRODUCT_PUBSUB]) return srv->bind_hosts.pubsub;
-  if (port == srv->bound_product_port[FEMU_PRODUCT_TASKS]) return srv->bind_hosts.tasks;
-  return NULL;
-}
 
 static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
                                         const femu_http1_req_t *req, const ui_fwd_plan_t *plan, ui_fwd_t **out) {
@@ -579,8 +570,8 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
     return answered_error(srv, conn, req, 503U, "UNAVAILABLE : too many UI requests are in flight");
   }
   char hdr_host_buf[64], addr_buf[64];
-  const char *host_hdr = femu_server_connect_host(ui_port_bind_host(srv, plan->host_port), hdr_host_buf);
-  const char *dst_addr = femu_server_connect_addr(ui_port_bind_host(srv, plan->port), addr_buf);
+  const char *host_hdr = femu_server_connect_host(plan->hdr_bind_host, hdr_host_buf);
+  const char *dst_addr = femu_server_connect_addr(plan->dst_bind_host, addr_buf);
   bool is_v6 = strchr(dst_addr, ':') != NULL;
   ui_buf_t b = {0};
   buf_put(&b, plan->method.ptr, plan->method.len);
@@ -1050,12 +1041,22 @@ static char g_target[FEMU_HTTP1_MAX_HEADER_BYTES + 64U];
 
 static femu_product_verdict_t forward_json(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
                                            const femu_http1_req_t *req, ui_fwd_kind_t kind, uint16_t port,
-                                           uint16_t host_port, femu_slice_t path, const char *auth) {
+                                           uint16_t host_port, const char *dst_bind_host, const char *hdr_bind_host,
+                                           femu_slice_t path, const char *auth) {
   femu_slice_t body;
   if (!json_body(srv, conn, req, &body)) return FEMU_PRODUCT_REPLIED;
   femu_slice_t target = rooted(path, g_target, sizeof(g_target));
-  ui_fwd_plan_t plan = {kind,       port, host_port, req->method, target, req->query_raw, auth,
-                        body.len > 0U ? "Content-Type: application/json\r\n" : NULL, body};
+  ui_fwd_plan_t plan = {kind,
+                        port,
+                        host_port,
+                        dst_bind_host,
+                        hdr_bind_host,
+                        req->method,
+                        target,
+                        req->query_raw,
+                        auth,
+                        body.len > 0U ? "Content-Type: application/json\r\n" : NULL,
+                        body};
   ui_fwd_t *f = NULL;
   femu_product_verdict_t v = fwd_start(srv, ctx, conn, req, &plan, &f);
   if (f != NULL) fwd_pump(srv, ctx, f);
@@ -1071,8 +1072,8 @@ static femu_product_verdict_t front_firestore(femu_server_t *srv, ui_ctx_t *ctx,
                                               const femu_http1_req_t *req, femu_slice_t path) {
   if (femu_slice_eq(path, femu_slice_from_cstr("watch"))) return front_watch(srv, ctx, conn, req);
   if (!femu_ui_forward_path_ok(path)) return refuse_dot_segment(srv, conn, req);
-  return forward_json(srv, ctx, conn, req, UI_FWD_JSON, srv->bound_firestore_port, srv->bound_firestore_port, path,
-                      k_owner);
+  return forward_json(srv, ctx, conn, req, UI_FWD_JSON, srv->bound_firestore_port, srv->bound_firestore_port,
+                      srv->bind_hosts.firestore, srv->bind_hosts.firestore, path, k_owner);
 }
 
 static femu_product_verdict_t front_auth(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
@@ -1091,10 +1092,12 @@ static femu_product_verdict_t front_auth(femu_server_t *srv, ui_ctx_t *ctx, femu
   if (femu_ui_auth_uses_control(srv->auth_disabled, srv->bound_firestore_port)) {
     char auth[80];
     snprintf(auth, sizeof(auth), "Bearer %s", srv->control_token);
-    return forward_json(srv, ctx, conn, req, UI_FWD_JSON, srv->bound_http_port, srv->bound_http_port, path, auth);
+    return forward_json(srv, ctx, conn, req, UI_FWD_JSON, srv->bound_http_port, srv->bound_http_port,
+                        srv->bind_hosts.auth, srv->bind_hosts.auth, path, auth);
   }
   /* The data port serves Identity Toolkit too. Action links name the Auth listener. */
-  return forward_json(srv, ctx, conn, req, UI_FWD_JSON, srv->bound_firestore_port, srv->bound_http_port, path, k_owner);
+  return forward_json(srv, ctx, conn, req, UI_FWD_JSON, srv->bound_firestore_port, srv->bound_http_port,
+                      srv->bind_hosts.firestore, srv->bind_hosts.auth, path, k_owner);
 }
 
 static femu_product_verdict_t front_storage(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
@@ -1103,6 +1106,8 @@ static femu_product_verdict_t front_storage(femu_server_t *srv, ui_ctx_t *ctx, f
     ui_fwd_plan_t plan = {UI_FWD_BUCKETS,
                           srv->bound_http_port,
                           srv->bound_http_port,
+                          srv->bind_hosts.auth,
+                          srv->bind_hosts.auth,
                           femu_slice_from_cstr("GET"),
                           femu_slice_from_cstr("/v1/sessions"),
                           femu_slice_from_bytes(NULL, 0U),
@@ -1161,9 +1166,12 @@ static femu_product_verdict_t front_storage(femu_server_t *srv, ui_ctx_t *ctx, f
   }
   femu_slice_t target = rooted(path, g_target, sizeof(g_target));
   uint16_t port = femu_ui_service_port(true, srv->bound_storage_port, srv->bound_firestore_port);
+  const char *st_bind_host = srv->bound_storage_port != 0U ? srv->bind_hosts.storage : srv->bind_hosts.firestore;
   ui_fwd_plan_t plan = {download ? UI_FWD_DOWNLOAD : UI_FWD_STORAGE,
                         port,
                         port,
+                        st_bind_host,
+                        st_bind_host,
                         req->method,
                         target,
                         req->query_raw,
@@ -1200,7 +1208,8 @@ static femu_product_verdict_t front_control(femu_server_t *srv, ui_ctx_t *ctx, f
   char auth[80];
   snprintf(auth, sizeof(auth), "Bearer %s", srv->control_token);
   return forward_json(srv, ctx, conn, req, control_no_store(path) ? UI_FWD_JSON_NO_STORE : UI_FWD_JSON,
-                      srv->bound_http_port, srv->bound_http_port, path, auth);
+                      srv->bound_http_port, srv->bound_http_port, srv->bind_hosts.auth, srv->bind_hosts.auth, path,
+                      auth);
 }
 
 static const char *mode_name(femu_appcheck_mode_t m) {
@@ -1309,9 +1318,17 @@ static femu_product_verdict_t front_app_check(femu_server_t *srv, ui_ctx_t *ctx,
   if (path.len > 0U) memcpy(full + 13U, path.ptr, path.len);
   char auth[80];
   snprintf(auth, sizeof(auth), "Bearer %s", srv->control_token);
-  ui_fwd_plan_t plan = {UI_FWD_JSON_NO_STORE, srv->bound_http_port, srv->bound_http_port, req->method,
-                        femu_slice_from_bytes((const uint8_t *)full, path.len + 13U), req->query_raw, auth,
-                        req->body.len > 0U ? "Content-Type: application/json\r\n" : NULL, req->body};
+  ui_fwd_plan_t plan = {UI_FWD_JSON_NO_STORE,
+                        srv->bound_http_port,
+                        srv->bound_http_port,
+                        srv->bind_hosts.auth,
+                        srv->bind_hosts.auth,
+                        req->method,
+                        femu_slice_from_bytes((const uint8_t *)full, path.len + 13U),
+                        req->query_raw,
+                        auth,
+                        req->body.len > 0U ? "Content-Type: application/json\r\n" : NULL,
+                        req->body};
   ui_fwd_t *f = NULL;
   femu_product_verdict_t v = fwd_start(srv, ctx, conn, req, &plan, &f);
   if (f != NULL) fwd_pump(srv, ctx, f);
@@ -1480,6 +1497,8 @@ static femu_product_verdict_t start_config(femu_server_t *srv, ui_ctx_t *ctx, fe
   ui_fwd_plan_t plan = {kind,
                         srv->bound_http_port,
                         srv->bound_http_port,
+                        srv->bind_hosts.auth,
+                        srv->bind_hosts.auth,
                         femu_slice_from_cstr("GET"),
                         femu_slice_from_cstr("/v1/sessions"),
                         femu_slice_from_bytes(NULL, 0U),
