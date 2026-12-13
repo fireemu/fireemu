@@ -1232,7 +1232,7 @@ static FEMU_TEST_NOINLINE void test_server_infra_product_guards(void) {
   int fd = si_connect(&srv);
   size_t n = si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: evil.example\r\n\r\n", buf, sizeof(buf), NULL, &closed);
   CHECK(closed && strstr((const char *)buf, "HTTP/1.1 403 Forbidden") != NULL &&
-        strstr((const char *)buf, "is not allowed") != NULL &&
+        strstr((const char *)buf, "fireemu does not answer Host \\\"evil.example\\\"") != NULL &&
         strstr((const char *)buf, "application/json") != NULL);
   close(fd);
   CHECK(g_si.requests == 0);
