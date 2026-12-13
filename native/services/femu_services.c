@@ -15087,6 +15087,198 @@ void femu_fs_managed_abort_delete(femu_services_t *svc, femu_cow_btree_t *staged
   }
 }
 
+bool femu_fs_managed_decode_doc(femu_slice_t key, femu_slice_t val, femu_arena_t *arena, femu_value_t *out_fields_map) {
+  femu_fs_doc_t doc;
+  bool oom = false;
+  if (!decode_stored_doc_bytes_ex(key, val, arena, &doc, &oom)) return false;
+  *out_fields_map = doc.fields_map;
+  return true;
+}
+
+static bool fs_managed_retarget_value(const femu_value_t *in, femu_slice_t src_prefix, femu_slice_t dst_prefix,
+                                      femu_arena_t *arena, femu_value_t *out, unsigned depth) {
+  *out = *in;
+  if (depth > FEMU_MAX_NESTING_DEPTH) return true;
+  if (in->kind == FEMU_VAL_REFERENCE) {
+    femu_slice_t r = in->u.slice_val;
+    if (r.len > src_prefix.len && memcmp(r.ptr, src_prefix.ptr, src_prefix.len) == 0 &&
+        r.ptr[src_prefix.len] == (uint8_t)'/') {
+      size_t rem = r.len - src_prefix.len;
+      uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, dst_prefix.len + rem + 1U);
+      if (buf == NULL) return false;
+      memcpy(buf, dst_prefix.ptr, dst_prefix.len);
+      memcpy(buf + dst_prefix.len, r.ptr + src_prefix.len, rem);
+      buf[dst_prefix.len + rem] = '\0';
+      out->u.slice_val = femu_slice_from_bytes(buf, dst_prefix.len + rem);
+    }
+    return true;
+  }
+  if (in->kind == FEMU_VAL_ARRAY && in->u.array_val.count > 0U) {
+    femu_value_t *items = (femu_value_t *)femu_arena_alloc(arena, in->u.array_val.count * sizeof(*items));
+    if (items == NULL) return false;
+    for (size_t i = 0U; i < in->u.array_val.count; i++) {
+      if (!fs_managed_retarget_value(&in->u.array_val.items[i], src_prefix, dst_prefix, arena, &items[i], depth + 1U)) {
+        return false;
+      }
+    }
+    out->u.array_val.items = items;
+    return true;
+  }
+  if (in->kind == FEMU_VAL_MAP && in->u.map_val.count > 0U) {
+    femu_map_entry_t *ents = (femu_map_entry_t *)femu_arena_alloc(arena, in->u.map_val.count * sizeof(*ents));
+    if (ents == NULL) return false;
+    for (size_t i = 0U; i < in->u.map_val.count; i++) {
+      femu_value_t *nv = (femu_value_t *)femu_arena_alloc(arena, sizeof(*nv));
+      if (nv == NULL) return false;
+      if (!fs_managed_retarget_value(in->u.map_val.entries[i].value, src_prefix, dst_prefix, arena, nv, depth + 1U)) {
+        return false;
+      }
+      ents[i].key = in->u.map_val.entries[i].key;
+      ents[i].value = nv;
+    }
+    out->u.map_val.entries = ents;
+    return true;
+  }
+  return true;
+}
+
+static bool fs_managed_refs_valid(femu_arena_t *arena, const femu_value_t *v, unsigned depth) {
+  if (depth > 64U) return false;
+  switch (v->kind) {
+    case FEMU_VAL_REFERENCE: {
+      femu_doc_path_view_t vw;
+      return fs_parse_doc_name(arena, v->u.slice_val, &vw) == FEMU_PATH_OK;
+    }
+    case FEMU_VAL_ARRAY:
+      for (size_t i = 0U; i < v->u.array_val.count; i++) {
+        if (!fs_managed_refs_valid(arena, &v->u.array_val.items[i], depth + 1U)) return false;
+      }
+      return true;
+    case FEMU_VAL_MAP:
+      for (size_t i = 0U; i < v->u.map_val.count; i++) {
+        if (!fs_managed_refs_valid(arena, v->u.map_val.entries[i].value, depth + 1U)) return false;
+      }
+      return true;
+    default:
+      return true;
+  }
+}
+
+femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                            const femu_slice_t *src_projs, const femu_slice_t *src_dbs,
+                                            const femu_slice_t *rel_paths, const femu_value_t *fields_maps,
+                                            size_t count, femu_i128_t now, femu_arena_t *arena,
+                                            femu_cow_btree_t *out_staged, femu_i128_t *out_commit_ns,
+                                            femu_slice_t *out_err_msg) {
+  if (out_commit_ns != NULL) *out_commit_ns = now;
+  if (out_err_msg != NULL) *out_err_msg = femu_slice_from_bytes(NULL, 0U);
+  femu_btree_init(out_staged);
+  if (count == 0U || svc->firestore_store == NULL) return FEMU_SVC_OK;
+
+  femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, proj, db);
+  if (timeline == NULL) return FEMU_SVC_ERR_OOM;
+  femu_i128_t commit_ns = next_firestore_commit_ns(svc, proj, db, now);
+  if (out_commit_ns != NULL) *out_commit_ns = commit_ns;
+  femu_timestamp_t ts = i128_to_ts(commit_ns);
+
+  char dst_pref_buf[320];
+  int dn = snprintf(dst_pref_buf, sizeof(dst_pref_buf), "projects/%.*s/databases/%.*s/documents", (int)proj.len,
+                    (const char *)proj.ptr, (int)db.len, (const char *)db.ptr);
+  if (dn <= 0 || (size_t)dn >= sizeof(dst_pref_buf)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  femu_slice_t dst_prefix = femu_slice_from_bytes((const uint8_t *)dst_pref_buf, (size_t)dn);
+
+  femu_btree_fork_view(svc->firestore_store, out_staged);
+  tx_lock_change_t *changes = (tx_lock_change_t *)femu_arena_alloc(arena, count * sizeof(*changes));
+  if (changes == NULL) {
+    femu_fs_managed_abort_delete(svc, out_staged);
+    return FEMU_SVC_ERR_OOM;
+  }
+
+  for (size_t i = 0U; i < count; i++) {
+    size_t full_len = dst_prefix.len + 1U + rel_paths[i].len;
+    uint8_t *full_buf = (uint8_t *)femu_arena_alloc(arena, full_len + 1U);
+    if (full_buf == NULL) {
+      femu_fs_managed_abort_delete(svc, out_staged);
+      return FEMU_SVC_ERR_OOM;
+    }
+    memcpy(full_buf, dst_prefix.ptr, dst_prefix.len);
+    full_buf[dst_prefix.len] = (uint8_t)'/';
+    memcpy(full_buf + dst_prefix.len + 1U, rel_paths[i].ptr, rel_paths[i].len);
+    full_buf[full_len] = '\0';
+    femu_slice_t doc_name = femu_slice_from_bytes(full_buf, full_len);
+    femu_doc_path_view_t dvw;
+    if (fs_parse_doc_name(arena, doc_name, &dvw) != FEMU_PATH_OK) {
+      femu_fs_managed_abort_delete(svc, out_staged);
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+
+    char src_pref_buf[320];
+    int sn = snprintf(src_pref_buf, sizeof(src_pref_buf), "projects/%.*s/databases/%.*s/documents",
+                      (int)src_projs[i].len, (const char *)src_projs[i].ptr, (int)src_dbs[i].len,
+                      (const char *)src_dbs[i].ptr);
+    femu_value_t mapped = fields_maps[i];
+    if (sn > 0 && (size_t)sn < sizeof(src_pref_buf)) {
+      femu_slice_t src_prefix = femu_slice_from_bytes((const uint8_t *)src_pref_buf, (size_t)sn);
+      if (!femu_slice_eq(src_prefix, dst_prefix)) {
+        if (!fs_managed_retarget_value(&fields_maps[i], src_prefix, dst_prefix, arena, &mapped, 0U)) {
+          femu_fs_managed_abort_delete(svc, out_staged);
+          return FEMU_SVC_ERR_OOM;
+        }
+      }
+    }
+    if (fs_fields_refused(svc, arena, doc_name, &mapped, true) || !validate_fields_map_write(&mapped) ||
+        !fs_document_within_size_limit(doc_name, &mapped) || !fs_managed_refs_valid(arena, &mapped, 0U)) {
+      femu_fs_managed_abort_delete(svc, out_staged);
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+
+    femu_fs_doc_t cur;
+    bool exists = false;
+    femu_slice_t raw_cur;
+    if (femu_btree_get(out_staged, doc_name, &raw_cur)) {
+      bool oom = false;
+      if (!decode_stored_doc_bytes_ex(doc_name, raw_cur, arena, &cur, &oom)) {
+        femu_fs_managed_abort_delete(svc, out_staged);
+        return FEMU_SVC_ERR_OOM;
+      }
+      exists = true;
+    }
+    femu_fs_doc_t ndoc;
+    ndoc.name = doc_name;
+    ndoc.fields_map = mapped;
+    ndoc.create_time = exists ? cur.create_time : ts;
+    ndoc.update_time = ts;
+    if (!save_stored_doc(out_staged, &ndoc, arena)) {
+      femu_fs_managed_abort_delete(svc, out_staged);
+      return FEMU_SVC_ERR_OOM;
+    }
+    changes[i].name = doc_name;
+    changes[i].after = femu_slice_from_bytes(NULL, 0U);
+    changes[i].has_after = false;
+    changes[i].has_transform = false;
+
+    if (svc->on_fs_stage_mutated != NULL) {
+      if (!svc->on_fs_stage_mutated(svc->trigger_ctx, doc_name, exists ? &cur : NULL, &ndoc, NULL, true, commit_ns)) {
+        femu_fs_managed_abort_delete(svc, out_staged);
+        return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+      }
+    }
+  }
+
+  /* M3: Resolve `changes[i].after` from the final staged B-tree AFTER all upserts complete so
+   * duplicate keys in an import never leave dangling pointers to replaced B-tree values. */
+  for (size_t i = 0U; i < count; i++) {
+    changes[i].has_after = femu_btree_get(out_staged, changes[i].name, &changes[i].after);
+  }
+
+  femu_svc_err_t lerr = tx_lock_check(svc, NULL, tx_compute_db_hash64(proj, db), changes, count, now, arena);
+  if (lerr != FEMU_SVC_OK) {
+    femu_fs_managed_abort_delete(svc, out_staged);
+    return lerr;
+  }
+  return FEMU_SVC_OK;
+}
+
 /* The project and database of a resource name `projects/{p}/databases/{d}[/...]`; false when it names none. */
 static bool fs_resource_database(femu_slice_t resource, femu_slice_t *out_proj, femu_slice_t *out_db) {
   static const char kPrefix[] = "projects/";

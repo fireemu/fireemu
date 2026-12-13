@@ -592,6 +592,7 @@ harness verification/cbmc/verify_auth_api_key_policy.c proof_auth_api_key_policy
 harness verification/cbmc/verify_fs_bulk_delete.c proof_fs_bulk_delete 0 "" "--unwind 8"
 harness verification/cbmc/verify_events_config.c proof_events_config 0 "" ""
 harness verification/cbmc/verify_host_guard.c proof_host_guard 0 "" "--unwind 32"
+harness verification/cbmc/verify_fs_managed_export.c proof_fs_managed_export 0 "" ""
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
 if [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then

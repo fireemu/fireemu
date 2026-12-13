@@ -9585,3 +9585,180 @@ bool femu_storage_handle_rules_route(femu_services_t *svc,
   return ST_RULES_REPLY(200U, "{\"loaded\":true}");
 #undef ST_RULES_REPLY
 }
+
+static bool st_default_bucket_project(femu_slice_t bucket, femu_slice_t *out_proj) {
+  static const char k_appspot[] = ".appspot.com";
+  static const char k_app[] = ".firebasestorage.app";
+  if (bucket.len > sizeof(k_appspot) - 1U &&
+      memcmp(bucket.ptr + bucket.len - (sizeof(k_appspot) - 1U), k_appspot, sizeof(k_appspot) - 1U) == 0) {
+    *out_proj = femu_slice_from_bytes(bucket.ptr, bucket.len - (sizeof(k_appspot) - 1U));
+    return true;
+  }
+  if (bucket.len > sizeof(k_app) - 1U &&
+      memcmp(bucket.ptr + bucket.len - (sizeof(k_app) - 1U), k_app, sizeof(k_app) - 1U) == 0) {
+    *out_proj = femu_slice_from_bytes(bucket.ptr, bucket.len - (sizeof(k_app) - 1U));
+    return true;
+  }
+  return false;
+}
+
+bool femu_storage_managed_bucket_exists(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
+                                        femu_arena_t *arena) {
+  femu_slice_t owner_proj;
+  if (st_default_bucket_project(bucket, &owner_proj)) {
+    return femu_slice_eq(owner_proj, project);
+  }
+  if (femu_storage_bucket_violation(bucket) != NULL) return false;
+  se_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = svc;
+  c.arena = arena;
+  c.project = project;
+  c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  return se_bucket_exists(&c, bucket);
+}
+
+/* Atomic CoW-forked managed Storage batch put: validates every object against object size limit and
+ * cumulative `storage.maxStoredBytes`, archives replaced live generations when bucket versioning is enabled,
+ * and adopts the forked B-tree only if every object succeeds so a mid-export failure never corrupts an existing
+ * backup. */
+bool femu_storage_managed_put_batch(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
+                                    const femu_slice_t *object_names, const femu_slice_t *bodies, size_t count,
+                                    femu_i128_t now, femu_arena_t *arena) {
+  femu_slice_t owner_proj;
+  if (st_default_bucket_project(bucket, &owner_proj) && !femu_slice_eq(owner_proj, project)) return false;
+  if (femu_storage_bucket_violation(bucket) != NULL) return false;
+  if (count == 0U) return true;
+  uint64_t obj_limit = storage_upload_object_limit(svc);
+  for (size_t i = 0U; i < count; i++) {
+    if (se_object_name_violation(object_names[i]) != NULL || (uint64_t)bodies[i].len > obj_limit) return false;
+    for (size_t j = 0U; j < i; j++) {
+      if (femu_slice_eq(object_names[i], object_names[j])) return false;
+    }
+  }
+  se_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = svc;
+  c.arena = arena;
+  c.now = now;
+  c.project = project;
+  c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+
+  femu_st_bucket_conf_t conf;
+  if (!se_bucket_conf(&c, bucket, &conf)) return false;
+
+  femu_cow_btree_t staged;
+  femu_btree_init(&staged);
+  femu_btree_fork_view(&svc->storage_store, &staged);
+  uint64_t saved_gen = svc->next_storage_gen;
+  uint64_t stored_limit = svc->profile.storage_max_stored_bytes;
+
+  for (size_t i = 0U; i < count; i++) {
+    se_obj_meta_t m;
+    memset(&m, 0, sizeof(m));
+    m.bucket = bucket;
+    m.name = object_names[i];
+    m.content_type = femu_slice_from_cstr("application/octet-stream");
+    if (!se_finish_new(&c, &m, bodies[i])) {
+      svc->next_storage_gen = saved_gen;
+      femu_btree_destroy(&staged);
+      return false;
+    }
+    femu_slice_t key, stored;
+    if (!build_storage_key(m.bucket, m.name, arena, &key) || !se_serialize_stored(&m, arena, &stored)) {
+      svc->next_storage_gen = saved_gen;
+      femu_btree_destroy(&staged);
+      return false;
+    }
+    bool archive = false;
+    se_obj_meta_t archived;
+    femu_slice_t version_key = {0}, version_record = {0};
+    femu_slice_t ref;
+    femu_btree_attachment_t *attachment = NULL;
+    if (conf.versioning > 0 && femu_btree_get_attached(&staged, key, &ref, &attachment)) {
+      femu_slice_t copy = femu_svc_arena_dup(arena, ref);
+      femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
+      se_obj_meta_t prev;
+      if (copy.ptr == NULL || root == NULL || femu_json_parse(copy, arena, root) != FEMU_JSON_OK ||
+          !se_extract_stored_meta(m.bucket, m.name, root, arena, &prev)) {
+        svc->next_storage_gen = saved_gen;
+        femu_btree_destroy(&staged);
+        return false;
+      }
+      prev.blob = (se_blob_t *)attachment;
+      if (prev.generation != m.generation) {
+        if (!se_prepare_archive(&c, &prev, &archived, &version_key, &version_record)) {
+          svc->next_storage_gen = saved_gen;
+          femu_btree_destroy(&staged);
+          return false;
+        }
+        archive = true;
+      }
+    }
+    if (stored_limit > 0U) {
+      uint64_t freed = archive ? 0U : femu_storage_quota_key_size(&staged, key);
+      if (!femu_storage_quota_admits(stored_limit, femu_storage_quota_stored_bytes(&staged), freed, m.size)) {
+        svc->next_storage_gen = saved_gen;
+        femu_btree_destroy(&staged);
+        return false;
+      }
+    }
+    if (m.spill_bytes.len > 0U) {
+      m.blob = se_blob_write(m.spill_bytes);
+      if (m.blob == NULL) {
+        svc->next_storage_gen = saved_gen;
+        femu_btree_destroy(&staged);
+        return false;
+      }
+    }
+    /* Write archive version BEFORE overwriting live key so archived.blob stays referenced throughout. */
+    bool ok = true;
+    if (archive) {
+      ok = se_put_value(&staged, version_key, version_record, archived.blob) == FEMU_STORE_OK;
+    }
+    if (ok) {
+      ok = se_put_value(&staged, key, stored, m.blob) == FEMU_STORE_OK;
+    }
+    if (m.blob != NULL) se_blob_release(&m.blob->attachment);
+    if (!ok) {
+      svc->next_storage_gen = saved_gen;
+      femu_btree_destroy(&staged);
+      return false;
+    }
+    svc->next_storage_gen = m.generation + 1ULL;
+  }
+
+  femu_btree_adopt_fork(&svc->storage_store, &staged);
+  return true;
+}
+
+bool femu_storage_managed_get(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket, femu_slice_t object_name,
+                              uint64_t max_bytes, femu_arena_t *arena, femu_slice_t *out_bytes, bool *out_found,
+                              bool *out_too_large) {
+  *out_bytes = femu_slice_from_bytes(NULL, 0U);
+  *out_found = false;
+  if (out_too_large != NULL) *out_too_large = false;
+  femu_slice_t owner_proj;
+  if (st_default_bucket_project(bucket, &owner_proj) && !femu_slice_eq(owner_proj, project)) {
+    /* Another project's default bucket answers as absent (reference managed_storage.rs:289). */
+    return true;
+  }
+  se_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = svc;
+  c.arena = arena;
+  c.project = project;
+  c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  se_obj_meta_t m;
+  bool found = false;
+  if (!se_load(&c, bucket, object_name, &m, &found)) return false;
+  if (!found) return true;
+  if (max_bytes > 0U && m.size > max_bytes) {
+    *out_found = true;
+    if (out_too_large != NULL) *out_too_large = true;
+    return true;
+  }
+  if (!se_object_bytes(&c, &m, out_bytes)) return false;
+  *out_found = true;
+  return true;
+}

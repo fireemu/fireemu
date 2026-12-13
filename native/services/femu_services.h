@@ -595,6 +595,23 @@ femu_svc_err_t femu_fs_managed_stage_delete(femu_services_t *svc, femu_slice_t p
 void femu_fs_managed_commit_delete(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
                                    femu_cow_btree_t *staged, femu_i128_t commit_ns);
 void femu_fs_managed_abort_delete(femu_services_t *svc, femu_cow_btree_t *staged);
+bool femu_fs_managed_decode_doc(femu_slice_t key, femu_slice_t val, femu_arena_t *arena, femu_value_t *out_fields_map);
+femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+                                            const femu_slice_t *src_projs, const femu_slice_t *src_dbs,
+                                            const femu_slice_t *rel_paths, const femu_value_t *fields_maps,
+                                            size_t count, femu_i128_t now, femu_arena_t *arena,
+                                            femu_cow_btree_t *out_staged, femu_i128_t *out_commit_ns,
+                                            femu_slice_t *out_err_msg);
+
+/* Managed Firestore export/import bridge into Cloud Storage emulator. */
+bool femu_storage_managed_bucket_exists(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
+                                        femu_arena_t *arena);
+bool femu_storage_managed_put_batch(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
+                                    const femu_slice_t *object_names, const femu_slice_t *bodies, size_t count,
+                                    femu_i128_t now, femu_arena_t *arena);
+bool femu_storage_managed_get(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket, femu_slice_t object_name,
+                              uint64_t max_bytes, femu_arena_t *arena, femu_slice_t *out_bytes, bool *out_found,
+                              bool *out_too_large);
 
 bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_cow_btree_t *firestore_store,
