@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Compare auth.totp config validation, config show, TOTP enrollment start/finalize, custom period/digits/TTL, and /totpCodes revealCodes against Rust."""
 
+import base64
 import csv
+import hashlib
+import hmac
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -43,6 +47,16 @@ def http_json(port, method, path, body=None, headers=None):
             return err.code, json.loads(raw)
         except json.JSONDecodeError:
             return err.code, raw
+
+
+def compute_totp(secret_b32: str, unix_sec: int, period: int, digits: int) -> str:
+    padded = secret_b32.upper() + "=" * ((8 - len(secret_b32) % 8) % 8)
+    key = base64.b32decode(padded)
+    step = unix_sec // period
+    digest = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
+    off = digest[-1] & 0x0F
+    code_int = (struct.unpack(">I", digest[off : off + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return f"{code_int:0{digits}d}"
 
 
 def check_errors(native, reference, root):
@@ -139,9 +153,59 @@ def probe_row(binary, row, workdir):
                 port, "POST", "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start?key=fake",
                 {"idToken": id_token, "totpEnrollmentInfo": {}},
             )
+            finalize_out = None
+            signin_out = None
+            replay_out = None
             if st_start == 200:
                 tsi = b_start["totpSessionInfo"]
-                start_out = (200, tsi.get("periodSec"), tsi.get("verificationCodeLength"), tsi.get("finalizeEnrollmentTime"))
+                period = int(tsi["periodSec"])
+                digits = int(tsi["verificationCodeLength"])
+                start_out = (200, period, digits, tsi.get("finalizeEnrollmentTime"))
+                # Compute valid code from sharedSecretKey and finalize enrollment.
+                unix_sec = 1790553600  # 2026-09-28T00:00:00Z
+                code = compute_totp(tsi["sharedSecretKey"], unix_sec, period, digits)
+                f_st, f_body = http_json(
+                    port, "POST", "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:finalize?key=fake",
+                    {
+                        "idToken": id_token,
+                        "displayName": "AuthApp",
+                        "totpVerificationInfo": {"sessionInfo": tsi["sessionInfo"], "verificationCode": code},
+                    },
+                )
+                finalize_out = f_st
+                if f_st == 200:
+                    # Sign in -> MFA challenge -> complete with next-step code, then verify replay refusal.
+                    si2_st, si2 = http_json(
+                        port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake",
+                        {"email": "totp@example.com", "password": "StrongPassword1!", "returnSecureToken": True},
+                    )
+                    assert si2_st == 200 and "mfaPendingCredential" in si2
+                    eid = si2["mfaInfo"][0]["mfaEnrollmentId"]
+                    pend = si2["mfaPendingCredential"]
+                    # Advance clock by 1 period so code is fresh.
+                    token = info.get("controlToken", "")
+                    adv_st, _ = http_json(
+                        port, "POST", "/v1/sessions/default/clock:advance",
+                        {"seconds": period}, headers={"Authorization": f"Bearer {token}"},
+                    )
+                    assert adv_st == 200
+                    code2 = compute_totp(tsi["sharedSecretKey"], unix_sec + period, period, digits)
+                    mf_st, mf_b = http_json(
+                        port, "POST", "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:finalize?key=fake",
+                        {"mfaPendingCredential": pend, "mfaEnrollmentId": eid, "totpVerificationInfo": {"verificationCode": code2}},
+                    )
+                    signin_out = mf_st
+                    # Replay same code in same step must be refused.
+                    si3_st, si3 = http_json(
+                        port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake",
+                        {"email": "totp@example.com", "password": "StrongPassword1!", "returnSecureToken": True},
+                    )
+                    assert si3_st == 200 and "mfaPendingCredential" in si3
+                    rep_st, rep_b = http_json(
+                        port, "POST", "/identitytoolkit.googleapis.com/v2/accounts/mfaSignIn:finalize?key=fake",
+                        {"mfaPendingCredential": si3["mfaPendingCredential"], "mfaEnrollmentId": eid, "totpVerificationInfo": {"verificationCode": code2}},
+                    )
+                    replay_out = (rep_st, rep_b.get("error", {}).get("message", "") if isinstance(rep_b, dict) else rep_b)
             else:
                 start_out = (st_start, b_start.get("error", {}).get("message", "") if isinstance(b_start, dict) else b_start)
 
@@ -152,11 +216,18 @@ def probe_row(binary, row, workdir):
                 tc_out = (
                     200,
                     len(entries),
-                    [(len(e["code"]), e["periodSeconds"], e["secondsRemaining"], e.get("pendingEnrollment")) for e in entries],
+                    [(len(e["code"]), e["periodSeconds"], e["secondsRemaining"], e.get("alreadyUsed")) for e in entries],
                 )
             else:
                 tc_out = (tc_st, "NOT_FOUND")
-            return {"shown": shown, "start": start_out, "totp_codes": tc_out}
+            return {
+                "shown": shown,
+                "start": start_out,
+                "finalize": finalize_out,
+                "signin": signin_out,
+                "replay": replay_out,
+                "totp_codes": tc_out,
+            }
         finally:
             try:
                 proc.stdin.close()

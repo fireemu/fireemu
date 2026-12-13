@@ -6424,9 +6424,13 @@ bool femu_auth_is_admin_route(const femu_rest_path_t *rp) {
 #define FEMU_AUTH_PENDING_KEY_CHARS 32U
 #define FEMU_AUTH_MAX_PENDING_CREDENTIAL_BYTES 2048U
 
-/* Whether an instant of `created_ms` is past `ttl_seconds` at `now` (`store.rs`, `expired`: strictly after). */
+/* Whether an instant of `created_ms` is past `ttl_seconds` at `now` (`store.rs`, `expired`: strictly after).
+ * Uses 128-bit arithmetic so `ttl_seconds` up to `INT64_MAX` never overflows. */
 static bool auth_expired_ms(int64_t created_ms, int64_t ttl_seconds, femu_i128_t now) {
-  return auth_instant_millis(now) - created_ms > ttl_seconds * 1000LL;
+  int64_t now_ms = auth_instant_millis(now);
+  __int128 elapsed_ms = (__int128)now_ms - (__int128)created_ms;
+  __int128 ttl_ms = (__int128)ttl_seconds * (__int128)1000;
+  return elapsed_ms > ttl_ms;
 }
 
 bool auth_json_int_member(const femu_json_val_t *obj, const char *name, int64_t *out) {
@@ -8042,7 +8046,13 @@ static bool auth_mfa_sign_in_finalize(femu_services_t *svc,
     auth_totp_match_t verdict = auth_totp_match(svc, auth_json_str_member(factor, "totpSecret"),
                                                 auth_totp_window(svc, &config),
                                                 has_last, last, code, now, &step);
-    if (verdict == AUTH_TOTP_REPLAYED) return auth_reply_invalid(arena, "INVALID_CODE : verification code already used", AUTH_OUT);
+    if (verdict == AUTH_TOTP_REPLAYED) {
+      return auth_reply_invalid(arena,
+                                svc->profile.kind == FEMU_PROFILE_STRICT
+                                    ? "INVALID_CODE"
+                                    : "INVALID_CODE : verification code already used",
+                                AUTH_OUT);
+    }
     if (verdict != AUTH_TOTP_ACCEPTED) return auth_reply_invalid(arena, "INVALID_CODE", AUTH_OUT);
     if (pass == 0) {
       if (!auth_run_blocking_hook(svc, 1U, /* beforeSignIn */ &u,
