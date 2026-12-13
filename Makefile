@@ -355,6 +355,7 @@ public-rest-core: public-rest-ready
 
 public-rest-functions: public-rest-ready
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
+	if command -v volta >/dev/null 2>&1; then real_node="$$(volta which node 2>/dev/null || true)"; if [ -n "$$real_node" ]; then PATH="$$(dirname "$$real_node"):$$PATH"; export PATH; fi; fi; \
 	FEMU_FUNCTIONS_SDK="$$repo/conformance/node_modules" python3 -B test/differential/daemon_logging.py build/femu_cli "$$rust"; \
 	python3 -B test/differential/hosting.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	FIREEMU_REFERENCE="$$rust" python3 -B test/differential/functions_python.py; \

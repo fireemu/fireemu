@@ -111,7 +111,8 @@ def main():
             file.write_text(key)
         (root / "www/outside").symlink_to(root / "firebase.json")
         modes = [None]
-        sdk = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else Path.home() / "work/firebase-emulator/tools/sdk-smoke/node_modules"
+        explicit_sdk = len(sys.argv) > 3
+        sdk = Path(sys.argv[3]).resolve() if explicit_sdk else Path.home() / "work/firebase-emulator/tools/sdk-smoke/node_modules"
         if (sdk / "firebase-functions/package.json").is_file():
             src = root / "functions"
             src.mkdir()
@@ -120,6 +121,8 @@ def main():
             (src / "index.cjs").write_text("""const {onRequest}=require('firebase-functions/v2/https');
 exports.probe=onRequest((req,res)=>res.set('etag','"fn-tag"').set('content-type','text/plain; charset=utf-8').end(req.headers['x-original-url']));""")
             modes.append(sdk)
+        elif explicit_sdk:
+            raise FileNotFoundError(f"firebase-functions/package.json not found under explicit SDK path: {sdk}")
         for sdk in modes:
             expected = observe(reference, root, sdk, is_reference=True)
             actual = observe(native, root, sdk)

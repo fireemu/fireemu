@@ -96,6 +96,11 @@ bool femu_firebase_json_check_hosting(const femu_json_val_t *entry, bool allow, 
 bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char *label, const char *base_dir,
                                       femu_firebase_json_t *out, femu_firebase_json_note_fn_t note, void *note_ctx,
                                       char *err, size_t err_cap);
+/* Same as `femu_firebase_json_parse_network`, but skips `emulators.hosting` validation so lint/capabilities can
+ * validate Hosting separately according to `--only` selection and report `skippedServices`. */
+bool femu_firebase_json_parse_network_for_lint(bool allow, femu_slice_t text, const char *label, const char *base_dir,
+                                               femu_firebase_json_t *out, femu_firebase_json_note_fn_t note,
+                                               void *note_ctx, char *err, size_t err_cap);
 bool femu_firebase_json_parse(femu_slice_t text,
                               const char *label,
                               const char *base_dir,

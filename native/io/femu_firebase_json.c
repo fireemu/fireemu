@@ -609,12 +609,13 @@ bool femu_firebase_json_check_hosting(const femu_json_val_t *entry, bool allow, 
   return fbj_host(&c, entry, "hosting", allow, host) && fbj_emulator_port(&c, entry, "hosting", &present, &port);
 }
 
-static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool allow) {
+static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool allow, bool skip_hosting) {
   if (section == NULL) return true;
   if (section->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: emulators must be an object");
   for (size_t i = 0U; i < section->u.object_val.count; i++) {
     femu_slice_t key = section->u.object_val.members[i].key;
     const femu_json_val_t *entry = section->u.object_val.members[i].value;
+    if (skip_hosting && femu_slice_eq(key, femu_slice_from_cstr("hosting"))) continue;
     femu_bind_host_t ignored;
     femu_bind_hosts_t *hosts = &c->out->hosts;
     const struct { const char *name; char *dest; } bindings[] = {
@@ -757,9 +758,9 @@ static bool fbj_hosting_public(const femu_json_val_t *section) {
   return count != 0;
 }
 
-bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char *label, const char *base_dir,
-                                      femu_firebase_json_t *out, femu_firebase_json_note_fn_t note, void *note_ctx,
-                                      char *err, size_t err_cap) {
+static bool fbj_parse_network_impl(bool allow, bool skip_hosting, femu_slice_t text, const char *label,
+                                   const char *base_dir, femu_firebase_json_t *out, femu_firebase_json_note_fn_t note,
+                                   void *note_ctx, char *err, size_t err_cap) {
   memset(out, 0, sizeof(*out));
   fbj_ctx_t c = {out, base_dir, err, err_cap, note, note_ctx};
   if (text.len > FEMU_FIREBASE_JSON_MAX_BYTES) {
@@ -787,7 +788,7 @@ bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char 
     out->valid_hosting_public = fbj_hosting_public(hosting);
     ok = fbj_check_keys(&c, &root, label) && fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
          fbj_database(&c, fbj_member(&root, "database")) && fbj_functions(&c, fbj_member(&root, "functions")) &&
-         fbj_emulators(&c, fbj_member(&root, "emulators"), allow);
+         fbj_emulators(&c, fbj_member(&root, "emulators"), allow, skip_hosting);
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {
       femu_slice_t key = root.u.object_val.members[i].key;
       if (femu_slice_eq(key, femu_slice_from_cstr("hosting")) || femu_slice_eq(key, femu_slice_from_cstr("firestore")) || femu_slice_eq(key, femu_slice_from_cstr("functions")) ||
@@ -801,6 +802,18 @@ bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char 
   femu_arena_destroy(&arena);
   if (!ok) memset(out, 0, sizeof(*out));
   return ok;
+}
+
+bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char *label, const char *base_dir,
+                                      femu_firebase_json_t *out, femu_firebase_json_note_fn_t note, void *note_ctx,
+                                      char *err, size_t err_cap) {
+  return fbj_parse_network_impl(allow, false, text, label, base_dir, out, note, note_ctx, err, err_cap);
+}
+
+bool femu_firebase_json_parse_network_for_lint(bool allow, femu_slice_t text, const char *label, const char *base_dir,
+                                               femu_firebase_json_t *out, femu_firebase_json_note_fn_t note,
+                                               void *note_ctx, char *err, size_t err_cap) {
+  return fbj_parse_network_impl(allow, true, text, label, base_dir, out, note, note_ctx, err, err_cap);
 }
 
 bool femu_firebase_json_parse(femu_slice_t text, const char *label, const char *base_dir, femu_firebase_json_t *out,
