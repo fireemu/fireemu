@@ -516,8 +516,8 @@ static const femu_json_val_t *cfg_write_permissions(femu_arena_t *arena, const f
 }
 
 /* The strict startup default applies only when no multiTenant member was written. An explicit false remains written. */
-static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_arena_t *arena,
-                                           const femu_json_val_t *members) {
+static const femu_json_val_t *cfg_seed_doc_ex(const femu_services_t *svc, femu_arena_t *arena,
+                                              const femu_json_val_t *members, bool include_signin) {
   const femu_json_val_t *tenant = cj_get(members, "multiTenant");
   femu_tristate_t seed = femu_profile_effective_allow_tenants(&svc->profile);
   if (seed != FEMU_TRISTATE_UNSET && (tenant == NULL || svc->profile.auth_allow_tenants_configured != FEMU_TRISTATE_UNSET)) {
@@ -536,7 +536,7 @@ static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_aren
     doc = cfg_write_permissions(arena, doc, svc->profile.auth_disable_user_signup, svc->profile.auth_disable_user_deletion);
   }
   const femu_profile_t *p = &svc->profile;
-  if (!svc->auth_named_project_active &&
+  if (include_signin && !svc->auth_named_project_active &&
       (p->auth_signin_email_enabled != FEMU_TRISTATE_UNSET || p->auth_signin_password_required != FEMU_TRISTATE_UNSET ||
        p->auth_signin_anonymous_enabled != FEMU_TRISTATE_UNSET || p->auth_signin_phone_enabled != FEMU_TRISTATE_UNSET ||
        p->auth_signin_test_phones_present)) {
@@ -565,9 +565,7 @@ static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_aren
       if (p->auth_signin_test_phones_present) {
         const femu_json_val_t *nums = cj_obj(arena);
         for (uint8_t i = 0U; i < p->auth_signin_test_phone_count; i++) {
-          femu_slice_t code_slice = femu_slice_from_bytes(
-              (const uint8_t *)p->auth_signin_test_phones[i].code, p->auth_signin_test_phones[i].code_len);
-          nums = cj_setc(arena, nums, p->auth_signin_test_phones[i].phone, cj_str(arena, code_slice));
+          nums = cj_setc(arena, nums, p->auth_signin_test_phones[i].phone, cj_str(arena, p->auth_signin_test_phones[i].code));
         }
         phone = cj_setc(arena, phone, "testPhoneNumbers", nums);
       }
@@ -577,6 +575,11 @@ static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_aren
     if (arena->allocation_failed) return NULL;
   }
   return doc;
+}
+
+static const femu_json_val_t *cfg_seed_doc(const femu_services_t *svc, femu_arena_t *arena,
+                                           const femu_json_val_t *members) {
+  return cfg_seed_doc_ex(svc, arena, members, true);
 }
 
 static const femu_json_val_t *cfg_default_doc(const femu_services_t *svc, femu_arena_t *arena) {
@@ -737,7 +740,7 @@ bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t 
   bool ok = !arena.allocation_failed;
   if (ok && (current.disabled_user_signup != svc->profile.auth_disable_user_signup ||
              current.disabled_user_deletion != svc->profile.auth_disable_user_deletion)) {
-    const femu_json_val_t *doc = cfg_write_permissions(&arena, cfg_default_doc(svc, &arena),
+    const femu_json_val_t *doc = cfg_write_permissions(&arena, cfg_seed_doc_ex(svc, &arena, NULL, false),
                                                          current.disabled_user_signup, current.disabled_user_deletion);
     femu_slice_t text = cj_text(&arena, doc);
     ok = text.ptr != NULL && femu_btree_upsert(store, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
@@ -776,8 +779,26 @@ auth_mfa_config_t auth_load_mfa_config(const femu_services_t *svc) {
 }
 
 auth_sign_in_switches_t auth_load_sign_in_switches(const femu_services_t *svc, femu_arena_t *arena) {
-  auth_sign_in_switches_t s = {true, false, true, true, false, false};
+  femu_slice_t stored;
+  if (!femu_btree_get(&svc->auth_store, femu_slice_from_cstr(kAuthDocKey), &stored)) {
+    const femu_profile_t *p = &svc->profile;
+    bool use_signin = !svc->auth_named_project_active;
+    auth_sign_in_switches_t s = {
+        use_signin && p->auth_signin_email_enabled != FEMU_TRISTATE_UNSET ? p->auth_signin_email_enabled == FEMU_TRISTATE_TRUE : true,
+        use_signin && p->auth_signin_password_required != FEMU_TRISTATE_UNSET ? p->auth_signin_password_required == FEMU_TRISTATE_TRUE : false,
+        use_signin && p->auth_signin_anonymous_enabled != FEMU_TRISTATE_UNSET ? p->auth_signin_anonymous_enabled == FEMU_TRISTATE_TRUE : true,
+        use_signin && p->auth_signin_phone_enabled != FEMU_TRISTATE_UNSET ? p->auth_signin_phone_enabled == FEMU_TRISTATE_TRUE : true,
+        p->auth_client_permissions_explicit && p->auth_disable_user_signup,
+        p->auth_client_permissions_explicit && p->auth_disable_user_deletion,
+    };
+    return s;
+  }
   const femu_json_val_t *doc = cfg_load_doc(svc, arena);
+  if (doc == NULL || arena->allocation_failed) {
+    auth_sign_in_switches_t closed = {false, true, false, false, true, true};
+    return closed;
+  }
+  auth_sign_in_switches_t s = {true, false, true, true, false, false};
   s.email_enabled = cfg_doc_switch(doc, "email", "enabled", true);
   s.password_required = cfg_doc_switch(doc, "email", "passwordRequired", false);
   s.anonymous_enabled = cfg_doc_switch(doc, "anonymous", "enabled", true);
@@ -791,7 +812,19 @@ auth_sign_in_switches_t auth_load_sign_in_switches(const femu_services_t *svc, f
 }
 
 bool auth_test_phone_code(const femu_services_t *svc, femu_slice_t phone, femu_arena_t *arena, femu_slice_t *out_code) {
+  femu_slice_t stored;
+  if (!femu_btree_get(&svc->auth_store, femu_slice_from_cstr(kAuthDocKey), &stored)) {
+    if (svc->auth_named_project_active || !svc->profile.auth_signin_test_phones_present) return false;
+    for (uint8_t i = 0U; i < svc->profile.auth_signin_test_phone_count; i++) {
+      if (femu_slice_eq(phone, CFG_S(svc->profile.auth_signin_test_phones[i].phone))) {
+        *out_code = svc->profile.auth_signin_test_phones[i].code;
+        return true;
+      }
+    }
+    return false;
+  }
   const femu_json_val_t *doc = cfg_load_doc(svc, arena);
+  if (doc == NULL || arena->allocation_failed) return false;
   const femu_json_val_t *numbers = cj_get(cj_get(cj_get(doc, "signIn"), "phoneNumber"), "testPhoneNumbers");
   const femu_json_val_t *code = cj_is_obj(numbers) ? femu_json_object_get(numbers, phone) : NULL;
   if (code == NULL || code->kind != FEMU_JSON_STRING) return false;

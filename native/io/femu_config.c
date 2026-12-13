@@ -1460,14 +1460,10 @@ static bool read_auth_project_switches(cfg_ctx_t *c, const femu_json_val_t *auth
           if (code->kind != FEMU_JSON_STRING) {
             return cfg_fail_text(c, "auth.signIn.phoneNumber.testPhoneNumbers: the code of ", num, " is not text");
           }
-          if (code->u.str_val.len > sizeof(profile->auth_signin_test_phones[0].code)) {
-            return cfg_fail_text(c, "auth.signIn.phoneNumber.testPhoneNumbers: the code of ", num, " is too long");
-          }
           femu_auth_test_phone_t *dst = &profile->auth_signin_test_phones[profile->auth_signin_test_phone_count++];
           memcpy(dst->phone, num.ptr, num.len);
           dst->phone[num.len] = '\0';
-          if (code->u.str_val.len > 0U) memcpy(dst->code, code->u.str_val.ptr, code->u.str_val.len);
-          dst->code_len = (uint16_t)code->u.str_val.len;
+          if (!auth_copy(c, code->u.str_val, &dst->code)) return cfg_fail(c, "out of memory");
         }
       }
     }

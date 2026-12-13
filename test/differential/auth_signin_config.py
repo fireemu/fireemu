@@ -218,7 +218,11 @@ def check_export_and_named_project(native, reference, root):
         cfg_path.write_text(json.dumps({
             "schemaVersion": 1,
             "profile": "strict",
-            "auth": {"signIn": {"email": {"enabled": True}, "anonymous": {"enabled": False}}},
+            "auth": {"signIn": {
+                "email": {"enabled": True},
+                "anonymous": {"enabled": False},
+                "phoneNumber": {"testPhoneNumbers": {"+16505550199": "x" * 513}},
+            }},
         }))
         ready = workdir / "ready.json"
         log = workdir / "daemon.log"
@@ -232,12 +236,22 @@ def check_export_and_named_project(native, reference, root):
             try:
                 info = wait_ready(ready, proc, f"{binary.name} export-named")
                 port = int(info["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
+                token = info.get("controlToken", "")
                 owner_hdr = {"Authorization": "Bearer owner"}
+                ctrl_hdr = {"Authorization": f"Bearer {token}"}
+                # Edit client permissions on default project, then create a named session
+                patch_st, _ = http_json(
+                    port, "PATCH", f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config?updateMask=client.permissions.disabledUserSignup",
+                    {"client": {"permissions": {"disabledUserSignup": True}}}, headers=owner_hdr,
+                )
+                assert patch_st == 200, (binary.name, patch_st)
+                sess_st, sess_body = http_json(port, "POST", "/v1/sessions", {"name": "named", "project": "demo-other"}, headers=ctrl_hdr)
+                assert sess_st in (200, 201), (binary.name, sess_st, sess_body)
                 default_st, default_cfg = http_json(port, "GET", f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config", headers=owner_hdr)
-                other_st, other_cfg = http_json(port, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/other-proj/config", headers=owner_hdr)
+                other_st, other_cfg = http_json(port, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/demo-other/config", headers=owner_hdr)
                 return_data = {
                     "default": (default_st, default_cfg.get("signIn")),
-                    "other": (other_st, other_cfg.get("signIn")),
+                    "other": (other_st, other_cfg.get("signIn"), other_cfg.get("client")),
                 }
             finally:
                 try:
