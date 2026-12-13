@@ -1351,7 +1351,17 @@ int femu_cli_open_export_directory(const char *path) {
   }
   int fd = -1;
   if (*missing) errno = ENOENT;
-  else fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  else {
+    fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0 && shared) {
+      struct stat st;
+      if (fstat(fd, &st) != 0 || !artifact_trusted(&st, false)) {
+        close(fd);
+        fd = -1;
+        errno = EACCES;
+      }
+    }
+  }
   int saved = errno;
   close(parent);
   errno = saved;
