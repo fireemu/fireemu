@@ -15221,7 +15221,8 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
       return FEMU_SVC_ERR_OOM;
     }
     changes[i].name = doc_name;
-    changes[i].has_after = femu_btree_get(out_staged, doc_name, &changes[i].after);
+    changes[i].after = femu_slice_from_bytes(NULL, 0U);
+    changes[i].has_after = false;
     changes[i].has_transform = false;
 
     if (svc->on_fs_stage_mutated != NULL) {
@@ -15230,6 +15231,12 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
         return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
       }
     }
+  }
+
+  /* M3: Resolve `changes[i].after` from the final staged B-tree AFTER all upserts complete so
+   * duplicate keys in an import never leave dangling pointers to replaced B-tree values. */
+  for (size_t i = 0U; i < count; i++) {
+    changes[i].has_after = femu_btree_get(out_staged, changes[i].name, &changes[i].after);
   }
 
   femu_svc_err_t lerr = tx_lock_check(svc, NULL, tx_compute_db_hash64(proj, db), changes, count, now, arena);

@@ -9618,15 +9618,19 @@ bool femu_storage_managed_bucket_exists(femu_services_t *svc, femu_slice_t proje
   return se_bucket_exists(&c, bucket);
 }
 
-bool femu_storage_managed_put(femu_services_t *svc, femu_slice_t bucket, femu_slice_t object_name,
+/* M1+M2+M4: Safe managed Storage put/get (handles spill blobs, advances generation, never calls se_oom
+ * with NULL HTTP response pointers, and enforces default-bucket project isolation). */
+bool femu_storage_managed_put(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket, femu_slice_t object_name,
                               femu_slice_t bytes, femu_i128_t now, femu_arena_t *arena) {
+  femu_slice_t owner_proj;
+  if (st_default_bucket_project(bucket, &owner_proj) && !femu_slice_eq(owner_proj, project)) return false;
   if (femu_storage_bucket_violation(bucket) != NULL || se_object_name_violation(object_name) != NULL) return false;
   se_ctx_t c;
   memset(&c, 0, sizeof(c));
   c.svc = svc;
   c.arena = arena;
   c.now = now;
-  c.project = svc->project_id;
+  c.project = project;
   c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   se_obj_meta_t m;
   memset(&m, 0, sizeof(m));
@@ -9634,18 +9638,32 @@ bool femu_storage_managed_put(femu_services_t *svc, femu_slice_t bucket, femu_sl
   m.name = object_name;
   m.content_type = femu_slice_from_cstr("application/octet-stream");
   if (!se_finish_new(&c, &m, bytes)) return false;
-  return se_put_materialized(&c, &m, SE_EV_NONE, NULL);
+  if (m.spill_bytes.len > 0U) {
+    m.blob = se_blob_write(m.spill_bytes);
+    if (m.blob == NULL) return false;
+  }
+  femu_slice_t key, stored;
+  bool ok = build_storage_key(m.bucket, m.name, arena, &key) && se_serialize_stored(&m, arena, &stored) &&
+            se_put_value(&svc->storage_store, key, stored, m.blob) == FEMU_STORE_OK;
+  if (m.blob != NULL) se_blob_release(&m.blob->attachment);
+  if (ok) svc->next_storage_gen = m.generation + 1ULL;
+  return ok;
 }
 
-bool femu_storage_managed_get(femu_services_t *svc, femu_slice_t bucket, femu_slice_t object_name,
+bool femu_storage_managed_get(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket, femu_slice_t object_name,
                               femu_arena_t *arena, femu_slice_t *out_bytes, bool *out_found) {
   *out_bytes = femu_slice_from_bytes(NULL, 0U);
   *out_found = false;
+  femu_slice_t owner_proj;
+  if (st_default_bucket_project(bucket, &owner_proj) && !femu_slice_eq(owner_proj, project)) {
+    /* Another project's default bucket answers as absent (reference managed_storage.rs:289). */
+    return true;
+  }
   se_ctx_t c;
   memset(&c, 0, sizeof(c));
   c.svc = svc;
   c.arena = arena;
-  c.project = svc->project_id;
+  c.project = project;
   c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   se_obj_meta_t m;
   bool found = false;
