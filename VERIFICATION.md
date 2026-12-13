@@ -1041,6 +1041,10 @@ The public differential test `test/differential/auth_token_flags.py` compares 12
 
 The public differential test `test/differential/auth_require_api_key.py` compares 6 invalid type rejections and precedence cases, 10 edge cases (`X-Goog-Api-Key`, >32 query params, 400/413 body pre-check, App Check ordering), `config show --json`, and runtime Identity Toolkit / Secure Token responses across all 12 PICT rows (`verification/pict/auth-require-api-key.tsv`) against Rust 0.79.3.
 
-### Auth multi-tenant configuration (`auth.multiTenant.allowTenants`)
+### Auth multi-tenant configuration (`auth.multiTenant.allowTenants`, `auth.tenantIdFormat`)
 
-The public differential test `test/differential/auth_multitenant_config.py` compares 10 invalid configuration rejections, `config show --json` value/source reporting, Admin v2 `multiTenant` state, tenant creation enforcement, `/v1/sessions/default/reset`, and named session seeding across all 15 PICT rows (`verification/pict/auth-multitenant-config.tsv`) against Rust 0.79.3.
+The public differential test `test/differential/auth_multitenant_config.py` compares 12 invalid configuration rejections (including `tenantIdFormat` precedence and 200-char unknown key), `config show --json` value/source reporting, Admin v2 `multiTenant` state, tenant creation enforcement, Admin PATCH + default/named session reset restoration, and named session seeding across all 15 PICT rows (`verification/pict/auth-multitenant-config.tsv`) against Rust 0.79.3.
+
+### Auth password policy configuration (`auth.passwordPolicy`)
+
+PAL and CBMC verify `femu_auth_password_min_len_ok` (6..=30) and `femu_auth_password_max_len_ok` (`min_len`..=4096) in `native/io/femu_auth_password_policy.h` (`verification/cbmc/verify_auth_password_policy.c`). The public differential test `test/differential/auth_password_policy.py` compares 16 invalid configuration rejections, `config show --json`, Admin v2 `passwordPolicyConfig`, runtime `accounts:signUp` enforcement (both strict and emulator profiles), default reset, and named-session isolation across all 8 PICT rows (`verification/pict/auth-password-policy.tsv`) against Rust 0.79.3. JSON parsing, profile copying, and HTTP routing remain outside the PAL and CBMC proofs.

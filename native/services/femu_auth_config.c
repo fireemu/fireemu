@@ -517,6 +517,27 @@ static const femu_json_val_t *cfg_write_permissions(femu_arena_t *arena, const f
 }
 
 /* The strict startup default applies only when no multiTenant member was written. An explicit false remains written. */
+static const femu_json_val_t *cfg_seed_password_policy_json(femu_arena_t *arena, const femu_profile_t *p) {
+  const femu_json_val_t *options = cj_obj(arena);
+  options = cj_setc(arena, options, "containsUppercaseCharacter", cj_bool(arena, p->auth_password_policy_require_upper));
+  options = cj_setc(arena, options, "containsLowercaseCharacter", cj_bool(arena, p->auth_password_policy_require_lower));
+  options = cj_setc(arena, options, "containsNumericCharacter", cj_bool(arena, p->auth_password_policy_require_numeric));
+  options = cj_setc(arena, options, "containsNonAlphanumericCharacter", cj_bool(arena, p->auth_password_policy_require_non_alnum));
+  options = cj_setc(arena, options, "minPasswordLength", cj_int(arena, (int64_t)p->auth_password_policy_min_length));
+  if (options != NULL && p->auth_password_policy_has_max_length) {
+    options = cj_setc(arena, options, "maxPasswordLength", cj_int(arena, (int64_t)p->auth_password_policy_max_length));
+  }
+  const femu_json_val_t *version = options != NULL ? cj_setc(arena, cj_obj(arena), "customStrengthOptions", options) : NULL;
+  const femu_json_val_t *versions = version != NULL ? cj_arr(arena, &version, 1U) : NULL;
+  const femu_json_val_t *config = cj_setc(arena, cj_obj(arena), "forceUpgradeOnSignin", cj_bool(arena, p->auth_password_policy_force_upgrade));
+  config = versions != NULL && config != NULL ? cj_setc(arena, config, "passwordPolicyVersions", versions) : NULL;
+  if (config != NULL) {
+    config = cj_setc(arena, config, "passwordPolicyEnforcementState",
+                     cj_cstr(arena, p->auth_password_policy_enforce ? "ENFORCE" : "OFF"));
+  }
+  return config;
+}
+
 static const femu_json_val_t *cfg_seed_doc_ex(const femu_services_t *svc, femu_arena_t *arena,
                                               const femu_json_val_t *members, bool include_signin) {
   const femu_json_val_t *tenant = cj_get(members, "multiTenant");
@@ -590,6 +611,12 @@ static const femu_json_val_t *cfg_seed_doc_ex(const femu_services_t *svc, femu_a
       arr->u.array_val.count = p->auth_authorized_domain_count;
     }
     doc = cj_setc(arena, doc, "authorizedDomains", arr);
+    if (arena->allocation_failed) return NULL;
+  }
+  if (include_signin && !svc->auth_named_project_active && p->auth_password_policy_present) {
+    const femu_json_val_t *pol = cfg_seed_password_policy_json(arena, p);
+    if (pol == NULL) return NULL;
+    doc = cj_setc(arena, doc, "passwordPolicyConfig", pol);
     if (arena->allocation_failed) return NULL;
   }
   return doc;
@@ -4029,7 +4056,7 @@ const char *auth_config_password_policy_refusal(const femu_services_t *svc,
   bool too_long = p.has_max && units > p.max_length;
   bool missing[4] = {p.lower && !lower, p.upper && !upper, p.numeric && !digit, p.non_alphanumeric && !punct};
   if (!too_short && !too_long && !missing[0] && !missing[1] && !missing[2] && !missing[3]) return NULL;
-  if (too_short && units < 6) return "WEAK_PASSWORD : Password should be at least 6 characters";
+  if (!sign_in && too_short && units < 6) return "WEAK_PASSWORD : Password should be at least 6 characters";
   static const char *const kMissing[4] = {"Password must contain a lower case character",
                                           "Password must contain an upper case character",
                                           "Password must contain a numeric character",

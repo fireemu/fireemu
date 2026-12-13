@@ -276,6 +276,7 @@ harness verification/cbmc/verify_cors_toml.c proof_cors_toml 0 "" "--unwind 9 --
 harness verification/cbmc/verify_source_display.c proof_source_display 0 "" "--unwind 1"
 harness verification/cbmc/verify_auth_signin_config.c proof_auth_signin_config 0 "" "--unwind 20"
 harness verification/cbmc/verify_auth_domain.c proof_auth_domain 0 "" "--unwind 67"
+harness verification/cbmc/verify_auth_password_policy.c proof_auth_password_policy 0 "" ""
 harness verification/cbmc/verify_cli_auth_attribute_numbers.c proof_cli_auth_attribute_numbers 0 "" "--unwind 2"
 harness verification/cbmc/verify_appcheck_toml.c proof_appcheck_toml_path 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 10 --unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_appcheck_toml.c proof_appcheck_toml_rows 0 "-Inative/pubsub" "--paths lifo --object-bits 12 --drop-unused-functions --slice-formula --unwind 5 --unwindset toml_serialize.0:3,memcmp.0:10,check_rows.0:45,strlen.0:10,tb_put_json_string.0:10 --unsigned-overflow-check --memory-leak-check"

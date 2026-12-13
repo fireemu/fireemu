@@ -155,6 +155,16 @@ typedef struct {
   bool auth_authorized_domains_present;
   const femu_slice_t *auth_authorized_domains;
   size_t auth_authorized_domain_count;
+  bool auth_password_policy_present;
+  bool auth_password_policy_enforce;
+  bool auth_password_policy_force_upgrade;
+  uint32_t auth_password_policy_min_length;
+  bool auth_password_policy_has_max_length;
+  uint32_t auth_password_policy_max_length;
+  bool auth_password_policy_require_upper;
+  bool auth_password_policy_require_lower;
+  bool auth_password_policy_require_numeric;
+  bool auth_password_policy_require_non_alnum;
   bool auth_client_permissions_explicit;
   bool auth_disable_user_signup;
   bool auth_disable_user_deletion;
