@@ -14689,7 +14689,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
          !femu_slice_eq(req->method, femu_slice_from_cstr("POST")))) {
       return reply_not_found_text(out_status, out_reason, out_content_type, out_body);
     }
-    if (!femu_appcheck_gate_firestore_http1(svc->appcheck, req, proj, rp.custom_method, admin_bypass, now, arena,
+    bool appcheck_owner =
+        svc->rules_disabled ? femu_slice_eq(auth_hdr, femu_slice_from_cstr("Bearer owner")) : admin_bypass;
+    if (!femu_appcheck_gate_firestore_http1(svc->appcheck, req, proj, rp.custom_method, appcheck_owner, now, arena,
                                             out_status, out_reason, out_content_type, out_body)) {
       return true; /* App Check denied the request before Security Rules and any effect */
     }
