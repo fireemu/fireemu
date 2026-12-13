@@ -127,18 +127,19 @@ def probe_row(binary, row, workdir):
             strong_def = check_signup("fake", "s@example.com", "Abcdef123456")
             bad_email_weak = check_signup("fake", "invalid", "abcdef")
 
-            # Admin update: missing localId must fail with MISSING_LOCAL_ID before policy check;
-            # with localId, enforced policy must refuse before account lookup.
-            st_no_lid, b_no_lid = http_json(
-                port, "POST", f"/identitytoolkit.googleapis.com/v1/projects/{PROJECT}/accounts:update",
-                {"password": "abcdef"}, headers=owner_hdr,
-            )
-            admin_upd_no_lid = (st_no_lid, b_no_lid.get("error", {}).get("message", "") if isinstance(b_no_lid, dict) else b_no_lid)
-            st_with_lid, b_with_lid = http_json(
-                port, "POST", f"/identitytoolkit.googleapis.com/v1/projects/{PROJECT}/accounts:update",
-                {"localId": "nonexistent-uid", "password": "abcdef"}, headers=owner_hdr,
-            )
-            admin_upd_with_lid = (st_with_lid, b_with_lid.get("error", {}).get("message", "") if isinstance(b_with_lid, dict) else b_with_lid)
+            # Admin update: missing/empty localId and localId+idToken combinations must match Rust's target-selection order.
+            def check_admin_upd(payload):
+                st, body = http_json(
+                    port, "POST", f"/identitytoolkit.googleapis.com/v1/projects/{PROJECT}/accounts:update",
+                    payload, headers=owner_hdr,
+                )
+                return st, body.get("error", {}).get("message", "") if isinstance(body, dict) else body
+
+            admin_upd_no_lid = check_admin_upd({"password": "abcdef"})
+            admin_upd_empty_lid = check_admin_upd({"localId": "", "password": "abcdef"})
+            admin_upd_with_lid = check_admin_upd({"localId": "nonexistent-uid", "password": "abcdef"})
+            admin_upd_lid_and_tok = check_admin_upd({"localId": "nonexistent-uid", "idToken": "invalid", "password": "abcdef"})
+            admin_upd_empty_lid_tok = check_admin_upd({"localId": "", "idToken": "invalid", "password": "abcdef"})
 
             # Password reset: short (<6) and policy-violating passwords must be refused without consuming OOB code.
             oob_send_st, _ = http_json(
@@ -178,7 +179,10 @@ def probe_row(binary, row, workdir):
                 "strong_def": strong_def,
                 "bad_email_weak": bad_email_weak,
                 "admin_upd_no_lid": admin_upd_no_lid,
+                "admin_upd_empty_lid": admin_upd_empty_lid,
                 "admin_upd_with_lid": admin_upd_with_lid,
+                "admin_upd_lid_and_tok": admin_upd_lid_and_tok,
+                "admin_upd_empty_lid_tok": admin_upd_empty_lid_tok,
                 "reset_tiny": reset_tiny,
                 "reset_weak": reset_weak,
                 "reset_strong": reset_strong,
