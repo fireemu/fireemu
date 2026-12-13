@@ -25,6 +25,7 @@ struct femu_product_conn {
   uint64_t idle_since_ms;     /* HTTP/1: when the connection last had no request in progress */
   uint64_t request_since_ms;  /* HTTP/1: when the request being read began arriving (0 = none) */
   uint64_t hold_deadline_ms;  /* HELD: when `on_hold_expired` runs */
+  uint64_t close_started_ms;
   uint64_t last_rx_ms;        /* WEBSOCKET: the last byte received */
   femu_stream_owned_body_t body;
   femu_stream_queue_t stream;
@@ -521,12 +522,21 @@ bool femu_product_ws_send(femu_server_t *srv, femu_conn_ref_t conn, uint8_t opco
   return c->active;
 }
 
+static void ws_drain_and_end(femu_server_t *srv, femu_conn_t *c) {
+  c->product->close_started_ms = product_now_ms();
+  c->close_after_write = true;
+  femu_server_flush_conn(srv, c);
+}
+
+void femu_product_ws_finish(femu_server_t *srv, femu_conn_ref_t conn) {
+  femu_conn_t *c = conn_of(srv, conn);
+  if (c && c->product->mode == FEMU_PRODUCT_CONN_WEBSOCKET && !c->close_after_write) ws_drain_and_end(srv, c);
+}
+
 static void ws_send_close_and_end(femu_server_t *srv, femu_conn_t *c, uint16_t code) {
   uint8_t body[2] = {(uint8_t)(code >> 8U), (uint8_t)code};
   (void)ws_write_frame(srv, c, FEMU_WS_OP_CLOSE, femu_slice_from_bytes(body, code != 0U ? 2U : 0U));
-  if (!c->active) return;
-  c->close_after_write = true;
-  femu_server_flush_conn(srv, c);
+  if (c->active) ws_drain_and_end(srv, c);
 }
 
 bool femu_product_ws_close(femu_server_t *srv, femu_conn_ref_t conn, uint16_t code) {
@@ -825,9 +835,14 @@ void femu_product_port_tick(femu_server_t *srv) {
   uint64_t now = product_now_ms();
   for (size_t i = 0U; i < srv->max_conns && !srv->stop_requested; i++) {
     femu_conn_t *c = &srv->conns[i];
-    if (!c->active || c->product == NULL || c->close_after_write) continue;
+    if (!c->active || c->product == NULL) continue;
     struct femu_product_conn *pc = c->product;
     const femu_product_ops_t *ops = port_ops(srv, c);
+    if (c->close_after_write) {
+      if (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET && now >= pc->close_started_ms &&
+          now - pc->close_started_ms >= ops_ws_idle(ops)) femu_server_close_conn(srv, c);
+      continue;
+    }
     if (pc->mode == FEMU_PRODUCT_CONN_HTTP1) {
       /* Slowloris: a request head or body that does not finish, or a connection that sends nothing, in time. */
       uint64_t since = pc->request_since_ms != 0ULL ? pc->request_since_ms : pc->idle_since_ms;

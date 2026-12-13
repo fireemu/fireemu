@@ -153,6 +153,8 @@ bool femu_product_ws_accept(femu_server_t *srv, femu_conn_ref_t conn, const femu
 bool femu_product_ws_send(femu_server_t *srv, femu_conn_ref_t conn, uint8_t opcode, femu_slice_t payload);
 /* Sends a close frame with `code` (0 = none) and closes once it is written. */
 bool femu_product_ws_close(femu_server_t *srv, femu_conn_ref_t conn, uint16_t code);
+/* Drain queued application frames without appending a Close frame. */
+void femu_product_ws_finish(femu_server_t *srv, femu_conn_ref_t conn);
 
 /* --- The connection --- */
 

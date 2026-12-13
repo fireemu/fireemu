@@ -304,6 +304,12 @@ static void ws_recheck(ws_t *ws, int64_t now) {
   }
 }
 
+static void ws_rules_loaded(femu_rtdb_db_t *db, femu_slice_t ns) {
+  /* Direct loads have no clock argument. Use the last observed database time. */
+  rest_call_t call = {.db = db, .ns = ns, .now_ms = db->last_now_ms};
+  observe_read_permissions(&call);
+}
+
 static void ws_read(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *body, bool get, bool remove) {
   const ws_json_t *tag = get ? NULL : ws_get(body, "t"), *q = ws_get(body, "q"), *h = ws_get(body, "h");
   if (tag && (!ws_integer(tag) || tag->number.i < INT32_MIN || tag->number.i > INT32_MAX)) {
@@ -356,7 +362,7 @@ static void ws_read(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *bod
     return;
   }
   ws_listen_t *sub = calloc(1, sizeof(*sub));
-  if (!sub || (filtered && !(sub->filter = femu_rtdb_sse_query_copy(&query)))) {
+  if (!sub || (filtered && !(sub->filter = femu_rtdb_query_copy_bounded(&query, FEMU_RTDB_WS_LIMIT)))) {
     free(sub);
     ws->failed = true;
     return;
@@ -620,7 +626,10 @@ static void ws_notify(const rest_call_t *call, const ws_path_t *base, const ws_p
         else if (femu_rtdb_path_contains(loc, p)) inside[n++] = p;
       }
       if (snapshot) {
-        ws_push(ws, sub, loc, 'd', ws_view(after, loc, sub->window ? &sub->filter->query : NULL, &arena, NULL, false));
+        bool direct_priority = !paths && !sub->window && femu_rtdb_path_is_priority(loc) && femu_rtdb_path_equal(loc, base);
+        const ws_json_t *value = direct_priority ? ws_value(after, loc, &arena)
+                                                 : ws_view(after, loc, sub->window ? &sub->filter->query : NULL, &arena, NULL, false);
+        ws_push(ws, sub, loc, 'd', value);
       } else if (n && sub->window) {
         ws_window(ws, sub, base, inside, n, paths != NULL, before, after, &arena);
       } else if (n && !paths) {
@@ -685,6 +694,11 @@ static void ws_auth(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *bod
     verify.arena = &identity;
     bool oom = false;
     valid = token_names_user(&verify, femu_slice_from_bytes(cred->text, cred->text_len), &auth, &oom);
+    if (oom) {
+      femu_arena_destroy(&identity);
+      ws->failed = true;
+      return;
+    }
     if (valid) access = FEMU_RTDB_ACCESS_USER;
   }
   if (valid || strict || admin) {
@@ -732,7 +746,7 @@ static void ws_put(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *valu
       call->observer->committed_set(call->observer->ctx, ws->ns, &call->path, &before, tree, false);
     const ws_json_t *answer = &ws_ok;
     if (hash && femu_rtdb_json_wire(tree, &call->path, call->arena, &answer) != FEMU_RTDB_OK) ws->failed = true;
-    else ws_answer(ws, r, "ok", answer);
+    else if (!ws->failed) ws_answer(ws, r, "ok", answer);
   } else if (err == FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE) {
     ws_error(ws, r, "invalid_parameters", "could not set priority on non-existent node");
   } else ws_malformed(ws);
@@ -1061,6 +1075,7 @@ ws_t *femu_rtdb_ws_open(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t host, 
     free(ws);
     return NULL;
   }
+  db->last_now_ms = now;
   ws->db = db;
   ws->send = send;
   ws->ctx = ctx;
@@ -1082,9 +1097,10 @@ ws_t *femu_rtdb_ws_open(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t host, 
 
 int femu_rtdb_ws_receive(ws_t *ws, femu_slice_t frame, int64_t now, const femu_rtdb_rest_observer_t *observer) {
   if (ws->failed) return -1;
+  ws->db->last_now_ms = now;
   if (frame.len > FEMU_RTDB_WS_LIMIT || !femu_rtdb_ws_fits((uint32_t)ws->joined.len, (uint32_t)frame.len)) return 1009;
   if (ws->remaining) {
-    if (frame.len && !femu_rtdb_text_append(&ws->joined, frame.ptr, frame.len)) return 1009;
+    if (frame.len && !femu_rtdb_text_append(&ws->joined, frame.ptr, frame.len)) return -1;
     if (--ws->remaining) return 0;
     frame = femu_slice_from_bytes(ws->joined.bytes, ws->joined.len);
   } else if (frame.len && frame.len <= 6) {
@@ -1097,13 +1113,14 @@ int femu_rtdb_ws_receive(ws_t *ws, femu_slice_t frame, int64_t now, const femu_r
     }
   }
   femu_arena_t arena;
-  if (!femu_arena_init_bounded(&arena, 0U, ws->db->options.arena_max_bytes)) return 1009;
+  if (!femu_arena_init_bounded(&arena, 0U, ws->db->options.arena_max_bytes)) return -1;
   rest_call_t call = ws_call(ws, &arena, now);
   call.observer = observer;
   femu_rtdb_json_read_opts_t opts = {.lone = FEMU_RTDB_JSON_LONE_FRAME, .lone_with = '?', .record_keys = true};
   femu_rtdb_json_read_t read;
-  if (!frame.len || femu_rtdb_json_read(frame.ptr, frame.len, &opts, &arena, &read) != FEMU_RTDB_JSON_READ_OK ||
-      (read.replaced && ws->db->options.core.production_shapes)) ws_malformed(ws);
+  femu_rtdb_json_read_err_t err = frame.len ? femu_rtdb_json_read(frame.ptr, frame.len, &opts, &arena, &read) : FEMU_RTDB_JSON_READ_SYNTAX;
+  if (err == FEMU_RTDB_JSON_READ_OOM) ws->failed = true;
+  else if (err != FEMU_RTDB_JSON_READ_OK || (read.replaced && ws->db->options.core.production_shapes)) ws_malformed(ws);
   else ws_dispatch(ws, &call, &read);
   femu_arena_destroy(&arena);
   femu_rtdb_text_free(&ws->joined);
@@ -1146,13 +1163,16 @@ static void ws_apply_pending(ws_t *ws, rest_call_t *call) {
 
 void femu_rtdb_ws_disconnect(ws_t *ws, int64_t now, const femu_rtdb_rest_observer_t *observer) {
   if (!ws) return;
+  ws->db->last_now_ms = now;
   ws_t **link = &ws->db->sockets;
   while (*link && *link != ws) link = &(*link)->next;
   if (*link) *link = ws->next;
   ws->failed = true;
   while (ws->listens) ws_remove(&ws->listens);
+  /* Use an unbounded growable arena so multiple individually acked o/om ops never fail the per-request arena cap
+   * and still apply atomically in one merged patch matching Rust on_disconnect.rs. */
   femu_arena_t arena;
-  if (ws->pending && femu_arena_init_bounded(&arena, 0, ws->db->options.arena_max_bytes)) {
+  if (ws->pending && femu_arena_init(&arena, 65536U)) {
     rest_call_t call = ws_call(ws, &arena, now);
     call.observer = observer;
     ws_apply_pending(ws, &call);

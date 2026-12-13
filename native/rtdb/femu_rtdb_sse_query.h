@@ -22,14 +22,14 @@ static inline size_t femu_rtdb_sse_bound_key_len(const femu_rtdb_bound_t *bound)
 }
 
 /* Copy only the scalar fields validated by the query planner. The two descriptors may share request storage. */
-static inline femu_rtdb_sse_query_t *femu_rtdb_sse_query_copy(const femu_rtdb_query_t *query) {
+static inline femu_rtdb_sse_query_t *femu_rtdb_query_copy_bounded(const femu_rtdb_query_t *query, size_t limit) {
   const femu_rtdb_bound_t *bounds[] = {&query->start, &query->end};
   size_t size = sizeof(femu_rtdb_sse_query_t);
   for (size_t i = 0U; i < 2U; i++) {
     if (!bounds[i]->present) continue;
     size_t text_len = femu_rtdb_sse_bound_text_len(bounds[i]);
     size_t key_len = femu_rtdb_sse_bound_key_len(bounds[i]);
-    if (text_len > FEMU_HTTP1_MAX_HEADER_BYTES || key_len > FEMU_HTTP1_MAX_HEADER_BYTES ||
+    if (text_len > limit || key_len > limit ||
         text_len > SIZE_MAX - size || key_len > SIZE_MAX - size - text_len) return NULL;
     size += text_len + key_len;
   }
@@ -60,6 +60,10 @@ static inline femu_rtdb_sse_query_t *femu_rtdb_sse_query_copy(const femu_rtdb_qu
     next += key_len;
   }
   return owned;
+}
+
+static inline femu_rtdb_sse_query_t *femu_rtdb_sse_query_copy(const femu_rtdb_query_t *query) {
+  return femu_rtdb_query_copy_bounded(query, FEMU_HTTP1_MAX_HEADER_BYTES);
 }
 
 #endif

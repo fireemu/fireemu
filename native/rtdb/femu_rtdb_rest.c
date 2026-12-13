@@ -94,6 +94,7 @@ struct femu_rtdb_db {
   femu_rtdb_push_id_gen_t sessions;
   uint64_t clients, errors;
   femu_rtdb_ws_t *sockets;
+  int64_t last_now_ms;
   /* Sorted by the bytes of the name. */
   rest_namespace_t **namespaces;
   size_t namespace_count;
@@ -221,6 +222,8 @@ static femu_rtdb_tree_t *namespace_tree(femu_rtdb_db_t *db, femu_slice_t ns) {
   return &made->tree;
 }
 
+static void ws_rules_loaded(femu_rtdb_db_t *db, femu_slice_t ns);
+
 bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t text, char **detail, size_t *detail_len) {
   uint8_t checked[FEMU_RTDB_NAMESPACE_MAX_BYTES];
   size_t checked_len = 0U;
@@ -231,7 +234,9 @@ bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t t
       checked_len != ns.len || (ns.len > 0U && memcmp(checked, ns.ptr, ns.len) != 0)) {
     return false;
   }
-  return femu_rtdb_rules_store_set(db->loaded, ns, text.ptr, text.len, detail, detail_len) == FEMU_RTDB_RULES_SET_OK;
+  if (femu_rtdb_rules_store_set(db->loaded, ns, text.ptr, text.len, detail, detail_len) != FEMU_RTDB_RULES_SET_OK) return false;
+  ws_rules_loaded(db, ns);
+  return true;
 }
 
 bool femu_rtdb_db_declare_index(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path, femu_slice_t spec) {
@@ -2049,6 +2054,7 @@ void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_
   call.response = response;
   call.observer = observer;
   call.arena = &arena;
+  db->last_now_ms = now_ms;
   call.now_ms = now_ms;
   size_t path_len = 0U;
   while (path_len < request->target.len && request->target.ptr[path_len] != (uint8_t)'?') path_len++;

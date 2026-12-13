@@ -571,7 +571,7 @@ static void rtdb_on_message(femu_server_t *srv, void *ctx, femu_conn_ref_t conn,
   femu_rtdb_rest_observer_t observer = rtdb_observer(&obs);
   server->dispatching = true;
   int code = femu_rtdb_ws_receive(socket->ws, payload, obs.now_ms, &observer);
-  if (code < 0) (void)femu_product_close(srv, conn);
+  if (code < 0) femu_product_ws_finish(srv, conn);
   else if (code > 0) (void)femu_product_ws_close(srv, conn, (uint16_t)code);
   server->dispatching = false;
   rtdb_drain_closed(server);
@@ -602,7 +602,7 @@ static femu_product_verdict_t rtdb_upgrade(rtdb_server_t *server, femu_conn_ref_
   if (!v5) {
     const char *shutdown = "{\"t\":\"c\",\"d\":{\"t\":\"s\",\"d\":\"Version error. Please make sure you are using the latest Firebase library\"}}";
     (void)femu_product_ws_send(srv, conn, FEMU_WS_OP_TEXT, femu_slice_from_cstr(shutdown));
-    (void)femu_product_close(srv, conn);
+    femu_product_ws_finish(srv, conn);
     return FEMU_PRODUCT_UPGRADED;
   }
   rtdb_socket_t *socket = calloc(1, sizeof(*socket));
