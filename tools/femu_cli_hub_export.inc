@@ -128,6 +128,10 @@ static bool hub_section(hub_stage_t *stage, int root, femu_slice_t db, const fem
   return ok;
 }
 
+static int hub_database_cmp(const void *a, const void *b) {
+  return femu_slice_cmp(*(const femu_slice_t *)a, *(const femu_slice_t *)b);
+}
+
 static bool hub_firestore(hub_stage_t *stage, int root, femu_server_t *srv, femu_ps_jv_t *named) {
   const femu_cow_btree_t *tree = srv->services.firestore_store;
   stage->capacity = tree->entry_count;
@@ -140,17 +144,29 @@ static bool hub_firestore(hub_stage_t *stage, int root, femu_server_t *srv, femu
   __int128 time = femu_i128_to_native(srv->clock.now) / 1000;
   uint64_t micros = time > 0 && time <= UINT64_MAX ? (uint64_t)time : 0;
   femu_slice_t def = femu_slice_from_cstr("(default)");
-  bool wrote_default = false;
-  for (size_t i = 0; i < stage->count;) {
-    femu_slice_t db = stage->docs[i].database;
-    size_t end = i + 1;
-    while (end < stage->count && femu_slice_eq(stage->docs[end].database, db)) ++end;
-    bool primary = femu_slice_eq(db, def);
-    if (!hub_section(stage, root, db, stage->docs + i, end - i, micros, primary ? NULL : named)) return false;
-    wrote_default |= primary;
-    i = end;
+  size_t cursor = 0;
+  femu_slice_t db;
+  while (femu_fs_admin_next_database(&srv->services, &cursor, &db)) {}
+  femu_slice_t *names = femu_arena_calloc(&stage->arena, cursor + stage->count + 1, sizeof(*names));
+  if (!names) return false;
+  size_t count = 0;
+  names[count++] = def;
+  cursor = 0;
+  while (femu_fs_admin_next_database(&srv->services, &cursor, &db)) names[count++] = db;
+  for (size_t i = 0; i < stage->count; ++i)
+    if (!i || !femu_slice_eq(stage->docs[i].database, stage->docs[i - 1].database))
+      names[count++] = stage->docs[i].database;
+  qsort(names, count, sizeof(*names), hub_database_cmp);
+  size_t doc = 0;
+  for (size_t i = 0; i < count; ++i) {
+    db = names[i];
+    if (i && femu_slice_eq(db, names[i - 1])) continue;
+    size_t start = doc;
+    while (doc < stage->count && femu_slice_eq(stage->docs[doc].database, db)) ++doc;
+    if (!hub_section(stage, root, db, start == doc ? NULL : stage->docs + start, doc - start, micros,
+                     femu_slice_eq(db, def) ? NULL : named)) return false;
   }
-  return wrote_default || hub_section(stage, root, def, NULL, 0, micros, NULL);
+  return true;
 }
 
 static bool hub_database(hub_stage_t *stage, int dir, const femu_rtdb_db_t *db) {
@@ -409,6 +425,10 @@ static const char *hub_write_suite(int root, void *ctx) {
 
 static const char *hub_export(femu_server_t *srv, const char *path, femu_hub_omissions_t *lost) {
   artifact_destination_t target = {.parent = -1};
+  if (!srv->auth_disabled) target.sections |= ART_AUTH;
+  if (srv->bound_firestore_port) target.sections |= ART_FIRESTORE;
+  if (!srv->services.storage_disabled) target.sections |= ART_STORAGE;
+  if (srv->bound_product_port[FEMU_PRODUCT_DATABASE]) target.sections |= ART_DATABASE;
   hub_export_ctx_t ctx = {srv, lost};
   const char *error;
   if (artifact_prepare_destination(&target, path)) error = artifact_publish(&target, hub_write_suite, &ctx);

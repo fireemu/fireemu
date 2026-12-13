@@ -228,6 +228,13 @@ static void fsa_op_free(fsa_op_t *op) {
   op->current = NULL;
 }
 
+bool femu_fs_admin_next_database(const femu_services_t *svc, size_t *cursor, femu_slice_t *database) {
+  const femu_fs_admin_t *admin = svc->fs_admin;
+  if (!admin || *cursor >= admin->db_count) return false;
+  *database = femu_slice_from_cstr(admin->dbs[(*cursor)++].database);
+  return true;
+}
+
 const femu_fs_ttl_catalog_t *femu_fs_admin_ttl_catalogs(const femu_services_t *svc) {
   return svc->fs_admin ? svc->fs_admin->ttl : NULL;
 }
@@ -2933,6 +2940,7 @@ static char *fsa_strdup_cstr(const char *s, size_t n);
 
 static bool fsa_ttl_set(femu_fs_ttl_catalog_t *catalog, femu_slice_t group, femu_slice_t field,
                         const char *offset, bool enable) {
+  if (fsa_eq("__name__", field)) return false;
   size_t i = 0;
   while (i < catalog->count && femu_slice_cmp(femu_slice_from_cstr(catalog->fields[i].group), group) < 0) ++i;
   femu_fs_ttl_field_t *item = &catalog->fields[i];
@@ -2984,6 +2992,7 @@ static bool fsa_patch_ttl(fsa_ctx_t *c, femu_slice_t project, femu_slice_t datab
     return fsa_error(&c->r, "INVALID_ARGUMENT", "Invalid TTL field or mask");
   if (!fsa_get(c->svc, c->a, project, database)) return fsa_missing_database(c, project, database);
   const femu_json_val_t *ttl = femu_json_object_get(c->body, femu_slice_from_cstr("ttlConfig"));
+  if (ttl && ttl->kind == FEMU_JSON_NULL) ttl = NULL;
   if (ttl && ttl->kind != FEMU_JSON_OBJECT) return fsa_error(&c->r, "INVALID_ARGUMENT", "Invalid TTL configuration");
   const femu_json_val_t *offset = ttl ? femu_json_object_get(ttl, femu_slice_from_cstr("expirationOffset")) : NULL;
   char duration[16] = "";

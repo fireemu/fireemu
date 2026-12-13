@@ -13,6 +13,7 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+from cli_auth_file_roundtrip import running
 from config_show_functions import RUNNER, config_row, http_function
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/daemon_hub.tsv"
@@ -159,13 +160,13 @@ def exercise(binary, reference, mode, ui, origin, port):
             results.append(call("OPTIONS", path, preflight))
             results.append(call("PUT", path, dict(token, Origin="http://localhost", **{"Sec-Fetch-Site": "cross-site"})))
             if mode == "suite":
-                def seed(name, method, path, body):
+                def seed(name, method, path, body, expected=200):
                     item = entries[name]
                     conn = http.client.HTTPConnection(item["host"], item["port"], timeout=5)
                     try:
                         conn.request(method, path, body, {"Authorization": "Bearer owner", "Content-Type": "application/json"})
                         response = conn.getresponse()
-                        assert response.status == 200, (name, response.status, response.read())
+                        assert response.status == expected, (name, response.status, response.read())
                     finally:
                         conn.close()
 
@@ -178,6 +179,8 @@ def exercise(binary, reference, mode, ui, origin, port):
                      b'{"fields":{"value":{"integerValue":"42"}}}')
                 seed("firestore", "POST", f"/v1/projects/{PROJECT}/databases?databaseId=other",
                      b'{"locationId":"nam5","type":"FIRESTORE_NATIVE"}')
+                seed("firestore", "POST", f"/v1/projects/{PROJECT}/databases?databaseId=emptydb",
+                     b'{"locationId":"nam5","type":"FIRESTORE_NATIVE"}')
                 seed("firestore", "PATCH", f"/v1/projects/{PROJECT}/databases/(default)/collectionGroups/logs/fields/end?updateMask=ttlConfig",
                      b'{"ttlConfig":{}}')
                 seed("firestore", "PATCH", f"/v1/projects/{PROJECT}/databases/other/documents/items/two",
@@ -188,6 +191,10 @@ def exercise(binary, reference, mode, ui, origin, port):
                 results.append(result)
                 directory = root / "suite"
                 results.append(json.loads((directory / "firebase-export-metadata.json").read_text()))
+                databases = results[-1]["fireemu"]["firestoreDatabases"]
+                assert [entry["database"] for entry in databases] == ["emptydb", "other"]
+                assert (directory / databases[0]["metadata_file"]).is_file()
+                assert (directory / databases[0]["path"] / "all_namespaces/all_kinds/output-0").read_bytes() == b""
                 assert (directory / "firestore_export/all_namespaces/all_kinds/output-0").stat().st_size > 0
                 assert [f.read_bytes() for f in (directory / "storage_export/blobs").iterdir()] == [b"content"]
                 assert json.loads((directory / f"database_export/{PROJECT}.json").read_text()) == {"item": 42}
@@ -198,6 +205,9 @@ def exercise(binary, reference, mode, ui, origin, port):
                 assert b"dev~" + PROJECT.encode() in named and b"two" in named and b"other" not in named
                 seed("firestore", "PATCH", f"/v1/projects/{PROJECT}/databases/other/collectionGroups/logs/fields/end?updateMask=ttlConfig",
                      b'{"ttlConfig":{"expirationOffset":"60s"}}')
+                fields = f"/v1/projects/{PROJECT}/databases/(default)/collectionGroups/logs/fields"
+                seed("firestore", "PATCH", fields + "/end?updateMask=ttlConfig", b'{"ttlConfig":null}')
+                seed("firestore", "PATCH", fields + "/__name__?updateMask=ttlConfig", b'{"ttlConfig":{}}', 400)
                 seed("database", "PUT", f"/item.json?ns={PROJECT}", b"43")
                 (directory / "keep").mkdir()
                 (directory / "keep/file").write_text("mine")
@@ -205,6 +215,8 @@ def exercise(binary, reference, mode, ui, origin, port):
                 assert second == result, second
                 policies = json.loads((directory / "fireemu-firestore-field-config.json").read_text())
                 assert policies["version"] == 2
+                assert all(field["field"] != "end" for db in policies["databases"] if db["database"] == "(default)"
+                           for field in db["ttlFields"])
                 results.append(policies)
                 assert (directory / "keep/file").read_text() == "mine"
                 assert json.loads((directory / f"database_export/{PROJECT}.json").read_text()) == {"item": 43}
@@ -218,10 +230,28 @@ def exercise(binary, reference, mode, ui, origin, port):
                 results.append(call("POST", "/_admin/export", token, '{"path":"out"}'))
                 assert (root / "out/firebase-export-metadata.json").is_file()
                 (root / "out/keep").write_text("mine")
+                if not reference:
+                    (root / "out/storage_export").write_text("user data")
                 boundary = '{"path":"out"}'.ljust(65536)
                 reply = call("POST", "/_admin/export", token, boundary)
                 assert reply[0] == 200, reply
                 assert (root / "out/keep").read_text() == "mine"
+                if not reference:
+                    assert (root / "out/storage_export").read_text() == "user data"
+                    long_path = "x" * 6000
+                    failure = call("POST", "/_admin/export", token, json.dumps({"path": long_path}))
+                    assert failure[0] == 500 and long_path + ": cannot prepare" in failure[1]["message"]
+                (root / "private").mkdir()
+                (root / "alias").symlink_to("private")
+                assert call("POST", "/_admin/export", token, '{"path":"alias/ok"}')[0] == 200
+                (root / "dangling").symlink_to("missing")
+                assert call("POST", "/_admin/export", token, '{"path":"dangling/refused"}')[0] == 500
+                assert not (root / "missing").exists()
+                (root / "shared").mkdir()
+                (root / "shared/alias").symlink_to("../private")
+                (root / "shared").chmod(0o777)
+                assert call("POST", "/_admin/export", token, '{"path":"shared/alias/refused"}')[0] == 500
+                assert not (root / "private/refused").exists()
                 for extra, status in [(token, 413), ({}, 403), (dict(token, Origin="https://example.org"), 403)]:
                     for framing in [{"Content-Length": "65537"}, {"Content-Length": "20000000"}, {"Transfer-Encoding": "chunked"}]:
                         reply = call("POST", "/_admin/export", {**extra, **framing, "Expect": "100-continue"})
@@ -257,9 +287,38 @@ def exercise(binary, reference, mode, ui, origin, port):
                 assert not locator.exists(), "locator survived shutdown"
 
 
+def auth_exit_export(binary):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        config = root / "settings.json"
+        config.write_text('{"schemaVersion":1}')
+        flags = ["--export-on-exit", "snapshot", "--hub-port", "0"]
+        with running(binary, False, config, flags, None):
+            pass
+        user_file = root / "snapshot/storage_export"
+        user_file.write_text("preserved")
+        with running(binary, False, config, flags, None):
+            pass
+        assert user_file.read_text() == "preserved"
+
+
+def invalid_ttl_config(binary):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "settings.json").write_text('{"schemaVersion":1,"firestore":{"indexFile":"indexes.json"}}')
+        (root / "indexes.json").write_text(json.dumps({"indexes": [], "fieldOverrides": [
+            {"collectionGroup": "items", "fieldPath": "__name__", "ttl": True, "indexes": []}]}))
+        result = subprocess.run([binary, "up", "--project", PROJECT, "--config", "settings.json", "--only", "firestore",
+                                 "--owner-stdin", "--firestore-port", "0", "--hub-port", "0"], cwd=root,
+                                input=b"", capture_output=True, timeout=10)
+        assert result.returncode == 2 and b"invalid or conflicting TTL policy" in result.stderr, result
+
+
 def main():
     binaries = [Path(arg).resolve() for arg in sys.argv[1:]]
     config_cases(binaries)
+    auth_exit_export(binaries[0])
+    invalid_ttl_config(binaries[0])
     with TABLE.open() as table:
         cases = list(csv.reader(table, delimiter="\t"))[1:]
     for mode, ui, origin in cases + [(name, "0", "absent") for name in ("daemon", "functions", "export", "suite", "stale", "replace", "corrupt", "empty", "live")]:

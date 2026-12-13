@@ -171,6 +171,7 @@ typedef struct femu_fs_ttl_catalog {
   struct femu_fs_ttl_catalog *next;
 } femu_fs_ttl_catalog_t;
 
+bool femu_fs_admin_next_database(const femu_services_t *svc, size_t *cursor, femu_slice_t *database);
 const femu_fs_ttl_catalog_t *femu_fs_admin_ttl_catalogs(const femu_services_t *svc);
 
 /* Loads the composite indexes of a `firestore.indexes.json` (`text`, named `path` in messages) as the configured

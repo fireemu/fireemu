@@ -291,9 +291,11 @@ static uint16_t run_export(femu_server_t *srv, const femu_http1_req_t *req, femu
         status = 200;
         export_report(srv, out, lost);
       } else {
-        char text[4608];
-        snprintf(text, sizeof(text), "export: %s: %s", dest, why);
-        message(out, false, text);
+        size_t capacity = sizeof("export: : ") + s.len + strlen(why);
+        char *text = malloc(capacity);
+        if (text) snprintf(text, capacity, "export: %s: %s", dest, why);
+        message(out, false, text ? text : why);
+        free(text);
       }
       free(dest);
     }
