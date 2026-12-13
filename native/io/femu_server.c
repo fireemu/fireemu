@@ -1915,6 +1915,11 @@ static bool prepare_data_request(femu_server_t *srv, femu_conn_t *c, const femu_
   return true;
 }
 
+static femu_i128_t server_auth_now(void *ctx) {
+  femu_server_t *srv = (femu_server_t *)ctx;
+  return femu_vclock_sample(&srv->clock, os_monotonic_ns());
+}
+
 static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
   bool ka = req->keep_alive;
   if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
@@ -2059,6 +2064,8 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     c->paused_reentrant = true;
     tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &c->tx_wait_owner, &c->tx_wait_deadline_ms, &c->tx_wait_virtual_start);
     srv->services.auth_clock_frozen = !srv->clock.following;
+    srv->services.auth_now_fn = server_auth_now;
+    srv->services.auth_now_ctx = srv;
     {
       struct sockaddr_storage ss;
       socklen_t sslen = sizeof(ss);

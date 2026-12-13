@@ -376,8 +376,23 @@ typedef struct {
   char project[128];
   char peer_ip[64];
   uint64_t committed;
+  uint64_t reserved;
   uint64_t observed_over_limit;
 } femu_auth_quota_bucket_t;
+
+typedef struct femu_auth_quota_res {
+  struct femu_auth_quota_res *outer;
+  bool active;
+  bool tracked;
+  bool committed;
+  bool would_exceed;
+  uint8_t mode;
+  uint64_t limit;
+  uint64_t generation;
+  femu_i128_t window_start;
+  char project[128];
+  char peer_ip[64];
+} femu_auth_quota_res_t;
 
 typedef struct {
   uint8_t observed_limit_warnings[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
@@ -390,11 +405,10 @@ typedef struct {
   femu_auth_quota_bucket_t *auth_quota_buckets;
   size_t auth_quota_bucket_count;
   size_t auth_quota_bucket_cap;
-  bool auth_quota_pending;
-  femu_i128_t auth_quota_pending_window;
-  char auth_quota_pending_project[128];
-  char auth_quota_pending_peer[64];
-  bool auth_quota_pending_would_exceed;
+  uint64_t auth_quota_generation;
+  femu_auth_quota_res_t *auth_quota_res;
+  femu_i128_t (*auth_now_fn)(void *ctx);
+  void *auth_now_ctx;
   femu_cow_btree_t auth_store;       /* Users indexed by `"uid/..."`, `"email/..."`, `"phone/..."`, `"idp/..."`, `"oob/..."`, `"vcode/..."` */
   bool auth_named_project_active;    /* True while `auth_project_enter` has swapped in a non-default project store. */
   femu_slice_t auth_active_project;  /* Active project ID during an Auth request (default or named). */
@@ -575,6 +589,7 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_csprng_fn_t rng_fn);
 bool femu_services_init(femu_services_t *svc, femu_cow_btree_t *firestore_store);
 void femu_services_destroy(femu_services_t *svc);
+void femu_services_auth_quota_drop_project(femu_services_t *svc, femu_slice_t project);
 
 /* Trusted daemon lifecycle entry points for the ordinary Auth export subset. Errors never include account values. */
 typedef struct femu_auth_artifact_project femu_auth_artifact_project_t;

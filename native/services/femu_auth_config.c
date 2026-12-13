@@ -2402,13 +2402,26 @@ bool auth_config_load_signup_quota(const femu_services_t *svc, femu_arena_t *are
         qn = qn * 10ULL + d;
       }
     }
-    if (q_ok && js != NULL && js->kind == FEMU_JSON_STRING &&
-        femu_parse_rfc3339(js->u.str_val, &st, &at) == FEMU_CLOCK_OK &&
-        cfg_parse_duration_i128(jd, &dur)) {
-      out->has_temporary = true;
-      out->temp_quota = qn;
-      out->temp_start = st;
-      out->temp_duration = dur;
+    if (q_ok && cfg_parse_duration_i128(jd, &dur)) {
+      const femu_json_val_t *jsec = cj_get(tq, "_startSec");
+      const femu_json_val_t *jnanos = cj_get(tq, "_startNanos");
+      bool start_ok = false;
+      if (jsec != NULL && jsec->kind == FEMU_JSON_INT64 &&
+          jnanos != NULL && jnanos->kind == FEMU_JSON_INT64 &&
+          jnanos->u.int64_val >= 0 && jnanos->u.int64_val < 1000000000LL) {
+        __int128 s_ns = (__int128)jsec->u.int64_val * 1000000000 + (__int128)jnanos->u.int64_val;
+        st = (femu_i128_t){.hi = (int64_t)((unsigned __int128)s_ns >> 64), .lo = (uint64_t)(unsigned __int128)s_ns};
+        start_ok = true;
+      } else if (js != NULL && js->kind == FEMU_JSON_STRING &&
+                 femu_parse_rfc3339(js->u.str_val, &st, &at) == FEMU_CLOCK_OK) {
+        start_ok = true;
+      }
+      if (start_ok) {
+        out->has_temporary = true;
+        out->temp_quota = qn;
+        out->temp_start = st;
+        out->temp_duration = dur;
+      }
     }
   }
   return true;
@@ -3982,7 +3995,10 @@ static bool cfg_admin_patch(femu_services_t *svc,
     next = cj_setc(arena, next, "permissions", cj_setc(arena, p, "disabledUserDeletion", cj_bool(arena, deletion_off)));
   }
   if (next != NULL && policy_changed) next = cj_setc(arena, next, "passwordPolicyConfig", policy.configured ? cfg_policy_json(arena, &policy) : NULL);
-  if (next != NULL && quota_changed) next = cj_setc(arena, next, "quotaSimulation", cfg_quota_sim_json(arena, &sim));
+  if (next != NULL && quota_changed) {
+    next = cj_setc(arena, next, "quotaSimulation", cfg_quota_sim_json(arena, &sim));
+    svc->auth_quota_generation++;
+  }
   bool temp_quota_masked = false;
   for (size_t i = 0U; i < count; i++) {
     if (cfg_is(fields[i], "quota") || cfg_is(fields[i], "quota.signUpQuotaConfig")) {
@@ -3994,6 +4010,7 @@ static bool cfg_admin_patch(femu_services_t *svc,
     const femu_json_val_t *next_temp = cfg_temporary_quota_from_patch(arena, body);
     if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
     next = cj_setc(arena, next, "temporaryQuota", next_temp);
+    svc->auth_quota_generation++;
   }
   if (next != NULL) next = cj_setc(arena, next, "members", members);
   femu_slice_t doc_text = cj_text(arena, next);

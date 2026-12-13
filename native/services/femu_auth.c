@@ -130,6 +130,13 @@ static bool auth_reply_identity_text(femu_arena_t *arena,
   return true;
 }
 
+static bool auth_reply_quota_unavailable(femu_arena_t *arena,
+                                         uint16_t *out_status,
+                                         const char **out_reason,
+                                         const char **out_content_type,
+                                         femu_slice_t *out_body);
+static bool auth_signup_quota_commit(femu_services_t *svc, femu_i128_t fallback_now, femu_arena_t *arena);
+
 bool auth_reply_identity_error(femu_arena_t *arena,
                                uint16_t status,
                                const char *reason,
@@ -3615,6 +3622,10 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
     femu_btree_destroy(&staged);
     return femu_services_reply_svc_err(
         FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+  }
+  if (is_new && !auth_signup_quota_commit(svc, now, arena)) {
+    femu_btree_destroy(&staged);
+    return auth_reply_quota_unavailable(arena, out_status, out_reason, out_content_type, out_body);
   }
   femu_btree_adopt_fork(&svc->auth_store, &staged);
   if (is_new) {
@@ -9323,6 +9334,21 @@ static bool auth_path_is_firestore_documents(const femu_rest_path_t *rp) {
          femu_slice_eq(rp->segments[5], femu_slice_from_cstr("documents"));
 }
 
+static bool auth_reply_quota_unavailable(femu_arena_t *arena,
+                                         uint16_t *out_status,
+                                         const char **out_reason,
+                                         const char **out_content_type,
+                                         femu_slice_t *out_body) {
+  (void)arena;
+  *out_status = 500U;
+  *out_reason = "Internal Server Error";
+  *out_content_type = "application/json";
+  *out_body = femu_slice_from_cstr(
+      "{\"error\":{\"code\":500,\"message\":\"SIGNUP_QUOTA_UNAVAILABLE\","
+      "\"errors\":[{\"message\":\"SIGNUP_QUOTA_UNAVAILABLE\",\"domain\":\"global\",\"reason\":\"backendError\"}]}}");
+  return true;
+}
+
 static femu_i128_t auth_quota_window_start(femu_i128_t now) {
   const __int128 hour_ns = (__int128)3600000000000LL;
   __int128 t = femu_i128_to_native(now);
@@ -9342,10 +9368,13 @@ static bool auth_quota_temp_active(const auth_signup_quota_cfg_t *cfg, femu_i128
   return t >= st && t < st + dur;
 }
 
-static void auth_quota_prune(femu_services_t *svc, femu_i128_t current_window) {
+static void auth_quota_prune_project(femu_services_t *svc, const char *project, femu_i128_t current_window) {
   size_t keep = 0U;
   for (size_t i = 0U; i < svc->auth_quota_bucket_count; i++) {
-    if (femu_i128_cmp(svc->auth_quota_buckets[i].window_start, current_window) >= 0) {
+    const femu_auth_quota_bucket_t *b = &svc->auth_quota_buckets[i];
+    bool drop = strcmp(b->project, project) == 0 && b->reserved == 0ULL &&
+                femu_i128_cmp(b->window_start, current_window) < 0;
+    if (!drop) {
       if (keep != i) svc->auth_quota_buckets[keep] = svc->auth_quota_buckets[i];
       keep++;
     }
@@ -9353,11 +9382,46 @@ static void auth_quota_prune(femu_services_t *svc, femu_i128_t current_window) {
   svc->auth_quota_bucket_count = keep;
 }
 
+static void auth_signup_quota_release(femu_services_t *svc, femu_auth_quota_res_t *res) {
+  if (svc == NULL || res == NULL || !res->active || res->committed) return;
+  res->active = false;
+  if (!res->tracked) return;
+  for (size_t i = 0U; i < svc->auth_quota_bucket_count; i++) {
+    femu_auth_quota_bucket_t *b = &svc->auth_quota_buckets[i];
+    if (femu_i128_eq(b->window_start, res->window_start) &&
+        strcmp(b->project, res->project) == 0 &&
+        strcmp(b->peer_ip, res->peer_ip) == 0) {
+      if (b->reserved > 0ULL) b->reserved--;
+      if (b->committed == 0ULL && b->reserved == 0ULL && b->observed_over_limit == 0ULL) {
+        if (i + 1U < svc->auth_quota_bucket_count) {
+          memmove(&svc->auth_quota_buckets[i], &svc->auth_quota_buckets[i + 1U],
+                  (svc->auth_quota_bucket_count - i - 1U) * sizeof(*b));
+        }
+        svc->auth_quota_bucket_count--;
+      }
+      return;
+    }
+  }
+}
+
 static const char *auth_signup_quota_reserve(femu_services_t *svc, femu_slice_t project, femu_i128_t now,
-                                             femu_arena_t *arena) {
+                                             femu_arena_t *arena, uint16_t *out_err_status) {
+  *out_err_status = 400U;
+  femu_auth_quota_res_t *res = svc->auth_quota_res;
+  if (res == NULL || res->active) return NULL;
   auth_signup_quota_cfg_t qcfg;
-  if (!auth_config_load_signup_quota(svc, arena, &qcfg)) return "INTERNAL";
-  if (qcfg.mode == 0U) return NULL;
+  if (!auth_config_load_signup_quota(svc, arena, &qcfg)) {
+    *out_err_status = 500U;
+    return "INTERNAL";
+  }
+  if (qcfg.mode == 0U) {
+    res->active = true;
+    res->tracked = false;
+    res->committed = false;
+    res->mode = 0U;
+    res->generation = svc->auth_quota_generation;
+    return NULL;
+  }
   const char *peer = svc->auth_peer_ip[0] != '\0' ? svc->auth_peer_ip : "127.0.0.1";
   size_t peer_len = strlen(peer);
   if (peer_len == 0U) return "SIGNUP_QUOTA_EXCEEDED";
@@ -9365,63 +9429,109 @@ static const char *auth_signup_quota_reserve(femu_services_t *svc, femu_slice_t 
     if (!femu_auth_quota_peer_byte_ok((uint8_t)peer[i])) return "SIGNUP_QUOTA_EXCEEDED";
   }
   femu_i128_t win = auth_quota_window_start(now);
-  auth_quota_prune(svc, win);
-  uint64_t limit = auth_quota_temp_active(&qcfg, now) ? qcfg.temp_quota : qcfg.default_quota_per_hour;
   char proj_buf[128];
   size_t plen = project.len < sizeof(proj_buf) - 1U ? project.len : sizeof(proj_buf) - 1U;
   if (plen > 0U) memcpy(proj_buf, project.ptr, plen);
   proj_buf[plen] = '\0';
+  auth_quota_prune_project(svc, proj_buf, win);
+  uint64_t limit = auth_quota_temp_active(&qcfg, now) ? qcfg.temp_quota : qcfg.default_quota_per_hour;
   size_t found_idx = svc->auth_quota_bucket_count;
+  size_t proj_bucket_count = 0U;
   for (size_t i = 0U; i < svc->auth_quota_bucket_count; i++) {
     const femu_auth_quota_bucket_t *b = &svc->auth_quota_buckets[i];
-    if (femu_i128_eq(b->window_start, win) && strcmp(b->project, proj_buf) == 0 && strcmp(b->peer_ip, peer) == 0) {
-      found_idx = i;
-      break;
+    if (strcmp(b->project, proj_buf) == 0) {
+      proj_bucket_count++;
+      if (femu_i128_eq(b->window_start, win) && strcmp(b->peer_ip, peer) == 0) {
+        found_idx = i;
+      }
     }
   }
-  uint64_t used = found_idx < svc->auth_quota_bucket_count ? svc->auth_quota_buckets[found_idx].committed : 0ULL;
-  if (found_idx == svc->auth_quota_bucket_count &&
-      !femu_auth_quota_bucket_has_room(svc->auth_quota_bucket_count, (size_t)qcfg.max_tracked_buckets)) {
-    return "SIGNUP_QUOTA_EXCEEDED";
+  uint64_t in_use = 0ULL;
+  if (found_idx < svc->auth_quota_bucket_count) {
+    const femu_auth_quota_bucket_t *b = &svc->auth_quota_buckets[found_idx];
+    in_use = (b->committed > UINT64_MAX - b->reserved) ? UINT64_MAX : (b->committed + b->reserved);
+  } else if (!femu_auth_quota_bucket_has_room(proj_bucket_count, (size_t)qcfg.max_tracked_buckets)) {
+    *out_err_status = 500U;
+    return "SIGNUP_QUOTA_UNAVAILABLE";
   }
-  uint8_t dec = femu_auth_quota_decision(qcfg.mode, used, limit);
+  uint8_t dec = femu_auth_quota_decision(qcfg.mode, in_use, limit);
   if (dec == 2U) return "SIGNUP_QUOTA_EXCEEDED";
-  svc->auth_quota_pending = true;
-  svc->auth_quota_pending_window = win;
-  memcpy(svc->auth_quota_pending_project, proj_buf, plen + 1U);
-  (void)snprintf(svc->auth_quota_pending_peer, sizeof(svc->auth_quota_pending_peer), "%s", peer);
-  svc->auth_quota_pending_would_exceed = (dec == 1U);
+  if (found_idx == svc->auth_quota_bucket_count) {
+    if (svc->auth_quota_bucket_count == svc->auth_quota_bucket_cap) {
+      size_t ncap = svc->auth_quota_bucket_cap == 0U ? 16U : svc->auth_quota_bucket_cap * 2U;
+      femu_auth_quota_bucket_t *next =
+          (femu_auth_quota_bucket_t *)realloc(svc->auth_quota_buckets, ncap * sizeof(*next));
+      if (next == NULL) {
+        *out_err_status = 500U;
+        return "INTERNAL";
+      }
+      svc->auth_quota_buckets = next;
+      svc->auth_quota_bucket_cap = ncap;
+    }
+    found_idx = svc->auth_quota_bucket_count++;
+    femu_auth_quota_bucket_t *nb = &svc->auth_quota_buckets[found_idx];
+    memset(nb, 0, sizeof(*nb));
+    nb->window_start = win;
+    memcpy(nb->project, proj_buf, plen + 1U);
+    (void)snprintf(nb->peer_ip, sizeof(nb->peer_ip), "%s", peer);
+  }
+  femu_auth_quota_bucket_t *b = &svc->auth_quota_buckets[found_idx];
+  b->reserved = femu_auth_quota_sat_inc(b->reserved);
+  res->active = true;
+  res->tracked = true;
+  res->committed = false;
+  res->would_exceed = (dec == 1U);
+  res->mode = qcfg.mode;
+  res->limit = limit;
+  res->generation = svc->auth_quota_generation;
+  res->window_start = win;
+  memcpy(res->project, proj_buf, plen + 1U);
+  (void)snprintf(res->peer_ip, sizeof(res->peer_ip), "%s", peer);
   return NULL;
 }
 
-static void auth_signup_quota_commit(femu_services_t *svc) {
-  if (!svc->auth_quota_pending) return;
-  svc->auth_quota_pending = false;
+static bool auth_signup_quota_commit(femu_services_t *svc, femu_i128_t fallback_now, femu_arena_t *arena) {
+  femu_auth_quota_res_t *res = svc->auth_quota_res;
+  if (res == NULL || !res->active || res->committed) return true;
+  femu_i128_t live_now = svc->auth_now_fn != NULL ? svc->auth_now_fn(svc->auth_now_ctx) : fallback_now;
+  auth_signup_quota_cfg_t qcfg;
+  if (!auth_config_load_signup_quota(svc, arena, &qcfg)) {
+    auth_signup_quota_release(svc, res);
+    return false;
+  }
+  if (!res->tracked) {
+    if (res->generation != svc->auth_quota_generation || res->mode != qcfg.mode || qcfg.mode != 0U) {
+      res->active = false;
+      return false;
+    }
+    res->committed = true;
+    res->active = false;
+    return true;
+  }
+  femu_i128_t cur_win = auth_quota_window_start(live_now);
+  uint64_t cur_limit = auth_quota_temp_active(&qcfg, live_now) ? qcfg.temp_quota : qcfg.default_quota_per_hour;
+  if (res->generation != svc->auth_quota_generation ||
+      !femu_i128_eq(res->window_start, cur_win) ||
+      res->limit != cur_limit ||
+      res->mode != qcfg.mode) {
+    auth_signup_quota_release(svc, res);
+    return false;
+  }
   for (size_t i = 0U; i < svc->auth_quota_bucket_count; i++) {
     femu_auth_quota_bucket_t *b = &svc->auth_quota_buckets[i];
-    if (femu_i128_eq(b->window_start, svc->auth_quota_pending_window) &&
-        strcmp(b->project, svc->auth_quota_pending_project) == 0 &&
-        strcmp(b->peer_ip, svc->auth_quota_pending_peer) == 0) {
+    if (femu_i128_eq(b->window_start, res->window_start) &&
+        strcmp(b->project, res->project) == 0 &&
+        strcmp(b->peer_ip, res->peer_ip) == 0) {
+      if (b->reserved > 0ULL) b->reserved--;
       b->committed = femu_auth_quota_sat_inc(b->committed);
-      if (svc->auth_quota_pending_would_exceed) b->observed_over_limit = femu_auth_quota_sat_inc(b->observed_over_limit);
-      return;
+      if (res->would_exceed) b->observed_over_limit = femu_auth_quota_sat_inc(b->observed_over_limit);
+      res->committed = true;
+      res->active = false;
+      return true;
     }
   }
-  if (svc->auth_quota_bucket_count == svc->auth_quota_bucket_cap) {
-    size_t ncap = svc->auth_quota_bucket_cap == 0U ? 16U : svc->auth_quota_bucket_cap * 2U;
-    femu_auth_quota_bucket_t *next =
-        (femu_auth_quota_bucket_t *)realloc(svc->auth_quota_buckets, ncap * sizeof(*next));
-    if (next == NULL) return;
-    svc->auth_quota_buckets = next;
-    svc->auth_quota_bucket_cap = ncap;
-  }
-  femu_auth_quota_bucket_t *b = &svc->auth_quota_buckets[svc->auth_quota_bucket_count++];
-  memset(b, 0, sizeof(*b));
-  b->window_start = svc->auth_quota_pending_window;
-  (void)snprintf(b->project, sizeof(b->project), "%s", svc->auth_quota_pending_project);
-  (void)snprintf(b->peer_ip, sizeof(b->peer_ip), "%s", svc->auth_quota_pending_peer);
-  b->committed = 1ULL;
-  b->observed_over_limit = svc->auth_quota_pending_would_exceed ? 1ULL : 0ULL;
+  res->active = false;
+  return false;
 }
 
 bool femu_auth_dispatch_http1(femu_services_t *svc,
@@ -9458,15 +9568,18 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   memset(&idp, 0, sizeof(idp));
   idp.outer = svc->oidc_request;
   svc->oidc_request = &idp;
-  svc->auth_quota_pending = false;
+  femu_auth_quota_res_t qres;
+  memset(&qres, 0, sizeof(qres));
+  qres.outer = svc->auth_quota_res;
+  svc->auth_quota_res = &qres;
   bool answered = auth_dispatch_in_project(svc, req, rp, qp, project.active ? project.project : default_project_id, admin_bypass,
                                            now, arena, AUTH_OUT);
   svc->oidc_request = idp.outer;
+  auth_signup_quota_release(svc, &qres);
+  svc->auth_quota_res = qres.outer;
   bool left = auth_project_leave(svc, &project, arena);
   bool succeeded = left && answered && *out_status == 200U;
   if (succeeded && idp.continuation) succeeded = auth_oidc_continuation_finish(svc, &idp, now, arena, out_body);
-  if (succeeded) auth_signup_quota_commit(svc);
-  else svc->auth_quota_pending = false;
   if (!succeeded) femu_oidc_used_release(svc->oidc_used, idp.reservation);
   if (!left) return auth_reply_oom(arena, AUTH_OUT);
   return answered;
@@ -9985,9 +10098,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     const char *denial = auth_config_denial(svc, cm, is_enduser_accounts, &jb, now, arena);
     if (denial != NULL) return auth_reply_invalid(arena, denial, out_status, out_reason, out_content_type, out_body);
     if (is_enduser_accounts && auth_may_create_end_user(svc, cm, &jb, now, arena)) {
-      const char *qdenial = auth_signup_quota_reserve(svc, default_project_id, now, arena);
+      uint16_t qst = 400U;
+      const char *qdenial = auth_signup_quota_reserve(svc, default_project_id, now, arena, &qst);
       if (qdenial != NULL) {
         if (strcmp(qdenial, "INTERNAL") == 0) return auth_reply_oom(arena, AUTH_OUT);
+        if (qst == 500U) return auth_reply_quota_unavailable(arena, AUTH_OUT);
         return auth_reply_invalid(arena, qdenial, out_status, out_reason, out_content_type, out_body);
       }
     }
@@ -10273,6 +10388,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (!auth_signup_quota_commit(svc, now, arena)) {
+      femu_btree_destroy(&staged);
+      return auth_reply_quota_unavailable(arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     svc->next_token_version = assigned_tv + 1ULL;
@@ -11285,6 +11404,15 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     memset(&idp_delta, 0, sizeof(idp_delta));
     bool oidc_recheck = oidc_verified && svc->on_auth_blocking != NULL;
     if (is_new_user) {
+      if (is_enduser_accounts) {
+        uint16_t qst = 400U;
+        const char *qdenial = auth_signup_quota_reserve(svc, default_project_id, now, arena, &qst);
+        if (qdenial != NULL) {
+          if (strcmp(qdenial, "INTERNAL") == 0) return auth_reply_oom(arena, AUTH_OUT);
+          if (qst == 500U) return auth_reply_quota_unavailable(arena, AUTH_OUT);
+          return auth_reply_invalid(arena, qdenial, out_status, out_reason, out_content_type, out_body);
+        }
+      }
       femu_slice_t bc_ctx;
       if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeCreate", provider_id,
                                        inbound_id_tok, inbound_acc_tok, inbound_ref_tok, &bc_ctx)) {
@@ -11548,6 +11676,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (is_new_user && !auth_signup_quota_commit(svc, now, arena)) {
+      femu_btree_destroy(&staged);
+      return auth_reply_quota_unavailable(arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     if (assigned_new_tv) svc->next_token_version = assigned_tv + 1ULL;
@@ -12273,6 +12405,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
     }
+    if (is_new && !auth_signup_quota_commit(svc, now, arena)) {
+      femu_btree_destroy(&staged);
+      return auth_reply_quota_unavailable(arena, out_status, out_reason, out_content_type, out_body);
+    }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     if (is_new) svc->next_token_version = urec.token_version + 1ULL;
     if (used_auto) svc->next_uid_seq = next_seq_after;
@@ -12562,6 +12698,10 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_RESOURCE_EXHAUSTED, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (is_new && !auth_signup_quota_commit(svc, now, arena)) {
+      femu_btree_destroy(&staged);
+      return auth_reply_quota_unavailable(arena, out_status, out_reason, out_content_type, out_body);
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     if (is_new) svc->next_token_version = urec.token_version + 1ULL;

@@ -992,6 +992,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
     if (status != 200U) return route_error(srv, reply, status, "INTERNAL");
     reply->notify_listeners = true;
     femu_slice_t owner = femu_slice_from_cstr(project_copy);
+    femu_services_auth_quota_drop_project(&srv->services, owner);
     femu_ps_port_reset_scope(srv, &owner);
     out_t o;
     (void)out_init(&o, &srv->scratch_arena, sizeof(body));

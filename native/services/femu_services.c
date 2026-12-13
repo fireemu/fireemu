@@ -849,7 +849,7 @@ void femu_services_destroy(femu_services_t *svc) {
   svc->auth_quota_buckets = NULL;
   svc->auth_quota_bucket_count = 0U;
   svc->auth_quota_bucket_cap = 0U;
-  svc->auth_quota_pending = false;
+  svc->auth_quota_res = NULL;
   /* The session signing key is a secret: clear it with the non-elidable wipe rather than leaving it in freed state. */
   femu_rsa2048_wipe(&svc->auth_session_key);
   svc->auth_session_key_ready = false;
@@ -1062,8 +1062,21 @@ bool femu_services_reset_all(femu_services_t *svc) {
   /* The project's reset generation moves on: its used OIDC credentials are forgotten (`used_credential_key`). */
   femu_oidc_used_forget_daemon(svc->oidc_used);
   svc->oidc_daemon_generation++;
-  svc->auth_quota_pending = false;
   return true;
+}
+
+void femu_services_auth_quota_drop_project(femu_services_t *svc, femu_slice_t project) {
+  if (svc == NULL || svc->auth_quota_buckets == NULL || project.ptr == NULL || project.len == 0U) return;
+  size_t keep = 0U;
+  for (size_t i = 0U; i < svc->auth_quota_bucket_count; i++) {
+    const femu_auth_quota_bucket_t *b = &svc->auth_quota_buckets[i];
+    if (strlen(b->project) == project.len && memcmp(b->project, project.ptr, project.len) == 0) {
+      continue;
+    }
+    if (keep != i) svc->auth_quota_buckets[keep] = svc->auth_quota_buckets[i];
+    keep++;
+  }
+  svc->auth_quota_bucket_count = keep;
 }
 
 static void bump_database_incarnation(femu_services_t *svc) {
