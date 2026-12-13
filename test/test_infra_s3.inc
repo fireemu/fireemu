@@ -1112,6 +1112,13 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   CHECK(femu_control_sessions_route(&srv, &get, true, due, &rejected));
   CHECK(rejected.status == 404U);
   CHECK(femu_slice_eq(rejected.body, femu_slice_from_cstr("{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}")));
+  /* Without Functions the session router owns runDue, even for the default session. */
+  femu_http1_req_t due_request = advance;
+  due_request.path_raw = femu_slice_from_cstr("/v1/sessions/default/clock:runDue");
+  due_request.body = femu_slice_from_cstr("{}");
+  femu_server_route_reply_t unavailable = {0};
+  CHECK(femu_control_sessions_route(&srv, &due_request, true, due, &unavailable));
+  CHECK(unavailable.status == 400U);
   /* The quoted zone makes the error exactly fill the frame buffer, then exceed it by one byte. */
   for (size_t extra = 0; extra <= 1U; extra++) {
     char zone[38], body[128], expected[160];
@@ -1143,6 +1150,8 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   s3_ctl(&srv, "POST", "/v1/sessions/default:awaitIdle", auth, "{}", resp, sizeof(resp));
   CHECK(strstr(resp, "HTTP/1.1 200 ") == resp && strstr(resp, "\"idle\":true") != NULL);
   /* The default session's own routes still reach the server (`/v1/sessionsX` is not this route either). */
+  s3_ctl(&srv, "GET", "/v1/sessions/default/reset", auth, NULL, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 404 ") == resp);
   s3_ctl(&srv, "POST", "/v1/sessions/default/reset", auth, NULL, resp, sizeof(resp));
   CHECK(strstr(resp, "HTTP/1.1 200 ") == resp);
   /* The unversioned alias still reports its local store epoch. */

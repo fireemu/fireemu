@@ -1,6 +1,3 @@
-Profile: emulator, strict
-Spelling: json, proto
-Database: absent, same, null, other
-Tags: absent, empty, value, null
-Selector: absent, read, transaction, new
-Commit: absent, false, null, true
+Profile: Emulator, Strict
+Location: Absent, Structured, SourceStage, SelectStage
+Collection: Empty, One

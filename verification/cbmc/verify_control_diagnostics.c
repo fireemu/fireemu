@@ -29,8 +29,8 @@ void proof_control_diagnostics(void) {
   __CPROVER_assume(m <= sizeof(method));
   bool due = length == 13U && memcmp(action, "/clock:runDue", 13U) == 0;
   bool post = m == 4U && memcmp(method, "POST", 4U) == 0;
-  assert(femu_control_runtime_due(primary, runtime, femu_slice_from_bytes(method, m), femu_slice_from_bytes(action, length))
-         == (primary && runtime && due && post));
+  assert(femu_control_runtime_due(runtime, femu_slice_from_bytes(method, m), femu_slice_from_bytes(action, length))
+         == (runtime && due && post));
 
   /* A logical prefix must not borrow even one byte past its allocation. */
   size_t short_len = nondet_size();
