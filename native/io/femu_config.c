@@ -97,6 +97,7 @@ static inline uint8_t femu_config_scheduler_refusal(bool catch_up_ok, bool virtu
 #include "femu_appcheck_metadata_pal.h"
 #include "femu_ps_error.h"
 #include "femu_config_number.h"
+#include "femu_events_config.h"
 #include "femu_crypto.h"
 #include "femu_services.h"
 #include "femu_json.h"
@@ -314,7 +315,6 @@ static const cfg_section_t k_sections_before_firestore[] = {
     {"network", k_network_keys, COUNT_OF(k_network_keys)},
 };
 static const cfg_section_t k_sections_after_functions[] = {
-    {"events", k_events_keys, COUNT_OF(k_events_keys)},
     {"eventarc", k_eventarc_keys, COUNT_OF(k_eventarc_keys)},
 };
 static const cfg_section_t k_sections_after_database[] = {
@@ -1174,6 +1174,37 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds", "taskRetryDefaults",
                                       "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "isolation", "authBlockingToken"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
+  return true;
+}
+
+static bool read_events(cfg_ctx_t *c, const femu_json_val_t *root) {
+  c->cfg->events_max_attempts = 4U;
+  const femu_json_val_t *ev = member(root, "events");
+  if (ev == NULL) return true;
+  if (ev->kind != FEMU_JSON_OBJECT) {
+    return cfg_fail(c, "events must be an object, found %s", kind_phrase(ev));
+  }
+  if (!check_known(c, "events", ev, k_events_keys, COUNT_OF(k_events_keys))) return false;
+  const femu_json_val_t *delivery = member(ev, "delivery");
+  if (delivery != NULL) {
+    if (delivery->kind != FEMU_JSON_STRING) {
+      return cfg_fail(c,
+                      "events.delivery must be a string (one of \"exactly-once-test\", \"at-least-once\", "
+                      "\"chaos\"), found %s",
+                      kind_phrase(delivery));
+    }
+    if (!femu_slice_eq(delivery->u.str_val, femu_slice_from_cstr("exactly-once-test"))) {
+      char quoted[160];
+      debug_quote(delivery->u.str_val, quoted, sizeof(quoted));
+      return cfg_fail(c, "events.delivery %s is declared but not implemented; use \"exactly-once-test\"", quoted);
+    }
+  }
+  const femu_json_val_t *ma = member(ev, "maxAttempts");
+  if (ma != NULL) {
+    uint64_t raw = 0U;
+    if (!read_schema_number(c, ma, "events", "maxAttempts", 1U, UINT64_MAX, &raw)) return false;
+    c->cfg->events_max_attempts = femu_events_max_attempts_clamp(raw);
+  }
   return true;
 }
 
@@ -2800,7 +2831,8 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
     if (!read_unimplemented_section(c, root, &k_sections_before_firestore[i])) return false;
   }
   if (!read_firestore(c, root) || !read_projects(c, root)) return false;
-  if (!read_daemon(c, root) || !read_rules(c, root) || !read_storage(c, root) || !read_functions(c, root)) return false;
+  if (!read_daemon(c, root) || !read_rules(c, root) || !read_storage(c, root) || !read_functions(c, root) ||
+      !read_events(c, root)) return false;
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_functions); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_functions[i])) return false;
   }

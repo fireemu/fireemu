@@ -2143,7 +2143,7 @@ femu_fn_retry_policy_t femu_fn_retry_policy_enabled_default(void) {
   p.max_attempts = 4U;
   p.min_backoff_ms = 10000ULL;
   p.max_backoff_ms = 600000ULL;
-  p.max_doublings = 5U;
+  p.max_doublings = UINT32_MAX;
   return p;
 }
 

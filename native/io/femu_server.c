@@ -4618,6 +4618,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   srv->functions_date_virtual = cfg->functions_date_virtual;
   srv->functions_timers_virtual = cfg->functions_timers_virtual;
   srv->functions_task_deadline_seconds = cfg->functions_task_deadline_seconds;
+  srv->events_max_attempts = cfg->events_max_attempts != 0U ? cfg->events_max_attempts : 4U;
   srv->functions_task_name_hold_ms = cfg->functions_task_name_hold_ms;
   srv->functions_task_name_hold_configured = cfg->functions_task_name_hold_configured;
   srv->task_clock_only_caller_times = cfg->task_clock_only_caller_times;
