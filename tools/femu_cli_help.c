@@ -413,17 +413,29 @@ static bool help_flag(const char *arg) {
   return !strcmp(arg, "-h") || !strcmp(arg, "--help");
 }
 
+int femu_cli_usage(void) {
+  fputs(usage, stderr);
+  return 2;
+}
+
+static int print_help(const char *page) {
+  if (fputs(page, stdout) == EOF || fflush(stdout) == EOF || ferror(stdout)) {
+    fputs("error: cannot write help to stdout\n", stderr);
+    return 1;
+  }
+  return 0;
+}
+
 /* Return -1 to leave ordinary commands to the existing dispatcher. */
 int femu_cli_help(int argc, char **argv) {
-  if (argc < 2) return -1;
+  if (argc < 2) return femu_cli_usage();
   bool explicit_help = !strcmp(argv[1], "help");
   if (explicit_help && argc > 3) {
     fputs("error: usage: fireemu help [command]\n", stderr);
     return 2;
   }
   if (help_flag(argv[1]) || (explicit_help && (argc == 2 || help_flag(argv[2])))) {
-    fputs(overall, stdout);
-    return 0;
+    return print_help(overall);
   }
   const char *name = argv[explicit_help ? 2 : 1];
   if (!strcmp(name, "emulators:start")) name = "up";
@@ -445,8 +457,7 @@ int femu_cli_help(int argc, char **argv) {
       }
       if (i >= argc) return -1;
     }
-    fputs(topic->page, stdout);
-    return 0;
+    return print_help(topic->page);
   }
   if (explicit_help) {
     fprintf(stderr, "error: unknown command %s; the commands are init, up, exec, env, clock, ctl, emulators:export, doctor, capabilities, config, emulators:start, emulators:exec\n", name);
@@ -456,7 +467,7 @@ int femu_cli_help(int argc, char **argv) {
     if (!strcmp(name, "--version") || !strcmp(name, "-V") || !strcmp(name, "version"))
       fputs("error: usage: fireemu --version\n", stderr);
     else
-      fputs(usage, stderr);
+      return femu_cli_usage();
     return 2;
   }
   return -1;

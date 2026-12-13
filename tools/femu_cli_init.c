@@ -1926,7 +1926,7 @@ static int wizard(init_options *o, char **line, char **path) {
     if (!*s) o->firebase = detected;
     else if (strcmp(s, "none")) {
       *path = strdup(s);
-      if (!*path) return 1;
+      if (!*path) return error(1, "out of memory");
       o->firebase = *path;
     }
   }
@@ -1944,6 +1944,7 @@ static int validate_document(const char *path, const char *buf, size_t size, fem
   if (!femu_utf8_validate((const uint8_t *)buf, size))
     return error(1, "cannot read %s: stream did not contain valid UTF-8", path);
   femu_json_err_t err = femu_json_parse_ex(femu_slice_from_bytes((const uint8_t *)buf, size), arena, opts, &root, &pos);
+  if (err == FEMU_JSON_ERR_OOM) return error(1, "out of memory");
   if (err != FEMU_JSON_OK) {
     if (pos > size) pos = size;
     size_t prev = pos;
@@ -1987,17 +1988,24 @@ static int validate(const char *path) {
   FILE *in = fopen(path, "rb");
   if (!in) return io_error("read", path);
   char *buf = NULL;
-  size_t cap = 0;
-  ssize_t n = getdelim(&buf, &cap, 0, in);
-  int rc = 1;
-  if (ferror(in)) rc = io_error("read", path);
-  else {
-    size_t size = n < 0 ? 0 : (size_t)n;
-    femu_arena_t arena;
-    if (femu_arena_init(&arena, 65536U)) {
-      rc = validate_document(path, buf ? buf : "", size, &arena);
-      femu_arena_destroy(&arena);
+  size_t size = 0, cap = 0;
+  int rc;
+  for (;;) {
+    if (size == cap) {
+      size_t next = cap ? cap * 2 : 8192;
+      char *grown = next > cap ? realloc(buf, next) : NULL;
+      if (!grown) { rc = error(1, "out of memory"); break; }
+      buf = grown;
+      cap = next;
     }
+    size += fread(buf + size, 1, cap - size, in);
+    if (ferror(in)) { rc = io_error("read", path); break; }
+    if (!feof(in)) continue;
+    femu_arena_t arena;
+    if (!femu_arena_init(&arena, 65536U)) { rc = error(1, "out of memory"); break; }
+    rc = validate_document(path, buf, size, &arena);
+    femu_arena_destroy(&arena);
+    break;
   }
   free(buf);
   fclose(in);
@@ -2009,7 +2017,12 @@ static char *quoted_path(const char *s) {
   if (n > (SIZE_MAX - 3) / 6) return NULL;
   char *out = malloc(n * 6 + 3);
   if (!out) return NULL;
-  if (strpbrk(s, "\"\\") && !strchr(s, 39) && !strpbrk(s, "\r\n")) {
+  bool literal = strpbrk(s, "\"\\") != NULL && !strchr(s, '\'');
+  for (size_t i = 0; literal && i < n; i++) {
+    unsigned char c = s[i];
+    if ((c < 0x20 && c != '\t') || c == 0x7f) literal = false;
+  }
+  if (literal) {
     snprintf(out, n * 6 + 3, "'%s'", s);
     return out;
   }
@@ -2069,7 +2082,7 @@ static int publish(const char *path, const char *data, bool force, const char *q
   if (!rc && force && rename(tmp, path)) rc = io_error("replace", path);
   if (!rc && !force && link(tmp, path))
     rc = errno == EEXIST ? exists_error(path, quoted) : io_error("create", path);
-  if (rc || !force) unlink(tmp);
+  if ((rc || !force) && unlink(tmp)) return io_error("remove", tmp);
   return rc;
 }
 
@@ -2094,7 +2107,7 @@ int femu_cli_init(int argc, char **argv) {
   char *line = NULL, *answer = NULL, *source = NULL, *quoted = NULL, *document = NULL;
   struct stat st;
   rc = 1;
-  if (!dest || !ref) goto done;
+  if (!dest || !ref) goto oom;
   if (!only) {
     if (!lstat("fireemu.json", &st)) {
       error(1, "fireemu.json already exists; keep using it or remove it before creating fireemu.toml");
@@ -2104,14 +2117,15 @@ int femu_cli_init(int argc, char **argv) {
     if (wizard(&o, &line, &answer)) goto done;
     if (o.firebase) {
       source = join(cwd, o.firebase);
-      if (!source || validate(source)) goto done;
+      if (!source) goto oom;
+      if (validate(source)) goto done;
       quoted = quoted_path(o.firebase);
-      if (!quoted) goto done;
+      if (!quoted) goto oom;
     }
     if (check(dest, o.force, quoted, NULL) || (o.reference && check(ref, o.force, NULL, NULL))) goto done;
     size_t size = 512 + (quoted ? strlen(quoted) : 0);
     document = malloc(size);
-    if (!document) goto done;
+    if (!document) goto oom;
     snprintf(document, size, "#:schema https://raw.githubusercontent.com/fireemu/fireemu/main/spec/config/fireemu.schema.json\nschemaVersion = 1\nprofile = \"%s\"\n%s%s%sfirestore.apiMode = \"native\"\nfirestore.edition = \"standard\"\n",
              o.profile ? o.profile : "strict", quoted ? "firebaseJson = " : "", quoted ? quoted : "", quoted ? "\n" : "");
     if (publish(dest, document, o.force, quoted)) goto done;
@@ -2123,6 +2137,9 @@ int femu_cli_init(int argc, char **argv) {
   if (!only) printf("created %s\n", dest);
   printf("next: fireemu up (%s in this directory is loaded automatically)\n", json ? "fireemu.json" : "fireemu.toml");
   rc = 0;
+  goto done;
+oom:
+  rc = error(1, "out of memory");
 done:
   free(document);
   free(quoted);

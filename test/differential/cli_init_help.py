@@ -4,6 +4,15 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
+
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError:
+        from pip._vendor import tomli as tomllib
 
 
 def run(binary, args, existing, answer):
@@ -35,8 +44,56 @@ def compare(args, existing="empty", answer=b""):
             raise AssertionError((args, existing, key, repr(a)[:500], repr(b)[:500]))
 
 
+def check_start(binary, root, command, flags, profile):
+    ready = root / "ready.json"
+    ready.unlink(missing_ok=True)
+    args = [binary, command, "--only", "auth", "--owner-stdin", "--ready-file", ready,
+            "--http-port", "0", "--ui-port", "0", *flags]
+    if binary == rust:
+        args.extend(["--hub-port", "0", "--logging-port", "0"])
+    with subprocess.Popen(args, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            started = ready.exists()
+            out, err = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    if not started or proc.returncode or b"profile: " + profile not in out:
+        raise AssertionError((args, proc.returncode, out, err))
+
+
+def discovery(binary):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        subprocess.run([binary, "init", "--profile", "emulator"], cwd=root, input=b"", capture_output=True, check=True)
+        for command in ("up", "emulators:start"):
+            check_start(binary, root, command, [], b"emulator")
+        (root / "fireemu.json").write_text('{"schemaVersion":1,"profile":"emulator"}')
+        conflict = subprocess.run([binary, "up"], cwd=root, input=b"", capture_output=True, timeout=10)
+        assert conflict.returncode == 1 and b"both fireemu.toml and fireemu.json exist" in conflict.stderr
+        check_start(binary, root, "up", ["--no-config-discovery"], b"strict")
+        check_start(binary, root, "up", ["--config", "fireemu.toml"], b"emulator")
+        (root / "project.json").write_text("{}")
+        check_start(binary, root, "up", ["--firebase-json", "project.json"], b"strict")
+        (root / "fireemu.toml").unlink()
+        check_start(binary, root, "up", [], b"emulator")
+
+
 if __name__ == "__main__":
     cli, rust = map(lambda p: Path(p).resolve(), sys.argv[1:])
+    for args in ([], ["unknown"], ["unknown", "extra", "--help"]):
+        compare(args)
+    for data in (b"{}\\0junk", b"{}" + b" " * 8190 + b"\\0junk"):
+        compare(["init"], data)
+    for name in ('a"\\x07b', 'a"\\x7fb', "a'b\\x07"):
+        for binary in (rust, cli):
+            status, _, err, files = run(binary, ["init", "--firebase-json", name], name, b"")
+            assert status == 0, err
+            assert tomllib.loads(files["fireemu.toml"][1].decode())["firebaseJson"] == name
     for args in ("--help", "-h", "help", "help unknown", "help up extra",
                  "emulators:start --only invalid", "init --profile strict --yes",
                  "init --no-interactive", "init --profile -h", "init --bad",
@@ -78,4 +135,10 @@ if __name__ == "__main__":
             if profile != "default":
                 args.extend(["--profile", profile])
             compare(args, existing)
+    with open("/dev/null", "rb") as read_only:
+        for args in (["--help"], ["help", "up"]):
+            result = subprocess.run([cli, *args], stdout=read_only, stderr=subprocess.PIPE, timeout=10)
+            assert result.returncode == 1 and result.stderr
+    for binary in (rust, cli):
+        discovery(binary)
     print("CLI init and help compatibility passed")
