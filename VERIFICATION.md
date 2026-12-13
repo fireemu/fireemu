@@ -976,3 +976,5 @@ For Storage event metadata, PAL and CBMC verify the presence rule for all field 
 ### Multiple Enterprise pipeline sort keys
 
 PAL checks stage arity and the direction and ordinal tie rules. CBMC compares the production comparator with lexicographic ordering for one or two bounded keys with independent directions, a possible prefix and arbitrary input ordinals. REST and gRPC tests compare up to three keys with the Rust implementation, including projections, windows, missing fields and ties. Key evaluation, allocation, qsort and arbitrary key counts remain outside the comparator proof.
+
+PAL and CBMC verify the TOML comment byte predicate across all byte values. Newline handling, document UTF-8 checks and error locations are outside that predicate. CLI tests compare diagnostics with Rust in top-level, inline table and array comments, including tabs, line endings, control bytes other than NUL and multibyte characters. NUL remains subject to the earlier whole-document check.

@@ -335,7 +335,7 @@ verify_kernel "femu_fn_clock" "native/functions/femu_fn_clock.h" femu_fn_clock_o
 verify_kernel "femu_calendar_duration" "native/io/femu_calendar_duration.h" femu_calendar_digit_fits femu_calendar_clamp_day femu_calendar_next_month femu_calendar_can_rewind femu_clock_delta_unit
 verify_kernel "femu_config_number" "native/io/femu_config_number.h" femu_config_number_issue
 verify_kernel "cli_toml_number" "native/io/femu_toml_number.h" femu_toml_digit femu_toml_digits_end femu_toml_append
-verify_kernel "femu_toml_text" "native/io/femu_toml_text.h" femu_toml_quote_content femu_toml_escape_digits femu_toml_break_width
+verify_kernel "femu_toml_text" "native/io/femu_toml_text.h" femu_toml_quote_content femu_toml_escape_digits femu_toml_break_width femu_toml_comment_byte
 verify_kernel "femu_toml_tables" "native/io/femu_toml_tables.h" femu_toml_visit_row femu_toml_cors_path
 verify_kernel "femu_source_display" "native/io/femu_source_display.h" femu_source_from_document
 verify_kernel "femu_appcheck_toml" "native/io/femu_appcheck_toml.h" femu_appcheck_toml_path
