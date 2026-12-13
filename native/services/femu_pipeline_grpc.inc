@@ -254,8 +254,11 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
     return;
   }
   if (input.commit && input.kind == FS_READ_TIME) {
-    *status = svc->profile.kind == FEMU_PROFILE_STRICT ? FEMU_GRPC_UNIMPLEMENTED : FEMU_GRPC_INVALID_ARGUMENT;
-    *message = "auto_commit_transaction requires a transaction or new_transaction consistency selector";
+    bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+    *status = strict ? FEMU_GRPC_UNIMPLEMENTED : FEMU_GRPC_INVALID_ARGUMENT;
+    *message = strict
+                   ? "auto_commit_transaction requires a transaction or new_transaction consistency selector; production has not refused a request of this shape with this text, so this refusal is not observed locally"
+                   : "auto_commit_transaction requires a transaction or new_transaction consistency selector";
     return;
   }
   svc_buf_t request; sbuf_init(&request, arena, 256U);

@@ -410,8 +410,10 @@ static size_t fs_pipeline_effective_value_keys(const femu_json_val_t *value, con
  * A map field name is user data, even when it happens to spell a Value discriminator. */
 static const char *fs_pipeline_value_problem(const femu_json_val_t *value, femu_arena_t *arena, bool *oom) {
   const femu_json_member_t *member = NULL;
-  if (value->kind != FEMU_JSON_OBJECT || fs_pipeline_effective_value_keys(value, &member) != 1U)
+  if (value->kind != FEMU_JSON_OBJECT)
     return fs_json_value_problem_ex(value, NULL, arena, oom, NULL);
+  if (fs_pipeline_effective_value_keys(value, &member) != 1U)
+    return "a value must have exactly one *Value key";
   const femu_json_val_t *point = fs_pipeline_member(value, "geoPointValue", "geo_point_value");
   if (point) return fs_pipeline_geopoint_problem(point);
   const femu_json_val_t *stamp = fs_pipeline_member(value, "timestampValue", "timestamp_value");
