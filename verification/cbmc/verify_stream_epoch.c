@@ -15,4 +15,8 @@ void proof_stream_epoch(void) {
   bool skip = femu_listen_skip_refresh(web, replaced, seen, current);
   if (replaced || !web) assert(!skip);
   else assert(skip == (seen == current));
+  bool auth_present = nondet_bool(), admin_bypass = nondet_bool();
+  bool end_user = femu_listen_is_end_user_grpc(web, auth_present, admin_bypass);
+  if (web || !auth_present || admin_bypass) assert(!end_user);
+  else assert(end_user);
 }

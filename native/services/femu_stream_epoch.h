@@ -18,4 +18,12 @@ static inline bool femu_tx_replaced(bool occupied, uint64_t owner, uint64_t repl
   return occupied && owner == replaced;
 }
 
+/* Only native gRPC Listen streams held by an authenticated end user (not owner or anonymous)
+ * are subject to the one-hour lifetime and `POST /v1/firestore/listen:expire`. */
+static inline bool femu_listen_is_end_user_grpc(bool webchannel, bool auth_present, bool admin_bypass)
+  _ensures(return == (!webchannel && auth_present && !admin_bypass))
+{
+  return !webchannel && auth_present && !admin_bypass;
+}
+
 #endif

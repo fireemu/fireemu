@@ -130,6 +130,9 @@ static void on_timer_fired(const femu_timer_entry_t *entry, void *user_ctx) {
   srv->fired_timers_total += 1ULL;
 }
 
+static size_t expire_h2_listen_streams(femu_server_t *srv, bool force_all, femu_i128_t now,
+                                       const femu_conn_t *exclude_flush);
+
 /* Publish only representable clock moves and settle the daemon's existing shared timers. */
 static femu_clock_err_t publish_clock_transition(femu_server_t *srv, femu_vclock_t *trial, femu_i128_t reading,
                                                  char rfc[FEMU_RFC3339_MAX_BYTES], uint32_t *fired) {
@@ -143,6 +146,7 @@ static femu_clock_err_t publish_clock_transition(femu_server_t *srv, femu_vclock
     femu_fn_runtime_on_clock_changed(srv->fn_rt, femu_i128_cmp(trial_now, prev_now) > 0);
   }
   *fired = femu_timer_queue_run_due(&srv->timers, trial_now, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
+  (void)expire_h2_listen_streams(srv, false, trial_now, NULL);
   return FEMU_CLOCK_OK;
 }
 
@@ -1645,6 +1649,23 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   }
 
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
+      femu_slice_eq(p, femu_slice_from_cstr("/v1/firestore/listen:expire"))) {
+    if (srv->firestore_listen_fd < 0) {
+      send_http1_json(
+          srv, c, 409U, "Conflict",
+          "{\"error\":{\"code\":409,\"message\":\"FAILED_PRECONDITION : no Firestore Security Rules enforcer runs (rules.executionMode is disabled or Firestore is not selected), so no end-user Listen stream is held\"}}",
+          ka);
+      return;
+    }
+    size_t expired =
+        expire_h2_listen_streams(srv, true, femu_vclock_sample(&srv->clock, os_monotonic_ns()), c);
+    char body[64];
+    snprintf(body, sizeof(body), "{\"expired\":%zu}", expired);
+    send_http1_json(srv, c, 200U, "OK", body, ka);
+    return;
+  }
+
+  if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
       femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/clock:runDue"))) {
     send_http1_json(srv, c, 400U, "Bad Request",
                     "{\"error\":{\"code\":400,\"message\":\"virtual application timers are unavailable\"}}", ka);
@@ -2772,6 +2793,35 @@ static bool settle_listen_refresh(femu_server_t *srv, femu_conn_t *c, femu_h2_st
   return c->active && st->active && !st->bidi_close_after_data;
 }
 
+static size_t expire_h2_listen_streams(femu_server_t *srv, bool force_all, femu_i128_t now,
+                                       const femu_conn_t *exclude_flush) {
+  if (srv == NULL || srv->conns == NULL) return 0U;
+  if (!force_all && !srv->services.profile.listen_stream_lifetime_one_hour) return 0U;
+  size_t expired = 0U;
+  for (size_t ci = 0U; ci < srv->max_conns; ci++) {
+    femu_conn_t *oc = &srv->conns[ci];
+    if (!oc->active || oc->proto != FEMU_CONN_PROTO_H2C) continue;
+    bool touched = false;
+    for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
+      femu_h2_stream_t *ost = &oc->h2_streams[si];
+      if (!ost->active || !ost->is_bidi || !ost->bidi_is_listen ||
+          ost->bidi_close_after_data || ost->listen_state == NULL) {
+        continue;
+      }
+      bool due = force_all ? femu_services_listen_stream_is_end_user(ost->listen_state)
+                           : femu_services_listen_stream_deadline_reached(&srv->services, ost->listen_state, now);
+      if (!due) continue;
+      close_bidi_stream_with_status(srv, oc, ost, FEMU_GRPC_INTERNAL, "the stream reached its one-hour lifetime");
+      expired++;
+      touched = true;
+    }
+    if (touched && oc->active && oc != exclude_flush) {
+      conn_flush_writes(srv, oc);
+    }
+  }
+  return expired;
+}
+
 static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_t *exclude_flush) {
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   femu_fs_webchannel_notify(srv, now);
@@ -3367,6 +3417,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
         send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INTERNAL, "Out of memory");
         return c->active;
       }
+      femu_services_listen_stream_set_opened(st->listen_state, femu_vclock_sample(&srv->clock, os_monotonic_ns()));
     } else {
       st->write_state = femu_services_write_stream_create(&srv->services);
       if (st->write_state == NULL) {
@@ -4958,6 +5009,7 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   femu_i128_t now_pre = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   (void)femu_timer_queue_run_due(
       &srv->timers, now_pre, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
+  (void)expire_h2_listen_streams(srv, false, now_pre, NULL);
 
   resume_budgeted_listeners(srv);
   int eff_timeout = resumed_webchannel ? 0 : timeout_ms;

@@ -19737,6 +19737,9 @@ struct femu_grpc_listen_stream {
   femu_grpc_appcheck_context_t *appcheck;
   bool webchannel;
   bool id_refused;
+  bool has_opened_at;
+  bool is_end_user;
+  femu_i128_t opened_at;
   uint8_t wc_database_identity[8];
   uint8_t wc_database_tag[8];
   uint64_t wc_seen_version;
@@ -19778,6 +19781,29 @@ static void listen_target_clear(listen_target_t *t) {
   }
   listen_free_view(t->view, t->view_count);
   memset(t, 0, sizeof(*t));
+}
+
+void femu_services_listen_stream_set_opened(femu_grpc_listen_stream_t *ls, femu_i128_t opened_at) {
+  if (ls == NULL) return;
+  ls->opened_at = opened_at;
+  ls->has_opened_at = true;
+}
+
+bool femu_services_listen_stream_is_end_user(const femu_grpc_listen_stream_t *ls) {
+  return ls != NULL && !ls->webchannel && ls->is_end_user;
+}
+
+bool femu_services_listen_stream_deadline_reached(const femu_services_t *svc,
+                                                  const femu_grpc_listen_stream_t *ls,
+                                                  femu_i128_t now) {
+  if (svc == NULL || ls == NULL) return false;
+  if (!svc->profile.listen_stream_lifetime_one_hour || !femu_services_listen_stream_is_end_user(ls) ||
+      !ls->has_opened_at) {
+    return false;
+  }
+  femu_i128_t deadline;
+  if (!femu_i128_checked_add(ls->opened_at, femu_i128_from_sec_nanos(3600, 0U), &deadline)) return false;
+  return femu_i128_cmp(now, deadline) >= 0;
 }
 
 femu_grpc_listen_stream_t *femu_services_listen_stream_create(femu_services_t *svc) {
@@ -20209,6 +20235,15 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     *out_grpc_msg = "the session was reset";
     return true;
   }
+  if (!ls->has_opened_at) {
+    ls->opened_at = now;
+    ls->has_opened_at = true;
+  }
+  if (femu_services_listen_stream_deadline_reached(svc, ls, now)) {
+    *out_grpc_status = FEMU_GRPC_INTERNAL;
+    *out_grpc_msg = "the stream reached its one-hour lifetime";
+    return true;
+  }
 
   /* Save caller auth header for live `sync` re-evaluations */
   if (ls->auth_hdr == NULL && auth_header.len > 0U) {
@@ -20300,6 +20335,12 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
   femu_svc_err_t auth_err = FEMU_SVC_OK;
   if (!fs_extract_bearer(svc, auth_header, ls_project, now, arena, &auth, &admin_bypass, &auth_err, NULL)) {
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
+    return true;
+  }
+  ls->is_end_user = femu_listen_is_end_user_grpc(ls->webchannel, auth.present, admin_bypass);
+  if (femu_services_listen_stream_deadline_reached(svc, ls, now)) {
+    *out_grpc_status = FEMU_GRPC_INTERNAL;
+    *out_grpc_msg = "the stream reached its one-hour lifetime";
     return true;
   }
 
@@ -20983,6 +21024,15 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
     *out_grpc_msg = "the session was reset";
     return true;
   }
+  if (!ls->has_opened_at) {
+    ls->opened_at = now;
+    ls->has_opened_at = true;
+  }
+  if (femu_services_listen_stream_deadline_reached(svc, ls, now)) {
+    *out_grpc_status = FEMU_GRPC_INTERNAL;
+    *out_grpc_msg = "the stream reached its one-hour lifetime";
+    return true;
+  }
 
   femu_slice_t auth_sl = ls->auth_hdr != NULL
                              ? femu_slice_from_bytes((const uint8_t *)ls->auth_hdr, ls->auth_hdr_len)
@@ -20993,6 +21043,12 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
   if (!fs_extract_bearer(svc, auth_sl, femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len), now,
                          arena, &auth, &admin_bypass, &auth_err, NULL)) {
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
+    return true;
+  }
+  ls->is_end_user = femu_listen_is_end_user_grpc(ls->webchannel, auth.present, admin_bypass);
+  if (femu_services_listen_stream_deadline_reached(svc, ls, now)) {
+    *out_grpc_status = FEMU_GRPC_INTERNAL;
+    *out_grpc_msg = "the stream reached its one-hour lifetime";
     return true;
   }
 

@@ -544,12 +544,29 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
     c->cfg->profile.missing_indexes = refuse ? FEMU_MISSING_INDEXES_REFUSE : FEMU_MISSING_INDEXES_REPORT;
   }
+  /* `firestore.listenStreamLifetime` (reference `config.rs` 6569): `oneHour` requires the strict profile. */
+  const femu_json_val_t *lifetime = member(fs, "listenStreamLifetime");
+  if (lifetime != NULL) {
+    bool one_hour =
+        lifetime->kind == FEMU_JSON_STRING && femu_slice_eq(lifetime->u.str_val, femu_slice_from_cstr("oneHour"));
+    bool unlimited =
+        lifetime->kind == FEMU_JSON_STRING && femu_slice_eq(lifetime->u.str_val, femu_slice_from_cstr("unlimited"));
+    if (!one_hour && !unlimited) {
+      return cfg_fail(c, "firestore.listenStreamLifetime must be \"oneHour\" or \"unlimited\"");
+    }
+    if (one_hour && c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "firestore.listenStreamLifetime \"oneHour\" requires the strict profile");
+    }
+    c->cfg->profile.listen_stream_lifetime_one_hour = one_hour;
+    c->cfg->profile.explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FIRESTORE_LISTEN_STREAM_LIFETIME;
+  }
   for (size_t i = 0U; i < fs->u.object_val.count; i++) {
     femu_slice_t key = fs->u.object_val.members[i].key;
     if (femu_slice_eq(key, femu_slice_from_cstr("databaseCreateTime"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("deletedDatabaseIdCooldownSeconds"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("edition"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("indexFile"))) continue;
+    if (femu_slice_eq(key, femu_slice_from_cstr("listenStreamLifetime"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("missingIndexes"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("rules"))) {
       cfg_note(c, "firestore.rules is accepted but never read; set the Firestore rules file with rules.source (or "
