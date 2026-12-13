@@ -941,9 +941,19 @@ function isIdentityEvent(type) {
   return ["beforeCreate", "beforeSignIn", "beforeSendEmail", "beforeSendSms"].some(suffix => type.endsWith(suffix));
 }
 
-function scheduleTimeZone(value) {
-  const zone = resolveVal(value);
-  return zone && !isEndpointResetValue(zone) ? String(zone) : undefined;
+function scheduleString(value, field) {
+  if (value == null || isEndpointResetValue(value)) {
+    if (field === "timeZone") return undefined;
+  } else {
+    const evaluate = typeof value === "object" && value.value;
+    if (typeof evaluate === "function") {
+      value = evaluate.call(value);
+      if (value == null) throw new Error(`scheduleTrigger.${field} expression did not resolve to a value`);
+    }
+    if (observeAsyncTaskOption(value)) throw new Error(`scheduleTrigger.${field} expression returned an asynchronous value`);
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  throw new Error(`scheduleTrigger.${field} did not resolve to a non-empty string`);
 }
 
 const v1ScheduleDurations = {
@@ -953,17 +963,23 @@ const v1ScheduleDurations = {
 };
 
 function describeSchedule(base, input) {
+  if (observeAsyncTaskOption(input)) throw new Error("scheduleTrigger expression returned an asynchronous value");
+  if (typeof input !== "object" || Array.isArray(input)) throw new Error("scheduleTrigger must be an object");
+  const schedule = scheduleString(input.schedule, "schedule");
+  const timeZone = scheduleString(input.timeZone, "timeZone");
+  if (schedule.includes("{{") || timeZone?.includes("{{")) {
+    throw new Error("scheduleTrigger contains an unresolved deployment expression");
+  }
   const retryConfig = triggerNumbers(input.retryConfig,
     ["retryCount", "maxRetrySeconds", "maxBackoffSeconds", "maxDoublings", "minBackoffSeconds"],
     "scheduleTrigger.retryConfig", base.generation === 1 ? v1ScheduleDurations : undefined);
-  const timeZone = scheduleTimeZone(input.timeZone);
   return {
     ...base,
     retry: base.generation !== 1 && (retryConfig.retryCount > 0 || retryConfig.maxRetrySeconds > 0),
     trigger: {
       type: "schedule",
-      schedule: String(resolveVal(input.schedule) || ""),
-      ...(timeZone ? { timeZone } : {}),
+      schedule,
+      timeZone,
       retryConfig,
     },
   };
