@@ -146,7 +146,8 @@ static void lp_free_segments(lp_segment_t *s) {
 static bool lp_dispose_closed(rtdb_server_t *server) {
   for (lp_session_t **link = &server->polls; *link; link = &(*link)->next) {
     lp_session_t *lp = *link;
-    if (!lp->closed) continue;
+    if (!lp->closed && !femu_rtdb_ws_failed(lp->ws)) continue;
+    lp->closed = true;
     *link = lp->next;
     lp_release(lp, "");
     rtdb_observation_t obs = {.server = server, .now_ms = now_millis(server->srv)};

@@ -20,6 +20,5 @@ bool femu_rtdb_ws_failed(const femu_rtdb_ws_t *ws);
 uint64_t femu_rtdb_ws_for_long_polling(femu_rtdb_ws_t *ws);
 /* Zero continues, -1 drops the socket, a positive result is a WebSocket close code. */
 int femu_rtdb_ws_receive(femu_rtdb_ws_t *ws, femu_slice_t frame, int64_t now, const femu_rtdb_rest_observer_t *observer);
-bool femu_rtdb_ws_failed(const femu_rtdb_ws_t *ws);
 void femu_rtdb_ws_disconnect(femu_rtdb_ws_t *ws, int64_t now, const femu_rtdb_rest_observer_t *observer);
 #endif
