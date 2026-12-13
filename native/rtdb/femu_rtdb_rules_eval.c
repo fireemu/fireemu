@@ -14,7 +14,14 @@ bool femu_rtdb_rules_charge_fits(uint64_t work, uint64_t amount)
   return work <= 1073741824U && amount <= 1073741824U - work;
 }
 
+bool femu_rtdb_coverage_fits(uint32_t count, uint32_t used, uint32_t bytes)
+  _ensures(return == (count < 64 && used <= 65536 && bytes <= 65536 - used))
+{
+  return count < 64U && used <= 65536U && bytes <= 65536U - used;
+}
+
 #ifndef C2PULSE
+#include "femu_rtdb_coverage.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -107,6 +114,8 @@ typedef struct {
   const femu_rtdb_requester_t *who;
   uint64_t auth_cost;
   uint64_t work;
+  uint64_t identities[6];
+  unsigned suppressed;
   femu_arena_t arena;
 } eval_t;
 
@@ -1729,7 +1738,135 @@ static bool eval_arguments(eval_t *ev, const femu_rtdb_rules_expr_t *call_node, 
   return true;
 }
 
+static void increment_count(int64_t *count) {
+  if (*count < INT64_MAX) ++*count;
+}
+
+static bool same_result(const femu_rtdb_json_t *a, const femu_rtdb_json_t *b) {
+  if (a->kind != b->kind) return false;
+  if (a->kind == FEMU_RTDB_JSON_NUMBER) return femu_rtdb_number_eq(a->number, b->number);
+  if (a->kind == FEMU_RTDB_JSON_STRING)
+    return a->text_len == b->text_len && (a->text_len == 0 || !memcmp(a->text, b->text, a->text_len));
+  return a->boolean == b->boolean;
+}
+
+static void record_result(histogram_t *h, const femu_rtdb_json_t *value) {
+  coverage_entry_t **slot = &h->first;
+  for (; *slot != NULL; slot = &(*slot)->next) {
+    if (same_result(&(*slot)->value, value)) {
+      increment_count(&(*slot)->count);
+      return;
+    }
+  }
+  size_t bytes = value->text_len;
+  if (bytes > UINT32_MAX || !femu_rtdb_coverage_fits(h->count, h->bytes, (uint32_t)bytes)) {
+    increment_count(&h->omitted);
+    return;
+  }
+  coverage_entry_t *entry = malloc(sizeof(*entry) + bytes);
+  if (entry == NULL) {
+    increment_count(&h->omitted);
+    return;
+  }
+  entry->value = *value;
+  if (bytes != 0) memcpy(entry->bytes, value->text, bytes);
+  entry->value.text = entry->bytes;
+  entry->count = 1;
+  entry->next = NULL;
+  *slot = entry;
+  h->bytes += (uint32_t)bytes;
+  h->count++;
+}
+
+/* Only named opaque variables share an identity within a single evaluation. */
+static uint64_t opaque_id(eval_t *ev, const femu_rtdb_rules_expr_t *node) {
+  static _Atomic uint64_t next = 1;
+  if (node != NULL && node->kind == FEMU_RTDB_RULES_EXPR_NAME) {
+    static const char *const names[] = {"data", "newData", "root", "auth", "query", "http"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+      if (node->text_len == strlen(names[i]) && !memcmp(node_text(ev, node), names[i], node->text_len)) {
+        if (!ev->identities[i]) ev->identities[i] = next++;
+        return ev->identities[i];
+      }
+    }
+  }
+  return next++;
+}
+
+static void observe(eval_t *ev, histogram_t *h, const femu_rtdb_rules_expr_t *node, const val_t *v) {
+  if (ev->suppressed) return;
+  femu_rtdb_json_t result = {0};
+  char buf[32];
+  uint8_t *owned = NULL;
+  switch (v->kind) {
+    case V_NULL: case V_AUTH_EMPTY: break;
+    case V_BOOL:
+      result.kind = FEMU_RTDB_JSON_BOOL;
+      result.boolean = v->b;
+      break;
+    case V_LONG:
+      result.kind = FEMU_RTDB_JSON_NUMBER;
+      result.number = femu_rtdb_number_int(v->l);
+      break;
+    case V_NUM:
+      if (femu_rtdb_number_from_f64(v->num, &result.number)) {
+        result.kind = FEMU_RTDB_JSON_NUMBER;
+      } else {
+        result.kind = FEMU_RTDB_JSON_STRING;
+        result.text_len = femu_rtdb_rules_number_text(v->num, buf);
+        result.text = (const uint8_t *)buf;
+      }
+      break;
+    case V_STR: case V_ORDERING:
+      result.kind = FEMU_RTDB_JSON_STRING;
+      result.text = v->text;
+      result.text_len = v->len;
+      break;
+    case V_UNITS:
+      if (v->len > 65536U) {
+        increment_count(&h->omitted);
+        return;
+      }
+      owned = malloc(3U * v->len + 1U);
+      if (owned == NULL) {
+        increment_count(&h->omitted);
+        return;
+      }
+      for (size_t i = 0; i < v->len; i++) {
+        uint32_t u = v->units[i];
+        if (u >= 0xD800U && u <= 0xDBFFU && i + 1 < v->len && v->units[i+1] >= 0xDC00U && v->units[i+1] <= 0xDFFFU)
+          u = 0x10000U + ((u - 0xD800U) << 10) + (v->units[++i] - 0xDC00U);
+        else if (u >= 0xD800U && u <= 0xDFFFU) u = 0xFFFDU;
+        result.text_len += utf8_put(owned + result.text_len, u);
+      }
+      result.kind = FEMU_RTDB_JSON_STRING;
+      result.text = owned;
+      break;
+    default:
+      result.kind = FEMU_RTDB_JSON_STRING;
+      result.text_len = (size_t)snprintf(buf, sizeof(buf), "hash@%llu", (unsigned long long)opaque_id(ev, node));
+      result.text = (const uint8_t *)buf;
+  }
+  record_result(h, &result);
+  free(owned);
+}
+
+static void observe_name(eval_t *ev, uint32_t index, const femu_rtdb_rules_expr_t *node) {
+  if (!ev->rule->observations) return;
+  val_t name = v_str(node_text(ev, node), node->text_len);
+  observe(ev, &ev->rule->observations[index].name, NULL, &name);
+}
+
+static bool eval_inner(eval_t *ev, uint32_t index, val_t *out);
+
 static bool eval(eval_t *ev, uint32_t index, val_t *out) {
+  if (!eval_inner(ev, index, out)) return false;
+  if (ev->rule->observations)
+    observe(ev, &ev->rule->observations[index].result, node_at_index(ev, index), out);
+  return true;
+}
+
+static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
   const femu_rtdb_rules_expr_t *node = node_at_index(ev, index);
   switch ((femu_rtdb_rules_expr_kind_t)node->kind) {
     case FEMU_RTDB_RULES_EXPR_BOOL:
@@ -1779,6 +1916,7 @@ static bool eval(eval_t *ev, uint32_t index, val_t *out) {
     case FEMU_RTDB_RULES_EXPR_MEMBER: {
       val_t object;
       if (!eval(ev, node->first_child, &object)) return false;
+      observe_name(ev, index, node);
       return member(ev, &object, node_text(ev, node), node->text_len, out);
     }
     case FEMU_RTDB_RULES_EXPR_INDEX: {
@@ -1811,7 +1949,17 @@ static bool eval(eval_t *ev, uint32_t index, val_t *out) {
       }
       val_t object;
       if (!eval(ev, callee_node->first_child, &object)) return false;
-      if (!eval_arguments(ev, node, callee, &args, &count)) return false;
+      observe_name(ev, callee, callee_node);
+      bool callable = object.kind == V_SNAP || object.kind == V_STR || object.kind == V_UNITS ||
+                      object.kind == V_QUERY || object.kind == V_HTTP;
+      if (callable && ev->rule->observations) {
+        val_t method = {.kind = V_METHOD};
+        observe(ev, &ev->rule->observations[callee].result, NULL, &method);
+      }
+      if (!callable) ev->suppressed++;
+      bool ok = eval_arguments(ev, node, callee, &args, &count);
+      if (!callable) ev->suppressed--;
+      if (!ok) return false;
       return call(ev, &object, method_named(node_text(ev, callee_node), callee_node->text_len), args, count, out);
     }
     case FEMU_RTDB_RULES_EXPR_NOT: {
@@ -1842,8 +1990,10 @@ static bool eval(eval_t *ev, uint32_t index, val_t *out) {
         if (value.kind != V_BOOL) return false;
         for (c = node_at_index(ev, c)->next_sibling; c != FEMU_RTDB_RULES_NONE; c = node_at_index(ev, c)->next_sibling) {
           bool decided = op == FEMU_RTDB_RULES_OP_AND ? !value.b : value.b;
-          if (decided) break;
-          if (!eval(ev, c, &value) || value.kind != V_BOOL) return false;
+          if (decided && !ev->rule->observations) break;
+          if (!decided && (!eval(ev, c, &value) || value.kind != V_BOOL)) return false;
+          if (ev->rule->observations && c != node->last_child)
+            observe(ev, &ev->rule->observations[c].prefix, NULL, &value);
         }
         *out = value;
         return true;
@@ -1852,6 +2002,8 @@ static bool eval(eval_t *ev, uint32_t index, val_t *out) {
         val_t next, sum;
         if (!eval(ev, c, &next) || !combine(ev, op, &value, &next, &sum)) return false;
         value = sum;
+        if (ev->rule->observations && c != node->last_child)
+          observe(ev, &ev->rule->observations[c].prefix, NULL, &value);
       }
       *out = value;
       return true;
@@ -2138,5 +2290,7 @@ const femu_rtdb_rules_name_t *femu_rtdb_rules_index_on(const femu_rtdb_rules_t *
   *count = level->index_on_count;
   return level->index_on;
 }
+
+#include "femu_rtdb_coverage.inc"
 
 #endif

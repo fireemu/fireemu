@@ -1164,6 +1164,8 @@ static uint32_t new_node(parser_t *p, femu_rtdb_rules_expr_kind_t kind, size_t a
   node->at = (uint32_t)at;
   node->start = (uint32_t)start;
   node->end = (uint32_t)end;
+  node->diag_start = node->start;
+  node->diag_end = node->end;
   node->first_child = FEMU_RTDB_RULES_NONE;
   node->last_child = FEMU_RTDB_RULES_NONE;
   node->next_sibling = FEMU_RTDB_RULES_NONE;
@@ -1401,6 +1403,8 @@ static uint32_t parse_member_expression(parser_t *p) {
       }
       uint32_t member = new_node(p, FEMU_RTDB_RULES_EXPR_MEMBER, at, start, p->last_end);
       if (member == FEMU_RTDB_RULES_NONE) return member;
+      p->nodes[member].name_start = token.start;
+      p->nodes[member].name_end = (uint32_t)p->last_end;
       p->nodes[member].text_off = token.text_off;
       p->nodes[member].text_len = token.text_len;
       add_child(p, member, expr);
@@ -1416,6 +1420,8 @@ static uint32_t parse_member_expression(parser_t *p) {
       if (step == FEMU_RTDB_RULES_NONE) return step;
       add_child(p, step, expr);
       if (by_name) {
+        p->nodes[step].name_start = p->nodes[index].diag_start;
+        p->nodes[step].name_end = p->nodes[index].diag_end;
         p->nodes[step].text_off = p->nodes[index].text_off;
         p->nodes[step].text_len = p->nodes[index].text_len;
       } else {
@@ -1616,6 +1622,11 @@ static uint32_t parse_binary(parser_t *p, uint8_t min_level) {
     }
     bool associative = op == FEMU_RTDB_RULES_OP_AND || op == FEMU_RTDB_RULES_OP_OR || op == FEMU_RTDB_RULES_OP_ADD;
     if (associative && p->nodes[left].kind == FEMU_RTDB_RULES_EXPR_CHAIN && p->nodes[left].op == (uint8_t)op) {
+      femu_rtdb_rules_expr_t *prefix = &p->nodes[p->nodes[left].last_child];
+      prefix->prefix_start = p->nodes[left].diag_start;
+      prefix->prefix_end = p->nodes[left].diag_end;
+      p->nodes[left].diag_start = p->nodes[left].start;
+      p->nodes[left].diag_end = (uint32_t)end;
       add_child(p, left, right);
       p->nodes[left].end = (uint32_t)end;
       continue;

@@ -18,6 +18,7 @@
 #include "femu_rtdb_push_id.h"
 #include "femu_rtdb_rules_eval.h"
 #include "femu_rtdb_rules_store.h"
+#include "femu_rtdb_coverage.h"
 #include "femu_rtdb_update.h"
 
 #define OWNER "owner"
@@ -478,7 +479,6 @@ void femu_rtdb_rest_pending(femu_rtdb_pending_t what, femu_rtdb_response_t *resp
     case FEMU_RTDB_PENDING_PATCH: message = "femu_cli does not serve PATCH and multi-path updates yet (RTDB-6)"; break;
     case FEMU_RTDB_PENDING_STREAM: message = "femu_cli does not serve event streams yet (RTDB-7)"; break;
     case FEMU_RTDB_PENDING_RULES_PUT: message = "femu_cli does not load Realtime Database rules yet (RTDB-13)"; break;
-    case FEMU_RTDB_PENDING_COVERAGE: message = "femu_cli does not report rules coverage yet (RTDB-13)"; break;
     case FEMU_RTDB_PENDING_NONE: break;
   }
   answer_error(response, 400U, message);
@@ -1555,6 +1555,13 @@ static bool read_body(rest_call_t *call, femu_rtdb_body_method_t method, femu_rt
 
 /* --- The rules route and the inspection route --- */
 
+static femu_slice_t default_rules(const rest_call_t *call) {
+  bool allow_all = call->db->options.rules == FEMU_RTDB_RULES_ALLOW_ALL;
+  const char *fallback = allow_all ? "{\n    \"rules\": {\n        \".read\": true,\n        \".write\": true\n    }\n}"
+                                     : "{\n    \"rules\": {\n        \".read\": false,\n        \".write\": false\n    }\n}";
+  return femu_slice_from_cstr(fallback);
+}
+
 /* `settings`: `/.settings/rules.json`, for an administrator: a read answers the rules text of the namespace (what was
  * loaded, else the default of the rules mode), a `PUT` loads its body as the namespace's rules. */
 static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice_t method) {
@@ -1568,9 +1575,7 @@ static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice
     return;
   }
   if (slice_is(method, "GET")) {
-    const char *fallback = allow_all ? "{\n    \"rules\": {\n        \".read\": true,\n        \".write\": true\n    }\n}"
-                                     : "{\n    \"rules\": {\n        \".read\": false,\n        \".write\": false\n    }\n}";
-    femu_slice_t text = femu_slice_from_cstr(fallback);
+    femu_slice_t text = default_rules(call);
     (void)femu_rtdb_rules_store_get(call->db->loaded, call->ns, &text);
     reset_answer(call->response);
     call->response->status = 200U;
@@ -1608,6 +1613,103 @@ static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice
   answer_error(call->response, 405U, "Unsupported request type");
 }
 
+#include "femu_rtdb_coverage_viewer.h"
+
+static bool coverage_append_bounded(femu_rtdb_text_t *out, const uint8_t *src, size_t len, size_t max_bytes,
+                                    bool *too_large) {
+  if (max_bytes > 0U && (len > max_bytes || out->len > max_bytes - len)) {
+    *too_large = true;
+    return false;
+  }
+  return femu_rtdb_text_append(out, src, len);
+}
+
+static bool coverage_html(const femu_rtdb_text_t *report, size_t max_bytes, femu_rtdb_text_t *out, bool *too_large) {
+  if (!coverage_append_bounded(out, (const uint8_t *)coverage_before, sizeof(coverage_before) - 1U, max_bytes,
+                               too_large)) {
+    return false;
+  }
+  const uint8_t *p = report->bytes;
+  size_t start = 0;
+  for (size_t i = 0; i < report->len; i++) {
+    const char *escape;
+    size_t width = 1;
+    if (p[i] == '<') escape = "\\u003c";
+    else if (p[i] == '&') escape = "\\u0026";
+    else if (report->len - i >= 3U && p[i] == 0xe2 && p[i+1] == 0x80 && (p[i+2] == 0xa8 || p[i+2] == 0xa9)) {
+      escape = p[i+2] == 0xa8 ? "\\u2028" : "\\u2029";
+      width = 3;
+    } else continue;
+    if (!coverage_append_bounded(out, p + start, i - start, max_bytes, too_large) ||
+        !coverage_append_bounded(out, (const uint8_t *)escape, 6U, max_bytes, too_large)) return false;
+    start = i + width;
+    i = start - 1U;
+  }
+  return coverage_append_bounded(out, p + start, report->len - start, max_bytes, too_large) &&
+         coverage_append_bounded(out, (const uint8_t *)coverage_after, sizeof(coverage_after) - 1U, max_bytes,
+                                 too_large);
+}
+
+static bool coverage_json_string(const femu_rtdb_text_t *report, size_t max_bytes, femu_rtdb_text_t *out,
+                                 bool *too_large) {
+  static const char hex[] = "0123456789abcdef";
+  if (!coverage_append_bounded(out, (const uint8_t *)"\"", 1U, max_bytes, too_large)) return false;
+  const uint8_t *p = report->bytes;
+  size_t run = 0U;
+  for (size_t i = 0U; i < report->len; i++) {
+    uint8_t b = p[i];
+    if (b >= 0x20U && b != (uint8_t)'"' && b != (uint8_t)'\\') continue;
+    if (i > run && !coverage_append_bounded(out, p + run, i - run, max_bytes, too_large)) return false;
+    char esc[6];
+    size_t elen = 2U;
+    esc[0] = '\\';
+    if (b == (uint8_t)'"') esc[1] = '"';
+    else if (b == (uint8_t)'\\') esc[1] = '\\';
+    else if (b == (uint8_t)'\b') esc[1] = 'b';
+    else if (b == (uint8_t)'\f') esc[1] = 'f';
+    else if (b == (uint8_t)'\n') esc[1] = 'n';
+    else if (b == (uint8_t)'\r') esc[1] = 'r';
+    else if (b == (uint8_t)'\t') esc[1] = 't';
+    else {
+      esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+      esc[4] = hex[(b >> 4U) & 0x0fU]; esc[5] = hex[b & 0x0fU];
+      elen = 6U;
+    }
+    if (!coverage_append_bounded(out, (const uint8_t *)esc, elen, max_bytes, too_large)) return false;
+    run = i + 1U;
+  }
+  if (report->len > run && !coverage_append_bounded(out, p + run, report->len - run, max_bytes, too_large)) {
+    return false;
+  }
+  return coverage_append_bounded(out, (const uint8_t *)"\"", 1U, max_bytes, too_large);
+}
+
+static void answer_coverage(rest_call_t *call, bool html) {
+  femu_slice_t text = default_rules(call);
+  const femu_rtdb_rules_t *rules = femu_rtdb_rules_store_get(call->db->loaded, call->ns, &text);
+  femu_rtdb_rules_t *fallback = rules ? NULL : femu_rtdb_rules_load(text.ptr, text.len);
+  size_t max_bytes = call->db->options.response_max_bytes;
+  femu_rtdb_text_t report = {0};
+  bool too_large = false;
+  bool ok = femu_rtdb_coverage_report(rules ? rules : fallback, text, rules != NULL, max_bytes, &report, &too_large);
+  femu_rtdb_rules_free(fallback);
+  femu_rtdb_response_t *response = call->response;
+  reset_answer(response);
+  response->status = 200U;
+  if (html) {
+    add_header(response, "Content-Type", "text/html; charset=UTF-8");
+    ok = ok && coverage_html(&report, max_bytes, &response->body, &too_large);
+  } else {
+    json_headers(response);
+    ok = ok && coverage_json_string(&report, max_bytes, &response->body, &too_large);
+  }
+  femu_rtdb_text_free(&report);
+  if (!ok) {
+    if (too_large) answer_error(response, 500U, "The answer is larger than this server sends");
+    else answer_out_of_memory(response);
+  }
+}
+
 /* `inspect`: `databases.json` lists every namespace a request reached, the one asked about included. */
 static void handle_inspect(rest_call_t *call, femu_slice_t name, femu_slice_t method) {
   if (!slice_is(method, "GET")) {
@@ -1623,12 +1725,12 @@ static void handle_inspect(rest_call_t *call, femu_slice_t name, femu_slice_t me
     answer_error(call->response, 401U, "Permission denied");
     return;
   }
-  if (coverage) {
-    femu_rtdb_rest_pending(FEMU_RTDB_PENDING_COVERAGE, call->response);
-    return;
-  }
   if (namespace_tree(call->db, call->ns) == NULL) {
     answer_out_of_memory(call->response);
+    return;
+  }
+  if (coverage) {
+    answer_coverage(call, slice_is(name, "coverage"));
     return;
   }
   size_t count = call->db->namespace_count;

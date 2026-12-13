@@ -222,7 +222,7 @@ static void rt5_replay_trace(const char *name, rt5_trace_stats_t *stats) {
         if (resp.pending != FEMU_RTDB_PENDING_NONE) {
           /* What a later unit serves: the reference went on (or opened a stream); the sequence stops here. */
           if (resp.pending == FEMU_RTDB_PENDING_PATCH) stats->deferred_patch++;
-          if (resp.pending == FEMU_RTDB_PENDING_RULES_PUT || resp.pending == FEMU_RTDB_PENDING_COVERAGE) stats->deferred_rules++;
+          if (resp.pending == FEMU_RTDB_PENDING_RULES_PUT) stats->deferred_rules++;
           CHECK(resp.status == 400U);
           CHECK(line[0] != 'S' && resp.pending != FEMU_RTDB_PENDING_STREAM);
           stats->sequences_cut++;
@@ -592,8 +592,8 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_access_routes(void) {
   CHECK(rt5_refused(rt5_do(db, "POST", "/.inspect/databases.json", NULL, "1"), 405U, "Unsupported request type"));
   CHECK(rt5_refused(rt5_do(db, "GET", "/.inspect/other.json", NULL, NULL), 404U, "404 Not Found"));
   CHECK(rt5_refused(rt5_do(db, "GET", "/.inspect", NULL, NULL), 404U, "404 Not Found"));
-  CHECK(rt5_do(db, "GET", "/.inspect/coverage.json", NULL, NULL) == 400U && g_rt5_resp.pending == FEMU_RTDB_PENDING_COVERAGE);
-  CHECK(rt5_do(db, "GET", "/.inspect/coverage", NULL, NULL) == 400U && g_rt5_resp.pending == FEMU_RTDB_PENDING_COVERAGE);
+  CHECK(rt5_do(db, "GET", "/.inspect/coverage.json", NULL, NULL) == 200U);
+  CHECK(rt5_do(db, "GET", "/.inspect/coverage", NULL, NULL) == 200U);
   /* `/.inspectx` is a data path (and not a `.json` one). */
   CHECK(rt5_do(db, "GET", "/.inspectx", NULL, NULL) == 400U && rt5_body_is("Append .json to your URL to use the REST API."));
   rt5_end(db);

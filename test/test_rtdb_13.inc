@@ -204,6 +204,12 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_kernels(void) {
   CHECK(!femu_rtdb_rules_charge_fits(bound, 1U));
   CHECK(!femu_rtdb_rules_charge_fits(bound + 1U, 0U));
   CHECK(!femu_rtdb_rules_charge_fits(5U, UINT64_MAX));
+  CHECK(femu_rtdb_coverage_fits(63U, 65535U, 1U));
+  CHECK(femu_rtdb_coverage_fits(0U, 65536U, 0U));
+  CHECK(!femu_rtdb_coverage_fits(64U, 0U, 0U));
+  CHECK(!femu_rtdb_coverage_fits(0U, 65536U, 1U));
+  CHECK(!femu_rtdb_coverage_fits(1U, 65537U, 0U));
+  CHECK(!femu_rtdb_coverage_fits(1U, 2U, UINT32_MAX));
   CHECK(FEMU_RTDB_RULES_MAX_STRING_UNITS == 67108864U);
 
   /* `Integer.parseInt` (eval.rs:561). */

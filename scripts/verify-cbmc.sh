@@ -407,6 +407,7 @@ harness verification/cbmc/verify_rtdb_update.c proof_rtdb_keys_after 0 "" "--unw
 harness verification/cbmc/verify_rtdb_update.c proof_rtdb_merge_sort 0 "" "--unwind 8"
 harness verification/cbmc/verify_rtdb_rules.c proof_rtdb_rules_decode_lossy 0 "" "--unwind 7"
 harness verification/cbmc/verify_rtdb_rules.c proof_rtdb_rules_unit_escape 0 "" "--unwind 7 --unwindset strlen.0:14,strcmp.0:14"
+harness verification/cbmc/verify_rtdb_coverage.c proof_rtdb_coverage 0 "" ""
 harness verification/cbmc/verify_rtdb_rules_eval.c proof_rtdb_rules_eval_read 0 "-DCBMC_RTDB_RULES_ABSTRACT_RUN" "--unwind 6 --unwindset femu_arena_init_bounded.0:17,strlen.0:10"
 # Pub/Sub protobuf codec: varint writer against the verified reader, key split and scalar kernels, reader safety.
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_varint_roundtrip 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"

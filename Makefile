@@ -338,6 +338,7 @@ public-rest-core: public-rest-ready
 	python3 test/differential/auth_batch_primary_phones.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/cli_auth_shared_phone_writes.py --native build/femu_cli --reference "$$rust"; \
 	python3 test/differential/rtdb_filtered_events.py "$$rust" build/femu_cli; \
+	python3 test/differential/rtdb_coverage.py "$$rust" build/femu_cli; \
 	python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli
 
 public-rest-functions: public-rest-ready
