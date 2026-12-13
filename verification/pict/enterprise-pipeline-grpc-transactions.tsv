@@ -19,6 +19,7 @@ emulator	future	manual	items
 emulator	past	manual	items
 strict	newOld	manual	missing
 strict	existingOld	auto	items
+emulator	existingRW	auto	items
 emulator	past	auto	missing
 strict	newRW	manual	missing
 strict	empty	auto	missing

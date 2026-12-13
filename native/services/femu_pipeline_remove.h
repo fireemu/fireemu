@@ -40,6 +40,16 @@ static inline uint32_t femu_pipeline_transaction_action(bool owned, bool commit,
   return owned ? 1U : 0U;
 }
 
+/* Until the first successful pull, a producer owns an unannounced transaction. */
+static inline uint32_t femu_pipeline_stream_action(bool owned, bool emitted, bool dropping)
+  _ensures((return == 0) == (!owned || emitted))
+  _ensures((return == 1) == (owned && !emitted && !dropping))
+  _ensures((return == 2) == (owned && !emitted && dropping))
+{
+  if (!owned || emitted) return 0U;
+  return dropping ? 2U : 1U;
+}
+
 /* A recorded wire error carries BadRequest details only in the strict profile. */
 static inline uint32_t femu_pipeline_envelope_status(bool strict, bool recorded)
   _ensures((return == 501) == (strict && !recorded))

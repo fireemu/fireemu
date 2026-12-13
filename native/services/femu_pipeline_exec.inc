@@ -55,7 +55,21 @@ static bool fs_pipeline_document_size(const femu_fs_doc_t *doc, bool selected, f
   return ok;
 }
 
+typedef struct {
+  fs_json_read_kind_t kind;
+  parsed_tx_opts_t options;
+  femu_slice_t token;
+  femu_timestamp_t stamp;
+  bool commit;
+} fs_pg_input_t;
+
 struct femu_grpc_producer {
+  /* Input is borrowed only during evaluation. Cancellation data lives until the first pull. */
+  const fs_pg_input_t *input;
+  femu_services_t *owner;
+  femu_slice_t project, database;
+  femu_i128_t opened;
+  uint8_t token[FEMU_TX_TOKEN_BYTES];
   femu_arena_t arena;
   femu_cow_btree_t view;
   femu_fs_doc_t *docs;
@@ -335,6 +349,10 @@ static femu_svc_err_t fs_pipeline_acquire(femu_services_t *svc, femu_slice_t pro
   return err;
 }
 
+static femu_svc_err_t fs_pg_acquire(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+    const fs_pg_input_t *input, bool admin, femu_i128_t now, fs_pipeline_tx_t *tx,
+    const femu_cow_btree_t **view, femu_i128_t *instant);
+
 static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
     femu_slice_t body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
     uint16_t *status, const char **reason, const char **ct, femu_slice_t *out, femu_grpc_producer_t *producer, fs_pipeline_tx_t *tx) {
@@ -568,9 +586,18 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   q.collection_id = femu_slice_from_bytes(ref->u.str_val.ptr + 1U, ref->u.str_val.len - 1U);
   femu_fs_doc_t *docs = NULL;
   size_t count = 0U;
-  const femu_cow_btree_t *view = producer ? &producer->view : NULL;
+  const femu_cow_btree_t *view = NULL;
   femu_i128_t instant = eff_firestore_now(svc, proj, db, now);
-  if (existing || options_tx) {
+  if (producer && producer->input->kind != FS_READ_LATEST) {
+    if (producer->input->kind == FS_READ_TIME && producer->input->commit)
+      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("auto_commit_transaction requires a transaction or new_transaction consistency selector"),
+                                 femu_slice_from_cstr(""), true, status, reason, ct, out);
+    femu_svc_err_t err = fs_pg_acquire(svc, proj, db, producer->input, admin, now, tx, &view, &instant);
+    if (err == FEMU_SVC_ERR_INVALID_ARGUMENT && producer->input->kind == FS_READ_TIME && svc->fs_err_detail)
+      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(svc->fs_err_detail), femu_slice_from_cstr(""), true,
+                                 status, reason, ct, out);
+    if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
+  } else if (existing || options_tx) {
     femu_svc_err_t err = fs_pipeline_acquire(svc, proj, db, existing, options_tx, admin, now, arena, tx, &view, &instant);
     if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
   } else if (read_time) {
@@ -581,6 +608,11 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(svc->fs_err_detail), femu_slice_from_cstr(""), true,
                                  status, reason, ct, out);
     if (read_error != FEMU_SVC_OK) return reply_svc_err_stream(svc, read_error, arena, status, reason, ct, out);
+  }
+  if (producer) {
+    /* Auto-commit may close the transaction before the transport pulls any frame. */
+    femu_btree_fork_view(view ? view : svc->firestore_store, &producer->view);
+    view = &producer->view;
   }
   femu_svc_err_t err = femu_fs_run_query_ex(svc, proj, db, &q, view, true, false, auth, admin, now, arena, &docs, &count, NULL);
   if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
@@ -737,6 +769,11 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   bool ok = fs_pipeline_evaluate(svc, proj, db, body, auth, admin, now, arena, status, reason, ct, out, producer, &tx);
   if (!tx.token.len) return ok;
   uint32_t action = femu_pipeline_transaction_action(tx.owned, tx.commit, ok && *status == 200U);
+  if (action == 1U && producer) {
+    producer->owner = svc;
+    producer->opened = now;
+    memcpy(producer->token, tx.minted, sizeof(tx.minted));
+  }
   if (action == 2U) {
     femu_cow_btree_t tree;
     fs_staged_write_t *writes;

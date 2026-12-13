@@ -18411,6 +18411,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     femu_svc_err_t re = tx_rollback(svc, proj, db, tx_tok, now);
     if (re != FEMU_SVC_OK) {
       *out_grpc_status = svc_err_to_grpc_code(svc, re, out_grpc_msg);
+      if (re == FEMU_SVC_ERR_ABORTED) *out_grpc_msg = fs_err_text(svc, re, *out_grpc_msg);
       return true;
     }
     svc_buf_t wire;
