@@ -228,11 +228,24 @@ static void fsa_op_free(fsa_op_t *op) {
   op->current = NULL;
 }
 
+static bool fsa_was_deleted(const femu_fs_admin_t *a, femu_slice_t project, femu_slice_t database);
+
 bool femu_fs_admin_next_database(const femu_services_t *svc, size_t *cursor, femu_slice_t *database) {
   const femu_fs_admin_t *admin = svc->fs_admin;
-  if (!admin || *cursor >= admin->db_count) return false;
-  *database = femu_slice_from_cstr(admin->dbs[(*cursor)++].database);
-  return true;
+  size_t live = admin ? admin->db_count : 0U;
+  if (*cursor < live) {
+    *database = femu_slice_from_cstr(admin->dbs[(*cursor)++].database);
+    return true;
+  }
+  while (*cursor - live < svc->fs_declared_db_count) {
+    size_t idx = (*cursor)++ - live;
+    femu_slice_t declared = femu_slice_from_bytes((const uint8_t *)svc->fs_declared_db[idx],
+                                                  svc->fs_declared_db_len[idx]);
+    if (admin && fsa_was_deleted(admin, svc->project_id, declared)) continue;
+    *database = declared;
+    return true;
+  }
+  return false;
 }
 
 const femu_fs_ttl_catalog_t *femu_fs_admin_ttl_catalogs(const femu_services_t *svc) {
