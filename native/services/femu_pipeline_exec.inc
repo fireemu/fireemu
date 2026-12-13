@@ -1,3 +1,4 @@
+#include "femu_pipeline_option_names.h"
 #include "femu_pipeline_remove.h"
 #include "femu_pipeline_sort_name.h"
 
@@ -350,6 +351,55 @@ static const char *fs_pipeline_options_problem(const femu_json_val_t *object, fe
   return NULL;
 }
 
+/* The JSON parser sorts object keys in the same UTF-8 order as stage validation.
+ * A structured map may contain a valid index_mode alongside the offending name. */
+static const femu_json_member_t *fs_pipeline_bad_option(const femu_json_val_t *options, bool structured) {
+  if (!options || options->kind != FEMU_JSON_OBJECT) return NULL;
+  for (size_t i = 0U; i < options->u.object_val.count; ++i) {
+    const femu_json_member_t *entry = &options->u.object_val.members[i];
+    if (structured) {
+      const femu_json_val_t *text = fs_pipeline_member(entry->value, "stringValue", "string_value");
+      if (femu_pipeline_index_mode(femu_slice_eq(entry->key, femu_slice_from_cstr("index_mode")),
+                                   text && text->kind == FEMU_JSON_STRING)) continue;
+    }
+    return entry;
+  }
+  return NULL;
+}
+
+static bool fs_pipeline_option_refusal(femu_services_t *svc, femu_arena_t *arena, const femu_json_member_t *bad,
+    const femu_json_val_t *stage_name, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
+  svc_buf_t message;
+  sbuf_init(&message, arena, 128U);
+  uint32_t refusal = 0U;
+  if (stage_name) {
+    femu_slice_t stage = stage_name->u.str_val;
+    bool unsupported = femu_slice_eq(stage, femu_slice_from_cstr("sort")) ||
+                       femu_slice_eq(stage, femu_slice_from_cstr("remove_fields"));
+    refusal = femu_pipeline_stage_option_refusal(svc->profile.kind == FEMU_PROFILE_STRICT, unsupported);
+    (void)sbuf_puts(&message, refusal == 1U ? "pipeline stage " : "stage ");
+    fs_put_rust_debug_str(&message, stage);
+    if (refusal == 1U) {
+      (void)sbuf_puts(&message, " is unsupported locally");
+    } else {
+      (void)sbuf_puts(&message, ": option ");
+      fs_put_rust_debug_str(&message, bad->key);
+      (void)sbuf_puts(&message, ": no such option");
+    }
+  } else {
+    (void)sbuf_puts(&message, "pipeline option ");
+    fs_put_rust_debug_str(&message, bad->key);
+    (void)sbuf_puts(&message, " is not one of index_mode (a string)");
+  }
+  femu_slice_t text;
+  if (!sbuf_finish_arena(&message, &text))
+    return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+  if (!stage_name)
+    return fs_pipeline_invalid(svc, arena, text, femu_slice_from_cstr(""), true, status, reason, ct, out);
+  return fs_pipeline_error(svc, arena, text, femu_slice_from_cstr(""), refusal != 0U,
+                           refusal == 2U ? "; this text is not observed locally" : NULL, status, reason, ct, out);
+}
+
 /* The schema accepts exactly the native booleans and their lowercase JSON strings. */
 static bool fs_pipeline_commit_enabled(const femu_json_val_t *value) {
   if (!value) return false;
@@ -422,7 +472,9 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   if (fs_pipeline_wire_error(svc, arena, &root, stages, status, reason, ct, out)) return true;
   size_t stage_count = stages && stages->kind == FEMU_JSON_ARRAY ? stages->u.array_val.count : 0U;
   const femu_json_val_t *read_time = NULL, *existing = NULL, *options_tx = NULL;
-  bool valid_structure = fs_pipeline_empty_options(structured, 1U) && pipeline && pipeline->kind == FEMU_JSON_OBJECT &&
+  const femu_json_val_t *options = fs_pipeline_member(structured, "options", NULL);
+  bool has_options = !producer && options && options->kind == FEMU_JSON_OBJECT && options->u.object_val.count > 0U;
+  bool valid_structure = (has_options || fs_pipeline_empty_options(structured, 1U)) && pipeline && pipeline->kind == FEMU_JSON_OBJECT &&
                          pipeline->u.object_val.count == (stages ? 1U : 0U) &&
                          (!stages || stages->kind == FEMU_JSON_ARRAY || stages->kind == FEMU_JSON_NULL);
   bool oom = false;
@@ -432,7 +484,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   if (!problem && !oom) problem = fs_pipeline_options_problem(structured, arena, &oom);
   if (oom) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
   bool invalid_database = !producer && !fs_database_id_is_valid(db);
-  if (problem || !valid_structure || root.u.object_val.count != 1U || invalid_database) {
+  if (has_options || problem || !valid_structure || root.u.object_val.count != 1U || invalid_database) {
     const femu_json_val_t *database = fs_pipeline_member(&root, "database", NULL);
     const femu_json_val_t *commit = fs_pipeline_member(&root, "autoCommitTransaction", "auto_commit_transaction");
     existing = fs_pipeline_member(&root, "transaction", NULL);
@@ -488,6 +540,10 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     if (!structured)
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("Pipeline cannot be empty."), femu_slice_from_cstr(""), false,
                                  status, reason, ct, out);
+    if (has_options) {
+      const femu_json_member_t *bad = fs_pipeline_bad_option(options, true);
+      if (bad) return fs_pipeline_option_refusal(svc, arena, bad, NULL, status, reason, ct, out);
+    }
     if (!pipeline || pipeline->kind == FEMU_JSON_NULL)
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("structured_pipeline requires a pipeline"), femu_slice_from_cstr(""), true,
                                  status, reason, ct, out);
@@ -503,8 +559,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   const femu_json_val_t *stage = &stages->u.array_val.items[0];
   const femu_json_val_t *name = femu_json_object_get(stage, femu_slice_from_cstr("name"));
   const femu_json_val_t *args = femu_json_object_get(stage, femu_slice_from_cstr("args"));
-  if (!fs_pipeline_empty_options(stage, 2U) ||
-      !name || name->kind != FEMU_JSON_STRING || !femu_slice_eq(name->u.str_val, femu_slice_from_cstr("collection")) ||
+  if (!name || name->kind != FEMU_JSON_STRING || !femu_slice_eq(name->u.str_val, femu_slice_from_cstr("collection")) ||
       !args || args->kind != FEMU_JSON_ARRAY || args->u.array_val.count != 1U)
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
   const femu_json_val_t *arg = &args->u.array_val.items[0];
@@ -512,6 +567,11 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   if (arg->kind != FEMU_JSON_OBJECT || arg->u.object_val.count != 1U || !ref || ref->kind != FEMU_JSON_STRING ||
       ref->u.str_val.len < 2U || ref->u.str_val.ptr[0] != '/' || memchr(ref->u.str_val.ptr + 1U, '/', ref->u.str_val.len - 1U))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
+  if (!fs_pipeline_empty_options(stage, 2U)) {
+    const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(stage, "options", NULL), false);
+    if (!producer && bad) return fs_pipeline_option_refusal(svc, arena, bad, name, status, reason, ct, out);
+    return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+  }
   fs_pipeline_window_t before = {0U, UINT64_MAX}, after = {0U, UINT64_MAX};
   fs_pipeline_plan_t plan = {.stages = stages};
   fs_pipeline_order_t *orders = NULL;
@@ -521,9 +581,24 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     const femu_json_val_t *step = &stages->u.array_val.items[i];
     const femu_json_val_t *op = femu_json_object_get(step, femu_slice_from_cstr("name"));
     const femu_json_val_t *params = femu_json_object_get(step, femu_slice_from_cstr("args"));
-    if (!fs_pipeline_empty_options(step, 2U) ||
-        !op || op->kind != FEMU_JSON_STRING || !params || params->kind != FEMU_JSON_ARRAY)
+    if (!op || op->kind != FEMU_JSON_STRING || !params || params->kind != FEMU_JSON_ARRAY)
       return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+    if (!fs_pipeline_empty_options(step, 2U)) {
+      const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(step, "options", NULL), false);
+      /* Only check options after the transform has the expected argument count. */
+      static const char *const unary[] = {"where", "select", "limit", "offset", "add_fields", "distinct"};
+      if (!producer && bad) {
+        size_t count = params->u.array_val.count;
+        bool variadic = femu_slice_eq(op->u.str_val, femu_slice_from_cstr("sort")) ||
+                        femu_slice_eq(op->u.str_val, femu_slice_from_cstr("remove_fields"));
+        bool eligible = (variadic && count > 0U) ||
+                        (count == 2U && femu_slice_eq(op->u.str_val, femu_slice_from_cstr("aggregate")));
+        for (size_t j = 0U; count == 1U && !eligible && j < sizeof(unary) / sizeof(unary[0]); ++j)
+          eligible = femu_slice_eq(op->u.str_val, femu_slice_from_cstr(unary[j]));
+        if (eligible) return fs_pipeline_option_refusal(svc, arena, bad, op, status, reason, ct, out);
+      }
+      return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+    }
     if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("remove_fields"))) {
       if (selection || !fs_pipeline_remove_valid(params))
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
@@ -647,6 +722,9 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       plan.sort = i;
     } else return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
   }
+  if (has_options)
+    return fs_pipeline_error(svc, arena, femu_slice_from_cstr("pipeline options are unsupported locally"),
+                             femu_slice_from_cstr(""), true, NULL, status, reason, ct, out);
   if (!producer) {
     femu_svc_err_t admission = fs_admit_database(svc, proj, db, arena);
     if (admission != FEMU_SVC_OK) return reply_svc_err_stream(svc, admission, arena, status, reason, ct, out);

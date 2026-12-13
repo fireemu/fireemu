@@ -14,7 +14,8 @@ def compare(request, host, path, profile):
     mapping = {"mapValue": {"fields": {"v": field}}}
     order = {"mapValue": {"fields": {"direction": {"stringValue": "ascending"}, "expression": field}}}
     args = {"limit": integer, "offset": integer, "sort": order, "select": mapping,
-            "remove_fields": field, "where": {"booleanValue": True}}
+            "remove_fields": field, "where": {"booleanValue": True},
+            "add_fields": mapping, "distinct": mapping, "aggregate": mapping}
 
     def record(label, body):
         key = "option_names_" + label
@@ -33,7 +34,10 @@ def compare(request, host, path, profile):
             stages = [dict(source)]
             structured = {"pipeline": {"stages": stages}}
             if location not in ("structured", "collection"):
-                stages.append({"name": location, "args": [args[location]]})
+                params = [args[location]]
+                if location == "aggregate":
+                    params.append({"mapValue": {"fields": {}}})
+                stages.append({"name": location, "args": params})
             target = structured if location == "structured" else stages[-1]
             target["options"] = {name: value}
             record("_".join(row.values()), {"structured_pipeline" if proto else "structuredPipeline": structured})
@@ -46,6 +50,8 @@ def compare(request, host, path, profile):
         ("value_first", {"pipeline": {"stages": [{**source, "options": {"x": 1}}]}, "options": unknown}, {}),
         ("structured_first", {"pipeline": {"stages": [{**source, "options": {"x": text}}]}, "options": unknown}, {}),
         ("ordered", {"pipeline": {"stages": [{**source, "options": {"z": integer, "a": field}}]}}, {}),
+        ("stage_first", {"pipeline": {"stages": [{**source, "options": {"z": text}},
+                                                  {"name": "limit", "args": [integer], "options": {"a": text}}]}}, {}),
         ("mixed", {"pipeline": {"stages": [source]}, "options": {"index_mode": text, "x": integer}}, {}),
     ):
         record(label, {"structuredPipeline": structured, **extra})

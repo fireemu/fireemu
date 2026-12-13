@@ -203,6 +203,7 @@ harness verification/cbmc/verify_pipeline_remove.c proof_pipeline_remove 0 "-DFE
 harness verification/cbmc/verify_pipeline_remove.c proof_pipeline_missing_child 0 "-DFEMU_SCALAR_SCANS -DFEMU_PROVE_MISSING_CHILD" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 3"
 harness verification/cbmc/verify_fn_remote_config.c proof_fn_remote_config 0 "" "--unwind 8 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_remote_publish.c proof_functions_remote_publish 0 "" "--unsigned-overflow-check"
+harness verification/cbmc/verify_pipeline_option_names.c proof_pipeline_option_names 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --unwind 2"
 harness verification/cbmc/verify_pipeline_sort_name.c proof_pipeline_sort_name 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 7 --unwindset strlen.0:40,memcmp.0:40,__builtin___vsnprintf_chk.1:32"
 harness verification/cbmc/verify_pipeline_sort_name.c proof_pipeline_sort_direction 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 7 --unwindset strlen.0:40,memcmp.0:40,__builtin___vsnprintf_chk.1:32"
 harness verification/cbmc/verify_pipeline_plain_name.c proof_pipeline_plain_name 0 "" "--unwind 7"

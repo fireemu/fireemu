@@ -1,5 +1,5 @@
 Profile: emulator, strict
 Spelling: camel, proto
-Location: structured, collection, limit, offset, select, sort, remove_fields, where
+Location: structured, collection, limit, offset, select, sort, remove_fields, where, add_fields, distinct, aggregate
 Key: unknown, escaped, empty, indexMode
 Value: integer, text, field, map
