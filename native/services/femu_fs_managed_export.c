@@ -575,6 +575,127 @@ static femu_slice_t me_arena_fmt(femu_arena_t *arena, const char *fmt, ...) {
   return femu_slice_from_bytes(dst, (size_t)n);
 }
 
+/* Partition::Kind schema observer matching Rust `fireemu-core-export/src/managed.rs:114-235`. */
+typedef struct me_schema_s me_schema_t;
+typedef struct {
+  femu_slice_t name;
+  bool repeated;
+  uint8_t codes[16];
+  size_t code_count;
+  me_schema_t *nested;
+} me_prop_schema_t;
+
+struct me_schema_s {
+  me_prop_schema_t *props;
+  size_t count;
+  size_t cap;
+};
+
+static me_prop_schema_t *me_schema_prop(me_schema_t *s, femu_slice_t name, femu_arena_t *arena) {
+  for (size_t i = 0U; i < s->count; i++) {
+    if (femu_slice_eq(s->props[i].name, name)) return &s->props[i];
+  }
+  if (s->count == s->cap) {
+    size_t ncap = s->cap == 0U ? 8U : s->cap * 2U;
+    me_prop_schema_t *np = (me_prop_schema_t *)femu_arena_alloc(arena, ncap * sizeof(*np));
+    if (np == NULL) return NULL;
+    if (s->count > 0U) memcpy(np, s->props, s->count * sizeof(*np));
+    s->props = np;
+    s->cap = ncap;
+  }
+  me_prop_schema_t *p = &s->props[s->count++];
+  memset(p, 0, sizeof(*p));
+  p->name = name;
+  return p;
+}
+
+static void me_prop_add_code(me_prop_schema_t *p, uint8_t code) {
+  for (size_t i = 0U; i < p->code_count; i++) {
+    if (p->codes[i] == code) return;
+  }
+  if (p->code_count < sizeof(p->codes)) p->codes[p->code_count++] = code;
+}
+
+static bool me_schema_observe_val(me_prop_schema_t *p, const femu_value_t *v, femu_arena_t *arena, unsigned depth);
+
+static bool me_schema_observe_map(me_schema_t *s, const femu_value_t *map_val, femu_arena_t *arena, unsigned depth) {
+  if (map_val == NULL || map_val->kind != FEMU_VAL_MAP || depth > 64U) return true;
+  for (size_t i = 0U; i < map_val->u.map_val.count; i++) {
+    me_prop_schema_t *p = me_schema_prop(s, map_val->u.map_val.entries[i].key, arena);
+    if (p == NULL) return false;
+    const femu_value_t *v = map_val->u.map_val.entries[i].value;
+    if (v->kind == FEMU_VAL_ARRAY) {
+      p->repeated = true;
+      for (size_t j = 0U; j < v->u.array_val.count; j++) {
+        if (!me_schema_observe_val(p, &v->u.array_val.items[j], arena, depth + 1U)) return false;
+      }
+    } else {
+      if (!me_schema_observe_val(p, v, arena, depth + 1U)) return false;
+    }
+  }
+  return true;
+}
+
+static bool me_schema_observe_val(me_prop_schema_t *p, const femu_value_t *v, femu_arena_t *arena, unsigned depth) {
+  switch (v->kind) {
+    case FEMU_VAL_DOUBLE: me_prop_add_code(p, 0U); return true;
+    case FEMU_VAL_INT64: me_prop_add_code(p, 1U); return true;
+    case FEMU_VAL_BOOL: me_prop_add_code(p, 2U); return true;
+    case FEMU_VAL_STRING:
+    case FEMU_VAL_NULL: me_prop_add_code(p, 3U); return true;
+    case FEMU_VAL_TIMESTAMP: me_prop_add_code(p, 4U); return true;
+    case FEMU_VAL_BYTES: me_prop_add_code(p, 14U); return true;
+    case FEMU_VAL_GEOPOINT: me_prop_add_code(p, 17U); return true;
+    case FEMU_VAL_REFERENCE: me_prop_add_code(p, 18U); return true;
+    case FEMU_VAL_MAP:
+      if (p->nested == NULL) {
+        p->nested = (me_schema_t *)femu_arena_alloc(arena, sizeof(*p->nested));
+        if (p->nested == NULL) return false;
+        memset(p->nested, 0, sizeof(*p->nested));
+      }
+      return me_schema_observe_map(p->nested, v, arena, depth + 1U);
+    case FEMU_VAL_VECTOR: {
+      if (p->nested == NULL) {
+        p->nested = (me_schema_t *)femu_arena_alloc(arena, sizeof(*p->nested));
+        if (p->nested == NULL) return false;
+        memset(p->nested, 0, sizeof(*p->nested));
+      }
+      me_prop_schema_t *vp = me_schema_prop(p->nested, femu_slice_from_cstr("__vector__"), arena);
+      if (vp == NULL) return false;
+      vp->repeated = true;
+      if (v->u.vector_val.count > 0U) me_prop_add_code(vp, 0U);
+      return true;
+    }
+    case FEMU_VAL_ARRAY:
+      return true;
+  }
+  return true;
+}
+
+static void me_schema_write(const me_schema_t *s, me_buf_t *out, unsigned depth) {
+  if (depth > 64U || out->oom) return;
+  for (size_t i = 0U; i < s->count; i++) {
+    const me_prop_schema_t *prop = &s->props[i];
+    me_buf_t pb = {0}, tb = {0};
+    if (prop->repeated) me_put_varint_field(&tb, 1U, 1ULL);
+    if (prop->code_count > 0U) me_put_delim(&tb, 2U, prop->codes, prop->code_count);
+    if (prop->nested != NULL) {
+      me_buf_t nb = {0};
+      me_schema_write(prop->nested, &nb, depth + 1U);
+      if (nb.oom) tb.oom = true;
+      me_put_delim(&tb, 3U, nb.p, nb.len);
+      me_buf_free(&nb);
+    }
+    me_put_slice(&pb, 1U, prop->name);
+    me_put_delim(&pb, 2U, tb.p, tb.len);
+    me_put_slice(&pb, 3U, prop->name);
+    if (tb.oom || pb.oom) out->oom = true;
+    me_put_delim(out, 2U, pb.p, pb.len);
+    me_buf_free(&tb);
+    me_buf_free(&pb);
+  }
+}
+
 bool femu_fs_managed_encode_export(femu_slice_t export_name,
                                    femu_slice_t database,
                                    const femu_slice_t *collection_ids,
@@ -678,6 +799,7 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
     }
 
     me_buf_t out_log = {0};
+    me_schema_t observed_schema = {0};
     uint64_t p_docs = 0ULL;
     uint64_t p_bytes = 0ULL;
     for (size_t di = 0U; di < doc_count; di++) {
@@ -689,6 +811,11 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
         match = femu_slice_eq(cg, pval);
       }
       if (!match) continue;
+      if (pkind == FEMU_FS_PART_KIND && !me_schema_observe_map(&observed_schema, &docs[di].fields_map, arena, 0U)) {
+        me_buf_free(&out_log);
+        me_buf_free(&overall_log);
+        return false;
+      }
       me_buf_t rec = {0};
       if (!me_encode_entity(&docs[di], database, &rec)) {
         me_buf_free(&rec);
@@ -715,6 +842,7 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
     } else {
       me_put_slice(&pbody, 1U, pval);
       me_put_slice(&schema, 1U, pval);
+      me_schema_write(&observed_schema, &schema, 0U);
     }
     me_put_slice(&pbody, 2U, out_name_s);
     me_put_delim(&pbody, 3U, schema.p, schema.len);
