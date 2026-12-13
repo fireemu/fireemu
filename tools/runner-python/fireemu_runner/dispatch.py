@@ -73,7 +73,7 @@ class Dispatcher:
         self._specs = {spec["name"]: spec for spec in manifest["functions"]}
         self._writer = writer
         self._active = 0
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
 
     def _check(self, message: dict) -> tuple[dict, object]:
         spec = self._specs.get(message["function"])
@@ -88,6 +88,10 @@ class Dispatcher:
         if not callable(function):
             raise LookupError("missing function entry point")
         return spec, function
+
+    def drain(self):
+        with self._lock:
+            self._lock.wait_for(lambda: self._active == 0)
 
     def reserve(self) -> bool:
         with self._lock:
@@ -142,6 +146,7 @@ class Dispatcher:
         finally:
             with self._lock:
                 self._active -= 1
+                self._lock.notify_all()
 
     def _send_log(self, level: str, text: str, invocation: str, function: str) -> None:
         try:

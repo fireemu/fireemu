@@ -7,6 +7,13 @@
 
 #include "pal.h"
 
+static inline bool femu_python_clock_supported(bool virtual_date, bool virtual_timers, bool version_one, bool date, bool timers)
+  _ensures((virtual_date || virtual_timers) ==> return == (version_one && date && (!virtual_timers || timers)))
+  _ensures((!virtual_date && !virtual_timers) ==> return)
+{
+  return (!virtual_date && !virtual_timers) || (version_one && date && (!virtual_timers || timers));
+}
+
 static inline bool femu_fn_choose_python(bool declared, bool python, bool package, bool requirements)
   _ensures(declared ==> return == python)
   _ensures(!declared ==> return == (!package && requirements))

@@ -6,6 +6,8 @@ the daemon messages this runner serves (`invoke` and `shutdown`). Diagnostics ar
 a JSON parser error can quote the payload.
 """
 
+from __future__ import annotations
+
 import json
 import re
 import threading
@@ -134,6 +136,11 @@ def _decode_message(payload: bytes) -> dict:
 
 
 def read_frame(stream) -> dict | None:
+    payload = read_payload(stream)
+    return None if payload is None else _decode_message(payload)
+
+
+def read_payload(stream) -> bytes | None:
     """Reads one message from a binary stream; `None` at a clean end between frames."""
     length = 0
     digits = 0
@@ -157,7 +164,7 @@ def read_frame(stream) -> dict | None:
     payload = stream.read(length)
     if len(payload) != length:
         raise ProtocolError("truncated")
-    return _decode_message(payload)
+    return payload
 
 
 class FrameWriter:

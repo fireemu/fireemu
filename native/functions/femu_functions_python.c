@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -76,7 +77,8 @@ static bool run_probe(const char *source, const char *python, const char *displa
   pid_t child = fork();
   if (child < 0) goto done;
   if (!child) {
-    setpgid(0, 0);
+    const struct rlimit limit = {65536, 65536};
+    if (setpgid(0, 0) || setrlimit(RLIMIT_FSIZE, &limit)) _exit(126);
     if (dup2(input, 0) < 0 || dup2(output, 1) < 0 || dup2(diagnostic, 2) < 0 || chdir(source)) _exit(126);
     for (int fd = 3; fd < max_fd; ++fd)
       if (fd != failure[1]) close(fd);
@@ -93,6 +95,8 @@ static bool run_probe(const char *source, const char *python, const char *displa
   for (;;) {
     pid_t rc = waitpid(child, status, WNOHANG);
     if (rc == child) {
+      /* The interpreter can exit while a descendant still holds the capture files. */
+      kill(-child, SIGKILL);
       int code;
       if (WIFEXITED(*status) && WEXITSTATUS(*status) == 127 && read(failure[0], &code, sizeof code) == sizeof code)
         snprintf(error, cap, "cannot run %s: %s (os error %d)", display, strerror(code), code);

@@ -1,4 +1,5 @@
 #include "femu_firebase_json.h"
+#include "femu_functions_discovery.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -502,6 +503,27 @@ static bool fbj_functions(fbj_ctx_t *c, const femu_json_val_t *section) {
       return fbj_fail(c, "firebase.json: %s.runtime must be a runtime name", label);
     memcpy(c->out->functions_runtime, runtime->u.str_val.ptr, runtime->u.str_val.len);
     c->out->functions_runtime[runtime->u.str_val.len] = 0;
+    if (strlen(c->out->functions_runtime) != runtime->u.str_val.len ||
+        !femu_functions_runtime_supported(c->out->functions_runtime))
+      return fbj_fail(c, "firebase.json: %s declares unsupported runtime %s; expected nodejs<major> or python310 to python314",
+                      label, c->out->functions_runtime);
+  }
+  const femu_json_val_t *ignore = fbj_member(chosen, "ignore");
+  if (ignore) {
+    if (ignore->kind != FEMU_JSON_ARRAY) return fbj_fail(c, "firebase.json: %s.ignore must be an array", label);
+    for (size_t i = 0; i < ignore->u.array_val.count; ++i)
+      if (ignore->u.array_val.items[i].kind != FEMU_JSON_STRING)
+        return fbj_fail(c, "firebase.json: %s.ignore must contain strings", label);
+    femu_arena_t arena;
+    femu_slice_t json;
+    if (!femu_arena_init(&arena, 8192U)) return fbj_fail(c, "out of memory");
+    bool ok = femu_json_write(ignore, &arena, &json) == FEMU_JSON_OK && json.len < sizeof c->out->functions_ignore;
+    if (ok) {
+      memcpy(c->out->functions_ignore, json.ptr, json.len);
+      c->out->functions_ignore[json.len] = 0;
+    }
+    femu_arena_destroy(&arena);
+    if (!ok) return fbj_fail(c, "firebase.json: %s.ignore is too large", label);
   }
   const femu_json_val_t *source = fbj_member(chosen, "source");
   if (source == NULL) return true;

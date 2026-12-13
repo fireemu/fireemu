@@ -61,6 +61,7 @@ typedef struct {
   size_t database_count;
   femu_firebase_json_database_t databases[FEMU_FIREBASE_JSON_MAX_DATABASES];
   char functions_runtime[64];
+  char functions_ignore[8192];
   char functions_source[FEMU_FIREBASE_JSON_MAX_PATH]; /* empty: no `functions` section */
   /* Each emulator entry records its presence separately from an explicit port. */
   bool has_database, has_database_port;

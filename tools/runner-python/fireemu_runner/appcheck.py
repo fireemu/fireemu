@@ -7,8 +7,7 @@ boundary does not apply to it, so the runner makes the SDK's own check meaningfu
 
 - when the daemon names the App Check emulator's JWKS (`FIREEMU_APP_CHECK_JWKS_URL`, a loopback address), the
   Admin SDK's App Check service is replaced, before any user code runs, by one that fetches keys from it alone, so
-  only a token the emulator's key signed verifies, and the runner tells the daemon the callables do not consume tokens (`consumeAppCheckToken:
-  disabled`, true: the SDK verifies with `consume=False`), which lets the daemon forward the header;
+  only a token the emulator's key signed verifies, and the runner tells the daemon the callables do not consume tokens (`consumeAppCheckToken: false` because the SDK verifies with `consume=False`), which lets the daemon forward the header;
 - otherwise nothing is changed and the runner says nothing, so the daemon keeps removing the header before the
   function and the SDK never fetches a key from Google.
 

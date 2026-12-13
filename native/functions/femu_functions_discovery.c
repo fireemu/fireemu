@@ -382,11 +382,19 @@ bool femu_find_worker_node(femu_node_location_t *node) {
   return find_node(node, true);
 }
 
+static bool python_runtime(const char *runtime) {
+  return strlen(runtime) == 9 && !strncmp(runtime, "python31", 8) && runtime[8] >= '0' && runtime[8] <= '4';
+}
+
+bool femu_functions_runtime_supported(const char *runtime) {
+  return !runtime || !*runtime || python_runtime(runtime) ||
+         (!strncmp(runtime, "nodejs", 6) && runtime[6] && !runtime[6 + strspn(runtime + 6, "0123456789")]);
+}
+
 bool femu_functions_python(const char *source, const char *runtime) {
   char path[PATH_MAX];
   bool declared = runtime && *runtime;
-  bool python = declared && strlen(runtime) == 9 && !strncmp(runtime, "python31", 8) &&
-                runtime[8] >= '0' && runtime[8] <= '4';
+  bool python = declared && python_runtime(runtime);
   bool package = !declared && join(path, source, "package.json") && !access(path, F_OK);
   bool requirements = !declared && join(path, source, "requirements.txt") && !access(path, F_OK);
   return femu_fn_choose_python(declared, python, package, requirements);

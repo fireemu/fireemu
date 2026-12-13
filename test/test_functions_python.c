@@ -3,6 +3,9 @@
 #endif
 #include "femu_functions_discovery.h"
 #include "femu_functions_python.h"
+#include "femu_functions_pal.h"
+#include "femu_firebase_json.h"
+#include "femu_functions_control_test.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,8 +35,17 @@ void test_functions_python(void) {
     if (pkg) fixture_file(package, "{}");
     if (req) fixture_file(requirements, "");
     bool automatic = !strcmp(runtime, "auto");
+    static femu_firebase_json_t config;
+    char json[256], diagnostic[512];
+    snprintf(json, sizeof json, "{\"functions\":{\"source\":\"functions\",\"runtime\":\"%s\"}}", runtime);
+    bool supported = !strcmp(runtime, "nodejs20") || (!strncmp(runtime, "python31", 8) && runtime[8] <= '4');
+    if (!automatic) {
+      assert(femu_firebase_json_parse(femu_slice_from_cstr(json), "firebase.json", root, &config, NULL, NULL,
+                                      diagnostic, sizeof diagnostic) == supported);
+      if (!supported) assert(strstr(diagnostic, runtime));
+    }
     assert(femu_functions_python(root, automatic ? NULL : runtime) ==
-           (automatic ? !pkg && req : !strncmp(runtime, "python", 6)));
+           (automatic ? !pkg && req : supported && !strncmp(runtime, "python", 6)));
     if (pkg) assert(!unlink(package));
     if (req) assert(!unlink(requirements));
     ++count;
@@ -41,6 +53,21 @@ void test_functions_python(void) {
   assert(count >= 5 && !fclose(table));
   assert(!femu_functions_python(root, "python315"));
   assert(!femu_functions_python(root, "python31/"));
+  const char *hello[] = {
+      "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6001,\"manifest\":{\"functions\":[]}}",
+      "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6002,\"manifest\":{\"functions\":[{\"name\":\"extra\",\"trigger\":{\"type\":\"http\"}}]}}",
+      "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6003,\"manifest\":{\"functions\":[]}}"};
+  uint16_t ports[3];
+  assert(!femu_fn_test_python_hellos(hello, 1, true, ports));
+  assert(femu_fn_test_python_hellos(hello, 3, false, ports));
+  assert(ports[0] == 6001 && ports[1] == 6001 && ports[2] == 6003);
+  assert(femu_python_clock_supported(true, true, true, true, true));
+  assert(!femu_python_clock_supported(false, true, false, false, false));
+  assert(femu_python_clock_supported(true, false, true, true, false));
+  assert(!femu_python_clock_supported(true, true, true, true, false));
+  assert(!femu_python_clock_supported(true, false, false, true, false));
+  assert(!femu_python_clock_supported(true, false, true, false, false));
+  assert(femu_python_clock_supported(false, false, false, false, false));
   femu_python_env_t env;
   char error[4096], bin[PATH_MAX], script[PATH_MAX], link[PATH_MAX];
   assert(!femu_python_preflight(root, "python312", &env, error, sizeof error));
@@ -72,5 +99,9 @@ void test_functions_python(void) {
   femu_python_argv(&env, "runner.py", root, argv);
   assert(!strcmp(argv[0], link) && !strcmp(argv[1], "runner.py") && !strcmp(argv[2], "--source"));
   assert(argv[3] == root && !strcmp(argv[4], "--codebase") && !strcmp(argv[5], "default") && !argv[6]);
+  fixture_file(script, "#!/bin/sh\nprintf '3.12\\n1.0\\n'\nexec yes output\n");
+  assert(!femu_python_preflight(root, "python312", &env, error, sizeof error));
+  fixture_file(script, "#!/bin/sh\nprintf '3.12\\n1.0\\n'\nexec yes diagnostic >&2\n");
+  assert(!femu_python_preflight(root, "python312", &env, error, sizeof error));
   assert(!unlink(script) && !unlink(link) && !rmdir(bin) && !rmdir(env.venv) && !rmdir(root));
 }

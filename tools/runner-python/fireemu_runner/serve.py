@@ -170,6 +170,8 @@ def start_server(functions: dict, manifest: dict, secret: str, gate: Environment
     """Starts the server on a free loopback port; returns `(server, port)`."""
     router = RunnerRouter(functions, manifest, os.environ.get("GCLOUD_PROJECT", ""), secret, gate, fixed_identity)
     server = make_server("127.0.0.1", 0, router, threaded=True, request_handler=_QuietHandler)
+    # ThreadingMixIn.server_close waits for accepted requests, including streaming bodies.
+    server.daemon_threads = False
     import threading
 
     threading.Thread(target=server.serve_forever, daemon=True, name="http").start()

@@ -96,8 +96,6 @@ def serve(
     }
     if inspector_port is not None:
         hello["inspectorPort"] = inspector_port
-    from .reload import ready
-    ready()
     writer.write(hello)
     dispatcher = Dispatcher(functions, manifest, writer, gate, fixed_identity=function is not None)
     try:
@@ -136,6 +134,8 @@ def serve(
     finally:
         if server is not None:
             server.shutdown()
+            server.server_close()
+        dispatcher.drain()
 
 
 def run(argv) -> int:

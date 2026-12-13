@@ -328,7 +328,7 @@ def describe_endpoint(name: str, endpoint, app_check_verified: bool = False) -> 
         described["trigger"] = {"type": "http", "callable": True}
         if app_check_verified:
             # The SDK verifies the token itself, against the App Check emulator's keys, and never consumes it.
-            described["trigger"]["consumeAppCheckToken"] = "disabled"
+            described["trigger"]["consumeAppCheckToken"] = False
     elif endpoint.scheduleTrigger is not None:
         described["trigger"], described["retry"] = _schedule_trigger(endpoint.scheduleTrigger)
     elif endpoint.blockingTrigger is not None:

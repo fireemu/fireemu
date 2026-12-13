@@ -68,6 +68,7 @@ typedef struct {
   char denial[2048];
   char auto_fn_dir[512];
   const char *function_source;
+  bool missing_function_source;
   char absolute_source[PATH_MAX];
   femu_python_env_t python;
   bool is_python;
@@ -1088,7 +1089,7 @@ static void plan_json(const execution *x, const char *cwd) {
   if (x->started[FUNCTIONS]) {
     begin(w, NULL, '{');
     string(w, "codebase", "default");
-    string(w, "source", x->function_source);
+    string(w, "source", x->missing_function_source ? NULL : x->function_source);
     string(w, "error", x->function_error);
     string(w, "language", x->is_python ? "python" : "node");
     string(w, "declaredRuntime", *x->fb->functions_runtime ? x->fb->functions_runtime : NULL);
@@ -1235,7 +1236,8 @@ static bool check_functions(execution *x) {
   x->is_python = femu_functions_python(x->function_source, runtime);
   if (x->is_python && realpath(x->function_source, x->absolute_source)) x->function_source = x->absolute_source;
   struct stat st;
-  if (stat(x->function_source, &st) || !S_ISDIR(st.st_mode))
+  x->missing_function_source = stat(x->function_source, &st) || !S_ISDIR(st.st_mode);
+  if (x->missing_function_source)
     return asprintf(&x->function_error, "the Functions codebase \"default\": source \"%s\" is not a directory",
                     x->function_source) >= 0;
   if (x->cfg.functions_runner) {

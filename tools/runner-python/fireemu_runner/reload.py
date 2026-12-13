@@ -1,18 +1,33 @@
 """Supervise immutable Python source generations while keeping the daemon's IPC descriptors."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
+import queue
 import signal
-import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
+from .framing import FrameWriter, ProtocolError, read_payload
 
-def capture(source, destination=None):
+
+def ignored(path, patterns):
+    for pattern in patterns:
+        pattern = pattern.removeprefix("./").removeprefix("**/")
+        if pattern.startswith("*"):
+            if path.endswith(pattern[1:]):
+                return True
+        elif path == pattern or path.startswith(pattern + "/"):
+            return True
+    return False
+
+
+def capture(source, destination=None, patterns=()):
     """Hash logical paths and contents, expanding aliases separately and rejecting cycles."""
     digest = hashlib.sha256()
     entries = 0
@@ -27,6 +42,8 @@ def capture(source, destination=None):
             raise ValueError(f"{root}: source directory link creates a cycle")
         paths = []
         for path in root.iterdir():
+            if ignored(path.relative_to(source).as_posix(), patterns):
+                continue
             entries += 1
             if entries > 100000:
                 raise ValueError("Functions source trees may contain at most 100000 entries")
@@ -73,83 +90,212 @@ def capture(source, destination=None):
     return digest.digest(), max(0.5, entries / 20000, (256 * 1024 * 1024 - remaining) / (64 * 1024 * 1024))
 
 
-def ready():
-    """Only the selected worker may read daemon frames or announce its HTTP port."""
-    fd = os.environ.pop("FIREEMU_PYTHON_READY_FD", None)
-    if fd is not None:
-        with socket.socket(fileno=int(fd)) as channel:
-            channel.sendall(b"R")
-            if channel.recv(1) != b"G":
-                raise RuntimeError("Python generation discarded")
-
-
 def stop(worker):
     if worker.poll() is None:
         worker.terminate()
-        try:
-            worker.wait(timeout=0.2)
-        except subprocess.TimeoutExpired:
-            worker.kill()
-            worker.wait()
+    try:
+        worker.wait(timeout=0.2)
+    except subprocess.TimeoutExpired:
+        worker.kill()
+        worker.wait()
+    worker.stdin.close()
+    worker.stdout.close()
+
+
+class Generation:
+    """A snapshot remains owned until all workers have finished their last requests."""
+
+    def __init__(self):
+        self.snapshot = tempfile.TemporaryDirectory(prefix="fireemu-python-")
+        self.root = Path(self.snapshot.name).resolve()
+        self.workers = {}
+
+    def close(self):
+        for worker in self.workers.values():
+            if worker.poll() is None:
+                worker.terminate()
+        for worker in self.workers.values():
+            stop(worker)
+        self.snapshot.cleanup()
+
+    def send(self, message, payload=None):
+        for name, worker in self.workers.items():
+            if message["type"] == "invoke" and name and message["function"] != name:
+                continue
+            if payload is None:
+                FrameWriter(worker.stdin).write(message)
+            else:
+                # Preserve raw CloudEvent data, including numeric spelling.
+                worker.stdin.write(str(len(payload)).encode() + b"\n" + payload)
+                worker.stdin.flush()
 
 
 def supervise(args):
     index = args.index("--source") + 1
     source = Path(args[index]).resolve(strict=True)
-    active = None
-    snapshot = None
-    previous = None
+    isolated = os.environ.pop("FIREEMU_PYTHON_ISOLATE", "") == "1"
+    writer = FrameWriter(sys.stdout.buffer)
+    inbox = queue.Queue(maxsize=128)
+    active = candidate = previous = plan = None
+    retired = []
+    clock = json.loads(os.environ.get("FIREEMU_CLOCK_JSON", "{}"))
+    clock_anchor = time.monotonic_ns()
+    patterns = []
+
+    def launch_clock():
+        current = clock.copy()
+        if current.get("following"):
+            delta = time.monotonic_ns() - clock_anchor
+            for key in ("instantNanos", "elapsedNanos"):
+                current[key] = str(int(current[key]) + delta)
+        return current
 
     def shutdown(*_):
         raise SystemExit(0)
 
+    def read(stream, worker=None):
+        try:
+            while payload := read_payload(stream):
+                inbox.put((worker, json.loads(payload), payload))
+        except (OSError, ValueError, ProtocolError):
+            pass
+        finally:
+            inbox.put((worker, None, None))
+
+    def receive(expected=(), sender=None, timeout=15):
+        """Continue servicing the live workers during discovery and the daemon's validation."""
+        nonlocal clock_anchor
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise queue.Empty
+            worker, message, payload = inbox.get(timeout=remaining)
+            if message is None:
+                if worker is None:
+                    shutdown()
+                if active and worker in active.workers.values():
+                    raise SystemExit(1)
+                if candidate and worker in candidate.workers.values():
+                    raise ValueError("Python worker failed discovery")
+                continue
+            kind = message["type"]
+            if worker is sender and kind in expected:
+                return message
+            if worker:
+                if kind in ("log", "result") and not str(message.get("invocationId", "")).startswith("clk-"):
+                    writer.write(message)
+            elif kind == "shutdown":
+                shutdown()
+            elif kind == "clock:set":
+                clock.update(message)
+                clock_anchor = time.monotonic_ns()
+                if active:
+                    active.send(message)
+                if candidate:
+                    candidate.send(message)
+            elif kind == "invoke" and active:
+                active.send(message, payload)
+            elif kind == "worker:recycle" and active:
+                raise SystemExit(1)
+
+    def launch(name, extra):
+        command = args.copy()
+        command[index] = str(candidate.root)
+        if name:
+            command.extend(["--function", name])
+        env = dict(environment, **extra)
+        env["FIREEMU_CLOCK_JSON"] = json.dumps(launch_clock())
+        worker = subprocess.Popen([sys.executable, sys.argv[0], *command], cwd=candidate.root,
+                                  env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        candidate.workers[name] = worker
+        threading.Thread(target=read, args=(worker.stdout, worker), daemon=True).start()
+        hello = receive(("hello",), worker)
+        if "revision" in clock:
+            # A clock change may have arrived while the SDK was importing the codebase.
+            FrameWriter(worker.stdin).write({**launch_clock(), "type": "clock:set", "invocationId": "clk-ready"})
+            while True:
+                result = receive(("result",), worker)
+                if result["invocationId"] == "clk-ready":
+                    if not result["ok"]:
+                        raise ValueError("Python clock synchronization failed")
+                    break
+        return hello
+
+    generation = 0
     signal.signal(signal.SIGTERM, shutdown)
+    daemon_input = os.fdopen(os.dup(sys.stdin.fileno()), "rb")
+    threading.Thread(target=read, args=(daemon_input,), daemon=True).start()
     try:
-        while active is None or active.poll() is None:
+        while True:
+            for old in retired.copy():
+                if all(worker.poll() is not None for worker in old.workers.values()):
+                    old.close()
+                    retired.remove(old)
             delay = 0.5
             try:
-                stamp, delay = capture(source)
-                if stamp != previous:
-                    candidate = tempfile.TemporaryDirectory(prefix="fireemu-python-")
-                    try:
-                        root = Path(candidate.name).resolve()
-                        if capture(source, root)[0] != stamp:
-                            raise ValueError("Python source changed during snapshot")
-                        command = args.copy()
-                        command[index] = str(root)
-                        parent, child = socket.socketpair()
-                        with parent, child:
-                            env = dict(os.environ, FIREEMU_PYTHON_READY_FD=str(child.fileno()),
-                                       FIREEMU_ORIGINAL_SOURCE=str(source), FIREEMU_SNAPSHOT_SOURCE=str(root),
-                                       PYTHONPATH=str(root))
-                            worker = subprocess.Popen([sys.executable, sys.argv[0], *command], cwd=root,
-                                                      env=env, pass_fds=(child.fileno(),))
-                            child.close()
-                            try:
-                                parent.settimeout(15)
-                                if parent.recv(1) != b"R":
-                                    previous = stamp
-                                    raise ValueError("Python worker failed discovery")
-                                if capture(source)[0] != stamp:
-                                    raise ValueError("Python source changed during discovery")
-                                if active:
-                                    stop(active)
-                                    snapshot.cleanup()
-                                parent.sendall(b"G")
-                                active, snapshot, previous = worker, candidate, stamp
-                            finally:
-                                if active is not worker:
-                                    stop(worker)
-                    finally:
-                        if snapshot is not candidate:
-                            candidate.cleanup()
-            except (OSError, ValueError, RuntimeError) as exc:
-                print(f"[functions] {exc}", file=sys.stderr)
+                stamp, delay = capture(source, patterns=patterns) if active else (None, delay)
+                if active is None or stamp != previous:
+                    writer.write({"type": "python:refresh"})
+                    settings = receive(("python:environment",))
+                    patterns = settings["ignore"]
+                    if "variables" not in settings:
+                        raise ValueError("invalid Functions dotenv")
+                    environment = {**settings["variables"], **os.environ}
+                    environment["FIREEMU_LOCAL_SECRETS_JSON"] = json.dumps(settings["secrets"])
+                    candidate = Generation()
+                    environment.update(FIREEMU_ORIGINAL_SOURCE=str(source), FIREEMU_SNAPSHOT_SOURCE=str(candidate.root),
+                                       PYTHONPATH=str(candidate.root))
+                    snapshot_stamp, delay = capture(source, candidate.root, patterns)
+                    if active and snapshot_stamp != stamp:
+                        raise ValueError("Python source changed during snapshot")
+                    previous = snapshot_stamp
+                    hello = launch("", {})
+                    if isolated:
+                        if plan is None:
+                            writer.write({**hello, "type": "isolation:discovery"})
+                            plan = receive(("isolation:plan",))
+                        stop(candidate.workers.pop(""))
+                        ports = {}
+                        specs = {spec["name"]: spec for spec in hello["manifest"]["functions"]}
+                        for item in plan["functions"]:
+                            name = item["name"]
+                            if name not in specs:
+                                raise ValueError("isolated function removed")
+                            allowed = item.get("secrets", specs[name].get("platformOptions", {}).get("secrets", []))
+                            extra = {key: settings["secrets"][key] for key in allowed if key in settings["secrets"]}
+                            extra.update(K_SERVICE=name, FUNCTION_TARGET=item["entryPoint"],
+                                         FUNCTION_SIGNATURE_TYPE=item["signature"], FIREEMU_LOCAL_SECRETS_JSON="{}")
+                            child = launch(name, extra)
+                            if child["manifest"]["functions"] != [specs[name]]:
+                                raise ValueError("isolated function manifest changed during startup")
+                            ports[name] = child["httpPort"] or 0
+                        hello.update(ports=ports, httpPort=max(ports.values(), default=0) or None)
+                    if capture(source, patterns=patterns)[0] != snapshot_stamp:
+                        raise ValueError("Python source changed during discovery")
+                    writer.write(hello)
+                    if receive(("python:accept", "python:reject"))["type"] == "python:accept":
+                        old, active, candidate = active, candidate, None
+                        generation += 1
+                        if old:
+                            retired.append(old)
+                            old.send({"type": "shutdown"})
+                        if isolated:
+                            for name, worker in active.workers.items():
+                                writer.write({"type": "worker:state", "name": name, "alive": True, "generation": generation, "pid": worker.pid})
+            except (OSError, ValueError, RuntimeError, queue.Empty) as exc:
+                print(f"[functions] {exc or 'Python discovery timed out'}", file=sys.stderr)
                 if active is None:
                     return 1
-            time.sleep(delay)
-        return active.returncode
+            finally:
+                if candidate:
+                    candidate.close()
+                    candidate = None
+            try:
+                receive(timeout=delay)
+            except queue.Empty:
+                pass
     finally:
-        if active:
-            stop(active)
-            snapshot.cleanup()
+        for generation in [active, *retired]:
+            if generation:
+                generation.close()

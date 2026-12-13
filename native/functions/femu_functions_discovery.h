@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+bool femu_functions_runtime_supported(const char *runtime);
 bool femu_functions_python(const char *source, const char *runtime);
 bool femu_find_python_runner(char path[PATH_MAX], char *error, size_t cap);
 

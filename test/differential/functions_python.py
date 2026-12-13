@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 REFERENCE = Path(os.getenv("FIREEMU_REFERENCE", "/Users/tk/work/fireemu-fstar/docs.local/handoff/codex-takeover/ref-0793/reference/target/debug/fireemu"))
@@ -28,6 +29,19 @@ def plan(binary, directory):
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp).resolve()
     source = root / "functions"
+    for runtime in ("python39", "python315", "dart3", "nodejsx", "python312"):
+        (root / "firebase.json").write_text(json.dumps({"functions": {"source": "functions", "runtime": runtime}}))
+        outcomes = []
+        for binary in (REFERENCE, ROOT / "build/femu_cli"):
+            result = subprocess.run([binary, "exec", "--plan", "--json", "--", "true"], cwd=root,
+                                    capture_output=True, text=True, timeout=10)
+            if runtime == "python312":
+                entry, = json.loads(result.stdout)["functions"]
+                assert entry["source"] is None and entry["error"], entry
+            else:
+                assert result.returncode and runtime in result.stderr, result
+            outcomes.append(result.returncode)
+        assert outcomes[0] == outcomes[1], outcomes
     source.mkdir()
     python = source / "venv/bin/python"
     python.parent.mkdir(parents=True)
@@ -88,6 +102,11 @@ def check_snapshots():
         (source / "__pycache__/dangling").symlink_to("missing")
         (source / "cache.pyo").touch()
         assert capture(source)[0] == stamp
+        (source / "ignored").mkdir()
+        (source / "ignored/dangling").symlink_to("missing")
+        assert capture(source, patterns=["./ignored"])[0] == stamp
+        (source / "ignored/dangling").unlink()
+        (source / "ignored").rmdir()
         (shared / "value").write_text("after")
         assert capture(source)[0] != stamp
         for alias in ("first", "second"):
@@ -107,54 +126,122 @@ def check_snapshots():
             link.unlink()
 
 
-def check_reload():
+DRIVER = r"""
+import json, os, sys, threading, time
+from pathlib import Path
+sys.path.insert(0, os.environ["RUNNER_ROOT"])
+from fireemu_runner.framing import FrameWriter, read_frame
+from fireemu_runner.reload import supervise
+if os.environ.pop("FIREEMU_PYTHON_WATCH", None):
+    sys.exit(supervise(sys.argv[1:]))
+revision = (Path(sys.argv[sys.argv.index("--source") + 1]) / "revision").read_text()
+Path(__file__).with_suffix("." + revision).write_text(str(os.getpid()))
+if revision == "invalid":
+    sys.exit(1)
+writer = FrameWriter(sys.stdout.buffer)
+names = ["changed"] if revision == "changed" else ["a", "b"]
+if "--function" in sys.argv:
+    names = [sys.argv[sys.argv.index("--function") + 1]]
+specs = [{"name": name, "entryPoint": name, "region": "us-central1", "generation": 2,
+          "trigger": {"type": "http", "callable": False}} for name in names]
+writer.write({"type": "hello", "runner": "python", "version": "3.12", "codebase": "default",
+              "clock": {"version": 1, "date": True, "timers": False}, "httpPort": 5001,
+              "manifest": {"functions": specs, "ignored": []}})
+clock = json.loads(os.environ.get("FIREEMU_CLOCK_JSON", "{}"))
+threads = []
+def answer(invocation):
+    if invocation == "slow":
+        deadline = time.monotonic() + 10
+        while not Path(os.environ["RELEASE"]).exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    writer.write({"type": "result", "invocationId": invocation, "ok": True, "pid": os.getpid(),
+                  "value": Path("revision").read_text(), "revision": clock.get("revision"), "env": os.getenv("TEST")})
+while True:
+    msg = read_frame(sys.stdin.buffer)
+    if not msg or msg["type"] == "shutdown":
+        break
+    if msg["type"] == "clock:set":
+        clock.update(msg)
+        writer.write({"type": "result", "invocationId": msg["invocationId"], "ok": True})
+    else:
+        thread = threading.Thread(target=answer, args=(msg["invocationId"],))
+        thread.start()
+        threads.append(thread)
+for thread in threads:
+    thread.join()
+"""
+
+
+def check_reload(isolated):
     import select
-    import time
+    from fireemu_runner.framing import FrameWriter, read_payload
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         source = root / "functions"
-        source.mkdir()
-        (source / "venv").mkdir()
+        (source / "venv").mkdir(parents=True)
         revision = source / "revision"
         revision.write_text("one")
         driver = root / "worker.py"
-        driver.write_text(f"""
-import os, sys
-from pathlib import Path
-sys.path.insert(0, {str(ROOT / 'tools/runner-python')!r})
-from fireemu_runner.reload import supervise, ready
-if 'FIREEMU_PYTHON_READY_FD' not in os.environ:
-    sys.exit(supervise(sys.argv[1:]))
-assert Path.cwd() == Path(os.environ['FIREEMU_SNAPSHOT_SOURCE'])
-if Path('revision').read_text() == 'invalid':
-    sys.exit(1)
-ready()
-print('ready', flush=True)
-for line in sys.stdin:
-    print(Path('revision').read_text(), os.getpid(), flush=True)
-""")
-        child = subprocess.Popen([sys.executable, "-B", driver, "--source", source], text=True,
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        driver.write_text(DRIVER)
+        env = dict(os.environ, FIREEMU_PYTHON_WATCH="1", FIREEMU_PYTHON_ISOLATE=str(int(isolated)),
+                   RUNNER_ROOT=str(ROOT / "tools/runner-python"), RELEASE=str(root / "release"))
+        child = subprocess.Popen([sys.executable, "-B", driver, "--source", source], env=env,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        send = FrameWriter(child.stdin).write
 
-        def receive():
-            assert select.select([child.stdout], [], [], 6)[0], "worker timeout"
-            return child.stdout.readline().strip()
+        def receive(kind):
+            while True:
+                assert select.select([child.stdout], [], [], 7)[0], ("timeout", kind)
+                msg = json.loads(read_payload(child.stdout))
+                if msg["type"] != "worker:state":
+                    assert msg["type"] == kind, msg
+                    return msg
 
-        def request():
-            print("get", file=child.stdin, flush=True)
-            return receive()
+        def refresh(value):
+            receive("python:refresh")
+            send({"type": "python:environment", "variables": {"TEST": value}, "secrets": {}, "ignore": []})
+
+        def invoke(name="a", invocation="fast"):
+            send({"type": "invoke", "invocationId": invocation, "trigger": "pubsub", "event": {}, "function": name})
 
         try:
-            assert receive() == "ready"
-            first = request()
-            assert first.startswith("one ")
+            refresh("first")
+            if isolated:
+                receive("isolation:discovery")
+                send({"type": "isolation:plan", "functions": [
+                    {"name": n, "entryPoint": n, "signature": "http"} for n in ("a", "b")]})
+            receive("hello")
+            send({"type": "python:accept"})
+            invoke()
+            first = receive("result")
+            assert first["value"] == "one" and first["env"] == "first"
+            invoke("b")
+            assert (receive("result")["pid"] != first["pid"]) == isolated
             revision.write_text("invalid")
-            time.sleep(1.2)
-            assert request() == first
+            refresh("invalid")
+            invoke()
+            assert receive("result")["pid"] == first["pid"]
+            if not isolated:
+                revision.write_text("changed")
+                refresh("changed")
+                receive("hello")
+                send({"type": "python:reject"})
+                invoke()
+                assert receive("result")["pid"] == first["pid"]
+            send({"type": "clock:set", "invocationId": "clk-7", "instantNanos": "100", "elapsedNanos": "1",
+                  "revision": "7", "following": False})
+            invoke(invocation="slow")
             revision.write_text("two")
-            assert receive() == "ready"
-            assert request().startswith("two ")
+            refresh("second")
+            receive("hello")
+            send({"type": "python:accept"})
+            invoke()
+            new = receive("result")
+            assert new["value"] == "two" and new["revision"] == "7" and new["env"] == "second", new
+            (root / "release").touch()
+            old = receive("result")
+            assert old["invocationId"] == "slow" and old["pid"] == first["pid"] and old["value"] == "one"
         finally:
             child.stdin.close()
             try:
@@ -165,6 +252,92 @@ for line in sys.stdin:
         assert child.returncode == 0
 
 
+def check_daemon_reload(args, root, env):
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def wait_for(condition):
+        deadline = time.monotonic() + 20
+        while not condition():
+            assert daemon.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+
+    def pid(label):
+        path = root / ("worker." + label)
+        wait_for(lambda: path.exists() and path.read_text().isdigit())
+        return int(path.read_text())
+
+    settings = root / "settings.json"
+    config = json.loads(settings.read_text())
+    config["functions"]["clock"]["timers"] = "real"
+    settings.write_text(json.dumps(config))
+    (root / "worker.one").unlink(missing_ok=True)
+    log = root / "daemon.log"
+    with log.open("w") as output:
+        daemon = subprocess.Popen([*args, "--owner-stdin"], cwd=root, env=env, stdin=subprocess.PIPE,
+                                  stdout=output, stderr=subprocess.STDOUT)
+        try:
+            wait_for((root / "ready.json").exists)
+            first = pid("one")
+            revision = root / "functions/revision"
+            revision.write_text("changed")
+            rejected = pid("changed")
+            wait_for(lambda: not alive(rejected))
+            assert alive(first), log.read_text()
+            revision.write_text("two")
+            accepted = pid("two")
+            wait_for(lambda: not alive(first))
+            assert alive(accepted), log.read_text()
+        finally:
+            daemon.stdin.close()
+            try:
+                daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                daemon.terminate()
+                daemon.wait(timeout=5)
+
+
+def check_timer_refusal_and_reload(binary):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        source = root / "functions"
+        python = source / "venv/bin/python"
+        python.parent.mkdir(parents=True)
+        (source / "requirements.txt").touch()
+        (source / "revision").write_text("one")
+        driver = root / "worker.py"
+        driver.write_text(DRIVER.replace('os.environ["RUNNER_ROOT"]', repr(str(ROOT / "tools/runner-python"))))
+        python.write_text(f'''#!/bin/sh
+if [ "$1" = "-I" ]; then
+    printf '3.12\\n1.0\\n2.0\\n'
+    exit 0
+fi
+exec "{sys.executable}" -B "$@"
+''')
+        python.chmod(0o700)
+        settings = {"schemaVersion": 1, "profile": "strict",
+                    "functions": {"source": "functions", "clock": {"date": "virtual", "timers": "virtual"}},
+                    "daemon": {"clock": "frozen", "clockStart": "2026-02-01T08:00:00Z"}}
+        (root / "settings.json").write_text(json.dumps(settings))
+        args = [binary, "up", "--only", "functions", "--project", "demo-python", "--config", "settings.json",
+                "--http-port", "0", "--firestore-port", "0", "--functions-port", "0", "--tasks-port", "0",
+                "--ui-port", "auto", "--ready-file", root / "ready.json"]
+        if binary == REFERENCE:
+            args += ["--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"]
+        env = dict(os.environ, FIREEMU_RUNNER_PYTHON=str(driver))
+        result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=25, env=env)
+        assert result.returncode and "does not support the requested virtual clock" in result.stderr, result
+        assert not (root / "ready.json").exists()
+        check_daemon_reload(args, root, env)
+
+
 check_snapshots()
-check_reload()
+check_reload(False)
+check_reload(True)
 print("Python snapshot and reload checks passed")
+for binary in (REFERENCE, ROOT / "build/femu_cli"):
+    check_timer_refusal_and_reload(binary)
