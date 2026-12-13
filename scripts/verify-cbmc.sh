@@ -235,6 +235,7 @@ harness verification/cbmc/verify_fn_event_format.c proof_fn_event_format 0 "" "-
 harness verification/cbmc/verify_fn_mask_point.c proof_fn_mask_point 0 "" "--object-bits 16 --unwind 3 --unsigned-overflow-check"
 harness verification/cbmc/verify_wc_target_order.c proof_wc_target_order 0 "" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_stream_epoch.c proof_stream_epoch 0 "" ""
+harness verification/cbmc/verify_firestore_location.c proof_firestore_location 0 "" ""
 harness verification/cbmc/verify_functions_task_run_now.c proof_functions_task_run_now 0 "" "--object-bits 12 --unwind 6 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_fn_selected_hosts.c proof_fn_selected_hosts 0 "" "--unwind 3 --unsigned-overflow-check"
 harness verification/cbmc/verify_reentrant_control.c proof_reentrant_control 0 "" "--unwind 1"

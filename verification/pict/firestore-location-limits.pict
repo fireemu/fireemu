@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Location: unset, eur3, opaque
+EnforceLimits: unset, true, false

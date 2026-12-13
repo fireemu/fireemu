@@ -131,6 +131,7 @@ typedef struct {
   /* `set_profile` (`config.rs` `CompatibilityProfile` methods). */
   bool firestore_enterprise;                /* Configured gateway edition, independent of Admin catalog rows. */
   bool enforce_limits;                       /* Firestore: a Standard limit refuses rather than reports */
+  femu_slice_t firestore_location;           /* `firestore.location` (default `"nam5"`, strict v2 CloudEvents) */
   femu_missing_indexes_t missing_indexes;    /* Firestore: a missing composite index */
   femu_undeclared_buckets_t undeclared_buckets; /* Storage */
   bool storage_cors_unlisted_none;           /* Storage: no CORS for an unlisted bucket (productionExact) */

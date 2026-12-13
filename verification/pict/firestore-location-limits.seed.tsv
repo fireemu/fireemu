@@ -1,0 +1,6 @@
+Profile	Location	EnforceLimits
+emulator	unset	unset
+strict	unset	unset
+strict	eur3	false
+emulator	eur3	true
+strict	opaque	true

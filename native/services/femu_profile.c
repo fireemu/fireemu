@@ -9,6 +9,7 @@
 
 void femu_profile_init(femu_profile_t *p) {
   memset(p, 0, sizeof(*p));
+  p->firestore_location = femu_slice_from_cstr("nam5");
   femu_profile_set(p, FEMU_PROFILE_EMULATOR);
   femu_profile_set_production_exact(p, false);
 }

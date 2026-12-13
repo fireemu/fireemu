@@ -3989,11 +3989,15 @@ static bool rt_cb_fs_stage_mutated(void *ctx,
                  base_ev_type,
                  def->fs_with_auth_context ? ".withAuthContext" : "",
                  time_str);
-    fn_db_printf(&ce,
-                 ",\"project\":\"%s\",\"database\":\"%s\",\"namespace\":\"(default)\",\"location\":\"%s\",\"document\":",
-                 rt->srv->project_id,
-                 db_id,
-                 def->region);
+    femu_slice_t fs_loc =
+        (rt->srv->services.profile.kind == FEMU_PROFILE_STRICT &&
+         rt->srv->services.profile.firestore_location.len > 0U)
+            ? rt->srv->services.profile.firestore_location
+            : femu_slice_from_cstr("nam5");
+    fn_db_printf(&ce, ",\"project\":\"%s\",\"database\":\"%s\",\"namespace\":\"(default)\",\"location\":",
+                 rt->srv->project_id, db_id);
+    fn_db_put_json_str(&ce, (const char *)fs_loc.ptr, fs_loc.len);
+    fn_db_puts(&ce, ",\"document\":");
     fn_db_put_json_str(&ce, rel_path, rel_len);
     if (def->fs_with_auth_context) {
       if (auth_opt && auth_opt->present && auth_opt->uid.len > 0U) {
