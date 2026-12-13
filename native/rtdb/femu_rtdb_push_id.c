@@ -79,7 +79,7 @@ void femu_rtdb_push_id_current(const femu_rtdb_push_id_gen_t *gen, char out[FEMU
   }
 }
 
-static uint64_t split_mix(femu_rtdb_push_id_gen_t *gen) {
+uint64_t femu_rtdb_split_mix(femu_rtdb_push_id_gen_t *gen) {
   gen->rng += 0x9E3779B97F4A7C15ULL;
   uint64_t z = gen->rng;
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -90,7 +90,7 @@ static uint64_t split_mix(femu_rtdb_push_id_gen_t *gen) {
 static void fresh_random(femu_rtdb_push_id_gen_t *gen) {
   for (size_t i = 0U; i < FEMU_RTDB_PUSH_ID_RANDOM_LEN; i++) {
     /* The top six bits of a SplitMix64 output. */
-    gen->last_random[i] = (uint8_t)(split_mix(gen) >> 58);
+    gen->last_random[i] = (uint8_t)(femu_rtdb_split_mix(gen) >> 58);
   }
 }
 
