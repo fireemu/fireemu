@@ -53,9 +53,9 @@ exports.archiveTwo = v2.onObjectArchived({bucket}, current);
 """
 
 
-def upload(host, name, route, disposition, payload, text="absent"):
+def upload(host, name, route, disposition, payload, text="absent", content_type="text/plain"):
     path = OBJECTS + "?name=" + quote(name, safe="")
-    meta = {"contentType": "text/plain", "metadata": {"tag": payload.hex()}}
+    meta = {"contentType": content_type, "metadata": {"tag": payload.hex()}}
     single = {"cache": "cacheControl", "encoding": "contentEncoding", "language": "contentLanguage"}
     if text in single:
         meta[single[text]] = ""
@@ -106,7 +106,7 @@ def check_trace(event, profile, traces, parents):
     parents.add(parent)
 
 
-def exercise(descriptor, events, profile, rows, retries):
+def exercise(descriptor, events, profile, rows, retries, reference):
     control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/")
     token = descriptor["controlToken"]
     host = descriptor["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
@@ -150,6 +150,45 @@ def exercise(descriptor, events, profile, rows, retries):
     def advance(seconds=1):
         status, _, result = call(control, SESSION + "/clock:advance", token, method="POST", payload={"seconds": seconds})
         assert status == 200, result
+
+    # Rust serves Storage only on its dedicated listener. The native Firestore listener also accepts these requests.
+    shared = host if reference else descriptor["environment"]["FIRESTORE_EMULATOR_HOST"]
+    fields = ("contentType", "cacheControl", "contentEncoding", "contentLanguage")
+    samples = []
+
+    def capture(kind, pair, name):
+        assert len(pair) == 2 and pair[0]["data"] == pair[1]["data"] == pair[1]["object"]
+        assert tuple(event["type"] for event in pair) == kind
+        data = pair[0]["data"]
+        assert data["name"] == name
+        samples.append({key: data[key] for key in fields if key in data})
+
+    with (TABLE.parent / "storage-event-type.tsv").open(newline="") as stream:
+        type_cases = [case for case in csv.DictReader(stream, delimiter="\t") if case["Profile"] == profile]
+    for i, case in enumerate(type_cases):
+        name = f"event-type-{i}"
+        endpoint = shared if case["Listener"] == "shared" else host
+        text, action = case["Text"], case["Action"]
+        resource = upload(host, name, "resumable", "absent", b"type", text, "" if text == "empty" else "text/plain")
+        capture(FINAL, drain(), name)
+        assert samples[-1]["contentType"] == resource["contentType"], (case, samples[-1])
+        if action == "overwrite":
+            upload(endpoint, name, "media", "absent", b"new")
+            pair = drain()
+            capture(DELETE, pair[:2], name)
+            capture(FINAL, pair[2:], name)
+        elif action != "delete":
+            update = {} if action == "keep" else dict.fromkeys(fields, None if action == "clear" else "")
+            verb = "PUT" if action == "put" else "PATCH"
+            status, _, body = request(endpoint, verb, f"/storage/v1/b/{BUCKET}/o/{name}", json.dumps(update).encode(),
+                                      {"Content-Type": "application/json"})
+            assert status == 200, (case, status, body)
+            capture(METADATA, drain(), name)
+            assert samples[-1]["contentType"] == json.loads(body)["contentType"], (case, samples[-1])
+        status, _, body = request(endpoint, "DELETE", OBJECTS + "/" + name)
+        assert status == 204, (case, status, body)
+        capture(DELETE, drain(), name)
+        advance()
 
     # Media reads leave a tokenless GCS generation unchanged. Its first Firebase metadata read mints a token.
     gcs = f"/upload/storage/v1/b/{BUCKET}/o?uploadType=media&name=gcs"
@@ -226,7 +265,7 @@ def exercise(descriptor, events, profile, rows, retries):
         old["downloadTokens"], new["downloadTokens"] = "old", "new"
         outcomes.append((old, new, created, replaced, removed))
     minted["downloadTokens"] = "minted"
-    return (minted, first, update, attempts), outcomes
+    return (minted, first, update, attempts, samples), outcomes
 
 
 def check_pair(pair, types, resource, label=None):
@@ -262,7 +301,7 @@ def sample(root, binary, reference, modules, port, profile, rows, retries):
         "daemon": {"clock": "frozen", "clockStart": "2026-02-01T08:00:00.123456789Z"},
         "functions": {"source": "functions", "maxGlobalConcurrency": 1},
     }))
-    args = [binary, "up", "--only", "functions,storage", "--project", PROJECT, "--config", config,
+    args = [binary, "up", "--only", "functions,storage,firestore", "--project", PROJECT, "--config", config,
             "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",
             "--functions-port", str(port), "--tasks-port", "0", "--storage-port", "0", "--ui-port", "auto"]
     if reference:
@@ -277,7 +316,7 @@ def sample(root, binary, reference, modules, port, profile, rows, retries):
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, binary.name)
             assert ready.is_file(), log.read_text()
-            return exercise(json.loads(ready.read_text()), events, profile, rows, retries)
+            return exercise(json.loads(ready.read_text()), events, profile, rows, retries, reference)
         finally:
             child.stdin.close()
             try:
@@ -313,7 +352,7 @@ def main():
             for row, expected, actual in zip(cases, rust, native):
                 assert expected == actual, (row, expected, actual)
             repeated = sum(int(row["Failures"]) for row in retries)
-            count = 8 * len(cases) + 4 + 4 * len(retries) + repeated
+            count = 8 * len(cases) + 4 + 4 * len(retries) + repeated + 2 * len(rust_control[-1])
             print(f"{profile} matched {len(cases)} Firebase object lifecycles and {count} SDK callbacks including {repeated} retries")
 
 

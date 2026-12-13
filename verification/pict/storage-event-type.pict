@@ -1,0 +1,5 @@
+Profile: strict, emulator
+Listener: dedicated, shared
+Text: empty, filled, absent
+Action: patch, keep, clear, put, delete, overwrite
+IF [Action] = "put" THEN [Listener] = "dedicated";
