@@ -13384,6 +13384,19 @@ FS_TC_SCHEMA(kTcTransactionOptions, "type.googleapis.com/google.firestore.v1.Tra
 static const fs_tc_field_t kTcRequestOptionsFields[] = {
     {"requestTags", "request_tags", FS_TC_STR, NULL, NULL, true, NULL}};
 FS_TC_SCHEMA(kTcRequestOptions, "type.googleapis.com/google.firestore.v1.RequestOptions", kTcRequestOptionsFields);
+static const fs_tc_field_t kTcStructuredPipelineFields[] = {
+    FS_TC_M("pipeline", "pipeline", kTcPipeline),
+    FS_TC_F("options", "options", FS_TC_VALUE_MAP)};
+FS_TC_SCHEMA(kTcStructuredPipeline, "type.googleapis.com/google.firestore.v1.StructuredPipeline", kTcStructuredPipelineFields);
+static const fs_tc_field_t kTcExecutePipelineFields[] = {
+    FS_TC_F("database", "database", FS_TC_STR),
+    FS_TC_OM("structuredPipeline", "structured_pipeline", kTcStructuredPipeline, "pipeline_type"),
+    FS_TC_OF("transaction", "transaction", FS_TC_BYTES, "consistency_selector"),
+    FS_TC_OM("newTransaction", "new_transaction", kTcTransactionOptions, "consistency_selector"),
+    FS_TC_OF("readTime", "read_time", FS_TC_TIMESTAMP, "consistency_selector"),
+    FS_TC_F("autoCommitTransaction", "auto_commit_transaction", FS_TC_BOOL),
+    FS_TC_M("requestOptions", "request_options", kTcRequestOptions)};
+FS_TC_SCHEMA(kTcExecutePipeline, "type.googleapis.com/google.firestore.v1.ExecutePipelineRequest", kTcExecutePipelineFields);
 static const fs_tc_field_t kTcRunQueryFields[] = {
     FS_TC_F("parent", "parent", FS_TC_STR),
     FS_TC_OM("structuredQuery", "structured_query", kTcStructuredQuery, "query_type"),
@@ -13884,6 +13897,16 @@ static void fs_tc_message(fs_tc_checker_t *c, const fs_tc_schema_t *schema, cons
   }
 }
 
+static bool fs_tc_descriptions(const fs_tc_checker_t *c, femu_slice_t *message) {
+  svc_buf_t m;
+  sbuf_init(&m, c->arena, 256U);
+  for (size_t i = 0U; i < c->count; i++) {
+    if (i > 0U) (void)sbuf_put_byte(&m, '\n');
+    (void)sbuf_put(&m, c->descriptions[i].ptr, c->descriptions[i].len);
+  }
+  return sbuf_finish_arena(&m, message);
+}
+
 /* Production's `BadRequest` with all reported transcoder violations. Returns false when the body passes. */
 static bool fs_reply_schema_refusal(const femu_json_val_t *body,
                                     const fs_tc_schema_t *schema,
@@ -13917,14 +13940,8 @@ static bool fs_reply_schema_refusal(const femu_json_val_t *body,
   sbuf_init(&b, arena, 512U);
   if (streaming) (void)sbuf_put_byte(&b, '[');
   (void)sbuf_puts(&b, "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":");
-  svc_buf_t m;
-  sbuf_init(&m, arena, 256U);
-  for (size_t i = 0U; i < c->count; i++) {
-    if (i > 0U) (void)sbuf_put_byte(&m, '\n');
-    (void)sbuf_put(&m, c->descriptions[i].ptr, c->descriptions[i].len);
-  }
   femu_slice_t message;
-  if (!sbuf_finish_arena(&m, &message)) b.oom = true;
+  if (!fs_tc_descriptions(c, &message)) b.oom = true;
   else (void)sbuf_put_json_str(&b, message);
   (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[");
   for (size_t i = 0U; i < c->count; i++) {

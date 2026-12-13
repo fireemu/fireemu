@@ -1,0 +1,7 @@
+Profile: emulator, strict
+Layer: root, structured, pipeline, stages
+Shape: extra, missing, null, text, array, scalar, object
+{Profile, Layer}@2
+IF [Layer] = "root" THEN [Shape] = "extra";
+IF [Layer] = "structured" OR [Layer] = "pipeline" THEN [Shape] <> "object";
+IF [Layer] = "stages" THEN [Shape] IN {"text", "scalar", "object"};
