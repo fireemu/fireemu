@@ -149,7 +149,7 @@ static int parse(execution *x, int argc, char **argv) {
           snprintf(x->numeric[service], sizeof(x->numeric[service]), "%u", (unsigned)port);
           x->port[service] = x->numeric[service];
         } else x->port[service] = value;
-        if (service == HUB || service == LOGGING) continue;
+        if (service == LOGGING) continue;
       } else if (!strcmp(arg, "--only")) {
         femu_product_selection_t selection;
         if (!femu_product_selection_cli(value, &selection, "error: ")) return 2;
