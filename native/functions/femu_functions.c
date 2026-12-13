@@ -2608,6 +2608,19 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       const femu_json_val_t *cal = fn_jget(trig, "callable");
       bool is_callable = (cal && cal->kind == FEMU_JSON_BOOL && cal->u.bool_val);
       def->kind = is_callable ? FEMU_FN_TRIG_CALLABLE : FEMU_FN_TRIG_HTTPS;
+      const femu_json_val_t *inv = fn_jget(trig, "invoker");
+      if (inv && inv->kind == FEMU_JSON_ARRAY && inv->u.array_val.count > 0U) {
+        bool has_public = false;
+        for (size_t k = 0U; k < inv->u.array_val.count; k++) {
+          const femu_json_val_t *entry = &inv->u.array_val.items[k];
+          if (entry->kind == FEMU_JSON_STRING &&
+              femu_slice_eq(entry->u.str_val, femu_slice_from_cstr("public"))) {
+            has_public = true;
+            break;
+          }
+        }
+        def->invoker_restricted = !has_public;
+      }
       if (is_callable) {
         const femu_json_val_t *enf = fn_jget(trig, "enforceAppCheck");
         const femu_json_val_t *con = fn_jget(trig, "consumeAppCheckToken");

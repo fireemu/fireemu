@@ -1165,7 +1165,10 @@ function describeFunction(name, entryPoint, fn) {
     }
     if (ep.taskQueueTrigger) return describeTaskQueue(base, ep.taskQueueTrigger);
     if (ep.httpsTrigger) {
-      return { ...base, trigger: { type: "http", callable: false } };
+      const invoker = resolveVal(ep.httpsTrigger.invoker);
+      const invokers = Array.isArray(invoker) ? invoker.map((v) => String(resolveVal(v)))
+        : (typeof invoker === "string" ? [invoker] : []);
+      return { ...base, trigger: { type: "http", callable: false, ...(invokers.length > 0 ? { invoker: invokers } : {}) } };
     }
     if (ep.callableTrigger) {
       return {

@@ -3230,6 +3230,80 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
 
   bool is_callable = (def->kind == FEMU_FN_TRIG_CALLABLE);
   bool is_preflight = femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"));
+  if (rt_strict(rt) && def->invoker_restricted) {
+    const char *ctl = rt->srv->control_token;
+    size_t ctl_len = strlen(ctl);
+    bool owner_ok = false;
+    bool saw_auth = false;
+    bool auth_ok = false;
+    for (size_t i = 0U; i < req->header_count; i++) {
+      if (rt_hdr_ieq(req->headers[i].name, "x-fireemu-owner-token")) {
+        femu_slice_t v = req->headers[i].value;
+        if (ctl_len > 0U && v.len == ctl_len) {
+          uint8_t diff = 0U;
+          for (size_t j = 0U; j < ctl_len; j++) diff |= (uint8_t)(v.ptr[j] ^ (uint8_t)ctl[j]);
+          if (diff == 0U) owner_ok = true;
+        }
+      } else if (rt_hdr_ieq(req->headers[i].name, "authorization")) {
+        saw_auth = true;
+        femu_slice_t v = req->headers[i].value;
+        if (v.len > 7U && strncasecmp((const char *)v.ptr, "Bearer ", 7U) == 0) {
+          femu_slice_t tok = {v.ptr + 7U, v.len - 7U};
+          const uint8_t *d1 = memchr(tok.ptr, '.', tok.len);
+          const uint8_t *d2 = d1 ? memchr(d1 + 1, '.', (size_t)(tok.ptr + tok.len - (d1 + 1))) : NULL;
+          const uint8_t *d3 = d2 ? memchr(d2 + 1, '.', (size_t)(tok.ptr + tok.len - (d2 + 1))) : NULL;
+          if (d1 && d2 && !d3 && d1 > tok.ptr && d2 > d1 + 1 && (tok.ptr + tok.len) > d2 + 1) {
+            femu_slice_t pay_b64 = {d1 + 1, (size_t)(d2 - (d1 + 1))};
+            femu_slice_t pay_dec;
+            femu_json_val_t claims;
+            if (femu_base64url_decode(pay_b64, &arena, &pay_dec) == FEMU_CRYPTO_OK &&
+                femu_json_parse(pay_dec, &arena, &claims) == FEMU_JSON_OK && claims.kind == FEMU_JSON_OBJECT) {
+              const femu_json_val_t *iss = femu_json_object_get(&claims, femu_slice_from_cstr("iss"));
+              if (iss && iss->kind == FEMU_JSON_STRING &&
+                  (femu_slice_eq(iss->u.str_val, femu_slice_from_cstr("https://accounts.google.com")) ||
+                   femu_slice_eq(iss->u.str_val, femu_slice_from_cstr("accounts.google.com")))) {
+                auth_ok = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!owner_ok && !auth_ok) {
+      if (!saw_auth) {
+        fn_dynbuf_t page;
+        fn_db_init(&page, req->path_raw.len + 320U);
+        fn_db_puts(&page,
+                   "<html><head>\n<meta http-equiv=\"content-type\" content=\"text/html;charset=utf-8\">\n"
+                   "<title>403 Forbidden</title>\n</head>\n<body text=#000000 bgcolor=#ffffff>\n"
+                   "<h1>Error: Forbidden</h1>\n<h2>Your client does not have permission to get URL <code>");
+        for (size_t i = 0U; i < req->path_raw.len; i++) {
+          uint8_t ch = req->path_raw.ptr[i];
+          if (ch == '&') fn_db_puts(&page, "&amp;");
+          else if (ch == '<') fn_db_puts(&page, "&lt;");
+          else if (ch == '>') fn_db_puts(&page, "&gt;");
+          else fn_db_append(&page, (const char *)&ch, 1U);
+        }
+        fn_db_puts(&page, "</code> from this server.</h2>\n<h2></h2>\n</body></html>\n");
+        femu_arena_destroy(&arena);
+        if (!page.oom) {
+          rt_send_http_text(rt, client_conn, 403U, "Forbidden", "text/html; charset=UTF-8", page.buf, page.len, ka);
+        } else {
+          femu_server_send_conn_json(rt->srv, client_conn, 500U, "Internal Server Error", "{\"error\":\"OOM\"}", ka);
+        }
+        fn_db_free(&page);
+        return;
+      }
+      static const char k_invoker_unauth[] =
+          "\n<html><head>\n<meta http-equiv=\"content-type\" content=\"text/html;charset=utf-8\">\n<title>401 "
+          "Unauthorized</title>\n</head>\n<body text=#000000 bgcolor=#ffffff>\n<h1>Error: Unauthorized</h1>\n<h2>Your "
+          "client does not have permission to the requested URL <code>/</code>.</h2>\n<h2></h2>\n</body></html>\n";
+      femu_arena_destroy(&arena);
+      rt_send_http_text(rt, client_conn, 401U, "Unauthorized", "text/html; charset=UTF-8", k_invoker_unauth,
+                        sizeof(k_invoker_unauth) - 1U, ka);
+      return;
+    }
+  }
   /* Reference `http.rs` `respond`: a second-generation callable streams for exactly `Accept: text/event-stream`
    * (never its CORS preflight), a second-generation HTTP function for any caller that accepts an event stream. */
   uint8_t stream_policy = RT_STREAM_NONE;
@@ -3436,6 +3510,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
         rt_hdr_ieq(hn, "x-fireemu-blocking-request-id") ||
         rt_hdr_ieq(hn, "x-fireemu-task-dispatch") ||
         rt_hdr_ieq(hn, "x-fireemu-verified-auth") || rt_hdr_ieq(hn, "x-fireemu-verified-appcheck") ||
+        rt_hdr_ieq(hn, "x-fireemu-owner-token") ||
         rt_hdr_ieq(hn, "x-callable-context-auth") || rt_hdr_ieq(hn, "x-original-auth")) {
       continue;
     }
@@ -6950,6 +7025,8 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   if (!accepted) {
     free(long_id);
     free(emulator_key.ptr);
+    answer->len = 0U;
+    if (answer->buf != NULL) answer->buf[0] = '\0';
     *error = "the local task queue capacity is exhausted";
     return 429U;
   }
@@ -7004,7 +7081,7 @@ uint16_t femu_fn_ui_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *def, con
     else fn_db_puts(&answer, error);
   }
   /* The Tasks port renders production errors as pretty JSON. The console embeds the compact value in its message. */
-  if (rt_strict(rt) && !answer.oom && answer.buf) {
+  if (status != 200U && rt_strict(rt) && !answer.oom && answer.buf) {
     femu_json_val_t value;
     femu_slice_t compact;
     if (femu_json_parse(femu_slice_from_cstr(answer.buf), arena, &value) != FEMU_JSON_OK ||

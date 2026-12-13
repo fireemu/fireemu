@@ -303,6 +303,7 @@ typedef struct {
   bool enforce_app_check;
   bool consume_app_check_token;
   bool app_check_undetermined;
+  bool invoker_restricted;
 
   /* Firestore trigger options */
   femu_fn_fs_event_t fs_event;

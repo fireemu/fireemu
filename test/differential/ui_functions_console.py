@@ -74,6 +74,9 @@ def sample(binary, reference, configured, profile):
                 ("job:enqueue", b'{"id":"bad!"}'), ("job:enqueue", b'{"headers":{"a":1}}'),
                 ("echo:invoke", b'{"bodyBase64":"e30=","query":"?x=1","path":"/ok"}'),
                 ("echo:invoke", b'{"headers":{"bad name":"x"}}'),
+                ("echo:invoke", b'{"headers":{"Connection":"x-hop-secret","x-hop-secret":"dropped","x-custom":"kept"}}'),
+                ("echo:invoke", b'{"headers":{"Connection":"bad token"}}'),
+                ("secret:invoke", b'{}'),
                 ("echo:invoke", b'{"path":"bad"}'), ("echo:invoke", b'{"method":1}'),
                 ("echo:invoke", b'{"body":"a","bodyBase64":"YQ=="}'),
             ])
@@ -100,8 +103,13 @@ const {onAlertPublished} = require("firebase-functions/v2/alerts");
 exports.billing = onAlertPublished({alertType: "billing", appId: "app-one"}, async () => {});
 exports.echo = onRequest((req, res) => {
   if (req.headers["x-fireemu-owner-token"]) return res.status(400).send("unexpected owner header");
+  if (req.headers["x-hop-secret"]) return res.status(400).send("unexpected hop header");
   res.setHeader("x-echo-reply", "yes");
   res.send(req.headers["x-custom"] || "ok");
+});
+exports.secret = onRequest({invoker: "private"}, (req, res) => {
+  if (req.headers["x-fireemu-owner-token"]) return res.status(400).send("unexpected owner header");
+  res.send("private-ok");
 });
 exports.job = onTaskDispatched(async () => {});
 """)
