@@ -6,8 +6,10 @@
 #include "femu_control_sessions.h"
 #include "femu_firebase_json.h"
 #include "femu_product_registry.h"
+#include "test_hub_policy.inc"
 
 #define FEMU_TEST_SUITES_INFRA_S3(X)        \
+  X(test_hub_policy)                        \
   X(test_infra_s3_config_ports)             \
   X(test_infra_s3_config_database)          \
   X(test_infra_s3_config_pubsub)            \
@@ -459,6 +461,11 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"emulators\":{\"database\":{\"port\":0}}}"), "firebase.json",
                                  "/w", &fb, ci_collect_note, notes, err, sizeof(err)));
   CHECK(fb.has_database && fb.has_database_port && fb.database_port == 0U && !fb.has_pubsub);
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"emulators\":{\"hub\":{\"host\":\"::1\",\"port\":4401}}}"),
+                                 "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
+  CHECK(fb.has_hub && fb.has_hub_port && fb.hub_port == 4401U && !strcmp(fb.hosts.hub, "::1"));
+  CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"emulators\":{\"hub\":{\"host\":\"0.0.0.0\"}}}"),
+                                  "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
   /* The other entries are named once each, in key order. */
   notes[0] = '\0';
   CHECK(femu_firebase_json_parse(
@@ -899,19 +906,19 @@ static FEMU_TEST_NOINLINE void test_infra_s3_ready_file(void) {
   cfg.product_ports[FEMU_PRODUCT_DATABASE].ready_env = "bad name";
   CHECK(femu_server_init(&srv, &cfg));
   femu_server_destroy(&srv);
-  /* Four ports can fill their formatting budget even when App Check publishes its discovery entries. */
+  /* All ports can fill their formatting budget even when App Check publishes its discovery entries. */
   static const struct {
     bool appcheck;
     size_t extra;
   } cases[] = {{false, 0U}, {false, 1U}, {true, 0U}, {true, 1U}};
-  char long_name[4][96];
+  char long_name[FEMU_SERVER_MAX_PRODUCT_PORTS][96];
   for (size_t c = 0U; c < sizeof(cases) / sizeof(cases[0]); c++) {
     s3_config(&cfg, false, false);
     cfg.ready_file = path;
     if (cases[c].appcheck) cfg.appcheck_config_json = "{\"appCheck\":{\"debugTokens\":\"any\"}}";
-    for (size_t i = 0U; i < 4U; i++) {
-      /* `,"NAME":"127.0.0.1:NNNNN"` is 21 bytes around the name; 4 * 96 bytes hold the text and its NUL. */
-      size_t len = 96U - 21U - (i == 3U ? 1U - cases[c].extra : 0U);
+    for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
+      /* `,"NAME":"127.0.0.1:NNNNN"` is 21 bytes around the name; the combined buffers hold the text and its NUL. */
+      size_t len = 96U - 21U - (i + 1U == FEMU_SERVER_MAX_PRODUCT_PORTS ? 1U - cases[c].extra : 0U);
       memset(long_name[i], 'A' + (int)i, len);
       long_name[i][len] = '\0';
       cfg.product_ports[i].enabled = true;
@@ -922,11 +929,11 @@ static FEMU_TEST_NOINLINE void test_infra_s3_ready_file(void) {
     bool ok = femu_server_init(&srv, &cfg);
     if (ok) {
       bool five = true;
-      for (size_t i = 0U; i < 4U; i++) five = five && srv.bound_product_port[i] >= 10000U;
+      for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) five = five && srv.bound_product_port[i] >= 10000U;
       /* The arithmetic above assumes 5-digit ports, which the OS gives in practice. */
       if (five) CHECK(cases[c].extra == 0U);
       n = s3_read_file(path, text, sizeof(text));
-      CHECK(n > 0U && text[n - 1U] == '}' && strstr(text, long_name[3]) != NULL);
+      CHECK(n > 0U && text[n - 1U] == '}' && strstr(text, long_name[FEMU_SERVER_MAX_PRODUCT_PORTS - 1U]) != NULL);
       if (cases[c].appcheck) {
         char discovery[160];
         unsigned port = (unsigned)srv.bound_http_port;

@@ -3,8 +3,8 @@
 #endif
 #include "femu_product_port.h"
 #include "femu_stream_queue.h"
-
 #ifndef C2PULSE
+#include "femu_hub.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -613,7 +613,10 @@ static void refuse(femu_server_t *srv, femu_conn_t *c, uint16_t status, const ch
     return;
   }
   femu_slice_t wire;
-  if (femu_http1_format_response(&tmp, status, reason, ct, NULL, 0U, femu_slice_from_cstr(body), keep_alive, &wire) &&
+  femu_http_header_t cache = {femu_slice_from_cstr("cache-control"), femu_slice_from_cstr("no-store")};
+  bool hub = port_ops(srv, c) == &femu_hub_ops;
+  if (femu_http1_format_response(&tmp, status, reason, ct, hub ? &cache : NULL, hub ? 1U : 0U,
+                                 femu_slice_from_cstr(body), keep_alive, &wire) &&
       product_write(srv, c, wire.ptr, wire.len)) {
     if (!keep_alive) c->close_after_write = true;
   } else if (c->active) {
@@ -631,9 +634,11 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
         femu_slice_from_bytes(c->rbuf, c->rlen), ops_max_body(srv, ops), &srv->host_policy, true, &req);
     /* Reference `server.rs` `answer`: a page on another site is refused before any route, the WebSocket upgrade and
      * long polling included. */
-    if (req.headers_complete && origin_forbidden(&req)) {
+    bool hub = ops == &femu_hub_ops;
+    if ((req.headers_complete || (hub && we == FEMU_WIRE_ERR_HOST_FORBIDDEN)) && origin_forbidden(&req)) {
       bool whole = we == FEMU_WIRE_OK;
-      refuse(srv, c, 403U, "Forbidden", NULL, "forbidden origin", whole && req.keep_alive);
+      refuse(srv, c, 403U, "Forbidden", hub ? "application/json" : NULL,
+             hub ? "{\"error\":\"forbidden origin\"}" : "forbidden origin", whole && req.keep_alive);
       if (!c->active || !whole) return;
       size_t rest = c->rlen - req.consumed_bytes;
       if (rest > 0U) memmove(c->rbuf, c->rbuf + req.consumed_bytes, rest);
@@ -652,6 +657,11 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
       return;
     }
     if (we == FEMU_WIRE_ERR_HOST_FORBIDDEN) {
+      if (hub) {
+        refuse(srv, c, 403U, "Forbidden", "application/json",
+               "{\"error\":\"the Emulator Hub answers loopback Hosts only\"}", false);
+        return;
+      }
       size_t hcnt = 0U;
       femu_slice_t hval = femu_slice_from_bytes(NULL, 0U);
       for (size_t i = 0U; i < req.header_count; i++) {

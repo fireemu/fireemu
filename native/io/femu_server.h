@@ -34,7 +34,7 @@
 /* Product ports: a later product (Realtime Database, Pub/Sub) listens on its own port and owns what its
  * connections carry (see `femu_product_port.h`). Reference `config.rs` 2131-2134: the default addresses. */
 #ifndef FEMU_SERVER_MAX_PRODUCT_PORTS
-#define FEMU_SERVER_MAX_PRODUCT_PORTS 4U
+#define FEMU_SERVER_MAX_PRODUCT_PORTS 5U
 #endif
 #define FEMU_PRODUCT_PORT_DATABASE_DEFAULT 9000U
 #define FEMU_PRODUCT_PORT_PUBSUB_DEFAULT 8085U
@@ -319,7 +319,7 @@ typedef struct {
   char storage_capability[33];
   bool storage_capability_published;
 
-  femu_ready_file_t ready_file;
+  femu_ready_file_t ready_file, hub_locator;
   femu_vclock_t clock;
   femu_vclock_checkpoint_t baseline_clock;
   bool snap_clock_valid[FEMU_BTREE_MAX_SNAPSHOTS];

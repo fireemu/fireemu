@@ -25,6 +25,7 @@
  * - `emulators.database`, `emulators.pubsub` and `emulators.tasks` (reference `apply_firebase_json` 3991-4100, `emulator_addr` 3410):
  *   naming one enables the product, `port` sets its port. `host` selects a numeric bind address subject to the network policy.
  * - `emulators.auth.port`, `emulators.firestore.port` and `emulators.functions.port` override their canonical ports.
+ * - `emulators.hub` pins a loopback listener. Port zero disables discovery.
  * - `emulators.storage.port` selects the dedicated listener, including automatic allocation with port zero.
  *   An entry without a port leaves the previous choice in place. Other emulator entries are reported through `note`.
  * - Every other top-level key is reported through `note` and ignored.
@@ -64,10 +65,10 @@ typedef struct {
   bool has_pubsub, has_pubsub_port;
   bool has_tasks, has_tasks_port;
   bool has_storage, has_storage_port;
-  bool has_ui, has_ui_port, has_ui_enabled, ui_enabled;
+  bool has_hub, has_ui, has_hub_port, has_ui_port, has_ui_enabled, ui_enabled;
   bool has_http_port, has_firestore_port, has_functions_port;
   uint16_t http_port, firestore_port, functions_port;
-  uint16_t database_port, pubsub_port, tasks_port, storage_port, ui_port;
+  uint16_t database_port, pubsub_port, tasks_port, storage_port, hub_port, ui_port;
 } femu_firebase_json_t;
 
 /* Resolve CLI Storage settings, including the dedicated listener default. Product selection controls binding. */

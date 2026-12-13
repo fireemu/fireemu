@@ -517,7 +517,7 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
     const struct { const char *name; char *dest; } bindings[] = {
         {"auth", hosts->auth}, {"firestore", hosts->firestore}, {"functions", hosts->functions},
         {"storage", hosts->storage}, {"database", hosts->database}, {"pubsub", hosts->pubsub},
-        {"tasks", hosts->tasks}, {"eventarc", ignored}, {"hub", ignored}, {"ui", ignored}, {"logging", ignored}};
+        {"tasks", hosts->tasks}, {"eventarc", ignored}, {"hub", hosts->hub}, {"ui", ignored}, {"logging", ignored}};
     for (size_t j = 0; j < sizeof(bindings) / sizeof(bindings[0]); j++) {
       if (femu_slice_eq(key, femu_slice_from_cstr(bindings[j].name))) {
         if (entry->kind == FEMU_JSON_OBJECT && !fbj_host(c, entry, bindings[j].name, allow, bindings[j].dest)) return false;
@@ -552,6 +552,9 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
         return false;
       }
       c->out->has_tasks = true;
+    } else if (femu_slice_eq(key, femu_slice_from_cstr("hub"))) {
+      if (!fbj_emulator_port(c, entry, "hub", &c->out->has_hub_port, &c->out->hub_port)) return false;
+      c->out->has_hub = true;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("ui"))) {
       if (!fbj_emulator_port(c, entry, "ui", &c->out->has_ui_port, &c->out->ui_port)) {
         return false;

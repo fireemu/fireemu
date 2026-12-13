@@ -1063,3 +1063,7 @@ PAL and CBMC verify `femu_auth_password_min_len_ok` (6..=30) and `femu_auth_pass
 ### Firebase listener hosts and peer admission
 
 The PAL contract for `femu_peer_loopback` and the symbolic inputs of `verify_control_port_pick.c` check that IPv4 and mapped IPv4 use the first octet and native IPv6 uses the loopback predicate. The OS socket addresses, libc address conversion and classification macros, JSON parsing, listener selection, route matching and HTTP response construction remain outside this proof. The network-hosts differential suite compares Firebase host validation against Rust and checks remote refusals when the machine has a resolvable non-loopback IPv4 interface.
+
+### Emulator Hub
+
+PAL and F* verify the default-listener and mutation-capability decisions in `native/io/femu_hub_policy.h`. The CBMC harness checks all Boolean inputs. `verification/tla/DaemonHub.tla` models trigger toggles and shutdown with an owned, absent or replaced locator. The model abstracts file identity and atomic publication. Socket operations, HTTP parsing, token comparison, JSON serialization, filesystem access and export codecs remain outside these proofs. The seeded differential in `test/differential/daemon_hub.py` compares the public Hub routes, listener inventory, readiness and locator lifetime against Rust 0.79.3. The Functions case checks the additional Rust Eventarc listener separately because the native daemon does not serve Eventarc.

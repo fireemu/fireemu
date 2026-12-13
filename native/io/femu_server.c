@@ -39,6 +39,8 @@
 #include "femu_control_sessions.h"
 #include "femu_firestore_admin.h"
 #include "femu_product_port.h"
+#include "femu_hub.h"
+#include "femu_storage_config.h"
 #include "femu_ps_port.h"
 #include "femu_stream_initial.h"
 
@@ -4625,8 +4627,13 @@ static const char *product_host(const femu_server_config_t *cfg, size_t index) {
     case FEMU_PRODUCT_DATABASE: return cfg->hosts.database;
     case FEMU_PRODUCT_PUBSUB: return cfg->hosts.pubsub;
     case FEMU_PRODUCT_TASKS: return cfg->hosts.tasks;
+    case FEMU_HUB_SLOT: return cfg->hosts.hub;
     default: return NULL;
   }
+}
+
+static int hub_ipv6_listener(uint16_t requested, uint16_t *bound) {
+  return femu_tcp_listen_host("::1", requested, bound);
 }
 
 static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *cfg, bool best_effort_pass) {
@@ -4639,7 +4646,8 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
       srv->product_ctx[i] = pp->ops->create(srv);
       if (srv->product_ctx[i] == NULL) return false;
     }
-    srv->product_listen_fd[i] = femu_tcp_listen_host(product_host(cfg, i), pp->port, &srv->bound_product_port[i]);
+    if (srv->product_listen_fd[i] < 0)
+      srv->product_listen_fd[i] = femu_tcp_listen_host(product_host(cfg, i), pp->port, &srv->bound_product_port[i]);
     if (srv->product_listen_fd[i] < 0) {
       if (pp->best_effort) {
         if (pp->ops->destroy != NULL && srv->product_ctx[i] != NULL) pp->ops->destroy(srv->product_ctx[i]);
@@ -4692,7 +4700,7 @@ static bool format_product_env(const femu_server_t *srv, const femu_server_confi
   out[0] = '\0';
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     const char *name = cfg->product_ports[i].ready_env;
-    if (!cfg->product_ports[i].enabled || name == NULL) continue;
+    if (srv->bound_product_port[i] == 0U || name == NULL) continue;
     if (name[0] == '\0') return false;
     for (const char *ch = name; *ch != '\0'; ch++) {
       if (!((*ch >= 'A' && *ch <= 'Z') || (*ch >= '0' && *ch <= '9') || *ch == '_')) return false;
@@ -4723,6 +4731,10 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   sigemptyset(&sa_term.sa_mask);
   (void)sigaction(SIGTERM, &sa_term, NULL);
   (void)sigaction(SIGINT, &sa_term, NULL);
+  if (cfg->product_ports[FEMU_HUB_SLOT].ops == &femu_hub_ops) {
+    (void)sigaction(SIGHUP, &sa_term, NULL);
+    (void)sigaction(SIGQUIT, &sa_term, NULL);
+  }
   memset(srv, 0, sizeof(*srv));
   srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
   srv->loop.backend_fd = -1;
@@ -4892,6 +4904,21 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     return false;
   }
 
+  uint16_t configured[4U + FEMU_SERVER_MAX_PRODUCT_PORTS] = {
+      cfg->http_port, cfg->firestore_port, cfg->storage_port, cfg->functions_port};
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) configured[4U + i] = cfg->product_ports[i].port;
+  /* Reserve an explicit Hub port before any product can obtain it as an ephemeral listener. */
+  const femu_server_product_port_t *hub = &cfg->product_ports[FEMU_HUB_SLOT];
+  if (hub->enabled && hub->ops == &femu_hub_ops && !hub->best_effort) {
+    femu_listen_fn pick = strchr(cfg->hosts.hub, ':') ? hub_ipv6_listener : femu_tcp_listen_loopback;
+    srv->product_listen_fd[FEMU_HUB_SLOT] = femu_choose_control_listener(
+        hub->port == 0U, hub->port, configured, sizeof(configured) / sizeof(configured[0]),
+        &srv->bound_product_port[FEMU_HUB_SLOT], pick, femu_fd_close_safe);
+    if (srv->product_listen_fd[FEMU_HUB_SLOT] < 0) {
+      femu_server_destroy(srv);
+      return false;
+    }
+  }
   srv->auth_disabled = cfg->auth_disabled;
   if (!cfg->firestore_disabled) {
     srv->firestore_listen_fd = femu_tcp_listen_host(cfg->hosts.firestore, cfg->firestore_port, &srv->bound_firestore_port);
@@ -4902,9 +4929,6 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     }
   }
 
-  uint16_t configured[4U + FEMU_SERVER_MAX_PRODUCT_PORTS] = {
-      cfg->http_port, cfg->firestore_port, cfg->storage_port, cfg->functions_port};
-  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) configured[4U + i] = cfg->product_ports[i].port;
   srv->bind_hosts = cfg->hosts;
   if (cfg->auth_disabled) srv->bind_hosts.auth[0] = '\0';
   srv->control_listen_fd = !cfg->auth_disabled
@@ -4987,7 +5011,9 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     femu_server_destroy(srv);
     return false;
   }
-  if (cfg->ready_file != NULL && cfg->ready_file[0] != '\0') {
+  bool ready_requested = cfg->ready_file != NULL && cfg->ready_file[0] != '\0';
+  bool hub_running = srv->product_ops[FEMU_HUB_SLOT] == &femu_hub_ops;
+  if (ready_requested || hub_running) {
     char addresses[4][INET6_ADDRSTRLEN + 2];
     const char *control_host = connectable_host(cfg->auth_disabled ? NULL : cfg->hosts.auth, addresses[0]);
     const char *fs_host = connectable_host(cfg->hosts.firestore, addresses[1]);
@@ -5048,10 +5074,24 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     int nu = fn ? snprintf(functions_url, sizeof(functions_url), ",\"functionsUrl\":\"http://%s:%u\"", fn_host, fn) : 0;
     int nui = ui_p ? snprintf(ui_url, sizeof(ui_url), "\"http://127.0.0.1:%u/ui/\"", ui_p) : 4;
     /* Each enabled product contributes a leading comma after the two project variables. */
+    char discovery[768] = "";
+    if (hub_running) {
+      const char *suffix = srv->services.profile.kind == FEMU_PROFILE_STRICT &&
+          femu_storage_settings_default_buckets(cfg->storage_settings) == FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP
+          ? "firebasestorage.app" : "appspot.com";
+      int used = snprintf(discovery, sizeof(discovery),
+                          ",\"FIREEMU_CONTROL_TOKEN\":\"%s\",\"FIREEMU_CONTROL_URL\":\"http://%s:%u/v1/\"",
+                          srv->control_token, control_host, (unsigned)srv->bound_http_port);
+      if (used > 0 && (size_t)used < sizeof(discovery) && !getenv("FIREBASE_CONFIG"))
+        snprintf(discovery + used, sizeof(discovery) - (size_t)used,
+                 ",\"FIREBASE_CONFIG\":\"{\\\"databaseURL\\\":\\\"https://%s-default-rtdb.firebaseio.com\\\","
+                 "\\\"projectId\\\":\\\"%s\\\",\\\"storageBucket\\\":\\\"%s.%s\\\"}\"",
+                 srv->project_id, srv->project_id, srv->project_id, suffix);
+    }
     char env[sizeof(firestore_env) + sizeof(auth_env) + sizeof(storage_env) + sizeof(functions_env) +
-             sizeof(product_env) + sizeof(appcheck_env)];
-    int count = snprintf(env, sizeof(env), "%s%s%s%s%s%s",
-                         firestore_env, auth_env, storage_env, functions_env, product_env, appcheck_env);
+             sizeof(product_env) + sizeof(appcheck_env) + sizeof(discovery)];
+    int count = snprintf(env, sizeof(env), "%s%s%s%s%s%s%s",
+                         firestore_env, auth_env, storage_env, functions_env, product_env, appcheck_env, discovery);
     int dn = -1;
     if ((size_t)nf < sizeof(firestore_env) && (size_t)na < sizeof(auth_env) &&
         (size_t)ne < sizeof(functions_env) && (size_t)nu < sizeof(functions_url) &&
@@ -5064,12 +5104,15 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
                     (long)getpid(), srv->project_id, ui_url, functions_url, control_host, (unsigned)srv->bound_http_port,
                     srv->control_token, srv->project_id, srv->project_id, env);
     }
+    if (hub_running && dn > 0 && (size_t)dn < sizeof(desc))
+      femu_hub_publish(srv, control_host, env);
+    wipe_bytes(discovery, sizeof(discovery));
     wipe_bytes(env, sizeof(env));
     wipe_bytes(storage_env, sizeof(storage_env));
     wipe_bytes(st_userinfo, sizeof(st_userinfo));
-    bool published = dn > 0 && (size_t)dn < sizeof(desc) &&
+    bool published = !ready_requested || (dn > 0 && (size_t)dn < sizeof(desc) &&
                      femu_ready_file_publish(&srv->ready_file, cfg->ready_file,
-                                             femu_slice_from_bytes((const uint8_t *)desc, (size_t)dn));
+                                             femu_slice_from_bytes((const uint8_t *)desc, (size_t)dn)));
     wipe_bytes(desc, sizeof(desc));
     if (!published) {
       femu_server_destroy(srv);
@@ -5083,6 +5126,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
 void femu_server_destroy(femu_server_t *srv) {
   if (srv == NULL) return;
   femu_ready_file_withdraw(&srv->ready_file);
+  femu_ready_file_withdraw(&srv->hub_locator);
   if (srv->fn_rt != NULL) {
     femu_fn_runtime_destroy(srv->fn_rt);
     srv->fn_rt = NULL;

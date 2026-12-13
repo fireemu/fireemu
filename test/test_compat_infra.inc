@@ -309,6 +309,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
   CHECK(!cfg.profile.firestore_enterprise);
   CHECK(cfg.has_http_port && cfg.http_port == 9101U && cfg.has_firestore_port && cfg.firestore_port == 0U);
   CHECK(cfg.has_storage_port && cfg.storage_port == 9199U && cfg.has_functions_port && cfg.functions_port == 65535U);
+  CHECK(cfg.has_hub_port && cfg.hub_port == 0U);
   CHECK(cfg.has_clock_start && cfg.clock_frozen);
   CHECK(femu_i128_eq(cfg.clock_start, femu_i128_from_sec_nanos(1767323045LL, 0U)));
   CHECK(strcmp(cfg.rules_source, "firestore.rules") == 0 && strcmp(cfg.storage_rules, "/abs/storage.rules") == 0);
@@ -327,8 +328,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
   /* Each key the reference reads and this build does not is named once, in the reference's reading order. */
   static const char k_notes[] =
       "firestore.rules is accepted but never read; set the Firestore rules file with rules.source (or firestore.rules in "
-      "firebase.json)\n"
-      "daemon.hubPort is not implemented by femu_cli and is ignored\n";
+      "firebase.json)\n";
   if (strcmp(notes, k_notes) != 0) fprintf(stderr, "notes:\n%s", notes);
   CHECK(strcmp(notes, k_notes) == 0);
   femu_config_destroy(&cfg);
@@ -1171,7 +1171,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(fp != NULL && fputs("rules_version = '2';\nservice cloud.firestore { nope", fp) >= 0 && fclose(fp) == 0);
   fp = fopen(strict_cfg, "wb");
   CHECK(fp != NULL);
-  fprintf(fp, "{\"schemaVersion\":1,\"profile\":\"strict\",\"rules\":{\"source\":\"%s\"},\"daemon\":{\"hubPort\":4400}}", rules);
+  fprintf(fp, "{\"schemaVersion\":1,\"profile\":\"strict\",\"rules\":{\"source\":\"%s\"},\"daemon\":{\"hubPort\":0}}", rules);
   CHECK(fclose(fp) == 0);
   const char *const k_strict[] = {"femu_cli", "up", "--config", strict_cfg, "--http-port", "0", "--firestore-port", "0", "--storage-port", "0",
                                   "--ready-file", ready, "--owner-stdin", NULL};
@@ -1187,7 +1187,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
   CHECK(strstr(out, banner) != NULL && strstr(strstr(out, banner) + 1, "  profile: ") == NULL);
   snprintf(want, sizeof(want), "note: %s: daemon.hubPort is not implemented by femu_cli and is ignored\n", strict_cfg);
-  CHECK(strstr(errout, want) != NULL);
+  CHECK(strstr(errout, want) == NULL);
   /* Without a configuration the banner names the strict development profile. */
   const char *const k_plain[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_plain, out, sizeof(out), errout, sizeof(errout)) == 0);

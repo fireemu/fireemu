@@ -1,0 +1,228 @@
+"""Compare the Hub's configuration, discovery, control routes and locator lifetime."""
+
+import csv
+import errno
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+from config_show_functions import RUNNER, config_row, http_function
+
+TABLE = Path(__file__).resolve().parents[2] / "verification/pict/daemon_hub.tsv"
+PROJECT = "demo-hub-test"
+KEY = "FIREBASE_EMULATOR_HUB"
+
+
+def config_cases(binaries):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        for daemon, hub in [(None, None), (0, None), (65535, None), (4321, {"port": 4422}),
+                            (None, {"host": "::1", "port": 0}), (None, {"host": "localhost"})]:
+            cfg = {"schemaVersion": 1}
+            if daemon is not None:
+                cfg["daemon"] = {"hubPort": daemon}
+            if hub is not None:
+                cfg["firebaseJson"] = "firebase.json"
+                (root / "firebase.json").write_text(json.dumps({"emulators": {"hub": hub}}))
+            (root / "settings.json").write_text(json.dumps(cfg))
+            left, right = [config_row(binary, root, "daemon.hubPort") for binary in binaries]
+            assert left == right, (left, right)
+
+
+def exercise(binary, reference, mode, ui, origin, port):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        ready = root / "ready.json"
+        locator = root / f"hub-{PROJECT}.json"
+        if mode == "stale":
+            locator.write_text('{"pid":2147483647}')
+            locator.chmod(0o600)
+        functions = mode == "functions"
+        cfg = {"schemaVersion": 1, "appCheck": {"enabled": False}}
+        selection = "auth" if mode == "export" else "auth,firestore,storage,database,pubsub"
+        if mode == "suite":
+            selection = "auth,firestore,storage,database,pubsub"
+        if functions:
+            source = root / "codebase"
+            source.mkdir()
+            (source / "runner.py").write_text(RUNNER)
+            (source / "package.json").write_text('{"name":"fixture"}')
+            (source / "discovery.json").write_text(json.dumps({"functions": [http_function("probe")]}))
+            cfg["functions"] = {"source": "codebase", "runner": [sys.executable, "runner.py"]}
+            selection = "functions"
+        args = [binary, "up", "--config", "settings.json", "--project", PROJECT, "--only", selection,
+                "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",
+                "--storage-port", "0", "--database-port", "0", "--pubsub-port", "0",
+                "--functions-port", "0", "--tasks-port", "0", "--ui-port", ui]
+        if reference:
+            args += ["--logging-port", "0", "--eventarc-port", "0"]
+        if mode == "firebase":
+            cfg.update(firebaseJson="firebase.json", daemon={"hubPort": 0})
+            (root / "firebase.json").write_text(json.dumps({"emulators": {"hub": {"host": "::1", "port": port}}}))
+        elif mode == "daemon":
+            cfg["daemon"] = {"hubPort": port}
+        elif mode not in ("default", "busy"):
+            args += ["--hub-port", "0", "--hub-port", {"explicit": str(port), "conflict": "4400",
+                                                       "disabled": "0"}.get(mode, "auto")]
+        (root / "settings.json").write_text(json.dumps(cfg))
+        log = root / "log"
+        with log.open("wb") as output:
+            proc = subprocess.Popen(args, cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=output,
+                                    env=dict(os.environ, TMPDIR=d))
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(.02)
+            if mode == "conflict":
+                assert proc.poll() == 1 and not ready.exists(), log.read_text()
+                return "conflict"
+            assert ready.exists(), log.read_text()
+            info = json.loads(ready.read_text())
+            addr = info["environment"].get(KEY)
+            if mode in ("disabled", "busy") or (mode == "default" and not addr):
+                assert addr is None and not locator.exists()
+                return "disabled"
+            assert addr and locator.is_file()
+            endpoint = urlsplit("http://" + addr)
+            assert endpoint.hostname == ("::1" if mode == "firebase" else "127.0.0.1")
+            assert endpoint.port
+            if mode == "default":
+                assert endpoint.port == 4400
+            elif mode in ("firebase", "explicit", "daemon"):
+                assert endpoint.port == port
+            private = json.loads(locator.read_text())
+            assert private["pid"] == proc.pid and private["origins"] == ["http://" + addr]
+            assert private["fireemuControlToken"] == info["controlToken"]
+            assert private["fireemuControlUrl"] == info["controlUrl"]
+            assert private["fireemuEnvironment"] == info["environment"]
+            assert private["fireemuEnvironment"][KEY] == addr
+            assert locator.stat().st_mode & 0o077 == 0
+            token = {"Authorization": "Bearer " + info["controlToken"]}
+
+            def call(method, path, headers=None, body=None):
+                conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)
+                try:
+                    conn.request(method, path, body, headers or {})
+                    response = conn.getresponse()
+                    data = response.read()
+                    return response.status, json.loads(data) if data else None
+                finally:
+                    conn.close()
+
+            status, public = call("GET", "/")
+            assert status == 200 and public == {"version": private["version"], "pid": proc.pid,
+                "origins": ["http://" + addr], "host": endpoint.hostname, "port": endpoint.port}
+            status, entries = call("GET", "/emulators")
+            assert status == 200 and entries["hub"]["port"] == endpoint.port
+            for name, item in entries.items():
+                host, number = item["host"], item["port"]
+                assert 0 < number <= 65535 and item == {"name": name, "host": host, "port": number, "pid": proc.pid,
+                    "listen": [{"address": host, "family": "IPv6" if ":" in host else "IPv4", "port": number}]}
+            # Rust starts an additional Eventarc listener with Functions. The native daemon has no Eventarc service.
+            if functions and reference:
+                assert entries.pop("eventarc")["name"] == "eventarc"
+            results = [private["version"], sorted((name, item["host"]) for name, item in entries.items())]
+            headers = {"local": {"Origin": "http://localhost:5000"}, "foreign": {"Origin": "https://example.org"},
+                       "absent": {}}[origin]
+            results.append(call("GET", "/missing", headers))
+            results.append(call("GET", "/emulators", {"Origin": "null"}))
+            results.append(call("GET", "/", {"Host": "example.org"}))
+            for action in ("disable", "enable"):
+                path = f"/functions/{action}BackgroundTriggers"
+                results.append(call("PUT", path, headers))
+                reply = call("PUT", path, token)
+                if functions:
+                    assert reply == (200, {"enabled": action == "enable"})
+                results.append(reply)
+            preflight = {"Origin": "http://localhost:5000", "Access-Control-Request-Method": "PUT",
+                         "Access-Control-Request-Headers": "Authorization, Content-Type"}
+            results.append(call("OPTIONS", path, preflight))
+            results.append(call("PUT", path, dict(token, Origin="http://localhost", **{"Sec-Fetch-Site": "cross-site"})))
+            if mode == "suite":
+                def seed(name, method, path, body):
+                    item = entries[name]
+                    conn = http.client.HTTPConnection(item["host"], item["port"], timeout=5)
+                    try:
+                        conn.request(method, path, body, {"Authorization": "Bearer owner", "Content-Type": "application/json"})
+                        response = conn.getresponse()
+                        assert response.status == 200, (name, response.status, response.read())
+                    finally:
+                        conn.close()
+
+                seed("storage", "POST", f"/upload/storage/v1/b/{PROJECT}.appspot.com/o?uploadType=media&name=sample", b"content")
+                seed("database", "PUT", f"/item.json?ns={PROJECT}", b"42")
+                seed("firestore", "PATCH", f"/v1/projects/{PROJECT}/databases/(default)/documents/items/one",
+                     b'{"fields":{"value":{"integerValue":"42"}}}')
+                (root / "suite").mkdir(mode=0o700)
+                result = call("POST", "/_admin/export", token, '{"path":"suite"}')
+                assert result[0] == 200, result
+                results.append(result)
+                directory = root / "suite"
+                results.append(json.loads((directory / "firebase-export-metadata.json").read_text()))
+                assert (directory / "firestore_export/all_namespaces/all_kinds/output-0").stat().st_size > 0
+                assert [f.read_bytes() for f in (directory / "storage_export/blobs").iterdir()] == [b"content"]
+                assert json.loads((directory / f"database_export/{PROJECT}.json").read_text()) == {"item": 42}
+            if mode == "export":
+                (root / "file").write_text("preserved")
+                (root / "link").symlink_to(root / "file")
+                for body in ('{"path":"file"}', '{"path":"link"}', "", "{", "{}", '{"path":false}', '{"path":""}', '{"path":"/"}', "x" * 65537):
+                    results.append(call("POST", "/_admin/export", token, body))
+                results.append(call("POST", "/_admin/export", {}, "{}"))
+                results.append(call("POST", "/_admin/export", dict(token, Origin="http://localhost"), "{}"))
+                results.append(call("POST", "/_admin/export", token, '{"path":"out"}'))
+                assert (root / "out/firebase-export-metadata.json").is_file()
+                assert (root / "file").read_text() == "preserved" and (root / "link").is_symlink()
+            if mode == "replace":
+                replacement = root / "replacement"
+                replacement.write_text('{"pid":1}')
+                replacement.replace(locator)
+            return results
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+            if mode == "replace":
+                assert locator.read_text() == '{"pid":1}'
+            else:
+                assert not locator.exists(), "locator survived shutdown"
+
+
+def main():
+    binaries = [Path(arg).resolve() for arg in sys.argv[1:]]
+    config_cases(binaries)
+    with TABLE.open() as table:
+        cases = list(csv.reader(table, delimiter="\t"))[1:]
+    for mode, ui, origin in cases + [(name, "0", "absent") for name in ("daemon", "functions", "export", "suite", "stale", "replace")]:
+        with socket.socket() as sock:
+            if mode in ("busy", "conflict"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(("127.0.0.1", 4400))
+                    sock.listen()
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise
+            else:
+                sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            if mode not in ("busy", "conflict"):
+                sock.close()
+            left, right = [exercise(binary, bool(index), mode, "0" if ui == "disabled" else ui, origin, port)
+                           for index, binary in enumerate(binaries)]
+            assert left == right, (mode, ui, origin, left, right)
+    print("Hub differential passed")
+
+
+if __name__ == "__main__":
+    main()
