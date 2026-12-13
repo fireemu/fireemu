@@ -110,8 +110,9 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
                 url = 'http://' + host + '/v1/projects/demo-pipeline/databases/(default)/documents/items/' + name
                 if kind == "Remove":
                     doc = removal.document(n)
-                elif kind == "SortName":
-                    doc = sorting.document(n)
+                elif kind == "SortName" and row["Field"] in ("mixed", "tie", "name", "three") and n <= 2:
+                    # One field per document keeps protobuf map iteration order out of the byte comparison.
+                    doc = {"fields": {"group": {"integerValue": "1"}}}
                 elif 'Depth' in kind:
                     depth = int(kind.split('Depth')[1])
                     nested = {'stringValue': 'leaf'}

@@ -972,3 +972,7 @@ For REST ExecutePipeline requests, PAL and CBMC check when a selector blocks exe
 ### Storage event metadata
 
 For Storage event metadata, PAL and CBMC verify the presence rule for all field lengths and both values of the explicit presence flag. The rule preserves empty strings and omits absent fields. The differential suite compares Firebase Functions v1 and v2 callbacks with Rust across multipart and resumable uploads, overwrites, deletion and archival. Field extraction, JSON rendering and SDK delivery remain integration checks.
+
+### Multiple Enterprise pipeline sort keys
+
+PAL checks stage arity and the direction and ordinal tie rules. CBMC compares the production comparator with lexicographic ordering for one or two bounded keys with independent directions, a possible prefix and arbitrary input ordinals. REST and gRPC tests compare up to three keys with the Rust implementation, including projections, windows, missing fields and ties. Key evaluation, allocation, qsort and arbitrary key counts remain outside the comparator proof.

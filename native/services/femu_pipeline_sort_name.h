@@ -6,6 +6,13 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Once variadic removal is handled, only sort can consume several arguments. */
+static inline bool femu_pipeline_stage_arity(bool sorting, size_t count)
+  _ensures(return == (count == 1 || (sorting && count > 1)))
+{
+  return sorting ? count > 0U : count == 1U;
+}
+
 /* Descending order reverses the key comparison, never the input ordinal. */
 static inline int32_t femu_pipeline_stable_order(int32_t key, bool descending, size_t left, size_t right)
   _ensures(key < 0 ==> return == (descending ? 1 : -1))

@@ -13,16 +13,27 @@ static int fs_pipeline_scan_cmp(const void *a, const void *b) {
 }
 
 typedef struct {
-  femu_fs_doc_t doc;
-  femu_slice_t key;
-  size_t ordinal;
+  femu_slice_t field;
   bool descending;
+  bool name;
+  bool missing;
+} fs_pipeline_order_t;
+
+typedef struct {
+  femu_fs_doc_t doc;
+  const fs_pipeline_order_t *orders;
+  femu_slice_t *keys;
+  size_t width;
+  size_t ordinal;
 } fs_pipeline_sort_item_t;
 
 static int fs_pipeline_sort_cmp(const void *a, const void *b) {
   const fs_pipeline_sort_item_t *x = a, *y = b;
-  int order = femu_compare_order_keys(x->key, y->key);
-  return femu_pipeline_stable_order(order, x->descending, x->ordinal, y->ordinal);
+  for (size_t k = 0U; k < x->width; k++) {
+    int order = femu_compare_order_keys(x->keys[k], y->keys[k]);
+    if (order != 0) return femu_pipeline_stable_order(order, x->orders[k].descending, x->ordinal, y->ordinal);
+  }
+  return femu_pipeline_stable_order(0, false, x->ordinal, y->ordinal);
 }
 
 static bool fs_pipeline_encode_doc(const femu_fs_doc_t *doc, bool selected, svc_buf_t *b) {
@@ -356,8 +367,8 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
   fs_pipeline_window_t before = {0U, UINT64_MAX}, after = {0U, UINT64_MAX};
   fs_pipeline_plan_t plan = {.stages = stages};
-  bool descending = false, sort_name = false, missing_name = false;
-  femu_slice_t sort_field = femu_slice_from_cstr("");
+  fs_pipeline_order_t *orders = NULL;
+  size_t width = 0U;
   const femu_json_val_t *selection = NULL;
   for (size_t i = 1U; i < stages->u.array_val.count; i++) {
     const femu_json_val_t *step = &stages->u.array_val.items[i];
@@ -372,7 +383,8 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
       plan.has_removals = true;
       continue;
     }
-    if (params->u.array_val.count != 1U)
+    bool sorting = femu_slice_eq(op->u.str_val, femu_slice_from_cstr("sort")) && !plan.sort;
+    if (!femu_pipeline_stage_arity(sorting, params->u.array_val.count))
       return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
     const femu_json_val_t *param = &params->u.array_val.items[0];
     bool offset = femu_slice_eq(op->u.str_val, femu_slice_from_cstr("offset"));
@@ -449,42 +461,48 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
           return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
       }
       selection = fields;
-    } else if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("sort")) && !plan.sort) {
-      if (param->kind == FEMU_JSON_OBJECT && param->u.object_val.count == 1U &&
-          femu_json_object_get(param, femu_slice_from_cstr("functionValue")) != NULL)
-        return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("Expected ordering[0] to be MAP_VALUE, but was FUNCTION_VALUE."), femu_slice_from_cstr(""), !fs_pipeline_sort_refusal_recorded(stages, param), status, reason, ct, out);
-      const femu_json_val_t *map = femu_json_object_get(param, femu_slice_from_cstr("mapValue"));
-      const femu_json_val_t *fields = femu_json_object_get(map, femu_slice_from_cstr("fields"));
-      const femu_json_val_t *direction = femu_json_object_get(fields, femu_slice_from_cstr("direction"));
-      const femu_json_val_t *expression = femu_json_object_get(fields, femu_slice_from_cstr("expression"));
-      const femu_json_val_t *dir_value = femu_json_object_get(direction, femu_slice_from_cstr("stringValue"));
-      const femu_json_val_t *field = femu_json_object_get(expression, femu_slice_from_cstr("fieldReferenceValue"));
-      if (param->kind != FEMU_JSON_OBJECT || param->u.object_val.count != 1U || !map || map->kind != FEMU_JSON_OBJECT ||
-          map->u.object_val.count != 1U || !fields || fields->kind != FEMU_JSON_OBJECT || fields->u.object_val.count != 2U ||
-          !direction || direction->kind != FEMU_JSON_OBJECT || direction->u.object_val.count != 1U ||
-          !dir_value || dir_value->kind != FEMU_JSON_STRING || !expression || expression->kind != FEMU_JSON_OBJECT ||
-          expression->u.object_val.count != 1U || !field || field->kind != FEMU_JSON_STRING ||
-          !fs_field_path_is_valid(field->u.str_val))
-        return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
-      if (femu_slice_eq(dir_value->u.str_val, femu_slice_from_cstr("descending"))) descending = true;
-      else if (!femu_slice_eq(dir_value->u.str_val, femu_slice_from_cstr("ascending")))
-        return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
-      sort_field = field->u.str_val;
-      sort_name = cmp_field_path_canonical(sort_field, femu_slice_from_cstr("__name__")) == 0;
-      /* A preceding projection drops the path, so all names compare equal. */
-      missing_name = sort_name && selection != NULL;
-      if (!sort_name && selection != NULL) {
-        const femu_json_val_t *selected = NULL;
-        for (size_t j = 0U; j < selection->u.object_val.count; j++) {
-          const femu_json_member_t *entry = &selection->u.object_val.members[j];
-          if (cmp_field_path_canonical(entry->key, sort_field) == 0) {
-            selected = femu_json_object_get(entry->value, femu_slice_from_cstr("fieldReferenceValue"));
-            break;
+    } else if (sorting) {
+      width = params->u.array_val.count;
+      orders = femu_arena_calloc(arena, width, sizeof(*orders));
+      if (!orders) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+      for (size_t k = 0U; k < width; k++) {
+        fs_pipeline_order_t *order = &orders[k];
+        param = &params->u.array_val.items[k];
+        if (k == 0U && param->kind == FEMU_JSON_OBJECT && param->u.object_val.count == 1U &&
+            femu_json_object_get(param, femu_slice_from_cstr("functionValue")) != NULL)
+          return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("Expected ordering[0] to be MAP_VALUE, but was FUNCTION_VALUE."), femu_slice_from_cstr(""), !fs_pipeline_sort_refusal_recorded(stages, param), status, reason, ct, out);
+        const femu_json_val_t *map = femu_json_object_get(param, femu_slice_from_cstr("mapValue"));
+        const femu_json_val_t *fields = femu_json_object_get(map, femu_slice_from_cstr("fields"));
+        const femu_json_val_t *direction = femu_json_object_get(fields, femu_slice_from_cstr("direction"));
+        const femu_json_val_t *expression = femu_json_object_get(fields, femu_slice_from_cstr("expression"));
+        const femu_json_val_t *dir_value = femu_json_object_get(direction, femu_slice_from_cstr("stringValue"));
+        const femu_json_val_t *field = femu_json_object_get(expression, femu_slice_from_cstr("fieldReferenceValue"));
+        if (param->kind != FEMU_JSON_OBJECT || param->u.object_val.count != 1U || !map || map->kind != FEMU_JSON_OBJECT ||
+            map->u.object_val.count != 1U || !fields || fields->kind != FEMU_JSON_OBJECT || fields->u.object_val.count != 2U ||
+            !direction || direction->kind != FEMU_JSON_OBJECT || direction->u.object_val.count != 1U ||
+            !dir_value || dir_value->kind != FEMU_JSON_STRING || !expression || expression->kind != FEMU_JSON_OBJECT ||
+            expression->u.object_val.count != 1U || !field || field->kind != FEMU_JSON_STRING ||
+            !fs_field_path_is_valid(field->u.str_val))
+          return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
+        if (femu_slice_eq(dir_value->u.str_val, femu_slice_from_cstr("descending"))) order->descending = true;
+        else if (!femu_slice_eq(dir_value->u.str_val, femu_slice_from_cstr("ascending")))
+          return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
+        order->field = field->u.str_val;
+        order->name = cmp_field_path_canonical(order->field, femu_slice_from_cstr("__name__")) == 0;
+        /* A preceding projection drops the path, so all names compare equal. */
+        order->missing = order->name && selection != NULL;
+        if (!order->name && selection != NULL) {
+          const femu_json_val_t *selected = NULL;
+          for (size_t j = 0U; j < selection->u.object_val.count; j++) {
+            const femu_json_member_t *entry = &selection->u.object_val.members[j];
+            if (cmp_field_path_canonical(entry->key, order->field) == 0) {
+              selected = femu_json_object_get(entry->value, femu_slice_from_cstr("fieldReferenceValue"));
+              break;
+            }
           }
+          if (selected == NULL) order->missing = true;
+          else order->field = selected->u.str_val;
         }
-        if (selected == NULL)
-          return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
-        sort_field = selected->u.str_val;
       }
       plan.sort = i;
     } else return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
@@ -500,22 +518,30 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   fs_pipeline_apply_window(before, &docs, &count);
   if (plan.sort && plan.has_removals && !fs_pipeline_apply_removals(&plan, true, docs, count, arena))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
-  if (plan.sort && !missing_name && count > 1U) {
+  if (plan.sort && count > 1U) {
     fs_pipeline_sort_item_t *items = femu_arena_calloc(arena, count, sizeof(*items));
     if (items == NULL) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
     const femu_value_t null_value = {.kind = FEMU_VAL_NULL};
     for (size_t i = 0U; i < count; i++) {
-      items[i].doc = docs[i]; items[i].ordinal = i; items[i].descending = descending;
-      if (sort_name) {
-        /* A single collection shares every path segment except the document ID. */
-        items[i].key = docs[i].name;
-        continue;
+      items[i].doc = docs[i];
+      items[i].ordinal = i;
+      items[i].orders = orders;
+      items[i].width = width;
+      items[i].keys = femu_arena_calloc(arena, width, sizeof(*items[i].keys));
+      if (!items[i].keys) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+      for (size_t k = 0U; k < width; k++) {
+        if (orders[k].missing) continue;
+        if (orders[k].name) {
+          /* A single collection shares every path segment except the document ID. */
+          items[i].keys[k] = docs[i].name;
+          continue;
+        }
+        const femu_value_t *value = lookup_field_path(&docs[i].fields_map, orders[k].field);
+        femu_codec_err_t result = femu_encode_order_key(value != NULL ? value : &null_value, arena, &items[i].keys[k]);
+        if (result != FEMU_CODEC_OK)
+          return reply_svc_err_stream(svc, result == FEMU_CODEC_ERR_OOM ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
+                                     arena, status, reason, ct, out);
       }
-      const femu_value_t *value = lookup_field_path(&docs[i].fields_map, sort_field);
-      femu_codec_err_t result = femu_encode_order_key(value != NULL ? value : &null_value, arena, &items[i].key);
-      if (result != FEMU_CODEC_OK)
-        return reply_svc_err_stream(svc, result == FEMU_CODEC_ERR_OOM ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
-                                   arena, status, reason, ct, out);
     }
     qsort(items, count, sizeof(*items), fs_pipeline_sort_cmp);
     for (size_t i = 0U; i < count; i++) docs[i] = items[i].doc;
