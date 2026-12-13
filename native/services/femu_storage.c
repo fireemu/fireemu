@@ -259,6 +259,9 @@ typedef struct {
   femu_slice_t content_type;
   femu_slice_t content_disposition;
   bool empty_content_disposition;
+  bool event_cache_present;
+  bool event_encoding_present;
+  bool event_language_present;
   femu_slice_t content_encoding;
   femu_slice_t content_language;
   femu_slice_t cache_control;
@@ -706,7 +709,7 @@ static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
     }
     (void)femu_sbuf_put_byte(&b, '}');
   }
-  if (m->cache_control.len > 0U) {
+  if (femu_storage_event_text(m->event_cache_present, m->cache_control.len)) {
     (void)femu_sbuf_puts(&b, ",\"cacheControl\":");
     (void)femu_sbuf_put_json_str(&b, m->cache_control);
   }
@@ -714,11 +717,11 @@ static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
     (void)femu_sbuf_puts(&b, ",\"contentDisposition\":");
     (void)femu_sbuf_put_json_str(&b, m->content_disposition);
   }
-  if (m->content_encoding.len > 0U) {
+  if (femu_storage_event_text(m->event_encoding_present, m->content_encoding.len)) {
     (void)femu_sbuf_puts(&b, ",\"contentEncoding\":");
     (void)femu_sbuf_put_json_str(&b, m->content_encoding);
   }
-  if (m->content_language.len > 0U) {
+  if (femu_storage_event_text(m->event_language_present, m->content_language.len)) {
     (void)femu_sbuf_puts(&b, ",\"contentLanguage\":");
     (void)femu_sbuf_put_json_str(&b, m->content_language);
   }
@@ -4292,6 +4295,9 @@ static bool se_stage_event(se_ctx_t *c, se_event_t kind, const se_obj_meta_t *m,
   bool ok = copy.ptr != NULL && femu_json_parse(copy, c->arena, &root) == FEMU_JSON_OK;
   if (ok) {
     extract_stored_obj_meta(m->bucket, m->name, &root, &legacy);
+    legacy.event_cache_present = m->gcs_empty_cache_control;
+    legacy.event_encoding_present = m->has_content_encoding;
+    legacy.event_language_present = m->has_content_language;
     ok = serialize_storage_event_obj_json(&legacy, m->md5_b64, c->arena, &ev_json);
   }
   femu_i128_t created = c->now;

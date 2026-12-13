@@ -24,4 +24,11 @@ static inline bool femu_storage_event_default_disposition(bool explicit_empty, s
   return !explicit_empty && length == 0U;
 }
 
+/* Legacy objects use nonempty values. The shared engine also records explicit empty strings. */
+static inline bool femu_storage_event_text(bool present, size_t length)
+  _ensures(return == (present || length != 0))
+{
+  return present || length != 0U;
+}
+
 #endif

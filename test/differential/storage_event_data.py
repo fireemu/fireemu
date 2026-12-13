@@ -53,9 +53,17 @@ exports.archiveTwo = v2.onObjectArchived({bucket}, current);
 """
 
 
-def upload(host, name, route, disposition, payload):
+def upload(host, name, route, disposition, payload, text="absent"):
     path = OBJECTS + "?name=" + quote(name, safe="")
     meta = {"contentType": "text/plain", "metadata": {"tag": payload.hex()}}
+    single = {"cache": "cacheControl", "encoding": "contentEncoding", "language": "contentLanguage"}
+    if text in single:
+        meta[single[text]] = ""
+    elif text != "absent":
+        meta.update(cacheControl="no-store" if text == "filled" else "",
+                    contentEncoding="" if text == "empty" else "identity")
+        if text != "mixed":
+            meta["contentLanguage"] = "en" if text == "filled" else ""
     if disposition != "absent":
         meta["contentDisposition"] = "" if disposition == "empty" else disposition
     if route == "media":
@@ -192,7 +200,7 @@ def exercise(descriptor, events, profile, rows, retries):
         old = upload(host, name, "multipart", "attachment", b"old")
         created = drain()
         advance()
-        new = upload(host, name, row["Upload"], row["Disposition"], rng.getrandbits(96).to_bytes(12, "big"))
+        new = upload(host, name, row["Upload"], row["Disposition"], rng.getrandbits(96).to_bytes(12, "big"), row["Text"])
         replaced = drain()
         path = OBJECTS + "/" + quote(name, safe="")
         status, _, body = request(host, "GET", path)
@@ -230,10 +238,8 @@ def check_pair(pair, types, resource, label=None):
             assert event.pop("object") == data
         for key in ("name", "generation", "metageneration", "timeCreated", "updated"):
             assert data[key] == resource[key], (key, data[key], resource[key])
-        if "contentDisposition" in resource:
-            assert data["contentDisposition"] == resource["contentDisposition"]
-        else:
-            assert "contentDisposition" not in data
+        for key in ("contentDisposition", "contentLanguage", "cacheControl"):
+            assert (key in data) == (key in resource) and data.get(key) == resource.get(key), (key, data, resource)
         if label is not None:
             assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
                                 resource["downloadTokens"])
