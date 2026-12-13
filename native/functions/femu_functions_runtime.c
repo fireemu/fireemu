@@ -4062,7 +4062,20 @@ static bool rt_cb_auth_blocking(void *ctx,
     fn_db_free(&resp);
     bool elapsed = !rt_is_stopping(rt) && !eof_seen && !io_err;
     if (elapsed) {
-      rt_recover_after_worker_death(rt, "blocking auth function timed out");
+      bool isolated = femu_function_workers(rt->srv->services.profile.functions_isolation_function,
+                                            rt->runner_argv != NULL);
+      if (isolated) {
+        fn_dynbuf_t kill_msg;
+        fn_db_init(&kill_msg, 128U);
+        fn_db_puts(&kill_msg, "{\"type\":\"worker:recycle\",\"function\":");
+        fn_db_put_json_str(&kill_msg, def->name, strlen(def->name));
+        fn_db_puts(&kill_msg, "}");
+        bool sent = !kill_msg.oom && rt_send_ipc_json(rt, kill_msg.buf, kill_msg.len);
+        fn_db_free(&kill_msg);
+        if (!sent) rt_recover_after_worker_death(rt, "blocking auth function timed out");
+      } else {
+        rt_recover_after_worker_death(rt, "blocking auth function timed out");
+      }
     }
     if (elapsed && rt_strict(rt)) {
       /* Production's answers (reference `BlockingFunctionFailure::function_timeout` and `::timeout`): the function's

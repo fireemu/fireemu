@@ -303,6 +303,12 @@ export async function supervise({
       }
     } else if (type === "shutdown") {
       stop();
+    } else if (type === "worker:recycle") {
+      const worker = workers.get(message.function);
+      if (worker && !worker.failed) {
+        try { worker.child.kill("SIGKILL"); } catch {}
+        worker.fail(new Error("Functions worker recycled"));
+      }
     } else if (type === "invoke") {
       const worker = await acquire(message.function);
       await worker.clockPromise;

@@ -668,3 +668,71 @@ test("stop reaps a real spawned child process", async () => {
   const res = await closed;
   assert.equal(res.sig, "SIGKILL");
 });
+
+test("worker:recycle kills only the target function worker and preserves siblings", async () => {
+  const stdin = new PassThrough();
+  const sent = [];
+  const children = new Map();
+  let alphaSpawns = 0;
+  let betaSpawns = 0;
+  const manifest = {
+    codebase: "default",
+    functions: [
+      { name: "alpha", generation: 2, trigger: { type: "blockingAuth" } },
+      { name: "beta", generation: 2, trigger: { type: "pubsub" } },
+    ],
+  };
+  const spawnImpl = (_cmd, args) => {
+    const fnName = args.includes("--function") ? args[args.indexOf("--function") + 1] : null;
+    if (fnName === "alpha") alphaSpawns++;
+    if (fnName === "beta") betaSpawns++;
+    const child = makeFakeChild((msg, c) => {
+      if (msg.type === "invoke") c.sendToParent({ type: "result", invocationId: msg.invocationId, ok: true });
+    });
+    if (fnName) children.set(fnName, child);
+    queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 0, manifest }));
+    return child;
+  };
+  const ready = supervise({
+    Reader: TestReader,
+    send: m => sent.push(m),
+    localSecrets: new Map(),
+    admitted: () => true,
+    spawnImpl,
+    stdin,
+    exit: () => {},
+    onSigterm: () => {},
+    restartDelay: () => 0,
+  });
+  await new Promise(r => setTimeout(r, 10));
+  stdin.write(encodeFrame({
+    type: "isolation:plan",
+    functions: [
+      { name: "alpha", blockingAuth: true },
+      { name: "beta", blockingAuth: false },
+    ],
+  }));
+  await ready;
+
+  stdin.write(encodeFrame({ type: "invoke", invocationId: "b1", function: "beta" }));
+  await new Promise(r => setTimeout(r, 20));
+  const alphaBefore = children.get("alpha");
+  const betaBefore = children.get("beta");
+  assert.equal(alphaSpawns, 1);
+  assert.equal(betaSpawns, 1);
+
+  stdin.write(encodeFrame({ type: "worker:recycle", function: "alpha" }));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(alphaBefore.killed, true, "target blocking worker must be killed");
+  assert.equal(betaBefore.killed, false, "sibling worker must stay alive");
+
+  // Sibling beta still responds without respawn; alpha respawns on next invoke.
+  stdin.write(encodeFrame({ type: "invoke", invocationId: "b2", function: "beta" }));
+  stdin.write(encodeFrame({ type: "invoke", invocationId: "a2", function: "alpha" }));
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(betaSpawns, 1, "sibling beta must not respawn");
+  assert.equal(alphaSpawns, 2, "recycled alpha must respawn on next invoke");
+  assert.ok(sent.some(m => m.type === "result" && m.invocationId === "b2" && m.ok === true));
+  assert.ok(sent.some(m => m.type === "result" && m.invocationId === "a2" && m.ok === true));
+  stdin.write(encodeFrame({ type: "shutdown" }));
+});
