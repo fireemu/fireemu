@@ -2,10 +2,13 @@
 #include "femu_source_display.h"
 
 bool nondet_bool(void);
+int64_t nondet_length(void);
 
 void proof_source_display(void) {
   bool requested = nondet_bool(), custom = nondet_bool();
   bool isolated = femu_function_workers(requested, custom);
+  int64_t count = nondet_length();
+  assert(femu_function_limit(isolated, count) == (requested && !custom && count >= 65));
   bool array = nondet_bool();
   assert(femu_function_timer_rows(isolated, array) == (requested && !custom && array));
   if (custom) assert(!isolated);

@@ -1621,6 +1621,14 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
         }
       }
     }
+  } else if (!rt->hello_received && femu_slice_eq(mtype, femu_slice_from_cstr("isolation:limit"))) {
+    const femu_json_val_t *count = femu_json_object_get(&root, femu_slice_from_cstr("count"));
+    bool isolated = femu_function_workers(rt->srv->services.profile.functions_isolation_function, rt->runner_argv != NULL);
+    if (count && count->kind == FEMU_JSON_INT64 && femu_function_limit(isolated, count->u.int64_val)) {
+      rt->srv->refused_function_count = (uint64_t)count->u.int64_val;
+      rt->startup_failed = true;
+      snprintf(rt->startup_err, sizeof(rt->startup_err), "too many isolated functions");
+    }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("worker:state"))) {
     const femu_json_val_t *name = femu_json_object_get(&root, femu_slice_from_cstr("name"));
     const femu_json_val_t *alive = femu_json_object_get(&root, femu_slice_from_cstr("alive"));

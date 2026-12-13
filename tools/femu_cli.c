@@ -1331,6 +1331,16 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
 
 #include "femu_cli_auth_artifact.inc"
 
+static void up_profile_banner(femu_profile_kind_t kind) {
+  /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */
+  printf("%s\n", femu_profile_banner_line(kind));
+  fflush(stdout);
+  if (kind == FEMU_PROFILE_STRICT) {
+    fprintf(stderr, "note: femu_cli applies the strict profile only where a product implements it; the rest answers as "
+                    "the emulator profile\n");
+  }
+}
+
 static int cmd_up(int argc, char **argv) {
   /* `--database-port` / `--pubsub-port`, in `femu_product_id_t` order. */
   static const char *const k_product_port_flags[FEMU_PRODUCT_COUNT] = {
@@ -1657,14 +1667,8 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
-  /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */
-  femu_profile_kind_t kind = cfg.profile->kind;
-  printf("%s\n", femu_profile_banner_line(kind));
-  fflush(stdout);
-  if (kind == FEMU_PROFILE_STRICT) {
-    fprintf(stderr, "note: femu_cli applies the strict profile only where a product implements it; the rest answers as "
-                    "the emulator profile\n");
-  }
+  bool defer_banner = cfg.functions_dir && cfg.profile->functions_isolation_function && !cfg.functions_runner;
+  if (!defer_banner) up_profile_banner(cfg.profile->kind);
 
   if (cfg.has_firestore_create_time) {
     cfg.clock_start = femu_server_config_clock_start(&cfg);
@@ -1706,9 +1710,14 @@ static int cmd_up(int argc, char **argv) {
                                                  import_dir != NULL ? &artifact_config.project : NULL);
   femu_arena_destroy(&artifact_config.arena);
   free(import_accounts);
+  if (defer_banner && !srv.refused_function_count) up_profile_banner(cfg.profile->kind);
   if (!started) {
     if (destination.parent >= 0) (void)close(destination.parent);
-    fprintf(stderr, "femu_cli up: failed to initialize server\n");
+    if (srv.refused_function_count) {
+      fprintf(stderr, "error: the Functions codebase \"default\": functions.isolation \"function\" starts one runner process per function, and this codebase serves %" PRIu64 " (the limit is 64); set functions.isolation to \"codebase\" (the default) to serve this codebase from one process\n", srv.refused_function_count);
+    } else {
+      fprintf(stderr, "femu_cli up: failed to initialize server\n");
+    }
     free(appcheck_config);
     up_owned_free(&owned);
     return 1;

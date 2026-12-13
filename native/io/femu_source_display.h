@@ -2,6 +2,7 @@
 #define FEMU_SOURCE_DISPLAY_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "pal.h"
 
 /* The display command reads the original string from the retained document. */
@@ -35,6 +36,12 @@ static inline bool femu_function_alive(bool supervisor, bool started, bool alive
   _ensures(return == (supervisor && (!started || alive)))
 {
   return supervisor && (!started || alive);
+}
+
+static inline bool femu_function_limit(bool isolated, int64_t count)
+  _ensures(return == (isolated && count > 64))
+{
+  return isolated && count > 64;
 }
 
 #endif

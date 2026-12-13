@@ -336,6 +336,7 @@ typedef struct {
   /* Each product port's `settings` (`femu_server_product_port_t`), readable from its `create`. */
   const void *product_settings[FEMU_SERVER_MAX_PRODUCT_PORTS];
   struct femu_fn_runtime *fn_rt;
+  uint64_t refused_function_count; /* Startup diagnostic retained after the runtime is torn down. */
   bool functions_tasks_virtual;
   femu_scheduler_config_t scheduler;
   uint64_t functions_max_running;

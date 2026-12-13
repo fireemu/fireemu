@@ -221,7 +221,10 @@ export async function supervise({ Reader, send, localSecrets, admitted }) {
   discovery.child.kill("SIGKILL");
   await retired;
   for (const spec of hello.manifest.functions) specs.set(spec.name, spec);
-  if (specs.size > 64) throw new Error('functions.isolation "function" supports at most 64 functions');
+  if (specs.size > 64) {
+    send({ type: "isolation:limit", count: specs.size });
+    return;
+  }
   await Promise.all([...specs.values()].filter(spec => spec.trigger.type === "blockingAuth").map(spec => acquire(spec.name)));
   if (stopped) return;
   if (hello.httpPort) {

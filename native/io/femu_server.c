@@ -4644,8 +4644,9 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
         cfg->has_functions_seed ? &cfg->functions_seed : NULL, fn_err,
         sizeof(fn_err));
     if (srv->fn_rt == NULL) {
-      fprintf(stderr, "femu_server_init: failed starting Functions runtime: %s\n",
-              fn_err[0] ? fn_err : "unknown error");
+      if (!srv->refused_function_count)
+        fprintf(stderr, "femu_server_init: failed starting Functions runtime: %s\n",
+                fn_err[0] ? fn_err : "unknown error");
       femu_server_destroy(srv);
       return false;
     }

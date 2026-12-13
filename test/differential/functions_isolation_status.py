@@ -34,13 +34,17 @@ def observe(descriptor, base, prefix):
     return snapshots
 
 
-def sample(binary, reference, sdk, root, row):
+def sample(binary, reference, sdk, root, row, count=None):
     root.mkdir()
     (root / "node_modules").symlink_to(sdk, target_is_directory=True)
     (root / "package.json").write_text('{"name":"isolation-status","main":"index.cjs"}')
     prefix = "group-" if row["Exports"] == "nested" else ""
     export = "exports.group = handlers;" if prefix else "module.exports = handlers;"
-    (root / "index.cjs").write_text(FIXTURE + 'handlers.gamma = make("gamma");\n' + export)
+    if count is None:
+        source = 'handlers.gamma = make("gamma");\n' + export
+    else:
+        source = f'for (let i = 0; i < {count}; ++i) exports["f" + i] = make("f" + i);'
+    (root / "index.cjs").write_text(FIXTURE + source)
     functions = {"source": "."}
     if row["Isolation"] != "implicit":
         functions["isolation"] = row["Isolation"]
@@ -57,9 +61,15 @@ def sample(binary, reference, sdk, root, row):
     env = {"PATH": os.environ["PATH"], "HOME": str(root), "TMPDIR": str(root)}
     if not reference:
         env.update({key: os.environ[key] for key in ("TMT_C_TRACE_DIR", "TMT_C_MUTANT") if key in os.environ})
+    refused = count is not None and count > 64 and row["Isolation"] == "function"
     with log.open("w") as output:
-        child = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
+        child = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=output,
+                                 stderr=subprocess.PIPE if refused else subprocess.STDOUT)
         try:
+            if refused:
+                result = child.wait(timeout=12)
+                assert not ready.exists() and result == 1
+                return result, log.read_bytes(), child.stderr.read()
             def ui_ready():
                 if child.poll() is not None:
                     raise AssertionError((row, log.read_text()))
@@ -71,6 +81,8 @@ def sample(binary, reference, sdk, root, row):
                 return (descriptor, url) if url else None
 
             descriptor, base = wait_until(ui_ready, bool, (binary.name, row))
+            if count is not None:
+                return "ready"
             return observe(descriptor, base, prefix)
         finally:
             child.stdin.close()
@@ -97,6 +109,14 @@ def expected(row, calls):
 
 def main():
     native, reference, sdk = (Path(arg).resolve() for arg in sys.argv[1:])
+    for mode in ("function", "codebase"):
+        row = dict(Isolation=mode, Profile="strict", Exports="flat", ProductionExact="disabled")
+        for count in (64, 65):
+            with tempfile.TemporaryDirectory(prefix="femu-isolation-count-") as directory:
+                root = Path(directory)
+                rust = sample(reference, True, sdk, root / "rust", row, count)
+                actual = sample(native, False, sdk, root / "native", row, count)
+                assert rust == actual, (mode, count, rust, actual)
     with TABLE.open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
     assert rows
