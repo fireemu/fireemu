@@ -6427,23 +6427,33 @@ bool femu_auth_is_admin_route(const femu_rest_path_t *rp) {
 /* Whether an instant of `created_ms` (+ optional sub-millisecond `sub_ns` in `0..999999`) is strictly past
  * `ttl_seconds` at `now` (`store.rs`, `expired`). Uses 128-bit nanosecond arithmetic so `ttl_seconds` up to
  * `INT64_MAX` never overflows and sub-millisecond expiries match Rust's nanosecond clock. */
-static bool auth_expired_ns(int64_t created_ms, int64_t sub_ns, int64_t ttl_seconds, femu_i128_t now) {
+static bool auth_expired_ns_grace(int64_t created_ms, int64_t sub_ns, int64_t ttl_seconds, int64_t grace_seconds,
+                                  femu_i128_t now) {
   __int128 created_ns = (__int128)created_ms * (__int128)1000000 + (__int128)sub_ns;
-  __int128 now_ns = (((__int128)now.hi) << 64) | (__int128)now.lo;
-  __int128 ttl_ns = (__int128)ttl_seconds * (__int128)1000000000;
+  __int128 now_ns = femu_i128_to_native(now);
+  __int128 ttl_ns = ((__int128)ttl_seconds + (__int128)grace_seconds) * (__int128)1000000000;
   return (now_ns - created_ns) > ttl_ns;
+}
+
+static bool auth_expired_ns(int64_t created_ms, int64_t sub_ns, int64_t ttl_seconds, femu_i128_t now) {
+  return auth_expired_ns_grace(created_ms, sub_ns, ttl_seconds, 0, now);
 }
 
 static bool auth_expired_ms(int64_t created_ms, int64_t ttl_seconds, femu_i128_t now) {
   return auth_expired_ns(created_ms, 0, ttl_seconds, now);
 }
 
-static bool auth_totp_entry_expired(const femu_json_val_t *entry, int64_t ttl_seconds, femu_i128_t now) {
+static bool auth_totp_entry_expired_grace(const femu_json_val_t *entry, int64_t ttl_seconds, int64_t grace_seconds,
+                                          femu_i128_t now) {
   int64_t at = 0;
   if (!auth_json_int_member(entry, "at", &at)) return true;
   int64_t sub_ns = 0;
   (void)auth_json_int_member(entry, "atSubNs", &sub_ns);
-  return auth_expired_ns(at, sub_ns, ttl_seconds, now);
+  return auth_expired_ns_grace(at, sub_ns, ttl_seconds, grace_seconds, now);
+}
+
+static bool auth_totp_entry_expired(const femu_json_val_t *entry, int64_t ttl_seconds, femu_i128_t now) {
+  return auth_totp_entry_expired_grace(entry, ttl_seconds, 0, now);
 }
 
 bool auth_json_int_member(const femu_json_val_t *obj, const char *name, int64_t *out) {
@@ -7224,15 +7234,45 @@ static bool auth_totp_sessions_rebuild(const femu_services_t *svc,
   femu_sbuf_init(&b, arena, 128U);
   size_t n = 0U;
   int64_t totp_ttl = auth_totp_ttl_secs(svc);
-  bool keep_expired = svc != NULL && svc->profile.kind == FEMU_PROFILE_STRICT;
-  (void)femu_sbuf_put_byte(&b, '[');
-  for (size_t i = 0U; u->mfa_totp_enroll != NULL && i < u->mfa_totp_enroll->u.array_val.count; i++) {
+  bool strict_retain = svc != NULL && svc->profile.kind == FEMU_PROFILE_STRICT;
+  int64_t retain_grace = strict_retain ? 86400LL : 0LL;
+  /* Strict retains expired enrollment sessions for 86400s (`store.rs:2299`) up to `FEMU_AUTH_MAX_PENDING_PER_USER`
+   * total entries, evicting the earliest-expired ones first when adding a new session (`mfa.rs:709`). */
+  size_t total_in = u->mfa_totp_enroll != NULL ? u->mfa_totp_enroll->u.array_val.count : 0U;
+  size_t max_keep = FEMU_AUTH_MAX_PENDING_PER_USER - (add_session.len > 0U ? 1U : 0U);
+  size_t keep_idx[64];
+  bool keep_exp[64];
+  size_t keep_cnt = 0U;
+  for (size_t i = 0U; i < total_in && keep_cnt < 64U; i++) {
     const femu_json_val_t *e = &u->mfa_totp_enroll->u.array_val.items[i];
     femu_slice_t id = auth_json_str_member(e, "session");
-    if (id.ptr == NULL || (!keep_expired && auth_totp_entry_expired(e, totp_ttl, now)) ||
+    if (id.ptr == NULL || auth_totp_entry_expired_grace(e, totp_ttl, retain_grace, now) ||
         (drop.len > 0U && femu_ct_slice_eq(id, drop))) {
       continue;
     }
+    keep_idx[keep_cnt] = i;
+    keep_exp[keep_cnt] = auth_totp_entry_expired(e, totp_ttl, now);
+    keep_cnt++;
+  }
+  while (keep_cnt > max_keep) {
+    /* Evict earliest expired entry first (oldest creation timestamp), else oldest entry. */
+    size_t victim = keep_cnt;
+    for (size_t k = 0U; k < keep_cnt; k++) {
+      if (keep_exp[k]) {
+        victim = k;
+        break;
+      }
+    }
+    if (victim == keep_cnt) victim = 0U;
+    for (size_t k = victim + 1U; k < keep_cnt; k++) {
+      keep_idx[k - 1U] = keep_idx[k];
+      keep_exp[k - 1U] = keep_exp[k];
+    }
+    keep_cnt--;
+  }
+  (void)femu_sbuf_put_byte(&b, '[');
+  for (size_t k = 0U; k < keep_cnt; k++) {
+    const femu_json_val_t *e = &u->mfa_totp_enroll->u.array_val.items[keep_idx[k]];
     femu_slice_t text;
     if (femu_json_write(e, arena, &text) != FEMU_JSON_OK) {
       femu_sbuf_free(&b);
