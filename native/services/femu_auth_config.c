@@ -2338,6 +2338,82 @@ static cfg_quota_sim_t cfg_quota_sim_from_stored(const femu_json_val_t *stored) 
   return q;
 }
 
+static bool cfg_parse_duration_i128(const femu_json_val_t *v, femu_i128_t *out) {
+  if (v == NULL || v->kind != FEMU_JSON_STRING) return false;
+  femu_slice_t s = v->u.str_val;
+  if (s.len < 2U || s.ptr[s.len - 1U] != (uint8_t)'s') return false;
+  size_t end = s.len - 1U, i = 0U;
+  const __int128 max = (__int128)(((unsigned __int128)1U << 127U) - 1U);
+  __int128 seconds = 0;
+  while (i < end && s.ptr[i] >= '0' && s.ptr[i] <= '9') {
+    __int128 d = (__int128)(s.ptr[i] - '0');
+    if (seconds > (max - d) / 10) return false;
+    seconds = seconds * 10 + d;
+    i++;
+  }
+  if (i == 0U) return false;
+  __int128 fraction = 0;
+  if (i < end) {
+    if (s.ptr[i] != (uint8_t)'.') return false;
+    size_t frac = end - i - 1U;
+    if (frac == 0U || frac > 9U) return false;
+    for (size_t k = i + 1U; k < end; k++) {
+      if (s.ptr[k] < '0' || s.ptr[k] > '9') return false;
+      fraction = fraction * 10 + (__int128)(s.ptr[k] - '0');
+    }
+    for (size_t k = frac; k < 9U; k++) fraction *= 10;
+  }
+  if (seconds > (max - fraction) / 1000000000) return false;
+  __int128 total = seconds * 1000000000 + fraction;
+  if (total <= 0) return false;
+  *out = (femu_i128_t){.hi = (int64_t)((unsigned __int128)total >> 64), .lo = (uint64_t)(unsigned __int128)total};
+  return true;
+}
+
+bool auth_config_load_signup_quota(const femu_services_t *svc, femu_arena_t *arena, auth_signup_quota_cfg_t *out) {
+  memset(out, 0, sizeof(*out));
+  out->mode = 0U;
+  out->default_quota_per_hour = 100ULL;
+  out->max_tracked_buckets = 4096ULL;
+  const femu_json_val_t *doc = cfg_load_doc(svc, arena);
+  if (doc == NULL || arena->allocation_failed) return false;
+  cfg_quota_sim_t sim = cfg_quota_sim_from_stored(cj_get(doc, "quotaSimulation"));
+  out->mode = (uint8_t)(sim.mode >= 0 && sim.mode <= 2 ? sim.mode : 0);
+  out->default_quota_per_hour = sim.default_quota_per_hour;
+  out->max_tracked_buckets = sim.max_tracked_buckets;
+  const femu_json_val_t *tq = cj_get(doc, "temporaryQuota");
+  if (cj_is_obj(tq)) {
+    const femu_json_val_t *jq = cj_get(tq, "quota");
+    const femu_json_val_t *js = cj_get(tq, "startTime");
+    const femu_json_val_t *jd = cj_get(tq, "quotaDuration");
+    uint64_t qn = 0ULL;
+    femu_i128_t st, dur;
+    size_t at = 0U;
+    bool q_ok = false;
+    if (cfg_as_u64(jq, &qn)) {
+      q_ok = true;
+    } else if (jq != NULL && jq->kind == FEMU_JSON_STRING && jq->u.str_val.len > 0U) {
+      q_ok = true;
+      for (size_t i = 0U; i < jq->u.str_val.len; i++) {
+        uint8_t ch = jq->u.str_val.ptr[i];
+        if (ch < '0' || ch > '9') { q_ok = false; break; }
+        uint64_t d = (uint64_t)(ch - '0');
+        if (!femu_auth_quota_int64_digit_ok(qn, d)) { q_ok = false; break; }
+        qn = qn * 10ULL + d;
+      }
+    }
+    if (q_ok && js != NULL && js->kind == FEMU_JSON_STRING &&
+        femu_parse_rfc3339(js->u.str_val, &st, &at) == FEMU_CLOCK_OK &&
+        cfg_parse_duration_i128(jd, &dur)) {
+      out->has_temporary = true;
+      out->temp_quota = qn;
+      out->temp_start = st;
+      out->temp_duration = dur;
+    }
+  }
+  return true;
+}
+
 /* `quota_duration_from_json`: `<seconds>[.<1-9 digits>]s`, its nanoseconds within i128. */
 static bool cfg_valid_duration(const femu_json_val_t *v) {
   if (v == NULL || v->kind != FEMU_JSON_STRING) return false;

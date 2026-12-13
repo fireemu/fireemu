@@ -465,6 +465,18 @@ typedef struct {
   bool improved_email_privacy;
 } auth_project_config_t;
 
+typedef struct {
+  uint8_t mode; /* 0 = off, 1 = observe, 2 = enforce */
+  uint64_t default_quota_per_hour;
+  uint64_t max_tracked_buckets;
+  bool has_temporary;
+  uint64_t temp_quota;
+  femu_i128_t temp_start;
+  femu_i128_t temp_duration;
+} auth_signup_quota_cfg_t;
+
+bool auth_config_load_signup_quota(const femu_services_t *svc, femu_arena_t *arena, auth_signup_quota_cfg_t *out);
+
 auth_project_config_t auth_load_project_config(const femu_services_t *svc);
 /* These keys are preserved separately from the account list by the project artifact adapter. */
 bool auth_artifact_is_project_config_key(femu_slice_t key);

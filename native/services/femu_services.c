@@ -845,6 +845,11 @@ void femu_services_destroy(femu_services_t *svc) {
   svc->fs_admin = NULL;
   femu_oidc_used_destroy(svc->oidc_used);
   svc->oidc_used = NULL;
+  free(svc->auth_quota_buckets);
+  svc->auth_quota_buckets = NULL;
+  svc->auth_quota_bucket_count = 0U;
+  svc->auth_quota_bucket_cap = 0U;
+  svc->auth_quota_pending = false;
   /* The session signing key is a secret: clear it with the non-elidable wipe rather than leaving it in freed state. */
   femu_rsa2048_wipe(&svc->auth_session_key);
   svc->auth_session_key_ready = false;
@@ -1057,6 +1062,7 @@ bool femu_services_reset_all(femu_services_t *svc) {
   /* The project's reset generation moves on: its used OIDC credentials are forgotten (`used_credential_key`). */
   femu_oidc_used_forget_daemon(svc->oidc_used);
   svc->oidc_daemon_generation++;
+  svc->auth_quota_pending = false;
   return true;
 }
 

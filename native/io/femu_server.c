@@ -14,9 +14,11 @@
 
 #ifndef C2PULSE
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2056,6 +2058,21 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     bool prev_paused = c->paused_reentrant;
     c->paused_reentrant = true;
     tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &c->tx_wait_owner, &c->tx_wait_deadline_ms, &c->tx_wait_virtual_start);
+    srv->services.auth_clock_frozen = !srv->clock.following;
+    {
+      struct sockaddr_storage ss;
+      socklen_t sslen = sizeof(ss);
+      const char *peer_str = "127.0.0.1";
+      char ipbuf[INET6_ADDRSTRLEN];
+      if (c->fd >= 0 && getpeername(c->fd, (struct sockaddr *)&ss, &sslen) == 0) {
+        if (ss.ss_family == AF_INET) {
+          if (inet_ntop(AF_INET, &((struct sockaddr_in *)&ss)->sin_addr, ipbuf, sizeof(ipbuf)) != NULL) peer_str = ipbuf;
+        } else if (ss.ss_family == AF_INET6) {
+          if (inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&ss)->sin6_addr, ipbuf, sizeof(ipbuf)) != NULL) peer_str = ipbuf;
+        }
+      }
+      (void)snprintf(srv->services.auth_peer_ip, sizeof(srv->services.auth_peer_ip), "%s", peer_str);
+    }
     bool handled_http1 = femu_services_dispatch_http1(&srv->services,
                                                       &dispatched_req,
                                                       femu_slice_from_cstr(srv->project_id),

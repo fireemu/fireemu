@@ -372,11 +372,29 @@ typedef struct femu_fs_timeline femu_fs_timeline_t;
 /* --- Unified Stateful Services Container (CoW document roots and namespace histories) --- */
 
 typedef struct {
+  femu_i128_t window_start;
+  char project[128];
+  char peer_ip[64];
+  uint64_t committed;
+  uint64_t observed_over_limit;
+} femu_auth_quota_bucket_t;
+
+typedef struct {
   uint8_t observed_limit_warnings[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
   uint8_t observed_limit_warning_count;
   femu_cow_btree_t *firestore_store; /* Borrows `srv->store` (or standalone tree) */
   bool auth_log_action_codes_active; /* True when `auth.logActionCodes` is enabled and `--log-verbosity` is not quiet. */
   bool rules_denial_log_active;      /* True when `rules.denialLog` is `"summary"` and `--log-verbosity` is not quiet. */
+  bool auth_clock_frozen;            /* True when daemon clock is frozen (totpCodes.clockRunning = false). */
+  char auth_peer_ip[64];             /* Peer IP for the currently dispatched HTTP request (SignupQuota key). */
+  femu_auth_quota_bucket_t *auth_quota_buckets;
+  size_t auth_quota_bucket_count;
+  size_t auth_quota_bucket_cap;
+  bool auth_quota_pending;
+  femu_i128_t auth_quota_pending_window;
+  char auth_quota_pending_project[128];
+  char auth_quota_pending_peer[64];
+  bool auth_quota_pending_would_exceed;
   femu_cow_btree_t auth_store;       /* Users indexed by `"uid/..."`, `"email/..."`, `"phone/..."`, `"idp/..."`, `"oob/..."`, `"vcode/..."` */
   bool auth_named_project_active;    /* True while `auth_project_enter` has swapped in a non-default project store. */
   femu_slice_t auth_active_project;  /* Active project ID during an Auth request (default or named). */
