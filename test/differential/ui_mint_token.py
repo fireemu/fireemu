@@ -104,10 +104,11 @@ def run_scenario(binary: Path, workdir: Path) -> dict:
         )
         assert st_ok == 200, (st_ok, body_ok)
         claims = decode_jwt_payload(body_ok["idToken"])
+        assert all(isinstance(claims.get(k), int) and not isinstance(claims.get(k), bool) for k in ("iat", "exp", "auth_time")), claims
         claims_summary = {
             **{k: v for k, v in claims.items() if k not in ("iat", "exp", "auth_time")},
-            "ttl": (claims.get("exp") or 0) - (claims.get("iat") or 0),
-            "auth_eq_iat": claims.get("auth_time") == claims.get("iat"),
+            "ttl": claims["exp"] - claims["iat"],
+            "auth_eq_iat": claims["auth_time"] == claims["iat"],
         }
 
         # 3. Mint for disabled user -> 400 USER_DISABLED.

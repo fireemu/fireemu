@@ -7160,7 +7160,6 @@ static bool auth_factors_rebuild(auth_user_rec_t *u,
 static femu_slice_t auth_record_provider(const auth_user_rec_t *u) {
   if (u->password_hash.len > 0U) return femu_slice_from_cstr("password");
   if (u->provider_count > 0U) return u->providers[0].provider_id;
-  if (u->email.len > 0U) return femu_slice_from_cstr("password");
   if (u->phone_number.len > 0U) return femu_slice_from_cstr("phone");
   return femu_slice_from_cstr(u->custom_auth ? "custom" : "anonymous");
 }
