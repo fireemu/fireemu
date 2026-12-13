@@ -14273,6 +14273,8 @@ static bool fs_is_streaming_custom_method(femu_slice_t m) {
          femu_slice_eq(m, femu_slice_from_cstr("runAggregationQuery"));
 }
 
+static femu_svc_err_t fs_admit_database(femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_arena_t *arena);
+
 /* Pipeline execution uses the Firestore decoder and store helpers defined above. */
 #include "femu_pipeline_exec.inc"
 
@@ -14643,6 +14645,14 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                             out_status, out_reason, out_content_type, out_body)) {
       return true; /* App Check denied the request before Security Rules and any effect */
     }
+    /* Enterprise pipelines validate the request before admitting the database for the read. */
+    if (svc->profile.firestore_enterprise && rp.segment_count == 6U &&
+        femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
+        femu_slice_eq(rp.custom_method, femu_slice_from_cstr("executePipeline"))) {
+      return fs_pipeline_collection(svc, proj, db, req->body, &auth, admin_bypass, now, arena,
+                                    out_status, out_reason, out_content_type, out_body, NULL);
+    }
+
     bool collection_route = rp.custom_method.len == 0U && rp.segment_count % 2U == 1U;
     bool defer_database = collection_route && femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
                           fs_database_id_is_valid(db);
@@ -14662,13 +14672,6 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
       }
       return reply_svc_err(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
-    }
-
-    if (svc->profile.firestore_enterprise && rp.segment_count == 6U &&
-        femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
-        femu_slice_eq(rp.custom_method, femu_slice_from_cstr("executePipeline"))) {
-      return fs_pipeline_collection(svc, proj, db, req->body, &auth, admin_bypass, now, arena,
-                                    out_status, out_reason, out_content_type, out_body, NULL);
     }
 
     /* 5.0. `:beginTransaction` & `:rollback` */

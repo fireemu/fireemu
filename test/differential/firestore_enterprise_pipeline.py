@@ -68,8 +68,29 @@ def case(binary, profile):
                         valid = {key: {"pipeline": {"stages": [collection]}}}
                         empty_pipeline = {"pipeline": {"stages": []}}
                         fault = row["Fault"]
+                        def stage_options(options):
+                            return {key: {"pipeline": {"stages": [{**collection, "options": options}]}}}
+
+                        stamp_key = "read_time" if proto else "readTime"
+                        bad_time = "2026-99-99T00:00:00Z"
                         body = {
                             "none": valid,
+                            "secondStage": {key: {"pipeline": {"stages": [collection, {**limit, "options": {"k": 3}}]}}},
+                            "timestampOption": stage_options({"k": {"timestampValue": bad_time}}),
+                            "unknownProject": valid, "missingDbEmpty": {key: empty_pipeline},
+                            "nullStructured": {key: {**valid[key], "options": None}},
+                            "nullStage": stage_options(None),
+                            "stageEntry": stage_options({"k": 3}),
+                            "stageEmpty": stage_options({"k": {}}),
+                            "nested": {key: {**valid[key], "options": {"k": {"mapValue": {"fields": {"x": 3}}}}}},
+                            "nestedArray": stage_options({"k": {"arrayValue": {"values": [{}]}}}),
+                            "badInteger": {key: {**valid[key], "options": {"k": {"integerValue": "bad"}}}},
+                            "commitText": {**valid, "auto_commit_transaction" if proto else "autoCommitTransaction": "true"},
+                            "badTime": {**valid, stamp_key: bad_time},
+                            "badTimeEmpty": {key: empty_pipeline, stamp_key: bad_time},
+                            "badTransaction": {**valid, "transaction": "!!!"},
+                            "badTransactionEmpty": {key: empty_pipeline, "transaction": "!!!"},
+                            "missingDb": valid, "invalidDb": valid, "missingDbMalformed": {key: {"pipeline": 3}},
                             "nul": {key: empty_pipeline, "a\0b": 1, "zz": 2},
                             "array": [], "number": 3, "null": None,
                             "stage": {key: {"pipeline": {"stages": [3]}}},
@@ -80,7 +101,13 @@ def case(binary, profile):
                             "recorded": {**valid, "bogus": 1},
                             "read": {key: empty_pipeline, "read_time" if proto else "readTime": "2026-01-01T00:00:00Z"},
                         }[fault]
-                        result["diagnostic_" + fault] = request(host, "POST", path + ":executePipeline", body)
+                        database = "missing" if fault.startswith("missingDb") else "BAD" if fault == "invalidDb" else "(default)"
+                        target = path.replace("(default)", database) + ":executePipeline"
+                        if fault == "unknownProject":
+                            target = target.replace("demo-pipeline", "other-project")
+                        label = f"diagnostic_{row['Spelling']}_{fault}"
+                        assert label not in result, row
+                        result[label] = request(host, "POST", target, body)
                 option_values = diagnostics.with_name("enterprise-pipeline-option-values.tsv")
                 with option_values.open() as handle:
                     for row in csv.DictReader(handle, delimiter="\t"):

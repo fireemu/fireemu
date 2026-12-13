@@ -82,8 +82,10 @@ struct femu_grpc_producer {
 static bool fs_pipeline_empty_options(const femu_json_val_t *object, size_t required) {
   if (!object || object->kind != FEMU_JSON_OBJECT) return false;
   const femu_json_val_t *options = femu_json_object_get(object, femu_slice_from_cstr("options"));
-  return options ? options->kind == FEMU_JSON_OBJECT && options->u.object_val.count == 0U && object->u.object_val.count == required + 1U :
-                   object->u.object_val.count == required;
+  if (!options) return object->u.object_val.count == required;
+  bool map = options->kind == FEMU_JSON_OBJECT;
+  return object->u.object_val.count == required + 1U &&
+         femu_pipeline_empty_map(options->kind == FEMU_JSON_NULL, map, map ? options->u.object_val.count : 0U);
 }
 
 static bool fs_pipeline_plain_path(femu_slice_t path) {
@@ -318,6 +320,36 @@ static const femu_json_val_t *fs_pipeline_member(const femu_json_val_t *object, 
   }
 }
 
+/* The transcoder leaves the shape of each Value map entry to the expression decoder.
+ * A map field name is user data, even when it happens to spell a Value discriminator. */
+static const char *fs_pipeline_value_problem(const femu_json_val_t *value, femu_arena_t *arena, bool *oom) {
+  if (value->kind != FEMU_JSON_OBJECT || value->u.object_val.count != 1U)
+    return fs_json_value_problem_ex(value, NULL, arena, oom, NULL);
+  const femu_json_val_t *stamp = fs_pipeline_member(value, "timestampValue", "timestamp_value");
+  if (stamp) return fs_json_timestamp_value_problem(arena, NULL, stamp, oom);
+  const femu_json_val_t *map = fs_pipeline_member(value, "mapValue", "map_value");
+  const femu_json_val_t *array = fs_pipeline_member(value, "arrayValue", "array_value");
+  const femu_json_val_t *items = map ? fs_pipeline_member(map, "fields", NULL) : fs_pipeline_member(array, "values", NULL);
+  if (!items || items->kind != (map ? FEMU_JSON_OBJECT : FEMU_JSON_ARRAY)) return NULL;
+  size_t count = map ? items->u.object_val.count : items->u.array_val.count;
+  for (size_t i = 0U; i < count; ++i) {
+    const femu_json_val_t *entry = map ? items->u.object_val.members[i].value : &items->u.array_val.items[i];
+    const char *error = fs_pipeline_value_problem(entry, arena, oom);
+    if (error || *oom) return error;
+  }
+  return NULL;
+}
+
+static const char *fs_pipeline_options_problem(const femu_json_val_t *object, femu_arena_t *arena, bool *oom) {
+  const femu_json_val_t *options = fs_pipeline_member(object, "options", NULL);
+  if (!options || options->kind != FEMU_JSON_OBJECT) return NULL;
+  for (size_t i = 0U; i < options->u.object_val.count; ++i) {
+    const char *error = fs_pipeline_value_problem(options->u.object_val.members[i].value, arena, oom);
+    if (error || *oom) return error;
+  }
+  return NULL;
+}
+
 /* The schema accepts exactly the native booleans and their lowercase JSON strings. */
 static bool fs_pipeline_commit_enabled(const femu_json_val_t *value) {
   if (!value) return false;
@@ -393,7 +425,14 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   bool valid_structure = fs_pipeline_empty_options(structured, 1U) && pipeline && pipeline->kind == FEMU_JSON_OBJECT &&
                          pipeline->u.object_val.count == (stages ? 1U : 0U) &&
                          (!stages || stages->kind == FEMU_JSON_ARRAY || stages->kind == FEMU_JSON_NULL);
-  if (!valid_structure || root.u.object_val.count != 1U) {
+  bool oom = false;
+  const char *problem = NULL;
+  for (size_t i = 0U; i < stage_count && !problem && !oom; ++i)
+    problem = fs_pipeline_options_problem(&stages->u.array_val.items[i], arena, &oom);
+  if (!problem && !oom) problem = fs_pipeline_options_problem(structured, arena, &oom);
+  if (oom) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+  bool invalid_database = !producer && !fs_database_id_is_valid(db);
+  if (problem || !valid_structure || root.u.object_val.count != 1U || invalid_database) {
     const femu_json_val_t *database = fs_pipeline_member(&root, "database", NULL);
     const femu_json_val_t *commit = fs_pipeline_member(&root, "autoCommitTransaction", "auto_commit_transaction");
     existing = fs_pipeline_member(&root, "transaction", NULL);
@@ -404,6 +443,31 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     bool matches = !database || (database->kind == FEMU_JSON_STRING &&
         parse_database_resource_name(database->u.str_val, &project_id, &database_id) &&
         femu_slice_eq(project_id, proj) && femu_slice_eq(database_id, db));
+    if (matches && !producer) {
+      if (!problem && existing && existing->kind == FEMU_JSON_STRING && !femu_fs_create_bytes_valid(existing->u.str_val))
+        problem = "invalid base64";
+      if (!problem && read_time) problem = fs_json_timestamp_value_problem(arena, NULL, read_time, &oom);
+      if (oom) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+    }
+    if (matches && problem)
+      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(problem), femu_slice_from_cstr(""), true,
+                                 status, reason, ct, out);
+    if (matches && invalid_database) {
+      svc_buf_t resource, message;
+      femu_slice_t name, text;
+      sbuf_init(&resource, arena, 128U);
+      (void)sbuf_puts(&resource, "projects/");
+      (void)sbuf_put(&resource, proj.ptr, proj.len);
+      (void)sbuf_puts(&resource, "/databases/");
+      (void)sbuf_put(&resource, db.ptr, db.len);
+      if (!sbuf_finish_arena(&resource, &name)) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+      sbuf_init(&message, arena, 128U);
+      (void)sbuf_puts(&message, "database ");
+      fs_put_rust_debug_str(&message, name);
+      (void)sbuf_puts(&message, " must be projects/{project}/databases/{database}");
+      if (!sbuf_finish_arena(&message, &text)) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+      return fs_pipeline_invalid(svc, arena, text, femu_slice_from_cstr(""), true, status, reason, ct, out);
+    }
     switch (femu_pipeline_option_error(matches, existing || options_tx, tx->commit)) {
       case 1U: {
         const char *message = fs_fmt(arena, "database must be \"projects/%.*s/databases/%.*s\", the database the URL names",
@@ -420,18 +484,6 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       case 3U:
         return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("auto_commit_transaction requires a transaction or new_transaction consistency selector"),
                                    femu_slice_from_cstr(""), true, status, reason, ct, out);
-    }
-    /* The transcoder preserves non-object map entries for the subsequent Value conversion. */
-    const femu_json_val_t *options = fs_pipeline_member(structured, "options", NULL);
-    if (options && options->kind == FEMU_JSON_OBJECT) {
-      for (size_t i = 0U; i < options->u.object_val.count; i++) {
-        const femu_json_val_t *value = options->u.object_val.members[i].value;
-        if (value->kind != FEMU_JSON_OBJECT || value->u.object_val.count == 0U) {
-          const char *message = fs_json_value_problem(value, NULL, arena);
-          return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(message), femu_slice_from_cstr(""), true,
-                                     status, reason, ct, out);
-        }
-      }
     }
     if (!structured)
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("Pipeline cannot be empty."), femu_slice_from_cstr(""), false,
@@ -594,6 +646,10 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       }
       plan.sort = i;
     } else return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+  }
+  if (!producer) {
+    femu_svc_err_t admission = fs_admit_database(svc, proj, db, arena);
+    if (admission != FEMU_SVC_OK) return reply_svc_err_stream(svc, admission, arena, status, reason, ct, out);
   }
   femu_structured_query_t q = {0};
   q.parent_doc = femu_slice_from_cstr("");
