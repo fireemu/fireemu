@@ -11449,10 +11449,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return true;
     }
 
-    /* Emulator: validate password policy after OOB code type check and before account lookup, leaving the code
-     * unconsumed on refusal (`identity_toolkit.rs:14273`). */
+    /* Emulator: validate password constraints and policy after OOB code type check and before account lookup, leaving
+     * the code unconsumed on refusal (`identity_toolkit.rs:14273`). */
     if (svc->profile.kind == FEMU_PROFILE_EMULATOR) {
-      const char *weak = auth_policy_refusal(svc, jnpw->u.str_val, false, arena);
+      const char *weak = auth_registration_password_refusal(jnpw->u.str_val);
+      if (weak == NULL) weak = auth_policy_refusal(svc, jnpw->u.str_val, false, arena);
       if (weak != NULL && weak[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);
       if (weak != NULL) return auth_reply_invalid(arena, weak, AUTH_OUT);
     }
@@ -12141,10 +12142,12 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (link_refusal != NULL) return auth_reply_invalid(arena, link_refusal, AUTH_OUT);
       has_link = true;
     }
-    /* An enforced policy refuses the administrator's password before the account is looked up; the default
-     * minimum length is judged after (`update`, 11742-11752). */
+    /* An enforced policy refuses the administrator's password before the account is looked up when a non-empty
+     * localId is supplied; missing localId and token-selected updates resolve the target first (`update`, 11738-11757). */
+    const femu_json_val_t *jearly_lid = femu_json_object_get(&jb, femu_slice_from_cstr("localId"));
     const femu_json_val_t *jearly_pw = femu_json_object_get(&jb, femu_slice_from_cstr("password"));
-    if (admin_bypass && jearly_pw != NULL && jearly_pw->kind == FEMU_JSON_STRING &&
+    if (admin_bypass && jearly_lid != NULL && jearly_lid->kind == FEMU_JSON_STRING && jearly_lid->u.str_val.len > 0U &&
+        jearly_pw != NULL && jearly_pw->kind == FEMU_JSON_STRING &&
         auth_registration_password_refusal(jearly_pw->u.str_val) == NULL) {
       const char *early_refusal = auth_policy_refusal(svc, jearly_pw->u.str_val, false, arena);
       if (early_refusal != NULL && early_refusal[0] == '\0') return auth_reply_oom(arena, AUTH_OUT);

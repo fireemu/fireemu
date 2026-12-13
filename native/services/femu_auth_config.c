@@ -516,7 +516,6 @@ static const femu_json_val_t *cfg_write_permissions(femu_arena_t *arena, const f
   return permissions != NULL ? cj_setc(arena, doc, "permissions", permissions) : NULL;
 }
 
-/* The strict startup default applies only when no multiTenant member was written. An explicit false remains written. */
 static const femu_json_val_t *cfg_seed_password_policy_json(femu_arena_t *arena, const femu_profile_t *p) {
   const femu_json_val_t *options = cj_obj(arena);
   options = cj_setc(arena, options, "containsUppercaseCharacter", cj_bool(arena, p->auth_password_policy_require_upper));
@@ -538,6 +537,7 @@ static const femu_json_val_t *cfg_seed_password_policy_json(femu_arena_t *arena,
   return config;
 }
 
+/* The strict startup default applies only when no multiTenant member was written. An explicit false remains written. */
 static const femu_json_val_t *cfg_seed_doc_ex(const femu_services_t *svc, femu_arena_t *arena,
                                               const femu_json_val_t *members, bool include_signin) {
   const femu_json_val_t *tenant = cj_get(members, "multiTenant");
@@ -4022,7 +4022,21 @@ const char *auth_config_password_policy_refusal(const femu_services_t *svc,
                                                 femu_slice_t password,
                                                 bool sign_in,
                                                 femu_arena_t *arena) {
-  cfg_policy_t p = cfg_policy_from_stored(cj_get(cfg_load_doc(svc, arena), "passwordPolicyConfig"));
+  femu_slice_t stored;
+  const femu_json_val_t *doc = NULL;
+  if (femu_btree_get(&svc->auth_store, femu_slice_from_cstr(kAuthDocKey), &stored)) {
+    femu_slice_t copy = femu_svc_arena_dup(arena, stored);
+    femu_json_val_t *parsed = cj_new(arena, FEMU_JSON_OBJECT);
+    if (copy.ptr == NULL || parsed == NULL || femu_json_parse(copy, arena, parsed) != FEMU_JSON_OK ||
+        parsed->kind != FEMU_JSON_OBJECT || arena->allocation_failed) {
+      return "";
+    }
+    doc = parsed;
+  } else {
+    doc = cfg_default_doc(svc, arena);
+    if (doc == NULL || arena->allocation_failed) return "";
+  }
+  cfg_policy_t p = cfg_policy_from_stored(cj_get(doc, "passwordPolicyConfig"));
   if (p.state != CFG_POLICY_ENFORCE || (sign_in && !p.force_upgrade_on_signin)) return NULL;
   int64_t units = 0;
   bool lower = false, upper = false, digit = false, punct = false;
