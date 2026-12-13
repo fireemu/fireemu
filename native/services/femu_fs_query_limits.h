@@ -39,4 +39,28 @@ static inline bool femu_fs_query_components_ok(size_t total)
   return total <= 100U;
 }
 
+/* Saturating 64-bit addition for DNF disjunction / component counts. */
+static inline uint64_t femu_fs_sat_add_u64(uint64_t a, uint64_t b)
+  _ensures(return >= a && return >= b)
+{
+  return (a > 18446744073709551615ULL - b) ? 18446744073709551615ULL : (a + b);
+}
+
+/* Saturating 64-bit multiplication for DNF Cartesian product counts. */
+static inline uint64_t femu_fs_sat_mul_u64(uint64_t a, uint64_t b)
+  _ensures((a == 0ULL || b == 0ULL) ==> return == 0ULL)
+{
+  if (a == 0ULL || b == 0ULL) return 0ULL;
+  return (a > 18446744073709551615ULL / b) ? 18446744073709551615ULL : (a * b);
+}
+
+/* Component count of `AND(lhs, rhs)` in DNF: `C = C1 * D2 + C2 * D1` (saturated). */
+static inline uint64_t femu_fs_dnf_and_comps(uint64_t c1, uint64_t d1, uint64_t c2, uint64_t d2)
+  _ensures((d1 == 0ULL && d2 == 0ULL) ==> return == 0ULL)
+{
+  uint64_t p1 = femu_fs_sat_mul_u64(c1, d2);
+  uint64_t p2 = femu_fs_sat_mul_u64(c2, d1);
+  return femu_fs_sat_add_u64(p1, p2);
+}
+
 #endif

@@ -1761,6 +1761,7 @@ static int cmd_up(int argc, char **argv) {
     femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned.config.deleted_database_id_cooldown_seconds);
   }
   srv.services.auth_log_action_codes_active = srv.services.profile.auth_log_action_codes && !log_quiet;
+  srv.services.rules_denial_log_active = srv.services.profile.rules_denial_log && !log_quiet;
   if (!up_declare_firebase_json(&srv, &owned)) {
     if (destination.parent >= 0) (void)close(destination.parent);
     femu_server_destroy(&srv);

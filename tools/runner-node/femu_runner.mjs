@@ -2158,14 +2158,50 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
             const parts = req.body.data.jwt.split(".");
             if (parts.length >= 2) {
               const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
-              user = claims.user_record;
+              const ur = claims.user_record;
+              user = ur ? {
+                uid: ur.uid,
+                ...(ur.email !== undefined ? { email: ur.email, emailVerified: !!ur.email_verified } : {}),
+                ...(ur.display_name !== undefined ? { displayName: ur.display_name } : {}),
+                ...(ur.photo_url !== undefined ? { photoURL: ur.photo_url } : {}),
+                ...(ur.phone_number !== undefined ? { phoneNumber: ur.phone_number } : {}),
+                disabled: !!ur.disabled,
+                ...(ur.tenant_id !== undefined ? { tenantId: ur.tenant_id } : {}),
+                providerData: Array.isArray(ur.provider_data)
+                  ? ur.provider_data.map((p) => ({
+                      providerId: p.provider_id,
+                      uid: p.uid,
+                      ...(p.display_name !== undefined ? { displayName: p.display_name } : {}),
+                      ...(p.email !== undefined ? { email: p.email } : {}),
+                      ...(p.photo_url !== undefined ? { photoURL: p.photo_url } : {}),
+                      ...(p.phone_number !== undefined ? { phoneNumber: p.phone_number } : {}),
+                    }))
+                  : [],
+                ...(ur.metadata ? {
+                  metadata: {
+                    ...(ur.metadata.creation_time !== undefined ? { creationTime: ur.metadata.creation_time } : {}),
+                    ...(ur.metadata.last_sign_in_time !== undefined ? { lastSignInTime: ur.metadata.last_sign_in_time } : {}),
+                  },
+                } : {}),
+              } : undefined;
+              const credential = (claims.oauth_access_token || claims.oauth_id_token || claims.oauth_refresh_token)
+                ? {
+                    ...(claims.oauth_access_token ? { accessToken: claims.oauth_access_token } : {}),
+                    ...(claims.oauth_id_token ? { idToken: claims.oauth_id_token } : {}),
+                    ...(claims.oauth_refresh_token ? { refreshToken: claims.oauth_refresh_token } : {}),
+                  }
+                : undefined;
               context = {
                 ...(claims.event_id ? { eventId: claims.event_id } : {}),
                 ...(claims.event_type ? { eventType: claims.event_type } : {}),
                 ...(claims.locale ? { locale: claims.locale } : {}),
                 ...(claims.ip_address ? { ipAddress: claims.ip_address } : {}),
                 ...(claims.user_agent ? { userAgent: claims.user_agent } : {}),
-                ...(claims.event_context || {}),
+                ...(claims.email ? { email: claims.email } : {}),
+                ...(claims.email_type ? { emailType: claims.email_type } : {}),
+                ...(claims.sign_in_method ? { signInMethod: claims.sign_in_method } : {}),
+                ...(claims.tenant_id ? { tenantId: claims.tenant_id } : {}),
+                ...(credential ? { credential } : {}),
               };
             }
           }

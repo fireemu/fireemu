@@ -7938,6 +7938,32 @@ static bool auth_mfa_enrollment_start(femu_services_t *svc,
   if (!femu_sbuf_finish_arena(&b, &resp_body)) return auth_reply_oom(arena, AUTH_OUT);
   if (!auth_store_user(svc, &u, arena)) return auth_reply_oom(arena, AUTH_OUT);
   svc->next_oob_seq++;
+  if (svc->auth_log_action_codes_active && svc->profile.auth_totp_reveal_codes) {
+    uint8_t dec_raw[FEMU_AUTH_TOTP_SECRET_BYTES];
+    size_t dec_len = 0U;
+    if (femu_base32_decode(secret, dec_raw, sizeof(dec_raw), &dec_len)) {
+      uint64_t step = auth_totp_step(svc, now);
+      uint32_t tcode = auth_totp_code_at(svc, dec_raw, dec_len, step);
+      auth_wipe_bytes(dec_raw, sizeof(dec_raw));
+      int64_t period = auth_totp_period_secs(svc);
+      int64_t rem = period - (ts.seconds >= 0 ? (ts.seconds % period) : 0);
+      unsigned digs = (unsigned)auth_totp_digits_count(svc);
+      femu_slice_t tenant = auth_tenant_current();
+      if (tenant.len > 0U) {
+        fprintf(stdout, "  auth: To enroll TOTP MFA for user %.*s (project %.*s, tenant %.*s), use the code %0*u (%" PRId64 "s left).\n",
+                (int)u.uid.len, (const char *)u.uid.ptr,
+                (int)project_id.len, (const char *)project_id.ptr,
+                (int)tenant.len, (const char *)tenant.ptr,
+                (int)digs, (unsigned)tcode, rem);
+      } else {
+        fprintf(stdout, "  auth: To enroll TOTP MFA for user %.*s (project %.*s), use the code %0*u (%" PRId64 "s left).\n",
+                (int)u.uid.len, (const char *)u.uid.ptr,
+                (int)project_id.len, (const char *)project_id.ptr,
+                (int)digs, (unsigned)tcode, rem);
+      }
+      fflush(stdout);
+    }
+  }
   *out_status = 200U;
   *out_reason = "OK";
   *out_content_type = "application/json";
@@ -11628,7 +11654,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     (void)femu_sbuf_put(&lb, host_hdr.ptr, host_hdr.len);
     (void)femu_sbuf_puts(&lb, "/emulator/action?mode=");
     (void)femu_sbuf_puts(&lb, mode_str);
-    (void)femu_sbuf_puts(&lb, "&oobCode=");
+    (void)femu_sbuf_puts(&lb, "&lang=en&oobCode=");
     (void)femu_sbuf_put(&lb, oob_code.ptr, oob_code.len);
     (void)femu_sbuf_puts(&lb, "&apiKey=fake-api-key");
     const femu_json_val_t *jcont = femu_json_object_get(&jb, femu_slice_from_cstr("continueUrl"));

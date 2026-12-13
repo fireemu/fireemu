@@ -363,17 +363,20 @@ typedef struct {
 
 typedef struct femu_fs_timeline femu_fs_timeline_t;
 
-#define FEMU_FS_LIMIT_WARN_NOT_IN (1U << 0)
-#define FEMU_FS_LIMIT_WARN_ARRAY_COMBO (1U << 1)
-#define FEMU_FS_LIMIT_WARN_INEQUALITY_FIELDS (1U << 2)
-#define FEMU_FS_LIMIT_WARN_COMPONENTS (1U << 3)
+#define FEMU_FS_LIMIT_WARN_NOT_IN 1U
+#define FEMU_FS_LIMIT_WARN_ARRAY_COMBO 2U
+#define FEMU_FS_LIMIT_WARN_INEQUALITY_FIELDS 3U
+#define FEMU_FS_LIMIT_WARN_COMPONENTS 4U
+#define FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS 64U
 
 /* --- Unified Stateful Services Container (CoW document roots and namespace histories) --- */
 
 typedef struct {
-  uint32_t observed_limit_mask;
+  uint8_t observed_limit_warnings[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
+  uint8_t observed_limit_warning_count;
   femu_cow_btree_t *firestore_store; /* Borrows `srv->store` (or standalone tree) */
   bool auth_log_action_codes_active; /* True when `auth.logActionCodes` is enabled and `--log-verbosity` is not quiet. */
+  bool rules_denial_log_active;      /* True when `rules.denialLog` is `"summary"` and `--log-verbosity` is not quiet. */
   femu_cow_btree_t auth_store;       /* Users indexed by `"uid/..."`, `"email/..."`, `"phone/..."`, `"idp/..."`, `"oob/..."`, `"vcode/..."` */
   bool auth_named_project_active;    /* True while `auth_project_enter` has swapped in a non-default project store. */
   femu_cow_btree_t storage_store;    /* Objects indexed by `"obj/{bucket}/{name}"` */

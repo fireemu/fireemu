@@ -2399,25 +2399,20 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   }
   if (!st->resp_headers_sent) {
     femu_arena_reset_state(&srv->scratch_arena);
-    femu_http_header_t warn_hdrs[4];
+    femu_http_header_t warn_hdrs[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
     size_t warn_cnt = 0U;
-    if (st->fs_limit_warnings_mask & FEMU_FS_LIMIT_WARN_NOT_IN) {
-      warn_hdrs[warn_cnt++] = (femu_http_header_t){
-          femu_slice_from_cstr("fireemu-warning"), femu_slice_from_cstr("FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-NOT-IN-VALUES")};
-    }
-    if (st->fs_limit_warnings_mask & FEMU_FS_LIMIT_WARN_ARRAY_COMBO) {
-      warn_hdrs[warn_cnt++] = (femu_http_header_t){
-          femu_slice_from_cstr("fireemu-warning"),
-          femu_slice_from_cstr("FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-ARRAY-CONTAINS-COMBINATION")};
-    }
-    if (st->fs_limit_warnings_mask & FEMU_FS_LIMIT_WARN_INEQUALITY_FIELDS) {
-      warn_hdrs[warn_cnt++] = (femu_http_header_t){
-          femu_slice_from_cstr("fireemu-warning"),
-          femu_slice_from_cstr("FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-INEQUALITY-FIELDS")};
-    }
-    if (st->fs_limit_warnings_mask & FEMU_FS_LIMIT_WARN_COMPONENTS) {
-      warn_hdrs[warn_cnt++] = (femu_http_header_t){
-          femu_slice_from_cstr("fireemu-warning"), femu_slice_from_cstr("FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-COMPONENTS")};
+    for (size_t wi = 0U; wi < st->fs_limit_warning_count && wi < FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS; wi++) {
+      const char *wval = NULL;
+      switch (st->fs_limit_warnings[wi]) {
+        case FEMU_FS_LIMIT_WARN_NOT_IN: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-NOT-IN-VALUES"; break;
+        case FEMU_FS_LIMIT_WARN_ARRAY_COMBO: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-ARRAY-CONTAINS-COMBINATION"; break;
+        case FEMU_FS_LIMIT_WARN_INEQUALITY_FIELDS: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-INEQUALITY-FIELDS"; break;
+        case FEMU_FS_LIMIT_WARN_COMPONENTS: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-COMPONENTS"; break;
+        default: break;
+      }
+      if (wval != NULL) {
+        warn_hdrs[warn_cnt++] = (femu_http_header_t){femu_slice_from_cstr("fireemu-warning"), femu_slice_from_cstr(wval)};
+      }
     }
     femu_slice_t hframe;
     if (!femu_grpc_encode_response_headers_with_metadata(&srv->scratch_arena, st->sid, warn_hdrs, warn_cnt, &hframe) ||
@@ -3234,7 +3229,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     return;
   }
   tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms, &st->tx_wait_virtual_start);
-  srv->services.observed_limit_mask = 0U;
+  srv->services.observed_limit_warning_count = 0U;
   bool handled = femu_services_dispatch_grpc_streaming(&srv->services,
                                                     path,
                                                     auth_hdr,
@@ -3257,7 +3252,10 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     (void)pb_extract_field1_string;
     (void)encode_json_doc_to_pb;
     if (gstatus == FEMU_GRPC_OK) {
-      st->fs_limit_warnings_mask = srv->services.observed_limit_mask;
+      st->fs_limit_warning_count = srv->services.observed_limit_warning_count;
+      if (st->fs_limit_warning_count > 0U) {
+        memcpy(st->fs_limit_warnings, srv->services.observed_limit_warnings, st->fs_limit_warning_count);
+      }
       queue_framed_grpc_or_wait_window(srv, c, st, framed, framed_len);
       if (mutated && c->active) {
         notify_active_h2_listen_streams(srv, c);

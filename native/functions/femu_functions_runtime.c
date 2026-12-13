@@ -3591,6 +3591,70 @@ static uint8_t rt_cb_auth_blocking_policy(void *ctx, uint8_t blocking_kind) {
   return mask;
 }
 
+static void rt_append_json_str_member(fn_dynbuf_t *b, const char *key, const femu_json_val_t *v, bool *first) {
+  if (v == NULL || v->kind != FEMU_JSON_STRING) return;
+  if (!*first) fn_db_puts(b, ",");
+  *first = false;
+  fn_db_put_json_str(b, key, strlen(key));
+  fn_db_puts(b, ":");
+  fn_db_put_json_str(b, (const char *)v->u.str_val.ptr, v->u.str_val.len);
+}
+
+static void rt_append_prod_blocking_user_record(fn_dynbuf_t *b, const femu_json_val_t *uval) {
+  fn_db_puts(b, "{");
+  bool first = true;
+  rt_append_json_str_member(b, "uid", femu_json_object_get(uval, femu_slice_from_cstr("uid")), &first);
+  const femu_json_val_t *email = femu_json_object_get(uval, femu_slice_from_cstr("email"));
+  if (email != NULL && email->kind == FEMU_JSON_STRING) {
+    rt_append_json_str_member(b, "email", email, &first);
+    const femu_json_val_t *ev = femu_json_object_get(uval, femu_slice_from_cstr("emailVerified"));
+    if (!first) fn_db_puts(b, ",");
+    first = false;
+    fn_db_puts(b, "\"email_verified\":");
+    fn_db_puts(b, (ev != NULL && ev->kind == FEMU_JSON_BOOL && ev->u.bool_val) ? "true" : "false");
+  }
+  rt_append_json_str_member(b, "display_name", femu_json_object_get(uval, femu_slice_from_cstr("displayName")), &first);
+  rt_append_json_str_member(b, "photo_url", femu_json_object_get(uval, femu_slice_from_cstr("photoURL")), &first);
+  rt_append_json_str_member(b, "phone_number", femu_json_object_get(uval, femu_slice_from_cstr("phoneNumber")), &first);
+  const femu_json_val_t *dis = femu_json_object_get(uval, femu_slice_from_cstr("disabled"));
+  if (dis != NULL && dis->kind == FEMU_JSON_BOOL && dis->u.bool_val) {
+    if (!first) fn_db_puts(b, ",");
+    first = false;
+    fn_db_puts(b, "\"disabled\":true");
+  }
+  rt_append_json_str_member(b, "tenant_id", femu_json_object_get(uval, femu_slice_from_cstr("tenantId")), &first);
+  const femu_json_val_t *pds = femu_json_object_get(uval, femu_slice_from_cstr("providerData"));
+  if (!first) fn_db_puts(b, ",");
+  first = false;
+  fn_db_puts(b, "\"provider_data\":[");
+  if (pds != NULL && pds->kind == FEMU_JSON_ARRAY) {
+    for (size_t i = 0U; i < pds->u.array_val.count; i++) {
+      const femu_json_val_t *pe = &pds->u.array_val.items[i];
+      if (pe->kind != FEMU_JSON_OBJECT) continue;
+      if (i != 0U) fn_db_puts(b, ",");
+      fn_db_puts(b, "{");
+      bool pf = true;
+      rt_append_json_str_member(b, "provider_id", femu_json_object_get(pe, femu_slice_from_cstr("providerId")), &pf);
+      rt_append_json_str_member(b, "uid", femu_json_object_get(pe, femu_slice_from_cstr("uid")), &pf);
+      rt_append_json_str_member(b, "display_name", femu_json_object_get(pe, femu_slice_from_cstr("displayName")), &pf);
+      rt_append_json_str_member(b, "email", femu_json_object_get(pe, femu_slice_from_cstr("email")), &pf);
+      rt_append_json_str_member(b, "photo_url", femu_json_object_get(pe, femu_slice_from_cstr("photoURL")), &pf);
+      rt_append_json_str_member(b, "phone_number", femu_json_object_get(pe, femu_slice_from_cstr("phoneNumber")), &pf);
+      fn_db_puts(b, "}");
+    }
+  }
+  fn_db_puts(b, "]");
+  const femu_json_val_t *meta = femu_json_object_get(uval, femu_slice_from_cstr("metadata"));
+  if (meta != NULL && meta->kind == FEMU_JSON_OBJECT) {
+    fn_db_puts(b, ",\"metadata\":{");
+    bool mf = true;
+    rt_append_json_str_member(b, "creation_time", femu_json_object_get(meta, femu_slice_from_cstr("creationTime")), &mf);
+    rt_append_json_str_member(b, "last_sign_in_time", femu_json_object_get(meta, femu_slice_from_cstr("lastSignInTime")), &mf);
+    fn_db_puts(b, "}");
+  }
+  fn_db_puts(b, "}");
+}
+
 static bool rt_cb_auth_blocking(void *ctx,
                                 uint8_t blocking_kind,
                                 femu_slice_t user_record_json,
@@ -3724,7 +3788,9 @@ static bool rt_cb_auth_blocking(void *ctx,
     }
     fn_dynbuf_t ctx_buf;
     fn_db_init(&ctx_buf, event_context_json.len + 64U);
-    if (!rt_append_filtered_blocking_context(&ctx_buf, event_context_json, &rt->srv->services.profile, def)) {
+    if (ctx_buf.oom ||
+        !rt_append_filtered_blocking_context(&ctx_buf, event_context_json, &rt->srv->services.profile, def) ||
+        ctx_buf.oom) {
       fn_db_free(&ctx_buf);
       fn_db_free(&body);
       close(bfd);
@@ -3740,42 +3806,76 @@ static bool rt_cb_auth_blocking(void *ctx,
                           : blocking_kind == (uint8_t)FEMU_FN_BLOCK_BEFORE_SIGN_IN    ? "beforeSignIn"
                           : blocking_kind == (uint8_t)FEMU_FN_BLOCK_BEFORE_SEND_EMAIL ? "beforeSendEmail"
                                                                                        : "beforeSendSms";
-    fn_dynbuf_t claims;
+    fn_dynbuf_t aud_buf, iss_buf, ev_id_buf, claims;
+    fn_db_init(&aud_buf, 256U);
+    fn_db_init(&iss_buf, 128U);
+    fn_db_init(&ev_id_buf, 64U);
     fn_db_init(&claims, user_record_json.len + ctx_buf.len + 512U);
-    fn_db_printf(&claims,
-                 "{\"aud\":\"https://%s-%s.cloudfunctions.net/%s\","
-                 "\"iss\":\"https://securetoken.google.com/%s\","
-                 "\"iat\":%" PRId64 ",\"exp\":%" PRId64 ","
-                 "\"event_id\":\"fireemu-blocking-%" PRIu64 "\","
-                 "\"event_type\":\"%s\","
-                 "\"user_agent\":\"fireemu\",\"ip_address\":\"127.0.0.1\",\"locale\":\"und\"",
-                 def->region, rt->srv->project_id, def->name, rt->srv->project_id, iat, exp, seq, ev_name);
-    if (user_record_json.len > 0U) {
-      femu_arena_t ua;
-      if (femu_arena_init(&ua, user_record_json.len + 256U)) {
-        femu_json_val_t uval;
-        if (femu_json_parse(user_record_json, &ua, &uval) == FEMU_JSON_OK && uval.kind == FEMU_JSON_OBJECT) {
-          const femu_json_val_t *uid = femu_json_object_get(&uval, femu_slice_from_cstr("uid"));
-          if (uid != NULL && uid->kind == FEMU_JSON_STRING && uid->u.str_val.len > 0U) {
-            fn_db_puts(&claims, ",\"sub\":\"");
-            fn_db_append(&claims, (const char *)uid->u.str_val.ptr, uid->u.str_val.len);
-            fn_db_puts(&claims, "\"");
-          }
+    fn_db_printf(&aud_buf, "https://%s-%s.cloudfunctions.net/%s", def->region, rt->srv->project_id, def->name);
+    fn_db_printf(&iss_buf, "https://securetoken.google.com/%s", rt->srv->project_id);
+    fn_db_printf(&ev_id_buf, "fireemu-blocking-%" PRIu64, seq);
+
+    fn_db_puts(&claims, "{\"aud\":");
+    fn_db_put_json_str(&claims, aud_buf.buf ? aud_buf.buf : "", aud_buf.len);
+    fn_db_puts(&claims, ",\"iss\":");
+    fn_db_put_json_str(&claims, iss_buf.buf ? iss_buf.buf : "", iss_buf.len);
+    fn_db_printf(&claims, ",\"iat\":%" PRId64 ",\"exp\":%" PRId64 ",\"event_id\":", iat, exp);
+    fn_db_put_json_str(&claims, ev_id_buf.buf ? ev_id_buf.buf : "", ev_id_buf.len);
+    fn_db_puts(&claims, ",\"event_type\":");
+    fn_db_put_json_str(&claims, ev_name, strlen(ev_name));
+    fn_db_puts(&claims, ",\"user_agent\":\"NotYetSupportedInFirebaseAuthEmulator\",\"ip_address\":\"127.0.0.1\",\"locale\":\"und\"");
+
+    bool claims_ok = !aud_buf.oom && !iss_buf.oom && !ev_id_buf.oom && !claims.oom;
+    fn_db_free(&aud_buf);
+    fn_db_free(&iss_buf);
+    fn_db_free(&ev_id_buf);
+
+    femu_arena_t parse_arena;
+    bool arena_ready = claims_ok && femu_arena_init(&parse_arena, user_record_json.len + ctx_buf.len + 1024U);
+    if (claims_ok && !arena_ready) claims_ok = false;
+
+    if (claims_ok && user_record_json.len > 0U) {
+      femu_json_val_t uval;
+      if (femu_json_parse(user_record_json, &parse_arena, &uval) != FEMU_JSON_OK || uval.kind != FEMU_JSON_OBJECT) {
+        claims_ok = false;
+      } else if (uval.u.object_val.count > 0U) {
+        const femu_json_val_t *uid = femu_json_object_get(&uval, femu_slice_from_cstr("uid"));
+        if (uid != NULL && uid->kind == FEMU_JSON_STRING && uid->u.str_val.len > 0U) {
+          fn_db_puts(&claims, ",\"sub\":");
+          fn_db_put_json_str(&claims, (const char *)uid->u.str_val.ptr, uid->u.str_val.len);
         }
-        femu_arena_destroy(&ua);
+        fn_db_puts(&claims, ",\"user_record\":");
+        rt_append_prod_blocking_user_record(&claims, &uval);
       }
-      fn_db_puts(&claims, ",\"user_record\":");
-      fn_db_append(&claims, (const char *)user_record_json.ptr, user_record_json.len);
     }
-    fn_db_puts(&claims, ",\"event_context\":");
-    fn_db_append(&claims, ctx_buf.buf, ctx_buf.len);
-    fn_db_puts(&claims, "}");
+    if (claims_ok && ctx_buf.len > 0U) {
+      femu_json_val_t cval;
+      if (femu_json_parse(femu_slice_from_bytes((const uint8_t *)ctx_buf.buf, ctx_buf.len), &parse_arena, &cval) != FEMU_JSON_OK ||
+          cval.kind != FEMU_JSON_OBJECT) {
+        claims_ok = false;
+      } else {
+        bool dummy = false;
+        rt_append_json_str_member(&claims, "email", femu_json_object_get(&cval, femu_slice_from_cstr("email")), &dummy);
+        rt_append_json_str_member(&claims, "email_type", femu_json_object_get(&cval, femu_slice_from_cstr("emailType")), &dummy);
+        rt_append_json_str_member(&claims, "sign_in_method", femu_json_object_get(&cval, femu_slice_from_cstr("signInMethod")), &dummy);
+        rt_append_json_str_member(&claims, "tenant_id", femu_json_object_get(&cval, femu_slice_from_cstr("tenantId")), &dummy);
+        const femu_json_val_t *cred = femu_json_object_get(&cval, femu_slice_from_cstr("credential"));
+        if (cred != NULL && cred->kind == FEMU_JSON_OBJECT) {
+          rt_append_json_str_member(&claims, "oauth_access_token", femu_json_object_get(cred, femu_slice_from_cstr("accessToken")), &dummy);
+          rt_append_json_str_member(&claims, "oauth_id_token", femu_json_object_get(cred, femu_slice_from_cstr("idToken")), &dummy);
+          rt_append_json_str_member(&claims, "oauth_refresh_token", femu_json_object_get(cred, femu_slice_from_cstr("refreshToken")), &dummy);
+        }
+      }
+    }
+    if (arena_ready) femu_arena_destroy(&parse_arena);
     fn_db_free(&ctx_buf);
+    fn_db_puts(&claims, "}");
+    if (claims.oom) claims_ok = false;
 
     femu_arena_t jwt_arena;
     bool signed_ok = false;
     femu_slice_t hdr_b64 = {0}, pay_b64 = {0}, sig_b64 = {0};
-    if (femu_arena_init(&jwt_arena, claims.len * 2U + 1024U)) {
+    if (claims_ok && femu_arena_init(&jwt_arena, claims.len * 2U + 1024U)) {
       static const char kHdr[] = "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"fireemu-blocking\"}";
       if (femu_base64url_encode(femu_slice_from_cstr(kHdr), &jwt_arena, &hdr_b64) == FEMU_CRYPTO_OK &&
           femu_base64url_encode(femu_slice_from_bytes((const uint8_t *)claims.buf, claims.len), &jwt_arena, &pay_b64) ==
@@ -3786,7 +3886,8 @@ static bool rt_cb_auth_blocking(void *ctx,
         fn_db_puts(&signing_input, ".");
         fn_db_append(&signing_input, (const char *)pay_b64.ptr, pay_b64.len);
         uint8_t sig_raw[FEMU_RSA2048_BYTES];
-        if (femu_rsa2048_sign_pkcs1_sha256(&rt->blocking_rsa_key,
+        if (!signing_input.oom &&
+            femu_rsa2048_sign_pkcs1_sha256(&rt->blocking_rsa_key,
                                            femu_slice_from_bytes((const uint8_t *)signing_input.buf, signing_input.len),
                                            sig_raw) &&
             femu_base64url_encode(femu_slice_from_bytes(sig_raw, sizeof(sig_raw)), &jwt_arena, &sig_b64) ==
@@ -3798,7 +3899,7 @@ static bool rt_cb_auth_blocking(void *ctx,
           fn_db_puts(&body, ".");
           fn_db_append(&body, (const char *)sig_b64.ptr, sig_b64.len);
           fn_db_puts(&body, "\"}}");
-          signed_ok = true;
+          signed_ok = !body.oom;
         }
         fn_db_free(&signing_input);
       }
@@ -3852,6 +3953,14 @@ static bool rt_cb_auth_blocking(void *ctx,
                body.len);
   fn_db_append(&req_wire, body.buf, body.len);
   fn_db_free(&body);
+  if (req_wire.oom) {
+    fn_db_free(&req_wire);
+    close(bfd);
+    if (out_http_status) *out_http_status = 503U;
+    if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
+    if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "Blocking function request allocation failed");
+    return false;
+  }
 
   bool own_timeout_first = true;
   uint64_t deadline = rt_mono_ms() + femu_fn_blocking_wait_ms(def->timeout_ms, rt_strict(rt), &own_timeout_first);

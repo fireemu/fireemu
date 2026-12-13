@@ -3436,6 +3436,57 @@ static bool fs_unruled_refuses(const femu_services_t *svc, femu_slice_t database
   return femu_services_firestore_ruleset(svc, database) == NULL && svc->profile.refuse_without_ruleset;
 }
 
+static const char *fs_cel_method_name(femu_cel_method_t m) {
+  switch (m) {
+    case FEMU_CEL_METHOD_GET: return "get";
+    case FEMU_CEL_METHOD_LIST: return "list";
+    case FEMU_CEL_METHOD_CREATE: return "create";
+    case FEMU_CEL_METHOD_UPDATE: return "update";
+    case FEMU_CEL_METHOD_DELETE: return "delete";
+    default: return "read";
+  }
+}
+
+static void fs_rules_fput_quoted(FILE *out, femu_slice_t s) {
+  fputc('"', out);
+  size_t lim = s.len < 200U ? s.len : 200U;
+  for (size_t i = 0U; i < lim; i++) {
+    uint8_t b = s.ptr[i];
+    if (b == '"' || b == '\\') {
+      fputc('\\', out);
+      fputc((int)b, out);
+    } else if (b < 0x20U || b == 0x7FU) {
+      fprintf(out, "\\u{%x}", (unsigned)b);
+    } else {
+      fputc((int)b, out);
+    }
+  }
+  fputc('"', out);
+}
+
+static void fs_rules_log_denial(const femu_services_t *svc,
+                                const char *service,
+                                femu_cel_method_t method,
+                                femu_slice_t path,
+                                femu_slice_t location,
+                                const femu_cel_auth_t *auth,
+                                const char *reason) {
+  if (svc == NULL || !svc->rules_denial_log_active) return;
+  fprintf(stderr, "note: %s: Security Rules denied %s on ", service, fs_cel_method_name(method));
+  fs_rules_fput_quoted(stderr, path);
+  fprintf(stderr, " in ");
+  fs_rules_fput_quoted(stderr, location);
+  if (auth != NULL && auth->present && auth->uid.len > 0U) {
+    fprintf(stderr, " (request.auth.uid ");
+    fs_rules_fput_quoted(stderr, auth->uid);
+    fprintf(stderr, ")");
+  } else {
+    fprintf(stderr, " (no request.auth)");
+  }
+  fprintf(stderr, ": %s\n", reason != NULL ? reason : "denied by Security Rules");
+  fflush(stderr);
+}
+
 static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
                                                   const femu_doc_path_view_t *vw,
                                                   femu_cel_method_t method,
@@ -3522,12 +3573,18 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
     return FEMU_SVC_ERR_OOM;
   }
   if (multi_budget != NULL && multi_budget->exceeded) {
+    fs_rules_log_denial(svc, "firestore", method, vw->relative_path, vw->database_id, auth, "read budget exceeded");
     return FEMU_SVC_ERR_PERMISSION_DENIED;
   }
   if (fail_on_absent_resource_used && existing_fields == NULL && eres.absent_resource_used) {
+    fs_rules_log_denial(svc, "firestore", method, vw->relative_path, vw->database_id, auth, "resource is null");
     return FEMU_SVC_ERR_PERMISSION_DENIED;
   }
-  return eres.decision == FEMU_CEL_DECISION_ALLOW ? FEMU_SVC_OK : FEMU_SVC_ERR_PERMISSION_DENIED;
+  if (eres.decision != FEMU_CEL_DECISION_ALLOW) {
+    fs_rules_log_denial(svc, "firestore", method, vw->relative_path, vw->database_id, auth, "no allow rule matched");
+    return FEMU_SVC_ERR_PERMISSION_DENIED;
+  }
+  return FEMU_SVC_OK;
 }
 
 static femu_svc_err_t check_firestore_rules_ex(femu_services_t *svc,
@@ -4788,6 +4845,8 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
         return FEMU_SVC_ERR_OOM;
       }
       if (q_budget.exceeded || eres.decision != FEMU_CEL_DECISION_ALLOW) {
+        fs_rules_log_denial(svc, "firestore", FEMU_CEL_METHOD_LIST, query->collection_id, database_id, auth,
+                            q_budget.exceeded ? "read budget exceeded" : "no allow rule matched");
         return FEMU_SVC_ERR_PERMISSION_DENIED;
       }
     }
@@ -5596,16 +5655,6 @@ static bool fs_canonicalize_filter(const femu_query_filter_t *f,
   return true;
 }
 
-static uint64_t fs_sat_mul_u64(uint64_t a, uint64_t b) {
-  if (a == 0U || b == 0U) return 0U;
-  if (a > UINT64_MAX / b) return UINT64_MAX;
-  return a * b;
-}
-
-static uint64_t fs_sat_add_u64(uint64_t a, uint64_t b) {
-  return (a > UINT64_MAX - b) ? UINT64_MAX : a + b;
-}
-
 /* Exact DNF disjunction count and total filter occurrences across all disjunctions on a canonical filter. */
 static void fs_filter_dnf_stats(const femu_query_filter_t *f, uint64_t *out_disj, uint64_t *out_comps) {
   if (f == NULL) {
@@ -5619,8 +5668,8 @@ static void fs_filter_dnf_stats(const femu_query_filter_t *f, uint64_t *out_disj
     for (size_t i = 0U; i < f->sub_count; i++) {
       uint64_t cd = 1U, cc = 0U;
       fs_filter_dnf_stats(&f->subfilters[i], &cd, &cc);
-      c = fs_sat_add_u64(fs_sat_mul_u64(c, cd), fs_sat_mul_u64(cc, d));
-      d = fs_sat_mul_u64(d, cd);
+      c = femu_fs_dnf_and_comps(c, d, cc, cd);
+      d = femu_fs_sat_mul_u64(d, cd);
     }
     *out_disj = d;
     *out_comps = c;
@@ -5632,8 +5681,8 @@ static void fs_filter_dnf_stats(const femu_query_filter_t *f, uint64_t *out_disj
     for (size_t i = 0U; i < f->sub_count; i++) {
       uint64_t cd = 1U, cc = 0U;
       fs_filter_dnf_stats(&f->subfilters[i], &cd, &cc);
-      d = fs_sat_add_u64(d, cd);
-      c = fs_sat_add_u64(c, cc);
+      d = femu_fs_sat_add_u64(d, cd);
+      c = femu_fs_sat_add_u64(c, cc);
     }
     *out_disj = d == 0U ? 1U : d;
     *out_comps = c;
@@ -5650,27 +5699,97 @@ static void fs_filter_dnf_stats(const femu_query_filter_t *f, uint64_t *out_disj
   *out_comps = 1U;
 }
 
-static bool fs_filter_has_array_contains_combo(const femu_query_filter_t *f) {
-  if (f == NULL) return false;
+/* Per-disjunction counts for (total, has_ac, has_aca, has_both) in a canonical filter's DNF. */
+static void fs_filter_ac_combo_stats(const femu_query_filter_t *f,
+                                     uint64_t *out_total,
+                                     uint64_t *out_ac,
+                                     uint64_t *out_aca,
+                                     uint64_t *out_both) {
+  if (f == NULL) {
+    *out_total = 1U;
+    *out_ac = 0U;
+    *out_aca = 0U;
+    *out_both = 0U;
+    return;
+  }
   if (f->kind == FEMU_FILTER_OR) {
+    uint64_t t = 0U, ac = 0U, aca = 0U, both = 0U;
     for (size_t i = 0U; i < f->sub_count; i++) {
-      if (fs_filter_has_array_contains_combo(&f->subfilters[i])) return true;
+      uint64_t ct = 0U, cac = 0U, caca = 0U, cboth = 0U;
+      fs_filter_ac_combo_stats(&f->subfilters[i], &ct, &cac, &caca, &cboth);
+      t = femu_fs_sat_add_u64(t, ct);
+      ac = femu_fs_sat_add_u64(ac, cac);
+      aca = femu_fs_sat_add_u64(aca, caca);
+      both = femu_fs_sat_add_u64(both, cboth);
     }
-    return false;
+    *out_total = t == 0U ? 1U : t;
+    *out_ac = ac;
+    *out_aca = aca;
+    *out_both = both;
+    return;
   }
   if (f->kind == FEMU_FILTER_AND) {
+    /* Track counts of disjunctions in 4 disjoint classes: none, only_ac, only_aca, both. */
+    uint64_t n0 = 1U, nac = 0U, naca = 0U, nboth = 0U;
     for (size_t i = 0U; i < f->sub_count; i++) {
-      if (fs_filter_has_array_contains_combo(&f->subfilters[i])) return true;
+      uint64_t ct = 0U, cac = 0U, caca = 0U, cboth = 0U;
+      fs_filter_ac_combo_stats(&f->subfilters[i], &ct, &cac, &caca, &cboth);
+      uint64_t co_ac = cac >= cboth ? (cac - cboth) : 0U;
+      uint64_t co_aca = caca >= cboth ? (caca - cboth) : 0U;
+      uint64_t c0 = ct >= (co_ac + co_aca + cboth) ? (ct - co_ac - co_aca - cboth) : 0U;
+      uint64_t next0 = femu_fs_sat_mul_u64(n0, c0);
+      uint64_t next_ac = femu_fs_sat_add_u64(
+          femu_fs_sat_add_u64(femu_fs_sat_mul_u64(n0, co_ac), femu_fs_sat_mul_u64(nac, c0)),
+          femu_fs_sat_mul_u64(nac, co_ac));
+      uint64_t next_aca = femu_fs_sat_add_u64(
+          femu_fs_sat_add_u64(femu_fs_sat_mul_u64(n0, co_aca), femu_fs_sat_mul_u64(naca, c0)),
+          femu_fs_sat_mul_u64(naca, co_aca));
+      uint64_t next_tot = femu_fs_sat_mul_u64(femu_fs_sat_add_u64(femu_fs_sat_add_u64(n0, nac), femu_fs_sat_add_u64(naca, nboth)), ct);
+      uint64_t non_both = femu_fs_sat_add_u64(femu_fs_sat_add_u64(next0, next_ac), next_aca);
+      uint64_t next_both = next_tot >= non_both ? (next_tot - non_both) : 0U;
+      n0 = next0;
+      nac = next_ac;
+      naca = next_aca;
+      nboth = next_both;
     }
-    for (size_t i = 0U; i < f->sub_count; i++) {
-      if (fs_filter_max_per_disjunction(&f->subfilters[i], FEMU_QOP_ARRAY_CONTAINS) == 0U) continue;
-      for (size_t j = 0U; j < f->sub_count; j++) {
-        if (i != j && fs_filter_max_per_disjunction(&f->subfilters[j], FEMU_QOP_ARRAY_CONTAINS_ANY) > 0U) return true;
-      }
-    }
-    return false;
+    *out_total = femu_fs_sat_add_u64(femu_fs_sat_add_u64(n0, nac), femu_fs_sat_add_u64(naca, nboth));
+    *out_ac = femu_fs_sat_add_u64(nac, nboth);
+    *out_aca = femu_fs_sat_add_u64(naca, nboth);
+    *out_both = nboth;
+    return;
   }
-  return false;
+  if (f->kind == FEMU_FILTER_FIELD && f->fop == FEMU_QOP_ARRAY_CONTAINS) {
+    *out_total = 1U;
+    *out_ac = 1U;
+    *out_aca = 0U;
+    *out_both = 0U;
+    return;
+  }
+  if (f->kind == FEMU_FILTER_FIELD && f->fop == FEMU_QOP_ARRAY_CONTAINS_ANY && f->value.kind == FEMU_VAL_ARRAY) {
+    uint64_t n = (uint64_t)f->value.u.array_val.count;
+    *out_total = n;
+    *out_ac = 0U;
+    *out_aca = n;
+    *out_both = 0U;
+    return;
+  }
+  if (f->kind == FEMU_FILTER_FIELD && f->fop == FEMU_QOP_IN && f->value.kind == FEMU_VAL_ARRAY) {
+    *out_total = (uint64_t)f->value.u.array_val.count;
+    *out_ac = 0U;
+    *out_aca = 0U;
+    *out_both = 0U;
+    return;
+  }
+  *out_total = 1U;
+  *out_ac = 0U;
+  *out_aca = 0U;
+  *out_both = 0U;
+}
+
+static void fs_record_observed_limit_warning(femu_services_t *svc, uint8_t kind) {
+  if (svc != NULL && svc->observed_limit_warning_count < FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS) {
+    svc->observed_limit_warnings[svc->observed_limit_warning_count++] = kind;
+  }
 }
 
 static bool fs_segment_is_simple_ident(femu_slice_t seg) {
@@ -5839,7 +5958,7 @@ static femu_svc_err_t validate_structured_query_limits(femu_services_t *svc,
     if (enforce) {
       return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "'NOT_IN' supports up to 10 comparison values.");
     }
-    svc->observed_limit_mask |= FEMU_FS_LIMIT_WARN_NOT_IN;
+    fs_record_observed_limit_warning(svc, FEMU_FS_LIMIT_WARN_NOT_IN);
   }
   if (disj > (uint64_t)FEMU_FS_MAX_DISJUNCTIONS) {
     return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
@@ -5851,12 +5970,18 @@ static femu_svc_err_t validate_structured_query_limits(femu_services_t *svc,
     return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
                            "A maximum of 1 'ARRAY_CONTAINS' filter is allowed per disjunction.");
   }
-  if (fs_filter_has_array_contains_combo(canon)) {
-    if (enforce) {
-      return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                             "A maximum of 1 'ARRAY_CONTAINS' filter is allowed per disjunction.");
+  {
+    uint64_t ac_tot = 0U, ac_cnt = 0U, aca_cnt = 0U, combo_cnt = 0U;
+    fs_filter_ac_combo_stats(canon, &ac_tot, &ac_cnt, &aca_cnt, &combo_cnt);
+    if (combo_cnt > 0U) {
+      if (enforce) {
+        return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                               "A maximum of 1 'ARRAY_CONTAINS' filter is allowed per disjunction.");
+      }
+      for (uint64_t wi = 0U; wi < combo_cnt && wi < FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS; wi++) {
+        fs_record_observed_limit_warning(svc, FEMU_FS_LIMIT_WARN_ARRAY_COMBO);
+      }
     }
-    svc->observed_limit_mask |= FEMU_FS_LIMIT_WARN_ARRAY_COMBO;
   }
   if (!femu_fs_query_inequality_ok(ineq_cnt)) {
     if (enforce) {
@@ -5876,10 +6001,10 @@ static femu_svc_err_t validate_structured_query_limits(femu_services_t *svc,
                                     "more than 10 distinct inequality fields.",
                                     ineq_cnt, n, (const char *)joined.ptr, cut ? "..." : ""));
     }
-    svc->observed_limit_mask |= FEMU_FS_LIMIT_WARN_INEQUALITY_FIELDS;
+    fs_record_observed_limit_warning(svc, FEMU_FS_LIMIT_WARN_INEQUALITY_FIELDS);
   }
   uint64_t parent_path = q->parent_doc.len > 0U ? 1ULL : 0ULL;
-  uint64_t total_comps = fs_sat_add_u64(fs_sat_add_u64(filter_comps, (uint64_t)explicit_order_count), parent_path);
+  uint64_t total_comps = femu_fs_sat_add_u64(femu_fs_sat_add_u64(filter_comps, (uint64_t)explicit_order_count), parent_path);
   if (!femu_fs_query_components_ok(total_comps)) {
     if (enforce) {
       return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
@@ -5889,7 +6014,7 @@ static femu_svc_err_t validate_structured_query_limits(femu_services_t *svc,
                                     (unsigned long long)filter_comps, explicit_order_count,
                                     parent_path == 0ULL ? "no" : "one"));
     }
-    svc->observed_limit_mask |= FEMU_FS_LIMIT_WARN_COMPONENTS;
+    fs_record_observed_limit_warning(svc, FEMU_FS_LIMIT_WARN_COMPONENTS);
   }
   return FEMU_SVC_OK;
 }
@@ -6050,10 +6175,10 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   if (order_err != FEMU_SVC_OK) return order_err;
 
   if (!skip_limits) {
-    uint32_t saved_warn = svc->observed_limit_mask;
+    uint8_t saved_warn_cnt = svc->observed_limit_warning_count;
     femu_svc_err_t lim_err = validate_structured_query_limits(svc, arena, query, explicit_order_count);
     if (lim_err != FEMU_SVC_OK) return lim_err;
-    if (aggregate) svc->observed_limit_mask = saved_warn;
+    if (aggregate) svc->observed_limit_warning_count = saved_warn_cnt;
   }
 
   /* Authorize `list` from query constraints first (`rules.rs:1278`), independent of stored data or `offset`/`limit`! */
@@ -6584,7 +6709,7 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   /* Only a query the other checks accept is planned; their refusal comes from the runner. */
   const char *saved_detail = svc->fs_err_detail;
   femu_svc_err_t saved_code = svc->fs_err_detail_code;
-  uint32_t saved_warn = svc->observed_limit_mask;
+  uint8_t saved_warn_cnt = svc->observed_limit_warning_count;
   femu_svc_err_t shape = validate_structured_query(svc, arena, query, proj, db);
   if (shape == FEMU_SVC_OK && aggregation) {
     femu_structured_query_t norm_q;
@@ -6598,7 +6723,7 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   }
   svc->fs_err_detail = saved_detail;
   svc->fs_err_detail_code = saved_code;
-  svc->observed_limit_mask = saved_warn;
+  svc->observed_limit_warning_count = saved_warn_cnt;
   if (shape != FEMU_SVC_OK) return FEMU_SVC_OK;
   femu_fs_index_set_t set;
   if (!femu_fs_admin_planning_set(svc, proj, db, now, arena, &set)) return FEMU_SVC_ERR_OOM;
@@ -8460,6 +8585,18 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
     return false;
   }
   *out_allowed = (eres.decision == FEMU_CEL_DECISION_ALLOW);
+  if (!*out_allowed && svc->rules_denial_log_active) {
+    femu_slice_t bucket = (path_seg_count >= 2U) ? path_segs[1] : femu_slice_from_cstr("");
+    femu_sbuf_t pb;
+    femu_sbuf_init(&pb, arena, 128U);
+    for (size_t i = 3U; i < path_seg_count; i++) {
+      if (i > 3U) (void)femu_sbuf_put_byte(&pb, '/');
+      (void)femu_sbuf_put(&pb, path_segs[i].ptr, path_segs[i].len);
+    }
+    femu_slice_t obj_path = femu_slice_from_cstr("");
+    (void)femu_sbuf_finish_arena(&pb, &obj_path);
+    fs_rules_log_denial(svc, "storage", method, obj_path, bucket, auth, "no allow rule matched");
+  }
   return true;
 }
 

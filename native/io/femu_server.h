@@ -170,7 +170,8 @@ typedef struct {
 
   bool resp_waiting_window;
   bool resp_headers_sent;
-  uint32_t fs_limit_warnings_mask;
+  uint8_t fs_limit_warnings[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
+  uint8_t fs_limit_warning_count;
   femu_grpc_producer_t *response_producer;
   uint8_t *resp_wire;
   size_t resp_wire_len;
