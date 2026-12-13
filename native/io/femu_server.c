@@ -4624,6 +4624,40 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   /* The audience an ID token must name on Firestore, Storage and callables. */
   srv->services.project_id = femu_slice_from_cstr(srv->project_id);
   if (cfg->profile != NULL) srv->services.profile = *cfg->profile;
+  for (size_t i = 0U; i < srv->services.profile.auth_config_override_count; i++) {
+    const femu_auth_config_override_t *ov = &srv->services.profile.auth_config_overrides[i];
+    bool bad = (ov->project_id.len > 0U && memchr(ov->project_id.ptr, '\\', ov->project_id.len) != NULL) ||
+               (ov->tenant_id.len > 0U && memchr(ov->tenant_id.ptr, '\\', ov->tenant_id.len) != NULL);
+    if (bad) {
+      if (ov->tenant_id.len > 0U) {
+        fprintf(stderr, "cannot apply auth.configOverrides[%zu] to %.*s/tenants/%.*s\n", i,
+                (int)ov->project_id.len, (const char *)ov->project_id.ptr,
+                (int)ov->tenant_id.len, (const char *)ov->tenant_id.ptr);
+      } else {
+        fprintf(stderr, "cannot apply auth.configOverrides[%zu] to %.*s\n", i,
+                (int)ov->project_id.len, (const char *)ov->project_id.ptr);
+      }
+      femu_server_destroy(srv);
+      return false;
+    }
+  }
+  for (size_t i = 0U; i < srv->services.profile.auth_pw_override_count; i++) {
+    const femu_auth_pw_override_t *ov = &srv->services.profile.auth_pw_overrides[i];
+    bool bad = (ov->project_id.len > 0U && memchr(ov->project_id.ptr, '\\', ov->project_id.len) != NULL) ||
+               (ov->tenant_id.len > 0U && memchr(ov->tenant_id.ptr, '\\', ov->tenant_id.len) != NULL);
+    if (bad) {
+      if (ov->tenant_id.len > 0U) {
+        fprintf(stderr, "cannot apply auth.passwordPolicyOverrides[%zu] to %.*s/tenants/%.*s\n", i,
+                (int)ov->project_id.len, (const char *)ov->project_id.ptr,
+                (int)ov->tenant_id.len, (const char *)ov->tenant_id.ptr);
+      } else {
+        fprintf(stderr, "cannot apply auth.passwordPolicyOverrides[%zu] to %.*s\n", i,
+                (int)ov->project_id.len, (const char *)ov->project_id.ptr);
+      }
+      femu_server_destroy(srv);
+      return false;
+    }
+  }
   /* Reference `daemon.rs` `contention_for`: production showed a 20 s wait (STRICT_CONTENTION_WAIT). */
   if (srv->services.profile.kind == FEMU_PROFILE_STRICT) srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_STRICT_MS;
   srv->services.storage_disabled = cfg->storage_disabled;

@@ -289,7 +289,7 @@ static uint16_t sessions_add(femu_session_registry_t *reg, const femu_session_re
   femu_btree_init(&row.auth);
   if (!copy_sorted_set(request->buckets, request->bucket_count, &row.buckets, &row.bucket_count) ||
       !copy_sorted_set(request->api_keys, request->api_key_count, &row.api_keys, &row.api_key_count) ||
-      (services != NULL && !femu_auth_seed_session_config(services, &row.auth))) {
+      (services != NULL && !femu_auth_seed_session_config_for(services, project, &row.auth))) {
     session_release(&row);
     return refuse(message, message_cap, 500U, "INTERNAL");
   }

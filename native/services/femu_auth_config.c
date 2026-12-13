@@ -879,35 +879,58 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
 bool femu_auth_artifact_restore_project(femu_services_t *svc, femu_arena_t *arena,
                                         const femu_auth_artifact_project_t *settings) {
   if (settings == NULL) return true;
+  femu_slice_t proj = svc->auth_active_project.len > 0U ? svc->auth_active_project : svc->project_id;
+  const femu_auth_config_override_t *cfg_ov =
+      cfg_find_config_override(&svc->profile, proj, femu_slice_from_bytes(NULL, 0U));
+  const femu_auth_pw_override_t *pw_ov =
+      cfg_find_pw_override(&svc->profile, proj, femu_slice_from_bytes(NULL, 0U));
   auth_project_config_t flags = auth_load_project_config(svc);
   if (settings->duplicate_emails.present && svc->profile.auth_duplicate_emails_configured == FEMU_TRISTATE_UNSET) {
     flags.allow_duplicate_emails = settings->duplicate_emails.enabled;
   }
-  if (settings->email_privacy.present && !svc->profile.auth_improved_email_privacy_explicit) {
+  if (cfg_ov != NULL && cfg_ov->has_improved_email_privacy) {
+    flags.improved_email_privacy = cfg_ov->improved_email_privacy;
+  } else if (settings->email_privacy.present && !svc->profile.auth_improved_email_privacy_explicit) {
     flags.improved_email_privacy = settings->email_privacy.enabled;
   }
   femu_cow_btree_t staged;
   femu_btree_fork_view(&svc->auth_store, &staged);
-  bool ok = (!settings->duplicate_emails.present && !settings->email_privacy.present) || cfg_save_project_flags(&staged, flags);
-  bool import_permissions = !svc->profile.auth_client_permissions_explicit &&
+  bool write_flags = settings->duplicate_emails.present || settings->email_privacy.present ||
+                     (cfg_ov != NULL && cfg_ov->has_improved_email_privacy);
+  bool ok = !write_flags || cfg_save_project_flags(&staged, flags);
+  bool ov_perms = cfg_ov != NULL && cfg_ov->has_client_permissions;
+  bool import_permissions = !ov_perms && !svc->profile.auth_client_permissions_explicit &&
                             (settings->disable_signup.present || settings->disable_deletion.present);
   bool import_sim = !svc->profile.auth_quota_sim_explicit && settings->quota_simulation != NULL;
   bool import_sq = !svc->profile.auth_signup_quota_explicit && settings->sign_up_quota != NULL;
-  if (ok && (settings->members != NULL || import_permissions || import_sim || import_sq)) {
+  if (ok && (settings->members != NULL || import_permissions || import_sim || import_sq || ov_perms || pw_ov != NULL)) {
     const femu_json_val_t *doc = cfg_seed_doc(svc, arena, settings->members);
-    if (import_permissions) {
+    if (ov_perms) {
+      doc = cfg_write_permissions(arena, doc, cfg_ov->disabled_user_signup, cfg_ov->disabled_user_deletion);
+    } else if (import_permissions) {
       bool signup = settings->disable_signup.present && settings->disable_signup.enabled;
       bool deletion = settings->disable_deletion.present && settings->disable_deletion.enabled;
       doc = cfg_write_permissions(arena, doc, signup, deletion);
     }
-    if (import_sim) {
+    if (pw_ov != NULL) {
+      const femu_json_val_t *pol = cfg_seed_pw_policy_obj_json(arena, &pw_ov->policy);
+      if (pol == NULL) {
+        ok = false;
+      } else {
+        doc = cj_setc(arena, doc, "passwordPolicyConfig", pol);
+      }
+    }
+    if (ok && import_sim) {
       doc = cj_setc(arena, doc, "quotaSimulation", settings->quota_simulation);
     }
-    if (import_sq) {
+    if (ok && import_sq) {
       doc = cj_setc(arena, doc, "temporaryQuota", settings->sign_up_quota);
     }
-    femu_slice_t text = cj_text(arena, doc);
-    ok = !arena->allocation_failed && text.ptr != NULL && femu_btree_upsert(&staged, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
+    if (ok) {
+      femu_slice_t text = cj_text(arena, doc);
+      ok = !arena->allocation_failed && text.ptr != NULL &&
+           femu_btree_upsert(&staged, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
+    }
   }
   if (ok) femu_btree_adopt_fork(&svc->auth_store, &staged);
   else femu_btree_destroy(&staged);
@@ -986,29 +1009,57 @@ bool femu_auth_restore_authorized_domains_seed(const femu_services_t *svc, femu_
   return ok;
 }
 
-bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t *store) {
-  if (!cfg_save_project_flags(store, auth_load_project_config(svc))) return false;
+bool femu_auth_seed_session_config_for(const femu_services_t *svc, femu_slice_t project, femu_cow_btree_t *store) {
+  const femu_auth_config_override_t *cfg_ov =
+      cfg_find_config_override(&svc->profile, project, femu_slice_from_bytes(NULL, 0U));
+  const femu_auth_pw_override_t *pw_ov =
+      cfg_find_pw_override(&svc->profile, project, femu_slice_from_bytes(NULL, 0U));
+  auth_project_config_t flags = auth_load_project_config(svc);
+  if (cfg_ov != NULL && cfg_ov->has_improved_email_privacy) {
+    flags.improved_email_privacy = cfg_ov->improved_email_privacy;
+  }
+  if (!cfg_save_project_flags(store, flags)) return false;
   femu_slice_t stored;
-  if (!femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &stored)) return true;
+  bool has_src_doc = femu_btree_get(&svc->auth_store, CFG_S(kAuthDocKey), &stored);
+  bool ov_perms = cfg_ov != NULL && cfg_ov->has_client_permissions;
+  if (!has_src_doc && !ov_perms && pw_ov == NULL) return true;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return false;
-  auth_sign_in_switches_t current = auth_load_sign_in_switches(svc, &arena);
-  const femu_json_val_t *src_doc = cfg_load_doc(svc, &arena);
-  const femu_json_val_t *src_sim = cj_get(src_doc, "quotaSimulation");
-  bool ok = !arena.allocation_failed;
-  bool perms_changed = current.disabled_user_signup != svc->profile.auth_disable_user_signup ||
-                       current.disabled_user_deletion != svc->profile.auth_disable_user_deletion;
-  if (ok && (perms_changed || src_sim != NULL)) {
+  bool ok = true;
+  bool perms_changed = false;
+  auth_sign_in_switches_t current;
+  memset(&current, 0, sizeof(current));
+  const femu_json_val_t *src_sim = NULL;
+  if (has_src_doc) {
+    current = auth_load_sign_in_switches(svc, &arena);
+    const femu_json_val_t *src_doc = cfg_load_doc(svc, &arena);
+    src_sim = cj_get(src_doc, "quotaSimulation");
+    ok = !arena.allocation_failed;
+    perms_changed = current.disabled_user_signup != svc->profile.auth_disable_user_signup ||
+                    current.disabled_user_deletion != svc->profile.auth_disable_user_deletion;
+  }
+  if (ok && (perms_changed || src_sim != NULL || ov_perms || pw_ov != NULL)) {
     const femu_json_val_t *doc = cfg_seed_doc_ex(svc, &arena, NULL, false);
-    if (perms_changed) {
+    if (ov_perms) {
+      doc = cfg_write_permissions(&arena, doc, cfg_ov->disabled_user_signup, cfg_ov->disabled_user_deletion);
+    } else if (perms_changed) {
       doc = cfg_write_permissions(&arena, doc, current.disabled_user_signup, current.disabled_user_deletion);
+    }
+    if (pw_ov != NULL) {
+      const femu_json_val_t *pol = cfg_seed_pw_policy_obj_json(&arena, &pw_ov->policy);
+      doc = pol != NULL ? cj_setc(&arena, doc, "passwordPolicyConfig", pol) : NULL;
     }
     if (src_sim != NULL) doc = cj_setc(&arena, doc, "quotaSimulation", src_sim);
     femu_slice_t text = cj_text(&arena, doc);
-    ok = text.ptr != NULL && femu_btree_upsert(store, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
+    ok = !arena.allocation_failed && text.ptr != NULL &&
+         femu_btree_upsert(store, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
   }
   femu_arena_destroy(&arena);
   return ok;
+}
+
+bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t *store) {
+  return femu_auth_seed_session_config_for(svc, femu_slice_from_bytes(NULL, 0U), store);
 }
 
 auth_mfa_config_t auth_load_mfa_config(const femu_services_t *svc) {
@@ -4352,14 +4403,19 @@ const femu_json_val_t *auth_config_apply_tenant_overrides(const femu_services_t 
     if (cfg_ov->has_client_permissions) {
       const femu_json_val_t *client = cj_get(doc, "client");
       const femu_json_val_t *perm = cj_get(client, "permissions");
-      if (cj_is_null(perm)) {
-        const femu_json_val_t *p = cj_setc(arena, cj_obj(arena), "disabledUserSignup",
-                                           cj_bool(arena, cfg_ov->disabled_user_signup));
-        p = cj_setc(arena, p, "disabledUserDeletion", cj_bool(arena, cfg_ov->disabled_user_deletion));
-        const femu_json_val_t *new_client = cj_setc(arena, cj_is_obj(client) ? client : cj_obj(arena), "permissions", p);
-        doc = cj_setc(arena, doc, "client", new_client);
-        if (doc == NULL || arena->allocation_failed) return NULL;
+      const femu_json_val_t *p = cj_is_obj(perm) ? perm : cj_obj(arena);
+      if (cj_is_null(cj_get(p, "disabledUserSignup"))) {
+        p = cj_setc(arena, p, "disabledUserSignup", cj_bool(arena, cfg_ov->disabled_user_signup));
       }
+      if (cj_is_null(cj_get(p, "disabledUserDeletion"))) {
+        p = cj_setc(arena, p, "disabledUserDeletion", cj_bool(arena, cfg_ov->disabled_user_deletion));
+      }
+      const femu_json_val_t *new_client = cj_setc(arena, cj_is_obj(client) ? client : cj_obj(arena), "permissions", p);
+      doc = cj_setc(arena, doc, "client", new_client);
+      if (cfg_ov->disabled_user_signup || cfg_ov->disabled_user_deletion) {
+        doc = cj_setc(arena, doc, "_clientWritten", cj_bool(arena, true));
+      }
+      if (doc == NULL || arena->allocation_failed) return NULL;
     }
     if (cfg_ov->has_improved_email_privacy) {
       const femu_json_val_t *epc = cj_get(doc, "emailPrivacyConfig");
@@ -4368,6 +4424,9 @@ const femu_json_val_t *auth_config_apply_tenant_overrides(const femu_services_t 
                                                  "enableImprovedEmailPrivacy",
                                                  cj_bool(arena, cfg_ov->improved_email_privacy));
         doc = cj_setc(arena, doc, "emailPrivacyConfig", new_epc);
+        if (cfg_ov->improved_email_privacy) {
+          doc = cj_setc(arena, doc, "_privacyWritten", cj_bool(arena, true));
+        }
         if (doc == NULL || arena->allocation_failed) return NULL;
       }
     }
@@ -4629,7 +4688,9 @@ const char *auth_config_password_policy_refusal(const femu_services_t *svc,
 
 /* `password_policy_json`: production's default policy until one is configured. */
 static const femu_json_val_t *cfg_client_password_policy(const femu_services_t *svc, femu_arena_t *arena) {
-  cfg_policy_t p = cfg_policy_from_stored(cj_get(cfg_load_doc(svc, arena), "passwordPolicyConfig"));
+  const femu_json_val_t *doc = cfg_load_doc(svc, arena);
+  if (doc == NULL || arena->allocation_failed) return NULL;
+  cfg_policy_t p = cfg_policy_from_stored(cj_get(doc, "passwordPolicyConfig"));
   if (!p.configured) {
     const femu_json_val_t *options = cj_setc(arena, cj_obj(arena), "minPasswordLength", cj_int(arena, p.min_length));
     options = cj_setc(arena, options, "maxPasswordLength", cj_int(arena, 4096));
