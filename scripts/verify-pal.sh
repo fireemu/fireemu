@@ -339,7 +339,7 @@ verify_kernel "femu_toml_text" "native/io/femu_toml_text.h" femu_toml_quote_cont
 verify_kernel "femu_toml_tables" "native/io/femu_toml_tables.h" femu_toml_visit_row femu_toml_cors_path
 verify_kernel "femu_source_display" "native/io/femu_source_display.h" femu_source_from_document femu_function_workers femu_function_timer_rows femu_function_wait_recovery femu_function_alive femu_function_limit
 verify_kernel "femu_appcheck_toml" "native/io/femu_appcheck_toml.h" femu_appcheck_toml_path
-verify_kernel "femu_storage_event" "native/services/femu_storage_event.h" femu_storage_event_previous femu_storage_event_default_disposition femu_storage_event_text
+verify_kernel "femu_storage_event" "native/services/femu_storage_event.h" femu_storage_event_previous femu_storage_event_default_disposition femu_storage_event_text femu_storage_public_firebase
 verify_kernel "femu_json_attributes" "native/json/femu_json_attributes.h" femu_attributes_fixed_fraction femu_attributes_tie_candidate
 verify_kernel "femu_auth_stored_json" "native/services/femu_auth_stored_json.h" femu_auth_stored_depth
 verify_kernel "femu_fs_partition_policy" "native/services/femu_fs_partition_policy.h" femu_fs_partition_precheck

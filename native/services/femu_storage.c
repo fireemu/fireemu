@@ -457,6 +457,8 @@ static bool serialize_storage_obj_json(const st_obj_meta_t *m,
   if (femu_storage_event_text(m->event_encoding_present, m->content_encoding.len)) {
     (void)femu_sbuf_puts(&b, ",\"contentEncoding\":");
     (void)femu_sbuf_put_json_str(&b, m->content_encoding);
+  } else if (femu_storage_public_firebase(include_data_b64, is_gcs_kind)) {
+    (void)femu_sbuf_puts(&b, ",\"contentEncoding\":\"identity\"");
   }
   if (femu_storage_event_text(m->event_language_present, m->content_language.len)) {
     (void)femu_sbuf_puts(&b, ",\"contentLanguage\":");

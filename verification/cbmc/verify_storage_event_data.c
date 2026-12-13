@@ -21,6 +21,9 @@ void proof_storage_event_data(void) {
   assert(!femu_storage_default_content_type(length == 0U, length));
   assert(femu_storage_default_content_type(declared_empty, length) == fill);
   bool gcs = nondet_bool(), text = nondet_bool();
+  bool stored = nondet_bool();
+  bool provide_default = !femu_storage_event_text(declared_empty, length) && femu_storage_public_firebase(stored, gcs);
+  assert(provide_default == !(stored || gcs || declared_empty || length != 0U));
   size_t patched_length = text ? length : 0U;
   bool marker = femu_storage_empty_header(false, gcs, text, patched_length);
   assert(femu_storage_event_text(marker, patched_length) == (text && (gcs || length != 0U)));
