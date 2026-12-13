@@ -1786,15 +1786,17 @@ static bool clear_scoped_documents(femu_server_t *srv, femu_slice_t proj, femu_s
   return true;
 }
 
+static bool is_shared_gcs_route(const femu_http1_req_t *req) {
+  return (req->path_raw.len > 3U && memcmp(req->path_raw.ptr, "/b/", 3U) == 0) ||
+      (req->path_raw.len > 14U && memcmp(req->path_raw.ptr, "/storage/v1/b/", 14U) == 0) ||
+      (req->path_raw.len > 21U && memcmp(req->path_raw.ptr, "/upload/storage/v1/b/", 21U) == 0) ||
+      (req->path_raw.len > 23U && memcmp(req->path_raw.ptr, "/download/storage/v1/b/", 23U) == 0);
+}
+
 static bool is_privileged_data_route(const femu_http1_req_t *req,
                                      femu_wire_err_t pe,
                                      const femu_rest_path_t *rp) {
-  if ((req->path_raw.len > 3U && memcmp(req->path_raw.ptr, "/b/", 3U) == 0) ||
-      (req->path_raw.len > 14U && memcmp(req->path_raw.ptr, "/storage/v1/b/", 14U) == 0) ||
-      (req->path_raw.len > 21U && memcmp(req->path_raw.ptr, "/upload/storage/v1/b/", 21U) == 0) ||
-      (req->path_raw.len > 23U && memcmp(req->path_raw.ptr, "/download/storage/v1/b/", 23U) == 0)) {
-    return true;
-  }
+  if (is_shared_gcs_route(req)) return true;
   if (pe != FEMU_WIRE_OK) {
     return false;
   }
@@ -1863,6 +1865,22 @@ static void send_cors_preflight(femu_server_t *srv, femu_conn_t *c, const femu_h
   h[n].name = femu_slice_from_cstr("Access-Control-Max-Age");
   h[n++].value = femu_slice_from_cstr("3600");
   send_http1_slice(srv, c, 204U, "No Content", NULL, h, n, femu_slice_from_bytes(NULL, 0U), req->keep_alive);
+}
+
+/* All shared data requests have the same admission policy regardless of the storage backend. */
+static bool prepare_data_request(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req,
+                                 bool privileged, femu_http1_req_t *out) {
+  *out = *req;
+  if (!privileged) return true;
+  if (!enforce_admission_or_reply(srv, c, req, false, true)) return false;
+  if (request_token_matches(srv, req)) {
+    for (size_t hi = 0U; hi < out->header_count; hi++) {
+      if (hdr_name_ieq(out->headers[hi].name, "authorization")) {
+        out->headers[hi].value = femu_slice_from_cstr("Bearer owner");
+      }
+    }
+  }
+  return true;
 }
 
 static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
@@ -1975,20 +1993,8 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     return;
   }
 
-  femu_http1_req_t dispatched_req = *req;
-  if (is_priv_route) {
-    if (!enforce_admission_or_reply(srv, c, req, false, true)) {
-      return;
-    }
-    /* Map a verified `Authorization: Bearer <control_token>` on privileged routes to admin bypass */
-    if (request_token_matches(srv, req)) {
-      for (size_t hi = 0U; hi < dispatched_req.header_count; hi++) {
-        if (hdr_name_ieq(dispatched_req.headers[hi].name, "authorization")) {
-          dispatched_req.headers[hi].value = femu_slice_from_cstr("Bearer owner");
-        }
-      }
-    }
-  }
+  femu_http1_req_t dispatched_req;
+  if (!prepare_data_request(srv, c, req, is_priv_route, &dispatched_req)) return;
 
   {
     femu_server_route_reply_t reply;
@@ -4101,9 +4107,12 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     }
     if (c->is_functions_port) {
       femu_fn_runtime_handle_functions_port_http1(srv->fn_rt, c, &req);
-    } else if (c->is_storage_port ||
-               (is_st_head && femu_storage_request_needs_storage_handler(&srv->services, &req, &srv->scratch_arena))) {
+    } else if (c->is_storage_port) {
       handle_storage_port_http1(srv, c, &req);
+    } else if (is_st_head && femu_storage_request_needs_storage_handler(&srv->services, &req, &srv->scratch_arena)) {
+      femu_http1_req_t dispatched;
+      if (prepare_data_request(srv, c, &req, is_shared_gcs_route(&req), &dispatched))
+        handle_storage_port_http1(srv, c, &dispatched);
     } else if (control_route && femu_slice_eq(req.method, femu_slice_from_cstr("OPTIONS"))) {
       /* A preflight of the control port's own routes is answered before any of them (reference `server.rs`). */
       send_cors_preflight(srv, c, &req, false);

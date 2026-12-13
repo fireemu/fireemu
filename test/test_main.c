@@ -26080,6 +26080,23 @@ static FEMU_TEST_NOINLINE void test_storage_port_live_listener(void) {
   rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "application/json; charset=utf-8") != NULL);
+  /* Shared-listener GCS metadata PUT enforces the same browser admission and control-token rewrite as PATCH. */
+  n = snprintf(req, sizeof(req),
+               "PUT /storage/v1/b/demo-bucket/o/a.txt HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+               "Origin: http://127.0.0.1:3000\r\nContent-Type: application/json\r\n"
+               "Content-Length: 29\r\nConnection: close\r\n\r\n{\"contentType\":\"text/custom\"}",
+               (unsigned)srv.bound_firestore_port);
+  rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "403 Forbidden") != NULL &&
+        strstr((const char *)resp, "CONTROL_TOKEN_REQUIRED") != NULL);
+  n = snprintf(req, sizeof(req),
+               "PUT /storage/v1/b/demo-bucket/o/a.txt HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+               "Origin: http://127.0.0.1:3000\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\n"
+               "Content-Length: 29\r\nConnection: close\r\n\r\n{\"contentType\":\"text/custom\"}",
+               (unsigned)srv.bound_firestore_port, srv.control_token);
+  rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"contentType\":\"text/custom\"") != NULL);
   /* A completed upload releases its large receive allocation while the HTTP connection stays reusable. */
   int keep = m7_connect_loopback(srv.bound_storage_port);
   static char payload[131072];
