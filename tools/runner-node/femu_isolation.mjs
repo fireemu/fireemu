@@ -151,7 +151,10 @@ export async function supervise({
     const args = process.argv.slice(1, -1);
     if (spec) args.push("--function", spec.name);
     const child = spawnImpl(process.execPath, args, { env, stdio: ["pipe", "pipe", "inherit"], detached: Boolean(spec) });
-    if (spec && typeof child.pid === "number" && child.pid > 0) detachedPids.add(child.pid);
+    if (spec && typeof child.pid === "number" && child.pid > 0) {
+      detachedPids.add(child.pid);
+      emit({ type: "worker:pid", pid: child.pid, alive: true });
+    }
     const exited = new Promise(resolve => {
       child.once("exit", resolve);
       child.once("close", resolve);
@@ -184,7 +187,10 @@ export async function supervise({
       worker.failed = true;
       if (worker.detached) {
         killWorkerGroup(child);
-        if (typeof child.pid === "number" && child.pid > 0) detachedPids.delete(child.pid);
+        if (typeof child.pid === "number" && child.pid > 0) {
+          detachedPids.delete(child.pid);
+          emit({ type: "worker:pid", pid: child.pid, alive: false });
+        }
       } else {
         try { child.kill("SIGKILL"); } catch {}
       }
@@ -475,9 +481,16 @@ export async function supervise({
     if (entry.secrets !== undefined) spec.secrets = entry.secrets;
     specs.set(entry.name, spec);
   }
-  await Promise.all([...specs.values()]
-    .filter(spec => spec.blockingAuth ?? spec.trigger?.type === "blockingAuth")
-    .map(spec => acquire(spec.name, { consumeBudget: false })));
+  try {
+    await Promise.all([...specs.values()]
+      .filter(spec => spec.blockingAuth ?? spec.trigger?.type === "blockingAuth")
+      .map(spec => acquire(spec.name, { consumeBudget: false })));
+  } catch (err) {
+    for (const worker of [...workers.values()]) worker.fail(err);
+    for (const pid of detachedPids) killWorkerGroup({ pid });
+    detachedPids.clear();
+    throw err;
+  }
   if (stopped) return;
   if (hello.httpPort) {
     server = createServer(async (req, res) => {
@@ -491,12 +504,13 @@ export async function supervise({
       const onSocketClose = () => {
         if (!res.writableEnded) abort();
       };
-      const blockingReqId = typeof req.headers["x-fireemu-blocking-request-id"] === "string"
+      const rawBlockingReqId = typeof req.headers["x-fireemu-blocking-request-id"] === "string"
         ? req.headers["x-fireemu-blocking-request-id"]
         : null;
+      let trackedBlockingReqId = null;
       const cleanup = () => {
         req.socket?.off("close", onSocketClose);
-        if (blockingReqId) activeRequests.delete(blockingReqId);
+        if (trackedBlockingReqId) activeRequests.delete(trackedBlockingReqId);
       };
       req.on("error", abort);
       req.on("aborted", abort);
@@ -514,10 +528,12 @@ export async function supervise({
           if (!aborted && !res.destroyed) res.writeHead(404, { "content-length": "0" }).end();
           return;
         }
-        if (!specs.has(name)) {
+        const spec = specs.get(name);
+        if (!spec) {
           if (!aborted && !res.destroyed) res.writeHead(404, { "content-length": "0" }).end();
           return;
         }
+        const isBlocking = Boolean(spec.blockingAuth ?? spec.trigger?.type === "blockingAuth");
         const worker = await acquire(name);
         await worker.clockPromise;
         if (aborted || req.destroyed || req.socket?.destroyed || res.destroyed || stopped) return;
@@ -525,9 +541,10 @@ export async function supervise({
           res.writeHead(503, { "content-length": "0" }).end();
           return;
         }
-        if (blockingReqId) {
-          activeRequests.set(blockingReqId, worker);
-          recordRecentRequest(blockingReqId, worker);
+        if (isBlocking && rawBlockingReqId) {
+          trackedBlockingReqId = rawBlockingReqId;
+          activeRequests.set(trackedBlockingReqId, worker);
+          recordRecentRequest(trackedBlockingReqId, worker);
         }
         const fwdHeaders = rawHeadersObject(req.rawHeaders);
         for (const k of Object.keys(fwdHeaders)) {

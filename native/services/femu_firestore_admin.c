@@ -2057,16 +2057,20 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
     (void)femu_btree_range_scan(c->svc->firestore_store, blo, bhi, false, 0U, SIZE_MAX, fsa_collect_kv, &matched);
     if (matched.oom) return fsa_error(&c->r, "INTERNAL", "out of memory");
     if (matched.count > 0U) {
+      femu_slice_t stage_err_msg = femu_slice_from_bytes(NULL, 0U);
       femu_svc_err_t serr = femu_fs_managed_stage_delete(c->svc, project, database, matched.keys, matched.vals,
                                                          matched.count, c->now, c->arena, &staged, &deleted_bytes,
-                                                         &commit_ns);
+                                                         &commit_ns, &stage_err_msg);
       if (serr != FEMU_SVC_OK) {
         bool contention = (serr == FEMU_SVC_ERR_ABORTED || serr == FEMU_SVC_ERR_CONTENTION ||
                            serr == FEMU_SVC_ERR_DEADLOCK);
         const char *code = serr == FEMU_SVC_ERR_RESOURCE_EXHAUSTED ? "RESOURCE_EXHAUSTED"
+                         : serr == FEMU_SVC_ERR_INVALID_ARGUMENT ? "INVALID_ARGUMENT"
                          : contention ? "ABORTED"
                          : "INTERNAL";
-        const char *msg = serr == FEMU_SVC_ERR_RESOURCE_EXHAUSTED ? "event queue exhausted"
+        const char *msg = stage_err_msg.len > 0U ? (const char *)stage_err_msg.ptr
+                        : serr == FEMU_SVC_ERR_RESOURCE_EXHAUSTED ? "event queue exhausted"
+                        : serr == FEMU_SVC_ERR_INVALID_ARGUMENT ? "Transaction too big. Decrease transaction size."
                         : contention ? "Aborted due to cross-transaction contention."
                         : "out of memory";
         return fsa_error(&c->r, code, msg);

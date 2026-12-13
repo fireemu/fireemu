@@ -590,7 +590,8 @@ femu_svc_err_t femu_fs_managed_admit_database(femu_services_t *svc, femu_slice_t
 femu_svc_err_t femu_fs_managed_stage_delete(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
                                             const femu_slice_t *keys, const femu_slice_t *vals, size_t count,
                                             femu_i128_t now, femu_arena_t *arena, femu_cow_btree_t *out_staged,
-                                            uint64_t *out_bytes, femu_i128_t *out_commit_ns);
+                                            uint64_t *out_bytes, femu_i128_t *out_commit_ns,
+                                            femu_slice_t *out_err_msg);
 void femu_fs_managed_commit_delete(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
                                    femu_cow_btree_t *staged, femu_i128_t commit_ns);
 void femu_fs_managed_abort_delete(femu_services_t *svc, femu_cow_btree_t *staged);

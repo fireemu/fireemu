@@ -15008,9 +15008,11 @@ femu_svc_err_t femu_fs_managed_admit_database(femu_services_t *svc, femu_slice_t
 femu_svc_err_t femu_fs_managed_stage_delete(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
                                             const femu_slice_t *keys, const femu_slice_t *vals, size_t count,
                                             femu_i128_t now, femu_arena_t *arena, femu_cow_btree_t *out_staged,
-                                            uint64_t *out_bytes, femu_i128_t *out_commit_ns) {
+                                            uint64_t *out_bytes, femu_i128_t *out_commit_ns,
+                                            femu_slice_t *out_err_msg) {
   *out_bytes = 0ULL;
   if (out_commit_ns != NULL) *out_commit_ns = now;
+  if (out_err_msg != NULL) *out_err_msg = femu_slice_from_bytes(NULL, 0U);
   femu_btree_init(out_staged);
   if (count == 0U || svc->firestore_store == NULL) return FEMU_SVC_OK;
   /* Check pessimistic transaction locks across all doomed documents before staging or emitting triggers. */
@@ -15040,6 +15042,13 @@ femu_svc_err_t femu_fs_managed_stage_delete(femu_services_t *svc, femu_slice_t p
     if (!decoded) {
       femu_fs_managed_abort_delete(svc, out_staged);
       return FEMU_SVC_ERR_OOM;
+    }
+    /* Apply the Commit route delete window check (strict mode enforces transaction-size limit on deletes). */
+    femu_svc_err_t derr = fs_delete_charge(svc, keys[i], &doc.fields_map, FEMU_FS_ROUTE_COMMIT, now, arena);
+    if (derr != FEMU_SVC_OK) {
+      femu_fs_managed_abort_delete(svc, out_staged);
+      if (out_err_msg != NULL && svc->fs_err_detail != NULL) *out_err_msg = femu_slice_from_cstr(svc->fs_err_detail);
+      return derr;
     }
     total_bytes += fs_name_size(keys[i]) + 32ULL + fs_value_size(&doc.fields_map, 0U);
     if (femu_btree_remove(out_staged, keys[i], NULL) != FEMU_STORE_OK) {

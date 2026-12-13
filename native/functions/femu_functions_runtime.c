@@ -294,6 +294,8 @@ struct femu_fn_runtime {
   bool alive[FEMU_FN_MAX_FUNCTIONS];
   uint64_t worker_gen[FEMU_FN_MAX_FUNCTIONS];
   pid_t worker_pgids[FEMU_FN_MAX_FUNCTIONS];
+  pid_t detached_pgids[FEMU_FN_MAX_FUNCTIONS * 2U];
+  size_t detached_pgid_count;
   uint64_t next_blocking_req_id;
   bool shutting_down;
   bool startup_failed;
@@ -877,6 +879,10 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
       rt->worker_pgids[i] = 0;
     }
   }
+  for (size_t i = 0U; i < rt->detached_pgid_count; i++) {
+    if (rt->detached_pgids[i] > 1) (void)kill(-rt->detached_pgids[i], SIGKILL);
+  }
+  rt->detached_pgid_count = 0U;
   rt->worker_pid = -1;
   rt->worker_pgid = -1;
 }
@@ -1855,6 +1861,29 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           rt->startup_failed = true;
           snprintf(rt->startup_err, sizeof(rt->startup_err), "%s", merr[0] ? merr : "invalid manifest");
           rt_stop_worker(rt);
+        }
+      }
+    }
+  } else if (femu_slice_eq(mtype, femu_slice_from_cstr("worker:pid"))) {
+    const femu_json_val_t *jpid = femu_json_object_get(&root, femu_slice_from_cstr("pid"));
+    const femu_json_val_t *alive = femu_json_object_get(&root, femu_slice_from_cstr("alive"));
+    if (jpid && jpid->kind == FEMU_JSON_INT64 && jpid->u.int64_val > 1 && alive && alive->kind == FEMU_JSON_BOOL) {
+      pid_t pgid = (pid_t)jpid->u.int64_val;
+      if (alive->u.bool_val) {
+        bool exists = false;
+        for (size_t i = 0U; i < rt->detached_pgid_count; i++) {
+          if (rt->detached_pgids[i] == pgid) { exists = true; break; }
+        }
+        if (!exists && rt->detached_pgid_count < (sizeof(rt->detached_pgids) / sizeof(rt->detached_pgids[0]))) {
+          rt->detached_pgids[rt->detached_pgid_count++] = pgid;
+        }
+      } else {
+        for (size_t i = 0U; i < rt->detached_pgid_count; i++) {
+          if (rt->detached_pgids[i] == pgid) {
+            rt->detached_pgids[i] = rt->detached_pgids[rt->detached_pgid_count - 1U];
+            rt->detached_pgid_count--;
+            break;
+          }
         }
       }
     }
@@ -3387,6 +3416,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
     if (rt_hdr_ieq(hn, "host") || rt_hdr_ieq(hn, "connection") ||
         rt_hdr_ieq(hn, "content-length") || rt_hdr_ieq(hn, "transfer-encoding") ||
         rt_hdr_ieq(hn, "expect") || rt_hdr_ieq(hn, "x-fireemu-runner-secret") ||
+        rt_hdr_ieq(hn, "x-fireemu-blocking-request-id") ||
         rt_hdr_ieq(hn, "x-fireemu-task-dispatch") ||
         rt_hdr_ieq(hn, "x-fireemu-verified-auth") || rt_hdr_ieq(hn, "x-fireemu-verified-appcheck") ||
         rt_hdr_ieq(hn, "x-callable-context-auth") || rt_hdr_ieq(hn, "x-original-auth")) {
