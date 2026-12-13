@@ -1100,6 +1100,8 @@ typedef struct {
   femu_config_t config;
   bool has_config;
   bool config_discovered;
+  uint8_t *discovered_json;
+  size_t discovered_len;
   bool no_config_discovery;
   char *firestore_rules;
   char *storage_rules;
@@ -1117,6 +1119,7 @@ typedef struct {
 
 static void up_owned_free(up_owned_t *o) {
   if (o->has_config) femu_config_destroy(&o->config);
+  free(o->discovered_json);
   free(o->firestore_rules);
   free(o->storage_rules);
   if (o->storage_targets != NULL) {
@@ -1146,6 +1149,31 @@ static bool trusted_config_owner(uid_t owner) {
   return strtoull(sudo_uid, NULL, 10) == owner;
 }
 
+/* Keep the nearest candidate open. An untrusted file or parent ends the walk. */
+FILE *femu_discover_firebase(char *path, char *base, size_t cap) {
+  struct stat st;
+  if (cap < sizeof("firebase.json") || stat(".", &st) || (st.st_mode & S_IWOTH)) return NULL;
+  strcpy(path, "firebase.json");
+  strcpy(base, ".");
+  for (;;) {
+    FILE *fp = open_config_candidate(path, &st);
+    if (fp) {
+      if (trusted_config_owner(st.st_uid) && !(st.st_mode & S_IWOTH)) return fp;
+      fprintf(stderr, "warning: config discovery skipped %s because its owner or permissions are untrusted\n", path);
+      fclose(fp);
+      return NULL;
+    }
+    if (*base == '.' && !getcwd(base, cap)) return NULL;
+    if (!strcmp(base, "/")) return NULL;
+    char *slash = strrchr(base, '/');
+    if (!slash) return NULL;
+    slash[slash == base ? 1 : 0] = 0;
+    if (stat(base, &st) || !S_ISDIR(st.st_mode) || !trusted_config_owner(st.st_uid) || (st.st_mode & S_IWOTH))
+      return NULL;
+    if ((size_t)snprintf(path, cap, "%s%sfirebase.json", base, slash == base ? "" : "/") >= cap) return NULL;
+  }
+}
+
 /* Judge and read the same open file, even when the candidate is a symlink. */
 static bool discover_up_config(const char **path, up_owned_t *o) {
   struct stat dir, toml_stat, json_stat;
@@ -1159,6 +1187,9 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
   }
   FILE *toml = open_config_candidate("fireemu.toml", &toml_stat);
   FILE *json = open_config_candidate("fireemu.json", &json_stat);
+  bool firebase = !toml && !json;
+  char base[FEMU_FIREBASE_JSON_MAX_PATH];
+  if (firebase) json = femu_discover_firebase(o->firebase_json_path, base, sizeof(base));
   if (!toml && !json) return true;
   if (toml && json) {
     fclose(toml);
@@ -1168,26 +1199,35 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
   }
   FILE *fp = toml ? toml : json;
   const struct stat *st = toml ? &toml_stat : &json_stat;
-  const char *name = toml ? "fireemu.toml" : "fireemu.json";
-  if (!trusted_config_owner(st->st_uid) || (st->st_mode & S_IWOTH)) {
+  const char *name = firebase ? o->firebase_json_path : toml ? "fireemu.toml" : "fireemu.json";
+  if (!firebase && (!trusted_config_owner(st->st_uid) || (st->st_mode & S_IWOTH))) {
     fprintf(stderr, "warning: config discovery skipped %s because its owner or permissions are untrusted\n", name);
     fclose(fp);
     return true;
   }
-  size_t cap = (size_t)FEMU_CONFIG_MAX_BYTES + 1;
+  size_t cap = (firebase ? FEMU_FIREBASE_JSON_MAX_BYTES : FEMU_CONFIG_MAX_BYTES) + 1;
   uint8_t *data = malloc(cap);
   char err[512] = "out of memory";
   bool ok = false;
   if (data) {
     size_t n = fread(data, 1, cap, fp);
     if (ferror(fp)) snprintf(err, sizeof err, "cannot read: I/O error");
-    else ok = femu_config_parse(femu_slice_from_bytes(data, n), toml != NULL, name, &o->config,
+    else if (firebase) {
+      ok = femu_firebase_json_parse(femu_slice_from_bytes(data, n), name, base, &o->firebase_json,
+                                    print_config_note, (void *)(uintptr_t)name, err, sizeof err);
+      if (ok) {
+        o->discovered_json = data;
+        o->discovered_len = n;
+        o->config_discovered = true;
+        data = NULL;
+      }
+    } else ok = femu_config_parse(femu_slice_from_bytes(data, n), toml != NULL, name, &o->config,
                                 print_config_note, (void *)(uintptr_t)name, err, sizeof err);
   }
   free(data);
   fclose(fp);
   if (!ok) fprintf(stderr, "error: %s: %s\n", name, err);
-  else *path = name;
+  else if (!firebase) *path = name;
   return ok;
 }
 
@@ -1198,6 +1238,10 @@ static bool apply_up_config(femu_server_config_t *cfg, up_owned_t *o) {
   const femu_config_t *c = &o->config;
   if (c->has_http_port) cfg->http_port = c->http_port;
   if (c->has_firestore_port) cfg->firestore_port = c->firestore_port;
+  if (c->has_hosting_port) {
+    cfg->hosting_port = c->hosting_port;
+    cfg->hosting_port_explicit = true;
+  }
   if (c->has_functions_port) cfg->functions_port = c->functions_port;
   if (c->has_storage_port) {
     cfg->storage_port_enabled = true;
@@ -1259,8 +1303,8 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
     fprintf(stderr, "error: %s: the path is too long\n", path);
     return false;
   }
-  memcpy(o->firebase_json_path, path, strlen(path) + 1U);
-  if (!femu_firebase_json_load_network(o->firebase_json_path, o->config.allow_non_loopback_hosts, &o->firebase_json, print_config_note,
+  if (!o->discovered_json) memcpy(o->firebase_json_path, path, strlen(path) + 1U);
+  if (!o->discovered_json && !femu_firebase_json_load_network(o->firebase_json_path, o->config.allow_non_loopback_hosts, &o->firebase_json, print_config_note,
                                (void *)(uintptr_t)o->firebase_json_path, err, sizeof(err))) {
     fprintf(stderr, "error: %s\n", err);
     return false;
@@ -1270,6 +1314,8 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
   cfg->hosts = fb->hosts;
   cfg->http_port = femu_config_overlay_port(cfg->http_port, fb->has_http_port, fb->http_port);
   cfg->firestore_port = femu_config_overlay_port(cfg->firestore_port, fb->has_firestore_port, fb->firestore_port);
+  if (fb->has_hosting_port) cfg->hosting_port_explicit = true;
+  cfg->hosting_port = femu_config_overlay_port(cfg->hosting_port, fb->has_hosting_port, fb->hosting_port);
   cfg->functions_port = femu_config_overlay_port(cfg->functions_port, fb->has_functions_port, fb->functions_port);
   femu_profile_kind_t kind = cfg->profile != NULL ? cfg->profile->kind : FEMU_PROFILE_EMULATOR;
   if (!femu_firebase_json_check_profile(&o->firebase_json, kind, err, sizeof(err))) {
@@ -1486,6 +1532,7 @@ static int cmd_up(int argc, char **argv) {
   cfg.functions_date_configured = true;
   cfg.http_port = FEMU_SERVER_DEFAULT_HTTP_PORT;
   cfg.firestore_port = FEMU_SERVER_DEFAULT_FIRESTORE_PORT;
+  cfg.hosting_port = 5000U;
   cfg.functions_port = FEMU_SERVER_DEFAULT_FUNCTIONS_PORT;
   const char *requested_project = NULL;
   femu_product_selection_t selection;
@@ -1553,7 +1600,8 @@ static int cmd_up(int argc, char **argv) {
   }
   {
     char referenced[FEMU_FIREBASE_JSON_MAX_PATH];
-    const char *firebase_json = firebase_json_flag;
+    const char *firebase_json = owned.discovered_json ? owned.firebase_json_path : firebase_json_flag;
+    cfg.hosting_document = femu_slice_from_bytes(owned.discovered_json, owned.discovered_len);
     if (firebase_json == NULL && config_path != NULL && owned.config.firebase_json[0] != '\0') {
       if (!femu_firebase_json_join(config_path, owned.config.firebase_json, referenced, sizeof(referenced))) {
         fprintf(stderr, "error: %s: firebaseJson: the path is too long\n", config_path);
@@ -1568,6 +1616,11 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
+  cfg.logging_port = owned.config.has_logging_port ? owned.config.logging_port : 4500;
+  cfg.logging_pinned = owned.config.has_logging_port || owned.firebase_json.has_logging;
+  cfg.logging_host = owned.firebase_json.logging_host;
+  if (owned.firebase_json.has_logging_port) cfg.logging_port = owned.firebase_json.logging_port;
+  cfg.logging_enabled = cfg.logging_port != 0;
   for (int i = 2; i < argc; i++) {
     size_t product_id = 0U;
     while (product_id < (size_t)FEMU_PRODUCT_COUNT && strcmp(argv[i], k_product_port_flags[product_id]) != 0) {
@@ -1583,7 +1636,7 @@ static int cmd_up(int argc, char **argv) {
       free(appcheck_config);
       return 2;
     } else if (strcmp(argv[i], "--firestore-port") == 0 || strcmp(argv[i], "--http-port") == 0 ||
-               strcmp(argv[i], "--auth-port") == 0 || strcmp(argv[i], "--functions-port") == 0 ||
+               strcmp(argv[i], "--auth-port") == 0 || strcmp(argv[i], "--functions-port") == 0 || strcmp(argv[i], "--hosting-port") == 0 ||
                strcmp(argv[i], "--storage-port") == 0) {
       const char *option = argv[i];
       const char *digits = i + 1 < argc ? argv[++i] : "";
@@ -1598,6 +1651,10 @@ static int cmd_up(int argc, char **argv) {
         storage_flag_given = true;
         storage_flag_port = port;
       } else if (strcmp(option, "--firestore-port") == 0) cfg.firestore_port = port;
+      else if (strcmp(option, "--hosting-port") == 0) {
+        cfg.hosting_port = port;
+        cfg.hosting_port_explicit = true;
+      }
       else if (strcmp(option, "--functions-port") == 0) cfg.functions_port = port;
       else cfg.http_port = port;
     } else if (product_id < (size_t)FEMU_PRODUCT_COUNT && i + 1 < argc) {
@@ -1640,6 +1697,17 @@ static int cmd_up(int argc, char **argv) {
         return 2;
       }
       cfg.appcheck_config_json = appcheck_config;
+    } else if (strcmp(argv[i], "--logging-port") == 0) {
+      bool automatic = i + 1 < argc && !strcmp(argv[i + 1], "auto");
+      cfg.logging_port = 0;
+      if (++i == argc || (!automatic && !femu_cli_parse_port(argv[i], &cfg.logging_port))) {
+        fprintf(stderr, "femu_cli up: --logging-port must be a port from 0 to 65535 or auto\n");
+        free(appcheck_config);
+        up_owned_free(&owned);
+        return 2;
+      }
+      cfg.logging_enabled = automatic || cfg.logging_port;
+      cfg.logging_pinned = true;
     } else if (strcmp(argv[i], "--hub-port") == 0) {
       has_hub_port_flag = true;
       hub_auto = i + 1 < argc && strcmp(argv[i + 1], "auto") == 0;
@@ -1696,7 +1764,9 @@ static int cmd_up(int argc, char **argv) {
   for (size_t i = 0U; i < FEMU_PRODUCT_COUNT; i++) {
     if (selection.named[i]) cfg.extended_appcheck_clock = false;
   }
-  if (selection.hosting) {
+  if ((!selection.given || selection.hosting) && owned.firebase_json.has_hosting)
+    cfg.hosting_config = owned.firebase_json_path;
+  if (selection.hosting && !cfg.hosting_config) {
     fprintf(stderr, "error: --only hosting requires hosting.public in firebase.json\n");
     free(appcheck_config);
     up_owned_free(&owned);
@@ -1772,7 +1842,7 @@ static int cmd_up(int argc, char **argv) {
     for (size_t id = 0U; id < (size_t)FEMU_PRODUCT_COUNT; id++) {
       if (product_flag_given[id]) femu_product_port_request_set(&requests[id], true, product_flag_port[id]);
     }
-    bool primary = selection.appcheck_targets != 0U || selection.named[FEMU_PRODUCT_DATABASE] || selection.named[FEMU_PRODUCT_PUBSUB];
+    bool primary = cfg.hosting_config != NULL || selection.appcheck_targets != 0U || selection.named[FEMU_PRODUCT_DATABASE] || selection.named[FEMU_PRODUCT_PUBSUB];
     if (!femu_only_startable(primary, selection.named[FEMU_PRODUCT_TASKS], requests[FEMU_PRODUCT_TASKS].configured)) {
       fprintf(stderr, "error: No emulators to start: Eventarc and Cloud Tasks are support emulators and a standalone --only selection must name a configured emulators.eventarc or emulators.tasks entry\n");
       free(appcheck_config);
@@ -1980,6 +2050,15 @@ static int cmd_up(int argc, char **argv) {
   }
   if (!log_quiet && femu_ui_bound_port(&srv) != 0U) {
     fprintf(stderr, "Emulator UI: http://127.0.0.1:%u/ui/\n", (unsigned)femu_ui_bound_port(&srv));
+  }
+  if (!log_quiet) {
+    if (*srv.logging_addr)
+      printf("  logging (WS):     %s   FIREBASE_LOGGING_EMULATOR_HOST=%s   (EmulatorLog stream)\n", srv.logging_addr, srv.logging_addr);
+    else if (!cfg.logging_enabled)
+      puts("  logging:          disabled (emulators.logging / daemon.loggingPort / --logging-port set to 0)");
+    else
+      printf("  logging:          disabled (cannot bind 127.0.0.1:%u; choose one with --logging-port <n>)\n", (unsigned)cfg.logging_port);
+    fflush(stdout);
   }
   int rc = femu_server_run(&srv);
   if (rc == 0 && export_dir != NULL) {

@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include "femu_hub.h"
+#include "femu_hosting.h"
 #include "femu_hub_policy.h"
 #include "femu_crypto.h"
 #include "femu_functions_runtime.h"
@@ -115,10 +116,21 @@ static void running(const femu_server_t *srv, femu_ps_buf_t *out) {
   emulator(out, "firestore", h->firestore, srv->bound_firestore_port);
   if (!srv->auth_disabled) emulator(out, "auth", h->auth, srv->bound_http_port);
   emulator(out, "storage", h->storage, srv->bound_storage_port);
+  emulator(out, "hosting", h->hosting, srv->bound_hosting_port);
+  if (srv->hosting && srv->hosting->count > 1 && !out->failed) {
+    out->len--; /* Append to the Hosting object before its closing brace. */
+    femu_ps_buf_str(out, ",\"reservedPorts\":[");
+    for (size_t i = 1; i < srv->hosting->count; i++) {
+      if (i != 1) femu_ps_buf_str(out, ",");
+      femu_ps_buf_u64(out, srv->hosting->sites[i].port);
+    }
+    femu_ps_buf_str(out, "]}");
+  }
   emulator(out, "functions", h->functions, srv->bound_functions_port);
   emulator(out, "database", h->database, srv->bound_product_port[FEMU_PRODUCT_DATABASE]);
   emulator(out, "pubsub", h->pubsub, srv->bound_product_port[FEMU_PRODUCT_PUBSUB]);
   emulator(out, "tasks", h->tasks, srv->bound_product_port[FEMU_PRODUCT_TASKS]);
+  emulator(out, "logging", srv->logging_addr[0] == '[' ? "::1" : "127.0.0.1", srv->bound_logging_port);
   emulator(out, "ui", "", femu_ui_bound_port(srv));
   emulator(out, "hub", h->hub, srv->bound_product_port[FEMU_HUB_SLOT]);
   femu_ps_buf_str(out, "}");

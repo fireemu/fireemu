@@ -399,6 +399,7 @@ typedef struct {
   uint8_t observed_limit_warnings[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
   uint8_t observed_limit_warning_count;
   femu_cow_btree_t *firestore_store; /* Borrows `srv->store` (or standalone tree) */
+  struct femu_log_bus *logging;
   bool auth_log_action_codes_active; /* True when `auth.logActionCodes` is enabled and `--log-verbosity` is not quiet. */
   bool rules_denial_log_active;      /* True when `rules.denialLog` is `"summary"` and `--log-verbosity` is not quiet. */
   bool auth_clock_frozen;            /* True when daemon clock is frozen (totpCodes.clockRunning = false). */

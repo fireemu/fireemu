@@ -1,0 +1,5 @@
+Host	Origin	Upgrade
+localhost	absent	websocket
+localhost	local	websocket
+foreign	local	websocket
+localhost	foreign	websocket

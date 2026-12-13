@@ -1,0 +1,3 @@
+Namespace: firebase, firebase-server
+Validate: true, false
+Match: wildcard, exact, stale, missing

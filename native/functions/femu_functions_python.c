@@ -104,7 +104,7 @@ static bool run_probe(const char *source, const char *python, const char *displa
       } while (reaped < 0 && errno == EINTR);
       if (reaped != child) break;
       int code;
-      if (WIFEXITED(*status) && WEXITSTATUS(*status) == 127 && read(failure[0], &code, sizeof code) == sizeof code)
+      if (read(failure[0], &code, sizeof code) == sizeof code)
         snprintf(error, cap, "cannot run %s: %s (os error %d)", display, strerror(code), code);
       else ok = true;
       break;

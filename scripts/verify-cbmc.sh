@@ -149,6 +149,7 @@ BTREE_SNAP_ARGS="--object-bits 12 --unwindset upsert_cow_rec:1,remove_cow_rec:1,
 STORAGE_CAPTURE_ARGS="--drop-unused-functions --slice-formula --max-field-sensitivity-array-size 8 --symex-cache-dereferences --object-bits 12 --unwind 4 --unwindset remove_cow_rec:1,node_release.0:3,node_release.1:2,femu_btree_range_scan.0:1,femu_btree_range_scan.2:3,advance_forward_leaf.0:1,advance_forward_leaf.1:2,segment_after.0:8,femu_btree_key_prefix_be64.0:9,strlen.0:7"
 
 # Start proofs with a measured median of at least one minute first. Keep the same solver and bounds for each entry.
+harness verification/cbmc/verify_remote_config.c proof_remote_config_slot 0 "" "--unwind 2"
 harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_version 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:36"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_remove_rebalance 0 "" \
   "--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2 --unwind 4"
@@ -220,6 +221,7 @@ harness verification/cbmc/verify_re2_cel.c proof_cel_kleene_and_budget 0 "" "--o
 harness verification/cbmc/verify_tx_agg.c proof_tx_agg_and_pal_kernels 0 "" "--object-bits 12 --unwind 4"
 harness verification/cbmc/verify_functions_storage_endpoint.c proof_functions_storage_endpoint 0 "" "--unwind 3 --unsigned-overflow-check"
 harness verification/cbmc/verify_ui_service_selection.c proof_ui_service_selection 0 "-Inative/ui" "--unwind 1"
+harness verification/cbmc/verify_hosting.c proof_hosting 0 "-Inative/hosting" "--unwind 1"
 harness verification/cbmc/verify_hub_policy.c proof_hub_policy 0 "-Inative/io" "--unwind 1"
 harness verification/cbmc/verify_ui_index.c proof_ui_index 0 "-Inative/ui" "--unwind 1"
 harness verification/cbmc/verify_ui_console.c proof_ui_console 0 "-Inative/ui" "--unwind 1"
@@ -358,6 +360,7 @@ harness verification/cbmc/verify_functions.c proof_functions_task_retry_ignores_
 harness verification/cbmc/verify_functions.c proof_functions_task_pending_retry_expires 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_backoff 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 8"
 harness verification/cbmc/verify_functions.c proof_functions_task_deadline_ms 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 24"
+harness verification/cbmc/verify_logging.c proof_logging 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_ws.c proof_ws_unmask_and_encode 0 "" "--object-bits 12 --unwind 17"
 harness verification/cbmc/verify_ws.c proof_ws_decode_frame 0 "" "--object-bits 12 --unwind 17"
 # Realtime Database keys: the UTF-16 order, integer keys against the reference's algorithm, and the key order.

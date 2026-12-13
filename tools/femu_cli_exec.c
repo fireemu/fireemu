@@ -73,6 +73,8 @@ typedef struct {
   femu_python_env_t python;
   bool is_python;
   char *function_error;
+  const char *hosting_error;
+  char discovered_firebase[FEMU_FIREBASE_JSON_MAX_PATH];
   femu_runner_location_t runner;
   femu_node_location_t node;
 } execution;
@@ -161,7 +163,6 @@ static int parse(execution *x, int argc, char **argv) {
           snprintf(x->numeric[service], sizeof(x->numeric[service]), "%u", (unsigned)port);
           x->port[service] = x->numeric[service];
         } else x->port[service] = value;
-        if (service == LOGGING) continue;
       } else if (!strcmp(arg, "--only")) {
         femu_product_selection_t selection;
         if (!femu_product_selection_cli(value, &selection, "error: ")) return 2;
@@ -221,12 +222,13 @@ static bool discover(execution *x, const char **config, const char **firebase) {
     fprintf(stderr, "error: both fireemu.toml and fireemu.json exist; remove one or select a file with --config\n");
     return false;
   }
+  char base[FEMU_FIREBASE_JSON_MAX_PATH];
   FILE *f = toml ? toml : json;
   if (f) *config = toml ? "fireemu.toml" : "fireemu.json";
   else {
-    f = candidate("firebase.json");
+    f = femu_discover_firebase(x->discovered_firebase, base, sizeof(base));
     if (!f) return true;
-    *firebase = "firebase.json";
+    *firebase = x->discovered_firebase;
   }
   const char *name = *config ? *config : *firebase;
   size_t cap = (*config ? FEMU_CONFIG_MAX_BYTES : FEMU_FIREBASE_JSON_MAX_BYTES) + 1U;
@@ -238,7 +240,7 @@ static bool discover(execution *x, const char **config, const char **firebase) {
     femu_slice_t input = femu_slice_from_bytes(data, n);
     if (!ferror(f)) ok = *config ?
       femu_config_parse(input, toml != NULL, name, &x->cfg, NULL, NULL, error, sizeof(error)) :
-      femu_firebase_json_parse(input, name, ".", x->fb, NULL, NULL, error, sizeof(error));
+      femu_firebase_json_parse(input, name, base, x->fb, NULL, NULL, error, sizeof(error));
     free(data);
   }
   fclose(f);
@@ -295,10 +297,6 @@ static int load_configuration(execution *x) {
   snprintf(x->description, sizeof(x->description), "%s%s%s%s%s", config ? config : "",
            config ? (implicit ? found : " (--config)") : "", config && firebase ? "; " : "",
            firebase ? firebase : "", firebase ? how : extra);
-  if (implicit && firebase && !config && !x->plan) {
-    x->up[x->count++] = "--firebase-json";
-    x->up[x->count++] = "firebase.json";
-  }
   bool targeted = fb->storage_count && *fb->storage[0].target;
   femu_storage_targets_t *targets = targeted ? calloc(1, sizeof(*targets)) : NULL;
   if (targeted && !targets) return 1;
@@ -323,6 +321,7 @@ static bool resolve(execution *x) {
   APPLY_PORT(AUTH, http_port);
   APPLY_PORT(STORAGE, storage_port);
   APPLY_PORT(FUNCTIONS, functions_port);
+  APPLY_PORT(HOSTING, hosting_port);
   APPLY_PORT(PUBSUB, pubsub_port);
   APPLY_PORT(DATABASE, database_port);
   APPLY_PORT(TASKS, tasks_port);
@@ -331,6 +330,11 @@ static bool resolve(execution *x) {
   femu_product_selection_t sel;
   femu_product_selection_parse(x->only, &sel, NULL, 0);
   unsigned mask = sel.appcheck_targets;
+  bool hosting = sel.hosting || (!sel.given && fb->has_hosting);
+  if (hosting && !fb->valid_hosting_public)
+    x->hosting_error = sel.hosting ? "--only hosting requires hosting.public in firebase.json"
+                                   : "hosting.public must be a non-empty string for each site in firebase.json";
+  x->started[HOSTING] = hosting && fb->valid_hosting_public;
   x->started[FS] = mask & FEMU_APPCHECK_TARGET_FIRESTORE;
   x->started[AUTH] = mask & FEMU_APPCHECK_TARGET_AUTH;
   x->started[STORAGE] = mask & FEMU_APPCHECK_TARGET_STORAGE;
@@ -372,11 +376,12 @@ static bool resolve(execution *x) {
   if (!x->port[LOGGING]) x->note[LOGGING] = "best effort unless the port was asked for";
   for (int i = 0; i < DATACONNECT; ++i) {
     if (x->started[i]) x->reason[i] = NULL;
+    else if (i == HOSTING && sel.hosting) continue;
     else if (i < HUB && i != EVENTARC && i != TASKS && x->only &&
              !(i == APPCHECK && (mask & FEMU_APPCHECK_TARGET_APPCHECK))) x->reason[i] = "not in --only";
     if (i == APPCHECK || (i >= HUB && !x->started[i])) continue;
     unsigned p = x->port[i] ? (unsigned)strtoul(x->port[i], NULL, 10) : defaults[i];
-    const char *host = i == HUB && *fb->hosts.hub ? fb->hosts.hub : "127.0.0.1";
+    const char *host = i == HOSTING && *fb->hosts.hosting ? fb->hosts.hosting : i == HUB && *fb->hosts.hub ? fb->hosts.hub : "127.0.0.1";
     snprintf(x->address[i], sizeof(x->address[i]), strchr(host, ':') ? "[%s]:%u" : "%s:%u", host, p);
     if (x->started[i] && !p && (i < HUB || i == UI)) x->note[i] = "a free port is chosen at start";
   }
@@ -1073,6 +1078,7 @@ static void plan_json(const execution *x, const char *cwd) {
   end(w, ']');
   environment(w, x);
   begin(w, "errors", '[');
+  if (x->hosting_error) string(w, NULL, x->hosting_error);
   if (x->function_error) string(w, NULL, x->function_error);
   if (x->import_error) string(w, NULL, x->import_error);
   if (*x->denial) string(w, NULL, x->denial);
@@ -1224,6 +1230,7 @@ static void plan_text(const execution *x, const char *cwd) {
            source, !strcmp(source, "default") && !x->cfg.profile.production_exact ? " relaxed" : "");
   }
   for (size_t i = 0; i < ROUTES; ++i) if (x->warnings[i]) printf("\nwarning: %s\n", x->warnings[i]);
+  if (x->hosting_error) printf("\nerror: %s\n", x->hosting_error);
   if (x->function_error) printf("\nerror: %s\n", x->function_error);
   if (x->import_error) printf("\nerror: %s\n", x->import_error);
   if (*x->denial) printf("\nerror: %s\n", x->denial);
@@ -1290,6 +1297,7 @@ static int execute(execution *x) {
     if (x->json) plan_json(x, cwd);
     else plan_text(x, cwd);
     free(cwd);
+    if (x->hosting_error) fprintf(stderr, "error: %s\n", x->hosting_error);
     if (x->function_error) fprintf(stderr, "error: %s\n", x->function_error);
     if (x->import_error) fprintf(stderr, "error: %s\n", x->import_error);
   }
@@ -1297,7 +1305,7 @@ static int execute(execution *x) {
     fprintf(stderr, "error: %s\n", x->denial);
     return 1;
   }
-  if (x->plan) return x->import_error || x->function_error ? 1 : 0;
+  if (x->plan) return x->hosting_error || x->import_error || x->function_error ? 1 : 0;
   if (!x->quiet) {
     for (size_t i = 0; i < ROUTES; ++i)
       if (x->warnings[i] && !x->started[routes[i].service]) fprintf(stderr, "warning: %s\n", x->warnings[i]);

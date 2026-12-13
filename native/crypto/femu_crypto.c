@@ -717,21 +717,42 @@ static void md5_compress_block(uint32_t state[4], const uint8_t block[64]) {
   state[3] += d;
 }
 
-void femu_md5(femu_slice_t data, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]) {
-  uint32_t state[4] = {0x67452301U, 0xefcdab89U, 0x98badcfeU, 0x10325476U};
-  size_t len = data.ptr == NULL ? 0U : data.len;
-  size_t pos = 0U;
-  while (len - pos >= 64U) {
-    md5_compress_block(state, data.ptr + pos);
-    pos += 64U;
+void femu_md5_init(femu_md5_ctx_t *ctx) {
+  *ctx = (femu_md5_ctx_t){.state = {0x67452301U, 0xefcdab89U, 0x98badcfeU, 0x10325476U}};
+}
+
+void femu_md5_update(femu_md5_ctx_t *ctx, const uint8_t *data, size_t len) {
+  size_t used = ctx->len % 64U;
+  ctx->len += len;
+  while (len) {
+    if (!used && len >= 64U) {
+      md5_compress_block(ctx->state, data);
+      data += 64U;
+      len -= 64U;
+      continue;
+    }
+    size_t n = len < 64U - used ? len : 64U - used;
+    memcpy(ctx->block + used, data, n);
+    used += n;
+    data += n;
+    len -= n;
+    if (used == 64U) {
+      md5_compress_block(ctx->state, ctx->block);
+      used = 0;
+    }
   }
+}
+
+void femu_md5_final(femu_md5_ctx_t *ctx, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]) {
+  uint32_t *state = ctx->state;
+  uint64_t len = ctx->len;
   /* The tail, the 0x80 marker and the 64-bit little-endian bit length take one block when
    * the tail is at most 55 bytes, two otherwise. */
   uint8_t tail[128];
-  size_t rest = len - pos;
+  size_t rest = len % 64U;
   memset(tail, 0, sizeof(tail));
   if (rest > 0U) {
-    memcpy(tail, data.ptr + pos, rest);
+    memcpy(tail, ctx->block, rest);
   }
   tail[rest] = 0x80U;
   size_t tail_len = rest < 56U ? 64U : 128U;
@@ -749,6 +770,13 @@ void femu_md5(femu_slice_t data, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]) {
     out_digest[i * 4U + 2U] = (uint8_t)(state[i] >> 16U);
     out_digest[i * 4U + 3U] = (uint8_t)(state[i] >> 24U);
   }
+}
+
+void femu_md5(femu_slice_t data, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]) {
+  femu_md5_ctx_t ctx;
+  femu_md5_init(&ctx);
+  if (data.ptr) femu_md5_update(&ctx, data.ptr, data.len);
+  femu_md5_final(&ctx, out_digest);
 }
 
 /* --- The TOTP Second Factor: FIPS 180-4 SHA-1, RFC 2104 HMAC-SHA1, RFC 4226 HOTP, RFC 4648 Base32 --- */

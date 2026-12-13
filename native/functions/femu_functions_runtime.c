@@ -30,6 +30,7 @@
 #include "femu_functions_task_route.h"
 #include "femu_functions_runtime.h"
 #include "femu_functions_worker_logs.h"
+#include "femu_logging_emulator.h"
 #include "femu_functions_ui_history.h"
 #include "femu_functions_activity.h"
 #include "femu_functions_event_trace.h"
@@ -154,6 +155,9 @@ typedef struct {
   bool client_keep_alive;
   bool req_is_head;
   femu_conn_t *client_conn;
+  femu_fn_send_head_t send_head;
+  char *rewrite_path;
+  bool rewrite_options;
   char client_origin[256];
   size_t client_origin_len;
   char function_name[128];
@@ -536,9 +540,12 @@ static femu_i128_t rt_mono_ns(void) {
   return femu_i128_from_sec_nanos((int64_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
 }
 
+static int64_t rt_log_ms(const femu_fn_runtime_t *rt) {
+  return (int64_t)(femu_i128_to_native(femu_vclock_sample(&rt->srv->clock, rt_mono_ns())) / 1000000);
+}
+
 static uint64_t rt_now_virtual_ms(const femu_fn_runtime_t *rt) {
-  femu_i128_t now = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
-  return femu_fn_clock_outbox_ms(rt_i128_to_epoch_ms(now));
+  return femu_fn_clock_outbox_ms(rt_i128_to_epoch_ms(femu_vclock_sample(&rt->srv->clock, rt_mono_ns())));
 }
 
 static uint64_t rt_task_now_ms(const femu_fn_runtime_t *rt) {
@@ -829,6 +836,7 @@ static void rt_proxy_close_slot(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px)
   }
   rt_python_release(rt, &px->lease);
   free(px->req_buf);
+  free(px->rewrite_path);
   free(px->resp_buf);
   memset(px, 0, sizeof(*px));
   px->fd = -1;
@@ -951,7 +959,7 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
 
 static bool rt_daemon_route(const char *key) {
   static const char *const k_daemon_routes[] = {
-      "FIREEMU_APP_CHECK_EMULATOR_HOST", "FIREEMU_APP_CHECK_JWKS_URL", "FIREEMU_APP_CHECK_ADMIN",
+      "FIREBASE_LOGGING_EMULATOR_HOST", "FIREEMU_APP_CHECK_EMULATOR_HOST", "FIREEMU_APP_CHECK_JWKS_URL", "FIREEMU_APP_CHECK_ADMIN",
       "FIREEMU_AUTH_BLOCKING_JWKS", "FIREEMU_HTTP_PROFILE", "CLOUD_TASKS_EMULATOR_HOST", "FIREEMU_DATE_MODE",
   };
   for (size_t i = 0; i < sizeof k_daemon_routes / sizeof *k_daemon_routes; ++i)
@@ -1188,6 +1196,8 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     }
   }
 
+  if (*rt->srv->logging_addr)
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_LOGGING_EMULATOR_HOST=%s", rt->srv->logging_addr);
   for (size_t i = 0U; i < n_fixed; i++) {
     envp[ecnt++] = strdup(fixed_vars[i]);
   }
@@ -2204,15 +2214,31 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     const femu_json_val_t *fields = femu_json_object_get(&root, femu_slice_from_cstr("fields"));
     femu_slice_t fields_json = femu_slice_from_cstr("{}");
     if (fields != NULL && fields->kind == FEMU_JSON_OBJECT) {
-      (void)femu_json_write(fields, &arena, &fields_json);
+      if (femu_json_write(fields, &arena, &fields_json) != FEMU_JSON_OK) fields_json.len = SIZE_MAX;
     }
-    femu_worker_logs_structured(rt_current_worker_log_input(rt),
-        level != NULL && level->kind == FEMU_JSON_STRING ? level->u.str_val :
+    const femu_json_val_t *user = femu_json_object_get(&root, femu_slice_from_cstr("user"));
+    char display[32];
+    const char *severity = sev;
+    if (level && level->kind == FEMU_JSON_STRING && level->u.str_val.len < sizeof(display)) {
+      memcpy(display, level->u.str_val.ptr, level->u.str_val.len);
+      display[level->u.str_val.len] = 0;
+      severity = display;
+    }
+    if (fields && fields->kind != FEMU_JSON_OBJECT) fields = NULL;
+    femu_slice_t marker = femu_worker_logs_structured(rt_current_worker_log_input(rt),
         jlev != NULL && jlev->kind == FEMU_JSON_STRING ? jlev->u.str_val : femu_slice_from_cstr("info"),
         femu_slice_from_bytes((const uint8_t *)mptr, mlen),
         jfn != NULL && jfn->kind == FEMU_JSON_STRING ? jfn->u.str_val : (femu_slice_t){0},
         jinv != NULL && jinv->kind == FEMU_JSON_STRING ? jinv->u.str_val : (femu_slice_t){0},
         fields_json.len);
+    if (marker.ptr) {
+      femu_log_publish(rt->srv->services.logging, &(femu_log_input_t){
+          "warning", marker, rt_log_ms(rt), "functions", NULL, false, NULL});
+    } else {
+      femu_log_publish(rt->srv->services.logging, &(femu_log_input_t){
+          severity, femu_slice_from_bytes((const uint8_t *)mptr, mlen), rt_log_ms(rt),
+          "functions", *fn_name ? fn_name : NULL, user && user->kind == FEMU_JSON_BOOL && user->u.bool_val, fields});
+    }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("result"))) {
     const femu_json_val_t *jinv = femu_json_object_get(&root, femu_slice_from_cstr("invocationId"));
     const femu_json_val_t *jok = femu_json_object_get(&root, femu_slice_from_cstr("ok"));
@@ -2286,6 +2312,19 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
 static bool rt_is_stopping(const femu_fn_runtime_t *rt) {
   return !rt || rt->shutting_down || (rt->srv && rt->srv->stop_requested);
 }
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+void femu_fn_test_log_frame(femu_server_t *srv, femu_slice_t frame) {
+  femu_fn_runtime_t *rt = calloc(1, sizeof(*rt));
+  if (!rt) return;
+  rt->srv = srv;
+  femu_fn_outbox_init(&rt->outbox);
+  rt_handle_worker_frame(rt, frame.ptr, frame.len);
+  femu_worker_logs_destroy(&rt->starting_worker_logs);
+  femu_fn_outbox_destroy(&rt->outbox);
+  free(rt);
+}
+#endif
 
 static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *reason) {
   uint64_t now_v_ms = rt_now_virtual_ms(rt);
@@ -2407,6 +2446,21 @@ static void rt_on_stdout_readable(femu_fn_runtime_t *rt) {
   }
 }
 
+/* Reuse the worker log decoder's UTF-8 repair and truncation rules. */
+static void rt_publish_stderr(femu_fn_runtime_t *rt, const char *bytes, size_t n) {
+  femu_worker_logs_t *logs = rt_current_worker_log_input(rt);
+  uint64_t start = logs->next_cursor;
+  if (n) femu_worker_logs_stderr(logs, bytes, n);
+  else femu_worker_logs_stderr_eof(logs);
+  uint64_t added = logs->next_cursor - start;
+  size_t count = added < logs->count ? (size_t)added : logs->count;
+  for (size_t i = logs->count - count; i < logs->count; i++) {
+    const femu_worker_log_record_t *line = femu_worker_logs_at(logs, i);
+    femu_log_publish(rt->srv->services.logging, &(femu_log_input_t){
+        "info", line->display, rt_log_ms(rt), "functions", NULL, false, NULL});
+  }
+}
+
 static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
   char buf[4096];
   for (int iter = 0; iter < 8 && rt->stderr_fd >= 0; iter++) {
@@ -2419,7 +2473,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       return;
     }
     if (r == 0) {
-      femu_worker_logs_stderr_eof(rt_current_worker_log_input(rt));
+      rt_publish_stderr(rt, NULL, 0);
       if (rt->stderr_len > 0U) {
         if (rt->startup_err[0] == '\0') {
           snprintf(rt->startup_err, sizeof(rt->startup_err), "%.*s", (int)rt->stderr_len, rt->stderr_line);
@@ -2432,7 +2486,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       femu_fd_close_safe(&rt->stderr_fd);
       return;
     }
-    femu_worker_logs_stderr(rt_current_worker_log_input(rt), buf, (size_t)r);
+    rt_publish_stderr(rt, buf, (size_t)r);
     for (ssize_t i = 0; i < r; i++) {
       char c = buf[i];
       if (c == '\n') {
@@ -2826,6 +2880,23 @@ static void rt_strict_default_content_type(femu_fn_runtime_t *rt, femu_fn_http_p
   if (!px->streaming) px->framed_total_len += add;
 }
 
+/* Keep offsets in the original runner buffer even when the outgoing head changes length. */
+static void rt_relay_http(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, size_t from, size_t end, bool close_after) {
+  femu_conn_t *c = px->client_conn;
+  if (!from && px->send_head) {
+    if (!px->header_end || px->header_end > end ||
+        !px->send_head(rt->srv, c, px->rewrite_path, px->rewrite_options, px->status_code,
+                       femu_slice_from_bytes(px->resp_buf, px->header_end))) {
+      (void)femu_server_send_conn_raw(rt->srv, c, NULL, 0U, true);
+      return;
+    }
+    if (!px->active || !px->resp_buf || px->client_conn != c || !c->active) return;
+    from = px->header_end;
+  }
+  if (end > from || close_after)
+    (void)femu_server_send_conn_raw(rt->srv, c, px->resp_buf + from, end - from, close_after);
+}
+
 static void rt_complete_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px) {
   char outcome[32];
   snprintf(outcome, sizeof(outcome), "http %u", (unsigned)px->status_code);
@@ -2837,9 +2908,12 @@ static void rt_complete_http_proxy(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *
   size_t wire_len = px->framed_total_len > 0U ? px->framed_total_len : px->resp_len;
   size_t from = px->relayed_len < wire_len ? px->relayed_len : wire_len; /* What a stream already relayed */
   if (c && c->active) {
-    c->paused_fn_proxy = false;
-    (void)femu_server_send_conn_raw(rt->srv, c, px->resp_buf + from, wire_len - from, close_after);
-    femu_server_resume_conn(rt->srv, c);
+    /* A header flush must not close a half-closed client before the body is queued. */
+    rt_relay_http(rt, px, from, wire_len, close_after);
+    if (c->active) {
+      c->paused_fn_proxy = false;
+      femu_server_resume_conn(rt->srv, c);
+    }
   }
   rt_proxy_close_slot(rt, px);
 }
@@ -3038,7 +3112,7 @@ static void rt_pump_stream(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, bool
   if (px->resp_len > px->relayed_len && c && c->active) {
     size_t from = px->relayed_len;
     px->relayed_len = px->resp_len;
-    (void)femu_server_send_conn_raw(rt->srv, c, px->resp_buf + from, px->resp_len - from, false);
+    rt_relay_http(rt, px, from, px->resp_len, false);
   }
 }
 
@@ -3431,6 +3505,34 @@ static bool rt_peer_address(const femu_conn_t *c, char *out, size_t cap) {
 void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
                                                  femu_conn_t *client_conn,
                                                  const femu_http1_req_t *req) {
+  femu_fn_runtime_handle_rewrite(rt, client_conn, req, NULL, NULL);
+}
+
+void femu_fn_route_missing(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req,
+                           const char *path, femu_fn_send_head_t send_head, const char *type,
+                           const char *body, size_t len) {
+  femu_arena_t tmp;
+  femu_slice_t wire;
+  if (!femu_arena_init(&tmp, len + 512U)) return;
+  if (femu_http1_format_response(&tmp, 404U, "Not Found", type, NULL, 0U,
+                                 femu_slice_from_bytes((const uint8_t *)body, len), req->keep_alive, &wire)) {
+    bool head = rt_hdr_ieq(req->method, "HEAD");
+    if (!send_head) {
+      (void)femu_server_send_conn_raw(srv, c, wire.ptr, head ? wire.len - len : wire.len, !req->keep_alive);
+    } else if (send_head(srv, c, path, rt_hdr_ieq(req->method, "OPTIONS"), 404U,
+                femu_slice_from_bytes(wire.ptr, wire.len - len))) {
+      (void)femu_server_send_conn_raw(srv, c, (const uint8_t *)body, head ? 0 : len, !req->keep_alive);
+    } else {
+      (void)femu_server_send_conn_raw(srv, c, NULL, 0U, true);
+    }
+  } else {
+    (void)femu_server_send_conn_raw(srv, c, NULL, 0U, true);
+  }
+  femu_arena_destroy(&tmp);
+}
+
+void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_conn,
+                                    const femu_http1_req_t *req, const char *path, femu_fn_send_head_t send_head) {
   bool ka = req->keep_alive;
   /* The `Origin` a reply echoes: every field joined with `, `, as Node hands them to the SDK's CORS middleware
    * (reference functions `http.rs` `function_origin`). Nothing is refused here; a set longer than the buffer (the
@@ -3469,14 +3571,12 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
     (void)rt_wait_for_hello(rt, 5000ULL, NULL, 0U);
   }
   if (!rt->hello_received || rt->worker_http_port == 0U) {
-    femu_server_send_conn_json_cors(
-        rt->srv,
-        client_conn,
-        404U,
-        "Not Found",
-        origin_val,
-        "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\",\"message\":\"no HTTP functions active\"}}",
-        ka);
+    static const char missing[] = "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\",\"message\":\"no HTTP functions active\"}}";
+    if (send_head) {
+      femu_fn_route_missing(rt->srv, client_conn, req, path, send_head, "application/json", missing, sizeof(missing) - 1U);
+    } else {
+      femu_server_send_conn_json_cors(rt->srv, client_conn, 404U, "Not Found", origin_val, missing, ka);
+    }
     return;
   }
 
@@ -3489,7 +3589,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
   femu_slice_t route_function;
   if (!rt_split_function_route(req->path_raw, &route_project, &route_region, &route_function) ||
       !rt_slice_eq_cstr(route_project, rt->srv->project_id)) {
-    rt_send_http_text(rt, client_conn, 404U, "Not Found", "text/plain; charset=utf-8", "Not Found", 9U, ka);
+    femu_fn_route_missing(rt->srv, client_conn, req, path, send_head, "text/plain; charset=utf-8", "Not Found", 9U);
     return;
   }
   const femu_fn_def_t *def = rt_find_http_def(&rt->registry, route_region, route_function);
@@ -3506,8 +3606,7 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
       femu_server_send_conn_json(
           rt->srv, client_conn, 500U, "Internal Server Error", "{\"error\":\"OOM\"}", ka);
     } else {
-      rt_send_http_text(
-          rt, client_conn, 404U, "Not Found", "text/html; charset=utf-8", sentence.buf, sentence.len, ka);
+      femu_fn_route_missing(rt->srv, client_conn, req, path, send_head, "text/html; charset=utf-8", sentence.buf, sentence.len);
     }
     fn_db_free(&sentence);
     return;
@@ -3883,7 +3982,12 @@ void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,
   px->req_len = ureq.len;
   px->req_pos = 0U;
 
-  if (!femu_event_loop_add(&rt->srv->loop, ufd, FEMU_EV_READ | FEMU_EV_WRITE, px)) {
+  px->send_head = send_head;
+  px->rewrite_options = is_preflight;
+  if (send_head) px->rewrite_path = strdup(path);
+  if ((send_head && !px->rewrite_path) ||
+      !femu_event_loop_add(&rt->srv->loop, ufd, FEMU_EV_READ | FEMU_EV_WRITE, px)) {
+    free(px->rewrite_path);
     free(px->req_buf);
     memset(px, 0, sizeof(*px));
     px->fd = -1;
@@ -7925,6 +8029,41 @@ static bool rt_remote_event(const femu_json_val_t *data, const femu_json_val_t *
   return femu_json_write(&event, arena, out) == FEMU_JSON_OK;
 }
 
+static bool rt_stage_remote(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx, femu_slice_t one, femu_slice_t two) {
+  femu_i128_t at = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
+  uint64_t now = rt_now_virtual_ms(rt);
+  for (uint32_t i = 0; i < rt->registry.count; i++) {
+    const femu_fn_def_t *def = &rt->registry.defs[i];
+    if (def->kind != FEMU_FN_TRIG_REMOTE_CONFIG) continue;
+    femu_slice_t event = def->generation == 1U ? one : two;
+    const char *type = def->generation == 1U ? "google.firebase.remoteconfig.update"
+                                             : "google.firebase.remoteconfig.remoteConfig.v1.updated";
+    uint64_t metadata = femu_fn_remote_metadata((uint32_t)strlen(def->name), (uint32_t)strlen(type),
+                                                (uint32_t)strlen(rt->srv->project_id));
+    if (!femu_fn_outbox_stage_add(&rt->outbox, tx, def, "remoteConfig", NULL,
+                                  (const char *)event.ptr, event.len, NULL, 0U, now) ||
+        !femu_fn_outbox_can_admit(rt->outbox.active_count, tx->count, rt->outbox.active_bytes, tx->bytes + metadata)) {
+      return false;
+    }
+    tx->bytes += metadata;
+    tx->items[tx->count - 1U].retained_metadata_bytes = metadata;
+    rt_causal_mark_staged(tx, type, at);
+  }
+  return true;
+}
+
+int femu_fn_runtime_remote_update(femu_fn_runtime_t *rt, femu_slice_t one, femu_slice_t two) {
+  if (!rt->outbox.background_triggers_enabled) return 0;
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  if (!rt_stage_remote(rt, &tx, one, two)) {
+    femu_fn_outbox_stage_abort(&tx);
+    return 429;
+  }
+  rt_commit_trigger_batch(rt, &tx);
+  return 0;
+}
+
 static void rt_remote_publish(femu_fn_runtime_t *rt, femu_conn_t *client, const femu_http1_req_t *req,
                               femu_arena_t *arena, const femu_json_val_t *body) {
   const femu_json_val_t *v1 = femu_fn_remote_get(body, "v1Context");
@@ -7956,27 +8095,11 @@ static void rt_remote_publish(femu_fn_runtime_t *rt, femu_conn_t *client, const 
           "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE : the functions runtime cannot admit events\"}}", req->keep_alive);
       return;
     }
-    femu_i128_t at = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
-    uint64_t now = rt_now_virtual_ms(rt);
-    for (uint32_t i = 0; i < rt->registry.count; i++) {
-      const femu_fn_def_t *def = &rt->registry.defs[i];
-      if (def->kind != FEMU_FN_TRIG_REMOTE_CONFIG) continue;
-      femu_slice_t event = def->generation == 1U ? one : two;
-      const char *type = def->generation == 1U ? "google.firebase.remoteconfig.update"
-                                               : "google.firebase.remoteconfig.remoteConfig.v1.updated";
-      uint64_t metadata = femu_fn_remote_metadata((uint32_t)strlen(def->name), (uint32_t)strlen(type),
-                                                  (uint32_t)strlen(rt->srv->project_id));
-      if (!femu_fn_outbox_stage_add(&rt->outbox, &tx, def, "remoteConfig", NULL,
-                                    (const char *)event.ptr, event.len, NULL, 0U, now) ||
-          !femu_fn_outbox_can_admit(rt->outbox.active_count, tx.count, rt->outbox.active_bytes, tx.bytes + metadata)) {
-        femu_fn_outbox_stage_abort(&tx);
-        femu_server_send_conn_json(rt->srv, client, 429U, "Too Many Requests",
-            "{\"error\":{\"code\":429,\"message\":\"RESOURCE_EXHAUSTED : the functions event queue is at capacity\"}}", req->keep_alive);
-        return;
-      }
-      tx.bytes += metadata;
-      tx.items[tx.count - 1U].retained_metadata_bytes = metadata;
-      rt_causal_mark_staged(&tx, type, at);
+    if (!rt_stage_remote(rt, &tx, one, two)) {
+      femu_fn_outbox_stage_abort(&tx);
+      femu_server_send_conn_json(rt->srv, client, 429U, "Too Many Requests",
+          "{\"error\":{\"code\":429,\"message\":\"RESOURCE_EXHAUSTED : the functions event queue is at capacity\"}}", req->keep_alive);
+      return;
     }
   }
   char response[48];

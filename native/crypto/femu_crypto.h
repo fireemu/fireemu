@@ -150,6 +150,15 @@ uint32_t femu_crc32c(femu_slice_t data);
  * from a collision. A `NULL` slice hashes as the empty input. */
 #define FEMU_MD5_DIGEST_BYTES 16U
 uint32_t femu_crc32_ieee(femu_slice_t data);
+typedef struct {
+  uint32_t state[4];
+  uint64_t len;
+  uint8_t block[64];
+} femu_md5_ctx_t;
+
+void femu_md5_init(femu_md5_ctx_t *ctx);
+void femu_md5_update(femu_md5_ctx_t *ctx, const uint8_t *data, size_t len);
+void femu_md5_final(femu_md5_ctx_t *ctx, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]);
 void femu_md5(femu_slice_t data, uint8_t out_digest[FEMU_MD5_DIGEST_BYTES]);
 
 /* --- The TOTP second factor: SHA-1, HMAC-SHA1, HOTP and base32 ---

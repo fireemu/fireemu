@@ -110,6 +110,8 @@ verify_kernel "femu_stream_initial" "native/io/femu_product_port.c" \
 verify_kernel "femu_stream_keepalive" "native/io/femu_product_port.c" \
   femu_stream_keepalive_due femu_stream_keepalive_mark femu_stream_keepalive_admit
 
+verify_kernel "femu_remote_config" "native/services/femu_remote_config.h" femu_rc_slot
+
 verify_kernel "femu_http_drain" "native/io/femu_server.c" \
   femu_http_drain_take femu_defer_control_request
 
@@ -213,6 +215,8 @@ verify_kernel "femu_functions_activity" "native/functions/femu_functions_activit
 verify_kernel "femu_functions" "native/functions/femu_functions.c" \
   femu_fn_outbox_can_admit femu_fn_is_doc_pattern_arity femu_fn_dotenv_user_key_shaped femu_fn_dotenv_space_width femu_fn_blocking_claims_size_ok femu_fn_ring_slot_index
 
+verify_kernel "femu_logging" "native/services/femu_logging_emulator.c" log_control log_first
+
 # 14. femu_ws.{h,c} (2 kernels)
 verify_kernel "femu_ws" "native/wire/femu_ws.c" \
   femu_ws_unmask femu_ws_encode_header
@@ -301,6 +305,7 @@ verify_kernel "femu_auth_saml_config" "native/services/femu_auth_saml_config.c" 
 # Bounded space accounting for stored OIDC refresh sessions.
 verify_kernel "femu_auth_mfa_import_display" "native/services/femu_auth_mfa_import_display.h" femu_auth_mfa_import_error
 verify_kernel "femu_ui_selection" "native/ui/femu_ui_selection.h" femu_ui_service_port femu_ui_auth_uses_control femu_ui_database_method
+verify_kernel "femu_hosting_policy" "native/hosting/femu_hosting_policy.h" femu_hosting_redirect
 verify_kernel "femu_hub_policy" "native/io/femu_hub_policy.h" femu_hub_best_effort femu_hub_requires_token femu_hub_trusted_directory
 verify_kernel "femu_ui_index" "native/ui/femu_ui_index.h" femu_ui_use_config_index
 verify_kernel "femu_ui_console" "native/ui/femu_ui_console.h" femu_ui_alert_byte femu_ui_target_byte femu_ui_inline_bytes

@@ -31,6 +31,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
 
 /* Cleanly terminate the worker process group (`SIGTERM` -> `SIGKILL` + `waitpid`), remove sandbox, free memory. */
 void femu_fn_runtime_set_background_triggers(femu_fn_runtime_t *rt, bool enabled);
+int femu_fn_runtime_remote_update(femu_fn_runtime_t *rt, femu_slice_t one, femu_slice_t two);
 void femu_fn_runtime_destroy(femu_fn_runtime_t *rt);
 
 /* Check whether an `femu_event_loop_t` `user_data` pointer belongs to `rt` (pipes or upstream proxy sockets). */
@@ -76,6 +77,14 @@ char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt);
 
 /* Serialize the Functions resource service for the default session; the caller frees it. */
 char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt);
+
+/* A rewrite sends the edited HTTP head once. The runtime retains a copy of the original path for asynchronous replies. */
+typedef bool (*femu_fn_send_head_t)(femu_server_t *, femu_conn_t *, const char *, bool, uint16_t, femu_slice_t);
+void femu_fn_route_missing(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req,
+                           const char *path, femu_fn_send_head_t send_head, const char *type,
+                           const char *body, size_t len);
+void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_conn,
+                                    const femu_http1_req_t *req, const char *path, femu_fn_send_head_t send_head);
 
 /* Proxy an incoming HTTP/1.1 request on `--functions-port` (`onRequest` or `onCall`) non-blockingly. */
 void femu_fn_runtime_handle_functions_port_http1(femu_fn_runtime_t *rt,

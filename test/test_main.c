@@ -48,6 +48,7 @@
 #include "femu_wire.h"
 
 #include "test_check.h"
+void test_hosting(void);
 
 static int sign_int(int x) {
   return x < 0 ? -1 : (x > 0 ? 1 : 0);
@@ -28854,6 +28855,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_strict_auth_6.inc"
 #include "test_strict_auth_7.inc"
 #include "test_strict_saml_config.inc"
+#include "test_remote_config.c"
 #include "test_strict_auth_8.inc"
 #include "test_oidc_refresh_attributes.inc"
 #include "test_strict_storage_7.inc"
@@ -28963,7 +28965,10 @@ void test_functions_python(void);
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
    test/suites/<group>.suite separately, records which mutation sites each one reaches, and replays a mutant against only
    those. `FEMU_TEST_LIST_SUITES=1` prints the names (scripts/check-test-suites.sh checks the files cover each once). */
+#include "test_logging_emulator.c"
 #define FEMU_TEST_SUITES(X) \
+  X(test_logging_emulator) \
+  X(test_logging_websocket) \
   X(test_cli_doctor) \
   X(test_config_lint_policy) \
   X(test_cli_exec) \
@@ -28972,6 +28977,7 @@ void test_functions_python(void);
   X(test_utf8_and_firestore_paths) \
   X(test_order_key_tricky_boundaries) \
   X(test_cow_btree_snapshots_and_splits) \
+  X(test_hosting) \
   X(test_json_codec_and_zero_copy) \
   X(test_crypto_hashes_base64_and_jwt) \
   X(test_crypto_sha1_hotp_base32) \
@@ -29172,6 +29178,7 @@ void test_functions_python(void);
   FEMU_TEST_SUITES_STRICT_STORAGE_6(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_6(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_7(X) \
+  X(test_remote_config) \
   FEMU_TEST_SUITES_STRICT_SAML_CONFIG(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_8(X) \
   FEMU_TEST_SUITES_OIDC_REFRESH_ATTRIBUTES(X) \
