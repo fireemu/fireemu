@@ -234,6 +234,7 @@ typedef struct {
   femu_tx_slot_state_t state;
   uint64_t tx_id;
   uint64_t db_hash64;
+  uint64_t project_hash64;
   uint64_t incarnation;
   femu_i128_t created_ns;
   femu_i128_t last_used_ns;

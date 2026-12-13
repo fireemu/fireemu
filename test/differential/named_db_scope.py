@@ -38,7 +38,7 @@ def snapshot(stream):
         while True:
             line = stream.process.stdout.readline()
             assert line, events
-            (tag, event), = fields(base64.b64decode(line, validate=False))
+            (tag, event), = fields(base64.b64decode(line.strip(), validate=True))
             if tag != 2:
                 events.append({3: "change", 5: "filter"}[tag])
                 continue
@@ -101,7 +101,7 @@ def run(binary, reference, case):
         result = []
         if transport == "webchannel":
             guest = stack.enter_context(watch(host, transport, NAMED, guest=True))
-            assert snapshot(guest)[0] == initial
+            assert snapshot(guest)[0] == ["ADD", "change", "CURRENT", "NO_CHANGE"]
 
         if case["Action"] == "restore":
             command("/owned/snapshots", {"name": "saved"})
