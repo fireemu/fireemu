@@ -105,7 +105,7 @@ def run_scenario(binary: Path, workdir: Path) -> dict:
         assert st_ok == 200, (st_ok, body_ok)
         claims = decode_jwt_payload(body_ok["idToken"])
         claims_summary = {
-            **{k: claims.get(k) for k in ("iss", "aud", "sub", "user_id", "email", "name", "picture", "firebase")},
+            **{k: v for k, v in claims.items() if k not in ("iat", "exp", "auth_time")},
             "ttl": (claims.get("exp") or 0) - (claims.get("iat") or 0),
             "auth_eq_iat": claims.get("auth_time") == claims.get("iat"),
         }
