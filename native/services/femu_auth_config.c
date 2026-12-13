@@ -865,8 +865,9 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
     } else if (femu_slice_eq(member->key, CFG_S("temporaryQuota"))) {
       export_temp_quota = member->value;
     } else if (femu_slice_eq(member->key, CFG_S("signIn")) ||
+               femu_slice_eq(member->key, CFG_S("_quotaGeneration")) ||
                (!has_stored && femu_slice_eq(member->key, CFG_S("authorizedDomains")))) {
-      /* Config-seeded signIn/authorizedDomains allow export; runtime Admin PATCH is refused. */
+      /* Config-seeded signIn/authorizedDomains and internal _quotaGeneration allow export; runtime Admin PATCH is refused. */
     } else {
       return unsupported;
     }
