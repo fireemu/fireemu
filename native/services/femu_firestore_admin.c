@@ -2472,20 +2472,33 @@ static bool fsa_export_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
     return fsa_error(&c->r, "INTERNAL", "out of memory");
   }
 
-  if (!fsa_bucket_owner_claim(c->a, project, bucket)) {
+  femu_slice_t *obj_names = (femu_slice_t *)femu_arena_alloc(c->arena, file_count * sizeof(*obj_names));
+  femu_slice_t *obj_bodies = (femu_slice_t *)femu_arena_alloc(c->arena, file_count * sizeof(*obj_bodies));
+  bool prep_ok = (obj_names != NULL && obj_bodies != NULL);
+  for (size_t i = 0U; prep_ok && i < file_count; i++) {
+    obj_names[i] = fsa_join_prefix(c->arena, prefix, files[i].name);
+    obj_bodies[i] = files[i].bytes;
+    if (obj_names[i].ptr == NULL) prep_ok = false;
+  }
+  /* Pre-reserve bucket_owners slot so claim cannot fail after atomic Storage adopt. */
+  if (prep_ok && !fsa_is_default_bucket_name(bucket)) {
+    if (bucket.len >= 256U || project.len >= FSA_ID_MAX ||
+        !fsa_grow((void **)&c->a->bucket_owners, &c->a->bucket_owner_cap, c->a->bucket_owner_count,
+                  sizeof(*c->a->bucket_owners), 1U << 20)) {
+      prep_ok = false;
+    }
+  }
+  if (!prep_ok) {
     free(init_dup);
     free(done_dup);
     return fsa_error(&c->r, "INTERNAL", "out of memory");
   }
-  for (size_t i = 0U; i < file_count; i++) {
-    femu_slice_t obj_name = fsa_join_prefix(c->arena, prefix, files[i].name);
-    if (obj_name.ptr == NULL ||
-        !femu_storage_managed_put(c->svc, project, bucket, obj_name, files[i].bytes, c->now, c->arena)) {
-      free(init_dup);
-      free(done_dup);
-      return fsa_error(&c->r, "INTERNAL", "failed to write export object to Cloud Storage");
-    }
+  if (!femu_storage_managed_put_batch(c->svc, project, bucket, obj_names, obj_bodies, file_count, c->now, c->arena)) {
+    free(init_dup);
+    free(done_dup);
+    return fsa_error(&c->r, "INTERNAL", "failed to write export object to Cloud Storage");
   }
+  (void)fsa_bucket_owner_claim(c->a, project, bucket);
 
   c->a->op_ordinal++;
   fsa_op_t *op = fsa_push_op(c->a, project, database);
@@ -2552,10 +2565,13 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
   }
 
   femu_slice_t exp_name = fsa_export_last_seg(prefix);
-  char overall_rel[320];
-  snprintf(overall_rel, sizeof(overall_rel), "%.*s.overall_export_metadata", (int)exp_name.len,
-           (const char *)exp_name.ptr);
-  femu_slice_t overall_obj = fsa_join_prefix(c->arena, prefix, femu_slice_from_cstr(overall_rel));
+  static const char k_overall_suffix[] = ".overall_export_metadata";
+  size_t orel_len = exp_name.len + sizeof(k_overall_suffix) - 1U;
+  uint8_t *orel_buf = (uint8_t *)femu_arena_alloc(c->arena, orel_len + 1U);
+  if (orel_buf == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+  memcpy(orel_buf, exp_name.ptr, exp_name.len);
+  memcpy(orel_buf + exp_name.len, k_overall_suffix, sizeof(k_overall_suffix));
+  femu_slice_t overall_obj = fsa_join_prefix(c->arena, prefix, femu_slice_from_bytes(orel_buf, orel_len));
   femu_slice_t overall_bytes = {0};
   bool overall_found = false;
   if (overall_obj.ptr == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");

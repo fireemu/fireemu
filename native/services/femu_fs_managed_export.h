@@ -40,18 +40,24 @@ static inline bool femu_fs_managed_parse_gcs(_array const uint8_t *uri, size_t l
     return false;
   }
   size_t slash = 5U;
-  while (slash < len && uri[slash] != (uint8_t)'/') slash++;
+  while (slash < len)
+    _invariant(5U <= slash && slash <= len) {
+    if (uri[slash] == (uint8_t)'/') break;
+    slash++;
+  }
   size_t blen = slash - 5U;
   if (blen == 0U) return false;
   *out_bucket_off = 5U;
   *out_bucket_len = blen;
-  if (slash < len) {
-    size_t poff = slash + 1U;
-    size_t pend = len;
-    while (pend > poff && uri[pend - 1U] == (uint8_t)'/') pend--;
-    *out_prefix_off = poff;
-    *out_prefix_len = pend - poff;
+  size_t poff = slash < len ? slash + 1U : len;
+  size_t pend = len;
+  while (pend > poff)
+    _invariant(poff <= pend && pend <= len) {
+    if (uri[pend - 1U] != (uint8_t)'/') break;
+    pend--;
   }
+  *out_prefix_off = slash < len ? poff : 0U;
+  *out_prefix_len = pend - poff;
   return true;
 }
 

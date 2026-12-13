@@ -606,8 +606,9 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
 /* Managed Firestore export/import bridge into Cloud Storage emulator. */
 bool femu_storage_managed_bucket_exists(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
                                         femu_arena_t *arena);
-bool femu_storage_managed_put(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket, femu_slice_t object_name,
-                              femu_slice_t bytes, femu_i128_t now, femu_arena_t *arena);
+bool femu_storage_managed_put_batch(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
+                                    const femu_slice_t *object_names, const femu_slice_t *bodies, size_t count,
+                                    femu_i128_t now, femu_arena_t *arena);
 bool femu_storage_managed_get(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket, femu_slice_t object_name,
                               uint64_t max_bytes, femu_arena_t *arena, femu_slice_t *out_bytes, bool *out_found,
                               bool *out_too_large);

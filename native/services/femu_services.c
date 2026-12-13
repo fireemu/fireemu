@@ -15142,6 +15142,28 @@ static bool fs_managed_retarget_value(const femu_value_t *in, femu_slice_t src_p
   return true;
 }
 
+static bool fs_managed_refs_valid(femu_arena_t *arena, const femu_value_t *v, unsigned depth) {
+  if (depth > 64U) return false;
+  switch (v->kind) {
+    case FEMU_VAL_REFERENCE: {
+      femu_doc_path_view_t vw;
+      return fs_parse_doc_name(arena, v->u.slice_val, &vw) == FEMU_PATH_OK;
+    }
+    case FEMU_VAL_ARRAY:
+      for (size_t i = 0U; i < v->u.array_val.count; i++) {
+        if (!fs_managed_refs_valid(arena, &v->u.array_val.items[i], depth + 1U)) return false;
+      }
+      return true;
+    case FEMU_VAL_MAP:
+      for (size_t i = 0U; i < v->u.map_val.count; i++) {
+        if (!fs_managed_refs_valid(arena, v->u.map_val.entries[i].value, depth + 1U)) return false;
+      }
+      return true;
+    default:
+      return true;
+  }
+}
+
 femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
                                             const femu_slice_t *src_projs, const femu_slice_t *src_dbs,
                                             const femu_slice_t *rel_paths, const femu_value_t *fields_maps,
@@ -15205,7 +15227,7 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
       }
     }
     if (fs_fields_refused(svc, arena, doc_name, &mapped, true) || !validate_fields_map_write(&mapped) ||
-        !fs_document_within_size_limit(doc_name, &mapped)) {
+        !fs_document_within_size_limit(doc_name, &mapped) || !fs_managed_refs_valid(arena, &mapped, 0U)) {
       femu_fs_managed_abort_delete(svc, out_staged);
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }

@@ -203,10 +203,20 @@ static femu_fs_import_err_t me_leveldb_read(femu_slice_t data, bool enforce_limi
     bool emit = false;
     if (kind == 1U) {
       if (in_frag) { me_buf_free(&frag); *out_err = "the log record fragment is out of order"; return FEMU_FS_IMP_MALFORMED; }
+      if (enforce_limit && out->count >= max_recs) {
+        me_buf_free(&frag);
+        *out_err = "the export holds more than the 1000000 documents one import reads";
+        return FEMU_FS_IMP_LIMIT;
+      }
       complete = femu_slice_from_bytes(payload, rlen);
       emit = true;
     } else if (kind == 2U) {
       if (in_frag) { me_buf_free(&frag); *out_err = "the log record fragment is out of order"; return FEMU_FS_IMP_MALFORMED; }
+      if (enforce_limit && out->count >= max_recs) {
+        me_buf_free(&frag);
+        *out_err = "the export holds more than the 1000000 documents one import reads";
+        return FEMU_FS_IMP_LIMIT;
+      }
       frag.len = 0U;
       me_put_bytes(&frag, payload, rlen);
       if (frag.oom) { me_buf_free(&frag); return FEMU_FS_IMP_OOM; }
@@ -347,6 +357,7 @@ static void me_write_property(me_buf_t *out, femu_slice_t name, const femu_value
       me_put_slice(&prop, 3U, name);
       me_put_varint_field(&prop, 4U, 0U);
       me_put_delim(&prop, 5U, NULL, 0U);
+      if (prop.oom) out->oom = true;
       me_put_delim(out, 14U, prop.p, prop.len);
       me_buf_free(&prop);
       return;
@@ -581,6 +592,38 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
   *out_file_count = 0U;
   *out_doc_count = 0ULL;
   *out_byte_count = 0ULL;
+
+  /* Deduplicate collection_ids / namespace_ids preserving first-seen order so export never emits duplicate partitions. */
+  femu_slice_t *ucols = NULL;
+  size_t ucol_count = 0U;
+  if (col_count > 0U) {
+    ucols = (femu_slice_t *)femu_arena_alloc(arena, col_count * sizeof(*ucols));
+    if (ucols == NULL) return false;
+    for (size_t i = 0U; i < col_count; i++) {
+      bool dup = false;
+      for (size_t j = 0U; j < ucol_count; j++) {
+        if (femu_slice_eq(ucols[j], collection_ids[i])) { dup = true; break; }
+      }
+      if (!dup) ucols[ucol_count++] = collection_ids[i];
+    }
+  }
+  femu_slice_t *unss = NULL;
+  size_t uns_count = 0U;
+  if (ns_count > 0U) {
+    unss = (femu_slice_t *)femu_arena_alloc(arena, ns_count * sizeof(*unss));
+    if (unss == NULL) return false;
+    for (size_t i = 0U; i < ns_count; i++) {
+      bool dup = false;
+      for (size_t j = 0U; j < uns_count; j++) {
+        if (femu_slice_eq(unss[j], namespace_ids[i])) { dup = true; break; }
+      }
+      if (!dup) unss[uns_count++] = namespace_ids[i];
+    }
+  }
+  collection_ids = ucols;
+  col_count = ucol_count;
+  namespace_ids = unss;
+  ns_count = uns_count;
 
   size_t part_count = ns_count > 0U ? ns_count : (col_count > 0U ? col_count : 1U);
   size_t total_files = 1U + part_count * 2U;
@@ -1046,12 +1089,13 @@ static femu_fs_import_err_t me_decode_prop(femu_slice_t pdata, femu_arena_t *are
           return FEMU_FS_IMP_MALFORMED;
         }
       }
-      if (rperr || !rclosed) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; }
+      if (rperr || !rclosed || app.len == 0U || rpath.len == 0U) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; }
       /* Strip dev~/s~/e~ prefix if present */
       if (app.len > 4U && memcmp(app.ptr, "dev~", 4U) == 0) app = femu_slice_from_bytes(app.ptr + 4U, app.len - 4U);
       else if (app.len > 2U && (memcmp(app.ptr, "s~", 2U) == 0 || memcmp(app.ptr, "e~", 2U) == 0)) {
         app = femu_slice_from_bytes(app.ptr + 2U, app.len - 2U);
       }
+      if (app.len == 0U) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; }
       me_buf_t full = {0};
       me_put_bytes(&full, "projects/", 9U);
       me_put_bytes(&full, app.ptr, app.len);
