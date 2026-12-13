@@ -2346,18 +2346,30 @@ static bool fsa_export_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
 
   femu_slice_t *cols = NULL, *nss = NULL;
   size_t col_count = 0U, ns_count = 0U;
-  if (jcols != NULL && jcols->kind == FEMU_JSON_ARRAY && jcols->u.array_val.count > 0U) {
-    cols = (femu_slice_t *)femu_arena_alloc(c->arena, jcols->u.array_val.count * sizeof(*cols));
-    if (cols == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
-    for (size_t i = 0U; i < jcols->u.array_val.count; i++) {
-      if (jcols->u.array_val.items[i].kind == FEMU_JSON_STRING) cols[col_count++] = jcols->u.array_val.items[i].u.str_val;
+  if (jcols != NULL && jcols->kind != FEMU_JSON_NULL) {
+    if (jcols->kind != FEMU_JSON_ARRAY) return fsa_error(&c->r, "INVALID_ARGUMENT", "collectionIds must be an array of strings");
+    if (jcols->u.array_val.count > 0U) {
+      cols = (femu_slice_t *)femu_arena_alloc(c->arena, jcols->u.array_val.count * sizeof(*cols));
+      if (cols == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+      for (size_t i = 0U; i < jcols->u.array_val.count; i++) {
+        if (jcols->u.array_val.items[i].kind != FEMU_JSON_STRING) {
+          return fsa_error(&c->r, "INVALID_ARGUMENT", "collectionIds elements must be strings");
+        }
+        cols[col_count++] = jcols->u.array_val.items[i].u.str_val;
+      }
     }
   }
-  if (jnss != NULL && jnss->kind == FEMU_JSON_ARRAY && jnss->u.array_val.count > 0U) {
-    nss = (femu_slice_t *)femu_arena_alloc(c->arena, jnss->u.array_val.count * sizeof(*nss));
-    if (nss == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
-    for (size_t i = 0U; i < jnss->u.array_val.count; i++) {
-      if (jnss->u.array_val.items[i].kind == FEMU_JSON_STRING) nss[ns_count++] = jnss->u.array_val.items[i].u.str_val;
+  if (jnss != NULL && jnss->kind != FEMU_JSON_NULL) {
+    if (jnss->kind != FEMU_JSON_ARRAY) return fsa_error(&c->r, "INVALID_ARGUMENT", "namespaceIds must be an array of strings");
+    if (jnss->u.array_val.count > 0U) {
+      nss = (femu_slice_t *)femu_arena_alloc(c->arena, jnss->u.array_val.count * sizeof(*nss));
+      if (nss == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+      for (size_t i = 0U; i < jnss->u.array_val.count; i++) {
+        if (jnss->u.array_val.items[i].kind != FEMU_JSON_STRING) {
+          return fsa_error(&c->r, "INVALID_ARGUMENT", "namespaceIds elements must be strings");
+        }
+        nss[ns_count++] = jnss->u.array_val.items[i].u.str_val;
+      }
     }
   }
 
@@ -2549,18 +2561,30 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
 
   femu_slice_t *cols = NULL, *nss = NULL;
   size_t col_count = 0U, ns_count = 0U;
-  if (jcols != NULL && jcols->kind == FEMU_JSON_ARRAY && jcols->u.array_val.count > 0U) {
-    cols = (femu_slice_t *)femu_arena_alloc(c->arena, jcols->u.array_val.count * sizeof(*cols));
-    if (cols == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
-    for (size_t i = 0U; i < jcols->u.array_val.count; i++) {
-      if (jcols->u.array_val.items[i].kind == FEMU_JSON_STRING) cols[col_count++] = jcols->u.array_val.items[i].u.str_val;
+  if (jcols != NULL && jcols->kind != FEMU_JSON_NULL) {
+    if (jcols->kind != FEMU_JSON_ARRAY) return fsa_error(&c->r, "INVALID_ARGUMENT", "collectionIds must be an array of strings");
+    if (jcols->u.array_val.count > 0U) {
+      cols = (femu_slice_t *)femu_arena_alloc(c->arena, jcols->u.array_val.count * sizeof(*cols));
+      if (cols == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+      for (size_t i = 0U; i < jcols->u.array_val.count; i++) {
+        if (jcols->u.array_val.items[i].kind != FEMU_JSON_STRING) {
+          return fsa_error(&c->r, "INVALID_ARGUMENT", "collectionIds elements must be strings");
+        }
+        cols[col_count++] = jcols->u.array_val.items[i].u.str_val;
+      }
     }
   }
-  if (jnss != NULL && jnss->kind == FEMU_JSON_ARRAY && jnss->u.array_val.count > 0U) {
-    nss = (femu_slice_t *)femu_arena_alloc(c->arena, jnss->u.array_val.count * sizeof(*nss));
-    if (nss == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
-    for (size_t i = 0U; i < jnss->u.array_val.count; i++) {
-      if (jnss->u.array_val.items[i].kind == FEMU_JSON_STRING) nss[ns_count++] = jnss->u.array_val.items[i].u.str_val;
+  if (jnss != NULL && jnss->kind != FEMU_JSON_NULL) {
+    if (jnss->kind != FEMU_JSON_ARRAY) return fsa_error(&c->r, "INVALID_ARGUMENT", "namespaceIds must be an array of strings");
+    if (jnss->u.array_val.count > 0U) {
+      nss = (femu_slice_t *)femu_arena_alloc(c->arena, jnss->u.array_val.count * sizeof(*nss));
+      if (nss == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+      for (size_t i = 0U; i < jnss->u.array_val.count; i++) {
+        if (jnss->u.array_val.items[i].kind != FEMU_JSON_STRING) {
+          return fsa_error(&c->r, "INVALID_ARGUMENT", "namespaceIds elements must be strings");
+        }
+        nss[ns_count++] = jnss->u.array_val.items[i].u.str_val;
+      }
     }
   }
 
@@ -2777,6 +2801,8 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
                        : "INTERNAL";
       const char *msg = imp_msg.len > 0U ? (const char *)imp_msg.ptr
                       : contention ? "Aborted due to cross-transaction contention."
+                      : ierr == FEMU_SVC_ERR_INVALID_ARGUMENT ? "Invalid document in export."
+                      : ierr == FEMU_SVC_ERR_RESOURCE_EXHAUSTED ? "Resource exhausted."
                       : "out of memory";
       return fsa_error(&c->r, code, msg);
     }

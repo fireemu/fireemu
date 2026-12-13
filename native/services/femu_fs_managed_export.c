@@ -858,9 +858,10 @@ femu_fs_import_err_t femu_fs_managed_read_overall(femu_slice_t bytes,
           return FEMU_FS_IMP_MALFORMED;
         }
       }
+      if (count >= 10000U) { *out_err = "too many partitions"; return FEMU_FS_IMP_MALFORMED; }
       if (count == cap) {
         size_t ncap = cap == 0U ? 8U : cap * 2U;
-        if (ncap > 10000U) { *out_err = "too many partitions"; return FEMU_FS_IMP_MALFORMED; }
+        if (ncap > 10000U) ncap = 10000U;
         femu_fs_overall_entry_t *ne = (femu_fs_overall_entry_t *)femu_arena_alloc(arena, ncap * sizeof(*ne));
         if (ne == NULL) return FEMU_FS_IMP_OOM;
         if (count > 0U) memcpy(ne, entries, count * sizeof(*ne));
@@ -983,7 +984,13 @@ static femu_fs_import_err_t me_decode_prop(femu_slice_t pdata, femu_arena_t *are
   bool perr = false;
   while (pb_next(&r, &f, &w, &perr)) {
     if (f == 1U && w == 0U) { if (!pb_varint(&r, &meaning)) return FEMU_FS_IMP_MALFORMED; }
-    else if (f == 3U && w == 2U) { if (!pb_delim(&r, &out->name)) return FEMU_FS_IMP_MALFORMED; }
+    else if (f == 3U && w == 2U) {
+      if (!pb_delim(&r, &out->name)) return FEMU_FS_IMP_MALFORMED;
+      if (out->name.len > 0U && !femu_utf8_validate(out->name.ptr, out->name.len)) {
+        *out_err = "property name is not valid UTF-8";
+        return FEMU_FS_IMP_MALFORMED;
+      }
+    }
     else if (f == 4U && w == 0U) { uint64_t m = 0; if (!pb_varint(&r, &m)) return FEMU_FS_IMP_MALFORMED; out->multiple = m != 0ULL; }
     else if (f == 5U && w == 2U) { if (!pb_delim(&r, &pv_bytes)) return FEMU_FS_IMP_MALFORMED; has_pv = true; }
     else if (!pb_skip(&r, f, w, depth + 1U)) return FEMU_FS_IMP_MALFORMED;
@@ -1031,6 +1038,10 @@ static femu_fs_import_err_t me_decode_prop(femu_slice_t pdata, femu_arena_t *are
         femu_fs_import_err_t ne = me_decode_entity_map(sb, arena, &out->val, NULL, NULL, NULL, depth + 1U, out_err);
         if (ne != FEMU_FS_IMP_OK) return ne;
       } else {
+        if (sb.len > 0U && !femu_utf8_validate(sb.ptr, sb.len)) {
+          *out_err = "string value is not valid UTF-8";
+          return FEMU_FS_IMP_MALFORMED;
+        }
         out->val.kind = FEMU_VAL_STRING;
         out->val.u.slice_val = sb;
       }
@@ -1232,9 +1243,19 @@ static femu_fs_import_err_t me_decode_entity_map(femu_slice_t data, femu_arena_t
       femu_value_t *vp = (femu_value_t *)femu_arena_alloc(arena, sizeof(*vp));
       if (vp == NULL) return FEMU_FS_IMP_OOM;
       *vp = props[i].val;
-      entries[ecount].key = props[i].name;
-      entries[ecount].value = vp;
-      ecount++;
+      bool replaced = false;
+      for (size_t j = 0U; j < ecount; j++) {
+        if (femu_slice_eq(entries[j].key, props[i].name)) {
+          entries[j].value = vp;
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) {
+        entries[ecount].key = props[i].name;
+        entries[ecount].value = vp;
+        ecount++;
+      }
     } else {
       bool already = false;
       for (size_t j = 0U; j < ecount; j++) {
