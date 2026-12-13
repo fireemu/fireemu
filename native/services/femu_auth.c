@@ -6859,9 +6859,7 @@ static int64_t auth_totp_ttl_secs(const femu_services_t *svc) {
              : FEMU_AUTH_TOTP_SESSION_TTL_SECONDS;
 }
 
-/* The account's live pending second-factor sessions (`MfaState::pending_count`): its unfinished sign-ins and its
- * open TOTP enrollments. */
-static size_t auth_live_pending_count(const femu_services_t *svc, const auth_user_rec_t *u, femu_i128_t now) {
+static size_t auth_live_pending_signins_count(const auth_user_rec_t *u, femu_i128_t now) {
   size_t n = 0U;
   for (size_t i = 0U; u->mfa_pending != NULL && i < u->mfa_pending->u.array_val.count; i++) {
     int64_t at = 0;
@@ -6870,6 +6868,13 @@ static size_t auth_live_pending_count(const femu_services_t *svc, const auth_use
       n++;
     }
   }
+  return n;
+}
+
+/* The account's live pending second-factor sessions (`MfaState::pending_count`): its unfinished sign-ins and its
+ * open TOTP enrollments. */
+static size_t auth_live_pending_count(const femu_services_t *svc, const auth_user_rec_t *u, femu_i128_t now) {
+  size_t n = auth_live_pending_signins_count(u, now);
   int64_t totp_ttl = auth_totp_ttl_secs(svc);
   for (size_t i = 0U; u->mfa_totp_enroll != NULL && i < u->mfa_totp_enroll->u.array_val.count; i++) {
     if (!auth_totp_entry_expired(&u->mfa_totp_enroll->u.array_val.items[i], totp_ttl, now)) {
@@ -7219,29 +7224,59 @@ static const femu_json_val_t *auth_find_totp_session(const auth_user_rec_t *u, f
   return found;
 }
 
+static __int128 auth_totp_entry_created_ns(const femu_json_val_t *entry) {
+  int64_t at = 0, sub_ns = 0;
+  (void)auth_json_int_member(entry, "at", &at);
+  (void)auth_json_int_member(entry, "atSubNs", &sub_ns);
+  return (__int128)at * (__int128)1000000 + (__int128)sub_ns;
+}
+
+static bool auth_totp_entry_earlier(const femu_json_val_t *a, const femu_json_val_t *b) {
+  __int128 ca = auth_totp_entry_created_ns(a);
+  __int128 cb = auth_totp_entry_created_ns(b);
+  if (ca != cb) return ca < cb;
+  femu_slice_t sa = auth_json_str_member(a, "session");
+  femu_slice_t sb = auth_json_str_member(b, "session");
+  size_t n = sa.len < sb.len ? sa.len : sb.len;
+  int cmp = n > 0U ? memcmp(sa.ptr, sb.ptr, n) : 0;
+  if (cmp != 0) return cmp < 0;
+  return sa.len < sb.len;
+}
+
 /* Rewrites the account's enrollment sessions: the live ones without `drop` (when not empty), and a new one of
- * `add_session` and `add_secret` (when not empty) opened now. */
-static bool auth_totp_sessions_rebuild(const femu_services_t *svc,
-                                       auth_user_rec_t *u,
-                                       femu_slice_t drop,
-                                       femu_slice_t add_session,
-                                       femu_slice_t add_secret,
-                                       femu_i128_t now,
-                                       femu_arena_t *arena) {
+ * `add_session` and `add_secret` (when not empty) opened now. Under strict, expired sessions are retained for
+ * 86400s and evicted earliest-expired-first (ties broken by session id) to keep pending sign-ins + enrollments
+ * within `FEMU_AUTH_MAX_PENDING_PER_USER` (`store.rs:2299`, `mfa.rs:709`). */
+static bool auth_totp_sessions_rebuild_ex(const femu_services_t *svc,
+                                          auth_user_rec_t *u,
+                                          femu_slice_t drop,
+                                          femu_slice_t add_session,
+                                          femu_slice_t add_secret,
+                                          size_t reserve_extra,
+                                          femu_i128_t now,
+                                          femu_arena_t *arena) {
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 128U);
   size_t n = 0U;
   int64_t totp_ttl = auth_totp_ttl_secs(svc);
   bool strict_retain = svc != NULL && svc->profile.kind == FEMU_PROFILE_STRICT;
   int64_t retain_grace = strict_retain ? 86400LL : 0LL;
-  /* Strict retains expired enrollment sessions for 86400s (`store.rs:2299`) up to `FEMU_AUTH_MAX_PENDING_PER_USER`
-   * total entries, evicting the earliest-expired ones first when adding a new session (`mfa.rs:709`). */
   size_t total_in = u->mfa_totp_enroll != NULL ? u->mfa_totp_enroll->u.array_val.count : 0U;
-  size_t max_keep = FEMU_AUTH_MAX_PENDING_PER_USER - (add_session.len > 0U ? 1U : 0U);
-  size_t keep_idx[64];
-  bool keep_exp[64];
+  size_t live_signins = auth_live_pending_signins_count(u, now);
+  size_t used_other = live_signins + reserve_extra + (add_session.len > 0U ? 1U : 0U);
+  size_t max_keep = used_other < FEMU_AUTH_MAX_PENDING_PER_USER ? (FEMU_AUTH_MAX_PENDING_PER_USER - used_other) : 0U;
+  size_t *keep_idx = NULL;
+  bool *keep_exp = NULL;
   size_t keep_cnt = 0U;
-  for (size_t i = 0U; i < total_in && keep_cnt < 64U; i++) {
+  if (total_in > 0U) {
+    keep_idx = (size_t *)femu_arena_alloc(arena, total_in * sizeof(size_t));
+    keep_exp = (bool *)femu_arena_alloc(arena, total_in * sizeof(bool));
+    if (keep_idx == NULL || keep_exp == NULL) {
+      femu_sbuf_free(&b);
+      return false;
+    }
+  }
+  for (size_t i = 0U; i < total_in; i++) {
     const femu_json_val_t *e = &u->mfa_totp_enroll->u.array_val.items[i];
     femu_slice_t id = auth_json_str_member(e, "session");
     if (id.ptr == NULL || auth_totp_entry_expired_grace(e, totp_ttl, retain_grace, now) ||
@@ -7253,15 +7288,24 @@ static bool auth_totp_sessions_rebuild(const femu_services_t *svc,
     keep_cnt++;
   }
   while (keep_cnt > max_keep) {
-    /* Evict earliest expired entry first (oldest creation timestamp), else oldest entry. */
     size_t victim = keep_cnt;
     for (size_t k = 0U; k < keep_cnt; k++) {
-      if (keep_exp[k]) {
+      if (!keep_exp[k]) continue;
+      if (victim == keep_cnt ||
+          auth_totp_entry_earlier(&u->mfa_totp_enroll->u.array_val.items[keep_idx[k]],
+                                  &u->mfa_totp_enroll->u.array_val.items[keep_idx[victim]])) {
         victim = k;
-        break;
       }
     }
-    if (victim == keep_cnt) victim = 0U;
+    if (victim == keep_cnt) {
+      victim = 0U;
+      for (size_t k = 1U; k < keep_cnt; k++) {
+        if (auth_totp_entry_earlier(&u->mfa_totp_enroll->u.array_val.items[keep_idx[k]],
+                                    &u->mfa_totp_enroll->u.array_val.items[keep_idx[victim]])) {
+          victim = k;
+        }
+      }
+    }
     for (size_t k = victim + 1U; k < keep_cnt; k++) {
       keep_idx[k - 1U] = keep_idx[k];
       keep_exp[k - 1U] = keep_exp[k];
@@ -7299,6 +7343,16 @@ static bool auth_totp_sessions_rebuild(const femu_services_t *svc,
     return true;
   }
   return femu_sbuf_finish_arena(&b, &u->mfa_totp_enroll_json);
+}
+
+static bool auth_totp_sessions_rebuild(const femu_services_t *svc,
+                                       auth_user_rec_t *u,
+                                       femu_slice_t drop,
+                                       femu_slice_t add_session,
+                                       femu_slice_t add_secret,
+                                       femu_i128_t now,
+                                       femu_arena_t *arena) {
+  return auth_totp_sessions_rebuild_ex(svc, u, drop, add_session, add_secret, 0U, now, arena);
 }
 
 /* Stores the account as it now stands. */
@@ -7610,6 +7664,12 @@ static bool auth_begin_second_factor_staged(femu_services_t *svc,
   if (auth_live_pending_count(svc, u, now) >= FEMU_AUTH_MAX_PENDING_PER_USER) {
     femu_btree_destroy(staged);
     return auth_reply_invalid(arena, "QUOTA_EXCEEDED : too many pending second-factor sessions for this user", AUTH_OUT);
+  }
+  if (u->mfa_totp_enroll != NULL &&
+      !auth_totp_sessions_rebuild_ex(svc, u, femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U),
+                                     femu_slice_from_bytes(NULL, 0U), 1U, now, arena)) {
+    femu_btree_destroy(staged);
+    return auth_reply_oom(arena, AUTH_OUT);
   }
   femu_slice_t key, cred, ujson;
   femu_slice_t uk = auth_uid_key(arena, u->uid);
