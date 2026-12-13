@@ -6,6 +6,14 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* A recorded wire error carries BadRequest details only in the strict profile. */
+static inline uint32_t femu_pipeline_envelope_status(bool strict, bool recorded)
+  _ensures((return == 501) == (strict && !recorded))
+  _ensures((return == 400) == (!strict || recorded))
+{
+  return strict && !recorded ? 501U : 400U;
+}
+
 /* An omitted repeated stages field and an empty array describe the same pipeline. */
 static inline uint32_t femu_pipeline_source_status(size_t count, bool strict)
   _ensures((return == 0) == (count > 0))

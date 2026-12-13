@@ -956,3 +956,7 @@ For a non-versioned strict GCS list with a glob, the continuation token bounds o
 ### Missing nested field removals
 
 A successful child edit replaces its entry array, including removal of the final key. When a deletion leaves the array unchanged, the caller can retain its parent. The CBMC no-allocation harness starts after the parent lookup with an empty child and two path components. It asserts that no call to the allocator is reachable and that the edit succeeds. The harness does not verify the lookup through a populated value union. A REST service test checks equal arena consumption for 64 missing leaf and missing parent removals. REST and gRPC comparisons exercise populated maps, repeated removals and sort order.
+
+### Enterprise REST request envelopes
+
+The ExecutePipeline error path uses the query transcoder's message, repeated field and value schemas. PAL and CBMC check status selection from the profile and the recorded-refusal flag. The schema walk, selection of recorded shapes and rendering are outside the scalar proof. REST comparisons cover omitted fields, nulls, malformed containers, a recorded collection-only unknown member and nearby unrecorded shapes, multiple unknown keys, and the 1,024-byte UTF-8 echo boundary. This does not establish coverage of every stage, request option or refusal shape.

@@ -55,6 +55,36 @@ def case(binary, profile):
                     return {"name": "sort", "args": [{"mapValue": {"fields": fields}}]}
 
                 original = run([])
+                table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-envelope.tsv"
+                with table.open() as handle:
+                    for row in csv.DictReader(handle, delimiter="\t"):
+                        if row["Profile"] != profile:
+                            continue
+                        shape, layer = row["Shape"], row["Layer"]
+                        pipeline = {"stages": [collection]}
+                        structured = {"pipeline": pipeline}
+                        root = {"structuredPipeline": structured}
+                        if shape == "extra":
+                            {"root": root, "structured": structured, "pipeline": pipeline}[layer]["bogus"] = 1
+                        else:
+                            obj, key = {"structured": (root, "structuredPipeline"), "pipeline": (structured, "pipeline"),
+                                        "stages": (pipeline, "stages")}[layer]
+                            if shape == "missing":
+                                del obj[key]
+                            else:
+                                obj[key] = {"null": None, "text": "x", "scalar": 3, "array": [], "object": {}}[shape]
+                        result["envelope_" + layer + "_" + shape] = request(host, "POST", path + ":executePipeline", root)
+                for key in ("bogus", "extra"):
+                    for count, sequence in enumerate(([], [collection], [collection, limit])):
+                        root = {"structuredPipeline": {"pipeline": {"stages": sequence}}, key: 1}
+                        result[f"unknown_{key}_{count}"] = request(host, "POST", path + ":executePipeline", root)
+                for label, extra in (("boundary", {"x" * 1024: 1}), ("cut", {"x" * 1023 + "日": 1}),
+                                     ("multiple", {"aa": 1, "zz": 2}), ("options", {"bogus": 1})):
+                    structured = {"pipeline": {"stages": [collection]}}
+                    if label == "options":
+                        structured["options"] = {"key": {"integerValue": "1"}}
+                    result["unknown_" + label] = request(host, "POST", path + ":executePipeline",
+                                                        {"structuredPipeline": structured, **extra})
                 for row in removal.sources("rest"):
                     if row["Profile"] != profile:
                         continue
