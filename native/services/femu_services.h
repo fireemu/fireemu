@@ -55,6 +55,8 @@ typedef bool (*femu_svc_auth_blocking_fn_t)(void *ctx,
                                             size_t err_msg_cap,
                                             char *out_overrides_json,
                                             size_t overrides_cap);
+/* Bitmask of inbound credential tokens allowed for `blocking_kind` (`1=idToken, 2=accessToken, 4=refreshToken`). */
+typedef uint8_t (*femu_svc_auth_blocking_policy_fn_t)(void *ctx, uint8_t blocking_kind);
 typedef bool (*femu_svc_auth_stage_event_fn_t)(void *ctx,
                                                uint8_t auth_event_kind,
                                                femu_slice_t user_record_json,
@@ -429,6 +431,7 @@ typedef struct {
   femu_svc_fs_stage_mutated_fn_t on_fs_stage_mutated;
   femu_svc_st_stage_event_fn_t on_st_stage_event;
   femu_svc_auth_blocking_fn_t on_auth_blocking;
+  femu_svc_auth_blocking_policy_fn_t on_auth_blocking_policy;
   femu_svc_auth_stage_event_fn_t on_auth_stage_event;
   femu_svc_trigger_batch_fn_t on_trigger_batch_commit;
   femu_svc_trigger_batch_fn_t on_trigger_batch_abort;

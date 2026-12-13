@@ -3560,6 +3560,34 @@ static bool rt_append_filtered_blocking_context(fn_dynbuf_t *body,
   return !body->oom;
 }
 
+static uint8_t rt_cb_auth_blocking_policy(void *ctx, uint8_t blocking_kind) {
+  femu_fn_runtime_t *rt = (femu_fn_runtime_t *)ctx;
+  if (!rt || rt_is_stopping(rt)) return 0U;
+  const femu_profile_t *p = &rt->srv->services.profile;
+  if (!p->auth_forward_inbound_credentials) return 0U;
+  const femu_fn_def_t *def = NULL;
+  if (!rt_resolve_blocking_def(&rt->registry, p, (femu_fn_blocking_event_t)blocking_kind, &def, NULL, 0U) || !def) {
+    return 0U;
+  }
+  uint8_t mask = 0U;
+  if (femu_auth_blocking_token_allowed(1U, def->blocking_id_token ? 1U : 0U,
+                                       p->auth_blocking_forward_present ? 1U : 0U,
+                                       p->auth_blocking_forward_id_token ? 1U : 0U) != 0U) {
+    mask |= 1U;
+  }
+  if (femu_auth_blocking_token_allowed(1U, def->blocking_access_token ? 1U : 0U,
+                                       p->auth_blocking_forward_present ? 1U : 0U,
+                                       p->auth_blocking_forward_access_token ? 1U : 0U) != 0U) {
+    mask |= 2U;
+  }
+  if (femu_auth_blocking_token_allowed(1U, def->blocking_refresh_token ? 1U : 0U,
+                                       p->auth_blocking_forward_present ? 1U : 0U,
+                                       p->auth_blocking_forward_refresh_token ? 1U : 0U) != 0U) {
+    mask |= 4U;
+  }
+  return mask;
+}
+
 static bool rt_cb_auth_blocking(void *ctx,
                                 uint8_t blocking_kind,
                                 femu_slice_t user_record_json,
@@ -8097,6 +8125,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   srv->services.on_fs_stage_mutated = rt_cb_fs_stage_mutated;
   srv->services.on_st_stage_event = rt_cb_st_stage_event;
   srv->services.on_auth_blocking = rt_cb_auth_blocking;
+  srv->services.on_auth_blocking_policy = rt_cb_auth_blocking_policy;
   srv->services.on_auth_stage_event = rt_cb_auth_stage_event;
   srv->services.on_trigger_batch_commit = rt_cb_trigger_batch_commit;
   srv->services.on_trigger_batch_abort = rt_cb_trigger_batch_abort;
@@ -8132,6 +8161,7 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
     rt->srv->services.on_fs_stage_mutated = NULL;
     rt->srv->services.on_st_stage_event = NULL;
     rt->srv->services.on_auth_blocking = NULL;
+    rt->srv->services.on_auth_blocking_policy = NULL;
     rt->srv->services.on_auth_stage_event = NULL;
     rt->srv->services.on_trigger_batch_commit = NULL;
     rt->srv->services.on_trigger_batch_abort = NULL;

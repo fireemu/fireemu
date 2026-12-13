@@ -268,7 +268,7 @@ def check_edge_cases(native, reference, root):
                 "shown": shown,
                 "default_quota": (st1, b1.get("quota") if isinstance(b1, dict) else b1),
                 "named_quota": (st_named, b_named.get("quota") if isinstance(b_named, dict) else b_named),
-                "sidecar_quota": (sidecar["project"].get("quota") if isinstance(sidecar, dict) and "project" in sidecar else None) if name == "leading_zero_frac" else None,
+                "sidecar_project": (sidecar.get("project") if isinstance(sidecar, dict) else None) if name == "leading_zero_frac" else None,
                 "reimport_quota": reimport_quota,
             }
         assert results["native"] == results["rust"], (name, "\nNATIVE:", results["native"], "\nRUST:", results["rust"])
@@ -321,7 +321,7 @@ def check_edge_cases(native, reference, root):
                 ps, pb = http_json(
                     port, "PATCH",
                     f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config?updateMask=quota.signUpQuotaConfig",
-                    {"quota": {"signUpQuotaConfig": {"quota": "0", "startTime": "2030-01-01T00:00:00Z", "quotaDuration": "60s"}}},
+                    {"quota": {"signUpQuotaConfig": {"quota": "0", "startTime": "2030-01-01T09:00:00+09:00", "quotaDuration": "60s"}}},
                     headers=owner_hdr,
                 )
                 assert ps == 200, (label, ps, pb)
@@ -332,6 +332,8 @@ def check_edge_cases(native, reference, root):
                     pass
                 rc = proc.wait(10)
         assert rc == 0, (label, rc, log.read_text())
+        patch0_sidecar_path = export_dir / "auth_export" / "fireemu-auth-settings.json"
+        patch0_sidecar = json.loads(patch0_sidecar_path.read_text()) if patch0_sidecar_path.is_file() else None
         # Corrupt sidecar import checks (invalid startTime, zero duration) must fail in both native and Rust.
         for bad_name, bad_temp in (
             ("bad_start", {"quota": 1, "startTime": "invalid", "quotaDuration": "60s"}),
@@ -381,7 +383,10 @@ def check_edge_cases(native, reference, root):
                 info2 = wait_ready(ready2, proc2, f"{label} patch0-ri")
                 port2 = int(info2["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
                 st_ri, b_ri = http_json(port2, "GET", f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config", headers={"Authorization": "Bearer owner"})
-                patch0_results[label] = (st_ri, b_ri.get("quota") if isinstance(b_ri, dict) else b_ri)
+                patch0_results[label] = {
+                    "sidecar_project": patch0_sidecar.get("project") if isinstance(patch0_sidecar, dict) else None,
+                    "reimport_quota": (st_ri, b_ri.get("quota") if isinstance(b_ri, dict) else b_ri),
+                }
             finally:
                 try:
                     proc2.stdin.close()

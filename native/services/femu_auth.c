@@ -11060,16 +11060,18 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (assigned_new_tv) target_u.token_version = gate_tv;
       femu_slice_t gate_blocking_ctx = femu_slice_from_bytes(NULL, 0U);
       if (svc->on_auth_blocking != NULL && svc->profile.auth_forward_inbound_credentials) {
-        const femu_profile_t *bp = &svc->profile;
-        femu_slice_t kept_id = (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_id_token)
-                                   ? inbound_id_tok
-                                   : femu_slice_from_bytes(NULL, 0U);
-        femu_slice_t kept_acc = (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_access_token)
-                                    ? inbound_acc_tok
-                                    : femu_slice_from_bytes(NULL, 0U);
-        femu_slice_t kept_ref = (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_refresh_token)
-                                    ? inbound_ref_tok
-                                    : femu_slice_from_bytes(NULL, 0U);
+        uint8_t allow_mask = 0U;
+        if (svc->on_auth_blocking_policy != NULL) {
+          allow_mask = svc->on_auth_blocking_policy(svc->trigger_ctx, 1U /* beforeSignIn */);
+        } else {
+          const femu_profile_t *bp = &svc->profile;
+          if (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_id_token) allow_mask |= 1U;
+          if (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_access_token) allow_mask |= 2U;
+          if (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_refresh_token) allow_mask |= 4U;
+        }
+        femu_slice_t kept_id = (allow_mask & 1U) != 0U ? inbound_id_tok : femu_slice_from_bytes(NULL, 0U);
+        femu_slice_t kept_acc = (allow_mask & 2U) != 0U ? inbound_acc_tok : femu_slice_from_bytes(NULL, 0U);
+        femu_slice_t kept_ref = (allow_mask & 4U) != 0U ? inbound_ref_tok : femu_slice_from_bytes(NULL, 0U);
         if (kept_id.len > 0U || kept_acc.len > 0U || kept_ref.len > 0U) {
           if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeSignIn", provider_id,
                                            kept_id, kept_acc, kept_ref, &gate_blocking_ctx)) {
