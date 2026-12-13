@@ -7371,6 +7371,15 @@ static bool fs_extract_bearer(femu_services_t *svc,
     return fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, out_err,
                                       out_signed_result);
   }
+  if (!svc->profile.auth_allow_unsigned_id_tokens) {
+    bool ok = fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, out_err,
+                                         out_signed_result);
+    if (!ok) {
+      svc->fs_err_detail = NULL;
+      *out_err = FEMU_SVC_ERR_UNAUTHENTICATED;
+    }
+    return ok;
+  }
   *out_err = FEMU_SVC_ERR_UNAUTHENTICATED;
   return auth_extract_bearer_checked(svc, auth_header, audience, now, FS_TOKEN_EXPIRY_LEEWAY_SECS, arena, out_auth,
                                      out_is_admin_bypass, NULL);

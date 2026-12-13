@@ -116,7 +116,8 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
   femu_i128_t now;
   if (!femu_i128_from_millis_checked(now_ms, &now)) return FEMU_RTDB_TOKEN_INVALID;
   femu_slice_t project = project_of_instance(server->srv, ns);
-  if (server->srv->services.profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED) {
+  if (server->srv->services.profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED ||
+      !server->srv->services.profile.auth_allow_unsigned_id_tokens) {
     bool valid = verify_id_token_strict(server, token, project, now, arena);
     if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
     if (!valid) return FEMU_RTDB_TOKEN_INVALID;

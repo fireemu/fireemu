@@ -1,0 +1,6 @@
+Profile	ProductionExact	CustomFlag	IdFlag	IdTokenSigning
+strict	true	unset	unset	unset
+strict	true	true	false	unset
+strict	false	false	true	unset
+emulator	unset	false	false	unset
+strict	unset	true	true	session-rsa
