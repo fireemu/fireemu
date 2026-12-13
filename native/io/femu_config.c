@@ -1090,6 +1090,19 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     p->functions_isolation_function = dedicated;
     p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_ISOLATION;
   }
+  const femu_json_val_t *abt = member(f, "authBlockingToken");
+  if (abt != NULL) {
+    bool prod = abt->kind == FEMU_JSON_STRING && femu_slice_eq(abt->u.str_val, femu_slice_from_cstr("production"));
+    bool emu = abt->kind == FEMU_JSON_STRING && femu_slice_eq(abt->u.str_val, femu_slice_from_cstr("emulated"));
+    if (!prod && !emu) {
+      return cfg_fail(c, "functions.authBlockingToken must be \"emulated\" or \"production\"");
+    }
+    if (prod && c->cfg->profile.kind != FEMU_PROFILE_STRICT) {
+      return cfg_fail(c, "functions.authBlockingToken \"production\" requires the strict profile");
+    }
+    p->functions_auth_blocking_token_production = prod;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_FUNCTIONS_AUTH_BLOCKING_TOKEN;
+  }
   const femu_json_val_t *clock = member(f, "clock");
   if (clock != NULL) {
     if (clock->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "functions.clock must be an object");
@@ -1143,7 +1156,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
       !read_task_retry_mode(c, f, "taskRetryBackoff", "declared", FEMU_DEVDEF_FUNCTIONS_TASK_RETRY_BACKOFF,
                             &p->functions_task_retry_backoff_production)) return false;
   static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds", "taskRetryDefaults",
-                                      "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "isolation"};
+                                      "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "isolation", "authBlockingToken"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;
 }
@@ -2087,6 +2100,11 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
     p->auth_improved_email_privacy = privacy->u.bool_val;
     p->auth_improved_email_privacy_explicit = true;
   }
+  const femu_json_val_t *log_codes = member(a, "logActionCodes");
+  if (log_codes != NULL) {
+    if (log_codes->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.logActionCodes must be a boolean");
+    p->auth_log_action_codes = log_codes->u.bool_val;
+  }
   if (!read_auth_project_switches(c, a, p)) return false;
   const femu_json_val_t *blocking = member(a, "blockingFunctions");
   if (blocking != NULL && !read_auth_blocking_functions(c, blocking, p)) return false;
@@ -2138,7 +2156,7 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
                                        "tenantIdFormat", "allowUnsignedCustomTokens", "allowUnsignedIdTokens",
                                        "customTokenSigners", "idpSigners", "idpAssertions", "signIn", "client",
                                        "passwordPolicy", "totp", "quota", "quotaSimulation", "mfa", "authorizedDomains",
-                                       "multiTenant", "forwardInboundCredentials", "blockingFunctions"};
+                                       "multiTenant", "forwardInboundCredentials", "blockingFunctions", "logActionCodes"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }
