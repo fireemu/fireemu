@@ -733,6 +733,10 @@ Pub/Sub drops project resources on a committed create, reset or deletion. The de
 
 For counted RTDB regular expressions, FemuRtdbFinite proves bounds on concatenated word lengths and distinct prefixes, including the dead state after a longest word. PAL checks the width calculation. CBMC checks the graph shape with up to three states, the lower bound for symbolic 32-bit widths and counts, and temporary allocation cleanup on a two-state graph with allocation failures. These proofs do not establish full equivalence of determinization to the Rust loader.
 
+## Named session replacement on live Firestore streams
+
+Named reset, restore and deletion schedule a RESET and full replay for existing targets bound to that project. Default reset and restore still advance the global stream epoch. The named-listen differential table compares single-document gRPC and WebChannel event order against Rust, including an unchanged snapshot, a listener on a sibling project and further writes through a previously opened Write stream and REST. The comparison excludes token bytes and clock values. PAL and CBMC check when WebChannel can skip a refresh. NamedListen models at most three replacements, delayed delivery and default invalidation for two projects. The model assumes fair draining. Stream registration, allocation, transport scheduling and encoding remain outside these proofs.
+
 ## Live Listen responses under flow control
 
 Both transports allocate the smallest free positive target ID. PAL checks the first gap and admission priority, including the strict restriction on mixing assigned and explicit IDs. It proves progress of each loop iteration and the result on return. CBMC checks completion for arrays of up to five entries. ListenIds checks ID ownership and reuse. The public comparison includes ProtoJSON integer diagnostics and expectedCount for document targets. Query resume counts remain outside this comparison.

@@ -356,7 +356,7 @@ static bool scope_put_back(femu_services_t *svc, femu_session_registry_t *reg, f
     }
   }
   femu_arena_destroy(&arena);
-  if (ok) femu_services_bump_incarnation(svc); /* reads and transactions of before see no more of it */
+  if (ok) femu_services_replace_project(svc, project); /* reads and transactions of before see no more of it */
   return ok;
 }
 

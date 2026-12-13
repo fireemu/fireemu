@@ -80,11 +80,11 @@ def frames(body):
 
 
 class Subscription:
-    def __init__(self, host, target):
+    def __init__(self, host, target, database=DATABASE):
         self.host = host
         self.aid = 0
         self.offset = 1
-        status, headers, body = self.http("POST", {"database": DATABASE, "VER": 8, "RID": 1}, target, 0)
+        status, headers, body = self.http("POST", {"database": database, "VER": 8, "RID": 1}, target, 0)
         assert status == 200, (status, body)
         self.sid = headers["x-http-session-id"]
         handshake, = frames(body)

@@ -1,5 +1,6 @@
 #include "femu_wc_document_resume_policy.h"
 #include "femu_wc_target_order.h"
+#include "femu_stream_epoch.h"
 #include "femu_tx_pal.h"
 #include "femu_fs_rest_transaction.h"
 #include "femu_pipeline_pal.h"
@@ -642,6 +643,7 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
   svc->next_storage_gen = 1ULL;
   svc->next_upload_seq = 1ULL;
   svc->db_incarnation = 1ULL;
+  svc->stream_epoch = 1ULL;
   svc->mutation_seq = 0ULL;
   svc->next_tx_id = 1ULL;
   svc->next_write_stream_seq = 1ULL;
@@ -804,8 +806,11 @@ static void fs_db_rulesets_destroy(femu_services_t *svc) {
   svc->fs_db_ruleset_count = 0U;
 }
 
+static void detach_listeners(femu_services_t *svc);
+
 void femu_services_destroy(femu_services_t *svc) {
   if (svc == NULL) return;
+  detach_listeners(svc);
   femu_storage_clear_uploads(svc);
   tx_clear_all(svc);
   femu_fs_timeline_list_destroy(svc->fs_timelines);
@@ -941,9 +946,7 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   }
   svc->next_storage_gen = svc->snap_storage_gen[slot];
   femu_fs_timeline_replace(svc, NULL, restored);
-  svc->db_incarnation++;
-  svc->mutation_seq++;
-  tx_clear_all(svc);
+  femu_services_bump_incarnation(svc);
   /* Replaces the dynamic debug tokens; the rotation after it drops the replaced state's observations. */
   (void)femu_appcheck_restore_dynamic_tokens(svc->appcheck, (size_t)slot);
   femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a restore stop verifying */
@@ -1022,9 +1025,7 @@ bool femu_services_reset_all(femu_services_t *svc) {
   svc->next_uid_seq = 1ULL;
   svc->next_storage_gen = 1ULL;
   femu_fs_timeline_replace(svc, NULL, NULL);
-  svc->db_incarnation++;
-  svc->mutation_seq++;
-  tx_clear_all(svc);
+  femu_services_bump_incarnation(svc);
   femu_appcheck_commit_scoped_reset(svc->appcheck, appcheck_default_reset_includes, svc, appcheck);
   /* The project's reset generation moves on: its used OIDC credentials are forgotten (`used_credential_key`). */
   femu_oidc_used_forget_daemon(svc->oidc_used);
@@ -1032,11 +1033,16 @@ bool femu_services_reset_all(femu_services_t *svc) {
   return true;
 }
 
-void femu_services_bump_incarnation(femu_services_t *svc) {
-  if (svc == NULL) return;
+static void bump_database_incarnation(femu_services_t *svc) {
   svc->db_incarnation++;
   svc->mutation_seq++;
   tx_clear_all(svc);
+}
+
+void femu_services_bump_incarnation(femu_services_t *svc) {
+  if (svc == NULL) return;
+  svc->stream_epoch++;
+  bump_database_incarnation(svc);
 }
 
 /* Microsecond-aligned monotonic commit timestamp (`store.rs:5387-5396`), strictly advancing
@@ -19315,7 +19321,7 @@ femu_grpc_write_stream_t *femu_services_write_stream_create(const femu_services_
   femu_grpc_write_stream_t *ws =
       (femu_grpc_write_stream_t *)calloc(1U, sizeof(femu_grpc_write_stream_t));
   if (ws == NULL) return NULL;
-  ws->incarnation = svc != NULL ? svc->db_incarnation : 1ULL;
+  ws->incarnation = svc != NULL ? svc->stream_epoch : 1ULL;
   (void)svc_csprng_bytes(ws->token_prefix, sizeof(ws->token_prefix));
   return ws;
 }
@@ -19360,7 +19366,7 @@ bool femu_services_write_stream_step(femu_services_t *svc,
   s_fs_map_detail = NULL;
   svc->fs_err_detail = NULL;
 
-  if (!femu_tx_incarnation_matches(ws->incarnation, svc->db_incarnation)) {
+  if (!femu_tx_incarnation_matches(ws->incarnation, svc->stream_epoch)) {
     *out_grpc_status = FEMU_GRPC_ABORTED;
     *out_grpc_msg = "the session was reset";
     return true;
@@ -19674,11 +19680,14 @@ typedef struct {
   femu_arena_t q_arena;
   femu_structured_query_t sq;
   uint8_t target_tag8[8];
+  bool replay;
   listen_doc_snap_t *view;
   size_t view_count;
 } listen_target_t;
 
 struct femu_grpc_listen_stream {
+  femu_grpc_listen_stream_t **link;
+  femu_grpc_listen_stream_t *next;
   femu_grpc_appcheck_context_t *appcheck;
   bool webchannel;
   bool id_refused;
@@ -19724,15 +19733,21 @@ static void listen_target_clear(listen_target_t *t) {
   memset(t, 0, sizeof(*t));
 }
 
-femu_grpc_listen_stream_t *femu_services_listen_stream_create(const femu_services_t *svc) {
+femu_grpc_listen_stream_t *femu_services_listen_stream_create(femu_services_t *svc) {
   femu_grpc_listen_stream_t *ls =
       (femu_grpc_listen_stream_t *)calloc(1U, sizeof(femu_grpc_listen_stream_t));
   if (ls == NULL) return NULL;
-  ls->incarnation = svc != NULL ? svc->db_incarnation : 1ULL;
+  if (svc != NULL) {
+    ls->link = &svc->listeners;
+    ls->next = svc->listeners;
+    if (ls->next) ls->next->link = &ls->next;
+    svc->listeners = ls;
+  }
+  ls->incarnation = svc != NULL ? svc->stream_epoch : 1ULL;
   return ls;
 }
 
-femu_grpc_listen_stream_t *femu_services_wc_listen_stream_create(const femu_services_t *svc) {
+femu_grpc_listen_stream_t *femu_services_wc_listen_stream_create(femu_services_t *svc) {
   femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(svc);
   if (ls != NULL) ls->webchannel = true;
   return ls;
@@ -19778,8 +19793,32 @@ static bool wc_listen_token_matches(const femu_services_t *svc, femu_slice_t tok
                           femu_slice_from_bytes(mac, WC_TOKEN_MAC));
 }
 
+static void unlink_listener(femu_grpc_listen_stream_t *ls) {
+  if (ls->link == NULL) return;
+  *ls->link = ls->next;
+  if (ls->next) ls->next->link = ls->link;
+  ls->link = NULL;
+  ls->next = NULL;
+}
+
+static void detach_listeners(femu_services_t *svc) {
+  while (svc->listeners) unlink_listener(svc->listeners);
+}
+
+/* Keep the reset on each existing target until the transport can drain it. A target added during backpressure already sees the replacement. */
+void femu_services_replace_project(femu_services_t *svc, femu_slice_t project) {
+  bump_database_incarnation(svc);
+  for (femu_grpc_listen_stream_t *ls = svc->listeners; ls; ls = ls->next) {
+    if (!ls->bound_db || ls->project_id_len != project.len || memcmp(ls->project_id, project.ptr, project.len) != 0) continue;
+    for (size_t i = 0U; i < ls->target_capacity; i++) {
+      if (ls->targets[i].active) ls->targets[i].replay = true;
+    }
+  }
+}
+
 void femu_services_listen_stream_destroy(femu_grpc_listen_stream_t *ls) {
   if (ls == NULL) return;
+  unlink_listener(ls);
   for (size_t i = 0U; i < ls->target_capacity; i++) {
     if (ls->targets[i].active) listen_target_clear(&ls->targets[i]);
   }
@@ -20097,7 +20136,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
   s_fs_decode_detail = NULL;
   svc->fs_err_detail = NULL;
 
-  if (!femu_tx_incarnation_matches(ls->incarnation, svc->db_incarnation)) {
+  if (!femu_tx_incarnation_matches(ls->incarnation, svc->stream_epoch)) {
     *out_grpc_status = FEMU_GRPC_ABORTED;
     *out_grpc_msg = "the session was reset";
     return true;
@@ -20868,7 +20907,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
     *out_grpc_msg = "";
     return true;
   }
-  if (!femu_tx_incarnation_matches(ls->incarnation, svc->db_incarnation)) {
+  if (!femu_tx_incarnation_matches(ls->incarnation, svc->stream_epoch)) {
     *out_grpc_status = FEMU_GRPC_ABORTED;
     *out_grpc_msg = "the session was reset";
     return true;
@@ -20893,7 +20932,11 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
     *out_grpc_status = svc_err_to_grpc_code(svc, clock_error, out_grpc_msg);
     return true;
   }
-  if (ls->webchannel && ls->wc_seen_version == snapshot_version) {
+  bool replaced = false;
+  for (size_t i = 0U; i < ls->target_capacity; i++) {
+    if (ls->targets[i].replay) replaced = true;
+  }
+  if (femu_listen_skip_refresh(ls->webchannel, replaced, ls->wc_seen_version, snapshot_version)) {
     *out_grpc_status = FEMU_GRPC_OK;
     *out_grpc_msg = "";
     return true;
@@ -20920,6 +20963,22 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
   wire.listen_sink = sink;
   bool emitted_any = false;
   bool has_targets = false;
+
+  for (size_t i = 0U; i < count; i++) {
+    listen_target_t *t = &ls->targets[slots[i]];
+    if (!t->replay) continue;
+    if (!encode_listen_target_change_frame(&wire, arena, 4U /* RESET */, &t->target_id, 1U, false, 0U, NULL,
+                                            (femu_slice_t){0}, false, read_ts)) {
+      sbuf_free(&wire);
+      *out_grpc_status = FEMU_GRPC_INTERNAL;
+      *out_grpc_msg = "Out of memory";
+      return true;
+    }
+    listen_free_view(t->view, t->view_count);
+    t->view = NULL;
+    t->view_count = 0U;
+    emitted_any = true;
+  }
 
   for (size_t i = 0U; i < count; i++) {
     listen_target_t *t = &ls->targets[slots[i]];
@@ -21086,6 +21145,27 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
     listen_free_view(t->view, t->view_count);
     t->view = new_snaps;
     t->view_count = new_cnt;
+    if (t->replay) {
+      uint8_t token[WC_TOKEN_BYTES];
+      femu_slice_t current = rtok;
+      if (ls->webchannel) {
+        const uint8_t *scope = svc->profile.enforce_limits ? ls->wc_database_tag : t->target_tag8;
+        if (!wc_listen_token_issue(svc, snapshot_version, scope, read_ts, token)) {
+          sbuf_free(&wire);
+          *out_grpc_status = FEMU_GRPC_INTERNAL;
+          *out_grpc_msg = "Could not issue Listen token";
+          return true;
+        }
+        current = femu_slice_from_bytes(token, sizeof(token));
+      }
+      if (!encode_listen_target_change_frame(&wire, arena, 3U /* CURRENT */, &tid, 1U, false, 0U, NULL, current, true, read_ts)) {
+        sbuf_free(&wire);
+        *out_grpc_status = FEMU_GRPC_INTERNAL;
+        *out_grpc_msg = "Out of memory";
+        return true;
+      }
+      t->replay = false;
+    }
   }
 
   if (femu_wc_refresh_boundary(ls->webchannel, has_targets, emitted_any)) {

@@ -116,7 +116,7 @@ class Grpc:
         assert line, "Listen ended before the next snapshot"
         (tag, event), = fields(base64.b64decode(line.strip(), validate=True))
         if tag == 2:
-            kind = ("NO_CHANGE", "ADD", "REMOVE", "CURRENT")[one(event, 1) or 0]
+            kind = ("NO_CHANGE", "ADD", "REMOVE", "CURRENT", "RESET")[one(event, 1) or 0]
             cause = one(event, 3)
             if cause:
                 return kind, ids(event, 2), one(cause, 1), one(cause, 2).decode()
@@ -181,11 +181,11 @@ class WebChannel:
 
 
 @contextmanager
-def listen(host, transport):
+def listen(host, transport, method="Listen"):
     if transport == "webchannel":
         yield WebChannel(host)
         return
-    with subprocess.Popen(["node", Path(__file__).with_suffix(".mjs"), host],
+    with subprocess.Popen(["node", Path(__file__).with_suffix(".mjs"), host, method],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
         try:
             yield Grpc(process)

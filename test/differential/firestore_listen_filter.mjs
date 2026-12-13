@@ -7,7 +7,7 @@ const client = http2.connect('http://' + process.argv[2]);
 client.setTimeout(5000, () => client.destroy(new Error('Listen stalled')));
 const input = createInterface({input: process.stdin});
 try {
-  const stream = client.request({':method': 'POST', ':path': '/google.firestore.v1.Firestore/Listen',
+  const stream = client.request({':method': 'POST', ':path': '/google.firestore.v1.Firestore/' + (process.argv[3] || 'Listen'),
     'content-type': 'application/grpc', te: 'trailers', authorization: 'Bearer owner'});
   input.on('line', line => {
     const message = Buffer.from(line, 'base64');

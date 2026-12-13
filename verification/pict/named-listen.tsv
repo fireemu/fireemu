@@ -1,0 +1,13 @@
+Action	Transport	Project
+reset	grpc	owned
+reset	webchannel	owned
+restore	grpc	owned
+restore	webchannel	owned
+delete	grpc	owned
+delete	webchannel	owned
+unchanged	grpc	owned
+unchanged	webchannel	owned
+delete	grpc	sibling
+unchanged	webchannel	sibling
+restore	webchannel	sibling
+reset	grpc	sibling
