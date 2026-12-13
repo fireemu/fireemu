@@ -1380,9 +1380,9 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   /* `GET /v1/sessions/default` is answered by `femu_control_sessions_route` above. */
 
   /* `POST /v1/sessions/default/reset` (or `/reset`): wipes store AND named snapshots, leaves `VirtualClock` untouched */
+  const bool session_reset = femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/reset"));
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
-      (femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/reset")) ||
-       femu_slice_eq(p, femu_slice_from_cstr("/reset")))) {
+      (session_reset || femu_slice_eq(p, femu_slice_from_cstr("/reset")))) {
     bool wait_for_fn = true;
     if (req->body.len > 0U) {
       femu_json_val_t jres;
@@ -1426,6 +1426,15 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
           "Service Unavailable",
           "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"Functions worker failed to restart\"}}",
           ka);
+      return;
+    }
+    if (session_reset) {
+      /* The reference daemon installs two hooks, for Pub/Sub with Functions and for Remote Config.
+       * Server initialization restricts the project ID to lowercase letters, digits and hyphens. */
+      char response[128U + sizeof(srv->project_id)];
+      snprintf(response, sizeof(response), "{\"hooks\":2,\"project\":\"%s\",\"reset\":true,\"scope\":\"default\",\"session\":\"default\"}",
+               srv->project_id);
+      send_http1_json(srv, c, 200U, "OK", response, ka);
       return;
     }
     femu_i128_t now = femu_vclock_sample(&srv->clock, reading);

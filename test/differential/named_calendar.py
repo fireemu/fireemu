@@ -4,7 +4,7 @@ import csv
 from pathlib import Path
 import sys
 
-from appcheck_observation_time import daemon
+from appcheck_observation_time import PROJECT, daemon
 
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/named-calendar.tsv"
@@ -48,6 +48,14 @@ def check_dispatch(request):
             assert read["clock"] == reply, (reply, read)
 
 
+def check_reset(request):
+    session = BASE + "/default"
+    before = request(session, control=True)[1]["clock"]
+    response = request(session + "/reset", control=True, body={})
+    assert response == (200, {"hooks": 2, "project": PROJECT, "reset": True, "scope": "default", "session": "default"}), response
+    assert request(session, control=True)[1]["clock"] == before
+
+
 def run(binary, reference, rows, rejected):
     results = []
     with daemon(binary, START, reference, enabled=False) as request:
@@ -75,7 +83,12 @@ def run(binary, reference, rows, rejected):
                 assert before == reply["clock"], (row, before, reply)
             results.append((response, reply["clock"]))
         results.extend(rejected_commands(request, rejected))
+        check_reset(request)
         check_dispatch(request)
+    with daemon(binary, "9999-12-31T23:59:59Z", reference, enabled=False) as request:
+        status, reply = request(BASE + "/default/clock:advance", control=True, body={"seconds": 1})
+        assert status == 200 and reply["clock"] == "nanos=253402300800000000000", reply
+        check_reset(request)
     return results
 
 
