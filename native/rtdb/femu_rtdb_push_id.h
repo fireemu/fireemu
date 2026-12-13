@@ -26,6 +26,8 @@ typedef struct {
   uint64_t rng;
 } femu_rtdb_push_id_gen_t;
 
+uint64_t femu_rtdb_split_mix(femu_rtdb_push_id_gen_t *gen);
+
 /* --- C-with-PAL kernels --- */
 
 /* Adds one to the random digits (base 64, last digit least significant); false when every digit was already 63

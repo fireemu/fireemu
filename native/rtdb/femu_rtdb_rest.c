@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "femu_rtdb_ws.h"
 #include "femu_rtdb_key.h"
 #include "femu_rtdb_push_id.h"
 #include "femu_rtdb_rules_eval.h"
@@ -90,6 +91,10 @@ struct femu_rtdb_db {
   char *default_namespace;
   /* One generator for the whole server, so push ids increase across namespaces. */
   femu_rtdb_push_id_gen_t push_ids;
+  femu_rtdb_push_id_gen_t sessions;
+  uint64_t clients, errors;
+  femu_rtdb_ws_t *sockets;
+  int64_t last_now_ms;
   /* Sorted by the bytes of the name. */
   rest_namespace_t **namespaces;
   size_t namespace_count;
@@ -122,6 +127,7 @@ femu_rtdb_db_t *femu_rtdb_db_create(const femu_rtdb_rest_options_t *options, uin
   if (db == NULL) return NULL;
   memset(db, 0, sizeof(*db));
   db->options = *options;
+  femu_rtdb_push_id_init(&db->sessions, seed ^ 0x5EED5E551011D5EDULL);
   db->default_namespace = (char *)rest_malloc(name.len + 1U);
   if (db->default_namespace == NULL) {
     free(db);
@@ -216,6 +222,8 @@ static femu_rtdb_tree_t *namespace_tree(femu_rtdb_db_t *db, femu_slice_t ns) {
   return &made->tree;
 }
 
+static void ws_rules_loaded(femu_rtdb_db_t *db, femu_slice_t ns);
+
 bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t text, char **detail, size_t *detail_len) {
   uint8_t checked[FEMU_RTDB_NAMESPACE_MAX_BYTES];
   size_t checked_len = 0U;
@@ -226,7 +234,9 @@ bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t t
       checked_len != ns.len || (ns.len > 0U && memcmp(checked, ns.ptr, ns.len) != 0)) {
     return false;
   }
-  return femu_rtdb_rules_store_set(db->loaded, ns, text.ptr, text.len, detail, detail_len) == FEMU_RTDB_RULES_SET_OK;
+  if (femu_rtdb_rules_store_set(db->loaded, ns, text.ptr, text.len, detail, detail_len) != FEMU_RTDB_RULES_SET_OK) return false;
+  ws_rules_loaded(db, ns);
+  return true;
 }
 
 bool femu_rtdb_db_declare_index(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path, femu_slice_t spec) {
@@ -385,6 +395,8 @@ typedef struct {
   femu_rtdb_access_t access;
   /* `auth` as the rules see it (`Access::auth`): a user's, an administrator's override, else NULL (null). */
   const femu_rtdb_json_t *auth;
+  femu_rtdb_err_t patch_error;
+  const femu_rtdb_patch_entry_t *patch_entries;
   bool want_etag;
   bool has_if_match;
   bool has_if_none_match;
@@ -852,7 +864,11 @@ bool femu_rtdb_rest_anonymous_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, co
   return may_read(&read, query, FEMU_RTDB_READ_STREAM);
 }
 
+static void ws_notify(const rest_call_t *call, const femu_rtdb_path_t *base, const femu_rtdb_path_t *paths,
+                      size_t count, const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after);
+
 static void observe_read_permissions(const rest_call_t *call) {
+  ws_notify(call, NULL, NULL, 0U, NULL, NULL);
   if (call->observer != NULL && call->observer->read_permissions_changed != NULL) {
     call->observer->read_permissions_changed(call->observer->ctx, call->ns);
   }
@@ -1317,12 +1333,17 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
-  bool observed = call->observer != NULL && call->observer->committed_set != NULL;
+  bool observed = call->db->sockets != NULL || (call->observer != NULL && call->observer->committed_set != NULL);
   femu_rtdb_tree_t before;
   if (observed) femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_err_t err = femu_rtdb_tree_set(tree, &call->path, value, context, &written);
   if (observed) {
-    if (err == FEMU_RTDB_OK) call->observer->committed_set(call->observer->ctx, call->ns, &call->path, &before, tree, false);
+    if (err == FEMU_RTDB_OK) {
+      ws_notify(call, &call->path, NULL, 1U, &before, tree);
+      if (call->observer != NULL && call->observer->committed_set != NULL) {
+        call->observer->committed_set(call->observer->ctx, call->ns, &call->path, &before, tree, false);
+      }
+    }
     femu_rtdb_tree_destroy(&before);
   }
   if (err != FEMU_RTDB_OK) {
@@ -1365,13 +1386,18 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
-  bool observed = has_child_path && call->observer != NULL && call->observer->committed_set != NULL;
+  bool observed = has_child_path && (call->db->sockets != NULL || (call->observer != NULL && call->observer->committed_set != NULL));
   femu_rtdb_tree_t before;
   if (observed) femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_err_t err =
       femu_rtdb_tree_set_child(tree, &call->path, (const uint8_t *)id, FEMU_RTDB_PUSH_ID_LEN, body->json, context, NULL);
   if (observed) {
-    if (err == FEMU_RTDB_OK) call->observer->committed_set(call->observer->ctx, call->ns, &pushed, &before, tree, true);
+    if (err == FEMU_RTDB_OK) {
+      ws_notify(call, &pushed, NULL, 1U, &before, tree);
+      if (call->observer != NULL && call->observer->committed_set != NULL) {
+        call->observer->committed_set(call->observer->ctx, call->ns, &pushed, &before, tree, true);
+      }
+    }
     femu_rtdb_tree_destroy(&before);
   }
   if (err != FEMU_RTDB_OK) {
@@ -1406,12 +1432,21 @@ static void answer_too_large(femu_rtdb_response_t *response) {
 }
 
 static void answer_patch_error(rest_call_t *call, femu_rtdb_err_t err) {
+  call->patch_error = err;
   if (err == FEMU_RTDB_ERR_OOM) {
     answer_out_of_memory(call->response);
   } else if (err == FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE) {
     answer_error(call->response, 400U, "could not set priority on non-existent node");
   } else {
     answer_error(call->response, 400U, PATCH_ERROR);
+  }
+}
+
+static void ws_commit_patch(rest_call_t *call, const femu_rtdb_path_t *paths, size_t count,
+                            const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after) {
+  ws_notify(call, &call->path, paths, count, before, after);
+  if (call->observer != NULL && call->observer->committed_patch != NULL) {
+    call->observer->committed_patch(call->observer->ctx, call->ns, &call->path, paths, count, before, after);
   }
 }
 
@@ -1426,6 +1461,7 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
     case FEMU_RTDB_PATCH_REFUSED: answer_error(call->response, 400U, PATCH_ERROR); return;
     case FEMU_RTDB_PATCH_OOM: answer_too_large(call->response); return;
   }
+  call->patch_entries = entries;
   bool bypass = bypasses(call);
   const femu_rtdb_rules_t *rules = bypass ? NULL : femu_rtdb_rules_store_get(call->db->loaded, call->ns, NULL);
   femu_rtdb_tree_t *tree = NULL;
@@ -1495,14 +1531,14 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
     answer_too_large(call->response);
     return;
   }
-  bool observed = count != 0U && call->observer != NULL && call->observer->committed_patch != NULL;
+  bool observed = count != 0U && (call->db->sockets != NULL || (call->observer != NULL && call->observer->committed_patch != NULL));
   femu_rtdb_tree_t original;
   if (rules == NULL) {
     if (observed) femu_rtdb_tree_save_scope(tree, &original);
     femu_rtdb_err_t err = femu_rtdb_tree_update_parsed(tree, joined, values, count, context);
     if (observed) {
       if (err == FEMU_RTDB_OK) {
-        call->observer->committed_patch(call->observer->ctx, call->ns, &call->path, paths, count, &original, tree);
+        ws_commit_patch(call, paths, count, &original, tree);
       }
       femu_rtdb_tree_destroy(&original);
     }
@@ -1525,7 +1561,7 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
         if (observed) femu_rtdb_tree_save_scope(tree, &original);
         femu_rtdb_tree_restore_scope(tree, &trial);
         if (observed) {
-          call->observer->committed_patch(call->observer->ctx, call->ns, &call->path, paths, count, &original, tree);
+          ws_commit_patch(call, paths, count, &original, tree);
           femu_rtdb_tree_destroy(&original);
         }
         return;
@@ -2018,6 +2054,7 @@ void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_
   call.response = response;
   call.observer = observer;
   call.arena = &arena;
+  db->last_now_ms = now_ms;
   call.now_ms = now_ms;
   size_t path_len = 0U;
   while (path_len < request->target.len && request->target.ptr[path_len] != (uint8_t)'?') path_len++;
@@ -2040,3 +2077,5 @@ void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *reques
                            femu_rtdb_response_t *response) {
   femu_rtdb_rest_handle_observed(db, request, now_ms, remote, NULL, response);
 }
+
+#include "femu_rtdb_ws.inc"

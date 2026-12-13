@@ -1066,7 +1066,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_route_edges(void) {
   for (size_t i = 0U; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
     snprintf(target, sizeof(target), "%s?v=5&ns=demo-test", k_paths[i]);
     CHECK(rt5_port_get(&srv, target, NULL, resp, sizeof(resp)) == 400U);
-    CHECK((strstr(resp, "RTDB-7") != NULL) == (i < 2U));
+    CHECK((strstr(resp, "RTDB-7") != NULL) == (i == 1U));
   }
   CHECK(rt5_port_get(&srv, "/a.json?ns=demo-test", NULL, resp, sizeof(resp)) == 200U);
   const char *ct = strstr(resp, "Content-Type: ");

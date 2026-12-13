@@ -1,5 +1,13 @@
 /* The initial RTDB server-sent event, as in the reference's Database::subscribe. */
 #define FEMU_TEST_SUITES_RTDB_7(X) \
+  X(test_rtdb_ws_oom) \
+  X(test_rtdb_ws_pending) \
+  X(test_rtdb_ws_reload) \
+  X(test_rtdb_ws_bound) \
+  X(test_rtdb_ws_priority) \
+  X(test_rtdb_ws_edges) \
+  X(test_rtdb_ws_port) \
+  X(test_rtdb_ws_protocol) \
   X(test_rtdb_7_initial_stream) \
   X(test_rtdb_7_initial_stream_memory) \
   X(test_rtdb_7_initial_stream_flow) \
@@ -1519,4 +1527,377 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_stream_filtered_anonymous(void) {
     count++;
   }
   CHECK(fclose(rows) == 0 && count > 0U);
+}
+
+#include "femu_rtdb_ws.h"
+
+typedef struct {
+  size_t count, length[4];
+  char text[2048];
+} rt_ws_log_t;
+
+static bool rt_ws_capture(void *ctx, femu_slice_t frame) {
+  rt_ws_log_t *log = ctx;
+  CHECK(log->count < 4U);
+  log->length[log->count++] = frame.len;
+  size_t n = strlen(log->text);
+  if (frame.len < sizeof(log->text) - n) {
+    memcpy(log->text + n, frame.ptr, frame.len);
+    log->text[n + frame.len] = '\0';
+  }
+  return true;
+}
+
+static void rt_ws_send(femu_rtdb_ws_t *ws, const char *text) {
+  CHECK(femu_rtdb_ws_receive(ws, femu_slice_from_cstr(text), 1000, NULL) == 0);
+}
+
+static void rt_ws_expect(femu_rtdb_ws_t *ws, rt_ws_log_t *log, const char *action, const char *body, const char *want) {
+  char msg[1024];
+  snprintf(msg, sizeof(msg), "{\"t\":\"d\",\"d\":{\"a\":\"%s\",\"b\":%s}}", action, body);
+  *log = (rt_ws_log_t){0};
+  rt_ws_send(ws, msg);
+  if (!strstr(log->text, want)) fprintf(stderr, "%s: expected %s, got %s\n", action, want, log->text);
+  CHECK(strstr(log->text, want) != NULL);
+}
+
+static void rt_ws_pict(femu_rtdb_ws_t *ws, rt_ws_log_t *log) {
+  FILE *rows = fopen("verification/pict/rtdb_ws.tsv", "r");
+  char line[128], framing[24], action[16], value[16];
+  CHECK(rows && fgets(line, sizeof(line), rows));
+  size_t cases = 0;
+  char *text = malloc(60000);
+  CHECK(text);
+  while (fgets(line, sizeof(line), rows)) {
+    CHECK(sscanf(line, "%23s %15s %15s", framing, action, value) == 3);
+    size_t n = (size_t)snprintf(text, 128, "{\"t\":\"d\",\"d\":{\"a\":\"%s\",\"b\":{\"p\":\"data\",\"d\":{\"x\":\"", action);
+    bool unicode = strcmp(value, "unicode") == 0, small = strcmp(value, "small") == 0;
+    size_t chars = unicode ? 17000U : small ? 2U : 40000U;
+    for (size_t i = 0; i < chars; ++i) {
+      memcpy(text + n, unicode ? "\xe7\x81\xab" : "a", unicode ? 3 : 1);
+      n += unicode ? 3 : 1;
+    }
+    strcpy(text + n, "\"}}}}");
+    n += 5U;
+    *log = (rt_ws_log_t){0};
+    if (strcmp(framing, "split") == 0) {
+      rt_ws_send(ws, "2");
+      CHECK(femu_rtdb_ws_receive(ws, femu_slice_from_bytes((uint8_t *)text, 9), 0, NULL) == 0);
+      CHECK(!log->count);
+      rt_ws_send(ws, text + 9);
+    } else if (strcmp(framing, "continuation") == 0) {
+      femu_ws_assembler_t assembler;
+      femu_ws_message_t message;
+      femu_ws_assembler_init(&assembler, FEMU_RTDB_WS_LIMIT);
+      CHECK(femu_ws_assembler_push(&assembler, false, FEMU_WS_OP_TEXT, femu_slice_from_bytes((uint8_t *)text, 9),
+                                   &message) == FEMU_WS_OK && message.kind == FEMU_WS_MSG_NONE);
+      CHECK(femu_ws_assembler_push(&assembler, true, FEMU_WS_OP_CONTINUATION,
+                                   femu_slice_from_bytes((uint8_t *)text + 9, n - 9), &message) == FEMU_WS_OK);
+      CHECK(message.kind == FEMU_WS_MSG_TEXT && femu_rtdb_ws_receive(ws, message.payload, 0, NULL) == 0);
+      femu_ws_assembler_destroy(&assembler);
+    } else {
+      CHECK(strcmp(framing, "single") == 0);
+      rt_ws_send(ws, text);
+    }
+    if (strcmp(action, "echo") != 0) {
+      CHECK(log->count == 1 && strstr(log->text, "\"s\":\"ok\""));
+      *log = (rt_ws_log_t){0};
+      rt_ws_send(ws, "{\"t\":\"d\",\"d\":{\"a\":\"g\",\"b\":{\"p\":\"data\"}}}");
+    }
+    if (small) CHECK(log->count == 1 && strstr(log->text, "aa"));
+    else {
+      CHECK(log->count == (unicode ? 3U : 4U) && log->text[0] == (unicode ? '2' : '3'));
+      CHECK(unicode ? log->length[1] > 48000U : log->length[1] == 16384U);
+    }
+    cases++;
+  }
+  CHECK(cases >= 9);
+  free(text);
+  fclose(rows);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_ws_protocol(void) {
+  femu_rtdb_db_t *db = rt5_db(false, false);
+  rt_ws_log_t log = {0}, peer = {0};
+  femu_slice_t ns = femu_slice_from_cstr("demo-test"), host = femu_slice_from_cstr("localhost");
+  femu_rtdb_ws_t *ws = femu_rtdb_ws_open(db, ns, host, 42, rt_ws_capture, &log);
+  CHECK(ws && strstr(log.text, "\"ts\":42,\"v\":\"5\",\"h\":\"localhost\",\"s\":\""));
+  CHECK(femu_rtdb_ws_fits(1U, FEMU_RTDB_WS_LIMIT - 1U) && !femu_rtdb_ws_fits(1U, FEMU_RTDB_WS_LIMIT));
+  rt_ws_send(ws, "0");
+  rt_ws_send(ws, "000000");
+  rt_ws_send(ws, "2");
+  rt_ws_send(ws, "{\"t\":\"c\",");
+  CHECK(log.count == 1U);
+  rt_ws_send(ws, "\"d\":{\"t\":\"p\"}}");
+  CHECK(log.count == 2U && strstr(log.text, "\"t\":\"o\",\"d\":null"));
+  rt_ws_pict(ws, &log);
+  rt_ws_expect(ws, &log, "s", "{\"c\":{}}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "auth", "{\"cred\":\"" RT5_JWT "\"}", "\"uid\":\"u1\"");
+  rt_ws_expect(ws, &log, "unauth", "{}", "unauthenticated");
+  rt_ws_expect(ws, &log, "q", "{\"p\":\"a\"}", "\"d\":{}");
+  CHECK(log.count == 1U);
+  rt_ws_expect(ws, &log, "p", "{\"p\":\"a/x\",\"d\":1,\"h\":\"\"}", "\"p\":\"a/x\",\"d\":1");
+  CHECK(log.count == 2U && strstr(log.text, "\"s\":\"ok\",\"d\":1"));
+  rt_ws_expect(ws, &log, "p", "{\"p\":\"a/x\",\"d\":2,\"h\":\"\"}", "datastale");
+  rt_ws_expect(ws, &log, "m", "{\"p\":\"a\",\"d\":{\"x\":2,\"y\":3}}", "\"a\":\"m\"");
+  CHECK(log.count == 2U);
+  rt_ws_expect(ws, &log, "n", "{\"p\":\"a\"}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "q", "{\"p\":\"a\",\"t\":2,\"q\":{\"i\":\".key\",\"l\":1,\"vf\":\"l\"}}",
+               "\"p\":\"a\",\"d\":{\"x\":2},\"t\":2");
+  CHECK(log.count == 2U);
+  log = (rt_ws_log_t){0};
+  CHECK(rt5_do(db, "PUT", "/a/x.json?ns=demo-test", NULL, "4") == 200U);
+  CHECK(log.count == 1U && strstr(log.text, "\"p\":\"a/x\",\"d\":4,\"t\":2"));
+  femu_rtdb_ws_t *other = femu_rtdb_ws_open(db, ns, host, 43, rt_ws_capture, &peer);
+  CHECK(other != NULL);
+  rt_ws_expect(other, &peer, "gauth", "{\"cred\":\"owner\"}", "\"expires\":3601");
+  rt_ws_expect(other, &peer, "om", "{\"p\":\"a\",\"d\":{\"x\":5,\"y\":6}}", "\"s\":\"ok\"");
+  rt_ws_expect(other, &peer, "oc", "{\"p\":\"a/y\"}", "\"s\":\"ok\"");
+  rt_ws_expect(other, &peer, "o", "{\"p\":\"a/z\",\"d\":{\".sv\":\"timestamp\"}}", "\"s\":\"ok\"");
+  femu_rtdb_ws_disconnect(other, 99, NULL);
+  rt_ws_expect(ws, &log, "g", "{\"p\":\"a\"}", "{\"x\":5,\"y\":3,\"z\":99}");
+  CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=demo-test", RT5_OWNER, "{\"rules\":{\".read\":false}}") == 200U);
+  CHECK(strstr(log.text, "\"a\":\"c\"") && strstr(log.text, "\"sin\":true,\"ein\":true"));
+  rt_ws_expect(ws, &log, "q", "{\"p\":\"a\"}", "permission_denied");
+  rt_ws_expect(ws, &log, "p", "{\"p\":\"a\",\"d\":0}", "permission_denied");
+  char large[17001];
+  memset(large, 'a', 17000);
+  large[17000] = 0;
+  log = (rt_ws_log_t){0};
+  rt_ws_send(ws, "3");
+  rt_ws_send(ws, "{\"t\":\"d\",\"d\":{\"a\":\"echo\",\"b\":{\"d\":\"");
+  rt_ws_send(ws, large);
+  rt_ws_send(ws, "\"}}}");
+  CHECK(log.count == 3U && log.text[0] == '2' && log.length[1] == 16384U);
+  femu_rtdb_ws_disconnect(ws, 100, NULL);
+  rt5_end(db);
+}
+
+/* Exercise the real product port without requiring a listening TCP port. */
+static void rt_ws_port_case(bool stall, bool reset) {
+  femu_server_t srv = {0};
+  femu_conn_t conn = {0};
+  int fds[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  CHECK(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0 && fcntl(fds[1], F_SETFL, O_NONBLOCK) == 0);
+  CHECK(femu_event_loop_init(&srv.loop));
+  femu_vclock_init_following(&srv.clock, femu_i128_zero(), femu_i128_zero());
+  femu_profile_init(&srv.services.profile);
+  femu_profile_set(&srv.services.profile, FEMU_PROFILE_EMULATOR);
+  size_t port = FEMU_PRODUCT_DATABASE;
+  srv.product_ops[port] = &femu_rtdb_product_ops;
+  srv.product_ctx[port] = femu_rtdb_product_ops.create(&srv);
+  srv.conns = &conn;
+  srv.max_conns = 1;
+  conn.active = true;
+  conn.fd = fds[0];
+  conn.gen = 1;
+  conn.product_port = (uint8_t)(port + 1U);
+  CHECK(srv.product_ctx[port] && femu_product_port_on_accept(&srv, &conn, port));
+  static const char request[] = "GET /.ws?v=5&ns=demo-test HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                                "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+  static const uint8_t mask[] = {1, 2, 3, 4};
+  static const uint8_t listen[] = "{\"t\":\"d\",\"d\":{\"a\":\"q\",\"b\":{\"p\":\"rows\"}}}";
+  uint8_t buf[2048];
+  memcpy(buf, request, sizeof(request) - 1U);
+  size_t n = sizeof(request) - 1U;
+  n += si_client_frame(buf + n, true, FEMU_WS_OP_TEXT, listen, sizeof(listen) - 1U, mask);
+  CHECK(write(fds[1], buf, n) == (ssize_t)n);
+  femu_product_port_on_readable(&srv, &conn);
+  ssize_t got = read(fds[1], buf, sizeof(buf));
+  CHECK(got > 0 && si_count(buf, (size_t)got, "HTTP/1.1 101") == 1);
+  CHECK(si_count(buf, (size_t)got, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 1);
+  CHECK(si_count(buf, (size_t)got, "\"v\":\"5\",\"h\":\"localhost\"") == 1);
+  CHECK(si_count(buf, (size_t)got, "\"s\":\"ok\"") == 1);
+  static const uint8_t put[] = "{\"t\":\"d\",\"d\":{\"a\":\"p\",\"b\":{\"p\":\"rows/x\",\"d\":1}}}";
+  n = si_client_frame(buf, false, FEMU_WS_OP_TEXT, put, 9, mask);
+  n += si_client_frame(buf + n, true, FEMU_WS_OP_PING, (const uint8_t *)"hi", 2, mask);
+  n += si_client_frame(buf + n, true, FEMU_WS_OP_CONTINUATION, put + 9, sizeof(put) - 10U, mask);
+  CHECK(write(fds[1], buf, n) == (ssize_t)n);
+  femu_product_port_on_readable(&srv, &conn);
+  got = read(fds[1], buf, sizeof(buf));
+  CHECK(got > 4 && !memcmp(buf, "\x8a\x02hi", 4));
+  CHECK(si_count(buf, (size_t)got, "\"p\":\"rows/x\",\"d\":1") == 1);
+  CHECK(si_count(buf, (size_t)got, "\"s\":\"ok\"") == 1);
+  if (stall) {
+    while (write(fds[0], buf, sizeof(buf)) > 0) {}
+    CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+  }
+  static const uint8_t bad_tag[] = "{\"t\":\"d\",\"d\":{\"a\":\"q\",\"b\":{\"p\":\"rows\",\"t\":null}}}";
+  n = reset ? si_client_frame(buf, true, FEMU_WS_OP_TEXT, bad_tag, sizeof(bad_tag) - 1U, mask)
+            : si_client_frame(buf, true, FEMU_WS_OP_CLOSE, (const uint8_t *)"\x03\xe8", 2, mask);
+  CHECK(write(fds[1], buf, n) == (ssize_t)n);
+  femu_product_port_on_readable(&srv, &conn);
+  if (reset) {
+    CHECK(conn.active && conn.close_after_write);
+    while (read(fds[1], buf, sizeof(buf)) > 0) {}
+    femu_server_flush_conn(&srv, &conn);
+    got = read(fds[1], buf, sizeof(buf) - 1U);
+    CHECK(!conn.active && got > 0);
+    buf[got] = 0;
+    const char *error = strstr((const char *)buf, "internal_error");
+    CHECK(error && strstr(error, "\"t\":\"r\",\"d\":\"localhost\""));
+  } else if (stall) {
+    CHECK(conn.active && conn.close_after_write);
+    g_si_now += FEMU_PRODUCT_DEFAULT_WS_IDLE_MS - 1U;
+    femu_product_port_tick(&srv);
+    CHECK(conn.active);
+    g_si_now++;
+    femu_product_port_tick(&srv);
+    CHECK(!conn.active);
+  } else CHECK(!conn.active && read(fds[1], buf, sizeof(buf)) == 4 && !memcmp(buf, "\x88\x02\x03\xe8", 4));
+  close(fds[1]);
+  femu_rtdb_product_ops.destroy(srv.product_ctx[port]);
+  femu_event_loop_destroy(&srv.loop);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_ws_edges(void) {
+  femu_rtdb_db_t *db = rt5_db(true, true);
+  femu_slice_t ns = femu_slice_from_cstr("demo-test"), host = femu_slice_from_cstr("localhost");
+  rt_ws_log_t log = {0};
+  femu_rtdb_ws_t *ws = femu_rtdb_ws_open(db, ns, host, 42, rt_ws_capture, &log);
+  CHECK(ws);
+  rt_ws_expect(ws, &log, "gauth", "{\"cred\":\"unknown\"}", "permission_denied");
+  rt_ws_expect(ws, &log, "gauth", "{\"cred\":\"owner\"}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "m", "{\"p\":\"w\",\"d\":{\"x/.priority\":1}}", "could not set priority on non-existent node");
+  rt_ws_expect(ws, &log, "m", "{\"p\":\"w\",\"d\":{\"a/b\":2,\"a\":1}}", "Path 'a' is ancestor of 'a/b'");
+  rt_ws_expect(ws, &log, "p", "{\"p\":\"w\",\"d\":{\"b\":2,\"d\":4}}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "q", "{\"p\":\"w\",\"t\":-1,\"q\":{\"i\":\".key\",\"l\":2,\"vf\":\"l\"}}", "\"t\":-1");
+  rt_ws_expect(ws, &log, "m", "{\"p\":\"w\",\"d\":{\"a\":1,\"c\":3}}", "\"d\":{\"c\":3,\"a\":1}");
+  rt_ws_expect(ws, &log, "o", "{\"p\":\"w\",\"d\":0}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "unauth", "{}", "\"a\":\"c\"");
+  CHECK(log.count == 2);
+  femu_rtdb_ws_disconnect(ws, 100, NULL);
+  CHECK(rt5_do(db, "GET", "/w.json?ns=demo-test", RT5_OWNER, NULL) == 200U && rt5_body_is("{\"a\":1,\"b\":2,\"c\":3,\"d\":4}"));
+  ws = femu_rtdb_ws_open(db, ns, host, 101, rt_ws_capture, &log);
+  CHECK(ws);
+  rt_ws_expect(ws, &log, "gauth", "{\"cred\":\"owner\"}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "o", "{\"p\":\"w\",\"d\":{\"x\":null,\"y\":1}}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "oc", "{\"p\":\"w/x\"}", "\"s\":\"ok\"");
+  log = (rt_ws_log_t){0};
+  CHECK(femu_rtdb_ws_receive(ws, femu_slice_from_cstr("{\"t\":\"d\",\"d\":{\"a\":\"q\",\"b\":{\"p\":\"w\",\"t\":null}}}"),
+                             102, NULL) == -1);
+  CHECK(log.count == 2 && strstr(log.text, "internal_error") && strstr(log.text, "\"t\":\"r\",\"d\":\"localhost\""));
+  femu_rtdb_ws_disconnect(ws, 103, NULL);
+  CHECK(rt5_do(db, "GET", "/w.json?ns=demo-test", RT5_OWNER, NULL) == 200U && rt5_body_is("{\"y\":1}"));
+  rt5_end(db);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_ws_port(void) {
+  femu_product_port_set_clock(si_clock);
+  g_si_now = 1000U;
+  rt_ws_port_case(false, false);
+  rt_ws_port_case(true, false);
+  rt_ws_port_case(true, true);
+  femu_product_port_set_clock(NULL);
+}
+
+static femu_rtdb_ws_t *rt_ws_open_test(femu_rtdb_db_t *db, rt_ws_log_t *log) {
+  femu_rtdb_ws_t *ws = femu_rtdb_ws_open(db, femu_slice_from_cstr("demo-test"), femu_slice_from_cstr("localhost"), 42, rt_ws_capture, log);
+  CHECK(ws);
+  return ws;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_ws_pending(void) {
+  femu_rtdb_rest_options_t options;
+  femu_rtdb_rest_options_init(&options);
+  options.arena_max_bytes = 65536U;
+  femu_rtdb_db_t *db = femu_rtdb_db_create(&options, 7U);
+  CHECK(db);
+  rt_ws_log_t log = {0};
+  femu_rtdb_ws_t *ws = rt_ws_open_test(db, &log);
+  char value[803], body[900];
+  memset(value, 'x', sizeof(value));
+  value[0] = value[801] = '"';
+  value[802] = 0;
+  for (unsigned i = 0; i < 96; i++) {
+    snprintf(body, sizeof(body), i % 2 ? "{\"p\":\"a\",\"d\":{\"k%u\":%s}}" : "{\"p\":\"a/k%u\",\"d\":%s}", i, value);
+    rt_ws_expect(ws, &log, i % 2 ? "om" : "o", body, "\"s\":\"ok\"");
+  }
+  rt_ws_expect(ws, &log, "oc", "{\"p\":\"a/k1\"}", "\"s\":\"ok\"");
+  femu_rtdb_ws_disconnect(ws, 100, NULL);
+  for (unsigned i = 0; i < 96; i++) {
+    snprintf(body, sizeof(body), "/a/k%u.json?ns=demo-test", i);
+    CHECK(rt5_do(db, "GET", body, RT5_OWNER, NULL) == 200U && rt5_body_is(i == 1 ? "null" : value));
+  }
+  rt5_end(db);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_ws_reload(void) {
+  femu_rtdb_db_t *db = rt5_db(false, false);
+  rt_ws_log_t log = {0};
+  femu_rtdb_ws_t *ws = rt_ws_open_test(db, &log);
+  rt_ws_expect(ws, &log, "q", "{\"p\":\"a\"}", "\"s\":\"ok\"");
+  log = (rt_ws_log_t){0};
+  char *detail = NULL;
+  size_t len = 0;
+  femu_slice_t rules = femu_slice_from_cstr("{\"rules\":{\".read\":false}}");
+  CHECK(femu_rtdb_db_load_rules(db, femu_slice_from_cstr("demo-other"), rules, &detail, &len));
+  CHECK(!log.count);
+  CHECK(femu_rtdb_db_load_rules(db, femu_slice_from_cstr("demo-test"), rules, &detail, &len));
+  CHECK(log.count == 1 && strstr(log.text, "\"a\":\"c\""));
+  femu_rtdb_ws_disconnect(ws, 100, NULL);
+  rt5_end(db);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_ws_bound(void) {
+  femu_rtdb_db_t *db = rt5_db(false, false);
+  rt_ws_log_t log = {0};
+  femu_rtdb_ws_t *ws = rt_ws_open_test(db, &log);
+  size_t n = FEMU_HTTP1_MAX_HEADER_BYTES + 1U;
+  char *msg = malloc(n + 128U);
+  CHECK(msg);
+  strcpy(msg, "{\"t\":\"d\",\"d\":{\"a\":\"q\",\"b\":{\"p\":\"a\",\"q\":{\"i\":\".value\",\"sp\":\"");
+  char *start = msg + strlen(msg);
+  memset(start, 'x', n);
+  strcpy(start + n, "\"}}}}");
+  rt_ws_send(ws, msg);
+  free(msg);
+  CHECK(strstr(log.text, "\"s\":\"ok\""));
+  femu_rtdb_ws_disconnect(ws, 100, NULL);
+  rt5_end(db);
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_ws_priority(void) {
+  femu_rtdb_db_t *db = rt5_db(false, false);
+  rt_ws_log_t log = {0};
+  femu_rtdb_ws_t *ws = rt_ws_open_test(db, &log);
+  rt_ws_expect(ws, &log, "p", "{\"p\":\"a\",\"d\":{\".value\":1,\".priority\":4}}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "q", "{\"p\":\"a/.priority\"}", "\"d\":4.0}");
+  rt_ws_expect(ws, &log, "p", "{\"p\":\"a/.priority\",\"d\":5}", "\"d\":5}");
+  femu_rtdb_ws_disconnect(ws, 100, NULL);
+  rt5_end(db);
+}
+
+static femu_rtdb_token_result_t rt_ws_resource_failure(void *ctx, femu_slice_t token, femu_slice_t ns, int64_t now,
+                                                       femu_arena_t *arena, femu_slice_t *claims) {
+  (void)token;
+  (void)ns;
+  (void)now;
+  (void)arena;
+  (void)claims;
+  *(bool *)ctx = true;
+  return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+}
+
+static FEMU_TEST_NOINLINE void test_rtdb_ws_oom(void) {
+  for (unsigned i = 0; i < 2; i++) {
+    bool verified = false;
+    femu_rtdb_rest_options_t options;
+    femu_rtdb_rest_options_init(&options);
+    options.credentials_strict = true;
+    options.id_tokens = rt_ws_resource_failure;
+    options.id_tokens_ctx = &verified;
+    if (!i) options.arena_max_bytes = 1U;
+    femu_rtdb_db_t *db = femu_rtdb_db_create(&options, 7U);
+    CHECK(db);
+    rt_ws_log_t log = {0};
+    femu_rtdb_ws_t *ws = rt_ws_open_test(db, &log);
+    log = (rt_ws_log_t){0};
+    femu_slice_t frame = femu_slice_from_cstr("{\"t\":\"d\",\"d\":{\"a\":\"auth\",\"b\":{\"cred\":\"token\"}}}");
+    CHECK(femu_rtdb_ws_receive(ws, frame, 99, NULL) == -1);
+    CHECK(verified == (i != 0U) && log.count == 0U);
+    femu_rtdb_ws_disconnect(ws, 100, NULL);
+    rt5_end(db);
+  }
 }

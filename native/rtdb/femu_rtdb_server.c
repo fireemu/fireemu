@@ -2,8 +2,7 @@
  * database_rules.rs `credentials`): the daemon's options, and HTTP in and out around `femu_rtdb_rest_handle`.
  *
  * The Host and Origin guards and the body limit are the
- * product port's (femu_product_port.c). The realtime protocol (`/.ws`, `/.lp`) is answered by the interim refusal
- * until RTDB-7 serves it. */
+ * product port's (femu_product_port.c). Only long polling (`/.lp`) still uses the interim refusal. */
 
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +12,7 @@
 #include "femu_crypto.h"
 #include "femu_product_port.h"
 #include "femu_rtdb_rest.h"
+#include "femu_rtdb_ws.h"
 #include "femu_rtdb_sse_query.h"
 #include "femu_rtdb_sse_value.h"
 
@@ -31,8 +31,17 @@ typedef struct rtdb_subscription {
   uint8_t ns[FEMU_RTDB_NAMESPACE_MAX_BYTES];
 } rtdb_subscription_t;
 
+typedef struct rtdb_socket {
+  struct rtdb_socket *next;
+  femu_server_t *srv;
+  femu_conn_ref_t conn;
+  femu_rtdb_ws_t *ws;
+} rtdb_socket_t;
+
 typedef struct {
   femu_server_t *srv;
+  rtdb_socket_t *sockets, *closed;
+  bool dispatching;
   femu_rtdb_db_t *db;
   rtdb_subscription_t *subscriptions;
 } rtdb_server_t;
@@ -235,12 +244,6 @@ static void remove_subscription(rtdb_server_t *server, rtdb_subscription_t *sub)
 }
 
 static void rtdb_on_stream_exhausted(void *ctx, void *user) {
-  remove_subscription((rtdb_server_t *)ctx, (rtdb_subscription_t *)user);
-}
-
-static void rtdb_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, void *user) {
-  (void)srv;
-  (void)conn;
   remove_subscription((rtdb_server_t *)ctx, (rtdb_subscription_t *)user);
 }
 
@@ -510,6 +513,116 @@ static void rtdb_observe_patch(void *ctx, femu_slice_t ns, const femu_rtdb_path_
   free(effects);
 }
 
+static femu_rtdb_rest_observer_t rtdb_observer(rtdb_observation_t *obs) {
+  bool active = obs->server->subscriptions != NULL;
+  return (femu_rtdb_rest_observer_t){
+      .ctx = obs, .prepare_stream = rtdb_prepare_stream,
+      .read_permissions_changed = active ? rtdb_recheck_anonymous : NULL,
+      .committed_set = active ? rtdb_observe_set : NULL,
+      .committed_patch = active ? rtdb_observe_patch : NULL,
+  };
+}
+
+/* A flush can synchronously close any recipient. Finish the current fanout before publishing disconnect writes. */
+static void rtdb_drain_closed(rtdb_server_t *server) {
+  if (server->dispatching) return;
+  server->dispatching = true;
+  while (server->closed) {
+    rtdb_socket_t *socket = server->closed;
+    server->closed = socket->next;
+    rtdb_observation_t obs = {.server = server, .now_ms = now_millis(server->srv)};
+    femu_rtdb_rest_observer_t observer = rtdb_observer(&obs);
+    femu_rtdb_ws_disconnect(socket->ws, obs.now_ms, &observer);
+    free(socket);
+  }
+  server->dispatching = false;
+}
+
+static void rtdb_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, void *user) {
+  (void)srv;
+  rtdb_server_t *server = ctx;
+  for (rtdb_socket_t **link = &server->sockets; *link; link = &(*link)->next) {
+    rtdb_socket_t *socket = *link;
+    if (socket->conn.index != conn.index || socket->conn.gen != conn.gen) continue;
+    *link = socket->next;
+    socket->next = server->closed;
+    server->closed = socket;
+    rtdb_drain_closed(server);
+    return;
+  }
+  remove_subscription(server, user);
+}
+
+static bool rtdb_send_frame(void *ctx, femu_slice_t frame) {
+  rtdb_socket_t *socket = ctx;
+  if (femu_product_ws_send(socket->srv, socket->conn, FEMU_WS_OP_TEXT, frame)) return true;
+  (void)femu_product_close(socket->srv, socket->conn);
+  return false;
+}
+
+static void rtdb_on_message(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, femu_ws_msg_kind_t kind,
+                            femu_slice_t payload) {
+  if (kind != FEMU_WS_MSG_TEXT) return;
+  rtdb_server_t *server = ctx;
+  void **user = femu_product_conn_user(srv, conn);
+  rtdb_socket_t *socket = user ? *user : NULL;
+  if (!socket) return;
+  rtdb_observation_t obs = {.server = server, .conn = conn, .now_ms = now_millis(srv)};
+  femu_rtdb_rest_observer_t observer = rtdb_observer(&obs);
+  server->dispatching = true;
+  int code = femu_rtdb_ws_receive(socket->ws, payload, obs.now_ms, &observer);
+  if (code < 0) femu_product_ws_finish(srv, conn);
+  else if (code > 0) (void)femu_product_ws_close(srv, conn, (uint16_t)code);
+  server->dispatching = false;
+  rtdb_drain_closed(server);
+}
+
+static femu_product_verdict_t rtdb_upgrade(rtdb_server_t *server, femu_conn_ref_t conn, const femu_http1_req_t *req) {
+  femu_server_t *srv = server->srv;
+  femu_slice_t key, host = {0}, name = {0}, version = {0}, path;
+  if (!femu_http1_get_header(req, "sec-websocket-key", &key)) {
+    (void)femu_product_ws_accept(srv, conn, req);
+    return FEMU_PRODUCT_REPLIED;
+  }
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, 0, FEMU_RTDB_REST_ARENA_MAX_BYTES)) return FEMU_PRODUCT_REPLIED;
+  femu_rtdb_params_t params;
+  uint8_t ns[FEMU_RTDB_NAMESPACE_MAX_BYTES];
+  size_t len = 0;
+  bool parsed = femu_rtdb_escapes_well_formed(req->target.ptr, req->target.len) &&
+                femu_rtdb_split_target(req->target, &arena, &path, &params);
+  bool has_host = femu_http1_get_header(req, "host", &host);
+  bool has_ns = parsed && femu_rtdb_param(&params, "ns", &name);
+  bool valid = parsed && femu_rtdb_namespace_route(has_ns, name, has_host, host, femu_slice_from_cstr("fake-server"),
+                                                  ns, sizeof(ns), &len);
+  bool v5 = valid && femu_rtdb_param(&params, "v", &version) && path_is(version, "5");
+  femu_arena_destroy(&arena);
+  if (!valid) return FEMU_PRODUCT_DECLINED;
+  if (!femu_product_ws_accept(srv, conn, req)) return FEMU_PRODUCT_REPLIED;
+  if (!v5) {
+    const char *shutdown = "{\"t\":\"c\",\"d\":{\"t\":\"s\",\"d\":\"Version error. Please make sure you are using the latest Firebase library\"}}";
+    (void)femu_product_ws_send(srv, conn, FEMU_WS_OP_TEXT, femu_slice_from_cstr(shutdown));
+    femu_product_ws_finish(srv, conn);
+    return FEMU_PRODUCT_UPGRADED;
+  }
+  rtdb_socket_t *socket = calloc(1, sizeof(*socket));
+  if (!socket) {
+    (void)femu_product_close(srv, conn);
+    return FEMU_PRODUCT_UPGRADED;
+  }
+  socket->conn = conn;
+  socket->srv = srv;
+  socket->next = server->sockets;
+  server->sockets = socket;
+  *femu_product_conn_user(srv, conn) = socket;
+  server->dispatching = true;
+  socket->ws = femu_rtdb_ws_open(server->db, femu_slice_from_bytes(ns, len), host, now_millis(srv), rtdb_send_frame, socket);
+  if (!socket->ws) (void)femu_product_close(srv, conn);
+  server->dispatching = false;
+  rtdb_drain_closed(server);
+  return FEMU_PRODUCT_UPGRADED;
+}
+
 static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, femu_conn_ref_t conn,
                                               const femu_http1_req_t *req) {
   rtdb_server_t *server = (rtdb_server_t *)ctx;
@@ -517,13 +630,11 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   femu_rtdb_header_t headers[FEMU_HTTP1_MAX_HEADERS];
   femu_rtdb_request_t request;
   rtdb_observation_t observation = {.server = server, .conn = conn, .now_ms = now_millis(srv)};
-  const femu_rtdb_rest_observer_t observer = {
-      .ctx = &observation,
-      .prepare_stream = rtdb_prepare_stream,
-      .read_permissions_changed = server->subscriptions != NULL ? rtdb_recheck_anonymous : NULL,
-      .committed_set = server->subscriptions != NULL ? rtdb_observe_set : NULL,
-      .committed_patch = server->subscriptions != NULL ? rtdb_observe_patch : NULL,
-  };
+  const femu_rtdb_rest_observer_t observer = rtdb_observer(&observation);
+  if (path_is(req->path_raw, "/.ws") && femu_product_is_ws_upgrade(req)) {
+    femu_product_verdict_t verdict = rtdb_upgrade(server, conn, req);
+    if (verdict != FEMU_PRODUCT_DECLINED) return verdict;
+  }
   memset(&response, 0, sizeof(response));
   for (size_t i = 0U; i < req->header_count; i++) {
     headers[i].name = req->headers[i].name;
@@ -534,10 +645,13 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   request.headers = headers;
   request.header_count = req->header_count;
   request.body = req->body;
-  if (path_is(req->path_raw, "/.ws") || path_is(req->path_raw, "/.lp")) {
+  if (path_is(req->path_raw, "/.lp")) {
     femu_rtdb_rest_pending(FEMU_RTDB_PENDING_STREAM, &response);
   } else {
+    server->dispatching = true;
     femu_rtdb_rest_handle_observed(server->db, &request, observation.now_ms, srv->conns[conn.index].remote_peer, &observer, &response);
+    server->dispatching = false;
+    rtdb_drain_closed(server);
   }
   femu_http_header_t out[FEMU_RTDB_RESPONSE_MAX_HEADERS];
   const char *content_type = NULL;
@@ -606,5 +720,6 @@ const femu_product_ops_t femu_rtdb_product_ops = {
     .destroy = rtdb_destroy,
     .on_request = rtdb_on_request,
     .on_stream_exhausted = rtdb_on_stream_exhausted,
+    .on_ws_message = rtdb_on_message,
     .on_close = rtdb_on_close,
 };
