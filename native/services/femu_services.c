@@ -5297,10 +5297,58 @@ static bool fs_filter_is_leaf(const femu_query_filter_t *f) {
   return f->kind == FEMU_FILTER_FIELD || f->kind == FEMU_FILTER_UNARY;
 }
 
+static bool fs_value_structural_eq(const femu_value_t *a, const femu_value_t *b) {
+  if (a->kind != b->kind) return false;
+  switch (a->kind) {
+    case FEMU_VAL_NULL: return true;
+    case FEMU_VAL_BOOL: return a->u.bool_val == b->u.bool_val;
+    case FEMU_VAL_INT64: return a->u.int64_val == b->u.int64_val;
+    case FEMU_VAL_DOUBLE: return a->u.double_val == b->u.double_val;
+    case FEMU_VAL_TIMESTAMP:
+      return a->u.timestamp_val.seconds == b->u.timestamp_val.seconds &&
+             a->u.timestamp_val.nanos == b->u.timestamp_val.nanos;
+    case FEMU_VAL_STRING:
+    case FEMU_VAL_BYTES:
+    case FEMU_VAL_REFERENCE: return femu_slice_eq(a->u.slice_val, b->u.slice_val);
+    case FEMU_VAL_GEOPOINT:
+      return a->u.geopoint_val.latitude == b->u.geopoint_val.latitude &&
+             a->u.geopoint_val.longitude == b->u.geopoint_val.longitude;
+    case FEMU_VAL_ARRAY:
+      if (a->u.array_val.count != b->u.array_val.count) return false;
+      for (size_t i = 0U; i < a->u.array_val.count; i++) {
+        if (!fs_value_structural_eq(&a->u.array_val.items[i], &b->u.array_val.items[i])) return false;
+      }
+      return true;
+    case FEMU_VAL_VECTOR:
+      if (a->u.vector_val.count != b->u.vector_val.count) return false;
+      for (size_t i = 0U; i < a->u.vector_val.count; i++) {
+        if (a->u.vector_val.dims[i] != b->u.vector_val.dims[i]) return false;
+      }
+      return true;
+    case FEMU_VAL_MAP:
+      if (a->u.map_val.count != b->u.map_val.count) return false;
+      for (size_t i = 0U; i < a->u.map_val.count; i++) {
+        const femu_value_t *bv = NULL;
+        for (size_t j = 0U; j < b->u.map_val.count; j++) {
+          if (femu_slice_eq(a->u.map_val.entries[i].key, b->u.map_val.entries[j].key)) {
+            bv = b->u.map_val.entries[j].value;
+            break;
+          }
+        }
+        if (bv == NULL || a->u.map_val.entries[i].value == NULL ||
+            !fs_value_structural_eq(a->u.map_val.entries[i].value, bv)) {
+          return false;
+        }
+      }
+      return true;
+    default: return femu_fs_stored_equal(a, b);
+  }
+}
+
 static bool fs_filter_leaf_eq(const femu_query_filter_t *a, const femu_query_filter_t *b) {
   if (a->kind != b->kind || !fs_filter_is_leaf(a) || cmp_field_path_canonical(a->field_path, b->field_path) != 0) return false;
   if (a->kind == FEMU_FILTER_UNARY) return a->uop == b->uop;
-  return a->fop == b->fop && femu_fs_stored_equal(&a->value, &b->value);
+  return a->fop == b->fop && fs_value_structural_eq(&a->value, &b->value);
 }
 
 /* Canonicalization drops a leaf that repeats an earlier sibling. */
@@ -5687,6 +5735,18 @@ static bool fs_filter_has_empty_or(const femu_query_filter_t *f) {
   return false;
 }
 
+static bool fs_filter_has_key_equality(const femu_query_filter_t *f) {
+  if (f == NULL) return false;
+  if (f->kind == FEMU_FILTER_AND || f->kind == FEMU_FILTER_OR) {
+    for (size_t i = 0U; i < f->sub_count; i++) {
+      if (fs_filter_has_key_equality(&f->subfilters[i])) return true;
+    }
+    return false;
+  }
+  return f->kind == FEMU_FILTER_FIELD && (f->fop == FEMU_QOP_EQUAL || f->fop == FEMU_QOP_IN) &&
+         cmp_field_path_canonical(f->field_path, femu_slice_from_cstr("__name__")) == 0;
+}
+
 static femu_svc_err_t validate_structured_query_shape(femu_services_t *svc,
                                                       femu_arena_t *arena,
                                                       const femu_structured_query_t *q,
@@ -5696,15 +5756,17 @@ static femu_svc_err_t validate_structured_query_shape(femu_services_t *svc,
     return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, fs_collection_id_refusal(arena, q->collection_id));
   }
   if (!fs_parent_doc_is_valid(q->parent_doc)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  fs_filter_census_t census;
-  memset(&census, 0, sizeof(census));
-  const char *why = NULL;
-  if (!fs_validate_filter_node(q->where, proj, db, 0U, &census, arena, &why)) {
-    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, why);
-  }
   /* Production refuses an empty `or`; an empty `and` constrains nothing (reference `query.rs` canonicalize_composite). */
   if (svc->profile.kind == FEMU_PROFILE_STRICT && fs_filter_has_empty_or(q->where)) {
     return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Composite filter must have at least one sub-filter.");
+  }
+  const femu_query_filter_t *canon = NULL;
+  if (!fs_canonicalize_filter(q->where, arena, &canon)) return FEMU_SVC_ERR_OOM;
+  fs_filter_census_t census;
+  memset(&census, 0, sizeof(census));
+  const char *why = NULL;
+  if (!fs_validate_filter_node(canon, proj, db, 0U, &census, arena, &why)) {
+    return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, why);
   }
   for (size_t i = 0U; i < q->order_count; i++) {
     if (!fs_field_path_is_valid(q->order_by[i].field_path)) {
@@ -5749,6 +5811,24 @@ static femu_svc_err_t validate_structured_query_limits(femu_services_t *svc,
   }
   if (svc->profile.firestore_enterprise) return FEMU_SVC_OK;
 
+  femu_slice_t *ineq_fps = NULL;
+  size_t ineq_cnt = 0U;
+  if (!fs_sorted_inequality_fields(canon, arena, &ineq_fps, &ineq_cnt)) return FEMU_SVC_ERR_OOM;
+  if (ineq_cnt > 0U && fs_filter_has_key_equality(canon)) {
+    bool key_in_ineq = false;
+    for (size_t i = 0U; i < ineq_cnt; i++) {
+      if (cmp_field_path_canonical(ineq_fps[i], femu_slice_from_cstr("__name__")) == 0) {
+        key_in_ineq = true;
+        break;
+      }
+    }
+    if (!key_in_ineq) {
+      return fs_record_error(
+          svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+          "Equality on key is not allowed if there are other inequality fields and key does not appear in inequalities.");
+    }
+  }
+
   bool enforce = femu_fs_query_limit_refuses(svc->profile.enforce_limits, 2U);
   const femu_query_filter_t *overfull = fs_filter_overfull_in(canon);
   if (overfull != NULL) {
@@ -5778,9 +5858,6 @@ static femu_svc_err_t validate_structured_query_limits(femu_services_t *svc,
     }
     svc->observed_limit_mask |= FEMU_FS_LIMIT_WARN_ARRAY_COMBO;
   }
-  femu_slice_t *ineq_fps = NULL;
-  size_t ineq_cnt = 0U;
-  if (!fs_sorted_inequality_fields(canon, arena, &ineq_fps, &ineq_cnt)) return FEMU_SVC_ERR_OOM;
   if (!femu_fs_query_inequality_ok(ineq_cnt)) {
     if (enforce) {
       femu_sbuf_t sb;
@@ -5951,7 +6028,8 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
                                        size_t *out_count,
                                        size_t *out_skipped,
                                        bool aggregate,
-                                       size_t explicit_order_count) {
+                                       size_t explicit_order_count,
+                                       bool skip_limits) {
   if (svc == NULL || query == NULL || arena == NULL || out_count == NULL) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
@@ -5971,8 +6049,12 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   femu_svc_err_t order_err = fs_prepare_query_order(svc, query, rest_run_query, arena, &eff_orders, &eff_cnt);
   if (order_err != FEMU_SVC_OK) return order_err;
 
-  femu_svc_err_t lim_err = validate_structured_query_limits(svc, arena, query, explicit_order_count);
-  if (lim_err != FEMU_SVC_OK) return lim_err;
+  if (!skip_limits) {
+    uint32_t saved_warn = svc->observed_limit_mask;
+    femu_svc_err_t lim_err = validate_structured_query_limits(svc, arena, query, explicit_order_count);
+    if (lim_err != FEMU_SVC_OK) return lim_err;
+    if (aggregate) svc->observed_limit_mask = saved_warn;
+  }
 
   /* Authorize `list` from query constraints first (`rules.rs:1278`), independent of stored data or `offset`/`limit`! */
   femu_svc_err_t qauth_err = authorize_query_from_constraints(
@@ -6294,7 +6376,7 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
                                            size_t *out_skipped) {
   return fs_consume_query(svc, project_id, database_id, query, read_tree_override, apply_select, rest_run_query,
                           auth, bypass_rules, now, arena, out_docs, out_count, out_skipped, false,
-                          query != NULL ? query->order_count : 0U);
+                          query != NULL ? query->order_count : 0U, false);
 }
 
 femu_svc_err_t femu_fs_run_query(femu_services_t *svc,
@@ -7214,7 +7296,7 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
   bool zero_count = fs_all_counts_capped_at_zero(aggs, agg_count);
   femu_svc_err_t qerr = fs_consume_query(
       svc, project_id, database_id, &norm_q, read_tree_override, norm_q.find_nearest.present, false, auth, bypass_rules,
-      now, arena, zero_count ? NULL : &docs, &dcnt, NULL, true, query->order_count);
+      now, arena, zero_count ? NULL : &docs, &dcnt, NULL, true, query->order_count, false);
   if (qerr != FEMU_SVC_OK) return qerr;
 
   femu_map_entry_t *ents = (femu_map_entry_t *)femu_arena_alloc(arena, agg_count * sizeof(femu_map_entry_t));
@@ -9292,8 +9374,8 @@ static femu_svc_err_t compute_query_tree_digest(femu_services_t *svc,
                                                 uint8_t out_digest[32]) {
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;
-  femu_svc_err_t qerr = femu_fs_run_query_ex(
-      svc, proj, db, sq, tree, false, false, NULL, true, now, scratch_arena, &docs, &dcnt, NULL);
+  femu_svc_err_t qerr = fs_consume_query(
+      svc, proj, db, sq, tree, false, false, NULL, true, now, scratch_arena, &docs, &dcnt, NULL, false, 0U, true);
   if (qerr != FEMU_SVC_OK) {
     return qerr;
   }

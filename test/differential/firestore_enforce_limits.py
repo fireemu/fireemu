@@ -364,6 +364,51 @@ def check_edge_cases(native: Path, reference: Path, root: Path) -> None:
                     }
                 }
                 res["dnf_65536"] = normalize_reply(*http_json(port, "POST", rq, q_4097))
+
+                # 9. Signed zero dedup: 29 positive ints + Double(+0.0) + Double(-0.0) -> 30 disjunctions (accepted)
+                q_zero = {
+                    "structuredQuery": {
+                        "from": [{"collectionId": "items"}],
+                        "where": {
+                            "compositeFilter": {
+                                "op": "OR",
+                                "filters": [
+                                    {"fieldFilter": {"field": {"fieldPath": "x"}, "op": "EQUAL", "value": {"integerValue": str(i + 1)}}}
+                                    for i in range(29)
+                                ] + [
+                                    {"fieldFilter": {"field": {"fieldPath": "x"}, "op": "EQUAL", "value": {"doubleValue": 0.0}}},
+                                    {"fieldFilter": {"field": {"fieldPath": "x"}, "op": "EQUAL", "value": {"doubleValue": -0.0}}},
+                                ],
+                            }
+                        },
+                    }
+                }
+                res["signed_zero_30"] = normalize_reply(*http_json(port, "POST", rq, q_zero))
+
+                # 10. Key equality with other inequality field -> Standard structural error before limits
+                q_key_eq = {
+                    "structuredQuery": {
+                        "from": [{"collectionId": "items"}],
+                        "where": {
+                            "compositeFilter": {
+                                "op": "AND",
+                                "filters": [
+                                    {"fieldFilter": {"field": {"fieldPath": "__name__"}, "op": "EQUAL", "value": {"referenceValue": f"projects/{PROJECT}/databases/(default)/documents/items/doc1"}}},
+                                    {"fieldFilter": {"field": {"fieldPath": "a"}, "op": "GREATER_THAN", "value": {"integerValue": "1"}}},
+                                ],
+                            }
+                        },
+                    }
+                }
+                res["key_eq_other_ineq"] = normalize_reply(*http_json(port, "POST", rq, q_key_eq))
+
+                # 11. Read-write transaction SUM with 100 distinct equalities -> succeeds and commits
+                st_bt, bt_body = http_json(port, "POST", f"/v1/projects/{PROJECT}/databases/(default)/documents:beginTransaction", {"options": {"readWrite": {}}})
+                assert st_bt == 200 and "transaction" in bt_body, (binary.name, st_bt, bt_body)
+                q_agg_tx = dict(q_agg)
+                q_agg_tx["transaction"] = bt_body["transaction"]
+                res["agg_100_sum_rw_tx"] = normalize_reply(*http_json(port, "POST", raq, q_agg_tx))
+                res["agg_100_sum_rw_commit"] = normalize_reply(*http_json(port, "POST", f"/v1/projects/{PROJECT}/databases/(default)/documents:commit", {"transaction": bt_body["transaction"], "writes": []}))
             finally:
                 try:
                     proc.stdin.close()
