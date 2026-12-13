@@ -297,6 +297,99 @@ def check_edge_cases(native, reference, root):
             assert proc.returncode != 0, (only, label, proc.returncode, proc.stderr)
             assert "IntervalOverflow" in proc.stderr, (only, label, proc.stderr)
 
+    # Admin PATCH with quota="0" must export configMembers.signUpQuotaConfig and re-import cleanly.
+    patch0_results = {}
+    for label, binary in (("native", native), ("rust", reference)):
+        wd = root / f"patch0-{label}"
+        wd.mkdir()
+        cfg_path = wd / "bare.json"
+        cfg_path.write_text(json.dumps({"schemaVersion": 1, "profile": "strict"}))
+        ready = wd / "ready.json"
+        log = wd / "daemon.log"
+        export_dir = wd / "export"
+        args = [
+            str(binary), "up", "--only", "auth", "--project", PROJECT,
+            "--config", str(cfg_path), "--owner-stdin", "--ready-file", str(ready),
+            "--http-port", "0", "--firestore-port", "0", "--export-on-exit", str(export_dir),
+        ]
+        with log.open("w") as stream:
+            proc = subprocess.Popen(args, cwd=wd, stdin=subprocess.PIPE, stdout=stream, stderr=stream)
+            try:
+                info = wait_ready(ready, proc, f"{label} patch0")
+                port = int(info["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
+                owner_hdr = {"Authorization": "Bearer owner"}
+                ps, pb = http_json(
+                    port, "PATCH",
+                    f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config?updateMask=quota.signUpQuotaConfig",
+                    {"quota": {"signUpQuotaConfig": {"quota": "0", "startTime": "2030-01-01T00:00:00Z", "quotaDuration": "60s"}}},
+                    headers=owner_hdr,
+                )
+                assert ps == 200, (label, ps, pb)
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                rc = proc.wait(10)
+        assert rc == 0, (label, rc, log.read_text())
+        # Corrupt sidecar import checks (invalid startTime, zero duration) must fail in both native and Rust.
+        for bad_name, bad_temp in (
+            ("bad_start", {"quota": 1, "startTime": "invalid", "quotaDuration": "60s"}),
+            ("zero_dur", {"quota": 1, "startTime": "2030-01-01T00:00:00Z", "quotaDuration": "0s"}),
+        ):
+            bad_dir = wd / f"bad-{bad_name}"
+            bad_dir.mkdir()
+            (bad_dir / "firebase-export-metadata.json").write_text((export_dir / "firebase-export-metadata.json").read_text())
+            bad_auth = bad_dir / "auth_export"
+            bad_auth.mkdir()
+            for p in (export_dir / "auth_export").iterdir():
+                (bad_auth / p.name).write_bytes(p.read_bytes())
+            (bad_auth / "fireemu-auth-settings.json").write_text(json.dumps({
+                "version": 2,
+                "projectId": PROJECT,
+                "project": {
+                    "quota": {
+                        "mode": "observe",
+                        "algorithm": "fixed-window-v1",
+                        "defaultQuotaPerHour": 100,
+                        "maxTrackedBuckets": 4096,
+                        "temporary": bad_temp,
+                    }
+                },
+                "namespaces": [],
+            }))
+            bad_proc = subprocess.run(
+                [str(binary), "up", "--only", "auth", "--project", PROJECT, "--config", str(cfg_path),
+                 "--import", str(bad_dir), "--http-port", "0", "--firestore-port", "0"],
+                capture_output=True, text=True, timeout=10,
+            )
+            assert bad_proc.returncode != 0, (label, bad_name, bad_proc.returncode, bad_proc.stderr)
+        # Re-import valid patch0 export.
+        wd2 = root / f"patch0-ri-{label}"
+        wd2.mkdir()
+        ready2 = wd2 / "ready.json"
+        log2 = wd2 / "daemon.log"
+        args2 = [
+            str(binary), "up", "--only", "auth", "--project", PROJECT,
+            "--config", str(cfg_path), "--import", str(export_dir),
+            "--owner-stdin", "--ready-file", str(ready2),
+            "--http-port", "0", "--firestore-port", "0",
+        ]
+        with log2.open("w") as stream2:
+            proc2 = subprocess.Popen(args2, cwd=wd2, stdin=subprocess.PIPE, stdout=stream2, stderr=stream2)
+            try:
+                info2 = wait_ready(ready2, proc2, f"{label} patch0-ri")
+                port2 = int(info2["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
+                st_ri, b_ri = http_json(port2, "GET", f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config", headers={"Authorization": "Bearer owner"})
+                patch0_results[label] = (st_ri, b_ri.get("quota") if isinstance(b_ri, dict) else b_ri)
+            finally:
+                try:
+                    proc2.stdin.close()
+                except Exception:
+                    pass
+                proc2.wait(10)
+    assert patch0_results["native"] == patch0_results["rust"], ("patch0", "\nNATIVE:", patch0_results["native"], "\nRUST:", patch0_results["rust"])
+
 
 def main():
     native = Path(sys.argv[1]).resolve()

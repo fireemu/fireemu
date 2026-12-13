@@ -12,9 +12,7 @@ static inline uint8_t femu_auth_blocking_forward_ok(uint8_t global_forward,
                                                     uint8_t id_token,
                                                     uint8_t access_token,
                                                     uint8_t refresh_token)
-    /*@ requires true;
-        ensures result == ((global_forward != 0 || (id_token == 0 && access_token == 0 && refresh_token == 0)) ? 1 : 0);
-    @*/
+  _ensures(return == ((global_forward != 0U || (id_token == 0U && access_token == 0U && refresh_token == 0U)) ? 1U : 0U))
 {
   if (global_forward != 0U) return 1U;
   if (id_token == 0U && access_token == 0U && refresh_token == 0U) return 1U;
@@ -28,9 +26,7 @@ static inline uint8_t femu_auth_blocking_token_allowed(uint8_t global_forward,
                                                        uint8_t fn_wants,
                                                        uint8_t has_restrict,
                                                        uint8_t restrict_allows)
-    /*@ requires true;
-        ensures result == ((global_forward != 0 && fn_wants != 0 && (has_restrict == 0 || restrict_allows != 0)) ? 1 : 0);
-    @*/
+  _ensures(return == ((global_forward != 0U && fn_wants != 0U && (has_restrict == 0U || restrict_allows != 0U)) ? 1U : 0U))
 {
   if (global_forward == 0U || fn_wants == 0U) return 0U;
   if (has_restrict != 0U && restrict_allows == 0U) return 0U;

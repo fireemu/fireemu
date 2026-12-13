@@ -10674,6 +10674,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_slice_t idp_acc_tok = femu_slice_from_cstr("");
       femu_slice_t idp_ref_tok = femu_slice_from_cstr("");
       femu_slice_t auth_id_tok = femu_slice_from_cstr("");
+      femu_slice_t auth_acc_tok = femu_slice_from_cstr("");
       const femu_qparams_t *layers[3] = {&qp_uri, &qp_post, &qp_frag};
       for (size_t l = 0U; l < 3U; l++) {
         femu_slice_t v;
@@ -10683,13 +10684,16 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           if (v.len > 0U) auth_id_tok = v;
         }
         if (femu_svc_get_qparam(layers[l], "oauthIdToken", &v) && v.len > 0U) auth_id_tok = v;
-        if (femu_svc_get_qparam(layers[l], "access_token", &v)) idp_acc_tok = v;
+        if (femu_svc_get_qparam(layers[l], "access_token", &v)) {
+          idp_acc_tok = v;
+          if (v.len > 0U) auth_acc_tok = v;
+        }
         if (femu_svc_get_qparam(layers[l], "refresh_token", &v)) idp_ref_tok = v;
       }
       inbound_id_tok = idp_id_tok;
       inbound_acc_tok = idp_acc_tok;
       inbound_ref_tok = idp_ref_tok;
-      cred_tok = auth_id_tok.len > 0U ? auth_id_tok : idp_acc_tok;
+      cred_tok = auth_id_tok.len > 0U ? auth_id_tok : auth_acc_tok;
     }
     if (provider_id.len == 0U || cred_tok.len == 0U) {
       return auth_reply_invalid(arena, "INVALID_CREDENTIAL", out_status, out_reason, out_content_type, out_body);
@@ -11055,11 +11059,23 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       uint64_t gate_tv = svc->next_token_version;
       if (assigned_new_tv) target_u.token_version = gate_tv;
       femu_slice_t gate_blocking_ctx = femu_slice_from_bytes(NULL, 0U);
-      if (inbound_id_tok.len > 0U || inbound_acc_tok.len > 0U || inbound_ref_tok.len > 0U) {
-        if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeSignIn", provider_id,
-                                         inbound_id_tok, inbound_acc_tok, inbound_ref_tok, &gate_blocking_ctx)) {
-          femu_btree_destroy(&gate_staged);
-          return auth_reply_oom(arena, AUTH_OUT);
+      if (svc->on_auth_blocking != NULL && svc->profile.auth_forward_inbound_credentials) {
+        const femu_profile_t *bp = &svc->profile;
+        femu_slice_t kept_id = (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_id_token)
+                                   ? inbound_id_tok
+                                   : femu_slice_from_bytes(NULL, 0U);
+        femu_slice_t kept_acc = (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_access_token)
+                                    ? inbound_acc_tok
+                                    : femu_slice_from_bytes(NULL, 0U);
+        femu_slice_t kept_ref = (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_refresh_token)
+                                    ? inbound_ref_tok
+                                    : femu_slice_from_bytes(NULL, 0U);
+        if (kept_id.len > 0U || kept_acc.len > 0U || kept_ref.len > 0U) {
+          if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeSignIn", provider_id,
+                                           kept_id, kept_acc, kept_ref, &gate_blocking_ctx)) {
+            femu_btree_destroy(&gate_staged);
+            return auth_reply_oom(arena, AUTH_OUT);
+          }
         }
       }
       bool answered = auth_begin_second_factor_staged_ex(

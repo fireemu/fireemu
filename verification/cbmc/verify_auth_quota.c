@@ -22,12 +22,17 @@ void proof_auth_quota(void) {
     assert(acc * 10ULL + d <= 9223372036854775807ULL);
   }
 
+  /* Independently verify the 128-bit duration bound against exact 128-bit arithmetic. */
   uint64_t hi = nondet_u64();
   uint64_t lo = nondet_u64();
   uint32_t nanos = nondet_u32();
   __CPROVER_assume(nanos < 1000000000U);
   uint8_t fits128 = femu_auth_quota_duration_fits_i128(hi, lo, nanos);
-  assert(fits128 == ((hi < 9223372036ULL ||
-                      (hi == 9223372036ULL && lo < 15767830570574293539ULL) ||
-                      (hi == 9223372036ULL && lo == 15767830570574293539ULL && nanos <= 884105727U)) ? 1U : 0U));
+  unsigned __int128 max_i128 = (((unsigned __int128)1U) << 127) - 1U;
+  unsigned __int128 secs = (((unsigned __int128)hi) << 64) | (unsigned __int128)lo;
+  uint8_t expected = (secs <= (max_i128 - (unsigned __int128)nanos) / 1000000000U) ? 1U : 0U;
+  assert(fits128 == expected);
+  if (fits128 != 0U) {
+    assert(secs * 1000000000U + (unsigned __int128)nanos <= max_i128);
+  }
 }

@@ -1,4 +1,5 @@
 #include "femu_auth_domain.h"
+#include "femu_auth_quota.h"
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_settings.h"
 #include "femu_auth_settings_pal.h"
@@ -749,7 +750,7 @@ static bool cfg_artifact_permissions(const femu_json_val_t *permissions, femu_au
 
 static bool cfg_artifact_write_settings(femu_slice_t project, const femu_json_val_t *members,
                                         const femu_json_val_t *quota_sim, const femu_json_val_t *sign_up_quota,
-                                        femu_arena_t *arena, femu_slice_t *out);
+                                        bool export_signup_quota_member, femu_arena_t *arena, femu_slice_t *out);
 
 const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_arena_t *arena,
                                                femu_auth_artifact_project_t *out) {
@@ -785,6 +786,7 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
       if (cj_is_obj(em) && cj_get(em, kSignUpQuota) != NULL) {
         export_signup_quota = cj_get(em, kSignUpQuota);
         em = cj_setc(arena, em, kSignUpQuota, NULL);
+        if (em == NULL || arena->allocation_failed) return unsupported;
       }
       export_members = em;
     } else if (femu_slice_eq(member->key, CFG_S("quotaSimulation"))) {
@@ -797,8 +799,8 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
     }
   }
   if ((export_members != NULL || export_sim != NULL || export_signup_quota != NULL) &&
-      !cfg_artifact_write_settings(svc->project_id, export_members, export_sim, export_signup_quota, arena,
-                                   &out->sidecar)) {
+      !cfg_artifact_write_settings(svc->project_id, export_members, export_sim, export_signup_quota,
+                                   has_stored && export_signup_quota != NULL, arena, &out->sidecar)) {
     return unsupported;
   }
   return NULL;
@@ -820,7 +822,8 @@ bool femu_auth_artifact_restore_project(femu_services_t *svc, femu_arena_t *aren
   bool import_permissions = !svc->profile.auth_client_permissions_explicit &&
                             (settings->disable_signup.present || settings->disable_deletion.present);
   bool import_sim = !svc->profile.auth_quota_sim_explicit && settings->quota_simulation != NULL;
-  bool import_sq = !svc->profile.auth_signup_quota_explicit && settings->sign_up_quota != NULL;
+  bool has_member_sq = settings->members != NULL && cj_get(settings->members, kSignUpQuota) != NULL;
+  bool import_sq = !svc->profile.auth_signup_quota_explicit && !has_member_sq && settings->sign_up_quota != NULL;
   if (ok && (settings->members != NULL || import_permissions || import_sim || import_sq)) {
     const femu_json_val_t *doc = cfg_seed_doc(svc, arena, settings->members);
     if (import_permissions) {
@@ -3228,23 +3231,109 @@ static const femu_json_val_t *cfg_with_derived_members(femu_arena_t *arena, cons
   return members;
 }
 
+/* Parses a positive protobuf duration string (`Ns` or `N.Fs`, 1..9 fraction digits) into signed 128-bit nanos. */
+static bool cfg_parse_positive_duration_i128(femu_slice_t s, femu_i128_t *out_ns) {
+  if (s.len < 2U || s.ptr[s.len - 1U] != 's' || s.ptr[0] == '+' || s.ptr[0] == '-') return false;
+  size_t body = s.len - 1U;
+  size_t dot = body;
+  for (size_t i = 0U; i < body; i++) {
+    if (s.ptr[i] == '.') {
+      if (dot != body) return false;
+      dot = i;
+    } else if (s.ptr[i] < '0' || s.ptr[i] > '9') {
+      return false;
+    }
+  }
+  size_t sec_len = dot;
+  size_t frac_len = dot < body ? (body - dot - 1U) : 0U;
+  if (sec_len == 0U || (dot < body && (frac_len == 0U || frac_len > 9U))) return false;
+  __int128 secs = 0;
+  const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
+  for (size_t i = 0U; i < sec_len; i++) {
+    int d = (int)(s.ptr[i] - '0');
+    if (secs > (max_i128 - d) / 10) return false;
+    secs = secs * 10 + d;
+  }
+  uint32_t frac = 0U;
+  for (size_t i = 0U; i < 9U; i++) {
+    uint32_t d = i < frac_len ? (uint32_t)(s.ptr[dot + 1U + i] - '0') : 0U;
+    frac = frac * 10U + d;
+  }
+  unsigned __int128 usecs = (unsigned __int128)secs;
+  if (!femu_auth_quota_duration_fits_i128((uint64_t)(usecs >> 64), (uint64_t)usecs, frac)) return false;
+  if (secs == 0 && frac == 0U) return false;
+  unsigned __int128 total_ns = usecs * 1000000000U + (unsigned __int128)frac;
+  *out_ns = (femu_i128_t){.hi = (int64_t)(total_ns >> 64), .lo = (uint64_t)total_ns};
+  return true;
+}
+
+static bool cfg_temporary_quota_valid(const femu_json_val_t *sq, int64_t *out_quota, femu_i128_t *out_start,
+                                      femu_slice_t *out_dur_str) {
+  if (!cj_is_obj(sq)) return false;
+  const femu_json_val_t *sq_q = cj_get(sq, "quota");
+  const femu_json_val_t *sq_s = cj_get(sq, "startTime");
+  const femu_json_val_t *sq_d = cj_get(sq, "quotaDuration");
+  if (sq_q == NULL || sq_q->kind != FEMU_JSON_STRING || sq_q->u.str_val.len == 0U ||
+      sq_s == NULL || sq_s->kind != FEMU_JSON_STRING || sq_s->u.str_val.len == 0U ||
+      sq_d == NULL || sq_d->kind != FEMU_JSON_STRING || sq_d->u.str_val.len == 0U) {
+    return false;
+  }
+  uint64_t qn = 0ULL;
+  for (size_t i = 0U; i < sq_q->u.str_val.len; i++) {
+    uint8_t ch = sq_q->u.str_val.ptr[i];
+    if (ch < '0' || ch > '9') return false;
+    uint64_t d = (uint64_t)(ch - '0');
+    if (!femu_auth_quota_int64_digit_ok(qn, d)) return false;
+    qn = qn * 10ULL + d;
+  }
+  femu_i128_t start_ns, dur_ns;
+  size_t at = 0U;
+  if (femu_parse_rfc3339(sq_s->u.str_val, &start_ns, &at) != FEMU_CLOCK_OK) return false;
+  if (!cfg_parse_positive_duration_i128(sq_d->u.str_val, &dur_ns)) return false;
+  const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
+  if (femu_i128_to_native(start_ns) > max_i128 - femu_i128_to_native(dur_ns)) return false;
+  *out_quota = (int64_t)qn;
+  *out_start = start_ns;
+  *out_dur_str = sq_d->u.str_val;
+  return true;
+}
+
 /* Reuse the emulator PATCH validation for both profiles. Only accept settings that survive a write without losing any member. */
 static const femu_json_val_t *cfg_artifact_restore_members(femu_slice_t project, const femu_json_val_t *raw,
                                                            femu_arena_t *arena) {
   if (!cj_is_obj(raw)) return NULL;
-  femu_slice_t fields[CFG_STORED_MEMBER_COUNT];
-  size_t count = 0U;
-  for (size_t i = 0U; i < CFG_STORED_MEMBER_COUNT; i++) {
-    if (!cj_is_null(cj_get(raw, kStoredMembers[i]))) fields[count++] = CFG_S(kStoredMembers[i]);
+  const femu_json_val_t *sq_member = cj_get(raw, "signUpQuotaConfig");
+  const femu_json_val_t *pub_raw = raw;
+  if (sq_member != NULL) {
+    if (!cj_is_obj(sq_member)) return NULL;
+    const femu_json_val_t *wrapped = cj_setc(arena, cj_obj(arena), "quota",
+                                             cj_setc(arena, cj_obj(arena), "signUpQuotaConfig", sq_member));
+    const femu_json_val_t *norm = cfg_normalized_sign_up_quota(arena, wrapped);
+    if (norm == NULL || !femu_json_value_eq(norm, sq_member) || arena->allocation_failed) return NULL;
+    pub_raw = cj_setc(arena, raw, "signUpQuotaConfig", NULL);
+    if (pub_raw == NULL || arena->allocation_failed) return NULL;
   }
-  if (!femu_auth_settings_members(raw->u.object_val.count, count, CFG_STORED_MEMBER_COUNT)) return NULL;
-  cfg_err_t err = {0};
-  const femu_json_val_t *body = cfg_parse_config_body(raw, arena, &err);
-  if (body == NULL || !cfg_validate_values(body, fields, count, false, arena, &err)) return NULL;
-  const femu_json_val_t *members = cfg_apply_stored_members(arena, NULL, body, fields, count, project);
-  if (!femu_json_value_eq(members, raw)) return NULL;
-  members = cfg_with_derived_members(arena, members, body, fields, count, false, femu_i128_zero());
-  return arena->allocation_failed ? NULL : members;
+  const femu_json_val_t *members = NULL;
+  if (pub_raw->u.object_val.count > 0U) {
+    femu_slice_t fields[CFG_STORED_MEMBER_COUNT];
+    size_t count = 0U;
+    for (size_t i = 0U; i < CFG_STORED_MEMBER_COUNT; i++) {
+      if (!cj_is_null(cj_get(pub_raw, kStoredMembers[i]))) fields[count++] = CFG_S(kStoredMembers[i]);
+    }
+    if (!femu_auth_settings_members(pub_raw->u.object_val.count, count, CFG_STORED_MEMBER_COUNT)) return NULL;
+    cfg_err_t err = {0};
+    const femu_json_val_t *body = cfg_parse_config_body(pub_raw, arena, &err);
+    if (body == NULL || !cfg_validate_values(body, fields, count, false, arena, &err)) return NULL;
+    members = cfg_apply_stored_members(arena, NULL, body, fields, count, project);
+    if (!femu_json_value_eq(members, pub_raw)) return NULL;
+    members = cfg_with_derived_members(arena, members, body, fields, count, false, femu_i128_zero());
+  } else if (sq_member == NULL) {
+    return NULL;
+  }
+  if (sq_member != NULL) {
+    members = cj_setc(arena, members, kSignUpQuota, sq_member);
+  }
+  return (members == NULL || arena->allocation_failed) ? NULL : members;
 }
 
 static bool cfg_artifact_restore_quota(const femu_json_val_t *raw_quota, femu_arena_t *arena,
@@ -3282,25 +3371,27 @@ static bool cfg_artifact_restore_quota(const femu_json_val_t *raw_quota, femu_ar
     const femu_json_val_t *ts = cj_get(jtemp, "startTime");
     const femu_json_val_t *td = cj_get(jtemp, "quotaDuration");
     if (tq == NULL || tq->kind != FEMU_JSON_INT64 || tq->u.int64_val < 0 || ts == NULL ||
-        ts->kind != FEMU_JSON_STRING || td == NULL || td->kind != FEMU_JSON_STRING || td->u.str_val.len == 0U) {
+        ts->kind != FEMU_JSON_STRING || ts->u.str_val.len == 0U || td == NULL || td->kind != FEMU_JSON_STRING ||
+        td->u.str_val.len == 0U) {
       return false;
+    }
+    femu_i128_t parsed_ns, dur_ns;
+    size_t at = 0U;
+    if (femu_parse_rfc3339(ts->u.str_val, &parsed_ns, &at) != FEMU_CLOCK_OK) return false;
+    if (!cfg_parse_positive_duration_i128(td->u.str_val, &dur_ns)) return false;
+    const __int128 max_i128 = ((__int128)1 << 126) - 1 + ((__int128)1 << 126);
+    if (femu_i128_to_native(parsed_ns) > max_i128 - femu_i128_to_native(dur_ns)) return false;
+    char norm[FEMU_RFC3339_MAX_BYTES];
+    size_t nlen = 0U;
+    femu_slice_t start_out = femu_slice_from_cstr("");
+    if (femu_format_rfc3339(parsed_ns, false, norm, &nlen) == FEMU_CLOCK_OK) {
+      start_out = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)norm, nlen));
+      if (start_out.ptr == NULL) return false;
     }
     char qbuf[32];
     (void)snprintf(qbuf, sizeof(qbuf), "%" PRId64, tq->u.int64_val);
     femu_slice_t qdup = femu_svc_arena_dup(arena, femu_slice_from_cstr(qbuf));
     if (qdup.ptr == NULL) return false;
-    femu_slice_t start_out = ts->u.str_val;
-    if (ts->u.str_val.len > 0U) {
-      femu_i128_t parsed_ns;
-      size_t at = 0U;
-      char norm[FEMU_RFC3339_MAX_BYTES];
-      size_t nlen = 0U;
-      if (femu_parse_rfc3339(ts->u.str_val, &parsed_ns, &at) == FEMU_CLOCK_OK &&
-          femu_format_rfc3339(parsed_ns, false, norm, &nlen) == FEMU_CLOCK_OK) {
-        start_out = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)norm, nlen));
-        if (start_out.ptr == NULL) return false;
-      }
-    }
     const femu_json_val_t *sq = cj_obj(arena);
     sq = cj_setc(arena, sq, "quota", cj_str(arena, qdup));
     sq = cj_setc(arena, sq, "startTime", cj_str(arena, start_out));
@@ -3344,15 +3435,25 @@ bool femu_auth_artifact_read_settings(femu_slice_t project, femu_slice_t text, f
 
 static bool cfg_artifact_write_settings(femu_slice_t project, const femu_json_val_t *members,
                                         const femu_json_val_t *quota_sim, const femu_json_val_t *sign_up_quota,
-                                        femu_arena_t *arena, femu_slice_t *out) {
+                                        bool export_signup_quota_member, femu_arena_t *arena, femu_slice_t *out) {
   if (members != NULL && !cj_is_obj(members)) return false;
-  const femu_json_val_t *raw = (members != NULL && members->u.object_val.count > 0U)
-                                   ? cj_setc(arena, members, kAllowTenants, NULL)
-                                   : NULL;
+  const femu_json_val_t *raw = NULL;
+  if (members != NULL && members->u.object_val.count > 0U) {
+    raw = cj_setc(arena, members, kAllowTenants, NULL);
+    if (raw == NULL || arena->allocation_failed) return false;
+  }
+  if (export_signup_quota_member && sign_up_quota != NULL) {
+    raw = cj_setc(arena, raw, "signUpQuotaConfig", sign_up_quota);
+    if (raw == NULL || arena->allocation_failed) return false;
+  }
   bool has_members = raw != NULL && raw->u.object_val.count > 0U;
+  int64_t temp_q = 0;
+  femu_i128_t temp_start = femu_i128_zero();
+  femu_slice_t temp_dur = femu_slice_from_bytes(NULL, 0U);
+  bool has_temp = sign_up_quota != NULL && cfg_temporary_quota_valid(sign_up_quota, &temp_q, &temp_start, &temp_dur);
   cfg_quota_sim_t sim = cfg_quota_sim_from_stored(quota_sim);
   cfg_quota_sim_t def_sim = cfg_quota_sim_default();
-  bool has_quota = sign_up_quota != NULL || sim.mode != def_sim.mode ||
+  bool has_quota = has_temp || sim.mode != def_sim.mode ||
                    sim.default_quota_per_hour != def_sim.default_quota_per_hour ||
                    sim.max_tracked_buckets != def_sim.max_tracked_buckets;
   if (!has_members && !has_quota) return true;
@@ -3364,38 +3465,16 @@ static bool cfg_artifact_write_settings(femu_slice_t project, const femu_json_va
     qobj = cj_setc(arena, qobj, "algorithm", cj_cstr(arena, "fixed-window-v1"));
     qobj = cj_setc(arena, qobj, "defaultQuotaPerHour", cj_int(arena, sim.default_quota_per_hour));
     qobj = cj_setc(arena, qobj, "maxTrackedBuckets", cj_int(arena, sim.max_tracked_buckets));
-    if (sign_up_quota != NULL) {
-      const femu_json_val_t *sq_q = cj_get(sign_up_quota, "quota");
-      const femu_json_val_t *sq_s = cj_get(sign_up_quota, "startTime");
-      const femu_json_val_t *sq_d = cj_get(sign_up_quota, "quotaDuration");
-      if (sq_q == NULL || sq_q->kind != FEMU_JSON_STRING || sq_s == NULL || sq_s->kind != FEMU_JSON_STRING ||
-          sq_d == NULL || sq_d->kind != FEMU_JSON_STRING) {
-        return false;
-      }
-      int64_t qn = 0;
-      for (size_t i = 0U; i < sq_q->u.str_val.len; i++) {
-        uint8_t ch = sq_q->u.str_val.ptr[i];
-        if (ch < '0' || ch > '9') return false;
-        int64_t d = (int64_t)(ch - '0');
-        if (qn > (INT64_MAX - d) / 10) return false;
-        qn = qn * 10 + d;
-      }
+    if (has_temp) {
+      char short_rfc[FEMU_RFC3339_MAX_BYTES];
+      size_t slen = 0U;
+      if (femu_format_rfc3339(temp_start, true, short_rfc, &slen) != FEMU_CLOCK_OK) return false;
+      femu_slice_t exp_start = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)short_rfc, slen));
+      if (exp_start.ptr == NULL) return false;
       const femu_json_val_t *temp = cj_obj(arena);
-      temp = cj_setc(arena, temp, "quota", cj_int(arena, qn));
-      femu_slice_t exp_start = sq_s->u.str_val;
-      if (exp_start.len > 0U) {
-        femu_i128_t parsed_ns;
-        size_t at = 0U;
-        char short_rfc[FEMU_RFC3339_MAX_BYTES];
-        size_t slen = 0U;
-        if (femu_parse_rfc3339(exp_start, &parsed_ns, &at) == FEMU_CLOCK_OK &&
-            femu_format_rfc3339(parsed_ns, true, short_rfc, &slen) == FEMU_CLOCK_OK) {
-          exp_start = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)short_rfc, slen));
-          if (exp_start.ptr == NULL) return false;
-        }
-      }
+      temp = cj_setc(arena, temp, "quota", cj_int(arena, temp_q));
       temp = cj_setc(arena, temp, "startTime", cj_str(arena, exp_start));
-      temp = cj_setc(arena, temp, "quotaDuration", sq_d);
+      temp = cj_setc(arena, temp, "quotaDuration", cj_str(arena, temp_dur));
       qobj = cj_setc(arena, qobj, "temporary", temp);
     }
     record = cj_setc(arena, record, "quota", qobj);
@@ -3410,7 +3489,25 @@ static bool cfg_artifact_write_settings(femu_slice_t project, const femu_json_va
   /* The sidecar envelope adds a level of nesting. Check the actual bytes with the startup parser before replacing any file. */
   femu_auth_artifact_project_t restored = {0};
   if (out->ptr == NULL || !femu_auth_artifact_read_settings(project, *out, arena, &restored)) return false;
-  if (has_members && !femu_json_value_eq(members, restored.members)) return false;
+  if (has_members) {
+    const femu_json_val_t *expected_members = members;
+    if (export_signup_quota_member && sign_up_quota != NULL) {
+      expected_members = cj_setc(arena, expected_members, kSignUpQuota, sign_up_quota);
+      if (expected_members == NULL || arena->allocation_failed) return false;
+    }
+    if (!femu_json_value_eq(expected_members, restored.members)) return false;
+  }
+  if (has_quota) {
+    if (restored.quota_simulation == NULL) return false;
+    cfg_quota_sim_t rsim = cfg_quota_sim_from_stored(restored.quota_simulation);
+    if (rsim.mode != sim.mode || rsim.default_quota_per_hour != sim.default_quota_per_hour ||
+        rsim.max_tracked_buckets != sim.max_tracked_buckets) {
+      return false;
+    }
+    if (has_temp && (restored.sign_up_quota == NULL || !femu_json_value_eq(sign_up_quota, restored.sign_up_quota))) {
+      return false;
+    }
+  }
   return true;
 }
 
