@@ -216,7 +216,7 @@ def main():
             got = probe_row(native, row, root / f"native-{idx}")
             want = probe_row(reference, row, root / f"rust-{idx}")
             assert got == want, (row, "\nNATIVE:", got, "\nRUST:", want)
-        print(f"auth.requireClientApiKey (6 error cases, 6 edge cases) and {len(rows)} PICT rows matched Rust")
+        print(f"auth.requireClientApiKey (6 error cases, 10 edge cases) and {len(rows)} PICT rows matched Rust")
 
 
 if __name__ == "__main__":

@@ -653,6 +653,12 @@ bool auth_resolve_api_key(const femu_services_t *svc,
                           const femu_qparams_t *qp,
                           femu_arena_t *arena,
                           femu_slice_t *out_key);
+femu_slice_t auth_project_resolve_target(const femu_services_t *svc,
+                                         const femu_http1_req_t *req,
+                                         const femu_rest_path_t *rp,
+                                         const femu_qparams_t *qp,
+                                         femu_slice_t default_project_id,
+                                         femu_arena_t *arena);
 /* Selects and installs the request's project; `false` when out of memory (nothing installed). */
 bool auth_project_enter(femu_services_t *svc,
                         const femu_http1_req_t *req,
