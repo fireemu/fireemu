@@ -163,6 +163,7 @@ def main(native, rust):
         check("config", "lint", "--allow", 'a"b')
         check("config", "lint", "--config", "missing.json")
         check("config", "lint", "--only", "invalid")
+        check("capabilities", "--only", "invalid")
         check("config", "lint", "--allow-file", "missing")
         check("capabilities", "--config", "test.toml", "--project", "sample")
         fb = root / "fb.json"
@@ -171,8 +172,9 @@ def main(native, rust):
             check("config", "lint", "--firebase-json", fb.name)
             check("capabilities", "--firebase-json", fb.name)
         for section in ["rewrites", "headers"]:
-            fb.write_text(json.dumps({"hosting": {"public": "x", section: [{"regex": "*"}]}}))
-            check("config", "lint", "--firebase-json", fb.name, "--deny-skipped-services")
+            for bad_re in ["*", "a{no}", "{2}"]:
+                fb.write_text(json.dumps({"hosting": {"public": "x", section: [{"regex": bad_re}]}}))
+                check("config", "lint", "--firebase-json", fb.name, "--deny-skipped-services")
         fb.write_text('{"hosting":{"source":"."}}')
         for args in [[], ["--only", "auth"], ["--only", "hosting"], ["--json", "--deny-skipped-services"]]:
             check("config", "lint", "--firebase-json", fb.name, *args)

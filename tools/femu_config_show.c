@@ -1402,6 +1402,62 @@ static const char *hosting_site(const femu_json_val_t *site, char *message, size
         if (!regex) continue;
         if (regex->kind != FEMU_JSON_STRING) return "hosting regex must be a string";
         femu_slice_t pattern = regex->u.str_val;
+        /* Rust regex crate rejects unescaped '{...}' outside character classes unless it is a valid {m}, {m,}, or {m,n}
+         * quantifier attached to a preceding atom (unlike RE2 which treats malformed '{no}' as literal). */
+        const char *brace_err = NULL;
+        size_t brace_pos = 0;
+        {
+          bool in_class = false;
+          for (size_t k = 0; k < pattern.len; ++k) {
+            uint8_t ch = pattern.ptr[k];
+            if (ch == '\\') {
+              if (k + 1U < pattern.len) ++k;
+              continue;
+            }
+            if (in_class) {
+              if (ch == ']') in_class = false;
+              continue;
+            }
+            if (ch == '[') {
+              in_class = true;
+              continue;
+            }
+            if (ch == '{') {
+              size_t p = k + 1U;
+              size_t d1 = 0U;
+              while (p < pattern.len && pattern.ptr[p] >= '0' && pattern.ptr[p] <= '9') { ++p; ++d1; }
+              bool valid = false;
+              if (d1 > 0U && p < pattern.len && pattern.ptr[p] == '}') {
+                valid = true;
+              } else if (d1 > 0U && p < pattern.len && pattern.ptr[p] == ',') {
+                ++p;
+                while (p < pattern.len && pattern.ptr[p] >= '0' && pattern.ptr[p] <= '9') ++p;
+                if (p < pattern.len && pattern.ptr[p] == '}') valid = true;
+              }
+              if (!valid) {
+                if (p < pattern.len && pattern.ptr[p] != '}') {
+                  brace_pos = p;
+                  brace_err = "repetition quantifier expects a valid decimal";
+                } else {
+                  brace_pos = k;
+                  brace_err = "unclosed counted repetition";
+                }
+                break;
+              }
+              if (k == 0U || pattern.ptr[k - 1U] == '(' || pattern.ptr[k - 1U] == '|') {
+                brace_pos = k;
+                brace_err = "repetition operator missing expression";
+                break;
+              }
+              k = p;
+            }
+          }
+        }
+        if (brace_err) {
+          snprintf(message, cap, "hosting regex: regex parse error:\n    %.*s\n    %*s^\nerror: %s",
+                   (int)pattern.len, (const char *)pattern.ptr, (int)brace_pos, "", brace_err);
+          return message;
+        }
         femu_re2_prog_t prog;
         femu_re2_err_t status = femu_re2_compile(pattern, &prog);
         if (status == FEMU_RE2_OK) femu_re2_destroy(&prog);
@@ -1749,7 +1805,8 @@ static bool validate_ignored(const femu_json_val_t *doc, const char *path, const
 static int inspect_command(int argc, char **argv, bool manifest) {
   inspect_options_t o = {.manifest = manifest, .discovery = true};
   femu_product_selection_t selection;
-  if (!parse_inspection(argc, argv, &o) || !femu_product_selection_cli(o.only, &selection, "error: --only: ")) return 2;
+  if (!parse_inspection(argc, argv, &o) ||
+      !femu_product_selection_cli(o.only, &selection, manifest ? "error: " : "error: --only: ")) return 2;
   bool discovery = o.discovery && !o.config && !o.firebase;
   char parent[PATH_MAX];
   if (discovery && !discover_inspection(&o, parent, sizeof(parent))) return 1;
