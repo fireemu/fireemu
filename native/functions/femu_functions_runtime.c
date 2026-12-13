@@ -2226,6 +2226,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     }
     if (fields && fields->kind != FEMU_JSON_OBJECT) fields = NULL;
     femu_slice_t marker = femu_worker_logs_structured(rt_current_worker_log_input(rt),
+        level != NULL && level->kind == FEMU_JSON_STRING ? level->u.str_val :
         jlev != NULL && jlev->kind == FEMU_JSON_STRING ? jlev->u.str_val : femu_slice_from_cstr("info"),
         femu_slice_from_bytes((const uint8_t *)mptr, mlen),
         jfn != NULL && jfn->kind == FEMU_JSON_STRING ? jfn->u.str_val : (femu_slice_t){0},
