@@ -6539,7 +6539,8 @@ static bool auth_draw_phone_code(const femu_services_t *svc,
                                  femu_arena_t *arena,
                                  femu_slice_t *out_session,
                                  femu_slice_t *out_key,
-                                 femu_slice_t *out_val) {
+                                 femu_slice_t *out_val,
+                                 femu_slice_t *out_code) {
   uint64_t seq = svc->next_oob_seq;
   uint8_t msg[20] = {'v', 'c', 'o', 'd'};
   femu_tx_pack_u64_be(msg + 4U, svc->db_incarnation);
@@ -6565,6 +6566,10 @@ static bool auth_draw_phone_code(const femu_services_t *svc,
   femu_slice_t code = femu_slice_from_bytes((const uint8_t *)code_buf, (size_t)cn);
   femu_slice_t test_code;
   if (auth_test_phone_code(svc, phone, arena, &test_code)) code = test_code;
+  if (out_code != NULL) {
+    *out_code = femu_svc_arena_dup(arena, code);
+    if (out_code->ptr == NULL) return false;
+  }
   (void)femu_sbuf_put_json_str(&vb, code);
   (void)femu_sbuf_put(&vb, at_buf, (size_t)an);
   if (purpose != NULL && purpose->purpose != NULL) {
@@ -7654,8 +7659,10 @@ static bool auth_send_mfa_code(femu_services_t *svc,
                                const char **out_reason,
                                const char **out_content_type,
                                femu_slice_t *out_body) {
-  femu_slice_t session, key, val;
-  if (!auth_draw_phone_code(svc, phone, purpose, now, arena, &session, &key, &val)) return auth_reply_oom(arena, AUTH_OUT);
+  femu_slice_t session, key, val, phone_code;
+  if (!auth_draw_phone_code(svc, phone, purpose, now, arena, &session, &key, &val, &phone_code)) {
+    return auth_reply_oom(arena, AUTH_OUT);
+  }
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 96U);
   (void)femu_sbuf_puts(&b, "{\"");
@@ -7671,6 +7678,14 @@ static bool auth_send_mfa_code(femu_services_t *svc,
   }
   femu_btree_adopt_fork(&svc->auth_store, &staged);
   svc->next_oob_seq++;
+  if (svc->auth_log_action_codes_active) {
+    const char *verb = (purpose != NULL && purpose->purpose != NULL && strcmp(purpose->purpose, "mfa-signin") == 0)
+                           ? "To sign in with MFA using"
+                           : "To enroll MFA with";
+    fprintf(stdout, "  auth: %s %.*s, use the code %.*s.\n", verb, (int)phone.len, (const char *)phone.ptr,
+            (int)phone_code.len, (const char *)phone_code.ptr);
+    fflush(stdout);
+  }
   *out_status = 200U;
   *out_reason = "OK";
   *out_content_type = "application/json";
@@ -11616,6 +11631,21 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     (void)femu_sbuf_puts(&lb, "&oobCode=");
     (void)femu_sbuf_put(&lb, oob_code.ptr, oob_code.len);
     (void)femu_sbuf_puts(&lb, "&apiKey=fake-api-key");
+    const femu_json_val_t *jcont = femu_json_object_get(&jb, femu_slice_from_cstr("continueUrl"));
+    if (jcont != NULL && jcont->kind == FEMU_JSON_STRING && jcont->u.str_val.len > 0U) {
+      (void)femu_sbuf_puts(&lb, "&continueUrl=");
+      static const char kHex[] = "0123456789ABCDEF";
+      for (size_t ci = 0U; ci < jcont->u.str_val.len; ci++) {
+        uint8_t b = jcont->u.str_val.ptr[ci];
+        if ((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+            b == '-' || b == '_' || b == '.' || b == '~') {
+          (void)femu_sbuf_put_byte(&lb, b);
+        } else {
+          char esc[3] = {'%', kHex[b >> 4U], kHex[b & 0x0FU]};
+          (void)femu_sbuf_put(&lb, esc, 3U);
+        }
+      }
+    }
     femu_slice_t oob_link;
     if (!femu_sbuf_finish_arena(&lb, &oob_link)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -11674,6 +11704,23 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     svc->next_oob_seq = seq + 1ULL;
+    if (svc->auth_log_action_codes_active && !want_link) {
+      if (kind_id == 1U) {
+        fprintf(stdout, "  auth: To reset the password for %.*s, follow this link: %.*s&newPassword=NEW_PASSWORD_HERE\n",
+                (int)email.len, (const char *)email.ptr, (int)oob_link.len, (const char *)oob_link.ptr);
+      } else if (kind_id == 2U) {
+        fprintf(stdout, "  auth: To sign in as %.*s, follow this link: %.*s\n", (int)email.len,
+                (const char *)email.ptr, (int)oob_link.len, (const char *)oob_link.ptr);
+      } else if (kind_id == 3U) {
+        fprintf(stdout, "  auth: To verify the email address %.*s, follow this link: %.*s\n", (int)email.len,
+                (const char *)email.ptr, (int)oob_link.len, (const char *)oob_link.ptr);
+      } else if (kind_id == 4U) {
+        fprintf(stdout, "  auth: To verify and change the email address from %.*s to %.*s, follow this link: %.*s\n",
+                (int)email.len, (const char *)email.ptr, (int)new_email.len, (const char *)new_email.ptr,
+                (int)oob_link.len, (const char *)oob_link.ptr);
+      }
+      fflush(stdout);
+    }
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";
@@ -12074,8 +12121,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return true;
     }
     uint64_t seq = svc->next_oob_seq;
-    femu_slice_t sinfo, vkey, vrec_sl;
-    if (!auth_draw_phone_code(svc, jph->u.str_val, NULL, now, arena, &sinfo, &vkey, &vrec_sl)) {
+    femu_slice_t sinfo, vkey, vrec_sl, vcode;
+    if (!auth_draw_phone_code(svc, jph->u.str_val, NULL, now, arena, &sinfo, &vkey, &vrec_sl, &vcode)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
 
@@ -12098,6 +12145,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     svc->next_oob_seq = seq + 1ULL;
+    if (svc->auth_log_action_codes_active) {
+      fprintf(stdout, "  auth: To verify the phone number %.*s, use the code %.*s.\n", (int)jph->u.str_val.len,
+              (const char *)jph->u.str_val.ptr, (int)vcode.len, (const char *)vcode.ptr);
+      fflush(stdout);
+    }
     *out_status = 200U;
     *out_reason = "OK";
     *out_content_type = "application/json";

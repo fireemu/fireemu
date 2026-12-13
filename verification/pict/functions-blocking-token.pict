@@ -1,0 +1,6 @@
+Profile: emulator, strict
+ProductionExact: omit, false, true
+AuthBlockingToken: omit, emulated, production
+LogActionCodes: omit, false, true
+
+IF [Profile] = "emulator" THEN [ProductionExact] <> "true" AND [AuthBlockingToken] <> "production";

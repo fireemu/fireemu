@@ -368,6 +368,9 @@ struct femu_fn_runtime {
   /* Non-blocking upstream HTTP/Callable proxy slots & active Blocking Auth depth */
   uint32_t active_http_count;
   uint32_t active_blocking_count;
+  uint64_t blocking_token_seq;
+  bool blocking_rsa_ready;
+  femu_rsa2048_key_t blocking_rsa_key;
   femu_fn_http_proxy_t proxies[FEMU_FN_MAX_HTTP_PROXIES];
 };
 
@@ -3704,23 +3707,130 @@ static bool rt_cb_auth_blocking(void *ctx,
   }
 
   fn_dynbuf_t body;
-  fn_db_init(&body, user_record_json.len + event_context_json.len + 128U);
-  fn_db_puts(&body, "{\"data\":{\"user\":");
-  if (user_record_json.len > 0U) {
-    fn_db_append(&body, (const char *)user_record_json.ptr, user_record_json.len);
+  fn_db_init(&body, user_record_json.len + event_context_json.len + 512U);
+  bool prod_token = rt->srv->services.profile.kind == FEMU_PROFILE_STRICT &&
+                    rt->srv->services.profile.functions_auth_blocking_token_production;
+  if (prod_token) {
+    if (!rt->blocking_rsa_ready) {
+      if (!femu_rsa2048_generate(&rt->blocking_rsa_key)) {
+        fn_db_free(&body);
+        close(bfd);
+        if (out_http_status) *out_http_status = 503U;
+        if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
+        if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "Blocking function key generation failed");
+        return false;
+      }
+      rt->blocking_rsa_ready = true;
+    }
+    fn_dynbuf_t ctx_buf;
+    fn_db_init(&ctx_buf, event_context_json.len + 64U);
+    if (!rt_append_filtered_blocking_context(&ctx_buf, event_context_json, &rt->srv->services.profile, def)) {
+      fn_db_free(&ctx_buf);
+      fn_db_free(&body);
+      close(bfd);
+      if (out_http_status) *out_http_status = 503U;
+      if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
+      if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "Blocking function context filtering failed");
+      return false;
+    }
+    int64_t iat = (int64_t)time(NULL);
+    int64_t exp = iat + 300;
+    uint64_t seq = ++rt->blocking_token_seq;
+    const char *ev_name = blocking_kind == (uint8_t)FEMU_FN_BLOCK_BEFORE_CREATE       ? "beforeCreate"
+                          : blocking_kind == (uint8_t)FEMU_FN_BLOCK_BEFORE_SIGN_IN    ? "beforeSignIn"
+                          : blocking_kind == (uint8_t)FEMU_FN_BLOCK_BEFORE_SEND_EMAIL ? "beforeSendEmail"
+                                                                                       : "beforeSendSms";
+    fn_dynbuf_t claims;
+    fn_db_init(&claims, user_record_json.len + ctx_buf.len + 512U);
+    fn_db_printf(&claims,
+                 "{\"aud\":\"https://%s-%s.cloudfunctions.net/%s\","
+                 "\"iss\":\"https://securetoken.google.com/%s\","
+                 "\"iat\":%" PRId64 ",\"exp\":%" PRId64 ","
+                 "\"event_id\":\"fireemu-blocking-%" PRIu64 "\","
+                 "\"event_type\":\"%s\","
+                 "\"user_agent\":\"fireemu\",\"ip_address\":\"127.0.0.1\",\"locale\":\"und\"",
+                 def->region, rt->srv->project_id, def->name, rt->srv->project_id, iat, exp, seq, ev_name);
+    if (user_record_json.len > 0U) {
+      femu_arena_t ua;
+      if (femu_arena_init(&ua, user_record_json.len + 256U)) {
+        femu_json_val_t uval;
+        if (femu_json_parse(user_record_json, &ua, &uval) == FEMU_JSON_OK && uval.kind == FEMU_JSON_OBJECT) {
+          const femu_json_val_t *uid = femu_json_object_get(&uval, femu_slice_from_cstr("uid"));
+          if (uid != NULL && uid->kind == FEMU_JSON_STRING && uid->u.str_val.len > 0U) {
+            fn_db_puts(&claims, ",\"sub\":\"");
+            fn_db_append(&claims, (const char *)uid->u.str_val.ptr, uid->u.str_val.len);
+            fn_db_puts(&claims, "\"");
+          }
+        }
+        femu_arena_destroy(&ua);
+      }
+      fn_db_puts(&claims, ",\"user_record\":");
+      fn_db_append(&claims, (const char *)user_record_json.ptr, user_record_json.len);
+    }
+    fn_db_puts(&claims, ",\"event_context\":");
+    fn_db_append(&claims, ctx_buf.buf, ctx_buf.len);
+    fn_db_puts(&claims, "}");
+    fn_db_free(&ctx_buf);
+
+    femu_arena_t jwt_arena;
+    bool signed_ok = false;
+    femu_slice_t hdr_b64 = {0}, pay_b64 = {0}, sig_b64 = {0};
+    if (femu_arena_init(&jwt_arena, claims.len * 2U + 1024U)) {
+      static const char kHdr[] = "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"fireemu-blocking\"}";
+      if (femu_base64url_encode(femu_slice_from_cstr(kHdr), &jwt_arena, &hdr_b64) == FEMU_CRYPTO_OK &&
+          femu_base64url_encode(femu_slice_from_bytes((const uint8_t *)claims.buf, claims.len), &jwt_arena, &pay_b64) ==
+              FEMU_CRYPTO_OK) {
+        fn_dynbuf_t signing_input;
+        fn_db_init(&signing_input, hdr_b64.len + pay_b64.len + 4U);
+        fn_db_append(&signing_input, (const char *)hdr_b64.ptr, hdr_b64.len);
+        fn_db_puts(&signing_input, ".");
+        fn_db_append(&signing_input, (const char *)pay_b64.ptr, pay_b64.len);
+        uint8_t sig_raw[FEMU_RSA2048_BYTES];
+        if (femu_rsa2048_sign_pkcs1_sha256(&rt->blocking_rsa_key,
+                                           femu_slice_from_bytes((const uint8_t *)signing_input.buf, signing_input.len),
+                                           sig_raw) &&
+            femu_base64url_encode(femu_slice_from_bytes(sig_raw, sizeof(sig_raw)), &jwt_arena, &sig_b64) ==
+                FEMU_CRYPTO_OK) {
+          fn_db_puts(&body, "{\"data\":{\"jwt\":\"");
+          fn_db_append(&body, (const char *)hdr_b64.ptr, hdr_b64.len);
+          fn_db_puts(&body, ".");
+          fn_db_append(&body, (const char *)pay_b64.ptr, pay_b64.len);
+          fn_db_puts(&body, ".");
+          fn_db_append(&body, (const char *)sig_b64.ptr, sig_b64.len);
+          fn_db_puts(&body, "\"}}");
+          signed_ok = true;
+        }
+        fn_db_free(&signing_input);
+      }
+      femu_arena_destroy(&jwt_arena);
+    }
+    fn_db_free(&claims);
+    if (!signed_ok) {
+      fn_db_free(&body);
+      close(bfd);
+      if (out_http_status) *out_http_status = 503U;
+      if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
+      if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "Blocking function token signing failed");
+      return false;
+    }
   } else {
-    fn_db_puts(&body, "{}");
+    fn_db_puts(&body, "{\"data\":{\"user\":");
+    if (user_record_json.len > 0U) {
+      fn_db_append(&body, (const char *)user_record_json.ptr, user_record_json.len);
+    } else {
+      fn_db_puts(&body, "{}");
+    }
+    fn_db_puts(&body, ",\"context\":");
+    if (!rt_append_filtered_blocking_context(&body, event_context_json, &rt->srv->services.profile, def)) {
+      fn_db_free(&body);
+      close(bfd);
+      if (out_http_status) *out_http_status = 503U;
+      if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
+      if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "Blocking function context filtering failed");
+      return false;
+    }
+    fn_db_puts(&body, "}}");
   }
-  fn_db_puts(&body, ",\"context\":");
-  if (!rt_append_filtered_blocking_context(&body, event_context_json, &rt->srv->services.profile, def)) {
-    fn_db_free(&body);
-    close(bfd);
-    if (out_http_status) *out_http_status = 503U;
-    if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
-    if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "Blocking function context filtering failed");
-    return false;
-  }
-  fn_db_puts(&body, "}}");
 
   fn_dynbuf_t req_wire;
   fn_db_init(&req_wire, body.len + 512U);
@@ -3728,7 +3838,8 @@ static bool rt_cb_auth_blocking(void *ctx,
                "POST /%s/%s/%s HTTP/1.1\r\n"
                "Host: 127.0.0.1:%u\r\n"
                "X-Fireemu-Runner-Secret: %s\r\n"
-               "Content-Type: application/json\r\n"
+               "Content-Type: %s\r\n"
+               "%s"
                "Connection: close\r\n"
                "Content-Length: %zu\r\n\r\n",
                rt->srv->project_id,
@@ -3736,6 +3847,8 @@ static bool rt_cb_auth_blocking(void *ctx,
                def->name,
                (unsigned)rt->worker_http_port,
                rt->runner_secret,
+               prod_token ? "application/json; charset=utf-8" : "application/json",
+               prod_token ? "User-Agent: Google-Firebase\r\n" : "",
                body.len);
   fn_db_append(&req_wire, body.buf, body.len);
   fn_db_free(&body);
@@ -8185,6 +8298,10 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
   rt_auth_pending_clear(rt);
   femu_fn_outbox_destroy(&rt->outbox);
   femu_fn_env_destroy(&rt->user_env);
+  if (rt->blocking_rsa_ready) {
+    femu_rsa2048_wipe(&rt->blocking_rsa_key);
+    rt->blocking_rsa_ready = false;
+  }
 
   if (rt->sandbox_dir[0] != '\0') {
     char gc_dir[320];
