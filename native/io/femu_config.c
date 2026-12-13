@@ -1,6 +1,7 @@
 #include "femu_auth_signin_config.h"
 #include "femu_auth_password_policy.h"
 #include "femu_auth_totp.h"
+#include "femu_firestore_location.h"
 #include "femu_config.h"
 
 /* The bundled lookup uses C strings, so the complete byte sequence must fit and contain no NUL. */
@@ -485,6 +486,37 @@ static bool read_profile(cfg_ctx_t *c, const femu_json_val_t *root) {
   return true;
 }
 
+static femu_arena_t *auth_arena(cfg_ctx_t *c);
+
+/* Matches Rust `char::is_whitespace() || char::is_control()` over UTF-8. */
+static bool firestore_location_valid(femu_slice_t s) {
+  if (s.len == 0U || s.ptr == NULL) return false;
+  size_t i = 0U;
+  while (i < s.len) {
+    uint8_t b0 = s.ptr[i];
+    if (b0 < 0x80U) {
+      if (!femu_firestore_location_cp_ok((uint32_t)b0)) return false;
+      i++;
+      continue;
+    }
+    size_t step = femu_utf8_step(s.ptr, s.len, i);
+    if (step == 0U) return false;
+    uint32_t cp = 0U;
+    if (step == 2U) {
+      cp = ((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(s.ptr[i + 1U] & 0x3FU);
+    } else if (step == 3U) {
+      cp = ((uint32_t)(b0 & 0x0FU) << 12) | ((uint32_t)(s.ptr[i + 1U] & 0x3FU) << 6) |
+           (uint32_t)(s.ptr[i + 2U] & 0x3FU);
+    } else {
+      cp = ((uint32_t)(b0 & 0x07U) << 18) | ((uint32_t)(s.ptr[i + 1U] & 0x3FU) << 12) |
+           ((uint32_t)(s.ptr[i + 2U] & 0x3FU) << 6) | (uint32_t)(s.ptr[i + 3U] & 0x3FU);
+    }
+    if (!femu_firestore_location_cp_ok(cp)) return false;
+    i += step;
+  }
+  return true;
+}
+
 static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   const femu_json_val_t *fs = member(root, "firestore");
   if (fs == NULL) return true;
@@ -535,6 +567,20 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
       !read_path(c, "firestore.indexFile", index_file, c->cfg->firestore_index_file)) {
     return false;
   }
+  /* `firestore.location` (reference `config.rs` 6519): non-empty string without whitespace or control chars. */
+  const femu_json_val_t *location = member(fs, "location");
+  if (location != NULL) {
+    if (location->kind != FEMU_JSON_STRING || !firestore_location_valid(location->u.str_val)) {
+      return cfg_fail(c, "firestore.location must be a non-empty string without whitespace or control characters");
+    }
+    femu_arena_t *owned = auth_arena(c);
+    if (owned == NULL) return cfg_fail(c, "out of memory");
+    uint8_t *copy = (uint8_t *)femu_arena_alloc(owned, location->u.str_val.len + 1U);
+    if (copy == NULL) return cfg_fail(c, "out of memory");
+    memcpy(copy, location->u.str_val.ptr, location->u.str_val.len);
+    copy[location->u.str_val.len] = '\0';
+    c->cfg->profile.firestore_location = femu_slice_from_bytes(copy, location->u.str_val.len);
+  }
   /* `firestore.missingIndexes` (reference `config.rs` 6548): `refuse` requires the strict profile. */
   const femu_json_val_t *missing = member(fs, "missingIndexes");
   if (missing != NULL) {
@@ -569,6 +615,7 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     if (femu_slice_eq(key, femu_slice_from_cstr("edition"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("indexFile"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("listenStreamLifetime"))) continue;
+    if (femu_slice_eq(key, femu_slice_from_cstr("location"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("missingIndexes"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("rules"))) {
       cfg_note(c, "firestore.rules is accepted but never read; set the Firestore rules file with rules.source (or "

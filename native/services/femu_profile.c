@@ -13,6 +13,7 @@ void femu_profile_init(femu_profile_t *p) {
   p->auth_totp_digits = 6U;
   p->auth_totp_window_steps = 1U;
   p->auth_totp_enrollment_session_ttl_seconds = 900LL;
+  p->firestore_location = femu_slice_from_cstr("nam5");
   femu_profile_set(p, FEMU_PROFILE_EMULATOR);
   femu_profile_set_production_exact(p, false);
 }
