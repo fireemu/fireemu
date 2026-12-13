@@ -71,6 +71,9 @@ def compare(root, profile, source, rows, native, reference, sdk, configured=None
 SDK_FIXTURE = """
 const {onSchedule} = require("firebase-functions/v2/scheduler");
 exports.emptyZone = onSchedule({schedule: "every 5 minutes", timeZone: ""}, () => {});
+for (const [name, scheduleTrigger] of [["badRecord", []], ["asyncRecord", Promise.resolve({})]]) {
+  exports[name] = Object.assign(() => {}, {__endpoint: {platform: "gcfv2", scheduleTrigger}});
+}
 function define(name, platform, field, kind) {
   const trigger = {schedule: "every 5 minutes", timeZone: "Asia/Tokyo"};
   const original = trigger[field];
@@ -104,7 +107,7 @@ def compare_sdk(root, native, reference, sdk):
     }))
     source = [SDK_FIXTURE]
     expected = set()
-    rejected = {"emptyZone"}
+    rejected = {"emptyZone", "badRecord", "asyncRecord"}
     with TABLE.with_name("functions-schedule-sdk.tsv").open(newline="") as stream:
         for row in csv.DictReader(stream, delimiter="\t"):
             generation, field, value = row["Generation"], row["Field"], row["Value"]
