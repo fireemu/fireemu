@@ -609,7 +609,7 @@ typedef enum {
 } femu_auth_mint_err_t;
 
 /* Privileged Emulator UI helper: mints an ID token for an existing Auth user in `store` (`api.rs:250`). */
-femu_auth_mint_err_t femu_auth_mint_id_token(const femu_services_t *svc,
+femu_auth_mint_err_t femu_auth_mint_id_token(femu_services_t *svc,
                                              const femu_cow_btree_t *store,
                                              femu_slice_t project_id,
                                              femu_slice_t local_id,

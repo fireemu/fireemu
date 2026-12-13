@@ -66,15 +66,24 @@ def run_scenario(binary: Path, workdir: Path) -> dict:
                 raise RuntimeError(f"{binary} ready file timed out")
             time.sleep(0.05)
 
+        ready = json.loads(ready_file.read_text(encoding="utf-8"))
+        token = ready["controlToken"]
         ui = f"http://127.0.0.1:{ui_port}"
         auth_base = f"http://127.0.0.1:{http_port}"
         hdrs = {"Content-Type": "application/json", "Authorization": "Bearer owner"}
+        ui_hdrs = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
 
-        # 1. Create active user & disabled user via Identity Toolkit.
+        # 1. Create active user (with profile claims) & disabled user via Identity Toolkit.
         st_u1, u1 = http_json(
             "POST",
             f"{auth_base}/identitytoolkit.googleapis.com/v1/projects/demo-app/accounts",
-            json.dumps({"localId": "u-active", "email": "active@example.com", "password": "secret"}).encode(),
+            json.dumps({
+                "localId": "u-active",
+                "email": "active@example.com",
+                "displayName": "Active User",
+                "photoUrl": "https://example.com/a.png",
+                "password": "secret",
+            }).encode(),
             hdrs,
         )
         assert st_u1 == 200, (st_u1, u1)
@@ -86,16 +95,17 @@ def run_scenario(binary: Path, workdir: Path) -> dict:
         )
         assert st_u2 == 200, (st_u2, u2)
 
-        # 2. Mint for active user -> 200 + valid JWT matching claims.
+        # 2. Mint for active user -> 200 + valid JWT matching claims (including firebase.identities, name, picture).
         st_ok, body_ok = http_json(
             "POST",
             f"{ui}/ui/api/auth/emulator/v1/projects/demo-app/accounts:mintIdToken",
             json.dumps({"localId": "u-active"}).encode(),
-            {"Content-Type": "application/json"},
+            ui_hdrs,
         )
-        claims = decode_jwt_payload(body_ok["idToken"]) if st_ok == 200 else {}
+        assert st_ok == 200, (st_ok, body_ok)
+        claims = decode_jwt_payload(body_ok["idToken"])
         claims_summary = {
-            **{k: claims.get(k) for k in ("iss", "aud", "sub", "user_id", "email")},
+            **{k: claims.get(k) for k in ("iss", "aud", "sub", "user_id", "email", "name", "picture", "firebase")},
             "ttl": (claims.get("exp") or 0) - (claims.get("iat") or 0),
             "auth_eq_iat": claims.get("auth_time") == claims.get("iat"),
         }
@@ -105,38 +115,65 @@ def run_scenario(binary: Path, workdir: Path) -> dict:
             "POST",
             f"{ui}/ui/api/auth/emulator/v1/projects/demo-app/accounts:mintIdToken",
             json.dumps({"localId": "u-disabled"}).encode(),
-            {"Content-Type": "application/json"},
+            ui_hdrs,
         )
+        assert st_dis == 400, (st_dis, body_dis)
 
         # 4. Mint for missing user -> 404 USER_NOT_FOUND.
         st_nf, body_nf = http_json(
             "POST",
             f"{ui}/ui/api/auth/emulator/v1/projects/demo-app/accounts:mintIdToken",
             json.dumps({"localId": "no-such-user"}).encode(),
-            {"Content-Type": "application/json"},
+            ui_hdrs,
         )
+        assert st_nf == 404, (st_nf, body_nf)
 
         # 5. Mint for unknown project -> 404 NOT_FOUND : no session owns project "other-project".
         st_proj, body_proj = http_json(
             "POST",
             f"{ui}/ui/api/auth/emulator/v1/projects/other-project/accounts:mintIdToken",
             json.dumps({"localId": "u-active"}).encode(),
-            {"Content-Type": "application/json"},
+            ui_hdrs,
         )
+        assert st_proj == 404, (st_proj, body_proj)
 
-        # 6. Missing localId -> 400 INVALID_ARGUMENT : localId is required.
+        # 6. Missing localId / empty body / non-object JSON / malformed JSON.
         st_bad, body_bad = http_json(
             "POST",
             f"{ui}/ui/api/auth/emulator/v1/projects/demo-app/accounts:mintIdToken",
             json.dumps({}).encode(),
-            {"Content-Type": "application/json"},
+            ui_hdrs,
         )
+        assert st_bad == 400, (st_bad, body_bad)
+        st_empty, body_empty = http_json(
+            "POST",
+            f"{ui}/ui/api/auth/emulator/v1/projects/demo-app/accounts:mintIdToken",
+            b"",
+            ui_hdrs,
+        )
+        assert st_empty == 400, (st_empty, body_empty)
+        st_arr, body_arr = http_json(
+            "POST",
+            f"{ui}/ui/api/auth/emulator/v1/projects/demo-app/accounts:mintIdToken",
+            b"[]",
+            ui_hdrs,
+        )
+        assert st_arr == 400, (st_arr, body_arr)
+        st_mal, body_mal = http_json(
+            "POST",
+            f"{ui}/ui/api/auth/emulator/v1/projects/demo-app/accounts:mintIdToken",
+            b"{bad",
+            ui_hdrs,
+        )
+        assert st_mal == 400 and body_mal.get("error", {}).get("message", "").startswith("INVALID_JSON_PAYLOAD :"), (st_mal, body_mal)
 
         # 7. GET method -> 405 METHOD_NOT_ALLOWED.
         st_get, body_get = http_json(
             "GET",
             f"{ui}/ui/api/auth/emulator/v1/projects/demo-app/accounts:mintIdToken",
+            headers={"Authorization": f"Bearer {token}"},
         )
+        assert st_get == 405, (st_get, body_get)
 
         return {
             "active": (st_ok, body_ok.get("expiresIn"), body_ok.get("localId"), claims_summary),
@@ -144,6 +181,9 @@ def run_scenario(binary: Path, workdir: Path) -> dict:
             "missing_user": (st_nf, body_nf),
             "unknown_project": (st_proj, body_proj),
             "missing_localId": (st_bad, body_bad),
+            "empty_body": (st_empty, body_empty),
+            "array_body": (st_arr, body_arr),
+            "malformed_json": (st_mal, body_mal.get("error", {}).get("message", "").split(" :", 1)[0]),
             "get_method": (st_get, body_get),
         }
     finally:

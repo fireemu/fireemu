@@ -1071,11 +1071,16 @@ static femu_product_verdict_t front_auth_mint_id_token(femu_server_t *srv, femu_
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
   femu_json_val_t root;
-  if (req->body.len == 0U || femu_json_parse(req->body, &arena, &root) != FEMU_JSON_OK || root.kind != FEMU_JSON_OBJECT) {
-    femu_arena_destroy(&arena);
-    return answered_error(srv, conn, req, 400U, "INVALID_ARGUMENT : body must be a JSON object");
+  const femu_json_val_t *juid = NULL;
+  if (req->body.len > 0U) {
+    if (femu_json_parse(req->body, &arena, &root) != FEMU_JSON_OK) {
+      femu_arena_destroy(&arena);
+      return answered_error(srv, conn, req, 400U, "INVALID_JSON_PAYLOAD : invalid JSON payload");
+    }
+    if (root.kind == FEMU_JSON_OBJECT) {
+      juid = femu_json_object_get(&root, femu_slice_from_cstr("localId"));
+    }
   }
-  const femu_json_val_t *juid = femu_json_object_get(&root, femu_slice_from_cstr("localId"));
   if (juid == NULL || juid->kind != FEMU_JSON_STRING || juid->u.str_val.len == 0U) {
     femu_arena_destroy(&arena);
     return answered_error(srv, conn, req, 400U, "INVALID_ARGUMENT : localId is required");

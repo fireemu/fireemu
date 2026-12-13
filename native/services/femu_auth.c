@@ -1493,19 +1493,20 @@ static bool auth_oidc_refresh_tombstone_user(femu_cow_btree_t *staged, femu_slic
   return del.ok && (del.freed == 0ULL || auth_oidc_refresh_budget_write(staged, rows, charged - del.freed));
 }
 
-static bool issue_user_tokens(const femu_services_t *svc,
-                              femu_slice_t project_id,
-                              const auth_user_rec_t *u,
-                              const femu_json_val_t *session_claims_opt,
-                              const femu_json_val_t *sign_in_attributes,
-                              femu_slice_t sign_in_provider,
-                              const auth_second_factor_t *second_factor,
-                              bool refreshed,
-                              const int64_t *session_began,
-                              femu_i128_t now,
-                                           femu_arena_t *arena,
-                                           femu_slice_t *out_id_tok,
-                                           femu_slice_t *out_refresh_tok) {
+static bool issue_user_tokens_ex(const femu_services_t *svc,
+                                 femu_slice_t project_id,
+                                 const auth_user_rec_t *u,
+                                 const femu_json_val_t *session_claims_opt,
+                                 const femu_json_val_t *sign_in_attributes,
+                                 femu_slice_t sign_in_provider,
+                                 const auth_second_factor_t *second_factor,
+                                 bool refreshed,
+                                 bool force_full_claims,
+                                 const int64_t *session_began,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena,
+                                 femu_slice_t *out_id_tok,
+                                 femu_slice_t *out_refresh_tok) {
   int64_t iat = femu_services_i128_to_ts(now).seconds;
   int64_t exp = iat + 3600LL;
   femu_sbuf_t pb;
@@ -1547,7 +1548,7 @@ static bool issue_user_tokens(const femu_services_t *svc,
     (void)femu_sbuf_puts(&pb, ",\"phone_number\":");
     (void)femu_sbuf_put_json_str(&pb, u->phone_number);
   }
-  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  bool strict = force_full_claims || svc->profile.kind == FEMU_PROFILE_STRICT;
   if (strict) auth_put_strict_profile_claims(&pb, u, sign_in_provider);
   femu_slice_t tenant = auth_tenant_current();
   /* A named session's tokens carry its lifecycle epoch first in `firebase` (claims.rs `write_firebase` 408-413). */
@@ -1716,6 +1717,23 @@ static bool issue_user_tokens(const femu_services_t *svc,
   }
   (void)femu_sbuf_put(&rb, b64_mac.ptr, b64_mac.len);
   return femu_sbuf_finish_arena(&rb, out_refresh_tok);
+}
+
+static bool issue_user_tokens(const femu_services_t *svc,
+                              femu_slice_t project_id,
+                              const auth_user_rec_t *u,
+                              const femu_json_val_t *session_claims_opt,
+                              const femu_json_val_t *sign_in_attributes,
+                              femu_slice_t sign_in_provider,
+                              const auth_second_factor_t *second_factor,
+                              bool refreshed,
+                              const int64_t *session_began,
+                              femu_i128_t now,
+                              femu_arena_t *arena,
+                              femu_slice_t *out_id_tok,
+                              femu_slice_t *out_refresh_tok) {
+  return issue_user_tokens_ex(svc, project_id, u, session_claims_opt, sign_in_attributes, sign_in_provider,
+                              second_factor, refreshed, false, session_began, now, arena, out_id_tok, out_refresh_tok);
 }
 
 static bool issue_user_jwt_and_refresh_ex(const femu_services_t *svc,
@@ -13452,7 +13470,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
   return auth_reply_not_found(out_status, out_reason, out_content_type, out_body);
 }
 
-femu_auth_mint_err_t femu_auth_mint_id_token(const femu_services_t *svc,
+femu_auth_mint_err_t femu_auth_mint_id_token(femu_services_t *svc,
                                              const femu_cow_btree_t *store,
                                              femu_slice_t project_id,
                                              femu_slice_t local_id,
@@ -13461,15 +13479,15 @@ femu_auth_mint_err_t femu_auth_mint_id_token(const femu_services_t *svc,
                                              femu_slice_t *out_id_tok) {
   if (svc == NULL || arena == NULL || out_id_tok == NULL) return FEMU_AUTH_MINT_OOM;
   *out_id_tok = femu_slice_from_bytes(NULL, 0U);
+  if (!auth_session_key_ensure(svc)) return FEMU_AUTH_MINT_OOM;
   const femu_cow_btree_t *tree = store != NULL ? store : &svc->auth_store;
   bool found = false;
   auth_user_rec_t u;
   if (!load_user_by_uid(tree, local_id, arena, &found, &u, NULL)) return FEMU_AUTH_MINT_OOM;
   if (!found) return FEMU_AUTH_MINT_USER_NOT_FOUND;
   if (u.disabled) return FEMU_AUTH_MINT_USER_DISABLED;
-  femu_slice_t refresh_tok = femu_slice_from_bytes(NULL, 0U);
-  if (!issue_user_tokens(svc, project_id, &u, NULL, NULL, auth_record_provider(&u), NULL, false, NULL, now, arena,
-                         out_id_tok, &refresh_tok)) {
+  if (!issue_user_tokens_ex(svc, project_id, &u, NULL, NULL, auth_record_provider(&u), NULL, false, true, NULL, now,
+                            arena, out_id_tok, NULL)) {
     return FEMU_AUTH_MINT_OOM;
   }
   return FEMU_AUTH_MINT_OK;
