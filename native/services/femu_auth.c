@@ -9,6 +9,7 @@
 #include "femu_auth_artifact_import.h"
 #include "femu_auth_batch_sanity.h"
 #include "femu_auth_email_case.h"
+#include "femu_auth_api_key_policy.h"
 #include "femu_auth_mfa_batch.h"
 #include "femu_auth_mfa_import_display.h"
 #include "femu_auth_query.h"
@@ -9198,6 +9199,39 @@ static bool auth_emulator_body_refused(const femu_http1_req_t *req,
   return true;
 }
 
+static bool auth_req_has_id_token_tenant(const femu_http1_req_t *req, femu_arena_t *arena) {
+  if (req->body.len == 0U || req->body.len > AUTH_STRICT_MAX_BODY_BYTES) return false;
+  femu_json_val_t jb;
+  if (femu_json_parse(req->body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) return false;
+  const femu_json_val_t *jit = femu_json_object_get(&jb, femu_slice_from_cstr("idToken"));
+  if (jit == NULL || jit->kind != FEMU_JSON_STRING || jit->u.str_val.len == 0U) return false;
+  femu_slice_t tok = jit->u.str_val;
+  size_t d1 = SIZE_MAX, d2 = SIZE_MAX;
+  for (size_t i = 0U; i < tok.len; i++) {
+    if (tok.ptr[i] == '.') {
+      if (d1 == SIZE_MAX) d1 = i;
+      else if (d2 == SIZE_MAX) { d2 = i; break; }
+    }
+  }
+  if (d1 == SIZE_MAX || d2 == SIZE_MAX || d2 <= d1 + 1U) return false;
+  femu_slice_t b64 = femu_slice_from_bytes(tok.ptr + d1 + 1U, d2 - d1 - 1U);
+  femu_slice_t raw;
+  if (femu_base64url_decode(b64, arena, &raw) != FEMU_CRYPTO_OK) return false;
+  femu_json_val_t claims;
+  if (femu_json_parse(raw, arena, &claims) != FEMU_JSON_OK || claims.kind != FEMU_JSON_OBJECT) return false;
+  const femu_json_val_t *fb = femu_json_object_get(&claims, femu_slice_from_cstr("firebase"));
+  if (fb == NULL || fb->kind != FEMU_JSON_OBJECT) return false;
+  const femu_json_val_t *tn = femu_json_object_get(fb, femu_slice_from_cstr("tenant"));
+  return tn != NULL && tn->kind == FEMU_JSON_STRING && tn->u.str_val.len > 0U;
+}
+
+static bool auth_key_in_default_list(const femu_services_t *svc, femu_slice_t key) {
+  for (size_t i = 0U; i < svc->profile.auth_api_key_count; i++) {
+    if (femu_slice_eq(svc->profile.auth_api_keys[i], key)) return true;
+  }
+  return false;
+}
+
 bool femu_auth_preflight_emulator_api_key(const femu_services_t *svc,
                                           const femu_http1_req_t *req,
                                           const femu_rest_path_t *rp,
@@ -9210,9 +9244,22 @@ bool femu_auth_preflight_emulator_api_key(const femu_services_t *svc,
                                           const char **out_content_type,
                                           femu_slice_t *out_body) {
   if (out_appcheck_project != NULL) *out_appcheck_project = default_project_id;
-  if (auth_api_service(rp) == NULL) return false;
+  const char *service = auth_api_service(rp);
+  if (service == NULL) return false;
   if (out_appcheck_project != NULL) {
     *out_appcheck_project = auth_project_resolve_target(svc, req, rp, qp, default_project_id, arena);
+  }
+  /* Multi-project unknown-API-key refusal (`api_key_project`, identity_toolkit.rs:3478-3499) runs during store
+   * selection BEFORE App Check in both strict and emulator profiles, regardless of `requireClientApiKey`.
+   * Requests carrying a tenant-scoped ID token defer to `auth_tenant_enter` so `TENANT_DELETED`/`USER_NOT_FOUND`
+   * keeps its Rust precedence. */
+  {
+    femu_slice_t mp_key = femu_slice_from_bytes(NULL, 0U);
+    if (svc->profile.auth_api_key_count == 0U && auth_project_has_named_sessions(svc) &&
+        !auth_project_path_has_project(rp) && auth_resolve_api_key(svc, req, qp, arena, &mp_key) &&
+        !auth_project_api_key_registered(svc, mp_key) && !auth_req_has_id_token_tenant(req, arena)) {
+      return auth_reply_invalid_api_key(arena, service, AUTH_OUT);
+    }
   }
   if (svc->profile.kind != FEMU_PROFILE_EMULATOR || !auth_is_end_user_route(rp)) return false;
   /* Body size (413) and JSON syntax (400) precede App Check and API-key checks in Rust server.rs regardless of
@@ -9223,12 +9270,12 @@ bool femu_auth_preflight_emulator_api_key(const femu_services_t *svc,
   femu_slice_t key = femu_slice_from_bytes(NULL, 0U);
   bool has_key = auth_resolve_api_key(svc, req, qp, arena, &key);
   if (has_key) {
-    if (svc->profile.auth_api_key_count == 0U) return false;
-    for (size_t i = 0U; i < svc->profile.auth_api_key_count; i++) {
-      if (femu_slice_eq(svc->profile.auth_api_keys[i], key)) return false;
+    if (femu_auth_api_key_refused(true, svc->profile.auth_api_key_count > 0U, auth_key_in_default_list(svc, key),
+                                  auth_project_api_key_registered(svc, key), auth_project_has_named_sessions(svc),
+                                  auth_project_path_has_project(rp))) {
+      return auth_reply_invalid_api_key(arena, service, AUTH_OUT);
     }
-    if (auth_project_api_key_registered(svc, key)) return false;
-    return auth_reply_invalid_api_key(arena, auth_api_service(rp), AUTH_OUT);
+    return false;
   }
   return auth_reply_emulator_missing_api_key(arena, AUTH_OUT);
 }
@@ -9283,12 +9330,12 @@ static bool auth_refuse_caller(const femu_services_t *svc,
     return auth_reply_invalid(arena, "INSUFFICIENT_PERMISSION : Only authenticated requests can specify target_project_id.", AUTH_OUT);
   }
   if (!has_key || svc->profile.auth_api_key_count == 0U) return false;
-  for (size_t i = 0U; i < svc->profile.auth_api_key_count; i++) {
-    if (femu_slice_eq(svc->profile.auth_api_keys[i], key)) return false;
+  /* Declared `auth.apiKeys` refusal (`declared_api_key_check`) runs before tenant resolution.
+   * Multi-project unknown-API-key refusal when `auth.apiKeys` is empty runs in preflight and after `auth_tenant_enter`. */
+  if (!femu_auth_api_key_refused(true, true, auth_key_in_default_list(svc, key),
+                                 auth_project_api_key_registered(svc, key), false, true)) {
+    return false;
   }
-  /* A key a session declared selects that session's project (`api_key_project` 3477-3501); any other key is
-   * refused, never taken for the default project's. */
-  if (auth_project_api_key_registered(svc, key)) return false;
   if (admin_bypass && svc->profile.kind == FEMU_PROFILE_STRICT &&
       auth_tenant_saml_selector_refusal(req, rp, arena, AUTH_OUT)) return true;
   return auth_reply_invalid_api_key(arena, service, AUTH_OUT);
@@ -9600,6 +9647,17 @@ static bool auth_dispatch_in_project(femu_services_t *svc,
   /* A request for a tenant runs in that tenant's store (`femu_auth_tenant.c`). */
   auth_tenant_scope_t scope;
   if (auth_tenant_enter(svc, req, rp, qp, default_project_id, admin_bypass, now, arena, &scope, AUTH_OUT)) return true;
+  {
+    const char *service = auth_api_service(rp);
+    femu_slice_t mp_key = femu_slice_from_bytes(NULL, 0U);
+    if (service != NULL && auth_resolve_api_key(svc, req, qp, arena, &mp_key) &&
+        femu_auth_api_key_refused(true, svc->profile.auth_api_key_count > 0U, auth_key_in_default_list(svc, mp_key),
+                                  auth_project_api_key_registered(svc, mp_key), auth_project_has_named_sessions(svc),
+                                  auth_project_path_has_project(rp))) {
+      if (scope.active && !auth_tenant_leave(svc, &scope, arena)) return auth_reply_oom(arena, AUTH_OUT);
+      return auth_reply_invalid_api_key(arena, service, AUTH_OUT);
+    }
+  }
   if (!scope.active) return auth_dispatch_routes(svc, req, rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT);
   bool answered = auth_dispatch_routes(svc, req, &scope.rp, qp, default_project_id, admin_bypass, now, arena, AUTH_OUT);
   if (!auth_tenant_leave(svc, &scope, arena)) return auth_reply_oom(arena, AUTH_OUT);

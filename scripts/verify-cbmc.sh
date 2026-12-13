@@ -588,6 +588,7 @@ harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cover 0 "" "--unwin
 harness verification/cbmc/verify_auth_tenant_seed.c proof_auth_tenant_seed 0 "" ""
 harness verification/cbmc/verify_auth_provider_seeds.c proof_auth_provider_seeds 0 "" ""
 harness verification/cbmc/verify_auth_signup_quota.c proof_auth_signup_quota 0 "" ""
+harness verification/cbmc/verify_auth_api_key_policy.c proof_auth_api_key_policy 0 "" ""
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
 if [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then

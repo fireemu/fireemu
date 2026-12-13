@@ -692,6 +692,10 @@ bool auth_project_leave(femu_services_t *svc, auth_project_scope_t *scope, femu_
 bool auth_project_build_store(const femu_services_t *svc, femu_slice_t project, femu_arena_t *arena, femu_cow_btree_t *out);
 /* Whether a registered session declared API key `key`. */
 bool auth_project_api_key_registered(const femu_services_t *svc, femu_slice_t key);
+/* Whether at least one named session (besides `default`) is registered. */
+bool auth_project_has_named_sessions(const femu_services_t *svc);
+/* Whether the request path explicitly scopes a project (`.../projects/{p}...`). */
+bool auth_project_path_has_project(const femu_rest_path_t *rp);
 /* The tenant the running request is in (`{NULL, 0}` outside one) and its incarnation. */
 femu_slice_t auth_tenant_current(void);
 femu_slice_t auth_tenant_saml_path_id(void);
