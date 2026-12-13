@@ -7366,6 +7366,12 @@ static bool fs_extract_bearer(femu_services_t *svc,
                               bool *out_is_admin_bypass,
                               femu_svc_err_t *out_err,
                               femu_bearer_result_t *out_signed_result) {
+  if (svc != NULL && svc->rules_disabled) {
+    if (out_auth != NULL) memset(out_auth, 0, sizeof(*out_auth));
+    if (out_is_admin_bypass != NULL) *out_is_admin_bypass = true;
+    if (out_err != NULL) *out_err = FEMU_SVC_OK;
+    return true;
+  }
   femu_slice_t audience = project.len > 0U ? project : svc->project_id;
   if (svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED) {
     return fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, out_err,
