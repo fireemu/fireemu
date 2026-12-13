@@ -11,18 +11,23 @@
 #include "../../native/json/femu_json.c"
 #include "../../native/services/femu_services.c"
 
-void proof_pipeline_sort_name(bool descending, size_t i, size_t j, uint8_t a, uint8_t b, bool prefix, bool second, bool reverse, uint8_t c, uint8_t d) {
+void proof_pipeline_sort_name(bool descending, size_t i, size_t j, uint8_t a, uint8_t b, bool prefix, bool second, bool reverse, uint8_t c, uint8_t d, bool missing, size_t count) {
+  assert(femu_pipeline_project_before_sort(i, j, count) == (i != 0U && j > i && count >= 2U));
   const uint8_t x[] = {'a', a}, y[] = {'a', b};
   assert(femu_pipeline_stage_arity(descending, i) == (i == 1U || (descending && i > 1U)));
   fs_pipeline_order_t orders[] = {{.descending = descending}, {.descending = reverse}};
   femu_slice_t left_keys[] = {femu_slice_from_bytes(x, prefix ? 1U : 2U), femu_slice_from_bytes(&c, 1U)};
   femu_slice_t right_keys[] = {femu_slice_from_bytes(y, 2U), femu_slice_from_bytes(&d, 1U)};
+  if (missing) {
+    left_keys[0] = (femu_slice_t){0};
+    right_keys[0] = (femu_slice_t){0};
+  }
   size_t width = second ? 2U : 1U;
   fs_pipeline_sort_item_t left = {.keys = left_keys, .ordinal = i, .orders = orders, .width = width};
   fs_pipeline_sort_item_t right = {.keys = right_keys, .ordinal = j, .orders = orders, .width = width};
   int result = fs_pipeline_sort_cmp(&left, &right);
-  if (prefix || a < b) assert(result == (descending ? 1 : -1));
-  else if (a > b) assert(result == (descending ? -1 : 1));
+  if (!missing && (prefix || a < b)) assert(result == (descending ? 1 : -1));
+  else if (!missing && a > b) assert(result == (descending ? -1 : 1));
   else if (second && c < d) assert(result == (reverse ? 1 : -1));
   else if (second && c > d) assert(result == (reverse ? -1 : 1));
   else assert(result == (i < j ? -1 : i > j ? 1 : 0));

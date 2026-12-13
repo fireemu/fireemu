@@ -226,14 +226,14 @@ def case(binary, profile):
                     assert code == 200, (binary, code)
                 offset = {"name": "offset", "args": [{"integerValue": "1"}]}
                 project = {"name": "select", "args": [{"mapValue": {"fields": {"v": {"fieldReferenceValue": "v"}}}}]}
+                def argument(name, direction):
+                    fields = {"direction": {"stringValue": direction}, "expression": {"fieldReferenceValue": name}}
+                    return {"mapValue": {"fields": fields}}
                 table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-sort-name.tsv"
                 with table.open() as handle:
                     for row in csv.DictReader(handle, delimiter="\t"):
                         if row["Profile"] != profile:
                             continue
-                        def argument(name, direction):
-                            fields = {"direction": {"stringValue": direction}, "expression": {"fieldReferenceValue": name}}
-                            return {"mapValue": {"fields": fields}}
                         ordering = {"name": "sort", "args": [argument(*key) for key in sorting.keys(row)]}
                         plans = {"full": [ordering], "window": [offset, ordering, limit], "after": [ordering, offset],
                                  "projected": [project, ordering], "projectLast": [ordering, project],
@@ -241,6 +241,21 @@ def case(binary, profile):
                         status, body = run(plans[row["Plan"]])
                         assert status == 200, (binary, row, status, body)
                         result["_".join(row.values())] = body
+                for name, n in [("a", 2), ("b", 1), ("aa", 4), ("z", 3)]:
+                    doc = sorting.document(n)
+                    doc["fields"]["src"] = {"mapValue": {"fields": {"k": {"integerValue": str(n)}}}}
+                    code, _ = request(host, "PATCH", path + "/items/" + name, doc)
+                    assert code == 200, (binary, code)
+                result.update(sorting.projected_cases(run, profile, argument, badsort, table.with_name("enterprise-pipeline-projected.tsv")))
+                rng = random.Random(689)
+                for n in range(5, 13):
+                    doc = sorting.document(n)
+                    if n % 3:
+                        doc["fields"]["src"] = {"mapValue": {"fields": {"k": {"integerValue": str(rng.randrange(-2, 3))}}}}
+                    code, _ = request(host, "PATCH", path + "/items/r" + str(n), doc)
+                    assert code == 200, (binary, code)
+                cases = sorting.projected_cases(run, profile, argument, badsort, table.with_name("enterprise-pipeline-projected.tsv"))
+                result.update({"random_" + key: value for key, value in cases.items()})
                 return result
             offsets = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-offset.tsv"
             with offsets.open() as handle:
