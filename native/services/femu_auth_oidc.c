@@ -806,9 +806,10 @@ auth_oidc_outcome_t auth_oidc_fixture_check(femu_services_t *svc, const femu_jso
     return oidc_refuse_parts(arena, parts, 2U, out_message);
   }
   out->provider = provider_id;
-  if (!oidc_param(&params, "id_token", &out->credential) || out->credential.len == 0U) {
-    (void)oidc_param(&params, "access_token", &out->credential);
-  }
+  (void)oidc_param(&params, "id_token", &out->id_token);
+  (void)oidc_param(&params, "access_token", &out->access_token);
+  (void)oidc_param(&params, "refresh_token", &out->refresh_token);
+  out->credential = out->id_token.len > 0U ? out->id_token : out->access_token;
   /* Only `oidc.` and `saml.` providers (in any case) are checked; a mixed-case one names no configuration. */
   static const char kOidc[] = "oidc.";
   static const char kSaml[] = "saml.";

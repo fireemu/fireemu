@@ -1708,6 +1708,13 @@ static int cmd_up(int argc, char **argv) {
       return 1;
     }
   }
+  if (cfg.profile->auth_blocking_functions_configured &&
+      (cfg.functions_dir == NULL || cfg.functions_dir[0] == '\0')) {
+    fprintf(stderr, "error: auth.blockingFunctions requires a running Functions runtime\n");
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 1;
+  }
 
   artifact_destination_t destination = {.parent = -1};
   if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir, cfg.project_id)) {

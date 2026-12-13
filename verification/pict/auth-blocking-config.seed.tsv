@@ -1,0 +1,4 @@
+Profile	GlobalForward	BlockingShape
+strict	true	full
+emulator	false	triggers_only
+strict	omit	empty
