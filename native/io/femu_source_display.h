@@ -30,4 +30,11 @@ static inline bool femu_function_wait_recovery(bool restarting, bool ready, bool
   return restarting && !ready && !waiting;
 }
 
+/* A cold function can still accept its first invocation. */
+static inline bool femu_function_alive(bool supervisor, bool started, bool alive)
+  _ensures(return == (supervisor && (!started || alive)))
+{
+  return supervisor && (!started || alive);
+}
+
 #endif

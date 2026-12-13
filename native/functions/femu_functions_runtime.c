@@ -288,6 +288,8 @@ struct femu_fn_runtime {
   bool hello_received;
   bool ever_discovered;
   bool waiting_recovery;
+  bool started[FEMU_FN_MAX_FUNCTIONS];
+  bool alive[FEMU_FN_MAX_FUNCTIONS];
   bool shutting_down;
   bool startup_failed;
   char startup_err[FEMU_FN_STARTUP_ERROR_CAP];
@@ -1604,6 +1606,8 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           }
           femu_fn_registry_destroy(&rt->registry);
           rt->registry = next_reg;
+          memset(rt->started, 0, sizeof(rt->started));
+          memset(rt->alive, 0, sizeof(rt->alive));
           rt->ever_discovered = true;
           rt->startup_failed = false;
           rt->startup_err[0] = '\0';
@@ -1615,6 +1619,19 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           rt->startup_failed = true;
           snprintf(rt->startup_err, sizeof(rt->startup_err), "%s", merr[0] ? merr : "invalid manifest");
         }
+      }
+    }
+  } else if (femu_slice_eq(mtype, femu_slice_from_cstr("worker:state"))) {
+    const femu_json_val_t *name = femu_json_object_get(&root, femu_slice_from_cstr("name"));
+    const femu_json_val_t *alive = femu_json_object_get(&root, femu_slice_from_cstr("alive"));
+    if (rt->hello_received && femu_function_workers(rt->srv->services.profile.functions_isolation_function,
+                                                    rt->runner_argv != NULL) &&
+        name && name->kind == FEMU_JSON_STRING && alive && alive->kind == FEMU_JSON_BOOL) {
+      for (uint32_t i = 0U; i < rt->registry.count; i++) {
+        if (!femu_slice_eq(name->u.str_val, femu_slice_from_cstr(rt->registry.defs[i].name))) continue;
+        rt->started[i] = true;
+        rt->alive[i] = alive->u.bool_val;
+        break;
       }
     }
   } else if (femu_slice_eq(mtype, femu_slice_from_cstr("appCheck:verify"))) {
@@ -5302,7 +5319,14 @@ static void rt_ui_causality(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
 static void rt_runtime_status_fields(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
   const femu_fn_outbox_t *box = &rt->outbox;
   femu_fn_activity_t activity = femu_fn_active_records(box);
-  bool runner_alive = rt->worker_pid > 0 && rt->hello_received;
+  bool supervisor = rt->worker_pid > 0 && rt->hello_received;
+  bool isolated = rt->registry.count > 0U &&
+      femu_function_workers(rt->srv->services.profile.functions_isolation_function, rt->runner_argv != NULL);
+  bool runner_alive = supervisor;
+  if (isolated) {
+    for (uint32_t i = 0U; i < rt->registry.count; i++)
+      runner_alive = runner_alive && femu_function_alive(supervisor, rt->started[i], rt->alive[i]);
+  }
   bool catch_up = rt->catch_up_backlog_pending || rt_has_due_unscheduled_runs(rt);
   unsigned running = box->running_count + rt->active_http_count + rt->active_blocking_count;
   uint64_t rejected = rt->schedule_overlap_rejected;
@@ -5320,10 +5344,26 @@ static void rt_runtime_status_fields(const femu_fn_runtime_t *rt, fn_dynbuf_t *o
   fn_db_puts(out, ",\"functions\":");
   rt_ui_status_function_names(&rt->registry, out);
   /* A worker restart does not change the deployed source revision. */
-  fn_db_printf(out, ",\"codebases\":[{\"codebase\":\"default\",\"generation\":0,\"runnerAlive\":%s,\"functions\":",
-               runner_alive ? "true" : "false");
-  rt_ui_status_function_names(&rt->registry, out);
-  fn_db_puts(out, "}],\"ignored\":");
+  fn_db_puts(out, ",\"codebases\":[");
+  if (isolated) {
+    for (uint32_t i = 0U; i < rt->registry.count; i++) {
+      const char *name = rt->registry.defs[i].name;
+      bool alive = femu_function_alive(supervisor, rt->started[i], rt->alive[i]);
+      if (i != 0U) fn_db_puts(out, ",");
+      fn_db_printf(out, "{\"codebase\":\"default\",\"generation\":0,\"runnerAlive\":%s,\"started\":%s,\"function\":",
+                   alive ? "true" : "false", rt->started[i] ? "true" : "false");
+      fn_db_put_json_str(out, name, strlen(name));
+      fn_db_puts(out, ",\"functions\":[");
+      fn_db_put_json_str(out, name, strlen(name));
+      fn_db_puts(out, "]}");
+    }
+  } else {
+    fn_db_printf(out, "{\"codebase\":\"default\",\"generation\":0,\"runnerAlive\":%s,\"functions\":",
+                 runner_alive ? "true" : "false");
+    rt_ui_status_function_names(&rt->registry, out);
+    fn_db_puts(out, "}");
+  }
+  fn_db_puts(out, "],\"ignored\":");
   fn_db_puts(out, rt->registry.ignored_json != NULL ? rt->registry.ignored_json : "[]");
 }
 
