@@ -108,7 +108,7 @@ def case(binary, profile):
                         structured["options"] = {"key": {"integerValue": "1"}}
                     result["unknown_" + label] = request(host, "POST", path + ":executePipeline",
                                                         {"structuredPipeline": structured, **extra})
-                table = table.with_name("enterprise-pipeline-options.tsv")
+                table = table.with_name("enterprise-pipeline-request-options.tsv")
                 with table.open() as handle:
                     for row in csv.DictReader(handle, delimiter="\t"):
                         if row["Profile"] != profile:

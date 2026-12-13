@@ -1,8 +1,6 @@
-Profile	Spelling	Database	Tags	Selector	Commit
-emulator	json	absent	absent	absent	absent
-strict	proto	same	value	read	false
-strict	json	other	absent	absent	absent
-emulator	json	same	value	transaction	true
-emulator	proto	null	null	new	null
-strict	json	absent	empty	absent	true
-strict	proto	absent	absent	absent	absent
+Profile	Location	Collection
+Emulator	Structured	One
+Emulator	SourceStage	One
+Strict	Structured	One
+Strict	SourceStage	One
+Strict	SelectStage	One
