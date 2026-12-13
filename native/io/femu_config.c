@@ -2166,16 +2166,23 @@ static bool toml_end_of_line(toml_t *t) {
   return true;
 }
 
-/* Spaces, newlines and comments (inside an array). */
+static bool toml_line_break(toml_t *t) {
+  size_t width = femu_toml_break_width((uint8_t)toml_peek(t, 0U), (uint8_t)toml_peek(t, 1U));
+  t->pos += width;
+  return width != 0U;
+}
+
+/* Spaces, newlines and comments inside arrays and inline tables. */
 static void toml_skip_blank(toml_t *t) {
   for (;;) {
     toml_skip_spaces(t);
     int ch = toml_peek(t, 0U);
     if (ch == '#') {
-      while (t->pos < t->len && t->s[t->pos] != '\n') t->pos++;
-    } else if (ch == '\n' || ch == '\r') {
-      t->pos++;
-    } else {
+      do {
+        t->pos++;
+        ch = toml_peek(t, 0U);
+      } while (ch != -1 && ch != '\n' && ch != '\r');
+    } else if (!toml_line_break(t)) {
       return;
     }
   }
@@ -2211,13 +2218,6 @@ static void put_utf8(toml_buf_t *b, uint32_t cp) {
     n = 4U;
   }
   tb_put(b, u, n);
-}
-
-static bool toml_line_break(toml_t *t) {
-  if (toml_peek(t, 0U) == '\r' && toml_peek(t, 1U) == '\n') t->pos++;
-  if (toml_peek(t, 0U) != '\n') return false;
-  t->pos++;
-  return true;
 }
 
 /* Only values allow triple delimiters. Literal strings preserve backslashes. */
@@ -2267,8 +2267,8 @@ static bool toml_string(toml_t *t, femu_slice_t *out, bool value) {
         t->pos = slash;
       }
       int e = toml_peek(t, 1U);
-      static const char k_simple[] = "btnfr\"\\";
-      static const char k_value[] = "\b\t\n\f\r\"\\";
+      static const char k_simple[] = "betnfr\"\\";
+      static const char k_value[] = "\b\033\t\n\f\r\"\\";
       const char *hit = e > 0 ? strchr(k_simple, e) : NULL;
       if (hit != NULL) {
         char v = k_value[hit - k_simple];
@@ -2276,7 +2276,7 @@ static bool toml_string(toml_t *t, femu_slice_t *out, bool value) {
         t->pos += 2U;
         continue;
       }
-      size_t digits = e == 'u' ? 4U : (e == 'U' ? 8U : 0U);
+      size_t digits = femu_toml_escape_digits((uint8_t)e);
       uint32_t cp = 0U;
       bool good = digits > 0U && t->pos + 2U + digits <= t->len;
       for (size_t i = 0U; good && i < digits; i++) {
@@ -2405,23 +2405,22 @@ static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
   t->pos++;
   toml_node_t *root = node_new(t, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
   if (root == NULL) return toml_fail_at(t, t->pos, "out of memory");
-  toml_skip_spaces(t);
-  if (toml_peek(t, 0U) == '}') {
-    t->pos++;
-    return toml_serialize(root, out);
-  }
   for (;;) {
-    toml_skip_spaces(t);
-    if (t->pos >= t->len || t->s[t->pos] == '\n' || t->s[t->pos] == '\r') {
-      return toml_fail_at(t, t->pos, "unterminated inline table");
+    size_t after_separator = t->pos;
+    toml_skip_blank(t);
+    if (toml_peek(t, 0U) == '}') {
+      t->pos++;
+      return toml_serialize(root, out);
     }
+    if (toml_peek(t, 0U) == -1) return toml_fail_at(t, after_separator, "unclosed inline table, expected `}`");
     size_t key_at = t->pos;
     femu_slice_t parts[TOML_MAX_KEY_PARTS];
     size_t count = 0U;
     if (!toml_key(t, parts, &count)) return false;
+    toml_skip_blank(t);
     if (toml_peek(t, 0U) != '=') return toml_fail_at(t, t->pos, "expected =");
     t->pos++;
-    toml_skip_spaces(t);
+    toml_skip_blank(t);
     toml_buf_t value = {NULL, 0U, 0U, false};
     if (!toml_value(t, &value, depth)) {
       free(value.buf);
@@ -2444,18 +2443,12 @@ static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
     }
     free(value.buf);
     if (!ok) return false;
-    toml_skip_spaces(t);
+    size_t after_value = t->pos;
+    toml_skip_blank(t);
     int ch = toml_peek(t, 0U);
-    if (ch == ',') {
-      t->pos++;
-      continue;
-    }
-    if (ch == '}') {
-      t->pos++;
-      return toml_serialize(root, out);
-    }
-    if (ch < 0 || ch == '\n' || ch == '\r') return toml_fail_at(t, t->pos, "unterminated inline table");
-    return toml_fail_at(t, t->pos, "expected , or }");
+    if (ch == -1) return toml_fail_at(t, after_value, "unclosed inline table, expected `}`");
+    if (ch == ',') t->pos++;
+    else if (ch != '}') return toml_fail_at(t, t->pos, "expected , or }");
   }
 }
 

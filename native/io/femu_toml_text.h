@@ -16,6 +16,28 @@ static inline size_t femu_toml_quote_content(size_t run)
   return run > 5U ? 2U : run - 3U;
 }
 
+/* The markers x, u and U introduce fixed-width hexadecimal escapes. */
+static inline size_t femu_toml_escape_digits(uint8_t marker)
+  _ensures(marker == 120 ==> return == 2)
+  _ensures(marker == 117 ==> return == 4)
+  _ensures(marker == 85 ==> return == 8)
+  _ensures(marker != 120 && marker != 117 && marker != 85 ==> return == 0)
+{
+  if (marker == 'x') return 2U;
+  if (marker == 'u') return 4U;
+  return marker == 'U' ? 8U : 0U;
+}
+
+/* A lone carriage return cannot separate entries in an array or inline table. */
+static inline size_t femu_toml_break_width(uint8_t first, uint8_t second)
+  _ensures(first == 10 ==> return == 1)
+  _ensures(first == 13 && second == 10 ==> return == 2)
+  _ensures(first != 10 && (first != 13 || second != 10) ==> return == 0)
+{
+  if (first == '\n') return 1U;
+  return first == '\r' && second == '\n' ? 2U : 0U;
+}
+
 #ifndef C2PULSE
 static inline size_t femu_toml_quotes(const uint8_t *s, size_t length, uint8_t quote) {
   size_t run = 0U;

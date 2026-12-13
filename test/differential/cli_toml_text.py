@@ -53,15 +53,24 @@ def inline_cases():
             yield {"root": "appCheck.services = " + modes, "section": "[appCheck]\nservices = " + modes,
                    "nested": "appCheck = {" + gap + "services = " + modes + tail + gap + "}"}[row["Layout"]]
 
+    rng = random.Random(20261213)
+    for _ in range(16):
+        gaps = rng.choices([" ", "\n", "\r\n", " # next entry\n"], k=2)
+        yield 'appCheck = { enabled = true,' + gaps[0] + 'services = { firestore = "off",' + gaps[1] + 'storage = "off", }, }'
+
 
 def verify_inline(path, native, rust):
+    for text in ("{", "{ # comment", "{enabled=true", "{enabled=true,\n", "{enabled=true # }", "{enabled=true # }\n"):
+        path.write_text("schemaVersion = 1\nappCheck = " + text)
+        expected, actual = (outcome(cli, path, "appCheck.enabled") for cli in (rust, native))
+        assert expected[:2] == (1, b"") and expected == actual, (text, expected, actual)
     for text in inline_cases():
         path.write_text("schemaVersion = 1\n" + text + "\n")
         expected, actual = (outcome(cli, path, "appCheck.services.firestore") for cli in (rust, native))
         assert expected[0] == 0 and json.loads(expected[1])[0]["source"] == "explicit", (text, expected)
         assert actual == expected, (text, expected, actual)
     for text in ("{,}", "{enabled=true,,}", "{enabled=true\n enabled=false}", "{enabled=true,\n enabled=false}",
-                 "{enabled=true # }", "{enabled=true\r}", "{enabled=true,\n,}", "{enabled=true,\n"):
+                 "{enabled=true # }", "{enabled=true\r}", "{enabled=true # invalid\r\n# invalid\r}\n}", "{enabled=true,\n,}", "{enabled=true,\n"):
         path.write_bytes(("schemaVersion = 1\nappCheck = " + text + "\n").encode())
         for cli in (rust, native):
             assert outcome(cli, path, "appCheck.enabled")[:2] == (1, b""), (cli, text)

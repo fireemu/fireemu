@@ -921,6 +921,8 @@ For strict first-generation schedule publication, PAL and CBMC verify the modula
 
 The default Pacific time zone selection for strict first-generation schedules is checked by PAL and CBMC. SDK discovery, retry options and the displayed schedule are compared through the public Functions inventory.
 
+For TOML strings, PAL and CBMC check the hexadecimal digit count for each escape marker and the width of LF and CRLF for all byte pairs. The CLI comparison in `test/differential/cli_toml_text.py` checks TOML 1.1 `\xHH` and `\e` escapes, multiline inline tables, comments, trailing commas and the location of unclosed tables against Rust. The table parser, UTF-8 emission and diagnostic formatting remain outside those proofs.
+
 For TOML CORS arrays, PAL checks the exact byte predicate for the storage and cors components. CBMC compares this predicate with the literal strings on inputs up to eight and five bytes respectively. CorsToml checks per-bucket order when a later table returns to a previous bucket. Its negative control overwrites earlier rows. CLI comparisons cover the parser and ordered output, which the byte predicate alone does not establish.
 
 For GCS metadata updates, StorageMetadataPut checks the distinction between deletion and an empty value. The public comparisons read the object after PATCH and PUT. For default-session calendar advances, PAL checks the decimal accumulation guard and month-end clamping. CBMC exercises duration parsing up to eight bytes. CalendarDuration checks publication and rewind accounting in a three-instant clock. Calendar arithmetic, bundled zone transitions and HTTP response formatting are tested against the Rust listener and are outside those proofs.
