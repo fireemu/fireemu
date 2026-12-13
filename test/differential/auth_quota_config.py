@@ -57,6 +57,7 @@ def check_errors(native, reference, root):
         ("sq_no_dur", {"quota": {"signUpQuotaConfig": {"quota": "10", "startTime": "2030-01-01T00:00:00Z"}}}),
         ("sq_zero_dur", {"quota": {"signUpQuotaConfig": {"quota": "10", "startTime": "2030-01-01T00:00:00Z", "quotaDuration": "0s"}}}),
         ("sq_bad_dur", {"quota": {"signUpQuotaConfig": {"quota": "10", "startTime": "2030-01-01T00:00:00Z", "quotaDuration": "10m"}}}),
+        ("sq_bad_month", {"quota": {"signUpQuotaConfig": {"quota": "10", "startTime": "2030-13-01T00:00:00Z", "quotaDuration": "1s"}}}),
         ("sim_not_obj", {"quotaSimulation": True}),
         ("sim_unknown", {"quotaSimulation": {"extra": 1}}),
         ("sim_bad_mode", {"quotaSimulation": {"mode": "strict"}}),
@@ -146,19 +147,129 @@ def probe_row(binary, row, workdir):
                 proc.wait()
 
 
+def check_edge_cases(native, reference, root):
+    edge_configs = [
+        (
+            "leading_zero_frac",
+            {
+                "schemaVersion": 1,
+                "profile": "strict",
+                "auth": {
+                    "quota": {
+                        "signUpQuotaConfig": {
+                            "quota": "0007",
+                            "startTime": "2030-01-01T09:00:00.123+09:00",
+                            "quotaDuration": "0.1s",
+                        }
+                    },
+                    "quotaSimulation": {"mode": "observe"},
+                },
+            },
+        ),
+        (
+            "year_oob_and_big_dur",
+            {
+                "schemaVersion": 1,
+                "profile": "emulator",
+                "auth": {
+                    "quota": {
+                        "signUpQuotaConfig": {
+                            "quota": "9223372036854775807",
+                            "startTime": "0000-01-01T00:00:00+00:01",
+                            "quotaDuration": "9223372036854775808s",
+                        }
+                    },
+                    "quotaSimulation": {"mode": "observe", "defaultQuotaPerHour": 500, "maxTrackedBuckets": 32},
+                },
+            },
+        ),
+    ]
+    for name, cfg in edge_configs:
+        results = {}
+        for label, binary in (("native", native), ("rust", reference)):
+            wd = root / f"edge-{name}-{label}"
+            wd.mkdir()
+            cfg_path = wd / "fireemu.json"
+            cfg_path.write_text(json.dumps(cfg))
+            show = subprocess.run([str(binary), "config", "show", "--config", str(cfg_path), "--json", "--only", "auth"], capture_output=True, text=True)
+            assert show.returncode == 0, (name, label, show.stderr)
+            shown = {
+                r["key"]: (r["value"], r["source"])
+                for r in json.loads(show.stdout)
+                if r["key"] in ("auth.quota", "auth.quotaSimulation")
+            }
+            ready = wd / "ready.json"
+            log = wd / "daemon.log"
+            export_dir = wd / "export"
+            args = [
+                str(binary), "up", "--only", "auth", "--project", PROJECT,
+                "--config", str(cfg_path), "--owner-stdin", "--ready-file", str(ready),
+                "--http-port", "0", "--firestore-port", "0", "--export-on-exit", str(export_dir),
+            ]
+            with log.open("w") as stream:
+                proc = subprocess.Popen(args, cwd=wd, stdin=subprocess.PIPE, stdout=stream, stderr=stream)
+                try:
+                    info = wait_ready(ready, proc, f"{label} {name}")
+                    port = int(info["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
+                    token = info.get("controlToken", "")
+                    owner_hdr = {"Authorization": "Bearer owner"}
+                    ctrl_hdr = {"Authorization": f"Bearer {token}"}
+                    st1, b1 = http_json(port, "GET", f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config", headers=owner_hdr)
+                    cs, cb = http_json(port, "POST", "/v1/sessions", {"project": "demo-named"}, headers=ctrl_hdr)
+                    assert cs in (200, 201), (name, label, cs, cb)
+                    st_named, b_named = http_json(port, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/demo-named/config", headers=owner_hdr)
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+                    rc = proc.wait(10)
+            assert rc == 0, (name, label, rc, log.read_text())
+            results[label] = {
+                "shown": shown,
+                "default_quota": (st1, b1.get("quota") if isinstance(b1, dict) else b1),
+                "named_quota": (st_named, b_named.get("quota") if isinstance(b_named, dict) else b_named),
+            }
+        assert results["native"] == results["rust"], (name, "\nNATIVE:", results["native"], "\nRUST:", results["rust"])
+
+    # Startup IntervalOverflow check: startTime + quotaDuration overflows signed 128-bit nanos.
+    ovf_cfg = root / "interval-overflow.json"
+    ovf_cfg.write_text(json.dumps({
+        "schemaVersion": 1,
+        "profile": "strict",
+        "auth": {
+            "quota": {
+                "signUpQuotaConfig": {
+                    "quota": "1",
+                    "startTime": "2030-01-01T00:00:00Z",
+                    "quotaDuration": "170141183460469231731687303715s",
+                }
+            }
+        },
+    }))
+    for label, binary in (("native", native), ("rust", reference)):
+        proc = subprocess.run(
+            [str(binary), "up", "--only", "auth", "--project", PROJECT, "--config", str(ovf_cfg), "--http-port", "0", "--firestore-port", "0"],
+            capture_output=True, text=True, timeout=10,
+        )
+        assert proc.returncode != 0, (label, proc.returncode, proc.stderr)
+        assert "IntervalOverflow" in proc.stderr, (label, proc.stderr)
+
+
 def main():
     native = Path(sys.argv[1]).resolve()
     reference = Path(sys.argv[2]).resolve()
     with tempfile.TemporaryDirectory(prefix="auth-quota-") as tmp:
         root = Path(tmp)
         check_errors(native, reference, root)
+        check_edge_cases(native, reference, root)
         with TABLE.open() as handle:
             rows = list(csv.DictReader(handle, delimiter="\t"))
         for idx, row in enumerate(rows):
             got = probe_row(native, row, root / f"native-{idx}")
             want = probe_row(reference, row, root / f"rust-{idx}")
             assert got == want, (row, "\nNATIVE:", got, "\nRUST:", want)
-        print(f"auth.quota/quotaSimulation (17 error cases) and {len(rows)} PICT rows matched Rust")
+        print(f"auth.quota/quotaSimulation (18 error cases + edge/named/export/overflow) and {len(rows)} PICT rows matched Rust")
 
 
 if __name__ == "__main__":

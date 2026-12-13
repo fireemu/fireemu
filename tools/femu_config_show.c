@@ -806,10 +806,20 @@ static void show_schema_settings(show_document_t view, const femu_profile_t *pro
       } else {
         char start_rfc[FEMU_RFC3339_MAX_BYTES];
         size_t start_len = 0U;
-        (void)femu_format_rfc3339(profile->auth_signup_quota_start, true, start_rfc, &start_len);
+        bool start_ok = femu_format_rfc3339(profile->auth_signup_quota_start, false, start_rfc, &start_len) == FEMU_CLOCK_OK;
+        unsigned __int128 total_ns = (unsigned __int128)femu_i128_to_native(profile->auth_signup_quota_duration);
+        unsigned __int128 qsecs = total_ns / 1000000000U;
+        uint32_t qnanos = (uint32_t)(total_ns % 1000000000U);
+        char sec_rev[40];
+        size_t sec_n = 0U;
+        do {
+          sec_rev[sec_n++] = (char)('0' + (int)(qsecs % 10U));
+          qsecs /= 10U;
+        } while (qsecs > 0U && sec_n < sizeof(sec_rev));
         char dur[64];
-        (void)snprintf(dur, sizeof(dur), "%" PRId64 ".%09us", profile->auth_signup_quota_duration_secs,
-                       (unsigned)profile->auth_signup_quota_duration_nanos);
+        size_t dpos = 0U;
+        while (sec_n > 0U) dur[dpos++] = sec_rev[--sec_n];
+        (void)snprintf(dur + dpos, sizeof(dur) - dpos, ".%09us", (unsigned)qnanos);
         (void)femu_sbuf_puts(view.out, "{\"signUpQuotaConfig\":{\"quota\":");
         femu_json_val_t qv;
         qv.kind = FEMU_JSON_STRING;
@@ -818,10 +828,14 @@ static void show_schema_settings(show_document_t view, const femu_profile_t *pro
         (void)femu_sbuf_puts(view.out, ",\"quotaDuration\":");
         show_string(view.out, dur);
         (void)femu_sbuf_puts(view.out, ",\"startTime\":");
-        femu_json_val_t sv;
-        sv.kind = FEMU_JSON_STRING;
-        sv.u.str_val = femu_slice_from_bytes((const uint8_t *)start_rfc, start_len);
-        show_value(view, sv);
+        if (start_ok) {
+          femu_json_val_t sv;
+          sv.kind = FEMU_JSON_STRING;
+          sv.u.str_val = femu_slice_from_bytes((const uint8_t *)start_rfc, start_len);
+          show_value(view, sv);
+        } else {
+          (void)femu_sbuf_puts(view.out, "null");
+        }
         (void)femu_sbuf_puts(view.out, "}}");
       }
     } else if (strcmp(key, "auth.quotaSimulation") == 0 && profile->auth_quota_sim_explicit) {

@@ -1676,7 +1676,7 @@ static bool read_auth_totp(cfg_ctx_t *c, const femu_json_val_t *totp, femu_profi
 
 /* Parses a positive protobuf duration string (`parse_protobuf_duration`, config.rs 813-860). */
 static bool read_protobuf_duration(cfg_ctx_t *c, const femu_json_val_t *v, const char *path,
-                                   int64_t *out_secs, uint32_t *out_nanos) {
+                                   femu_i128_t *out_duration) {
   if (v->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s must be a protobuf duration string", path);
   femu_slice_t s = v->u.str_val;
   if (s.len < 2U || s.ptr[s.len - 1U] != 's' || s.ptr[0] == '+' || s.ptr[0] == '-') {
@@ -1720,12 +1720,15 @@ static bool read_protobuf_duration(cfg_ctx_t *c, const femu_json_val_t *v, const
     uint32_t d = i < frac_len ? (uint32_t)(s.ptr[dot + 1U + i] - '0') : 0U;
     frac = frac * 10U + d;
   }
-  if (secs > (max_i128 - (__int128)frac) / (__int128)1000000000 || secs > (__int128)INT64_MAX) {
+  unsigned __int128 usecs = (unsigned __int128)secs;
+  uint64_t secs_hi = (uint64_t)(usecs >> 64);
+  uint64_t secs_lo = (uint64_t)usecs;
+  if (!femu_auth_quota_duration_fits_i128(secs_hi, secs_lo, frac)) {
     return cfg_fail(c, "%s is outside the supported range", path);
   }
   if (secs == 0 && frac == 0U) return cfg_fail(c, "%s must be positive", path);
-  *out_secs = (int64_t)secs;
-  *out_nanos = frac;
+  unsigned __int128 total_ns = (unsigned __int128)secs * 1000000000U + (unsigned __int128)frac;
+  *out_duration = (femu_i128_t){.hi = (int64_t)(total_ns >> 64), .lo = (uint64_t)total_ns};
   return true;
 }
 
@@ -1750,7 +1753,7 @@ static bool read_auth_quota(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile
       break;
     }
     uint64_t d = (uint64_t)(ch - '0');
-    if (q_num > ((uint64_t)INT64_MAX - d) / 10ULL) {
+    if (!femu_auth_quota_int64_digit_ok(q_num, d)) {
       q_ok = false;
       break;
     }
@@ -1764,13 +1767,13 @@ static bool read_auth_quota(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile
   femu_i128_t start_ns;
   size_t at = 0U;
   if (femu_parse_rfc3339(jstart->u.str_val, &start_ns, &at) != FEMU_CLOCK_OK) {
-    return cfg_fail(c, "auth.quota.signUpQuotaConfig.startTime: invalid RFC 3339 timestamp at byte %zu", at);
+    return cfg_fail(c, "auth.quota.signUpQuotaConfig.startTime: invalid RFC 3339 timestamp at byte %zu: expected %s",
+                    at, femu_rfc3339_expected(jstart->u.str_val, at));
   }
   const femu_json_val_t *jdur = member(q, "quotaDuration");
   if (jdur == NULL) return cfg_fail(c, "auth.quota.signUpQuotaConfig.quotaDuration is required");
-  int64_t d_secs = 0;
-  uint32_t d_nanos = 0U;
-  if (!read_protobuf_duration(c, jdur, "auth.quota.signUpQuotaConfig.quotaDuration", &d_secs, &d_nanos)) {
+  femu_i128_t duration_ns = femu_i128_zero();
+  if (!read_protobuf_duration(c, jdur, "auth.quota.signUpQuotaConfig.quotaDuration", &duration_ns)) {
     return false;
   }
   femu_arena_t *owned = auth_arena(c);
@@ -1781,9 +1784,9 @@ static bool read_auth_quota(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile
   qcopy[jq->u.str_val.len] = '\0';
   p->auth_signup_quota_present = true;
   p->auth_signup_quota_value = femu_slice_from_bytes(qcopy, jq->u.str_val.len);
+  p->auth_signup_quota_num = q_num;
   p->auth_signup_quota_start = start_ns;
-  p->auth_signup_quota_duration_secs = d_secs;
-  p->auth_signup_quota_duration_nanos = d_nanos;
+  p->auth_signup_quota_duration = duration_ns;
   return true;
 }
 

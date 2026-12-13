@@ -622,24 +622,37 @@ static const femu_json_val_t *cfg_seed_doc_ex(const femu_services_t *svc, femu_a
   if (include_signin && !svc->auth_named_project_active && p->auth_signup_quota_present) {
     char start_rfc[FEMU_RFC3339_MAX_BYTES];
     size_t start_len = 0U;
-    (void)femu_format_rfc3339(p->auth_signup_quota_start, true, start_rfc, &start_len);
-    char dur[64];
-    if (p->auth_signup_quota_duration_nanos == 0U) {
-      (void)snprintf(dur, sizeof(dur), "%" PRId64 "s", p->auth_signup_quota_duration_secs);
-    } else {
-      char frac[10];
-      (void)snprintf(frac, sizeof(frac), "%09u", (unsigned)p->auth_signup_quota_duration_nanos);
-      size_t flen = 9U;
-      while (flen > 1U && frac[flen - 1U] == '0') flen--;
-      frac[flen] = '\0';
-      (void)snprintf(dur, sizeof(dur), "%" PRId64 ".%ss", p->auth_signup_quota_duration_secs, frac);
+    if (femu_format_rfc3339(p->auth_signup_quota_start, false, start_rfc, &start_len) != FEMU_CLOCK_OK) {
+      start_rfc[0] = '\0';
+      start_len = 0U;
     }
+    unsigned __int128 total_ns = (unsigned __int128)femu_i128_to_native(p->auth_signup_quota_duration);
+    unsigned __int128 qsecs = total_ns / 1000000000U;
+    uint32_t qnanos = (uint32_t)(total_ns % 1000000000U);
+    char sec_rev[40];
+    size_t sec_n = 0U;
+    do {
+      sec_rev[sec_n++] = (char)('0' + (int)(qsecs % 10U));
+      qsecs /= 10U;
+    } while (qsecs > 0U && sec_n < sizeof(sec_rev));
+    char dur[64];
+    size_t dpos = 0U;
+    while (sec_n > 0U) dur[dpos++] = sec_rev[--sec_n];
+    if (qnanos == 0U) {
+      dur[dpos++] = 's';
+      dur[dpos] = '\0';
+    } else {
+      (void)snprintf(dur + dpos, sizeof(dur) - dpos, ".%09us", (unsigned)qnanos);
+    }
+    char qbuf[32];
+    (void)snprintf(qbuf, sizeof(qbuf), "%" PRIu64, p->auth_signup_quota_num);
+    femu_slice_t q_dup = femu_svc_arena_dup(arena, femu_slice_from_cstr(qbuf));
     femu_slice_t start_dup = femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)start_rfc, start_len));
     femu_slice_t dur_dup = femu_svc_arena_dup(arena, femu_slice_from_cstr(dur));
-    if (start_dup.ptr == NULL || dur_dup.ptr == NULL) return NULL;
+    if (q_dup.ptr == NULL || (start_len > 0U && start_dup.ptr == NULL) || dur_dup.ptr == NULL) return NULL;
     const femu_json_val_t *sq = cj_obj(arena);
-    sq = cj_setc(arena, sq, "quota", cj_str(arena, p->auth_signup_quota_value));
-    sq = cj_setc(arena, sq, "startTime", cj_str(arena, start_dup));
+    sq = cj_setc(arena, sq, "quota", cj_str(arena, q_dup));
+    sq = cj_setc(arena, sq, "startTime", cj_str(arena, start_len > 0U ? start_dup : femu_slice_from_cstr("")));
     sq = cj_setc(arena, sq, "quotaDuration", cj_str(arena, dur_dup));
     if (sq == NULL) return NULL;
     members = cj_setc(arena, members, kSignUpQuota, sq);
@@ -647,7 +660,7 @@ static const femu_json_val_t *cfg_seed_doc_ex(const femu_services_t *svc, femu_a
     doc = cj_setc(arena, doc, "members", members);
     if (doc == NULL || arena->allocation_failed) return NULL;
   }
-  if (include_signin && !svc->auth_named_project_active && p->auth_quota_sim_explicit) {
+  if (p->auth_quota_sim_explicit) {
     static const char *const k_modes[3] = {"off", "observe", "enforce"};
     const femu_json_val_t *sim = cj_obj(arena);
     sim = cj_setc(arena, sim, "mode", cj_cstr(arena, k_modes[p->auth_quota_sim_mode < 3U ? p->auth_quota_sim_mode : 0U]));
@@ -764,10 +777,15 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
     if (femu_slice_eq(member->key, CFG_S("permissions"))) {
       if (!cfg_artifact_permissions(member->value, out)) return unsupported;
     } else if (femu_slice_eq(member->key, CFG_S("members"))) {
-      if (!cfg_artifact_write_settings(svc->project_id, member->value, arena, &out->sidecar)) return unsupported;
+      const femu_json_val_t *em = member->value;
+      if (!has_stored && cj_is_obj(em) && cj_get(em, kSignUpQuota) != NULL) {
+        em = cj_setc(arena, em, kSignUpQuota, NULL);
+      }
+      if (!cfg_artifact_write_settings(svc->project_id, em, arena, &out->sidecar)) return unsupported;
     } else if (femu_slice_eq(member->key, CFG_S("signIn")) ||
-               (!has_stored && femu_slice_eq(member->key, CFG_S("authorizedDomains")))) {
-      /* Config-seeded signIn/authorizedDomains allow export; runtime Admin PATCH of authorizedDomains is refused. */
+               (!has_stored && (femu_slice_eq(member->key, CFG_S("authorizedDomains")) ||
+                                femu_slice_eq(member->key, CFG_S("quotaSimulation"))))) {
+      /* Config-seeded signIn/authorizedDomains/quotaSimulation allow export; runtime Admin PATCH is refused. */
     } else {
       return unsupported;
     }
@@ -884,11 +902,17 @@ bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t 
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return false;
   auth_sign_in_switches_t current = auth_load_sign_in_switches(svc, &arena);
+  const femu_json_val_t *src_doc = cfg_load_doc(svc, &arena);
+  const femu_json_val_t *src_sim = cj_get(src_doc, "quotaSimulation");
   bool ok = !arena.allocation_failed;
-  if (ok && (current.disabled_user_signup != svc->profile.auth_disable_user_signup ||
-             current.disabled_user_deletion != svc->profile.auth_disable_user_deletion)) {
-    const femu_json_val_t *doc = cfg_write_permissions(&arena, cfg_seed_doc_ex(svc, &arena, NULL, false),
-                                                         current.disabled_user_signup, current.disabled_user_deletion);
+  bool perms_changed = current.disabled_user_signup != svc->profile.auth_disable_user_signup ||
+                       current.disabled_user_deletion != svc->profile.auth_disable_user_deletion;
+  if (ok && (perms_changed || src_sim != NULL)) {
+    const femu_json_val_t *doc = cfg_seed_doc_ex(svc, &arena, NULL, false);
+    if (perms_changed) {
+      doc = cfg_write_permissions(&arena, doc, current.disabled_user_signup, current.disabled_user_deletion);
+    }
+    if (src_sim != NULL) doc = cj_setc(&arena, doc, "quotaSimulation", src_sim);
     femu_slice_t text = cj_text(&arena, doc);
     ok = text.ptr != NULL && femu_btree_upsert(store, CFG_S(kAuthDocKey), text, NULL) == FEMU_STORE_OK;
   }

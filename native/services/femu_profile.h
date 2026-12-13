@@ -183,9 +183,9 @@ typedef struct {
   bool auth_signup_quota_explicit;
   bool auth_signup_quota_present;
   femu_slice_t auth_signup_quota_value;
+  uint64_t auth_signup_quota_num;
   femu_i128_t auth_signup_quota_start;
-  int64_t auth_signup_quota_duration_secs;
-  uint32_t auth_signup_quota_duration_nanos;
+  femu_i128_t auth_signup_quota_duration;
   bool auth_quota_sim_explicit;
   uint8_t auth_quota_sim_mode; /* 0 = off, 1 = observe, 2 = enforce */
   uint64_t auth_quota_sim_default_per_hour;
