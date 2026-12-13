@@ -466,8 +466,8 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
                            "\"singleProjectMode\":true}}"),
       "firebase.json", "/w", &fb, ci_collect_note, notes, err, sizeof(err)));
   CHECK(fb.has_firestore_port && fb.firestore_port == 8080U);
-  CHECK(strcmp(notes, "emulators.singleProjectMode in firebase.json is not read by femu_cli and is ignored\n"
-                      "emulators.ui in firebase.json is not read by femu_cli and is ignored\n") == 0);
+  CHECK(fb.has_ui && fb.has_ui_enabled && fb.ui_enabled);
+  CHECK(strcmp(notes, "emulators.singleProjectMode in firebase.json is not read by femu_cli and is ignored\n") == 0);
   CHECK(fb.has_database && !fb.has_database_port);
 
   CHECK(femu_firebase_json_parse(
@@ -2339,7 +2339,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   CHECK(ports[0] != 0U && ports[0] != 1U && ports[1] != 0U);
   fp = fopen(fbj, "wb");
   CHECK(fp != NULL && fputs("{\"emulators\":{\"pubsub\":{\"port\":70000}}}", fp) >= 0 && fclose(fp) == 0);
-  CHECK(ci_run_cli(k_fbj, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(ci_run_cli(k_fbj, out, sizeof(out), errout, sizeof(errout)) == 1);
   CHECK(strstr(errout, "firebase.json: emulators.pubsub.port must be an integer from 0 to 65535") != NULL);
 
   /* A configuration error in the new keys stops the start with the reference's line. */

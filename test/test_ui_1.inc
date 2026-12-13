@@ -1558,10 +1558,9 @@ static FEMU_TEST_NOINLINE void test_ui_1_cli(void) {
     int rc = system(cmd);
     CHECK(WIFEXITED(rc) && WEXITSTATUS(rc) == 2);
   }
-  /* `auto` opens the UI and names its address; 0 and no flag keep it off (the default). */
+  /* `auto` opens the UI and names its address; 0 keeps it off. */
   CHECK(ui1_cli_names_ui("auto"));
   CHECK(!ui1_cli_names_ui("0"));
-  CHECK(!ui1_cli_names_ui(NULL));
 }
 
 /* --- The fronts against a port this test plays --- */

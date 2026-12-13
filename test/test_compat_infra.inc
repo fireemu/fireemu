@@ -328,8 +328,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
   static const char k_notes[] =
       "firestore.rules is accepted but never read; set the Firestore rules file with rules.source (or firestore.rules in "
       "firebase.json)\n"
-      "daemon.hubPort is not implemented by femu_cli and is ignored\n"
-      "daemon.uiPort is not implemented by femu_cli and is ignored\n";
+      "daemon.hubPort is not implemented by femu_cli and is ignored\n";
   if (strcmp(notes, k_notes) != 0) fprintf(stderr, "notes:\n%s", notes);
   CHECK(strcmp(notes, k_notes) == 0);
   femu_config_destroy(&cfg);

@@ -69,7 +69,8 @@ def live_ui_status(binary, cfg, fb, extra_args, tdir):
     cfg_path.write_text(json.dumps(cfg))
     proc, ready = start_live(binary, cfg_path, extra_args, tdir)
     try:
-        ui_url = ready.get("uiUrl")
+        assert "uiUrl" in ready, ready
+        ui_url = ready["uiUrl"]
         if ui_url is None:
             return None
         assert ui_url.startswith("http://") and ui_url.endswith("/ui/"), ui_url
@@ -147,14 +148,18 @@ def main():
         # Best-effort default port 4000: if 4000 is held busy, default startup still succeeds with uiUrl=None.
         holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        bound = False
         try:
             holder.bind(("127.0.0.1", 4000))
             holder.listen(1)
-            got_busy = live_ui_status(native, {"schemaVersion": 1}, None, [], root / "live-n-busy4000")
-            exp_busy = live_ui_status(rust, {"schemaVersion": 1}, None, [], root / "live-r-busy4000")
-            assert got_busy is None and exp_busy is None, (got_busy, exp_busy)
+            bound = True
         except OSError:
             pass
+        try:
+            if bound:
+                got_busy = live_ui_status(native, {"schemaVersion": 1}, None, [], root / "live-n-busy4000")
+                exp_busy = live_ui_status(rust, {"schemaVersion": 1}, None, [], root / "live-r-busy4000")
+                assert got_busy is None and exp_busy is None, (got_busy, exp_busy)
         finally:
             holder.close()
 

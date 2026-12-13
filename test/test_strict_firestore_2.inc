@@ -2068,7 +2068,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   /* The (default) database's rules are compiled: a broken file stops the start; a good one starts. */
   {
     const char *const a[] = SF2_UP("--firebase-json", fb_bad_rules);
-    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 1);
     CHECK(strstr(errout, "does not compile") != NULL);
   }
   {
@@ -2081,7 +2081,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   /* Through the configuration's `firebaseJson`, relative to the configuration's directory. */
   {
     const char *const a[] = SF2_UP("--config", cfg_rel);
-    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 1);
     CHECK(strstr(errout, "does not compile") != NULL);
   }
   {
@@ -2115,10 +2115,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
    * error of its own. */
   {
     const char *const a[] = SF2_UP("--config", cfg_strict, "--firebase-json", fb_strict);
-    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 1);
     CHECK(strstr(errout, "error: firebase.json: the Firestore database \"Bad_Name\" cannot exist in production: ") == errout);
     const char *const b[] = SF2_UP("--firebase-json", fb_strict);
-    CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 1);
     CHECK(strstr(errout, "error: firebase.json: the Firestore database \"Bad_Name\" cannot exist in production: ") == errout);
     const char *const c[] = SF2_UP("--config", cfg_emulator, "--firebase-json", fb_strict);
     CHECK(ci_run_cli(c, out, sizeof(out), errout, sizeof(errout)) == 2);
@@ -2134,13 +2134,13 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
     longp[0] = '/';
     longp[1024] = '\0';
     const char *const b[] = SF2_UP("--firebase-json", longp);
-    CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 1);
     char want[1200];
     snprintf(want, sizeof(want), "error: %s: the path is too long\n", longp);
     CHECK(strcmp(errout, want) == 0);
     longp[1023] = '\0';
     const char *const c2[] = SF2_UP("--firebase-json", longp);
-    CHECK(ci_run_cli(c2, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(ci_run_cli(c2, out, sizeof(out), errout, sizeof(errout)) == 1);
     CHECK(strstr(errout, "the path is too long") == NULL);
   }
   /* A flag without its value, as the last argument. */

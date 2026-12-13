@@ -4629,10 +4629,10 @@ static const char *product_host(const femu_server_config_t *cfg, size_t index) {
   }
 }
 
-static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *cfg) {
+static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *cfg, bool best_effort_pass) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     const femu_server_product_port_t *pp = &cfg->product_ports[i];
-    if (!pp->enabled) continue;
+    if (!pp->enabled || pp->best_effort != best_effort_pass) continue;
     srv->product_ops[i] = pp->ops;
     srv->product_settings[i] = pp->settings;
     if (pp->ops->create != NULL) {
@@ -4917,7 +4917,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     return false;
   }
 
-  if (!init_product_ports(srv, cfg)) {
+  if (!init_product_ports(srv, cfg, false)) {
     femu_server_destroy(srv);
     return false;
   }
@@ -4952,6 +4952,11 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       femu_server_destroy(srv);
       return false;
     }
+  }
+
+  if (!init_product_ports(srv, cfg, true)) {
+    femu_server_destroy(srv);
+    return false;
   }
 
   if (cfg->owner_stdin) {
