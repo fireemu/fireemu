@@ -77,6 +77,7 @@ typedef struct {
   femu_i128_t firestore_create_time;
   bool require_control_auth; /* Require `Authorization: Bearer <controlToken>` on Control routes */
   const char *hosting_config;
+  femu_slice_t hosting_document; /* Snapshot of a trusted, implicitly discovered configuration. */
   uint16_t hosting_port;
   bool hosting_port_explicit;
   uint16_t functions_port;   /* Dedicated Cloud Functions HTTP/Callable port (`0` = ephemeral) */
@@ -203,6 +204,8 @@ typedef struct {
   bool remote_peer;
   bool is_control;
   size_t hosting_slot;
+  int hosting_fd; /* Owned while hosting_remaining is nonzero. */
+  size_t hosting_offset, hosting_remaining;
   bool is_functions_port;
   bool is_storage_port;
   bool paused_fn_proxy;

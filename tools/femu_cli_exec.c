@@ -318,6 +318,7 @@ static bool resolve(execution *x) {
   APPLY_PORT(AUTH, http_port);
   APPLY_PORT(STORAGE, storage_port);
   APPLY_PORT(FUNCTIONS, functions_port);
+  APPLY_PORT(HOSTING, hosting_port);
   APPLY_PORT(PUBSUB, pubsub_port);
   APPLY_PORT(DATABASE, database_port);
   APPLY_PORT(TASKS, tasks_port);
@@ -326,6 +327,7 @@ static bool resolve(execution *x) {
   femu_product_selection_t sel;
   femu_product_selection_parse(x->only, &sel, NULL, 0);
   unsigned mask = sel.appcheck_targets;
+  x->started[HOSTING] = fb->has_hosting && (!sel.given || sel.hosting);
   x->started[FS] = mask & FEMU_APPCHECK_TARGET_FIRESTORE;
   x->started[AUTH] = mask & FEMU_APPCHECK_TARGET_AUTH;
   x->started[STORAGE] = mask & FEMU_APPCHECK_TARGET_STORAGE;
@@ -367,11 +369,12 @@ static bool resolve(execution *x) {
   if (!x->port[LOGGING]) x->note[LOGGING] = "best effort unless the port was asked for";
   for (int i = 0; i < DATACONNECT; ++i) {
     if (x->started[i]) x->reason[i] = NULL;
+    else if (i == HOSTING && sel.hosting) continue;
     else if (i < HUB && i != EVENTARC && i != TASKS && x->only &&
              !(i == APPCHECK && (mask & FEMU_APPCHECK_TARGET_APPCHECK))) x->reason[i] = "not in --only";
     if (i == APPCHECK || (i >= HUB && !x->started[i])) continue;
     unsigned p = x->port[i] ? (unsigned)strtoul(x->port[i], NULL, 10) : defaults[i];
-    const char *host = i == HUB && *fb->hosts.hub ? fb->hosts.hub : "127.0.0.1";
+    const char *host = i == HOSTING && *fb->hosts.hosting ? fb->hosts.hosting : i == HUB && *fb->hosts.hub ? fb->hosts.hub : "127.0.0.1";
     snprintf(x->address[i], sizeof(x->address[i]), strchr(host, ':') ? "[%s]:%u" : "%s:%u", host, p);
     if (x->started[i] && !p && (i < HUB || i == UI)) x->note[i] = "a free port is chosen at start";
   }

@@ -2143,6 +2143,45 @@ static bool expand_replacement(re2_dyn_buf_t *out,
   return true;
 }
 
+bool femu_re2_find(const femu_re2_prog_t *prog, femu_slice_t text,
+                   femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U]) {
+  if (!prog || !groups || prog->num_groups > FEMU_RE2_MAX_GROUPS) return false;
+  uint32_t *cps = NULL;
+  size_t *offs = NULL;
+  size_t cp_len = 0U;
+  femu_re2_err_t derr = decode_text_cps(text, &cps, &offs, &cp_len);
+  if (derr != FEMU_RE2_OK) return false;
+
+  uint32_t num_slots = 2U * (prog->num_groups + 1U);
+  femu_re2_scratch_t sc;
+  if (!alloc_heap_scratch(prog->num_states, num_slots, &sc)) {
+    free(cps);
+    free(offs);
+    return false;
+  }
+
+  bool found = false;
+  uint32_t gen = 1U;
+  for (size_t i = 0; i <= cp_len; i++) {
+    int32_t caps[FEMU_RE2_MAX_CAPTURE_SLOTS];
+    for (uint32_t k = 0; k < num_slots; k++) caps[k] = -1;
+    size_t end = i;
+    if (!run_pikevm_at(prog, &sc, cps, cp_len, i, false, &gen, &end, caps, num_slots)) continue;
+    groups[0] = femu_slice_from_bytes(text.ptr ? text.ptr + offs[i] : NULL, offs[end] - offs[i]);
+    for (uint32_t k = 1; k <= prog->num_groups; k++) {
+      int32_t lo = caps[2*k], hi = caps[2*k+1];
+      if (lo >= 0 && hi >= lo && (size_t)hi <= cp_len && text.ptr)
+        groups[k] = femu_slice_from_bytes(text.ptr + offs[lo], offs[hi] - offs[lo]);
+    }
+    found = true;
+    break;
+  }
+  free_heap_scratch(&sc);
+  free(offs);
+  free(cps);
+  return found;
+}
+
 femu_re2_err_t femu_re2_replace_all(const femu_re2_prog_t *prog,
                                     femu_slice_t text,
                                     femu_slice_t replacement,

@@ -363,6 +363,7 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   if (srv != NULL && srv->fn_rt != NULL) {
     femu_fn_runtime_on_client_conn_closed(srv->fn_rt, c);
   }
+  if (c->hosting_remaining) femu_fd_close_safe(&c->hosting_fd);
   if (c->product_port != 0U) femu_product_port_on_conn_close(srv, c);
   femu_fs_webchannel_conn_closed(srv, c);
   if (c->fd >= 0) {
@@ -393,7 +394,7 @@ static bool webchannel_input_paused(const femu_conn_t *c) {
 
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
   if (!srv || !c || !c->active || c->fd < 0) return;
-  bool paused = (c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c));
+  bool paused = (c->hosting_remaining || c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c));
   bool want_write = (c->wpos < c->wlen);
   bool want_read = !c->peer_eof && !c->close_after_write && !(paused && c->rlen > 0U);
   uint32_t mask = (want_read ? FEMU_EV_READ : 0U) | (want_write ? FEMU_EV_WRITE : 0U);
@@ -461,7 +462,7 @@ static ssize_t socket_send_nosigpipe(int fd, const uint8_t *buf, size_t len) {
 
 static void flush_all_waiting_h2_streams(femu_server_t *srv, femu_conn_t *c);
 
-static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
+static void flush_pending_output(femu_server_t *srv, femu_conn_t *c) {
   for (;;) {
     while (c->wpos < c->wlen) {
       ssize_t w = socket_send_nosigpipe(c->fd, c->wbuf + c->wpos, c->wlen - c->wpos);
@@ -478,6 +479,22 @@ static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
     }
     c->wpos = 0U;
     c->wlen = 0U;
+    if (c->hosting_remaining) {
+      size_t chunk = c->hosting_remaining;
+      if (chunk > 65536) chunk = 65536;
+      if (chunk > c->wcap) chunk = c->wcap;
+      ssize_t n = pread(c->hosting_fd, c->wbuf, chunk, (off_t)c->hosting_offset);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        conn_close(srv, c);
+        return;
+      }
+      c->wlen = (size_t)n;
+      c->hosting_offset += c->wlen;
+      c->hosting_remaining -= c->wlen;
+      if (!c->hosting_remaining) femu_fd_close_safe(&c->hosting_fd);
+      continue;
+    }
     if (c->close_after_write || (c->peer_eof && !c->deferred_control && !c->paused_fn_proxy && !c->paused_await_idle)) {
       conn_close(srv, c);
       return;
@@ -494,6 +511,16 @@ static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
     break;
   }
   femu_server_sync_conn_events(srv, c);
+}
+
+static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c);
+
+static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
+  bool streaming = c->hosting_remaining != 0;
+  flush_pending_output(srv, c);
+  /* A pipelined request may already be in memory when the last file chunk is queued. */
+  if (streaming && c->active && !c->hosting_remaining && !c->close_after_write && c->rlen)
+    drain_http1_buffer(srv, c);
 }
 
 bool femu_server_queue_conn(femu_server_t *srv, femu_conn_t *c, const uint8_t *bytes, size_t len) {
@@ -4170,7 +4197,7 @@ static bool remote_control_path(femu_slice_t path) {
 }
 
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
-  while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
+  while (c->active && !c->close_after_write && !c->hosting_remaining && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->deferred_control && !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
     c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
     bool is_st_head = c->is_storage_port ||
@@ -4196,7 +4223,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
                                   (c->rlen >= 4U && memcmp(c->rbuf, "PUT ", 4U) == 0));
     femu_wire_err_t we = femu_http1_parse_request_with_policy(
         femu_slice_from_bytes(c->rbuf, c->rlen), max_body, &srv->host_policy,
-        c->is_storage_port || shared_storage_upload, &req);
+        c->is_storage_port || c->hosting_slot || shared_storage_upload, &req);
     /* A page on another site drives no route of this server, preflight included (reference `server.rs`, `serve.rs`
      * `has_forbidden_origin`, `storage_server.rs`): 403 as soon as the header block is in, before any route and before
      * the body (no `100 Continue`, no body limit), as hyper hands the request to the reference's service first. A body
@@ -4394,7 +4421,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
    * so peer `FIN` (`r == 0`) or `RST` (`r < 0`) is detected immediately and disarmed without spinning. */
   for (size_t chunks = 0U;
        chunks < 8U && c->active && !c->close_after_write && !c->peer_eof &&
-       !((c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c)) && c->rlen > 0U);
+       !((c->hosting_remaining || c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c)) && c->rlen > 0U);
        chunks++) {
     ssize_t r = read(c->fd, tmp, sizeof(tmp));
     if (r < 0) {
@@ -4482,7 +4509,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
         }
       }
     }
-    if (c->paused_fn_proxy || c->paused_await_idle || c->paused_tx_lock || webchannel_input_paused(c)) {
+    if (c->hosting_remaining || c->paused_fn_proxy || c->paused_await_idle || c->paused_tx_lock || webchannel_input_paused(c)) {
       break;
     }
     if (c->proto == FEMU_CONN_PROTO_HTTP1) {

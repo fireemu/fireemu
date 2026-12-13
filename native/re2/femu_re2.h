@@ -189,6 +189,10 @@ femu_re2_err_t femu_re2_is_full_match(const femu_re2_prog_t *prog,
                                       femu_slice_t text,
                                       bool *out_matched);
 
+/* First match and captures borrow text. Supply a zero-initialized group array. */
+bool femu_re2_find(const femu_re2_prog_t *prog, femu_slice_t text,
+                   femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U]);
+
 /* Replace all non-overlapping matches expanding `$0..$9` and `$$` (`string.replace(re, sub)`) */
 femu_re2_err_t femu_re2_replace_all(const femu_re2_prog_t *prog,
                                     femu_slice_t text,

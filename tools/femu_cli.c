@@ -1099,6 +1099,8 @@ typedef struct {
   femu_config_t config;
   bool has_config;
   bool config_discovered;
+  uint8_t *discovered_json;
+  size_t discovered_len;
   bool no_config_discovery;
   char *firestore_rules;
   char *storage_rules;
@@ -1116,6 +1118,7 @@ typedef struct {
 
 static void up_owned_free(up_owned_t *o) {
   if (o->has_config) femu_config_destroy(&o->config);
+  free(o->discovered_json);
   free(o->firestore_rules);
   free(o->storage_rules);
   if (o->storage_targets != NULL) {
@@ -1146,7 +1149,7 @@ static bool trusted_config_owner(uid_t owner) {
 }
 
 /* Judge and read the same open file, even when the candidate is a symlink. */
-static bool discover_up_config(const char **path, up_owned_t *o) {
+static bool discover_up_config(const char **path, up_owned_t *o, bool hosting) {
   struct stat dir, toml_stat, json_stat;
   if (stat(".", &dir)) return true;
   if (dir.st_mode & S_IWOTH) {
@@ -1158,6 +1161,8 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
   }
   FILE *toml = open_config_candidate("fireemu.toml", &toml_stat);
   FILE *json = open_config_candidate("fireemu.json", &json_stat);
+  bool firebase = !toml && !json && hosting;
+  if (firebase) json = open_config_candidate("firebase.json", &json_stat);
   if (!toml && !json) return true;
   if (toml && json) {
     fclose(toml);
@@ -1167,26 +1172,35 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
   }
   FILE *fp = toml ? toml : json;
   const struct stat *st = toml ? &toml_stat : &json_stat;
-  const char *name = toml ? "fireemu.toml" : "fireemu.json";
+  const char *name = firebase ? "firebase.json" : toml ? "fireemu.toml" : "fireemu.json";
   if (!trusted_config_owner(st->st_uid) || (st->st_mode & S_IWOTH)) {
     fprintf(stderr, "warning: config discovery skipped %s because its owner or permissions are untrusted\n", name);
     fclose(fp);
     return true;
   }
-  size_t cap = (size_t)FEMU_CONFIG_MAX_BYTES + 1;
+  size_t cap = (firebase ? FEMU_FIREBASE_JSON_MAX_BYTES : FEMU_CONFIG_MAX_BYTES) + 1;
   uint8_t *data = malloc(cap);
   char err[512] = "out of memory";
   bool ok = false;
   if (data) {
     size_t n = fread(data, 1, cap, fp);
     if (ferror(fp)) snprintf(err, sizeof err, "cannot read: I/O error");
-    else ok = femu_config_parse(femu_slice_from_bytes(data, n), toml != NULL, name, &o->config,
+    else if (firebase) {
+      ok = femu_firebase_json_parse(femu_slice_from_bytes(data, n), name, ".", &o->firebase_json,
+                                    print_config_note, (void *)(uintptr_t)name, err, sizeof err);
+      if (ok) {
+        o->discovered_json = data;
+        o->discovered_len = n;
+        o->config_discovered = true;
+        data = NULL;
+      }
+    } else ok = femu_config_parse(femu_slice_from_bytes(data, n), toml != NULL, name, &o->config,
                                 print_config_note, (void *)(uintptr_t)name, err, sizeof err);
   }
   free(data);
   fclose(fp);
   if (!ok) fprintf(stderr, "error: %s: %s\n", name, err);
-  else *path = name;
+  else if (!firebase) *path = name;
   return ok;
 }
 
@@ -1263,7 +1277,7 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
     return false;
   }
   memcpy(o->firebase_json_path, path, strlen(path) + 1U);
-  if (!femu_firebase_json_load_network(o->firebase_json_path, o->config.allow_non_loopback_hosts, &o->firebase_json, print_config_note,
+  if (!o->discovered_json && !femu_firebase_json_load_network(o->firebase_json_path, o->config.allow_non_loopback_hosts, &o->firebase_json, print_config_note,
                                (void *)(uintptr_t)o->firebase_json_path, err, sizeof(err))) {
     fprintf(stderr, "error: %s\n", err);
     return false;
@@ -1514,7 +1528,7 @@ static int cmd_up(int argc, char **argv) {
       return 1;
     }
   } else if (!firebase_json_flag && !owned.no_config_discovery) {
-    if (!discover_up_config(&config_path, &owned)) {
+    if (!discover_up_config(&config_path, &owned, selection.hosting)) {
       up_owned_free(&owned);
       return 1;
     }
@@ -1529,7 +1543,8 @@ static int cmd_up(int argc, char **argv) {
   }
   {
     char referenced[FEMU_FIREBASE_JSON_MAX_PATH];
-    const char *firebase_json = firebase_json_flag;
+    const char *firebase_json = owned.discovered_json ? "firebase.json" : firebase_json_flag;
+    cfg.hosting_document = femu_slice_from_bytes(owned.discovered_json, owned.discovered_len);
     if (firebase_json == NULL && config_path != NULL && owned.config.firebase_json[0] != '\0') {
       if (!femu_firebase_json_join(config_path, owned.config.firebase_json, referenced, sizeof(referenced))) {
         fprintf(stderr, "error: %s: firebaseJson: the path is too long\n", config_path);

@@ -13,7 +13,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <regex.h>
+#include "femu_re2.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,11 +102,11 @@ static bool valid_config(femu_arena_t *a, const json *v) {
     for (size_t j = 0; j < count(rules); j++) {
       const json *rule = item(rules, j);
       if (rule->kind != FEMU_JSON_OBJECT) return false;
-      if (get(rule, "regex")) {
+      if (!get(rule, "source") && get(rule, "regex")) {
         char *pattern = str(a, get(rule, "regex"));
-        regex_t re;
-        if (!pattern || regcomp(&re, pattern, REG_EXTENDED)) return false;
-        regfree(&re);
+        femu_re2_prog_t re;
+        if (!pattern || femu_re2_compile(femu_slice_from_cstr(pattern), &re) != FEMU_RE2_OK) return false;
+        femu_re2_destroy(&re);
       }
     }
   }
@@ -120,7 +120,10 @@ bool femu_hosting_prepare(femu_server_t *srv, const femu_server_config_t *cfg) {
   srv->hosting = h;
   femu_arena_t *a = &h->arena;
   json doc, rc = {0};
-  if (!femu_arena_init(a, 65536) || !document(a, cfg->hosting_config, &doc)) return false;
+  if (!femu_arena_init(a, 65536)) return false;
+  if (cfg->hosting_document.ptr) {
+    if (femu_json_parse(cfg->hosting_document, a, &doc) != FEMU_JSON_OK) return false;
+  } else if (!document(a, cfg->hosting_config, &doc)) return false;
   const json *sites = get(&doc, "hosting");
   bool multi = sites && sites->kind == FEMU_JSON_ARRAY;
   size_t n = multi ? count(sites) : 1;
@@ -173,6 +176,13 @@ bool femu_hosting_start(femu_server_t *srv, const femu_server_config_t *cfg) {
     if (i && port) port = srv->hosting->sites[0].port + 4 + i;
     for (; port <= UINT16_MAX; port++) {
       if ((i || !cfg->hosting_port_explicit) && port == 5001) continue;
+      if (i && port) {
+        bool reserved = port == cfg->http_port || port == cfg->firestore_port ||
+                        port == cfg->storage_port || port == cfg->functions_port;
+        for (size_t j = 0; j < FEMU_SERVER_MAX_PRODUCT_PORTS; j++)
+          if (cfg->product_ports[j].port == port) reserved = true;
+        if (reserved) continue;
+      }
       s->listener = femu_tcp_listen_host(cfg->hosts.hosting, (uint16_t)port, &s->port);
       if (s->listener >= 0 || !port || errno != EADDRINUSE || (!i && cfg->hosting_port_explicit)) break;
     }
@@ -278,8 +288,7 @@ static bool identifier(char c) {
   return isalnum((unsigned char)c) || c == '_';
 }
 
-/* Compile a pathname glob to an anchored extended regular expression. Keep capture indices
- * separate from the groups used to implement globstars and alternatives. */
+/* Compile pathname globs to anchored RE2 patterns. Only named parameters capture. */
 bool femu_hosting_match(const char *pattern, bool regex, const char *path,
                         const char *dest, char *out, size_t cap) {
   char expr[8192], names[32][64] = {{0}};
@@ -291,11 +300,13 @@ bool femu_hosting_match(const char *pattern, bool regex, const char *path,
     for (const char *p = pattern; *p; p++) {
       if (n + 20 >= sizeof(expr)) return false;
       const char *part = NULL;
-      if (*p == '*') {
+      if (*p == '/' && p != pattern && !strcmp(p, "/**")) {
+        part = "(?:/.*)?";
+        p += 2;
+      } else if (*p == '*') {
         if (p[1] != '*') part = "[^/]*";
         else if (p[2] == '/') {
-          part = "(.*/)?";
-          groups++;
+          part = "(?:.*/)?";
           p += 2;
         } else {
           part = ".*";
@@ -306,16 +317,15 @@ bool femu_hosting_match(const char *pattern, bool regex, const char *path,
         const char *start = ++p;
         while (identifier(p[1])) p++;
         size_t len = (size_t)(p - start) + 1;
-        if (++groups >= 32 || len >= sizeof(names[0])) return false;
+        if (++groups > FEMU_RE2_MAX_GROUPS || len >= sizeof(names[0])) return false;
         memcpy(names[groups], start, len);
         if (p[1] == '*') {
           p++;
           part = "(.*)";
         } else part = "([^/]+)";
       } else if (*p == '{') {
-        part = "(";
+        part = "(?:";
         alternatives = true;
-        groups++;
       } else if (*p == '}' && alternatives) {
         part = ")";
         alternatives = false;
@@ -341,11 +351,14 @@ bool femu_hosting_match(const char *pattern, bool regex, const char *path,
     expr[n] = 0;
     pattern = expr;
   }
-  regex_t re;
-  regmatch_t matches[32];
-  if (regcomp(&re, pattern, REG_EXTENDED)) return false;
-  bool ok = regexec(&re, path, 32, matches, 0) == 0;
-  regfree(&re);
+  femu_re2_prog_t re;
+  femu_slice_t matches[FEMU_RE2_MAX_GROUPS + 1] = {0};
+  if (femu_re2_compile(femu_slice_from_cstr(pattern), &re) != FEMU_RE2_OK) return false;
+  bool ok = false;
+  if (!regex && !groups)
+    ok = femu_re2_is_full_match(&re, femu_slice_from_cstr(path), &ok) == FEMU_RE2_OK && ok;
+  else ok = femu_re2_find(&re, femu_slice_from_cstr(path), matches);
+  femu_re2_destroy(&re);
   if (!ok || !dest) return ok;
   size_t used = 0;
   while (*dest) {
@@ -355,11 +368,11 @@ bool femu_hosting_match(const char *pattern, bool regex, const char *path,
       const char *token = dest + 1;
       size_t k = 0;
       while (identifier(token[k])) k++;
-      for (size_t i = 1; i < 32 && k; i++) {
+      for (size_t i = 1; i <= FEMU_RE2_MAX_GROUPS && k; i++) {
         if ((regex ? (k == 1 && *token == '0' + (int)i) :
-             (strlen(names[i]) == k && !memcmp(names[i], token, k))) && matches[i].rm_so >= 0) {
-          value = path + matches[i].rm_so;
-          len = (size_t)(matches[i].rm_eo - matches[i].rm_so);
+             (strlen(names[i]) == k && !memcmp(names[i], token, k))) && matches[i].ptr) {
+          value = (const char *)matches[i].ptr;
+          len = matches[i].len;
           dest += k;
           break;
         }
@@ -385,7 +398,7 @@ bool femu_hosting_header_valid(const char *key, const char *value) {
 }
 
 static bool rule_matches(femu_arena_t *a, const json *rule, const char *path, char *out, size_t cap) {
-  const char *regex = str(a, get(rule, "regex"));
+  const char *regex = get(rule, "source") ? NULL : str(a, get(rule, "regex"));
   const char *glob = str(a, get(rule, "glob"));
   if (!glob || !*glob) glob = str(a, get(rule, "source"));
   const char *pattern = regex ? regex : glob;
@@ -485,7 +498,7 @@ static bool etag_matches(const char *list, const char *tag) {
     size_t n = strcspn(list, ",");
     const char *next = list + n;
     while (n && isspace((unsigned char)list[n-1])) n--;
-    if ((n == 1 && *list == '*') || (n == strlen(tag) && !memcmp(list, tag, n))) return true;
+    if ((n == 1 && *list == '*') || (n && n == strlen(tag) && !memcmp(list, tag, n))) return true;
     list = *next ? next + 1 : next;
   }
   return false;
@@ -527,8 +540,22 @@ static int byte_range(const char *s, size_t size, size_t *offset, size_t *length
   return 206;
 }
 
+static bool named_header(femu_slice_t key, const char *name) {
+  return key.len == strlen(name) && !strncasecmp((const char *)key.ptr, name, key.len);
+}
+
+static bool accepts_gzip(request *r) {
+  for (size_t i = 0; i < r->req->header_count; i++) {
+    const femu_http_header_t *h = &r->req->headers[i];
+    if (!named_header(h->name, "accept-encoding")) continue;
+    const char *value = copy(r->arena, h->value);
+    if (value && strstr(value, "gzip")) return true;
+  }
+  return false;
+}
+
 static bool gzip_asset(request *r, char **data, size_t *len) {
-  if (!*len || *len > 32U * 1024U * 1024U || !strstr(header(r->arena, r->req, "accept-encoding"), "gzip")) return false;
+  if (!*len) return false;
   char *packed = femu_arena_alloc(r->arena, *len);
   if (!packed) return false;
   z_stream z = {0};
@@ -556,6 +583,27 @@ static void digest_tag(const char *data, size_t len, bool production, char tag[6
   } else femu_md5(bytes, digest);
   for (int i = 0; i < (production ? 32 : 16); i++) sprintf(tag + 2*i, "%02x", digest[i]);
   if (production) strcpy(tag + 64, "\"");
+}
+
+static bool digest_file_sha256(int fd, size_t len, char tag[67]) {
+  femu_sha256_ctx_t ctx;
+  femu_sha256_init(&ctx);
+  uint8_t chunk[65536];
+  size_t pos = 0;
+  while (pos < len) {
+    size_t want = len - pos < sizeof(chunk) ? len - pos : sizeof(chunk);
+    ssize_t got = pread(fd, chunk, want, (off_t)pos);
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) return false;
+    femu_sha256_update(&ctx, chunk, (size_t)got);
+    pos += (size_t)got;
+  }
+  uint8_t digest[32];
+  femu_sha256_final(&ctx, digest);
+  *tag++ = '"';
+  for (int i = 0; i < 32; i++) sprintf(tag + 2 * i, "%02x", digest[i]);
+  strcpy(tag + 64, "\"");
+  return true;
 }
 
 static void custom(request *r, fields *f, const char *path, int status) {
@@ -591,7 +639,7 @@ static void respond(request *r, int status, fields *f, const char *body, size_t 
     const char *path = strict(r) ? decode(r->arena, r->path) : r->path;
     if (path) custom(r, f, path, status);
   }
-  size_t bytes = r->head ? 0 : length;
+  size_t bytes = r->head || !body ? 0 : length;
   size_t cap = 65536 + bytes;
   char *wire = femu_arena_alloc(r->arena, cap);
   if (!wire) goto fail;
@@ -611,6 +659,10 @@ static void respond(request *r, int status, fields *f, const char *body, size_t 
   femu_server_send_conn_raw(r->srv, r->conn, (uint8_t *)wire, used + bytes, !r->req->keep_alive);
   return;
 fail:
+  if (r->conn->hosting_remaining) {
+    close(r->conn->hosting_fd);
+    r->conn->hosting_remaining = 0;
+  }
   femu_server_send_conn_raw(r->srv, r->conn, (const uint8_t *)error, sizeof(error)-1, true);
 }
 
@@ -632,7 +684,7 @@ static void redirect(request *r, int status, const char *target, bool configured
   for (int i = 0; i < 2; i++) {
     if (i && *query) *p++ = strchr(target, '?') ? '&' : '?';
     for (const unsigned char *q = (const unsigned char *)parts[i]; *q; q++) {
-      if (!configured || isalnum(*q) || strchr(";/?:@&=+$,#-_.!~*'()", *q)) *p++ = (char)*q;
+      if (!configured || (i && strict(r)) || isalnum(*q) || strchr(";/?:@&=+$,#-_.!~*'()", *q)) *p++ = (char)*q;
       else p += sprintf(p, "%%%02X", *q);
     }
   }
@@ -645,36 +697,53 @@ static void redirect(request *r, int status, const char *target, bool configured
 
 static void file_response(request *r, int fd, const char *path, int status, bool rewritten) {
   struct stat st;
-  if (fstat(fd, &st) || st.st_size < 0 || (uint64_t)st.st_size > FEMU_FN_MAX_RESPONSE_BYTES) {
+  if (fstat(fd, &st) || st.st_size < 0 || (uint64_t)st.st_size > SIZE_MAX) {
     close(fd);
     return message(r, 500, NULL, "");
   }
-  size_t len = (size_t)st.st_size;
-  char *data = femu_arena_alloc(r->arena, len + 1);
-  size_t used = 0;
-  while (data && used < len) {
-    ssize_t got = read(fd, data + used, len - used);
-    if (got < 0 && errno == EINTR) continue;
-    if (got <= 0) break;
-    used += (size_t)got;
-  }
-  close(fd);
-  if (!data || used != len) return message(r, 500, NULL, "");
+  size_t len = (size_t)st.st_size, offset = 0;
   fields f = {0};
-  char tag[67], modified[64], range[128];
-  digest_tag(data, len, strict(r), tag);
+  char tag[67] = "", modified[64], range[128];
   const char *match = header(r->arena, r->req, "if-none-match");
+  bool has_match = femu_http1_get_header(r->req, "if-none-match", NULL);
   const char *since = header(r->arena, r->req, "if-modified-since");
   struct tm date = {0};
   bool parsed = strptime(since, "%a, %d %b %Y %H:%M:%S GMT", &date) != NULL;
-  if (strict(r) && status == 200 &&
-      (*match ? etag_matches(match, tag) : parsed && st.st_mtime <= timegm(&date))) {
+  const char *requested = strict(r) && status == 200 ? header(r->arena, r->req, "range") : "";
+  bool gzip = strict(r) && !r->head && len <= 32U * 1024U * 1024U && accepts_gzip(r);
+  /* Content digests require the entire representation. Keep metadata and seek-only replies independent of file size. */
+  char *data = NULL;
+  if (!r->head && (gzip || (!*requested && len <= 32U * 1024U * 1024U))) {
+    data = femu_arena_alloc(r->arena, len + 1);
+    size_t used = 0;
+    while (data && used < len) {
+      ssize_t got = pread(fd, data + used, len - used, (off_t)used);
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) break;
+      used += (size_t)got;
+    }
+    if (!data || used != len) {
+      close(fd);
+      return message(r, 500, NULL, "");
+    }
+    digest_tag(data, len, strict(r), tag);
     set(&f, "ETag", tag);
+  } else if (strict(r) && len <= 64U * 1024U * 1024U) {
+    if (!digest_file_sha256(fd, len, tag)) {
+      close(fd);
+      return message(r, 500, NULL, "");
+    }
+    set(&f, "ETag", tag);
+  }
+  if (strict(r) && status == 200 &&
+      (has_match ? etag_matches(match, tag) : parsed && st.st_mtime <= timegm(&date))) {
+    close(fd);
     return respond(r, 304, &f, "", 0, false);
   }
-  if (!strict(r) && rewritten && (!strcmp(tag, match) || (parsed && st.st_mtime < timegm(&date))))
+  if (!strict(r) && rewritten && ((*tag && !strcmp(tag, match)) || (parsed && st.st_mtime < timegm(&date)))) {
+    close(fd);
     return message(r, 304, NULL, "");
-  set(&f, "ETag", tag);
+  }
   struct tm tm;
   if (gmtime_r(&st.st_mtime, &tm) && strftime(modified, sizeof(modified), "%a, %d %b %Y %H:%M:%S GMT", &tm))
     set(&f, "Last-Modified", modified);
@@ -692,11 +761,12 @@ static void file_response(request *r, int fd, const char *path, int status, bool
       if (!dot || strcasecmp(dot, ".br")) type = "text/plain; charset=utf-8";
     }
     if (r->srv->services.profile.production_exact) set(&f, "Cache-Control", "max-age=3600");
-    if (gzip_asset(r, &data, &len)) set(&f, "Content-Encoding", "gzip");
+    if (gzip && gzip_asset(r, &data, &len)) set(&f, "Content-Encoding", "gzip");
     if (status == 200) {
-      size_t offset = 0, bytes = len;
-      status = byte_range(header(r->arena, r->req, "range"), len, &offset, &bytes);
+      size_t bytes = len;
+      status = byte_range(requested, len, &offset, &bytes);
       if (status == 416) {
+        close(fd);
         fields refusal = {0};
         snprintf(range, sizeof(range), "bytes */%zu", len);
         set(&refusal, "Content-Range", range);
@@ -705,14 +775,48 @@ static void file_response(request *r, int fd, const char *path, int status, bool
       if (status == 206) {
         snprintf(range, sizeof(range), "bytes %zu-%zu/%zu", offset, offset+bytes-1, len);
         set(&f, "Content-Range", range);
-        data += offset;
+        if (data) data += offset;
         len = bytes;
       }
     }
   } else if (vary) set(&f, "Vary", "Accept-Encoding");
   set(&f, "Content-Type", type);
   if (status == 404) custom(r, &f, "/404.html", status);
+  if (!data && !r->head && len) {
+    r->conn->hosting_fd = fd;
+    r->conn->hosting_offset = offset;
+    r->conn->hosting_remaining = len;
+  } else close(fd);
   respond(r, status, &f, data, len, false);
+}
+
+const char *femu_hosting_sessions(femu_arena_t *arena, const femu_http1_req_t *req) {
+  size_t cap = 1;
+  for (size_t i = 0; i < req->header_count; i++)
+    if (named_header(req->headers[i].name, "cookie")) cap += 2 * req->headers[i].value.len + 2;
+  char *out = femu_arena_alloc(arena, cap);
+  if (!out) return NULL;
+  size_t used = 0;
+  for (size_t i = 0; i < req->header_count; i++) {
+    const femu_http_header_t *h = &req->headers[i];
+    if (!named_header(h->name, "cookie")) continue;
+    const char *p = copy(arena, h->value);
+    if (!p) return NULL;
+    while (*p) {
+      p += strspn(p, " ;\t");
+      size_t n = strcspn(p, ";");
+      const char *next = p + n;
+      while (n && (p[n-1] == ' ' || p[n-1] == '\t')) n--;
+      if (n >= 10 && !memcmp(p, "__session=", 10)) {
+        if (used) { out[used++] = ';'; out[used++] = ' '; }
+        memcpy(out + used, p, n);
+        used += n;
+      }
+      p = next;
+    }
+  }
+  out[used] = 0;
+  return out;
 }
 
 static const char *cookie(request *r, const char *name) {
@@ -894,13 +998,10 @@ static void forward(request *r, const json *rule) {
   femu_slice_t original;
   if (femu_http1_get_header(r->req, "host", &original))
     req.headers[kept++] = (femu_http_header_t){femu_slice_from_cstr("x-forwarded-host"), original};
-  const char *session = cookie(r, "__session");
-  if (*session) {
-    char *value = femu_arena_alloc(r->arena, strlen(session)+11);
-    if (!value) return message(r, 500, NULL, "");
-    sprintf(value, "__session=%s", session);
-    req.headers[kept++] = (femu_http_header_t){femu_slice_from_cstr("cookie"), femu_slice_from_cstr(value)};
-  }
+  const char *sessions = femu_hosting_sessions(r->arena, r->req);
+  if (!sessions) return message(r, 500, NULL, "");
+  if (*sessions)
+    req.headers[kept++] = (femu_http_header_t){femu_slice_from_cstr("cookie"), femu_slice_from_cstr(sessions)};
   req.header_count = kept;
   femu_fn_runtime_handle_rewrite(srv->fn_rt, r->conn, &req, r->path, proxy_head);
 }

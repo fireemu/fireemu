@@ -77,6 +77,9 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt);
 
 /* A rewrite sends the edited HTTP head once. The runtime retains a copy of the original path for asynchronous replies. */
 typedef bool (*femu_fn_send_head_t)(femu_server_t *, femu_conn_t *, const char *, bool, uint16_t, femu_slice_t);
+void femu_fn_route_missing(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req,
+                           const char *path, femu_fn_send_head_t send_head, const char *type,
+                           const char *body, size_t len);
 void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_conn,
                                     const femu_http1_req_t *req, const char *path, femu_fn_send_head_t send_head);
 
