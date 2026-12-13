@@ -6,6 +6,14 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* IPv4-mapped IPv6 peers use the embedded IPv4 address, as in IpAddr::to_canonical. */
+static inline bool femu_peer_loopback(bool ipv4, bool mapped, bool ipv6_loopback, uint8_t first)
+  _ensures(return == ((ipv4 || mapped) ? first == 127 : ipv6_loopback))
+{
+  if (ipv4 || mapped) return first == 127U;
+  return ipv6_loopback;
+}
+
 /* Return a configured port's index, or the list length for a fresh candidate. */
 static inline size_t femu_control_port_match(_array uint16_t *ports, size_t count, uint16_t offered)
   _requires(count <= ports._length)

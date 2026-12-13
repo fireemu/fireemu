@@ -1087,6 +1087,12 @@ static void ms_release_control(int *fd) {
 }
 
 static FEMU_TEST_NOINLINE void test_mut_server_control_port_pick(void) {
+  for (unsigned i = 0; i <= 255U; i++) {
+    CHECK(femu_peer_loopback(true, false, false, (uint8_t)i) == (i == 127U));
+    CHECK(femu_peer_loopback(false, true, false, (uint8_t)i) == (i == 127U));
+    CHECK(!femu_peer_loopback(false, false, false, (uint8_t)i));
+  }
+  CHECK(femu_peer_loopback(false, false, true, 0U));
   FILE *table = fopen("verification/pict/control-port-pick.tsv", "r");
   char row[128], auth[16], slot[16], offer[16], port[16];
   CHECK(table && fgets(row, sizeof(row), table));

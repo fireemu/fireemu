@@ -1048,3 +1048,7 @@ The public differential test `test/differential/auth_multitenant_config.py` comp
 ### Auth password policy configuration (`auth.passwordPolicy`)
 
 PAL and CBMC verify `femu_auth_password_min_len_ok` (6..=30) and `femu_auth_password_max_len_ok` (`min_len`..=4096) in `native/io/femu_auth_password_policy.h` (`verification/cbmc/verify_auth_password_policy.c`). The public differential test `test/differential/auth_password_policy.py` compares 16 invalid configuration rejections, `config show --json`, Admin v2 `passwordPolicyConfig`, runtime `accounts:signUp` enforcement (both strict and emulator profiles), default reset, and named-session isolation across all 8 PICT rows (`verification/pict/auth-password-policy.tsv`) against Rust 0.79.3. JSON parsing, profile copying, and HTTP routing remain outside the PAL and CBMC proofs.
+
+### Firebase listener hosts and peer admission
+
+The PAL contract for `femu_peer_loopback` and the symbolic inputs of `verify_control_port_pick.c` check that IPv4 and mapped IPv4 use the first octet and native IPv6 uses the loopback predicate. The OS socket addresses, libc address conversion and classification macros, JSON parsing, listener selection, route matching and HTTP response construction remain outside this proof. The network-hosts differential suite compares Firebase host validation against Rust and checks remote refusals when the machine has a resolvable non-loopback IPv4 interface.

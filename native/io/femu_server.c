@@ -8,6 +8,7 @@
 #include "femu_auth_artifact_import.h"
 #include "femu_config_port_source.h"
 #include "femu_listener_policy.h"
+#include "femu_product_registry.h"
 #include "femu_listen_backlog.h"
 #include "femu_grpc_appcheck_context.h"
 #include "femu_storage_http_budget.h"
@@ -1837,6 +1838,14 @@ static bool is_shared_gcs_route(const femu_http1_req_t *req) {
       (req->path_raw.len > 23U && memcmp(req->path_raw.ptr, "/download/storage/v1/b/", 23U) == 0);
 }
 
+static bool refuse_remote_firestore_change(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
+  if (!c->remote_peer) return false;
+  send_http1_json(srv, c, 403U, "Forbidden",
+                  "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"this route answers loopback peers only: network.allowNonLoopbackHosts exposes the emulators, not rule loading or data clearing\"}}",
+                  req->keep_alive);
+  return true;
+}
+
 static bool is_privileged_data_route(const femu_http1_req_t *req,
                                      femu_wire_err_t pe,
                                      const femu_rest_path_t *rp) {
@@ -1975,6 +1984,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
       rp.segments[5].len > 0U && rp.segments[5].len <= 63U &&
       !femu_wire_has_strict_ctl(rp.segments[5].ptr, rp.segments[5].len) &&
       femu_slice_eq(rp.segments[6], femu_slice_from_cstr("documents"))) {
+    if (refuse_remote_firestore_change(srv, c, req)) return;
     if (!enforce_admission_or_reply(srv, c, req, false, true)) {
       return;
     }
@@ -1992,6 +2002,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
    * intercept ALL `:securityRules` requests regardless of segment length so none can ever
    * fall through, enforcing browser privileged-route + control-token admission first! */
   if (pe == FEMU_WIRE_OK && femu_slice_eq(rp.custom_method, femu_slice_from_cstr("securityRules"))) {
+    if (refuse_remote_firestore_change(srv, c, req)) return;
     if (!enforce_admission_or_reply(srv, c, req, srv->require_control_auth, true)) {
       return;
     }
@@ -2152,6 +2163,11 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
   bool ka = req->keep_alive;
   if (femu_slice_eq(req->path_raw, femu_slice_from_cstr("/internal/setRules")) &&
       !femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
+    if (c->remote_peer && femu_slice_eq(req->method, femu_slice_from_cstr("PUT"))) {
+      send_http1_json(srv, c, 403U, "Forbidden",
+                      "{\"message\":\"this route answers loopback peers only: network.allowNonLoopbackHosts exposes the emulators, not rule loading\"}", ka);
+      return;
+    }
     /* Replacing the ruleset is a privileged route: a browser caller must present the control token. */
     route_admission_t adm = check_route_admission(srv, req, srv->require_control_auth, true);
     if (adm != ADMIT_OK) {
@@ -4126,6 +4142,13 @@ static void send_host_refusal_http1(femu_server_t *srv, femu_conn_t *c, const fe
                    femu_slice_from_cstr(body), false);
 }
 
+/* The App Check exchange and JWKS are public even under the control API prefix. */
+static bool remote_control_path(femu_slice_t path) {
+  if (femu_appcheck_is_route(path)) return project_management_route(path);
+  return (path.len >= 4U && memcmp(path.ptr, "/v1/", 4U) == 0) ||
+         (path.len >= 8U && memcmp(path.ptr, "/health/", 8U) == 0);
+}
+
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
   while (c->active && !c->close_after_write && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->deferred_control && !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
@@ -4161,6 +4184,21 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
      * answer, as hyper does with a body it was not asked to read. The Functions port forwards `Origin` to the user's
      * function like the reference's (`function_origin`), whose CORS is the function's own. */
     femu_slice_t gate_origin = femu_slice_from_bytes(NULL, 0U);
+    if (c->remote_peer && c->is_control && req.headers_complete && we != FEMU_WIRE_ERR_HOST_FORBIDDEN &&
+        remote_control_path(req.path_raw)) {
+      bool whole = we == FEMU_WIRE_OK;
+      c->cors_reply = true;
+      c->cors_origin_len = 0U;
+      static const char refusal[] =
+          "{\"error\":\"this route answers loopback peers only: network.allowNonLoopbackHosts exposes the emulators, not the control API, rule loading, data clearing or App Check debug-token management\"}";
+      send_http1_slice(srv, c, 403U, "Forbidden", "application/json; charset=utf-8", NULL, 0U,
+                       femu_slice_from_cstr(refusal), whole && req.keep_alive);
+      if (!c->active) return;
+      if (!whole) break;
+      c->sent_100_continue = false;
+      consume_http1_request(c, req.consumed_bytes, is_st_head);
+      continue;
+    }
     if (req.headers_complete && !c->is_functions_port && origin_forbidden(&req, &gate_origin)) {
       bool whole = we == FEMU_WIRE_OK;
       send_http1_slice(srv, c, 403U, "Forbidden", NULL, NULL, 0U, femu_slice_from_cstr("forbidden origin"),
@@ -4490,7 +4528,8 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
   size_t quota = ops != NULL ? (ops->max_conns != 0U ? ops->max_conns : FEMU_PRODUCT_DEFAULT_MAX_CONNS)
                              : srv->shared_max_conns;
   for (size_t batch = 0U; batch < 16U; batch++) {
-    int cfd = femu_tcp_accept_nonblocking(listen_fd);
+    bool remote;
+    int cfd = femu_tcp_accept_nonblocking(listen_fd, &remote);
     if (cfd < 0) {
       break;
     }
@@ -4510,6 +4549,7 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
     memset(slot, 0, sizeof(*slot));
     slot->active = true;
     slot->fd = cfd;
+    slot->remote_peer = remote;
     slot->is_control = is_control;
     slot->is_functions_port = is_functions_port;
     slot->is_storage_port = is_storage_port;
@@ -4563,6 +4603,15 @@ static bool init_conn_pool(femu_server_t *srv, const femu_server_config_t *cfg) 
 
 /* Opens the enabled product ports after the shared ones (reference `daemon.rs` binds each product's address only
  * when the product is enabled) and makes each product's context. */
+static const char *product_host(const femu_server_config_t *cfg, size_t index) {
+  switch (index) {
+    case FEMU_PRODUCT_DATABASE: return cfg->hosts.database;
+    case FEMU_PRODUCT_PUBSUB: return cfg->hosts.pubsub;
+    case FEMU_PRODUCT_TASKS: return cfg->hosts.tasks;
+    default: return NULL;
+  }
+}
+
 static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *cfg) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     const femu_server_product_port_t *pp = &cfg->product_ports[i];
@@ -4573,7 +4622,7 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
       srv->product_ctx[i] = pp->ops->create(srv);
       if (srv->product_ctx[i] == NULL) return false;
     }
-    srv->product_listen_fd[i] = femu_tcp_listen_loopback(pp->port, &srv->bound_product_port[i]);
+    srv->product_listen_fd[i] = femu_tcp_listen_host(product_host(cfg, i), pp->port, &srv->bound_product_port[i]);
     if (srv->product_listen_fd[i] < 0 ||
         !femu_event_loop_add(&srv->loop, srv->product_listen_fd[i], FEMU_EV_READ,
                              (void *)(uintptr_t)(TAG_LISTEN_PRODUCT_BASE + i))) {
@@ -4586,6 +4635,18 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
 /* The `environment` entries of the open product ports that name a variable, each with a leading comma (reference
  * `main.rs` 3388-3398: `PUBSUB_EMULATOR_HOST` and `FIREBASE_DATABASE_EMULATOR_HOST` are a bare `host:port`).
  * `false` when a name is not `[A-Z0-9_]` (it would need escaping) or the text does not fit. */
+/* An unspecified bind address is advertised on loopback in the same address family. */
+static const char *connectable_host(const char *host, char buf[INET6_ADDRSTRLEN + 2]) {
+  if (host == NULL || !*host || strcmp(host, "0.0.0.0") == 0) return "127.0.0.1";
+  struct in6_addr ip;
+  if (inet_pton(AF_INET6, host, &ip) != 1) return host;
+  if (IN6_IS_ADDR_UNSPECIFIED(&ip)) return "[::1]";
+  char literal[INET6_ADDRSTRLEN];
+  if (inet_ntop(AF_INET6, &ip, literal, sizeof(literal)) == NULL) return "[::1]";
+  snprintf(buf, INET6_ADDRSTRLEN + 2, "[%s]", literal);
+  return buf;
+}
+
 static bool format_product_env(const femu_server_t *srv, const femu_server_config_t *cfg, char *out, size_t cap) {
   size_t len = 0U;
   out[0] = '\0';
@@ -4596,7 +4657,9 @@ static bool format_product_env(const femu_server_t *srv, const femu_server_confi
     for (const char *ch = name; *ch != '\0'; ch++) {
       if (!((*ch >= 'A' && *ch <= 'Z') || (*ch >= '0' && *ch <= '9') || *ch == '_')) return false;
     }
-    int n = snprintf(out + len, cap - len, ",\"%s\":\"127.0.0.1:%u\"", name, (unsigned)srv->bound_product_port[i]);
+    char buf[INET6_ADDRSTRLEN + 2];
+    int n = snprintf(out + len, cap - len, ",\"%s\":\"%s:%u\"", name,
+                     connectable_host(product_host(cfg, i), buf), (unsigned)srv->bound_product_port[i]);
     if (n <= 0 || (size_t)n >= cap - len) return false;
     len += (size_t)n;
   }
@@ -4791,7 +4854,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
 
   srv->auth_disabled = cfg->auth_disabled;
   if (!cfg->firestore_disabled) {
-    srv->firestore_listen_fd = femu_tcp_listen_loopback(cfg->firestore_port, &srv->bound_firestore_port);
+    srv->firestore_listen_fd = femu_tcp_listen_host(cfg->hosts.firestore, cfg->firestore_port, &srv->bound_firestore_port);
     if (srv->firestore_listen_fd < 0 ||
         !femu_event_loop_add(&srv->loop, srv->firestore_listen_fd, FEMU_EV_READ, TAG_LISTEN_FIRESTORE)) {
       femu_server_destroy(srv);
@@ -4802,9 +4865,10 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   uint16_t configured[4U + FEMU_SERVER_MAX_PRODUCT_PORTS] = {
       cfg->http_port, cfg->firestore_port, cfg->storage_port, cfg->functions_port};
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) configured[4U + i] = cfg->product_ports[i].port;
-  srv->control_listen_fd = femu_choose_control_listener(
-      cfg->auth_disabled, cfg->http_port, configured, sizeof(configured) / sizeof(configured[0]),
-      &srv->bound_http_port, femu_tcp_listen_loopback, femu_fd_close_safe);
+  srv->control_listen_fd = !cfg->auth_disabled
+      ? femu_tcp_listen_host(cfg->hosts.auth, cfg->http_port, &srv->bound_http_port)
+      : femu_choose_control_listener(true, cfg->http_port, configured, sizeof(configured) / sizeof(configured[0]),
+                                     &srv->bound_http_port, femu_tcp_listen_loopback, femu_fd_close_safe);
   if (srv->control_listen_fd < 0 ||
       !femu_event_loop_add(&srv->loop, srv->control_listen_fd, FEMU_EV_READ, TAG_LISTEN_CONTROL)) {
     femu_server_destroy(srv);
@@ -4817,7 +4881,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   }
 
   if (!cfg->storage_disabled && cfg->storage_port_enabled) {
-    srv->storage_listen_fd = femu_tcp_listen_loopback(cfg->storage_port, &srv->bound_storage_port);
+    srv->storage_listen_fd = femu_tcp_listen_host(cfg->hosts.storage, cfg->storage_port, &srv->bound_storage_port);
     if (srv->storage_listen_fd < 0 ||
         !femu_event_loop_add(&srv->loop, srv->storage_listen_fd, FEMU_EV_READ, TAG_LISTEN_STORAGE)) {
       femu_server_destroy(srv);
@@ -4827,7 +4891,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
 
   if (cfg->functions_dir != NULL && cfg->functions_dir[0] != '\0') {
     srv->functions_listen_fd =
-        femu_tcp_listen_loopback(cfg->functions_port, &srv->bound_functions_port);
+        femu_tcp_listen_host(cfg->hosts.functions, cfg->functions_port, &srv->bound_functions_port);
     if (srv->functions_listen_fd < 0 ||
         !femu_event_loop_add(
             &srv->loop, srv->functions_listen_fd, FEMU_EV_READ, TAG_LISTEN_FUNCTIONS)) {
@@ -4877,7 +4941,12 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     return false;
   }
   if (cfg->ready_file != NULL && cfg->ready_file[0] != '\0') {
-    char desc[1536 + 2 * sizeof(srv->project_id) + 64];
+    char addresses[4][INET6_ADDRSTRLEN + 2];
+    const char *control_host = connectable_host(cfg->auth_disabled ? NULL : cfg->hosts.auth, addresses[0]);
+    const char *fs_host = connectable_host(cfg->hosts.firestore, addresses[1]);
+    const char *fn_host = connectable_host(cfg->hosts.functions, addresses[2]);
+    const char *st_host = srv->bound_storage_port ? connectable_host(cfg->hosts.storage, addresses[3]) : fs_host;
+    char desc[2048 + 2 * sizeof(srv->project_id) + 64];
     char product_env[FEMU_SERVER_MAX_PRODUCT_PORTS * 96U];
     if (!format_product_env(srv, cfg, product_env, sizeof(product_env))) {
       femu_server_destroy(srv);
@@ -4887,8 +4956,8 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     if (femu_appcheck_is_served(srv->services.appcheck)) {
       unsigned port = (unsigned)srv->bound_http_port;
       int n = snprintf(appcheck_env, sizeof(appcheck_env),
-                       ",\"FIREEMU_APP_CHECK_EMULATOR_HOST\":\"127.0.0.1:%u\","
-                       "\"FIREEMU_APP_CHECK_JWKS_URL\":\"http://127.0.0.1:%u/v1/jwks\"", port, port);
+                       ",\"FIREEMU_APP_CHECK_EMULATOR_HOST\":\"%s:%u\","
+                       "\"FIREEMU_APP_CHECK_JWKS_URL\":\"http://%s:%u/v1/jwks\"", control_host, port, control_host, port);
       if (n <= 0 || (size_t)n >= sizeof(appcheck_env)) {
         femu_server_destroy(srv);
         return false;
@@ -4902,26 +4971,26 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     if (srv->storage_capability_published) {
       (void)snprintf(st_userinfo, sizeof(st_userinfo), "fireemu:%s@", srv->storage_capability);
     }
-    char storage_env[192] = "";
+    char storage_env[256] = "";
     if (!cfg->storage_disabled) {
       int n = snprintf(storage_env, sizeof(storage_env),
-                       ",\"FIREBASE_STORAGE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-                       "\"STORAGE_EMULATOR_HOST\":\"http://%s127.0.0.1:%u\"", st_port, st_userinfo, st_port);
+                       ",\"FIREBASE_STORAGE_EMULATOR_HOST\":\"%s:%u\","
+                       "\"STORAGE_EMULATOR_HOST\":\"http://%s%s:%u\"", st_host, st_port, st_userinfo, st_host, st_port);
       if (n <= 0 || (size_t)n >= sizeof(storage_env)) {
         femu_server_destroy(srv);
         return false;
       }
     }
-    char firestore_env[112] = "", auth_env[64] = "", functions_env[64] = "", functions_url[64] = "";
+    char firestore_env[208] = "", auth_env[112] = "", functions_env[112] = "", functions_url[112] = "";
     unsigned fs = (unsigned)srv->bound_firestore_port;
     unsigned auth = (unsigned)femu_selected_port(srv->auth_disabled, srv->bound_http_port);
     unsigned fn = (unsigned)srv->bound_functions_port;
     int nf = fs ? snprintf(firestore_env, sizeof(firestore_env),
-                           ",\"FIRESTORE_EMULATOR_HOST\":\"127.0.0.1:%u\","
-                           "\"FIREBASE_FIRESTORE_EMULATOR_ADDRESS\":\"127.0.0.1:%u\"", fs, fs) : 0;
-    int na = auth ? snprintf(auth_env, sizeof(auth_env), ",\"FIREBASE_AUTH_EMULATOR_HOST\":\"127.0.0.1:%u\"", auth) : 0;
-    int ne = fn ? snprintf(functions_env, sizeof(functions_env), ",\"FIREEMU_FUNCTIONS_HOST\":\"127.0.0.1:%u\"", fn) : 0;
-    int nu = fn ? snprintf(functions_url, sizeof(functions_url), ",\"functionsUrl\":\"http://127.0.0.1:%u\"", fn) : 0;
+                           ",\"FIRESTORE_EMULATOR_HOST\":\"%s:%u\","
+                           "\"FIREBASE_FIRESTORE_EMULATOR_ADDRESS\":\"%s:%u\"", fs_host, fs, fs_host, fs) : 0;
+    int na = auth ? snprintf(auth_env, sizeof(auth_env), ",\"FIREBASE_AUTH_EMULATOR_HOST\":\"%s:%u\"", control_host, auth) : 0;
+    int ne = fn ? snprintf(functions_env, sizeof(functions_env), ",\"FIREEMU_FUNCTIONS_HOST\":\"%s:%u\"", fn_host, fn) : 0;
+    int nu = fn ? snprintf(functions_url, sizeof(functions_url), ",\"functionsUrl\":\"http://%s:%u\"", fn_host, fn) : 0;
     /* Each enabled product contributes a leading comma after the two project variables. */
     char env[sizeof(firestore_env) + sizeof(auth_env) + sizeof(storage_env) + sizeof(functions_env) +
              sizeof(product_env) + sizeof(appcheck_env)];
@@ -4932,10 +5001,10 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
         (size_t)ne < sizeof(functions_env) && (size_t)nu < sizeof(functions_url) && (size_t)count < sizeof(env)) {
       dn = snprintf(desc, sizeof(desc),
                     "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":null,"
-                    "\"hostingSites\":[],\"uiUrl\":null%s,\"controlUrl\":\"http://127.0.0.1:%u\","
+                    "\"hostingSites\":[],\"uiUrl\":null%s,\"controlUrl\":\"http://%s:%u\","
                     "\"controlToken\":\"%s\",\"environment\":{"
                     "\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"%s}}",
-                    (long)getpid(), srv->project_id, functions_url, (unsigned)srv->bound_http_port,
+                    (long)getpid(), srv->project_id, functions_url, control_host, (unsigned)srv->bound_http_port,
                     srv->control_token, srv->project_id, srv->project_id, env);
     }
     wipe_bytes(env, sizeof(env));

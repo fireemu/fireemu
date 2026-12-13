@@ -1,7 +1,7 @@
 /* The Realtime Database's port (fireemu-adapter-database/src/server.rs, fireemu/src/daemon.rs 395-440 and
  * database_rules.rs `credentials`): the daemon's options, and HTTP in and out around `femu_rtdb_rest_handle`.
  *
- * The port listens on loopback only, so no peer is remote. The Host and Origin guards and the body limit are the
+ * The Host and Origin guards and the body limit are the
  * product port's (femu_product_port.c). The realtime protocol (`/.ws`, `/.lp`) is answered by the interim refusal
  * until RTDB-7 serves it. */
 
@@ -537,7 +537,7 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
   if (path_is(req->path_raw, "/.ws") || path_is(req->path_raw, "/.lp")) {
     femu_rtdb_rest_pending(FEMU_RTDB_PENDING_STREAM, &response);
   } else {
-    femu_rtdb_rest_handle_observed(server->db, &request, observation.now_ms, false, &observer, &response);
+    femu_rtdb_rest_handle_observed(server->db, &request, observation.now_ms, srv->conns[conn.index].remote_peer, &observer, &response);
   }
   femu_http_header_t out[FEMU_RTDB_RESPONSE_MAX_HEADERS];
   const char *content_type = NULL;

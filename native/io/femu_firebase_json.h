@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "femu_bind_hosts.h"
 #include "femu_profile.h"
 #include "femu_firestore_admin.h"
 #include "femu_services.h"
@@ -22,8 +23,7 @@
  * - `functions`, for the source directory of the default codebase only (the entry without `codebase` or with
  *   `"default"`, else the first one).
  * - `emulators.database`, `emulators.pubsub` and `emulators.tasks` (reference `apply_firebase_json` 3991-4100, `emulator_addr` 3410):
- *   naming one enables the product, `port` sets its port. `host` must be a string and is not applied (every port
- *   of this build listens on loopback).
+ *   naming one enables the product, `port` sets its port. `host` selects a numeric bind address subject to the network policy.
  * - `emulators.auth.port`, `emulators.firestore.port` and `emulators.functions.port` override their canonical ports.
  * - `emulators.storage.port` selects the dedicated listener, including automatic allocation with port zero.
  *   An entry without a port leaves the previous choice in place. Other emulator entries are reported through `note`.
@@ -53,6 +53,7 @@ typedef struct {
 } femu_firebase_storage_entry_t;
 
 typedef struct {
+  femu_bind_hosts_t hosts;
   size_t storage_count;
   femu_firebase_storage_entry_t storage[FEMU_STORAGE_RULE_TARGETS];
   size_t database_count;
@@ -96,6 +97,8 @@ bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_fi
                                         femu_storage_targets_t *targets, char *err, size_t err_cap);
 
 /* Reads and parses the file at `path`, joining its paths to the file's directory. */
+bool femu_firebase_json_load_network(const char *path, bool allow_non_loopback, femu_firebase_json_t *out,
+                                     femu_firebase_json_note_fn_t note, void *note_ctx, char *err, size_t err_cap);
 bool femu_firebase_json_load(const char *path,
                              femu_firebase_json_t *out,
                              femu_firebase_json_note_fn_t note,

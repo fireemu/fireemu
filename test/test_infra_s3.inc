@@ -443,11 +443,15 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"emulators\":{}}"), "firebase.json", "/w", &fb,
                                  ci_collect_note, notes, err, sizeof(err)));
   CHECK(!fb.has_database && !fb.has_pubsub && notes[0] == '\0');
-  /* An entry enables the product; `port` sets the port, `host` is checked and not applied. */
+  CHECK(!femu_firebase_json_parse(
+      femu_slice_from_cstr("{\"emulators\":{\"auth\":{\"host\":\"0.0.0.0\"}}}"),
+      "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
+  CHECK(strstr(err, "only loopback hosts are accepted") != NULL);
   CHECK(femu_firebase_json_parse(
       femu_slice_from_cstr("{\"emulators\":{\"database\":{\"port\":9123,\"host\":\"127.0.0.1\"},\"pubsub\":{}}}"),
       "firebase.json", "/w", &fb, ci_collect_note, notes, err, sizeof(err)));
   CHECK(fb.has_database && fb.has_database_port && fb.database_port == 9123U);
+  CHECK(strcmp(fb.hosts.database, "127.0.0.1") == 0);
   CHECK(fb.has_pubsub && !fb.has_pubsub_port && fb.pubsub_port == 0U && notes[0] == '\0');
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"emulators\":{\"pubsub\":{\"port\":65535}}}"), "firebase.json",
                                  "/w", &fb, ci_collect_note, notes, err, sizeof(err)));

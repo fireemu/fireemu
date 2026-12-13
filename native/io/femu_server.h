@@ -9,6 +9,7 @@
 #include "femu_clock.h"
 #include "femu_scheduler_config.h"
 #include "femu_cow_btree.h"
+#include "femu_bind_hosts.h"
 #include "femu_event_loop.h"
 #include "femu_host_guard.h"
 #include "femu_services.h"
@@ -46,7 +47,7 @@ typedef struct {
   bool enabled;
   uint16_t port;                      /* `0` = OS-assigned */
   const struct femu_product_ops *ops; /* what the port serves (`femu_product_port.h`) */
-  /* The `ready.json` `environment` variable that carries the port's `127.0.0.1:<port>` (`NULL` = none). Only
+  /* The `ready.json` `environment` variable that carries the port's `host:port` (`NULL` = none). Only
    * `[A-Z0-9_]` names are written. */
   const char *ready_env;
   /* The product's own settings, handed to its `create` as `srv->product_settings[i]` (`NULL` = its defaults). The
@@ -60,6 +61,7 @@ typedef struct {
 #define FEMU_SERVER_DEFAULT_FUNCTIONS_CONCURRENCY 8U
 
 typedef struct {
+  femu_bind_hosts_t hosts;
   uint16_t http_port;        /* Control HTTP/1.1 port (`0` = OS-assigned ephemeral) */
   uint16_t firestore_port;   /* Multiplexed HTTP/1.1 REST + `h2c` gRPC port (`0` = OS-assigned) */
   const char *project_id;    /* Default `"demo-fireemu"`, `1..=63` `[a-z0-9-]` */
@@ -193,6 +195,7 @@ typedef struct {
 typedef struct {
   bool active;
   int fd;
+  bool remote_peer;
   bool is_control;
   bool is_functions_port;
   bool is_storage_port;
