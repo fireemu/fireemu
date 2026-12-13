@@ -6,6 +6,13 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* A null options field and a map with zero entries both decode to an empty map. */
+static inline bool femu_pipeline_empty_map(bool is_null, bool is_map, size_t entries)
+  _ensures(return == (is_null || (is_map && entries == 0)))
+{
+  return is_null || (is_map && entries == 0U);
+}
+
 /* The reference normalizes in sorted key order, skipping nulls. The snake_case alias sorts last. */
 static inline uint32_t femu_pipeline_option_spelling(bool json, bool proto)
   _ensures((return == 2) == proto)
@@ -26,6 +33,28 @@ static inline uint32_t femu_pipeline_option_error(bool database_matches, bool tr
   if (!database_matches) return 1U;
   if (transaction) return 2U;
   return commit ? 3U : 0U;
+}
+
+/* Decide whether to announce, commit or release a transaction after evaluating the answer. */
+static inline uint32_t femu_pipeline_transaction_action(bool owned, bool commit, bool ready)
+  _ensures((return == 0) == (!owned && (!ready || !commit)))
+  _ensures((return == 1) == (owned && ready && !commit))
+  _ensures((return == 2) == (ready && commit))
+  _ensures((return == 3) == (owned && !ready))
+{
+  if (!ready) return owned ? 3U : 0U;
+  if (commit) return 2U;
+  return owned ? 1U : 0U;
+}
+
+/* Until the first successful pull, a producer owns an unannounced transaction. */
+static inline uint32_t femu_pipeline_stream_action(bool owned, bool emitted, bool dropping)
+  _ensures((return == 0) == (!owned || emitted))
+  _ensures((return == 1) == (owned && !emitted && !dropping))
+  _ensures((return == 2) == (owned && !emitted && dropping))
+{
+  if (!owned || emitted) return 0U;
+  return dropping ? 2U : 1U;
 }
 
 /* A recorded wire error carries BadRequest details only in the strict profile. */

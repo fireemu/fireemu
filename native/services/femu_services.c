@@ -396,6 +396,7 @@ struct femu_fs_timeline {
   femu_slice_t database;
   bool has_commit;
   bool has_read;
+  uint64_t generation;
   uint64_t wc_version;
   femu_i128_t commit_ns;
   femu_i128_t read_ns;
@@ -409,6 +410,12 @@ static femu_fs_timeline_t *fs_timeline_lookup(const femu_services_t *svc, femu_s
     if (femu_slice_eq(item->project, project) && femu_slice_eq(item->database, database)) return item;
   }
   return NULL;
+}
+
+/* A named replacement retires only the affected timelines. A restored timeline starts a new generation even when its version is unchanged. */
+static uint64_t fs_database_generation(const femu_services_t *svc, femu_slice_t project, femu_slice_t database) {
+  const femu_fs_timeline_t *item = fs_timeline_lookup(svc, project, database);
+  return item ? item->generation : svc->db_incarnation;
 }
 
 static femu_fs_timeline_t *fs_timeline_alloc(femu_slice_t project, femu_slice_t database) {
@@ -428,6 +435,7 @@ static femu_fs_timeline_t *fs_timeline_get(femu_services_t *svc, femu_slice_t pr
   if (item != NULL) return item;
   item = fs_timeline_alloc(project, database);
   if (item != NULL) {
+    item->generation = svc->db_incarnation;
     item->next = svc->fs_timelines;
     svc->fs_timelines = item;
   }
@@ -479,6 +487,7 @@ static femu_fs_timeline_t *fs_timeline_prepare_commit(femu_services_t *svc,
     fs_timeline_add_history(item, svc->firestore_store, baseline);
   }
   if (fresh) {
+    item->generation = svc->db_incarnation;
     item->next = svc->fs_timelines;
     svc->fs_timelines = item;
   }
@@ -582,6 +591,7 @@ void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project,
   while (list != NULL) {
     femu_fs_timeline_t *next = list->next;
     if (fs_timeline_in_scope(svc, list, project)) {
+      list->generation = svc->db_incarnation;
       list->next = svc->fs_timelines;
       svc->fs_timelines = list;
     } else {
@@ -1036,13 +1046,16 @@ bool femu_services_reset_all(femu_services_t *svc) {
 static void bump_database_incarnation(femu_services_t *svc) {
   svc->db_incarnation++;
   svc->mutation_seq++;
-  tx_clear_all(svc);
 }
 
 void femu_services_bump_incarnation(femu_services_t *svc) {
   if (svc == NULL) return;
   svc->stream_epoch++;
   bump_database_incarnation(svc);
+  for (femu_fs_timeline_t *item = svc->fs_timelines; item; item = item->next) {
+    item->generation = svc->db_incarnation;
+  }
+  tx_clear_all(svc);
 }
 
 /* Microsecond-aligned monotonic commit timestamp (`store.rs:5387-5396`), strictly advancing
@@ -8762,13 +8775,20 @@ static uint64_t tx_compute_db_hash64(femu_slice_t proj, femu_slice_t db) {
   return femu_tx_unpack_u64_be(dig);
 }
 
+static uint64_t tx_project_hash(femu_slice_t project) {
+  uint8_t digest[32];
+  femu_sha256(project, digest);
+  return femu_tx_unpack_u64_be(digest);
+}
+
 static void tx_mint_token(const femu_services_t *svc,
+                          uint64_t generation,
                           uint64_t tx_id,
                           uint64_t db_hash64,
                           uint8_t out_tok[FEMU_TX_TOKEN_BYTES]) {
   femu_tx_pack_u64_be(out_tok, tx_id);
   femu_tx_pack_u64_be(out_tok + 8U, db_hash64);
-  femu_tx_pack_u64_be(out_tok + 16U, svc->db_incarnation);
+  femu_tx_pack_u64_be(out_tok + 16U, generation);
   uint8_t mac[32];
   femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(out_tok, 24U), mac);
   memcpy(out_tok + 24U, mac, 8U);
@@ -8795,7 +8815,7 @@ static femu_svc_err_t tx_verify_token_header(femu_services_t *svc,
   if (tx_id == 0ULL || tok_dbh != exp_dbh) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
-  if (!femu_tx_incarnation_matches(tok_inc, svc->db_incarnation)) {
+  if (!femu_tx_incarnation_matches(tok_inc, fs_database_generation(svc, proj, db))) {
     return FEMU_SVC_ERR_ABORTED;
   }
   *out_tx_id = tx_id;
@@ -9125,13 +9145,16 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
     }
   }
 
+  const femu_fs_timeline_t *timeline = fs_timeline_get(svc, proj, db);
+  if (timeline == NULL) return FEMU_SVC_ERR_OOM;
   tx_slot_clear(slot);
   uint64_t tx_id = svc->next_tx_id++;
   uint64_t db_hash = tx_compute_db_hash64(proj, db);
   slot->state = is_read_only ? FEMU_TX_SLOT_ACTIVE_RO : FEMU_TX_SLOT_ACTIVE_RW;
   slot->tx_id = tx_id;
   slot->db_hash64 = db_hash;
-  slot->incarnation = svc->db_incarnation;
+  slot->project_hash64 = tx_project_hash(proj);
+  slot->incarnation = timeline->generation;
   slot->created_ns = now;
   slot->last_used_ns = now;
   if (is_read_only) {
@@ -9139,7 +9162,7 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
     slot->pinned_read_ns = ro_ns;
     slot->snapshot_pinned = true;
   }
-  tx_mint_token(svc, tx_id, db_hash, out_tok);
+  tx_mint_token(svc, slot->incarnation, tx_id, db_hash, out_tok);
   return FEMU_SVC_OK;
 }
 
@@ -10644,9 +10667,10 @@ static bool pb_parse_array_value_msg(femu_slice_t pb, femu_arena_t *arena, femu_
 
 /* The session a token belongs to: one issued before a reset or a wipe names another listing
  * (the reference's epoch and database generation). */
-static uint64_t fs_fnv1a_session(uint64_t h, const femu_services_t *svc) {
+static uint64_t fs_fnv1a_session(uint64_t h, const femu_services_t *svc, femu_slice_t proj, femu_slice_t db) {
+  uint64_t generation = fs_database_generation(svc, proj, db);
   uint8_t gen[8];
-  for (size_t i = 0U; i < 8U; i++) gen[i] = (uint8_t)(svc->db_incarnation >> (8U * i));
+  for (size_t i = 0U; i < 8U; i++) gen[i] = (uint8_t)(generation >> (8U * i));
   return fs_fnv1a(h, femu_slice_from_bytes(gen, sizeof(gen)));
 }
 
@@ -11012,7 +11036,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
 
   /* The listing a token belongs to: parent, collection, mask, order, `showMissing` and session. */
   uint64_t identity = fs_fnv1a(0xCBF29CE484222325ULL, femu_slice_from_cstr("ListDocuments"));
-  identity = fs_fnv1a_session(identity, svc);
+  identity = fs_fnv1a_session(identity, svc, proj, db);
   identity = fs_fnv1a(identity, proj);
   identity = fs_fnv1a(identity, db);
   identity = fs_fnv1a(identity, parent_rel);
@@ -11572,7 +11596,7 @@ static bool fs_owner_only_refuses(const femu_services_t *svc, bool admin_bypass)
  * database and session, which the reference continues under another parent. */
 static uint64_t fs_collection_ids_identity(const femu_services_t *svc, femu_slice_t proj, femu_slice_t db) {
   uint64_t identity = fs_fnv1a(0xCBF29CE484222325ULL, femu_slice_from_cstr("ListCollectionIds"));
-  identity = fs_fnv1a_session(identity, svc);
+  identity = fs_fnv1a_session(identity, svc, proj, db);
   return fs_fnv1a(fs_fnv1a(identity, proj), db);
 }
 
@@ -11873,7 +11897,7 @@ static uint64_t fs_partition_fingerprint(const femu_services_t *svc,
   h = fs_fnv1a(h, db);
   h = fs_fnv1a(h, collection_id);
   h = fs_fnv1a(h, femu_slice_from_bytes((const uint8_t *)nums, n > 0 ? (size_t)n : 0U));
-  return fs_fnv1a_session(h, svc);
+  return fs_fnv1a_session(h, svc, proj, db);
 }
 
 static uint64_t fs_partition_token_bound(uint64_t fingerprint, uint64_t version) {
@@ -14273,6 +14297,8 @@ static bool fs_is_streaming_custom_method(femu_slice_t m) {
          femu_slice_eq(m, femu_slice_from_cstr("runAggregationQuery"));
 }
 
+static femu_svc_err_t fs_admit_database(femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_arena_t *arena);
+
 /* Pipeline execution uses the Firestore decoder and store helpers defined above. */
 #include "femu_pipeline_exec.inc"
 
@@ -14643,6 +14669,14 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                             out_status, out_reason, out_content_type, out_body)) {
       return true; /* App Check denied the request before Security Rules and any effect */
     }
+    /* Enterprise pipelines validate the request before admitting the database for the read. */
+    if (svc->profile.firestore_enterprise && rp.segment_count == 6U &&
+        femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
+        femu_slice_eq(rp.custom_method, femu_slice_from_cstr("executePipeline"))) {
+      return fs_pipeline_collection(svc, proj, db, req->body, &auth, admin_bypass, now, arena,
+                                    out_status, out_reason, out_content_type, out_body, NULL);
+    }
+
     bool collection_route = rp.custom_method.len == 0U && rp.segment_count % 2U == 1U;
     bool defer_database = collection_route && femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
                           fs_database_id_is_valid(db);
@@ -14662,13 +14696,6 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
       }
       return reply_svc_err(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
-    }
-
-    if (svc->profile.firestore_enterprise && rp.segment_count == 6U &&
-        femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
-        femu_slice_eq(rp.custom_method, femu_slice_from_cstr("executePipeline"))) {
-      return fs_pipeline_collection(svc, proj, db, req->body, &auth, admin_bypass, now, arena,
-                                    out_status, out_reason, out_content_type, out_body, NULL);
     }
 
     /* 5.0. `:beginTransaction` & `:rollback` */
@@ -18411,6 +18438,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     femu_svc_err_t re = tx_rollback(svc, proj, db, tx_tok, now);
     if (re != FEMU_SVC_OK) {
       *out_grpc_status = svc_err_to_grpc_code(svc, re, out_grpc_msg);
+      if (re == FEMU_SVC_ERR_ABORTED) *out_grpc_msg = fs_err_text(svc, re, *out_grpc_msg);
       return true;
     }
     svc_buf_t wire;
@@ -19679,6 +19707,8 @@ typedef struct {
   bool has_q_arena;
   femu_arena_t q_arena;
   femu_structured_query_t sq;
+  uint64_t tag_generation;
+  uint8_t target_identity[8];
   uint8_t target_tag8[8];
   bool replay;
   listen_doc_snap_t *view;
@@ -19691,6 +19721,7 @@ struct femu_grpc_listen_stream {
   femu_grpc_appcheck_context_t *appcheck;
   bool webchannel;
   bool id_refused;
+  uint8_t wc_database_identity[8];
   uint8_t wc_database_tag[8];
   uint64_t wc_seen_version;
   bool bound_db;
@@ -19808,6 +19839,11 @@ static void detach_listeners(femu_services_t *svc) {
 /* Keep the reset on each existing target until the transport can drain it. A target added during backpressure already sees the replacement. */
 void femu_services_replace_project(femu_services_t *svc, femu_slice_t project) {
   bump_database_incarnation(svc);
+  uint64_t owner = tx_project_hash(project);
+  for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
+    femu_tx_entry_t *tx = &svc->txs[i];
+    if (femu_tx_replaced(tx->state != FEMU_TX_SLOT_FREE, tx->project_hash64, owner)) tx_slot_clear(tx);
+  }
   for (femu_grpc_listen_stream_t *ls = svc->listeners; ls; ls = ls->next) {
     if (!ls->bound_db || ls->project_id_len != project.len || memcmp(ls->project_id, project.ptr, project.len) != 0) continue;
     for (size_t i = 0U; i < ls->target_capacity; i++) {
@@ -20084,18 +20120,34 @@ static femu_svc_err_t eval_listen_target_view(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
-static femu_svc_err_t listen_snapshot(femu_services_t *svc, const femu_grpc_listen_stream_t *ls,
+static void listen_bind_tag(uint64_t generation, const uint8_t identity[8], uint8_t tag[8]) {
+  uint8_t input[16], digest[32];
+  femu_tx_pack_u64_be(input, generation);
+  memcpy(input + 8U, identity, 8U);
+  femu_sha256(femu_slice_from_bytes(input, sizeof(input)), digest);
+  memcpy(tag, digest, 8U);
+}
+
+static femu_svc_err_t listen_snapshot(femu_services_t *svc, femu_grpc_listen_stream_t *ls,
                                       femu_i128_t now, uint64_t *version, femu_i128_t *read_ns) {
   femu_slice_t project = femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len);
   femu_slice_t database = femu_slice_from_bytes((const uint8_t *)ls->database_id, ls->database_id_len);
+  const femu_fs_timeline_t *timeline = fs_timeline_get(svc, project, database);
+  if (timeline == NULL) return FEMU_SVC_ERR_OOM;
+  *version = timeline->wc_version;
+  if (ls->webchannel) listen_bind_tag(timeline->generation, ls->wc_database_identity, ls->wc_database_tag);
+  for (size_t i = 0U; i < ls->target_capacity; i++) {
+    listen_target_t *t = &ls->targets[i];
+    if (t->active && t->tag_generation != timeline->generation) {
+      listen_bind_tag(timeline->generation, t->target_identity, t->target_tag8);
+      t->tag_generation = timeline->generation;
+    }
+  }
   if (ls->webchannel) {
     /* A WebChannel snapshot reads the database clock without advancing the next commit's floor. */
-    const femu_fs_timeline_t *timeline = fs_timeline_lookup(svc, project, database);
-    *version = timeline ? timeline->wc_version : 0U;
     *read_ns = fs_timeline_now(timeline, now);
     return FEMU_SVC_OK;
   }
-  *version = svc->mutation_seq;
   return observe_firestore_read_ns(svc, project, database, now, read_ns);
 }
 
@@ -20707,11 +20759,10 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     slot->view = snaps;
     slot->view_count = dcnt;
 
-    /* Bind 16-byte `resume_token` (`[8B mutation_seq][8B SHA256(incarnation, proj, db, target)]`)
-     * so a token from Query A or Database A never skips initial sync for Query B or Database B! */
+    /* Keep the target identity independent of the database generation so live targets can rebind on replay. */
     {
       uint8_t pre[32];
-      femu_tx_pack_u64_be(pre, svc->db_incarnation);
+      femu_tx_pack_u64_be(pre, svc->stream_epoch);
       uint32_t pl = (uint32_t)ls->project_id_len, dl = (uint32_t)ls->database_id_len;
       pre[8] = (uint8_t)(pl >> 24U);
       pre[9] = (uint8_t)(pl >> 16U);
@@ -20740,13 +20791,13 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
         /* A reserved discriminator keeps global and document scopes distinct. */
         tbuf[16] = 2U;
         femu_sha256(femu_slice_from_bytes(tbuf, tot - raw_t.len), db_hash);
-        memcpy(ls->wc_database_tag, db_hash, sizeof(ls->wc_database_tag));
+        memcpy(ls->wc_database_identity, db_hash, sizeof(ls->wc_database_identity));
         tbuf[16] = pre[16];
       }
       if (raw_t.len > 0U) memcpy(tbuf + 17U + ls->project_id_len + ls->database_id_len, raw_t.ptr, raw_t.len);
       uint8_t thash[32];
       femu_sha256(femu_slice_from_bytes(tbuf, tot), thash);
-      memcpy(slot->target_tag8, thash, 8U);
+      memcpy(slot->target_identity, thash, 8U);
     }
 
     femu_i128_t read_ns;
@@ -20769,11 +20820,13 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     femu_timestamp_t resume_time = read_ts;
     bool skip_all_initial = false;
     bool emit_reset_first = false;
-    if (ls->webchannel) {
-      bool strict = svc->profile.enforce_limits;
+    bool strict = svc->profile.enforce_limits;
+    if (ls->webchannel || (has_dt && has_resume_tok)) {
       if (resume_tok_sl.ptr != NULL) {
-        bool valid = wc_listen_token_matches(svc, resume_tok_sl, ls->wc_database_tag) ||
-            (!strict && wc_listen_token_matches(svc, resume_tok_sl, slot->target_tag8));
+        bool valid = ls->webchannel
+                         ? wc_listen_token_matches(svc, resume_tok_sl, ls->wc_database_tag) ||
+                               (!strict && wc_listen_token_matches(svc, resume_tok_sl, slot->target_tag8))
+                         : resume_tok_sl.len == 16U && memcmp(resume_tok_sl.ptr + 8U, slot->target_tag8, 8U) == 0;
         uint64_t version = valid ? femu_tx_unpack_u64_be(resume_tok_sl.ptr) : 0U;
         uint32_t action = femu_wc_resume_action(valid, strict && has_resume_tok, version, snapshot_version);
         if (action == FEMU_WC_RESUME_REFUSE) {
@@ -20792,12 +20845,14 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
         }
         skip_all_initial = action == FEMU_WC_RESUME_ACCEPT;
         emit_reset_first = action == FEMU_WC_RESUME_RESET;
-        if (skip_all_initial && strict) {
+        if (ls->webchannel && skip_all_initial && strict) {
           uint64_t seconds = femu_tx_unpack_u64_be(resume_tok_sl.ptr + 8U);
           resume_time.seconds = seconds <= INT64_MAX ? (int64_t)seconds : -1 - (int64_t)(UINT64_MAX - seconds);
           resume_time.nanos = (int32_t)femu_tx_unpack_u64_be(resume_tok_sl.ptr + 16U);
         }
       }
+    }
+    if (ls->webchannel) {
       if (!wc_listen_token_issue(svc, snapshot_version, ls->wc_database_tag, read_ts, wc_global_buf) ||
           (!strict && !wc_listen_token_issue(svc, snapshot_version, slot->target_tag8, read_ts, wc_current_buf))) {
         listen_target_clear(slot);
@@ -20809,9 +20864,9 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
       ls->wc_seen_version = snapshot_version;
       global_token = femu_slice_from_bytes(wc_global_buf, sizeof(wc_global_buf));
       current_token = strict ? global_token : femu_slice_from_bytes(wc_current_buf, sizeof(wc_current_buf));
-    } else if (has_resume_tok) {
+    } else if (!has_dt && has_resume_tok) {
       if (resume_tok_sl.len == 16U &&
-          femu_tx_unpack_u64_be(resume_tok_sl.ptr) == svc->mutation_seq &&
+          femu_tx_unpack_u64_be(resume_tok_sl.ptr) == snapshot_version &&
           memcmp(resume_tok_sl.ptr + 8U, slot->target_tag8, 8U) == 0) {
         skip_all_initial = true;
       } else {
@@ -20828,7 +20883,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
       ok_frames = encode_listen_target_change_frame(
           &wire, arena, 4U /* RESET */, &tid, 1U, false, 0U, NULL, femu_slice_from_bytes(NULL, 0U), false, read_ts);
     }
-    if (ok_frames && ls->webchannel && skip_all_initial) {
+    if (ok_frames && (ls->webchannel || has_dt) && skip_all_initial) {
       femu_slice_t origin = svc->profile.enforce_limits ? resume_tok_sl : global_token;
       ok_frames = encode_listen_target_change_frame(
           &wire, arena, 0U /* NO_CHANGE */, NULL, 0U, false, 0U, NULL, origin, true, resume_time);
@@ -20838,7 +20893,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
         ok_frames = encode_listen_doc_change_frame(&wire, arena, &docs[i], &tid, 1U, NULL, 0U);
       }
     }
-    if (ok_frames && !ls->webchannel && (has_resume_tok || has_resume_rt)) {
+    if (ok_frames && !ls->webchannel && !has_dt && (has_resume_tok || has_resume_rt)) {
       ok_frames = encode_listen_existence_filter_frame(&wire, arena, tid, dcnt);
     }
     if (ok_frames) {

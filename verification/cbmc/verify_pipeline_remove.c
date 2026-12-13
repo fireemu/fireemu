@@ -45,6 +45,15 @@ void proof_pipeline_remove(bool nested, bool name, size_t depth, size_t stage, s
   assert(!fs_pipeline_commit_enabled(NULL));
   assert(fs_pipeline_commit_enabled(&literal) == nested);
   assert(fs_pipeline_commit_enabled(&quoted) == name);
+  assert(femu_pipeline_empty_map(nested, name, stage) == (nested || (name && stage == 0U)));
+  bool ready = stage != 0U;
+  uint32_t stream = femu_pipeline_stream_action(nested, name, ready);
+  assert(stream == (nested && !name ? (ready ? 2U : 1U) : 0U));
+  uint32_t action = femu_pipeline_transaction_action(nested, name, ready);
+  assert((action == 1U) == (nested && !name && ready));
+  assert((action == 2U) == (name && ready));
+  assert((action == 3U) == (nested && !ready));
+  assert((action == 0U) == (!nested && !(name && ready)));
   assert(femu_pipeline_option_spelling(nested, name) == (name ? 2U : nested ? 1U : 0U));
   assert(femu_pipeline_option_error(nested, name, stage != 0U) == (!nested ? 1U : name ? 2U : stage ? 3U : 0U));
   assert(femu_pipeline_envelope_status(nested, name) == ((!nested || name) ? 400U : 501U));

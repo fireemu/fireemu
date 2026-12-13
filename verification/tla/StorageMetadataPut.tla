@@ -2,13 +2,14 @@
 VARIABLES expected, value, tagged
 vars == <<expected, value, tagged>>
 
-Fields == {"contentDisposition", "cacheControl"}
+Fields == {"contentDisposition", "cacheControl", "contentEncoding", "contentLanguage"}
 Members == {"omitted", "null", "boolean", "empty", "text"}
 
+\* Both upload protocols store absent, explicitly empty and nonempty headers independently.
 Init ==
-  /\ expected = [f \in Fields |-> "absent"]
-  /\ value = [f \in Fields |-> "empty"]
-  /\ tagged = [f \in Fields |-> FALSE]
+  /\ expected \in [Fields -> {"absent", "empty", "text"}]
+  /\ value = [f \in Fields |-> IF expected[f] = "text" THEN "text" ELSE "empty"]
+  /\ tagged = [f \in Fields |-> expected[f] = "empty"]
 
 Update(method, doc) ==
   /\ expected' = [f \in Fields |->

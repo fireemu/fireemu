@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Selector: newDefault, newRO, newRW, newOld, existingRW, existingOld, readTime, past, future, invalid, empty, none
+Commit: manual, auto
+Source: items, missing, large
+IF [Source] = "large" THEN [Selector] IN {"newDefault","newRW","existingRW"};

@@ -1,7 +1,9 @@
 import argparse, csv, json, pathlib, random, subprocess, tempfile, time, urllib.request, urllib.error
 
+import firestore_enterprise_pipeline_options as options
 import firestore_enterprise_pipeline_remove as removal
 import firestore_enterprise_pipeline_sort as sorting
+import firestore_enterprise_pipeline_transactions as transactions
 
 parser = argparse.ArgumentParser(description="Compare Enterprise REST pipeline behavior with the Rust reference.")
 parser.add_argument("native", type=pathlib.Path)
@@ -67,8 +69,29 @@ def case(binary, profile):
                         valid = {key: {"pipeline": {"stages": [collection]}}}
                         empty_pipeline = {"pipeline": {"stages": []}}
                         fault = row["Fault"]
+                        def stage_options(options):
+                            return {key: {"pipeline": {"stages": [{**collection, "options": options}]}}}
+
+                        stamp_key = "read_time" if proto else "readTime"
+                        bad_time = "2026-99-99T00:00:00Z"
                         body = {
                             "none": valid,
+                            "secondStage": {key: {"pipeline": {"stages": [collection, {**limit, "options": {"k": 3}}]}}},
+                            "timestampOption": stage_options({"k": {"timestampValue": bad_time}}),
+                            "unknownProject": valid, "missingDbEmpty": {key: empty_pipeline},
+                            "nullStructured": {key: {**valid[key], "options": None}},
+                            "nullStage": stage_options(None),
+                            "stageEntry": stage_options({"k": 3}),
+                            "stageEmpty": stage_options({"k": {}}),
+                            "nested": {key: {**valid[key], "options": {"k": {"mapValue": {"fields": {"x": 3}}}}}},
+                            "nestedArray": stage_options({"k": {"arrayValue": {"values": [{}]}}}),
+                            "badInteger": {key: {**valid[key], "options": {"k": {"integerValue": "bad"}}}},
+                            "commitText": {**valid, "auto_commit_transaction" if proto else "autoCommitTransaction": "true"},
+                            "badTime": {**valid, stamp_key: bad_time},
+                            "badTimeEmpty": {key: empty_pipeline, stamp_key: bad_time},
+                            "badTransaction": {**valid, "transaction": "!!!"},
+                            "badTransactionEmpty": {key: empty_pipeline, "transaction": "!!!"},
+                            "missingDb": valid, "invalidDb": valid, "missingDbMalformed": {key: {"pipeline": 3}},
                             "nul": {key: empty_pipeline, "a\0b": 1, "zz": 2},
                             "array": [], "number": 3, "null": None,
                             "stage": {key: {"pipeline": {"stages": [3]}}},
@@ -79,7 +102,13 @@ def case(binary, profile):
                             "recorded": {**valid, "bogus": 1},
                             "read": {key: empty_pipeline, "read_time" if proto else "readTime": "2026-01-01T00:00:00Z"},
                         }[fault]
-                        result["diagnostic_" + fault] = request(host, "POST", path + ":executePipeline", body)
+                        database = "missing" if fault.startswith("missingDb") else "BAD" if fault == "invalidDb" else "(default)"
+                        target = path.replace("(default)", database) + ":executePipeline"
+                        if fault == "unknownProject":
+                            target = target.replace("demo-pipeline", "other-project")
+                        label = f"diagnostic_{row['Spelling']}_{fault}"
+                        assert label not in result, row
+                        result[label] = request(host, "POST", target, body)
                 option_values = diagnostics.with_name("enterprise-pipeline-option-values.tsv")
                 with option_values.open() as handle:
                     for row in csv.DictReader(handle, delimiter="\t"):
@@ -122,6 +151,8 @@ def case(binary, profile):
                         # Keep repeated keys intact through the HTTP transport.
                         raw = "{" + ",".join(json.dumps(k) + ":" + json.dumps(v) for k, v in members) + "}"
                         result["option_values_" + "_".join(row.values())] = request(host, "POST", path + ":executePipeline", raw.encode())
+                result.update(options.compare(request, host, path, profile))
+                result.update(transactions.compare(request, host, path, profile))
                 original = run([])
                 table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-envelope.tsv"
                 with table.open() as handle:
@@ -224,14 +255,14 @@ def case(binary, profile):
                     assert code == 200, (binary, code)
                 offset = {"name": "offset", "args": [{"integerValue": "1"}]}
                 project = {"name": "select", "args": [{"mapValue": {"fields": {"v": {"fieldReferenceValue": "v"}}}}]}
+                def argument(name, direction):
+                    fields = {"direction": {"stringValue": direction}, "expression": {"fieldReferenceValue": name}}
+                    return {"mapValue": {"fields": fields}}
                 table = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-sort-name.tsv"
                 with table.open() as handle:
                     for row in csv.DictReader(handle, delimiter="\t"):
                         if row["Profile"] != profile:
                             continue
-                        def argument(name, direction):
-                            fields = {"direction": {"stringValue": direction}, "expression": {"fieldReferenceValue": name}}
-                            return {"mapValue": {"fields": fields}}
                         ordering = {"name": "sort", "args": [argument(*key) for key in sorting.keys(row)]}
                         plans = {"full": [ordering], "window": [offset, ordering, limit], "after": [ordering, offset],
                                  "projected": [project, ordering], "projectLast": [ordering, project],
@@ -239,6 +270,21 @@ def case(binary, profile):
                         status, body = run(plans[row["Plan"]])
                         assert status == 200, (binary, row, status, body)
                         result["_".join(row.values())] = body
+                for name, n in [("a", 2), ("b", 1), ("aa", 4), ("z", 3)]:
+                    doc = sorting.document(n)
+                    doc["fields"]["src"] = {"mapValue": {"fields": {"k": {"integerValue": str(n)}}}}
+                    code, _ = request(host, "PATCH", path + "/items/" + name, doc)
+                    assert code == 200, (binary, code)
+                result.update(sorting.projected_cases(run, profile, argument, badsort, table.with_name("enterprise-pipeline-projected.tsv")))
+                rng = random.Random(689)
+                for n in range(5, 13):
+                    doc = sorting.document(n)
+                    if n % 3:
+                        doc["fields"]["src"] = {"mapValue": {"fields": {"k": {"integerValue": str(rng.randrange(-2, 3))}}}}
+                    code, _ = request(host, "PATCH", path + "/items/r" + str(n), doc)
+                    assert code == 200, (binary, code)
+                cases = sorting.projected_cases(run, profile, argument, badsort, table.with_name("enterprise-pipeline-projected.tsv"))
+                result.update({"random_" + key: value for key, value in cases.items()})
                 return result
             offsets = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-offset.tsv"
             with offsets.open() as handle:

@@ -12,4 +12,10 @@ static inline bool femu_listen_skip_refresh(bool webchannel, bool replaced, uint
   return webchannel && !replaced && seen == current;
 }
 
+static inline bool femu_tx_replaced(bool occupied, uint64_t owner, uint64_t replaced)
+  _ensures(return == (occupied && owner == replaced))
+{
+  return occupied && owner == replaced;
+}
+
 #endif

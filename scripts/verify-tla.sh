@@ -260,6 +260,8 @@ schedule_tlc_violation StorageEntryPages early Correct
 schedule_tlc StorageGcsAclMetadata "$TLC_WORKERS_LIGHT"
 schedule_tlc StorageGcsUploadEvents "$TLC_WORKERS_LIGHT"
 schedule_tlc StorageMetadataPut "$TLC_WORKERS_LIGHT"
+schedule_tlc StorageSharedPut "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageSharedPut upload PreservesObject
 schedule_tlc CalendarDuration "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageGcsUploadEvents split_publish AtomicPublication
 schedule_tlc_violation StorageGcsObjectMetadata drop_empty_content MetadataAgrees
@@ -460,6 +462,10 @@ schedule_tlc FunctionsFollowing "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsFollowing ignore Frozen
 schedule_tlc FunctionsPromise "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsPromise leak Released
+schedule_tlc FirestorePipelineStream "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePipelineStream early Ownership
+schedule_tlc FirestorePipelineTransaction "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestorePipelineTransaction leak Ownership
 schedule_tlc FirestorePipelineRemove "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestorePipelineRemove delayed Equivalent
 schedule_tlc PublicRestGroups "$TLC_WORKERS_LIGHT"
@@ -898,6 +904,8 @@ schedule_tlc_violation FirestoreCommitDepth scalar DiagnosticReachable
 schedule_tlc_violation FirestoreCommitDepth partial AllOrNothing
 
 schedule_tlc NamedListen "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation NamedListen clear Isolation
+schedule_tlc_violation NamedListen stale Resumable
 schedule_tlc PictReceiptPublication "$TLC_WORKERS_LIGHT"
 schedule_tlc VerifyAllSchedule "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation VerifyAllSchedule early Joined

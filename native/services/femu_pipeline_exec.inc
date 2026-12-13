@@ -1,3 +1,4 @@
+#include "femu_pipeline_option_names.h"
 #include "femu_pipeline_remove.h"
 #include "femu_pipeline_sort_name.h"
 
@@ -16,7 +17,6 @@ typedef struct {
   femu_slice_t field;
   bool descending;
   bool name;
-  bool missing;
 } fs_pipeline_order_t;
 
 typedef struct {
@@ -55,7 +55,21 @@ static bool fs_pipeline_document_size(const femu_fs_doc_t *doc, bool selected, f
   return ok;
 }
 
+typedef struct {
+  fs_json_read_kind_t kind;
+  parsed_tx_opts_t options;
+  femu_slice_t token;
+  femu_timestamp_t stamp;
+  bool commit;
+} fs_pg_input_t;
+
 struct femu_grpc_producer {
+  /* Input is borrowed only during evaluation. Cancellation data lives until the first pull. */
+  const fs_pg_input_t *input;
+  femu_services_t *owner;
+  femu_slice_t project, database;
+  femu_i128_t opened;
+  uint8_t token[FEMU_TX_TOKEN_BYTES];
   femu_arena_t arena;
   femu_cow_btree_t view;
   femu_fs_doc_t *docs;
@@ -69,8 +83,10 @@ struct femu_grpc_producer {
 static bool fs_pipeline_empty_options(const femu_json_val_t *object, size_t required) {
   if (!object || object->kind != FEMU_JSON_OBJECT) return false;
   const femu_json_val_t *options = femu_json_object_get(object, femu_slice_from_cstr("options"));
-  return options ? options->kind == FEMU_JSON_OBJECT && options->u.object_val.count == 0U && object->u.object_val.count == required + 1U :
-                   object->u.object_val.count == required;
+  if (!options) return object->u.object_val.count == required;
+  bool map = options->kind == FEMU_JSON_OBJECT;
+  return object->u.object_val.count == required + 1U &&
+         femu_pipeline_empty_map(options->kind == FEMU_JSON_NULL, map, map ? options->u.object_val.count : 0U);
 }
 
 static bool fs_pipeline_plain_path(femu_slice_t path) {
@@ -201,6 +217,7 @@ static bool fs_pipeline_remove_field(femu_fs_doc_t *doc, femu_slice_t path, femu
 typedef struct {
   const femu_json_val_t *stages;
   size_t sort;
+  size_t select;
   bool has_removals;
 } fs_pipeline_plan_t;
 
@@ -222,6 +239,27 @@ static bool fs_pipeline_apply_removals(const fs_pipeline_plan_t *plan, bool befo
     }
   }
   return true;
+}
+
+/* Resolve every source against the original row before publishing any aliases. */
+static femu_svc_err_t fs_pipeline_project(femu_fs_doc_t *doc, const femu_json_val_t *selection, femu_arena_t *arena) {
+  femu_value_t fields = {.kind = FEMU_VAL_MAP};
+  for (size_t j = 0U; j < selection->u.object_val.count; j++) {
+    const femu_json_member_t *entry = &selection->u.object_val.members[j];
+    const femu_json_val_t *source = femu_json_object_get(entry->value, femu_slice_from_cstr("fieldReferenceValue"));
+    const femu_value_t *value = lookup_field_path(&doc->fields_map, source->u.str_val);
+    femu_slice_t segments[32];
+    size_t parts = split_field_path(entry->key, segments);
+    if (parts == 0U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    if (value != NULL) {
+      if (!map_set_path(&fields, segments, parts, value, arena)) return FEMU_SVC_ERR_OOM;
+    } else if (parts > 1U) {
+      const femu_value_t empty = {.kind = FEMU_VAL_MAP};
+      if (!map_set_path(&fields, segments, parts, &empty, arena) || !map_set_path(&fields, segments, parts, NULL, arena)) return FEMU_SVC_ERR_OOM;
+    }
+  }
+  *doc = (femu_fs_doc_t){.fields_map = fields};
+  return FEMU_SVC_OK;
 }
 
 static bool fs_pipeline_json_time(svc_buf_t *b, femu_timestamp_t ts) {
@@ -283,6 +321,85 @@ static const femu_json_val_t *fs_pipeline_member(const femu_json_val_t *object, 
   }
 }
 
+/* The transcoder leaves the shape of each Value map entry to the expression decoder.
+ * A map field name is user data, even when it happens to spell a Value discriminator. */
+static const char *fs_pipeline_value_problem(const femu_json_val_t *value, femu_arena_t *arena, bool *oom) {
+  if (value->kind != FEMU_JSON_OBJECT || value->u.object_val.count != 1U)
+    return fs_json_value_problem_ex(value, NULL, arena, oom, NULL);
+  const femu_json_val_t *stamp = fs_pipeline_member(value, "timestampValue", "timestamp_value");
+  if (stamp) return fs_json_timestamp_value_problem(arena, NULL, stamp, oom);
+  const femu_json_val_t *map = fs_pipeline_member(value, "mapValue", "map_value");
+  const femu_json_val_t *array = fs_pipeline_member(value, "arrayValue", "array_value");
+  const femu_json_val_t *items = map ? fs_pipeline_member(map, "fields", NULL) : fs_pipeline_member(array, "values", NULL);
+  if (!items || items->kind != (map ? FEMU_JSON_OBJECT : FEMU_JSON_ARRAY)) return NULL;
+  size_t count = map ? items->u.object_val.count : items->u.array_val.count;
+  for (size_t i = 0U; i < count; ++i) {
+    const femu_json_val_t *entry = map ? items->u.object_val.members[i].value : &items->u.array_val.items[i];
+    const char *error = fs_pipeline_value_problem(entry, arena, oom);
+    if (error || *oom) return error;
+  }
+  return NULL;
+}
+
+static const char *fs_pipeline_options_problem(const femu_json_val_t *object, femu_arena_t *arena, bool *oom) {
+  const femu_json_val_t *options = fs_pipeline_member(object, "options", NULL);
+  if (!options || options->kind != FEMU_JSON_OBJECT) return NULL;
+  for (size_t i = 0U; i < options->u.object_val.count; ++i) {
+    const char *error = fs_pipeline_value_problem(options->u.object_val.members[i].value, arena, oom);
+    if (error || *oom) return error;
+  }
+  return NULL;
+}
+
+/* The JSON parser sorts object keys in the same UTF-8 order as stage validation.
+ * A structured map may contain a valid index_mode alongside the offending name. */
+static const femu_json_member_t *fs_pipeline_bad_option(const femu_json_val_t *options, bool structured) {
+  if (!options || options->kind != FEMU_JSON_OBJECT) return NULL;
+  for (size_t i = 0U; i < options->u.object_val.count; ++i) {
+    const femu_json_member_t *entry = &options->u.object_val.members[i];
+    if (structured) {
+      const femu_json_val_t *text = fs_pipeline_member(entry->value, "stringValue", "string_value");
+      if (femu_pipeline_index_mode(femu_slice_eq(entry->key, femu_slice_from_cstr("index_mode")),
+                                   text && text->kind == FEMU_JSON_STRING)) continue;
+    }
+    return entry;
+  }
+  return NULL;
+}
+
+static bool fs_pipeline_option_refusal(femu_services_t *svc, femu_arena_t *arena, const femu_json_member_t *bad,
+    const femu_json_val_t *stage_name, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
+  svc_buf_t message;
+  sbuf_init(&message, arena, 128U);
+  uint32_t refusal = 0U;
+  if (stage_name) {
+    femu_slice_t stage = stage_name->u.str_val;
+    bool unsupported = femu_slice_eq(stage, femu_slice_from_cstr("sort")) ||
+                       femu_slice_eq(stage, femu_slice_from_cstr("remove_fields"));
+    refusal = femu_pipeline_stage_option_refusal(svc->profile.kind == FEMU_PROFILE_STRICT, unsupported);
+    (void)sbuf_puts(&message, refusal == 1U ? "pipeline stage " : "stage ");
+    fs_put_rust_debug_str(&message, stage);
+    if (refusal == 1U) {
+      (void)sbuf_puts(&message, " is unsupported locally");
+    } else {
+      (void)sbuf_puts(&message, ": option ");
+      fs_put_rust_debug_str(&message, bad->key);
+      (void)sbuf_puts(&message, ": no such option");
+    }
+  } else {
+    (void)sbuf_puts(&message, "pipeline option ");
+    fs_put_rust_debug_str(&message, bad->key);
+    (void)sbuf_puts(&message, " is not one of index_mode (a string)");
+  }
+  femu_slice_t text;
+  if (!sbuf_finish_arena(&message, &text))
+    return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+  if (!stage_name)
+    return fs_pipeline_invalid(svc, arena, text, femu_slice_from_cstr(""), true, status, reason, ct, out);
+  return fs_pipeline_error(svc, arena, text, femu_slice_from_cstr(""), refusal != 0U,
+                           refusal == 2U ? "; this text is not observed locally" : NULL, status, reason, ct, out);
+}
+
 /* The schema accepts exactly the native booleans and their lowercase JSON strings. */
 static bool fs_pipeline_commit_enabled(const femu_json_val_t *value) {
   if (!value) return false;
@@ -295,9 +412,53 @@ static bool parse_database_resource_name(femu_slice_t db_res, femu_slice_t *out_
 static const char kPipelineEmptyEmulator[] = "a pipeline needs at least an input stage";
 static const char kPipelineEmptyStrict[] = "a pipeline needs at least an input stage; this text is not observed locally";
 
-static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+typedef struct {
+  uint8_t minted[FEMU_TX_TOKEN_BYTES];
+  femu_slice_t token;
+  femu_tx_entry_t *entry;
+  bool owned;
+  bool commit;
+} fs_pipeline_tx_t;
+
+/* Acquire only after the full pipeline has been validated. Keep the raw token until the response is complete. */
+static femu_svc_err_t fs_pipeline_acquire(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+    const femu_json_val_t *existing, const femu_json_val_t *options, bool admin, femu_i128_t now,
+    femu_arena_t *arena, fs_pipeline_tx_t *tx, const femu_cow_btree_t **view, femu_i128_t *instant) {
+  if (existing) {
+    if (existing->kind != FEMU_JSON_STRING) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    femu_svc_err_t err = fs_decode_rest_transaction(svc, existing->u.str_val, arena, &tx->token);
+    if (err != FEMU_SVC_OK) return err;
+  } else {
+    const femu_json_val_t *ro = fs_pipeline_member(options, "readOnly", "read_only");
+    const femu_json_val_t *rw = fs_pipeline_member(options, "readWrite", "read_write");
+    const femu_json_val_t *at = fs_pipeline_member(ro, "readTime", "read_time");
+    const femu_json_val_t *retry = fs_pipeline_member(rw, "retryTransaction", "retry_transaction");
+    femu_i128_t stamp = now;
+    femu_slice_t retry_token = {0};
+    if (at && (at->kind != FEMU_JSON_STRING || femu_parse_rfc3339(at->u.str_val, &stamp, NULL) != FEMU_CLOCK_OK))
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    if (retry) {
+      if (retry->kind != FEMU_JSON_STRING) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      femu_svc_err_t err = fs_decode_rest_transaction(svc, retry->u.str_val, arena, &retry_token);
+      if (err != FEMU_SVC_OK) return err;
+    }
+    femu_svc_err_t err = tx_begin(svc, admin, ro != NULL, proj, db, rw == NULL, at != NULL, stamp, retry_token, now, tx->minted);
+    if (err != FEMU_SVC_OK) return err;
+    tx->owned = true;
+    tx->token = femu_slice_from_bytes(tx->minted, sizeof(tx->minted));
+  }
+  femu_svc_err_t err = tx_touch_for_read(svc, proj, db, tx->token, now, &tx->entry, view, instant);
+  if (err == FEMU_SVC_ERR_ABORTED) return fs_record_error(svc, err, kFsTxGone);
+  return err;
+}
+
+static femu_svc_err_t fs_pg_acquire(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+    const fs_pg_input_t *input, bool admin, femu_i128_t now, fs_pipeline_tx_t *tx,
+    const femu_cow_btree_t **view, femu_i128_t *instant);
+
+static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
     femu_slice_t body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
-    uint16_t *status, const char **reason, const char **ct, femu_slice_t *out, femu_grpc_producer_t *producer) {
+    uint16_t *status, const char **reason, const char **ct, femu_slice_t *out, femu_grpc_producer_t *producer, fs_pipeline_tx_t *tx) {
   if (fs_owner_only_refuses(svc, admin))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_PERMISSION_DENIED, arena, status, reason, ct, out);
   femu_json_val_t root;
@@ -310,21 +471,56 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   const femu_json_val_t *stages = femu_json_object_get(pipeline, femu_slice_from_cstr("stages"));
   if (fs_pipeline_wire_error(svc, arena, &root, stages, status, reason, ct, out)) return true;
   size_t stage_count = stages && stages->kind == FEMU_JSON_ARRAY ? stages->u.array_val.count : 0U;
-  const femu_json_val_t *read_time = NULL;
-  bool valid_structure = fs_pipeline_empty_options(structured, 1U) && pipeline && pipeline->kind == FEMU_JSON_OBJECT &&
+  const femu_json_val_t *read_time = NULL, *existing = NULL, *options_tx = NULL;
+  const femu_json_val_t *options = fs_pipeline_member(structured, "options", NULL);
+  bool has_options = !producer && options && options->kind == FEMU_JSON_OBJECT && options->u.object_val.count > 0U;
+  bool valid_structure = (has_options || fs_pipeline_empty_options(structured, 1U)) && pipeline && pipeline->kind == FEMU_JSON_OBJECT &&
                          pipeline->u.object_val.count == (stages ? 1U : 0U) &&
                          (!stages || stages->kind == FEMU_JSON_ARRAY || stages->kind == FEMU_JSON_NULL);
-  if (!valid_structure || root.u.object_val.count != 1U) {
+  bool oom = false;
+  const char *problem = NULL;
+  for (size_t i = 0U; i < stage_count && !problem && !oom; ++i)
+    problem = fs_pipeline_options_problem(&stages->u.array_val.items[i], arena, &oom);
+  if (!problem && !oom) problem = fs_pipeline_options_problem(structured, arena, &oom);
+  if (oom) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+  bool invalid_database = !producer && !fs_database_id_is_valid(db);
+  if (has_options || problem || !valid_structure || root.u.object_val.count != 1U || invalid_database) {
     const femu_json_val_t *database = fs_pipeline_member(&root, "database", NULL);
     const femu_json_val_t *commit = fs_pipeline_member(&root, "autoCommitTransaction", "auto_commit_transaction");
-    bool transaction = fs_pipeline_member(&root, "transaction", NULL) ||
-                       fs_pipeline_member(&root, "newTransaction", "new_transaction");
+    existing = fs_pipeline_member(&root, "transaction", NULL);
+    options_tx = fs_pipeline_member(&root, "newTransaction", "new_transaction");
+    tx->commit = fs_pipeline_commit_enabled(commit);
     read_time = fs_pipeline_member(&root, "readTime", "read_time");
     femu_slice_t project_id, database_id;
     bool matches = !database || (database->kind == FEMU_JSON_STRING &&
         parse_database_resource_name(database->u.str_val, &project_id, &database_id) &&
         femu_slice_eq(project_id, proj) && femu_slice_eq(database_id, db));
-    switch (femu_pipeline_option_error(matches, transaction, fs_pipeline_commit_enabled(commit))) {
+    if (matches && !producer) {
+      if (!problem && existing && existing->kind == FEMU_JSON_STRING && !femu_fs_create_bytes_valid(existing->u.str_val))
+        problem = "invalid base64";
+      if (!problem && read_time) problem = fs_json_timestamp_value_problem(arena, NULL, read_time, &oom);
+      if (oom) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+    }
+    if (matches && problem)
+      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(problem), femu_slice_from_cstr(""), true,
+                                 status, reason, ct, out);
+    if (matches && invalid_database) {
+      svc_buf_t resource, message;
+      femu_slice_t name, text;
+      sbuf_init(&resource, arena, 128U);
+      (void)sbuf_puts(&resource, "projects/");
+      (void)sbuf_put(&resource, proj.ptr, proj.len);
+      (void)sbuf_puts(&resource, "/databases/");
+      (void)sbuf_put(&resource, db.ptr, db.len);
+      if (!sbuf_finish_arena(&resource, &name)) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+      sbuf_init(&message, arena, 128U);
+      (void)sbuf_puts(&message, "database ");
+      fs_put_rust_debug_str(&message, name);
+      (void)sbuf_puts(&message, " must be projects/{project}/databases/{database}");
+      if (!sbuf_finish_arena(&message, &text)) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+      return fs_pipeline_invalid(svc, arena, text, femu_slice_from_cstr(""), true, status, reason, ct, out);
+    }
+    switch (femu_pipeline_option_error(matches, existing || options_tx, tx->commit)) {
       case 1U: {
         const char *message = fs_fmt(arena, "database must be \"projects/%.*s/databases/%.*s\", the database the URL names",
                                      (int)proj.len, (const char *)proj.ptr, (int)db.len, (const char *)db.ptr);
@@ -332,26 +528,22 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
         return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(message), femu_slice_from_cstr(""), true, status, reason, ct, out);
       }
       case 2U:
-        return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+        if (producer) return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+        if (existing && existing->kind == FEMU_JSON_STRING && existing->u.str_val.len == 0U)
+          return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("transaction must not be empty"),
+                                     femu_slice_from_cstr(""), true, status, reason, ct, out);
+        break;
       case 3U:
         return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("auto_commit_transaction requires a transaction or new_transaction consistency selector"),
                                    femu_slice_from_cstr(""), true, status, reason, ct, out);
     }
-    /* The transcoder preserves non-object map entries for the subsequent Value conversion. */
-    const femu_json_val_t *options = fs_pipeline_member(structured, "options", NULL);
-    if (options && options->kind == FEMU_JSON_OBJECT) {
-      for (size_t i = 0U; i < options->u.object_val.count; i++) {
-        const femu_json_val_t *value = options->u.object_val.members[i].value;
-        if (value->kind != FEMU_JSON_OBJECT || value->u.object_val.count == 0U) {
-          const char *message = fs_json_value_problem(value, NULL, arena);
-          return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(message), femu_slice_from_cstr(""), true,
-                                     status, reason, ct, out);
-        }
-      }
-    }
     if (!structured)
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("Pipeline cannot be empty."), femu_slice_from_cstr(""), false,
                                  status, reason, ct, out);
+    if (has_options) {
+      const femu_json_member_t *bad = fs_pipeline_bad_option(options, true);
+      if (bad) return fs_pipeline_option_refusal(svc, arena, bad, NULL, status, reason, ct, out);
+    }
     if (!pipeline || pipeline->kind == FEMU_JSON_NULL)
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("structured_pipeline requires a pipeline"), femu_slice_from_cstr(""), true,
                                  status, reason, ct, out);
@@ -367,8 +559,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   const femu_json_val_t *stage = &stages->u.array_val.items[0];
   const femu_json_val_t *name = femu_json_object_get(stage, femu_slice_from_cstr("name"));
   const femu_json_val_t *args = femu_json_object_get(stage, femu_slice_from_cstr("args"));
-  if (!fs_pipeline_empty_options(stage, 2U) ||
-      !name || name->kind != FEMU_JSON_STRING || !femu_slice_eq(name->u.str_val, femu_slice_from_cstr("collection")) ||
+  if (!name || name->kind != FEMU_JSON_STRING || !femu_slice_eq(name->u.str_val, femu_slice_from_cstr("collection")) ||
       !args || args->kind != FEMU_JSON_ARRAY || args->u.array_val.count != 1U)
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
   const femu_json_val_t *arg = &args->u.array_val.items[0];
@@ -376,6 +567,11 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
   if (arg->kind != FEMU_JSON_OBJECT || arg->u.object_val.count != 1U || !ref || ref->kind != FEMU_JSON_STRING ||
       ref->u.str_val.len < 2U || ref->u.str_val.ptr[0] != '/' || memchr(ref->u.str_val.ptr + 1U, '/', ref->u.str_val.len - 1U))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
+  if (!fs_pipeline_empty_options(stage, 2U)) {
+    const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(stage, "options", NULL), false);
+    if (!producer && bad) return fs_pipeline_option_refusal(svc, arena, bad, name, status, reason, ct, out);
+    return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+  }
   fs_pipeline_window_t before = {0U, UINT64_MAX}, after = {0U, UINT64_MAX};
   fs_pipeline_plan_t plan = {.stages = stages};
   fs_pipeline_order_t *orders = NULL;
@@ -385,9 +581,24 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     const femu_json_val_t *step = &stages->u.array_val.items[i];
     const femu_json_val_t *op = femu_json_object_get(step, femu_slice_from_cstr("name"));
     const femu_json_val_t *params = femu_json_object_get(step, femu_slice_from_cstr("args"));
-    if (!fs_pipeline_empty_options(step, 2U) ||
-        !op || op->kind != FEMU_JSON_STRING || !params || params->kind != FEMU_JSON_ARRAY)
+    if (!op || op->kind != FEMU_JSON_STRING || !params || params->kind != FEMU_JSON_ARRAY)
       return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+    if (!fs_pipeline_empty_options(step, 2U)) {
+      const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(step, "options", NULL), false);
+      /* Only check options after the transform has the expected argument count. */
+      static const char *const unary[] = {"where", "select", "limit", "offset", "add_fields", "distinct"};
+      if (!producer && bad) {
+        size_t count = params->u.array_val.count;
+        bool variadic = femu_slice_eq(op->u.str_val, femu_slice_from_cstr("sort")) ||
+                        femu_slice_eq(op->u.str_val, femu_slice_from_cstr("remove_fields"));
+        bool eligible = (variadic && count > 0U) ||
+                        (count == 2U && femu_slice_eq(op->u.str_val, femu_slice_from_cstr("aggregate")));
+        for (size_t j = 0U; count == 1U && !eligible && j < sizeof(unary) / sizeof(unary[0]); ++j)
+          eligible = femu_slice_eq(op->u.str_val, femu_slice_from_cstr(unary[j]));
+        if (eligible) return fs_pipeline_option_refusal(svc, arena, bad, op, status, reason, ct, out);
+      }
+      return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+    }
     if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("remove_fields"))) {
       if (selection || !fs_pipeline_remove_valid(params))
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
@@ -472,6 +683,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
           return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
       }
       selection = fields;
+      plan.select = i;
     } else if (sorting) {
       width = params->u.array_val.count;
       orders = femu_arena_calloc(arena, width, sizeof(*orders));
@@ -479,9 +691,15 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
       for (size_t k = 0U; k < width; k++) {
         fs_pipeline_order_t *order = &orders[k];
         param = &params->u.array_val.items[k];
-        if (k == 0U && param->kind == FEMU_JSON_OBJECT && param->u.object_val.count == 1U &&
-            femu_json_object_get(param, femu_slice_from_cstr("functionValue")) != NULL)
-          return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("Expected ordering[0] to be MAP_VALUE, but was FUNCTION_VALUE."), femu_slice_from_cstr(""), !fs_pipeline_sort_refusal_recorded(stages, param), status, reason, ct, out);
+        if (param->kind == FEMU_JSON_OBJECT && param->u.object_val.count == 1U &&
+            femu_json_object_get(param, femu_slice_from_cstr("functionValue")) != NULL) {
+          char message[128];
+          int n = snprintf(message, sizeof(message), "Expected ordering[%zu] to be MAP_VALUE, but was FUNCTION_VALUE.", k);
+          if (n < 0 || (size_t)n >= sizeof(message))
+            return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+          return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(message), femu_slice_from_cstr(""),
+                                     width != 1U || !fs_pipeline_sort_refusal_recorded(stages, param), status, reason, ct, out);
+        }
         const femu_json_val_t *map = femu_json_object_get(param, femu_slice_from_cstr("mapValue"));
         const femu_json_val_t *fields = femu_json_object_get(map, femu_slice_from_cstr("fields"));
         const femu_json_val_t *direction = femu_json_object_get(fields, femu_slice_from_cstr("direction"));
@@ -500,32 +718,37 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
           return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
         order->field = field->u.str_val;
         order->name = cmp_field_path_canonical(order->field, femu_slice_from_cstr("__name__")) == 0;
-        /* A preceding projection drops the path, so all names compare equal. */
-        order->missing = order->name && selection != NULL;
-        if (!order->name && selection != NULL) {
-          const femu_json_val_t *selected = NULL;
-          for (size_t j = 0U; j < selection->u.object_val.count; j++) {
-            const femu_json_member_t *entry = &selection->u.object_val.members[j];
-            if (cmp_field_path_canonical(entry->key, order->field) == 0) {
-              selected = femu_json_object_get(entry->value, femu_slice_from_cstr("fieldReferenceValue"));
-              break;
-            }
-          }
-          if (selected == NULL) order->missing = true;
-          else order->field = selected->u.str_val;
-        }
       }
       plan.sort = i;
     } else return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
+  }
+  if (has_options)
+    return fs_pipeline_error(svc, arena, femu_slice_from_cstr("pipeline options are unsupported locally"),
+                             femu_slice_from_cstr(""), true, NULL, status, reason, ct, out);
+  if (!producer) {
+    femu_svc_err_t admission = fs_admit_database(svc, proj, db, arena);
+    if (admission != FEMU_SVC_OK) return reply_svc_err_stream(svc, admission, arena, status, reason, ct, out);
   }
   femu_structured_query_t q = {0};
   q.parent_doc = femu_slice_from_cstr("");
   q.collection_id = femu_slice_from_bytes(ref->u.str_val.ptr + 1U, ref->u.str_val.len - 1U);
   femu_fs_doc_t *docs = NULL;
   size_t count = 0U;
-  const femu_cow_btree_t *view = producer ? &producer->view : NULL;
+  const femu_cow_btree_t *view = NULL;
   femu_i128_t instant = eff_firestore_now(svc, proj, db, now);
-  if (read_time) {
+  if (producer && producer->input->kind != FS_READ_LATEST) {
+    if (producer->input->kind == FS_READ_TIME && producer->input->commit)
+      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("auto_commit_transaction requires a transaction or new_transaction consistency selector"),
+                                 femu_slice_from_cstr(""), true, status, reason, ct, out);
+    femu_svc_err_t err = fs_pg_acquire(svc, proj, db, producer->input, admin, now, tx, &view, &instant);
+    if (err == FEMU_SVC_ERR_INVALID_ARGUMENT && producer->input->kind == FS_READ_TIME && svc->fs_err_detail)
+      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(svc->fs_err_detail), femu_slice_from_cstr(""), true,
+                                 status, reason, ct, out);
+    if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
+  } else if (existing || options_tx) {
+    femu_svc_err_t err = fs_pipeline_acquire(svc, proj, db, existing, options_tx, admin, now, arena, tx, &view, &instant);
+    if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
+  } else if (read_time) {
     if (read_time->kind != FEMU_JSON_STRING || femu_parse_rfc3339(read_time->u.str_val, &instant, NULL) != FEMU_CLOCK_OK)
       return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
     femu_svc_err_t read_error = resolve_read_time_tree(svc, proj, db, instant, now, &view);
@@ -534,17 +757,30 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
                                  status, reason, ct, out);
     if (read_error != FEMU_SVC_OK) return reply_svc_err_stream(svc, read_error, arena, status, reason, ct, out);
   }
+  if (producer) {
+    /* Auto-commit may close the transaction before the transport pulls any frame. */
+    femu_btree_fork_view(view ? view : svc->firestore_store, &producer->view);
+    view = &producer->view;
+  }
   femu_svc_err_t err = femu_fs_run_query_ex(svc, proj, db, &q, view, true, false, auth, admin, now, arena, &docs, &count, NULL);
   if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
+  if (tx->entry && !tx_record_query_read(svc, tx->entry, proj, db, &q, now, arena))
+    return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
   if (count > 1U) qsort(docs, count, sizeof(*docs), fs_pipeline_scan_cmp);
   fs_pipeline_apply_window(before, &docs, &count);
   if (plan.sort && plan.has_removals && !fs_pipeline_apply_removals(&plan, true, docs, count, arena))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+  /* Sort on the materialized map so both ancestors and descendants of aliases are visible. */
+  bool projected = femu_pipeline_project_before_sort(plan.select, plan.sort, count);
   if (plan.sort && count > 1U) {
     fs_pipeline_sort_item_t *items = femu_arena_calloc(arena, count, sizeof(*items));
     if (items == NULL) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
     const femu_value_t null_value = {.kind = FEMU_VAL_NULL};
     for (size_t i = 0U; i < count; i++) {
+      if (projected) {
+        err = fs_pipeline_project(&docs[i], selection, arena);
+        if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
+      }
       items[i].doc = docs[i];
       items[i].ordinal = i;
       items[i].orders = orders;
@@ -552,7 +788,6 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
       items[i].keys = femu_arena_calloc(arena, width, sizeof(*items[i].keys));
       if (!items[i].keys) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
       for (size_t k = 0U; k < width; k++) {
-        if (orders[k].missing) continue;
         if (orders[k].name) {
           /* A single collection shares every path segment except the document ID. */
           items[i].keys[k] = docs[i].name;
@@ -576,7 +811,19 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
   svc_buf_t b;
   sbuf_init(&b, arena, 0U);
-  if (!producer) (void)sbuf_put_byte(&b, '[');
+  if (!producer) {
+    (void)sbuf_puts(&b, "[{");
+    if (femu_pipeline_transaction_action(tx->owned, tx->commit, true) == 1U) {
+      femu_slice_t encoded;
+      if (femu_base64_std_encode(tx->token, arena, &encoded) != FEMU_CRYPTO_OK) {
+        sbuf_free(&b);
+        return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
+      }
+      (void)sbuf_puts(&b, "\"transaction\":");
+      (void)sbuf_put_json_str(&b, encoded);
+      (void)sbuf_put_byte(&b, ',');
+    }
+  }
   size_t batch_count = 0U;
   uint64_t batch_bytes = 0U;
   for (size_t i = 0U; i < count; i++) {
@@ -585,24 +832,11 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     if (plan.has_removals) {
       fields = encoded_doc.fields_map;
     } else if (selection != NULL) {
-      for (size_t j = 0U; j < selection->u.object_val.count; j++) {
-        const femu_json_member_t *entry = &selection->u.object_val.members[j];
-        const femu_json_val_t *source = femu_json_object_get(entry->value, femu_slice_from_cstr("fieldReferenceValue"));
-        const femu_value_t *value = lookup_field_path(&docs[i].fields_map, source->u.str_val);
-        femu_slice_t segments[32];
-        size_t parts = split_field_path(entry->key, segments);
-        if (parts == 0U) { sbuf_free(&b); return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out); }
-        if (value != NULL) {
-          if (!map_set_path(&fields, segments, parts, value, arena)) { sbuf_free(&b); return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out); }
-        } else if (parts > 1U) {
-          const femu_value_t empty = {.kind = FEMU_VAL_MAP};
-          if (!map_set_path(&fields, segments, parts, &empty, arena) || !map_set_path(&fields, segments, parts, NULL, arena)) { sbuf_free(&b); return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out); }
-        }
+      if (!projected) {
+        err = fs_pipeline_project(&encoded_doc, selection, arena);
+        if (err != FEMU_SVC_OK) { sbuf_free(&b); return reply_svc_err_stream(svc, err, arena, status, reason, ct, out); }
       }
-      encoded_doc.fields_map = fields;
-      encoded_doc.name = femu_slice_from_cstr("");
-      memset(&encoded_doc.create_time, 0, sizeof(encoded_doc.create_time));
-      memset(&encoded_doc.update_time, 0, sizeof(encoded_doc.update_time));
+      fields = encoded_doc.fields_map;
     }
     if (producer) {
       docs[i] = encoded_doc;
@@ -616,10 +850,10 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     if (femu_pipeline_batch_cut(batch_bytes, weight, batch_count > 0U)) {
       (void)sbuf_puts(&b, "],\"executionTime\":\"");
       (void)sbuf_puts(&b, at);
-      (void)sbuf_puts(&b, "\"},");
+      (void)sbuf_puts(&b, "\"},{");
       batch_count = 0U; batch_bytes = 0U;
     }
-    if (batch_count == 0U) (void)sbuf_puts(&b, "{\"results\":[");
+    if (batch_count == 0U) (void)sbuf_puts(&b, "\"results\":[");
     else (void)sbuf_put_byte(&b, ',');
     batch_bytes = femu_pipeline_sat_add(batch_bytes, weight);
     batch_count++;
@@ -657,11 +891,43 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
     return true;
   }
   if (count > 0U) (void)sbuf_puts(&b, "],");
-  else (void)sbuf_put_byte(&b, '{');
   (void)sbuf_puts(&b, "\"executionTime\":\"");
   (void)sbuf_puts(&b, at);
   (void)sbuf_puts(&b, "\"}]");
   if (!sbuf_finish_arena(&b, out)) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
   *status = 200U; *reason = "OK"; *ct = "application/json";
   return true;
+}
+
+
+/* Commit through the ordinary zero-write commit path only once the complete answer fits.
+ * A failure before handoff releases only the transaction this request opened. */
+static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+    femu_slice_t body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
+    uint16_t *status, const char **reason, const char **ct, femu_slice_t *out, femu_grpc_producer_t *producer) {
+  fs_pipeline_tx_t tx = {0};
+  bool ok = fs_pipeline_evaluate(svc, proj, db, body, auth, admin, now, arena, status, reason, ct, out, producer, &tx);
+  if (!tx.token.len) return ok;
+  uint32_t action = femu_pipeline_transaction_action(tx.owned, tx.commit, ok && *status == 200U);
+  if (action == 1U && producer) {
+    producer->owner = svc;
+    producer->opened = now;
+    memcpy(producer->token, tx.minted, sizeof(tx.minted));
+  }
+  if (action == 2U) {
+    femu_cow_btree_t tree;
+    fs_staged_write_t *writes;
+    femu_i128_t commit_ns = now;
+    bool mutated;
+    femu_tx_entry_t *entry;
+    femu_svc_err_t err = stage_write_batch(svc, FEMU_FS_ROUTE_COMMIT, proj, db, NULL, 0U, true, tx.token,
+                                           auth, admin, now, arena, &tree, &writes, &commit_ns, &mutated, &entry, NULL, true);
+    if (err == FEMU_SVC_OK)
+      err = try_commit_staged_write_batch(svc, proj, db, &tree, writes, 0U, auth, admin, mutated, commit_ns, entry);
+    if (err == FEMU_SVC_OK) return ok;
+    ok = reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
+    action = femu_pipeline_transaction_action(tx.owned, tx.commit, false);
+  }
+  if (action == 3U) (void)tx_rollback(svc, proj, db, tx.token, now);
+  return ok;
 }

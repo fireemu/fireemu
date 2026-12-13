@@ -80,6 +80,13 @@ def verify_comments(path, native, rust):
     placements = ("#{}\nappCheck.enabled=true", "appCheck.enabled=true #{}",
                   "appCheck={{enabled=true, #{}\n}}", "appCheck={{enabled #{}\n= true}}",
                   "appCheck={{enabled= #{}\ntrue}}", 'functions.runner=["node", #{}\n"server.js"]')
+    for layout in (*placements, *(item.replace("#", "") for item in placements)):
+        for following in ("x", "\r", ""):
+            text = layout.format("\r" + following) if following else layout.split("{}")[0].replace("{{", "{") + "\r"
+            path.write_bytes(("schemaVersion=1\n" + text).encode())
+            expected, actual = (outcome(cli, path, "appCheck.enabled") for cli in (rust, native))
+            assert expected[0] == 1 and b"carriage return" in expected[2], (text, expected)
+            assert expected == actual, (text, expected, actual)
     for layout in placements:
         for code in (*range(1, 32), 32, 35, 126, 127, 128, 0x3042):
             path.write_bytes(("schemaVersion=1\n" + layout.format(chr(code)) + "\n").encode())

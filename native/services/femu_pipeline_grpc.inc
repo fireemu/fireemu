@@ -105,8 +105,23 @@ static bool fs_pg_stages(svc_buf_t *out, femu_slice_t pb) {
   return sbuf_puts(out, "]}}}");
 }
 
+static femu_svc_err_t fs_pg_acquire(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+    const fs_pg_input_t *input, bool admin, femu_i128_t now, fs_pipeline_tx_t *tx,
+    const femu_cow_btree_t **view, femu_i128_t *instant) {
+  tx->commit = input->commit;
+  femu_svc_err_t err = pb_resolve_read_consistency(svc, admin, proj, db,
+      input->kind == FS_READ_TRANSACTION, input->token, input->kind == FS_READ_NEW_TRANSACTION, &input->options,
+      input->kind == FS_READ_TIME, input->stamp, now, &tx->entry, view, instant, &tx->owned, tx->minted);
+  tx->token = tx->owned ? femu_slice_from_bytes(tx->minted, sizeof(tx->minted)) : input->token;
+  if (err == FEMU_SVC_ERR_ABORTED) return fs_record_error(svc, err, kFsTxGone);
+  return err;
+}
+
 void femu_grpc_producer_free(femu_grpc_producer_t *producer) {
   if (!producer) return;
+  if (femu_pipeline_stream_action(producer->owner != NULL, producer->emitted, true) == 2U)
+    (void)tx_rollback(producer->owner, producer->project, producer->database,
+                      femu_slice_from_bytes(producer->token, sizeof(producer->token)), producer->opened);
   femu_btree_destroy(&producer->view);
   femu_arena_destroy(&producer->arena);
   free(producer);
@@ -128,6 +143,8 @@ bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, si
   sbuf_init(&msg, &scratch, 256U);
   static const uint8_t prefix[5] = {0};
   bool ok = sbuf_put(&msg, prefix, sizeof(prefix));
+  if (femu_pipeline_stream_action(producer->owner != NULL, producer->emitted, false) == 1U)
+    ok = ok && sbuf_put_tag_len(&msg, 1U, sizeof(producer->token)) && sbuf_put(&msg, producer->token, sizeof(producer->token));
   uint64_t bytes = 0U;
   size_t index = producer->index;
   while (ok && index < producer->count) {
@@ -157,6 +174,7 @@ bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, si
   if (capacity != NULL) *capacity = frame_capacity;
   producer->index = index;
   producer->emitted = true;
+  producer->owner = NULL;
   return true;
 }
 
@@ -193,6 +211,8 @@ static bool fs_pg_recorded_width(femu_slice_t json, femu_arena_t *arena, bool *r
 static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const femu_cel_auth_t *auth, bool admin,
     femu_i128_t now, femu_arena_t *arena, uint32_t *status, const char **message, femu_grpc_producer_t **out_producer) {
   femu_grpc_producer_t *producer = NULL;
+  fs_pg_input_t input = {0};
+  femu_slice_t selector = {0};
   femu_slice_t database = femu_slice_from_bytes(NULL, 0U), structured = database, pipeline = database;
   uint32_t pos = 0U; grpc_pb_field_t f;
   if (pb.len > UINT32_MAX) goto invalid;
@@ -200,6 +220,10 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
     if (!grpc_pb_next_field(pb, &pos, &f)) goto invalid;
     if (f.number == 1U && f.wire_type == 2U) database = f.bytes;
     else if (f.number == 2U && f.wire_type == 2U) structured = f.bytes;
+    else if (f.number >= 5U && f.number <= 7U && f.wire_type == 2U) {
+      input.kind = f.number == 5U ? FS_READ_TRANSACTION : f.number == 6U ? FS_READ_NEW_TRANSACTION : FS_READ_TIME;
+      selector = f.bytes;
+    } else if (f.number == 9U && f.wire_type == 0U) input.commit = f.varint != 0U;
     else goto unsupported;
   }
   if (!database.ptr || !structured.ptr) goto invalid;
@@ -212,6 +236,23 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   if (!pipeline.ptr) goto invalid;
   femu_slice_t proj, db;
   if (!fs_resource_database(database, &proj, &db)) goto invalid;
+  if (input.kind == FS_READ_TRANSACTION) {
+    if (selector.len == 0U) {
+      *status = FEMU_GRPC_INVALID_ARGUMENT;
+      *message = "missing transaction";
+      return;
+    }
+    input.token = selector;
+  } else if (input.kind == FS_READ_NEW_TRANSACTION) {
+    if (!pb_parse_tx_options_msg(selector, true, arena, &input.options)) goto invalid;
+  } else if (input.kind == FS_READ_TIME) {
+    if (!pb_parse_timestamp(selector, true, &input.stamp)) goto invalid;
+  }
+  if (input.commit && input.kind == FS_READ_LATEST) {
+    *status = FEMU_GRPC_INVALID_ARGUMENT;
+    *message = "'auto_commit_transaction' must be used with a transaction.";
+    return;
+  }
   svc_buf_t request; sbuf_init(&request, arena, 256U);
   if (!fs_pg_stages(&request, pipeline)) {
     bool out_of_memory = request.oom;
@@ -224,9 +265,15 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   uint16_t http_status; const char *reason, *ct; femu_slice_t reply;
   producer = calloc(1U, sizeof(*producer));
   if (!producer || !femu_arena_init(&producer->arena, 4096U)) goto oom;
-  femu_btree_fork_view(svc->firestore_store, &producer->view);
+  producer->input = &input;
+  if (input.kind == FS_READ_NEW_TRANSACTION && !input.commit) {
+    producer->project = svc_arena_dup(&producer->arena, proj);
+    producer->database = svc_arena_dup(&producer->arena, db);
+    if (!producer->project.ptr || !producer->database.ptr) goto oom;
+  }
   if (!fs_pipeline_collection(svc, proj, db, json, auth, admin, now, &producer->arena, &http_status,
                               &reason, &ct, &reply, producer)) goto oom;
+  producer->input = NULL;
   if (http_status == 200U) {
     *out_producer = producer;
     *status = FEMU_GRPC_OK;
@@ -266,6 +313,7 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
             http_status == 401U ? FEMU_GRPC_UNAUTHENTICATED :
             http_status == 403U ? FEMU_GRPC_PERMISSION_DENIED :
             http_status == 404U ? FEMU_GRPC_NOT_FOUND :
+            http_status == 409U ? FEMU_GRPC_ABORTED :
             http_status == 429U ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INTERNAL;
   *message = copy;
   femu_grpc_producer_free(producer);

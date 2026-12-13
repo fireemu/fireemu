@@ -16,6 +16,7 @@ from resources_session_scope import call
 from storage_gcs_cancel_id import request
 
 
+HEADER_FIELDS = ("contentType", "cacheControl", "contentEncoding", "contentLanguage", "contentDisposition")
 PROJECT = "demo-storage-events"
 BUCKET = PROJECT + ".appspot.com"
 OBJECTS = f"/v0/b/{BUCKET}/o"
@@ -106,6 +107,124 @@ def check_trace(event, profile, traces, parents):
     parents.add(parent)
 
 
+def shared_put_cases(profile, host, shared, drain, advance):
+    with (TABLE.parent / "storage-shared-put.tsv").open(newline="") as stream:
+        cases = [case for case in csv.DictReader(stream, delimiter="\t") if case["Profile"] == profile]
+    assert cases
+    observations = []
+    rng = random.Random(427)
+    for i, case in enumerate(cases):
+        name = f"put-{i}" + ("/é +" if case["Name"] == "escaped" else "")
+        encoded = quote(name, safe="")
+        short = f"/b/{BUCKET}/o/{encoded}"
+        path = "/storage/v1" + short
+        target = short if case["Path"] == "short" else path
+        update = case["Update"]
+        payload = rng.getrandbits(96).to_bytes(12, "big")
+        callbacks = []
+        if update != "missing":
+            status, _, raw = request(host, "POST", f"/upload/storage/v1/b/{BUCKET}/o?uploadType=media&name={encoded}", payload)
+            assert status == 200, (case, status)
+            original = json.loads(raw)
+            created = drain()
+            check_pair(created, FINAL, original)
+            callbacks.extend(created)
+            advance()
+        if update == "stale":
+            target += "?ifGenerationMatch=0"
+        document = {"contentType": "" if update == "empty" else "text/custom", "metadata": {"tag": "changed"}}
+        body = {"omitted": b"{}", "malformed": b" "}.get(update, json.dumps(document).encode())
+        status, headers, raw = request(shared, "PUT", target, body, {"Content-Type": "application/json"})
+        events = drain()
+        read_status, _, readback = request(host, "GET", path)
+        if update == "missing":
+            assert status == read_status == 404 and not events, (case, status, read_status)
+        else:
+            assert read_status == 200, (case, read_status)
+            saved = json.loads(readback)
+            assert saved["generation"] == original["generation"], (case, status, len(events))
+            for listener in {host, shared}:
+                code, _, data = request(listener, "GET", path + "?alt=media")
+                assert (code, data) == (200, payload), (case, code, data)
+            if status == 200:
+                assert int(saved["metageneration"]) == int(original["metageneration"]) + 1
+                check_pair(events, METADATA, saved)
+                callbacks.extend(events)
+            else:
+                assert saved == original and not events, (case, status)
+        if status == 200:
+            response = json.loads(raw)
+            for key in ("selfLink", "mediaLink"):
+                response[key] = response[key].replace(shared, host)
+            assert response == saved, (case, response, saved)
+            for key in ("selfLink", "mediaLink"):
+                response[key] = response[key].replace(host, "storage")
+        else:
+            response = raw
+        observations.append((case, status, headers.get("Content-Type"), response, callbacks))
+        advance()
+    return observations
+
+
+def shared_empty_cases(profile, host, shared, drain, advance, capture):
+    with (TABLE.parent / "storage-shared-empty.tsv").open(newline="") as stream:
+        cases = [case for case in csv.DictReader(stream, delimiter="\t") if case["Profile"] == profile]
+    assert cases
+    rng = random.Random(431)
+    for i, case in enumerate(cases):
+        name = f"shared-empty-{i}"
+        path = f"/storage/v1/b/{BUCKET}/o/{name}"
+        route, initial = case["Upload"], case["Initial"]
+        disposition = "attachment" if initial == "text" else ""
+        content_type = "text/plain" if initial == "text" else ""
+        payload = rng.getrandbits(64).to_bytes(8, "big")
+        if route.startswith("fb"):
+            created = upload(shared, name, route[2:].lower(), disposition, payload,
+                             "filled" if initial == "text" else initial, content_type)
+        else:
+            endpoint = host if route == "dedicated" else shared
+            doc = {"name": name, "contentType": content_type, "contentDisposition": disposition,
+                   "contentEncoding": "" if initial == "empty" else "identity",
+                   "contentLanguage": "en" if initial == "text" else "",
+                   "cacheControl": "no-cache" if initial == "text" else ""}
+            raw = json.dumps(doc).encode()
+            base = f"/upload/storage/v1/b/{BUCKET}/o"
+            if route == "resumable":
+                status, headers, _ = request(endpoint, "POST", base + "?uploadType=resumable", raw,
+                                             {"Content-Type": "application/json"})
+                assert status == 200, (case, status)
+                target = urlsplit(headers["Location"])
+                status, _, body = request(endpoint, "PUT", target.path + "?" + target.query, payload,
+                                          {"Content-Range": "bytes 0-7/8"})
+            else:
+                data = (b"--part\r\nContent-Type: application/json\r\n\r\n" + raw +
+                        b"\r\n--part\r\nContent-Type: image/png\r\n\r\n" + payload + b"\r\n--part--\r\n")
+                status, _, body = request(endpoint, "POST", base + "?uploadType=multipart", data,
+                                          {"Content-Type": "multipart/related; boundary=part"})
+            assert status == 200, (case, status, body)
+            created = json.loads(body)
+        for action in (FINAL, METADATA):
+            if action == FINAL:
+                resource = created
+            else:
+                patch = {"keep": {}, "clear": {"contentDisposition": None}, "empty": {"contentDisposition": ""},
+                         "text": {"contentDisposition": "inline"}}[case["Patch"]]
+                status, _, body = request(shared, "PATCH", path, json.dumps(patch).encode(), {"Content-Type": "application/json"})
+                assert status == 200, (case, status, body)
+                resource = json.loads(body)
+            observed = capture(action, drain(), name)
+            for listener in (host, shared):
+                status, _, body = request(listener, "GET", path)
+                assert status == 200, (case, status)
+                for obj in (resource, json.loads(body)):
+                    headers = {key: obj[key] for key in HEADER_FIELDS if key in obj}
+                    assert headers == observed, (case, action, headers, observed)
+            advance()
+        status, _, _ = request(shared if case["Remove"] == "shared" else host, "DELETE", path)
+        assert status == 204, (case, status)
+        assert capture(DELETE, drain(), name) == observed, case
+
+
 def exercise(descriptor, events, profile, rows, retries, reference):
     control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/")
     token = descriptor["controlToken"]
@@ -153,6 +272,7 @@ def exercise(descriptor, events, profile, rows, retries, reference):
 
     # Rust serves Storage only on its dedicated listener. The native Firestore listener also accepts these requests.
     shared = host if reference else descriptor["environment"]["FIRESTORE_EMULATOR_HOST"]
+    puts = shared_put_cases(profile, host, shared, drain, advance)
     fields = ("contentType", "cacheControl", "contentEncoding", "contentLanguage")
     samples = []
 
@@ -161,7 +281,10 @@ def exercise(descriptor, events, profile, rows, retries, reference):
         assert tuple(event["type"] for event in pair) == kind
         data = pair[0]["data"]
         assert data["name"] == name
-        samples.append({key: data[key] for key in fields if key in data})
+        samples.append({key: data[key] for key in HEADER_FIELDS if key in data})
+        return samples[-1]
+
+    shared_empty_cases(profile, host, shared, drain, advance, capture)
 
     with (TABLE.parent / "storage-event-type.tsv").open(newline="") as stream:
         type_cases = [case for case in csv.DictReader(stream, delimiter="\t") if case["Profile"] == profile]
@@ -266,7 +389,7 @@ def exercise(descriptor, events, profile, rows, retries, reference):
         old["downloadTokens"], new["downloadTokens"] = "old", "new"
         outcomes.append((old, new, created, replaced, removed))
     minted["downloadTokens"] = "minted"
-    return (minted, first, update, attempts), samples, outcomes
+    return (minted, first, update, attempts, puts), samples, outcomes
 
 
 def check_pair(pair, types, resource, label=None):
@@ -357,6 +480,7 @@ def main():
                 assert expected == actual, (row, expected, actual)
             repeated = sum(int(row["Failures"]) for row in retries)
             count = 8 * len(cases) + 4 + 4 * len(retries) + repeated + 2 * len(rust_headers)
+            count += sum(len(record[-1]) for record in rust_control[-1])
             print(f"{profile} matched {len(cases)} Firebase object lifecycles and {count} SDK callbacks including {repeated} retries")
 
 
