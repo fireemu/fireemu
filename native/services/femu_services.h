@@ -511,6 +511,18 @@ bool femu_auth_parse_authorized_domains_seed(const femu_json_val_t *value,
                                              const femu_slice_t **out_domains,
                                              size_t *out_count,
                                              femu_slice_t *out_err);
+bool femu_auth_parse_tenant_seeds(const femu_json_val_t *value,
+                                  const femu_profile_t *profile,
+                                  femu_arena_t *out_arena,
+                                  femu_arena_t *scratch,
+                                  const femu_auth_tenant_seed_t **out_seeds,
+                                  size_t *out_count,
+                                  char *err,
+                                  size_t err_cap);
+bool femu_auth_seed_tenants(const femu_services_t *svc,
+                            femu_cow_btree_t *store,
+                            femu_i128_t now,
+                            femu_arena_t *arena);
 bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t *store);
 
 /* Declares a named Firestore database (a lowercase id of at most 63 bytes): it exists from now on under either

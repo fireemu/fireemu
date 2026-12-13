@@ -696,6 +696,57 @@ static bool tn_delete(femu_services_t *svc, femu_slice_t id, uint64_t inc, femu_
   return true;
 }
 
+bool femu_auth_seed_tenants(const femu_services_t *svc,
+                            femu_cow_btree_t *store,
+                            femu_i128_t now,
+                            femu_arena_t *arena) {
+  if (svc == NULL || store == NULL || arena == NULL) return false;
+  size_t count = svc->profile.auth_tenant_seed_count;
+  if (count == 0U || svc->profile.auth_tenant_seeds == NULL) return true;
+  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  femu_cow_btree_t staged;
+  femu_btree_fork_view(store, &staged);
+  for (size_t i = 0U; i < count; i++) {
+    const femu_auth_tenant_seed_t *seed = &svc->profile.auth_tenant_seeds[i];
+    uint64_t existing_inc = 0ULL;
+    if (tn_load(&staged, seed->id, arena, &existing_inc, NULL)) {
+      /* Preserve an existing (e.g. imported) tenant with the same ID. */
+      continue;
+    }
+    femu_http1_req_t fake_req;
+    memset(&fake_req, 0, sizeof(fake_req));
+    fake_req.method = femu_slice_from_cstr("POST");
+    fake_req.body = seed->body_json;
+    const femu_json_val_t *doc = NULL;
+    uint16_t status = 0U;
+    const char *reason = NULL;
+    const char *ct = NULL;
+    femu_slice_t resp_body = femu_slice_from_bytes(NULL, 0U);
+    if (auth_config_tenant_write(NULL, &fake_req, NULL, true, strict, now, arena, &doc, &status, &reason, &ct,
+                                 &resp_body) ||
+        doc == NULL) {
+      femu_btree_destroy(&staged);
+      return false;
+    }
+    uint64_t inc = 1ULL;
+    femu_slice_t seq_raw;
+    if (femu_btree_get(&staged, femu_slice_from_cstr(kSeqKey), &seq_raw)) {
+      uint64_t cur = 0ULL;
+      if (tn_parse_u64(seq_raw, &cur, NULL) && cur > 0ULL) inc = cur;
+    }
+    char next_seq[24];
+    int n = snprintf(next_seq, sizeof(next_seq), "%" PRIu64, (uint64_t)(inc + 1ULL));
+    if (!tn_store_record(&staged, seed->id, inc, doc, arena) ||
+        femu_btree_upsert(&staged, femu_slice_from_cstr(kSeqKey),
+                          femu_slice_from_bytes((const uint8_t *)next_seq, (size_t)n), NULL) != FEMU_STORE_OK) {
+      femu_btree_destroy(&staged);
+      return false;
+    }
+  }
+  femu_btree_adopt_fork(store, &staged);
+  return true;
+}
+
 bool femu_auth_tenant_route(femu_services_t *svc,
                             const femu_http1_req_t *req,
                             const femu_rest_path_t *rp,

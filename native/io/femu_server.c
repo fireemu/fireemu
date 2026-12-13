@@ -1418,6 +1418,11 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
     (void)femu_btree_reset_state(&srv->store);
     femu_btree_adopt_fork(&srv->store, &fs_next);
+    if (srv->services.profile.auth_tenant_seed_count > 0U) {
+      femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
+      (void)femu_auth_seed_tenants(&srv->services, &srv->services.auth_store, now, &srv->scratch_arena);
+      femu_arena_reset_state(&srv->scratch_arena);
+    }
     femu_ps_port_reset_scope(srv, NULL);
     abort_active_h2_bidi_streams(srv, c);
     femu_timer_queue_init(&srv->timers);
@@ -4681,6 +4686,12 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       return false;
     }
   }
+  if (!femu_auth_seed_tenants(&srv->services, &srv->services.auth_store, start, &srv->scratch_arena)) {
+    fprintf(stderr, "femu_cli up: cannot seed Auth tenants\n");
+    femu_server_destroy(srv);
+    return false;
+  }
+  femu_arena_reset_state(&srv->scratch_arena);
 
   if (!femu_event_loop_init(&srv->loop)) {
     femu_server_destroy(srv);
