@@ -11,3 +11,4 @@ test_compat_infra_server_profile
 test_compat_infra_server_rules_at_init
 test_compat_infra_route_tables_decline
 test_compat_infra_cli
+test_compat_infra_auth_token_flags

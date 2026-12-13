@@ -17,7 +17,8 @@
   X(test_compat_infra_server_profile)           \
   X(test_compat_infra_server_rules_at_init)     \
   X(test_compat_infra_route_tables_decline)     \
-  X(test_compat_infra_cli)
+  X(test_compat_infra_cli)                      \
+  X(test_compat_infra_auth_token_flags)
 
 /* The values `set_profile` and `set_production_exact` write (reference `config.rs` 264-369, 5030-5155). */
 static FEMU_TEST_NOINLINE void test_compat_infra_profile_derivations(void) {
@@ -1203,4 +1204,45 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(ci_run_cli(k_tasks, out, sizeof(out), errout, sizeof(errout)) == 2);
   CHECK(strcmp(errout, "femu_cli up: --tasks-port must be a port from 0 to 65535\n") == 0);
   CHECK(unlink(bad) == 0 && unlink(strict_cfg) == 0 && unlink(rules) == 0 && rmdir(dir) == 0);
+}
+
+static FEMU_TEST_NOINLINE void test_compat_infra_auth_token_flags(void) {
+  char err[256];
+  femu_config_t cfg;
+  /* Defaults: true unless productionExact=true; explicit overrides win and mark explicit_keys. */
+  CHECK(femu_config_parse(
+      femu_slice_from_cstr("{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true,"
+                           "\"auth\":{\"allowUnsignedCustomTokens\":true,\"allowUnsignedIdTokens\":false}}"),
+      false, "mem.json", &cfg, NULL, NULL, err, sizeof(err)));
+  CHECK(cfg.profile.auth_allow_unsigned_custom_tokens);
+  CHECK(!cfg.profile.auth_allow_unsigned_id_tokens);
+  CHECK((cfg.profile.explicit_keys & (1U << (unsigned)FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_CUSTOM_TOKENS)) != 0U);
+  CHECK((cfg.profile.explicit_keys & (1U << (unsigned)FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_ID_TOKENS)) != 0U);
+  femu_config_destroy(&cfg);
+
+  /* Invalid types are refused with exact messages. */
+  const char *bad_custom[] = {
+      "{\"schemaVersion\":1,\"auth\":{\"allowUnsignedCustomTokens\":null}}",
+      "{\"schemaVersion\":1,\"auth\":{\"allowUnsignedCustomTokens\":\"false\"}}",
+      "{\"schemaVersion\":1,\"auth\":{\"allowUnsignedCustomTokens\":0}}",
+      "{\"schemaVersion\":1,\"auth\":{\"allowUnsignedCustomTokens\":[]}}",
+      "{\"schemaVersion\":1,\"auth\":{\"allowUnsignedCustomTokens\":{}}}",
+  };
+  for (size_t i = 0U; i < sizeof(bad_custom) / sizeof(bad_custom[0]); i++) {
+    err[0] = '\0';
+    CHECK(!femu_config_parse(femu_slice_from_cstr(bad_custom[i]), false, "mem.json", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(strcmp(err, "auth.allowUnsignedCustomTokens must be a boolean") == 0);
+  }
+  const char *bad_id[] = {
+      "{\"schemaVersion\":1,\"auth\":{\"allowUnsignedIdTokens\":null}}",
+      "{\"schemaVersion\":1,\"auth\":{\"allowUnsignedIdTokens\":\"false\"}}",
+      "{\"schemaVersion\":1,\"auth\":{\"allowUnsignedIdTokens\":0}}",
+      "{\"schemaVersion\":1,\"auth\":{\"allowUnsignedIdTokens\":[]}}",
+      "{\"schemaVersion\":1,\"auth\":{\"allowUnsignedIdTokens\":{}}}",
+  };
+  for (size_t i = 0U; i < sizeof(bad_id) / sizeof(bad_id[0]); i++) {
+    err[0] = '\0';
+    CHECK(!femu_config_parse(femu_slice_from_cstr(bad_id[i]), false, "mem.json", &cfg, NULL, NULL, err, sizeof(err)));
+    CHECK(strcmp(err, "auth.allowUnsignedIdTokens must be a boolean") == 0);
+  }
 }

@@ -1,0 +1,7 @@
+Profile: emulator, strict
+ProductionExact: unset, false, true
+CustomFlag: unset, true, false
+IdFlag: unset, true, false
+IdTokenSigning: unset, session-rsa
+
+IF [ProductionExact] = "true" THEN [Profile] = "strict";

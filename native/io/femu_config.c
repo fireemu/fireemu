@@ -1503,6 +1503,18 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   }
   const femu_json_val_t *keys = member(a, "apiKeys");
   if (keys != NULL && !read_auth_api_keys(c, keys)) return false;
+  const femu_json_val_t *allow_custom = member(a, "allowUnsignedCustomTokens");
+  if (allow_custom != NULL) {
+    if (allow_custom->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.allowUnsignedCustomTokens must be a boolean");
+    p->auth_allow_unsigned_custom_tokens = allow_custom->u.bool_val;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_CUSTOM_TOKENS;
+  }
+  const femu_json_val_t *allow_id = member(a, "allowUnsignedIdTokens");
+  if (allow_id != NULL) {
+    if (allow_id->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.allowUnsignedIdTokens must be a boolean");
+    p->auth_allow_unsigned_id_tokens = allow_id->u.bool_val;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_ALLOW_UNSIGNED_ID_TOKENS;
+  }
   const femu_json_val_t *signers = member(a, "customTokenSigners");
   if (signers != NULL && !read_custom_token_signers(c, signers, scratch)) return false;
   const femu_json_val_t *idp_signers = member(a, "idpSigners");
@@ -1520,8 +1532,9 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
     p->auth_improved_email_privacy_explicit = true;
   }
   if (!read_auth_project_switches(c, a, p)) return false;
-  static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "apiKeys", "customTokenSigners",
-                                       "idpSigners", "idpAssertions", "signIn", "client", "mfa"};
+  static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "apiKeys", "allowUnsignedCustomTokens",
+                                       "allowUnsignedIdTokens", "customTokenSigners", "idpSigners", "idpAssertions",
+                                       "signIn", "client", "mfa"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }
