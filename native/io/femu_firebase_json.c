@@ -645,6 +645,36 @@ void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_fl
   *dedicated = true;
 }
 
+static bool fbj_database(fbj_ctx_t *c, const femu_json_val_t *section) {
+  if (!section) return true;
+  bool array = section->kind == FEMU_JSON_ARRAY;
+  if (!array && section->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: database must be an object or an array");
+  size_t count = array ? section->u.array_val.count : 1U;
+  for (size_t i = 0; array && i < count; ++i)
+    if (section->u.array_val.items[i].kind != FEMU_JSON_OBJECT)
+      return fbj_fail(c, "firebase.json: database[%zu] must be an object", i);
+  for (size_t i = 0; i < count; ++i) {
+    const femu_json_val_t *entry = array ? &section->u.array_val.items[i] : section;
+    char label[32] = "database";
+    if (array) snprintf(label, sizeof(label), "database[%zu]", i);
+    for (size_t j = 0; j < entry->u.object_val.count; ++j) {
+      femu_slice_t key = entry->u.object_val.members[j].key;
+      if (!femu_slice_eq(key, femu_slice_from_cstr("rules")) && !femu_slice_eq(key, femu_slice_from_cstr("instance")) &&
+          !femu_slice_eq(key, femu_slice_from_cstr("target")) && !femu_slice_eq(key, femu_slice_from_cstr("predeploy")) &&
+          !femu_slice_eq(key, femu_slice_from_cstr("postdeploy")))
+        return fbj_fail(c, "firebase.json: unknown key %s.%.*s", label, (int)key.len, (const char *)key.ptr);
+    }
+    const femu_json_val_t *rules = fbj_member(entry, "rules");
+    if (rules && rules->kind != FEMU_JSON_STRING) return fbj_fail(c, "firebase.json: %s.rules must be a string", label);
+    if (!rules && array) return fbj_fail(c, "firebase.json: %s.rules is required", label);
+    const femu_json_val_t *instance = fbj_member(entry, "instance"), *target = fbj_member(entry, "target");
+    if (instance && instance->kind != FEMU_JSON_STRING) return fbj_fail(c, "firebase.json: %s.instance must be a string", label);
+    if (target && target->kind != FEMU_JSON_STRING) return fbj_fail(c, "firebase.json: %s.target must be a string", label);
+    if (array && !instance && !target) return fbj_fail(c, "firebase.json: %s must name an instance or a target", label);
+  }
+  return true;
+}
+
 bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char *label, const char *base_dir,
                                       femu_firebase_json_t *out, femu_firebase_json_note_fn_t note, void *note_ctx,
                                       char *err, size_t err_cap) {
@@ -671,7 +701,7 @@ bool femu_firebase_json_parse_network(bool allow, femu_slice_t text, const char 
     ok = fbj_fail(&c, "%s: firebase.json must be an object", label);
   } else {
     ok = fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
-         fbj_functions(&c, fbj_member(&root, "functions")) &&
+         fbj_database(&c, fbj_member(&root, "database")) && fbj_functions(&c, fbj_member(&root, "functions")) &&
          fbj_emulators(&c, fbj_member(&root, "emulators"), allow);
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {
       femu_slice_t key = root.u.object_val.members[i].key;

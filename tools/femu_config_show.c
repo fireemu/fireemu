@@ -1186,34 +1186,42 @@ static bool allow_entry(inspect_options_t *options, const char *entry, size_t le
 
 static bool allow_file(inspect_options_t *options, const char *path) {
   FILE *file = fopen(path, "rb");
-  char *line = NULL;
-  size_t cap = 0;
-  bool first = true, ok = file != NULL;
-  ssize_t len;
-  while (ok && (len = getline(&line, &cap, file)) >= 0) {
-    if (!femu_utf8_validate((const uint8_t *)line, (size_t)len)) {
-      fprintf(stderr, "error: --allow-file %s: the file is not valid UTF-8 (save it as UTF-8, with or without a byte order mark)\n", path);
-      ok = false;
-      break;
+  int error = file ? 0 : errno;
+  femu_ps_buf_t data;
+  femu_ps_buf_init(&data);
+  if (file) {
+    char block[4096];
+    size_t n;
+    while ((n = fread(block, 1, sizeof(block), file)) != 0) {
+      femu_ps_buf_bytes(&data, block, n);
+      if (data.failed) break;
     }
-    char *start = line;
-    if (first && strncmp(start, "\xef\xbb\xbf", 3) == 0) start += 3;
-    first = false;
-    char *comment = memchr(start, '#', (size_t)(line + len - start));
-    femu_slice_t trimmed = femu_cli_trim(start, comment ? comment : line + len);
+    if (data.failed) error = ENOMEM;
+    else if (ferror(file)) error = errno ? errno : EIO;
+    fclose(file);
+  }
+  bool ok = !error && (!data.len || femu_utf8_validate((const uint8_t *)data.ptr, data.len));
+  if (!ok) {
+    char *display = femu_config_display_path(path);
+    if (error) fprintf(stderr, "error: --allow-file %s: cannot read: %s (os error %d)\n", display ? display : path, strerror(error), error);
+    else fprintf(stderr, "error: --allow-file %s: the file is not valid UTF-8 (save it as UTF-8, with or without a byte order mark)\n", display ? display : path);
+    free(display);
+  }
+  size_t offset = data.len >= 3 && !memcmp(data.ptr, "\xef\xbb\xbf", 3) ? 3 : 0;
+  while (ok && offset < data.len) {
+    char *start = data.ptr + offset;
+    char *end = memchr(start, '\n', data.len - offset);
+    offset = end ? (size_t)(end - data.ptr) + 1 : data.len;
+    if (!end) end = data.ptr + data.len;
+    char *comment = memchr(start, '#', (size_t)(end - start));
+    femu_slice_t trimmed = femu_cli_trim(start, comment ? comment : end);
     if (trimmed.len) {
       char *entry = start + (trimmed.ptr - (const uint8_t *)start);
       entry[trimmed.len] = 0;
       ok = allow_entry(options, entry, trimmed.len);
     }
   }
-  if (!file || (ok && !feof(file))) {
-    int code = errno;
-    fprintf(stderr, "error: --allow-file %s: cannot read: %s (os error %d)\n", path, strerror(code), code);
-    ok = false;
-  }
-  free(line);
-  if (file) fclose(file);
+  femu_ps_buf_free(&data);
   return ok;
 }
 
@@ -1221,14 +1229,14 @@ static bool parse_inspection(int argc, char **argv, inspect_options_t *o) {
   for (int i = o->manifest ? 2 : 3; i < argc; ++i) {
     const char *arg = argv[i];
     const char **dest = NULL;
-    if (!o->manifest && strcmp(arg, "--json") == 0) o->json = true;
+    if (strcmp(arg, "--json") == 0) o->json = true;
     else if (!o->manifest && strcmp(arg, "--deny-ineffective") == 0) o->deny = true;
     else if (!o->manifest && strcmp(arg, "--deny-skipped-services") == 0) o->deny_skips = true;
     else if (o->manifest && strcmp(arg, "--no-config-discovery") == 0) o->discovery = false;
     else {
       if (strcmp(arg, "--config") == 0) dest = &o->config;
       else if (strcmp(arg, "--firebase-json") == 0) dest = &o->firebase;
-      else if (!o->manifest && strcmp(arg, "--only") == 0) dest = &o->only;
+      else if (strcmp(arg, "--only") == 0) dest = &o->only;
       else if (o->manifest && (!strcmp(arg, "-P") || !strcmp(arg, "--project"))) dest = &o->project;
       else if (o->manifest || (strcmp(arg, "--allow") && strcmp(arg, "--allow-file"))) {
         fprintf(stderr, "error: unknown argument %s%s\n", arg, o->manifest ? " (run `fireemu capabilities --help` for the options)" : "");
@@ -1265,7 +1273,14 @@ static bool print_manifest(femu_arena_t *arena, const femu_profile_t *profile) {
   }
   printf("\n  ],\n  \"productionExact\": %s,\n  \"profile\": \"%s\",\n  \"version\": \"0.79.3\"\n}\n",
          profile->production_exact ? "true" : "false", femu_profile_name(profile->kind));
-  return !ferror(stdout);
+  return true;
+}
+
+static int finish_inspection_output(void) {
+  int error = ferror(stdout) ? errno : 0;
+  if (fflush(stdout) != 0) error = errno;
+  if (!ferror(stdout) && !error) return 0;
+  return error == EPIPE ? 0 : io_error("write", "stdout", error ? error : EIO);
 }
 
 static int report_inspection(const inspect_options_t *o, femu_arena_t *arena, const femu_profile_t *profile,
@@ -1316,7 +1331,7 @@ static int report_inspection(const inspect_options_t *o, femu_arena_t *arena, co
   if (o->manifest) {
     if (skip) fprintf(stderr, "note: %s: hosting: %s; Hosting is not started (name it in --only to make this an error)\n", firebase, skip);
     femu_sbuf_free(&out);
-    return print_manifest(arena, profile) ? 0 : 1;
+    return print_manifest(arena, profile) ? finish_inspection_output() : 1;
   }
   if (o->json) {
     if (count) femu_sbuf_puts(&out, "\n  ");
@@ -1329,9 +1344,14 @@ static int report_inspection(const inspect_options_t *o, femu_arena_t *arena, co
       femu_sbuf_puts(&out, ",\n      \"service\": \"hosting\"\n    }\n  ");
     }
     femu_sbuf_puts(&out, "]\n}\n");
-    if (out.oom || fwrite(out.buf, 1, out.len, stdout) != out.len) {
+    if (out.oom) {
       femu_sbuf_free(&out);
       return 1;
+    }
+    if (fwrite(out.buf, 1, out.len, stdout) != out.len && errno != EPIPE) {
+      int error = errno;
+      femu_sbuf_free(&out);
+      return io_error("write", "stdout", error ? error : EIO);
     }
   } else {
     if (path && !count) printf("%s: no ineffective settings\n", path);
@@ -1343,6 +1363,7 @@ static int report_inspection(const inspect_options_t *o, femu_arena_t *arena, co
     }
   }
   femu_sbuf_free(&out);
+  if (finish_inspection_output()) return 1;
   if (!femu_config_lint_refuse(o->deny, denied != 0, o->deny_skips, skip != NULL)) return 0;
   if (o->deny && denied) {
     const char *pronoun = denied == 1 ? "it" : "them";
@@ -1354,7 +1375,7 @@ static int report_inspection(const inspect_options_t *o, femu_arena_t *arena, co
   return 1;
 }
 
-static const char *hosting_site(const femu_json_val_t *site, char *message, size_t cap) {
+static const char *hosting_site(const femu_json_val_t *site, char *message, size_t cap, bool *oom) {
   if (site->kind != FEMU_JSON_OBJECT) return "hosting site must be an object";
   const femu_json_val_t *pub = show_member(site, "public");
   if (!pub || pub->kind != FEMU_JSON_STRING) return "hosting.public must be a string";
@@ -1384,21 +1405,26 @@ static const char *hosting_site(const femu_json_val_t *site, char *message, size
         femu_re2_prog_t prog;
         femu_re2_err_t status = femu_re2_compile(pattern, &prog);
         if (status == FEMU_RE2_OK) femu_re2_destroy(&prog);
-        else if (status == FEMU_RE2_ERR_SYNTAX) {
-          const char *why = NULL;
+        else if (status == FEMU_RE2_ERR_OOM) {
+          *oom = true;
+          return "hosting regex: out of memory";
+        } else {
+          const char *why = "invalid regular expression";
           size_t pos = 0;
           for (size_t k = 0; k < pattern.len; ++k) {
             if (pattern.ptr[k] == '\\') { ++k; continue; }
+            if (k == 0 && (pattern.ptr[k] == '*' || pattern.ptr[k] == '+' || pattern.ptr[k] == '?')) {
+              why = "repetition operator missing expression";
+              break;
+            }
             if (pattern.ptr[k] == '(' || pattern.ptr[k] == '[') {
               pos = k;
               why = pattern.ptr[k] == '(' ? "unclosed group" : "unclosed character class";
             }
           }
-          if (why) {
-            snprintf(message, cap, "hosting regex: regex parse error:\n    %.*s\n    %*s^\nerror: %s",
+          snprintf(message, cap, "hosting regex: regex parse error:\n    %.*s\n    %*s^\nerror: %s",
                      (int)pattern.len, (const char *)pattern.ptr, (int)pos, "", why);
-            return message;
-          }
+          return message;
         }
       }
     }
@@ -1406,7 +1432,7 @@ static const char *hosting_site(const femu_json_val_t *site, char *message, size
   return NULL;
 }
 
-static const char *hosting_error(const femu_json_val_t *root, bool allow, char *err, size_t cap) {
+static const char *hosting_error(const femu_json_val_t *root, bool allow, char *err, size_t cap, bool *oom) {
   const femu_json_val_t *hosting = show_member(root, "hosting");
   if (hosting) {
     bool array = hosting->kind == FEMU_JSON_ARRAY;
@@ -1416,7 +1442,7 @@ static const char *hosting_error(const femu_json_val_t *root, bool allow, char *
     for (size_t i = 0; i < n; ++i) {
       const femu_json_val_t *site = array ? &hosting->u.array_val.items[i] : hosting;
       char message[768];
-      const char *reason = hosting_site(site, message, sizeof(message));
+      const char *reason = hosting_site(site, message, sizeof(message), oom);
       if (reason) {
         if (!array && reason != message) return reason;
         if (!array) { snprintf(err, cap, "%s", reason); return err; }
@@ -1692,6 +1718,13 @@ static bool validate_ignored(const femu_json_val_t *doc, const char *path, const
         }
       }
     } else if (v->kind == FEMU_JSON_OBJECT) {
+      for (size_t j = 0; j < v->u.object_val.count; ++j) {
+        femu_slice_t child = v->u.object_val.members[j].key;
+        if (!femu_slice_eq(child, femu_slice_from_cstr("maxLogicalDelayMillis"))) {
+          fprintf(stderr, "error: %s: unknown config key %s.%.*s%s\n", path, key, (int)child.len, (const char *)child.ptr, hint);
+          return false;
+        }
+      }
       const femu_json_val_t *delay = show_member(v, "maxLogicalDelayMillis");
       key = "firestore.textSearch.visibilityLag.maxLogicalDelayMillis";
       if (!delay) snprintf(err, sizeof(err), "is required");
@@ -1779,14 +1812,16 @@ static int inspect_command(int argc, char **argv, bool manifest) {
     if (!fb_label || !femu_firebase_json_parse_network(cfg.allow_non_loopback_hosts, fb_text, fb_label, base,
                                                        &fb, NULL, NULL, err, sizeof(err))) goto done;
     if (femu_json_parse(fb_text, &arena, &fb_root) != FEMU_JSON_OK || !check_firebase_keys(&fb_root, fb_label, hint)) goto done;
-    if (!selection.given || selection.hosting) skip = hosting_error(&fb_root, cfg.allow_non_loopback_hosts, reason, sizeof(reason));
-    if (skip && selection.given) {
+    bool oom = false;
+    if (!selection.given || selection.hosting) skip = hosting_error(&fb_root, cfg.allow_non_loopback_hosts, reason, sizeof(reason), &oom);
+    if (skip && (selection.given || oom)) {
       fprintf(stderr, "error: %s%s\n", skip, hint);
       goto done;
     }
   }
   const femu_json_val_t *hosting = o.firebase && !skip && (!selection.given || selection.hosting) ? show_member(&fb_root, "hosting") : NULL;
   if (!femu_firebase_json_inspect_project(o.firebase, &fb, discovery, o.project, cfg.auth_project, hosting, err, sizeof(err))) goto done;
+  (void)signal(SIGPIPE, SIG_IGN);
   result = report_inspection(&o, &arena, &cfg.profile, &doc, path, fb_label, skip);
 done:
   if (result && err[0]) fprintf(stderr, "error: %s%s\n", err, hint);

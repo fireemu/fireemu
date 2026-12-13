@@ -36,7 +36,7 @@ typedef struct {
 } femu_config_project_number_t;
 
 typedef struct {
-  femu_profile_t profile;
+  femu_profile_t profile; /* Includes resolved Eventarc authentication. Credential scopes are validated but not retained. */
 
   femu_slice_t auth_project; /* Owned by auth_arena. The selected ID is validated after alias resolution. */
   bool has_http_port, has_firestore_port, has_storage_port, has_functions_port;

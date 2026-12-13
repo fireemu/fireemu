@@ -600,13 +600,15 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
     CHECK(strcmp(err, want) == 0);
     snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":[]}", k_sections[i]);
     CHECK(!femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
-    snprintf(want, sizeof(want), "%s must be an object, found an array", k_sections[i]);
+    bool eventarc = strcmp(k_sections[i], "eventarc") == 0;
+    if (eventarc) snprintf(want, sizeof(want), "eventarc.oauthCredentials must map lowercase SHA-256 digests to objects containing unique nonempty string scopes");
+    else snprintf(want, sizeof(want), "%s must be an object, found an array", k_sections[i]);
     CHECK(strcmp(err, want) == 0);
     bool scheduler = strcmp(k_sections[i], "scheduler") == 0;
-    const char *value = scheduler ? "\"virtual\"" : "1";
+    const char *value = scheduler ? "\"virtual\"" : eventarc ? "\"permissive\"" : "1";
     snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":{\"%s\":%s}}", k_sections[i], k_known[i], value);
     CHECK(femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
-    if (scheduler) want[0] = '\0';
+    if (scheduler || eventarc) want[0] = '\0';
     else snprintf(want, sizeof(want), "%s.%s is not implemented by femu_cli and is ignored\n", k_sections[i], k_known[i]);
     if (strcmp(notes, want) != 0) fprintf(stderr, "section %s: %s", k_sections[i], notes);
     CHECK(strcmp(notes, want) == 0);

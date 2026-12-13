@@ -1,0 +1,11 @@
+Profile	Authentication	Credentials
+strict	absent	absent
+strict	absent	empty
+exact	permissive	absent
+emulator	production	absent
+strict	production	empty
+exact	absent	empty
+exact	production	empty
+emulator	absent	empty
+emulator	permissive	empty
+strict	permissive	empty

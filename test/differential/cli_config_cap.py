@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -48,6 +49,16 @@ def main(native, rust):
         assert (root / "link").is_symlink() and (root / "out").read_bytes() == schema
         check("config", "lint")
         check("capabilities")
+        for args in [("config", "lint"), ("config", "lint", "--json"), ("capabilities",)]:
+            for tool in tools:
+                reader, writer = os.pipe()
+                os.close(reader)
+                with os.fdopen(writer, "wb") as pipe:
+                    proc = subprocess.run([tool, *args], cwd=root, stdout=pipe, stderr=subprocess.PIPE)
+                    assert (proc.returncode, proc.stderr) == (0, b"")
+            with open(os.devnull, "rb") as unwritable:
+                proc = subprocess.run([tools[1], *args], cwd=root, stdout=unwritable, stderr=subprocess.PIPE)
+                assert proc.returncode != 0 and proc.stderr
         cfg = root / "fireemu.json"
         cfg.write_text(json.dumps({"schemaVersion": 1, "bind": "localhost", "firestore": {"rules": "x"}}))
         (root / "allow").write_bytes(b"\xef\xbb\xbf# allow\r\n\r\n bind # local\r\nfirestore.*\r\n")
@@ -62,8 +73,26 @@ def main(native, rust):
         check("config", "lint", "--allow", "bogus.*")
         (root / "allow").write_bytes(b"\xff")
         check("config", "lint", "--allow-file", "allow")
+        (root / "allow").write_bytes(b"unknown\n\xff")
+        check("config", "lint", "--allow-file", "allow")
+        check("capabilities", "--json")
+        check("capabilities", "--only", "auth")
         check("capabilities", "--no-config-discovery")
         check("capabilities", "--config", cfg.name)
+        with table.with_name("cli_eventarc.tsv").open() as rows:
+            for row in csv.DictReader(rows, delimiter="\t"):
+                profile = {"productionExact": True} if row["Profile"] == "exact" else {"profile": row["Profile"]}
+                eventarc = {}
+                if row["Authentication"] != "absent":
+                    eventarc["authentication"] = row["Authentication"]
+                if row["Credentials"] == "empty":
+                    eventarc["oauthCredentials"] = {}
+                cfg.write_text(json.dumps(dict(profile, schemaVersion=1, eventarc=eventarc)))
+                check("capabilities", "--config", cfg.name)
+        for scopes in [["a"], ["a", "a"], [""]]:
+            credentials = {"a" * 64: {"scopes": scopes}}
+            cfg.write_text(json.dumps({"schemaVersion": 1, "eventarc": {"oauthCredentials": credentials}}))
+            check("capabilities", "--config", cfg.name)
         for profile in [{"profile": "emulator"}, {"profile": "strict"}, {"productionExact": True}]:
             cfg.write_text(json.dumps(dict(profile, schemaVersion=1)))
             check("capabilities", "--config", cfg.name, "-P", "demo-test")
@@ -116,6 +145,7 @@ def main(native, rust):
         for invalid in [{"bind": False}, {"bind": "0.0.0.0"}, {"limits": {"catalog": "bad"}},
                         {"limits": {"enforcement": "strict"}}, {"trace": {"enabled": 1}},
                         {"firestore": {"textSearch": {"fidelity": "bad"}}},
+                        {"firestore": {"textSearch": {"visibilityLag": {"maxLogicalDelayMillis": 0, "typo": True}}}},
                         {"firestore": {"textSearch": {"unknown": True}}},
                         {"firestore": {"textSearch": {"fidelity": "strict-validation-only", "scorePrecision": "exact"}}},
                         {"firestore": {"textSearch": {"visibilityPolicy": "virtual-lag"}}},
@@ -136,6 +166,13 @@ def main(native, rust):
         check("config", "lint", "--allow-file", "missing")
         check("capabilities", "--config", "test.toml", "--project", "sample")
         fb = root / "fb.json"
+        for database in [{"rules": 7}, {"rules": "a\nb"}, [{}], [{"rules": "x"}], [{"rules": "x", "instance": "demo"}]]:
+            fb.write_text(json.dumps({"database": database}))
+            check("config", "lint", "--firebase-json", fb.name)
+            check("capabilities", "--firebase-json", fb.name)
+        for section in ["rewrites", "headers"]:
+            fb.write_text(json.dumps({"hosting": {"public": "x", section: [{"regex": "*"}]}}))
+            check("config", "lint", "--firebase-json", fb.name, "--deny-skipped-services")
         fb.write_text('{"hosting":{"source":"."}}')
         for args in [[], ["--only", "auth"], ["--only", "hosting"], ["--json", "--deny-skipped-services"]]:
             check("config", "lint", "--firebase-json", fb.name, *args)
