@@ -36,7 +36,7 @@ struct femu_rtdb_ws {
   ws_pending_t *pending;
   uint32_t remaining;
   ws_text_t joined, host;
-  bool failed;
+  bool failed, long_poll;
 };
 
 static const ws_json_t ws_ok = {.kind = FEMU_RTDB_JSON_STRING, .text = (const uint8_t *)""};
@@ -78,6 +78,11 @@ static void ws_frame(ws_t *ws, const uint8_t *s, size_t n) {
 /* Count Unicode scalar values, not bytes or UTF-16 units. All inputs have already been rendered as UTF-8. */
 static void ws_flush(ws_t *ws, ws_text_t *out, bool ok) {
   if (!ok) ws->failed = true;
+  if (ws->long_poll) {
+    ws_frame(ws, out->bytes, out->len);
+    femu_rtdb_text_free(out);
+    return;
+  }
   size_t chars = 0U;
   for (size_t i = 0U; i < out->len; ++i) chars += (out->bytes[i] & 192U) != 128U;
   if (chars > 16384U) {
@@ -315,6 +320,10 @@ static void ws_read(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *bod
   if (tag && (!ws_integer(tag) || tag->number.i < INT32_MIN || tag->number.i > INT32_MAX)) {
     if (tag->kind == FEMU_RTDB_JSON_NULL) {
       ws_error(ws, r, "internal_error", "An internal error occurred");
+      if (ws->long_poll) {
+        ws->failed = true;
+        return;
+      }
       ws_text_t reset = {0};
       bool ok = ws_append(&reset, "{\"t\":\"c\",\"d\":{\"t\":\"r\",\"d\":") &&
                 ws_quote(&reset, ws->host.bytes, ws->host.len) && ws_append(&reset, "}}");
@@ -1093,6 +1102,11 @@ ws_t *femu_rtdb_ws_open(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t host, 
             ws_append(&out, ",\"s\":\"") && ws_append(&out, session) && ws_append(&out, "\"}}}");
   ws_flush(ws, &out, ok);
   return ws;
+}
+
+uint64_t femu_rtdb_ws_for_long_polling(ws_t *ws) {
+  ws->long_poll = true;
+  return ws->client;
 }
 
 int femu_rtdb_ws_receive(ws_t *ws, femu_slice_t frame, int64_t now, const femu_rtdb_rest_observer_t *observer) {

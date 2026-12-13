@@ -575,6 +575,7 @@ harness verification/cbmc/verify_oidc_refresh_attributes.c proof_oidc_refresh_sp
 # Firestore's WebChannel codec (native/services/femu_fs_webchannel.c): UTF-16 units, decimal width, the u64 parse
 # (exact under 20 digits, the u64::MAX boundary at 20) and a frame's layout.
 harness verification/cbmc/verify_rtdb_ws.c proof_rtdb_ws_limit 0 "-Inative/rtdb" "--object-bits 12 --unwind 2"
+harness verification/cbmc/verify_rtdb_lp.c proof_rtdb_lp_limit 0 "-Inative/rtdb" "--object-bits 12 --unwind 2"
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_utf16_units 0 "-Inative/rtdb" "--object-bits 12 --unwind 8"
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_decimal_digits 0 "-Inative/rtdb" "--object-bits 12 --unwind 22"
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64 0 "-Inative/rtdb" "--object-bits 12 --unwind 8"

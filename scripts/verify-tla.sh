@@ -855,6 +855,7 @@ schedule_tlc RtdbMultiPathUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbMultiPathUpdate no_fork AllOrNothing
 schedule_tlc_violation RtdbMultiPathUpdate no_sort NoOverlapWritten
 schedule_tlc RtdbWs "$TLC_WORKERS_LIGHT"
+schedule_tlc RtdbLp "$TLC_WORKERS_LIGHT"
 schedule_tlc RtdbCoverage "$TLC_WORKERS_LIGHT"
 schedule_tlc RtdbPatchRules "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbPatchRules old_snapshot AuthorizedPublication
