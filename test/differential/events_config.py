@@ -76,15 +76,24 @@ def main() -> int:
                 print(f"PICT ROW MISMATCH [{idx}] {row}:\n  native={got}\n  ref   ={exp}", file=sys.stderr)
                 return 1
 
-        # Unknown key check
-        bad = {"schemaVersion": 1, "events": {"bogus": 1}}
-        got_bad = run_show(native, bad, tdir / "bad-n")
-        exp_bad = run_show(reference, bad, tdir / "bad-r")
-        if got_bad != exp_bad:
-            print(f"UNKNOWN KEY MISMATCH:\n  native={got_bad}\n  ref   ={exp_bad}", file=sys.stderr)
-            return 1
+        # Unknown key, type-mismatch, and UINT64 clamp checks
+        extra_cases = [
+            {"schemaVersion": 1, "events": {"bogus": 1}},
+            {"schemaVersion": 1, "events": []},
+            {"schemaVersion": 1, "events": {"delivery": True}},
+            {"schemaVersion": 1, "events": {"maxAttempts": "7"}},
+            {"schemaVersion": 1, "events": {"maxAttempts": 7.0}},
+            {"schemaVersion": 1, "events": {"maxAttempts": 9223372036854775808}},
+            {"schemaVersion": 1, "events": {"maxAttempts": 18446744073709551615}},
+        ]
+        for idx, extra in enumerate(extra_cases):
+            got_ex = run_show(native, extra, tdir / f"ex-n{idx}")
+            exp_ex = run_show(reference, extra, tdir / f"ex-r{idx}")
+            if got_ex != exp_ex:
+                print(f"EXTRA CASE MISMATCH [{idx}] {extra}:\n  native={got_ex}\n  ref   ={exp_ex}", file=sys.stderr)
+                return 1
 
-    print(f"events_config: {len(rows)} PICT rows + unknown key matched Rust")
+    print(f"events_config: {len(rows)} PICT rows + {len(extra_cases)} edge cases matched Rust")
     return 0
 
 

@@ -1325,7 +1325,9 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
   }
   if (ok && rt->srv->events_max_attempts > 0U) {
     for (uint32_t i = 0U; i < next->count; i++) {
-      if (next->defs[i].retry_enabled) next->defs[i].retry_policy.max_attempts = rt->srv->events_max_attempts;
+      if (next->defs[i].retry_enabled && next->defs[i].kind != FEMU_FN_TRIG_SCHEDULE) {
+        next->defs[i].retry_policy.max_attempts = rt->srv->events_max_attempts;
+      }
     }
   }
   return ok;

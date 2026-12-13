@@ -1181,21 +1181,29 @@ static bool read_events(cfg_ctx_t *c, const femu_json_val_t *root) {
   c->cfg->events_max_attempts = 4U;
   const femu_json_val_t *ev = member(root, "events");
   if (ev == NULL) return true;
-  if (ev->kind != FEMU_JSON_OBJECT) return true; /* Rust `obj.get("events").and_then(Value::as_object)` */
+  if (ev->kind != FEMU_JSON_OBJECT) {
+    return cfg_fail(c, "events must be an object, found %s", kind_phrase(ev));
+  }
   if (!check_known(c, "events", ev, k_events_keys, COUNT_OF(k_events_keys))) return false;
   const femu_json_val_t *delivery = member(ev, "delivery");
-  if (delivery != NULL && delivery->kind == FEMU_JSON_STRING &&
-      !femu_slice_eq(delivery->u.str_val, femu_slice_from_cstr("exactly-once-test"))) {
-    char quoted[160];
-    debug_quote(delivery->u.str_val, quoted, sizeof(quoted));
-    return cfg_fail(c, "events.delivery %s is declared but not implemented; use \"exactly-once-test\"", quoted);
+  if (delivery != NULL) {
+    if (delivery->kind != FEMU_JSON_STRING) {
+      return cfg_fail(c,
+                      "events.delivery must be a string (one of \"exactly-once-test\", \"at-least-once\", "
+                      "\"chaos\"), found %s",
+                      kind_phrase(delivery));
+    }
+    if (!femu_slice_eq(delivery->u.str_val, femu_slice_from_cstr("exactly-once-test"))) {
+      char quoted[160];
+      debug_quote(delivery->u.str_val, quoted, sizeof(quoted));
+      return cfg_fail(c, "events.delivery %s is declared but not implemented; use \"exactly-once-test\"", quoted);
+    }
   }
   const femu_json_val_t *ma = member(ev, "maxAttempts");
-  if (ma != NULL && ma->kind == FEMU_JSON_INT64) {
-    if (ma->u.int64_val < 1) {
-      return cfg_fail(c, "events.maxAttempts must be at least 1");
-    }
-    c->cfg->events_max_attempts = femu_events_max_attempts_clamp((uint64_t)ma->u.int64_val);
+  if (ma != NULL) {
+    uint64_t raw = 0U;
+    if (!read_schema_number(c, ma, "events", "maxAttempts", 1U, UINT64_MAX, &raw)) return false;
+    c->cfg->events_max_attempts = femu_events_max_attempts_clamp(raw);
   }
   return true;
 }
