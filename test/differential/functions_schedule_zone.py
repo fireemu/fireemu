@@ -68,10 +68,75 @@ def compare(root, profile, source, rows, native, reference, sdk, configured=None
         assert actual[name]["timeZone"] == rust[name]["timeZone"] == zone, (profile, source, name, actual[name], rust[name])
 
 
+SDK_FIXTURE = """
+const {onSchedule} = require("firebase-functions/v2/scheduler");
+exports.emptyZone = onSchedule({schedule: "every 5 minutes", timeZone: ""}, () => {});
+function define(name, platform, field, kind) {
+  const trigger = {schedule: "every 5 minutes", timeZone: "Asia/Tokyo"};
+  const original = trigger[field];
+  let reads = 0;
+  const values = {
+    valid: original,
+    null: null,
+    reset: {[Symbol.for("firebase-functions:ResetValue:Tag")]: true},
+    empty: "",
+    number: 42,
+    expression: {get value() {
+      if (++reads !== 1) throw Error("read twice");
+      return () => original;
+    }},
+    unresolved: {value: () => undefined},
+    async: {value: () => Promise.resolve(original)},
+    cel: "{{ params.VALUE }}",
+  };
+  if (kind === "absent") delete trigger[field];
+  else trigger[field] = values[kind];
+  exports[name] = Object.assign(() => {}, {__endpoint: {platform, scheduleTrigger: trigger}});
+}
+"""
+
+
+def compare_sdk(root, native, reference, sdk):
+    (root / "node_modules").symlink_to(sdk, target_is_directory=True)
+    (root / "package.json").write_text('{"name":"schedule-sdk","main":"index.cjs"}')
+    (root / "settings.json").write_text(json.dumps({
+        "schemaVersion": 1, "profile": "emulator", "functions": {"source": "."},
+    }))
+    source = [SDK_FIXTURE]
+    expected = set()
+    rejected = {"emptyZone"}
+    with TABLE.with_name("functions-schedule-sdk.tsv").open(newline="") as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            generation, field, value = row["Generation"], row["Field"], row["Value"]
+            name = generation + field + value
+            source.append(f'define("{name}", "gcf{generation}", "{field}", "{value}");')
+            optional = field == "timeZone" and value in ("absent", "null", "reset")
+            (expected if optional or value in ("valid", "expression") else rejected).add(name)
+    (root / "index.cjs").write_text("\n".join(source))
+
+    def snapshot(binary, rust):
+        scratch = root / ("rust" if rust else "native")
+        scratch.mkdir()
+        (status, body), = inventory(binary, root, scratch, rust, enqueue=False)
+        assert status == 200, body
+        served = {entry["name"]: entry["trigger"] for entry in body["functions"]}
+        ignored = {entry["name"]: entry for entry in body["status"]["ignored"]}
+        assert served.keys() == expected, served
+        assert ignored.keys() == rejected, ignored
+        return served, ignored
+
+    rust = snapshot(reference, True)
+    actual = snapshot(native, False)
+    assert actual == rust, (actual, rust)
+    print(f"SDK schedules matched for {len(expected)} served and {len(rejected)} ignored exports")
+
+
 def main():
     native, reference, sdk = (Path(arg).resolve() for arg in sys.argv[1:])
     with TABLE.open(newline="") as stream:
         table = list(csv.DictReader(stream, delimiter="\t"))
+    with tempfile.TemporaryDirectory(prefix="femu-schedule-sdk-") as directory:
+        compare_sdk(Path(directory), native, reference, sdk)
     for profile in ("strict", "emulator"):
         for source in ("sdk", "manifest"):
             rows = [r for r in table if r["Profile"] == profile and r["Source"] == source]
