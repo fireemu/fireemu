@@ -20205,6 +20205,48 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_width(void) {
   CHECK(fclose(matrix) == 0 && rows == 12U);
 }
 
+static void check_pipeline_stream_transaction(femu_services_t *svc, femu_arena_t *arena,
+                                               femu_i128_t now, uint8_t *request, size_t size) {
+  const femu_slice_t route = femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline");
+  const femu_slice_t owner = femu_slice_from_cstr("Bearer owner");
+  uint8_t *frame = NULL;
+  size_t len = 0U;
+  bool mutated = false;
+  uint32_t status;
+  const char *message;
+  uint8_t options[] = {0x12U, 0U};
+  size_t n = size + m5_pb_bytes(request + size, 6U, options, sizeof(options));
+  femu_grpc_producer_t *producer = NULL;
+  CHECK(femu_services_dispatch_grpc_streaming(svc, route, owner, femu_slice_from_bytes(request, n), now, arena,
+      &status, &message, &frame, &len, &mutated, &producer));
+  CHECK(status == 0U && producer && svc->txs[0].state == FEMU_TX_SLOT_ACTIVE_RO);
+  femu_arena_reset_state(arena);
+  femu_grpc_producer_free(producer);
+  CHECK(svc->txs[0].state == FEMU_TX_SLOT_ROLLED_BACK);
+  CHECK(femu_services_dispatch_grpc_streaming(svc, route, owner, femu_slice_from_bytes(request, n), now, arena,
+      &status, &message, &frame, &len, &mutated, &producer));
+  CHECK(status == 0U && producer);
+  femu_arena_reset_state(arena);
+  CHECK(femu_grpc_producer_next(producer, &frame, &len, NULL));
+  CHECK(len >= 7U + FEMU_TX_TOKEN_BYTES && frame[5] == 10U && frame[6] == FEMU_TX_TOKEN_BYTES);
+  n = size + m5_pb_bytes(request + size, 5U, frame + 7U, FEMU_TX_TOKEN_BYTES);
+  free(frame);
+  femu_grpc_producer_free(producer);
+  CHECK(svc->txs[1].state == FEMU_TX_SLOT_ACTIVE_RO);
+  CHECK(femu_services_dispatch_grpc_streaming(svc, route, owner, femu_slice_from_bytes(request, n), now, arena,
+      &status, &message, &frame, &len, &mutated, &producer));
+  CHECK(status == 0U && producer);
+  femu_grpc_producer_free(producer);
+  CHECK(svc->txs[1].state == FEMU_TX_SLOT_ACTIVE_RO);
+  n += m5_pb_varint_field(request + n, 9U, 1U);
+  CHECK(femu_services_dispatch_grpc_streaming(svc, route, owner, femu_slice_from_bytes(request, n), now, arena,
+      &status, &message, &frame, &len, &mutated, &producer));
+  CHECK(status == 0U && producer && svc->txs[1].state == FEMU_TX_SLOT_TERMINATED);
+  CHECK(femu_grpc_producer_next(producer, &frame, &len, NULL) && len > 5U && frame[5] == 18U);
+  free(frame);
+  femu_grpc_producer_free(producer);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc(void) {
   FILE *matrix = fopen("verification/pict/enterprise-pipeline-grpc.tsv", "r"); CHECK(matrix != NULL);
   char line[128]; CHECK(fgets(line, sizeof(line), matrix) != NULL);
@@ -20277,6 +20319,7 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc(void) {
       free(frame);
       CHECK(femu_grpc_producer_next(producer, &frame, &len, &capacity) && !frame && !len && !capacity);
       femu_grpc_producer_free(producer);
+      check_pipeline_stream_transaction(&svc, &arena, now, request, rn);
     }
     free(framed);
     if (rows == 0U) {
