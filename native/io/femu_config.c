@@ -1,5 +1,6 @@
 #include "femu_auth_signin_config.h"
 #include "femu_auth_password_policy.h"
+#include "femu_auth_totp.h"
 #include "femu_config.h"
 
 /* The bundled lookup uses C strings, so the complete byte sequence must fit and contain no NUL. */
@@ -1597,6 +1598,81 @@ static bool read_auth_password_policy(cfg_ctx_t *c, const femu_json_val_t *polic
   return true;
 }
 
+static bool read_auth_totp(cfg_ctx_t *c, const femu_json_val_t *totp, femu_profile_t *p) {
+  static const char *const k_totp_keys[] = {"periodSeconds", "digits", "windowSteps", "enrollmentSessionTtlSeconds",
+                                            "revealCodes"};
+  if (totp->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "auth.totp must be an object");
+  if (!check_known(c, "auth.totp", totp, k_totp_keys, COUNT_OF(k_totp_keys))) return false;
+  const femu_json_val_t *reveal = member(totp, "revealCodes");
+  if (reveal != NULL) {
+    if (reveal->kind != FEMU_JSON_BOOL) return cfg_fail(c, "auth.totp.revealCodes must be a boolean");
+    p->auth_totp_reveal_codes = reveal->u.bool_val;
+    p->explicit_keys |= 1U << (unsigned)FEMU_DEVDEF_AUTH_TOTP_REVEAL_CODES;
+  }
+  uint32_t period_seconds = 30U;
+  const femu_json_val_t *period = member(totp, "periodSeconds");
+  if (period != NULL) {
+    uint64_t val = 0ULL;
+    if (period->kind == FEMU_JSON_INT64 && period->u.int64_val > 0) val = (uint64_t)period->u.int64_val;
+    else if (period->kind == FEMU_JSON_UINT64 && period->u.uint64_val > 0ULL) val = period->u.uint64_val;
+    else return cfg_fail(c, "auth.totp.periodSeconds must be a positive integer");
+    if (val > UINT32_MAX) return cfg_fail(c, "auth.totp.periodSeconds is too large");
+    period_seconds = (uint32_t)val;
+  }
+  uint8_t digits = 6U;
+  const femu_json_val_t *jdigits = member(totp, "digits");
+  if (jdigits != NULL) {
+    uint64_t val = 0ULL;
+    bool ok = false;
+    if (jdigits->kind == FEMU_JSON_INT64 && jdigits->u.int64_val >= 0) {
+      val = (uint64_t)jdigits->u.int64_val;
+      ok = femu_auth_totp_digits_ok(val);
+    } else if (jdigits->kind == FEMU_JSON_UINT64) {
+      val = jdigits->u.uint64_val;
+      ok = femu_auth_totp_digits_ok(val);
+    }
+    if (!ok) return cfg_fail(c, "auth.totp.digits must be an integer from 6 through 8");
+    digits = (uint8_t)val;
+  }
+  uint8_t window_steps = 1U;
+  const femu_json_val_t *jwindow = member(totp, "windowSteps");
+  if (jwindow != NULL) {
+    uint64_t val = 0ULL;
+    bool ok = false;
+    if (jwindow->kind == FEMU_JSON_INT64 && jwindow->u.int64_val >= 0) {
+      val = (uint64_t)jwindow->u.int64_val;
+      ok = femu_auth_totp_window_ok(val);
+    } else if (jwindow->kind == FEMU_JSON_UINT64) {
+      val = jwindow->u.uint64_val;
+      ok = femu_auth_totp_window_ok(val);
+    }
+    if (!ok) return cfg_fail(c, "auth.totp.windowSteps must be an integer from 0 through 10");
+    window_steps = (uint8_t)val;
+  }
+  int64_t ttl_seconds = 900LL;
+  const femu_json_val_t *jttl = member(totp, "enrollmentSessionTtlSeconds");
+  if (jttl != NULL) {
+    if (jttl->kind == FEMU_JSON_INT64 && jttl->u.int64_val > 0) {
+      ttl_seconds = jttl->u.int64_val;
+    } else if (jttl->kind == FEMU_JSON_UINT64 && jttl->u.uint64_val > 0ULL) {
+      if (jttl->u.uint64_val > (uint64_t)INT64_MAX) {
+        return cfg_fail(c, "auth.totp.enrollmentSessionTtlSeconds is too large");
+      }
+      ttl_seconds = (int64_t)jttl->u.uint64_val;
+    } else {
+      return cfg_fail(c, "auth.totp.enrollmentSessionTtlSeconds must be a positive integer");
+    }
+  }
+  if (!(totp->u.object_val.count == 1U && reveal != NULL)) {
+    p->auth_totp_configured = true;
+    p->auth_totp_period_seconds = period_seconds;
+    p->auth_totp_digits = digits;
+    p->auth_totp_window_steps = window_steps;
+    p->auth_totp_enrollment_session_ttl_seconds = ttl_seconds;
+  }
+  return true;
+}
+
 static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *scratch) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *a = member(root, "auth");
@@ -1662,6 +1738,8 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   if (!read_auth_project_switches(c, a, p)) return false;
   const femu_json_val_t *policy = member(a, "passwordPolicy");
   if (policy != NULL && !read_auth_password_policy(c, policy, p)) return false;
+  const femu_json_val_t *totp = member(a, "totp");
+  if (totp != NULL && !read_auth_totp(c, totp, p)) return false;
   const femu_json_val_t *mfa = member(a, "mfa");
   char mfa_err[512];
   if (mfa != NULL && mfa->kind != FEMU_JSON_NULL && !femu_auth_parse_mfa_seed(mfa, p, mfa_err, sizeof(mfa_err))) {
@@ -1701,7 +1779,7 @@ static bool read_auth(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *s
   static const char *const k_read[] = {"improvedEmailPrivacy", "idTokenSigning", "requireClientApiKey", "apiKeys",
                                        "tenantIdFormat", "allowUnsignedCustomTokens", "allowUnsignedIdTokens",
                                        "customTokenSigners", "idpSigners", "idpAssertions", "signIn", "client",
-                                       "passwordPolicy", "mfa", "authorizedDomains", "multiTenant"};
+                                       "passwordPolicy", "totp", "mfa", "authorizedDomains", "multiTenant"};
   note_unimplemented(c, "auth", a, k_read, COUNT_OF(k_read));
   return true;
 }
