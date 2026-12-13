@@ -1632,7 +1632,8 @@ static int cmd_up(int argc, char **argv) {
   cfg.auth_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_AUTH) == 0U;
   cfg.firestore_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FIRESTORE) == 0U;
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
-  bool discovered = (!owned.has_config || owned.config_discovered) && !owned.has_firebase_json && !owned.no_config_discovery;
+  bool discovered = (!owned.has_config && !owned.has_firebase_json && !owned.no_config_discovery) ||
+                    (owned.config_discovered && !firebase_json_flag);
   if (!apply_up_project(&cfg, &owned, requested_project, discovered)) {
     free(appcheck_config);
     up_owned_free(&owned);
