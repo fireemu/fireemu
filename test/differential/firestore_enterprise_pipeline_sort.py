@@ -30,6 +30,7 @@ def projected_cases(run, profile, argument, badsort, table):
             if row["Profile"] != profile:
                 continue
             mapping, key = {
+                "collision": ({"v": "src", "dst.k": "v"}, "v.k"),
                 "child": ({"dst": "src"}, "dst.k"),
                 "quoted": ({"dst": "src"}, "`dst`.`k`"),
                 "parent": ({"dst.k": "v"}, "dst"),
@@ -52,4 +53,9 @@ def projected_cases(run, profile, argument, badsort, table):
             status, body = run(stages + [{"name": "sort", "args": args}])
             assert (status != 200) == row["Keys"].startswith("bad"), (row, status, body)
             result["projected_" + "_".join(row.values())] = status, body
+    valid = argument("v", "ascending")
+    invalid = badsort["args"][0]
+    bad_limit = {"name": "limit", "args": [{"stringValue": "x"}]}
+    for index, args in enumerate(([invalid, valid], [valid, invalid])):
+        result[f"projected_bad_sort_{index}"] = run([{"name": "sort", "args": args}, bad_limit])
     return result
