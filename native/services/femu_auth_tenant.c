@@ -735,6 +735,12 @@ bool femu_auth_seed_tenants(const femu_services_t *svc,
       femu_btree_destroy(&staged);
       return false;
     }
+    femu_slice_t proj = svc->auth_active_project.len > 0U ? svc->auth_active_project : svc->project_id;
+    doc = auth_config_apply_tenant_overrides(svc, proj, seed->id, doc, arena);
+    if (doc == NULL || arena->allocation_failed) {
+      femu_btree_destroy(&staged);
+      return false;
+    }
     uint64_t inc = 1ULL;
     femu_slice_t seq_raw;
     if (femu_btree_get(&staged, femu_slice_from_cstr(kSeqKey), &seq_raw)) {
