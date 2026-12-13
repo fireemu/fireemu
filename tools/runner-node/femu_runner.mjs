@@ -2166,7 +2166,19 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
                 ...(ur.photo_url !== undefined ? { photoURL: ur.photo_url } : {}),
                 ...(ur.phone_number !== undefined ? { phoneNumber: ur.phone_number } : {}),
                 disabled: !!ur.disabled,
+                ...(ur.custom_claims !== undefined ? { customClaims: ur.custom_claims } : {}),
                 ...(ur.tenant_id !== undefined ? { tenantId: ur.tenant_id } : {}),
+                ...(ur.multi_factor && Array.isArray(ur.multi_factor.enrolled_factors) ? {
+                  multiFactor: {
+                    enrolledFactors: ur.multi_factor.enrolled_factors.map((f) => ({
+                      uid: f.uid,
+                      factorId: f.factor_id,
+                      ...(f.display_name !== undefined ? { displayName: f.display_name } : {}),
+                      ...(f.enrollment_time !== undefined ? { enrollmentTime: f.enrollment_time } : {}),
+                      ...(f.phone_number !== undefined ? { phoneNumber: f.phone_number } : {}),
+                    })),
+                  },
+                } : {}),
                 providerData: Array.isArray(ur.provider_data)
                   ? ur.provider_data.map((p) => ({
                       providerId: p.provider_id,
@@ -2191,9 +2203,14 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
                     ...(claims.oauth_refresh_token ? { refreshToken: claims.oauth_refresh_token } : {}),
                   }
                 : undefined;
+              const fullEventType = claims.event_type
+                ? (claims.event_type.startsWith("providers/")
+                    ? claims.event_type
+                    : `providers/cloud.auth/eventTypes/user.${claims.event_type}`)
+                : undefined;
               context = {
                 ...(claims.event_id ? { eventId: claims.event_id } : {}),
-                ...(claims.event_type ? { eventType: claims.event_type } : {}),
+                ...(fullEventType ? { eventType: fullEventType } : {}),
                 ...(claims.locale ? { locale: claims.locale } : {}),
                 ...(claims.ip_address ? { ipAddress: claims.ip_address } : {}),
                 ...(claims.user_agent ? { userAgent: claims.user_agent } : {}),

@@ -29,7 +29,7 @@ void proof_fs_query_limits(void) {
   if (a <= UINT64_MAX - b) assert(s == a + b);
   else assert(s == UINT64_MAX);
 
-  /* Bounded multiplication (exact) + 64-bit overflow boundary cases (general 64-bit mul/div is proven in PAL/Z3). */
+  /* Bounded multiplication (exact on 16-bit operands) + 64-bit overflow boundary cases. */
   uint64_t ma = (uint64_t)nondet_u16();
   uint64_t mb = (uint64_t)nondet_u16();
   assert(femu_fs_sat_mul_u64(ma, mb) == ma * mb);

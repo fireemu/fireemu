@@ -3472,10 +3472,23 @@ static void fs_rules_log_denial(const femu_services_t *svc,
                                 const femu_cel_auth_t *auth,
                                 const char *reason) {
   if (svc == NULL || !svc->rules_denial_log_active) return;
+  const char *loc_prefix = strcmp(service, "storage") == 0 ? "bucket " : "database ";
   fprintf(stderr, "note: %s: Security Rules denied %s on ", service, fs_cel_method_name(method));
   fs_rules_fput_quoted(stderr, path);
-  fprintf(stderr, " in ");
-  fs_rules_fput_quoted(stderr, location);
+  fprintf(stderr, " in \"%s", loc_prefix);
+  size_t lim = location.len < 200U ? location.len : 200U;
+  for (size_t i = 0U; i < lim; i++) {
+    uint8_t b = location.ptr[i];
+    if (b == '"' || b == '\\') {
+      fputc('\\', stderr);
+      fputc((int)b, stderr);
+    } else if (b < 0x20U || b == 0x7FU) {
+      fprintf(stderr, "\\u{%x}", (unsigned)b);
+    } else {
+      fputc((int)b, stderr);
+    }
+  }
+  fputc('"', stderr);
   if (auth != NULL && auth->present && auth->uid.len > 0U) {
     fprintf(stderr, " (request.auth.uid ");
     fs_rules_fput_quoted(stderr, auth->uid);
@@ -4845,7 +4858,16 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
         return FEMU_SVC_ERR_OOM;
       }
       if (q_budget.exceeded || eres.decision != FEMU_CEL_DECISION_ALLOW) {
-        fs_rules_log_denial(svc, "firestore", FEMU_CEL_METHOD_LIST, query->collection_id, database_id, auth,
+        femu_slice_t qpath = query->collection_id;
+        if (query->parent_doc.len > 0U) {
+          femu_sbuf_t qp;
+          femu_sbuf_init(&qp, arena, query->parent_doc.len + query->collection_id.len + 2U);
+          (void)femu_sbuf_put(&qp, query->parent_doc.ptr, query->parent_doc.len);
+          (void)femu_sbuf_put_byte(&qp, '/');
+          (void)femu_sbuf_put(&qp, query->collection_id.ptr, query->collection_id.len);
+          (void)femu_sbuf_finish_arena(&qp, &qpath);
+        }
+        fs_rules_log_denial(svc, "firestore", FEMU_CEL_METHOD_LIST, qpath, database_id, auth,
                             q_budget.exceeded ? "read budget exceeded" : "no allow rule matched");
         return FEMU_SVC_ERR_PERMISSION_DENIED;
       }

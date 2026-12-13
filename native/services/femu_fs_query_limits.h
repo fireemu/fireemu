@@ -41,7 +41,7 @@ static inline bool femu_fs_query_components_ok(size_t total)
 
 /* Saturating 64-bit addition for DNF disjunction / component counts. */
 static inline uint64_t femu_fs_sat_add_u64(uint64_t a, uint64_t b)
-  _ensures(return >= a && return >= b)
+  _ensures(return >= a && return >= b && ((a == 0ULL && b == 0ULL) ==> return == 0ULL))
 {
   return (a > 18446744073709551615ULL - b) ? 18446744073709551615ULL : (a + b);
 }

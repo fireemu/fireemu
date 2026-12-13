@@ -7805,6 +7805,40 @@ static bool auth_begin_second_factor_staged_ex(femu_services_t *svc,
   }
   femu_btree_adopt_fork(&svc->auth_store, staged);
   svc->next_oob_seq++;
+  if (svc->auth_log_action_codes_active && svc->profile.auth_totp_reveal_codes &&
+      u->mfa_factors != NULL && u->mfa_factors->kind == FEMU_JSON_ARRAY) {
+    uint64_t step = auth_totp_step(svc, now);
+    int64_t period = auth_totp_period_secs(svc);
+    femu_timestamp_t ts = femu_services_i128_to_ts(now);
+    int64_t rem = period - (ts.seconds >= 0 ? (ts.seconds % period) : 0);
+    unsigned digs = (unsigned)auth_totp_digits_count(svc);
+    femu_slice_t tenant = auth_tenant_current();
+    for (size_t fi = 0U; fi < u->mfa_factors->u.array_val.count; fi++) {
+      const femu_json_val_t *f = &u->mfa_factors->u.array_val.items[fi];
+      if (f->kind != FEMU_JSON_OBJECT) continue;
+      femu_slice_t secret = auth_json_str_member(f, "totpSecret");
+      if (secret.len == 0U) continue;
+      uint8_t dec_raw[FEMU_AUTH_TOTP_SECRET_BYTES];
+      size_t dec_len = 0U;
+      if (!femu_base32_decode(secret, dec_raw, sizeof(dec_raw), &dec_len)) continue;
+      uint32_t tcode = auth_totp_code_at(svc, dec_raw, dec_len, step);
+      auth_wipe_bytes(dec_raw, sizeof(dec_raw));
+      femu_slice_t fid = auth_json_str_member(f, "mfaEnrollmentId");
+      if (tenant.len > 0U) {
+        fprintf(stdout, "  auth: To sign in with TOTP MFA as user %.*s (tenant %.*s) factor %.*s, use the code %0*u (%" PRId64 "s left).\n",
+                (int)u->uid.len, (const char *)u->uid.ptr,
+                (int)tenant.len, (const char *)tenant.ptr,
+                (int)fid.len, (const char *)fid.ptr,
+                (int)digs, (unsigned)tcode, rem);
+      } else {
+        fprintf(stdout, "  auth: To sign in with TOTP MFA as user %.*s factor %.*s, use the code %0*u (%" PRId64 "s left).\n",
+                (int)u->uid.len, (const char *)u->uid.ptr,
+                (int)fid.len, (const char *)fid.ptr,
+                (int)digs, (unsigned)tcode, rem);
+      }
+      fflush(stdout);
+    }
+  }
   *out_status = 200U;
   *out_reason = "OK";
   *out_content_type = "application/json";
@@ -11619,10 +11653,21 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
     }
 
+    femu_sbuf_t email_ctx;
+    femu_sbuf_init(&email_ctx, arena, 192U + email.len);
+    (void)femu_sbuf_puts(&email_ctx, "{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSendEmail\",\"email\":");
+    (void)femu_sbuf_put_json_str(&email_ctx, email);
+    (void)femu_sbuf_puts(&email_ctx, ",\"emailType\":");
+    (void)femu_sbuf_put_json_str(&email_ctx, rtype);
+    (void)femu_sbuf_put_byte(&email_ctx, '}');
+    femu_slice_t email_ctx_sl;
+    if (!femu_sbuf_finish_arena(&email_ctx, &email_ctx_sl)) {
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
     if (!auth_run_blocking_hook(svc,
                                 2U, /* beforeSendEmail */
                                 NULL,
-                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSendEmail\"}"),
+                                email_ctx_sl,
                                 now,
                                 arena,
                                 NULL,

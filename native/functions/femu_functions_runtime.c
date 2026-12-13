@@ -3622,7 +3622,44 @@ static void rt_append_prod_blocking_user_record(fn_dynbuf_t *b, const femu_json_
     first = false;
     fn_db_puts(b, "\"disabled\":true");
   }
+  const femu_json_val_t *cc = femu_json_object_get(uval, femu_slice_from_cstr("customClaims"));
+  if (cc != NULL && cc->kind == FEMU_JSON_OBJECT && cc->u.object_val.count > 0U) {
+    femu_arena_t ca;
+    if (femu_arena_init(&ca, 1024U)) {
+      femu_slice_t cc_raw;
+      if (femu_json_write(cc, &ca, &cc_raw) == FEMU_JSON_OK) {
+        if (!first) fn_db_puts(b, ",");
+        first = false;
+        fn_db_puts(b, "\"custom_claims\":");
+        fn_db_append(b, (const char *)cc_raw.ptr, cc_raw.len);
+      }
+      femu_arena_destroy(&ca);
+    }
+  }
   rt_append_json_str_member(b, "tenant_id", femu_json_object_get(uval, femu_slice_from_cstr("tenantId")), &first);
+  const femu_json_val_t *mf = femu_json_object_get(uval, femu_slice_from_cstr("multiFactor"));
+  const femu_json_val_t *ef = (mf != NULL && mf->kind == FEMU_JSON_OBJECT)
+                                  ? femu_json_object_get(mf, femu_slice_from_cstr("enrolledFactors"))
+                                  : NULL;
+  if (ef != NULL && ef->kind == FEMU_JSON_ARRAY && ef->u.array_val.count > 0U) {
+    if (!first) fn_db_puts(b, ",");
+    first = false;
+    fn_db_puts(b, "\"multi_factor\":{\"enrolled_factors\":[");
+    for (size_t i = 0U; i < ef->u.array_val.count; i++) {
+      const femu_json_val_t *fe = &ef->u.array_val.items[i];
+      if (fe->kind != FEMU_JSON_OBJECT) continue;
+      if (i != 0U) fn_db_puts(b, ",");
+      fn_db_puts(b, "{");
+      bool ff = true;
+      rt_append_json_str_member(b, "uid", femu_json_object_get(fe, femu_slice_from_cstr("uid")), &ff);
+      rt_append_json_str_member(b, "factor_id", femu_json_object_get(fe, femu_slice_from_cstr("factorId")), &ff);
+      rt_append_json_str_member(b, "display_name", femu_json_object_get(fe, femu_slice_from_cstr("displayName")), &ff);
+      rt_append_json_str_member(b, "enrollment_time", femu_json_object_get(fe, femu_slice_from_cstr("enrollmentTime")), &ff);
+      rt_append_json_str_member(b, "phone_number", femu_json_object_get(fe, femu_slice_from_cstr("phoneNumber")), &ff);
+      fn_db_puts(b, "}");
+    }
+    fn_db_puts(b, "]}");
+  }
   const femu_json_val_t *pds = femu_json_object_get(uval, femu_slice_from_cstr("providerData"));
   if (!first) fn_db_puts(b, ",");
   first = false;
