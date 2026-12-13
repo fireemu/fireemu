@@ -891,48 +891,6 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
   rt->worker_pgid = -1;
 }
 
-static bool rt_resolve_node_exe(char *path, size_t capacity) {
-  femu_node_location_t node;
-  if (femu_find_node(&node) && strlen(node.path) < capacity) {
-    strcpy(path, node.path);
-    return true;
-  }
-  const char *env_node = getenv("FIREEMU_NODE");
-  if (env_node != NULL && env_node[0] != '\0') return false;
-  static const char *const k_fallbacks[] = {"/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"};
-  for (size_t i = 0U; i < sizeof(k_fallbacks) / sizeof(k_fallbacks[0]); i++) {
-    if (strlen(k_fallbacks[i]) < capacity && access(k_fallbacks[i], X_OK) == 0) {
-      strcpy(path, k_fallbacks[i]);
-      return true;
-    }
-  }
-  return false;
-}
-
-static bool rt_resolve_custom_runner(const femu_fn_runtime_t *rt, char *path, size_t capacity) {
-  const char *program = rt->runner_argv[0];
-  if (program[0] == '\0') return false;
-  if (strchr(program, '/') != NULL) {
-    int size = snprintf(path, capacity, "%s", program);
-    return size >= 0 && (size_t)size < capacity;
-  }
-
-  const char *entry = getenv("PATH");
-  if (entry == NULL) entry = "/usr/bin:/bin";
-  for (;;) {
-    const char *end = strchr(entry, ':');
-    size_t length = end == NULL ? strlen(entry) : (size_t)(end - entry);
-    int size = length >= capacity ? -1 : length == 0U
-                   ? snprintf(path, capacity, "%s/%s", rt->functions_dir, program)
-                   : snprintf(path, capacity, "%s%s%.*s/%s",
-                              entry[0] == '/' ? "" : rt->functions_dir, entry[0] == '/' ? "" : "/",
-                              (int)length, entry, program);
-    if (size >= 0 && (size_t)size < capacity && access(path, X_OK) == 0) return true;
-    if (end == NULL) return false;
-    entry = end + 1;
-  }
-}
-
 static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap) {
   rt_stop_worker(rt);
   if (!rt_fill_random_secret(rt->runner_secret)) {
@@ -944,13 +902,17 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   bool custom = rt->runner_argv != NULL;
   bool resolved = false;
   if (custom) {
-    resolved = rt_resolve_custom_runner(rt, executable, sizeof(executable));
+    resolved = femu_resolve_custom_runner(rt->runner_argv[0], rt->functions_dir, executable);
   } else if (rt->resolved_node[0] != '\0') {
     strcpy(executable, rt->resolved_node);
     resolved = true;
-  } else if (rt_resolve_node_exe(executable, sizeof(executable))) {
-    strcpy(rt->resolved_node, executable);
-    resolved = true;
+  } else {
+    femu_node_location_t node;
+    resolved = femu_find_worker_node(&node);
+    if (resolved) {
+      strcpy(executable, node.path);
+      strcpy(rt->resolved_node, node.path);
+    }
   }
   if (!resolved) {
     if (err_buf && err_cap > 0U) {

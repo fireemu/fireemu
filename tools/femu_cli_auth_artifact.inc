@@ -217,6 +217,8 @@ typedef struct {
   int parent;
   char name[NAME_MAX + 1U];
   char missing_parents[PATH_MAX];
+  const char *path;
+  bool advanced;
   bool present;
   bool below_shared;
   unsigned sections;
@@ -349,7 +351,24 @@ static int artifact_open_parent(const char *path, char name[NAME_MAX + 1U], char
   }
 }
 
-static int artifact_make_parents(int anchor, const char *missing) {
+static bool artifact_same_directory(int a, int b) {
+  struct stat left, right;
+  return !fstat(a, &left) && !fstat(b, &right) && left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+}
+
+/* A pinned descriptor remains usable after a rename. Check that the configured path still reaches it. */
+static bool artifact_anchor_current(const artifact_destination_t *dest) {
+  if (!dest || !dest->advanced) return true;
+  char name[NAME_MAX + 1U], missing[PATH_MAX];
+  bool shared = false;
+  int current = artifact_open_parent(dest->path, name, missing, &shared);
+  if (current < 0) return false;
+  bool ok = !strcmp(missing, dest->missing_parents) && artifact_same_directory(current, dest->parent);
+  close(current);
+  return ok;
+}
+
+static int artifact_make_parents(int anchor, const char *missing, artifact_destination_t *on_exit) {
   int parent = dup(anchor);
   while (parent >= 0 && *missing != '\0') {
     size_t n = strcspn(missing, "/");
@@ -358,6 +377,23 @@ static int artifact_make_parents(int anchor, const char *missing) {
     component[n] = '\0';
     int next = mkdirat(parent, component, 0700) == 0
                    ? openat(parent, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    /* Advance only through components created here, including a partial common prefix. */
+    if (next >= 0 && on_exit && on_exit->parent >= 0 &&
+        strcspn(on_exit->missing_parents, "/") == n && !memcmp(on_exit->missing_parents, component, n) &&
+        artifact_same_directory(parent, on_exit->parent)) {
+      int pinned = fcntl(next, F_DUPFD_CLOEXEC, 0);
+      if (pinned < 0) {
+        close(next);
+        next = -1;
+      } else {
+        close(on_exit->parent);
+        on_exit->parent = pinned;
+        on_exit->advanced = true;
+        char *rest = on_exit->missing_parents + n;
+        if (*rest) ++rest;
+        memmove(on_exit->missing_parents, rest, strlen(rest) + 1);
+      }
+    }
     int failure = errno;
     (void)close(parent);
     if (next < 0) errno = failure;
@@ -432,6 +468,7 @@ static bool artifact_target_allowed(int root, const char *auth_project) {
 }
 
 static bool artifact_prepare_destination(artifact_destination_t *target, const char *path) {
+  target->path = path;
   target->parent = artifact_open_parent(path, target->name, target->missing_parents, &target->below_shared);
   if (target->parent < 0) return false;
   if (target->missing_parents[0] != '\0') return true;
@@ -610,6 +647,7 @@ typedef const char *(*artifact_writer_t)(int root, void *ctx);
 
 static const char *artifact_publish(const artifact_destination_t *target, artifact_writer_t writer, void *ctx,
                                     artifact_destination_t *on_exit) {
+  if (!artifact_anchor_current(target) || !artifact_anchor_current(on_exit)) return "the export parent changed";
   bool same = false;
   if (on_exit && on_exit->parent >= 0 && !strcmp(target->name, on_exit->name) &&
       !strcmp(target->missing_parents, on_exit->missing_parents)) {
@@ -622,7 +660,7 @@ static const char *artifact_publish(const artifact_destination_t *target, artifa
       return "the export destination changed";
   }
   if (!artifact_parent_trusted(target->parent, NULL)) return "untrusted export parent directory";
-  int parent = artifact_make_parents(target->parent, target->missing_parents);
+  int parent = artifact_make_parents(target->parent, target->missing_parents, on_exit);
   if (parent < 0) return "cannot create the export parent directory";
   int previous = -1, root = -1;
   char stage[64];
@@ -652,7 +690,8 @@ static const char *artifact_publish(const artifact_destination_t *target, artifa
   error = writer(root, ctx);
   if (error) goto discard;
   error = "cannot publish the staged export";
-  if (!artifact_check_target(parent, target, NULL) || !artifact_open_same_identity(parent, stage, &identity) ||
+  if (!artifact_anchor_current(on_exit) || !artifact_check_target(parent, target, NULL) ||
+      !artifact_open_same_identity(parent, stage, &identity) ||
       !artifact_atomic_publish(parent, stage, target->name, target->present)) goto discard;
   if (target->present && !artifact_open_same_identity(parent, stage, &target->expected)) {
     error = "the export target changed during publication";

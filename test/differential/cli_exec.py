@@ -65,7 +65,54 @@ def stop_case(binary, directory, sig, repeat=False):
                 proc.wait(timeout=15)
 
 
+def functions_plan(binary):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "src"
+        source.mkdir()
+        runner = source / "worker"
+        runner.write_text("#!/bin/sh\nexit 1\n")
+        runner.chmod(0o700)
+        config = root / "settings.json"
+        args = ["exec", "--plan", "--json", "--config", str(config)]
+        programs = dict(empty="", missing="./missing", command="worker", relative="./worker", absent="missing", directory="./")
+        with TABLE.with_name("functions_runner.tsv").open() as table:
+            for row in csv.DictReader(table, delimiter="\t"):
+                kind = row["Program"]
+                local = row["Search"] == "local"
+                flags = ["--functions", "src"] if row["Source"] == "flag" else []
+                config.write_text(json.dumps({"schemaVersion": 1, "functions": {
+                    "source": "." if flags else "src", "runner": [programs[kind]]}}))
+                valid = kind == "relative" or (kind == "command" and local)
+                plan = observe(binary, directory, [*args, *flags, "true"], {"PATH": "." if local else "/missing"}, int(not valid))
+                assert bool(plan["functions"][0]["error"]) != valid, row
+        config.write_text('{"schemaVersion":1}')
+        (root / "firebase.json").write_text('{"functions":{"source":"src"}}')
+        env = {"PATH": "/missing", "VOLTA_HOME": "/missing", "FIREEMU_RUNNER_NODE": str(config)}
+        failed = observe(binary, directory, [*args, "true"], {**env, "FIREEMU_NODE": str(runner)}, 1)
+        assert failed["functions"][0]["source"] == "src" and "Node.js" in failed["errors"][0]
+        node = root / "tools/image/node/20/bin/node"
+        node.parent.mkdir(parents=True)
+        node.write_text('#!/bin/sh\nif [ "$1" = --version ]; then echo v20.0.0; else echo false; fi\n')
+        node.chmod(0o700)
+        (root / "node").symlink_to(runner)
+        plan = observe(binary, directory, [*args, "true"], {**env, "PATH": directory, "VOLTA_HOME": directory}, 0)
+        assert plan["functions"][0]["runner"]["interpreter"] == str(node)
+        # An executable at a system location may itself fail the worker probes.
+        expected = None
+        for path in ("/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"):
+            if Path(path).is_file() and os.access(path, os.X_OK):
+                probe = subprocess.run([binary, *args, "true"], cwd=directory, capture_output=True, timeout=45,
+                                       env={**clean_env(), **env, "FIREEMU_NODE": path})
+                if probe.returncode == 0:
+                    expected = path
+                    break
+        plan = observe(binary, directory, [*args, "true"], env, int(expected is None))
+        assert plan["functions"][0]["runner"]["interpreter"] == expected
+
+
 def main(native, rust, plans_only=False):
+    functions_plan(Path(native).resolve())
     with tempfile.TemporaryDirectory() as directory:
         def compare(args, expected=0, env=None):
             outputs = [observe(str(Path(binary).resolve()), directory, args, env or {}, expected)

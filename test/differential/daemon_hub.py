@@ -297,6 +297,36 @@ def exercise(binary, reference, mode, ui, origin, port):
                 assert not locator.exists(), "locator survived shutdown"
 
 
+def shared_export_parent(binary):
+    for swap in (False, True):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            config = root / "settings.json"
+            config.write_text('{"schemaVersion":1}')
+            flags = ["--export-on-exit", "out/snapshot", "--hub-port", "auto"]
+            snapshot = root / "out/snapshot"
+            with running(binary, False, config, flags, None, exit_codes=(1,) if swap else (0,)):
+                info = json.loads((root / "ready.json").read_text())
+                for path in ("out/other", "out/snapshot"):
+                    conn = http.client.HTTPConnection(info["environment"][KEY], timeout=5)
+                    try:
+                        conn.request("POST", "/_admin/export", json.dumps({"path": path}),
+                                     {"Authorization": "Bearer " + info["controlToken"]})
+                        assert conn.getresponse().status == 200
+                    finally:
+                        conn.close()
+                published = snapshot.stat()
+                if swap:
+                    snapshot.parent.rename(root / "original")
+                    snapshot.parent.mkdir()
+            if swap:
+                assert not list(snapshot.parent.iterdir())
+                assert (root / "original/snapshot").stat().st_ino == published.st_ino
+            else:
+                assert snapshot.stat().st_ino != published.st_ino
+                assert (root / "out/other").is_dir()
+
+
 def auth_exit_export(binary):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
@@ -350,6 +380,7 @@ def main():
     binaries = [Path(arg).resolve() for arg in sys.argv[1:]]
     config_cases(binaries)
     auth_exit_export(binaries[0])
+    shared_export_parent(binaries[0])
     exercise(binaries[0], False, "strict-bucket", "0", "absent", 0)
     invalid_ttl_config(binaries[0])
     with TABLE.open() as table:

@@ -65,6 +65,7 @@ typedef struct {
   char *values[ROUTES], *display[ROUTES], *warnings[ROUTES];
   char *resolved, *import_error;
   char denial[2048];
+  char auto_fn_dir[512];
   const char *function_source;
   char *function_error;
   femu_runner_location_t runner;
@@ -329,6 +330,11 @@ static bool resolve(execution *x) {
   x->started[AUTH] = mask & FEMU_APPCHECK_TARGET_AUTH;
   x->started[STORAGE] = mask & FEMU_APPCHECK_TARGET_STORAGE;
   x->function_source = x->functions ? x->functions : *fb->functions_source ? fb->functions_source : cfg->functions_source;
+  if (!x->functions && !*x->function_source && !x->firebase_path && !x->no_discovery &&
+      (mask & FEMU_APPCHECK_TARGET_FUNCTIONS)) {
+    discover_firebase_json_functions_dir(x->auto_fn_dir, sizeof(x->auto_fn_dir));
+    x->function_source = x->auto_fn_dir;
+  }
   x->started[FUNCTIONS] = (x->functions || *x->function_source) && (mask & FEMU_APPCHECK_TARGET_FUNCTIONS);
   x->started[EVENTARC] = x->started[TASKS] = x->started[FUNCTIONS];
   femu_appcheck_t *appcheck = femu_appcheck_create();
@@ -1207,10 +1213,16 @@ static bool check_functions(execution *x) {
   if (stat(x->function_source, &st) || !S_ISDIR(st.st_mode))
     return asprintf(&x->function_error, "the Functions codebase \"default\": source \"%s\" is not a directory",
                     x->function_source) >= 0;
-  if (x->cfg.functions_runner) return true;
+  if (x->cfg.functions_runner) {
+    char dir[PATH_MAX], executable[PATH_MAX];
+    if (realpath(x->function_source, dir) && femu_resolve_custom_runner(x->cfg.functions_runner[0], dir, executable))
+      return true;
+    x->function_error = strdup("the Functions codebase \"default\": functions.runner executable not found or not executable");
+    return x->function_error != NULL;
+  }
   femu_find_runner(&x->runner);
   if (!x->runner.source) x->function_error = strdup("the Functions codebase \"default\": femu_runner.mjs not found");
-  else if (!femu_find_node(&x->node)) x->function_error = strdup("the Functions codebase \"default\": no usable Node.js found");
+  else if (!femu_find_worker_node(&x->node)) x->function_error = strdup("the Functions codebase \"default\": no usable Node.js found");
   else return true;
   return x->function_error != NULL;
 }

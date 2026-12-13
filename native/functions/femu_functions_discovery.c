@@ -36,6 +36,27 @@ static bool regular(const char *p, bool executable) {
   return !stat(p, &st) && S_ISREG(st.st_mode) && !access(p, executable ? X_OK : R_OK);
 }
 
+bool femu_resolve_custom_runner(const char *program, const char *functions_dir, char path[PATH_MAX]) {
+  if (!program || !*program) return false;
+  if (strchr(program, '/'))
+    return join(path, *program == '/' ? "" : functions_dir, program) && regular(path, true);
+
+  const char *entry = getenv("PATH");
+  if (entry == NULL) entry = "/usr/bin:/bin";
+  for (;;) {
+    const char *end = strchr(entry, ':');
+    size_t length = end == NULL ? strlen(entry) : (size_t)(end - entry);
+    int size = length >= PATH_MAX ? -1 : length == 0U
+                   ? snprintf(path, PATH_MAX, "%s/%s", functions_dir, program)
+                   : snprintf(path, PATH_MAX, "%s%s%.*s/%s",
+                              entry[0] == '/' ? "" : functions_dir, entry[0] == '/' ? "" : "/",
+                              (int)length, entry, program);
+    if (size >= 0 && (size_t)size < PATH_MAX && regular(path, true)) return true;
+    if (end == NULL) return false;
+    entry = end + 1;
+  }
+}
+
 static void parent(char *path) {
   char *p = strrchr(path, '/');
   if (p)
@@ -246,12 +267,12 @@ static bool version_valid(const char *p) {
 }
 
 typedef struct {
-  char paths[16][PATH_MAX];
+  char paths[19][PATH_MAX];
   size_t count;
 } Candidates;
 
 static void candidate(Candidates *c, const char *path) {
-  if (c->count == 16 || !regular(path, true))
+  if (c->count == sizeof(c->paths) / sizeof(c->paths[0]) || !regular(path, true))
     return;
   char real[PATH_MAX], other[PATH_MAX];
   if (realpath(path, real)) {
@@ -298,7 +319,7 @@ static bool discover(Candidates *c) {
     qsort(names, n, sizeof *names, by_name);
     for (size_t i = 0; i < n; i++) {
       char sub[PATH_MAX];
-      if (join(sub, root, names[i]) && join(buf, sub, "bin/node"))
+      if (c->count < 16 && join(sub, root, names[i]) && join(buf, sub, "bin/node"))
         candidate(c, buf);
       free(names[i]);
     }
@@ -306,7 +327,7 @@ static bool discover(Candidates *c) {
   return first;
 }
 
-bool femu_find_node(femu_node_location_t *node) {
+static bool find_node(femu_node_location_t *node, bool worker) {
   *node = (femu_node_location_t){0};
   const char *env = getenv("FIREEMU_NODE");
   Candidates c = {0};
@@ -318,6 +339,12 @@ bool femu_find_node(femu_node_location_t *node) {
     candidate(&c, env);
   } else
     first = discover(&c);
+  size_t fallback = c.count;
+  if (worker && !env) {
+    candidate(&c, "/opt/homebrew/bin/node");
+    candidate(&c, "/usr/local/bin/node");
+    candidate(&c, "/usr/bin/node");
+  }
   char (*errors)[256] = node->errors;
   for (size_t i = 0; i < c.count; i++) {
     char out[258], feature[258];
@@ -339,9 +366,17 @@ bool femu_find_node(femu_node_location_t *node) {
     }
     strcpy(node->path, c.paths[i]);
     strcpy(node->version, version);
-    node->source = env ? "FIREEMU_NODE" : first && !i ? "first node on PATH" : "VOLTA_HOME";
+    node->source = env ? "FIREEMU_NODE" : i >= fallback ? "system" : first && !i ? "first node on PATH" : "VOLTA_HOME";
     return true;
   }
   node->failures = (unsigned)c.count;
   return false;
+}
+
+bool femu_find_node(femu_node_location_t *node) {
+  return find_node(node, false);
+}
+
+bool femu_find_worker_node(femu_node_location_t *node) {
+  return find_node(node, true);
 }

@@ -1007,7 +1007,7 @@ static int cmd_diff_wire(void) {
   return 0;
 }
 
-static void discover_firebase_json_functions_dir(char *out_dir, size_t out_cap) {
+void discover_firebase_json_functions_dir(char *out_dir, size_t out_cap) {
   out_dir[0] = '\0';
   FILE *fp = fopen("firebase.json", "rb");
   if (!fp) return;
