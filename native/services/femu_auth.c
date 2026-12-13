@@ -254,7 +254,7 @@ static void auth_log_notice(femu_services_t *svc, const char *fmt, ...) {
     vsnprintf(message, (size_t)n + 1, fmt, args);
     fprintf(stdout, "  auth: %s", message);
     if (svc->logging && svc->auth_now_fn) {
-      int64_t ms = auth_instant_millis(svc->auth_now_fn(svc->auth_now_ctx));
+      int64_t ms = (int64_t)(femu_i128_to_native(svc->auth_now_fn(svc->auth_now_ctx)) / 1000000);
       femu_log_publish(svc->logging, &(femu_log_input_t){"info", femu_slice_from_cstr(message), ms, "auth", NULL, false, NULL});
     }
     free(message);
