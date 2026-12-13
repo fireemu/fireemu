@@ -609,7 +609,8 @@ bool femu_storage_managed_bucket_exists(femu_services_t *svc, femu_slice_t proje
 bool femu_storage_managed_put(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket, femu_slice_t object_name,
                               femu_slice_t bytes, femu_i128_t now, femu_arena_t *arena);
 bool femu_storage_managed_get(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket, femu_slice_t object_name,
-                              femu_arena_t *arena, femu_slice_t *out_bytes, bool *out_found);
+                              uint64_t max_bytes, femu_arena_t *arena, femu_slice_t *out_bytes, bool *out_found,
+                              bool *out_too_large);
 
 bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_cow_btree_t *firestore_store,

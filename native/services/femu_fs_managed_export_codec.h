@@ -41,6 +41,7 @@ typedef enum {
   FEMU_FS_IMP_KINDS_UNAVAILABLE = 2,
   FEMU_FS_IMP_MALFORMED = 3,
   FEMU_FS_IMP_OOM = 4,
+  FEMU_FS_IMP_LIMIT = 5,
 } femu_fs_import_err_t;
 
 bool femu_fs_managed_encode_export(femu_slice_t export_name,
@@ -72,6 +73,7 @@ femu_fs_import_err_t femu_fs_managed_read_partition_outputs(femu_slice_t bytes,
                                                             const char **out_err);
 
 femu_fs_import_err_t femu_fs_managed_read_output(femu_slice_t bytes,
+                                                 size_t max_docs,
                                                  femu_arena_t *arena,
                                                  femu_fs_managed_doc_t **out_docs,
                                                  size_t *out_count,

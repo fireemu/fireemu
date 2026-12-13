@@ -3,6 +3,7 @@
 #include "femu_crypto.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,8 +138,8 @@ typedef struct {
   size_t cap;
 } me_rec_list_t;
 
-static femu_fs_import_err_t me_leveldb_read(femu_slice_t data, femu_arena_t *arena, me_rec_list_t *out,
-                                            const char **out_err) {
+static femu_fs_import_err_t me_leveldb_read(femu_slice_t data, bool enforce_limit, size_t max_recs,
+                                            femu_arena_t *arena, me_rec_list_t *out, const char **out_err) {
   memset(out, 0, sizeof(*out));
   size_t off = 0U;
   me_buf_t frag = {0};
@@ -227,6 +228,11 @@ static femu_fs_import_err_t me_leveldb_read(femu_slice_t data, femu_arena_t *are
       emit = true;
     }
     if (emit) {
+      if (enforce_limit && out->count >= max_recs) {
+        me_buf_free(&frag);
+        *out_err = "the export holds more than the 1000000 documents one import reads";
+        return FEMU_FS_IMP_LIMIT;
+      }
       if (out->count == out->cap) {
         size_t ncap = out->cap == 0U ? 16U : out->cap * 2U;
         femu_slice_t *ni = (femu_slice_t *)femu_arena_alloc(arena, ncap * sizeof(*ni));
@@ -259,6 +265,7 @@ static bool pb_varint(pb_r_t *r, uint64_t *out) {
   unsigned shift = 0U;
   while (r->pos < r->len && shift < 64U) {
     uint8_t b = r->p[r->pos++];
+    if (shift == 63U && b > 1U) return false;
     v |= (uint64_t)(b & 0x7fU) << shift;
     if ((b & 0x80U) == 0U) { *out = v; return true; }
     shift += 7U;
@@ -270,12 +277,18 @@ static bool pb_next(pb_r_t *r, uint32_t *field, uint32_t *wire, bool *out_err) {
   *out_err = false;
   if (r->pos >= r->len) return false;
   uint64_t tag = 0ULL;
-  if (!pb_varint(r, &tag) || (tag >> 3U) == 0ULL) {
+  if (!pb_varint(r, &tag)) {
     *out_err = true;
     return false;
   }
-  *field = (uint32_t)(tag >> 3U);
-  *wire = (uint32_t)(tag & 7U);
+  uint64_t f = tag >> 3U;
+  uint64_t w = tag & 7U;
+  if (f == 0ULL || f > 536870911ULL || w > 5ULL) {
+    *out_err = true;
+    return false;
+  }
+  *field = (uint32_t)f;
+  *wire = (uint32_t)w;
   return true;
 }
 
@@ -427,6 +440,7 @@ static void me_write_property(me_buf_t *out, femu_slice_t name, const femu_value
       me_put_delim(&nested, 13U, NULL, 0U);
       me_put_delim(&nested, 16U, NULL, 0U);
       me_write_entity_fields(&nested, v, depth + 1U);
+      if (nested.oom) out->oom = true;
       me_put_delim(&pv, 3U, nested.p, nested.len);
       me_buf_free(&nested);
       break;
@@ -443,6 +457,7 @@ static void me_write_property(me_buf_t *out, femu_slice_t name, const femu_value
         dv.u.double_val = v->u.vector_val.dims[i];
         me_write_property(&nested, femu_slice_from_cstr("__vector__"), &dv, true, depth + 1U);
       }
+      if (nested.oom) out->oom = true;
       me_put_delim(&pv, 3U, nested.p, nested.len);
       me_buf_free(&nested);
       break;
@@ -456,6 +471,7 @@ static void me_write_property(me_buf_t *out, femu_slice_t name, const femu_value
   me_put_slice(&prop, 3U, name);
   me_put_varint_field(&prop, 4U, multiple ? 1ULL : 0ULL);
   me_put_delim(&prop, 5U, pv.p, pv.len);
+  if (pv.oom || prop.oom) out->oom = true;
   me_put_delim(out, entity_field, prop.p, prop.len);
   me_buf_free(&prop);
   me_buf_free(&pv);
@@ -526,12 +542,24 @@ static femu_slice_t me_arena_dup_buf(femu_arena_t *arena, const me_buf_t *b) {
   return femu_slice_from_bytes(dst, b->len);
 }
 
-static femu_slice_t me_arena_dup_cstr(femu_arena_t *arena, const char *s) {
-  size_t n = strlen(s);
-  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, n + 1U);
-  if (dst == NULL) return femu_slice_from_bytes(NULL, 0U);
-  memcpy(dst, s, n + 1U);
-  return femu_slice_from_bytes(dst, n);
+static femu_slice_t me_arena_fmt(femu_arena_t *arena, const char *fmt, ...) {
+  va_list ap, ap2;
+  va_start(ap, fmt);
+  va_copy(ap2, ap);
+  int n = vsnprintf(NULL, 0U, fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    va_end(ap2);
+    return femu_slice_from_bytes(NULL, 0U);
+  }
+  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, (size_t)n + 1U);
+  if (dst == NULL) {
+    va_end(ap2);
+    return femu_slice_from_bytes(NULL, 0U);
+  }
+  (void)vsnprintf((char *)dst, (size_t)n + 1U, fmt, ap2);
+  va_end(ap2);
+  return femu_slice_from_bytes(dst, (size_t)n);
 }
 
 bool femu_fs_managed_encode_export(femu_slice_t export_name,
@@ -582,21 +610,26 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
       pval = collection_ids[pi];
     }
 
-    char dir[512], meta_file[600], out_name[64], out_path[600];
+    femu_slice_t dir_s, meta_file_s, out_name_s, out_path_s;
     if (pkind == FEMU_FS_PART_ALL_KINDS) {
-      snprintf(dir, sizeof(dir), "all_namespaces/all_kinds");
-      snprintf(meta_file, sizeof(meta_file), "all_namespaces/all_kinds/all_namespaces_all_kinds.export_metadata");
+      dir_s = me_arena_fmt(arena, "all_namespaces/all_kinds");
+      meta_file_s = me_arena_fmt(arena, "all_namespaces/all_kinds/all_namespaces_all_kinds.export_metadata");
     } else if (pkind == FEMU_FS_PART_KIND) {
-      snprintf(dir, sizeof(dir), "all_namespaces/kind_%.*s", (int)pval.len, (const char *)pval.ptr);
-      snprintf(meta_file, sizeof(meta_file), "%s/all_namespaces_kind_%.*s.export_metadata", dir, (int)pval.len,
-               (const char *)pval.ptr);
+      dir_s = me_arena_fmt(arena, "all_namespaces/kind_%.*s", (int)pval.len, (const char *)pval.ptr);
+      meta_file_s = me_arena_fmt(arena, "%.*s/all_namespaces_kind_%.*s.export_metadata",
+                                 (int)dir_s.len, (const char *)dir_s.ptr, (int)pval.len, (const char *)pval.ptr);
     } else {
-      snprintf(dir, sizeof(dir), "namespace_%.*s/all_kinds", (int)pval.len, (const char *)pval.ptr);
-      snprintf(meta_file, sizeof(meta_file), "%s/namespace_%.*s_all_kinds.export_metadata", dir, (int)pval.len,
-               (const char *)pval.ptr);
+      dir_s = me_arena_fmt(arena, "namespace_%.*s/all_kinds", (int)pval.len, (const char *)pval.ptr);
+      meta_file_s = me_arena_fmt(arena, "%.*s/namespace_%.*s_all_kinds.export_metadata",
+                                 (int)dir_s.len, (const char *)dir_s.ptr, (int)pval.len, (const char *)pval.ptr);
     }
-    snprintf(out_name, sizeof(out_name), "output-%zu", pi);
-    snprintf(out_path, sizeof(out_path), "%s/%s", dir, out_name);
+    out_name_s = me_arena_fmt(arena, "output-%zu", pi);
+    out_path_s = me_arena_fmt(arena, "%.*s/%.*s", (int)dir_s.len, (const char *)dir_s.ptr,
+                              (int)out_name_s.len, (const char *)out_name_s.ptr);
+    if (dir_s.ptr == NULL || meta_file_s.ptr == NULL || out_name_s.ptr == NULL || out_path_s.ptr == NULL) {
+      me_buf_free(&overall_log);
+      return false;
+    }
 
     me_buf_t out_log = {0};
     uint64_t p_docs = 0ULL;
@@ -637,7 +670,7 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
       me_put_slice(&pbody, 1U, pval);
       me_put_slice(&schema, 1U, pval);
     }
-    me_put_str(&pbody, 2U, out_name);
+    me_put_slice(&pbody, 2U, out_name_s);
     me_put_delim(&pbody, 3U, schema.p, schema.len);
     me_put_varint_field(&pbody, 5U, 0ULL);
     me_put_delim(&pmeta, 2U, pbody.p, pbody.len);
@@ -661,7 +694,7 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
       me_put_slice(&okey, 4U, pval);
     }
     me_put_delim(&oentry, 1U, okey.p, okey.len);
-    me_put_str(&oentry, 2U, meta_file);
+    me_put_slice(&oentry, 2U, meta_file_s);
     me_put_varint_field(&oentry, 3U, p_docs);
     me_put_varint_field(&oentry, 4U, p_bytes);
     me_put_delim(&orec, 1U, oentry.p, oentry.len);
@@ -671,15 +704,16 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
     me_buf_free(&oentry);
     me_buf_free(&okey);
 
-    files[fidx].name = me_arena_dup_cstr(arena, meta_file);
+    files[fidx].name = meta_file_s;
     files[fidx].bytes = me_arena_dup_buf(arena, &pmeta);
     fidx++;
-    files[fidx].name = me_arena_dup_cstr(arena, out_path);
+    files[fidx].name = out_path_s;
     files[fidx].bytes = me_arena_dup_buf(arena, &out_log);
     fidx++;
     me_buf_free(&pmeta);
     me_buf_free(&out_log);
-    if (!ov_ok || files[fidx - 2U].name.ptr == NULL || files[fidx - 1U].name.ptr == NULL) {
+    if (!ov_ok || files[fidx - 2U].name.ptr == NULL || files[fidx - 2U].bytes.ptr == NULL ||
+        files[fidx - 1U].name.ptr == NULL || files[fidx - 1U].bytes.ptr == NULL) {
       me_buf_free(&overall_log);
       return false;
     }
@@ -687,10 +721,8 @@ bool femu_fs_managed_encode_export(femu_slice_t export_name,
     total_bytes += p_bytes;
   }
 
-  char overall_name[320];
-  snprintf(overall_name, sizeof(overall_name), "%.*s.overall_export_metadata", (int)export_name.len,
-           (const char *)export_name.ptr);
-  files[0].name = me_arena_dup_cstr(arena, overall_name);
+  files[0].name = me_arena_fmt(arena, "%.*s.overall_export_metadata", (int)export_name.len,
+                               (const char *)export_name.ptr);
   files[0].bytes = me_arena_dup_buf(arena, &overall_log);
   bool ok = !overall_log.oom && files[0].name.ptr != NULL && files[0].bytes.ptr != NULL;
   me_buf_free(&overall_log);
@@ -712,7 +744,7 @@ femu_fs_import_err_t femu_fs_managed_read_overall(femu_slice_t bytes,
   *out_entries = NULL;
   *out_count = 0U;
   me_rec_list_t recs;
-  femu_fs_import_err_t err = me_leveldb_read(bytes, arena, &recs, out_err);
+  femu_fs_import_err_t err = me_leveldb_read(bytes, false, 0U, arena, &recs, out_err);
   if (err != FEMU_FS_IMP_OK) return err;
   if (recs.count == 0U) {
     *out_err = "the overall export metadata is empty";
@@ -861,6 +893,7 @@ femu_fs_import_err_t femu_fs_managed_read_partition_outputs(femu_slice_t bytes,
     if (operr) { *out_err = "malformed partition metadata"; return FEMU_FS_IMP_MALFORMED; }
   }
   if (perr) { *out_err = "malformed partition metadata"; return FEMU_FS_IMP_MALFORMED; }
+  if (count == 0U) { *out_err = "partition metadata names no output files"; return FEMU_FS_IMP_MALFORMED; }
   *out_files = files;
   *out_count = count;
   return FEMU_FS_IMP_OK;
@@ -985,7 +1018,11 @@ static femu_fs_import_err_t me_decode_prop(femu_slice_t pdata, femu_arena_t *are
       while (pb_next(&vr, &rf, &rw, &rperr)) {
         if (rw == 4U && rf == 12U) { rclosed = true; break; }
         if (rf == 13U && rw == 2U) { if (!pb_delim(&vr, &app)) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; } }
-        else if (rf == 23U && rw == 2U) { if (!pb_delim(&vr, &db)) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; } }
+        else if ((rf == 20U || rf == 23U) && rw == 2U) {
+          femu_slice_t dbs;
+          if (!pb_delim(&vr, &dbs)) { me_buf_free(&rpath); return FEMU_FS_IMP_MALFORMED; }
+          if (dbs.len > 0U) db = dbs;
+        }
         else if (rf == 14U && rw == 3U) {
           femu_slice_t cseg = {0}, iseg = {0};
           uint32_t ef = 0U, ew = 0U;
@@ -1165,18 +1202,22 @@ static femu_fs_import_err_t me_decode_entity_map(femu_slice_t data, femu_arena_t
   }
   if (ecount > 1U) qsort(entries, ecount, sizeof(*entries), me_cmp_map_entry);
 
-  /* Recognize BOTH managed vector (`{"__vector__": [doubles]}`) and legacy sentinel (`{"__type__":"__vector__","value":[doubles]}`). */
+  /* Recognize BOTH managed vector (`{"__vector__": [numbers]}`) and legacy sentinel (`{"__type__":"__vector__","value":[numbers]}`). */
   if (ecount == 1U && femu_slice_eq(entries[0].key, femu_slice_from_cstr("__vector__")) &&
       entries[0].value->kind == FEMU_VAL_ARRAY) {
     size_t dcnt = entries[0].value->u.array_val.count;
-    bool all_dbl = true;
+    bool all_num = true;
     for (size_t i = 0U; i < dcnt; i++) {
-      if (entries[0].value->u.array_val.items[i].kind != FEMU_VAL_DOUBLE) { all_dbl = false; break; }
+      femu_val_kind_t k = entries[0].value->u.array_val.items[i].kind;
+      if (k != FEMU_VAL_DOUBLE && k != FEMU_VAL_INT64) { all_num = false; break; }
     }
-    if (all_dbl) {
+    if (all_num) {
       double *dims = dcnt > 0U ? (double *)femu_arena_alloc(arena, dcnt * sizeof(*dims)) : NULL;
       if (dcnt > 0U && dims == NULL) return FEMU_FS_IMP_OOM;
-      for (size_t i = 0U; i < dcnt; i++) dims[i] = entries[0].value->u.array_val.items[i].u.double_val;
+      for (size_t i = 0U; i < dcnt; i++) {
+        const femu_value_t *it = &entries[0].value->u.array_val.items[i];
+        dims[i] = it->kind == FEMU_VAL_DOUBLE ? it->u.double_val : (double)it->u.int64_val;
+      }
       out_map->kind = FEMU_VAL_VECTOR;
       out_map->u.vector_val.dims = dims;
       out_map->u.vector_val.count = dcnt;
@@ -1189,14 +1230,18 @@ static femu_fs_import_err_t me_decode_entity_map(femu_slice_t data, femu_arena_t
       femu_slice_eq(entries[1].key, femu_slice_from_cstr("value")) &&
       entries[1].value->kind == FEMU_VAL_ARRAY) {
     size_t dcnt = entries[1].value->u.array_val.count;
-    bool all_dbl = true;
+    bool all_num = true;
     for (size_t i = 0U; i < dcnt; i++) {
-      if (entries[1].value->u.array_val.items[i].kind != FEMU_VAL_DOUBLE) { all_dbl = false; break; }
+      femu_val_kind_t k = entries[1].value->u.array_val.items[i].kind;
+      if (k != FEMU_VAL_DOUBLE && k != FEMU_VAL_INT64) { all_num = false; break; }
     }
-    if (all_dbl) {
+    if (all_num) {
       double *dims = dcnt > 0U ? (double *)femu_arena_alloc(arena, dcnt * sizeof(*dims)) : NULL;
       if (dcnt > 0U && dims == NULL) return FEMU_FS_IMP_OOM;
-      for (size_t i = 0U; i < dcnt; i++) dims[i] = entries[1].value->u.array_val.items[i].u.double_val;
+      for (size_t i = 0U; i < dcnt; i++) {
+        const femu_value_t *it = &entries[1].value->u.array_val.items[i];
+        dims[i] = it->kind == FEMU_VAL_DOUBLE ? it->u.double_val : (double)it->u.int64_val;
+      }
       out_map->kind = FEMU_VAL_VECTOR;
       out_map->u.vector_val.dims = dims;
       out_map->u.vector_val.count = dcnt;
@@ -1214,6 +1259,7 @@ static femu_fs_import_err_t me_decode_entity_map(femu_slice_t data, femu_arena_t
 }
 
 femu_fs_import_err_t femu_fs_managed_read_output(femu_slice_t bytes,
+                                                 size_t max_docs,
                                                  femu_arena_t *arena,
                                                  femu_fs_managed_doc_t **out_docs,
                                                  size_t *out_count,
@@ -1223,7 +1269,7 @@ femu_fs_import_err_t femu_fs_managed_read_output(femu_slice_t bytes,
   *out_count = 0U;
   *out_entity_bytes = 0ULL;
   me_rec_list_t recs;
-  femu_fs_import_err_t err = me_leveldb_read(bytes, arena, &recs, out_err);
+  femu_fs_import_err_t err = me_leveldb_read(bytes, true, max_docs, arena, &recs, out_err);
   if (err != FEMU_FS_IMP_OK) return err;
   if (recs.count == 0U) return FEMU_FS_IMP_OK;
   femu_fs_managed_doc_t *docs = (femu_fs_managed_doc_t *)femu_arena_alloc(arena, recs.count * sizeof(*docs));

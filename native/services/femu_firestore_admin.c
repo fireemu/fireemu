@@ -133,11 +133,11 @@ struct femu_fs_admin {
   fsa_configured_t configured[FSA_MAX_CONFIGURED_FILES];
   uint64_t delete_seq;
   /* Custom bucket -> owning project for managed export/import isolation (`managed_storage.rs`). */
-  struct {
+  struct fsa_bucket_owner_s {
     char bucket[256];
     char project[FSA_ID_MAX];
-  } bucket_owners[128];
-  size_t bucket_owner_count;
+  } *bucket_owners;
+  size_t bucket_owner_count, bucket_owner_cap;
 };
 
 /* --- Small helpers --- */
@@ -236,13 +236,15 @@ void femu_fs_admin_reset(femu_fs_admin_t *a) {
   free(a->indexes);
   free(a->withdrawn);
   free(a->dropped);
+  free(a->bucket_owners);
   a->dbs = NULL;
   a->deleted = NULL;
   a->ops = NULL;
   a->indexes = NULL;
   a->withdrawn = NULL;
   a->dropped = NULL;
-  a->bucket_owner_count = 0U;
+  a->bucket_owners = NULL;
+  a->bucket_owner_count = a->bucket_owner_cap = 0U;
   a->db_count = a->db_cap = a->deleted_count = a->deleted_cap = a->op_count = a->op_cap = 0U;
   a->index_count = a->index_cap = a->withdrawn_count = a->withdrawn_cap = a->dropped_count = a->dropped_cap = 0U;
   a->started = false;
@@ -2274,18 +2276,24 @@ static bool fsa_bucket_owner_permits(const femu_fs_admin_t *a, femu_slice_t proj
   return true;
 }
 
-static void fsa_bucket_owner_claim(femu_fs_admin_t *a, femu_slice_t project, femu_slice_t bucket) {
-  if (fsa_is_default_bucket_name(bucket) || bucket.len >= 256U || project.len >= FSA_ID_MAX) return;
+static bool fsa_bucket_owner_claim(femu_fs_admin_t *a, femu_slice_t project, femu_slice_t bucket) {
+  if (fsa_is_default_bucket_name(bucket)) return true;
+  if (bucket.len >= 256U || project.len >= FSA_ID_MAX) return false;
   for (size_t i = 0U; i < a->bucket_owner_count; i++) {
-    if (femu_slice_eq(bucket, femu_slice_from_cstr(a->bucket_owners[i].bucket))) return;
+    if (femu_slice_eq(bucket, femu_slice_from_cstr(a->bucket_owners[i].bucket))) {
+      return femu_slice_eq(project, femu_slice_from_cstr(a->bucket_owners[i].project));
+    }
   }
-  if (a->bucket_owner_count < 128U) {
-    memcpy(a->bucket_owners[a->bucket_owner_count].bucket, bucket.ptr, bucket.len);
-    a->bucket_owners[a->bucket_owner_count].bucket[bucket.len] = '\0';
-    memcpy(a->bucket_owners[a->bucket_owner_count].project, project.ptr, project.len);
-    a->bucket_owners[a->bucket_owner_count].project[project.len] = '\0';
-    a->bucket_owner_count++;
+  if (!fsa_grow((void **)&a->bucket_owners, &a->bucket_owner_cap, a->bucket_owner_count,
+                sizeof(*a->bucket_owners), 1U << 20)) {
+    return false;
   }
+  memcpy(a->bucket_owners[a->bucket_owner_count].bucket, bucket.ptr, bucket.len);
+  a->bucket_owners[a->bucket_owner_count].bucket[bucket.len] = '\0';
+  memcpy(a->bucket_owners[a->bucket_owner_count].project, project.ptr, project.len);
+  a->bucket_owners[a->bucket_owner_count].project[project.len] = '\0';
+  a->bucket_owner_count++;
+  return true;
 }
 
 static bool fsa_export_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database) {
@@ -2464,6 +2472,11 @@ static bool fsa_export_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
     return fsa_error(&c->r, "INTERNAL", "out of memory");
   }
 
+  if (!fsa_bucket_owner_claim(c->a, project, bucket)) {
+    free(init_dup);
+    free(done_dup);
+    return fsa_error(&c->r, "INTERNAL", "out of memory");
+  }
   for (size_t i = 0U; i < file_count; i++) {
     femu_slice_t obj_name = fsa_join_prefix(c->arena, prefix, files[i].name);
     if (obj_name.ptr == NULL ||
@@ -2473,7 +2486,6 @@ static bool fsa_export_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
       return fsa_error(&c->r, "INTERNAL", "failed to write export object to Cloud Storage");
     }
   }
-  fsa_bucket_owner_claim(c->a, project, bucket);
 
   c->a->op_ordinal++;
   fsa_op_t *op = fsa_push_op(c->a, project, database);
@@ -2548,7 +2560,8 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
   bool overall_found = false;
   if (overall_obj.ptr == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
   if (fsa_bucket_owner_permits(c->a, project, bucket)) {
-    if (!femu_storage_managed_get(c->svc, project, bucket, overall_obj, c->arena, &overall_bytes, &overall_found)) {
+    if (!femu_storage_managed_get(c->svc, project, bucket, overall_obj, 0U, c->arena, &overall_bytes, &overall_found,
+                                  NULL)) {
       return fsa_error(&c->r, "INTERNAL", "out of memory");
     }
   }
@@ -2634,7 +2647,7 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
     femu_slice_t pm_bytes = {0};
     bool pm_found = false;
     if (pm_obj.ptr == NULL ||
-        !femu_storage_managed_get(c->svc, project, bucket, pm_obj, c->arena, &pm_bytes, &pm_found)) {
+        !femu_storage_managed_get(c->svc, project, bucket, pm_obj, 0U, c->arena, &pm_bytes, &pm_found, NULL)) {
       return fsa_error(&c->r, "INTERNAL", "out of memory");
     }
     if (!pm_found) return fsa_error(&c->r, "INVALID_ARGUMENT", "partition metadata file is missing");
@@ -2673,24 +2686,25 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
 
       femu_slice_t out_bytes = {0};
       bool out_found = false;
-      if (!femu_storage_managed_get(c->svc, project, bucket, out_obj, c->arena, &out_bytes, &out_found)) {
+      bool out_too_large = false;
+      /* M5: Enforce Rust ImportBudget (1 GiB output bytes, 1,000,000 documents) BEFORE reading/decoding. */
+      uint64_t rem_bytes = total_read_bytes <= (1ULL << 30) ? (1ULL << 30) - total_read_bytes : 0ULL;
+      if (!femu_storage_managed_get(c->svc, project, bucket, out_obj, rem_bytes == 0ULL ? 1ULL : rem_bytes, c->arena,
+                                    &out_bytes, &out_found, &out_too_large)) {
         return fsa_error(&c->r, "INTERNAL", "out of memory");
       }
       if (!out_found) return fsa_error(&c->r, "INVALID_ARGUMENT", "partition output file is missing");
-      /* M5: Enforce Rust ImportBudget (1 GiB output bytes, 1,000,000 documents). */
-      if (total_read_bytes > (1ULL << 30) - (uint64_t)out_bytes.len) {
+      if (out_too_large || (uint64_t)out_bytes.len > rem_bytes) {
         return fsa_error(&c->r, "INVALID_ARGUMENT", "the export's outputs exceed the 1073741824 bytes one import reads");
       }
       total_read_bytes += (uint64_t)out_bytes.len;
       femu_fs_managed_doc_t *pdocs = NULL;
       size_t pdoc_count = 0U;
       uint64_t pbytes = 0ULL;
-      oerr = femu_fs_managed_read_output(out_bytes, c->arena, &pdocs, &pdoc_count, &pbytes, &parse_err);
+      size_t rem_docs = all_doc_count <= 1000000U ? 1000000U - all_doc_count : 0U;
+      oerr = femu_fs_managed_read_output(out_bytes, rem_docs, c->arena, &pdocs, &pdoc_count, &pbytes, &parse_err);
       if (oerr != FEMU_FS_IMP_OK) {
         return fsa_error(&c->r, oerr == FEMU_FS_IMP_OOM ? "INTERNAL" : "INVALID_ARGUMENT", parse_err);
-      }
-      if (all_doc_count + pdoc_count > 1000000U) {
-        return fsa_error(&c->r, "INVALID_ARGUMENT", "the export holds more than the 1000000 documents one import reads");
       }
       for (size_t di = 0U; di < pdoc_count; di++) {
         if (all_doc_count == all_doc_cap) {
@@ -2818,7 +2832,7 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
   bool cap_ok = (init_dup != NULL && done_dup != NULL) &&
                 fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(fsa_op_t), 1U << 20);
   if (cap_ok && c->precommit != NULL && !c->precommit(c->precommit_ctx, init_s)) cap_ok = false;
-  if (!cap_ok) {
+  if (!cap_ok || !fsa_bucket_owner_claim(c->a, project, bucket)) {
     free(init_dup);
     free(done_dup);
     if (has_staged) femu_fs_managed_abort_delete(c->svc, &staged);
@@ -2826,7 +2840,6 @@ static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_
   }
 
   c->a->op_ordinal++;
-  fsa_bucket_owner_claim(c->a, project, bucket);
   if (has_staged) {
     femu_fs_managed_commit_delete(c->svc, project, database, &staged, commit_ns);
     if (c->mutated != NULL) *c->mutated = true;

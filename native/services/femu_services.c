@@ -15184,6 +15184,11 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
     memcpy(full_buf + dst_prefix.len + 1U, rel_paths[i].ptr, rel_paths[i].len);
     full_buf[full_len] = '\0';
     femu_slice_t doc_name = femu_slice_from_bytes(full_buf, full_len);
+    femu_doc_path_view_t dvw;
+    if (fs_parse_doc_name(arena, doc_name, &dvw) != FEMU_PATH_OK) {
+      femu_fs_managed_abort_delete(svc, out_staged);
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
 
     char src_pref_buf[320];
     int sn = snprintf(src_pref_buf, sizeof(src_pref_buf), "projects/%.*s/databases/%.*s/documents",
@@ -15198,6 +15203,11 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
           return FEMU_SVC_ERR_OOM;
         }
       }
+    }
+    if (fs_fields_refused(svc, arena, doc_name, &mapped, true) || !validate_fields_map_write(&mapped) ||
+        !fs_document_within_size_limit(doc_name, &mapped)) {
+      femu_fs_managed_abort_delete(svc, out_staged);
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
 
     femu_fs_doc_t cur;
