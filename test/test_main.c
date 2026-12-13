@@ -14282,8 +14282,13 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 2U) == 20000ULL);
     CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 3U) == 40000ULL);
     CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 6U) == 320000ULL);
-    CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 7U) == 322000ULL);
-    CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 8U) == 324000ULL);
+    CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 7U) == 600000ULL);
+    CHECK(femu_fn_retry_backoff_for_failure(&def_pol, 8U) == 600000ULL);
+
+    femu_fn_retry_policy_t lin_pol = {10U, 10000ULL, 600000ULL, 5U};
+    CHECK(femu_fn_retry_backoff_for_failure(&lin_pol, 6U) == 320000ULL);
+    CHECK(femu_fn_retry_backoff_for_failure(&lin_pol, 7U) == 322000ULL);
+    CHECK(femu_fn_retry_backoff_for_failure(&lin_pol, 8U) == 324000ULL);
 
     femu_fn_retry_policy_t eq_pol = {4U, 600000ULL, 600000ULL, 5U};
     CHECK(femu_fn_retry_backoff_for_failure(&eq_pol, 1U) == 600000ULL);

@@ -585,10 +585,10 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_refusals(void) {
  * only unimplemented keys produce a note. Also the top-level keys this build ignores, the quoting of an unknown profile, paths
  * with spaces, and the smallest documents. */
 static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
-  /* `projects`, `pubsub` and `database` are read now (test_infra_s3.inc). */
-  static const char *const k_sections[] = {"limits", "network", "events", "eventarc",
+  /* `projects`, `pubsub`, `database`, `network` and `events` are read now. */
+  static const char *const k_sections[] = {"limits", "eventarc",
                                            "hosting", "scheduler", "remoteConfig", "trace"};
-  static const char *const k_known[] = {"catalog", "allowedHosts", "delivery", "authentication",
+  static const char *const k_known[] = {"catalog", "authentication",
                                         "cacheControl", "clock", "updateUser",
                                         "enabled"};
   for (size_t i = 0U; i < sizeof(k_sections) / sizeof(k_sections[0]); i++) {
@@ -638,7 +638,6 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
         false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
     CHECK(strcmp(notes,
                  "limits.catalog is not implemented by femu_cli and is ignored\n"
-                 "network.allowedHosts is not implemented by femu_cli and is ignored\n"
                  "remoteConfig.updateUser is not implemented by femu_cli and is ignored\n"
                  "trace.enabled is not implemented by femu_cli and is ignored\n"
                  "bind is not implemented by femu_cli and is ignored\n") == 0);
