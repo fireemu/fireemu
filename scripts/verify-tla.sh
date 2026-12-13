@@ -249,6 +249,7 @@ schedule_tlc_violation FirestoreTxLocks ws_no_cancel WsHeldOnlyLive
 schedule_tlc ProductPortConn "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation ProductPortConn no_gen NoMisdelivery
 schedule_tlc UiProxyConnect "$TLC_WORKERS_LIGHT"
+schedule_tlc UiDatabaseDiscovery "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation UiProxyConnect no_readiness RefusalClassified
 schedule_tlc StorageGcsObjectMetadata "$TLC_WORKERS_LIGHT"
 schedule_tlc StorageMarkerPages "$TLC_WORKERS_LIGHT"

@@ -23,6 +23,7 @@
 #include "femu_json.h"
 #include "femu_profile.h"
 #include "femu_ps_rest_json.h"
+#include "femu_ps_service.h"
 #include "femu_rtdb_rest.h"
 #include "femu_session_registry.h"
 #include "femu_storage_config.h"
@@ -42,6 +43,9 @@
 typedef enum {
   UI_FWD_JSON = 0,     /* Firestore, Auth, control: the answer's body as JSON */
   UI_FWD_JSON_NO_STORE, /* the same, `Cache-Control: no-store` (privileged diagnostics, App Check secrets) */
+  UI_FWD_PS,
+  UI_FWD_DISCOVER,
+  UI_FWD_DB,
   UI_FWD_INVOKE,
   UI_FWD_STORAGE,      /* the Storage JSON API: the answer's own headers */
   UI_FWD_DOWNLOAD,     /* a Storage download: saved, never rendered */
@@ -51,6 +55,19 @@ typedef enum {
 } ui_fwd_kind_t;
 
 typedef struct {
+  char *session, *project, *name, *target;
+  const char *method;
+  bool admin;
+  femu_slice_t body;
+  char storage[];
+} ui_db_t;
+
+static void db_free(ui_db_t *db) {
+  if (db) free(db->target);
+  free(db);
+}
+
+typedef struct {
   bool active;
   int fd;
   femu_conn_ref_t conn;
@@ -58,6 +75,7 @@ typedef struct {
   bool keep_alive;
   bool head; /* a HEAD of the page: the head only */
   bool sent;
+  ui_db_t *db;
   uint64_t started_ms;
   uint8_t *out;
   size_t out_len, out_pos;
@@ -351,7 +369,8 @@ static void reply_error(femu_server_t *srv, femu_conn_ref_t conn, bool ka, uint1
   buf_puts(&b, "}}");
   if (b.oom) {
     buf_free(&b);
-    (void)femu_product_close(srv, conn);
+    static const char fallback[] = "{\"error\":{\"code\":500,\"message\":\"INTERNAL : out of memory\"}}";
+    reply_json(srv, conn, ka, 500U, femu_slice_from_cstr(fallback), false);
     return;
   }
   reply_json(srv, conn, ka, status, femu_slice_from_bytes((const uint8_t *)b.p, b.len), false);
@@ -543,12 +562,24 @@ static void reply_static(femu_server_t *srv, femu_conn_ref_t conn, bool ka, cons
 static bool conn_eq(femu_conn_ref_t a, femu_conn_ref_t b) { return a.index == b.index && a.gen == b.gen; }
 
 /* An active forward always holds its connection (`fwd_start` sets it before anything can release it). */
-static void fwd_release(femu_server_t *srv, ui_fwd_t *f) {
-  femu_event_loop_del(&srv->loop, f->fd);
-  close(f->fd);
+/* Replying can synchronously dispatch a pipelined request into the same slot. */
+static ui_fwd_t fwd_detach(femu_server_t *srv, ui_fwd_t *slot) {
+  ui_fwd_t saved = *slot;
+  femu_event_loop_del(&srv->loop, saved.fd);
+  close(saved.fd);
+  memset(slot, 0, sizeof(*slot));
+  return saved;
+}
+
+static void fwd_free(ui_fwd_t *f) {
+  db_free(f->db);
   free(f->out);
   free(f->in);
-  memset(f, 0, sizeof(*f));
+}
+
+static void fwd_release(femu_server_t *srv, ui_fwd_t *slot) {
+  ui_fwd_t saved = fwd_detach(srv, slot);
+  fwd_free(&saved);
 }
 
 /* A forwarded request: `target` is the path (and query) on the destination port; `auth` the whole `Authorization`
@@ -571,6 +602,23 @@ static uint64_t ui_now_ms(void) {
   struct timespec ts = {0};
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000U + (uint64_t)ts.tv_nsec / 1000000U;
+}
+
+static const char k_db_transport[] = "Database transport failed; a write outcome is unknown";
+
+static const char *ui_loopback(const char *bind_host) {
+  return strchr(bind_host, ':') ? "::1" : "127.0.0.1";
+}
+
+static const char *connect_failure(const femu_server_t *srv, ui_fwd_kind_t kind, int err, char message[512],
+                                   const char *fallback) {
+  if (kind == UI_FWD_DB || kind == UI_FWD_DISCOVER) return k_db_transport;
+  if (kind != UI_FWD_PS) return fallback;
+  char host[64];
+  snprintf(message, 512U, "BAD_GATEWAY : Pub/Sub transport failed: cannot reach the functions runner at %s:%u: %s (os error %d)",
+           femu_server_connect_host(ui_loopback(srv->bind_hosts.pubsub), host), (unsigned)product_port(srv, FEMU_PRODUCT_PUBSUB),
+           strerror(err), err);
+  return message;
 }
 
 static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
@@ -602,7 +650,11 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
     buf_put(&b, plan->query.ptr, plan->query.len);
   }
   buf_putf(&b, " HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\n", host_hdr, (unsigned)plan->host_port);
-  if (plan->auth) buf_putf(&b, "Authorization: %s\r\n", plan->auth);
+  if (plan->auth) {
+    buf_puts(&b, "Authorization: ");
+    buf_puts(&b, plan->auth);
+    buf_puts(&b, "\r\n");
+  }
   if (plan->extra != NULL) buf_puts(&b, plan->extra);
   buf_putf(&b, "Content-Length: %zu\r\n\r\n", plan->body.len);
   buf_put(&b, plan->body.ptr, plan->body.len);
@@ -612,9 +664,12 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
   }
   int fd = socket(is_v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
   if (fd < 0 || !femu_set_nonblocking_cloexec(fd)) {
+    int err = errno;
+    char message[512];
     if (fd >= 0) close(fd);
     buf_free(&b);
-    return answered_error(srv, conn, req, 502U, "BAD_GATEWAY : cannot open a loopback connection");
+    return answered_error(srv, conn, req, 502U, connect_failure(srv, plan->kind, err, message,
+                          "BAD_GATEWAY : cannot open a loopback connection"));
   }
   union {
     struct sockaddr_in v4;
@@ -631,9 +686,12 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
     if (inet_pton(AF_INET, dst_addr, &addr.v4.sin_addr) != 1) addr.v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   }
   if (connect(fd, (const struct sockaddr *)&addr, alen) != 0 && errno != EINPROGRESS) {
+    int err = errno;
+    char message[512];
     close(fd);
     buf_free(&b);
-    return answered_error(srv, conn, req, 502U, "BAD_GATEWAY : the destination port refused the connection");
+    return answered_error(srv, conn, req, 502U, connect_failure(srv, plan->kind, err, message,
+                          "BAD_GATEWAY : the destination port refused the connection"));
   }
   if (!femu_event_loop_add(&srv->loop, fd, FEMU_EV_READ | FEMU_EV_WRITE, f)) {
     close(fd);
@@ -650,7 +708,7 @@ static femu_product_verdict_t fwd_start(femu_server_t *srv, ui_ctx_t *ctx, femu_
   f->keep_alive = req->keep_alive;
   f->out = (uint8_t *)b.p;
   f->out_len = b.len;
-  if (!femu_product_hold(srv, conn, UI_HOLD_MS)) {
+  if (plan->kind != UI_FWD_DB && !femu_product_hold(srv, conn, UI_HOLD_MS)) {
     fwd_release(srv, f);
     return answered_error(srv, conn, req, 500U, "INTERNAL : cannot hold the request");
   }
@@ -707,7 +765,9 @@ static bool ui_dechunk_strict(const uint8_t *in, size_t in_len, uint8_t *out, si
   }
 }
 
-static bool parse_answer(uint8_t *buf, size_t len, ui_answer_t *a, bool invoke, bool head) {
+static bool parse_answer(uint8_t *buf, size_t len, ui_answer_t *a, ui_fwd_kind_t kind, bool head) {
+  bool invoke = kind == UI_FWD_INVOKE;
+  bool runner_framing = invoke || kind == UI_FWD_PS || kind == UI_FWD_DB || kind == UI_FWD_DISCOVER;
   memset(a, 0, sizeof(*a));
   size_t end = 0U;
   while (end + 4U <= len && memcmp(buf + end, "\r\n\r\n", 4U) != 0) end++;
@@ -748,7 +808,7 @@ static bool parse_answer(uint8_t *buf, size_t len, ui_answer_t *a, bool invoke, 
     while (ve > v && (buf[ve - 1U] == ' ' || buf[ve - 1U] == '\t')) ve--;
     femu_slice_t value = femu_slice_from_bytes(buf + v, ve - v);
     if (ieq(name, "transfer-encoding")) {
-      if (!invoke || !ieq(value, "chunked")) return false;
+      if (!runner_framing || !ieq(value, "chunked")) return false;
       chunked = true;
     }
     if (ieq(name, "content-length")) {
@@ -770,7 +830,7 @@ static bool parse_answer(uint8_t *buf, size_t len, ui_answer_t *a, bool invoke, 
   }
   size_t body_at = end + 4U;
   size_t avail = len - body_at;
-  if (invoke && (head || status == 204 || status == 304)) avail = 0;
+  if ((invoke && head) || (runner_framing && (status == 204 || status == 304))) avail = 0;
   else if (chunked) {
     if (!ui_dechunk_strict(buf + body_at, avail, buf + body_at, &avail)) return false;
   } else if (has_length) {
@@ -946,7 +1006,18 @@ static void finish_relay(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a) 
   size_t n = 0U;
   const char *content_type = k_json_type;
   char ct[256];
-  if (f->kind == UI_FWD_STORAGE || download) {
+  if (f->kind == UI_FWD_PS || f->kind == UI_FWD_DB) {
+    if (f->kind == UI_FWD_DB) {
+      content_type = NULL;
+      for (size_t i = 0; i < a->header_count && n < 32U; i++)
+        if (ieq(a->headers[i].name, "etag")) h[n++] = a->headers[i];
+    }
+    if (a->content_type.len) {
+      content_type = NULL;
+      h[n++] = (femu_http_header_t){femu_slice_from_cstr("content-type"), a->content_type};
+    }
+    h[n++] = k_no_store;
+  } else if (f->kind == UI_FWD_STORAGE || download) {
     /* Reference `storage`: the port's own headers (capped at 32 so `h[40]` never overflows). */
     for (size_t i = 0U; i < a->header_count && n < 32U; i++) {
       if (relayed_header(a->headers[i].name, download)) h[n++] = a->headers[i];
@@ -1080,34 +1151,69 @@ static void finish_invoke(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a)
   femu_arena_destroy(&arena);
 }
 
-static void fwd_finish(femu_server_t *srv, ui_fwd_t *f) {
-  f->active = false;
+static void db_continue(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f, const ui_answer_t *answer);
+
+static const char *console_limit(ui_fwd_kind_t kind) {
+  if (kind == UI_FWD_PS) return "BAD_GATEWAY : Pub/Sub response exceeds console limit";
+  if (kind == UI_FWD_DB || kind == UI_FWD_DISCOVER) return "Database response exceeds the console limit";
+  return NULL;
+}
+
+static void fwd_finish(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
+  ui_fwd_t saved = fwd_detach(srv, f);
+  f = &saved;
   ui_answer_t a;
-  bool parsed = parse_answer(f->in, f->in_len, &a, f->kind == UI_FWD_INVOKE, f->head);
+  bool parsed = parse_answer(f->in, f->in_len, &a, f->kind, f->head);
   if (f->kind == UI_FWD_INDEX || f->kind == UI_FWD_CONFIG || f->kind == UI_FWD_BUCKETS) {
     finish_config(srv, f, parsed ? &a : NULL);
   } else if (!parsed) {
-    reply_error(srv, f->conn, f->keep_alive, 502U, "BAD_GATEWAY : the destination port did not answer");
+    const char *message = "BAD_GATEWAY : the destination port did not answer";
+    if (f->kind == UI_FWD_DB || f->kind == UI_FWD_DISCOVER) message = k_db_transport;
+    if (f->kind == UI_FWD_PS) message = "BAD_GATEWAY : Pub/Sub transport failed: malformed response from the functions runner";
+    reply_error(srv, f->conn, f->keep_alive, 502U, message);
+  } else if (console_limit(f->kind) && a.body.len > 4U * 1024U * 1024U) {
+    reply_error(srv, f->conn, f->keep_alive, 502U, console_limit(f->kind));
+  } else if (f->kind == UI_FWD_DISCOVER) {
+    db_continue(srv, ctx, f, &a);
   } else if (f->kind == UI_FWD_INVOKE) {
     finish_invoke(srv, f, &a);
   } else {
     finish_relay(srv, f, &a);
   }
-  fwd_release(srv, f);
+  fwd_free(&saved);
 }
 
-static void fwd_fail(femu_server_t *srv, ui_fwd_t *f, const char *message) {
-  f->active = false; /* as in fwd_finish */
+static void fwd_fail(femu_server_t *srv, ui_fwd_t *f, uint16_t status, const char *message) {
+  ui_fwd_t saved = fwd_detach(srv, f);
+  f = &saved;
   if (f->kind == UI_FWD_INDEX || f->kind == UI_FWD_CONFIG || f->kind == UI_FWD_BUCKETS) {
     finish_config(srv, f, NULL);
   } else {
-    reply_error(srv, f->conn, f->keep_alive, 502U, message);
+    reply_error(srv, f->conn, f->keep_alive, status, message);
   }
-  fwd_release(srv, f);
+  fwd_free(&saved);
+}
+
+static void fwd_io_error(femu_server_t *srv, ui_fwd_t *f, int err, bool reading) {
+  char message[512];
+  if (f->kind == UI_FWD_PS) {
+    snprintf(message, sizeof(message), "BAD_GATEWAY : Pub/Sub transport failed: %s%s (os error %d)",
+             reading ? "reading the runner's response: " : "", strerror(err), err);
+    fwd_fail(srv, f, 502U, message);
+  } else if (f->kind == UI_FWD_DB || f->kind == UI_FWD_DISCOVER) {
+    fwd_fail(srv, f, 502U, k_db_transport);
+  } else {
+    fwd_fail(srv, f, 502U, reading ? "BAD_GATEWAY : the destination port closed the connection"
+                                   : "BAD_GATEWAY : the request could not be sent");
+  }
 }
 
 static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
-  (void)ctx;
+  if (console_limit(f->kind) && ui_now_ms() - f->started_ms >= (f->kind == UI_FWD_PS ? 25000U : 15000U)) {
+    fwd_fail(srv, f, 504U, f->kind == UI_FWD_PS ?
+                "DEADLINE_EXCEEDED : Pub/Sub request timed out" : "Database response timed out; a write outcome is unknown");
+    return;
+  }
   if (f->out_pos == 0U) {
     /* SO_ERROR may be zero while connect is pending. Wait for its result before the first write. */
     struct pollfd pending = {f->fd, POLLOUT, 0};
@@ -1116,7 +1222,9 @@ static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
   int soerr = 0;
   socklen_t sl = (socklen_t)sizeof(soerr);
   if (getsockopt(f->fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr != 0) {
-    fwd_fail(srv, f, "BAD_GATEWAY : the destination port refused the connection");
+    char message[512];
+    fwd_fail(srv, f, 502U, connect_failure(srv, f->kind, soerr, message,
+                                           "BAD_GATEWAY : the destination port refused the connection"));
     return;
   }
   while (f->out_pos < f->out_len) {
@@ -1129,7 +1237,7 @@ static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
                   errno == EINPROGRESS)) {
       return;
     }
-    fwd_fail(srv, f, "BAD_GATEWAY : the request could not be sent");
+    fwd_io_error(srv, f, errno, false);
     return;
   }
   if (!f->sent) {
@@ -1145,7 +1253,8 @@ static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
       if (cap > limit + 1U) cap = limit + 1U;
       uint8_t *p = (uint8_t *)realloc(f->in, cap);
       if (p == NULL) {
-        fwd_fail(srv, f, "BAD_GATEWAY : out of memory");
+        if (console_limit(f->kind)) fwd_fail(srv, f, 500U, "INTERNAL : out of memory");
+        else fwd_fail(srv, f, 502U, "BAD_GATEWAY : out of memory");
         return;
       }
       f->in = p;
@@ -1155,22 +1264,23 @@ static void fwd_pump(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f) {
     if (r > 0) {
       f->in_len += (size_t)r;
       if (f->in_len > limit) {
-        fwd_fail(srv, f, f->kind == UI_FWD_INVOKE ? "BAD_GATEWAY : function response exceeds 67108864 bytes"
+        const char *limit_error = console_limit(f->kind);
+        fwd_fail(srv, f, 502U, limit_error ? limit_error : f->kind == UI_FWD_INVOKE ? "BAD_GATEWAY : function response exceeds 67108864 bytes"
                                                  : "BAD_GATEWAY : the answer is too large to relay");
         return;
       }
       continue;
     }
     if (r == 0) {
-      fwd_finish(srv, f);
+      fwd_finish(srv, ctx, f);
       return;
     }
     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
     if (errno == ECONNRESET && f->in_len > 0U) {
-      fwd_finish(srv, f);
+      fwd_finish(srv, ctx, f);
       return;
     }
-    fwd_fail(srv, f, "BAD_GATEWAY : the destination port closed the connection");
+    fwd_io_error(srv, f, errno, true);
     return;
   }
 }
@@ -2168,12 +2278,360 @@ static femu_product_verdict_t start_config(femu_server_t *srv, ui_ctx_t *ctx, fe
   return v;
 }
 
+/* Query strings are decoded in owned storage. Split before decoding so literal '+' and escaped delimiters survive. */
+static char *take_part(char **rest, char sep) {
+  char *part = *rest;
+  *rest = strchr(part, sep);
+  if (*rest != NULL) *(*rest)++ = 0;
+  return part;
+}
+
+static femu_slice_t decode_part(char *s) {
+  char *p = s;
+  for (char *r = s; *r; r++) {
+    if (*r == '%') {
+      *p++ = (char)(hex_value((uint8_t)r[1]) * 16 + hex_value((uint8_t)r[2]));
+      r += 2;
+    } else *p++ = *r;
+  }
+  *p = 0;
+  return femu_slice_from_bytes((const uint8_t *)s, (size_t)(p - s));
+}
+
+static const char *ui_parameters(char *query, const char *const keys[], char **values, bool pubsub) {
+  for (char *p = query; *p; p++) {
+    if (*p == '%' && (hex_value((uint8_t)p[1]) < 0 || hex_value((uint8_t)p[2]) < 0))
+      return pubsub ? "INVALID_ARGUMENT : malformed Pub/Sub query string" : "Malformed query escape";
+  }
+  const char *unsupported = NULL;
+  /* Keep unknown keys too: a repeated key takes precedence over the unsupported-key refusal. */
+  char *unknown = query;
+  size_t used = 0;
+  while (query != NULL) {
+    char *value = take_part(&query, '&');
+    if (!*value) continue;
+    char *key = take_part(&value, '=');
+    if (!value) value = key + strlen(key);
+    femu_slice_t k = decode_part(key), v = decode_part(value);
+    if (!femu_utf8_validate(k.ptr, k.len) || !femu_utf8_validate(v.ptr, v.len))
+      return pubsub ? "INVALID_ARGUMENT : invalid UTF-8 in Pub/Sub query" : "Invalid UTF-8 in query";
+    if (femu_ui_has_control_chars(k) || femu_ui_has_control_chars(v))
+      return pubsub ? "INVALID_ARGUMENT : control character in Pub/Sub query" : "Ambiguous or invalid query";
+    size_t i = 0;
+    while (keys[i] && strcmp(key, keys[i])) i++;
+    if (!keys[i]) {
+      if (pubsub) return "INVALID_ARGUMENT : unsupported Pub/Sub query parameter";
+      for (size_t j = 0; j < used; j += strlen(unknown + j) + 1U)
+        if (!strcmp(unknown + j, key)) return "Ambiguous or invalid query";
+      size_t size = strlen(key) + 1U;
+      memmove(unknown + used, key, size);
+      used += size;
+      unsupported = !strcmp(keys[0], "session") ? "Unsupported request parameter" : "Unsupported data query parameter";
+    } else if (!pubsub) {
+      if (values[i]) return "Ambiguous or invalid query";
+      values[i] = value;
+    }
+  }
+  return unsupported;
+}
+
+static bool ui_alnum(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static bool ps_id(const char *s) {
+  if (!*s || !strcmp(s, ".") || !strcmp(s, "..") || strlen(s) > 255U) return false;
+  for (; *s; s++) if (!ui_alnum((uint8_t)*s) && !strchr("-_.~+%", *s)) return false;
+  return true;
+}
+
+static bool ps_admitted(const femu_http1_req_t *req, char *rest) {
+  char *collection = take_part(&rest, '/');
+  bool topics = !strcmp(collection, "topics"), subs = !strcmp(collection, "subscriptions");
+  if (!topics && !subs && strcmp(collection, "snapshots")) return false;
+  if (!rest) return method_is(req, "GET");
+  char *op = take_part(&rest, '/');
+  char *id = take_part(&op, ':');
+  if (!ps_id(id)) return false;
+  if (rest) return topics && !op && method_is(req, "GET") &&
+                   (!strcmp(rest, "subscriptions") || !strcmp(rest, "snapshots"));
+  if (op) return method_is(req, "POST") &&
+                 ((topics && !strcmp(op, "publish")) ||
+                  (subs && (!strcmp(op, "pull") || !strcmp(op, "acknowledge") ||
+                            !strcmp(op, "modifyAckDeadline") || !strcmp(op, "seek"))));
+  return method_is(req, "GET") || method_is(req, "PUT") || method_is(req, "DELETE") ||
+         ((topics || subs) && method_is(req, "PATCH"));
+}
+
+static femu_product_verdict_t front_pubsub(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
+                                           const femu_http1_req_t *req, femu_slice_t path, uint16_t port, char *query) {
+  if (!starts_with(path, "v1/projects/"))
+    return answered_error(srv, conn, req, 404U, "NOT_FOUND : only /v1/projects/{project}/... Pub/Sub routes are exposed");
+  if (path.len >= sizeof(g_target)) return answered_error(srv, conn, req, 413U, "PAYLOAD_TOO_LARGE");
+  memcpy(g_target, path.ptr, path.len);
+  g_target[path.len] = 0;
+  char *rest = g_target + strlen("v1/projects/");
+  char *project = take_part(&rest, '/');
+  if (!rest || !ps_id(project)) return answered_error(srv, conn, req, 400U, "INVALID_ARGUMENT : invalid Pub/Sub project path");
+  if (!(srv->sessions ? femu_sessions_has_project(srv->sessions, femu_slice_from_cstr(project))
+                      : !strcmp(project, srv->project_id))) {
+    char message[320];
+    snprintf(message, sizeof(message), "NOT_FOUND : no session owns project \"%s\"", project);
+    return answered_error(srv, conn, req, 404U, message);
+  }
+  if (!ps_admitted(req, rest)) return answered_error(srv, conn, req, 404U, "NOT_FOUND : unsupported Pub/Sub route or method");
+  static const char *const keys[] = {"pageSize", "pageToken", "updateMask", NULL};
+  const char *error = ui_parameters(query, keys, NULL, true);
+  if (error) return answered_error(srv, conn, req, 400U, error);
+  const femu_ps_settings_t *settings = srv->product_settings[FEMU_PRODUCT_PUBSUB];
+  ui_buf_t auth = {0};
+  if (settings && settings->local_bearer_token && *settings->local_bearer_token) {
+    for (const unsigned char *p = (const unsigned char *)settings->local_bearer_token; *p; p++) {
+      if (*p != '\t' && (*p < 0x20 || *p > 0x7e))
+        return answered_error(srv, conn, req, 502U,
+                              "BAD_GATEWAY : Pub/Sub transport failed: refusing to forward the unframable header \"authorization\"");
+    }
+    buf_puts(&auth, "Bearer ");
+    buf_puts(&auth, settings->local_bearer_token);
+  }
+  if (auth.oom) {
+    buf_free(&auth);
+    return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
+  }
+  const char *loopback = ui_loopback(srv->bind_hosts.pubsub);
+  ui_fwd_plan_t plan = {UI_FWD_PS, port, port, loopback, loopback,
+                        req->method, rooted(path, g_target, sizeof(g_target)), req->query_raw, auth.p,
+                        req->body.len ? "Content-Type: application/json\r\n" : NULL, req->body};
+  ui_fwd_t *f = NULL;
+  femu_product_verdict_t result = fwd_start(srv, ctx, conn, req, &plan, &f);
+  buf_free(&auth);
+  /* Let ui_on_tick handle even an immediate refusal after the handler has returned HELD. */
+  return result;
+}
+
+static bool db_name(femu_slice_t name) {
+  if (!name.len) return false;
+  for (size_t i = 0; i < name.len; i++) {
+    uint8_t c = name.ptr[i];
+    if (!femu_rtdb_namespace_byte_ok(c, i == 0) || (c >= 'A' && c <= 'Z')) return false;
+  }
+  return true;
+}
+
+static bool db_owned(const femu_server_t *srv, femu_slice_t name, const char *project) {
+  const char suffix[] = "-default-rtdb";
+  if (name.len >= sizeof(suffix) && ends_with(name, suffix)) {
+    name.len -= sizeof(suffix) - 1U;
+    return femu_slice_eq(name, femu_slice_from_cstr(project));
+  }
+  return !strcmp(project, srv->project_id);
+}
+
+static bool db_session(const femu_server_t *srv, const ui_db_t *db) {
+  const char *project = srv->sessions ? femu_sessions_project(srv->sessions, femu_slice_from_cstr(db->session))
+                                     : (!strcmp(db->session, "default") ? srv->project_id : NULL);
+  return project && !strcmp(project, db->project);
+}
+
+static void db_encode(ui_buf_t *out, const char *s, bool path) {
+  size_t len = strlen(s);
+  for (size_t i = 0; i < len; i++) {
+    uint8_t c = (uint8_t)s[i];
+    if (path && c == '/' && (!i || i + 1U == len)) continue;
+    if (ui_alnum(c) || strchr("-_.~", c) || (path && c == '/')) buf_put(out, &c, 1U);
+    else buf_putf(out, "%%%02X", (unsigned)c);
+  }
+}
+
+static const char *db_prepare(const femu_server_t *srv, const femu_http1_req_t *req, femu_slice_t action,
+                              ui_db_t *db, ui_buf_t *target, uint16_t *status) {
+  static const char *const keys[] = {"session", "project", "namespace", "path", "query", NULL};
+  char *params[5] = {0};
+  *status = 400U;
+  const char *error = ui_parameters(db->storage, keys, params, false);
+  if (error) return error;
+  db->session = params[0];
+  db->project = params[1];
+  db->name = params[2];
+  if (!db->session) return "Session is required";
+  if (!db->project) return "Project is required";
+  *status = 404U;
+  if (!db_session(srv, db)) return "The session/project no longer exists";
+  bool list = femu_slice_eq(action, femu_slice_from_cstr("instances"));
+  bool rules = femu_slice_eq(action, femu_slice_from_cstr("rules"));
+  db->admin = !femu_slice_eq(action, femu_slice_from_cstr("request"));
+  if (!list && !rules && db->admin && !femu_slice_eq(action, femu_slice_from_cstr("data"))) return "NOT_FOUND";
+  bool get = method_is(req, "GET"), del = method_is(req, "DELETE");
+  if (!femu_ui_database_method(list, rules, get, method_is(req, "PUT"), del || method_is(req, "PATCH"))) {
+    *status = 405U;
+    return "METHOD_NOT_ALLOWED";
+  }
+  *status = 400U;
+  if (list) return db->name || params[3] || params[4] || req->body.len ?
+                   "Only session/project are allowed for instance listing" : NULL;
+  if (!db->name || !db_name(femu_slice_from_cstr(db->name))) return "Invalid database instance";
+  if (!db_owned(srv, femu_slice_from_cstr(db->name), db->project)) {
+    *status = 404U;
+    return "Instance does not belong to the selected project";
+  }
+  if (rules) {
+    if (params[3] || params[4]) return "Rules target is fixed";
+    buf_puts(target, "/.settings/rules.json");
+  } else {
+    const char *path = params[3] ? params[3] : "/";
+    if (strpbrk(path, ".#$[]") || strstr(path, "//")) return "Invalid database path";
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++)
+      if (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f) return "Invalid database path";
+    buf_puts(target, "/");
+    db_encode(target, path, true);
+    buf_puts(target, ".json");
+  }
+  buf_puts(target, "?ns=");
+  buf_puts(target, db->name);
+  if (params[4]) {
+    static const char *const inner[] = {"endAt", "equalTo", "format", "limitToFirst", "limitToLast", "orderBy",
+                                        "print", "shallow", "startAt", "timeout", "writeSizeLimit", NULL};
+    char *values[sizeof(inner) / sizeof(inner[0])] = {0};
+    error = ui_parameters(params[4], inner, values, false);
+    if (error) return error;
+    for (size_t i = 0; inner[i]; i++) {
+      if (!values[i]) continue;
+      buf_putf(target, "&%s=", inner[i]);
+      db_encode(target, values[i], false);
+    }
+  }
+  if ((get || del) && req->body.len) return "This method does not accept a body";
+  db->method = get ? "GET" : del ? "DELETE" : method_is(req, "PUT") ? "PUT" : "PATCH";
+  return NULL;
+}
+
+static int db_compare(const void *a, const void *b) {
+  return femu_slice_cmp(*(const femu_slice_t *)a, *(const femu_slice_t *)b);
+}
+
+static const char db_headers[] = "Content-Type: application/json\r\nX-Firebase-ETag: true\r\n";
+
+/* Discovery has finished. The page connection remains held while the second request replaces the first. */
+static void db_continue(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f, const ui_answer_t *answer) {
+  ui_db_t *db = f->db;
+  femu_arena_t arena = {0};
+  femu_json_val_t root;
+  ui_buf_t list = {0};
+  const char *error = NULL;
+  uint16_t status = 502U;
+  if (answer->status != 200U) error = "Cannot discover database instances";
+  else if (!femu_arena_init(&arena, 4096U)) goto oom;
+  else {
+    femu_json_err_t e = femu_json_parse(answer->body, &arena, &root);
+    if (e == FEMU_JSON_ERR_OOM) goto oom;
+    if (e != FEMU_JSON_OK || root.kind != FEMU_JSON_ARRAY) error = "Invalid instance discovery response";
+  }
+  if (error) goto done;
+  size_t count = root.u.array_val.count, n = 0;
+  femu_slice_t *names = femu_arena_calloc(&arena, count + 1U, sizeof(*names));
+  if (!names) goto oom;
+  bool member = false;
+  for (size_t i = 0; i < count; i++) {
+    const femu_json_val_t *row = &root.u.array_val.items[i];
+    const femu_json_val_t *name = femu_json_object_get(row, femu_slice_from_cstr("name"));
+    if (!name || name->kind != FEMU_JSON_STRING || !db_name(name->u.str_val)) {
+      error = "Invalid discovered instance";
+      goto done;
+    }
+    if (!db_owned(srv, name->u.str_val, db->project)) continue;
+    names[n++] = name->u.str_val;
+    if (db->name && femu_slice_eq(name->u.str_val, femu_slice_from_cstr(db->name))) member = true;
+  }
+  status = 404U;
+  if (!db_session(srv, db)) error = "The session/project no longer exists";
+  else if (!db->name) {
+    qsort(names, n, sizeof(*names), db_compare);
+    buf_puts(&list, "{\"instances\":[");
+    for (size_t i = 0; i < n; i++) {
+      if (i && femu_slice_eq(names[i], names[i - 1])) continue;
+      if (i) buf_puts(&list, ",");
+      buf_puts(&list, "{\"name\":");
+      buf_json_str(&list, names[i]);
+      buf_puts(&list, ",\"project\":");
+      buf_json_str(&list, femu_slice_from_cstr(db->project));
+      buf_puts(&list, "}");
+    }
+    buf_puts(&list, "]}");
+    if (list.oom) goto oom;
+    reply_json(srv, f->conn, f->keep_alive, 200U, femu_slice_from_cstr(list.p), true);
+  } else if (!member) error = "Unknown database instance for this project";
+  else {
+    uint16_t port = product_port(srv, FEMU_PRODUCT_DATABASE);
+    const char *loopback = ui_loopback(srv->bind_hosts.database);
+    ui_fwd_plan_t plan = {UI_FWD_DB, port, port, loopback, loopback,
+                          femu_slice_from_cstr(db->method), femu_slice_from_cstr(db->target), {0},
+                          db->admin ? k_owner : NULL, db_headers, db->body};
+    femu_http1_req_t req = {.keep_alive = f->keep_alive};
+    ui_fwd_t *next = NULL;
+    (void)fwd_start(srv, ctx, f->conn, &req, &plan, &next);
+    if (next) fwd_pump(srv, ctx, next);
+  }
+  goto done;
+oom:
+  status = 500U;
+  error = "INTERNAL : out of memory";
+done:
+  if (error) reply_error(srv, f->conn, f->keep_alive, status, error);
+  buf_free(&list);
+  femu_arena_destroy(&arena);
+}
+
+static femu_product_verdict_t front_services(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
+                                             const femu_http1_req_t *req, femu_slice_t rest, bool ps) {
+  uint16_t port = product_port(srv, ps ? FEMU_PRODUCT_PUBSUB : FEMU_PRODUCT_DATABASE);
+  if (!port) return answered_error(srv, conn, req, 503U, ps ?
+      "UNAVAILABLE : Pub/Sub is not running (include pubsub in --only)" : "Realtime Database is not enabled");
+  if (req->body.len > FEMU_UI_MAX_JSON_BODY_BYTES) return answered_error(srv, conn, req, 413U, "PAYLOAD_TOO_LARGE");
+  ui_db_t *db = calloc(1, sizeof(*db) + req->query_raw.len + 1U + (ps ? 0U : req->body.len));
+  if (!db) return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
+  if (req->query_raw.len) memcpy(db->storage, req->query_raw.ptr, req->query_raw.len);
+  if (ps) {
+    femu_product_verdict_t v = front_pubsub(srv, ctx, conn, req, rest, port, db->storage);
+    free(db);
+    return v;
+  }
+  uint16_t status;
+  ui_buf_t target = {0};
+  const char *error = db_prepare(srv, req, rest, db, &target, &status);
+  db->target = target.p;
+  char seed[FEMU_UI_PROJECT_MAX + 32U];
+  int len = snprintf(seed, sizeof(seed), "%s-default-rtdb", srv->project_id);
+  if (target.oom) {
+    status = 500U;
+    error = "INTERNAL : out of memory";
+  } else if (!error && (len < 0 || (size_t)len >= sizeof(seed) || !db_name(femu_slice_from_cstr(seed)))) {
+    status = 500U;
+    error = "Invalid configured instance";
+  }
+  if (error) {
+    db_free(db);
+    return answered_error(srv, conn, req, status, error);
+  }
+  uint8_t *body = (uint8_t *)db->storage + req->query_raw.len + 1U;
+  if (req->body.len) memcpy(body, req->body.ptr, req->body.len);
+  db->body = femu_slice_from_bytes(body, req->body.len);
+  char inspect[sizeof(seed) + 40U];
+  snprintf(inspect, sizeof(inspect), "/.inspect/databases.json?ns=%s", seed);
+  const char *loopback = ui_loopback(srv->bind_hosts.database);
+  ui_fwd_plan_t plan = {UI_FWD_DISCOVER, port, port, loopback, loopback,
+                        femu_slice_from_cstr("GET"), femu_slice_from_cstr(inspect), {0}, k_owner, db_headers, {0}};
+  ui_fwd_t *f = NULL;
+  femu_product_verdict_t v = fwd_start(srv, ctx, conn, req, &plan, &f);
+  /* As for Pub/Sub, leave the first pump to ui_on_tick. */
+  if (f) f->db = db;
+  else db_free(db);
+  return v;
+}
+
 static femu_product_verdict_t route_api(femu_server_t *srv, ui_ctx_t *ctx, femu_conn_ref_t conn,
                                         const femu_http1_req_t *req, femu_slice_t rest) {
-  if (starts_with(rest, "database/")) return answered_error(srv, conn, req, 503U, "Realtime Database is not enabled");
-  if (starts_with(rest, "pubsub/")) {
-    return answered_error(srv, conn, req, 503U, "UNAVAILABLE : Pub/Sub is not running (include pubsub in --only)");
-  }
+  if (starts_with(rest, "database/")) return front_services(srv, ctx, conn, req, slice_after(rest, 9U), false);
+  if (starts_with(rest, "pubsub/")) return front_services(srv, ctx, conn, req, slice_after(rest, 7U), true);
   if (starts_with(rest, "remoteconfig/")) {
     if (req->body.len > FEMU_UI_MAX_JSON_BODY_BYTES) return answered_error(srv, conn, req, 413U, "PAYLOAD_TOO_LARGE");
     return answered_error(srv, conn, req, 503U, "UNAVAILABLE : Remote Config template store is not attached");
@@ -2249,6 +2707,7 @@ static void ui_destroy(void *vctx) {
     ui_fwd_t *f = &ctx->fwd[i];
     if (!f->active) continue;
     close(f->fd);
+    db_free(f->db);
     free(f->out);
     free(f->in);
   }

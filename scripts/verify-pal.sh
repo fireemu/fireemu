@@ -299,7 +299,7 @@ verify_kernel "femu_auth_saml_config" "native/services/femu_auth_saml_config.c" 
 
 # Bounded space accounting for stored OIDC refresh sessions.
 verify_kernel "femu_auth_mfa_import_display" "native/services/femu_auth_mfa_import_display.h" femu_auth_mfa_import_error
-verify_kernel "femu_ui_selection" "native/ui/femu_ui_selection.h" femu_ui_service_port femu_ui_auth_uses_control
+verify_kernel "femu_ui_selection" "native/ui/femu_ui_selection.h" femu_ui_service_port femu_ui_auth_uses_control femu_ui_database_method
 verify_kernel "femu_ui_index" "native/ui/femu_ui_index.h" femu_ui_use_config_index
 verify_kernel "femu_ui_console" "native/ui/femu_ui_console.h" femu_ui_alert_byte femu_ui_target_byte femu_ui_inline_bytes
 verify_kernel "femu_storage_copy_empty" "native/services/femu_storage_copy_empty.h" femu_storage_empty_header

@@ -28,4 +28,11 @@ void proof_ui_service_selection(void) {
   if (shared != 0U) assert(auth_proxy == shared);
   if (!auth_disabled && control != 0U) assert(auth_proxy != 0U);
   if (auth_disabled && shared == 0U) assert(auth_proxy == 0U);
+
+  const bool listing = nondet_bool(), rules = nondet_bool();
+  const bool get = nondet_bool(), put = nondet_bool(), change = nondet_bool();
+  const bool allowed = femu_ui_database_method(listing, rules, get, put, change);
+  if (listing) assert(allowed == get);
+  else if (rules) assert(allowed == (get || put));
+  else assert(allowed == (get || put || change));
 }

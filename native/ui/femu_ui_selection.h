@@ -21,4 +21,14 @@ static inline bool femu_ui_auth_uses_control(bool auth_disabled, uint16_t data_p
   return !auth_disabled && data_port == 0U;
 }
 
+/* Listing is read-only, rules can be replaced, and data also admits partial writes and deletion. */
+static inline bool femu_ui_database_method(bool listing, bool rules, bool get, bool put, bool patch_or_delete)
+  _ensures(return == (get || (!listing && (put || (!rules && patch_or_delete)))))
+{
+  if (get) return true;
+  if (listing) return false;
+  if (put) return true;
+  return !rules && patch_or_delete;
+}
+
 #endif
