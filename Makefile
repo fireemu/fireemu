@@ -15,6 +15,7 @@ CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generat
             -Inative/services -Inative/services/generated \
             -Inative/functions -Inative/functions/generated
 LDFLAGS ?= -lm
+LDFLAGS += -pthread
 LDLIBS += -lz
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
@@ -39,7 +40,7 @@ IO_SRCS += native/io/femu_product_port.c
 IO_SRCS += native/io/femu_product_registry.c
 IO_SRCS += native/io/femu_control_sessions.c
 IO_SRCS += native/io/femu_firebase_json.c
-SERVICES_SRCS += native/services/femu_profile.c
+SERVICES_SRCS += native/services/femu_profile.c native/services/femu_logging_emulator.c
 SERVICES_SRCS += native/services/femu_auth_public.c
 SERVICES_SRCS += native/services/femu_auth_providers.c
 SERVICES_SRCS += native/services/femu_auth_saml_config.c
@@ -154,7 +155,7 @@ build:
 # recompiles only the mutated file. Header dependencies come from -MMD.
 OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
 TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c)
-CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c)
+CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c)
 
 $(OBJ_ROOT)/test/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -182,7 +183,7 @@ build/test_main: $(TEST_OBJS)
 
 build/femu_cli: $(CLI_OBJS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) $(LDLIBS) -o build/femu_cli
+	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) $(LDLIBS) -lcurl -o build/femu_cli
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
@@ -203,9 +204,16 @@ test-auth-attribute-numbers:
 	$(CC) $(CPPFLAGS) $(CFLAGS) test/test_cli_auth_attribute_numbers.c $(JSON_SRCS) $(BASE_SRCS) $(LDFLAGS) -o build/test_cli_auth_attribute_numbers
 	./build/test_cli_auth_attribute_numbers
 
+.PHONY: test-cli-hub-clients
+test-cli-hub-clients: build/femu_cli
+	$(CC) $(CPPFLAGS) $(CFLAGS) test/test_cli_hub_clients.c -o build/test_cli_hub_clients
+	./build/test_cli_hub_clients
+	python3 test/test_cli_hub_clients.py
+
 test: test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
+	@$(MAKE) --no-print-directory test-cli-hub-clients
 	sh scripts/run-suites.sh ./build/test_main
 
 test-serial: test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
@@ -301,7 +309,7 @@ public-rest-ready: build/femu_cli
 public-rest-core: public-rest-ready
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
 	python3 scripts/gen-config-show-schema.py --reference "$$repo" --check; \
-	for name in cli_doctor cli_init_help cli_exec control_browser_refusal functions_control_headers firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh named_listen named_db_scope firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_listen_unary firestore_rest_unary firestore_partition_unary firestore_grpc_partition firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors cli_only ui_functions_console ui_service_selection ui_pubsub_database exec_selected_hosts firebase_project_alias cli_port_flags cli_config_number cli_config_cap functions_isolation_config cli_toml_number cli_toml_text cli_mfa_toml cli_cors_toml clock_calendar_duration clock_calendar_target clock_preview named_calendar named_session_clock_advance cli_source_display config_show_views config_show_schema config_show_text config_show_appcheck cli_accounts_document cli_mfa_year storage_copy_generation storage_language storage_version_target storage_793_list storage_entry storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_default_encoding storage_metadata_put storage_upload_empty storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection cli_auth_file_attributes cli_auth_attribute_numbers auth_attributes_text auth_attribute_precedence config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display auth_signin_config auth_authorized_domains auth_token_flags auth_require_api_key auth_multitenant_config auth_password_policy auth_totp_config firestore_listen_stream_lifetime firestore_location_limits auth_quota_config auth_blocking_config firestore_enforce_limits functions_blocking_token rules_denial_log auth_overrides auth_tenants auth_providers_seed auth_signup_quota auth_multi_api_key firestore_bulk_delete events_config network_hosts firestore_export_import ui_mint_token daemon_ui_port daemon_hub pubsub_rest_unsigned pubsub_named_control pubsub_project_reset pubsub_snapshot_clock; do \
+	for name in cli_hub_clients cli_doctor cli_init_help cli_exec control_browser_refusal functions_control_headers firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh named_listen named_db_scope firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_listen_unary firestore_rest_unary firestore_partition_unary firestore_grpc_partition firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors cli_only ui_functions_console ui_service_selection ui_pubsub_database exec_selected_hosts firebase_project_alias cli_port_flags cli_config_number cli_config_cap functions_isolation_config cli_toml_number cli_toml_text cli_mfa_toml cli_cors_toml clock_calendar_duration clock_calendar_target clock_preview named_calendar named_session_clock_advance cli_source_display config_show_views config_show_schema config_show_text config_show_appcheck cli_accounts_document cli_mfa_year storage_copy_generation storage_language storage_version_target storage_793_list storage_entry storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_default_encoding storage_metadata_put storage_upload_empty storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection cli_auth_file_attributes cli_auth_attribute_numbers auth_attributes_text auth_attribute_precedence config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display auth_signin_config auth_authorized_domains auth_token_flags auth_require_api_key auth_multitenant_config auth_password_policy auth_totp_config firestore_listen_stream_lifetime firestore_location_limits auth_quota_config auth_blocking_config firestore_enforce_limits functions_blocking_token rules_denial_log auth_overrides auth_tenants auth_providers_seed auth_signup_quota auth_multi_api_key firestore_bulk_delete events_config network_hosts firestore_export_import ui_mint_token daemon_ui_port daemon_hub pubsub_rest_unsigned pubsub_named_control pubsub_project_reset pubsub_snapshot_clock; do \
 		python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
 	done; \
 	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --offset-only; \

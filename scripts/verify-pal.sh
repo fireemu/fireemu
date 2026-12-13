@@ -215,6 +215,8 @@ verify_kernel "femu_functions_activity" "native/functions/femu_functions_activit
 verify_kernel "femu_functions" "native/functions/femu_functions.c" \
   femu_fn_outbox_can_admit femu_fn_is_doc_pattern_arity femu_fn_dotenv_user_key_shaped femu_fn_dotenv_space_width femu_fn_blocking_claims_size_ok femu_fn_ring_slot_index
 
+verify_kernel "femu_logging" "native/services/femu_logging_emulator.c" log_control log_first
+
 # 14. femu_ws.{h,c} (2 kernels)
 verify_kernel "femu_ws" "native/wire/femu_ws.c" \
   femu_ws_unmask femu_ws_encode_header
@@ -387,6 +389,7 @@ verify_kernel "femu_pipeline_option_names" "native/services/femu_pipeline_option
 verify_kernel "femu_pipeline_sort_name" "native/services/femu_pipeline_sort_name_pal.c" femu_pipeline_stable_order femu_pipeline_stage_arity femu_pipeline_project_before_sort
 verify_kernel "femu_storage_list_cursor" "native/services/femu_storage_list_cursor.h" femu_storage_page_limit femu_storage_empty_cursor
 verify_kernel "femu_fn_message_ids" "native/functions/femu_fn_message_ids.h" femu_fn_message_advance femu_fn_message_counter
+verify_kernel "femu_cli_hub_clients" "tools/femu_cli_hub_clients.h" femu_hub_response_fits
 verify_kernel "femu_config_show_filter" "tools/femu_config_show_filter.h" femu_config_show_keep femu_config_show_origin femu_config_show_exact femu_config_lint_refuse
 verify_kernel "femu_cli_doctor" "tools/femu_cli_doctor.h" femu_doctor_ok
 verify_kernel "femu_cli_init" "tools/femu_cli_init.h" femu_init_reference_only

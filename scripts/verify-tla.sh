@@ -178,6 +178,7 @@ schedule_tlc_violation StorageBlobOwnership premature-delete NoDanglingBlob
 schedule_tlc FunctionsConfiguredManifest "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsUiStatus "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsWorkerLogs "$TLC_WORKERS_LIGHT"
+schedule_tlc LoggingBus "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsStorageEndpoint "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsStorageEndpoint always_shared PublishedEndpoint
 schedule_tlc_violation FunctionsStorageEndpoint advertise_excluded PublishedEndpoint

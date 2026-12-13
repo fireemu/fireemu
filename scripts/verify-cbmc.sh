@@ -330,6 +330,7 @@ harness verification/cbmc/verify_cli_auth_mfa_diagnostic.c proof_cli_auth_mfa_di
 harness verification/cbmc/verify_storage_list_cursor.c proof_storage_list_cursor 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_unserved.c proof_functions_unserved 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fn_message_ids.c proof_fn_message_ids 0 "" "--unsigned-overflow-check"
+harness verification/cbmc/verify_cli_hub_clients.c proof_cli_hub_clients 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_config_show_filter.c proof_config_show_filter 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_http_budget_target 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_chunk_progress 0 "" "--unwind 6 --unsigned-overflow-check"
@@ -357,6 +358,7 @@ harness verification/cbmc/verify_functions.c proof_functions_task_retry_ignores_
 harness verification/cbmc/verify_functions.c proof_functions_task_pending_retry_expires 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_backoff 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 8"
 harness verification/cbmc/verify_functions.c proof_functions_task_deadline_ms 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 24"
+harness verification/cbmc/verify_logging.c proof_logging 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_ws.c proof_ws_unmask_and_encode 0 "" "--object-bits 12 --unwind 17"
 harness verification/cbmc/verify_ws.c proof_ws_decode_frame 0 "" "--object-bits 12 --unwind 17"
 # Realtime Database keys: the UTF-16 order, integer keys against the reference's algorithm, and the key order.

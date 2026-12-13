@@ -25,6 +25,7 @@
 #include "femu_config_port_source.h"
 #include "femu_auth_signin_config.h"
 #include "femu_config.h"
+#include "femu_cli_hub_clients.h"
 #include "femu_config_show.h"
 #include "femu_storage_config.h"
 #include "femu_firebase_json.h"
@@ -1408,6 +1409,34 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
 
 #include "femu_cli_auth_artifact.inc"
 
+/* Inspect the destination through the same trusted parent walk as Hub publication. */
+int femu_cli_open_export_directory(const char *path) {
+  char name[NAME_MAX + 1U], missing[PATH_MAX];
+  bool shared;
+  int parent = artifact_open_parent(path, name, missing, &shared);
+  if (parent < 0) {
+    if (errno == ENOENT) errno = ELOOP;
+    return -1;
+  }
+  int fd = -1;
+  if (*missing) errno = ENOENT;
+  else {
+    fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0 && shared) {
+      struct stat st;
+      if (fstat(fd, &st) != 0 || !artifact_trusted(&st, false)) {
+        close(fd);
+        fd = -1;
+        errno = EACCES;
+      }
+    }
+  }
+  int saved = errno;
+  close(parent);
+  errno = saved;
+  return fd;
+}
+
 #include "femu_cli_hub_export.inc"
 
 static void up_profile_banner(femu_profile_kind_t kind) {
@@ -1537,6 +1566,11 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
+  cfg.logging_port = owned.config.has_logging_port ? owned.config.logging_port : 4500;
+  cfg.logging_pinned = owned.config.has_logging_port || owned.firebase_json.has_logging;
+  cfg.logging_host = owned.firebase_json.logging_host;
+  if (owned.firebase_json.has_logging_port) cfg.logging_port = owned.firebase_json.logging_port;
+  cfg.logging_enabled = cfg.logging_port != 0;
   for (int i = 2; i < argc; i++) {
     size_t product_id = 0U;
     while (product_id < (size_t)FEMU_PRODUCT_COUNT && strcmp(argv[i], k_product_port_flags[product_id]) != 0) {
@@ -1609,6 +1643,17 @@ static int cmd_up(int argc, char **argv) {
         return 2;
       }
       cfg.appcheck_config_json = appcheck_config;
+    } else if (strcmp(argv[i], "--logging-port") == 0) {
+      bool automatic = i + 1 < argc && !strcmp(argv[i + 1], "auto");
+      cfg.logging_port = 0;
+      if (++i == argc || (!automatic && !femu_cli_parse_port(argv[i], &cfg.logging_port))) {
+        fprintf(stderr, "femu_cli up: --logging-port must be a port from 0 to 65535 or auto\n");
+        free(appcheck_config);
+        up_owned_free(&owned);
+        return 2;
+      }
+      cfg.logging_enabled = automatic || cfg.logging_port;
+      cfg.logging_pinned = true;
     } else if (strcmp(argv[i], "--hub-port") == 0) {
       has_hub_port_flag = true;
       hub_auto = i + 1 < argc && strcmp(argv[i + 1], "auto") == 0;
@@ -1950,6 +1995,15 @@ static int cmd_up(int argc, char **argv) {
   if (!log_quiet && femu_ui_bound_port(&srv) != 0U) {
     fprintf(stderr, "Emulator UI: http://127.0.0.1:%u/ui/\n", (unsigned)femu_ui_bound_port(&srv));
   }
+  if (!log_quiet) {
+    if (*srv.logging_addr)
+      printf("  logging (WS):     %s   FIREBASE_LOGGING_EMULATOR_HOST=%s   (EmulatorLog stream)\n", srv.logging_addr, srv.logging_addr);
+    else if (!cfg.logging_enabled)
+      puts("  logging:          disabled (emulators.logging / daemon.loggingPort / --logging-port set to 0)");
+    else
+      printf("  logging:          disabled (cannot bind 127.0.0.1:%u; choose one with --logging-port <n>)\n", (unsigned)cfg.logging_port);
+    fflush(stdout);
+  }
   int rc = femu_server_run(&srv);
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
@@ -1980,6 +2034,10 @@ int main(int argc, char **argv) {
     }
     printf("femu_cli %s\n", FEMU_VERSION);
     return 0;
+  }
+  if (argc >= 2 && (strcmp(argv[1], "env") == 0 || strcmp(argv[1], "clock") == 0 ||
+                    strcmp(argv[1], "ctl") == 0 || strcmp(argv[1], "emulators:export") == 0)) {
+    return femu_cli_hub_clients(argc, argv);
   }
   if (argc >= 2 && (strcmp(argv[1], "config") == 0 || strcmp(argv[1], "capabilities") == 0)) {
     return femu_cli_config_show(argc, argv);

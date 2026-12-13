@@ -1,3 +1,5 @@
+#include "femu_logging_emulator.h"
+#include <stdarg.h>
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_defaults.h"
 #include "femu_auth_artifact_diagnostic.h"
@@ -240,6 +242,26 @@ static int64_t auth_timestamp_millis(femu_timestamp_t ts) {
 static int64_t auth_instant_millis(femu_i128_t at) {
   return auth_timestamp_millis(femu_services_i128_to_ts(at));
 }
+
+static void auth_log_notice(femu_services_t *svc, const char *fmt, ...) {
+  va_list args, copy;
+  va_start(args, fmt);
+  va_copy(copy, args);
+  int n = vsnprintf(NULL, 0, fmt, copy);
+  va_end(copy);
+  char *message = n > 0 ? malloc((size_t)n + 1) : NULL;
+  if (message) {
+    vsnprintf(message, (size_t)n + 1, fmt, args);
+    fprintf(stdout, "  auth: %s", message);
+    if (svc->logging && svc->auth_now_fn) {
+      int64_t ms = (int64_t)(femu_i128_to_native(svc->auth_now_fn(svc->auth_now_ctx)) / 1000000);
+      femu_log_publish(svc->logging, &(femu_log_input_t){"info", femu_slice_from_cstr(message), ms, "auth", NULL, false, NULL});
+    }
+    free(message);
+  }
+  va_end(args);
+}
+
 
 static bool auth_decode_last_refresh_at(femu_slice_t text, auth_user_rec_t *u) {
   femu_i128_t at;
@@ -7718,7 +7740,7 @@ static bool auth_send_mfa_code(femu_services_t *svc,
     const char *verb = (purpose != NULL && purpose->purpose != NULL && strcmp(purpose->purpose, "mfa-signin") == 0)
                            ? "To sign in with MFA using"
                            : "To enroll MFA with";
-    fprintf(stdout, "  auth: %s %.*s, use the code %.*s.\n", verb, (int)phone.len, (const char *)phone.ptr,
+    auth_log_notice(svc, "%s %.*s, use the code %.*s.\n", verb, (int)phone.len, (const char *)phone.ptr,
             (int)phone_code.len, (const char *)phone_code.ptr);
     fflush(stdout);
   }
@@ -7861,13 +7883,13 @@ static bool auth_begin_second_factor_staged_ex(femu_services_t *svc,
       auth_wipe_bytes(dec_raw, sizeof(dec_raw));
       femu_slice_t fid = auth_json_str_member(f, "mfaEnrollmentId");
       if (tenant.len > 0U) {
-        fprintf(stdout, "  auth: To sign in with TOTP MFA as user %.*s (tenant %.*s) factor %.*s, use the code %0*u (%" PRId64 "s left).\n",
+        auth_log_notice(svc, "To sign in with TOTP MFA as user %.*s (tenant %.*s) factor %.*s, use the code %0*u (%" PRId64 "s left).\n",
                 (int)u->uid.len, (const char *)u->uid.ptr,
                 (int)tenant.len, (const char *)tenant.ptr,
                 (int)fid.len, (const char *)fid.ptr,
                 (int)digs, (unsigned)tcode, rem);
       } else {
-        fprintf(stdout, "  auth: To sign in with TOTP MFA as user %.*s factor %.*s, use the code %0*u (%" PRId64 "s left).\n",
+        auth_log_notice(svc, "To sign in with TOTP MFA as user %.*s factor %.*s, use the code %0*u (%" PRId64 "s left).\n",
                 (int)u->uid.len, (const char *)u->uid.ptr,
                 (int)fid.len, (const char *)fid.ptr,
                 (int)digs, (unsigned)tcode, rem);
@@ -8020,13 +8042,13 @@ static bool auth_mfa_enrollment_start(femu_services_t *svc,
       unsigned digs = (unsigned)auth_totp_digits_count(svc);
       femu_slice_t tenant = auth_tenant_current();
       if (tenant.len > 0U) {
-        fprintf(stdout, "  auth: To enroll TOTP MFA for user %.*s (project %.*s, tenant %.*s), use the code %0*u (%" PRId64 "s left).\n",
+        auth_log_notice(svc, "To enroll TOTP MFA for user %.*s (project %.*s, tenant %.*s), use the code %0*u (%" PRId64 "s left).\n",
                 (int)u.uid.len, (const char *)u.uid.ptr,
                 (int)project_id.len, (const char *)project_id.ptr,
                 (int)tenant.len, (const char *)tenant.ptr,
                 (int)digs, (unsigned)tcode, rem);
       } else {
-        fprintf(stdout, "  auth: To enroll TOTP MFA for user %.*s (project %.*s), use the code %0*u (%" PRId64 "s left).\n",
+        auth_log_notice(svc, "To enroll TOTP MFA for user %.*s (project %.*s), use the code %0*u (%" PRId64 "s left).\n",
                 (int)u.uid.len, (const char *)u.uid.ptr,
                 (int)project_id.len, (const char *)project_id.ptr,
                 (int)digs, (unsigned)tcode, rem);
@@ -12144,16 +12166,16 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     svc->next_oob_seq = seq + 1ULL;
     if (svc->auth_log_action_codes_active && !want_link) {
       if (kind_id == 1U) {
-        fprintf(stdout, "  auth: To reset the password for %.*s, follow this link: %.*s&newPassword=NEW_PASSWORD_HERE\n",
+        auth_log_notice(svc, "To reset the password for %.*s, follow this link: %.*s&newPassword=NEW_PASSWORD_HERE\n",
                 (int)email.len, (const char *)email.ptr, (int)oob_link.len, (const char *)oob_link.ptr);
       } else if (kind_id == 2U) {
-        fprintf(stdout, "  auth: To sign in as %.*s, follow this link: %.*s\n", (int)email.len,
+        auth_log_notice(svc, "To sign in as %.*s, follow this link: %.*s\n", (int)email.len,
                 (const char *)email.ptr, (int)oob_link.len, (const char *)oob_link.ptr);
       } else if (kind_id == 3U) {
-        fprintf(stdout, "  auth: To verify the email address %.*s, follow this link: %.*s\n", (int)email.len,
+        auth_log_notice(svc, "To verify the email address %.*s, follow this link: %.*s\n", (int)email.len,
                 (const char *)email.ptr, (int)oob_link.len, (const char *)oob_link.ptr);
       } else if (kind_id == 4U) {
-        fprintf(stdout, "  auth: To verify and change the email address from %.*s to %.*s, follow this link: %.*s\n",
+        auth_log_notice(svc, "To verify and change the email address from %.*s to %.*s, follow this link: %.*s\n",
                 (int)email.len, (const char *)email.ptr, (int)new_email.len, (const char *)new_email.ptr,
                 (int)oob_link.len, (const char *)oob_link.ptr);
       }
@@ -12589,7 +12611,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     femu_btree_adopt_fork(&svc->auth_store, &staged);
     svc->next_oob_seq = seq + 1ULL;
     if (svc->auth_log_action_codes_active) {
-      fprintf(stdout, "  auth: To verify the phone number %.*s, use the code %.*s.\n", (int)jph->u.str_val.len,
+      auth_log_notice(svc, "To verify the phone number %.*s, use the code %.*s.\n", (int)jph->u.str_val.len,
               (const char *)jph->u.str_val.ptr, (int)vcode.len, (const char *)vcode.ptr);
       fflush(stdout);
     }

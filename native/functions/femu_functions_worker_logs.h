@@ -29,7 +29,8 @@ typedef struct {
 /* A zero-initialized log has no runner. A spawned runner owns an independent log and cursor. */
 void femu_worker_logs_start(femu_worker_logs_t *logs);
 void femu_worker_logs_destroy(femu_worker_logs_t *logs);
-void femu_worker_logs_structured(femu_worker_logs_t *logs, femu_slice_t level, femu_slice_t message,
+/* Return the replacement message for oversized entries, even if retention fails. */
+femu_slice_t femu_worker_logs_structured(femu_worker_logs_t *logs, femu_slice_t level, femu_slice_t message,
                                 femu_slice_t function, femu_slice_t invocation, size_t fields_bytes);
 void femu_worker_logs_stderr(femu_worker_logs_t *logs, const char *bytes, size_t len);
 void femu_worker_logs_stderr_eof(femu_worker_logs_t *logs);

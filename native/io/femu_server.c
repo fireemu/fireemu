@@ -5,6 +5,7 @@
 #include "femu_control_diagnostics.h"
 #include "femu_server.h"
 #include "femu_remote_config.h"
+#include "femu_logging_emulator.h"
 #include "femu_restore_reply.h"
 #include "femu_auth_artifact_import.h"
 #include "femu_config_port_source.h"
@@ -4996,6 +4997,50 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
       femu_server_destroy(srv);
       return false;
     }
+  }
+  if (cfg->logging_enabled) {
+    uint16_t port;
+    char host[64];
+    const char *name = connectable_host(cfg->logging_host, host);
+    if (strcmp(name, "127.0.0.1") && strcmp(name, "[::1]")) {
+      femu_server_destroy(srv);
+      return false;
+    }
+    int fd = femu_tcp_listen_host(*name == '[' ? "::1" : "127.0.0.1", cfg->logging_port, &port);
+    if (fd < 0 && cfg->logging_pinned) {
+      fprintf(stderr, "error: cannot bind %s:%u: %s\n", name, (unsigned)cfg->logging_port, strerror(errno));
+      femu_server_destroy(srv);
+      return false;
+    }
+    if (fd >= 0) {
+      srv->services.logging = femu_log_create();
+      if (!srv->services.logging || !femu_log_start(srv->services.logging, fd)) {
+        close(fd);
+        femu_server_destroy(srv);
+        return false;
+      }
+      srv->bound_logging_port = port;
+      snprintf(srv->logging_addr, sizeof(srv->logging_addr), "%s:%u", name, (unsigned)port);
+      const struct { const char *name, *host; uint16_t port; } started[] = {
+        {"firestore", cfg->hosts.firestore, srv->bound_firestore_port},
+        {"auth", cfg->hosts.auth, cfg->auth_disabled ? 0 : srv->bound_http_port},
+        {"storage", cfg->hosts.storage, srv->bound_storage_port},
+        {"functions", cfg->hosts.functions, srv->bound_functions_port},
+        {"tasks", cfg->hosts.tasks, srv->bound_product_port[FEMU_PRODUCT_TASKS]},
+        {"pubsub", cfg->hosts.pubsub, srv->bound_product_port[FEMU_PRODUCT_PUBSUB]},
+        {"database", cfg->hosts.database, srv->bound_product_port[FEMU_PRODUCT_DATABASE]},
+      };
+      for (size_t i = 0; i < sizeof(started) / sizeof(started[0]); i++) {
+        if (!started[i].port) continue;
+        char message[160];
+        snprintf(message, sizeof(message), "%s emulator started on %s:%u", started[i].name,
+                 connectable_host(started[i].host, host), (unsigned)started[i].port);
+        int64_t ms = (int64_t)(femu_i128_to_native(server_auth_now(srv)) / 1000000);
+        femu_log_publish(srv->services.logging, &(femu_log_input_t){"info", femu_slice_from_cstr(message), ms, started[i].name, NULL, false, NULL});
+      }
+    }
+  }
+  if (srv->bound_functions_port) {
     char fn_err[FEMU_FN_STARTUP_ERROR_CAP] = {0};
     srv->fn_rt = femu_fn_runtime_create(
         srv, cfg->functions_dir, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest,
@@ -5106,6 +5151,11 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     int nu = fn ? snprintf(functions_url, sizeof(functions_url), ",\"functionsUrl\":\"http://%s:%u\"", fn_host, fn) : 0;
     int nui = ui_p ? snprintf(ui_url, sizeof(ui_url), "\"http://127.0.0.1:%u/ui/\"", ui_p) : 4;
     /* Each enabled product contributes a leading comma after the two project variables. */
+    char log_env[112] = "", log_urls[192] = "";
+    if (*srv->logging_addr) {
+      snprintf(log_env, sizeof(log_env), ",\"FIREBASE_LOGGING_EMULATOR_HOST\":\"%s\"", srv->logging_addr);
+      snprintf(log_urls, sizeof(log_urls), ",\"loggingAddr\":\"%s\",\"loggingUrl\":\"ws://%s\"", srv->logging_addr, srv->logging_addr);
+    }
     char discovery[768] = "";
     if (hub_running) {
       const char *suffix = femu_storage_default_suffix(srv->services.profile.kind == FEMU_PROFILE_STRICT,
@@ -5120,19 +5170,19 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
                  srv->project_id, srv->project_id, srv->project_id, suffix);
     }
     char env[sizeof(firestore_env) + sizeof(auth_env) + sizeof(storage_env) + sizeof(functions_env) +
-             sizeof(product_env) + sizeof(appcheck_env) + sizeof(discovery)];
-    int count = snprintf(env, sizeof(env), "%s%s%s%s%s%s%s",
-                         firestore_env, auth_env, storage_env, functions_env, product_env, appcheck_env, discovery);
+             sizeof(product_env) + sizeof(appcheck_env) + sizeof(discovery) + sizeof(log_env)];
+    int count = snprintf(env, sizeof(env), "%s%s%s%s%s%s%s%s",
+                         firestore_env, auth_env, storage_env, functions_env, product_env, appcheck_env, discovery, log_env);
     int dn = -1;
     if ((size_t)nf < sizeof(firestore_env) && (size_t)na < sizeof(auth_env) &&
         (size_t)ne < sizeof(functions_env) && (size_t)nu < sizeof(functions_url) &&
         (size_t)nui < sizeof(ui_url) && (size_t)count < sizeof(env)) {
       dn = snprintf(desc, sizeof(desc),
                     "{\"schemaVersion\":1,\"pid\":%ld,\"projectId\":\"%s\",\"hostingUrl\":null,"
-                    "\"hostingSites\":[],\"uiUrl\":%s%s,\"controlUrl\":\"http://%s:%u\","
+                    "\"hostingSites\":[],\"uiUrl\":%s%s%s,\"controlUrl\":\"http://%s:%u\","
                     "\"controlToken\":\"%s\",\"environment\":{"
                     "\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"%s}}",
-                    (long)getpid(), srv->project_id, ui_url, functions_url, control_host, (unsigned)srv->bound_http_port,
+                    (long)getpid(), srv->project_id, ui_url, functions_url, log_urls, control_host, (unsigned)srv->bound_http_port,
                     srv->control_token, srv->project_id, srv->project_id, env);
     }
     if (hub_running && dn > 0 && (size_t)dn < sizeof(desc))
@@ -5163,6 +5213,8 @@ void femu_server_destroy(femu_server_t *srv) {
     femu_fn_runtime_destroy(srv->fn_rt);
     srv->fn_rt = NULL;
   }
+  femu_log_destroy(srv->services.logging);
+  srv->services.logging = NULL;
   for (size_t i = 0U; i < srv->max_conns; i++) {
     conn_close(srv, &srv->conns[i]);
   }

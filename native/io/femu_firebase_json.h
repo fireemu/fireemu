@@ -66,6 +66,9 @@ typedef struct {
   bool has_pubsub, has_pubsub_port;
   bool has_tasks, has_tasks_port;
   bool has_storage, has_storage_port;
+  femu_bind_host_t logging_host;
+  bool has_logging, has_logging_port;
+  uint16_t logging_port;
   bool has_hub, has_ui, has_hub_port, has_ui_port, has_ui_enabled, ui_enabled;
   bool has_http_port, has_firestore_port, has_functions_port;
   uint16_t http_port, firestore_port, functions_port;
