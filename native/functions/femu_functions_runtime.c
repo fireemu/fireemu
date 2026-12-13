@@ -3482,30 +3482,28 @@ uint64_t femu_fn_blocking_wait_ms(uint32_t function_timeout_ms, bool strict, boo
   return RT_BLOCKING_AUTH_DEADLINE_MS;
 }
 
-static void rt_append_filtered_blocking_context(fn_dynbuf_t *body,
+static bool rt_append_filtered_blocking_context(fn_dynbuf_t *body,
                                                 femu_slice_t event_context_json,
                                                 const femu_profile_t *p,
                                                 const femu_fn_def_t *def) {
   if (event_context_json.len == 0U) {
     fn_db_puts(body, "{}");
-    return;
+    return !body->oom;
   }
   femu_arena_t arena;
   if (!femu_arena_init(&arena, event_context_json.len + 1024U)) {
-    fn_db_puts(body, "{}");
-    return;
+    return false;
   }
   femu_json_val_t ctx;
   if (femu_json_parse(event_context_json, &arena, &ctx) != FEMU_JSON_OK || ctx.kind != FEMU_JSON_OBJECT) {
     femu_arena_destroy(&arena);
-    fn_db_append(body, (const char *)event_context_json.ptr, event_context_json.len);
-    return;
+    return false;
   }
   const femu_json_val_t *cred = femu_json_object_get(&ctx, femu_slice_from_cstr("credential"));
   if (!cred || cred->kind != FEMU_JSON_OBJECT) {
     femu_arena_destroy(&arena);
     fn_db_append(body, (const char *)event_context_json.ptr, event_context_json.len);
-    return;
+    return !body->oom;
   }
   bool allow_id = femu_auth_blocking_token_allowed(
       p->auth_forward_inbound_credentials ? 1U : 0U, def->blocking_id_token ? 1U : 0U,
@@ -3559,6 +3557,7 @@ static void rt_append_filtered_blocking_context(fn_dynbuf_t *body,
   }
   fn_db_puts(body, "}");
   femu_arena_destroy(&arena);
+  return !body->oom;
 }
 
 static bool rt_cb_auth_blocking(void *ctx,
@@ -3685,7 +3684,14 @@ static bool rt_cb_auth_blocking(void *ctx,
     fn_db_puts(&body, "{}");
   }
   fn_db_puts(&body, ",\"context\":");
-  rt_append_filtered_blocking_context(&body, event_context_json, &rt->srv->services.profile, def);
+  if (!rt_append_filtered_blocking_context(&body, event_context_json, &rt->srv->services.profile, def)) {
+    fn_db_free(&body);
+    close(bfd);
+    if (out_http_status) *out_http_status = 503U;
+    if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
+    if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "Blocking function context filtering failed");
+    return false;
+  }
   fn_db_puts(&body, "}}");
 
   fn_dynbuf_t req_wire;

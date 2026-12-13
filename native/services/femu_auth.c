@@ -2497,9 +2497,7 @@ static bool auth_build_idp_blocking_ctx(femu_arena_t *arena,
     femu_sbuf_puts(&sb, "}");
   }
   femu_sbuf_puts(&sb, "}");
-  if (sb.oom) return false;
-  *out = femu_slice_from_bytes(sb.buf, sb.len);
-  return true;
+  return femu_sbuf_finish_arena(&sb, out);
 }
 
 /* A new account is created but gets no session when beforeSignIn refused it or a hook's response disabled it. */
@@ -6896,6 +6894,25 @@ static bool auth_pending_attributes(const auth_user_rec_t *u, femu_slice_t key, 
   return true;
 }
 
+static bool auth_pending_blocking_ctx(const auth_user_rec_t *u, femu_slice_t key, femu_arena_t *arena,
+                                      femu_slice_t *out) {
+  *out = femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}");
+  const femu_json_val_t *encoded = NULL;
+  for (size_t i = 0U; u->mfa_pending != NULL && i < u->mfa_pending->u.array_val.count; i++) {
+    const femu_json_val_t *p = &u->mfa_pending->u.array_val.items[i];
+    femu_slice_t k = auth_json_str_member(p, "key");
+    if (k.ptr != NULL && femu_ct_slice_eq(k, key)) {
+      encoded = femu_json_object_get(p, femu_slice_from_cstr("blockingCtx64"));
+    }
+  }
+  if (encoded == NULL) return true;
+  if (encoded->kind != FEMU_JSON_STRING) return false;
+  femu_slice_t decoded;
+  if (femu_base64url_decode(encoded->u.str_val, arena, &decoded) != FEMU_CRYPTO_OK) return false;
+  *out = decoded;
+  return true;
+}
+
 static int64_t auth_totp_period_secs(const femu_services_t *svc) {
   return (svc != NULL && svc->profile.auth_totp_period_seconds > 0U) ? (int64_t)svc->profile.auth_totp_period_seconds
                                                                      : (int64_t)FEMU_AUTH_TOTP_PERIOD_SECONDS;
@@ -6939,13 +6956,14 @@ static size_t auth_live_pending_count(const femu_services_t *svc, const auth_use
 
 /* Rewrites the account's pending sign-ins: the live ones without `drop_key`, and a new one of `add_key` (when
  * not empty) begun now with `add_provider`. */
-static bool auth_pending_rebuild(auth_user_rec_t *u,
-                                 femu_slice_t drop_key,
-                                 femu_slice_t add_key,
-                                 femu_slice_t add_provider,
-                                 const femu_json_val_t *attributes,
-                                 femu_i128_t now,
-                                 femu_arena_t *arena) {
+static bool auth_pending_rebuild_ex(auth_user_rec_t *u,
+                                    femu_slice_t drop_key,
+                                    femu_slice_t add_key,
+                                    femu_slice_t add_provider,
+                                    const femu_json_val_t *attributes,
+                                    femu_slice_t blocking_ctx,
+                                    femu_i128_t now,
+                                    femu_arena_t *arena) {
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 128U);
   size_t n = 0U;
@@ -6985,6 +7003,15 @@ static bool auth_pending_rebuild(auth_user_rec_t *u,
       (void)femu_sbuf_puts(&b, ",\"attributes64\":");
       (void)femu_sbuf_put_json_str(&b, encoded);
     }
+    if (blocking_ctx.len > 0U) {
+      femu_slice_t encoded;
+      if (femu_base64url_encode(blocking_ctx, arena, &encoded) != FEMU_CRYPTO_OK) {
+        femu_sbuf_free(&b);
+        return false;
+      }
+      (void)femu_sbuf_puts(&b, ",\"blockingCtx64\":");
+      (void)femu_sbuf_put_json_str(&b, encoded);
+    }
     (void)femu_sbuf_put_byte(&b, '}');
   }
   (void)femu_sbuf_put_byte(&b, ']');
@@ -6994,6 +7021,17 @@ static bool auth_pending_rebuild(auth_user_rec_t *u,
     return true;
   }
   return femu_sbuf_finish_arena(&b, &u->mfa_pending_json);
+}
+
+static bool auth_pending_rebuild(auth_user_rec_t *u,
+                                 femu_slice_t drop_key,
+                                 femu_slice_t add_key,
+                                 femu_slice_t add_provider,
+                                 const femu_json_val_t *attributes,
+                                 femu_i128_t now,
+                                 femu_arena_t *arena) {
+  return auth_pending_rebuild_ex(u, drop_key, add_key, add_provider, attributes,
+                                 femu_slice_from_bytes(NULL, 0U), now, arena);
 }
 
 /* --- Enrolled Factors --- */
@@ -7702,18 +7740,19 @@ static bool auth_commit_and_reply_tokens(femu_services_t *svc,
  * members; `staged` is a fork of the store holding the first factor's own changes (a spent code, a linked
  * identity), adopted with the account or destroyed. Refused when the account already holds
  * FEMU_AUTH_MAX_PENDING_PER_USER live pending sign-ins. */
-static bool auth_begin_second_factor_staged(femu_services_t *svc,
-                                            auth_user_rec_t *u,
-                                            femu_slice_t provider,
-                                            const femu_json_val_t *attributes,
-                                            femu_slice_t prefix,
-                                            femu_cow_btree_t *staged,
-                                            femu_i128_t now,
-                                            femu_arena_t *arena,
-                                            uint16_t *out_status,
-                                            const char **out_reason,
-                                            const char **out_content_type,
-                                            femu_slice_t *out_body) {
+static bool auth_begin_second_factor_staged_ex(femu_services_t *svc,
+                                               auth_user_rec_t *u,
+                                               femu_slice_t provider,
+                                               const femu_json_val_t *attributes,
+                                               femu_slice_t blocking_ctx,
+                                               femu_slice_t prefix,
+                                               femu_cow_btree_t *staged,
+                                               femu_i128_t now,
+                                               femu_arena_t *arena,
+                                               uint16_t *out_status,
+                                               const char **out_reason,
+                                               const char **out_content_type,
+                                               femu_slice_t *out_body) {
   if (auth_live_pending_count(svc, u, now) >= FEMU_AUTH_MAX_PENDING_PER_USER) {
     femu_btree_destroy(staged);
     return auth_reply_invalid(arena, "QUOTA_EXCEEDED : too many pending second-factor sessions for this user", AUTH_OUT);
@@ -7728,7 +7767,7 @@ static bool auth_begin_second_factor_staged(femu_services_t *svc,
   femu_slice_t uk = auth_uid_key(arena, u->uid);
   if (uk.ptr == NULL || !auth_pending_key(svc, svc->next_oob_seq, arena, &key) ||
       !auth_pending_credential(u->uid, key, arena, &cred) ||
-      !auth_pending_rebuild(u, femu_slice_from_cstr(""), key, provider, attributes, now, arena) ||
+      !auth_pending_rebuild_ex(u, femu_slice_from_cstr(""), key, provider, attributes, blocking_ctx, now, arena) ||
       !serialize_stored_user(u, arena, &ujson)) {
     femu_btree_destroy(staged);
     return auth_reply_oom(arena, AUTH_OUT);
@@ -7755,6 +7794,22 @@ static bool auth_begin_second_factor_staged(femu_services_t *svc,
   *out_reason = "OK";
   *out_content_type = "application/json";
   return true;
+}
+
+static bool auth_begin_second_factor_staged(femu_services_t *svc,
+                                            auth_user_rec_t *u,
+                                            femu_slice_t provider,
+                                            const femu_json_val_t *attributes,
+                                            femu_slice_t prefix,
+                                            femu_cow_btree_t *staged,
+                                            femu_i128_t now,
+                                            femu_arena_t *arena,
+                                            uint16_t *out_status,
+                                            const char **out_reason,
+                                            const char **out_content_type,
+                                            femu_slice_t *out_body) {
+  return auth_begin_second_factor_staged_ex(svc, u, provider, attributes, femu_slice_from_bytes(NULL, 0U), prefix,
+                                            staged, now, arena, AUTH_OUT);
 }
 
 /* As `auth_begin_second_factor_staged`, with `consumed_key` (when not empty) the first factor's code, spent
@@ -8140,8 +8195,9 @@ static bool auth_mfa_sign_in_finalize_phone(femu_services_t *svc,
       return auth_reply_invalid(arena, "MFA_ENROLLMENT_NOT_FOUND", AUTH_OUT);
     }
     if (pass == 0) {
-      if (!auth_run_blocking_hook(svc, 1U, /* beforeSignIn */ &u,
-                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
+      femu_slice_t bsi_ctx;
+      if (!auth_pending_blocking_ctx(&u, key, arena, &bsi_ctx)) return auth_reply_oom(arena, AUTH_OUT);
+      if (!auth_run_blocking_hook(svc, 1U, /* beforeSignIn */ &u, bsi_ctx,
                                   now, arena, &session_claims, NULL, &delta, AUTH_OUT)) {
         return true;
       }
@@ -8228,8 +8284,9 @@ static bool auth_mfa_sign_in_finalize(femu_services_t *svc,
     }
     if (verdict != AUTH_TOTP_ACCEPTED) return auth_reply_invalid(arena, "INVALID_CODE", AUTH_OUT);
     if (pass == 0) {
-      if (!auth_run_blocking_hook(svc, 1U, /* beforeSignIn */ &u,
-                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
+      femu_slice_t bsi_ctx;
+      if (!auth_pending_blocking_ctx(&u, key, arena, &bsi_ctx)) return auth_reply_oom(arena, AUTH_OUT);
+      if (!auth_run_blocking_hook(svc, 1U, /* beforeSignIn */ &u, bsi_ctx,
                                   now, arena, &session_claims, NULL, &delta, AUTH_OUT)) {
         return true;
       }
@@ -10583,7 +10640,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     } else if (strict_fixture) {
       provider_id = fixture.provider;
       cred_tok = fixture.credential;
-      inbound_id_tok = fixture.credential;
+      inbound_id_tok = fixture.id_token;
+      inbound_acc_tok = fixture.access_token;
+      inbound_ref_tok = fixture.refresh_token;
     } else {
       /* Extract `query` and `#fragment` from `requestUri`, then merge `query < postBody < fragment` */
       femu_slice_t ru = jru->u.str_val;
@@ -10614,21 +10673,23 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       femu_slice_t idp_id_tok = femu_slice_from_cstr("");
       femu_slice_t idp_acc_tok = femu_slice_from_cstr("");
       femu_slice_t idp_ref_tok = femu_slice_from_cstr("");
+      femu_slice_t auth_id_tok = femu_slice_from_cstr("");
       const femu_qparams_t *layers[3] = {&qp_uri, &qp_post, &qp_frag};
       for (size_t l = 0U; l < 3U; l++) {
         femu_slice_t v;
         if (femu_svc_get_qparam(layers[l], "providerId", &v) && v.len > 0U) provider_id = v;
-        if (femu_svc_get_qparam(layers[l], "id_token", &v) && v.len > 0U) idp_id_tok = v;
-        if (femu_svc_get_qparam(layers[l], "oauthIdToken", &v) && v.len > 0U) idp_id_tok = v;
-        if (femu_svc_get_qparam(layers[l], "access_token", &v) && v.len > 0U) idp_acc_tok = v;
-        if (femu_svc_get_qparam(layers[l], "oauthAccessToken", &v) && v.len > 0U) idp_acc_tok = v;
-        if (femu_svc_get_qparam(layers[l], "refresh_token", &v) && v.len > 0U) idp_ref_tok = v;
-        if (femu_svc_get_qparam(layers[l], "oauthRefreshToken", &v) && v.len > 0U) idp_ref_tok = v;
+        if (femu_svc_get_qparam(layers[l], "id_token", &v)) {
+          idp_id_tok = v;
+          if (v.len > 0U) auth_id_tok = v;
+        }
+        if (femu_svc_get_qparam(layers[l], "oauthIdToken", &v) && v.len > 0U) auth_id_tok = v;
+        if (femu_svc_get_qparam(layers[l], "access_token", &v)) idp_acc_tok = v;
+        if (femu_svc_get_qparam(layers[l], "refresh_token", &v)) idp_ref_tok = v;
       }
       inbound_id_tok = idp_id_tok;
       inbound_acc_tok = idp_acc_tok;
       inbound_ref_tok = idp_ref_tok;
-      cred_tok = idp_id_tok.len > 0U ? idp_id_tok : idp_acc_tok;
+      cred_tok = auth_id_tok.len > 0U ? auth_id_tok : idp_acc_tok;
     }
     if (provider_id.len == 0U || cred_tok.len == 0U) {
       return auth_reply_invalid(arena, "INVALID_CREDENTIAL", out_status, out_reason, out_content_type, out_body);
@@ -10993,8 +11054,17 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       uint64_t gate_tv = svc->next_token_version;
       if (assigned_new_tv) target_u.token_version = gate_tv;
-      bool answered = auth_begin_second_factor_staged(svc, &target_u, provider_id, oidc_verified ? &gate_attributes : NULL, gate_prefix, &gate_staged, now, arena,
-                                                      out_status, out_reason, out_content_type, out_body);
+      femu_slice_t gate_blocking_ctx = femu_slice_from_bytes(NULL, 0U);
+      if (inbound_id_tok.len > 0U || inbound_acc_tok.len > 0U || inbound_ref_tok.len > 0U) {
+        if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeSignIn", provider_id,
+                                         inbound_id_tok, inbound_acc_tok, inbound_ref_tok, &gate_blocking_ctx)) {
+          femu_btree_destroy(&gate_staged);
+          return auth_reply_oom(arena, AUTH_OUT);
+        }
+      }
+      bool answered = auth_begin_second_factor_staged_ex(
+          svc, &target_u, provider_id, oidc_verified ? &gate_attributes : NULL, gate_blocking_ctx, gate_prefix,
+          &gate_staged, now, arena, out_status, out_reason, out_content_type, out_body);
       if (answered && *out_status == 200U && assigned_new_tv) svc->next_token_version = gate_tv + 1ULL;
       return answered;
     }

@@ -198,6 +198,9 @@ bool auth_oidc_reply_refusal(femu_arena_t *arena, femu_slice_t message, uint16_t
 typedef struct {
   femu_slice_t provider;
   femu_slice_t credential;
+  femu_slice_t id_token;
+  femu_slice_t access_token;
+  femu_slice_t refresh_token;
 } auth_idp_fixture_t;
 
 auth_oidc_outcome_t auth_oidc_fixture_check(femu_services_t *svc, const femu_json_val_t *body, femu_arena_t *arena,
