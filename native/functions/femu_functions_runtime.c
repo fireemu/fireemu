@@ -6,6 +6,7 @@
 #endif
 
 #include "femu_functions_pal.h"
+#include "femu_auth_blocking.h"
 #include "femu_functions.h"
 #include "femu_fs_segment.h"
 #include "femu_fn_event_format.h"
@@ -1214,6 +1215,84 @@ static bool rt_configured_manifest_agrees(const femu_fn_runtime_t *rt,
   return true;
 }
 
+static bool rt_resolve_blocking_def(const femu_fn_registry_t *reg,
+                                    const femu_profile_t *p,
+                                    femu_fn_blocking_event_t ev,
+                                    const femu_fn_def_t **out_def,
+                                    char *err,
+                                    size_t err_cap) {
+  *out_def = NULL;
+  if (!reg || !p) return true;
+  if (!p->auth_blocking_functions_configured || !p->auth_blocking_triggers_present) {
+    *out_def = femu_fn_registry_find_blocking(reg, ev);
+    return true;
+  }
+  bool present = false;
+  femu_slice_t want_fn = femu_slice_from_bytes(NULL, 0U);
+  femu_slice_t want_region = femu_slice_from_bytes(NULL, 0U);
+  if (ev == FEMU_FN_BLOCK_BEFORE_CREATE) {
+    present = p->auth_blocking_before_create_present;
+    want_fn = p->auth_blocking_before_create_function;
+    want_region = p->auth_blocking_before_create_region;
+  } else if (ev == FEMU_FN_BLOCK_BEFORE_SIGN_IN) {
+    present = p->auth_blocking_before_sign_in_present;
+    want_fn = p->auth_blocking_before_sign_in_function;
+    want_region = p->auth_blocking_before_sign_in_region;
+  }
+  if (!present) return true; /* explicitly disabled */
+  const femu_fn_def_t *found = NULL;
+  uint32_t match_count = 0U;
+  for (uint32_t i = 0U; i < reg->count; i++) {
+    const femu_fn_def_t *d = &reg->defs[i];
+    if (femu_slice_eq(femu_slice_from_cstr(d->name), want_fn)) {
+      if (!found) found = d;
+      match_count++;
+    }
+  }
+  if (match_count == 0U) {
+    if (err && err_cap > 0U) {
+      snprintf(err, err_cap, "auth.blockingFunctions: function %.*s was not found in the manifest",
+               (int)(want_fn.len > 120U ? 120U : want_fn.len), (const char *)want_fn.ptr);
+    }
+    return false;
+  }
+  if (match_count > 1U) {
+    if (err && err_cap > 0U) {
+      snprintf(err, err_cap, "auth.blockingFunctions: function %.*s is ambiguous in the manifest",
+               (int)(want_fn.len > 120U ? 120U : want_fn.len), (const char *)want_fn.ptr);
+    }
+    return false;
+  }
+  if (found->kind != FEMU_FN_TRIG_AUTH_BLOCKING || found->blocking_event != ev) {
+    if (err && err_cap > 0U) {
+      snprintf(err, err_cap, "auth.blockingFunctions: function %.*s does not handle the configured blocking event",
+               (int)(want_fn.len > 120U ? 120U : want_fn.len), (const char *)want_fn.ptr);
+    }
+    return false;
+  }
+  if (want_region.len > 0U && !femu_slice_eq(femu_slice_from_cstr(found->region), want_region)) {
+    if (err && err_cap > 0U) {
+      snprintf(err, err_cap, "auth.blockingFunctions: function %.*s is in region %s, expected %.*s",
+               (int)(want_fn.len > 120U ? 120U : want_fn.len), (const char *)want_fn.ptr, found->region,
+               (int)(want_region.len > 60U ? 60U : want_region.len), (const char *)want_region.ptr);
+    }
+    return false;
+  }
+  *out_def = found;
+  return true;
+}
+
+static bool rt_validate_blocking_selections(const femu_fn_runtime_t *rt,
+                                            const femu_fn_registry_t *reg,
+                                            char *err,
+                                            size_t err_cap) {
+  const femu_profile_t *p = &rt->srv->services.profile;
+  if (!p->auth_blocking_functions_configured || !p->auth_blocking_triggers_present) return true;
+  const femu_fn_def_t *ignored = NULL;
+  return rt_resolve_blocking_def(reg, p, FEMU_FN_BLOCK_BEFORE_CREATE, &ignored, err, err_cap) &&
+         rt_resolve_blocking_def(reg, p, FEMU_FN_BLOCK_BEFORE_SIGN_IN, &ignored, err, err_cap);
+}
+
 static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
                                     femu_fn_registry_t *next,
                                     femu_slice_t discovery,
@@ -1226,7 +1305,8 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
   const char *default_zone = rt->srv->scheduler.default_time_zone;
   if (rt->configured_manifest.buf == NULL) {
     return femu_fn_registry_load_worker(next, false, production, rt_strict(rt), default_zone,
-                                        (const char *)discovery.ptr, discovery.len, default_bucket, now, err, err_cap);
+                                        (const char *)discovery.ptr, discovery.len, default_bucket, now, err, err_cap) &&
+           rt_validate_blocking_selections(rt, next, err, err_cap);
   }
 
   femu_fn_registry_t discovered;
@@ -1236,7 +1316,8 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
             femu_fn_registry_load_worker(next, true, production, rt_strict(rt), default_zone,
                                          rt->configured_manifest.buf, rt->configured_manifest.len, default_bucket, now,
                                          err, err_cap) &&
-            rt_configured_manifest_agrees(rt, next, &discovered, err, err_cap);
+            rt_configured_manifest_agrees(rt, next, &discovered, err, err_cap) &&
+            rt_validate_blocking_selections(rt, next, err, err_cap);
   femu_fn_registry_destroy(&discovered);
   return ok;
 }
@@ -3401,33 +3482,83 @@ uint64_t femu_fn_blocking_wait_ms(uint32_t function_timeout_ms, bool strict, boo
   return RT_BLOCKING_AUTH_DEADLINE_MS;
 }
 
-static const femu_fn_def_t *rt_find_blocking_def(const femu_fn_runtime_t *rt, femu_fn_blocking_event_t ev) {
-  if (!rt) return NULL;
-  const femu_profile_t *p = &rt->srv->services.profile;
-  if (!p->auth_blocking_functions_configured || !p->auth_blocking_triggers_present) {
-    return femu_fn_registry_find_blocking(&rt->registry, ev);
+static void rt_append_filtered_blocking_context(fn_dynbuf_t *body,
+                                                femu_slice_t event_context_json,
+                                                const femu_profile_t *p,
+                                                const femu_fn_def_t *def) {
+  if (event_context_json.len == 0U) {
+    fn_db_puts(body, "{}");
+    return;
   }
-  bool present = false;
-  femu_slice_t want_fn = femu_slice_from_bytes(NULL, 0U);
-  femu_slice_t want_region = femu_slice_from_bytes(NULL, 0U);
-  if (ev == FEMU_FN_BLOCK_BEFORE_CREATE) {
-    present = p->auth_blocking_before_create_present;
-    want_fn = p->auth_blocking_before_create_function;
-    want_region = p->auth_blocking_before_create_region;
-  } else if (ev == FEMU_FN_BLOCK_BEFORE_SIGN_IN) {
-    present = p->auth_blocking_before_sign_in_present;
-    want_fn = p->auth_blocking_before_sign_in_function;
-    want_region = p->auth_blocking_before_sign_in_region;
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, event_context_json.len + 1024U)) {
+    fn_db_puts(body, "{}");
+    return;
   }
-  if (!present) return NULL;
-  for (uint32_t i = 0U; i < rt->registry.count; i++) {
-    const femu_fn_def_t *d = &rt->registry.defs[i];
-    if (d->kind != FEMU_FN_TRIG_AUTH_BLOCKING || d->blocking_event != ev) continue;
-    if (!femu_slice_eq(femu_slice_from_cstr(d->name), want_fn)) continue;
-    if (want_region.len > 0U && !femu_slice_eq(femu_slice_from_cstr(d->region), want_region)) continue;
-    return d;
+  femu_json_val_t ctx;
+  if (femu_json_parse(event_context_json, &arena, &ctx) != FEMU_JSON_OK || ctx.kind != FEMU_JSON_OBJECT) {
+    femu_arena_destroy(&arena);
+    fn_db_append(body, (const char *)event_context_json.ptr, event_context_json.len);
+    return;
   }
-  return NULL;
+  const femu_json_val_t *cred = femu_json_object_get(&ctx, femu_slice_from_cstr("credential"));
+  if (!cred || cred->kind != FEMU_JSON_OBJECT) {
+    femu_arena_destroy(&arena);
+    fn_db_append(body, (const char *)event_context_json.ptr, event_context_json.len);
+    return;
+  }
+  bool allow_id = femu_auth_blocking_token_allowed(
+      p->auth_forward_inbound_credentials ? 1U : 0U, def->blocking_id_token ? 1U : 0U,
+      p->auth_blocking_forward_present ? 1U : 0U, p->auth_blocking_forward_id_token ? 1U : 0U) != 0U;
+  bool allow_acc = femu_auth_blocking_token_allowed(
+      p->auth_forward_inbound_credentials ? 1U : 0U, def->blocking_access_token ? 1U : 0U,
+      p->auth_blocking_forward_present ? 1U : 0U, p->auth_blocking_forward_access_token ? 1U : 0U) != 0U;
+  bool allow_ref = femu_auth_blocking_token_allowed(
+      p->auth_forward_inbound_credentials ? 1U : 0U, def->blocking_refresh_token ? 1U : 0U,
+      p->auth_blocking_forward_present ? 1U : 0U, p->auth_blocking_forward_refresh_token ? 1U : 0U) != 0U;
+  const femu_json_val_t *ev_type = femu_json_object_get(&ctx, femu_slice_from_cstr("eventType"));
+  const femu_json_val_t *prov = femu_json_object_get(cred, femu_slice_from_cstr("providerId"));
+  const femu_json_val_t *jid = allow_id ? femu_json_object_get(cred, femu_slice_from_cstr("idToken")) : NULL;
+  const femu_json_val_t *jacc = allow_acc ? femu_json_object_get(cred, femu_slice_from_cstr("accessToken")) : NULL;
+  const femu_json_val_t *jref = allow_ref ? femu_json_object_get(cred, femu_slice_from_cstr("refreshToken")) : NULL;
+  fn_db_puts(body, "{");
+  bool first = true;
+  if (ev_type && ev_type->kind == FEMU_JSON_STRING) {
+    fn_db_puts(body, "\"eventType\":");
+    fn_db_put_json_str(body, (const char *)ev_type->u.str_val.ptr, ev_type->u.str_val.len);
+    first = false;
+  }
+  if ((jid && jid->kind == FEMU_JSON_STRING) || (jacc && jacc->kind == FEMU_JSON_STRING) ||
+      (jref && jref->kind == FEMU_JSON_STRING)) {
+    if (!first) fn_db_puts(body, ",");
+    fn_db_puts(body, "\"credential\":{");
+    bool cfirst = true;
+    if (prov && prov->kind == FEMU_JSON_STRING) {
+      fn_db_puts(body, "\"providerId\":");
+      fn_db_put_json_str(body, (const char *)prov->u.str_val.ptr, prov->u.str_val.len);
+      cfirst = false;
+    }
+    if (jid && jid->kind == FEMU_JSON_STRING) {
+      if (!cfirst) fn_db_puts(body, ",");
+      fn_db_puts(body, "\"idToken\":");
+      fn_db_put_json_str(body, (const char *)jid->u.str_val.ptr, jid->u.str_val.len);
+      cfirst = false;
+    }
+    if (jacc && jacc->kind == FEMU_JSON_STRING) {
+      if (!cfirst) fn_db_puts(body, ",");
+      fn_db_puts(body, "\"accessToken\":");
+      fn_db_put_json_str(body, (const char *)jacc->u.str_val.ptr, jacc->u.str_val.len);
+      cfirst = false;
+    }
+    if (jref && jref->kind == FEMU_JSON_STRING) {
+      if (!cfirst) fn_db_puts(body, ",");
+      fn_db_puts(body, "\"refreshToken\":");
+      fn_db_put_json_str(body, (const char *)jref->u.str_val.ptr, jref->u.str_val.len);
+    }
+    fn_db_puts(body, "}");
+  }
+  fn_db_puts(body, "}");
+  femu_arena_destroy(&arena);
 }
 
 static bool rt_cb_auth_blocking(void *ctx,
@@ -3462,8 +3593,16 @@ static bool rt_cb_auth_blocking(void *ctx,
     if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "Functions runtime shutting down");
     return false;
   }
-  const femu_fn_def_t *def =
-      rt_find_blocking_def(rt, (femu_fn_blocking_event_t)blocking_kind);
+  const femu_fn_def_t *def = NULL;
+  char sel_err[256] = {0};
+  bool sel_ok = rt_resolve_blocking_def(&rt->registry, &rt->srv->services.profile,
+                                        (femu_fn_blocking_event_t)blocking_kind, &def, sel_err, sizeof(sel_err));
+  if (rt->ever_discovered && !sel_ok) {
+    if (out_http_status) *out_http_status = 503U;
+    if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
+    if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "%s", sel_err[0] ? sel_err : "Blocking function selection invalid");
+    return false;
+  }
   if (rt->ever_discovered && !def) {
     return true;
   }
@@ -3479,7 +3618,15 @@ static bool rt_cb_auth_blocking(void *ctx,
         (void)rt_wait_for_hello(rt, 5000ULL, serr, sizeof(serr));
       }
     }
-    def = rt_find_blocking_def(rt, (femu_fn_blocking_event_t)blocking_kind);
+    sel_err[0] = '\0';
+    sel_ok = rt_resolve_blocking_def(&rt->registry, &rt->srv->services.profile,
+                                     (femu_fn_blocking_event_t)blocking_kind, &def, sel_err, sizeof(sel_err));
+    if (!rt_is_stopping(rt) && rt->ever_discovered && rt->hello_received && !sel_ok) {
+      if (out_http_status) *out_http_status = 503U;
+      if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
+      if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "%s", sel_err[0] ? sel_err : "Blocking function selection invalid");
+      return false;
+    }
     if (!rt_is_stopping(rt) && rt->ever_discovered && rt->hello_received && !def) {
       return true;
     }
@@ -3538,11 +3685,7 @@ static bool rt_cb_auth_blocking(void *ctx,
     fn_db_puts(&body, "{}");
   }
   fn_db_puts(&body, ",\"context\":");
-  if (event_context_json.len > 0U) {
-    fn_db_append(&body, (const char *)event_context_json.ptr, event_context_json.len);
-  } else {
-    fn_db_puts(&body, "{}");
-  }
+  rt_append_filtered_blocking_context(&body, event_context_json, &rt->srv->services.profile, def);
   fn_db_puts(&body, "}}");
 
   fn_dynbuf_t req_wire;

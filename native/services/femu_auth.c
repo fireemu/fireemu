@@ -2419,6 +2419,36 @@ typedef struct {
 /* Runs beforeSignIn. Returns `false` when the request ends here with the response already written. A
  * refusal by the function of a NEW account returns `true` with `refusal->refused` set: the caller goes on
  * to create the account and then answers with `auth_reply_kept_new_account`. */
+static bool auth_run_before_sign_in_with_ctx(femu_services_t *svc,
+                                             bool is_new_account,
+                                             auth_user_rec_t *u,
+                                             femu_slice_t ctx_json,
+                                             femu_i128_t now,
+                                             femu_arena_t *arena,
+                                             const femu_json_val_t **out_session_claims,
+                                             auth_blocking_delta_t *out_delta,
+                                             auth_new_account_refusal_t *refusal,
+                                             uint16_t *out_status,
+                                             const char **out_reason,
+                                             const char **out_content_type,
+                                             femu_slice_t *out_body) {
+  memset(refusal, 0, sizeof(*refusal));
+  bool function_refused = false;
+  if (auth_run_blocking_hook_classified(
+          svc, 1U, u, ctx_json,
+          now, arena, out_session_claims, NULL, out_delta, &function_refused,
+          out_status, out_reason, out_content_type, out_body)) {
+    return true;
+  }
+  if (!is_new_account || !function_refused) return false;
+  refusal->refused = true;
+  refusal->status = *out_status;
+  refusal->reason = *out_reason;
+  refusal->content_type = *out_content_type;
+  refusal->body = *out_body;
+  return true;
+}
+
 static bool auth_run_before_sign_in(femu_services_t *svc,
                                     bool is_new_account,
                                     auth_user_rec_t *u,
@@ -2431,21 +2461,44 @@ static bool auth_run_before_sign_in(femu_services_t *svc,
                                     const char **out_reason,
                                     const char **out_content_type,
                                     femu_slice_t *out_body) {
-  memset(refusal, 0, sizeof(*refusal));
-  bool function_refused = false;
-  if (auth_run_blocking_hook_classified(
-          svc, 1U, u,
-          femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
-          now, arena, out_session_claims, NULL, out_delta, &function_refused,
-          out_status, out_reason, out_content_type, out_body)) {
-    return true;
+  return auth_run_before_sign_in_with_ctx(
+      svc, is_new_account, u,
+      femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
+      now, arena, out_session_claims, out_delta, refusal, out_status, out_reason, out_content_type, out_body);
+}
+
+static bool auth_build_idp_blocking_ctx(femu_arena_t *arena,
+                                        const char *event_type,
+                                        femu_slice_t provider_id,
+                                        femu_slice_t id_tok,
+                                        femu_slice_t acc_tok,
+                                        femu_slice_t ref_tok,
+                                        femu_slice_t *out) {
+  femu_sbuf_t sb;
+  femu_sbuf_init(&sb, arena, 256U);
+  femu_sbuf_puts(&sb, "{\"eventType\":\"");
+  femu_sbuf_puts(&sb, event_type);
+  femu_sbuf_puts(&sb, "\"");
+  if (id_tok.len > 0U || acc_tok.len > 0U || ref_tok.len > 0U) {
+    femu_sbuf_puts(&sb, ",\"credential\":{\"providerId\":");
+    femu_sbuf_put_json_str(&sb, provider_id);
+    if (id_tok.len > 0U) {
+      femu_sbuf_puts(&sb, ",\"idToken\":");
+      femu_sbuf_put_json_str(&sb, id_tok);
+    }
+    if (acc_tok.len > 0U) {
+      femu_sbuf_puts(&sb, ",\"accessToken\":");
+      femu_sbuf_put_json_str(&sb, acc_tok);
+    }
+    if (ref_tok.len > 0U) {
+      femu_sbuf_puts(&sb, ",\"refreshToken\":");
+      femu_sbuf_put_json_str(&sb, ref_tok);
+    }
+    femu_sbuf_puts(&sb, "}");
   }
-  if (!is_new_account || !function_refused) return false;
-  refusal->refused = true;
-  refusal->status = *out_status;
-  refusal->reason = *out_reason;
-  refusal->content_type = *out_content_type;
-  refusal->body = *out_body;
+  femu_sbuf_puts(&sb, "}");
+  if (sb.oom) return false;
+  *out = femu_slice_from_bytes(sb.buf, sb.len);
   return true;
 }
 
@@ -10520,12 +10573,17 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
     femu_slice_t provider_id = femu_slice_from_cstr("");
     femu_slice_t cred_tok = femu_slice_from_cstr("");
+    femu_slice_t inbound_id_tok = femu_slice_from_cstr("");
+    femu_slice_t inbound_acc_tok = femu_slice_from_cstr("");
+    femu_slice_t inbound_ref_tok = femu_slice_from_cstr("");
     if (oidc_verified) {
       provider_id = oidc.provider_id;
       cred_tok = oidc.id_token;
+      inbound_id_tok = oidc.id_token;
     } else if (strict_fixture) {
       provider_id = fixture.provider;
       cred_tok = fixture.credential;
+      inbound_id_tok = fixture.credential;
     } else {
       /* Extract `query` and `#fragment` from `requestUri`, then merge `query < postBody < fragment` */
       femu_slice_t ru = jru->u.str_val;
@@ -10555,6 +10613,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
       femu_slice_t idp_id_tok = femu_slice_from_cstr("");
       femu_slice_t idp_acc_tok = femu_slice_from_cstr("");
+      femu_slice_t idp_ref_tok = femu_slice_from_cstr("");
       const femu_qparams_t *layers[3] = {&qp_uri, &qp_post, &qp_frag};
       for (size_t l = 0U; l < 3U; l++) {
         femu_slice_t v;
@@ -10562,7 +10621,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         if (femu_svc_get_qparam(layers[l], "id_token", &v) && v.len > 0U) idp_id_tok = v;
         if (femu_svc_get_qparam(layers[l], "oauthIdToken", &v) && v.len > 0U) idp_id_tok = v;
         if (femu_svc_get_qparam(layers[l], "access_token", &v) && v.len > 0U) idp_acc_tok = v;
+        if (femu_svc_get_qparam(layers[l], "oauthAccessToken", &v) && v.len > 0U) idp_acc_tok = v;
+        if (femu_svc_get_qparam(layers[l], "refresh_token", &v) && v.len > 0U) idp_ref_tok = v;
+        if (femu_svc_get_qparam(layers[l], "oauthRefreshToken", &v) && v.len > 0U) idp_ref_tok = v;
       }
+      inbound_id_tok = idp_id_tok;
+      inbound_acc_tok = idp_acc_tok;
+      inbound_ref_tok = idp_ref_tok;
       cred_tok = idp_id_tok.len > 0U ? idp_id_tok : idp_acc_tok;
     }
     if (provider_id.len == 0U || cred_tok.len == 0U) {
@@ -10941,10 +11006,15 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     memset(&idp_delta, 0, sizeof(idp_delta));
     bool oidc_recheck = oidc_verified && svc->on_auth_blocking != NULL;
     if (is_new_user) {
+      femu_slice_t bc_ctx;
+      if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeCreate", provider_id,
+                                       inbound_id_tok, inbound_acc_tok, inbound_ref_tok, &bc_ctx)) {
+        return auth_reply_oom(arena, AUTH_OUT);
+      }
       if (!auth_run_blocking_hook(svc,
                                   0U, /* beforeCreate */
                                   &target_u,
-                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeCreate\"}"),
+                                  bc_ctx,
                                   now,
                                   arena,
                                   NULL,
@@ -10958,8 +11028,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
     }
     auth_new_account_refusal_t idp_refusal;
-    if (!auth_run_before_sign_in(svc, is_new_user, &target_u, now, arena, &idp_sess_claims, &idp_delta, &idp_refusal,
-                                 out_status, out_reason, out_content_type, out_body)) {
+    femu_slice_t bsi_ctx;
+    if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeSignIn", provider_id,
+                                     inbound_id_tok, inbound_acc_tok, inbound_ref_tok, &bsi_ctx)) {
+      return auth_reply_oom(arena, AUTH_OUT);
+    }
+    if (!auth_run_before_sign_in_with_ctx(svc, is_new_user, &target_u, bsi_ctx, now, arena, &idp_sess_claims,
+                                          &idp_delta, &idp_refusal, out_status, out_reason, out_content_type,
+                                          out_body)) {
       return true;
     }
     if (oidc_recheck) {

@@ -67,14 +67,14 @@ def run_show(binary: str, cfg: dict) -> tuple[int, dict | None, str]:
         os.unlink(path)
 
 
-def run_up_no_functions(binary: str, cfg: dict) -> tuple[int, str]:
+def run_up_no_functions(binary: str, cfg: dict, only: str = "auth") -> tuple[int, str]:
     body = {"schemaVersion": 1, **cfg}
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(body, f)
         path = f.name
     try:
         proc = subprocess.run(
-            [binary, "up", "--config", path, "--only", "auth", "--project", "demo-test"],
+            [binary, "up", "--config", path, "--only", only, "--project", "demo-test"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -133,13 +133,14 @@ def main() -> None:
         rrc, rval, rerr = run_show(rust_bin, cfg)
         assert nrc != 0 and rrc != 0, (name, nrc, nval, nerr, rrc, rval, rerr)
 
-    # Startup without a Functions runtime must refuse auth.blockingFunctions.
+    # Startup without a Functions runtime must refuse auth.blockingFunctions (for both --only auth and --only firestore).
     no_fn_cfg = {"profile": "strict", "auth": {"blockingFunctions": {}}}
-    nrc, nerr = run_up_no_functions(native_bin, no_fn_cfg)
-    rrc, rerr = run_up_no_functions(rust_bin, no_fn_cfg)
-    assert nrc != 0 and rrc != 0, (nrc, nerr, rrc, rerr)
-    assert "auth.blockingFunctions requires a running Functions runtime" in nerr, nerr
-    assert "auth.blockingFunctions requires a running Functions runtime" in rerr, rerr
+    for only in ("auth", "firestore"):
+        nrc, nerr = run_up_no_functions(native_bin, no_fn_cfg, only=only)
+        rrc, rerr = run_up_no_functions(rust_bin, no_fn_cfg, only=only)
+        assert nrc != 0 and rrc != 0, (only, nrc, nerr, rrc, rerr)
+        assert "auth.blockingFunctions requires a running Functions runtime" in nerr, (only, nerr)
+        assert "auth.blockingFunctions requires a running Functions runtime" in rerr, (only, rerr)
 
     with open(PICT_PATH, newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
