@@ -178,8 +178,12 @@ test("worker exit racing with invoke and clock:runDue rejects immediately withou
   assert.equal(sent.find(m => m.invocationId === "warm")?.ok, true);
   assert.ok(alphaChild);
 
+  stdin.write(encodeFrame({ type: "invoke", invocationId: "pending", function: "alpha" }));
+  await new Promise(resolve => setImmediate(resolve));
   stdin.write(encodeFrame({ type: "clock:runDue", invocationId: "due-1", budget: 100 }));
   await new Promise(r => setTimeout(r, 25));
+  alphaChild.sendToParent({ type: "result", invocationId: "pending", ok: true });
+  assert.deepEqual(sent.filter(m => m.invocationId === "pending").map(m => m.ok), [false]);
   const due = sent.find(m => m.invocationId === "due-1");
   assert.equal(due?.type, "clock:ran");
   assert.equal(due?.ok, false);
@@ -283,12 +287,41 @@ test("invalid stdin frame stops supervisor, kills children, and exits with code 
   assert.deepEqual(exits, [2]);
 });
 
+test("WorkerCalls stop on stdin error ignores late input and worker output", async () => {
+  const stdin = new PassThrough();
+  const sent = [];
+  const child = makeFakeChild();
+  const ready = supervise({
+    Reader: TestReader, stdin, send: message => sent.push(message),
+    localSecrets: new Map(), admitted: () => true, spawnImpl: () => child,
+    exit: () => {}, onSigterm: () => {},
+  });
+  child.sendToParent({ type: "hello", httpPort: 0, manifest: { functions: [] } });
+  stdin.write(encodeFrame({ type: "isolation:plan", names: [] }));
+  await ready;
+  stdin.write(encodeFrame({ type: "clock:runDue", invocationId: "pending" }));
+  await new Promise(resolve => setImmediate(resolve));
+  const before = sent.length;
+  stdin.emit("error", new Error("input lost"));
+  stdin.emit("data", encodeFrame({ type: "clock:set", invocationId: "late" }));
+  child.sendToParent({ type: "clock:ran", invocationId: "pending" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(child.killed, true);
+  assert.equal(sent.length, before);
+});
+
 test("HTTP client disconnect during acquire or body upload does not crash supervisor", async () => {
   const stdin = new PassThrough();
   const sent = [];
+  let betaChild;
   let betaCount = 0;
   const upstreamBeta = createServer((req, res) => {
     req.on("error", () => {});
+    if (req.url.endsWith("?exit")) {
+      // Keep the socket open so only the child exit can settle this request.
+      betaChild.emit("exit", 1, null);
+      return;
+    }
     if (req.url.endsWith("/beta")) betaCount++;
     req.resume();
     req.on("end", () => res.writeHead(200, { "content-type": "text/plain" }).end(`beta:${betaCount}:${req.rawHeaders.join(",")}`));
@@ -312,6 +345,7 @@ test("HTTP client disconnect during acquire or body upload does not crash superv
     if (!fnName) {
       queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 1, manifest }));
     } else if (fnName === "beta") {
+      betaChild = child;
       queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: betaPort, manifest }));
     } else {
       resolveAlphaHello = () => child.sendToParent({ type: "hello", httpPort: betaPort, manifest });
@@ -415,6 +449,19 @@ test("HTTP client disconnect during acquire or body upload does not crash superv
     });
     assert.equal(body2.status, 200);
     assert.match(body2.data, /beta:2:/);
+
+    const status = await new Promise((resolve, reject) => {
+      const req = request({
+        host: "127.0.0.1", port: hello.httpPort, path: "/proj/us-central1/beta?exit",
+        signal: AbortSignal.timeout(2000),
+      }, res => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(status, 502);
   } finally {
     stdin.write(encodeFrame({ type: "shutdown" }));
     upstreamBeta.closeAllConnections?.();

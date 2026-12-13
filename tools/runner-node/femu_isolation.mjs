@@ -173,6 +173,7 @@ export async function supervise({
       exited,
       ready,
       pending,
+      proxies: new Set(),
       clockPromise: Promise.resolve(),
       failed: false,
       fail: null,
@@ -200,6 +201,9 @@ export async function supervise({
       rejectHello(error);
       for (const { reject } of pending.values()) reject(error);
       pending.clear();
+      for (const proxy of worker.proxies) proxy.destroy(error);
+      worker.proxies.clear();
+      for (const [id, owner] of recentRequests) if (owner === worker) recentRequests.delete(id);
       for (const [id, route] of pendingAdmin) if (route.worker === worker) pendingAdmin.delete(id);
     };
     worker.fail = fail;
@@ -450,12 +454,19 @@ export async function supervise({
       stop(2);
     }
   });
+  stdin.on("error", () => stop(2));
   stdin.once("end", () => stop(0));
   stdin.once("close", () => stop(0));
   onSigterm(() => stop(0));
 
   const discovery = start(null);
-  const hello = await discovery.ready;
+  let hello;
+  try {
+    hello = await discovery.ready;
+  } catch (err) {
+    if (stopped) return;
+    throw err;
+  }
   if (stopped) return;
   emit({ ...hello, type: "isolation:discovery" });
   const entries = await plan;
@@ -489,16 +500,20 @@ export async function supervise({
     for (const worker of [...workers.values()]) worker.fail(err);
     for (const pid of detachedPids) killWorkerGroup({ pid });
     detachedPids.clear();
+    if (stopped) return;
     throw err;
   }
   if (stopped) return;
   if (hello.httpPort) {
     server = createServer(async (req, res) => {
       if (!admitted(req)) return res.writeHead(403, { "content-length": "0" }).end();
+      let worker;
       let proxy = null;
       let aborted = false;
       const abort = () => {
+        if (aborted) return;
         aborted = true;
+        cleanup();
         proxy?.destroy();
       };
       const onSocketClose = () => {
@@ -510,8 +525,12 @@ export async function supervise({
       let trackedBlockingReqId = null;
       const cleanup = () => {
         req.socket?.off("close", onSocketClose);
-        if (trackedBlockingReqId) activeRequests.delete(trackedBlockingReqId);
+        worker?.proxies.delete(proxy);
+        if (trackedBlockingReqId && activeRequests.get(trackedBlockingReqId) === worker) {
+          activeRequests.delete(trackedBlockingReqId);
+        }
       };
+      res.on("error", abort);
       req.on("error", abort);
       req.on("aborted", abort);
       req.socket?.once("close", onSocketClose);
@@ -534,7 +553,7 @@ export async function supervise({
           return;
         }
         const isBlocking = Boolean(spec.blockingAuth ?? spec.trigger?.type === "blockingAuth");
-        const worker = await acquire(name);
+        worker = await acquire(name);
         await worker.clockPromise;
         if (aborted || req.destroyed || req.socket?.destroyed || res.destroyed || stopped) return;
         if (!worker.port || worker.failed) {
@@ -558,12 +577,13 @@ export async function supervise({
           headers: fwdHeaders,
           agent: false,
         }, upstream => {
-          res.writeHead(upstream.statusCode, upstream.rawHeaders);
           upstream.on("error", () => res.destroy());
+          if (aborted || stopped || worker.failed || res.destroyed) return upstream.destroy();
+          res.writeHead(upstream.statusCode, upstream.rawHeaders);
           upstream.pipe(res);
         });
         proxy.on("error", () => {
-          if (aborted || res.destroyed) return;
+          if (aborted || stopped || res.destroyed || res.writableEnded) return;
           if (res.headersSent) {
             res.destroy();
           } else {
@@ -574,9 +594,10 @@ export async function supervise({
             }).end(body);
           }
         });
+        worker.proxies.add(proxy);
         req.pipe(proxy);
       } catch {
-        if (!aborted && !res.destroyed && !res.headersSent) {
+        if (!stopped && !aborted && !res.destroyed && !res.headersSent) {
           res.writeHead(503, { "content-length": "0" }).end();
         }
       }
