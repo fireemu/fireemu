@@ -2,7 +2,6 @@
 #define FEMU_AUTH_API_KEY_POLICY_H
 
 #include <stdbool.h>
-#include <stdint.h>
 
 #include "pal.h"
 

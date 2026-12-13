@@ -123,6 +123,25 @@ bool auth_project_has_named_sessions(const femu_services_t *svc) {
   return reg != NULL && femu_sessions_count(reg) > 1U;
 }
 
+static bool pj_known_project_resource(femu_slice_t seg) {
+  static const char *const k_res[] = {
+      "accounts", "tenants", "config", "oauthIdpConfigs", "defaultSupportedIdpConfigs",
+      "inboundSamlConfigs", "passwordPolicy", "oobCodes", "smsVerificationCodes", "totpCodes",
+  };
+  for (size_t i = 0U; i < sizeof(k_res) / sizeof(k_res[0]); i++) {
+    if (pj_is(seg, k_res[i])) return true;
+  }
+  return false;
+}
+
 bool auth_project_path_has_project(const femu_rest_path_t *rp) {
-  return pj_path_project(rp).ptr != NULL;
+  for (size_t i = 0U; i + 1U < rp->segment_count && i <= 3U; i++) {
+    if (pj_is(rp->segments[i], "projects") && rp->segments[i + 1U].len > 0U) {
+      if (i + 2U < rp->segment_count) {
+        return pj_known_project_resource(rp->segments[i + 2U]);
+      }
+      return pj_is(rp->custom_method, "createSessionCookie");
+    }
+  }
+  return false;
 }

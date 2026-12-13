@@ -87,16 +87,21 @@ def stop_daemon(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
-def extract_error_summary(st: int, data: dict) -> tuple[int, str, str]:
+def extract_error_summary(st: int, data: dict) -> tuple[int, str, str, str, bool]:
     err = data.get("error", {}) if isinstance(data, dict) else {}
     msg = err.get("message", "") if isinstance(err, dict) else ""
     reason = ""
+    service = ""
     if isinstance(err, dict) and isinstance(err.get("details"), list):
         for d in err["details"]:
             if isinstance(d, dict) and d.get("reason"):
                 reason = str(d["reason"])
+                meta = d.get("metadata")
+                if isinstance(meta, dict) and meta.get("service"):
+                    service = str(meta["service"])
                 break
-    return st, msg, reason
+    has_errors = (isinstance(err, dict) and isinstance(err.get("errors"), list) and len(err["errors"]) > 0) if reason == "API_KEY_INVALID" else False
+    return st, msg, reason, service, has_errors
 
 
 def probe_row(binary: Path, row: dict[str, str], workdir: Path) -> tuple[int, str, str]:
@@ -194,6 +199,67 @@ def probe_lifecycle(binary: Path, workdir: Path) -> dict:
         stop_daemon(proc)
 
 
+def probe_edge_cases(binary: Path, workdir: Path) -> dict:
+    out: dict = {}
+
+    # 1. App Check enforced + named session + unknown key -> 400 API_KEY_INVALID before App Check (strict & emulator).
+    for prof in ("strict", "emulator"):
+        cfg: dict = {
+            "schemaVersion": 1,
+            "profile": prof,
+            "daemon": {"authProject": PROJECT},
+            "appCheck": {"enabled": True, "services": {"auth": "enforced"}},
+        }
+        if prof == "emulator":
+            cfg["auth"] = {"requireClientApiKey": False}
+        proc, ctrl, auth = start_daemon(binary, cfg, workdir / f"ac-{prof}")
+        try:
+            st_s, _ = http_json(ctrl, "POST", "/v1/sessions", {"project": NAMED_PROJECT, "name": "s1", "apiKeys": ["sk1"]})
+            assert st_s == 200
+            out[f"ac_{prof}_unknown"] = extract_error_summary(*http_json(
+                auth, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=bad-key",
+                {"email": "x@example.com", "password": "ValidPassword1!"},
+            ))
+            out[f"ac_{prof}_undef_proj_route"] = extract_error_summary(*http_json(
+                auth, "POST", f"/identitytoolkit.googleapis.com/v1/projects/{PROJECT}/noSuchRoute?key=bad-key",
+                {},
+            ))
+        finally:
+            stop_daemon(proc)
+
+    # 2. Deleted tenant ID token + unknown key on accounts:lookup -> TENANT_DELETED (strict) before multi-project key refusal.
+    cfg_t = {
+        "schemaVersion": 1,
+        "profile": "strict",
+        "daemon": {"authProject": PROJECT},
+        "auth": {"multiTenant": {"allowTenants": True}},
+    }
+    proc, ctrl, auth = start_daemon(binary, cfg_t, workdir / "del-tenant")
+    try:
+        owner = {"Authorization": "Bearer owner"}
+        st_tc, tc_data = http_json(auth, "POST", f"/identitytoolkit.googleapis.com/v2/projects/{PROJECT}/tenants", {"displayName": "TenantOne", "allowPasswordSignup": True}, headers=owner)
+        assert st_tc == 200, tc_data
+        tid = tc_data["name"].rsplit("/", 1)[-1]
+        st_su, su_data = http_json(
+            auth, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake-key",
+            {"email": "tu@example.com", "password": "ValidPassword1!", "tenantId": tid, "returnSecureToken": True},
+        )
+        assert st_su == 200, su_data
+        id_tok = su_data["idToken"]
+        st_td, _ = http_json(auth, "DELETE", f"/identitytoolkit.googleapis.com/v2/projects/{PROJECT}/tenants/{tid}", headers=owner)
+        assert st_td == 200
+        st_s, _ = http_json(ctrl, "POST", "/v1/sessions", {"project": NAMED_PROJECT, "name": "s1", "apiKeys": ["sk1"]})
+        assert st_s == 200
+        out["deleted_tenant_lookup"] = extract_error_summary(*http_json(
+            auth, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup?key=bad-key",
+            {"idToken": id_tok},
+        ))
+    finally:
+        stop_daemon(proc)
+
+    return out
+
+
 def main() -> int:
     if len(sys.argv) != 3:
         print(f"usage: {sys.argv[0]} <native-cli> <reference-cli>", file=sys.stderr)
@@ -223,7 +289,17 @@ def main() -> int:
         assert got_lc["during_session"][0] == 200, got_lc
         assert got_lc["after_del"][0] == 200, got_lc
 
-    print(f"auth_multi_api_key: {len(rows)} PICT rows + lifecycle matched Rust")
+        got_ec = probe_edge_cases(native, tdir / "ec-native")
+        exp_ec = probe_edge_cases(reference, tdir / "ec-ref")
+        if got_ec != exp_ec:
+            print(f"EDGE CASE MISMATCH:\n  native={json.dumps(got_ec, indent=2)}\n  ref   ={json.dumps(exp_ec, indent=2)}", file=sys.stderr)
+            return 1
+        assert got_ec["ac_strict_unknown"][0] == 400 and got_ec["ac_strict_unknown"][2] == "API_KEY_INVALID", got_ec
+        assert got_ec["ac_emulator_unknown"][0] == 400 and got_ec["ac_emulator_unknown"][2] == "API_KEY_INVALID", got_ec
+        assert got_ec["ac_strict_undef_proj_route"][0] == 400 and got_ec["ac_strict_undef_proj_route"][2] == "API_KEY_INVALID", got_ec
+        assert got_ec["deleted_tenant_lookup"][1] == "TENANT_DELETED", got_ec
+
+    print(f"auth_multi_api_key: {len(rows)} PICT rows + lifecycle + edge cases matched Rust")
     return 0
 
 
