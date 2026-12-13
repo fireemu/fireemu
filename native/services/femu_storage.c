@@ -9585,3 +9585,73 @@ bool femu_storage_handle_rules_route(femu_services_t *svc,
   return ST_RULES_REPLY(200U, "{\"loaded\":true}");
 #undef ST_RULES_REPLY
 }
+
+static bool st_default_bucket_project(femu_slice_t bucket, femu_slice_t *out_proj) {
+  static const char k_appspot[] = ".appspot.com";
+  static const char k_app[] = ".firebasestorage.app";
+  if (bucket.len > sizeof(k_appspot) - 1U &&
+      memcmp(bucket.ptr + bucket.len - (sizeof(k_appspot) - 1U), k_appspot, sizeof(k_appspot) - 1U) == 0) {
+    *out_proj = femu_slice_from_bytes(bucket.ptr, bucket.len - (sizeof(k_appspot) - 1U));
+    return true;
+  }
+  if (bucket.len > sizeof(k_app) - 1U &&
+      memcmp(bucket.ptr + bucket.len - (sizeof(k_app) - 1U), k_app, sizeof(k_app) - 1U) == 0) {
+    *out_proj = femu_slice_from_bytes(bucket.ptr, bucket.len - (sizeof(k_app) - 1U));
+    return true;
+  }
+  return false;
+}
+
+bool femu_storage_managed_bucket_exists(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
+                                        femu_arena_t *arena) {
+  femu_slice_t owner_proj;
+  if (st_default_bucket_project(bucket, &owner_proj)) {
+    return femu_slice_eq(owner_proj, project);
+  }
+  if (femu_storage_bucket_violation(bucket) != NULL) return false;
+  se_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = svc;
+  c.arena = arena;
+  c.project = project;
+  c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  return se_bucket_exists(&c, bucket);
+}
+
+bool femu_storage_managed_put(femu_services_t *svc, femu_slice_t bucket, femu_slice_t object_name,
+                              femu_slice_t bytes, femu_i128_t now, femu_arena_t *arena) {
+  if (femu_storage_bucket_violation(bucket) != NULL || se_object_name_violation(object_name) != NULL) return false;
+  se_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = svc;
+  c.arena = arena;
+  c.now = now;
+  c.project = svc->project_id;
+  c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  se_obj_meta_t m;
+  memset(&m, 0, sizeof(m));
+  m.bucket = bucket;
+  m.name = object_name;
+  m.content_type = femu_slice_from_cstr("application/octet-stream");
+  if (!se_finish_new(&c, &m, bytes)) return false;
+  return se_put_materialized(&c, &m, SE_EV_NONE, NULL);
+}
+
+bool femu_storage_managed_get(femu_services_t *svc, femu_slice_t bucket, femu_slice_t object_name,
+                              femu_arena_t *arena, femu_slice_t *out_bytes, bool *out_found) {
+  *out_bytes = femu_slice_from_bytes(NULL, 0U);
+  *out_found = false;
+  se_ctx_t c;
+  memset(&c, 0, sizeof(c));
+  c.svc = svc;
+  c.arena = arena;
+  c.project = svc->project_id;
+  c.strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  se_obj_meta_t m;
+  bool found = false;
+  if (!se_load(&c, bucket, object_name, &m, &found)) return false;
+  if (!found) return true;
+  if (!se_object_bytes(&c, &m, out_bytes)) return false;
+  *out_found = true;
+  return true;
+}

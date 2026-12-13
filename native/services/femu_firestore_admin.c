@@ -1,5 +1,7 @@
 #include "femu_firestore_admin.h"
 #include "femu_fs_bulk_delete.h"
+#include "femu_fs_managed_export.h"
+#include "femu_fs_managed_export_codec.h"
 #include "femu_fs_index.h"
 
 #include <inttypes.h>
@@ -55,7 +57,15 @@ typedef struct {
   femu_i128_t delete_time;
 } fsa_db_t;
 
-typedef enum { FSA_OP_CREATE_DB, FSA_OP_UPDATE_DB, FSA_OP_DELETE_DB, FSA_OP_INDEX, FSA_OP_BULK_DELETE } fsa_op_kind_t;
+typedef enum {
+  FSA_OP_CREATE_DB,
+  FSA_OP_UPDATE_DB,
+  FSA_OP_DELETE_DB,
+  FSA_OP_INDEX,
+  FSA_OP_BULK_DELETE,
+  FSA_OP_EXPORT,
+  FSA_OP_IMPORT
+} fsa_op_kind_t;
 
 typedef struct {
   char project[FSA_ID_MAX];
@@ -1862,7 +1872,8 @@ static bool fsa_operations(fsa_ctx_t *c, femu_slice_t method, femu_slice_t proje
     for (size_t i = 0U; i < c->a->op_count; i++) {
       const fsa_op_t *op = &c->a->ops[i];
       if (op->deleted || !fsa_eq(op->project, project) || !fsa_eq(op->database, database) ||
-          (op->kind != FSA_OP_INDEX && op->kind != FSA_OP_BULK_DELETE)) continue;
+          (op->kind != FSA_OP_INDEX && op->kind != FSA_OP_BULK_DELETE && op->kind != FSA_OP_EXPORT &&
+           op->kind != FSA_OP_IMPORT)) continue;
       if (filter >= 0 && fsa_operation_done(c, op) != (filter == 1)) continue;
       if (any) (void)femu_sbuf_put_byte(&b, ',');
       (void)fsa_put_operation(c, &b, op);
@@ -2192,6 +2203,572 @@ static bool fsa_bulk_delete_documents(fsa_ctx_t *c, femu_slice_t project, femu_s
   return fsa_ok(&c->r, init_s);
 }
 
+static bool fsa_collect_all_kv(femu_slice_t key, femu_slice_t val, void *ctx) {
+  fsa_kv_list_t *l = (fsa_kv_list_t *)ctx;
+  if (key.len <= l->prefix_len) return true;
+  if (l->count == l->cap) {
+    size_t ncap = l->cap == 0U ? 16U : l->cap * 2U;
+    femu_slice_t *nk = (femu_slice_t *)femu_arena_alloc(l->arena, ncap * sizeof(*nk));
+    femu_slice_t *nv = (femu_slice_t *)femu_arena_alloc(l->arena, ncap * sizeof(*nv));
+    if (nk == NULL || nv == NULL) { l->oom = true; return false; }
+    if (l->count > 0U) {
+      memcpy(nk, l->keys, l->count * sizeof(*nk));
+      memcpy(nv, l->vals, l->count * sizeof(*nv));
+    }
+    l->keys = nk;
+    l->vals = nv;
+    l->cap = ncap;
+  }
+  uint8_t *kp = (uint8_t *)femu_arena_alloc(l->arena, key.len);
+  uint8_t *vp = val.len > 0U ? (uint8_t *)femu_arena_alloc(l->arena, val.len) : NULL;
+  if ((key.len > 0U && kp == NULL) || (val.len > 0U && vp == NULL)) { l->oom = true; return false; }
+  if (key.len > 0U) memcpy(kp, key.ptr, key.len);
+  if (val.len > 0U) memcpy(vp, val.ptr, val.len);
+  l->keys[l->count] = femu_slice_from_bytes(kp, key.len);
+  l->vals[l->count] = femu_slice_from_bytes(vp, val.len);
+  l->count++;
+  return true;
+}
+
+static femu_slice_t fsa_export_last_seg(femu_slice_t prefix) {
+  size_t pos = prefix.len;
+  while (pos > 0U && prefix.ptr[pos - 1U] != (uint8_t)'/') pos--;
+  return femu_slice_from_bytes(prefix.ptr + pos, prefix.len - pos);
+}
+
+static femu_slice_t fsa_join_prefix(femu_arena_t *arena, femu_slice_t prefix, femu_slice_t rel) {
+  if (prefix.len == 0U) return rel;
+  size_t total = prefix.len + 1U + rel.len;
+  uint8_t *buf = (uint8_t *)femu_arena_alloc(arena, total + 1U);
+  if (buf == NULL) return femu_slice_from_bytes(NULL, 0U);
+  memcpy(buf, prefix.ptr, prefix.len);
+  buf[prefix.len] = (uint8_t)'/';
+  memcpy(buf + prefix.len + 1U, rel.ptr, rel.len);
+  buf[total] = '\0';
+  return femu_slice_from_bytes(buf, total);
+}
+
+static bool fsa_export_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database) {
+  static const char k_gcs_fmt[] =
+      "Google Cloud Storage resource path must be in format: gs://<bucket-name> or: gs://<bucket-name>/<object-name>";
+  femu_slice_t admit_msg = femu_slice_from_bytes(NULL, 0U);
+  femu_svc_err_t admit_err = femu_fs_managed_admit_database(c->svc, project, database, false, c->arena, &admit_msg);
+  if (admit_err != FEMU_SVC_OK) {
+    if (admit_err == FEMU_SVC_ERR_NOT_FOUND) return fsa_missing_database(c, project, database);
+    return fsa_error(&c->r, admit_err == FEMU_SVC_ERR_PERMISSION_DENIED ? "PERMISSION_DENIED" : "INTERNAL",
+                     admit_msg.len > 0U ? (const char *)admit_msg.ptr : "Database operation refused.");
+  }
+
+  const femu_json_val_t *juri = fsa_member(c, "outputUriPrefix");
+  if (juri == NULL || juri->kind != FEMU_JSON_STRING || juri->u.str_val.len == 0U) {
+    return fsa_error(&c->r, "INVALID_ARGUMENT", "Missing required field: output_uri_prefix");
+  }
+  femu_slice_t uri = juri->u.str_val;
+  size_t bo = 0U, bl = 0U, po = 0U, pl = 0U;
+  if (!femu_fs_managed_parse_gcs(uri.ptr, uri.len, &bo, &bl, &po, &pl)) {
+    return fsa_error(&c->r, "INVALID_ARGUMENT", k_gcs_fmt);
+  }
+  femu_slice_t bucket = femu_slice_from_bytes(uri.ptr + bo, bl);
+  femu_slice_t prefix = femu_slice_from_bytes(uri.ptr + po, pl);
+
+  const femu_json_val_t *jcols = fsa_member(c, "collectionIds");
+  const femu_json_val_t *jnss = fsa_member(c, "namespaceIds");
+  if (jcols != NULL && jcols->kind == FEMU_JSON_ARRAY &&
+      !femu_fs_managed_collection_limit_ok(jcols->u.array_val.count)) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "collection_ids: at most %u collection IDs per request, got %zu",
+             (unsigned)FEMU_FS_MANAGED_MAX_COLLECTION_FILTERS, jcols->u.array_val.count);
+    return fsa_error(&c->r, "INVALID_ARGUMENT", msg);
+  }
+  if (!femu_storage_managed_bucket_exists(c->svc, project, bucket, c->arena)) {
+    char msg[320];
+    snprintf(msg, sizeof(msg), "Google Cloud Storage bucket does not exist: %.*s", (int)bucket.len,
+             (const char *)bucket.ptr);
+    return fsa_error(&c->r, "NOT_FOUND", msg);
+  }
+  admit_err = femu_fs_managed_admit_database(c->svc, project, database, true, c->arena, &admit_msg);
+  if (admit_err != FEMU_SVC_OK) {
+    if (admit_err == FEMU_SVC_ERR_NOT_FOUND) return fsa_missing_database(c, project, database);
+    const char *code = admit_err == FEMU_SVC_ERR_PERMISSION_DENIED ? "PERMISSION_DENIED"
+                     : admit_err == FEMU_SVC_ERR_FAILED_PRECONDITION ? "FAILED_PRECONDITION"
+                     : "INTERNAL";
+    return fsa_error(&c->r, code, admit_msg.len > 0U ? (const char *)admit_msg.ptr : "Database operation refused.");
+  }
+
+  femu_slice_t *cols = NULL, *nss = NULL;
+  size_t col_count = 0U, ns_count = 0U;
+  if (jcols != NULL && jcols->kind == FEMU_JSON_ARRAY && jcols->u.array_val.count > 0U) {
+    cols = (femu_slice_t *)femu_arena_alloc(c->arena, jcols->u.array_val.count * sizeof(*cols));
+    if (cols == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+    for (size_t i = 0U; i < jcols->u.array_val.count; i++) {
+      if (jcols->u.array_val.items[i].kind == FEMU_JSON_STRING) cols[col_count++] = jcols->u.array_val.items[i].u.str_val;
+    }
+  }
+  if (jnss != NULL && jnss->kind == FEMU_JSON_ARRAY && jnss->u.array_val.count > 0U) {
+    nss = (femu_slice_t *)femu_arena_alloc(c->arena, jnss->u.array_val.count * sizeof(*nss));
+    if (nss == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+    for (size_t i = 0U; i < jnss->u.array_val.count; i++) {
+      if (jnss->u.array_val.items[i].kind == FEMU_JSON_STRING) nss[ns_count++] = jnss->u.array_val.items[i].u.str_val;
+    }
+  }
+
+  char lo[200], hi[200];
+  size_t n = 0U;
+  fsa_db_prefix(project, database, lo, hi, sizeof(lo), &n);
+  fsa_kv_list_t all_kv;
+  memset(&all_kv, 0, sizeof(all_kv));
+  all_kv.arena = c->arena;
+  all_kv.prefix_len = n;
+  if (n > 0U && c->svc->firestore_store != NULL) {
+    femu_range_bound_t blo = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes((const uint8_t *)lo, n)};
+    femu_range_bound_t bhi = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes((const uint8_t *)hi, n)};
+    (void)femu_btree_range_scan(c->svc->firestore_store, blo, bhi, false, 0U, SIZE_MAX, fsa_collect_all_kv, &all_kv);
+    if (all_kv.oom) return fsa_error(&c->r, "INTERNAL", "out of memory");
+  }
+
+  femu_fs_managed_doc_t *docs = all_kv.count > 0U
+      ? (femu_fs_managed_doc_t *)femu_arena_alloc(c->arena, all_kv.count * sizeof(*docs))
+      : NULL;
+  if (all_kv.count > 0U && docs == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+  for (size_t i = 0U; i < all_kv.count; i++) {
+    docs[i].project = project;
+    docs[i].database = database;
+    docs[i].rel_path = femu_slice_from_bytes(all_kv.keys[i].ptr + n, all_kv.keys[i].len - n);
+    if (!femu_fs_managed_decode_doc(all_kv.keys[i], all_kv.vals[i], c->arena, &docs[i].fields_map)) {
+      return fsa_error(&c->r, "INTERNAL", "out of memory");
+    }
+  }
+
+  femu_i128_t start_ns = c->now;
+  __int128 s_native = femu_i128_to_native(start_ns);
+  __int128 end_native = s_native + 1000000;
+  femu_i128_t end_ns = {.hi = (int64_t)((unsigned __int128)end_native >> 64), .lo = (uint64_t)(unsigned __int128)end_native};
+  uint64_t start_us = s_native > 0 ? (uint64_t)(s_native / 1000) : 0ULL;
+  uint64_t end_us = end_native > 0 ? (uint64_t)(end_native / 1000) : 0ULL;
+
+  femu_fs_managed_file_t *files = NULL;
+  size_t file_count = 0U;
+  uint64_t exp_docs = 0ULL, exp_bytes = 0ULL;
+  if (!femu_fs_managed_encode_export(fsa_export_last_seg(prefix), database, cols, col_count, nss, ns_count, start_us,
+                                     end_us, docs, all_kv.count, c->arena, &files, &file_count, &exp_docs,
+                                     &exp_bytes)) {
+    return fsa_error(&c->r, "INTERNAL", "out of memory");
+  }
+
+  char start_str[FEMU_RFC3339_MAX_BYTES], end_str[FEMU_RFC3339_MAX_BYTES];
+  if (femu_format_rfc3339(start_ns, true, start_str, NULL) != FEMU_CLOCK_OK) memcpy(start_str, "1970-01-01T00:00:00Z", 21U);
+  if (femu_format_rfc3339(end_ns, true, end_str, NULL) != FEMU_CLOCK_OK) memcpy(end_str, "1970-01-01T00:00:00Z", 21U);
+
+  char seed[256], op_id[96], op_name[320];
+  snprintf(seed, sizeof(seed), "%.*s/%.*s/ExportDocuments/%llu", (int)project.len, (const char *)project.ptr,
+           (int)database.len, (const char *)database.ptr, (unsigned long long)c->a->op_ordinal);
+  fsa_opaque_id(seed, 88U, op_id);
+  snprintf(op_name, sizeof(op_name), "projects/%.*s/databases/%.*s/operations/%s", (int)project.len,
+           (const char *)project.ptr, (int)database.len, (const char *)database.ptr, op_id);
+
+  femu_sbuf_t b_init, b_done;
+  femu_sbuf_init(&b_init, c->arena, 512U);
+  (void)femu_sbuf_puts(&b_init, "{\"name\":");
+  (void)femu_sbuf_put_json_str(&b_init, femu_slice_from_cstr(op_name));
+  (void)femu_sbuf_puts(&b_init, ",\"metadata\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.ExportDocumentsMetadata\",\"startTime\":");
+  (void)femu_sbuf_put_json_str(&b_init, femu_slice_from_cstr(start_str));
+  (void)femu_sbuf_puts(&b_init, ",\"operationState\":\"PROCESSING\"");
+  if (col_count > 0U) { (void)femu_sbuf_puts(&b_init, ",\"collectionIds\":"); fsa_put_str_array(&b_init, cols, col_count); }
+  if (ns_count > 0U) { (void)femu_sbuf_puts(&b_init, ",\"namespaceIds\":"); fsa_put_str_array(&b_init, nss, ns_count); }
+  (void)femu_sbuf_puts(&b_init, ",\"outputUriPrefix\":");
+  (void)femu_sbuf_put_json_str(&b_init, uri);
+  (void)femu_sbuf_puts(&b_init, "}}");
+
+  femu_sbuf_init(&b_done, c->arena, 640U);
+  (void)femu_sbuf_puts(&b_done, "{\"name\":");
+  (void)femu_sbuf_put_json_str(&b_done, femu_slice_from_cstr(op_name));
+  (void)femu_sbuf_puts(&b_done, ",\"metadata\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.ExportDocumentsMetadata\",\"startTime\":");
+  (void)femu_sbuf_put_json_str(&b_done, femu_slice_from_cstr(start_str));
+  (void)femu_sbuf_puts(&b_done, ",\"endTime\":");
+  (void)femu_sbuf_put_json_str(&b_done, femu_slice_from_cstr(end_str));
+  (void)femu_sbuf_puts(&b_done, ",\"operationState\":\"SUCCESSFUL\"");
+  if (exp_docs > 0ULL) {
+    char pbuf[96];
+    snprintf(pbuf, sizeof(pbuf), ",\"progressDocuments\":{\"completedWork\":\"%" PRIu64 "\"}", exp_docs);
+    (void)femu_sbuf_puts(&b_done, pbuf);
+  } else {
+    (void)femu_sbuf_puts(&b_done, ",\"progressDocuments\":{}");
+  }
+  if (exp_bytes > 0ULL) {
+    char pbuf[96];
+    snprintf(pbuf, sizeof(pbuf), ",\"progressBytes\":{\"completedWork\":\"%" PRIu64 "\"}", exp_bytes);
+    (void)femu_sbuf_puts(&b_done, pbuf);
+  } else {
+    (void)femu_sbuf_puts(&b_done, ",\"progressBytes\":{}");
+  }
+  if (col_count > 0U) { (void)femu_sbuf_puts(&b_done, ",\"collectionIds\":"); fsa_put_str_array(&b_done, cols, col_count); }
+  if (ns_count > 0U) { (void)femu_sbuf_puts(&b_done, ",\"namespaceIds\":"); fsa_put_str_array(&b_done, nss, ns_count); }
+  (void)femu_sbuf_puts(&b_done, ",\"outputUriPrefix\":");
+  (void)femu_sbuf_put_json_str(&b_done, uri);
+  (void)femu_sbuf_puts(&b_done, "},\"done\":true,\"response\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.ExportDocumentsResponse\",\"outputUriPrefix\":");
+  (void)femu_sbuf_put_json_str(&b_done, uri);
+  (void)femu_sbuf_puts(&b_done, "}}");
+
+  femu_slice_t init_s = {0}, done_s = {0};
+  bool init_ok = femu_sbuf_finish_arena(&b_init, &init_s);
+  bool done_ok = femu_sbuf_finish_arena(&b_done, &done_s);
+  char *init_dup = init_ok ? fsa_strdup_slice(init_s) : NULL;
+  char *done_dup = done_ok ? fsa_strdup_slice(done_s) : NULL;
+  bool cap_ok = (init_dup != NULL && done_dup != NULL) &&
+                fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(fsa_op_t), 1U << 20);
+  if (cap_ok && c->precommit != NULL && !c->precommit(c->precommit_ctx, init_s)) cap_ok = false;
+  if (!cap_ok) {
+    free(init_dup);
+    free(done_dup);
+    return fsa_error(&c->r, "INTERNAL", "out of memory");
+  }
+
+  for (size_t i = 0U; i < file_count; i++) {
+    femu_slice_t obj_name = fsa_join_prefix(c->arena, prefix, files[i].name);
+    if (obj_name.ptr == NULL || !femu_storage_managed_put(c->svc, bucket, obj_name, files[i].bytes, c->now, c->arena)) {
+      free(init_dup);
+      free(done_dup);
+      return fsa_error(&c->r, "INTERNAL", "failed to write export object to Cloud Storage");
+    }
+  }
+
+  c->a->op_ordinal++;
+  fsa_op_t *op = fsa_push_op(c->a, project, database);
+  if (op == NULL) {
+    free(init_dup);
+    free(done_dup);
+    return fsa_error(&c->r, "INTERNAL", "out of memory");
+  }
+  op->kind = FSA_OP_EXPORT;
+  memcpy(op->id, op_id, strlen(op_id) + 1U);
+  op->initial = init_dup;
+  op->current = done_dup;
+  return fsa_ok(&c->r, init_s);
+}
+
+static bool fsa_import_documents(fsa_ctx_t *c, femu_slice_t project, femu_slice_t database) {
+  static const char k_gcs_fmt[] =
+      "Google Cloud Storage resource path must be in format: gs://<bucket-name> or: gs://<bucket-name>/<object-name>";
+  femu_slice_t admit_msg = femu_slice_from_bytes(NULL, 0U);
+  femu_svc_err_t admit_err = femu_fs_managed_admit_database(c->svc, project, database, false, c->arena, &admit_msg);
+  if (admit_err != FEMU_SVC_OK) {
+    if (admit_err == FEMU_SVC_ERR_NOT_FOUND) return fsa_missing_database(c, project, database);
+    return fsa_error(&c->r, admit_err == FEMU_SVC_ERR_PERMISSION_DENIED ? "PERMISSION_DENIED" : "INTERNAL",
+                     admit_msg.len > 0U ? (const char *)admit_msg.ptr : "Database operation refused.");
+  }
+
+  const femu_json_val_t *juri = fsa_member(c, "inputUriPrefix");
+  if (juri == NULL || juri->kind != FEMU_JSON_STRING || juri->u.str_val.len == 0U) {
+    return fsa_error(&c->r, "INVALID_ARGUMENT", "Missing required field: input_uri_prefix");
+  }
+  femu_slice_t uri = juri->u.str_val;
+  size_t bo = 0U, bl = 0U, po = 0U, pl = 0U;
+  if (!femu_fs_managed_parse_gcs(uri.ptr, uri.len, &bo, &bl, &po, &pl)) {
+    return fsa_error(&c->r, "INVALID_ARGUMENT", k_gcs_fmt);
+  }
+  femu_slice_t bucket = femu_slice_from_bytes(uri.ptr + bo, bl);
+  femu_slice_t prefix = femu_slice_from_bytes(uri.ptr + po, pl);
+
+  const femu_json_val_t *jcols = fsa_member(c, "collectionIds");
+  const femu_json_val_t *jnss = fsa_member(c, "namespaceIds");
+  if (jcols != NULL && jcols->kind == FEMU_JSON_ARRAY &&
+      !femu_fs_managed_collection_limit_ok(jcols->u.array_val.count)) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "collection_ids: at most %u collection IDs per request, got %zu",
+             (unsigned)FEMU_FS_MANAGED_MAX_COLLECTION_FILTERS, jcols->u.array_val.count);
+    return fsa_error(&c->r, "INVALID_ARGUMENT", msg);
+  }
+
+  femu_slice_t *cols = NULL, *nss = NULL;
+  size_t col_count = 0U, ns_count = 0U;
+  if (jcols != NULL && jcols->kind == FEMU_JSON_ARRAY && jcols->u.array_val.count > 0U) {
+    cols = (femu_slice_t *)femu_arena_alloc(c->arena, jcols->u.array_val.count * sizeof(*cols));
+    if (cols == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+    for (size_t i = 0U; i < jcols->u.array_val.count; i++) {
+      if (jcols->u.array_val.items[i].kind == FEMU_JSON_STRING) cols[col_count++] = jcols->u.array_val.items[i].u.str_val;
+    }
+  }
+  if (jnss != NULL && jnss->kind == FEMU_JSON_ARRAY && jnss->u.array_val.count > 0U) {
+    nss = (femu_slice_t *)femu_arena_alloc(c->arena, jnss->u.array_val.count * sizeof(*nss));
+    if (nss == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+    for (size_t i = 0U; i < jnss->u.array_val.count; i++) {
+      if (jnss->u.array_val.items[i].kind == FEMU_JSON_STRING) nss[ns_count++] = jnss->u.array_val.items[i].u.str_val;
+    }
+  }
+
+  femu_slice_t exp_name = fsa_export_last_seg(prefix);
+  char overall_rel[320];
+  snprintf(overall_rel, sizeof(overall_rel), "%.*s.overall_export_metadata", (int)exp_name.len,
+           (const char *)exp_name.ptr);
+  femu_slice_t overall_obj = fsa_join_prefix(c->arena, prefix, femu_slice_from_cstr(overall_rel));
+  femu_slice_t overall_bytes = {0};
+  bool overall_found = false;
+  if (overall_obj.ptr == NULL ||
+      !femu_storage_managed_get(c->svc, bucket, overall_obj, c->arena, &overall_bytes, &overall_found)) {
+    return fsa_error(&c->r, "INTERNAL", "out of memory");
+  }
+  if (!overall_found) {
+    char msg[512];
+    snprintf(msg, sizeof(msg), "Google Cloud Storage file does not exist: /%.*s/%.*s", (int)bucket.len,
+             (const char *)bucket.ptr, (int)overall_obj.len, (const char *)overall_obj.ptr);
+    return fsa_error(&c->r, "NOT_FOUND", msg);
+  }
+
+  femu_fs_overall_entry_t *entries = NULL;
+  size_t entry_count = 0U;
+  const char *parse_err = "malformed export metadata";
+  femu_fs_import_err_t oerr = femu_fs_managed_read_overall(overall_bytes, c->arena, &entries, &entry_count, &parse_err);
+  if (oerr != FEMU_FS_IMP_OK) {
+    return fsa_error(&c->r, oerr == FEMU_FS_IMP_OOM ? "INTERNAL" : "INVALID_ARGUMENT", parse_err);
+  }
+
+  /* Exact Rust `managed_storage.rs:301-313` partition matching:
+   * - If neither collectionIds nor namespaceIds is given, select every partition in the export.
+   * - Otherwise, every requested partition must be present in `entries` or return KindsUnavailable. */
+  bool requested_all = (col_count == 0U && ns_count == 0U);
+  if (!requested_all) {
+    if (ns_count > 0U) {
+      for (size_t ni = 0U; ni < ns_count; ni++) {
+        bool found = false;
+        for (size_t ei = 0U; ei < entry_count; ei++) {
+          if ((nss[ni].len == 0U && entries[ei].kind == FEMU_FS_PART_ALL_KINDS) ||
+              (nss[ni].len > 0U && entries[ei].kind == FEMU_FS_PART_NAMESPACE &&
+               femu_slice_eq(entries[ei].value, nss[ni]))) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          return fsa_error(&c->r, "INVALID_ARGUMENT", "The requested kinds/namespaces are not available");
+        }
+      }
+    } else {
+      for (size_t ci = 0U; ci < col_count; ci++) {
+        bool found = false;
+        for (size_t ei = 0U; ei < entry_count; ei++) {
+          if (entries[ei].kind == FEMU_FS_PART_KIND && femu_slice_eq(entries[ei].value, cols[ci])) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          return fsa_error(&c->r, "INVALID_ARGUMENT", "The requested kinds/namespaces are not available");
+        }
+      }
+    }
+  }
+
+  femu_fs_managed_doc_t *all_docs = NULL;
+  size_t all_doc_count = 0U, all_doc_cap = 0U;
+  uint64_t total_entity_bytes = 0ULL;
+
+  for (size_t ei = 0U; ei < entry_count; ei++) {
+    bool take = requested_all;
+    if (!requested_all) {
+      if (ns_count > 0U) {
+        for (size_t ni = 0U; ni < ns_count; ni++) {
+          if ((nss[ni].len == 0U && entries[ei].kind == FEMU_FS_PART_ALL_KINDS) ||
+              (nss[ni].len > 0U && entries[ei].kind == FEMU_FS_PART_NAMESPACE &&
+               femu_slice_eq(entries[ei].value, nss[ni]))) {
+            take = true;
+            break;
+          }
+        }
+      } else if (entries[ei].kind == FEMU_FS_PART_KIND) {
+        for (size_t ci = 0U; ci < col_count; ci++) {
+          if (femu_slice_eq(entries[ei].value, cols[ci])) { take = true; break; }
+        }
+      }
+    }
+    if (!take || entries[ei].kind == FEMU_FS_PART_NAMESPACE) continue;
+
+    femu_slice_t pm_obj = fsa_join_prefix(c->arena, prefix, entries[ei].metadata_file);
+    femu_slice_t pm_bytes = {0};
+    bool pm_found = false;
+    if (pm_obj.ptr == NULL || !femu_storage_managed_get(c->svc, bucket, pm_obj, c->arena, &pm_bytes, &pm_found)) {
+      return fsa_error(&c->r, "INTERNAL", "out of memory");
+    }
+    if (!pm_found) return fsa_error(&c->r, "INVALID_ARGUMENT", "partition metadata file is missing");
+    femu_slice_t *out_files = NULL;
+    size_t out_file_count = 0U;
+    oerr = femu_fs_managed_read_partition_outputs(pm_bytes, c->arena, &out_files, &out_file_count, &parse_err);
+    if (oerr != FEMU_FS_IMP_OK) {
+      return fsa_error(&c->r, oerr == FEMU_FS_IMP_OOM ? "INTERNAL" : "INVALID_ARGUMENT", parse_err);
+    }
+
+    femu_slice_t mf = entries[ei].metadata_file;
+    size_t dlen = mf.len;
+    while (dlen > 0U && mf.ptr[dlen - 1U] != (uint8_t)'/') dlen--;
+    if (dlen > 0U) dlen--;
+    femu_slice_t pdir = femu_slice_from_bytes(mf.ptr, dlen);
+
+    for (size_t fi = 0U; fi < out_file_count; fi++) {
+      femu_slice_t rel_out = fsa_join_prefix(c->arena, pdir, out_files[fi]);
+      femu_slice_t out_obj = fsa_join_prefix(c->arena, prefix, rel_out);
+      femu_slice_t out_bytes = {0};
+      bool out_found = false;
+      if (out_obj.ptr == NULL || !femu_storage_managed_get(c->svc, bucket, out_obj, c->arena, &out_bytes, &out_found)) {
+        return fsa_error(&c->r, "INTERNAL", "out of memory");
+      }
+      if (!out_found) return fsa_error(&c->r, "INVALID_ARGUMENT", "partition output file is missing");
+      femu_fs_managed_doc_t *pdocs = NULL;
+      size_t pdoc_count = 0U;
+      uint64_t pbytes = 0ULL;
+      oerr = femu_fs_managed_read_output(out_bytes, c->arena, &pdocs, &pdoc_count, &pbytes, &parse_err);
+      if (oerr != FEMU_FS_IMP_OK) {
+        return fsa_error(&c->r, oerr == FEMU_FS_IMP_OOM ? "INTERNAL" : "INVALID_ARGUMENT", parse_err);
+      }
+      for (size_t di = 0U; di < pdoc_count; di++) {
+        if (all_doc_count == all_doc_cap) {
+          size_t ncap = all_doc_cap == 0U ? 16U : all_doc_cap * 2U;
+          femu_fs_managed_doc_t *nd = (femu_fs_managed_doc_t *)femu_arena_alloc(c->arena, ncap * sizeof(*nd));
+          if (nd == NULL) return fsa_error(&c->r, "INTERNAL", "out of memory");
+          if (all_doc_count > 0U) memcpy(nd, all_docs, all_doc_count * sizeof(*nd));
+          all_docs = nd;
+          all_doc_cap = ncap;
+        }
+        all_docs[all_doc_count++] = pdocs[di];
+      }
+      total_entity_bytes += pbytes;
+    }
+  }
+
+  admit_err = femu_fs_managed_admit_database(c->svc, project, database, true, c->arena, &admit_msg);
+  if (admit_err != FEMU_SVC_OK) {
+    if (admit_err == FEMU_SVC_ERR_NOT_FOUND) return fsa_missing_database(c, project, database);
+    const char *code = admit_err == FEMU_SVC_ERR_PERMISSION_DENIED ? "PERMISSION_DENIED"
+                     : admit_err == FEMU_SVC_ERR_FAILED_PRECONDITION ? "FAILED_PRECONDITION"
+                     : "INTERNAL";
+    return fsa_error(&c->r, code, admit_msg.len > 0U ? (const char *)admit_msg.ptr : "Database operation refused.");
+  }
+
+  femu_cow_btree_t staged;
+  femu_btree_init(&staged);
+  femu_i128_t commit_ns = c->now;
+  bool has_staged = false;
+  if (all_doc_count > 0U) {
+    femu_slice_t *src_projs = (femu_slice_t *)femu_arena_alloc(c->arena, all_doc_count * sizeof(*src_projs));
+    femu_slice_t *src_dbs = (femu_slice_t *)femu_arena_alloc(c->arena, all_doc_count * sizeof(*src_dbs));
+    femu_slice_t *rel_paths = (femu_slice_t *)femu_arena_alloc(c->arena, all_doc_count * sizeof(*rel_paths));
+    femu_value_t *fmaps = (femu_value_t *)femu_arena_alloc(c->arena, all_doc_count * sizeof(*fmaps));
+    if (src_projs == NULL || src_dbs == NULL || rel_paths == NULL || fmaps == NULL) {
+      return fsa_error(&c->r, "INTERNAL", "out of memory");
+    }
+    for (size_t i = 0U; i < all_doc_count; i++) {
+      src_projs[i] = all_docs[i].project;
+      src_dbs[i] = all_docs[i].database;
+      rel_paths[i] = all_docs[i].rel_path;
+      fmaps[i] = all_docs[i].fields_map;
+    }
+    femu_slice_t imp_msg = {0};
+    femu_svc_err_t ierr = femu_fs_managed_stage_import(c->svc, project, database, src_projs, src_dbs, rel_paths, fmaps,
+                                                       all_doc_count, c->now, c->arena, &staged, &commit_ns, &imp_msg);
+    if (ierr != FEMU_SVC_OK) {
+      bool contention = (ierr == FEMU_SVC_ERR_ABORTED || ierr == FEMU_SVC_ERR_CONTENTION ||
+                         ierr == FEMU_SVC_ERR_DEADLOCK);
+      const char *code = ierr == FEMU_SVC_ERR_RESOURCE_EXHAUSTED ? "RESOURCE_EXHAUSTED"
+                       : ierr == FEMU_SVC_ERR_INVALID_ARGUMENT ? "INVALID_ARGUMENT"
+                       : contention ? "ABORTED"
+                       : "INTERNAL";
+      const char *msg = imp_msg.len > 0U ? (const char *)imp_msg.ptr
+                      : contention ? "Aborted due to cross-transaction contention."
+                      : "out of memory";
+      return fsa_error(&c->r, code, msg);
+    }
+    has_staged = true;
+  }
+
+  femu_i128_t start_ns = c->now;
+  __int128 s_native = femu_i128_to_native(start_ns);
+  __int128 end_native = s_native + 1000000;
+  femu_i128_t end_ns = {.hi = (int64_t)((unsigned __int128)end_native >> 64), .lo = (uint64_t)(unsigned __int128)end_native};
+  char start_str[FEMU_RFC3339_MAX_BYTES], end_str[FEMU_RFC3339_MAX_BYTES];
+  if (femu_format_rfc3339(start_ns, true, start_str, NULL) != FEMU_CLOCK_OK) memcpy(start_str, "1970-01-01T00:00:00Z", 21U);
+  if (femu_format_rfc3339(end_ns, true, end_str, NULL) != FEMU_CLOCK_OK) memcpy(end_str, "1970-01-01T00:00:00Z", 21U);
+
+  char seed[256], op_id[96], op_name[320];
+  snprintf(seed, sizeof(seed), "%.*s/%.*s/ImportDocuments/%llu", (int)project.len, (const char *)project.ptr,
+           (int)database.len, (const char *)database.ptr, (unsigned long long)c->a->op_ordinal);
+  fsa_opaque_id(seed, 88U, op_id);
+  snprintf(op_name, sizeof(op_name), "projects/%.*s/databases/%.*s/operations/%s", (int)project.len,
+           (const char *)project.ptr, (int)database.len, (const char *)database.ptr, op_id);
+
+  femu_sbuf_t b_init, b_done;
+  femu_sbuf_init(&b_init, c->arena, 512U);
+  (void)femu_sbuf_puts(&b_init, "{\"name\":");
+  (void)femu_sbuf_put_json_str(&b_init, femu_slice_from_cstr(op_name));
+  (void)femu_sbuf_puts(&b_init, ",\"metadata\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.ImportDocumentsMetadata\",\"startTime\":");
+  (void)femu_sbuf_put_json_str(&b_init, femu_slice_from_cstr(start_str));
+  (void)femu_sbuf_puts(&b_init, ",\"operationState\":\"PROCESSING\"");
+  if (col_count > 0U) { (void)femu_sbuf_puts(&b_init, ",\"collectionIds\":"); fsa_put_str_array(&b_init, cols, col_count); }
+  if (ns_count > 0U) { (void)femu_sbuf_puts(&b_init, ",\"namespaceIds\":"); fsa_put_str_array(&b_init, nss, ns_count); }
+  (void)femu_sbuf_puts(&b_init, ",\"inputUriPrefix\":");
+  (void)femu_sbuf_put_json_str(&b_init, uri);
+  (void)femu_sbuf_puts(&b_init, "}}");
+
+  femu_sbuf_init(&b_done, c->arena, 640U);
+  (void)femu_sbuf_puts(&b_done, "{\"name\":");
+  (void)femu_sbuf_put_json_str(&b_done, femu_slice_from_cstr(op_name));
+  (void)femu_sbuf_puts(&b_done, ",\"metadata\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.ImportDocumentsMetadata\",\"startTime\":");
+  (void)femu_sbuf_put_json_str(&b_done, femu_slice_from_cstr(start_str));
+  (void)femu_sbuf_puts(&b_done, ",\"endTime\":");
+  (void)femu_sbuf_put_json_str(&b_done, femu_slice_from_cstr(end_str));
+  (void)femu_sbuf_puts(&b_done, ",\"operationState\":\"SUCCESSFUL\"");
+  if (all_doc_count > 0U) {
+    char pbuf[128];
+    snprintf(pbuf, sizeof(pbuf), ",\"progressDocuments\":{\"estimatedWork\":\"%zu\",\"completedWork\":\"%zu\"}",
+             all_doc_count, all_doc_count);
+    (void)femu_sbuf_puts(&b_done, pbuf);
+  } else {
+    (void)femu_sbuf_puts(&b_done, ",\"progressDocuments\":{}");
+  }
+  if (total_entity_bytes > 0ULL) {
+    char pbuf[128];
+    snprintf(pbuf, sizeof(pbuf), ",\"progressBytes\":{\"estimatedWork\":\"%" PRIu64 "\",\"completedWork\":\"%" PRIu64 "\"}",
+             total_entity_bytes, total_entity_bytes);
+    (void)femu_sbuf_puts(&b_done, pbuf);
+  } else {
+    (void)femu_sbuf_puts(&b_done, ",\"progressBytes\":{}");
+  }
+  if (col_count > 0U) { (void)femu_sbuf_puts(&b_done, ",\"collectionIds\":"); fsa_put_str_array(&b_done, cols, col_count); }
+  if (ns_count > 0U) { (void)femu_sbuf_puts(&b_done, ",\"namespaceIds\":"); fsa_put_str_array(&b_done, nss, ns_count); }
+  (void)femu_sbuf_puts(&b_done, ",\"inputUriPrefix\":");
+  (void)femu_sbuf_put_json_str(&b_done, uri);
+  (void)femu_sbuf_puts(&b_done, "},\"done\":true,\"response\":{\"@type\":\"type.googleapis.com/google.protobuf.Empty\"}}");
+
+  femu_slice_t init_s = {0}, done_s = {0};
+  bool init_ok = femu_sbuf_finish_arena(&b_init, &init_s);
+  bool done_ok = femu_sbuf_finish_arena(&b_done, &done_s);
+  char *init_dup = init_ok ? fsa_strdup_slice(init_s) : NULL;
+  char *done_dup = done_ok ? fsa_strdup_slice(done_s) : NULL;
+  bool cap_ok = (init_dup != NULL && done_dup != NULL) &&
+                fsa_grow((void **)&c->a->ops, &c->a->op_cap, c->a->op_count, sizeof(fsa_op_t), 1U << 20);
+  if (cap_ok && c->precommit != NULL && !c->precommit(c->precommit_ctx, init_s)) cap_ok = false;
+  if (!cap_ok) {
+    free(init_dup);
+    free(done_dup);
+    if (has_staged) femu_fs_managed_abort_delete(c->svc, &staged);
+    return fsa_error(&c->r, "INTERNAL", "out of memory");
+  }
+
+  c->a->op_ordinal++;
+  if (has_staged) {
+    femu_fs_managed_commit_delete(c->svc, project, database, &staged, commit_ns);
+    if (c->mutated != NULL) *c->mutated = true;
+  }
+  fsa_op_t *op = fsa_push_op(c->a, project, database);
+  if (op == NULL) {
+    free(init_dup);
+    free(done_dup);
+    return fsa_error(&c->r, "INTERNAL", "out of memory");
+  }
+  op->kind = FSA_OP_IMPORT;
+  memcpy(op->id, op_id, strlen(op_id) + 1U);
+  op->initial = init_dup;
+  op->current = done_dup;
+  return fsa_ok(&c->r, init_s);
+}
+
 bool femu_fs_admin_http1_ex(femu_services_t *svc,
                             femu_slice_t method,
                             femu_slice_t path_raw,
@@ -2356,13 +2933,17 @@ bool femu_fs_admin_http1_ex(femu_services_t *svc,
   }
   if (database.len >= FSA_ID_MAX) return fsa_missing_database(&c, project, database);
   if (nseg == 3U) {
+    if (!femu_slice_eq(method, femu_slice_from_cstr("POST"))) return fsa_not_found_text(&c);
     if (femu_slice_eq(action, femu_slice_from_cstr("bulkDeleteDocuments"))) {
-      if (!femu_slice_eq(method, femu_slice_from_cstr("POST"))) return fsa_not_found_text(&c);
       return fsa_bulk_delete_documents(&c, project, database);
     }
-    /* exportDocuments / importDocuments: not served by this build yet. */
-    if (fsa_get(svc, c.a, project, database) == NULL) return fsa_missing_database(&c, project, database);
-    return fsa_error(&c.r, "UNIMPLEMENTED", "femu_cli does not serve exportDocuments or importDocuments");
+    if (femu_slice_eq(action, femu_slice_from_cstr("exportDocuments"))) {
+      return fsa_export_documents(&c, project, database);
+    }
+    if (femu_slice_eq(action, femu_slice_from_cstr("importDocuments"))) {
+      return fsa_import_documents(&c, project, database);
+    }
+    return fsa_not_found_text(&c);
   }
   if (femu_slice_eq(seg[3], femu_slice_from_cstr("changeStreams")) || femu_slice_eq(seg[3], femu_slice_from_cstr("userCreds"))) {
     if (fsa_get(svc, c.a, project, database) == NULL) return fsa_missing_database(&c, project, database);
