@@ -145,18 +145,22 @@ def exercise(address):
         records.append(committed)
         records += c.action("n", {"p": "rows"})
         records += c.action("g", {"p": "rows"})
-        # App Check action parity (lenient base64url, alg:none refusal, invalid token).
+        # App Check action parity (lenient base64url, malformed header with valid payload, alg:none refusal, invalid token).
         records += c.action("appcheck", {"token": "e30.e30=.x"})
+        records += c.action("appcheck", {"token": "!!!.e30.x"})
         records += c.action("appcheck", {"token": "eyJhbGciOiJub25lIn0.e30.x"})
         records += c.action("appcheck", {"token": "not-a-jwt"})
-        # onDisconnect numeric-key split-cancel and 5->4 Scala HashMap order persistence.
+        # onDisconnect numeric-key split-cancel, interleaved subtree order, and intermediate 5->4 Scala HashMap order persistence.
         records += c.action("q", {"p": "ord"})
         with connect(address) as (peer, _):
             records += peer.action("gauth", {"cred": "owner"})
             records += peer.action("o", {"p": "ord/s", "d": {"2": 2, "10": 10, "x": 1}})
             records += peer.action("oc", {"p": "ord/s/x"})
+            records += peer.action("o", {"p": "ord/sub/a/x", "d": 1})
+            records += peer.action("o", {"p": "ord/sub/b/y", "d": 2})
+            records += peer.action("o", {"p": "ord/sub/a/z", "d": 3})
             for k in ("e2", "e3", "e4", "e5", "e6"):
-                records += peer.action("o", {"p": f"ord/h/{k}", "d": k})
+                records += peer.action("o", {"p": f"ord/h/{k}/x", "d": k})
             records += peer.action("oc", {"p": "ord/h/e2"})
             peer.send(b"\x03\xe8", 8)
             assert peer.frame() == (8, b"\x03\xe8")

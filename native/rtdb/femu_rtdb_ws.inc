@@ -17,14 +17,13 @@ typedef struct ws_listen {
 
 typedef struct ws_pending {
   struct ws_pending *next;
-  ws_path_t path;
+  struct ws_pending *children;
+  uint8_t *key;
+  size_t key_len;
   ws_text_t data;
+  bool has_value;
+  bool hashed;
 } ws_pending_t;
-
-typedef struct ws_hashed {
-  struct ws_hashed *next;
-  ws_path_t path;
-} ws_hashed_t;
 
 struct femu_rtdb_ws {
   ws_t *next;
@@ -39,7 +38,6 @@ struct femu_rtdb_ws {
   const ws_json_t *auth;
   ws_listen_t *listens;
   ws_pending_t *pending;
-  ws_hashed_t *hashed;
   uint32_t remaining;
   ws_text_t joined, host;
   bool failed;
@@ -564,14 +562,20 @@ static int ws_hearing_order(const void *left, const void *right) {
 static void ws_notify(const rest_call_t *call, const ws_path_t *base, const ws_path_t *paths, size_t count,
                       const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after) {
   const ws_path_t **changed = NULL;
+  bool changed_failed = false;
   size_t effective = 0;
   for (ws_t *ws = call->db->sockets; ws; ws = ws->next) {
     if (!femu_slice_eq(ws->ns, call->ns) || ws->failed) continue;
     ws_recheck(ws, call->now_ms);
     if (!base || !ws->listens) continue;
+    if (changed_failed) {
+      ws->failed = true;
+      continue;
+    }
     if (!changed) {
-      changed = femu_arena_calloc(call->arena, count, sizeof(*changed));
-      if (!changed) {
+      const ws_path_t **tmp = femu_arena_calloc(call->arena, count, sizeof(*tmp));
+      if (!tmp) {
+        changed_failed = true;
         ws->failed = true;
         continue;
       }
@@ -579,6 +583,7 @@ static void ws_notify(const rest_call_t *call, const ws_path_t *base, const ws_p
       if (paths && count > 1U && !call->preserve_patch_order) {
         order = ws_write_order(call, paths, count);
         if (!order) {
+          changed_failed = true;
           ws->failed = true;
           continue;
         }
@@ -588,8 +593,9 @@ static void ws_notify(const rest_call_t *call, const ws_path_t *base, const ws_p
         const ws_json_t *v = ws_value(after, p, call->arena);
         const ws_json_t *prior = ws_value(before, p, call->arena);
         if (!v || !prior || v->kind == FEMU_RTDB_JSON_NULL || !femu_rtdb_sse_value_equal(v, prior))
-          changed[effective++] = p;
+          tmp[effective++] = p;
       }
+      changed = tmp;
     }
     if (!effective) continue;
     bool covered = false;
@@ -798,10 +804,38 @@ static void ws_patch(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *va
 static void ws_pending_free(ws_pending_t *p) {
   while (p) {
     ws_pending_t *next = p->next;
+    ws_pending_free(p->children);
+    free(p->key);
     femu_rtdb_text_free(&p->data);
     free(p);
     p = next;
   }
+}
+
+static ws_pending_t *ws_pending_clone(const ws_pending_t *src) {
+  if (!src) return NULL;
+  ws_pending_t *copy = calloc(1U, sizeof(*copy));
+  if (!copy) return NULL;
+  copy->has_value = src->has_value;
+  copy->hashed = src->hashed;
+  if (src->key_len) {
+    copy->key = malloc(src->key_len);
+    if (!copy->key) goto fail;
+    memcpy(copy->key, src->key, src->key_len);
+    copy->key_len = src->key_len;
+  }
+  if (src->data.len && !femu_rtdb_text_append(&copy->data, src->data.bytes, src->data.len)) goto fail;
+  ws_pending_t **tail = &copy->children;
+  for (const ws_pending_t *c = src->children; c; c = c->next) {
+    ws_pending_t *cc = ws_pending_clone(c);
+    if (!cc) goto fail;
+    *tail = cc;
+    tail = &cc->next;
+  }
+  return copy;
+fail:
+  ws_pending_free(copy);
+  return NULL;
 }
 
 /* Keep placeholders unresolved until disconnect. Materialize just the branches touched by a descendant edit. */
@@ -854,134 +888,146 @@ static const ws_json_t *ws_without_nulls(femu_arena_t *arena, const ws_json_t *v
   return result;
 }
 
-static bool ws_save_pending(ws_pending_t **head, const ws_path_t *path, const ws_json_t *value) {
-  ws_pending_t *p = calloc(1, sizeof(*p));
-  if (!p || !ws_render(&p->data, value)) {
-    ws_pending_free(p);
-    return false;
-  }
-  p->path = *path;
-  p->next = *head;
-  *head = p;
-  return true;
-}
-
 static int ws_member_name_cmp(const void *a, const void *b) {
   const femu_rtdb_member_t *x = (const femu_rtdb_member_t *)a;
   const femu_rtdb_member_t *y = (const femu_rtdb_member_t *)b;
   return femu_rtdb_name_compare(x->key, x->key_len, y->key, y->key_len);
 }
 
-static bool ws_split_cancel(ws_pending_t **head, const ws_path_t *at, const ws_json_t *value, const ws_path_t *path) {
-  if (at->depth == path->depth) return true;
+/* Whether cancelling `path[depth..]` leaves nothing of `value` (on_disconnect.rs `vanishes`). */
+static bool ws_vanishes(const ws_json_t *value, const ws_path_t *path, size_t depth) {
+  if (depth == path->depth) return true;
+  if (value->kind != FEMU_RTDB_JSON_OBJECT || ws_get(value, ".value")) return false;
   const uint8_t *key;
   size_t len;
-  if (!femu_rtdb_path_key(path, at->depth, &key, &len)) return false;
-  if (value->kind != FEMU_RTDB_JSON_OBJECT || ws_get(value, ".value") || !ws_child(value, key, len))
-    return ws_save_pending(head, at, value);
-  /* Match Rust on_disconnect.rs: split children in RTDB key order (integer keys numerically). */
-  femu_rtdb_member_t *ordered = value->count ? malloc(value->count * sizeof(*ordered)) : NULL;
-  if (value->count && !ordered) return false;
-  if (value->count) {
-    memcpy(ordered, value->members, value->count * sizeof(*ordered));
-    qsort(ordered, value->count, sizeof(*ordered), ws_member_name_cmp);
-  }
-  bool ok = true;
-  for (size_t i = value->count; ok && i > 0; i--) {
-    femu_rtdb_member_t m = ordered[i - 1U];
-    if (m.value->kind == FEMU_RTDB_JSON_NULL) continue;
-    ws_path_t child;
-    if (femu_rtdb_path_child(at, m.key, m.key_len, &child) != FEMU_RTDB_OK) {
-      ok = false;
-    } else if (m.key_len == len && !memcmp(key, m.key, len)) {
-      ok = ws_split_cancel(head, &child, m.value, path);
-    } else {
-      ok = ws_save_pending(head, &child, m.value);
+  if (!femu_rtdb_path_key(path, depth, &key, &len)) return false;
+  size_t non_null = 0U;
+  const ws_json_t *matched = NULL;
+  for (size_t i = 0U; i < value->count; i++) {
+    if (value->members[i].value->kind == FEMU_RTDB_JSON_NULL) continue;
+    non_null++;
+    if (value->members[i].key_len == len && !memcmp(value->members[i].key, key, len)) {
+      matched = value->members[i].value;
     }
   }
-  free(ordered);
-  return ok;
+  return matched != NULL && non_null == 1U && ws_vanishes(matched, path, depth + 1U);
 }
 
-static bool ws_register(ws_pending_t **head, femu_arena_t *arena, const ws_path_t *path, const ws_json_t *value) {
-  ws_pending_t **link = head, **position = NULL;
+static ws_pending_t *ws_pending_child_or_add(ws_pending_t *parent, const uint8_t *key, size_t len) {
+  size_t count = 0U;
+  ws_pending_t **link = &parent->children;
   while (*link) {
-    ws_pending_t *p = *link;
-    if (femu_rtdb_path_contains(path, &p->path)) {
-      if (!position) position = link;
-      *link = p->next;
-      p->next = NULL;
-      ws_pending_free(p);
-    } else if (femu_rtdb_path_contains(&p->path, path)) {
-      femu_rtdb_json_read_t read;
-      if (femu_rtdb_json_read(p->data.bytes, p->data.len, NULL, arena, &read) != FEMU_RTDB_JSON_READ_OK) return false;
-      *link = p->next;
-      p->next = NULL;
-      bool ok;
-      if (value) {
-        const ws_json_t *edited = ws_edit(arena, read.json, path, p->path.depth, value);
-        ok = edited && ws_save_pending(link, &p->path, edited);
-      } else ok = ws_split_cancel(link, &p->path, read.json, path);
-      ws_pending_free(p);
-      return ok;
-    } else link = &p->next;
+    if ((*link)->key_len == len && !memcmp((*link)->key, key, len)) return *link;
+    count++;
+    link = &(*link)->next;
   }
-  return !value || ws_save_pending(position ? position : link, path, value);
+  ws_pending_t *child = calloc(1U, sizeof(*child));
+  if (!child) return NULL;
+  if (len) {
+    child->key = malloc(len);
+    if (!child->key) {
+      free(child);
+      return NULL;
+    }
+    memcpy(child->key, key, len);
+    child->key_len = len;
+  }
+  *link = child;
+  if (count + 1U >= 5U) parent->hashed = true;
+  return child;
 }
 
-static void ws_hashed_free(ws_hashed_t *h) {
-  while (h) {
-    ws_hashed_t *next = h->next;
-    free(h);
-    h = next;
+static bool ws_pending_set_value(ws_pending_t *node, const ws_json_t *value) {
+  ws_text_t rendered = {0};
+  if (!ws_render(&rendered, value)) {
+    femu_rtdb_text_free(&rendered);
+    return false;
   }
+  femu_rtdb_text_free(&node->data);
+  node->data = rendered;
+  node->has_value = true;
+  ws_pending_free(node->children);
+  node->children = NULL;
+  node->hashed = false;
+  return true;
 }
 
-static bool ws_parent_is_hashed(const ws_hashed_t *h, const ws_path_t *parent) {
-  for (; h; h = h->next) {
-    if (femu_rtdb_path_equal(&h->path, parent)) return true;
+static bool ws_pending_place(ws_pending_t *node, femu_arena_t *arena, const ws_path_t *path, size_t depth,
+                             const ws_json_t *value) {
+  if (depth == path->depth) return ws_pending_set_value(node, value);
+  if (node->has_value) {
+    femu_rtdb_json_read_t read;
+    if (femu_rtdb_json_read(node->data.bytes, node->data.len, NULL, arena, &read) != FEMU_RTDB_JSON_READ_OK) return false;
+    const ws_json_t *edited = ws_edit(arena, read.json, path, depth, value);
+    return edited != NULL && ws_pending_set_value(node, edited);
   }
-  return false;
+  const uint8_t *key;
+  size_t len;
+  if (!femu_rtdb_path_key(path, depth, &key, &len)) return false;
+  ws_pending_t *child = ws_pending_child_or_add(node, key, len);
+  return child != NULL && ws_pending_place(child, arena, path, depth + 1U, value);
 }
 
-static void ws_hashed_update(ws_t *ws) {
-  /* Remove any hashed parent that now has 0 pending descendants (Scala Map resets when empty). */
-  ws_hashed_t **link = &ws->hashed;
+static bool ws_pending_forget(ws_pending_t *node, femu_arena_t *arena, const ws_path_t *path, size_t depth,
+                              bool *empty_out) {
+  if (depth == path->depth) {
+    femu_rtdb_text_free(&node->data);
+    node->has_value = false;
+    ws_pending_free(node->children);
+    node->children = NULL;
+    node->hashed = false;
+    *empty_out = true;
+    return true;
+  }
+  const uint8_t *key;
+  size_t len;
+  if (!femu_rtdb_path_key(path, depth, &key, &len)) return false;
+  if (node->has_value) {
+    femu_rtdb_json_read_t read;
+    if (femu_rtdb_json_read(node->data.bytes, node->data.len, NULL, arena, &read) != FEMU_RTDB_JSON_READ_OK) return false;
+    const ws_json_t *value = read.json;
+    if (value->kind != FEMU_RTDB_JSON_OBJECT || ws_get(value, ".value") || !ws_child(value, key, len)) {
+      *empty_out = false;
+      return true;
+    }
+    femu_rtdb_member_t *ordered = value->count ? malloc(value->count * sizeof(*ordered)) : NULL;
+    if (value->count && !ordered) return false;
+    if (value->count) {
+      memcpy(ordered, value->members, value->count * sizeof(*ordered));
+      qsort(ordered, value->count, sizeof(*ordered), ws_member_name_cmp);
+    }
+    femu_rtdb_text_free(&node->data);
+    node->has_value = false;
+    bool ok = true;
+    for (size_t i = 0U; ok && i < value->count; i++) {
+      femu_rtdb_member_t m = ordered[i];
+      if (m.value->kind == FEMU_RTDB_JSON_NULL) continue;
+      if (m.key_len == len && !memcmp(m.key, key, len) && ws_vanishes(m.value, path, depth + 1U)) continue;
+      ws_pending_t *child = ws_pending_child_or_add(node, m.key, m.key_len);
+      ok = child != NULL && ws_pending_set_value(child, m.value);
+    }
+    free(ordered);
+    if (!ok) return false;
+    return ws_pending_forget(node, arena, path, depth, empty_out);
+  }
+  ws_pending_t **link = &node->children;
   while (*link) {
-    bool has_desc = false;
-    for (ws_pending_t *p = ws->pending; p; p = p->next) {
-      if (p->path.depth > (*link)->path.depth && femu_rtdb_path_contains(&(*link)->path, &p->path)) {
-        has_desc = true;
-        break;
+    ws_pending_t *child = *link;
+    if (child->key_len == len && !memcmp(child->key, key, len)) {
+      bool child_empty = false;
+      if (!ws_pending_forget(child, arena, path, depth + 1U, &child_empty)) return false;
+      if (child_empty) {
+        *link = child->next;
+        child->next = NULL;
+        ws_pending_free(child);
+        if (!node->children) node->hashed = false;
       }
+      break;
     }
-    if (!has_desc) {
-      ws_hashed_t *dead = *link;
-      *link = dead->next;
-      free(dead);
-    } else {
-      link = &(*link)->next;
-    }
+    link = &child->next;
   }
-  /* Record any parent path whose pending direct children currently reach >= 5. */
-  for (ws_pending_t *p = ws->pending; p; p = p->next) {
-    if (p->path.depth == 0U) continue;
-    ws_path_t parent;
-    if (!femu_rtdb_path_parent(&p->path, &parent)) continue;
-    if (ws_parent_is_hashed(ws->hashed, &parent)) continue;
-    size_t siblings = 0U;
-    for (ws_pending_t *q = ws->pending; q; q = q->next) {
-      if (q->path.depth == p->path.depth && femu_rtdb_path_contains(&parent, &q->path)) siblings++;
-    }
-    if (siblings >= 5U) {
-      ws_hashed_t *node = (ws_hashed_t *)calloc(1U, sizeof(*node));
-      if (node) {
-        node->path = parent;
-        node->next = ws->hashed;
-        ws->hashed = node;
-      }
-    }
-  }
+  *empty_out = !node->has_value && node->children == NULL;
+  return true;
 }
 
 static void ws_write(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *action, const ws_json_t *body,
@@ -1057,23 +1103,25 @@ static void ws_write(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *ac
       return;
     }
   }
-  ws_pending_t *staged = NULL, **tail = &staged;
-  for (ws_pending_t *p = ws->pending; p; p = p->next) {
-    ws_pending_t *copy = calloc(1, sizeof(*copy));
-    if (!copy) goto rollback;
-    copy->path = p->path;
-    *tail = copy;
-    tail = &copy->next;
-    if (!femu_rtdb_text_append(&copy->data, p->data.bytes, p->data.len)) goto rollback;
-  }
+  ws_pending_t *staged = ws->pending ? ws_pending_clone(ws->pending) : calloc(1U, sizeof(*staged));
+  if (!staged) goto fail;
   for (size_t i = 0; i < count; i++) {
     const ws_json_t *v = cancel ? NULL : multi ? value->members[i].value : value;
     if (v && !(v = ws_without_nulls(call->arena, v))) goto rollback;
-    if (!ws_register(&staged, call->arena, &paths[i], v)) goto rollback;
+    if (v) {
+      if (!ws_pending_place(staged, call->arena, &paths[i], 0U, v)) goto rollback;
+    } else {
+      bool empty = false;
+      if (!ws_pending_forget(staged, call->arena, &paths[i], 0U, &empty)) goto rollback;
+    }
   }
   ws_pending_free(ws->pending);
-  ws->pending = staged;
-  ws_hashed_update(ws);
+  if (!staged->has_value && !staged->children) {
+    ws_pending_free(staged);
+    ws->pending = NULL;
+  } else {
+    ws->pending = staged;
+  }
   ws_answer(ws, r, "ok", &ws_ok);
   return;
 rollback:
@@ -1273,52 +1321,75 @@ int femu_rtdb_ws_receive(ws_t *ws, femu_slice_t frame, int64_t now, const femu_r
   return ws->failed ? -1 : 0;
 }
 
-static void ws_apply_pending(ws_t *ws, rest_call_t *call) {
-  size_t count = 0;
-  for (ws_pending_t *p = ws->pending; p; p = p->next) count++;
-  femu_rtdb_member_t *members = femu_arena_calloc(call->arena, count, sizeof(*members));
-  if (!members) return;
-  count = 0;
-  for (ws_pending_t *p = ws->pending; p; p = p->next) {
+static size_t ws_pending_leaf_count(const ws_pending_t *node) {
+  if (!node) return 0U;
+  if (node->has_value) return 1U;
+  size_t total = 0U;
+  for (const ws_pending_t *c = node->children; c; c = c->next) total += ws_pending_leaf_count(c);
+  return total;
+}
+
+static bool ws_pending_collect(const ws_pending_t *node, const ws_path_t *prefix, rest_call_t *call,
+                               femu_rtdb_member_t *members, size_t *count, bool *root_put,
+                               const ws_json_t **root_val) {
+  if (node->has_value) {
     femu_rtdb_json_read_t read;
-    if (femu_rtdb_json_read(p->data.bytes, p->data.len, NULL, call->arena, &read) != FEMU_RTDB_JSON_READ_OK) return;
-    write_verdict_t verdict = may_write(call, &p->path, read.json);
-    if (verdict == WRITE_OOM) return;
-    if (verdict == WRITE_DENIED) continue;
-    if (!p->path.depth) {
-      ws_put(ws, call, 0, read.json, NULL);
-      return;
+    if (femu_rtdb_json_read(node->data.bytes, node->data.len, NULL, call->arena, &read) != FEMU_RTDB_JSON_READ_OK)
+      return false;
+    write_verdict_t verdict = may_write(call, prefix, read.json);
+    if (verdict == WRITE_OOM) return false;
+    if (verdict == WRITE_DENIED) return true;
+    if (prefix->depth == 0U) {
+      *root_put = true;
+      *root_val = read.json;
+      return true;
     }
-    members[count++] = (femu_rtdb_member_t){p->path.text, p->path.len, read.json};
+    uint8_t *kcopy = femu_arena_alloc(call->arena, prefix->len);
+    if (!kcopy) return false;
+    memcpy(kcopy, prefix->text, prefix->len);
+    members[(*count)++] = (femu_rtdb_member_t){kcopy, prefix->len, read.json};
+    return true;
+  }
+  size_t n = 0U;
+  for (const ws_pending_t *c = node->children; c; c = c->next) n++;
+  if (!n) return true;
+  const ws_pending_t **kids = femu_arena_calloc(call->arena, n, sizeof(*kids));
+  femu_slice_t *skeys = femu_arena_calloc(call->arena, n, sizeof(*skeys));
+  size_t *ord = femu_arena_calloc(call->arena, n, sizeof(*ord));
+  if (!kids || !skeys || !ord) return false;
+  size_t idx = 0U;
+  for (const ws_pending_t *c = node->children; c; c = c->next, idx++) {
+    kids[idx] = c;
+    skeys[idx] = femu_slice_from_bytes(c->key, c->key_len);
+    ord[idx] = idx;
+  }
+  if ((n >= 5U || (node->hashed && n >= 2U)) && !rtdb_scala_hash_order(skeys, n, ord)) return false;
+  for (size_t i = 0U; i < n; i++) {
+    const ws_pending_t *c = kids[ord[i]];
+    ws_path_t child_path;
+    if (femu_rtdb_path_child(prefix, c->key, c->key_len, &child_path) != FEMU_RTDB_OK) return false;
+    if (!ws_pending_collect(c, &child_path, call, members, count, root_put, root_val)) return false;
+    if (*root_put) return true;
+  }
+  return true;
+}
+
+static void ws_apply_pending(ws_t *ws, rest_call_t *call) {
+  size_t cap = ws_pending_leaf_count(ws->pending);
+  if (!cap) return;
+  femu_rtdb_member_t *members = femu_arena_calloc(call->arena, cap, sizeof(*members));
+  if (!members) return;
+  size_t count = 0U;
+  bool root_put = false;
+  const ws_json_t *root_val = NULL;
+  ws_path_t root_path;
+  femu_rtdb_path_root(&root_path);
+  if (!ws_pending_collect(ws->pending, &root_path, call, members, &count, &root_put, &root_val)) return;
+  if (root_put) {
+    ws_put(ws, call, 0, root_val, NULL);
+    return;
   }
   if (count) {
-    /* Reorder any sibling group whose parent ever reached >= 5 children into Scala HashMap order
-     * (covering both >= 5 children and cancel-from-5-to-2..4; on_disconnect.rs:30-78). */
-    size_t *idxs = femu_arena_calloc(call->arena, count, sizeof(*idxs));
-    femu_slice_t *skeys = femu_arena_calloc(call->arena, count, sizeof(*skeys));
-    size_t *ord = femu_arena_calloc(call->arena, count, sizeof(*ord));
-    femu_rtdb_member_t *tmp = femu_arena_calloc(call->arena, count, sizeof(*tmp));
-    if (!idxs || !skeys || !ord || !tmp) return;
-    for (ws_hashed_t *h = ws->hashed; h; h = h->next) {
-      size_t found = 0U;
-      for (size_t i = 0U; i < count; i++) {
-        ws_path_t mp;
-        if (femu_rtdb_path_parse(members[i].key, members[i].key_len, &ws->db->options.core.limits, &mp) != FEMU_RTDB_OK) continue;
-        if (mp.depth == h->path.depth + 1U && femu_rtdb_path_contains(&h->path, &mp)) {
-          const uint8_t *kptr = NULL;
-          size_t klen = 0U;
-          if (femu_rtdb_path_key(&mp, h->path.depth, &kptr, &klen)) {
-            idxs[found] = i;
-            skeys[found] = femu_slice_from_bytes(members[i].key + (size_t)(kptr - mp.text), klen);
-            found++;
-          }
-        }
-      }
-      if (found >= 2U && rtdb_scala_hash_order(skeys, found, ord)) {
-        for (size_t k = 0U; k < found; k++) tmp[k] = members[idxs[ord[k]]];
-        for (size_t k = 0U; k < found; k++) members[idxs[k]] = tmp[k];
-      }
-    }
     femu_rtdb_json_key_at_t *keys = femu_arena_calloc(call->arena, count, sizeof(*keys));
     if (!keys) return;
     for (size_t i = 0; i < count; i++) {
@@ -1358,7 +1429,6 @@ void femu_rtdb_ws_disconnect(ws_t *ws, int64_t now, const femu_rtdb_rest_observe
     femu_arena_destroy(&arena);
   }
   ws_pending_free(ws->pending);
-  ws_hashed_free(ws->hashed);
   femu_rtdb_text_free(&ws->joined);
   femu_arena_destroy(&ws->identity);
   femu_rtdb_text_free(&ws->host);
