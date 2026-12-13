@@ -341,9 +341,9 @@ static void scala_trie_order(scala_item_t *items, size_t count, uint32_t shift, 
   }
 }
 
-bool femu_rtdb_scala_order(const femu_slice_t *keys, size_t count, size_t *order) {
-  if (count <= 4U) {
-    for (size_t i = 0U; i < count; i++) order[i] = i;
+static bool rtdb_scala_hash_order(const femu_slice_t *keys, size_t count, size_t *order) {
+  if (count <= 1U) {
+    if (count == 1U) order[0] = 0U;
     return true;
   }
   if (count > SIZE_MAX / (2U * sizeof(scala_item_t))) return false;
@@ -357,6 +357,14 @@ bool femu_rtdb_scala_order(const femu_slice_t *keys, size_t count, size_t *order
   scala_trie_order(items, count, 0U, items + count, order, &out);
   free(items);
   return true;
+}
+
+bool femu_rtdb_scala_order(const femu_slice_t *keys, size_t count, size_t *order) {
+  if (count <= 4U) {
+    for (size_t i = 0U; i < count; i++) order[i] = i;
+    return true;
+  }
+  return rtdb_scala_hash_order(keys, count, order);
 }
 
 /* --- Answers --- */
@@ -398,6 +406,7 @@ typedef struct {
   const femu_rtdb_json_t *auth;
   femu_rtdb_err_t patch_error;
   const femu_rtdb_patch_entry_t *patch_entries;
+  bool preserve_patch_order;
   bool want_etag;
   bool has_if_match;
   bool has_if_none_match;
@@ -646,25 +655,15 @@ static bool slice_contains(femu_slice_t s, const char *needle, bool fold_case) {
   return false;
 }
 
-femu_rtdb_token_result_t femu_rtdb_jwt_claims_text(femu_slice_t token, femu_arena_t *arena, femu_slice_t *claims) {
-  size_t dots = 0U, first = 0U, second = 0U;
-  for (size_t i = 0U; i < token.len; i++) {
-    if (token.ptr[i] != (uint8_t)'.') continue;
-    dots++;
-    if (dots == 1U) first = i;
-    if (dots == 2U) second = i;
-  }
-  if (dots != 2U) return FEMU_RTDB_TOKEN_INVALID;
-  const uint8_t *part = token.ptr + first + 1U;
-  size_t part_len = second - first - 1U;
-  uint8_t *out = (uint8_t *)femu_arena_alloc(arena, part_len + 1U);
+static femu_rtdb_token_result_t rtdb_jwt_part_decode(femu_slice_t part, femu_arena_t *arena, femu_slice_t *decoded) {
+  uint8_t *out = (uint8_t *)femu_arena_alloc(arena, part.len + 1U);
   if (out == NULL) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
   /* The lenient base64url of the reference: padding skipped, both alphabets read. */
   uint32_t bits = 0U;
   unsigned held = 0U;
   size_t n = 0U;
-  for (size_t i = 0U; i < part_len; i++) {
-    uint8_t b = part[i];
+  for (size_t i = 0U; i < part.len; i++) {
+    uint8_t b = part.ptr[i];
     uint32_t value;
     if (b == (uint8_t)'=') continue;
     if (b >= (uint8_t)'A' && b <= (uint8_t)'Z') {
@@ -688,8 +687,20 @@ femu_rtdb_token_result_t femu_rtdb_jwt_claims_text(femu_slice_t token, femu_aren
     }
   }
   if (!femu_utf8_validate(out, n)) return FEMU_RTDB_TOKEN_INVALID;
-  *claims = femu_slice_from_bytes(out, n);
+  *decoded = femu_slice_from_bytes(out, n);
   return FEMU_RTDB_TOKEN_VALID;
+}
+
+femu_rtdb_token_result_t femu_rtdb_jwt_claims_text(femu_slice_t token, femu_arena_t *arena, femu_slice_t *claims) {
+  size_t dots = 0U, first = 0U, second = 0U;
+  for (size_t i = 0U; i < token.len; i++) {
+    if (token.ptr[i] != (uint8_t)'.') continue;
+    dots++;
+    if (dots == 1U) first = i;
+    if (dots == 2U) second = i;
+  }
+  if (dots != 2U) return FEMU_RTDB_TOKEN_INVALID;
+  return rtdb_jwt_part_decode(femu_slice_from_bytes(token.ptr + first + 1U, second - first - 1U), arena, claims);
 }
 
 bool femu_rtdb_claims_name_user(femu_slice_t claims_json, bool strict, femu_arena_t *arena) {

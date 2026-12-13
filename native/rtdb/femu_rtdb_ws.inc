@@ -21,6 +21,11 @@ typedef struct ws_pending {
   ws_text_t data;
 } ws_pending_t;
 
+typedef struct ws_hashed {
+  struct ws_hashed *next;
+  ws_path_t path;
+} ws_hashed_t;
+
 struct femu_rtdb_ws {
   ws_t *next;
   femu_rtdb_db_t *db;
@@ -34,6 +39,7 @@ struct femu_rtdb_ws {
   const ws_json_t *auth;
   ws_listen_t *listens;
   ws_pending_t *pending;
+  ws_hashed_t *hashed;
   uint32_t remaining;
   ws_text_t joined, host;
   bool failed;
@@ -569,7 +575,14 @@ static void ws_notify(const rest_call_t *call, const ws_path_t *base, const ws_p
         ws->failed = true;
         continue;
       }
-      size_t *order = paths && count > 1U ? ws_write_order(call, paths, count) : NULL;
+      size_t *order = NULL;
+      if (paths && count > 1U && !call->preserve_patch_order) {
+        order = ws_write_order(call, paths, count);
+        if (!order) {
+          ws->failed = true;
+          continue;
+        }
+      }
       for (size_t i = 0; i < count; i++) {
         const ws_path_t *p = paths ? &paths[order ? order[i] : i] : base;
         const ws_json_t *v = ws_value(after, p, call->arena);
@@ -916,6 +929,61 @@ static bool ws_register(ws_pending_t **head, femu_arena_t *arena, const ws_path_
   return !value || ws_save_pending(position ? position : link, path, value);
 }
 
+static void ws_hashed_free(ws_hashed_t *h) {
+  while (h) {
+    ws_hashed_t *next = h->next;
+    free(h);
+    h = next;
+  }
+}
+
+static bool ws_parent_is_hashed(const ws_hashed_t *h, const ws_path_t *parent) {
+  for (; h; h = h->next) {
+    if (femu_rtdb_path_equal(&h->path, parent)) return true;
+  }
+  return false;
+}
+
+static void ws_hashed_update(ws_t *ws) {
+  /* Remove any hashed parent that now has 0 pending descendants (Scala Map resets when empty). */
+  ws_hashed_t **link = &ws->hashed;
+  while (*link) {
+    bool has_desc = false;
+    for (ws_pending_t *p = ws->pending; p; p = p->next) {
+      if (p->path.depth > (*link)->path.depth && femu_rtdb_path_contains(&(*link)->path, &p->path)) {
+        has_desc = true;
+        break;
+      }
+    }
+    if (!has_desc) {
+      ws_hashed_t *dead = *link;
+      *link = dead->next;
+      free(dead);
+    } else {
+      link = &(*link)->next;
+    }
+  }
+  /* Record any parent path whose pending direct children currently reach >= 5. */
+  for (ws_pending_t *p = ws->pending; p; p = p->next) {
+    if (p->path.depth == 0U) continue;
+    ws_path_t parent;
+    if (!femu_rtdb_path_parent(&p->path, &parent)) continue;
+    if (ws_parent_is_hashed(ws->hashed, &parent)) continue;
+    size_t siblings = 0U;
+    for (ws_pending_t *q = ws->pending; q; q = q->next) {
+      if (q->path.depth == p->path.depth && femu_rtdb_path_contains(&parent, &q->path)) siblings++;
+    }
+    if (siblings >= 5U) {
+      ws_hashed_t *node = (ws_hashed_t *)calloc(1U, sizeof(*node));
+      if (node) {
+        node->path = parent;
+        node->next = ws->hashed;
+        ws->hashed = node;
+      }
+    }
+  }
+}
+
 static void ws_write(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *action, const ws_json_t *body,
                      const femu_rtdb_json_read_t *read) {
   const ws_json_t *value = ws_get(body, "d"), *hash = ws_get(body, "h");
@@ -1005,6 +1073,7 @@ static void ws_write(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *ac
   }
   ws_pending_free(ws->pending);
   ws->pending = staged;
+  ws_hashed_update(ws);
   ws_answer(ws, r, "ok", &ws_ok);
   return;
 rollback:
@@ -1025,19 +1094,45 @@ static void ws_appcheck(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t 
     ws_error(ws, r, "invalid_token", "Could not parse token.");
     return;
   }
-  femu_slice_t hdr_dec = {0}, pay_dec = {0};
-  femu_rtdb_json_read_t hdr_json, pay_json;
-  if (femu_base64url_decode(femu_slice_from_bytes(raw.ptr, (size_t)(d1 - raw.ptr)), call->arena, &hdr_dec) != FEMU_CRYPTO_OK ||
-      femu_base64url_decode(femu_slice_from_bytes(d1 + 1, (size_t)(d2 - (d1 + 1))), call->arena, &pay_dec) != FEMU_CRYPTO_OK ||
-      femu_rtdb_json_read(pay_dec.ptr, pay_dec.len, NULL, call->arena, &pay_json) != FEMU_RTDB_JSON_READ_OK ||
-      pay_json.json->kind != FEMU_RTDB_JSON_OBJECT) {
+  femu_slice_t pay_dec = {0};
+  femu_rtdb_token_result_t pr = rtdb_jwt_part_decode(
+      femu_slice_from_bytes(d1 + 1, (size_t)(d2 - (d1 + 1))), call->arena, &pay_dec);
+  if (pr == FEMU_RTDB_TOKEN_RESOURCE_FAILURE) {
+    ws->failed = true;
+    return;
+  }
+  femu_rtdb_json_read_t pay_json;
+  femu_rtdb_json_read_err_t pe =
+      pr == FEMU_RTDB_TOKEN_VALID ? femu_rtdb_json_read(pay_dec.ptr, pay_dec.len, NULL, call->arena, &pay_json)
+                                  : FEMU_RTDB_JSON_READ_SYNTAX;
+  if (pe == FEMU_RTDB_JSON_READ_OOM) {
+    ws->failed = true;
+    return;
+  }
+  if (pe != FEMU_RTDB_JSON_READ_OK || pay_json.json->kind != FEMU_RTDB_JSON_OBJECT) {
     ws_error(ws, r, "invalid_token", "Could not parse token.");
     return;
   }
-  if (femu_rtdb_json_read(hdr_dec.ptr, hdr_dec.len, NULL, call->arena, &hdr_json) == FEMU_RTDB_JSON_READ_OK &&
-      hdr_json.json->kind == FEMU_RTDB_JSON_OBJECT && ws_is(ws_get(hdr_json.json, "alg"), "none")) {
-    ws_error(ws, r, "invalid_token", "Unsupported jwt algorithm: none");
+  /* Header decoding is best-effort (reference realtime.rs:1188): only an explicit `"alg":"none"` is refused. */
+  femu_slice_t hdr_dec = {0};
+  femu_rtdb_token_result_t hr = rtdb_jwt_part_decode(
+      femu_slice_from_bytes(raw.ptr, (size_t)(d1 - raw.ptr)), call->arena, &hdr_dec);
+  if (hr == FEMU_RTDB_TOKEN_RESOURCE_FAILURE) {
+    ws->failed = true;
     return;
+  }
+  femu_rtdb_json_read_t hdr_json;
+  if (hr == FEMU_RTDB_TOKEN_VALID) {
+    femu_rtdb_json_read_err_t he = femu_rtdb_json_read(hdr_dec.ptr, hdr_dec.len, NULL, call->arena, &hdr_json);
+    if (he == FEMU_RTDB_JSON_READ_OOM) {
+      ws->failed = true;
+      return;
+    }
+    if (he == FEMU_RTDB_JSON_READ_OK && hdr_json.json->kind == FEMU_RTDB_JSON_OBJECT &&
+        ws_is(ws_get(hdr_json.json, "alg"), "none")) {
+      ws_error(ws, r, "invalid_token", "Unsupported jwt algorithm: none");
+      return;
+    }
   }
   ws_answer(ws, r, "ok", &ws_ok);
 }
@@ -1197,6 +1292,33 @@ static void ws_apply_pending(ws_t *ws, rest_call_t *call) {
     members[count++] = (femu_rtdb_member_t){p->path.text, p->path.len, read.json};
   }
   if (count) {
+    /* Reorder any sibling group whose parent ever reached >= 5 children into Scala HashMap order
+     * (covering both >= 5 children and cancel-from-5-to-2..4; on_disconnect.rs:30-78). */
+    size_t *idxs = femu_arena_calloc(call->arena, count, sizeof(*idxs));
+    femu_slice_t *skeys = femu_arena_calloc(call->arena, count, sizeof(*skeys));
+    size_t *ord = femu_arena_calloc(call->arena, count, sizeof(*ord));
+    femu_rtdb_member_t *tmp = femu_arena_calloc(call->arena, count, sizeof(*tmp));
+    if (!idxs || !skeys || !ord || !tmp) return;
+    for (ws_hashed_t *h = ws->hashed; h; h = h->next) {
+      size_t found = 0U;
+      for (size_t i = 0U; i < count; i++) {
+        ws_path_t mp;
+        if (femu_rtdb_path_parse(members[i].key, members[i].key_len, &ws->db->options.core.limits, &mp) != FEMU_RTDB_OK) continue;
+        if (mp.depth == h->path.depth + 1U && femu_rtdb_path_contains(&h->path, &mp)) {
+          const uint8_t *kptr = NULL;
+          size_t klen = 0U;
+          if (femu_rtdb_path_key(&mp, h->path.depth, &kptr, &klen)) {
+            idxs[found] = i;
+            skeys[found] = femu_slice_from_bytes(members[i].key + (size_t)(kptr - mp.text), klen);
+            found++;
+          }
+        }
+      }
+      if (found >= 2U && rtdb_scala_hash_order(skeys, found, ord)) {
+        for (size_t k = 0U; k < found; k++) tmp[k] = members[idxs[ord[k]]];
+        for (size_t k = 0U; k < found; k++) members[idxs[k]] = tmp[k];
+      }
+    }
     femu_rtdb_json_key_at_t *keys = femu_arena_calloc(call->arena, count, sizeof(*keys));
     if (!keys) return;
     for (size_t i = 0; i < count; i++) {
@@ -1207,7 +1329,9 @@ static void ws_apply_pending(ws_t *ws, rest_call_t *call) {
     femu_rtdb_body_t body = {.json = &update, .order = keys, .order_count = count};
     femu_rtdb_response_t response = {0};
     call->response = &response;
+    call->preserve_patch_order = true;
     handle_patch(call, &body);
+    call->preserve_patch_order = false;
     femu_rtdb_response_free(&response);
   }
 }
@@ -1234,6 +1358,7 @@ void femu_rtdb_ws_disconnect(ws_t *ws, int64_t now, const femu_rtdb_rest_observe
     femu_arena_destroy(&arena);
   }
   ws_pending_free(ws->pending);
+  ws_hashed_free(ws->hashed);
   femu_rtdb_text_free(&ws->joined);
   femu_arena_destroy(&ws->identity);
   femu_rtdb_text_free(&ws->host);
