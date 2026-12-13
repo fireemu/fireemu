@@ -370,7 +370,7 @@ static void wc_listen_apply(wc_server_state_t *st, femu_wc_hub_t *hub, femu_wc_s
     (void)femu_services_listen_stream_sync(&st->srv->services, listen->stream, now, arena, &code, &message, &framed, &len);
   }
   if (code == FEMU_GRPC_OK &&
-      !wc_send_listen_frames(hub, s, framed, len, st->srv->services.profile.enforce_limits, arena, now_ms)) {
+      !wc_send_listen_frames(hub, s, framed, len, st->srv->services.profile.kind == FEMU_PROFILE_STRICT, arena, now_ms)) {
     code = FEMU_GRPC_RESOURCE_EXHAUSTED;
     message = "Could not encode Listen response";
   }
@@ -450,7 +450,7 @@ static femu_wc_hub_t *hub_of(femu_server_t *srv) {
   if (st == NULL) return NULL;
   st->srv = srv;
   femu_wc_stream_ops_t streams = {wc_listen_deliver, wc_listen_closed, st};
-  st->hub = femu_wc_hub_create(srv->services.profile.enforce_limits, on_send, st, NULL, NULL, &streams);
+  st->hub = femu_wc_hub_create(srv->services.profile.kind == FEMU_PROFILE_STRICT, on_send, st, NULL, NULL, &streams);
   if (st->hub == NULL) {
     free(st);
     return NULL;
@@ -473,7 +473,7 @@ bool femu_fs_webchannel_is_head(const uint8_t *buf, size_t len) {
 }
 
 size_t femu_fs_webchannel_max_body(femu_server_t *srv) {
-  return srv->services.profile.enforce_limits ? FEMU_WC_MAX_FORM_BYTES_STRICT : FEMU_WC_MAX_FORM_BYTES_EMULATOR;
+  return srv->services.profile.kind == FEMU_PROFILE_STRICT ? FEMU_WC_MAX_FORM_BYTES_STRICT : FEMU_WC_MAX_FORM_BYTES_EMULATOR;
 }
 
 bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {

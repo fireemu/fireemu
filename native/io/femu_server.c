@@ -2528,7 +2528,7 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   femu_slice_t tframe;
   femu_http_header_t header;
   size_t count = grpc_appcheck_denial_header(st, t_status, &header);
-  bool production = srv->services.profile.kind == FEMU_PROFILE_STRICT || srv->services.profile.enforce_limits;
+  bool production = srv->services.profile.kind == FEMU_PROFILE_STRICT;
   bool empty_write = t_status == FEMU_GRPC_INVALID_ARGUMENT && st->write_state != NULL &&
                      femu_services_write_terminal(st->write_state) == FEMU_WRITE_TERMINAL_EMPTY_OPERATION;
   bool transaction_too_big = t_status == FEMU_GRPC_INVALID_ARGUMENT &&
@@ -2592,8 +2592,7 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
   femu_arena_reset_state(&srv->scratch_arena);
   femu_slice_t frames;
   femu_slice_t message = femu_slice_from_bytes((const uint8_t *)msg_copy, msg_len);
-  bool production_scope = c->product_port == 0U &&
-                          (srv->services.profile.kind == FEMU_PROFILE_STRICT || srv->services.profile.enforce_limits);
+  bool production_scope = c->product_port == 0U && srv->services.profile.kind == FEMU_PROFILE_STRICT;
   bool sent;
   if (production_scope) {
     femu_slice_t initial;

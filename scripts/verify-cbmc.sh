@@ -237,6 +237,7 @@ harness verification/cbmc/verify_wc_target_order.c proof_wc_target_order 0 "" "-
 harness verification/cbmc/verify_stream_epoch.c proof_stream_epoch 0 "" ""
 harness verification/cbmc/verify_auth_totp.c proof_auth_totp 0 "" ""
 harness verification/cbmc/verify_firestore_location.c proof_firestore_location 0 "" ""
+harness verification/cbmc/verify_fs_query_limits.c proof_fs_query_limits 0 "" ""
 harness verification/cbmc/verify_auth_quota.c proof_auth_quota 0 "" ""
 harness verification/cbmc/verify_auth_blocking.c proof_auth_blocking 0 "" ""
 harness verification/cbmc/verify_functions_task_run_now.c proof_functions_task_run_now 0 "" "--object-bits 12 --unwind 6 --drop-unused-functions --slice-formula"

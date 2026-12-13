@@ -583,6 +583,13 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     copy[location->u.str_val.len] = '\0';
     c->cfg->profile.firestore_location = femu_slice_from_bytes(copy, location->u.str_val.len);
   }
+  const femu_json_val_t *enforce_limits = member(fs, "enforceLimits");
+  if (enforce_limits != NULL) {
+    if (enforce_limits->kind != FEMU_JSON_BOOL) {
+      return cfg_fail(c, "firestore.enforceLimits must be a boolean, found %s", kind_phrase(enforce_limits));
+    }
+    c->cfg->profile.enforce_limits = enforce_limits->u.bool_val;
+  }
   /* `firestore.missingIndexes` (reference `config.rs` 6548): `refuse` requires the strict profile. */
   const femu_json_val_t *missing = member(fs, "missingIndexes");
   if (missing != NULL) {
@@ -615,6 +622,7 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     if (femu_slice_eq(key, femu_slice_from_cstr("databaseCreateTime"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("deletedDatabaseIdCooldownSeconds"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("edition"))) continue;
+    if (femu_slice_eq(key, femu_slice_from_cstr("enforceLimits"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("indexFile"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("listenStreamLifetime"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("location"))) continue;
