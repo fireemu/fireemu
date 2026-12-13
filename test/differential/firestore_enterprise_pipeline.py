@@ -241,6 +241,12 @@ def case(binary, profile):
                         status, body = run(plans[row["Plan"]])
                         assert status == 200, (binary, row, status, body)
                         result["_".join(row.values())] = body
+                for name, n in [("a", 2), ("b", 1), ("aa", 4), ("z", 3)]:
+                    doc = sorting.document(n)
+                    doc["fields"]["src"] = {"mapValue": {"fields": {"k": {"integerValue": str(n)}}}}
+                    code, _ = request(host, "PATCH", path + "/items/" + name, doc)
+                    assert code == 200, (binary, code)
+                result.update(sorting.projected_cases(run, profile, argument, badsort, table.with_name("enterprise-pipeline-projected.tsv")))
                 return result
             offsets = pathlib.Path(__file__).resolve().parents[2] / "verification/pict/enterprise-pipeline-offset.tsv"
             with offsets.open() as handle:

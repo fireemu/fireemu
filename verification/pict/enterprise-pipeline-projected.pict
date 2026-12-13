@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Direction: ascending, descending
+Path: child, parent, siblings, exact, missing, quoted
+Keys: one, two, badSecond, badThird
