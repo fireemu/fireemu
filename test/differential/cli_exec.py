@@ -3,9 +3,11 @@ import csv
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/cli-exec.tsv"
 AUTH = ["--only", "auth", "--auth-port", "0"]
@@ -14,8 +16,12 @@ DENY = ["--deny-inherited-emulator-env"]
 ALLOW = ["--allow-inherited-emulator-env", "FIRESTORE_EMULATOR_HOST"]
 
 
+def clean_env():
+    return {k: v for k, v in os.environ.items() if k != "FIREBASE_CONFIG" and "EMULATOR" not in k and not k.startswith("FIREEMU_")}
+
+
 def observe(binary, directory, args, extra, expected):
-    env = {k: v for k, v in os.environ.items() if "EMULATOR" not in k and not k.startswith("FIREEMU_")}
+    env = clean_env()
     result = subprocess.run([binary, *args], env={**env, **extra}, cwd=directory, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=45)
     assert result.returncode == expected, (binary, args, result.returncode, result.stderr)
@@ -23,9 +29,40 @@ def observe(binary, directory, args, extra, expected):
         return json.loads(result.stdout)
     if expected == 2 or (expected == 1 and DENY[0] in args):
         return result.stderr
-    if extra and ALLOW[0] not in args and "--plan" not in args and DENY[0] not in args:
+    if "FIRESTORE_EMULATOR_HOST" in extra and ALLOW[0] not in args and "--plan" not in args and DENY[0] not in args:
         assert "FIRESTORE_EMULATOR_HOST=old.invalid:42 is inherited" in result.stderr, result.stderr
     return result.stdout
+
+
+def stop_case(binary, directory, sig, repeat=False):
+    marker = Path(directory) / "started"
+    marker.unlink(missing_ok=True)
+    code = "import signal, time, pathlib; signal.signal(signal.SIGINT, signal.SIG_DFL); "
+    if repeat:
+        code += "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    code += "pathlib.Path('started').touch(); time.sleep(30)"
+    flags = [] if sig else ["--owner-stdin"]
+    with subprocess.Popen([str(Path(binary).resolve()), "exec", *AUTH, "--log-verbosity", "quiet",
+                           *flags, "--", sys.executable, "-c", code], cwd=directory, env=clean_env(),
+                          stdin=subprocess.PIPE) as proc:
+        try:
+            deadline = time.monotonic() + 15
+            while not marker.exists():
+                assert proc.poll() is None and time.monotonic() < deadline, binary
+                time.sleep(0.01)
+            if sig:
+                proc.send_signal(sig)
+            else:
+                proc.stdin.close()
+            if repeat:
+                time.sleep(0.65)
+                proc.send_signal(signal.SIGHUP)
+            expected = 129 if repeat else 143 if sig else 130
+            assert proc.wait(timeout=5) == expected, (binary, sig, proc.returncode)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=15)
 
 
 def main(native, rust, plans_only=False):
@@ -51,6 +88,24 @@ def main(native, rust, plans_only=False):
         config = Path(directory) / "test.json"
         config.write_text(json.dumps({"schemaVersion": 1, "profile": "emulator", "daemon": {"httpPort": 1234}}))
         compare(["exec", "--config", str(config), "--plan", "--json", "true"])
+        plan = ["exec", "--plan", "--json", *AUTH, "--import", "snapshot", "true"]
+        compare(plan, 1)
+        compare(["exec", "--plan", *AUTH, "--import", "./snapshot", "true"], 1)
+        compare(["exec", "--plan", "--json", *AUTH, "--import", "snapshot", "--export-on-exit", "--", "true"])
+        snapshot = Path(directory) / "snapshot"
+        snapshot.mkdir()
+        compare(plan)
+        (snapshot / "data").touch()
+        compare(plan, 1)
+        manifest = snapshot / "firebase-export-metadata.json"
+        manifest.write_text("{}")
+        compare(plan, 1)
+        manifest.write_text('{"version":"15.28.2","auth":{"path":"../outside"}}')
+        compare(plan, 1)
+        manifest.write_text('{"version":"15.28.2"}')
+        compare(plan)
+        compare(["exec", "--plan", "--json", *AUTH, "--clock-start", "2020-01-01T00:00:00Z",
+                 "--seed", "true", "--seed-ready-file", "seed.json", "--inspect-functions", "--", "true"])
         if plans_only:
             return
         with TABLE.open() as rows:
@@ -59,6 +114,18 @@ def main(native, rust, plans_only=False):
                                   "signal": ("kill -TERM $$", 143)}[row["Exit"]]
                 command = [script] if row["Form"] == "shell" else ["--", "/bin/sh", "-c", script]
                 compare([row["Alias"], "--log-verbosity", "quiet", *AUTH, *command], status)
+        config_args = ["exec", *AUTH, "--project", "demo-exec", "--log-verbosity", "quiet",
+                       "--", "printenv", "FIREBASE_CONFIG"]
+        assert json.loads(compare(config_args))["projectId"] == "demo-exec"
+        config.write_text(json.dumps({"schemaVersion": 1, "profile": "strict", "storage": {"defaultBucket": "firebasestorage.app"}}))
+        strict = compare(["exec", "--config", str(config), *config_args[1:]])
+        assert json.loads(strict)["storageBucket"] == "demo-exec.firebasestorage.app"
+        for value in ("", "existing.json"):
+            assert compare(config_args, env={"FIREBASE_CONFIG": value}) == value + "\n"
+        for binary in (rust, native):
+            for sig in (signal.SIGHUP, signal.SIGQUIT, None):
+                stop_case(binary, directory, sig)
+            stop_case(binary, directory, signal.SIGTERM, repeat=True)
         probe = """import os, sys
 e = os.environ
 assert e['FIRESTORE_EMULATOR_HOST'] == e['FIREBASE_FIRESTORE_EMULATOR_ADDRESS']
@@ -86,4 +153,6 @@ print(e['GCLOUD_PROJECT'], e['GOOGLE_CLOUD_PROJECT'], sys.argv[1])"""
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2], "--plans-only" in sys.argv[3:])
+    binaries = [arg for arg in sys.argv[1:] if arg != "--plans-only"]
+    main(*(binaries or ["build/femu_cli", Path.home() / "work/firebase-emulator/target/debug/fireemu"]),
+         plans_only="--plans-only" in sys.argv[1:])

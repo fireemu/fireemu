@@ -10,6 +10,9 @@
 #include "femu_profile.h"
 #include "femu_json.h"
 #include "femu_product_registry.h"
+#include "femu_storage_config.h"
+#include <dirent.h>
+#include <poll.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <strings.h>
@@ -47,17 +50,18 @@ typedef struct {
   char **up, **command, *script, *ready, *project, *only, *functions;
   int count, allowed_count;
   char **allow_list;
-  const char *config, *firebase, *import_dir;
+  const char *config, *firebase, *import_dir, *export_dir;
   char *canonical, *firebase_path;
   char description[4096], id[FEMU_MAX_PROJECT_DB_ID_BYTES + 1], source[1200];
   femu_config_t cfg;
   femu_firebase_json_t *fb;
   char numeric[DATACONNECT][6];
-  bool plan, json, deny, quiet, no_discovery, ui;
+  bool owner_stdin, plan, json, deny, quiet, no_discovery, ui;
   bool allowed[ROUTES], started[DATACONNECT + 1];
   const char *port[DATACONNECT], *reason[DATACONNECT], *note[DATACONNECT];
   char address[DATACONNECT][64];
   char *values[ROUTES], *display[ROUTES], *warnings[ROUTES];
+  char *resolved, *import_error;
   char denial[2048];
 } execution;
 
@@ -97,9 +101,14 @@ static int parse(execution *x, int argc, char **argv) {
       }
       x->allowed[j] = true;
       x->allow_list[x->allowed_count++] = argv[i];
-    } else if (!strcmp(arg, "--no-config-discovery") || !strcmp(arg, "--owner-stdin")) {
-      if (!strcmp(arg, "--no-config-discovery")) x->no_discovery = true;
+    } else if (!strcmp(arg, "--owner-stdin")) {
+      x->owner_stdin = true;
+    } else if (!strcmp(arg, "--no-config-discovery")) {
+      x->no_discovery = true;
       x->up[x->count++] = arg;
+    } else if (!strcmp(arg, "--inspect-functions")) {
+      x->up[x->count++] = arg;
+      if (i + 1 < end && argv[i + 1][0] != '-') x->up[x->count++] = argv[++i];
     } else {
       char *original = arg;
       if (!strcmp(arg, "-P")) arg = "--project";
@@ -109,6 +118,7 @@ static int parse(execution *x, int argc, char **argv) {
       if (service == DATACONNECT && strcmp(arg, "--project") && strcmp(arg, "--only") &&
           strcmp(arg, "--config") && strcmp(arg, "--firebase-json") && strcmp(arg, "--ready-file") &&
           strcmp(arg, "--functions") && strcmp(arg, "--log-verbosity") && strcmp(arg, "--import") &&
+          strcmp(arg, "--clock-start") && strcmp(arg, "--seed") && strcmp(arg, "--seed-ready-file") &&
           strcmp(arg, "--export-on-exit")) {
         fprintf(stderr, "error: unknown argument %s\n", arg);
         return 2;
@@ -152,6 +162,7 @@ static int parse(execution *x, int argc, char **argv) {
       else if (!strcmp(arg, "--functions")) x->functions = value;
       else if (!strcmp(arg, "--config")) x->config = value;
       else if (!strcmp(arg, "--firebase-json")) x->firebase = value;
+      else if (!strcmp(arg, "--export-on-exit")) x->export_dir = value;
       else if (!strcmp(arg, "--import")) x->import_dir = value;
       else if (!strcmp(arg, "--log-verbosity")) {
         x->quiet = !strcasecmp(value, "quiet") || !strcasecmp(value, "silent");
@@ -167,6 +178,7 @@ static int parse(execution *x, int argc, char **argv) {
   }
   if (export_import && !x->import_dir)
     return usage("--export-on-exit must be used with --import, or be given a directory of its own");
+  if (export_import) x->export_dir = x->import_dir;
   if (x->json && !x->plan) return usage("--json prints the plan, so it needs --plan");
   if (!x->command && !x->script) return usage("exec needs a positional shell script or `-- <command...>`");
   if (x->command && x->script) return usage("exec cannot combine a positional shell script with `-- <command...>`");
@@ -414,16 +426,55 @@ static bool classify(execution *x) {
   return true;
 }
 
-static volatile sig_atomic_t pending;
+static volatile sig_atomic_t pending, forced, first_sec, first_nsec;
 static const int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
 
-static void notify(int sig) { pending = sig; }
+/* All stop signals are masked together while recording the arrival time. */
+static void notify(int sig) {
+  int saved = errno;
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  if (!pending) {
+    first_sec = (sig_atomic_t)now.tv_sec;
+    first_nsec = (sig_atomic_t)now.tv_nsec;
+    pending = sig;
+  } else if (!forced && (now.tv_sec - first_sec) * 1000000000LL + now.tv_nsec - first_nsec >= 500000000LL) {
+    forced = sig;
+  }
+  errno = saved;
+}
 
-static void handlers(void (*handler)(int)) {
+static bool handlers(void (*handler)(int)) {
   struct sigaction action = {0};
-  sigemptyset(&action.sa_mask);
+  sigfillset(&action.sa_mask);
   action.sa_handler = handler;
-  for (size_t i = 0; i < sizeof(signals)/sizeof(*signals); ++i) sigaction(signals[i], &action, NULL);
+  for (size_t i = 0; i < sizeof(signals)/sizeof(*signals); ++i) {
+    if (sigaction(signals[i], &action, NULL)) {
+      perror("error: sigaction");
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool owner_closed(const execution *x) {
+  if (!x->owner_stdin) return false;
+  struct pollfd fd = {STDIN_FILENO, POLLIN, 0};
+  int result = poll(&fd, 1, 0);
+  if (result < 0) return errno != EINTR;
+  if (fd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+  if (!(fd.revents & POLLIN)) return false;
+  char bytes[512];
+  ssize_t n = read(STDIN_FILENO, bytes, sizeof(bytes));
+  return n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN);
+}
+
+static void child_setup(bool group) {
+  if (group && setpgid(0, 0)) {
+    perror("error: setpgid");
+    _exit(1);
+  }
+  if (!handlers(SIG_DFL)) _exit(1);
 }
 
 static int status_code(int status) {
@@ -458,6 +509,25 @@ static bool install(const char *name, const femu_json_val_t *value, const char *
   return ok;
 }
 
+static bool firebase_config(const execution *x, femu_arena_t *arena) {
+  if (getenv("FIREBASE_CONFIG")) return true;
+  const char *project = getenv("GCLOUD_PROJECT");
+  femu_json_val_t id = {.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr(project)};
+  femu_slice_t quoted;
+  if (femu_json_write(&id, arena, &quoted) != FEMU_JSON_OK || quoted.len < 2) return false;
+  const char *bucket = x->cfg.profile.kind == FEMU_PROFILE_STRICT &&
+    femu_storage_settings_default_buckets(x->cfg.storage_settings) == FEMU_STORAGE_DEFAULT_BUCKETS_FIREBASESTORAGE_APP
+    ? "firebasestorage.app" : "appspot.com";
+  const char *escaped = (const char *)quoted.ptr + 1;
+  int n = (int)quoted.len - 2;
+  char *json = NULL;
+  if (asprintf(&json, "{\"databaseURL\":\"https://%.*s-default-rtdb.firebaseio.com\",\"projectId\":\"%.*s\",\"storageBucket\":\"%.*s.%s\"}",
+               n, escaped, n, escaped, n, escaped, bucket) < 0) return false;
+  bool ok = setenv("FIREBASE_CONFIG", json, 0) == 0;
+  free(json);
+  return ok;
+}
+
 static bool prepare(const execution *x, femu_slice_t bytes, femu_ready_file_t *published) {
   femu_arena_t arena;
   femu_json_val_t doc;
@@ -468,7 +538,7 @@ static bool prepare(const execution *x, femu_slice_t bytes, femu_ready_file_t *p
        install("FIREEMU_CONTROL_TOKEN", field(&doc, "controlToken"), "") &&
        install("FIREEMU_CONTROL_URL", field(&doc, "controlUrl"), "/v1/") &&
        install("GCLOUD_PROJECT", field(env, "GCLOUD_PROJECT"), "") &&
-       install("GOOGLE_CLOUD_PROJECT", field(env, "GOOGLE_CLOUD_PROJECT"), "");
+       install("GOOGLE_CLOUD_PROJECT", field(env, "GOOGLE_CLOUD_PROJECT"), "") && firebase_config(x, &arena);
   for (size_t i = 0; ok && i < ROUTES; ++i) {
     const femu_json_val_t *v = field(env, routes[i].key);
     if (v) ok = install(routes[i].key, v, "");
@@ -488,11 +558,10 @@ static bool prepare(const execution *x, femu_slice_t bytes, femu_ready_file_t *p
 static int run_child(const execution *x, int owner, pid_t *daemon) {
   bool group = !isatty(STDIN_FILENO);
   pid_t child = fork();
-  if (child < 0) return 1;
+  if (child < 0) { perror("error: fork command"); return 1; }
   if (!child) {
     close(owner);
-    if (group) setpgid(0, 0);
-    handlers(SIG_DFL);
+    child_setup(group);
     char *shell[] = {"/bin/sh", "-c", x->script, NULL};
     char **args = x->command ? x->command : shell;
     execvp(args[0], args);
@@ -500,7 +569,12 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
     fprintf(stderr, "error: cannot start %s: %s (os error %d)\n", args[0], strerror(error), error);
     _exit(1);
   }
-  if (group) setpgid(child, child);
+  if (group && setpgid(child, child) && errno != EACCES && errno != ESRCH) {
+    perror("error: setpgid command");
+    kill(child, SIGKILL);
+    collect(child, NULL, 0);
+    return 1;
+  }
   pid_t target = group ? -child : child;
   int status;
   struct timespec until = {0};
@@ -510,12 +584,16 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
     if (result == child) break;
     if (*daemon > 0 && collect(*daemon, &status, WNOHANG) != 0) {
       *daemon = -1;
-      pending = SIGINT;
     }
-    if (pending) {
-      int sig = pending;
-      pending = 0;
-      kill(target, sig);
+    if (forced) {
+      kill(target, SIGKILL);
+      if (*daemon > 0) kill(*daemon, SIGKILL);
+      if (collect(child, &status, 0) < 0) return 1;
+      break;
+    }
+    if (!until.tv_sec && (pending || *daemon < 0 || owner_closed(x))) {
+      int sig = pending && pending != SIGINT ? SIGTERM : SIGINT;
+      if (group || sig != SIGINT) kill(target, sig);
       clock_gettime(CLOCK_MONOTONIC, &until);
       until.tv_sec += 10;
     }
@@ -535,6 +613,7 @@ static int supervise(execution *x) {
   char directory[] = "/tmp/femu-exec-XXXXXX", path[128];
   int owner[2], status, rc = 1;
   femu_ready_file_t published = {0};
+  if (!handlers(notify)) return 1;
   if (!mkdtemp(directory)) {
     perror("error: cannot create exec directory");
     return 1;
@@ -544,32 +623,34 @@ static int supervise(execution *x) {
   x->up[x->count++] = "--ready-file";
   x->up[x->count++] = path;
   if (pipe(owner)) {
+    perror("error: pipe");
     rmdir(directory);
     return 1;
   }
-  handlers(notify);
   pid_t daemon = fork();
+  if (daemon < 0) perror("error: fork up");
   if (!daemon) {
-    setpgid(0, 0);
+    child_setup(true);
     close(owner[1]);
-    if (dup2(owner[0], STDIN_FILENO) < 0) _exit(1);
+    if (dup2(owner[0], STDIN_FILENO) < 0) { perror("error: dup2"); _exit(1); }
     if (owner[0] != STDIN_FILENO) close(owner[0]);
-    handlers(SIG_DFL);
     execvp(x->up[0], x->up);
     perror("cannot start up");
     _exit(1);
   }
   close(owner[0]);
   while (daemon > 0 && !pending) {
+    if (owner_closed(x)) { rc = 0; break; }
     pid_t result = collect(daemon, &status, WNOHANG);
     if (result != 0) {
+      fprintf(stderr, "error: up stopped before ready.json was available\n");
       if (result > 0 && status_code(status)) rc = status_code(status);
       daemon = -1;
       break;
     }
     FILE *ready = fopen(path, "rb");
     if (!ready) {
-      if (errno != ENOENT) break;
+      if (errno != ENOENT) { perror("error: open ready.json"); break; }
       pause_poll();
       continue;
     }
@@ -577,15 +658,32 @@ static int supervise(execution *x) {
     size_t n = fread(data, 1, sizeof(data), ready);
     bool complete = feof(ready) && !ferror(ready);
     fclose(ready);
-    if (complete && prepare(x, femu_slice_from_bytes(data, n), &published) && !pending)
+    if (!complete) fprintf(stderr, "error: cannot read complete ready.json\n");
+    else if (!prepare(x, femu_slice_from_bytes(data, n), &published))
+      fprintf(stderr, "error: cannot parse ready.json or install command environment\n");
+    else if (pending) break;
+    else if (owner_closed(x)) rc = 0;
+    else {
       rc = run_child(x, owner[1], &daemon);
+      goto shutdown;
+    }
     break;
   }
   if (pending) rc = (int)femu_exec_status(0, (uint8_t)pending);
+shutdown:
   femu_ready_file_withdraw(&published);
   /* EOF is the graceful shutdown request. Wait for export before returning. */
   close(owner[1]);
-  if (daemon > 0 && (collect(daemon, &status, 0) < 0 || status_code(status)) && !rc) rc = 1;
+  while (daemon > 0) {
+    if (forced) kill(daemon, SIGKILL);
+    pid_t result = collect(daemon, &status, WNOHANG);
+    if (result != 0) {
+      if ((result < 0 || status_code(status)) && !rc) rc = 1;
+      break;
+    }
+    pause_poll();
+  }
+  if (forced) rc = (int)femu_exec_status(0, (uint8_t)forced);
   unlink(path);
   rmdir(directory);
   return rc;
@@ -777,6 +875,135 @@ static void environment(writer *w, const execution *x) {
   } else printf("  inherited emulator variables of services this run does not start: %s\n", policy);
 }
 
+static bool outside_export(femu_slice_t path) {
+  if (path.len && path.ptr[0] == '/') return true;
+  for (size_t i = 0; i + 1 < path.len; ++i)
+    if ((!i || path.ptr[i - 1] == '/') && path.ptr[i] == '.' && path.ptr[i + 1] == '.' &&
+        (i + 2 == path.len || path.ptr[i + 2] == '/')) return true;
+  return false;
+}
+
+static const char *section_problem(const femu_json_val_t *section, const char *name, char *detail, size_t cap) {
+  const char *why = NULL;
+  if (section->kind != FEMU_JSON_OBJECT) why = "is not an object";
+  else {
+    const femu_json_val_t *path = field(section, "path"), *meta = field(section, "metadata_file");
+    if (!path || path->kind != FEMU_JSON_STRING) why = "has no string \"path\"";
+    else if (meta && meta->kind != FEMU_JSON_STRING) why = "has a non-string \"metadata_file\"";
+    else {
+      bool bad_path = !path->u.str_val.len || outside_export(path->u.str_val);
+      if (!bad_path && (!meta || !outside_export(meta->u.str_val))) return NULL;
+      femu_slice_t value = (bad_path ? path : meta)->u.str_val;
+      snprintf(detail, cap, "the %s section of the export manifest names the %s \"%.*s\", which is not inside the export directory",
+               name, bad_path ? "path" : "metadata file", (int)value.len, (const char *)value.ptr);
+      return detail;
+    }
+  }
+  snprintf(detail, cap, "the %s section of the export manifest %s", name, why);
+  return detail;
+}
+
+static const char *manifest_problem(femu_slice_t data, femu_arena_t *arena, char *detail, size_t cap) {
+  femu_json_val_t doc;
+  if (femu_json_parse(data, arena, &doc) != FEMU_JSON_OK) return "invalid export manifest JSON";
+  if (doc.kind != FEMU_JSON_OBJECT) return "the export manifest is not a JSON object";
+  const femu_json_val_t *version = field(&doc, "version");
+  if (!version || version->kind != FEMU_JSON_STRING) return "the export manifest has no string \"version\"";
+  const char *products[] = {"firestore", "auth", "storage", "database", "dataconnect", "fireemu", NULL};
+  for (size_t i = 0; products[i]; ++i) {
+    const char *name = products[i];
+    const femu_json_val_t *section = field(&doc, name);
+    if (!section) continue;
+    if (strcmp(name, "fireemu")) {
+      const char *problem = section_problem(section, name, detail, cap);
+      if (problem) return problem;
+      if (!strcmp(name, "dataconnect")) return "the export carries a dataconnect (SQL Connect) section, which fireemu cannot import (SQL Connect is deferred), so importing the rest would start a suite holding less state than the artifact records";
+      continue;
+    }
+    if (section->kind != FEMU_JSON_OBJECT) return "the fireemu section of the export manifest is not an object";
+    const femu_json_val_t *dbs = field(section, "firestoreDatabases");
+    if (!dbs || dbs->kind != FEMU_JSON_ARRAY) continue;
+    for (size_t j = 0; j < dbs->u.array_val.count; ++j) {
+      const femu_json_val_t *item = &dbs->u.array_val.items[j];
+      const femu_json_val_t *db = item->kind == FEMU_JSON_OBJECT ? field(item, "database") : NULL;
+      if (!db || db->kind != FEMU_JSON_STRING) return "a fireemu.firestoreDatabases entry has no string \"database\"";
+      if (!db->u.str_val.len || femu_slice_eq(db->u.str_val, femu_slice_from_cstr("(default)")))
+        return "the default database belongs in the official firestore section";
+      const char *problem = section_problem(item, "firestore", detail, cap);
+      if (problem) return problem;
+    }
+  }
+  return NULL;
+}
+
+static bool check_import(execution *x, const char *cwd) {
+  const char *dir = x->import_dir;
+  if (!dir) return true;
+  if (!cwd) return false;
+  x->resolved = !strcmp(dir, ".") ? strdup(cwd) : absolute_path(dir);
+  if (!x->resolved) return false;
+  struct stat st;
+  if (lstat(dir, &st)) {
+    int e = errno;
+    if (e == ENOENT && x->export_dir) {
+      char *dest = absolute_path(x->export_dir);
+      if (!dest) return false;
+      bool same = !strcmp(x->resolved, dest);
+      free(dest);
+      if (same) return true;
+    }
+    return asprintf(&x->import_error, "import: %s: cannot inspect it: %s (os error %d)", dir, strerror(e), e) >= 0;
+  }
+  if (!S_ISDIR(st.st_mode))
+    return asprintf(&x->import_error, "import: %s: %s", dir, S_ISLNK(st.st_mode) ?
+                    "it is a symlink, which an import never follows" : "it is not a directory") >= 0;
+  int root = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  DIR *entries = root < 0 ? NULL : fdopendir(root);
+  if (!entries) {
+    int e = errno;
+    if (root >= 0) close(root);
+    return asprintf(&x->import_error, "import: %s: cannot open it: %s (os error %d)", dir, strerror(e), e) >= 0;
+  }
+  struct dirent *entry;
+  errno = 0;
+  while ((entry = readdir(entries)) && (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))) {}
+  if (!entry && !errno) {
+    closedir(entries);
+    return true;
+  }
+  const char *file = "firebase-export-metadata.json";
+  int fd = openat(root, file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  int e = errno;
+  closedir(entries);
+  char detail[256];
+  const char *why = NULL;
+  if (fd < 0) {
+    snprintf(detail, sizeof(detail), "cannot read it without following links: %s (os error %d)", strerror(e), e);
+    why = detail;
+  } else {
+    FILE *stream = fdopen(fd, "rb");
+    if (!stream) { close(fd); return false; }
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) why = "the manifest is not a regular file";
+    else {
+      size_t cap = 4U * 1024U * 1024U + 1;
+      uint8_t *data = malloc(cap);
+      femu_arena_t arena;
+      if (!data || !femu_arena_init(&arena, 8 * cap)) {
+        free(data);
+        fclose(stream);
+        return false;
+      }
+      size_t n = fread(data, 1, cap, stream);
+      why = ferror(stream) ? "cannot read the export manifest" : n == cap ? "the export manifest exceeds 4 MiB" :
+        manifest_problem(femu_slice_from_bytes(data, n), &arena, detail, sizeof(detail));
+      femu_arena_destroy(&arena);
+      free(data);
+    }
+    fclose(stream);
+  }
+  return !why || asprintf(&x->import_error, "import: %s%s%s: %s", dir, *dir && dir[strlen(dir)-1] == '/' ? "" : "/", file, why) >= 0;
+}
+
 static void plan_json(const execution *x, const char *cwd) {
   writer output = {0, true}, *w = &output;
   begin(w, NULL, '{');
@@ -801,6 +1028,7 @@ static void plan_json(const execution *x, const char *cwd) {
   end(w, ']');
   environment(w, x);
   begin(w, "errors", '[');
+  if (x->import_error) string(w, NULL, x->import_error);
   if (*x->denial) string(w, NULL, x->denial);
   end(w, ']');
   begin(w, "exec", '{');
@@ -819,6 +1047,16 @@ static void plan_json(const execution *x, const char *cwd) {
   overrides(w, x);
   end(w, ']');
   begin(w, "paths", '[');
+  if (x->import_dir) {
+    begin(w, NULL, '{');
+    string(w, "base", "working directory");
+    string(w, "baseDirectory", cwd);
+    string(w, "error", x->import_error);
+    string(w, "resolved", x->resolved);
+    string(w, "setting", "import");
+    string(w, "written", x->import_dir);
+    end(w, '}');
+  }
   end(w, ']');
   item(w, "planVersion");
   putchar('1');
@@ -880,6 +1118,11 @@ static void plan_text(const execution *x, const char *cwd) {
     putchar('\n');
   }
   environment(NULL, x);
+  if (x->import_dir) {
+    puts("\npaths (resolved as the run opens them)");
+    printf("  import: %s (written %s, relative to the working directory %s)\n", x->resolved, x->import_dir, cwd);
+    if (x->import_error) printf("      error: %s\n", x->import_error);
+  }
   puts("\ndevelopment defaults in effect (productionExact switches the relaxed ones to production's value)");
   for (int i = 0; i < FEMU_DEVDEF_COUNT; ++i) {
     char scratch[16];
@@ -888,6 +1131,7 @@ static void plan_text(const execution *x, const char *cwd) {
            source, !strcmp(source, "default") && !x->cfg.profile.production_exact ? " relaxed" : "");
   }
   for (size_t i = 0; i < ROUTES; ++i) if (x->warnings[i]) printf("\nwarning: %s\n", x->warnings[i]);
+  if (x->import_error) printf("\nerror: %s\n", x->import_error);
   if (*x->denial) printf("\nerror: %s\n", x->denial);
   puts("\nNo port was probed and nothing was started; the run binds its ports when it starts.");
 }
@@ -898,15 +1142,21 @@ static int execute(execution *x) {
   if (!resolve(x) || !classify(x)) return 1;
   if (x->plan) {
     char *cwd = getcwd(NULL, 0);
+    if (!check_import(x, cwd)) {
+      perror("error: cannot inspect import");
+      free(cwd);
+      return 1;
+    }
     if (x->json) plan_json(x, cwd);
     else plan_text(x, cwd);
     free(cwd);
+    if (x->import_error) fprintf(stderr, "error: %s\n", x->import_error);
   }
   if (*x->denial) {
     fprintf(stderr, "error: %s\n", x->denial);
     return 1;
   }
-  if (x->plan) return 0;
+  if (x->plan) return x->import_error ? 1 : 0;
   if (!x->quiet)
     for (size_t i = 0; i < ROUTES; ++i) if (x->warnings[i]) fprintf(stderr, "warning: %s\n", x->warnings[i]);
   return supervise(x);
@@ -925,6 +1175,8 @@ int femu_cli_exec(int argc, char **argv) {
     free(x.warnings[i]);
   }
   femu_config_destroy(&x.cfg);
+  free(x.resolved);
+  free(x.import_error);
   free(x.fb);
   free(x.canonical);
   free(x.firebase_path);
