@@ -1,5 +1,4 @@
 #include "femu_firebase_json.h"
-#include "femu_functions_discovery.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -503,10 +502,8 @@ static bool fbj_functions(fbj_ctx_t *c, const femu_json_val_t *section) {
       return fbj_fail(c, "firebase.json: %s.runtime must be a runtime name", label);
     memcpy(c->out->functions_runtime, runtime->u.str_val.ptr, runtime->u.str_val.len);
     c->out->functions_runtime[runtime->u.str_val.len] = 0;
-    if (strlen(c->out->functions_runtime) != runtime->u.str_val.len ||
-        !femu_functions_runtime_supported(c->out->functions_runtime))
-      return fbj_fail(c, "firebase.json: %s declares unsupported runtime %s; expected nodejs<major> or python310 to python314",
-                      label, c->out->functions_runtime);
+    if (strlen(c->out->functions_runtime) != runtime->u.str_val.len)
+      return fbj_fail(c, "firebase.json: %s.runtime must be a runtime name", label);
   }
   const femu_json_val_t *ignore = fbj_member(chosen, "ignore");
   if (ignore) {

@@ -93,10 +93,16 @@ static bool run_probe(const char *source, const char *python, const char *displa
   failure[1] = -1;
   setpgid(child, child);
   for (;;) {
-    pid_t rc = waitpid(child, status, WNOHANG);
-    if (rc == child) {
+    siginfo_t info = {0};
+    int rc = waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT);
+    if (rc == 0 && info.si_pid == child) {
       /* The interpreter can exit while a descendant still holds the capture files. */
       kill(-child, SIGKILL);
+      pid_t reaped;
+      do {
+        reaped = waitpid(child, status, 0);
+      } while (reaped < 0 && errno == EINTR);
+      if (reaped != child) break;
       int code;
       if (WIFEXITED(*status) && WEXITSTATUS(*status) == 127 && read(failure[0], &code, sizeof code) == sizeof code)
         snprintf(error, cap, "cannot run %s: %s (os error %d)", display, strerror(code), code);

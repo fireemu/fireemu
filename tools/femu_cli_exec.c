@@ -1232,6 +1232,10 @@ static void plan_text(const execution *x, const char *cwd) {
 
 static bool check_functions(execution *x) {
   const char *runtime = x->fb->functions_runtime;
+  if (!femu_functions_runtime_supported(runtime)) {
+    fprintf(stderr, "error: unsupported runtime %s; expected nodejs<major> or python310 to python314\n", runtime);
+    return false;
+  }
   const char *original_source = x->function_source;
   x->is_python = femu_functions_python(x->function_source, runtime);
   if (x->is_python && realpath(x->function_source, x->absolute_source)) x->function_source = x->absolute_source;

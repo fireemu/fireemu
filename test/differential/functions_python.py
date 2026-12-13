@@ -33,6 +33,10 @@ with tempfile.TemporaryDirectory() as tmp:
         (root / "firebase.json").write_text(json.dumps({"functions": {"source": "functions", "runtime": runtime}}))
         outcomes = []
         for binary in (REFERENCE, ROOT / "build/femu_cli"):
+            if runtime == "dart3":
+                skipped = subprocess.run([binary, "exec", "--only", "firestore", "--plan", "--json", "--", "true"],
+                                         cwd=root, capture_output=True, text=True, timeout=10)
+                assert skipped.returncode == 0 and not json.loads(skipped.stdout)["functions"], skipped
             result = subprocess.run([binary, "exec", "--plan", "--json", "--", "true"], cwd=root,
                                     capture_output=True, text=True, timeout=10)
             if runtime == "python312":
@@ -106,6 +110,12 @@ def check_snapshots():
         (source / "ignored/dangling").symlink_to("missing")
         assert capture(source, patterns=["./ignored"])[0] == stamp
         (source / "ignored/dangling").unlink()
+        (source / "ignored/data.json").write_text("42")
+        snapshot = root / "runtime"
+        snapshot.mkdir()
+        capture(source, snapshot, ["./ignored"])
+        assert (snapshot / "ignored/data.json").read_text() == "42"
+        (source / "ignored/data.json").unlink()
         (source / "ignored").rmdir()
         (shared / "value").write_text("after")
         assert capture(source)[0] != stamp
@@ -150,17 +160,26 @@ writer.write({"type": "hello", "runner": "python", "version": "3.12", "codebase"
 clock = json.loads(os.environ.get("FIREEMU_CLOCK_JSON", "{}"))
 threads = []
 def answer(invocation):
-    if invocation == "slow":
+    if invocation in ("slow", "sibling"):
+        release = Path(os.environ["RELEASE"])
+        if invocation == "sibling":
+            release = release.with_name("sibling-release")
+            release.with_name("sibling-started").touch()
         deadline = time.monotonic() + 10
-        while not Path(os.environ["RELEASE"]).exists() and time.monotonic() < deadline:
+        while not release.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
     writer.write({"type": "result", "invocationId": invocation, "ok": True, "pid": os.getpid(),
                   "value": Path("revision").read_text(), "revision": clock.get("revision"), "env": os.getenv("TEST")})
 while True:
     msg = read_frame(sys.stdin.buffer)
     if not msg or msg["type"] == "shutdown":
+        if "RELEASE" in os.environ:
+            Path(os.environ["RELEASE"]).with_name(f"shutdown-{os.getpid()}").touch()
         break
     if msg["type"] == "clock:set":
+        if "RELEASE" in os.environ and revision == "one":
+            time.sleep(0.05)
+            Path(os.environ["RELEASE"]).with_name(f"clock-{os.getpid()}").touch()
         clock.update(msg)
         writer.write({"type": "result", "invocationId": msg["invocationId"], "ok": True})
     else:
@@ -182,9 +201,11 @@ def check_reload(isolated):
         (source / "venv").mkdir(parents=True)
         revision = source / "revision"
         revision.write_text("one")
+        (source / "data.json").write_text("42")
+        (source / ".env.local").write_text("TEST=first")
         driver = root / "worker.py"
         driver.write_text(DRIVER)
-        env = dict(os.environ, FIREEMU_PYTHON_WATCH="1", FIREEMU_PYTHON_ISOLATE=str(int(isolated)),
+        env = dict(os.environ, FIREEMU_PYTHON_SANDBOX=str(root), FIREEMU_PYTHON_WATCH="1", FIREEMU_PYTHON_ISOLATE=str(int(isolated)),
                    RUNNER_ROOT=str(ROOT / "tools/runner-python"), RELEASE=str(root / "release"))
         child = subprocess.Popen([sys.executable, "-B", driver, "--source", source], env=env,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
@@ -194,13 +215,15 @@ def check_reload(isolated):
             while True:
                 assert select.select([child.stdout], [], [], 7)[0], ("timeout", kind)
                 msg = json.loads(read_payload(child.stdout))
-                if msg["type"] != "worker:state":
+                if kind == "worker:state" or msg["type"] != "worker:state":
                     assert msg["type"] == kind, msg
                     return msg
 
         def refresh(value):
-            receive("python:refresh")
-            send({"type": "python:environment", "variables": {"TEST": value}, "secrets": {}, "ignore": []})
+            snapshot = root / receive("python:refresh")["snapshot"]
+            assert (snapshot / "data.json").read_text() == (source / "data.json").read_text()
+            assert (snapshot / ".env.local").read_text() == "TEST=first"
+            send({"type": "python:environment", "variables": {"TEST": value}, "secrets": {}, "ignore": ["data.json"]})
 
         def invoke(name="a", invocation="fast"):
             send({"type": "invoke", "invocationId": invocation, "trigger": "pubsub", "event": {}, "function": name})
@@ -217,7 +240,33 @@ def check_reload(isolated):
             first = receive("result")
             assert first["value"] == "one" and first["env"] == "first"
             invoke("b")
-            assert (receive("result")["pid"] != first["pid"]) == isolated
+            sibling = receive("result")["pid"]
+            assert (sibling != first["pid"]) == isolated
+            if isolated:
+                invoke("b", "sibling")
+                deadline = time.monotonic() + 3
+                while not (root / "sibling-started").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert (root / "sibling-started").exists()
+                for reason in ("recycle", "exit"):
+                    if reason == "exit":
+                        os.kill(first["pid"], 15)
+                    else:
+                        send({"type": "worker:recycle", "function": "a"})
+                    state = receive("worker:state")
+                    assert state["name"] == "a" and not state["alive"]
+                    replacement = receive("worker:state")
+                    assert replacement["name"] == "a" and replacement["alive"]
+                    invoke()
+                    restarted = receive("result")
+                    assert restarted["pid"] == replacement["pid"] != first["pid"]
+                    first = restarted
+                    invoke("b")
+                    assert receive("result")["pid"] == sibling
+                (root / "sibling-release").touch()
+                completed = receive("result")
+                assert completed["invocationId"] == "sibling" and completed["pid"] == sibling
+            (source / "data.json").write_text("43")
             revision.write_text("invalid")
             refresh("invalid")
             invoke()
@@ -231,6 +280,9 @@ def check_reload(isolated):
                 assert receive("result")["pid"] == first["pid"]
             send({"type": "clock:set", "invocationId": "clk-7", "instantNanos": "100", "elapsedNanos": "1",
                   "revision": "7", "following": False})
+            assert receive("clock:ack")["invocationId"] == "clk-7"
+            for pid in {first["pid"], sibling}:
+                assert (root / f"clock-{pid}").exists()
             invoke(invocation="slow")
             revision.write_text("two")
             refresh("second")
@@ -239,6 +291,13 @@ def check_reload(isolated):
             invoke()
             new = receive("result")
             assert new["value"] == "two" and new["revision"] == "7" and new["env"] == "second", new
+            shutdown = root / ("shutdown-" + str(first["pid"]))
+            assert not shutdown.exists()
+            send({"type": "python:drain", "generation": 1})
+            deadline = time.monotonic() + 3
+            while not shutdown.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert shutdown.exists()
             (root / "release").touch()
             old = receive("result")
             assert old["invocationId"] == "slow" and old["pid"] == first["pid"] and old["value"] == "one"

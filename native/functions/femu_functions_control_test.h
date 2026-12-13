@@ -5,7 +5,13 @@
 #include "femu_functions.h"
 #include "femu_functions_runtime.h"
 
-bool femu_fn_test_python_hellos(const char **frames, size_t count, bool timers, uint16_t *ports);
+typedef struct {
+  uint16_t port, first, second;
+  bool local_jwks;
+} femu_fn_test_python_state_t;
+
+bool femu_fn_test_python_hellos(const char **frames, size_t count, bool timers, bool isolated,
+                                femu_fn_test_python_state_t *states);
 
 /* Borrow the runtime state for the current reactor turn only. */
 const femu_fn_registry_t *femu_fn_test_registry(const femu_fn_runtime_t *rt);

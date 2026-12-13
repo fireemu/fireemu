@@ -41,8 +41,9 @@ void test_functions_python(void) {
     bool supported = !strcmp(runtime, "nodejs20") || (!strncmp(runtime, "python31", 8) && runtime[8] <= '4');
     if (!automatic) {
       assert(femu_firebase_json_parse(femu_slice_from_cstr(json), "firebase.json", root, &config, NULL, NULL,
-                                      diagnostic, sizeof diagnostic) == supported);
-      if (!supported) assert(strstr(diagnostic, runtime));
+                                      diagnostic, sizeof diagnostic));
+      assert(!strcmp(config.functions_runtime, runtime));
+      assert(femu_functions_runtime_supported(config.functions_runtime) == supported);
     }
     assert(femu_functions_python(root, automatic ? NULL : runtime) ==
            (automatic ? !pkg && req : supported && !strncmp(runtime, "python", 6)));
@@ -57,10 +58,22 @@ void test_functions_python(void) {
       "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6001,\"manifest\":{\"functions\":[]}}",
       "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6002,\"manifest\":{\"functions\":[{\"name\":\"extra\",\"trigger\":{\"type\":\"http\"}}]}}",
       "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6003,\"manifest\":{\"functions\":[]}}"};
-  uint16_t ports[3];
-  assert(!femu_fn_test_python_hellos(hello, 1, true, ports));
-  assert(femu_fn_test_python_hellos(hello, 3, false, ports));
-  assert(ports[0] == 6001 && ports[1] == 6001 && ports[2] == 6003);
+  femu_fn_test_python_state_t states[3];
+  assert(!femu_fn_test_python_hellos(hello, 1, true, false, states));
+  assert(femu_fn_test_python_hellos(hello, 3, false, false, states));
+  assert(states[0].port == 6001 && states[1].port == 6001 && states[2].port == 6003);
+  assert(!states[0].local_jwks);
+  const char *isolated[] = {
+      "{\"type\":\"hello\",\"clock\":{\"version\":1,\"date\":true,\"timers\":false},\"httpPort\":6002,"
+      "\"localJwks\":true,\"ports\":{\"a\":6001,\"b\":6002},\"manifest\":{\"functions\":["
+      "{\"name\":\"a\",\"trigger\":{\"type\":\"http\",\"callable\":true}},"
+      "{\"name\":\"b\",\"trigger\":{\"type\":\"http\"}}]}}",
+      "{\"type\":\"worker:state\",\"name\":\"a\",\"alive\":false}",
+      "{\"type\":\"worker:state\",\"name\":\"a\",\"alive\":true,\"httpPort\":6003}"};
+  assert(femu_fn_test_python_hellos(isolated, 3, false, true, states));
+  assert(states[0].local_jwks && states[0].first == 6001 && states[0].second == 6002);
+  assert(states[1].first == 0 && states[1].second == 6002);
+  assert(states[2].first == 6003 && states[2].second == 6002);
   assert(femu_python_clock_supported(true, true, true, true, true));
   assert(!femu_python_clock_supported(false, true, false, false, false));
   assert(femu_python_clock_supported(true, false, true, true, false));
