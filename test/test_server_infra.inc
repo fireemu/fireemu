@@ -77,17 +77,25 @@ static FEMU_TEST_NOINLINE void test_server_infra_ws_accept_key(void) {
   CHECK(femu_ws_accept_key(femu_slice_from_bytes(blanks, 3U), out));
   CHECK(strcmp(out, "Kfh9QIsMVZcl6xEPYxPHzW8SZ8w=") == 0);
   free(blanks);
-  /* 256 bytes is the longest key taken; a longer one is refused rather than hashed. */
+  /* Any length is hashed, as the reference's `accept_key` does (the request head bounds it). */
   static char key[300];
   memset(key, 'k', sizeof(key));
   CHECK(femu_ws_accept_key(femu_slice_from_bytes((const uint8_t *)key, 256U), out));
-  CHECK(strlen(out) == FEMU_WS_ACCEPT_KEY_CHARS && out[27] == '=');
-  CHECK(!femu_ws_accept_key(femu_slice_from_bytes((const uint8_t *)key, 257U), out));
-  CHECK(out[0] == '\0');
-  /* Blanks around a 256-byte key do not count against it. */
+  CHECK(strcmp(out, "Y/WLzL+KN3FHt25gHz4P49/XsJ8=") == 0);
+  CHECK(femu_ws_accept_key(femu_slice_from_bytes((const uint8_t *)key, 257U), out));
+  CHECK(strcmp(out, "Ng7xMSmrzUf9v8JG03L1Qrmb1yM=") == 0);
   key[0] = ' ';
-  key[257] = '\t';
-  CHECK(femu_ws_accept_key(femu_slice_from_bytes((const uint8_t *)key, 258U), out));
+  key[258] = '\t';
+  CHECK(femu_ws_accept_key(femu_slice_from_bytes((const uint8_t *)key + 0U, 259U), out));
+  CHECK(strcmp(out, "Ng7xMSmrzUf9v8JG03L1Qrmb1yM=") == 0);
+  /* The reference reads the header with `HeaderValue::to_str`, which refuses controls other than a tab, DEL and
+   * bytes above ASCII; it then has no key and answers 400. */
+  CHECK(!femu_ws_accept_key(femu_slice_from_cstr("dGhlIHNhbXBsZSBub25jZQ==\x01"), out));
+  CHECK(out[0] == '\0');
+  CHECK(!femu_ws_accept_key(femu_slice_from_cstr("dGhl\x7f"), out));
+  CHECK(!femu_ws_accept_key(femu_slice_from_cstr("\xc3\xa9" "dGhl"), out));
+  CHECK(!femu_ws_accept_key(femu_slice_from_cstr("dGhl\x0b"), out));
+  CHECK(femu_ws_accept_key(femu_slice_from_cstr("a\tb c"), out));
 }
 
 /* Decoding (reference `masked_frames_decode_and_incomplete_input_waits`, `extended_lengths_decode`,
@@ -1624,10 +1632,8 @@ static FEMU_TEST_NOINLINE void test_server_infra_ws_live(void) {
          &closed);
   si_ask(&srv, fd, "POST /.ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\n", buf,
          sizeof(buf), "not ws", &closed);
-  si_ask(&srv, fd, "GET /.ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nSec-WebSocket-Key: " /* 257 bytes */
-         "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
-         "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
-         "kkkkkkkkkkkkkkkkkkkkkkkkk\r\n\r\n",
+  /* A key `HeaderValue::to_str` refuses (a byte above ASCII) is no key to the reference. */
+  si_ask(&srv, fd, "GET /.ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\xc3\xa9" "k\r\n\r\n",
          buf, sizeof(buf), "Missing Sec-WebSocket-Key.", &closed);
   CHECK(!closed && strstr((const char *)buf, "101") == NULL);
   si_ask(&srv, fd, "GET /reply HTTP/1.1\r\nHost: localhost\r\n\r\n", buf, sizeof(buf), "\r\n\r\nok", &closed);

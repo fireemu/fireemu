@@ -226,11 +226,19 @@ def main():
             failures += 1
             print(f"FAIL reference {name}: server {got} / reference {want}"[:400])
     keys = ["dGhlIHNhbXBsZSBub25jZQ=="] + [base64.b64encode(rng.randbytes(16)).decode() for _ in range(200)]
-    keys += ["  " + keys[1] + "\t", keys[2] + " "]
-    got = subprocess.run([DRIVER, "accept"], input="".join(k + "\n" for k in keys), capture_output=True, text=True,
-                         check=True).stdout.splitlines()
+    keys += ["  " + keys[1] + "\t", keys[2] + " ", "\t" + keys[3], keys[4] + "\t \t", " \t" + keys[5] + "\t ",
+             "\t \t", "", "a" * 64, "b" * 65, "c" * 300, " d" + "e" * 3000 + " ", "x\ty", "x y",
+             # refused by hyper's HeaderValue::to_str (the reference answers 400): controls, DEL, non-ASCII
+             "ab\x01cd", "ab\x7fcd", "\x1f" + keys[6], keys[7] + "\x0b", "abc\u00e9", "\u3042"]
+    raw = "".join(k + "\n" for k in keys).encode("utf-8")
+    got = subprocess.run([DRIVER, "accept"], input=raw, capture_output=True, check=True).stdout.decode().splitlines()
     guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-    want = [base64.b64encode(hashlib.sha1((k.strip() + guid).encode()).digest()).decode() for k in keys]
+
+    def expected(k):
+        if any(not (c == "\t" or " " <= c <= "~") for c in k):
+            return "-"
+        return base64.b64encode(hashlib.sha1((k.strip(" \t") + guid).encode()).digest()).decode()
+    want = [expected(k) for k in keys]
     if want[0] != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=":
         raise SystemExit("the RFC 6455 example key is computed wrongly by the test itself")
     bad_keys = [(k, g, w) for k, g, w in zip(keys, got, want) if g != w]

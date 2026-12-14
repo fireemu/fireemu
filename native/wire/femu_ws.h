@@ -63,7 +63,9 @@ typedef struct {
 } femu_ws_frame_t;
 
 /* The `Sec-WebSocket-Accept` value for a `Sec-WebSocket-Key` (surrounding blanks trimmed, as the reference's
- * `key.trim()`), written as 28 characters and a NUL. False only when the key is longer than 256 bytes. */
+ * `key.trim()`), written as 28 characters and a NUL. False when the reference has no key: its `HeaderValue::to_str`
+ * refuses a value with a byte other than a tab or visible ASCII and a space (and then answers 400), or when memory
+ * for a long key runs out. */
 bool femu_ws_accept_key(femu_slice_t key, char out[FEMU_WS_ACCEPT_KEY_CHARS + 1U]);
 
 /* Decodes the header of the frame at the start of `buf`. `FEMU_WS_NEED_MORE` until the header and masking key are

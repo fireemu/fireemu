@@ -58,17 +58,27 @@ static const char k_ws_guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 bool femu_ws_accept_key(femu_slice_t key, char out[FEMU_WS_ACCEPT_KEY_CHARS + 1U]) {
   out[0] = '\0';
+  for (size_t i = 0U; i < key.len; i++) {
+    uint8_t b = key.ptr[i];
+    if (b == 0x7FU || (b < 0x20U && b != '\t') || b >= 0x80U) return false; /* `HeaderValue::to_str` */
+  }
   size_t lo = 0U, hi = key.len;
-  /* `str::trim`: ASCII and Unicode white space; a header value carries only ASCII blanks after the parser. */
+  /* `str::trim` on what `to_str` lets through: only spaces and tabs are white space there. */
   while (lo < hi && (key.ptr[lo] == ' ' || key.ptr[lo] == '\t')) lo++;
   while (hi > lo && (key.ptr[hi - 1U] == ' ' || key.ptr[hi - 1U] == '\t')) hi--;
   size_t klen = hi - lo;
-  if (klen > 256U) return false;
-  uint8_t joined[256U + sizeof(k_ws_guid)];
+  size_t total = klen + sizeof(k_ws_guid) - 1U;
+  uint8_t small[64U + sizeof(k_ws_guid)];
+  uint8_t *joined = small;
+  if (klen > 64U) {
+    joined = (uint8_t *)malloc(total); /* the request head bounds the key */
+    if (joined == NULL) return false;
+  }
   if (klen > 0U) memcpy(joined, key.ptr + lo, klen);
   memcpy(joined + klen, k_ws_guid, sizeof(k_ws_guid) - 1U);
   uint8_t digest[FEMU_SHA1_DIGEST_BYTES];
-  femu_sha1(femu_slice_from_bytes(joined, klen + sizeof(k_ws_guid) - 1U), digest);
+  femu_sha1(femu_slice_from_bytes(joined, total), digest);
+  if (joined != small) free(joined);
   /* Standard base64 with padding: 20 bytes are 6 full groups and one group of two bytes. */
   static const char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   size_t o = 0U;
