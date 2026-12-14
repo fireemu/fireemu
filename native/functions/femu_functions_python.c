@@ -170,10 +170,12 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
     snprintf(error, cap, "Failed to find location of Firebase Functions SDK: Missing virtual environment at venv directory. Did you forget to run '%s -m venv venv'?", bin);
     return false;
   }
+#ifndef _WIN32
   if (access(env->interpreter, X_OK)) {
     snprintf(error, cap, "cannot run %s: %s (os error %d)", env->interpreter, strerror(errno), errno);
     return false;
   }
+#endif
   char absolute[PATH_MAX], executable[PATH_MAX];
   if (!realpath(source, absolute) || snprintf(executable, PATH_MAX, "%s/venv" FEMU_VENV_PYTHON, absolute) >= PATH_MAX) {
     snprintf(error, cap, "cannot resolve %s", source);

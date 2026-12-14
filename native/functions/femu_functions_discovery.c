@@ -45,7 +45,12 @@ static bool absolute(const char *p) {
 
 static bool regular(const char *p, bool executable) {
   struct stat st;
+#ifdef _WIN32
+  (void)executable;
+  return !stat(p, &st) && S_ISREG(st.st_mode) && !access(p, R_OK);
+#else
   return !stat(p, &st) && S_ISREG(st.st_mode) && !access(p, executable ? X_OK : R_OK);
+#endif
 }
 
 bool femu_resolve_custom_runner(const char *program, const char *functions_dir, char path[PATH_MAX]) {
@@ -105,7 +110,10 @@ void femu_find_runner(femu_runner_location_t *r) {
   }
   if (env && regular(env, false) && absolute_path(r->path, env)) {
     r->source = source;
-    r->native = !strcmp(strrchr(r->path, '/') + 1, "femu_runner.mjs");
+    const char *base = r->path;
+    for (const char *p = r->path; *p; ++p)
+      if (*p == '/' || *p == '\\') base = p + 1;
+    r->native = !strcmp(base, "femu_runner.mjs");
     return;
   }
   char exe[PATH_MAX], dir[PATH_MAX];

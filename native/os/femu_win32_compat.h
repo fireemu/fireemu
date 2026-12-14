@@ -125,3 +125,5 @@ char *realpath(const char *, char *);
 #define timegm _mkgmtime
 char *strptime(const char *, const char *, struct tm *);
 bool femu_win_temp(char *, size_t);
+bool femu_win_file_identity_fd(int fd, uint64_t *dev, uint64_t *ino);
+bool femu_win_file_identity_path(const char *path, uint64_t *dev, uint64_t *ino);

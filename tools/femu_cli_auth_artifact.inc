@@ -297,13 +297,28 @@ static bool artifact_trusted(const struct stat *st, bool parent);
 /* Keep the walked trust history even when an absolute link or ".." leaves a shared directory. */
 static int artifact_walk_parent(char *text, char *missing, bool *shared) {
   const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+  char *part = text;
+#ifdef _WIN32
+  char drive_root[4] = {0};
+  int fd = -1;
+  if (((text[0] >= 'A' && text[0] <= 'Z') || (text[0] >= 'a' && text[0] <= 'z')) &&
+      text[1] == ':' && (text[2] == '/' || text[2] == '\0')) {
+    drive_root[0] = text[0];
+    drive_root[1] = ':';
+    drive_root[2] = '/';
+    fd = open(drive_root, flags);
+    part = text + (text[2] == '/' ? 3 : 2);
+  } else {
+    fd = open(*text == '/' ? "/" : ".", flags);
+  }
+#else
   int fd = open(*text == '/' ? "/" : ".", flags);
+#endif
   if (fd < 0) return -1;
   if (!artifact_parent_trusted(fd, shared)) goto fail;
   unsigned links = 0;
   /* Only the original suffix may contain parents that need to be created. */
-  char *original = text;
-  char *part = text;
+  char *original = part;
   for (;;) {
     part += strspn(part, "/");
     if (!*part) return fd;
@@ -372,7 +387,15 @@ static int artifact_open_parent(const char *path, char name[NAME_MAX + 1U], char
   size_t length = strlen(path);
   if (length == 0U || length >= sizeof(text)) { errno = EINVAL; return -1; }
   memcpy(text, path, length + 1U);
+#ifdef _WIN32
+  for (size_t i = 0U; i < length; ++i)
+    if (text[i] == '\\') text[i] = '/';
+  bool has_drive = ((text[0] >= 'A' && text[0] <= 'Z') || (text[0] >= 'a' && text[0] <= 'z')) && text[1] == ':';
+  size_t min_root = has_drive ? 3U : 1U;
+  while (length > min_root && text[length - 1U] == '/') text[--length] = '\0';
+#else
   while (length > 1U && text[length - 1U] == '/') text[--length] = '\0';
+#endif
   char *slash = strrchr(text, '/');
   const char *leaf = slash == NULL ? text : slash + 1;
   size_t size = strlen(leaf);
@@ -385,12 +408,21 @@ static int artifact_open_parent(const char *path, char name[NAME_MAX + 1U], char
   if (shared) {
     if (!slash) text[0] = 0;
     else if (slash == text) text[1] = 0;
+#ifdef _WIN32
+    else if (has_drive && slash == text + 2) text[3] = 0;
+#endif
     else *slash = 0;
     return artifact_walk_parent(text, missing, shared);
   }
   /* Read-only imports retain normal filesystem path resolution. */
   if (slash == NULL) return open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (slash == text) return open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#ifdef _WIN32
+  if (has_drive && slash == text + 2) {
+    char root_dir[4] = {text[0], ':', '/', '\0'};
+    return open(root_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  }
+#endif
   *slash = '\0';
   for (;;) {
     int fd = open(text, O_RDONLY | O_DIRECTORY | O_CLOEXEC);

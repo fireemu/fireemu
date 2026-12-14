@@ -196,6 +196,7 @@ ssize_t femu_win_write(int fd, const void *buf, size_t n) {
   bool is_pipe = GetFileType(handle(fd)) == FILE_TYPE_PIPE;
   int rc = _write(fd, buf, n > INT_MAX ? INT_MAX : (unsigned)n);
   if (is_pipe && n && (!rc || (rc < 0 && GetLastError() == ERROR_NO_DATA))) {
+    Sleep(1);
     errno = EAGAIN;
     return -1;
   }
@@ -241,8 +242,25 @@ int femu_win_poll(struct pollfd *fds, nfds_t count, int timeout, int(WSAAPI *wai
         fds[i].revents = POLLHUP;
         break;
       default:
-        if (!pipe_handle && rd && !WaitForSingleObject(h, 0))
-          fds[i].revents = POLLIN;
+        if (!pipe_handle && rd) {
+          if (GetFileType(h) == FILE_TYPE_CHAR) {
+            INPUT_RECORD recs[16];
+            DWORD nrec = 0;
+            if (PeekConsoleInputA(h, recs, 16, &nrec) && nrec > 0) {
+              for (DWORD r = 0; r < nrec; ++r) {
+                if (recs[r].EventType == KEY_EVENT && recs[r].Event.KeyEvent.bKeyDown) {
+                  char ch = recs[r].Event.KeyEvent.uChar.AsciiChar;
+                  if (ch == '\r' || ch == '\n' || ch == 0x1a) {
+                    fds[i].revents = POLLIN;
+                    break;
+                  }
+                }
+              }
+            }
+          } else if (!WaitForSingleObject(h, 0)) {
+            fds[i].revents = POLLIN;
+          }
+        }
       }
       if (fds[i].revents)
         ++ready;
@@ -735,7 +753,8 @@ pid_t femu_win_spawn(const char *program, char *const *args, char *const *env, c
   if (!c->job || !SetInformationJobObject(c->job, JobObjectExtendedLimitInformation, &limit, sizeof limit))
     goto done;
   const char *app = strpbrk(program, "/\\") ? program : NULL;
-  if (!CreateProcessA(app, line, NULL, NULL, TRUE, CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, block, cwd,
+  if (!CreateProcessA(app, line, NULL, NULL, TRUE,
+                      CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT, block, cwd,
                       &si.StartupInfo, &pi))
     goto done;
   if (!AssignProcessToJobObject(c->job, pi.hProcess) || ResumeThread(pi.hThread) == (DWORD)-1) {
@@ -814,4 +833,29 @@ int kill(pid_t pid, int sig) {
   }
   errno = ESRCH;
   return -1;
+}
+
+bool femu_win_file_identity_fd(int fd, uint64_t *dev, uint64_t *ino) {
+  HANDLE h = handle(fd);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info;
+  if (!GetFileInformationByHandle(h, &info)) return false;
+  *dev = (uint64_t)info.dwVolumeSerialNumber;
+  *ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+  return true;
+}
+
+bool femu_win_file_identity_path(const char *path, uint64_t *dev, uint64_t *ino) {
+  if (!path || !*path) return false;
+  HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info;
+  BOOL ok = GetFileInformationByHandle(h, &info);
+  CloseHandle(h);
+  if (!ok || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+  *dev = (uint64_t)info.dwVolumeSerialNumber;
+  *ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+  return true;
 }
