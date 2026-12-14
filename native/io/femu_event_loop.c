@@ -6,16 +6,22 @@
 
 #ifndef C2PULSE
 
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
+#ifndef _WIN32
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -30,6 +36,13 @@
 
 bool femu_set_nonblocking_cloexec(int fd) {
   if (fd < 0) return false;
+#ifdef _WIN32
+  if (femu_win_is_socket(fd)) {
+    u_long enabled = 1;
+    SOCKET sock = femu_win_socket_handle(fd);
+    return !ioctlsocket(sock, FIONBIO, &enabled) && SetHandleInformation((HANDLE)sock, HANDLE_FLAG_INHERIT, 0);
+  }
+#endif
   int fl = fcntl(fd, F_GETFL, 0);
   if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
     return false;
@@ -308,7 +321,11 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
     if ((loop->poll_masks[i] & FEMU_EV_READ) != 0U) pfds[i].events |= POLLIN;
     if ((loop->poll_masks[i] & FEMU_EV_WRITE) != 0U) pfds[i].events |= POLLOUT;
   }
+#ifdef _WIN32
+  int rc = femu_win_poll(pfds, (nfds_t)loop->poll_count, timeout_ms, WSAPoll);
+#else
   int rc = poll(pfds, (nfds_t)loop->poll_count, timeout_ms);
+#endif
   if (rc < 0) {
     return errno == EINTR ? 0 : -1;
   }

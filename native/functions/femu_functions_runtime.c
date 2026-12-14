@@ -100,23 +100,31 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 
 #ifndef C2PULSE
 
+#ifndef _WIN32
 #include <poll.h>
 #include <arpa/inet.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#ifndef _WIN32
 #include <netinet/in.h>
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -698,7 +706,9 @@ static void rt_format_rfc3339_short_frac(femu_i128_t inst, size_t precision, cha
 
 static bool rt_fill_random_secret(char out_hex[65]) {
   uint8_t raw[32];
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+#if defined(_WIN32)
+  if (!femu_win_random(raw, sizeof(raw))) return false;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
   arc4random_buf(raw, sizeof(raw));
 #else
   int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
@@ -1239,10 +1249,14 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   fn_db_free(&sec_json);
   envp[ecnt] = NULL;
 
+#ifdef _WIN32
+  pid_t pid = femu_win_spawn(executable, argv_exec, envp, rt->functions_dir, p_in[0], p_out[1], p_err[1]);
+#else
   /* Key preparation may be running on another thread; resolve the limit before the child calls execve. */
   long file_limit = sysconf(_SC_OPEN_MAX);
   int max_fd = file_limit < 0 || file_limit > 4096 ? 1024 : (int)file_limit;
   pid_t pid = fork();
+#endif
   if (pid < 0) {
     for (size_t i = 0U; i < ecnt; i++) free(envp[i]);
     free(envp);
@@ -1253,6 +1267,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     return false;
   }
 
+#ifndef _WIN32
   if (pid == 0) {
     /* Dedicated worker process group so supervisor teardown kills all worker descendants cleanly. */
     (void)setpgid(0, 0);
@@ -1268,12 +1283,15 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     execve(executable, argv_exec, envp);
     _exit(127);
   }
+#endif
 
   for (size_t i = 0U; i < ecnt; i++) free(envp[i]);
   free(envp);
 
   /* Also call `setpgid(pid, pid)` in parent to eliminate child startup race before signaling `-pgid`. */
+#ifndef _WIN32
   (void)setpgid(pid, pid);
+#endif
 
   close(p_in[0]);
   close(p_out[1]);
@@ -9877,7 +9895,11 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
 
   /* Create 0700 isolated credential sandbox so worker SDKs never leak host ADC / gcloud credentials! */
   snprintf(rt->sandbox_dir, sizeof(rt->sandbox_dir), "/tmp/fireemu-fn-sbx-XXXXXX");
+#ifdef _WIN32
+  if (!femu_win_temp(rt->sandbox_dir, sizeof(rt->sandbox_dir))) {
+#else
   if (!mkdtemp(rt->sandbox_dir)) {
+#endif
     if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "mkdtemp failed");
     rt->sandbox_dir[0] = '\0';
     femu_fn_runtime_destroy(rt);

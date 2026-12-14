@@ -2,6 +2,10 @@
 
 `fireemu-fstar` uses a **layered formal verification architecture** modeled after `pulsec`: critical wire scanners, encoding format specifications, SIMD/bit-level models, and C11 memory/arithmetic kernels carry machine-checked proofs, while composite C glue code is validated via bounded model checking, combinatorial suites, mutation testing, and differential testing against Rust `fireemu`. Every guarantee and Trusted Computing Base (TCB) boundary is stated explicitly below without overclaiming.
 
+## Windows portability boundary
+
+`make test-win32-poll` exercises all 18 rows of the PICT table for descriptor type, interest and observed state. PAL and CBMC check the local pipe readiness decision in `native/os/femu_win32_poll_policy.h`, including precedence on simultaneous flags. The Win32Child TLC model checks that the modeled supervisor assigns its job before starting a child and leaves no owned handles or descendants after release. This abstract model assumes successful job cleanup. The Win32 API calls, pipe sampling, CRT descriptor mapping, command-line quoting, filesystem permissions and the correspondence between the model and the adapter remain trusted. Cross-compilation checks the ABI declarations and linking. Windows runtime behavior needs separate testing.
+
 ## Verification Matrix (Milestones 1–6: `femu-base`, `femu-codec`, `femu-store`, `femu-json`, `femu-crypto`, `femu-io`, `femu-wire`, `femu-re2`, `femu-cel`, `femu-services`)
 
 | Layer | Tooling | Scope & Files | Properties Verified & Bounds | Command |

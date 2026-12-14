@@ -104,6 +104,12 @@ See [VERIFICATION.md](VERIFICATION.md) and [AGENTS.override.md](AGENTS.override.
 - `test/` — Unit, live loopback E2E, and PICT table-driven test suites (`test_main.c`).
 - `tools/` — CLI daemon & benchmark runner (`femu_cli.c`) and Rust `fireemu` differential oracle (`diff-oracle/`).
 
+## Windows x64 cross-build
+
+Run `make -j4 build/femu_cli.exe` with Zig on the build host. The target uses `zig cc -target x86_64-windows-gnu`, winpthreads, Winsock and BCrypt. The default build serves uncompressed responses and returns HTTP 415 for gzip-compressed Remote Config requests. To enable gzip, supply a Windows x64 zlib installation, for example `make -j4 build/femu_cli.exe WIN_ZLIB_CPPFLAGS=-I/path/to/zlib/include WIN_ZLIB_LIBS=/path/to/zlib/lib/libz.a`. Remove the corresponding `build/win32/plain` or `build/win32/zlib` object directory when changing compiler flags or toolchains.
+
+This is an experimental cross-build. Run `femu_cli.exe doctor` on Windows to check the target and dependencies. Use a private directory on a local volume for files. The Windows adapter uses narrow-character paths and inherited filesystem permissions. POSIX owner, mode and inode checks have limited meaning with the Windows CRT. Atomic replacement applies to individual files. Directory exchange for Auth exports remains unsupported.
+
 ## Quick Start
 
 ```sh

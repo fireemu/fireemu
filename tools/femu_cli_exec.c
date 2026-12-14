@@ -17,7 +17,9 @@
 #include "femu_product_registry.h"
 #include "femu_storage_config.h"
 #include <dirent.h>
+#ifndef _WIN32
 #include <poll.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <strings.h>
@@ -26,7 +28,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -346,6 +350,9 @@ static bool discover(execution *x, const char **config, const char **firebase) {
 
 /* Rust std::path::absolute preserves symlinks, including macOS /var. */
 static char *absolute_path(const char *path) {
+#ifdef _WIN32
+  if (*path == '\\' || (*path && path[1] == ':')) return _fullpath(NULL, path, PATH_MAX);
+#endif
   if (*path == '/') return strdup(path);
   char *cwd = getcwd(NULL, 0);
   if (!cwd) return strdup(path);
@@ -593,8 +600,10 @@ static bool classify(execution *x) {
 }
 
 static volatile sig_atomic_t pending, forced, first_sec, first_nsec;
+#ifndef _WIN32
 static const int signals[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
 
+#endif
 /* All stop signals are masked together while recording the arrival time. */
 static void notify(int sig) {
   int saved = errno;
@@ -611,6 +620,10 @@ static void notify(int sig) {
 }
 
 static bool handlers(void (*handler)(int), bool ignore_quit) {
+#ifdef _WIN32
+  (void)ignore_quit;
+  return femu_win_console(handler);
+#else
   struct sigaction action = {0};
   sigfillset(&action.sa_mask);
   for (size_t i = 0; i < sizeof(signals)/sizeof(*signals); ++i) {
@@ -621,6 +634,7 @@ static bool handlers(void (*handler)(int), bool ignore_quit) {
     }
   }
   return true;
+#endif
 }
 
 static bool owner_closed(const execution *x) {
@@ -641,6 +655,7 @@ static bool owner_closed(const execution *x) {
   return n == 0 || (n < 0 && error != EINTR && error != EAGAIN);
 }
 
+#ifndef _WIN32
 static void child_setup(bool group) {
   if (group && setpgid(0, 0)) {
     perror("error: setpgid");
@@ -649,6 +664,7 @@ static void child_setup(bool group) {
   if (!handlers(SIG_DFL, !group)) _exit(1);
 }
 
+#endif
 static int status_code(int status) {
   return (int)femu_exec_status(WIFEXITED(status) ? WEXITSTATUS(status) : 1,
                                WIFSIGNALED(status) ? WTERMSIG(status) : 0);
@@ -730,6 +746,13 @@ static bool prepare(const execution *x, femu_slice_t bytes, femu_ready_file_t *p
 
 static int run_child(const execution *x, int owner, pid_t *daemon) {
   bool group = !isatty(STDIN_FILENO);
+#ifdef _WIN32
+  (void)owner;
+  char *shell[] = {"cmd.exe", "/d", "/s", "/c", x->script, NULL};
+  char **args = x->command ? x->command : shell;
+  pid_t child = femu_win_spawn(args[0], args, NULL, NULL, x->owner_stdin ? -1 : 0, 1, 2);
+  if (child < 0) { perror("error: start command"); return 1; }
+#else
   pid_t child = fork();
   if (child < 0) { perror("error: fork command"); return 1; }
   if (!child) {
@@ -756,6 +779,7 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
     collect(child, NULL, 0);
     return 1;
   }
+#endif
   pid_t target = group ? -child : child;
   int status;
   struct timespec until = {0};
@@ -830,11 +854,15 @@ static bool run_seed(execution *x, int owner, pid_t *daemon, const uint8_t *data
 }
 
 static int supervise(execution *x) {
-  char directory[] = "/tmp/femu-exec-XXXXXX", path[128];
+  char directory[PATH_MAX] = "/tmp/femu-exec-XXXXXX", path[PATH_MAX + 16];
   int owner[2], status, rc = 1;
   femu_ready_file_t published = {0}, seeded = {0};
   if (!handlers(notify, false)) return 1;
+#ifdef _WIN32
+  if (!femu_win_temp(directory, sizeof(directory))) {
+#else
   if (!mkdtemp(directory)) {
+#endif
     perror("error: cannot create exec directory");
     return 1;
   }
@@ -847,6 +875,10 @@ static int supervise(execution *x) {
     rmdir(directory);
     return 1;
   }
+#ifdef _WIN32
+  pid_t daemon = femu_win_spawn(x->up[0], x->up, NULL, NULL, owner[0], 1, 2);
+  if (daemon < 0) perror("error: start up");
+#else
   pid_t daemon = fork();
   if (daemon < 0) perror("error: fork up");
   if (!daemon) {
@@ -858,6 +890,7 @@ static int supervise(execution *x) {
     perror("cannot start up");
     _exit(1);
   }
+#endif
   close(owner[0]);
   while (daemon > 0 && !pending) {
     if (owner_closed(x)) { rc = 0; break; }

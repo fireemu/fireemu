@@ -5,13 +5,17 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#ifndef _WIN32
 #include <spawn.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -32,6 +36,13 @@ static bool join(char *out, const char *base, const char *name) {
   return n >= 0 && n < PATH_MAX;
 }
 
+static bool absolute(const char *p) {
+#ifdef _WIN32
+  if (*p == '\\' || (*p && p[1] == ':' && (p[2] == '/' || p[2] == '\\'))) return true;
+#endif
+  return *p == '/';
+}
+
 static bool regular(const char *p, bool executable) {
   struct stat st;
   return !stat(p, &st) && S_ISREG(st.st_mode) && !access(p, executable ? X_OK : R_OK);
@@ -39,6 +50,12 @@ static bool regular(const char *p, bool executable) {
 
 bool femu_resolve_custom_runner(const char *program, const char *functions_dir, char path[PATH_MAX]) {
   if (!program || !*program) return false;
+#ifdef _WIN32
+  if (absolute(program)) return join(path, "", program) && regular(path, true);
+  if (strpbrk(program, "/\\")) return join(path, functions_dir, program) && regular(path, true);
+  DWORD n = SearchPathA(getenv("PATH"), program, ".exe", PATH_MAX, path, NULL);
+  return n && n < PATH_MAX && regular(path, true);
+#else
   if (strchr(program, '/'))
     return join(path, *program == '/' ? "" : functions_dir, program) && regular(path, true);
 
@@ -56,6 +73,7 @@ bool femu_resolve_custom_runner(const char *program, const char *functions_dir, 
     if (end == NULL) return false;
     entry = end + 1;
   }
+#endif
 }
 
 static void parent(char *path) {
@@ -67,7 +85,7 @@ static void parent(char *path) {
 }
 
 static bool absolute_path(char *out, const char *path) {
-  if (*path == '/')
+  if (absolute(path))
     return join(out, "", path);
   char cwd[PATH_MAX];
   while (!strncmp(path, "./", 2))
@@ -150,11 +168,17 @@ static bool probe(const char *program, bool feature, char *out, char *error) {
   if (pipe(fd))
     goto failed;
   pid_t pid;
+#ifndef _WIN32
   posix_spawn_file_actions_t actions;
   posix_spawnattr_t attributes;
+#endif
   char *const args[] = {(char *)program, feature ? "-p" : "--version",
                         feature ? "String(process.features?.require_module === true)" : NULL, NULL};
   char *const env[] = {NULL};
+#ifdef _WIN32
+  pid = femu_win_spawn(program, args, env, NULL, -1, fd[1], -1);
+  int err = pid < 0 ? errno : 0;
+#else
   int err = posix_spawn_file_actions_init(&actions);
   if (!err) {
     err = posix_spawnattr_init(&attributes);
@@ -172,6 +196,7 @@ static bool probe(const char *program, bool feature, char *out, char *error) {
     }
     posix_spawn_file_actions_destroy(&actions);
   }
+#endif
   close(fd[1]);
   if (err) {
     close(fd[0]);
@@ -289,6 +314,10 @@ static int by_name(const void *a, const void *b) { return strcmp(*(char *const *
 static bool discover(Candidates *c) {
   const char *path = getenv("PATH"), *home = getenv("VOLTA_HOME");
   char buf[PATH_MAX], root[PATH_MAX];
+#ifdef _WIN32
+  DWORD len = SearchPathA(path, "node.exe", NULL, PATH_MAX, buf, NULL);
+  if (len && len < PATH_MAX) candidate(c, buf);
+#else
   char *copy = path ? strdup(path) : NULL, *save = NULL;
   int count = 0;
   if (copy) {
@@ -302,6 +331,7 @@ static bool discover(Candidates *c) {
     }
     free(copy);
   }
+#endif
   bool first = c->count > 0;
   if (home && *home == '/' && join(root, home, "tools/image/node")) {
     DIR *dir = opendir(root);
@@ -334,7 +364,7 @@ static bool find_node(femu_node_location_t *node, bool worker) {
   Candidates c = {0};
   bool first = false;
   if (env) {
-    if (*env != '/' || strlen(env) >= PATH_MAX || !regular(env, true)) {
+    if (!absolute(env) || strlen(env) >= PATH_MAX || !regular(env, true)) {
       return false;
     }
     candidate(&c, env);

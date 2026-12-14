@@ -31,17 +31,25 @@ static inline uint64_t log_first(uint64_t end, uint64_t capacity)
 #include "femu_event_loop.h"
 #include "femu_ws.h"
 #include "femu_crypto.h"
+#ifdef _WIN32
+#define send femu_win_send
+#else
 #include <arpa/inet.h>
+#endif
 #include <ctype.h>
 #include <errno.h>
+#ifndef _WIN32
 #include <poll.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 

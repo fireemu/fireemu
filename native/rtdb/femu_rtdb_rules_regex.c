@@ -91,6 +91,9 @@ static uint32_t femu_rtdb_rules_regex_tail_source(uint32_t prefix, uint32_t coun
 #define MAX_GRAPH_EDGES 1000000U
 #define MAX_WORK 160000000ULL
 
+#ifdef F_OK
+#undef F_OK
+#endif
 typedef enum {
   F_OK = 0,
   F_RESOURCE,       /* the official emulator's guard */
