@@ -297,6 +297,34 @@ pub fn run(cli: &str, args: &[String]) {
     )
     .unwrap();
     assert!(known.values().all(|reason| !reason.trim().is_empty()));
+    // The CLI returns a boolean failure status on gRPC INTERNAL, including prost-style
+    // string decoding failures. Isolate those probes from the line protocol.
+    // The h2c suite separately asserts the exact status and field context.
+    cases.retain(|(kind, wire)| {
+        if !matches!(
+            (*kind, wire.as_slice()),
+            (2 | 6, [18, 1, 255]) | (3..=5, [10, 1, 255])
+        ) {
+            return true;
+        }
+        assert!(reference(*kind, wire).is_err());
+        let mut probe = Command::new(cli)
+            .arg("diff-pb-conformance")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(probe.stdin.take().unwrap(), "{kind}\t{}", to_hex(wire)).unwrap();
+        let result = probe.wait_with_output().unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(1),
+            "unexpected status for {}",
+            TYPES[*kind]
+        );
+        assert!(result.stdout.is_empty());
+        false
+    });
     let mut child = Command::new(cli)
         .arg("diff-pb-conformance")
         .stdin(Stdio::piped())

@@ -380,6 +380,10 @@ fuzz-replay:
 fuzz:
 	sh scripts/run-fuzz.sh fuzz $(FUZZ_SECONDS)
 
+.PHONY: conformance-proto-grpc
+conformance-proto-grpc: build/femu_cli
+	PYTHONDONTWRITEBYTECODE=1 uv run --with hpack==4.2.0 python test/conformance/proto_grpc_conformance.py $(PROTO_GRPC_ARGS)
+
 .PHONY: diff-proto-conformance
 diff-proto-conformance: build/femu_cli
 	@set -eu; manifest=tools/diff-oracle/Cargo.toml; \

@@ -15,3 +15,4 @@ run_pict_firestore_order_key
 run_pict_cow_btree_range
 run_pict_json_codec
 run_pict_crypto_jwt
+test_proto_grpc_decode
