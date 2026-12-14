@@ -44,6 +44,7 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   CHECK(femu_json_parse(femu_slice_from_cstr(matching), &arena, &entries) == FEMU_JSON_OK);
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", search, &body) == 200U);
   CHECK(fsc_has(body, "/book/a"));
+#ifdef FEMU_HAVE_ICU
   CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/book/b", "", "owner", "{\"fields\":{\"title\":{\"stringValue\":\"ＣＯＦＦÉＥ:coffee Straße 東京\"}}}", &body) == 200U);
   const char *ranked = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/book\"}]},{\"name\":\"search\",\"options\":{\"query\":{\"functionValue\":{\"name\":\"document_matches\",\"args\":[{\"stringValue\":\"coffee\"}]}},\"add_fields\":{\"mapValue\":{\"fields\":{\"rank\":{\"functionValue\":{\"name\":\"score\"}}}}},\"sort\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"expression\":{\"functionValue\":{\"name\":\"score\"}},\"direction\":{\"stringValue\":\"descending\"}}}}]}},\"limit\":{\"integerValue\":\"1\"}}}]}}}";
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", ranked, &body) == 200U);
@@ -62,18 +63,23 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
     CHECK(fsc_has(body, lexical[i].hit) && !fsc_has(body, lexical[i].skip));
   }
+#endif
   svc.fs_text_indexes = NULL;
 
-  const char *scalar_request = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"found\":{\"functionValue\":{\"name\":\"regex_find\",\"args\":[{\"stringValue\":\"id=42\"},{\"stringValue\":\"id=([0-9]+)\"}]}},\"upper\":{\"functionValue\":{\"name\":\"to_upper\",\"args\":[{\"stringValue\":\"Stra\\u00dfe\"}]}},\"last\":{\"functionValue\":{\"name\":\"array_get\",\"args\":[{\"fieldReferenceValue\":\"a\"},{\"integerValue\":\"-1\"}]}},\"keys\":{\"functionValue\":{\"name\":\"map_keys\",\"args\":[{\"fieldReferenceValue\":\"nested\"}]}},\"power\":{\"functionValue\":{\"name\":\"pow\",\"args\":[{\"integerValue\":\"2\"},{\"integerValue\":\"3\"}]}},\"epoch\":{\"functionValue\":{\"name\":\"timestamp_to_unix_millis\",\"args\":[{\"functionValue\":{\"name\":\"unix_micros_to_timestamp\",\"args\":[{\"integerValue\":\"-1\"}]}}]}},\"hour\":{\"functionValue\":{\"name\":\"timestamp_extract\",\"args\":[{\"functionValue\":{\"name\":\"unix_seconds_to_timestamp\",\"args\":[{\"integerValue\":\"1719835200\"}]}},{\"stringValue\":\"hour\"},{\"stringValue\":\"America/New_York\"}]}},\"day\":{\"functionValue\":{\"name\":\"timestamp_trunc\",\"args\":[{\"functionValue\":{\"name\":\"unix_seconds_to_timestamp\",\"args\":[{\"integerValue\":\"0\"}]}},{\"stringValue\":\"day\"},{\"stringValue\":\"Asia/Tokyo\"}]}}}}}]}]}}}";
+  const char *scalar_request = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"found\":{\"functionValue\":{\"name\":\"regex_find\",\"args\":[{\"stringValue\":\"id=42\"},{\"stringValue\":\"id=([0-9]+)\"}]}},\"last\":{\"functionValue\":{\"name\":\"array_get\",\"args\":[{\"fieldReferenceValue\":\"a\"},{\"integerValue\":\"-1\"}]}},\"keys\":{\"functionValue\":{\"name\":\"map_keys\",\"args\":[{\"fieldReferenceValue\":\"nested\"}]}},\"power\":{\"functionValue\":{\"name\":\"pow\",\"args\":[{\"integerValue\":\"2\"},{\"integerValue\":\"3\"}]}},\"epoch\":{\"functionValue\":{\"name\":\"timestamp_to_unix_millis\",\"args\":[{\"functionValue\":{\"name\":\"unix_micros_to_timestamp\",\"args\":[{\"integerValue\":\"-1\"}]}}]}}}}}]}]}}}";
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", scalar_request, &body) == 200U);
   CHECK(fsc_has(body, "\"found\":{\"stringValue\":\"42\"}"));
-  CHECK(fsc_has(body, "\"upper\":{\"stringValue\":\"STRASSE\"}"));
   CHECK(fsc_has(body, "\"last\":{\"integerValue\":\"5\"}"));
   CHECK(fsc_has(body, "\"keys\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"x\"}]}}"));
   CHECK(fsc_has(body, "\"epoch\":{\"integerValue\":\"-1\"}"));
+  CHECK(fsc_has(body, "\"power\":{\"doubleValue\":8"));
+#ifdef FEMU_HAVE_ICU
+  const char *icu_scalar_request = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"upper\":{\"functionValue\":{\"name\":\"to_upper\",\"args\":[{\"stringValue\":\"Stra\\u00dfe\"}]}},\"hour\":{\"functionValue\":{\"name\":\"timestamp_extract\",\"args\":[{\"functionValue\":{\"name\":\"unix_seconds_to_timestamp\",\"args\":[{\"integerValue\":\"1719835200\"}]}},{\"stringValue\":\"hour\"},{\"stringValue\":\"America/New_York\"}]}},\"day\":{\"functionValue\":{\"name\":\"timestamp_trunc\",\"args\":[{\"functionValue\":{\"name\":\"unix_seconds_to_timestamp\",\"args\":[{\"integerValue\":\"0\"}]}},{\"stringValue\":\"day\"},{\"stringValue\":\"Asia/Tokyo\"}]}}}}}]}]}}}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", icu_scalar_request, &body) == 200U);
+  CHECK(fsc_has(body, "\"upper\":{\"stringValue\":\"STRASSE\"}"));
   CHECK(fsc_has(body, "\"hour\":{\"integerValue\":\"8\"}"));
   CHECK(fsc_has(body, "\"day\":{\"timestampValue\":\"1969-12-31T15:00:00Z\"}"));
-  CHECK(fsc_has(body, "\"power\":{\"doubleValue\":8"));
+#endif
   /* CRC scan order is b, a. The earlier zero-size request consumed seed zero. */
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"doubleValue\":0.5},{\"stringValue\":\"percent\"}]}]}}}", &body) == 200U);
   CHECK(fsc_has(body, "/pipe/b") && !fsc_has(body, "/pipe/a"));
