@@ -6,6 +6,13 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Cardinality admission before allocating concatenated or expanded rows. */
+static inline bool femu_pipeline_rows_fit(uint64_t held, uint64_t extra, uint64_t capacity)
+  _ensures(return == (held <= capacity && extra <= capacity - held))
+{
+  return held <= capacity && extra <= capacity - held;
+}
+
 /* Clamp each relative limit or offset to the part of the input that remains. */
 static inline uint64_t femu_pipeline_boundary(uint64_t start, uint64_t end, uint64_t amount)
   _requires(start <= end)

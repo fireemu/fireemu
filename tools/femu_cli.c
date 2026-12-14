@@ -1118,9 +1118,14 @@ typedef struct {
   /* Pub/Sub's settings (`femu_ps_port.h`), with its own copy of `pubsub.projectNumbers`. */
   femu_ps_settings_t pubsub;
   femu_ps_project_number_t *pubsub_numbers;
+  femu_arena_t text_arena;
+  const femu_json_val_t *text_indexes;
+  char *text_document;
 } up_owned_t;
 
 static void up_owned_free(up_owned_t *o) {
+  femu_arena_destroy(&o->text_arena);
+  free(o->text_document);
   if (o->has_config) femu_config_destroy(&o->config);
   free(o->discovered_json);
   free(o->firestore_rules);
@@ -1717,7 +1722,8 @@ static bool write_missing_indexes(const femu_server_t *srv, const char *file, bo
   return true;
 }
 
-static bool check_text_index_document(const femu_config_t *config) {
+static bool load_text_index_document(up_owned_t *owned) {
+  const femu_config_t *config = &owned->config;
   const char *path = config->firestore_text_index_file;
   if (!config->profile.firestore_enterprise) {
     fprintf(stderr, "error: %s: text indexes need firestore.edition = enterprise\n", path);
@@ -1729,10 +1735,10 @@ static bool check_text_index_document(const femu_config_t *config) {
     fprintf(stderr, "error: %s: %s (os error %d)\n", path, strerror(error), error);
     return false;
   }
-  femu_arena_t arena;
-  if (!femu_arena_init(&arena, 65536)) { free(text); return false; }
+  owned->text_document = text;
+  if (!femu_arena_init(&owned->text_arena, 65536)) return false;
   femu_json_val_t root = {0};
-  bool parsed = femu_json_parse(femu_slice_from_cstr(text), &arena, &root) == FEMU_JSON_OK;
+  bool parsed = femu_json_parse(femu_slice_from_cstr(text), &owned->text_arena, &root) == FEMU_JSON_OK;
   const femu_json_val_t *version = parsed ? femu_json_object_get(&root, femu_slice_from_cstr("schemaVersion")) : NULL;
   const femu_json_val_t *entries = parsed ? femu_json_object_get(&root, femu_slice_from_cstr("indexes")) : NULL;
   const char *why = NULL;
@@ -1750,8 +1756,7 @@ static bool check_text_index_document(const femu_config_t *config) {
     else if (!fields || fields->kind != FEMU_JSON_ARRAY) why = "index.fields is required";
     if (why) fprintf(stderr, "error: %s: indexes[%zu]: %s\n", path, i, why);
   }
-  femu_arena_destroy(&arena);
-  free(text);
+  if (!why) owned->text_indexes = entries;
   return !why;
 }
 
@@ -2042,7 +2047,7 @@ static int cmd_up(int argc, char **argv) {
                                   &cfg.storage_port_enabled, &cfg.storage_port);
   cfg.auth_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_AUTH) == 0U;
   cfg.firestore_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FIRESTORE) == 0U;
-  if (!cfg.firestore_disabled && owned.config.has_text_index_file && !check_text_index_document(&owned.config)) {
+  if (!cfg.firestore_disabled && owned.config.has_text_index_file && !load_text_index_document(&owned)) {
     free(appcheck_config);
     up_owned_free(&owned);
     return 1;
@@ -2369,6 +2374,7 @@ static int cmd_up(int argc, char **argv) {
   if (owned.has_config && owned.config.has_deleted_database_id_cooldown) {
     femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned.config.deleted_database_id_cooldown_seconds);
   }
+  srv.services.fs_text_indexes = owned.text_indexes;
   srv.services.auth_log_action_codes_active = srv.services.profile.auth_log_action_codes && !log_quiet;
   srv.services.rules_denial_log_active = srv.services.profile.rules_denial_log && !log_quiet;
   if (owned.has_config) {
