@@ -23,6 +23,13 @@ uint8_t nondet_u8(void);
 uint32_t nondet_u32(void);
 uint64_t nondet_u64(void);
 
+void proof_crypto_standard_alphabet(void) {
+  uint8_t byte = nondet_u8();
+  uint8_t sextet = byte & 63U;
+  assert(b64std_alphabet[sextet] == FemuCrypto_b64std_encode_sextet(sextet));
+  assert(b64std_inverse[byte] == FemuCrypto_b64std_decode_byte(byte));
+}
+
 void proof_json_decimal_append(void) {
   uint64_t accumulated = nondet_u64(), limit = nondet_u64();
   uint8_t digit = nondet_u8();

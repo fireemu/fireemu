@@ -541,6 +541,10 @@ static void st_md5_block(uint32_t st[4], const uint8_t block[64]) {
              ((uint32_t)block[j * 4U + 2U] << 16U) | ((uint32_t)block[j * 4U + 3U] << 24U);
   }
   uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+  /* Constant round indices let Clang emit immediate rotates and fixed message loads. */
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
   for (uint32_t i = 0U; i < 64U; i++) {
     uint32_t f, g;
     if (i < 16U) {
@@ -7334,6 +7338,8 @@ static bool se_hashes_verified(se_ctx_t *c, const femu_json_val_t *meta, femu_sl
   se_hashes_t d;
   femu_slice_t refusal = femu_slice_from_cstr("");
   if (!se_declared_hashes(c, meta, &d, &refusal)) return se_gcs_err(c, 400U, refusal, "invalid") && false;
+  /* The commit computes both resource hashes even when the client supplied neither. */
+  if (!d.has_md5 && !d.has_crc) return true;
   bool has_md5 = d.has_md5, has_crc = d.has_crc;
   femu_slice_t md5_raw = femu_slice_from_bytes(d.md5, 16U), crc_raw = femu_slice_from_bytes(d.crc, 4U);
   uint8_t digest[16], sum_be[4];

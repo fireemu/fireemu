@@ -253,6 +253,12 @@ The same opt-in parser maps the bare token `-0` to a binary64 zero with a negati
 
 `StorageCopyContentType` models the destination write and read for an omitted, empty, long, non-string, or control-character content type. It checks that a refusal leaves the destination unchanged and a read preserves the stored value. Its negative controls drop an explicit empty value, reject a long override, or overwrite the copy source. The model abstracts the JSON parser and the version store. The PICT-driven runtime checks cover both profiles and copy verbs, and a strict-profile test reads from a retained source generation with the persisted empty-content marker.
 
+### Storage media checksums and standard Base64
+
+CBMC checks the standard Base64 tables used for complete groups against the extracted F* functions for all 64 sextets and 256 input bytes, including invalid bytes. The proof covers the alphabet mapping only. Padding and tail handling still use the extracted functions. Storage checks declared hashes before admission and computes resource hashes at commit. The Clang unroll directive changes code generation for the existing MD5 rounds. The compiler and the Storage checksum integration remain outside the table proof.
+
+Run `build/femu_cli exec --only storage --storage-port 0 --project demo-app -- python3 tools/bench/storage-media.py` to measure 16 KiB overwrites and reads on one HTTP connection. The client checks every status and compares each download with the original bytes. Rates include client overhead.
+
 ### Large Storage media and spool ownership
 
 Explicit `storage.maxObjectBytes`, `storage.bufferedBodyBudgetBytes`, and `storage.spillObjectBytes` support the measured ordinary 17 MiB upload. The known-length HTTP path reserves the declared body while it is outstanding, releases the reservation on dispatch or disconnect, and reports budget exhaustion as 503 with `Retry-After: 1`. A committed spill is a runtime temporary file owned by the Storage value. Copy-on-write roots, archived generations, and named snapshot transfers retain the value or its attachment. Internal routing separators retain only the key of attached values. The Rust differential fixture covers both profiles, 16 MiB and 24 MiB receive budgets, overlapping connections, complete and range reads, overwrite, delete, snapshot restore, and last-owner file removal. Run `python3 test/differential/storage_large_objects.py build/femu_cli /path/to/firebase-emulator/target/debug/fireemu`.
