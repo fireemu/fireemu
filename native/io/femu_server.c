@@ -5216,6 +5216,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
       return false;
     }
   }
+  srv->ttl_sweep_interval_seconds = 86400U;
   srv->auth_disabled = cfg->auth_disabled;
   if (!cfg->firestore_disabled) {
     srv->firestore_listen_fd = femu_tcp_listen_host(cfg->hosts.firestore, cfg->firestore_port, &srv->bound_firestore_port);
@@ -5781,7 +5782,7 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   if (srv->ttl_sweep_interval_seconds > 0U && srv->ttl_sweep_interval_seconds <= (uint64_t)INT64_MAX &&
       srv->bound_firestore_port != 0U) {
     femu_i128_t interval_ns = femu_i128_from_sec_nanos((int64_t)srv->ttl_sweep_interval_seconds, 0U);
-    if (!srv->ttl_sweep_initialized) {
+    if (!srv->ttl_sweep_initialized || femu_i128_cmp(now_post, srv->last_ttl_clock_ns) < 0) {
       srv->ttl_sweep_initialized = true;
       if (!femu_i128_checked_add(now_post, interval_ns, &srv->next_ttl_sweep_ns)) {
         srv->ttl_sweep_interval_seconds = 0U;
@@ -5789,10 +5790,12 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
     } else if (femu_i128_cmp(now_post, srv->next_ttl_sweep_ns) >= 0) {
       size_t swept = 0U;
       (void)femu_fs_admin_ttl_sweep(&srv->services, femu_slice_from_cstr(srv->project_id), now_post, &swept);
+      if (swept > 0U) notify_active_h2_listen_streams(srv, NULL);
       if (!femu_i128_checked_add(now_post, interval_ns, &srv->next_ttl_sweep_ns)) {
         srv->ttl_sweep_interval_seconds = 0U;
       }
     }
+    srv->last_ttl_clock_ns = now_post;
   }
   (void)femu_timer_queue_run_due(
       &srv->timers, now_post, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);

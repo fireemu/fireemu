@@ -348,6 +348,7 @@ typedef struct {
   uint64_t ttl_sweep_interval_seconds;
   bool ttl_sweep_initialized;
   femu_i128_t next_ttl_sweep_ns;
+  femu_i128_t last_ttl_clock_ns;
   femu_vclock_t clock;
   femu_vclock_checkpoint_t baseline_clock;
   bool snap_clock_valid[FEMU_BTREE_MAX_SNAPSHOTS];

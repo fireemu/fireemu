@@ -523,25 +523,36 @@ static int request(client_t *c, const char *url, const char *token, const char *
       }
     } else if ((size_t)(eol - h) >= 15U && strncasecmp(h, "content-length:", 15U) == 0) {
       const char *v = h + 15U;
-      while (v < eol && (*v == ' ' || *v == '\t')) v++;
-      char clbuf[32];
-      size_t cln = 0U;
-      while (v < eol && *v != ' ' && *v != '\t' && cln + 1U < sizeof(clbuf)) clbuf[cln++] = *v++;
-      clbuf[cln] = '\0';
-      char *endp = NULL;
-      unsigned long long parsed = strtoull(clbuf, &endp, 10);
-      if (cln == 0U || endp == clbuf || *endp != '\0' || parsed > (unsigned long long)SIZE_MAX) {
+      const char *end = eol;
+      while (v < end && (*v == ' ' || *v == '\t')) v++;
+      while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
+      if (v == end) {
         free(raw);
         *err_msg = "malformed Content-Length header";
         return 2;
       }
-      if (has_content_length && content_length != (size_t)parsed) {
+      size_t parsed = 0U;
+      for (const char *p = v; p < end; p++) {
+        if (*p < '0' || *p > '9') {
+          free(raw);
+          *err_msg = "malformed Content-Length header";
+          return 2;
+        }
+        size_t d = (size_t)(*p - '0');
+        if (parsed > (SIZE_MAX - d) / 10U) {
+          free(raw);
+          *err_msg = "Content-Length overflow";
+          return 2;
+        }
+        parsed = parsed * 10U + d;
+      }
+      if (has_content_length && content_length != parsed) {
         free(raw);
         *err_msg = "conflicting Content-Length headers";
         return 2;
       }
       has_content_length = true;
-      content_length = (size_t)parsed;
+      content_length = parsed;
     }
     h = eol + 2;
   }
