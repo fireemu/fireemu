@@ -41,6 +41,7 @@
 #include "femu_tzdb_bundle.h"
 #include "femu_server.h"
 #include "femu_control_sessions.h"
+#include "femu_storage_form.h"
 #include "femu_services.h"
 #include "femu_eventarc_channels.h"
 #include "femu_services_internal.h"
@@ -25725,6 +25726,71 @@ static uint16_t st_rules_route(femu_services_t *svc, femu_arena_t *arena, const 
   return st;
 }
 
+static femu_slice_t tsf_s(const char *text) { return femu_slice_from_cstr(text); }
+
+/* The form upload's pure parts (reference `parse_form_data`, `check_post_policy`). */
+static FEMU_TEST_NOINLINE void test_storage_form_parse_and_policy(void) {
+  femu_arena_t arena_store;
+  CHECK(femu_arena_init(&arena_store, 1U << 16));
+  femu_arena_t *arena = &arena_store;
+  femu_st_form_t form;
+  femu_slice_t error;
+  const char *ct = "multipart/form-data; boundary=\"b\"";
+  const char *body = "--b\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nk1\r\n"
+                     "--b\nContent-Disposition: form-data; name=x\n\nv\xff\n"
+                     "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\nContent-Type: text/p\r\n\r\n"
+                     "B\r\nY\r\n--b--\r\n";
+  CHECK(femu_storage_parse_form_data(tsf_s(ct), tsf_s(body), arena, &form, &error) == FEMU_ST_FORM_OK);
+  CHECK(form.count == 3U);
+  CHECK(!form.parts[0].file && femu_slice_eq(form.parts[0].name, tsf_s("key")) && femu_slice_eq(form.parts[0].value, tsf_s("k1")));
+  /* An LF-only part; text that is not UTF-8 reads as U+FFFD. */
+  CHECK(femu_slice_eq(form.parts[1].name, tsf_s("x")) && femu_slice_eq(form.parts[1].value, tsf_s("v\xef\xbf\xbd")));
+  CHECK(form.parts[2].file && form.parts[2].has_content_type && femu_slice_eq(form.parts[2].content_type, tsf_s("text/p")));
+  CHECK(femu_slice_eq(form.parts[2].value, tsf_s("B\r\nY")));
+  /* The refusals and their words. */
+  CHECK(femu_storage_parse_form_data(tsf_s("multipart/form-data"), tsf_s(body), arena, &form, &error) == FEMU_ST_FORM_REFUSED);
+  CHECK(femu_slice_eq(error, tsf_s("Bad content type. multipart/form-data")));
+  char longct[128];
+  (void)snprintf(longct, sizeof(longct), "multipart/form-data; boundary=%071d", 0);
+  CHECK(femu_storage_parse_form_data(tsf_s(longct), tsf_s(body), arena, &form, &error) == FEMU_ST_FORM_REFUSED);
+  CHECK(femu_slice_eq(error, tsf_s("multipart boundary is too long")));
+  CHECK(femu_storage_parse_form_data(tsf_s(ct), tsf_s("--b--\r\n"), arena, &form, &error) == FEMU_ST_FORM_REFUSED);
+  CHECK(femu_slice_eq(error, tsf_s("Failed to parse multipart part: Missing header-body separator.")));
+  CHECK(femu_storage_parse_form_data(tsf_s(ct), tsf_s("--b\r\nX: y\r\n\r\nz\r\n--b--"), arena, &form, &error) ==
+        FEMU_ST_FORM_REFUSED);
+  CHECK(femu_slice_eq(error, tsf_s("Failed to parse multipart form-data. Missing 'name' in Content-Disposition header.")));
+  CHECK(femu_slice_eq(femu_storage_form_trim(tsf_s("\xe3\x80\x80 a\t\xc2\xa0")), tsf_s("a")));
+
+  /* The policy: {"expiration":"2030-01-01T00:00:00Z","conditions":[["starts-with","$key","p/"],
+   * {"bucket":"bk"},["content-length-range",2,4]]} */
+  const char *doc = "eyJleHBpcmF0aW9uIjoiMjAzMC0wMS0wMVQwMDowMDowMFoiLCJjb25kaXRpb25zIjpbWyJzdGFydHMtd2l0aCIsIiRrZXki"
+                    "LCJwLyJdLHsiYnVja2V0IjoiYmsifSxbImNvbnRlbnQtbGVuZ3RoLXJhbmdlIiwyLDRdXX0=";
+  femu_slice_t names[3] = {tsf_s("Policy"), tsf_s("X-Goog-Signature"), tsf_s("key")};
+  femu_slice_t values[3] = {tsf_s(doc), tsf_s("s"), tsf_s("p/o")};
+  femu_slice_t detail;
+  const int64_t now = 1893455999; /* 2029-12-31T23:59:59Z */
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now, arena, &detail) == FEMU_ST_POLICY_OK);
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now + 1, arena, &detail) == FEMU_ST_POLICY_OK);
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now + 2, arena, &detail) == FEMU_ST_POLICY_EXPIRED);
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 5U, now, arena, &detail) == FEMU_ST_POLICY_TOO_LARGE);
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 1U, now, arena, &detail) == FEMU_ST_POLICY_TOO_SMALL);
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("other"), 3U, now, arena, &detail) == FEMU_ST_POLICY_CONDITION);
+  CHECK(femu_slice_eq(detail, tsf_s("{\"bucket\":\"bk\"}")));
+  values[2] = tsf_s("q/o");
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now, arena, &detail) == FEMU_ST_POLICY_CONDITION);
+  CHECK(femu_slice_eq(detail, tsf_s("[\"starts-with\",\"$key\",\"p/\"]")));
+  CHECK(femu_storage_check_post_policy(names + 1, values + 1, 2U, tsf_s("bk"), 3U, now, arena, &detail) ==
+        FEMU_ST_POLICY_UNSIGNED);
+  CHECK(femu_storage_check_post_policy(names, values, 1U, tsf_s("bk"), 3U, now, arena, &detail) == FEMU_ST_POLICY_UNSIGNED);
+  values[0] = tsf_s("e30!");
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now, arena, &detail) == FEMU_ST_POLICY_MALFORMED);
+  CHECK(femu_slice_eq(detail, tsf_s("the policy is not base64")));
+  values[0] = tsf_s("e30=");
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now, arena, &detail) == FEMU_ST_POLICY_MALFORMED);
+  CHECK(femu_slice_eq(detail, tsf_s("the policy has no valid expiration")));
+  femu_arena_destroy(arena);
+}
+
 static FEMU_TEST_NOINLINE void test_storage_dedicated_ruleset(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 256U * 1024U));
@@ -26252,8 +26318,10 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, NULL, NULL) == 403U); /* Old rules stay */
   /* Only the exact path is the rules route. The listener's control-token and body-size checks compare the raw
    * path, so another spelling of it must not reach the handler behind them. */
+  /* `/%69nternal/setRules` is not among them: the reference reads the reserved prefixes on the path as sent, so it is an
+   * XML upload of `setRules` to the bucket `%69nternal` (storage_xml_put_delete.py). */
   static const char *const kRulesAliases[] = {"/internal/setRule%73", "/internal/setRules/", "//internal/setRules",
-                                              "/%69nternal/setRules", "/internal//setRules"};
+                                              "/internal//setRules"};
   for (size_t i = 0U; i < sizeof(kRulesAliases) / sizeof(kRulesAliases[0]); i++) {
     CHECK(sp_text(&w, "PUT", kRulesAliases[i], "", NULL, "application/json",
                   "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"rules_version = '2';\\nservice "
@@ -29871,6 +29939,7 @@ void test_functions_python(void);
   X(test_fs_conformance_query_refusal_reference_rows) \
   X(test_fs_conformance_listen_request_query) \
   X(test_fs_conformance_emulator_routes) \
+  X(test_storage_form_parse_and_policy) \
   X(test_storage_dedicated_ruleset) \
   X(test_storage_port_firebase_dialect) \
   X(test_storage_port_rules_and_identity) \

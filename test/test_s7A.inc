@@ -7,6 +7,7 @@
 
 #define FEMU_TEST_SUITES_S7A(X) \
   X(test_s7a_multipart_delimiters) \
+  X(test_s7a_gap_set_rules_doubled_slash) \
   X(test_s7a_firebase_protocol_roundtrip) \
   X(test_s7a_list_page_budget) \
   X(test_s7a_event_refusal) \
@@ -590,9 +591,6 @@ static FEMU_TEST_NOINLINE void test_s7a_set_rules_invalid(void) {
     static const char *const k_paths[] = {"internal/setRules", "//internal/setRules", "/internal/setRules/",
                                           "///internal/setRules//"};
     for (size_t i = 0U; i < 4U; i++) {
-      /* Under strict a path with a doubled leading slash is read as the XML-style `/bucket/object` and answered 403:
-         see `test_s7a_gap_set_rules_doubled_slash`. */
-      if (strict != 0 && k_paths[i][0] == '/' && k_paths[i][1] == '/') continue;
       S7A_STATUS(s5_req(&s, "PUT", k_paths[i], S5_NONE, S7A_SET_ALLOW), 501U);
       CHECK(s7a_anonymous_upload(&s, "noncanonical-route.txt") == 403U);
     }
@@ -1019,7 +1017,8 @@ static FEMU_TEST_NOINLINE void test_s7a_strict_null_request_metadata(void) {
    in force). This build routes the rules route on the exact raw path (`se_route`, femu_storage.c:8315) and reads a path
    with a doubled leading slash as the XML-style `/bucket/object` PUT, which an unsigned strict request answers 403
    `AccessDenied` (femu_storage.c:7974). */
-static FEMU_TEST_NOINLINE void test_s7a_gap_set_rules_doubled_slash(void) __attribute__((unused));
+/* The reference judges the reserved prefixes on the path as sent with its leading slashes trimmed (`fallback_route`),
+   so a doubled leading slash is still the 501 catch-all under strict. */
 static FEMU_TEST_NOINLINE void test_s7a_gap_set_rules_doubled_slash(void) {
   static const char *const k_paths[] = {"//internal/setRules", "///internal/setRules//"};
   for (size_t i = 0U; i < 2U; i++) {

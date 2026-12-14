@@ -63,8 +63,7 @@ def exercise(host, index, case):
 
 def main():
     native, rust = [Path(arg).resolve() for arg in sys.argv[1:3]]
-    # The form-data upload is not implemented in the server yet (it answers 501): pass "form" to compare it.
-    routes = sys.argv[3:] or ["patch"]
+    routes = sys.argv[3:] or ["patch", "form"]
     cases = [(route, field, name) for route in routes for field in FIELDS for name in NAMES]
     differences = []
     for profile in ("emulator", "strict"):

@@ -1,5 +1,6 @@
 # Storage s7 グループA: storage.rsの参照テストのうち、これまでのStorageテストが覆っていないものの移植（test/test_s7A.inc）。
 test_s7a_multipart_delimiters
+test_s7a_gap_set_rules_doubled_slash
 test_s7a_firebase_protocol_roundtrip
 test_s7a_list_page_budget
 test_s7a_event_refusal
