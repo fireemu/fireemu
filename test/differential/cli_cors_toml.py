@@ -30,9 +30,9 @@ def main(native, reference):
             assert expected == actual, (row, expected, actual)
         for key in ('storage.cors."demo-a.appspot.com".extra', 'storage.other."demo-a.appspot.com"'):
             path.write_text(f"schemaVersion = 1\n[[{key}]]\n")
-            assert outcome(reference, path, "storage.cors")[:2] == (1, b""), key
-            status, stdout, stderr = outcome(native, path, "storage.cors")
-            assert status == 1 and not stdout and b"arrays of tables are not supported" in stderr, (key, stderr)
+            # A table of arrays anywhere is valid TOML; the configuration reader refuses it exactly as the reference.
+            expected, actual = (outcome(cli, path, "storage.cors") for cli in (reference, native))
+            assert expected[:2] == (1, b"") and actual == expected, (key, expected, actual)
             count += 1
     print(f"{count} Storage CORS table cases match")
 

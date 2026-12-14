@@ -1,0 +1,4 @@
+[fruit.apple.texture]
+x = 1
+[fruit]
+apple.taste.sweet = true

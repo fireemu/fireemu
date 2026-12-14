@@ -1,0 +1,7 @@
+Source	Prefix	Content	Outcome
+valid	schema	plain	accept
+valid	schema	tablearray	accept
+valid	schema	datetime	refuse
+invalid	schema	redefinition	refuse
+valid	none	plain	refuse
+mutant	schema	dotted	accept

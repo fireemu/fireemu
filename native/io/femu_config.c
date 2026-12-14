@@ -92,8 +92,6 @@ static inline uint8_t femu_config_scheduler_refusal(bool catch_up_ok, bool virtu
 #include "femu_appcheck.h"
 #include "femu_appcheck_fields.h"
 #include "femu_appcheck_text.h"
-#include "femu_appcheck_toml.h"
-#include "femu_toml_tables.h"
 #include "femu_appcheck_metadata_pal.h"
 #include "femu_ps_error.h"
 #include "femu_config_number.h"
@@ -3306,12 +3304,8 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
     }
   }
   if (is_toml) {
-    if (text.len > 0U && !femu_utf8_validate(text.ptr, text.len)) {
-      ok = cfg_fail(c, "config is not UTF-8");
-    } else {
-      /* The CLI prints its escaped path once, followed immediately by a source position when present. */
-      ok = femu_config_toml_to_json(text, c->detail != NULL ? "" : label, arena, &json, c->err, c->err_cap);
-    }
+    /* The CLI prints its escaped path once, followed immediately by a source position when present. */
+    ok = femu_config_toml_to_json(text, c->detail != NULL ? "" : label, arena, &json, c->err, c->err_cap);
   }
   femu_json_val_t root;
   femu_json_parse_opts_t opts = {32U, false};
@@ -3425,6 +3419,7 @@ bool femu_config_inspect_text(const char *path, femu_slice_t input, femu_config_
 
 /* --- TOML subset --- */
 
+#include "femu_toml_datetime.h"
 #include "femu_toml_number.h"
 #include "femu_toml_text.h"
 
@@ -3432,10 +3427,26 @@ bool femu_config_inspect_text(const char *path, femu_slice_t input, femu_config_
 
 typedef enum { TOML_VALUE, TOML_TABLE, TOML_TABLE_ARRAY } toml_kind_t;
 
+/* The kind of the last value parsed; the names follow the reference's "cannot extend value of type" diagnostics. */
+typedef enum {
+  TOML_V_STRING,
+  TOML_V_INTEGER,
+  TOML_V_FLOAT,
+  TOML_V_BOOLEAN,
+  TOML_V_DATETIME,
+  TOML_V_ARRAY,
+  TOML_V_TABLE
+} toml_value_kind_t;
+
+static const char *const k_toml_value_kind_names[] = {"string", "integer", "float", "boolean", "datetime", "array",
+                                                       "inline table"};
+
 typedef struct toml_node {
   femu_slice_t key;
   toml_kind_t kind;
   bool header_defined;     /* opened by its own `[header]` */
+  bool dotted;             /* created by a dotted key; only such tables take more dotted keys */
+  uint8_t value_kind;      /* a leaf's `toml_value_kind_t`, for diagnostics */
   femu_slice_t value_json; /* a leaf's value */
   struct toml_node *first;
   struct toml_node *last;
@@ -3501,6 +3512,9 @@ typedef struct {
   femu_arena_t *arena;
   bool failed;
   bool nonfinite;
+  bool datetime;       /* a datetime value was read (refused after parsing, like the reference) */
+  bool only_datetimes; /* re-parse that marks only datetimes, to tell which special value is reported */
+  uint8_t value_kind;  /* `toml_value_kind_t` of the value just read */
 } toml_t;
 
 static bool toml_fail_at(toml_t *t, size_t at, const char *fmt, ...) {
@@ -3706,13 +3720,20 @@ static bool is_bare_key_char(int ch) {
 
 #define TOML_MAX_KEY_PARTS 16U
 
-/* A dotted key: up to `TOML_MAX_KEY_PARTS` bare or quoted parts. */
-static bool toml_key(toml_t *t, femu_slice_t *parts, size_t *count) {
+/* A dotted key: up to `TOML_MAX_KEY_PARTS` bare or quoted parts, and where each part starts. */
+typedef struct {
+  femu_slice_t parts[TOML_MAX_KEY_PARTS];
+  size_t at[TOML_MAX_KEY_PARTS];
+  size_t count;
+} toml_key_t;
+
+static bool toml_key_parts(toml_t *t, femu_slice_t *parts, size_t *at, size_t *count) {
   *count = 0U;
   for (;;) {
     toml_skip_spaces(t);
     int ch = toml_peek(t, 0U);
     femu_slice_t part;
+    size_t part_at = t->pos;
     if (ch == '"' || ch == '\'') {
       if (!toml_string(t, &part, false)) return false;
     } else {
@@ -3722,11 +3743,16 @@ static bool toml_key(toml_t *t, femu_slice_t *parts, size_t *count) {
       part = femu_slice_from_bytes(t->s + s, t->pos - s);
     }
     if (*count == TOML_MAX_KEY_PARTS) return toml_fail_at(t, t->pos, "key has too many parts");
+    if (at != NULL) at[*count] = part_at;
     parts[(*count)++] = part;
     toml_skip_spaces(t);
     if (toml_peek(t, 0U) != '.') return true;
     t->pos++;
   }
+}
+
+static bool toml_key(toml_t *t, toml_key_t *key) {
+  return toml_key_parts(t, key->parts, key->at, &key->count);
 }
 
 static toml_node_t *node_new(toml_t *t, femu_slice_t key, toml_kind_t kind) {
@@ -3751,40 +3777,63 @@ static void node_append(toml_node_t *table, toml_node_t *child) {
   table->last = child;
 }
 
-/* `parts[0..count)` joined with dots, for messages. */
-static void key_name(const femu_slice_t *parts, size_t count, char *out, size_t cap) {
-  size_t n = 0U;
-  out[0] = '\0';
-  for (size_t i = 0U; i < count; i++) {
-    int k = snprintf(out + n, cap - n, "%s%.*s", i > 0U ? "." : "", (int)parts[i].len, (const char *)parts[i].ptr);
-    if (k < 0 || (size_t)k >= cap - n) return;
-    n += (size_t)k;
-  }
+
+static bool toml_duplicate_key(toml_t *t, size_t at) {
+  return toml_fail_at(t, at, "duplicate key");
 }
 
-/* The table `parts[0..count)` names below `root`, made as needed; `NULL` (after failing) when a part is a value. */
-static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const femu_slice_t *parts, size_t count, size_t at) {
+static bool toml_cannot_extend(toml_t *t, const toml_node_t *value, size_t at) {
+  return toml_fail_at(t, at, "cannot extend value of type %s with a dotted key", k_toml_value_kind_names[value->value_kind]);
+}
+
+/* The table `key->parts[0..count)` names below `root`, made as needed; `NULL` (after failing) when it cannot be
+ * entered. As in the reference's `descend_path`: a table of arrays is entered at its last row; a dotted key
+ * (`dotted`) cannot enter a table a header defined; crossing a value fails at that value's part. A dotted key also
+ * cannot put its value in a table that dotted keys did not make (the reference's "mixed table types"): that fails at
+ * the value's own part. */
+static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const toml_key_t *key, size_t count, bool dotted) {
   toml_node_t *cur = root;
   for (size_t i = 0U; i < count; i++) {
-    toml_node_t *next = node_child(cur, parts[i]);
+    toml_node_t *next = node_child(cur, key->parts[i]);
     if (next == NULL) {
-      next = node_new(t, parts[i], TOML_TABLE);
+      next = node_new(t, key->parts[i], TOML_TABLE);
       if (next == NULL) {
-        (void)toml_fail_at(t, at, "out of memory");
+        (void)toml_fail_at(t, key->at[i], "out of memory");
         return NULL;
       }
+      next->dotted = dotted;
       node_append(cur, next);
-    } else if (femu_toml_visit_row(next->kind == TOML_TABLE_ARRAY, i + 1U < count, next->last != NULL)) {
+    } else if (next->kind == TOML_VALUE) {
+      if (next->value_kind == TOML_V_TABLE) (void)toml_duplicate_key(t, key->at[i]);
+      else (void)toml_cannot_extend(t, next, key->at[i]);
+      return NULL;
+    } else if (next->kind == TOML_TABLE_ARRAY) {
       next = next->last;
-    } else if (next->kind != TOML_TABLE) {
-      char name[256];
-      key_name(parts, i + 1U, name, sizeof(name));
-      (void)toml_fail_at(t, at, "%s is not a table", name);
+    } else if (dotted && next->header_defined) {
+      (void)toml_duplicate_key(t, key->at[i]);
       return NULL;
     }
     cur = next;
   }
+  if (dotted && count > 0U && !cur->dotted) {
+    (void)toml_duplicate_key(t, key->at[count]);
+    return NULL;
+  }
   return cur;
+}
+
+/* Store the value just read as the leaf `key->parts[count - 1]` of `table`. */
+static bool toml_put_leaf(toml_t *t, toml_node_t *table, const toml_key_t *key, const toml_buf_t *value) {
+  size_t last = key->count - 1U;
+  if (node_child(table, key->parts[last]) != NULL) return toml_duplicate_key(t, key->at[last]);
+  toml_node_t *leaf = node_new(t, key->parts[last], TOML_VALUE);
+  uint8_t *copy = leaf != NULL ? (uint8_t *)femu_arena_alloc(t->arena, value->len + 1U) : NULL;
+  if (copy == NULL || value->oom) return toml_fail_at(t, key->at[0], "out of memory");
+  if (value->len > 0U) memcpy(copy, value->buf, value->len);
+  leaf->value_json = femu_slice_from_bytes(copy, value->len);
+  leaf->value_kind = t->value_kind;
+  node_append(table, leaf);
+  return true;
 }
 
 static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth);
@@ -3803,10 +3852,8 @@ static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
       return toml_serialize(root, out);
     }
     if (toml_peek(t, 0U) == -1) return toml_fail_at(t, after_separator, "unclosed inline table, expected `}`");
-    size_t key_at = t->pos;
-    femu_slice_t parts[TOML_MAX_KEY_PARTS];
-    size_t count = 0U;
-    if (!toml_key(t, parts, &count)) return false;
+    toml_key_t key;
+    if (!toml_key(t, &key)) return false;
     if (!toml_skip_blank(t)) return false;
     if (toml_peek(t, 0U) != '=') return toml_fail_at(t, t->pos, "expected =");
     t->pos++;
@@ -3816,21 +3863,8 @@ static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
       free(value.buf);
       return false;
     }
-    toml_node_t *table = toml_walk(t, root, parts, count - 1U, key_at);
-    bool ok = table != NULL && !value.oom;
-    if (ok && node_child(table, parts[count - 1U]) != NULL) {
-      char name[256];
-      key_name(parts, count, name, sizeof(name));
-      ok = toml_fail_at(t, key_at, "duplicate key %s", name);
-    }
-    toml_node_t *leaf = ok ? node_new(t, parts[count - 1U], TOML_VALUE) : NULL;
-    uint8_t *copy = leaf != NULL ? (uint8_t *)femu_arena_alloc(t->arena, value.len + 1U) : NULL;
-    if (ok && copy == NULL) ok = toml_fail_at(t, key_at, "out of memory");
-    if (ok) {
-      memcpy(copy, value.buf, value.len);
-      leaf->value_json = femu_slice_from_bytes(copy, value.len);
-      node_append(table, leaf);
-    }
+    toml_node_t *table = toml_walk(t, root, &key, key.count - 1U, true);
+    bool ok = table != NULL && toml_put_leaf(t, table, &key, &value);
     free(value.buf);
     if (!ok) return false;
     size_t after_value = t->pos;
@@ -3909,6 +3943,7 @@ static bool toml_integer(toml_t *t, toml_buf_t *out, size_t at, size_t first, ui
   char num[24];
   (void)snprintf(num, sizeof(num), "%s%" PRIu64, negative && n > 0U ? "-" : "", n);
   tb_puts(out, num);
+  t->value_kind = TOML_V_INTEGER;
   return true;
 }
 
@@ -3950,6 +3985,7 @@ static bool toml_float(toml_t *t, toml_buf_t *out, size_t at, size_t i) {
   femu_json_err_t status = femu_json_parse_preserve_number_kinds(token, t->arena, &value);
   if (status == FEMU_JSON_ERR_NUMBER_RANGE) return toml_fail_at(t, at, "floating-point number overflowed");
   if (status != FEMU_JSON_OK) return toml_fail_at(t, at, "out of memory");
+  t->value_kind = TOML_V_FLOAT;
   return true;
 }
 
@@ -3962,9 +3998,9 @@ static bool toml_number(toml_t *t, toml_buf_t *out, size_t at) {
   if (first == end) return toml_fail_at(t, at, "string values must be quoted, expected literal string");
   if (s[first] == '+' || s[first] == '-') return toml_fail_at(t, first, "redundant numeric sign, expected nothing");
   if (end - first == 3U && (memcmp(s + first, "nan", 3U) == 0 || memcmp(s + first, "inf", 3U) == 0)) {
-    /* TOML has no null. A temporary marker lets us report the full key after parsing all tables. */
     t->nonfinite = true;
-    tb_puts(out, "null");
+    t->value_kind = TOML_V_FLOAT;
+    tb_puts(out, t->only_datetimes ? "0" : "null");
     return true;
   }
   if (s[first] == 'i' || s[first] == 'I') return toml_fail_at(t, first, "invalid float, expected `inf`");
@@ -4007,6 +4043,89 @@ static bool toml_number(toml_t *t, toml_buf_t *out, size_t at) {
   return toml_fail_at(t, at, "string values must be quoted, expected literal string");
 }
 
+/* Two digits at `at` that read as at most `max`. */
+static bool toml_two_digits(const toml_t *t, size_t at, uint32_t max, uint32_t *out) {
+  if (!femu_toml_digit_run(t->s, t->len, at, 2U)) return false;
+  *out = (uint32_t)(t->s[at] - '0') * 10U + (uint32_t)(t->s[at + 1U] - '0');
+  return *out <= max;
+}
+
+/* `HH:MM[:SS[.fraction]]` at `at` (TOML 1.1 makes the seconds optional); the end in `*end`. */
+static bool toml_time(toml_t *t, size_t at, size_t *end) {
+  uint32_t v;
+  if (!femu_toml_digit_run(t->s, t->len, at, 2U) || at + 2U >= t->len || t->s[at + 2U] != ':' ||
+      !femu_toml_digit_run(t->s, t->len, at + 3U, 2U)) {
+    return toml_fail_at(t, at, "invalid time, expected `HH:MM`");
+  }
+  if (!toml_two_digits(t, at, 23U, &v)) return toml_fail_at(t, at, "invalid time, expected hour between 00 and 23");
+  if (!toml_two_digits(t, at + 3U, 59U, &v)) return toml_fail_at(t, at, "invalid time, expected minute between 00 and 59");
+  size_t i = at + 5U;
+  if (i < t->len && t->s[i] == ':') {
+    if (!femu_toml_digit_run(t->s, t->len, i + 1U, 2U)) return toml_fail_at(t, at, "invalid time, expected a two-digit second (SS)");
+    if (!toml_two_digits(t, i + 1U, 60U, &v)) return toml_fail_at(t, at, "invalid time, expected second between 00 and 60");
+    i += 3U;
+    if (i < t->len && t->s[i] == '.') {
+      size_t digits = i + 1U;
+      while (digits < t->len && t->s[digits] >= '0' && t->s[digits] <= '9') digits++;
+      if (digits == i + 1U) return toml_fail_at(t, at, "invalid time, expected digits after `.`");
+      i = digits;
+    }
+  }
+  *end = i;
+  return true;
+}
+
+/* An offset datetime, local datetime, local date or local time starting at `at` (a datetime-shaped token). The
+ * reference refuses every datetime in configuration files once the document has parsed, so this only validates it. */
+static bool toml_datetime(toml_t *t, size_t at) {
+  const uint8_t *s = t->s;
+  size_t i = at;
+  if (femu_toml_digit_run(s, t->len, at, 2U) && at + 2U < t->len && s[at + 2U] == ':') {
+    if (!toml_time(t, at, &i)) return false;
+  } else {
+    uint32_t year = 0U, month, day;
+    if (!femu_toml_digit_run(s, t->len, at, 4U) || at + 4U >= t->len || s[at + 4U] != '-')
+      return toml_fail_at(t, at, "invalid date, expected `YYYY-MM-DD`");
+    for (size_t k = 0U; k < 4U; k++) year = year * 10U + (uint32_t)(s[at + k] - '0');
+    if (!femu_toml_digit_run(s, t->len, at + 5U, 2U)) return toml_fail_at(t, at, "invalid date, expected a two-digit month (MM)");
+    if (!toml_two_digits(t, at + 5U, 12U, &month) || month == 0U)
+      return toml_fail_at(t, at, "invalid date, expected month between 01 and 12");
+    if (at + 7U >= t->len || s[at + 7U] != '-') return toml_fail_at(t, at, "invalid date, expected `-`");
+    if (!femu_toml_digit_run(s, t->len, at + 8U, 2U)) return toml_fail_at(t, at, "invalid date, expected a two-digit day (DD)");
+    uint32_t last = femu_toml_month_days(year, month);
+    if (!toml_two_digits(t, at + 8U, last, &day) || day == 0U)
+      return toml_fail_at(t, at, "invalid date, expected day between 01 and %02u", last);
+    i = at + 10U;
+    bool has_time = i < t->len && (s[i] == 'T' || s[i] == 't');
+    if (!has_time && i + 3U < t->len && s[i] == ' ' && femu_toml_digit_run(s, t->len, i + 1U, 2U) && s[i + 3U] == ':')
+      has_time = true;
+    if (has_time) {
+      if (!toml_time(t, i + 1U, &i)) return false;
+      if (i < t->len && (s[i] == 'Z' || s[i] == 'z')) {
+        i++;
+      } else if (i < t->len && (s[i] == '+' || s[i] == '-')) {
+        uint32_t v;
+        if (!femu_toml_digit_run(s, t->len, i + 1U, 2U) || i + 3U >= t->len || s[i + 3U] != ':' ||
+            !femu_toml_digit_run(s, t->len, i + 4U, 2U)) {
+          return toml_fail_at(t, at, "invalid offset, expected `:` (HH:MM)");
+        }
+        if (!toml_two_digits(t, i + 1U, 23U, &v)) return toml_fail_at(t, at, "invalid offset, expected hour between 00 and 23");
+        if (!toml_two_digits(t, i + 4U, 59U, &v)) return toml_fail_at(t, at, "invalid offset, expected minute between 00 and 59");
+        i += 6U;
+      }
+    }
+  }
+  if (i < t->len && is_token_char(s[i])) return toml_fail_at(t, at, "invalid datetime, expected nothing");
+  t->pos = i;
+  return true;
+}
+
+/* A datetime-shaped token: `YYYY-` or `HH:`. */
+static bool toml_datetime_shaped(const toml_t *t, size_t at) {
+  return (femu_toml_digit_run(t->s, t->len, at, 4U) && at + 4U < t->len && t->s[at + 4U] == '-') ||
+         (femu_toml_digit_run(t->s, t->len, at, 2U) && at + 2U < t->len && t->s[at + 2U] == ':');
+}
+
 static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
   size_t start = t->pos;
   int ch = toml_peek(t, 0U);
@@ -4014,16 +4133,28 @@ static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
     femu_slice_t s;
     if (!toml_string(t, &s, true)) return false;
     tb_put_json_string(out, s);
+    t->value_kind = TOML_V_STRING;
     return true;
   }
   if (ch == '[' || ch == '{') {
     if (depth + 1U > TOML_MAX_DEPTH) return toml_fail_at(t, start, "nested too deeply");
-    return ch == '[' ? toml_array(t, out, depth + 1U) : toml_inline_table(t, out, depth + 1U);
+    bool ok = ch == '[' ? toml_array(t, out, depth + 1U) : toml_inline_table(t, out, depth + 1U);
+    t->value_kind = ch == '[' ? TOML_V_ARRAY : TOML_V_TABLE;
+    return ok;
+  }
+  if (toml_datetime_shaped(t, start)) {
+    if (!toml_datetime(t, start)) return false;
+    /* TOML has no null. A temporary marker lets us report the full key after parsing all tables. */
+    t->datetime = true;
+    t->value_kind = TOML_V_DATETIME;
+    tb_puts(out, "null");
+    return true;
   }
   while (is_token_char(toml_peek(t, 0U))) t->pos++;
   femu_slice_t tok = femu_slice_from_bytes(t->s + start, t->pos - start);
   if (femu_slice_eq(tok, femu_slice_from_cstr("true")) || femu_slice_eq(tok, femu_slice_from_cstr("false"))) {
     tb_put(out, tok.ptr, tok.len);
+    t->value_kind = TOML_V_BOOLEAN;
     return true;
   }
   return toml_number(t, out, start);
@@ -4048,23 +4179,20 @@ static bool toml_serialize(const toml_node_t *table, toml_buf_t *out) {
   return true;
 }
 
-/* Array entries have independent keys and preserve declaration order. */
-static bool toml_append_table(toml_t *t, toml_node_t *root, const femu_slice_t *parts, size_t count,
-                              size_t at, toml_node_t **current) {
-  toml_node_t *parent = toml_walk(t, root, parts, count - 1U, at);
+/* `[[key]]`: a new row at the end of a table of arrays, made as needed. Rows have independent keys and keep their
+ * declaration order. */
+static bool toml_append_table(toml_t *t, toml_node_t *root, const toml_key_t *key, toml_node_t **current) {
+  toml_node_t *parent = toml_walk(t, root, key, key->count - 1U, false);
   if (parent == NULL) return false;
-  femu_slice_t key = parts[count - 1U];
-  toml_node_t *array = node_child(parent, key);
-  if (array != NULL && array->kind != TOML_TABLE_ARRAY) {
-    char name[256];
-    key_name(parts, count, name, sizeof(name));
-    return toml_fail_at(t, at, "%s is already defined", name);
-  }
+  size_t last = key->count - 1U;
+  toml_node_t *array = node_child(parent, key->parts[last]);
+  if (array != NULL && array->kind != TOML_TABLE_ARRAY) return toml_duplicate_key(t, key->at[last]);
   toml_node_t *row = node_new(t, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
-  if (row == NULL) return toml_fail_at(t, at, "out of memory");
+  if (row == NULL) return toml_fail_at(t, key->at[0], "out of memory");
+  row->header_defined = true;
   if (array == NULL) {
-    array = node_new(t, key, TOML_TABLE_ARRAY);
-    if (array == NULL) return toml_fail_at(t, at, "out of memory");
+    array = node_new(t, key->parts[last], TOML_TABLE_ARRAY);
+    if (array == NULL) return toml_fail_at(t, key->at[0], "out of memory");
     node_append(parent, array);
   }
   node_append(array, row);
@@ -4072,69 +4200,50 @@ static bool toml_append_table(toml_t *t, toml_node_t *root, const femu_slice_t *
   return true;
 }
 
-static bool toml_table_array_path(const femu_slice_t *parts, size_t count) {
-  if (count == 2U) return femu_appcheck_toml_path(parts[0].ptr, parts[0].len, parts[1].ptr, parts[1].len);
-  if (count != 3U) return false;
-  if (femu_toml_cors_path(parts[0].ptr, parts[0].len, parts[1].ptr, parts[1].len)) return true;
-  return femu_slice_eq(parts[0], femu_slice_from_cstr("auth")) &&
-         femu_slice_eq(parts[1], femu_slice_from_cstr("mfa")) &&
-         femu_slice_eq(parts[2], femu_slice_from_cstr("providerConfigs"));
-}
-
-static bool toml_header(toml_t *t, toml_node_t *root, toml_node_t **current) {
-  size_t at = t->pos;
-  bool array = toml_peek(t, 1U) == '[';
-  t->pos += array ? 2U : 1U;
-  femu_slice_t parts[TOML_MAX_KEY_PARTS];
-  size_t count = 0U;
-  if (!toml_key(t, parts, &count)) return false;
-  if (array) {
-    if (!toml_table_array_path(parts, count)) {
-      return toml_fail_at(t, at, "arrays of tables are not supported");
-    }
-    if (toml_peek(t, 0U) != ']' || toml_peek(t, 1U) != ']') return toml_fail_at(t, t->pos, "expected ]]");
-    t->pos += 2U;
-    return toml_end_of_line(t) && toml_append_table(t, root, parts, count, at, current);
-  }
-  if (toml_peek(t, 0U) != ']') return toml_fail_at(t, t->pos, "expected ]");
-  t->pos++;
-  toml_node_t *table = toml_walk(t, root, parts, count, at);
-  if (table == NULL) return false;
-  if (table->header_defined) {
-    char name[256];
-    key_name(parts, count, name, sizeof(name));
-    return toml_fail_at(t, at, "table %s is defined twice", name);
+/* `[key]`: a table not yet defined by a header or by dotted keys (an implicit parent may be defined once). */
+static bool toml_define_table(toml_t *t, toml_node_t *root, const toml_key_t *key, toml_node_t **current) {
+  toml_node_t *parent = toml_walk(t, root, key, key->count - 1U, false);
+  if (parent == NULL) return false;
+  size_t last = key->count - 1U;
+  toml_node_t *table = node_child(parent, key->parts[last]);
+  if (table == NULL) {
+    table = node_new(t, key->parts[last], TOML_TABLE);
+    if (table == NULL) return toml_fail_at(t, key->at[0], "out of memory");
+    node_append(parent, table);
+  } else if (table->kind != TOML_TABLE || table->header_defined || table->dotted) {
+    return toml_duplicate_key(t, key->at[last]);
   }
   table->header_defined = true;
   *current = table;
-  return toml_end_of_line(t);
+  return true;
+}
+
+static bool toml_header(toml_t *t, toml_node_t *root, toml_node_t **current) {
+  bool array = toml_peek(t, 1U) == '[';
+  t->pos += array ? 2U : 1U;
+  toml_key_t key;
+  if (!toml_key(t, &key)) return false;
+  if (array) {
+    if (toml_peek(t, 0U) != ']' || toml_peek(t, 1U) != ']') return toml_fail_at(t, t->pos, "expected ]]");
+    t->pos += 2U;
+    return toml_end_of_line(t) && toml_append_table(t, root, &key, current);
+  }
+  if (toml_peek(t, 0U) != ']') return toml_fail_at(t, t->pos, "expected ]");
+  t->pos++;
+  return toml_define_table(t, root, &key, current) && toml_end_of_line(t);
 }
 
 static bool toml_key_value(toml_t *t, toml_node_t *current) {
-  size_t at = t->pos;
-  femu_slice_t parts[TOML_MAX_KEY_PARTS];
-  size_t count = 0U;
-  if (!toml_key(t, parts, &count)) return false;
+  toml_key_t key;
+  if (!toml_key(t, &key)) return false;
   if (toml_peek(t, 0U) != '=') return toml_fail_at(t, t->pos, "expected =");
   t->pos++;
   toml_skip_spaces(t);
-  toml_node_t *table = toml_walk(t, current, parts, count - 1U, at);
+  toml_node_t *table = toml_walk(t, current, &key, key.count - 1U, true);
   if (table == NULL) return false;
-  if (node_child(table, parts[count - 1U]) != NULL) {
-    char name[256];
-    key_name(parts, count, name, sizeof(name));
-    return toml_fail_at(t, at, "duplicate key %s", name);
-  }
+  if (node_child(table, key.parts[key.count - 1U]) != NULL) return toml_duplicate_key(t, key.at[key.count - 1U]);
   toml_buf_t value = {NULL, 0U, 0U, false};
-  bool ok = toml_value(t, &value, 0U);
-  toml_node_t *leaf = ok ? node_new(t, parts[count - 1U], TOML_VALUE) : NULL;
-  uint8_t *copy = leaf != NULL ? (uint8_t *)femu_arena_alloc(t->arena, value.len + 1U) : NULL;
-  if (ok && (copy == NULL || value.oom)) ok = toml_fail_at(t, at, "out of memory");
-  if (ok) {
-    memcpy(copy, value.buf, value.len);
-    leaf->value_json = femu_slice_from_bytes(copy, value.len);
-    node_append(table, leaf);
-  }
+  bool ok = toml_value(t, &value, 0U) && toml_put_leaf(t, table, &key, &value);
   free(value.buf);
   return ok && toml_end_of_line(t);
 }
@@ -4166,15 +4275,72 @@ static bool toml_nonfinite_path(const femu_json_val_t *value, toml_buf_t *path) 
   return false;
 }
 
-static bool toml_nonfinite_error(toml_t *t, femu_slice_t json) {
+/* Parse `text` into `*json` (no special-value check). With `only_datetimes`, non-finite floats read as 0 so that only
+ * datetimes leave a marker. */
+static bool toml_convert(toml_t *t, femu_slice_t *json) {
+  toml_node_t *root = node_new(t, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
+  if (root == NULL) return toml_fail_at(t, 0U, "out of memory");
+  toml_node_t *current = root;
+  while (t->pos < t->len) {
+    toml_skip_spaces(t);
+    int ch = toml_peek(t, 0U);
+    bool ok;
+    if (ch == '#' || ch == '\n' || ch == '\r' || ch < 0) {
+      ok = toml_end_of_line(t);
+    } else if (ch == '[') {
+      ok = toml_header(t, root, &current);
+    } else {
+      ok = toml_key_value(t, current);
+    }
+    if (!ok) return false;
+  }
+  toml_buf_t out = {NULL, 0U, 0U, false};
+  (void)toml_serialize(root, &out);
+  uint8_t *dst = out.oom ? NULL : (uint8_t *)femu_arena_alloc(t->arena, out.len + 1U);
+  if (dst == NULL) {
+    free(out.buf);
+    return toml_fail_at(t, t->pos, "out of memory");
+  }
+  memcpy(dst, out.buf, out.len);
+  dst[out.len] = '\0';
+  free(out.buf);
+  *json = femu_slice_from_bytes(dst, out.len);
+  return true;
+}
+
+/* The path of the special value the reference reports first, into `path`; false when out of memory. */
+static bool toml_special_path(toml_t *t, femu_slice_t json, femu_json_val_t *root, toml_buf_t *path) {
+  if (femu_json_parse(json, t->arena, root) != FEMU_JSON_OK) return false;
+  return toml_nonfinite_path(root, path) && !path->oom;
+}
+
+/* A document with datetimes or non-finite floats parsed. Like the reference, it is refused for a missing
+ * schemaVersion first, then for the special value its stack traversal reaches first. To tell a datetime from a
+ * non-finite float when both occur, the text is parsed again with only datetimes marked: the first marked path is the
+ * same exactly when the reported value is a datetime. */
+static bool toml_special_error(toml_t *t, femu_slice_t text, femu_slice_t json) {
   femu_json_val_t root;
-  if (femu_json_parse(json, t->arena, &root) != FEMU_JSON_OK) return toml_fail_at(t, t->pos, "config does not parse");
   toml_buf_t path = {0};
-  bool found = toml_nonfinite_path(&root, &path);
+  bool found = toml_special_path(t, json, &root, &path);
+  bool is_datetime = t->datetime && !t->nonfinite;
+  if (found && t->datetime && t->nonfinite) {
+    toml_t again = {text.ptr, text.len, 0U, t->label, NULL, 0U, t->arena, false, false, false, true, 0U};
+    femu_slice_t marked;
+    femu_json_val_t marked_root;
+    toml_buf_t marked_path = {0};
+    if (!toml_convert(&again, &marked) || !toml_special_path(&again, marked, &marked_root, &marked_path)) {
+      found = false;
+    } else {
+      is_datetime = marked_path.len == path.len && memcmp(marked_path.buf, path.buf, path.len) == 0;
+    }
+    free(marked_path.buf);
+  }
   if (t->err != NULL && t->err_cap != 0U) {
-    if (!found || path.oom) (void)snprintf(t->err, t->err_cap, "out of memory");
+    if (!found) (void)snprintf(t->err, t->err_cap, "out of memory");
     else if (member(&root, "schemaVersion") == NULL) {
       (void)snprintf(t->err, t->err_cap, "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)");
+    } else if (is_datetime) {
+      (void)snprintf(t->err, t->err_cap, "%s: TOML datetime values are not supported; use a quoted string", path.buf);
     } else {
       (void)snprintf(t->err, t->err_cap, "%s: non-finite TOML numbers are not supported", path.buf);
     }
@@ -4189,35 +4355,15 @@ bool femu_config_toml_to_json(femu_slice_t text,
                               femu_slice_t *out_json,
                               char *err,
                               size_t err_cap) {
-  toml_t t = {text.ptr, text.len, 0U, label, err, err_cap, arena, false, false};
-  toml_node_t *root = node_new(&t, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
-  if (root == NULL) return toml_fail_at(&t, 0U, "out of memory");
-  toml_node_t *current = root;
-  while (t.pos < t.len) {
-    toml_skip_spaces(&t);
-    int ch = toml_peek(&t, 0U);
-    bool ok;
-    if (ch == '#' || ch == '\n' || ch == '\r' || ch < 0) {
-      ok = toml_end_of_line(&t);
-    } else if (ch == '[') {
-      ok = toml_header(&t, root, &current);
-    } else {
-      ok = toml_key_value(&t, current);
-    }
-    if (!ok) return false;
+  /* Keys and strings are copied byte for byte into the JSON, so only UTF-8 text can make valid JSON. */
+  if (text.len > 0U && !femu_utf8_validate(text.ptr, text.len)) {
+    if (err != NULL && err_cap > 0U) (void)snprintf(err, err_cap, "config is not UTF-8");
+    return false;
   }
-  toml_buf_t out = {NULL, 0U, 0U, false};
-  (void)toml_serialize(root, &out);
-  uint8_t *dst = out.oom ? NULL : (uint8_t *)femu_arena_alloc(arena, out.len + 1U);
-  if (dst == NULL) {
-    free(out.buf);
-    return toml_fail_at(&t, t.pos, "out of memory");
-  }
-  memcpy(dst, out.buf, out.len);
-  dst[out.len] = '\0';
-  free(out.buf);
-  femu_slice_t json = femu_slice_from_bytes(dst, out.len);
-  if (t.nonfinite) return toml_nonfinite_error(&t, json);
+  toml_t t = {text.ptr, text.len, 0U, label, err, err_cap, arena, false, false, false, false, 0U};
+  femu_slice_t json;
+  if (!toml_convert(&t, &json)) return false;
+  if (t.nonfinite || t.datetime) return toml_special_error(&t, text, json);
   *out_json = json;
   return true;
 }

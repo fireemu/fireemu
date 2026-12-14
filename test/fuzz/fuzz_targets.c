@@ -2563,6 +2563,31 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_TOML)
+#include "femu_config.h"
+/* TOML configuration reader: an accepted document becomes JSON the configuration reader can parse; a refused one
+ * leaves a NUL-terminated diagnostic; the whole configuration path never accepts what the TOML layer refused. */
+static int fuzz_one(const uint8_t *data, size_t size) {
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, 4096U, 64U * 1024U * 1024U)) return 0;
+  femu_slice_t text = femu_slice_from_bytes(data, size);
+  char err[256];
+  memset(err, 'x', sizeof(err));
+  femu_slice_t json;
+  bool ok = femu_config_toml_to_json(text, "f", &arena, &json, err, sizeof(err));
+  if (ok) {
+    femu_json_val_t root;
+    FUZZ_REQUIRE(femu_json_parse_preserve_number_kinds(json, &arena, &root) == FEMU_JSON_OK);
+    FUZZ_REQUIRE(root.kind == FEMU_JSON_OBJECT);
+  } else {
+    FUZZ_REQUIRE(memchr(err, '\0', sizeof(err)) != NULL && err[0] != '\0');
+  }
+  char cfg_err[256] = {0};
+  if (femu_config_parse(text, true, "f", NULL, NULL, NULL, cfg_err, sizeof(cfg_err))) FUZZ_REQUIRE(ok);
+  femu_arena_destroy(&arena);
+  return 0;
+}
+
 #else
 #error "Select one fuzz target with -DFEMU_FUZZ_TARGET_<NAME>"
 #endif

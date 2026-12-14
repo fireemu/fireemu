@@ -1,0 +1,3350 @@
+[
+ {
+  "check": "compat-message",
+  "file": "test/conformance/toml-cases/nonfinite-then-syntax-error.toml",
+  "c": ":2:7: expected the end of the line",
+  "reference": ":2:5: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/conformance/toml-cases/nonfinite-then-syntax-error.toml",
+  "c": ":3:7: expected the end of the line",
+  "reference": ":3:5: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/conformance/toml-cases/nonfinite-unclosed-array.toml",
+  "c": ":2:1: unterminated array",
+  "reference": ":1:12: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/conformance/toml-cases/nonfinite-unclosed-array.toml",
+  "c": ":3:1: unterminated array",
+  "reference": ":2:12: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/double-comma-01.toml",
+  "c": ":1:22: string values must be quoted, expected literal string",
+  "reference": ":1:22: extra comma in array, expected value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/double-comma-01.toml",
+  "c": ":2:22: string values must be quoted, expected literal string",
+  "reference": ":2:22: extra comma in array, expected value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/double-comma-02.toml",
+  "c": ":1:24: string values must be quoted, expected literal string",
+  "reference": ":1:24: extra comma in array, expected value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/double-comma-02.toml",
+  "c": ":2:24: string values must be quoted, expected literal string",
+  "reference": ":2:24: extra comma in array, expected value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/missing-separator-01.toml",
+  "c": ":1:14: expected , or ]",
+  "reference": ":1:9: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/missing-separator-01.toml",
+  "c": ":2:14: expected , or ]",
+  "reference": ":2:9: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/missing-separator-02.toml",
+  "c": ":1:13: expected , or ]",
+  "reference": ":1:11: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/missing-separator-02.toml",
+  "c": ":2:13: expected , or ]",
+  "reference": ":2:11: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-01.toml",
+  "c": ":2:1: unterminated array",
+  "reference": ":1:24: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-01.toml",
+  "c": ":3:1: unterminated array",
+  "reference": ":2:24: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-02.toml",
+  "c": ":2:1: unterminated array",
+  "reference": ":1:18: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-02.toml",
+  "c": ":3:1: unterminated array",
+  "reference": ":2:18: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-03.toml",
+  "c": ":2:1: unterminated array",
+  "reference": ":1:18: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-03.toml",
+  "c": ":3:1: unterminated array",
+  "reference": ":2:18: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-05.toml",
+  "c": ":2:1: unterminated array",
+  "reference": ":1:27: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-05.toml",
+  "c": ":3:1: unterminated array",
+  "reference": ":2:27: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-07.toml",
+  "c": ":2:1: unterminated array",
+  "reference": ":1:27: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-07.toml",
+  "c": ":3:1: unterminated array",
+  "reference": ":2:27: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-08.toml",
+  "c": ":2:1: unterminated array",
+  "reference": ":1:16: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-close-08.toml",
+  "c": ":3:1: unterminated array",
+  "reference": ":2:16: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-comma-01.toml",
+  "c": ":1:21: expected , or ]",
+  "reference": ":1:16: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-comma-01.toml",
+  "c": ":2:21: expected , or ]",
+  "reference": ":2:16: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-comma-02.toml",
+  "c": ":1:19: expected , or ]",
+  "reference": ":1:17: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-comma-02.toml",
+  "c": ":2:19: expected , or ]",
+  "reference": ":2:17: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-comma-03.toml",
+  "c": ":2:1: unterminated array",
+  "reference": ":1:18: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/no-comma-03.toml",
+  "c": ":3:1: unterminated array",
+  "reference": ":2:18: unclosed array, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/only-comma-01.toml",
+  "c": ":1:18: string values must be quoted, expected literal string",
+  "reference": ":1:18: extra comma in array, expected value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/only-comma-01.toml",
+  "c": ":2:18: string values must be quoted, expected literal string",
+  "reference": ":2:18: extra comma in array, expected value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/only-comma-02.toml",
+  "c": ":1:18: string values must be quoted, expected literal string",
+  "reference": ":1:18: extra comma in array, expected value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/only-comma-02.toml",
+  "c": ":2:18: string values must be quoted, expected literal string",
+  "reference": ":2:18: extra comma in array, expected value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/text-after-array-entries.toml",
+  "c": ":2:46: invalid float, expected `nan`",
+  "reference": ":3:3: missing comma between array elements, expected `,`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/text-after-array-entries.toml",
+  "c": ":3:46: invalid float, expected `nan`",
+  "reference": ":4:3: missing comma between array elements, expected `,`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/text-before-array-separator.toml",
+  "c": ":2:46: expected , or ]",
+  "reference": ":2:46: missing comma between array elements, expected `,`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/text-before-array-separator.toml",
+  "c": ":3:46: expected , or ]",
+  "reference": ":3:46: missing comma between array elements, expected `,`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/array/text-in-array.toml",
+  "c": ":3:3: invalid float, expected `inf`",
+  "reference": ":3:3: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/array/text-in-array.toml",
+  "c": ":4:3: invalid float, expected `inf`",
+  "reference": ":4:3: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/almost-false-with-extra.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/almost-false-with-extra.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/almost-false.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/almost-false.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/almost-true-with-extra.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/almost-true-with-extra.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/almost-true.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/almost-true.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/capitalized-false.toml",
+  "c": ":1:28: string values must be quoted, expected literal string",
+  "reference": ":1:28: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/capitalized-false.toml",
+  "c": ":2:28: string values must be quoted, expected literal string",
+  "reference": ":2:28: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/capitalized-true.toml",
+  "c": ":1:28: string values must be quoted, expected literal string",
+  "reference": ":1:28: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/capitalized-true.toml",
+  "c": ":2:28: string values must be quoted, expected literal string",
+  "reference": ":2:28: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/just-f.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/just-f.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/just-t.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/just-t.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/mixed-case-false.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/mixed-case-false.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/mixed-case-true.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/mixed-case-true.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/mixed-case.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:35: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/mixed-case.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:35: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/starting-same-false.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/starting-same-false.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/starting-same-true.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/starting-same-true.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/wrong-case-false.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/wrong-case-false.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `false`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/bool/wrong-case-true.toml",
+  "c": ":1:27: string values must be quoted, expected literal string",
+  "reference": ":1:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/bool/wrong-case-true.toml",
+  "c": ":2:27: string values must be quoted, expected literal string",
+  "reference": ":2:27: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/bare-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":1:34: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/bare-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":2:34: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/comment-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":1:27: invalid comment character, expected printable characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/comment-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":2:27: invalid comment character, expected printable characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/multi-cr.toml",
+  "c": ":1:14: control character in a string",
+  "reference": ":1:22: carriage return must be followed by newline, expected newline"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/multi-cr.toml",
+  "c": ":2:14: control character in a string",
+  "reference": ":2:22: carriage return must be followed by newline, expected newline"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/multi-del.toml",
+  "c": ":1:14: control character in a string",
+  "reference": ":1:21: invalid multi-line basic string, expected `\\`, characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/multi-del.toml",
+  "c": ":2:14: control character in a string",
+  "reference": ":2:21: invalid multi-line basic string, expected `\\`, characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/multi-lf.toml",
+  "c": ":1:14: control character in a string",
+  "reference": ":1:21: invalid multi-line basic string, expected `\\`, characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/multi-lf.toml",
+  "c": ":2:14: control character in a string",
+  "reference": ":2:21: invalid multi-line basic string, expected `\\`, characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/multi-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":1:21: invalid multi-line basic string, expected `\\`, characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/multi-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":2:21: invalid multi-line basic string, expected `\\`, characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/multi-us.toml",
+  "c": ":1:14: control character in a string",
+  "reference": ":1:21: invalid multi-line basic string, expected `\\`, characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/multi-us.toml",
+  "c": ":2:14: control character in a string",
+  "reference": ":2:21: invalid multi-line basic string, expected `\\`, characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/only-ff.toml",
+  "c": ":1:1: expected a key",
+  "reference": ":1:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/only-ff.toml",
+  "c": ":2:1: expected a key",
+  "reference": ":2:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/only-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":1:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/only-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":2:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/only-vt.toml",
+  "c": ":1:1: expected a key",
+  "reference": ":1:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/only-vt.toml",
+  "c": ":2:1: expected a key",
+  "reference": ":2:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawmulti-cr.toml",
+  "c": ":1:17: control character in a string",
+  "reference": ":1:25: carriage return must be followed by newline, expected newline"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawmulti-cr.toml",
+  "c": ":2:17: control character in a string",
+  "reference": ":2:25: carriage return must be followed by newline, expected newline"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawmulti-del.toml",
+  "c": ":1:17: control character in a string",
+  "reference": ":1:24: invalid multi-line literal string, expected non-single-quote characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawmulti-del.toml",
+  "c": ":2:17: control character in a string",
+  "reference": ":2:24: invalid multi-line literal string, expected non-single-quote characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawmulti-lf.toml",
+  "c": ":1:17: control character in a string",
+  "reference": ":1:24: invalid multi-line literal string, expected non-single-quote characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawmulti-lf.toml",
+  "c": ":2:17: control character in a string",
+  "reference": ":2:24: invalid multi-line literal string, expected non-single-quote characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawmulti-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":1:24: invalid multi-line literal string, expected non-single-quote characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawmulti-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":2:24: invalid multi-line literal string, expected non-single-quote characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawmulti-us.toml",
+  "c": ":1:17: control character in a string",
+  "reference": ":1:24: invalid multi-line literal string, expected non-single-quote characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawmulti-us.toml",
+  "c": ":2:17: control character in a string",
+  "reference": ":2:24: invalid multi-line literal string, expected non-single-quote characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawstring-cr.toml",
+  "c": ":1:18: control character in a string",
+  "reference": ":1:23: invalid literal string, expected non-single-quote visible characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawstring-cr.toml",
+  "c": ":2:18: control character in a string",
+  "reference": ":2:23: invalid literal string, expected non-single-quote visible characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawstring-del.toml",
+  "c": ":1:18: control character in a string",
+  "reference": ":1:23: invalid literal string, expected non-single-quote visible characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawstring-del.toml",
+  "c": ":2:18: control character in a string",
+  "reference": ":2:23: invalid literal string, expected non-single-quote visible characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawstring-lf.toml",
+  "c": ":1:18: control character in a string",
+  "reference": ":1:23: invalid literal string, expected non-single-quote visible characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawstring-lf.toml",
+  "c": ":2:18: control character in a string",
+  "reference": ":2:23: invalid literal string, expected non-single-quote visible characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawstring-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":1:23: invalid literal string, expected non-single-quote visible characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawstring-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":2:23: invalid literal string, expected non-single-quote visible characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawstring-us.toml",
+  "c": ":1:18: control character in a string",
+  "reference": ":1:23: invalid literal string, expected non-single-quote visible characters"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/rawstring-us.toml",
+  "c": ":2:18: control character in a string",
+  "reference": ":2:23: invalid literal string, expected non-single-quote visible characters"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-bs.toml",
+  "c": ":1:15: control character in a string",
+  "reference": ":1:25: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-bs.toml",
+  "c": ":2:15: control character in a string",
+  "reference": ":2:25: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-cr.toml",
+  "c": ":1:15: control character in a string",
+  "reference": ":1:20: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-cr.toml",
+  "c": ":2:15: control character in a string",
+  "reference": ":2:20: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-del.toml",
+  "c": ":1:15: control character in a string",
+  "reference": ":1:20: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-del.toml",
+  "c": ":2:15: control character in a string",
+  "reference": ":2:20: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-lf.toml",
+  "c": ":1:15: control character in a string",
+  "reference": ":1:20: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-lf.toml",
+  "c": ":2:15: control character in a string",
+  "reference": ":2:20: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":1:20: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-null.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":2:20: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-us.toml",
+  "c": ":1:15: control character in a string",
+  "reference": ":1:20: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/control/string-us.toml",
+  "c": ":2:15: control character in a string",
+  "reference": ":2:20: invalid basic string, expected non-double-quote visible characters, `\\`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/hour-over.toml",
+  "c": ":2:16: invalid time, expected hour between 00 and 23",
+  "reference": ":2:5: invalid time, expected hour between 00 and 23"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/hour-over.toml",
+  "c": ":3:16: invalid time, expected hour between 00 and 23",
+  "reference": ":3:5: invalid time, expected hour between 00 and 23"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/minute-over.toml",
+  "c": ":2:16: invalid time, expected minute between 00 and 59",
+  "reference": ":2:5: invalid time, expected minute between 00 and 59"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/minute-over.toml",
+  "c": ":3:16: invalid time, expected minute between 00 and 59",
+  "reference": ":3:5: invalid time, expected minute between 00 and 59"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/no-date-time-sep.toml",
+  "c": ":1:7: invalid datetime, expected nothing",
+  "reference": ":1:7: invalid date, expected a two-digit day (DD)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/no-date-time-sep.toml",
+  "c": ":2:7: invalid datetime, expected nothing",
+  "reference": ":2:7: invalid date, expected a two-digit day (DD)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/no-t.toml",
+  "c": ":2:8: invalid datetime, expected nothing",
+  "reference": ":2:8: invalid date, expected a two-digit day (DD)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/no-t.toml",
+  "c": ":3:8: invalid datetime, expected nothing",
+  "reference": ":3:8: invalid date, expected a two-digit day (DD)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/no-year-month-sep.toml",
+  "c": ":1:7: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":1:7: invalid date, expected `-` (MM-DD)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/no-year-month-sep.toml",
+  "c": ":2:7: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":2:7: invalid date, expected `-` (MM-DD)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-minus-minute-1digit.toml",
+  "c": ":1:7: invalid offset, expected `:` (HH:MM)",
+  "reference": ":1:7: invalid offset, expected a two-digit minute (MM)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-minus-minute-1digit.toml",
+  "c": ":2:7: invalid offset, expected `:` (HH:MM)",
+  "reference": ":2:7: invalid offset, expected a two-digit minute (MM)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-minus-no-hour-minute.toml",
+  "c": ":1:7: invalid offset, expected `:` (HH:MM)",
+  "reference": ":1:7: invalid offset, expected hour"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-minus-no-hour-minute.toml",
+  "c": ":2:7: invalid offset, expected `:` (HH:MM)",
+  "reference": ":2:7: invalid offset, expected hour"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-overflow-hour.toml",
+  "c": ":2:5: invalid offset, expected hour between 00 and 23",
+  "reference": ":2:5: invalid offset, expected hours between 00 and 23"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-overflow-hour.toml",
+  "c": ":3:5: invalid offset, expected hour between 00 and 23",
+  "reference": ":3:5: invalid offset, expected hours between 00 and 23"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-overflow-minute.toml",
+  "c": ":1:5: invalid offset, expected minute between 00 and 59",
+  "reference": ":1:5: invalid offset, expected minutes between 00 and 59"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-overflow-minute.toml",
+  "c": ":2:5: invalid offset, expected minute between 00 and 59",
+  "reference": ":2:5: invalid offset, expected minutes between 00 and 59"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-plus-minute-1digit.toml",
+  "c": ":1:7: invalid offset, expected `:` (HH:MM)",
+  "reference": ":1:7: invalid offset, expected a two-digit minute (MM)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-plus-minute-1digit.toml",
+  "c": ":2:7: invalid offset, expected `:` (HH:MM)",
+  "reference": ":2:7: invalid offset, expected a two-digit minute (MM)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-plus-no-hour-minute.toml",
+  "c": ":1:7: invalid offset, expected `:` (HH:MM)",
+  "reference": ":1:7: invalid offset, expected hour"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/offset-plus-no-hour-minute.toml",
+  "c": ":2:7: invalid offset, expected `:` (HH:MM)",
+  "reference": ":2:7: invalid offset, expected hour"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/only-T.toml",
+  "c": ":1:7: string values must be quoted, expected literal string",
+  "reference": ":1:7: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/only-T.toml",
+  "c": ":2:7: string values must be quoted, expected literal string",
+  "reference": ":2:7: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/only-TZ.toml",
+  "c": ":1:7: string values must be quoted, expected literal string",
+  "reference": ":1:7: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/only-TZ.toml",
+  "c": ":2:7: string values must be quoted, expected literal string",
+  "reference": ":2:7: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/only-Tdot.toml",
+  "c": ":1:7: string values must be quoted, expected literal string",
+  "reference": ":1:7: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/only-Tdot.toml",
+  "c": ":2:7: string values must be quoted, expected literal string",
+  "reference": ":2:7: invalid boolean, expected `true`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/second-over.toml",
+  "c": ":3:16: invalid time, expected second between 00 and 60",
+  "reference": ":3:5: invalid time, expected second between 00 and 60"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/second-over.toml",
+  "c": ":4:16: invalid time, expected second between 00 and 60",
+  "reference": ":4:5: invalid time, expected second between 00 and 60"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/second-trailing-dot.toml",
+  "c": ":1:18: invalid time, expected digits after `.`",
+  "reference": ":1:7: invalid time, expected nanosecond"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/second-trailing-dot.toml",
+  "c": ":2:18: invalid time, expected digits after `.`",
+  "reference": ":2:7: invalid time, expected nanosecond"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/second-trailing-dotz.toml",
+  "c": ":1:18: invalid time, expected digits after `.`",
+  "reference": ":1:7: invalid time, expected nanosecond"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/second-trailing-dotz.toml",
+  "c": ":2:18: invalid time, expected digits after `.`",
+  "reference": ":2:7: invalid time, expected nanosecond"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/time-no-leads.toml",
+  "c": ":2:16: invalid time, expected `HH:MM`",
+  "reference": ":2:5: invalid time, expected a two-digit hour (HH)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/time-no-leads.toml",
+  "c": ":3:16: invalid time, expected `HH:MM`",
+  "reference": ":3:5: invalid time, expected a two-digit hour (HH)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/trailing-x.toml",
+  "c": ":1:6: invalid datetime, expected nothing",
+  "reference": ":1:6: invalid date-time, expected `T` between date and time"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/trailing-x.toml",
+  "c": ":2:6: invalid datetime, expected nothing",
+  "reference": ":2:6: invalid date-time, expected `T` between date and time"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/y10k.toml",
+  "c": ":2:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":2:5: invalid date, expected a four-digit year (YYYY)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/datetime/y10k.toml",
+  "c": ":3:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":3:5: invalid date, expected a four-digit year (YYYY)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-codepoint.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-codepoint.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-at-end.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-at-end.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-array.toml",
+  "c": ": config holds a NUL byte",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-array.toml",
+  "c": ": config holds a NUL byte",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-comment.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-comment.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-multiline-literal.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-multiline-literal.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-multiline.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-multiline.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-string-literal.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-string-literal.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-string.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bad-utf8-in-string.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bom-not-at-start-01.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bom-not-at-start-01.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bom-not-at-start-02.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/bom-not-at-start-02.toml",
+  "c": ": config is not UTF-8",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/ideographic-space.toml",
+  "c": ":2:1: expected a key",
+  "reference": ":2:1: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/ideographic-space.toml",
+  "c": ":3:1: expected a key",
+  "reference": ":3:1: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/utf16-bom.toml",
+  "c": ": config holds a NUL byte",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/utf16-bom.toml",
+  "c": ": config holds a NUL byte",
+  "reference": "config is not UTF-8"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/utf16-comment.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":1:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/utf16-comment.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":2:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/utf16-key.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":1:5: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/encoding/utf16-key.toml",
+  "c": ": config holds a NUL byte",
+  "reference": ":2:5: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/bad-key-syntax.toml",
+  "c": ":1:16: expected a key",
+  "reference": ":1:16: missing key for inline table element, expected key"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/bad-key-syntax.toml",
+  "c": ":2:16: expected a key",
+  "reference": ":2:16: missing key for inline table element, expected key"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/double-comma.toml",
+  "c": ":1:10: expected a key",
+  "reference": ":1:10: extra comma in inline table, expected key"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/double-comma.toml",
+  "c": ":2:10: expected a key",
+  "reference": ":2:10: extra comma in inline table, expected key"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/empty-01.toml",
+  "c": ":1:6: expected a key",
+  "reference": ":1:6: extra comma in inline table, expected key"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/empty-01.toml",
+  "c": ":2:6: expected a key",
+  "reference": ":2:6: extra comma in inline table, expected key"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/empty-02.toml",
+  "c": ":1:6: expected a key",
+  "reference": ":1:6: extra comma in inline table, expected key"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/empty-02.toml",
+  "c": ":2:6: expected a key",
+  "reference": ":2:6: extra comma in inline table, expected key"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/empty-03.toml",
+  "c": ":2:1: expected a key",
+  "reference": ":2:1: extra comma in inline table, expected key"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/empty-03.toml",
+  "c": ":3:1: expected a key",
+  "reference": ":3:1: extra comma in inline table, expected key"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/no-comma-01.toml",
+  "c": ":1:12: expected , or }",
+  "reference": ":1:14: extra assignment between key-value pairs, expected `,`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/no-comma-01.toml",
+  "c": ":2:12: expected , or }",
+  "reference": ":2:14: extra assignment between key-value pairs, expected `,`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/no-comma-02.toml",
+  "c": ":1:31: expected , or }",
+  "reference": ":1:42: extra assignment between key-value pairs, expected `,`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/no-comma-02.toml",
+  "c": ":2:31: expected , or }",
+  "reference": ":2:42: extra assignment between key-value pairs, expected `,`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/overwrite-02.toml",
+  "c": ":3:2: duplicate key",
+  "reference": ":3:2: cannot extend value of type inline table with a dotted key"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/overwrite-02.toml",
+  "c": ":4:2: duplicate key",
+  "reference": ":4:2: cannot extend value of type inline table with a dotted key"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/overwrite-03.toml",
+  "c": ":2:1: duplicate key",
+  "reference": ":2:1: cannot extend value of type inline table with a dotted key"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/overwrite-03.toml",
+  "c": ":3:1: duplicate key",
+  "reference": ":3:1: cannot extend value of type inline table with a dotted key"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/overwrite-04.toml",
+  "c": ":3:3: duplicate key",
+  "reference": ":3:3: cannot extend value of type inline table with a dotted key"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/overwrite-04.toml",
+  "c": ":4:3: duplicate key",
+  "reference": ":4:3: cannot extend value of type inline table with a dotted key"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/overwrite-05.toml",
+  "c": ":3:2: duplicate key",
+  "reference": ":3:2: cannot extend value of type inline table with a dotted key"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/inline-table/overwrite-05.toml",
+  "c": ":4:2: duplicate key",
+  "reference": ":4:2: cannot extend value of type inline table with a dotted key"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/integer/text-after-integer.toml",
+  "c": ":1:13: expected the end of the line",
+  "reference": ":1:10: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/integer/text-after-integer.toml",
+  "c": ":2:13: expected the end of the line",
+  "reference": ":2:10: string values must be quoted, expected literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/after-array.toml",
+  "c": ":1:14: expected the end of the line",
+  "reference": ":1:14: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/after-array.toml",
+  "c": ":2:14: expected the end of the line",
+  "reference": ":2:14: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/after-table.toml",
+  "c": ":1:9: expected the end of the line",
+  "reference": ":1:9: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/after-table.toml",
+  "c": ":2:9: expected the end of the line",
+  "reference": ":2:9: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/after-value.toml",
+  "c": ":1:15: expected the end of the line",
+  "reference": ":1:15: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/after-value.toml",
+  "c": ":2:15: expected the end of the line",
+  "reference": ":2:15: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/bare-invalid-character-01.toml",
+  "c": ":1:1: expected a key",
+  "reference": ":1:1: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/bare-invalid-character-01.toml",
+  "c": ":2:1: expected a key",
+  "reference": ":2:1: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/bare-invalid-character-02.toml",
+  "c": ":1:5: expected =",
+  "reference": ":1:5: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/bare-invalid-character-02.toml",
+  "c": ":2:5: expected =",
+  "reference": ":2:5: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/dot.toml",
+  "c": ":1:1: expected a key",
+  "reference": ":1:1: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/dot.toml",
+  "c": ":2:1: expected a key",
+  "reference": ":2:1: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/dotdot.toml",
+  "c": ":1:1: expected a key",
+  "reference": ":1:1: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/dotdot.toml",
+  "c": ":2:1: expected a key",
+  "reference": ":2:1: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/empty.toml",
+  "c": ":1:2: expected a key",
+  "reference": ":1:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/empty.toml",
+  "c": ":2:2: expected a key",
+  "reference": ":2:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/end-in-escape.toml",
+  "c": ":1:1: invalid escape",
+  "reference": ":1:29: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/end-in-escape.toml",
+  "c": ":2:1: invalid escape",
+  "reference": ":2:29: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/escape.toml",
+  "c": ":1:1: expected a key",
+  "reference": ":1:1: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/escape.toml",
+  "c": ":2:1: expected a key",
+  "reference": ":2:1: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/hash.toml",
+  "c": ":1:2: expected =",
+  "reference": ":1:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/hash.toml",
+  "c": ":2:2: expected =",
+  "reference": ":2:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/multiline-key-01.toml",
+  "c": ":1:3: expected =",
+  "reference": ":1:1: keys cannot be multi-line basic strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/multiline-key-01.toml",
+  "c": ":2:3: expected =",
+  "reference": ":2:1: keys cannot be multi-line basic strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/multiline-key-02.toml",
+  "c": ":1:3: expected =",
+  "reference": ":1:1: keys cannot be multi-line literal strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/multiline-key-02.toml",
+  "c": ":2:3: expected =",
+  "reference": ":2:1: keys cannot be multi-line literal strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/multiline-key-03.toml",
+  "c": ":1:3: expected =",
+  "reference": ":1:1: keys cannot be multi-line basic strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/multiline-key-03.toml",
+  "c": ":2:3: expected =",
+  "reference": ":2:1: keys cannot be multi-line basic strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/multiline-key-04.toml",
+  "c": ":1:3: expected =",
+  "reference": ":1:1: keys cannot be multi-line literal strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/multiline-key-04.toml",
+  "c": ":2:3: expected =",
+  "reference": ":2:1: keys cannot be multi-line literal strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-01.toml",
+  "c": ":1:8: expected =",
+  "reference": ":1:8: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-01.toml",
+  "c": ":2:8: expected =",
+  "reference": ":2:8: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-02.toml",
+  "c": ":1:1: unterminated string",
+  "reference": ":1:8: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-02.toml",
+  "c": ":2:1: unterminated string",
+  "reference": ":2:8: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-03.toml",
+  "c": ":1:1: unterminated string",
+  "reference": ":1:8: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-03.toml",
+  "c": ":2:1: unterminated string",
+  "reference": ":2:8: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-04.toml",
+  "c": ":1:3: expected =",
+  "reference": ":1:1: keys cannot be multi-line basic strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-04.toml",
+  "c": ":2:3: expected =",
+  "reference": ":2:1: keys cannot be multi-line basic strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-05.toml",
+  "c": ":1:3: expected =",
+  "reference": ":1:1: keys cannot be multi-line literal strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-05.toml",
+  "c": ":2:3: expected =",
+  "reference": ":2:1: keys cannot be multi-line literal strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-06.toml",
+  "c": ":1:6: string values must be quoted, expected literal string",
+  "reference": ":2:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/newline-06.toml",
+  "c": ":2:6: string values must be quoted, expected literal string",
+  "reference": ":3:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-01.toml",
+  "c": ":1:7: expected the end of the line",
+  "reference": ":1:9: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-01.toml",
+  "c": ":2:7: expected the end of the line",
+  "reference": ":2:9: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-02.toml",
+  "c": ":1:3: string values must be quoted, expected literal string",
+  "reference": ":1:5: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-02.toml",
+  "c": ":2:3: string values must be quoted, expected literal string",
+  "reference": ":2:5: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-03.toml",
+  "c": ":1:5: expected the end of the line",
+  "reference": ":1:5: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-03.toml",
+  "c": ":2:5: expected the end of the line",
+  "reference": ":2:5: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-04.toml",
+  "c": ":2:6: expected the end of the line",
+  "reference": ":2:6: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-04.toml",
+  "c": ":3:6: expected the end of the line",
+  "reference": ":3:6: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-05.toml",
+  "c": ":1:6: expected the end of the line",
+  "reference": ":1:6: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-05.toml",
+  "c": ":2:6: expected the end of the line",
+  "reference": ":2:6: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-06.toml",
+  "c": ":1:3: string values must be quoted, expected literal string",
+  "reference": ":1:6: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-06.toml",
+  "c": ":2:3: string values must be quoted, expected literal string",
+  "reference": ":2:6: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-07.toml",
+  "c": ":1:3: string values must be quoted, expected literal string",
+  "reference": ":1:6: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/no-eol-07.toml",
+  "c": ":2:3: string values must be quoted, expected literal string",
+  "reference": ":2:6: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/only-float.toml",
+  "c": ":1:4: expected =",
+  "reference": ":1:4: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/only-float.toml",
+  "c": ":2:4: expected =",
+  "reference": ":2:4: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/only-int.toml",
+  "c": ":1:2: expected =",
+  "reference": ":1:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/only-int.toml",
+  "c": ":2:2: expected =",
+  "reference": ":2:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/only-str.toml",
+  "c": ":1:3: expected =",
+  "reference": ":1:3: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/only-str.toml",
+  "c": ":2:3: expected =",
+  "reference": ":2:3: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/open-bracket.toml",
+  "c": ":1:6: expected ]",
+  "reference": ":1:5: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/open-bracket.toml",
+  "c": ":2:6: expected ]",
+  "reference": ":2:5: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/partial-quoted.toml",
+  "c": ":1:8: expected =",
+  "reference": ":1:8: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/partial-quoted.toml",
+  "c": ":2:8: expected =",
+  "reference": ":2:8: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/quoted-unclosed-01.toml",
+  "c": ":1:1: unterminated string",
+  "reference": ":1:9: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/quoted-unclosed-01.toml",
+  "c": ":2:1: unterminated string",
+  "reference": ":2:9: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/quoted-unclosed-02.toml",
+  "c": ":1:1: unterminated string",
+  "reference": ":1:5: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/quoted-unclosed-02.toml",
+  "c": ":2:1: unterminated string",
+  "reference": ":2:5: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/single-open-bracket.toml",
+  "c": ":1:2: expected a key",
+  "reference": ":1:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/single-open-bracket.toml",
+  "c": ":2:2: expected a key",
+  "reference": ":2:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/space.toml",
+  "c": ":1:3: expected =",
+  "reference": ":1:3: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/space.toml",
+  "c": ":2:3: expected =",
+  "reference": ":2:3: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/special-character.toml",
+  "c": ":1:1: expected a key",
+  "reference": ":1:1: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/special-character.toml",
+  "c": ":2:1: expected a key",
+  "reference": ":2:1: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/start-bracket.toml",
+  "c": ":2:6: expected ]",
+  "reference": ":2:5: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/start-bracket.toml",
+  "c": ":3:6: expected ]",
+  "reference": ":3:5: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/start-dot.toml",
+  "c": ":1:1: expected a key",
+  "reference": ":1:1: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/start-dot.toml",
+  "c": ":2:1: expected a key",
+  "reference": ":2:1: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/two-equals-01.toml",
+  "c": ":1:6: string values must be quoted, expected literal string",
+  "reference": ":1:6: extra `=`, expected nothing"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/two-equals-01.toml",
+  "c": ":2:6: string values must be quoted, expected literal string",
+  "reference": ":2:6: extra `=`, expected nothing"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/two-equals-02.toml",
+  "c": ":1:3: string values must be quoted, expected literal string",
+  "reference": ":1:3: extra `=`, expected nothing"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/two-equals-02.toml",
+  "c": ":2:3: string values must be quoted, expected literal string",
+  "reference": ":2:3: extra `=`, expected nothing"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/two-equals-03.toml",
+  "c": ":1:3: string values must be quoted, expected literal string",
+  "reference": ":1:4: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/two-equals-03.toml",
+  "c": ":2:3: string values must be quoted, expected literal string",
+  "reference": ":2:4: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/without-value-01.toml",
+  "c": ":1:4: expected =",
+  "reference": ":1:4: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/without-value-01.toml",
+  "c": ":2:4: expected =",
+  "reference": ":2:4: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/without-value-03.toml",
+  "c": ":1:6: expected =",
+  "reference": ":1:6: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/without-value-03.toml",
+  "c": ":2:6: expected =",
+  "reference": ":2:6: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/without-value-05.toml",
+  "c": ":1:6: expected =",
+  "reference": ":1:6: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/without-value-05.toml",
+  "c": ":2:6: expected =",
+  "reference": ":2:6: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/key/without-value-07.toml",
+  "c": ":1:4: expected a key",
+  "reference": ":1:4: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/key/without-value-07.toml",
+  "c": ":2:4: expected a key",
+  "reference": ":2:4: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-date/trailing-t.toml",
+  "c": ":2:16: invalid time, expected `HH:MM`",
+  "reference": ":2:5: invalid time, expected hour"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-date/trailing-t.toml",
+  "c": ":3:16: invalid time, expected `HH:MM`",
+  "reference": ":3:5: invalid time, expected hour"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-date/y10k.toml",
+  "c": ":2:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":2:5: invalid date, expected a four-digit year (YYYY)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-date/y10k.toml",
+  "c": ":3:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":3:5: invalid date, expected a four-digit year (YYYY)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-date/year-3digits.toml",
+  "c": ":1:7: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":1:7: invalid date, expected a four-digit year (YYYY)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-date/year-3digits.toml",
+  "c": ":2:7: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":2:7: invalid date, expected a four-digit year (YYYY)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/hour-over.toml",
+  "c": ":2:16: invalid time, expected hour between 00 and 23",
+  "reference": ":2:5: invalid time, expected hour between 00 and 23"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/hour-over.toml",
+  "c": ":3:16: invalid time, expected hour between 00 and 23",
+  "reference": ":3:5: invalid time, expected hour between 00 and 23"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/minute-over.toml",
+  "c": ":2:16: invalid time, expected minute between 00 and 59",
+  "reference": ":2:5: invalid time, expected minute between 00 and 59"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/minute-over.toml",
+  "c": ":3:16: invalid time, expected minute between 00 and 59",
+  "reference": ":3:5: invalid time, expected minute between 00 and 59"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/no-t.toml",
+  "c": ":2:8: invalid datetime, expected nothing",
+  "reference": ":2:8: invalid date, expected a two-digit day (DD)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/no-t.toml",
+  "c": ":3:8: invalid datetime, expected nothing",
+  "reference": ":3:8: invalid date, expected a two-digit day (DD)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/second-over.toml",
+  "c": ":3:16: invalid time, expected second between 00 and 60",
+  "reference": ":3:5: invalid time, expected second between 00 and 60"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/second-over.toml",
+  "c": ":4:16: invalid time, expected second between 00 and 60",
+  "reference": ":4:5: invalid time, expected second between 00 and 60"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/time-no-leads.toml",
+  "c": ":2:16: invalid time, expected `HH:MM`",
+  "reference": ":2:5: invalid time, expected a two-digit hour (HH)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/time-no-leads.toml",
+  "c": ":3:16: invalid time, expected `HH:MM`",
+  "reference": ":3:5: invalid time, expected a two-digit hour (HH)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/y10k.toml",
+  "c": ":2:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":2:5: invalid date, expected a four-digit year (YYYY)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-datetime/y10k.toml",
+  "c": ":3:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":3:5: invalid date, expected a four-digit year (YYYY)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-time/time-no-leads-01.toml",
+  "c": ":2:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":2:5: invalid time, expected a two-digit hour (HH)"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-time/time-no-leads-01.toml",
+  "c": ":3:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
+  "reference": ":3:5: invalid time, expected a two-digit hour (HH)"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-time/trailing-dot.toml",
+  "c": ":1:5: invalid time, expected digits after `.`",
+  "reference": ":1:5: invalid time, expected nanosecond"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-time/trailing-dot.toml",
+  "c": ":2:5: invalid time, expected digits after `.`",
+  "reference": ":2:5: invalid time, expected nanosecond"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/local-time/trailing-dotdot.toml",
+  "c": ":1:5: invalid time, expected digits after `.`",
+  "reference": ":1:5: invalid time, expected nanosecond"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/local-time/trailing-dotdot.toml",
+  "c": ":2:5: invalid time, expected digits after `.`",
+  "reference": ":2:5: invalid time, expected nanosecond"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/spec-1.1.0/common-16-0.toml",
+  "c": ":2:46: expected the end of the line",
+  "reference": ":2:46: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/spec-1.1.0/common-16-0.toml",
+  "c": ":3:46: expected the end of the line",
+  "reference": ":3:46: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/spec-1.1.0/common-19-0.toml",
+  "c": ":3:48: expected the end of the line",
+  "reference": ":3:48: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/spec-1.1.0/common-19-0.toml",
+  "c": ":4:48: expected the end of the line",
+  "reference": ":4:48: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/spec-1.1.0/common-49-0.toml",
+  "c": ":3:1: duplicate key",
+  "reference": ":3:1: cannot extend value of type inline table with a dotted key"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/spec-1.1.0/common-49-0.toml",
+  "c": ":4:1: duplicate key",
+  "reference": ":4:1: cannot extend value of type inline table with a dotted key"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/spec-1.1.0/common-5.toml",
+  "c": ":1:1: expected a key",
+  "reference": ":1:1: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/spec-1.1.0/common-5.toml",
+  "c": ":2:1: expected a key",
+  "reference": ":2:1: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-byte-escape.toml",
+  "c": ":1:11: invalid escape",
+  "reference": ":1:15: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-byte-escape.toml",
+  "c": ":2:11: invalid escape",
+  "reference": ":2:15: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-concat.toml",
+  "c": ":1:21: expected the end of the line",
+  "reference": ":1:21: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-concat.toml",
+  "c": ":2:21: expected the end of the line",
+  "reference": ":2:21: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-escape-01.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:42: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-escape-01.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:42: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-escape-02.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:42: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-escape-02.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:42: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-escape-03.toml",
+  "c": ":1:13: unterminated string",
+  "reference": ":1:15: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-escape-03.toml",
+  "c": ":2:13: unterminated string",
+  "reference": ":2:15: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-escape-04.toml",
+  "c": ":1:5: invalid escape",
+  "reference": ":1:11: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-escape-04.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":2:11: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-escape-05.toml",
+  "c": ":1:5: invalid escape",
+  "reference": ":1:13: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-escape-05.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":2:13: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-hex-esc-01.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:22: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-hex-esc-01.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:22: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-hex-esc-02.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:21: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-hex-esc-02.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:21: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-hex-esc-03.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:21: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-hex-esc-03.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:21: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-hex-esc-04.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:21: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-hex-esc-04.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:21: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-hex-esc-05.toml",
+  "c": ":1:17: invalid escape",
+  "reference": ":1:20: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-hex-esc-05.toml",
+  "c": ":2:17: invalid escape",
+  "reference": ":2:20: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-multiline.toml",
+  "c": ":1:9: unterminated string",
+  "reference": ":2:8: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-multiline.toml",
+  "c": ":2:9: unterminated string",
+  "reference": ":3:8: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-slash-escape.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:42: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-slash-escape.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:42: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-01.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:25: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-01.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:25: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-02.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:24: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-02.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:24: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-03.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:31: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-03.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:31: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-04.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:28: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-04.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:28: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-05.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:24: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-05.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:24: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-06.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:73: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-06.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:73: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-07.toml",
+  "c": ":1:18: invalid escape",
+  "reference": ":1:24: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-07.toml",
+  "c": ":2:18: invalid escape",
+  "reference": ":2:24: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-01.toml",
+  "c": ":1:21: invalid escape",
+  "reference": ":1:30: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-01.toml",
+  "c": ":2:21: invalid escape",
+  "reference": ":2:30: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-02.toml",
+  "c": ":1:21: invalid escape",
+  "reference": ":1:29: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-02.toml",
+  "c": ":2:21: invalid escape",
+  "reference": ":2:29: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-03.toml",
+  "c": ":1:21: invalid escape",
+  "reference": ":1:36: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-03.toml",
+  "c": ":2:21: invalid escape",
+  "reference": ":2:36: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-04.toml",
+  "c": ":1:21: invalid escape",
+  "reference": ":1:33: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-04.toml",
+  "c": ":2:21: invalid escape",
+  "reference": ":2:33: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-05.toml",
+  "c": ":1:21: invalid escape",
+  "reference": ":1:29: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-05.toml",
+  "c": ":2:21: invalid escape",
+  "reference": ":2:29: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-06.toml",
+  "c": ":1:21: invalid escape",
+  "reference": ":1:78: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-06.toml",
+  "c": ":2:21: invalid escape",
+  "reference": ":2:78: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-07.toml",
+  "c": ":1:21: invalid escape",
+  "reference": ":1:29: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/bad-uni-esc-ml-07.toml",
+  "c": ":2:21: invalid escape",
+  "reference": ":2:29: too few unicode value digits, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-multiline-out-of-range-unicode-escape-01.toml",
+  "c": ":1:5: invalid escape",
+  "reference": ":1:10: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-multiline-out-of-range-unicode-escape-01.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":2:10: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-multiline-out-of-range-unicode-escape-02.toml",
+  "c": ":1:5: invalid escape",
+  "reference": ":1:10: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-multiline-out-of-range-unicode-escape-02.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":2:10: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-multiline-quotes.toml",
+  "c": ":1:46: expected the end of the line",
+  "reference": ":1:46: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-multiline-quotes.toml",
+  "c": ":2:46: expected the end of the line",
+  "reference": ":2:46: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-multiline-unknown-escape.toml",
+  "c": ":1:5: invalid escape",
+  "reference": ":1:9: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-multiline-unknown-escape.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":2:9: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-out-of-range-unicode-escape-01.toml",
+  "c": ":1:5: invalid escape",
+  "reference": ":1:8: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-out-of-range-unicode-escape-01.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":2:8: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-out-of-range-unicode-escape-02.toml",
+  "c": ":1:5: invalid escape",
+  "reference": ":1:8: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-out-of-range-unicode-escape-02.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":2:8: invalid value, expected unicode hexadecimal value"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-unknown-escape.toml",
+  "c": ":1:5: invalid escape",
+  "reference": ":1:7: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/basic-unknown-escape.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":2:7: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/literal-multiline-quotes-01.toml",
+  "c": ":1:28: expected the end of the line",
+  "reference": ":1:28: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/literal-multiline-quotes-01.toml",
+  "c": ":2:28: expected the end of the line",
+  "reference": ":2:28: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/literal-multiline-quotes-02.toml",
+  "c": ":1:29: expected the end of the line",
+  "reference": ":1:29: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/literal-multiline-quotes-02.toml",
+  "c": ":2:29: expected the end of the line",
+  "reference": ":2:29: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-bad-escape-01.toml",
+  "c": ":1:5: invalid escape",
+  "reference": ":1:10: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-bad-escape-01.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":2:10: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-bad-escape-02.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":2:11: invalid multi-line basic string, expected newline"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-bad-escape-02.toml",
+  "c": ":3:5: invalid escape",
+  "reference": ":3:11: invalid multi-line basic string, expected newline"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-bad-escape-03.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":2:11: invalid multi-line basic string, expected newline"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-bad-escape-03.toml",
+  "c": ":3:5: invalid escape",
+  "reference": ":3:11: invalid multi-line basic string, expected newline"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-bad-escape-04.toml",
+  "c": ":1:13: unterminated string",
+  "reference": ":2:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-bad-escape-04.toml",
+  "c": ":2:13: unterminated string",
+  "reference": ":3:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-escape-space-01.toml",
+  "c": ":1:5: invalid escape",
+  "reference": ":2:9: invalid multi-line basic string, expected newline"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-escape-space-01.toml",
+  "c": ":2:5: invalid escape",
+  "reference": ":3:9: invalid multi-line basic string, expected newline"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-escape-space-02.toml",
+  "c": ":1:7: invalid escape",
+  "reference": ":4:9: invalid multi-line basic string, expected newline"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-escape-space-02.toml",
+  "c": ":2:7: invalid escape",
+  "reference": ":5:9: invalid multi-line basic string, expected newline"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-lit-no-close-01.toml",
+  "c": ":1:11: unterminated string",
+  "reference": ":3:1: invalid multi-line literal string, expected `'`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-lit-no-close-01.toml",
+  "c": ":2:11: unterminated string",
+  "reference": ":4:1: invalid multi-line literal string, expected `'`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-lit-no-close-02.toml",
+  "c": ":1:3: unterminated string",
+  "reference": ":2:1: invalid multi-line literal string, expected `'`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-lit-no-close-02.toml",
+  "c": ":2:3: unterminated string",
+  "reference": ":3:1: invalid multi-line literal string, expected `'`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-lit-no-close-03.toml",
+  "c": ":1:13: unterminated string",
+  "reference": ":5:1: invalid multi-line literal string, expected `'`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-lit-no-close-03.toml",
+  "c": ":2:13: unterminated string",
+  "reference": ":6:1: invalid multi-line literal string, expected `'`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-lit-no-close-04.toml",
+  "c": ":1:7: unterminated string",
+  "reference": ":4:1: invalid multi-line literal string, expected `'`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-lit-no-close-04.toml",
+  "c": ":2:7: unterminated string",
+  "reference": ":5:1: invalid multi-line literal string, expected `'`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-no-close-01.toml",
+  "c": ":1:11: unterminated string",
+  "reference": ":3:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-no-close-01.toml",
+  "c": ":2:11: unterminated string",
+  "reference": ":4:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-no-close-02.toml",
+  "c": ":1:3: unterminated string",
+  "reference": ":2:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-no-close-02.toml",
+  "c": ":2:3: unterminated string",
+  "reference": ":3:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-no-close-03.toml",
+  "c": ":1:13: unterminated string",
+  "reference": ":5:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-no-close-03.toml",
+  "c": ":2:13: unterminated string",
+  "reference": ":6:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-no-close-04.toml",
+  "c": ":1:7: unterminated string",
+  "reference": ":4:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-no-close-04.toml",
+  "c": ":2:7: unterminated string",
+  "reference": ":5:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-no-close-05.toml",
+  "c": ":1:7: unterminated string",
+  "reference": ":4:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-no-close-05.toml",
+  "c": ":2:7: unterminated string",
+  "reference": ":5:1: invalid multi-line basic string, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-quotes-01.toml",
+  "c": ":1:23: expected the end of the line",
+  "reference": ":1:23: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/multiline-quotes-01.toml",
+  "c": ":2:23: expected the end of the line",
+  "reference": ":2:23: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-01.toml",
+  "c": ":1:19: unterminated string",
+  "reference": ":1:42: invalid basic string, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-01.toml",
+  "c": ":2:19: unterminated string",
+  "reference": ":2:42: invalid basic string, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-02.toml",
+  "c": ":1:22: unterminated string",
+  "reference": ":1:29: invalid basic string, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-02.toml",
+  "c": ":2:22: unterminated string",
+  "reference": ":2:29: invalid basic string, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-03.toml",
+  "c": ":1:19: unterminated string",
+  "reference": ":1:42: invalid literal string, expected `'`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-03.toml",
+  "c": ":2:19: unterminated string",
+  "reference": ":2:42: invalid literal string, expected `'`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-04.toml",
+  "c": ":1:22: unterminated string",
+  "reference": ":1:29: invalid literal string, expected `'`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-04.toml",
+  "c": ":2:22: unterminated string",
+  "reference": ":2:29: invalid literal string, expected `'`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-05.toml",
+  "c": ":2:19: unterminated string",
+  "reference": ":2:42: invalid basic string, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-05.toml",
+  "c": ":3:19: unterminated string",
+  "reference": ":3:42: invalid basic string, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-06.toml",
+  "c": ":2:22: unterminated string",
+  "reference": ":2:29: invalid basic string, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-06.toml",
+  "c": ":3:22: unterminated string",
+  "reference": ":3:29: invalid basic string, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-07.toml",
+  "c": ":2:19: unterminated string",
+  "reference": ":2:42: invalid literal string, expected `'`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-07.toml",
+  "c": ":3:19: unterminated string",
+  "reference": ":3:42: invalid literal string, expected `'`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-08.toml",
+  "c": ":2:22: unterminated string",
+  "reference": ":2:29: invalid literal string, expected `'`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-08.toml",
+  "c": ":3:22: unterminated string",
+  "reference": ":3:29: invalid literal string, expected `'`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-09.toml",
+  "c": ":2:5: unterminated string",
+  "reference": ":3:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-09.toml",
+  "c": ":3:5: unterminated string",
+  "reference": ":4:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-10.toml",
+  "c": ":2:5: unterminated string",
+  "reference": ":3:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-close-10.toml",
+  "c": ":3:5: unterminated string",
+  "reference": ":4:2: key with no value, expected `=`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-01.toml",
+  "c": ":1:5: string values must be quoted, expected literal string",
+  "reference": ":1:5: missing opening quote, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-01.toml",
+  "c": ":2:5: string values must be quoted, expected literal string",
+  "reference": ":2:5: missing opening quote, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-02.toml",
+  "c": ":1:6: string values must be quoted, expected literal string",
+  "reference": ":1:6: missing opening quote, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-02.toml",
+  "c": ":2:6: string values must be quoted, expected literal string",
+  "reference": ":2:6: missing opening quote, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-03.toml",
+  "c": ":1:5: string values must be quoted, expected literal string",
+  "reference": ":1:5: missing opening quote, expected `'`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-03.toml",
+  "c": ":2:5: string values must be quoted, expected literal string",
+  "reference": ":2:5: missing opening quote, expected `'`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-04.toml",
+  "c": ":1:6: string values must be quoted, expected literal string",
+  "reference": ":1:6: missing opening quote, expected `'`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-04.toml",
+  "c": ":2:6: string values must be quoted, expected literal string",
+  "reference": ":2:6: missing opening quote, expected `'`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-05.toml",
+  "c": ":1:5: string values must be quoted, expected literal string",
+  "reference": ":1:5: missing opening quote, expected `\"\"\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-05.toml",
+  "c": ":2:5: string values must be quoted, expected literal string",
+  "reference": ":2:5: missing opening quote, expected `\"\"\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-06.toml",
+  "c": ":1:6: string values must be quoted, expected literal string",
+  "reference": ":1:6: missing opening quote, expected `\"\"\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-06.toml",
+  "c": ":2:6: string values must be quoted, expected literal string",
+  "reference": ":2:6: missing opening quote, expected `\"\"\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-07.toml",
+  "c": ":1:5: string values must be quoted, expected literal string",
+  "reference": ":1:5: missing opening quote, expected `'''`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-07.toml",
+  "c": ":2:5: string values must be quoted, expected literal string",
+  "reference": ":2:5: missing opening quote, expected `'''`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-08.toml",
+  "c": ":1:6: string values must be quoted, expected literal string",
+  "reference": ":1:6: missing opening quote, expected `'''`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/no-open-08.toml",
+  "c": ":2:6: string values must be quoted, expected literal string",
+  "reference": ":2:6: missing opening quote, expected `'''`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/text-after-string.toml",
+  "c": ":1:41: expected the end of the line",
+  "reference": ":1:41: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/text-after-string.toml",
+  "c": ":2:41: expected the end of the line",
+  "reference": ":2:41: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/string/wrong-close.toml",
+  "c": ":1:20: unterminated string",
+  "reference": ":1:39: invalid basic string, expected `\"`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/string/wrong-close.toml",
+  "c": ":2:20: unterminated string",
+  "reference": ":2:39: invalid basic string, expected `\"`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/array-empty.toml",
+  "c": ":1:3: expected a key",
+  "reference": ":1:3: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/array-empty.toml",
+  "c": ":2:3: expected a key",
+  "reference": ":2:3: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/array-no-close-01.toml",
+  "c": ":1:9: expected ]]",
+  "reference": ":1:10: unclosed array table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/array-no-close-01.toml",
+  "c": ":2:9: expected ]]",
+  "reference": ":2:10: unclosed array table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/array-no-close-02.toml",
+  "c": ":1:26: expected ]]",
+  "reference": ":1:27: unclosed array table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/array-no-close-02.toml",
+  "c": ":2:26: expected ]]",
+  "reference": ":2:27: unclosed array table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/array-no-close-03.toml",
+  "c": ":1:4: expected ]]",
+  "reference": ":1:4: unclosed array table, expected `]]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/array-no-close-03.toml",
+  "c": ":2:4: expected ]]",
+  "reference": ":2:4: unclosed array table, expected `]]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/array-no-close-04.toml",
+  "c": ":1:4: expected ]]",
+  "reference": ":1:4: unclosed array table, expected `]]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/array-no-close-04.toml",
+  "c": ":2:4: expected ]]",
+  "reference": ":2:4: unclosed array table, expected `]]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/bare-invalid-character-01.toml",
+  "c": ":1:2: expected a key",
+  "reference": ":1:2: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/bare-invalid-character-01.toml",
+  "c": ":2:2: expected a key",
+  "reference": ":2:2: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/bare-invalid-character-02.toml",
+  "c": ":1:6: expected ]",
+  "reference": ":1:6: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/bare-invalid-character-02.toml",
+  "c": ":2:6: expected ]",
+  "reference": ":2:6: invalid unquoted key, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/dot.toml",
+  "c": ":1:2: expected a key",
+  "reference": ":1:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/dot.toml",
+  "c": ":2:2: expected a key",
+  "reference": ":2:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/dotdot.toml",
+  "c": ":1:2: expected a key",
+  "reference": ":1:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/dotdot.toml",
+  "c": ":2:2: expected a key",
+  "reference": ":2:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/empty-implicit-table.toml",
+  "c": ":1:10: expected a key",
+  "reference": ":1:10: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/empty-implicit-table.toml",
+  "c": ":2:10: expected a key",
+  "reference": ":2:10: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/empty.toml",
+  "c": ":1:2: expected a key",
+  "reference": ":1:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/empty.toml",
+  "c": ":2:2: expected a key",
+  "reference": ":2:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/equals-sign.toml",
+  "c": ":1:6: expected ]",
+  "reference": ":1:6: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/equals-sign.toml",
+  "c": ":2:6: expected ]",
+  "reference": ":2:6: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/llbrace.toml",
+  "c": ":1:3: expected a key",
+  "reference": ":1:3: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/llbrace.toml",
+  "c": ":2:3: expected a key",
+  "reference": ":2:3: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/multiline-key-01.toml",
+  "c": ":1:4: expected ]",
+  "reference": ":1:2: keys cannot be multi-line basic strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/multiline-key-01.toml",
+  "c": ":2:4: expected ]",
+  "reference": ":2:2: keys cannot be multi-line basic strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/multiline-key-02.toml",
+  "c": ":1:4: expected ]",
+  "reference": ":1:2: keys cannot be multi-line literal strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/multiline-key-02.toml",
+  "c": ":2:4: expected ]",
+  "reference": ":2:2: keys cannot be multi-line literal strings, expected basic string, literal string"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/nested-brackets-close.toml",
+  "c": ":1:4: expected the end of the line",
+  "reference": ":1:4: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/nested-brackets-close.toml",
+  "c": ":2:4: expected the end of the line",
+  "reference": ":2:4: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/nested-brackets-open.toml",
+  "c": ":1:3: expected ]",
+  "reference": ":1:3: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/nested-brackets-open.toml",
+  "c": ":2:3: expected ]",
+  "reference": ":2:3: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/newline-01.toml",
+  "c": ":1:5: expected ]",
+  "reference": ":1:5: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/newline-01.toml",
+  "c": ":2:5: expected ]",
+  "reference": ":2:5: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/newline-02.toml",
+  "c": ":1:2: unterminated string",
+  "reference": ":1:6: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/newline-02.toml",
+  "c": ":2:2: unterminated string",
+  "reference": ":2:6: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/newline-03.toml",
+  "c": ":1:7: expected ]",
+  "reference": ":1:7: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/newline-03.toml",
+  "c": ":2:7: expected ]",
+  "reference": ":2:7: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/newline-04.toml",
+  "c": ":1:6: expected a key",
+  "reference": ":2:1: missing table open, expected `[`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/newline-04.toml",
+  "c": ":2:6: expected a key",
+  "reference": ":3:1: missing table open, expected `[`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/newline-05.toml",
+  "c": ":1:5: expected ]",
+  "reference": ":1:5: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/newline-05.toml",
+  "c": ":2:5: expected ]",
+  "reference": ":2:5: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-01.toml",
+  "c": ":1:8: expected ]",
+  "reference": ":1:7: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-01.toml",
+  "c": ":2:8: expected ]",
+  "reference": ":2:7: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-02.toml",
+  "c": ":1:25: expected ]",
+  "reference": ":1:26: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-02.toml",
+  "c": ":2:25: expected ]",
+  "reference": ":2:26: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-03.toml",
+  "c": ":1:2: unterminated string",
+  "reference": ":1:21: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-03.toml",
+  "c": ":2:2: unterminated string",
+  "reference": ":2:21: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-04.toml",
+  "c": ":1:2: expected a key",
+  "reference": ":1:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-04.toml",
+  "c": ":2:2: expected a key",
+  "reference": ":2:2: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-05.toml",
+  "c": ":1:11: expected ]",
+  "reference": ":1:11: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-05.toml",
+  "c": ":2:11: expected ]",
+  "reference": ":2:11: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-06.toml",
+  "c": ":1:3: expected ]",
+  "reference": ":1:3: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-06.toml",
+  "c": ":2:3: expected ]",
+  "reference": ":2:3: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-07.toml",
+  "c": ":1:2: unterminated string",
+  "reference": ":1:4: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-07.toml",
+  "c": ":2:2: unterminated string",
+  "reference": ":2:4: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-08.toml",
+  "c": ":1:4: expected ]",
+  "reference": ":2:1: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-08.toml",
+  "c": ":2:4: expected ]",
+  "reference": ":3:1: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-09.toml",
+  "c": ":1:21: expected ]",
+  "reference": ":1:21: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/no-close-09.toml",
+  "c": ":2:21: expected ]",
+  "reference": ":2:21: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/rrbrace.toml",
+  "c": ":1:8: expected ]]",
+  "reference": ":1:9: unclosed array table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/rrbrace.toml",
+  "c": ":2:8: expected ]]",
+  "reference": ":2:9: unclosed array table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/text-after-table.toml",
+  "c": ":1:9: expected the end of the line",
+  "reference": ":1:9: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/text-after-table.toml",
+  "c": ":2:9: expected the end of the line",
+  "reference": ":2:9: unexpected key or value, expected newline, `#`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/trailing-dot.toml",
+  "c": ":1:4: expected a key",
+  "reference": ":1:4: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/trailing-dot.toml",
+  "c": ":2:4: expected a key",
+  "reference": ":2:4: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/whitespace.toml",
+  "c": ":1:10: expected ]",
+  "reference": ":1:9: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/whitespace.toml",
+  "c": ":2:10: expected ]",
+  "reference": ":2:9: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-message",
+  "file": "test/external/toml-test/tests/invalid/table/with-pound.toml",
+  "c": ":1:5: expected ]",
+  "reference": ":1:5: unclosed table, expected `]`"
+ },
+ {
+  "check": "compat-prefixed-message",
+  "file": "test/external/toml-test/tests/invalid/table/with-pound.toml",
+  "c": ":2:5: expected ]",
+  "reference": ":2:5: unclosed table, expected `]`"
+ }
+]

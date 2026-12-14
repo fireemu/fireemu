@@ -1,7 +1,7 @@
 #include <assert.h>
 #include "../../native/io/femu_config.c"
 
-/* A bounded arena for exactly the four node requests in the two-row construction. */
+/* A bounded arena for exactly the node requests of the two-row construction. */
 static toml_node_t slots[4];
 static size_t capacity;
 static size_t used;
@@ -13,13 +13,24 @@ void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t alignmen
   return &slots[used++];
 }
 
+static toml_key_t key_of(const char *parent, const char *leaf) {
+  toml_key_t key = {.count = 2U};
+  key.parts[0] = femu_slice_from_cstr(parent);
+  key.parts[1] = femu_slice_from_cstr(leaf);
+  key.at[0] = 2U;
+  key.at[1] = 3U + key.parts[0].len;
+  return key;
+}
+
+/* `[[a.rows]]` twice: rows are appended in order under one table of arrays, each failure leaves the tree as it was,
+ * and the result serializes as a JSON array of the rows. */
 static void check_rows(void) {
   used = 0U;
-  const femu_slice_t path[] = {femu_slice_from_cstr("appCheck"), femu_slice_from_cstr("apps")};
+  const toml_key_t path = key_of("appCheck", "apps");
   toml_t parser = {0};
   toml_node_t root = {.kind = TOML_TABLE};
   toml_node_t *current = &root;
-  bool ok = toml_append_table(&parser, &root, path, 2U, 0U, &current);
+  bool ok = toml_append_table(&parser, &root, &path, &current);
   assert(ok == (capacity >= 3U) && parser.failed != ok);
   if (!ok) {
     assert(current == &root && (root.first == NULL || root.first->first == NULL));
@@ -27,10 +38,10 @@ static void check_rows(void) {
   }
   toml_node_t *apps = root.first->first;
   toml_node_t *first = current;
-  assert(apps->kind == TOML_TABLE_ARRAY && apps->first == first && first == apps->last);
+  assert(apps->kind == TOML_TABLE_ARRAY && apps->first == first && first == apps->last && first->header_defined);
   toml_node_t one = {.key = femu_slice_from_cstr("i"), .kind = TOML_VALUE, .value_json = femu_slice_from_cstr("1")};
   node_append(first, &one);
-  ok = toml_append_table(&parser, &root, path, 2U, 0U, &current);
+  ok = toml_append_table(&parser, &root, &path, &current);
   assert(ok == (capacity == 4U) && parser.failed != ok);
   assert(apps->first == first && first->first == &one && first->last == &one);
   if (!ok) {
@@ -55,80 +66,35 @@ static void check_rows(void) {
 
 #ifdef __CPROVER__
 size_t nondet_size(void);
-void proof_appcheck_toml_rows(void) {
+void proof_toml_table_rows(void) {
   capacity = nondet_size();
   __CPROVER_assume(capacity <= 4U);
   check_rows();
 }
-
-void proof_appcheck_toml_path(void) {
-  uint8_t parent[9], key[5];
-  size_t n = nondet_size(), k = nondet_size();
-  __CPROVER_assume(n <= sizeof(parent) && k <= sizeof(key));
-  bool allowed = femu_slice_eq(femu_slice_from_bytes(parent, n), femu_slice_from_cstr("appCheck")) &&
-                 femu_slice_eq(femu_slice_from_bytes(key, k), femu_slice_from_cstr("apps"));
-  assert(femu_appcheck_toml_path(parent, n, key, k) == allowed);
-}
 #else
-static void check_header(const char *text, const char *error) {
-  used = 0U;
-  capacity = 4U;
-  char message[256] = {0};
-  toml_t parser = {.s = (const uint8_t *)text, .len = strlen(text), .label = "fixture",
-                   .err = message, .err_cap = sizeof(message)};
-  toml_node_t root = {.kind = TOML_TABLE};
-  toml_node_t *current = &root;
-  bool ok = toml_header(&parser, &root, &current);
-  assert(ok == (error == NULL) && ok != parser.failed);
-  if (ok) {
-    assert(current != &root && parser.pos == parser.len);
-    assert(root.first != NULL && femu_slice_eq(root.first->key, femu_slice_from_cstr("appCheck")));
-  } else {
-    assert(strstr(message, error) != NULL);
-    assert(current == &root);
-  }
-}
-
+/* A value or a plain table where `[[key]]` appends refuses the row at the key's last part and allocates nothing. */
 static void check_conflict(toml_kind_t kind) {
-  const femu_slice_t path[] = {femu_slice_from_cstr("appCheck"), femu_slice_from_cstr("apps")};
-  toml_node_t old = {.key = path[1], .kind = kind};
-  toml_node_t parent = {.key = path[0], .kind = TOML_TABLE};
+  const toml_key_t path = key_of("appCheck", "apps");
+  toml_node_t old = {.key = path.parts[1], .kind = kind};
+  toml_node_t parent = {.key = path.parts[0], .kind = TOML_TABLE};
   toml_node_t root = {.kind = TOML_TABLE};
   node_append(&root, &parent);
   node_append(&parent, &old);
-  toml_t parser = {0};
+  char message[64] = {0};
+  toml_t parser = {.s = (const uint8_t *)"[[appCheck.apps]]", .len = 17U, .label = "f", .err = message,
+                   .err_cap = sizeof(message)};
   toml_node_t *current = &root;
   used = 0U;
   capacity = 4U;
-  assert(!toml_append_table(&parser, &root, path, 2U, 0U, &current));
+  assert(!toml_append_table(&parser, &root, &path, &current));
   assert(parser.failed && current == &root && old.first == NULL && used == 0U);
-
-  toml_t ordinary = {0};
-  assert(toml_walk(&ordinary, &root, path, 2U, 0U) == (kind == TOML_TABLE ? &old : NULL));
-  assert(ordinary.failed == (kind != TOML_TABLE));
+  assert(strcmp(message, "f:1:12: duplicate key") == 0);
 }
 
 int main(void) {
   for (capacity = 0U; capacity <= 4U; capacity++) check_rows();
   check_conflict(TOML_VALUE);
   check_conflict(TOML_TABLE);
-  check_header("[appCheck]", NULL);
-  check_header("[[appCheck.apps]] # comment", NULL);
-  check_header("[[appCheck.apps] ]", "expected ]]");
-  check_header("[[appCheck.apps!]", "expected ]]");
-  check_header("[[appCheck.apps]] text", "expected the end");
-  check_header("[[appCheck]]", "arrays of tables");
-  check_header("[[appCheck.apps.more]]", "arrays of tables");
-  check_header("[[appCheckX.apps]]", "arrays of tables");
-  check_header("[[appCheck.appsX]]", "arrays of tables");
-  char header[] = "[[appCheck.apps]]";
-  for (size_t i = 2U; i < sizeof(header) - 3U; i++) {
-    if (header[i] == '.') continue;
-    char saved = header[i];
-    header[i] = 'x';
-    check_header(header, "arrays of tables");
-    header[i] = saved;
-  }
   return 0;
 }
 #endif

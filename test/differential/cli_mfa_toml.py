@@ -40,9 +40,9 @@ def main(native, rust):
         for key in ("other.mfa.providerConfigs", "auth.other.providerConfigs", "auth.mfa.other",
                     "auth.mfa.providerConfigs.extra"):
             path.write_text(f"schemaVersion = 1\n[[{key}]]\n")
-            assert outcome(rust, path, "auth.mfa.providerConfigs")[:2] == (1, b""), key
-            status, stdout, stderr = outcome(native, path, "auth.mfa.providerConfigs")
-            assert status == 1 and not stdout and b"arrays of tables are not supported" in stderr, (key, stderr)
+            # A table of arrays anywhere is valid TOML; the configuration reader refuses it exactly as the reference.
+            expected, actual = (outcome(cli, path, "auth.mfa.providerConfigs") for cli in (rust, native))
+            assert expected[:2] == (1, b"") and actual == expected, (key, expected, actual)
             count += 1
     print(f"{count} MFA provider table cases match")
 

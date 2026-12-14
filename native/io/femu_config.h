@@ -172,9 +172,11 @@ bool femu_config_release_number(_array const uint8_t *text, size_t len)
 bool femu_config_load_for_show(const char *path, femu_config_t *out, femu_arena_t *arena, femu_json_val_t *document,
                                char *err, size_t err_cap);
 
-/* Converts the TOML subset this build reads into JSON text in `arena`: tables, dotted and quoted keys, basic and
- * literal strings, integers in all TOML radices, finite floats, booleans, arrays, inline tables and [[appCheck.apps]].
- * Dates, multi-line strings and other arrays of tables are refused. Syntax errors include the source location. Non-finite numbers are refused by key. */
+/* Converts a TOML 1.1 document into JSON text in `arena`, as the reference reads configuration files (toml 0.9.12):
+ * the whole grammar parses, including arrays of tables and datetimes, but a document holding a datetime or a non-finite
+ * float is then refused by the key the reference reports, after a missing schemaVersion. Text that is not UTF-8 is
+ * refused first. Syntax errors include the source location. Checked against toml-test and the reference by
+ * test/conformance/compare_toml.py. */
 bool femu_config_toml_to_json(femu_slice_t text,
                               const char *label,
                               femu_arena_t *arena,

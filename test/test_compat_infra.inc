@@ -435,15 +435,46 @@ static const ci_toml_case_t k_ci_toml[] = {
      NULL},
     {"[x]\n[x.y]\nz = 1\n[w]\n", "{\"x\":{\"y\":{\"z\":1}},\"w\":{}}", NULL},
     {"schemaVersion = 1\nprofile = \"strict\n", NULL, "t.toml:2:11: unterminated string"},
-    {"a = 1\na = 2\n", NULL, "t.toml:2:1: duplicate key a"},
-    {"[a]\n[a]\n", NULL, "t.toml:2:1: table a is defined twice"},
-    {"a = 1\n[a]\n", NULL, "t.toml:2:1: a is not a table"},
-    {"a = 1\na.b = 2\n", NULL, "t.toml:2:1: a is not a table"},
+    {"a = 1\na = 2\n", NULL, "t.toml:2:1: duplicate key"},
+    {"[a]\n[a]\n", NULL, "t.toml:2:2: duplicate key"},
+    {"a = 1\n[a]\n", NULL, "t.toml:2:2: duplicate key"},
+    {"a = 1\na.b = 2\n", NULL, "t.toml:2:1: cannot extend value of type integer with a dotted key"},
+    {"x.a = 1\nx.a.b = 2\n", NULL, "t.toml:2:3: cannot extend value of type integer with a dotted key"},
+    {"[a]\nb = 1\n[a.b.c]\n", NULL, "t.toml:3:4: cannot extend value of type integer with a dotted key"},
+    /* Tables of arrays (toml-test valid/table/array-*), and the redefinitions TOML forbids (toml-test invalid/table). */
+    {"[[a.b]]\nx = 1\n[[a.b]]\nx = 2\n", "{\"a\":{\"b\":[{\"x\":1},{\"x\":2}]}}", NULL},
+    {"[[a]]\n[a.b]\nx = 1\n[[a]]\n[a.b]\n", "{\"a\":[{\"b\":{\"x\":1}},{\"b\":{}}]}", NULL},
+    {"[fruit]\napple.color = 1\n[fruit.apple.texture]\nsmooth = true\n",
+     "{\"fruit\":{\"apple\":{\"color\":1,\"texture\":{\"smooth\":true}}}}", NULL},
+    {"[fruit]\napple.color = 1\n[fruit.apple]\n", NULL, "t.toml:3:8: duplicate key"},
+    {"[fruit]\napple.taste.sweet = true\n[fruit.apple.taste]\n", NULL, "t.toml:3:14: duplicate key"},
+    {"[a.b.c]\nz = 9\n[a]\nb.c.t = 1\n", NULL, "t.toml:4:3: duplicate key"},
+    {"[t1]\nt2.t3.v = 0\n[t1.t2]\n", NULL, "t.toml:3:5: duplicate key"},
+    {"[a.b.c]\n[a]\nb.d = 1\n", NULL, "t.toml:3:3: duplicate key"},
+    {"[[a.b]]\n[a]\nb.y = 2\n", NULL, "t.toml:3:3: duplicate key"},
+    /* A dotted key may cross a table a header only implied (found by the differential mutants). */
+    {"[fruit.apple.texture]\nx = 1\n[fruit]\napple.taste.sweet = true\n",
+     "{\"fruit\":{\"apple\":{\"texture\":{\"x\":1},\"taste\":{\"sweet\":true}}}}", NULL},
+    {"a = {x = 1}\n[a]\n", NULL, "t.toml:2:2: duplicate key"},
+    {"[[a]]\n[a]\n", NULL, "t.toml:2:2: duplicate key"},
+    {"a = [1]\n[[a]]\n", NULL, "t.toml:2:3: duplicate key"},
+    {"[a]\n[[a]]\n", NULL, "t.toml:2:3: duplicate key"},
+    {"a = {b = 1, b = 2}\n", NULL, "t.toml:1:13: duplicate key"},
+    {"a = {b.c = 1, b = 2}\n", NULL, "t.toml:1:15: duplicate key"},
+    {"a = {b = 1, b.c = 2}\n", NULL, "t.toml:1:13: cannot extend value of type integer with a dotted key"},
     {"a = 1.5\n", "{\"a\":1.5}", NULL},
-    {"a = 1979-05-27\n", NULL, "t.toml:1:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)"},
+    /* Datetimes parse (toml-test valid/datetime) and are refused after the document, in the reference's order. */
+    {"a = 1979-05-27\n", NULL, "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)"},
+    {"schemaVersion = 1\na = 1979-05-27\n", NULL, "a: TOML datetime values are not supported; use a quoted string"},
+    {"schemaVersion = 1\na = 1980-02-29 07:32:00-07:00\n", NULL, "a: TOML datetime values are not supported; use a quoted string"},
+    {"schemaVersion = 1\na = 1979-05-27T07:32Z\nb = [nan]\n", NULL, "b[0]: non-finite TOML numbers are not supported"},
+    {"schemaVersion = 1\nb = [1979-05-27]\nc = nan\n", NULL, "c: non-finite TOML numbers are not supported"},
+    {"schemaVersion = 1\nb = nan\nc = 07:32:00.999\n", NULL, "c: TOML datetime values are not supported; use a quoted string"},
+    {"a = 1979-02-29\n", NULL, "t.toml:1:5: invalid date, expected day between 01 and 28"},
+    {"a = 1979-13-01\n", NULL, "t.toml:1:5: invalid date, expected month between 01 and 12"},
     {"a = 0x10\n", "{\"a\":16}", NULL},
     {"a = \"\"\"x\"\"\"\n", "{\"a\":\"x\"}", NULL},
-    {"[[a]]\n", NULL, "t.toml:1:1: arrays of tables are not supported"},
+    {"[[a]]\n", "{\"a\":[{}]}", NULL},
     {"a = \"\\q\"\n", NULL, "t.toml:1:5: invalid escape"},
     {"a = \"\\ud800\"\n", NULL, "t.toml:1:5: invalid escape"},
     {"a = 1 b\n", NULL, "t.toml:1:7: expected the end of the line"},
@@ -795,7 +826,7 @@ static const ci_toml_case_t k_ci_toml_edges[] = {
     {"a = {b = 1,", NULL, "t.toml:1:12: unclosed inline table, expected `}`"},
     {"a = {b = 1 c}", NULL, "t.toml:1:12: expected , or }"},
     {"a = {b = 1\r\n", NULL, "t.toml:1:11: unclosed inline table, expected `}`"},
-    {"a = {b = 1, b = 2}", NULL, "t.toml:1:13: duplicate key b"},
+    {"a = {b = 1, b = 2}", NULL, "t.toml:1:13: duplicate key"},
     {"a = {b.c = 1, b.d = 2}", "{\"a\":{\"b\":{\"c\":1,\"d\":2}}}", NULL},
     /* Each of these ends at the last byte of the input, where an off-by-one stops early. */
     {"a = \"\\u0aAf\"", "{\"a\":\"\\u0aaf\"}", NULL},
@@ -908,7 +939,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_toml_edges(void) {
     }
   }
 
-  /* A long key is cut in the message, never written past it. */
+  /* Like the reference, a duplicate is reported at the repeated part's position, however long the key. */
   {
     char doc[700], err[512] = {0};
     char key[301];
@@ -917,17 +948,19 @@ static FEMU_TEST_NOINLINE void test_compat_infra_toml_edges(void) {
     snprintf(doc, sizeof(doc), "%s.b = 1\n%s.b = 2\n", key, key);
     femu_slice_t json;
     CHECK(!femu_config_toml_to_json(femu_slice_from_cstr(doc), "t.toml", &arena, &json, err, sizeof(err)));
-    /* The 256-byte message holds `duplicate key ` and 241 of the key's characters. */
-    char want[512];
-    snprintf(want, sizeof(want), "t.toml:2:1: duplicate key %.241s", key);
-    if (strcmp(err, want) != 0) fprintf(stderr, "long key: %s\n", err);
-    CHECK(strcmp(err, want) == 0);
+    if (strcmp(err, "t.toml:2:302: duplicate key") != 0) fprintf(stderr, "long key: %s\n", err);
+    CHECK(strcmp(err, "t.toml:2:302: duplicate key") == 0);
     femu_arena_reset_state(&arena);
     snprintf(doc, sizeof(doc), "a.%.250s.c = 1\na.%.250s.c = 2\n", key, key);
     CHECK(!femu_config_toml_to_json(femu_slice_from_cstr(doc), "t.toml", &arena, &json, err, sizeof(err)));
-    snprintf(want, sizeof(want), "t.toml:2:1: duplicate key a.%.239s", key);
-    if (strcmp(err, want) != 0) fprintf(stderr, "long dotted key: %s\n", err);
-    CHECK(strcmp(err, want) == 0);
+    if (strcmp(err, "t.toml:2:254: duplicate key") != 0) fprintf(stderr, "long dotted key: %s\n", err);
+    CHECK(strcmp(err, "t.toml:2:254: duplicate key") == 0);
+    femu_arena_reset_state(&arena);
+    /* The reader itself refuses text that is not UTF-8 (found by the TOML fuzz target): its JSON must parse. */
+    static const uint8_t k_bad_key[] = "a = 1\n\"\xdc\" = 1\n";
+    CHECK(!femu_config_toml_to_json(femu_slice_from_bytes(k_bad_key, sizeof(k_bad_key) - 1U), "t.toml", &arena, &json,
+                                    err, sizeof(err)));
+    CHECK(strcmp(err, "config is not UTF-8") == 0);
   }
   femu_arena_destroy(&arena);
 }

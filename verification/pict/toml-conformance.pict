@@ -1,0 +1,11 @@
+# Corpus classes the TOML conformance run must exercise (test/conformance/toml_pict_coverage.py).
+Source: valid, invalid, mutant
+Prefix: none, schema
+Content: plain, datetime, nonfinite, tablearray, dotted, redefinition
+Outcome: accept, refuse
+
+IF [Prefix] = "none" THEN [Outcome] = "refuse";
+IF [Source] = "invalid" THEN [Outcome] = "refuse";
+IF [Content] IN {"datetime", "nonfinite", "redefinition"} THEN [Outcome] = "refuse";
+IF [Content] = "redefinition" THEN [Source] <> "valid";
+IF [Source] = "valid" AND [Prefix] = "schema" AND [Content] IN {"plain", "tablearray", "dotted"} THEN [Outcome] = "accept";

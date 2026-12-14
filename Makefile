@@ -186,6 +186,25 @@ build/femu_cli: $(CLI_OBJS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) $(LDLIBS) -o build/femu_cli
 
+# External conformance drivers (test/conformance/<name>_driver.c) link the production library objects unchanged.
+CONFORMANCE_LIB_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS))
+.PRECIOUS: $(OBJ_ROOT)/cli/test/conformance/%_driver.o
+-include $(patsubst %.c,$(OBJ_ROOT)/cli/%.d,$(wildcard test/conformance/*_driver.c))
+build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFORMANCE_LIB_OBJS)
+	@mkdir -p build/conformance
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+# External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
+# paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
+.PHONY: conformance conformance-oracle conformance-toml
+conformance-oracle:
+	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
+
+conformance-toml: build/conformance/toml_driver build/femu_cli conformance-oracle
+	python3 -B test/conformance/compare_toml.py --mutants $(or $(TOML_MUTANTS),20000) --seed $(or $(TOML_MUTANT_SEED),1)
+
+conformance: conformance-toml
+
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
 .PHONY: test-fn-remote-config
@@ -261,6 +280,7 @@ FUZZ_TARGETS += ui_path
 FUZZ_TARGETS += rtdb_rules
 FUZZ_TARGETS += rtdb_rules_eval
 FUZZ_TARGETS += fs_webchannel
+FUZZ_TARGETS += toml
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 
