@@ -1,3 +1,5 @@
+# Every combination: test/differential/functions_database.py deploys and drives each row.
+# pict-order: 3
 Generation: 1, 2
 Operation: create, update, delete, write
 Instance: match, miss
