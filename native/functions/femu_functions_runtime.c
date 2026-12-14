@@ -137,6 +137,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_ps_pusher.h"
 #include "femu_fn_await_scope.h"
 #include "femu_services_internal.h"
+#include "femu_fault_plan.h"
 #include "femu_session_registry.h"
 #include "femu_tzdb_bundle.h"
 
@@ -1658,6 +1659,23 @@ static void rt_causal_mark_staged(femu_fn_outbox_tx_t *tx, const char *type, fem
 }
 
 static void rt_commit_trigger_batch(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx) {
+  /* Staging a copy may move the batch. Keep source metadata by value and let the outbox own each payload. */
+  uint32_t originals = tx->count;
+  for (uint32_t i = 0; i < originals; i++) {
+    const femu_fn_event_record_t source = tx->items[i];
+    femu_fault_t fault = femu_fault_decide(&rt->srv->services, rt->srv->services.project_id, "functions.deliver",
+                                          source.function_name, source.causal_event_type);
+    if (!fault.copies) continue;
+    const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, source.function_name);
+    for (unsigned j = 0; j < fault.copies; j++) {
+      uint32_t before = tx->count;
+      if (!femu_fn_outbox_stage_add(&rt->outbox, tx, def, source.trigger_type, source.event_id, source.event_json,
+                                    source.event_json_len, source.params_json, source.params_json_len, source.created_ms) ||
+          before == tx->count) break;
+      rt_causal_mark_staged(tx, source.causal_event_type, source.causal_at);
+      tx->items[before].eventarc_retained_bytes = source.eventarc_retained_bytes;
+    }
+  }
   uint32_t first = rt->outbox.active_count;
   femu_fn_outbox_stage_commit(&rt->outbox, tx);
   for (uint32_t i = first; i < rt->outbox.active_count; i++) {
@@ -3866,6 +3884,16 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     }
   }
 
+  femu_fault_t fault = femu_fault_decide(&rt->srv->services, rt->srv->services.project_id,
+                                        "functions.invoke", def->name, NULL);
+  if (fault.http) {
+    femu_arena_destroy(&arena);
+    if (fault.drop) femu_server_close_conn(rt->srv, client_conn);
+    else rt_send_http_text(rt, client_conn, fault.http, "Injected failure", "text/plain; charset=utf-8",
+                           fault.message, strlen(fault.message), ka);
+    if (fault.crash) rt_recover_after_worker_death(rt, "fault plan: crashRunner");
+    return;
+  }
   if (rt_running_worker_count(rt) >= rt->srv->functions_max_running) {
     char message[256];
     (void)snprintf(message, sizeof(message), "function %s is at its concurrency limit; retry later", def->name);
@@ -6218,29 +6246,67 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
     }
   }
   /* Allocate queue slots across retries and worker slots across active attempts. */
-  while (rt->hello_received && rt->outbox.pending_count > 0U) {
-    rt_dispatch_capacity_t capacity = {.rt = rt, .running_total = rt_running_worker_count(rt)};
-    for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
-      const femu_fn_event_record_t *active = &rt->outbox.active[i];
-      if (!active->task_dispatch && active->state == FEMU_FN_EV_RUNNING) capacity.ordinary_running = true;
-      if (!active->task_dispatch && active->state == FEMU_FN_EV_PENDING) capacity.ordinary_pass = true;
-      if (!active->task_dispatch || active->attempt == 0U ||
-          active->task_queue_index >= rt->task_definition_count) continue;
-      capacity.allocated[active->task_queue_index]++;
-      capacity.allocated_total++;
-    }
+  while (rt->hello_received) {
     femu_i128_t schedule_clock = rt_task_schedule_clock(rt, now_inst);
-    uint64_t task_now = rt_task_now_ms(rt);
     femu_fn_event_record_t *rec = NULL;
-    if (capacity.ordinary_pass) {
-      rec = femu_fn_outbox_lease_selected(&rt->outbox, now_v_ms, schedule_clock, task_now, rt_dispatch_selected, &capacity);
+    femu_fault_t fault = {0};
+    for (uint32_t i = 0; i < rt->outbox.active_count; i++) {
+      femu_fn_event_record_t *held = &rt->outbox.active[i];
+      if (held->state != FEMU_FN_EV_RUNNING || !held->fault_due_ms || held->fault_due_ms > now_v_ms) continue;
+      rec = held;
+      rec->fault_due_ms = 0;
+      fault.http = rec->fault_status;
+      fault.crash = rec->fault_crash;
+      fault.dead_letter = rec->fault_dead_letter;
+      fault.message = rec->fault_message;
+      break;
     }
-    if (!rec && rt->task_definition_count != 0U) {
-      capacity.ordinary_pass = false;
-      capacity.preferred_queue = rt_next_ready_task_queue(&capacity, schedule_clock);
-      rec = femu_fn_outbox_lease_selected(&rt->outbox, now_v_ms, schedule_clock, task_now, rt_dispatch_selected, &capacity);
+    if (!rec) {
+      if (!rt->outbox.pending_count) break;
+      rt_dispatch_capacity_t capacity = {.rt = rt, .running_total = rt_running_worker_count(rt)};
+      for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
+        const femu_fn_event_record_t *active = &rt->outbox.active[i];
+        if (!active->task_dispatch && active->state == FEMU_FN_EV_RUNNING) capacity.ordinary_running = true;
+        if (!active->task_dispatch && active->state == FEMU_FN_EV_PENDING) capacity.ordinary_pass = true;
+        if (!active->task_dispatch || active->attempt == 0U ||
+            active->task_queue_index >= rt->task_definition_count) continue;
+        capacity.allocated[active->task_queue_index]++;
+        capacity.allocated_total++;
+      }
+      uint64_t task_now = rt_task_now_ms(rt);
+      if (capacity.ordinary_pass) {
+        rec = femu_fn_outbox_lease_selected(&rt->outbox, now_v_ms, schedule_clock, task_now, rt_dispatch_selected, &capacity);
+      }
+      if (!rec && rt->task_definition_count != 0U) {
+        capacity.ordinary_pass = false;
+        capacity.preferred_queue = rt_next_ready_task_queue(&capacity, schedule_clock);
+        rec = femu_fn_outbox_lease_selected(&rt->outbox, now_v_ms, schedule_clock, task_now, rt_dispatch_selected, &capacity);
+      }
+      if (!rec) break;
+      fault = femu_fault_decide(&rt->srv->services, rt->srv->services.project_id,
+                                "functions.invoke", rec->function_name, rec->causal_event_type);
+      if (fault.delay) {
+        rec->fault_due_ms = now_v_ms + fault.delay * 1000;
+        rec->watchdog_mono_ms = UINT64_MAX;
+        rec->fault_status = fault.http;
+        rec->fault_dead_letter = fault.dead_letter;
+        rec->fault_crash = fault.crash;
+        snprintf(rec->fault_message, sizeof(rec->fault_message), "%s", fault.message ? fault.message : "");
+        continue;
+      }
     }
-    if (!rec) break;
+    if (fault.crash) {
+      rt_recover_after_worker_death(rt, "fault plan: crashRunner");
+      break;
+    }
+    if (fault.http) {
+      if (fault.dead_letter) {
+        rec->retry.max_attempts = rec->attempt;
+        rec->schedule_retry_window_ms = 0;
+      }
+      (void)rt_complete_attempt(rt, rec, false, fault.message, now_v_ms, fault.http, false, fault.http == 504, NULL);
+      continue;
+    }
     char invocation[FEMU_FN_REC_ID_CAP];
     rt_attempt_id(rec, invocation);
     bool task = rec->task_dispatch;
@@ -6909,7 +6975,44 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
   if (rt->auth_dropped_total != 0U) {
     fn_db_printf(&out, ",{\"reason\":\"admission.auth_event_dropped\",\"count\":%" PRIu64 "}", rt->auth_dropped_total);
   }
-  fn_db_puts(&out, "],\"roots\":{\"total\":0,\"truncated\":true,\"items\":[]}}");
+  size_t total = rt->outbox.active_count + rt->active_http_count + rt->active_blocking_count + rt->late_event_count + rt->auth_pending_count;
+  fn_db_printf(&out, "],\"roots\":{\"total\":%zu,\"truncated\":%s,\"items\":[", total, total > 64 ? "true" : "false");
+  for (size_t i = 0; i < total && i < 64; i++) {
+    const char *kind = "invocation";
+    char id[FEMU_FN_REC_ID_CAP];
+    size_t bytes = 0;
+    if (i < rt->outbox.active_count) {
+      const femu_fn_event_record_t *record = &rt->outbox.active[i];
+      if (record->state == FEMU_FN_EV_RUNNING) rt_attempt_id(record, id);
+      else {
+        kind = record->state == FEMU_FN_EV_RETRY_WAITING ? "event.retry" : "event.pending";
+        snprintf(id, sizeof(id), "EventId(%" PRIu64 ")", record->seq_id);
+        bytes = record->event_json_len + record->params_json_len;
+      }
+    } else {
+      size_t index = i - rt->outbox.active_count;
+      if (index < rt->late_event_count) snprintf(id, sizeof(id), "%s", rt->late_events[index].invocation_id);
+      else if (index < rt->late_event_count + rt->auth_pending_count) {
+        kind = "event.pending";
+        snprintf(id, sizeof(id), "auth-%zu", index - rt->late_event_count);
+      } else {
+        index -= rt->late_event_count + rt->auth_pending_count;
+        snprintf(id, sizeof(id), "blocking-%zu", index);
+        for (size_t j = 0; j < FEMU_FN_MAX_HTTP_PROXIES; j++) {
+          if (!rt->proxies[j].active) continue;
+          if (!index) {
+            snprintf(id, sizeof(id), "http-%" PRIu64, rt->proxies[j].history_event);
+            break;
+          }
+          index--;
+        }
+      }
+    }
+    fn_db_printf(&out, "%s{\"kind\":\"%s\",\"id\":", i ? "," : "", kind);
+    fn_db_put_json_str(&out, id, strlen(id));
+    fn_db_printf(&out, ",\"count\":1,\"bytes\":%zu,\"outstanding\":true}", bytes);
+  }
+  fn_db_puts(&out, "]}}");
   if (out.oom) fn_db_free(&out);
   return out.buf;
 }

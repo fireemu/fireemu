@@ -924,6 +924,7 @@ schedule_tlc_violation FirestoreCommitDepth keys Acceptance
 schedule_tlc_violation FirestoreCommitDepth scalar DiagnosticReachable
 schedule_tlc_violation FirestoreCommitDepth partial AllOrNothing
 
+schedule_tlc FaultPlan "$TLC_WORKERS_LIGHT"
 schedule_tlc NamedListen "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation NamedListen clear Isolation
 schedule_tlc_violation NamedListen stale Resumable

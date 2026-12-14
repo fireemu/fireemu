@@ -237,6 +237,7 @@ typedef struct {
   uint64_t tx_id;
   uint64_t db_hash64;
   uint64_t project_hash64;
+  char database[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
   uint64_t incarnation;
   femu_i128_t created_ns;
   femu_i128_t last_used_ns;
@@ -468,6 +469,10 @@ typedef struct {
   femu_fs_timeline_t *snap_fs_timelines[FEMU_BTREE_MAX_SNAPSHOTS];
   uint8_t jwt_secret_buf[32];
   femu_slice_t jwt_secret;           /* Per-session 32-byte CSPRNG HS256 signing secret */
+  /* Only daemon dispatch consults session fault plans. A lock retry belongs to the original operation. */
+  struct femu_server *fault_server;
+  bool fault_retry;
+  bool fault_drop;
   /* The emulator's project: the audience an ID token must name to be taken by Firestore, Storage and callables
    * (reference `unsigned_mock`). Empty until the server sets it; then no ID token is taken. */
   femu_slice_t project_id;
@@ -548,6 +553,8 @@ typedef struct {
   struct auth_oidc_request *oidc_request; /* The stack of Auth requests currently dispatched by this service. */
   uint64_t oidc_daemon_generation;
 } femu_services_t;
+
+size_t femu_services_active_listeners(const femu_services_t *svc, femu_slice_t project);
 
 /* Seeds an unpublished named Auth store with the current default project's sign-in switches. */
 /* Copy the ordinary project configuration into a staged default reset. */

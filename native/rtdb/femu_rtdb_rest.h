@@ -308,6 +308,9 @@ struct femu_product_ops;
 extern const struct femu_product_ops femu_rtdb_product_ops;
 /* The database behind the port's context (for tests). */
 struct femu_rtdb_db *femu_rtdb_server_db(void *ctx);
+typedef void (*femu_rtdb_root_fn)(void *context, femu_slice_t ns, uint64_t client, size_t count, bool sse);
+void femu_rtdb_visit_listens(const femu_rtdb_db_t *db, femu_rtdb_root_fn visit, void *context);
+void femu_rtdb_visit_resources(const void *server, femu_rtdb_root_fn visit, void *context);
 
 /* What is not served yet (`femu_rtdb_rest_pending`). */
 typedef enum {

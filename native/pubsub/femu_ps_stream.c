@@ -44,7 +44,7 @@ void femu_ps_stream_free(femu_ps_stream_t *stream) {
 
 bool femu_ps_stream_opened(const femu_ps_stream_t *stream) { return stream->opened; }
 
-static femu_slice_t subscription_of(const femu_ps_stream_t *stream) {
+femu_slice_t femu_ps_stream_subscription(const femu_ps_stream_t *stream) {
   return femu_slice_from_bytes(stream->subscription, stream->subscription_len);
 }
 
@@ -94,7 +94,7 @@ static bool apply_request(femu_ps_stream_t *stream, femu_arena_t *arena, const f
     return fail_core(reply, &err);
   }
   if (frame.lease_seconds > 0U) stream->lease_seconds = frame.lease_seconds;
-  (void)femu_ps_service_apply_stream_frame(stream->svc, subscription_of(stream), frame.ack_ids, frame.ack_id_count,
+  (void)femu_ps_service_apply_stream_frame(stream->svc, femu_ps_stream_subscription(stream), frame.ack_ids, frame.ack_id_count,
                                            frame.modify_ack_ids, frame.modify_seconds, frame.modify_count, at, &err);
   femu_ps_error_reset(&err);
   return true;
@@ -183,7 +183,7 @@ static bool pull_max(femu_ps_stream_t *stream, femu_ps_reading_t at, size_t *max
   }
   femu_ps_error_t err;
   femu_ps_error_init(&err);
-  if (!femu_ps_service_retain_outstanding(stream->svc, subscription_of(stream), ids, &count, at, &err)) {
+  if (!femu_ps_service_retain_outstanding(stream->svc, femu_ps_stream_subscription(stream), ids, &count, at, &err)) {
     free(ids);
     return fail_core(reply, &err);
   }
@@ -274,7 +274,7 @@ bool femu_ps_stream_deliver(femu_ps_stream_t *stream, size_t queued, femu_ps_rea
   bool report = false;
   femu_ps_error_t err;
   femu_ps_error_init(&err);
-  bool ok = femu_ps_service_pull_admitted(stream->svc, subscription_of(stream), &request, at, &result, &report, &err);
+  bool ok = femu_ps_service_pull_admitted(stream->svc, femu_ps_stream_subscription(stream), &request, at, &result, &report, &err);
   if (!ok) {
     fail_core(reply, &err);
   } else if (result.received_count > 0U) {

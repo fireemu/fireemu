@@ -9,6 +9,7 @@
 #ifndef C2PULSE
 
 #include "femu_services.h"
+#include "femu_fault_plan.h"
 #include "femu_wc_target_capacity.h"
 #include "femu_listen_ids.h"
 #include "femu_listen_query.h"
@@ -8156,6 +8157,28 @@ static const char *fs_rest_transcoded_method(const femu_http1_req_t *req) {
   return NULL;
 }
 
+static const char *fs_fault_operation(femu_slice_t rpc) {
+  static const char *const reads[] = {"GetOrListDocuments", "GetDocument", "ListDocuments", "BatchGetDocuments", "RunQuery",
+                                      "RunAggregationQuery", "ListCollectionIds", "PartitionQuery", "ExecutePipeline"};
+  static const char *const writes[] = {"Commit", "BatchWrite", "CreateDocument", "UpdateDocument", "DeleteDocument"};
+  const char *operation = femu_slice_eq(rpc, femu_slice_from_cstr("BeginTransaction")) ? "firestore.beginTransaction" : NULL;
+  for (size_t i = 0; i < sizeof(reads)/sizeof(*reads); i++)
+    if (femu_slice_eq(rpc, femu_slice_from_cstr(reads[i]))) operation = "firestore.read";
+  for (size_t i = 0; i < sizeof(writes)/sizeof(*writes); i++)
+    if (femu_slice_eq(rpc, femu_slice_from_cstr(writes[i]))) operation = "firestore.commit";
+  return operation;
+}
+
+static bool fs_grpc_fault(femu_services_t *svc, femu_slice_t project, const char *operation, bool webchannel,
+                          uint32_t *status, const char **message) {
+  femu_fault_t fault = femu_fault_decide(svc, project, operation, NULL, NULL);
+  if (!fault.http) return false;
+  svc->fault_drop = fault.drop && !webchannel;
+  *status = fault.grpc;
+  *message = fault.message;
+  return true;
+}
+
 static bool fs_lowercase_hyphenated_id_is_valid(femu_slice_t id) {
   if (id.len == 0U || id.len > 63U) return false;
   if (id.ptr[0] == '-' || id.ptr[id.len - 1U] == '-') return false;
@@ -9877,6 +9900,10 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
   slot->state = is_read_only ? FEMU_TX_SLOT_ACTIVE_RO : FEMU_TX_SLOT_ACTIVE_RW;
   slot->tx_id = tx_id;
   slot->db_hash64 = db_hash;
+  if (db.len < sizeof(slot->database)) {
+    memcpy(slot->database, db.ptr, db.len);
+    slot->database[db.len] = 0;
+  }
   slot->project_hash64 = tx_project_hash(proj);
   slot->incarnation = timeline->generation;
   slot->created_ns = now;
@@ -15728,6 +15755,16 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                             out_status, out_reason, out_content_type, out_body)) {
       return true; /* App Check denied the request before Security Rules and any effect */
     }
+    const char *rpc = fs_rest_transcoded_method(req);
+    const char *operation = rpc ? fs_fault_operation(femu_slice_from_cstr(rpc)) : NULL;
+    femu_fault_t fault = femu_fault_decide(svc, proj, operation, NULL, NULL);
+    if (fault.http) {
+      svc->fault_drop = fault.drop;
+      return reply_json_err(arena, fault.http, fault.http == 503 ? "Service Unavailable" :
+                            fault.http == 504 ? "Gateway Timeout" : fault.http == 409 ? "Conflict" : "Error",
+                            fault.status, fault.message, out_status, out_reason, out_content_type, out_body);
+    }
+
     /* Enterprise pipelines validate the request before admitting the database for the read. */
     if (svc->profile.firestore_enterprise && rp.segment_count == 6U &&
         femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
@@ -18948,6 +18985,8 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
+  if (fs_grpc_fault(svc, fs_resource_project(resource), fs_fault_operation(rpc), false, out_grpc_status, out_grpc_msg))
+    return true;
   /* The Standard pipeline refusal precedes opening the requested database. */
   if (femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline"))) {
     if (fs_owner_only_refuses(svc, admin_bypass)) {
@@ -20677,6 +20716,7 @@ bool femu_services_write_stream_step(femu_services_t *svc,
   bool has_mut = false;
   femu_tx_entry_t *unused_tx = NULL;
   if (wcnt > 0U) {
+    if (fs_grpc_fault(svc, proj, "firestore.commit", false, out_grpc_status, out_grpc_msg)) return true;
     femu_svc_err_t serr = stage_write_batch(svc, FEMU_FS_ROUTE_WRITE_STREAM,
                                             proj,
                                             db,
@@ -21468,6 +21508,9 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     }
   }
 
+  if (has_add && fs_grpc_fault(svc, ls_project, "firestore.read", ls->webchannel, out_grpc_status, out_grpc_msg))
+    return true;
+
   svc_buf_t wire;
   sbuf_init(&wire, arena, 256U);
   wire.listen_sink = sink;
@@ -22178,6 +22221,8 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
     }
     count++;
   }
+  if (count && fs_grpc_fault(svc, femu_slice_from_cstr(ls->project_id), "firestore.read",
+                             ls->webchannel, out_grpc_status, out_grpc_msg)) return true;
   femu_slice_t rtok = femu_slice_from_bytes(rtok_buf, 16U);
 
   svc_buf_t wire;
@@ -22771,6 +22816,14 @@ bool femu_services_wc_listen_response(femu_slice_t pb, bool strict, femu_arena_t
   return sbuf_finish_arena(&b, out);
 fail:
   sbuf_free(&b); return false;
+}
+
+size_t femu_services_active_listeners(const femu_services_t *svc, femu_slice_t project) {
+  size_t count = 0;
+  for (const femu_grpc_listen_stream_t *ls = svc->listeners; ls; ls = ls->next) {
+    if (ls->bound_db && femu_slice_eq(project, femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len))) count++;
+  }
+  return count;
 }
 
 #endif /* !C2PULSE */
