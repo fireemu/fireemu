@@ -2076,11 +2076,29 @@ static int cmd_up(int argc, char **argv) {
     fflush(stdout);
   }
   int rc = femu_server_run(&srv);
+  {
+    const char *ack_path = getenv("FIREEMU_STOP_ACK_FILE");
+    const char *launcher_pid = getenv("FIREEMU_LAUNCHER_PID");
+    if (ack_path != NULL && ack_path[0] != '\0' && launcher_pid != NULL && launcher_pid[0] != '\0') {
+      char *endp = NULL;
+      long lpid = strtol(launcher_pid, &endp, 10);
+      if (endp != NULL && *endp == '\0' && lpid > 0 && (pid_t)lpid == getppid()) {
+        int afd = open(ack_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (afd >= 0) (void)close(afd);
+      }
+    }
+  }
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
-    const char *error = artifact_publish(&destination, hub_write_auth_only, &srv, NULL);
+    if (srv.bound_firestore_port != 0U) destination.sections |= ART_FIRESTORE;
+    if (!srv.services.storage_disabled) destination.sections |= ART_STORAGE;
+    if (srv.bound_product_port[FEMU_PRODUCT_DATABASE] != 0U) destination.sections |= ART_DATABASE;
+    femu_hub_omissions_t lost;
+    memset(&lost, 0, sizeof(lost));
+    hub_export_ctx_t ectx = {&srv, &lost};
+    const char *error = artifact_publish(&destination, hub_write_suite, &ectx, NULL);
     if (error) {
-      fprintf(stderr, "femu_cli up: cannot export Auth accounts to '%s': %s%s%s\n", export_dir, error,
+      fprintf(stderr, "femu_cli up: cannot export emulator data to '%s': %s%s%s\n", export_dir, error,
               errno ? ": " : "", errno ? strerror(errno) : "");
       rc = 1;
     }

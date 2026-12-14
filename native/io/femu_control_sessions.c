@@ -444,9 +444,10 @@ static bool reply_session_clock(femu_server_t *srv, femu_server_route_reply_t *r
   (void)out_init(&o, &srv->scratch_arena, 256U + FEMU_RFC3339_MAX_BYTES);
   char text[192 + FEMU_RFC3339_MAX_BYTES];
   (void)snprintf(text, sizeof(text),
-                 "{\"clock\":{\"backwardsSets\":%u,\"clock\":\"%s\",\"running\":%s},\"edition\":\"standard\","
+                 "{\"clock\":{\"backwardsSets\":%u,\"clock\":\"%s\",\"running\":%s},\"edition\":\"%s\","
                  "\"requireDemoPrefix\":%s,\"session\":\"",
                  (unsigned)srv->clock.backwards_sets, rfc, srv->clock.following ? "true" : "false",
+                 srv->services.profile.firestore_enterprise ? "enterprise" : "standard",
                  reg->require_demo_prefix ? "true" : "false");
   out_puts(&o, text);
   out_put(&o, (const char *)session.ptr, session.len);
