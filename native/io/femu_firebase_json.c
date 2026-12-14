@@ -828,7 +828,9 @@ static bool fbj_database(fbj_ctx_t *c, const femu_json_val_t *section) {
     femu_firebase_rtdb_entry_t *dest = &c->out->rtdb[c->out->rtdb_count++];
     char key[48];
     snprintf(key, sizeof(key), "%s.rules", label);
-    if (!fbj_path(c, rules, key, dest->rules)) return false;
+    if (!fbj_join(c->base_dir, rules->u.str_val, dest->rules, FEMU_FIREBASE_JSON_MAX_PATH)) {
+      return fbj_fail(c, "firebase.json: %s is longer than %u bytes", key, FEMU_FIREBASE_JSON_MAX_PATH - 1U);
+    }
     dest->use_default = !array;
     if (array) {
       dest->target = target != NULL;

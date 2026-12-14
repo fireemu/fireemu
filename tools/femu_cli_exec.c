@@ -1290,14 +1290,14 @@ static bool check_text_file(execution *x, const char *cwd) {
                  path, slash + 1, n, x->canonical, cwd, x->text_file, n, x->canonical, n, x->canonical, path) < 0) return false;
   }
   if (!x->started[FS]) return true;
-  femu_arena_t arena;
-  if (!femu_arena_init(&arena, 65536)) return false;
-  const femu_json_val_t *entries;
-  char detail[256];
-  const char *why = femu_config_load_text_indexes(&x->cfg, &arena, &entries, detail, sizeof(detail));
-  bool ok = !why || asprintf(&x->text_error, "text index file %s: %s", path, why) >= 0;
-  femu_arena_destroy(&arena);
-  return ok;
+  struct stat st;
+  if (!stat(path, &st)) {
+    if (!S_ISREG(st.st_mode)) return asprintf(&x->text_error, "text index file %s: not a regular file", path) >= 0;
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd >= 0) { close(fd); return true; }
+  }
+  int error = errno;
+  return asprintf(&x->text_error, "text index file %s: %s (os error %d)", path, strerror(error), error) >= 0;
 }
 
 static void plan_json(const execution *x, const char *cwd) {

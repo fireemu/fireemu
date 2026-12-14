@@ -382,7 +382,9 @@ static const char *text_definition(const femu_json_val_t *entry, femu_arena_t *a
   if (!idx) idx = entry;
   if (!text_keys(idx, TEXT_ARGS("name", "queryScope", "apiScope", "fields", "searchIndexOptions")))
     return "unsupported text index property";
-  if (!text_identity(member(idx, "name"), identity)) return "invalid index.name";
+  const femu_json_val_t *name = member(idx, "name");
+  if (!name || name->kind != FEMU_JSON_STRING) return "index.name is required";
+  if (!text_identity(name, identity)) return "invalid index.name";
   if (!text_choice(member(idx, "queryScope"), TEXT_ARGS("COLLECTION", "COLLECTION_GROUP"))) return "unsupported queryScope";
   if (!text_choice(member(idx, "apiScope"), TEXT_ARGS("ANY_API", "DATASTORE_MODE_API", "MONGODB_COMPATIBLE_API"))) return "unsupported apiScope";
   const femu_json_val_t *fields = member(idx, "fields");
@@ -431,7 +433,15 @@ const char *femu_config_text_indexes(femu_slice_t json, femu_arena_t *arena, con
   if (count && !ids) return "out of memory";
   for (size_t i = 0; i < count; i++) {
     const char *why = text_definition(&entries->u.array_val.items[i], arena, &ids[i]);
-    if (why) return why;
+    if (why) {
+      int need = snprintf(NULL, 0, "indexes[%zu]: %s", i, why);
+      char *msg = need > 0 ? femu_arena_alloc(arena, (size_t)need + 1U) : NULL;
+      if (msg) {
+        snprintf(msg, (size_t)need + 1U, "indexes[%zu]: %s", i, why);
+        return msg;
+      }
+      return why;
+    }
     size_t in_database = 1;
     for (size_t j = 0; j < i; j++) {
       if (!femu_slice_eq(ids[i].scope, ids[j].scope)) continue;
