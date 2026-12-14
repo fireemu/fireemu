@@ -196,7 +196,7 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 
 # External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
 # paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
-.PHONY: conformance conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
+.PHONY: conformance conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
 conformance-oracle:
 	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
 
@@ -251,7 +251,12 @@ conformance-json: build/conformance/json_driver conformance-oracle
 	sh test/external/fetch.sh JSONTestSuite
 	python3 -B test/conformance/compare_json.py --generated $(or $(JSON_GENERATED),5000) --seed $(or $(JSON_SEED),1)
 
-conformance: conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-json
+# WebSocket frames (RFC 6455, cases after Autobahn's sections 1-7 and 9) and seeded mutants against the reference's
+# own decoder and assembler, plus the handshake key.
+conformance-ws: build/conformance/ws_driver conformance-oracle
+	python3 -B test/conformance/compare_ws.py --mutants $(or $(WS_MUTANTS),20000) --seed $(or $(WS_SEED),1)
+
+conformance: conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-json conformance-ws
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.

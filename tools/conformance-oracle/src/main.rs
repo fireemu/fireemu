@@ -5,8 +5,10 @@
 //! `{"file": <path>, "ok": true, "value": <json>}` or `{"file": <path>, "ok": false, "error": <text>}`.
 
 mod core_json;
+mod core_websocket;
 mod hpack_h2;
 mod json_ref;
+mod ws_ref;
 mod toml_config;
 
 use std::io::{BufRead, Write};
@@ -14,7 +16,7 @@ use std::io::{BufRead, Write};
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(mode) = args.next() else {
-        eprintln!("usage: conformance-oracle <toml|hpack|json|f64> [FILE...]");
+        eprintln!("usage: conformance-oracle <toml|hpack|json|f64|ws> [FILE...]");
         std::process::exit(2);
     };
     let mut files: Vec<String> = args.collect();
@@ -36,6 +38,7 @@ fn main() {
             "hpack" => hpack_h2::run(&bytes),
             "json" => json_ref::run(&bytes),
             "f64" => json_ref::run_f64(&bytes),
+            "ws" => ws_ref::run(&bytes),
             other => {
                 eprintln!("unknown mode {other}");
                 std::process::exit(2);
