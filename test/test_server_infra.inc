@@ -1105,16 +1105,16 @@ static void si_control_diagnostics(femu_server_t *srv) {
   si_control(srv, "POST", "/v1/projects/demo-test/topics/jobs:publish", "{}", "404 Not Found", "no functions runtime");
   si_control(srv, "GET", plan, "", "200 OK", "\"plan\":null");
   si_control(srv, "PUT", plan, "{\"seed\":42,\"rules\":[{\"match\":{\"operation\":\"firestore.read\"},"
-             "\"action\":{\"type\":\"timeout\"}}]}", "200 OK", "\"rules\":1");
+             "\"action\":{\"type\":\"timeout\"}}]}", "501 Not Implemented", "UNIMPLEMENTED");
   si_control(srv, "PUT", plan, "{\"rules\":[{}]}", "400 Bad Request", "match is required");
   si_control(srv, "PUT", plan, "{\"rules\":[{\"match\":{\"operation\":\"firestore.read\"},"
              "\"action\":{\"type\":\"transactionConflict\"}}]}", "400 Bad Request", "does not apply");
   si_control(srv, "POST", "/v1/sessions", "{\"name\":\"other\",\"project\":\"demo-other\"}", "200 OK", "\"created\":true");
   si_control(srv, "GET", "/v1/sessions/other/faultPlan", "", "200 OK", "\"plan\":null");
   si_control(srv, "PUT", "/v1/sessions/other/faultPlan", "{\"rules\":[]}", "200 OK", "\"installed\":true");
-  si_control(srv, "GET", plan, "", "200 OK", "\"seed\":42");
-  si_control(srv, "DELETE", plan, "", "200 OK", "\"installed\":false");
-  si_control(srv, "GET", plan, "", "200 OK", "\"plan\":null");
+  si_control(srv, "GET", "/v1/sessions/other/faultPlan", "", "200 OK", "\"rules\":[]");
+  si_control(srv, "DELETE", "/v1/sessions/other/faultPlan", "", "200 OK", "\"installed\":false");
+  si_control(srv, "GET", "/v1/sessions/other/faultPlan", "", "200 OK", "\"plan\":null");
   si_control(srv, "GET", "/v1/sessions/unknown/faultPlan", "", "404 Not Found", "no session");
   si_control(srv, "GET", "/v1/sessions/default/resources", "", "200 OK", "\"rootBudget\":64");
   si_control(srv, "POST", "/v1/sessions/default/resources:assertQuiescent", "{\"allow\":1}", "400 Bad Request", "allow must");
@@ -1140,6 +1140,41 @@ static void si_control_diagnostics(femu_server_t *srv) {
   femu_profile_set(&srv->services.profile, FEMU_PROFILE_EMULATOR);
   si_control(srv, "DELETE", "/v1/firestore/missingIndexes", "", "200 OK", "\"cleared\":0");
   si_control(srv, "DELETE", "/v1/sessions/default/firestore/missingIndexes", "", "200 OK", "\"cleared\":0");
+  /* Auth widget routes must be reachable on the control/Auth port and leak-free across repeated requests. */
+  for (unsigned i = 0U; i < 3U; i++) {
+    si_control(srv, "GET", "/emulator/auth/iframe", "", "200 OK", "<!DOCTYPE html>");
+    si_control(srv, "GET", "/emulator/auth/handler?apiKey=fake&providerId=google.com", "", "200 OK", "<!DOCTYPE html>");
+  }
+  /* Remote Config `:streamFetchInvalidations` holds open and delivers multiple publishes on the same socket. */
+  {
+    int sfd = m7_connect_loopback(srv->bound_http_port);
+    const char *sreq =
+        "POST /v1/projects/demo-test/namespaces/firebase:streamFetchInvalidations HTTP/1.1\r\n"
+        "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    static uint8_t sbuf[4096];
+    bool sclosed = false;
+    size_t sn = si_ask(srv, sfd, sreq, sbuf, sizeof(sbuf), "Transfer-Encoding: chunked\r\n", &sclosed);
+    CHECK(!sclosed && strstr((const char *)sbuf, "HTTP/1.1 200 OK\r\n") != NULL);
+    (void)sn;
+    for (unsigned v = 1U; v <= 2U; v++) {
+      char pbody[128], preq[512];
+      static uint8_t presp[4096];
+      snprintf(pbody, sizeof(pbody), "{\"parameters\":{\"a\":{\"defaultValue\":{\"value\":\"%u\"}}}}", v);
+      snprintf(preq, sizeof(preq),
+               "PUT /v1/projects/demo-test/remoteConfig HTTP/1.1\r\nHost: localhost\r\n"
+               "Authorization: Bearer %s\r\nIf-Match: *\r\nContent-Type: application/json\r\nConnection: close\r\n"
+               "Content-Length: %zu\r\n\r\n%s", srv->control_token, strlen(pbody), pbody);
+      int pfd = m7_connect_loopback(srv->bound_http_port);
+      (void)si_ask(srv, pfd, preq, presp, sizeof(presp), NULL, NULL);
+      close(pfd);
+      CHECK(strstr((const char *)presp, "200 OK") != NULL);
+      char expect[64];
+      snprintf(expect, sizeof(expect), "\"latestTemplateVersionNumber\": \"%u\"", v);
+      size_t got = si_ask(srv, sfd, "", sbuf, sizeof(sbuf), expect, &sclosed);
+      CHECK(!sclosed && got > 0U && strstr((const char *)sbuf, v == 1U ? "[{" : ",\r\n{") != NULL);
+    }
+    close(sfd);
+  }
 }
 
 /* Whole answers, pipelining, bodies (`Content-Length` and chunked), `100 Continue`, a declined route, and answers a

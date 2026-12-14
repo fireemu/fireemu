@@ -20,7 +20,8 @@ typedef struct {
   const char *reason;
   const char *type;
   femu_slice_t body, tag;
-  bool project_mismatch, client;
+  bool project_mismatch, client, stream;
+  uint64_t stream_sent;
 } femu_rc_reply_t;
 
 typedef struct {

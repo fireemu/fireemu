@@ -1077,6 +1077,7 @@ static bool write_version(request_t *r, bool rollback) {
   }
   v->generation = r->srv->remote_generation;
   femu_rc_append(r->store,v);
+  if (!r->server) femu_server_notify_rc_streams(r->srv);
   return true;
 }
 
@@ -1123,18 +1124,9 @@ static bool stream_invalidations(request_t *r) {
   uint64_t observed = r->store ? r->store->head : 0U;
   uint64_t prev = observed > 0U ? observed - 1U : 0U;
   uint64_t sent = (last_known > observed) ? prev : (last_known > prev ? last_known : prev);
-  femu_sbuf_t body;
-  femu_sbuf_init(&body, r->arena, 128U);
-  bool first = true;
-  while (sent < observed) {
-    uint64_t ver = ++sent;
-    char frame[96];
-    int n = snprintf(frame, sizeof(frame), "%s{\n  \"latestTemplateVersionNumber\": \"%" PRIu64 "\"\n}\n",
-                     first ? "[" : ",\r\n", ver);
-    if (n <= 0 || !femu_sbuf_put(&body, frame, (size_t)n)) return internal(r);
-    first = false;
-  }
-  r->out->body = femu_slice_from_bytes(body.buf, body.len);
+  r->out->stream = true;
+  r->out->stream_sent = sent;
+  r->out->body = femu_slice_from_bytes(NULL, 0U);
   return true;
 }
 

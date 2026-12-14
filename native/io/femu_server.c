@@ -401,7 +401,7 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
 }
 
 static bool webchannel_input_paused(const femu_conn_t *c) {
-  return c->paused_webchannel || c->wc_resume_pending;
+  return c->paused_webchannel || c->wc_resume_pending || c->rc_stream_active;
 }
 
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
@@ -892,7 +892,38 @@ static bool public_auth_route(femu_slice_t path) {
     size_t n = strlen(kPrefixes[i]);
     if (path.len >= n && memcmp(path.ptr, kPrefixes[i], n) == 0) return true;
   }
-  return false;
+  return femu_slice_eq(path, femu_slice_from_cstr("/emulator/auth/handler")) ||
+         femu_slice_eq(path, femu_slice_from_cstr("/emulator/auth/iframe"));
+}
+
+static void rc_stream_emit_chunk(femu_server_t *srv, femu_conn_t *c, uint64_t ver) {
+  char frame[96];
+  int fn = snprintf(frame, sizeof(frame), "%s{\n  \"latestTemplateVersionNumber\": \"%" PRIu64 "\"\n}\n",
+                    c->rc_stream_first ? "[" : ",\r\n", ver);
+  if (fn <= 0 || (size_t)fn >= sizeof(frame)) return;
+  char chunk[128];
+  int cn = snprintf(chunk, sizeof(chunk), "%x\r\n%.*s\r\n", (unsigned)fn, fn, frame);
+  if (cn <= 0 || (size_t)cn >= sizeof(chunk)) return;
+  if (femu_server_queue_response(srv, c, femu_slice_from_bytes((const uint8_t *)chunk, (size_t)cn),
+                                 femu_slice_from_bytes(NULL, 0U))) {
+    c->rc_stream_first = false;
+    c->rc_stream_sent = ver;
+  } else {
+    conn_close(srv, c);
+  }
+}
+
+void femu_server_notify_rc_streams(femu_server_t *srv) {
+  if (srv == NULL || srv->conns == NULL) return;
+  femu_rc_store_t *st = femu_rc_get_store(srv, false);
+  if (st == NULL) return;
+  for (size_t i = 0U; i < srv->max_conns; i++) {
+    femu_conn_t *sc = &srv->conns[i];
+    if (!sc->active || !sc->rc_stream_active) continue;
+    while (sc->active && sc->rc_stream_active && sc->rc_stream_sent < st->head) {
+      rc_stream_emit_chunk(srv, sc, sc->rc_stream_sent + 1U);
+    }
+  }
 }
 
 /* Management paths also include Firestore operations. Keep them on the outer event loop. */
@@ -4468,12 +4499,40 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     } else if (c->is_control && serve_appcheck_route(srv, c, &req)) {
       /* App Check exchange, JWKS or debug-token management, served before the control API */
     } else if (control_route && femu_rc_dispatch(srv, &req, request_token_matches(srv, &req), false, &rc)) {
-      femu_http_header_t headers[5];
-      size_t count;
-      if (femu_rc_wire(&srv->scratch_arena, &req, &rc, headers, &count))
-        send_http1_slice(srv, c, rc.status, rc.reason, rc.type, headers, count, rc.body, req.keep_alive);
-      else
-        send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", req.keep_alive);
+      if (rc.stream && rc.status == 200U) {
+        char head[512];
+        int hn;
+        if (c->cors_reply && c->cors_origin_len > 0U && c->cors_origin_len < 256U) {
+          hn = snprintf(head, sizeof(head),
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\n"
+                        "Transfer-Encoding: chunked\r\nCache-Control: no-store\r\n"
+                        "Access-Control-Allow-Origin: %.*s\r\nVary: Origin\r\n\r\n",
+                        (int)c->cors_origin_len, c->cors_origin);
+        } else {
+          hn = snprintf(head, sizeof(head),
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=UTF-8\r\n"
+                        "Transfer-Encoding: chunked\r\nCache-Control: no-store\r\n\r\n");
+        }
+        c->cors_reply = false;
+        if (hn > 0 && (size_t)hn < sizeof(head) &&
+            femu_server_queue_response(srv, c, femu_slice_from_bytes((const uint8_t *)head, (size_t)hn),
+                                       femu_slice_from_bytes(NULL, 0U))) {
+          c->rc_stream_active = true;
+          c->rc_stream_first = true;
+          c->rc_stream_sent = rc.stream_sent;
+          femu_server_notify_rc_streams(srv);
+        } else {
+          conn_close(srv, c);
+        }
+      } else {
+        femu_http_header_t headers[5];
+        size_t count;
+        if (femu_rc_wire(&srv->scratch_arena, &req, &rc, headers, &count)) {
+          send_http1_slice(srv, c, rc.status, rc.reason, rc.type, headers, count, rc.body, req.keep_alive);
+        } else {
+          send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", req.keep_alive);
+        }
+      }
     } else if (control_route) {
       handle_control_http1(srv, c, &req);
     } else if (!srv->auth_disabled &&

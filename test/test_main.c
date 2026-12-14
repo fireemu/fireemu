@@ -1715,7 +1715,13 @@ static void check_crypto_path(size_t n, bool url, bool invalid) {
   for (unsigned pass = 0; pass < 2; ++pass) {
     femu_crypto_force_scalar = pass == 0;
     femu_crypto_encoded_blocks = femu_crypto_decoded_blocks = 0;
+    uint64_t sha256_hw_before = femu_sha256_hw_block_count();
     femu_sha256(raw, digest[pass]);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2) && !defined(__AARCH64EB__) && !defined(FEMU_SCALAR_SCANS) && !defined(__CPROVER__) && !defined(C2PULSE)
+    CHECK(femu_sha256_hw_block_count() - sha256_hw_before == (uint64_t)pass * ((n + 72U) / 64U));
+#else
+    (void)sha256_hw_before;
+#endif
     CHECK((url ? femu_base64url_encode : femu_base64_std_encode)(raw, &arena, &encoded[pass]) == FEMU_CRYPTO_OK);
     if (invalid) {
       uint8_t *bytes = (uint8_t *)encoded[pass].ptr;

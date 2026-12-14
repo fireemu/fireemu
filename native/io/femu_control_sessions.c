@@ -417,6 +417,7 @@ static bool route_reply(femu_server_route_reply_t *reply, uint16_t status, const
                   : status == 405U ? "Method Not Allowed"
                   : status == 409U ? "Conflict"
                   : status == 429U ? "Too Many Requests"
+                  : status == 501U ? "Not Implemented"
                                    : "Internal Server Error";
   reply->body = femu_slice_from_bytes((const uint8_t *)o->buf, o->len);
   return true;
@@ -1047,6 +1048,10 @@ static bool fault_plan_route(femu_server_t *srv, const femu_http1_req_t *req, fe
     if (!femu_sbuf_put(&buf, "]}", 3U)) {
       femu_sbuf_free(&buf);
       return route_error(srv, reply, 500U, "INTERNAL");
+    }
+    if (rules->u.array_val.count > 0U) {
+      femu_sbuf_free(&buf);
+      return route_error(srv, reply, 501U, "UNIMPLEMENTED : faultPlan rule execution is not yet wired to product operations");
     }
     next = (char *)buf.buf;
     snprintf(text, sizeof(text), "{\"session\":\"%s\",\"installed\":true,\"rules\":%zu}", row->name, rules->u.array_val.count);

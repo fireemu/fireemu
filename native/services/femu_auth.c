@@ -13655,13 +13655,14 @@ static bool auth_widget_scan_cb(femu_slice_t key, femu_slice_t val, void *ud) {
     if (ok) ok = femu_sbuf_puts(&claims, ",\"sub\":");
     if (ok) ok = femu_sbuf_put_json_str(&claims, p->raw_id);
     if (ok) ok = femu_sbuf_put_byte(&claims, '}');
-    if (!ok) { ctx->oom = true; return false; }
+    if (!ok) { femu_sbuf_free(&claims); ctx->oom = true; return false; }
 
-    if (ctx->items > 0U && !femu_sbuf_put_byte(ctx->out, '\n')) { ctx->oom = true; return false; }
+    if (ctx->items > 0U && !femu_sbuf_put_byte(ctx->out, '\n')) { femu_sbuf_free(&claims); ctx->oom = true; return false; }
     ctx->items++;
     ok = femu_sbuf_puts(ctx->out, "<li class=\"js-reuse-account mdc-list-item mdc-ripple-upgraded\" tabindex=\"0\" data-id-token=\"") &&
          auth_widget_put_uri_comp(ctx->out, femu_slice_from_bytes(claims.buf, claims.len)) &&
          femu_sbuf_puts(ctx->out, "\">\n          <span class=\"mdc-list-item__ripple\"></span>");
+    femu_sbuf_free(&claims);
     if (ok) {
       if (p->photo_url.len > 0U) {
         ok = femu_sbuf_puts(ctx->out, "\n            <span class=\"mdc-list-item__graphic profile-photo\" style=\"background-image: url('") &&
@@ -13732,6 +13733,8 @@ bool femu_auth_widget_handle(const femu_services_t *svc,
     if (scan.oom) ok = false;
   }
   if (ok) ok = femu_sbuf_put(&html, FEMU_AUTH_WIDGET_AFTER_PROVIDERS, FEMU_AUTH_WIDGET_AFTER_PROVIDERS_LEN);
+  if (ok) ok = femu_sbuf_finish_arena(&html, out_body);
+  else femu_sbuf_free(&html);
   if (!ok) {
     *out_status = 500U;
     *out_reason = "Internal Server Error";
@@ -13742,6 +13745,5 @@ bool femu_auth_widget_handle(const femu_services_t *svc,
   *out_status = 200U;
   *out_reason = "OK";
   *out_content_type = "text/html; charset=utf-8";
-  *out_body = femu_slice_from_bytes(html.buf, html.len);
   return true;
 }

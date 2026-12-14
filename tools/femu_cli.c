@@ -1108,6 +1108,7 @@ typedef struct {
   char *storage_rules;
   femu_storage_targets_t *storage_targets;
   femu_rtdb_bindings_t rtdb;
+  char *rtdb_rules_text[FEMU_FIREBASE_JSON_MAX_DATABASES];
   char project[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
   char *appcheck_config;
   /* The `firebase.json` read (`--firebase-json`, else the configuration's `firebaseJson`). */
@@ -1128,6 +1129,7 @@ static void up_owned_free(up_owned_t *o) {
     for (size_t i = 0U; i < o->firebase_json.storage_count; i++) femu_cel_destroy(o->storage_targets->rules[i]);
     free(o->storage_targets);
   }
+  for (size_t i = 0U; i < FEMU_FIREBASE_JSON_MAX_DATABASES; i++) free(o->rtdb_rules_text[i]);
   free(o->appcheck_config);
   free(o->pubsub_numbers);
   memset(o, 0, sizeof(*o));
@@ -1396,7 +1398,7 @@ static bool up_load_index_file(femu_server_t *srv, const char *database, const c
   return ok;
 }
 
-static bool up_validate_database_rules(const up_owned_t *o) {
+static bool up_validate_database_rules(up_owned_t *o) {
   if (o->rtdb.count == 0U) return true;
   femu_rtdb_rest_options_t ropts;
   femu_rtdb_rest_options_init(&ropts);
@@ -1413,10 +1415,12 @@ static bool up_validate_database_rules(const up_owned_t *o) {
     if (!ok) {
       fprintf(stderr, "error: Failed to load initial Realtime Database rules:\n%s:%.*s\n", path, detail ? (int)len : 64,
               detail ? detail : text ? "cannot load rules" : "cannot read rules file");
+      free(text);
       all_ok = false;
+    } else {
+      o->rtdb_rules_text[i] = text;
     }
     free(detail);
-    free(text);
     if (!all_ok) break;
   }
   femu_rtdb_db_destroy(tmp);
@@ -1428,14 +1432,13 @@ static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
     const char *path = o->rtdb.items[i].path;
     const char *instance = o->rtdb.items[i].instance;
     femu_rtdb_db_t *db = femu_rtdb_server_db(srv->product_ctx[FEMU_PRODUCT_DATABASE]);
-    char *text = read_appcheck_config(path);
+    const char *text = o->rtdb_rules_text[i];
     char *detail = NULL;
     size_t len = 0U;
     bool ok = db && text && femu_rtdb_db_load_rules(db, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
     if (!ok) fprintf(stderr, "error: Failed to load initial Realtime Database rules:\n%s:%.*s\n", path, detail ? (int)len : 64,
                      detail ? detail : text ? "cannot load rules" : "cannot read rules file");
     free(detail);
-    free(text);
     if (!ok) return false;
   }
   return true;
@@ -1841,15 +1844,13 @@ static int cmd_up(int argc, char **argv) {
     }
     export_dir = import_dir;
   }
-  if (import_dir != NULL || export_dir != NULL) {
-    bool auth_only = selection.given && selection.appcheck_targets == FEMU_APPCHECK_TARGET_AUTH;
-    for (size_t i = 0U; i < (size_t)FEMU_PRODUCT_COUNT; i++) auth_only = auth_only && !selection.named[i];
-    if (!auth_only) {
-      fprintf(stderr, "femu_cli up: file artifacts require --only auth\n");
-      free(appcheck_config);
-      up_owned_free(&owned);
-      return 2;
-    }
+  bool auth_only_selection = selection.given && selection.appcheck_targets == FEMU_APPCHECK_TARGET_AUTH;
+  for (size_t i = 0U; i < (size_t)FEMU_PRODUCT_COUNT; i++) auth_only_selection = auth_only_selection && !selection.named[i];
+  if (import_dir != NULL && !auth_only_selection) {
+    fprintf(stderr, "femu_cli up: --import currently requires --only auth\n");
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 2;
   }
   bool functions_selected = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FUNCTIONS) != 0U;
 
@@ -2058,9 +2059,18 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
 
-  destination.auth_project = cfg.project_id;
+  if (auth_only_selection) {
+    destination.auth_project = cfg.project_id;
+    destination.sections = ART_AUTH;
+  } else {
+    destination.auth_project = NULL;
+    if (!cfg.auth_disabled) destination.sections |= ART_AUTH;
+    if (!cfg.firestore_disabled) destination.sections |= ART_FIRESTORE;
+    if (!cfg.storage_disabled) destination.sections |= ART_STORAGE;
+    if (cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled) destination.sections |= ART_DATABASE;
+  }
   if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir)) {
-    fprintf(stderr, "femu_cli up: unsupported Auth artifact destination '%s': %s\n", export_dir, strerror(errno));
+    fprintf(stderr, "femu_cli up: unsupported export destination '%s': %s\n", export_dir, strerror(errno));
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
     up_owned_free(&owned);
@@ -2167,6 +2177,8 @@ static int cmd_up(int argc, char **argv) {
   }
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
+    destination.sections = 0U;
+    if (!srv.auth_disabled) destination.sections |= ART_AUTH;
     if (srv.bound_firestore_port != 0U) destination.sections |= ART_FIRESTORE;
     if (!srv.services.storage_disabled) destination.sections |= ART_STORAGE;
     if (srv.bound_product_port[FEMU_PRODUCT_DATABASE] != 0U) destination.sections |= ART_DATABASE;

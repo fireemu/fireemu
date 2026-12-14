@@ -298,6 +298,10 @@ typedef struct {
   bool wc_discard_rest;
   bool wc_discard_responded;
   uint64_t wc_discard_after;
+  /* Remote Config `:streamFetchInvalidations` long-lived chunked response stream. */
+  bool rc_stream_active;
+  bool rc_stream_first;
+  uint64_t rc_stream_sent;
 } femu_conn_t;
 
 typedef struct {
@@ -446,6 +450,7 @@ void femu_server_send_conn_json_cors(femu_server_t *srv,
                                      femu_slice_t origin_opt,
                                      const char *json_cstr,
                                      bool keep_alive);
+void femu_server_notify_rc_streams(femu_server_t *srv);
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c);
 void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c);
 void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms);
