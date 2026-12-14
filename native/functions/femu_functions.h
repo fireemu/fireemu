@@ -447,6 +447,11 @@ typedef struct {
   char task_region[64];
   uint32_t task_queue_index;
   uint64_t watchdog_mono_ms;
+  /* A delayed attempt keeps its original decision across plan replacement. */
+  uint64_t fault_due_ms;
+  uint16_t fault_status;
+  bool fault_dead_letter, fault_crash;
+  char fault_message[256];
   bool task_strict;
   bool task_production_gaps;
   bool task_name_released;

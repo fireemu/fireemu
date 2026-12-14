@@ -60,6 +60,14 @@ typedef struct {
 
 femu_rtdb_db_t *femu_rtdb_server_db(void *ctx) { return ctx != NULL ? ((rtdb_server_t *)ctx)->db : NULL; }
 
+void femu_rtdb_visit_resources(const void *ctx, femu_rtdb_root_fn visit, void *context) {
+  const rtdb_server_t *server = ctx;
+  if (!server) return;
+  for (const rtdb_subscription_t *sub = server->subscriptions; sub; sub = sub->next)
+    visit(context, femu_slice_from_bytes(sub->ns, sub->ns_len), sub->conn.gen, 1, true);
+  femu_rtdb_visit_listens(server->db, visit, context);
+}
+
 /* `project_of_instance`: the project of `<project>-default-rtdb`, else the daemon's. */
 static femu_slice_t project_of_instance(const femu_server_t *srv, femu_slice_t ns) {
   static const char k_suffix[] = "-default-rtdb";

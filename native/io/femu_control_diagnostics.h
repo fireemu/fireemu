@@ -32,6 +32,19 @@ static inline bool femu_fault_action_allowed(bool delivery, bool invocation, boo
   return !conflict || write;
 }
 
+static inline bool femu_fault_occurrence(bool scoped, uint64_t nth, uint64_t global, uint64_t local)
+  _ensures(return == (nth == 0 || (scoped && nth == local) || (!scoped && nth == global)))
+{
+  if (nth == 0U) return true;
+  return scoped ? nth == local : nth == global;
+}
+
+static inline bool femu_resources_quiet(size_t leaks, size_t stale, size_t truncated)
+  _ensures(return == (leaks == 0 && stale == 0 && truncated == 0))
+{
+  return leaks == 0U && stale == 0U && truncated == 0U;
+}
+
 #ifndef C2PULSE
 static inline bool femu_control_clock_action(femu_slice_t action) {
   static const char prefix[] = "/clock:";

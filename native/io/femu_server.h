@@ -305,8 +305,9 @@ typedef struct {
   uint64_t rc_stream_gen;
 } femu_conn_t;
 
-typedef struct {
+typedef struct femu_server {
   femu_event_loop_t loop;
+  bool fault_clock_changed;
   int control_listen_fd;
   int firestore_listen_fd;
   int functions_listen_fd;
@@ -508,6 +509,7 @@ size_t femu_server_grpc_stream_pending_bytes(const femu_server_t *srv, femu_grpc
 void femu_server_grpc_stream_notify(femu_server_t *srv, const femu_grpc_stream_route_t *route);
 
 /* Advance the shared daemon clock and settle its timers on the event loop. */
+void femu_server_fault_delay(femu_server_t *srv, int64_t seconds);
 femu_clock_err_t femu_server_advance_clock(femu_server_t *srv, femu_i128_t delta, char rfc[FEMU_RFC3339_MAX_BYTES]);
 
 /* --- Extra Routes ---

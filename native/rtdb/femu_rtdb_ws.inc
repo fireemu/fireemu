@@ -43,6 +43,14 @@ struct femu_rtdb_ws {
   bool failed, long_poll;
 };
 
+void femu_rtdb_visit_listens(const femu_rtdb_db_t *db, femu_rtdb_root_fn visit, void *context) {
+  for (const ws_t *ws = db->sockets; ws; ws = ws->next) {
+    size_t count = 0;
+    for (const ws_listen_t *sub = ws->listens; sub; sub = sub->next) count++;
+    if (count) visit(context, ws->ns, ws->client, count, false);
+  }
+}
+
 static const ws_json_t ws_ok = {.kind = FEMU_RTDB_JSON_STRING, .text = (const uint8_t *)""};
 static const ws_json_t ws_empty = {.kind = FEMU_RTDB_JSON_OBJECT};
 

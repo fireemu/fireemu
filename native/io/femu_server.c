@@ -158,6 +158,18 @@ static femu_clock_err_t publish_clock_transition(femu_server_t *srv, femu_vclock
   return FEMU_CLOCK_OK;
 }
 
+/* Dispatch can hold an outbox record or stream slot. Notify observers only after dispatch returns. */
+void femu_server_fault_delay(femu_server_t *srv, int64_t seconds) {
+  femu_i128_t reading = os_monotonic_ns();
+  femu_vclock_t trial = srv->clock;
+  char rfc[FEMU_RFC3339_MAX_BYTES];
+  if (femu_vclock_advance(&trial, femu_i128_from_sec_nanos(seconds, 0), reading) == FEMU_CLOCK_OK &&
+      femu_format_control_instant(femu_vclock_sample(&trial, reading), rfc) == FEMU_CLOCK_OK) {
+    srv->clock = trial;
+    srv->fault_clock_changed = true;
+  }
+}
+
 femu_clock_err_t femu_server_advance_clock(femu_server_t *srv, femu_i128_t delta, char rfc[FEMU_RFC3339_MAX_BYTES]) {
   femu_i128_t reading = os_monotonic_ns();
   femu_vclock_t trial = srv->clock;
@@ -251,14 +263,15 @@ static uint64_t tx_wait_now_ms(void) {
 
 typedef struct {
   uint64_t owner;
-  bool contended;
+  bool contended, retry;
 } tx_wait_saved_t;
 
 /* Starts or continues the wait episode of one request before its dispatch. The services' fields are
  * saved so that a dispatch nested in this one (a re-entrant reactor turn) leaves them as they were. */
 static tx_wait_saved_t tx_wait_prepare(femu_server_t *srv, uint64_t *owner, uint64_t *deadline_ms,
                                        femu_i128_t *virtual_start) {
-  tx_wait_saved_t saved = {srv->services.tx_wait_owner, srv->services.tx_wait_contended};
+  tx_wait_saved_t saved = {srv->services.tx_wait_owner, srv->services.tx_wait_contended, srv->services.fault_retry};
+  srv->services.fault_retry = *owner != 0;
   if (*owner == 0ULL) {
     srv->next_tx_wait_owner++;
     if (srv->next_tx_wait_owner == 0ULL) srv->next_tx_wait_owner = 1ULL;
@@ -289,6 +302,7 @@ static bool tx_wait_virtual_over(femu_server_t *srv, femu_i128_t virtual_start) 
 static bool tx_wait_settle(femu_server_t *srv, tx_wait_saved_t saved, uint64_t *owner, uint64_t *deadline_ms,
                            femu_i128_t virtual_start) {
   bool contended = srv->services.tx_wait_contended;
+  srv->services.fault_retry = saved.retry;
   srv->services.tx_wait_owner = saved.owner;
   srv->services.tx_wait_contended = saved.contended;
   if (contended && tx_wait_now_ms() < *deadline_ms && !tx_wait_virtual_over(srv, virtual_start)) return true;
@@ -398,6 +412,13 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   free(c->wbuf);
   memset(c, 0, sizeof(*c));
   c->fd = -1;
+}
+
+static bool close_dropped_request(femu_server_t *srv, femu_conn_t *c) {
+  if (!srv->services.fault_drop) return false;
+  srv->services.fault_drop = false;
+  conn_close(srv, c);
+  return true;
 }
 
 static bool webchannel_input_paused(const femu_conn_t *c) {
@@ -2320,6 +2341,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
       c->paused_tx_lock = true;
       return;
     }
+    if (close_dropped_request(srv, c)) return;
     if (handled_http1) {
       /* Reference `cors_headers` on an answered request. */
       if (!is_priv_route && extra_cnt + FEMU_CORS_MAX_HEADERS + 1U <= sizeof(extra) / sizeof(extra[0])) {
@@ -2394,6 +2416,7 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
                                  &rbody);
   srv->services.current_remote_peer = saved_remote_peer;
   c->paused_reentrant = prev_paused;
+  if (close_dropped_request(srv, c)) return;
   if (!c->is_storage_port) c->storage_response_cap = (size_t)femu_storage_object_limit(&srv->services.profile);
   send_http1_slice(srv, c, st_code, st_reason, st_ct, extra, extra_cnt, rbody, ka);
   if (!c->is_storage_port) c->storage_response_cap = 0U;
@@ -3051,6 +3074,7 @@ static bool refresh_listen_stream(femu_server_t *srv, femu_conn_t *c, femu_h2_st
   const femu_listen_sink_t sink = {&output, append_listen_output};
   if (!femu_services_listen_stream_sync_to(&srv->services, st->listen_state, now, &srv->scratch_arena,
                                           &status, &message, &framed, &len, &sink)) return false;
+  if (close_dropped_request(srv, c)) return true;
   if (status != FEMU_GRPC_OK) {
     free(framed);
     close_bidi_stream_with_status(srv, c, st, status, message);
@@ -3322,6 +3346,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
       st->write_token_deadline_ms = 0U;
     }
 
+    if (close_dropped_request(srv, c)) return;
     /* Release consumed request bytes & shrink oversized trailing heap capacity so global
      * `inflight_h2_data_bytes` always equals actual allocated `sum(st->data_cap)`! */
     size_t rem = st->data_len - frame_total;
@@ -3503,6 +3528,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     st->paused_tx_lock = true;
     return;
   }
+  if (close_dropped_request(srv, c)) return;
   if (handled) {
     (void)pb_extract_field1_string;
     (void)encode_json_doc_to_pb;
@@ -5126,6 +5152,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   srv->services.storage_targets = cfg->storage_targets;
   srv->services.storage_settings = cfg->storage_settings;
   srv->services.storage_bucket_project = server_bucket_project;
+  srv->services.fault_server = srv;
   srv->services.storage_bucket_project_ctx = srv;
   /* Rules from the configuration are in force before the ready file says the server is up. */
   uint32_t rules_line = 0U, rules_col = 0U;
@@ -5769,7 +5796,11 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
       }
     }
   }
-  if (srv->fn_rt != NULL) {
+  if (srv->fault_clock_changed) {
+    srv->fault_clock_changed = false;
+    femu_ps_port_clock_changed(srv);
+    (void)femu_fn_runtime_on_clock_changed(srv->fn_rt, true);
+  } else if (srv->fn_rt != NULL) {
     femu_fn_runtime_tick(srv->fn_rt);
   }
   srv->next_write_token_deadline_ms = 0U;
