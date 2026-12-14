@@ -52,6 +52,18 @@ static const struct { const char *key; enum service service; } routes[] = {
 #define ROUTES (sizeof(routes) / sizeof(routes[0]))
 
 typedef struct {
+  const char *name, *runtime;
+  const char *function_source;
+  bool missing_function_source;
+  char absolute_source[PATH_MAX];
+  femu_python_env_t python;
+  bool is_python;
+  char *function_error;
+  femu_runner_location_t runner;
+  femu_node_location_t node;
+} function_plan;
+
+typedef struct {
   char **up, **command, *script, *ready, *project, *only, *functions;
   int count, allowed_count;
   bool up_mode, attach, inspect;
@@ -70,17 +82,11 @@ typedef struct {
   char *values[ROUTES], *display[ROUTES], *warnings[ROUTES];
   char *resolved, *import_error, *text_file, *text_error, *text_warning;
   char denial[2048];
-  char auto_fn_dir[512];
-  const char *function_source;
-  bool missing_function_source;
-  char absolute_source[PATH_MAX];
-  femu_python_env_t python;
-  bool is_python;
-  char *function_error;
+  function_plan *plans;
+  size_t plan_count;
+  bool function_error;
   const char *hosting_error;
   char discovered_firebase[FEMU_FIREBASE_JSON_MAX_PATH];
-  femu_runner_location_t runner;
-  femu_node_location_t node;
 } execution;
 
 static int usage(const char *message) {
@@ -437,13 +443,47 @@ static bool resolve(execution *x) {
   x->started[FS] = mask & FEMU_APPCHECK_TARGET_FIRESTORE;
   x->started[AUTH] = mask & FEMU_APPCHECK_TARGET_AUTH;
   x->started[STORAGE] = mask & FEMU_APPCHECK_TARGET_STORAGE;
-  x->function_source = x->functions ? x->functions : *fb->functions_source ? fb->functions_source : cfg->functions_source;
-  if (!x->functions && !*x->function_source && !x->firebase_path && !x->no_discovery &&
-      (mask & FEMU_APPCHECK_TARGET_FUNCTIONS)) {
-    discover_firebase_json_functions_dir(x->auto_fn_dir, sizeof(x->auto_fn_dir));
-    x->function_source = x->auto_fn_dir;
+  if (mask & FEMU_APPCHECK_TARGET_FUNCTIONS) {
+    char message[512];
+    const femu_fn_codebase_t *bases = NULL;
+    if (!x->functions && !*cfg->functions_source && !x->firebase_path && !x->no_discovery &&
+        !access("firebase.json", F_OK) && !femu_firebase_json_load("firebase.json", x->fb, NULL, NULL, message, sizeof message)) {
+      fprintf(stderr, "error: %s\n", message);
+      return false;
+    }
+    if (!x->functions && fb->has_functions) {
+      if (!femu_firebase_select_functions(fb, sel.functions_codebase, &bases, &x->plan_count, message, sizeof message)) {
+        fprintf(stderr, "error: %s\n", message);
+        return false;
+      }
+    } else if (x->functions || *cfg->functions_source) x->plan_count = 1;
+    if (x->plan_count > 1 && cfg->has_functions_manifest) {
+      fprintf(stderr, "error: functions.manifest requires a single selected codebase\n");
+      return false;
+    }
+    if (x->plan_count) {
+      x->plans = calloc(x->plan_count, sizeof *x->plans);
+      if (!x->plans) return false;
+      for (size_t i = 0; i < x->plan_count; ++i) {
+        x->plans[i].name = bases ? bases[i].name : "default";
+        x->plans[i].runtime = bases ? bases[i].runtime : "";
+        const char *source = bases ? bases[i].source : x->functions ? x->functions : cfg->functions_source;
+        if (bases && !x->firebase_path && !strncmp(source, "./", 2)) source += 2;
+        if (bases && *x->discovered_firebase && *source != '/' && !femu_functions_python(source, bases[i].runtime)) {
+          char *absolute = absolute_path(source);
+          if (!absolute || strlen(absolute) >= sizeof x->plans[i].absolute_source) {
+            free(absolute);
+            return false;
+          }
+          strcpy(x->plans[i].absolute_source, absolute);
+          free(absolute);
+          source = x->plans[i].absolute_source;
+        }
+        x->plans[i].function_source = source;
+      }
+      x->started[FUNCTIONS] = true;
+    }
   }
-  x->started[FUNCTIONS] = (x->functions || *x->function_source) && (mask & FEMU_APPCHECK_TARGET_FUNCTIONS);
   x->started[EVENTARC] = x->started[TASKS] = x->started[FUNCTIONS];
   femu_appcheck_t *appcheck = femu_appcheck_create();
   if (!appcheck) return false;
@@ -1252,7 +1292,8 @@ static void plan_json(const execution *x, const char *cwd) {
   environment(w, x);
   begin(w, "errors", '[');
   if (x->hosting_error) string(w, NULL, x->hosting_error);
-  if (x->function_error) string(w, NULL, x->function_error);
+  for (size_t i = 0; i < x->plan_count; ++i)
+    if (x->plans[i].function_error) string(w, NULL, x->plans[i].function_error);
   if (x->text_error) string(w, NULL, x->text_error);
   if (x->import_error) string(w, NULL, x->import_error);
   if (*x->denial) string(w, NULL, x->denial);
@@ -1269,28 +1310,29 @@ static void plan_json(const execution *x, const char *cwd) {
     end(w, '}');
   }
   begin(w, "functions", '[');
-  if (x->started[FUNCTIONS]) {
+  for (size_t k = 0; k < x->plan_count; ++k) {
+    const function_plan *plan = &x->plans[k];
     begin(w, NULL, '{');
-    string(w, "codebase", "default");
-    string(w, "source", x->missing_function_source ? NULL : x->function_source);
-    string(w, "error", x->function_error);
-    string(w, "language", x->is_python ? "python" : "node");
-    string(w, "declaredRuntime", *x->fb->functions_runtime ? x->fb->functions_runtime : NULL);
+    string(w, "codebase", plan->name);
+    string(w, "source", plan->missing_function_source ? NULL : plan->function_source);
+    string(w, "error", plan->function_error);
+    string(w, "language", plan->is_python ? "python" : "node");
+    string(w, "declaredRuntime", *plan->runtime ? plan->runtime : NULL);
     begin(w, "notes", '[');
     end(w, ']');
     begin(w, "sdk", '{');
-    if (x->is_python && !x->function_error) {
-      if (*x->python.admin) string(w, "firebase-admin", x->python.admin);
-      if (*x->python.sdk) string(w, "firebase-functions", x->python.sdk);
+    if (plan->is_python && !plan->function_error) {
+      if (*plan->python.admin) string(w, "firebase-admin", plan->python.admin);
+      if (*plan->python.sdk) string(w, "firebase-functions", plan->python.sdk);
     }
     end(w, '}');
     begin(w, "runner", '{');
     boolean(w, "override", x->cfg.functions_runner != NULL);
-    const char *interpreter = x->is_python ? x->python.interpreter : x->node.path;
-    const char *version = x->is_python ? x->python.version : x->node.version;
-    string(w, "interpreter", x->function_error || !*interpreter ? NULL : interpreter);
-    string(w, "version", x->function_error || !*version ? NULL : version);
-    if (x->function_error) string(w, "command", NULL);
+    const char *interpreter = plan->is_python ? plan->python.interpreter : plan->node.path;
+    const char *version = plan->is_python ? plan->python.version : plan->node.version;
+    string(w, "interpreter", plan->function_error || !*interpreter ? NULL : interpreter);
+    string(w, "version", plan->function_error || !*version ? NULL : version);
+    if (plan->function_error) string(w, "command", NULL);
     else {
       begin(w, "command", '[');
       if (x->cfg.functions_runner) {
@@ -1298,7 +1340,7 @@ static void plan_json(const execution *x, const char *cwd) {
           string(w, NULL, i ? "[redacted]" : x->cfg.functions_runner[i]);
       } else {
         string(w, NULL, interpreter);
-        string(w, NULL, x->runner.path);
+        string(w, NULL, plan->runner.path);
       }
       end(w, ']');
     }
@@ -1402,16 +1444,17 @@ static void plan_text(const execution *x, const char *cwd) {
     if (x->note[i]) printf(" (%s)", x->note[i]);
     putchar('\n');
   }
-  if (x->started[FUNCTIONS]) {
-    fputs("\nFunctions codebase default: ", stdout);
-    display(x->function_source);
+  for (size_t k = 0; k < x->plan_count; ++k) {
+    const function_plan *plan = &x->plans[k];
+    printf("\nFunctions codebase %s: ", plan->name);
+    display(plan->function_source);
     putchar('\n');
-    if (x->runner.source) printf("  runner: %s\n", x->runner.path);
-    if (x->is_python && x->runner.source) {
-      printf("  python %s (%s)\n", x->python.version, x->python.interpreter);
-      if (*x->python.admin) printf("      firebase-admin %s\n", x->python.admin);
-      printf("      firebase-functions %s\n", x->python.sdk);
-    } else if (x->node.source) printf("  Node.js: %s (v%s)\n", x->node.path, x->node.version);
+    if (plan->runner.source) printf("  runner: %s\n", plan->runner.path);
+    if (plan->is_python && plan->runner.source) {
+      printf("  python %s (%s)\n", plan->python.version, plan->python.interpreter);
+      if (*plan->python.admin) printf("      firebase-admin %s\n", plan->python.admin);
+      printf("      firebase-functions %s\n", plan->python.sdk);
+    } else if (plan->node.source) printf("  Node.js: %s (v%s)\n", plan->node.path, plan->node.version);
   }
   environment(NULL, x);
   if (x->import_dir || x->text_file) puts("\npaths (resolved as the run opens them)");
@@ -1437,47 +1480,47 @@ static void plan_text(const execution *x, const char *cwd) {
   if (x->text_warning) printf("\nwarning: %s\n", x->text_warning);
   if (x->text_error) printf("\nerror: %s\n", x->text_error);
   if (x->hosting_error) printf("\nerror: %s\n", x->hosting_error);
-  if (x->function_error) printf("\nerror: %s\n", x->function_error);
+  for (size_t i = 0; i < x->plan_count; ++i)
+    if (x->plans[i].function_error) printf("\nerror: %s\n", x->plans[i].function_error);
   if (x->import_error) printf("\nerror: %s\n", x->import_error);
   if (*x->denial) printf("\nerror: %s\n", x->denial);
   puts("\nNo port was probed and nothing was started; the run binds its ports when it starts.");
 }
 
-static bool check_functions(execution *x) {
-  const char *runtime = x->fb->functions_runtime;
+static bool check_functions(const execution *run, function_plan *x) {
+  const char *runtime = x->runtime;
   if (!femu_functions_runtime_supported(runtime)) {
     fprintf(stderr, "error: unsupported runtime %s; expected nodejs<major> or python310 to python314\n", runtime);
     return false;
   }
   const char *original_source = x->function_source;
   x->is_python = femu_functions_python(x->function_source, runtime);
-  if (x->is_python && realpath(x->function_source, x->absolute_source)) x->function_source = x->absolute_source;
+  if (x->is_python && x->function_source != x->absolute_source && realpath(x->function_source, x->absolute_source))
+    x->function_source = x->absolute_source;
   struct stat st;
   x->missing_function_source = stat(x->function_source, &st) || !S_ISDIR(st.st_mode);
   if (x->missing_function_source)
-    return asprintf(&x->function_error, "the Functions codebase \"default\": source \"%s\" is not a directory",
+    return asprintf(&x->function_error, "the Functions codebase \"%s\": source \"%s\" is not a directory", x->name,
                     x->function_source) >= 0;
-  if (x->cfg.functions_runner) {
+  if (run->cfg.functions_runner) {
     char dir[PATH_MAX], executable[PATH_MAX];
-    if (realpath(x->function_source, dir) && femu_resolve_custom_runner(x->cfg.functions_runner[0], dir, executable))
+    if (realpath(x->function_source, dir) && femu_resolve_custom_runner(run->cfg.functions_runner[0], dir, executable))
       return true;
-    x->function_error = strdup("the Functions codebase \"default\": functions.runner executable not found or not executable");
-    return x->function_error != NULL;
+    return asprintf(&x->function_error, "the Functions codebase \"%s\": functions.runner executable not found or not executable", x->name) >= 0;
   }
   if (x->is_python) {
     char error[8192];
     if (!femu_python_preflight(original_source, runtime, &x->python, error, sizeof error))
-      return asprintf(&x->function_error, "the Functions codebase \"default\": %s", error) >= 0;
+      return asprintf(&x->function_error, "the Functions codebase \"%s\": %s", x->name, error) >= 0;
     if (!femu_find_python_runner(x->runner.path, error, sizeof error))
-      return asprintf(&x->function_error, "the Functions codebase \"default\": %s", error) >= 0;
+      return asprintf(&x->function_error, "the Functions codebase \"%s\": %s", x->name, error) >= 0;
     x->runner.source = "python";
     return true;
   }
   femu_find_runner(&x->runner);
-  if (!x->runner.source) x->function_error = strdup("the Functions codebase \"default\": femu_runner.mjs not found");
-  else if (!femu_find_worker_node(&x->node)) x->function_error = strdup("the Functions codebase \"default\": no usable Node.js found");
-  else return true;
-  return x->function_error != NULL;
+  if (!x->runner.source) return asprintf(&x->function_error, "the Functions codebase \"%s\": femu_runner.mjs not found", x->name) >= 0;
+  else if (!femu_find_worker_node(&x->node)) return asprintf(&x->function_error, "the Functions codebase \"%s\": no usable Node.js found", x->name) >= 0;
+  return true;
 }
 
 static int execute(execution *x) {
@@ -1505,7 +1548,10 @@ static int execute(execution *x) {
   }
   if (!resolve(x) || !classify(x)) return 1;
   if (x->plan) {
-    if (x->started[FUNCTIONS] && !check_functions(x)) return 1;
+    for (size_t i = 0; i < x->plan_count; ++i) {
+      if (!check_functions(x, &x->plans[i])) return 1;
+      if (x->plans[i].function_error) x->function_error = true;
+    }
     char *cwd = getcwd(NULL, 0);
     if (x->cfg.has_text_index_file && !check_text_file(x, cwd)) {
       free(cwd);
@@ -1529,7 +1575,8 @@ static int execute(execution *x) {
     fflush(stdout);
     free(cwd);
     if (x->hosting_error) fprintf(stderr, "error: %s\n", x->hosting_error);
-    if (x->function_error) fprintf(stderr, "error: %s\n", x->function_error);
+    for (size_t i = 0; i < x->plan_count; ++i)
+      if (x->plans[i].function_error) fprintf(stderr, "error: %s\n", x->plans[i].function_error);
     if (x->text_error) fprintf(stderr, "error: %s\n", x->text_error);
     if (x->import_error) fprintf(stderr, "error: %s\n", x->import_error);
   }
@@ -1562,7 +1609,8 @@ int femu_cli_exec(int argc, char **argv) {
   free(x.text_error);
   free(x.text_file);
   free(x.text_warning);
-  free(x.function_error);
+  for (size_t i = 0; x.plans && i < x.plan_count; ++i) free(x.plans[i].function_error);
+  free(x.plans);
   free(x.import_error);
   free(x.fb);
   free(x.canonical);

@@ -2707,9 +2707,10 @@ async function loadUserModule(sourceDir) {
 }
 
 async function main() {
-  if (process.argv.at(-1) === "--isolate") {
+  const mode = process.argv.at(-1);
+  if (["--isolate", "--sources", "--sources-isolated"].includes(mode)) {
     const secret = Buffer.from(process.env.FIREEMU_RUNNER_SECRET || "", "utf8");
-    return supervise({ Reader: StdinFrameReader, send: sendFrame, localSecrets,
+    return supervise({ managed: mode !== "--isolate", isolated: mode !== "--sources", Reader: StdinFrameReader, send: sendFrame, localSecrets,
       admitted: req => constantTimeSecretMatch(req.headers["x-fireemu-runner-secret"], secret) });
   }
   process.env.FUNCTION_TARGET ??= "";

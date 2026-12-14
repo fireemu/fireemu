@@ -5365,7 +5365,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   if (srv->bound_functions_port) {
     char fn_err[FEMU_FN_STARTUP_ERROR_CAP] = {0};
     srv->fn_rt = femu_fn_runtime_create(
-        srv, cfg->functions_dir, cfg->functions_runtime, cfg->functions_ignore, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest,
+        srv, cfg->functions_dir, cfg->codebases, cfg->codebase_count, cfg->functions_runtime, cfg->functions_ignore, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest,
         cfg->has_functions_seed ? &cfg->functions_seed : NULL, fn_err,
         sizeof(fn_err));
     if (srv->fn_rt == NULL) {

@@ -101,6 +101,8 @@ typedef struct {
   bool task_clock_only_caller_times;
   const char *functions_manifest; /* Optional canonical manifest path. */
   const char *functions_dir; /* Optional Functions codebase directory (`NULL` = Functions disabled) */
+  const struct femu_fn_codebase *codebases;
+  size_t codebase_count;
   const char *functions_runtime;
   const char *functions_ignore;
   char *const *functions_runner; /* Optional NULL-terminated command, copied at startup. */

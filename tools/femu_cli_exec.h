@@ -52,7 +52,6 @@ static inline bool femu_cli_clock_start(const char *value, femu_i128_t *start, s
 int femu_inspect_port(const char *value, uint16_t *port);
 int femu_inspect_runner(char *const *runner);
 FILE *femu_discover_firebase(char *path, char *base, size_t cap);
-void discover_firebase_json_functions_dir(char *out_dir, size_t out_cap);
 int femu_cli_exec(int argc, char **argv);
 #endif
 #endif
