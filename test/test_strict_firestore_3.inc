@@ -20,6 +20,7 @@
   X(test_strict_firestore_3_named_snapshot_clock) \
   X(test_strict_firestore_3_name_cursor_pict) \
   X(test_strict_firestore_3_grpc_explain_and_gate) \
+  X(test_strict_firestore_3_ttl_sweep) \
   X(test_strict_firestore_3_grpc_admin) \
   X(test_strict_firestore_3_grpc_admin_codec) \
   X(test_strict_firestore_3_grpc_admin_requests) \
@@ -1863,6 +1864,93 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin_requests(void)
 #undef SF3_GROUP
 }
 
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_ttl_sweep(void) {
+  FILE *rows = fopen("verification/pict/fs_ttl.tsv", "r");
+  char line[128], value[24], offset[24], project[24];
+  CHECK(rows && fgets(line, sizeof(line), rows));
+  unsigned tested = 0;
+  while (fgets(line, sizeof(line), rows)) {
+    CHECK(sscanf(line, "%23s%23s%23s", value, offset, project) == 3);
+    femu_server_t *srv = calloc(1, sizeof(*srv));
+    CHECK(srv && femu_arena_init(&srv->scratch_arena, 65536));
+    femu_cow_btree_t store;
+    femu_btree_init(&store);
+    CHECK(femu_services_init(&srv->services, &store));
+    strcpy(srv->project_id, "p1");
+    srv->bound_firestore_port = 1;
+    srv->sessions = femu_sessions_create("p1", false);
+    femu_session_request_t other = {.has_project = true, .project = femu_slice_from_cstr("demo-other")};
+    char error[256];
+    CHECK(srv->sessions && femu_sessions_add(srv->sessions, &other, error, sizeof(error)) == 200);
+    femu_arena_t *arena = &srv->scratch_arena;
+    bool subsecond = !strcmp(value, "Subsecond");
+    femu_i128_t now = femu_i128_from_sec_nanos(1704067201, subsecond ? 1 : 0);
+    femu_slice_t rb;
+    uint16_t status;
+    bool mutated;
+    bool zero = !strcmp(offset, "Zero"), same = !strcmp(project, "Same");
+    const char *cfg = zero ? "{\"ttlConfig\":{}}" : "{\"ttlConfig\":{\"expirationOffset\":\"2s\"}}";
+    CHECK(femu_fs_admin_http1(&srv->services, femu_slice_from_cstr("PATCH"),
+                              femu_slice_from_cstr(SF2_DBS "/(default)/collectionGroups/logs/fields/meta.end"),
+                              femu_slice_from_cstr("updateMask=ttlConfig"), femu_slice_from_cstr(cfg),
+                              femu_slice_from_cstr("Bearer owner"), now, arena, &status, &rb, &mutated));
+    CHECK(status == 200 && mutated && fsc_has(rb, "INITIALIZING"));
+    char operation[320], url[340];
+    CHECK(sf2_json_str(rb, NULL, "name", arena, operation, sizeof(operation)));
+    snprintf(url, sizeof(url), "/v1/%s", operation);
+    char body[256];
+    const char *v = !strcmp(value, "Text") ? "\"stringValue\":\"expired\"" :
+                    !strcmp(value, "Past") ? "\"timestampValue\":\"2024-01-01T00:00:00Z\"" :
+                    (subsecond || !strcmp(value, "Equal")) ? "\"timestampValue\":\"2024-01-01T00:00:01Z\"" :
+                                              "\"timestampValue\":\"2024-01-01T00:00:02Z\"";
+    snprintf(body, sizeof(body), "{\"fields\":{\"meta\":{\"mapValue\":{\"fields\":{\"end\":{%s}}}}}}", v);
+    const char *doc = FSC_DOCS "/parents/p/logs/a";
+    CHECK(fsc_req(&srv->services, arena, now, "PATCH", doc, "", "owner", body, &rb) == 200);
+    CHECK(fsc_req(&srv->services, arena, now, "PATCH", FSC_DOCS "/logs/keep", "", "owner", "{\"fields\":{}}", &rb) == 200);
+    CHECK(femu_fs_admin_http1(&srv->services, femu_slice_from_cstr("GET"), femu_slice_from_cstr(url),
+                              femu_slice_from_cstr(""), femu_slice_from_cstr(""), femu_slice_from_cstr("Bearer owner"),
+                              femu_i128_from_sec_nanos(1704067203, 0), arena, &status, &rb, &mutated));
+    CHECK(status == 200 && fsc_has(rb, "progressDocuments") && fsc_has(rb, "\"completedWork\":\"2\""));
+    femu_http1_req_t req = {.method = femu_slice_from_cstr("POST")};
+    req.path_raw = femu_slice_from_cstr(same ? "/v1/firestore/ttl:sweep" : "/v1/sessions/demo-other/firestore/ttl:sweep");
+    bool expired = zero && (subsecond || !strcmp(value, "Past"));
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      femu_server_route_reply_t reply = {0};
+      CHECK(femu_control_sessions_route(srv, &req, true, now, &reply));
+      bool removed = expired && attempt == (same ? 0 : 1);
+      CHECK(reply.status == 200 && sf3_slice_is(reply.body, removed ? "{\"deletedDocumentCount\":1}" : "{\"deletedDocumentCount\":0}"));
+      CHECK(fsc_req(&srv->services, arena, now, "GET", doc, "", "owner", NULL, &rb) ==
+            (expired && (same || attempt) ? 404 : 200));
+      CHECK(fsc_req(&srv->services, arena, now, "GET", FSC_DOCS "/logs/keep", "", "owner", NULL, &rb) == 200);
+      req.path_raw = femu_slice_from_cstr("/v1/sessions/default/firestore/ttl:sweep");
+    }
+    if (expired && !same) {
+      const char *other_doc = "/v1/projects/demo-other/databases/(default)/documents/logs/b";
+      CHECK(femu_fs_admin_http1(&srv->services, femu_slice_from_cstr("PATCH"),
+                                femu_slice_from_cstr("/v1/projects/demo-other/databases/(default)/collectionGroups/logs/fields/meta.end"),
+                                femu_slice_from_cstr(""), femu_slice_from_cstr(cfg), femu_slice_from_cstr("Bearer owner"),
+                                now, arena, &status, &rb, &mutated));
+      CHECK(status == 200 && mutated);
+      CHECK(fsc_req(&srv->services, arena, now, "PATCH", other_doc, "", "owner", body, &rb) == 200);
+      femu_server_route_reply_t reply = {0};
+      CHECK(femu_control_sessions_route(srv, &req, true, now, &reply));
+      CHECK(sf3_slice_is(reply.body, "{\"deletedDocumentCount\":0}"));
+      req.path_raw = femu_slice_from_cstr("/v1/sessions/demo-other/firestore/ttl:sweep");
+      CHECK(femu_control_sessions_route(srv, &req, true, now, &reply));
+      CHECK(sf3_slice_is(reply.body, "{\"deletedDocumentCount\":1}"));
+      CHECK(fsc_req(&srv->services, arena, now, "GET", other_doc, "", "owner", NULL, &rb) == 404);
+    }
+    femu_services_destroy(&srv->services);
+    femu_sessions_destroy(srv->sessions);
+    femu_btree_destroy(&store);
+    femu_arena_destroy(arena);
+    free(srv);
+    ++tested;
+  }
+  CHECK(!ferror(rows) && tested >= 11);
+  fclose(rows);
+}
+
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
   sf_ctx_t c;
   sf_open(&c, FEMU_PROFILE_STRICT);
@@ -2054,6 +2142,62 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
     n = fsc_pb_str(req, 0U, 1U, iname);
     CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "DeleteIndex", "owner", req, n, &msg, &out) == 0U && out.len == 0U);
     CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetIndex", "owner", req, n, &msg, NULL) == 5U);
+  }
+  {
+    const char *group = "projects/p1/databases/grpc-a/collectionGroups/logs";
+    const char *field = "projects/p1/databases/grpc-a/collectionGroups/logs/fields/end";
+    size_t fn = fsc_pb_str(db, 0U, 1U, field);
+    fn = fsc_pb_bytes(db, fn, 3U, req, 0U);
+    n = fsc_pb_bytes(req, 0U, 1U, db, fn);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "UpdateField", "owner", req, n, &msg, &out) == 0U);
+    CHECK(sf3_find(out, "FieldOperationMetadata") != SIZE_MAX);
+    CHECK(sf3_slice_is(sf3_pb_get(sf3_pb_get(sf3_pb_get(out, 2U), 2U), 3U), field));
+    n = fsc_pb_str(req, 0U, 1U, field);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetField", "owner", req, n, &msg, &out) == 0U);
+    CHECK(sf3_pb_get(out, 3U).len && sf3_pb_get(out, 2U).len);
+    n = fsc_pb_str(req, 0U, 1U, group);
+    n = fsc_pb_str(req, n, 2U, "ttlConfig:*");
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "ListFields", "owner", req, n, &msg, &out) == 0U);
+    CHECK(sf3_slice_is(sf3_pb_get(sf3_pb_get(out, 1U), 1U), field));
+#define TTL_GROUPS SF2_DBS "/grpc-a/collectionGroups/"
+    CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/end", "updateMask=ttlConfig&updateMask=indexConfig", "owner", "{}", &rb) == 400U);
+    CHECK(sf2_admin(&c, "GET", TTL_GROUPS "logs/fields", "filter=ttlConfig:*&filter=ttlConfig:*", "owner", NULL, &rb) == 400U);
+    CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/other", NULL, "owner", "{\"ttlConfig\":{}}", &rb) == 429U);
+    CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/end", NULL, "owner", "{\"indexConfig\":{}}", &rb) == 200U);
+    CHECK(fsc_has(rb, "indexConfigDeltas") && fsc_has(rb, "REMOVE"));
+    CHECK(sf2_admin(&c, "GET", TTL_GROUPS "logs/fields", "filter=indexConfig.usesAncestorConfig:false", "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, field) && fsc_has(rb, "ttlConfig") && fsc_has(rb, "ACTIVE") && !fsc_has(rb, "usesAncestorConfig"));
+    CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/alpha", "updateMask=indexConfig", "owner",
+                    "{\"indexConfig\":{\"indexes\":[{\"queryScope\":\"COLLECTION_GROUP\",\"fields\":[{\"order\":\"ASCENDING\"}]}]}}", &rb) == 200U);
+    CHECK(fsc_has(rb, "\"changeType\":\"ADD\""));
+    char token[32], page[192];
+    CHECK(sf2_admin(&c, "GET", TTL_GROUPS "logs/fields", "filter=indexConfig.usesAncestorConfig:false&pageSize=1", "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "/fields/alpha") && !fsc_has(rb, "/fields/end") && fsc_has(rb, "CREATING"));
+    CHECK(sf2_json_str(rb, NULL, "nextPageToken", &c.arena, token, sizeof(token)) && strlen(token) == 20);
+    snprintf(page, sizeof(page), "filter=indexConfig.usesAncestorConfig:false&pageToken=%s", token);
+    CHECK(sf2_admin(&c, "GET", TTL_GROUPS "logs/fields", page, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "/fields/end") && !fsc_has(rb, "/fields/alpha") && !fsc_has(rb, "nextPageToken"));
+    CHECK(sf2_admin(&c, "GET", TTL_GROUPS "other/fields", page, "owner", NULL, &rb) == 400U);
+    CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/end", "updateMask=indexConfig", "owner", "{}", &rb) == 200U);
+    CHECK(sf2_admin(&c, "GET", TTL_GROUPS "logs/fields/end", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "usesAncestorConfig") && fsc_has(rb, "ASCENDING"));
+    CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/end", NULL, "owner", "{\"ttlConfig\":{\"expirationOffset\":\"1.5s\"}}", &rb) == 400U);
+    CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/end", NULL, "owner", "{\"ttlConfig\":{\"expirationOffset\":\"2s\"}}", &rb) == 200U);
+    char operation[320];
+    CHECK(sf2_json_str(rb, NULL, "name", &c.arena, operation, sizeof(operation)));
+    snprintf(text, sizeof(text), "/v1/%s", operation);
+    c.now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 2, 0);
+    CHECK(sf2_admin(&c, "GET", text, NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "SUCCESSFUL") && fsc_has(rb, "ACTIVE") && fsc_has(rb, "\"expirationOffset\":\"2s\""));
+    CHECK(sf2_admin(&c, "GET", TTL_GROUPS "logs/fields/alpha", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "COLLECTION_GROUP") && fsc_has(rb, "READY") && !fsc_has(rb, "CREATING"));
+    for (unsigned i = 1; i <= 64; ++i) {
+      snprintf(text, sizeof(text), TTL_GROUPS "g%u/fields/end", i);
+      CHECK(sf2_admin(&c, "PATCH", text, NULL, "owner", "{\"ttlConfig\":{}}", &rb) == (i == 64 ? 429U : 200U));
+    }
+    CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/end", "updateMask=ttlConfig", "owner", "{}", &rb) == 200U);
+    CHECK(sf2_admin(&c, "PATCH", text, NULL, "owner", "{\"ttlConfig\":{}}", &rb) == 200U);
+#undef TTL_GROUPS
   }
   /* DeleteDatabase, refused while protected, then served. */
   n = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/grpc-a");

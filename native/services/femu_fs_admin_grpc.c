@@ -247,6 +247,11 @@ static const ga_field_t k_ga_field_f[] = {GA_F("name", 1U, GA_STR), GA_M("indexC
                                           GA_M("ttlConfig", 3U, k_ga_ttl_config)};
 GA_MSG_DEF(k_ga_field, GA_URL "Field", k_ga_field_f);
 
+/* The reference field_body forwards TTL presence only, even when the wire message carries an offset. */
+static const ga_field_t k_ga_field_patch_f[] = {GA_F("name", 1U, GA_STR), GA_M("indexConfig", 2U, k_ga_index_config),
+                                                GA_M("ttlConfig", 3U, k_ga_empty)};
+GA_MSG_DEF(k_ga_field_patch, GA_URL "Field", k_ga_field_patch_f);
+
 static const ga_field_t k_ga_index_delta_f[] = {GA_E("changeType", 1U, k_ga_change_type), GA_M("index", 2U, k_ga_index)};
 GA_MSG_DEF(k_ga_index_delta, GA_URL "FieldOperationMetadata.IndexConfigDelta", k_ga_index_delta_f);
 static const ga_field_t k_ga_ttl_delta_f[] = {GA_E("changeType", 1U, k_ga_change_type),
@@ -742,7 +747,7 @@ static const ga_method_t k_ga_methods[] = {
     {GA_ADMIN, "GetIndex", "GET", 0U, 1U, GA_INDEX, "", GA_BODY_NONE, 0U, NULL, GA_Q_NONE, &k_ga_index},
     {GA_ADMIN, "DeleteIndex", "DELETE", 0U, 1U, GA_INDEX, "", GA_BODY_NONE, 0U, NULL, GA_Q_NONE, NULL},
     {GA_ADMIN, "GetField", "GET", 0U, 1U, GA_FIELD, "", GA_BODY_NONE, 0U, NULL, GA_Q_NONE, &k_ga_field},
-    {GA_ADMIN, "UpdateField", "PATCH", 1U, 1U, GA_FIELD, "", GA_BODY_FIELD, 1U, &k_ga_field,
+    {GA_ADMIN, "UpdateField", "PATCH", 1U, 1U, GA_FIELD, "", GA_BODY_FIELD, 1U, &k_ga_field_patch,
      {{"updateMask", 2U, GA_MASK, false}, {NULL, 0U, GA_STR, false}, {NULL, 0U, GA_STR, false}}, &k_ga_operation},
     {GA_ADMIN, "ListFields", "GET", 0U, 1U, GA_COLLECTION_GROUP, "/fields", GA_BODY_NONE, 0U, NULL,
      GA_Q_LIST(2U, 3U, 4U, false), &k_ga_list_fields},
@@ -1051,6 +1056,7 @@ static bool ga_request(femu_slice_t path,
     if (!ga_last(pb, m->name_holder, &w, &present) || (present && w.wt != 2U) || (present && !ga_well_formed(w.bytes))) {
       return ga_refuse(FEMU_GRPC_INVALID_ARGUMENT, "Malformed request", out_status, out_message);
     }
+    if (!present && m->body_msg == &k_ga_field_patch) return ga_refuse(FEMU_GRPC_INVALID_ARGUMENT, "field is required.", out_status, out_message);
     holder = present ? w.bytes : femu_slice_from_bytes(NULL, 0U);
   }
   femu_slice_t name = femu_slice_from_bytes(NULL, 0U);
