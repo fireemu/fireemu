@@ -147,6 +147,24 @@ femu_json_err_t femu_json_parse_preserve_number_kinds_ex(femu_slice_t input, fem
 /* Preserve number kinds with the default grammar and depth limit. */
 femu_json_err_t femu_json_parse_preserve_number_kinds(femu_slice_t input, femu_arena_t *arena, femu_json_val_t *out_root);
 
+/* Backing node for parsed JSON object members (`val` MUST be first so `femu_json_parsed_member_source_cmp`
+ * recovers the node from `femu_json_member_t.value`). */
+typedef struct femu_json_obj_node {
+  femu_json_val_t val;
+  struct femu_json_obj_node *next;
+  femu_slice_t key;
+  size_t seq_order;
+} femu_json_obj_node_t;
+
+/* Sort and deduplicate (last-wins, preserving first `seq_order`) a linked list of object member nodes. */
+femu_json_err_t femu_json_finalize_object(femu_json_obj_node_t *head,
+                                          size_t raw_count,
+                                          femu_arena_t *arena,
+                                          femu_json_val_t *out_val);
+
+/* Fail-closed C-locale `strtod` (`false` if POSIX locale setup failed). */
+bool femu_json_parse_f64_c_locale(const char *num_cstr, char **out_endptr, double *out_dv);
+
 /* Compare copies of members from the same parsed object by the first occurrence of each key.
  * Only parser-owned values have the backing nodes required by this comparator. Never sort the lookup table itself. */
 int femu_json_parsed_member_source_cmp(const void *lhs, const void *rhs);

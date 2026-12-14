@@ -28,13 +28,14 @@ TARGETS="$TARGETS rtdb_rules_eval"
 TARGETS="$TARGETS fs_webchannel"
 TARGETS="$TARGETS toml"
 TARGETS="$TARGETS h2_conn"
+TARGETS="$TARGETS fs_json_syntax"
 # Makefileの変数を展開済みの値で読む（make -pnは展開前の`$(ICU_CFLAGS)`をそのまま出す）。
 make_value() {
   printf 'femu-print-value:\n\t@printf "%%s\\n" "$(%s)"\n' "$1" | make --no-print-directory -s -f Makefile -f - femu-print-value
 }
 CPPFLAGS=$(make_value CPPFLAGS)
 LIB_SRCS=$(make_value LIB_SRCS)
-LDLIBS=$(make_value LDLIBS)
+LDLIBS="$(make_value LDFLAGS) $(make_value LDLIBS)"
 SAN_FLAGS="-std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
 out=build/fuzz
 mkdir -p "$out"
@@ -110,7 +111,7 @@ case "$mode" in
       mkdir -p "$out/corpus/$t" "$out/artifacts/$t"
       # shellcheck disable=SC2086
       if ! "$fcc" $sysroot_flags $SAN_FLAGS -fsanitize=fuzzer "-DFEMU_FUZZ_TARGET_$(upper "$t")" $CPPFLAGS $LIB_SRCS \
-        test/fuzz/fuzz_targets.c -lm $LDLIBS -o "$out/fuzz_$t"; then
+        test/fuzz/fuzz_targets.c $LDLIBS -o "$out/fuzz_$t"; then
         echo "[fuzz] $t: BUILD FAILED" >&2
         failed=1
         continue
