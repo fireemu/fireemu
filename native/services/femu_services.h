@@ -699,6 +699,9 @@ void femu_services_bump_incarnation(femu_services_t *svc);
 void femu_services_replace_project(femu_services_t *svc, femu_slice_t project);
 
 /* Firestore clock/history ownership for the session checkpoint and named-project lifecycle. */
+/* Oldest first, borrowing at most FEMU_TX_HISTORY_SLOTS views until the next commit. */
+const femu_fs_timeline_t *femu_fs_timeline_resources(const femu_fs_timeline_t *item, femu_slice_t *project,
+                                                      femu_slice_t *database, const femu_cow_btree_t **views, size_t *count);
 bool femu_fs_timeline_capture(const femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t **out);
 bool femu_fs_timeline_clone_list(const femu_fs_timeline_t *list, femu_fs_timeline_t **out);
 void femu_fs_timeline_list_destroy(femu_fs_timeline_t *list);

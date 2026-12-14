@@ -15,6 +15,10 @@ typedef struct {
 uint64_t femu_fault_increment(uint64_t value);
 /* Input is the validated, normalized plan from the session control route. */
 femu_fault_plan_t *femu_fault_create(const char *json);
+/* A missing plan clones successfully to NULL. The caller owns the result. */
+bool femu_fault_clone(const femu_fault_plan_t *source, femu_fault_plan_t **out);
+uint64_t femu_fault_snapshot_bytes(const femu_fault_plan_t *plan);
+void femu_fault_replace(struct femu_session_registry *reg, femu_slice_t session, femu_fault_plan_t *owned);
 void femu_fault_destroy(femu_fault_plan_t *plan);
 void femu_fault_report(const femu_fault_plan_t *plan, femu_sbuf_t *buf);
 femu_fault_plan_t *femu_fault_lookup(struct femu_session_registry *reg, femu_slice_t project);

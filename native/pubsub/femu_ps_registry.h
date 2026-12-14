@@ -335,6 +335,7 @@ bool femu_ps_registry_list_topics(const femu_ps_registry_t *reg, femu_slice_t pr
 /* `topic_subscriptions` (state.rs:1290): names of the subscriptions attached to the topic (none when it is absent). */
 bool femu_ps_registry_topic_subscriptions(const femu_ps_registry_t *reg, femu_slice_t topic, femu_ps_names_t *out,
                                           femu_ps_error_t *err);
+femu_slice_t femu_ps_registry_topic_name_at(const femu_ps_registry_t *reg, size_t index);
 size_t femu_ps_registry_topic_count(const femu_ps_registry_t *reg);
 
 /* Subscriptions. `create_subscription` (state.rs:1300). */
@@ -395,6 +396,7 @@ bool femu_ps_registry_list_snapshots(femu_ps_registry_t *reg, femu_slice_t proje
 /* `list_topic_snapshots` (state.rs:1940): the snapshots of this incarnation of the topic, whoever owns them. */
 bool femu_ps_registry_list_topic_snapshots(femu_ps_registry_t *reg, femu_slice_t topic, int64_t now_nanos,
                                            femu_ps_names_t *out, femu_ps_error_t *err);
+femu_slice_t femu_ps_snapshot_resource_at(const femu_ps_registry_t *reg, size_t index, size_t *count, uint64_t *bytes);
 size_t femu_ps_registry_snapshot_count(const femu_ps_registry_t *reg);
 /* Drops the snapshots that expired at or before `now_nanos` (`remove_expired_snapshots`, state.rs:1997), as every
  * snapshot call does first. Never allocates. */

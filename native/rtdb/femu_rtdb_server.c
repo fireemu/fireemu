@@ -25,6 +25,7 @@
 
 typedef struct rtdb_subscription {
   struct rtdb_subscription *next;
+  uint64_t resource_id;
   femu_conn_ref_t conn;
   femu_rtdb_path_t path;
   femu_rtdb_format_t format;
@@ -50,6 +51,7 @@ typedef struct {
   struct lp_reply *ready;
   femu_rtdb_db_t *db;
   rtdb_subscription_t *subscriptions;
+  uint64_t subscription_serial;
 } rtdb_server_t;
 
 typedef struct {
@@ -65,7 +67,7 @@ void femu_rtdb_visit_resources(const void *ctx, femu_rtdb_root_fn visit, void *c
   const rtdb_server_t *server = ctx;
   if (!server) return;
   for (const rtdb_subscription_t *sub = server->subscriptions; sub; sub = sub->next)
-    visit(context, femu_slice_from_bytes(sub->ns, sub->ns_len), sub->conn.gen, 1, true);
+    visit(context, femu_slice_from_bytes(sub->ns, sub->ns_len), sub->resource_id, 1, true);
   femu_rtdb_visit_listens(server->db, visit, context);
 }
 
@@ -715,6 +717,7 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
     void **user = femu_product_conn_user(srv, conn);
     if (sub != NULL) {
       sub->next = server->subscriptions;
+      sub->resource_id = ++server->subscription_serial;
       server->subscriptions = sub;
       *user = sub;
     }
