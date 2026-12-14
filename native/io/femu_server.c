@@ -3750,19 +3750,22 @@ static void replenish_h2_recv_windows(femu_server_t *srv, femu_conn_t *c) {
   }
 }
 
-/* Decodes the buffered discarded block and resets `sid`; false when the block broke HPACK (GOAWAY sent). */
-static bool h2_finish_discarded_block(femu_server_t *srv, femu_conn_t *c, uint32_t sid, bool is_trailers,
-                                      uint32_t rst_err) {
+static bool h2_ignore_field(void *ctx, femu_slice_t name, femu_slice_t val) {
+  (void)ctx;
+  (void)name;
+  (void)val;
+  return true;
+}
+
+/* Runs the buffered discarded block through HPACK and resets `sid`; false when the block broke HPACK (GOAWAY sent).
+ * Only the table update matters: the fields are not kept, and a block that is not a valid request or trailer section
+ * still resets just the stream. */
+static bool h2_finish_discarded_block(femu_server_t *srv, femu_conn_t *c, uint32_t sid, uint32_t rst_err) {
   femu_arena_reset_state(&srv->scratch_arena);
-  femu_wire_err_t de;
-  if (is_trailers) {
-    de = femu_hpack_decode_request_trailers(femu_slice_from_bytes(c->h2_discard_hdr_buf, c->h2_discard_hdr_len),
-                                            c->h2_hpack, &srv->scratch_arena);
-  } else {
-    femu_h2_req_headers_t ignored;
-    de = femu_hpack_decode_request_headers_ex(femu_slice_from_bytes(c->h2_discard_hdr_buf, c->h2_discard_hdr_len),
-                                              c->h2_hpack, &srv->scratch_arena, &ignored);
-  }
+  bool rejected = false;
+  femu_wire_err_t de = femu_hpack_decode_fields(femu_slice_from_bytes(c->h2_discard_hdr_buf, c->h2_discard_hdr_len),
+                                                c->h2_hpack, &srv->scratch_arena, false, h2_ignore_field, NULL,
+                                                &rejected);
   c->h2_discard_hdr_len = 0U;
   if (de == FEMU_WIRE_ERR_HPACK) {
     send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
@@ -3776,8 +3779,8 @@ static bool h2_finish_discarded_block(femu_server_t *srv, femu_conn_t *c, uint32
  * so the connection's table stays in step with the client, even across CONTINUATION frames, and then only stream
  * `sid` is reset with `rst_err`. False when the connection is going away (the block broke HPACK). */
 static bool h2_discard_field_block(femu_server_t *srv, femu_conn_t *c, uint32_t sid, uint8_t flags, const uint8_t *block,
-                                   size_t len, bool is_trailers, uint32_t rst_err) {
-  c->h2_discard_hdr_len = 0U;
+                                   size_t len, uint32_t rst_err) {
+  /* h2_finish_discarded_block leaves the buffer empty, and a connection error ends the connection */
   if (buf_append_ex(&c->h2_discard_hdr_buf, &c->h2_discard_hdr_len, &c->h2_discard_hdr_cap,
                     FEMU_HTTP1_MAX_HEADER_BYTES, block, len) != APPEND_OK) {
     send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
@@ -3786,11 +3789,10 @@ static bool h2_discard_field_block(femu_server_t *srv, femu_conn_t *c, uint32_t 
   if ((flags & FEMU_H2_FLAG_END_HEADERS) == 0U) {
     c->h2_continuation_sid = sid;
     c->h2_discard_continuation = true;
-    c->h2_discard_is_trailers = is_trailers;
     c->h2_discard_rst_err = rst_err;
     return true;
   }
-  return h2_finish_discarded_block(srv, c, sid, is_trailers, rst_err);
+  return h2_finish_discarded_block(srv, c, sid, rst_err);
 }
 
 /* `FEMU_H2_CLIENT_SID_GAPS` ranges of client stream ids the client skipped (never opened) are remembered, so a HEADERS
@@ -4034,7 +4036,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
           if (existing != NULL) {
             h2_stream_free(srv, existing);
           }
-          if (!h2_discard_field_block(srv, c, fh.stream_id, fh.flags, payload + p_off, p_len, true,
+          if (!h2_discard_field_block(srv, c, fh.stream_id, fh.flags, payload + p_off, p_len,
                                       FEMU_H2_STREAM_CLOSED)) {
             return;
           }
@@ -4044,7 +4046,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
           /* Trailers missing `END_STREAM` (`RFC 9113 §8.1`) or depending on their own stream: synchronize HPACK and
            * reset the stream */
           h2_stream_free(srv, existing);
-          if (!h2_discard_field_block(srv, c, fh.stream_id, fh.flags, payload + p_off, p_len, true,
+          if (!h2_discard_field_block(srv, c, fh.stream_id, fh.flags, payload + p_off, p_len,
                                       FEMU_H2_PROTOCOL_ERROR)) {
             return;
           }
@@ -4071,7 +4073,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
       if (st == NULL) {
         /* A request depending on its own stream, or one past the concurrency limit: the block still goes through
          * HPACK (even split across `CONTINUATION`), so active sibling RPCs are never killed (`RFC 9113 §4.3`) */
-        if (!h2_discard_field_block(srv, c, fh.stream_id, fh.flags, payload + p_off, p_len, false,
+        if (!h2_discard_field_block(srv, c, fh.stream_id, fh.flags, payload + p_off, p_len,
                                     self_dependent ? FEMU_H2_PROTOCOL_ERROR : FEMU_H2_REFUSED_STREAM)) {
           return;
         }
@@ -4105,7 +4107,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
         if ((fh.flags & FEMU_H2_FLAG_END_HEADERS) != 0U) {
           c->h2_continuation_sid = 0U;
           c->h2_discard_continuation = false;
-          if (!h2_finish_discarded_block(srv, c, fh.stream_id, c->h2_discard_is_trailers, c->h2_discard_rst_err)) {
+          if (!h2_finish_discarded_block(srv, c, fh.stream_id, c->h2_discard_rst_err)) {
             return;
           }
         }

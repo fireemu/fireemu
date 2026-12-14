@@ -260,7 +260,6 @@ typedef struct {
   uint8_t h2_sid_gap_count;
   uint32_t h2_continuation_sid; /* Non-zero while awaiting `CONTINUATION` on this stream */
   bool h2_discard_continuation;
-  bool h2_discard_is_trailers;
   uint32_t h2_discard_rst_err;
   uint8_t *h2_discard_hdr_buf;
   size_t h2_discard_hdr_len;

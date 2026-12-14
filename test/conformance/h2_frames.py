@@ -7,6 +7,7 @@ closing, or nothing within the timeout. The scenarios cover the frame rules h2sp
 6) that need no particular response body. Each reaction is compared with the RFC requirement and with the reference.
 
 usage: h2_frames.py NATIVE_CLI REFERENCE_CLI [--only NAME]
+       h2_frames.py NATIVE_CLI --spec-only [--only NAME]
        h2_frames.py NATIVE_CLI --pict verification/pict/h2-frame-rules.tsv
 
 With --pict, each row of the PICT table (frame type, the state of the stream it names, the defect) is built and
@@ -221,6 +222,83 @@ def s_priority_half_closed(c):
     return c.reaction()
 
 
+def indexed_literal(name, value):
+    """Literal header field with incremental indexing, new name (RFC 7541 section 6.2.1): adds a table entry."""
+    n, v = name.encode(), value.encode()
+    return b"\x40" + bytes([len(n)]) + n + bytes([len(v)]) + v
+
+
+NEWEST = b"\xbe"  # indexed header field 62: the newest dynamic table entry
+
+
+def s_discarded_block_continuation(c):
+    """A late HEADERS on a closed stream split across CONTINUATION, then one in a single frame: each must still update
+    the HPACK table (RFC 9113 4.3) and reset only its stream; the next requests use the entries they added."""
+    c.send(headers(1) + empty_grpc_message(1))
+    wait_response(c, 1)
+    late = indexed_literal("x-sync", "one")
+    c.send(frame(HEADERS, END_STREAM, 1, late[:4]) + frame(CONTINUATION, END_HEADERS, 1, late[4:]) +
+           headers(3, block=request_block() + NEWEST) + empty_grpc_message(3))
+    first = [c.reaction(), c.reaction(skip_streams={1})]
+    wait_response(c, 3)
+    c.send(headers(3, END_HEADERS | END_STREAM, block=indexed_literal("x-sync", "two")) +
+           headers(5, block=request_block() + NEWEST) + empty_grpc_message(5))
+    return " / ".join(first + [c.reaction(), c.reaction(skip_streams={3})])
+
+
+def s_discarded_block_bad_hpack(c):
+    """A discarded block whose HPACK is broken is a connection error (RFC 9113 4.3) even when it ends in CONTINUATION;
+    nothing after it is processed."""
+    c.send(headers(1) + empty_grpc_message(1))
+    wait_response(c, 1)
+    c.send(frame(HEADERS, END_STREAM, 1, indexed_literal("x-a", "b")) + frame(CONTINUATION, END_HEADERS, 1, b"\xff\xff") +
+           frame(PING, 0, 0, PROBE))
+    return " / ".join([c.reaction(), c.reaction(0.5)])
+
+
+def _open(c, sids):
+    for sid in sids:
+        c.send(headers(sid) + empty_grpc_message(sid))
+        if not wait_response(c, sid):
+            return False
+    return True
+
+
+def s_skipped_stream_ids(port):
+    """RFC 9113 5.1.1: ids the client skipped are closed and can never be opened (a connection error), unlike a stream
+    that ran and closed (minimal processing, a stream error). Each probe runs on its own connection."""
+    probes = [((1, 7), 1), ((1, 7), 7), ((1, 7), 3), ((1, 7), 5), ((5,), 1), ((1, 5, 9), 7),
+              (tuple(range(1, 34, 4)), 31), (tuple(range(1, 34, 4)), 3), (tuple(range(1, 38, 4)), 3)]
+    out = []
+    for opened, late in probes:
+        c = Conn(port)
+        c.handshake()
+        if not _open(c, opened):
+            out.append("setup failed")
+        else:
+            c.send(headers(late, END_HEADERS | END_STREAM))
+            out.append(f"{late}: " + c.reaction())
+        c.close()
+    return " / ".join(out)
+
+
+def s_wide_self_dependency(c):
+    sid = 0x01010101  # every byte of the dependency field is used
+    c.send(headers(sid, END_HEADERS, priority=(sid, 15)) + empty_grpc_message(sid))
+    return c.reaction()
+
+
+def s_padded_self_dependency(c):
+    payload = b"\x02" + struct.pack(">I", 1) + b"\x0f" + request_block() + b"\x00\x00"
+    c.send(frame(HEADERS, END_HEADERS | PADDED | PRIO, 1, payload) + empty_grpc_message(1))
+    return c.reaction()
+
+
+def s_trailers_without_end_stream(c):
+    c.send(headers(1) + empty_grpc_message(1, end=False) + frame(HEADERS, END_HEADERS, 1, literal("x-trailer", "1")))
+    return c.reaction()
+
+
 def s_invalid_preface(_c):
     return None
 
@@ -233,6 +311,13 @@ KNOWN_DIFFERENCES = {
                         "reference's h2 crate takes it as the client going away and answers GOAWAY NO_ERROR",
     "headers_on_closed_stream": "RFC 9113 5.1 allows a stream error after minimal processing; the server resets only "
                                 "that stream so other RPCs on the connection go on, where h2 ends the connection",
+    "discarded_block_continuation": "same as headers_on_closed_stream, with the block split across CONTINUATION: the "
+                                    "server keeps the connection and its HPACK table, where h2 ends the connection",
+    "discarded_block_bad_hpack": "RFC 7541 and RFC 9113 4.3 make a block that cannot be decompressed a "
+                                 "COMPRESSION_ERROR; h2 answers PROTOCOL_ERROR because it ends the connection for the "
+                                 "late HEADERS before decoding the block",
+    "skipped_stream_ids": "a late HEADERS on a stream that ran and closed is a stream error here (as in "
+                          "headers_on_closed_stream); h2 makes every id at or below the last one a connection error",
 }
 
 
@@ -252,7 +337,28 @@ SCENARIOS = {
     "window_update_half_closed": (s_window_update_half_closed, {"HEADERS 1"}, "5.1"),
     "priority_half_closed": (s_priority_half_closed, {"HEADERS 1"}, "5.1"),
     "invalid_preface": (s_invalid_preface, {"GOAWAY PROTOCOL_ERROR", "closed"}, "3.4"),
+    # a stream error after minimal processing (RFC 9113 5.1); the HPACK entries the block added are usable afterwards
+    "discarded_block_continuation": (s_discarded_block_continuation,
+                                     {"RST_STREAM 1 STREAM_CLOSED / HEADERS 3 / RST_STREAM 3 STREAM_CLOSED / HEADERS 5"},
+                                     "4.3"),
+    "discarded_block_bad_hpack": (s_discarded_block_bad_hpack,
+                                  {"GOAWAY COMPRESSION_ERROR / closed", "GOAWAY COMPRESSION_ERROR / timeout"}, "4.3"),
+    # the last three probes: 8 skipped ranges are remembered (31, 3); a 9th makes the server forget the oldest (3), whose
+    # id then reads as a closed stream (bounded memory; GOAWAY would be stricter)
+    "skipped_stream_ids": (s_skipped_stream_ids,
+                           {"1: RST_STREAM 1 STREAM_CLOSED / 7: RST_STREAM 7 STREAM_CLOSED / 3: GOAWAY PROTOCOL_ERROR / "
+                            "5: GOAWAY PROTOCOL_ERROR / 1: GOAWAY PROTOCOL_ERROR / 7: GOAWAY PROTOCOL_ERROR / "
+                            "31: GOAWAY PROTOCOL_ERROR / 3: GOAWAY PROTOCOL_ERROR / " + last
+                            for last in ("3: GOAWAY PROTOCOL_ERROR", "3: RST_STREAM 3 STREAM_CLOSED")}, "5.1.1"),
+    "wide_self_dependency": (s_wide_self_dependency,
+                             {"RST_STREAM 16843009 PROTOCOL_ERROR", "GOAWAY PROTOCOL_ERROR"}, "5.3.1"),
+    "padded_self_dependency": (s_padded_self_dependency, {"RST_STREAM 1 PROTOCOL_ERROR", "GOAWAY PROTOCOL_ERROR"},
+                               "5.3.1"),
+    "trailers_without_end_stream": (s_trailers_without_end_stream,
+                                    {"RST_STREAM 1 PROTOCOL_ERROR", "GOAWAY PROTOCOL_ERROR"}, "8.1"),
 }
+
+CONNECTION_SCENARIOS = {"skipped_stream_ids"}  # open their own connections from the port
 
 
 # --- PICT rows (verification/pict/h2-frame-rules.pict) ---
@@ -381,6 +487,9 @@ def run_all(binary, reference, names):
         try:
             for name in names:
                 fn = SCENARIOS[name][0]
+                if name in CONNECTION_SCENARIOS:
+                    out[name] = fn(port)
+                    continue
                 if name == "invalid_preface":
                     c = Conn(port, preface=b"INVALID CONNECTION PREFACE\r\n\r\n")
                     out[name] = c.reaction()
@@ -405,9 +514,18 @@ def main():
     ap.add_argument("reference", nargs="?")
     ap.add_argument("--only")
     ap.add_argument("--pict")
+    ap.add_argument("--spec-only", action="store_true", help="check NATIVE_CLI against RFC 9113 alone (no reference)")
     args = ap.parse_args()
     if args.pict:
         return run_pict(args.native, args.pict)
+    if args.spec_only:
+        names = [args.only] if args.only else list(SCENARIOS)
+        native = run_all(args.native, False, names)
+        bad = [n for n in names if native[n] not in SCENARIOS[n][1]]
+        for n in bad:
+            print(f"BAD {n}: {native[n]}")
+        print(f"{len(names)} scenarios, {len(bad)} failures")
+        return 1 if bad else 0
     if not args.reference:
         ap.error("REFERENCE_CLI is required without --pict")
     names = [args.only] if args.only else list(SCENARIOS)
