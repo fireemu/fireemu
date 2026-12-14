@@ -921,13 +921,13 @@ bool femu_http1_get_header(const femu_http1_req_t *req,
   return false;
 }
 
-bool femu_http1_format_response(femu_arena_t *arena,
+static bool format_response(femu_arena_t *arena,
                                 uint16_t status_code,
                                 const char *reason_phrase,
                                 const char *content_type,
                                 const femu_http_header_t *extra_headers,
                                 size_t extra_count,
-                                femu_slice_t body,
+                                femu_slice_t body, bool include_body,
                                 bool keep_alive,
                                 femu_slice_t *out_wire) {
   if (arena == NULL || reason_phrase == NULL || out_wire == NULL) {
@@ -944,7 +944,9 @@ bool femu_http1_format_response(femu_arena_t *arena,
   size_t rlen = strlen(reason_phrase);
   size_t ct_len = content_type != NULL ? strlen(content_type) : 0U;
   size_t head_cap = 160U + rlen + ct_len + extra_bytes;
-  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, head_cap + body.len);
+  size_t payload = include_body ? body.len : 0U;
+  if (payload > SIZE_MAX - head_cap) return false;
+  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, head_cap + payload);
   if (dst == NULL) {
     return false;
   }
@@ -991,12 +993,38 @@ bool femu_http1_format_response(femu_arena_t *arena,
   }
   dst[pos++] = '\r';
   dst[pos++] = '\n';
-  if (body.len > 0U) {
+  if (payload > 0U) {
     memcpy(dst + pos, body.ptr, body.len);
     pos += body.len;
   }
   *out_wire = femu_slice_from_bytes(dst, pos);
   return true;
+}
+
+bool femu_http1_format_response(femu_arena_t *arena,
+                                uint16_t status_code,
+                                const char *reason_phrase,
+                                const char *content_type,
+                                const femu_http_header_t *extra_headers,
+                                size_t extra_count,
+                                femu_slice_t body,
+                                bool keep_alive,
+                                femu_slice_t *out_wire) {
+  return format_response(arena, status_code, reason_phrase, content_type, extra_headers, extra_count,
+                         body, true, keep_alive, out_wire);
+}
+
+bool femu_http1_format_response_head(femu_arena_t *arena,
+                                uint16_t status_code,
+                                const char *reason_phrase,
+                                const char *content_type,
+                                const femu_http_header_t *extra_headers,
+                                size_t extra_count,
+                                size_t body_len,
+                                bool keep_alive,
+                                femu_slice_t *out_wire) {
+  return format_response(arena, status_code, reason_phrase, content_type, extra_headers, extra_count,
+                         (femu_slice_t){NULL, body_len}, false, keep_alive, out_wire);
 }
 
 /* --- Firestore REST Path `:customMethod` Splitter & Segment Percent-Decoder --- */

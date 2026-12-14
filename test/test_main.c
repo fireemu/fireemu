@@ -1702,7 +1702,77 @@ static FEMU_TEST_NOINLINE void test_crypto_sha1_hotp_base32(void) {
   femu_arena_destroy(&arena);
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+extern _Thread_local bool femu_crypto_force_scalar;
+extern _Thread_local size_t femu_crypto_encoded_blocks, femu_crypto_decoded_blocks;
+
+static void check_crypto_path(size_t n, bool url, bool invalid) {
+  uint8_t input[16384], digest[2][32];
+  for (size_t i = 0; i < n; ++i) input[i] = (uint8_t)(i * 197U + i / 3U);
+  femu_slice_t raw = femu_slice_from_bytes(input, n), encoded[2], decoded[2];
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 320000U));
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    femu_crypto_force_scalar = pass == 0;
+    femu_crypto_encoded_blocks = femu_crypto_decoded_blocks = 0;
+    femu_sha256(raw, digest[pass]);
+    CHECK((url ? femu_base64url_encode : femu_base64_std_encode)(raw, &arena, &encoded[pass]) == FEMU_CRYPTO_OK);
+    if (invalid) {
+      uint8_t *bytes = (uint8_t *)encoded[pass].ptr;
+      if (encoded[pass].len >= 64) {
+        uint8_t saved[4];
+        memcpy(saved, bytes, 4);
+        memset(bytes, 128, 4);
+        CHECK((url ? femu_base64url_decode : femu_base64_std_decode)(encoded[pass], &arena, &decoded[pass]) ==
+              FEMU_CRYPTO_ERR_INVALID_BASE64);
+        memcpy(bytes, saved, 4);
+      }
+      const uint8_t bad[] = {'=', ' ', 0, 128, 255, url ? '+' : '-', url ? '/' : '_'};
+      for (size_t j = 0; j < sizeof(bad); ++j) {
+        size_t pos = (j * 11U) % encoded[pass].len;
+        uint8_t save = bytes[pos];
+        bytes[pos] = bad[j];
+        CHECK((url ? femu_base64url_decode : femu_base64_std_decode)(encoded[pass], &arena, &decoded[pass]) ==
+              FEMU_CRYPTO_ERR_INVALID_BASE64);
+        bytes[pos] = save;
+      }
+    } else {
+      CHECK((url ? femu_base64url_decode : femu_base64_std_decode)(encoded[pass], &arena, &decoded[pass]) == FEMU_CRYPTO_OK);
+      CHECK(decoded[pass].len == n && memcmp(decoded[pass].ptr, input, n) == 0);
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__) && !defined(FEMU_SCALAR_SCANS) && !defined(__CPROVER__) && !defined(C2PULSE)
+      CHECK(femu_crypto_encoded_blocks == pass * (n / 48U));
+      CHECK(femu_crypto_decoded_blocks == pass * (n / 48U));
+#endif
+    }
+  }
+  CHECK(memcmp(digest[0], digest[1], 32) == 0);
+  CHECK(encoded[0].len == encoded[1].len && memcmp(encoded[0].ptr, encoded[1].ptr, encoded[0].len) == 0);
+  femu_arena_destroy(&arena);
+}
+
+static void test_crypto_paths(void) {
+  for (size_t n = 0; n <= 256; ++n) {
+    check_crypto_path(n, false, false);
+    check_crypto_path(n, true, false);
+  }
+  FILE *table = fopen("verification/pict/crypto_arm.tsv", "r");
+  CHECK(table != NULL);
+  char row[128];
+  CHECK(fgets(row, sizeof(row), table) != NULL);
+  while (fgets(row, sizeof(row), table)) {
+    size_t n;
+    unsigned url, invalid;
+    CHECK(sscanf(row, "%zu%u%u", &n, &url, &invalid) == 3 && n <= 16384 && (!invalid || n));
+    check_crypto_path(n, url, invalid);
+  }
+  fclose(table);
+}
+#endif
+
 static FEMU_TEST_NOINLINE void test_crypto_hashes_base64_and_jwt(void) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  test_crypto_paths();
+#endif
   /* 1. FIPS 180-4 SHA-256 standard vectors ("", "abc", 56-byte 2-block message) */
   uint8_t dig[32];
   static const uint8_t kShaEmpty[32] = {
@@ -3113,6 +3183,14 @@ static FEMU_TEST_NOINLINE void test_m3_r1_review_regressions(void) {
             femu_slice_from_cstr("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade, close\r\n\r\n"),
             4096U, false, &h10) == FEMU_WIRE_OK &&
         !h10.keep_alive);
+  uint8_t media[16384] = {0};
+  femu_slice_t full, head;
+  CHECK(femu_http1_format_response(&arena, 200U, "OK", "application/octet-stream", NULL, 0U,
+                                   femu_slice_from_bytes(media, sizeof(media)), true, &full));
+  CHECK(femu_http1_format_response_head(&arena, 200U, "OK", "application/octet-stream", NULL, 0U,
+                                        sizeof(media), true, &head));
+  CHECK(head.len + sizeof(media) == full.len && memcmp(head.ptr, full.ptr, head.len) == 0);
+  CHECK(!femu_http1_format_response_head(&arena, 204U, "No Content", NULL, NULL, 0U, 1U, true, &head));
   femu_slice_t r204;
   CHECK(femu_http1_format_response(&arena, 204U, "No Content", NULL, NULL, 0U,
                                    femu_slice_from_bytes(NULL, 0U), true, &r204));

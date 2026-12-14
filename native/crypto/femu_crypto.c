@@ -10,7 +10,46 @@
 
 #include "FemuCrypto.h"
 
-#if !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__aarch64__) && \
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+_Thread_local bool femu_crypto_force_scalar;
+_Thread_local size_t femu_crypto_encoded_blocks, femu_crypto_decoded_blocks;
+#define FEMU_USE_ARM_CRYPTO (!femu_crypto_force_scalar)
+#else
+#define FEMU_USE_ARM_CRYPTO 1
+#endif
+
+#if !defined(C2PULSE) && !defined(__CPROVER__) && !defined(FEMU_SCALAR_SCANS) && \
+    defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__)
+#include <arm_neon.h>
+#define FEMU_ARM_BASE64 1
+
+#ifdef __ARM_FEATURE_SHA2
+#define FEMU_ARM_SHA256 1
+static void sha256_arm(uint32_t *state, const uint8_t *block, const uint32_t *k, uint32_t *w) {
+  uint32x4_t a = vld1q_u32(state), e = vld1q_u32(state + 4);
+  const uint32x4_t initial_a = a, initial_e = e;
+  uint32x4_t words[4];
+  for (unsigned i = 0; i < 4; ++i)
+    words[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 16 * i)));
+  for (unsigned i = 0; i < 16; ++i) {
+    unsigned j = i & 3U;
+    if (i >= 4) {
+      uint32x4_t partial = vsha256su0q_u32(words[j], words[(j + 1) & 3]);
+      words[j] = vsha256su1q_u32(partial, words[(j + 2) & 3], words[(j + 3) & 3]);
+    }
+    vst1q_u32(w + 4 * i, words[j]);
+    uint32x4_t wk = vaddq_u32(words[j], vld1q_u32(k + 4 * i));
+    uint32x4_t old_a = a;
+    a = vsha256hq_u32(a, e, wk);
+    e = vsha256h2q_u32(e, old_a, wk);
+  }
+  vst1q_u32(state, vaddq_u32(initial_a, a));
+  vst1q_u32(state + 4, vaddq_u32(initial_e, e));
+}
+#endif
+#endif
+
+#if !defined(__CPROVER__) && !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__aarch64__) && \
     !defined(__AARCH64EB__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
 #define FEMU_HW_CRC32C_ARM64 1
@@ -39,6 +78,12 @@ void femu_sha256_compress_block(_array uint32_t *state,
                                 _array uint32_t *w)
   _requires(state._length == 8 && block._length == 64 && k_tbl._length == 64 && w._length == 64)
 {
+#ifdef FEMU_ARM_SHA256
+  if (FEMU_USE_ARM_CRYPTO) {
+    sha256_arm(state, block, k_tbl, w);
+    return;
+  }
+#endif
   uint32_t i = 0U;
   while (i < 16U)
     _invariant(i <= 16U && state._length == 8 && w._length == 64)
@@ -163,6 +208,83 @@ bool femu_ct_slice_eq(femu_slice_t a, femu_slice_t b) {
 
 /* --- Base64url (unpadded RFC 7515) & Standard Base64 (padded RFC 4648) --- */
 
+/* CBMC compares both tables with the extracted F* functions for every input. */
+static const uint8_t b64std_alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static const uint8_t b64std_inverse[256] = {
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,  62, 255, 255, 255,  63,
+   52,  53,  54,  55,  56,  57,  58,  59,  60,  61, 255, 255, 255, 255, 255, 255,
+  255,   0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,
+   15,  16,  17,  18,  19,  20,  21,  22,  23,  24,  25, 255, 255, 255, 255, 255,
+  255,  26,  27,  28,  29,  30,  31,  32,  33,  34,  35,  36,  37,  38,  39,  40,
+   41,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+};
+
+#ifdef FEMU_ARM_BASE64
+static size_t encode_blocks(femu_slice_t raw, uint8_t *dst, const uint8_t *alphabet) {
+  if (!FEMU_USE_ARM_CRYPTO) return 0;
+  uint8x16x4_t table = vld1q_u8_x4(alphabet);
+  uint8x16_t mask = vdupq_n_u8(63);
+  size_t i = 0;
+  for (; raw.len - i >= 48; i += 48, dst += 64) {
+    uint8x16x3_t in = vld3q_u8(raw.ptr + i);
+    uint8x16_t a = in.val[0], b = in.val[1], c = in.val[2];
+    uint8x16x4_t out;
+    out.val[0] = vqtbl4q_u8(table, vshrq_n_u8(a, 2));
+    out.val[1] = vqtbl4q_u8(table, vandq_u8(mask, vsriq_n_u8(vshlq_n_u8(a, 4), b, 4)));
+    out.val[2] = vqtbl4q_u8(table, vandq_u8(mask, vsriq_n_u8(vshlq_n_u8(b, 2), c, 6)));
+    out.val[3] = vqtbl4q_u8(table, vandq_u8(mask, c));
+    vst4q_u8(dst, out);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+    ++femu_crypto_encoded_blocks;
+#endif
+  }
+  return i;
+}
+
+static bool decode_blocks(const uint8_t *src, size_t len, uint8_t *dst, bool url, size_t *used) {
+  if (!FEMU_USE_ARM_CRYPTO) return true;
+  uint8x16x4_t lo = vld1q_u8_x4(b64std_inverse), hi = vld1q_u8_x4(b64std_inverse + 64);
+  if (url) {
+    /* Replace '+' and '/' with '-' and '_' in the two ASCII tables. */
+    lo.val[2] = vsetq_lane_u8(255, lo.val[2], 11);
+    lo.val[2] = vsetq_lane_u8(255, lo.val[2], 15);
+    lo.val[2] = vsetq_lane_u8(62, lo.val[2], 13);
+    hi.val[1] = vsetq_lane_u8(63, hi.val[1], 15);
+  }
+  for (; len - *used >= 64; *used += 64, dst += 48) {
+    uint8x16x4_t in = vld4q_u8(src + *used);
+    uint8x16_t bad = vdupq_n_u8(0);
+    for (unsigned j = 0; j < 4; ++j) {
+      uint8x16_t x = in.val[j];
+      uint8x16_t y = vqtbx4q_u8(vqtbl4q_u8(lo, x), hi, vsubq_u8(x, vdupq_n_u8(64)));
+      bad = vorrq_u8(bad, vorrq_u8(x, y));
+      in.val[j] = y;
+    }
+    if (vmaxvq_u8(bad) >= 128) return false;
+    uint8x16x3_t out;
+    out.val[0] = vorrq_u8(vshlq_n_u8(in.val[0], 2), vshrq_n_u8(in.val[1], 4));
+    out.val[1] = vorrq_u8(vshlq_n_u8(in.val[1], 4), vshrq_n_u8(in.val[2], 2));
+    out.val[2] = vorrq_u8(vshlq_n_u8(in.val[2], 6), in.val[3]);
+    vst3q_u8(dst, out);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+    ++femu_crypto_decoded_blocks;
+#endif
+  }
+  return true;
+}
+#endif
+
 femu_crypto_err_t femu_base64url_encode(femu_slice_t raw,
                                         femu_arena_t *arena,
                                         femu_slice_t *out_b64) {
@@ -184,6 +306,10 @@ femu_crypto_err_t femu_base64url_encode(femu_slice_t raw,
   }
 
   size_t i = 0U, o = 0U;
+#ifdef FEMU_ARM_BASE64
+  i = encode_blocks(raw, dst, (const uint8_t *)"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+  o = i / 3U * 4U;
+#endif
   while (raw.len - i >= 3U) {
     uint32_t bits = ((uint32_t)raw.ptr[i] << 16U) |
                     ((uint32_t)raw.ptr[i + 1U] << 8U) |
@@ -233,6 +359,10 @@ femu_crypto_err_t femu_base64url_decode_ex(femu_slice_t b64,
   }
 
   size_t i = 0U, o = 0U;
+#ifdef FEMU_ARM_BASE64
+  if (!decode_blocks(b64.ptr, b64.len, dst, true, &i)) return FEMU_CRYPTO_ERR_INVALID_BASE64;
+  o = i / 4U * 3U;
+#endif
   while (b64.len - i >= 4U) {
     uint8_t s0 = FemuCrypto_b64url_decode_byte(b64.ptr[i]);
     uint8_t s1 = FemuCrypto_b64url_decode_byte(b64.ptr[i + 1U]);
@@ -279,28 +409,6 @@ femu_crypto_err_t femu_base64url_decode_ex(femu_slice_t b64,
   return FEMU_CRYPTO_OK;
 }
 
-/* CBMC compares both tables with the extracted F* functions for every input. */
-static const uint8_t b64std_alphabet[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-static const uint8_t b64std_inverse[256] = {
-  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,  62, 255, 255, 255,  63,
-   52,  53,  54,  55,  56,  57,  58,  59,  60,  61, 255, 255, 255, 255, 255, 255,
-  255,   0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,
-   15,  16,  17,  18,  19,  20,  21,  22,  23,  24,  25, 255, 255, 255, 255, 255,
-  255,  26,  27,  28,  29,  30,  31,  32,  33,  34,  35,  36,  37,  38,  39,  40,
-   41,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51, 255, 255, 255, 255, 255,
-  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-  255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-};
-
 femu_crypto_err_t femu_base64_std_encode(femu_slice_t raw,
                                          femu_arena_t *arena,
                                          femu_slice_t *out_b64) {
@@ -322,6 +430,10 @@ femu_crypto_err_t femu_base64_std_encode(femu_slice_t raw,
   }
 
   size_t i = 0U, o = 0U;
+#ifdef FEMU_ARM_BASE64
+  i = encode_blocks(raw, dst, b64std_alphabet);
+  o = i / 3U * 4U;
+#endif
   while (raw.len - i >= 3U) {
     uint32_t bits = ((uint32_t)raw.ptr[i] << 16U) |
                     ((uint32_t)raw.ptr[i + 1U] << 8U) |
@@ -384,6 +496,10 @@ femu_crypto_err_t femu_base64_std_decode(femu_slice_t b64,
 
   size_t full_limit = pad == 0U ? b64.len : (b64.len - 4U);
   size_t i = 0U, o = 0U;
+#ifdef FEMU_ARM_BASE64
+  if (!decode_blocks(b64.ptr, full_limit, dst, false, &i)) return FEMU_CRYPTO_ERR_INVALID_BASE64;
+  o = i / 4U * 3U;
+#endif
   while (i < full_limit) {
     uint8_t s0 = b64std_inverse[b64.ptr[i]];
     uint8_t s1 = b64std_inverse[b64.ptr[i + 1U]];
