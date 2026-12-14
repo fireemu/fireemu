@@ -2143,9 +2143,9 @@ static bool expand_replacement(re2_dyn_buf_t *out,
   return true;
 }
 
-bool femu_re2_find(const femu_re2_prog_t *prog, femu_slice_t text,
-                   femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U]) {
-  if (!prog || !groups || prog->num_groups > FEMU_RE2_MAX_GROUPS) return false;
+bool femu_re2_find_from(const femu_re2_prog_t *prog, femu_slice_t text, size_t start_byte,
+                        femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U]) {
+  if (!prog || !groups || prog->num_groups > FEMU_RE2_MAX_GROUPS || start_byte > text.len) return false;
   uint32_t *cps = NULL;
   size_t *offs = NULL;
   size_t cp_len = 0U;
@@ -2163,6 +2163,7 @@ bool femu_re2_find(const femu_re2_prog_t *prog, femu_slice_t text,
   bool found = false;
   uint32_t gen = 1U;
   for (size_t i = 0; i <= cp_len; i++) {
+    if (offs[i] < start_byte) continue;
     int32_t caps[FEMU_RE2_MAX_CAPTURE_SLOTS];
     for (uint32_t k = 0; k < num_slots; k++) caps[k] = -1;
     size_t end = i;
@@ -2180,6 +2181,11 @@ bool femu_re2_find(const femu_re2_prog_t *prog, femu_slice_t text,
   free(offs);
   free(cps);
   return found;
+}
+
+bool femu_re2_find(const femu_re2_prog_t *prog, femu_slice_t text,
+                   femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U]) {
+  return femu_re2_find_from(prog, text, 0U, groups);
 }
 
 femu_re2_err_t femu_re2_replace_all(const femu_re2_prog_t *prog,

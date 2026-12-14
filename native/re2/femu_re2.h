@@ -193,6 +193,10 @@ femu_re2_err_t femu_re2_is_full_match(const femu_re2_prog_t *prog,
 bool femu_re2_find(const femu_re2_prog_t *prog, femu_slice_t text,
                    femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U]);
 
+/* First match at or after start_byte while keeping full-text anchor context. */
+bool femu_re2_find_from(const femu_re2_prog_t *prog, femu_slice_t text, size_t start_byte,
+                        femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U]);
+
 /* Replace all non-overlapping matches expanding `$0..$9` and `$$` (`string.replace(re, sub)`) */
 femu_re2_err_t femu_re2_replace_all(const femu_re2_prog_t *prog,
                                     femu_slice_t text,
