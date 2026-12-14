@@ -3532,6 +3532,7 @@ static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *pat
   femu_fs_sf_mode_t modes[6];
   fsa_override_t **slot = fsa_override_slot(c->a, f, path), *patch = NULL;
   char duration[16] = "";
+  bool after_ancestor = false;
   if (index) {
     bool ancestor;
     before = fsa_modes(f, path, &ancestor);
@@ -3544,11 +3545,23 @@ static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *pat
     if (!patch) return fsa_error(&c->r, "INTERNAL", "Out of memory");
     if (!enable) {
       fsa_fields_t base = *f;
-      const fsa_configured_t *file = fsa_configured_of(c->a, f->database);
-      base.set.override_count = file && !fsa_listed(c->a->dropped, c->a->dropped_count, f->project, f->database, NULL)
-                                    ? file->override_count : 0;
-      base.set.overrides = file ? file->overrides : NULL;
-      after = fsa_modes(&base, path, &ancestor);
+      femu_fs_field_override_t *kept = NULL;
+      size_t kept_count = 0U;
+      if (f->set.override_count > 0U) {
+        kept = femu_arena_alloc(c->arena, f->set.override_count * sizeof(*kept));
+        if (!kept) {
+          fsa_override_free(patch);
+          return fsa_error(&c->r, "INTERNAL", "Out of memory");
+        }
+        for (size_t i = 0U; i < f->set.override_count; ++i) {
+          const femu_fs_field_override_t *v = &f->set.overrides[i];
+          if (fsa_eq(v->collection_group, f->group) && strcmp(v->field, path) == 0) continue;
+          kept[kept_count++] = *v;
+        }
+      }
+      base.set.overrides = kept;
+      base.set.override_count = kept_count;
+      after = fsa_modes(&base, path, &after_ancestor);
     }
   } else if (enable) {
     if (fsa_eq("__name__", field)) return fsa_error(&c->r, "INVALID_ARGUMENT", "__name__ is the document name and can never hold a timestamp");
@@ -3595,7 +3608,7 @@ static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *pat
       op.progress_at = b.len;
       femu_sbuf_puts(&b, "},\"done\":true,\"response\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.Field\",\"name\":");
       fsa_field_name(&b, f, path, false);
-      if (index) fsa_index_config(&b, f, path, after, false, NULL);
+      if (index) fsa_index_config(&b, f, path, after, after_ancestor, NULL);
       else if (enable) fsa_ttl_json(&b, duration, true);
     } else femu_sbuf_puts(&b, ",\"state\":\"INITIALIZING\"");
     femu_sbuf_puts(&b, "}}");

@@ -2372,6 +2372,7 @@ static int cmd_up(int argc, char **argv) {
   srv.services.auth_log_action_codes_active = srv.services.profile.auth_log_action_codes && !log_quiet;
   srv.services.rules_denial_log_active = srv.services.profile.rules_denial_log && !log_quiet;
   if (owned.has_config) {
+    srv.ttl_sweep_interval_seconds = owned.config.ttl_sweep_seconds;
     srv.non_loopback_control_auth = owned.config.allow_non_loopback_hosts;
     if (!femu_host_policy_clone(&srv.host_policy, &owned.config.host_policy)) {
       if (destination.parent >= 0) (void)close(destination.parent);
@@ -2416,7 +2417,8 @@ static int cmd_up(int argc, char **argv) {
       }
     }
   }
-  if (write_indexes && !write_missing_indexes(&srv, write_indexes, log_quiet) && !rc) rc = 1;
+  int exit_rc = rc;
+  if (write_indexes && !write_missing_indexes(&srv, write_indexes, log_quiet) && !exit_rc) exit_rc = 1;
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
     destination.sections = 0U;
@@ -2431,14 +2433,14 @@ static int cmd_up(int argc, char **argv) {
     if (error) {
       fprintf(stderr, "femu_cli up: cannot export emulator data to '%s': %s%s%s\n", export_dir, error,
               errno ? ": " : "", errno ? strerror(errno) : "");
-      rc = 1;
+      exit_rc = 1;
     }
   }
   if (destination.parent >= 0) (void)close(destination.parent);
   femu_server_destroy(&srv);
   free(appcheck_config);
   up_owned_free(&owned);
-  return rc;
+  return exit_rc;
 }
 
 /* The npm snapshot helper reads only the specified file, including Firebase deployment documents. */

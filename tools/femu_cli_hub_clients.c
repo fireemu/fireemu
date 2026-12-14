@@ -330,6 +330,12 @@ static int connect_loopback(const char *url, uint64_t connect_deadline_ms, bool 
     if (!sockaddr_is_loopback(ai->ai_addr, ai->ai_addrlen)) continue;
     int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (s < 0) continue;
+#ifdef SO_NOSIGPIPE
+    {
+      int one = 1;
+      (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
     int flags = fcntl(s, F_GETFL, 0);
     if (flags >= 0) (void)fcntl(s, F_SETFL, flags | O_NONBLOCK);
     int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
@@ -440,7 +446,11 @@ static int request(client_t *c, const char *url, const char *token, const char *
       *err_msg = timed_out ? "timed out" : strerror(errno);
       return timed_out ? 1 : 2;
     }
+#ifdef MSG_NOSIGNAL
+    ssize_t w = send(fd, req_buf + sent, req_len - sent, MSG_NOSIGNAL);
+#else
     ssize_t w = send(fd, req_buf + sent, req_len - sent, 0);
+#endif
     if (w < 0) {
       if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       close(fd);
@@ -499,6 +509,8 @@ static int request(client_t *c, const char *url, const char *token, const char *
   }
   c->status = strtol(sp + 1, NULL, 10);
   bool chunked = false;
+  bool has_content_length = false;
+  size_t content_length = 0U;
   for (const char *h = raw; h < sep;) {
     const char *eol = strstr(h, "\r\n");
     if (!eol || eol > sep) break;
@@ -509,6 +521,27 @@ static int request(client_t *c, const char *url, const char *token, const char *
           break;
         }
       }
+    } else if ((size_t)(eol - h) >= 15U && strncasecmp(h, "content-length:", 15U) == 0) {
+      const char *v = h + 15U;
+      while (v < eol && (*v == ' ' || *v == '\t')) v++;
+      char clbuf[32];
+      size_t cln = 0U;
+      while (v < eol && *v != ' ' && *v != '\t' && cln + 1U < sizeof(clbuf)) clbuf[cln++] = *v++;
+      clbuf[cln] = '\0';
+      char *endp = NULL;
+      unsigned long long parsed = strtoull(clbuf, &endp, 10);
+      if (cln == 0U || endp == clbuf || *endp != '\0' || parsed > (unsigned long long)SIZE_MAX) {
+        free(raw);
+        *err_msg = "malformed Content-Length header";
+        return 2;
+      }
+      if (has_content_length && content_length != (size_t)parsed) {
+        free(raw);
+        *err_msg = "conflicting Content-Length headers";
+        return 2;
+      }
+      has_content_length = true;
+      content_length = (size_t)parsed;
     }
     h = eol + 2;
   }
@@ -517,6 +550,10 @@ static int request(client_t *c, const char *url, const char *token, const char *
   bool ok = false;
   if (chunked) {
     ok = decode_chunked_body(c, body_ptr, resp_body_len);
+  } else if (has_content_length && resp_body_len != content_length) {
+    free(raw);
+    *err_msg = "truncated or mismatched HTTP response body";
+    return 2;
   } else if (femu_hub_response_fits(0U, resp_body_len)) {
     memcpy(c->response, body_ptr, resp_body_len);
     c->length = resp_body_len;
