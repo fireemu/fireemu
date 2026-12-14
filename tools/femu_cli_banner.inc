@@ -1,4 +1,4 @@
-/* Startup diagnostics follow fireemu 0.79.3. The CLI reports the same compatibility version. */
+/* Startup diagnostics follow fireemu 0.79.4. The CLI reports the same compatibility version. */
 #include "femu_cli_banner_policy.h"
 #include "femu_hosting.h"
 #include "femu_functions_discovery.h"
@@ -182,7 +182,7 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
     printf("  id tokens:        RS256 (kid %s)   JWKS: http://%s/.well-known/jwks.json\n", s->services.auth_session_kid, addr);
     puts("  note: the Firebase Admin SDK verifies only unsigned tokens while FIREBASE_AUTH_EMULATOR_HOST is set; keep auth.idTokenSigning = \"unsigned-emulator\" when the Admin SDK calls verifyIdToken");
   }
-  printf("fireemu %s (v0.79.3)\n", verb);
+  printf("fireemu %s (v0.79.4)\n", verb);
   banner_origin(o, config, firebase);
   if (only->given && !only->hosting) puts("  hosting:          not selected by --only (nothing is bound)");
   else if (!s->hosting) puts("  hosting:          not configured (hosting.public in firebase.json)");

@@ -2807,7 +2807,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json	1	Authorization	Bearer owner	{"zz":{".value":null}}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"zz":{".value":null}}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	D	1	0	1	1	32	768	10485760
@@ -2815,7 +2815,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json	1	Authorization	Bearer owner	{"zz":{".value":null}}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"zz":{".value":null}}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	0	0	0	0	32	768	10485760

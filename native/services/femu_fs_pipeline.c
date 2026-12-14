@@ -1,6 +1,7 @@
 #include "femu_fs_pipeline.h"
 #include "femu_pipeline_pal.h"
 #include "femu_re2.h"
+#include "femu_rtdb_json.h"
 
 #ifdef FEMU_HAVE_ICU
 #include <unicode/ubrk.h>
@@ -58,6 +59,17 @@ typedef femu_pipeline_env_t Env;
 static Error invalid(const Env *env, const char *message) {
   if (env->detail) *env->detail = message;
   return INVALID;
+}
+
+/* The shared formatter chooses the shortest round-tripping digits, including even ties and the nearest two digits for subnormals. */
+static Error int_argument(const Env *env, Value arg) {
+  if (arg.kind != FEMU_VAL_DOUBLE || !isfinite(arg.u.double_val)) return FEMU_SVC_OK;
+  char text[FEMU_RTDB_JAVA_DOUBLE_MAX_BYTES];
+  if (!femu_rtdb_java_double(arg.u.double_val, text)) return OOM;
+  char *message = femu_arena_alloc(env->arena, 80);
+  if (!message) return OOM;
+  snprintf(message, 80, "Cannot coerce Float64 (%s) to Int64", text);
+  return invalid(env, message);
 }
 
 static Error invalid_suffix(const Env *env, const char *prefix, femu_slice_t suffix) {
@@ -1198,6 +1210,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   if ((n == 2 || n == 3) && a.kind == FEMU_VAL_ARRAY && (is(op, "array_slice") ||
       (n == 2 && (is(op, "array_first_n") || is(op, "array_last_n"))))) {
     TRY(eval(env, row, at(args, 1), depth + 1, &b, missing));
+    TRY(int_argument(env, b));
     if (b.kind != FEMU_VAL_INT64) return INVALID;
     size_t count = a.u.array_val.count;
     int64_t start = 0, take = INT64_MAX;
@@ -1207,6 +1220,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
       if (n == 3) {
         Value len;
         TRY(eval(env, row, at(args, 2), depth + 1, &len, missing));
+        TRY(int_argument(env, len));
         if (len.kind != FEMU_VAL_INT64) return INVALID;
         take = len.u.int64_val;
       }
@@ -1281,6 +1295,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     if (n == 3) TRY(eval(env, row, at(args, 2), depth + 1, &c, missing));
     *missing = false;
     if (a.kind == FEMU_VAL_NULL || b.kind == FEMU_VAL_NULL || c.kind == FEMU_VAL_NULL) return FEMU_SVC_OK;
+    if (is(op, "timestamp_add") || is(op, "timestamp_subtract")) TRY(int_argument(env, c));
     if (shift) return time_math(op, a, b, c, out);
     if (a.kind != FEMU_VAL_TIMESTAMP || b.kind != FEMU_VAL_STRING || c.kind != FEMU_VAL_STRING) return INVALID;
     return calendar(env, is(op, "timestamp_extract"), a.u.timestamp_val, b.u.slice_val, c.u.slice_val, out);
@@ -1289,6 +1304,8 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     Value len = integer(INT64_MAX);
     TRY(eval(env, row, at(args, 1), depth + 1, &b, missing));
     if (n == 3) TRY(eval(env, row, at(args, 2), depth + 1, &len, missing));
+    TRY(int_argument(env, b));
+    TRY(int_argument(env, len));
     if (b.kind != FEMU_VAL_INT64 || len.kind != FEMU_VAL_INT64) return INVALID;
     if (len.u.int64_val < 0) return invalid(env, "substring(...) length must be non-negative");
     femu_slice_t x = a.u.slice_val;
@@ -1312,9 +1329,15 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   else if (n == 1 && is(op, "is_absent")) *out = boolean(absent);
   else if (n == 1 && is(op, "is_null")) *out = boolean(!absent && a.kind == FEMU_VAL_NULL);
   else if (absent && n != 2) *missing = true;
-  else if (n == 1) return unary_value(env, op, a, out, missing);
+  else if (n == 1) {
+    if (is(op, "unix_seconds_to_timestamp") || is(op, "unix_millis_to_timestamp") || is(op, "unix_micros_to_timestamp"))
+      TRY(int_argument(env, a));
+    return unary_value(env, op, a, out, missing);
+  }
   else if (n == 2) {
     TRY(eval(env, row, at(args, 1), depth + 1, &b, missing));
+    if (is(op, "round") || (a.kind == FEMU_VAL_ARRAY && (is(op, "maximum_n") || is(op, "minimum_n"))))
+      TRY(int_argument(env, b));
     return binary_value(env, op, a, absent, b, out, missing);
   } else return UNSUPPORTED;
   return FEMU_SVC_OK;

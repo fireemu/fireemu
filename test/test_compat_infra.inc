@@ -1215,10 +1215,10 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   static char out[8192], errout[8192];
   static const char *const k_version[] = {"femu_cli", "--version", NULL};
   CHECK(ci_run_cli(k_version, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "fireemu 0.79.3\n") == 0 && errout[0] == '\0');
+  CHECK(strcmp(out, "fireemu 0.79.4\n") == 0 && errout[0] == '\0');
   static const char *const k_short[] = {"femu_cli", "-V", NULL};
   CHECK(ci_run_cli(k_short, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "fireemu 0.79.3\n") == 0);
+  CHECK(strcmp(out, "fireemu 0.79.4\n") == 0);
   static const char *const k_extra[] = {"femu_cli", "--version", "x", NULL};
   CHECK(ci_run_cli(k_extra, out, sizeof(out), errout, sizeof(errout)) == 2);
   CHECK(out[0] == '\0' && strcmp(errout, "error: usage: fireemu --version\n") == 0);
@@ -1238,6 +1238,22 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   snprintf(want, sizeof(want), "error: %s: unknown profile \"lenient\"\n", bad);
   CHECK(out[0] == '\0' && strcmp(errout, want) == 0);
 
+  char manifest[160], data[160], ns[192];
+  snprintf(manifest, sizeof(manifest), "%s/firebase-export-metadata.json", dir);
+  snprintf(data, sizeof(data), "%s/database_export", dir);
+  snprintf(ns, sizeof(ns), "%s/demo-t.json", data);
+  CHECK(mkdir(data, 0700) == 0);
+  fp = fopen(manifest, "wb");
+  CHECK(fp && fputs("{\"version\":\"1\",\"database\":{\"path\":\"database_export\"}}", fp) >= 0 && fclose(fp) == 0);
+  fp = fopen(ns, "wb");
+  CHECK(fp && fputs("{\".value\":null}", fp) >= 0 && fclose(fp) == 0);
+  const char *const invalid_import[] = {"femu_cli", "up", "--only", "database", "--database-port", "0",
+                                        "--project", "demo-t", "--import", dir, "--ready-file", ready, NULL};
+  CHECK(ci_run_cli(invalid_import, out, sizeof(out), errout, sizeof(errout)) == 1);
+  snprintf(want, sizeof(want), "error: --import %s: database: %s: Invalid data; couldn't parse JSON object, array, or value.\n", dir, ns);
+  CHECK(unlink(ns) == 0 && unlink(manifest) == 0 && rmdir(data) == 0);
+  CHECK(access(ready, F_OK) != 0 && strcmp(errout, want) == 0);
+
   /* A rules source that does not compile stops the start too. */
   fp = fopen(rules, "wb");
   CHECK(fp != NULL && fputs("rules_version = '2';\nservice cloud.firestore { nope", fp) >= 0 && fclose(fp) == 0);
@@ -1255,7 +1271,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(fp != NULL && fputs("rules_version = '2';\nservice cloud.firestore { match /{d=**} { allow read; } }\n", fp) >= 0 &&
         fclose(fp) == 0);
   CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strstr(out, "fireemu up (v0.79.3)\n  config:           ") == out);
+  CHECK(strstr(out, "fireemu up (v0.79.4)\n  config:           ") == out);
   CHECK(strstr(out, "  firestore rules:  enforced from ") && strstr(out, rules));
   char banner[256];
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
@@ -1273,7 +1289,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   const char *const failed_start[] = {"femu_cli", "up", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--ui-port", "0",
                                       "--ready-file", "/dev/null/ready", "--owner-stdin", NULL};
   CHECK(ci_run_cli(failed_start, out, sizeof(out), errout, sizeof(errout)) == 1);
-  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && strstr(out, "fireemu up (v0.79.3)") == out);
+  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && strstr(out, "fireemu up (v0.79.4)") == out);
   const char *const failed_ready[] = {"./build/femu_cli", "exec", "--only", "auth", "--auth-port", "0", "--hub-port", "0",
                                       "--ready-file", "/dev/null/ready", "--", "echo", "child", NULL};
   CHECK(ci_run_cli(failed_ready, out, sizeof(out), errout, sizeof(errout)) == 1);

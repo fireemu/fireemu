@@ -10,6 +10,7 @@ import firestore_enterprise_transform as transform
 parser = argparse.ArgumentParser(description="Compare Enterprise REST pipeline behavior with the Rust reference.")
 parser.add_argument("native", type=pathlib.Path)
 parser.add_argument("reference", type=pathlib.Path)
+parser.add_argument("--double-only", action="store_true")
 parser.add_argument("--offset-only", action="store_true")
 parser.add_argument("--remove-only", action="store_true")
 parser.add_argument("--sort-name-only", action="store_true")
@@ -56,6 +57,16 @@ def case(binary, profile):
                 assert code == 200, (binary, code)
             collection={'name':'collection','args':[{'referenceValue':'/items'}]}
             def run(stage): return request(host,'POST',path+':executePipeline',{'structuredPipeline':{'pipeline':{'stages':[collection]+stage}}})
+            if cli_args.double_only:
+                results = {}
+                for d in (.007814407348632812, -.007814407348632812, 1000000.0004882812,
+                          -1000000.0004882812, 1000000000000000.25, 5e-324, 2.**-24, 1e7, 2., -0.):
+                    args = [{"stringValue": "abc"}, {"doubleValue": d}]
+                    fn = {"functionValue": {"name": "substring", "args": args}}
+                    status, body = run([{"name": "select", "args": [{"mapValue": {"fields": {"x": fn}}}]}])
+                    assert status in (400, 501) and "Cannot coerce Float64" in str(body), (d, status, body)
+                    results[str(d)] = body
+                return results
             if cli_args.transform_only:
                 def patch(name, fields):
                     assert request(host, "PATCH", path + "/items/" + name, {"fields": fields})[0] == 200

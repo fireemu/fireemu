@@ -20939,6 +20939,19 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_select(void) {
       CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", &body) == 200U);
       CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/b", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}", &body) == 200U);
     }
+    if (rows == 0U) {
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/probe/a", "", "owner", "{\"fields\":{}}", &body) == 200U);
+      for (int strict = 1; strict >= 0; --strict) {
+        femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+        svc.profile.firestore_enterprise = true;
+        CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner",
+                      "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/probe\"}]},"
+                      "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"substring\","
+                      "\"args\":[{\"stringValue\":\"a\"},{\"doubleValue\":10000000.0}]}}}}}]}]}}}", &body) == (strict ? 501U : 400U));
+        CHECK(fsc_has(body, "Cannot coerce Float64 (1.0E7) to Int64"));
+        CHECK(fsc_has(body, "not observed locally") == (strict != 0));
+      }
+    }
     const char *alias = strcmp(select, "Alias") == 0 ? "renamed" : "v";
     const char *source = strcmp(select, "Missing") == 0 ? "absent" : "v";
     char selected[256], request[1024];

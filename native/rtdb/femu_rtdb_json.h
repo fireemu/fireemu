@@ -158,10 +158,7 @@ typedef enum {
 
 /* A write body as the REST surface reads it (rest.rs `parse_body`, `body`). */
 typedef struct {
-  /* The value to write, NULL when the body is refused. The emulator profile reads a body that repeats a key, mixes
-   * `.value` or `.sv` with other members or holds a null `.value` as the official emulator does; the strict profile
-   * does so for the first two kinds only, and refuses a value holding a lone surrogate escape, which the emulator
-   * profile reads as `?`. */
+  /* Both profiles apply official member order and reject lone null .value. Strict also rejects lone surrogates. */
   const femu_rtdb_json_t *json;
   /* POST: every member the official emulator read, replaced ones included, when that is more than `json`; NULL
    * otherwise. Check it with femu_rtdb_body_push_fits as well. */

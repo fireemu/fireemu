@@ -1007,8 +1007,11 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     err = femu_pipeline_transform(&env, stages, &docs, &count, &derived);
     if (detail && err == FEMU_SVC_ERR_UNIMPLEMENTED)
       return fs_pipeline_error(svc, arena, femu_slice_from_cstr(detail), femu_slice_from_cstr(""), true, NULL, status, reason, ct, out);
-    if (detail && err == FEMU_SVC_ERR_INVALID_ARGUMENT)
-      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(detail), femu_slice_from_cstr(""), false, status, reason, ct, out);
+    if (detail && err == FEMU_SVC_ERR_INVALID_ARGUMENT) {
+      static const char coercion[] = "Cannot coerce Float64 (";
+      bool unobserved = strncmp(detail, coercion, sizeof(coercion) - 1) == 0;
+      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(detail), femu_slice_from_cstr(""), unobserved, status, reason, ct, out);
+    }
     if (err == FEMU_SVC_ERR_FAILED_PRECONDITION) {
       svc->fs_err_detail_code = err;
       svc->fs_err_detail = "FS_TEXT_INDEX: a READY collection text index is required";

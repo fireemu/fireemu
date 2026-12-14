@@ -1453,7 +1453,7 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
     femu_rtdb_tree_destroy(&before);
   }
   if (err != FEMU_RTDB_OK) {
-    answer_write_refusal(call, err, body);
+    answer_write_refusal(call, err, NULL);
     return;
   }
   femu_rtdb_json_t text, object;

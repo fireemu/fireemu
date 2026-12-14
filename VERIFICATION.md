@@ -2,6 +2,12 @@
 
 `fireemu-fstar` uses a **layered formal verification architecture** modeled after `pulsec`: critical wire scanners, encoding format specifications, SIMD/bit-level models, and C11 memory/arithmetic kernels carry machine-checked proofs, while composite C glue code is validated via bounded model checking, combinatorial suites, mutation testing, and differential testing against Rust `fireemu`. Every guarantee and Trusted Computing Base (TCB) boundary is stated explicitly below without overclaiming.
 
+## Fireemu 0.79.4 compatibility
+
+The Pipeline integer refusal uses the RTDB Java double formatter. PAL verifies its plain notation range and layout length. The choice of round-tripping digits relies on the C library and is checked against the pinned Rust function with `make diff-pipeline-double`. Set `PIPELINE_DOUBLE_ARGS="--seed 794 --count 300000"` to reproduce the default random sample. With `FEMU_FIREEMU_REFERENCE` set, `make diff-test` also compares the Enterprise REST response and RTDB startup, writes, rules and HTTP/1 body errors against the executable.
+
+PAL proves that each adjacent-pair union round strictly reduces its width. CBMC checks the pair indices and final tail. Sorting, recursive JSON merging, arena allocation and the network adapter remain outside these proofs. The 20,000-member test bounds arena use at 32 MiB. RtdbPreparation models authorization before rules compilation and successful preparation before publication. The model abstracts the synchronous server and makes no scheduling or latency guarantee.
+
 ## Windows portability boundary
 
 `make test-win32-poll` exercises all 18 rows of the PICT table for descriptor type, interest and observed state. PAL and CBMC check the local pipe readiness decision in `native/os/femu_win32_poll_policy.h`, including precedence on simultaneous flags. The Win32Child TLC model checks that the modeled supervisor assigns its job before starting a child and leaves no owned handles or descendants after release. This abstract model assumes successful job cleanup. The Win32 API calls, pipe sampling, CRT descriptor mapping, command-line quoting, filesystem permissions and the correspondence between the model and the adapter remain trusted. Cross-compilation checks the ABI declarations and linking. Windows runtime behavior needs separate testing.

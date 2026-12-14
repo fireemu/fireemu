@@ -483,6 +483,7 @@ harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_count_digits 0 "-
 harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_table_lookup 1 "-Inative/rtdb" "--unwind 6"
 harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_utf8_units 0 "-Inative/rtdb" "--unwind 7"
 # Realtime Database JSON: the layout of Java's Double.toString against its length kernel, the malformed length of the body decoding.
+harness verification/cbmc/verify_rtdb_json.c proof_rtdb_union_width 0 "" "--unwind 2"
 harness verification/cbmc/verify_rtdb_json.c proof_rtdb_java_double_layout 0 "" "--unwind 34"
 harness verification/cbmc/verify_rtdb_json.c proof_rtdb_body_malformed_len 0 "" "--unwind 7"
 # Realtime Database REST: the namespace a request addresses (the tenant boundary), percent escapes, JSONP callbacks.

@@ -897,6 +897,8 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   size_t body_offset = hdr_end + 4U;
   size_t want_body = (size_t)content_length;
   if (buf.len - body_offset < want_body) {
+    /* Streaming limits count received bytes, even for an incomplete Content-Length body. */
+    if (max_body_bytes == SIZE_MAX) out_req->body = femu_slice_from_bytes(buf.ptr + body_offset, buf.len - body_offset);
     return FEMU_WIRE_NEED_MORE;
   }
 

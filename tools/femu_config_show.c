@@ -1283,7 +1283,7 @@ static bool print_manifest(femu_arena_t *arena, const femu_profile_t *profile) {
     }
     printf("\n    }");
   }
-  printf("\n  ],\n  \"productionExact\": %s,\n  \"profile\": \"%s\",\n  \"version\": \"0.79.3\"\n}\n",
+  printf("\n  ],\n  \"productionExact\": %s,\n  \"profile\": \"%s\",\n  \"version\": \"0.79.4\"\n}\n",
          profile->production_exact ? "true" : "false", femu_profile_name(profile->kind));
   return true;
 }

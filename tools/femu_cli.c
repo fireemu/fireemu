@@ -2300,7 +2300,7 @@ static int cmd_up(int argc, char **argv) {
     if (destination.parent >= 0) (void)close(destination.parent);
     if (srv.refused_function_count) {
       fprintf(stderr, "error: the Functions codebase \"default\": functions.isolation \"function\" starts one runner process per function, and this codebase serves %" PRIu64 " (the limit is 64); set functions.isolation to \"codebase\" (the default) to serve this codebase from one process\n", srv.refused_function_count);
-    } else {
+    } else if (!suite.diagnosed) {
       fprintf(stderr, "femu_cli up: failed to initialize server\n");
     }
     free(appcheck_config);
@@ -2443,7 +2443,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "error: usage: fireemu --version\n");
       return 2;
     }
-    puts("fireemu 0.79.3");
+    puts("fireemu 0.79.4");
     return 0;
   }
   if (argc >= 2 && (strcmp(argv[1], "env") == 0 || strcmp(argv[1], "clock") == 0 ||

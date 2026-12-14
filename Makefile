@@ -443,8 +443,22 @@ conformance-proto-grpc: build/femu_cli
 diff-proto-conformance: build/femu_cli
 	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- proto-conformance ./build/femu_cli $(PROTO_ARGS)
 
-diff-test: build/femu_cli
+diff-test: build/femu_cli diff-pipeline-double $(if $(FEMU_FIREEMU_REFERENCE),diff-rtdb-0794 diff-pipeline-refusals)
 	sh scripts/run-diff-test.sh
+
+.PHONY: diff-pipeline-double diff-rtdb-0794 diff-pipeline-refusals
+diff-pipeline-refusals: build/femu_cli
+	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" --double-only
+
+build/pipeline-double: tools/conformance-oracle/src/pipeline_double.rs
+	@mkdir -p build
+	rustc --edition=2021 -O $< -o $@
+
+diff-pipeline-double: build/femu_cli build/pipeline-double
+	python3 -B test/differential/pipeline_double.py build/femu_cli build/pipeline-double $(PIPELINE_DOUBLE_ARGS)
+
+diff-rtdb-0794: build/femu_cli
+	python3 -B test/differential/rtdb_0794.py "$(FEMU_FIREEMU_REFERENCE)" build/femu_cli
 
 .PHONY: diff-cel-fuzz
 # Firestore value order on generated and nudged values, against the reference's canonical_cmp.

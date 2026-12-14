@@ -219,6 +219,11 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_atomicity(void) {
     CHECK(rt5_do(db, "PUT", "/.json", RT5_OWNER, RT6_SEED) == 200U);
     char before[2048], after[2048];
     rt6_snapshot(db, before, sizeof(before));
+    CHECK(rt5_refused(rt5_do(db, "POST", "/.json", RT5_OWNER, "{\"a.b\":1}"), 400U,
+                      "Invalid data; couldn't parse JSON object, array, or value."));
+    CHECK(rt5_do(db, "PUT", "/.json", RT5_OWNER, "{\".value\":null}") == 400U);
+    rt6_snapshot(db, after, sizeof(after));
+    CHECK(strcmp(before, after) == 0);
     for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
       CHECK(rt5_refused(rt5_do(db, "PATCH", "/.json", RT5_OWNER, k_refused[i].body), 400U, k_refused[i].message));
       rt6_snapshot(db, after, sizeof(after));
