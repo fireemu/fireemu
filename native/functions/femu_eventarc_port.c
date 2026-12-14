@@ -333,10 +333,14 @@ static femu_product_verdict_t handle_strict(femu_server_t *srv, femu_ea_port_ctx
     return v;
   }
   bool convert_oom = false;
+  bool convert_err = false;
   for (size_t i = 0U; i < outcome.event_count; i++) {
     femu_json_val_t ev_val;
-    if (femu_json_parse_preserve_number_kinds(femu_slice_from_cstr(outcome.events_json[i]), &arena, &ev_val) != FEMU_JSON_OK) {
-      convert_oom = true;
+    femu_json_err_t pst = femu_json_parse_preserve_number_kinds(
+        femu_slice_from_cstr(outcome.events_json[i]), &arena, &ev_val);
+    if (pst != FEMU_JSON_OK) {
+      if (pst == FEMU_JSON_ERR_OOM) convert_oom = true;
+      else convert_err = true;
       break;
     }
     char err[256];
@@ -344,17 +348,18 @@ static femu_product_verdict_t handle_strict(femu_server_t *srv, femu_ea_port_ctx
     if (femu_ea_convert(&ev_val, true, &pub[pub_count], &oom, err, sizeof(err))) {
       pub_count++;
     } else {
-      convert_oom = true;
+      if (oom) convert_oom = true;
+      else convert_err = true;
       break;
     }
   }
   femu_arena_destroy(&arena);
-  if (convert_oom) {
+  if (convert_oom || convert_err) {
     for (size_t i = 0U; i < pub_count; i++) femu_ea_published_event_free(&pub[i]);
     free(pub);
     femu_ea_strict_outcome_free(&outcome);
     femu_ea_strict_outcome_t err_o;
-    femu_ea_strict_failure(500U, "INTERNAL", "out of memory", &err_o);
+    femu_ea_strict_failure(500U, "INTERNAL", convert_oom ? "out of memory" : "failed to convert CloudEvent", &err_o);
     femu_product_verdict_t v = reply_strict_outcome(srv, conn, req, &err_o);
     femu_ea_strict_outcome_free(&err_o);
     return v;

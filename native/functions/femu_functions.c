@@ -2754,8 +2754,10 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       char event[257], channel[513];
       if (!jev || jev->kind != FEMU_JSON_STRING || jev->u.str_val.len == 0U ||
           jev->u.str_val.len >= sizeof(event) ||
+          memchr(jev->u.str_val.ptr, '\0', jev->u.str_val.len) != NULL ||
           !jch || jch->kind != FEMU_JSON_STRING || jch->u.str_val.len == 0U ||
           jch->u.str_val.len >= sizeof(channel) ||
+          memchr(jch->u.str_val.ptr, '\0', jch->u.str_val.len) != NULL ||
           !fn_jcopy_str(trig, "eventType", event, sizeof(event)) ||
           !fn_jcopy_str(trig, "channel", channel, sizeof(channel))) {
         fn_set_err(err_buf, err_cap, "invalid Eventarc trigger %s", def->name);

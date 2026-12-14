@@ -985,9 +985,9 @@ bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_publishe
     for (size_t i = 0U; i < extra->u.object_val.count; i++) {
       femu_slice_t name = extra->u.object_val.members[i].key;
       const femu_json_val_t *val = extra->u.object_val.members[i].value;
-      if (femu_slice_eq(name, femu_slice_from_cstr("time")) ||
-          femu_slice_eq(name, femu_slice_from_cstr("datacontenttype")) ||
-          femu_slice_eq(name, femu_slice_from_cstr("subject"))) {
+      if ((jtime && femu_slice_eq(name, femu_slice_from_cstr("time"))) ||
+          (jct && femu_slice_eq(name, femu_slice_from_cstr("datacontenttype"))) ||
+          (jsubj && femu_slice_eq(name, femu_slice_from_cstr("subject")))) {
         continue;
       }
       const femu_json_val_t *inner = NULL;
