@@ -16,10 +16,11 @@
 #include "femu_storage_xml.h"
 #include "femu_calendar_zone.h"
 #include "femu_tzdb_bundle.h"
+#include "femu_storage_disposition.h"
 
 static size_t unhex(const char *s, uint8_t *out) {
   size_t n = 0;
-  if (s[0] == '-') return 0;
+  if (s[0] == '-' || (s[0] == 'E' && (s[1] == ' ' || s[1] == '\0'))) return 0;
   for (; s[0] != '\0' && s[1] != '\0' && s[0] != ' '; s += 2) {
     unsigned v;
     if (sscanf(s, "%2x", &v) != 1) break;
@@ -61,8 +62,8 @@ static __int128 parse_i128(const char *s) {
 
 int main(int argc, char **argv) {
   if (argc != 2 || (strcmp(argv[1], "time") != 0 && strcmp(argv[1], "glob") != 0 && strcmp(argv[1], "xml") != 0 &&
-                    strcmp(argv[1], "tz") != 0)) {
-    fprintf(stderr, "usage: misc_driver time|glob|xml|tz\n");
+                    strcmp(argv[1], "tz") != 0 && strcmp(argv[1], "disposition") != 0)) {
+    fprintf(stderr, "usage: misc_driver time|glob|xml|tz|disposition\n");
     return 2;
   }
   static char line[1U << 16];
@@ -124,6 +125,28 @@ int main(int argc, char **argv) {
         long long t = strtoll(sp + 1, NULL, 10);
         printf("%lld", (long long)(line[0] == 'L' ? femu_calendar_local(&zone, t) : femu_calendar_utc(&zone, t)));
       }
+    } else if (line[0] == 'D' || line[0] == 'R') {
+      /* D <hex name>: the stored default. R <hex stored|-|E> <hex name>: the read header (- none stored, E an
+       * empty stored value). Hex out, - when empty. */
+      femu_arena_t arena;
+      if (!femu_arena_init(&arena, 4096U)) return 1;
+      femu_slice_t out = femu_slice_from_cstr("");
+      bool ok = true;
+      if (line[0] == 'D') {
+        size_t n = unhex(line + 2, a);
+        out = femu_storage_default_disposition(&arena, femu_slice_from_bytes(a, n));
+      } else {
+        size_t ns = unhex(line + 2, a);
+        const char *sp = strchr(line + 2, ' ');
+        size_t nn = sp == NULL ? 0 : unhex(sp + 1, b);
+        bool has_stored = line[2] != '-';
+        ok = femu_storage_read_disposition(&arena, has_stored, femu_slice_from_bytes(a, ns), femu_slice_from_bytes(b, nn),
+                                           &out);
+      }
+      if (!ok) printf("oom");
+      else if (out.len == 0U) putchar('-');
+      for (size_t i = 0; ok && i < out.len; i++) printf("%02x", out.ptr[i]);
+      femu_arena_destroy(&arena);
     } else if (line[0] == 'M') {
       size_t np = unhex(line + 2, a);
       const char *sp = strchr(line + 2, ' ');
