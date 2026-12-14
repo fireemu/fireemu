@@ -14,6 +14,8 @@
 #include "femu_clock.h"
 #include "femu_storage_glob.h"
 #include "femu_storage_xml.h"
+#include "femu_calendar_zone.h"
+#include "femu_tzdb_bundle.h"
 
 static size_t unhex(const char *s, uint8_t *out) {
   size_t n = 0;
@@ -58,8 +60,9 @@ static __int128 parse_i128(const char *s) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 2 || (strcmp(argv[1], "time") != 0 && strcmp(argv[1], "glob") != 0 && strcmp(argv[1], "xml") != 0)) {
-    fprintf(stderr, "usage: misc_driver time|glob|xml\n");
+  if (argc != 2 || (strcmp(argv[1], "time") != 0 && strcmp(argv[1], "glob") != 0 && strcmp(argv[1], "xml") != 0 &&
+                    strcmp(argv[1], "tz") != 0)) {
+    fprintf(stderr, "usage: misc_driver time|glob|xml|tz\n");
     return 2;
   }
   static char line[1U << 16];
@@ -97,6 +100,30 @@ int main(int argc, char **argv) {
       if (out.len == 0U) putchar('-');
       for (size_t i = 0; i < out.len; i++) printf("%02x", out.ptr[i]);
       femu_arena_destroy(&arena);
+    } else if (line[0] == 'N') {
+      /* N: the bundled release and every zone name. */
+      printf("%s", femu_tzdb_version);
+      for (size_t i = 0; i < femu_tzdb_zone_count(); i++) printf(" %s", femu_tzdb_zone_name(i));
+    } else if (line[0] == 'B') {
+      /* B <zone>: the bundled TZif bytes. */
+      const uint8_t *tzif = NULL;
+      size_t n = 0;
+      if (!femu_tzdb_lookup(line + 2, &tzif, &n)) printf("-");
+      for (size_t i = 0; i < n; i++) printf("%02x", tzif[i]);
+    } else if (line[0] == 'L' || line[0] == 'U') {
+      /* L <zone> <utc seconds>: local seconds. U <zone> <local seconds>: UTC seconds (earlier of a repeated time,
+       * a skipped time carried forward by the gap). */
+      char *sp = strchr(line + 2, ' ');
+      if (sp == NULL) return 2;
+      *sp = '\0';
+      femu_fn_schedule_t zone;
+      memset(&zone, 0, sizeof(zone));
+      if (!femu_calendar_zone_open(line + 2, &zone)) {
+        printf("nozone");
+      } else {
+        long long t = strtoll(sp + 1, NULL, 10);
+        printf("%lld", (long long)(line[0] == 'L' ? femu_calendar_local(&zone, t) : femu_calendar_utc(&zone, t)));
+      }
     } else if (line[0] == 'M') {
       size_t np = unhex(line + 2, a);
       const char *sp = strchr(line + 2, ' ');
@@ -111,6 +138,7 @@ int main(int argc, char **argv) {
       femu_arena_destroy(&arena);
     }
     putchar('\n');
+    fflush(stdout); /* compare_tz.py talks to the driver line by line through a pipe */
   }
   return 0;
 }

@@ -206,7 +206,7 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 
 # External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
 # paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
-.PHONY: conformance conformance-jwt diff-order-fuzz diff-btree-fuzz conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
+.PHONY: conformance conformance-jwt conformance-tz diff-order-fuzz diff-btree-fuzz conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
 conformance-oracle:
 	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
 
@@ -285,7 +285,11 @@ conformance-misc: build/conformance/misc_driver conformance-oracle
 conformance-jwt: build/conformance/crypto_driver conformance-oracle
 	python3 -B test/conformance/compare_jwt.py --random $(or $(JWT_RANDOM),4000) --seed $(or $(JWT_SEED),1)
 
-conformance: conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
+# Time zones: every bundled IANA zone, UTC to local and local to UTC, against CPython's zoneinfo on the same TZif bytes.
+conformance-tz: build/conformance/misc_driver
+	python3 -B test/conformance/compare_tz.py --random $(or $(TZ_RANDOM),60) --seed $(or $(TZ_SEED),1)
+
+conformance: conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-tz conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.

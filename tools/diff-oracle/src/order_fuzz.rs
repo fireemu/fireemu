@@ -58,10 +58,16 @@ impl Gen {
     }
 
     fn integer(&mut self) -> i64 {
-        let pivots = [0i64, 1, -1, 1 << 53, -(1 << 53), i64::MAX, i64::MIN, 1 << 62, -(1 << 62)];
-        match self.below(4) {
+        let pivots = [0i64, 1, -1, 1 << 52, -(1 << 52), 1 << 53, -(1 << 53), i64::MAX, i64::MIN, 1 << 62, -(1 << 62)];
+        match self.below(5) {
             0 => self.0.next() as i64,
             1 => self.below(201) as i64 - 100,
+            2 => {
+                // Every magnitude from 2^50 to 2^63, where an integer stops being an exact double.
+                let bits = 50 + self.below(13) as u32;
+                let v = (1i64 << bits) | (self.0.next() as i64 & ((1i64 << bits) - 1));
+                if self.below(2) == 0 { v } else { -v }
+            }
             _ => self.pick(&pivots).wrapping_add(self.below(5) as i64 - 2),
         }
     }
@@ -157,13 +163,13 @@ impl Gen {
             return v.clone();
         }
         match v {
-            Value::Integer(i) => {
-                if self.below(2) == 0 {
-                    Value::Integer(i.wrapping_add(self.below(3) as i64 - 1))
-                } else {
-                    Value::Double(*i as f64)
-                }
-            }
+            Value::Integer(i) => match self.below(4) {
+                0 => Value::Integer(i.wrapping_add(self.below(3) as i64 - 1)),
+                1 => Value::Double(*i as f64),
+                // The doubles either side of the integer's rounding.
+                2 => Value::Double((*i as f64).next_up()),
+                _ => Value::Double((*i as f64).next_down()),
+            },
             Value::Double(d) => {
                 let r = self.below(3);
                 if r == 0 && d.is_finite() && d.fract() == 0.0 && d.abs() < 9.2e18 {
@@ -192,7 +198,12 @@ impl Gen {
                 Value::Bytes(b)
             }
             Value::Timestamp(t) => {
-                let nanos = if t.nanos() < 999_999_999 { t.nanos() + 1 } else { t.nanos() - 1 };
+                // The same second with nanoseconds one apart or anywhere in the second (every byte of them).
+                let nanos = match self.below(3) {
+                    0 if t.nanos() < 999_999_999 => t.nanos() + 1,
+                    0 => t.nanos() - 1,
+                    _ => self.below(1_000_000_000) as u32,
+                };
                 Value::Timestamp(Timestamp::new(t.seconds(), nanos).expect("timestamp"))
             }
             Value::Vector(xs) => {
