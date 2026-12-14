@@ -8678,12 +8678,95 @@ static FEMU_TEST_NOINLINE void test_firestore_history_caps(void) {
       if (step == 0 && mode >= 2) {
         femu_slice_t key = femu_slice_from_cstr("projects/p1/databases/(default)/documents/h/a"), raw;
         CHECK(femu_btree_get(&tree, key, &raw));
-        svc.history_bytes = key.len + raw.len - (mode == 2 ? 1U : 0U);
+        /* Leave room for live h/a + h/b; mode 2 drops retired h/a, mode 3 retains it. */
+        svc.history_bytes = (key.len + raw.len) * (mode == 2 ? 2U : 3U) + 64U;
       }
       if (step == 4 && (mode == 1 || mode == 2)) {
         CHECK(status == 400 && svc.fs_err_detail_code == FEMU_SVC_ERR_FAILED_PRECONDITION);
       } else CHECK(status == 200);
     }
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&tree);
+    femu_arena_destroy(&arena);
+  }
+  /* M1: live bytes exceeding history_bytes rejects write with 429 RESOURCE_EXHAUSTED. */
+  {
+    femu_cow_btree_t tree;
+    femu_btree_init(&tree);
+    femu_services_t svc;
+    CHECK(femu_services_init(&svc, &tree));
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 65536));
+    femu_http1_req_t req = {0};
+    req.method = femu_slice_from_cstr("PATCH");
+    req.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/m1/a");
+    req.body = femu_slice_from_cstr("{\"fields\":{\"v\":{\"stringValue\":\"aaaaaaaaaaaaaaaaaaaa\"}}}");
+    uint16_t status = 0;
+    const char *reason = NULL, *type = NULL;
+    femu_http_header_t headers[4];
+    size_t count = 0;
+    femu_slice_t body;
+    CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), femu_i128_from_sec_nanos(1700000100, 0),
+                                       &arena, &status, &reason, &type, headers, &count, &body));
+    CHECK(status == 200);
+    femu_slice_t key = femu_slice_from_cstr("projects/p1/databases/(default)/documents/m1/a"), raw;
+    CHECK(femu_btree_get(&tree, key, &raw));
+    svc.history_bytes = key.len + raw.len + 10U;
+    req.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/m1/b");
+    count = 0;
+    CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), femu_i128_from_sec_nanos(1700000102, 0),
+                                       &arena, &status, &reason, &type, headers, &count, &body));
+    CHECK(status == 429);
+    CHECK(!femu_btree_get(&tree, femu_slice_from_cstr("projects/p1/databases/(default)/documents/m1/b"), &raw));
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&tree);
+    femu_arena_destroy(&arena);
+  }
+  /* M3: dynamic history slots retain > 16 versions when history_versions = 30. */
+  {
+    femu_cow_btree_t tree;
+    femu_btree_init(&tree);
+    femu_services_t svc;
+    CHECK(femu_services_init(&svc, &tree));
+    svc.history_versions = 30U;
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 262144));
+    for (unsigned step = 0; step < 20; step++) {
+      char payload[64];
+      snprintf(payload, sizeof(payload), "{\"fields\":{\"v\":{\"integerValue\":\"%u\"}}}", step);
+      femu_http1_req_t req = {0};
+      req.method = femu_slice_from_cstr("PATCH");
+      req.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/m3/a");
+      req.body = femu_slice_from_cstr(payload);
+      uint16_t status = 0;
+      const char *reason = NULL, *type = NULL;
+      femu_http_header_t headers[4];
+      size_t count = 0;
+      femu_slice_t body;
+      CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), femu_i128_from_sec_nanos(1700000000 + step * 2, 0),
+                                         &arena, &status, &reason, &type, headers, &count, &body));
+      CHECK(status == 200);
+    }
+    /* First commit at 1700000000 (2023-11-14T22:13:20Z) must still be readable at 22:13:21Z after 20 commits! */
+    femu_http1_req_t get = {0};
+    get.method = femu_slice_from_cstr("GET");
+    get.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/m3/a");
+    get.query_raw = femu_slice_from_cstr("readTime=2023-11-14T22:13:21Z");
+    uint16_t status = 0;
+    const char *reason = NULL, *type = NULL;
+    femu_http_header_t headers[4];
+    size_t count = 0;
+    femu_slice_t body;
+    CHECK(femu_services_dispatch_http1(&svc, &get, femu_slice_from_cstr("p1"), femu_i128_from_sec_nanos(1700000100, 0),
+                                       &arena, &status, &reason, &type, headers, &count, &body));
+    CHECK(status == 200);
+    bool found_zero = false;
+    const char *needle = "\"integerValue\":\"0\"";
+    size_t nlen = strlen(needle);
+    for (size_t i = 0; i + nlen <= body.len; i++) {
+      if (memcmp(body.ptr + i, needle, nlen) == 0) { found_zero = true; break; }
+    }
+    CHECK(found_zero);
     femu_services_destroy(&svc);
     femu_btree_destroy(&tree);
     femu_arena_destroy(&arena);
