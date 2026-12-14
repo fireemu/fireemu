@@ -1280,6 +1280,8 @@ static bool service_account_address(femu_slice_t address) {
 
 /* Preserve the diagnostic for invalid components even when the modulus is also too short. */
 static const char *auth_rsa_key_error(femu_slice_t n, femu_slice_t e) {
+  /* rsa 0.9.10 limits normalized components to 4096 and 33 bits respectively. */
+  if (n.len > 512U || e.len > 5U || (e.len == 5U && e.ptr[0] > 1U)) return "an RSA public key is not valid";
   if (femu_rsa_public_key_valid(n, e)) return NULL;
   if (n.len != 0U && (n.ptr[n.len - 1U] & 1U) != 0U && e.len != 0U && (e.len > 1U || e.ptr[0] >= 3U) &&
       (n.len < FEMU_RSA2048_BYTES || (n.len == FEMU_RSA2048_BYTES && n.ptr[0] < 0x80U))) {
@@ -1426,7 +1428,7 @@ static bool read_idp_key(cfg_ctx_t *c, femu_slice_t issuer, const femu_json_val_
   const femu_json_val_t *nv = member(key, "n");
   const femu_json_val_t *ev = member(key, "e");
   if ((nv != NULL && nv->kind == FEMU_JSON_STRING && nv->u.str_val.len > 1366U) ||
-      (ev != NULL && ev->kind == FEMU_JSON_STRING && ev->u.str_val.len > 1366U)) {
+      (ev != NULL && ev->kind == FEMU_JSON_STRING && ev->u.str_val.len > 8U)) {
     return cfg_fail(c, "auth.idpSigners: %.*s: a key's modulus or exponent is too long", il, ip);
   }
   femu_slice_t parts[2];

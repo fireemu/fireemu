@@ -163,6 +163,7 @@ void proof_rsa_public_inputs(void) {
   if (femu_rsa_public_key_valid(n, femu_slice_from_bytes(exp_bytes, elen))) {
     assert(len >= 256U && len <= 1024U && elen >= 1U && elen <= len);
     assert((bytes[len - 1U] & 1U) != 0U && bytes[0] != 0U && (len > 256U || bytes[0] >= 128U));
+    assert((exp_bytes[elen - 1U] & 1U) != 0U);
     assert(exponent != 0U && (elen > 1U || exponent >= 3U));
     size_t k = (len + 7U) / 8U;
     assert(k <= RSA_MAX_LIMBS && (len - 1U) / 8U < k && (elen - 1U) / 8U < k);

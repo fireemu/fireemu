@@ -231,7 +231,7 @@ bool femu_rsa2048_sign_pkcs1_sha256(const femu_rsa2048_key_t *key,
                                     uint8_t out_sig[FEMU_RSA2048_BYTES]);
 
 /* Minimal unsigned big-endian public components. The modulus must be odd and 2048 to 8192 bits.
- * The exponent must be at least three and fit in the modulus byte width. */
+ * The exponent must be odd, at least three and strictly smaller than the modulus. */
 #define FEMU_RSA_MAX_BYTES 1024U
 bool femu_rsa_public_key_valid(femu_slice_t n, femu_slice_t e);
 bool femu_rsa_verify_pkcs1_sha256(femu_slice_t n, femu_slice_t e, femu_slice_t message, femu_slice_t signature);

@@ -705,6 +705,11 @@ static FEMU_TEST_NOINLINE void test_general_rsa(void) {
     femu_slice_t msg = femu_slice_from_cstr("RS256");
     if (strcmp(scenario, "short") == 0) sig.len--;
     if (strcmp(scenario, "altered") == 0) msg = femu_slice_from_cstr("RS257");
+    if (n.len > 512U || e.len > 5U) {
+      CHECK(strcmp(scenario, "valid") == 0);
+      CHECK(femu_rsa_verify_pkcs1_sha256(n, e, msg, sig));
+      continue;
+    }
     const char *jwk = a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",", vectors[i].n, vectors[i].e);
     const char *doc = a8_fmt_arena(&arena, "{\"schemaVersion\":1,\"auth\":{\"customTokenSigners\":{\"s@p.iam.gserviceaccount.com\":{\"keys\":[%s]}},\"idpSigners\":{\"https://idp.example\":{\"keys\":[%s]}}}}", jwk, jwk);
     femu_config_t cfg;
@@ -729,6 +734,20 @@ static FEMU_TEST_NOINLINE void test_general_rsa(void) {
   CHECK(!femu_rsa_public_key_valid(n, femu_slice_from_bytes(e.ptr, 0U)));
   CHECK(!femu_rsa_public_key_valid(n, femu_slice_from_cstr("\x02")));
   CHECK(femu_rsa_public_key_valid(n, femu_slice_from_cstr("\x01\x01")));
+  CHECK(!femu_rsa_public_key_valid(n, femu_slice_from_cstr("\x04")));
+  CHECK(!femu_rsa_public_key_valid(n, n));
+  uint8_t wide[256] = {0x80U};
+  CHECK(!femu_rsa_public_key_valid(n, femu_slice_from_cstr("\x01")));
+  wide[0] = 0x81U;
+  wide[254] = 1U;
+  CHECK(femu_rsa_public_key_valid(n, femu_slice_from_bytes(wide, 255U)));
+  wide[254] = 0U;
+  wide[255] = 1U;
+  CHECK(femu_rsa_public_key_valid(femu_slice_from_bytes(wide, sizeof(wide)), n));
+  wide[0] = 0x80U;
+  wide[255] = 3U;
+  CHECK(!femu_rsa_public_key_valid(n, femu_slice_from_bytes(wide, sizeof(wide))));
+  CHECK(femu_rsa_public_key_valid(femu_slice_from_bytes(wide, sizeof(wide)), n));
   bytes[254] = 1U;
   CHECK(!femu_rsa_public_key_valid(femu_slice_from_bytes(bytes, 255U), e));
   bytes[0] = 0x7fU;
@@ -758,6 +777,30 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_config(void) {
   test_general_rsa();
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 1U << 20U));
+  static const struct { size_t bits; const char *e; bool accepted; } limits[] = {
+      {4096U, "AQAB", true}, {4097U, "AQAB", false}, {4096U, "BA", false},
+      {4096U, "Af____8", true}, {4096U, "AgAAAAE", false}, {4096U, "AAAAAQAB", true},
+      {4096U, "AQAAAAAB", false},
+  };
+  for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+    uint8_t modulus[513] = {0};
+    size_t len = (limits[i].bits + 7U) / 8U;
+    modulus[0] = len == 512U ? 0x80U : 1U;
+    modulus[len - 1U] = 1U;
+    const char *custom = sa2_signer_doc(&arena, "s@p.iam.gserviceaccount.com", modulus, len, limits[i].e);
+    femu_slice_t encoded;
+    CHECK(femu_base64url_encode(femu_slice_from_bytes(modulus, len), &arena, &encoded) == FEMU_CRYPTO_OK);
+    const char *n64 = a8_fmt_arena(&arena, "%.*s", (int)encoded.len, (const char *)encoded.ptr);
+    const char *key = a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",", n64, limits[i].e);
+    const char *docs[] = {custom, a8_signers_doc(&arena, "https://idp.example", key, "")};
+    for (size_t j = 0; j < 2U; j++) {
+      femu_config_t parsed;
+      char error[512];
+      CHECK(sa2_parse(docs[j], &parsed, error, sizeof(error), NULL) == limits[i].accepted);
+      if (limits[i].accepted) femu_config_destroy(&parsed);
+      else CHECK(strstr(error, "an RSA public key is not valid") != NULL);
+    }
+  }
   const char *std = "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",";
   const char *ok_key = a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k1\",", NULL, "AQAB");
   const char *long_n = (const char *)femu_arena_alloc(&arena, 1400U);
@@ -768,6 +811,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_config(void) {
     const char *error;
   } refusals[] = {
       {"{\"schemaVersion\":1,\"auth\":{\"idpSigners\":[]}}", "auth.idpSigners must be an object"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",", NULL, "AQABAQABAQAB"), ""),
+       "auth.idpSigners: https://idp.example: a key's modulus or exponent is too long"},
+      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",", NULL, "AAAAAQABA"), ""),
+       "auth.idpSigners: https://idp.example: a key's modulus or exponent is too long"},
       {a8_signers_doc(&arena, "http://idp.example", ok_key, ""),
        "auth.idpSigners: \"http://idp.example\" is not an https issuer URL without a query or fragment"},
       {a8_signers_doc(&arena, "https://idp.example?x=1", ok_key, ""),
@@ -841,8 +888,6 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_config(void) {
                       ",\"authorization_endpoint\":\"https://idp.example/authorize\",\"scopes_supported\":[\"openid\",\"email\",\"a.b_c:d/e-f\"]"),
        true, 1U, 1U, "derived from auth.idpSigners"},
       {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",", NULL, "Aw"), ""),
-       true, 1U, 1U, "derived from auth.idpSigners"},
-      {a8_signers_doc(&arena, "https://idp.example", a8_jwk(&arena, "\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"kid\":\"k\",", NULL, "AQABAQABAQAB"), ""),
        true, 1U, 1U, "derived from auth.idpSigners"},
       {"{\"schemaVersion\":1,\"profile\":\"strict\",\"auth\":{\"idpSigners\":{}}}", true, 0U, 0U, "derived from auth.idpSigners"},
       {"{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true,\"auth\":{\"idpSigners\":{}}}", true, 0U, 0U,

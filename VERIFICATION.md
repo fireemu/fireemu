@@ -409,9 +409,9 @@ The bounded `FirestoreGrpcAppCheck` model checks one observation per admission d
 
 ### Auth RS256 public verification
 
-Custom token and OIDC keys use unsigned big-endian components. The verifier accepts odd 2048–8192-bit moduli and exponents of at least three within the modulus byte width. This range exceeds the default Rust rsa 0.9.10 limits and includes even exponents. The session signer remains RSA-2048 with exponent 65537.
+Custom token and OIDC keys use unsigned big-endian components. The verifier accepts odd 2048–8192-bit moduli and odd exponents from three up to but excluding the modulus. Both configuration paths limit normalized moduli to 4096 bits and exponents to 33 bits, matching Rust rsa 0.9.10. OIDC additionally limits the encoded exponent to eight characters before decoding. Only public exponentiation skips multiplications for zero bits. The session signer remains RSA-2048 with exponent 65537.
 
-CBMC checks accepted key bounds and a nine-byte import across a limb boundary in `proof_rsa_public_inputs`. The strict Auth suite exercises both configuration paths with public vectors derived from `verification/pict/rsa_verify.tsv`, plus an 8192-bit modulus and a modulus-width exponent. The C Montgomery arithmetic, compiler support for unsigned 128-bit intermediate products, and full RSASSA verification remain in the trusted base. These checks do not establish cryptographic correctness for all inputs.
+CBMC checks accepted key bounds and a nine-byte import across a limb boundary in `proof_rsa_public_inputs`. The strict Auth suite exercises both configuration paths with public vectors derived from `verification/pict/rsa_verify.tsv`, and tests the general verifier directly with an 8192-bit modulus and a modulus-width exponent. The C Montgomery arithmetic, compiler support for unsigned 128-bit intermediate products, and full RSASSA verification remain in the trusted base. These checks do not establish cryptographic correctness for all inputs.
 
 ### Implicit App Check startup and key ownership
 

@@ -1407,11 +1407,26 @@ static void rsa_emsa_pkcs1_sha256(femu_slice_t message, uint8_t *em, size_t len)
   femu_sha256(message, em + pad_end + 1U + sizeof(k_digest_info));
 }
 
+/* Only public exponents may control the multiplication schedule. */
+static void rsa_public_pow(const rsa_mont_t *m, uint64_t *out, const uint64_t *base,
+                           const uint64_t *exp, size_t bits) {
+  uint64_t base_mont[RSA_MAX_LIMBS];
+  uint64_t unit[RSA_MAX_LIMBS] = {1ULL};
+  rsa_mont_mul(m, base_mont, base, m->rr);
+  while (bits > 0U && ((exp[(bits - 1U) / 64U] >> ((bits - 1U) % 64U)) & 1ULL) == 0ULL) bits--;
+  memcpy(out, m->one, m->k * sizeof(*out));
+  for (size_t bit = bits; bit-- > 0U;) {
+    rsa_mont_mul(m, out, out, out);
+    if (((exp[bit / 64U] >> (bit % 64U)) & 1ULL) != 0ULL) rsa_mont_mul(m, out, out, base_mont);
+  }
+  rsa_mont_mul(m, out, out, unit);
+}
+
 static bool rsa_public_check(const rsa_mont_t *m, const uint64_t *sig, const uint8_t em[FEMU_RSA2048_BYTES]) {
   uint64_t exp[1] = {RSA_PUBLIC_EXPONENT};
   uint64_t opened[FEMU_RSA2048_LIMBS];
   uint8_t opened_be[FEMU_RSA2048_BYTES];
-  rsa_mod_pow(m, opened, sig, exp, 17U);
+  rsa_public_pow(m, opened, sig, exp, 17U);
   rsa_limbs_to_be(opened, FEMU_RSA2048_LIMBS, opened_be);
   return femu_ct_slice_eq(femu_slice_from_bytes(opened_be, FEMU_RSA2048_BYTES),
                           femu_slice_from_bytes(em, FEMU_RSA2048_BYTES));
@@ -1421,7 +1436,8 @@ bool femu_rsa_public_key_valid(femu_slice_t n, femu_slice_t e) {
   return n.ptr != NULL && n.len >= FEMU_RSA2048_BYTES && n.len <= FEMU_RSA_MAX_BYTES &&
          n.ptr[0] != 0U && (n.len > FEMU_RSA2048_BYTES || n.ptr[0] >= 0x80U) &&
          (n.ptr[n.len - 1U] & 1U) != 0U && e.ptr != NULL && e.len > 0U && e.len <= n.len &&
-         e.ptr[0] != 0U && (e.len > 1U || e.ptr[0] >= 3U);
+         e.ptr[0] != 0U && (e.len > 1U || e.ptr[0] >= 3U) && (e.ptr[e.len - 1U] & 1U) != 0U &&
+         (e.len < n.len || memcmp(e.ptr, n.ptr, n.len) < 0);
 }
 
 /* The caller bounds bytes.len by 8*k. Zero extension includes the unused high bytes of a partial limb. */
@@ -1442,7 +1458,7 @@ bool femu_rsa_verify_pkcs1_sha256(femu_slice_t n, femu_slice_t e, femu_slice_t m
   rsa_import(exp, k, e);
   rsa_mont_t m;
   rsa_mont_init(&m, modulus, k);
-  rsa_mod_pow(&m, opened, sig, exp, 8U * e.len);
+  rsa_public_pow(&m, opened, sig, exp, 8U * e.len);
 
   uint8_t em[FEMU_RSA_MAX_BYTES];
   rsa_emsa_pkcs1_sha256(message, em, n.len);
