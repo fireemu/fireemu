@@ -9,7 +9,7 @@
 #include "femu_clock.h"
 #include "femu_slice.h"
 
-/* The version `femu_cli --version` and `GET /v1/capabilities` report. */
+/* The native package version reported by `GET /v1/capabilities`. */
 #define FEMU_VERSION "0.1.0"
 
 /* The compatibility profile (reference `config.rs` `CompatibilityProfile`): `emulator` reproduces the pinned official

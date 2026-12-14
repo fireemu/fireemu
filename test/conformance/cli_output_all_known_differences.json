@@ -1,0 +1,11 @@
+{
+  "doctor/installation": {
+    "reason": "The standalone reference debug binary has no adjacent runner. The native development build finds its own workspace runner. Reporting it missing would misrepresent this installation. The shared-runner cases compare both implementations with identical files.",
+    "issue": "2026-12-14-cli-doctor-runner-layout.md",
+    "native_status": 0,
+    "rust_status": 1,
+    "native": "ok functions runner            <workspace>/tools/runner-node/femu_runner.mjs (workspace source tree)\nok firebase-functions support  majors 6, 7\n",
+    "rust": "!! functions runner            not found\n-- firebase-functions support  unknown (no runner)\n",
+    "rust_suffix": "\nfunctions runner: the bundled Node runner (runner-node/index.mjs) was not found; tried <target>/debug/runner-node/index.mjs, <target>/runner-node/index.mjs. Set FIREEMU_RUNNER_NODE to an index.mjs, or reinstall the platform package that ships it. Functions (`--functions <dir>`) cannot start without it; every other service works\nfirebase-functions support: looked in: <target>/debug/runner-node/index.mjs, <target>/runner-node/index.mjs\n"
+  }
+}

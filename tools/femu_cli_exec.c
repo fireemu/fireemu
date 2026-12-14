@@ -220,7 +220,7 @@ static int parse(execution *x, int argc, char **argv) {
           strcmp(arg, "--config") && strcmp(arg, "--firebase-json") && strcmp(arg, "--ready-file") &&
           strcmp(arg, "--functions") && strcmp(arg, "--log-verbosity") && strcmp(arg, "--import") &&
           strcmp(arg, "--clock-start") && strcmp(arg, "--export-on-exit")) {
-        fprintf(stderr, "error: unknown argument %s (run `fireemu %s --help` for the options)\n", arg, x->up_mode ? "up" : "exec");
+        fprintf(stderr, "error: unknown argument %s (run `fireemu %s --help` for the options)\n", arg, argv[1]);
         return 2;
       }
       if (!strcmp(arg, "--export-on-exit")) export_import = i + 1 == end || argv[i + 1][0] == '-';
@@ -242,11 +242,7 @@ static int parse(execution *x, int argc, char **argv) {
         uint16_t port;
         bool automatic = service >= HUB && !strcmp(value, "auto");
         if (!automatic && !femu_cli_parse_port(value, &port)) {
-          const char *digits = value + (*value == '+');
-          const char *why = !*value ? "cannot parse integer from empty string" :
-            !*digits || digits[strspn(digits, "0123456789")] ? "invalid digit found in string" :
-            "number too large to fit in target type";
-          fprintf(stderr, "error: %s: %s\n", original, why);
+          femu_cli_port_error(original, value);
           return 2;
         }
         if (!automatic) {
@@ -714,7 +710,7 @@ static bool firebase_config(const execution *x, femu_arena_t *arena) {
   return ok;
 }
 
-static bool prepare(const execution *x, femu_slice_t bytes, femu_ready_file_t *published) {
+static bool prepare(const execution *x, femu_slice_t bytes) {
   femu_arena_t arena;
   femu_json_val_t doc;
   if (!femu_arena_init(&arena, 65536)) return false;
@@ -737,10 +733,6 @@ static bool prepare(const execution *x, femu_slice_t bytes, femu_ready_file_t *p
     }
   }
   femu_arena_destroy(&arena);
-  if (ok && x->ready && !femu_ready_file_publish(published, x->ready, bytes)) {
-    fprintf(stderr, "error: cannot publish ready file %s\n", x->ready);
-    return false;
-  }
   return ok;
 }
 
@@ -773,11 +765,17 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
     fprintf(stderr, "error: cannot start %s: %s (os error %d)\n", args[0], strerror(error), error);
     _exit(1);
   }
-  if (group && setpgid(child, child) && errno != EACCES && errno != ESRCH) {
-    perror("error: setpgid command");
-    kill(child, SIGKILL);
-    collect(child, NULL, 0);
-    return 1;
+  if (group && setpgid(child, child)) {
+    int error = errno;
+    /* The child also sets its group before exec. Accept EPERM only after confirming that group. */
+    bool grouped = error == EPERM && getpgid(child) == child;
+    if (femu_exec_group_failed(error != EACCES && error != ESRCH, grouped)) {
+      errno = error;
+      perror("error: setpgid command");
+      kill(child, SIGKILL);
+      collect(child, NULL, 0);
+      return 1;
+    }
   }
 #endif
   pid_t target = group ? -child : child;
@@ -827,7 +825,10 @@ static bool run_seed(execution *x, int owner, pid_t *daemon, const uint8_t *data
     fprintf(stderr, "error: seed ready file already exists or aliases --ready-file; refusing to run seed\n");
     return false;
   }
-  if (!x->quiet) printf("  running seed command: %s\n", x->seed);
+  if (!x->quiet) {
+    printf("  running seed command: %s\n", x->seed);
+    fflush(stdout);
+  }
   char **command = x->command, *script = x->script;
   x->command = NULL;
   x->script = x->seed;
@@ -838,7 +839,10 @@ static bool run_seed(execution *x, int owner, pid_t *daemon, const uint8_t *data
     if (status) fprintf(stderr, "error: seed command exited with status %d\n", status);
     return false;
   }
-  if (!x->quiet) puts("  seed command completed");
+  if (!x->quiet) {
+    puts("  seed command completed");
+    fflush(stdout);
+  }
   if (!x->seed_ready) return true;
   /* prepare() has already checked the daemon's JSON object and its nonempty environment. */
   static const char prefix[] = "{\"seed\":{\"status\":\"completed\"},";
@@ -912,9 +916,12 @@ static int supervise(execution *x) {
     bool complete = feof(ready) && !ferror(ready);
     fclose(ready);
     if (!complete) fprintf(stderr, "error: cannot read complete ready.json\n");
-    else if (!prepare(x, femu_slice_from_bytes(data, n), &published))
+    else if (!prepare(x, femu_slice_from_bytes(data, n)))
       fprintf(stderr, "error: cannot parse ready.json or install command environment\n");
-    else if (pending) break;
+    else if (x->ready && !femu_ready_file_publish(&published, x->ready, femu_slice_from_bytes(data, n))) {
+      int error = errno ? errno : EINVAL;
+      fprintf(stderr, "error: ready file: %s (os error %d)\n", strerror(error), error);
+    } else if (pending) break;
     else if (owner_closed(x)) rc = 0;
     else {
       if (x->seed && !run_seed(x, owner[1], &daemon, data, n, &seeded)) break;
@@ -929,13 +936,20 @@ static int supervise(execution *x) {
           }
           pause_poll();
         }
-      } else if (!pending && !owner_closed(x)) rc = run_child(x, owner[1], &daemon);
+      } else if (!pending && !owner_closed(x)) {
+        if (!x->quiet) {
+          puts("  running command");
+          fflush(stdout);
+        }
+        rc = run_child(x, owner[1], &daemon);
+      }
       goto shutdown;
     }
     break;
   }
   if (pending) rc = (int)femu_exec_status(0, (uint8_t)pending);
 shutdown:
+  if (!x->quiet) femu_cli_announce_stop(pending);
   femu_ready_file_withdraw(&seeded);
   femu_ready_file_withdraw(&published);
   /* EOF is the graceful shutdown request. Wait for export before returning. */

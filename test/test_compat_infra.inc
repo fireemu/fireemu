@@ -1207,13 +1207,13 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   static char out[8192], errout[8192];
   static const char *const k_version[] = {"femu_cli", "--version", NULL};
   CHECK(ci_run_cli(k_version, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "femu_cli " FEMU_VERSION "\n") == 0 && errout[0] == '\0');
+  CHECK(strcmp(out, "fireemu 0.79.3\n") == 0 && errout[0] == '\0');
   static const char *const k_short[] = {"femu_cli", "-V", NULL};
   CHECK(ci_run_cli(k_short, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "femu_cli " FEMU_VERSION "\n") == 0);
+  CHECK(strcmp(out, "fireemu 0.79.3\n") == 0);
   static const char *const k_extra[] = {"femu_cli", "--version", "x", NULL};
   CHECK(ci_run_cli(k_extra, out, sizeof(out), errout, sizeof(errout)) == 2);
-  CHECK(out[0] == '\0' && strcmp(errout, "usage: femu_cli --version\n") == 0);
+  CHECK(out[0] == '\0' && strcmp(errout, "error: usage: fireemu --version\n") == 0);
 
   char dir[] = "/tmp/femu_ci_cli_XXXXXX";
   CHECK(mkdtemp(dir) != NULL);
@@ -1258,7 +1258,28 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   const char *const k_plain[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_plain, out, sizeof(out), errout, sizeof(errout)) == 0);
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
-  CHECK(strstr(out, banner) != NULL);
+  CHECK(strstr(out, banner) != NULL && !*errout);
+  const char *const run[] = {"./build/femu_cli", "exec", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--", "echo", "child", NULL};
+  CHECK(ci_run_cli(run, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strstr(out, "  running command\nchild\n") != NULL && !*errout);
+  const char *const failed_start[] = {"femu_cli", "up", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--ui-port", "0",
+                                      "--ready-file", "/dev/null/ready", "--owner-stdin", NULL};
+  CHECK(ci_run_cli(failed_start, out, sizeof(out), errout, sizeof(errout)) == 1);
+  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && strstr(out, "fireemu up (v0.79.3)") == out);
+  const char *const failed_ready[] = {"./build/femu_cli", "exec", "--only", "auth", "--auth-port", "0", "--hub-port", "0",
+                                      "--ready-file", "/dev/null/ready", "--", "echo", "child", NULL};
+  CHECK(ci_run_cli(failed_ready, out, sizeof(out), errout, sizeof(errout)) == 1);
+  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && !strstr(out, "running command"));
+  const char *const seed[] = {"./build/femu_cli", "exec", "--only", "auth", "--auth-port", "0", "--hub-port", "0",
+                              "--seed", "echo seed", "--", "true", NULL};
+  CHECK(ci_run_cli(seed, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strstr(out, "  running seed command: echo seed\nseed\n  seed command completed\n  running command\n"));
+  const char *const unknown[] = {"femu_cli", "emulators:exec", "--bad", NULL};
+  CHECK(ci_run_cli(unknown, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(!*out && !strcmp(errout, "error: unknown argument --bad (run `fireemu emulators:exec --help` for the options)\n"));
+  const char *const config[] = {"femu_cli", "config", "bogus", NULL};
+  CHECK(ci_run_cli(config, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(!*out && strstr(errout, "error: unknown config command bogus; usage: fireemu config show") == errout);
   const char *const pinned[] = {"femu_cli", "up", "--only", "auth", "--http-port", "0", "--hub-port", "0",
                                 "--logging-port", "0", "--ui-port", "0", "--clock-start", "2026-08-29T12:01:00Z",
                                 "--owner-stdin", NULL};
@@ -1271,10 +1292,10 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   /* Flags this build has no product for are refused, never dropped. */
   const char *const k_eventarc[] = {"femu_cli", "up", "--eventarc-port", "65536", NULL};
   CHECK(ci_run_cli(k_eventarc, out, sizeof(out), errout, sizeof(errout)) == 2);
-  CHECK(strcmp(errout, "femu_cli up: --eventarc-port must be a port from 0 to 65535\n") == 0);
+  CHECK(strcmp(errout, "error: --eventarc-port: number too large to fit in target type\n") == 0);
   const char *const k_tasks[] = {"femu_cli", "up", "--tasks-port", "65536", NULL};
   CHECK(ci_run_cli(k_tasks, out, sizeof(out), errout, sizeof(errout)) == 2);
-  CHECK(strcmp(errout, "femu_cli up: --tasks-port must be a port from 0 to 65535\n") == 0);
+  CHECK(strcmp(errout, "error: --tasks-port: number too large to fit in target type\n") == 0);
   CHECK(unlink(bad) == 0 && unlink(strict_cfg) == 0 && unlink(rules) == 0 && rmdir(dir) == 0);
 }
 

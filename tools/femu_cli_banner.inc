@@ -1,4 +1,4 @@
-/* Startup diagnostics follow fireemu 0.79.3. The CLI's own --version remains independent. */
+/* Startup diagnostics follow fireemu 0.79.3. The CLI reports the same compatibility version. */
 #include "femu_cli_banner_policy.h"
 #include "femu_hosting.h"
 #include "femu_functions_discovery.h"

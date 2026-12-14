@@ -1513,21 +1513,21 @@ static FEMU_TEST_NOINLINE void test_ui_1_firestore_watch(void) {
 }
 
 /* Starts `femu_cli up` (with `--ui-port <ui_port>` unless NULL) until it is ready, ends it by closing its stdin
-   (`--owner-stdin`), and tells whether it named the UI's address on stderr. */
+   (`--owner-stdin`), and tells whether it named the UI's address on stdout. */
 static bool ui1_cli_names_ui(const char *ui_port) {
   char dir[] = "/tmp/femu-ui1-XXXXXX";
   CHECK(mkdtemp(dir) != NULL);
-  char ready[128], err_path[128];
-  static char errout[65536];
+  char ready[128], out_path[128];
+  static char output[65536];
   snprintf(ready, sizeof(ready), "%s/ready.json", dir);
-  snprintf(err_path, sizeof(err_path), "%s/stderr.txt", dir);
+  snprintf(out_path, sizeof(out_path), "%s/stdout.txt", dir);
   int in[2];
   CHECK(pipe(in) == 0);
   pid_t pid = fork();
   CHECK(pid >= 0);
   if (pid == 0) {
-    int o = open("/dev/null", O_WRONLY), e = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (o < 0 || e < 0 || dup2(in[0], 0) < 0 || dup2(o, 1) < 0 || dup2(e, 2) < 0) _exit(127);
+    int o = open("/dev/null", O_WRONLY), e = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (o < 0 || e < 0 || dup2(in[0], 0) < 0 || dup2(e, 1) < 0 || dup2(o, 2) < 0) _exit(127);
     close(in[1]);
     if (ui_port != NULL) {
       execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--functions-port", "0",
@@ -1549,14 +1549,15 @@ static bool ui1_cli_names_ui(const char *ui_port) {
   close(in[1]);
   int wstatus = 0;
   bool clean = waitpid(pid, &wstatus, 0) == pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
-  s3_read_file(err_path, errout, sizeof(errout));
+  s3_read_file(out_path, output, sizeof(output));
   /* The directory goes before any check can end the test. */
-  (void)unlink(err_path);
+  (void)unlink(out_path);
   (void)unlink(ready);
   (void)rmdir(dir);
   CHECK(up && clean);
-  const char *line = strstr(errout, "Emulator UI: http://127.0.0.1:");
-  return line != NULL && strtoul(line + 30, NULL, 10) > 0UL;
+  static const char prefix[] = "  ui:               http://127.0.0.1:";
+  const char *line = strstr(output, prefix);
+  return line != NULL && strtoul(line + sizeof(prefix) - 1U, NULL, 10) > 0UL;
 }
 
 /* `femu_cli up --ui-port`: a port, `auto`, or 0 (off); anything else is a usage error. */
