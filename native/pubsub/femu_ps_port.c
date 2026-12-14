@@ -316,8 +316,6 @@ static ps_port_t *port_of(femu_server_t *srv) {
 
 /* The `grpc-message` the server sends is a C string: the reply's message up to its first NUL. */
 static const char *keep_message(ps_port_t *port, const femu_ps_buf_t *message) {
-  for (size_t i = 0U; i < port->neg_count; i++) free(port->neg[i].key);
-  free(port->neg);
   free(port->unary_message);
   port->unary_message = (char *)malloc(message->len + 1U);
   if (port->unary_message == NULL) return "out of memory";
@@ -607,10 +605,15 @@ static bool ps_neg_parse_sub_path(femu_slice_t path, femu_slice_t query, femu_sl
   return true;
 }
 
+static bool ps_neg_alive(int64_t armed_at_ns, int64_t now_ns) {
+  return now_ns >= armed_at_ns &&
+         ((uint64_t)now_ns - (uint64_t)armed_at_ns) < (uint64_t)PS_NEG_TTL_NS;
+}
+
 static void ps_neg_prune(ps_port_t *port, int64_t now_ns) {
   size_t wi = 0U;
   for (size_t i = 0U; i < port->neg_count; i++) {
-    if (now_ns - port->neg[i].armed_at_ns < PS_NEG_TTL_NS && now_ns >= port->neg[i].armed_at_ns) {
+    if (ps_neg_alive(port->neg[i].armed_at_ns, now_ns)) {
       port->neg[wi++] = port->neg[i];
     } else {
       free(port->neg[i].key);
@@ -625,7 +628,7 @@ static ps_neg_entry_t *ps_neg_find(ps_port_t *port, femu_conn_ref_t conn, const 
     ps_neg_entry_t *e = &port->neg[i];
     if (e->is_success == is_success && same_conn(e->conn, conn) &&
         e->key_len == klen && memcmp(e->key, key, klen) == 0) {
-      if (now_ns >= e->armed_at_ns && now_ns - e->armed_at_ns < PS_NEG_TTL_NS) return e;
+      if (ps_neg_alive(e->armed_at_ns, now_ns)) return e;
     }
   }
   return NULL;
@@ -682,18 +685,8 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
   bool is_get = femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
   bool is_patch = femu_slice_eq(req->method, femu_slice_from_cstr("PATCH"));
   bool is_del = femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"));
-  if (neg_path && (is_get || is_patch || is_del) &&
-      ps_neg_find(port, conn, neg_key_buf, neg_key_len, false, started.logical) != NULL) {
-    char body[640];
-    int bn = snprintf(body, sizeof(body),
-                      "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=%.*s).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
-                      (int)neg_id.len, (const char *)neg_id.ptr);
-    if (bn > 0 && (size_t)bn < sizeof(body)) {
-      (void)femu_product_reply(srv, conn, 404U, "Not Found", "application/json; charset=UTF-8", NULL, 0U,
-                               femu_slice_from_bytes((const uint8_t *)body, (size_t)bn), req->keep_alive);
-      return FEMU_PRODUCT_REPLIED;
-    }
-  }
+  bool neg_hit = neg_path && (is_get || is_patch || is_del) &&
+                 ps_neg_find(port, conn, neg_key_buf, neg_key_len, false, started.logical) != NULL;
 
   femu_ps_rest_request_t request;
   memset(&request, 0, sizeof(request));
@@ -703,10 +696,12 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
   request.headers = req->headers;
   request.header_count = req->header_count;
   request.body = req->body;
+  request.neg_cached_404 = neg_hit;
+  request.neg_resource_id = neg_id;
   femu_ps_rest_reply_t reply;
   femu_ps_rest_reply_init(&reply);
   femu_ps_rest_handle(&port->svc, &request, started, &reply);
-  if (neg_path) {
+  if (neg_path && !neg_hit) {
     if (is_get && reply.status == 200U) {
       ps_neg_put(port, conn, neg_key_buf, neg_key_len, true, started.logical);
     } else if ((is_get || is_patch) && reply.status == 404U) {
@@ -786,6 +781,15 @@ static void ps_on_close(femu_server_t *srv, void *ctx, femu_conn_ref_t conn, voi
   (void)srv;
   (void)conn_user;
   ps_port_t *port = (ps_port_t *)ctx;
+  size_t wi = 0U;
+  for (size_t i = 0U; i < port->neg_count; i++) {
+    if (same_conn(port->neg[i].conn, conn)) {
+      free(port->neg[i].key);
+    } else {
+      port->neg[wi++] = port->neg[i];
+    }
+  }
+  port->neg_count = wi;
   for (size_t i = 0U; i < port->held_count; i++) {
     if (!same_conn(port->held[i]->conn, conn)) continue;
     held_remove(port, i);

@@ -934,12 +934,14 @@ static int localized(request *r, const char *path) {
     if (!*country) country = header(r->arena, r->req, "x-country-code");
     char candidate[8192];
     hosting_lang_t langs[64];
-    size_t lang_count = override ? 0U : parse_accept_languages(languages, langs, 64U);
+    bool use_q_sort = !override && strict(r);
+    size_t lang_count = use_q_sort ? parse_accept_languages(languages, langs, 64U) : 0U;
     for (int pass = *country ? 0 : 1; pass < 2; pass++) {
-      if (override) {
+      if (!use_q_sort) {
         const char *p = languages;
         while (*p) {
-          size_t len = strcspn(p, ",");
+          size_t n = strcspn(p, ",");
+          size_t len = override ? n : strcspn(p, ",-");
           for (int k = 0; len && k <= pass; k++) {
             int size = snprintf(candidate, sizeof(candidate), "/%s/%.*s%s%s%s", root, (int)len, p,
                                 k ? "" : "_", pass ? (k ? "" : "ALL") : country, path);
@@ -948,7 +950,7 @@ static int localized(request *r, const char *path) {
               if (fd >= 0) return fd;
             }
           }
-          p += len;
+          p += n;
           if (*p) p++;
         }
       } else {
@@ -1315,11 +1317,14 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
       size_t loc_cap = strlen(host) + strlen(dot_target) + strlen(r->query) + 16U;
       char *loc = femu_arena_alloc(a, loc_cap);
       if (!loc) return message(r, 500, NULL, "");
-      if (r->query[0] != '\0') snprintf(loc, loc_cap, "http://%s%s?%s", host, dot_target, r->query);
+      if (r->query[0] != '\0' || memchr(req->target.ptr, '?', req->target.len) != NULL)
+        snprintf(loc, loc_cap, "http://%s%s?%s", host, dot_target, r->query);
       else snprintf(loc, loc_cap, "http://%s%s", host, dot_target);
       fields f = {0};
       set(&f, "Location", loc);
-      return respond(r, 302, &f, "", 0U, false);
+      set(&f, "Content-Type", "text/html; charset=UTF-8");
+      set(&f, "Cache-Control", "private");
+      return respond(r, 302, &f, "", 0U, true);
     }
   }
   bool init_json = !strcmp(r->path, "/__/firebase/init.json");

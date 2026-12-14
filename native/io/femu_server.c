@@ -4368,25 +4368,27 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
         handle_storage_port_http1(srv, c, &dispatched);
     } else if (control_route && femu_slice_eq(req.method, femu_slice_from_cstr("OPTIONS"))) {
       /* A preflight of the control port's own routes is answered before any of them (reference `server.rs`). */
-      if (femu_rc_is_client_preflight(srv, &req)) {
-        femu_http_header_t h[6];
+      femu_slice_t origin = request_origin(&req);
+      femu_slice_t requested = {0};
+      bool has_req_hdrs = false;
+      for (size_t i = 0U; i < req.header_count; i++) {
+        if (hdr_name_ieq(req.headers[i].name, "access-control-request-headers")) {
+          requested = req.headers[i].value;
+          has_req_hdrs = true;
+          break;
+        }
+      }
+      if (origin.len > 0U && has_req_hdrs && femu_rc_is_client_preflight(srv, &req)) {
+        femu_http_header_t h[5];
         size_t hn = 0U;
-        femu_slice_t origin = request_origin(&req);
-        h[hn++] = (femu_http_header_t){femu_slice_from_cstr("Access-Control-Allow-Origin"),
-                                       origin.len > 0U ? origin : femu_slice_from_cstr("*")};
+        h[hn++] = (femu_http_header_t){femu_slice_from_cstr("Access-Control-Allow-Origin"), origin};
         h[hn++] = (femu_http_header_t){femu_slice_from_cstr("Access-Control-Allow-Methods"),
                                        femu_slice_from_cstr("DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT")};
-        femu_slice_t requested = femu_slice_from_cstr("authorization, content-type, x-firebase-appcheck");
-        for (size_t i = 0U; i < req.header_count; i++) {
-          if (hdr_name_ieq(req.headers[i].name, "access-control-request-headers")) {
-            requested = req.headers[i].value;
-            break;
-          }
-        }
         h[hn++] = (femu_http_header_t){femu_slice_from_cstr("Access-Control-Allow-Headers"), requested};
         h[hn++] = (femu_http_header_t){femu_slice_from_cstr("Access-Control-Max-Age"), femu_slice_from_cstr("3600")};
         h[hn++] = (femu_http_header_t){femu_slice_from_cstr("Vary"),
                                        femu_slice_from_cstr("origin, referer, x-origin")};
+        c->cors_reply = false;
         send_http1_slice(srv, c, 200U, "OK", NULL, h, hn, femu_slice_from_bytes(NULL, 0U), req.keep_alive);
       } else {
         send_cors_preflight(srv, c, &req, false);

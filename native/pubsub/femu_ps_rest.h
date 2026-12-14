@@ -28,6 +28,8 @@ typedef struct {
   const femu_http_header_t *headers;
   size_t header_count;
   femu_slice_t body;
+  bool neg_cached_404;
+  femu_slice_t neg_resource_id;
 } femu_ps_rest_request_t;
 
 typedef struct {

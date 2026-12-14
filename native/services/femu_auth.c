@@ -13723,10 +13723,12 @@ bool femu_auth_widget_handle(const femu_services_t *svc,
   femu_sbuf_init(&html, arena, FEMU_AUTH_WIDGET_BEFORE_PROVIDERS_LEN + FEMU_AUTH_WIDGET_AFTER_PROVIDERS_LEN + 512U);
   bool ok = femu_sbuf_put(&html, FEMU_AUTH_WIDGET_BEFORE_PROVIDERS, FEMU_AUTH_WIDGET_BEFORE_PROVIDERS_LEN);
   if (ok) {
+    extern const femu_cow_btree_t *auth_project_store_for_api_key(const femu_services_t *svc, femu_slice_t api_key);
+    const femu_cow_btree_t *store = auth_project_store_for_api_key(svc, api_key);
     auth_widget_scan_t scan = {.arena = arena, .out = &html, .provider_id = provider_id, .items = 0U, .oom = false};
     femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr("uid/")};
     femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("uid0")};
-    (void)femu_btree_range_scan(&svc->auth_store, lo, hi, false, 0U, 0U, auth_widget_scan_cb, &scan);
+    (void)femu_btree_range_scan(store, lo, hi, false, 0U, 0U, auth_widget_scan_cb, &scan);
     if (scan.oom) ok = false;
   }
   if (ok) ok = femu_sbuf_put(&html, FEMU_AUTH_WIDGET_AFTER_PROVIDERS, FEMU_AUTH_WIDGET_AFTER_PROVIDERS_LEN);
