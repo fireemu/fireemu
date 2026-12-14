@@ -1098,6 +1098,78 @@ static size_t headers(const femu_http1_req_t *req, const char *name) {
   return count;
 }
 
+static bool stream_invalidations(request_t *r) {
+  femu_json_val_t input;
+  int decoded = decode(r, &input);
+  uint64_t last_known = 0U;
+  if (decoded == 500) return internal(r);
+  if (decoded == 413) return error_reply(r, 413, "RESOURCE_EXHAUSTED", "Request payload exceeds the size limit.");
+  if (decoded == 200) {
+    rc_json_t *lk = rc_get(&input, "lastKnownVersionNumber");
+    if (lk && lk->kind == FEMU_JSON_STRING) {
+      (void)femu_svc_parse_u64_strict(lk->u.str_val, &last_known);
+    } else if (lk && lk->kind == FEMU_JSON_INT64 && lk->u.int64_val >= 0) {
+      last_known = (uint64_t)lk->u.int64_val;
+    } else if (lk && lk->kind == FEMU_JSON_UINT64) {
+      last_known = lk->u.uint64_val;
+    }
+  } else {
+    femu_slice_t enc = {0};
+    if (femu_http1_get_header(r->req, "content-encoding", &enc) &&
+        !(enc.len == 8U && strncasecmp((const char *)enc.ptr, "identity", 8U) == 0)) {
+      return invalid(r, "Invalid JSON payload received.");
+    }
+  }
+  uint64_t observed = r->store ? r->store->head : 0U;
+  uint64_t prev = observed > 0U ? observed - 1U : 0U;
+  uint64_t sent = (last_known > observed) ? prev : (last_known > prev ? last_known : prev);
+  femu_sbuf_t body;
+  femu_sbuf_init(&body, r->arena, 128U);
+  bool first = true;
+  while (sent < observed) {
+    uint64_t ver = ++sent;
+    char frame[96];
+    int n = snprintf(frame, sizeof(frame), "%s{\n  \"latestTemplateVersionNumber\": \"%" PRIu64 "\"\n}\n",
+                     first ? "[" : ",\r\n", ver);
+    if (n <= 0 || !femu_sbuf_put(&body, frame, (size_t)n)) return internal(r);
+    first = false;
+  }
+  r->out->body = femu_slice_from_bytes(body.buf, body.len);
+  return true;
+}
+
+static uint64_t rc_project_number(const femu_server_t *srv) {
+  uint64_t hash = UINT64_C(0xcbf29ce484222325);
+  for (const char *c = srv->project_id; *c; ++c) hash = (hash ^ (uint8_t)*c) * UINT64_C(0x100000001b3);
+  uint64_t num = 100000000000ULL + hash % 900000000000ULL;
+  const femu_profile_t *profile = &srv->services.profile;
+  for (size_t i = 0; i < profile->auth_project_number_count; ++i) {
+    if (rc_eq(profile->auth_project_numbers[i].project, srv->project_id)) num = profile->auth_project_numbers[i].number;
+  }
+  return num;
+}
+
+bool femu_rc_is_client_preflight(const femu_server_t *srv, const femu_http1_req_t *req) {
+  femu_slice_t path = req->path_raw, project;
+  if (path.len < 13U || memcmp(path.ptr, "/v1/projects/", 13U) != 0) return false;
+  path.ptr += 13U;
+  path.len -= 13U;
+  if (!split(&path, &project)) return false;
+  if (!rc_eq(path, "namespaces/firebase:fetch") &&
+      !rc_eq(path, "namespaces/firebase:streamFetchInvalidations")) {
+    return false;
+  }
+  femu_slice_t acrm = {0};
+  if (!femu_http1_get_header(req, "access-control-request-method", &acrm) || !rc_eq(acrm, "POST")) {
+    return false;
+  }
+  if (rc_eq(project, srv->project_id)) return true;
+  uint64_t num = rc_project_number(srv);
+  char number[32];
+  snprintf(number, sizeof(number), "%" PRIu64, num);
+  return num != 0U && rc_eq(project, number);
+}
+
 bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool authorized, bool ui, femu_rc_reply_t *out) {
   femu_slice_t path = req->path_raw, project, ns = femu_slice_from_cstr("firebase");
   if (path.len < 13 || memcmp(path.ptr, "/v1/projects/",13)) return false;
@@ -1105,7 +1177,9 @@ bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool auth
   path.len -= 13;
   if (!split(&path,&project)) return false;
   bool post = rc_eq(req->method,"POST"), get = rc_eq(req->method,"GET");
-  bool client = post && !ui && rc_eq(path,"namespaces/firebase:fetch");
+  bool client_fetch = post && !ui && rc_eq(path,"namespaces/firebase:fetch");
+  bool client_stream = post && !ui && rc_eq(path,"namespaces/firebase:streamFetchInvalidations");
+  bool client = client_fetch || client_stream;
   bool explicit_ns = !client && path.len >= 11 && !memcmp(path.ptr,"namespaces/",11);
   if (explicit_ns) {
     path.ptr += 11;
@@ -1153,7 +1227,8 @@ bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool auth
   if (!r.store) return internal(&r);
   femu_rc_version_t *head = femu_rc_find(r.store,r.store->head);
   rc_json_t *doc = head ? &head->root : NULL;
-  if (client) return fetch(&r,doc,femu_slice_from_cstr(srv->project_id));
+  if (client_stream) return stream_invalidations(&r);
+  if (client_fetch) return fetch(&r,doc,femu_slice_from_cstr(srv->project_id));
   if (!(admin && (get || rc_eq(req->method,"PUT"))) && !(list && get) && !(rollback && post) && !(defaults && get) && !(plane && get))
     return error_reply(&r,405,"METHOD_NOT_ALLOWED","Method not allowed");
   if (!allowed(&r,list ? "pageSize pageToken startTime endTime endVersionNumber" : defaults ? "format" :

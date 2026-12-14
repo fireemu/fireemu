@@ -278,6 +278,7 @@ typedef struct {
   bool listen_stream_lifetime_one_hour; /* `firestore.listenStreamLifetime`: `oneHour` (true) or `unlimited` */
   bool auth_tenant_id_format_generated; /* `auth.tenantIdFormat`: `generated` (true) or `readable` */
   bool pubsub_dead_letter_iam;
+  bool pubsub_rest_negative_cache;
   bool database_default_access_locked;
   bool functions_auth_blocking_token_production;
   uint32_t functions_task_dispatch_deadline_seconds;

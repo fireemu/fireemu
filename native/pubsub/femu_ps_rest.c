@@ -2320,6 +2320,14 @@ void femu_ps_rest_handle(femu_ps_service_t *svc, const femu_ps_rest_request_t *r
     femu_ps_buf_free(&why);
   }
   c->schema = FEMU_PS_SCHEMA_MAP;
+  if (request->neg_cached_404) {
+    char msg[512];
+    snprintf(msg, sizeof(msg), "Resource not found (resource=%.*s).",
+             (int)request->neg_resource_id.len, (const char *)request->neg_resource_id.ptr);
+    fail_status(c, 404U, "NOT_FOUND", msg);
+    error_reply(c, reply);
+    goto done;
+  }
   if (dispatch(c, request->method, request->path, request->query, &body, request->body)) {
     reply->status = 200U;
     reply->content_type = REST_JSON_TYPE;

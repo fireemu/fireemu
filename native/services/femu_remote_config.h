@@ -41,6 +41,7 @@ typedef struct femu_rc_store {
 } femu_rc_store_t;
 
 femu_i128_t femu_rc_now(femu_server_t *srv);
+bool femu_rc_is_client_preflight(const femu_server_t *srv, const femu_http1_req_t *req);
 bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool authorized, bool ui, femu_rc_reply_t *out);
 bool femu_rc_wire(femu_arena_t *arena, const femu_http1_req_t *req, femu_rc_reply_t *reply, femu_http_header_t headers[5], size_t *count);
 femu_rc_store_t *femu_rc_get_store(femu_server_t *srv, bool server);
