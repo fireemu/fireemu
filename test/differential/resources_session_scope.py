@@ -116,7 +116,7 @@ def project_resources(result, enabled, session, caller, reference):
     if session in {"unknown", "encoded", "deleted", "longUnknown"}:
         assert status == 404, result
         return status, cache, document
-    assert status == 200 and document["complete"] == reference, result
+    assert status == 200 and document["complete"] is True, result
     assert document["project"] == (PROJECT if session == "default" else NAMED_PROJECT), result
     assert document["session"] == SESSION_NAME[session] and document["schemaVersion"] == 1, result
     assert document["rootBudget"] == 64, result

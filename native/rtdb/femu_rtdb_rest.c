@@ -93,7 +93,7 @@ struct femu_rtdb_db {
   /* One generator for the whole server, so push ids increase across namespaces. */
   femu_rtdb_push_id_gen_t push_ids;
   femu_rtdb_push_id_gen_t sessions;
-  uint64_t clients, errors;
+  uint64_t clients, errors, listen_serial;
   femu_rtdb_ws_t *sockets;
   int64_t last_now_ms;
   /* Sorted by the bytes of the name. */
@@ -410,6 +410,7 @@ typedef struct {
   /* `auth` as the rules see it (`Access::auth`): a user's, an administrator's override, else NULL (null). */
   const femu_rtdb_json_t *auth;
   femu_rtdb_err_t patch_error;
+  uint16_t admission_error;
   const femu_rtdb_patch_entry_t *patch_entries;
   bool preserve_patch_order;
   bool want_etag;
@@ -888,6 +889,29 @@ bool femu_rtdb_rest_anonymous_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, co
 static void ws_notify(const rest_call_t *call, const femu_rtdb_path_t *base, const femu_rtdb_path_t *paths,
                       size_t count, const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after);
 
+static const char *admission_message(uint16_t status) {
+  return status == 400 ? "This request would cause a function payload exceeding the maximum size allowed."
+                       : "Functions event admission unavailable";
+}
+
+/* Consume the private candidate. On success the caller receives the old root for listener delivery. */
+static bool admit_write(rest_call_t *call, const femu_rtdb_path_t *path, femu_rtdb_tree_t *candidate, femu_rtdb_tree_t *tree) {
+  const femu_rtdb_rest_observer_t *obs = call->observer;
+  if (obs && obs->admit) {
+    call->admission_error = obs->admit(obs->admit_ctx, call->ns, path, tree, candidate, call->access, call->auth);
+    if (call->admission_error) {
+      femu_rtdb_tree_destroy(candidate);
+      if (call->response) answer_error(call->response, call->admission_error, admission_message(call->admission_error));
+      return false;
+    }
+  }
+  femu_rtdb_tree_t before;
+  femu_rtdb_tree_save_scope(tree, &before);
+  femu_rtdb_tree_restore_scope(tree, candidate);
+  *candidate = before;
+  return true;
+}
+
 static void observe_read_permissions(const rest_call_t *call) {
   ws_notify(call, NULL, NULL, 0U, NULL, NULL);
   if (call->observer != NULL && call->observer->read_permissions_changed != NULL) {
@@ -1354,14 +1378,18 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
-  bool observed = call->db->sockets != NULL || (call->observer != NULL && call->observer->committed_set != NULL);
+  bool observed = call->db->sockets != NULL || (call->observer && (call->observer->committed_set || call->observer->admit));
   femu_rtdb_tree_t before;
   if (observed) femu_rtdb_tree_save_scope(tree, &before);
-  femu_rtdb_err_t err = femu_rtdb_tree_set(tree, &call->path, value, context, &written);
+  femu_rtdb_err_t err = femu_rtdb_tree_set(observed ? &before : tree, &call->path, value, context, &written);
   if (observed) {
     if (err == FEMU_RTDB_OK) {
+      if (!admit_write(call, &call->path, &before, tree)) {
+        femu_rtdb_tree_destroy(&written);
+        return;
+      }
       ws_notify(call, &call->path, NULL, 1U, &before, tree);
-      if (call->observer != NULL && call->observer->committed_set != NULL) {
+      if (call->observer && call->observer->committed_set) {
         call->observer->committed_set(call->observer->ctx, call->ns, &call->path, &before, tree, false);
       }
     }
@@ -1407,15 +1435,18 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
-  bool observed = has_child_path && (call->db->sockets != NULL || (call->observer != NULL && call->observer->committed_set != NULL));
+  bool observed = has_child_path && (call->db->sockets != NULL || (call->observer && (call->observer->committed_set || call->observer->admit)));
   femu_rtdb_tree_t before;
   if (observed) femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_err_t err =
-      femu_rtdb_tree_set_child(tree, &call->path, (const uint8_t *)id, FEMU_RTDB_PUSH_ID_LEN, body->json, context, NULL);
+      femu_rtdb_tree_set_child(observed ? &before : tree, &call->path, (const uint8_t *)id, FEMU_RTDB_PUSH_ID_LEN, body->json, context, NULL);
   if (observed) {
     if (err == FEMU_RTDB_OK) {
+      if (!admit_write(call, &pushed, &before, tree)) {
+        return;
+      }
       ws_notify(call, &pushed, NULL, 1U, &before, tree);
-      if (call->observer != NULL && call->observer->committed_set != NULL) {
+      if (call->observer && call->observer->committed_set) {
         call->observer->committed_set(call->observer->ctx, call->ns, &pushed, &before, tree, true);
       }
     }
@@ -1466,7 +1497,7 @@ static void answer_patch_error(rest_call_t *call, femu_rtdb_err_t err) {
 static void ws_commit_patch(rest_call_t *call, const femu_rtdb_path_t *paths, size_t count,
                             const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after) {
   ws_notify(call, &call->path, paths, count, before, after);
-  if (call->observer != NULL && call->observer->committed_patch != NULL) {
+  if (call->observer && call->observer->committed_patch) {
     call->observer->committed_patch(call->observer->ctx, call->ns, &call->path, paths, count, before, after);
   }
 }
@@ -1552,13 +1583,14 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
     answer_too_large(call->response);
     return;
   }
-  bool observed = count != 0U && (call->db->sockets != NULL || (call->observer != NULL && call->observer->committed_patch != NULL));
+  bool observed = count != 0U && (call->db->sockets != NULL || (call->observer && (call->observer->committed_patch || call->observer->admit)));
   femu_rtdb_tree_t original;
   if (rules == NULL) {
     if (observed) femu_rtdb_tree_save_scope(tree, &original);
-    femu_rtdb_err_t err = femu_rtdb_tree_update_parsed(tree, joined, values, count, context);
+    femu_rtdb_err_t err = femu_rtdb_tree_update_parsed(observed ? &original : tree, joined, values, count, context);
     if (observed) {
       if (err == FEMU_RTDB_OK) {
+        if (!admit_write(call, &call->path, &original, tree)) return;
         ws_commit_patch(call, paths, count, &original, tree);
       }
       femu_rtdb_tree_destroy(&original);
@@ -1579,12 +1611,11 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
     if ((call->response->status == 200U || call->response->status == 204U) && response_within_limit(call)) {
       tree = namespace_tree(call->db, call->ns);
       if (tree != NULL && count != 0U) {
-        if (observed) femu_rtdb_tree_save_scope(tree, &original);
-        femu_rtdb_tree_restore_scope(tree, &trial);
         if (observed) {
-          ws_commit_patch(call, paths, count, &original, tree);
-          femu_rtdb_tree_destroy(&original);
-        }
+          if (!admit_write(call, &call->path, &trial, tree)) return;
+          ws_commit_patch(call, paths, count, &trial, tree);
+          femu_rtdb_tree_destroy(&trial);
+        } else femu_rtdb_tree_restore_scope(tree, &trial);
         return;
       }
       if (tree == NULL) answer_out_of_memory(call->response);

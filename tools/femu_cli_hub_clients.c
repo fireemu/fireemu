@@ -2,21 +2,29 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_cli_hub_clients.h"
 
+#ifdef _WIN32
+#define send femu_win_send
+#else
 #include <arpa/inet.h>
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifndef _WIN32
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -330,6 +338,12 @@ static int connect_loopback(const char *url, uint64_t connect_deadline_ms, bool 
     if (!sockaddr_is_loopback(ai->ai_addr, ai->ai_addrlen)) continue;
     int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (s < 0) continue;
+#ifdef SO_NOSIGPIPE
+    {
+      int one = 1;
+      (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
     int flags = fcntl(s, F_GETFL, 0);
     if (flags >= 0) (void)fcntl(s, F_SETFL, flags | O_NONBLOCK);
     int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
@@ -440,7 +454,11 @@ static int request(client_t *c, const char *url, const char *token, const char *
       *err_msg = timed_out ? "timed out" : strerror(errno);
       return timed_out ? 1 : 2;
     }
+#ifdef MSG_NOSIGNAL
+    ssize_t w = send(fd, req_buf + sent, req_len - sent, MSG_NOSIGNAL);
+#else
     ssize_t w = send(fd, req_buf + sent, req_len - sent, 0);
+#endif
     if (w < 0) {
       if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       close(fd);
@@ -499,6 +517,8 @@ static int request(client_t *c, const char *url, const char *token, const char *
   }
   c->status = strtol(sp + 1, NULL, 10);
   bool chunked = false;
+  bool has_content_length = false;
+  size_t content_length = 0U;
   for (const char *h = raw; h < sep;) {
     const char *eol = strstr(h, "\r\n");
     if (!eol || eol > sep) break;
@@ -509,6 +529,38 @@ static int request(client_t *c, const char *url, const char *token, const char *
           break;
         }
       }
+    } else if ((size_t)(eol - h) >= 15U && strncasecmp(h, "content-length:", 15U) == 0) {
+      const char *v = h + 15U;
+      const char *end = eol;
+      while (v < end && (*v == ' ' || *v == '\t')) v++;
+      while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
+      if (v == end) {
+        free(raw);
+        *err_msg = "malformed Content-Length header";
+        return 2;
+      }
+      size_t parsed = 0U;
+      for (const char *p = v; p < end; p++) {
+        if (*p < '0' || *p > '9') {
+          free(raw);
+          *err_msg = "malformed Content-Length header";
+          return 2;
+        }
+        size_t d = (size_t)(*p - '0');
+        if (parsed > (SIZE_MAX - d) / 10U) {
+          free(raw);
+          *err_msg = "Content-Length overflow";
+          return 2;
+        }
+        parsed = parsed * 10U + d;
+      }
+      if (has_content_length && content_length != parsed) {
+        free(raw);
+        *err_msg = "conflicting Content-Length headers";
+        return 2;
+      }
+      has_content_length = true;
+      content_length = parsed;
     }
     h = eol + 2;
   }
@@ -517,6 +569,10 @@ static int request(client_t *c, const char *url, const char *token, const char *
   bool ok = false;
   if (chunked) {
     ok = decode_chunked_body(c, body_ptr, resp_body_len);
+  } else if (has_content_length && resp_body_len != content_length) {
+    free(raw);
+    *err_msg = "truncated or mismatched HTTP response body";
+    return 2;
   } else if (femu_hub_response_fits(0U, resp_body_len)) {
     memcpy(c->response, body_ptr, resp_body_len);
     c->length = resp_body_len;
@@ -597,7 +653,11 @@ static int environment(client_t *c, bool json, bool shell) {
 
   char *output = NULL;
   size_t length = 0;
+#ifdef _WIN32
+  FILE *stream = tmpfile();
+#else
   FILE *stream = open_memstream(&output, &length);
+#endif
   if (!stream) return error(1, "out of memory");
   bool first = true, ok = true;
   if (json) fputc('{', stream);
@@ -629,6 +689,14 @@ static int environment(client_t *c, bool json, bool shell) {
   }
   if (json) fputs(first ? "}\n" : "\n}\n", stream);
   if (ferror(stream)) ok = false;
+#ifdef _WIN32
+  long end = ftell(stream);
+  if (end < 0 || fseek(stream, 0, SEEK_SET) || !(output = malloc((size_t)end + 1))) ok = false;
+  else {
+    length = fread(output, 1, (size_t)end, stream);
+    if (length != (size_t)end) ok = false;
+  }
+#endif
   if (fclose(stream)) ok = false;
   int rc = 0;
   if (!ok) rc = error(1, "out of memory");

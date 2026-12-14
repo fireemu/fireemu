@@ -1,0 +1,17 @@
+Generation	Operation	Instance
+1	write	match
+2	write	match
+1	create	match
+2	update	match
+2	write	miss
+2	create	miss
+1	update	match
+1	delete	miss
+2	delete	match
+1	create	miss
+1	update	miss
+1	delete	match
+2	delete	miss
+1	write	miss
+2	create	match
+2	update	miss

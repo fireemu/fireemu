@@ -239,7 +239,8 @@ typedef enum {
   FEMU_FN_TRIG_TASKS = 8,
   FEMU_FN_TRIG_REMOTE_CONFIG = 9,
   FEMU_FN_TRIG_ALERT = 10,
-  FEMU_FN_TRIG_EVENTARC = 11
+  FEMU_FN_TRIG_EVENTARC = 11,
+  FEMU_FN_TRIG_DATABASE = 12
 } femu_fn_trigger_kind_t;
 
 typedef enum {
@@ -305,6 +306,10 @@ typedef struct {
   bool consume_app_check_token;
   bool app_check_undetermined;
   bool invoker_restricted;
+
+  char db_ref[770];
+  char db_instance[256];
+  char db_type[64];
 
   /* Firestore trigger options */
   femu_fn_fs_event_t fs_event;
@@ -430,7 +435,7 @@ typedef struct {
   char event_id[FEMU_FN_REC_ID_CAP];
   char function_name[FEMU_FN_REC_NAME_CAP];
   char entry_point[FEMU_FN_REC_NAME_CAP];
-  char trigger_type[FEMU_FN_REC_TRIG_CAP]; /* "firestore", "storage", "auth", "pubsub", "schedule" */
+  char trigger_type[FEMU_FN_REC_TRIG_CAP]; /* "database", "firestore", "storage", "auth", "pubsub", "schedule" */
   uint8_t generation;
   uint32_t timeout_ms;
   femu_fn_retry_policy_t retry;
@@ -447,6 +452,11 @@ typedef struct {
   char task_region[64];
   uint32_t task_queue_index;
   uint64_t watchdog_mono_ms;
+  /* A delayed attempt keeps its original decision across plan replacement. */
+  uint64_t fault_due_ms;
+  uint16_t fault_status;
+  bool fault_dead_letter, fault_crash;
+  char fault_message[256];
   bool task_strict;
   bool task_production_gaps;
   bool task_name_released;
@@ -670,6 +680,7 @@ const char *femu_fn_event_state_name(femu_fn_event_state_t st);
 
 /* 7. Deterministic Event IDs & IPC Helpers */
 void femu_fn_remote_event_id(const char *project, uint64_t version, char out[32]);
+void femu_fn_database_id_bytes(const char *seed, uint8_t bytes[20]);
 void femu_fn_event_id_uuid(const char *seed, char out_uuid[37]);
 void femu_fn_storage_event_id(const char *seed, char out_id[32]);
 void femu_fn_pubsub_subscription_id(const char *project_id,

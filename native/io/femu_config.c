@@ -82,6 +82,7 @@ static inline uint8_t femu_config_scheduler_refusal(bool catch_up_ok, bool virtu
 #ifndef C2PULSE
 
 #include <errno.h>
+#include <sys/stat.h>
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -314,6 +315,165 @@ static const cfg_section_t k_sections_after_database[] = {
 
 static const femu_json_val_t *member(const femu_json_val_t *obj, const char *name) {
   return femu_json_object_get(obj, femu_slice_from_cstr(name));
+}
+
+static bool text_keys(const femu_json_val_t *v, const char *const *keys, size_t n) {
+  if (!v || v->kind != FEMU_JSON_OBJECT) return false;
+  for (size_t i = 0; i < v->u.object_val.count; i++)
+    if (!key_in(v->u.object_val.members[i].key, keys, n)) return false;
+  return true;
+}
+
+static bool text_choice(const femu_json_val_t *v, const char *const *choices, size_t n) {
+  return !v || (v->kind == FEMU_JSON_STRING && key_in(v->u.str_val, choices, n));
+}
+
+#define TEXT_ARGS(...) (const char *const[]){__VA_ARGS__}, (sizeof((const char *const[]){__VA_ARGS__}) / sizeof(char *))
+
+static bool text_alpha(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static bool text_language(femu_slice_t tag) {
+  if (!tag.len || femu_slice_eq(tag, femu_slice_from_cstr("auto"))) return true;
+  size_t start = 0;
+  for (size_t i = 0; i <= tag.len; i++) {
+    if (i == tag.len || tag.ptr[i] == '-') {
+      size_t n = i - start;
+      if (start ? (!n || n > 8) : (n < 2 || n > 3)) return false;
+      start = i + 1;
+    } else if (!text_alpha(tag.ptr[i]) && !(start && tag.ptr[i] >= '0' && tag.ptr[i] <= '9')) return false;
+  }
+  return true;
+}
+
+typedef struct { femu_slice_t scope, id; } text_identity_t;
+
+static bool text_identity(const femu_json_val_t *name, text_identity_t *out) {
+  if (!name || name->kind != FEMU_JSON_STRING) return false;
+  static const char *const labels[] = {"projects", "databases", "collectionGroups", "indexes"};
+  femu_slice_t path = name->u.str_val, parts[8];
+  size_t start = 0, count = 0;
+  for (size_t i = 0; i <= path.len; i++) {
+    if (i != path.len && path.ptr[i] != '/') continue;
+    if (count == 8 || i == start) return false;
+    parts[count++] = femu_slice_from_bytes(path.ptr + start, i - start);
+    start = i + 1;
+  }
+  if (count != 8) return false;
+  for (size_t i = 0; i < 4; i++)
+    if (!femu_slice_eq(parts[2*i], femu_slice_from_cstr(labels[i]))) return false;
+  if (!femu_services_valid_project_database(parts[1], parts[3]) ||
+      femu_firestore_validate_id(parts[5]) != FEMU_PATH_OK || parts[7].len > 128) return false;
+  for (size_t i = 0; i < parts[7].len; i++) {
+    uint8_t c = parts[7].ptr[i];
+    if (!text_alpha(c) && !(c >= '0' && c <= '9') && c != '-' && c != '_') return false;
+  }
+  out->scope = femu_slice_from_bytes(path.ptr, (size_t)(parts[4].ptr - path.ptr));
+  out->id = parts[7];
+  return true;
+}
+
+static const char *text_definition(const femu_json_val_t *entry, femu_arena_t *arena, text_identity_t *identity) {
+  const femu_json_val_t *idx = member(entry, "index"), *local = member(entry, "xFirebaseTestd");
+  if (idx && !text_keys(entry, TEXT_ARGS("index", "xFirebaseTestd"))) return "invalid text index entry";
+  if (!idx) idx = entry;
+  if (!text_keys(idx, TEXT_ARGS("name", "queryScope", "apiScope", "fields", "searchIndexOptions")))
+    return "unsupported text index property";
+  const femu_json_val_t *name = member(idx, "name");
+  if (!name || name->kind != FEMU_JSON_STRING) return "index.name is required";
+  if (!text_identity(name, identity)) return "invalid index.name";
+  if (!text_choice(member(idx, "queryScope"), TEXT_ARGS("COLLECTION", "COLLECTION_GROUP"))) return "unsupported queryScope";
+  if (!text_choice(member(idx, "apiScope"), TEXT_ARGS("ANY_API", "DATASTORE_MODE_API", "MONGODB_COMPATIBLE_API"))) return "unsupported apiScope";
+  const femu_json_val_t *fields = member(idx, "fields");
+  femu_slice_t paths[25];
+  if (!fields || fields->kind != FEMU_JSON_ARRAY || !fields->u.array_val.count || fields->u.array_val.count > COUNT_OF(paths))
+    return "index.fields must contain 1 to 25 fields";
+  for (size_t i = 0; i < fields->u.array_val.count; i++) {
+    const femu_json_val_t *field = &fields->u.array_val.items[i], *path = member(field, "fieldPath");
+    if (!text_keys(field, TEXT_ARGS("fieldPath", "searchConfig")) || !path || path->kind != FEMU_JSON_STRING ||
+        !femu_services_canonical_field_path(path->u.str_val, arena, &paths[i])) return "invalid fieldPath";
+    for (size_t j = 0; j < i; j++) if (femu_slice_eq(paths[i], paths[j])) return "duplicate fieldPath";
+    const femu_json_val_t *config = member(field, "searchConfig"), *text = member(config, "textSpec");
+    const femu_json_val_t *specs = member(text, "indexSpecs");
+    if (!text_keys(config, TEXT_ARGS("textSpec")) || !text_keys(text, TEXT_ARGS("indexSpecs")) ||
+        !specs || specs->kind != FEMU_JSON_ARRAY || specs->u.array_val.count != 1) return "exactly one indexSpec is supported";
+    const femu_json_val_t *spec = specs->u.array_val.items;
+    if (!text_keys(spec, TEXT_ARGS("indexType", "matchType")) ||
+        !text_choice(member(spec, "indexType"), TEXT_ARGS("TOKENIZED")) ||
+        !text_choice(member(spec, "matchType"), TEXT_ARGS("MATCH_GLOBALLY"))) return "unsupported text indexSpec";
+  }
+  const femu_json_val_t *options = member(idx, "searchIndexOptions");
+  const femu_json_val_t *lang = member(options, "textLanguage"), *override = member(options, "textLanguageOverrideFieldPath");
+  if (options && !text_keys(options, TEXT_ARGS("textLanguage", "textLanguageOverrideFieldPath"))) return "invalid searchIndexOptions";
+  if (lang && (lang->kind != FEMU_JSON_STRING || !text_language(lang->u.str_val))) return "invalid textLanguage";
+  femu_slice_t canonical;
+  if (override && (override->kind != FEMU_JSON_STRING || (override->u.str_val.len &&
+      !femu_services_canonical_field_path(override->u.str_val, arena, &canonical)))) return "invalid textLanguageOverrideFieldPath";
+  if (local && (!text_keys(local, TEXT_ARGS("state", "buildPolicy", "languageOverride")) ||
+      !text_choice(member(local, "state"), TEXT_ARGS("READY", "CREATING", "NEEDS_REPAIR")) ||
+      !text_choice(member(local, "buildPolicy"), TEXT_ARGS("synchronous", "manual", "validation-only")) ||
+      (!override && !text_choice(member(local, "languageOverride"), TEXT_ARGS("implicit", "disabled")))))
+    return "invalid xFirebaseTestd options";
+  return NULL;
+}
+#undef TEXT_ARGS
+
+const char *femu_config_text_indexes(femu_slice_t json, femu_arena_t *arena, const femu_json_val_t **out) {
+  femu_json_val_t root;
+  *out = NULL;
+  if (femu_json_parse(json, arena, &root) != FEMU_JSON_OK) return "invalid JSON";
+  const femu_json_val_t *version = member(&root, "schemaVersion"), *entries = member(&root, "indexes");
+  if (!version || version->kind != FEMU_JSON_INT64 || version->u.int64_val != 1) return "schemaVersion 1 is required";
+  if (!entries || entries->kind != FEMU_JSON_ARRAY) return "indexes must be an array";
+  size_t count = entries->u.array_val.count;
+  text_identity_t *ids = femu_arena_calloc(arena, count, sizeof(*ids));
+  if (count && !ids) return "out of memory";
+  for (size_t i = 0; i < count; i++) {
+    const char *why = text_definition(&entries->u.array_val.items[i], arena, &ids[i]);
+    if (why) {
+      int need = snprintf(NULL, 0, "indexes[%zu]: %s", i, why);
+      char *msg = need > 0 ? femu_arena_alloc(arena, (size_t)need + 1U) : NULL;
+      if (msg) {
+        snprintf(msg, (size_t)need + 1U, "indexes[%zu]: %s", i, why);
+        return msg;
+      }
+      return why;
+    }
+    size_t in_database = 1;
+    for (size_t j = 0; j < i; j++) {
+      if (!femu_slice_eq(ids[i].scope, ids[j].scope)) continue;
+      if (femu_slice_eq(ids[i].id, ids[j].id)) return "duplicate text index id";
+      if (++in_database > 200) return "more than 200 text indexes";
+    }
+  }
+  *out = entries;
+  return NULL;
+}
+
+const char *femu_config_load_text_indexes(const femu_config_t *cfg, femu_arena_t *arena, const femu_json_val_t **out,
+                                          char *detail, size_t capacity) {
+  if (!cfg->profile.firestore_enterprise) return "text indexes need firestore.edition = enterprise";
+  const char *path = cfg->firestore_text_index_file;
+  struct stat st;
+  if (stat(path, &st) == 0) {
+    if (!S_ISREG(st.st_mode)) return "not a regular file";
+    FILE *file = fopen(path, "rb");
+    if (file) {
+      const size_t limit = 1048576U;
+      size_t cap = st.st_size >= 0 && (uint64_t)st.st_size < limit ? (size_t)st.st_size + 1 : limit + 1;
+      uint8_t *buf = femu_arena_alloc(arena, cap);
+      size_t n = buf ? fread(buf, 1, cap, file) : 0;
+      bool failed = ferror(file);
+      fclose(file);
+      if (!buf) return "out of memory";
+      if (failed || n == cap) return "cannot read complete text index file within 1 MiB";
+      return femu_config_text_indexes(femu_slice_from_bytes(buf, n), arena, out);
+    }
+  }
+  int error = errno;
+  snprintf(detail, capacity, "%s (os error %d)", strerror(error), error);
+  return detail;
 }
 
 /* Refuses the first member of `obj` the reference does not know (`unknown config key <section>.<key>`). */

@@ -5,6 +5,8 @@ bool nondet_bool(void);
 int64_t nondet_length(void);
 
 void proof_source_display(void) {
+  uint8_t c = (uint8_t)nondet_length();
+  assert(femu_codebase_byte(c) == ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'));
   bool requested = nondet_bool(), custom = nondet_bool();
   bool isolated = femu_function_workers(requested, custom);
   int64_t count = nondet_length();

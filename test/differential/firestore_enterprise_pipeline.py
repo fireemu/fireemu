@@ -5,12 +5,15 @@ import firestore_enterprise_pipeline_remove as removal
 import firestore_enterprise_pipeline_sort as sorting
 import firestore_enterprise_pipeline_transactions as transactions
 
+import firestore_enterprise_transform as transform
+
 parser = argparse.ArgumentParser(description="Compare Enterprise REST pipeline behavior with the Rust reference.")
 parser.add_argument("native", type=pathlib.Path)
 parser.add_argument("reference", type=pathlib.Path)
 parser.add_argument("--offset-only", action="store_true")
 parser.add_argument("--remove-only", action="store_true")
 parser.add_argument("--sort-name-only", action="store_true")
+parser.add_argument("--transform-only", action="store_true")
 cli_args = parser.parse_args()
 BINARIES = [str(cli_args.reference.resolve()), str(cli_args.native.resolve())]
 
@@ -25,6 +28,16 @@ def case(binary, profile):
         ready = pathlib.Path(d)/'ready'
         config = pathlib.Path(d)/'config.json'
         config.write_text(json.dumps({'schemaVersion':1,'profile':profile,'daemon':{'clockStart':'2026-08-29T12:01:00Z'},'firestore':{'edition':'enterprise','apiMode':'native'}}))
+        if cli_args.transform_only:
+            catalog = pathlib.Path(d) / "indexes.json"
+            spec = {"indexType": "TOKENIZED", "matchType": "MATCH_GLOBALLY"}
+            field = {"fieldPath": "title", "searchConfig": {"textSpec": {"indexSpecs": [spec]}}}
+            index = {"name": "projects/demo-pipeline/databases/(default)/collectionGroups/items/indexes/words",
+                     "queryScope": "COLLECTION", "fields": [field]}
+            catalog.write_text(json.dumps({"schemaVersion": 1, "indexes": [{"index": index, "xFirebaseTestd": {"state": "READY"}}]}))
+            settings = json.loads(config.read_text())
+            settings["firestore"]["textIndexDefinitionFile"] = str(catalog)
+            config.write_text(json.dumps(settings))
         cmd = [binary,'up','--only','firestore','--project','demo-pipeline','--ready-file',str(ready),'--owner-stdin','--http-port','0','--firestore-port','0','--config',str(config)]
         if binary == BINARIES[0]: cmd += ['--ui-port','0','--hub-port','0','--logging-port','0']
         child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -43,6 +56,10 @@ def case(binary, profile):
                 assert code == 200, (binary, code)
             collection={'name':'collection','args':[{'referenceValue':'/items'}]}
             def run(stage): return request(host,'POST',path+':executePipeline',{'structuredPipeline':{'pipeline':{'stages':[collection]+stage}}})
+            if cli_args.transform_only:
+                def patch(name, fields):
+                    assert request(host, "PATCH", path + "/items/" + name, {"fields": fields})[0] == 200
+                return transform.cases(run, collection, patch)
             sort={'name':'sort','args':[{'mapValue':{'fields':{'direction':{'stringValue':'ascending'},'expression':{'fieldReferenceValue':'v'}}}}]}
             badsort={'name':'sort','args':[{'functionValue':{'name':'ascending','args':[{'fieldReferenceValue':'v'}]}}]}
             limit={'name':'limit','args':[{'integerValue':'1'}]}

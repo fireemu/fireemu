@@ -6,16 +6,22 @@
 
 #ifndef C2PULSE
 
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
+#ifndef _WIN32
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -30,6 +36,13 @@
 
 bool femu_set_nonblocking_cloexec(int fd) {
   if (fd < 0) return false;
+#ifdef _WIN32
+  if (femu_win_is_socket(fd)) {
+    u_long enabled = 1;
+    SOCKET sock = femu_win_socket_handle(fd);
+    return !ioctlsocket(sock, FIONBIO, &enabled) && SetHandleInformation((HANDLE)sock, HANDLE_FLAG_INHERIT, 0);
+  }
+#endif
   int fl = fcntl(fd, F_GETFL, 0);
   if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
     return false;
@@ -84,7 +97,14 @@ int femu_tcp_listen_host(const char *host, uint16_t requested_port, uint16_t *ou
   }
   if (requested_port != 0U) {
     int one = 1;
+#ifdef _WIN32
+    if (setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, (socklen_t)sizeof(one)) != 0) {
+      close(fd);
+      return -1;
+    }
+#else
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof(one));
+#endif
   }
   configure_tcp_nodelay_nosigpipe(fd);
 
@@ -308,7 +328,11 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
     if ((loop->poll_masks[i] & FEMU_EV_READ) != 0U) pfds[i].events |= POLLIN;
     if ((loop->poll_masks[i] & FEMU_EV_WRITE) != 0U) pfds[i].events |= POLLOUT;
   }
+#ifdef _WIN32
+  int rc = femu_win_poll(pfds, (nfds_t)loop->poll_count, timeout_ms, WSAPoll);
+#else
   int rc = poll(pfds, (nfds_t)loop->poll_count, timeout_ms);
+#endif
   if (rc < 0) {
     return errno == EINTR ? 0 : -1;
   }
@@ -381,9 +405,19 @@ bool femu_ready_file_publish(femu_ready_file_t *rf, const char *path, femu_slice
     free(copy);
     return false;
   }
+  uint64_t pub_dev = 0ULL, pub_ino = 0ULL;
+#ifdef _WIN32
+  bool ok = write_all_fd(fd, json_bytes.ptr, json_bytes.len) && (fsync(fd) == 0) &&
+            femu_win_file_identity_fd(fd, &pub_dev, &pub_ino);
+#else
   struct stat pub_st;
   bool ok = write_all_fd(fd, json_bytes.ptr, json_bytes.len) && (fsync(fd) == 0) &&
             (fstat(fd, &pub_st) == 0);
+  if (ok) {
+    pub_dev = (uint64_t)pub_st.st_dev;
+    pub_ino = (uint64_t)pub_st.st_ino;
+  }
+#endif
   (void)close(fd);
   if (!ok) {
     (void)unlink(tmp_path);
@@ -402,8 +436,8 @@ bool femu_ready_file_publish(femu_ready_file_t *rf, const char *path, femu_slice
   memcpy(rf->path, path, plen + 1U);
   rf->bytes = copy;
   rf->len = json_bytes.len;
-  rf->dev = (uint64_t)pub_st.st_dev;
-  rf->ino = (uint64_t)pub_st.st_ino;
+  rf->dev = pub_dev;
+  rf->ino = pub_ino;
   rf->active = true;
   return true;
 }
@@ -421,8 +455,14 @@ void femu_ready_file_withdraw(femu_ready_file_t *rf) {
   int fd = open(rf->path, open_flags);
   if (fd >= 0) {
     struct stat st;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_dev == rf->dev &&
-        (uint64_t)st.st_ino == rf->ino && (size_t)st.st_size == rf->len) {
+    uint64_t cur_dev = 0ULL, cur_ino = 0ULL;
+#ifdef _WIN32
+    bool id_ok = (fstat(fd, &st) == 0) && S_ISREG(st.st_mode) && femu_win_file_identity_fd(fd, &cur_dev, &cur_ino);
+#else
+    bool id_ok = (fstat(fd, &st) == 0) && S_ISREG(st.st_mode);
+    if (id_ok) { cur_dev = (uint64_t)st.st_dev; cur_ino = (uint64_t)st.st_ino; }
+#endif
+    if (id_ok && cur_dev == rf->dev && cur_ino == rf->ino && (size_t)st.st_size == rf->len) {
       bool same = true;
       if (rf->len > 0U) {
         uint8_t *check = (uint8_t *)malloc(rf->len);
@@ -440,11 +480,19 @@ void femu_ready_file_withdraw(femu_ready_file_t *rf) {
         }
       }
       (void)close(fd);
+#ifdef _WIN32
+      uint64_t ldev = 0ULL, lino = 0ULL;
+      if (same && femu_win_file_identity_path(rf->path, &ldev, &lino) &&
+          ldev == rf->dev && lino == rf->ino) {
+        (void)unlink(rf->path);
+      }
+#else
       struct stat lst;
       if (same && lstat(rf->path, &lst) == 0 && S_ISREG(lst.st_mode) &&
           (uint64_t)lst.st_dev == rf->dev && (uint64_t)lst.st_ino == rf->ino) {
         (void)unlink(rf->path);
       }
+#endif
     } else {
       (void)close(fd);
     }

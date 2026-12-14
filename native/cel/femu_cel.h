@@ -196,6 +196,7 @@ typedef struct {
    * database of `path_segs`) fail instead of reading a missing document (reference `eval.rs` `read_document`,
    * FS-8; the strict profile). */
   bool non_document_access_fails;
+  struct femu_cel_coverage *coverage; /* Optional, owned by the caller or the service's ruleset. */
 } femu_cel_eval_req_t;
 
 typedef struct {
@@ -207,7 +208,62 @@ typedef struct {
 
 typedef struct femu_cel_ruleset femu_cel_ruleset_t;
 
+#define FEMU_CEL_TRACE_CAPACITY 100U
+#define FEMU_CEL_VALUE_LIMIT 64U
+
+typedef struct {
+  uint32_t line, column, start, end, after_subtree;
+} femu_cel_position_t;
+
+typedef struct femu_cel_observation {
+  struct femu_cel_observation *next;
+  femu_cel_val_t value;
+  uint64_t count, last_request, request_count;
+  bool truncated;
+  const femu_cel_position_t *cause;
+  femu_slice_t member;
+  bool null_member;
+} femu_cel_observation_t;
+
+typedef struct {
+  femu_cel_observation_t *values;
+  uint64_t omitted, last_request, request_omitted;
+} femu_cel_counts_t;
+
+typedef struct {
+  char *json;
+  uint64_t order;
+} femu_cel_trace_t;
+
+typedef struct femu_cel_coverage {
+  const femu_cel_position_t *positions;
+  uint32_t size;
+  femu_cel_counts_t *counts;
+  uint64_t observations, distinct, expressions, bytes, serial, sequence;
+  bool tracing;
+  femu_slice_t storage_source;
+  uint32_t evaluated_line;
+  const femu_cel_position_t *cause;
+  femu_slice_t member; /* Borrowed from this ruleset's constant pool. */
+  bool null_member;
+  femu_cel_trace_t traces[FEMU_CEL_TRACE_CAPACITY];
+  femu_arena_t arena;
+} femu_cel_coverage_t;
+
+femu_cel_coverage_t *femu_cel_coverage(const femu_cel_ruleset_t *rules, femu_cel_service_t service);
+bool femu_cel_coverage_init(femu_cel_coverage_t *coverage, const femu_cel_ruleset_t *rules);
+void femu_cel_coverage_destroy(femu_cel_coverage_t *coverage);
+
 /* --- C-with-PAL verified budget, overflow-guard, & static limit kernels --- */
+
+static inline uint64_t femu_cel_count_hit(uint64_t hits)
+  _ensures(return >= hits)
+  _ensures(hits < 18446744073709551615ULL ==> return == hits + 1ULL)
+  _ensures(hits == 18446744073709551615ULL ==> return == hits)
+{
+  if (hits == UINT64_MAX) return hits;
+  return hits + 1ULL;
+}
 
 static inline bool femu_cel_budget_charge(uint32_t used,
                                           uint32_t delta,

@@ -308,6 +308,9 @@ struct femu_product_ops;
 extern const struct femu_product_ops femu_rtdb_product_ops;
 /* The database behind the port's context (for tests). */
 struct femu_rtdb_db *femu_rtdb_server_db(void *ctx);
+typedef void (*femu_rtdb_root_fn)(void *context, femu_slice_t ns, uint64_t client, size_t count, bool sse);
+void femu_rtdb_visit_listens(const femu_rtdb_db_t *db, femu_rtdb_root_fn visit, void *context);
+void femu_rtdb_visit_resources(const void *server, femu_rtdb_root_fn visit, void *context);
 
 /* What is not served yet (`femu_rtdb_rest_pending`). */
 typedef enum {
@@ -365,6 +368,11 @@ typedef struct {
   /* The batch has committed. All paths are normalized and absolute, and only borrowed during the callback. */
   void (*committed_patch)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base, const femu_rtdb_path_t *paths,
                           size_t count, const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after);
+  /* Return zero to commit or an HTTP refusal status to discard the entire write. */
+  uint16_t (*admit)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base,
+                  const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after,
+                  femu_rtdb_access_t access, const femu_rtdb_json_t *auth);
+  void *admit_ctx;
 } femu_rtdb_rest_observer_t;
 
 void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,

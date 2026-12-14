@@ -7,6 +7,7 @@
 #include "FemuWsSpec.h"
 #include "femu_product_port.h"
 #include "femu_ws.h"
+#include "femu_fault_plan.h"
 
 #define FEMU_TEST_SUITES_SERVER_INFRA(X)   \
   X(test_server_infra_ws_accept_key)       \
@@ -16,6 +17,7 @@
   X(test_server_infra_ws_close_payloads)   \
   X(test_server_infra_ws_pict)             \
   X(test_server_infra_config_limits)       \
+  X(test_server_infra_fault_engine)        \
   X(test_server_infra_product_http1)       \
   X(test_server_infra_product_guards)      \
   X(test_server_infra_ws_live)             \
@@ -1107,13 +1109,194 @@ static void si_control(femu_server_t *srv, const char *method, const char *path,
   CHECK(strstr((const char *)response, expected) != NULL);
 }
 
+static const char *si_fault_request(femu_server_t *srv, const char *method, const char *json) {
+  femu_http1_req_t req = {.method = femu_slice_from_cstr(method), .body = femu_slice_from_cstr(json),
+                         .path_raw = femu_slice_from_cstr("/v1/sessions/default/faultPlan")};
+  femu_server_route_reply_t reply = {0};
+  femu_arena_reset_state(&srv->scratch_arena);
+  CHECK(femu_control_sessions_route(srv, &req, true, (femu_i128_t){0}, &reply));
+  CHECK(reply.status == 200);
+  return (const char *)reply.body.ptr;
+}
+
+static const char *si_direct_control(femu_server_t *srv, const char *method, const char *path, const char *body,
+                                     const char *expected) {
+  femu_http1_req_t req = {.method = femu_slice_from_cstr(method), .body = femu_slice_from_cstr(body),
+                         .path_raw = femu_slice_from_cstr(path)};
+  femu_server_route_reply_t reply = {0};
+  femu_arena_reset_state(&srv->scratch_arena);
+  CHECK(femu_control_sessions_route(srv, &req, true, (femu_i128_t){0}, &reply));
+  CHECK(reply.status == 200);
+  CHECK(strstr((const char *)reply.body.ptr, expected));
+  return (const char *)reply.body.ptr;
+}
+
+static void si_fault_snapshots(femu_server_t *srv) {
+  char line[256], action[32];
+  femu_btree_init(&srv->store);
+  CHECK(femu_services_init(&srv->services, &srv->store));
+  srv->services.fault_server = srv;
+  srv->services.project_id = femu_slice_from_cstr(srv->project_id);
+  srv->services.profile.auth_sessions = srv->sessions;
+  si_direct_control(srv, "POST", "/v1/sessions", "{\"name\":\"other\",\"project\":\"demo-other\"}", "\"created\":true");
+  const char *other = "/v1/sessions/other/faultPlan";
+  const char *rules = "{\"rules\":[{\"match\":{\"operation\":\"functions.invoke\"},\"action\":{\"type\":\"crashRunner\"}}]}";
+  femu_slice_t owner = femu_slice_from_cstr("demo-other");
+  FILE *cases = fopen("verification/pict/faultsnap.tsv", "r");
+  CHECK(cases && fgets(line, sizeof(line), cases));
+  unsigned calls, restores;
+  while (fgets(line, sizeof(line), cases)) {
+    CHECK(sscanf(line, "%u %31s %u", &calls, action, &restores) == 3);
+    if (calls) si_direct_control(srv, "PUT", other, rules, "\"installed\":true");
+    for (unsigned i = 0; i < calls; i++)
+      CHECK(femu_fault_decide(&srv->services, owner, "functions.invoke", "a", NULL).crash);
+    const char *before = si_direct_control(srv, "GET", other, "", "\"fired\":[");
+    char *saved = malloc(strlen(before) + 1);
+    CHECK(saved);
+    strcpy(saved, before);
+    if (calls == 1) CHECK(femu_fault_snapshot_bytes(femu_fault_lookup(srv->sessions, owner)) == 595);
+    si_direct_control(srv, "POST", "/v1/sessions/other/snapshots", "{\"name\":\"saved\"}", "\"faults\"");
+    if (calls) CHECK(femu_fault_decide(&srv->services, owner, "functions.invoke", "b", NULL).crash);
+    if (!strcmp(action, "delete")) si_direct_control(srv, "DELETE", other, "", "\"installed\":false");
+    else si_direct_control(srv, "PUT", other, "{\"rules\":[]}", "\"installed\":true");
+    for (unsigned i = 0; i < restores; i++) {
+      si_direct_control(srv, "POST", "/v1/sessions/other/snapshots/saved:restore", "", "\"restored\":true");
+      const char *body = si_direct_control(srv, "GET", other, "", "\"fired\":[");
+      CHECK(!strcmp(body, saved));
+      if (calls) {
+        snprintf(line, sizeof(line), "\"droppedFired\":%u,\"counters\":{\"functions.invoke\":%u,\"functions.invoke|a\":%u}}",
+                 calls > 1000 ? calls - 1000 : 0, calls, calls);
+        CHECK(strstr(body, line) && strstr(body, "crashRunner"));
+        CHECK(strstr(body, calls == 1 ? "\"occurrence\":1,\"functionOccurrence\":1" : "\"occurrence\":1001,\"functionOccurrence\":1001"));
+        CHECK(femu_fault_decide(&srv->services, owner, "functions.invoke", "a", NULL).crash);
+      } else CHECK(strstr(body, "\"plan\":null,"));
+    }
+    free(saved);
+    si_direct_control(srv, "DELETE", "/v1/sessions/other/snapshots/saved", "", "\"retained\":0");
+    si_direct_control(srv, "DELETE", other, "", "\"installed\":false");
+  }
+  fclose(cases);
+  bool changed;
+  CHECK(femu_btree_upsert(&srv->services.storage_store, femu_slice_from_cstr("obj/photos/cat"),
+                          femu_slice_from_cstr("{\"size\":\"12\"}"), &changed) == FEMU_STORE_OK);
+  CHECK(femu_btree_upsert(&srv->services.storage_store, femu_slice_from_cstr("ver/photos/cat"),
+                          femu_slice_from_cstr("{\"size\":\"7\"}"), &changed) == FEMU_STORE_OK);
+  femu_server_route_reply_t reply = {0};
+  femu_control_resources(srv, &reply, femu_slice_from_cstr("default"), true);
+  CHECK(reply.status == 200);
+  const char *resources = (const char *)reply.body.ptr;
+  CHECK(strstr(resources, "\"kind\":\"bucket\",\"id\":\"photos\",\"count\":1,\"bytes\":19,\"outstanding\":false"));
+  CHECK(strstr(resources, "\"service\":\"remote_config\""));
+  CHECK(strstr(resources, "\"id\":\"retained.bytes\",\"measure\":\"estimate\",\"unit\":\"bytes\",\"current\":364"));
+  CHECK(strstr(resources, "\"id\":\"unacked.bytes\",\"measure\":\"logical\",\"unit\":\"bytes\",\"current\":0"));
+  CHECK(strstr(resources, "\"service\":\"database\",\"gauges\":[{\"id\":\"namespaces\""));
+  femu_control_resources(srv, &reply, femu_slice_from_cstr("other"), true);
+  CHECK(reply.status == 200 && !strstr((const char *)reply.body.ptr, "photos"));
+  femu_services_destroy(&srv->services);
+  femu_btree_destroy(&srv->store);
+}
+
+static void test_server_infra_fault_engine(void) {
+  CHECK(femu_fault_increment(UINT64_MAX - 1) == UINT64_MAX);
+  CHECK(femu_fault_increment(UINT64_MAX) == UINT64_MAX);
+  CHECK(femu_fault_increment(0) == 1);
+  femu_server_t *srv = calloc(1, sizeof(*srv));
+  CHECK(srv && femu_arena_init(&srv->scratch_arena, 65536));
+  strcpy(srv->project_id, "demo-test");
+  femu_services_t *svc = &srv->services;
+  svc->fault_server = srv;
+  femu_slice_t project = femu_slice_from_cstr(srv->project_id);
+  svc->project_id = project;
+  si_fault_request(srv, "PUT", "{\"rules\":[{\"match\":{\"function\":\"a\",\"eventType\":\"create\",\"nth\":2},"
+                   "\"action\":{\"type\":\"duplicate\",\"count\":2}},{\"match\":{\"operation\":\"functions.deliver\","
+                   "\"nth\":3},\"action\":{\"type\":\"duplicate\",\"count\":1}}]}");
+  CHECK(femu_fault_decide(svc, project, "functions.deliver", "b", "create").copies == 0);
+  CHECK(femu_fault_decide(svc, project, "functions.deliver", "a", "update").copies == 0);
+  CHECK(femu_fault_decide(svc, project, "functions.deliver", "a", "create").copies == 3);
+  const char *report = si_fault_request(srv, "GET", "");
+  CHECK(strstr(report, "\"occurrence\":3,\"functionOccurrence\":2,\"function\":\"a\",\"action\":\"duplicate x2\""));
+  CHECK(strstr(report, "\"functions.deliver|a\":2,\"functions.deliver|b\":1"));
+  si_fault_request(srv, "PUT", "{\"rules\":[{\"match\":{\"operation\":\"storage.read\"},"
+                   "\"action\":{\"type\":\"returnError\",\"code\":\"429\"}}]}");
+  femu_http1_req_t read = {.method = femu_slice_from_cstr("GET"), .path_raw = femu_slice_from_cstr("/v0/b/demo-test.appspot.com/o/item")};
+  femu_http_header_t headers[32];
+  const char *reason, *ct;
+  uint16_t status;
+  size_t count;
+  femu_slice_t body;
+  CHECK(femu_storage_serve_http1(svc, &read, project, (femu_i128_t){0}, &srv->scratch_arena, &status, &reason,
+                                 &ct, headers, 32, &count, &body));
+  CHECK(status == 429);
+  for (unsigned i = 0; i < 1001; i++) {
+    femu_fault_t result = femu_fault_decide(svc, project, "storage.read", NULL, NULL);
+    CHECK(result.http == 429 && !result.drop);
+  }
+  report = si_fault_request(srv, "GET", "");
+  CHECK(strstr(report, "\"fired\":[{\"operation\":\"storage.read\",\"occurrence\":3,"));
+  CHECK(strstr(report, "\"droppedFired\":2,\"counters\":{\"storage.read\":1002}"));
+  femu_vclock_init_frozen(&srv->clock, (femu_i128_t){0}, true);
+  si_fault_request(srv, "PUT", "{\"rules\":["
+                   "{\"match\":{\"operation\":\"firestore.commit\"},\"action\":{\"type\":\"delay\",\"seconds\":3}},"
+                   "{\"match\":{\"operation\":\"firestore.commit\"},\"action\":{\"type\":\"transactionConflict\"}},"
+                   "{\"match\":{\"operation\":\"storage.upload\"},\"action\":{\"type\":\"transactionConflict\"}},"
+                   "{\"match\":{\"operation\":\"functions.invoke\",\"nth\":1},\"action\":{\"type\":\"deadLetter\"}},"
+                   "{\"match\":{\"operation\":\"functions.invoke\",\"nth\":2},\"action\":{\"type\":\"crashRunner\"}},"
+                   "{\"match\":{\"operation\":\"firestore.beginTransaction\"},\"action\":{\"type\":\"dropConnection\"}}]}");
+  femu_fault_t conflict = femu_fault_decide(svc, project, "firestore.commit", NULL, NULL);
+  CHECK(conflict.http == 409 && conflict.grpc == 10 && conflict.delay == 3);
+  CHECK(femu_i128_cmp(femu_vclock_sample(&srv->clock, (femu_i128_t){0}), femu_i128_from_sec_nanos(3, 0)) == 0);
+  CHECK(femu_fault_decide(svc, project, "storage.upload", NULL, NULL).http == 412);
+  CHECK(femu_fault_decide(svc, project, "functions.invoke", "a", "create").dead_letter);
+  CHECK(femu_fault_decide(svc, project, "functions.invoke", "a", NULL).crash);
+  CHECK(femu_fault_decide(svc, project, "firestore.beginTransaction", NULL, NULL).drop);
+  CHECK(strstr(si_fault_request(srv, "GET", ""), "\"action\":\"delay 3s\""));
+  si_fault_request(srv, "DELETE", "");
+  CHECK(!femu_fault_decide(svc, project, "storage.read", NULL, NULL).http);
+  CHECK(strstr(si_fault_request(srv, "GET", ""), "\"plan\":null,\"fired\":[],\"droppedFired\":0,\"counters\":{}"));
+  si_fault_snapshots(srv);
+  femu_sessions_destroy(srv->sessions);
+  femu_arena_destroy(&srv->scratch_arena);
+  free(srv);
+}
+
 static void si_control_diagnostics(femu_server_t *srv) {
   const char *plan = "/v1/sessions/default/faultPlan";
   si_control(srv, "GET", "/v1/limits", "", "200 OK", "AUTH-LIMIT-CUSTOM-CLAIMS-BYTES");
   si_control(srv, "POST", "/v1/projects/demo-test/topics/jobs:publish", "{}", "404 Not Found", "no functions runtime");
   si_control(srv, "GET", plan, "", "200 OK", "\"plan\":null");
-  si_control(srv, "PUT", plan, "{\"seed\":42,\"rules\":[{\"match\":{\"operation\":\"firestore.read\"},"
-             "\"action\":{\"type\":\"timeout\"}}]}", "501 Not Implemented", "UNIMPLEMENTED");
+  FILE *cases = fopen("verification/pict/wave3fault.tsv", "r");
+  char line[256], op[32], action[32];
+  unsigned nth;
+  CHECK(cases != NULL && fgets(line, sizeof(line), cases) != NULL);
+  while (fgets(line, sizeof(line), cases)) {
+    CHECK(sscanf(line, "%31s %u %31s", op, &nth, action) == 3);
+    snprintf(line, sizeof(line), "{\"rules\":[{\"match\":{\"operation\":\"firestore.%s\",\"nth\":%u},"
+             "\"action\":{\"type\":\"%s\",\"code\":\"UNAVAILABLE\"}}]}", op, nth, action);
+    si_control(srv, "PUT", plan, line, "200 OK", "\"installed\":true");
+    for (unsigned i = 1; i <= nth; i++) {
+      bool read = strcmp(op, "read") == 0;
+      snprintf(line, sizeof(line), "%s /v1/projects/demo-test/databases/(default)/documents%s HTTP/1.1\r\n"
+               "Host: localhost\r\nAuthorization: Bearer owner\r\nConnection: close\r\nContent-Length: %u\r\n\r\n%s",
+               read ? "GET" : "POST", read ? "/items/absent" : ":commit", read ? 0U : 13U, read ? "" : "{\"writes\":[]}");
+      static uint8_t response[8192];
+      int fd = m7_connect_loopback(srv->bound_firestore_port);
+      (void)si_ask(srv, fd, line, response, sizeof(response), NULL, NULL);
+      close(fd);
+      CHECK((strstr((char *)response, "fault plan:") != NULL) == (i == nth));
+      if (i == nth) CHECK(strstr((char *)response, strcmp(action, "timeout") == 0 ? "504 " : "503 ") != NULL);
+    }
+    snprintf(line, sizeof(line), "\"counters\":{\"firestore.%s\":%u}", op, nth);
+    si_control(srv, "GET", plan, "", "200 OK", line);
+    snprintf(line, sizeof(line), "\"fired\":[{\"operation\":\"firestore.%s\",\"occurrence\":%u", op, nth);
+    si_control(srv, "GET", plan, "", "200 OK", line);
+  }
+  fclose(cases);
+  si_control(srv, "POST", "/v1/sessions/default/snapshots", "{\"name\":\"faults\"}", "200 OK", "\"name\":\"faults\"");
+  si_control(srv, "DELETE", plan, "", "200 OK", "\"installed\":false");
+  si_control(srv, "POST", "/v1/sessions/default/snapshots/faults:restore", "{}", "200 OK", "\"restored\":true");
+  si_control(srv, "DELETE", "/v1/sessions/default/snapshots/faults", "", "200 OK", "\"deleted\":true");
+  si_control(srv, "GET", plan, "", "200 OK", line);
+  si_control(srv, "DELETE", plan, "", "200 OK", "\"installed\":false");
   si_control(srv, "PUT", plan, "{\"rules\":[{}]}", "400 Bad Request", "match is required");
   si_control(srv, "PUT", plan, "{\"rules\":[{\"match\":{\"operation\":\"firestore.read\"},"
              "\"action\":{\"type\":\"transactionConflict\"}}]}", "400 Bad Request", "does not apply");
@@ -1126,7 +1309,43 @@ static void si_control_diagnostics(femu_server_t *srv) {
   si_control(srv, "GET", "/v1/sessions/unknown/faultPlan", "", "404 Not Found", "no session");
   si_control(srv, "GET", "/v1/sessions/default/resources", "", "200 OK", "\"rootBudget\":64");
   si_control(srv, "POST", "/v1/sessions/default/resources:assertQuiescent", "{\"allow\":1}", "400 Bad Request", "allow must");
-  si_control(srv, "POST", "/v1/sessions/default/resources:assertQuiescent", "{}", "500 Internal Server Error", "quiescence cannot be asserted");
+  const char *quiet = "/v1/sessions/default/resources:assertQuiescent";
+  si_control(srv, "GET", "/v1/sessions/default/resources", "", "200 OK", "\"complete\":true");
+  si_control(srv, "POST", quiet, "{}", "200 OK", "\"quiescent\":true");
+  char tx_request[512];
+  static uint8_t tx_reply[2048];
+  const char *tx_body = "{}";
+  for (unsigned step = 0; step < 2; step++) {
+    snprintf(tx_request, sizeof(tx_request), "POST /v1/projects/demo-test/databases/(default)/documents:%s HTTP/1.1\r\n"
+             "Host: localhost\r\nAuthorization: Bearer owner\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n%s",
+             step ? "rollback" : "beginTransaction", strlen(tx_body), tx_body);
+    int fd = m7_connect_loopback(srv->bound_firestore_port);
+    (void)si_ask(srv, fd, tx_request, tx_reply, sizeof(tx_reply), NULL, NULL);
+    close(fd);
+    CHECK(strstr((char *)tx_reply, "200 OK"));
+    if (!step) {
+      tx_body = strstr((char *)tx_reply, "{\"transaction\":");
+      CHECK(tx_body != NULL);
+      si_control(srv, "POST", quiet, "{}", "409 Conflict", "\"kind\":\"transactions\"");
+      si_control(srv, "POST", quiet, "{\"allow\":[{\"service\":\"firestore\",\"kind\":\"transactions\","
+                 "\"id\":\"demo-test/(default)\",\"reason\":\"rollback pending\"}]}", "200 OK", "\"allowed\":1");
+    }
+  }
+  si_control(srv, "POST", quiet, "{}", "200 OK", "\"allowed\":0");
+  femu_storage_upload_t *upload = &srv->services.uploads[0];
+  CHECK(upload->state == FEMU_ST_UPLOAD_FREE);
+  upload->state = FEMU_ST_UPLOAD_ACTIVE;
+  memcpy(upload->upload_id, "test", 5);
+  upload->upload_id_len = 4;
+  upload->received = 37;
+  si_control(srv, "GET", "/v1/sessions/default/resources", "", "200 OK",
+             "\"kind\":\"upload\",\"id\":\"n4bQgYhMfWWaL-qg\",\"count\":1,\"bytes\":37");
+  si_control(srv, "GET", "/v1/sessions/default/resources", "", "200 OK", "\"service\":\"remote_config\"");
+  const char *allow = "{\"allow\":[{\"service\":\"storage\",\"kind\":\"upload\",\"id\":\"n4bQgYhMfWWaL-qg\",\"reason\":\"test\"}]}";
+  si_control(srv, "POST", quiet, "{}", "409 Conflict", "\"id\":\"n4bQgYhMfWWaL-qg\"");
+  si_control(srv, "POST", quiet, allow, "200 OK", "\"allowed\":1");
+  memset(upload, 0, sizeof(*upload));
+  si_control(srv, "POST", quiet, allow, "409 Conflict", "\"staleAllowances\":[{");
   si_control(srv, "GET", "/v1/firestore/missingIndexes", "", "409 Conflict", "strict profile");
   femu_profile_set(&srv->services.profile, FEMU_PROFILE_STRICT);
   si_control(srv, "GET", "/v1/sessions/default/firestore/missingIndexes", "", "200 OK", "\"indexesJson\":{}");

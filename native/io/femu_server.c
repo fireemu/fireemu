@@ -19,16 +19,22 @@
 
 #ifndef C2PULSE
 
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#ifndef _WIN32
 #include <netinet/in.h>
+#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -41,6 +47,7 @@
 #include "femu_json.h"
 #include "femu_calendar_duration.h"
 #include "femu_control_sessions.h"
+#include "femu_fault_plan.h"
 #include "femu_firestore_admin.h"
 #include "femu_product_port.h"
 #include "femu_hub.h"
@@ -108,7 +115,9 @@ static bool is_rfc3339_representable(femu_i128_t inst) {
 
 static bool fill_random_token_hex(char out_hex[65]) {
   uint8_t raw[32];
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+#if defined(_WIN32)
+  if (!femu_win_random(raw, sizeof(raw))) return false;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
   arc4random_buf(raw, sizeof(raw));
 #else
   int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
@@ -156,6 +165,18 @@ static femu_clock_err_t publish_clock_transition(femu_server_t *srv, femu_vclock
   *fired = femu_timer_queue_run_due(&srv->timers, trial_now, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
   (void)expire_h2_listen_streams(srv, false, trial_now, NULL);
   return FEMU_CLOCK_OK;
+}
+
+/* Dispatch can hold an outbox record or stream slot. Notify observers only after dispatch returns. */
+void femu_server_fault_delay(femu_server_t *srv, int64_t seconds) {
+  femu_i128_t reading = os_monotonic_ns();
+  femu_vclock_t trial = srv->clock;
+  char rfc[FEMU_RFC3339_MAX_BYTES];
+  if (femu_vclock_advance(&trial, femu_i128_from_sec_nanos(seconds, 0), reading) == FEMU_CLOCK_OK &&
+      femu_format_control_instant(femu_vclock_sample(&trial, reading), rfc) == FEMU_CLOCK_OK) {
+    srv->clock = trial;
+    srv->fault_clock_changed = true;
+  }
 }
 
 femu_clock_err_t femu_server_advance_clock(femu_server_t *srv, femu_i128_t delta, char rfc[FEMU_RFC3339_MAX_BYTES]) {
@@ -251,14 +272,15 @@ static uint64_t tx_wait_now_ms(void) {
 
 typedef struct {
   uint64_t owner;
-  bool contended;
+  bool contended, retry;
 } tx_wait_saved_t;
 
 /* Starts or continues the wait episode of one request before its dispatch. The services' fields are
  * saved so that a dispatch nested in this one (a re-entrant reactor turn) leaves them as they were. */
 static tx_wait_saved_t tx_wait_prepare(femu_server_t *srv, uint64_t *owner, uint64_t *deadline_ms,
                                        femu_i128_t *virtual_start) {
-  tx_wait_saved_t saved = {srv->services.tx_wait_owner, srv->services.tx_wait_contended};
+  tx_wait_saved_t saved = {srv->services.tx_wait_owner, srv->services.tx_wait_contended, srv->services.fault_retry};
+  srv->services.fault_retry = *owner != 0;
   if (*owner == 0ULL) {
     srv->next_tx_wait_owner++;
     if (srv->next_tx_wait_owner == 0ULL) srv->next_tx_wait_owner = 1ULL;
@@ -289,6 +311,7 @@ static bool tx_wait_virtual_over(femu_server_t *srv, femu_i128_t virtual_start) 
 static bool tx_wait_settle(femu_server_t *srv, tx_wait_saved_t saved, uint64_t *owner, uint64_t *deadline_ms,
                            femu_i128_t virtual_start) {
   bool contended = srv->services.tx_wait_contended;
+  srv->services.fault_retry = saved.retry;
   srv->services.tx_wait_owner = saved.owner;
   srv->services.tx_wait_contended = saved.contended;
   if (contended && tx_wait_now_ms() < *deadline_ms && !tx_wait_virtual_over(srv, virtual_start)) return true;
@@ -398,6 +421,13 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   free(c->wbuf);
   memset(c, 0, sizeof(*c));
   c->fd = -1;
+}
+
+static bool close_dropped_request(femu_server_t *srv, femu_conn_t *c) {
+  if (!srv->services.fault_drop) return false;
+  srv->services.fault_drop = false;
+  conn_close(srv, c);
+  return true;
 }
 
 static bool webchannel_input_paused(const femu_conn_t *c) {
@@ -576,7 +606,14 @@ static int find_store_snap_slot(const femu_cow_btree_t *tree, femu_slice_t name)
   return -1;
 }
 
-static void save_snap_clock(femu_server_t *srv, femu_rc_store_t *saved[2], femu_slice_t name, femu_vclock_checkpoint_t cp) {
+static void clear_fault_snapshots(femu_server_t *srv) {
+  for (size_t i = 0; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
+    femu_fault_destroy(srv->fault_snapshots[i]);
+    srv->fault_snapshots[i] = NULL;
+  }
+}
+
+static void save_snap_clock(femu_server_t *srv, femu_fault_plan_t *faults, femu_rc_store_t *saved[2], femu_slice_t name, femu_vclock_checkpoint_t cp) {
   int idx = find_snap_clock_slot(srv, name);
   if (idx < 0) {
     for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
@@ -587,6 +624,8 @@ static void save_snap_clock(femu_server_t *srv, femu_rc_store_t *saved[2], femu_
     }
   }
   if (idx >= 0) {
+    femu_fault_destroy(srv->fault_snapshots[idx]);
+    srv->fault_snapshots[idx] = faults;
     femu_rc_clear(srv->rc_snapshots[idx]);
     memcpy(srv->rc_snapshots[idx], saved, sizeof(srv->rc_snapshots[idx]));
     srv->snap_clock_valid[idx] = true;
@@ -1406,7 +1445,12 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   static const char assertion[] = "/resources:assertQuiescent";
   static const char missing[] = "/firestore/missingIndexes";
   bool session_path = p.len >= prefix_len && memcmp(p.ptr, k_session_prefix, prefix_len) == 0;
-  bool diagnostic = femu_control_function_diagnostic(p) || femu_slice_eq(p, femu_slice_from_cstr("/v1/firestore/missingIndexes")) ||
+  bool diagnostic = (session_path &&
+                     (femu_control_diagnostic_ends_with(p, "/rules/diagnostics", sizeof("/rules/diagnostics") - 1U) ||
+                      femu_control_diagnostic_ends_with(p, "/rules/diagnostics:clear", sizeof("/rules/diagnostics:clear") - 1U) ||
+                      femu_control_diagnostic_ends_with(p, "/rules/requests", sizeof("/rules/requests") - 1U) ||
+                      femu_control_diagnostic_ends_with(p, "/rules/replay", sizeof("/rules/replay") - 1U))) ||
+                    femu_control_function_diagnostic(p) || femu_slice_eq(p, femu_slice_from_cstr("/v1/firestore/missingIndexes")) ||
                     (session_path && (femu_control_diagnostic_ends_with(p, assertion, sizeof(assertion) - 1U) ||
                                       femu_control_diagnostic_ends_with(p, missing, sizeof(missing) - 1U)));
   static const femu_http_header_t k_no_store[] = {
@@ -1567,6 +1611,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
     (void)femu_btree_reset_state(&srv->store);
     femu_btree_adopt_fork(&srv->store, &fs_next);
+    clear_fault_snapshots(srv);
     femu_rc_destroy(srv);
     srv->remote_generation++;
     rc_stream_abort_all(srv);
@@ -1674,15 +1719,18 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       return;
     }
     femu_rc_store_t *saved[2] = {0};
-    if (!femu_rc_save(saved, srv) ||
+    femu_fault_plan_t *faults = NULL;
+    if (!femu_fault_clone(femu_fault_lookup(srv->sessions, femu_slice_from_cstr(srv->project_id)), &faults) ||
+        !femu_rc_save(saved, srv) ||
         femu_services_checkpoint(&srv->services, jname->u.str_val) != FEMU_STORE_OK) {
+      femu_fault_destroy(faults);
       femu_rc_clear(saved);
       send_http1_json(srv, c, 500U, "Internal Server Error",
                       "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
     (void)femu_btree_checkpoint(&srv->store, jname->u.str_val);
-    save_snap_clock(srv, saved, jname->u.str_val, cp);
+    save_snap_clock(srv, faults, saved, jname->u.str_val, cp);
     char body[256];
     snprintf(body, sizeof(body), "{\"name\":\"%.*s\",\"clock\":\"%s\"}",
              (int)jname->u.str_val.len, (const char *)jname->u.str_val.ptr, rfc);
@@ -1736,8 +1784,10 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         fs_staged = false;
       }
       femu_rc_store_t *rc_next[2] = {0};
-      if (!fs_staged || !femu_rc_copy(rc_next, srv->rc_snapshots[cidx]) ||
+      femu_fault_plan_t *faults = NULL;
+      if (!fs_staged || !femu_fault_clone(srv->fault_snapshots[cidx], &faults) || !femu_rc_copy(rc_next, srv->rc_snapshots[cidx]) ||
           femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
+        femu_fault_destroy(faults);
         femu_rc_clear(rc_next);
         if (fs_staged) femu_btree_destroy(&fs_next);
         send_http1_json(srv, c, 500U, "Internal Server Error",
@@ -1746,6 +1796,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       }
       /* Cannot fail: `sidx` found this checkpoint under a valid name, and a restore only swaps the root. */
       femu_rc_clear(srv->remote_config);
+      femu_fault_replace(srv->sessions, femu_slice_from_cstr("default"), faults);
       memcpy(srv->remote_config, rc_next, sizeof(rc_next));
       srv->remote_generation++;
       rc_stream_abort_all(srv);
@@ -1799,6 +1850,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         return;
       }
       if (cidx >= 0) {
+        femu_fault_destroy(srv->fault_snapshots[cidx]);
+        srv->fault_snapshots[cidx] = NULL;
         femu_rc_clear(srv->rc_snapshots[cidx]);
         srv->snap_clock_valid[cidx] = false;
       }
@@ -2247,6 +2300,9 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     return;
   }
 
+  if (c->remote_peer && (femu_control_diagnostic_ends_with(req->path_raw, ":ruleCoverage", sizeof(":ruleCoverage") - 1U) ||
+                         femu_control_diagnostic_ends_with(req->path_raw, ":ruleCoverage.html", sizeof(":ruleCoverage.html") - 1U)) &&
+      refuse_remote_firestore_change(srv, c, req)) return;
   femu_http1_req_t dispatched_req;
   if (!prepare_data_request(srv, c, req, is_priv_route, &dispatched_req)) return;
 
@@ -2320,6 +2376,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
       c->paused_tx_lock = true;
       return;
     }
+    if (close_dropped_request(srv, c)) return;
     if (handled_http1) {
       /* Reference `cors_headers` on an answered request. */
       if (!is_priv_route && extra_cnt + FEMU_CORS_MAX_HEADERS + 1U <= sizeof(extra) / sizeof(extra[0])) {
@@ -2394,6 +2451,7 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
                                  &rbody);
   srv->services.current_remote_peer = saved_remote_peer;
   c->paused_reentrant = prev_paused;
+  if (close_dropped_request(srv, c)) return;
   if (!c->is_storage_port) c->storage_response_cap = (size_t)femu_storage_object_limit(&srv->services.profile);
   send_http1_slice(srv, c, st_code, st_reason, st_ct, extra, extra_cnt, rbody, ka);
   if (!c->is_storage_port) c->storage_response_cap = 0U;
@@ -3051,6 +3109,7 @@ static bool refresh_listen_stream(femu_server_t *srv, femu_conn_t *c, femu_h2_st
   const femu_listen_sink_t sink = {&output, append_listen_output};
   if (!femu_services_listen_stream_sync_to(&srv->services, st->listen_state, now, &srv->scratch_arena,
                                           &status, &message, &framed, &len, &sink)) return false;
+  if (close_dropped_request(srv, c)) return true;
   if (status != FEMU_GRPC_OK) {
     free(framed);
     close_bidi_stream_with_status(srv, c, st, status, message);
@@ -3322,6 +3381,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
       st->write_token_deadline_ms = 0U;
     }
 
+    if (close_dropped_request(srv, c)) return;
     /* Release consumed request bytes & shrink oversized trailing heap capacity so global
      * `inflight_h2_data_bytes` always equals actual allocated `sum(st->data_cap)`! */
     size_t rem = st->data_len - frame_total;
@@ -3503,6 +3563,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     st->paused_tx_lock = true;
     return;
   }
+  if (close_dropped_request(srv, c)) return;
   if (handled) {
     (void)pb_extract_field1_string;
     (void)encode_json_doc_to_pb;
@@ -5045,6 +5106,9 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   (void)signal(SIGPIPE, SIG_IGN);
 #endif
   g_femu_sig_stop = 0;
+#ifdef _WIN32
+  if (!femu_win_console(femu_on_term_signal)) return false;
+#else
   struct sigaction sa_term;
   memset(&sa_term, 0, sizeof(sa_term));
   sa_term.sa_handler = femu_on_term_signal;
@@ -5055,6 +5119,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     (void)sigaction(SIGHUP, &sa_term, NULL);
     (void)sigaction(SIGQUIT, &sa_term, NULL);
   }
+#endif
   memset(srv, 0, sizeof(*srv));
   srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
   srv->loop.backend_fd = -1;
@@ -5156,6 +5221,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   srv->services.storage_targets = cfg->storage_targets;
   srv->services.storage_settings = cfg->storage_settings;
   srv->services.storage_bucket_project = server_bucket_project;
+  srv->services.fault_server = srv;
   srv->services.storage_bucket_project_ctx = srv;
   /* Rules from the configuration are in force before the ready file says the server is up. */
   uint32_t rules_line = 0U, rules_col = 0U;
@@ -5167,6 +5233,8 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     femu_server_destroy(srv);
     return false;
   }
+  /* Startup publishes generation zero. Subsequent successful loads advance the slot. */
+  srv->services.rules_generation = 0;
   if (!init_appcheck(srv, cfg)) {
     femu_server_destroy(srv);
     return false;
@@ -5246,6 +5314,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
       return false;
     }
   }
+  srv->ttl_sweep_interval_seconds = 86400U;
   srv->auth_disabled = cfg->auth_disabled;
   if (!cfg->firestore_disabled) {
     srv->firestore_listen_fd = femu_tcp_listen_host(cfg->hosts.firestore, cfg->firestore_port, &srv->bound_firestore_port);
@@ -5357,7 +5426,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   if (srv->bound_functions_port) {
     char fn_err[FEMU_FN_STARTUP_ERROR_CAP] = {0};
     srv->fn_rt = femu_fn_runtime_create(
-        srv, cfg->functions_dir, cfg->functions_runtime, cfg->functions_ignore, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest,
+        srv, cfg->functions_dir, cfg->codebases, cfg->codebase_count, cfg->functions_runtime, cfg->functions_ignore, cfg->functions_runner_script, cfg->functions_runner, cfg->functions_manifest,
         cfg->has_functions_seed ? &cfg->functions_seed : NULL, fn_err,
         sizeof(fn_err));
     if (srv->fn_rt == NULL) {
@@ -5543,6 +5612,7 @@ void femu_server_destroy(femu_server_t *srv) {
   srv->max_conns = 0U;
   femu_host_policy_destroy(&srv->host_policy);
   femu_fs_webchannel_destroy(srv);
+  clear_fault_snapshots(srv);
   femu_sessions_destroy(srv->sessions);
   srv->sessions = NULL;
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
@@ -5799,7 +5869,11 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
       }
     }
   }
-  if (srv->fn_rt != NULL) {
+  if (srv->fault_clock_changed) {
+    srv->fault_clock_changed = false;
+    femu_ps_port_clock_changed(srv);
+    (void)femu_fn_runtime_on_clock_changed(srv->fn_rt, true);
+  } else if (srv->fn_rt != NULL) {
     femu_fn_runtime_tick(srv->fn_rt);
   }
   srv->next_write_token_deadline_ms = 0U;
@@ -5808,6 +5882,24 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   if (srv->fn_rt == NULL && femu_ps_port_service(srv) != NULL) femu_fn_await_poll(srv);
   femu_fs_webchannel_tick(srv);
   femu_i128_t now_post = femu_vclock_sample(&srv->clock, os_monotonic_ns());
+  if (srv->ttl_sweep_interval_seconds > 0U && srv->ttl_sweep_interval_seconds <= (uint64_t)INT64_MAX &&
+      srv->bound_firestore_port != 0U) {
+    femu_i128_t interval_ns = femu_i128_from_sec_nanos((int64_t)srv->ttl_sweep_interval_seconds, 0U);
+    if (!srv->ttl_sweep_initialized || femu_i128_cmp(now_post, srv->last_ttl_clock_ns) < 0) {
+      srv->ttl_sweep_initialized = true;
+      if (!femu_i128_checked_add(now_post, interval_ns, &srv->next_ttl_sweep_ns)) {
+        srv->ttl_sweep_interval_seconds = 0U;
+      }
+    } else if (femu_i128_cmp(now_post, srv->next_ttl_sweep_ns) >= 0) {
+      size_t swept = 0U;
+      (void)femu_fs_admin_ttl_sweep(&srv->services, femu_slice_from_cstr(srv->project_id), now_post, &swept);
+      if (swept > 0U) notify_active_h2_listen_streams(srv, NULL);
+      if (!femu_i128_checked_add(now_post, interval_ns, &srv->next_ttl_sweep_ns)) {
+        srv->ttl_sweep_interval_seconds = 0U;
+      }
+    }
+    srv->last_ttl_clock_ns = now_post;
+  }
   (void)femu_timer_queue_run_due(
       &srv->timers, now_post, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
   return !srv->stop_requested;

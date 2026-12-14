@@ -507,6 +507,7 @@ schedule_tlc_violation FunctionsPublishIds refused Position
 schedule_tlc FunctionsTaskManualState "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsTaskManualState priority OutboxFirst
 schedule_tlc_violation FunctionsTaskManualState scope IdleScopes
+schedule_tlc Win32Child "$TLC_WORKERS_LIGHT"
 schedule_tlc ListenerSelection "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenerSelection reserve Reservation
 schedule_tlc_violation ListenerSelection announce Publication
@@ -857,6 +858,7 @@ schedule_tlc OidcRefreshAttributes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation OidcRefreshAttributes alias ExactHandleAttributes
 schedule_tlc_violation OidcRefreshAttributes partial NoPartialPublication
 # Firestoreの名前付きデータベースごとのルール（native/services/femu_services.c femu_services_firestore_ruleset）: strictは他のデータベースのルールで判定しない、宣言済みのルールは削除で消えない、コンパイル失敗は何も変えない。270状態。
+schedule_tlc RulesReport "$TLC_WORKERS_LIGHT"
 schedule_tlc FirestoreDatabaseRules "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreDatabaseRules fallback StrictOwnRulesOnly
 schedule_tlc_violation FirestoreDatabaseRules forget_all SlotsHoldTheirLoads
@@ -926,6 +928,7 @@ schedule_tlc_violation FirestoreCommitDepth keys Acceptance
 schedule_tlc_violation FirestoreCommitDepth scalar DiagnosticReachable
 schedule_tlc_violation FirestoreCommitDepth partial AllOrNothing
 
+schedule_tlc FaultPlan "$TLC_WORKERS_LIGHT"
 schedule_tlc NamedListen "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation NamedListen clear Isolation
 schedule_tlc_violation NamedListen stale Resumable

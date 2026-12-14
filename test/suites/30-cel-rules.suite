@@ -6,3 +6,4 @@ test_re2_unicode_classes
 test_cel_reference_builtin_parity
 test_cel_diff_fuzz_regressions
 test_cel_lone_surrogates_and_split
+test_rules_report

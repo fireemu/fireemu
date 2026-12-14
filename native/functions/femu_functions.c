@@ -4,6 +4,7 @@
 #ifndef C2PULSE
 
 #include "femu_functions.h"
+#include "femu_fn_database.h"
 #include "femu_calendar_zone.h"
 #include "femu_functions_task_lookup.h"
 #include "femu_fn_schedule_limits.h"
@@ -2637,6 +2638,28 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
           def->consume_app_check_token = true;
         }
       }
+    } else if (strcmp(ttype, "database") == 0) {
+      def->kind = FEMU_FN_TRIG_DATABASE;
+      const char *keys[] = {"ref", "instance", "eventType"};
+      char *dest[] = {def->db_ref, def->db_instance, def->db_type};
+      size_t caps[] = {sizeof(def->db_ref), sizeof(def->db_instance), sizeof(def->db_type)};
+      for (size_t k = 0; k < 3; k++) {
+        const femu_json_val_t *value = fn_jget(trig, keys[k]);
+        if (!value && k == 1) strcpy(def->db_instance, "*");
+        else if (!fn_jcopy_str(trig, keys[k], dest[k], caps[k]) || strlen(dest[k]) != value->u.str_val.len) {
+          fn_set_err(err_buf, err_cap, "invalid database %s", keys[k]);
+          goto fail;
+        }
+      }
+      if (!fn_database_pattern(def->db_ref) || !def->db_instance[0] || strchr(def->db_instance, '/') ||
+          !fn_database_pattern(def->db_instance) || strchr(def->db_instance, '{') ||
+          (strcmp(def->db_type, "google.firebase.database.ref.v1.created") &&
+           strcmp(def->db_type, "google.firebase.database.ref.v1.updated") &&
+           strcmp(def->db_type, "google.firebase.database.ref.v1.deleted") &&
+           strcmp(def->db_type, "google.firebase.database.ref.v1.written"))) {
+        fn_set_err(err_buf, err_cap, "invalid database trigger %s", def->name);
+        goto fail;
+      }
     } else if (strcmp(ttype, "firestore") == 0) {
       def->kind = FEMU_FN_TRIG_FIRESTORE;
       char ev_str[128];
@@ -3903,6 +3926,15 @@ void femu_fn_remote_event_id(const char *project, uint64_t version, char out[32]
   uint32_t n = (uint32_t)version;
   uint32_t id = ((n ^ (n >> 16)) * 0x9e3779b1U) ^ key;
   snprintf(out, 32, "%d", (int32_t)(id ? id : key));
+}
+
+void femu_fn_database_id_bytes(const char *seed, uint8_t bytes[20]) {
+  uint64_t state = fn_seeded_stream_init(seed, strlen(seed));
+  uint64_t word = 0;
+  for (size_t i = 0; i < 20; i++) {
+    if (i % 8 == 0) word = fn_seeded_stream_next(&state);
+    bytes[i] = (uint8_t)(word >> (56 - (i % 8) * 8));
+  }
 }
 
 void femu_fn_event_id_uuid(const char *seed, char out_uuid[37]) {

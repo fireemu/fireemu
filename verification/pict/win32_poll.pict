@@ -1,0 +1,4 @@
+# pict-order: 3
+Kind: Socket, Pipe
+Interest: Read, Write, None
+State: Idle, Data, Closed

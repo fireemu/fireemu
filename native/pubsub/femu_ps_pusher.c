@@ -1,15 +1,23 @@
 #include "femu_ps_pusher.h"
 
+#ifdef _WIN32
+#define send femu_win_send
+#else
 #include <arpa/inet.h>
+#endif
 #include <errno.h>
+#ifndef _WIN32
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 #include <unistd.h>
 
 #include "femu_ps_push.h"

@@ -104,6 +104,8 @@ typedef struct {
   bool task_clock_only_caller_times;
   const char *functions_manifest; /* Optional canonical manifest path. */
   const char *functions_dir; /* Optional Functions codebase directory (`NULL` = Functions disabled) */
+  const struct femu_fn_codebase *codebases;
+  size_t codebase_count;
   const char *functions_runtime;
   const char *functions_ignore;
   char *const *functions_runner; /* Optional NULL-terminated command, copied at startup. */
@@ -314,8 +316,9 @@ typedef struct {
   uint64_t rc_stream_gen;
 } femu_conn_t;
 
-typedef struct {
+typedef struct femu_server {
   femu_event_loop_t loop;
+  bool fault_clock_changed;
   int control_listen_fd;
   int firestore_listen_fd;
   int functions_listen_fd;
@@ -354,6 +357,10 @@ typedef struct {
   femu_ready_file_t ready_file, hub_locator;
   const char *functions_source;
   bool clock_start_pinned;
+  uint64_t ttl_sweep_interval_seconds;
+  bool ttl_sweep_initialized;
+  femu_i128_t next_ttl_sweep_ns;
+  femu_i128_t last_ttl_clock_ns;
   femu_vclock_t clock;
   femu_vclock_checkpoint_t baseline_clock;
   bool snap_clock_valid[FEMU_BTREE_MAX_SNAPSHOTS];
@@ -383,6 +390,7 @@ typedef struct {
   /* Each product port's `settings` (`femu_server_product_port_t`), readable from its `create`. */
   const void *product_settings[FEMU_SERVER_MAX_PRODUCT_PORTS];
   struct femu_rc_store *remote_config[2];
+  struct femu_fault_plan *fault_snapshots[FEMU_BTREE_MAX_SNAPSHOTS];
   struct femu_rc_store *rc_snapshots[FEMU_BTREE_MAX_SNAPSHOTS][2];
   uint64_t remote_generation;
   struct femu_fn_runtime *fn_rt;
@@ -517,6 +525,7 @@ size_t femu_server_grpc_stream_pending_bytes(const femu_server_t *srv, femu_grpc
 void femu_server_grpc_stream_notify(femu_server_t *srv, const femu_grpc_stream_route_t *route);
 
 /* Advance the shared daemon clock and settle its timers on the event loop. */
+void femu_server_fault_delay(femu_server_t *srv, int64_t seconds);
 femu_clock_err_t femu_server_advance_clock(femu_server_t *srv, femu_i128_t delta, char rfc[FEMU_RFC3339_MAX_BYTES]);
 
 /* --- Extra Routes ---

@@ -18,7 +18,9 @@
 #include "femu_json.h"
 #include "pal.h"
 #include "femu_product_registry.h"
+#ifndef FEMU_NO_ZLIB
 #include <zlib.h>
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -577,6 +579,12 @@ static bool accepts_gzip(request *r) {
 }
 
 static bool gzip_asset(request *r, char **data, size_t *len) {
+#ifdef FEMU_NO_ZLIB
+  (void)r;
+  (void)data;
+  (void)len;
+  return false;
+#else
   if (!*len) return false;
   char *packed = femu_arena_alloc(r->arena, *len);
   if (!packed) return false;
@@ -594,6 +602,7 @@ static bool gzip_asset(request *r, char **data, size_t *len) {
   }
   deflateEnd(&z);
   return smaller;
+#endif
 }
 
 static void format_tag(const uint8_t *digest, bool production, char tag[67]) {

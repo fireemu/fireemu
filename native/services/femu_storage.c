@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "femu_services_internal.h"
+#include "femu_fault_plan.h"
 #include "femu_appcheck.h"
 #include "femu_bearer.h"
 #include "femu_session_scope.h"
@@ -5170,9 +5171,7 @@ static void se_note_undeclared_bucket(se_ctx_t *c, femu_slice_t bucket) {
 
 /* App Check, once per request, on the route `se_ac_classify` recorded (reference `storage_bypass`,
  * `app_check_admission`): before the Auth credential, the rules and any mutation. `true` admits. */
-static bool se_ac_gate(se_ctx_t *c) {
-  if (c->ac_done) return true;
-  c->ac_done = true;
+static bool se_appcheck_admit(se_ctx_t *c) {
   if (femu_appcheck_service_mode(c->svc->appcheck, FEMU_APPCHECK_SVC_STORAGE) == FEMU_APPCHECK_MODE_OFF) return true;
   femu_appcheck_storage_request_t r;
   memset(&r, 0, sizeof(r));
@@ -5196,6 +5195,21 @@ static bool se_ac_gate(se_ctx_t *c) {
   c->ac_denied = !femu_appcheck_gate_storage_request(c->svc->appcheck, c->req, c->project, &r, c->now, c->arena,
                                                      &c->ac, c->status, c->reason, c->ct, c->body);
   return !c->ac_denied;
+}
+
+static bool se_ac_gate(se_ctx_t *c) {
+  if (c->ac_done) return true;
+  c->ac_done = true;
+  if (!se_appcheck_admit(c)) return false;
+  femu_fault_t fault = femu_fault_decide(c->svc, se_owner_project(c), c->ac_operation, NULL, NULL);
+  if (fault.http) {
+    c->svc->fault_drop = fault.drop;
+    femu_slice_t message = femu_slice_from_cstr(fault.message);
+    if (c->ac_gcs) (void)se_gcs_err(c, fault.http, message, "backendError");
+    else (void)se_fb_err(c, fault.http, message);
+    return false;
+  }
+  return true;
 }
 
 /* The resumable session `id` of `bucket`. Under strict a session is one store's, whichever dialect started it (the

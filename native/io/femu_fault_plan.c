@@ -1,0 +1,299 @@
+#include "femu_fault_plan.h"
+#include "femu_server.h"
+#include "femu_control_diagnostics.h"
+#include "femu_json.h"
+#include <strings.h>
+
+#define HISTORY 1000U
+
+typedef struct counter {
+  struct counter *next;
+  uint64_t value;
+  char key[];
+} counter_t;
+
+typedef struct {
+  const char *operation, *function;
+  uint64_t occurrence, local;
+  size_t rule_index;
+} record_t;
+
+struct femu_fault_plan {
+  femu_arena_t arena;
+  femu_json_val_t root;
+  char *json;
+  counter_t *counters;
+  size_t start, count;
+  uint64_t dropped;
+  record_t records[HISTORY];
+};
+
+static const femu_json_val_t *field(const femu_json_val_t *v, const char *name) {
+  return femu_json_object_get(v, femu_slice_from_cstr(name));
+}
+
+static uint64_t number(const femu_json_val_t *v) {
+  if (!v) return 0;
+  if (v->kind == FEMU_JSON_UINT64) return v->u.uint64_val;
+  return v->kind == FEMU_JSON_INT64 ? (uint64_t)v->u.int64_val : 0;
+}
+
+static bool matches(const femu_json_val_t *v, const char *value) {
+  return !v || v->kind == FEMU_JSON_NULL ||
+         (value && v->kind == FEMU_JSON_STRING && femu_slice_eq(v->u.str_val, femu_slice_from_cstr(value)));
+}
+
+void femu_fault_destroy(femu_fault_plan_t *p) {
+  if (!p) return;
+  while (p->counters) {
+    counter_t *c = p->counters;
+    p->counters = c->next;
+    free(c);
+  }
+  femu_arena_destroy(&p->arena);
+  free(p->json);
+  free(p);
+}
+
+femu_fault_plan_t *femu_fault_create(const char *json) {
+  femu_fault_plan_t *p = calloc(1, sizeof(*p));
+  if (!p) return NULL;
+  size_t n = strlen(json);
+  p->json = malloc(n + 1);
+  if (p->json) memcpy(p->json, json, n + 1);
+  if (!p->json || n > (SIZE_MAX - 4096) / 16 || !femu_arena_init(&p->arena, n * 16 + 4096) ||
+      femu_json_parse_preserve_number_kinds(femu_slice_from_cstr(p->json), &p->arena, &p->root) != FEMU_JSON_OK ||
+      !field(&p->root, "rules") || field(&p->root, "rules")->kind != FEMU_JSON_ARRAY) {
+    femu_fault_destroy(p);
+    return NULL;
+  }
+  return p;
+}
+
+uint64_t femu_fault_increment(uint64_t value) {
+  if (value < UINT64_MAX) return value + 1;
+  return value;
+}
+
+static counter_t *counter(femu_fault_plan_t *p, const char *key) {
+  counter_t **slot = &p->counters;
+  while (*slot && strcmp((*slot)->key, key) < 0) slot = &(*slot)->next;
+  if (*slot && !strcmp((*slot)->key, key)) return *slot;
+  size_t n = strlen(key) + 1;
+  counter_t *c = calloc(1, sizeof(*c) + n);
+  if (!c) return NULL;
+  memcpy(c->key, key, n);
+  c->next = *slot;
+  *slot = c;
+  return c;
+}
+
+bool femu_fault_clone(const femu_fault_plan_t *source, femu_fault_plan_t **out) {
+  *out = NULL;
+  if (!source) return true;
+  femu_fault_plan_t *copy = femu_fault_create(source->json);
+  if (!copy) return false;
+  counter_t **tail = &copy->counters;
+  for (const counter_t *c = source->counters; c; c = c->next) {
+    size_t n = strlen(c->key) + 1;
+    counter_t *next = malloc(sizeof(*next) + n);
+    if (!next) goto fail;
+    next->value = c->value;
+    next->next = NULL;
+    memcpy(next->key, c->key, n);
+    *tail = next;
+    tail = &next->next;
+  }
+  copy->start = source->start;
+  copy->count = source->count;
+  copy->dropped = source->dropped;
+  /* Records borrow counter keys. Rebind both names, including the function suffix of op|fn. */
+  for (size_t i = 0; i < source->count; i++) {
+    size_t slot = (source->start + i) % HISTORY;
+    const record_t *r = &source->records[slot];
+    record_t *dest = &copy->records[slot];
+    *dest = *r;
+    counter_t *op = counter(copy, r->operation);
+    if (!op) goto fail;
+    dest->operation = op->key;
+    if (r->function) {
+      size_t offset = strlen(r->operation) + 1;
+      counter_t *local = counter(copy, r->function - offset);
+      if (!local) goto fail;
+      dest->function = local->key + offset;
+    }
+  }
+  *out = copy;
+  return true;
+fail:
+  femu_fault_destroy(copy);
+  return false;
+}
+
+static uint64_t string_bytes(const femu_json_val_t *object, const char *key) {
+  const femu_json_val_t *value = field(object, key);
+  return value && value->kind == FEMU_JSON_STRING ? value->u.str_val.len : 0;
+}
+
+/* FaultState::retained_bytes on a 64-bit clone uses compact vectors and strings. */
+uint64_t femu_fault_snapshot_bytes(const femu_fault_plan_t *p) {
+  if (!p) return 0;
+  const femu_json_val_t *rules = field(&p->root, "rules");
+  uint64_t bytes = 0;
+  for (size_t i = 0; i < rules->u.array_val.count; i++) {
+    const femu_json_val_t *rule = &rules->u.array_val.items[i], *match = field(rule, "match");
+    bytes += 112 + string_bytes(match, "operation") + string_bytes(match, "function") +
+             string_bytes(match, "eventType") + string_bytes(field(rule, "action"), "code");
+  }
+  for (const counter_t *c = p->counters; c; c = c->next) bytes += 128 + 32 + strlen(c->key);
+  for (size_t i = 0; i < p->count; i++) {
+    const record_t *record = &p->records[(p->start + i) % HISTORY];
+    const femu_json_val_t *rule = &rules->u.array_val.items[record->rule_index];
+    bytes += 96 + strlen(record->operation) + (record->function ? strlen(record->function) : 0) +
+             string_bytes(field(rule, "action"), "code");
+  }
+  return bytes;
+}
+
+static void quote(femu_sbuf_t *b, const char *s) {
+  if (s) femu_sbuf_put_json_str(b, femu_slice_from_cstr(s));
+  else femu_sbuf_puts(b, "null");
+}
+
+void femu_fault_report(const femu_fault_plan_t *p, femu_sbuf_t *b) {
+  femu_sbuf_puts(b, p ? p->json : "null");
+  femu_sbuf_puts(b, ",\"fired\":[");
+  char text[128];
+  for (size_t i = 0; p && i < p->count; i++) {
+    const record_t *r = &p->records[(p->start + i) % HISTORY];
+    if (i) femu_sbuf_put_byte(b, ',');
+    femu_sbuf_puts(b, "{\"operation\":");
+    quote(b, r->operation);
+    snprintf(text, sizeof(text), ",\"occurrence\":%" PRIu64 ",\"functionOccurrence\":", r->occurrence);
+    femu_sbuf_puts(b, text);
+    snprintf(text, sizeof(text), "%" PRIu64, r->local);
+    femu_sbuf_puts(b, r->function ? text : "null");
+    femu_sbuf_puts(b, ",\"function\":");
+    quote(b, r->function);
+    femu_sbuf_puts(b, ",\"action\":");
+    const femu_json_val_t *rules = field(&p->root, "rules");
+    const femu_json_val_t *action = field(&rules->u.array_val.items[r->rule_index], "action");
+    const femu_json_val_t *type = field(action, "type");
+    if (matches(type, "returnError")) {
+      femu_slice_t code = field(action, "code")->u.str_val;
+      static const char prefix[] = "returnError ";
+      size_t len = sizeof(prefix) - 1 + code.len;
+      uint8_t *label = femu_arena_alloc(b->arena, len);
+      if (!label) { b->oom = true; return; }
+      memcpy(label, prefix, sizeof(prefix) - 1);
+      memcpy(label + sizeof(prefix) - 1, code.ptr, code.len);
+      femu_sbuf_put_json_str(b, femu_slice_from_bytes(label, len));
+    } else if (matches(type, "delay")) {
+      snprintf(text, sizeof(text), "delay %" PRIu64 "s", number(field(action, "seconds")));
+      quote(b, text);
+    } else if (matches(type, "duplicate")) {
+      snprintf(text, sizeof(text), "duplicate x%" PRIu64, number(field(action, "count")));
+      quote(b, text);
+    } else femu_sbuf_put_json_str(b, type->u.str_val);
+    femu_sbuf_put_byte(b, '}');
+  }
+  snprintf(text, sizeof(text), "],\"droppedFired\":%" PRIu64 ",\"counters\":{", p ? p->dropped : UINT64_C(0));
+  femu_sbuf_puts(b, text);
+  for (counter_t *c = p ? p->counters : NULL; c; c = c->next) {
+    quote(b, c->key);
+    snprintf(text, sizeof(text), ":%" PRIu64 "%s", c->value, c->next ? "," : "");
+    femu_sbuf_puts(b, text);
+  }
+  femu_sbuf_puts(b, "}}");
+}
+
+static void failure(femu_fault_t *out, const char *code, bool numeric) {
+  static const char *const names[] = {"OK","CANCELLED","UNKNOWN","INVALID_ARGUMENT","DEADLINE_EXCEEDED",
+    "NOT_FOUND","ALREADY_EXISTS","PERMISSION_DENIED","RESOURCE_EXHAUSTED","FAILED_PRECONDITION","ABORTED",
+    "OUT_OF_RANGE","UNIMPLEMENTED","INTERNAL","UNAVAILABLE","DATA_LOSS","UNAUTHENTICATED"};
+  static const uint16_t statuses[] = {200,499,500,400,504,404,409,403,429,400,409,400,501,500,503,500,401};
+  unsigned g = 2;
+  for (unsigned i = 1; i < sizeof(names)/sizeof(*names); i++) if (!strcasecmp(names[i], code)) g = i;
+  out->grpc = g;
+  out->status = names[g];
+  out->http = statuses[g];
+  if (numeric && strlen(code) == 3 && strspn(code, "0123456789") == 3 && code[0] >= '1')
+    out->http = (uint16_t)atoi(code);
+}
+
+femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const char *op,
+                               const char *fn, const char *event) {
+  femu_fault_t out = {0};
+  femu_server_t *srv = svc->fault_server;
+  if (!srv || !op || (svc->fault_retry && !strncmp(op, "firestore.", 10))) return out;
+  femu_fault_plan_t *p = femu_fault_lookup(srv->sessions, project);
+  if (!p) return out;
+  char key[512];
+  int n = snprintf(key, sizeof(key), "%s|%s", op, fn ? fn : "");
+  counter_t *global = counter(p, op);
+  counter_t *local = fn && n > 0 && (size_t)n < sizeof(key) ? counter(p, key) : NULL;
+  if (!global || (fn && !local)) {
+    failure(&out, "INTERNAL", false);
+    out.message = "fault plan: counter allocation failed";
+    return out;
+  }
+  global->value = femu_fault_increment(global->value);
+  if (local) local->value = femu_fault_increment(local->value);
+  const femu_json_val_t *rules = field(&p->root, "rules");
+  bool storage = !strncmp(op, "storage.", 8);
+  bool invoke = !strcmp(op, "functions.invoke");
+  bool background = invoke && event != NULL;
+  for (size_t i = 0; i < rules->u.array_val.count; i++) {
+    const femu_json_val_t *rule = &rules->u.array_val.items[i], *m = field(rule, "match");
+    const femu_json_val_t *f = field(m, "function");
+    uint64_t nth = number(field(m, "nth"));
+    if (!matches(field(m, "operation"), op) || !matches(f, fn) || !matches(field(m, "eventType"), event) ||
+        !femu_fault_occurrence(local && f && f->kind == FEMU_JSON_STRING, nth, global->value, local ? local->value : 0)) continue;
+    const femu_json_val_t *a = field(rule, "action"), *type = field(a, "type");
+    uint64_t seconds = number(field(a, "seconds")), copies = number(field(a, "count"));
+    if (p->count == HISTORY) {
+      p->start = (p->start + 1) % HISTORY;
+      p->dropped = femu_fault_increment(p->dropped);
+    } else p->count++;
+    record_t *r = &p->records[(p->start + p->count - 1) % HISTORY];
+    r->operation = global->key;
+    r->occurrence = global->value;
+    r->local = local ? local->value : 0;
+    r->function = local ? local->key + strlen(op) + 1 : NULL;
+    r->rule_index = i;
+    if (out.http && !invoke) continue;
+    if (copies) { out.copies += (unsigned)copies; continue; }
+    if (matches(type, "delay")) { out.delay = background ? seconds : out.delay + seconds; continue; }
+    bool returns = matches(type, "returnError");
+    femu_slice_t code = returns ? field(a, "code")->u.str_val : femu_slice_from_cstr("");
+    size_t capacity = 256 + code.len;
+    char *msg = femu_arena_alloc(&srv->scratch_arena, capacity);
+    out.message = msg ? msg : "fault plan: injected failure";
+    out.drop = false;
+    out.dead_letter = false;
+    if (returns) {
+      char status[32] = "";
+      if (code.len < sizeof(status)) memcpy(status, code.ptr, code.len);
+      failure(&out, status, storage || invoke);
+      if (msg) snprintf(msg, capacity, "fault plan: %s returns %.*s", invoke && fn ? fn : op, (int)code.len, (const char *)code.ptr);
+    } else if (matches(type, "transactionConflict")) {
+      failure(&out, "ABORTED", storage);
+      if (storage) out.http = 412;
+      if (msg) snprintf(msg, 256, "fault plan: %s conflicts%s", op, storage ? "" : " (ABORTED)");
+    } else {
+      out.drop = matches(type, "dropConnection");
+      out.dead_letter = matches(type, "deadLetter");
+      out.crash |= matches(type, "crashRunner");
+      failure(&out, matches(type, "timeout") ? "DEADLINE_EXCEEDED" : "UNAVAILABLE", storage);
+      if (msg) {
+        if (out.drop) snprintf(msg, capacity, "fault plan: connection dropped during %s", op);
+        else if (out.dead_letter) snprintf(msg, capacity, "fault plan: dead letter");
+        else if (out.crash) snprintf(msg, capacity, "fault plan: the runner crashed while serving %s", fn ? fn : op);
+        else snprintf(msg, capacity, "fault plan: %s timed out", op);
+      }
+    }
+  }
+  if (out.delay && out.delay <= INT64_MAX && !background)
+    femu_server_fault_delay(srv, (int64_t)out.delay);
+  return out;
+}

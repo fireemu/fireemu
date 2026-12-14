@@ -5,15 +5,23 @@
 #include "femu_hosting.h"
 #include "femu_remote_config.h"
 
+#ifdef _WIN32
+#define send femu_win_send
+#else
 #include <arpa/inet.h>
+#endif
 #include <errno.h>
+#ifndef _WIN32
 #include <netinet/in.h>
 #include <poll.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #include <time.h>

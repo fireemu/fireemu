@@ -44,4 +44,10 @@ static inline bool femu_function_limit(bool isolated, int64_t count)
   return isolated && count > 64;
 }
 
+static inline bool femu_codebase_byte(uint8_t c)
+  _ensures(return == ((97 <= c && c <= 122) || (48 <= c && c <= 57) || c == 95 || c == 45))
+{
+  return (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45;
+}
+
 #endif

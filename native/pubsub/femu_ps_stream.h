@@ -42,6 +42,7 @@ bool femu_ps_stream_deliver(femu_ps_stream_t *stream, size_t queued, femu_ps_rea
                             femu_ps_grpc_reply_t *reply);
 
 /* Whether the opener was read (deliveries start only after it). */
+femu_slice_t femu_ps_stream_subscription(const femu_ps_stream_t *stream);
 bool femu_ps_stream_opened(const femu_ps_stream_t *stream);
 
 /* `streaming_size_bound` (convert.rs:129): an upper bound of the encoded response for these messages. */

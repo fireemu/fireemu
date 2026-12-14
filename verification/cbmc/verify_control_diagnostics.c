@@ -10,6 +10,10 @@ void proof_control_diagnostics(void) {
   bool duplicate = nondet_bool(), runner = nondet_bool(), conflict = nondet_bool();
   assert(femu_fault_action_allowed(delivery, invocation, write, duplicate, runner, conflict) ==
          ((delivery == duplicate) && (!runner || invocation) && (!conflict || write)));
+  size_t nth = nondet_size(), global = nondet_size(), local = nondet_size();
+  bool scoped = nondet_bool();
+  assert(femu_fault_occurrence(scoped, nth, global, local) == (!nth || nth == (scoped ? local : global)));
+  assert(femu_resources_quiet(nth, global, local) == !(nth || global || local));
   bool primary = nondet_bool(), runtime = nondet_bool();
   uint32_t status = femu_control_function_action(primary, runtime);
   assert(status == (primary ? (runtime ? 0U : 404U) : 400U));

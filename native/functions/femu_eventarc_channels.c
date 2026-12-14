@@ -75,7 +75,9 @@ struct femu_ea_channel_store {
 };
 
 static void fill_random(void *buf, size_t n) {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  if (!femu_win_random(buf, n)) abort();
+#elif defined(__APPLE__)
   arc4random_buf(buf, n);
 #else
   int fd = open("/dev/urandom", O_RDONLY);

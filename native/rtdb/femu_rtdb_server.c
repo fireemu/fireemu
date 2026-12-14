@@ -12,6 +12,7 @@
 #include "femu_bearer.h"
 #include "femu_crypto.h"
 #include "femu_product_port.h"
+#include "femu_functions_runtime.h"
 #include "femu_rtdb_lp.h"
 #include "femu_rtdb_rest.h"
 #include "femu_rtdb_ws.h"
@@ -24,6 +25,7 @@
 
 typedef struct rtdb_subscription {
   struct rtdb_subscription *next;
+  uint64_t resource_id;
   femu_conn_ref_t conn;
   femu_rtdb_path_t path;
   femu_rtdb_format_t format;
@@ -49,6 +51,7 @@ typedef struct {
   struct lp_reply *ready;
   femu_rtdb_db_t *db;
   rtdb_subscription_t *subscriptions;
+  uint64_t subscription_serial;
 } rtdb_server_t;
 
 typedef struct {
@@ -59,6 +62,14 @@ typedef struct {
 } rtdb_observation_t;
 
 femu_rtdb_db_t *femu_rtdb_server_db(void *ctx) { return ctx != NULL ? ((rtdb_server_t *)ctx)->db : NULL; }
+
+void femu_rtdb_visit_resources(const void *ctx, femu_rtdb_root_fn visit, void *context) {
+  const rtdb_server_t *server = ctx;
+  if (!server) return;
+  for (const rtdb_subscription_t *sub = server->subscriptions; sub; sub = sub->next)
+    visit(context, femu_slice_from_bytes(sub->ns, sub->ns_len), sub->resource_id, 1, true);
+  femu_rtdb_visit_listens(server->db, visit, context);
+}
 
 /* `project_of_instance`: the project of `<project>-default-rtdb`, else the daemon's. */
 static femu_slice_t project_of_instance(const femu_server_t *srv, femu_slice_t ns) {
@@ -526,6 +537,8 @@ static femu_rtdb_rest_observer_t rtdb_observer(rtdb_observation_t *obs) {
   bool active = obs->server->subscriptions != NULL;
   return (femu_rtdb_rest_observer_t){
       .ctx = obs, .prepare_stream = rtdb_prepare_stream,
+      .admit = femu_fn_database_enabled(obs->server->srv->fn_rt) ? femu_fn_database_publish : NULL,
+      .admit_ctx = obs->server->srv->fn_rt,
       .read_permissions_changed = active ? rtdb_recheck_anonymous : NULL,
       .committed_set = active ? rtdb_observe_set : NULL,
       .committed_patch = active ? rtdb_observe_patch : NULL,
@@ -704,6 +717,7 @@ static femu_product_verdict_t rtdb_on_request(femu_server_t *srv, void *ctx, fem
     void **user = femu_product_conn_user(srv, conn);
     if (sub != NULL) {
       sub->next = server->subscriptions;
+      sub->resource_id = ++server->subscription_serial;
       server->subscriptions = sub;
       *user = sub;
     }

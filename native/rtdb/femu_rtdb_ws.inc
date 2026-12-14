@@ -9,6 +9,7 @@ typedef femu_rtdb_ws_t ws_t;
 
 typedef struct ws_listen {
   struct ws_listen *next;
+  uint64_t resource_id;
   ws_path_t path;
   int64_t tag;
   femu_rtdb_sse_query_t *filter;
@@ -42,6 +43,13 @@ struct femu_rtdb_ws {
   ws_text_t joined, host;
   bool failed, long_poll;
 };
+
+void femu_rtdb_visit_listens(const femu_rtdb_db_t *db, femu_rtdb_root_fn visit, void *context) {
+  for (const ws_t *ws = db->sockets; ws; ws = ws->next) {
+    for (const ws_listen_t *sub = ws->listens; sub; sub = sub->next)
+      visit(context, ws->ns, sub->resource_id, 1, false);
+  }
+}
 
 static const ws_json_t ws_ok = {.kind = FEMU_RTDB_JSON_STRING, .text = (const uint8_t *)""};
 static const ws_json_t ws_empty = {.kind = FEMU_RTDB_JSON_OBJECT};
@@ -380,6 +388,7 @@ static void ws_read(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *bod
     ws->failed = true;
     return;
   }
+  sub->resource_id = ++ws->db->listen_serial;
   sub->tag = id;
   sub->path = call->path;
   sub->window = window;
@@ -767,8 +776,12 @@ static void ws_put(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *valu
   femu_rtdb_tree_t before;
   femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_sv_context_t context = {call->now_ms};
-  femu_rtdb_err_t err = femu_rtdb_tree_set(tree, &call->path, value, context, NULL);
+  femu_rtdb_err_t err = femu_rtdb_tree_set(&before, &call->path, value, context, NULL);
   if (err == FEMU_RTDB_OK) {
+    if (!admit_write(call, &call->path, &before, tree)) {
+      ws_error(ws, r, call->admission_error == 400 ? "invalid_parameters" : "unavailable", admission_message(call->admission_error));
+      return;
+    }
     ws_notify(call, &call->path, NULL, 1, &before, tree);
     if (call->observer && call->observer->committed_set)
       call->observer->committed_set(call->observer->ctx, ws->ns, &call->path, &before, tree, false);
@@ -802,7 +815,9 @@ static void ws_patch(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *va
   }
   call->response = &response;
   handle_patch(call, &body);
-  if (response.status == 401U) ws_denied(ws, r);
+  if (call->admission_error)
+    ws_error(ws, r, call->admission_error == 400 ? "invalid_parameters" : "unavailable", admission_message(call->admission_error));
+  else if (response.status == 401U) ws_denied(ws, r);
   else if (response.status == 200U || response.status == 204U) ws_answer(ws, r, "ok", &ws_ok);
   else if (call->patch_error == FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE)
     ws_error(ws, r, "invalid_parameters", "could not set priority on non-existent node");

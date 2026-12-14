@@ -21,8 +21,7 @@
  *   `(default)` entry's rules and index file stand for the daemon's; a named entry's rules and index file are kept
  *   for that database (`femu_cli up` loads them: `femu_services_declare_database_rules`).
  * - `storage`, a global rules file or an array of targets resolved against the selected project in .firebaserc.
- * - `functions`, for the source directory of the default codebase only (the entry without `codebase` or with
- *   `"default"`, else the first one).
+ * - `functions`, in declaration order, with selection deferred until CLI overrides are known.
  * - `emulators.database`, `emulators.pubsub` and `emulators.tasks` (reference `apply_firebase_json` 3991-4100, `emulator_addr` 3410):
  *   naming one enables the product, `port` sets its port. `host` selects a numeric bind address subject to the network policy.
  * - `emulators.auth.port`, `emulators.firestore.port` and `emulators.functions.port` override their canonical ports.
@@ -42,6 +41,13 @@
 #define FEMU_FIREBASE_JSON_MAX_DATABASES 17U
 /* The longest database name kept (production's ids are at most 63 bytes; the emulator profile takes any name). */
 #define FEMU_FIREBASE_JSON_DATABASE_MAX 64U
+
+#define FEMU_FN_CODEBASE_LIMIT 32U
+typedef struct femu_fn_codebase {
+  char name[64], runtime[64];
+  char source[FEMU_FIREBASE_JSON_MAX_PATH];
+  char ignore[8192];
+} femu_fn_codebase_t;
 
 typedef struct {
   char database[FEMU_FIREBASE_JSON_DATABASE_MAX]; /* `(default)` when the entry names none */
@@ -78,6 +84,9 @@ typedef struct {
   femu_firebase_storage_entry_t storage[FEMU_STORAGE_RULE_TARGETS];
   size_t database_count;
   femu_firebase_json_database_t databases[FEMU_FIREBASE_JSON_MAX_DATABASES];
+  bool has_functions;
+  size_t codebase_count;
+  femu_fn_codebase_t codebases[64];
   char functions_runtime[64];
   char functions_ignore[8192];
   bool has_hosting;
@@ -97,6 +106,10 @@ typedef struct {
   uint16_t http_port, firestore_port, functions_port, hosting_port;
   uint16_t database_port, pubsub_port, tasks_port, eventarc_port, storage_port, hub_port, ui_port;
 } femu_firebase_json_t;
+
+/* Return a borrowed range in file order. Apply the process budget after selection. */
+bool femu_firebase_select_functions(const femu_firebase_json_t *fb, femu_slice_t only,
+                                    const femu_fn_codebase_t **bases, size_t *count, char *error, size_t cap);
 
 /* Resolve CLI Storage settings, including the dedicated listener default. Product selection controls binding. */
 void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_flag, uint16_t flag,

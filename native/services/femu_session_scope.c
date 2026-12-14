@@ -9,6 +9,7 @@
 #include "femu_auth_internal.h"
 #include "femu_crypto.h"
 #include "femu_session_registry.h"
+#include "femu_fault_plan.h"
 
 struct femu_session_snap {
   char name[FEMU_SESSION_SNAPSHOT_NAME_MAX + 1U];
@@ -18,6 +19,7 @@ struct femu_session_snap {
   uint64_t bytes;
   femu_fs_timeline_t *fs_timelines;
   femu_appcheck_project_snapshot_t *appcheck;
+  femu_fault_plan_t *faults;
   femu_ps_scope_snapshot_t *pubsub;
 };
 
@@ -31,6 +33,7 @@ static void snap_free(femu_session_snap_t *snap) {
   for (size_t i = 0U; i < 3U; i++) femu_btree_destroy(&snap->trees[i]);
   femu_fs_timeline_list_destroy(snap->fs_timelines);
   femu_appcheck_project_snapshot_destroy(snap->appcheck);
+  femu_fault_destroy(snap->faults);
   femu_ps_scope_snapshot_free(snap->pubsub);
   free(snap);
 }
@@ -477,6 +480,8 @@ uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_sessi
     if (ok) snap->bytes = scope_bytes_add(snap->bytes, keys.bytes);
   }
   femu_arena_destroy(&arena);
+  ok = ok && femu_fault_clone(femu_fault_lookup(reg, project), &snap->faults);
+  if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_fault_snapshot_bytes(snap->faults));
   ok = ok && femu_fs_timeline_capture(svc, &project, &snap->fs_timelines);
   ok = ok && femu_appcheck_capture_project(svc->appcheck, project, &snap->appcheck);
   if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_appcheck_project_snapshot_bytes(snap->appcheck));
@@ -539,7 +544,10 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
       prepared = femu_ps_registry_prepare_scope_restore(pubsub, snap->pubsub, pubsub_owns_project, &project, ps_error);
     }
   }
-  if ((snap->pubsub != NULL && prepared == NULL) || !scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) {
+  femu_fault_plan_t *faults = NULL;
+  if ((snap->pubsub != NULL && prepared == NULL) || !femu_fault_clone(snap->faults, &faults) ||
+      !scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) {
+    femu_fault_destroy(faults);
     femu_fs_timeline_list_destroy(clock);
     femu_appcheck_project_restore_destroy(appcheck);
     femu_ps_scope_restore_free(prepared);
@@ -548,6 +556,7 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
   /* All fallible work completed before scope_put_back published the trees. No other request or delivery tick can
    * observe this transition in progress. */
   if (prepared != NULL) femu_ps_scope_restore_commit(prepared);
+  femu_fault_replace(reg, session, faults);
   femu_fs_timeline_replace(svc, &project, clock);
   femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
   (void)femu_sessions_advance(reg, session);

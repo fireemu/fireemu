@@ -5,6 +5,8 @@ uint64_t nondet_uint64(void);
 _Bool nondet_bool(void);
 void proof_pipeline_batch(void) {
   uint64_t bytes = nondet_uint64(), weight = nondet_uint64();
+  uint64_t capacity = nondet_uint64();
+  assert(femu_pipeline_rows_fit(bytes, weight, capacity) == (bytes <= UINT64_MAX - weight && bytes + weight <= capacity));
   _Bool held = nondet_bool();
   uint64_t sum = femu_pipeline_sat_add(bytes, weight);
   if (bytes <= UINT64_MAX - weight) assert(sum == bytes + weight);

@@ -17,6 +17,15 @@ CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generat
 LDFLAGS ?= -lm
 LDFLAGS += -pthread
 LDLIBS += -lz
+# Enterprise lexical analysis and time zone calendars use ICU when available.
+ICU_PKG = PKG_CONFIG_PATH="/opt/homebrew/opt/icu4c/lib/pkgconfig:/usr/local/opt/icu4c/lib/pkgconfig:$(PKG_CONFIG_PATH)" pkg-config
+ICU_HAVE := $(shell $(ICU_PKG) --exists icu-i18n 2>/dev/null && echo 1 || echo 0)
+ifeq ($(ICU_HAVE),1)
+ICU_CFLAGS := -DFEMU_HAVE_ICU=1 $(shell $(ICU_PKG) --cflags icu-i18n)
+ICU_LIBS := $(shell $(ICU_PKG) --libs icu-i18n icu-uc)
+CPPFLAGS += $(ICU_CFLAGS)
+LDLIBS += $(ICU_LIBS)
+endif
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
@@ -30,6 +39,7 @@ WIRE_SRCS := native/wire/generated/FemuWireSpec.c native/wire/femu_wire.c
 RE2_SRCS := native/re2/generated/FemuRe2Spec.c native/re2/femu_re2.c
 CEL_SRCS := native/cel/generated/FemuCelSpec.c native/cel/femu_cel.c
 SERVICES_SRCS := native/services/generated/FemuTxAggSpec.c native/services/generated/FemuStorageAuthSpec.c native/services/femu_services.c native/services/femu_storage.c native/services/femu_auth.c native/services/femu_appcheck.c
+SERVICES_SRCS += native/services/femu_fs_pipeline.c
 # The compatibility profile, the configuration file, and one file per later product unit (one per line so
 # parallel units never edit the same line).
 IO_SRCS += native/io/femu_config.c
@@ -38,7 +48,7 @@ WIRE_SRCS += native/wire/generated/FemuWsSpec.c
 WIRE_SRCS += native/wire/femu_ws.c
 IO_SRCS += native/io/femu_product_port.c
 IO_SRCS += native/io/femu_product_registry.c
-IO_SRCS += native/io/femu_control_sessions.c
+IO_SRCS += native/io/femu_control_sessions.c native/io/femu_fault_plan.c
 IO_SRCS += native/io/femu_firebase_json.c
 SERVICES_SRCS += native/services/femu_profile.c native/services/femu_logging_emulator.c
 SERVICES_SRCS += native/services/femu_auth_public.c
@@ -298,13 +308,13 @@ test-cli-hub-clients: build/femu_cli
 	./build/test_cli_hub_clients
 	python3 test/test_cli_hub_clients.py
 
-test: test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test: test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	@$(MAKE) --no-print-directory test-cli-hub-clients
 	sh scripts/run-suites.sh ./build/test_main
 
-test-serial: test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test-serial: test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	./build/test_main
@@ -599,3 +609,30 @@ verify-all-serial: test-cbmc-program verify-pict verify-tla verify-smt verify-fs
 
 clean:
 	rm -rf build tools/diff-oracle/target
+
+# Supply both WIN_ZLIB_CPPFLAGS and WIN_ZLIB_LIBS for gzip support.
+WIN_CC ?= zig cc -target x86_64-windows-gnu
+build/femu_cli.exe: export ZIG_GLOBAL_CACHE_DIR ?= $(CURDIR)/build/zig
+WIN_ZLIB_CPPFLAGS ?=
+WIN_ZLIB_LIBS ?=
+ifeq ($(strip $(WIN_ZLIB_LIBS)),)
+WIN_FEATURES := -DFEMU_NO_ZLIB
+endif
+WIN_ROOT := build/win32/$(if $(WIN_FEATURES),plain,zlib)
+WIN_OBJS := $(CLI_OBJS:$(OBJ_ROOT)/cli/%=$(WIN_ROOT)/%) $(WIN_ROOT)/native/os/femu_win32_compat.o
+-include $(wildcard $(WIN_OBJS:.o=.d))
+$(WIN_ROOT)/%.o: %.c native/os/femu_win32_compat.h
+	@mkdir -p $(dir $@)
+	$(WIN_CC) $(CFLAGS) $(filter-out $(ICU_CFLAGS),$(CPPFLAGS)) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
+
+.PHONY: win32-link
+build/femu_cli.exe: $(WIN_OBJS) win32-link
+	$(WIN_CC) $(WIN_OBJS) $(WIN_ZLIB_LIBS) -lws2_32 -lbcrypt -lm -lpthread -o $@
+
+.PHONY: test-win32-poll
+test-win32-poll: build/test_win32_poll
+	./build/test_win32_poll
+
+build/test_win32_poll: test/test_win32_poll.c native/os/femu_win32_poll_policy.h native/runtime/pal.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -Inative/runtime -Inative/os test/test_win32_poll.c -o $@

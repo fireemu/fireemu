@@ -237,6 +237,7 @@ typedef struct {
   uint64_t tx_id;
   uint64_t db_hash64;
   uint64_t project_hash64;
+  char database[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
   uint64_t incarnation;
   femu_i128_t created_ns;
   femu_i128_t last_used_ns;
@@ -268,6 +269,7 @@ typedef struct {
   bool valid;
   femu_i128_t commit_ns;
   femu_cow_btree_t tree;
+  uint64_t retired_bytes;
 } femu_tx_history_entry_t;
 
 /* Opaque per-stream state for bidirectional gRPC `Listen` and `Write` */
@@ -353,6 +355,7 @@ typedef struct {
 /* A named database's own Security Rules (reference adapter-grpc `rules.rs`: `database_rules`, the ones `firebase.json`
  * declares, and `runtime_database_rules`, the ones loaded at run time). `(default)` keeps `active_rules`. */
 typedef struct {
+  uint64_t generation;
   uint8_t database_len;
   char database[FEMU_FS_DATABASE_ID_MAX];
   bool declared;                 /* From the configuration: kept when the database is deleted */
@@ -438,6 +441,7 @@ typedef struct {
   uint64_t mutation_seq;
   uint64_t next_tx_id;
   uint64_t next_write_stream_seq;
+  uint64_t history_versions, history_bytes;
   femu_fs_timeline_t *fs_timelines;
   /* The instant the databases came to exist: the earliest request time this service has seen.
    * A `read_time` before it is INVALID_ARGUMENT rather than "too old". */
@@ -467,11 +471,16 @@ typedef struct {
   femu_fs_timeline_t *snap_fs_timelines[FEMU_BTREE_MAX_SNAPSHOTS];
   uint8_t jwt_secret_buf[32];
   femu_slice_t jwt_secret;           /* Per-session 32-byte CSPRNG HS256 signing secret */
+  /* Only daemon dispatch consults session fault plans. A lock retry belongs to the original operation. */
+  struct femu_server *fault_server;
+  bool fault_retry;
+  bool fault_drop;
   /* The emulator's project: the audience an ID token must name to be taken by Firestore, Storage and callables
    * (reference `unsigned_mock`). Empty until the server sets it; then no ID token is taken. */
   femu_slice_t project_id;
   femu_cel_ruleset_t *active_rules;  /* Optional loaded Firestore + Storage Security Rules */
   bool rules_disabled;               /* `rules.executionMode == "disabled"` */
+  uint64_t rules_generation, rules_interval, rules_trace_order;
   char *active_rules_source;
   size_t active_rules_source_len;
   /* The named databases' own rulesets (`femu_services_firestore_ruleset` chooses among them and `active_rules`). */
@@ -500,6 +509,12 @@ typedef struct {
   /* The compatibility profile with its derived switches (`femu_profile.h`): the emulator profile unless the
    * server was given another. Every product reads its switches here. */
   femu_profile_t profile;
+  /* Immutable startup definitions borrowed for the lifetime of the server. */
+  uint64_t fs_sample_requests;
+  uint64_t fs_expression_requests;
+  uint64_t fs_sample_seed;
+  bool fs_sample_seed_set;
+  const femu_json_val_t *fs_text_indexes;
 
   /* Storage's note under strict `undeclaredBuckets: "warn"` (reference `daemon.rs` note_undeclared_bucket): where a
    * note line goes (standard error when `NULL`), and the buckets already noted, each once (`NoticeLimit`: a count one
@@ -547,6 +562,8 @@ typedef struct {
   uint64_t oidc_daemon_generation;
 } femu_services_t;
 
+size_t femu_services_active_listeners(const femu_services_t *svc, femu_slice_t project);
+
 /* Seeds an unpublished named Auth store with the current default project's sign-in switches. */
 /* Copy the ordinary project configuration into a staged default reset. */
 bool femu_auth_copy_project_config(const femu_services_t *svc, const femu_cow_btree_t *source, femu_cow_btree_t *staged);
@@ -591,6 +608,8 @@ bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_
 
 /* The shared property path diagnostic for an invalid Admin field, or NULL on allocation failure. */
 const char *femu_fs_admin_field_error(femu_arena_t *arena, femu_slice_t path);
+
+bool femu_services_valid_project_database(femu_slice_t project, femu_slice_t database);
 
 /* The canonical dotted form of a field path the data plane accepts (`FieldPath::parse`, then `canonical`); `false` for
  * a path it refuses. The result lives in `arena`. */
@@ -684,6 +703,9 @@ void femu_services_bump_incarnation(femu_services_t *svc);
 void femu_services_replace_project(femu_services_t *svc, femu_slice_t project);
 
 /* Firestore clock/history ownership for the session checkpoint and named-project lifecycle. */
+/* Oldest first, borrowing at most FEMU_TX_HISTORY_SLOTS views until the next commit. */
+const femu_fs_timeline_t *femu_fs_timeline_resources(const femu_fs_timeline_t *item, femu_slice_t *project,
+                                                      femu_slice_t *database, const femu_cow_btree_t **views, size_t *count);
 bool femu_fs_timeline_capture(const femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t **out);
 bool femu_fs_timeline_clone_list(const femu_fs_timeline_t *list, femu_fs_timeline_t **out);
 void femu_fs_timeline_list_destroy(femu_fs_timeline_t *list);

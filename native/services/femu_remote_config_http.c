@@ -6,7 +6,9 @@
 #include "femu_tzdb_bundle.h"
 #include <strings.h>
 #include <limits.h>
+#ifndef FEMU_NO_ZLIB
 #include <zlib.h>
+#endif
 
 typedef struct {
   femu_server_t *srv;
@@ -411,6 +413,9 @@ static int decode(request_t *r, femu_json_val_t *input) {
     } else if (encoding.len != 8 || strncasecmp((const char *)encoding.ptr,"identity",8)) return 400;
   }
   if (compressed) {
+#ifdef FEMU_NO_ZLIB
+    return 415;
+#else
     const unsigned capacity = 256U*1024U+1;
     uint8_t *buf = femu_arena_alloc(r->arena,capacity);
     if (!buf) return 500;
@@ -427,6 +432,7 @@ static int decode(request_t *r, femu_json_val_t *input) {
     if (length == capacity) return 413;
     if (status != Z_STREAM_END) return 400;
     raw = femu_slice_from_bytes(buf,length);
+#endif
   }
   if (femu_json_parse(raw,r->arena,input) && !(compressed && native_payload(raw,r->arena,input))) return 400;
   if (input->kind != FEMU_JSON_OBJECT) return 400;
@@ -1303,6 +1309,9 @@ bool femu_rc_wire(femu_arena_t *arena, const femu_http1_req_t *req, femu_rc_repl
       *count = n;
       return true;
     }
+#ifdef FEMU_NO_ZLIB
+    (void)arena;
+#else
     if (reply->body.len > UINT_MAX) return false;
     z_stream stream = {.next_in=(Bytef *)reply->body.ptr,.avail_in=(uInt)reply->body.len};
     if (deflateInit2(&stream,Z_NO_COMPRESSION,Z_DEFLATED,16+MAX_WBITS,8,Z_DEFAULT_STRATEGY) != Z_OK) return false;
@@ -1315,6 +1324,7 @@ bool femu_rc_wire(femu_arena_t *arena, const femu_http1_req_t *req, femu_rc_repl
     if (!ok) return false;
     reply->body = femu_slice_from_bytes(bytes,stream.total_out);
     out[n++] = (femu_http_header_t){femu_slice_from_cstr("Content-Encoding"),femu_slice_from_cstr("gzip")};
+#endif
   }
   if (reply->tag.len) out[n++] = (femu_http_header_t){femu_slice_from_cstr("ETag"),reply->tag};
   if (reply->client || reply->tag.len) {

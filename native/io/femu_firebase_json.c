@@ -1,6 +1,9 @@
 #include "femu_firebase_json.h"
+#include "femu_source_display.h"
 
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -501,50 +504,33 @@ bool femu_firebase_json_inspect_project(const char *path, const femu_firebase_js
   return ok;
 }
 
-/* The default codebase's source (the entry without `codebase` or with `"default"`, else the first). Two entries of
- * the default codebase are refused (reference `config.rs` `apply_functions`, "declares the codebase ... twice"). The
- * rest of the section belongs to the Functions configuration, which this build reads elsewhere. */
-static bool fbj_functions(fbj_ctx_t *c, const femu_json_val_t *section) {
-  if (section == NULL) return true;
-  const femu_json_val_t *chosen = NULL;
-  const char *label = "functions";
-  char item_label[40];
-  if (section->kind == FEMU_JSON_OBJECT) {
-    chosen = section;
-  } else if (section->kind == FEMU_JSON_ARRAY) {
-    const femu_json_val_t *default_entry = NULL;
-    size_t default_index = 0U;
-    for (size_t i = 0U; i < section->u.array_val.count; i++) {
-      const femu_json_val_t *e = &section->u.array_val.items[i];
-      if (e->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: functions[%zu] must be an object", i);
-      const femu_json_val_t *cb = fbj_member(e, "codebase");
-      bool is_default = cb == NULL || (cb->kind == FEMU_JSON_STRING && femu_slice_eq(cb->u.str_val, femu_slice_from_cstr("default")));
-      if (is_default && default_entry != NULL) {
-        return fbj_fail(c, "firebase.json: functions declares the codebase \"default\" twice");
-      }
-      if (is_default) {
-        default_entry = e;
-        default_index = i;
-      }
-    }
-    if (default_entry == NULL && section->u.array_val.count > 0U) default_entry = &section->u.array_val.items[0];
-    if (default_entry != NULL) {
-      chosen = default_entry;
-      (void)snprintf(item_label, sizeof(item_label), "functions[%zu]", default_index);
-      label = item_label;
-    }
-  } else {
-    return fbj_fail(c, "firebase.json: functions must be an object or an array");
+static bool fbj_function_entry(fbj_ctx_t *c, const femu_json_val_t *chosen, const char *label, femu_fn_codebase_t *base) {
+  static const char *const keys[] = {"source", "codebase", "runtime", "ignore", "predeploy", "postdeploy"};
+  if (chosen->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: %s must be an object", label);
+  for (size_t i = 0; i < chosen->u.object_val.count; ++i) {
+    femu_slice_t key = chosen->u.object_val.members[i].key;
+    bool known = false;
+    for (size_t j = 0; j < sizeof keys / sizeof *keys; ++j)
+      if (femu_slice_eq(key, femu_slice_from_cstr(keys[j]))) known = true;
+    if (!known) return fbj_fail(c, "firebase.json: unknown key %s.%.*s", label, (int)key.len, (const char *)key.ptr);
   }
-  if (chosen == NULL) return true;
+  const femu_json_val_t *cb = fbj_member(chosen, "codebase");
+  if (cb && cb->kind != FEMU_JSON_STRING) return fbj_fail(c, "firebase.json: %s.codebase must be a string", label);
+  femu_slice_t name = cb ? cb->u.str_val : femu_slice_from_cstr("default");
+  bool valid = name.len > 0 && name.len < sizeof base->name;
+  for (size_t i = 0; valid && i < name.len; ++i) valid = femu_codebase_byte(name.ptr[i]);
+  if (!valid)
+    return fbj_fail(c, "firebase.json: %s.codebase must be 1 to 63 characters of lowercase letters, digits, underscores or dashes", label);
+  memcpy(base->name, name.ptr, name.len);
+  base->name[name.len] = 0;
   const femu_json_val_t *runtime = fbj_member(chosen, "runtime");
   if (runtime) {
     if (runtime->kind != FEMU_JSON_STRING || !runtime->u.str_val.len ||
-        runtime->u.str_val.len >= sizeof(c->out->functions_runtime))
+        runtime->u.str_val.len >= sizeof(base->runtime))
       return fbj_fail(c, "firebase.json: %s.runtime must be a runtime name", label);
-    memcpy(c->out->functions_runtime, runtime->u.str_val.ptr, runtime->u.str_val.len);
-    c->out->functions_runtime[runtime->u.str_val.len] = 0;
-    if (strlen(c->out->functions_runtime) != runtime->u.str_val.len)
+    memcpy(base->runtime, runtime->u.str_val.ptr, runtime->u.str_val.len);
+    base->runtime[runtime->u.str_val.len] = 0;
+    if (strlen(base->runtime) != runtime->u.str_val.len)
       return fbj_fail(c, "firebase.json: %s.runtime must be a runtime name", label);
   }
   const femu_json_val_t *ignore = fbj_member(chosen, "ignore");
@@ -556,19 +542,68 @@ static bool fbj_functions(fbj_ctx_t *c, const femu_json_val_t *section) {
     femu_arena_t arena;
     femu_slice_t json;
     if (!femu_arena_init(&arena, 8192U)) return fbj_fail(c, "out of memory");
-    bool ok = femu_json_write(ignore, &arena, &json) == FEMU_JSON_OK && json.len < sizeof c->out->functions_ignore;
+    bool ok = femu_json_write(ignore, &arena, &json) == FEMU_JSON_OK && json.len < sizeof base->ignore;
     if (ok) {
-      memcpy(c->out->functions_ignore, json.ptr, json.len);
-      c->out->functions_ignore[json.len] = 0;
+      memcpy(base->ignore, json.ptr, json.len);
+      base->ignore[json.len] = 0;
     }
     femu_arena_destroy(&arena);
     if (!ok) return fbj_fail(c, "firebase.json: %s.ignore is too large", label);
   }
   const femu_json_val_t *source = fbj_member(chosen, "source");
-  if (source == NULL) return true;
+  if (!source) return fbj_fail(c, "firebase.json: %s.source is required and must be a string", label);
   char key[64];
   (void)snprintf(key, sizeof(key), "%s.source", label);
-  return fbj_path(c, source, key, c->out->functions_source);
+  return fbj_path(c, source, key, base->source);
+}
+
+bool femu_firebase_select_functions(const femu_firebase_json_t *fb, femu_slice_t only,
+                                    const femu_fn_codebase_t **bases, size_t *count, char *error, size_t cap) {
+  *bases = fb->codebases;
+  *count = fb->codebase_count;
+  if (only.len) {
+    for (size_t i = 0; i < fb->codebase_count; ++i) {
+      if (!femu_slice_eq(only, femu_slice_from_cstr(fb->codebases[i].name))) continue;
+      *bases = &fb->codebases[i];
+      *count = 1;
+      return true;
+    }
+    snprintf(error, cap, "--only functions:%.*s: firebase.json declares no such codebase", (int)only.len, (const char *)only.ptr);
+    return false;
+  }
+  if (*count > FEMU_FN_CODEBASE_LIMIT) {
+    snprintf(error, cap, "firebase.json has %zu selected Functions codebases, exceeding fireemu's local safety budget of %u; use --only functions:<codebase> to start one runner", *count, FEMU_FN_CODEBASE_LIMIT);
+    return false;
+  }
+  return true;
+}
+
+static bool fbj_functions(fbj_ctx_t *c, const femu_json_val_t *section) {
+  if (!section) return true;
+  femu_firebase_json_t *fb = c->out;
+  fb->has_functions = true;
+  bool array = section->kind == FEMU_JSON_ARRAY;
+  if (!array && section->kind != FEMU_JSON_OBJECT)
+    return fbj_fail(c, "firebase.json: functions must be an object or an array");
+  size_t count = array ? section->u.array_val.count : 1U;
+  if (count > sizeof fb->codebases / sizeof *fb->codebases)
+    return fbj_fail(c, "firebase.json: too many Functions declarations");
+  for (size_t i = 0; i < count; ++i) {
+    char label[40] = "functions";
+    if (array) snprintf(label, sizeof label, "functions[%zu]", i);
+    femu_fn_codebase_t *base = &fb->codebases[i];
+    if (!fbj_function_entry(c, array ? &section->u.array_val.items[i] : section, label, base)) return false;
+    for (size_t j = 0; j < i; ++j)
+      if (!strcmp(base->name, fb->codebases[j].name))
+        return fbj_fail(c, "firebase.json: functions declares the codebase \"%s\" twice", base->name);
+    if (!i || strcmp(base->name, "default") == 0) {
+      strcpy(fb->functions_source, base->source);
+      strcpy(fb->functions_runtime, base->runtime);
+      strcpy(fb->functions_ignore, base->ignore);
+    }
+  }
+  fb->codebase_count = count;
+  return true;
 }
 
 /* Some libc implementations accept leading zeroes in dotted IPv4, including the tail of an IPv6 literal. */
@@ -793,7 +828,9 @@ static bool fbj_database(fbj_ctx_t *c, const femu_json_val_t *section) {
     femu_firebase_rtdb_entry_t *dest = &c->out->rtdb[c->out->rtdb_count++];
     char key[48];
     snprintf(key, sizeof(key), "%s.rules", label);
-    if (!fbj_path(c, rules, key, dest->rules)) return false;
+    if (!fbj_join(c->base_dir, rules->u.str_val, dest->rules, FEMU_FIREBASE_JSON_MAX_PATH)) {
+      return fbj_fail(c, "firebase.json: %s is longer than %u bytes", key, FEMU_FIREBASE_JSON_MAX_PATH - 1U);
+    }
     dest->use_default = !array;
     if (array) {
       dest->target = target != NULL;
