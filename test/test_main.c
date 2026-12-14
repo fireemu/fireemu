@@ -6466,6 +6466,8 @@ static FEMU_TEST_NOINLINE void test_proto_grpc_decode(void) {
   deep[128] = 1;
   const struct { const char *wire; size_t len; uint32_t status; const char *detail; } probes[] = {
     {(const char *)deep, sizeof deep, 3, "has maximum 20, got 21"},
+    {"\x12\x07\x0a\x05\x12\x03\x0a\x01\xff", 9, 13, "Document.fields: Write.operation: CommitRequest.writes:"},
+    {"\x12\x07\x1a\x05\x0a\x00\x0a\x01\xff", 9, 13, "DocumentMask.field_paths: Write.update_mask: CommitRequest.writes:"},
     {"\x0a\x01\xff", 3, 13, "CommitRequest.database"},
     {"\x0a\x1eprojects/p/databases/(default)\x12\x03\x12\x01\xff", 37, 13, "Write.operation"},
     {"\x0a\x1eprojects/p/databases/(default)\x12\x09\x0a\x07\x12\x05\x0a\x01x\x12\x00", 43, 3, "value without value_type"},

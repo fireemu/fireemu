@@ -1023,7 +1023,8 @@ static void ga_request_free(ga_request_t *r) {
 
 /* `r` from the request `pb` to `path`: `false` for another service; else `*out_status` 0 with `r` filled, or the
  * refusal. */
-static bool ga_request(femu_slice_t path,
+static bool ga_request(bool grpc,
+                       femu_slice_t path,
                        femu_slice_t pb,
                        femu_arena_t *arena,
                        ga_request_t *r,
@@ -1046,6 +1047,7 @@ static bool ga_request(femu_slice_t path,
   }
   /* The managed infrastructure (backups, ...) and `WaitOperation` are not served. */
   if (m == NULL) return ga_refuse(FEMU_GRPC_UNIMPLEMENTED, "Method not implemented", out_status, out_message);
+  if (grpc && femu_grpc_invalid_string(path, pb, arena, out_status, out_message)) return true;
   if (!ga_well_formed(pb)) return ga_refuse(FEMU_GRPC_INVALID_ARGUMENT, "Malformed request", out_status, out_message);
 
   /* The resource name. */
@@ -1109,7 +1111,7 @@ bool femu_fs_admin_grpc_rest_request(femu_slice_t path,
                                      const char **out_body) {
   ga_request_t r;
   *out_method = *out_path = *out_query = *out_body = NULL;
-  if (!ga_request(path, pb, arena, &r, out_status, out_message)) return false;
+  if (!ga_request(false, path, pb, arena, &r, out_status, out_message)) return false;
   if (*out_status == FEMU_GRPC_OK) {
     *out_method = r.m->http;
     *out_path = ga_arena_text(arena, r.path.p, r.path.len);
@@ -1211,7 +1213,7 @@ bool femu_fs_admin_grpc(femu_services_t *svc,
   *out_framed_len = 0U;
   if (out_mutated != NULL) *out_mutated = false;
   ga_request_t r;
-  if (!ga_request(path, pb, arena, &r, out_status, out_message)) return false;
+  if (!ga_request(true, path, pb, arena, &r, out_status, out_message)) return false;
   if (*out_status != FEMU_GRPC_OK) return true;
   const ga_method_t *m = r.m;
   uint32_t code = FEMU_GRPC_INTERNAL;

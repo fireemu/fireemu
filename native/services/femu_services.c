@@ -17356,9 +17356,6 @@ static bool pb_parse_field_transform_msg(femu_slice_t pb,
   return out_tf->field_path.len > 0U && seen_ops == 1;
 }
 
-static const char kWriteInvalidUtf8[] =
-    "failed to decode Protobuf message: Write.operation: CommitRequest.writes: invalid string value: data is not UTF-8 encoded";
-
 static bool pb_parse_write_msg(femu_slice_t pb, femu_arena_t *arena, fs_write_op_t *out_op) {
   memset(out_op, 0, sizeof(*out_op));
   femu_slice_t owned = svc_arena_dup(arena, pb);
@@ -17386,10 +17383,6 @@ static bool pb_parse_write_msg(femu_slice_t pb, femu_arena_t *arena, fs_write_op
       if (fno == 7U) {
         utr_cnt++;
       } else {
-        if ((fno == 2U || fno == 5U) && !femu_utf8_validate(owned.ptr + pf, pl - pf)) {
-          s_fs_map_detail = kWriteInvalidUtf8;
-          return false;
-        }
         last_op = pf;
         has_tr_msg = fno == 6U;
         if (fno == 6U) {
@@ -18411,6 +18404,80 @@ static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t 
   return true;
 }
 
+typedef struct {
+  uint32_t number;
+  unsigned child;
+  const char *context;
+} grpc_string_field_t;
+
+#include "femu_grpc_strings.inc"
+
+/* Walk known length-delimited fields in wire order. Leave malformed wire and depth errors to the existing decoder.
+ * Each frame retains the next unread position and the enclosing field for prost's inside-out diagnostic. */
+bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *arena,
+                              uint32_t *status, const char **message) {
+  unsigned start = 0U;
+  for (size_t i = 0; i < sizeof grpc_string_roots / sizeof grpc_string_roots[0]; ++i) {
+    if (femu_slice_eq(path, femu_slice_from_cstr(grpc_string_roots[i].path))) {
+      start = grpc_string_roots[i].start;
+      break;
+    }
+  }
+  if (!start || pb.len > UINT32_MAX) return false;
+  typedef struct {
+    femu_slice_t bytes;
+    uint32_t pos;
+    unsigned first;
+    const char *context;
+  } frame_t;
+  frame_t stack[FEMU_MAX_WIRE_RECURSION + 1U];
+  stack[0] = (frame_t){pb, 0U, start, NULL};
+  unsigned depth = 0U;
+  for (;;) {
+    frame_t *current = &stack[depth];
+    if (current->pos == current->bytes.len) {
+      if (!depth) return false;
+      --depth;
+      continue;
+    }
+    grpc_pb_field_t field;
+    if (!grpc_pb_next_field(current->bytes, &current->pos, &field)) return false;
+    if (field.wire_type != 2U) continue;
+    const grpc_string_field_t *rule = &grpc_string_fields[current->first];
+    while (rule->number && rule->number != field.number) ++rule;
+    if (!rule->number) continue;
+    if (rule->child) {
+      if (depth == FEMU_MAX_WIRE_RECURSION) return false;
+      stack[++depth] = (frame_t){field.bytes, 0U, rule->child, rule->context};
+      continue;
+    }
+    if (femu_utf8_validate(field.bytes.ptr, field.bytes.len)) continue;
+
+    *status = FEMU_GRPC_INTERNAL;
+    *message = "Out of memory";
+    /* Synthetic map-entry fields contribute no context. */
+    const char *leaf = rule->context ? rule->context : "";
+    size_t size = strlen(leaf) + 1U;
+    for (unsigned i = depth; i; --i) {
+      if (stack[i].context) size += strlen(stack[i].context);
+    }
+    char *labels = femu_arena_alloc(arena, size);
+    if (!labels) return true;
+    size_t used = strlen(leaf);
+    memcpy(labels, leaf, used);
+    for (unsigned i = depth; i; --i) {
+      if (!stack[i].context) continue;
+      size_t length = strlen(stack[i].context);
+      memcpy(labels + used, stack[i].context, length);
+      used += length;
+    }
+    labels[used] = 0;
+    const char *detail = fs_fmt(arena, "failed to decode Protobuf message: %sinvalid string value: data is not UTF-8 encoded", labels);
+    if (detail) *message = detail;
+    return true;
+  }
+}
+
 static const char *grpc_write_error_path(unsigned depth, const char *reason, femu_arena_t *arena) {
   static const char *const context[] = {"CommitRequest.writes: ", "Write.operation: ", "Document.fields: ", ""};
   char path[32U * (FEMU_MAX_WIRE_RECURSION + 1U)];
@@ -19018,6 +19085,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
   femu_cel_auth_t auth;
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_OK;
+  if (femu_grpc_invalid_string(grpc_path, pb_req, arena, out_grpc_status, out_grpc_msg)) return true;
   femu_slice_t resource = grpc_request_resource(rpc, pb_req);
   if (!fs_extract_bearer(svc, auth_header, fs_resource_project(resource), now, arena, &auth, &admin_bypass,
                          &auth_err, NULL)) {
@@ -19089,11 +19157,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         }
         femu_slice_t sl = femu_slice_from_bytes(pb_req.ptr + pf, (size_t)(pl - pf));
         pos = pl;
-        if (fno == 1U && !femu_utf8_validate(pb_req.ptr + pf, pl - pf)) {
-          *out_grpc_status = FEMU_GRPC_INTERNAL;
-          *out_grpc_msg = "failed to decode Protobuf message: GetDocumentRequest.name: invalid string value: data is not UTF-8 encoded";
-          return true;
-        }
         if (fno == 1U) doc_name = sl;
         else if (fno == 2U && !pb_parse_mask_msg(sl, arena, &mask)) {
           *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
@@ -19637,11 +19700,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
           *out_grpc_msg = "Malformed field";
           return true;
         }
-        if (fno == 1U && !femu_utf8_validate(pb_req.ptr + pf, pl - pf)) {
-          *out_grpc_status = FEMU_GRPC_INTERNAL;
-          *out_grpc_msg = "failed to decode Protobuf message: CommitRequest.database: invalid string value: data is not UTF-8 encoded";
-          return true;
-        }
         if (fno == 1U) db_res = femu_slice_from_bytes(pb_req.ptr + pf, (size_t)(pl - pf));
         else if (fno == 2U) wcnt++;
         else if (pl > pf) {
@@ -19693,8 +19751,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
               *out_grpc_msg = detail;
               return true;
             }
-            if (s_fs_map_detail == kWriteInvalidUtf8)
-              *out_grpc_status = FEMU_GRPC_INTERNAL;
             *out_grpc_msg = s_fs_map_detail ? s_fs_map_detail : "Malformed Write";
             return true;
           }
@@ -19742,7 +19798,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         pb_resp.oom = true;
       }
     }
-    if (!encode_pb_timestamp_msg(&pb_resp, 2U, i128_to_ts(commit_ns))) {
+    if (wcnt != 0U && !encode_pb_timestamp_msg(&pb_resp, 2U, i128_to_ts(commit_ns))) {
       pb_resp.oom = true;
     }
     svc_buf_t wire;
@@ -19810,16 +19866,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         }
         femu_slice_t sl = femu_slice_from_bytes(pb_req.ptr + pf, (size_t)(pl - pf));
         pos = pl;
-        if (fno == 1U && !femu_utf8_validate(pb_req.ptr + pf, pl - pf)) {
-          *out_grpc_status = FEMU_GRPC_INTERNAL;
-          *out_grpc_msg = "failed to decode Protobuf message: BatchGetDocumentsRequest.database: invalid string value: data is not UTF-8 encoded";
-          return true;
-        }
-        if (fno == 2U && !femu_utf8_validate(pb_req.ptr + pf, pl - pf)) {
-          *out_grpc_status = FEMU_GRPC_INTERNAL;
-          *out_grpc_msg = "failed to decode Protobuf message: BatchGetDocumentsRequest.documents: invalid string value: data is not UTF-8 encoded";
-          return true;
-        }
         if (fno == 1U) db_res = sl;
         else if (fno == 2U) dcnt++;
         else if (fno == 3U && !pb_parse_mask_msg(sl, arena, &mask)) {
@@ -20048,11 +20094,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         }
         femu_slice_t sl = femu_slice_from_bytes(pb_req.ptr + pf, (size_t)(pl - pf));
         pos = pl;
-        if (fno == 1U && !femu_utf8_validate(pb_req.ptr + pf, pl - pf)) {
-          *out_grpc_status = FEMU_GRPC_INTERNAL;
-          *out_grpc_msg = "failed to decode Protobuf message: RunQueryRequest.parent: invalid string value: data is not UTF-8 encoded";
-          return true;
-        }
         if (fno == 1U) parent_res = sl;
         else if (fno == 2U) {
           has_sq = true;
@@ -20596,6 +20637,8 @@ bool femu_services_write_stream_step(femu_services_t *svc,
   s_fs_map_detail = NULL;
   svc->fs_err_detail = NULL;
 
+  if (femu_grpc_invalid_string(femu_slice_from_cstr("/google.firestore.v1.Firestore/Write"), pb_msg, arena,
+                               out_grpc_status, out_grpc_msg)) return true;
   if (!femu_tx_incarnation_matches(ws->incarnation, svc->stream_epoch)) {
     *out_grpc_status = FEMU_GRPC_ABORTED;
     *out_grpc_msg = "the session was reset";
@@ -21450,6 +21493,8 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
   s_fs_decode_detail = NULL;
   svc->fs_err_detail = NULL;
 
+  if (femu_grpc_invalid_string(femu_slice_from_cstr("/google.firestore.v1.Firestore/Listen"), pb_msg, arena,
+                               out_grpc_status, out_grpc_msg)) return true;
   if (!femu_tx_incarnation_matches(ls->incarnation, svc->stream_epoch)) {
     *out_grpc_status = FEMU_GRPC_ABORTED;
     *out_grpc_msg = "the session was reset";
