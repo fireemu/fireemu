@@ -413,6 +413,7 @@ harness verification/cbmc/verify_functions_clock_mode.c proof_functions_clock_mo
 harness verification/cbmc/verify_cli_auth_mfa_diagnostic.c proof_cli_auth_mfa_diagnostic 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_storage_list_cursor.c proof_storage_list_cursor 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_functions_unserved.c proof_functions_unserved 0 "" "--unsigned-overflow-check"
+harness verification/cbmc/verify_fn_database.c proof_fn_database 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fn_message_ids.c proof_fn_message_ids 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_cli_hub_clients.c proof_cli_hub_clients 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_config_show_filter.c proof_config_show_filter 0 "" "--unsigned-overflow-check"

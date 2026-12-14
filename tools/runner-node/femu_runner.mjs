@@ -987,6 +987,15 @@ function describeSchedule(base, input) {
 }
 
 function describeV1Event(base, type, resource, schedule, retry) {
+  const db = type.match(/^providers\/google\.firebase\.database\/eventTypes\/ref\.(create|update|delete|write)$/);
+  if (db) {
+    const match = String(resolveVal(resource) || "").match(/^projects\/_\/instances\/([^/]+)\/refs(?:\/(.*))?$/s);
+    if (!match) return { ...base, ignored: { triggerType: "database", scope: "unsupported", reason: "Invalid database resource" } };
+    const kind = { create: "created", update: "updated", delete: "deleted", write: "written" }[db[1]];
+    return { ...base, generation: 1, retry: Boolean(retry), trigger: {
+      type: "database", instance: match[1], ref: "/" + (match[2] || ""), eventType: "google.firebase.database.ref.v1." + kind,
+    }};
+  }
   const fsMatch = type.match(/^providers\/cloud\.firestore\/eventTypes\/document\.(create|update|delete|write)$/);
   if (fsMatch) {
     const resStr = String(resolveVal(resource) || "");
@@ -1206,6 +1215,14 @@ function describeFunction(name, entryPoint, fn) {
       }
       const filters = et.eventFilters || {};
       const patterns = et.eventFilterPathPatterns || {};
+      if (evType.startsWith("google.firebase.database.ref.v1.")) {
+        const ref = resolveVal(patterns.ref) ?? resolveVal(filters.ref);
+        if (typeof ref !== "string") throw new Error("Missing database reference");
+        return { ...base, retry, trigger: {
+          type: "database", eventType: evType, ref: "/" + ref.replace(/^\/+|\/+$/g, ""),
+          instance: resolveVal(patterns.instance) ?? resolveVal(filters.instance) ?? "*",
+        }};
+      }
       if (evType.startsWith("google.cloud.firestore.")) {
         const docPat = resolveVal(patterns.document) ?? resolveVal(filters.document) ?? "";
         const db = resolveVal(filters.database) ?? "(default)";
@@ -1365,6 +1382,16 @@ function buildV1Context(msg) {
   if (msg.trigger === "remoteConfig") return msg.event.context;
   const event = msg.event;
   switch (msg.trigger) {
+    case "database": {
+      const kind = { created: "create", updated: "update", deleted: "delete", written: "write" }[event.type.split(".").at(-1)];
+      const authType = { admin: "ADMIN", app_user: "USER", unauthenticated: "UNAUTHENTICATED" }[event.authtype];
+      return {
+        eventId: event.id, timestamp: event.time, eventType: "providers/google.firebase.database/eventTypes/ref." + kind,
+        resource: "projects/_/instances/" + event.instance + "/refs/" + event.ref,
+        domain: event.firebasedatabasehost, authType,
+        ...(authType === "USER" ? { auth: { variable: event.auth } } : authType === "ADMIN" ? { auth: { admin: true } } : {}),
+      };
+    }
     case "firestore": {
       const baseType = String(event.type || "").replace(/\.withAuthContext$/, "");
       const legacy = {
@@ -2507,6 +2534,9 @@ async function invokeBackground(functionsMap, manifest, msg, httpServer) {
 
     // Generation 2 CloudEvent invocation:
     switch (msg.trigger) {
+      case "database":
+        await fn(msg.event);
+        return;
       case "firestore": {
         const ev = { ...msg.event, params: msg.params || msg.event?.params || {} };
         if (ev.datacontenttype === "application/protobuf" && typeof ev.data === "string") {

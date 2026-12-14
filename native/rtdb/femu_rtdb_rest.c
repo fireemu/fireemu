@@ -1354,14 +1354,14 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
-  bool observed = call->db->sockets != NULL || (call->observer != NULL && call->observer->committed_set != NULL);
+  bool observed = call->db->sockets != NULL || (call->observer && (call->observer->committed_set || call->observer->publish));
   femu_rtdb_tree_t before;
   if (observed) femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_err_t err = femu_rtdb_tree_set(tree, &call->path, value, context, &written);
   if (observed) {
     if (err == FEMU_RTDB_OK) {
       ws_notify(call, &call->path, NULL, 1U, &before, tree);
-      if (call->observer != NULL && call->observer->committed_set != NULL) {
+      if (call->observer && call->observer->committed_set) {
         call->observer->committed_set(call->observer->ctx, call->ns, &call->path, &before, tree, false);
       }
     }
@@ -1407,7 +1407,7 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   femu_rtdb_sv_context_t context = {call->now_ms};
-  bool observed = has_child_path && (call->db->sockets != NULL || (call->observer != NULL && call->observer->committed_set != NULL));
+  bool observed = has_child_path && (call->db->sockets != NULL || (call->observer && (call->observer->committed_set || call->observer->publish)));
   femu_rtdb_tree_t before;
   if (observed) femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_err_t err =
@@ -1415,7 +1415,7 @@ static void handle_post(rest_call_t *call, const femu_rtdb_body_t *body) {
   if (observed) {
     if (err == FEMU_RTDB_OK) {
       ws_notify(call, &pushed, NULL, 1U, &before, tree);
-      if (call->observer != NULL && call->observer->committed_set != NULL) {
+      if (call->observer && call->observer->committed_set) {
         call->observer->committed_set(call->observer->ctx, call->ns, &pushed, &before, tree, true);
       }
     }
@@ -1466,7 +1466,7 @@ static void answer_patch_error(rest_call_t *call, femu_rtdb_err_t err) {
 static void ws_commit_patch(rest_call_t *call, const femu_rtdb_path_t *paths, size_t count,
                             const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after) {
   ws_notify(call, &call->path, paths, count, before, after);
-  if (call->observer != NULL && call->observer->committed_patch != NULL) {
+  if (call->observer && call->observer->committed_patch) {
     call->observer->committed_patch(call->observer->ctx, call->ns, &call->path, paths, count, before, after);
   }
 }
@@ -1552,7 +1552,7 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
     answer_too_large(call->response);
     return;
   }
-  bool observed = count != 0U && (call->db->sockets != NULL || (call->observer != NULL && call->observer->committed_patch != NULL));
+  bool observed = count != 0U && (call->db->sockets != NULL || (call->observer && (call->observer->committed_patch || call->observer->publish)));
   femu_rtdb_tree_t original;
   if (rules == NULL) {
     if (observed) femu_rtdb_tree_save_scope(tree, &original);
