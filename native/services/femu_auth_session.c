@@ -210,7 +210,7 @@ const char *auth_verify_signed_custom_token(const femu_services_t *svc,
     trusted_issuer = true;
     /* A `kid` on both sides picks the key; a key or token without one is tried. */
     if (kid.ptr != NULL && k->kid.len > 0U && !femu_slice_eq(k->kid, kid)) continue;
-    verified = femu_rsa2048_verify_pkcs1_sha256(k->n_be, signing_input, sig);
+    verified = femu_rsa_verify_pkcs1_sha256(k->n_be, k->e_be, signing_input, sig);
   }
   if (!trusted_issuer || !verified) return kInvalid;
   femu_slice_t issuer_project;

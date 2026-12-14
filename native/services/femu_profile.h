@@ -90,20 +90,21 @@ typedef struct {
 } femu_profile_project_number_t;
 
 /* One public key of `auth.customTokenSigners` (`CustomTokenTrust`): the service account it signs for, its `kid`
- * (empty when the JWK names none) and its RS256 modulus. Only 2048-bit keys with the exponent 65537 are taken. */
+ * (empty when the JWK names none) and its big-endian RS256 modulus and exponent. */
 typedef struct {
   femu_slice_t service_account;
   femu_slice_t kid;
-  uint8_t n_be[256];
+  femu_slice_t n_be;
+  femu_slice_t e_be;
 } femu_profile_signer_key_t;
 
 /* One public key of `auth.idpSigners` (`IdpSignerTrust`, idp_signers.rs): the OIDC issuer it signs for, its
- * non-empty `kid` (unique within the issuer) and its RS256 modulus. Only 2048-bit keys with the exponent 65537 are
- * taken (the reference also takes up to 4096 bits). */
+ * non-empty `kid` (unique within the issuer) and its big-endian RS256 modulus and exponent. */
 typedef struct {
   femu_slice_t issuer;
   femu_slice_t kid;
-  uint8_t n_be[256];
+  femu_slice_t n_be;
+  femu_slice_t e_be;
 } femu_profile_idp_key_t;
 
 /* One issuer of `auth.idpSigners`: what its discovery document would say, given at startup (never fetched). An

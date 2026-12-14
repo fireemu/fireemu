@@ -151,3 +151,24 @@ void proof_crypto_task_base64(void) {
   }
   femu_arena_destroy(&arena);
 }
+
+/* Check public input bounds and zero extension across the first partial limb. */
+void proof_rsa_public_inputs(void) {
+  uint8_t bytes[FEMU_RSA_MAX_BYTES + 1U];
+  size_t len = nondet_u32(), elen = nondet_u32();
+  uint8_t exponent = nondet_u8();
+  femu_slice_t n = femu_slice_from_bytes(bytes, len);
+  uint8_t exp_bytes[FEMU_RSA_MAX_BYTES];
+  exp_bytes[0] = exponent;
+  if (femu_rsa_public_key_valid(n, femu_slice_from_bytes(exp_bytes, elen))) {
+    assert(len >= 256U && len <= 1024U && elen >= 1U && elen <= len);
+    assert((bytes[len - 1U] & 1U) != 0U && bytes[0] != 0U && (len > 256U || bytes[0] >= 128U));
+    assert(exponent != 0U && (elen > 1U || exponent >= 3U));
+    size_t k = (len + 7U) / 8U;
+    assert(k <= RSA_MAX_LIMBS && (len - 1U) / 8U < k && (elen - 1U) / 8U < k);
+  }
+  uint64_t limbs[2];
+  rsa_import(limbs, 2U, femu_slice_from_bytes(bytes, 9U));
+  assert(limbs[1] == bytes[0]);
+  for (size_t i = 0U; i < 8U; i++) assert((uint8_t)(limbs[0] >> (8U * i)) == bytes[8U - i]);
+}

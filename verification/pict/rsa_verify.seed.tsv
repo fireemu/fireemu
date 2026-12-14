@@ -1,0 +1,7 @@
+Bits	Exponent	Case
+2048	65537	valid
+2048	3	valid
+3072	65537	valid
+4096	65537	valid
+2056	17	valid
+2048	3	padding
