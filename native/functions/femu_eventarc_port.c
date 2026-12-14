@@ -64,6 +64,7 @@ static const char *http_reason(uint16_t status) {
     case 403U: return "Forbidden";
     case 404U: return "Not Found";
     case 409U: return "Conflict";
+    case 413U: return "Payload Too Large";
     case 429U: return "Too Many Requests";
     case 500U: return "Internal Server Error";
     case 501U: return "Not Implemented";
@@ -74,6 +75,13 @@ static const char *http_reason(uint16_t status) {
 static bool extract_bearer(const femu_http1_req_t *req, char *out, size_t cap) {
   femu_slice_t v;
   if (!req_header(req, "authorization", &v)) return false;
+  /* Match Rust HeaderValue::to_str(): reject non-visible-ASCII / invalid bytes as absent. */
+  for (size_t i = 0U; i < v.len; i++) {
+    uint8_t b = v.ptr[i];
+    if (b < 0x20U || b > 0x7EU) {
+      if (b != '\t') return false;
+    }
+  }
   if (v.len < 7U) return false;
   static const char k_b[] = "bearer ";
   for (size_t i = 0U; i < 7U; i++) {
@@ -91,18 +99,20 @@ static bool extract_bearer(const femu_http1_req_t *req, char *out, size_t cap) {
   return true;
 }
 
-static uint64_t ea_now_ns(femu_server_t *srv) {
+static bool ea_now_ns(femu_server_t *srv, uint64_t *out_ns) {
   struct timespec ts;
   if (!srv->clock.following) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     femu_i128_t mono = femu_i128_from_i64((int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec);
     femu_i128_t v = femu_vclock_sample(&srv->clock, mono);
-    if (v.hi < 0) return 0ULL;
-    return v.lo;
+    if (v.hi != 0) return false;
+    *out_ns = v.lo;
+    return true;
   }
   clock_gettime(CLOCK_REALTIME, &ts);
-  if (ts.tv_sec < 0) return 0ULL;
-  return (uint64_t)ts.tv_sec * FEMU_EA_NANOS_PER_SECOND + (uint64_t)ts.tv_nsec;
+  if (ts.tv_sec < 0) return false;
+  *out_ns = (uint64_t)ts.tv_sec * FEMU_EA_NANOS_PER_SECOND + (uint64_t)ts.tv_nsec;
+  return true;
 }
 
 static void *ea_port_create(femu_server_t *srv) {
@@ -172,7 +182,7 @@ void femu_eventarc_sync_manifest(femu_server_t *srv, const femu_fn_registry_t *m
         femu_ea_buf_put_json_str(&b, def->alert_app, strlen(def->alert_app));
       }
       femu_ea_buf_putc(&b, '}');
-    } else if (def->eventarc_filters_json[0] != '\0') {
+    } else if (def->eventarc_filters_json && def->eventarc_filters_json[0] != '\0') {
       femu_ea_buf_puts(&b, def->eventarc_filters_json);
     } else {
       femu_ea_buf_puts(&b, "{}");
@@ -268,12 +278,22 @@ static femu_product_verdict_t handle_strict(femu_server_t *srv, femu_ea_port_ctx
     }
   }
 
+  uint64_t now_ns = 0ULL;
+  if (!ea_now_ns(srv, &now_ns)) {
+    femu_ea_strict_outcome_t clk_err;
+    femu_ea_strict_failure(400U, "INVALID_ARGUMENT",
+                           "The pinned clock is outside the Eventarc channel timestamp range.", &clk_err);
+    femu_product_verdict_t v = reply_strict_outcome(srv, conn, req, &clk_err);
+    femu_ea_strict_outcome_free(&clk_err);
+    return v;
+  }
+
   femu_ea_strict_world_t world = {
       .project = srv->project_id,
       .request_id = req_id,
       .registry = &ctx->registry,
       .channels = ctx->channels,
-      .now_ns = ea_now_ns(srv),
+      .now_ns = now_ns,
   };
   femu_ea_strict_input_t input = {
       .route = route,
@@ -293,20 +313,35 @@ static femu_product_verdict_t handle_strict(femu_server_t *srv, femu_ea_port_ctx
 
   /* Outcome::Deliver */
   femu_ea_published_event_t *pub = outcome.event_count ? calloc(outcome.event_count, sizeof(*pub)) : NULL;
+  if (outcome.event_count && !pub) {
+    femu_ea_strict_outcome_free(&outcome);
+    femu_ea_strict_outcome_t err_o;
+    femu_ea_strict_failure(500U, "INTERNAL", "out of memory", &err_o);
+    femu_product_verdict_t v = reply_strict_outcome(srv, conn, req, &err_o);
+    femu_ea_strict_outcome_free(&err_o);
+    return v;
+  }
   size_t pub_count = 0U;
   femu_arena_t arena;
-  if (femu_arena_init(&arena, 8192U)) {
-    for (size_t i = 0U; i < outcome.event_count; i++) {
-      femu_json_val_t ev_val;
-      if (femu_json_parse(femu_slice_from_cstr(outcome.events_json[i]), &arena, &ev_val) == FEMU_JSON_OK) {
-        char err[256];
-        if (femu_ea_convert(&ev_val, true, &pub[pub_count], err, sizeof(err))) {
-          pub_count++;
-        }
+  if (!femu_arena_init(&arena, 8192U)) {
+    free(pub);
+    femu_ea_strict_outcome_free(&outcome);
+    femu_ea_strict_outcome_t err_o;
+    femu_ea_strict_failure(500U, "INTERNAL", "out of memory", &err_o);
+    femu_product_verdict_t v = reply_strict_outcome(srv, conn, req, &err_o);
+    femu_ea_strict_outcome_free(&err_o);
+    return v;
+  }
+  for (size_t i = 0U; i < outcome.event_count; i++) {
+    femu_json_val_t ev_val;
+    if (femu_json_parse(femu_slice_from_cstr(outcome.events_json[i]), &arena, &ev_val) == FEMU_JSON_OK) {
+      char err[256];
+      if (femu_ea_convert(&ev_val, true, &pub[pub_count], err, sizeof(err))) {
+        pub_count++;
       }
     }
-    femu_arena_destroy(&arena);
   }
+  femu_arena_destroy(&arena);
 
   uint32_t delivered = 0U;
   int rc = dispatch_published(srv, ctx, outcome.channel, pub, pub_count, &delivered);
@@ -351,6 +386,11 @@ static femu_product_verdict_t handle_emulator_publish(femu_server_t *srv, femu_e
 
   size_t total = jevs->u.array_val.count;
   femu_ea_published_event_t *pub = total ? calloc(total, sizeof(*pub)) : NULL;
+  if (total && !pub) {
+    femu_arena_destroy(&arena);
+    return reply_simple(srv, conn, req, 500U, "text/plain; charset=utf-8", "Internal Server Error", 21U,
+                        NULL, NULL, is_google, origin);
+  }
   size_t pub_count = 0U;
   bool refused = false;
   for (size_t i = 0U; i < total; i++) {
@@ -455,6 +495,10 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
 
   if ((eroute.kind == FEMU_EA_ROUTE_REGISTER || eroute.kind == FEMU_EA_ROUTE_REMOVE) &&
       strcmp(method, "POST") == 0) {
+    if (req->body.len > FEMU_EA_MAX_TRIGGER_DEFINITION_BYTES) {
+      return reply_simple(srv, conn, req, 413U, "text/plain; charset=utf-8", "Payload Too Large", 17U,
+                          NULL, NULL, false, origin);
+    }
     femu_ea_parsed_trigger_t parsed;
     char err[512];
     bool ok = femu_ea_parse_trigger(eroute.project, eroute.trigger, req->body.ptr, req->body.len,
@@ -494,7 +538,7 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
 
 const femu_product_ops_t femu_eventarc_product_ops = {
     .name = "eventarc",
-    .max_body_bytes = 16U * 1024U * 1024U,
+    .max_body_bytes = 32U * 1024U * 1024U,
     .create = ea_port_create,
     .destroy = ea_port_destroy,
     .on_request = ea_on_request,

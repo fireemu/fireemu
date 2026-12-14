@@ -2170,6 +2170,9 @@ void femu_fn_registry_init(femu_fn_registry_t *reg) {
 
 void femu_fn_registry_destroy(femu_fn_registry_t *reg) {
   if (!reg) return;
+  for (uint32_t i = 0U; i < reg->count; i++) {
+    free(reg->defs[i].eventarc_filters_json);
+  }
   free(reg->defs);
   free(reg->ignored_json);
   memset(reg, 0, sizeof(*reg));
@@ -2769,14 +2772,24 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
         snprintf(def->eventarc_channel, sizeof(def->eventarc_channel), "%s", channel);
         if (filters && filters->kind == FEMU_JSON_OBJECT) {
           femu_slice_t fj = {0};
-          if (femu_json_write(filters, &arena, &fj) == FEMU_JSON_OK && fj.len < sizeof(def->eventarc_filters_json)) {
-            memcpy(def->eventarc_filters_json, fj.ptr, fj.len);
-            def->eventarc_filters_json[fj.len] = '\0';
-          } else {
-            snprintf(def->eventarc_filters_json, sizeof(def->eventarc_filters_json), "{}");
+          if (femu_json_write(filters, &arena, &fj) != FEMU_JSON_OK) {
+            fn_set_err(err_buf, err_cap, "failed to serialize Eventarc filters for %s", def->name);
+            goto fail;
           }
+          def->eventarc_filters_json = (char *)malloc(fj.len + 1U);
+          if (!def->eventarc_filters_json) {
+            fn_set_err(err_buf, err_cap, "out of memory");
+            goto fail;
+          }
+          if (fj.len > 0U) memcpy(def->eventarc_filters_json, fj.ptr, fj.len);
+          def->eventarc_filters_json[fj.len] = '\0';
         } else {
-          snprintf(def->eventarc_filters_json, sizeof(def->eventarc_filters_json), "{}");
+          def->eventarc_filters_json = (char *)malloc(3U);
+          if (!def->eventarc_filters_json) {
+            fn_set_err(err_buf, err_cap, "out of memory");
+            goto fail;
+          }
+          memcpy(def->eventarc_filters_json, "{}", 3U);
         }
       }
     } else if (strcmp(ttype, "remoteConfig") == 0) {

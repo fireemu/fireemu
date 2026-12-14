@@ -1,6 +1,7 @@
 #include "femu_eventarc_strict.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1233,8 +1234,9 @@ static void handle_list_channels(const femu_ea_strict_input_t *input, const femu
     memcpy(pbuf, ps, ps_len);
     pbuf[ps_len] = '\0';
     char *endp = NULL;
+    errno = 0;
     long long v = strtoll(pbuf, &endp, 10);
-    if (!endp || *endp != '\0') {
+    if (errno == ERANGE || !endp || *endp != '\0') {
       error_unobserved(out, "a page size that is not a number");
       return;
     }
@@ -1260,6 +1262,11 @@ static void handle_list_channels(const femu_ea_strict_input_t *input, const femu
 
   femu_ea_listing_t listing = femu_ea_channels_list(world->channels, world->project, loc,
                                                     has_after ? &after_pos : NULL, limit, world->now_ns);
+  if (listing.oom) {
+    femu_ea_listing_free(&listing);
+    femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
+    return;
+  }
   if (listing.unknown_position) {
     femu_ea_listing_free(&listing);
     const char *f = "pageToken", *d = "invalid page token";

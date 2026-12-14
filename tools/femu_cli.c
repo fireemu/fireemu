@@ -1855,16 +1855,19 @@ static int cmd_up(int argc, char **argv) {
       up_owned_free(&owned);
       return 1;
     }
-    /* The reference starts its Tasks and Eventarc listeners with the selected Functions backend
-     * (or standalone when explicitly selected and configured via --only). */
+    /* The reference starts its Tasks and Eventarc listeners exclusively with a loaded Functions backend. */
     bool starts_functions = cfg.functions_dir != NULL && cfg.functions_dir[0] != '\0';
-    bool starts_tasks = starts_functions || (selection.given && selection.named[FEMU_PRODUCT_TASKS] && requests[FEMU_PRODUCT_TASKS].configured);
-    bool starts_eventarc = starts_functions || (selection.given && selection.named[FEMU_PRODUCT_EVENTARC] && requests[FEMU_PRODUCT_EVENTARC].configured);
-    requests[FEMU_PRODUCT_TASKS].configured = starts_tasks;
-    selection.named[FEMU_PRODUCT_TASKS] = starts_tasks;
-    requests[FEMU_PRODUCT_EVENTARC].configured = starts_eventarc;
-    selection.named[FEMU_PRODUCT_EVENTARC] = starts_eventarc;
+    bool eventarc_port_explicit = product_flag_given[FEMU_PRODUCT_EVENTARC] ||
+                                  (owned.has_config && owned.config.has_eventarc_port) ||
+                                  (owned.has_firebase_json && owned.firebase_json.has_eventarc_port);
+    requests[FEMU_PRODUCT_TASKS].configured = starts_functions;
+    selection.named[FEMU_PRODUCT_TASKS] = starts_functions;
+    requests[FEMU_PRODUCT_EVENTARC].configured = starts_functions;
+    selection.named[FEMU_PRODUCT_EVENTARC] = starts_functions;
     femu_product_ports_apply(&cfg, &selection, requests);
+    if (cfg.product_ports[FEMU_PRODUCT_EVENTARC].enabled && !eventarc_port_explicit) {
+      cfg.product_ports[FEMU_PRODUCT_EVENTARC].relocatable = true;
+    }
     bool hub_config = owned.has_config && owned.config.has_hub_port;
     bool hub_firebase = owned.has_firebase_json && owned.firebase_json.has_hub;
     if (!has_hub_port_flag) {

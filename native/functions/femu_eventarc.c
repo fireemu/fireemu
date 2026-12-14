@@ -598,6 +598,46 @@ bool femu_ea_registry_register_parsed(femu_ea_registry_t *reg, const char *proje
   return true;
 }
 
+static bool json_val_eq(const femu_json_val_t *a, const femu_json_val_t *b) {
+  if (!a || !b || a->kind != b->kind) return false;
+  switch (a->kind) {
+    case FEMU_JSON_NULL: return true;
+    case FEMU_JSON_BOOL: return a->u.bool_val == b->u.bool_val;
+    case FEMU_JSON_INT64: return a->u.int64_val == b->u.int64_val;
+    case FEMU_JSON_UINT64: return a->u.uint64_val == b->u.uint64_val;
+    case FEMU_JSON_DOUBLE: return a->u.double_val == b->u.double_val;
+    case FEMU_JSON_STRING: return femu_slice_eq(a->u.str_val, b->u.str_val);
+    case FEMU_JSON_ARRAY:
+      if (a->u.array_val.count != b->u.array_val.count) return false;
+      for (size_t i = 0U; i < a->u.array_val.count; i++) {
+        if (!json_val_eq(&a->u.array_val.items[i], &b->u.array_val.items[i])) return false;
+      }
+      return true;
+    case FEMU_JSON_OBJECT:
+      if (a->u.object_val.count != b->u.object_val.count) return false;
+      for (size_t i = 0U; i < a->u.object_val.count; i++) {
+        const femu_json_val_t *bv = femu_json_object_get(b, a->u.object_val.members[i].key);
+        if (!bv || !json_val_eq(a->u.object_val.members[i].value, bv)) return false;
+      }
+      return true;
+  }
+  return false;
+}
+
+static bool json_str_eq(const char *a, const char *b) {
+  if (strcmp(a, b) == 0) return true;
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 4096U)) return false;
+  femu_json_val_t va, vb;
+  bool eq = false;
+  if (femu_json_parse(femu_slice_from_cstr(a), &arena, &va) == FEMU_JSON_OK &&
+      femu_json_parse(femu_slice_from_cstr(b), &arena, &vb) == FEMU_JSON_OK) {
+    eq = json_val_eq(&va, &vb);
+  }
+  femu_arena_destroy(&arena);
+  return eq;
+}
+
 bool femu_ea_registry_remove_parsed(femu_ea_registry_t *reg, const char *project, const char *trigger,
                                     const femu_ea_parsed_trigger_t *parsed, char *err, size_t err_cap) {
   for (size_t i = 0U; i < reg->count; i++) {
@@ -605,7 +645,7 @@ bool femu_ea_registry_remove_parsed(femu_ea_registry_t *reg, const char *project
     if (strcmp(e->match_key, parsed->match_key) == 0 &&
         strcmp(e->project_id, project) == 0 &&
         strcmp(e->trigger_name, trigger) == 0 &&
-        strcmp(e->event_trigger_json, parsed->event_trigger_json) == 0) {
+        json_str_eq(e->event_trigger_json, parsed->event_trigger_json)) {
       reg->retained_bytes -= e->retained_bytes;
       ea_entry_free(e);
       if (i + 1U < reg->count) {
@@ -906,7 +946,11 @@ bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_publishe
   }
   femu_ea_buf_puts(&b, ",\"data\":");
   if (is_json_ct) {
-    femu_ea_buf_put_json_val(&b, &parsed_data);
+    if (strict) {
+      femu_ea_buf_put_bytes(&b, td.ptr, td.len);
+    } else {
+      femu_ea_buf_put_json_val(&b, &parsed_data);
+    }
   } else {
     femu_ea_buf_put_json_str(&b, (const char *)td.ptr, td.len);
   }

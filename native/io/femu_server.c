@@ -4716,6 +4716,8 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
     }
     if (srv->product_listen_fd[i] < 0)
       srv->product_listen_fd[i] = femu_tcp_listen_host(product_host(cfg, i), pp->port, &srv->bound_product_port[i]);
+    if (srv->product_listen_fd[i] < 0 && pp->relocatable && pp->port != 0U)
+      srv->product_listen_fd[i] = femu_tcp_listen_host(product_host(cfg, i), 0U, &srv->bound_product_port[i]);
     if (srv->product_listen_fd[i] < 0) {
       if (pp->best_effort) {
         if (pp->ops->destroy != NULL && srv->product_ctx[i] != NULL) pp->ops->destroy(srv->product_ctx[i]);

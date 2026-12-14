@@ -55,6 +55,8 @@ typedef struct {
   const void *settings;
   /* When true (e.g. default UI port 4000), a busy listen port disables this product instead of failing startup. */
   bool best_effort;
+  /* When true (e.g. default Eventarc port 9299), a busy default port falls back to an OS-assigned free port. */
+  bool relocatable;
 } femu_server_product_port_t;
 
 #define FEMU_SERVER_DEFAULT_HTTP_PORT 9099U

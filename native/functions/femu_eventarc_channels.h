@@ -51,6 +51,7 @@ typedef struct {
   size_t count;
   bool more;
   bool unknown_position;
+  bool oom;
 } femu_ea_listing_t;
 
 void femu_ea_listing_free(femu_ea_listing_t *listing);

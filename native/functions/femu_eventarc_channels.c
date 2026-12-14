@@ -560,7 +560,10 @@ femu_ea_listing_t femu_ea_channels_list(femu_ea_channel_store_t *store, const ch
 
   if (store->channel_count == 0U) return res;
   const ea_ch_record_t **matched = malloc(store->channel_count * sizeof(*matched));
-  if (!matched) return res;
+  if (!matched) {
+    res.oom = true;
+    return res;
+  }
   size_t mcount = 0U;
   for (size_t i = 0U; i < store->channel_count; i++) {
     const ea_ch_record_t *r = &store->channels[i];
@@ -576,12 +579,15 @@ femu_ea_listing_t femu_ea_channels_list(femu_ea_channel_store_t *store, const ch
   size_t take = mcount < limit ? mcount : limit;
   if (take > 0U) {
     res.items = malloc(take * sizeof(*res.items));
-    if (res.items) {
-      for (size_t i = 0U; i < take; i++) {
-        res.items[i] = make_view(matched[i], record_phase(matched[i], now));
-      }
-      res.count = take;
+    if (!res.items) {
+      free(matched);
+      res.oom = true;
+      return res;
     }
+    for (size_t i = 0U; i < take; i++) {
+      res.items[i] = make_view(matched[i], record_phase(matched[i], now));
+    }
+    res.count = take;
   }
   free(matched);
   return res;

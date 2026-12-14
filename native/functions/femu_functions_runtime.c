@@ -6269,7 +6269,7 @@ static void rt_ui_trigger(fn_dynbuf_t *out, const femu_fn_def_t *def) {
       rt_ui_string(out, "event", def->eventarc_event_type);
       rt_ui_string(out, "channel", def->eventarc_channel);
       fn_db_puts(out, ",\"filters\":");
-      fn_db_puts(out, def->eventarc_filters_json[0] ? def->eventarc_filters_json : "{}");
+      fn_db_puts(out, (def->eventarc_filters_json && def->eventarc_filters_json[0]) ? def->eventarc_filters_json : "{}");
       break;
     case FEMU_FN_TRIG_REMOTE_CONFIG: break;
     case FEMU_FN_TRIG_SCHEDULE: {
@@ -7503,11 +7503,26 @@ bool femu_fn_ui_alert(femu_fn_runtime_t *rt, femu_slice_t type, femu_slice_t app
   return true;
 }
 
+#define FEMU_EA_OUTBOX_MAX_RECORDS 3072U
+#define FEMU_EA_OUTBOX_MAX_BYTES (48U * 1024U * 1024U)
+
 int femu_fn_eventarc_dispatch(femu_fn_runtime_t *rt, const femu_ea_registry_t *reg, const char *channel,
                               const femu_ea_published_event_t *evs, size_t count, uint32_t *delivered) {
   *delivered = 0U;
   if (!rt || !reg) return 3;
   if (!rt->outbox.background_triggers_enabled || count == 0U) return 0;
+
+  /* Count active Eventarc records and bytes to enforce the dedicated 3072 / 48MiB Eventarc quota. */
+  size_t ea_records = 0U;
+  size_t ea_bytes = 0U;
+  for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
+    const femu_fn_event_record_t *rec = &rt->outbox.active[i];
+    if (strcmp(rec->trigger_type, "eventarc") == 0) {
+      ea_records++;
+      ea_bytes += rec->event_json_len + rec->params_json_len;
+    }
+  }
+
   femu_fn_outbox_tx_t tx;
   femu_fn_outbox_stage_begin(&tx);
   femu_i128_t at = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
@@ -7518,20 +7533,27 @@ int femu_fn_eventarc_dispatch(femu_fn_runtime_t *rt, const femu_ea_registry_t *r
     size_t fcount = 0U;
     bool lim = false;
     if (!femu_ea_registry_match(reg, channel, ev->event_type, ev->attrs, ev->attr_count,
-                                FEMU_FN_MAX_ACTIVE_RECORDS, &fns, &fcount, &lim)) {
+                                FEMU_EA_OUTBOX_MAX_RECORDS, &fns, &fcount, &lim)) {
       femu_fn_outbox_stage_abort(&tx);
       return lim ? 1 : 3;
     }
     for (size_t f = 0U; f < fcount; f++) {
       const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, fns[f]);
       if (!def) continue;
-      if (!femu_fn_outbox_stage_add(&rt->outbox, &tx, def, "eventarc", channel,
-                                    ev->event_json, ev->event_json_len,
-                                    ev->raw_data, ev->raw_data ? strlen(ev->raw_data) : 0U, now)) {
+      if (ea_records >= FEMU_EA_OUTBOX_MAX_RECORDS ||
+          ev->event_json_len > FEMU_EA_OUTBOX_MAX_BYTES - ea_bytes) {
         free(fns);
         femu_fn_outbox_stage_abort(&tx);
         return 1;
       }
+      if (!femu_fn_outbox_stage_add(&rt->outbox, &tx, def, "eventarc", channel,
+                                    ev->event_json, ev->event_json_len, NULL, 0U, now)) {
+        free(fns);
+        femu_fn_outbox_stage_abort(&tx);
+        return 1;
+      }
+      ea_records++;
+      ea_bytes += ev->event_json_len;
       rt_causal_mark_staged(&tx, ev->event_type, at);
     }
     free(fns);
@@ -7541,9 +7563,47 @@ int femu_fn_eventarc_dispatch(femu_fn_runtime_t *rt, const femu_ea_registry_t *r
   return 0;
 }
 
+static bool ea_filters_match_def(const femu_fn_def_t *def, const femu_ea_parsed_trigger_t *parsed) {
+  if (def->kind == FEMU_FN_TRIG_ALERT) {
+    size_t expected = def->alert_has_app ? 2U : 1U;
+    if (parsed->filter_count != expected) return false;
+    bool has_type = false, has_app = !def->alert_has_app;
+    for (size_t i = 0U; i < parsed->filter_count; i++) {
+      if (strcmp(parsed->filters[i].key, "alerttype") == 0 &&
+          strcmp(parsed->filters[i].val, def->alert_type) == 0) {
+        has_type = true;
+      } else if (def->alert_has_app && strcmp(parsed->filters[i].key, "appid") == 0 &&
+                 strcmp(parsed->filters[i].val, def->alert_app) == 0) {
+        has_app = true;
+      }
+    }
+    return has_type && has_app;
+  }
+  const char *fjson = (def->eventarc_filters_json && def->eventarc_filters_json[0]) ? def->eventarc_filters_json : "{}";
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 2048U)) return false;
+  femu_json_val_t root;
+  bool ok = false;
+  if (femu_json_parse(femu_slice_from_cstr(fjson), &arena, &root) == FEMU_JSON_OK &&
+      root.kind == FEMU_JSON_OBJECT && root.u.object_val.count == parsed->filter_count) {
+    ok = true;
+    for (size_t i = 0U; i < parsed->filter_count; i++) {
+      const femu_json_val_t *v = femu_json_object_get(&root, femu_slice_from_cstr(parsed->filters[i].key));
+      if (!v || v->kind != FEMU_JSON_STRING ||
+          !femu_slice_eq(v->u.str_val, femu_slice_from_cstr(parsed->filters[i].val))) {
+        ok = false;
+        break;
+      }
+    }
+  }
+  femu_arena_destroy(&arena);
+  return ok;
+}
+
 const char *femu_fn_eventarc_resolve_fn(const femu_fn_runtime_t *rt, const char *project,
                                         const char *trigger_name, const femu_ea_parsed_trigger_t *parsed) {
   if (!rt || !project || !trigger_name || !parsed) return NULL;
+  if (strcmp(project, rt->srv->project_id) != 0) return NULL;
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
     const femu_fn_def_t *def = &rt->registry.defs[i];
     if (def->kind != FEMU_FN_TRIG_ALERT && def->kind != FEMU_FN_TRIG_EVENTARC) continue;
@@ -7556,9 +7616,10 @@ const char *femu_fn_eventarc_resolve_fn(const femu_fn_runtime_t *rt, const char 
     } else if (strncmp(ch, "projects/", 9U) == 0) {
       snprintf(canon, sizeof(canon), "%s", ch);
     } else {
-      snprintf(canon, sizeof(canon), "projects/%s/%s", project, ch);
+      snprintf(canon, sizeof(canon), "projects/%s/%s", rt->srv->project_id, ch);
     }
     if (strcmp(canon, parsed->match_channel) != 0) continue;
+    if (!ea_filters_match_def(def, parsed)) continue;
     char key[512];
     if (strcmp(ch, FEMU_EA_GOOGLE_CHANNEL) == 0) {
       snprintf(key, sizeof(key), "%s-%s-0", def->region, def->name);
