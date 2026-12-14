@@ -391,6 +391,10 @@ diff-proto-conformance: build/femu_cli
 diff-test: build/femu_cli
 	sh scripts/run-diff-test.sh
 
+.PHONY: diff-cel-fuzz
+diff-cel-fuzz: build/femu_cli
+	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- cel-fuzz ./build/femu_cli --count $(or $(CEL_FUZZ_COUNT),5000) --seed $(or $(CEL_FUZZ_SEED),1)
+
 # The wire comparison uses the Rust daemon executable, separate from the core diff oracle.
 diff-test-firestore-pipeline: build/femu_cli
 	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }

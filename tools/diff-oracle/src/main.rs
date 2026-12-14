@@ -1,3 +1,4 @@
+mod cel_fuzz;
 mod proto_conformance;
 mod pubsub;
 mod rtdb;
@@ -3700,6 +3701,7 @@ fn main() {
         "rtdb-regex-worker" => rtdb::run_rtdb_regex_worker(),
         "rtdb-rules" => rtdb_rules::run_diff_rtdb_rules(c_cli),
         "rtdb-rules-answers" => rtdb_rules::run_rtdb_rules_answers(),
+        "cel-fuzz" => cel_fuzz::run_diff_cel_fuzz(c_cli, args.get(3..).unwrap_or(&[])),
         "bench" => {
             let iters: u64 = args
                 .get(3)

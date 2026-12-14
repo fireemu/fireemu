@@ -88,6 +88,7 @@ typedef enum {
   FEMU_CEL_VAL_INT,
   FEMU_CEL_VAL_FLOAT,
   FEMU_CEL_VAL_STRING,
+  FEMU_CEL_VAL_FRAGMENT, /* Single cut half of a UTF-16 surrogate pair in Production (`strict`) mode */
   FEMU_CEL_VAL_BYTES,
   FEMU_CEL_VAL_TIMESTAMP,
   FEMU_CEL_VAL_DURATION,
@@ -117,6 +118,7 @@ struct femu_cel_val {
     int64_t int_v;
     double float_v;
     femu_slice_t slice_v; /* String or Bytes */
+    uint16_t fragment_u16; /* `FEMU_CEL_VAL_FRAGMENT`: cut surrogate code unit (`0xD800..0xDFFF`) */
     femu_i128_t time_ns;  /* Timestamp (epoch ns) or Duration (signed ns) */
     femu_geopoint_t latlng_v;
     uint8_t ns_id;
@@ -276,9 +278,11 @@ femu_cel_err_t femu_cel_compile(femu_slice_t source,
                                 uint32_t *out_err_line,
                                 uint32_t *out_err_col);
 
-/* `femu_cel_compile` with the meaning of a lone surrogate escape (reference `ast::LoneSurrogates`): under
- * `lone_surrogates_production` (the strict profile) it is its own unit, not U+FFFD, and a regular expression call it
- * takes part in fails; `femu_cel_compile` is the official emulator's U+FFFD. */
+/* `femu_cel_compile` with the meaning of lone surrogates (reference `ast::LoneSurrogates`): under
+ * `lone_surrogates_production` (the strict profile) a half cut from a surrogate pair is a `Fragment`
+ * (or an error when combined with other text) and a lone surrogate in a regex pattern, `replace()`, or
+ * `split()` fails; `femu_cel_compile` (`false`, emulator profile) keeps cut halves as lone UTF-16 units
+ * and matches lone surrogates in regular expressions. */
 femu_cel_err_t femu_cel_compile_lone(femu_slice_t source,
                                      bool lone_surrogates_production,
                                      femu_cel_ruleset_t **out_rules,

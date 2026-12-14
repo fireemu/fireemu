@@ -139,10 +139,18 @@ static uint32_t uni_map(const femu_re2_uni_map_t *table, uint32_t count, uint32_
 }
 
 static uint32_t uni_lower(uint32_t cp, uint32_t out[3]) {
+  if (cp < 128U) {
+    out[0] = (cp >= 'A' && cp <= 'Z') ? (cp + 32U) : cp;
+    return 1U;
+  }
   return uni_map(femu_re2_uni_lower_map, FEMU_RE2_UNI_LOWER_MAP_COUNT, cp, out);
 }
 
 static uint32_t uni_upper(uint32_t cp, uint32_t out[3]) {
+  if (cp < 128U) {
+    out[0] = (cp >= 'a' && cp <= 'z') ? (cp - 32U) : cp;
+    return 1U;
+  }
   return uni_map(femu_re2_uni_upper_map, FEMU_RE2_UNI_UPPER_MAP_COUNT, cp, out);
 }
 
@@ -276,10 +284,64 @@ static bool cp_in_range_folded(uint32_t lo, uint32_t hi, uint32_t cp, bool icase
   return false;
 }
 
+/* Lone UTF-16 surrogate units (`0xD800..0xDFFF`) are modeled as distinct elements above U+10FFFF
+ * (matching `fireemu_core_rules::regex::LONE_ELEMENT_BASE`), so no scalar literal or range names them. */
+#define FEMU_RE2_LONE_BASE 0x110000U
+
+static bool re2_lone_unit_at(const uint8_t *p, size_t len, size_t at, uint16_t *out_unit) {
+  if (at + 3U > len) return false;
+  if (p[at] != 0xEDU || p[at + 1U] < 0xA0U || p[at + 1U] > 0xBFU ||
+      p[at + 2U] < 0x80U || p[at + 2U] > 0xBFU) {
+    return false;
+  }
+  if (out_unit != NULL) {
+    *out_unit = (uint16_t)(((uint32_t)(p[at] & 0x0FU) << 12U) |
+                           ((uint32_t)(p[at + 1U] & 0x3FU) << 6U) |
+                           (uint32_t)(p[at + 2U] & 0x3FU));
+  }
+  return true;
+}
+
+static size_t re2_step_elem(const uint8_t *p, size_t len, size_t at, bool allow_wtf8, uint32_t *out_elem) {
+  if (allow_wtf8) {
+    uint16_t lone = 0U;
+    if (re2_lone_unit_at(p, len, at, &lone)) {
+      *out_elem = FEMU_RE2_LONE_BASE + (uint32_t)(lone - 0xD800U);
+      return 3U;
+    }
+  }
+  size_t w = femu_utf8_step(p, len, at);
+  if (w == 0U) return 0U;
+  *out_elem = decode_utf8_cp(p + at, w);
+  return w;
+}
+
+static bool re2_validate_wtf8(const uint8_t *p, size_t len) {
+  size_t at = 0U;
+  while (at < len) {
+    uint32_t elem = 0U;
+    size_t w = re2_step_elem(p, len, at, true, &elem);
+    if (w == 0U) return false;
+    at += w;
+  }
+  return true;
+}
+
+static size_t re2_encode_elem(uint32_t elem, bool allow_wtf8, uint8_t out[4]) {
+  if (elem >= FEMU_RE2_LONE_BASE) {
+    uint32_t cp = allow_wtf8 ? (0xD800U + (elem - FEMU_RE2_LONE_BASE)) : 0xFFFDU;
+    out[0] = (uint8_t)(0xE0U | (cp >> 12U));
+    out[1] = (uint8_t)(0x80U | ((cp >> 6U) & 0x3FU));
+    out[2] = (uint8_t)(0x80U | (cp & 0x3FU));
+    return 3U;
+  }
+  return encode_utf8_cp(elem, out);
+}
+
 /* `chars_equal`: equal, or under `(?i)` with the same `to_lowercase()` sequence. */
 static bool cp_equals_folded(uint32_t actual, uint32_t expected, bool icase) {
   if (actual == expected) return true;
-  if (!icase) return false;
+  if (!icase || actual >= FEMU_RE2_LONE_BASE || expected >= FEMU_RE2_LONE_BASE) return false;
   uint32_t a[3], b[3];
   uint32_t na = uni_lower(actual, a);
   uint32_t nb = uni_lower(expected, b);
@@ -291,6 +353,12 @@ static bool cp_equals_folded(uint32_t actual, uint32_t expected, bool icase) {
 }
 
 static bool eval_class_match(const femu_re2_class_t *cls, uint32_t cp) {
+  if (cp >= FEMU_RE2_LONE_BASE) {
+    /* Reference `lone_class_matches`: a lone unit is in no literal, range or positive property;
+     * only a complement item (`\D`, `\W`, `\S`, `[:^...]`, `\P{...}`) or a negated class takes it. */
+    bool found = (cls->named_neg_mask != 0U);
+    return found != cls->negated;
+  }
   if (cp < 128U) {
     return femu_re2_bitset256_test(cls->ascii_bits, (uint8_t)cp);
   }
@@ -877,6 +945,10 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
         apply_esc_to_class(cls, &esc);
         continue;
       }
+    } else if (c >= FEMU_RE2_LONE_BASE) {
+      /* Reference `reject_lone_in_class`: a lone surrogate cannot be a class member. */
+      p->err = FEMU_RE2_ERR_LONE_IN_CLASS;
+      return NULL;
     }
 
     if (p->pos + 1U < p->len && p->cps[p->pos] == '-' && p->cps[p->pos + 1U] != ']') {
@@ -891,6 +963,9 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
           return NULL;
         }
         hi = esc.val;
+      } else if (hi_c >= FEMU_RE2_LONE_BASE) {
+        p->err = FEMU_RE2_ERR_SYNTAX;
+        return NULL;
       }
       if (hi < lo) {
         p->err = FEMU_RE2_ERR_SYNTAX;
@@ -1333,12 +1408,13 @@ static bool emit_ast(re2_emitter_t *e, const re2_ast_node_t *n) {
   return false;
 }
 
-femu_re2_err_t femu_re2_compile_into(femu_slice_t pattern,
-                                     femu_re2_inst_t *inst_buf,
-                                     uint32_t inst_cap,
-                                     femu_re2_class_t *class_buf,
-                                     uint32_t class_cap,
-                                     femu_re2_prog_t *out_prog) {
+static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
+                                        bool allow_wtf8,
+                                        femu_re2_inst_t *inst_buf,
+                                        uint32_t inst_cap,
+                                        femu_re2_class_t *class_buf,
+                                        uint32_t class_cap,
+                                        femu_re2_prog_t *out_prog) {
   if (out_prog == NULL || inst_buf == NULL || inst_cap == 0U ||
       (pattern.len > 0U && pattern.ptr == NULL)) {
     return FEMU_RE2_ERR_SYNTAX;
@@ -1347,11 +1423,11 @@ femu_re2_err_t femu_re2_compile_into(femu_slice_t pattern,
   if (pattern.len > FEMU_RE2_MAX_PATTERN_BYTES) {
     return FEMU_RE2_ERR_PATTERN_TOO_LONG;
   }
-  if (pattern.len > 0U && !femu_utf8_validate(pattern.ptr, pattern.len)) {
+  if (!allow_wtf8 && pattern.len > 0U && !femu_utf8_validate(pattern.ptr, pattern.len)) {
     return FEMU_RE2_ERR_INVALID_UTF8;
   }
 
-  /* Decode UTF-8 pattern and expand `\Q...\E` quoted literals (`<= 2 * 2048` codepoints) */
+  /* Decode UTF-8/WTF-8 pattern and expand `\Q...\E` quoted literals (`<= 2 * 2048` codepoints) */
   uint32_t small_raw_cps[32];
   uint32_t small_exp_cps[66];
   uint32_t *raw_cps = small_raw_cps;
@@ -1371,7 +1447,8 @@ femu_re2_err_t femu_re2_compile_into(femu_slice_t pattern,
   size_t raw_len = 0U;
   size_t at = 0U;
   while (at < pattern.len) {
-    size_t w = femu_utf8_step(pattern.ptr, pattern.len, at);
+    uint32_t elem = 0U;
+    size_t w = re2_step_elem(pattern.ptr, pattern.len, at, allow_wtf8, &elem);
     if (w == 0U) {
       if (heap_cps_bufs) {
         free(raw_cps);
@@ -1379,7 +1456,7 @@ femu_re2_err_t femu_re2_compile_into(femu_slice_t pattern,
       }
       return FEMU_RE2_ERR_INVALID_UTF8;
     }
-    raw_cps[raw_len++] = decode_utf8_cp(pattern.ptr + at, w);
+    raw_cps[raw_len++] = elem;
     at += w;
   }
 
@@ -1499,7 +1576,16 @@ femu_re2_err_t femu_re2_compile_into(femu_slice_t pattern,
   return FEMU_RE2_OK;
 }
 
-femu_re2_err_t femu_re2_compile(femu_slice_t pattern, femu_re2_prog_t *out_prog) {
+femu_re2_err_t femu_re2_compile_into(femu_slice_t pattern,
+                                     femu_re2_inst_t *inst_buf,
+                                     uint32_t inst_cap,
+                                     femu_re2_class_t *class_buf,
+                                     uint32_t class_cap,
+                                     femu_re2_prog_t *out_prog) {
+  return compile_into_mode(pattern, false, inst_buf, inst_cap, class_buf, class_cap, out_prog);
+}
+
+static femu_re2_err_t compile_mode(femu_slice_t pattern, bool allow_wtf8, femu_re2_prog_t *out_prog) {
   if (out_prog == NULL) return FEMU_RE2_ERR_SYNTAX;
   memset(out_prog, 0, sizeof(*out_prog));
 
@@ -1514,8 +1600,8 @@ femu_re2_err_t femu_re2_compile(femu_slice_t pattern, femu_re2_prog_t *out_prog)
   }
 
   femu_re2_prog_t tmp;
-  femu_re2_err_t err = femu_re2_compile_into(
-      pattern, inst_tmp, FEMU_RE2_MAX_STATES, cls_tmp, FEMU_RE2_MAX_CLASSES, &tmp);
+  femu_re2_err_t err = compile_into_mode(
+      pattern, allow_wtf8, inst_tmp, FEMU_RE2_MAX_STATES, cls_tmp, FEMU_RE2_MAX_CLASSES, &tmp);
   if (err != FEMU_RE2_OK) {
     free(inst_tmp);
     free(cls_tmp);
@@ -1547,6 +1633,14 @@ femu_re2_err_t femu_re2_compile(femu_slice_t pattern, femu_re2_prog_t *out_prog)
   out_prog->insts = shrunk_inst;
   out_prog->classes = shrunk_cls;
   return FEMU_RE2_OK;
+}
+
+femu_re2_err_t femu_re2_compile(femu_slice_t pattern, femu_re2_prog_t *out_prog) {
+  return compile_mode(pattern, false, out_prog);
+}
+
+femu_re2_err_t femu_re2_compile_wtf8(femu_slice_t pattern, femu_re2_prog_t *out_prog) {
+  return compile_mode(pattern, true, out_prog);
 }
 
 void femu_re2_destroy(femu_re2_prog_t *prog) {
@@ -1914,11 +2008,12 @@ static bool run_pikevm_at(const femu_re2_prog_t *prog,
   return matched;
 }
 
-static femu_re2_err_t decode_text_cps(femu_slice_t text,
-                                      uint32_t **out_cps,
-                                      size_t **out_byte_offs,
-                                      size_t *out_cp_len) {
-  if (text.len > 0U && !femu_utf8_validate(text.ptr, text.len)) {
+static femu_re2_err_t decode_text_cps_mode(femu_slice_t text,
+                                           bool allow_wtf8,
+                                           uint32_t **out_cps,
+                                           size_t **out_byte_offs,
+                                           size_t *out_cp_len) {
+  if (!allow_wtf8 && text.len > 0U && !femu_utf8_validate(text.ptr, text.len)) {
     return FEMU_RE2_ERR_INVALID_UTF8;
   }
   uint32_t *cps = (uint32_t *)malloc((text.len + 1U) * sizeof(uint32_t));
@@ -1931,14 +2026,15 @@ static femu_re2_err_t decode_text_cps(femu_slice_t text,
   size_t cp_len = 0U;
   size_t at = 0U;
   while (at < text.len) {
-    size_t w = femu_utf8_step(text.ptr, text.len, at);
+    uint32_t elem = 0U;
+    size_t w = re2_step_elem(text.ptr, text.len, at, allow_wtf8, &elem);
     if (w == 0U) {
       free(cps);
       free(offs);
       return FEMU_RE2_ERR_INVALID_UTF8;
     }
     offs[cp_len] = at;
-    cps[cp_len] = decode_utf8_cp(text.ptr + at, w);
+    cps[cp_len] = elem;
     cp_len++;
     at += w;
   }
@@ -1949,17 +2045,25 @@ static femu_re2_err_t decode_text_cps(femu_slice_t text,
   return FEMU_RE2_OK;
 }
 
-femu_re2_err_t femu_re2_is_full_match_with_scratch(const femu_re2_prog_t *prog,
-                                                   femu_slice_t text,
-                                                   femu_re2_scratch_t *scratch,
-                                                   bool *out_matched) {
+static femu_re2_err_t decode_text_cps(femu_slice_t text,
+                                      uint32_t **out_cps,
+                                      size_t **out_byte_offs,
+                                      size_t *out_cp_len) {
+  return decode_text_cps_mode(text, false, out_cps, out_byte_offs, out_cp_len);
+}
+
+static femu_re2_err_t is_full_match_with_scratch_mode(const femu_re2_prog_t *prog,
+                                                      femu_slice_t text,
+                                                      bool allow_wtf8,
+                                                      femu_re2_scratch_t *scratch,
+                                                      bool *out_matched) {
   if (prog == NULL || scratch == NULL || out_matched == NULL ||
       scratch->cap_states < prog->num_states ||
       (text.len > 0U && text.ptr == NULL)) {
     return FEMU_RE2_ERR_SYNTAX;
   }
   *out_matched = false;
-  if (text.len > 0U && !femu_utf8_validate(text.ptr, text.len)) {
+  if (!allow_wtf8 && text.len > 0U && !femu_utf8_validate(text.ptr, text.len)) {
     return FEMU_RE2_ERR_INVALID_UTF8;
   }
 
@@ -1978,12 +2082,13 @@ femu_re2_err_t femu_re2_is_full_match_with_scratch(const femu_re2_prog_t *prog,
   size_t cp_len = 0U;
   size_t at = 0U;
   while (at < text.len) {
-    size_t w = femu_utf8_step(text.ptr, text.len, at);
+    uint32_t elem = 0U;
+    size_t w = re2_step_elem(text.ptr, text.len, at, allow_wtf8, &elem);
     if (w == 0U) {
       if (heap_cps) free(cps);
       return FEMU_RE2_ERR_INVALID_UTF8;
     }
-    cps[cp_len++] = decode_utf8_cp(text.ptr + at, w);
+    cps[cp_len++] = elem;
     at += w;
   }
 
@@ -1995,6 +2100,13 @@ femu_re2_err_t femu_re2_is_full_match_with_scratch(const femu_re2_prog_t *prog,
   return FEMU_RE2_OK;
 }
 
+femu_re2_err_t femu_re2_is_full_match_with_scratch(const femu_re2_prog_t *prog,
+                                                   femu_slice_t text,
+                                                   femu_re2_scratch_t *scratch,
+                                                   bool *out_matched) {
+  return is_full_match_with_scratch_mode(prog, text, false, scratch, out_matched);
+}
+
 femu_re2_err_t femu_re2_is_full_match(const femu_re2_prog_t *prog,
                                       femu_slice_t text,
                                       bool *out_matched) {
@@ -2003,7 +2115,20 @@ femu_re2_err_t femu_re2_is_full_match(const femu_re2_prog_t *prog,
   if (!alloc_heap_scratch(prog->num_states, 0U, &sc)) {
     return FEMU_RE2_ERR_OOM;
   }
-  femu_re2_err_t err = femu_re2_is_full_match_with_scratch(prog, text, &sc, out_matched);
+  femu_re2_err_t err = is_full_match_with_scratch_mode(prog, text, false, &sc, out_matched);
+  free_heap_scratch(&sc);
+  return err;
+}
+
+femu_re2_err_t femu_re2_is_full_match_wtf8(const femu_re2_prog_t *prog,
+                                           femu_slice_t text,
+                                           bool *out_matched) {
+  if (prog == NULL || out_matched == NULL) return FEMU_RE2_ERR_SYNTAX;
+  femu_re2_scratch_t sc;
+  if (!alloc_heap_scratch(prog->num_states, 0U, &sc)) {
+    return FEMU_RE2_ERR_OOM;
+  }
+  femu_re2_err_t err = is_full_match_with_scratch_mode(prog, text, true, &sc, out_matched);
   free_heap_scratch(&sc);
   return err;
 }
@@ -2125,25 +2250,28 @@ bool femu_re2_find(const femu_re2_prog_t *prog, femu_slice_t text,
   return found;
 }
 
-femu_re2_err_t femu_re2_replace_all(const femu_re2_prog_t *prog,
-                                    femu_slice_t text,
-                                    femu_slice_t replacement,
-                                    femu_arena_t *arena,
-                                    femu_slice_t *out_result) {
+static femu_re2_err_t replace_all_mode(const femu_re2_prog_t *prog,
+                                       femu_slice_t text,
+                                       femu_slice_t replacement,
+                                       bool allow_wtf8,
+                                       femu_arena_t *arena,
+                                       femu_slice_t *out_result) {
   if (prog == NULL || arena == NULL || out_result == NULL ||
       (text.len > 0U && text.ptr == NULL) ||
       (replacement.len > 0U && replacement.ptr == NULL)) {
     return FEMU_RE2_ERR_SYNTAX;
   }
   *out_result = femu_slice_from_bytes(NULL, 0U);
-  if (replacement.len > 0U && !femu_utf8_validate(replacement.ptr, replacement.len)) {
-    return FEMU_RE2_ERR_INVALID_UTF8;
+  if (replacement.len > 0U) {
+    bool valid_rep = allow_wtf8 ? re2_validate_wtf8(replacement.ptr, replacement.len)
+                                : femu_utf8_validate(replacement.ptr, replacement.len);
+    if (!valid_rep) return FEMU_RE2_ERR_INVALID_UTF8;
   }
 
   uint32_t *cps = NULL;
   size_t *offs = NULL;
   size_t cp_len = 0U;
-  femu_re2_err_t derr = decode_text_cps(text, &cps, &offs, &cp_len);
+  femu_re2_err_t derr = decode_text_cps_mode(text, allow_wtf8, &cps, &offs, &cp_len);
   if (derr != FEMU_RE2_OK) return derr;
 
   uint32_t num_slots = 2U * (prog->num_groups + 1U);
@@ -2217,27 +2345,209 @@ femu_re2_err_t femu_re2_replace_all(const femu_re2_prog_t *prog,
     memcpy(dst, out.buf, out.len);
   }
   free(out.buf);
-  (void)encode_utf8_cp;
   *out_result = femu_slice_from_bytes(dst, out.len);
   return FEMU_RE2_OK;
 }
 
-femu_re2_err_t femu_re2_split(const femu_re2_prog_t *prog,
-                              femu_slice_t text,
-                              femu_arena_t *arena,
-                              femu_slice_t **out_parts,
-                              size_t *out_count) {
+femu_re2_err_t femu_re2_replace_all(const femu_re2_prog_t *prog,
+                                    femu_slice_t text,
+                                    femu_slice_t replacement,
+                                    femu_arena_t *arena,
+                                    femu_slice_t *out_result) {
+  return replace_all_mode(prog, text, replacement, false, arena, out_result);
+}
+
+femu_re2_err_t femu_re2_replace_all_wtf8(const femu_re2_prog_t *prog,
+                                         femu_slice_t text,
+                                         femu_slice_t replacement,
+                                         femu_arena_t *arena,
+                                         femu_slice_t *out_result) {
+  return replace_all_mode(prog, text, replacement, true, arena, out_result);
+}
+
+typedef struct {
+  size_t index;
+  bool mid;
+} re2_split_pos_t;
+
+static bool re2_is_pair(uint32_t elem) {
+  return elem > 0xFFFFU && elem <= 0x10FFFFU;
+}
+
+static void re2_surrogate_halves(uint32_t cp, uint16_t *out_hi, uint16_t *out_lo) {
+  uint32_t v = cp - 0x10000U;
+  *out_hi = (uint16_t)(0xD800U + (v >> 10U));
+  *out_lo = (uint16_t)(0xDC00U + (v & 0x3FFU));
+}
+
+/* Reference `regex.rs` `match_end_at`: in the middle of a surrogate pair, the pattern sees the
+ * high half before it and the low half after it as lone units. */
+static bool re2_split_match_end_at(const femu_re2_prog_t *prog,
+                                   femu_re2_scratch_t *sc,
+                                   uint32_t *elems,
+                                   size_t cp_len,
+                                   re2_split_pos_t at,
+                                   uint32_t *gen,
+                                   uint32_t **shifted_io,
+                                   re2_split_pos_t *out_end,
+                                   bool *out_oom) {
+  *out_oom = false;
+  if (!at.mid) {
+    size_t end_cp = at.index;
+    if (!run_pikevm_at(prog, sc, elems, cp_len, at.index, false, gen, &end_cp, NULL, 0U)) {
+      return false;
+    }
+    out_end->index = end_cp;
+    out_end->mid = false;
+    return true;
+  }
+  uint16_t hi = 0U, lo = 0U;
+  re2_surrogate_halves(elems[at.index], &hi, &lo);
+  uint32_t elem_hi = FEMU_RE2_LONE_BASE + (uint32_t)(hi - 0xD800U);
+  uint32_t elem_lo = FEMU_RE2_LONE_BASE + (uint32_t)(lo - 0xD800U);
+  if (at.index == 0U) {
+    /* `^` matches at element 0, so the high half goes in front of the low one here. */
+    if (*shifted_io == NULL) {
+      *shifted_io = (uint32_t *)malloc((cp_len + 1U) * sizeof(uint32_t));
+      if (*shifted_io == NULL) {
+        *out_oom = true;
+        return false;
+      }
+    }
+    uint32_t *shifted = *shifted_io;
+    shifted[0] = elem_hi;
+    shifted[1] = elem_lo;
+    if (cp_len > 1U) {
+      memcpy(&shifted[2], &elems[1], (cp_len - 1U) * sizeof(uint32_t));
+    }
+    size_t end_cp = 1U;
+    if (!run_pikevm_at(prog, sc, shifted, cp_len + 1U, 1U, false, gen, &end_cp, NULL, 0U)) {
+      return false;
+    }
+    size_t consumed = end_cp - 1U;
+    if (consumed == 0U) {
+      out_end->index = 0U;
+      out_end->mid = true;
+    } else {
+      out_end->index = consumed;
+      out_end->mid = false;
+    }
+    return true;
+  }
+  uint32_t saved_before = elems[at.index - 1U];
+  uint32_t saved_whole = elems[at.index];
+  elems[at.index - 1U] = elem_hi;
+  elems[at.index] = elem_lo;
+  size_t end_cp = at.index;
+  bool found = run_pikevm_at(prog, sc, elems, cp_len, at.index, false, gen, &end_cp, NULL, 0U);
+  elems[at.index - 1U] = saved_before;
+  elems[at.index] = saved_whole;
+  if (!found) return false;
+  size_t consumed = end_cp - at.index;
+  if (consumed == 0U) {
+    out_end->index = at.index;
+    out_end->mid = true;
+  } else {
+    out_end->index = at.index + consumed;
+    out_end->mid = false;
+  }
+  return true;
+}
+
+typedef struct {
+  re2_split_pos_t from;
+  re2_split_pos_t to;
+  bool cut;
+  bool empty;
+} re2_split_span_t;
+
+static re2_split_span_t make_split_span(re2_split_pos_t from, re2_split_pos_t to) {
+  re2_split_span_t sp;
+  sp.from = from;
+  sp.to = to;
+  if (from.index == to.index && from.mid == to.mid) {
+    sp.cut = false;
+    sp.empty = true;
+  } else {
+    sp.cut = from.mid || to.mid;
+    sp.empty = false;
+  }
+  return sp;
+}
+
+static bool materialize_split_span(const uint32_t *elems,
+                                   const size_t *offs,
+                                   femu_slice_t text,
+                                   re2_split_span_t sp,
+                                   bool allow_wtf8,
+                                   femu_arena_t *arena,
+                                   femu_slice_t *out_slice) {
+  if (sp.empty) {
+    *out_slice = femu_slice_from_bytes((const uint8_t *)"", 0U);
+    return true;
+  }
+  size_t idx = sp.from.index;
+  uint8_t lead_buf[4];
+  size_t lead_len = 0U;
+  if (sp.from.mid) {
+    uint16_t hi = 0U, lo = 0U;
+    re2_surrogate_halves(elems[idx], &hi, &lo);
+    lead_len = re2_encode_elem(FEMU_RE2_LONE_BASE + (uint32_t)(lo - 0xD800U), allow_wtf8, lead_buf);
+    idx++;
+  }
+  size_t mid_b0 = offs[idx];
+  size_t mid_b1 = offs[sp.to.index];
+  size_t mid_len = mid_b1 - mid_b0;
+  uint8_t trail_buf[4];
+  size_t trail_len = 0U;
+  if (sp.to.mid) {
+    uint16_t hi = 0U, lo = 0U;
+    re2_surrogate_halves(elems[sp.to.index], &hi, &lo);
+    trail_len = re2_encode_elem(FEMU_RE2_LONE_BASE + (uint32_t)(hi - 0xD800U), allow_wtf8, trail_buf);
+  }
+  size_t total = lead_len + mid_len + trail_len;
+  if (total == 0U) {
+    *out_slice = femu_slice_from_bytes((const uint8_t *)"", 0U);
+    return true;
+  }
+  uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, total);
+  if (dst == NULL) return false;
+  size_t pos = 0U;
+  if (lead_len > 0U) {
+    memcpy(dst + pos, lead_buf, lead_len);
+    pos += lead_len;
+  }
+  if (mid_len > 0U) {
+    memcpy(dst + pos, text.ptr + mid_b0, mid_len);
+    pos += mid_len;
+  }
+  if (trail_len > 0U) {
+    memcpy(dst + pos, trail_buf, trail_len);
+    pos += trail_len;
+  }
+  *out_slice = femu_slice_from_bytes(dst, total);
+  return true;
+}
+
+static femu_re2_err_t split_mode(const femu_re2_prog_t *prog,
+                                 femu_slice_t text,
+                                 bool allow_wtf8,
+                                 femu_arena_t *arena,
+                                 femu_slice_t **out_parts,
+                                 bool **out_part_cuts,
+                                 size_t *out_count) {
   if (prog == NULL || arena == NULL || out_parts == NULL || out_count == NULL ||
       (text.len > 0U && text.ptr == NULL)) {
     return FEMU_RE2_ERR_SYNTAX;
   }
   *out_parts = NULL;
+  if (out_part_cuts != NULL) *out_part_cuts = NULL;
   *out_count = 0U;
 
   uint32_t *cps = NULL;
   size_t *offs = NULL;
   size_t cp_len = 0U;
-  femu_re2_err_t derr = decode_text_cps(text, &cps, &offs, &cp_len);
+  femu_re2_err_t derr = decode_text_cps_mode(text, allow_wtf8, &cps, &offs, &cp_len);
   if (derr != FEMU_RE2_OK) return derr;
 
   femu_re2_scratch_t sc;
@@ -2247,8 +2557,10 @@ femu_re2_err_t femu_re2_split(const femu_re2_prog_t *prog,
     return FEMU_RE2_ERR_OOM;
   }
 
-  femu_slice_t *parts = (femu_slice_t *)malloc((cp_len + 2U) * sizeof(femu_slice_t));
-  if (parts == NULL) {
+  /* At most 2 * cp_len + 2 parts (empty match before and inside every supplementary char). */
+  size_t max_parts = 2U * cp_len + 3U;
+  re2_split_span_t *spans = (re2_split_span_t *)malloc(max_parts * sizeof(re2_split_span_t));
+  if (spans == NULL) {
     free_heap_scratch(&sc);
     free(cps);
     free(offs);
@@ -2256,84 +2568,105 @@ femu_re2_err_t femu_re2_split(const femu_re2_prog_t *prog,
   }
 
   size_t part_count = 0U;
-  size_t last = 0U;
-  size_t at = 0U;
+  re2_split_pos_t last = {0U, false};
+  re2_split_pos_t at = {0U, false};
   uint32_t gen = 1U;
-  bool cut_pair = false;
+  uint32_t *shifted = NULL;
+  bool oom = false;
 
-  while (at <= cp_len) {
-    size_t end_cp = at;
-    bool found = run_pikevm_at(prog, &sc, cps, cp_len, at, false, &gen, &end_cp, NULL, 0U);
+  /* Reference `regex.rs:1151` `split_pieces`: after an empty match just before a supplementary
+   * character, advance one UTF-16 unit into the middle of the surrogate pair. */
+  while (at.index <= cp_len) {
+    re2_split_pos_t end_pos = at;
+    bool found = re2_split_match_end_at(prog, &sc, cps, cp_len, at, &gen, &shifted, &end_pos, &oom);
+    if (oom) break;
     if (!found) {
-      at++;
+      at.index++;
+      at.mid = false;
       continue;
     }
-    size_t b0 = offs[last];
-    size_t b1 = offs[at];
-    parts[part_count++] = femu_slice_from_bytes(text.ptr + b0, b1 - b0);
-    last = end_cp;
-    if (end_cp > at) {
-      at = end_cp;
+    spans[part_count++] = make_split_span(last, at);
+    last = end_pos;
+    if (end_pos.index != at.index || end_pos.mid != at.mid) {
+      at = end_pos;
+    } else if (!at.mid && at.index < cp_len && re2_is_pair(cps[at.index])) {
+      at.mid = true;
     } else {
-      if (at < cp_len && cps[at] > 0xFFFFU) {
-        /* Empty match immediately before supplementary char cuts surrogate pair (`eval.rs:5431`) */
-        cut_pair = true;
-        break;
-      }
-      at++;
+      at.index++;
+      at.mid = false;
     }
   }
+  free(shifted);
 
-  if (cut_pair) {
-    free(parts);
+  if (oom) {
+    free(spans);
     free_heap_scratch(&sc);
     free(cps);
     free(offs);
-    return FEMU_RE2_ERR_CUT_SURROGATE_PAIR;
+    return FEMU_RE2_ERR_OOM;
   }
 
-  parts[part_count++] =
-      femu_slice_from_bytes(text.ptr + offs[last], offs[cp_len] - offs[last]);
-  while (part_count > 0U && parts[part_count - 1U].len == 0U) {
+  re2_split_pos_t end_of_text = {cp_len, false};
+  spans[part_count++] = make_split_span(last, end_of_text);
+  while (part_count > 0U && spans[part_count - 1U].empty) {
     part_count--;
   }
   if (part_count == 0U) {
-    parts[part_count++] = femu_slice_from_bytes(text.ptr, 0U);
+    re2_split_pos_t zero = {0U, false};
+    spans[part_count++] = make_split_span(zero, zero);
   }
 
   femu_slice_t *arena_parts = (femu_slice_t *)femu_arena_alloc(arena, part_count * sizeof(femu_slice_t));
-  if (arena_parts == NULL) {
-    free(parts);
+  bool *arena_cuts = NULL;
+  if (out_part_cuts != NULL) {
+    arena_cuts = (bool *)femu_arena_alloc(arena, part_count * sizeof(bool));
+  }
+  if (arena_parts == NULL || (out_part_cuts != NULL && arena_cuts == NULL)) {
+    free(spans);
     free_heap_scratch(&sc);
     free(cps);
     free(offs);
     return FEMU_RE2_ERR_OOM;
   }
   for (size_t k = 0U; k < part_count; k++) {
-    if (parts[k].len == 0U) {
-      arena_parts[k] = femu_slice_from_bytes((const uint8_t *)"", 0U);
-    } else {
-      uint8_t *cp_buf = (uint8_t *)femu_arena_alloc(arena, parts[k].len);
-      if (cp_buf == NULL) {
-        free(parts);
-        free_heap_scratch(&sc);
-        free(cps);
-        free(offs);
-        return FEMU_RE2_ERR_OOM;
-      }
-      memcpy(cp_buf, parts[k].ptr, parts[k].len);
-      arena_parts[k] = femu_slice_from_bytes(cp_buf, parts[k].len);
+    if (!materialize_split_span(cps, offs, text, spans[k], allow_wtf8, arena, &arena_parts[k])) {
+      free(spans);
+      free_heap_scratch(&sc);
+      free(cps);
+      free(offs);
+      return FEMU_RE2_ERR_OOM;
+    }
+    if (arena_cuts != NULL) {
+      arena_cuts[k] = spans[k].cut;
     }
   }
 
-  free(parts);
+  free(spans);
   free_heap_scratch(&sc);
   free(cps);
   free(offs);
 
   *out_parts = arena_parts;
+  if (out_part_cuts != NULL) *out_part_cuts = arena_cuts;
   *out_count = part_count;
   return FEMU_RE2_OK;
+}
+
+femu_re2_err_t femu_re2_split(const femu_re2_prog_t *prog,
+                              femu_slice_t text,
+                              femu_arena_t *arena,
+                              femu_slice_t **out_parts,
+                              size_t *out_count) {
+  return split_mode(prog, text, false, arena, out_parts, NULL, out_count);
+}
+
+femu_re2_err_t femu_re2_split_wtf8(const femu_re2_prog_t *prog,
+                                   femu_slice_t text,
+                                   femu_arena_t *arena,
+                                   femu_slice_t **out_parts,
+                                   bool **out_part_cuts,
+                                   size_t *out_count) {
+  return split_mode(prog, text, true, arena, out_parts, out_part_cuts, out_count);
 }
 
 #endif /* C2PULSE */
