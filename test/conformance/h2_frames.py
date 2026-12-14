@@ -241,7 +241,8 @@ def s_discarded_block_continuation(c):
            headers(3, block=request_block() + NEWEST) + empty_grpc_message(3))
     first = [c.reaction(), c.reaction(skip_streams={1})]
     wait_response(c, 3)
-    c.send(headers(3, END_HEADERS | END_STREAM, block=indexed_literal("x-sync", "two")) +
+    # a table size update is only allowed at the start of a block: left over bytes of the first block would break it
+    c.send(headers(3, END_HEADERS | END_STREAM, block=b"\x3f\xe1\x1f" + indexed_literal("x-sync", "two")) +
            headers(5, block=request_block() + NEWEST) + empty_grpc_message(5))
     return " / ".join(first + [c.reaction(), c.reaction(skip_streams={3})])
 
