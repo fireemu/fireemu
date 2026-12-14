@@ -5,12 +5,15 @@ import firestore_enterprise_pipeline_remove as removal
 import firestore_enterprise_pipeline_sort as sorting
 import firestore_enterprise_pipeline_transactions as transactions
 
+import firestore_enterprise_transform as transform
+
 parser = argparse.ArgumentParser(description="Compare Enterprise REST pipeline behavior with the Rust reference.")
 parser.add_argument("native", type=pathlib.Path)
 parser.add_argument("reference", type=pathlib.Path)
 parser.add_argument("--offset-only", action="store_true")
 parser.add_argument("--remove-only", action="store_true")
 parser.add_argument("--sort-name-only", action="store_true")
+parser.add_argument("--transform-only", action="store_true")
 cli_args = parser.parse_args()
 BINARIES = [str(cli_args.reference.resolve()), str(cli_args.native.resolve())]
 
@@ -43,6 +46,10 @@ def case(binary, profile):
                 assert code == 200, (binary, code)
             collection={'name':'collection','args':[{'referenceValue':'/items'}]}
             def run(stage): return request(host,'POST',path+':executePipeline',{'structuredPipeline':{'pipeline':{'stages':[collection]+stage}}})
+            if cli_args.transform_only:
+                def patch(name, fields):
+                    assert request(host, "PATCH", path + "/items/" + name, {"fields": fields})[0] == 200
+                return transform.cases(run, collection, patch)
             sort={'name':'sort','args':[{'mapValue':{'fields':{'direction':{'stringValue':'ascending'},'expression':{'fieldReferenceValue':'v'}}}}]}
             badsort={'name':'sort','args':[{'functionValue':{'name':'ascending','args':[{'fieldReferenceValue':'v'}]}}]}
             limit={'name':'limit','args':[{'integerValue':'1'}]}

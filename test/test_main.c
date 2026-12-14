@@ -20746,6 +20746,8 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc_depth(void) {
   CHECK(fclose(matrix) == 0 && rows == 8U);
 }
 
+#include "test_pipeline_transform.inc"
+
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_stage_order(void) {
   FILE *matrix = fopen("verification/pict/enterprise-pipeline-stage-order.tsv", "r");
   CHECK(matrix != NULL);
@@ -29346,6 +29348,7 @@ void test_functions_python(void);
   X(test_fs_enterprise_pipeline_collection) \
   X(test_fs_enterprise_pipeline_select) \
   X(test_fs_enterprise_pipeline_sort) \
+  X(test_fs_enterprise_pipeline_transform) \
   X(test_fs_enterprise_pipeline_stage_order) \
   X(test_fs_enterprise_pipeline_grpc) \
   X(test_fs_enterprise_pipeline_grpc_width) \

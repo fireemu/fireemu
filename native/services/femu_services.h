@@ -507,6 +507,8 @@ typedef struct {
   /* The compatibility profile with its derived switches (`femu_profile.h`): the emulator profile unless the
    * server was given another. Every product reads its switches here. */
   femu_profile_t profile;
+  /* Immutable startup definitions borrowed for the lifetime of the server. */
+  const femu_json_val_t *fs_text_indexes;
 
   /* Storage's note under strict `undeclaredBuckets: "warn"` (reference `daemon.rs` note_undeclared_bucket): where a
    * note line goes (standard error when `NULL`), and the buckets already noted, each once (`NoticeLimit`: a count one

@@ -30,6 +30,7 @@ WIRE_SRCS := native/wire/generated/FemuWireSpec.c native/wire/femu_wire.c
 RE2_SRCS := native/re2/generated/FemuRe2Spec.c native/re2/femu_re2.c
 CEL_SRCS := native/cel/generated/FemuCelSpec.c native/cel/femu_cel.c
 SERVICES_SRCS := native/services/generated/FemuTxAggSpec.c native/services/generated/FemuStorageAuthSpec.c native/services/femu_services.c native/services/femu_storage.c native/services/femu_auth.c native/services/femu_appcheck.c
+SERVICES_SRCS += native/services/femu_fs_pipeline.c
 # The compatibility profile, the configuration file, and one file per later product unit (one per line so
 # parallel units never edit the same line).
 IO_SRCS += native/io/femu_config.c
