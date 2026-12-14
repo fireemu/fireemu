@@ -1,0 +1,11 @@
+Header	Crit	Payload	Signature	Encoding	AllowNone	Secret
+HS256	absent	object	valid	canonical	0	32
+none	absent	object	empty	canonical	1	32
+none	absent	object	empty	canonical	0	32
+HS256	absent	object	valid	canonical	0	31
+none	present	object	empty	canonical	1	32
+none	absent	object	empty	loosebits	1	32
+HS256	absent	object	valid	loosebits	0	64
+HS256	absent	object	wrong	canonical	0	32
+none	absent	object	valid	canonical	1	32
+HS256	absent	scalar	valid	canonical	0	32

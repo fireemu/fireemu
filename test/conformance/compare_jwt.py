@@ -15,10 +15,14 @@ Spec (RFC 7515, 7518 and 7519):
 Reference (the Rust fireemu 0.79.3 `decode_unsigned`, copied into `conformance-oracle jwt`): on every unsigned
 token the verdict and payload must match, except the classes in jwt_known_differences.json.
 
-usage: compare_jwt.py [--random N] [--seed S]
+With --pict TABLE (verification/pict/jwt-tokens.tsv), each row of the table builds one token from its factors and
+the server's answer must be one the RFC verifier allows.
+
+usage: compare_jwt.py [--random N] [--seed S] [--pict TABLE]
 """
 import argparse
 import base64
+import csv
 import hashlib
 import hmac
 import json
@@ -169,6 +173,76 @@ def mutate(rng, token):
     return bytes(t)
 
 
+PICT_HEADERS = {
+    "HS256": {"alg": "HS256", "typ": "JWT"}, "none": {"alg": "none"}, "RS256": {"alg": "RS256"},
+    "NoneCase": {"alg": "None"}, "missing": {"typ": "JWT"}, "nonstring": {"alg": 256},
+}
+
+
+def set_loose_bits(part):
+    """The same base64url text with the unused low bits of its last character set, when it has any."""
+    alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    if len(part) % 4 not in (2, 3):
+        return part
+    v = alphabet.index(part[-1:]) | (1 if len(part) % 4 == 3 else 3)
+    return part[:-1] + alphabet[v:v + 1]
+
+
+def pict_token(row):
+    """(token, secret, allow) for one row of verification/pict/jwt-tokens.tsv."""
+    if row["Header"] == "array":
+        header = b'["alg","none"]'
+    elif row["Header"] == "notjson":
+        header = b'{"alg":"none"'
+    else:
+        h = dict(PICT_HEADERS[row["Header"]])
+        if row["Crit"] == "present":
+            h["crit"] = ["exp"]
+            h["exp"] = 1
+        header = json.dumps(h, separators=(",", ":")).encode()
+    payload = {"object": b'{"sub":"u1","n":1}', "scalar": b"[1,2]", "notjson": b"{sub", "empty": b""}[row["Payload"]]
+    secret = bytes((i * 37 + 11) % 256 for i in range(int(row["Secret"])))
+    parts = [b64u(header), b64u(payload)]
+    signing_input = parts[0] + b"." + parts[1]
+    if row["Signature"] == "valid":
+        sig = b64u(hmac.new(secret, signing_input, hashlib.sha256).digest())
+    elif row["Signature"] == "wrong":
+        sig = b64u(hmac.new(secret + b"x", signing_input, hashlib.sha256).digest())
+    else:
+        sig = b""
+    parts.append(sig)
+    enc = row["Encoding"]
+    if enc == "loosebits":
+        # The first part whose length leaves unused bits.
+        for i, part in enumerate(parts):
+            if set_loose_bits(part) != part:
+                parts[i] = set_loose_bits(part)
+                break
+    elif enc == "padded":
+        parts = [p + b"=" * (-len(p) % 4) for p in parts]
+    elif enc == "stdalphabet":
+        parts = [p.replace(b"-", b"+").replace(b"_", b"/") for p in parts]
+    elif enc == "extrapart":
+        parts.append(b"")
+    return b".".join(parts), secret, row["AllowNone"] == "1"
+
+
+def run_pict(path):
+    rows = list(csv.DictReader(open(path), delimiter="\t"))
+    cases = [pict_token(r) for r in rows]
+    H = lambda b: b.hex() or "-"  # noqa: E731
+    got = [driver_answer(line) for line in cc.DRV.batch(
+        [["jwtdec", H(t), H(s), "1" if a else "0"] for t, s, a in cases])]
+    bad = 0
+    for row, (token, secret, allow), g in zip(rows, cases, got):
+        exp = spec_verify(token, secret, allow)
+        if g not in exp:
+            bad += 1
+            print(f"  FAIL jwt-pict {row}: {token[:100]!r}\n    expected {exp}\n    got {g}")
+    print(f"{'ok ' if bad == 0 else 'BAD'} {len(rows):7} {bad:5}  jwt-pict ({path})")
+    return 1 if bad else 0
+
+
 def oracle_jwt(tokens):
     with tempfile.TemporaryDirectory(prefix="jwt-conf-") as tmp:
         path = os.path.join(tmp, "cases.txt")
@@ -195,9 +269,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--random", type=int, default=4000)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--pict")
     args = ap.parse_args()
     rng = random.Random(args.seed)
     cc.DRV, cc.REP = cc.Driver(), cc.Report()
+    if args.pict:
+        return run_pict(args.pict)
     rep = cc.REP
     H = lambda b: b.hex() or "-"  # noqa: E731
 

@@ -13,9 +13,12 @@ Inputs: every input and origin of web-platform-tests' urltestdata.json (sh test/
 generated near-loopback origins: IPv4 in every spelling WHATWG accepts, IPv6 forms, ports at their limits, case,
 trailing dots and slashes, userinfo, percent-encoding and look-alike hosts.
 
-usage: compare_origin.py [--count N] [--seed S]
+With --pict TABLE (verification/pict/origin-values.tsv), the values of the table's rows are checked as well.
+
+usage: compare_origin.py [--count N] [--seed S] [--pict TABLE]
 """
 import argparse
+import csv
 import ipaddress
 import json
 import os
@@ -58,6 +61,27 @@ def generated(rng, count):
     return out
 
 
+PICT_PARTS = {
+    "Scheme": {"http": "http://", "https": "https://", "httpupper": "HTTP://", "ws": "ws://", "httpcolononly": "http:",
+               "userinfo": "http://user:pw@", "evilinfo": "http://evil.com@"},
+    "Host": {"localhost": "localhost", "localhostupper": "LOCALHOST", "localhostdot": "localhost.",
+             "localhostevil": "localhost.evil.com", "ip4": "127.0.0.1", "ip4short": "127.1", "ip4hex": "0x7f.0.0.1",
+             "ip4octal": "0177.0.0.1", "ip4int": "2130706433", "ip4top": "127.255.255.255", "ip4out": "128.0.0.1",
+             "ip6": "[::1]", "ip6long": "[0:0:0:0:0:0:0:1]", "ip6mapped": "[::ffff:127.0.0.1]", "ip6two": "[::2]",
+             "ip6zone": "[::1%25lo0]", "pctlocalhost": "local%68ost", "fullwidth": "１２７.０.０.１",
+             "evil": "evil.com", "empty": ""},
+    "Port": {"none": "", "colon": ":", "p0": ":0", "p4000": ":4000", "p65535": ":65535", "p65536": ":65536",
+             "plus": ":+80", "zeros": ":0080", "double": ":80:80"},
+    "Tail": {"none": "", "slash": "/", "path": "/x", "query": "?q", "fragment": "#f", "backslash": "\\"},
+}
+
+
+def pict_values(path):
+    rows = list(csv.DictReader(open(path, encoding="utf-8"), delimiter="\t"))
+    return [PICT_PARTS["Scheme"][r["Scheme"]] + PICT_PARTS["Host"][r["Host"]] + PICT_PARTS["Port"][r["Port"]]
+            + PICT_PARTS["Tail"][r["Tail"]] for r in rows]
+
+
 def node_parse(values):
     data = "".join(json.dumps(v) + "\n" for v in values)
     out = subprocess.run(["node", NODE], input=data, capture_output=True, text=True, check=True).stdout
@@ -98,6 +122,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--count", type=int, default=20000)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--pict")
     args = ap.parse_args()
     if not os.path.exists(WPT):
         sys.exit(f"{WPT} is missing: sh test/external/fetch.sh wpt-url")
@@ -108,6 +133,8 @@ def main():
             if isinstance(case.get("origin"), str):
                 values.append(case["origin"])
     values += generated(random.Random(args.seed), args.count)
+    if args.pict:
+        values += pict_values(args.pict)
     values = [v for v in dict.fromkeys(values) if "\n" not in v and "\r" not in v]
     parsed = node_parse(values)
     browser = sorted({p["origin"] for p in parsed if p and p["origin"] != "null"})

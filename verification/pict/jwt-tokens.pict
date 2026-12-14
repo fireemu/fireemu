@@ -1,0 +1,18 @@
+# Compact JWS tokens for test/conformance/compare_jwt.py --pict: each row builds one token and asks
+# femu_jwt_decode_and_verify for its answer, which must be one the RFC 7515/7518 verifier of compare_jwt.py allows.
+# Header: the protected header (a JSON object naming alg, or not an object, or not JSON). Crit: whether it carries
+# crit. Payload: a JSON object, another JSON value, text that is not JSON, or nothing. Signature: the HMAC of the
+# signing input with the verifier's secret, another value, or empty. Encoding: how the parts are written (canonical
+# base64url; one part's unused trailing bits set; padded; the standard alphabet; a fourth part). AllowNone: whether
+# the caller allows unsigned tokens. Secret: its length in bytes (RFC 7518 3.2 requires 32 for HS256).
+# pict-order: 2
+Header: HS256, none, RS256, NoneCase, missing, nonstring, array, notjson
+Crit: absent, present
+Payload: object, scalar, notjson, empty
+Signature: valid, wrong, empty
+Encoding: canonical, loosebits, padded, stdalphabet, extrapart
+AllowNone: 0, 1
+Secret: 31, 32, 64
+
+# crit is a member of a header object.
+IF [Header] IN {"array", "notjson"} THEN [Crit] = "absent";

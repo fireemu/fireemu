@@ -135,7 +135,13 @@ impl Gen {
 
     fn value(&mut self, depth: u32) -> Value {
         let kinds = if depth == 0 { 10 } else { 12 };
-        match self.below(kinds) {
+        let kind = self.below(kinds);
+        self.value_of(kind, depth)
+    }
+
+    /// A value of one kind (the order of KINDS); containers hold values up to `depth - 1` deep.
+    fn value_of(&mut self, kind: u64, depth: u32) -> Value {
+        match kind {
             0 => Value::Null,
             1 => Value::Boolean(self.below(2) == 0),
             2 => Value::Integer(self.integer()),
@@ -283,12 +289,49 @@ fn sign(o: Ordering) -> i32 {
 }
 
 /// `order-fuzz <femu_cli> [--seeds 1,2,3] [--pairs N]`
+/// The kinds a PICT row names, in the order `Gen::value_of` takes them.
+const KINDS: [&str; 12] =
+    ["Null", "Boolean", "Integer", "Double", "Timestamp", "String", "Bytes", "Reference", "GeoPoint", "Vector", "Array", "Map"];
+
+/// Pairs for each row of a PICT table (verification/pict/order-value-pairs.tsv): TypeA, TypeB, Nearness
+/// (independent, nudged, same) and Depth. Each row gives `per_row` pairs from a seed of its own.
+fn pict_cases(path: &str, per_row: usize) -> Vec<(Value, Value)> {
+    let text = std::fs::read_to_string(path).expect("read the PICT table");
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().expect("PICT header").split('\t').collect();
+    let col = |name: &str| header.iter().position(|h| *h == name).unwrap_or_else(|| panic!("PICT column {name}"));
+    let (ta, tb, near, depth) = (col("TypeA"), col("TypeB"), col("Nearness"), col("Depth"));
+    let kind = |name: &str| KINDS.iter().position(|k| *k == name).unwrap_or_else(|| panic!("PICT kind {name}")) as u64;
+    let mut cases = Vec::new();
+    for (row, line) in lines.filter(|l| !l.is_empty()).enumerate() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let d: u32 = f[depth].parse().expect("PICT depth");
+        let mut gen = Gen(XorShift64(0xA076_1D64_78BD_642F ^ (row as u64 + 1).wrapping_mul(0x2545_F491_4F6C_DD1D)));
+        for _ in 0..per_row {
+            let a = gen.value_of(kind(f[ta]), d);
+            let b = match f[near] {
+                "same" => a.clone(),
+                "nudged" => gen.nudge(&a),
+                _ => gen.value_of(kind(f[tb]), d),
+            };
+            cases.push((b.clone(), a.clone()));
+            cases.push((a, b));
+        }
+    }
+    cases
+}
+
 pub fn run(c_cli: &str, args: &[String]) {
     let mut seeds: Vec<u64> = vec![1, 2, 3, 4, 5];
     let mut pairs = 20_000usize;
+    let mut pict: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--pict" => {
+                pict = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--seeds" => {
                 seeds = args[i + 1].split(',').map(|s| s.parse().expect("seed")).collect();
                 i += 2;
@@ -301,21 +344,28 @@ pub fn run(c_cli: &str, args: &[String]) {
         }
     }
     let mut failures = 0usize;
-    for seed in seeds {
-        let mut gen = Gen(XorShift64(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D)));
-        let mut cases: Vec<(Value, Value)> = Vec::with_capacity(pairs);
+    // With --pict, one run over the table's rows (seed 0 names it in the report) instead of the random seeds.
+    let runs: Vec<u64> = if pict.is_some() { vec![0] } else { seeds };
+    for seed in runs {
         let mut nudged = 0usize;
-        while cases.len() < pairs {
-            let a = gen.value(3);
-            let b = if gen.below(2) == 0 {
-                nudged += 1;
-                gen.nudge(&a)
-            } else {
-                gen.value(3)
-            };
-            cases.push((b.clone(), a.clone()));
-            cases.push((a, b));
-        }
+        let cases: Vec<(Value, Value)> = if let Some(path) = &pict {
+            pict_cases(path, 20)
+        } else {
+            let mut gen = Gen(XorShift64(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D)));
+            let mut cases: Vec<(Value, Value)> = Vec::with_capacity(pairs);
+            while cases.len() < pairs {
+                let a = gen.value(3);
+                let b = if gen.below(2) == 0 {
+                    nudged += 1;
+                    gen.nudge(&a)
+                } else {
+                    gen.value(3)
+                };
+                cases.push((b.clone(), a.clone()));
+                cases.push((a, b));
+            }
+            cases
+        };
         let lines: Vec<String> = cases
             .iter()
             .map(|(a, b)| {
@@ -355,10 +405,14 @@ pub fn run(c_cli: &str, args: &[String]) {
                 }
             }
         }
-        println!(
-            "[diff-oracle] order-fuzz seed {seed}: {} pairs ({nudged} nudged values, {ties} equal), {seed_failures} differences",
-            cases.len()
-        );
+        if let Some(path) = &pict {
+            println!("[diff-oracle] order-fuzz {path}: {} pairs ({ties} equal), {seed_failures} differences", cases.len());
+        } else {
+            println!(
+                "[diff-oracle] order-fuzz seed {seed}: {} pairs ({nudged} nudged values, {ties} equal), {seed_failures} differences",
+                cases.len()
+            );
+        }
         failures += seed_failures;
     }
     if failures > 0 {

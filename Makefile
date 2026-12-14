@@ -297,6 +297,7 @@ conformance-misc: build/conformance/misc_driver conformance-oracle
 # JWT (RFC 7515/7518 examples, Python hmac, the reference's decode_unsigned) through the crypto driver.
 conformance-jwt: build/conformance/crypto_driver conformance-oracle
 	python3 -B test/conformance/compare_jwt.py --random $(or $(JWT_RANDOM),4000) --seed $(or $(JWT_SEED),1)
+	python3 -B test/conformance/compare_jwt.py --pict verification/pict/jwt-tokens.tsv
 
 # Time zones: every bundled IANA zone, UTC to local and local to UTC, against CPython's zoneinfo on the same TZif bytes.
 conformance-tz: build/conformance/misc_driver
@@ -310,7 +311,7 @@ conformance-disposition: build/conformance/misc_driver conformance-oracle
 # WHATWG URL parser (Node) and the reference's origin_is_local.
 conformance-origin: build/conformance/misc_driver conformance-oracle
 	sh test/external/fetch.sh wpt-url
-	python3 -B test/conformance/compare_origin.py --count $(or $(ORIGIN_COUNT),20000)
+	python3 -B test/conformance/compare_origin.py --count $(or $(ORIGIN_COUNT),20000) --pict verification/pict/origin-values.tsv
 
 conformance: conformance-origin conformance-disposition conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-tz conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
 
@@ -440,6 +441,7 @@ diff-test: build/femu_cli
 # Firestore value order on generated and nudged values, against the reference's canonical_cmp.
 diff-order-fuzz: build/femu_cli
 	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- order-fuzz ./build/femu_cli --seeds $(or $(ORDER_FUZZ_SEEDS),1,2,3,4,5) --pairs $(or $(ORDER_FUZZ_PAIRS),20000)
+	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- order-fuzz ./build/femu_cli --pict verification/pict/order-value-pairs.tsv
 
 # The B-tree against a BTreeMap model with short, long-prefix and binary keys.
 diff-btree-fuzz: build/femu_cli
