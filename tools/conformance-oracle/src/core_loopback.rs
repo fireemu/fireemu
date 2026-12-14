@@ -1,5 +1,5 @@
 //! Browser-origin policy, copied verbatim from the reference
-//! (`crates/fireemu-core-session/src/loopback.rs`: `authority_is_loopback`, `valid_port_suffix`, `origin_is_local`).
+//! (`crates/fireemu-core-session/src/loopback.rs` as of 6947f3617, which refuses a port with a leading `+`: `authority_is_loopback`, `valid_port_suffix`, `origin_is_local`).
 
 use std::net::IpAddr;
 
@@ -25,7 +25,7 @@ pub fn authority_is_loopback(authority: &str) -> bool {
             return false;
         };
         if let Some(port) = parts.next() {
-            if parts.next().is_some() || port.is_empty() || port.parse::<u16>().is_err() {
+            if parts.next().is_some() || !valid_port(port) {
                 return false;
             }
         }
@@ -39,10 +39,11 @@ pub fn authority_is_loopback(authority: &str) -> bool {
 }
 
 fn valid_port_suffix(suffix: &str) -> bool {
-    suffix.is_empty()
-        || suffix
-            .strip_prefix(':')
-            .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok())
+    suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port)
+}
+
+fn valid_port(port: &str) -> bool {
+    port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
 }
 
 /// Whether a serialized browser origin is HTTP(S) and names a loopback authority. A single
