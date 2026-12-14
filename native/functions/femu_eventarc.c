@@ -372,8 +372,6 @@ static bool ea_set_err(char *err, size_t err_cap, const char *msg) {
   return false;
 }
 
-static bool extract_raw_member(const char *s, size_t n, const char *want, const char **out_ptr, size_t *out_len);
-
 bool femu_ea_parse_trigger(const char *project, const char *trigger, const uint8_t *body, size_t body_len,
                            femu_ea_parsed_trigger_t *out, char *err, size_t err_cap) {
   memset(out, 0, sizeof(*out));
@@ -430,8 +428,10 @@ bool femu_ea_parse_trigger(const char *project, const char *trigger, const uint8
   }
   femu_json_val_t root;
   bool ok = false;
-  if (femu_json_parse(femu_slice_from_bytes((const uint8_t *)expanded, expanded_len), &arena, &root) != FEMU_JSON_OK) {
-    ea_set_err(err, err_cap, "Eventarc trigger body is not JSON.");
+  femu_json_err_t pst = femu_json_parse_preserve_number_kinds(
+      femu_slice_from_bytes((const uint8_t *)expanded, expanded_len), &arena, &root);
+  if (pst != FEMU_JSON_OK) {
+    ea_set_err(err, err_cap, pst == FEMU_JSON_ERR_OOM ? "out of memory" : "Eventarc trigger body is not JSON.");
     goto cleanup;
   }
   const femu_json_val_t *et = (root.kind == FEMU_JSON_OBJECT)
@@ -506,25 +506,15 @@ bool femu_ea_parse_trigger(const char *project, const char *trigger, const uint8
     }
   }
 
-  const char *raw_et = NULL;
-  size_t raw_et_len = 0U;
-  if (extract_raw_member(expanded, expanded_len, "eventTrigger", &raw_et, &raw_et_len)) {
-    out->event_trigger_json = ea_strdup_n(raw_et, raw_et_len);
-    if (!out->event_trigger_json) {
-      ea_set_err(err, err_cap, "out of memory");
-      goto cleanup;
-    }
-  } else {
-    femu_ea_buf_t b;
-    femu_ea_buf_init(&b, 256U);
-    femu_ea_buf_put_json_val(&b, et);
-    if (b.oom) {
-      femu_ea_buf_free(&b);
-      ea_set_err(err, err_cap, "out of memory");
-      goto cleanup;
-    }
-    out->event_trigger_json = b.buf;
+  femu_ea_buf_t b;
+  femu_ea_buf_init(&b, 256U);
+  femu_ea_buf_put_json_val(&b, et);
+  if (b.oom) {
+    femu_ea_buf_free(&b);
+    ea_set_err(err, err_cap, "out of memory");
+    goto cleanup;
   }
+  out->event_trigger_json = b.buf;
 
   out->event_type = ea_strdup_n((const char *)jevt->u.str_val.ptr, jevt->u.str_val.len);
   size_t dk_len = jevt->u.str_val.len + 1U + raw_ch_len;
@@ -621,173 +611,16 @@ bool femu_ea_registry_register_parsed(femu_ea_registry_t *reg, const char *proje
   return true;
 }
 
-/* Extract the raw JSON value slice for top-level member "eventTrigger" so large integers
- * (> INT64_MAX) and float vs integer distinctions survive lossless comparison in remove_parsed. */
-static bool extract_raw_member(const char *s, size_t n, const char *want, const char **out_ptr, size_t *out_len) {
-  size_t i = 0U;
-  while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
-  if (i >= n || s[i] != '{') return false;
-  i++;
-  size_t wlen = strlen(want);
-  while (i < n) {
-    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
-    if (i >= n || s[i] == '}') return false;
-    if (s[i] != '"') return false;
-    size_t ks = ++i;
-    while (i < n && s[i] != '"') {
-      if (s[i] == '\\') i++;
-      if (i < n) i++;
-    }
-    if (i >= n) return false;
-    size_t ke = i++;
-    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
-    if (i >= n || s[i] != ':') return false;
-    i++;
-    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
-    size_t vs = i;
-    int depth = 0;
-    bool in_str = false;
-    while (i < n) {
-      char c = s[i];
-      if (in_str) {
-        if (c == '\\') i++;
-        else if (c == '"') in_str = false;
-        i++;
-      } else {
-        if (c == '"') { in_str = true; i++; }
-        else if (c == '{' || c == '[') { depth++; i++; }
-        else if (c == '}' || c == ']') {
-          if (depth == 0) break;
-          depth--;
-          i++;
-        } else if (c == ',' && depth == 0) {
-          break;
-        } else {
-          i++;
-        }
-      }
-    }
-    size_t ve = i;
-    while (ve > vs && (s[ve - 1U] == ' ' || s[ve - 1U] == '\t' || s[ve - 1U] == '\r' || s[ve - 1U] == '\n')) ve--;
-    if (ke - ks == wlen && memcmp(s + ks, want, wlen) == 0) {
-      *out_ptr = s + vs;
-      *out_len = ve - vs;
-      return true;
-    }
-    if (i < n && s[i] == ',') i++;
-  }
-  return false;
-}
-
-static bool raw_json_eq(const char *a, size_t alen, const char *b, size_t blen);
-
-static size_t skip_ws(const char *s, size_t n, size_t i) {
-  while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
-  return i;
-}
-
-static size_t skip_val(const char *s, size_t n, size_t i) {
-  i = skip_ws(s, n, i);
-  if (i >= n) return i;
-  if (s[i] == '"') {
-    i++;
-    while (i < n && s[i] != '"') { if (s[i] == '\\') i++; if (i < n) i++; }
-    return i < n ? i + 1U : n;
-  }
-  if (s[i] == '{' || s[i] == '[') {
-    int d = 1;
-    i++;
-    bool in_s = false;
-    while (i < n && d > 0) {
-      if (in_s) { if (s[i] == '\\') i++; else if (s[i] == '"') in_s = false; }
-      else if (s[i] == '"') in_s = true;
-      else if (s[i] == '{' || s[i] == '[') d++;
-      else if (s[i] == '}' || s[i] == ']') d--;
-      i++;
-    }
-    return i;
-  }
-  while (i < n && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
-         s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') i++;
-  return i;
-}
-
-static bool raw_json_eq(const char *a, size_t alen, const char *b, size_t blen) {
-  size_t ia = skip_ws(a, alen, 0U), ib = skip_ws(b, blen, 0U);
-  while (alen > ia && (a[alen - 1U] == ' ' || a[alen - 1U] == '\t' || a[alen - 1U] == '\r' || a[alen - 1U] == '\n')) alen--;
-  while (blen > ib && (b[blen - 1U] == ' ' || b[blen - 1U] == '\t' || b[blen - 1U] == '\r' || b[blen - 1U] == '\n')) blen--;
-  if (ia >= alen || ib >= blen) return ia >= alen && ib >= blen;
-  char ca = a[ia], cb = b[ib];
-  if (ca != cb) {
-    if (!((ca == '-' || (ca >= '0' && ca <= '9')) && (cb == '-' || (cb >= '0' && cb <= '9')))) return false;
-  }
-  if (ca == '{') {
-    size_t pa = skip_ws(a, alen, ia + 1U), pb = skip_ws(b, blen, ib + 1U);
-    size_t ca_cnt = 0U, cb_cnt = 0U;
-    /* Count members in b */
-    size_t tb = pb;
-    while (tb < blen && b[tb] != '}') {
-      tb = skip_val(b, blen, tb);
-      tb = skip_ws(b, blen, tb);
-      if (tb < blen && b[tb] == ':') tb++;
-      tb = skip_val(b, blen, tb);
-      tb = skip_ws(b, blen, tb);
-      cb_cnt++;
-      if (tb < blen && b[tb] == ',') tb = skip_ws(b, blen, tb + 1U);
-    }
-    while (pa < alen && a[pa] != '}') {
-      size_t ks = pa, ke = skip_val(a, alen, pa);
-      pa = skip_ws(a, alen, ke);
-      if (pa >= alen || a[pa] != ':') return false;
-      size_t vs = skip_ws(a, alen, pa + 1U), ve = skip_val(a, alen, vs);
-      ca_cnt++;
-      /* Find matching key in b */
-      bool found = false;
-      size_t sb = pb;
-      while (sb < blen && b[sb] != '}') {
-        size_t bks = sb, bke = skip_val(b, blen, sb);
-        sb = skip_ws(b, blen, bke);
-        if (sb >= blen || b[sb] != ':') return false;
-        size_t bvs = skip_ws(b, blen, sb + 1U), bve = skip_val(b, blen, bvs);
-        if (raw_json_eq(a + ks, ke - ks, b + bks, bke - bks)) {
-          if (!raw_json_eq(a + vs, ve - vs, b + bvs, bve - bvs)) return false;
-          found = true;
-          break;
-        }
-        sb = skip_ws(b, blen, bve);
-        if (sb < blen && b[sb] == ',') sb = skip_ws(b, blen, sb + 1U);
-      }
-      if (!found) return false;
-      pa = skip_ws(a, alen, ve);
-      if (pa < alen && a[pa] == ',') pa = skip_ws(a, alen, pa + 1U);
-    }
-    return ca_cnt == cb_cnt;
-  }
-  if (ca == '[') {
-    size_t pa = skip_ws(a, alen, ia + 1U), pb = skip_ws(b, blen, ib + 1U);
-    while (pa < alen && a[pa] != ']' && pb < blen && b[pb] != ']') {
-      size_t ea = skip_val(a, alen, pa), eb = skip_val(b, blen, pb);
-      if (!raw_json_eq(a + pa, ea - pa, b + pb, eb - pb)) return false;
-      pa = skip_ws(a, alen, ea);
-      pb = skip_ws(b, blen, eb);
-      if (pa < alen && a[pa] == ',') pa = skip_ws(a, alen, pa + 1U);
-      if (pb < blen && b[pb] == ',') pb = skip_ws(b, blen, pb + 1U);
-    }
-    return pa < alen && a[pa] == ']' && pb < blen && b[pb] == ']';
-  }
-  if (ca == '"') {
-    femu_arena_t ar;
-    if (!femu_arena_init(&ar, 512U)) return (alen - ia == blen - ib) && memcmp(a + ia, b + ib, alen - ia) == 0;
-    femu_json_val_t va, vb;
-    bool eq = (femu_json_parse(femu_slice_from_bytes((const uint8_t *)(a + ia), alen - ia), &ar, &va) == FEMU_JSON_OK &&
-               femu_json_parse(femu_slice_from_bytes((const uint8_t *)(b + ib), blen - ib), &ar, &vb) == FEMU_JSON_OK &&
-               va.kind == FEMU_JSON_STRING && vb.kind == FEMU_JSON_STRING &&
-               femu_slice_eq(va.u.str_val, vb.u.str_val));
-    femu_arena_destroy(&ar);
-    return eq;
-  }
-  /* Numbers, booleans, null: exact token comparison preserves int vs float and u64 precision. */
-  return (alen - ia == blen - ib) && memcmp(a + ia, b + ib, alen - ia) == 0;
+static bool ea_json_eq_str(const char *a, const char *b) {
+  if (strcmp(a, b) == 0) return true;
+  femu_arena_t ar;
+  if (!femu_arena_init(&ar, 4096U)) return false;
+  femu_json_val_t va, vb;
+  bool eq = (femu_json_parse_preserve_number_kinds(femu_slice_from_cstr(a), &ar, &va) == FEMU_JSON_OK &&
+             femu_json_parse_preserve_number_kinds(femu_slice_from_cstr(b), &ar, &vb) == FEMU_JSON_OK &&
+             femu_json_value_eq(&va, &vb));
+  femu_arena_destroy(&ar);
+  return eq;
 }
 
 bool femu_ea_registry_remove_parsed(femu_ea_registry_t *reg, const char *project, const char *trigger,
@@ -797,8 +630,7 @@ bool femu_ea_registry_remove_parsed(femu_ea_registry_t *reg, const char *project
     if (strcmp(e->match_key, parsed->match_key) == 0 &&
         strcmp(e->project_id, project) == 0 &&
         strcmp(e->trigger_name, trigger) == 0 &&
-        raw_json_eq(e->event_trigger_json, strlen(e->event_trigger_json),
-                    parsed->event_trigger_json, strlen(parsed->event_trigger_json))) {
+        ea_json_eq_str(e->event_trigger_json, parsed->event_trigger_json)) {
       reg->retained_bytes -= e->retained_bytes;
       ea_entry_free(e);
       if (i + 1U < reg->count) {
@@ -934,7 +766,7 @@ static const femu_ea_kv_t *ea_kv_find(const femu_ea_kv_t *attrs, size_t n, const
 }
 
 bool femu_ea_registry_match(const femu_ea_registry_t *reg, const char *channel, const char *event_type,
-                            const femu_ea_kv_t *attrs, size_t attr_count, size_t limit,
+                            size_t event_type_len, const femu_ea_kv_t *attrs, size_t attr_count, size_t limit,
                             const char ***out_fns, size_t *out_count, bool *limit_exceeded) {
   *out_fns = NULL;
   *out_count = 0U;
@@ -946,7 +778,9 @@ bool femu_ea_registry_match(const femu_ea_registry_t *reg, const char *channel, 
   for (size_t i = 0U; i < reg->count; i++) {
     const femu_ea_reg_entry_t *e = &reg->entries[i];
     if (!e->function_name) continue;
-    if (strcmp(e->event_type, event_type) != 0 || strcmp(e->match_channel, channel) != 0) continue;
+    size_t et_len = strlen(e->event_type);
+    if (et_len != event_type_len || (et_len > 0U && memcmp(e->event_type, event_type, et_len) != 0) ||
+        strcmp(e->match_channel, channel) != 0) continue;
     bool all_match = true;
     for (size_t f = 0U; f < e->filter_count; f++) {
       const femu_ea_kv_t *actual = ea_kv_find(attrs, attr_count, e->filters[f].key, e->filters[f].key_len);
@@ -1038,8 +872,14 @@ bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_publishe
   bool ok = false;
 
   if (is_json_ct) {
-    if (femu_json_parse(td, &arena, &parsed_data) != FEMU_JSON_OK) {
-      ea_set_err(err, err_cap, "CloudEvent textData is not JSON");
+    femu_json_err_t dst = femu_json_parse_preserve_number_kinds(td, &arena, &parsed_data);
+    if (dst != FEMU_JSON_OK) {
+      if (dst == FEMU_JSON_ERR_OOM) {
+        if (oom) *oom = true;
+        ea_set_err(err, err_cap, "out of memory");
+      } else {
+        ea_set_err(err, err_cap, "CloudEvent textData is not JSON");
+      }
       goto cleanup;
     }
   } else if (!is_plain_ct) {
@@ -1053,6 +893,7 @@ bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_publishe
     ea_set_err(err, err_cap, "out of memory");
     goto cleanup;
   }
+  out->event_type_len = req_vals[1].len;
   if (strict && is_json_ct) {
     out->raw_data = ea_strdup_n((const char *)td.ptr, td.len);
     if (!out->raw_data) {
@@ -1195,6 +1036,7 @@ bool femu_ea_accept_verbatim(const femu_json_val_t *event, femu_ea_published_eve
     if (oom) *oom = true;
     return ea_set_err(err, err_cap, "out of memory");
   }
+  out->event_type_len = jt->u.str_val.len;
 
   const femu_json_val_t *extra = femu_json_object_get(event, femu_slice_from_cstr("attributes"));
   if (extra && extra->kind == FEMU_JSON_OBJECT) {

@@ -46,6 +46,7 @@ typedef struct {
 
 typedef struct {
   char *event_type;
+  size_t event_type_len;
   femu_ea_kv_t *attrs;
   size_t attr_count;
   size_t attr_cap;
@@ -135,7 +136,7 @@ bool femu_ea_registry_declared_channels_in(const femu_ea_registry_t *reg, const 
 /* Match registered functions for (channel, event_type, attributes).
  * Returns false with *limit_exceeded=true if limit is exceeded. Caller frees *out_fns array (strings are borrowed). */
 bool femu_ea_registry_match(const femu_ea_registry_t *reg, const char *channel, const char *event_type,
-                            const femu_ea_kv_t *attrs, size_t attr_count, size_t limit,
+                            size_t event_type_len, const femu_ea_kv_t *attrs, size_t attr_count, size_t limit,
                             const char ***out_fns, size_t *out_count, bool *limit_exceeded);
 
 bool femu_ea_missing_type(const femu_json_val_t *event);

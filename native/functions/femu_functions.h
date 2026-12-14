@@ -440,8 +440,9 @@ typedef struct {
   uint32_t attempt;
   uint64_t created_ms;
   uint64_t next_due_ms;
-  const char *causal_event_type; /* Static CloudEvent type supplied by the producer. */
+  char causal_event_type[257]; /* Owned CloudEvent type supplied by the producer (empty if none). */
   femu_i128_t causal_at;
+  size_t eventarc_retained_bytes; /* Exact Rust-parity byte charge while active in the outbox. */
   bool task_dispatch;
   char task_region[64];
   uint32_t task_queue_index;

@@ -455,10 +455,11 @@ static bool valid_channel_id(const char *id, size_t len) {
   return true;
 }
 
-static void adopt_declared(const femu_ea_strict_world_t *w, const char *name) {
+static bool adopt_declared(const femu_ea_strict_world_t *w, const char *name) {
   if (w->registry && femu_ea_registry_declares_channel(w->registry, name)) {
-    femu_ea_channels_declare(w->channels, name, w->now_ns);
+    return femu_ea_channels_declare(w->channels, name, w->now_ns);
   }
+  return true;
 }
 
 /* --- Wire size & strict publish validation --- */
@@ -986,7 +987,12 @@ static bool validate_strict_events(const ea_source_event_t *evs, size_t n, femu_
     }
     if (e->data_kind == EA_DATA_TEXT) {
       femu_json_val_t tmp;
-      if (femu_json_parse(e->text_data, arena, &tmp) != FEMU_JSON_OK) {
+      femu_json_err_t dst = femu_json_parse_preserve_number_kinds(e->text_data, arena, &tmp);
+      if (dst == FEMU_JSON_ERR_OOM) {
+        femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
+        return false;
+      }
+      if (dst != FEMU_JSON_OK) {
         vfields[vcount] = at;
         vdescs[vcount] = "Provided CloudEvent data is not a valid json object.";
         vcount++;
@@ -1026,8 +1032,14 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
     return;
   }
   femu_json_val_t doc;
-  if (femu_json_parse(femu_slice_from_bytes(input->body, input->body_len), &arena, &doc) != FEMU_JSON_OK ||
-      doc.kind != FEMU_JSON_OBJECT) {
+  femu_json_err_t pst = femu_json_parse_preserve_number_kinds(
+      femu_slice_from_bytes(input->body, input->body_len), &arena, &doc);
+  if (pst == FEMU_JSON_ERR_OOM) {
+    femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
+    femu_arena_destroy(&arena);
+    return;
+  }
+  if (pst != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) {
     invalid_argument_one(out, "Invalid JSON payload received.", NULL);
     femu_arena_destroy(&arena);
     return;
@@ -1113,7 +1125,11 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
     return;
   }
 
-  adopt_declared(world, cname);
+  if (!adopt_declared(world, cname)) {
+    femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
+    femu_arena_destroy(&arena);
+    return;
+  }
   femu_ea_lookup_t ch = femu_ea_channels_lookup(world->channels, cname, world->now_ns);
   if (ch.kind != FEMU_EA_LOOKUP_READY) {
     femu_ea_strict_failure(404U, "NOT_FOUND", "Associated channel does not exist.", out);
@@ -1341,8 +1357,14 @@ static void handle_create_channel(const femu_ea_strict_input_t *input, const fem
     return;
   }
   femu_json_val_t doc;
-  if (femu_json_parse(femu_slice_from_bytes(input->body, input->body_len), &arena, &doc) != FEMU_JSON_OK ||
-      doc.kind != FEMU_JSON_OBJECT) {
+  femu_json_err_t pst = femu_json_parse_preserve_number_kinds(
+      femu_slice_from_bytes(input->body, input->body_len), &arena, &doc);
+  if (pst == FEMU_JSON_ERR_OOM) {
+    femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
+    femu_arena_destroy(&arena);
+    return;
+  }
+  if (pst != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) {
     invalid_argument_one(out, "Invalid JSON payload received.", NULL);
     femu_arena_destroy(&arena);
     return;
@@ -1395,7 +1417,10 @@ static void handle_create_channel(const femu_ea_strict_input_t *input, const fem
   char name[512];
   snprintf(name, sizeof(name), "projects/%s/locations/%s/channels/%.*s",
            input->route->project, input->route->location, (int)cid_len, cid);
-  adopt_declared(world, name);
+  if (!adopt_declared(world, name)) {
+    femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
+    return;
+  }
   char op_name[512];
   if (!femu_ea_channels_create(world->channels, name, world->now_ns, op_name, sizeof(op_name))) {
     error_already_exists(out, name);
@@ -1467,7 +1492,10 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
       snprintf(name, sizeof(name), "projects/%s/locations/%s/channels/%s", r->project, r->location, r->channel);
       snprintf(canonical, sizeof(canonical), "projects/%s/locations/%s/channels/%s",
                world->project, r->location, r->channel);
-      adopt_declared(world, canonical);
+      if (!adopt_declared(world, canonical)) {
+        femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
+        return;
+      }
       femu_ea_lookup_t lk = femu_ea_channels_lookup(world->channels, canonical, world->now_ns);
       if (lk.kind == FEMU_EA_LOOKUP_ABSENT) {
         error_resource_not_found(out, name);

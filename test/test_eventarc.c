@@ -35,10 +35,16 @@ static void test_routes_and_registry(void) {
   const char **fns = NULL;
   size_t fcount = 0U;
   bool lim = false;
-  assert(femu_ea_registry_match(&reg, "projects/demo-p/locations/us-central1/channels/ch1", "com.ex.ev",
+  assert(femu_ea_registry_match(&reg, "projects/demo-p/locations/us-central1/channels/ch1", "com.ex.ev", 9U,
                                 attrs, 1U, 10U, &fns, &fcount, &lim));
   assert(fcount == 1U && strcmp(fns[0], "fn1") == 0);
   free(fns);
+
+  /* Embedded NUL in event_type must not truncate and match "com.ex.ev". */
+  const char nul_et[12] = "com.ex.ev\0x";
+  assert(femu_ea_registry_match(&reg, "projects/demo-p/locations/us-central1/channels/ch1", nul_et, 11U,
+                                attrs, 1U, 10U, &fns, &fcount, &lim));
+  assert(fcount == 0U && fns == NULL);
 
   char *json = NULL;
   size_t jlen = 0U;
@@ -50,6 +56,35 @@ static void test_routes_and_registry(void) {
   assert(femu_ea_registry_remove_parsed(&reg, "demo-p", "us-central1-fn1-0", &parsed, err, sizeof(err)));
   femu_ea_parsed_trigger_free(&parsed);
   assert(!femu_ea_registry_declares_channel(&reg, "projects/demo-p/locations/us-central1/channels/ch1"));
+
+  /* Lossless JSON value equality in remove_parsed: 1.0 == 1e0, 1 != 1.0, unicode key, dup key last-wins, u64 precision. */
+  const char *reg_num =
+      "{\"eventTrigger\":{\"eventType\":\"com.ex.num\",\"channel\":\"projects/${PROJECT_ID}/locations/us-central1/channels/ch2\","
+      "\"f\":1.0,\"i\":1,\"big\":9223372036854775808}}";
+  assert(femu_ea_parse_trigger("demo-p", "t-num", (const uint8_t *)reg_num, strlen(reg_num), &parsed, err, sizeof(err)));
+  assert(femu_ea_registry_register_parsed(&reg, "demo-p", "t-num", &parsed, "fn_num", err, sizeof(err)));
+
+  const char *diff_int_float =
+      "{\"eventTrigger\":{\"eventType\":\"com.ex.num\",\"channel\":\"projects/${PROJECT_ID}/locations/us-central1/channels/ch2\","
+      "\"f\":1,\"i\":1,\"big\":9223372036854775808}}";
+  assert(femu_ea_parse_trigger("demo-p", "t-num", (const uint8_t *)diff_int_float, strlen(diff_int_float), &parsed, err, sizeof(err)));
+  assert(!femu_ea_registry_remove_parsed(&reg, "demo-p", "t-num", &parsed, err, sizeof(err)));
+  femu_ea_parsed_trigger_free(&parsed);
+
+  const char *diff_u64 =
+      "{\"eventTrigger\":{\"eventType\":\"com.ex.num\",\"channel\":\"projects/${PROJECT_ID}/locations/us-central1/channels/ch2\","
+      "\"f\":1.0,\"i\":1,\"big\":9223372036854775809}}";
+  assert(femu_ea_parse_trigger("demo-p", "t-num", (const uint8_t *)diff_u64, strlen(diff_u64), &parsed, err, sizeof(err)));
+  assert(!femu_ea_registry_remove_parsed(&reg, "demo-p", "t-num", &parsed, err, sizeof(err)));
+  femu_ea_parsed_trigger_free(&parsed);
+
+  const char *equiv_rm =
+      "{\"event\\u0054rigger\":{\"big\":9223372036854775808,\"i\":99,\"i\":1,\"f\":1e0,"
+      "\"channel\":\"projects/${PROJECT_ID}/locations/us-central1/channels/ch2\",\"eventType\":\"com.ex.num\"}}";
+  assert(femu_ea_parse_trigger("demo-p", "t-num", (const uint8_t *)equiv_rm, strlen(equiv_rm), &parsed, err, sizeof(err)));
+  assert(femu_ea_registry_remove_parsed(&reg, "demo-p", "t-num", &parsed, err, sizeof(err)));
+  femu_ea_parsed_trigger_free(&parsed);
+
   femu_ea_registry_destroy(&reg);
 }
 

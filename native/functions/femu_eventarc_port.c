@@ -335,7 +335,7 @@ static femu_product_verdict_t handle_strict(femu_server_t *srv, femu_ea_port_ctx
   bool convert_oom = false;
   for (size_t i = 0U; i < outcome.event_count; i++) {
     femu_json_val_t ev_val;
-    if (femu_json_parse(femu_slice_from_cstr(outcome.events_json[i]), &arena, &ev_val) != FEMU_JSON_OK) {
+    if (femu_json_parse_preserve_number_kinds(femu_slice_from_cstr(outcome.events_json[i]), &arena, &ev_val) != FEMU_JSON_OK) {
       convert_oom = true;
       break;
     }
@@ -389,7 +389,13 @@ static femu_product_verdict_t handle_emulator_publish(femu_server_t *srv, femu_e
                         NULL, NULL, is_google, origin);
   }
   femu_json_val_t doc;
-  if (femu_json_parse(req->body, &arena, &doc) != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) {
+  femu_json_err_t pst = femu_json_parse_preserve_number_kinds(req->body, &arena, &doc);
+  if (pst == FEMU_JSON_ERR_OOM) {
+    femu_arena_destroy(&arena);
+    return reply_simple(srv, conn, req, 500U, "text/plain; charset=utf-8", "Internal Server Error", 21U,
+                        NULL, NULL, is_google, origin);
+  }
+  if (pst != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) {
     femu_arena_destroy(&arena);
     return reply_simple(srv, conn, req, 400U, "text/plain; charset=utf-8", "Bad Request", 11U,
                         NULL, NULL, is_google, origin);
