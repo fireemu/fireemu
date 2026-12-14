@@ -44,7 +44,70 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   CHECK(femu_json_parse(femu_slice_from_cstr(matching), &arena, &entries) == FEMU_JSON_OK);
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", search, &body) == 200U);
   CHECK(fsc_has(body, "/book/a"));
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/book/b", "", "owner", "{\"fields\":{\"title\":{\"stringValue\":\"ＣＯＦＦÉＥ:coffee Straße 東京\"}}}", &body) == 200U);
+  const char *ranked = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/book\"}]},{\"name\":\"search\",\"options\":{\"query\":{\"functionValue\":{\"name\":\"document_matches\",\"args\":[{\"stringValue\":\"coffee\"}]}},\"add_fields\":{\"mapValue\":{\"fields\":{\"rank\":{\"functionValue\":{\"name\":\"score\"}}}}},\"sort\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"expression\":{\"functionValue\":{\"name\":\"score\"}},\"direction\":{\"stringValue\":\"descending\"}}}}]}},\"limit\":{\"integerValue\":\"1\"}}}]}}}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", ranked, &body) == 200U);
+  CHECK(fsc_has(body, "/book/b") && !fsc_has(body, "/book/a") && fsc_has(body, "\"rank\":{\"doubleValue\":0.75595"));
+  static const struct { const char *query, *hit, *skip; } lexical[] = {
+    {"\"STRASSE 東\"", "/book/b", "/book/a"},
+    {"\"coffee -straße\"", "/book/a", "/book/b"},
+    {"\"\\\"coffee strasse\\\"\"", "/book/b", "/book/a"},
+    {"\"title:\\\"東京\\\"\"", "/book/b", "/book/a"},
+    {"\"cOffÉe\"", "/book/a", "/book/absent"},
+  };
+  for (size_t i = 0; i < sizeof(lexical)/sizeof(*lexical); ++i) {
+    char request[1024];
+    int len = snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/book\"}]},{\"name\":\"search\",\"options\":{\"query\":{\"functionValue\":{\"name\":\"document_matches\",\"args\":[{\"stringValue\":%s}]}}}}]}}}", lexical[i].query);
+    CHECK(len > 0 && (size_t)len < sizeof(request));
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
+    CHECK(fsc_has(body, lexical[i].hit) && !fsc_has(body, lexical[i].skip));
+  }
   svc.fs_text_indexes = NULL;
+
+  const char *scalar_request = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"found\":{\"functionValue\":{\"name\":\"regex_find\",\"args\":[{\"stringValue\":\"id=42\"},{\"stringValue\":\"id=([0-9]+)\"}]}},\"upper\":{\"functionValue\":{\"name\":\"to_upper\",\"args\":[{\"stringValue\":\"Stra\\u00dfe\"}]}},\"last\":{\"functionValue\":{\"name\":\"array_get\",\"args\":[{\"fieldReferenceValue\":\"a\"},{\"integerValue\":\"-1\"}]}},\"keys\":{\"functionValue\":{\"name\":\"map_keys\",\"args\":[{\"fieldReferenceValue\":\"nested\"}]}},\"power\":{\"functionValue\":{\"name\":\"pow\",\"args\":[{\"integerValue\":\"2\"},{\"integerValue\":\"3\"}]}},\"epoch\":{\"functionValue\":{\"name\":\"timestamp_to_unix_millis\",\"args\":[{\"functionValue\":{\"name\":\"unix_micros_to_timestamp\",\"args\":[{\"integerValue\":\"-1\"}]}}]}},\"hour\":{\"functionValue\":{\"name\":\"timestamp_extract\",\"args\":[{\"functionValue\":{\"name\":\"unix_seconds_to_timestamp\",\"args\":[{\"integerValue\":\"1719835200\"}]}},{\"stringValue\":\"hour\"},{\"stringValue\":\"America/New_York\"}]}},\"day\":{\"functionValue\":{\"name\":\"timestamp_trunc\",\"args\":[{\"functionValue\":{\"name\":\"unix_seconds_to_timestamp\",\"args\":[{\"integerValue\":\"0\"}]}},{\"stringValue\":\"day\"},{\"stringValue\":\"Asia/Tokyo\"}]}}}}}]}]}}}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", scalar_request, &body) == 200U);
+  CHECK(fsc_has(body, "\"found\":{\"stringValue\":\"42\"}"));
+  CHECK(fsc_has(body, "\"upper\":{\"stringValue\":\"STRASSE\"}"));
+  CHECK(fsc_has(body, "\"last\":{\"integerValue\":\"5\"}"));
+  CHECK(fsc_has(body, "\"keys\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"x\"}]}}"));
+  CHECK(fsc_has(body, "\"epoch\":{\"integerValue\":\"-1\"}"));
+  CHECK(fsc_has(body, "\"hour\":{\"integerValue\":\"8\"}"));
+  CHECK(fsc_has(body, "\"day\":{\"timestampValue\":\"1969-12-31T15:00:00Z\"}"));
+  CHECK(fsc_has(body, "\"power\":{\"doubleValue\":8"));
+  /* CRC scan order is b, a. The earlier zero-size request consumed seed zero. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"doubleValue\":0.5},{\"stringValue\":\"percent\"}]}]}}}", &body) == 200U);
+  CHECK(fsc_has(body, "/pipe/b") && !fsc_has(body, "/pipe/a"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"integerValue\":\"1\"},{\"stringValue\":\"documents\"}]}]}}}", &body) == 200U);
+  CHECK(fsc_has(body, "/pipe/a") && !fsc_has(body, "/pipe/b"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"integerValue\":\"1\"},{\"stringValue\":\"documents\"}]}]}}}", &body) == 200U);
+  CHECK(fsc_has(body, "/pipe/a") && !fsc_has(body, "/pipe/b"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"integerValue\":\"1\"},{\"stringValue\":\"documents\"}]}]}}}", &body) == 200U);
+  CHECK(fsc_has(body, "/pipe/b") && !fsc_has(body, "/pipe/a"));
+
+  const char *collections = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"joined\":{\"functionValue\":{\"name\":\"join\",\"args\":[{\"functionValue\":{\"name\":\"split\",\"args\":[{\"stringValue\":\"a,b,c\"},{\"stringValue\":\",\"}]}},{\"stringValue\":\"-\"}]}},\"slice\":{\"functionValue\":{\"name\":\"array_slice\",\"args\":[{\"fieldReferenceValue\":\"a\"},{\"integerValue\":\"-1\"}]}},\"literal\":{\"functionValue\":{\"name\":\"map_get\",\"args\":[{\"functionValue\":{\"name\":\"map_set\",\"args\":[{\"fieldReferenceValue\":\"nested\"},{\"stringValue\":\"k.x\"},{\"integerValue\":\"42\"}]}},{\"stringValue\":\"k.x\"}]}},\"replaced\":{\"functionValue\":{\"name\":\"string_replace_all\",\"args\":[{\"stringValue\":\"abcabc\"},{\"stringValue\":\"bc\"},{\"stringValue\":\"x\"}]}},\"digits\":{\"functionValue\":{\"name\":\"regex_find_all\",\"args\":[{\"stringValue\":\"a1b2\"},{\"stringValue\":\"[0-9]\"}]}}}}}]}]}}}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", collections, &body) == 200U);
+  CHECK(fsc_has(body, "\"joined\":{\"stringValue\":\"a-b-c\"}"));
+  CHECK(fsc_has(body, "\"slice\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"5\"}]}}"));
+  CHECK(fsc_has(body, "\"literal\":{\"integerValue\":\"42\"}"));
+  CHECK(fsc_has(body, "\"replaced\":{\"stringValue\":\"axax\"}"));
+  CHECK(fsc_has(body, "\"digits\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"1\"},{\"stringValue\":\"2\"}]}}"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"integerValue\":\"2\"},{\"stringValue\":\"percent\"}]}]}}}", &body) == 400U);
+  CHECK(fsc_has(body, "between 0.0 and 1.0"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"regex_find\",\"args\":[{\"stringValue\":\"ab\"},{\"stringValue\":\"(a)(b)\"}]}}}}}]}]}}}", &body) == 400U);
+  CHECK(fsc_has(body, "At most one capture group"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"timestamp_extract\",\"args\":[{\"functionValue\":{\"name\":\"unix_seconds_to_timestamp\",\"args\":[{\"integerValue\":\"0\"}]}},{\"stringValue\":\"day\"},{\"stringValue\":\"Not/AZone\"}]}}}}}]}]}}}", &body) == 400U);
+  CHECK(fsc_has(body, "given an invalid timezone"));
+
+  const char *callbacks = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"mapped\":{\"functionValue\":{\"name\":\"array_transform\",\"args\":[{\"fieldReferenceValue\":\"a\"},{\"stringValue\":\"x\"},{\"functionValue\":{\"name\":\"add\",\"args\":[{\"variableReferenceValue\":\"x\"},{\"integerValue\":\"1\"}]}}]}},\"recovery\":{\"functionValue\":{\"name\":\"if_error\",\"args\":[{\"functionValue\":{\"name\":\"sqrt\",\"args\":[{\"integerValue\":\"-1\"}]}},{\"integerValue\":\"42\"}]}},\"rounded\":{\"functionValue\":{\"name\":\"round\",\"args\":[{\"integerValue\":\"155\"},{\"integerValue\":\"-1\"}]}},\"trimmed\":{\"functionValue\":{\"name\":\"trim\",\"args\":[{\"stringValue\":\"　text \"}]}},\"numeric\":{\"functionValue\":{\"name\":\"is_type\",\"args\":[{\"fieldReferenceValue\":\"v\"},{\"stringValue\":\"number\"}]}},\"largest\":{\"functionValue\":{\"name\":\"maximum_n\",\"args\":[{\"fieldReferenceValue\":\"a\"},{\"integerValue\":\"1\"}]}},\"ref\":{\"functionValue\":{\"name\":\"collection_id\",\"args\":[{\"fieldReferenceValue\":\"__name__\"}]}},\"distance\":{\"functionValue\":{\"name\":\"dot_product\",\"args\":[{\"fieldReferenceValue\":\"vec\"},{\"fieldReferenceValue\":\"vec\"}]}}}}}]}]}}}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", callbacks, &body) == 200U);
+  CHECK(fsc_has(body, "\"mapped\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"5\"},{\"integerValue\":\"6\"}]}}"));
+  CHECK(fsc_has(body, "\"recovery\":{\"integerValue\":\"42\"}"));
+  CHECK(fsc_has(body, "\"rounded\":{\"integerValue\":\"160\"}"));
+  CHECK(fsc_has(body, "\"trimmed\":{\"stringValue\":\"text\"}"));
+  CHECK(fsc_has(body, "\"numeric\":{\"booleanValue\":true}"));
+  CHECK(fsc_has(body, "\"largest\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"5\"}]}}"));
+  CHECK(fsc_has(body, "\"ref\":{\"stringValue\":\"pipe\"}"));
+  CHECK(fsc_has(body, "\"distance\":{\"doubleValue\":1"));
 
   const char *expressions = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"quotient\":{\"functionValue\":{\"name\":\"divide\",\"args\":[{\"integerValue\":\"7\"},{\"fieldReferenceValue\":\"v\"}]}},\"modulo\":{\"functionValue\":{\"name\":\"mod\",\"args\":[{\"integerValue\":\"7\"},{\"fieldReferenceValue\":\"v\"}]}},\"absent\":{\"functionValue\":{\"name\":\"equal\",\"args\":[{\"fieldReferenceValue\":\"noSuch\"},{\"fieldReferenceValue\":\"missing\"}]}},\"incomparable\":{\"functionValue\":{\"name\":\"greater_than\",\"args\":[{\"stringValue\":\"x\"},{\"integerValue\":\"1\"}]}},\"choice\":{\"functionValue\":{\"name\":\"conditional\",\"args\":[{\"functionValue\":{\"name\":\"regex_contains\",\"args\":[{\"stringValue\":\"abc\"},{\"stringValue\":\"b\"}]}},{\"integerValue\":\"9\"},{\"integerValue\":\"0\"}]}},\"nested\":{\"functionValue\":{\"name\":\"map_get\",\"args\":[{\"fieldReferenceValue\":\"nested\"},{\"stringValue\":\"x\"}]}},\"length\":{\"functionValue\":{\"name\":\"array_length\",\"args\":[{\"fieldReferenceValue\":\"a\"}]}},\"time\":{\"functionValue\":{\"name\":\"timestamp_to_unix_seconds\",\"args\":[{\"functionValue\":{\"name\":\"unix_seconds_to_timestamp\",\"args\":[{\"integerValue\":\"123\"}]}}]}}}}}]}]}}}";
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", expressions, &body) == 200U);

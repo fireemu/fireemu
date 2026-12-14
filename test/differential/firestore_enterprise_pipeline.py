@@ -28,6 +28,16 @@ def case(binary, profile):
         ready = pathlib.Path(d)/'ready'
         config = pathlib.Path(d)/'config.json'
         config.write_text(json.dumps({'schemaVersion':1,'profile':profile,'daemon':{'clockStart':'2026-08-29T12:01:00Z'},'firestore':{'edition':'enterprise','apiMode':'native'}}))
+        if cli_args.transform_only:
+            catalog = pathlib.Path(d) / "indexes.json"
+            spec = {"indexType": "TOKENIZED", "matchType": "MATCH_GLOBALLY"}
+            field = {"fieldPath": "title", "searchConfig": {"textSpec": {"indexSpecs": [spec]}}}
+            index = {"name": "projects/demo-pipeline/databases/(default)/collectionGroups/items/indexes/words",
+                     "queryScope": "COLLECTION", "fields": [field]}
+            catalog.write_text(json.dumps({"schemaVersion": 1, "indexes": [{"index": index, "xFirebaseTestd": {"state": "READY"}}]}))
+            settings = json.loads(config.read_text())
+            settings["firestore"]["textIndexDefinitionFile"] = str(catalog)
+            config.write_text(json.dumps(settings))
         cmd = [binary,'up','--only','firestore','--project','demo-pipeline','--ready-file',str(ready),'--owner-stdin','--http-port','0','--firestore-port','0','--config',str(config)]
         if binary == BINARIES[0]: cmd += ['--ui-port','0','--hub-port','0','--logging-port','0']
         child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

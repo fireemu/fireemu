@@ -17,6 +17,12 @@ CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generat
 LDFLAGS ?= -lm
 LDFLAGS += -pthread
 LDLIBS += -lz
+# Enterprise lexical analysis and time zone calendars use ICU.
+ICU_PKG = PKG_CONFIG_PATH="/opt/homebrew/opt/icu4c/lib/pkgconfig:/usr/local/opt/icu4c/lib/pkgconfig:$(PKG_CONFIG_PATH)" pkg-config
+ICU_CFLAGS := $(shell $(ICU_PKG) --cflags icu-i18n)
+ICU_LIBS := $(shell $(ICU_PKG) --libs icu-i18n icu-uc)
+CPPFLAGS += $(ICU_CFLAGS)
+LDLIBS += $(ICU_LIBS)
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c

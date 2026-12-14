@@ -37,7 +37,7 @@ def function(name, *args):
 
 def cases(run, collection, patch):
     for name, n in (("a", 2), ("b", 1)):
-        patch(name, dict(v=integer(n), nested=mapping(x=integer(n)), vec=vector(n),
+        patch(name, dict(v=integer(n), title=string("Straße:ＣＡＦÉ 東京" if n == 2 else "cafe cafe"), nested=mapping(x=integer(n)), vec=vector(n),
                          values={"arrayValue": {"values": [integer(n), integer(0)]}}))
     v = field("v")
     limit = stage("limit", integer(1))
@@ -60,6 +60,42 @@ def cases(run, collection, patch):
             steps = ([limit] if before == "one" else []) + [tests[name]] + ([limit] if after == "one" else [])
             result[name, before, after] = run(steps)
     result["search"] = run([stage("search", query=function("document_matches", string("coffee")))])
+    order = mapping(expression=function("score"), direction=string("descending"))
+    for term in ("STRASSE", "cafe", "東", "cafe 東京", 'title:"東京"', '"cafe cafe"', "cafe -STRASSE", "cafe\u0301"):
+        result["search", term] = run([stage("search", query=function("document_matches", string(term)),
+                                           sort={"arrayValue": {"values": [order]}},
+                                           add_fields=mapping(rank=function("score")))])
+    for i in range(4):
+        result["draw", i] = run([stage("sample", integer(1), string("documents"))])
+        result["fraction", i] = run([stage("sample", {"doubleValue": 0.5}, string("percent"))])
+    for size, mode in ((-1, "documents"), (2, "percent")):
+        result["bad-size", mode] = run([stage("sample", integer(size), string(mode))])
+    for mode, size in (("other", integer(1)), ("documents", {"doubleValue": 1.5}), ("percent", string("50"))):
+        result["bad-sample", mode] = run([stage("sample", size, string(mode))])
+    for name, args in (
+        ("minimum", [field("values")]),
+        ("maximum", [v, integer(10)]),
+        ("sum", [field("values")]),
+        ("regex_find", [string("id=42"), string("id=([0-9]+)")]),
+        ("regex_find_all", [string("a1b2"), string("[0-9]")]),
+        ("array_get", [field("values"), integer(-1)]),
+        ("map_keys", [field("nested")]),
+        ("array_transform", [field("values"), string("x"), function("add", {"variableReferenceValue": "x"}, integer(1))]),
+        ("map_get", [function("map", string("a.b"), v), string("a.b")]),
+        ("if_error", [function("sqrt", integer(-1)), integer(42)]),
+        ("coalesce", [field("missing"), v]),
+        ("is_type", [v, string("number")]),
+        ("dot_product", [field("vec"), vector(2)]),
+        ("trim", [string("　text ")]),
+        ("round", [integer(155), integer(-1)]),
+        ("maximum_n", [field("values"), integer(1)]),
+        ("pow", [v, integer(3)]),
+        ("to_upper", [string("Straße")]),
+        ("timestamp_to_unix_millis", [function("unix_micros_to_timestamp", integer(-1))]),
+        ("timestamp_extract", [function("unix_seconds_to_timestamp", integer(1719835200)), string("hour"), string("America/New_York")]),
+        ("timestamp_trunc", [function("unix_seconds_to_timestamp", integer(0)), string("day"), string("Asia/Tokyo")]),
+    ):
+        result["scalar", name] = run([stage("select", mapping(x=function(name, *args)))])
     result["empty"] = run([stage("sample", integer(0), string("documents")), tests["aggregate"]])
     result["chain"] = run([tests["add_fields"], tests["remove_fields"], tests["where"], tests["aggregate"]])
     for n in random.Random(793).sample(range(-100, 100), 8):

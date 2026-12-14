@@ -510,6 +510,10 @@ typedef struct {
    * server was given another. Every product reads its switches here. */
   femu_profile_t profile;
   /* Immutable startup definitions borrowed for the lifetime of the server. */
+  uint64_t fs_sample_requests;
+  uint64_t fs_expression_requests;
+  uint64_t fs_sample_seed;
+  bool fs_sample_seed_set;
   const femu_json_val_t *fs_text_indexes;
 
   /* Storage's note under strict `undeclaredBuckets: "warn"` (reference `daemon.rs` note_undeclared_bucket): where a
