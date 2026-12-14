@@ -7,6 +7,12 @@
 typedef struct {
   femu_arena_t *arena;
   void *source;
+  femu_timestamp_t now;
+  uint64_t daemon_seed;
+  uint64_t *sample_requests;
+  uint64_t *expression_rng;
+  const struct pipeline_binding *binding;
+  const char **detail;
   const femu_json_val_t *indexes;
   femu_slice_t project, database, collection;
   bool production_exact;

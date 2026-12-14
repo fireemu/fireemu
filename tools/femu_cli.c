@@ -2360,6 +2360,8 @@ static int cmd_up(int argc, char **argv) {
     femu_fs_admin_set_deleted_id_cooldown(&srv.services, owned.config.deleted_database_id_cooldown_seconds);
   }
   srv.services.fs_text_indexes = owned.text_indexes;
+  srv.services.fs_sample_seed_set = cfg.has_functions_seed;
+  srv.services.fs_sample_seed = cfg.functions_seed;
   srv.services.auth_log_action_codes_active = srv.services.profile.auth_log_action_codes && !log_quiet;
   srv.services.rules_denial_log_active = srv.services.profile.rules_denial_log && !log_quiet;
   if (owned.has_config) {

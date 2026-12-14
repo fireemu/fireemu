@@ -58,6 +58,19 @@ static bool fs_pg_value_impl(svc_buf_t *out, femu_slice_t pb, unsigned depth, bo
   while (pos < pb.len) {
     if (!grpc_pb_next_field(pb, &pos, &f)) return false;
     if (!fs_pg_supported_value(&f, depth, sort)) {
+      if (f.number == 22U && f.wire_type == 2U)
+        return !found && pos == pb.len && sbuf_puts(out, "{\"variableReferenceValue\":") &&
+               sbuf_put_json_str(out, f.bytes) && sbuf_put_byte(out, '}');
+      if (f.number == 9U && f.wire_type == 2U) {
+        if (found || pos != pb.len || !sbuf_puts(out, "{\"arrayValue\":{\"values\":[")) return false;
+        uint32_t offset = 0;
+        while (offset < f.bytes.len) {
+          grpc_pb_field_t item;
+          if ((offset && !sbuf_put_byte(out, ',')) || !grpc_pb_next_field(f.bytes, &offset, &item) ||
+              item.number != 1U || item.wire_type != 2U || !fs_pg_value_impl(out, item.bytes, depth + 1, false)) return false;
+        }
+        return sbuf_puts(out, "]}}");
+      }
       if ((f.number == 20U || f.number == 21U) && f.wire_type == 2U) {
         if (pos != pb.len || found) return false;
         if (f.number == 20U)

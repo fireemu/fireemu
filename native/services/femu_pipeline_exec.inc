@@ -988,14 +988,22 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   femu_svc_err_t err = fs_pipeline_scan(&source, collection, &docs, &count);
   if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
   bool derived = selection != NULL;
+  uint64_t expression_rng = svc->fs_expression_requests++;
   if (extended) {
+    const char *detail = NULL;
     femu_pipeline_env_t env = {
+      .now = i128_to_ts(now), .daemon_seed = svc->fs_sample_seed_set ? svc->fs_sample_seed : 42,
+      .expression_rng = &expression_rng, .sample_requests = &svc->fs_sample_requests, .detail = &detail,
       .arena = arena, .source = &source, .indexes = svc->fs_text_indexes,
       .project = proj, .database = db, .collection = collection, .production_exact = svc->profile.production_exact,
       .scan = fs_pipeline_scan, .lookup = lookup_field_path, .assign = fs_pipeline_assign,
       .remove = fs_pipeline_remove_field, .sort = fs_pipeline_order_stage, .literal = fs_json_to_value_ex
     };
     err = femu_pipeline_transform(&env, stages, &docs, &count, &derived);
+    if (detail && err == FEMU_SVC_ERR_UNIMPLEMENTED)
+      return fs_pipeline_error(svc, arena, femu_slice_from_cstr(detail), femu_slice_from_cstr(""), true, NULL, status, reason, ct, out);
+    if (detail && err == FEMU_SVC_ERR_INVALID_ARGUMENT)
+      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(detail), femu_slice_from_cstr(""), false, status, reason, ct, out);
     if (err == FEMU_SVC_ERR_FAILED_PRECONDITION) {
       svc->fs_err_detail_code = err;
       svc->fs_err_detail = "FS_TEXT_INDEX: a READY collection text index is required";
