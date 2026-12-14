@@ -1,0 +1,61 @@
+//! Line-oriented oracles for small reference modules. Each input line is one case; the value is the list of answers.
+//!
+//! `time`: `P <hex>` parses RFC 3339 (`ok <nanos> <to_rfc3339|E> <to_rfc3339_protobuf|E>` or
+//! `err <offset> <expected>`); `F <nanos>` formats (`<to_rfc3339|E> <to_rfc3339_protobuf|E>`).
+//! `glob`: `V <hex pattern>` validates (`ok` or `err <message>`); `M <hex pattern> <hex name>` matches (`0` or `1`).
+
+use crate::core_glob::{validate, Glob};
+use crate::core_time::LogicalInstant;
+
+fn unhex(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s == "-" {
+        return Ok(String::new());
+    }
+    let bytes: Result<Vec<u8>, _> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16)).collect();
+    String::from_utf8(bytes.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+fn formats(t: LogicalInstant) -> String {
+    let a = t.to_rfc3339().unwrap_or_else(|_| "E".into());
+    let b = t.to_rfc3339_protobuf().unwrap_or_else(|_| "E".into());
+    format!("{a} {b}")
+}
+
+pub fn run_time(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        if let Some(h) = line.strip_prefix("P ") {
+            out.push(match LogicalInstant::parse_rfc3339(&unhex(h)?) {
+                Ok(t) => format!("ok {} {}", t.as_nanos(), formats(t)),
+                Err(e) => format!("err {} {}", e.offset, e.expected),
+            });
+        } else if let Some(n) = line.strip_prefix("F ") {
+            let nanos: i128 = n.trim().parse().map_err(|e| format!("{e}"))?;
+            out.push(formats(LogicalInstant::from_nanos(nanos)));
+        } else {
+            return Err(format!("bad line {line}"));
+        }
+    }
+    Ok(serde_json::Value::from(out))
+}
+
+pub fn run_glob(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        if let Some(h) = line.strip_prefix("V ") {
+            out.push(match validate(&unhex(h)?) {
+                Ok(()) => "ok".to_string(),
+                Err(m) => format!("err {m}"),
+            });
+        } else if let Some(rest) = line.strip_prefix("M ") {
+            let (p, n) = rest.split_once(' ').ok_or("bad M line")?;
+            out.push(if Glob::new(&unhex(p)?).matches(&unhex(n)?) { "1" } else { "0" }.to_string());
+        } else {
+            return Err(format!("bad line {line}"));
+        }
+    }
+    Ok(serde_json::Value::from(out))
+}

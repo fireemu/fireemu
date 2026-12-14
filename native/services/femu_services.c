@@ -12214,6 +12214,8 @@ static bool rest_list_documents(femu_services_t *svc,
     else (void)sbuf_puts(&message, suffix);
     return fs_reply_list_diagnostic(&message, NULL, out_status, out_reason, out_content_type, out_body);
   }
+  /* The reference reads the parent (noted by the route) before the listing's own checks. */
+  if (s_fs_refused_name.ptr != NULL) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   fs_list_documents_page_t page;
   femu_svc_err_t lerr =
       fs_list_documents(svc, proj, db, parent_rel, col_id, &lreq, auth, admin_bypass, now, arena, &page);
@@ -14746,6 +14748,11 @@ static bool fs_reply_query_parse_refusal(const femu_json_val_t *body,
                                          const char **out_reason,
                                          const char **out_ct,
                                          femu_slice_t *out_body) {
+  /* Production's transcoder refuses a body that is not the request message (a root that is not an object, a
+   * top-level name the message lacks) before any other check. */
+  if (production && fs_reply_transcoder_refusal(body, aggregation, arena, out_status, out_reason, out_ct, out_body)) {
+    return true;
+  }
   /* `explainOptions` other than `{"analyze": <bool>}` is the transcoder's refusal, before any other check. */
   const femu_json_val_t *eo = body->kind == FEMU_JSON_OBJECT ? fs_jget(body, "explainOptions") : NULL;
   if (eo != NULL && eo->kind != FEMU_JSON_NULL &&
@@ -14880,6 +14887,25 @@ static void fs_reply_missing_json_colon(femu_arena_t *arena, femu_slice_t body, 
 
 /* Decode a REST RunQuery request without looking up snapshots or transactions.
  * False means the response already contains the request error. */
+/* A REST parent document `segments[6..end)` with an ID Firestore refuses: notes the full name so the INVALID_ARGUMENT
+ * reply carries production's "invalid parent: segment N: ..." text (`fs_doc_name_refusal`), as the reference's
+ * `parse_parent` does for ListDocuments and RunQuery. */
+static bool fs_note_rest_parent(const femu_rest_path_t *route, size_t end, femu_arena_t *arena) {
+  if (end <= 6U || ((end - 6U) & 1U) != 0U) return false;
+  bool refused = false;
+  for (size_t i = 6U; i < end && !refused; i++) refused = femu_firestore_validate_id(route->segments[i]) != FEMU_PATH_OK;
+  if (!refused) return false;
+  svc_buf_t name;
+  sbuf_init(&name, arena, 128U);
+  for (size_t i = 1U; i < end; i++) {
+    if (i > 1U) (void)sbuf_put_byte(&name, '/');
+    (void)sbuf_put(&name, route->segments[i].ptr, route->segments[i].len);
+  }
+  femu_slice_t full;
+  if (sbuf_finish_arena(&name, &full)) s_fs_refused_name = full;
+  return true;
+}
+
 static bool fs_decode_rest_run_query(femu_services_t *svc,
                                      const femu_rest_path_t *route,
                                      femu_slice_t body,
@@ -14932,6 +14958,11 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
   }
   if (err == FEMU_JSON_OK &&
       fs_reply_query_parse_refusal(out_json, svc->profile.kind == FEMU_PROFILE_STRICT, false, strict_counts != NULL, arena, out_status, out_reason, out_ct, out_body)) {
+    return false;
+  }
+  /* The reference reads the parent before the query. */
+  if (fs_note_rest_parent(route, route->segment_count, arena)) {
+    (void)reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_ct, out_body);
     return false;
   }
   if (query == NULL || !parse_json_structured_query(query, strict_counts != NULL, parent_rel, arena, strict_counts, out_query)) {
@@ -15508,16 +15539,21 @@ static bool fs_reply_path_decode_error(const femu_http1_req_t *req, bool product
   }
   const char *error = NULL;
   size_t preceding = 0U;
+  /* Firestore decodes NUL in an ID like any other byte and refuses it when it validates the name ("identifier
+   * contains a control character"). The splitter stops at the segment that decodes to NUL, so the rest of the route
+   * is completed here, from that segment on; other splitter callers keep their control-byte policy. */
+  bool completing = false;
+  bool complete_ok = *route_error == FEMU_WIRE_ERR_CONTROL_CHAR && custom_method == (route->custom_method.len > 0U);
   for (size_t start = 1U; start < raw.len;) {
     size_t end = start;
     while (end < raw.len && raw.ptr[end] != '/') end++;
     femu_slice_t segment = femu_slice_from_bytes(raw.ptr + start, end - start);
+    femu_slice_t decoded = segment;
     if (memchr(segment.ptr, '%', segment.len)) {
       if (!femu_rtdb_escapes_well_formed(segment.ptr, segment.len)) {
         error = "malformed percent escape in path";
         break;
       }
-      femu_slice_t decoded;
       if (!femu_svc_percent_decode_bytes(segment, false, arena, &decoded)) {
         return reply_svc_err(NULL, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
       }
@@ -15544,20 +15580,22 @@ static bool fs_reply_path_decode_error(const femu_http1_req_t *req, bool product
         error = "encoded '/' in a path segment";
         break;
       }
-      /* Firestore decodes NUL in an ID. Complete just this failed final collection segment
-       * so the body is decoded before CollectionId rejects it; other splitter callers retain
-       * their existing control-byte policy. Previous segments must all have decoded. */
-      if (*route_error == FEMU_WIRE_ERR_CONTROL_CHAR && end == raw.len && !custom_method &&
-          femu_slice_eq(req->method, femu_slice_from_cstr("POST")) && preceding == route->segment_count &&
-          preceding >= 6U && preceding % 2U == 0U && preceding < FEMU_REST_MAX_SEGMENTS &&
-          memchr(decoded.ptr, 0, decoded.len)) {
+      if (complete_ok && !completing && preceding == route->segment_count && memchr(decoded.ptr, 0, decoded.len)) {
+        completing = true;
+      }
+    }
+    if (completing) {
+      if (route->segment_count >= FEMU_REST_MAX_SEGMENTS) {
+        completing = false;
+        complete_ok = false;
+      } else {
         route->segments[route->segment_count++] = decoded;
-        *route_error = FEMU_WIRE_OK;
       }
     }
     preceding++;
     start = end + 1U;
   }
+  if (!error && completing) *route_error = FEMU_WIRE_OK;
   if (!error) return false;
   return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", error, status, reason, ct, out);
 }
@@ -16554,6 +16592,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
 
       if (femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
         /* `ListDocuments` */
+        (void)fs_note_rest_parent(&rp, rp.segment_count - 1U, arena);
         return rest_list_documents(svc, proj, db, parent_rel, col_id, &qp, req->query_raw, &auth, admin_bypass,
                                    database_missing, now, arena, out_status, out_reason, out_content_type, out_body);
       }

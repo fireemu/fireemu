@@ -4,12 +4,15 @@
 //! no file is named) and prints one JSON line per file:
 //! `{"file": <path>, "ok": true, "value": <json>}` or `{"file": <path>, "ok": false, "error": <text>}`.
 
+mod core_glob;
 mod core_json;
 mod core_regex;
 mod core_regex_piece;
+mod core_time;
 mod core_websocket;
 mod hpack_h2;
 mod json_ref;
+mod misc_ref;
 mod regex_ref;
 mod ws_ref;
 mod toml_config;
@@ -20,7 +23,7 @@ use std::io::{BufRead, Write};
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(mode) = args.next() else {
-        eprintln!("usage: conformance-oracle <toml|hpack|json|f64|ws|regex|regex-classes|unicode-tables> [FILE...]");
+        eprintln!("usage: conformance-oracle <toml|hpack|json|f64|ws|regex|regex-classes|time|glob|unicode-tables> [FILE...]");
         std::process::exit(2);
     };
     if mode == "unicode-tables" {
@@ -49,6 +52,8 @@ fn main() {
             "ws" => ws_ref::run(&bytes),
             "regex" => regex_ref::run(&bytes),
             "regex-classes" => regex_ref::run_classes(&bytes),
+            "time" => misc_ref::run_time(&bytes),
+            "glob" => misc_ref::run_glob(&bytes),
             other => {
                 eprintln!("unknown mode {other}");
                 std::process::exit(2);
