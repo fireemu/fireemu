@@ -206,7 +206,7 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 
 # External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
 # paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
-.PHONY: conformance conformance-jwt conformance-tz diff-order-fuzz diff-btree-fuzz conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
+.PHONY: conformance conformance-jwt conformance-tz diff-order-fuzz diff-btree-fuzz conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc conformance-grpc-java
 conformance-oracle:
 	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
 
@@ -238,6 +238,16 @@ build/conformance/grpc-interop: tools/grpc-interop-go/main.go tools/grpc-interop
 conformance-grpc: build/femu_cli build/conformance/grpc-interop
 	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
 	python3 -B test/conformance/grpc_interop.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+
+# The same scenarios with grpc-java (Netty) and the published Firestore Java stubs (tools/grpc-interop-java). Gradle
+# resolves the versions in gradle.lockfile and checks each artifact's SHA-256 (gradle/verification-metadata.xml).
+GRPC_INTEROP_JAVA := build/conformance/grpc-interop-java/install/grpc-interop-java/bin/grpc-interop-java
+$(GRPC_INTEROP_JAVA): tools/grpc-interop-java/src/main/java/fireemu/interop/Main.java tools/grpc-interop-java/build.gradle tools/grpc-interop-java/gradle.lockfile tools/grpc-interop-java/gradle/verification-metadata.xml
+	cd tools/grpc-interop-java && gradle --no-daemon -q installDist
+
+conformance-grpc-java: build/femu_cli $(GRPC_INTEROP_JAVA)
+	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	python3 -B test/conformance/grpc_interop.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" $(GRPC_INTEROP_JAVA)
 
 # Every combination of frame type, target stream state and defect (verification/pict/h2-frame-rules.tsv) against
 # what RFC 9113 allows; needs no reference.
