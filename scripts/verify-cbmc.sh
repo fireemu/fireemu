@@ -395,7 +395,7 @@ harness verification/cbmc/verify_functions_task_manual_state.c proof_functions_t
 harness verification/cbmc/verify_cli_doctor.c proof_cli_doctor 0 "" "--unwind 1 --unsigned-overflow-check"
 harness verification/cbmc/verify_cli_init.c proof_cli_init 0 "" "--unwind 1 --unsigned-overflow-check"
 harness verification/cbmc/verify_listener_selection.c proof_listener_selection 0 "" "--unwind 1 --unsigned-overflow-check"
-harness verification/cbmc/verify_storage_config_port.c proof_storage_config_port 0 "" "--unwind 4 --unsigned-overflow-check"
+harness verification/cbmc/verify_storage_config_port.c proof_storage_config_port 0 "-Inative/pubsub" "--unwind 4 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_targets.c proof_storage_targets 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_copy_generation.c proof_storage_copy_generation 0 "-Inative/pubsub -Inative/ui" "--unwind 20"
 harness verification/cbmc/verify_storage_version_target.c proof_storage_version_target 0 "" "--unsigned-overflow-check"

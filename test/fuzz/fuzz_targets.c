@@ -350,12 +350,19 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   uint8_t *buf = malloc(len > 0U ? len : 1U);
   FUZZ_REQUIRE(buf != NULL);
   if (len > 0U) memcpy(buf, data + 1, len);
-  /* 同じバイト列をハンドシェイクの鍵としても使う（長さの上限と空白の扱い）。 */
+  /* 同じバイト列をハンドシェイクの鍵としても使う。長さは問わず、参照のHeaderValue::to_strが拒む
+   * バイト（タブ以外の制御文字、0x7F、0x80以上）を含むときだけ拒否する。 */
+  bool key_ok = true;
+  for (size_t i = 0U; i < len; i++) {
+    if (buf[i] == 0x7FU || (buf[i] < 0x20U && buf[i] != '\t') || buf[i] >= 0x80U) key_ok = false;
+  }
   char accept[FEMU_WS_ACCEPT_KEY_CHARS + 1U];
-  if (femu_ws_accept_key(femu_slice_from_bytes(buf, len), accept)) {
+  bool accepted = femu_ws_accept_key(femu_slice_from_bytes(buf, len), accept);
+  FUZZ_REQUIRE(accepted == key_ok);
+  if (accepted) {
     FUZZ_REQUIRE(strlen(accept) == FEMU_WS_ACCEPT_KEY_CHARS && accept[27] == '=');
   } else {
-    FUZZ_REQUIRE(len > 256U && accept[0] == '\0');
+    FUZZ_REQUIRE(accept[0] == '\0');
   }
   femu_ws_assembler_t a;
   femu_ws_assembler_init(&a, max);
