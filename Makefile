@@ -271,7 +271,7 @@ conformance-utf8: build/conformance/utf8_driver
 conformance-misc: build/conformance/misc_driver conformance-oracle
 	python3 -B test/conformance/compare_misc.py --count $(or $(MISC_COUNT),20000)
 
-conformance: conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc
+conformance: conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
