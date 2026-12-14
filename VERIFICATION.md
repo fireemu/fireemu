@@ -1330,3 +1330,19 @@ The output order follows `print_banner` and the surrounding daemon startup in th
 | Loaded functions and debug details | A runtime lists manifest names. Debug ends with redacted configuration and product selection. |
 
 CBMC checks the TOTP and service-driven App Check notice predicates over all Boolean inputs in `proof_cli_up_banner`. It does not prove the formatting, runtime inventory, configuration discovery or operating system I/O. Differential tests compare complete stdout including line order, preserving port equality and normalizing temporary directories, wall-clock instants and generated public key IDs. The two missing eager blocking-key notices are pinned in `test/conformance/cli_up_banner_known_differences.json`. This comparison does not cover terminal colors, all discovery warnings, unavailable UI diagnostics or every multi-codebase layout.
+
+### REST JSON errors outside Firestore
+
+Run `python3 test/differential/rest_json_errors.py build/femu_cli "$rust" --sdk "$repo/conformance/node_modules" --count 100 --seed 793 --report responses.json` with the v0.79.3 reference daemon. The PICT table crosses every listed endpoint with every input and both profiles. The random count is per profile. The report stores the JSON input in hex (the metadata part for multipart), status, Content-Type and the complete UTF-8 error text in wire order. A zero status denotes a disconnect. Successful responses are compared by status only because they may contain credentials, timestamps or generated identifiers. Each pinned discrepancy must still occur with both recorded responses. The test reuses connections per service to reduce ephemeral port usage. In a 4,670-case comparison, fresh and pooled connections produced identical reports in 17.04 and 15.90 seconds respectively.
+
+| Entry family | Reference behavior and comparison boundary |
+| --- | --- |
+| Identity Toolkit, securetoken, emulator Auth and App Check | JSON values followed by action-specific field checks. Account errors, RPC errors and token errors use different envelopes. The token probe sends JSON, not form data. |
+| Storage | JSON metadata values, including the first multipart part. Copy and rewrite can ignore invalid optional metadata. Upload protocol and profile determine the error format. |
+| Realtime Database | REST values and rule documents use the database adapter's validation. |
+| Pub/Sub | JSON syntax diagnostics precede resource and message checks. |
+| Functions, Tasks and Eventarc | The Node SDK parses HTTP bodies. The task and event adapters check request fields separately. Hosting rewrites delegate to HTTP functions. |
+| Control and Hub | Control parses JSON before action dispatch. Hub export includes the JSON error position. Discovery GET requests and CLI file imports have no JSON request body. |
+| Remote Config and UI | Template, rollback, fetch, UI action and proxy routes use endpoint-specific JSON checks. A routing rejection does not establish downstream parser coverage. |
+
+The shared diagnostic scanner is handwritten C. PAL proves the bounds and exact EOF and non-EOF results of `femu_serde_peek_position`. The CBMC harness `proof_rest_json_positions` checks bounded position logic on prefixes up to four bytes. Neither establishes full serde compatibility, parser memory safety for arbitrary inputs, HTTP routing correctness or Node SDK behavior. Those remain outside these proofs. The `rest_json` fuzz target exercises the scanner separately from HTTP. Firestore retains its own parser and differential tests.

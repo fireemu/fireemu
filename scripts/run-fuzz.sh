@@ -28,7 +28,7 @@ TARGETS="$TARGETS rtdb_rules_eval"
 TARGETS="$TARGETS fs_webchannel"
 TARGETS="$TARGETS toml"
 TARGETS="$TARGETS h2_conn"
-TARGETS="$TARGETS fs_json_syntax"
+TARGETS="$TARGETS fs_json_syntax rest_json"
 # Makefileの変数を展開済みの値で読む（make -pnは展開前の`$(ICU_CFLAGS)`をそのまま出す）。
 make_value() {
   printf 'femu-print-value:\n\t@printf "%%s\\n" "$(%s)"\n' "$1" | make --no-print-directory -s -f Makefile -f - femu-print-value

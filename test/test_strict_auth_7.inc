@@ -729,7 +729,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_control_routes(void) {
   CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/demo-second/snapshots/s1", auth, NULL, resp, sizeof(resp)), 404U,
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
   CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/default/snapshots/s1:restore", auth, NULL, resp, sizeof(resp)), 404U,
-              "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}"));
+              "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no snapshot \\\"s1\\\"\"}}"));
   s3_ctl(&srv, "DELETE", "/v1/sessions/demo-second/snapshots/s1", auth, NULL, resp, sizeof(resp));
   CHECK(strstr(resp, "HTTP/1.1 200 ") == resp && strstr(resp, "\"deleted\":true,\"limit\":16,\"name\":\"s1\",\"retained\":0") != NULL);
   CHECK(s3_is(s3_ctl(&srv, "DELETE", "/v1/sessions/demo-second/snapshots/s1", auth, NULL, resp, sizeof(resp)), 404U,

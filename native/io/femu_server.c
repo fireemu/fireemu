@@ -3,6 +3,7 @@
 #endif
 #include "femu_http_drain_policy.h"
 #include "femu_control_diagnostics.h"
+#include "femu_serde_json.h"
 #include "femu_server.h"
 #include "femu_ui.h"
 #include "femu_hosting.h"
@@ -675,6 +676,8 @@ static void send_http1_slice(femu_server_t *srv,
                              size_t extra_count,
                              femu_slice_t body,
                              bool keep_alive) {
+  if (c->is_control && c->cors_reply && status >= 400U && content_type != NULL && strcmp(content_type, "application/json") == 0)
+    content_type = "application/json; charset=utf-8";
   if (c->h2_active_rest_stream != NULL) {
     queue_h2_rest_response(srv, c, c->h2_active_rest_stream, status, content_type,
                            extra_headers, extra_count, body);
@@ -934,7 +937,7 @@ static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_
  * the control plane (`--http-port`), which is where `FIREBASE_AUTH_EMULATOR_HOST` clients of its
  * conformance suite connect. The data port keeps serving them too. */
 static bool public_auth_route(femu_slice_t path) {
-  static const char *const kPrefixes[] = {"/identitytoolkit.googleapis.com/", "/securetoken.googleapis.com/"};
+  static const char *const kPrefixes[] = {"/identitytoolkit.googleapis.com/", "/securetoken.googleapis.com/", "/www.googleapis.com/identitytoolkit/v3/relyingparty/"};
   for (size_t i = 0U; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); i++) {
     size_t n = strlen(kPrefixes[i]);
     if (path.len >= n && memcmp(path.ptr, kPrefixes[i], n) == 0) return true;
@@ -1106,7 +1109,7 @@ static bool serve_appcheck_route(femu_server_t *srv, femu_conn_t *c, const femu_
                                   &body)) {
     return false;
   }
-  send_http1_slice(srv, c, status, reason, "application/json", k_no_store, 1U, body, req->keep_alive);
+  send_http1_slice(srv, c, status, reason, "application/json; charset=utf-8", k_no_store, 1U, body, req->keep_alive);
   return true;
 }
 
@@ -1320,6 +1323,10 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
     clock_response(srv, reply, 404U, "Not Found", "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}");
     return;
   }
+  if (jbody.kind != FEMU_JSON_OBJECT && femu_slice_eq(op, femu_slice_from_cstr("resume"))) {
+    clock_response(srv, reply, 400U, "Bad Request", "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : the body must be a JSON object\"}}");
+    return;
+  }
   if (jbody.kind != FEMU_JSON_OBJECT) jbody = (femu_json_val_t){.kind = FEMU_JSON_OBJECT};
   femu_vclock_t trial = srv->clock;
   femu_clock_err_t ce = FEMU_CLOCK_ERR_INVALID_INPUT;
@@ -1428,6 +1435,28 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
   return;
 }
 
+static bool rest_has_prefix(femu_slice_t value, const char *prefix) {
+  size_t len = strlen(prefix);
+  return value.len >= len && memcmp(value.ptr, prefix, len) == 0;
+}
+
+/* The shared HTTP adapter parses a nonempty body before dispatch. Form submissions are Auth-only. */
+static bool reject_rest_json(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req, bool control) {
+  if (req->body.len == 0U) return false;
+  femu_slice_t type = {0};
+  (void)femu_http1_get_header(req, "content-type", &type);
+  if (!control && rest_has_prefix(type, "application/x-www-form-urlencoded")) return false;
+  char diagnostic[FEMU_SERDE_MESSAGE_SIZE];
+  if (femu_serde_json_check(req->body, diagnostic)) return false;
+  bool v2 = rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/v2/") ||
+            rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/admin/v2/");
+  const char *body = v2 ? "{\"error\":{\"code\":400,\"message\":\"Invalid JSON payload received.\",\"status\":\"INVALID_ARGUMENT\"}}"
+                        : "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}";
+  send_http1_slice(srv, c, 400U, "Bad Request", "application/json; charset=utf-8", NULL, 0U,
+                   femu_slice_from_cstr(body), req->keep_alive);
+  return true;
+}
+
 static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
   bool ka = req->keep_alive;
   femu_slice_t m = req->method;
@@ -1524,6 +1553,11 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                     "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : Remote Config injection requires the control capability\"}}", ka);
     return;
   }
+  femu_slice_t request_type = {0};
+  bool json_rules = !femu_slice_eq(p, femu_slice_from_cstr("/v1/rules")) ||
+                    (femu_http1_get_header(req, "content-type", &request_type) && rest_has_prefix(request_type, "application/json"));
+  if (json_rules && (femu_slice_eq(m, femu_slice_from_cstr("POST")) || femu_slice_eq(m, femu_slice_from_cstr("PUT")) ||
+       femu_slice_eq(m, femu_slice_from_cstr("PATCH"))) && reject_rest_json(srv, c, req, true)) return;
   if (femu_slice_eq(m, femu_slice_from_cstr("GET")) &&
       femu_slice_eq(p, femu_slice_from_cstr("/health/live"))) {
     send_http1_json(srv, c, 200U, "OK", "{\"status\":\"ok\"}", ka);
@@ -1683,13 +1717,13 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     if (femu_json_parse(req->body, &srv->scratch_arena, &jroot) != FEMU_JSON_OK ||
         jroot.kind != FEMU_JSON_OBJECT) {
       send_http1_json(srv, c, 400U, "Bad Request",
-                      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
+                      "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : name ([A-Za-z0-9._-], at most 64 characters) is required\"}}", ka);
       return;
     }
     const femu_json_val_t *jname = femu_json_object_get(&jroot, femu_slice_from_cstr("name"));
     if (jname == NULL || jname->kind != FEMU_JSON_STRING) {
       send_http1_json(srv, c, 400U, "Bad Request",
-                      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
+                      "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : name ([A-Za-z0-9._-], at most 64 characters) is required\"}}", ka);
       return;
     }
     const femu_json_val_t *jallow_nq =
@@ -1769,8 +1803,11 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       int sidx = find_store_snap_slot(&srv->store, sname);
       int cidx = find_snap_clock_slot(srv, sname);
       if (sidx < 0 || cidx < 0) {
-        send_http1_json(srv, c, 404U, "Not Found",
-                        "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}", ka);
+        char message[160];
+        /* The validated snapshot alphabet contains no JSON metacharacters. */
+        (void)snprintf(message, sizeof(message), "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no snapshot \\\"%.*s\\\"\"}}",
+                       (int)sname.len, (const char *)sname.ptr);
+        send_http1_json(srv, c, 404U, "Not Found", message, ka);
         return;
       }
       femu_vclock_t next_clock = srv->clock;
@@ -1949,6 +1986,13 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
 
   if (femu_slice_eq(m, femu_slice_from_cstr("PUT")) &&
       femu_slice_eq(p, femu_slice_from_cstr("/v1/rules"))) {
+    femu_json_val_t object;
+    const femu_json_val_t *source = femu_json_parse(req->body, &srv->scratch_arena, &object) == FEMU_JSON_OK
+        ? femu_json_object_get(&object, femu_slice_from_cstr("source")) : NULL;
+    if (json_rules && (source == NULL || source->kind != FEMU_JSON_STRING)) {
+      send_http1_json(srv, c, 400U, "Bad Request", "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : body.source (rules text) is required\"}}", ka);
+      return;
+    }
     uint16_t st_code = 500U;
     const char *st_reason = "Internal Server Error";
     const char *st_ct = "application/json";
@@ -2211,6 +2255,24 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     return;
   }
 
+  /* Legacy Identity Toolkit methods share the v1 account handlers. */
+  femu_http1_req_t legacy;
+  if (rest_has_prefix(req->path_raw, "/www.googleapis.com/identitytoolkit/v3/relyingparty/")) {
+    static const struct { const char *path; const char *target; } aliases[] = {
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/signupNewUser", "/identitytoolkit.googleapis.com/v1/accounts:signUp"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/verifyPassword", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/getAccountInfo", "/identitytoolkit.googleapis.com/v1/accounts:lookup"},
+        {"/www.googleapis.com/identitytoolkit/v3/relyingparty/verifyCustomToken", "/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken"},
+    };
+    for (size_t i = 0U; i < sizeof(aliases) / sizeof(aliases[0]); ++i) {
+      if (femu_slice_eq(req->path_raw, femu_slice_from_cstr(aliases[i].path))) {
+        legacy = *req;
+        legacy.path_raw = femu_slice_from_cstr(aliases[i].target);
+        req = &legacy;
+        break;
+      }
+    }
+  }
   femu_rest_path_t rp;
   memset(&rp, 0, sizeof(rp));
   femu_wire_err_t pe = femu_rest_split_and_decode_path(req->path_raw, &srv->scratch_arena, &rp);
@@ -2320,6 +2382,12 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
       refuse_remote_firestore_change(srv, c, req)) return;
   femu_http1_req_t dispatched_req;
   if (!prepare_data_request(srv, c, req, is_priv_route, &dispatched_req)) return;
+  bool auth_json = rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/") ||
+                   rest_has_prefix(req->path_raw, "/securetoken.googleapis.com/") ||
+                   rest_has_prefix(req->path_raw, "/www.googleapis.com/identitytoolkit/") ||
+                   rest_has_prefix(req->path_raw, "/emulator/v1/projects/");
+  if (auth_json && !srv->auth_disabled && reject_rest_json(srv, c, req, false)) return;
+
 
   {
     femu_server_route_reply_t reply;
@@ -2404,6 +2472,14 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
         extra[extra_cnt].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
         extra[extra_cnt].value = femu_slice_from_cstr(kDataPortExposedHeaders);
         extra_cnt++;
+      }
+      if (auth_json && st_code >= 400U && st_ct != NULL && strcmp(st_ct, "application/json") == 0) {
+        /* The HTTP adapter serializes errors as Value maps in lexicographic key order. */
+        st_ct = "application/json; charset=utf-8";
+        femu_json_val_t error;
+        femu_slice_t sorted;
+        if (femu_json_parse(rbody, &srv->scratch_arena, &error) == FEMU_JSON_OK &&
+            femu_json_write(&error, &srv->scratch_arena, &sorted) == FEMU_JSON_OK) rbody = sorted;
       }
       send_http1_slice(srv, c, st_code, st_reason, st_ct, extra, extra_cnt, rbody, ka);
       if (srv->services.mutation_seq != prev_mut) {

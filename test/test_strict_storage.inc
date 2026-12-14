@@ -1872,6 +1872,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage_recorded_header_names(void) {
 static FEMU_TEST_NOINLINE void test_strict_storage_media_metadata(void) {
   ss_env_t e;
   ss_open(&e, false, SS_ALLOW_ALL);
+  CHECK(ss_owner(&e.w, "POST", "/storage/v1/b", "project=demo-app", "application/json", "") == 400U);
+  CHECK(sp_body_has(&e.w, "metadata JSON: EOF while parsing a value at line 1 column 0"));
   CHECK(ss_owner(&e.w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", "uploadType=media&name=plain.txt", "text/plain",
                  "hello") == 200U);
   ss_wide_t r;

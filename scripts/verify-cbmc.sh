@@ -263,6 +263,7 @@ harness verification/cbmc/verify_utf8_path.c proof_firestore_id_safety 0 "" "--u
 harness verification/cbmc/verify_order_key.c proof_order_key_bounds 0 "" "--unwind 12"
 harness verification/cbmc/verify_json_crypto.c proof_crypto_task_base64 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_json_number_kind.c proof_json_number_kinds_with_options 0 "-DFEMU_SCALAR_SCANS" "--object-bits 12 --unwind 4 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_rest_json.c proof_rest_json_positions 0 "" "--object-bits 12 --unwind 6 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_json_crypto.c proof_json_escape_bounds 0 "" "--object-bits 12 --unwind 4"
 harness verification/cbmc/verify_json_crypto.c proof_json_decimal_append 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_json_number_kind.c proof_json_single_digit_number_kind 0 "-DFEMU_SCALAR_SCANS" "--unwind 4 --drop-unused-functions --slice-formula"

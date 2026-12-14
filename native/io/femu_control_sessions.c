@@ -1403,8 +1403,8 @@ static bool fault_plan_route(femu_server_t *srv, const femu_http1_req_t *req, fe
   }
   femu_fault_plan_t *next = NULL;
   if (slice_is(req->method, "PUT")) {
-    femu_json_val_t body;
-    if (femu_json_parse_preserve_number_kinds(req->body, &srv->scratch_arena, &body) != FEMU_JSON_OK)
+    femu_json_val_t body = {.kind = FEMU_JSON_OBJECT};
+    if (req->body.len != 0U && femu_json_parse_preserve_number_kinds(req->body, &srv->scratch_arena, &body) != FEMU_JSON_OK)
       return route_error(srv, reply, 400U, "INVALID_JSON_PAYLOAD");
     const femu_json_val_t *rules = control_field(&body, "rules");
     if (rules == NULL || rules->kind != FEMU_JSON_ARRAY) return route_error(srv, reply, 400U, "INVALID_ARGUMENT : rules must be an array");
@@ -1738,7 +1738,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
     static const char functions[] = "/functions";
     static const char topics[] = "/pubsub/topics/";
     if ((action_len >= sizeof(functions) - 1U && memcmp(rest.ptr + name_len, functions, sizeof(functions) - 1U) == 0) ||
-        (!is_default && action_len >= sizeof(topics) - 1U && memcmp(rest.ptr + name_len, topics, sizeof(topics) - 1U) == 0)) {
+        (action_len >= sizeof(topics) - 1U && memcmp(rest.ptr + name_len, topics, sizeof(topics) - 1U) == 0)) {
       uint32_t status = femu_control_function_action(is_default, srv->fn_rt != NULL);
       if (status == 400U)
         return route_error(srv, reply, 400U, "FAILED_PRECONDITION : functions and Pub/Sub topics belong to the default session; use /v1/sessions/default/...");

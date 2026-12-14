@@ -104,6 +104,7 @@ verify_kernel() {
 FEMU_SUMMARY_RE='^pal-summary:'
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 
+verify_kernel "femu_serde_position" "native/json/femu_serde_position.h" femu_serde_peek_position
 verify_kernel "femu_stream_initial" "native/io/femu_product_port.c" \
   femu_stream_initial_next femu_stream_initial_trailer femu_stream_initial_fits femu_h2_can_pull femu_write_wait_for_end femu_write_attach_terminal femu_write_poll_buffered_end
 

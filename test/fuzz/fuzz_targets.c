@@ -2701,6 +2701,18 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_REST_JSON)
+#include "femu_serde_json.h"
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  char message[FEMU_SERDE_MESSAGE_SIZE];
+  if (!femu_serde_json_check(femu_slice_from_bytes(data, size), message)) {
+    FUZZ_REQUIRE(memchr(message, 0, sizeof(message)) != NULL);
+    FUZZ_REQUIRE(strstr(message, " at line ") != NULL && strstr(message, " column ") != NULL);
+  }
+  return 0;
+}
+
 #elif defined(FEMU_FUZZ_TARGET_FS_JSON_SYNTAX)
 #include "femu_arena.h"
 #include "femu_fs_json_syntax.h"

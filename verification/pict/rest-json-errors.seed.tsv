@@ -1,0 +1,10 @@
+Endpoint	Input	Profile
+Storage_multipart	Empty	strict
+Storage_firebaseMultipart	Array	emulator
+Storage_copyTo	Broken	strict
+Storage_patch	Broken	emulator
+Storage_start	Trailing	strict
+UI_clock	Broken	emulator
+Auth_lookup	Empty	emulator
+PubSub_publish	Deep	strict
+Database_PATCH	Utf8	emulator

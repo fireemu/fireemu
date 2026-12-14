@@ -172,10 +172,10 @@ static bool fetch_allowed(const femu_http1_req_t *req) {
 }
 
 static void message(femu_ps_buf_t *out, bool error, const char *text) {
-  femu_ps_buf_str(out, error ? "{\"error\":" : "{\"message\":");
+  femu_ps_buf_str(out, error ? "{\n  \"error\": " : "{\n  \"message\": ");
   femu_ps_jv_t value = {.kind = FEMU_PS_JV_STR, .s = femu_slice_from_cstr(text)};
   if (!femu_ps_jv_write(&value, false, FEMU_PS_SCHEMA_MAP, out)) out->failed = true;
-  femu_ps_buf_str(out, "}");
+  femu_ps_buf_str(out, "\n}");
 }
 
 static void export_report(femu_server_t *srv, femu_ps_buf_t *out, femu_hub_omissions_t lost) {

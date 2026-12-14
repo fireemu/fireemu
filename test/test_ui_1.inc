@@ -1424,6 +1424,8 @@ static FEMU_TEST_NOINLINE void test_ui_1_bodies(void) {
   CHECK(ui1_status(g_ui1_resp) == 400U && strstr(ui1_body(g_ui1_resp), "INVALID_JSON_PAYLOAD") != NULL);
   ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default/clock:advance", "nope", UI1_RESP);
   CHECK(ui1_status(g_ui1_resp) == 400U && strstr(ui1_body(g_ui1_resp), "INVALID_JSON_PAYLOAD") != NULL);
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default/clock:advance", "{\n\"x\":}", UI1_RESP);
+  CHECK(strcmp(ui1_body(g_ui1_resp), "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD : expected value at line 2 column 5\"}}") == 0);
   static char big[FEMU_UI_MAX_JSON_BODY_BYTES + 64U];
   memset(big, ' ', sizeof(big) - 1U);
   big[0] = '{';

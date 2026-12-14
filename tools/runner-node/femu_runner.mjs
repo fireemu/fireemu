@@ -1599,6 +1599,26 @@ function constantTimeSecretMatch(headerVal, expectedBuf) {
   return timingSafeEqual(candidate, expectedBuf);
 }
 
+// Use the codebase's Express parser so its strict JSON grammar and development error pages match the SDK.
+function jsonMiddleware(require) {
+  let express;
+  try {
+    express = require("express");
+  } catch {
+    try {
+      express = createRequire(require.resolve("firebase-functions"))("express");
+    } catch {
+      return null;
+    }
+  }
+  return express.json({
+    limit: MAX_HTTP_BODY_BYTES,
+    verify(req, _res, bytes) {
+      req.rawBody = bytes;
+    },
+  });
+}
+
 function readHttpBody(req, maxBytes) {
   return new Promise((resolveBody, rejectBody) => {
     const chunks = [];
@@ -1781,7 +1801,7 @@ function decorateExpressLike(req, res, rawBody) {
   if (rawBody.length === 0) {
     req.body = {};
   } else if (ct.includes("application/json") || ct.includes("+json")) {
-    req.body = JSON.parse(rawBody.toString("utf8"));
+    if (req.body === undefined) req.body = JSON.parse(rawBody.toString("utf8"));
   } else if (ct.includes("application/x-www-form-urlencoded")) {
     const form = {};
     for (const [k, v] of new URLSearchParams(rawBody.toString("utf8")).entries()) {
@@ -2174,8 +2194,19 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
 
     let rawBody;
     try {
-      rawBody = await readHttpBody(req, MAX_HTTP_BODY_BYTES);
+      if (parseJsonBody && /^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] || "")) {
+        await new Promise((resolve, reject) => {
+          parseJsonBody(req, res, (error) => error ? reject(error) : resolve());
+        });
+        rawBody = req.rawBody ?? Buffer.alloc(0);
+      } else {
+        rawBody = await readHttpBody(req, MAX_HTTP_BODY_BYTES);
+      }
     } catch (err) {
+      if (err?.type === "entity.parse.failed") {
+        sendBodyParseFailure(req, res, err);
+        return;
+      }
       if (!res.writableEnded && !res.destroyed) {
         res.statusCode = err?.statusCode === 413 ? 413 : 400;
         res.end(err?.statusCode === 413 ? "Payload Too Large" : "Bad Request");
@@ -2464,6 +2495,7 @@ async function deliverSchedule(fn, { jobName, scheduleTime }) {
 
 // --- Background Event Invocation (`invoke` -> `result`) ---
 let firestoreRequire;
+let parseJsonBody;
 let firestoreCodec;
 
 function eventTimestamp(text) {
@@ -2825,6 +2857,7 @@ async function main() {
   callableSdkInstalled = callableInstrumentation.sdkInstalled;
   const adminAppCheck = await instrumentAdminAppCheck(args.source, adminChannel);
   firestoreRequire = createRequire(join(args.source, "package.json"));
+  parseJsonBody = jsonMiddleware(firestoreRequire);
   const modNs = await loadUserModule(args.source);
   const httpsErrorCtors = await resolveHttpsErrorCtors(args.source);
   const collected = collectFunctions(modNs);

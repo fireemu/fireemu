@@ -1085,6 +1085,14 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   s3_config(&cfg, false, false);
   CHECK(femu_server_init(&srv, &cfg));
   s3_bearer(&srv, auth);
+  const char *broken = "{\n\"x\":}";
+  const char *invalid = "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}";
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/default/reset", auth, broken, resp, sizeof(resp)), 400U, invalid));
+  CHECK(strstr(resp, "Content-Type: application/json; charset=utf-8\r\n") != NULL);
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", NULL, broken, resp, sizeof(resp)), 400U, invalid));
+  CHECK(strstr(resp, "Content-Type: application/json; charset=utf-8\r\n") != NULL);
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start", NULL, broken, resp, sizeof(resp)), 400U,
+              "{\"error\":{\"code\":400,\"message\":\"Invalid JSON payload received.\",\"status\":\"INVALID_ARGUMENT\"}}"));
   static const char k_frozen[] =
       "{\"clock\":{\"backwardsSets\":0,\"clock\":\"2023-11-14T23:03:20.123456789Z\",\"running\":false},\"edition\":"
       "\"standard\",\"requireDemoPrefix\":true,\"session\":\"default\"}";

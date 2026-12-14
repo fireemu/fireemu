@@ -7,6 +7,7 @@
 #include "femu_bearer.h"
 #include "femu_session_scope.h"
 #include "femu_storage_production.h"
+#include "femu_serde_json.h"
 #include "femu_storage_quota.h"
 #include "femu_storage_config.h"
 #include "femu_storage_xml.h"
@@ -6647,14 +6648,21 @@ static bool se_has_command(femu_slice_t commands, const char *want) {
   return false;
 }
 
+static femu_slice_t se_metadata_diagnostic(se_ctx_t *c) {
+  char message[FEMU_SERDE_MESSAGE_SIZE];
+  if (femu_serde_json_check(c->req->body, message))
+    return femu_slice_from_cstr("metadata JSON: the body is not a JSON document");
+  return se_fmt(c, "metadata JSON: %s", message);
+}
+
 static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, femu_slice_t name) {
   femu_slice_t command = femu_slice_from_cstr("");
   if (!se_hdr(c, "x-goog-upload-command", &command)) return se_plain_status(c, 400U);
   if (se_has_command(command, "start")) {
     if (!has_name) return se_plain_status(c, 400U);
     const femu_json_val_t *doc = NULL;
-    if (!se_parse_body_json(c, c->req->body, &doc)) {
-      return se_fb_err(c, 400U, femu_slice_from_cstr("metadata JSON: the body is not a JSON document"));
+    if (!se_parse_metadata_json(c, c->req->body, false, &doc)) {
+      return se_fb_err(c, 400U, se_metadata_diagnostic(c));
     }
     if (!se_upload_name_ok(c, bucket, name, true)) return true;
     femu_slice_t ct = femu_slice_from_cstr("");
@@ -6829,7 +6837,7 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
     bool typed;
     bool split = parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes, &typed);
     if (split && !typed) return se_html_text(c, 400U, femu_slice_from_cstr(k_storage_missing_part_type));
-    if (!split || !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
+    if (!split || meta_part.len == 0U || !se_parse_metadata_json(c, meta_part, false, &doc)) {
       if (c->strict) {
         /* Production (recorded, lean-v5; reference `fb_upload`): a body that is not two parts is a plain-text 400,
          * metadata that is not JSON is a JSON 400. */
@@ -6875,13 +6883,12 @@ static bool se_gcs_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes, fem
 }
 
 static bool se_gcs_parse_error(se_ctx_t *c) {
-  return se_prod_gcs_err(c, 400U, femu_slice_from_cstr("metadata JSON: the body is not a JSON document"), "invalid",
+  return se_prod_gcs_err(c, 400U, se_metadata_diagnostic(c), "invalid",
                          NULL, NULL);
 }
 
 /* The JSON API's answer to a metadata body that is not JSON on the object and bucket routes (reference
- * `gcs_parse_error`): production's parser words the one recorded body, `{` (stage 3 v9, both profiles); every other
- * malformed body keeps the parser-neutral message. */
+ * `gcs_parse_error`): production's parser words the one recorded body, `{` (stage 3 v9, both profiles); other malformed bodies use serde_json diagnostics. */
 static bool se_gcs_body_parse_error(se_ctx_t *c) {
   if (se_is(trim_ascii_ws(c->req->body), "{")) {
     return se_prod_gcs_err(
@@ -7745,7 +7752,14 @@ static bool se_gcs_copy(se_ctx_t *c,
   src.time_deleted = femu_slice_from_cstr("");
   if (!se_names_ok(c, dst_bucket, &dst_name)) return true;
   const femu_json_val_t *doc = NULL;
-  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+  /* gcs_copy ignores malformed optional metadata. Preserve failures for valid documents
+   * that could not be materialized within the request budget. */
+  if (!se_parse_body_json(c, c->req->body, &doc)) {
+    char diagnostic[FEMU_SERDE_MESSAGE_SIZE];
+    if (c->arena->allocation_failed) return se_oom(c);
+    if (femu_serde_json_check(c->req->body, diagnostic)) return se_gcs_parse_error(c);
+    doc = NULL;
+  }
   dst = src;
   dst.bucket = dst_bucket;
   dst.name = dst_name;
@@ -8098,7 +8112,7 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
 /* `POST /storage/v1/b?project=...` (`buckets.insert`, strict): the body names the bucket. */
 static bool se_gcs_bucket_create(se_ctx_t *c) {
   const femu_json_val_t *doc = NULL;
-  if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_body_parse_error(c);
+  if (c->req->body.len == 0U || !se_parse_metadata_json(c, c->req->body, false, &doc)) return se_gcs_body_parse_error(c);
   const femu_json_val_t *name =
       doc->kind == FEMU_JSON_OBJECT ? femu_json_object_get(doc, femu_slice_from_cstr("name")) : NULL;
   if (name == NULL || name->kind != FEMU_JSON_STRING) return se_gcs_err(c, 400U, femu_slice_from_cstr("Required"), "required");
@@ -8269,7 +8283,8 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   const femu_json_val_t *doc = NULL;
   bool resumable = se_is(upload_type, "resumable");
   if (resumable) {
-    if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c);
+    if (!se_parse_metadata_json(c, c->req->body, false, &doc))
+      return c->strict ? se_gcs_parse_error(c) : se_gcs_err(c, 400U, se_metadata_diagnostic(c), "invalid");
   } else if (se_is(upload_type, "multipart")) {
     femu_slice_t boundary, meta_part, media_ct;
     (void)se_fwd(c, "content-type", &content_type);
@@ -8277,7 +8292,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     bool typed;
     bool split = bounded && parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes, &typed);
     if (split && !typed) return se_fb_err(c, 400U, femu_slice_from_cstr(k_storage_missing_part_type));
-    if (!split || !se_parse_body_json(c, meta_part, &doc) || doc->kind != FEMU_JSON_OBJECT) {
+    if (!split || meta_part.len == 0U || !se_parse_metadata_json(c, meta_part, false, &doc)) {
       if (c->strict && bounded && !split) {
         /* Production (recorded, lean-v4; reference `gcs_upload`): a body that is not two parts is
          * `invalidPayloadSize` with the part count. */

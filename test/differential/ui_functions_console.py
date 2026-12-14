@@ -2,6 +2,7 @@
 
 import csv
 import json
+import os
 import re
 from pathlib import Path
 import sys
@@ -89,7 +90,7 @@ def sample(binary, reference, configured, profile):
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        (root / "node_modules").symlink_to(reference.parents[2] / "conformance/node_modules")
+        (root / "node_modules").symlink_to(Path(os.environ.get("FEMU_FUNCTIONS_SDK", reference.parents[2] / "conformance/node_modules")).resolve())
         (root / "settings.json").write_text(json.dumps({
             "schemaVersion": 1, "profile": profile, "appCheck": {"enabled": False},
             "daemon": {"clockStart": "2026-02-01T08:00:00Z"},
