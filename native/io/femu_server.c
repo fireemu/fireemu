@@ -915,9 +915,10 @@ static void rc_stream_emit_chunk(femu_server_t *srv, femu_conn_t *c, uint64_t ve
 
 static void rc_stream_end(femu_server_t *srv, femu_conn_t *c) {
   if (!c->active || !c->rc_stream_active) return;
+  const char *tail = c->rc_stream_first ? "0\r\n\r\n" : "1\r\n]\r\n0\r\n\r\n";
   c->rc_stream_active = false;
   c->close_after_write = true;
-  if (!femu_server_queue_response(srv, c, femu_slice_from_cstr("0\r\n\r\n"), femu_slice_from_bytes(NULL, 0U))) {
+  if (!femu_server_queue_response(srv, c, femu_slice_from_cstr(tail), femu_slice_from_bytes(NULL, 0U))) {
     conn_close(srv, c);
   }
 }
@@ -1568,6 +1569,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     femu_btree_adopt_fork(&srv->store, &fs_next);
     femu_rc_destroy(srv);
     srv->remote_generation++;
+    rc_stream_abort_all(srv);
     femu_ps_port_reset_scope(srv, NULL);
     abort_active_h2_bidi_streams(srv, c);
     femu_timer_queue_init(&srv->timers);
@@ -1746,6 +1748,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       femu_rc_clear(srv->remote_config);
       memcpy(srv->remote_config, rc_next, sizeof(rc_next));
       srv->remote_generation++;
+      rc_stream_abort_all(srv);
       (void)femu_btree_restore(&srv->store, sname);
       femu_btree_adopt_fork(&srv->store, &fs_next);
       bool wait_for_fn = true;
@@ -3005,7 +3008,6 @@ static void close_bidi_stream_with_status(femu_server_t *srv,
 
 static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush) {
   femu_fs_webchannel_abort(srv);
-  rc_stream_abort_all(srv);
   for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     /* A product's streams are its own: the session reset is Firestore's. */
