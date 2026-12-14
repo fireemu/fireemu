@@ -1,4 +1,4 @@
-# Corpus classes the TOML conformance run must exercise (test/conformance/toml_pict_coverage.py).
+# Corpus classes the TOML conformance run must exercise (test/conformance/compare_toml.py checks each row).
 Source: valid, invalid, mutant
 Prefix: none, schema
 Content: plain, datetime, nonfinite, tablearray, dotted, redefinition

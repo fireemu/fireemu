@@ -1,0 +1,11 @@
+# Header block classes the HPACK conformance run must exercise (test/conformance/compare_hpack.py checks each row).
+# Source: recorded = RFC 7541 Appendix C, handwritten cases and hpack-test-case; mutant = a recorded block after one edit.
+# Representation: one representation the block contains; Huffman: whether any string in the block is Huffman coded.
+# Outcome: what the server does with the block as request headers (accept, reset the stream, or GOAWAY on an HPACK error).
+Source: recorded, mutant
+Representation: indexed, incremental, without, never, sizeupdate
+Huffman: yes, no
+Outcome: accept, reset, hpackerror
+
+# Recorded examples decode; only mutants can be HPACK errors.
+IF [Source] = "recorded" THEN [Outcome] <> "hpackerror";

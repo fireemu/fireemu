@@ -196,14 +196,24 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 
 # External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
 # paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
-.PHONY: conformance conformance-oracle conformance-toml
+.PHONY: conformance conformance-oracle conformance-toml conformance-hpack
 conformance-oracle:
 	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
 
 conformance-toml: build/conformance/toml_driver build/femu_cli conformance-oracle
 	python3 -B test/conformance/compare_toml.py --mutants $(or $(TOML_MUTANTS),20000) --seed $(or $(TOML_MUTANT_SEED),1)
 
-conformance: conformance-toml
+# hpack-test-case is fetched pinned by commit into build/external (network on first use).
+# An HPACK decoder independent of the server and of h2 (golang.org/x/net/http2/hpack, pinned in go.sum).
+build/conformance/conformance-oracle-go: tools/conformance-oracle-go/main.go tools/conformance-oracle-go/go.mod tools/conformance-oracle-go/go.sum
+	@mkdir -p build/conformance
+	cd tools/conformance-oracle-go && go build -mod=readonly -o ../../$@ .
+
+conformance-hpack: build/conformance/hpack_driver build/conformance/conformance-oracle-go conformance-oracle
+	sh test/external/fetch.sh hpack-test-case
+	python3 -B test/conformance/compare_hpack.py --mutants $(or $(HPACK_MUTANTS),20000) --seed $(or $(HPACK_MUTANT_SEED),1)
+
+conformance: conformance-toml conformance-hpack
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.

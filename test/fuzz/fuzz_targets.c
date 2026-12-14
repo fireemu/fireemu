@@ -115,6 +115,13 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 }
 
 #elif defined(FEMU_FUZZ_TARGET_H2_GRPC)
+static bool fuzz_accept_field(void *ctx, femu_slice_t name, femu_slice_t value) {
+  (void)ctx;
+  (void)name;
+  (void)value;
+  return true;
+}
+
 /* HTTP/2・HPACK・gRPC: フレームヘッダ、HPACKヘッダブロック（動的テーブルを2ブロックで共有）、
  * gRPCメッセージ枠、RESTパス分解、接続プロトコル判定。 */
 static int fuzz_one(const uint8_t *data, size_t size) {
@@ -138,7 +145,17 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   femu_h2_req_headers_t headers;
   femu_slice_t first, second;
   fuzz_split(data, size, 0xFFU, &first, &second);
-  (void)femu_hpack_decode_request_headers_ex(first, &dyn, &arena, &headers);
+  /* The request decoder is the field decoder plus request checks: both see an HPACK error at the same block and
+   * leave the table in the same state. */
+  static femu_hpack_table_t pure;
+  femu_hpack_table_init(&pure, 4096U);
+  femu_wire_err_t r1 = femu_hpack_decode_request_headers_ex(first, &dyn, &arena, &headers);
+  bool rejected = false;
+  femu_wire_err_t p1 = femu_hpack_decode_fields(first, &pure, &arena, false, fuzz_accept_field, NULL, &rejected);
+  FUZZ_REQUIRE(!rejected && (r1 == FEMU_WIRE_ERR_HPACK) == (p1 == FEMU_WIRE_ERR_HPACK));
+  if (p1 == FEMU_WIRE_OK) {
+    FUZZ_REQUIRE(pure.count == dyn.count && pure.used_bytes == dyn.used_bytes && pure.max_bytes == dyn.max_bytes);
+  }
   (void)femu_hpack_decode_request_headers_ex(second, &dyn, &arena, &headers);
   (void)femu_hpack_decode_request_trailers(second, &dyn, &arena);
   (void)femu_hpack_decode_request_headers(in, &arena, &headers);
