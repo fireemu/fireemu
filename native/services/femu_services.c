@@ -384,11 +384,9 @@ struct femu_fs_timeline {
   femu_slice_t project;
   femu_slice_t database;
   bool has_commit;
-  bool has_read;
   uint64_t generation;
   uint64_t wc_version;
   femu_i128_t commit_ns;
-  femu_i128_t read_ns;
   size_t history_count, history_cap, pending_keep;
   uint64_t pending_bytes;
   femu_tx_history_entry_t *history;
@@ -640,9 +638,7 @@ static femu_fs_timeline_t *fs_timeline_clone(const femu_fs_timeline_t *source, b
   if (copy == NULL) return NULL;
   copy->has_commit = source->has_commit;
   copy->wc_version = source->wc_version;
-  copy->has_read = retain_history && source->has_read;
   copy->commit_ns = source->commit_ns;
-  copy->read_ns = source->read_ns;
   if (retain_history && source->history != NULL && source->history_count > 0U) {
     size_t cap = source->history_count < FEMU_TX_HISTORY_SLOTS ? FEMU_TX_HISTORY_SLOTS : source->history_count;
     copy->history = (femu_tx_history_entry_t *)calloc(cap, sizeof(*copy->history));
@@ -764,7 +760,6 @@ void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project,
           item->history_count = 0U;
           fs_timeline_add_history(svc, item, svc->firestore_store, item->commit_ns);
         }
-        item->has_read = false;
       } else {
         *at = item->next;
         item->next = NULL;
@@ -1259,30 +1254,17 @@ void femu_services_bump_incarnation(femu_services_t *svc) {
 }
 
 /* Microsecond-aligned monotonic commit timestamp (`store.rs:5387-5396`), strictly advancing
- * past both `last_commit_ns` AND any previously returned `last_read_ns` so a frozen clock
- * can never assign a new commit to an already-emitted `readTime`! */
+ * past `commit_ns` only; reads never raise the commit floor. */
 static femu_i128_t next_firestore_commit_ns(const femu_services_t *svc, femu_slice_t project,
                                                 femu_slice_t database, femu_i128_t now) {
   femu_timestamp_t ts = i128_to_ts(now);
   uint32_t aligned_nanos = ts.nanos - (ts.nanos % 1000U);
   femu_i128_t aligned = femu_i128_from_sec_nanos(ts.seconds, aligned_nanos);
   const femu_fs_timeline_t *item = fs_timeline_lookup(svc, project, database);
-  if (item == NULL) return aligned;
-  bool has_floor = false;
-  femu_i128_t floor_ns = femu_i128_zero();
-  if (item->has_commit) {
-    floor_ns = item->commit_ns;
-    has_floor = true;
-  }
-  if (item->has_read && (!has_floor || femu_i128_cmp(item->read_ns, floor_ns) > 0)) {
-    femu_timestamp_t rts = i128_to_ts(item->read_ns);
-    uint32_t r_aligned_nanos = rts.nanos - (rts.nanos % 1000U);
-    floor_ns = femu_i128_from_sec_nanos(rts.seconds, r_aligned_nanos);
-    has_floor = true;
-  }
-  if (has_floor && femu_i128_cmp(aligned, floor_ns) <= 0) {
+  if (item == NULL || !item->has_commit) return aligned;
+  if (femu_i128_cmp(aligned, item->commit_ns) <= 0) {
     femu_i128_t bumped;
-    if (femu_i128_checked_add(floor_ns, femu_i128_from_i64(1000LL), &bumped)) {
+    if (femu_i128_checked_add(item->commit_ns, femu_i128_from_i64(1000LL), &bumped)) {
       return bumped;
     }
   }
@@ -6806,13 +6788,6 @@ femu_svc_err_t femu_fs_run_query(femu_services_t *svc,
       svc, project_id, database_id, query, NULL, true, false, auth, bypass_rules, now, arena, out_docs, out_count, NULL);
 }
 
-static bool fs_only_counts(const femu_aggregation_t *aggs, size_t count) {
-  for (size_t i = 0U; i < count; i++) {
-    if (aggs[i].op != FEMU_AGG_COUNT) return false;
-  }
-  return true;
-}
-
 static bool fs_all_counts_capped_at_zero(const femu_aggregation_t *aggs, size_t count) {
   for (size_t i = 0U; i < count; i++) {
     if (!femu_agg_is_zero_count(aggs[i].op == FEMU_AGG_COUNT, aggs[i].has_up_to, aggs[i].up_to)) return false;
@@ -9566,18 +9541,6 @@ static femu_i128_t eff_firestore_now(const femu_services_t *svc, femu_slice_t pr
   return fs_timeline_now(fs_timeline_lookup(svc, proj, db), now);
 }
 
-static femu_svc_err_t observe_firestore_read_ns(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
-                                               femu_i128_t now, femu_i128_t *out) {
-  femu_fs_timeline_t *item = fs_timeline_get(svc, proj, db);
-  if (item == NULL) return FEMU_SVC_ERR_OOM;
-  *out = fs_timeline_now(item, now);
-  if (!item->has_read || femu_i128_cmp(*out, item->read_ns) > 0) {
-    item->read_ns = *out;
-    item->has_read = true;
-  }
-  return FEMU_SVC_OK;
-}
-
 static femu_svc_err_t lookup_read_time_snapshot(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
                                                 femu_i128_t req_read_ns, const femu_cow_btree_t **out_tree,
                                                 femu_i128_t *out_commit_ns) {
@@ -10047,8 +10010,7 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
       if (rte != FEMU_SVC_OK) return rte;
       ro_ns = read_time_ns;
     } else {
-      femu_svc_err_t clock_error = observe_firestore_read_ns(svc, proj, db, now, &ro_ns);
-      if (clock_error != FEMU_SVC_OK) return clock_error;
+      /* Isolation comes from the forked B-tree snapshot (`slot->pinned_tree`); do not advance the commit floor. */
       ro_src = svc->firestore_store;
     }
   }
@@ -10153,11 +10115,12 @@ static femu_svc_err_t tx_touch_for_read(femu_services_t *svc,
     return FEMU_SVC_ERR_ABORTED;
   }
   if (!tx->snapshot_pinned) {
-    femu_svc_err_t clock_error = observe_firestore_read_ns(svc, proj, db, now, &tx->pinned_read_ns);
-    if (clock_error != FEMU_SVC_OK) return clock_error;
+    /* Pin the B-tree snapshot at the first read without raising the database's commit floor. */
+    tx->pinned_read_ns = eff_firestore_now(svc, proj, db, now);
     femu_btree_fork_view(svc->firestore_store, &tx->pinned_tree);
     tx->snapshot_pinned = true;
   }
+  tx->read_performed = true;
   tx->last_used_ns = now;
   if (out_tx != NULL) *out_tx = tx;
   *out_tree = &tx->pinned_tree;
@@ -10568,7 +10531,6 @@ static femu_svc_err_t parse_json_read_consistency(femu_services_t *svc,
                                                   femu_slice_t db,
                                                   const femu_json_val_t *jbody,
                                                   bool database_missing,
-                                                  bool reserve_latest_read,
                                                   femu_i128_t now,
                                                   femu_arena_t *arena,
                                                   femu_tx_entry_t **out_tx,
@@ -10613,8 +10575,7 @@ static femu_svc_err_t parse_json_read_consistency(femu_services_t *svc,
     }
     return FEMU_SVC_OK;
   }
-  if (!reserve_latest_read) return FEMU_SVC_OK;
-  return observe_firestore_read_ns(svc, proj, db, now, out_read_ns);
+  return FEMU_SVC_OK;
 }
 
 typedef enum {
@@ -10853,16 +10814,11 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     }
   }
 
-  bool any_non_verify = false;
-  for (size_t i = 0U; i < wcnt; i++) {
-    if (ops[i].kind != FEMU_WOP_VERIFY) {
-      any_non_verify = true;
-      break;
-    }
-  }
-
+  /* Every accepted commit consumes a monotonic commit time except an empty commit of a
+   * transaction that has already read (`store.rs:4782-4789, 4920-4925`). */
+  bool tx_empty_after_read = (tx != NULL && wcnt == 0U && tx->read_performed);
   femu_btree_fork_view(svc->firestore_store, out_final_tree);
-  femu_i128_t commit_ns = any_non_verify ? next_firestore_commit_ns(svc, proj, db, now) : eff_firestore_now(svc, proj, db, now);
+  femu_i128_t commit_ns = tx_empty_after_read ? tx->pinned_read_ns : next_firestore_commit_ns(svc, proj, db, now);
   femu_timestamp_t commit_ts = i128_to_ts(commit_ns);
   bool actual_mut = false;
   /* Under the strict profile a caller the rules judge is answered by the rules before any precondition (reference
@@ -11146,13 +11102,6 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   }
 
   *out_staged = staged;
-  if (!actual_mut) {
-    femu_svc_err_t clock_error = observe_firestore_read_ns(svc, proj, db, now, &commit_ns);
-    if (clock_error != FEMU_SVC_OK) {
-      femu_btree_destroy(out_final_tree);
-      return clock_error;
-    }
-  }
   *out_commit_ns = commit_ns;
   *out_has_mutation = actual_mut;
   *out_tx = tx;
@@ -11226,6 +11175,17 @@ static femu_svc_err_t try_commit_staged_write_batch(femu_services_t *svc, femu_s
       svc->on_trigger_batch_commit(svc->trigger_ctx);
     }
   } else {
+    /* A non-mutating commit still consumes its commit time unless it is an empty commit of a
+     * transaction that already performed a read (`store.rs:4920-4925`). */
+    if (!(tx != NULL && wcnt == 0U && tx->read_performed)) {
+      femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, proj, db);
+      if (timeline == NULL) {
+        femu_btree_destroy(final_tree);
+        return FEMU_SVC_ERR_OOM;
+      }
+      timeline->commit_ns = commit_ns;
+      timeline->has_commit = true;
+    }
     femu_btree_destroy(final_tree);
   }
   if (tx != NULL) {
@@ -12658,7 +12618,7 @@ static bool rest_list_collection_ids(femu_services_t *svc,
   femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
   /* Latest listings sample the current snapshot without advancing the write floor. */
   femu_svc_err_t cerr =
-      parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, false, false, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+      parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, false, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
   if (cerr != FEMU_SVC_OK) FS_LIST_FAIL(cerr);
 
   femu_slice_t *ids = NULL;
@@ -16146,9 +16106,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       const femu_cow_btree_t *rtree = svc->firestore_store;
       femu_i128_t read_ns;
       femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
-      /* Like the Rust REST query, a plain latest query samples the current snapshot without advancing the write floor. */
+      /* Latest queries (plain or explain) sample the current snapshot without advancing the write floor. */
       femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, database_missing,
-                                                         explain != FS_EXPLAIN_NONE, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+                                                         now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
       if (cerr != FEMU_SVC_OK) {
         return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -16333,17 +16293,16 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       fs_explain_t explain = fs_json_explain(&jbody);
       bool latest = fs_jnull(fs_jget(&jbody, "transaction")) && fs_jnull(fs_jget(&jbody, "newTransaction")) &&
                     fs_jnull(fs_jget(&jbody, "readTime"));
-      bool latest_count = explain == FS_EXPLAIN_NONE && latest && fs_only_counts(aggs, agg_cnt);
+      bool zero_latest = explain == FS_EXPLAIN_NONE && latest && fs_all_counts_capped_at_zero(aggs, agg_cnt);
       femu_tx_entry_t *rtx = NULL;
       const femu_cow_btree_t *rtree = svc->firestore_store;
       femu_i128_t read_ns;
       femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
-      if (latest_count && !database_missing) {
-        /* An ordinary count samples the latest snapshot without reserving its read time for future writes. */
-        read_ns = fs_all_counts_capped_at_zero(aggs, agg_cnt) ? femu_i128_from_i64(-1000LL) : eff_firestore_now(svc, proj, db, now);
+      if (zero_latest && !database_missing) {
+        read_ns = femu_i128_from_i64(-1000LL);
       } else {
         femu_svc_err_t cerr = parse_json_read_consistency(
-            svc, admin_bypass, proj, db, &jbody, database_missing, true, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+            svc, admin_bypass, proj, db, &jbody, database_missing, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
         if (cerr != FEMU_SVC_OK) {
           return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -16530,7 +16489,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       const femu_cow_btree_t *rtree = svc->firestore_store;
       femu_i128_t read_ns = eff_firestore_now(svc, proj, db, now);
       femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
-      femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, database_missing, false,
+      femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, database_missing,
                                                         now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
       if (cerr != FEMU_SVC_OK) {
         return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
@@ -18583,7 +18542,7 @@ static femu_svc_err_t pb_resolve_read_consistency(femu_services_t *svc,
   if (has_read_time) {
     return resolve_timestamp_read_time(svc, proj, db, read_ts_in, now, out_read_ns, out_tree);
   }
-  return observe_firestore_read_ns(svc, proj, db, now, out_read_ns);
+  return FEMU_SVC_OK;
 }
 
 bool femu_services_grpc_classify_bidi(femu_slice_t grpc_path,
@@ -20593,14 +20552,15 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       return true;
     }
 
-    bool latest_count = explain == FS_EXPLAIN_NONE && !has_tx && !has_new_tx && !has_rt && fs_only_counts(aggs, agg_cnt);
+    bool zero_latest = explain == FS_EXPLAIN_NONE && !has_tx && !has_new_tx && !has_rt &&
+                       fs_all_counts_capped_at_zero(aggs, agg_cnt);
     femu_tx_entry_t *rtx = NULL;
     const femu_cow_btree_t *rtree = svc->firestore_store;
     femu_i128_t read_ns;
     bool minted_tx = false;
     uint8_t new_tok[FEMU_TX_TOKEN_BYTES];
-    if (latest_count) {
-      read_ns = fs_all_counts_capped_at_zero(aggs, agg_cnt) ? femu_i128_from_i64(-1000LL) : eff_firestore_now(svc, proj, db, now);
+    if (zero_latest) {
+      read_ns = femu_i128_from_i64(-1000LL);
     } else {
       femu_svc_err_t cerr = pb_resolve_read_consistency(
           svc, admin_bypass, proj, db, has_tx, tx_tok, has_new_tx, &ntx_opts, has_rt, rts, now, &rtx, &rtree, &read_ns,
@@ -21690,12 +21650,9 @@ static femu_svc_err_t listen_snapshot(femu_services_t *svc, femu_grpc_listen_str
       t->tag_generation = timeline->generation;
     }
   }
-  if (ls->webchannel) {
-    /* A WebChannel snapshot reads the database clock without advancing the next commit's floor. */
-    *read_ns = fs_timeline_now(timeline, now);
-    return FEMU_SVC_OK;
-  }
-  return observe_firestore_read_ns(svc, project, database, now, read_ns);
+  /* Listen snapshots (both WebChannel and gRPC) sample the database clock without raising the commit floor. */
+  *read_ns = fs_timeline_now(timeline, now);
+  return FEMU_SVC_OK;
 }
 
 bool femu_services_listen_stream_step(femu_services_t *svc,

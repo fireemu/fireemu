@@ -24,7 +24,6 @@ Init ==
   /\ step = 0
 
 ObservesFloor ==
-  \/ kind \in {"grpcQuery", "explain", "transaction", "sum"}
   \/ kind = "count" /\ LegacyCountObservation
   \/ kind = "restQuery" /\ LegacyQueryObservation
   \/ kind = "collectionIds" /\ LegacyCollectionIdsObservation
@@ -71,13 +70,13 @@ ExistingFloorPersists ==
   floor >= initialFloor
 
 SnapshotShowsFirstWrite ==
-  kind \in {"count", "restQuery", "collectionIds"} /\ step = 4 => seen = (initialCommit < Frozen /\ initialFloor < Frozen)
+  step = 4 => seen = (initialCommit < Frozen /\ initialFloor < Frozen)
 
 WritesAreOrdered ==
   step >= 3 => commit2 > commit1 /\ commit1 > initialCommit
 
-OtherLatestReadsKeepFloor ==
-  step >= 1 /\ kind \in {"grpcQuery", "explain", "transaction", "sum"} => floor = Frozen
+AllReadsPreserveFloor ==
+  floor = initialFloor
 
 AdmissionIsUnchanged ==
   step >= 1 /\ ~allowed => reply = "denied"
