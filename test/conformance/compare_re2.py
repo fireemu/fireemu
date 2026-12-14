@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Checks the Rules regex engine (native/re2/femu_re2.c) against RE2's own search tests and against the reference's
+engine (tools/conformance-oracle `regex` mode, a verbatim copy of the reference fireemu-core-rules regex.rs), through
+test/conformance/re2_driver.c.
+
+Spec: RE2's search tests as Go ships them ($GOROOT/src/regexp/testdata/re2-search.txt, and with --exhaustive the
+larger re2-exhaustive.txt.bz2). Each regexp and text pair lists where RE2 matches; two of the four results apply here:
+  - the anchored match ("full match", Rules `matches()`) must succeed exactly when RE2's does;
+  - the first leftmost-first match, read back from replace_all("\x01$0\x02"), must cover the same bytes as RE2's.
+Only pairs both engines accept are compared with RE2; texts that are not UTF-8 are skipped (Rules strings are
+Unicode). Differences from RE2 are pinned with a reason in re2_known_differences.json.
+Compatibility: for every pattern and text, the compile verdict, the full match, replace_all and split() must equal
+the reference's.
+
+usage: compare_re2.py [--exhaustive N]
+"""
+import argparse
+import bz2
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DRIVER = os.path.join(ROOT, "build", "conformance", "re2_driver")
+ORACLE = os.path.join(ROOT, "tools", "conformance-oracle", "target", "release", "conformance-oracle")
+BASELINE = os.path.join(ROOT, "test", "conformance", "re2_known_differences.json")
+
+
+def go_unquote(s):
+    """A Go double-quoted string literal as bytes."""
+    assert s[0] == '"' and s[-1] == '"', s
+    s = s[1:-1]
+    out = bytearray()
+    i = 0
+    simple = {"n": 10, "t": 9, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11, "\\": 92, '"': 34, "'": 39}
+    while i < len(s):
+        c = s[i]
+        if c != "\\":
+            out += c.encode("utf-8")
+            i += 1
+            continue
+        e = s[i + 1]
+        if e in simple:
+            out.append(simple[e])
+            i += 2
+        elif e == "x":
+            out.append(int(s[i + 2:i + 4], 16))
+            i += 4
+        elif e == "u":
+            out += chr(int(s[i + 2:i + 6], 16)).encode("utf-8", "surrogatepass")
+            i += 6
+        elif e == "U":
+            out += chr(int(s[i + 2:i + 10], 16)).encode("utf-8")
+            i += 10
+        elif e in "01234567":
+            out.append(int(s[i + 1:i + 4], 8))
+            i += 4
+        else:
+            raise ValueError(f"unknown escape \\{e} in {s!r}")
+    return bytes(out)
+
+
+def parse_search(lines, limit=None):
+    """[(pattern bytes, [(text bytes, full result, partial result)])] from RE2's search test format."""
+    out = []
+    strings = []
+    it = iter(lines)
+    for line in it:
+        line = line.rstrip("\n")
+        if not line or line.startswith("#") or not line.startswith(('"', "strings")):
+            continue  # comments and section names (Regexp.SearchTests, EgrepLiterals.Lowercase, ...)
+        if line == "strings":
+            strings = []
+            for s in it:
+                s = s.rstrip("\n")
+                if s == "regexps":
+                    break
+                strings.append(go_unquote(s))
+            continue
+        pattern = go_unquote(line)
+        results = []
+        for text in strings:
+            fields = next(it).rstrip("\n").split(";")
+            results.append((text, fields[0], fields[1]))
+        out.append((pattern, results))
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
+def run(cmd, lines):
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def feed():
+        p.stdin.write("".join(lines))
+        p.stdin.close()
+    t = threading.Thread(target=feed)
+    t.start()
+    out = p.stdout.read().splitlines()
+    t.join()
+    p.wait()
+    return out
+
+
+def first_match(rep_hex, text):
+    """The byte span of the first match, read back from the replace_all output."""
+    rep = bytes.fromhex(rep_hex)
+    i = rep.find(b"\x01")
+    if i < 0:
+        return None
+    j = rep.find(b"\x02", i)
+    return (i, i + (j - i - 1))
+
+
+# Single-character patterns whose match sets are compared with the reference's over every Unicode scalar value: the
+# named classes and their aliases, Perl and POSIX classes, negations, and case folding of literals, ranges and
+# classes (Rust's to_lowercase / to_uppercase, and the ASCII-only folding of POSIX classes).
+NAMES = ("alpha Alpha L Letter digit Nd alnum Alnum space Space Zs White_Space upper Upper Lu lower Lower Ll punct "
+         "Punct P xdigit XDigit word Word N Number ascii ASCII cntrl Cc print Print graph Graph blank Blank").split()
+POSIX = "alnum alpha ascii blank cntrl digit graph lower print punct space upper word xdigit".split()
+CLASS_PATTERNS = (
+    [f"\\p{{{n}}}" for n in NAMES] + [f"\\P{{{n}}}" for n in NAMES] + [f"(?i)\\p{{{n}}}" for n in NAMES]
+    + [f"(?i)\\P{{{n}}}" for n in NAMES] + [f"[[:{n}:]]" for n in POSIX] + [f"[[:^{n}:]]" for n in POSIX]
+    + [f"(?i)[[:{n}:]]" for n in POSIX] + [f"(?i)[[:^{n}:]]" for n in POSIX]
+    + ["\\pL", "\\pN", "\\PL", "\\w", "\\W", "\\d", "\\D", "\\s", "\\S", "(?i)\\w", "(?i)\\W", "(?i)\\d",
+       "(?i)\\D", "(?i)\\s", "(?i)\\S", "[\\w]", "[^\\w]", "(?i)[^\\w]", "[\\W]", "(?i)[\\W]", ".", "(?s).",
+       "[^a]", "(?i)[^a]", "(?i)[^k]", "(?i)[^s]", "[\\p{L}\\p{N}]", "[^\\p{L}]", "(?i)[^\\p{Lu}]",
+       "(?i)[\\p{Lu}\\d]", "(?i)[^[:upper:]]"]
+    + [f"(?i){c}" for c in ["a", "k", "s", "K", "S", "\\x{17F}", "\\x{212A}", "\\x{130}", "\\x{131}", "i", "I",
+                            "\\x{DF}", "\\x{1E9E}", "\\x{3A3}", "\\x{3C2}", "\\x{3C3}", "\\x{1C5}", "\\x{1F88}",
+                            "\\x{FB00}", "\\x{10400}", "\\x{10428}", "\\x{2C65}", "\\x{23A}", "\\x{3B9}",
+                            "\\x{345}", "\\x{1FBE}", "\\x{E9}", "\\x{C9}"]]
+    + [f"(?i)[{r}]" for r in ["a-z", "A-Z", "k", "s", "\\x{17F}", "\\x{212A}", "\\x{130}", "\\x{100}-\\x{17F}",
+                              "\\x{391}-\\x{3A9}", "\\x{3B1}-\\x{3C9}", "\\x{DF}", "\\x{1E9E}", "\\x{10400}-\\x{1044F}",
+                              "\\x{2C00}-\\x{2C5F}", "\\x{1F80}-\\x{1FAF}", "\\x{FB00}-\\x{FB06}", "^a-z", "^\\x{100}-\\x{17F}"]]
+)
+
+
+def compare_classes():
+    """The number of patterns whose match sets differ from the reference's, after printing them."""
+    with tempfile.TemporaryDirectory(prefix="re2-classes-") as tmp:
+        path = os.path.join(tmp, "classes.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("".join(p.encode("utf-8").hex() + "\n" for p in CLASS_PATTERNS))
+        native = run([DRIVER], [f"C {p.encode('utf-8').hex()}\n" for p in CLASS_PATTERNS])
+        ref = json.loads(subprocess.run([ORACLE, "regex-classes", path], capture_output=True, text=True,
+                                        check=True).stdout)["value"]
+
+    def expand(text):
+        if text == "compile error":
+            return None
+        out = set()
+        for r in text.split():
+            a, b = (int(x, 16) for x in r.split("-"))
+            out.update(range(a, b + 1))
+        return out
+    bad = 0
+    for pattern, got, want in zip(CLASS_PATTERNS, native, ref):
+        if got == want:
+            continue
+        bad += 1
+        a, b = expand(got), expand(want)
+        if a is None or b is None:
+            print(f"FAIL classes {pattern}: server {got[:30]} / reference {want[:30]}")
+            continue
+        print(f"FAIL classes {pattern}: {len(a - b)} code points only the server matches "
+              f"({', '.join(f'U+{c:04X}' for c in sorted(a - b)[:4])}), {len(b - a)} only the reference "
+              f"({', '.join(f'U+{c:04X}' for c in sorted(b - a)[:4])})")
+    return bad
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exhaustive", type=int, default=0, help="also take this many regexps from re2-exhaustive.txt.bz2")
+    args = ap.parse_args()
+    goroot = subprocess.run(["go", "env", "GOROOT"], capture_output=True, text=True, check=True).stdout.strip()
+    testdata = os.path.join(goroot, "src", "regexp", "testdata")
+    with open(os.path.join(testdata, "re2-search.txt"), encoding="utf-8") as f:
+        tests = parse_search(f)
+    if args.exhaustive:
+        with bz2.open(os.path.join(testdata, "re2-exhaustive.txt.bz2"), "rt", encoding="utf-8") as f:
+            tests += parse_search(f, args.exhaustive)
+    lines, index = [], []
+    for pattern, results in tests:
+        lines.append(f"P {pattern.hex() or '-'}\n")
+        index.append((pattern, None))
+        for text, full, partial in results:
+            lines.append(f"T {text.hex() or '-'}\n")
+            index.append((pattern, (text, full, partial)))
+    with tempfile.TemporaryDirectory(prefix="re2-conf-") as tmp:
+        path = os.path.join(tmp, "cases.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        with open(path, encoding="utf-8") as f:
+            native = subprocess.run([DRIVER], stdin=f, capture_output=True, text=True, check=True).stdout.splitlines()
+        ref = json.loads(subprocess.run([ORACLE, "regex", path], capture_output=True, text=True,
+                                        check=True).stdout)["value"]
+    with open(BASELINE, encoding="utf-8") as f:
+        base = json.load(f)
+    pinned = {(e["pattern"], e["text"]): e for e in base["cases"]}
+    seen = set()
+    failures = 0
+    compat = spec = skipped = refused = 0
+    compiled = None
+    for (pattern, case), got, want in zip(index, native, ref):
+        if got != want:
+            failures += 1
+            what = "pattern" if case is None else f"text {case[0]!r}"
+            print(f"FAIL reference {pattern!r} {what}: server {got[:120]} / reference {want[:120]}")
+        compat += 1
+        if case is None:
+            compiled = got == "compile ok"
+            refused += not compiled
+            continue
+        text, full, partial = case
+        if not compiled or got != want:
+            continue
+        try:
+            text.decode("utf-8")
+        except UnicodeDecodeError:
+            skipped += 1
+            continue
+        if b"\x01" in text or b"\x02" in text:
+            skipped += 1
+            continue
+        fields = dict(f.split("=", 1) for f in got.split(" "))
+        problems = []
+        if fields["full"] != ("0" if full == "-" else "1"):
+            problems.append(f"full match {fields['full']}, RE2 {full}")
+        if fields["rep"] != "E":
+            span = first_match(fields["rep"], text)
+            want_span = None if partial == "-" else tuple(int(x) for x in partial.split(" ")[0].split("-"))
+            if span != want_span:
+                problems.append(f"first match {span}, RE2 {want_span}")
+        spec += 1
+        key = (pattern.decode("utf-8", "replace"), text.decode("utf-8"))
+        if problems:
+            if key in pinned and pinned[key]["problem"] == "; ".join(problems):
+                seen.add(key)
+                continue
+            failures += 1
+            print(f"FAIL RE2 {key[0]!r} on {key[1]!r}: {'; '.join(problems)}")
+    for key, e in pinned.items():
+        if key not in seen:
+            failures += 1
+            print(f"STALE pinned difference {key}")
+        if not base.get("why", {}).get(e["why"], "").strip():
+            failures += 1
+            print(f"FAIL pinned difference {key} names an unknown reason {e['why']!r}")
+    class_failures = compare_classes()
+    failures += class_failures
+    print(f"re2 classes: {len(CLASS_PATTERNS)} single-character patterns compared on every scalar value, "
+          f"{class_failures} differ")
+    print(f"re2: {len(tests)} regexps ({refused} refused by both engines), {spec} pairs compared with RE2 "
+          f"({len(seen)} pinned differences, {skipped} non-UTF-8 texts skipped), {compat} lines compared with the "
+          f"reference; {failures} failures")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

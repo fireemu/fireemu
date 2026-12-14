@@ -1,0 +1,4 @@
+# The reference's toolchain (its rust-toolchain.toml): Rust's char classification (is_alphabetic, is_numeric, ...)
+# follows the Unicode version of the compiler, so the oracle must be built with the same one.
+[toolchain]
+channel = "1.100.0"

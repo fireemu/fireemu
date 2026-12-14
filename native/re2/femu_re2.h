@@ -85,6 +85,12 @@ typedef struct {
   uint16_t named_pos_mask; /* Bitmask of positive `NamedClass` predicates (`cp >= 128`) */
   uint16_t named_neg_mask; /* Bitmask of negated `NamedClass` / POSIX / Perl complements (`cp >= 128`) */
   uint16_t range_count;
+  /* Under `(?i)` the POSIX classes and `\w` / `\W` read U+017F as `s` and U+212A as `k` (reference
+   * `AsciiClass::contains_folded`); whether those items hold each of the two, and whether a negated item that does not
+   * fold (`\D`, `\S`) holds every non-ASCII code point. */
+  bool fold_long_s;
+  bool fold_kelvin;
+  bool unfolded_nonascii;
   femu_re2_cp_range_t ranges[FEMU_RE2_MAX_CLASS_RANGES]; /* Non-ASCII / full scalar ranges */
 } femu_re2_class_t;
 

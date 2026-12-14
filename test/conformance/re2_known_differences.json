@@ -1,0 +1,11 @@
+{
+ "why": {
+  "empty-alternative-star": "RE2 (and Perl) stop a star or plus after an iteration that matched the empty string, so `(|a)*` prefers the empty first alternative and matches nothing at 0. The reference's Rules engine keeps iterating through the second alternative and matches `aaa`; the server matches the reference, which is the compatibility target. Only the position of a partial match (replace, split) differs: the full-match result (`matches()`) is the same."
+ },
+ "cases": [
+  {"pattern": "(?:|a)*", "text": "aaa", "problem": "first match (0, 3), RE2 (0, 0)", "why": "empty-alternative-star"},
+  {"pattern": "^(?:(?:|a)*)", "text": "aaa", "problem": "first match (0, 3), RE2 (0, 0)", "why": "empty-alternative-star"},
+  {"pattern": "(?:|a)+", "text": "aaa", "problem": "first match (0, 3), RE2 (0, 0)", "why": "empty-alternative-star"},
+  {"pattern": "^(?:(?:|a)+)", "text": "aaa", "problem": "first match (0, 3), RE2 (0, 0)", "why": "empty-alternative-star"}
+ ]
+}

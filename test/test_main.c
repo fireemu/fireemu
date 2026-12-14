@@ -4623,6 +4623,49 @@ static femu_cel_err_t cel_compile_call_chain(int fn_count, int root, femu_cel_ru
 #define CEL_F FEMU_CEL_DECISION_DENY
 #define CEL_E FEMU_CEL_DECISION_SOFT_ERROR
 
+/* Unicode classes and case folding as the reference's Rules engine reads them (Rust's char properties and
+ * to_lowercase / to_uppercase, generated/femu_re2_unicode.h). Expected values from tools/conformance-oracle `regex`;
+ * test/conformance/compare_re2.py compares 281 such patterns on every code point. */
+static FEMU_TEST_NOINLINE void test_re2_unicode_classes(void) {
+  static const struct {
+    const char *pattern;
+    const char *text;
+    bool want;
+  } cases[] = {
+      {"\\p{N}", "\xE2\x82\x80", true},          /* U+2080 subscript zero */
+      {"\\p{N}", "\xE2\x82\x89", true},          /* U+2089 */
+      {"\\p{L}", "\xC5\xB9", true},              /* U+0179 */
+      {"\\p{Lu}", "\xC4\xB9", true},             /* U+0139 */
+      {"\\p{Ll}", "\xC4\xB8", true},             /* U+0138 kra */
+      {"\\w", "\xC5\xB9", false},                /* \w is ASCII */
+      {"\\p{L}", "\xE4\xB8\x80", true},          /* U+4E00 */
+      {"\\p{N}", "\xD9\xA0", true},              /* U+0660 */
+      {"(?i)s", "\xC5\xBF", false},              /* long s: to_lowercase differs from s */
+      {"(?i)[a-z]", "\xC5\xBF", false},          /* to_uppercase is S, outside a-z */
+      {"(?i)[A-Z]", "\xC5\xBF", true},           /* to_uppercase is S */
+      {"(?i)[[:lower:]]", "\xC5\xBF", true},     /* POSIX classes read it as s */
+      {"(?i)[[:^alpha:]]", "\xC5\xBF", false},
+      {"(?i)\\W", "\xE2\x84\xAA", false},        /* Kelvin sign reads as k */
+      {"(?i)[\\x{212A}]", "k", false},
+      {"(?i)\\x{212A}", "k", true},              /* the same to_lowercase */
+      {"(?i)\\x{3A3}", "\xCF\x82", false},       /* final sigma */
+      {"(?i)\\x{3C3}", "\xCF\x82", false},
+      {"(?i)\\x{DF}", "\xE1\xBA\x9E", true},     /* sharp s and capital sharp s */
+      {"(?i)\\p{Lu}", "\xC2\xB5", true},         /* micro sign: to_uppercase is capital mu */
+      {"(?i)[\\x{100}-\\x{17F}]", "\xC4\xB0", true},
+  };
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    femu_re2_prog_t prog;
+    memset(&prog, 0, sizeof(prog));
+    CHECK(femu_re2_compile(femu_slice_from_cstr(cases[i].pattern), &prog) == FEMU_RE2_OK);
+    bool matched = !cases[i].want;
+    CHECK(femu_re2_is_full_match(&prog, femu_slice_from_cstr(cases[i].text), &matched) == FEMU_RE2_OK);
+    if (matched != cases[i].want) fprintf(stderr, "case %zu: %s\n", i, cases[i].pattern);
+    CHECK(matched == cases[i].want);
+    femu_re2_destroy(&prog);
+  }
+}
+
 static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 65536U));
@@ -29094,6 +29137,7 @@ void test_functions_python(void);
   X(run_pict_http_h2c_grpc_wire) \
   X(run_pict_re2_nfa_regex) \
   X(run_pict_cel_security_rules) \
+  X(test_re2_unicode_classes) \
   X(test_cel_reference_builtin_parity) \
   X(run_pict_firestore_service_ops) \
   X(test_m4_e2e_auth_rules_firestore_storage_snapshots) \

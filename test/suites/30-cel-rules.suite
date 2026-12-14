@@ -2,4 +2,5 @@
 # 名前順に実行されるので、速いグループほど番号を小さくする。
 run_pict_re2_nfa_regex
 run_pict_cel_security_rules
+test_re2_unicode_classes
 test_cel_reference_builtin_parity

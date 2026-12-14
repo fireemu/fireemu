@@ -18,6 +18,7 @@ void femu_re2_bitset256_invert(_array uint64_t *words)
 #include <string.h>
 
 #include "FemuRe2Spec.h"
+#include "femu_re2_unicode.h"
 
 #define FEMU_RE2_FLAG_ICASE   1U
 #define FEMU_RE2_FLAG_DOT_ALL 2U
@@ -107,156 +108,66 @@ static bool is_ascii_punct_cp(uint32_t cp) {
          (cp >= 0x7BU && cp <= 0x7EU);
 }
 
+/* Character properties and case mappings of Rust's `char` (generated/femu_re2_unicode.h), which the reference's
+ * Rules regex engine uses: `\p{L}` is `is_alphabetic`, `\p{N}` `is_numeric`, `\p{Lu}` `is_uppercase`, `\p{Ll}`
+ * `is_lowercase`, `\s` in classes `is_whitespace`, `\p{Cc}` `is_control`. */
+static bool uni_in(const femu_re2_uni_range_t *table, uint32_t count, uint32_t cp) {
+  uint32_t lo = 0U, hi = count;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2U;
+    if (cp < table[mid].lo) hi = mid;
+    else if (cp > table[mid].hi) lo = mid + 1U;
+    else return true;
+  }
+  return false;
+}
+
+/* `c.to_lowercase()` / `c.to_uppercase()`: one to three code points written to `out`; returns how many. */
+static uint32_t uni_map(const femu_re2_uni_map_t *table, uint32_t count, uint32_t cp, uint32_t out[3]) {
+  uint32_t lo = 0U, hi = count;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo) / 2U;
+    if (cp < table[mid].cp) hi = mid;
+    else if (cp > table[mid].cp) lo = mid + 1U;
+    else {
+      for (uint32_t i = 0U; i < table[mid].len; i++) out[i] = table[mid].to[i];
+      return table[mid].len;
+    }
+  }
+  out[0] = cp;
+  return 1U;
+}
+
+static uint32_t uni_lower(uint32_t cp, uint32_t out[3]) {
+  return uni_map(femu_re2_uni_lower_map, FEMU_RE2_UNI_LOWER_MAP_COUNT, cp, out);
+}
+
+static uint32_t uni_upper(uint32_t cp, uint32_t out[3]) {
+  return uni_map(femu_re2_uni_upper_map, FEMU_RE2_UNI_UPPER_MAP_COUNT, cp, out);
+}
+
 static bool is_unicode_control(uint32_t cp) {
-  return cp <= 0x1FU || (cp >= 0x7FU && cp <= 0x9FU);
+  return uni_in(femu_re2_uni_control, FEMU_RE2_UNI_CONTROL_COUNT, cp);
 }
 
 static bool is_unicode_whitespace(uint32_t cp) {
-  return (cp >= 0x09U && cp <= 0x0DU) || cp == 0x20U || cp == 0x85U || cp == 0xA0U ||
-         cp == 0x1680U || (cp >= 0x2000U && cp <= 0x200AU) || cp == 0x2028U ||
-         cp == 0x2029U || cp == 0x202FU || cp == 0x205FU || cp == 0x3000U;
-}
-
-static uint32_t unicode_simple_lower(uint32_t cp) {
-  if (cp < 128U) {
-    return (uint32_t)FemuRe2Spec_re2_ascii_lower((uint8_t)cp);
-  }
-  if ((cp >= 0x00C0U && cp <= 0x00D6U) || (cp >= 0x00D8U && cp <= 0x00DEU)) {
-    return cp + 32U;
-  }
-  if (cp == 0x0178U) {
-    return 0x00FFU;
-  }
-  if (cp >= 0x0100U && cp <= 0x0177U) {
-    if (cp == 0x0130U) {
-      return cp;
-    }
-    return (cp & 1U) == 0U ? (cp + 1U) : cp;
-  }
-  if (cp == 0x017FU) {
-    return 's';
-  }
-  if (cp == 0x212AU) {
-    return 'k';
-  }
-  if ((cp >= 0x0391U && cp <= 0x03A1U) || (cp >= 0x03A3U && cp <= 0x03ABU)) {
-    return cp + 32U;
-  }
-  if (cp == 0x03C2U) {
-    return 0x03C3U;
-  }
-  if (cp >= 0x0410U && cp <= 0x042FU) {
-    return cp + 32U;
-  }
-  if (cp == 0x0401U) {
-    return 0x0451U;
-  }
-  if (cp >= 0xFF21U && cp <= 0xFF3AU) {
-    return cp + 32U;
-  }
-  return cp;
-}
-
-static uint32_t unicode_simple_upper(uint32_t cp) {
-  if (cp < 128U) {
-    return (cp >= 'a' && cp <= 'z') ? (cp - 32U) : cp;
-  }
-  if ((cp >= 0x00E0U && cp <= 0x00F6U) || (cp >= 0x00F8U && cp <= 0x00FEU)) {
-    return cp - 32U;
-  }
-  if (cp == 0x00FFU) {
-    return 0x0178U;
-  }
-  if (cp >= 0x0100U && cp <= 0x0177U) {
-    if (cp == 0x0131U) {
-      return cp;
-    }
-    return (cp & 1U) == 1U ? (cp - 1U) : cp;
-  }
-  if (cp == 0x017FU) {
-    return 'S';
-  }
-  if (cp == 0x212AU) {
-    return 'K';
-  }
-  if ((cp >= 0x03B1U && cp <= 0x03C1U) || (cp >= 0x03C3U && cp <= 0x03CBU)) {
-    return cp - 32U;
-  }
-  if (cp == 0x03C2U) {
-    return 0x03A3U;
-  }
-  if (cp >= 0x0430U && cp <= 0x044FU) {
-    return cp - 32U;
-  }
-  if (cp == 0x0451U) {
-    return 0x0401U;
-  }
-  if (cp >= 0xFF41U && cp <= 0xFF5AU) {
-    return cp - 32U;
-  }
-  return cp;
+  return uni_in(femu_re2_uni_whitespace, FEMU_RE2_UNI_WHITESPACE_COUNT, cp);
 }
 
 static bool is_unicode_upper(uint32_t cp) {
-  if (cp >= 'A' && cp <= 'Z') return true;
-  if ((cp >= 0x00C0U && cp <= 0x00D6U) || (cp >= 0x00D8U && cp <= 0x00DEU)) return true;
-  if (cp >= 0x0100U && cp <= 0x0178U && (cp & 1U) == 0U) return true;
-  if ((cp >= 0x0391U && cp <= 0x03A1U) || (cp >= 0x03A3U && cp <= 0x03ABU)) return true;
-  if (cp == 0x0401U || (cp >= 0x0410U && cp <= 0x042FU)) return true;
-  if (cp == 0x212AU || (cp >= 0xFF21U && cp <= 0xFF3AU)) return true;
-  return false;
+  return uni_in(femu_re2_uni_uppercase, FEMU_RE2_UNI_UPPERCASE_COUNT, cp);
 }
 
 static bool is_unicode_lower(uint32_t cp) {
-  if (cp >= 'a' && cp <= 'z') return true;
-  if (cp == 0x00B5U || cp == 0x00DFU || cp == 0x00FFU) return true;
-  if ((cp >= 0x00E0U && cp <= 0x00F6U) || (cp >= 0x00F8U && cp <= 0x00FEU)) return true;
-  if (cp >= 0x0101U && cp <= 0x0177U && (cp & 1U) == 1U) return true;
-  if (cp == 0x017FU) return true;
-  if (cp >= 0x03B1U && cp <= 0x03CBU) return true;
-  if (cp == 0x0451U || (cp >= 0x0430U && cp <= 0x044FU)) return true;
-  if (cp >= 0xFF41U && cp <= 0xFF5AU) return true;
-  return false;
+  return uni_in(femu_re2_uni_lowercase, FEMU_RE2_UNI_LOWERCASE_COUNT, cp);
 }
 
 static bool is_unicode_alpha(uint32_t cp) {
-  if (is_unicode_upper(cp) || is_unicode_lower(cp)) return true;
-  if (cp == 0x00AAU || cp == 0x00BAU) return true;
-  if (cp >= 0x0180U && cp <= 0x02AFU) return true;
-  if (cp >= 0x0370U && cp <= 0x058FU) {
-    /* Exclude non-alphabetic punctuation, modifier symbols, and unassigned codepoints in 0x0370..0x058F */
-    if (cp == 0x0375U || cp == 0x0378U || cp == 0x0379U || cp == 0x037EU ||
-        (cp >= 0x0380U && cp <= 0x0385U) || cp == 0x0387U || cp == 0x038BU ||
-        cp == 0x038DU || cp == 0x03A2U || (cp >= 0x0482U && cp <= 0x0489U) ||
-        cp == 0x0530U || (cp >= 0x0557U && cp <= 0x055FU) || cp >= 0x0588U) {
-      return false;
-    }
-    return true;
-  }
-  if (cp >= 0x05D0U && cp <= 0x05EAU) return true;
-  if (cp >= 0x0620U && cp <= 0x064AU) return true;
-  if (cp >= 0x0904U && cp <= 0x0939U) return true;
-  if (cp >= 0x1E00U && cp <= 0x1EFFU) return true;
-  if (cp >= 0x3041U && cp <= 0x3096U) return true;
-  if (cp >= 0x30A1U && cp <= 0x30FAU) return true;
-  if (cp >= 0x3400U && cp <= 0x9FFFU) return true;
-  if (cp >= 0xAC00U && cp <= 0xD7AFU) return true;
-  if (cp >= 0x20000U && cp <= 0x2FA1FU) return true;
-  return false;
+  return uni_in(femu_re2_uni_alphabetic, FEMU_RE2_UNI_ALPHABETIC_COUNT, cp);
 }
 
 static bool is_unicode_number(uint32_t cp) {
-  if (cp >= '0' && cp <= '9') return true;
-  if (cp == 0x00B2U || cp == 0x00B3U || cp == 0x00B9U) return true;
-  if (cp >= 0x00BCU && cp <= 0x00BEU) return true;
-  if (cp >= 0x0660U && cp <= 0x0669U) return true;
-  if (cp >= 0x06F0U && cp <= 0x06F9U) return true;
-  if (cp >= 0x0966U && cp <= 0x096FU) return true;
-  if (cp >= 0x2160U && cp <= 0x2188U) return true;
-  if (cp >= 0x2460U && cp <= 0x249BU) return true;
-  if (cp >= 0x3007U && cp <= 0x3007U) return true;
-  if (cp >= 0xFF10U && cp <= 0xFF19U) return true;
-  return false;
+  return uni_in(femu_re2_uni_numeric, FEMU_RE2_UNI_NUMERIC_COUNT, cp);
 }
 
 static bool posix_contains_ascii(re2_posix_kind_t k, uint32_t cp) {
@@ -333,27 +244,50 @@ static bool named_class_raw_hit(uint16_t bit, uint32_t cp) {
   }
 }
 
+/* `legacy_class_fold_hit`: the item holds `cp`, or under `(?i)` it holds a code point of `cp.to_lowercase()` or of
+ * `cp.to_uppercase()`. */
 static bool named_item_matches(uint16_t bit, bool positive, uint32_t cp, bool icase) {
-  bool raw = (named_class_raw_hit(bit, cp) == positive);
-  if (raw) return true;
+  if (named_class_raw_hit(bit, cp) == positive) return true;
   if (!icase) return false;
-  uint32_t lo = unicode_simple_lower(cp);
-  uint32_t hi = unicode_simple_upper(cp);
-  return (named_class_raw_hit(bit, lo) == positive) || (named_class_raw_hit(bit, hi) == positive);
+  uint32_t m[3];
+  uint32_t n = uni_lower(cp, m);
+  for (uint32_t i = 0U; i < n; i++) {
+    if (named_class_raw_hit(bit, m[i]) == positive) return true;
+  }
+  n = uni_upper(cp, m);
+  for (uint32_t i = 0U; i < n; i++) {
+    if (named_class_raw_hit(bit, m[i]) == positive) return true;
+  }
+  return false;
 }
 
 static bool cp_in_range_folded(uint32_t lo, uint32_t hi, uint32_t cp, bool icase) {
   if (cp >= lo && cp <= hi) return true;
   if (!icase) return false;
-  uint32_t cl = unicode_simple_lower(cp);
-  uint32_t cu = unicode_simple_upper(cp);
-  return (cl >= lo && cl <= hi) || (cu >= lo && cu <= hi);
+  uint32_t m[3];
+  uint32_t n = uni_lower(cp, m);
+  for (uint32_t i = 0U; i < n; i++) {
+    if (m[i] >= lo && m[i] <= hi) return true;
+  }
+  n = uni_upper(cp, m);
+  for (uint32_t i = 0U; i < n; i++) {
+    if (m[i] >= lo && m[i] <= hi) return true;
+  }
+  return false;
 }
 
+/* `chars_equal`: equal, or under `(?i)` with the same `to_lowercase()` sequence. */
 static bool cp_equals_folded(uint32_t actual, uint32_t expected, bool icase) {
   if (actual == expected) return true;
   if (!icase) return false;
-  return unicode_simple_lower(actual) == unicode_simple_lower(expected);
+  uint32_t a[3], b[3];
+  uint32_t na = uni_lower(actual, a);
+  uint32_t nb = uni_lower(expected, b);
+  if (na != nb) return false;
+  for (uint32_t i = 0U; i < na; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
 }
 
 static bool eval_class_match(const femu_re2_class_t *cls, uint32_t cp) {
@@ -361,18 +295,12 @@ static bool eval_class_match(const femu_re2_class_t *cls, uint32_t cp) {
     return femu_re2_bitset256_test(cls->ascii_bits, (uint8_t)cp);
   }
   bool found = false;
-  if ((cls->named_neg_mask & RE2_NC_NON_ASCII_ALL) != 0U) {
-    /* Complement of an ASCII-only class (`\D`, `\S`, `\W`, `[:^alpha:]`), except `\W`/`[:^...:]` under `(?i)` on U+017F / U+212A */
+  if (cls->case_insensitive && (cp == 0x017FU || cp == 0x212AU)) {
+    /* The POSIX and `\w` items read these two as ASCII letters; ranges and Unicode classes see them below. */
+    found = cls->unfolded_nonascii || (cp == 0x017FU ? cls->fold_long_s : cls->fold_kelvin);
+  } else if ((cls->named_neg_mask & RE2_NC_NON_ASCII_ALL) != 0U) {
+    /* Complement of an ASCII-only class (`\D`, `\S`, `\W`, `[:^alpha:]`) */
     found = true;
-  }
-  /* Special case: under `(?i)`, U+017F ('s') and U+212A ('k') fold into ASCII letters */
-  if (!found && cls->case_insensitive && (cp == 0x017FU || cp == 0x212AU)) {
-    uint8_t folded = (cp == 0x017FU) ? (uint8_t)'s' : (uint8_t)'k';
-    bool ascii_hit = femu_re2_bitset256_test(cls->ascii_bits, folded);
-    /* `ascii_bits` already incorporates `cls->negated`! */
-    if (ascii_hit != cls->negated) {
-      found = true;
-    }
   }
   for (uint16_t i = 0U; !found && i < cls->range_count; i++) {
     if (cp_in_range_folded(cls->ranges[i].lo, cls->ranges[i].hi, cp, cls->case_insensitive)) {
@@ -791,6 +719,13 @@ static bool add_class_range(femu_re2_class_t *cls, uint32_t lo, uint32_t hi, fem
   return true;
 }
 
+/* Records whether a POSIX or `\w` item (`positive` false for its complement) holds U+017F and U+212A under `(?i)`,
+ * where `AsciiClass::contains_folded` reads them as `s` and `k`. */
+static void class_note_ascii_fold(femu_re2_class_t *cls, re2_posix_kind_t pk, bool positive) {
+  if (posix_contains_folded(pk, 's', true) == positive) cls->fold_long_s = true;
+  if (posix_contains_folded(pk, 'k', true) == positive) cls->fold_kelvin = true;
+}
+
 static void apply_esc_to_class(femu_re2_class_t *cls, const re2_esc_item_t *esc) {
   switch (esc->kind) {
     case ESC_PERL_DIGIT:
@@ -798,7 +733,10 @@ static void apply_esc_to_class(femu_re2_class_t *cls, const re2_esc_item_t *esc)
         bool is_d = (b >= '0' && b <= '9');
         if (is_d == esc->positive) femu_re2_bitset256_set(cls->ascii_bits, (uint8_t)b);
       }
-      if (!esc->positive) cls->named_neg_mask |= RE2_NC_NON_ASCII_ALL;
+      if (!esc->positive) {
+        cls->named_neg_mask |= RE2_NC_NON_ASCII_ALL;
+        cls->unfolded_nonascii = true;
+      }
       break;
     case ESC_PERL_WORD:
       for (uint32_t b = 0U; b < 128U; b++) {
@@ -806,6 +744,7 @@ static void apply_esc_to_class(femu_re2_class_t *cls, const re2_esc_item_t *esc)
         if (is_w == esc->positive) femu_re2_bitset256_set(cls->ascii_bits, (uint8_t)b);
       }
       if (!esc->positive) cls->named_neg_mask |= RE2_NC_NON_ASCII_ALL;
+      class_note_ascii_fold(cls, RE2_POSIX_WORD, esc->positive);
       break;
     case ESC_PERL_SPACE:
       /* Perl `\s` excludes `\v` (`0x0B`), matching `regex.rs:253 & 1636` */
@@ -813,7 +752,10 @@ static void apply_esc_to_class(femu_re2_class_t *cls, const re2_esc_item_t *esc)
         bool is_s = (b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0CU);
         if (is_s == esc->positive) femu_re2_bitset256_set(cls->ascii_bits, (uint8_t)b);
       }
-      if (!esc->positive) cls->named_neg_mask |= RE2_NC_NON_ASCII_ALL;
+      if (!esc->positive) {
+        cls->named_neg_mask |= RE2_NC_NON_ASCII_ALL;
+        cls->unfolded_nonascii = true;
+      }
       break;
     case ESC_NAMED:
       for (uint32_t b = 0U; b < 128U; b++) {
@@ -908,6 +850,7 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
         if (neg_item) {
           cls->named_neg_mask |= RE2_NC_NON_ASCII_ALL;
         }
+        class_note_ascii_fold(cls, pk, !neg_item);
         first = false;
         continue;
       }

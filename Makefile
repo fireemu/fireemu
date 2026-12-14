@@ -196,7 +196,7 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 
 # External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
 # paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
-.PHONY: conformance conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
+.PHONY: conformance conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
 conformance-oracle:
 	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
 
@@ -256,7 +256,17 @@ conformance-json: build/conformance/json_driver conformance-oracle
 conformance-ws: build/conformance/ws_driver conformance-oracle
 	python3 -B test/conformance/compare_ws.py --mutants $(or $(WS_MUTANTS),20000) --seed $(or $(WS_SEED),1)
 
-conformance: conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-json conformance-ws
+# Rules regex: RE2's search tests from the Go toolchain ($GOROOT/src/regexp/testdata, RE2_EXHAUSTIVE regexps from
+# re2-exhaustive.txt.bz2 as well) and the reference's engine, plus 281 single-character class and case-folding
+# patterns on every Unicode scalar value.
+conformance-re2: build/conformance/re2_driver conformance-oracle
+	python3 -B test/conformance/compare_re2.py --exhaustive $(or $(RE2_EXHAUSTIVE),3000)
+
+# UTF-8 primitives against Python's strict decoder: every sequence of up to three bytes and the four-byte forms.
+conformance-utf8: build/conformance/utf8_driver
+	python3 -B test/conformance/compare_utf8.py --random $(or $(UTF8_RANDOM),100000)
+
+conformance: conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.

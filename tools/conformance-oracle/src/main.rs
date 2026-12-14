@@ -5,20 +5,28 @@
 //! `{"file": <path>, "ok": true, "value": <json>}` or `{"file": <path>, "ok": false, "error": <text>}`.
 
 mod core_json;
+mod core_regex;
+mod core_regex_piece;
 mod core_websocket;
 mod hpack_h2;
 mod json_ref;
+mod regex_ref;
 mod ws_ref;
 mod toml_config;
+mod unicode_tables;
 
 use std::io::{BufRead, Write};
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(mode) = args.next() else {
-        eprintln!("usage: conformance-oracle <toml|hpack|json|f64|ws> [FILE...]");
+        eprintln!("usage: conformance-oracle <toml|hpack|json|f64|ws|regex|regex-classes|unicode-tables> [FILE...]");
         std::process::exit(2);
     };
+    if mode == "unicode-tables" {
+        unicode_tables::print();
+        return;
+    }
     let mut files: Vec<String> = args.collect();
     if files.is_empty() {
         files = std::io::stdin().lock().lines().map_while(Result::ok).filter(|l| !l.is_empty()).collect();
@@ -39,6 +47,8 @@ fn main() {
             "json" => json_ref::run(&bytes),
             "f64" => json_ref::run_f64(&bytes),
             "ws" => ws_ref::run(&bytes),
+            "regex" => regex_ref::run(&bytes),
+            "regex-classes" => regex_ref::run_classes(&bytes),
             other => {
                 eprintln!("unknown mode {other}");
                 std::process::exit(2);
