@@ -310,11 +310,7 @@ static const char *const k_hosting_keys[] = {"cacheControl", "clientCountry"};
 static const char *const k_remote_config_keys[] = {"updateUser"};
 
 /* In the reference's reading order around the sections this build reads. */
-static const cfg_section_t k_sections_before_firestore[] = {
-    {"limits", k_limits_keys, COUNT_OF(k_limits_keys)},
-};
 static const cfg_section_t k_sections_after_database[] = {
-    {"hosting", k_hosting_keys, COUNT_OF(k_hosting_keys)},
     {"trace", k_trace_keys, COUNT_OF(k_trace_keys)},
 };
 
@@ -546,6 +542,197 @@ static bool firestore_location_valid(femu_slice_t s) {
   return true;
 }
 
+static bool femu_config_catalog_id(femu_slice_t value, const char *prefix) {
+  size_t n = strlen(prefix);
+  if (value.len != n + 10 || memcmp(value.ptr, prefix, n)) return false;
+  for (size_t i = 0; i < 10; ++i) {
+    uint8_t b = value.ptr[n+i];
+    if (i == 4 || i == 7 ? b != '-' : b < '0' || b > '9') return false;
+  }
+  return true;
+}
+
+static unsigned two_way(const femu_json_val_t *v, const char *first, const char *second);
+
+static bool read_firestore_bounds(cfg_ctx_t *c, const femu_json_val_t *fs) {
+  femu_config_t *cfg = c->cfg;
+  const femu_json_val_t *mode = member(fs, "apiMode");
+  if (mode) {
+    if (mode->kind != FEMU_JSON_STRING)
+      return cfg_fail(c, "firestore.apiMode must be a string (one of \"native\", \"mongodb-compatible\"), found %s", kind_phrase(mode));
+    unsigned api = two_way(mode, "native", "mongodb-compatible");
+    if (api == 2U) {
+      char quoted[160];
+      debug_quote(mode->u.str_val, quoted, sizeof(quoted));
+      return cfg_fail(c, "unknown firestore.apiMode %s", quoted);
+    }
+    cfg->firestore_mongodb = api == 1U;
+  }
+  const femu_json_val_t *file = member(fs, "textIndexDefinitionFile");
+  cfg->has_text_index_file = file != NULL;
+  if (file && !(file->kind == FEMU_JSON_STRING && !file->u.str_val.len) && !read_path(c, "firestore.textIndexDefinitionFile", file, cfg->firestore_text_index_file)) return false;
+  const femu_json_val_t *history = member(fs, "history");
+  if (history) {
+    static const char *const keys[] = {"maxVersionsPerPath", "maxBytes"};
+    if (history->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "firestore.history must be an object");
+    if (!check_known(c, "firestore.history", history, keys, COUNT_OF(keys))) return false;
+    const femu_json_val_t *versions = member(history, keys[0]), *bytes = member(history, keys[1]);
+    if (versions && femu_config_unsigned_number(versions, 1, 1000000, &cfg->history_versions) != FEMU_CONFIG_NUMBER_OK)
+      return cfg_fail(c, "firestore.history.maxVersionsPerPath must be a whole number from 1 to 1000000");
+    if (bytes && femu_config_unsigned_number(bytes, 1048576, 1073741824, &cfg->history_bytes) != FEMU_CONFIG_NUMBER_OK)
+      return cfg_fail(c, "firestore.history.maxBytes must be a whole number of bytes from 1048576 to 1073741824");
+  }
+  const femu_json_val_t *ttl = member(fs, "ttlSweepIntervalSeconds");
+  if (ttl) {
+    if (femu_config_unsigned_number(ttl, 0, UINT64_MAX, &cfg->ttl_sweep_seconds) != FEMU_CONFIG_NUMBER_OK)
+      return cfg_fail(c, "firestore.ttlSweepIntervalSeconds must be a whole number of seconds");
+    if (!cfg->ttl_sweep_seconds || cfg->ttl_sweep_seconds > 259200)
+      return cfg_fail(c, "firestore.ttlSweepIntervalSeconds must be between 1 and 259200, the documented outer bound on how long an expired document survives");
+  }
+  if (cfg->firestore_mongodb && !cfg->profile.firestore_enterprise)
+    return cfg_fail(c, "standard edition cannot use the mongodb-compatible API mode");
+  return true;
+}
+
+static bool read_hosting(cfg_ctx_t *c, const femu_json_val_t *root) {
+  const femu_json_val_t *h = member(root, "hosting");
+  bool *fields[] = {&c->cfg->profile.hosting_cache_control_production, &c->cfg->profile.hosting_client_country_ignored};
+  const char *defaults[] = {"none", "honoured"}, *exact[] = {"production", "ignored"};
+  if (h && h->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "hosting must be an object");
+  if (h) {
+    for (size_t i = 0; i < h->u.object_val.count; i++) {
+      femu_slice_t key = h->u.object_val.members[i].key;
+      if (!key_in(key, k_hosting_keys, COUNT_OF(k_hosting_keys))) {
+        char quoted[160];
+        debug_quote(key, quoted, sizeof(quoted));
+        return cfg_fail(c, "hosting: unknown key %s", quoted);
+      }
+    }
+  }
+  for (size_t i = 0; i < COUNT_OF(fields); i++) {
+    const char *key = k_hosting_keys[i];
+    const femu_json_val_t *v = member(h, key);
+    unsigned mode = v ? two_way(v, defaults[i], exact[i]) : c->cfg->profile.production_exact;
+    if (mode == 2U) return cfg_fail(c, "hosting.%s must be \"%s\" or \"%s\"", key, defaults[i], exact[i]);
+    if (mode && c->cfg->profile.kind != FEMU_PROFILE_STRICT)
+      return cfg_fail(c, "hosting.%s \"%s\" requires the strict profile", key, exact[i]);
+    *fields[i] = mode != 0;
+    if (v) c->cfg->profile.explicit_keys |= 1U << (i ? FEMU_DEVDEF_HOSTING_CLIENT_COUNTRY : FEMU_DEVDEF_HOSTING_CACHE_CONTROL);
+  }
+  return true;
+}
+
+static bool limit_id(femu_slice_t s) {
+  for (size_t i = 0; i < s.len; i++) {
+    uint8_t b = s.ptr[i];
+    if ((b < 'A' || b > 'Z') && (b < '0' || b > '9') && b != '-') return false;
+  }
+  return s.len != 0;
+}
+
+static bool severity(cfg_ctx_t *c, const char *path, const femu_json_val_t *v, bool allow_id) {
+  if (!v || v->kind != FEMU_JSON_STRING) return cfg_fail(c, "%s must be a string", path);
+  static const char *const names[] = {"notice", "warning", "critical"};
+  if (key_in(v->u.str_val, names, COUNT_OF(names)) || (allow_id && limit_id(v->u.str_val))) return true;
+  char quoted[160];
+  debug_quote(v->u.str_val, quoted, sizeof(quoted));
+  return cfg_fail(c, "%s has an unsupported value %s", path, quoted);
+}
+
+static bool thresholds(cfg_ctx_t *c, const femu_json_val_t *a, const char *path, bool per_limit) {
+  if (a->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "%s must be an array", path);
+  for (size_t i = 0; i < a->u.array_val.count; i++) {
+    const femu_json_val_t *row = &a->u.array_val.items[i];
+    static const char *const keys[] = {"basisPoints", "severity"};
+    char name[512];
+    snprintf(name, sizeof(name), "%s[%zu]", path, i);
+    if (row->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s must be an object", name);
+    if (!check_known(c, name, row, keys, COUNT_OF(keys))) return false;
+    const femu_json_val_t *v = member(row, keys[0]);
+    uint64_t points;
+    if (!v || femu_config_unsigned_number(v, 0, UINT64_MAX, &points) != FEMU_CONFIG_NUMBER_OK)
+      return cfg_fail(c, "%s.basisPoints must be an integer", name);
+    if (!points || points > 10000) return cfg_fail(c, "%s.basisPoints must be an integer from 1 through 10000", name);
+    snprintf(name, sizeof(name), "%s[%zu].severity", path, i);
+    if (!severity(c, name, member(row, keys[1]), false)) return false;
+  }
+  if (!a->u.array_val.count) return true;
+  return cfg_fail(c, "%s", per_limit ? "limits.perLimitWarningThresholds is not implemented; use an empty object" :
+                                      "limits.warningThresholds is not implemented; use an empty array");
+}
+
+static bool read_limits(cfg_ctx_t *c, const femu_json_val_t *root) {
+  const femu_json_val_t *l = member(root, "limits");
+  if (!l) return true;
+  if (l->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "limits must be an object");
+  if (!check_known(c, "limits", l, k_limits_keys, COUNT_OF(k_limits_keys))) return false;
+  const char *catalogs[] = {"catalog", "queryCatalog", "rulesCatalog"};
+  const char *prefixes[] = {"firestore-standard-", "firestore-standard-query-", "firebase-rules-"};
+  for (size_t i = 0; i < COUNT_OF(catalogs); i++) {
+    const femu_json_val_t *v = member(l, catalogs[i]);
+    if (!v || (i == 1 && v->kind == FEMU_JSON_NULL)) continue;
+    if (v->kind != FEMU_JSON_STRING) return cfg_fail(c, "limits.%s must be a string", catalogs[i]);
+    if (!femu_config_catalog_id(v->u.str_val, prefixes[i]) &&
+        (i || !femu_config_catalog_id(v->u.str_val, "firestore-enterprise-native-")))
+      return cfg_fail(c, "limits.%s has an invalid catalog id", catalogs[i]);
+  }
+  const femu_json_val_t *v = member(l, "enforcement");
+  if (v && v->kind != FEMU_JSON_STRING) return cfg_fail(c, "limits.enforcement must be a string");
+  if (v && two_way(v, "observe", "strict")) {
+    if (two_way(v, "observe", "strict") == 1) return cfg_fail(c, "limits.enforcement is not implemented; use \"observe\"");
+    char quoted[160];
+    debug_quote(v->u.str_val, quoted, sizeof(quoted));
+    return cfg_fail(c, "limits.enforcement has an unsupported value %s", quoted);
+  }
+  v = member(l, "warningThresholds");
+  if (v && !thresholds(c, v, "limits.warningThresholds", false)) return false;
+  v = member(l, "perLimitWarningThresholds");
+  if (v && v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "limits.perLimitWarningThresholds must be an object");
+  for (size_t i = 0; v && i < v->u.object_val.count; i++) {
+    femu_slice_t key = v->u.object_val.members[i].key;
+    char path[384];
+    if (!limit_id(key)) {
+      debug_quote(key, path, sizeof(path));
+      return cfg_fail(c, "limits.perLimitWarningThresholds has an invalid limit id %s", path);
+    }
+    snprintf(path, sizeof(path), "limits.perLimitWarningThresholds.%.*s", (int)key.len, (const char *)key.ptr);
+    if (!thresholds(c, v->u.object_val.members[i].value, path, true)) return false;
+  }
+  v = member(l, "warningsAsErrors");
+  if (v && v->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "limits.warningsAsErrors must be an array");
+  for (size_t i = 0; v && i < v->u.array_val.count; i++) {
+    char path[80];
+    snprintf(path, sizeof(path), "limits.warningsAsErrors[%zu]", i);
+    if (!severity(c, path, &v->u.array_val.items[i], true)) return false;
+  }
+  if (v && v->u.array_val.count) return cfg_fail(c, "limits.warningsAsErrors is not implemented; use an empty array");
+  v = member(l, "quotaAccounting");
+  if (v && v->kind != FEMU_JSON_STRING) return cfg_fail(c, "limits.quotaAccounting must be a string");
+  if (v && !femu_slice_eq(v->u.str_val, femu_slice_from_cstr("off"))) {
+    if (two_way(v, "observe", "enforce") != 2) return cfg_fail(c, "limits.quotaAccounting is not implemented; use \"off\"");
+    char quoted[160];
+    debug_quote(v->u.str_val, quoted, sizeof(quoted));
+    return cfg_fail(c, "limits.quotaAccounting has an unsupported value %s", quoted);
+  }
+  v = member(l, "firestorePlan");
+  if (!v) return true;
+  if (v->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "limits.firestorePlan must be an object");
+  static const char *const keys[] = {"billingEnabled", "compositeIndexLimitOverride", "singleFieldConfigLimitOverride", "enterpriseIndexLimitOverride"};
+  if (!check_known(c, "limits.firestorePlan", v, keys, COUNT_OF(keys))) return false;
+  const femu_json_val_t *billing = member(v, keys[0]);
+  if (billing && billing->kind != FEMU_JSON_BOOL) return cfg_fail(c, "limits.firestorePlan.billingEnabled must be a boolean");
+  if (billing && billing->u.bool_val) return cfg_fail(c, "limits.firestorePlan.billingEnabled is not implemented; use false");
+  for (size_t i = 1; i < COUNT_OF(keys); i++) {
+    const femu_json_val_t *field = member(v, keys[i]);
+    if (!field || field->kind == FEMU_JSON_NULL) continue;
+    uint64_t number;
+    if (femu_config_unsigned_number(field, 0, UINT64_MAX, &number) != FEMU_CONFIG_NUMBER_OK)
+      return cfg_fail(c, "limits.firestorePlan.%s must be a non-negative integer or null", keys[i]);
+    return cfg_fail(c, "limits.firestorePlan.%s is not implemented; use null", keys[i]);
+  }
+  return true;
+}
+
 static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   const femu_json_val_t *fs = member(root, "firestore");
   if (fs == NULL) return true;
@@ -566,6 +753,7 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
     }
     c->cfg->profile.firestore_enterprise = enterprise;
   }
+  if (!read_firestore_bounds(c, fs)) return false;
   const femu_json_val_t *rules = member(fs, "rules");
   if (rules != NULL && rules->kind != FEMU_JSON_STRING) {
     return cfg_fail(c, "firestore.rules must be a string, found %s", kind_phrase(rules));
@@ -646,6 +834,8 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   for (size_t i = 0U; i < fs->u.object_val.count; i++) {
     femu_slice_t key = fs->u.object_val.members[i].key;
+    static const char *const bounds[] = {"apiMode", "history", "textIndexDefinitionFile", "ttlSweepIntervalSeconds"};
+    if (key_in(key, bounds, COUNT_OF(bounds))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("databaseCreateTime"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("deletedDatabaseIdCooldownSeconds"))) continue;
     if (femu_slice_eq(key, femu_slice_from_cstr("edition"))) continue;
@@ -1365,7 +1555,7 @@ static bool read_custom_token_signers(cfg_ctx_t *c, const femu_json_val_t *v, fe
   return true;
 }
 
-static unsigned two_way(const femu_json_val_t *v, const char *first, const char *second);
+
 
 /* `valid_issuer` (idp_signers.rs 300-305): `https://`, a non-empty host, no query, fragment or white space. */
 static bool idp_https_url(femu_slice_t s) {
@@ -2984,8 +3174,15 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
     return cfg_fail(c, "schemaVersion must be 1");
   }
   if (!read_profile(c, root)) return false;
-  for (size_t i = 0U; i < COUNT_OF(k_sections_before_firestore); i++) {
-    if (!read_unimplemented_section(c, root, &k_sections_before_firestore[i])) return false;
+  if (!read_limits(c, root)) return false;
+  const femu_json_val_t *bind = member(root, "bind");
+  if (bind) {
+    if (bind->kind != FEMU_JSON_STRING) return cfg_fail(c, "bind must be a string, found %s", kind_phrase(bind));
+    if (two_way(bind, "127.0.0.1", "localhost") == 2 && two_way(bind, "::1", "[::1]") == 2) {
+      char quoted[160];
+      debug_quote(bind->u.str_val, quoted, sizeof(quoted));
+      return cfg_fail(c, "bind %s: only loopback hosts are accepted (127.0.0.1, localhost, ::1); fireemu serves without a credential on loopback, so a routable host such as 0.0.0.0 or :: is refused rather than exposing the suite to the network", quoted);
+    }
   }
   if (!read_network(c, root)) return false;
   if (!read_firestore(c, root) || !read_projects(c, root)) return false;
@@ -2993,14 +3190,33 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
       !read_events(c, root)) return false;
   if (!read_eventarc(c, root, arena)) return false;
   if (!read_pubsub(c, root) || !read_database(c, root) || !read_scheduler(c, root)) return false;
+  if (!read_hosting(c, root)) return false;
   for (size_t i = 0U; i < COUNT_OF(k_sections_after_database); i++) {
     if (!read_unimplemented_section(c, root, &k_sections_after_database[i])) return false;
   }
   if (!read_remote_config(c, root) || !read_auth(c, root, arena) || !read_appcheck(c, root, arena)) return false;
   if (!read_schema_numbers(c, root)) return false;
-  static const char *const k_noted[] = {"bind"};
-  for (size_t i = 0U; i < COUNT_OF(k_noted); i++) {
-    if (member(root, k_noted[i]) != NULL) cfg_note_ignored(c, "", femu_slice_from_cstr(k_noted[i]));
+  /* Only explicit edition/catalog pairs constrain each other. */
+  if (member(member(root, "firestore"), "edition")) {
+    const femu_json_val_t *limits = member(root, "limits");
+    const femu_json_val_t *catalog = member(limits, "catalog"), *query = member(limits, "queryCatalog");
+    bool enterprise = c->cfg->profile.firestore_enterprise;
+    if (catalog && !femu_config_catalog_id(catalog->u.str_val, enterprise ? "firestore-enterprise-native-" : "firestore-standard-"))
+      return cfg_fail(c, "limits.catalog \"%.*s\" does not belong to firestore.edition \"%s\"",
+                      (int)catalog->u.str_val.len, (const char *)catalog->u.str_val.ptr, enterprise ? "enterprise" : "standard");
+    if (!enterprise && query && query->kind == FEMU_JSON_NULL)
+      return cfg_fail(c, "firestore.edition \"standard\" needs a limits.queryCatalog; remove the key to leave it unset");
+    if (enterprise && query && query->kind == FEMU_JSON_STRING)
+      return cfg_fail(c, "firestore.edition \"enterprise\" cannot use the Standard query catalog \"%.*s\"; use null",
+                      (int)query->u.str_val.len, (const char *)query->u.str_val.ptr);
+  }
+  const femu_json_val_t *limits = member(root, "limits");
+  static const char *const keys[] = {"bind", "limits.catalog", "limits.queryCatalog", "limits.rulesCatalog", "limits.enforcement"};
+  _Static_assert(COUNT_OF(keys) == COUNT_OF(c->cfg->ineffective), "ineffective selector capacity");
+  for (size_t i = 0; i < COUNT_OF(keys); ++i) {
+    if (!(i ? member(limits, keys[i] + 7) : bind)) continue;
+    c->cfg->ineffective[c->cfg->ineffective_count++] = keys[i];
+    cfg_note(c, "%s" FEMU_CONFIG_NO_EFFECT, keys[i]);
   }
   return true;
 }
@@ -3069,6 +3285,8 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
     femu_profile_init(&out->profile);
     femu_profile_set(&out->profile, FEMU_PROFILE_STRICT);
     femu_profile_set_production_exact(&out->profile, false);
+    out->ttl_sweep_seconds = 86400;
+    out->history_bytes = 1073741824;
     out->require_demo_prefix = true;
     out->pubsub_push_minimum_redelivery_interval_millis = FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_DEFAULT_MILLIS;
   }

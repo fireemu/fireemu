@@ -1,0 +1,16 @@
+Profile	Field	Bound
+strict	ttlSweepIntervalSeconds	min
+strict	maxVersionsPerPath	max
+strict	maxBytes	high
+emulator	maxBytes	max
+emulator	maxBytes	low
+strict	maxVersionsPerPath	low
+emulator	maxVersionsPerPath	min
+strict	maxVersionsPerPath	fractional
+emulator	maxBytes	fractional
+emulator	ttlSweepIntervalSeconds	max
+strict	ttlSweepIntervalSeconds	low
+emulator	ttlSweepIntervalSeconds	high
+strict	maxBytes	min
+strict	ttlSweepIntervalSeconds	fractional
+strict	maxVersionsPerPath	high

@@ -1560,6 +1560,200 @@ static void warn_exposed_listener(const char *name, const char *host, uint16_t p
           name, v4 ? "" : "[", host, v4 ? "" : "]", (unsigned)port);
 }
 
+/* Preserve unknown properties while replacing a member in the parser's sorted object representation. */
+static bool index_set(femu_arena_t *arena, femu_json_val_t *obj, const char *key, femu_json_val_t *value) {
+  size_t count = obj->u.object_val.count;
+  femu_json_member_t *members = femu_arena_alloc(arena, (count + 1) * sizeof(*members));
+  if (!members) return false;
+  femu_slice_t name = femu_slice_from_cstr(key);
+  size_t n = 0;
+  bool inserted = false;
+  for (size_t i = 0; i < count; i++) {
+    femu_json_member_t old = obj->u.object_val.members[i];
+    int cmp = femu_slice_cmp(old.key, name);
+    if (!inserted && cmp >= 0) {
+      members[n++] = (femu_json_member_t){name, value};
+      inserted = true;
+    }
+    if (cmp) members[n++] = old;
+  }
+  if (!inserted) members[n++] = (femu_json_member_t){name, value};
+  obj->u.object_val.members = members;
+  obj->u.object_val.count = n;
+  return true;
+}
+
+typedef struct {
+  femu_json_val_t *array, *items;
+  femu_slice_t *keys;
+} index_list_t;
+
+static bool index_list(femu_arena_t *arena, femu_json_val_t *obj, const char *key, size_t extra, index_list_t *list) {
+  const femu_json_val_t *old = femu_json_object_get(obj, femu_slice_from_cstr(key));
+  if (old && old->kind != FEMU_JSON_ARRAY) return false;
+  size_t n = old ? old->u.array_val.count : 0;
+  list->array = femu_arena_alloc(arena, sizeof(*list->array));
+  list->items = femu_arena_alloc(arena, (n + extra) * sizeof(*list->items));
+  list->keys = femu_arena_alloc(arena, (n + extra) * sizeof(*list->keys));
+  if (!list->array || !list->items || !list->keys) return false;
+  *list->array = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {list->items, n}};
+  for (size_t i = 0; i < n; i++) {
+    list->items[i] = old->u.array_val.items[i];
+    if (femu_json_write(&list->items[i], arena, &list->keys[i]) != FEMU_JSON_OK) return false;
+  }
+  return index_set(arena, obj, key, list->array);
+}
+
+static bool index_append(femu_arena_t *arena, index_list_t *list, const femu_json_val_t *item, size_t *added) {
+  femu_slice_t key;
+  if (femu_json_write(item, arena, &key) != FEMU_JSON_OK) return false;
+  size_t n = list->array->u.array_val.count;
+  for (size_t i = 0; i < n; ++i) if (femu_slice_eq(list->keys[i], key)) return true;
+  list->keys[n] = key;
+  list->items[n] = *item;
+  list->array->u.array_val.count++;
+  (*added)++;
+  return true;
+}
+
+static bool index_same_string(const femu_json_val_t *a, const femu_json_val_t *b, const char *key) {
+  a = femu_json_object_get(a, femu_slice_from_cstr(key));
+  b = femu_json_object_get(b, femu_slice_from_cstr(key));
+  return a && b && a->kind == FEMU_JSON_STRING && b->kind == FEMU_JSON_STRING && femu_slice_eq(a->u.str_val, b->u.str_val);
+}
+
+static bool merge_indexes(femu_arena_t *arena, femu_slice_t input, const femu_missing_report_t *reports,
+                          size_t count, femu_slice_t *output, size_t *added) {
+  femu_json_val_t root;
+  index_list_t composite, overrides;
+  if (femu_json_parse(input, arena, &root) != FEMU_JSON_OK || root.kind != FEMU_JSON_OBJECT ||
+      !index_list(arena, &root, "indexes", count, &composite) ||
+      !index_list(arena, &root, "fieldOverrides", count, &overrides)) return false;
+  for (const femu_missing_report_t *r = reports; r; r = r->next) {
+    if (r->dropped) continue;
+    femu_json_val_t entry;
+    if (femu_json_parse(femu_slice_from_cstr(r->fragment), arena, &entry) != FEMU_JSON_OK) return false;
+    if (!r->override_offset) {
+      if (!index_append(arena, &composite, &entry, added)) return false;
+      continue;
+    }
+    const femu_json_val_t *modes = femu_json_object_get(&entry, femu_slice_from_cstr("indexes"));
+    if (!modes || modes->kind != FEMU_JSON_ARRAY) return false;
+    size_t i = 0;
+    for (; i < overrides.array->u.array_val.count; i++) {
+      femu_json_val_t *old = &overrides.items[i];
+      if (!index_same_string(old, &entry, "collectionGroup") || !index_same_string(old, &entry, "fieldPath")) continue;
+      index_list_t existing;
+      if (!index_list(arena, old, "indexes", modes->u.array_val.count, &existing)) return false;
+      for (size_t j = 0; j < modes->u.array_val.count; ++j)
+        if (!index_append(arena, &existing, &modes->u.array_val.items[j], added)) return false;
+      break;
+    }
+    if (i == overrides.array->u.array_val.count && !index_append(arena, &overrides, &entry, added)) return false;
+  }
+  return femu_json_write(&root, arena, output) == FEMU_JSON_OK;
+}
+
+static bool publish_indexes(const char *path, const femu_missing_report_t *reports, size_t count, size_t *added) {
+  char name[NAME_MAX + 1], missing[PATH_MAX], stage[80];
+  bool shared;
+  int anchor = artifact_open_parent(path, name, missing, &shared);
+  if (anchor < 0) return false;
+  int parent = artifact_make_parents(anchor, missing, NULL);
+  close(anchor);
+  if (parent < 0) return false;
+  struct stat st;
+  bool exists = !fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW);
+  bool ok = exists ? S_ISREG(st.st_mode) && st.st_size <= FEMU_CONFIG_MAX_BYTES : errno == ENOENT;
+  femu_slice_t input = {0}, output = {0};
+  char *data = NULL;
+  if (ok && exists) {
+    data = artifact_read_at(parent, name, &input);
+    ok = data != NULL;
+  } else input = femu_slice_from_cstr("{}");
+  femu_arena_t arena;
+  if (ok && femu_arena_init(&arena, 65536)) {
+    ok = merge_indexes(&arena, input, reports, count, &output, added);
+    if (ok && *added) {
+      snprintf(stage, sizeof(stage), ".fireemu-indexes-%ld.tmp", (long)getpid());
+      ok = artifact_write_at(parent, stage, output);
+      if (ok) {
+        ok = artifact_parent_current(path, name, parent) &&
+             (exists ? artifact_open_same_identity(parent, name, &st) && !renameat(parent, stage, parent, name)
+                     : artifact_atomic_publish(parent, stage, name, false));
+        if (!ok) unlinkat(parent, stage, 0);
+      }
+    }
+    femu_arena_destroy(&arena);
+  } else ok = false;
+  free(data);
+  close(parent);
+  return ok;
+}
+
+static bool write_missing_indexes(const femu_server_t *srv, const char *file, bool quiet) {
+  const char *path = *file ? file : srv->firestore_index_file ? srv->firestore_index_file : "firestore.indexes.json";
+  const femu_missing_report_t *first = NULL;
+  size_t count = 0, added = 0;
+  for (const femu_missing_report_t *r = srv->services.missing_reports; r; r = r->next) {
+    if (r->dropped) {
+      fprintf(stderr, "warning: %" PRIu64 " missing Firestore index report(s) were dropped because the per-run report limit was exceeded\n", r->dropped);
+      continue;
+    }
+    if (!first) first = r;
+    if ((!*file && strcmp(r->database, "(default)")) || strcmp(first->project, r->project) || strcmp(first->database, r->database)) {
+      fprintf(stderr, "error: --write-missing-indexes cannot merge missing indexes from database(s) (projects/%s/databases/%s) into %s; pass an explicit per-database file path via --write-missing-indexes=<file>\n", r->project, r->database, path);
+      return false;
+    }
+    count++;
+  }
+  if (!count) return true;
+  if (!publish_indexes(path, first, count, &added)) {
+    fprintf(stderr, "error: writing missing Firestore indexes to %s failed: cannot merge or replace the index document\n", path);
+    return false;
+  }
+  if (added && !quiet) printf("wrote %zu missing Firestore index(es) to %s\n", added, path);
+  return true;
+}
+
+static bool check_text_index_document(const femu_config_t *config) {
+  const char *path = config->firestore_text_index_file;
+  if (!config->profile.firestore_enterprise) {
+    fprintf(stderr, "error: %s: text indexes need firestore.edition = enterprise\n", path);
+    return false;
+  }
+  char *text = read_appcheck_config(path);
+  if (!text) {
+    int error = errno;
+    fprintf(stderr, "error: %s: %s (os error %d)\n", path, strerror(error), error);
+    return false;
+  }
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 65536)) { free(text); return false; }
+  femu_json_val_t root = {0};
+  bool parsed = femu_json_parse(femu_slice_from_cstr(text), &arena, &root) == FEMU_JSON_OK;
+  const femu_json_val_t *version = parsed ? femu_json_object_get(&root, femu_slice_from_cstr("schemaVersion")) : NULL;
+  const femu_json_val_t *entries = parsed ? femu_json_object_get(&root, femu_slice_from_cstr("indexes")) : NULL;
+  const char *why = NULL;
+  if (!parsed) why = "invalid JSON";
+  else if (!version || version->kind != FEMU_JSON_INT64 || version->u.int64_val != 1) why = "schemaVersion 1 is required";
+  else if (!entries || entries->kind != FEMU_JSON_ARRAY) why = "indexes must be an array";
+  if (why) fprintf(stderr, "error: %s: %s\n", path, why);
+  for (size_t i = 0; !why && i < entries->u.array_val.count; i++) {
+    const femu_json_val_t *entry = &entries->u.array_val.items[i];
+    const femu_json_val_t *index = femu_json_object_get(entry, femu_slice_from_cstr("index"));
+    if (!index) index = entry;
+    const femu_json_val_t *name = femu_json_object_get(index, femu_slice_from_cstr("name"));
+    const femu_json_val_t *fields = femu_json_object_get(index, femu_slice_from_cstr("fields"));
+    if (!name || name->kind != FEMU_JSON_STRING) why = "index.name is required";
+    else if (!fields || fields->kind != FEMU_JSON_ARRAY) why = "index.fields is required";
+    if (why) fprintf(stderr, "error: %s: indexes[%zu]: %s\n", path, i, why);
+  }
+  femu_arena_destroy(&arena);
+  free(text);
+  return !why;
+}
+
 static int cmd_up(int argc, char **argv) {
   /* `--database-port` / `--pubsub-port`, in `femu_product_id_t` order. */
   static const char *const k_product_port_flags[FEMU_PRODUCT_COUNT] = {
@@ -1602,8 +1796,24 @@ static int cmd_up(int argc, char **argv) {
   const char *config_path = NULL;
   /* Validate every --only occurrence before loading files. The last valid occurrence selects the products. */
   bool log_quiet = false;
+  const char *write_indexes = NULL;
+  bool inspect = false;
+  uint16_t inspect_port = 0;
   for (int i = 2; i < argc; i++) {
-    if (strcmp(argv[i], "--only") == 0) {
+    if (!strcmp(argv[i], "--inspect-functions")) {
+      const char *value = i + 1 < argc && argv[i + 1][0] != '-' ? argv[++i] : NULL;
+      uint16_t port;
+      if (femu_inspect_port(value, &port)) return 2;
+      if (port) inspect_port = port;
+      inspect = true;
+    } else if (!strcmp(argv[i], "--write-missing-indexes") || !strncmp(argv[i], "--write-missing-indexes=", 24)) {
+      const char *file = strchr(argv[i], '=');
+      if (file && !file[1]) {
+        fprintf(stderr, "error: --write-missing-indexes=<file> requires a non-empty file path\n");
+        return 2;
+      }
+      write_indexes = file ? file + 1 : "";
+    } else if (strcmp(argv[i], "--only") == 0) {
       if (i + 1 == argc) {
         fprintf(stderr, "error: --only needs a list\n");
         return 2;
@@ -1716,6 +1926,10 @@ static int cmd_up(int argc, char **argv) {
     } else if ((strcmp(argv[i], "--functions") == 0 || strcmp(argv[i], "--functions-dir") == 0) &&
                i + 1 < argc) {
       cfg.functions_dir = argv[++i];
+    } else if (!strcmp(argv[i], "--inspect-functions")) {
+      if (i + 1 < argc && argv[i + 1][0] != '-') ++i;
+    } else if (!strcmp(argv[i], "--write-missing-indexes") || !strncmp(argv[i], "--write-missing-indexes=", 24)) {
+      continue;
     } else if (strcmp(argv[i], "--runner-script") == 0 && i + 1 < argc) {
       cfg.functions_runner_script = argv[++i];
     } else if (strcmp(argv[i], "--import") == 0 && i + 1 < argc && argv[i + 1][0] != '-') {
@@ -1807,10 +2021,31 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
+  femu_profile_t *profile = owned.has_config ? &owned.config.profile : &default_profile;
+  if (inspect && femu_inspect_runner(cfg.functions_runner)) {
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 1;
+  }
+  if (inspect) snprintf(profile->functions_inspector, sizeof(profile->functions_inspector), "--inspect=%u", (unsigned)inspect_port);
+  if (write_indexes) {
+    if (profile->kind != FEMU_PROFILE_STRICT) {
+      fprintf(stderr, "error: --write-missing-indexes requires the strict profile (the emulator profile assumes all composite indexes)\n");
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 1;
+    }
+    profile->missing_indexes = FEMU_MISSING_INDEXES_REPORT;
+  }
   femu_firebase_json_storage_port(&owned.firebase_json, storage_flag_given, storage_flag_port,
                                   &cfg.storage_port_enabled, &cfg.storage_port);
   cfg.auth_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_AUTH) == 0U;
   cfg.firestore_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FIRESTORE) == 0U;
+  if (!cfg.firestore_disabled && owned.config.has_text_index_file && !check_text_index_document(&owned.config)) {
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 1;
+  }
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
   bool discovered = (!owned.has_config && !owned.has_firebase_json && !owned.no_config_discovery) ||
                     (owned.config_discovered && !firebase_json_flag);
@@ -1865,6 +2100,12 @@ static int cmd_up(int argc, char **argv) {
   }
   if (!functions_selected) {
     cfg.functions_dir = NULL;
+  }
+  if (cfg.functions_dir && inspect_port && profile->functions_isolation_function) {
+    fprintf(stderr, "error: functions.isolation \"function\" starts several runner processes per codebase, which cannot share one fixed debugger port. Use --inspect-functions=true to assign a dynamic port to each\n");
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 1;
   }
 
   /* The products with a port of their own: the configuration's `daemon.<name>Port`, then `firebase.json`'s
@@ -2175,6 +2416,7 @@ static int cmd_up(int argc, char **argv) {
       }
     }
   }
+  if (write_indexes && !write_missing_indexes(&srv, write_indexes, log_quiet) && !rc) rc = 1;
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);
     destination.sections = 0U;
@@ -2229,6 +2471,7 @@ int main(int argc, char **argv) {
   if (argc >= 2 && !strcmp(argv[1], "__test-world-config")) return cmd_test_world_config(argc, argv);
   int help = femu_cli_help(argc, argv);
   if (help >= 0) return help;
+  if (femu_cli_supervised_up(argc, argv)) return femu_cli_exec(argc, argv);
   if (argc >= 2 && (!strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec"))) return femu_cli_exec(argc, argv);
   if (argc >= 2 && strcmp(argv[1], "doctor") == 0) return femu_cli_doctor(argc, argv);
   if (argc >= 2 && strcmp(argv[1], "init") == 0) return femu_cli_init(argc, argv);

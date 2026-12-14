@@ -1245,7 +1245,7 @@ static bool parse_inspection(int argc, char **argv, inspect_options_t *o) {
       else if (strcmp(arg, "--only") == 0) dest = &o->only;
       else if (o->manifest && (!strcmp(arg, "-P") || !strcmp(arg, "--project"))) dest = &o->project;
       else if (o->manifest || o->show || (strcmp(arg, "--allow") && strcmp(arg, "--allow-file"))) {
-        fprintf(stderr, "error: unknown argument %s%s\n", arg, o->manifest ? " (run `fireemu capabilities --help` for the options)" : "");
+        fprintf(stderr, "error: unknown argument %s%s\n", arg, o->manifest ? " (run `fireemu capabilities --help` for the options)" : " (run `fireemu config --help` for the options)");
         return false;
       }
       if (++i == argc) {
@@ -1659,40 +1659,13 @@ static bool valid_config_json(femu_slice_t text, const char *path, const char *h
   return ok;
 }
 
-static bool catalog_id(femu_slice_t value, const char *prefix) {
-  size_t n = strlen(prefix);
-  if (value.len != n + 10 || memcmp(value.ptr, prefix, n)) return false;
-  for (size_t i = 0; i < 10; ++i) {
-    uint8_t b = value.ptr[n+i];
-    if (i == 4 || i == 7 ? b != '-' : b < '0' || b > '9') return false;
-  }
-  return true;
-}
-
 static bool setting_is(const femu_json_val_t *doc, const char *key, const char *expected) {
   const femu_json_val_t *value = show_setting(doc, key);
   return value && value->kind == FEMU_JSON_STRING && femu_slice_eq(value->u.str_val, femu_slice_from_cstr(expected));
 }
 
 /* config_shape::cross_field considers only explicit pairs, never profile defaults. */
-static const char *cross_field_error(const femu_json_val_t *doc, char *message, size_t cap) {
-  const femu_json_val_t *catalog = show_setting(doc, "limits.catalog");
-  const femu_json_val_t *query = show_setting(doc, "limits.queryCatalog");
-  bool standard = setting_is(doc, "firestore.edition", "standard");
-  bool enterprise = setting_is(doc, "firestore.edition", "enterprise");
-  if (catalog && catalog->kind == FEMU_JSON_STRING && (standard || enterprise) &&
-      !catalog_id(catalog->u.str_val, standard ? "firestore-standard-" : "firestore-enterprise-native-")) {
-    snprintf(message, cap, "limits.catalog \"%.*s\" does not belong to firestore.edition \"%s\"",
-             (int)catalog->u.str_val.len, (const char *)catalog->u.str_val.ptr, standard ? "standard" : "enterprise");
-    return message;
-  }
-  if (standard && query && query->kind == FEMU_JSON_NULL)
-    return "firestore.edition \"standard\" needs a limits.queryCatalog; remove the key to leave it unset";
-  if (enterprise && query && query->kind == FEMU_JSON_STRING) {
-    snprintf(message, cap, "firestore.edition \"enterprise\" cannot use the Standard query catalog \"%.*s\"; use null",
-             (int)query->u.str_val.len, (const char *)query->u.str_val.ptr);
-    return message;
-  }
+static const char *cross_field_error(const femu_json_val_t *doc) {
   if (setting_is(doc, "firestore.pipeline.executionMode", "proxy"))
     return "firestore.pipeline.executionMode \"proxy\" forwards to a real Firestore backend, which fireemu never does";
   if (setting_is(doc, "firestore.textSearch.fidelity", "upstream-proxy"))
@@ -1742,20 +1715,9 @@ static bool validate_ignored(const femu_json_val_t *doc, const char *path, const
     const char *key = setting->key;
     const femu_json_val_t *v = show_setting(doc, key);
     if (!v || (v->kind == FEMU_JSON_NULL && setting->nullable)) continue;
-    bool limits = !strncmp(key, "limits.", 7);
+    if (!strncmp(key, "limits.", 7) || !strcmp(key, "bind")) continue;
     char err[1024] = {0};
-    if (limits && v->kind != FEMU_JSON_STRING) snprintf(err, sizeof(err), "must be a string");
-    else if (limits && !strcmp(key, "limits.enforcement")) {
-      if (femu_slice_eq(v->u.str_val, femu_slice_from_cstr("strict")))
-        snprintf(err, sizeof(err), "is not implemented; use \"observe\"");
-      else if (!femu_slice_eq(v->u.str_val, femu_slice_from_cstr("observe")))
-        snprintf(err, sizeof(err), "has an unsupported value \"%.*s\"", (int)v->u.str_val.len, (const char *)v->u.str_val.ptr);
-    } else if (limits) {
-      bool valid = !strcmp(key, "limits.catalog") ?
-          catalog_id(v->u.str_val, "firestore-standard-") || catalog_id(v->u.str_val, "firestore-enterprise-native-") :
-          catalog_id(v->u.str_val, !strcmp(key, "limits.queryCatalog") ? "firestore-standard-query-" : "firebase-rules-");
-      if (!valid) snprintf(err, sizeof(err), "has an invalid catalog id");
-    } else if (setting->choices[0]) {
+    if (setting->choices[0]) {
       bool matches = false;
       femu_ps_buf_t list;
       femu_ps_buf_init(&list);
@@ -1771,16 +1733,6 @@ static bool validate_ignored(const femu_json_val_t *doc, const char *path, const
       femu_ps_buf_free(&list);
     } else if (v->kind != setting->kind && !(setting->kind == FEMU_JSON_INT64 && v->kind == FEMU_JSON_UINT64)) {
       snprintf(err, sizeof(err), "must be %s%s, found %s", setting->nullable ? "null or " : "", kinds[setting->kind], kinds[v->kind]);
-    } else if (!strcmp(key, "bind")) {
-      femu_slice_t host = v->u.str_val;
-      if (!femu_slice_eq(host, femu_slice_from_cstr("localhost")) && !femu_slice_eq(host, femu_slice_from_cstr("127.0.0.1")) &&
-          !femu_slice_eq(host, femu_slice_from_cstr("::1")) && !femu_slice_eq(host, femu_slice_from_cstr("[::1]"))) {
-        femu_ps_buf_t quoted;
-        femu_ps_buf_init(&quoted);
-        femu_ps_buf_debug_str(&quoted, host.ptr, host.len);
-        snprintf(err, sizeof(err), "%s: only loopback hosts are accepted (127.0.0.1, localhost, ::1); fireemu serves without a credential on loopback, so a routable host such as 0.0.0.0 or :: is refused rather than exposing the suite to the network", quoted.failed ? "" : quoted.ptr);
-        femu_ps_buf_free(&quoted);
-      }
     } else if (v->kind == FEMU_JSON_INT64 && v->u.int64_val < 0) snprintf(err, sizeof(err), "must be at least 0");
     else if (v->kind == FEMU_JSON_ARRAY) {
       for (size_t j = 0; j < v->u.array_val.count; ++j) {
@@ -1810,8 +1762,7 @@ static bool validate_ignored(const femu_json_val_t *doc, const char *path, const
       return false;
     }
   }
-  char message[256];
-  const char *reason = cross_field_error(doc, message, sizeof(message));
+  const char *reason = cross_field_error(doc);
   if (reason) {
     fprintf(stderr, "error: %s: %s%s\n", path, reason, hint);
     return false;
@@ -1927,6 +1878,8 @@ static int inspect_command(int argc, char **argv, bool manifest) {
   const femu_json_val_t *hosting = o.firebase && !skip && (!selection.given || selection.hosting) ? show_member(&fb_root, "hosting") : NULL;
   if (!femu_firebase_json_inspect_project(o.firebase, &fb, discovery, o.project, cfg.auth_project, hosting, err, sizeof(err))) goto done;
   (void)signal(SIGPIPE, SIG_IGN);
+  for (size_t i = 0; o.show && path && i < cfg.ineffective_count; ++i)
+    fprintf(stderr, "note: %s: %s" FEMU_CONFIG_NO_EFFECT "\n", path, cfg.ineffective[i]);
   if (o.show)
     result = report_show(&o, &arena, &cfg, &doc, path ? path : "", fb_label, source,
                          o.firebase ? &fb : NULL, selection.appcheck_targets);

@@ -411,7 +411,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_config_refusals(void) {
        "unknown config key eventarc.zz"},
       {"{\"schemaVersion\":1,\"hosting\":{\"zz\":1},\"database\":{\"defaultAccess\":\"zz\"}}",
        "database.defaultAccess must be \"open\" or \"locked\""},
-      {"{\"schemaVersion\":1,\"hosting\":{\"zz\":1},\"database\":{}}", "unknown config key hosting.zz"},
+      {"{\"schemaVersion\":1,\"hosting\":{\"zz\":1},\"database\":{}}", "hosting: unknown key \"zz\""},
   };
   for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
     femu_config_t cfg;
@@ -426,12 +426,12 @@ static FEMU_TEST_NOINLINE void test_infra_s3_config_refusals(void) {
   femu_config_t cfg;
   char err[256], notes[4096];
   CHECK(!s3_parse("{\"schemaVersion\":1,\"eventarc\":{\"authentication\":1}}", &cfg, err, sizeof(err), NULL));
-  CHECK(s3_parse("{\"schemaVersion\":1,\"eventarc\":{\"authentication\":\"production\"},\"hosting\":{\"cacheControl\":1},"
+  CHECK(s3_parse("{\"schemaVersion\":1,\"eventarc\":{\"authentication\":\"production\"},\"hosting\":{\"cacheControl\":\"production\"},"
                  "\"pubsub\":{},\"database\":{},\"trace\":{\"enabled\":true}}",
                  &cfg, err, sizeof(err), notes));
   CHECK(cfg.profile.eventarc_authentication_production);
-  CHECK(strcmp(notes, "hosting.cacheControl is not implemented by femu_cli and is ignored\n"
-                      "trace.enabled is not implemented by femu_cli and is ignored\n") == 0);
+  CHECK(cfg.profile.hosting_cache_control_production);
+  CHECK(strcmp(notes, "trace.enabled is not implemented by femu_cli and is ignored\n") == 0);
   femu_config_destroy(&cfg);
 }
 
