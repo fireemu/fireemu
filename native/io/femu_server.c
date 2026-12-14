@@ -5004,6 +5004,12 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg) {
 
 bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_config_t *cfg,
                                        femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings) {
+  return femu_server_init_with_suite_import(srv, cfg, auth_accounts, auth_settings, NULL, NULL);
+}
+
+bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_config_t *cfg,
+                                       femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings,
+                                       bool (*restore)(femu_server_t *, void *), void *context) {
   if (srv == NULL || cfg == NULL) return false;
 #ifdef SIGPIPE
   (void)signal(SIGPIPE, SIG_IGN);
@@ -5358,6 +5364,10 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   /* Start after launching the Functions worker, but before publishing the endpoint descriptor. */
   if (femu_appcheck_is_implicit(srv->services.appcheck) && !femu_appcheck_prewarm(srv->services.appcheck)) {
     fprintf(stderr, "femu_server_init: cannot start the App Check key worker\n");
+    femu_server_destroy(srv);
+    return false;
+  }
+  if (restore && !restore(srv, context)) {
     femu_server_destroy(srv);
     return false;
   }

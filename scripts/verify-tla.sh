@@ -924,6 +924,7 @@ schedule_tlc_violation FirestoreCommitDepth partial AllOrNothing
 schedule_tlc NamedListen "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation NamedListen clear Isolation
 schedule_tlc_violation NamedListen stale Resumable
+schedule_tlc SuiteImport "$TLC_WORKERS_LIGHT"
 schedule_tlc RemoteConfig "$TLC_WORKERS_LIGHT"
 schedule_tlc PictReceiptPublication "$TLC_WORKERS_LIGHT"
 schedule_tlc VerifyAllSchedule "$TLC_WORKERS_LIGHT"
