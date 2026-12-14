@@ -7,7 +7,7 @@ static void test_functions_codebases(void) {
                      "{\"source\":\"jobs\",\"ignore\":[\"*.tmp\"]}]}";
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr(json), "firebase.json", "/project", &fb, NULL, NULL, error, sizeof error));
   CHECK(fb.has_functions && fb.codebase_count == 2);
-  CHECK(!strcmp(fb.functions_source, "/project/api") && !strcmp(fb.codebases[0].name, "api-1_2"));
+  CHECK(!strcmp(fb.functions_source, "/project/jobs") && !strcmp(fb.codebases[0].source, "/project/api") && !strcmp(fb.codebases[0].name, "api-1_2"));
   CHECK(!strcmp(fb.codebases[0].runtime, "nodejs22") && !*fb.codebases[0].ignore);
   CHECK(!strcmp(fb.codebases[1].source, "/project/jobs") && !strcmp(fb.codebases[1].name, "default"));
   CHECK(!strcmp(fb.codebases[1].ignore, "[\"*.tmp\"]") && !*fb.codebases[1].runtime);

@@ -9798,7 +9798,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   }
 
   const char *script = strrchr(rt->runner_script, '/');
-  rt->supervise_sources = !rt->is_python && (!runner || codebase_count > 1) && script && !strcmp(script + 1, "femu_runner.mjs");
+  rt->supervise_sources = !rt->is_python && codebase_count >= 1 && (!runner || codebase_count > 1) && script && !strcmp(script + 1, "femu_runner.mjs");
   if (codebase_count > FEMU_FN_CODEBASE_LIMIT || (codebase_count > 1 && !rt->supervise_sources)) {
     if (err_buf && err_cap) snprintf(err_buf, err_cap, "multiple codebases require the bundled supervisor");
     free(rt);

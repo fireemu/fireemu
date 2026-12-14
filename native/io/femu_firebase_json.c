@@ -594,7 +594,7 @@ static bool fbj_functions(fbj_ctx_t *c, const femu_json_val_t *section) {
     for (size_t j = 0; j < i; ++j)
       if (!strcmp(base->name, fb->codebases[j].name))
         return fbj_fail(c, "firebase.json: functions declares the codebase \"%s\" twice", base->name);
-    if (!i) {
+    if (!i || strcmp(base->name, "default") == 0) {
       strcpy(fb->functions_source, base->source);
       strcpy(fb->functions_runtime, base->runtime);
       strcpy(fb->functions_ignore, base->ignore);
