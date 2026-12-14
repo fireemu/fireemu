@@ -368,11 +368,11 @@ typedef struct {
   /* The batch has committed. All paths are normalized and absolute, and only borrowed during the callback. */
   void (*committed_patch)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base, const femu_rtdb_path_t *paths,
                           size_t count, const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after);
-  /* Borrowed only during a successful write, before either tree is released. */
-  void (*publish)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base,
+  /* Return zero to commit or an HTTP refusal status to discard the entire write. */
+  uint16_t (*admit)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base,
                   const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after,
                   femu_rtdb_access_t access, const femu_rtdb_json_t *auth);
-  void *publish_ctx;
+  void *admit_ctx;
 } femu_rtdb_rest_observer_t;
 
 void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,

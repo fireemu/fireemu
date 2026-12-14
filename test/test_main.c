@@ -8651,6 +8651,45 @@ static FEMU_TEST_NOINLINE void test_m5_r2_review_regressions(void) {
   femu_arena_destroy(&arena);
 }
 
+static FEMU_TEST_NOINLINE void test_firestore_history_caps(void) {
+  for (unsigned mode = 0; mode < 4; mode++) {
+    femu_cow_btree_t tree;
+    femu_btree_init(&tree);
+    femu_services_t svc;
+    CHECK(femu_services_init(&svc, &tree));
+    svc.history_versions = mode == 1 ? 1 : 0;
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 65536));
+    for (unsigned step = 0; step < 6; step++) {
+      bool write = step < 2 || step == 3;
+      femu_http1_req_t req = {0};
+      req.method = femu_slice_from_cstr(write ? "PATCH" : "GET");
+      req.path_raw = femu_slice_from_cstr(step == 1 ? "/v1/projects/p1/databases/(default)/documents/h/b" :
+                                                   "/v1/projects/p1/databases/(default)/documents/h/a");
+      if (write) req.body = femu_slice_from_cstr(step == 3 ? "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}" : "{\"fields\":{}}");
+      else if (step != 5) req.query_raw = femu_slice_from_cstr("readTime=2023-11-14T22:13:21Z");
+      uint16_t status;
+      const char *reason, *type;
+      femu_http_header_t headers[4];
+      size_t count = 0;
+      femu_slice_t body;
+      CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), femu_i128_from_sec_nanos(1700000000 + step * 2, 0),
+                                         &arena, &status, &reason, &type, headers, &count, &body));
+      if (step == 0 && mode >= 2) {
+        femu_slice_t key = femu_slice_from_cstr("projects/p1/databases/(default)/documents/h/a"), raw;
+        CHECK(femu_btree_get(&tree, key, &raw));
+        svc.history_bytes = key.len + raw.len - (mode == 2 ? 1U : 0U);
+      }
+      if (step == 4 && (mode == 1 || mode == 2)) {
+        CHECK(status == 400 && svc.fs_err_detail_code == FEMU_SVC_ERR_FAILED_PRECONDITION);
+      } else CHECK(status == 200);
+    }
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&tree);
+    femu_arena_destroy(&arena);
+  }
+}
+
 static FEMU_TEST_NOINLINE void test_m5_mutation_boundary_edges(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 262144U));
@@ -29294,6 +29333,7 @@ void test_functions_python(void);
   X(test_m5_e2e_tx_agg_vector_grpc_streaming) \
   X(test_m5_r1_review_regressions) \
   X(test_m5_r2_review_regressions) \
+  X(test_firestore_history_caps) \
   X(test_m5_mutation_boundary_edges) \
   X(test_m5_r3_review_regressions) \
   X(test_m5_r4_review_regressions) \

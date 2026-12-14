@@ -578,8 +578,6 @@ static int ws_hearing_order(const void *left, const void *right) {
 
 static void ws_notify(const rest_call_t *call, const ws_path_t *base, const ws_path_t *paths, size_t count,
                       const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after) {
-  if (base && call->observer && call->observer->publish)
-    call->observer->publish(call->observer->publish_ctx, call->ns, base, before, after, call->access, call->auth);
   const ws_path_t **changed = NULL;
   bool changed_failed = false;
   size_t effective = 0;
@@ -777,8 +775,12 @@ static void ws_put(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *valu
   femu_rtdb_tree_t before;
   femu_rtdb_tree_save_scope(tree, &before);
   femu_rtdb_sv_context_t context = {call->now_ms};
-  femu_rtdb_err_t err = femu_rtdb_tree_set(tree, &call->path, value, context, NULL);
+  femu_rtdb_err_t err = femu_rtdb_tree_set(&before, &call->path, value, context, NULL);
   if (err == FEMU_RTDB_OK) {
+    if (!admit_write(call, &call->path, &before, tree)) {
+      ws_error(ws, r, call->admission_error == 400 ? "invalid_parameters" : "unavailable", admission_message(call->admission_error));
+      return;
+    }
     ws_notify(call, &call->path, NULL, 1, &before, tree);
     if (call->observer && call->observer->committed_set)
       call->observer->committed_set(call->observer->ctx, ws->ns, &call->path, &before, tree, false);
@@ -812,7 +814,9 @@ static void ws_patch(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *va
   }
   call->response = &response;
   handle_patch(call, &body);
-  if (response.status == 401U) ws_denied(ws, r);
+  if (call->admission_error)
+    ws_error(ws, r, call->admission_error == 400 ? "invalid_parameters" : "unavailable", admission_message(call->admission_error));
+  else if (response.status == 401U) ws_denied(ws, r);
   else if (response.status == 200U || response.status == 204U) ws_answer(ws, r, "ok", &ws_ok);
   else if (call->patch_error == FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE)
     ws_error(ws, r, "invalid_parameters", "could not set priority on non-existent node");

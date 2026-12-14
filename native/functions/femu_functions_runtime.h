@@ -19,7 +19,7 @@
 typedef struct femu_fn_runtime femu_fn_runtime_t;
 
 bool femu_fn_database_enabled(const femu_fn_runtime_t *rt);
-void femu_fn_database_publish(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base,
+uint16_t femu_fn_database_publish(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base,
                               const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after,
                               femu_rtdb_access_t access, const femu_rtdb_json_t *auth);
 

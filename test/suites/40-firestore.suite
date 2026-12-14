@@ -3,6 +3,7 @@
 run_pict_firestore_service_ops
 run_pict_firestore_tx_agg_vector
 test_m5_r2_review_regressions
+test_firestore_history_caps
 test_m5_mutation_boundary_edges
 test_m5_r3_review_regressions
 test_m5_r4_review_regressions

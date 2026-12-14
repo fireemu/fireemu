@@ -5319,7 +5319,7 @@ typedef struct {
   const femu_rtdb_json_t *auth;
   femu_rtdb_access_t access;
   femu_i128_t at;
-  bool strict;
+  bool strict, oversized;
 } rt_database_commit_t;
 
 static void rt_database_value(fn_dynbuf_t *out, const femu_rtdb_json_t *value, bool plain) {
@@ -5440,11 +5440,15 @@ static bool rt_database_event(rt_database_commit_t *c, const femu_fn_def_t *def,
     fn_db_printf(&ev, ",\"authtype\":\"%s\"", c->access == FEMU_RTDB_ACCESS_ANONYMOUS ? "unauthenticated" : "admin");
   }
   fn_db_puts(&ev, ",\"data\":{\"@type\":\"type.googleapis.com/google.events.firebase.database.v1.ReferenceEventData\",\"data\":");
+  size_t start = ev.len;
   rt_database_value(&ev, old, c->strict);
+  size_t data_bytes = ev.len - start;
   fn_db_puts(&ev, ",\"delta\":");
+  start = ev.len;
   rt_database_delta(&ev, old, next, c->strict);
+  c->oversized = c->strict && !ev.oom && !femu_fn_database_fits(1048576U, data_bytes, ev.len - start);
   fn_db_puts(&ev, "}}");
-  bool ok = !ev.oom && femu_fn_outbox_stage_add(&c->rt->outbox, &c->tx, def, "database", id, ev.buf, ev.len,
+  bool ok = !c->oversized && !ev.oom && femu_fn_outbox_stage_add(&c->rt->outbox, &c->tx, def, "database", id, ev.buf, ev.len,
                                                 NULL, 0, femu_fn_clock_outbox_ms(rt_i128_to_epoch_ms(c->at)));
   if (ok) rt_causal_mark_staged(&c->tx, def->db_type, c->at);
   fn_db_free(&ev);
@@ -5508,14 +5512,14 @@ bool femu_fn_database_enabled(const femu_fn_runtime_t *rt) {
   return false;
 }
 
-void femu_fn_database_publish(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base,
+uint16_t femu_fn_database_publish(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base,
                               const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after,
                               femu_rtdb_access_t access, const femu_rtdb_json_t *auth) {
   femu_fn_runtime_t *rt = ctx;
-  if (!femu_fn_database_enabled(rt)) return;
+  if (!femu_fn_database_enabled(rt)) return 0;
   const size_t suffix = sizeof("-default-rtdb") - 1;
   if (ns.len > suffix && !memcmp(ns.ptr + ns.len - suffix, "-default-rtdb", suffix) &&
-      !femu_slice_eq(femu_slice_from_bytes(ns.ptr, ns.len - suffix), femu_slice_from_cstr(rt->srv->project_id))) return;
+      !femu_slice_eq(femu_slice_from_bytes(ns.ptr, ns.len - suffix), femu_slice_from_cstr(rt->srv->project_id))) return 0;
   rt_database_commit_t c = {.rt = rt, .instance = ns, .base = base, .before = before, .after = after,
                             .access = access, .auth = auth, .strict = rt_strict(rt),
                             .at = femu_vclock_sample(&rt->srv->clock, rt_mono_ns())};
@@ -5528,11 +5532,11 @@ void femu_fn_database_publish(void *ctx, femu_slice_t ns, const femu_rtdb_path_t
         !fn_database_glob(def->db_instance, strlen(def->db_instance), (const char *)ns.ptr, ns.len)) continue;
     if (!rt_database_walk(&c, def, def->db_ref, &root)) {
       femu_fn_outbox_stage_abort(&c.tx);
-      fprintf(stderr, "[functions] database trigger batch could not be queued\n");
-      return;
+      return c.oversized ? 400 : 503;
     }
   }
   rt_commit_trigger_batch(rt, &c.tx);
+  return 0;
 }
 
 static bool rt_cb_st_stage_event(void *ctx,

@@ -269,6 +269,7 @@ typedef struct {
   bool valid;
   femu_i128_t commit_ns;
   femu_cow_btree_t tree;
+  uint64_t retired_bytes;
 } femu_tx_history_entry_t;
 
 /* Opaque per-stream state for bidirectional gRPC `Listen` and `Write` */
@@ -440,6 +441,7 @@ typedef struct {
   uint64_t mutation_seq;
   uint64_t next_tx_id;
   uint64_t next_write_stream_seq;
+  uint64_t history_versions, history_bytes;
   femu_fs_timeline_t *fs_timelines;
   /* The instant the databases came to exist: the earliest request time this service has seen.
    * A `read_time` before it is INVALID_ARGUMENT rather than "too old". */
@@ -602,6 +604,8 @@ bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_
 
 /* The shared property path diagnostic for an invalid Admin field, or NULL on allocation failure. */
 const char *femu_fs_admin_field_error(femu_arena_t *arena, femu_slice_t path);
+
+bool femu_services_valid_project_database(femu_slice_t project, femu_slice_t database);
 
 /* The canonical dotted form of a field path the data plane accepts (`FieldPath::parse`, then `canonical`); `false` for
  * a path it refuses. The result lives in `arena`. */

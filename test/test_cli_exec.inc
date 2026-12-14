@@ -3,6 +3,31 @@
 #include "femu_firebase_json.h"
 
 static void test_cli_exec(void) {
+  const char *specs[] = {"[{}]", "[]", "[{\"indexType\":\"OTHER\"}]", "[{},{}]", "[{\"matchType\":\"OTHER\"}]"};
+  for (size_t i = 0; i < sizeof(specs) / sizeof(*specs); i++) {
+    char json[512];
+    snprintf(json, sizeof(json), "{\"schemaVersion\":1,\"indexes\":[{\"name\":\"projects/demo/databases/(default)/collectionGroups/c/indexes/title\","
+             "\"fields\":[{\"fieldPath\":\"title\",\"searchConfig\":{\"textSpec\":{\"indexSpecs\":%s}}}]}]}", specs[i]);
+    femu_arena_t scratch;
+    assert(femu_arena_init(&scratch, 4096));
+    const femu_json_val_t *entries;
+    assert((femu_config_text_indexes(femu_slice_from_cstr(json), &scratch, &entries) == NULL) == (i == 0));
+    femu_arena_destroy(&scratch);
+  }
+  for (unsigned count = 25; count <= 26; count++) {
+    char json[4096];
+    size_t used = (size_t)snprintf(json, sizeof(json), "{\"schemaVersion\":1,\"indexes\":[{\"index\":{\"name\":\"projects/demo/databases/(default)/collectionGroups/c/indexes/i\",\"fields\":[");
+    for (unsigned j = 0; j < count; j++) {
+      used += (size_t)snprintf(json + used, sizeof(json) - used, "%s{\"fieldPath\":\"field%u\",\"searchConfig\":{\"textSpec\":{\"indexSpecs\":[{}]}}}", j ? "," : "", j);
+      assert(used < sizeof(json));
+    }
+    snprintf(json + used, sizeof(json) - used, "]},\"xFirebaseTestd\":{\"state\":\"READY\"}}]}");
+    femu_arena_t scratch;
+    assert(femu_arena_init(&scratch, 4096));
+    const femu_json_val_t *entries;
+    assert((femu_config_text_indexes(femu_slice_from_cstr(json), &scratch, &entries) == NULL) == (count == 25));
+    femu_arena_destroy(&scratch);
+  }
   bool quiet;
   assert(femu_cli_verbosity("quiet", &quiet) && quiet);
   assert(femu_cli_verbosity("SILENT", &quiet) && quiet);

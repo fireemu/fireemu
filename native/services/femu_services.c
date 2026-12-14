@@ -406,7 +406,8 @@ struct femu_fs_timeline {
   uint64_t wc_version;
   femu_i128_t commit_ns;
   femu_i128_t read_ns;
-  size_t history_head;
+  size_t history_head, pending_keep;
+  uint64_t pending_bytes;
   femu_tx_history_entry_t *history;
   uint8_t names[];
 };
@@ -471,6 +472,7 @@ static void fs_timeline_add_history(femu_fs_timeline_t *item, const femu_cow_btr
   femu_tx_history_entry_t *entry = &item->history[item->history_head];
   if (entry->valid) femu_btree_destroy(&entry->tree);
   femu_btree_fork_view(tree, &entry->tree);
+  entry->retired_bytes = 0;
   entry->commit_ns = time;
   entry->valid = true;
   item->history_head = (item->history_head + 1U) % FEMU_TX_HISTORY_SLOTS;
@@ -497,7 +499,50 @@ static femu_fs_timeline_t *fs_timeline_prepare_commit(femu_services_t *svc,
     item->next = svc->fs_timelines;
     svc->fs_timelines = item;
   }
+  item->pending_keep = FEMU_TX_HISTORY_SLOTS;
+  item->pending_bytes = 0;
   return item;
+}
+
+static femu_tx_history_entry_t *history_back(femu_fs_timeline_t *db, size_t age) {
+  return &db->history[(db->history_head + FEMU_TX_HISTORY_SLOTS - 1U - age) % FEMU_TX_HISTORY_SLOTS];
+}
+
+static void history_drop_from(femu_fs_timeline_t *db, size_t age) {
+  for (; age < FEMU_TX_HISTORY_SLOTS; age++) {
+    femu_tx_history_entry_t *entry = history_back(db, age);
+    if (!entry->valid) break;
+    femu_btree_destroy(&entry->tree);
+    entry->valid = false;
+  }
+}
+
+/* Charge each replaced document to the last snapshot that needs it. Unrelated commits
+ * retain the same document version and must not advance its per-path limit. */
+static void history_replace(femu_services_t *svc, femu_fs_timeline_t *db, femu_slice_t key) {
+  femu_tx_history_entry_t *last = history_back(db, 0);
+  if (!last->valid) return;
+  femu_slice_t value = {0};
+  bool present = femu_btree_get(&last->tree, key, &value);
+  if (present) db->pending_bytes += key.len + value.len;
+  if (!svc->history_versions || svc->history_versions >= FEMU_TX_HISTORY_SLOTS) return;
+  size_t versions = 1, floor = 0;
+  for (size_t age = 1; age < FEMU_TX_HISTORY_SLOTS; age++) {
+    femu_tx_history_entry_t *older = history_back(db, age);
+    if (!older->valid) break;
+    femu_slice_t previous = {0};
+    bool exists = femu_btree_get(&older->tree, key, &previous);
+    if (exists == present && (!exists || femu_slice_eq(previous, value))) continue;
+    if (versions == svc->history_versions) {
+      if (floor < db->pending_keep) db->pending_keep = floor;
+      return;
+    }
+    versions++;
+    floor = age;
+    present = exists;
+    value = previous;
+  }
+  if (present && versions == svc->history_versions && floor < db->pending_keep) db->pending_keep = floor;
 }
 
 static void record_firestore_commit(femu_services_t *svc, femu_fs_timeline_t *item, femu_i128_t commit_ns,
@@ -507,7 +552,21 @@ static void record_firestore_commit(femu_services_t *svc, femu_fs_timeline_t *it
   svc->mutation_seq++;
   /* A missing-document delete advances the commit clock without notifying listeners. */
   if (changed) item->wc_version = svc->mutation_seq;
+  history_back(item, 0)->retired_bytes = item->pending_bytes;
+  history_drop_from(item, item->pending_keep);
   fs_timeline_add_history(item, svc->firestore_store, commit_ns);
+  if (svc->history_bytes) {
+    uint64_t remaining = svc->history_bytes;
+    for (size_t age = 1; age < FEMU_TX_HISTORY_SLOTS; age++) {
+      femu_tx_history_entry_t *entry = history_back(item, age);
+      if (!entry->valid) break;
+      if (entry->retired_bytes > remaining) {
+        history_drop_from(item, age);
+        break;
+      }
+      remaining -= entry->retired_bytes;
+    }
+  }
 }
 
 static femu_fs_timeline_t *fs_timeline_clone(const femu_fs_timeline_t *source, bool retain_history) {
@@ -529,6 +588,7 @@ static femu_fs_timeline_t *fs_timeline_clone(const femu_fs_timeline_t *source, b
       if (!source->history[i].valid) continue;
       femu_btree_fork_view(&source->history[i].tree, &copy->history[i].tree);
       copy->history[i].commit_ns = source->history[i].commit_ns;
+      copy->history[i].retired_bytes = source->history[i].retired_bytes;
       copy->history[i].valid = true;
     }
   }
@@ -3943,6 +4003,7 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
     femu_btree_destroy(&staged_tree);
     return FEMU_SVC_ERR_OOM;
   }
+  history_replace(svc, timeline, doc_name);
   femu_btree_adopt_fork(svc->firestore_store, &staged_tree);
   record_firestore_commit(svc, timeline, commit_ns, true);
   if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
@@ -4085,6 +4146,7 @@ static femu_svc_err_t fs_update_doc(femu_services_t *svc,
     femu_btree_destroy(&staged_tree);
     return FEMU_SVC_ERR_OOM;
   }
+  history_replace(svc, timeline, doc_name);
   femu_btree_adopt_fork(svc->firestore_store, &staged_tree);
   record_firestore_commit(svc, timeline, commit_ns, true);
   if (svc->on_trigger_batch_commit != NULL) svc->on_trigger_batch_commit(svc->trigger_ctx);
@@ -4181,6 +4243,7 @@ static femu_svc_err_t fs_delete_doc(femu_services_t *svc,
     femu_btree_destroy(&staged_tree);
     return FEMU_SVC_ERR_OOM;
   }
+  history_replace(svc, timeline, doc_name);
   femu_btree_adopt_fork(svc->firestore_store, &staged_tree);
   record_firestore_commit(svc, timeline, commit_ns, exists);
   if (exists && svc->on_trigger_batch_commit != NULL) {
@@ -11050,6 +11113,12 @@ static femu_svc_err_t try_commit_staged_write_batch(femu_services_t *svc, femu_s
         }
       }
     }
+    for (size_t i = 0; staged && i < wcnt; i++) {
+      if (!staged[i].changed) continue;
+      size_t first = 0;
+      while (first < i && (!staged[first].changed || !femu_slice_eq(staged[first].doc_name, staged[i].doc_name))) first++;
+      if (first == i) history_replace(svc, timeline, staged[i].doc_name);
+    }
     femu_btree_adopt_fork(svc->firestore_store, final_tree);
     record_firestore_commit(svc, timeline, commit_ns, true);
     if (svc->on_trigger_batch_commit != NULL) {
@@ -15065,6 +15134,10 @@ static bool fs_database_id_is_valid(femu_slice_t db) {
   return fs_is_default_database(db) || fs_lowercase_hyphenated_id_is_valid(db);
 }
 
+bool femu_services_valid_project_database(femu_slice_t project, femu_slice_t database) {
+  return fs_lowercase_hyphenated_id_is_valid(project) && fs_database_id_is_valid(database);
+}
+
 bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_id) {
   if (!fs_database_id_is_valid(database_id) || database_id.len >= FEMU_FS_DATABASE_ID_MAX) return false;
   for (size_t i = 0U; i < svc->fs_declared_db_count; i++) {
@@ -15267,6 +15340,7 @@ femu_svc_err_t femu_fs_managed_stage_delete(femu_services_t *svc, femu_slice_t p
       }
     }
   }
+  for (size_t i = 0; i < count; i++) history_replace(svc, timeline, keys[i]);
   *out_bytes = total_bytes;
   return FEMU_SVC_OK;
 }
@@ -15481,6 +15555,7 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
     femu_fs_managed_abort_delete(svc, out_staged);
     return lerr;
   }
+  for (size_t i = 0; i < count; i++) history_replace(svc, timeline, changes[i].name);
   return FEMU_SVC_OK;
 }
 

@@ -148,6 +148,10 @@ bool femu_config_load(const char *path,
 /* Formats a nonempty file name for a CLI diagnostic or source label. Free the result after use. */
 char *femu_config_display_path(const char *path);
 
+const char *femu_config_load_text_indexes(const femu_config_t *cfg, femu_arena_t *arena, const femu_json_val_t **out,
+                                          char *detail, size_t capacity);
+const char *femu_config_text_indexes(femu_slice_t json, femu_arena_t *arena, const femu_json_val_t **out);
+
 /* Parse JSON or TOML into the given arena without applying defaults or checking runtime settings. */
 bool femu_config_read_raw_cli(const char *path, femu_arena_t *arena, femu_json_val_t *document);
 
