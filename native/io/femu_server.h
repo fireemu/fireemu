@@ -19,6 +19,9 @@
 #define FEMU_SERVER_MAX_CONNS 32U
 #endif
 
+/* How many ranges of skipped client stream ids a connection remembers (RFC 9113 5.1.1) */
+#define FEMU_H2_CLIENT_SID_GAPS 8U
+
 #ifndef FEMU_H2_MAX_CONCURRENT_STREAMS
 #define FEMU_H2_MAX_CONCURRENT_STREAMS 8U
 #endif
@@ -248,6 +251,13 @@ typedef struct {
   bool h2_client_settings_seen;
   bool h2_closing;
   uint32_t h2_last_client_sid;
+  /* The latest ranges of client stream ids skipped when a higher one was opened (a ring) */
+  struct {
+    uint32_t lo;
+    uint32_t hi;
+  } h2_sid_gaps[FEMU_H2_CLIENT_SID_GAPS];
+  uint8_t h2_sid_gap_next;
+  uint8_t h2_sid_gap_count;
   uint32_t h2_continuation_sid; /* Non-zero while awaiting `CONTINUATION` on this stream */
   bool h2_discard_continuation;
   bool h2_discard_is_trailers;

@@ -1829,6 +1829,95 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_H2_CONN)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "femu_server.h"
+/* The h2c frame loop of the Firestore listener (process_h2c_buffer in native/io/femu_server.c) over a real loopback
+ * connection: one server for the whole run, and per input a connection that sends the preface, an empty SETTINGS
+ * frame and then the input as is. Invariants: everything the server sends parses as HTTP/2 frames no longer than
+ * the default SETTINGS_MAX_FRAME_SIZE, nothing follows its GOAWAY, and once the client closes, the server
+ * releases the connection. */
+static femu_server_t h2c_srv;
+static bool h2c_ready;
+
+static size_t h2c_active_conns(void) {
+  size_t n = 0U;
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) n += h2c_srv.conns[i].active ? 1U : 0U;
+  return n;
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (!h2c_ready) {
+    femu_server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.project_id = "demo-fuzz";
+    cfg.pinned_clock = true;
+    cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    FUZZ_REQUIRE(femu_server_init(&h2c_srv, &cfg));
+    h2c_ready = true;
+  }
+  static const uint8_t kStart[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+  size_t total = sizeof(kStart) - 1U + size;
+  uint8_t *out = malloc(total > 0U ? total : 1U);
+  FUZZ_REQUIRE(out != NULL);
+  memcpy(out, kStart, sizeof(kStart) - 1U);
+  if (size > 0U) memcpy(out + sizeof(kStart) - 1U, data, size);
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  FUZZ_REQUIRE(fd >= 0 && femu_set_nonblocking_cloexec(fd));
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(h2c_srv.bound_firestore_port);
+  (void)connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+  static uint8_t in[1U << 18];
+  size_t sent = 0U, got = 0U, parsed = 0U;
+  bool peer_closed = false, goaway_seen = false;
+  int idle = 0;
+  for (int spin = 0; spin < 4000 && idle < 4 && !peer_closed; spin++) {
+    bool progressed = femu_server_step(&h2c_srv, idle > 0 ? 1 : 0);
+    if (sent < total) {
+      ssize_t w = write(fd, out + sent, total - sent);
+      if (w > 0) {
+        sent += (size_t)w;
+        progressed = true;
+      }
+    }
+    for (;;) {
+      if (got == sizeof(in)) { /* keep the unparsed tail; checked frames are dropped */
+        memmove(in, in + parsed, got - parsed);
+        got -= parsed;
+        parsed = 0U;
+        if (got == sizeof(in)) break;
+      }
+      ssize_t r = read(fd, in + got, sizeof(in) - got);
+      if (r == 0) peer_closed = true;
+      if (r <= 0) break;
+      got += (size_t)r;
+      progressed = true;
+    }
+    while (got - parsed >= 9U) {
+      femu_h2_frame_hdr_t fh;
+      FUZZ_REQUIRE(femu_h2_parse_frame_header(femu_slice_from_bytes(in + parsed, got - parsed), &fh) == FEMU_WIRE_OK);
+      FUZZ_REQUIRE(fh.length <= 16384U);
+      if (got - parsed - 9U < fh.length) break;
+      FUZZ_REQUIRE(!goaway_seen);
+      goaway_seen = fh.type == FEMU_H2_FRAME_GOAWAY;
+      parsed += 9U + fh.length;
+    }
+    idle = progressed ? 0 : idle + 1;
+  }
+  close(fd);
+  free(out);
+  for (int spin = 0; spin < 200 && h2c_active_conns() > 0U; spin++) (void)femu_server_step(&h2c_srv, 1);
+  FUZZ_REQUIRE(h2c_active_conns() == 0U);
+  return 0;
+}
+
 #elif defined(FEMU_FUZZ_TARGET_RTDB_REST)
 #include "femu_rtdb_rest.h"
 

@@ -196,7 +196,7 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 
 # External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
 # paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
-.PHONY: conformance conformance-oracle conformance-toml conformance-hpack
+.PHONY: conformance conformance-oracle conformance-toml conformance-hpack conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
 conformance-oracle:
 	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
 
@@ -213,7 +213,33 @@ conformance-hpack: build/conformance/hpack_driver build/conformance/conformance-
 	sh test/external/fetch.sh hpack-test-case
 	python3 -B test/conformance/compare_hpack.py --mutants $(or $(HPACK_MUTANTS),20000) --seed $(or $(HPACK_MUTANT_SEED),1)
 
-conformance: conformance-toml conformance-hpack
+# HTTP/2 frame rules (RFC 9113 sections 3 to 6) on the Firestore h2c listener, compared with the RFC and with the
+# Rust reference (FEMU_FIREEMU_REFERENCE, the fireemu executable). Differences are pinned in the script with reasons.
+conformance-h2frames: build/femu_cli
+	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	python3 -B test/conformance/h2_frames.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+
+# A gRPC client independent of the server (grpc-go and the published Firestore stubs, pinned in go.sum) runs the
+# same scenarios against femu_cli and the Rust reference (FEMU_FIREEMU_REFERENCE).
+build/conformance/grpc-interop: tools/grpc-interop-go/main.go tools/grpc-interop-go/go.mod tools/grpc-interop-go/go.sum
+	@mkdir -p build/conformance
+	cd tools/grpc-interop-go && go build -mod=readonly -o ../../build/conformance/grpc-interop .
+
+conformance-grpc: build/femu_cli build/conformance/grpc-interop
+	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	python3 -B test/conformance/grpc_interop.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+
+# Every combination of frame type, target stream state and defect (verification/pict/h2-frame-rules.tsv) against
+# what RFC 9113 allows; needs no reference.
+conformance-h2rules: build/femu_cli
+	python3 -B test/conformance/h2_frames.py build/femu_cli --pict verification/pict/h2-frame-rules.tsv
+
+# h2spec v2.6.0 inside the disposable VM (needs zig, go and sbx; see the script). Not part of `conformance`, which
+# needs none of them.
+conformance-h2spec:
+	sh scripts/conformance-h2spec.sh
+
+conformance: conformance-toml conformance-hpack conformance-h2rules
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
@@ -291,6 +317,7 @@ FUZZ_TARGETS += rtdb_rules
 FUZZ_TARGETS += rtdb_rules_eval
 FUZZ_TARGETS += fs_webchannel
 FUZZ_TARGETS += toml
+FUZZ_TARGETS += h2_conn
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 

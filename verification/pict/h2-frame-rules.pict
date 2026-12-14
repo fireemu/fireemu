@@ -1,0 +1,13 @@
+# HTTP/2 frame rules of RFC 9113 sections 5 and 6 that the Firestore h2c listener must follow
+# (test/conformance/h2_frames.py --pict runs each row and checks the answer against what the RFC allows).
+# Frame: the frame under test. Target: the state of the stream it names (conn0 = stream 0; idle = a new id;
+# open = a request without END_STREAM yet; closed = a finished request; skipped = an id below one the client opened).
+# Defect: none; selfdep = its priority fields make the stream depend on itself; badlength = too short or too long.
+# Every combination is cheap to run (one connection each), so the table holds them all.
+# pict-order: 3
+Frame: PRIORITY, HEADERS, GOAWAY
+Target: conn0, idle, open, closed, skipped
+Defect: none, selfdep, badlength
+
+# GOAWAY carries no priority fields.
+IF [Frame] = "GOAWAY" THEN [Defect] <> "selfdep";
