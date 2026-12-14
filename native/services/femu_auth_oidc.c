@@ -747,7 +747,7 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
   }
   femu_slice_t signature;
   if (femu_base64url_decode_ex(segments[2], false, arena, &signature) != FEMU_CRYPTO_OK ||
-      !femu_rsa2048_verify_pkcs1_sha256(key->n_be, femu_slice_from_bytes(id_token.ptr, segments[2].ptr - id_token.ptr - 1U),
+      !femu_rsa_verify_pkcs1_sha256(key->n_be, key->e_be, femu_slice_from_bytes(id_token.ptr, segments[2].ptr - id_token.ptr - 1U),
                                         signature)) {
     return oidc_refuse(arena, kSignature, out_message);
   }

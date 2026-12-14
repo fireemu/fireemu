@@ -189,11 +189,11 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_config(void) {
   CHECK(femu_slice_eq(p->auth_custom_token_signers[1].service_account,
                       femu_slice_from_cstr("signer@demo-a.iam.gserviceaccount.com")));
   CHECK(femu_slice_eq(p->auth_custom_token_signers[1].kid, femu_slice_from_cstr("k1")));
-  CHECK(memcmp(p->auth_custom_token_signers[1].n_be, n_be, sizeof(n_be)) == 0);
+  CHECK(memcmp(p->auth_custom_token_signers[1].n_be.ptr, n_be, sizeof(n_be)) == 0);
   CHECK(femu_slice_eq(p->auth_custom_token_signers[0].service_account,
                       femu_slice_from_cstr("demo-a@appspot.gserviceaccount.com")));
   CHECK(p->auth_custom_token_signers[0].kid.len == 0U);
-  CHECK(memcmp(p->auth_custom_token_signers[0].n_be, n_be, sizeof(n_be)) == 0);
+  CHECK(memcmp(p->auth_custom_token_signers[0].n_be.ptr, n_be, sizeof(n_be)) == 0);
   CHECK(cfg.auth_arena != NULL);
   femu_config_destroy(&cfg);
   CHECK(cfg.auth_arena == NULL);
@@ -571,13 +571,22 @@ static const char kSa2OtherSigner[] = "robot@other-project.iam.gserviceaccount.c
  * holding kSa2TestSigner's public key. */
 static femu_profile_signer_key_t g_sa2_signers[2];
 
+static femu_slice_t sa2_modulus(const femu_rsa2048_key_t *key) {
+  static uint8_t moduli[2][FEMU_RSA2048_BYTES];
+  uint8_t *bytes = moduli[key == &kSa2TestSigner ? 0 : 1];
+  femu_rsa2048_public_modulus(key, bytes);
+  return femu_slice_from_bytes(bytes, FEMU_RSA2048_BYTES);
+}
+
 static void sa2_trust_signers(sac_env_t *e) {
   memset(g_sa2_signers, 0, sizeof(g_sa2_signers));
   g_sa2_signers[0].service_account = femu_slice_from_cstr(kSa2OwnSigner);
   g_sa2_signers[0].kid = femu_slice_from_cstr("k1");
-  femu_rsa2048_public_modulus(&kSa2TestSigner, g_sa2_signers[0].n_be);
+  g_sa2_signers[0].n_be = sa2_modulus(&kSa2TestSigner);
+  g_sa2_signers[0].e_be = femu_slice_from_bytes((const uint8_t *)"\x01\x00\x01", 3U);
   g_sa2_signers[1].service_account = femu_slice_from_cstr(kSa2OtherSigner);
-  femu_rsa2048_public_modulus(&kSa2TestSigner, g_sa2_signers[1].n_be);
+  g_sa2_signers[1].n_be = sa2_modulus(&kSa2TestSigner);
+  g_sa2_signers[1].e_be = femu_slice_from_bytes((const uint8_t *)"\x01\x00\x01", 3U);
   e->svc.profile.auth_custom_token_signers = g_sa2_signers;
   e->svc.profile.auth_custom_token_signer_count = 2U;
 }
@@ -1321,9 +1330,11 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_token_shapes(void) {
     memset(g_sa2_signers, 0, sizeof(g_sa2_signers));
     /* An untrusted-for-this-token signer first, the token's own second, without a kid. */
     g_sa2_signers[0].service_account = femu_slice_from_cstr(kSa2OtherSigner);
-    femu_rsa2048_public_modulus(&kSa2TestSigner, g_sa2_signers[0].n_be);
+    g_sa2_signers[0].n_be = sa2_modulus(&kSa2TestSigner);
+    g_sa2_signers[0].e_be = femu_slice_from_bytes((const uint8_t *)"\x01\x00\x01", 3U);
     g_sa2_signers[1].service_account = femu_slice_from_cstr(variant == 1 ? kAppspot : kSa2OwnSigner);
-    femu_rsa2048_public_modulus(&kSa2TestSigner, g_sa2_signers[1].n_be);
+    g_sa2_signers[1].n_be = sa2_modulus(&kSa2TestSigner);
+    g_sa2_signers[1].e_be = femu_slice_from_bytes((const uint8_t *)"\x01\x00\x01", 3U);
     e.svc.profile.auth_custom_token_signers = g_sa2_signers;
     e.svc.profile.auth_custom_token_signer_count = 2U;
     const char *issuer = variant == 1 ? kAppspot : kSa2OwnSigner;
@@ -1367,7 +1378,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_mutation_edges(void) {
   memset(g_sa2_signers, 0, sizeof(g_sa2_signers));
   g_sa2_signers[0].service_account = femu_slice_from_cstr(kSa2OwnSigner);
   g_sa2_signers[0].kid = femu_slice_from_cstr("k");
-  femu_rsa2048_public_modulus(&kSa2TestSigner, g_sa2_signers[0].n_be);
+  g_sa2_signers[0].n_be = sa2_modulus(&kSa2TestSigner);
+  g_sa2_signers[0].e_be = femu_slice_from_bytes((const uint8_t *)"\x01\x00\x01", 3U);
   e.svc.profile.auth_custom_token_signers = g_sa2_signers;
   e.svc.profile.auth_custom_token_signer_count = 1U;
   const char *claims = sa2_ct_claims(&e, kSa2OwnSigner, "\"kid-1\"", t0 - 10, 3600, "");
@@ -1447,8 +1459,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_config_edges(void) {
   n[1] = 0xFFU;
   CHECK(!sa2_parse(sa2_signer_doc(&arena, kAccount, n + 1, 255U, "AQAB"), &cfg, err, sizeof(err), NULL) &&
         strstr(err, "at least 2048 bits") != NULL);
-  CHECK(!sa2_parse(sa2_signer_doc(&arena, kAccount, n, 256U, "Aw"), &cfg, err, sizeof(err), NULL) &&
-        strstr(err, "exponent 65537 only") != NULL);
+  CHECK(sa2_parse(sa2_signer_doc(&arena, kAccount, n, 256U, "Aw"), &cfg, err, sizeof(err), NULL));
+  CHECK(femu_slice_eq(cfg.profile.auth_custom_token_signers[0].e_be, femu_slice_from_cstr("\x03")));
+  femu_config_destroy(&cfg);
   CHECK(!sa2_parse(sa2_signer_doc(&arena, kAccount, n, 256U, "AA"), &cfg, err, sizeof(err), NULL) &&
         strstr(err, "an RSA public key is not valid") != NULL);
 

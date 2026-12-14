@@ -1278,8 +1278,19 @@ static bool service_account_address(femu_slice_t address) {
   return local > 0U && femu_slice_eq(domain, femu_slice_from_cstr("appspot.gserviceaccount.com"));
 }
 
-/* One JWK of a signer (`parse_jwk`, custom_token.rs 176-200). This build verifies RS256 with 2048-bit keys and the
- * exponent 65537 only, so it refuses any other key it would otherwise have to ignore. */
+/* Preserve the diagnostic for invalid components even when the modulus is also too short. */
+static const char *auth_rsa_key_error(femu_slice_t n, femu_slice_t e) {
+  /* rsa 0.9.10 limits normalized components to 4096 and 33 bits respectively. */
+  if (n.len > 512U || e.len > 5U || (e.len == 5U && e.ptr[0] > 1U)) return "an RSA public key is not valid";
+  if (femu_rsa_public_key_valid(n, e)) return NULL;
+  if (n.len != 0U && (n.ptr[n.len - 1U] & 1U) != 0U && e.len != 0U && (e.len > 1U || e.ptr[0] >= 3U) &&
+      (n.len < FEMU_RSA2048_BYTES || (n.len == FEMU_RSA2048_BYTES && n.ptr[0] < 0x80U))) {
+    return "every RSA key must be at least 2048 bits";
+  }
+  return "an RSA public key is not valid";
+}
+
+/* One JWK of a signer (`parse_jwk`, custom_token.rs 176-200). */
 static bool read_signer_key(cfg_ctx_t *c, femu_slice_t account, const femu_json_val_t *key,
                             femu_profile_signer_key_t *out, femu_arena_t *scratch) {
   char who[160];
@@ -1303,19 +1314,9 @@ static bool read_signer_key(cfg_ctx_t *c, femu_slice_t account, const femu_json_
     while (parts[i].len > 0U && parts[i].ptr[0] == 0U) parts[i] = femu_slice_from_bytes(parts[i].ptr + 1U, parts[i].len - 1U);
   }
   femu_slice_t n = parts[0], e = parts[1];
-  /* `RsaPublicKey::new` refuses an even modulus and an exponent below 3; a key under 2048 bits is a mistake. */
-  if (n.len == 0U || (n.ptr[n.len - 1U] & 1U) == 0U || e.len == 0U || (e.len == 1U && e.ptr[0] < 3U)) {
-    return cfg_fail(c, "auth.customTokenSigners: %s: an RSA public key is not valid", who);
-  }
-  if (n.len < 256U || (n.len == 256U && n.ptr[0] < 0x80U)) {
-    return cfg_fail(c, "auth.customTokenSigners: %s: every RSA key must be at least 2048 bits", who);
-  }
-  static const uint8_t k65537[3] = {1U, 0U, 1U};
-  if (n.len != 256U || e.len != 3U || memcmp(e.ptr, k65537, 3U) != 0) {
-    return cfg_fail(c, "auth.customTokenSigners: %s: femu_cli verifies 2048-bit keys with the exponent 65537 only "
-                       "(unsupported)", who);
-  }
-  memcpy(out->n_be, n.ptr, 256U);
+  const char *error = auth_rsa_key_error(n, e);
+  if (error != NULL) return cfg_fail(c, "auth.customTokenSigners: %s: %s", who, error);
+  if (!auth_copy(c, n, &out->n_be) || !auth_copy(c, e, &out->e_be)) return cfg_fail(c, "out of memory");
   const femu_json_val_t *kid = member(key, "kid");
   femu_slice_t kid_text = kid != NULL && kid->kind == FEMU_JSON_STRING ? kid->u.str_val : femu_slice_from_cstr("");
   if (!auth_copy(c, account, &out->service_account) || !auth_copy(c, kid_text, &out->kid)) {
@@ -1403,8 +1404,7 @@ static bool read_idp_scopes(cfg_ctx_t *c, const femu_json_val_t *v, femu_profile
 }
 
 /* One key of an issuer (`IdpSignerTrust::from_jwks` 47-70, `check_signing_key` 258-276, custom_token.rs
- * `parse_jwk` 172-200), in the reference's order. This build verifies 2048-bit keys with the exponent 65537 only,
- * so it refuses any other key rather than keep one it could never verify with. */
+ * `parse_jwk` 172-200), in the reference's order. */
 static bool read_idp_key(cfg_ctx_t *c, femu_slice_t issuer, const femu_json_val_t *key, femu_profile_idp_key_t *out,
                          femu_arena_t *scratch) {
   int il = (int)(issuer.len < 120U ? issuer.len : 120U);
@@ -1442,22 +1442,13 @@ static bool read_idp_key(cfg_ctx_t *c, femu_slice_t issuer, const femu_json_val_
     while (parts[i].len > 0U && parts[i].ptr[0] == 0U) parts[i] = femu_slice_from_bytes(parts[i].ptr + 1U, parts[i].len - 1U);
   }
   femu_slice_t n = parts[0], e = parts[1];
-  if (n.len == 0U || (n.ptr[n.len - 1U] & 1U) == 0U || e.len == 0U || (e.len == 1U && e.ptr[0] < 3U)) {
-    return cfg_fail(c, "auth.idpSigners: %.*s: an RSA public key is not valid", il, ip);
-  }
-  if (n.len < 256U || (n.len == 256U && n.ptr[0] < 0x80U)) {
-    return cfg_fail(c, "auth.idpSigners: %.*s: every RSA key must be at least 2048 bits", il, ip);
-  }
-  static const uint8_t k65537[3] = {1U, 0U, 1U};
-  if (n.len != 256U || e.len != 3U || memcmp(e.ptr, k65537, 3U) != 0) {
-    return cfg_fail(c, "auth.idpSigners: %.*s: femu_cli verifies 2048-bit keys with the exponent 65537 only "
-                       "(unsupported)", il, ip);
-  }
+  const char *error = auth_rsa_key_error(n, e);
+  if (error != NULL) return cfg_fail(c, "auth.idpSigners: %.*s: %s", il, ip, error);
   const femu_json_val_t *kid = member(key, "kid");
   if (kid == NULL || kid->kind != FEMU_JSON_STRING || kid->u.str_val.len == 0U) {
     return cfg_fail(c, "auth.idpSigners: %.*s: every key needs a kid", il, ip);
   }
-  memcpy(out->n_be, n.ptr, 256U);
+  if (!auth_copy(c, n, &out->n_be) || !auth_copy(c, e, &out->e_be)) return cfg_fail(c, "out of memory");
   if (!auth_copy(c, issuer, &out->issuer) || !auth_copy(c, kid->u.str_val, &out->kid)) return cfg_fail(c, "out of memory");
   return true;
 }

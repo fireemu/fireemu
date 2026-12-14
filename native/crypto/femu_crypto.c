@@ -1229,13 +1229,13 @@ bool femu_crypto_random_bytes(uint8_t *out, size_t len) {
 #endif
 }
 
-/* --- RSA-2048 with e = 65537, RSASSA-PKCS1-v1_5 / SHA-256 (RFC 8017) ---
+/* --- RSA, RSASSA-PKCS1-v1_5 / SHA-256 (RFC 8017) ---
  * Fixed-width little-endian 64-bit limbs and Montgomery multiplication (CIOS). The same arithmetic serves
- * the 2048-bit modulus (32 limbs) and the 1024-bit prime candidates (16 limbs). */
+ * public verification through 8192 bits, RSA-2048 signing and 1024-bit prime candidates. */
 
 typedef unsigned __int128 rsa_u128_t;
 
-#define RSA_MAX_LIMBS       FEMU_RSA2048_LIMBS
+#define RSA_MAX_LIMBS       (FEMU_RSA_MAX_BYTES / 8U)
 #define RSA_PRIME_LIMBS     (FEMU_RSA2048_LIMBS / 2U)
 #define RSA_PUBLIC_EXPONENT 65537ULL
 #define RSA_MR_ROUNDS       12U
@@ -1416,11 +1416,11 @@ static uint64_t rsa_mod_small(const uint64_t *a, size_t k, uint64_t divisor) {
   return (uint64_t)rem;
 }
 
-/* EMSA-PKCS1-v1_5 (RFC 8017 section 9.2) of SHA-256(`message`) for a 2048-bit modulus. */
-static void rsa_emsa_pkcs1_sha256(femu_slice_t message, uint8_t em[FEMU_RSA2048_BYTES]) {
+/* EMSA-PKCS1-v1_5 (RFC 8017 section 9.2) of SHA-256(`message`) for a modulus of len bytes. */
+static void rsa_emsa_pkcs1_sha256(femu_slice_t message, uint8_t *em, size_t len) {
   static const uint8_t k_digest_info[19] = {0x30U, 0x31U, 0x30U, 0x0DU, 0x06U, 0x09U, 0x60U, 0x86U, 0x48U, 0x01U,
                                             0x65U, 0x03U, 0x04U, 0x02U, 0x01U, 0x05U, 0x00U, 0x04U, 0x20U};
-  size_t pad_end = FEMU_RSA2048_BYTES - sizeof(k_digest_info) - FEMU_SHA256_DIGEST_BYTES - 1U;
+  size_t pad_end = len - sizeof(k_digest_info) - FEMU_SHA256_DIGEST_BYTES - 1U;
   em[0] = 0x00U;
   em[1] = 0x01U;
   memset(em + 2U, 0xFF, pad_end - 2U);
@@ -1429,51 +1429,91 @@ static void rsa_emsa_pkcs1_sha256(femu_slice_t message, uint8_t em[FEMU_RSA2048_
   femu_sha256(message, em + pad_end + 1U + sizeof(k_digest_info));
 }
 
+/* Only public exponents may control the multiplication schedule. */
+static void rsa_public_pow(const rsa_mont_t *m, uint64_t *out, const uint64_t *base,
+                           const uint64_t *exp, size_t bits) {
+  uint64_t base_mont[RSA_MAX_LIMBS];
+  uint64_t unit[RSA_MAX_LIMBS] = {1ULL};
+  rsa_mont_mul(m, base_mont, base, m->rr);
+  while (bits > 0U && ((exp[(bits - 1U) / 64U] >> ((bits - 1U) % 64U)) & 1ULL) == 0ULL) bits--;
+  memcpy(out, m->one, m->k * sizeof(*out));
+  for (size_t bit = bits; bit-- > 0U;) {
+    rsa_mont_mul(m, out, out, out);
+    if (((exp[bit / 64U] >> (bit % 64U)) & 1ULL) != 0ULL) rsa_mont_mul(m, out, out, base_mont);
+  }
+  rsa_mont_mul(m, out, out, unit);
+}
+
 static bool rsa_public_check(const rsa_mont_t *m, const uint64_t *sig, const uint8_t em[FEMU_RSA2048_BYTES]) {
   uint64_t exp[1] = {RSA_PUBLIC_EXPONENT};
-  uint64_t opened[RSA_MAX_LIMBS];
+  uint64_t opened[FEMU_RSA2048_LIMBS];
   uint8_t opened_be[FEMU_RSA2048_BYTES];
-  rsa_mod_pow(m, opened, sig, exp, 17U);
-  rsa_limbs_to_be(opened, RSA_MAX_LIMBS, opened_be);
+  rsa_public_pow(m, opened, sig, exp, 17U);
+  rsa_limbs_to_be(opened, FEMU_RSA2048_LIMBS, opened_be);
   return femu_ct_slice_eq(femu_slice_from_bytes(opened_be, FEMU_RSA2048_BYTES),
                           femu_slice_from_bytes(em, FEMU_RSA2048_BYTES));
+}
+
+bool femu_rsa_public_key_valid(femu_slice_t n, femu_slice_t e) {
+  return n.ptr != NULL && n.len >= FEMU_RSA2048_BYTES && n.len <= FEMU_RSA_MAX_BYTES &&
+         n.ptr[0] != 0U && (n.len > FEMU_RSA2048_BYTES || n.ptr[0] >= 0x80U) &&
+         (n.ptr[n.len - 1U] & 1U) != 0U && e.ptr != NULL && e.len > 0U && e.len <= n.len &&
+         e.ptr[0] != 0U && (e.len > 1U || e.ptr[0] >= 3U) && (e.ptr[e.len - 1U] & 1U) != 0U &&
+         (e.len < n.len || memcmp(e.ptr, n.ptr, n.len) < 0);
+}
+
+/* The caller bounds bytes.len by 8*k. Zero extension includes the unused high bytes of a partial limb. */
+static void rsa_import(uint64_t *out, size_t k, femu_slice_t bytes) {
+  memset(out, 0, k * sizeof(*out));
+  for (size_t i = 0U; i < bytes.len; i++) {
+    out[i / 8U] |= (uint64_t)bytes.ptr[bytes.len - 1U - i] << (8U * (i % 8U));
+  }
+}
+
+bool femu_rsa_verify_pkcs1_sha256(femu_slice_t n, femu_slice_t e, femu_slice_t message, femu_slice_t signature) {
+  if (!femu_rsa_public_key_valid(n, e) || signature.ptr == NULL || signature.len != n.len ||
+      (message.ptr == NULL && message.len != 0U) || memcmp(signature.ptr, n.ptr, n.len) >= 0) return false;
+  size_t k = (n.len + 7U) / 8U;
+  uint64_t modulus[RSA_MAX_LIMBS], sig[RSA_MAX_LIMBS], exp[RSA_MAX_LIMBS], opened[RSA_MAX_LIMBS];
+  rsa_import(modulus, k, n);
+  rsa_import(sig, k, signature);
+  rsa_import(exp, k, e);
+  rsa_mont_t m;
+  rsa_mont_init(&m, modulus, k);
+  rsa_public_pow(&m, opened, sig, exp, 8U * e.len);
+
+  uint8_t em[FEMU_RSA_MAX_BYTES];
+  rsa_emsa_pkcs1_sha256(message, em, n.len);
+  uint64_t expected[RSA_MAX_LIMBS];
+  rsa_import(expected, k, femu_slice_from_bytes(em, n.len));
+  return rsa_limbs_equal(opened, expected, k);
 }
 
 bool femu_rsa2048_verify_pkcs1_sha256(const uint8_t n_be[FEMU_RSA2048_BYTES],
                                       femu_slice_t message,
                                       femu_slice_t signature) {
-  if (n_be == NULL || signature.ptr == NULL || signature.len != FEMU_RSA2048_BYTES) return false;
-  if ((n_be[0] & 0x80U) == 0U || (n_be[FEMU_RSA2048_BYTES - 1U] & 1U) == 0U) return false;
-  uint64_t n[RSA_MAX_LIMBS];
-  uint64_t sig[RSA_MAX_LIMBS];
-  uint64_t scratch[RSA_MAX_LIMBS];
-  rsa_limbs_from_be(n, RSA_MAX_LIMBS, n_be);
-  rsa_limbs_from_be(sig, RSA_MAX_LIMBS, signature.ptr);
-  if (rsa_sub(scratch, sig, n, RSA_MAX_LIMBS) == 0ULL) return false; /* signature >= modulus */
-  rsa_mont_t m;
-  rsa_mont_init(&m, n, RSA_MAX_LIMBS);
-  uint8_t em[FEMU_RSA2048_BYTES];
-  rsa_emsa_pkcs1_sha256(message, em);
-  return rsa_public_check(&m, sig, em);
+  static const uint8_t exponent[] = {1U, 0U, 1U};
+  return femu_rsa_verify_pkcs1_sha256(femu_slice_from_bytes(n_be, FEMU_RSA2048_BYTES),
+                                      femu_slice_from_bytes(exponent, sizeof(exponent)), message, signature);
 }
 
 bool femu_rsa2048_sign_pkcs1_sha256(const femu_rsa2048_key_t *key,
                                     femu_slice_t message,
                                     uint8_t out_sig[FEMU_RSA2048_BYTES]) {
   if (key == NULL || out_sig == NULL) return false;
-  if ((key->n[RSA_MAX_LIMBS - 1U] >> 63U) == 0ULL || (key->n[0] & 1ULL) == 0ULL) return false;
+  if ((key->n[FEMU_RSA2048_LIMBS - 1U] >> 63U) == 0ULL || (key->n[0] & 1ULL) == 0ULL) return false;
   uint8_t em[FEMU_RSA2048_BYTES];
-  uint64_t em_limbs[RSA_MAX_LIMBS];
-  uint64_t sig[RSA_MAX_LIMBS];
-  rsa_emsa_pkcs1_sha256(message, em);
-  rsa_limbs_from_be(em_limbs, RSA_MAX_LIMBS, em);
+  uint64_t em_limbs[FEMU_RSA2048_LIMBS];
+  uint64_t sig[FEMU_RSA2048_LIMBS];
+  rsa_emsa_pkcs1_sha256(message, em, sizeof(em));
+  rsa_limbs_from_be(em_limbs, FEMU_RSA2048_LIMBS, em);
   rsa_mont_t m;
-  rsa_mont_init(&m, key->n, RSA_MAX_LIMBS);
-  rsa_mod_pow(&m, sig, em_limbs, key->d, 64U * RSA_MAX_LIMBS);
+  rsa_mont_init(&m, key->n, FEMU_RSA2048_LIMBS);
+  rsa_mod_pow(&m, sig, em_limbs, key->d, 64U * FEMU_RSA2048_LIMBS);
   /* Never release a signature the public key does not open (a miscomputed one could expose the key). */
   bool ok = rsa_public_check(&m, sig, em);
   if (ok) {
-    rsa_limbs_to_be(sig, RSA_MAX_LIMBS, out_sig);
+    rsa_limbs_to_be(sig, FEMU_RSA2048_LIMBS, out_sig);
   } else {
     memset(out_sig, 0, FEMU_RSA2048_BYTES);
   }
@@ -1482,7 +1522,7 @@ bool femu_rsa2048_sign_pkcs1_sha256(const femu_rsa2048_key_t *key,
 }
 
 void femu_rsa2048_public_modulus(const femu_rsa2048_key_t *key, uint8_t out_n_be[FEMU_RSA2048_BYTES]) {
-  rsa_limbs_to_be(key->n, RSA_MAX_LIMBS, out_n_be);
+  rsa_limbs_to_be(key->n, FEMU_RSA2048_LIMBS, out_n_be);
 }
 
 void femu_rsa2048_wipe(femu_rsa2048_key_t *key) {
@@ -1494,7 +1534,7 @@ static bool rsa_is_probable_prime(const uint64_t p[RSA_PRIME_LIMBS]) {
   const size_t k = RSA_PRIME_LIMBS;
   rsa_mont_t m;
   rsa_mont_init(&m, p, k);
-  uint64_t minus_one[RSA_MAX_LIMBS];
+  uint64_t minus_one[FEMU_RSA2048_LIMBS];
   (void)rsa_sub(minus_one, m.n, m.one, k); /* (p - 1) * R mod p */
 
   /* p - 1 = 2^s * odd */
@@ -1529,7 +1569,7 @@ static bool rsa_is_probable_prime(const uint64_t p[RSA_PRIME_LIMBS]) {
     }
     if (tiny) base[0] = 2ULL;
 
-    uint64_t x[RSA_MAX_LIMBS];
+    uint64_t x[FEMU_RSA2048_LIMBS];
     rsa_mont_pow(&m, x, base, odd, 64U * k);
     if (rsa_limbs_equal(x, m.one, k) || rsa_limbs_equal(x, minus_one, k)) continue;
     bool witness_of_compositeness = true;
@@ -1602,8 +1642,8 @@ bool femu_rsa2048_generate_cancellable(femu_rsa2048_key_t *out_key, bool (*cance
   const size_t h = RSA_PRIME_LIMBS;
   uint64_t p[RSA_PRIME_LIMBS];
   uint64_t q[RSA_PRIME_LIMBS];
-  uint64_t phi[RSA_MAX_LIMBS];
-  uint64_t numerator[RSA_MAX_LIMBS + 1U];
+  uint64_t phi[FEMU_RSA2048_LIMBS];
+  uint64_t numerator[FEMU_RSA2048_LIMBS + 1U];
   memset(phi, 0, sizeof(phi));
   memset(numerator, 0, sizeof(numerator));
   bool ok = rsa_generate_prime(p, cancel, ctx) && rsa_generate_prime(q, cancel, ctx) && !rsa_limbs_equal(p, q, h);
@@ -1631,23 +1671,23 @@ bool femu_rsa2048_generate_cancellable(femu_rsa2048_key_t *out_key, bool (*cance
       phi[i + h] = carry;
     }
     /* d = (1 + c * phi) / e, with c = -phi^-1 mod e so that the division is exact. */
-    uint64_t phi_mod_e = rsa_mod_small(phi, RSA_MAX_LIMBS, RSA_PUBLIC_EXPONENT);
+    uint64_t phi_mod_e = rsa_mod_small(phi, FEMU_RSA2048_LIMBS, RSA_PUBLIC_EXPONENT);
     ok = phi_mod_e != 0ULL;
     if (ok) {
       uint64_t c = RSA_PUBLIC_EXPONENT - rsa_inverse_mod_e(phi_mod_e);
       uint64_t carry = 1ULL;
-      for (size_t i = 0U; i < RSA_MAX_LIMBS; i++) {
+      for (size_t i = 0U; i < FEMU_RSA2048_LIMBS; i++) {
         rsa_u128_t acc = (rsa_u128_t)phi[i] * c + carry;
         numerator[i] = (uint64_t)acc;
         carry = (uint64_t)(acc >> 64U);
       }
-      numerator[RSA_MAX_LIMBS] = carry;
+      numerator[FEMU_RSA2048_LIMBS] = carry;
       rsa_u128_t rem = 0U;
-      for (size_t i = RSA_MAX_LIMBS + 1U; i-- > 0U;) {
+      for (size_t i = FEMU_RSA2048_LIMBS + 1U; i-- > 0U;) {
         rsa_u128_t cur = (rem << 64U) | numerator[i];
         uint64_t quotient = (uint64_t)(cur / RSA_PUBLIC_EXPONENT);
         rem = cur % RSA_PUBLIC_EXPONENT;
-        if (i < RSA_MAX_LIMBS) {
+        if (i < FEMU_RSA2048_LIMBS) {
           out_key->d[i] = quotient;
         } else if (quotient != 0ULL) {
           ok = false;
