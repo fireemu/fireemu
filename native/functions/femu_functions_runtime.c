@@ -11,6 +11,7 @@
 #include "femu_functions_pal.h"
 #include "femu_auth_blocking.h"
 #include "femu_functions.h"
+#include "femu_eventarc_port.h"
 #include "femu_functions_discovery.h"
 #include "femu_functions_python.h"
 #include "femu_hub.h"
@@ -1148,6 +1149,11 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
              femu_server_connect_host(rt->srv->bind_hosts.tasks, host_buf),
              (unsigned)rt->srv->bound_product_port[FEMU_PRODUCT_TASKS]);
   }
+  if (rt->srv->bound_product_port[FEMU_PRODUCT_EVENTARC] != 0U) {
+    snprintf(fixed_vars[n_fixed++], 512U, "CLOUD_EVENTARC_EMULATOR_HOST=http://%s:%u",
+             femu_server_connect_host(rt->srv->bind_hosts.eventarc, host_buf),
+             (unsigned)rt->srv->bound_product_port[FEMU_PRODUCT_EVENTARC]);
+  }
   snprintf(fixed_vars[n_fixed++], 512U, "CLOUDSDK_CONFIG=%s/gcloud", rt->sandbox_dir);
   snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_APPLICATION_CREDENTIALS=%s/no-credentials.json", rt->sandbox_dir);
   if (rt->is_python) {
@@ -2095,6 +2101,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           }
           femu_fn_registry_destroy(&rt->registry);
           rt->registry = next_reg;
+          femu_eventarc_sync_manifest(rt->srv, &rt->registry);
           memset(rt->started, 0, sizeof(rt->started));
           memset(rt->alive, 0, sizeof(rt->alive));
           memset(rt->worker_gen, 0, sizeof(rt->worker_gen));
@@ -6189,7 +6196,8 @@ static const char *rt_trigger_kind_name(femu_fn_trigger_kind_t k) {
     case FEMU_FN_TRIG_AUTH: return "auth";
     case FEMU_FN_TRIG_AUTH_BLOCKING: return "blockingAuth";
     case FEMU_FN_TRIG_PUBSUB: return "pubsub";
-    case FEMU_FN_TRIG_ALERT: return "eventarc";
+    case FEMU_FN_TRIG_ALERT:
+    case FEMU_FN_TRIG_EVENTARC: return "eventarc";
     case FEMU_FN_TRIG_REMOTE_CONFIG: return "remoteConfig";
     case FEMU_FN_TRIG_SCHEDULE: return "schedule";
     case FEMU_FN_TRIG_TASKS: return "tasks";
@@ -6256,6 +6264,12 @@ static void rt_ui_trigger(fn_dynbuf_t *out, const femu_fn_def_t *def) {
       fn_db_put_json_str(out, def->alert_type, strlen(def->alert_type));
       if (def->alert_has_app) rt_ui_string(out, "appid", def->alert_app);
       fn_db_puts(out, "}");
+      break;
+    case FEMU_FN_TRIG_EVENTARC:
+      rt_ui_string(out, "event", def->eventarc_event_type);
+      rt_ui_string(out, "channel", def->eventarc_channel);
+      fn_db_puts(out, ",\"filters\":");
+      fn_db_puts(out, def->eventarc_filters_json[0] ? def->eventarc_filters_json : "{}");
       break;
     case FEMU_FN_TRIG_REMOTE_CONFIG: break;
     case FEMU_FN_TRIG_SCHEDULE: {
@@ -7487,6 +7501,73 @@ bool femu_fn_ui_alert(femu_fn_runtime_t *rt, femu_slice_t type, femu_slice_t app
   *delivered = tx.count;
   rt_commit_trigger_batch(rt, &tx);
   return true;
+}
+
+int femu_fn_eventarc_dispatch(femu_fn_runtime_t *rt, const femu_ea_registry_t *reg, const char *channel,
+                              const femu_ea_published_event_t *evs, size_t count, uint32_t *delivered) {
+  *delivered = 0U;
+  if (!rt || !reg) return 3;
+  if (!rt->outbox.background_triggers_enabled || count == 0U) return 0;
+  femu_fn_outbox_tx_t tx;
+  femu_fn_outbox_stage_begin(&tx);
+  femu_i128_t at = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
+  uint64_t now = rt_now_virtual_ms(rt);
+  for (size_t e = 0U; e < count; e++) {
+    const femu_ea_published_event_t *ev = &evs[e];
+    const char **fns = NULL;
+    size_t fcount = 0U;
+    bool lim = false;
+    if (!femu_ea_registry_match(reg, channel, ev->event_type, ev->attrs, ev->attr_count,
+                                FEMU_FN_MAX_ACTIVE_RECORDS, &fns, &fcount, &lim)) {
+      femu_fn_outbox_stage_abort(&tx);
+      return lim ? 1 : 3;
+    }
+    for (size_t f = 0U; f < fcount; f++) {
+      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, fns[f]);
+      if (!def) continue;
+      if (!femu_fn_outbox_stage_add(&rt->outbox, &tx, def, "eventarc", channel,
+                                    ev->event_json, ev->event_json_len,
+                                    ev->raw_data, ev->raw_data ? strlen(ev->raw_data) : 0U, now)) {
+        free(fns);
+        femu_fn_outbox_stage_abort(&tx);
+        return 1;
+      }
+      rt_causal_mark_staged(&tx, ev->event_type, at);
+    }
+    free(fns);
+  }
+  *delivered = tx.count;
+  rt_commit_trigger_batch(rt, &tx);
+  return 0;
+}
+
+const char *femu_fn_eventarc_resolve_fn(const femu_fn_runtime_t *rt, const char *project,
+                                        const char *trigger_name, const femu_ea_parsed_trigger_t *parsed) {
+  if (!rt || !project || !trigger_name || !parsed) return NULL;
+  for (uint32_t i = 0U; i < rt->registry.count; i++) {
+    const femu_fn_def_t *def = &rt->registry.defs[i];
+    if (def->kind != FEMU_FN_TRIG_ALERT && def->kind != FEMU_FN_TRIG_EVENTARC) continue;
+    const char *ev_type = def->kind == FEMU_FN_TRIG_ALERT ? FEMU_FN_ALERT_EVENT : def->eventarc_event_type;
+    const char *ch = def->kind == FEMU_FN_TRIG_ALERT ? FEMU_EA_GOOGLE_CHANNEL : def->eventarc_channel;
+    if (strcmp(ev_type, parsed->event_type) != 0) continue;
+    char canon[512];
+    if (strcmp(ch, FEMU_EA_GOOGLE_CHANNEL) == 0) {
+      snprintf(canon, sizeof(canon), "%s", FEMU_EA_GOOGLE_CHANNEL);
+    } else if (strncmp(ch, "projects/", 9U) == 0) {
+      snprintf(canon, sizeof(canon), "%s", ch);
+    } else {
+      snprintf(canon, sizeof(canon), "projects/%s/%s", project, ch);
+    }
+    if (strcmp(canon, parsed->match_channel) != 0) continue;
+    char key[512];
+    if (strcmp(ch, FEMU_EA_GOOGLE_CHANNEL) == 0) {
+      snprintf(key, sizeof(key), "%s-%s-0", def->region, def->name);
+    } else {
+      snprintf(key, sizeof(key), "%s-%s-0-%s", def->region, def->name, ch);
+    }
+    if (strcmp(trigger_name, key) == 0) return def->name;
+  }
+  return NULL;
 }
 
 const femu_fn_def_t *femu_fn_ui_lookup(const femu_fn_runtime_t *rt, femu_slice_t name) {

@@ -238,7 +238,8 @@ typedef enum {
   FEMU_FN_TRIG_SCHEDULE = 7,
   FEMU_FN_TRIG_TASKS = 8,
   FEMU_FN_TRIG_REMOTE_CONFIG = 9,
-  FEMU_FN_TRIG_ALERT = 10
+  FEMU_FN_TRIG_ALERT = 10,
+  FEMU_FN_TRIG_EVENTARC = 11
 } femu_fn_trigger_kind_t;
 
 typedef enum {
@@ -330,6 +331,9 @@ typedef struct {
   char pubsub_topic[128];
   char alert_type[129], alert_app[256];
   bool alert_has_app;
+  char eventarc_event_type[256];
+  char eventarc_channel[256];
+  char eventarc_filters_json[2048];
 
   femu_fn_task_queue_options_t task_queue;
 

@@ -52,6 +52,7 @@ const femu_product_ops_t femu_product_unimplemented_pubsub_ops = {
 /* The Realtime Database's port (native/rtdb/femu_rtdb_server.c). */
 extern const femu_product_ops_t femu_rtdb_product_ops;
 extern const femu_product_ops_t femu_tasks_product_ops;
+extern const femu_product_ops_t femu_eventarc_product_ops;
 
 typedef struct {
   const char *name;
@@ -68,6 +69,7 @@ static const product_row_t k_products[FEMU_PRODUCT_COUNT] = {
     [FEMU_PRODUCT_PUBSUB] = {"pubsub", FEMU_PRODUCT_PORT_PUBSUB_DEFAULT, "PUBSUB_EMULATOR_HOST",
                              &femu_ps_product_ops, &femu_product_unimplemented_pubsub_ops},
     [FEMU_PRODUCT_TASKS] = {"tasks", 9499U, "CLOUD_TASKS_EMULATOR_HOST", &femu_tasks_product_ops, NULL},
+    [FEMU_PRODUCT_EVENTARC] = {"eventarc", 9299U, "CLOUD_EVENTARC_EMULATOR_HOST", &femu_eventarc_product_ops, NULL},
 };
 
 static const product_row_t *row_of(femu_product_id_t id) {
@@ -194,7 +196,6 @@ static bool only_select(femu_slice_t item, femu_product_selection_t *selection, 
   else if (only_is(service, "firestore")) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_FIRESTORE;
   else if (only_is(service, "appcheck")) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_APPCHECK;
   else if (only_is(service, "hosting")) selection->hosting = true;
-  else if (only_is(service, "eventarc")) selection->eventarc = true;
   else {
     for (size_t id = 0U; id < FEMU_PRODUCT_COUNT; id++) {
       if (only_is(service, k_products[id].name)) {

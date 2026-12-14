@@ -43,7 +43,7 @@ typedef struct {
   uint16_t http_port, firestore_port, storage_port, functions_port, hosting_port;
   /* `daemon.databasePort` and `daemon.pubsubPort`: naming one also enables that product (reference `config.rs`
    * 5450-5457). */
-  bool has_database_port, has_pubsub_port, has_tasks_port, has_hub_port, has_ui_port, has_logging_port;
+  bool has_database_port, has_pubsub_port, has_tasks_port, has_eventarc_port, has_hub_port, has_ui_port, has_logging_port;
   bool has_functions_seed;
   uint64_t functions_seed;
   bool functions_tasks_virtual;
@@ -57,7 +57,7 @@ typedef struct {
   uint64_t functions_task_name_hold_ms;
   bool functions_task_name_hold_configured;
   bool task_clock_only_caller_times;
-  uint16_t database_port, pubsub_port, tasks_port, hub_port, ui_port, logging_port;
+  uint16_t database_port, pubsub_port, tasks_port, eventarc_port, hub_port, ui_port, logging_port;
 
   /* `projects.requireDemoPrefix` (reference default: true): a session's project must start with `demo-`. */
   bool has_require_demo_prefix;

@@ -1249,6 +1249,19 @@ function describeFunction(name, entryPoint, fn) {
       if (et.channel === undefined && evType === "google.firebase.remoteconfig.remoteConfig.v1.updated") {
         return { ...base, retry, trigger: { type: "remoteConfig" } };
       }
+      if (et.channel !== undefined) {
+        const ch = resolveVal(et.channel);
+        if (typeof ch === "string" && ch.length > 0) {
+          const ef = {};
+          if (filters && typeof filters === "object") {
+            for (const [k, v] of Object.entries(filters)) {
+              const rv = resolveVal(v);
+              if (typeof rv === "string") ef[k] = rv;
+            }
+          }
+          return { ...base, retry, trigger: { type: "eventarc", eventType: evType, channel: ch, filters: ef } };
+        }
+      }
       if (et.channel === undefined && evType === "google.firebase.firebasealerts.alerts.v1.published") {
         const alertFilters = { alerttype: resolveVal(filters.alerttype) };
         if (filters.appid !== undefined) alertFilters.appid = resolveVal(filters.appid);

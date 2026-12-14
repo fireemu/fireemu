@@ -1515,6 +1515,7 @@ static int cmd_up(int argc, char **argv) {
       [FEMU_PRODUCT_DATABASE] = "--database-port",
       [FEMU_PRODUCT_PUBSUB] = "--pubsub-port",
       [FEMU_PRODUCT_TASKS] = "--tasks-port",
+      [FEMU_PRODUCT_EVENTARC] = "--eventarc-port",
   };
   bool product_flag_given[FEMU_PRODUCT_COUNT] = {false};
   uint16_t product_flag_port[FEMU_PRODUCT_COUNT] = {0U};
@@ -1630,11 +1631,6 @@ static int cmd_up(int argc, char **argv) {
       ++i; /* applied above */
     } else if (strcmp(argv[i], "--no-config-discovery") == 0) {
       continue; /* applied above */
-    } else if (strcmp(argv[i], "--eventarc-port") == 0) {
-      fprintf(stderr, "femu_cli up: --eventarc-port: femu_cli has no Eventarc emulator (unsupported)\n");
-      up_owned_free(&owned);
-      free(appcheck_config);
-      return 2;
     } else if (strcmp(argv[i], "--firestore-port") == 0 || strcmp(argv[i], "--http-port") == 0 ||
                strcmp(argv[i], "--auth-port") == 0 || strcmp(argv[i], "--functions-port") == 0 || strcmp(argv[i], "--hosting-port") == 0 ||
                strcmp(argv[i], "--storage-port") == 0) {
@@ -1760,7 +1756,7 @@ static int cmd_up(int argc, char **argv) {
   }
   cfg.appcheck_targets = &selection.appcheck_targets;
   cfg.extended_appcheck_clock = selection.given && selection.appcheck_targets == FEMU_APPCHECK_TARGET_APPCHECK &&
-                                !selection.hosting && !selection.eventarc;
+                                !selection.hosting;
   for (size_t i = 0U; i < FEMU_PRODUCT_COUNT; i++) {
     if (selection.named[i]) cfg.extended_appcheck_clock = false;
   }
@@ -1817,6 +1813,9 @@ static int cmd_up(int argc, char **argv) {
       if (owned.config.has_tasks_port) {
         femu_product_port_request_set(&requests[FEMU_PRODUCT_TASKS], true, owned.config.tasks_port);
       }
+      if (owned.config.has_eventarc_port) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_EVENTARC], true, owned.config.eventarc_port);
+      }
       if (owned.config.has_database_port) {
         femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], true, owned.config.database_port);
       }
@@ -1829,6 +1828,10 @@ static int cmd_up(int argc, char **argv) {
       if (owned.firebase_json.has_tasks) {
         femu_product_port_request_set(&requests[FEMU_PRODUCT_TASKS], owned.firebase_json.has_tasks_port,
                                       owned.firebase_json.tasks_port);
+      }
+      if (owned.firebase_json.has_eventarc) {
+        femu_product_port_request_set(&requests[FEMU_PRODUCT_EVENTARC], owned.firebase_json.has_eventarc_port,
+                                      owned.firebase_json.eventarc_port);
       }
       if (owned.firebase_json.has_database) {
         femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], owned.firebase_json.has_database_port,
@@ -1843,16 +1846,24 @@ static int cmd_up(int argc, char **argv) {
       if (product_flag_given[id]) femu_product_port_request_set(&requests[id], true, product_flag_port[id]);
     }
     bool primary = cfg.hosting_config != NULL || selection.appcheck_targets != 0U || selection.named[FEMU_PRODUCT_DATABASE] || selection.named[FEMU_PRODUCT_PUBSUB];
-    if (!femu_only_startable(primary, selection.named[FEMU_PRODUCT_TASKS], requests[FEMU_PRODUCT_TASKS].configured)) {
+    bool support_named = selection.named[FEMU_PRODUCT_TASKS] || selection.named[FEMU_PRODUCT_EVENTARC];
+    bool support_configured = (selection.named[FEMU_PRODUCT_TASKS] && requests[FEMU_PRODUCT_TASKS].configured) ||
+                              (selection.named[FEMU_PRODUCT_EVENTARC] && requests[FEMU_PRODUCT_EVENTARC].configured);
+    if (!femu_only_startable(primary, support_named, support_configured)) {
       fprintf(stderr, "error: No emulators to start: Eventarc and Cloud Tasks are support emulators and a standalone --only selection must name a configured emulators.eventarc or emulators.tasks entry\n");
       free(appcheck_config);
       up_owned_free(&owned);
       return 1;
     }
-    /* The reference starts its Tasks listener with the selected Functions backend. */
-    bool starts_tasks = cfg.functions_dir != NULL && cfg.functions_dir[0] != '\0';
+    /* The reference starts its Tasks and Eventarc listeners with the selected Functions backend
+     * (or standalone when explicitly selected and configured via --only). */
+    bool starts_functions = cfg.functions_dir != NULL && cfg.functions_dir[0] != '\0';
+    bool starts_tasks = starts_functions || (selection.given && selection.named[FEMU_PRODUCT_TASKS] && requests[FEMU_PRODUCT_TASKS].configured);
+    bool starts_eventarc = starts_functions || (selection.given && selection.named[FEMU_PRODUCT_EVENTARC] && requests[FEMU_PRODUCT_EVENTARC].configured);
     requests[FEMU_PRODUCT_TASKS].configured = starts_tasks;
     selection.named[FEMU_PRODUCT_TASKS] = starts_tasks;
+    requests[FEMU_PRODUCT_EVENTARC].configured = starts_eventarc;
+    selection.named[FEMU_PRODUCT_EVENTARC] = starts_eventarc;
     femu_product_ports_apply(&cfg, &selection, requests);
     bool hub_config = owned.has_config && owned.config.has_hub_port;
     bool hub_firebase = owned.has_firebase_json && owned.firebase_json.has_hub;
@@ -2023,6 +2034,7 @@ static int cmd_up(int argc, char **argv) {
     warn_exposed_listener("storage", cfg.hosts.storage, srv.bound_storage_port);
     warn_exposed_listener("functions", cfg.hosts.functions, srv.bound_functions_port);
     warn_exposed_listener("tasks", cfg.hosts.tasks, srv.bound_product_port[FEMU_PRODUCT_TASKS]);
+    warn_exposed_listener("eventarc", cfg.hosts.eventarc, srv.bound_product_port[FEMU_PRODUCT_EVENTARC]);
     warn_exposed_listener("pubsub", cfg.hosts.pubsub, srv.bound_product_port[FEMU_PRODUCT_PUBSUB]);
     warn_exposed_listener("database", cfg.hosts.database, srv.bound_product_port[FEMU_PRODUCT_DATABASE]);
   }

@@ -2746,19 +2746,39 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       def->blocking_refresh_token = (rft && rft->kind == FEMU_JSON_BOOL && rft->u.bool_val);
     } else if (strcmp(ttype, "eventarc") == 0) {
       const femu_json_val_t *filters = fn_jget(trig, "filters");
-      const femu_json_val_t *type = fn_jget(filters, "alerttype"), *app = fn_jget(filters, "appid");
-      char event[64], channel[16];
-      if (!fn_jcopy_str(trig, "eventType", event, sizeof(event)) || strcmp(event, FEMU_FN_ALERT_EVENT) ||
-          !fn_jcopy_str(trig, "channel", channel, sizeof(channel)) || strcmp(channel, "google") ||
-          !type || type->kind != FEMU_JSON_STRING || type->u.str_val.len >= sizeof(def->alert_type) ||
-          !fn_jcopy_str(filters, "alerttype", def->alert_type, sizeof(def->alert_type)) ||
-          (app && (app->kind != FEMU_JSON_STRING || app->u.str_val.len >= sizeof(def->alert_app) ||
-                   !fn_jcopy_str(filters, "appid", def->alert_app, sizeof(def->alert_app))))) {
-        fn_set_err(err_buf, err_cap, "invalid Firebase alert trigger %s", def->name);
+      char event[256], channel[256];
+      if (!fn_jcopy_str(trig, "eventType", event, sizeof(event)) || event[0] == '\0' ||
+          !fn_jcopy_str(trig, "channel", channel, sizeof(channel)) || channel[0] == '\0') {
+        fn_set_err(err_buf, err_cap, "invalid Eventarc trigger %s", def->name);
         goto fail;
       }
-      def->kind = FEMU_FN_TRIG_ALERT;
-      def->alert_has_app = app != NULL;
+      if (strcmp(event, FEMU_FN_ALERT_EVENT) == 0 && strcmp(channel, "google") == 0) {
+        const femu_json_val_t *type = fn_jget(filters, "alerttype"), *app = fn_jget(filters, "appid");
+        if (!type || type->kind != FEMU_JSON_STRING || type->u.str_val.len >= sizeof(def->alert_type) ||
+            !fn_jcopy_str(filters, "alerttype", def->alert_type, sizeof(def->alert_type)) ||
+            (app && (app->kind != FEMU_JSON_STRING || app->u.str_val.len >= sizeof(def->alert_app) ||
+                     !fn_jcopy_str(filters, "appid", def->alert_app, sizeof(def->alert_app))))) {
+          fn_set_err(err_buf, err_cap, "invalid Firebase alert trigger %s", def->name);
+          goto fail;
+        }
+        def->kind = FEMU_FN_TRIG_ALERT;
+        def->alert_has_app = app != NULL;
+      } else {
+        def->kind = FEMU_FN_TRIG_EVENTARC;
+        snprintf(def->eventarc_event_type, sizeof(def->eventarc_event_type), "%s", event);
+        snprintf(def->eventarc_channel, sizeof(def->eventarc_channel), "%s", channel);
+        if (filters && filters->kind == FEMU_JSON_OBJECT) {
+          femu_slice_t fj = {0};
+          if (femu_json_write(filters, &arena, &fj) == FEMU_JSON_OK && fj.len < sizeof(def->eventarc_filters_json)) {
+            memcpy(def->eventarc_filters_json, fj.ptr, fj.len);
+            def->eventarc_filters_json[fj.len] = '\0';
+          } else {
+            snprintf(def->eventarc_filters_json, sizeof(def->eventarc_filters_json), "{}");
+          }
+        } else {
+          snprintf(def->eventarc_filters_json, sizeof(def->eventarc_filters_json), "{}");
+        }
+      }
     } else if (strcmp(ttype, "remoteConfig") == 0) {
       def->kind = FEMU_FN_TRIG_REMOTE_CONFIG;
     } else if (strcmp(ttype, "pubsub") == 0) {

@@ -130,6 +130,7 @@ static void running(const femu_server_t *srv, femu_ps_buf_t *out) {
   emulator(out, "database", h->database, srv->bound_product_port[FEMU_PRODUCT_DATABASE]);
   emulator(out, "pubsub", h->pubsub, srv->bound_product_port[FEMU_PRODUCT_PUBSUB]);
   emulator(out, "tasks", h->tasks, srv->bound_product_port[FEMU_PRODUCT_TASKS]);
+  emulator(out, "eventarc", h->eventarc, srv->bound_product_port[FEMU_PRODUCT_EVENTARC]);
   emulator(out, "logging", srv->logging_addr[0] == '[' ? "::1" : "127.0.0.1", srv->bound_logging_port);
   emulator(out, "ui", "", femu_ui_bound_port(srv));
   emulator(out, "hub", h->hub, srv->bound_product_port[FEMU_HUB_SLOT]);

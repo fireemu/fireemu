@@ -325,6 +325,7 @@ static bool resolve(execution *x) {
   APPLY_PORT(PUBSUB, pubsub_port);
   APPLY_PORT(DATABASE, database_port);
   APPLY_PORT(TASKS, tasks_port);
+  APPLY_PORT(EVENTARC, eventarc_port);
   APPLY_PORT(HUB, hub_port);
   APPLY_PORT(LOGGING, logging_port);
 #undef APPLY_PORT

@@ -1,0 +1,89 @@
+#ifndef FEMU_EVENTARC_CHANNELS_H
+#define FEMU_EVENTARC_CHANNELS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "femu_eventarc.h"
+
+#define FEMU_EA_NANOS_PER_SECOND 1000000000ULL
+#define FEMU_EA_NANOS_PER_MILLI 1000000ULL
+
+#define FEMU_EA_DEFAULT_CREATE_NS 5381000000ULL
+#define FEMU_EA_DEFAULT_DELETE_NS 3880000000ULL
+
+typedef struct {
+  uint64_t create_ns;
+  uint64_t delete_ns;
+} femu_ea_timing_t;
+
+typedef enum {
+  FEMU_EA_LOOKUP_ABSENT = 0,
+  FEMU_EA_LOOKUP_READY,
+  FEMU_EA_LOOKUP_CREATING,
+  FEMU_EA_LOOKUP_DELETING
+} femu_ea_lookup_kind_t;
+
+typedef struct {
+  char name[512];
+  char uid[64];
+  uint64_t create_time;
+  uint64_t update_time;
+  char pubsub_topic[512];
+  bool active;
+} femu_ea_channel_view_t;
+
+typedef struct {
+  femu_ea_lookup_kind_t kind;
+  femu_ea_channel_view_t view;
+} femu_ea_lookup_t;
+
+typedef struct {
+  char location[128];
+  uint64_t project_number;
+  char id[128];
+  char uid[64];
+} femu_ea_position_t;
+
+typedef struct {
+  femu_ea_channel_view_t *items;
+  size_t count;
+  bool more;
+  bool unknown_position;
+} femu_ea_listing_t;
+
+void femu_ea_listing_free(femu_ea_listing_t *listing);
+
+typedef struct femu_ea_channel_store femu_ea_channel_store_t;
+
+femu_ea_channel_store_t *femu_ea_channel_store_create(void);
+void femu_ea_channel_store_destroy(femu_ea_channel_store_t *store);
+void femu_ea_channel_store_set_timing(femu_ea_channel_store_t *store, femu_ea_timing_t timing);
+
+void femu_ea_rfc3339(uint64_t nanos, char out[40]);
+uint64_t femu_ea_project_number(const char *project);
+void femu_ea_channel_view_write_pretty(femu_ea_buf_t *b, const femu_ea_channel_view_t *v, bool typed, int indent);
+
+bool femu_ea_position_encode(const femu_ea_position_t *pos, char *out, size_t out_cap);
+bool femu_ea_position_parse(const char *token, femu_ea_position_t *out);
+
+femu_ea_lookup_t femu_ea_channels_lookup(femu_ea_channel_store_t *store, const char *name, uint64_t now);
+void femu_ea_channels_declare(femu_ea_channel_store_t *store, const char *name, uint64_t now);
+
+/* Returns true if created (and fills op_name), false if channel already exists (409). */
+bool femu_ea_channels_create(femu_ea_channel_store_t *store, const char *name, uint64_t now,
+                             char *op_name, size_t op_cap);
+
+/* Returns true if deletion started (and fills op_name), false if absent or already deleting (404). */
+bool femu_ea_channels_delete(femu_ea_channel_store_t *store, const char *name, uint64_t now,
+                             char *op_name, size_t op_cap);
+
+/* Writes pretty-printed operation JSON (no trailing newline) into b. Returns false if operation not found. */
+bool femu_ea_channels_operation_pretty(femu_ea_channel_store_t *store, const char *op_name, uint64_t now,
+                                       femu_ea_buf_t *b);
+
+femu_ea_listing_t femu_ea_channels_list(femu_ea_channel_store_t *store, const char *project, const char *location,
+                                        const femu_ea_position_t *after, size_t limit, uint64_t now);
+
+#endif

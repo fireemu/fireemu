@@ -34,7 +34,7 @@
 /* Product ports: a later product (Realtime Database, Pub/Sub) listens on its own port and owns what its
  * connections carry (see `femu_product_port.h`). Reference `config.rs` 2131-2134: the default addresses. */
 #ifndef FEMU_SERVER_MAX_PRODUCT_PORTS
-#define FEMU_SERVER_MAX_PRODUCT_PORTS 5U
+#define FEMU_SERVER_MAX_PRODUCT_PORTS 6U
 #endif
 #define FEMU_PRODUCT_PORT_DATABASE_DEFAULT 9000U
 #define FEMU_PRODUCT_PORT_PUBSUB_DEFAULT 8085U

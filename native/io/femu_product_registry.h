@@ -23,6 +23,7 @@ typedef enum {
   FEMU_PRODUCT_DATABASE = 0,
   FEMU_PRODUCT_PUBSUB = 1,
   FEMU_PRODUCT_TASKS = 2,
+  FEMU_PRODUCT_EVENTARC = 3,
   FEMU_PRODUCT_COUNT
 } femu_product_id_t;
 
@@ -49,7 +50,7 @@ extern const femu_product_ops_t femu_product_unimplemented_pubsub_ops;
 typedef struct {
   bool given; /* `--only` was passed */
   bool named[FEMU_PRODUCT_COUNT];
-  bool hosting, eventarc;
+  bool hosting;
   unsigned appcheck_targets; /* Selected shared products, Functions, and App Check. */
 } femu_product_selection_t;
 

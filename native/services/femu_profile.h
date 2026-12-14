@@ -168,6 +168,11 @@ typedef struct {
 } femu_auth_provider_seed_t;
 
 typedef struct {
+  uint8_t digest[32];
+  bool has_cloud_platform;
+} femu_eventarc_oauth_cred_t;
+
+typedef struct {
   femu_profile_kind_t kind;
   bool production_exact;
 
@@ -266,6 +271,9 @@ typedef struct {
   bool auth_idp_assertions_signed;   /* `auth.idpAssertions`: `signed` (true) or `fixture` */
   bool eventarc_authentication_production;
   bool eventarc_from_credentials;
+  bool eventarc_oauth_configured;
+  const femu_eventarc_oauth_cred_t *eventarc_oauth_creds;
+  size_t eventarc_oauth_count;
   bool listen_stream_lifetime_one_hour; /* `firestore.listenStreamLifetime`: `oneHour` (true) or `unlimited` */
   bool auth_tenant_id_format_generated; /* `auth.tenantIdFormat`: `generated` (true) or `readable` */
   bool pubsub_dead_letter_iam;

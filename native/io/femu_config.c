@@ -729,6 +729,7 @@ static bool read_schema_numbers(cfg_ctx_t *c, const femu_json_val_t *root) {
                                                           &cfg->functions_seed)) ||
        !read_port(c, d, "storagePort", &cfg->has_storage_port, &cfg->storage_port) ||
        !read_port(c, d, "tasksPort", &cfg->has_tasks_port, &cfg->tasks_port) ||
+       !read_port(c, d, "eventarcPort", &cfg->has_eventarc_port, &cfg->eventarc_port) ||
        !read_port(c, d, "loggingPort", &cfg->has_logging_port, &cfg->logging_port) ||
        !read_port(c, d, "hubPort", &cfg->has_hub_port, &cfg->hub_port) ||
        !read_port(c, d, "uiPort", &cfg->has_ui_port, &cfg->ui_port))) return false;
@@ -804,7 +805,6 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (d == NULL) return true;
   if (d->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "daemon must be an object");
   if (!check_known(c, "daemon", d, k_daemon_keys, COUNT_OF(k_daemon_keys))) return false;
-  if (member(d, "eventarcPort") != NULL) return cfg_fail(c, "daemon.eventarcPort: femu_cli has no Eventarc emulator (unsupported)");
   const femu_json_val_t *caller_times = member(d, "callerTimes");
   if (caller_times != NULL) {
     if (caller_times->kind != FEMU_JSON_STRING ||
@@ -844,7 +844,7 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "hostingPort", "pubsubPort",
                                        "databasePort", "hubPort", "loggingPort", "uiPort", "clockStart", "clock", "callerTimes", "authProject",
-                                       "authProjectNumbers", "tasksPort", "seed"};
+                                       "authProjectNumbers", "tasksPort", "eventarcPort", "seed"};
   note_unimplemented(c, "daemon", d, k_read, COUNT_OF(k_read));
   return true;
 }
@@ -2718,7 +2718,12 @@ static bool read_eventarc(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
     p->eventarc_from_credentials = !auth;
   }
   if (catalog->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "%s", invalid);
-  for (size_t i = 0; i < catalog->u.object_val.count; ++i) {
+  size_t ccount = catalog->u.object_val.count;
+  femu_arena_t *a_store = auth_arena(c);
+  femu_eventarc_oauth_cred_t *creds =
+      ccount && a_store ? (femu_eventarc_oauth_cred_t *)femu_arena_alloc(a_store, ccount * sizeof(*creds)) : NULL;
+  if (ccount && !creds) return cfg_fail(c, "out of memory");
+  for (size_t i = 0; i < ccount; ++i) {
     femu_slice_t digest = catalog->u.object_val.members[i].key;
     const femu_json_val_t *entry = catalog->u.object_val.members[i].value;
     if (digest.len != 64 || entry->kind != FEMU_JSON_OBJECT || entry->u.object_val.count != 1)
@@ -2727,6 +2732,14 @@ static bool read_eventarc(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
       uint8_t ch = digest.ptr[j];
       if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) return cfg_fail(c, "%s", invalid);
     }
+    for (size_t j = 0; j < 32U; ++j) {
+      uint8_t hi = digest.ptr[j * 2U];
+      uint8_t lo = digest.ptr[j * 2U + 1U];
+      uint8_t hv = (uint8_t)(hi >= 'a' ? (hi - 'a' + 10U) : (hi - '0'));
+      uint8_t lv = (uint8_t)(lo >= 'a' ? (lo - 'a' + 10U) : (lo - '0'));
+      creds[i].digest[j] = (uint8_t)((hv << 4) | lv);
+    }
+    creds[i].has_cloud_platform = false;
     const femu_json_val_t *scopes = member(entry, "scopes");
     if (!scopes || scopes->kind != FEMU_JSON_ARRAY) return cfg_fail(c, "%s", invalid);
     size_t n = scopes->u.array_val.count;
@@ -2737,11 +2750,17 @@ static bool read_eventarc(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
       const femu_json_val_t *scope = &scopes->u.array_val.items[j];
       if (scope->kind != FEMU_JSON_STRING || !scope->u.str_val.len) return cfg_fail(c, "%s", invalid);
       names[j] = scope->u.str_val;
+      if (femu_slice_eq(scope->u.str_val, femu_slice_from_cstr("https://www.googleapis.com/auth/cloud-platform"))) {
+        creds[i].has_cloud_platform = true;
+      }
     }
     qsort(names, n, sizeof(*names), compare_eventarc_scopes);
     for (size_t j = 1; j < n; ++j)
       if (femu_slice_eq(names[j - 1], names[j])) return cfg_fail(c, "%s", invalid);
   }
+  p->eventarc_oauth_configured = true;
+  p->eventarc_oauth_creds = creds;
+  p->eventarc_oauth_count = ccount;
   return true;
 }
 
