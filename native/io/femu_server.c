@@ -1406,7 +1406,12 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   static const char assertion[] = "/resources:assertQuiescent";
   static const char missing[] = "/firestore/missingIndexes";
   bool session_path = p.len >= prefix_len && memcmp(p.ptr, k_session_prefix, prefix_len) == 0;
-  bool diagnostic = femu_control_function_diagnostic(p) || femu_slice_eq(p, femu_slice_from_cstr("/v1/firestore/missingIndexes")) ||
+  bool diagnostic = (session_path &&
+                     (femu_control_diagnostic_ends_with(p, "/rules/diagnostics", sizeof("/rules/diagnostics") - 1U) ||
+                      femu_control_diagnostic_ends_with(p, "/rules/diagnostics:clear", sizeof("/rules/diagnostics:clear") - 1U) ||
+                      femu_control_diagnostic_ends_with(p, "/rules/requests", sizeof("/rules/requests") - 1U) ||
+                      femu_control_diagnostic_ends_with(p, "/rules/replay", sizeof("/rules/replay") - 1U))) ||
+                    femu_control_function_diagnostic(p) || femu_slice_eq(p, femu_slice_from_cstr("/v1/firestore/missingIndexes")) ||
                     (session_path && (femu_control_diagnostic_ends_with(p, assertion, sizeof(assertion) - 1U) ||
                                       femu_control_diagnostic_ends_with(p, missing, sizeof(missing) - 1U)));
   static const femu_http_header_t k_no_store[] = {
@@ -2247,6 +2252,9 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     return;
   }
 
+  if (c->remote_peer && (femu_control_diagnostic_ends_with(req->path_raw, ":ruleCoverage", sizeof(":ruleCoverage") - 1U) ||
+                         femu_control_diagnostic_ends_with(req->path_raw, ":ruleCoverage.html", sizeof(":ruleCoverage.html") - 1U)) &&
+      refuse_remote_firestore_change(srv, c, req)) return;
   femu_http1_req_t dispatched_req;
   if (!prepare_data_request(srv, c, req, is_priv_route, &dispatched_req)) return;
 
@@ -5137,6 +5145,8 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     femu_server_destroy(srv);
     return false;
   }
+  /* Startup publishes generation zero. Subsequent successful loads advance the slot. */
+  srv->services.rules_generation = 0;
   if (!init_appcheck(srv, cfg)) {
     femu_server_destroy(srv);
     return false;

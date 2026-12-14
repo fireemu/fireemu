@@ -4623,6 +4623,187 @@ static femu_cel_err_t cel_compile_call_chain(int fn_count, int root, femu_cel_ru
 #define CEL_F FEMU_CEL_DECISION_DENY
 #define CEL_E FEMU_CEL_DECISION_SOFT_ERROR
 
+static FEMU_TEST_NOINLINE void test_rules_report(void) {
+  femu_server_t *srv = calloc(1, sizeof(*srv));
+  CHECK(srv != NULL);
+  strcpy(srv->project_id, "demo-test");
+  femu_btree_init(&srv->store);
+  CHECK(femu_services_init(&srv->services, &srv->store));
+  CHECK(femu_arena_init(&srv->scratch_arena, 65536U));
+  femu_i128_t now = femu_i128_from_sec_nanos(1700000000LL, 0U);
+  FILE *fp = fopen("verification/pict/rules_report.tsv", "r");
+  char row[128];
+  CHECK(fp && fgets(row, sizeof(row), fp));
+  while (fgets(row, sizeof(row), fp)) {
+    char service[16], outcome[16], source[512];
+    unsigned repeat;
+    CHECK(sscanf(row, "%15s %15s %u", service, outcome, &repeat) == 3);
+    bool storage = strcmp(service, "storage") == 0, yes = strcmp(outcome, "yes") == 0;
+    const char *expr = yes ? "true || false" : strcmp(outcome, "no") == 0 ? "false" : "request.auth.uid == 'x'";
+    snprintf(source, sizeof(source), "service %s { match /%s { allow get: if\n  %s; } }",
+             storage ? "firebase.storage" : "cloud.firestore",
+             storage ? "b/{bucket}/o/{file}" : "databases/{db}/documents/items/{id}", expr);
+    CHECK((storage ? femu_services_set_storage_rules : femu_services_set_rules)(
+        &srv->services, femu_slice_from_cstr(source), NULL, NULL) == FEMU_CEL_OK);
+    femu_http1_req_t req = {0};
+    femu_server_route_reply_t reply = {0};
+    req.method = femu_slice_from_cstr("GET");
+    req.path_raw = femu_slice_from_cstr("/v1/sessions/default/rules/requests");
+    CHECK(femu_rules_report_control_route(srv, &req, true, now, &reply));
+    CHECK(reply.status == 200 && strstr((const char *)reply.body.ptr, "\"capacity\":100"));
+    for (unsigned i = 0; i < repeat; i++) {
+      if (storage) {
+        femu_slice_t segs[] = {femu_slice_from_cstr("b"), femu_slice_from_cstr("bucket"),
+                               femu_slice_from_cstr("o"), femu_slice_from_cstr("file")};
+        bool allowed = false;
+        CHECK(femu_services_eval_storage_rules(&srv->services, srv->services.storage_rules,
+            femu_slice_from_cstr("demo-test"), FEMU_CEL_METHOD_GET, segs, 4, false, NULL, now,
+            false, NULL, false, false, NULL, &srv->scratch_arena, &allowed));
+        CHECK(allowed == yes);
+      } else {
+        femu_fs_doc_t doc;
+        CHECK(femu_fs_get_doc(&srv->services, femu_slice_from_cstr("projects/demo-test/databases/(default)/documents/items/x"),
+            NULL, false, now, &srv->scratch_arena, &doc) == (yes ? FEMU_SVC_ERR_NOT_FOUND : FEMU_SVC_ERR_PERMISSION_DENIED));
+      }
+    }
+    CHECK(femu_rules_report_control_route(srv, &req, true, now, &reply));
+    femu_json_val_t parsed;
+    CHECK(femu_json_parse(reply.body, &srv->scratch_arena, &parsed) == FEMU_JSON_OK);
+    CHECK(strstr((const char *)reply.body.ptr, storage ? "\"service\":\"storage\"" : "\"service\":\"firestore\""));
+    CHECK(strstr((const char *)reply.body.ptr, "\"line\":2,\"column\":3"));
+    const char *latest = strstr((const char *)reply.body.ptr, "\"requests\":[{");
+    CHECK(latest != NULL);
+    const char *next = strstr(latest, "},{\"sequence\":");
+    const char *expected = yes ? "\"kind\":\"bool\",\"bool\":true},\"count\":1" :
+                           strcmp(outcome, "no") == 0 ? "\"kind\":\"bool\",\"bool\":false},\"count\":1" :
+                           "\"kind\":\"null\"},\"count\":1";
+    const char *observed = strstr(latest, expected);
+    CHECK(observed && (!next || observed < next));
+    /* v0.79.3 evaluate_request_traced: the last operand is not visited after a failed member lookup. */
+    bool error = !strcmp(outcome, "error");
+    const femu_cel_coverage_t *coverage = femu_cel_coverage(storage ? srv->services.storage_rules : srv->services.active_rules,
+        storage ? FEMU_CEL_SERVICE_STORAGE : FEMU_CEL_SERVICE_FIRESTORE);
+    CHECK(coverage && coverage->expressions == (error ? 4U : yes ? 2U : 1U));
+    CHECK(coverage->observations == coverage->expressions * repeat);
+    CHECK(coverage->positions[0].start == (storage ? 72U : 87U));
+    CHECK(coverage->positions[0].end == coverage->positions[0].start + strlen(expr));
+    CHECK(coverage->counts[0].values && coverage->counts[0].values->count == repeat);
+    if (error) {
+      CHECK(strstr(latest, "member uid of null"));
+      CHECK(coverage->counts[0].values->cause && coverage->counts[0].values->cause->end == (storage ? 88U : 103U));
+      CHECK(!coverage->counts[coverage->size - 1].values);
+    }
+    if (storage) {
+      CHECK(strstr((const char *)reply.body.ptr, "\"path\":\"b/bucket/o/file\""));
+      continue;
+    }
+    req.path_raw = femu_slice_from_cstr("/v1/sessions/default/rules/replay");
+    req.method = femu_slice_from_cstr("POST");
+    req.body = femu_slice_from_cstr("{\"path\":\"items/x\"}");
+    CHECK(femu_rules_report_control_route(srv, &req, true, now, &reply));
+    CHECK(reply.status == 200 && strstr((const char *)reply.body.ptr, yes ? "\"allowed\":true" : "\"allowed\":false"));
+    req.method = femu_slice_from_cstr("GET");
+    req.path_raw = femu_slice_from_cstr("/v1/sessions/default/rules/diagnostics");
+    CHECK(femu_rules_report_control_route(srv, &req, true, now, &reply));
+    CHECK(strstr((const char *)reply.body.ptr, repeat == 2 ? "\"requestTraceCount\":2" : "\"requestTraceCount\":1"));
+    req.path_raw = femu_slice_from_cstr("/emulator/v1/projects/demo-test:ruleCoverage");
+    CHECK(femu_rules_report_data_route(srv, &req, false, now, &reply));
+    CHECK(femu_json_parse(reply.body, &srv->scratch_arena, &parsed) == FEMU_JSON_OK);
+    CHECK(strstr((const char *)reply.body.ptr, repeat == 2 ? "\"count\":2" : "\"count\":1"));
+    CHECK(strstr((const char *)reply.body.ptr, yes ? "\"boolValue\":true" :
+                 strcmp(outcome, "no") == 0 ? "\"boolValue\":false" : "\"undefined\""));
+    if (yes) CHECK(!strstr((const char *)reply.body.ptr, "\"boolValue\":false"));
+    req.path_raw = femu_slice_from_cstr("/emulator/v1/projects/demo-test:ruleCoverage.html");
+    CHECK(femu_rules_report_data_route(srv, &req, false, now, &reply));
+    CHECK(strstr((const char *)reply.body.ptr, "coverage-data") && strstr((const char *)reply.body.ptr, "<span"));
+  }
+  fclose(fp);
+  CHECK(femu_cel_count_hit(0) == 1);
+  CHECK(femu_cel_count_hit(UINT64_MAX - 1) == UINT64_MAX);
+  CHECK(femu_cel_count_hit(UINT64_MAX) == UINT64_MAX);
+  const char *mixed = "// </script><script> &\nservice cloud.firestore { match /databases/{db}/documents/items/{id} {\n"
+                      "allow get: if request.auth != null; } }";
+  CHECK(femu_services_set_rules(&srv->services, femu_slice_from_cstr(mixed), NULL, NULL) == FEMU_CEL_OK);
+  femu_http1_req_t req = {0};
+  femu_server_route_reply_t reply = {0};
+  req.method = femu_slice_from_cstr("GET");
+  req.path_raw = femu_slice_from_cstr("/v1/sessions/default/rules/requests");
+  CHECK(femu_rules_report_control_route(srv, &req, false, now, &reply));
+  femu_cel_auth_t user = {.present = true, .uid = femu_slice_from_cstr("alice")};
+  femu_slice_t doc_name = femu_slice_from_cstr("projects/demo-test/databases/(default)/documents/items/x");
+  for (unsigned i = 0; i < 101; i++) {
+    femu_arena_reset_state(&srv->scratch_arena);
+    femu_fs_doc_t doc;
+    CHECK(femu_fs_get_doc(&srv->services, doc_name, i ? &user : NULL, false, now, &srv->scratch_arena, &doc) ==
+          (i ? FEMU_SVC_ERR_NOT_FOUND : FEMU_SVC_ERR_PERMISSION_DENIED));
+  }
+  CHECK(femu_rules_report_control_route(srv, &req, false, now, &reply));
+  CHECK(strstr((const char *)reply.body.ptr, "\"requests\":[{\"sequence\":101,"));
+  CHECK(!strstr((const char *)reply.body.ptr, "\"sequence\":1,\"service\":\"firestore\""));
+  req.path_raw = femu_slice_from_cstr("/emulator/v1/projects/demo-test:ruleCoverage");
+  CHECK(femu_rules_report_data_route(srv, &req, false, now, &reply));
+  const char *json = (const char *)reply.body.ptr;
+  CHECK(strstr(json, "\"boolValue\":true},\"count\":100") && strstr(json, "\"boolValue\":false},\"count\":1"));
+  char span[160];
+  size_t start = (size_t)(strstr(mixed, "request.auth") - mixed);
+  snprintf(span, sizeof(span), "\"line\":3,\"column\":15,\"currentOffset\":%zu,\"endOffset\":%zu", start, start + strlen("request.auth != null"));
+  CHECK(strstr(json, span));
+  req.path_raw = femu_slice_from_cstr("/emulator/v1/projects/demo-test:ruleCoverage.html");
+  CHECK(femu_rules_report_data_route(srv, &req, false, now, &reply));
+  const char *html = (const char *)reply.body.ptr;
+  CHECK(!strstr(html, "</script><script>") && strstr(html, "&lt;/script&gt;"));
+  const char *embedded = strstr(html, "type=\"application/json\">");
+  CHECK(embedded != NULL);
+  embedded += strlen("type=\"application/json\">");
+  const char *end = strstr(embedded, "</script>");
+  femu_json_val_t parsed;
+  CHECK(end && femu_json_parse(femu_slice_from_bytes((const uint8_t *)embedded, (size_t)(end - embedded)),
+                               &srv->scratch_arena, &parsed) == FEMU_JSON_OK);
+  CHECK(strstr(embedded, "\"boolValue\":true},\"count\":100"));
+  req.path_raw = femu_slice_from_cstr("/v1/sessions/default/rules/replay");
+  req.method = femu_slice_from_cstr("POST");
+  req.body = femu_slice_from_cstr("{\"path\":\"items/x\",\"method\":\"delete\"}");
+  CHECK(femu_rules_report_control_route(srv, &req, false, now, &reply) && reply.status == 400);
+  req.body = femu_slice_from_cstr("{\"path\":\"items/x\",\"uid\":\"absent\"}");
+  CHECK(femu_rules_report_control_route(srv, &req, false, now, &reply) && reply.status == 404);
+  req.body = femu_slice_from_cstr("{\"path\":\"/databases/(default)/documents/items/x\"}");
+  CHECK(femu_rules_report_control_route(srv, &req, false, now, &reply) && reply.status == 200);
+  CHECK(strstr((const char *)reply.body.ptr, "\"evaluatedLine\":3"));
+  CHECK(strstr((const char *)reply.body.ptr, "\"path\":\"items/x\""));
+  req.path_raw = femu_slice_from_cstr("/v1/sessions/default/rules/diagnostics");
+  req.method = femu_slice_from_cstr("GET");
+  CHECK(femu_rules_report_control_route(srv, &req, false, now, &reply));
+  CHECK(strstr((const char *)reply.body.ptr, "\"requestTraceCount\":100,"));
+  CHECK(strstr((const char *)reply.body.ptr, "\"observationCount\":404,"));
+  req.path_raw = femu_slice_from_cstr("/v1/sessions/default/rules/diagnostics:clear");
+  req.method = femu_slice_from_cstr("POST");
+  char clear[128];
+  snprintf(clear, sizeof(clear), "{\"expectedGeneration\":\"%llu\",\"expectedInterval\":\"0\"}",
+           (unsigned long long)srv->services.rules_generation);
+  req.body = femu_slice_from_cstr(clear);
+  CHECK(femu_rules_report_control_route(srv, &req, false, now, &reply) && reply.status == 200);
+  CHECK(strstr((const char *)reply.body.ptr, "\"observationCount\":0,"));
+  CHECK(femu_rules_report_control_route(srv, &req, false, now, &reply) && reply.status == 409);
+  const char *accounts = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
+                         "{\"localId\":\"alice\",\"email\":\"alice@example.com\",\"createdAt\":\"1000\"}]}";
+  CHECK(!femu_auth_artifact_import_accounts(&srv->services, femu_slice_from_cstr(accounts), &srv->scratch_arena));
+  const char *named = "service cloud.firestore { match /databases/{db}/documents/items/{id} { "
+                      "allow get: if request.auth.token.email == 'alice@example.com'; } }";
+  CHECK(femu_services_set_database_rules(&srv->services, femu_slice_from_cstr("named"), femu_slice_from_cstr(named),
+                                         NULL, NULL) == FEMU_CEL_OK);
+  req.path_raw = femu_slice_from_cstr("/v1/sessions/default/rules/replay");
+  req.body = femu_slice_from_cstr("{\"database\":\"named\",\"uid\":\"alice\",\"path\":\"items/x\"}");
+  CHECK(femu_rules_report_control_route(srv, &req, false, now, &reply) && reply.status == 200);
+  CHECK(strstr((const char *)reply.body.ptr, "\"email\":\"alice@example.com\""));
+  CHECK(strstr((const char *)reply.body.ptr, "\"allowed\":true"));
+  CHECK(strstr((const char *)reply.body.ptr, "\"database\":\"named\""));
+  CHECK(femu_json_parse(reply.body, &srv->scratch_arena, &parsed) == FEMU_JSON_OK);
+  femu_services_destroy(&srv->services);
+  femu_btree_destroy(&srv->store);
+  femu_arena_destroy(&srv->scratch_arena);
+  free(srv);
+}
+
 static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 65536U));
@@ -29094,6 +29275,7 @@ void test_functions_python(void);
   X(run_pict_http_h2c_grpc_wire) \
   X(run_pict_re2_nfa_regex) \
   X(run_pict_cel_security_rules) \
+  X(test_rules_report) \
   X(test_cel_reference_builtin_parity) \
   X(run_pict_firestore_service_ops) \
   X(test_m4_e2e_auth_rules_firestore_storage_snapshots) \

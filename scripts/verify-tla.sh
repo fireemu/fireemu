@@ -853,6 +853,7 @@ schedule_tlc OidcRefreshAttributes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation OidcRefreshAttributes alias ExactHandleAttributes
 schedule_tlc_violation OidcRefreshAttributes partial NoPartialPublication
 # Firestoreの名前付きデータベースごとのルール（native/services/femu_services.c femu_services_firestore_ruleset）: strictは他のデータベースのルールで判定しない、宣言済みのルールは削除で消えない、コンパイル失敗は何も変えない。270状態。
+schedule_tlc RulesReport "$TLC_WORKERS_LIGHT"
 schedule_tlc FirestoreDatabaseRules "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreDatabaseRules fallback StrictOwnRulesOnly
 schedule_tlc_violation FirestoreDatabaseRules forget_all SlotsHoldTheirLoads
