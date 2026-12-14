@@ -60,26 +60,7 @@
 #include "femu_crypto.h"
 
 static bool svc_csprng_bytes(uint8_t *out, size_t len) {
-#if defined(_WIN32)
-  return femu_win_random(out, len);
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-  arc4random_buf(out, len);
-  return true;
-#else
-  int fd = open("/dev/urandom", O_RDONLY);
-  if (fd < 0) return false;
-  size_t got = 0U;
-  while (got < len) {
-    ssize_t r = read(fd, out + got, len - got);
-    if (r <= 0) {
-      close(fd);
-      return false;
-    }
-    got += (size_t)r;
-  }
-  close(fd);
-  return true;
-#endif
+  return femu_crypto_random_bytes(out, len);
 }
 
 static bool fs_ascii_ieq(const uint8_t *p, size_t len, const char *lower) {
@@ -20849,7 +20830,11 @@ femu_grpc_write_stream_t *femu_services_write_stream_create(const femu_services_
       (femu_grpc_write_stream_t *)calloc(1U, sizeof(femu_grpc_write_stream_t));
   if (ws == NULL) return NULL;
   ws->incarnation = svc != NULL ? svc->stream_epoch : 1ULL;
-  (void)svc_csprng_bytes(ws->token_prefix, sizeof(ws->token_prefix));
+  /* Stream tokens begin with these bytes: a stream is not opened with a prefix the CSPRNG did not give. */
+  if (!svc_csprng_bytes(ws->token_prefix, sizeof(ws->token_prefix))) {
+    free(ws);
+    return NULL;
+  }
   return ws;
 }
 

@@ -3,6 +3,7 @@
 #include <string.h>
 
 #ifndef C2PULSE
+#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -1348,11 +1349,15 @@ bool femu_crypto_random_bytes(uint8_t *out, size_t len) {
   arc4random_buf(out, len);
   return true;
 #else
-  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  int fd;
+  do {
+    fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
   if (fd < 0) return false;
   size_t got = 0U;
   while (got < len) {
     ssize_t r = read(fd, out + got, len - got);
+    if (r < 0 && errno == EINTR) continue; /* a signal arrived before any byte: read again */
     if (r <= 0) {
       close(fd);
       secure_zero_mem(out, len);

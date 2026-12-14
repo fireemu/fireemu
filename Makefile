@@ -326,7 +326,11 @@ test-cli-hub-clients: build/femu_cli
 	./build/test_cli_hub_clients
 	python3 test/test_cli_hub_clients.py
 
-test: test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+# Every random value comes from femu_crypto_random_bytes; no other file draws from the OS or from rand().
+test-random-sources:
+	sh scripts/check-random-sources.sh
+
+test: test-random-sources test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	@$(MAKE) --no-print-directory test-cli-hub-clients
