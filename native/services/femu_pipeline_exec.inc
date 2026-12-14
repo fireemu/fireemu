@@ -154,9 +154,10 @@ static bool fs_pipeline_error(femu_services_t *svc, femu_arena_t *arena, femu_sl
   if (!sbuf_finish_arena(&text, &msg))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
   sbuf_init(&b, arena, 512U);
-  (void)sbuf_puts(&b, strict_refusal ? "[{\"error\":{\"code\":501,\"status\":\"UNIMPLEMENTED\",\"message\":" :
-                                    "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":");
+  (void)sbuf_puts(&b, strict_refusal ? "[{\"error\":{\"code\":501,\"message\":" :
+                                    "[{\"error\":{\"code\":400,\"message\":");
   (void)sbuf_put_json_str(&b, msg);
+  (void)sbuf_puts(&b, strict_refusal ? ",\"status\":\"UNIMPLEMENTED\"" : ",\"status\":\"INVALID_ARGUMENT\"");
   if (overlap.len != 0U) {
     (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"domain\":\"firestore.googleapis.com\",\"metadata\":{\"field\":");
     (void)sbuf_put_json_str(&b, overlap);
@@ -666,15 +667,19 @@ static femu_svc_err_t fs_pipeline_scan(void *context, femu_slice_t collection, f
 }
 
 static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
-    femu_slice_t body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
+    femu_slice_t body, const femu_json_val_t *parsed_body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
     uint16_t *status, const char **reason, const char **ct, femu_slice_t *out, femu_grpc_producer_t *producer, fs_pipeline_tx_t *tx) {
   if (fs_owner_only_refuses(svc, admin))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_PERMISSION_DENIED, arena, status, reason, ct, out);
   femu_json_val_t root;
-  femu_json_err_t je = femu_json_parse(body, arena, &root);
-  if (je != FEMU_JSON_OK)
-    return reply_svc_err_stream(svc, je == FEMU_JSON_ERR_OOM ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
-                                arena, status, reason, ct, out);
+  if (parsed_body != NULL) {
+    root = *parsed_body;
+  } else {
+    femu_json_err_t je = femu_json_parse(body, arena, &root);
+    if (je != FEMU_JSON_OK)
+      return reply_svc_err_stream(svc, je == FEMU_JSON_ERR_OOM ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
+                                  arena, status, reason, ct, out);
+  }
   const femu_json_val_t *structured = fs_pipeline_member(&root, "structuredPipeline", "structured_pipeline");
   const femu_json_val_t *pipeline = femu_json_object_get(structured, femu_slice_from_cstr("pipeline"));
   const femu_json_val_t *stages = femu_json_object_get(pipeline, femu_slice_from_cstr("stages"));
@@ -701,7 +706,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   if (!problem && !oom) problem = fs_pipeline_options_problem(structured, arena, &oom);
   if (oom) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
   bool invalid_database = !producer && !fs_database_id_is_valid(db);
-  if (has_options || problem || !valid_structure || root.u.object_val.count != 1U || invalid_database) {
+  if (has_options || problem || !valid_structure || root.kind != FEMU_JSON_OBJECT || root.u.object_val.count != 1U || invalid_database) {
     const femu_json_val_t *database = fs_pipeline_member(&root, "database", NULL);
     const femu_json_val_t *commit = fs_pipeline_member(&root, "autoCommitTransaction", "auto_commit_transaction");
     existing = fs_pipeline_member(&root, "transaction", NULL);
@@ -1120,10 +1125,10 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
 /* Commit through the ordinary zero-write commit path only once the complete answer fits.
  * A failure before handoff releases only the transaction this request opened. */
 static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
-    femu_slice_t body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
+    femu_slice_t body, const femu_json_val_t *parsed_body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
     uint16_t *status, const char **reason, const char **ct, femu_slice_t *out, femu_grpc_producer_t *producer) {
   fs_pipeline_tx_t tx = {0};
-  bool ok = fs_pipeline_evaluate(svc, proj, db, body, auth, admin, now, arena, status, reason, ct, out, producer, &tx);
+  bool ok = fs_pipeline_evaluate(svc, proj, db, body, parsed_body, auth, admin, now, arena, status, reason, ct, out, producer, &tx);
   if (!tx.token.len) return ok;
   uint32_t action = femu_pipeline_transaction_action(tx.owned, tx.commit, ok && *status == 200U);
   if (action == 1U && producer) {

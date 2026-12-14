@@ -20624,9 +20624,10 @@ static void check_pipeline_wire_errors(void) {
     CHECK(fsc_has(body, "\"Pipeline cannot be empty.\""));
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
       char expected[512];
-      snprintf(expected, sizeof(expected), "[{\"error\":{\"code\":%u,\"status\":\"%s\",\"message\":\"%s%s\"}}]",
-               strict ? 501U : 400U, strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT",
-               !strict && cases[i].schema ? "Payload isn't valid for request." : cases[i].message, strict ? suffix : "");
+      snprintf(expected, sizeof(expected), "[{\"error\":{\"code\":%u,\"message\":\"%s%s\",\"status\":\"%s\"}}]",
+               strict ? 501U : 400U,
+               !strict && cases[i].schema ? "Payload isn't valid for request." : cases[i].message, strict ? suffix : "",
+               strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT");
       CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", cases[i].request, &body) == (strict ? 501U : 400U));
       CHECK(fsc_is(body, expected));
     }
@@ -20663,8 +20664,8 @@ static void check_pipeline_empty_source(void) {
       femu_slice_t body;
       CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", json, &body) == (strict ? 501U : 400U));
       char envelope[192];
-      snprintf(envelope, sizeof(envelope), "[{\"error\":{\"code\":%u,\"status\":\"%s\",\"message\":\"%s\"}}]",
-               strict ? 501U : 400U, strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT", expected);
+      snprintf(envelope, sizeof(envelope), "[{\"error\":{\"code\":%u,\"message\":\"%s\",\"status\":\"%s\"}}]",
+               strict ? 501U : 400U, expected, strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT");
       CHECK(fsc_is(body, envelope));
     } else {
       uint8_t request[128], wrapped[] = {0x0aU, 0U};
@@ -23765,11 +23766,12 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_parse_refusals(void) {
                   "{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"name\"},"
                   "\"op\":\"NOT_A_REAL_OPERATOR\",\"value\":{\"stringValue\":\"x\"}}}}", &rb) == 400U);
   CHECK(fsc_is(rb,
-               "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":"
-               "\"Invalid value at 'structured_query.where.field_filter.op' (" FSC_OP_TYPE "), \\\"NOT_A_REAL_OPERATOR\\\"\","
+               "[{\"error\":{\"code\":400,"
                "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{"
                "\"description\":\"Invalid value at 'structured_query.where.field_filter.op' (" FSC_OP_TYPE
-               "), \\\"NOT_A_REAL_OPERATOR\\\"\",\"field\":\"structured_query.where.field_filter.op\"}]}]}}]"));
+               "), \\\"NOT_A_REAL_OPERATOR\\\"\",\"field\":\"structured_query.where.field_filter.op\"}]}],"
+               "\"message\":\"Invalid value at 'structured_query.where.field_filter.op' (" FSC_OP_TYPE
+               "), \\\"NOT_A_REAL_OPERATOR\\\"\",\"status\":\"INVALID_ARGUMENT\"}}]"));
 
   /* Inside a composite filter the path names the element; a number that is no integer is unknown too. */
   CHECK(fsc_query(&svc, &arena, now,
@@ -23820,7 +23822,7 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_parse_refusals(void) {
   CHECK(fsc_query(&svc, &arena, now,
                   "{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},"
                   "\"op\":\"equal\",\"value\":{\"integerValue\":\"1\"}}}}", &rb) == 400U);
-  CHECK(fsc_is(rb, "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"unknown field filter operator\"}}]"));
+  CHECK(fsc_is(rb, "[{\"error\":{\"code\":400,\"message\":\"unknown field filter operator\",\"status\":\"INVALID_ARGUMENT\"}}]"));
   CHECK(fsc_query(&svc, &arena, now,
                   "{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},"
                   "\"op\":4294967296,\"value\":{\"integerValue\":\"1\"}}}}", &rb) == 400U);
@@ -23871,7 +23873,7 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_parse_refusals(void) {
   };
   for (size_t i = 0U; i < sizeof(kPlain) / sizeof(kPlain[0]); i++) {
     char want[256];
-    snprintf(want, sizeof(want), "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"%s\"}}]",
+    snprintf(want, sizeof(want), "[{\"error\":{\"code\":400,\"message\":\"%s\",\"status\":\"INVALID_ARGUMENT\"}}]",
              kPlain[i].message);
     CHECK(fsc_query(&svc, &arena, now, kPlain[i].query, &rb) == 400U);
     if (!fsc_is(rb, want)) fprintf(stderr, "row %zu: %.*s\n", i, (int)rb.len, (const char *)rb.ptr);
@@ -24325,11 +24327,12 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_refusal_reference_rows(
     jv.u.str_val = femu_slice_from_cstr(kRows[i].message);
     femu_slice_t escaped;
     CHECK(femu_json_write(&jv, &arena, &escaped) == FEMU_JSON_OK);
-    char *want = (char *)malloc(escaped.len + 32U);
+    char *want = (char *)malloc(escaped.len + 64U);
     CHECK(want != NULL);
-    snprintf(want, escaped.len + 32U, "\"message\":%.*s%s", (int)escaped.len, (const char *)escaped.ptr,
-             kRows[i].details ? ",\"details\":[{" : "}}]");
-    bool ok = fsc_has(rb, want) && rb.len > 0U && rb.ptr[0] == '[';
+    snprintf(want, escaped.len + 64U, "\"message\":%.*s,\"status\":\"INVALID_ARGUMENT\"}}]",
+             (int)escaped.len, (const char *)escaped.ptr);
+    bool ok = fsc_has(rb, want) && (fsc_has(rb, "\"details\":[{") == kRows[i].details) &&
+              rb.len > 0U && rb.ptr[0] == '[';
     if (!ok) fprintf(stderr, "reference row %zu: %.*s\n", i, (int)rb.len, (const char *)rb.ptr);
     CHECK(ok);
     free(want);
@@ -29671,6 +29674,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_functions_database.inc"
 #include "test_functions_codebases.inc"
 #include "test_rtdb_13.inc"
+#include "test_fs_json_syntax.inc"
 #include "test_wiring_1.inc"
 #include "test_strict_storage_6.inc"
 #include "test_strict_auth_6.inc"
@@ -30024,7 +30028,8 @@ void test_functions_python(void);
   FEMU_TEST_SUITES_UI_1(X) \
   FEMU_TEST_SUITES_RTDB_12(X) \
   FEMU_TEST_SUITES_RTDB_12B(X) \
-  FEMU_TEST_SUITES_RTDB_13(X)
+  FEMU_TEST_SUITES_RTDB_13(X) \
+  FEMU_TEST_SUITES_FS_JSON_SYNTAX(X)
 
 typedef struct {
   const char *name;

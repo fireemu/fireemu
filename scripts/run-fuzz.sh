@@ -28,8 +28,10 @@ TARGETS="$TARGETS rtdb_rules_eval"
 TARGETS="$TARGETS fs_webchannel"
 TARGETS="$TARGETS toml"
 TARGETS="$TARGETS h2_conn"
-CPPFLAGS=$(make -pn 2>/dev/null | sed -n 's/^CPPFLAGS = //p' | head -n 1)
-LIB_SRCS=$(make -pn 2>/dev/null | sed -n 's/^LIB_SRCS := //p' | head -n 1)
+TARGETS="$TARGETS fs_json_syntax"
+CPPFLAGS=$(printf 'print-v:\n\t@printf "%%s\\n" "$(CPPFLAGS)"\n' | make --no-print-directory -f Makefile -f - print-v)
+LIB_SRCS=$(printf 'print-v:\n\t@printf "%%s\\n" "$(LIB_SRCS)"\n' | make --no-print-directory -f Makefile -f - print-v)
+LDLIBS=$(printf 'print-v:\n\t@printf "%%s\\n" "$(LDFLAGS) $(LDLIBS)"\n' | make --no-print-directory -f Makefile -f - print-v)
 SAN_FLAGS="-std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
 out=build/fuzz
 mkdir -p "$out"
@@ -105,7 +107,7 @@ case "$mode" in
       mkdir -p "$out/corpus/$t" "$out/artifacts/$t"
       # shellcheck disable=SC2086
       "$fcc" $sysroot_flags $SAN_FLAGS -fsanitize=fuzzer "-DFEMU_FUZZ_TARGET_$(upper "$t")" $CPPFLAGS $LIB_SRCS \
-        test/fuzz/fuzz_targets.c -lm -lz -o "$out/fuzz_$t"
+        test/fuzz/fuzz_targets.c $LDLIBS -o "$out/fuzz_$t"
       echo "[fuzz] $t: ${secs}s ..."
       # 先頭のディレクトリ（build側）に新しい入力が書かれ、コミット済みコーパスは読み取り専用のシードになる。
       if ASAN_OPTIONS=detect_leaks=0 "$out/fuzz_$t" -max_total_time="$secs" -timeout=10 -rss_limit_mb=4096 \

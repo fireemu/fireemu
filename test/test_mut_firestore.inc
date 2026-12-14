@@ -164,7 +164,7 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_boundaries(void) {
     char q[128];
     (void)snprintf(q, sizeof(q), "{\"from\":[{\"collectionId\":\"lim\"}],\"limit\":\"%s\"}", kBadInt[i]);
     CHECK(fsc_query(&e.svc, &e.arena, e.now, q, &e.rb) == 400U);
-    CHECK(mf_is(&e, "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"limit must be an int32\"}}]"));
+    CHECK(mf_is(&e, "[{\"error\":{\"code\":400,\"message\":\"limit must be an int32\",\"status\":\"INVALID_ARGUMENT\"}}]"));
   }
 
   mf_env_destroy(&e);

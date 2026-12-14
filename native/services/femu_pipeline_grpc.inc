@@ -329,7 +329,7 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
     producer->database = svc_arena_dup(&producer->arena, db);
     if (!producer->project.ptr || !producer->database.ptr) goto oom;
   }
-  if (!fs_pipeline_collection(svc, proj, db, json, auth, admin, now, &producer->arena, &http_status,
+  if (!fs_pipeline_collection(svc, proj, db, json, NULL, auth, admin, now, &producer->arena, &http_status,
                               &reason, &ct, &reply, producer)) goto oom;
   producer->input = NULL;
   if (http_status == 200U) {
