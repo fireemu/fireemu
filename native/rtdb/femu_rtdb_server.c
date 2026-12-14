@@ -12,6 +12,7 @@
 #include "femu_bearer.h"
 #include "femu_crypto.h"
 #include "femu_product_port.h"
+#include "femu_functions_runtime.h"
 #include "femu_rtdb_lp.h"
 #include "femu_rtdb_rest.h"
 #include "femu_rtdb_ws.h"
@@ -526,6 +527,8 @@ static femu_rtdb_rest_observer_t rtdb_observer(rtdb_observation_t *obs) {
   bool active = obs->server->subscriptions != NULL;
   return (femu_rtdb_rest_observer_t){
       .ctx = obs, .prepare_stream = rtdb_prepare_stream,
+      .publish = femu_fn_database_enabled(obs->server->srv->fn_rt) ? femu_fn_database_publish : NULL,
+      .publish_ctx = obs->server->srv->fn_rt,
       .read_permissions_changed = active ? rtdb_recheck_anonymous : NULL,
       .committed_set = active ? rtdb_observe_set : NULL,
       .committed_patch = active ? rtdb_observe_patch : NULL,

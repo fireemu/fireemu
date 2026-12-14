@@ -12,6 +12,8 @@ typedef struct {
 
 bool femu_fn_test_python_hellos(const char **frames, size_t count, bool timers, bool isolated,
                                 femu_fn_test_python_state_t *states);
+femu_fn_runtime_t *femu_fn_test_database_create(femu_server_t *srv, const char *manifest);
+void femu_fn_test_database_destroy(femu_fn_runtime_t *rt);
 void femu_fn_test_log_frame(femu_server_t *srv, femu_slice_t frame);
 
 /* Borrow the runtime state for the current reactor turn only. */

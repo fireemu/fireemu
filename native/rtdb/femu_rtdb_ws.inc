@@ -570,6 +570,8 @@ static int ws_hearing_order(const void *left, const void *right) {
 
 static void ws_notify(const rest_call_t *call, const ws_path_t *base, const ws_path_t *paths, size_t count,
                       const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after) {
+  if (base && call->observer && call->observer->publish)
+    call->observer->publish(call->observer->publish_ctx, call->ns, base, before, after, call->access, call->auth);
   const ws_path_t **changed = NULL;
   bool changed_failed = false;
   size_t effective = 0;

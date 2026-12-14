@@ -30,6 +30,9 @@
 #include "femu_functions_task_lookup.h"
 #include "femu_functions_task_route.h"
 #include "femu_functions_runtime.h"
+#include "femu_fn_database.h"
+#include "femu_rtdb_sse_value.h"
+#include "femu_rtdb_key.h"
 #include "femu_functions_worker_logs.h"
 #include "femu_logging_emulator.h"
 #include "femu_functions_ui_history.h"
@@ -2325,6 +2328,25 @@ static bool rt_is_stopping(const femu_fn_runtime_t *rt) {
 }
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
+void femu_fn_test_database_destroy(femu_fn_runtime_t *rt) {
+  femu_fn_registry_destroy(&rt->registry);
+  femu_fn_outbox_destroy(&rt->outbox);
+  free(rt);
+}
+
+femu_fn_runtime_t *femu_fn_test_database_create(femu_server_t *srv, const char *manifest) {
+  femu_fn_runtime_t *rt = calloc(1, sizeof(*rt));
+  if (!rt) return NULL;
+  rt->srv = srv;
+  femu_fn_outbox_init(&rt->outbox);
+  femu_fn_registry_init(&rt->registry);
+  if (!femu_fn_registry_load_manifest_json(&rt->registry, manifest, strlen(manifest), NULL, 0, NULL, 0)) {
+    femu_fn_test_database_destroy(rt);
+    return NULL;
+  }
+  return rt;
+}
+
 void femu_fn_test_log_frame(femu_server_t *srv, femu_slice_t frame) {
   femu_fn_runtime_t *rt = calloc(1, sizeof(*rt));
   if (!rt) return;
@@ -5138,6 +5160,230 @@ static bool rt_cb_fs_stage_mutated(void *ctx,
   return true;
 }
 
+typedef struct {
+  femu_fn_runtime_t *rt;
+  femu_fn_outbox_tx_t tx;
+  femu_slice_t instance;
+  const femu_rtdb_path_t *base;
+  const femu_rtdb_tree_t *before, *after;
+  const femu_rtdb_json_t *auth;
+  femu_rtdb_access_t access;
+  femu_i128_t at;
+  bool strict;
+} rt_database_commit_t;
+
+static void rt_database_value(fn_dynbuf_t *out, const femu_rtdb_json_t *value, bool plain) {
+  if (plain && value->kind == FEMU_RTDB_JSON_OBJECT) {
+    const femu_rtdb_json_t *leaf = femu_rtdb_json_member(value, ".value");
+    if (leaf) {
+      rt_database_value(out, leaf, false);
+      return;
+    }
+    fn_db_puts(out, "{");
+    bool comma = false;
+    for (size_t i = 0; i < value->count; i++) {
+      const femu_rtdb_member_t *m = value->members + i;
+      if (m->key_len == 9 && !memcmp(m->key, ".priority", 9)) continue;
+      if (comma) fn_db_puts(out, ",");
+      comma = true;
+      fn_db_put_json_str(out, (const char *)m->key, m->key_len);
+      fn_db_puts(out, ":");
+      rt_database_value(out, m->value, true);
+    }
+    fn_db_puts(out, "}");
+    return;
+  }
+  femu_rtdb_text_t text = {0};
+  if (!femu_rtdb_json_render(value, FEMU_RTDB_JSON_COMPACT, &text)) out->oom = true;
+  else fn_db_append(out, (const char *)text.bytes, text.len);
+  femu_rtdb_text_free(&text);
+}
+
+/* Merge the two sorted member lists. A missing new member is an explicit deletion. */
+static void rt_database_delta(fn_dynbuf_t *out, const femu_rtdb_json_t *old, const femu_rtdb_json_t *next, bool strict) {
+  if (old->kind != FEMU_RTDB_JSON_OBJECT || next->kind != FEMU_RTDB_JSON_OBJECT ||
+      (strict && (femu_rtdb_json_member(old, ".value") || femu_rtdb_json_member(next, ".value")))) {
+    rt_database_value(out, next, strict);
+    return;
+  }
+  static const femu_rtdb_json_t absent = {.kind = FEMU_RTDB_JSON_NULL};
+  fn_db_puts(out, "{");
+  bool comma = false;
+  size_t i = 0, j = 0;
+  while (i < old->count || j < next->count) {
+    const femu_rtdb_member_t *a = i < old->count ? old->members + i : NULL;
+    const femu_rtdb_member_t *b = j < next->count ? next->members + j : NULL;
+    int cmp = !a ? 1 : !b ? -1 : femu_slice_cmp(femu_slice_from_bytes(a->key, a->key_len),
+                                                femu_slice_from_bytes(b->key, b->key_len));
+    const femu_rtdb_member_t *key = cmp <= 0 ? a : b;
+    const femu_rtdb_json_t *left = cmp <= 0 ? a->value : &absent, *right = cmp >= 0 ? b->value : &absent;
+    if (cmp <= 0) i++;
+    if (cmp >= 0) j++;
+    if (femu_rtdb_sse_equal(left, right, true)) continue;
+    if (comma) fn_db_puts(out, ",");
+    comma = true;
+    fn_db_put_json_str(out, (const char *)key->key, key->key_len);
+    fn_db_puts(out, ":");
+    rt_database_delta(out, left, right, strict);
+  }
+  fn_db_puts(out, "}");
+}
+
+static bool rt_database_event(rt_database_commit_t *c, const femu_fn_def_t *def, const femu_rtdb_path_t *path,
+                              const femu_rtdb_json_t *old, const femu_rtdb_json_t *next) {
+  const char *kind = old->kind == FEMU_RTDB_JSON_NULL ? "created" : next->kind == FEMU_RTDB_JSON_NULL ? "deleted" : "updated";
+  const char *wanted = strrchr(def->db_type, '.') + 1;
+  if (!femu_fn_database_accepts(!femu_rtdb_sse_equal(old, next, true), !strcmp(wanted, "written"), !strcmp(wanted, kind))) return true;
+  char seed[64], id[37], time[40];
+  snprintf(seed, sizeof(seed), "default-%" PRIu64, c->rt->outbox.next_seq_id + c->tx.count);
+  if (c->strict) {
+    uint8_t bytes[20];
+    femu_fn_database_id_bytes(seed, bytes);
+    femu_arena_t arena;
+    if (!femu_arena_init(&arena, 128)) return false;
+    femu_slice_t encoded;
+    bool ok = femu_base64_std_encode(femu_slice_from_bytes(bytes, sizeof(bytes)), &arena, &encoded) == FEMU_CRYPTO_OK &&
+              encoded.len == 28;
+    if (ok) {
+      memcpy(id, encoded.ptr, encoded.len);
+      id[encoded.len] = 0;
+    }
+    femu_arena_destroy(&arena);
+    if (!ok) return false;
+    rt_format_rfc3339_ms_cut(c->at, time);
+  } else {
+    femu_fn_event_id_uuid(seed, id);
+    rt_format_rfc3339_short_frac(c->at, 9U, time);
+  }
+  fn_dynbuf_t ev, source;
+  fn_db_init(&ev, 512);
+  fn_db_init(&source, 128);
+  fn_db_printf(&source, "//firebasedatabase.googleapis.com/projects/%s/locations/us-central1/instances/",
+               c->strict ? "_" : c->rt->srv->project_id);
+  fn_db_append(&source, (const char *)c->instance.ptr, c->instance.len);
+  fn_db_printf(&ev, "{\"specversion\":\"1.0\",\"id\":\"%s\",\"time\":\"%s\",\"type\":\"%s\",\"source\":", id, time, def->db_type);
+  if (!source.oom) fn_db_put_json_str(&ev, source.buf, source.len);
+  else ev.oom = true;
+  fn_db_free(&source);
+  fn_db_puts(&ev, ",\"location\":\"us-central1\",\"firebasedatabasehost\":\"firebaseio.com\",\"instance\":");
+  fn_db_put_json_str(&ev, (const char *)c->instance.ptr, c->instance.len);
+  fn_db_puts(&ev, ",\"ref\":");
+  fn_db_put_json_str(&ev, (const char *)path->text, path->len);
+  char subject[FEMU_RTDB_PATH_CAP_BYTES + 6] = "refs/";
+  memcpy(subject + 5, path->text, path->len);
+  fn_db_puts(&ev, ",\"subject\":");
+  fn_db_put_json_str(&ev, subject, 5 + path->len);
+  if (!c->strict) fn_db_puts(&ev, ",\"datacontenttype\":\"application/json\"");
+  if (c->access == FEMU_RTDB_ACCESS_USER && c->auth) {
+    fn_db_puts(&ev, ",\"authtype\":\"app_user\"");
+    const femu_rtdb_json_t *uid = femu_rtdb_json_member(c->auth, "uid");
+    if (uid && uid->kind == FEMU_RTDB_JSON_STRING) {
+      fn_db_puts(&ev, ",\"authid\":");
+      rt_database_value(&ev, uid, false);
+    }
+    if (def->generation == 1) {
+      fn_db_puts(&ev, ",\"auth\":");
+      rt_database_value(&ev, c->auth, false);
+    }
+  } else if (!c->strict || def->generation == 1) {
+    fn_db_printf(&ev, ",\"authtype\":\"%s\"", c->access == FEMU_RTDB_ACCESS_ANONYMOUS ? "unauthenticated" : "admin");
+  }
+  fn_db_puts(&ev, ",\"data\":{\"@type\":\"type.googleapis.com/google.events.firebase.database.v1.ReferenceEventData\",\"data\":");
+  rt_database_value(&ev, old, c->strict);
+  fn_db_puts(&ev, ",\"delta\":");
+  rt_database_delta(&ev, old, next, c->strict);
+  fn_db_puts(&ev, "}}");
+  bool ok = !ev.oom && femu_fn_outbox_stage_add(&c->rt->outbox, &c->tx, def, "database", id, ev.buf, ev.len,
+                                                NULL, 0, femu_fn_clock_outbox_ms(rt_i128_to_epoch_ms(c->at)));
+  if (ok) rt_causal_mark_staged(&c->tx, def->db_type, c->at);
+  fn_db_free(&ev);
+  return ok;
+}
+
+/* Follow the written prefix, then visit the union of old and new children once per concrete reference.
+ * A PATCH uses the final trees, so several edits below one capture produce one SDK Change. */
+static bool rt_database_walk(rt_database_commit_t *c, const femu_fn_def_t *def, const char *ref,
+                             const femu_rtdb_path_t *path) {
+  while (*ref == '/') ref++;
+  if (!*ref) {
+    femu_arena_t arena;
+    if (!femu_arena_init(&arena, 4096)) return false;
+    const femu_rtdb_json_t *old, *next;
+    bool ok = femu_rtdb_json_wire(c->before, path, &arena, &old) == FEMU_RTDB_OK &&
+              femu_rtdb_json_wire(c->after, path, &arena, &next) == FEMU_RTDB_OK &&
+              rt_database_event(c, def, path, old, next);
+    femu_arena_destroy(&arena);
+    return ok;
+  }
+  size_t n = strcspn(ref, "/");
+  const char *rest = ref + n;
+  if (*ref == '{') {
+    const char *eq = memchr(ref, '=', n);
+    ref = eq ? eq + 1 : "*";
+    n = eq ? (size_t)(rest - 1 - ref) : 1;
+  }
+  femu_rtdb_path_t child;
+  const uint8_t *key;
+  size_t len;
+  bool fixed = femu_rtdb_path_key(c->base, path->depth, &key, &len);
+  if (fixed || !memchr(ref, '*', n)) {
+    if (!fixed) {
+      key = (const uint8_t *)ref;
+      len = n;
+    }
+    return !fn_database_glob(ref, n, (const char *)key, len) ||
+           femu_rtdb_path_child(path, key, len, &child) != FEMU_RTDB_OK || rt_database_walk(c, def, rest, &child);
+  }
+  uint8_t a[FEMU_RTDB_MAX_PATH_BYTES], b[FEMU_RTDB_MAX_PATH_BYTES], previous[FEMU_RTDB_MAX_PATH_BYTES];
+  const uint8_t *cursor = NULL;
+  size_t used = 0, na, nb;
+  for (;;) {
+    bool left = femu_rtdb_tree_next_child(c->before, path, cursor, used, a, sizeof(a), &na);
+    bool right = femu_rtdb_tree_next_child(c->after, path, cursor, used, b, sizeof(b), &nb);
+    if (!left && !right) return true;
+    bool first = !right || (left && femu_rtdb_name_compare(a, na, b, nb) <= 0);
+    used = first ? na : nb;
+    memcpy(previous, first ? a : b, used);
+    cursor = previous;
+    if (fn_database_glob(ref, n, (const char *)cursor, used) &&
+        femu_rtdb_path_child(path, cursor, used, &child) == FEMU_RTDB_OK && !rt_database_walk(c, def, rest, &child)) return false;
+  }
+}
+
+bool femu_fn_database_enabled(const femu_fn_runtime_t *rt) {
+  if (!rt || !rt->outbox.background_triggers_enabled) return false;
+  for (uint32_t i = 0; i < rt->registry.count; i++)
+    if (rt->registry.defs[i].kind == FEMU_FN_TRIG_DATABASE) return true;
+  return false;
+}
+
+void femu_fn_database_publish(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base,
+                              const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after,
+                              femu_rtdb_access_t access, const femu_rtdb_json_t *auth) {
+  femu_fn_runtime_t *rt = ctx;
+  if (!femu_fn_database_enabled(rt)) return;
+  const size_t suffix = sizeof("-default-rtdb") - 1;
+  if (ns.len > suffix && !memcmp(ns.ptr + ns.len - suffix, "-default-rtdb", suffix) &&
+      !femu_slice_eq(femu_slice_from_bytes(ns.ptr, ns.len - suffix), femu_slice_from_cstr(rt->srv->project_id))) return;
+  rt_database_commit_t c = {.rt = rt, .instance = ns, .base = base, .before = before, .after = after,
+                            .access = access, .auth = auth, .strict = rt_strict(rt),
+                            .at = femu_vclock_sample(&rt->srv->clock, rt_mono_ns())};
+  femu_fn_outbox_stage_begin(&c.tx);
+  femu_rtdb_path_t root;
+  femu_rtdb_path_root(&root);
+  for (uint32_t i = 0; i < rt->registry.count; i++) {
+    const femu_fn_def_t *def = &rt->registry.defs[i];
+    if (def->kind != FEMU_FN_TRIG_DATABASE || (def->generation == 2 && strcmp(def->region, "us-central1")) ||
+        !fn_database_glob(def->db_instance, strlen(def->db_instance), (const char *)ns.ptr, ns.len)) continue;
+    if (!rt_database_walk(&c, def, def->db_ref, &root)) {
+      femu_fn_outbox_stage_abort(&c.tx);
+      fprintf(stderr, "[functions] database trigger batch could not be queued\n");
+      return;
+    }
+  }
+  rt_commit_trigger_batch(rt, &c.tx);
+}
+
 static bool rt_cb_st_stage_event(void *ctx,
                                  uint8_t st_event_kind,
                                  femu_slice_t bucket,
@@ -6195,6 +6441,7 @@ static const char *rt_trigger_kind_name(femu_fn_trigger_kind_t k) {
   switch (k) {
     case FEMU_FN_TRIG_HTTPS: return "https";
     case FEMU_FN_TRIG_CALLABLE: return "callable";
+    case FEMU_FN_TRIG_DATABASE: return "database";
     case FEMU_FN_TRIG_FIRESTORE: return "firestore";
     case FEMU_FN_TRIG_STORAGE: return "storage";
     case FEMU_FN_TRIG_AUTH: return "auth";
@@ -6229,6 +6476,11 @@ static void rt_ui_trigger(fn_dynbuf_t *out, const femu_fn_def_t *def) {
       break;
     case FEMU_FN_TRIG_PUBSUB:
       rt_ui_string(out, "topic", def->pubsub_topic);
+      break;
+    case FEMU_FN_TRIG_DATABASE:
+      rt_ui_string(out, "event", def->db_type);
+      rt_ui_string(out, "instance", def->db_instance);
+      rt_ui_string(out, "ref", def->db_ref);
       break;
     case FEMU_FN_TRIG_FIRESTORE: {
       static const char *const events[] = {
