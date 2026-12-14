@@ -171,14 +171,44 @@ fn build_request_context() -> RequestContext {
     }
 }
 
-fn eval_ref(expr: &str, ctx: &RequestContext) -> (Verdict, Option<ExprValue>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Profile {
+    Emulator,
+    Strict,
+}
+
+impl Profile {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Emulator => "emulator",
+            Self::Strict => "strict",
+        }
+    }
+
+    fn lone_surrogates(self) -> LoneSurrogates {
+        match self {
+            Self::Emulator => LoneSurrogates::Official,
+            Self::Strict => LoneSurrogates::Production,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "emulator" => Some(Self::Emulator),
+            "strict" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+}
+
+fn eval_ref(expr: &str, ctx: &RequestContext, lone: LoneSurrogates) -> (Verdict, Option<ExprValue>) {
     let mut src = String::with_capacity(RULESET_PREFIX.len() + expr.len() + RULESET_SUFFIX.len());
     src.push_str(RULESET_PREFIX);
     src.push_str(expr);
     src.push_str(RULESET_SUFFIX);
 
     let loaded = match LoadedRules::from_source(&src) {
-        Ok(l) => l.with_lone_surrogates(LoneSurrogates::Official),
+        Ok(l) => l.with_lone_surrogates(lone),
         Err(_) => return (Verdict::CompileErr, None),
     };
     let rs = loaded.ruleset.as_ref().expect("compiled ruleset");
@@ -252,16 +282,16 @@ fn format_cel_int_literal(i: i64) -> String {
     }
 }
 
-fn eval_ref_str_expr(expr: &str, ctx: &RequestContext) -> Option<String> {
-    let (_, val) = eval_ref(expr, ctx);
+fn eval_ref_str_expr(expr: &str, ctx: &RequestContext, lone: LoneSurrogates) -> Option<String> {
+    let (_, val) = eval_ref(expr, ctx, lone);
     match val {
         Some(ExprValue::String(s)) => Some(s),
         _ => None,
     }
 }
 
-fn eval_ref_int_expr(expr: &str, ctx: &RequestContext) -> Option<i64> {
-    let (_, val) = eval_ref(expr, ctx);
+fn eval_ref_int_expr(expr: &str, ctx: &RequestContext, lone: LoneSurrogates) -> Option<i64> {
+    let (_, val) = eval_ref(expr, ctx, lone);
     match val {
         Some(ExprValue::Int(i)) => Some(i),
         _ => None,
@@ -270,7 +300,12 @@ fn eval_ref_int_expr(expr: &str, ctx: &RequestContext) -> Option<i64> {
 
 /// Builds a boolean equality/stringification probe for a concrete non-bool expression so both C
 /// and Rust must agree on the computed value and its stringification, not merely reject non-bool.
-fn build_value_probe(expr: &str, top_val: &ExprValue, ctx: &RequestContext) -> Option<String> {
+fn build_value_probe(
+    expr: &str,
+    top_val: &ExprValue,
+    ctx: &RequestContext,
+    lone: LoneSurrogates,
+) -> Option<String> {
     let probe = match top_val {
         ExprValue::Bool(_) | ExprValue::Undefined(_) | ExprValue::TruncatedUndefined(_) => {
             return None;
@@ -283,7 +318,7 @@ fn build_value_probe(expr: &str, top_val: &ExprValue, ctx: &RequestContext) -> O
         }
         ExprValue::Float(f) => {
             let str_expr = format!("string({expr})");
-            let ref_s = eval_ref_str_expr(&str_expr, ctx)?;
+            let ref_s = eval_ref_str_expr(&str_expr, ctx, lone)?;
             let slit = format_cel_string_literal(&ref_s);
             if f.is_nan() {
                 format!("(({expr}) is float) && math.isNaN({expr}) && (string({expr}) == {slit})")
@@ -298,14 +333,14 @@ fn build_value_probe(expr: &str, top_val: &ExprValue, ctx: &RequestContext) -> O
         }
         ExprValue::TruncatedString(_) | ExprValue::Composite("string") => {
             let size_expr = format!("({expr}).size()");
-            let sz = eval_ref_int_expr(&size_expr, ctx)?;
+            let sz = eval_ref_int_expr(&size_expr, ctx, lone)?;
             format!("(({expr}) is string) && (({expr}).size() == {sz})")
         }
         ExprValue::Composite("bytes") => {
             let hex_expr = format!("({expr}).toHexString()");
-            let ref_hex = eval_ref_str_expr(&hex_expr, ctx)?;
+            let ref_hex = eval_ref_str_expr(&hex_expr, ctx, lone)?;
             let sz_expr = format!("({expr}).size()");
-            let sz = eval_ref_int_expr(&sz_expr, ctx)?;
+            let sz = eval_ref_int_expr(&sz_expr, ctx, lone)?;
             format!(
                 "(({expr}) is bytes) && (({expr}).size() == {sz}) && (({expr}).toHexString() == {})",
                 format_cel_string_literal(&ref_hex)
@@ -313,9 +348,9 @@ fn build_value_probe(expr: &str, top_val: &ExprValue, ctx: &RequestContext) -> O
         }
         ExprValue::Composite("list") => {
             let sz_expr = format!("({expr}).size()");
-            let sz = eval_ref_int_expr(&sz_expr, ctx)?;
+            let sz = eval_ref_int_expr(&sz_expr, ctx, lone)?;
             let join_expr = format!("({expr}).join('|')");
-            if let Some(joined) = eval_ref_str_expr(&join_expr, ctx) {
+            if let Some(joined) = eval_ref_str_expr(&join_expr, ctx, lone) {
                 format!(
                     "(({expr}) is list) && (({expr}).size() == {sz}) && (({expr}).join('|') == {})",
                     format_cel_string_literal(&joined)
@@ -326,9 +361,9 @@ fn build_value_probe(expr: &str, top_val: &ExprValue, ctx: &RequestContext) -> O
         }
         ExprValue::Composite("map") => {
             let sz_expr = format!("({expr}).size()");
-            let sz = eval_ref_int_expr(&sz_expr, ctx)?;
+            let sz = eval_ref_int_expr(&sz_expr, ctx, lone)?;
             let keys_expr = format!("({expr}).keys().join(',')");
-            let keys = eval_ref_str_expr(&keys_expr, ctx)?;
+            let keys = eval_ref_str_expr(&keys_expr, ctx, lone)?;
             format!(
                 "(({expr}) is map) && (({expr}).size() == {sz}) && (({expr}).keys().join(',') == {})",
                 format_cel_string_literal(&keys)
@@ -336,14 +371,14 @@ fn build_value_probe(expr: &str, top_val: &ExprValue, ctx: &RequestContext) -> O
         }
         ExprValue::Composite("set") => {
             let sz_expr = format!("({expr}).size()");
-            let sz = eval_ref_int_expr(&sz_expr, ctx)?;
+            let sz = eval_ref_int_expr(&sz_expr, ctx, lone)?;
             format!("(({expr}).size() == {sz})")
         }
         ExprValue::Composite("timestamp") => {
             let ms_expr = format!("({expr}).toMillis()");
             let ns_expr = format!("({expr}).nanos()");
-            let ms = eval_ref_int_expr(&ms_expr, ctx)?;
-            let ns = eval_ref_int_expr(&ns_expr, ctx)?;
+            let ms = eval_ref_int_expr(&ms_expr, ctx, lone)?;
+            let ns = eval_ref_int_expr(&ns_expr, ctx, lone)?;
             format!(
                 "(({expr}) is timestamp) && (({expr}).toMillis() == {}) && (({expr}).nanos() == {ns})",
                 format_cel_int_literal(ms)
@@ -352,8 +387,8 @@ fn build_value_probe(expr: &str, top_val: &ExprValue, ctx: &RequestContext) -> O
         ExprValue::Composite("duration") => {
             let s_expr = format!("({expr}).seconds()");
             let ns_expr = format!("({expr}).nanos()");
-            let secs = eval_ref_int_expr(&s_expr, ctx)?;
-            let ns = eval_ref_int_expr(&ns_expr, ctx)?;
+            let secs = eval_ref_int_expr(&s_expr, ctx, lone)?;
+            let ns = eval_ref_int_expr(&ns_expr, ctx, lone)?;
             format!(
                 "(({expr}) is duration) && (({expr}).seconds() == {}) && (({expr}).nanos() == {ns})",
                 format_cel_int_literal(secs)
@@ -362,8 +397,8 @@ fn build_value_probe(expr: &str, top_val: &ExprValue, ctx: &RequestContext) -> O
         ExprValue::Composite("latlng") => {
             let lat_expr = format!("string(({expr}).latitude())");
             let lng_expr = format!("string(({expr}).longitude())");
-            let lat = eval_ref_str_expr(&lat_expr, ctx)?;
-            let lng = eval_ref_str_expr(&lng_expr, ctx)?;
+            let lat = eval_ref_str_expr(&lat_expr, ctx, lone)?;
+            let lng = eval_ref_str_expr(&lng_expr, ctx, lone)?;
             format!(
                 "(({expr}) is latlng) && (string(({expr}).latitude()) == {}) && (string(({expr}).longitude()) == {})",
                 format_cel_string_literal(&lat),
@@ -372,18 +407,18 @@ fn build_value_probe(expr: &str, top_val: &ExprValue, ctx: &RequestContext) -> O
         }
         ExprValue::Composite("path") => {
             let str_expr = format!("string({expr})");
-            let ref_s = eval_ref_str_expr(&str_expr, ctx)?;
+            let ref_s = eval_ref_str_expr(&str_expr, ctx, lone)?;
             format!(
                 "(({expr}) is path) && (string({expr}) == {})",
                 format_cel_string_literal(&ref_s)
             )
         }
         ExprValue::Composite("map_diff") => {
-            let aff = eval_ref_int_expr(&format!("({expr}).affectedKeys().size()"), ctx)?;
-            let add = eval_ref_int_expr(&format!("({expr}).addedKeys().size()"), ctx)?;
-            let rem = eval_ref_int_expr(&format!("({expr}).removedKeys().size()"), ctx)?;
-            let chg = eval_ref_int_expr(&format!("({expr}).changedKeys().size()"), ctx)?;
-            let unc = eval_ref_int_expr(&format!("({expr}).unchangedKeys().size()"), ctx)?;
+            let aff = eval_ref_int_expr(&format!("({expr}).affectedKeys().size()"), ctx, lone)?;
+            let add = eval_ref_int_expr(&format!("({expr}).addedKeys().size()"), ctx, lone)?;
+            let rem = eval_ref_int_expr(&format!("({expr}).removedKeys().size()"), ctx, lone)?;
+            let chg = eval_ref_int_expr(&format!("({expr}).changedKeys().size()"), ctx, lone)?;
+            let unc = eval_ref_int_expr(&format!("({expr}).unchangedKeys().size()"), ctx, lone)?;
             format!(
                 "(({expr}).affectedKeys().size() == {aff}) && (({expr}).addedKeys().size() == {add}) && (({expr}).removedKeys().size() == {rem}) && (({expr}).changedKeys().size() == {chg}) && (({expr}).unchangedKeys().size() == {unc})"
             )
@@ -392,7 +427,7 @@ fn build_value_probe(expr: &str, top_val: &ExprValue, ctx: &RequestContext) -> O
     };
 
     // Only keep probes that Rust itself accepts as ALLOW (guards against budget overflow on huge exprs).
-    let (v, _) = eval_ref(&probe, ctx);
+    let (v, _) = eval_ref(&probe, ctx, lone);
     if v == Verdict::Allow {
         Some(probe)
     } else {
@@ -402,6 +437,12 @@ fn build_value_probe(expr: &str, top_val: &ExprValue, ctx: &RequestContext) -> O
 
 fn targeted_edge_cases() -> Vec<String> {
     let raw: &[&str] = &[
+        // A literal pattern holding a lone surrogate and a syntax error (`parse.rs:227-255`)
+        r"'x'.matches('(\ud83d')",
+        r"'x'.matches('\ud83d(')",
+        r"'x'.matches('[\ud83d')",
+        r"'x'.replace('(\ud83d', 'y') == 'x'",
+        r"'x'.split('(\ud83d').size() == 1",
         // Literals: int, uint (syntax check), float (NaN, ±0, Inf, huge), string (UTF-16 surrogates), bytes, bool, null, list, map
         "0 == 0",
         "1 == 1.0",
@@ -523,13 +564,27 @@ fn targeted_edge_cases() -> Vec<String> {
         "'🔥a'[1:3]",
         "'🔥a'[0:1] == '\\ud83d'",
         "'🔥a'[1:2] == '\\udd25'",
+        "'🔥a'[0] == '🔥a'[0:1]",
+        "'🔥a'[0] == '🔥a'[1]",
+        "'🔥a'[0] is string && '🔥a'[0].size() == 1",
+        "'🔥a'[0] + 'a'",
+        "'🔥a'[1:3] == '\\udd25a'",
         "'\\ud83d\\udd25' == '🔥'",
+        "'\\ud83d' + '\\udd25' == '🔥'",
         "'\\ud83d'.size()",
         "'\\ude00'.size()",
         "'\\ud83d' == '\\ufffd'",
         "'\\ud83d'.matches('.*')",
+        "'\\ud83d'.matches('.')",
+        "'\\ud83d'.matches('\\ud83d')",
         "'\\ud83d'.replace('a', 'b')",
+        "'\\ud83da'.replace('a', '\\udd25') == '🔥'",
         "'\\ud83d'.split(',')",
+        "'é🔥x'.split('')[2] == '\\ud83d'",
+        "'é🔥x'.split('')[2] == 'é🔥x'[1]",
+        "'🔥b'.split('\\\\B')",
+        "'🔥a'.split('^|a')",
+        "{'\\ud83d': 1}.size() == 1",
         "'abc'[1:1]",
         "'abc'[0:0]",
         "'abc'[3:3]",
@@ -1633,14 +1688,20 @@ impl Generator {
     }
 }
 
+#[derive(Clone)]
 struct PinnedDiff {
+    profile: Option<Profile>,
     problem: String,
     why: String,
 }
 
 fn load_known_differences(
     path: &Path,
-) -> (HashMap<String, String>, HashMap<String, PinnedDiff>, Vec<String>) {
+) -> (
+    HashMap<String, String>,
+    HashMap<(Profile, String), PinnedDiff>,
+    Vec<(Option<Profile>, String)>,
+) {
     let raw = fs::read_to_string(path).unwrap_or_else(|e| {
         panic!("failed to read known differences file {}: {e}", path.display());
     });
@@ -1674,11 +1735,207 @@ fn load_known_differences(
                 .and_then(JsonVal::as_str)
                 .expect("known diff entry missing string `why`")
                 .to_string();
-            pinned_exprs.push(expr.clone());
-            pinned.insert(expr, PinnedDiff { problem, why });
+            let profile = entry.get("profile").and_then(JsonVal::as_str).map(|s| {
+                Profile::parse(s).unwrap_or_else(|| {
+                    panic!("known diff entry has invalid profile {s:?} (expected emulator|strict)")
+                })
+            });
+            let diff = PinnedDiff {
+                profile,
+                problem,
+                why,
+            };
+            pinned_exprs.push((profile, expr.clone()));
+            match profile {
+                Some(p) => {
+                    pinned.insert((p, expr), diff);
+                }
+                None => {
+                    pinned.insert((Profile::Emulator, expr.clone()), diff.clone());
+                    pinned.insert((Profile::Strict, expr), diff);
+                }
+            }
         }
     }
     (why_map, pinned, pinned_exprs)
+}
+
+fn run_single_profile(
+    c_cli: &str,
+    profile: Profile,
+    count: usize,
+    seed: u64,
+    why_map: &HashMap<String, String>,
+    pinned: &HashMap<(Profile, String), PinnedDiff>,
+    pinned_exprs: &[(Option<Profile>, String)],
+) -> usize {
+    let started = Instant::now();
+    let ctx = build_request_context();
+    let lone = profile.lone_surrogates();
+
+    // 1. Collect base expressions: targeted edge cases + pinned known-diff expressions + seeded random expressions.
+    let mut base_exprs: Vec<String> = Vec::new();
+    let mut dedup = HashSet::new();
+    for e in targeted_edge_cases() {
+        if dedup.insert(e.clone()) {
+            base_exprs.push(e);
+        }
+    }
+    for (p, e) in pinned_exprs {
+        if p.is_none() || *p == Some(profile) {
+            if dedup.insert(e.clone()) {
+                base_exprs.push(e.clone());
+            }
+        }
+    }
+    let mut gen = Generator::new(seed);
+    for _ in 0..count {
+        let e = gen.gen_top_expr();
+        if !e.contains('\n') && !e.contains('\r') && dedup.insert(e.clone()) {
+            base_exprs.push(e);
+        }
+    }
+
+    // 2. Evaluate every base expression in Rust, and attach value/stringification probes for concrete non-bool results.
+    let mut all_exprs: Vec<String> = Vec::with_capacity(base_exprs.len() * 2);
+    let mut ref_verdicts: Vec<Verdict> = Vec::with_capacity(base_exprs.len() * 2);
+    let mut probe_count = 0usize;
+    let mut verdict_hist: HashMap<&'static str, usize> = HashMap::new();
+
+    for expr in &base_exprs {
+        let (verdict, top_val) = eval_ref(expr, &ctx, lone);
+        *verdict_hist.entry(verdict.as_str()).or_insert(0) += 1;
+        all_exprs.push(expr.clone());
+        ref_verdicts.push(verdict);
+
+        if verdict != Verdict::CompileErr && verdict != Verdict::HardErr {
+            if let Some(tv) = &top_val {
+                if let Some(probe) = build_value_probe(expr, tv, &ctx, lone) {
+                    if !probe.contains('\n') && !probe.contains('\r') && dedup.insert(probe.clone())
+                    {
+                        all_exprs.push(probe);
+                        ref_verdicts.push(Verdict::Allow);
+                        probe_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Stream all expressions (1 per line) to `femu_cli diff-cel-fuzz --profile <profile>` and read 1 verdict per line.
+    let mut child = Command::new(c_cli)
+        .args(["diff-cel-fuzz", "--profile", profile.as_str()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("failed to spawn {c_cli} diff-cel-fuzz: {e}"));
+
+    let mut child_stdin = child.stdin.take().expect("child stdin");
+    let exprs_for_writer = all_exprs.clone();
+    let writer = std::thread::spawn(move || {
+        for expr in &exprs_for_writer {
+            writeln!(child_stdin, "{expr}").expect("write expr to femu_cli");
+        }
+    });
+
+    let out = child
+        .wait_with_output()
+        .expect("wait for femu_cli diff-cel-fuzz");
+    writer.join().expect("writer thread");
+    assert!(
+        out.status.success(),
+        "femu_cli diff-cel-fuzz --profile {} exited non-zero: {:?}\nstderr: {}",
+        profile.as_str(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let c_lines: Vec<String> = BufReader::new(&out.stdout[..])
+        .lines()
+        .map(|l| l.expect("read stdout line"))
+        .collect();
+    assert_eq!(
+        c_lines.len(),
+        all_exprs.len(),
+        "femu_cli diff-cel-fuzz --profile {} returned {} lines for {} expressions",
+        profile.as_str(),
+        c_lines.len(),
+        all_exprs.len()
+    );
+
+    // 4. Compare every expression against the reference and reconcile with known differences.
+    let mut seen_pinned: HashSet<String> = HashSet::new();
+    let mut failures = 0usize;
+    let mut reported = 0usize;
+    const MAX_REPORT: usize = 50;
+
+    for ((expr, &ref_v), c_line) in all_exprs.iter().zip(ref_verdicts.iter()).zip(c_lines.iter()) {
+        let c_v = Verdict::parse(c_line);
+        if c_v == ref_v {
+            continue;
+        }
+        let problem = format!("C={}, ref={}", c_v.as_str(), ref_v.as_str());
+        if let Some(pin) = pinned.get(&(profile, expr.clone())) {
+            if pin.problem == problem {
+                seen_pinned.insert(expr.clone());
+                continue;
+            }
+        }
+        failures += 1;
+        if reported < MAX_REPORT {
+            eprintln!(
+                "FAIL cel-fuzz [{}]: {problem} | expr: {expr}",
+                profile.as_str()
+            );
+            reported += 1;
+        }
+    }
+
+    for ((p, expr), pin) in pinned {
+        if *p != profile {
+            continue;
+        }
+        let _ = pin.profile;
+        if !seen_pinned.contains(expr) {
+            failures += 1;
+            eprintln!(
+                "STALE pinned difference [{}]: expr={expr} (expected {})",
+                profile.as_str(),
+                pin.problem
+            );
+        }
+        let reason_ok = why_map
+            .get(&pin.why)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !reason_ok {
+            failures += 1;
+            eprintln!(
+                "FAIL pinned difference [{}] names unknown/empty reason {:?}: expr={expr}",
+                profile.as_str(),
+                pin.why
+            );
+        }
+    }
+
+    let elapsed = started.elapsed();
+    println!(
+        "[diff-oracle] cel-fuzz (profile={}, seed={seed}, requested={count}): {} unique base expressions + {} value/string probes = {} total evaluations (hist: ALLOW={}, DENY={}, SOFT_ERR={}, COMPILE_ERR={}, HARD_ERR={}); {} pinned differences, {} unpinned/stale failures in {:.2}s.",
+        profile.as_str(),
+        base_exprs.len(),
+        probe_count,
+        all_exprs.len(),
+        verdict_hist.get("ALLOW").copied().unwrap_or(0),
+        verdict_hist.get("DENY").copied().unwrap_or(0),
+        verdict_hist.get("SOFT_ERR").copied().unwrap_or(0),
+        verdict_hist.get("COMPILE_ERR").copied().unwrap_or(0),
+        verdict_hist.get("HARD_ERR").copied().unwrap_or(0),
+        seen_pinned.len(),
+        failures,
+        elapsed.as_secs_f64()
+    );
+
+    failures
 }
 
 pub fn run_diff_cel_fuzz(c_cli_arg: &str, extra_args: &[String]) {
@@ -1693,6 +1950,7 @@ pub fn run_diff_cel_fuzz(c_cli_arg: &str, extra_args: &[String]) {
     let mut count = DEFAULT_COUNT;
     let mut seed = DEFAULT_SEED;
     let mut known_path = PathBuf::from(DEFAULT_KNOWN_DIFFS);
+    let mut profile_opt: Option<Profile> = None;
 
     let mut idx = 0usize;
     while idx < flag_args.len() {
@@ -1713,6 +1971,16 @@ pub fn run_diff_cel_fuzz(c_cli_arg: &str, extra_args: &[String]) {
                     .parse()
                     .expect("invalid --seed");
             }
+            "--profile" => {
+                idx += 1;
+                let raw = flag_args
+                    .get(idx)
+                    .expect("--profile requires a value (emulator|strict)");
+                profile_opt = Some(Profile::parse(raw).unwrap_or_else(|| {
+                    eprintln!("Unknown --profile value: {raw} (expected emulator|strict)");
+                    std::process::exit(2);
+                }));
+            }
             "--known-differences" => {
                 idx += 1;
                 known_path = PathBuf::from(
@@ -1723,7 +1991,7 @@ pub fn run_diff_cel_fuzz(c_cli_arg: &str, extra_args: &[String]) {
             }
             other => {
                 eprintln!(
-                    "Unknown flag for cel-fuzz: {other}\nUsage: femu-diff-oracle cel-fuzz [c_cli] [--count N] [--seed S] [--known-differences PATH]"
+                    "Unknown flag for cel-fuzz: {other}\nUsage: femu-diff-oracle cel-fuzz [c_cli] [--profile emulator|strict] [--count N] [--seed S] [--known-differences PATH]"
                 );
                 std::process::exit(2);
             }
@@ -1731,156 +1999,20 @@ pub fn run_diff_cel_fuzz(c_cli_arg: &str, extra_args: &[String]) {
         idx += 1;
     }
 
-    let started = Instant::now();
     let (why_map, pinned, pinned_exprs) = load_known_differences(&known_path);
-    let ctx = build_request_context();
+    let profiles: &[Profile] = match profile_opt {
+        Some(Profile::Emulator) => &[Profile::Emulator],
+        Some(Profile::Strict) => &[Profile::Strict],
+        None => &[Profile::Emulator, Profile::Strict],
+    };
 
-    // 1. Collect base expressions: targeted edge cases + pinned known-diff expressions + seeded random expressions.
-    let mut base_exprs: Vec<String> = Vec::new();
-    let mut dedup = HashSet::new();
-    for e in targeted_edge_cases() {
-        if dedup.insert(e.clone()) {
-            base_exprs.push(e);
-        }
-    }
-    for e in pinned_exprs {
-        if dedup.insert(e.clone()) {
-            base_exprs.push(e);
-        }
-    }
-    let mut gen = Generator::new(seed);
-    for _ in 0..count {
-        let e = gen.gen_top_expr();
-        if !e.contains('\n') && !e.contains('\r') && dedup.insert(e.clone()) {
-            base_exprs.push(e);
-        }
+    let mut total_failures = 0usize;
+    for &profile in profiles {
+        total_failures +=
+            run_single_profile(&c_cli, profile, count, seed, &why_map, &pinned, &pinned_exprs);
     }
 
-    // 2. Evaluate every base expression in Rust, and attach value/stringification probes for concrete non-bool results.
-    let mut all_exprs: Vec<String> = Vec::with_capacity(base_exprs.len() * 2);
-    let mut ref_verdicts: Vec<Verdict> = Vec::with_capacity(base_exprs.len() * 2);
-    let mut probe_count = 0usize;
-    let mut verdict_hist: HashMap<&'static str, usize> = HashMap::new();
-
-    for expr in &base_exprs {
-        let (verdict, top_val) = eval_ref(expr, &ctx);
-        *verdict_hist.entry(verdict.as_str()).or_insert(0) += 1;
-        all_exprs.push(expr.clone());
-        ref_verdicts.push(verdict);
-
-        if verdict != Verdict::CompileErr && verdict != Verdict::HardErr {
-            if let Some(tv) = &top_val {
-                if let Some(probe) = build_value_probe(expr, tv, &ctx) {
-                    if !probe.contains('\n') && !probe.contains('\r') && dedup.insert(probe.clone())
-                    {
-                        all_exprs.push(probe);
-                        ref_verdicts.push(Verdict::Allow);
-                        probe_count += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Stream all expressions (1 per line) to `femu_cli diff-cel-fuzz` and read 1 verdict per line.
-    let mut child = Command::new(&c_cli)
-        .arg("diff-cel-fuzz")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| panic!("failed to spawn {c_cli} diff-cel-fuzz: {e}"));
-
-    let mut child_stdin = child.stdin.take().expect("child stdin");
-    let exprs_for_writer = all_exprs.clone();
-    let writer = std::thread::spawn(move || {
-        for expr in &exprs_for_writer {
-            writeln!(child_stdin, "{expr}").expect("write expr to femu_cli");
-        }
-    });
-
-    let out = child
-        .wait_with_output()
-        .expect("wait for femu_cli diff-cel-fuzz");
-    writer.join().expect("writer thread");
-    assert!(
-        out.status.success(),
-        "femu_cli diff-cel-fuzz exited non-zero: {:?}\nstderr: {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let c_lines: Vec<String> = BufReader::new(&out.stdout[..])
-        .lines()
-        .map(|l| l.expect("read stdout line"))
-        .collect();
-    assert_eq!(
-        c_lines.len(),
-        all_exprs.len(),
-        "femu_cli diff-cel-fuzz returned {} lines for {} expressions",
-        c_lines.len(),
-        all_exprs.len()
-    );
-
-    // 4. Compare every expression against the reference and reconcile with known differences.
-    let mut seen_pinned: HashSet<String> = HashSet::new();
-    let mut failures = 0usize;
-    let mut reported = 0usize;
-    const MAX_REPORT: usize = 50;
-
-    for ((expr, &ref_v), c_line) in all_exprs.iter().zip(ref_verdicts.iter()).zip(c_lines.iter()) {
-        let c_v = Verdict::parse(c_line);
-        if c_v == ref_v {
-            continue;
-        }
-        let problem = format!("C={}, ref={}", c_v.as_str(), ref_v.as_str());
-        if let Some(pin) = pinned.get(expr) {
-            if pin.problem == problem {
-                seen_pinned.insert(expr.clone());
-                continue;
-            }
-        }
-        failures += 1;
-        if reported < MAX_REPORT {
-            eprintln!("FAIL cel-fuzz: {problem} | expr: {expr}");
-            reported += 1;
-        }
-    }
-
-    for (expr, pin) in &pinned {
-        if !seen_pinned.contains(expr) {
-            failures += 1;
-            eprintln!("STALE pinned difference: expr={expr} (expected {})", pin.problem);
-        }
-        let reason_ok = why_map
-            .get(&pin.why)
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        if !reason_ok {
-            failures += 1;
-            eprintln!(
-                "FAIL pinned difference names unknown/empty reason {:?}: expr={expr}",
-                pin.why
-            );
-        }
-    }
-
-    let elapsed = started.elapsed();
-    println!(
-        "[diff-oracle] cel-fuzz (seed={seed}, requested={count}): {} unique base expressions + {} value/string probes = {} total evaluations (hist: ALLOW={}, DENY={}, SOFT_ERR={}, COMPILE_ERR={}, HARD_ERR={}); {} pinned differences, {} unpinned/stale failures in {:.2}s.",
-        base_exprs.len(),
-        probe_count,
-        all_exprs.len(),
-        verdict_hist.get("ALLOW").copied().unwrap_or(0),
-        verdict_hist.get("DENY").copied().unwrap_or(0),
-        verdict_hist.get("SOFT_ERR").copied().unwrap_or(0),
-        verdict_hist.get("COMPILE_ERR").copied().unwrap_or(0),
-        verdict_hist.get("HARD_ERR").copied().unwrap_or(0),
-        seen_pinned.len(),
-        failures,
-        elapsed.as_secs_f64()
-    );
-
-    if failures > 0 {
+    if total_failures > 0 {
         std::process::exit(1);
     }
 }

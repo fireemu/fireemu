@@ -4542,9 +4542,10 @@ static FEMU_TEST_NOINLINE void run_pict_cel_security_rules(void) {
 
 /* Decision of `allow get, list: if <expr>` for one probe document: ALLOW (true), DENY (false)
  * or SOFT_ERROR (the expression raised). */
-static femu_cel_decision_t cel_probe_decision(femu_arena_t *arena,
-                                              const char *expr,
-                                              femu_cel_method_t method) {
+static femu_cel_decision_t cel_probe_decision_profile(femu_arena_t *arena,
+                                                      const char *expr,
+                                                      femu_cel_method_t method,
+                                                      bool production) {
   char src[2048];
   int n = snprintf(src, sizeof(src),
                    "rules_version = '2';\nservice cloud.firestore {\n"
@@ -4553,8 +4554,11 @@ static femu_cel_decision_t cel_probe_decision(femu_arena_t *arena,
                    expr);
   CHECK(n > 0 && (size_t)n < sizeof(src));
   femu_cel_ruleset_t *rs = NULL;
-  if (femu_cel_compile(femu_slice_from_cstr(src), &rs, NULL, NULL) != FEMU_CEL_OK) {
-    fprintf(stderr, "rules probe does not compile: %s\n", expr);
+  femu_cel_err_t ce = production
+      ? femu_cel_compile_lone(femu_slice_from_cstr(src), true, &rs, NULL, NULL)
+      : femu_cel_compile(femu_slice_from_cstr(src), &rs, NULL, NULL);
+  if (ce != FEMU_CEL_OK) {
+    fprintf(stderr, "rules probe does not compile (production=%d): %s\n", (int)production, expr);
     exit(1);
   }
   femu_slice_t segs[5] = {
@@ -4575,6 +4579,12 @@ static femu_cel_decision_t cel_probe_decision(femu_arena_t *arena,
   CHECK(femu_cel_evaluate(rs, &req, arena, &res) == FEMU_CEL_OK);
   femu_cel_destroy(rs);
   return res.decision;
+}
+
+static femu_cel_decision_t cel_probe_decision(femu_arena_t *arena,
+                                              const char *expr,
+                                              femu_cel_method_t method) {
+  return cel_probe_decision_profile(arena, expr, method, false);
 }
 
 typedef struct {
@@ -4943,6 +4953,142 @@ static FEMU_TEST_NOINLINE void test_cel_diff_fuzz_regressions(void) {
   };
   check_cel_probe_claims(&arena, kClaims, sizeof(kClaims) / sizeof(kClaims[0]),
                          FEMU_CEL_METHOD_GET);
+
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_cel_lone_surrogates_and_split(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+
+  /* Reference `parse.rs:220-255`: a literal pattern of `matches()` or `split()` that holds a lone surrogate is compiled
+   * from its UTF-16 units with the ruleset, and a syntax error refuses the ruleset in both profiles. A lone surrogate
+   * inside a class, and any pattern of `replace()`, are judged only where they are evaluated. */
+  static const struct {
+    const char *expr;
+    bool compiles;
+  } kLiteralPatterns[] = {
+      {"'x'.matches('(\\ud83d')", false},
+      {"'x'.matches('\\ud83d(')", false},
+      {"'x'.split('(\\ud83d').size() == 1", false},
+      {"'x'.matches('[\\ud83d')", true},
+      {"'x'.matches('[\\ud83d]')", true},
+      {"'x'.replace('(\\ud83d', 'y') == 'x'", true},
+      {"'x'.matches('\\ud83d')", true},
+  };
+  for (size_t i = 0U; i < sizeof(kLiteralPatterns) / sizeof(kLiteralPatterns[0]); i++) {
+    for (int production = 0; production <= 1; production++) {
+      char src[512];
+      int n = snprintf(src, sizeof(src),
+                       "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{db}/documents/p/{id} {\n"
+                       "    allow get: if %s;\n  }\n}\n",
+                       kLiteralPatterns[i].expr);
+      CHECK(n > 0 && (size_t)n < sizeof(src));
+      femu_cel_ruleset_t *rs = NULL;
+      femu_cel_err_t ce = femu_cel_compile_lone(femu_slice_from_cstr(src), production != 0, &rs, NULL, NULL);
+      if ((ce == FEMU_CEL_OK) != kLiteralPatterns[i].compiles) {
+        fprintf(stderr, "lone literal pattern %zu (`%s`, production=%d): compile answered %d\n", i,
+                kLiteralPatterns[i].expr, production, (int)ce);
+        exit(1);
+      }
+      if (rs != NULL) femu_cel_destroy(rs);
+    }
+  }
+
+  /* Reference `ast::LoneSurrogates` (`ast.rs:16-31`, `eval.rs:5365-5447`, `eval.rs:6385-6459`):
+   * Both profiles preserve lone surrogate escapes as `IllFormed(Vec<u16>)` (never U+FFFD).
+   * Cutting a UTF-16 surrogate pair by index, slice, or `split()` produces `IllFormed` in
+   * Official (emulator) and `Fragment(u16)` (single cut half) or `SOFT_ERR` (cut half with
+   * other text) in Production (strict). */
+  static const struct {
+    const char *expr;
+    femu_cel_decision_t emulator_want;
+    femu_cel_decision_t strict_want;
+  } kCases[] = {
+      /* Lone escapes never collapse to U+FFFD in either profile. */
+      {"'\\ud83d' == '\\ufffd'", CEL_F, CEL_F},
+      {"'\\udd25' == '\\ufffd'", CEL_F, CEL_F},
+      {"'\\ud83d' == '\\ud83d'", CEL_T, CEL_T},
+      {"'\\ud83d' != '\\udd25'", CEL_T, CEL_T},
+      {"'\\ud83d' + '\\udd25' == '\xF0\x9F\x94\xA5'", CEL_T, CEL_T},
+      {"('\\ud83d' + '\\udd25').toUtf8().size() == 4", CEL_T, CEL_T},
+      {"'\\ud83d' is string && '\\ud83d'.size() == 1", CEL_T, CEL_T},
+      {"'a\\ud83dB'.lower() == 'a\\ud83db' && 'a\\ud83db'.upper() == 'A\\ud83dB'", CEL_T, CEL_T},
+      {"'\\ud83d' in ['\\ud83d']", CEL_T, CEL_T},
+      /* UTF-8-only operations reject `IllFormed` with SOFT_ERR in both profiles. */
+      {"'\\ud83d' in {'a': 1}", CEL_E, CEL_E},
+      {"'\\ud83d' <= '\xF0\x9F\x94\xA5'", CEL_E, CEL_E},
+      {"'\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E' < 'a\\ud83db'", CEL_E, CEL_E},
+      {"'\\ud83d'.toUtf8().size() == 3", CEL_E, CEL_E},
+      {"hashing.md5('\\ud83d').size() == 16", CEL_E, CEL_E},
+      {"hashing.crc32c('a\\ud83db').size() == 4", CEL_E, CEL_E},
+      {"'\\ud83d'.trim() == '\\ud83d'", CEL_E, CEL_E},
+      {"string('\\ud83d') == '\\ud83d'", CEL_E, CEL_E},
+      {"['a', 'b'].join('\\ud83d') == 'a\\ud83db'", CEL_E, CEL_E},
+      {"path('\\ud83d') is path", CEL_E, CEL_E},
+      {"{'a': 1}.get('\\ud83d', 0) == 0", CEL_E, CEL_E},
+      {"{'a': 1}['\\ud83d'] == 1", CEL_E, CEL_E},
+      /* Cutting a surrogate pair via index/slice: `IllFormed` in emulator, `Fragment` or error in strict. */
+      {"'\xF0\x9F\x94\xA5" "a'[0] == '\\ud83d'", CEL_T, CEL_F},
+      {"'\xF0\x9F\x94\xA5" "a'[0:1] == '\\ud83d'", CEL_T, CEL_F},
+      {"'\xF0\x9F\x94\xA5" "a'[1:2] == '\\udd25'", CEL_T, CEL_F},
+      {"'\xF0\x9F\x94\xA5" "a'[0] == '\xF0\x9F\x94\xA5" "a'[0:1]", CEL_T, CEL_T},
+      {"'\xF0\x9F\x94\xA5" "a'[0] == '\xF0\x9F\x94\xA5" "a'[1]", CEL_F, CEL_F},
+      {"'\xF0\x9F\x94\xA5" "a'[0] == '\\ufffd'", CEL_F, CEL_F},
+      {"'\xF0\x9F\x94\xA5" "a'[0] is string && '\xF0\x9F\x94\xA5" "a'[0].size() == 1", CEL_T, CEL_T},
+      {"'\xF0\x9F\x94\xA5" "a'[0] + 'a' == '\\ud83da'", CEL_T, CEL_E},
+      {"'\xF0\x9F\x94\xA5" "a'[0].lower() == '\\ud83d'", CEL_T, CEL_E},
+      {"'\xF0\x9F\x94\xA5" "a'[1:3] == '\\udd25a'", CEL_T, CEL_E},
+      {"'\xF0\x9F\x94\xA5" "a'[0:1] in {'a': 1}", CEL_E, CEL_E},
+      /* Regex with lone surrogates (`eval.rs:5365-5414`). */
+      {"'\\ud83d'.matches('.')", CEL_T, CEL_T},
+      {"'\\ud83d'.matches('\\\\D')", CEL_T, CEL_T},
+      {"'\\ud83d'.matches('\\\\d')", CEL_F, CEL_F},
+      {"'\\ud83d'.matches('[^a]')", CEL_T, CEL_T},
+      {"'\\ud83d'.matches('[a]')", CEL_F, CEL_F},
+      {"'\\ud83d'.matches('\\ud83d')", CEL_T, CEL_E},
+      {"'\\ud83d'.matches('\\udd25')", CEL_F, CEL_E},
+      {"'a'.replace('a', '\\ud83d') == '\\ud83d'", CEL_T, CEL_E},
+      {"'\\ud83da'.replace('a', '\\udd25') == '\xF0\x9F\x94\xA5'", CEL_T, CEL_E},
+      {"'\\ud83d'.split(',').size() == 1", CEL_T, CEL_E},
+      /* `split()` empty match before surrogate pair cuts the pair in both profiles (`eval.rs:5416-5447`). */
+      {"'\xC3\xA9\xF0\x9F\x94\xA5x'.split('').size() == 5", CEL_T, CEL_T},
+      {"'\xC3\xA9\xF0\x9F\x94\xA5x'.split('')[0] == '' && '\xC3\xA9\xF0\x9F\x94\xA5x'.split('')[1] == '\xC3\xA9' && '\xC3\xA9\xF0\x9F\x94\xA5x'.split('')[4] == 'x'", CEL_T, CEL_T},
+      {"'\xC3\xA9\xF0\x9F\x94\xA5x'.split('')[2] == '\\ud83d'", CEL_T, CEL_F},
+      {"'\xC3\xA9\xF0\x9F\x94\xA5x'.split('')[3] == '\\udd25'", CEL_T, CEL_F},
+      {"'\xC3\xA9\xF0\x9F\x94\xA5x'.split('')[2] == '\xC3\xA9\xF0\x9F\x94\xA5x'[1]", CEL_T, CEL_T},
+      {"'\xC3\xA9\xF0\x9F\x94\xA5x'.split('')[3] == '\xC3\xA9\xF0\x9F\x94\xA5x'[2]", CEL_T, CEL_T},
+      {"'\xC3\xA9\xF0\x9F\x94\xA5x'.split('')[2] is string && '\xC3\xA9\xF0\x9F\x94\xA5x'.split('')[2].size() == 1", CEL_T, CEL_T},
+      {"'\xF0\x9F\x94\xA5" "b'.split('\\\\B').size() == 3", CEL_T, CEL_E},
+      {"'\xF0\x9F\x94\xA5" "b'.split('\\\\B')[2] == '\\udd25b'", CEL_T, CEL_E},
+      {"'\xF0\x9F\x94\xA5" "a'.split('^|a').size() == 2 && '\xF0\x9F\x94\xA5" "a'.split('^|a')[1] == '\xF0\x9F\x94\xA5'", CEL_T, CEL_T},
+  };
+  for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
+    femu_cel_decision_t got_emu =
+        cel_probe_decision_profile(&arena, kCases[i].expr, FEMU_CEL_METHOD_GET, false);
+    if (got_emu != kCases[i].emulator_want) {
+      fprintf(stderr, "lone/split emulator case %zu (`%s`): want %d, got %d\n", i, kCases[i].expr,
+              (int)kCases[i].emulator_want, (int)got_emu);
+      exit(1);
+    }
+    femu_cel_decision_t got_str =
+        cel_probe_decision_profile(&arena, kCases[i].expr, FEMU_CEL_METHOD_GET, true);
+    if (got_str != kCases[i].strict_want) {
+      fprintf(stderr, "lone/split strict case %zu (`%s`): want %d, got %d\n", i, kCases[i].expr,
+              (int)kCases[i].strict_want, (int)got_str);
+      exit(1);
+    }
+  }
+
+  /* Map literal keys must be well-formed strings (`parse.rs:1390`). */
+  {
+    static const char kBadMapKey[] =
+        "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/{d=**} { "
+        "allow get: if {'\\ud83d': 1}.size() == 1; } }";
+    femu_cel_ruleset_t *rs = NULL;
+    CHECK(femu_cel_compile(femu_slice_from_cstr(kBadMapKey), &rs, NULL, NULL) != FEMU_CEL_OK);
+    CHECK(femu_cel_compile_lone(femu_slice_from_cstr(kBadMapKey), true, &rs, NULL, NULL) != FEMU_CEL_OK);
+  }
 
   femu_arena_destroy(&arena);
 }
@@ -29185,6 +29331,7 @@ void test_functions_python(void);
   X(test_re2_unicode_classes) \
   X(test_cel_reference_builtin_parity) \
   X(test_cel_diff_fuzz_regressions) \
+  X(test_cel_lone_surrogates_and_split) \
   X(run_pict_firestore_service_ops) \
   X(test_m4_e2e_auth_rules_firestore_storage_snapshots) \
   X(test_m4_mutation_boundary_edges) \

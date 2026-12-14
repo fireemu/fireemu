@@ -2702,7 +2702,25 @@ int main(int argc, char **argv) {
   if (argc >= 2 && strcmp(argv[1], "diff-cel-fuzz") == 0) {
     /* Evaluate one Security Rules CEL expression per input line inside a fixed Firestore v2
      * allow condition and emit one verdict line (`COMPILE_ERR`, `ALLOW`, `DENY`, `SOFT_ERR`,
-     * `HARD_ERR`, or `EVAL_ERR`) for differential fuzzing against `fireemu_core_rules`. */
+     * `HARD_ERR`, or `EVAL_ERR`) for differential fuzzing against `fireemu_core_rules`.
+     * Accepts optional `--profile emulator|strict` (default `emulator`). */
+    bool strict_profile = false;
+    for (int ai = 2; ai < argc; ai++) {
+      if (strcmp(argv[ai], "--profile") == 0 && ai + 1 < argc) {
+        ai++;
+        if (strcmp(argv[ai], "strict") == 0) {
+          strict_profile = true;
+        } else if (strcmp(argv[ai], "emulator") == 0) {
+          strict_profile = false;
+        } else {
+          fprintf(stderr, "diff-cel-fuzz: unknown --profile %s (expected emulator|strict)\n", argv[ai]);
+          return 2;
+        }
+      } else {
+        fprintf(stderr, "diff-cel-fuzz: unknown argument %s\n", argv[ai]);
+        return 2;
+      }
+    }
     static const char k_prefix[] =
         "rules_version = '2';\n"
         "service cloud.firestore {\n"
@@ -2800,8 +2818,10 @@ int main(int argc, char **argv) {
       memcpy(src_buf + prefix_len + len, k_suffix, suffix_len);
 
       femu_cel_ruleset_t *rules = NULL;
-      femu_cel_err_t ce = femu_cel_compile(
-          femu_slice_from_bytes((const uint8_t *)src_buf, need), &rules, NULL, NULL);
+      femu_slice_t src_slice = femu_slice_from_bytes((const uint8_t *)src_buf, need);
+      femu_cel_err_t ce = strict_profile
+          ? femu_cel_compile_lone(src_slice, true, &rules, NULL, NULL)
+          : femu_cel_compile(src_slice, &rules, NULL, NULL);
       if (ce != FEMU_CEL_OK) {
         puts("COMPILE_ERR");
         continue;
