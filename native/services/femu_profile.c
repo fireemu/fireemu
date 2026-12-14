@@ -176,7 +176,7 @@ const char *femu_profile_development_default_value(const femu_profile_t *p, femu
   return "";
 }
 
-static const char *const k_devdef_names[FEMU_DEVDEF_COUNT] = {
+const char *const femu_devdef_names[FEMU_DEVDEF_COUNT] = {
     "auth.allowUnsignedCustomTokens",
     "auth.allowUnsignedIdTokens",
     "auth.idpAssertions",
@@ -232,7 +232,7 @@ static bool put_development_defaults(const femu_profile_t *p, char *buf, size_t 
     char scratch[16];
     femu_devdef_key_t key = (femu_devdef_key_t)k;
     if ((k > 0U && !put(buf, cap, len, ",")) || !put(buf, cap, len, "{\"key\":\"") ||
-        !put(buf, cap, len, k_devdef_names[k]) || !put(buf, cap, len, "\",\"source\":\"") ||
+        !put(buf, cap, len, femu_devdef_names[k]) || !put(buf, cap, len, "\",\"source\":\"") ||
         !put(buf, cap, len, femu_profile_development_default_source(p, key)) || !put(buf, cap, len, "\",\"value\":\"") ||
         !put(buf, cap, len, femu_profile_development_default_value(p, key, scratch)) || !put(buf, cap, len, "\"}")) {
       return false;

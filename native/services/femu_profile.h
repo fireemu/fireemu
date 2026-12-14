@@ -82,6 +82,7 @@ typedef enum {
   FEMU_DEVDEF_DAEMON_CALLER_TIMES,
   FEMU_DEVDEF_COUNT
 } femu_devdef_key_t;
+extern const char *const femu_devdef_names[FEMU_DEVDEF_COUNT];
 
 /* One entry of `daemon.authProjectNumbers` (`auth_project_numbers`): the number production gives a project. */
 typedef struct {

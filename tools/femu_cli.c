@@ -1507,10 +1507,9 @@ int femu_cli_open_export_directory(const char *path) {
 #include "femu_cli_hub_export.inc"
 #include "femu_cli_suite_import.inc"
 
-static void up_profile_banner(femu_profile_kind_t kind) {
-  /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */
-  printf("%s\n", femu_profile_banner_line(kind));
-  fflush(stdout);
+#include "femu_cli_banner.inc"
+
+static void up_profile_warning(femu_profile_kind_t kind) {
   if (kind == FEMU_PROFILE_STRICT) {
     fprintf(stderr, "note: femu_cli applies the strict profile only where a product implements it; the rest answers as "
                     "the emulator profile\n");
@@ -1735,7 +1734,7 @@ static int cmd_up(int argc, char **argv) {
   const char *firebase_json_flag = NULL;
   const char *config_path = NULL;
   /* Validate every --only occurrence before loading files. The last valid occurrence selects the products. */
-  bool log_quiet = false;
+  bool log_quiet = false, debug = false;
   const char *write_indexes = NULL;
   bool inspect = false;
   uint16_t inspect_port = 0;
@@ -1938,6 +1937,7 @@ static int cmd_up(int argc, char **argv) {
       }
       ++i;
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
+      debug = !strcmp(argv[i + 1], "debug");
       if (!femu_cli_verbosity(argv[++i], &log_quiet)) {
         fprintf(stderr, "error: --log-verbosity \"%s\" is not one of quiet, silent, info, debug\n", argv[i]);
         free(appcheck_config);
@@ -2220,7 +2220,7 @@ static int cmd_up(int argc, char **argv) {
   }
 
   bool defer_banner = cfg.functions_dir && cfg.profile->functions_isolation_function && !cfg.functions_runner;
-  if (!defer_banner && !log_quiet) up_profile_banner(cfg.profile->kind);
+  if (!defer_banner && !log_quiet) up_profile_warning(cfg.profile->kind);
 
   bool clock_start_pinned = cfg.has_clock_start;
   if (cfg.has_firestore_create_time) {
@@ -2304,7 +2304,7 @@ static int cmd_up(int argc, char **argv) {
   suite_close(&suite);
   femu_arena_destroy(&artifact_config.arena);
   free(import_accounts);
-  if (defer_banner && !log_quiet && !srv.refused_function_count) up_profile_banner(cfg.profile->kind);
+  if (defer_banner && !log_quiet && !srv.refused_function_count) up_profile_warning(cfg.profile->kind);
   if (!started) {
     if (destination.parent >= 0) (void)close(destination.parent);
     if (srv.refused_function_count) {
@@ -2361,12 +2361,8 @@ static int cmd_up(int argc, char **argv) {
     fprintf(stderr, "Emulator UI: http://%s:%u/ui/\n", femu_server_connect_host(srv.bind_hosts.ui, host), (unsigned)femu_ui_bound_port(&srv));
   }
   if (!log_quiet) {
-    if (*srv.logging_addr)
-      printf("  logging (WS):     %s   FIREBASE_LOGGING_EMULATOR_HOST=%s   (EmulatorLog stream)\n", srv.logging_addr, srv.logging_addr);
-    else if (!cfg.logging_enabled)
-      puts("  logging:          disabled (emulators.logging / daemon.loggingPort / --logging-port set to 0)");
-    else
-      printf("  logging:          disabled (cannot bind 127.0.0.1:%u; choose one with --logging-port <n>)\n", (unsigned)cfg.logging_port);
+    up_banner(&srv, &cfg, &owned, &selection, config_path, firebase_json_flag, hub_port, write_indexes,
+              !strcmp(argv[1], "__exec-daemon") ? "exec" : "up", debug);
     fflush(stdout);
   }
   int rc = femu_server_run(&srv);
@@ -2441,6 +2437,7 @@ int main(int argc, char **argv) {
   if (argc >= 2 && !strcmp(argv[1], "__test-world-config")) return cmd_test_world_config(argc, argv);
   int help = femu_cli_help(argc, argv);
   if (help >= 0) return help;
+  if (argc >= 2 && !strcmp(argv[1], "__exec-daemon")) return cmd_up(argc, argv);
   if (femu_cli_supervised_up(argc, argv)) return femu_cli_exec(argc, argv);
   if (argc >= 2 && (!strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec"))) return femu_cli_exec(argc, argv);
   if (argc >= 2 && strcmp(argv[1], "doctor") == 0) return femu_cli_doctor(argc, argv);

@@ -153,7 +153,7 @@ static int parse(execution *x, int argc, char **argv) {
     x->command = argv + end + 1;
   }
   x->up[x->count++] = argv[0];
-  x->up[x->count++] = "up";
+  x->up[x->count++] = x->up_mode ? "up" : "__exec-daemon";
   for (int i = 2; i < end; ++i) {
     char *arg = argv[i];
     if (x->attach && !strcmp(arg, "--attach")) continue;

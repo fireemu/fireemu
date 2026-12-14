@@ -1282,3 +1282,28 @@ PAL and F* verify that `femu_cel_count_hit` increases every nonmaximal unsigned 
 The pipeline uses the PAL-verified relative window boundary for array slices and search pagination. The CBMC window harness checks clipping and available row counts for symbolic 64-bit inputs. PipelineSample.tla models four requests with up to three stage positions each. It checks that sampling stages in a request share one draw and have distinct positions. It abstracts away the SplitMix64 arithmetic, admission failures and concurrent callers.
 
 The transform suite exercises the public REST entrypoint. ICU supplies normalization, word boundaries, case mapping and time zone data. These libraries, the regex engine, floating-point scoring and the C expression and search orchestration are outside the window proof. ICU dictionary segmentation and time zone data can differ from the Rust Unicode and Jiff versions. A passing native suite alone does not establish differential equivalence.
+
+### CLI startup banner
+
+The compatibility banner identifies the reference as fireemu v0.79.3. The native package version reported by `--version` and the capabilities endpoint is independent. Run `python3 test/differential/cli_up_banner.py build/femu_cli /path/to/fireemu` against that reference. Set `FEMU_REFERENCE_REPO` to the matching checkout with its installed conformance Node SDK to include the HTTP and callable Functions fixture when the executable lives outside the checkout. The default run covers every PICT row and the additional boundary cases. Use `--count` and `--seed` for reproducible samples.
+
+The output order follows `print_banner` and the surrounding daemon startup in the reference. Quiet and silent runs suppress these diagnostics. A fatal bind or configuration error prevents a successful startup banner.
+
+| Output in order | Reference condition |
+| --- | --- |
+| RSA notices | An Auth consumer with session RSA, explicitly served App Check, or production blocking tokens in strict mode with Auth and Functions selected. The ID token line uses the requested address. Blocking tokens use a separate signer. |
+| Version and configuration | The verb is `up` or `exec`. The origin names explicit files, discovery, a referenced Firebase file, or the reason built-in defaults were used. |
+| Hosting | One URL per bound site, otherwise unselected or unconfigured. |
+| Firestore, Auth, Storage | Each bound listener gives its address and environment hints. Unselected products report that nothing is bound. Auth notes missing custom signers when unsigned tokens are disabled. Strict Auth reports fixture assertions or missing signed IdP issuers. |
+| Storage rules | A file or sorted target mappings take precedence. Missing rules mean open access for an emulator demo project, 403 for another emulator project, or 400 for strict. |
+| Functions, Eventarc, Tasks | A running codebase lists its source and HTTP URLs. Otherwise Functions distinguishes unselected from unconfigured. Each support listener reports its own bound address or the codebase requirement. |
+| Pub/Sub and Realtime Database | Bound products show their environment hints. Strict Pub/Sub also describes implicit forwarding or IAM grants. Database lists resolved instance rules and the default access policy with its source. Absent listeners give the configuration hint. |
+| Hub and logging | Zero disables these endpoints. Auto or a fixed port reports the bound endpoint. A nonfatal bind failure reports the requested address. Ordinary product port zero requests an ephemeral port. |
+| Control, profile, defaults and indexes | Control remains visible without Auth. The effective profile precedes the development default count, expanded by key in debug mode. Index recording is shown only with an output path. |
+| Edition and clock | The startup instant reports whether it was pinned. Frozen and following clocks have distinct instructions. |
+| App Check and UI | Served App Check shows exchange policy, JWKS and selected modes. Service-driven inclusion and trusted callables get separate notices. A bound UI advertises its URL. The reference can also report an unavailable UI. |
+| Firestore rules | Only for a bound listener. Disabled, loaded, strict refusal and emulator open access have distinct messages. Additional database rules follow when enforced. |
+| Auth codes and TOTP | Only for bound Auth. Logging chooses the code notice. A bound UI adds a browser link. Enabled TOTP with a frozen or pinned clock adds a warning. |
+| Loaded functions and debug details | A runtime lists manifest names. Debug ends with redacted configuration and product selection. |
+
+CBMC checks the TOTP and service-driven App Check notice predicates over all Boolean inputs in `proof_cli_up_banner`. It does not prove the formatting, runtime inventory, configuration discovery or operating system I/O. Differential tests compare complete stdout including line order, preserving port equality and normalizing temporary directories, wall-clock instants and generated public key IDs. The two missing eager blocking-key notices are pinned in `test/conformance/cli_up_banner_known_differences.json`. This comparison does not cover terminal colors, all discovery warnings, unavailable UI diagnostics or every multi-codebase layout.

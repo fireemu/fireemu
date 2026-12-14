@@ -1247,6 +1247,8 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(fp != NULL && fputs("rules_version = '2';\nservice cloud.firestore { match /{d=**} { allow read; } }\n", fp) >= 0 &&
         fclose(fp) == 0);
   CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strstr(out, "fireemu up (v0.79.3)\n  config:           ") == out);
+  CHECK(strstr(out, "  firestore rules:  enforced from ") && strstr(out, rules));
   char banner[256];
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
   CHECK(strstr(out, banner) != NULL && strstr(strstr(out, banner) + 1, "  profile: ") == NULL);
@@ -1257,6 +1259,15 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(ci_run_cli(k_plain, out, sizeof(out), errout, sizeof(errout)) == 0);
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
   CHECK(strstr(out, banner) != NULL);
+  const char *const pinned[] = {"femu_cli", "up", "--only", "auth", "--http-port", "0", "--hub-port", "0",
+                                "--logging-port", "0", "--ui-port", "0", "--clock-start", "2026-08-29T12:01:00Z",
+                                "--owner-stdin", NULL};
+  CHECK(ci_run_cli(pinned, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strstr(out, "  totp clock:       TOTP codes are checked at the emulator clock,") != NULL);
+  fp = fopen(strict_cfg, "wb");
+  CHECK(fp != NULL && fputs("{\"schemaVersion\":1,\"auth\":{\"idTokenSigning\":\"session-rsa\"}}", fp) >= 0 && fclose(fp) == 0);
+  CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strstr(out, "  id tokens:        RS256 (kid ") != NULL);
   /* Flags this build has no product for are refused, never dropped. */
   const char *const k_eventarc[] = {"femu_cli", "up", "--eventarc-port", "65536", NULL};
   CHECK(ci_run_cli(k_eventarc, out, sizeof(out), errout, sizeof(errout)) == 2);
