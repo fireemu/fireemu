@@ -331,8 +331,8 @@ typedef struct {
   char pubsub_topic[128];
   char alert_type[129], alert_app[256];
   bool alert_has_app;
-  char eventarc_event_type[256];
-  char eventarc_channel[256];
+  char eventarc_event_type[257];
+  char eventarc_channel[513];
   char *eventarc_filters_json; /* Owned by femu_fn_registry_t, freed in femu_fn_registry_destroy */
 
   femu_fn_task_queue_options_t task_queue;

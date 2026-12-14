@@ -991,10 +991,59 @@ bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_publishe
         continue;
       }
       const femu_json_val_t *inner = NULL;
+      const femu_json_val_t *bval = NULL;
+      const femu_json_val_t *ival = NULL;
       if (val->kind == FEMU_JSON_OBJECT) {
         inner = femu_json_object_get(val, femu_slice_from_cstr("ceString"));
         if (!inner) inner = femu_json_object_get(val, femu_slice_from_cstr("ceTimestamp"));
-        if (!inner && strict) inner = femu_json_object_get(val, femu_slice_from_cstr("ceBytes"));
+        if (!inner && strict) {
+          inner = femu_json_object_get(val, femu_slice_from_cstr("ceBytes"));
+          if (!inner) inner = femu_json_object_get(val, femu_slice_from_cstr("ceUri"));
+          if (!inner) inner = femu_json_object_get(val, femu_slice_from_cstr("ceUriRef"));
+          if (!inner) bval = femu_json_object_get(val, femu_slice_from_cstr("ceBoolean"));
+          if (!inner && !bval) ival = femu_json_object_get(val, femu_slice_from_cstr("ceInteger"));
+        }
+      }
+      if (bval && bval->kind == FEMU_JSON_BOOL) {
+        if (femu_slice_eq(name, femu_slice_from_cstr("data"))) {
+          free(out->raw_data);
+          out->raw_data = NULL;
+        }
+        const char *bs = bval->u.bool_val ? "true" : "false";
+        femu_ea_buf_putc(&b, ',');
+        femu_ea_buf_put_json_str(&b, (const char *)name.ptr, name.len);
+        femu_ea_buf_putc(&b, ':');
+        femu_ea_buf_puts(&b, bs);
+        if (!ea_kv_set(&out->attrs, &out->attr_count, &out->attr_cap,
+                       (const char *)name.ptr, name.len, bs, strlen(bs))) {
+          femu_ea_buf_free(&b);
+          if (oom) *oom = true;
+          ea_set_err(err, err_cap, "out of memory");
+          goto cleanup;
+        }
+        continue;
+      }
+      if (ival && (ival->kind == FEMU_JSON_INT64 || ival->kind == FEMU_JSON_UINT64)) {
+        if (femu_slice_eq(name, femu_slice_from_cstr("data"))) {
+          free(out->raw_data);
+          out->raw_data = NULL;
+        }
+        char nbuf[32];
+        int nn = (ival->kind == FEMU_JSON_INT64)
+                     ? snprintf(nbuf, sizeof(nbuf), "%lld", (long long)ival->u.int64_val)
+                     : snprintf(nbuf, sizeof(nbuf), "%llu", (unsigned long long)ival->u.uint64_val);
+        femu_ea_buf_putc(&b, ',');
+        femu_ea_buf_put_json_str(&b, (const char *)name.ptr, name.len);
+        femu_ea_buf_putc(&b, ':');
+        femu_ea_buf_put_bytes(&b, nbuf, (size_t)nn);
+        if (!ea_kv_set(&out->attrs, &out->attr_count, &out->attr_cap,
+                       (const char *)name.ptr, name.len, nbuf, (size_t)nn)) {
+          femu_ea_buf_free(&b);
+          if (oom) *oom = true;
+          ea_set_err(err, err_cap, "out of memory");
+          goto cleanup;
+        }
+        continue;
       }
       if (!inner || inner->kind != FEMU_JSON_STRING) {
         femu_ea_buf_free(&b);

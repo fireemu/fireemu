@@ -702,6 +702,7 @@ static bool parse_one_attribute(const char *path, const femu_json_val_t *val, ea
     if (strcmp(field, "ce_boolean") == 0) {
       if (mval->kind != FEMU_JSON_BOOL) { error_wrong_type(err_out, at, "TYPE_BOOL", mval); return false; }
       out_a->kind = EA_ATTR_BOOL;
+      out_a->int_val = mval->u.bool_val ? 1 : 0;
     } else if (strcmp(field, "ce_integer") == 0) {
       if (mval->kind == FEMU_JSON_INT64 && mval->u.int64_val >= INT32_MIN && mval->u.int64_val <= INT32_MAX) {
         out_a->kind = EA_ATTR_INT;
@@ -721,6 +722,7 @@ static bool parse_one_attribute(const char *path, const femu_json_val_t *val, ea
       if (mval->kind != FEMU_JSON_STRING) { error_wrong_type(err_out, at, "TYPE_STRING", mval); return false; }
       out_a->kind = EA_ATTR_TEXT;
       out_a->len_val = mval->u.str_val.len;
+      out_a->str_val = mval->u.str_val;
     } else if (strcmp(field, "ce_bytes") == 0) {
       if (mval->kind != FEMU_JSON_STRING) { error_wrong_type(err_out, at, "TYPE_BYTES", mval); return false; }
       size_t blen = 0U;
@@ -733,6 +735,7 @@ static bool parse_one_attribute(const char *path, const femu_json_val_t *val, ea
       }
       out_a->kind = EA_ATTR_BYTES;
       out_a->len_val = blen;
+      out_a->str_val = mval->u.str_val;
     } else {
       if (mval->kind != FEMU_JSON_STRING) {
         error_wrong_type(err_out, at, "type.googleapis.com/google.protobuf.Timestamp", mval);
@@ -1170,9 +1173,57 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
       return;
     }
     for (size_t i = 0U; i < ev_count; i++) {
+      const ea_source_event_t *ev = &evs[i];
       femu_ea_buf_t b;
       femu_ea_buf_init(&b, 256U);
-      femu_ea_buf_put_json_val(&b, evs[i].json);
+      femu_ea_buf_puts(&b, "{\"id\":");
+      femu_ea_buf_put_json_str(&b, (const char *)ev->id.ptr, ev->id.len);
+      femu_ea_buf_puts(&b, ",\"source\":");
+      femu_ea_buf_put_json_str(&b, (const char *)ev->source.ptr, ev->source.len);
+      femu_ea_buf_puts(&b, ",\"specVersion\":");
+      femu_ea_buf_put_json_str(&b, (const char *)ev->spec_version.ptr, ev->spec_version.len);
+      femu_ea_buf_puts(&b, ",\"type\":");
+      femu_ea_buf_put_json_str(&b, (const char *)ev->event_type.ptr, ev->event_type.len);
+      if (ev->data_kind == EA_DATA_TEXT) {
+        femu_ea_buf_puts(&b, ",\"textData\":");
+        femu_ea_buf_put_json_str(&b, (const char *)ev->text_data.ptr, ev->text_data.len);
+      }
+      if (ev->attr_count > 0U) {
+        femu_ea_buf_puts(&b, ",\"attributes\":{");
+        for (size_t a = 0U; a < ev->attr_count; a++) {
+          if (a > 0U) femu_ea_buf_putc(&b, ',');
+          femu_ea_buf_put_json_str(&b, (const char *)ev->attrs[a].name.ptr, ev->attrs[a].name.len);
+          femu_ea_buf_puts(&b, ":{");
+          switch (ev->attrs[a].kind) {
+            case EA_ATTR_BOOL:
+              femu_ea_buf_puts(&b, "\"ceBoolean\":");
+              femu_ea_buf_puts(&b, ev->attrs[a].int_val ? "true" : "false");
+              break;
+            case EA_ATTR_INT:
+              femu_ea_buf_printf(&b, "\"ceInteger\":%d", (int)ev->attrs[a].int_val);
+              break;
+            case EA_ATTR_STRING:
+              femu_ea_buf_puts(&b, "\"ceString\":");
+              femu_ea_buf_put_json_str(&b, (const char *)ev->attrs[a].str_val.ptr, ev->attrs[a].str_val.len);
+              break;
+            case EA_ATTR_TEXT:
+              femu_ea_buf_puts(&b, "\"ceUri\":");
+              femu_ea_buf_put_json_str(&b, (const char *)ev->attrs[a].str_val.ptr, ev->attrs[a].str_val.len);
+              break;
+            case EA_ATTR_BYTES:
+              femu_ea_buf_puts(&b, "\"ceBytes\":");
+              femu_ea_buf_put_json_str(&b, (const char *)ev->attrs[a].str_val.ptr, ev->attrs[a].str_val.len);
+              break;
+            case EA_ATTR_TIMESTAMP:
+              femu_ea_buf_puts(&b, "\"ceTimestamp\":");
+              femu_ea_buf_put_json_str(&b, (const char *)ev->attrs[a].str_val.ptr, ev->attrs[a].str_val.len);
+              break;
+          }
+          femu_ea_buf_putc(&b, '}');
+        }
+        femu_ea_buf_putc(&b, '}');
+      }
+      femu_ea_buf_putc(&b, '}');
       if (b.oom) {
         femu_ea_buf_free(&b);
         femu_ea_strict_outcome_free(out);

@@ -2749,9 +2749,15 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       def->blocking_refresh_token = (rft && rft->kind == FEMU_JSON_BOOL && rft->u.bool_val);
     } else if (strcmp(ttype, "eventarc") == 0) {
       const femu_json_val_t *filters = fn_jget(trig, "filters");
-      char event[256], channel[256];
-      if (!fn_jcopy_str(trig, "eventType", event, sizeof(event)) || event[0] == '\0' ||
-          !fn_jcopy_str(trig, "channel", channel, sizeof(channel)) || channel[0] == '\0') {
+      const femu_json_val_t *jev = fn_jget(trig, "eventType");
+      const femu_json_val_t *jch = fn_jget(trig, "channel");
+      char event[257], channel[513];
+      if (!jev || jev->kind != FEMU_JSON_STRING || jev->u.str_val.len == 0U ||
+          jev->u.str_val.len >= sizeof(event) ||
+          !jch || jch->kind != FEMU_JSON_STRING || jch->u.str_val.len == 0U ||
+          jch->u.str_val.len >= sizeof(channel) ||
+          !fn_jcopy_str(trig, "eventType", event, sizeof(event)) ||
+          !fn_jcopy_str(trig, "channel", channel, sizeof(channel))) {
         fn_set_err(err_buf, err_cap, "invalid Eventarc trigger %s", def->name);
         goto fail;
       }

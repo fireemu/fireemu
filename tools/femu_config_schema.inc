@@ -119,7 +119,7 @@
 {"daemon.storagePort", NULL, NULL, NULL, NULL},
 {"daemon.functionsPort", NULL, NULL, NULL, NULL},
 {"daemon.hostingPort", NULL, NULL, NULL, NULL},
-{"daemon.eventarcPort", "", "9299", NULL, NULL},
+{"daemon.eventarcPort", NULL, NULL, NULL, NULL},
 {"daemon.tasksPort", NULL, NULL, NULL, NULL},
 {"daemon.pubsubPort", NULL, NULL, NULL, NULL},
 {"daemon.databasePort", NULL, NULL, NULL, NULL},

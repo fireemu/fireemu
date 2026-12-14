@@ -343,7 +343,7 @@ static femu_product_verdict_t handle_strict(femu_server_t *srv, femu_ea_port_ctx
     bool oom = false;
     if (femu_ea_convert(&ev_val, true, &pub[pub_count], &oom, err, sizeof(err))) {
       pub_count++;
-    } else if (oom) {
+    } else {
       convert_oom = true;
       break;
     }
@@ -487,12 +487,22 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
   path_buf[plen] = '\0';
 
   char query_buf[4096];
+  char *query_heap = NULL;
   if (qmark) {
     size_t qlen = req->target.len - plen - 1U;
     if (qlen < sizeof(query_buf)) {
       memcpy(query_buf, qmark + 1U, qlen);
       query_buf[qlen] = '\0';
       query = query_buf;
+    } else {
+      query_heap = malloc(qlen + 1U);
+      if (!query_heap) {
+        return reply_simple(srv, conn, req, 500U, "text/plain; charset=utf-8", "Internal Server Error", 21U,
+                            NULL, NULL, false, (femu_slice_t){0});
+      }
+      memcpy(query_heap, qmark + 1U, qlen);
+      query_heap[qlen] = '\0';
+      query = query_heap;
     }
   }
 
@@ -502,9 +512,12 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
   if (srv->services.profile.kind == FEMU_PROFILE_STRICT) {
     femu_ea_strict_route_t sroute;
     if (femu_ea_strict_route(method, path_buf, &sroute)) {
-      return handle_strict(srv, ctx, conn, req, &sroute, query);
+      femu_product_verdict_t v = handle_strict(srv, ctx, conn, req, &sroute, query);
+      free(query_heap);
+      return v;
     }
   }
+  free(query_heap);
 
   femu_ea_route_t eroute;
   if (!femu_ea_route_emulator(path_buf, &eroute)) {

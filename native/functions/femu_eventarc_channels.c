@@ -431,7 +431,8 @@ bool femu_ea_channels_delete(femu_ea_channel_store_t *store, const char *name, u
   if (now < r->ready_at) {
     for (size_t i = 0U; i < store->op_count; i++) {
       ea_op_t *prev = &store->ops[i];
-      if (prev->verb == EA_VERB_CREATE && strcmp(prev->target, name) == 0 && prev->has_create_resp) {
+      if (prev->verb == EA_VERB_CREATE && strcmp(prev->target, name) == 0 && prev->has_create_resp &&
+          strcmp(prev->create_resp.uid, r->uid) == 0) {
         prev->create_resp.update_time = moved;
       }
     }
