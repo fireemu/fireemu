@@ -103,7 +103,7 @@ fi
 # 重い順に並べる（先に投入したジョブほど早く走り始める）。
 schedule_smt "verification/smt/verify_number_order_equiv.smt2" 6
 schedule_smt "verification/smt/verify_fs_exact_sum.smt2" 3
-schedule_smt "verification/smt/verify_crypto_equiv.smt2" 4
+schedule_smt "verification/smt/verify_crypto_equiv.smt2" 8
 schedule_smt "verification/smt/verify_clock_wire_equiv.smt2" 4
 schedule_smt "verification/smt/verify_re2_cel_equiv.smt2" 5
 schedule_smt "verification/smt/verify_tx_agg_equiv.smt2" 4

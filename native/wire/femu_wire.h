@@ -254,6 +254,17 @@ bool femu_http1_format_response(femu_arena_t *arena,
                                 bool keep_alive,
                                 femu_slice_t *out_wire);
 
+/* Format the header section only, retaining the full Content-Length. */
+bool femu_http1_format_response_head(femu_arena_t *arena,
+                                uint16_t status_code,
+                                const char *reason_phrase,
+                                const char *content_type,
+                                const femu_http_header_t *extra_headers,
+                                size_t extra_count,
+                                size_t body_len,
+                                bool keep_alive,
+                                femu_slice_t *out_wire);
+
 /* Split raw URL path on `:customMethod` BEFORE percent-decoding segments (`rest/mod.rs:597-669`) */
 femu_wire_err_t femu_rest_split_and_decode_path_into(femu_slice_t raw_path,
                                                      uint8_t *dec_slab,

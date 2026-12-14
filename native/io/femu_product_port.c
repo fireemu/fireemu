@@ -171,14 +171,14 @@ static bool queue_reply(femu_server_t *srv, femu_conn_ref_t conn, uint16_t statu
   fail_alloc = femu_test_fail_reply_alloc;
   femu_test_fail_reply_alloc = false;
 #endif
-  if (fail_alloc || !femu_arena_init(&tmp, body.len + 1024U)) {
+  if (fail_alloc || !femu_arena_init(&tmp, 1024U)) {
     femu_server_close_conn(srv, c);
     return false;
   }
   femu_slice_t wire;
-  bool ok = femu_http1_format_response(&tmp, status, reason, content_type, header_count > 0U ? headers : NULL,
-                                       header_count, body, keep_alive && pc->keep_alive, &wire);
-  if (ok) ok = product_room(srv, c) && product_write(srv, c, wire.ptr, wire.len);
+  bool ok = femu_http1_format_response_head(&tmp, status, reason, content_type, header_count > 0U ? headers : NULL,
+                                       header_count, body.len, keep_alive && pc->keep_alive, &wire);
+  if (ok) ok = product_room(srv, c) && femu_server_queue_response(srv, c, wire, body);
   femu_arena_destroy(&tmp);
   if (!ok) {
     if (c->active) femu_server_close_conn(srv, c);

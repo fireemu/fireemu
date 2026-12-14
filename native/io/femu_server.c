@@ -188,11 +188,10 @@ static size_t buf_projected_cap(size_t cur_cap, size_t need, size_t max_cap) {
   return ncap;
 }
 
-static append_res_t buf_append_ex(uint8_t **buf,
+static append_res_t buf_reserve_extra(uint8_t **buf,
                                   size_t *len,
                                   size_t *cap,
                                   size_t max_cap,
-                                  const uint8_t *src,
                                   size_t slen) {
   if (slen == 0U) return APPEND_OK;
   if (slen > max_cap || *len > max_cap - slen) return APPEND_LIMIT;
@@ -205,6 +204,17 @@ static append_res_t buf_append_ex(uint8_t **buf,
     *buf = nb;
     *cap = ncap;
   }
+  return APPEND_OK;
+}
+
+static append_res_t buf_append_ex(uint8_t **buf,
+                                  size_t *len,
+                                  size_t *cap,
+                                  size_t max_cap,
+                                  const uint8_t *src,
+                                  size_t slen) {
+  append_res_t result = buf_reserve_extra(buf, len, cap, max_cap, slen);
+  if (result != APPEND_OK || slen == 0U) return result;
   memcpy(*buf + *len, src, slen);
   *len += slen;
   return APPEND_OK;
@@ -421,7 +431,12 @@ size_t femu_server_conn_write_limit(const femu_conn_t *c) {
                                      : (size_t)FEMU_MAX_STORAGE_OBJ_BYTES + 262144U);
 }
 
-static bool conn_queue_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *data, size_t len) {
+bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t head, femu_slice_t body) {
+  if (body.len > SIZE_MAX - head.len) {
+    conn_close(srv, c);
+    return false;
+  }
+  size_t len = head.len + body.len;
   if (!c->active) return false;
   if (len == 0U) return true;
   if (c->wpos == c->wlen) {
@@ -441,17 +456,19 @@ static bool conn_queue_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *
     c->wlen = rem;
     c->wpos = 0U;
   }
-  if (buf_append_ex(&c->wbuf,
-                    &c->wlen,
-                    &c->wcap,
-                    limit,
-                    data,
-                    len) != APPEND_OK) {
+  if (buf_reserve_extra(&c->wbuf, &c->wlen, &c->wcap, limit, len) != APPEND_OK) {
     conn_close(srv, c);
     return false;
   }
+  if (head.len) memcpy(c->wbuf + c->wlen, head.ptr, head.len);
+  if (body.len) memcpy(c->wbuf + c->wlen + head.len, body.ptr, body.len);
+  c->wlen += len;
   femu_server_sync_conn_events(srv, c);
   return true;
+}
+
+static bool conn_queue_write(femu_server_t *srv, femu_conn_t *c, const uint8_t *data, size_t len) {
+  return femu_server_queue_response(srv, c, femu_slice_from_bytes(data, len), (femu_slice_t){0});
 }
 
 static ssize_t socket_send_nosigpipe(int fd, const uint8_t *buf, size_t len) {
@@ -626,17 +643,17 @@ static void send_http1_slice(femu_server_t *srv,
     extra_count += cors_count;
   }
   femu_slice_t wire;
-  if (femu_http1_format_response(&srv->scratch_arena,
+  if (femu_http1_format_response_head(&srv->scratch_arena,
                                  status,
                                  reason,
                                  content_type,
                                  extra_count > 0U ? extra_headers : NULL,
                                  extra_count,
-                                 body,
+                                 body.len,
                                  keep_alive,
                                  &wire)) {
     if (!keep_alive) c->close_after_write = true;
-    (void)conn_queue_write(srv, c, wire.ptr, wire.len);
+    (void)femu_server_queue_response(srv, c, wire, body);
   } else {
     conn_close(srv, c);
   }
@@ -4550,7 +4567,10 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
        chunks < 8U && c->active && !c->close_after_write && !c->peer_eof &&
        !((c->hosting_remaining || c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c)) && c->rlen > 0U);
        chunks++) {
-    ssize_t r = read(c->fd, tmp, sizeof(tmp));
+    /* Reuse the retained Storage buffer without changing the socket read quantum. */
+    bool direct = c->is_storage_port && c->wc_discard_remaining == 0U &&
+                  c->rlen <= c->rcap && c->rcap - c->rlen >= sizeof(tmp);
+    ssize_t r = read(c->fd, direct ? c->rbuf + c->rlen : tmp, sizeof(tmp));
     if (r < 0) {
       if (errno == EINTR) continue;
       if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -4596,7 +4616,13 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
         (c->rlen > 0U ? femu_fs_webchannel_is_head(c->rbuf, c->rlen) : femu_fs_webchannel_is_head(tmp, (size_t)r))) {
       max_buf = femu_fs_webchannel_max_body(srv) + FEMU_HTTP1_MAX_HEADER_BYTES + 1024U;
     }
-    append_res_t ar = buf_append_ex(&c->rbuf, &c->rlen, &c->rcap, max_buf, tmp, (size_t)r);
+    append_res_t ar;
+    if (direct) {
+      ar = c->rlen <= max_buf && (size_t)r <= max_buf - c->rlen ? APPEND_OK : APPEND_LIMIT;
+      if (ar == APPEND_OK) c->rlen += (size_t)r;
+    } else {
+      ar = buf_append_ex(&c->rbuf, &c->rlen, &c->rcap, max_buf, tmp, (size_t)r);
+    }
     if (ar != APPEND_OK && c->paused_tx_lock) {
       /* A held request cannot be answered out of turn: a client that floods it is dropped. */
       conn_close(srv, c);

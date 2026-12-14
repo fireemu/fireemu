@@ -453,6 +453,7 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms);
 /* Helpers for the product ports (`femu_product_port.c`): queue bytes without flushing (false once the connection
  * was closed for exceeding its write buffer), flush, close, and run the HTTP/2 framing on a product connection. */
 size_t femu_server_conn_write_limit(const femu_conn_t *c);
+bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t head, femu_slice_t body);
 bool femu_server_queue_conn(femu_server_t *srv, femu_conn_t *c, const uint8_t *bytes, size_t len);
 void femu_server_flush_conn(femu_server_t *srv, femu_conn_t *c);
 void femu_server_close_conn(femu_server_t *srv, femu_conn_t *c);
