@@ -178,7 +178,7 @@ femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const
     const femu_json_val_t *rule = &rules->u.array_val.items[i], *m = field(rule, "match");
     const femu_json_val_t *f = field(m, "function");
     uint64_t nth = number(field(m, "nth"));
-    if (!matches(field(m, "operation"), op) || !matches(f, fn) || !matches(field(m, "eventType"), invoke ? NULL : event) ||
+    if (!matches(field(m, "operation"), op) || !matches(f, fn) || !matches(field(m, "eventType"), event) ||
         !femu_fault_occurrence(local && f && f->kind == FEMU_JSON_STRING, nth, global->value, local ? local->value : 0)) continue;
     const femu_json_val_t *a = field(rule, "action"), *type = field(a, "type");
     uint64_t seconds = number(field(a, "seconds")), copies = number(field(a, "count"));

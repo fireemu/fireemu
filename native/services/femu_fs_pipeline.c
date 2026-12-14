@@ -266,6 +266,17 @@ static Error reduce(const Env *env, const Row *rows, const size_t *next, size_t 
   if (unique || array) for (size_t i = first; i != SIZE_MAX; i = next[i]) ++capacity;
   Value *items = capacity ? femu_arena_calloc(env->arena, capacity, sizeof(*items)) : NULL;
   if (capacity && !items) return OOM;
+  size_t hcap = 0;
+  size_t *htab = NULL;
+  femu_slice_t *keys = NULL;
+  if (unique && capacity) {
+    hcap = 8;
+    while (hcap < capacity * 2U) hcap <<= 1U;
+    htab = femu_arena_alloc(env->arena, hcap * sizeof(*htab));
+    keys = femu_arena_calloc(env->arena, capacity, sizeof(*keys));
+    if (!htab || !keys) return OOM;
+    for (size_t h = 0; h < hcap; ++h) htab[h] = SIZE_MAX;
+  }
   int64_t seen = 0;
   *result = (Value){0};
   for (size_t i = first; i != SIZE_MAX; i = next[i]) {
@@ -280,13 +291,23 @@ static Error reduce(const Env *env, const Row *rows, const size_t *next, size_t 
     if (unique || array) {
       if (!array && (missing || v.kind == FEMU_VAL_NULL)) continue;
       if (unique) {
-        size_t j = 0;
-        for (; j < used; ++j) {
-          int order;
-          TRY(compare(env, &items[j], &v, &order));
-          if (!order) break;
+        femu_slice_t k = {0};
+        TRY(key(env, &v, &k));
+        uint64_t hash = UINT64_C(0xcbf29ce484222325);
+        for (size_t b = 0; b < k.len; ++b) hash = (hash ^ k.ptr[b]) * UINT64_C(0x100000001b3);
+        size_t mask = hcap - 1U;
+        size_t slot = (size_t)hash & mask;
+        bool dup = false;
+        while (htab[slot] != SIZE_MAX) {
+          if (femu_compare_order_keys(keys[htab[slot]], k) == 0) { dup = true; break; }
+          slot = (slot + 1U) & mask;
         }
-        if (j < used) continue;
+        if (dup) continue;
+        if (array && used >= 4096) return UNSUPPORTED;
+        keys[used] = k;
+        htab[slot] = used;
+        items[used++] = v;
+        continue;
       }
       if (array && used >= 4096) return UNSUPPORTED;
       items[used++] = v;
@@ -480,7 +501,7 @@ static Error nearest(const Env *env, const Json *args, const Json *options, Row 
       else d = hypot(d, x - y);
       if (cosine) { xx += x * x; yy += y * y; }
     }
-    if (!left || !right) return UNSUPPORTED;
+    if (cosine && (!left || !right)) return UNSUPPORTED;
     if (cosine) {
       if (!isfinite(xx * yy) || xx * yy <= 0) return UNSUPPORTED;
       d = 1 - d / sqrt(xx * yy);

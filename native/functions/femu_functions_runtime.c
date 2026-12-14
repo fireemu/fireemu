@@ -5369,7 +5369,8 @@ static void rt_database_delta(fn_dynbuf_t *out, const femu_rtdb_json_t *old, con
     const femu_rtdb_json_t *left = cmp <= 0 ? a->value : &absent, *right = cmp >= 0 ? b->value : &absent;
     if (cmp <= 0) i++;
     if (cmp >= 0) j++;
-    if (femu_rtdb_sse_equal(left, right, true)) continue;
+    if (strict && key->key_len == 9U && memcmp(key->key, ".priority", 9U) == 0) continue;
+    if (femu_rtdb_sse_equal(left, right, !strict)) continue;
     if (comma) fn_db_puts(out, ",");
     comma = true;
     fn_db_put_json_str(out, (const char *)key->key, key->key_len);

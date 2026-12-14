@@ -452,10 +452,11 @@ export async function supervise({
       latestClock = message;
       sampled = process.hrtime.bigint();
       const acks = [];
-      for (const worker of workers.values()) {
+      const targets = new Set([...workers.values(), ...draining]);
+      for (const worker of targets) {
         if (!worker.failed && worker.port !== undefined) {
           const step = worker.clockPromise.catch(() => {}).then(async () => {
-            if (stopped || worker.failed || workers.get(worker.key) !== worker) return;
+            if (stopped || worker.failed || (workers.get(worker.key) !== worker && !draining.has(worker))) return;
             let timer = null;
             try {
               const reply = await Promise.race([
@@ -500,6 +501,18 @@ export async function supervise({
           row.timers = reply.timers;
         }
         codebases.push(row);
+      }
+      for (const worker of [...draining]) {
+        if (stopped) return;
+        if (!worker.failed && worker.port !== undefined) {
+          try {
+            await worker.ready;
+            await worker.clockPromise;
+            await invoke(worker, message);
+          } catch (_) {
+            // Draining worker exited or failed while advancing virtual timers.
+          }
+        }
       }
       emit({ type: "clock:ran", invocationId, codebases });
     }
@@ -787,11 +800,16 @@ export async function supervise({
 
   function retire(worker) {
     draining.add(worker);
+    const deadline = Date.now() + 30000;
     const drain = () => {
-      if (worker.failed) return;
-      if (!stopped && (worker.pending.size || worker.proxies.size)) {
+      if (worker.failed) {
+        draining.delete(worker);
+        return;
+      }
+      if (!stopped && Date.now() < deadline && (worker.pending.size || worker.proxies.size)) {
         setTimeout(drain, 100).unref();
       } else {
+        draining.delete(worker);
         worker.fail(new Error("Source superseded"));
       }
     };
