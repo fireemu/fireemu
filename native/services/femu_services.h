@@ -395,7 +395,18 @@ typedef struct femu_auth_quota_res {
   char peer_ip[64];
 } femu_auth_quota_res_t;
 
+typedef struct femu_missing_report {
+  struct femu_missing_report *next;
+  char project[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
+  char database[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
+  size_t override_offset; /* Start of the group mode in a field override, zero for a composite index. */
+  uint64_t dropped; /* Nonzero for an overflow counter, which has no fragment. */
+  char *fragment;
+  const char *message; /* Stored after the fragment in the same allocation. */
+} femu_missing_report_t;
+
 typedef struct {
+  femu_missing_report_t *missing_reports;
   uint8_t observed_limit_warnings[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
   uint8_t observed_limit_warning_count;
   femu_cow_btree_t *firestore_store; /* Borrows `srv->store` (or standalone tree) */
@@ -619,6 +630,7 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
                                     femu_cow_btree_t *firestore_store,
                                     femu_csprng_fn_t rng_fn);
 bool femu_services_init(femu_services_t *svc, femu_cow_btree_t *firestore_store);
+size_t femu_services_clear_missing(femu_services_t *svc, const char *project);
 void femu_services_destroy(femu_services_t *svc);
 typedef enum {
   FEMU_AUTH_MINT_OK = 0,

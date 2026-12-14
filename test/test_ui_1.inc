@@ -66,6 +66,7 @@ static void ui1_start(femu_server_t *srv) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.project_id = "demo-ui";
+  cfg.has_clock_start = true;
   cfg.pinned_clock = true;
   cfg.clock_start = femu_i128_from_sec_nanos(1788004800LL, 0U); /* 2026-08-29T12:00:00Z */
   femu_ui_enable(&cfg, 0U);
@@ -454,6 +455,29 @@ static FEMU_TEST_NOINLINE void test_ui_1_index_page(void) {
                      "\"rulesEnforced\":true,\"sessions\":[{\"name\":\"default\",\"project\":\"demo-ui\"}],") != NULL);
   CHECK(strstr(body, "\"storageDefaultBucket\":\"both\",\"storageEnabled\":true,") != NULL);
   CHECK(strstr(body, "\"uiBundled\":true,\"version\":\"" FEMU_VERSION "\"}") != NULL);
+  FILE *rows = fopen("verification/pict/wave1b.tsv", "r");
+  char line[128], host[46];
+  CHECK(rows != NULL && fgets(line, sizeof(line), rows) != NULL);
+  size_t count = 0U;
+  while (fgets(line, sizeof(line), rows)) {
+    int pinned, enterprise;
+    CHECK(sscanf(line, "%45s%d%d", host, &pinned, &enterprise) == 3);
+    strcpy(srv.bind_hosts.ui, host);
+    srv.clock_start_pinned = pinned != 0;
+    srv.services.profile.firestore_enterprise = enterprise != 0;
+    srv.services.rules_disabled = true;
+    srv.functions_date_virtual = true;
+    srv.functions_source = "quoted\"dir";
+    ui1_api(&srv, "GET", "/ui/api/config", NULL, UI1_RESP);
+    const char *json = ui1_body(g_ui1_resp);
+    CHECK(strstr(json, pinned ? "\"clockPinned\":true" : "\"clockPinned\":false"));
+    CHECK(strstr(json, enterprise ? "\"edition\":\"enterprise\"" : "\"edition\":\"standard\""));
+    CHECK(strstr(json, "\"rulesEnforced\":false") && strstr(json, "\"functionsClockDate\":\"virtual\""));
+    CHECK(strstr(json, "\"functionsSource\":\"quoted\\\"dir\""));
+    CHECK(strstr(json, strchr(host, ':') ? "\"uiAddr\":\"[::1]:" : "\"uiAddr\":\"127.0.0.1:"));
+    count++;
+  }
+  CHECK(count > 0U && fclose(rows) == 0);
   /* A second session is listed. */
   char ctl[256];
   snprintf(ctl, sizeof(ctl), "%sContent-Type: application/json\r\n", ui1_token(&srv));

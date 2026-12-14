@@ -78,6 +78,7 @@ typedef struct {
   bool has_clock_start;
   femu_i128_t clock_start;
   bool clock_frozen;
+  bool clock_realtime; /* Explicit realtime overrides a later --clock-start. */
   bool has_firestore_create_time;
   femu_i128_t firestore_create_time;
 
@@ -141,6 +142,9 @@ bool femu_config_load(const char *path,
 
 /* Formats a nonempty file name for a CLI diagnostic or source label. Free the result after use. */
 char *femu_config_display_path(const char *path);
+
+/* Parse JSON or TOML into the given arena without applying defaults or checking runtime settings. */
+bool femu_config_read_raw_cli(const char *path, femu_arena_t *arena, femu_json_val_t *document);
 
 /* Loads a CLI configuration and emits one diagnostic on failure. Pass both inspection arguments for config show. */
 bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,

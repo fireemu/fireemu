@@ -819,8 +819,24 @@ static void fs_db_rulesets_destroy(femu_services_t *svc) {
 
 static void detach_listeners(femu_services_t *svc);
 
+size_t femu_services_clear_missing(femu_services_t *svc, const char *project) {
+  size_t count = 0U;
+  femu_missing_report_t **link = &svc->missing_reports;
+  while (*link != NULL) {
+    femu_missing_report_t *r = *link;
+    if (project == NULL || strcmp(project, r->project) == 0) {
+      *link = r->next;
+      if (r->dropped == 0U) count++;
+      free(r->fragment);
+      free(r);
+    } else link = &r->next;
+  }
+  return count;
+}
+
 void femu_services_destroy(femu_services_t *svc) {
   if (svc == NULL) return;
+  (void)femu_services_clear_missing(svc, NULL);
   detach_listeners(svc);
   femu_storage_clear_uploads(svc);
   tx_clear_all(svc);
@@ -6741,6 +6757,111 @@ static fs_explain_t fs_json_explain(const femu_json_val_t *body) {
   return analyze ? FS_EXPLAIN_ANALYZE : FS_EXPLAIN_PLAN;
 }
 
+static void fs_index_mode_json(femu_sbuf_t *buf, const femu_fs_index_field_t *field) {
+  if (field->mode == FEMU_FS_INDEX_VECTOR) {
+    char text[96];
+    snprintf(text, sizeof(text), "\"vectorConfig\":{\"dimension\":%u,\"flat\":{}}", (unsigned)field->dimension);
+    (void)femu_sbuf_puts(buf, text);
+  } else if (field->mode == FEMU_FS_INDEX_CONTAINS) (void)femu_sbuf_puts(buf, "\"arrayConfig\":\"CONTAINS\"");
+  else (void)femu_sbuf_puts(buf, field->mode == FEMU_FS_INDEX_DESCENDING ? "\"order\":\"DESCENDING\"" : "\"order\":\"ASCENDING\"");
+}
+
+static size_t fs_index_fragment(femu_sbuf_t *buf, const femu_fs_index_def_t *index) {
+  const femu_fs_index_field_t *fields = index->fields;
+  size_t offset = 0U;
+  bool single = index->collection_group_scope && index->field_count > 0U && fields[0].mode != FEMU_FS_INDEX_VECTOR &&
+                strcmp(fields[0].path, "__name__") != 0 &&
+                (index->field_count == 1U || (index->field_count == 2U && strcmp(fields[1].path, "__name__") == 0 &&
+                 fields[1].mode == (fields[0].mode == FEMU_FS_INDEX_DESCENDING ? FEMU_FS_INDEX_DESCENDING : FEMU_FS_INDEX_ASCENDING)));
+  (void)femu_sbuf_puts(buf, "{\"collectionGroup\":");
+  (void)femu_sbuf_put_json_str(buf, femu_slice_from_cstr(index->collection_group));
+  if (single) {
+    (void)femu_sbuf_puts(buf, ",\"fieldPath\":");
+    (void)femu_sbuf_put_json_str(buf, femu_slice_from_cstr(fields[0].path));
+    (void)femu_sbuf_puts(buf, ",\"indexes\":[{\"queryScope\":\"COLLECTION\",\"order\":\"ASCENDING\"},"
+                         "{\"queryScope\":\"COLLECTION\",\"order\":\"DESCENDING\"},{\"queryScope\":\"COLLECTION\",\"arrayConfig\":\"CONTAINS\"},");
+    offset = buf->len;
+    (void)femu_sbuf_puts(buf, "{\"queryScope\":\"COLLECTION_GROUP\",");
+    fs_index_mode_json(buf, fields);
+    (void)femu_sbuf_put_byte(buf, '}');
+  } else {
+    (void)femu_sbuf_puts(buf, index->collection_group_scope ? ",\"queryScope\":\"COLLECTION_GROUP\",\"fields\":[" :
+                                                            ",\"queryScope\":\"COLLECTION\",\"fields\":[");
+    for (size_t i = 0U; i < index->field_count; i++) {
+      if (i > 0U) (void)femu_sbuf_put_byte(buf, ',');
+      (void)femu_sbuf_puts(buf, "{\"fieldPath\":");
+      (void)femu_sbuf_put_json_str(buf, femu_slice_from_cstr(fields[i].path));
+      (void)femu_sbuf_put_byte(buf, ',');
+      fs_index_mode_json(buf, &fields[i]);
+      (void)femu_sbuf_put_byte(buf, '}');
+    }
+  }
+  (void)femu_sbuf_puts(buf, "]}");
+  return offset;
+}
+
+/* The report ledger is independent of snapshots and document resets. A query counts at most once toward overflow. */
+static void fs_report_missing(femu_services_t *svc, femu_slice_t project, femu_slice_t db, const femu_fs_plan_t *plan,
+                              femu_arena_t *arena) {
+  if (project.len > FEMU_MAX_PROJECT_DB_ID_BYTES || db.len > FEMU_MAX_PROJECT_DB_ID_BYTES) return;
+  for (size_t i = 0U; i < plan->missing_count; i++) {
+    femu_sbuf_t buf;
+    femu_sbuf_init(&buf, arena, 256U);
+    size_t override_offset = fs_index_fragment(&buf, &plan->missing[i]);
+    if (!femu_sbuf_put_byte(&buf, 0U)) {
+      femu_sbuf_free(&buf);
+      return;
+    }
+    femu_missing_report_t **tail = &svc->missing_reports;
+    size_t count = 0U;
+    femu_missing_report_t *overflow = NULL;
+    bool seen = false;
+    while (*tail != NULL) {
+      femu_missing_report_t *r = *tail;
+      if (r->dropped == 0U) count++;
+      if (femu_slice_eq(project, femu_slice_from_cstr(r->project))) {
+        if (r->dropped > 0U) overflow = r;
+        else if (femu_slice_eq(db, femu_slice_from_cstr(r->database)) && strcmp((char *)buf.buf, r->fragment) == 0)
+          seen = true;
+      }
+      tail = &r->next;
+    }
+    if (seen) {
+      femu_sbuf_free(&buf);
+      continue;
+    }
+    if (count >= 1000U && overflow != NULL) {
+      if (overflow->dropped < UINT64_MAX) overflow->dropped++;
+      femu_sbuf_free(&buf);
+      return;
+    }
+    femu_missing_report_t *r = calloc(1U, sizeof(*r));
+    if (r == NULL) {
+      femu_sbuf_free(&buf);
+      return;
+    }
+    memcpy(r->project, project.ptr, project.len);
+    if (count >= 1000U) {
+      r->dropped = 1U;
+      *tail = r;
+      femu_sbuf_free(&buf);
+      return;
+    }
+    memcpy(r->database, db.ptr, db.len);
+    r->override_offset = override_offset;
+    const char *message = femu_fs_index_missing_message(project, db, &plan->missing[i], plan->multiple_inequalities, arena);
+    size_t offset = buf.len;
+    if (message == NULL || !femu_sbuf_put(&buf, message, strlen(message) + 1U)) {
+      femu_sbuf_free(&buf);
+      free(r);
+      return;
+    }
+    r->fragment = (char *)buf.buf;
+    r->message = r->fragment + offset;
+    *tail = r;
+  }
+}
+
 /* The composite-index check of the strict profile (reference `gateway.rs` `validate_canonical_query` and `local.rs`
  * `index_rejection`): a query no index serves is refused with production's text, which names the index an Admin create
  * still builds, or one that was deleted. A query the other checks refuse is left to them (they run first in the
@@ -6788,6 +6909,8 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
                                       ? FEMU_FS_INDEX_POLICY_PRODUCTION
                                       : FEMU_FS_INDEX_POLICY_PRODUCTION_REPORT;
   if (!femu_fs_index_plan(query, aggregation, aggs, agg_count, &set, policy, arena, p)) return FEMU_SVC_ERR_OOM;
+  if (policy != FEMU_FS_INDEX_POLICY_EMULATOR && p->missing_count > 0U)
+    fs_report_missing(svc, proj, db, p, arena);
   if (p->kind != FEMU_FS_PLAN_MISSING) return FEMU_SVC_OK;
   if (explain == FS_EXPLAIN_PLAN) return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, FEMU_FS_PLAN_ONLY_MISSING_INDEX);
   char id[16];

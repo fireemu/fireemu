@@ -465,6 +465,36 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"emulators\":{\"hub\":{\"host\":\"::1\",\"port\":4401}}}"),
                                  "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(fb.has_hub && fb.has_hub_port && fb.hub_port == 4401U && !strcmp(fb.hosts.hub, "::1"));
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"database\":[{\"rules\":\"a.json\",\"instance\":\"alpha\"},"
+                                                     "{\"rules\":\"/b.json\",\"instance\":\"ignored\",\"target\":\"blue\"}],"
+                                                     "\"emulators\":{\"ui\":{\"host\":\"::1\"}}}"),
+                                 "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
+  CHECK(!strcmp(fb.hosts.ui, "::1") && fb.rtdb_count == 2U);
+  CHECK(!strcmp(fb.rtdb[0].rules, "/w/a.json") && !strcmp(fb.rtdb[0].name, "alpha") && !fb.rtdb[0].target);
+  CHECK(!strcmp(fb.rtdb[1].rules, "/b.json") && !strcmp(fb.rtdb[1].name, "blue") && fb.rtdb[1].target);
+  char directory[] = "/tmp/femu-rtdb-XXXXXX", rc[128], json[128], project[64];
+  CHECK(mkdtemp(directory));
+  snprintf(rc, sizeof(rc), "%s/.firebaserc", directory);
+  snprintf(json, sizeof(json), "%s/firebase.json", directory);
+  static femu_rtdb_bindings_t bindings;
+  femu_slice_t empty = femu_slice_from_cstr("");
+  CHECK(!femu_firebase_json_resolve_startup(json, &fb, false, "demo-test", empty, project, sizeof(project), NULL,
+                                            &bindings, err, sizeof(err)));
+  CHECK(strstr(err, "Deploy target blue not configured"));
+  FILE *fp = fopen(rc, "w");
+  CHECK(fp && fputs("{\"targets\":{\"demo-test\":{\"database\":{\"blue\":[\"alpha\",\"beta\"]}}}}", fp) >= 0 && fclose(fp) == 0);
+  CHECK(femu_firebase_json_resolve_startup(json, &fb, false, "demo-test", empty, project, sizeof(project), NULL,
+                                           &bindings, err, sizeof(err)));
+  CHECK(bindings.count == 3U && !strcmp(bindings.items[0].instance, "alpha") && !strcmp(bindings.items[0].path, "/w/a.json"));
+  CHECK(!strcmp(bindings.items[1].instance, "alpha") && !strcmp(bindings.items[1].path, "/b.json"));
+  CHECK(!strcmp(bindings.items[2].instance, "beta") && !strcmp(bindings.items[2].path, "/b.json"));
+  CHECK(unlink(rc) == 0 && rmdir(directory) == 0);
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"database\":{\"rules\":\"db.json\",\"instance\":\"ignored\"}}"),
+                                 "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
+  CHECK(fb.rtdb_count == 1U && fb.rtdb[0].use_default && !strcmp(fb.rtdb[0].rules, "/w/db.json"));
+  CHECK(femu_firebase_json_resolve_startup(json, &fb, false, "demo-test", empty, project, sizeof(project), NULL,
+                                           &bindings, err, sizeof(err)));
+  CHECK(bindings.count == 1U && !strcmp(bindings.items[0].instance, "demo-test-default-rtdb"));
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"emulators\":{\"hub\":{\"host\":\"0.0.0.0\"}}}"),
                                   "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
   /* The other entries are named once each, in key order. */
@@ -2353,6 +2383,22 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   CHECK(fp != NULL && fputs("{\"emulators\":{\"pubsub\":{\"port\":70000}}}", fp) >= 0 && fclose(fp) == 0);
   CHECK(ci_run_cli(k_fbj, out, sizeof(out), errout, sizeof(errout)) == 1);
   CHECK(strstr(errout, "firebase.json: emulators.pubsub.port must be an integer from 0 to 65535") != NULL);
+
+  /* Startup reads the rules file relative to firebase.json, only for a selected database. */
+  fp = fopen(fbj, "wb");
+  CHECK(fp && fputs("{\"database\":{\"rules\":\"bad.json\"}}", fp) >= 0 && fclose(fp) == 0);
+  const char *const db_rules[] = {"femu_cli", "up", "--firebase-json", fbj, "-P", "demo-rules", "--only", "database",
+                                  "--database-port", "0", "--http-port", "0", "--clock-start", "1970-01-01T00:00:00Z",
+                                  "--log-verbosity", "silent", "--owner-stdin", NULL};
+  CHECK(ci_run_cli(db_rules, out, sizeof(out), errout, sizeof(errout)) == 1);
+  CHECK(strstr(errout, "Failed to load initial Realtime Database rules") && strstr(errout, badconf));
+  fp = fopen(badconf, "wb");
+  CHECK(fp && fputs("{\"rules\":{\".read\":1+}}", fp) >= 0 && fclose(fp) == 0);
+  CHECK(ci_run_cli(db_rules, out, sizeof(out), errout, sizeof(errout)) == 1);
+  CHECK(strstr(errout, "Failed to load initial Realtime Database rules"));
+  fp = fopen(badconf, "wb");
+  CHECK(fp && fputs("{\"rules\":{\".read\":true}}", fp) >= 0 && fclose(fp) == 0);
+  CHECK(ci_run_cli(db_rules, out, sizeof(out), errout, sizeof(errout)) == 0);
 
   /* A configuration error in the new keys stops the start with the reference's line. */
   fp = fopen(badconf, "wb");

@@ -377,10 +377,45 @@ static bool fbj_check_hosting_targets(fbj_ctx_t *c, const femu_json_val_t *hosti
   return true;
 }
 
+static bool fbj_bind_rtdb(fbj_ctx_t *c, const femu_firebase_json_t *fb, const femu_json_val_t *root,
+                          const char *project, femu_rtdb_bindings_t *out) {
+  out->count = 0U;
+  const femu_json_val_t *scope = fbj_member(fbj_member(fbj_member(root, "targets"), project), "database");
+  for (size_t i = 0U; i < fb->rtdb_count; i++) {
+    const femu_firebase_rtdb_entry_t *entry = &fb->rtdb[i];
+    const femu_json_val_t *names = entry->target ? fbj_member(scope, entry->name) : NULL;
+    if (entry->target && (!names || names->kind != FEMU_JSON_ARRAY || !names->u.array_val.count))
+      return fbj_fail(c, "Deploy target %s not configured for project %s. Configure with:\n\n  firebase target:apply database %s <resources...>",
+                      entry->name, project, entry->name);
+    size_t count = names ? names->u.array_val.count : 1U;
+    for (size_t j = 0U; j < count; j++) {
+      if (out->count >= FEMU_RTDB_RULE_BINDINGS) return fbj_fail(c, "too many database rules bindings");
+      char *instance = out->items[out->count].instance;
+      size_t cap = sizeof(out->items[out->count].instance);
+      if (entry->use_default) {
+        if (snprintf(instance, cap, "%s-default-rtdb", project) >= (int)cap) return fbj_fail(c, "database instance too long");
+      } else {
+        femu_slice_t name = femu_slice_from_cstr(entry->name);
+        if (names) {
+          const femu_json_val_t *item = &names->u.array_val.items[j];
+          if (item->kind != FEMU_JSON_STRING)
+            return fbj_fail(c, ".firebaserc: targets.%s.database.%s[%zu] must be a string", project, entry->name, j);
+          name = item->u.str_val;
+        }
+        if (!name.len || name.len >= cap || fbj_has_control(name)) return fbj_fail(c, "invalid database instance");
+        memcpy(instance, name.ptr, name.len);
+        instance[name.len] = '\0';
+      }
+      out->items[out->count++].path = entry->rules;
+    }
+  }
+  return true;
+}
+
 static bool resolve_project(const char *firebase_path, const femu_firebase_json_t *fb, bool discovered,
                             const char *requested, femu_slice_t configured, char *project, size_t project_cap,
                             femu_storage_targets_t *targets, const femu_json_val_t *hosting,
-                            bool inspect, char *err, size_t err_cap) {
+                            bool inspect, femu_rtdb_bindings_t *bindings, char *err, size_t err_cap) {
   fbj_ctx_t c = {NULL, NULL, err, err_cap, NULL, NULL};
   if (targets != NULL) targets->count = 0U;
   /* A valid Firebase file name can be shorter than the sibling name. Keep room for the full directory and both the separator and terminator. */
@@ -433,15 +468,22 @@ static bool resolve_project(const char *firebase_path, const femu_firebase_json_
     ok = fbj_bind_storage(&c, fb, root, project, targets);
     if (!ok) targets->count = 0U;
   }
+  if (ok && bindings) ok = fbj_bind_rtdb(&c, fb, root, project, bindings);
   if (ok) ok = fbj_check_hosting_targets(&c, hosting, root, project);
   femu_arena_destroy(&arena);
   return ok;
 }
 
+bool femu_firebase_json_resolve_startup(const char *firebase_path, const femu_firebase_json_t *fb, bool discovered,
+                                        const char *requested, femu_slice_t configured, char *project, size_t project_cap,
+                                        femu_storage_targets_t *targets, femu_rtdb_bindings_t *bindings, char *err, size_t err_cap) {
+  return resolve_project(firebase_path, fb, discovered, requested, configured, project, project_cap, targets, NULL, false, bindings, err, err_cap);
+}
+
 bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_firebase_json_t *fb, bool discovered,
                                         const char *requested, femu_slice_t configured, char *project, size_t project_cap,
                                         femu_storage_targets_t *targets, char *err, size_t err_cap) {
-  return resolve_project(firebase_path, fb, discovered, requested, configured, project, project_cap, targets, NULL, false, err, err_cap);
+  return resolve_project(firebase_path, fb, discovered, requested, configured, project, project_cap, targets, NULL, false, NULL, err, err_cap);
 }
 
 bool femu_firebase_json_inspect_project(const char *path, const femu_firebase_json_t *fb, bool discovered,
@@ -454,7 +496,7 @@ bool femu_firebase_json_inspect_project(const char *path, const femu_firebase_js
     snprintf(err, err_cap, "out of memory");
     return false;
   }
-  bool ok = resolve_project(path, fb, discovered, requested, configured, project, sizeof(project), targets, hosting, true, err, err_cap);
+  bool ok = resolve_project(path, fb, discovered, requested, configured, project, sizeof(project), targets, hosting, true, NULL, err, err_cap);
   free(targets);
   return ok;
 }
@@ -616,12 +658,11 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
     femu_slice_t key = section->u.object_val.members[i].key;
     const femu_json_val_t *entry = section->u.object_val.members[i].value;
     if (skip_hosting && femu_slice_eq(key, femu_slice_from_cstr("hosting"))) continue;
-    femu_bind_host_t ignored;
     femu_bind_hosts_t *hosts = &c->out->hosts;
     const struct { const char *name; char *dest; } bindings[] = {
         {"auth", hosts->auth}, {"firestore", hosts->firestore}, {"functions", hosts->functions}, {"hosting", hosts->hosting},
         {"storage", hosts->storage}, {"database", hosts->database}, {"pubsub", hosts->pubsub},
-        {"tasks", hosts->tasks}, {"eventarc", hosts->eventarc}, {"hub", hosts->hub}, {"ui", ignored}, {"logging", c->out->logging_host}};
+        {"tasks", hosts->tasks}, {"eventarc", hosts->eventarc}, {"hub", hosts->hub}, {"ui", hosts->ui}, {"logging", c->out->logging_host}};
     for (size_t j = 0; j < sizeof(bindings) / sizeof(bindings[0]); j++) {
       if (femu_slice_eq(key, femu_slice_from_cstr(bindings[j].name))) {
         if (entry->kind == FEMU_JSON_OBJECT && !fbj_host(c, entry, bindings[j].name, allow, bindings[j].dest)) return false;
@@ -697,7 +738,8 @@ void femu_firebase_json_storage_port(const femu_firebase_json_t *fb, bool has_fl
 }
 
 /* Rust treats auth.providers as deployment data when schemaVersion is absent. */
-static bool fbj_check_keys(fbj_ctx_t *c, const femu_json_val_t *root, const char *label) {
+bool femu_firebase_json_check_keys(const femu_json_val_t *root, const char *label, char *err, size_t err_cap) {
+  fbj_ctx_t c = {NULL, NULL, err, err_cap, NULL, NULL};
   static const char *const keys[] = {
     "firebaseJson", "profile", "productionExact", "bind", "projects", "limits", "rules",
     "appCheck", "events", "eventarc", "scheduler", "trace", "daemon"};
@@ -717,7 +759,7 @@ static bool fbj_check_keys(fbj_ctx_t *c, const femu_json_val_t *root, const char
     for (size_t i = 0; !key && i < sizeof(auth_keys) / sizeof(auth_keys[0]); ++i)
       if (fbj_member(auth, auth_keys[i])) key = auth_keys[i];
   }
-  return !key || fbj_fail(c, "%s: %s%s requires a fireemu canonical configuration; add \"schemaVersion\": 1 and pass it with --config", label, prefix, key);
+  return !key || fbj_fail(&c, "%s: %s%s requires a fireemu canonical configuration; add \"schemaVersion\": 1 and pass it with --config", label, prefix, key);
 }
 
 static bool fbj_database(fbj_ctx_t *c, const femu_json_val_t *section) {
@@ -746,6 +788,20 @@ static bool fbj_database(fbj_ctx_t *c, const femu_json_val_t *section) {
     if (instance && instance->kind != FEMU_JSON_STRING) return fbj_fail(c, "firebase.json: %s.instance must be a string", label);
     if (target && target->kind != FEMU_JSON_STRING) return fbj_fail(c, "firebase.json: %s.target must be a string", label);
     if (array && !instance && !target) return fbj_fail(c, "firebase.json: %s must name an instance or a target", label);
+    if (!rules) continue;
+    if (c->out->rtdb_count >= FEMU_RTDB_RULE_FILES) return fbj_fail(c, "firebase.json: too many database rules files");
+    femu_firebase_rtdb_entry_t *dest = &c->out->rtdb[c->out->rtdb_count++];
+    char key[48];
+    snprintf(key, sizeof(key), "%s.rules", label);
+    if (!fbj_path(c, rules, key, dest->rules)) return false;
+    dest->use_default = !array;
+    if (array) {
+      dest->target = target != NULL;
+      femu_slice_t name = (target ? target : instance)->u.str_val;
+      if (name.len >= sizeof(dest->name) || fbj_has_control(name)) return fbj_fail(c, "firebase.json: invalid %s scope", label);
+      if (name.len) memcpy(dest->name, name.ptr, name.len);
+      dest->name[name.len] = '\0';
+    }
   }
   return true;
 }
@@ -791,7 +847,7 @@ static bool fbj_parse_network_impl(bool allow, bool skip_hosting, femu_slice_t t
     const femu_json_val_t *hosting = fbj_member(&root, "hosting");
     out->has_hosting = hosting != NULL;
     out->valid_hosting_public = fbj_hosting_public(hosting);
-    ok = fbj_check_keys(&c, &root, label) && fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
+    ok = femu_firebase_json_check_keys(&root, label, err, err_cap) && fbj_firestore(&c, fbj_member(&root, "firestore")) && fbj_storage(&c, fbj_member(&root, "storage")) &&
          fbj_database(&c, fbj_member(&root, "database")) && fbj_functions(&c, fbj_member(&root, "functions")) &&
          fbj_emulators(&c, fbj_member(&root, "emulators"), allow, skip_hosting);
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {

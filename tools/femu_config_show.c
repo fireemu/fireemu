@@ -506,7 +506,6 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
   show_priority_number(view, "daemon.seed", NULL, cfg->has_functions_seed ? cfg->functions_seed : 42U);
   show_priority_time(view, "daemon.clockStart", cfg->has_clock_start, cfg->clock_start);
   show_priority_text(view, "daemon.clock", NULL, cfg->clock_frozen ? "frozen" : "realtime");
-  if (cfg->firebase_json[0] == '\0') show_product_ports(view, cfg, NULL, NULL);
 
   show_priority_text(view, "firestore.edition", NULL, p->firestore_enterprise ? "enterprise" : "standard");
   show_priority_time(view, "firestore.databaseCreateTime", cfg->has_firestore_create_time, cfg->firestore_create_time);
@@ -573,27 +572,21 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
                      cfg->pubsub_local_bearer_token != NULL ? "[redacted]" : NULL);
 }
 
-static bool show_project_settings(show_document_t view, const femu_config_t *cfg, char *err, size_t err_cap) {
+static bool show_project_settings(show_document_t view, const femu_config_t *cfg, const char *path,
+                                  const char *source, const femu_firebase_json_t *firebase) {
   static const char key[] = "functions.source";
   const femu_json_val_t *canonical = show_setting(view.document, key);
-  if (cfg->firebase_json[0] != '\0') {
-    char path[FEMU_FIREBASE_JSON_MAX_PATH];
-    if (!femu_firebase_json_join(view.path, cfg->firebase_json, path, sizeof(path))) {
-      (void)snprintf(err, err_cap, "firebaseJson: the path is too long");
-      return false;
-    }
-    femu_firebase_json_t firebase;
-    if (!femu_firebase_json_load_network(path, cfg->allow_non_loopback_hosts, &firebase, NULL, NULL, err, err_cap)) return false;
-    show_priority_text(view, "firebaseJson", NULL, path);
-    show_product_ports(view, cfg, path, &firebase);
-    if (firebase.functions_source[0] != '\0') {
+  show_product_ports(view, cfg, path, firebase);
+  if (firebase) {
+    show_priority_text(view, "firebaseJson", source, path);
+    if (firebase->functions_source[0] != '\0') {
       femu_sbuf_t *out = view.out;
       (void)femu_sbuf_puts(out, ",{\"key\":\"functions.source\",\"description\":");
       show_string(out, show_description(key));
       (void)femu_sbuf_puts(out, ",\"source\":\"explicit\",\"file\":");
       show_string(out, path);
       (void)femu_sbuf_puts(out, ",\"originKey\":\"functions\",\"value\":");
-      show_string(out, firebase.functions_source);
+      show_string(out, firebase->functions_source);
       if (canonical != NULL) {
         (void)femu_sbuf_puts(out, ",\"shadowed\":[{\"file\":");
         show_string(out, view.path);
@@ -1168,6 +1161,7 @@ static int schema_command(int argc, char **argv) {
 typedef struct {
   const char *config, *firebase, *only, *project;
   bool manifest, discovery, json, deny, deny_skips;
+  bool show, explicit_only, changed;
   bool allowed[IGNORED_COUNT];
 } inspect_options_t;
 
@@ -1240,15 +1234,17 @@ static bool parse_inspection(int argc, char **argv, inspect_options_t *o) {
     const char *arg = argv[i];
     const char **dest = NULL;
     if (strcmp(arg, "--json") == 0) o->json = true;
-    else if (!o->manifest && strcmp(arg, "--deny-ineffective") == 0) o->deny = true;
-    else if (!o->manifest && strcmp(arg, "--deny-skipped-services") == 0) o->deny_skips = true;
+    else if (o->show && strcmp(arg, "--explicit") == 0) o->explicit_only = true;
+    else if (o->show && strcmp(arg, "--changed") == 0) o->changed = true;
+    else if (!o->manifest && !o->show && strcmp(arg, "--deny-ineffective") == 0) o->deny = true;
+    else if (!o->manifest && !o->show && strcmp(arg, "--deny-skipped-services") == 0) o->deny_skips = true;
     else if (o->manifest && strcmp(arg, "--no-config-discovery") == 0) o->discovery = false;
     else {
       if (strcmp(arg, "--config") == 0) dest = &o->config;
       else if (strcmp(arg, "--firebase-json") == 0) dest = &o->firebase;
       else if (strcmp(arg, "--only") == 0) dest = &o->only;
       else if (o->manifest && (!strcmp(arg, "-P") || !strcmp(arg, "--project"))) dest = &o->project;
-      else if (o->manifest || (strcmp(arg, "--allow") && strcmp(arg, "--allow-file"))) {
+      else if (o->manifest || o->show || (strcmp(arg, "--allow") && strcmp(arg, "--allow-file"))) {
         fprintf(stderr, "error: unknown argument %s%s\n", arg, o->manifest ? " (run `fireemu capabilities --help` for the options)" : "");
         return false;
       }
@@ -1823,12 +1819,35 @@ static bool validate_ignored(const femu_json_val_t *doc, const char *path, const
   return true;
 }
 
+static int report_show(const inspect_options_t *o, femu_arena_t *arena, const femu_config_t *cfg,
+                       const femu_json_val_t *doc, const char *path, const char *fb_label, const char *source,
+                       const femu_firebase_json_t *fb, unsigned targets) {
+  char err[512] = {0};
+  femu_sbuf_t output;
+  femu_sbuf_init(&output, arena, 4096U);
+  appcheck_view_t appcheck = {&output, path, cfg, show_member(doc, "appCheck"), targets};
+  const bool implicit = cfg->profile.kind == FEMU_PROFILE_STRICT && !cfg->profile.production_exact;
+  bool ok = femu_appcheck_inspect_config(appcheck.section, targets, implicit, show_appcheck, &appcheck, err, sizeof(err));
+  if (ok) {
+    show_document_t view = {&output, path, doc};
+    show_priority(view, cfg);
+    show_ignored_settings(view);
+    show_schema_settings(view, cfg);
+    ok = show_project_settings(view, cfg, fb_label, source, fb) && femu_sbuf_puts(&output, "]\n") &&
+         show_filtered(&output, arena, o->explicit_only, o->changed, o->json, o->only, path) && fflush(stdout) == 0;
+  }
+  femu_sbuf_free(&output);
+  if (!ok) fprintf(stderr, "error: %s%s%s\n", path, *path ? ": " : "", err[0] ? err : "cannot render configuration");
+  return ok ? 0 : 1;
+}
+
 static int inspect_command(int argc, char **argv, bool manifest) {
-  inspect_options_t o = {.manifest = manifest, .discovery = true};
+  inspect_options_t o = {.manifest = manifest, .discovery = true, .show = !manifest && !strcmp(argv[2], "show")};
   femu_product_selection_t selection;
   if (!parse_inspection(argc, argv, &o) ||
       !femu_product_selection_cli(o.only, &selection, manifest ? "error: " : "error: --only: ")) return 2;
   bool discovery = o.discovery && !o.config && !o.firebase;
+  const char *source = discovery ? "discovered" : "explicit (--firebase-json)";
   char parent[PATH_MAX];
   if (discovery && !discover_inspection(&o, parent, sizeof(parent))) return 1;
   const char *hint = discovery && (o.config || o.firebase) ? discovered_hint : "";
@@ -1854,6 +1873,7 @@ static int inspect_command(int argc, char **argv, bool manifest) {
              !show_member(&fb_root, "schemaVersion")) {
       if (!check_firebase_keys(&fb_root, o.config, hint)) goto done;
       if (!o.firebase) {
+        source = "explicit (--config)";
         o.firebase = o.config;
         fb_text = text;
       }
@@ -1867,9 +1887,14 @@ static int inspect_command(int argc, char **argv, bool manifest) {
           fprintf(stderr, "error: firebaseJson: the path is too long\n");
           goto done;
         }
+        source = "explicit";
         o.firebase = reference;
       }
     }
+  }
+  if (o.show && !o.config) {
+    cfg.require_demo_prefix = true;
+    cfg.pubsub_push_minimum_redelivery_interval_millis = FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_DEFAULT_MILLIS;
   }
   femu_firebase_json_t fb = {0};
   if (o.firebase && !fb_text.ptr) {
@@ -1887,8 +1912,10 @@ static int inspect_command(int argc, char **argv, bool manifest) {
       memcpy(base, o.firebase, n);
       base[n] = 0;
     }
-    if (!fb_label || !femu_firebase_json_parse_network_for_lint(cfg.allow_non_loopback_hosts, fb_text, fb_label, base,
-                                                                &fb, NULL, NULL, err, sizeof(err))) goto done;
+    if (!fb_label) goto done;
+    bool parsed = (o.show ? femu_firebase_json_parse_network : femu_firebase_json_parse_network_for_lint)(
+        cfg.allow_non_loopback_hosts, fb_text, fb_label, base, &fb, NULL, NULL, err, sizeof(err));
+    if (!parsed) goto done;
     if (femu_json_parse(fb_text, &arena, &fb_root) != FEMU_JSON_OK || !check_firebase_keys(&fb_root, fb_label, hint)) goto done;
     bool oom = false;
     if (!selection.given || selection.hosting) skip = hosting_error(&fb_root, cfg.allow_non_loopback_hosts, reason, sizeof(reason), &oom);
@@ -1900,7 +1927,10 @@ static int inspect_command(int argc, char **argv, bool manifest) {
   const femu_json_val_t *hosting = o.firebase && !skip && (!selection.given || selection.hosting) ? show_member(&fb_root, "hosting") : NULL;
   if (!femu_firebase_json_inspect_project(o.firebase, &fb, discovery, o.project, cfg.auth_project, hosting, err, sizeof(err))) goto done;
   (void)signal(SIGPIPE, SIG_IGN);
-  result = report_inspection(&o, &arena, &cfg.profile, &doc, path, fb_label, skip);
+  if (o.show)
+    result = report_show(&o, &arena, &cfg, &doc, path ? path : "", fb_label, source,
+                         o.firebase ? &fb : NULL, selection.appcheck_targets);
+  else result = report_inspection(&o, &arena, &cfg.profile, &doc, path, fb_label, skip);
 done:
   if (result && err[0]) fprintf(stderr, "error: %s%s\n", err, hint);
   free(path);
@@ -1913,63 +1943,7 @@ done:
 int femu_cli_config_show(int argc, char **argv) {
   if (argc >= 2 && !strcmp(argv[1], "capabilities")) return inspect_command(argc, argv, true);
   if (argc >= 3 && !strcmp(argv[2], "schema")) return schema_command(argc, argv);
-  if (argc >= 3 && !strcmp(argv[2], "lint")) return inspect_command(argc, argv, false);
-  const char *path = NULL, *only = NULL;
-  bool json = false, explicit_only = false, changed = false;
-  for (int i = 3; i < argc; i++) {
-    if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) path = argv[++i];
-    else if (strcmp(argv[i], "--only") == 0) {
-      if (i + 1 == argc) {
-        fprintf(stderr, "error: --only needs a value\n");
-        return 2;
-      }
-      only = argv[++i];
-    } else if (strcmp(argv[i], "--json") == 0) json = true;
-    else if (strcmp(argv[i], "--explicit") == 0) explicit_only = true;
-    else if (strcmp(argv[i], "--changed") == 0) changed = true;
-    else {
-      fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] [--explicit] [--changed] [--json]\n");
-      return 2;
-    }
-  }
-  femu_product_selection_t selection;
-  if (!femu_product_selection_cli(only, &selection, "error: --only: ")) return 2;
-  if (argc < 3 || strcmp(argv[2], "show") != 0 || path == NULL) {
-    fprintf(stderr, "usage: femu_cli config show --config FILE [--only SERVICES] [--explicit] [--changed] [--json]\n");
-    return 2;
-  }
-  char err[512] = {0};
-  femu_arena_t arena;
-  if (!femu_arena_init(&arena, 16384U)) {
-    fprintf(stderr, "error: %s: out of memory\n", path);
-    return 1;
-  }
-  femu_config_t cfg;
-  femu_json_val_t document;
-  if (!femu_config_load_cli(path, &cfg, NULL, NULL, &arena, &document)) {
-    femu_arena_destroy(&arena);
-    return 1;
-  }
-  femu_sbuf_t output;
-  femu_sbuf_init(&output, &arena, 4096U);
-  char *display_path = femu_config_display_path(path);
-  appcheck_view_t appcheck = {&output, display_path, &cfg, show_member(&document, "appCheck"), selection.appcheck_targets};
-  const bool implicit = cfg.profile.kind == FEMU_PROFILE_STRICT && !cfg.profile.production_exact;
-  bool ok = display_path != NULL && femu_appcheck_inspect_config(appcheck.section, appcheck.targets, implicit, show_appcheck, &appcheck, err, sizeof(err));
-  if (ok) {
-    show_document_t view = {&output, path, &document};
-    show_priority(view, &cfg);
-    show_ignored_settings(view);
-    show_schema_settings(view, &cfg);
-    ok = show_project_settings(view, &cfg, err, sizeof(err)) && femu_sbuf_puts(&output, "]\n") &&
-         show_filtered(&output, &arena, explicit_only, changed, json, only, display_path) && fflush(stdout) == 0;
-  }
-  free(display_path);
-  femu_sbuf_free(&output);
-  femu_config_destroy(&cfg);
-  femu_arena_destroy(&arena);
-  if (!ok && strncmp(err, "firebase.json: emulators.", sizeof("firebase.json: emulators.") - 1U) == 0)
-    fprintf(stderr, "error: %s\n", err);
-  else if (!ok) fprintf(stderr, "error: %s: %s\n", path, err[0] != '\0' ? err : "cannot render configuration");
-  return ok ? 0 : 1;
+  if (argc >= 3 && (!strcmp(argv[2], "lint") || !strcmp(argv[2], "show"))) return inspect_command(argc, argv, false);
+  fprintf(stderr, "usage: femu_cli config show [--config FILE] [--firebase-json FILE] [--only SERVICES] [--explicit] [--changed] [--json]\n");
+  return 2;
 }

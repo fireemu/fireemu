@@ -30,6 +30,7 @@
 #include "femu_storage_config.h"
 #include "femu_firebase_json.h"
 #include "femu_product_registry.h"
+#include "femu_rtdb_rest.h"
 #include "femu_firestore_admin.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
@@ -1106,6 +1107,7 @@ typedef struct {
   char *firestore_rules;
   char *storage_rules;
   femu_storage_targets_t *storage_targets;
+  femu_rtdb_bindings_t rtdb;
   char project[FEMU_MAX_PROJECT_DB_ID_BYTES + 1U];
   char *appcheck_config;
   /* The `firebase.json` read (`--firebase-json`, else the configuration's `firebaseJson`). */
@@ -1337,7 +1339,7 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
 }
 
 /* Resolve the project before selecting Storage rules, including when Storage is not requested. */
-static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const char *requested_project, bool discovered) {
+static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const char *requested_project, bool discovered, bool start_database) {
   const femu_firebase_json_t *fb = &o->firebase_json;
   bool targeted = fb->storage_count > 0U && fb->storage[0].target[0] != '\0';
   if (targeted) {
@@ -1349,8 +1351,9 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
   }
   char err[1400] = {0};
   const char *firebase_path = o->has_firebase_json ? o->firebase_json_path : NULL;
-  if (!femu_firebase_json_resolve_project(firebase_path, fb, discovered, requested_project, o->config.auth_project,
-                                         o->project, sizeof(o->project), o->storage_targets, err, sizeof(err))) {
+  if (!femu_firebase_json_resolve_startup(firebase_path, fb, discovered, requested_project, o->config.auth_project,
+                                         o->project, sizeof(o->project), o->storage_targets,
+                                         start_database ? &o->rtdb : NULL, err, sizeof(err))) {
     fprintf(stderr, "error: %s\n", err);
     return false;
   }
@@ -1391,6 +1394,24 @@ static bool up_load_index_file(femu_server_t *srv, const char *database, const c
   free(text);
   if (!ok) fprintf(stderr, "error: %s\n", err);
   return ok;
+}
+
+static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
+  for (size_t i = 0U; i < o->rtdb.count; i++) {
+    const char *path = o->rtdb.items[i].path;
+    const char *instance = o->rtdb.items[i].instance;
+    femu_rtdb_db_t *db = femu_rtdb_server_db(srv->product_ctx[FEMU_PRODUCT_DATABASE]);
+    char *text = read_appcheck_config(path);
+    char *detail = NULL;
+    size_t len = 0U;
+    bool ok = db && text && femu_rtdb_db_load_rules(db, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
+    if (!ok) fprintf(stderr, "error: Failed to load initial Realtime Database rules:\n%s:%.*s\n", path, detail ? (int)len : 64,
+                     detail ? detail : text ? "cannot load rules" : "cannot read rules file");
+    free(detail);
+    free(text);
+    if (!ok) return false;
+  }
+  return true;
 }
 
 static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
@@ -1674,7 +1695,7 @@ static int cmd_up(int argc, char **argv) {
       export_dir = export_to_import ? NULL : argv[++i];
     } else if (strcmp(argv[i], "--ready-file") == 0 && i + 1 < argc) {
       cfg.ready_file = argv[++i];
-    } else if (strcmp(argv[i], "--project") == 0 && i + 1 < argc) {
+    } else if (femu_cli_project_flag(argv[i]) && i + 1 < argc) {
       requested_project = argv[++i];
     } else if (strcmp(argv[i], "--owner-stdin") == 0) {
       cfg.owner_stdin = true;
@@ -1732,8 +1753,22 @@ static int cmd_up(int argc, char **argv) {
       }
       ++i;
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
-      log_quiet = strcmp(argv[i + 1], "quiet") == 0 || strcmp(argv[i + 1], "silent") == 0;
-      ++i; /* Accepted for CLI parity with `fireemu up --log-verbosity quiet` */
+      if (!femu_cli_verbosity(argv[++i], &log_quiet)) {
+        fprintf(stderr, "error: --log-verbosity \"%s\" is not one of quiet, silent, info, debug\n", argv[i]);
+        free(appcheck_config);
+        up_owned_free(&owned);
+        return 2;
+      }
+    } else if (strcmp(argv[i], "--clock-start") == 0 && i + 1 < argc) {
+      size_t at;
+      if (!femu_cli_clock_start(argv[++i], &cfg.clock_start, &at)) {
+        fprintf(stderr, "error: --clock-start: invalid RFC 3339 timestamp at byte %zu\n", at);
+        free(appcheck_config);
+        up_owned_free(&owned);
+        return 2;
+      }
+      cfg.has_clock_start = true;
+      cfg.pinned_clock = !owned.config.clock_realtime;
     } else {
       fprintf(stderr, "femu_cli up: unknown or incomplete option '%s'\n", argv[i]);
       free(appcheck_config);
@@ -1749,7 +1784,9 @@ static int cmd_up(int argc, char **argv) {
   cfg.storage_disabled = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_STORAGE) == 0U;
   bool discovered = (!owned.has_config && !owned.has_firebase_json && !owned.no_config_discovery) ||
                     (owned.config_discovered && !firebase_json_flag);
-  if (!apply_up_project(&cfg, &owned, requested_project, discovered)) {
+  bool start_database = selection.given ? selection.named[FEMU_PRODUCT_DATABASE] :
+                        owned.config.has_database_port || owned.firebase_json.has_database || product_flag_given[FEMU_PRODUCT_DATABASE];
+  if (!apply_up_project(&cfg, &owned, requested_project, discovered, start_database)) {
     free(appcheck_config);
     up_owned_free(&owned);
     return discovered ? 1 : 2;
@@ -1961,6 +1998,7 @@ static int cmd_up(int argc, char **argv) {
   bool defer_banner = cfg.functions_dir && cfg.profile->functions_isolation_function && !cfg.functions_runner;
   if (!defer_banner && !log_quiet) up_profile_banner(cfg.profile->kind);
 
+  bool clock_start_pinned = cfg.has_clock_start;
   if (cfg.has_firestore_create_time) {
     cfg.clock_start = femu_server_config_clock_start(&cfg);
     cfg.has_clock_start = true;
@@ -2056,15 +2094,18 @@ static int cmd_up(int argc, char **argv) {
       return 1;
     }
   }
-  if (!up_declare_firebase_json(&srv, &owned)) {
+  srv.clock_start_pinned = clock_start_pinned;
+  bool loaded = up_load_database_rules(&srv, &owned);
+  if (!loaded || !up_declare_firebase_json(&srv, &owned)) {
     if (destination.parent >= 0) (void)close(destination.parent);
     femu_server_destroy(&srv);
     free(appcheck_config);
     up_owned_free(&owned);
-    return 2;
+    return loaded ? 2 : 1;
   }
   if (!log_quiet && femu_ui_bound_port(&srv) != 0U) {
-    fprintf(stderr, "Emulator UI: http://127.0.0.1:%u/ui/\n", (unsigned)femu_ui_bound_port(&srv));
+    char host[64];
+    fprintf(stderr, "Emulator UI: http://%s:%u/ui/\n", femu_server_connect_host(srv.bind_hosts.ui, host), (unsigned)femu_ui_bound_port(&srv));
   }
   if (!log_quiet) {
     if (*srv.logging_addr)
@@ -2092,7 +2133,34 @@ static int cmd_up(int argc, char **argv) {
   return rc;
 }
 
+/* The npm snapshot helper reads only the specified file, including Firebase deployment documents. */
+static int cmd_test_world_config(int argc, char **argv) {
+  if (argc != 3) {
+    fprintf(stderr, "error: __test-world-config requires one config path\n");
+    return 2;
+  }
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 65536U)) return 1;
+  femu_json_val_t document;
+  bool ok = femu_config_read_raw_cli(argv[2], &arena, &document);
+  if (ok && !femu_json_object_get(&document, femu_slice_from_cstr("schemaVersion"))) {
+    char err[1024];
+    char *label = femu_config_display_path(argv[2]);
+    ok = femu_firebase_json_check_keys(&document, label ? label : "", err, sizeof(err));
+    if (!ok) fprintf(stderr, "error: %s\n", err);
+    free(label);
+  }
+  if (ok) {
+    femu_slice_t json;
+    ok = femu_json_write(&document, &arena, &json) == FEMU_JSON_OK &&
+         fwrite(json.ptr, 1, json.len, stdout) == json.len && putchar('\n') != EOF;
+  }
+  femu_arena_destroy(&arena);
+  return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+  if (argc >= 2 && !strcmp(argv[1], "__test-world-config")) return cmd_test_world_config(argc, argv);
   int help = femu_cli_help(argc, argv);
   if (help >= 0) return help;
   if (argc >= 2 && (!strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec"))) return femu_cli_exec(argc, argv);

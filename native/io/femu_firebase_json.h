@@ -55,7 +55,25 @@ typedef struct {
 } femu_firebase_storage_entry_t;
 
 typedef struct {
+  char rules[FEMU_FIREBASE_JSON_MAX_PATH];
+  char name[FEMU_FIREBASE_JSON_MAX_PATH];
+  bool target, use_default;
+} femu_firebase_rtdb_entry_t;
+
+#define FEMU_RTDB_RULE_FILES 64U
+#define FEMU_RTDB_RULE_BINDINGS 256U
+typedef struct {
+  size_t count;
+  struct {
+    char instance[254];
+    const char *path;
+  } items[FEMU_RTDB_RULE_BINDINGS];
+} femu_rtdb_bindings_t;
+
+typedef struct {
   femu_bind_hosts_t hosts;
+  size_t rtdb_count;
+  femu_firebase_rtdb_entry_t rtdb[FEMU_RTDB_RULE_FILES];
   size_t storage_count;
   femu_firebase_storage_entry_t storage[FEMU_STORAGE_RULE_TARGETS];
   size_t database_count;
@@ -90,6 +108,9 @@ typedef void (*femu_firebase_json_note_fn_t)(void *ctx, const char *text);
 /* Validate a selected Hosting emulator separately so lint can report a skipped service. */
 bool femu_firebase_json_check_hosting(const femu_json_val_t *entry, bool allow, char *err, size_t cap);
 
+/* Reject Fireemu-only keys in a document without schemaVersion. */
+bool femu_firebase_json_check_keys(const femu_json_val_t *root, const char *label, char *err, size_t err_cap);
+
 /* Parses `text` (a `firebase.json` document). On failure `err` holds the reference's message (`firebase.json: ...`
  * for a section, `<label>: ...` for the document as a whole) and `out` is cleared. A document carrying
  * `schemaVersion` is a canonical configuration and is refused, as the reference refuses it where a `firebase.json`
@@ -114,6 +135,11 @@ bool femu_firebase_json_parse(femu_slice_t text,
 /* Read .firebaserc beside the Firebase file or in the working directory when there is no Firebase file.
  * Set discovered only for the implicit working-directory lookup without configuration flags.
  * When Storage declares targets, pass a table to bind them against the same resolved ID. */
+/* Paths in the bindings borrow the parsed Firebase configuration. */
+bool femu_firebase_json_resolve_startup(const char *firebase_path, const femu_firebase_json_t *fb, bool discovered,
+                                        const char *requested, femu_slice_t configured, char *project, size_t project_cap,
+                                        femu_storage_targets_t *targets, femu_rtdb_bindings_t *bindings, char *err, size_t err_cap);
+
 bool femu_firebase_json_resolve_project(const char *firebase_path, const femu_firebase_json_t *fb, bool discovered,
                                         const char *requested, femu_slice_t configured, char *project, size_t project_cap,
                                         femu_storage_targets_t *targets, char *err, size_t err_cap);

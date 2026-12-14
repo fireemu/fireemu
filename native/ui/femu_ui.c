@@ -484,18 +484,23 @@ static void build_config(ui_buf_t *b, const femu_server_t *srv, const femu_json_
                                                srv->bound_firestore_port);
   buf_putf(b, "{\"appCheckEnabled\":%s,\"authEnabled\":%s,\"clockMode\":\"%s\",\"clockPinned\":%s,\"controlToken\":",
            femu_appcheck_is_served(srv->services.appcheck) ? "true" : "false", srv->auth_disabled ? "false" : "true",
-           frozen ? "frozen" : "realtime", frozen ? "true" : "false");
+           frozen ? "frozen" : "realtime", srv->clock_start_pinned ? "true" : "false");
   buf_json_str(b, femu_slice_from_cstr(srv->control_token));
   buf_puts(b, ",");
   put_addr(b, "databaseAddr", srv->bind_hosts.database, database_port, database_port != 0U);
-  buf_putf(b, "\"databaseEnabled\":%s,\"edition\":\"standard\",", database_port != 0U ? "true" : "false");
+  buf_putf(b, "\"databaseEnabled\":%s,\"edition\":\"%s\",", database_port != 0U ? "true" : "false",
+           srv->services.profile.firestore_enterprise ? "enterprise" : "standard");
   put_addr(b, "firestoreAddr", srv->bind_hosts.firestore, srv->bound_firestore_port, firestore);
   buf_putf(b, "\"firestoreEnabled\":%s,\"firestoreIndexesFile\":", firestore ? "true" : "false");
   if (srv->firestore_index_file != NULL) buf_json_str(b, femu_slice_from_cstr(srv->firestore_index_file));
   else buf_puts(b, "null");
   buf_putf(b, ",\"firestoreMissingIndexesMode\":\"%s\",", missing_indexes_mode(&srv->services.profile));
   put_addr(b, "functionsAddr", srv->bind_hosts.functions, srv->bound_functions_port, functions);
-  buf_putf(b, "\"functionsClockDate\":\"real\",\"functionsConfigured\":%s,\"functionsSource\":null,", functions ? "true" : "false");
+  buf_putf(b, "\"functionsClockDate\":\"%s\",\"functionsConfigured\":%s,\"functionsSource\":",
+           srv->functions_date_virtual ? "virtual" : "real", functions ? "true" : "false");
+  if (srv->functions_source) buf_json_str(b, femu_slice_from_cstr(srv->functions_source));
+  else buf_puts(b, "null");
+  buf_puts(b, ",");
   put_addr(b, "hostingAddr", srv->bind_hosts.hosting, srv->bound_hosting_port, srv->hosting != NULL);
   buf_puts(b, srv->hosting ? "\"hostingServed\":true," : "\"hostingServed\":false,");
   buf_putf(b, "\"hosts\":{\"allowNonLoopbackHosts\":%s,\"allowed\":[",
@@ -512,15 +517,15 @@ static void build_config(ui_buf_t *b, const femu_server_t *srv, const femu_json_
   buf_json_str(b, femu_slice_from_cstr(srv->project_id));
   buf_puts(b, ",");
   put_addr(b, "pubsubAddr", srv->bind_hosts.pubsub, pubsub_port, pubsub_port != 0U);
-  buf_putf(b, "\"pubsubEnabled\":%s,\"remoteConfigEnabled\":true,\"rulesEnforced\":true,\"sessions\":",
-           pubsub_port != 0U ? "true" : "false");
+  buf_putf(b, "\"pubsubEnabled\":%s,\"remoteConfigEnabled\":true,\"rulesEnforced\":%s,\"sessions\":",
+           pubsub_port != 0U ? "true" : "false", srv->services.rules_disabled ? "false" : "true");
   put_sessions(b, srv, sessions);
   buf_puts(b, ",");
   put_addr(b, "storageAddr", srv->bound_storage_port != 0U ? srv->bind_hosts.storage : srv->bind_hosts.firestore,
            storage_port, storage_port != 0U);
   buf_putf(b, "\"storageDefaultBucket\":\"%s\",\"storageEnabled\":%s,", default_bucket_setting(srv),
            storage_port != 0U ? "true" : "false");
-  put_addr(b, "uiAddr", NULL, femu_ui_bound_port(srv), true);
+  put_addr(b, "uiAddr", srv->bind_hosts.ui, femu_ui_bound_port(srv), true);
   buf_putf(b, "\"uiBundled\":%s,\"version\":", bundled() ? "true" : "false");
   buf_json_str(b, femu_slice_from_cstr(FEMU_VERSION));
   buf_puts(b, "}");

@@ -13226,6 +13226,15 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   rlen = loopback_exchange_eof(&srv, dport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
 
+  /* The project alias uses the same publisher and must reject another project. */
+  for (unsigned local = 0U; local < 2U; local++) {
+    n = snprintf(req, sizeof(req),
+                 "POST /v1/projects/%s/topics/jobs:publish HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"messages\":[]}",
+                 local ? "demo-m7" : "demo-other");
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen > 0U && strstr((const char *)resp, local ? "\"messageIds\":[]" : "this runtime serves project demo-m7"));
+  }
   static const char kPubMsg[] = "{\"messages\":[{\"data\":\"dGFzay0x\"}]}"; /* base64("task-1") */
   n = snprintf(req, sizeof(req),
                "POST /v1/sessions/default/pubsub/topics/jobs:publish HTTP/1.1\r\n"

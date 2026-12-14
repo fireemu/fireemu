@@ -1,6 +1,50 @@
 #include "../tools/femu_cli_exec.h"
+#include "femu_config.h"
+#include "femu_firebase_json.h"
 
 static void test_cli_exec(void) {
+  bool quiet;
+  assert(femu_cli_verbosity("quiet", &quiet) && quiet);
+  assert(femu_cli_verbosity("SILENT", &quiet) && quiet);
+  assert(femu_cli_verbosity("Info", &quiet) && !quiet);
+  assert(femu_cli_verbosity("debug", &quiet) && !quiet);
+  assert(!femu_cli_verbosity("verbose", &quiet));
+  assert(!femu_cli_verbosity("", &quiet));
+  femu_i128_t start;
+  size_t at;
+  assert(femu_cli_clock_start("1970-01-01T01:00:00.000000001+01:00", &start, &at));
+  assert(femu_i128_eq(start, femu_i128_from_sec_nanos(0, 1)));
+  assert(!femu_cli_clock_start("not-a-date", &start, &at));
+  assert(femu_cli_project_flag("-P") && femu_cli_project_flag("--project"));
+  assert(!femu_cli_project_flag("-p"));
+  char dir[] = "/tmp/femu_test_world_XXXXXX";
+  assert(mkdtemp(dir));
+  char path[128], err[256];
+  snprintf(path, sizeof(path), "%s/world.TOML", dir);
+  FILE *file = fopen(path, "wb");
+  assert(file && fputs("schemaVersion = 1\ncustom = true\n", file) >= 0 && fclose(file) == 0);
+  femu_arena_t arena;
+  femu_json_val_t document;
+  assert(femu_arena_init(&arena, 4096U));
+  assert(femu_config_read_raw_cli(path, &arena, &document));
+  assert(document.u.object_val.count == 2);
+  assert(femu_json_object_get(&document, femu_slice_from_cstr("custom"))->u.bool_val);
+  const char *args[] = {"femu_cli", "__test-world-config", path, NULL};
+  char out[256];
+  assert(ci_run_cli(args, out, sizeof(out), err, sizeof(err)) == 0 && strstr(out, "\"custom\":true"));
+  file = fopen(path, "wb");
+  assert(file && fputs("custom = true\n", file) >= 0 && fclose(file) == 0);
+  assert(ci_run_cli(args, out, sizeof(out), err, sizeof(err)) == 1 && strstr(err, "must set schemaVersion"));
+  assert(unlink(path) == 0 && rmdir(dir) == 0);
+  assert(femu_json_parse(femu_slice_from_cstr("{\"daemon\":{}}"), &arena, &document) == FEMU_JSON_OK);
+  assert(!femu_firebase_json_check_keys(&document, "world", err, sizeof(err)));
+  assert(strstr(err, "daemon requires"));
+  femu_arena_destroy(&arena);
+  femu_config_t cfg;
+  assert(femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"daemon\":{\"clock\":\"realtime\"}}"),
+                           false, "world", &cfg, NULL, NULL, err, sizeof(err)));
+  assert(cfg.clock_realtime && !cfg.clock_frozen);
+  femu_config_destroy(&cfg);
   for (unsigned mask = 0; mask < 8; ++mask)
     assert(femu_exec_refuse(mask & 1, mask & 2, mask & 4) == (mask == 1));
   for (unsigned sig = 0; sig < 128; ++sig)

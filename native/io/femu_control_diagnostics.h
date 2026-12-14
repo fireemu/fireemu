@@ -22,6 +22,16 @@ static inline uint32_t femu_control_function_action(bool is_default, bool has_ru
   return has_runtime ? 0U : 404U;
 }
 
+/* The parser has already checked the operation and action names. */
+static inline bool femu_fault_action_allowed(bool delivery, bool invocation, bool write,
+                                             bool duplicate, bool runner, bool conflict)
+  _ensures(return == ((delivery == duplicate) && (!runner || invocation) && (!conflict || write)))
+{
+  if (duplicate != delivery) return false;
+  if (runner && !invocation) return false;
+  return !conflict || write;
+}
+
 #ifndef C2PULSE
 static inline bool femu_control_clock_action(femu_slice_t action) {
   static const char prefix[] = "/clock:";

@@ -1898,6 +1898,28 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
   CHECK(sf2_json_str(rb, NULL, "etag", &c.arena, text, sizeof(text)) && sf3_slice_is(sf3_pb_get(out, 99U), text));
   CHECK(sf3_find(out, "\x50\x01") != SIZE_MAX);               /* 10: type FIRESTORE_NATIVE */
   CHECK(sf3_find(out, "\x78\x02") != SIZE_MAX);               /* 15: concurrency_mode PESSIMISTIC */
+  /* All seven UserCreds methods validate their own resource and ask REST about the collection. */
+  static const struct {
+    const char *rpc;
+    bool parent;
+  } credentials[] = {{"CreateUserCreds", true}, {"GetUserCreds", false}, {"ListUserCreds", true},
+                     {"EnableUserCreds", false}, {"DisableUserCreds", false}, {"ResetUserPassword", false},
+                     {"DeleteUserCreds", false}};
+  for (size_t i = 0U; i < sizeof(credentials) / sizeof(credentials[0]); i++) {
+    const char *rpc = credentials[i].rpc;
+    const char *parent = "projects/p1/databases/grpc-a";
+    const char *name = "projects/p1/databases/grpc-a/userCreds/alice";
+    n = fsc_pb_str(req, 0U, 1U, credentials[i].parent ? parent : name);
+    CHECK(sf3_rest_is(SF3_ADMIN, rpc, req, n, 0U, "GET", "/v1/projects/p1/databases/grpc-a/userCreds", "", ""));
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, rpc, "owner", req, n, &msg, NULL) == 9U);
+    CHECK(msg != NULL && strcmp(msg, "This operation requires an Enterprise database.") == 0);
+    n = fsc_pb_str(req, 0U, 1U, credentials[i].parent ? "projects/p1/databases/grpc-z"
+                                                    : "projects/p1/databases/grpc-z/userCreds/alice");
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, rpc, "owner", req, n, &msg, NULL) == 5U);
+    n = fsc_pb_str(req, 0U, 1U, credentials[i].parent ? name : parent);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, rpc, "owner", req, n, &msg, NULL) == 3U);
+    CHECK(msg != NULL && strstr(msg, credentials[i].parent ? "not a valid database name" : "not a valid user credentials name"));
+  }
   /* The REST refusals, with their codes and texts. */
   n = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/grpc-z");
   CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", req, n, &msg, NULL) == 5U);
