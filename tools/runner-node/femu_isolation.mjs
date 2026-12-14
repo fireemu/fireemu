@@ -1,6 +1,29 @@
 // Keep the daemon's single runner interface while giving each SDK function its own process.
 import { spawn as defaultSpawn } from "node:child_process";
+import { readdir, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { createServer, request } from "node:http";
+
+// Use nanosecond timestamps and file identities to notice rapid writes and atomic renames.
+async function fingerprint(base) {
+  const entries = [];
+  const ignores = base.ignore.map(pattern => pattern.replace(/^(?:\.\/)*(?:\*\*\/)*/, ""));
+  async function visit(dir) {
+    for (const entry of await readdir(join(base.source, dir), { withFileTypes: true })) {
+      if ((base.python && !dir && entry.name === "venv") || entry.name === ".git" || entry.name === "node_modules" || entry.isSymbolicLink()) continue;
+      const path = join(dir, entry.name);
+      if (ignores.some(pattern => pattern.startsWith("*") ? path.endsWith(pattern.slice(1)) : path === pattern)) continue;
+      if (entry.isDirectory()) await visit(path);
+      if (entry.isFile()) {
+        const file = await stat(join(base.source, path), { bigint: true });
+        entries.push([path, String(file.ino), String(file.size), String(file.mtimeNs), String(file.ctimeNs)]);
+      }
+    }
+  }
+  await visit("");
+  return JSON.stringify(entries.sort());
+}
 
 export class RestartBudget {
   #since;
@@ -51,6 +74,8 @@ export function rawHeadersObject(raw) {
 const defaultExit = code => process.exit(code);
 
 export async function supervise({
+  managed = false,
+  isolated = true,
   Reader,
   send,
   localSecrets,
@@ -62,6 +87,19 @@ export async function supervise({
   restartDelay = null,
 }) {
   const workers = new Map();
+  const owners = new Map();
+  const bases = [];
+  let refresh, watcher;
+  function sourcePlan() {
+    return new Promise(resolve => {
+      refresh = resolve;
+      emit({ type: "sources:refresh" });
+    });
+  }
+  function keyFor(name) {
+    return isolated ? name : owners.get(name)?.key;
+  }
+  const draining = new Set();
   const pendingAdmin = new Map();
   const starts = new Map();
   const budgets = new Map();
@@ -86,7 +124,7 @@ export async function supervise({
     try { child?.kill("SIGKILL"); } catch {}
   }
   function report(name, alive, generation, pid) {
-    if (published && name) {
+    if (published && typeof name === "string" && name) {
       const msg = { type: "worker:state", name, alive };
       if (generation !== undefined) msg.generation = generation;
       if (typeof pid === "number" && pid > 0) msg.pid = pid;
@@ -131,26 +169,57 @@ export async function supervise({
     });
   }
 
-  function start(spec) {
+  function start(spec, base = owners.get(spec?.name), key = spec?.name) {
     if (stopped) throw new Error("Functions runtime is stopping");
-    const env = { ...process.env };
+    if (base?.error) throw new Error(base.error);
+    const env = { ...base?.variables, ...process.env };
+    const secrets = base ? new Map(Object.entries(base.secrets)) : localSecrets;
+    if (base && !spec) env.FIREEMU_LOCAL_SECRETS_JSON = JSON.stringify(base.secrets);
     const clock = sample();
     env.FIREEMU_CLOCK_INSTANT_NANOS = clock.instantNanos;
     env.FIREEMU_CLOCK_ELAPSED_NANOS = clock.elapsedNanos;
     env.FIREEMU_CLOCK_FOLLOWING = clock.following ? "1" : "0";
     if (spec) {
-      for (const name of localSecrets.keys()) delete env[name];
+      for (const name of secrets.keys()) delete env[name];
       for (const name of spec.secrets ?? []) delete env[name];
       for (const key of spec.secrets ?? []) {
-        if (localSecrets.has(key)) env[key] = localSecrets.get(key);
+        if (secrets.has(key)) env[key] = secrets.get(key);
       }
       env.FUNCTION_TARGET = spec.entryPoint ?? spec.name;
       env.K_SERVICE = spec.name;
       env.FUNCTION_SIGNATURE_TYPE = spec.signature ?? signature(spec);
     }
-    const args = process.argv.slice(1, -1);
+    let executable = process.execPath;
+    let args = process.argv.slice(1, -1);
+    if (base) {
+      if (base.command) {
+        [executable, ...args] = base.command;
+      } else if (base.python) {
+        const venv = join(base.source, "venv");
+        executable = join(venv, "bin/python");
+        args = [base.python];
+        delete env.FIREEMU_PYTHON_WATCH;
+        const config = JSON.parse(env.FIREBASE_CONFIG);
+        config.databaseURL = "https://" + config.projectId + "-default-rtdb.firebaseio.com";
+        Object.assign(env, {
+          PATH: join(venv, "bin") + ":" + env.PATH, VIRTUAL_ENV: venv, PYTHONPATH: base.source,
+          PYTHONDONTWRITEBYTECODE: "1", PYTHONUNBUFFERED: "1", METADATA_SERVER_DETECTION: "none",
+          GOOGLE_CLOUD_QUOTA_PROJECT: config.projectId, FIREBASE_CONFIG: JSON.stringify(config),
+          K_REVISION: "1", PORT: "80", TZ: "UTC",
+          FIREEMU_CLOCK_JSON: JSON.stringify({ ...clock, date: env.FIREEMU_DATE_MODE ?? "real" }),
+        });
+        if (base.inspect) env.FIREEMU_PYTHON_INSPECT_PORT = base.inspect.slice("--inspect=".length);
+        if (base.appCheckHost) {
+          env.FIREEMU_APP_CHECK_EMULATOR_HOST = base.appCheckHost;
+          env.FIREEMU_APP_CHECK_JWKS_URL = "http://" + base.appCheckHost + "/v1/jwks";
+        }
+      } else {
+        args = base.inspect ? [base.inspect, process.argv[1]] : [process.argv[1]];
+      }
+      args.push("--source", base.source, "--codebase", base.name);
+    }
     if (spec) args.push("--function", spec.name);
-    const child = spawnImpl(process.execPath, args, { env, stdio: ["pipe", "pipe", "inherit"], detached: Boolean(spec) });
+    const child = spawnImpl(executable, args, { env, cwd: base?.source, stdio: ["pipe", "pipe", "inherit"], detached: Boolean(spec) });
     if (spec && typeof child.pid === "number" && child.pid > 0) {
       detachedPids.add(child.pid);
       emit({ type: "worker:pid", pid: child.pid, alive: true });
@@ -160,7 +229,7 @@ export async function supervise({
       child.once("close", resolve);
     });
     const pending = new Map();
-    const key = spec?.name;
+
     const generation = ++workerGen;
     let resolveHello, rejectHello;
     const ready = new Promise((resolve, reject) => { resolveHello = resolve; rejectHello = reject; });
@@ -186,6 +255,7 @@ export async function supervise({
     const fail = error => {
       if (worker.failed) return;
       worker.failed = true;
+      draining.delete(worker);
       if (worker.detached) {
         killWorkerGroup(child);
         if (typeof child.pid === "number" && child.pid > 0) {
@@ -195,9 +265,9 @@ export async function supervise({
       } else {
         try { child.kill("SIGKILL"); } catch {}
       }
-      report(key, false, generation, child.pid);
+      if (workers.get(worker.key) === worker) report(worker.key, false, generation, child.pid);
       clearTimeout(deadline);
-      if (workers.get(key) === worker) workers.delete(key);
+      if (workers.get(worker.key) === worker) workers.delete(worker.key);
       rejectHello(error);
       for (const { reject } of pending.values()) reject(error);
       pending.clear();
@@ -208,7 +278,12 @@ export async function supervise({
     };
     worker.fail = fail;
     child.once("error", fail);
-    child.once("exit", () => fail(new Error("Functions worker exited")));
+    child.once("exit", () => {
+      // A lone shared worker uses the daemon's established restart and manifest reconciliation path.
+      const restart = published && !isolated && bases.length === 1 && workers.get(base.key) === worker;
+      fail(new Error("Functions worker exited"));
+      if (restart) stop(1);
+    });
     child.once("close", () => fail(new Error("Functions worker exited")));
     child.stdin.on("error", error => fail(error));
     const syncClockLoop = helloMsg => {
@@ -244,11 +319,13 @@ export async function supervise({
     };
     const reader = new Reader(message => {
       if (stopped || worker.failed) return;
+      if (message.type === "sources:refresh" || message.type === "sources:published") return;
       if (message.type === "hello") {
-        if (spec && !message.manifest.functions.some(f => f.name === key)) {
+        if (spec && !message.manifest.functions.some(f => f.name === spec.name)) {
           fail(new Error("Function missing from worker manifest"));
           return;
         }
+        if (worker.port !== undefined) return fail(new Error("Repeated worker hello"));
         worker.port = message.httpPort;
         report(key, true, generation, child.pid);
         syncClockLoop(message);
@@ -273,6 +350,11 @@ export async function supervise({
     return worker;
   }
 
+  function compatibleWorker(manifest, base, name) {
+    if (!isolated) return isDeepStrictEqual(manifest, base.manifest);
+    return isDeepStrictEqual(manifest.functions, base.manifest.functions.filter(fn => fn.name === name));
+  }
+
   async function launch(spec, { consumeBudget = true } = {}) {
     if (stopped) throw new Error("Functions runtime is stopping");
     let budget = budgets.get(spec.name);
@@ -286,8 +368,13 @@ export async function supervise({
       if (delay) await sleep(delay);
     }
     if (stopped) throw new Error("Functions runtime is stopping");
-    const worker = start(spec);
-    await worker.ready;
+    const base = owners.get(spec.name);
+    const worker = isolated ? start(spec) : start(null, base, base.key);
+    const ready = await worker.ready;
+    if (base && !compatibleWorker(ready.manifest, base, spec.name)) {
+      worker.fail(new Error("Functions manifest changed"));
+      throw new Error("Functions manifest changed");
+    }
     if (stopped) throw new Error("Functions runtime is stopping");
     return worker;
   }
@@ -296,15 +383,16 @@ export async function supervise({
     if (stopped) throw new Error("Functions runtime is stopping");
     const spec = specs.get(name);
     if (!spec) throw new Error("Unknown function");
-    if (starts.has(name)) return starts.get(name);
-    const existing = workers.get(name);
+    const key = keyFor(name);
+    if (starts.has(key)) return starts.get(key);
+    const existing = workers.get(key);
     if (existing && !existing.failed) return existing;
     const job = launch(spec, opts);
-    starts.set(name, job);
+    starts.set(key, job);
     try {
       return await job;
     } finally {
-      if (starts.get(name) === job) starts.delete(name);
+      if (starts.get(key) === job) starts.delete(key);
     }
   }
 
@@ -326,18 +414,21 @@ export async function supervise({
   async function dispatch(message) {
     if (stopped) return;
     const { type, invocationId } = message;
-    if (type === "isolation:plan") {
+    if (type === "sources:plan") {
+      refresh?.(message.sources);
+      refresh = null;
+    } else if (type === "isolation:plan") {
       resolvePlan(message.functions ?? (message.names ?? []).map(name => ({ name })));
     } else if (type === "appCheck:verdict") {
       const route = pendingAdmin.get(message.requestId);
       pendingAdmin.delete(message.requestId);
-      if (route && !route.worker.failed && workers.get(route.worker.key) === route.worker) {
+      if (route && !route.worker.failed && (workers.get(route.worker.key) === route.worker || draining.has(route.worker))) {
         try { route.worker.write({ ...message, requestId: route.id }); } catch {}
       }
     } else if (type === "shutdown") {
       stop();
     } else if (type === "worker:recycle") {
-      const current = workers.get(message.function);
+      const current = workers.get(keyFor(message.function));
       let target = null;
       if (message.requestId !== undefined) {
         const routed = activeRequests.get(message.requestId) ?? recentRequests.get(message.requestId);
@@ -388,16 +479,19 @@ export async function supervise({
       await Promise.all(acks);
       emit({ type: "result", invocationId, ok: true });
     } else if (type === "clock:runDue") {
-      if (!specs.size) {
+      if (!managed && !specs.size) {
         await discovery.clockPromise;
         emit(await invoke(discovery, message));
         return;
       }
       const codebases = [];
-      for (const name of specs.keys()) {
+      const targets = isolated && specs.size ? specs.keys() : bases.map(base => base.key);
+      for (const name of targets) {
         if (stopped) return;
         const worker = workers.get(name);
-        const row = { codebase: hello.manifest.codebase, function: name, timers: null };
+        const base = owners.get(name) ?? bases.find(entry => entry.key === name);
+        const row = { codebase: base?.name ?? hello.manifest.codebase, timers: null };
+        if (typeof name === "string") row.function = name;
         if (worker && !worker.failed) {
           await worker.ready;
           await worker.clockPromise;
@@ -415,6 +509,8 @@ export async function supervise({
     if (stopped) return;
     stopped = true;
     resolvePlan(null);
+    clearTimeout(watcher);
+    refresh?.([]);
     for (const entry of timers) {
       clearTimeout(entry.timer);
       entry.reject(new Error("Functions runtime is stopping"));
@@ -424,7 +520,7 @@ export async function supervise({
       try { server.close(); } catch {}
       try { server.closeAllConnections?.(); } catch {}
     }
-    const active = [...workers.values()];
+    const active = [...workers.values(), ...draining];
     workers.clear();
     const stopError = new Error("Functions runtime is stopping");
     for (const worker of active) {
@@ -459,28 +555,62 @@ export async function supervise({
   stdin.once("close", () => stop(0));
   onSigterm(() => stop(0));
 
-  const discovery = start(null);
-  let hello;
-  try {
-    hello = await discovery.ready;
-  } catch (err) {
+  let discovery, hello;
+  async function discover(base) {
+    base.key = Symbol(base.name);
+    base.stamp = await fingerprint(base);
+    const worker = start(null, base, base.key);
+    const response = await worker.ready;
+    base.manifest = response.manifest;
+    base.appCheck = response.appCheck;
+    base.localJwks = response.localJwks;
+    return response;
+  }
+
+  if (managed) {
+    bases.push(...await sourcePlan());
     if (stopped) return;
-    throw err;
+    const replies = await Promise.all(bases.map(discover));
+    if (stopped) return;
+    const functions = [], ignored = [];
+    const indices = Object.create(null);
+    for (const [index, base] of bases.entries()) {
+      for (const fn of base.manifest.functions) {
+        if (owners.has(fn.name)) throw new Error("Duplicate function name across codebases: " + fn.name);
+        owners.set(fn.name, base);
+        indices[fn.name] = index;
+        functions.push(fn);
+      }
+      ignored.push(...base.manifest.ignored ?? []);
+    }
+    hello = { ...replies[0], owners: indices, httpPort: replies.find(reply => reply.httpPort)?.httpPort ?? 0,
+      appCheck: replies.find((reply, i) => !bases[i].python && reply.appCheck?.instrumentation !== "ok")?.appCheck
+        ?? (replies.every((reply, i) => bases[i].python || reply.appCheck) ? { instrumentation: "ok" } : undefined),
+      manifest: { ...replies[0].manifest, functions, ignored } };
+  } else {
+    discovery = start(null);
+    try {
+      hello = await discovery.ready;
+    } catch (err) {
+      if (stopped) return;
+      throw err;
+    }
   }
   if (stopped) return;
-  emit({ ...hello, type: "isolation:discovery" });
-  const entries = await plan;
-  if (stopped || !entries) return;
-  if (!entries.length) {
-    if (discovery.failed) throw new Error("Functions discovery worker exited");
-    emit(hello);
-    return;
+  let entries = hello.manifest.functions;
+  if (isolated) {
+    emit({ ...hello, type: "isolation:discovery" });
+    entries = await plan;
+    if (stopped || !entries) return;
+    if (!entries.length && !managed) {
+      if (discovery.failed) throw new Error("Functions discovery worker exited");
+      emit(hello);
+      return;
+    }
+    if (entries.length) {
+      for (const worker of [...workers.values()]) worker.fail(new Error("Discovery complete"));
+    }
   }
-  try { discovery.child.kill("SIGKILL"); } catch {}
-  await Promise.race([discovery.exited, sleep(2000).catch(() => {})]);
-  discovery.child.stdout?.destroy?.();
-  discovery.child.stdin?.destroy?.();
-  if (stopped) return;
   const exported = new Map(hello.manifest.functions.map(spec => [spec.name, spec]));
   for (const entry of entries) {
     const base = exported.get(entry.name);
@@ -613,6 +743,83 @@ export async function supervise({
     try { server?.closeAllConnections?.(); } catch {}
     return;
   }
+  // Publish a replacement only after every warm worker has passed discovery.
+  async function reload(base, index, stamp) {
+    const next = (await sourcePlan())[index];
+    if (stopped) return;
+    const staged = new Map();
+    try {
+      await discover(next);
+      if (!isDeepStrictEqual(next.manifest, base.manifest) || !isDeepStrictEqual(next.appCheck, base.appCheck) || next.localJwks !== base.localJwks)
+        throw new Error("trigger manifest changed");
+      if (isolated && specs.size) {
+        for (const [name, owner] of owners) {
+          if (owner !== base || !workers.has(name)) continue;
+          staged.set(name, start(specs.get(name), next, Symbol(name)));
+        }
+        for (const [name, worker] of staged) {
+          if (!compatibleWorker((await worker.ready).manifest, base, name))
+            throw new Error("isolated manifest changed");
+        }
+        workers.get(next.key)?.fail(new Error("Discovery complete"));
+      } else {
+        staged.set(base.key, workers.get(next.key));
+      }
+      if (stamp !== await fingerprint(next) || [...staged.values()].some(worker => !worker || worker.failed) ||
+          (isolated && [...owners].some(([name, owner]) => owner === base && workers.has(name) && !staged.has(name))))
+        throw new Error("source changed during reload");
+      for (const [key, worker] of staged) {
+        const old = workers.get(key);
+        workers.delete(worker.key);
+        worker.key = key;
+        workers.set(key, worker);
+        report(key, true, worker.generation, worker.child.pid);
+        if (old) retire(old);
+      }
+      Object.assign(base, next, { key: base.key });
+      emit({ type: "sources:published", index });
+    } catch (error) {
+      workers.get(next.key)?.fail(error);
+      for (const worker of staged.values()) worker?.fail(error);
+      throw error;
+    }
+  }
+
+  function retire(worker) {
+    draining.add(worker);
+    const drain = () => {
+      if (worker.failed) return;
+      if (!stopped && (worker.pending.size || worker.proxies.size)) {
+        setTimeout(drain, 100).unref();
+      } else {
+        worker.fail(new Error("Source superseded"));
+      }
+    };
+    drain();
+  }
+
+  async function scan() {
+    for (const [index, base] of bases.entries()) {
+      if (stopped) return;
+      try {
+        const stamp = await fingerprint(base);
+        if (stamp === base.stamp) continue;
+        const previous = base.stamp;
+        base.stamp = stamp;
+        try {
+          await reload(base, index, stamp);
+        } catch (error) {
+          if (error.message === "source changed during reload") base.stamp = previous;
+          throw error;
+        }
+      } catch (error) {
+        if (!stopped) console.error("[functions] reload refused:", base.name, error.message);
+      }
+    }
+    if (!stopped) watcher = setTimeout(scan, 300);
+  }
+
+  if (managed) watcher = setTimeout(scan, 300);
   published = true;
   emit(hello);
   for (const [name, worker] of workers.entries()) report(name, true, worker.generation, worker.child?.pid);

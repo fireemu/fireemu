@@ -30,6 +30,7 @@
 #include "femu_functions_task_lookup.h"
 #include "femu_functions_task_route.h"
 #include "femu_functions_runtime.h"
+#include "femu_firebase_json.h"
 #include "femu_fn_database.h"
 #include "femu_rtdb_sse_value.h"
 #include "femu_rtdb_key.h"
@@ -277,6 +278,14 @@ struct femu_fn_runtime {
   femu_server_t *srv;
   char functions_dir[PATH_MAX];
   femu_python_env_t python;
+  bool supervise_sources;
+  size_t source_count;
+  struct {
+    char name[64], path[PATH_MAX], ignore[8192], runtime[64];
+    bool python;
+    uint64_t revision;
+  } sources[FEMU_FN_CODEBASE_LIMIT];
+  uint8_t owner[FEMU_FN_MAX_FUNCTIONS];
   bool is_python;
   char python_ignore[8192];
   char *python_manifest;
@@ -292,7 +301,7 @@ struct femu_fn_runtime {
   uint16_t pending_http_port;
   uint16_t pending_ports[FEMU_FN_MAX_FUNCTIONS];
   uint16_t python_ports[FEMU_FN_MAX_FUNCTIONS];
-  char declared_runtime[64];
+  char python_script[PATH_MAX];
   char runner_script[PATH_MAX];
   char resolved_node[PATH_MAX];
   char *functions_source;
@@ -981,7 +990,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   char executable[PATH_MAX];
   bool custom = rt->runner_argv != NULL;
   bool resolved = false;
-  if (custom) {
+  if (custom && !rt->supervise_sources) {
     resolved = femu_resolve_custom_runner(rt->runner_argv[0], rt->functions_dir, executable);
   } else if (rt->is_python) {
     strcpy(executable, rt->python.interpreter);
@@ -1005,12 +1014,17 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     return false;
   }
   bool isolated = femu_function_workers(rt->srv->services.profile.functions_isolation_function, custom);
-  char *default_argv[] = {executable, rt->runner_script, "--source", rt->functions_dir, isolated ? "--isolate" : NULL, NULL};
+  char *mode = rt->supervise_sources ? (isolated ? "--sources-isolated" : "--sources") : isolated ? "--isolate" : NULL;
+  char *default_argv[] = {executable, rt->runner_script, "--source", rt->functions_dir, mode, NULL};
   char *inspector = rt->srv->services.profile.functions_inspector;
-  char *debug_argv[] = {executable, inspector, rt->runner_script, "--source", rt->functions_dir, isolated ? "--isolate" : NULL, NULL};
+  char *debug_argv[] = {executable, inspector, rt->runner_script, "--source", rt->functions_dir, mode, NULL};
   char *python_argv[7];
-  if (rt->is_python) femu_python_argv(&rt->python, rt->runner_script, rt->functions_dir, python_argv);
-  char **argv_exec = rt->is_python ? python_argv : custom ? rt->runner_argv : *inspector ? debug_argv : default_argv;
+  if (rt->is_python) {
+    femu_python_argv(&rt->python, rt->runner_script, rt->functions_dir, python_argv);
+    python_argv[5] = rt->sources[0].name;
+  }
+  char **argv_exec = rt->is_python ? python_argv : custom && !rt->supervise_sources ? rt->runner_argv :
+                       *inspector && !rt->supervise_sources ? debug_argv : default_argv;
 
   int p_in[2] = {-1, -1};
   int p_out[2] = {-1, -1};
@@ -1911,6 +1925,87 @@ static bool rt_plan_function_workers(femu_fn_runtime_t *rt, const femu_fn_regist
   return ok;
 }
 
+static void rt_append_environment(fn_dynbuf_t *frame, const femu_fn_env_t *env) {
+  for (int secret = 0; secret <= 1; ++secret) {
+    fn_db_puts(frame, secret ? ",\"secrets\":{" : ",\"variables\":{");
+    bool first = true;
+    for (size_t i = 0; i < env->count; ++i) {
+      const femu_fn_env_entry_t *e = &env->entries[i];
+      if (e->is_secret != secret || rt_daemon_route(e->key) || !strncmp(e->key, "FIREEMU_PYTHON_", 15) ||
+          !strcmp(e->key, "FIREEMU_CLOCK_JSON") || !strcmp(e->key, "FIREEMU_LOCAL_SECRETS_JSON")) continue;
+      if (!first) fn_db_puts(frame, ",");
+      first = false;
+      fn_db_put_json_str(frame, e->key, strlen(e->key));
+      fn_db_puts(frame, ":");
+      fn_db_put_json_str(frame, e->value, strlen(e->value));
+    }
+    fn_db_puts(frame, "}");
+  }
+}
+
+/* Resolve dotenv in the daemon so workers never inherit another source's variables. */
+static void rt_source_plan(femu_fn_runtime_t *rt) {
+  fn_dynbuf_t plan;
+  fn_db_init(&plan, 512U);
+  fn_db_puts(&plan, "{\"type\":\"sources:plan\",\"sources\":[");
+  for (size_t i = 0; i < rt->source_count; ++i) {
+    if (i) fn_db_puts(&plan, ",");
+    fn_db_printf(&plan, "{\"name\":\"%s\",\"ignore\":%s,\"source\":", rt->sources[i].name, rt->sources[i].ignore);
+    fn_db_put_json_str(&plan, rt->sources[i].path, strlen(rt->sources[i].path));
+    const char *inspect = rt->srv->services.profile.functions_inspector;
+    if (*inspect) {
+      fn_db_puts(&plan, ",\"inspect\":");
+      fn_db_put_json_str(&plan, inspect, strlen(inspect));
+    }
+    if (rt->sources[i].python) {
+      fn_db_puts(&plan, ",\"python\":");
+      fn_db_put_json_str(&plan, rt->python_script, strlen(rt->python_script));
+      if (femu_appcheck_is_served(rt->srv->services.appcheck)) {
+        char host[64];
+        fn_db_printf(&plan, ",\"appCheckHost\":\"%s:%u\"",
+                     femu_server_connect_host(rt->srv->bind_hosts.auth, host), rt->srv->bound_http_port);
+      }
+    } else if (rt->runner_argv) {
+      char executable[PATH_MAX];
+      if (!femu_resolve_custom_runner(rt->runner_argv[0], rt->sources[i].path, executable)) {
+        fn_db_puts(&plan, ",\"error\":\"functions.runner executable not found\"");
+      } else {
+        fn_db_puts(&plan, ",\"command\":[");
+        fn_db_put_json_str(&plan, executable, strlen(executable));
+        for (size_t j = 1; j < rt->runner_argc; ++j) {
+          fn_db_puts(&plan, ",");
+          fn_db_put_json_str(&plan, rt->runner_argv[j], strlen(rt->runner_argv[j]));
+        }
+        fn_db_puts(&plan, "]");
+      }
+    }
+    femu_fn_env_t env;
+    char error[512] = {0};
+    if (femu_fn_dotenv_load_dir(rt->sources[i].path, rt->srv->project_id, &env, error, sizeof error)) {
+      rt_append_environment(&plan, &env);
+      femu_fn_env_destroy(&env);
+    } else {
+      fn_db_puts(&plan, ",\"error\":");
+      fn_db_put_json_str(&plan, error, strlen(error));
+    }
+    fn_db_puts(&plan, "}");
+  }
+  fn_db_puts(&plan, "]}");
+  if (!plan.oom) (void)rt_send_ipc_json(rt, plan.buf, plan.len);
+  fn_db_free(&plan);
+}
+
+static void rt_source_owners(femu_fn_runtime_t *rt, const femu_json_val_t *frame, const femu_fn_registry_t *registry) {
+  memset(rt->owner, 0, sizeof rt->owner);
+  const femu_json_val_t *owners = femu_json_object_get(frame, femu_slice_from_cstr("owners"));
+  if (!owners || owners->kind != FEMU_JSON_OBJECT) return;
+  for (uint32_t i = 0; i < registry->count; ++i) {
+    const femu_json_val_t *id = femu_json_object_get(owners, femu_slice_from_cstr(registry->defs[i].name));
+    if (id && id->kind == FEMU_JSON_INT64 && id->u.int64_val >= 0 && (size_t)id->u.int64_val < rt->source_count)
+      rt->owner[i] = (uint8_t)id->u.int64_val;
+  }
+}
+
 /* The supervisor inherits only daemon-owned variables. Rebuild dotenv for each immutable generation. */
 static void rt_python_refresh(femu_fn_runtime_t *rt, const femu_json_val_t *request) {
   const femu_json_val_t *name = femu_json_object_get(request, femu_slice_from_cstr("snapshot"));
@@ -1925,21 +2020,7 @@ static void rt_python_refresh(femu_fn_runtime_t *rt, const femu_json_val_t *requ
   fn_db_init(&frame, 512U);
   fn_db_printf(&frame, "{\"type\":\"python:environment\",\"ignore\":%s", rt->python_ignore);
   if (femu_fn_dotenv_load_dir(path, rt->srv->project_id, &env, error, sizeof error)) {
-    for (int secret = 0; secret <= 1; ++secret) {
-      fn_db_puts(&frame, secret ? ",\"secrets\":{" : ",\"variables\":{");
-      bool first = true;
-      for (size_t i = 0; i < env.count; ++i) {
-        const femu_fn_env_entry_t *e = &env.entries[i];
-        if (e->is_secret != secret || rt_daemon_route(e->key) || !strncmp(e->key, "FIREEMU_PYTHON_", 15) ||
-            !strcmp(e->key, "FIREEMU_CLOCK_JSON") || !strcmp(e->key, "FIREEMU_LOCAL_SECRETS_JSON")) continue;
-        if (!first) fn_db_puts(&frame, ",");
-        first = false;
-        fn_db_put_json_str(&frame, e->key, strlen(e->key));
-        fn_db_puts(&frame, ":");
-        fn_db_put_json_str(&frame, e->value, strlen(e->value));
-      }
-      fn_db_puts(&frame, "}");
-    }
+    rt_append_environment(&frame, &env);
     femu_fn_env_destroy(&env);
   }
   fn_db_puts(&frame, "}");
@@ -2008,6 +2089,7 @@ static void rt_python_activated(femu_fn_runtime_t *rt, const femu_json_val_t *fr
     return;
   }
   uint64_t old = rt->python_generation++;
+  rt->sources[0].revision = old;
   free(rt->python_manifest);
   rt->python_manifest = rt->pending_manifest;
   rt->pending_manifest = NULL;
@@ -2037,6 +2119,21 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
   }
   femu_slice_t mtype = jtype->u.str_val;
 
+  if (rt->supervise_sources && femu_slice_eq(mtype, femu_slice_from_cstr("sources:refresh"))) {
+    rt_source_plan(rt);
+    femu_arena_destroy(&arena);
+    return;
+  }
+  if (rt->supervise_sources && rt->hello_received && femu_slice_eq(mtype, femu_slice_from_cstr("sources:published"))) {
+    const femu_json_val_t *id = femu_json_object_get(&root, femu_slice_from_cstr("index"));
+    if (id && id->kind == FEMU_JSON_INT64 && id->u.int64_val >= 0 && (size_t)id->u.int64_val < rt->source_count) {
+      size_t index = (size_t)id->u.int64_val;
+      ++rt->sources[index].revision;
+      fprintf(stderr, "note: functions[%s]: reloaded generation %" PRIu64 "\n", rt->sources[index].name, rt->sources[index].revision);
+    }
+    femu_arena_destroy(&arena);
+    return;
+  }
   if (rt->is_python && femu_slice_eq(mtype, femu_slice_from_cstr("python:refresh"))) {
     rt_python_refresh(rt, &root);
     femu_arena_destroy(&arena);
@@ -2077,9 +2174,15 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
             femu_arena_destroy(&arena);
             return;
           }
+          rt_source_owners(rt, &root, &next_reg);
           if (planning) {
-            if (femu_function_limit(true, next_reg.count)) {
-              rt->srv->refused_function_count = next_reg.count;
+            uint32_t counts[FEMU_FN_CODEBASE_LIMIT] = {0}, largest = 0;
+            for (uint32_t i = 0; i < next_reg.count; ++i) {
+              uint32_t count = ++counts[rt->owner[i]];
+              if (count > largest) largest = count;
+            }
+            if (femu_function_limit(true, largest)) {
+              rt->srv->refused_function_count = largest;
               rt->startup_failed = true;
               snprintf(rt->startup_err, sizeof(rt->startup_err), "too many isolated functions");
               rt_stop_worker(rt);
@@ -2305,7 +2408,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
         fn_db_puts(reply, "{\"error\":{\"code\":503,\"message\":");
         fn_db_put_json_str(reply, (const char *)error->u.str_val.ptr, error->u.str_val.len);
         fn_db_puts(reply, "}}");
-      } else if (reply && femu_function_timer_rows(isolated, rows && rows->kind == FEMU_JSON_ARRAY) &&
+      } else if (reply && femu_function_timer_rows(isolated || rt->supervise_sources, rows && rows->kind == FEMU_JSON_ARRAY) &&
                  femu_json_write(rows, &arena, &text) == FEMU_JSON_OK) {
         fn_db_puts(reply, "{\"codebases\":");
         fn_db_append(reply, (const char *)text.ptr, text.len);
@@ -3336,8 +3439,9 @@ static const femu_fn_def_t *rt_find_http_def(const femu_fn_registry_t *reg,
 /* Every trigger key as the official emulator spells them (`runtime.rs` `trigger_keys`): grouped by
  * region in order of first appearance, in manifest order within a region; `<region>-<name>` for an
  * HTTP or callable function and `<region>-<name>-<generation>` for an event one. The generation
- * counts source reloads, which this runtime does not perform, so it is always 0. */
-static void rt_append_trigger_keys(const femu_fn_registry_t *reg, fn_dynbuf_t *out) {
+ * counts successful source reloads. */
+static void rt_append_trigger_keys(const femu_fn_runtime_t *rt, fn_dynbuf_t *out) {
+  const femu_fn_registry_t *reg = &rt->registry;
   bool first = true;
   for (uint32_t r = 0U; r < reg->count; r++) {
     const char *region = reg->defs[r].region;
@@ -3355,7 +3459,7 @@ static void rt_append_trigger_keys(const femu_fn_registry_t *reg, fn_dynbuf_t *o
       fn_db_puts(out, "-");
       fn_db_puts(out, d->name);
       if (d->kind != FEMU_FN_TRIG_HTTPS && d->kind != FEMU_FN_TRIG_CALLABLE && d->kind != FEMU_FN_TRIG_TASKS) {
-        fn_db_puts(out, "-0");
+        fn_db_printf(out, "-%" PRIu64, rt->sources[rt->owner[i]].revision);
       }
     }
   }
@@ -3634,7 +3738,7 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     fn_db_puts(&sentence, "-");
     fn_db_append(&sentence, (const char *)route_function.ptr, route_function.len);
     fn_db_puts(&sentence, " does not exist, valid functions are: ");
-    rt_append_trigger_keys(&rt->registry, &sentence);
+    rt_append_trigger_keys(rt, &sentence);
     if (sentence.oom) {
       femu_server_send_conn_json(
           rt->srv, client_conn, 500U, "Internal Server Error", "{\"error\":\"OOM\"}", ka);
@@ -6810,7 +6914,8 @@ static void rt_runtime_status_fields(const femu_fn_runtime_t *rt, fn_dynbuf_t *o
       const char *name = rt->registry.defs[i].name;
       bool alive = femu_function_alive(supervisor, rt->started[i], rt->alive[i]);
       if (i != 0U) fn_db_puts(out, ",");
-      fn_db_printf(out, "{\"codebase\":\"default\",\"generation\":0,\"runnerAlive\":%s,\"started\":%s,\"function\":",
+      fn_db_printf(out, "{\"codebase\":\"%s\",\"generation\":%" PRIu64 ",\"runnerAlive\":%s,\"started\":%s,\"function\":",
+                   rt->sources[rt->owner[i]].name, rt->sources[rt->owner[i]].revision,
                    alive ? "true" : "false", rt->started[i] ? "true" : "false");
       fn_db_put_json_str(out, name, strlen(name));
       fn_db_puts(out, ",\"functions\":[");
@@ -6818,10 +6923,20 @@ static void rt_runtime_status_fields(const femu_fn_runtime_t *rt, fn_dynbuf_t *o
       fn_db_puts(out, "]}");
     }
   } else {
-    fn_db_printf(out, "{\"codebase\":\"default\",\"generation\":0,\"runnerAlive\":%s,\"functions\":",
-                 runner_alive ? "true" : "false");
-    rt_ui_status_function_names(&rt->registry, out);
-    fn_db_puts(out, "}");
+    for (size_t j = 0; j < rt->source_count; ++j) {
+      if (j) fn_db_puts(out, ",");
+      fn_db_printf(out, "{\"codebase\":\"%s\",\"generation\":%" PRIu64 ",\"runnerAlive\":%s,\"functions\":[",
+                   rt->sources[j].name, rt->sources[j].revision, runner_alive ? "true" : "false");
+      bool first = true;
+      for (uint32_t i = 0; i < rt->registry.count; ++i) {
+        if (rt->owner[i] != j) continue;
+        if (!first) fn_db_puts(out, ",");
+        first = false;
+        const char *name = rt->registry.defs[i].name;
+        fn_db_put_json_str(out, name, strlen(name));
+      }
+      fn_db_puts(out, "]}");
+    }
   }
   fn_db_puts(out, "],\"ignored\":");
   fn_db_puts(out, rt->registry.ignored_json != NULL ? rt->registry.ignored_json : "[]");
@@ -6842,7 +6957,14 @@ static void rt_log_record(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, bool ui
   const femu_worker_logs_t *logs = &rt->worker_logs;
   uint64_t first_cursor = logs->next_cursor - logs->count;
   const femu_worker_log_record_t *record = femu_worker_logs_at(logs, i);
-  fn_db_puts(out, "{\"codebase\":\"default\"");
+  uint8_t owner = 0;
+  for (uint32_t j = 0; j < rt->registry.count; ++j) {
+    if (femu_slice_eq(record->function, femu_slice_from_cstr(rt->registry.defs[j].name))) {
+      owner = rt->owner[j];
+      break;
+    }
+  }
+  fn_db_printf(out, "{\"codebase\":\"%s\"", rt->sources[owner].name);
   if (ui) {
     fn_db_printf(out, ",\"runner\":\"%" PRIu64 "\",\"cursor\":\"%" PRIu64 "\"", logs->runner, first_cursor + i);
   }
@@ -6952,18 +7074,26 @@ char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt) {
   char fn_host_buf[64];
   const char *fn_host = femu_server_connect_host(rt->srv->bind_hosts.functions, fn_host_buf);
   fn_db_printf(&out, ",\"functionsAddr\":\"%s:%u\"", fn_host, (unsigned)rt->srv->bound_functions_port);
-  fn_db_puts(&out, ",\"codebases\":[{\"codebase\":\"default\",\"declared\":");
-  if (*rt->declared_runtime) fn_db_put_json_str(&out, rt->declared_runtime, strlen(rt->declared_runtime));
-  else fn_db_puts(&out, "null");
-  rt_ui_string(&out, "language", rt->is_python ? "python" : "node");
-  fn_db_puts(&out, "}],\"functions\":[");
+  fn_db_puts(&out, ",\"codebases\":[");
+  for (size_t i = 0; i < rt->source_count; ++i) {
+    if (i) fn_db_puts(&out, ",");
+    fn_db_printf(&out, "{\"codebase\":\"%s\",\"declared\":", rt->sources[i].name);
+    const char *runtime = rt->sources[i].runtime;
+    if (*runtime) fn_db_put_json_str(&out, runtime, strlen(runtime));
+    else fn_db_puts(&out, "null");
+    rt_ui_string(&out, "language", rt->sources[i].python ? "python" : "node");
+    fn_db_puts(&out, "}");
+  }
+  fn_db_puts(&out, "],\"functions\":[");
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
     const femu_fn_def_t *def = &rt->registry.defs[i];
     if (i != 0U) fn_db_puts(&out, ",");
-    fn_db_puts(&out, "{\"codebase\":\"default\",\"runtime\":{\"declared\":");
-    if (*rt->declared_runtime) fn_db_put_json_str(&out, rt->declared_runtime, strlen(rt->declared_runtime));
+    uint8_t owner = rt->owner[i];
+    fn_db_printf(&out, "{\"codebase\":\"%s\",\"runtime\":{\"declared\":", rt->sources[owner].name);
+    const char *runtime = rt->sources[owner].runtime;
+    if (*runtime) fn_db_put_json_str(&out, runtime, strlen(runtime));
     else fn_db_puts(&out, "null");
-    rt_ui_string(&out, "language", rt->is_python ? "python" : "node");
+    rt_ui_string(&out, "language", rt->sources[owner].python ? "python" : "node");
     fn_db_puts(&out, "}");
     rt_ui_string(&out, "name", def->name);
     rt_ui_string(&out, "entryPoint", def->entry_point);
@@ -9485,6 +9615,7 @@ static bool rt_provision_pubsub(femu_fn_runtime_t *rt, char *err_buf, size_t err
 
 femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
                                           const char *functions_dir,
+                                          const struct femu_fn_codebase *codebases, size_t codebase_count,
                                           const char *runtime,
                                           const char *ignore,
                                           const char *runner_script_override,
@@ -9493,8 +9624,12 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
                                           const uint64_t *message_seed,
                                           char *err_buf,
                                           size_t err_cap) {
-  if (!srv || !functions_dir || functions_dir[0] == '\0') return NULL;
+  if (!srv || (codebase_count && !codebases) || !functions_dir || functions_dir[0] == '\0') return NULL;
 
+  if (codebase_count > 1 && manifest_path) {
+    if (err_buf && err_cap) snprintf(err_buf, err_cap, "functions.manifest requires a single selected codebase");
+    return NULL;
+  }
   if (!femu_functions_runtime_supported(runtime)) {
     if (err_buf && err_cap) snprintf(err_buf, err_cap, "unsupported runtime %s", runtime);
     return NULL;
@@ -9537,28 +9672,61 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
     rt->proxies[i].fd = -1;
   }
 
-  if (runtime) snprintf(rt->declared_runtime, sizeof rt->declared_runtime, "%s", runtime);
+
   snprintf(rt->python_ignore, sizeof rt->python_ignore, "%s", ignore && *ignore ? ignore : "[]");
-  rt->is_python = !runner && !runner_script_override && femu_functions_python(rt->functions_dir, runtime);
+  rt->is_python = codebase_count <= 1 && !runner && !runner_script_override && femu_functions_python(rt->functions_dir, runtime);
   if (rt->is_python) {
     char detail[FEMU_FN_STARTUP_ERROR_CAP];
     if (!femu_python_preflight(functions_dir, runtime, &rt->python, detail, sizeof detail)) {
-      if (err_buf && err_cap) snprintf(err_buf, err_cap, "the Functions codebase \"default\": %s", detail);
+      if (err_buf && err_cap) snprintf(err_buf, err_cap, "the Functions codebase \"%s\": %s", codebase_count ? codebases->name : "default", detail);
       free(rt);
       return NULL;
     }
     if (!femu_find_python_runner(rt->runner_script, detail, sizeof detail)) {
-      if (err_buf && err_cap) snprintf(err_buf, err_cap, "the Functions codebase \"default\": %s", detail);
+      if (err_buf && err_cap) snprintf(err_buf, err_cap, "the Functions codebase \"%s\": %s", codebase_count ? codebases->name : "default", detail);
       free(rt);
       return NULL;
     }
-  } else if ((runner == NULL || runner_script_override != NULL) &&
+  } else if ((runner == NULL || runner_script_override != NULL || codebase_count > 1) &&
       !rt_locate_runner_script(runner_script_override, rt->runner_script, sizeof(rt->runner_script))) {
     if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "femu_runner.mjs not found");
     free(rt);
     return NULL;
   }
 
+  const char *script = strrchr(rt->runner_script, '/');
+  rt->supervise_sources = !rt->is_python && (!runner || codebase_count > 1) && script && !strcmp(script + 1, "femu_runner.mjs");
+  if (codebase_count > FEMU_FN_CODEBASE_LIMIT || (codebase_count > 1 && !rt->supervise_sources)) {
+    if (err_buf && err_cap) snprintf(err_buf, err_cap, "multiple codebases require the bundled supervisor");
+    free(rt);
+    return NULL;
+  }
+  rt->source_count = codebase_count ? codebase_count : 1;
+  for (size_t i = 0; i < rt->source_count; ++i) {
+    const femu_fn_codebase_t *base = codebase_count ? &codebases[i] : NULL;
+    const char *source = base ? base->source : functions_dir;
+    const char *declared = base ? base->runtime : runtime;
+    strcpy(rt->sources[i].name, base ? base->name : "default");
+    snprintf(rt->sources[i].runtime, sizeof rt->sources[i].runtime, "%s", declared ? declared : "");
+    if (!realpath(source, rt->sources[i].path) || !femu_functions_runtime_supported(declared)) {
+      if (err_buf && err_cap) snprintf(err_buf, err_cap, "missing source or unsupported runtime for codebase %s", rt->sources[i].name);
+      free(rt);
+      return NULL;
+    }
+    rt->sources[i].python = rt->is_python || (codebase_count > 1 && !runner && femu_functions_python(source, declared));
+    if (rt->sources[i].python && !rt->is_python) {
+      char detail[FEMU_FN_STARTUP_ERROR_CAP] = "Python virtual timers are unavailable";
+      femu_python_env_t env;
+      if (srv->functions_timers_virtual || !femu_python_preflight(source, declared, &env, detail, sizeof detail) ||
+          !femu_find_python_runner(rt->python_script, detail, sizeof detail)) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "the Functions codebase \"%s\": %s", rt->sources[i].name, detail);
+        free(rt);
+        return NULL;
+      }
+    }
+    const char *patterns = base ? base->ignore : ignore;
+    snprintf(rt->sources[i].ignore, sizeof rt->sources[i].ignore, "%s", patterns && *patterns ? patterns : "[]");
+  }
   rt->functions_source = strdup(functions_dir);
   if (rt->functions_source == NULL) {
     free(rt);
@@ -9591,7 +9759,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
     rt->runner_argv[rt->runner_argc] = "--source";
     rt->runner_argv[rt->runner_argc + 1U] = rt->functions_dir;
     rt->runner_argv[rt->runner_argc + 2U] = "--codebase";
-    rt->runner_argv[rt->runner_argc + 3U] = "default";
+    rt->runner_argv[rt->runner_argc + 3U] = rt->sources[0].name;
   }
 
   if (manifest_path != NULL && !rt_read_configured_manifest(manifest_path, &rt->configured_manifest, err_buf, err_cap)) {
@@ -9599,7 +9767,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
     return NULL;
   }
 
-  if (!rt->is_python && !femu_fn_dotenv_load_dir(rt->functions_dir, srv->project_id, &rt->user_env, err_buf, err_cap)) {
+  if (!rt->is_python && !rt->supervise_sources && !femu_fn_dotenv_load_dir(rt->functions_dir, srv->project_id, &rt->user_env, err_buf, err_cap)) {
     femu_fn_runtime_destroy(rt);
     return NULL;
   }

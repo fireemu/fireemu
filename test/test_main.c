@@ -28944,6 +28944,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_rtdb_6.inc"
 #include "test_rtdb_7.inc"
 #include "test_functions_database.inc"
+#include "test_functions_codebases.inc"
 #include "test_rtdb_13.inc"
 #include "test_wiring_1.inc"
 #include "test_strict_storage_6.inc"
@@ -29118,6 +29119,7 @@ void test_functions_python(void);
   X(test_m6_r3_review_regressions) \
   X(test_m6_r4_review_regressions) \
   X(test_functions_database) \
+  X(test_functions_codebases) \
   X(test_functions_python) \
   X(run_pict_functions_triggers_outbox) \
   X(test_m7_functions_domain_and_live_worker_e2e) \

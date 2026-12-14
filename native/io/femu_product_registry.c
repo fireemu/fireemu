@@ -190,6 +190,7 @@ static bool only_select(femu_slice_t item, femu_product_selection_t *selection, 
     only_invalid(diagnostic, service, colon, end);
     return false;
   }
+  if (functions && colon) selection->functions_codebase = femu_slice_from_bytes(colon + 1, (size_t)(end - colon - 1));
   if (functions) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_FUNCTIONS;
   else if (storage) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_STORAGE;
   else if (only_is(service, "auth")) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_AUTH;

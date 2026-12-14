@@ -1,0 +1,11 @@
+Selection	Isolation	Edit
+all	codebase	compatible
+all	function	compatible
+all	codebase	incompatible
+api	function	ignored
+jobs	codebase	compatible
+api	codebase	compatible
+jobs	function	incompatible
+all	codebase	ignored
+api	function	incompatible
+jobs	function	ignored

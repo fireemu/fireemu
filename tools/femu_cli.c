@@ -1009,43 +1009,6 @@ static int cmd_diff_wire(void) {
   return 0;
 }
 
-void discover_firebase_json_functions_dir(char *out_dir, size_t out_cap) {
-  out_dir[0] = '\0';
-  FILE *fp = fopen("firebase.json", "rb");
-  if (!fp) return;
-  char raw[16384];
-  size_t n = fread(raw, 1U, sizeof(raw) - 1U, fp);
-  fclose(fp);
-  raw[n] = '\0';
-
-  femu_arena_t arena;
-  if (!femu_arena_init(&arena, 16384U)) return;
-  femu_json_val_t root;
-  if (femu_json_parse(femu_slice_from_bytes((const uint8_t *)raw, n), &arena, &root) == FEMU_JSON_OK &&
-      root.kind == FEMU_JSON_OBJECT) {
-    const femu_json_val_t *jf = femu_json_object_get(&root, femu_slice_from_cstr("functions"));
-    if (jf) {
-      const femu_json_val_t *src = NULL;
-      if (jf->kind == FEMU_JSON_STRING) {
-        src = jf;
-      } else if (jf->kind == FEMU_JSON_OBJECT) {
-        src = femu_json_object_get(jf, femu_slice_from_cstr("source"));
-      } else if (jf->kind == FEMU_JSON_ARRAY && jf->u.array_val.count > 0U &&
-                 jf->u.array_val.items[0].kind == FEMU_JSON_OBJECT) {
-        src = femu_json_object_get(&jf->u.array_val.items[0], femu_slice_from_cstr("source"));
-      }
-      if (src && src->kind == FEMU_JSON_STRING && src->u.str_val.len > 0U &&
-          src->u.str_val.len < out_cap) {
-        memcpy(out_dir, src->u.str_val.ptr, src->u.str_val.len);
-        out_dir[src->u.str_val.len] = '\0';
-      } else {
-        snprintf(out_dir, out_cap, "functions");
-      }
-    }
-  }
-  femu_arena_destroy(&arena);
-}
-
 /* Reads a configuration document carrying `appCheck` (at most 1 MiB, no NUL byte). `NULL` on any failure. */
 static char *read_appcheck_config(const char *path) {
   FILE *fp = fopen(path, "rb");
@@ -1297,7 +1260,7 @@ static bool apply_up_config(femu_server_config_t *cfg, up_owned_t *o) {
 
 /* Reads the `firebase.json` at `path` and applies it over the configuration (reference `main.rs`
  * `load_project_config` 2702-2780, `config.rs` `apply_firestore` 4172): the `(default)` database's rules file
- * replaces `rules.source`, the default codebase's source replaces `functions.source`, and under the strict profile
+ * replaces `rules.source`, the first selected codebase's source replaces `functions.source`, and under the strict profile
  * every database it declares must have an id production could create (`daemon.rs` 2532). The databases are
  * declared once the services exist (`up_declare_firebase_json`). Flags given on the command line win afterwards.
  * `false` after printing the error. */
@@ -1786,7 +1749,6 @@ static int cmd_up(int argc, char **argv) {
   (void)femu_product_selection_parse(NULL, &selection, NULL, 0U);
   const char *import_dir = NULL, *export_dir = NULL;
   bool export_to_import = false;
-  char auto_fn_dir[512] = {0};
   up_owned_t owned;
   memset(&owned, 0, sizeof(owned));
   char *appcheck_config = NULL;
@@ -1927,6 +1889,7 @@ static int cmd_up(int argc, char **argv) {
     } else if ((strcmp(argv[i], "--functions") == 0 || strcmp(argv[i], "--functions-dir") == 0) &&
                i + 1 < argc) {
       cfg.functions_dir = argv[++i];
+      cfg.functions_runtime = cfg.functions_ignore = NULL;
     } else if (!strcmp(argv[i], "--inspect-functions")) {
       if (i + 1 < argc && argv[i + 1][0] != '-') ++i;
     } else if (!strcmp(argv[i], "--write-missing-indexes") || !strncmp(argv[i], "--write-missing-indexes=", 24)) {
@@ -2088,10 +2051,30 @@ static int cmd_up(int argc, char **argv) {
    * directory still gives the Functions source, as it did before this build read `firebase.json` itself. A named one
    * is read whole (`apply_up_firebase_json`) and stands alone. */
   if (cfg.functions_dir == NULL && !owned.has_firebase_json && !owned.no_config_discovery && functions_selected) {
-    discover_firebase_json_functions_dir(auto_fn_dir, sizeof(auto_fn_dir));
-    if (auto_fn_dir[0] != '\0') {
-      cfg.functions_dir = auto_fn_dir;
+    char error[512];
+    if (!access("firebase.json", F_OK) &&
+        !femu_firebase_json_load("firebase.json", &owned.firebase_json, NULL, NULL, error, sizeof error)) {
+      fprintf(stderr, "error: %s\n", error);
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 1;
     }
+  }
+  if (functions_selected && owned.firebase_json.has_functions &&
+      (!cfg.functions_dir || cfg.functions_dir == owned.firebase_json.functions_source)) {
+    char error[512];
+    if (!femu_firebase_select_functions(&owned.firebase_json, selection.functions_codebase,
+                                        &cfg.codebases, &cfg.codebase_count, error, sizeof error) ||
+        (cfg.codebase_count > 1 && inspect_port)) {
+      fprintf(stderr, "error: %s\n", cfg.codebase_count > 1 && inspect_port
+              ? "multiple Functions codebases require a dynamic debugger port" : error);
+      free(appcheck_config);
+      up_owned_free(&owned);
+      return 1;
+    }
+    cfg.functions_dir = cfg.codebase_count ? cfg.codebases->source : NULL;
+    cfg.functions_runtime = cfg.codebases->runtime;
+    cfg.functions_ignore = cfg.codebases->ignore;
   }
   if (!functions_selected) {
     cfg.functions_dir = NULL;

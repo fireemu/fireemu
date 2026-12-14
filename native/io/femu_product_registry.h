@@ -51,6 +51,7 @@ typedef struct {
   bool given; /* `--only` was passed */
   bool named[FEMU_PRODUCT_COUNT];
   bool hosting;
+  femu_slice_t functions_codebase;
   unsigned appcheck_targets; /* Selected shared products, Functions, and App Check. */
 } femu_product_selection_t;
 

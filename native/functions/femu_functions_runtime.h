@@ -26,6 +26,7 @@ void femu_fn_database_publish(void *ctx, femu_slice_t ns, const femu_rtdb_path_t
 /* Create and cold-start the supervised Functions worker, waiting for its `hello` manifest. */
 femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
                                           const char *functions_dir,
+                                          const struct femu_fn_codebase *codebases, size_t codebase_count,
                                           const char *runtime,
                                           const char *ignore,
                                           const char *runner_script_override,

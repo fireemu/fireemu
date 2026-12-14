@@ -1,0 +1,3 @@
+Selection: all, api, jobs
+Isolation: codebase, function
+Edit: compatible, incompatible, ignored
