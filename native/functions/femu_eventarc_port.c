@@ -561,7 +561,8 @@ static femu_product_verdict_t ea_on_request(femu_server_t *srv, void *raw_ctx, f
     femu_ea_buf_puts(&b, "{\"error\":");
     femu_ea_buf_put_json_str(&b, err, strlen(err));
     femu_ea_buf_putc(&b, '}');
-    femu_product_verdict_t v = reply_simple(srv, conn, req, 400U, "application/json",
+    uint16_t err_status = (strcmp(err, "out of memory") == 0) ? 500U : 400U;
+    femu_product_verdict_t v = reply_simple(srv, conn, req, err_status, "application/json",
                                             b.buf ? b.buf : "{\"error\":\"error\"}",
                                             b.buf ? b.len : 17U, NULL, NULL, false, origin);
     femu_ea_buf_free(&b);

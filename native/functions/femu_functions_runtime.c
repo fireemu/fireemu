@@ -7547,7 +7547,7 @@ bool femu_fn_ui_alert(femu_fn_runtime_t *rt, femu_slice_t type, femu_slice_t app
       return false;
     }
     size_t rb = 0U;
-    if (!rt_eventarc_record_bytes(def->name, FEMU_FN_ALERT_EVENT, alert_et_len, "ui-alert",
+    if (!rt_eventarc_record_bytes(def->name, FEMU_FN_ALERT_EVENT, alert_et_len, "google",
                                   event.len, 0U, &rb) ||
         ea_records >= FEMU_EA_OUTBOX_MAX_RECORDS || ea_bytes >= FEMU_EA_OUTBOX_MAX_BYTES ||
         rb > FEMU_EA_OUTBOX_MAX_BYTES - ea_bytes) {

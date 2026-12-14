@@ -611,14 +611,25 @@ bool femu_ea_registry_register_parsed(femu_ea_registry_t *reg, const char *proje
   return true;
 }
 
-static bool ea_json_eq_str(const char *a, const char *b) {
+static bool ea_json_eq_str(const char *a, const char *b, bool *oom) {
+  if (oom) *oom = false;
   if (strcmp(a, b) == 0) return true;
   femu_arena_t ar;
-  if (!femu_arena_init(&ar, 4096U)) return false;
+  if (!femu_arena_init(&ar, 4096U)) {
+    if (oom) *oom = true;
+    return false;
+  }
   femu_json_val_t va, vb;
-  bool eq = (femu_json_parse_preserve_number_kinds(femu_slice_from_cstr(a), &ar, &va) == FEMU_JSON_OK &&
-             femu_json_parse_preserve_number_kinds(femu_slice_from_cstr(b), &ar, &vb) == FEMU_JSON_OK &&
-             femu_json_value_eq(&va, &vb));
+  femu_json_err_t ea = femu_json_parse_preserve_number_kinds(femu_slice_from_cstr(a), &ar, &va);
+  femu_json_err_t eb = (ea == FEMU_JSON_OK)
+                           ? femu_json_parse_preserve_number_kinds(femu_slice_from_cstr(b), &ar, &vb)
+                           : FEMU_JSON_ERR_SYNTAX;
+  if (ea == FEMU_JSON_ERR_OOM || eb == FEMU_JSON_ERR_OOM) {
+    if (oom) *oom = true;
+    femu_arena_destroy(&ar);
+    return false;
+  }
+  bool eq = (ea == FEMU_JSON_OK && eb == FEMU_JSON_OK && femu_json_value_eq(&va, &vb));
   femu_arena_destroy(&ar);
   return eq;
 }
@@ -629,15 +640,20 @@ bool femu_ea_registry_remove_parsed(femu_ea_registry_t *reg, const char *project
     femu_ea_reg_entry_t *e = &reg->entries[i];
     if (strcmp(e->match_key, parsed->match_key) == 0 &&
         strcmp(e->project_id, project) == 0 &&
-        strcmp(e->trigger_name, trigger) == 0 &&
-        ea_json_eq_str(e->event_trigger_json, parsed->event_trigger_json)) {
-      reg->retained_bytes -= e->retained_bytes;
-      ea_entry_free(e);
-      if (i + 1U < reg->count) {
-        memmove(&reg->entries[i], &reg->entries[i + 1U], (reg->count - i - 1U) * sizeof(*e));
+        strcmp(e->trigger_name, trigger) == 0) {
+      bool oom = false;
+      if (ea_json_eq_str(e->event_trigger_json, parsed->event_trigger_json, &oom)) {
+        reg->retained_bytes -= e->retained_bytes;
+        ea_entry_free(e);
+        if (i + 1U < reg->count) {
+          memmove(&reg->entries[i], &reg->entries[i + 1U], (reg->count - i - 1U) * sizeof(*e));
+        }
+        reg->count--;
+        return true;
       }
-      reg->count--;
-      return true;
+      if (oom) {
+        return ea_set_err(err, err_cap, "out of memory");
+      }
     }
   }
   snprintf(err, err_cap, "Unable to delete function trigger %s", trigger);
