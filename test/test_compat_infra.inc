@@ -228,8 +228,8 @@ static const ci_refusal_t k_ci_refusals[] = {
     {"{\"schemaVersion\":1,\"daemon\":{\"clockStart\":5}}", "daemon.clockStart must be an RFC 3339 time string"},
     {"{\"schemaVersion\":1,\"daemon\":{\"clockStart\":\"yesterday\"}}",
      "daemon.clockStart: invalid RFC 3339 timestamp at byte 0"},
-    {"{\"schemaVersion\":1,\"daemon\":{\"eventarcPort\":0}}",
-     "daemon.eventarcPort: femu_cli has no Eventarc emulator (unsupported)"},
+    {"{\"schemaVersion\":1,\"daemon\":{\"eventarcPort\":65536}}",
+     "daemon.eventarcPort must be at most 65535"},
     /* The scheduler checks catchUp, clock and maxCatchUpRuns in that order, regardless of key order. */
     {"{\"schemaVersion\":1,\"scheduler\":{\"maxCatchUpRuns\":0,\"clock\":\"wall\",\"catchUp\":false}}",
      "scheduler.catchUp must be one of all, latest, none"},

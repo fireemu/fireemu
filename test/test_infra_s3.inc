@@ -637,6 +637,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_selection(void) {
   femu_product_port_request_init(&requests[FEMU_PRODUCT_DATABASE], FEMU_PRODUCT_DATABASE);
   femu_product_port_request_init(&requests[FEMU_PRODUCT_PUBSUB], FEMU_PRODUCT_PUBSUB);
   femu_product_port_request_init(&requests[FEMU_PRODUCT_TASKS], FEMU_PRODUCT_TASKS);
+  femu_product_port_request_init(&requests[FEMU_PRODUCT_EVENTARC], FEMU_PRODUCT_EVENTARC);
   femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], true, 4321U);
   femu_product_ports_apply(&cfg, &none, requests);
   CHECK(cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled && cfg.product_ports[FEMU_PRODUCT_DATABASE].port == 4321U);
@@ -668,6 +669,7 @@ static void s3_config(femu_server_config_t *cfg, bool database, bool pubsub) {
   femu_product_port_request_init(&requests[FEMU_PRODUCT_DATABASE], FEMU_PRODUCT_DATABASE);
   femu_product_port_request_init(&requests[FEMU_PRODUCT_PUBSUB], FEMU_PRODUCT_PUBSUB);
   femu_product_port_request_init(&requests[FEMU_PRODUCT_TASKS], FEMU_PRODUCT_TASKS);
+  femu_product_port_request_init(&requests[FEMU_PRODUCT_EVENTARC], FEMU_PRODUCT_EVENTARC);
   if (database) femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], true, 0U);
   if (pubsub) femu_product_port_request_set(&requests[FEMU_PRODUCT_PUBSUB], true, 0U);
   femu_product_ports_apply(cfg, &sel, requests);
