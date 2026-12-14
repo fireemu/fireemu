@@ -627,6 +627,17 @@ typedef enum {
   FEMU_AUTH_MINT_OOM = 3,
 } femu_auth_mint_err_t;
 
+/* Auth Emulator IdP login widget pages (`GET /emulator/auth/handler` and `GET /emulator/auth/iframe`). */
+bool femu_auth_widget_handle(const femu_services_t *svc,
+                             femu_slice_t method,
+                             femu_slice_t path_raw,
+                             femu_slice_t query_raw,
+                             femu_arena_t *arena,
+                             uint16_t *out_status,
+                             const char **out_reason,
+                             const char **out_content_type,
+                             femu_slice_t *out_body);
+
 /* Privileged Emulator UI helper: mints an ID token for an existing Auth user in `store` (`api.rs:250`). */
 femu_auth_mint_err_t femu_auth_mint_id_token(femu_services_t *svc,
                                              const femu_cow_btree_t *store,

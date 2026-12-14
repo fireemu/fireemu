@@ -2831,6 +2831,7 @@ static bool read_pubsub(cfg_ctx_t *c, const femu_json_val_t *root) {
     if (mode == 2U) return cfg_fail(c, "pubsub.restNegativeCache must be \"off\" or \"production\"");
     if (mode == 1U && !strict) return cfg_fail(c, "pubsub.restNegativeCache \"production\" requires the strict profile");
     cfg->pubsub_rest_negative_cache_production = mode == 1U;
+    p->pubsub_rest_negative_cache = mode == 1U;
   }
   v = member(ps, "projectNumbers");
   if (v != NULL) {

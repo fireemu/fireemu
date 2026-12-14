@@ -4368,7 +4368,29 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
         handle_storage_port_http1(srv, c, &dispatched);
     } else if (control_route && femu_slice_eq(req.method, femu_slice_from_cstr("OPTIONS"))) {
       /* A preflight of the control port's own routes is answered before any of them (reference `server.rs`). */
-      send_cors_preflight(srv, c, &req, false);
+      if (femu_rc_is_client_preflight(srv, &req)) {
+        femu_http_header_t h[6];
+        size_t hn = 0U;
+        femu_slice_t origin = request_origin(&req);
+        h[hn++] = (femu_http_header_t){femu_slice_from_cstr("Access-Control-Allow-Origin"),
+                                       origin.len > 0U ? origin : femu_slice_from_cstr("*")};
+        h[hn++] = (femu_http_header_t){femu_slice_from_cstr("Access-Control-Allow-Methods"),
+                                       femu_slice_from_cstr("DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT")};
+        femu_slice_t requested = femu_slice_from_cstr("authorization, content-type, x-firebase-appcheck");
+        for (size_t i = 0U; i < req.header_count; i++) {
+          if (hdr_name_ieq(req.headers[i].name, "access-control-request-headers")) {
+            requested = req.headers[i].value;
+            break;
+          }
+        }
+        h[hn++] = (femu_http_header_t){femu_slice_from_cstr("Access-Control-Allow-Headers"), requested};
+        h[hn++] = (femu_http_header_t){femu_slice_from_cstr("Access-Control-Max-Age"), femu_slice_from_cstr("3600")};
+        h[hn++] = (femu_http_header_t){femu_slice_from_cstr("Vary"),
+                                       femu_slice_from_cstr("origin, referer, x-origin")};
+        send_http1_slice(srv, c, 200U, "OK", NULL, h, hn, femu_slice_from_bytes(NULL, 0U), req.keep_alive);
+      } else {
+        send_cors_preflight(srv, c, &req, false);
+      }
     } else if (c->is_control && serve_appcheck_route(srv, c, &req)) {
       /* App Check exchange, JWKS or debug-token management, served before the control API */
     } else if (control_route && femu_rc_dispatch(srv, &req, request_token_matches(srv, &req), false, &rc)) {
@@ -4380,6 +4402,19 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
         send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", req.keep_alive);
     } else if (control_route) {
       handle_control_http1(srv, c, &req);
+    } else if (!srv->auth_disabled &&
+               (femu_slice_eq(req.path_raw, femu_slice_from_cstr("/emulator/auth/handler")) ||
+                femu_slice_eq(req.path_raw, femu_slice_from_cstr("/emulator/auth/iframe")))) {
+      uint16_t wst = 500U;
+      const char *wreason = "Internal Server Error";
+      const char *wct = "application/json; charset=utf-8";
+      femu_slice_t wbody = femu_slice_from_bytes(NULL, 0U);
+      (void)femu_auth_widget_handle(&srv->services, req.method, req.path_raw, req.query_raw,
+                                    &srv->scratch_arena, &wst, &wreason, &wct, &wbody);
+      femu_http_header_t wh[FEMU_CORS_MAX_HEADERS + 1U];
+      size_t whn = with_cors_headers(wh, request_origin(&req));
+      wh[whn++] = (femu_http_header_t){femu_slice_from_cstr("Cache-Control"), femu_slice_from_cstr("no-store")};
+      send_http1_slice(srv, c, wst, wreason, wct, wh, whn, wbody, req.keep_alive);
     } else if (c->is_control && srv->require_control_auth && req.path_raw.len >= 10U &&
                memcmp(req.path_raw.ptr, "/emulator/", 10U) == 0 &&
                !enforce_admission_or_reply(srv, c, &req, true, true)) {

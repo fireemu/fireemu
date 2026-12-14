@@ -729,10 +729,10 @@ static void file_response(request *r, int fd, const char *path, int status, bool
   struct tm date = {0};
   bool parsed = strptime(since, "%a, %d %b %Y %H:%M:%S GMT", &date) != NULL;
   const char *requested = strict(r) && status == 200 ? header(r->arena, r->req, "range") : "";
-  bool gzip = strict(r) && !r->head && len <= 32U * 1024U * 1024U && accepts_gzip(r);
+  bool gzip = strict(r) && len <= 32U * 1024U * 1024U && accepts_gzip(r);
   /* Content digests require the entire representation. Stream the digest when the body is not buffered. */
   char *data = NULL;
-  if (!r->head && (gzip || (!*requested && len <= 32U * 1024U * 1024U))) {
+  if (gzip || (!r->head && !*requested && len <= 32U * 1024U * 1024U)) {
     data = femu_arena_alloc(r->arena, len + 1);
     size_t used = 0;
     while (data && used < len) {
@@ -854,6 +854,76 @@ static const char *cookie(request *r, const char *name) {
   return "";
 }
 
+typedef struct {
+  double q;
+  size_t idx;
+  const char *tag;
+  size_t len;
+} hosting_lang_t;
+
+static size_t parse_accept_languages(const char *hdr, hosting_lang_t *out, size_t max_out) {
+  size_t count = 0U;
+  size_t idx = 0U;
+  const char *p = hdr;
+  while (*p && count < max_out) {
+    size_t n = strcspn(p, ",");
+    const char *end = p + n;
+    const char *semi = memchr(p, ';', n);
+    const char *ts = p;
+    const char *te = semi ? semi : end;
+    while (ts < te && (*ts == ' ' || *ts == '\t')) ts++;
+    while (te > ts && (te[-1] == ' ' || te[-1] == '\t')) te--;
+    const char *dash = memchr(ts, '-', (size_t)(te - ts));
+    size_t tlen = dash ? (size_t)(dash - ts) : (size_t)(te - ts);
+    if (tlen > 0U && !(tlen == 1U && ts[0] == '*')) {
+      double q = 1.0;
+      bool valid = true;
+      const char *param = semi;
+      while (param && param < end) {
+        param++;
+        while (param < end && (*param == ' ' || *param == '\t')) param++;
+        const char *next = memchr(param, ';', (size_t)(end - param));
+        const char *pe = next ? next : end;
+        if ((size_t)(pe - param) >= 2U && param[0] == 'q' && param[1] == '=') {
+          const char *qs = param + 2;
+          while (qs < pe && (*qs == ' ' || *qs == '\t')) qs++;
+          char qbuf[32];
+          size_t qlen = (size_t)(pe - qs);
+          while (qlen > 0U && (qs[qlen - 1U] == ' ' || qs[qlen - 1U] == '\t')) qlen--;
+          if (qlen == 0U || qlen >= sizeof(qbuf)) {
+            valid = false;
+          } else {
+            memcpy(qbuf, qs, qlen);
+            qbuf[qlen] = '\0';
+            char *qe = NULL;
+            q = strtod(qbuf, &qe);
+            if (!qe || *qe != '\0' || !(q > 0.0 && q <= 1.0)) valid = false;
+          }
+          break;
+        }
+        param = next;
+      }
+      if (valid) {
+        out[count++] = (hosting_lang_t){q, idx, ts, tlen};
+      }
+    }
+    idx++;
+    p = end;
+    if (*p) p++;
+  }
+  /* Insertion sort descending by q, ties preserve header order. */
+  for (size_t i = 1U; i < count; i++) {
+    hosting_lang_t cur = out[i];
+    size_t j = i;
+    while (j > 0U && (out[j - 1U].q < cur.q || (out[j - 1U].q == cur.q && out[j - 1U].idx > cur.idx))) {
+      out[j] = out[j - 1U];
+      j--;
+    }
+    out[j] = cur;
+  }
+  return count;
+}
+
 static int localized(request *r, const char *path) {
   const char *root = str(r->arena, get(get(r->site->config, "i18n"), "root"));
   if (root && *root) {
@@ -863,21 +933,36 @@ static int localized(request *r, const char *path) {
     const char *country = cookie(r, "firebase-country-override");
     if (!*country) country = header(r->arena, r->req, "x-country-code");
     char candidate[8192];
+    hosting_lang_t langs[64];
+    size_t lang_count = override ? 0U : parse_accept_languages(languages, langs, 64U);
     for (int pass = *country ? 0 : 1; pass < 2; pass++) {
-      const char *p = languages;
-      while (*p) {
-        size_t n = strcspn(p, ",");
-        size_t len = override ? n : strcspn(p, ",-");
-        for (int k = 0; len && k <= pass; k++) {
-          int size = snprintf(candidate, sizeof(candidate), "/%s/%.*s%s%s%s", root, (int)len, p,
-                              k ? "" : "_", pass ? (k ? "" : "ALL") : country, path);
-          if ((size_t)size < sizeof(candidate)) {
-            int fd = asset(r->arena, r->site, candidate);
-            if (fd >= 0) return fd;
+      if (override) {
+        const char *p = languages;
+        while (*p) {
+          size_t len = strcspn(p, ",");
+          for (int k = 0; len && k <= pass; k++) {
+            int size = snprintf(candidate, sizeof(candidate), "/%s/%.*s%s%s%s", root, (int)len, p,
+                                k ? "" : "_", pass ? (k ? "" : "ALL") : country, path);
+            if ((size_t)size < sizeof(candidate)) {
+              int fd = asset(r->arena, r->site, candidate);
+              if (fd >= 0) return fd;
+            }
+          }
+          p += len;
+          if (*p) p++;
+        }
+      } else {
+        for (size_t li = 0U; li < lang_count; li++) {
+          for (int k = 0; k <= pass; k++) {
+            int size = snprintf(candidate, sizeof(candidate), "/%s/%.*s%s%s%s", root,
+                                (int)langs[li].len, langs[li].tag,
+                                k ? "" : "_", pass ? (k ? "" : "ALL") : country, path);
+            if ((size_t)size < sizeof(candidate)) {
+              int fd = asset(r->arena, r->site, candidate);
+              if (fd >= 0) return fd;
+            }
           }
         }
-        p += n;
-        if (*p) p++;
       }
       if (!pass && (size_t)snprintf(candidate, sizeof(candidate), "/%s/ALL_%s%s", root, country, path) < sizeof(candidate)) {
         int fd = asset(r->arena, r->site, candidate);
@@ -1029,10 +1114,16 @@ static void forward(request *r, const json *rule) {
 static void generated(request *r, const char *type, const char *body) {
   if (!strict(r)) return message(r, 200, type, body);
   fields f = {0};
-  char tag[67];
+  char tag[67], modified[64];
   digest_tag(body, strlen(body), true, tag);
   set(&f, "Content-Type", type);
   set(&f, "ETag", tag);
+  static time_t started = 0;
+  if (started == 0) started = time(NULL);
+  struct tm tm;
+  if (gmtime_r(&started, &tm) && strftime(modified, sizeof(modified), "%a, %d %b %Y %H:%M:%S GMT", &tm)) {
+    set(&f, "Last-Modified", modified);
+  }
   if (r->srv->services.profile.production_exact) set(&f, "Cache-Control", "max-age=3600");
   respond(r, 200, &f, body, strlen(body), false);
 }
@@ -1099,6 +1190,114 @@ static void missing(request *r) {
   message(r, 404, "text/html; charset=utf-8", body);
 }
 
+static bool is_plain_host(const char *host) {
+  if (!host || !*host) return false;
+  for (const unsigned char *p = (const unsigned char *)host; *p; p++) {
+    if (*p <= 0x20U || *p == 0x7FU || *p == '/' || *p == '\\' || *p == '@' || *p == '?' || *p == '#' || *p == '%') {
+      return false;
+    }
+  }
+  return true;
+}
+
+static int hosting_hex(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static bool seg_is_dot(const char *seg, size_t len, int *out_dots) {
+  char dec[4];
+  size_t di = 0U;
+  for (size_t i = 0U; i < len; i++) {
+    if (di >= 3U) return false;
+    if (seg[i] == '%' && i + 2U < len) {
+      int hi = hosting_hex(seg[i + 1U]), lo = hosting_hex(seg[i + 2U]);
+      if (hi < 0 || lo < 0) return false;
+      dec[di++] = (char)((hi << 4) | lo);
+      i += 2U;
+    } else {
+      dec[di++] = seg[i];
+    }
+  }
+  if (di == 1U && dec[0] == '.') { *out_dots = 1; return true; }
+  if (di == 2U && dec[0] == '.' && dec[1] == '.') { *out_dots = 2; return true; }
+  return false;
+}
+
+static char *dot_segment_target(femu_arena_t *a, const char *path) {
+  size_t plen = strlen(path);
+  for (size_t i = 0U; i < plen; i++) {
+    unsigned char c = (unsigned char)path[i];
+    if (c < 0x20U || c == 0x7FU || c == ' ') return NULL;
+  }
+  char *slashed = femu_arena_alloc(a, plen + 1U);
+  if (!slashed) return NULL;
+  for (size_t i = 0U; i < plen; i++) slashed[i] = (path[i] == '\\') ? '/' : path[i];
+  slashed[plen] = '\0';
+
+  const char *start = (slashed[0] == '/') ? slashed + 1 : slashed;
+  size_t seg_cap = 16U, seg_cnt = 0U;
+  const char **sptr = femu_arena_alloc(a, (plen + 2U) * sizeof(*sptr));
+  size_t *slen = femu_arena_alloc(a, (plen + 2U) * sizeof(*slen));
+  if (!sptr || !slen) return NULL;
+  (void)seg_cap;
+  bool has_dot = false;
+  const char *p = start;
+  for (;;) {
+    const char *sl = strchr(p, '/');
+    size_t l = sl ? (size_t)(sl - p) : strlen(p);
+    int dots = 0;
+    if (seg_is_dot(p, l, &dots)) has_dot = true;
+    sptr[seg_cnt] = p;
+    slen[seg_cnt] = l;
+    seg_cnt++;
+    if (!sl) break;
+    p = sl + 1;
+  }
+  if (!has_dot) return NULL;
+
+  const char **kept = femu_arena_alloc(a, (seg_cnt + 2U) * sizeof(*kept));
+  size_t *klen = femu_arena_alloc(a, (seg_cnt + 2U) * sizeof(*klen));
+  if (!kept || !klen) return NULL;
+  size_t kcnt = 0U;
+  for (size_t i = 0U; i < seg_cnt; i++) {
+    bool last = (i + 1U == seg_cnt);
+    int dots = 0;
+    if (seg_is_dot(sptr[i], slen[i], &dots)) {
+      if (dots == 2 && kcnt > 0U) kcnt--;
+      if (last) { kept[kcnt] = ""; klen[kcnt] = 0U; kcnt++; }
+    } else {
+      kept[kcnt] = sptr[i];
+      klen[kcnt] = slen[i];
+      kcnt++;
+    }
+  }
+  size_t total = 1U;
+  for (size_t i = 0U; i < kcnt; i++) total += klen[i] + (i > 0U ? 1U : 0U);
+  char *out = femu_arena_alloc(a, total + 1U);
+  if (!out) return NULL;
+  size_t wi = 0U;
+  out[wi++] = '/';
+  for (size_t i = 0U; i < kcnt; i++) {
+    if (i > 0U) out[wi++] = '/';
+    for (size_t j = 0U; j < klen[i]; j++) {
+      if (kept[i][j] == '%' && j + 2U < klen[i] && hosting_hex(kept[i][j + 1U]) >= 0 && hosting_hex(kept[i][j + 2U]) >= 0) {
+        static const char kHex[] = "0123456789ABCDEF";
+        out[wi++] = '%';
+        out[wi++] = kHex[hosting_hex(kept[i][j + 1U])];
+        out[wi++] = kHex[hosting_hex(kept[i][j + 2U])];
+        j += 2U;
+      } else {
+        out[wi++] = kept[i][j];
+      }
+    }
+  }
+  out[wi] = '\0';
+  return out;
+}
+
 void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
   femu_arena_t *a = &srv->scratch_arena;
   request state = {srv, c, req, &srv->hosting->sites[c->hosting_slot-1], a, copy(a, req->path_raw),
@@ -1108,6 +1307,21 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
   const char *decoded = r->path ? decode(a, r->path) : NULL;
   if (!decoded || !r->query || !femu_utf8_validate((const uint8_t *)decoded, strlen(decoded)))
     return message(r, 400, NULL, "Malformed URL");
+  if (strict(r)) {
+    char *dot_target = dot_segment_target(a, r->path);
+    if (dot_target) {
+      const char *host = header(a, req, "host");
+      if (!is_plain_host(host)) return message(r, 400, NULL, "Malformed URL");
+      size_t loc_cap = strlen(host) + strlen(dot_target) + strlen(r->query) + 16U;
+      char *loc = femu_arena_alloc(a, loc_cap);
+      if (!loc) return message(r, 500, NULL, "");
+      if (r->query[0] != '\0') snprintf(loc, loc_cap, "http://%s%s?%s", host, dot_target, r->query);
+      else snprintf(loc, loc_cap, "http://%s%s", host, dot_target);
+      fields f = {0};
+      set(&f, "Location", loc);
+      return respond(r, 302, &f, "", 0U, false);
+    }
+  }
   bool init_json = !strcmp(r->path, "/__/firebase/init.json");
   bool init_js = !strcmp(r->path, "/__/firebase/init.js");
   if (!strict(r) && (init_json || init_js)) return init(r, init_js);

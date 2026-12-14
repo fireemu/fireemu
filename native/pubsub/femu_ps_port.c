@@ -32,6 +32,17 @@ typedef struct {
 typedef struct grpc_pull grpc_pull_t;
 
 typedef struct {
+  femu_conn_ref_t conn;
+  char *key; /* "project\0id" */
+  size_t key_len;
+  int64_t armed_at_ns;
+  bool is_success; /* true = recent GET 200 exemption, false = armed 404 */
+} ps_neg_entry_t;
+
+#define PS_NEG_TTL_NS 10350000000LL /* 10,350 ms matching Rust RECORDED_TTL */
+#define PS_NEG_MAX_ENTRIES 4096U
+
+typedef struct {
   femu_ps_service_t svc;
   held_pull_t **held;
   size_t held_count, held_cap;
@@ -42,6 +53,8 @@ typedef struct {
   bool delivery_stale; /* a request may have changed what the streams and push subscriptions can deliver */
   uint64_t next_delivery_poll_ms;
   femu_ps_pusher_t *pusher;
+  ps_neg_entry_t *neg;
+  size_t neg_count, neg_cap;
 } ps_port_t;
 
 /* A gRPC Pull, served as a stream so a strict one can wait (`pull_unary`, lib.rs:1101). */
@@ -118,6 +131,8 @@ static void ps_destroy(void *ctx) {
   /* Every stream has ended (`on_end`) before the port goes: the server closes its connections first. */
   for (size_t i = 0U; i < port->pull_count; i++) port->pulls[i]->port = NULL;
   free(port->pulls);
+  for (size_t i = 0U; i < port->neg_count; i++) free(port->neg[i].key);
+  free(port->neg);
   free(port->unary_message);
   femu_ps_pusher_free(port->pusher);
   femu_ps_service_destroy(&port->svc);
@@ -301,6 +316,8 @@ static ps_port_t *port_of(femu_server_t *srv) {
 
 /* The `grpc-message` the server sends is a C string: the reply's message up to its first NUL. */
 static const char *keep_message(ps_port_t *port, const femu_ps_buf_t *message) {
+  for (size_t i = 0U; i < port->neg_count; i++) free(port->neg[i].key);
+  free(port->neg);
   free(port->unary_message);
   port->unary_message = (char *)malloc(message->len + 1U);
   if (port->unary_message == NULL) return "out of memory";
@@ -573,9 +590,111 @@ static void stream_end_state(femu_server_t *srv, void *state, bool cancelled) {
   femu_ps_stream_free((femu_ps_stream_t *)state);
 }
 
+static bool ps_neg_parse_sub_path(femu_slice_t path, femu_slice_t query, femu_slice_t *out_proj, femu_slice_t *out_id) {
+  if (query.len > 0U || path.len < 27U || memcmp(path.ptr, "/v1/projects/", 13U) != 0) return false;
+  const uint8_t *p = path.ptr + 13U;
+  const uint8_t *end = path.ptr + path.len;
+  const uint8_t *sl = memchr(p, '/', (size_t)(end - p));
+  if (!sl || sl == p) return false;
+  femu_slice_t proj = femu_slice_from_bytes(p, (size_t)(sl - p));
+  p = sl + 1;
+  if ((size_t)(end - p) <= 14U || memcmp(p, "subscriptions/", 14U) != 0) return false;
+  p += 14U;
+  size_t id_len = (size_t)(end - p);
+  if (id_len == 0U || memchr(p, '/', id_len) != NULL || memchr(p, ':', id_len) != NULL) return false;
+  *out_proj = proj;
+  *out_id = femu_slice_from_bytes(p, id_len);
+  return true;
+}
+
+static void ps_neg_prune(ps_port_t *port, int64_t now_ns) {
+  size_t wi = 0U;
+  for (size_t i = 0U; i < port->neg_count; i++) {
+    if (now_ns - port->neg[i].armed_at_ns < PS_NEG_TTL_NS && now_ns >= port->neg[i].armed_at_ns) {
+      port->neg[wi++] = port->neg[i];
+    } else {
+      free(port->neg[i].key);
+    }
+  }
+  port->neg_count = wi;
+}
+
+static ps_neg_entry_t *ps_neg_find(ps_port_t *port, femu_conn_ref_t conn, const char *key, size_t klen,
+                                   bool is_success, int64_t now_ns) {
+  for (size_t i = 0U; i < port->neg_count; i++) {
+    ps_neg_entry_t *e = &port->neg[i];
+    if (e->is_success == is_success && same_conn(e->conn, conn) &&
+        e->key_len == klen && memcmp(e->key, key, klen) == 0) {
+      if (now_ns >= e->armed_at_ns && now_ns - e->armed_at_ns < PS_NEG_TTL_NS) return e;
+    }
+  }
+  return NULL;
+}
+
+static void ps_neg_put(ps_port_t *port, femu_conn_ref_t conn, const char *key, size_t klen,
+                       bool is_success, int64_t now_ns) {
+  ps_neg_prune(port, now_ns);
+  for (size_t i = 0U; i < port->neg_count; i++) {
+    ps_neg_entry_t *e = &port->neg[i];
+    if (e->is_success == is_success && same_conn(e->conn, conn) &&
+        e->key_len == klen && memcmp(e->key, key, klen) == 0) {
+      e->armed_at_ns = now_ns;
+      return;
+    }
+  }
+  if (port->neg_count >= PS_NEG_MAX_ENTRIES) {
+    free(port->neg[0].key);
+    memmove(&port->neg[0], &port->neg[1], (port->neg_count - 1U) * sizeof(*port->neg));
+    port->neg_count--;
+  }
+  if (port->neg_count == port->neg_cap) {
+    size_t ncap = port->neg_cap ? port->neg_cap * 2U : 16U;
+    if (ncap > PS_NEG_MAX_ENTRIES) ncap = PS_NEG_MAX_ENTRIES;
+    ps_neg_entry_t *nb = realloc(port->neg, ncap * sizeof(*nb));
+    if (!nb) return;
+    port->neg = nb;
+    port->neg_cap = ncap;
+  }
+  char *kcopy = malloc(klen);
+  if (!kcopy) return;
+  memcpy(kcopy, key, klen);
+  port->neg[port->neg_count++] = (ps_neg_entry_t){conn, kcopy, klen, now_ns, is_success};
+}
+
 static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_conn_ref_t conn,
                                             const femu_http1_req_t *req) {
   ps_port_t *port = (ps_port_t *)ctx;
+  femu_ps_reading_t started = read_clocks(srv);
+  bool neg_enabled = srv->services.profile.kind == FEMU_PROFILE_STRICT &&
+                     srv->services.profile.pubsub_rest_negative_cache;
+  femu_slice_t neg_proj = {0}, neg_id = {0};
+  bool neg_path = neg_enabled && ps_neg_parse_sub_path(req->path_raw, req->query_raw, &neg_proj, &neg_id);
+  char neg_key_buf[512];
+  size_t neg_key_len = 0U;
+  if (neg_path && neg_proj.len + 1U + neg_id.len <= sizeof(neg_key_buf)) {
+    memcpy(neg_key_buf, neg_proj.ptr, neg_proj.len);
+    neg_key_buf[neg_proj.len] = '\0';
+    memcpy(neg_key_buf + neg_proj.len + 1U, neg_id.ptr, neg_id.len);
+    neg_key_len = neg_proj.len + 1U + neg_id.len;
+  } else {
+    neg_path = false;
+  }
+  bool is_get = femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
+  bool is_patch = femu_slice_eq(req->method, femu_slice_from_cstr("PATCH"));
+  bool is_del = femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"));
+  if (neg_path && (is_get || is_patch || is_del) &&
+      ps_neg_find(port, conn, neg_key_buf, neg_key_len, false, started.logical) != NULL) {
+    char body[640];
+    int bn = snprintf(body, sizeof(body),
+                      "{\n  \"error\": {\n    \"code\": 404,\n    \"message\": \"Resource not found (resource=%.*s).\",\n    \"status\": \"NOT_FOUND\"\n  }\n}\n",
+                      (int)neg_id.len, (const char *)neg_id.ptr);
+    if (bn > 0 && (size_t)bn < sizeof(body)) {
+      (void)femu_product_reply(srv, conn, 404U, "Not Found", "application/json; charset=UTF-8", NULL, 0U,
+                               femu_slice_from_bytes((const uint8_t *)body, (size_t)bn), req->keep_alive);
+      return FEMU_PRODUCT_REPLIED;
+    }
+  }
+
   femu_ps_rest_request_t request;
   memset(&request, 0, sizeof(request));
   request.method = req->method;
@@ -586,7 +705,16 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
   request.body = req->body;
   femu_ps_rest_reply_t reply;
   femu_ps_rest_reply_init(&reply);
-  femu_ps_rest_handle(&port->svc, &request, read_clocks(srv), &reply);
+  femu_ps_rest_handle(&port->svc, &request, started, &reply);
+  if (neg_path) {
+    if (is_get && reply.status == 200U) {
+      ps_neg_put(port, conn, neg_key_buf, neg_key_len, true, started.logical);
+    } else if ((is_get || is_patch) && reply.status == 404U) {
+      if (ps_neg_find(port, conn, neg_key_buf, neg_key_len, true, started.logical) == NULL) {
+        ps_neg_put(port, conn, neg_key_buf, neg_key_len, false, started.logical);
+      }
+    }
+  }
   port->delivery_stale = true;
   if (reply.may_wait) {
     held_pull_t *h = hold_copy(&request, conn, req->keep_alive);

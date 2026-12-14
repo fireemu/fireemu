@@ -13514,3 +13514,232 @@ femu_auth_mint_err_t femu_auth_mint_id_token(femu_services_t *svc,
   }
   return FEMU_AUTH_MINT_OK;
 }
+
+#include "femu_auth_widget_templates.inc"
+
+static bool auth_widget_put_html(femu_sbuf_t *b, femu_slice_t s) {
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t ch = s.ptr[i];
+    const char *esc = NULL;
+    if (ch == '&') esc = "&amp;";
+    else if (ch == '<') esc = "&lt;";
+    else if (ch == '>') esc = "&gt;";
+    else if (ch == '"') esc = "&quot;";
+    else if (ch == '\'') esc = "&#39;";
+    if (esc != NULL) {
+      if (!femu_sbuf_puts(b, esc)) return false;
+    } else {
+      if (!femu_sbuf_put_byte(b, ch)) return false;
+    }
+  }
+  return true;
+}
+
+static bool auth_widget_put_css_url_html(femu_sbuf_t *b, femu_slice_t s) {
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t c = s.ptr[i];
+    bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                c == '-' || c == '_' || c == '.' || c == '~' || c == ':' || c == '/' || c == '?' ||
+                c == '#' || c == '[' || c == ']' || c == '@' || c == '!' || c == '$' || c == '&' ||
+                c == '*' || c == '+' || c == ',' || c == ';' || c == '=' || c == '%';
+    if (safe) {
+      if (c == '&') {
+        if (!femu_sbuf_puts(b, "&amp;")) return false;
+      } else {
+        if (!femu_sbuf_put_byte(b, c)) return false;
+      }
+    } else {
+      char esc[8];
+      int n = snprintf(esc, sizeof(esc), "\\%x ", (unsigned)c);
+      if (n <= 0 || !femu_sbuf_put(b, esc, (size_t)n)) return false;
+    }
+  }
+  return true;
+}
+
+static bool auth_widget_put_uri_comp(femu_sbuf_t *b, femu_slice_t s) {
+  static const char kHex[] = "0123456789ABCDEF";
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t c = s.ptr[i];
+    bool unescaped = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                     c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' ||
+                     c == '\'' || c == '(' || c == ')';
+    if (unescaped) {
+      if (!femu_sbuf_put_byte(b, c)) return false;
+    } else {
+      char pct[3] = {'%', kHex[(c >> 4U) & 0x0FU], kHex[c & 0x0FU]};
+      if (!femu_sbuf_put(b, pct, 3U)) return false;
+    }
+  }
+  return true;
+}
+
+static bool auth_widget_query_param(femu_slice_t query, const char *name, femu_arena_t *arena, femu_slice_t *out) {
+  size_t nlen = strlen(name);
+  size_t i = 0U;
+  while (i < query.len) {
+    size_t start = i;
+    while (i < query.len && query.ptr[i] != '&') i++;
+    size_t len = i - start;
+    if (i < query.len) i++;
+    size_t eq = 0U;
+    while (eq < len && query.ptr[start + eq] != '=') eq++;
+    if (eq == nlen && memcmp(query.ptr + start, name, nlen) == 0 && eq < len) {
+      femu_slice_t raw = femu_slice_from_bytes(query.ptr + start + eq + 1U, len - eq - 1U);
+      uint8_t *dec = (uint8_t *)femu_arena_alloc(arena, raw.len + 1U);
+      if (!dec) return false;
+      size_t wi = 0U;
+      for (size_t j = 0U; j < raw.len; j++) {
+        if (raw.ptr[j] == '+') {
+          dec[wi++] = ' ';
+        } else if (raw.ptr[j] == '%' && j + 2U < raw.len) {
+          uint8_t hi = raw.ptr[j + 1U], lo = raw.ptr[j + 2U];
+          int h = (hi >= '0' && hi <= '9') ? hi - '0' : (hi >= 'a' && hi <= 'f') ? hi - 'a' + 10 : (hi >= 'A' && hi <= 'F') ? hi - 'A' + 10 : -1;
+          int l = (lo >= '0' && lo <= '9') ? lo - '0' : (lo >= 'a' && lo <= 'f') ? lo - 'a' + 10 : (lo >= 'A' && lo <= 'F') ? lo - 'A' + 10 : -1;
+          if (h >= 0 && l >= 0) {
+            dec[wi++] = (uint8_t)((h << 4) | l);
+            j += 2U;
+          } else {
+            dec[wi++] = raw.ptr[j];
+          }
+        } else {
+          dec[wi++] = raw.ptr[j];
+        }
+      }
+      dec[wi] = '\0';
+      *out = femu_slice_from_bytes(dec, wi);
+      return wi > 0U;
+    }
+  }
+  return false;
+}
+
+typedef struct {
+  femu_arena_t *arena;
+  femu_sbuf_t *out;
+  femu_slice_t provider_id;
+  size_t items;
+  bool oom;
+} auth_widget_scan_t;
+
+static bool auth_widget_scan_cb(femu_slice_t key, femu_slice_t val, void *ud) {
+  (void)key;
+  auth_widget_scan_t *ctx = (auth_widget_scan_t *)ud;
+  if (ctx->oom) return false;
+  femu_slice_t copy = femu_svc_arena_dup(ctx->arena, val);
+  if (val.len > 0U && copy.ptr == NULL) {
+    ctx->oom = true;
+    return false;
+  }
+  femu_json_val_t ju;
+  if (femu_auth_parse_stored_user(copy, ctx->arena, &ju) != FEMU_JSON_OK || ju.kind != FEMU_JSON_OBJECT) {
+    return true;
+  }
+  auth_user_rec_t u;
+  parse_stored_user(&ju, &u);
+  for (size_t i = 0U; i < u.provider_count; i++) {
+    const auth_idp_info_t *p = &u.providers[i];
+    if (!femu_slice_eq(p->provider_id, ctx->provider_id)) continue;
+    femu_sbuf_t claims;
+    femu_sbuf_init(&claims, ctx->arena, 256U);
+    bool ok = femu_sbuf_puts(&claims, "{\"aud\":\"\",\"email\":");
+    if (ok) ok = (p->email.ptr != NULL) ? femu_sbuf_put_json_str(&claims, p->email) : femu_sbuf_puts(&claims, "null");
+    if (ok) ok = femu_sbuf_puts(&claims, ",\"email_verified\":true,\"exp\":0,\"iat\":0,\"iss\":\"\",\"name\":");
+    if (ok) ok = (p->display_name.len > 0U || p->display_name_empty)
+                     ? femu_sbuf_put_json_str(&claims, p->display_name)
+                     : femu_sbuf_puts(&claims, "null");
+    if (ok) ok = femu_sbuf_puts(&claims, ",\"picture\":");
+    if (ok) ok = (p->photo_url.len > 0U || p->photo_url_empty)
+                     ? femu_sbuf_put_json_str(&claims, p->photo_url)
+                     : femu_sbuf_puts(&claims, "null");
+    if (ok) ok = femu_sbuf_puts(&claims, ",\"sub\":");
+    if (ok) ok = femu_sbuf_put_json_str(&claims, p->raw_id);
+    if (ok) ok = femu_sbuf_put_byte(&claims, '}');
+    if (!ok) { ctx->oom = true; return false; }
+
+    if (ctx->items > 0U && !femu_sbuf_put_byte(ctx->out, '\n')) { ctx->oom = true; return false; }
+    ctx->items++;
+    ok = femu_sbuf_puts(ctx->out, "<li class=\"js-reuse-account mdc-list-item mdc-ripple-upgraded\" tabindex=\"0\" data-id-token=\"") &&
+         auth_widget_put_uri_comp(ctx->out, femu_slice_from_bytes(claims.buf, claims.len)) &&
+         femu_sbuf_puts(ctx->out, "\">\n          <span class=\"mdc-list-item__ripple\"></span>");
+    if (ok) {
+      if (p->photo_url.len > 0U) {
+        ok = femu_sbuf_puts(ctx->out, "\n            <span class=\"mdc-list-item__graphic profile-photo\" style=\"background-image: url('") &&
+             auth_widget_put_css_url_html(ctx->out, p->photo_url) &&
+             femu_sbuf_puts(ctx->out, "')\"></span>");
+      } else {
+        ok = femu_sbuf_puts(ctx->out, "\n            <span class=\"mdc-list-item__graphic material-icons\" aria-hidden=true>person</span>");
+      }
+    }
+    if (ok) {
+      ok = femu_sbuf_puts(ctx->out, "\n          <span class=\"mdc-list-item__text\"><span class=\"mdc-list-item__primary-text\">") &&
+           (p->display_name.len > 0U ? auth_widget_put_html(ctx->out, p->display_name)
+                                     : femu_sbuf_puts(ctx->out, "(No display name)")) &&
+           femu_sbuf_puts(ctx->out, "</span>\n          <span class=\"mdc-list-item__secondary-text fallback-secondary-text\" id=\"reuse-email\">") &&
+           (p->email.len > 0U ? auth_widget_put_html(ctx->out, p->email) : true) &&
+           femu_sbuf_puts(ctx->out, "</span>\n      </li>");
+    }
+    if (!ok) { ctx->oom = true; return false; }
+  }
+  return true;
+}
+
+bool femu_auth_widget_handle(const femu_services_t *svc,
+                             femu_slice_t method,
+                             femu_slice_t path_raw,
+                             femu_slice_t query_raw,
+                             femu_arena_t *arena,
+                             uint16_t *out_status,
+                             const char **out_reason,
+                             const char **out_content_type,
+                             femu_slice_t *out_body) {
+  bool is_handler = femu_slice_eq(path_raw, femu_slice_from_cstr("/emulator/auth/handler"));
+  bool is_iframe = femu_slice_eq(path_raw, femu_slice_from_cstr("/emulator/auth/iframe"));
+  if (!is_handler && !is_iframe) return false;
+  if (!femu_slice_eq(method, femu_slice_from_cstr("GET"))) {
+    *out_status = 405U;
+    *out_reason = "Method Not Allowed";
+    *out_content_type = "application/json; charset=utf-8";
+    *out_body = femu_slice_from_cstr("{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\",\"errors\":[{\"message\":\"METHOD_NOT_ALLOWED\",\"domain\":\"global\",\"reason\":\"invalid\"}]}}");
+    return true;
+  }
+  if (is_iframe) {
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "text/html; charset=utf-8";
+    *out_body = femu_slice_from_bytes(FEMU_AUTH_IFRAME_HTML, FEMU_AUTH_IFRAME_HTML_LEN);
+    return true;
+  }
+  femu_slice_t api_key = {0}, provider_id = {0};
+  if (!auth_widget_query_param(query_raw, "apiKey", arena, &api_key) ||
+      !auth_widget_query_param(query_raw, "providerId", arena, &provider_id)) {
+    *out_status = 400U;
+    *out_reason = "Bad Request";
+    *out_content_type = "application/json; charset=utf-8";
+    *out_body = femu_slice_from_cstr("{\"authEmulator\":{\"error\":\"missing apiKey or providerId query parameters\"}}");
+    return true;
+  }
+  femu_sbuf_t html;
+  femu_sbuf_init(&html, arena, FEMU_AUTH_WIDGET_BEFORE_PROVIDERS_LEN + FEMU_AUTH_WIDGET_AFTER_PROVIDERS_LEN + 512U);
+  bool ok = femu_sbuf_put(&html, FEMU_AUTH_WIDGET_BEFORE_PROVIDERS, FEMU_AUTH_WIDGET_BEFORE_PROVIDERS_LEN);
+  if (ok) {
+    auth_widget_scan_t scan = {.arena = arena, .out = &html, .provider_id = provider_id, .items = 0U, .oom = false};
+    femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr("uid/")};
+    femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("uid0")};
+    (void)femu_btree_range_scan(&svc->auth_store, lo, hi, false, 0U, 0U, auth_widget_scan_cb, &scan);
+    if (scan.oom) ok = false;
+  }
+  if (ok) ok = femu_sbuf_put(&html, FEMU_AUTH_WIDGET_AFTER_PROVIDERS, FEMU_AUTH_WIDGET_AFTER_PROVIDERS_LEN);
+  if (!ok) {
+    *out_status = 500U;
+    *out_reason = "Internal Server Error";
+    *out_content_type = "application/json; charset=utf-8";
+    *out_body = femu_slice_from_cstr("{\"authEmulator\":{\"error\":\"internal error\"}}");
+    return true;
+  }
+  *out_status = 200U;
+  *out_reason = "OK";
+  *out_content_type = "text/html; charset=utf-8";
+  *out_body = femu_slice_from_bytes(html.buf, html.len);
+  return true;
+}
