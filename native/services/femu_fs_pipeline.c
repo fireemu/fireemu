@@ -2,11 +2,43 @@
 #include "femu_pipeline_pal.h"
 #include "femu_re2.h"
 
+#ifdef FEMU_HAVE_ICU
 #include <unicode/ubrk.h>
 #include <unicode/ucal.h>
 #include <unicode/ucasemap.h>
 #include <unicode/unorm2.h>
 #include <unicode/ustring.h>
+#else
+#include <time.h>
+typedef int32_t UChar32;
+enum { UCAL_SUNDAY = 1 };
+static inline bool u_isUWhiteSpace(UChar32 c) {
+  return c == 0x20 || (c >= 0x09 && c <= 0x0d) || c == 0x85 || c == 0xa0 || c == 0x1680 ||
+         (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
+}
+static inline UChar32 femu_u8_next_impl(const uint8_t *s, int32_t *i, int32_t len) {
+  uint8_t b = s[(*i)++];
+  if (b < 0x80U) return (UChar32)b;
+  UChar32 cp = 0;
+  int extra = 0;
+  if ((b & 0xe0U) == 0xc0U) { cp = b & 0x1fU; extra = 1; }
+  else if ((b & 0xf0U) == 0xe0U) { cp = b & 0x0fU; extra = 2; }
+  else if ((b & 0xf8U) == 0xf0U) { cp = b & 0x07U; extra = 3; }
+  else return -1;
+  while (extra-- > 0 && *i < len && (s[*i] & 0xc0U) == 0x80U) cp = (cp << 6) | (s[(*i)++] & 0x3fU);
+  return cp;
+}
+static inline UChar32 femu_u8_prev_impl(const uint8_t *s, int32_t start, int32_t *i) {
+  if (*i <= start) return -1;
+  int32_t end = *i;
+  (*i)--;
+  while (*i > start && (s[*i] & 0xc0U) == 0x80U) (*i)--;
+  int32_t tmp = *i;
+  return femu_u8_next_impl(s, &tmp, end);
+}
+#define U8_NEXT(s, i, len, c) do { (c) = femu_u8_next_impl((const uint8_t *)(s), &(i), (len)); } while (0)
+#define U8_PREV(s, start, i, c) do { (c) = femu_u8_prev_impl((const uint8_t *)(s), (start), &(i)); } while (0)
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -162,6 +194,7 @@ static bool custom_gmt(femu_slice_t zone) {
 static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_slice_t unit, femu_slice_t zone, Value *out) {
   if (custom_gmt(zone)) return UNSUPPORTED;
   int start = week_start(unit);
+#ifdef FEMU_HAVE_ICU
   UChar id[256], canonical[256];
   UErrorCode status = U_ZERO_ERROR;
   UBool system = false;
@@ -231,6 +264,43 @@ static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_sl
   }
   ucal_close(cal);
   return U_FAILURE(status) ? INVALID : FEMU_SVC_OK;
+#else
+  (void)start;
+  if (!is(zone, "UTC") && !is(zone, "Etc/UTC") && !is(zone, "GMT") && !is(zone, "Z")) {
+    return invalid(env, extract ? "timestamp_extract(...) given an invalid timezone" : "timestamp_trunc(...) given an invalid timezone");
+  }
+  time_t sec = (time_t)ts.seconds;
+  struct tm tm_utc;
+#ifdef _WIN32
+  if (gmtime_s(&tm_utc, &sec) != 0) return INVALID;
+#else
+  if (gmtime_r(&sec, &tm_utc) == NULL) return INVALID;
+#endif
+  if (extract) {
+    if (is(unit, "microsecond")) *out = integer(ts.nanos / 1000);
+    else if (is(unit, "millisecond")) *out = integer(ts.nanos / 1000000);
+    else if (is(unit, "second")) *out = integer(tm_utc.tm_sec);
+    else if (is(unit, "minute")) *out = integer(tm_utc.tm_min);
+    else if (is(unit, "hour")) *out = integer(tm_utc.tm_hour);
+    else if (is(unit, "day")) *out = integer(tm_utc.tm_mday);
+    else if (is(unit, "month")) *out = integer(tm_utc.tm_mon + 1);
+    else if (is(unit, "quarter")) *out = integer(tm_utc.tm_mon / 3 + 1);
+    else if (is(unit, "year")) *out = integer(tm_utc.tm_year + 1900);
+    else if (is(unit, "dayofweek")) *out = integer(tm_utc.tm_wday + 1);
+    else if (is(unit, "dayofyear")) *out = integer(tm_utc.tm_yday + 1);
+    else return UNSUPPORTED;
+    return FEMU_SVC_OK;
+  }
+  if (is(unit, "microsecond")) ts.nanos -= ts.nanos % 1000;
+  else if (is(unit, "millisecond")) ts.nanos -= ts.nanos % 1000000;
+  else if (is(unit, "second")) ts.nanos = 0;
+  else if (is(unit, "minute")) { ts.nanos = 0; ts.seconds -= (ts.seconds % 60 + 60) % 60; }
+  else if (is(unit, "hour")) { ts.nanos = 0; ts.seconds -= (ts.seconds % 3600 + 3600) % 3600; }
+  else if (is(unit, "day")) { ts.nanos = 0; ts.seconds -= (ts.seconds % 86400 + 86400) % 86400; }
+  else return UNSUPPORTED;
+  *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = ts};
+  return FEMU_SVC_OK;
+#endif
 }
 
 static Error time_math(femu_slice_t op, Value a, Value b, Value c, Value *out) {
@@ -262,6 +332,7 @@ static Error time_math(femu_slice_t op, Value a, Value b, Value c, Value *out) {
 static Error change_case(const Env *env, femu_slice_t input, bool upper, Value *out) {
   if (input.len > INT32_MAX) return INVALID;
   if (!input.len) { *out = string_value(input); return FEMU_SVC_OK; }
+#ifdef FEMU_HAVE_ICU
   UErrorCode status = U_ZERO_ERROR;
   UCaseMap *map = ucasemap_open("", 0, &status);
   if (U_FAILURE(status)) return INVALID;
@@ -280,6 +351,17 @@ static Error change_case(const Env *env, femu_slice_t input, bool upper, Value *
     cap = len;
     status = U_ZERO_ERROR;
   }
+#else
+  uint8_t *p = femu_arena_alloc(env->arena, input.len);
+  if (!p) return OOM;
+  for (size_t i = 0; i < input.len; ++i) {
+    uint8_t b = input.ptr[i];
+    p[i] = upper ? (b >= 'a' && b <= 'z' ? (uint8_t)(b - 32U) : b)
+                 : (b >= 'A' && b <= 'Z' ? (uint8_t)(b + 32U) : b);
+  }
+  *out = string_value(femu_slice_from_bytes(p, input.len));
+  return FEMU_SVC_OK;
+#endif
 }
 
 static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_slice_t pattern, Value *out) {
@@ -1554,6 +1636,7 @@ static const Json *search_fields(const Env *env) {
   return NULL;
 }
 
+#ifdef FEMU_HAVE_ICU
 /* Indexed text strips precomposed Latin accents before folding. Query text does
  * this afterwards so the separate combining dot in folded U+0130 survives. */
 static void latin_base(UChar *s, int32_t n, const UNormalizer2 *nfd) {
@@ -1569,6 +1652,7 @@ static void latin_base(UChar *s, int32_t n, const UNormalizer2 *nfd) {
     if (j == len) s[i] = parts[0];
   }
 }
+#endif
 
 typedef struct {
   femu_slice_t *words;
@@ -1579,6 +1663,7 @@ static Error tokenize(const Env *env, femu_slice_t input, bool query, Tokens *to
   *tokens = (Tokens){0};
   if (!input.len) return FEMU_SVC_OK;
   if (input.len >= INT32_MAX) return INVALID;
+#ifdef FEMU_HAVE_ICU
   UErrorCode status = U_ZERO_ERROR;
   const UNormalizer2 *nfkc = unorm2_getNFKCInstance(&status);
   const UNormalizer2 *nfd = unorm2_getNFDInstance(&status);
@@ -1623,6 +1708,24 @@ static Error tokenize(const Env *env, femu_slice_t input, bool query, Tokens *to
   }
   ubrk_close(it);
   return FEMU_SVC_OK;
+#else
+  (void)query;
+  uint8_t *folded = femu_arena_alloc(env->arena, input.len);
+  tokens->words = femu_arena_calloc(env->arena, input.len, sizeof(femu_slice_t));
+  if (!folded || !tokens->words) return OOM;
+  for (size_t i = 0; i < input.len; ++i) {
+    uint8_t b = input.ptr[i];
+    folded[i] = (b >= 'A' && b <= 'Z') ? (uint8_t)(b + 32U) : b;
+  }
+  size_t i = 0;
+  while (i < input.len) {
+    while (i < input.len && folded[i] < 128U && !((folded[i] >= 'a' && folded[i] <= 'z') || (folded[i] >= '0' && folded[i] <= '9') || folded[i] == '_')) ++i;
+    size_t start = i;
+    while (i < input.len && (folded[i] >= 128U || (folded[i] >= 'a' && folded[i] <= 'z') || (folded[i] >= '0' && folded[i] <= '9') || folded[i] == '_')) ++i;
+    if (i > start) tokens->words[tokens->count++] = femu_slice_from_bytes(folded + start, i - start);
+  }
+  return FEMU_SVC_OK;
+#endif
 }
 
 static bool score_call(const Json *value) {

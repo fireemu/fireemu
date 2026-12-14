@@ -17,12 +17,15 @@ CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generat
 LDFLAGS ?= -lm
 LDFLAGS += -pthread
 LDLIBS += -lz
-# Enterprise lexical analysis and time zone calendars use ICU.
+# Enterprise lexical analysis and time zone calendars use ICU when available.
 ICU_PKG = PKG_CONFIG_PATH="/opt/homebrew/opt/icu4c/lib/pkgconfig:/usr/local/opt/icu4c/lib/pkgconfig:$(PKG_CONFIG_PATH)" pkg-config
-ICU_CFLAGS := $(shell $(ICU_PKG) --cflags icu-i18n)
+ICU_HAVE := $(shell $(ICU_PKG) --exists icu-i18n 2>/dev/null && echo 1 || echo 0)
+ifeq ($(ICU_HAVE),1)
+ICU_CFLAGS := -DFEMU_HAVE_ICU=1 $(shell $(ICU_PKG) --cflags icu-i18n)
 ICU_LIBS := $(shell $(ICU_PKG) --libs icu-i18n icu-uc)
 CPPFLAGS += $(ICU_CFLAGS)
 LDLIBS += $(ICU_LIBS)
+endif
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
@@ -519,7 +522,7 @@ WIN_OBJS := $(CLI_OBJS:$(OBJ_ROOT)/cli/%=$(WIN_ROOT)/%) $(WIN_ROOT)/native/os/fe
 -include $(wildcard $(WIN_OBJS:.o=.d))
 $(WIN_ROOT)/%.o: %.c native/os/femu_win32_compat.h
 	@mkdir -p $(dir $@)
-	$(WIN_CC) $(CFLAGS) $(CPPFLAGS) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
+	$(WIN_CC) $(CFLAGS) $(filter-out $(ICU_CFLAGS),$(CPPFLAGS)) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
 
 .PHONY: win32-link
 build/femu_cli.exe: $(WIN_OBJS) win32-link
