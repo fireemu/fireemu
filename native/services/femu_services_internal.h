@@ -13,6 +13,9 @@
 #include "femu_storage_pal.h"
 #include "femu_tx_pal.h"
 
+bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *arena,
+                              uint32_t *status, const char **message);
+
 /* --- Shared Heap-Backed Scratch Buffer (`femu_sbuf_t`) --- */
 
 typedef struct {

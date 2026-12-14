@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "FemuPbWire.h"
+#include "femu_pb_groups.h"
 #include "femu_simd_scan.h"
 
 /* --- C-with-PAL verified big-endian byte writers --- */
@@ -678,7 +678,7 @@ static femu_codec_err_t pb_validate_function_or_stage_wire(uint8_t *base,
     uint32_t fno = 0U;
     uint8_t wt = 0U;
     uint32_t next = pos;
-    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    uint8_t st = femu_pb_tag(base, total_size, pos, last, &fno, &wt, &next);
     if (st != 0U) return map_wire_status(st);
     pos = next;
     if (fno == 1U) { /* string name */
@@ -710,7 +710,7 @@ static femu_codec_err_t pb_validate_function_or_stage_wire(uint8_t *base,
         uint32_t efno = 0U;
         uint8_t ewt = 0U;
         uint32_t enext = epos;
-        uint8_t est = FemuPbWire_pb_read_tag(base, total_size, epos, el, &efno, &ewt, &enext);
+        uint8_t est = femu_pb_tag(base, total_size, epos, el, &efno, &ewt, &enext);
         if (est != 0U) return map_wire_status(est);
         epos = enext;
         if (efno == 1U) {
@@ -732,14 +732,14 @@ static femu_codec_err_t pb_validate_function_or_stage_wire(uint8_t *base,
           if (verr != FEMU_CODEC_OK) return verr;
           epos = vl;
         } else {
-          est = FemuPbWire_pb_skip_payload(base, total_size, ewt, epos, el, &enext);
+          est = femu_pb_skip(base, total_size, ewt, epos, el, &enext);
           if (est != 0U) return map_wire_status(est);
           epos = enext;
         }
       }
       pos = el;
     } else {
-      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
+      st = femu_pb_skip(base, total_size, wt, pos, last, &next);
       if (st != 0U) return map_wire_status(st);
       pos = next;
     }
@@ -762,7 +762,7 @@ static femu_codec_err_t pb_validate_pipeline_wire(uint8_t *base,
     uint32_t fno = 0U;
     uint8_t wt = 0U;
     uint32_t next = pos;
-    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    uint8_t st = femu_pb_tag(base, total_size, pos, last, &fno, &wt, &next);
     if (st != 0U) return map_wire_status(st);
     pos = next;
     if (fno == 1U) {
@@ -775,7 +775,7 @@ static femu_codec_err_t pb_validate_pipeline_wire(uint8_t *base,
       if (err != FEMU_CODEC_OK) return err;
       pos = sl;
     } else {
-      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
+      st = femu_pb_skip(base, total_size, wt, pos, last, &next);
       if (st != 0U) return map_wire_status(st);
       pos = next;
     }
@@ -798,7 +798,7 @@ static femu_codec_err_t pb_merge_timestamp_wire(uint8_t *base,
     uint32_t fno = 0U;
     uint8_t wt = 0U;
     uint32_t next = pos;
-    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    uint8_t st = femu_pb_tag(base, total_size, pos, last, &fno, &wt, &next);
     if (st != 0U) return map_wire_status(st);
     pos = next;
     if (fno == 1U) {
@@ -816,7 +816,7 @@ static femu_codec_err_t pb_merge_timestamp_wire(uint8_t *base,
       rv->u.ts.nanos = (int32_t)(uint32_t)v;
       pos = next;
     } else {
-      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
+      st = femu_pb_skip(base, total_size, wt, pos, last, &next);
       if (st != 0U) return map_wire_status(st);
       pos = next;
     }
@@ -839,7 +839,7 @@ static femu_codec_err_t pb_merge_geopoint_wire(uint8_t *base,
     uint32_t fno = 0U;
     uint8_t wt = 0U;
     uint32_t next = pos;
-    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    uint8_t st = femu_pb_tag(base, total_size, pos, last, &fno, &wt, &next);
     if (st != 0U) return map_wire_status(st);
     pos = next;
     if (fno == 1U || fno == 2U) {
@@ -850,7 +850,7 @@ static femu_codec_err_t pb_merge_geopoint_wire(uint8_t *base,
       else rv->u.gp.lng = d;
       pos += 8U;
     } else {
-      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
+      st = femu_pb_skip(base, total_size, wt, pos, last, &next);
       if (st != 0U) return map_wire_status(st);
       pos = next;
     }
@@ -879,7 +879,7 @@ static femu_codec_err_t pb_merge_array_wire(uint8_t *base,
     uint32_t fno = 0U;
     uint8_t wt = 0U;
     uint32_t next = pos;
-    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    uint8_t st = femu_pb_tag(base, total_size, pos, last, &fno, &wt, &next);
     if (st != 0U) return map_wire_status(st);
     pos = next;
     if (fno == 1U) {
@@ -905,7 +905,7 @@ static femu_codec_err_t pb_merge_array_wire(uint8_t *base,
       rv->u.arr.count += 1U;
       pos = sl;
     } else {
-      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
+      st = femu_pb_skip(base, total_size, wt, pos, last, &next);
       if (st != 0U) return map_wire_status(st);
       pos = next;
     }
@@ -934,7 +934,7 @@ static femu_codec_err_t pb_merge_map_wire(uint8_t *base,
     uint32_t fno = 0U;
     uint8_t wt = 0U;
     uint32_t next = pos;
-    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    uint8_t st = femu_pb_tag(base, total_size, pos, last, &fno, &wt, &next);
     if (st != 0U) return map_wire_status(st);
     pos = next;
     if (fno == 1U) {
@@ -951,7 +951,7 @@ static femu_codec_err_t pb_merge_map_wire(uint8_t *base,
         uint32_t efno = 0U;
         uint8_t ewt = 0U;
         uint32_t enext = epos;
-        uint8_t est = FemuPbWire_pb_read_tag(base, total_size, epos, el, &efno, &ewt, &enext);
+        uint8_t est = femu_pb_tag(base, total_size, epos, el, &efno, &ewt, &enext);
         if (est != 0U) return map_wire_status(est);
         epos = enext;
         if (efno == 1U) {
@@ -979,7 +979,7 @@ static femu_codec_err_t pb_merge_map_wire(uint8_t *base,
           if (verr != FEMU_CODEC_OK) return verr;
           epos = vl;
         } else {
-          est = FemuPbWire_pb_skip_payload(base, total_size, ewt, epos, el, &enext);
+          est = femu_pb_skip(base, total_size, ewt, epos, el, &enext);
           if (est != 0U) return map_wire_status(est);
           epos = enext;
         }
@@ -1001,7 +1001,7 @@ static femu_codec_err_t pb_merge_map_wire(uint8_t *base,
       rv->u.map.count += 1U;
       pos = el;
     } else {
-      st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
+      st = femu_pb_skip(base, total_size, wt, pos, last, &next);
       if (st != 0U) return map_wire_status(st);
       pos = next;
     }
@@ -1024,7 +1024,7 @@ static femu_codec_err_t pb_merge_raw_value(uint8_t *base,
     uint32_t fno = 0U;
     uint8_t wt = 0U;
     uint32_t next = pos;
-    uint8_t st = FemuPbWire_pb_read_tag(base, total_size, pos, last, &fno, &wt, &next);
+    uint8_t st = femu_pb_tag(base, total_size, pos, last, &fno, &wt, &next);
     if (st != 0U) return map_wire_status(st);
     pos = next;
 
@@ -1161,7 +1161,7 @@ static femu_codec_err_t pb_merge_raw_value(uint8_t *base,
       }
 
       default:
-        st = FemuPbWire_pb_skip_payload(base, total_size, wt, pos, last, &next);
+        st = femu_pb_skip(base, total_size, wt, pos, last, &next);
         if (st != 0U) return map_wire_status(st);
         pos = next;
         break;

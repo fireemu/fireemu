@@ -1,3 +1,4 @@
+mod proto_conformance;
 mod pubsub;
 mod rtdb;
 mod rtdb_rules;
@@ -3674,6 +3675,7 @@ fn main() {
     let c_cli = args.get(2).map(String::as_str).unwrap_or("./build/femu_cli");
 
     match mode {
+        "proto-conformance" => proto_conformance::run(c_cli, &args[args.len().min(3)..]),
         "diff" => {
             run_diff_order_and_wire(c_cli);
             run_diff_paths_and_utf8(c_cli);

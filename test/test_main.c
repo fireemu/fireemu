@@ -6440,6 +6440,54 @@ static FEMU_TEST_NOINLINE void test_m4_r3_review_regressions(void) {
   femu_btree_destroy(&ftree);
 }
 
+static FEMU_TEST_NOINLINE void test_proto_grpc_decode(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  const uint8_t nested[] = {0xfb, 1, 11, 16, 42, 12, 0xfc, 1, 16, 1};
+  femu_value_t value;
+  CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(nested, sizeof nested), &arena, &value) == FEMU_CODEC_OK);
+  CHECK(value.kind == FEMU_VAL_INT64 && value.u.int64_val == 1);
+  for (size_t n = 1; n < 8; n++) {
+    CHECK(femu_pb_decode_firestore_value(femu_slice_from_bytes(nested, n), &arena, &value) != FEMU_CODEC_OK);
+  }
+  /* At depth 21 all submessage lengths still fit in a single byte. */
+  uint8_t deep[129] = "\x0a\x1eprojects/p/databases/(default)\x12\x5f\x0a\x5d\x12\x5b\x0a\x01x\x12\x56";
+  for (unsigned i = 43; i < 127; i += 4) {
+    deep[i] = 74;
+    deep[i + 1] = (uint8_t)(127 - i);
+    deep[i + 2] = 10;
+    deep[i + 3] = (uint8_t)(125 - i);
+  }
+  deep[127] = 16;
+  deep[128] = 1;
+  const struct { const char *wire; size_t len; uint32_t status; const char *detail; } probes[] = {
+    {(const char *)deep, sizeof deep, 3, "has maximum 20, got 21"},
+    {"\x12\x07\x0a\x05\x12\x03\x0a\x01\xff", 9, 13, "Document.fields: Write.operation: CommitRequest.writes:"},
+    {"\x12\x07\x1a\x05\x0a\x00\x0a\x01\xff", 9, 13, "DocumentMask.field_paths: Write.update_mask: CommitRequest.writes:"},
+    {"\x0a\x01\xff", 3, 13, "CommitRequest.database"},
+    {"\x0a\x1eprojects/p/databases/(default)\x12\x03\x12\x01\xff", 37, 13, "Write.operation"},
+    {"\x0a\x1eprojects/p/databases/(default)\x12\x09\x0a\x07\x12\x05\x0a\x01x\x12\x00", 43, 3, "value without value_type"},
+    {"\x0a\x1eprojects/p/databases/(default)\x12\x06\x12\x01z\x2a\x01y", 40, 3, "Invalid argument"},
+    {"\xfb\x01\x0b\x14\xfc\x01", 6, 13, "unexpected end group tag"},
+  };
+  for (size_t i = 0; i < sizeof probes / sizeof probes[0]; i++) {
+    uint32_t status;
+    const char *msg;
+    femu_slice_t response;
+    CHECK(femu_services_dispatch_grpc_unary(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/Commit"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes((const uint8_t *)probes[i].wire, probes[i].len),
+          femu_i128_zero(), &arena, &status, &msg, &response));
+    CHECK(status == probes[i].status && msg && strstr(msg, probes[i].detail));
+  }
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -29112,6 +29160,7 @@ void test_functions_python(void);
   X(test_arena_lifecycle_and_checkpoints) \
   FEMU_TEST_SUITES_ARENA_ASAN(X) \
   X(test_utf8_and_firestore_paths) \
+  X(test_proto_grpc_decode) \
   X(test_order_key_tricky_boundaries) \
   X(test_cow_btree_snapshots_and_splits) \
   X(test_hosting) \
