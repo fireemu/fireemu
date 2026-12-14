@@ -196,7 +196,7 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 
 # External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
 # paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
-.PHONY: conformance conformance-oracle conformance-toml conformance-hpack conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
+.PHONY: conformance conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
 conformance-oracle:
 	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
 
@@ -239,7 +239,19 @@ conformance-h2rules: build/femu_cli
 conformance-h2spec:
 	sh scripts/conformance-h2spec.sh
 
-conformance: conformance-toml conformance-hpack conformance-h2rules
+# Crypto and encodings: NIST CAVP (SHA, HMAC, AES), Wycheproof (HMAC, PBKDF2, RSA PKCS#1 v1.5) and RFC vectors, plus
+# random inputs against Python's hashlib, the OpenSSL command line and htpasswd, and checks of generated RSA keys.
+conformance-crypto: build/conformance/crypto_driver
+	for n in wycheproof nist-shs nist-hmac nist-aes; do sh test/external/fetch.sh $$n || exit 1; done
+	python3 -B test/conformance/compare_crypto.py --random $(or $(CRYPTO_RANDOM),200) --seed $(or $(CRYPTO_SEED),1)
+
+# JSON: JSONTestSuite (RFC 8259) and the reference's two readers (serde_json 1.0.157 and its core json.rs) on the
+# suite and on generated documents, and serde_json's number formatting on 200,000 doubles.
+conformance-json: build/conformance/json_driver conformance-oracle
+	sh test/external/fetch.sh JSONTestSuite
+	python3 -B test/conformance/compare_json.py --generated $(or $(JSON_GENERATED),5000) --seed $(or $(JSON_SEED),1)
+
+conformance: conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-json
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.

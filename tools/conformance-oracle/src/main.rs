@@ -4,7 +4,9 @@
 //! no file is named) and prints one JSON line per file:
 //! `{"file": <path>, "ok": true, "value": <json>}` or `{"file": <path>, "ok": false, "error": <text>}`.
 
+mod core_json;
 mod hpack_h2;
+mod json_ref;
 mod toml_config;
 
 use std::io::{BufRead, Write};
@@ -12,7 +14,7 @@ use std::io::{BufRead, Write};
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(mode) = args.next() else {
-        eprintln!("usage: conformance-oracle <toml|hpack> [FILE...]");
+        eprintln!("usage: conformance-oracle <toml|hpack|json|f64> [FILE...]");
         std::process::exit(2);
     };
     let mut files: Vec<String> = args.collect();
@@ -32,6 +34,8 @@ fn main() {
         let result = match mode.as_str() {
             "toml" => toml_config::run(&bytes),
             "hpack" => hpack_h2::run(&bytes),
+            "json" => json_ref::run(&bytes),
+            "f64" => json_ref::run_f64(&bytes),
             other => {
                 eprintln!("unknown mode {other}");
                 std::process::exit(2);

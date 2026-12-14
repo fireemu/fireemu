@@ -22,6 +22,7 @@
 #define FEMU_TEST_SUITES_PS_7(X)  \
   X(test_ps_7_rest_oracle)        \
   X(test_ps_7_rest_unsigned)      \
+  X(test_ps_7_serde_utf8_column)  \
   X(test_ps_7_grpc_oracle)        \
   X(test_ps_7_authenticate)       \
   X(test_ps_7_token_not_logged)   \
@@ -253,6 +254,46 @@ static FEMU_TEST_NOINLINE void test_ps_7_rest_unsigned(void) {
   CHECK(reply.status == 200U && strstr(reply.body.ptr, "Qg==") != NULL && strstr(reply.body.ptr, "QQ==") == NULL);
   femu_ps_rest_reply_free(&reply);
   femu_ps_service_destroy(&svc);
+}
+
+/* serde_json 1.0.157 (`read.rs` `as_str`) points an invalid UTF-8 error at the first invalid byte: the column of the
+ * closing quote stepped back by the decoded string's length after that byte. Cases from JSONTestSuite and serde_json's
+ * own output (test/conformance/compare_json.py checks every JSONTestSuite file). */
+static FEMU_TEST_NOINLINE void test_ps_7_serde_utf8_column(void) {
+  static const struct {
+    const char *text;
+    size_t len;
+    const char *want;
+  } cases[] = {
+      {"[\"\xff\"]", 5U, "invalid unicode code point at line 1 column 3"},
+      {"[\"\xed\xa0\x80\"]", 7U, "invalid unicode code point at line 1 column 3"},
+      {"[\"\xe6\x97\xa5\xd1\x88\xfa\"]", 10U, "invalid unicode code point at line 1 column 8"},
+      {"[\"\xf4\xbf\xbf\xbf\"]", 8U, "invalid unicode code point at line 1 column 3"},
+      /* valid bytes before the bad one: ab is 2 bytes */
+      {"[\"ab\xc0\xaf" "cd\"]", 10U, "invalid unicode code point at line 1 column 5"},
+      /* an escape after the bad byte counts with its decoded length (\u00e9 is 2 bytes, \n is 1) */
+      {"[\"\xff\\u00e9\\n\"]", 13U, "invalid unicode code point at line 1 column 8"},
+      /* an escape before the bad byte does not move it */
+      {"[\"\\u00e9\xff\"]", 11U, "invalid unicode code point at line 1 column 9"},
+      /* on a later line */
+      {"[\n\"x\xff\"]", 7U, "invalid unicode code point at line 2 column 3"},
+      /* valid UTF-8 passes */
+      {"[\"\xe6\x97\xa5\"]", 7U, NULL},
+  };
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    femu_ps_buf_t why;
+    femu_ps_buf_init(&why);
+    bool ok = femu_ps_serde_json_check(femu_slice_from_bytes((const uint8_t *)cases[i].text, cases[i].len), &why);
+    if (cases[i].want == NULL) {
+      CHECK(ok);
+    } else {
+      CHECK(!ok);
+      CHECK(why.ptr != NULL && why.len == strlen(cases[i].want) && memcmp(why.ptr, cases[i].want, why.len) == 0);
+      if (why.ptr == NULL || why.len != strlen(cases[i].want) || memcmp(why.ptr, cases[i].want, why.len) != 0)
+        fprintf(stderr, "case %zu: got %.*s\n", i, (int)why.len, why.ptr != NULL ? why.ptr : "");
+    }
+    femu_ps_buf_free(&why);
+  }
 }
 
 static uint8_t ps7_hex_digit(uint8_t c) {
