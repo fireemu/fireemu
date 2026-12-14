@@ -9,6 +9,7 @@ typedef femu_rtdb_ws_t ws_t;
 
 typedef struct ws_listen {
   struct ws_listen *next;
+  uint64_t resource_id;
   ws_path_t path;
   int64_t tag;
   femu_rtdb_sse_query_t *filter;
@@ -45,9 +46,8 @@ struct femu_rtdb_ws {
 
 void femu_rtdb_visit_listens(const femu_rtdb_db_t *db, femu_rtdb_root_fn visit, void *context) {
   for (const ws_t *ws = db->sockets; ws; ws = ws->next) {
-    size_t count = 0;
-    for (const ws_listen_t *sub = ws->listens; sub; sub = sub->next) count++;
-    if (count) visit(context, ws->ns, ws->client, count, false);
+    for (const ws_listen_t *sub = ws->listens; sub; sub = sub->next)
+      visit(context, ws->ns, sub->resource_id, 1, false);
   }
 }
 
@@ -388,6 +388,7 @@ static void ws_read(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *bod
     ws->failed = true;
     return;
   }
+  sub->resource_id = ++ws->db->listen_serial;
   sub->tag = id;
   sub->path = call->path;
   sub->window = window;

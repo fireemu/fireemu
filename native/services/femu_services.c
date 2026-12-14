@@ -572,6 +572,18 @@ void femu_services_test_fail_timeline_capture(void) {
 }
 #endif
 
+const femu_fs_timeline_t *femu_fs_timeline_resources(const femu_fs_timeline_t *item, femu_slice_t *project,
+                                                      femu_slice_t *database, const femu_cow_btree_t **views, size_t *count) {
+  *project = item->project;
+  *database = item->database;
+  *count = 0;
+  if (item->history) for (size_t i = 0; i < FEMU_TX_HISTORY_SLOTS; i++) {
+    const femu_tx_history_entry_t *entry = &item->history[(item->history_head + i) % FEMU_TX_HISTORY_SLOTS];
+    if (entry->valid) views[(*count)++] = &entry->tree;
+  }
+  return item->next;
+}
+
 bool femu_fs_timeline_capture(const femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t **out) {
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   if (atomic_exchange(&g_fail_timeline_capture, false)) {

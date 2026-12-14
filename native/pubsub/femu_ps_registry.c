@@ -1277,6 +1277,10 @@ bool femu_ps_registry_topic_subscriptions(const femu_ps_registry_t *reg, femu_sl
   return collect_names(&reg->subs, sub_key, sub_attached_to, &topic, out) || fail_oom(err);
 }
 
+femu_slice_t femu_ps_registry_topic_name_at(const femu_ps_registry_t *reg, size_t index) {
+  return topic_key(reg->topics.items[index]);
+}
+
 size_t femu_ps_registry_topic_count(const femu_ps_registry_t *reg) { return reg->topics.count; }
 
 /* --- Subscriptions (state.rs:1297-1614) --- */
@@ -1782,6 +1786,14 @@ bool femu_ps_registry_list_topic_snapshots(femu_ps_registry_t *reg, femu_slice_t
   const topic_entry_t *entry = find_topic(reg, topic);
   if (entry == NULL) return fail_no_topic(err, topic);
   return collect_names(&reg->snapshots, snapshot_key, snapshot_of_topic, &entry->view, out) || fail_oom(err);
+}
+
+femu_slice_t femu_ps_snapshot_resource_at(const femu_ps_registry_t *reg, size_t index, size_t *count, uint64_t *bytes) {
+  const snapshot_entry_t *entry = reg->snapshots.items[index];
+  *count = entry->capture.count;
+  *bytes = 0;
+  for (size_t i = 0; i < *count; i++) *bytes += entry->capture.messages[i]->message.data.len;
+  return entry->view.name;
 }
 
 size_t femu_ps_registry_snapshot_count(const femu_ps_registry_t *reg) { return reg->snapshots.count; }

@@ -93,7 +93,7 @@ struct femu_rtdb_db {
   /* One generator for the whole server, so push ids increase across namespaces. */
   femu_rtdb_push_id_gen_t push_ids;
   femu_rtdb_push_id_gen_t sessions;
-  uint64_t clients, errors;
+  uint64_t clients, errors, listen_serial;
   femu_rtdb_ws_t *sockets;
   int64_t last_now_ms;
   /* Sorted by the bytes of the name. */

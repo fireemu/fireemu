@@ -15,7 +15,7 @@ typedef struct counter {
 typedef struct {
   const char *operation, *function;
   uint64_t occurrence, local;
-  const femu_json_val_t *action;
+  size_t rule_index;
 } record_t;
 
 struct femu_fault_plan {
@@ -88,6 +88,73 @@ static counter_t *counter(femu_fault_plan_t *p, const char *key) {
   return c;
 }
 
+bool femu_fault_clone(const femu_fault_plan_t *source, femu_fault_plan_t **out) {
+  *out = NULL;
+  if (!source) return true;
+  femu_fault_plan_t *copy = femu_fault_create(source->json);
+  if (!copy) return false;
+  counter_t **tail = &copy->counters;
+  for (const counter_t *c = source->counters; c; c = c->next) {
+    size_t n = strlen(c->key) + 1;
+    counter_t *next = malloc(sizeof(*next) + n);
+    if (!next) goto fail;
+    next->value = c->value;
+    next->next = NULL;
+    memcpy(next->key, c->key, n);
+    *tail = next;
+    tail = &next->next;
+  }
+  copy->start = source->start;
+  copy->count = source->count;
+  copy->dropped = source->dropped;
+  /* Records borrow counter keys. Rebind both names, including the function suffix of op|fn. */
+  for (size_t i = 0; i < source->count; i++) {
+    size_t slot = (source->start + i) % HISTORY;
+    const record_t *r = &source->records[slot];
+    record_t *dest = &copy->records[slot];
+    *dest = *r;
+    counter_t *op = counter(copy, r->operation);
+    if (!op) goto fail;
+    dest->operation = op->key;
+    if (r->function) {
+      size_t offset = strlen(r->operation) + 1;
+      counter_t *local = counter(copy, r->function - offset);
+      if (!local) goto fail;
+      dest->function = local->key + offset;
+    }
+  }
+  *out = copy;
+  return true;
+fail:
+  femu_fault_destroy(copy);
+  return false;
+}
+
+static uint64_t string_bytes(const femu_json_val_t *object, const char *key) {
+  const femu_json_val_t *value = field(object, key);
+  return value && value->kind == FEMU_JSON_STRING ? value->u.str_val.len : 0;
+}
+
+/* FaultState::retained_bytes on a 64-bit clone uses compact vectors and strings. */
+uint64_t femu_fault_snapshot_bytes(const femu_fault_plan_t *p) {
+  if (!p) return 0;
+  const femu_json_val_t *rules = field(&p->root, "rules");
+  uint64_t bytes = 0;
+  for (size_t i = 0; i < rules->u.array_val.count; i++) {
+    const femu_json_val_t *rule = &rules->u.array_val.items[i], *match = field(rule, "match");
+    bytes += 112 + string_bytes(match, "operation") + string_bytes(match, "function") +
+             string_bytes(match, "eventType") + string_bytes(field(rule, "action"), "code");
+  }
+  for (const counter_t *c = p->counters; c; c = c->next) bytes += 128 + 32 + strlen(c->key);
+  for (size_t i = 0; i < p->count; i++) {
+    const record_t *record = &p->records[(p->start + i) % HISTORY];
+    const femu_json_val_t *rule = &rules->u.array_val.items[record->rule_index];
+    bytes += 96 + strlen(record->operation) + (record->function ? strlen(record->function) : 0) +
+             string_bytes(field(rule, "action"), "code");
+  }
+  return bytes;
+}
+
 static void quote(femu_sbuf_t *b, const char *s) {
   if (s) femu_sbuf_put_json_str(b, femu_slice_from_cstr(s));
   else femu_sbuf_puts(b, "null");
@@ -109,9 +176,11 @@ void femu_fault_report(const femu_fault_plan_t *p, femu_sbuf_t *b) {
     femu_sbuf_puts(b, ",\"function\":");
     quote(b, r->function);
     femu_sbuf_puts(b, ",\"action\":");
-    const femu_json_val_t *type = field(r->action, "type");
+    const femu_json_val_t *rules = field(&p->root, "rules");
+    const femu_json_val_t *action = field(&rules->u.array_val.items[r->rule_index], "action");
+    const femu_json_val_t *type = field(action, "type");
     if (matches(type, "returnError")) {
-      femu_slice_t code = field(r->action, "code")->u.str_val;
+      femu_slice_t code = field(action, "code")->u.str_val;
       static const char prefix[] = "returnError ";
       size_t len = sizeof(prefix) - 1 + code.len;
       uint8_t *label = femu_arena_alloc(b->arena, len);
@@ -120,10 +189,10 @@ void femu_fault_report(const femu_fault_plan_t *p, femu_sbuf_t *b) {
       memcpy(label + sizeof(prefix) - 1, code.ptr, code.len);
       femu_sbuf_put_json_str(b, femu_slice_from_bytes(label, len));
     } else if (matches(type, "delay")) {
-      snprintf(text, sizeof(text), "delay %" PRIu64 "s", number(field(r->action, "seconds")));
+      snprintf(text, sizeof(text), "delay %" PRIu64 "s", number(field(action, "seconds")));
       quote(b, text);
     } else if (matches(type, "duplicate")) {
-      snprintf(text, sizeof(text), "duplicate x%" PRIu64, number(field(r->action, "count")));
+      snprintf(text, sizeof(text), "duplicate x%" PRIu64, number(field(action, "count")));
       quote(b, text);
     } else femu_sbuf_put_json_str(b, type->u.str_val);
     femu_sbuf_put_byte(b, '}');
@@ -191,7 +260,7 @@ femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const
     r->occurrence = global->value;
     r->local = local ? local->value : 0;
     r->function = local ? local->key + strlen(op) + 1 : NULL;
-    r->action = a;
+    r->rule_index = i;
     if (out.http && !invoke) continue;
     if (copies) { out.copies += (unsigned)copies; continue; }
     if (matches(type, "delay")) { out.delay = background ? seconds : out.delay + seconds; continue; }

@@ -251,6 +251,8 @@ typedef struct {
 typedef struct {
   char invocation_id[FEMU_FN_REC_ID_CAP];
   uint32_t function_index;
+  uint64_t sequence;
+  uint32_t attempt;
 } rt_late_event_t;
 
 #define RT_CAUSAL_RETENTION 512U
@@ -354,6 +356,7 @@ struct femu_fn_runtime {
   pid_t detached_pgids[FEMU_FN_MAX_FUNCTIONS * 2U];
   size_t detached_pgid_count;
   uint64_t next_blocking_req_id;
+  uint64_t blocking_ids[4];
   bool shutting_down;
   bool startup_failed;
   char startup_err[FEMU_FN_STARTUP_ERROR_CAP];
@@ -4736,7 +4739,7 @@ static bool rt_cb_auth_blocking(void *ctx,
   bool io_err = false;
   rt_python_lease_t lease = {0};
   rt_python_acquire(rt, &lease);
-  rt->active_blocking_count++;
+  rt->blocking_ids[rt->active_blocking_count++] = blocking_req_id;
 
   while (!rt_is_stopping(rt) && rt_mono_ms() < deadline && !eof_seen && !io_err) {
     bool made_progress = false;
@@ -6321,6 +6324,8 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
       rt_late_event_t *late = &rt->late_events[rt->late_event_count++];
       const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, rec->function_name);
       late->function_index = def ? (uint32_t)(def - rt->registry.defs) : UINT32_MAX;
+      late->sequence = rec->seq_id;
+      late->attempt = rec->attempt;
       rt_attempt_id(rec, late->invocation_id);
     }
     const char *failure = task ? "task dispatch deadline exceeded" : "background function execution timed out";
@@ -7091,13 +7096,35 @@ static void rt_worker_logs_json(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, b
   fn_db_puts(out, "]");
 }
 
+#define FEMU_EA_OUTBOX_MAX_RECORDS 3072U
+#define FEMU_EA_OUTBOX_MAX_BYTES (48U * 1024U * 1024U)
+
+static uint64_t rt_resource_bytes(const femu_fn_event_record_t *record) {
+  if (record->eventarc_retained_bytes) return record->eventarc_retained_bytes;
+  return record->event_json_len + record->params_json_len + record->retained_metadata_bytes;
+}
+
 char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
   fn_dynbuf_t out;
   fn_db_init(&out, 768U);
   femu_fn_activity_t activity = femu_fn_active_records(&rt->outbox);
+  uint64_t bytes_outstanding = 0, eventarc_bytes = 0;
+  size_t eventarc_records = 0;
+  for (size_t i = 0; i < rt->outbox.active_count; i++) {
+    const femu_fn_event_record_t *record = &rt->outbox.active[i];
+    if (!record->task_dispatch) bytes_outstanding += rt_resource_bytes(record);
+    if (!strcmp(record->trigger_type, "eventarc")) {
+      eventarc_records++;
+      eventarc_bytes += record->eventarc_retained_bytes;
+    }
+  }
   /* Source writes close their staged reservations within the same reactor turn. */
   fn_db_printf(&out, "{\"service\":\"functions\",\"gauges\":[{\"id\":\"outbox.records\",\"measure\":\"logical\","
                      "\"unit\":\"count\",\"current\":%u,\"limit\":%u,\"reclaimable\":0},"
+                     "{\"id\":\"outbox.bytes\",\"measure\":\"logical\",\"unit\":\"bytes\",\"current\":%" PRIu64
+                     ",\"limit\":%" PRIu64 ",\"reclaimable\":0},{\"id\":\"eventarc.records\",\"measure\":\"logical\","
+                     "\"unit\":\"count\",\"current\":%zu,\"limit\":%u,\"reclaimable\":0},{\"id\":\"eventarc.bytes\","
+                     "\"measure\":\"logical\",\"unit\":\"bytes\",\"current\":%" PRIu64 ",\"limit\":%u,\"reclaimable\":0},"
                      "{\"id\":\"history.records\",\"measure\":\"logical\","
                      "\"unit\":\"count\",\"current\":%zu,\"limit\":%u,\"reclaimable\":0},"
                      "{\"id\":\"dead_letters.records\",\"measure\":\"logical\",\"unit\":\"count\","
@@ -7107,6 +7134,8 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
                      "\"limit\":null,\"reclaimable\":0}],"
                      "\"refusals\":[{\"reason\":\"schedule.overlap\",\"count\":%" PRIu64 "}",
                femu_fn_outbox_event_count(rt->outbox.active_count, activity.tasks_in_flight), FEMU_FN_MAX_ACTIVE_RECORDS,
+               bytes_outstanding, (uint64_t)FEMU_FN_MAX_ACTIVE_BYTES, eventarc_records, FEMU_EA_OUTBOX_MAX_RECORDS,
+               eventarc_bytes, FEMU_EA_OUTBOX_MAX_BYTES,
                rt->ui_history.count, FEMU_UI_HISTORY_LIMIT, rt->ui_dead_letters.count, FEMU_UI_DEAD_LETTER_LIMIT,
                rt_running_worker_count(rt), rt->srv->functions_max_running,
                activity.tasks_in_flight, rt->schedule_overlap_rejected);
@@ -7120,26 +7149,29 @@ char *femu_fn_runtime_resource_service(const femu_fn_runtime_t *rt) {
   fn_db_printf(&out, "],\"roots\":{\"total\":%zu,\"truncated\":%s,\"items\":[", total, total > 64 ? "true" : "false");
   for (size_t i = 0; i < total && i < 64; i++) {
     const char *kind = "invocation";
-    char id[FEMU_FN_REC_ID_CAP];
+    char id[FEMU_FN_REC_ID_CAP] = {0};
     size_t bytes = 0;
     if (i < rt->outbox.active_count) {
       const femu_fn_event_record_t *record = &rt->outbox.active[i];
-      if (record->state == FEMU_FN_EV_RUNNING) rt_attempt_id(record, id);
+      if (record->state == FEMU_FN_EV_RUNNING)
+        snprintf(id, sizeof(id), "%" PRIu64 "-%u", record->seq_id, record->attempt);
       else {
         kind = record->state == FEMU_FN_EV_RETRY_WAITING ? "event.retry" : "event.pending";
         snprintf(id, sizeof(id), "EventId(%" PRIu64 ")", record->seq_id);
-        bytes = record->event_json_len + record->params_json_len;
+        bytes = rt_resource_bytes(record);
       }
     } else {
       size_t index = i - rt->outbox.active_count;
-      if (index < rt->late_event_count) snprintf(id, sizeof(id), "%s", rt->late_events[index].invocation_id);
+      if (index < rt->late_event_count)
+        snprintf(id, sizeof(id), "%" PRIu64 "-%u", rt->late_events[index].sequence, rt->late_events[index].attempt);
       else if (index < rt->late_event_count + rt->auth_pending_count) {
         kind = "event.pending";
         snprintf(id, sizeof(id), "auth-%zu", index - rt->late_event_count);
       } else {
         index -= rt->late_event_count + rt->auth_pending_count;
-        snprintf(id, sizeof(id), "blocking-%zu", index);
-        for (size_t j = 0; j < FEMU_FN_MAX_HTTP_PROXIES; j++) {
+        if (index >= rt->active_http_count) {
+          snprintf(id, sizeof(id), "blocking-auth-%" PRIu64, rt->blocking_ids[index - rt->active_http_count]);
+        } else for (size_t j = 0; j < FEMU_FN_MAX_HTTP_PROXIES; j++) {
           if (!rt->proxies[j].active) continue;
           if (!index) {
             snprintf(id, sizeof(id), "http-%" PRIu64, rt->proxies[j].history_event);
@@ -7987,8 +8019,6 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   return 200U;
 }
 
-#define FEMU_EA_OUTBOX_MAX_RECORDS 3072U
-#define FEMU_EA_OUTBOX_MAX_BYTES (48U * 1024U * 1024U)
 #define FEMU_EA_IPC_MAX_EVENT_BYTES (16U * 1024U * 1024U - 4096U)
 
 static bool rt_ea_valid_event_type(const char *s, size_t n) {
