@@ -1092,7 +1092,9 @@ static int io_error(const char *action, const char *path, int code) {
 static int schema_command(int argc, char **argv) {
   const size_t len = sizeof(config_schema) - 1U;
   if (argc == 3) {
+#ifdef SIGPIPE
     (void)signal(SIGPIPE, SIG_IGN);
+#endif
     if ((fwrite(config_schema, 1U, len, stdout) == len && fflush(stdout) == 0) || errno == EPIPE) return 0;
     return io_error("write", "the schema", errno);
   }
@@ -1877,7 +1879,9 @@ static int inspect_command(int argc, char **argv, bool manifest) {
   }
   const femu_json_val_t *hosting = o.firebase && !skip && (!selection.given || selection.hosting) ? show_member(&fb_root, "hosting") : NULL;
   if (!femu_firebase_json_inspect_project(o.firebase, &fb, discovery, o.project, cfg.auth_project, hosting, err, sizeof(err))) goto done;
+#ifdef SIGPIPE
   (void)signal(SIGPIPE, SIG_IGN);
+#endif
   for (size_t i = 0; o.show && path && i < cfg.ineffective_count; ++i)
     fprintf(stderr, "note: %s: %s" FEMU_CONFIG_NO_EFFECT "\n", path, cfg.ineffective[i]);
   if (o.show)

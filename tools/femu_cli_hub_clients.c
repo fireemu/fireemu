@@ -2,21 +2,29 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_cli_hub_clients.h"
 
+#ifdef _WIN32
+#define send femu_win_send
+#else
 #include <arpa/inet.h>
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifndef _WIN32
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -645,7 +653,11 @@ static int environment(client_t *c, bool json, bool shell) {
 
   char *output = NULL;
   size_t length = 0;
+#ifdef _WIN32
+  FILE *stream = tmpfile();
+#else
   FILE *stream = open_memstream(&output, &length);
+#endif
   if (!stream) return error(1, "out of memory");
   bool first = true, ok = true;
   if (json) fputc('{', stream);
@@ -677,6 +689,14 @@ static int environment(client_t *c, bool json, bool shell) {
   }
   if (json) fputs(first ? "}\n" : "\n}\n", stream);
   if (ferror(stream)) ok = false;
+#ifdef _WIN32
+  long end = ftell(stream);
+  if (end < 0 || fseek(stream, 0, SEEK_SET) || !(output = malloc((size_t)end + 1))) ok = false;
+  else {
+    length = fread(output, 1, (size_t)end, stream);
+    if (length != (size_t)end) ok = false;
+  }
+#endif
   if (fclose(stream)) ok = false;
   int rc = 0;
   if (!ok) rc = error(1, "out of memory");

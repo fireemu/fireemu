@@ -5,7 +5,9 @@
 #include "femu_cli_doctor.h"
 #include "femu_cli_init.h"
 #include "femu_cli_exec.h"
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 #include <inttypes.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -2470,6 +2472,9 @@ static int cmd_test_world_config(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+  if (!femu_win_init()) return 1;
+#endif
   if (argc >= 2 && !strcmp(argv[1], "__test-world-config")) return cmd_test_world_config(argc, argv);
   int help = femu_cli_help(argc, argv);
   if (help >= 0) return help;

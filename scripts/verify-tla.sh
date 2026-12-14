@@ -504,6 +504,7 @@ schedule_tlc_violation FunctionsPublishIds refused Position
 schedule_tlc FunctionsTaskManualState "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsTaskManualState priority OutboxFirst
 schedule_tlc_violation FunctionsTaskManualState scope IdleScopes
+schedule_tlc Win32Child "$TLC_WORKERS_LIGHT"
 schedule_tlc ListenerSelection "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenerSelection reserve Reservation
 schedule_tlc_violation ListenerSelection announce Publication

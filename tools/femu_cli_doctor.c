@@ -12,13 +12,17 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifndef _WIN32
 #include <netdb.h>
 #include <poll.h>
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,6 +31,8 @@
 #include <sys/acl.h>
 #include <sys/mount.h>
 #define OS "darwin"
+#elif defined(_WIN32)
+#define OS "win32"
 #else
 #define OS "linux"
 #endif
@@ -803,7 +809,9 @@ int femu_cli_doctor(int argc, char **argv) {
   if (argc == 4) {
     export_path = NULL;
     fflush(stdout);
+#ifdef SIGPIPE
     signal(SIGPIPE, SIG_IGN);
+#endif
     if (!control(argv[3])) {
       fputc('\n', stderr);
       return 1;

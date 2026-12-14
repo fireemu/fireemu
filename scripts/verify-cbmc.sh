@@ -396,6 +396,7 @@ harness verification/cbmc/verify_functions_retry_idle.c proof_functions_retry_id
 harness verification/cbmc/verify_functions_task_manual_state.c proof_functions_task_manual_state 0 "" "--object-bits 12 --unwind 6 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_cli_doctor.c proof_cli_doctor 0 "" "--unwind 1 --unsigned-overflow-check"
 harness verification/cbmc/verify_cli_init.c proof_cli_init 0 "" "--unwind 1 --unsigned-overflow-check"
+harness verification/cbmc/win32_poll.c proof_win32_poll 0 "" "--unwind 1"
 harness verification/cbmc/verify_listener_selection.c proof_listener_selection 0 "" "--unwind 1 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_config_port.c proof_storage_config_port 0 "" "--unwind 4 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_targets.c proof_storage_targets 0 "" "--unwind 6 --unsigned-overflow-check"

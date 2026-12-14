@@ -62,7 +62,12 @@ static void reclaim_locator(const char *path) {
 
 const char *femu_hub_temp_dir(char *user_tmp, size_t capacity) {
   const char *tmp = getenv("TMPDIR");
-#ifdef __APPLE__
+#ifdef _WIN32
+  if (!tmp || !*tmp) {
+    DWORD n = GetTempPathA((DWORD)capacity, user_tmp);
+    if (n && n < capacity) tmp = user_tmp;
+  }
+#elif defined(__APPLE__)
   if (!tmp) {
     size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, user_tmp, capacity);
     if (n && n <= capacity) tmp = user_tmp;

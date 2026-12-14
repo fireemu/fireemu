@@ -1340,7 +1340,9 @@ bool femu_crypto_random_bytes(uint8_t *out, size_t len) {
     return false;
   }
 #endif
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#if defined(_WIN32)
+  return femu_win_random(out, len);
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
   arc4random_buf(out, len);
   return true;
 #else

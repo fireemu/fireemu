@@ -10,8 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/wait.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -46,12 +48,16 @@ static char *trim_line(char *line) {
 
 static bool run_probe(const char *source, const char *python, const char *display, FILE *out, FILE *err, int *status,
                       char *error, size_t cap) {
-  char sandbox[] = "/tmp/fireemu-py-probe-XXXXXX";
+  char sandbox[PATH_MAX] = "/tmp/fireemu-py-probe-XXXXXX";
+#ifdef _WIN32
+  if (!femu_win_temp(sandbox, sizeof(sandbox))) {
+#else
   if (!mkdtemp(sandbox)) {
+#endif
     snprintf(error, cap, "cannot create probe credential sandbox: %s", strerror(errno));
     return false;
   }
-  char cloud[128], credentials[128];
+  char cloud[PATH_MAX + 64], credentials[PATH_MAX + 64];
   snprintf(cloud, sizeof cloud, "CLOUDSDK_CONFIG=%s/gcloud-empty", sandbox);
   snprintf(credentials, sizeof credentials, "GOOGLE_APPLICATION_CREDENTIALS=%s/no-credentials.json", sandbox);
   char *directory = strchr(cloud, '=') + 1;
@@ -71,6 +77,19 @@ static bool run_probe(const char *source, const char *python, const char *displa
     ++count;
   }
   int output = fileno(out), diagnostic = fileno(err);
+#ifdef _WIN32
+  char *args[] = {(char *)python, "-I", "-B", "-c", (char *)probe, NULL};
+  pid_t child = femu_win_spawn(python, args, env, source, input, output, diagnostic);
+  if (child < 0) goto done;
+  ULONGLONG start = GetTickCount64();
+  while (GetTickCount64() - start < 30000 && _filelengthi64(output) <= 65536 && _filelengthi64(diagnostic) <= 65536) {
+    if (waitpid(child, status, WNOHANG) == child) { ok = true; goto done; }
+    Sleep(10);
+  }
+  kill(-child, SIGKILL);
+  waitpid(child, status, 0);
+  snprintf(error, cap, "interpreter probe exceeded time or output limit");
+#else
   long max_fd = sysconf(_SC_OPEN_MAX);
   struct timespec start, now;
   clock_gettime(CLOCK_MONOTONIC, &start);
@@ -119,6 +138,7 @@ static bool run_probe(const char *source, const char *python, const char *displa
     }
     nanosleep(&(struct timespec){0, 10000000}, NULL);
   }
+#endif
 done:
   if (!ok && !*error) snprintf(error, cap, "cannot run %s: %s (os error %d)", display, strerror(errno), errno);
   if (input >= 0) close(input);
@@ -130,6 +150,12 @@ done:
   return ok;
 }
 
+#ifdef _WIN32
+#define FEMU_VENV_PYTHON "/Scripts/python.exe"
+#else
+#define FEMU_VENV_PYTHON "/bin/python"
+#endif
+
 bool femu_python_preflight(const char *source, const char *runtime, femu_python_env_t *env, char *error, size_t cap) {
   if (!error || !cap) return false;
   *error = 0;
@@ -139,7 +165,7 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
   snprintf(bin, sizeof bin, "python3%s%s", declared ? "." : "", declared ? runtime + 7 : "");
   struct stat st;
   if (snprintf(env->venv, PATH_MAX, "%s/venv", source) >= PATH_MAX ||
-      snprintf(env->interpreter, PATH_MAX, "%s/bin/python", env->venv) >= PATH_MAX ||
+      snprintf(env->interpreter, PATH_MAX, "%s" FEMU_VENV_PYTHON, env->venv) >= PATH_MAX ||
       stat(env->interpreter, &st) || !S_ISREG(st.st_mode)) {
     snprintf(error, cap, "Failed to find location of Firebase Functions SDK: Missing virtual environment at venv directory. Did you forget to run '%s -m venv venv'?", bin);
     return false;
@@ -149,7 +175,7 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
     return false;
   }
   char absolute[PATH_MAX], executable[PATH_MAX];
-  if (!realpath(source, absolute) || snprintf(executable, PATH_MAX, "%s/venv/bin/python", absolute) >= PATH_MAX) {
+  if (!realpath(source, absolute) || snprintf(executable, PATH_MAX, "%s/venv" FEMU_VENV_PYTHON, absolute) >= PATH_MAX) {
     snprintf(error, cap, "cannot resolve %s", source);
     return false;
   }

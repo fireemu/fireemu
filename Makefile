@@ -211,13 +211,13 @@ test-cli-hub-clients: build/femu_cli
 	./build/test_cli_hub_clients
 	python3 test/test_cli_hub_clients.py
 
-test: test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test: test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	@$(MAKE) --no-print-directory test-cli-hub-clients
 	sh scripts/run-suites.sh ./build/test_main
 
-test-serial: test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test-serial: test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	./build/test_main
@@ -498,3 +498,30 @@ verify-all-serial: test-cbmc-program verify-pict verify-tla verify-smt verify-fs
 
 clean:
 	rm -rf build tools/diff-oracle/target
+
+# Supply both WIN_ZLIB_CPPFLAGS and WIN_ZLIB_LIBS for gzip support.
+WIN_CC ?= zig cc -target x86_64-windows-gnu
+build/femu_cli.exe: export ZIG_GLOBAL_CACHE_DIR ?= $(CURDIR)/build/zig
+WIN_ZLIB_CPPFLAGS ?=
+WIN_ZLIB_LIBS ?=
+ifeq ($(strip $(WIN_ZLIB_LIBS)),)
+WIN_FEATURES := -DFEMU_NO_ZLIB
+endif
+WIN_ROOT := build/win32/$(if $(WIN_FEATURES),plain,zlib)
+WIN_OBJS := $(CLI_OBJS:$(OBJ_ROOT)/cli/%=$(WIN_ROOT)/%) $(WIN_ROOT)/native/os/femu_win32_compat.o
+-include $(wildcard $(WIN_OBJS:.o=.d))
+$(WIN_ROOT)/%.o: %.c native/os/femu_win32_compat.h
+	@mkdir -p $(dir $@)
+	$(WIN_CC) $(CFLAGS) $(CPPFLAGS) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
+
+.PHONY: win32-link
+build/femu_cli.exe: $(WIN_OBJS) win32-link
+	$(WIN_CC) $(WIN_OBJS) $(WIN_ZLIB_LIBS) -lws2_32 -lbcrypt -lm -lpthread -o $@
+
+.PHONY: test-win32-poll
+test-win32-poll: build/test_win32_poll
+	./build/test_win32_poll
+
+build/test_win32_poll: test/test_win32_poll.c native/os/femu_win32_poll_policy.h native/runtime/pal.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -Inative/runtime -Inative/os test/test_win32_poll.c -o $@

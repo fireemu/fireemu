@@ -1,0 +1,817 @@
+#include "femu_win32_compat.h"
+#include "femu_win32_poll_policy.h"
+#include <bcrypt.h>
+#include <tlhelp32.h>
+
+static void cleanup(void) { WSACleanup(); }
+
+bool femu_win_init(void) {
+  WSADATA data;
+  if (WSAStartup(MAKEWORD(2, 2), &data))
+    return false;
+  if (atexit(cleanup)) {
+    WSACleanup();
+    return false;
+  }
+  _set_fmode(_O_BINARY);
+  return true;
+}
+
+static void (*on_stop)(int);
+static BOOL WINAPI control(DWORD event) {
+  if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT)
+    return FALSE;
+  if (!on_stop)
+    return FALSE;
+  if (on_stop != SIG_IGN)
+    on_stop(SIGINT);
+  return TRUE;
+}
+
+bool femu_win_console(void (*handler)(int)) {
+  if (on_stop)
+    SetConsoleCtrlHandler(control, FALSE);
+  on_stop = handler;
+  return !handler || SetConsoleCtrlHandler(control, TRUE);
+}
+
+bool femu_win_random(void *buf, size_t len) {
+  if (len <= ULONG_MAX && !BCryptGenRandom(NULL, buf, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG))
+    return true;
+  SecureZeroMemory(buf, len);
+  return false;
+}
+
+int femu_win_clock(int id, struct timespec *t) {
+  if (id == CLOCK_MONOTONIC) {
+    LARGE_INTEGER ticks, hz;
+    if (!QueryPerformanceFrequency(&hz) || !QueryPerformanceCounter(&ticks))
+      return -1;
+    t->tv_sec = ticks.QuadPart / hz.QuadPart;
+    t->tv_nsec = (long)((ticks.QuadPart % hz.QuadPart) * 1000000000LL / hz.QuadPart);
+  } else if (id == CLOCK_REALTIME) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t ticks = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ULL;
+    t->tv_sec = ticks / 10000000;
+    t->tv_nsec = (long)(ticks % 10000000) * 100;
+  } else {
+    errno = EINVAL;
+    return -1;
+  }
+  return 0;
+}
+
+/* The reactor uses int keys. Reserve a range above the CRT descriptor limit. */
+enum { SOCKET_BASE = 65536, SOCKET_COUNT = 16384 };
+static SOCKET sockets[SOCKET_COUNT];
+static SRWLOCK socket_lock = SRWLOCK_INIT;
+
+bool femu_win_is_socket(int fd) { return fd >= SOCKET_BASE && fd < SOCKET_BASE + SOCKET_COUNT; }
+
+SOCKET femu_win_socket_handle(int fd) { return femu_win_is_socket(fd) ? sockets[fd - SOCKET_BASE] : INVALID_SOCKET; }
+
+int femu_win_result(int rc) {
+  if (rc != SOCKET_ERROR)
+    return rc;
+  switch (WSAGetLastError()) {
+  case WSAEWOULDBLOCK:
+    errno = EAGAIN;
+    break;
+  case WSAEINTR:
+    errno = EINTR;
+    break;
+  case WSAECONNRESET:
+    errno = ECONNRESET;
+    break;
+  case WSAECONNREFUSED:
+    errno = ECONNREFUSED;
+    break;
+  case WSAEADDRINUSE:
+    errno = EADDRINUSE;
+    break;
+  case WSAETIMEDOUT:
+    errno = ETIMEDOUT;
+    break;
+  default:
+    errno = EIO;
+  }
+  return -1;
+}
+
+int femu_win_socket(SOCKET sock) {
+  if (sock == INVALID_SOCKET)
+    return femu_win_result(SOCKET_ERROR);
+  AcquireSRWLockExclusive(&socket_lock);
+  for (int i = 0; i < SOCKET_COUNT; ++i) {
+    if (!sockets[i]) {
+      sockets[i] = sock;
+      ReleaseSRWLockExclusive(&socket_lock);
+      return i + SOCKET_BASE;
+    }
+  }
+  ReleaseSRWLockExclusive(&socket_lock);
+  closesocket(sock);
+  errno = EMFILE;
+  return -1;
+}
+
+#undef connect
+int femu_win_connect(int fd, const struct sockaddr *addr, int len) {
+  int rc = femu_win_result(connect(femu_win_socket_handle(fd), addr, len));
+  if (rc < 0 && errno == EAGAIN)
+    errno = EINPROGRESS;
+  return rc;
+}
+
+static HANDLE handle(int fd) { return (HANDLE)_get_osfhandle(fd); }
+
+int femu_win_close(int fd) {
+  if (!femu_win_is_socket(fd))
+    return _close(fd);
+  AcquireSRWLockExclusive(&socket_lock);
+  SOCKET sock = sockets[fd - SOCKET_BASE];
+  sockets[fd - SOCKET_BASE] = 0;
+  ReleaseSRWLockExclusive(&socket_lock);
+  return femu_win_result(closesocket(sock));
+}
+
+int fcntl(int fd, int op, ...) {
+  HANDLE h = femu_win_is_socket(fd) ? (HANDLE)femu_win_socket_handle(fd) : handle(fd);
+  if (op == F_DUPFD_CLOEXEC) {
+    int copy = _dup(fd);
+    if (copy < 0 || SetHandleInformation(handle(copy), HANDLE_FLAG_INHERIT, 0))
+      return copy;
+    _close(copy);
+    return -1;
+  }
+  if (op == F_SETFD)
+    return SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) ? 0 : -1;
+  if (op == F_GETFD || op == F_GETFL)
+    return 0;
+  if (op != F_SETFL) {
+    errno = EINVAL;
+    return -1;
+  }
+  va_list args;
+  va_start(args, op);
+  DWORD mode = (va_arg(args, int) & O_NONBLOCK) ? 1 : 0;
+  va_end(args);
+  if (femu_win_is_socket(fd))
+    return femu_win_result(ioctlsocket((SOCKET)h, FIONBIO, &mode));
+  if (GetFileType(h) != FILE_TYPE_PIPE)
+    return 0;
+  return SetNamedPipeHandleState(h, &mode, NULL, NULL) ? 0 : -1;
+}
+
+ssize_t femu_win_read(int fd, void *buf, size_t n) {
+  if (femu_win_is_socket(fd))
+    return recv(fd, buf, n, 0);
+  HANDLE h = handle(fd);
+  DWORD mode, available;
+  if (n && GetFileType(h) == FILE_TYPE_PIPE && GetNamedPipeHandleStateA(h, &mode, NULL, NULL, NULL, NULL, 0) &&
+      (mode & PIPE_NOWAIT)) {
+    if (!PeekNamedPipe(h, NULL, 0, NULL, &available, NULL)) {
+      if (GetLastError() == ERROR_BROKEN_PIPE)
+        return 0;
+      errno = EIO;
+      return -1;
+    }
+    if (!available) {
+      errno = EAGAIN;
+      return -1;
+    }
+    if (n > available)
+      n = available;
+  }
+  int rc = _read(fd, buf, (unsigned)n);
+  if (rc < 0 && GetLastError() == ERROR_NO_DATA)
+    errno = EAGAIN;
+  return rc;
+}
+
+ssize_t femu_win_write(int fd, const void *buf, size_t n) {
+  if (femu_win_is_socket(fd))
+    return femu_win_send(fd, buf, n, 0);
+  bool is_pipe = GetFileType(handle(fd)) == FILE_TYPE_PIPE;
+  int rc = _write(fd, buf, n > INT_MAX ? INT_MAX : (unsigned)n);
+  if (is_pipe && n && (!rc || (rc < 0 && GetLastError() == ERROR_NO_DATA))) {
+    errno = EAGAIN;
+    return -1;
+  }
+  return rc;
+}
+
+/* WSAPoll accepts sockets only. Sample worker pipes between bounded waits. */
+int femu_win_poll(struct pollfd *fds, nfds_t count, int timeout, int(WSAAPI *wait_sockets)(WSAPOLLFD *, ULONG, INT)) {
+  WSAPOLLFD net[256];
+  ULONG index[256], used = 0;
+  ULONGLONG start = GetTickCount64();
+  if (count > 256) {
+    errno = EINVAL;
+    return -1;
+  }
+  for (ULONG i = 0; i < count; ++i) {
+    int fd = (int)fds[i].fd;
+    fds[i].revents = 0;
+    if (femu_win_is_socket(fd)) {
+      index[used] = i;
+      net[used++] = (WSAPOLLFD){femu_win_socket_handle(fd), fds[i].events, 0};
+    }
+  }
+  for (;;) {
+    int ready = 0;
+    for (ULONG i = 0; i < count && used < count; ++i) {
+      int fd = (int)fds[i].fd;
+      if (fd < 0 || femu_win_is_socket(fd))
+        continue;
+      HANDLE h = handle(fd);
+      DWORD bytes = 0;
+      bool rd = (fds[i].events & POLLIN) != 0, wr = (fds[i].events & POLLOUT) != 0;
+      bool pipe_handle = GetFileType(h) == FILE_TYPE_PIPE;
+      bool closed = pipe_handle && rd && !wr && !PeekNamedPipe(h, NULL, 0, NULL, &bytes, NULL);
+      switch (femu_win_pipe_events(pipe_handle, rd, wr, bytes != 0, closed)) {
+      case 1:
+        fds[i].revents = POLLIN;
+        break;
+      case 2:
+        fds[i].revents = POLLOUT;
+        break;
+      case 4:
+        fds[i].revents = POLLHUP;
+        break;
+      default:
+        if (!pipe_handle && rd && !WaitForSingleObject(h, 0))
+          fds[i].revents = POLLIN;
+      }
+      if (fds[i].revents)
+        ++ready;
+    }
+    ULONGLONG elapsed = GetTickCount64() - start;
+    int delay = timeout < 0 ? -1 : elapsed >= (ULONG)timeout ? 0 : timeout - (int)elapsed;
+    if (ready)
+      delay = 0;
+    if (used < count && (delay < 0 || delay > 5))
+      delay = 5;
+    if (used) {
+      int n = femu_win_result(wait_sockets(net, used, delay));
+      if (n < 0)
+        return -1;
+      for (ULONG i = 0; i < used; ++i)
+        fds[index[i]].revents = net[i].revents;
+      ready += n;
+    } else
+      Sleep((DWORD)delay);
+    if (ready || !delay || used == count)
+      return ready;
+  }
+}
+
+static int file_error(void) {
+  switch (GetLastError()) {
+  case ERROR_FILE_NOT_FOUND:
+  case ERROR_PATH_NOT_FOUND:
+    errno = ENOENT;
+    break;
+  case ERROR_ALREADY_EXISTS:
+  case ERROR_FILE_EXISTS:
+    errno = EEXIST;
+    break;
+  case ERROR_ACCESS_DENIED:
+  case ERROR_SHARING_VIOLATION:
+    errno = EACCES;
+    break;
+  default:
+    errno = EIO;
+  }
+  return -1;
+}
+
+static bool relative_path(int fd, const char *leaf, char path[PATH_MAX]) {
+  DWORD len = GetFinalPathNameByHandleA(handle(fd), path, PATH_MAX, FILE_NAME_NORMALIZED);
+  if (!len || len >= PATH_MAX) {
+    errno = EBADF;
+    return false;
+  }
+  if (len >= 6 && !strncmp(path, "\\\\?\\", 4) && path[5] == ':') {
+    memmove(path, path + 4, len - 3);
+    len -= 4;
+  }
+  if (leaf) {
+    if (strpbrk(leaf, "/\\:")) {
+      errno = EINVAL;
+      return false;
+    }
+    if (strlen(leaf) + len + 2 > PATH_MAX) {
+      errno = ENAMETOOLONG;
+      return false;
+    }
+    path[len++] = '\\';
+    strcpy(path + len, leaf);
+  }
+  return true;
+}
+
+int femu_win_open(const char *path, int flags, ...) {
+  if (!strcmp(path, "/dev/null"))
+    path = "NUL";
+  DWORD access = flags & O_RDWR ? GENERIC_READ | GENERIC_WRITE : flags & O_WRONLY ? GENERIC_WRITE : GENERIC_READ;
+  DWORD action = flags & O_CREAT ? (flags & O_EXCL ? CREATE_NEW : OPEN_ALWAYS) : OPEN_EXISTING;
+  DWORD attr = FILE_FLAG_BACKUP_SEMANTICS;
+  if (flags & O_NOFOLLOW)
+    attr |= FILE_FLAG_OPEN_REPARSE_POINT;
+  HANDLE h =
+      CreateFileA(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, action, attr, NULL);
+  if (h == INVALID_HANDLE_VALUE)
+    return file_error();
+  BY_HANDLE_FILE_INFORMATION info;
+  if ((flags & (O_NOFOLLOW | O_DIRECTORY)) &&
+      (!GetFileInformationByHandle(h, &info) ||
+       ((flags & O_NOFOLLOW) && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) ||
+       ((flags & O_DIRECTORY) && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)))) {
+    CloseHandle(h);
+    errno = EACCES;
+    return -1;
+  }
+  if ((flags & O_TRUNC) && !SetEndOfFile(h)) {
+    CloseHandle(h);
+    errno = EIO;
+    return -1;
+  }
+  int fd = _open_osfhandle((intptr_t)h, _O_BINARY | _O_NOINHERIT | (flags & (O_APPEND | O_RDONLY | O_WRONLY | O_RDWR)));
+  if (fd < 0)
+    CloseHandle(h);
+  return fd;
+}
+
+int openat(int fd, const char *leaf, int flags, ...) {
+  char path[PATH_MAX];
+  return relative_path(fd, leaf, path) ? femu_win_open(path, flags) : -1;
+}
+
+int lstat(const char *path, struct stat *st) {
+  DWORD attr = GetFileAttributesA(path);
+  if (attr == INVALID_FILE_ATTRIBUTES)
+    return file_error();
+  if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+    memset(st, 0, sizeof(*st));
+    st->st_mode = 0120000;
+    return 0;
+  }
+  return stat(path, st);
+}
+
+int fstatat(int fd, const char *leaf, struct stat *st, int flags) {
+  char path[PATH_MAX];
+  if (!relative_path(fd, leaf, path))
+    return -1;
+  return flags & AT_SYMLINK_NOFOLLOW ? lstat(path, st) : stat(path, st);
+}
+
+int mkdirat(int fd, const char *leaf, int mode) {
+  (void)mode;
+  char path[PATH_MAX];
+  return relative_path(fd, leaf, path) ? _mkdir(path) : -1;
+}
+
+int unlinkat(int fd, const char *leaf, int flags) {
+  char path[PATH_MAX];
+  if (!relative_path(fd, leaf, path))
+    return -1;
+  return flags & AT_REMOVEDIR ? _rmdir(path) : _unlink(path);
+}
+
+int femu_win_replace(const char *from, const char *to) {
+  return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : file_error();
+}
+
+int renameat(int a, const char *src, int b, const char *dst) {
+  char from[PATH_MAX], to[PATH_MAX];
+  return relative_path(a, src, from) && relative_path(b, dst, to) ? femu_win_replace(from, to) : -1;
+}
+
+int faccessat(int fd, const char *leaf, int mode, int flags) {
+  (void)flags;
+  char path[PATH_MAX];
+  return relative_path(fd, leaf, path) ? _access(path, mode & 6) : -1;
+}
+
+int fchmod(int fd, int mode) {
+  char path[PATH_MAX];
+  return relative_path(fd, NULL, path) ? _chmod(path, mode & 0600) : -1;
+}
+
+int link(const char *from, const char *to) { return CreateHardLinkA(to, from, NULL) ? 0 : file_error(); }
+
+/* Keep the directory fd live until closedir: callers perform openat while enumerating. */
+struct femu_win_dir {
+  HANDLE search;
+  WIN32_FIND_DATAA data;
+  struct dirent current;
+  int fd;
+  bool first;
+};
+
+DIR *fdopendir(int fd) {
+  char path[PATH_MAX];
+  if (!relative_path(fd, "*", path))
+    return NULL;
+  DIR *dir = calloc(1, sizeof(*dir));
+  if (!dir)
+    return NULL;
+  dir->fd = fd;
+  dir->search = FindFirstFileA(path, &dir->data);
+  if (dir->search == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_NOT_FOUND) {
+    file_error();
+    free(dir);
+    return NULL;
+  }
+  dir->first = true;
+  return dir;
+}
+
+DIR *femu_win_opendir(const char *path) {
+  int fd = femu_win_open(path, O_RDONLY | O_DIRECTORY);
+  if (fd < 0)
+    return NULL;
+  DIR *dir = fdopendir(fd);
+  if (!dir)
+    _close(fd);
+  return dir;
+}
+
+struct dirent *femu_win_readdir(DIR *dir) {
+  if (dir->search == INVALID_HANDLE_VALUE)
+    return NULL;
+  if (!dir->first && !FindNextFileA(dir->search, &dir->data)) {
+    if (GetLastError() != ERROR_NO_MORE_FILES)
+      file_error();
+    return NULL;
+  }
+  dir->first = false;
+  size_t n = strlen(dir->data.cFileName);
+  if (n >= sizeof(dir->current.d_name)) {
+    errno = ENAMETOOLONG;
+    return NULL;
+  }
+  memcpy(dir->current.d_name, dir->data.cFileName, n + 1);
+  dir->current.d_namlen = (unsigned short)n;
+  return &dir->current;
+}
+
+int femu_win_closedir(DIR *dir) {
+  if (dir->search != INVALID_HANDLE_VALUE)
+    FindClose(dir->search);
+  int result = _close(dir->fd);
+  free(dir);
+  return result;
+}
+
+char *realpath(const char *path, char *out) {
+  int fd = femu_win_open(path, O_RDONLY);
+  if (fd < 0)
+    return NULL;
+  char buf[PATH_MAX];
+  bool ok = relative_path(fd, NULL, buf);
+  _close(fd);
+  if (!ok)
+    return NULL;
+  for (char *p = buf; *p; ++p)
+    if (*p == '\\')
+      *p = '/';
+  return out ? strcpy(out, buf) : strdup(buf);
+}
+
+ssize_t readlink(const char *path, char *out, size_t cap) {
+  if (strcmp(path, "/proc/self/exe")) {
+    errno = EINVAL;
+    return -1;
+  }
+  DWORD n = GetModuleFileNameA(NULL, out, (DWORD)cap);
+  if (!n || n >= cap)
+    return file_error();
+  return n;
+}
+
+ssize_t readlinkat(int fd, const char *leaf, char *out, size_t cap) {
+  char path[PATH_MAX];
+  if (!relative_path(fd, leaf, path))
+    return -1;
+  char resolved[PATH_MAX];
+  if (!realpath(path, resolved))
+    return -1;
+  size_t len = strlen(resolved);
+  if (len > cap)
+    len = cap;
+  memcpy(out, resolved, len);
+  return (ssize_t)len;
+}
+
+static ssize_t positioned(int fd, void *buf, size_t len, off_t pos, bool writing) {
+  OVERLAPPED ov = {0};
+  ov.Offset = (DWORD)pos;
+  ov.OffsetHigh = (DWORD)((uint64_t)pos >> 32);
+  DWORD n;
+  if (len > INT_MAX)
+    len = INT_MAX;
+  if (writing ? WriteFile(handle(fd), buf, (DWORD)len, &n, &ov) : ReadFile(handle(fd), buf, (DWORD)len, &n, &ov))
+    return n;
+  if (!writing && GetLastError() == ERROR_HANDLE_EOF)
+    return 0;
+  return file_error();
+}
+
+ssize_t pread(int fd, void *buf, size_t len, off_t pos) { return positioned(fd, buf, len, pos, false); }
+ssize_t pwrite(int fd, const void *buf, size_t len, off_t pos) { return positioned(fd, (void *)buf, len, pos, true); }
+
+ssize_t getline(char **line, size_t *cap, FILE *in) {
+  size_t n = 0;
+  int ch;
+  while ((ch = fgetc(in)) != EOF) {
+    if (!*line || n + 1 >= *cap) {
+      if (n > SIZE_MAX / 2 - 64)
+        return -1;
+      size_t next = 2 * n + 128;
+      char *p = realloc(*line, next);
+      if (!p)
+        return -1;
+      *line = p;
+      *cap = next;
+    }
+    (*line)[n++] = (char)ch;
+    if (ch == '\n')
+      break;
+  }
+  if (!n)
+    return -1;
+  (*line)[n] = 0;
+  return (ssize_t)n;
+}
+
+char *strndup(const char *s, size_t n) {
+  size_t len = strnlen(s, n);
+  char *out = malloc(len + 1);
+  if (out) {
+    memcpy(out, s, len);
+    out[len] = 0;
+  }
+  return out;
+}
+
+int asprintf(char **out, const char *format, ...) {
+  va_list ap;
+  va_start(ap, format);
+  int n = vsnprintf(NULL, 0, format, ap);
+  va_end(ap);
+  if (n < 0 || !(*out = malloc((size_t)n + 1)))
+    return -1;
+  va_start(ap, format);
+  vsnprintf(*out, (size_t)n + 1, format, ap);
+  va_end(ap);
+  return n;
+}
+
+char *strptime(const char *text, const char *fmt, struct tm *t) {
+  if (strcmp(fmt, "%a, %d %b %Y %H:%M:%S GMT"))
+    return NULL;
+  char month[4];
+  int year, end = 0;
+  if (sscanf(text, "%*3s, %2d %3s %4d %2d:%2d:%2d GMT%n", &t->tm_mday, month, &year, &t->tm_hour, &t->tm_min,
+             &t->tm_sec, &end) != 6 ||
+      !end)
+    return NULL;
+  for (int i = 0; i < 12; ++i) {
+    if (!_strnicmp(month, &"JanFebMarAprMayJunJulAugSepOctNovDec"[3 * i], 3)) {
+      t->tm_year = year - 1900;
+      t->tm_mon = i;
+      return (char *)text + end;
+    }
+  }
+  return NULL;
+}
+
+bool femu_win_temp(char *dir, size_t cap) {
+  char root[MAX_PATH];
+  DWORD n = GetTempPathA(sizeof root, root);
+  uint64_t id;
+  if (!n || n >= sizeof root || !femu_win_random(&id, sizeof id))
+    return false;
+  int len = snprintf(dir, cap, "%sfemu-%016llx", root, (unsigned long long)id);
+  return len > 0 && (size_t)len < cap && !_mkdir(dir);
+}
+
+pid_t getppid(void) {
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE)
+    return -1;
+  PROCESSENTRY32 entry = {.dwSize = sizeof(entry)};
+  pid_t parent = -1;
+  for (BOOL ok = Process32First(snapshot, &entry); ok; ok = Process32Next(snapshot, &entry)) {
+    if (entry.th32ProcessID == GetCurrentProcessId()) {
+      parent = entry.th32ParentProcessID;
+      break;
+    }
+  }
+  CloseHandle(snapshot);
+  return parent;
+}
+
+/* Only the supervisor thread owns these jobs. Closing a job reaps remaining descendants. */
+typedef struct child {
+  struct child *next;
+  pid_t pid;
+  HANDLE process, job;
+} child;
+static child *children;
+
+static bool append_arg(char **cursor, char *end, const char *arg) {
+  char *p = *cursor;
+  if (end - p < 4)
+    return false;
+  *p++ = '"';
+  while (true) {
+    size_t slashes = strspn(arg, "\\");
+    arg += slashes;
+    if (!*arg || *arg == '"')
+      slashes *= 2;
+    if (*arg == '"')
+      ++slashes;
+    if (slashes + 4 > (size_t)(end - p))
+      return false;
+    memset(p, '\\', slashes);
+    p += slashes;
+    if (!*arg)
+      break;
+    *p++ = *arg++;
+  }
+  *p++ = '"';
+  *p++ = ' ';
+  *cursor = p;
+  return true;
+}
+
+static char *environment(char *const *env) {
+  size_t len = 2;
+  for (size_t i = 0; env[i]; ++i) {
+    size_t n = strlen(env[i]) + 1;
+    if (n > 32767 - len)
+      return NULL;
+    len += n;
+  }
+  char *block = calloc(1, len);
+  if (!block)
+    return NULL;
+  char *p = block;
+  for (size_t i = 0; env[i]; ++i) {
+    size_t n = strlen(env[i]) + 1;
+    memcpy(p, env[i], n);
+    p += n;
+  }
+  return block;
+}
+
+pid_t femu_win_spawn(const char *program, char *const *args, char *const *env, const char *cwd, int input, int output,
+                     int diagnostic) {
+  char line[32768], *p = line;
+  /* cmd.exe parses the /c tail itself, including embedded quotes. */
+  if (!strcmp(program, "cmd.exe") && args[1] && !strcmp(args[1], "/d") && args[2] && !strcmp(args[2], "/s") &&
+      args[3] && !strcmp(args[3], "/c") && args[4] && !args[5]) {
+    int n = snprintf(line, sizeof line, "cmd.exe /d /s /c \"%s\" ", args[4]);
+    if (n < 0 || (size_t)n >= sizeof line) {
+      errno = E2BIG;
+      return -1;
+    }
+    p += n;
+  } else
+    for (size_t i = 0; args[i]; ++i) {
+      if (!append_arg(&p, line + sizeof line, args[i])) {
+        errno = E2BIG;
+        return -1;
+      }
+    }
+  if (p == line) {
+    errno = EINVAL;
+    return -1;
+  }
+  p[-1] = 0;
+  char *block = env ? environment(env) : NULL;
+  child *c = calloc(1, sizeof(*c));
+  STARTUPINFOEXA si = {0};
+  si.StartupInfo.cb = sizeof(si);
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  HANDLE stdio[3] = {0};
+  int fds[] = {input, output, diagnostic};
+  HANDLE self = GetCurrentProcess();
+  SIZE_T bytes = 0;
+  PROCESS_INFORMATION pi = {0};
+  pid_t result = -1;
+  bool initialized = false;
+  if (!c || (env && !block))
+    goto done;
+  for (int i = 0; i < 3; ++i) {
+    if (fds[i] < 0) {
+      SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+      stdio[i] = CreateFileA("NUL", i ? GENERIC_WRITE : GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                             OPEN_EXISTING, 0, NULL);
+      if (stdio[i] == INVALID_HANDLE_VALUE)
+        goto done;
+    } else if (!DuplicateHandle(self, handle(fds[i]), self, &stdio[i], 0, TRUE, DUPLICATE_SAME_ACCESS))
+      goto done;
+  }
+  si.StartupInfo.hStdInput = stdio[0];
+  si.StartupInfo.hStdOutput = stdio[1];
+  si.StartupInfo.hStdError = stdio[2];
+  InitializeProcThreadAttributeList(NULL, 1, 0, &bytes);
+  si.lpAttributeList = malloc(bytes);
+  if (!si.lpAttributeList || !InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &bytes))
+    goto done;
+  initialized = true;
+  if (!UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, stdio, sizeof(stdio), NULL,
+                                 NULL))
+    goto done;
+  c->job = CreateJobObjectA(NULL, NULL);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = {0};
+  limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (!c->job || !SetInformationJobObject(c->job, JobObjectExtendedLimitInformation, &limit, sizeof limit))
+    goto done;
+  const char *app = strpbrk(program, "/\\") ? program : NULL;
+  if (!CreateProcessA(app, line, NULL, NULL, TRUE, CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, block, cwd,
+                      &si.StartupInfo, &pi))
+    goto done;
+  if (!AssignProcessToJobObject(c->job, pi.hProcess) || ResumeThread(pi.hThread) == (DWORD)-1) {
+    TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hProcess);
+    goto done;
+  }
+  c->process = pi.hProcess;
+  result = c->pid = pi.dwProcessId;
+  c->next = children;
+  children = c;
+done:
+  if (pi.hThread)
+    CloseHandle(pi.hThread);
+  if (initialized)
+    DeleteProcThreadAttributeList(si.lpAttributeList);
+  free(si.lpAttributeList);
+  for (int i = 0; i < 3; ++i)
+    if (stdio[i] && stdio[i] != INVALID_HANDLE_VALUE)
+      CloseHandle(stdio[i]);
+  free(block);
+  if (result < 0) {
+    if (c && c->job)
+      CloseHandle(c->job);
+    free(c);
+    errno = EIO;
+  }
+  return result;
+}
+
+pid_t waitpid(pid_t pid, int *status, int flags) {
+  child **slot = &children;
+  while (*slot && (*slot)->pid != pid)
+    slot = &(*slot)->next;
+  if (!*slot) {
+    errno = ECHILD;
+    return -1;
+  }
+  child *c = *slot;
+  DWORD rc = WaitForSingleObject(c->process, flags & WNOHANG ? 0 : INFINITE), code;
+  if (rc == WAIT_TIMEOUT)
+    return 0;
+  if (rc != WAIT_OBJECT_0 || !GetExitCodeProcess(c->process, &code)) {
+    errno = EIO;
+    return -1;
+  }
+  if (status)
+    *status = code > INT_MAX ? 1 : (int)code;
+  *slot = c->next;
+  CloseHandle(c->process);
+  CloseHandle(c->job);
+  free(c);
+  return pid;
+}
+
+int kill(pid_t pid, int sig) {
+  if (!sig && pid > 0) {
+    HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (proc) {
+      DWORD rc = WaitForSingleObject(proc, 0);
+      CloseHandle(proc);
+      if (rc == WAIT_TIMEOUT)
+        return 0;
+    } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+      errno = EPERM;
+      return -1;
+    }
+  }
+  for (child *c = children; c; c = c->next) {
+    if (pid != c->pid && pid != -c->pid)
+      continue;
+    if (!sig)
+      return 0;
+    BOOL ok = pid < 0 ? TerminateJobObject(c->job, 128 + sig) : TerminateProcess(c->process, 128 + sig);
+    return ok ? 0 : file_error();
+  }
+  errno = ESRCH;
+  return -1;
+}

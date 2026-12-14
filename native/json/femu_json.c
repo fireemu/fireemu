@@ -50,13 +50,19 @@ _Static_assert(FEMU_JSON_DEFAULT_MAX_DEPTH >= 1U &&
                    FEMU_JSON_DEFAULT_MAX_DEPTH <= FEMU_JSON_HARD_MAX_DEPTH,
                "FEMU_JSON_DEFAULT_MAX_DEPTH must be in [1..FEMU_JSON_HARD_MAX_DEPTH]");
 
-#if !defined(__APPLE__) && !defined(__linux__) && !defined(__unix__)
-#error "femu_json requires Apple xlocale or POSIX.1-2008 newlocale/uselocale for locale-independent float conversion"
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__linux__) && !defined(__unix__)
+#error "femu_json requires Windows CRT locale functions, Apple xlocale or POSIX.1-2008 newlocale/uselocale for locale-independent float conversion"
 #endif
 
 /* Fail-closed C-locale `strtod` (`false` if POSIX `newlocale`/`uselocale` failed) */
 static bool c_locale_strtod(const char *num_cstr, char **out_endptr, double *out_dv) {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  _locale_t loc = _create_locale(LC_NUMERIC, "C");
+  if (!loc) return false;
+  *out_dv = _strtod_l(num_cstr, out_endptr, loc);
+  _free_locale(loc);
+  return true;
+#elif defined(__APPLE__)
   *out_dv = strtod_l(num_cstr, out_endptr, NULL);
   return true;
 #else
@@ -84,7 +90,13 @@ static bool c_locale_strtod(const char *num_cstr, char **out_endptr, double *out
 
 /* Fail-closed C-locale `snprintf("%.*e")` (`-1` if POSIX `newlocale`/`uselocale` failed) */
 static int c_locale_snprintf_e(char *dst, size_t cap, int prec, double dv) {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  _locale_t loc = _create_locale(LC_NUMERIC, "C");
+  if (!loc) return -1;
+  int n = _snprintf_l(dst, cap, "%.*e", loc, prec, dv);
+  _free_locale(loc);
+  return n;
+#elif defined(__APPLE__)
   return snprintf_l(dst, cap, NULL, "%.*e", prec, dv);
 #else
   pthread_once(&g_femu_json_c_locale_once, init_femu_json_c_locale);

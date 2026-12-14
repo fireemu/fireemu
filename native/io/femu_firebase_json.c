@@ -1,6 +1,8 @@
 #include "femu_firebase_json.h"
 
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>

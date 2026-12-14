@@ -19,16 +19,22 @@
 
 #ifndef C2PULSE
 
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#ifndef _WIN32
 #include <netinet/in.h>
+#endif
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -108,7 +114,9 @@ static bool is_rfc3339_representable(femu_i128_t inst) {
 
 static bool fill_random_token_hex(char out_hex[65]) {
   uint8_t raw[32];
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+#if defined(_WIN32)
+  if (!femu_win_random(raw, sizeof(raw))) return false;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
   arc4random_buf(raw, sizeof(raw));
 #else
   int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
@@ -5049,6 +5057,9 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   (void)signal(SIGPIPE, SIG_IGN);
 #endif
   g_femu_sig_stop = 0;
+#ifdef _WIN32
+  if (!femu_win_console(femu_on_term_signal)) return false;
+#else
   struct sigaction sa_term;
   memset(&sa_term, 0, sizeof(sa_term));
   sa_term.sa_handler = femu_on_term_signal;
@@ -5059,6 +5070,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     (void)sigaction(SIGHUP, &sa_term, NULL);
     (void)sigaction(SIGQUIT, &sa_term, NULL);
   }
+#endif
   memset(srv, 0, sizeof(*srv));
   srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
   srv->loop.backend_fd = -1;
