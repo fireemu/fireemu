@@ -87,6 +87,11 @@ jobs:
           FIREEMU_BIN: ${{ github.workspace }}/target/release/fireemu
         run: pnpm -C conformance run check
 
+      - name: replay the Firestore semantics matrix against the committed baseline
+        env:
+          FIREEMU_BIN: ${{ github.workspace }}/target/release/fireemu
+        run: pnpm -C conformance run firestore:check
+
       # The strict profile (productionExact) serves the HOSTING production corpus on loopback and must
       # reproduce the three committed comparisons with the two production recordings. The selftest
       # runs this test too, but skips it without a binary.
