@@ -29,3 +29,4 @@ test_mut_server_reentrant_control
 test_mut_server_listen_backlog
 test_mut_server_control_port_pick
 test_mut_server_h2_frame_rules
+test_mut_server_h2_rest

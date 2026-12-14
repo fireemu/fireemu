@@ -1,0 +1,5 @@
+{
+  "pict/emulator/PATCH/doc_missing/invalid_json/loopback": "Pre-existing REST service layer difference (native/services/femu_services.c, identical on HTTP/1 and h2c): PATCH malformed JSON returns 400 INVALID_ARGUMENT with message 'Invalid argument' instead of the caret syntax diagnostic; h2c matches HTTP/1 identically.",
+  "pict/emulator/POST/commit/invalid_json/none": "Pre-existing REST service layer difference (native/services/femu_services.c, identical on HTTP/1 and h2c): :commit malformed JSON returns 400 INVALID_ARGUMENT with message 'Invalid argument' instead of the caret syntax diagnostic; h2c matches HTTP/1 identically.",
+  "pict/strict/POST/commit/invalid_json/loopback": "Pre-existing REST service layer difference (native/services/femu_services.c, identical on HTTP/1 and h2c): :commit malformed JSON returns 400 INVALID_ARGUMENT with message 'Invalid argument' instead of the caret syntax diagnostic; h2c matches HTTP/1 identically."
+}
