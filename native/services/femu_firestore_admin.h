@@ -17,6 +17,7 @@
  *   that never finishes; a deleted database is listed under its uid with `showDeleted=true`);
  * - indexes: create (an operation; the index builds for 1.5 s, then is READY), get, list (`-` for every group),
  *   delete; the composite indexes of a `firestore.indexes.json` are listed READY;
+ * - fields: get, filtered list, and patch TTL policies or single-field index overrides;
  * - operations: get, list (`filter=done=...`), delete, cancel.
  *
  * Every route requires the owner credential (`Bearer owner`). The catalog lives in the services
@@ -158,16 +159,26 @@ const char *femu_fs_admin_grpc_pb_to_json(const char *type_url, femu_slice_t pb,
  * unknown or the JSON does not parse as an object. */
 bool femu_fs_admin_grpc_json_to_pb(const char *type_url, femu_slice_t json, femu_arena_t *arena, femu_slice_t *out_pb);
 
+#define FEMU_FS_MAX_TTL_FIELDS_PER_DATABASE 64U
+
+#define FEMU_FS_MAX_SWEEP_DELETES 1024U
+bool femu_fs_admin_sweep_database(femu_services_t *svc, femu_slice_t project, femu_slice_t database,
+                                  femu_i128_t now, size_t *deleted);
+bool femu_fs_admin_ttl_sweep(femu_services_t *svc, femu_slice_t project, femu_i128_t now, size_t *deleted);
+bool femu_fs_ttl_expired(const femu_value_t *fields, femu_slice_t path, uint32_t offset, femu_i128_t now);
+
 /* Project-specific TTL catalogs include inherited policies after the first project override. */
 typedef struct {
   char *group, *field;
   char offset[16];
+  femu_i128_t start;
+  uint64_t mono;
 } femu_fs_ttl_field_t;
 
 typedef struct femu_fs_ttl_catalog {
   char project[64], database[64];
   size_t count;
-  femu_fs_ttl_field_t fields[64];
+  femu_fs_ttl_field_t fields[FEMU_FS_MAX_TTL_FIELDS_PER_DATABASE];
   struct femu_fs_ttl_catalog *next;
 } femu_fs_ttl_catalog_t;
 

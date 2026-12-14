@@ -404,6 +404,7 @@ verify_kernel "femu_config_port_source" "native/io/femu_config_port_source.h" fe
 verify_kernel "femu_appcheck_metadata" "native/services/femu_appcheck_metadata_pal.h" femu_appcheck_metadata_size
 verify_kernel "femu_oidc_refresh_budget" "native/services/femu_oidc_refresh_budget.h" femu_oidc_refresh_budget_fits
 verify_kernel "femu_auth_api_key_policy" "native/services/femu_auth_api_key_policy.h" femu_auth_api_key_refused
+verify_kernel "femu_fs_ttl" "native/services/femu_fs_ttl.h" femu_fs_ttl_before
 verify_kernel "femu_fs_bulk_delete" "native/services/femu_fs_bulk_delete.h" femu_fs_bulk_delete_filter_valid femu_fs_bulk_delete_last_collection
 verify_kernel "femu_events_config" "native/io/femu_events_config.h" femu_events_max_attempts_clamp
 verify_kernel "femu_host_guard" "native/io/femu_host_guard.h" femu_host_port_ok femu_host_is_ipv4 femu_host_normalize_name

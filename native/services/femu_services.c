@@ -35,6 +35,7 @@
 #include "femu_rtdb_rest.h"
 #include "femu_firestore_admin.h"
 #include "femu_fs_index.h"
+#include "femu_fs_ttl.h"
 #include "femu_appcheck.h"
 #include "femu_grpc_appcheck_context.h"
 #include "femu_bearer.h"
@@ -2053,6 +2054,30 @@ static const femu_value_t *lookup_field_path(const femu_value_t *fields_map, fem
     cur = found;
   }
   return cur;
+}
+
+bool femu_fs_ttl_expired(const femu_value_t *fields, femu_slice_t path, uint32_t offset, femu_i128_t now) {
+  const femu_value_t *v = lookup_field_path(fields, path);
+  if (!v || v->kind != FEMU_VAL_TIMESTAMP) return false;
+  if (v->u.timestamp_val.seconds > FEMU_FS_MAX_TIMESTAMP_SECS) return false;
+  femu_timestamp_t clock;
+  if (femu_i128_cmp(now, femu_i128_from_sec_nanos(FEMU_FS_MIN_TIMESTAMP_SECS, 0)) < 0) return false;
+  if (femu_i128_cmp(now, femu_i128_from_sec_nanos(FEMU_FS_MAX_TIMESTAMP_SECS, 999999999)) > 0)
+    clock = (femu_timestamp_t){.seconds = FEMU_FS_MAX_TIMESTAMP_SECS, .nanos = 999999999};
+  else clock = i128_to_ts(now);
+  return femu_fs_ttl_before(v->u.timestamp_val.seconds, v->u.timestamp_val.nanos, offset, clock.seconds, clock.nanos);
+}
+
+/* Each committed database has a timeline. The default session owns every project outside named sessions. */
+bool femu_fs_admin_ttl_sweep(femu_services_t *svc, femu_slice_t project, femu_i128_t now, size_t *deleted) {
+  *deleted = 0;
+  if (!svc->fs_admin || !svc->firestore_store) return true;
+  bool named = femu_session_is_named(svc, project);
+  for (const femu_fs_timeline_t *db = svc->fs_timelines; db && *deleted < FEMU_FS_MAX_SWEEP_DELETES; db = db->next) {
+    if (named ? !femu_slice_eq(project, db->project) : femu_session_is_named(svc, db->project)) continue;
+    if (!femu_fs_admin_sweep_database(svc, db->project, db->database, now, deleted)) return false;
+  }
+  return true;
 }
 
 static int cmp_map_entry_key(const void *a, const void *b) {
@@ -5277,6 +5302,10 @@ static const char *fs_field_path_refusal(femu_arena_t *arena, femu_slice_t fp) {
       break;
   }
   return fs_property_path_grammar_error(arena, fp, true);
+}
+
+const char *femu_fs_admin_field_error(femu_arena_t *arena, femu_slice_t path) {
+  return fs_field_path_refusal(arena, path);
 }
 
 /* REST GetDocument and writes use the shared decoder; list syntax is checked separately below. */

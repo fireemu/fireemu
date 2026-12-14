@@ -12,6 +12,7 @@
 #include "femu_functions_runtime.h"
 #include "femu_ps_port.h"
 #include "femu_services.h"
+#include "femu_firestore_admin.h"
 #include "femu_session_pubsub.h"
 #include "femu_services_internal.h"
 
@@ -1214,6 +1215,22 @@ static bool missing_indexes_route(femu_server_t *srv, femu_server_route_reply_t 
   return true;
 }
 
+static bool ttl_sweep_route(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t method,
+                            const char *project, femu_i128_t now) {
+  if (!slice_is(method, "POST"))
+    return route_error(srv, reply, 400U, "INVALID_ARGUMENT : a time-to-live sweep is started with POST");
+  if (!srv->bound_firestore_port)
+    return route_error(srv, reply, 400U, "FAILED_PRECONDITION : this daemon serves no Firestore backend");
+  srv->services.profile.auth_sessions = srv->sessions;
+  size_t deleted;
+  bool ok = femu_fs_admin_ttl_sweep(&srv->services, femu_slice_from_cstr(project), now, &deleted);
+  reply->notify_listeners = deleted != 0;
+  if (!ok) return route_error(srv, reply, 500U, "INTERNAL");
+  char text[64];
+  snprintf(text, sizeof(text), "{\"deletedDocumentCount\":%zu}", deleted);
+  return reply_json(srv, reply, 200U, text);
+}
+
 bool femu_control_sessions_route(femu_server_t *srv,
                                  const femu_http1_req_t *req,
                                  bool control_token_ok,
@@ -1223,6 +1240,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
   femu_slice_t m = req->method;
   femu_slice_t p = req->path_raw;
 
+  if (slice_is(p, "/v1/firestore/ttl:sweep")) return ttl_sweep_route(srv, reply, m, srv->project_id, now);
   if (slice_is(p, "/v1/firestore/missingIndexes")) return missing_indexes_route(srv, reply, m, NULL);
   if (slice_is(p, "/v1/rules")) {
     if (!slice_is(m, "DELETE")) return false; /* PUT is the server's; nothing else is served */
@@ -1276,6 +1294,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
         return route_error(srv, reply, 404U, "NOT_FOUND : no functions runtime is configured");
     }
     femu_slice_t action = femu_slice_from_bytes(rest.ptr + name_len, action_len);
+    if (slice_is(action, "/firestore/ttl:sweep")) return ttl_sweep_route(srv, reply, m, project, now);
     if (slice_is(action, "/firestore/missingIndexes")) return missing_indexes_route(srv, reply, m, project);
     if (slice_is(action, "/faultPlan")) return fault_plan_route(srv, req, reply, (session_t *)find_session(reg, session));
     if (slice_is(action, "/resources:assertQuiescent") && slice_is(m, "POST")) return resource_assert(srv, req, reply);
