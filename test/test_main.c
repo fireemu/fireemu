@@ -1814,19 +1814,24 @@ static FEMU_TEST_NOINLINE void test_random_values_come_from_the_crypto_csprng(vo
     store = femu_ea_channel_store_create();
     CHECK(store != NULL);
     femu_crypto_debug_fail_random(draw);
-    bool created = femu_ea_channels_create(store, name, 1000U, op, sizeof(op));
+    femu_ea_change_t created = femu_ea_channels_create(store, name, 1000U, op, sizeof(op));
     femu_crypto_debug_fail_random(0U);
-    CHECK(draw > 5U ? created : !created);
-    CHECK((femu_ea_channels_lookup(store, name, 1000U).kind == FEMU_EA_LOOKUP_ABSENT) == !created);
+    /* A failed draw is a failure of the request, never the 409 of a channel that exists. */
+    CHECK(created == (draw > 5U ? FEMU_EA_CHANGE_DONE : FEMU_EA_CHANGE_FAILED));
+    CHECK((femu_ea_channels_lookup(store, name, 1000U).kind == FEMU_EA_LOOKUP_ABSENT) ==
+          (created != FEMU_EA_CHANGE_DONE));
     femu_ea_listing_t listing = femu_ea_channels_list(store, "demo", "us-central1", NULL, 10U, 1000U);
-    CHECK(listing.count == (created ? 1U : 0U));
+    CHECK(listing.count == (created == FEMU_EA_CHANGE_DONE ? 1U : 0U));
     femu_ea_listing_free(&listing);
-    if (created) {
+    if (created == FEMU_EA_CHANGE_DONE) {
+      CHECK(femu_ea_channels_create(store, name, 1000U, op, sizeof(op)) == FEMU_EA_CHANGE_CONFLICT);
       femu_crypto_debug_fail_random(1U);
-      bool deleted = femu_ea_channels_delete(store, name, 1000U, op, sizeof(op));
+      femu_ea_change_t deleted = femu_ea_channels_delete(store, name, 1000U, op, sizeof(op));
       femu_crypto_debug_fail_random(0U);
-      CHECK(!deleted && femu_ea_channels_lookup(store, name, 1000U).kind != FEMU_EA_LOOKUP_DELETING);
-      CHECK(femu_ea_channels_delete(store, name, 1000U, op, sizeof(op)));
+      CHECK(deleted == FEMU_EA_CHANGE_FAILED);
+      CHECK(femu_ea_channels_lookup(store, name, 1000U).kind != FEMU_EA_LOOKUP_DELETING);
+      CHECK(femu_ea_channels_delete(store, name, 1000U, op, sizeof(op)) == FEMU_EA_CHANGE_DONE);
+      CHECK(femu_ea_channels_delete(store, name, 1000U, op, sizeof(op)) == FEMU_EA_CHANGE_CONFLICT);
     }
     femu_ea_channel_store_destroy(store);
   }

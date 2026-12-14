@@ -94,8 +94,8 @@ static void test_channels_and_tokens(void) {
   femu_ea_channel_store_set_timing(s, (femu_ea_timing_t){1000ULL, 1000ULL});
   const char *ch = "projects/demo-p/locations/us-central1/channels/ch1";
   char op[512];
-  assert(femu_ea_channels_create(s, ch, 10000ULL, op, sizeof(op)));
-  assert(!femu_ea_channels_create(s, ch, 10000ULL, op, sizeof(op)));
+  assert(femu_ea_channels_create(s, ch, 10000ULL, op, sizeof(op)) == FEMU_EA_CHANGE_DONE);
+  assert(femu_ea_channels_create(s, ch, 10000ULL, op, sizeof(op)) == FEMU_EA_CHANGE_CONFLICT);
 
   femu_ea_lookup_t lk = femu_ea_channels_lookup(s, ch, 10500ULL);
   assert(lk.kind == FEMU_EA_LOOKUP_CREATING && !lk.view.active && lk.view.pubsub_topic[0] == '\0');
@@ -111,8 +111,8 @@ static void test_channels_and_tokens(void) {
   assert(strcmp(parsed.location, "us-central1") == 0 && strcmp(parsed.id, "ch1") == 0 &&
          strcmp(parsed.uid, lk.view.uid) == 0 && parsed.project_number == pos.project_number);
 
-  assert(femu_ea_channels_delete(s, ch, 12000ULL, op, sizeof(op)));
-  assert(!femu_ea_channels_delete(s, ch, 12000ULL, op, sizeof(op)));
+  assert(femu_ea_channels_delete(s, ch, 12000ULL, op, sizeof(op)) == FEMU_EA_CHANGE_DONE);
+  assert(femu_ea_channels_delete(s, ch, 12000ULL, op, sizeof(op)) == FEMU_EA_CHANGE_CONFLICT);
   lk = femu_ea_channels_lookup(s, ch, 12500ULL);
   assert(lk.kind == FEMU_EA_LOOKUP_DELETING);
   lk = femu_ea_channels_lookup(s, ch, 13000ULL);
