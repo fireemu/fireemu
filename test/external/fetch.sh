@@ -4,7 +4,7 @@
 # pinned by SHA-256. Test data is only parsed; h2spec
 # is compiled for Linux and run only inside the disposable VM (scripts/conformance-h2spec.sh).
 # Usage: sh test/external/fetch.sh <name>   (names: hpack-test-case, h2spec, JSONTestSuite, wycheproof, nist-shs, nist-hmac,
-# nist-aes)
+# nist-aes, wpt-url)
 set -eu
 cd "$(dirname "$0")/../.."
 name=${1:?usage: fetch.sh <name>}
@@ -28,6 +28,20 @@ case "$name" in
     echo "$sha  $dest.zip" | shasum -a 256 -c - >/dev/null
     unzip -q -j "$dest.zip" -d "$dest"
     rm -f "$dest.zip"
+    echo "$sha" > "$dest/.sha256"
+    exit 0
+    ;;
+  wpt-url)
+    # web-platform-tests url/resources/urltestdata.json (BSD-3-Clause), one file pinned by commit and SHA-256.
+    rev=c48bc075b749f4c0e5801fb8768f645452b672bf
+    sha=3a3b289969b327a7801c62cc05001a441bb4b8acd64ef33c4b8b761f04640af3
+    dest=build/external/wpt-url
+    if [ -f "$dest/.sha256" ] && [ "$(cat "$dest/.sha256")" = "$sha" ]; then exit 0; fi
+    if [ -e "$dest" ]; then echo "fetch.sh: $dest exists from another revision; move it away first" >&2; exit 1; fi
+    mkdir -p "$dest"
+    curl -sSfL "https://raw.githubusercontent.com/web-platform-tests/wpt/$rev/url/resources/urltestdata.json" \
+      -o "$dest/urltestdata.json"
+    echo "$sha  $dest/urltestdata.json" | shasum -a 256 -c - >/dev/null
     echo "$sha" > "$dest/.sha256"
     exit 0
     ;;

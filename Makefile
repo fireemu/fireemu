@@ -227,6 +227,7 @@ conformance-hpack: build/conformance/hpack_driver build/conformance/conformance-
 # Rust reference (FEMU_FIREEMU_REFERENCE, the fireemu executable). Differences are pinned in the script with reasons.
 conformance-h2frames: build/femu_cli
 	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
 	python3 -B test/conformance/h2_frames.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
 
 # A gRPC client independent of the server (grpc-go and the published Firestore stubs, pinned in go.sum) runs the
@@ -237,6 +238,7 @@ build/conformance/grpc-interop: tools/grpc-interop-go/main.go tools/grpc-interop
 
 conformance-grpc: build/femu_cli build/conformance/grpc-interop
 	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
 	python3 -B test/conformance/grpc_interop.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
 
 # The same scenarios with grpc-java (Netty) and the published Firestore Java stubs (tools/grpc-interop-java). Gradle
@@ -247,6 +249,7 @@ $(GRPC_INTEROP_JAVA): tools/grpc-interop-java/src/main/java/fireemu/interop/Main
 
 conformance-grpc-java: build/femu_cli $(GRPC_INTEROP_JAVA)
 	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
 	python3 -B test/conformance/grpc_interop.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" $(GRPC_INTEROP_JAVA)
 
 # Every combination of frame type, target stream state and defect (verification/pict/h2-frame-rules.tsv) against
@@ -442,6 +445,7 @@ diff-cel-fuzz: build/femu_cli
 # The wire comparison uses the Rust daemon executable, separate from the core diff oracle.
 diff-test-firestore-pipeline: build/femu_cli
 	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
 	python3 test/differential/firestore_standard_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
 
 # Use the same Rust checkout for the executable, fixtures and Functions SDK.
@@ -451,6 +455,7 @@ diff-test-public-rest: public-rest-core public-rest-functions
 
 public-rest-ready: build/femu_cli
 	@test -n "$(FEMU_REFERENCE_REPO)" && test -x "$(FEMU_REFERENCE_REPO)/target/debug/fireemu" || { echo "Set FEMU_REFERENCE_REPO to a Rust checkout with a debug fireemu build" >&2; exit 1; }
+	@sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_REFERENCE_REPO)/target/debug/fireemu"
 
 public-rest-core: public-rest-ready
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
