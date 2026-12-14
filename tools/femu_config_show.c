@@ -401,6 +401,8 @@ static void show_product_ports(show_document_t view, const femu_config_t *cfg, c
             fb && fb->has_pubsub_port, fb ? fb->pubsub_port : 0U, femu_product_default_port(FEMU_PRODUCT_PUBSUB));
   show_port(view, path, "daemon.tasksPort", "emulators.tasks.port", cfg->has_tasks_port, cfg->tasks_port,
             fb && fb->has_tasks_port, fb ? fb->tasks_port : 0U, femu_product_default_port(FEMU_PRODUCT_TASKS));
+  show_port(view, path, "daemon.eventarcPort", "emulators.eventarc.port", cfg->has_eventarc_port, cfg->eventarc_port,
+            fb && fb->has_eventarc_port, fb ? fb->eventarc_port : 0U, femu_product_default_port(FEMU_PRODUCT_EVENTARC));
   show_port(view, path, "daemon.hostingPort", "emulators.hosting.port", cfg->has_hosting_port, cfg->hosting_port,
             fb && fb->has_hosting_port, fb ? fb->hosting_port : 0U, 5000U);
   show_port(view, path, "daemon.loggingPort", "emulators.logging.port", cfg->has_logging_port, cfg->logging_port,

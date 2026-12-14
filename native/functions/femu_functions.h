@@ -238,7 +238,8 @@ typedef enum {
   FEMU_FN_TRIG_SCHEDULE = 7,
   FEMU_FN_TRIG_TASKS = 8,
   FEMU_FN_TRIG_REMOTE_CONFIG = 9,
-  FEMU_FN_TRIG_ALERT = 10
+  FEMU_FN_TRIG_ALERT = 10,
+  FEMU_FN_TRIG_EVENTARC = 11
 } femu_fn_trigger_kind_t;
 
 typedef enum {
@@ -330,6 +331,9 @@ typedef struct {
   char pubsub_topic[128];
   char alert_type[129], alert_app[256];
   bool alert_has_app;
+  char eventarc_event_type[256];
+  char eventarc_channel[256];
+  char *eventarc_filters_json; /* Owned by femu_fn_registry_t, freed in femu_fn_registry_destroy */
 
   femu_fn_task_queue_options_t task_queue;
 
@@ -436,8 +440,9 @@ typedef struct {
   uint32_t attempt;
   uint64_t created_ms;
   uint64_t next_due_ms;
-  const char *causal_event_type; /* Static CloudEvent type supplied by the producer. */
+  char causal_event_type[257]; /* Owned CloudEvent type supplied by the producer (empty if none). */
   femu_i128_t causal_at;
+  size_t eventarc_retained_bytes; /* Exact Rust-parity byte charge while active in the outbox. */
   bool task_dispatch;
   char task_region[64];
   uint32_t task_queue_index;

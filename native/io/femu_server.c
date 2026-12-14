@@ -4694,6 +4694,7 @@ static const char *product_host(const femu_server_config_t *cfg, size_t index) {
     case FEMU_PRODUCT_DATABASE: return cfg->hosts.database;
     case FEMU_PRODUCT_PUBSUB: return cfg->hosts.pubsub;
     case FEMU_PRODUCT_TASKS: return cfg->hosts.tasks;
+    case FEMU_PRODUCT_EVENTARC: return cfg->hosts.eventarc;
     case FEMU_HUB_SLOT: return cfg->hosts.hub;
     default: return NULL;
   }
@@ -4715,6 +4716,8 @@ static bool init_product_ports(femu_server_t *srv, const femu_server_config_t *c
     }
     if (srv->product_listen_fd[i] < 0)
       srv->product_listen_fd[i] = femu_tcp_listen_host(product_host(cfg, i), pp->port, &srv->bound_product_port[i]);
+    if (srv->product_listen_fd[i] < 0 && pp->relocatable && pp->port != 0U)
+      srv->product_listen_fd[i] = femu_tcp_listen_host(product_host(cfg, i), 0U, &srv->bound_product_port[i]);
     if (srv->product_listen_fd[i] < 0) {
       if (pp->best_effort) {
         if (pp->ops->destroy != NULL && srv->product_ctx[i] != NULL) pp->ops->destroy(srv->product_ctx[i]);
@@ -4773,7 +4776,8 @@ static bool format_product_env(const femu_server_t *srv, const femu_server_confi
       if (!((*ch >= 'A' && *ch <= 'Z') || (*ch >= '0' && *ch <= '9') || *ch == '_')) return false;
     }
     char buf[INET6_ADDRSTRLEN + 2];
-    int n = snprintf(out + len, cap - len, ",\"%s\":\"%s:%u\"", name,
+    const char *prefix = (i == FEMU_PRODUCT_EVENTARC) ? "http://" : "";
+    int n = snprintf(out + len, cap - len, ",\"%s\":\"%s%s:%u\"", name, prefix,
                      connectable_host(product_host(cfg, i), buf), (unsigned)srv->bound_product_port[i]);
     if (n <= 0 || (size_t)n >= cap - len) return false;
     len += (size_t)n;
@@ -5080,6 +5084,7 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
         {"storage", cfg->hosts.storage, srv->bound_storage_port},
         {"functions", cfg->hosts.functions, srv->bound_functions_port},
         {"tasks", cfg->hosts.tasks, srv->bound_product_port[FEMU_PRODUCT_TASKS]},
+        {"eventarc", cfg->hosts.eventarc, srv->bound_product_port[FEMU_PRODUCT_EVENTARC]},
         {"pubsub", cfg->hosts.pubsub, srv->bound_product_port[FEMU_PRODUCT_PUBSUB]},
         {"database", cfg->hosts.database, srv->bound_product_port[FEMU_PRODUCT_DATABASE]},
       };

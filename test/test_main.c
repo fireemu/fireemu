@@ -49,6 +49,7 @@
 
 #include "test_check.h"
 void test_hosting(void);
+void test_eventarc(void);
 
 static int sign_int(int x) {
   return x < 0 ? -1 : (x > 0 ? 1 : 0);
@@ -29179,6 +29180,7 @@ void test_functions_python(void);
   FEMU_TEST_SUITES_STRICT_AUTH_6(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_7(X) \
   X(test_remote_config) \
+  X(test_eventarc) \
   FEMU_TEST_SUITES_STRICT_SAML_CONFIG(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_8(X) \
   FEMU_TEST_SUITES_OIDC_REFRESH_ATTRIBUTES(X) \

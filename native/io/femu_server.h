@@ -34,7 +34,7 @@
 /* Product ports: a later product (Realtime Database, Pub/Sub) listens on its own port and owns what its
  * connections carry (see `femu_product_port.h`). Reference `config.rs` 2131-2134: the default addresses. */
 #ifndef FEMU_SERVER_MAX_PRODUCT_PORTS
-#define FEMU_SERVER_MAX_PRODUCT_PORTS 5U
+#define FEMU_SERVER_MAX_PRODUCT_PORTS 6U
 #endif
 #define FEMU_PRODUCT_PORT_DATABASE_DEFAULT 9000U
 #define FEMU_PRODUCT_PORT_PUBSUB_DEFAULT 8085U
@@ -55,6 +55,8 @@ typedef struct {
   const void *settings;
   /* When true (e.g. default UI port 4000), a busy listen port disables this product instead of failing startup. */
   bool best_effort;
+  /* When true (e.g. default Eventarc port 9299), a busy default port falls back to an OS-assigned free port. */
+  bool relocatable;
 } femu_server_product_port_t;
 
 #define FEMU_SERVER_DEFAULT_HTTP_PORT 9099U

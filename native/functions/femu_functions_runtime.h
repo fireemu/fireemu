@@ -102,4 +102,8 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
                                           femu_conn_t *client_conn,
                                           const femu_http1_req_t *req);
 
+/* Forward-declared Eventarc types for dispatch from femu_eventarc_port.c. */
+struct femu_ea_registry_s;
+typedef struct femu_ea_published_event_s femu_ea_published_event_fwd_t;
+
 #endif

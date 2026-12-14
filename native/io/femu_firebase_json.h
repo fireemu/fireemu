@@ -69,6 +69,7 @@ typedef struct {
   bool has_database, has_database_port;
   bool has_pubsub, has_pubsub_port;
   bool has_tasks, has_tasks_port;
+  bool has_eventarc, has_eventarc_port;
   bool has_storage, has_storage_port;
   femu_bind_host_t logging_host;
   bool has_logging, has_logging_port;
@@ -76,7 +77,7 @@ typedef struct {
   bool has_hub, has_ui, has_hub_port, has_ui_port, has_ui_enabled, ui_enabled;
   bool has_http_port, has_firestore_port, has_functions_port, has_hosting_port;
   uint16_t http_port, firestore_port, functions_port, hosting_port;
-  uint16_t database_port, pubsub_port, tasks_port, storage_port, hub_port, ui_port;
+  uint16_t database_port, pubsub_port, tasks_port, eventarc_port, storage_port, hub_port, ui_port;
 } femu_firebase_json_t;
 
 /* Resolve CLI Storage settings, including the dedicated listener default. Product selection controls binding. */

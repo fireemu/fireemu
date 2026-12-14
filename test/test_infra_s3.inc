@@ -637,6 +637,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_selection(void) {
   femu_product_port_request_init(&requests[FEMU_PRODUCT_DATABASE], FEMU_PRODUCT_DATABASE);
   femu_product_port_request_init(&requests[FEMU_PRODUCT_PUBSUB], FEMU_PRODUCT_PUBSUB);
   femu_product_port_request_init(&requests[FEMU_PRODUCT_TASKS], FEMU_PRODUCT_TASKS);
+  femu_product_port_request_init(&requests[FEMU_PRODUCT_EVENTARC], FEMU_PRODUCT_EVENTARC);
   femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], true, 4321U);
   femu_product_ports_apply(&cfg, &none, requests);
   CHECK(cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled && cfg.product_ports[FEMU_PRODUCT_DATABASE].port == 4321U);
@@ -668,6 +669,7 @@ static void s3_config(femu_server_config_t *cfg, bool database, bool pubsub) {
   femu_product_port_request_init(&requests[FEMU_PRODUCT_DATABASE], FEMU_PRODUCT_DATABASE);
   femu_product_port_request_init(&requests[FEMU_PRODUCT_PUBSUB], FEMU_PRODUCT_PUBSUB);
   femu_product_port_request_init(&requests[FEMU_PRODUCT_TASKS], FEMU_PRODUCT_TASKS);
+  femu_product_port_request_init(&requests[FEMU_PRODUCT_EVENTARC], FEMU_PRODUCT_EVENTARC);
   if (database) femu_product_port_request_set(&requests[FEMU_PRODUCT_DATABASE], true, 0U);
   if (pubsub) femu_product_port_request_set(&requests[FEMU_PRODUCT_PUBSUB], true, 0U);
   femu_product_ports_apply(cfg, &sel, requests);
@@ -918,8 +920,10 @@ static FEMU_TEST_NOINLINE void test_infra_s3_ready_file(void) {
     cfg.ready_file = path;
     if (cases[c].appcheck) cfg.appcheck_config_json = "{\"appCheck\":{\"debugTokens\":\"any\"}}";
     for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
-      /* `,"NAME":"127.0.0.1:NNNNN"` is 21 bytes around the name; the combined buffers hold the text and its NUL. */
-      size_t len = 96U - 21U - (i + 1U == FEMU_SERVER_MAX_PRODUCT_PORTS ? 1U - cases[c].extra : 0U);
+      /* `,"NAME":"127.0.0.1:NNNNN"` is 21 bytes around the name (28 for Eventarc's `http://` URL prefix);
+       * the combined buffers hold the text and its NUL. */
+      size_t overhead = (i == FEMU_PRODUCT_EVENTARC) ? 28U : 21U;
+      size_t len = 96U - overhead - (i + 1U == FEMU_SERVER_MAX_PRODUCT_PORTS ? 1U - cases[c].extra : 0U);
       memset(long_name[i], 'A' + (int)i, len);
       long_name[i][len] = '\0';
       cfg.product_ports[i].enabled = true;
