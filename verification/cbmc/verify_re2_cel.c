@@ -116,6 +116,9 @@ void proof_re2_sparse_and_nfa(void) {
 
 /* Harness 2: CEL 4-valued Kleene algebra, expression budget, & 64-bit signed arithmetic guards */
 void proof_cel_kleene_and_budget(void) {
+  uint64_t hits = (uint64_t)nondet_i64();
+  uint64_t next = femu_cel_count_hit(hits);
+  assert(next >= hits && (hits == UINT64_MAX ? next == hits : next == hits + 1U));
   uint8_t a = nondet_u8();
   uint8_t b = nondet_u8();
   uint8_t c = nondet_u8();

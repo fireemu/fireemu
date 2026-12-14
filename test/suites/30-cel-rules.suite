@@ -3,3 +3,4 @@
 run_pict_re2_nfa_regex
 run_pict_cel_security_rules
 test_cel_reference_builtin_parity
+test_rules_report

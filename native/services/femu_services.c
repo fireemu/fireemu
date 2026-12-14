@@ -18,6 +18,7 @@
 #include "femu_fs_aggregation_order.h"
 #include "femu_map_key_policy.h"
 #include "femu_services_internal.h"
+#include "femu_rules_report.h"
 #include "femu_fs_create_bytes.h"
 #include "femu_fs_reference_diagnostic.h"
 #include "femu_fs_rest_precondition.h"
@@ -751,6 +752,7 @@ static bool fs_db_ruleset_store(femu_services_t *svc,
   }
   femu_cel_destroy(e->rules);
   free(e->source);
+  if (!declare) e->generation++;
   e->declared = e->declared || declare;
   e->rules = rules;
   e->source = source;
@@ -1154,6 +1156,8 @@ static femu_cel_err_t fs_set_default_rules(femu_services_t *svc, femu_slice_t ru
     free(svc->active_rules_source);
     svc->active_rules_source = NULL;
     svc->active_rules_source_len = 0U;
+    svc->rules_generation++;
+    svc->rules_interval = 0;
     return FEMU_CEL_OK;
   }
 
@@ -1175,6 +1179,8 @@ static femu_cel_err_t fs_set_default_rules(femu_services_t *svc, femu_slice_t ru
     femu_cel_destroy(svc->active_rules);
   }
   free(svc->active_rules_source);
+  svc->rules_generation++;
+  svc->rules_interval = 0;
   svc->active_rules = compiled;
   svc->active_rules_source = scopy;
   svc->active_rules_source_len = rules_source.len;
@@ -3594,6 +3600,7 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
                                                   svc_read_budget_t *multi_budget,
                                                   bool fail_on_absent_resource_used,
                                                   const femu_cel_val_t *request_query,
+                                                  femu_cel_coverage_t *replay,
                                                   femu_arena_t *arena) {
   if (bypass_rules) return FEMU_SVC_OK;
   /* The database's own ruleset (reference `rules.rs` `evaluate`: `rules_for_database`). */
@@ -3657,7 +3664,12 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
   ereq.doc_lookup_ctx = &lctx;
 
   femu_cel_eval_res_t eres;
-  if (femu_cel_evaluate(rules, &ereq, arena, &eres) != FEMU_CEL_OK) {
+  if (replay) {
+    ereq.coverage = replay;
+    if (femu_cel_evaluate(rules, &ereq, arena, &eres) != FEMU_CEL_OK) return FEMU_SVC_ERR_OOM;
+    return eres.decision == FEMU_CEL_DECISION_ALLOW ? FEMU_SVC_OK : FEMU_SVC_ERR_PERMISSION_DENIED;
+  }
+  if (femu_rules_evaluate(svc, rules, vw->project_id, &ereq, arena, &eres) != FEMU_CEL_OK) {
     return FEMU_SVC_ERR_OOM;
   }
   if (multi_budget != NULL && multi_budget->exceeded) {
@@ -3697,7 +3709,7 @@ static femu_svc_err_t check_firestore_rules_ex(femu_services_t *svc,
   return check_firestore_rules_query(svc, vw, method, auth, bypass_rules, now, existing_fields,
                                      include_req_res, req_fields, has_q_limit, q_limit, has_q_offset,
                                      q_offset, before_tree, after_tree, max_doc_reads, multi_budget,
-                                     fail_on_absent_resource_used, NULL, arena);
+                                     fail_on_absent_resource_used, NULL, NULL, arena);
 }
 
 static femu_svc_err_t check_firestore_rules(femu_services_t *svc,
@@ -3787,6 +3799,18 @@ static femu_svc_err_t fs_rest_write_precond_refusal(femu_services_t *svc, femu_s
 }
 
 /* --- Programmatic Firestore CRUD --- */
+
+femu_svc_err_t femu_rules_replay_get(femu_services_t *svc, femu_slice_t name, const femu_cel_auth_t *auth,
+                                     femu_i128_t now, femu_cel_coverage_t *coverage, femu_arena_t *arena) {
+  femu_doc_path_view_t vw;
+  if (fs_parse_doc_name(arena, name, &vw) != FEMU_PATH_OK) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  bool exists = false;
+  femu_fs_doc_t doc;
+  if (!load_stored_doc(svc->firestore_store, name, arena, &exists, &doc)) return FEMU_SVC_ERR_OOM;
+  return check_firestore_rules_query(svc, &vw, FEMU_CEL_METHOD_GET, auth, false, now,
+                                     exists ? &doc.fields_map : NULL, false, NULL, false, 0, false, 0,
+                                     NULL, NULL, FEMU_CEL_DOC_READS_SINGLE, NULL, false, NULL, coverage, arena);
+}
 
 femu_svc_err_t femu_fs_get_doc(femu_services_t *svc,
                                femu_slice_t doc_name,
@@ -4845,7 +4869,7 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
                                                         FEMU_CEL_DOC_READS_MULTI, /* `list`: the multi-document budget */
                                                         &q_budget,
                                                         true, /* `rules.rs:1477`: missing doc + `resource` read -> deny */
-                                                        &request_query,
+                                                        &request_query, NULL,
                                                         arena);
       if (rerr != FEMU_SVC_OK) return rerr;
       continue;
@@ -4929,7 +4953,7 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
       ereq.doc_lookup_ctx = &lctx;
 
       femu_cel_eval_res_t eres;
-      if (femu_cel_evaluate(rules, &ereq, arena, &eres) != FEMU_CEL_OK) {
+      if (femu_rules_evaluate(svc, rules, project_id, &ereq, arena, &eres) != FEMU_CEL_OK) {
         return FEMU_SVC_ERR_OOM;
       }
       if (q_budget.exceeded || eres.decision != FEMU_CEL_DECISION_ALLOW) {
@@ -7765,7 +7789,7 @@ static bool auth_extract_bearer_for(femu_slice_t auth_header,
 }
 
 /* The caller a verified session token names: `request.auth` from its claims. `false`: out of memory. */
-static bool auth_from_session_claims(const femu_json_val_t *claims, femu_arena_t *arena, femu_cel_auth_t *out_auth) {
+bool femu_rules_auth_from_claims(const femu_json_val_t *claims, femu_arena_t *arena, femu_cel_auth_t *out_auth) {
   const femu_json_val_t *jsub = femu_json_object_get(claims, femu_slice_from_cstr("sub"));
   femu_value_t fv_tok;
   femu_cel_val_t *cel_tok = (femu_cel_val_t *)femu_arena_alloc(arena, sizeof(femu_cel_val_t));
@@ -7809,7 +7833,7 @@ static bool auth_session_token_caller(const femu_services_t *svc,
   *out_verdict = femu_bearer_verify(svc, tok, &policy, arena, verified);
   femu_session_store_leave(scoped, &store);
   if (*out_verdict != FEMU_BEARER_OK) return false;
-  if (auth_from_session_claims(&verified->claims, arena, out_auth)) return true;
+  if (femu_rules_auth_from_claims(&verified->claims, arena, out_auth)) return true;
   *out_verdict = FEMU_BEARER_MALFORMED;
   return false;
 }
@@ -8788,7 +8812,7 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
   ereq.doc_lookup_ctx = &lctx;
 
   femu_cel_eval_res_t eres;
-  if (femu_cel_evaluate(st_rules, &ereq, arena, &eres) != FEMU_CEL_OK) {
+  if (femu_rules_evaluate(svc, st_rules, default_project_id, &ereq, arena, &eres) != FEMU_CEL_OK) {
     *out_allowed = false;
     return false;
   }
@@ -22309,7 +22333,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
                                                         FEMU_CEL_DOC_READS_SINGLE,
                                                         NULL,
                                                         false,
-                                                        t->is_docs_target ? NULL : &request_query,
+                                                        t->is_docs_target ? NULL : &request_query, NULL,
                                                         arena) == FEMU_SVC_OK);
           }
           if (!can_read_cur) {

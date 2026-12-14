@@ -175,9 +175,9 @@ verify_kernel "femu_config_release_number" "native/io/femu_config.c" femu_config
 verify_kernel "femu_re2" "native/re2/femu_re2.c" \
   femu_re2_bitset256_test femu_re2_bitset256_set femu_re2_repeat_bounds_valid femu_re2_can_emit_states femu_re2_bitset256_invert
 
-# 11. femu_cel.{h,c} (6 kernels)
+# 11. femu_cel.{h,c} (7 kernels)
 verify_kernel "femu_cel" "native/cel/femu_cel.c" \
-  femu_cel_budget_charge femu_cel_i64_div_safe femu_cel_i64_neg_safe femu_cel_rules_limits_valid femu_cel_stack_can_push femu_cel_step_kleene_binop
+  femu_cel_count_hit femu_cel_budget_charge femu_cel_i64_div_safe femu_cel_i64_neg_safe femu_cel_rules_limits_valid femu_cel_stack_can_push femu_cel_step_kleene_binop
 
 # Pipeline scan-order path suffix bounds.
 verify_kernel "femu_fs_document_name" "native/services/femu_fs_document_name.h" femu_fs_document_name_quotable femu_fs_document_segment_is_collection femu_fs_document_root_slash

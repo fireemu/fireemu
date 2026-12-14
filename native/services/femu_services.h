@@ -353,6 +353,7 @@ typedef struct {
 /* A named database's own Security Rules (reference adapter-grpc `rules.rs`: `database_rules`, the ones `firebase.json`
  * declares, and `runtime_database_rules`, the ones loaded at run time). `(default)` keeps `active_rules`. */
 typedef struct {
+  uint64_t generation;
   uint8_t database_len;
   char database[FEMU_FS_DATABASE_ID_MAX];
   bool declared;                 /* From the configuration: kept when the database is deleted */
@@ -472,6 +473,7 @@ typedef struct {
   femu_slice_t project_id;
   femu_cel_ruleset_t *active_rules;  /* Optional loaded Firestore + Storage Security Rules */
   bool rules_disabled;               /* `rules.executionMode == "disabled"` */
+  uint64_t rules_generation, rules_interval, rules_trace_order;
   char *active_rules_source;
   size_t active_rules_source_len;
   /* The named databases' own rulesets (`femu_services_firestore_ruleset` chooses among them and `active_rules`). */
