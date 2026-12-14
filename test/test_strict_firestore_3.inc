@@ -2028,13 +2028,15 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
   CHECK(sf3_admin_grpc(&c, SF3_LRO, "GetOperation", "owner", req, n, &msg, NULL) == 3U);
   static const char *const k_bad_names[] = {"", "projects/p1/databases/", "projects//databases/x", "projects/p1/dbs/x",
                                             "projects/p1/databases/x/y", "projects/p1/databases/a\x01" "b",
-                                            "projects/p1/databases/a\x7f" "b", "projects/p1/databases/a\xc2\x85" "b",
-                                            "projects/p1/databases/\xff"};
+                                            "projects/p1/databases/a\x7f" "b", "projects/p1/databases/a\xc2\x85" "b"};
   for (size_t i = 0U; i < sizeof(k_bad_names) / sizeof(k_bad_names[0]); i++) {
     n = fsc_pb_str(req, 0U, 1U, k_bad_names[i]);
     CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", req, n, &msg, NULL) == 3U);
-    CHECK(sf3_starts(msg, i < 8U ? "\"" : "The name") && strstr(msg, " is not a valid database name.") != NULL);
+    CHECK(sf3_starts(msg, "\"") && strstr(msg, " is not a valid database name.") != NULL);
   }
+  n = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/\xff");
+  CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", req, n, &msg, NULL) == 13U);
+  CHECK(msg && strcmp(msg, "failed to decode Protobuf message: GetDatabaseRequest.name: invalid string value: data is not UTF-8 encoded") == 0);
   /* An id with a route's characters is passed encoded (`routing_safe`): it names no other route. */
   static const char *const k_routing[] = {"projects/p1/databases/grpc-a:exportDocuments", "projects/p1/databases/a?b=c",
                                           "projects/p1/databases/a#b", "projects/p1/databases/a%2Fb",

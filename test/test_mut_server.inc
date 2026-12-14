@@ -31,7 +31,8 @@
   X(test_mut_server_h2_bidi_content_length) \
   X(test_mut_server_answer_in_same_turn) \
   X(test_mut_server_fn_app_check_refusal_names) \
-  X(test_mut_server_grpc_appcheck_repeated)
+  X(test_mut_server_grpc_appcheck_repeated) \
+  X(test_mut_server_h2_frame_rules)
 
 static FEMU_TEST_NOINLINE void test_mut_server_boundaries(void) {
 }
@@ -1748,5 +1749,179 @@ static FEMU_TEST_NOINLINE void test_mut_server_grpc_appcheck_repeated(void) {
   CHECK(ace_grpc_get(&srv, NULL, five, 4U) == 7);
   CHECK(ace_grpc_get(&srv, NULL, five, 5U) == 7);
   CHECK(ace_grpc_get(&srv, NULL, after_bad, 2U) == 7);
+  femu_server_destroy(&srv);
+}
+
+/* --- h2c frame rules RFC 9113 sets for PRIORITY and GOAWAY (h2spec 5.3.1, 6.3, 6.8) --- */
+
+/* The GOAWAY error code the server sent, or -1 without a GOAWAY. */
+static long ms_h2_goaway_code(const uint8_t *in, size_t got) {
+  size_t pos = 0U;
+  while (pos + 9U <= got) {
+    femu_h2_frame_hdr_t fh;
+    if (femu_h2_parse_frame_header(femu_slice_from_bytes(in + pos, got - pos), &fh) != FEMU_WIRE_OK) break;
+    if (pos + 9U + fh.length > got) break;
+    const uint8_t *p = in + pos + 9U;
+    if (fh.type == FEMU_H2_FRAME_GOAWAY && fh.length >= 8U) {
+      return (long)(((uint32_t)p[4] << 24U) | ((uint32_t)p[5] << 16U) | ((uint32_t)p[6] << 8U) | (uint32_t)p[7]);
+    }
+    pos += 9U + fh.length;
+  }
+  return -1;
+}
+
+/* The code of the first RST_STREAM the server sent on `sid`, or -1 without one. */
+static long ms_h2_first_rst(const uint8_t *in, size_t got, uint32_t sid) {
+  size_t pos = 0U;
+  while (pos + 9U <= got) {
+    femu_h2_frame_hdr_t fh;
+    if (femu_h2_parse_frame_header(femu_slice_from_bytes(in + pos, got - pos), &fh) != FEMU_WIRE_OK) break;
+    if (pos + 9U + fh.length > got) break;
+    const uint8_t *p = in + pos + 9U;
+    if (fh.type == FEMU_H2_FRAME_RST_STREAM && fh.stream_id == sid && fh.length == 4U) {
+      return (long)(((uint32_t)p[0] << 24U) | ((uint32_t)p[1] << 16U) | ((uint32_t)p[2] << 8U) | (uint32_t)p[3]);
+    }
+    pos += 9U + fh.length;
+  }
+  return -1;
+}
+
+/* An empty Commit on `sid`: HEADERS (adding `x-tag: 1` to the HPACK table when `index_tag`) and one DATA frame. */
+static size_t ms_h2_commit(uint8_t *out, uint32_t sid, bool index_tag, bool tag_from_table, const uint8_t *prio) {
+  static const char kDb[] = "projects/demo-txw/databases/(default)";
+  uint8_t hb[192];
+  size_t b = 0U;
+  if (prio != NULL) {
+    memcpy(hb, prio, 5U);
+    b = 5U;
+  }
+  b += oh_common_fields(hb + b);
+  if (index_tag) {
+    memcpy(hb + b, "\x40\x05x-tag\x01" "1", 9U);
+    b += 9U;
+  }
+  if (tag_from_table) hb[b++] = 0xBEU; /* dynamic table index 62 */
+  femu_h2_write_frame_header(out, (uint32_t)b, FEMU_H2_FRAME_HEADERS,
+                             (uint8_t)(FEMU_H2_FLAG_END_HEADERS | (prio != NULL ? FEMU_H2_FLAG_PRIORITY : 0U)), sid);
+  memcpy(out + 9U, hb, b);
+  size_t fp = 9U + b;
+  size_t m = 2U + sizeof(kDb) - 1U;
+  femu_h2_write_frame_header(out + fp, (uint32_t)(5U + m), FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, sid);
+  femu_grpc_write_frame_header(out + fp + 9U, 0U, (uint32_t)m);
+  out[fp + 14U] = 0x0AU;
+  out[fp + 15U] = (uint8_t)(sizeof(kDb) - 1U);
+  memcpy(out + fp + 16U, kDb, sizeof(kDb) - 1U);
+  return fp + 14U + m;
+}
+
+static size_t ms_h2_priority(uint8_t *out, uint32_t sid, uint32_t length, uint32_t dep) {
+  femu_h2_write_frame_header(out, length, FEMU_H2_FRAME_PRIORITY, 0U, sid);
+  memset(out + 9U, 0, length);
+  if (length >= 4U) {
+    out[9] = (uint8_t)(dep >> 24U);
+    out[10] = (uint8_t)(dep >> 16U);
+    out[11] = (uint8_t)(dep >> 8U);
+    out[12] = (uint8_t)dep;
+  }
+  if (length >= 5U) out[13] = 15U;
+  return 9U + length;
+}
+
+static FEMU_TEST_NOINLINE void test_mut_server_h2_frame_rules(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-txw";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t frames[2048], in[32768];
+  ms_h2_stream_t st[3];
+
+  /* PRIORITY on stream 0 is a connection error (RFC 9113 6.3). */
+  size_t fp = ms_h2_priority(frames, 0U, 5U, 1U);
+  size_t got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+  CHECK(ms_h2_goaway_code(in, got) == FEMU_H2_PROTOCOL_ERROR);
+
+  /* PRIORITY whose length is not 5 resets only its stream with FRAME_SIZE_ERROR; the connection carries on. */
+  for (uint32_t length = 4U; length <= 6U; length += 2U) {
+    fp = ms_h2_priority(frames, 1U, length, 0U);
+    fp += ms_h2_commit(frames + fp, 3U, false, false, NULL);
+    got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+    ms_h2_streams(in, got, st, 3U);
+    CHECK(ms_h2_first_rst(in, got, 1U) == FEMU_H2_FRAME_SIZE_ERROR);
+    CHECK(st[1].ended && !st[1].rst && ms_h2_goaway_code(in, got) == -1);
+  }
+
+  /* A stream may not depend on itself (RFC 9113 5.3.1): a stream error, whether PRIORITY or HEADERS says so. A
+   * well-formed PRIORITY, for an idle stream too, changes nothing. */
+  fp = ms_h2_priority(frames, 1U, 5U, 1U);
+  fp += ms_h2_priority(frames + fp, 5U, 5U, 3U);
+  fp += ms_h2_commit(frames + fp, 3U, false, false, NULL);
+  got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+  ms_h2_streams(in, got, st, 3U);
+  CHECK(ms_h2_first_rst(in, got, 1U) == FEMU_H2_PROTOCOL_ERROR);
+  CHECK(st[1].ended && !st[1].rst && !st[2].rst && ms_h2_goaway_code(in, got) == -1);
+
+  /* HEADERS depending on its own stream is reset, but its header block still updates the HPACK table: the next
+   * stream's reference to the field it added decodes. */
+  static const uint8_t kSelf[5] = {0x00U, 0x00U, 0x00U, 0x01U, 15U};
+  fp = ms_h2_commit(frames, 1U, true, false, kSelf);
+  fp += ms_h2_commit(frames + fp, 3U, false, true, NULL);
+  got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+  ms_h2_streams(in, got, st, 3U);
+  CHECK(ms_h2_first_rst(in, got, 1U) == FEMU_H2_PROTOCOL_ERROR && st[0].hdr_len == 0U);
+  CHECK(st[1].ended && !st[1].rst && ms_h2_goaway_code(in, got) == -1);
+
+  /* A dependency on another stream is accepted. */
+  static const uint8_t kOther[5] = {0x80U, 0x00U, 0x00U, 0x03U, 15U};
+  fp = ms_h2_commit(frames, 1U, false, false, kOther);
+  got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+  ms_h2_streams(in, got, st, 1U);
+  CHECK(st[0].ended && !st[0].rst);
+
+  /* A stream id the client skipped cannot be opened later (RFC 9113 5.1.1), but HEADERS on a stream that has closed
+   * only resets that stream (5.1 allows either). */
+  fp = ms_h2_commit(frames, 5U, false, false, NULL);
+  fp += ms_h2_commit(frames + fp, 3U, false, false, NULL);
+  got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+  ms_h2_streams(in, got, st, 3U);
+  CHECK(st[2].ended && ms_h2_goaway_code(in, got) == FEMU_H2_PROTOCOL_ERROR && st[1].hdr_len == 0U);
+  fp = ms_h2_commit(frames, 1U, false, false, NULL);
+  fp += ms_h2_commit(frames + fp, 1U, false, false, NULL);
+  fp += ms_h2_commit(frames + fp, 3U, false, false, NULL);
+  got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+  ms_h2_streams(in, got, st, 3U);
+  CHECK(ms_h2_first_rst(in, got, 1U) == FEMU_H2_STREAM_CLOSED && st[1].ended && ms_h2_goaway_code(in, got) == -1);
+
+  /* The connection remembers the latest FEMU_H2_CLIENT_SID_GAPS skipped ranges: with one more, the oldest is
+   * forgotten and a late HEADERS there is treated as a closed stream. Ranges of several ids count whole. */
+  for (int extra = 0; extra <= 1; extra++) {
+    fp = 0U;
+    uint32_t sid = 1U;
+    for (uint32_t g = 0U; g < FEMU_H2_CLIENT_SID_GAPS + (uint32_t)extra; g++) {
+      sid += 2U * (2U + (g % 2U));
+      fp += ms_h2_commit(frames + fp, sid, false, false, NULL);
+    }
+    fp += ms_h2_commit(frames + fp, 3U, false, false, NULL);
+    CHECK(fp <= sizeof(frames));
+    got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+    CHECK(ms_h2_goaway_code(in, got) == (extra ? -1L : (long)FEMU_H2_PROTOCOL_ERROR));
+    CHECK(ms_h2_first_rst(in, got, 3U) == (extra ? (long)FEMU_H2_STREAM_CLOSED : -1L));
+  }
+
+  /* GOAWAY belongs to the connection: one on a stream is a connection error (RFC 9113 6.8). */
+  femu_h2_write_frame_header(frames, 8U, FEMU_H2_FRAME_GOAWAY, 0U, 1U);
+  memset(frames + 9U, 0, 8U);
+  got = ms_h2_session(&srv, NULL, 0U, frames, 17U, in, sizeof(in));
+  CHECK(ms_h2_goaway_code(in, got) == FEMU_H2_PROTOCOL_ERROR);
+  /* ... and one too short for its last stream id and code is malformed; a well-formed one is no error. */
+  femu_h2_write_frame_header(frames, 7U, FEMU_H2_FRAME_GOAWAY, 0U, 0U);
+  got = ms_h2_session(&srv, NULL, 0U, frames, 16U, in, sizeof(in));
+  CHECK(ms_h2_goaway_code(in, got) == FEMU_H2_FRAME_SIZE_ERROR);
+  femu_h2_write_frame_header(frames, 8U, FEMU_H2_FRAME_GOAWAY, 0U, 0U);
+  fp = 17U + ms_h2_commit(frames + 17U, 1U, false, false, NULL);
+  got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+  CHECK(ms_h2_goaway_code(in, got) == -1);
   femu_server_destroy(&srv);
 }

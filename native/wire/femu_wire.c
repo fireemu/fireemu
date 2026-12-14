@@ -1673,6 +1673,103 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
   return FEMU_WIRE_OK;
 }
 
+femu_wire_err_t femu_hpack_decode_fields(femu_slice_t block,
+                                         femu_hpack_table_t *dyn,
+                                         femu_arena_t *arena,
+                                         bool retain_fields,
+                                         femu_hpack_field_fn sink,
+                                         void *ctx,
+                                         bool *out_rejected) {
+  if (dyn == NULL || arena == NULL || sink == NULL || out_rejected == NULL ||
+      block.len > (size_t)FEMU_HTTP1_MAX_HEADER_BYTES || (block.len > 0U && block.ptr == NULL)) {
+    return FEMU_WIRE_ERR_INVALID_INPUT;
+  }
+  *out_rejected = false;
+  uint32_t limit = (uint32_t)block.len;
+  uint32_t pos = 0U;
+  bool seen_any_header = false;
+
+  /* Decode the ENTIRE HPACK block even if the sink rejects a field mid-block so the connection
+   * dynamic table `dyn` remains 100% synchronized for sibling streams (`RFC 9113 §4.3 & §8.1.1`)!
+   * Once a field is rejected or fields need not be retained, roll back per-field `arena`
+   * allocations so repeated indexed opcodes cannot amplify memory. */
+  while (pos < limit) {
+    uint8_t b = block.ptr[pos];
+    bool discard_slices = *out_rejected || !retain_fields;
+    const uint32_t kHpackFieldCkpt = 0x48504B30U;
+    bool has_cp = femu_arena_checkpoint(arena, kHpackFieldCkpt);
+    femu_slice_t name, val;
+    bool emit = true;
+
+    if ((b & 0x80U) != 0U) {
+      uint32_t idx = 0U, next = 0U;
+      if (FemuWireSpec_hpack_decode_prefix_u32(
+              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 7U, &idx, &next) != 0U) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      pos = next;
+      if (!hpack_lookup_index(idx, dyn, arena, &name, &val)) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+    } else if ((b & 0xE0U) == 0x20U) {
+      if (seen_any_header) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      uint32_t new_sz = 0U, next = 0U;
+      if (FemuWireSpec_hpack_decode_prefix_u32(
+              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 5U, &new_sz, &next) != 0U ||
+          new_sz > dyn->protocol_max_bytes) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      dyn->max_bytes = new_sz;
+      hpack_dyn_evict_to(dyn, new_sz);
+      pos = next;
+      emit = false;
+    } else {
+      /* `01xxxxxx` adds to the table with a 6-bit index; `0000xxxx` and `0001xxxx` do not, with a 4-bit index. */
+      bool incremental = (b & 0xC0U) == 0x40U;
+      uint32_t idx = 0U, next = 0U;
+      if (FemuWireSpec_hpack_decode_prefix_u32(
+              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, incremental ? 6U : 4U, &idx, &next) != 0U) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      pos = next;
+      femu_slice_t dummy;
+      if (idx == 0U) {
+        femu_wire_err_t ne = hpack_decode_string(block.ptr, limit, &pos, arena, &name);
+        if (ne != FEMU_WIRE_OK) return ne;
+      } else if (!hpack_lookup_index(idx, dyn, arena, &name, &dummy)) {
+        return FEMU_WIRE_ERR_HPACK;
+      }
+      femu_wire_err_t ve = hpack_decode_string(block.ptr, limit, &pos, arena, &val);
+      if (ve != FEMU_WIRE_OK) return ve;
+      if (incremental) hpack_dyn_insert(dyn, name, val);
+    }
+
+    if (emit) {
+      seen_any_header = true;
+      if (!*out_rejected && !sink(ctx, name, val)) {
+        *out_rejected = true;
+        discard_slices = true;
+      }
+    }
+    if (discard_slices && has_cp) {
+      (void)femu_arena_restore(arena, kHpackFieldCkpt);
+    }
+  }
+  return FEMU_WIRE_OK;
+}
+
+typedef struct {
+  femu_h2_req_headers_t *out;
+  h2_hdr_parse_state_t st;
+} h2_request_sink_t;
+
+static bool h2_request_field(void *ctx, femu_slice_t name, femu_slice_t val) {
+  h2_request_sink_t *rs = (h2_request_sink_t *)ctx;
+  return record_h2_header(rs->out, &rs->st, name, val) == FEMU_WIRE_OK;
+}
+
 static femu_wire_err_t hpack_decode_block_impl(femu_slice_t block,
                                                femu_hpack_table_t *opt_dyn,
                                                femu_arena_t *arena,
@@ -1689,107 +1786,19 @@ static femu_wire_err_t hpack_decode_block_impl(femu_slice_t block,
     femu_hpack_table_init(&local_dyn, FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES);
     dyn = &local_dyn;
   }
-
-  uint32_t limit = (uint32_t)block.len;
-  uint32_t pos = 0U;
-  bool seen_any_header = false;
-  h2_hdr_parse_state_t hst;
-  memset(&hst, 0, sizeof(hst));
-  hst.is_trailers = is_trailers;
-
-  /* Decode the ENTIRE HPACK block even if `hst.protocol_err` latches mid-block so the connection
-   * dynamic table `dyn` remains 100% synchronized for sibling streams (`RFC 9113 §4.3 & §8.1.1`)!
-   * Once `hst.protocol_err || is_trailers` no longer needs persistent slices, roll back per-field
-   * `arena` allocations so repeated indexed opcodes cannot amplify memory. */
-  while (pos < limit) {
-    uint8_t b = block.ptr[pos];
-    bool discard_slices = hst.protocol_err || is_trailers;
-    const uint32_t kHpackFieldCkpt = 0x48504B30U;
-    bool has_cp = femu_arena_checkpoint(arena, kHpackFieldCkpt);
-
-    if ((b & 0x80U) != 0U) {
-      uint32_t idx = 0U, next = 0U;
-      if (FemuWireSpec_hpack_decode_prefix_u32(
-              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 7U, &idx, &next) != 0U) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      pos = next;
-      femu_slice_t name, val;
-      if (!hpack_lookup_index(idx, dyn, arena, &name, &val)) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      seen_any_header = true;
-      if (!hst.protocol_err && record_h2_header(out_headers, &hst, name, val) != FEMU_WIRE_OK) {
-        hst.protocol_err = true;
-        discard_slices = true;
-      }
-    } else if ((b & 0xC0U) == 0x40U) {
-      uint32_t idx = 0U, next = 0U;
-      if (FemuWireSpec_hpack_decode_prefix_u32(
-              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 6U, &idx, &next) != 0U) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      pos = next;
-      femu_slice_t name, dummy, val;
-      if (idx == 0U) {
-        femu_wire_err_t ne = hpack_decode_string(block.ptr, limit, &pos, arena, &name);
-        if (ne != FEMU_WIRE_OK) return ne;
-      } else if (!hpack_lookup_index(idx, dyn, arena, &name, &dummy)) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      femu_wire_err_t ve = hpack_decode_string(block.ptr, limit, &pos, arena, &val);
-      if (ve != FEMU_WIRE_OK) return ve;
-      hpack_dyn_insert(dyn, name, val);
-      seen_any_header = true;
-      if (!hst.protocol_err && record_h2_header(out_headers, &hst, name, val) != FEMU_WIRE_OK) {
-        hst.protocol_err = true;
-        discard_slices = true;
-      }
-    } else if ((b & 0xE0U) == 0x20U) {
-      if (seen_any_header) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      uint32_t new_sz = 0U, next = 0U;
-      if (FemuWireSpec_hpack_decode_prefix_u32(
-              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 5U, &new_sz, &next) != 0U ||
-          new_sz > dyn->protocol_max_bytes) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      dyn->max_bytes = new_sz;
-      hpack_dyn_evict_to(dyn, new_sz);
-      pos = next;
-    } else {
-      uint32_t idx = 0U, next = 0U;
-      if (FemuWireSpec_hpack_decode_prefix_u32(
-              (uint8_t *)(uintptr_t)block.ptr, limit, pos, limit, 4U, &idx, &next) != 0U) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      pos = next;
-      femu_slice_t name, dummy, val;
-      if (idx == 0U) {
-        femu_wire_err_t ne = hpack_decode_string(block.ptr, limit, &pos, arena, &name);
-        if (ne != FEMU_WIRE_OK) return ne;
-      } else if (!hpack_lookup_index(idx, dyn, arena, &name, &dummy)) {
-        return FEMU_WIRE_ERR_HPACK;
-      }
-      femu_wire_err_t ve = hpack_decode_string(block.ptr, limit, &pos, arena, &val);
-      if (ve != FEMU_WIRE_OK) return ve;
-      seen_any_header = true;
-      if (!hst.protocol_err && record_h2_header(out_headers, &hst, name, val) != FEMU_WIRE_OK) {
-        hst.protocol_err = true;
-        discard_slices = true;
-      }
-    }
-
-    if (discard_slices && has_cp) {
-      (void)femu_arena_restore(arena, kHpackFieldCkpt);
-    }
+  h2_request_sink_t rs;
+  memset(&rs, 0, sizeof(rs));
+  rs.out = out_headers;
+  rs.st.is_trailers = is_trailers;
+  bool rejected = false;
+  femu_wire_err_t e = femu_hpack_decode_fields(block, dyn, arena, !is_trailers, h2_request_field, &rs, &rejected);
+  if (e != FEMU_WIRE_OK) {
+    return e;
   }
-
-  if (hst.protocol_err) {
+  if (rejected) {
     return FEMU_WIRE_ERR_H2_PROTOCOL;
   }
-  if (!is_trailers && (!hst.seen_method || !hst.seen_scheme || !hst.seen_path)) {
+  if (!is_trailers && (!rs.st.seen_method || !rs.st.seen_scheme || !rs.st.seen_path)) {
     return FEMU_WIRE_ERR_H2_PROTOCOL;
   }
   return FEMU_WIRE_OK;

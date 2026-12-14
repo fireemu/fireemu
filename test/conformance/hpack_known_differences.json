@@ -1,0 +1,34 @@
+{
+  "go-accepts-size-update-after-field": {
+    "count": 434,
+    "why": "golang.org/x/net/http2/hpack v0.61.0 refuses a dynamic table size update after the first field only while the dynamic table is non-empty (hpack.go: `if !d.firstField && d.dynTab.size > 0`). RFC 7541 section 4.2 requires the update at the beginning of the block, and both the server and h2 0.4.19 refuse it with a connection error at the same block. The Go decoder is the lenient side; kept."
+  },
+  "goaway-reason:compression-error-vs-1": {
+    "count": 13901,
+    "why": "For every HPACK decoding error h2 0.4.19 sends GOAWAY PROTOCOL_ERROR (0x1) (codec/framed_read.rs, 'failed HPACK decoding'). RFC 9113 section 4.3 requires COMPRESSION_ERROR (0x9), which the server sends. Both end the connection at the same block; only the code differs. Kept."
+  },
+  "h2-connection-error:bad-method": {
+    "count": 35,
+    "why": "h2 0.4.19 decodes field names with HeaderName::from_lowercase, values with HeaderValue::from_bytes and pseudo-header fields into typed values inside the HPACK callback, so a field that is invalid at the HTTP level ends the connection with GOAWAY PROTOCOL_ERROR. The server decodes the block to the end, keeping the table in step, and resets only the stream with PROTOCOL_ERROR, which RFC 9113 sections 8.1.1 and 8.2.1 require for a malformed request. Kept: no conforming client sends such a field, and the stream error is the specified one."
+  },
+  "h2-connection-error:bad-name": {
+    "count": 95,
+    "why": "h2 0.4.19 decodes field names with HeaderName::from_lowercase, values with HeaderValue::from_bytes and pseudo-header fields into typed values inside the HPACK callback, so a field that is invalid at the HTTP level ends the connection with GOAWAY PROTOCOL_ERROR. The server decodes the block to the end, keeping the table in step, and resets only the stream with PROTOCOL_ERROR, which RFC 9113 sections 8.1.1 and 8.2.1 require for a malformed request. Kept: no conforming client sends such a field, and the stream error is the specified one."
+  },
+  "h2-connection-error:bad-status": {
+    "count": 71,
+    "why": "h2 0.4.19 decodes field names with HeaderName::from_lowercase, values with HeaderValue::from_bytes and pseudo-header fields into typed values inside the HPACK callback, so a field that is invalid at the HTTP level ends the connection with GOAWAY PROTOCOL_ERROR. The server decodes the block to the end, keeping the table in step, and resets only the stream with PROTOCOL_ERROR, which RFC 9113 sections 8.1.1 and 8.2.1 require for a malformed request. Kept: no conforming client sends such a field, and the stream error is the specified one."
+  },
+  "h2-connection-error:bad-value": {
+    "count": 223,
+    "why": "h2 0.4.19 decodes field names with HeaderName::from_lowercase, values with HeaderValue::from_bytes and pseudo-header fields into typed values inside the HPACK callback, so a field that is invalid at the HTTP level ends the connection with GOAWAY PROTOCOL_ERROR. The server decodes the block to the end, keeping the table in step, and resets only the stream with PROTOCOL_ERROR, which RFC 9113 sections 8.1.1 and 8.2.1 require for a malformed request. Kept: no conforming client sends such a field, and the stream error is the specified one."
+  },
+  "h2-connection-error:pseudo-not-utf8": {
+    "count": 255,
+    "why": "h2 0.4.19 decodes field names with HeaderName::from_lowercase, values with HeaderValue::from_bytes and pseudo-header fields into typed values inside the HPACK callback, so a field that is invalid at the HTTP level ends the connection with GOAWAY PROTOCOL_ERROR. The server decodes the block to the end, keeping the table in step, and resets only the stream with PROTOCOL_ERROR, which RFC 9113 sections 8.1.1 and 8.2.1 require for a malformed request. Kept: no conforming client sends such a field, and the stream error is the specified one."
+  },
+  "h2-connection-error:unknown-pseudo": {
+    "count": 37,
+    "why": "h2 0.4.19 decodes field names with HeaderName::from_lowercase, values with HeaderValue::from_bytes and pseudo-header fields into typed values inside the HPACK callback, so a field that is invalid at the HTTP level ends the connection with GOAWAY PROTOCOL_ERROR. The server decodes the block to the end, keeping the table in step, and resets only the stream with PROTOCOL_ERROR, which RFC 9113 sections 8.1.1 and 8.2.1 require for a malformed request. Kept: no conforming client sends such a field, and the stream error is the specified one."
+  }
+}

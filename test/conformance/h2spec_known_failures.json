@@ -1,0 +1,7 @@
+{
+  "generic/2 | Sends a WINDOW_UPDATE frame on half-closed (remote) stream": "h2spec sends GET / and waits for a DATA frame; the gRPC listener answers a GET with a trailers-only gRPC error (one HEADERS frame, no body), which takes the WINDOW_UPDATE without error, as the case requires. test/conformance/h2_frames.py window_update_half_closed checks it",
+  "generic/2 | Sends a PRIORITY frame on half-closed (remote) stream": "As above: the response to h2spec's GET has no DATA frame; the PRIORITY frame is accepted (h2_frames.py priority_half_closed)",
+  "http2/3.5 | Sends invalid connection preface": "RFC 9113 3.4 lets the server omit GOAWAY after an invalid preface; the server closes the connection at once, as the reference does (h2_frames.py invalid_preface)",
+  "http2/5.1 | closed: Sends a HEADERS frame": "h2spec expects the RFC 7540 connection error STREAM_CLOSED. RFC 9113 5.1 makes that a MAY and allows minimal processing instead: the server keeps HPACK in step and resets only that stream, so other RPCs on the connection go on",
+  "http2/5.1.2 | Sends HEADERS frames that causes their advertised concurrent stream limit to be exceeded": "h2spec sends its requests one after another with END_STREAM; the server answers each GET (a trailers-only gRPC error) and closes its stream before the next arrives, so the limit is never exceeded. With open streams the extra one gets RST_STREAM REFUSED_STREAM (h2_frames.py concurrency_limit, test_mut_server_h2_held_all_slots)"
+}

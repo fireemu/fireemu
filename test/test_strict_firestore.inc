@@ -380,11 +380,12 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_contention_wait(void) {
   }
 }
 
-/* Reference core-rules `ast.rs` `LoneSurrogates` and `eval.rs` `ill_formed_string_call`: under the strict profile a lone
- * surrogate escape is its own unit, not U+FFFD and not the half an index cuts from a pair (production answered false to
- * `"é🔥x"[1] == "\ud83d"`, `string-escape#esc-high`); a pattern holding one does not compile when it is evaluated
- * (`m-hi-lit`), and replace() or split() with one fails (`rep-hi`, `split-hi`), each failing only its own rule. The
- * emulator profile keeps U+FFFD for both. */
+/* Reference core-rules `ast.rs:16-31` & `eval.rs:5365-5447`: both profiles keep lone surrogate escapes
+ * (`\ud83d`, `\udd25`) as `IllFormed` UTF-16 units (never U+FFFD). Under strict (`LoneSurrogates::Production`),
+ * a half cut from a surrogate pair is a `Fragment` (`"é🔥x"[1] == "\ud83d"` is false, `string-escape#esc-high`),
+ * a pattern holding a lone surrogate fails when evaluated (`m-hi-lit`), and `replace()`/`split()` with one fail
+ * (`rep-hi`, `split-hi`). Under emulator (`LoneSurrogates::Official`), cut halves stay as lone UTF-16 units
+ * equal to the escape and regexes match lone units. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_lone_surrogates(void) {
   /* Each case: its expression, and whether its rule allows under the emulator profile and under strict. */
   static const struct {
@@ -393,10 +394,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_lone_surrogates(void) {
     bool strict_allows;
   } kCases[] = {
       {"'\xC3\xA9\xF0\x9F\x94\xA5x'[1] == '\\ud83d'", true, false},
-      {"'\\ud83d' == '\\ufffd'", true, false},
-      {"'\\udd25' == '\\ufffd'", true, false},
+      /* Reference `parse.rs:667-714`: lone surrogate escapes stay `IllFormed` (not U+FFFD) in both profiles. */
+      {"'\\ud83d' == '\\ufffd'", false, false},
+      {"'\\udd25' == '\\ufffd'", false, false},
       {"'\\ud83d' == '\\ud83d'", true, true},
-      {"'\\ud83d' != '\\udd25'", false, true},
+      {"'\\ud83d' != '\\udd25'", true, true},
       {"'\\ud83d\\udd25' == '\xF0\x9F\x94\xA5'", true, true},
       {"'\\ud83d'.size() == 1", true, true},
       {"('a' + '\\ud83d' + 'b').size() == 3", true, true},
@@ -414,8 +416,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_lone_surrogates(void) {
       /* Each end of the surrogate ranges is one unit; the characters either side of them are ordinary ones. */
       {"'\\ud800'.size() == 1 && '\\udbff'.size() == 1 && '\\udc00'.size() == 1 && '\\udfff'.size() == 1", true, true},
       {"'\\ud7ff'.size() == 1 && '\\ue000'.size() == 1 && '\\ud7ff' != '\\ufffd'", true, true},
-      {"'\\ud800' != '\\udfff'", false, true},
-      {"'\\udbff' == '\\ufffd'", true, false},
+      {"'\\ud800' != '\\udfff'", true, true},
+      {"'\\udbff' == '\\ufffd'", false, false},
   };
   const size_t n = sizeof(kCases) / sizeof(kCases[0]);
   char rules[8192];
@@ -441,17 +443,18 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_lone_surrogates(void) {
       if (got != (allows ? 404U : 403U)) fprintf(stderr, "lone surrogates: profile %d case %zu (%s) answered %u\n", strict, i, kCases[i].expr, got);
       CHECK(got == (allows ? 404U : 403U));
     }
-    /* Storage rules are compiled the same way (the data port's `/v0` takes tokens of the emulator's project). */
+    /* Storage rules are compiled with the same profile lone-surrogate mode: `"é🔥x"[1] == "\ud83d"` is true
+     * under emulator (`Official`) and false under strict (`Production`) (`ast.rs:18-21`). */
     c.svc.project_id = femu_slice_from_cstr("p1");
     CHECK(femu_services_set_storage_rules(&c.svc,
                                           femu_slice_from_cstr("rules_version = '2'; service firebase.storage { match "
-                                                               "/b/{bucket}/o/{name} { allow read: if '\\ud83d' != "
-                                                               "'\\ufffd'; } }"),
+                                                               "/b/{bucket}/o/{name} { allow read: if "
+                                                               "'\xC3\xA9\xF0\x9F\x94\xA5x'[1] == '\\ud83d'; } }"),
                                           NULL, NULL) == FEMU_CEL_OK);
     femu_slice_t rb;
     uint16_t got = fsc_req(&c.svc, &c.arena, c.now, "GET", "/v0/b/p1.appspot.com/o/x", "", user, NULL, &rb);
-    if (got != (strict ? 404U : 403U)) fprintf(stderr, "lone storage: profile %d answered %u %.*s\n", strict, got, (int)rb.len, (const char *)rb.ptr);
-    CHECK(got == (strict ? 404U : 403U));
+    if (got != (strict ? 403U : 404U)) fprintf(stderr, "lone storage: profile %d answered %u %.*s\n", strict, got, (int)rb.len, (const char *)rb.ptr);
+    CHECK(got == (strict ? 403U : 404U));
     sf_close(&c);
   }
 }

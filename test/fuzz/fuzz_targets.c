@@ -115,6 +115,13 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 }
 
 #elif defined(FEMU_FUZZ_TARGET_H2_GRPC)
+static bool fuzz_accept_field(void *ctx, femu_slice_t name, femu_slice_t value) {
+  (void)ctx;
+  (void)name;
+  (void)value;
+  return true;
+}
+
 /* HTTP/2・HPACK・gRPC: フレームヘッダ、HPACKヘッダブロック（動的テーブルを2ブロックで共有）、
  * gRPCメッセージ枠、RESTパス分解、接続プロトコル判定。 */
 static int fuzz_one(const uint8_t *data, size_t size) {
@@ -138,7 +145,17 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   femu_h2_req_headers_t headers;
   femu_slice_t first, second;
   fuzz_split(data, size, 0xFFU, &first, &second);
-  (void)femu_hpack_decode_request_headers_ex(first, &dyn, &arena, &headers);
+  /* The request decoder is the field decoder plus request checks: both see an HPACK error at the same block and
+   * leave the table in the same state. */
+  static femu_hpack_table_t pure;
+  femu_hpack_table_init(&pure, 4096U);
+  femu_wire_err_t r1 = femu_hpack_decode_request_headers_ex(first, &dyn, &arena, &headers);
+  bool rejected = false;
+  femu_wire_err_t p1 = femu_hpack_decode_fields(first, &pure, &arena, false, fuzz_accept_field, NULL, &rejected);
+  FUZZ_REQUIRE(!rejected && (r1 == FEMU_WIRE_ERR_HPACK) == (p1 == FEMU_WIRE_ERR_HPACK));
+  if (p1 == FEMU_WIRE_OK) {
+    FUZZ_REQUIRE(pure.count == dyn.count && pure.used_bytes == dyn.used_bytes && pure.max_bytes == dyn.max_bytes);
+  }
   (void)femu_hpack_decode_request_headers_ex(second, &dyn, &arena, &headers);
   (void)femu_hpack_decode_request_trailers(second, &dyn, &arena);
   (void)femu_hpack_decode_request_headers(in, &arena, &headers);
@@ -333,12 +350,19 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   uint8_t *buf = malloc(len > 0U ? len : 1U);
   FUZZ_REQUIRE(buf != NULL);
   if (len > 0U) memcpy(buf, data + 1, len);
-  /* 同じバイト列をハンドシェイクの鍵としても使う（長さの上限と空白の扱い）。 */
+  /* 同じバイト列をハンドシェイクの鍵としても使う。長さは問わず、参照のHeaderValue::to_strが拒む
+   * バイト（タブ以外の制御文字、0x7F、0x80以上）を含むときだけ拒否する。 */
+  bool key_ok = true;
+  for (size_t i = 0U; i < len; i++) {
+    if (buf[i] == 0x7FU || (buf[i] < 0x20U && buf[i] != '\t') || buf[i] >= 0x80U) key_ok = false;
+  }
   char accept[FEMU_WS_ACCEPT_KEY_CHARS + 1U];
-  if (femu_ws_accept_key(femu_slice_from_bytes(buf, len), accept)) {
+  bool accepted = femu_ws_accept_key(femu_slice_from_bytes(buf, len), accept);
+  FUZZ_REQUIRE(accepted == key_ok);
+  if (accepted) {
     FUZZ_REQUIRE(strlen(accept) == FEMU_WS_ACCEPT_KEY_CHARS && accept[27] == '=');
   } else {
-    FUZZ_REQUIRE(len > 256U && accept[0] == '\0');
+    FUZZ_REQUIRE(accept[0] == '\0');
   }
   femu_ws_assembler_t a;
   femu_ws_assembler_init(&a, max);
@@ -1812,6 +1836,95 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_H2_CONN)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "femu_server.h"
+/* The h2c frame loop of the Firestore listener (process_h2c_buffer in native/io/femu_server.c) over a real loopback
+ * connection: one server for the whole run, and per input a connection that sends the preface, an empty SETTINGS
+ * frame and then the input as is. Invariants: everything the server sends parses as HTTP/2 frames no longer than
+ * the default SETTINGS_MAX_FRAME_SIZE, nothing follows its GOAWAY, and once the client closes, the server
+ * releases the connection. */
+static femu_server_t h2c_srv;
+static bool h2c_ready;
+
+static size_t h2c_active_conns(void) {
+  size_t n = 0U;
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_CONNS; i++) n += h2c_srv.conns[i].active ? 1U : 0U;
+  return n;
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (!h2c_ready) {
+    femu_server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.project_id = "demo-fuzz";
+    cfg.pinned_clock = true;
+    cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    FUZZ_REQUIRE(femu_server_init(&h2c_srv, &cfg));
+    h2c_ready = true;
+  }
+  static const uint8_t kStart[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+  size_t total = sizeof(kStart) - 1U + size;
+  uint8_t *out = malloc(total > 0U ? total : 1U);
+  FUZZ_REQUIRE(out != NULL);
+  memcpy(out, kStart, sizeof(kStart) - 1U);
+  if (size > 0U) memcpy(out + sizeof(kStart) - 1U, data, size);
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  FUZZ_REQUIRE(fd >= 0 && femu_set_nonblocking_cloexec(fd));
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(h2c_srv.bound_firestore_port);
+  (void)connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr));
+  static uint8_t in[1U << 18];
+  size_t sent = 0U, got = 0U, parsed = 0U;
+  bool peer_closed = false, goaway_seen = false;
+  int idle = 0;
+  for (int spin = 0; spin < 4000 && idle < 4 && !peer_closed; spin++) {
+    bool progressed = femu_server_step(&h2c_srv, idle > 0 ? 1 : 0);
+    if (sent < total) {
+      ssize_t w = write(fd, out + sent, total - sent);
+      if (w > 0) {
+        sent += (size_t)w;
+        progressed = true;
+      }
+    }
+    for (;;) {
+      if (got == sizeof(in)) { /* keep the unparsed tail; checked frames are dropped */
+        memmove(in, in + parsed, got - parsed);
+        got -= parsed;
+        parsed = 0U;
+        if (got == sizeof(in)) break;
+      }
+      ssize_t r = read(fd, in + got, sizeof(in) - got);
+      if (r == 0) peer_closed = true;
+      if (r <= 0) break;
+      got += (size_t)r;
+      progressed = true;
+    }
+    while (got - parsed >= 9U) {
+      femu_h2_frame_hdr_t fh;
+      FUZZ_REQUIRE(femu_h2_parse_frame_header(femu_slice_from_bytes(in + parsed, got - parsed), &fh) == FEMU_WIRE_OK);
+      FUZZ_REQUIRE(fh.length <= 16384U);
+      if (got - parsed - 9U < fh.length) break;
+      FUZZ_REQUIRE(!goaway_seen);
+      goaway_seen = fh.type == FEMU_H2_FRAME_GOAWAY;
+      parsed += 9U + fh.length;
+    }
+    idle = progressed ? 0 : idle + 1;
+  }
+  close(fd);
+  free(out);
+  for (int spin = 0; spin < 200 && h2c_active_conns() > 0U; spin++) (void)femu_server_step(&h2c_srv, 1);
+  FUZZ_REQUIRE(h2c_active_conns() == 0U);
+  return 0;
+}
+
 #elif defined(FEMU_FUZZ_TARGET_RTDB_REST)
 #include "femu_rtdb_rest.h"
 
@@ -2560,6 +2673,31 @@ static int fuzz_one(const uint8_t *data, size_t size) {
       wcf_hub(data + 1U, size - 1U);
       break;
   }
+  return 0;
+}
+
+#elif defined(FEMU_FUZZ_TARGET_TOML)
+#include "femu_config.h"
+/* TOML configuration reader: an accepted document becomes JSON the configuration reader can parse; a refused one
+ * leaves a NUL-terminated diagnostic; the whole configuration path never accepts what the TOML layer refused. */
+static int fuzz_one(const uint8_t *data, size_t size) {
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, 4096U, 64U * 1024U * 1024U)) return 0;
+  femu_slice_t text = femu_slice_from_bytes(data, size);
+  char err[256];
+  memset(err, 'x', sizeof(err));
+  femu_slice_t json;
+  bool ok = femu_config_toml_to_json(text, "f", &arena, &json, err, sizeof(err));
+  if (ok) {
+    femu_json_val_t root;
+    FUZZ_REQUIRE(femu_json_parse_preserve_number_kinds(json, &arena, &root) == FEMU_JSON_OK);
+    FUZZ_REQUIRE(root.kind == FEMU_JSON_OBJECT);
+  } else {
+    FUZZ_REQUIRE(memchr(err, '\0', sizeof(err)) != NULL && err[0] != '\0');
+  }
+  char cfg_err[256] = {0};
+  if (femu_config_parse(text, true, "f", NULL, NULL, NULL, cfg_err, sizeof(cfg_err))) FUZZ_REQUIRE(ok);
+  femu_arena_destroy(&arena);
   return 0;
 }
 

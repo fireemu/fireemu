@@ -1,3 +1,5 @@
+mod cel_fuzz;
+mod proto_conformance;
 mod pubsub;
 mod rtdb;
 mod rtdb_rules;
@@ -3674,6 +3676,7 @@ fn main() {
     let c_cli = args.get(2).map(String::as_str).unwrap_or("./build/femu_cli");
 
     match mode {
+        "proto-conformance" => proto_conformance::run(c_cli, &args[args.len().min(3)..]),
         "diff" => {
             run_diff_order_and_wire(c_cli);
             run_diff_paths_and_utf8(c_cli);
@@ -3698,6 +3701,7 @@ fn main() {
         "rtdb-regex-worker" => rtdb::run_rtdb_regex_worker(),
         "rtdb-rules" => rtdb_rules::run_diff_rtdb_rules(c_cli),
         "rtdb-rules-answers" => rtdb_rules::run_rtdb_rules_answers(),
+        "cel-fuzz" => cel_fuzz::run_diff_cel_fuzz(c_cli, args.get(3..).unwrap_or(&[])),
         "bench" => {
             let iters: u64 = args
                 .get(3)

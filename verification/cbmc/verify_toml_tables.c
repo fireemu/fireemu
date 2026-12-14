@@ -1,0 +1,100 @@
+#include <assert.h>
+#include "../../native/io/femu_config.c"
+
+/* A bounded arena for exactly the node requests of the two-row construction. */
+static toml_node_t slots[4];
+static size_t capacity;
+static size_t used;
+
+void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t alignment) {
+  (void)arena;
+  assert(size == sizeof(toml_node_t) && alignment == 8U);
+  if (used == capacity) return NULL;
+  return &slots[used++];
+}
+
+static toml_key_t key_of(const char *parent, const char *leaf) {
+  toml_key_t key = {.count = 2U};
+  key.parts[0] = femu_slice_from_cstr(parent);
+  key.parts[1] = femu_slice_from_cstr(leaf);
+  key.at[0] = 2U;
+  key.at[1] = 3U + key.parts[0].len;
+  return key;
+}
+
+/* `[[a.rows]]` twice: rows are appended in order under one table of arrays, each failure leaves the tree as it was,
+ * and the result serializes as a JSON array of the rows. */
+static void check_rows(void) {
+  used = 0U;
+  const toml_key_t path = key_of("appCheck", "apps");
+  toml_t parser = {0};
+  toml_node_t root = {.kind = TOML_TABLE};
+  toml_node_t *current = &root;
+  bool ok = toml_append_table(&parser, &root, &path, &current);
+  assert(ok == (capacity >= 3U) && parser.failed != ok);
+  if (!ok) {
+    assert(current == &root && (root.first == NULL || root.first->first == NULL));
+    return;
+  }
+  toml_node_t *apps = root.first->first;
+  toml_node_t *first = current;
+  assert(apps->kind == TOML_TABLE_ARRAY && apps->first == first && first == apps->last && first->header_defined);
+  toml_node_t one = {.key = femu_slice_from_cstr("i"), .kind = TOML_VALUE, .value_json = femu_slice_from_cstr("1")};
+  node_append(first, &one);
+  ok = toml_append_table(&parser, &root, &path, &current);
+  assert(ok == (capacity == 4U) && parser.failed != ok);
+  assert(apps->first == first && first->first == &one && first->last == &one);
+  if (!ok) {
+    assert(current == first && apps->last == first && first->next == NULL);
+    return;
+  }
+  assert(current != first && apps->last == current && first->next == current);
+  assert(current->first == NULL && current->next == NULL);
+  toml_node_t two = {.key = one.key, .kind = TOML_VALUE, .value_json = femu_slice_from_cstr("2")};
+  node_append(current, &two);
+  toml_buf_t out = {0};
+  assert(toml_serialize(&root, &out));
+  static const char expected[] = "{\"appCheck\":{\"apps\":[{\"i\":1},{\"i\":2}]}}";
+  if (out.oom) {
+    assert(out.buf == NULL && out.len == 0U);
+  } else {
+    assert(out.len == sizeof(expected) - 1U);
+    for (size_t i = 0U; i < sizeof(expected); i++) assert(out.buf[i] == expected[i]);
+  }
+  free(out.buf);
+}
+
+#ifdef __CPROVER__
+size_t nondet_size(void);
+void proof_toml_table_rows(void) {
+  capacity = nondet_size();
+  __CPROVER_assume(capacity <= 4U);
+  check_rows();
+}
+#else
+/* A value or a plain table where `[[key]]` appends refuses the row at the key's last part and allocates nothing. */
+static void check_conflict(toml_kind_t kind) {
+  const toml_key_t path = key_of("appCheck", "apps");
+  toml_node_t old = {.key = path.parts[1], .kind = kind};
+  toml_node_t parent = {.key = path.parts[0], .kind = TOML_TABLE};
+  toml_node_t root = {.kind = TOML_TABLE};
+  node_append(&root, &parent);
+  node_append(&parent, &old);
+  char message[64] = {0};
+  toml_t parser = {.s = (const uint8_t *)"[[appCheck.apps]]", .len = 17U, .label = "f", .err = message,
+                   .err_cap = sizeof(message)};
+  toml_node_t *current = &root;
+  used = 0U;
+  capacity = 4U;
+  assert(!toml_append_table(&parser, &root, &path, &current));
+  assert(parser.failed && current == &root && old.first == NULL && used == 0U);
+  assert(strcmp(message, "f:1:12: duplicate key") == 0);
+}
+
+int main(void) {
+  for (capacity = 0U; capacity <= 4U; capacity++) check_rows();
+  check_conflict(TOML_VALUE);
+  check_conflict(TOML_TABLE);
+  return 0;
+}
+#endif

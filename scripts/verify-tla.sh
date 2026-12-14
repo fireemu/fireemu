@@ -165,6 +165,9 @@ schedule_tlc TlaCachePublication "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TlaCachePublication partial VerifiedReceiptsOnly
 schedule_tlc ConformanceLockLease "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ConformanceLockLease skip_draining OneActiveGeneration
+schedule_tlc H2SkippedStreamIds "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation H2SkippedStreamIds lo_last NoFalseConnectionError
+schedule_tlc_violation H2SkippedStreamIds drop_new RecentSkippedDetected
 schedule_tlc EnterpriseResponseStream "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation EnterpriseResponseStream leak Ownership
 schedule_tlc_violation EnterpriseResponseStream overdraw Windows

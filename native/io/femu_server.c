@@ -3811,6 +3811,75 @@ static void replenish_h2_recv_windows(femu_server_t *srv, femu_conn_t *c) {
   }
 }
 
+static bool h2_ignore_field(void *ctx, femu_slice_t name, femu_slice_t val) {
+  (void)ctx;
+  (void)name;
+  (void)val;
+  return true;
+}
+
+/* Runs the buffered discarded block through HPACK and resets `sid`; false when the block broke HPACK (GOAWAY sent).
+ * Only the table update matters: the fields are not kept, and a block that is not a valid request or trailer section
+ * still resets just the stream. */
+static bool h2_finish_discarded_block(femu_server_t *srv, femu_conn_t *c, uint32_t sid, uint32_t rst_err) {
+  femu_arena_reset_state(&srv->scratch_arena);
+  bool rejected = false;
+  femu_wire_err_t de = femu_hpack_decode_fields(femu_slice_from_bytes(c->h2_discard_hdr_buf, c->h2_discard_hdr_len),
+                                                c->h2_hpack, &srv->scratch_arena, false, h2_ignore_field, NULL,
+                                                &rejected);
+  c->h2_discard_hdr_len = 0U;
+  if (de == FEMU_WIRE_ERR_HPACK) {
+    send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
+    return false;
+  }
+  send_h2_rst_stream(srv, c, sid, rst_err);
+  return true;
+}
+
+/* Minimal processing of a field block the server will not act on (RFC 9113 5.1): the block still goes through HPACK
+ * so the connection's table stays in step with the client, even across CONTINUATION frames, and then only stream
+ * `sid` is reset with `rst_err`. False when the connection is going away (the block broke HPACK). */
+static bool h2_discard_field_block(femu_server_t *srv, femu_conn_t *c, uint32_t sid, uint8_t flags, const uint8_t *block,
+                                   size_t len, uint32_t rst_err) {
+  /* h2_finish_discarded_block leaves the buffer empty, and a connection error ends the connection */
+  if (buf_append_ex(&c->h2_discard_hdr_buf, &c->h2_discard_hdr_len, &c->h2_discard_hdr_cap,
+                    FEMU_HTTP1_MAX_HEADER_BYTES, block, len) != APPEND_OK) {
+    send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
+    return false;
+  }
+  if ((flags & FEMU_H2_FLAG_END_HEADERS) == 0U) {
+    c->h2_continuation_sid = sid;
+    c->h2_discard_continuation = true;
+    c->h2_discard_rst_err = rst_err;
+    return true;
+  }
+  return h2_finish_discarded_block(srv, c, sid, rst_err);
+}
+
+/* `FEMU_H2_CLIENT_SID_GAPS` ranges of client stream ids the client skipped (never opened) are remembered, so a HEADERS
+ * frame that tries to open one of them late is told from one on a stream that has closed. */
+static void h2_note_skipped_sids(femu_conn_t *c, uint32_t new_sid) {
+  uint32_t lo = c->h2_last_client_sid == 0U ? 1U : c->h2_last_client_sid + 2U;
+  if (new_sid <= lo) return;
+  c->h2_sid_gaps[c->h2_sid_gap_next].lo = lo;
+  c->h2_sid_gaps[c->h2_sid_gap_next].hi = new_sid - 2U;
+  c->h2_sid_gap_next = (uint8_t)((c->h2_sid_gap_next + 1U) % FEMU_H2_CLIENT_SID_GAPS);
+  if (c->h2_sid_gap_count < FEMU_H2_CLIENT_SID_GAPS) c->h2_sid_gap_count++;
+}
+
+static bool h2_sid_never_opened(const femu_conn_t *c, uint32_t sid) {
+  for (uint8_t i = 0U; i < c->h2_sid_gap_count; i++) {
+    if (sid >= c->h2_sid_gaps[i].lo && sid <= c->h2_sid_gaps[i].hi) return true;
+  }
+  return false;
+}
+
+/* The stream a HEADERS or PRIORITY frame's priority fields make `sid` depend on (the exclusive bit dropped). */
+static uint32_t h2_priority_dependency(const uint8_t *fields) {
+  return (((uint32_t)(fields[0] & 0x7FU)) << 24U) | (((uint32_t)fields[1]) << 16U) | (((uint32_t)fields[2]) << 8U) |
+         (uint32_t)fields[3];
+}
+
 static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
   size_t off = 0U;
   bool check_writes_after_input = false;
@@ -4003,74 +4072,45 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
         p_len -= (size_t)payload[0] + 1U;
         p_off += 1U;
       }
+      bool self_dependent = false;
       if ((fh.flags & FEMU_H2_FLAG_PRIORITY) != 0U) {
         if (p_len < 5U) {
           send_h2_goaway(srv, c, FEMU_H2_FRAME_SIZE_ERROR);
           return;
         }
+        /* RFC 9113 5.3.1: a stream cannot depend on itself (a stream error) */
+        self_dependent = h2_priority_dependency(payload + p_off) == fh.stream_id;
         p_off += 5U;
         p_len -= 5U;
       }
 
       if (fh.stream_id <= c->h2_last_client_sid) {
+        /* RFC 9113 5.1.1: a stream id the client skipped can no longer be opened (a connection error) */
+        if (h2_sid_never_opened(c, fh.stream_id)) {
+          send_h2_goaway(srv, c, FEMU_H2_PROTOCOL_ERROR);
+          return;
+        }
         femu_h2_stream_t *existing = h2_find_stream(c, fh.stream_id);
         if (existing == NULL || !existing->headers_done || existing->end_stream_seen) {
-          /* Closed stream receiving late `HEADERS`: synchronize HPACK (even across `CONTINUATION`)
-           * and emit stream-scoped `RST_STREAM(STREAM_CLOSED)` so sibling RPCs survive! */
+          /* A closed stream receiving late `HEADERS` (RFC 9113 5.1 lets this be a stream error): synchronize HPACK
+           * and reset only this stream, so sibling RPCs survive */
           if (existing != NULL) {
             h2_stream_free(srv, existing);
           }
-          c->h2_discard_hdr_len = 0U;
-          if (buf_append_ex(&c->h2_discard_hdr_buf, &c->h2_discard_hdr_len, &c->h2_discard_hdr_cap,
-                            FEMU_HTTP1_MAX_HEADER_BYTES, payload + p_off, p_len) != APPEND_OK) {
-            send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
+          if (!h2_discard_field_block(srv, c, fh.stream_id, fh.flags, payload + p_off, p_len,
+                                      FEMU_H2_STREAM_CLOSED)) {
             return;
           }
-          if ((fh.flags & FEMU_H2_FLAG_END_HEADERS) == 0U) {
-            c->h2_continuation_sid = fh.stream_id;
-            c->h2_discard_continuation = true;
-            c->h2_discard_is_trailers = true;
-            c->h2_discard_rst_err = FEMU_H2_STREAM_CLOSED;
-            continue;
-          }
-          femu_arena_reset_state(&srv->scratch_arena);
-          if (femu_hpack_decode_request_trailers(
-                  femu_slice_from_bytes(c->h2_discard_hdr_buf, c->h2_discard_hdr_len),
-                  c->h2_hpack,
-                  &srv->scratch_arena) == FEMU_WIRE_ERR_HPACK) {
-            send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
-            return;
-          }
-          c->h2_discard_hdr_len = 0U;
-          send_h2_rst_stream(srv, c, fh.stream_id, FEMU_H2_STREAM_CLOSED);
           continue;
         }
-        if ((fh.flags & FEMU_H2_FLAG_END_STREAM) == 0U) {
-          /* Trailers missing `END_STREAM` (`RFC 9113 §8.1`): synchronize HPACK and reset stream */
+        if ((fh.flags & FEMU_H2_FLAG_END_STREAM) == 0U || self_dependent) {
+          /* Trailers missing `END_STREAM` (`RFC 9113 §8.1`) or depending on their own stream: synchronize HPACK and
+           * reset the stream */
           h2_stream_free(srv, existing);
-          c->h2_discard_hdr_len = 0U;
-          if (buf_append_ex(&c->h2_discard_hdr_buf, &c->h2_discard_hdr_len, &c->h2_discard_hdr_cap,
-                            FEMU_HTTP1_MAX_HEADER_BYTES, payload + p_off, p_len) != APPEND_OK) {
-            send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
+          if (!h2_discard_field_block(srv, c, fh.stream_id, fh.flags, payload + p_off, p_len,
+                                      FEMU_H2_PROTOCOL_ERROR)) {
             return;
           }
-          if ((fh.flags & FEMU_H2_FLAG_END_HEADERS) == 0U) {
-            c->h2_continuation_sid = fh.stream_id;
-            c->h2_discard_continuation = true;
-            c->h2_discard_is_trailers = true;
-            c->h2_discard_rst_err = FEMU_H2_PROTOCOL_ERROR;
-            continue;
-          }
-          femu_arena_reset_state(&srv->scratch_arena);
-          if (femu_hpack_decode_request_trailers(
-                  femu_slice_from_bytes(c->h2_discard_hdr_buf, c->h2_discard_hdr_len),
-                  c->h2_hpack,
-                  &srv->scratch_arena) == FEMU_WIRE_ERR_HPACK) {
-            send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
-            return;
-          }
-          c->h2_discard_hdr_len = 0U;
-          send_h2_rst_stream(srv, c, fh.stream_id, FEMU_H2_PROTOCOL_ERROR);
           continue;
         }
         existing->trailers_mode = true;
@@ -4088,36 +4128,16 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
         continue;
       }
 
+      h2_note_skipped_sids(c, fh.stream_id);
       c->h2_last_client_sid = fh.stream_id;
-      femu_h2_stream_t *st = h2_alloc_stream(c, fh.stream_id);
+      femu_h2_stream_t *st = self_dependent ? NULL : h2_alloc_stream(c, fh.stream_id);
       if (st == NULL) {
-        /* Concurrency limit reached: buffer even split `HEADERS + CONTINUATION` into `h2_discard_hdr_buf`
-         * so HPACK stays synchronized and active sibling RPCs are never killed (`RFC 9113 §4.3`)! */
-        c->h2_discard_hdr_len = 0U;
-        if (buf_append_ex(&c->h2_discard_hdr_buf, &c->h2_discard_hdr_len, &c->h2_discard_hdr_cap,
-                          FEMU_HTTP1_MAX_HEADER_BYTES, payload + p_off, p_len) != APPEND_OK) {
-          send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
+        /* A request depending on its own stream, or one past the concurrency limit: the block still goes through
+         * HPACK (even split across `CONTINUATION`), so active sibling RPCs are never killed (`RFC 9113 §4.3`) */
+        if (!h2_discard_field_block(srv, c, fh.stream_id, fh.flags, payload + p_off, p_len,
+                                    self_dependent ? FEMU_H2_PROTOCOL_ERROR : FEMU_H2_REFUSED_STREAM)) {
           return;
         }
-        if ((fh.flags & FEMU_H2_FLAG_END_HEADERS) == 0U) {
-          c->h2_continuation_sid = fh.stream_id;
-          c->h2_discard_continuation = true;
-          c->h2_discard_is_trailers = false;
-          c->h2_discard_rst_err = FEMU_H2_REFUSED_STREAM;
-          continue;
-        }
-        femu_arena_reset_state(&srv->scratch_arena);
-        femu_h2_req_headers_t ignored;
-        if (femu_hpack_decode_request_headers_ex(
-                femu_slice_from_bytes(c->h2_discard_hdr_buf, c->h2_discard_hdr_len),
-                c->h2_hpack,
-                &srv->scratch_arena,
-                &ignored) == FEMU_WIRE_ERR_HPACK) {
-          send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
-          return;
-        }
-        c->h2_discard_hdr_len = 0U;
-        send_h2_rst_stream(srv, c, fh.stream_id, FEMU_H2_REFUSED_STREAM);
         continue;
       }
 
@@ -4148,27 +4168,9 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
         if ((fh.flags & FEMU_H2_FLAG_END_HEADERS) != 0U) {
           c->h2_continuation_sid = 0U;
           c->h2_discard_continuation = false;
-          femu_arena_reset_state(&srv->scratch_arena);
-          femu_wire_err_t de;
-          if (c->h2_discard_is_trailers) {
-            de = femu_hpack_decode_request_trailers(
-                femu_slice_from_bytes(c->h2_discard_hdr_buf, c->h2_discard_hdr_len),
-                c->h2_hpack,
-                &srv->scratch_arena);
-          } else {
-            femu_h2_req_headers_t ignored;
-            de = femu_hpack_decode_request_headers_ex(
-                femu_slice_from_bytes(c->h2_discard_hdr_buf, c->h2_discard_hdr_len),
-                c->h2_hpack,
-                &srv->scratch_arena,
-                &ignored);
-          }
-          c->h2_discard_hdr_len = 0U;
-          if (de == FEMU_WIRE_ERR_HPACK) {
-            send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
+          if (!h2_finish_discarded_block(srv, c, fh.stream_id, c->h2_discard_rst_err)) {
             return;
           }
-          send_h2_rst_stream(srv, c, fh.stream_id, c->h2_discard_rst_err);
         }
         continue;
       }
@@ -4268,6 +4270,34 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
     } else if (fh.type == FEMU_H2_FRAME_PUSH_PROMISE) {
       send_h2_goaway(srv, c, FEMU_H2_PROTOCOL_ERROR);
       return;
+    } else if (fh.type == FEMU_H2_FRAME_PRIORITY) {
+      /* RFC 9113 6.3: PRIORITY always names a stream, in any state; it changes no stream's state here, but a
+       * malformed one or one making a stream depend on itself (5.3.1) resets that stream */
+      if (fh.stream_id == 0U) {
+        send_h2_goaway(srv, c, FEMU_H2_PROTOCOL_ERROR);
+        return;
+      }
+      uint32_t rst = 0U;
+      if (fh.length != 5U) {
+        rst = FEMU_H2_FRAME_SIZE_ERROR;
+      } else if (h2_priority_dependency(payload) == fh.stream_id) {
+        rst = FEMU_H2_PROTOCOL_ERROR;
+      }
+      if (rst != 0U) {
+        femu_h2_stream_t *st = h2_find_stream(c, fh.stream_id);
+        if (st != NULL) h2_stream_free(srv, st);
+        send_h2_rst_stream(srv, c, fh.stream_id, rst);
+      }
+    } else if (fh.type == FEMU_H2_FRAME_GOAWAY) {
+      /* RFC 9113 6.8: GOAWAY applies to the connection, and carries at least the last stream id and a code */
+      if (fh.stream_id != 0U) {
+        send_h2_goaway(srv, c, FEMU_H2_PROTOCOL_ERROR);
+        return;
+      }
+      if (fh.length < 8U) {
+        send_h2_goaway(srv, c, FEMU_H2_FRAME_SIZE_ERROR);
+        return;
+      }
     }
   }
 

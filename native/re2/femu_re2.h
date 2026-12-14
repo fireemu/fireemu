@@ -48,7 +48,9 @@ typedef enum {
   FEMU_RE2_ERR_REPEAT_RANGE,
   FEMU_RE2_ERR_STATE_LIMIT,
   FEMU_RE2_ERR_CUT_SURROGATE_PAIR,
-  FEMU_RE2_ERR_SYNTAX
+  FEMU_RE2_ERR_SYNTAX,
+  /* A lone surrogate unit inside a character class (reference `regex.rs` `LONE_SURROGATE_IN_CLASS`), WTF-8 only */
+  FEMU_RE2_ERR_LONE_IN_CLASS
 } femu_re2_err_t;
 
 typedef enum {
@@ -85,6 +87,12 @@ typedef struct {
   uint16_t named_pos_mask; /* Bitmask of positive `NamedClass` predicates (`cp >= 128`) */
   uint16_t named_neg_mask; /* Bitmask of negated `NamedClass` / POSIX / Perl complements (`cp >= 128`) */
   uint16_t range_count;
+  /* Under `(?i)` the POSIX classes and `\w` / `\W` read U+017F as `s` and U+212A as `k` (reference
+   * `AsciiClass::contains_folded`); whether those items hold each of the two, and whether a negated item that does not
+   * fold (`\D`, `\S`) holds every non-ASCII code point. */
+  bool fold_long_s;
+  bool fold_kelvin;
+  bool unfolded_nonascii;
   femu_re2_cp_range_t ranges[FEMU_RE2_MAX_CLASS_RANGES]; /* Non-ASCII / full scalar ranges */
 } femu_re2_class_t;
 
@@ -210,5 +218,23 @@ femu_re2_err_t femu_re2_split(const femu_re2_prog_t *prog,
                               femu_arena_t *arena,
                               femu_slice_t **out_parts,
                               size_t *out_count);
+
+/* WTF-8 variants for Security Rules strings that may hold lone UTF-16 surrogate units (`ED A0..BF 80..BF`).
+ * A lone unit is modeled as a distinct element above U+10FFFF (matching `fireemu_core_rules::regex`). */
+femu_re2_err_t femu_re2_compile_wtf8(femu_slice_t pattern, femu_re2_prog_t *out_prog);
+femu_re2_err_t femu_re2_is_full_match_wtf8(const femu_re2_prog_t *prog,
+                                           femu_slice_t text,
+                                           bool *out_matched);
+femu_re2_err_t femu_re2_replace_all_wtf8(const femu_re2_prog_t *prog,
+                                         femu_slice_t text,
+                                         femu_slice_t replacement,
+                                         femu_arena_t *arena,
+                                         femu_slice_t *out_result);
+femu_re2_err_t femu_re2_split_wtf8(const femu_re2_prog_t *prog,
+                                   femu_slice_t text,
+                                   femu_arena_t *arena,
+                                   femu_slice_t **out_parts,
+                                   bool **out_part_cuts,
+                                   size_t *out_count);
 
 #endif

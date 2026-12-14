@@ -1,0 +1,116 @@
+/* Conformance driver for small parsers, answering in the same line format as tools/conformance-oracle (misc_ref.rs):
+ *   time: P HEX  femu_parse_rfc3339, then femu_format_rfc3339 both ways: "ok <nanos> <rfc3339|E> <protobuf|E>" or
+ *                "err <offset> <expected>"
+ *         F N    femu_format_rfc3339 of N nanoseconds: "<rfc3339|E> <protobuf|E>"
+ *   glob: V HEX  femu_st_glob_refusal: "ok" or "err <message>"
+ *         M HEX HEX  femu_st_glob_matches of the pattern and the name: "0" or "1"
+ *   xml:  X HEX  femu_storage_xml_escape, in hex
+ * test/conformance/compare_misc.py compares the answers with the reference's. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "femu_arena.h"
+#include "femu_clock.h"
+#include "femu_storage_glob.h"
+#include "femu_storage_xml.h"
+
+static size_t unhex(const char *s, uint8_t *out) {
+  size_t n = 0;
+  if (s[0] == '-') return 0;
+  for (; s[0] != '\0' && s[1] != '\0' && s[0] != ' '; s += 2) {
+    unsigned v;
+    if (sscanf(s, "%2x", &v) != 1) break;
+    out[n++] = (uint8_t)v;
+  }
+  return n;
+}
+
+static void put_i128(__int128 v) {
+  char tmp[48];
+  size_t n = 0;
+  bool neg = v < 0;
+  unsigned __int128 u = neg ? (unsigned __int128)0 - (unsigned __int128)v : (unsigned __int128)v;
+  do {
+    tmp[n++] = (char)('0' + (int)(u % 10U));
+    u /= 10U;
+  } while (u != 0U);
+  if (neg) putchar('-');
+  while (n > 0) putchar(tmp[--n]);
+}
+
+static void put_formats(femu_i128_t t) {
+  char buf[FEMU_RFC3339_MAX_BYTES];
+  size_t len = 0;
+  for (int proto = 0; proto < 2; proto++) {
+    if (proto) putchar(' ');
+    if (femu_format_rfc3339(t, proto != 0, buf, &len) == FEMU_CLOCK_OK) fwrite(buf, 1, len, stdout);
+    else putchar('E');
+  }
+}
+
+static __int128 parse_i128(const char *s) {
+  bool neg = *s == '-';
+  if (neg) s++;
+  __int128 v = 0;
+  for (; *s >= '0' && *s <= '9'; s++) v = v * 10 + (*s - '0') * (neg ? -1 : 1);
+  return v;
+}
+
+int main(int argc, char **argv) {
+  if (argc != 2 || (strcmp(argv[1], "time") != 0 && strcmp(argv[1], "glob") != 0 && strcmp(argv[1], "xml") != 0)) {
+    fprintf(stderr, "usage: misc_driver time|glob|xml\n");
+    return 2;
+  }
+  static char line[1U << 16];
+  static uint8_t a[1U << 15], b[1U << 15];
+  while (fgets(line, sizeof(line), stdin) != NULL) {
+    line[strcspn(line, "\n")] = '\0';
+    if (line[0] == '\0') continue;
+    if (line[0] == 'P') {
+      size_t n = unhex(line + 2, a);
+      femu_i128_t t;
+      size_t off = 0;
+      femu_slice_t in = femu_slice_from_bytes(a, n);
+      if (femu_parse_rfc3339(in, &t, &off) == FEMU_CLOCK_OK) {
+        printf("ok ");
+        put_i128(femu_i128_to_native(t));
+        putchar(' ');
+        put_formats(t);
+      } else {
+        printf("err %zu %s", off, femu_rfc3339_expected(in, off));
+      }
+    } else if (line[0] == 'F') {
+      __int128 v = parse_i128(line + 2);
+      femu_i128_t t = {(int64_t)(v >> 64), (uint64_t)v};
+      put_formats(t);
+    } else if (line[0] == 'V') {
+      size_t n = unhex(line + 2, a);
+      char msg[1024];
+      if (femu_st_glob_refusal(femu_slice_from_bytes(a, n), msg, sizeof(msg))) printf("err %s", msg);
+      else printf("ok");
+    } else if (line[0] == 'X') {
+      size_t n = unhex(line + 2, a);
+      femu_arena_t arena;
+      if (!femu_arena_init(&arena, 4096U)) return 1;
+      femu_slice_t out = femu_storage_xml_escape(femu_slice_from_bytes(a, n), &arena);
+      if (out.len == 0U) putchar('-');
+      for (size_t i = 0; i < out.len; i++) printf("%02x", out.ptr[i]);
+      femu_arena_destroy(&arena);
+    } else if (line[0] == 'M') {
+      size_t np = unhex(line + 2, a);
+      const char *sp = strchr(line + 2, ' ');
+      size_t nn = sp == NULL ? 0 : unhex(sp + 1, b);
+      femu_arena_t arena;
+      femu_st_glob_t g;
+      if (!femu_arena_init(&arena, 4096U) || !femu_st_glob_compile(femu_slice_from_bytes(a, np), &arena, &g)) {
+        printf("oom");
+      } else {
+        printf("%d", femu_st_glob_matches(&g, femu_slice_from_bytes(b, nn)) ? 1 : 0);
+      }
+      femu_arena_destroy(&arena);
+    }
+    putchar('\n');
+  }
+  return 0;
+}

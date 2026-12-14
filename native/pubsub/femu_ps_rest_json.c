@@ -653,20 +653,68 @@ static bool sj_hex4(sj_t *s, uint32_t *out) {
   return true;
 }
 
-/* `parse_str` after the opening quote. Raw bytes are checked as UTF-8 when the string closes. */
+/* `str::from_utf8(..).valid_up_to()`: the length of the longest prefix that is whole, valid UTF-8 (no overlong forms,
+ * no surrogates, nothing above U+10FFFF). */
+static size_t sj_utf8_valid_up_to(const uint8_t *p, size_t n) {
+  size_t i = 0U;
+  while (i < n) {
+    uint8_t b = p[i];
+    size_t w;
+    uint8_t lo = 0x80U, hi = 0xBFU; /* the allowed range of the second byte */
+    if (b < 0x80U) {
+      i++;
+      continue;
+    } else if (b >= 0xC2U && b <= 0xDFU) {
+      w = 2U;
+    } else if (b >= 0xE0U && b <= 0xEFU) {
+      w = 3U;
+      if (b == 0xE0U) lo = 0xA0U;
+      if (b == 0xEDU) hi = 0x9FU;
+    } else if (b >= 0xF0U && b <= 0xF4U) {
+      w = 4U;
+      if (b == 0xF0U) lo = 0x90U;
+      if (b == 0xF4U) hi = 0x8FU;
+    } else {
+      return i;
+    }
+    if (n - i < w || p[i + 1U] < lo || p[i + 1U] > hi) return i;
+    for (size_t k = 2U; k < w; k++) {
+      if ((p[i + k] & 0xC0U) != 0x80U) return i;
+    }
+    i += w;
+  }
+  return n;
+}
+
+/* `parse_str` after the opening quote. serde_json copies the raw runs and the decoded escapes into one buffer and checks
+ * it as UTF-8 when the string closes; the error points at the first invalid byte by stepping back from the closing
+ * quote by the buffer's length after that byte (`as_str`, approximate when escapes follow it). */
 static bool sj_string(sj_t *s) {
-  bool valid = true;
-  size_t run = s->i; /* the raw run since the last escape */
+  size_t run = s->i;     /* the raw run since the last escape */
+  size_t decoded = 0U;   /* bytes in serde_json's buffer before `run` */
+  size_t bad = SIZE_MAX; /* the buffer offset of the first invalid byte */
   for (;;) {
     if (s->i >= s->n) return sj_error(s, "EOF while parsing a string");
     uint8_t ch = s->p[s->i];
+    if (ch == '"' || ch == '\\') {
+      size_t len = s->i - run;
+      if (bad == SIZE_MAX) {
+        size_t ok = sj_utf8_valid_up_to(s->p + run, len);
+        if (ok < len) bad = decoded + ok;
+      }
+      decoded += len;
+    }
     if (ch == '"') {
-      valid = valid && femu_utf8_validate(s->p + run, s->i - run);
       s->i++;
-      return valid || sj_error(s, "invalid unicode code point");
+      if (bad == SIZE_MAX) return true;
+      sj_error(s, "invalid unicode code point");
+      size_t tail = decoded - bad;
+      size_t line_start = s->at;
+      while (line_start > 0U && s->p[line_start - 1U] != '\n') line_start--;
+      s->at = s->at - line_start > tail ? s->at - tail : line_start; /* `column.saturating_sub` */
+      return false;
     }
     if (ch == '\\') {
-      valid = valid && femu_utf8_validate(s->p + run, s->i - run);
       s->i++;
       if (s->i >= s->n) return sj_error(s, "EOF while parsing a string");
       uint8_t e = s->p[s->i++];
@@ -682,9 +730,14 @@ static bool sj_string(sj_t *s) {
           uint32_t low;
           if (!sj_hex4(s, &low)) return false;
           if (low < 0xDC00U || low > 0xDFFFU) return sj_error(s, "lone leading surrogate in hex escape");
+          decoded += 4U;
+        } else {
+          decoded += v < 0x80U ? 1U : v < 0x800U ? 2U : 3U;
         }
       } else if (e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't') {
         return sj_error(s, "invalid escape");
+      } else {
+        decoded += 1U;
       }
       run = s->i;
       continue;

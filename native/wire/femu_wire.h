@@ -290,6 +290,19 @@ bool femu_grpc_percent_encode_message(femu_slice_t msg,
 /* Decode an HPACK request header block (RFC 7541 static + connection dynamic table + Huffman) */
 void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes);
 
+/* Decode every field of an HPACK block (RFC 7541) against the connection table `dyn`, calling `sink` with each
+ * name and value in order. A field the sink refuses sets `*out_rejected`; decoding still runs to the end so `dyn`
+ * stays synchronized, and no later field reaches the sink. Slices passed to the sink live in `arena` only when
+ * `retain_fields` is set and no field was refused. HPACK errors return FEMU_WIRE_ERR_HPACK. */
+typedef bool (*femu_hpack_field_fn)(void *ctx, femu_slice_t name, femu_slice_t value);
+femu_wire_err_t femu_hpack_decode_fields(femu_slice_t block,
+                                         femu_hpack_table_t *dyn,
+                                         femu_arena_t *arena,
+                                         bool retain_fields,
+                                         femu_hpack_field_fn sink,
+                                         void *ctx,
+                                         bool *out_rejected);
+
 femu_wire_err_t femu_hpack_decode_request_headers_ex(femu_slice_t block,
                                                      femu_hpack_table_t *opt_dyn,
                                                      femu_arena_t *arena,
