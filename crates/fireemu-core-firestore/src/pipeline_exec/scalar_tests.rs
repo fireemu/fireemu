@@ -390,8 +390,48 @@ fn substring_follows_the_recorded_rows() {
     assert_eq!(emulator("substring", &[text(s), int(0), null()]), null());
     assert!(is_unobserved(&strict("substring", &[text("abc"), int(-5)])));
     assert_eq!(emulator("substring", &[text("abc"), int(-5)]), text("abc"));
-    // A double with no Java text is unobserved under strict.
-    assert!(is_unobserved(&strict("substring", &[text(s), dbl(1e7)])));
+    // Recorded production rows (FS-PIPELINE-DOUBLE-TIES-20261215, 2 rounds): ties-to-even,
+    // scientific notation, minimum subnormal, and -0.0 match Java's Double.toString.
+    for (value, expected) in [
+        (0.007_814_407_348_632_812_f64, "0.007814407348632812"),
+        (-0.007_814_407_348_632_812_f64, "-0.007814407348632812"),
+        (1_000_000.000_488_281_2_f64, "1000000.0004882812"),
+        (-1_000_000.000_488_281_2_f64, "-1000000.0004882812"),
+        (
+            "1000000000000000.25".parse::<f64>().unwrap(),
+            "1.0000000000000002E15",
+        ),
+        (5e-324_f64, "4.9E-324"),
+        // Power-of-two boundary (2^-24): the lower even candidate rounds to the previous f64, so
+        // Java Double.toString keeps the upper odd candidate that reads back to 2^-24.
+        (
+            f64::from_bits(0x3e70_0000_0000_0000),
+            "5.960464477539063E-8",
+        ),
+        (1e7_f64, "1.0E7"),
+        (2.0_f64, "2.0"),
+        (-0.0_f64, "-0.0"),
+    ] {
+        assert_eq!(
+            expected.parse::<f64>().unwrap().to_bits(),
+            value.to_bits(),
+            "expected text {expected} must round-trip to {value:?}"
+        );
+        assert_eq!(
+            both("substring", &[text(s), dbl(value)]),
+            invalid(&format!("Cannot coerce Float64 ({expected}) to Int64")),
+            "value={value:?}"
+        );
+    }
+    // Non-finite doubles have no recorded production text and stay unobserved under strict.
+    assert!(is_unobserved(&strict(
+        "substring",
+        &[text(s), dbl(f64::INFINITY)]
+    )));
+    assert!(is_unobserved(&strict(
+        "substring",
+        &[text(s), dbl(f64::NAN)]
+    )));
 }
 
 #[test]
@@ -680,11 +720,14 @@ fn argument_counts_are_refused_in_the_words_production_used() {
 
 #[test]
 fn the_profiles_differ_only_where_the_rows_stop() {
-    // A double with no Java text: unobserved under strict, a refusal all the same in the
-    // emulator profile.
-    assert!(is_unobserved(&strict("round", &[dbl(1.5), dbl(1e7)])));
+    // A non-finite double has no recorded text: unobserved under strict, a refusal all the same in
+    // the emulator profile.
+    assert!(is_unobserved(&strict(
+        "round",
+        &[dbl(1.5), dbl(f64::INFINITY)]
+    )));
     assert!(matches!(
-        emulator("round", &[dbl(1.5), dbl(1e7)]),
+        emulator("round", &[dbl(1.5), dbl(f64::INFINITY)]),
         Eval::Error(EvalError::Invalid(_))
     ));
     // `concat`: a later argument of another type than a string first argument, or than any
