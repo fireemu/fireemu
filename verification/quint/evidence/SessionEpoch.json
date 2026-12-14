@@ -114,7 +114,7 @@
     },
     "crates/fireemu-core-session/src/loopback.rs": {
       "kind": "sha256",
-      "value": "5db74a609b192d7f1012609c335d1603553267bf69edb3476d3b1d220b288db6"
+      "value": "110b5b6f4ac9499e9e36c7587090a78599825ffe1593f90d26c964152ca27d13"
     },
     "crates/fireemu-core-session/src/session.rs": {
       "kind": "sha256",

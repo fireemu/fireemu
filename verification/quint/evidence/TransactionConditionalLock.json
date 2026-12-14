@@ -184,7 +184,7 @@
     },
     "crates/fireemu-core-firestore/src/pipeline_exec/scalar.rs": {
       "kind": "sha256",
-      "value": "7990f818d3c3312d55fb7c221753aaff82baafdd5c0f2893f42efd4c4d85e089"
+      "value": "40b9098132e31348b1d731430bc1ad4ad64d631186877149beac2cc74d173d24"
     },
     "crates/fireemu-core-firestore/src/pipeline_exec/tests.rs": {
       "kind": "sha256",

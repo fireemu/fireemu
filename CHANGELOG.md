@@ -8,6 +8,19 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.79.4] - 2026-12-15
+
+### Fixed
+
+- Loopback origin and host checks now reject non-digit port syntax such as a leading `+` (for example `http://localhost:+8080`) instead of accepting it through Rust's `u16::from_str`.
+- Firestore Pipeline `Float64` coercion refusals (`Cannot coerce Float64 (x) to Int64`) now format finite doubles with Java's `Double.toString` rules (ties to even, scientific notation outside `[10^-3, 10^7)`, and nearest two digits such as `4.9E-324`), matching production Enterprise Pipeline recordings of 2026-12-15.
+- Realtime Database REST `POST` bodies containing a forbidden key character now answer `400 Invalid data; couldn't parse JSON object, array, or value.` in both the `emulator` and `strict` profiles, matching production (2026-12-15) and the official emulator; `PUT` keeps the key-position message.
+- Realtime Database now refuses a lone `{".value":null}` with `400` and preserves stored data in both profiles, matching production (2026-12-15) and the official emulator.
+- Realtime Database bodies exceeding the transport byte limit (256 MiB by default) now answer `403 Payload exceeded maximum allowed size of <limit> bytes.` under the `emulator` profile (matching the official emulator) and keep `413 Request body too large.` under `strict` (matching production's `413` on 2026-12-15), while transport read errors answer `400` without being reported as oversize.
+- Realtime Database `POST` member-union path-length measurement no longer rescans every key in an object on each repeated-key merge, eliminating quadratic work on wide repeated dot-key bodies.
+- Realtime Database streaming `--import` now declines any repeated key even after a `null` or empty value, preserving parity with `PUT /.json` when write limits are raised past the parser's nesting limit.
+- Realtime Database `PUT /.settings/rules.json` now compiles and diagnoses rules outside the database lock only after loopback and administrator authorization succeeds, and deferred startup imports pre-parse their body outside the lock without retaining or copying the raw text under the lock.
+
 ## [0.79.3] - 2026-12-12
 
 ### Fixed
@@ -1897,7 +1910,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.79.3...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.79.4...HEAD
+[0.79.4]: https://github.com/fireemu/fireemu/compare/v0.79.3...v0.79.4
 [0.79.3]: https://github.com/fireemu/fireemu/compare/v0.79.2...v0.79.3
 [0.79.2]: https://github.com/fireemu/fireemu/compare/v0.79.1...v0.79.2
 [0.79.1]: https://github.com/fireemu/fireemu/compare/v0.79.0...v0.79.1
