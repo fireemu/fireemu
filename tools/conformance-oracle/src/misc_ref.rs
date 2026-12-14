@@ -3,6 +3,7 @@
 //! `time`: `P <hex>` parses RFC 3339 (`ok <nanos> <to_rfc3339|E> <to_rfc3339_protobuf|E>` or
 //! `err <offset> <expected>`); `F <nanos>` formats (`<to_rfc3339|E> <to_rfc3339_protobuf|E>`).
 //! `jwt`: `U <hex token>` reads an unsigned ID token as the reference does (`ok <hex payload>` or `err <kind>`).
+//! `origin`: `O <hex origin>` gives `1` when the reference's origin_is_local admits it, else `0` (non-UTF-8: `0`).
 //! `disposition`: `D <hex name>` gives the default disposition, `R <hex stored|-|E> <hex name>` the read header (hex;
 //! `-` none stored, `E` an empty stored value).
 //! `glob`: `V <hex pattern>` validates (`ok` or `err <message>`); `M <hex pattern> <hex name>` matches (`0` or `1`).
@@ -94,6 +95,26 @@ pub fn run_disposition(bytes: &[u8]) -> Result<serde_json::Value, String> {
         } else {
             return Err(format!("bad line {line}"));
         }
+    }
+    Ok(serde_json::Value::from(out))
+}
+
+pub fn run_origin(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let Some(h) = line.strip_prefix("O ") else {
+            return Err(format!("bad line {line}"));
+        };
+        // `parse_origin_headers` refuses a value that is not UTF-8 before the policy sees it.
+        let raw: Vec<u8> = if h == "-" {
+            Vec::new()
+        } else {
+            (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16)).collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let local = std::str::from_utf8(&raw).is_ok_and(crate::core_loopback::origin_is_local);
+        out.push(if local { "1" } else { "0" }.to_string());
     }
     Ok(serde_json::Value::from(out))
 }

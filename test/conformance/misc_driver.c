@@ -17,6 +17,7 @@
 #include "femu_calendar_zone.h"
 #include "femu_tzdb_bundle.h"
 #include "femu_storage_disposition.h"
+#include "femu_wire.h"
 
 static size_t unhex(const char *s, uint8_t *out) {
   size_t n = 0;
@@ -62,8 +63,8 @@ static __int128 parse_i128(const char *s) {
 
 int main(int argc, char **argv) {
   if (argc != 2 || (strcmp(argv[1], "time") != 0 && strcmp(argv[1], "glob") != 0 && strcmp(argv[1], "xml") != 0 &&
-                    strcmp(argv[1], "tz") != 0 && strcmp(argv[1], "disposition") != 0)) {
-    fprintf(stderr, "usage: misc_driver time|glob|xml|tz|disposition\n");
+                    strcmp(argv[1], "tz") != 0 && strcmp(argv[1], "disposition") != 0 && strcmp(argv[1], "origin") != 0)) {
+    fprintf(stderr, "usage: misc_driver time|glob|xml|tz|disposition|origin\n");
     return 2;
   }
   static char line[1U << 16];
@@ -147,6 +148,10 @@ int main(int argc, char **argv) {
       else if (out.len == 0U) putchar('-');
       for (size_t i = 0; ok && i < out.len; i++) printf("%02x", out.ptr[i]);
       femu_arena_destroy(&arena);
+    } else if (line[0] == 'O') {
+      /* O <hex origin>: 1 when femu_origin_is_loopback admits it as a browser origin, else 0. */
+      size_t n = unhex(line + 2, a);
+      printf("%d", femu_origin_is_loopback(femu_slice_from_bytes(a, n)) ? 1 : 0);
     } else if (line[0] == 'M') {
       size_t np = unhex(line + 2, a);
       const char *sp = strchr(line + 2, ' ');

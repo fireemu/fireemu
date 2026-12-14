@@ -206,7 +206,7 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 
 # External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
 # paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
-.PHONY: conformance conformance-disposition conformance-jwt conformance-tz diff-order-fuzz diff-btree-fuzz conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc conformance-grpc-java
+.PHONY: conformance conformance-origin conformance-disposition conformance-jwt conformance-tz diff-order-fuzz diff-btree-fuzz conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc conformance-grpc-java
 conformance-oracle:
 	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
 
@@ -306,7 +306,13 @@ conformance-tz: build/conformance/misc_driver
 conformance-disposition: build/conformance/misc_driver conformance-oracle
 	python3 -B test/conformance/compare_disposition.py --count $(or $(DISPOSITION_COUNT),3000)
 
-conformance: conformance-disposition conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-tz conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
+# Browser Origin policy: web-platform-tests' urltestdata.json and generated near-loopback origins, against the
+# WHATWG URL parser (Node) and the reference's origin_is_local.
+conformance-origin: build/conformance/misc_driver conformance-oracle
+	sh test/external/fetch.sh wpt-url
+	python3 -B test/conformance/compare_origin.py --count $(or $(ORIGIN_COUNT),20000)
+
+conformance: conformance-origin conformance-disposition conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-tz conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
