@@ -31,7 +31,7 @@ static void test_routes_and_registry(void) {
   assert(femu_ea_registry_register_parsed(&reg, "demo-p", "us-central1-fn1-0", &parsed, "fn1", err, sizeof(err)));
   assert(femu_ea_registry_declares_channel(&reg, "projects/demo-p/locations/us-central1/channels/ch1"));
 
-  femu_ea_kv_t attrs[1] = {{"region", "emea"}};
+  femu_ea_kv_t attrs[1] = {{"region", 6U, "emea", 4U}};
   const char **fns = NULL;
   size_t fcount = 0U;
   bool lim = false;

@@ -332,16 +332,33 @@ static femu_product_verdict_t handle_strict(femu_server_t *srv, femu_ea_port_ctx
     femu_ea_strict_outcome_free(&err_o);
     return v;
   }
+  bool convert_oom = false;
   for (size_t i = 0U; i < outcome.event_count; i++) {
     femu_json_val_t ev_val;
-    if (femu_json_parse(femu_slice_from_cstr(outcome.events_json[i]), &arena, &ev_val) == FEMU_JSON_OK) {
-      char err[256];
-      if (femu_ea_convert(&ev_val, true, &pub[pub_count], err, sizeof(err))) {
-        pub_count++;
-      }
+    if (femu_json_parse(femu_slice_from_cstr(outcome.events_json[i]), &arena, &ev_val) != FEMU_JSON_OK) {
+      convert_oom = true;
+      break;
+    }
+    char err[256];
+    bool oom = false;
+    if (femu_ea_convert(&ev_val, true, &pub[pub_count], &oom, err, sizeof(err))) {
+      pub_count++;
+    } else if (oom) {
+      convert_oom = true;
+      break;
     }
   }
   femu_arena_destroy(&arena);
+  if (convert_oom) {
+    for (size_t i = 0U; i < pub_count; i++) femu_ea_published_event_free(&pub[i]);
+    free(pub);
+    femu_ea_strict_outcome_free(&outcome);
+    femu_ea_strict_outcome_t err_o;
+    femu_ea_strict_failure(500U, "INTERNAL", "out of memory", &err_o);
+    femu_product_verdict_t v = reply_strict_outcome(srv, conn, req, &err_o);
+    femu_ea_strict_outcome_free(&err_o);
+    return v;
+  }
 
   uint32_t delivered = 0U;
   int rc = dispatch_published(srv, ctx, outcome.channel, pub, pub_count, &delivered);
@@ -393,6 +410,7 @@ static femu_product_verdict_t handle_emulator_publish(femu_server_t *srv, femu_e
   }
   size_t pub_count = 0U;
   bool refused = false;
+  bool convert_oom = false;
   for (size_t i = 0U; i < total; i++) {
     const femu_json_val_t *ev = &jevs->u.array_val.items[i];
     if (femu_ea_missing_type(ev)) {
@@ -400,9 +418,21 @@ static femu_product_verdict_t handle_emulator_publish(femu_server_t *srv, femu_e
       break;
     }
     char err[256];
-    bool ok = is_google ? femu_ea_accept_verbatim(ev, &pub[pub_count], err, sizeof(err))
-                        : femu_ea_convert(ev, false, &pub[pub_count], err, sizeof(err));
+    bool oom = false;
+    bool ok = is_google ? femu_ea_accept_verbatim(ev, &pub[pub_count], &oom, err, sizeof(err))
+                        : femu_ea_convert(ev, false, &pub[pub_count], &oom, err, sizeof(err));
     if (ok) pub_count++;
+    else if (oom) {
+      convert_oom = true;
+      break;
+    }
+  }
+  if (convert_oom) {
+    for (size_t i = 0U; i < pub_count; i++) femu_ea_published_event_free(&pub[i]);
+    free(pub);
+    femu_arena_destroy(&arena);
+    return reply_simple(srv, conn, req, 500U, "text/plain; charset=utf-8", "Internal Server Error", 21U,
+                        NULL, NULL, is_google, origin);
   }
 
   uint32_t delivered = 0U;

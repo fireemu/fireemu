@@ -1251,12 +1251,19 @@ static void handle_list_channels(const femu_ea_strict_input_t *input, const femu
   if (world->registry) {
     char **decls = NULL;
     size_t dcount = 0U;
-    if (femu_ea_registry_declared_channels_in(world->registry, world->project, loc, &decls, &dcount)) {
-      for (size_t i = 0U; i < dcount; i++) {
-        femu_ea_channels_declare(world->channels, decls[i], world->now_ns);
-        free(decls[i]);
-      }
-      free(decls);
+    if (!femu_ea_registry_declared_channels_in(world->registry, world->project, loc, &decls, &dcount)) {
+      femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
+      return;
+    }
+    bool decl_ok = true;
+    for (size_t i = 0U; i < dcount; i++) {
+      if (decl_ok && !femu_ea_channels_declare(world->channels, decls[i], world->now_ns)) decl_ok = false;
+      free(decls[i]);
+    }
+    free(decls);
+    if (!decl_ok) {
+      femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
+      return;
     }
   }
 

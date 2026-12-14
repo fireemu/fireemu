@@ -39,7 +39,9 @@ void femu_ea_buf_put_json_val(femu_ea_buf_t *b, const femu_json_val_t *v);
 
 typedef struct {
   char *key;
+  size_t key_len;
   char *val;
+  size_t val_len;
 } femu_ea_kv_t;
 
 typedef struct {
@@ -138,8 +140,8 @@ bool femu_ea_registry_match(const femu_ea_registry_t *reg, const char *channel, 
 
 bool femu_ea_missing_type(const femu_json_val_t *event);
 bool femu_ea_convert(const femu_json_val_t *proto, bool strict, femu_ea_published_event_t *out,
-                     char *err, size_t err_cap);
+                     bool *oom, char *err, size_t err_cap);
 bool femu_ea_accept_verbatim(const femu_json_val_t *event, femu_ea_published_event_t *out,
-                             char *err, size_t err_cap);
+                             bool *oom, char *err, size_t err_cap);
 
 #endif

@@ -323,13 +323,13 @@ femu_ea_lookup_t femu_ea_channels_lookup(femu_ea_channel_store_t *store, const c
   return res;
 }
 
-void femu_ea_channels_declare(femu_ea_channel_store_t *store, const char *name, uint64_t now) {
+bool femu_ea_channels_declare(femu_ea_channel_store_t *store, const char *name, uint64_t now) {
   now = settle(store, now);
-  if (find_channel(store, name) != NULL) return;
+  if (find_channel(store, name) != NULL) return true;
   if (store->channel_count == store->channel_cap) {
     size_t ncap = store->channel_cap ? store->channel_cap * 2U : 16U;
     ea_ch_record_t *nc = realloc(store->channels, ncap * sizeof(*nc));
-    if (!nc) return;
+    if (!nc) return false;
     store->channels = nc;
     store->channel_cap = ncap;
   }
@@ -341,6 +341,7 @@ void femu_ea_channels_declare(femu_ea_channel_store_t *store, const char *name, 
   r->create_time = now;
   r->ready_at = now;
   r->update_time = now;
+  return true;
 }
 
 static void make_op_name(const char *parent, uint64_t now, char *out, size_t cap) {

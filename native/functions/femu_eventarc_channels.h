@@ -70,7 +70,7 @@ bool femu_ea_position_encode(const femu_ea_position_t *pos, char *out, size_t ou
 bool femu_ea_position_parse(const char *token, femu_ea_position_t *out);
 
 femu_ea_lookup_t femu_ea_channels_lookup(femu_ea_channel_store_t *store, const char *name, uint64_t now);
-void femu_ea_channels_declare(femu_ea_channel_store_t *store, const char *name, uint64_t now);
+bool femu_ea_channels_declare(femu_ea_channel_store_t *store, const char *name, uint64_t now);
 
 /* Returns true if created (and fills op_name), false if channel already exists (409). */
 bool femu_ea_channels_create(femu_ea_channel_store_t *store, const char *name, uint64_t now,
