@@ -941,6 +941,9 @@ schedule_tlc PictReceiptPublication "$TLC_WORKERS_LIGHT"
 schedule_tlc VerifyAllSchedule "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation VerifyAllSchedule early Joined
 schedule_tlc_violation VerifyAllSchedule program Joined
+schedule_tlc H2RestGrpcMux "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation H2RestGrpcMux rest_trailers RestHasNoTrailers
+schedule_tlc_violation H2RestGrpcMux double_resp RespondAtMostOnce
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
 if [ -n "$TLC_SHARED_CACHE" ]; then

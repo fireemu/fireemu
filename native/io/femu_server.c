@@ -54,6 +54,7 @@
 #include "femu_storage_config.h"
 #include "femu_ps_port.h"
 #include "femu_stream_initial.h"
+#include "femu_h2_rest.h"
 
 #define TAG_LISTEN_CONTROL   ((void *)(uintptr_t)1U)
 #define TAG_LISTEN_FIRESTORE ((void *)(uintptr_t)2U)
@@ -311,6 +312,21 @@ static void tx_wait_abandon(femu_server_t *srv, bool *paused, uint64_t *owner, u
   *deadline_ms = 0ULL;
 }
 
+static void h2_stream_release_request_data(femu_server_t *srv, femu_h2_stream_t *st) {
+  if (srv != NULL && st->accounted_data_bytes > 0U) {
+    if (srv->inflight_h2_data_bytes >= st->accounted_data_bytes) {
+      srv->inflight_h2_data_bytes -= st->accounted_data_bytes;
+    } else {
+      srv->inflight_h2_data_bytes = 0U;
+    }
+  }
+  st->accounted_data_bytes = 0U;
+  free(st->data_buf);
+  st->data_buf = NULL;
+  st->data_len = 0U;
+  st->data_cap = 0U;
+}
+
 static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
   if (st->route != NULL) {
     /* Detached first, so the product's `on_end` cannot reach this stream through a reference any more. */
@@ -322,13 +338,7 @@ static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
     if (route->on_end != NULL) route->on_end(srv, state, cancelled);
   }
   tx_wait_abandon(srv, &st->paused_tx_lock, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
-  if (srv != NULL && st->accounted_data_bytes > 0U) {
-    if (srv->inflight_h2_data_bytes >= st->accounted_data_bytes) {
-      srv->inflight_h2_data_bytes -= st->accounted_data_bytes;
-    } else {
-      srv->inflight_h2_data_bytes = 0U;
-    }
-  }
+  h2_stream_release_request_data(srv, st);
   h2_stream_release_resp_wire(srv, st);
   femu_listen_backlog_drop(&st->listen_backlog, srv ? &srv->listen_backlog_bytes : NULL);
   femu_grpc_producer_free(st->response_producer);
@@ -336,7 +346,9 @@ static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
   femu_services_listen_stream_destroy(st->listen_state);
   femu_services_write_stream_destroy(st->write_state);
   free(st->hdr_buf);
-  free(st->data_buf);
+  free(st->rest_hdr_blob);
+  free(st->rest_req);
+  free(st->rest_resp_hdr);
   memset(st, 0, sizeof(*st));
 }
 
@@ -645,6 +657,15 @@ static size_t conn_cors_headers(const femu_conn_t *c, femu_http_header_t out[FEM
   return with_cors_headers(out, femu_slice_from_bytes(c->cors_origin, c->cors_origin_len));
 }
 
+static void queue_h2_rest_response(femu_server_t *srv,
+                                   femu_conn_t *c,
+                                   femu_h2_stream_t *st,
+                                   uint16_t status,
+                                   const char *content_type,
+                                   const femu_http_header_t *extra_headers,
+                                   size_t extra_count,
+                                   femu_slice_t body);
+
 static void send_http1_slice(femu_server_t *srv,
                              femu_conn_t *c,
                              uint16_t status,
@@ -654,6 +675,11 @@ static void send_http1_slice(femu_server_t *srv,
                              size_t extra_count,
                              femu_slice_t body,
                              bool keep_alive) {
+  if (c->h2_active_rest_stream != NULL) {
+    queue_h2_rest_response(srv, c, c->h2_active_rest_stream, status, content_type,
+                           extra_headers, extra_count, body);
+    return;
+  }
   femu_http_header_t merged[32];
   femu_http_header_t cors[FEMU_CORS_MAX_HEADERS];
   size_t cors_count = conn_cors_headers(c, cors);
@@ -2173,8 +2199,15 @@ static femu_i128_t server_auth_now(void *ctx) {
 static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
   bool ka = req->keep_alive;
   if (femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
-      femu_slice_eq(req->path_raw, femu_slice_from_cstr("/"))) {
-    send_http1_json(srv, c, 200U, "OK", "{\"status\":\"ok\",\"emulator\":\"firestore\"}", ka);
+      femu_slice_eq(req->target, femu_slice_from_cstr("/"))) {
+    femu_http_header_t rh[FEMU_CORS_MAX_HEADERS + 2U];
+    size_t rhn = with_cors_headers(rh, request_origin(req));
+    rh[rhn].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
+    rh[rhn++].value = femu_slice_from_cstr(kDataPortExposedHeaders);
+    rh[rhn].name = femu_slice_from_cstr("Cache-Control");
+    rh[rhn++].value = femu_slice_from_cstr("no-store");
+    send_http1_slice(srv, c, 200U, "OK", "application/json; charset=utf-8", rh, rhn,
+                     femu_slice_from_cstr("{\"emulator\":\"firestore\"}"), ka);
     return;
   }
 
@@ -2200,7 +2233,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     return;
   }
 
-  if (femu_fs_webchannel_serve(srv, c, req)) return; /* femu_fs_webchannel_server.c */
+  if (c->h2_active_rest_stream == NULL && femu_fs_webchannel_serve(srv, c, req)) return; /* femu_fs_webchannel_server.c */
 
   /* Scoped `DELETE /emulator/v1/projects/{project}/databases/{database}/documents` */
   if (pe == FEMU_WIRE_OK && femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")) &&
@@ -2317,7 +2350,12 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     uint64_t prev_mut = srv->services.mutation_seq;
     bool prev_paused = c->paused_reentrant;
     c->paused_reentrant = true;
-    tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &c->tx_wait_owner, &c->tx_wait_deadline_ms, &c->tx_wait_virtual_start);
+    femu_h2_stream_t *h2_st = c->h2_active_rest_stream;
+    uint64_t *tw_owner = h2_st != NULL ? &h2_st->tx_wait_owner : &c->tx_wait_owner;
+    uint64_t *tw_deadline = h2_st != NULL ? &h2_st->tx_wait_deadline_ms : &c->tx_wait_deadline_ms;
+    femu_i128_t *tw_vstart = h2_st != NULL ? &h2_st->tx_wait_virtual_start : &c->tx_wait_virtual_start;
+    bool *tw_paused = h2_st != NULL ? &h2_st->paused_tx_lock : &c->paused_tx_lock;
+    tx_wait_saved_t tx_saved = tx_wait_prepare(srv, tw_owner, tw_deadline, tw_vstart);
     srv->services.auth_clock_frozen = !srv->clock.following;
     srv->services.auth_now_fn = server_auth_now;
     srv->services.auth_now_ctx = srv;
@@ -2353,9 +2391,9 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     srv->services.current_remote_peer = saved_remote_peer;
     memcpy(srv->services.auth_peer_ip, saved_peer_ip, sizeof(saved_peer_ip));
     c->paused_reentrant = prev_paused;
-    if (tx_wait_settle(srv, tx_saved, &c->tx_wait_owner, &c->tx_wait_deadline_ms, c->tx_wait_virtual_start)) {
-      /* Held: the request stays unconsumed in `rbuf` and is dispatched again (`retry_tx_lock_waiters`). */
-      c->paused_tx_lock = true;
+    if (tx_wait_settle(srv, tx_saved, tw_owner, tw_deadline, *tw_vstart)) {
+      /* Held: the request stays unconsumed in `rbuf` (or `st`) and is dispatched again (`resume_deferred_requests`). */
+      *tw_paused = true;
       return;
     }
     if (close_dropped_request(srv, c)) return;
@@ -2693,29 +2731,47 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
     return;
   }
   if (!st->resp_headers_sent) {
-    femu_arena_reset_state(&srv->scratch_arena);
-    femu_http_header_t warn_hdrs[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
-    size_t warn_cnt = 0U;
-    for (size_t wi = 0U; wi < st->fs_limit_warning_count && wi < FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS; wi++) {
-      const char *wval = NULL;
-      switch (st->fs_limit_warnings[wi]) {
-        case FEMU_FS_LIMIT_WARN_NOT_IN: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-NOT-IN-VALUES"; break;
-        case FEMU_FS_LIMIT_WARN_ARRAY_COMBO: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-ARRAY-CONTAINS-COMBINATION"; break;
-        case FEMU_FS_LIMIT_WARN_INEQUALITY_FIELDS: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-INEQUALITY-FIELDS"; break;
-        case FEMU_FS_LIMIT_WARN_COMPONENTS: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-COMPONENTS"; break;
-        default: break;
+    if (st->is_rest) {
+      uint8_t *hdr = st->rest_resp_hdr;
+      size_t hdr_len = st->rest_resp_hdr_len;
+      st->rest_resp_hdr = NULL;
+      st->rest_resp_hdr_len = 0U;
+      bool queued = hdr != NULL && conn_queue_write(srv, c, hdr, hdr_len);
+      free(hdr);
+      if (!queued) {
+        if (c->active) conn_close(srv, c);
+        return;
       }
-      if (wval != NULL) {
-        warn_hdrs[warn_cnt++] = (femu_http_header_t){femu_slice_from_cstr("fireemu-warning"), femu_slice_from_cstr(wval)};
+      st->resp_headers_sent = true;
+      if (st->rest_resp_end_stream_on_headers) {
+        h2_stream_free(srv, st);
+        return;
       }
+    } else {
+      femu_arena_reset_state(&srv->scratch_arena);
+      femu_http_header_t warn_hdrs[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
+      size_t warn_cnt = 0U;
+      for (size_t wi = 0U; wi < st->fs_limit_warning_count && wi < FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS; wi++) {
+        const char *wval = NULL;
+        switch (st->fs_limit_warnings[wi]) {
+          case FEMU_FS_LIMIT_WARN_NOT_IN: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-NOT-IN-VALUES"; break;
+          case FEMU_FS_LIMIT_WARN_ARRAY_COMBO: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-ARRAY-CONTAINS-COMBINATION"; break;
+          case FEMU_FS_LIMIT_WARN_INEQUALITY_FIELDS: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-INEQUALITY-FIELDS"; break;
+          case FEMU_FS_LIMIT_WARN_COMPONENTS: wval = "FS_LIMIT_OBSERVED:FS-QUERY-LIMIT-COMPONENTS"; break;
+          default: break;
+        }
+        if (wval != NULL) {
+          warn_hdrs[warn_cnt++] = (femu_http_header_t){femu_slice_from_cstr("fireemu-warning"), femu_slice_from_cstr(wval)};
+        }
+      }
+      femu_slice_t hframe;
+      if (!femu_grpc_encode_response_headers_with_metadata(&srv->scratch_arena, st->sid, warn_hdrs, warn_cnt, &hframe) ||
+          !conn_queue_write(srv, c, hframe.ptr, hframe.len)) {
+        conn_close(srv, c);
+        return;
+      }
+      st->resp_headers_sent = true;
     }
-    femu_slice_t hframe;
-    if (!femu_grpc_encode_response_headers_with_metadata(&srv->scratch_arena, st->sid, warn_hdrs, warn_cnt, &hframe) ||
-        !conn_queue_write(srv, c, hframe.ptr, hframe.len)) {
-      conn_close(srv, c);
-      return;
-    }
-    st->resp_headers_sent = true;
   }
 
   const size_t wbudget = 15U * 1024U * 1024U;
@@ -2777,33 +2833,36 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
       chunk = wbudget - wqueued - 9U;
     }
     uint8_t dhdr[9];
-    femu_h2_write_frame_header(dhdr, (uint32_t)chunk, FEMU_H2_FRAME_DATA, 0U, st->sid);
+    uint8_t dflags = (st->is_rest && st->resp_wire_pos + chunk == st->resp_wire_len) ? FEMU_H2_FLAG_END_STREAM : 0U;
+    femu_h2_write_frame_header(dhdr, (uint32_t)chunk, FEMU_H2_FRAME_DATA, dflags, st->sid);
     if (!conn_queue_write(srv, c, dhdr, 9U) ||
         !conn_queue_write(srv, c, st->resp_wire + st->resp_wire_pos, chunk)) {
       return; /* `conn_queue_write` already closed `c` */
     }
-    /* Advance exact gRPC Length-Prefixed-Message boundary tracker across `chunk` */
-    size_t adv = 0U;
-    while (adv < chunk) {
-      if (st->resp_frame_rem == 0U) {
-        size_t p = st->resp_wire_pos + adv;
-        if (p + 5U <= st->resp_wire_len) {
-          uint32_t mlen = (((uint32_t)st->resp_wire[p + 1U]) << 24U) |
-                          (((uint32_t)st->resp_wire[p + 2U]) << 16U) |
-                          (((uint32_t)st->resp_wire[p + 3U]) << 8U) |
-                          ((uint32_t)st->resp_wire[p + 4U]);
-          size_t avail_wire = st->resp_wire_len - p;
-          st->resp_frame_rem = ((size_t)mlen <= avail_wire - 5U) ? (5U + (size_t)mlen) : avail_wire;
-        } else {
-          st->resp_frame_rem = st->resp_wire_len - p;
+    if (!st->is_rest) {
+      /* Advance exact gRPC Length-Prefixed-Message boundary tracker across `chunk` */
+      size_t adv = 0U;
+      while (adv < chunk) {
+        if (st->resp_frame_rem == 0U) {
+          size_t p = st->resp_wire_pos + adv;
+          if (p + 5U <= st->resp_wire_len) {
+            uint32_t mlen = (((uint32_t)st->resp_wire[p + 1U]) << 24U) |
+                            (((uint32_t)st->resp_wire[p + 2U]) << 16U) |
+                            (((uint32_t)st->resp_wire[p + 3U]) << 8U) |
+                            ((uint32_t)st->resp_wire[p + 4U]);
+            size_t avail_wire = st->resp_wire_len - p;
+            st->resp_frame_rem = ((size_t)mlen <= avail_wire - 5U) ? (5U + (size_t)mlen) : avail_wire;
+          } else {
+            st->resp_frame_rem = st->resp_wire_len - p;
+          }
         }
+        size_t take = chunk - adv;
+        if (take > st->resp_frame_rem) take = st->resp_frame_rem;
+        st->resp_frame_rem -= take;
+        adv += take;
       }
-      size_t take = chunk - adv;
-      if (take > st->resp_frame_rem) take = st->resp_frame_rem;
-      st->resp_frame_rem -= take;
-      adv += take;
+      if (st->write_state != NULL) st->write_responded = true;
     }
-    if (st->write_state != NULL) st->write_responded = true;
     c->h2_peer_conn_window -= (int64_t)chunk;
     st->peer_window -= (int64_t)chunk;
     st->resp_wire_pos += chunk;
@@ -2812,6 +2871,12 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   /* Release `resp_wire` heap buffer & global budget immediately once drained so open idle
    * `Listen`/`Write` streams retain zero response buffer capacity! */
   h2_stream_release_resp_wire(srv, st);
+
+  if (st->is_rest) {
+    /* Final DATA frame already carried END_STREAM; no gRPC trailers for REST responses. */
+    h2_stream_free(srv, st);
+    return;
+  }
 
   /* A socket drain or WINDOW_UPDATE resumes this stream after other ready streams can run. */
   if (st->listen_backlog) return;
@@ -3434,6 +3499,109 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
   }
 }
 
+static void queue_h2_rest_response(femu_server_t *srv,
+                                   femu_conn_t *c,
+                                   femu_h2_stream_t *st,
+                                   uint16_t status,
+                                   const char *content_type,
+                                   const femu_http_header_t *extra_headers,
+                                   size_t extra_count,
+                                   femu_slice_t body) {
+  c->h2_active_rest_stream = NULL;
+  if (!c->active || !st->active) return;
+
+  /* Encode response HEADERS and copy body BEFORE freeing request buffers, because `extra_headers`
+   * may borrow slices from `st->rest_hdr_blob` (e.g., echoed `Origin` or CORS requested headers). */
+  uint8_t *hdr_frames = NULL;
+  size_t hdr_frames_len = 0U;
+  if (!femu_h2_encode_rest_headers_frames(st->sid, status, content_type, extra_headers, extra_count,
+                                          body.len, c->h2_peer_max_frame_size, &hdr_frames, &hdr_frames_len)) {
+    uint32_t sid = st->sid;
+    h2_stream_free(srv, st);
+    send_h2_rst_stream(srv, c, sid, FEMU_H2_INTERNAL_ERROR);
+    return;
+  }
+  uint8_t *body_copy = NULL;
+  if (body.len > 0U) {
+    body_copy = (uint8_t *)malloc(body.len);
+    if (body_copy == NULL) {
+      free(hdr_frames);
+      uint32_t sid = st->sid;
+      h2_stream_free(srv, st);
+      send_h2_rst_stream(srv, c, sid, FEMU_H2_INTERNAL_ERROR);
+      return;
+    }
+    memcpy(body_copy, body.ptr, body.len);
+  }
+
+  /* Release request input storage and transport budget before adopting response payload. */
+  h2_stream_release_request_data(srv, st);
+  free(st->rest_hdr_blob);
+  st->rest_hdr_blob = NULL;
+  st->rest_hdr_blob_len = 0U;
+  free(st->rest_req);
+  st->rest_req = NULL;
+
+  if (body.len > 0U && !h2_stream_adopt_frame(srv, st, body_copy, body.len, body.len)) {
+    free(hdr_frames);
+    free(body_copy);
+    uint32_t sid = st->sid;
+    h2_stream_free(srv, st);
+    send_h2_rst_stream(srv, c, sid, FEMU_H2_FLOW_CONTROL_ERROR);
+    return;
+  }
+  free(st->rest_resp_hdr);
+  st->rest_resp_hdr = hdr_frames;
+  st->rest_resp_hdr_len = hdr_frames_len;
+  st->rest_resp_end_stream_on_headers = (body.len == 0U);
+  st->resp_waiting_window = true;
+  try_flush_h2_stream_response(srv, c, st);
+}
+
+static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
+  femu_arena_reset_state(&srv->scratch_arena);
+  /* RFC 9113 section 8.1.1: if `content-length` header was sent, DATA payload sum MUST match exactly. */
+  if (st->has_content_length && st->total_data_seen != st->expected_content_length) {
+    uint32_t sid = st->sid;
+    h2_stream_free(srv, st);
+    send_h2_rst_stream(srv, c, sid, FEMU_H2_PROTOCOL_ERROR);
+    return;
+  }
+  if (st->rest_req == NULL) {
+    uint32_t sid = st->sid;
+    h2_stream_free(srv, st);
+    send_h2_rst_stream(srv, c, sid, FEMU_H2_INTERNAL_ERROR);
+    return;
+  }
+  if (st->data_oom) {
+    femu_http_header_t cors[FEMU_CORS_MAX_HEADERS + 1U];
+    size_t cn = with_cors_headers(cors, request_origin(st->rest_req));
+    cors[cn].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
+    cors[cn++].value = femu_slice_from_cstr(kDataPortExposedHeaders);
+    queue_h2_rest_response(
+        srv, c, st, 503U, "application/json", cors, cn,
+        femu_slice_from_cstr("{\"error\":{\"code\":503,\"message\":\"too many concurrent Firestore REST requests\",\"status\":\"RESOURCE_EXHAUSTED\"}}"));
+    return;
+  }
+  if (st->data_overflow) {
+    femu_http_header_t cors[FEMU_CORS_MAX_HEADERS + 1U];
+    size_t cn = with_cors_headers(cors, request_origin(st->rest_req));
+    cors[cn].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
+    cors[cn++].value = femu_slice_from_cstr(kDataPortExposedHeaders);
+    queue_h2_rest_response(
+        srv, c, st, 400U, "application/json", cors, cn,
+        femu_slice_from_cstr("{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 11534336 bytes.\",\"status\":\"INVALID_ARGUMENT\"}}"));
+    return;
+  }
+  /* Parity with reference `serve.rs`: HTTP/2 skips the DNS-rebinding Host guard. */
+  (void)femu_host_guard_admits(true, NULL, 0U, false);
+
+  st->rest_req->body = femu_slice_from_bytes(st->data_buf, st->data_len);
+  c->h2_active_rest_stream = st;
+  handle_firestore_http1(srv, c, st->rest_req);
+  if (c->active) c->h2_active_rest_stream = NULL;
+}
+
 static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
   femu_arena_reset_state(&srv->scratch_arena);
   if (st->data_oom) {
@@ -3630,6 +3798,8 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     st->end_stream_seen = true;
     if (st->is_bidi) {
       process_bidi_stream_data(srv, c, st, false);
+    } else if (st->is_rest) {
+      dispatch_h2_rest(srv, c, st);
     } else {
       dispatch_grpc_unary(srv, c, st);
     }
@@ -3652,6 +3822,30 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     return c->active;
   }
   if (refuse_h2_forbidden_origin(srv, c, st, &hdrs)) return c->active;
+
+  /* Firestore port (`product_port == 0`): non-gRPC HTTP/2 requests are served by the REST router,
+   * matching reference `fireemu-adapter-grpc/src/serve.rs`. */
+  if (c->product_port == 0U &&
+      !is_valid_grpc_content_type((const char *)hdrs.content_type.ptr, hdrs.content_type.len)) {
+    if (!femu_h2_build_rest_request(&hdrs, &st->rest_hdr_blob, &st->rest_hdr_blob_len, &st->rest_req)) {
+      uint32_t sid = st->sid;
+      h2_stream_free(srv, st);
+      send_h2_rst_stream(srv, c, sid, FEMU_H2_INTERNAL_ERROR);
+      return c->active;
+    }
+    st->is_rest = true;
+    st->has_content_length = hdrs.has_content_length;
+    st->expected_content_length = hdrs.content_length;
+    free(st->hdr_buf);
+    st->hdr_buf = NULL;
+    st->hdr_len = 0U;
+    st->hdr_cap = 0U;
+    st->headers_done = true;
+    if (st->end_stream_seen) {
+      dispatch_h2_rest(srv, c, st);
+    }
+    return c->active;
+  }
   if (hdrs.method.len >= sizeof(st->method) || hdrs.path.len >= sizeof(st->path) ||
       hdrs.content_type.len >= sizeof(st->content_type) ||
       hdrs.authorization.len >= sizeof(st->auth_hdr)) {
@@ -4212,14 +4406,17 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
       st->total_data_seen += (uint64_t)d_len;
       if (!st->data_overflow && !st->data_oom && d_len > 0U) {
         size_t stream_buf_lim = st->is_bidi ? (2U * FEMU_FIRESTORE_MAX_REQUEST_BYTES + 64U)
-                                            : (FEMU_FIRESTORE_MAX_REQUEST_BYTES + 16U);
+                                            : (st->is_rest ? FEMU_FIRESTORE_MAX_REQUEST_BYTES
+                                                           : (FEMU_FIRESTORE_MAX_REQUEST_BYTES + 16U));
         if (d_len > stream_buf_lim || st->data_len > stream_buf_lim - d_len) {
           st->data_overflow = true;
+          if (st->is_rest) h2_stream_release_request_data(srv, st);
         } else {
           size_t ncap = buf_projected_cap(st->data_cap, st->data_len + d_len, stream_buf_lim);
           size_t delta_cap = ncap > st->accounted_data_bytes ? (ncap - st->accounted_data_bytes) : 0U;
           if (delta_cap > FEMU_SERVER_MAX_H2_DATA_BYTES - srv->inflight_h2_data_bytes) {
             st->data_oom = true;
+            if (st->is_rest) h2_stream_release_request_data(srv, st);
           } else {
             append_res_t ar = buf_append_ex(&st->data_buf,
                                             &st->data_len,
@@ -4234,8 +4431,10 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
               srv->inflight_h2_data_bytes += actual_delta;
             } else if (ar == APPEND_LIMIT) {
               st->data_overflow = true;
+              if (st->is_rest) h2_stream_release_request_data(srv, st);
             } else {
               st->data_oom = true;
+              if (st->is_rest) h2_stream_release_request_data(srv, st);
             }
           }
         }
@@ -4246,8 +4445,16 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
       if (st->is_bidi) {
         process_bidi_stream_data(srv, c, st, c->rlen - off >= 9U);
         if (c->active && st->active && st->write_check_after_input) check_writes_after_input = true;
+      } else if (st->is_rest && st->data_overflow && !st->end_stream_seen &&
+                 st->total_data_seen > 32U * 1024U * 1024U) {
+        /* Cap overflow draining at 32 MiB (reference `MAX_COMMIT_REJECTION_DRAIN_BYTES`). */
+        dispatch_h2_rest(srv, c, st);
       } else if (st->end_stream_seen) {
-        dispatch_grpc_unary(srv, c, st);
+        if (st->is_rest) {
+          dispatch_h2_rest(srv, c, st);
+        } else {
+          dispatch_grpc_unary(srv, c, st);
+        }
       }
     } else if (fh.type == FEMU_H2_FRAME_PUSH_PROMISE) {
       send_h2_goaway(srv, c, FEMU_H2_PROTOCOL_ERROR);
@@ -5760,6 +5967,8 @@ static void resume_deferred_requests(femu_server_t *srv) {
       st->paused_tx_lock = false;
       if (st->is_bidi) {
         process_bidi_stream_data(srv, c, st, false);
+      } else if (st->is_rest) {
+        dispatch_h2_rest(srv, c, st);
       } else {
         dispatch_grpc_unary(srv, c, st);
       }

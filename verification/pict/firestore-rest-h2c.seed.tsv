@@ -1,0 +1,16 @@
+Profile	Method	Route	BodySize	Origin
+emulator	GET	root	empty	none
+emulator	PATCH	doc_existing	small	none
+emulator	GET	doc_existing	empty	loopback
+emulator	GET	doc_missing	empty	none
+emulator	POST	run_query	small	none
+emulator	POST	commit	small	none
+emulator	POST	commit	invalid_json	none
+emulator	PATCH	doc_existing	large	none
+emulator	HEAD	doc_existing	empty	none
+emulator	OPTIONS	doc_existing	empty	loopback
+emulator	GET	doc_existing	empty	forbidden
+strict	PATCH	doc_existing	large	none
+strict	GET	doc_missing	empty	none
+strict	POST	run_query	invalid_json	none
+strict	DELETE	doc_existing	empty	loopback

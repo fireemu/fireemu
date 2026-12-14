@@ -1,0 +1,15 @@
+# Firestore REST over prior-knowledge h2c combinations exercised by test/differential/firestore_rest_h2c.py.
+# Covers method x route x body size x profile x Origin header, compared against both the Rust reference over
+# h2c and the same server over HTTP/1.1.
+Profile: emulator, strict
+Method: GET, PATCH, POST, DELETE, HEAD, OPTIONS
+Route: root, doc_existing, doc_missing, run_query, commit
+BodySize: empty, small, invalid_json, large
+Origin: none, loopback, forbidden
+
+IF [Method] IN {"GET", "DELETE", "HEAD", "OPTIONS"} THEN [BodySize] = "empty";
+IF [Method] = "POST" THEN [Route] IN {"run_query", "commit"};
+IF [Method] = "POST" THEN [BodySize] <> "empty";
+IF [Method] = "PATCH" THEN [Route] IN {"doc_existing", "doc_missing"} AND [BodySize] <> "empty";
+IF [Method] = "GET" THEN [Route] IN {"root", "doc_existing", "doc_missing"};
+IF [Method] IN {"DELETE", "HEAD", "OPTIONS"} THEN [Route] IN {"doc_existing", "doc_missing"};

@@ -173,6 +173,14 @@ typedef struct {
   size_t accounted_data_bytes;
 
   /* Chunked / flow-controlled gRPC response `HEADERS` + `DATA` + `TRAILERS` (unary, server-stream, & bidi) */
+  bool is_rest;
+  bool rest_resp_end_stream_on_headers;
+  uint8_t *rest_hdr_blob;
+  size_t rest_hdr_blob_len;
+  femu_http1_req_t *rest_req;
+  uint8_t *rest_resp_hdr;
+  size_t rest_resp_hdr_len;
+
   bool is_bidi;
   bool bidi_is_listen;
   bool listen_refresh_due;
@@ -276,6 +284,7 @@ typedef struct {
   /* The stream slots, allocated at the first stream (`h2_stream_slots` of them; `h2_stream_cap` is the limit the
    * connection advertises). */
   femu_h2_stream_t *h2_streams;
+  femu_h2_stream_t *h2_active_rest_stream; /* Transiently set during synchronous h2c REST dispatch */
   size_t h2_stream_slots;
   uint32_t h2_stream_cap;
   /* `1 +` the index of the product port that accepted the connection (`0` = a shared port), the generation that

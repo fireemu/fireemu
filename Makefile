@@ -17,9 +17,9 @@ CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generat
 LDFLAGS ?= -lm
 LDFLAGS += -pthread
 LDLIBS += -lz
-# Enterprise lexical analysis and time zone calendars use ICU when available.
+# Enterprise lexical analysis and time zone calendars use ICU when available (native builds only).
 ICU_PKG = PKG_CONFIG_PATH="/opt/homebrew/opt/icu4c/lib/pkgconfig:/usr/local/opt/icu4c/lib/pkgconfig:$(PKG_CONFIG_PATH)" pkg-config
-ICU_HAVE := $(shell $(ICU_PKG) --exists icu-i18n 2>/dev/null && echo 1 || echo 0)
+ICU_HAVE ?= $(if $(findstring -target ,$(CC)),0,$(shell $(ICU_PKG) --exists icu-i18n 2>/dev/null && echo 1 || echo 0))
 ifeq ($(ICU_HAVE),1)
 ICU_CFLAGS := -DFEMU_HAVE_ICU=1 $(shell $(ICU_PKG) --cflags icu-i18n)
 ICU_LIBS := $(shell $(ICU_PKG) --libs icu-i18n icu-uc)
@@ -462,6 +462,12 @@ diff-test-firestore-pipeline: build/femu_cli
 	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
 	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
 	python3 test/differential/firestore_standard_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+
+.PHONY: diff-test-firestore-rest-h2c
+diff-test-firestore-rest-h2c: build/femu_cli
+	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
+	python3 -B test/differential/firestore_rest_h2c.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
 
 # Use the same Rust checkout for the executable, fixtures and Functions SDK.
 # Interleave CLI checks between bursts of short-lived loopback connections so local ports can be reused.

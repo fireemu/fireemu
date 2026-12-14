@@ -304,6 +304,22 @@ def s_invalid_preface(_c):
     return None
 
 
+def rest_get_block(path="/"):
+    return b"".join(literal(k, v) for k, v in [(":method", "GET"), (":scheme", "http"), (":path", path),
+                                                (":authority", "localhost")])
+
+
+def s_rest_get_root(c):
+    c.send(headers(1, END_HEADERS | END_STREAM, block=rest_get_block("/")))
+    return " / ".join([c.reaction(), c.reaction()])
+
+
+def s_rest_window_update_half_closed(c):
+    c.send(headers(1, END_HEADERS | END_STREAM, block=rest_get_block("/")) +
+           frame(WINDOW_UPDATE, 0, 1, struct.pack(">I", 1)))
+    return " / ".join([c.reaction(), c.reaction()])
+
+
 # Where the reference answers differently, and why the server keeps its answer. Any other difference fails.
 KNOWN_DIFFERENCES = {
     "priority_bad_length": "RFC 9113 6.3 makes a PRIORITY frame of the wrong length a stream error (FRAME_SIZE_ERROR); "
@@ -357,6 +373,8 @@ SCENARIOS = {
                                "5.3.1"),
     "trailers_without_end_stream": (s_trailers_without_end_stream,
                                     {"RST_STREAM 1 PROTOCOL_ERROR", "GOAWAY PROTOCOL_ERROR"}, "8.1"),
+    "rest_get_root": (s_rest_get_root, {"HEADERS 1 / DATA 1"}, "8.1"),
+    "rest_window_update_half_closed": (s_rest_window_update_half_closed, {"HEADERS 1 / DATA 1"}, "5.1"),
 }
 
 CONNECTION_SCENARIOS = {"skipped_stream_ids"}  # open their own connections from the port

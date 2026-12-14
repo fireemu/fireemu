@@ -3,6 +3,8 @@
    test/test_main.c includes this file; each suite here is listed in FEMU_TEST_SUITES_MUT_SERVER and in
    test/suites/25-mut-server.suite, so the main table and the shared files need no edit to add one. */
 
+#include "femu_h2_rest.h"
+
 #define FEMU_TEST_SUITES_MUT_SERVER(X) \
   X(test_mut_server_boundaries) \
   X(test_mut_server_conn_table) \
@@ -32,7 +34,8 @@
   X(test_mut_server_answer_in_same_turn) \
   X(test_mut_server_fn_app_check_refusal_names) \
   X(test_mut_server_grpc_appcheck_repeated) \
-  X(test_mut_server_h2_frame_rules)
+  X(test_mut_server_h2_frame_rules) \
+  X(test_mut_server_h2_rest)
 
 static FEMU_TEST_NOINLINE void test_mut_server_boundaries(void) {
 }
@@ -1923,5 +1926,338 @@ static FEMU_TEST_NOINLINE void test_mut_server_h2_frame_rules(void) {
   fp = 17U + ms_h2_commit(frames + 17U, 1U, false, false, NULL);
   got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
   CHECK(ms_h2_goaway_code(in, got) == -1);
+  femu_server_destroy(&srv);
+}
+
+/* Encode one literal header without indexing (new name) into `out`. */
+static size_t ms_hp_new(uint8_t *out, const char *name, const char *val) {
+  size_t nlen = strlen(name);
+  size_t vlen = strlen(val);
+  size_t p = 0U;
+  out[p++] = 0x00U;
+  if (nlen < 127U) {
+    out[p++] = (uint8_t)nlen;
+  } else {
+    out[p++] = 127U;
+    size_t rem = nlen - 127U;
+    while (rem >= 128U) { out[p++] = (uint8_t)(0x80U | (rem & 0x7FU)); rem >>= 7U; }
+    out[p++] = (uint8_t)rem;
+  }
+  memcpy(out + p, name, nlen);
+  p += nlen;
+  if (vlen < 127U) {
+    out[p++] = (uint8_t)vlen;
+  } else {
+    out[p++] = 127U;
+    size_t rem = vlen - 127U;
+    while (rem >= 128U) { out[p++] = (uint8_t)(0x80U | (rem & 0x7FU)); rem >>= 7U; }
+    out[p++] = (uint8_t)rem;
+  }
+  memcpy(out + p, val, vlen);
+  p += vlen;
+  return p;
+}
+
+static size_t ms_h2_rest_req(uint8_t *out, uint32_t sid, const char *method, const char *path,
+                             const char *auth, const char *ct, const char *origin,
+                             const char *cl_override, const uint8_t *body, size_t body_len) {
+  static uint8_t hb[4096];
+  size_t b = 0U;
+  b += ms_hp_lit(hb + b, 2U, (const uint8_t *)method, strlen(method));
+  hb[b++] = 0x86U; /* :scheme http */
+  b += ms_hp_lit(hb + b, 4U, (const uint8_t *)path, strlen(path));
+  b += ms_hp_lit(hb + b, 1U, (const uint8_t *)"localhost", 9U);
+  if (ct != NULL) b += ms_hp_lit(hb + b, 31U, (const uint8_t *)ct, strlen(ct));
+  if (auth != NULL) b += ms_hp_lit(hb + b, 23U, (const uint8_t *)auth, strlen(auth));
+  if (origin != NULL) b += ms_hp_new(hb + b, "origin", origin);
+  if (cl_override != NULL) b += ms_hp_lit(hb + b, 28U, (const uint8_t *)cl_override, strlen(cl_override));
+  uint8_t hflags = FEMU_H2_FLAG_END_HEADERS | ((body_len == 0U && cl_override == NULL) ? FEMU_H2_FLAG_END_STREAM : 0U);
+  size_t p = 0U;
+  femu_h2_write_frame_header(out + p, (uint32_t)b, FEMU_H2_FRAME_HEADERS, hflags, sid);
+  memcpy(out + p + 9U, hb, b);
+  p += 9U + b;
+  if ((hflags & FEMU_H2_FLAG_END_STREAM) == 0U) {
+    femu_h2_write_frame_header(out + p, (uint32_t)body_len, FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, sid);
+    if (body_len > 0U) memcpy(out + p + 9U, body, body_len);
+    p += 9U + body_len;
+  }
+  return p;
+}
+
+typedef struct {
+  uint8_t hdr[2048];
+  size_t hdr_len;
+  size_t hdr_frames;
+  uint8_t data[8192];
+  size_t data_len;
+  size_t data_frames;
+  bool ended;
+  bool rst;
+  uint32_t rst_code;
+} ms_h2_rest_stream_t;
+
+static void ms_h2_collect_rest_stream(const uint8_t *in, size_t got, uint32_t sid, ms_h2_rest_stream_t *s) {
+  memset(s, 0, sizeof(*s));
+  size_t pos = 0U;
+  while (pos + 9U <= got) {
+    femu_h2_frame_hdr_t fh;
+    CHECK(femu_h2_parse_frame_header(femu_slice_from_bytes(in + pos, got - pos), &fh) == FEMU_WIRE_OK);
+    if (pos + 9U + fh.length > got) break;
+    if (fh.stream_id == sid) {
+      const uint8_t *p = in + pos + 9U;
+      if (fh.type == FEMU_H2_FRAME_HEADERS) {
+        s->hdr_frames++;
+        if (s->hdr_len + fh.length <= sizeof(s->hdr)) {
+          memcpy(s->hdr + s->hdr_len, p, fh.length);
+          s->hdr_len += fh.length;
+        }
+      } else if (fh.type == FEMU_H2_FRAME_DATA) {
+        s->data_frames++;
+        if (s->data_len + fh.length <= sizeof(s->data)) {
+          memcpy(s->data + s->data_len, p, fh.length);
+          s->data_len += fh.length;
+        }
+      } else if (fh.type == FEMU_H2_FRAME_RST_STREAM && fh.length == 4U) {
+        s->rst = true;
+        s->rst_code = (((uint32_t)p[0]) << 24U) | (((uint32_t)p[1]) << 16U) | (((uint32_t)p[2]) << 8U) | p[3];
+      }
+      if ((fh.flags & FEMU_H2_FLAG_END_STREAM) != 0U) s->ended = true;
+    }
+    pos += 9U + fh.length;
+  }
+}
+
+static FEMU_TEST_NOINLINE void test_mut_server_h2_rest(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-h2rest";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(1700003000LL, 0U);
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  static uint8_t frames[65536], in[131072];
+  static ms_h2_rest_stream_t rs;
+
+  /* 1. GET / readiness over h2c returns 200 + DATA {"emulator":"firestore"} (no gRPC trailers, no connection headers). */
+  size_t fp = ms_h2_rest_req(frames, 1U, "GET", "/", NULL, NULL, "http://localhost:3000", NULL, NULL, 0U);
+  size_t got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+  ms_h2_collect_rest_stream(in, got, 1U, &rs);
+  CHECK(rs.ended && !rs.rst && rs.hdr_frames == 1U && rs.data_frames == 1U);
+  CHECK(rs.data_len == 24U && memcmp(rs.data, "{\"emulator\":\"firestore\"}", 24U) == 0);
+  CHECK(ms_has(rs.hdr, rs.hdr_len, "http://localhost:3000"));
+  CHECK(!ms_has(rs.hdr, rs.hdr_len, "connection") && !ms_has(rs.hdr, rs.hdr_len, "keep-alive") &&
+        !ms_has(rs.hdr, rs.hdr_len, "transfer-encoding") && !ms_has(rs.hdr, rs.hdr_len, "grpc-status"));
+
+  /* 2. PATCH document, GET document, GET missing (404), OPTIONS (204), HEAD doc (404), mixed with gRPC on same conn. */
+  static const char kDoc[] = "/v1/projects/demo-h2rest/databases/(default)/documents/items/doc1";
+  static const char kBody[] = "{\"fields\":{\"msg\":{\"stringValue\":\"hello-h2c\"}}}";
+  fp = 0U;
+  fp += ms_h2_rest_req(frames + fp, 1U, "PATCH", kDoc, "Bearer owner", "application/json", NULL, NULL,
+                       (const uint8_t *)kBody, sizeof(kBody) - 1U);
+  fp += ms_h2_commit(frames + fp, 3U, false, false, NULL); /* gRPC stream interleaved on same h2c connection */
+  fp += ms_h2_rest_req(frames + fp, 5U, "GET", kDoc, "Bearer owner", NULL, NULL, NULL, NULL, 0U);
+  fp += ms_h2_rest_req(frames + fp, 7U, "GET", "/v1/projects/demo-h2rest/databases/(default)/documents/items/absent",
+                       "Bearer owner", NULL, NULL, NULL, NULL, 0U);
+  fp += ms_h2_rest_req(frames + fp, 9U, "OPTIONS", kDoc, NULL, NULL, "http://localhost:5173", NULL, NULL, 0U);
+  fp += ms_h2_rest_req(frames + fp, 11U, "HEAD", kDoc, "Bearer owner", NULL, NULL, NULL, NULL, 0U);
+  got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+
+  ms_h2_collect_rest_stream(in, got, 1U, &rs);
+  CHECK(rs.ended && !rs.rst && rs.hdr_frames == 1U && rs.data_frames >= 1U);
+  CHECK(ms_has(rs.data, rs.data_len, "\"hello-h2c\""));
+
+  ms_h2_collect_rest_stream(in, got, 3U, &rs);
+  CHECK(rs.ended && !rs.rst && ms_has(rs.hdr, rs.hdr_len, "grpc-status"));
+
+  ms_h2_collect_rest_stream(in, got, 5U, &rs);
+  CHECK(rs.ended && !rs.rst && rs.hdr_frames == 1U && ms_has(rs.data, rs.data_len, "\"hello-h2c\""));
+
+  ms_h2_collect_rest_stream(in, got, 7U, &rs);
+  CHECK(rs.ended && !rs.rst && rs.hdr_frames == 1U && ms_has(rs.data, rs.data_len, "\"NOT_FOUND\""));
+
+  ms_h2_collect_rest_stream(in, got, 9U, &rs);
+  CHECK(rs.ended && !rs.rst && rs.hdr_frames == 1U && rs.data_frames == 0U && rs.hdr[0] == 0x89U);
+
+  ms_h2_collect_rest_stream(in, got, 11U, &rs);
+  CHECK(rs.ended && !rs.rst && rs.hdr_frames == 1U && rs.data_len == 10U && memcmp(rs.data, "Not Found\n", 10U) == 0);
+
+  /* 3. Content-length mismatch on h2c REST resets only that stream with PROTOCOL_ERROR. */
+  fp = ms_h2_rest_req(frames, 1U, "POST", "/v1/projects/demo-h2rest/databases/(default)/documents:commit",
+                      "Bearer owner", "application/json", NULL, "99", (const uint8_t *)"{}", 2U);
+  fp += ms_h2_rest_req(frames + fp, 3U, "GET", "/", NULL, NULL, NULL, NULL, NULL, 0U);
+  got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+  ms_h2_collect_rest_stream(in, got, 1U, &rs);
+  CHECK(rs.rst && rs.rst_code == FEMU_H2_PROTOCOL_ERROR);
+  ms_h2_collect_rest_stream(in, got, 3U, &rs);
+  CHECK(rs.ended && !rs.rst && rs.data_len == 24U);
+
+  /* 4. Flow control: small peer initial stream window (32 bytes) splits response across WINDOW_UPDATEs. */
+  {
+    const uint32_t settings[2] = {0x4U, 32U};
+    int fd = m7_connect_loopback(srv.bound_firestore_port);
+    uint8_t init_buf[64];
+    size_t ip = 0U;
+    memcpy(init_buf, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24U);
+    ip += 24U;
+    femu_h2_write_frame_header(init_buf + ip, 6U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+    ip += 9U;
+    init_buf[ip++] = 0x00U; init_buf[ip++] = 0x04U;
+    init_buf[ip++] = 0U; init_buf[ip++] = 0U; init_buf[ip++] = 0U; init_buf[ip++] = (uint8_t)settings[1];
+    m7_send_all(&srv, fd, (const char *)init_buf, ip);
+    fp = ms_h2_rest_req(frames, 1U, "GET", kDoc, "Bearer owner", NULL, NULL, NULL, NULL, 0U);
+    m7_send_all(&srv, fd, (const char *)frames, fp);
+    size_t total_got = 0U;
+    for (int step = 0; step < 30; step++) {
+      (void)femu_server_step(&srv, 2);
+      ssize_t r = read(fd, in + total_got, sizeof(in) - total_got);
+      if (r > 0) total_got += (size_t)r;
+    }
+    ms_h2_collect_rest_stream(in, total_got, 1U, &rs);
+    /* Must have sent HEADERS + first 32 bytes of DATA, and paused before END_STREAM. */
+    CHECK(rs.hdr_frames == 1U && rs.data_len == 32U && !rs.ended && !rs.rst);
+    /* Send stream WINDOW_UPDATE to let the remainder finish. */
+    uint8_t wu[13];
+    femu_h2_write_frame_header(wu, 4U, FEMU_H2_FRAME_WINDOW_UPDATE, 0U, 1U);
+    wu[9] = 0U; wu[10] = 0U; wu[11] = 0x10U; wu[12] = 0x00U;
+    m7_send_all(&srv, fd, (const char *)wu, sizeof(wu));
+    for (int step = 0; step < 30 && !rs.ended; step++) {
+      (void)femu_server_step(&srv, 2);
+      ssize_t r = read(fd, in + total_got, sizeof(in) - total_got);
+      if (r > 0) {
+        total_got += (size_t)r;
+        ms_h2_collect_rest_stream(in, total_got, 1U, &rs);
+      }
+    }
+    CHECK(rs.ended && !rs.rst && rs.hdr_frames == 1U && rs.data_frames >= 2U &&
+          ms_has(rs.data, rs.data_len, "\"hello-h2c\""));
+    close(fd);
+    for (int step = 0; step < 10; step++) (void)femu_server_step(&srv, 1);
+  }
+
+  /* 5. Long REST path (> 256 bytes with query mask) succeeds on h2c without hitting gRPC's 256-byte path cap. */
+  char long_path[400];
+  int lp = snprintf(long_path, sizeof(long_path), "%s?mask.fieldPaths=msg", kDoc);
+  while (lp > 0 && lp < 290) lp += snprintf(long_path + lp, sizeof(long_path) - (size_t)lp, "&mask.fieldPaths=msg");
+  fp = ms_h2_rest_req(frames, 1U, "GET", long_path, "Bearer owner", NULL, NULL, NULL, NULL, 0U);
+  got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+  ms_h2_collect_rest_stream(in, got, 1U, &rs);
+  CHECK(rs.ended && !rs.rst && rs.hdr_frames == 1U && ms_has(rs.data, rs.data_len, "\"hello-h2c\""));
+
+  /* 6. Client RST_STREAM while a REST response is paused on flow control tears down cleanly and spares siblings. */
+  {
+    int fd = m7_connect_loopback(srv.bound_firestore_port);
+    uint8_t init_buf[64];
+    size_t ip = 0U;
+    memcpy(init_buf, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24U);
+    ip += 24U;
+    femu_h2_write_frame_header(init_buf + ip, 6U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+    ip += 9U;
+    init_buf[ip++] = 0x00U; init_buf[ip++] = 0x04U;
+    init_buf[ip++] = 0U; init_buf[ip++] = 0U; init_buf[ip++] = 0U; init_buf[ip++] = 32U;
+    m7_send_all(&srv, fd, (const char *)init_buf, ip);
+    fp = ms_h2_rest_req(frames, 1U, "GET", kDoc, "Bearer owner", NULL, NULL, NULL, NULL, 0U);
+    m7_send_all(&srv, fd, (const char *)frames, fp);
+    size_t total_got = 0U;
+    for (int step = 0; step < 25; step++) {
+      (void)femu_server_step(&srv, 2);
+      ssize_t r = read(fd, in + total_got, sizeof(in) - total_got);
+      if (r > 0) total_got += (size_t)r;
+    }
+    ms_h2_collect_rest_stream(in, total_got, 1U, &rs);
+    CHECK(rs.hdr_frames == 1U && rs.data_len == 32U && !rs.ended);
+    /* Reset stream 1 and open stream 3 (GET /, 24B fits inside 32B window). */
+    uint8_t rst_and_s3[512];
+    size_t rp = 0U;
+    femu_h2_write_frame_header(rst_and_s3 + rp, 4U, FEMU_H2_FRAME_RST_STREAM, 0U, 1U);
+    rst_and_s3[rp + 9U] = 0U; rst_and_s3[rp + 10U] = 0U; rst_and_s3[rp + 11U] = 0U; rst_and_s3[rp + 12U] = 8U; /* CANCEL */
+    rp += 13U;
+    rp += ms_h2_rest_req(rst_and_s3 + rp, 3U, "GET", "/", NULL, NULL, NULL, NULL, NULL, 0U);
+    m7_send_all(&srv, fd, (const char *)rst_and_s3, rp);
+    for (int step = 0; step < 30; step++) {
+      (void)femu_server_step(&srv, 2);
+      ssize_t r = read(fd, in + total_got, sizeof(in) - total_got);
+      if (r > 0) total_got += (size_t)r;
+      ms_h2_collect_rest_stream(in, total_got, 3U, &rs);
+      if (rs.ended) break;
+    }
+    CHECK(rs.ended && !rs.rst && rs.data_len == 24U);
+    close(fd);
+    for (int step = 0; step < 10; step++) (void)femu_server_step(&srv, 1);
+    CHECK(srv.inflight_h2_data_bytes == 0U);
+  }
+
+  /* 7. Request trailers on h2c REST (HEADERS -> DATA -> trailing HEADERS with END_STREAM). */
+  {
+    static uint8_t hb[512];
+    size_t b = 0U;
+    b += ms_hp_lit(hb + b, 2U, (const uint8_t *)"PATCH", 5U);
+    hb[b++] = 0x86U;
+    b += ms_hp_lit(hb + b, 4U, (const uint8_t *)kDoc, sizeof(kDoc) - 1U);
+    b += ms_hp_lit(hb + b, 1U, (const uint8_t *)"localhost", 9U);
+    b += ms_hp_lit(hb + b, 31U, (const uint8_t *)"application/json", 16U);
+    b += ms_hp_lit(hb + b, 23U, (const uint8_t *)"Bearer owner", 12U);
+    static const char kTrBody[] = "{\"fields\":{\"msg\":{\"stringValue\":\"via-trailers\"}}}";
+    fp = 0U;
+    femu_h2_write_frame_header(frames + fp, (uint32_t)b, FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, 1U);
+    memcpy(frames + fp + 9U, hb, b);
+    fp += 9U + b;
+    femu_h2_write_frame_header(frames + fp, (uint32_t)(sizeof(kTrBody) - 1U), FEMU_H2_FRAME_DATA, 0U, 1U);
+    memcpy(frames + fp + 9U, kTrBody, sizeof(kTrBody) - 1U);
+    fp += 9U + sizeof(kTrBody) - 1U;
+    size_t tb = ms_hp_new(hb, "x-req-trailer", "done");
+    femu_h2_write_frame_header(frames + fp, (uint32_t)tb, FEMU_H2_FRAME_HEADERS,
+                               FEMU_H2_FLAG_END_HEADERS | FEMU_H2_FLAG_END_STREAM, 1U);
+    memcpy(frames + fp + 9U, hb, tb);
+    fp += 9U + tb;
+    got = ms_h2_session(&srv, NULL, 0U, frames, fp, in, sizeof(in));
+    ms_h2_collect_rest_stream(in, got, 1U, &rs);
+    CHECK(rs.ended && !rs.rst && ms_has(rs.data, rs.data_len, "\"via-trailers\""));
+  }
+
+  /* 8. Direct unit checks for `femu_h2_encode_rest_headers_frames`: forbidden headers stripped, lowercase, CONTINUATION. */
+  {
+    femu_http_header_t hdrs[8] = {
+        {femu_slice_from_cstr("Connection"), femu_slice_from_cstr("keep-alive")},
+        {femu_slice_from_cstr("Keep-Alive"), femu_slice_from_cstr("timeout=5")},
+        {femu_slice_from_cstr("Proxy-Connection"), femu_slice_from_cstr("keep-alive")},
+        {femu_slice_from_cstr("Transfer-Encoding"), femu_slice_from_cstr("chunked")},
+        {femu_slice_from_cstr("Upgrade"), femu_slice_from_cstr("h2c")},
+        {femu_slice_from_cstr("TE"), femu_slice_from_cstr("trailers")},
+        {femu_slice_from_cstr(":bogus"), femu_slice_from_cstr("x")},
+        {femu_slice_from_cstr("X-Custom-Mix"), femu_slice_from_cstr("Val1")},
+    };
+    uint8_t *enc = NULL;
+    size_t enc_len = 0U;
+    CHECK(!femu_h2_encode_rest_headers_frames(0U, 200U, NULL, NULL, 0U, 0U, 16384U, &enc, &enc_len));
+    CHECK(!femu_h2_encode_rest_headers_frames(2U, 200U, NULL, NULL, 0U, 0U, 16384U, &enc, &enc_len));
+    CHECK(!femu_h2_encode_rest_headers_frames(1U, 204U, NULL, NULL, 0U, 1U, 16384U, &enc, &enc_len));
+    CHECK(femu_h2_encode_rest_headers_frames(1U, 200U, "application/json", hdrs, 8U, 5U, 16384U, &enc, &enc_len));
+    CHECK(enc != NULL && enc_len > 9U);
+    CHECK(ms_has(enc, enc_len, "x-custom-mix") && ms_has(enc, enc_len, "Val1"));
+    CHECK(!ms_has(enc, enc_len, "connection") && !ms_has(enc, enc_len, "Connection") &&
+          !ms_has(enc, enc_len, "keep-alive") && !ms_has(enc, enc_len, "transfer-encoding") &&
+          !ms_has(enc, enc_len, "upgrade") && !ms_has(enc, enc_len, ":bogus"));
+    free(enc);
+
+    /* Large response header block (> 16384 bytes) splits cleanly into HEADERS + CONTINUATION. */
+    static uint8_t big_val[9000];
+    memset(big_val, 'a', sizeof(big_val));
+    femu_http_header_t big_hdrs[2] = {
+        {femu_slice_from_cstr("X-Big-1"), femu_slice_from_bytes(big_val, sizeof(big_val))},
+        {femu_slice_from_cstr("X-Big-2"), femu_slice_from_bytes(big_val, sizeof(big_val))},
+    };
+    enc = NULL;
+    enc_len = 0U;
+    CHECK(femu_h2_encode_rest_headers_frames(1U, 204U, NULL, big_hdrs, 2U, 0U, 16384U, &enc, &enc_len));
+    femu_h2_frame_hdr_t fh1, fh2;
+    CHECK(femu_h2_parse_frame_header(femu_slice_from_bytes(enc, enc_len), &fh1) == FEMU_WIRE_OK);
+    CHECK(fh1.type == FEMU_H2_FRAME_HEADERS && fh1.length == 16384U &&
+          (fh1.flags & FEMU_H2_FLAG_END_STREAM) != 0U && (fh1.flags & FEMU_H2_FLAG_END_HEADERS) == 0U);
+    CHECK(femu_h2_parse_frame_header(femu_slice_from_bytes(enc + 9U + fh1.length, enc_len - 9U - fh1.length), &fh2) == FEMU_WIRE_OK);
+    CHECK(fh2.type == FEMU_H2_FRAME_CONTINUATION && (fh2.flags & FEMU_H2_FLAG_END_HEADERS) != 0U &&
+          (fh2.flags & FEMU_H2_FLAG_END_STREAM) == 0U);
+    free(enc);
+  }
+
   femu_server_destroy(&srv);
 }
