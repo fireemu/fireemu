@@ -1,3 +1,5 @@
+# Every one of the 15 nonempty selections: test/differential/suite_import.py restores each.
+# pict-order: 4
 auth: yes, no
 firestore: yes, no
 storage: yes, no
