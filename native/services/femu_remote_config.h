@@ -12,7 +12,7 @@ static inline uint32_t femu_rc_slot(uint64_t number)
   return (uint32_t)((number - 1ULL) % 300ULL);
 }
 
-#if !defined(C2PULSE) && !defined(__CPROVER__)
+#if !defined(C2PULSE)
 #include "femu_server.h"
 
 typedef struct {

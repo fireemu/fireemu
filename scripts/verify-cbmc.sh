@@ -129,7 +129,16 @@ tmc_extract_unwind() {
   printf '%s' "$uw"
 }
 
+# tmc bounds a pointer to a struct member by that member, so a pointer to a first member converted back to its
+# struct (C11 6.7.2.1p15: femu_json's object nodes, the B-tree attachment owners) reads outside it. CBMC follows the
+# C rule. These proofs run on CBMC until tmc keeps the parent's bounds for a first member: targeted-model-checking
+# docs.local/issues/open/2026-12-14-first-member-container-of.md.
+TMC_FIRST_MEMBER_PROOFS=" proof_cow_btree_attached_value proof_cow_btree_attached_separator proof_fs_batch_write "
+
 tmc_eligible() {
+  case "$TMC_FIRST_MEMBER_PROOFS" in
+    *" $2 "*) return 1 ;;
+  esac
   case " $1 " in
     *" --memory-leak-check "*|*" --z3 "*) return 1 ;;
     *) return 0 ;;
@@ -142,7 +151,7 @@ run_cbmc() {
   fn=$3
   extra_cpp=$4
   cbmc_args=$5
-  if [ -n "$tmc_bin" ] && tmc_eligible "$cbmc_args"; then
+  if [ -n "$tmc_bin" ] && tmc_eligible "$cbmc_args" "$fn"; then
     tmc_uw=$(tmc_extract_unwind "$cbmc_args")
     tmc_extra=""
     case " $cbmc_args " in
@@ -380,7 +389,7 @@ harness verification/cbmc/verify_functions_event_trace.c proof_functions_event_t
 harness verification/cbmc/verify_appcheck_config_text.c proof_appcheck_config_values 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --unwind 18 --unsigned-overflow-check"
 harness verification/cbmc/verify_appcheck_config_text.c proof_appcheck_config_text 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --unwind 25 --unsigned-overflow-check"
 harness verification/cbmc/verify_pubsub_project_reset.c proof_pubsub_project_reset 0 "-Inative/pubsub" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 4 --unwindset strlen.0:17,memcmp.0:17 --unsigned-overflow-check --memory-leak-check"
-harness verification/cbmc/verify_pubsub_snapshot_clock.c proof_pubsub_snapshot_clock 0 "-Inative/pubsub -Inative/ui" "--object-bits 12 --unsigned-overflow-check --unwind 6 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_pubsub_snapshot_clock.c proof_pubsub_snapshot_clock 0 "-Inative/pubsub -Inative/ui" "--object-bits 12 --unsigned-overflow-check --unwind 7 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_appcheck_fields.c proof_appcheck_fields 0 "" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_upload_type.c proof_storage_upload_type 0 "" "--unwind 12 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_multipart_type.c proof_storage_multipart_type 0 "-Inative/pubsub -Inative/ui" "--unwind 53 --unwindset parse_multipart_two_parts.0:2,parse_multipart_two_parts.1:53,parse_multipart_two_parts.2:3,parse_multipart_two_parts.3:16,parse_multipart_two_parts.4:16,parse_multipart_two_parts.5:14,parse_multipart_two_parts.6:2,parse_multipart_two_parts.7:3,trim_ascii_ws.0:2,trim_ascii_ws.1:2,ascii_ieq_cstr.0:14 --unsigned-overflow-check"
@@ -567,7 +576,7 @@ harness verification/cbmc/verify_fs_query_cardinality.c proof_fs_query_cardinali
 harness verification/cbmc/verify_create_collection_path.c proof_create_collection_path 0 "" "--unwind 13 --unsigned-overflow-check"
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_context 0 "" "--unwind 17 --unsigned-overflow-check"
 harness verification/cbmc/verify_grpc_appcheck_context.c proof_grpc_appcheck_method 0 "" "--unwind 34 --unsigned-overflow-check"
-harness verification/cbmc/verify_control_browser_refusal.c proof_control_browser_refusal 0 "-Inative/pubsub -Inative/ui" "--unsigned-overflow-check --unwind 52 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_control_browser_refusal.c proof_control_browser_refusal 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unsigned-overflow-check --unwind 52 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_appcheck_ui_summary.c proof_appcheck_ui_summary 0 "" "--unwind 5"
 
 # Firestore's index accounting arithmetic (native/services/femu_fs_index_charge.h): saturation, entry sizes, the
@@ -688,7 +697,7 @@ harness verification/cbmc/verify_fs_ttl.c proof_fs_ttl 0 "" "--unwind 2"
 harness verification/cbmc/verify_fs_bulk_delete.c proof_fs_bulk_delete 0 "" "--unwind 8"
 harness verification/cbmc/verify_events_config.c proof_events_config 0 "" ""
 harness verification/cbmc/verify_host_guard.c proof_host_guard 0 "" "--unwind 32"
-harness verification/cbmc/verify_fs_managed_export.c proof_fs_managed_export 0 "" ""
+harness verification/cbmc/verify_fs_managed_export.c proof_fs_managed_export 0 "" "--unwind 22"
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
 if [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then

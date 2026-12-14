@@ -13,6 +13,9 @@ static int read_wall(clockid_t id, struct timespec *ts) {
 #include "../../native/pubsub/femu_ps_port.c"
 #undef clock_gettime
 
+/* ps_running_port scans every product slot: --unwind in verify-cbmc.sh must be one more than the slot count. */
+_Static_assert(FEMU_SERVER_MAX_PRODUCT_PORTS + 1U == 7U, "update --unwind for proof_pubsub_snapshot_clock");
+
 static femu_server_t server;
 static ps_port_t port;
 static int64_t logical;
