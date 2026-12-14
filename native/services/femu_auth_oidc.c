@@ -216,11 +216,6 @@ void femu_oidc_used_destroy(femu_oidc_used_t *u) {
 #define OIDC_PENDING_TTL_SECONDS 300
 #define OIDC_PENDING_TOTAL 16384U
 
-/* The authority's name (`idp_continuation_authority`), whose length counts toward the bounds. */
-static size_t oidc_authority_len(uint8_t authority) {
-  return authority == FEMU_OIDC_AUTHORITY_SIGNED ? sizeof("strict-signed-oidc-v1") - 1U : sizeof("fixture-idp-v1") - 1U;
-}
-
 /* `PendingIdpCache::bytes` of one entry. */
 static size_t oidc_pending_bytes(const oidc_pending_entry_t *e) {
   return e->token_len + e->request_len + oidc_authority_len(e->authority) + 256U;

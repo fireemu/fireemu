@@ -1,0 +1,6 @@
+Scheme	User	Host	Port	Tail
+http	none	dns	none	none
+https	none	dns	normal	path
+upper	password	ipv6	max	query
+http	none	dot	plus	fragment
+https	none	dns	overflow	none

@@ -234,6 +234,11 @@ const femu_profile_idp_issuer_t *auth_oidc_issuer(const femu_services_t *svc, fe
 
 #define FEMU_OIDC_AUTHORITY_SIGNED 1U
 #define FEMU_OIDC_AUTHORITY_FIXTURE 2U
+
+/* The authority's name (`idp_continuation_authority`), whose length counts toward the bounds. */
+static inline size_t oidc_authority_len(uint8_t authority) {
+  return authority == FEMU_OIDC_AUTHORITY_SIGNED ? sizeof("strict-signed-oidc-v1") - 1U : sizeof("fixture-idp-v1") - 1U;
+}
 #define FEMU_OIDC_PENDING_TOKEN_MAX 256U
 
 /* One `signInWithIdp` request's continuation and reserved credential, kept by `femu_auth_dispatch_http1` around the

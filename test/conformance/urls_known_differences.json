@@ -1,0 +1,16 @@
+{
+  "brackets": {"input":"http://[x]", "reason":"http checks bracket structure without parsing IPv6."},
+  "empty-host": {"input":"http://:80", "reason":"http exposes an empty host inside a nonempty authority."},
+  "plus-port": {"input":"http://x:+80", "reason":"http accepts a plus sign where WHATWG requires decimal digits."},
+  "overflow": {"input":"http://x:65536", "reason":"Checking host presence does not parse the port as a u16."},
+  "port-text": {"input":"http://x:z", "reason":"http permits nonnumeric port text in an authority."},
+  "ipv4": {"input":"http://127.0.0.256", "reason":"WHATWG validates numeric hosts as IPv4 addresses."},
+  "idna": {"input":"https://xn--/", "reason":"WHATWG validates encoded IDNA labels."},
+  "length": {"bytes":65535, "reason":"http limits URI length to 65534 bytes."},
+  "whitespace": {"input":"http://a/b c", "reason":"WHATWG strips or escapes spaces and controls that http rejects."},
+  "slashes": {"input":"http:abc", "reason":"WHATWG repairs missing, extra or reversed slashes for special URLs."},
+  "unicode": {"input":"http://例", "reason":"WHATWG processes Unicode authorities with IDNA and userinfo escaping."},
+  "percent": {"input":"http://%61", "reason":"WHATWG percent-decodes domains before validation."},
+  "escaping": {"input":"http://example.org/test?<", "reason":"WHATWG accepts punctuation that http excludes from the authority, path or query."},
+  "userinfo": {"input":"http://a]@x", "reason":"WHATWG escapes brackets in userinfo while http checks brackets across the authority."}
+}
