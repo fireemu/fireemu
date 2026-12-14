@@ -1,18 +1,6 @@
 [
  {
   "check": "compat-message",
-  "file": "test/conformance/toml-cases/nonfinite-then-syntax-error.toml",
-  "c": ":2:7: expected the end of the line",
-  "reference": ":2:5: string values must be quoted, expected literal string"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/conformance/toml-cases/nonfinite-then-syntax-error.toml",
-  "c": ":3:7: expected the end of the line",
-  "reference": ":3:5: string values must be quoted, expected literal string"
- },
- {
-  "check": "compat-message",
   "file": "test/conformance/toml-cases/nonfinite-unclosed-array.toml",
   "c": ":2:1: unterminated array",
   "reference": ":1:12: unclosed array, expected `]`"
@@ -46,30 +34,6 @@
   "file": "test/external/toml-test/tests/invalid/array/double-comma-02.toml",
   "c": ":2:24: string values must be quoted, expected literal string",
   "reference": ":2:24: extra comma in array, expected value"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/array/missing-separator-01.toml",
-  "c": ":1:14: expected , or ]",
-  "reference": ":1:9: string values must be quoted, expected literal string"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/array/missing-separator-01.toml",
-  "c": ":2:14: expected , or ]",
-  "reference": ":2:9: string values must be quoted, expected literal string"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/array/missing-separator-02.toml",
-  "c": ":1:13: expected , or ]",
-  "reference": ":1:11: string values must be quoted, expected literal string"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/array/missing-separator-02.toml",
-  "c": ":2:13: expected , or ]",
-  "reference": ":2:11: string values must be quoted, expected literal string"
  },
  {
   "check": "compat-message",
@@ -145,30 +109,6 @@
  },
  {
   "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/array/no-comma-01.toml",
-  "c": ":1:21: expected , or ]",
-  "reference": ":1:16: string values must be quoted, expected literal string"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/array/no-comma-01.toml",
-  "c": ":2:21: expected , or ]",
-  "reference": ":2:16: string values must be quoted, expected literal string"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/array/no-comma-02.toml",
-  "c": ":1:19: expected , or ]",
-  "reference": ":1:17: string values must be quoted, expected literal string"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/array/no-comma-02.toml",
-  "c": ":2:19: expected , or ]",
-  "reference": ":2:17: string values must be quoted, expected literal string"
- },
- {
-  "check": "compat-message",
   "file": "test/external/toml-test/tests/invalid/array/no-comma-03.toml",
   "c": ":2:1: unterminated array",
   "reference": ":1:18: unclosed array, expected `]`"
@@ -226,18 +166,6 @@
   "file": "test/external/toml-test/tests/invalid/array/text-before-array-separator.toml",
   "c": ":3:46: expected , or ]",
   "reference": ":3:46: missing comma between array elements, expected `,`"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/array/text-in-array.toml",
-  "c": ":3:3: invalid float, expected `inf`",
-  "reference": ":3:3: string values must be quoted, expected literal string"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/array/text-in-array.toml",
-  "c": ":4:3: invalid float, expected `inf`",
-  "reference": ":4:3: string values must be quoted, expected literal string"
  },
  {
   "check": "compat-message",
@@ -733,138 +661,6 @@
  },
  {
   "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/hour-over.toml",
-  "c": ":2:16: invalid time, expected hour between 00 and 23",
-  "reference": ":2:5: invalid time, expected hour between 00 and 23"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/hour-over.toml",
-  "c": ":3:16: invalid time, expected hour between 00 and 23",
-  "reference": ":3:5: invalid time, expected hour between 00 and 23"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/minute-over.toml",
-  "c": ":2:16: invalid time, expected minute between 00 and 59",
-  "reference": ":2:5: invalid time, expected minute between 00 and 59"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/minute-over.toml",
-  "c": ":3:16: invalid time, expected minute between 00 and 59",
-  "reference": ":3:5: invalid time, expected minute between 00 and 59"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/no-date-time-sep.toml",
-  "c": ":1:7: invalid datetime, expected nothing",
-  "reference": ":1:7: invalid date, expected a two-digit day (DD)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/no-date-time-sep.toml",
-  "c": ":2:7: invalid datetime, expected nothing",
-  "reference": ":2:7: invalid date, expected a two-digit day (DD)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/no-t.toml",
-  "c": ":2:8: invalid datetime, expected nothing",
-  "reference": ":2:8: invalid date, expected a two-digit day (DD)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/no-t.toml",
-  "c": ":3:8: invalid datetime, expected nothing",
-  "reference": ":3:8: invalid date, expected a two-digit day (DD)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/no-year-month-sep.toml",
-  "c": ":1:7: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":1:7: invalid date, expected `-` (MM-DD)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/no-year-month-sep.toml",
-  "c": ":2:7: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":2:7: invalid date, expected `-` (MM-DD)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-minus-minute-1digit.toml",
-  "c": ":1:7: invalid offset, expected `:` (HH:MM)",
-  "reference": ":1:7: invalid offset, expected a two-digit minute (MM)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-minus-minute-1digit.toml",
-  "c": ":2:7: invalid offset, expected `:` (HH:MM)",
-  "reference": ":2:7: invalid offset, expected a two-digit minute (MM)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-minus-no-hour-minute.toml",
-  "c": ":1:7: invalid offset, expected `:` (HH:MM)",
-  "reference": ":1:7: invalid offset, expected hour"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-minus-no-hour-minute.toml",
-  "c": ":2:7: invalid offset, expected `:` (HH:MM)",
-  "reference": ":2:7: invalid offset, expected hour"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-overflow-hour.toml",
-  "c": ":2:5: invalid offset, expected hour between 00 and 23",
-  "reference": ":2:5: invalid offset, expected hours between 00 and 23"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-overflow-hour.toml",
-  "c": ":3:5: invalid offset, expected hour between 00 and 23",
-  "reference": ":3:5: invalid offset, expected hours between 00 and 23"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-overflow-minute.toml",
-  "c": ":1:5: invalid offset, expected minute between 00 and 59",
-  "reference": ":1:5: invalid offset, expected minutes between 00 and 59"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-overflow-minute.toml",
-  "c": ":2:5: invalid offset, expected minute between 00 and 59",
-  "reference": ":2:5: invalid offset, expected minutes between 00 and 59"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-plus-minute-1digit.toml",
-  "c": ":1:7: invalid offset, expected `:` (HH:MM)",
-  "reference": ":1:7: invalid offset, expected a two-digit minute (MM)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-plus-minute-1digit.toml",
-  "c": ":2:7: invalid offset, expected `:` (HH:MM)",
-  "reference": ":2:7: invalid offset, expected a two-digit minute (MM)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-plus-no-hour-minute.toml",
-  "c": ":1:7: invalid offset, expected `:` (HH:MM)",
-  "reference": ":1:7: invalid offset, expected hour"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/offset-plus-no-hour-minute.toml",
-  "c": ":2:7: invalid offset, expected `:` (HH:MM)",
-  "reference": ":2:7: invalid offset, expected hour"
- },
- {
-  "check": "compat-message",
   "file": "test/external/toml-test/tests/invalid/datetime/only-T.toml",
   "c": ":1:7: string values must be quoted, expected literal string",
   "reference": ":1:7: invalid boolean, expected `true`"
@@ -898,78 +694,6 @@
   "file": "test/external/toml-test/tests/invalid/datetime/only-Tdot.toml",
   "c": ":2:7: string values must be quoted, expected literal string",
   "reference": ":2:7: invalid boolean, expected `true`"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/second-over.toml",
-  "c": ":3:16: invalid time, expected second between 00 and 60",
-  "reference": ":3:5: invalid time, expected second between 00 and 60"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/second-over.toml",
-  "c": ":4:16: invalid time, expected second between 00 and 60",
-  "reference": ":4:5: invalid time, expected second between 00 and 60"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/second-trailing-dot.toml",
-  "c": ":1:18: invalid time, expected digits after `.`",
-  "reference": ":1:7: invalid time, expected nanosecond"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/second-trailing-dot.toml",
-  "c": ":2:18: invalid time, expected digits after `.`",
-  "reference": ":2:7: invalid time, expected nanosecond"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/second-trailing-dotz.toml",
-  "c": ":1:18: invalid time, expected digits after `.`",
-  "reference": ":1:7: invalid time, expected nanosecond"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/second-trailing-dotz.toml",
-  "c": ":2:18: invalid time, expected digits after `.`",
-  "reference": ":2:7: invalid time, expected nanosecond"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/time-no-leads.toml",
-  "c": ":2:16: invalid time, expected `HH:MM`",
-  "reference": ":2:5: invalid time, expected a two-digit hour (HH)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/time-no-leads.toml",
-  "c": ":3:16: invalid time, expected `HH:MM`",
-  "reference": ":3:5: invalid time, expected a two-digit hour (HH)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/trailing-x.toml",
-  "c": ":1:6: invalid datetime, expected nothing",
-  "reference": ":1:6: invalid date-time, expected `T` between date and time"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/trailing-x.toml",
-  "c": ":2:6: invalid datetime, expected nothing",
-  "reference": ":2:6: invalid date-time, expected `T` between date and time"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/y10k.toml",
-  "c": ":2:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":2:5: invalid date, expected a four-digit year (YYYY)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/datetime/y10k.toml",
-  "c": ":3:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":3:5: invalid date, expected a four-digit year (YYYY)"
  },
  {
   "check": "compat-message",
@@ -1270,18 +994,6 @@
   "file": "test/external/toml-test/tests/invalid/inline-table/overwrite-05.toml",
   "c": ":4:2: duplicate key",
   "reference": ":4:2: cannot extend value of type inline table with a dotted key"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/integer/text-after-integer.toml",
-  "c": ":1:13: expected the end of the line",
-  "reference": ":1:10: string values must be quoted, expected literal string"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/integer/text-after-integer.toml",
-  "c": ":2:13: expected the end of the line",
-  "reference": ":2:10: string values must be quoted, expected literal string"
  },
  {
   "check": "compat-message",
@@ -1846,150 +1558,6 @@
   "file": "test/external/toml-test/tests/invalid/key/without-value-07.toml",
   "c": ":2:4: expected a key",
   "reference": ":2:4: key with no value, expected `=`"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-date/trailing-t.toml",
-  "c": ":2:16: invalid time, expected `HH:MM`",
-  "reference": ":2:5: invalid time, expected hour"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-date/trailing-t.toml",
-  "c": ":3:16: invalid time, expected `HH:MM`",
-  "reference": ":3:5: invalid time, expected hour"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-date/y10k.toml",
-  "c": ":2:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":2:5: invalid date, expected a four-digit year (YYYY)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-date/y10k.toml",
-  "c": ":3:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":3:5: invalid date, expected a four-digit year (YYYY)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-date/year-3digits.toml",
-  "c": ":1:7: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":1:7: invalid date, expected a four-digit year (YYYY)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-date/year-3digits.toml",
-  "c": ":2:7: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":2:7: invalid date, expected a four-digit year (YYYY)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/hour-over.toml",
-  "c": ":2:16: invalid time, expected hour between 00 and 23",
-  "reference": ":2:5: invalid time, expected hour between 00 and 23"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/hour-over.toml",
-  "c": ":3:16: invalid time, expected hour between 00 and 23",
-  "reference": ":3:5: invalid time, expected hour between 00 and 23"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/minute-over.toml",
-  "c": ":2:16: invalid time, expected minute between 00 and 59",
-  "reference": ":2:5: invalid time, expected minute between 00 and 59"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/minute-over.toml",
-  "c": ":3:16: invalid time, expected minute between 00 and 59",
-  "reference": ":3:5: invalid time, expected minute between 00 and 59"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/no-t.toml",
-  "c": ":2:8: invalid datetime, expected nothing",
-  "reference": ":2:8: invalid date, expected a two-digit day (DD)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/no-t.toml",
-  "c": ":3:8: invalid datetime, expected nothing",
-  "reference": ":3:8: invalid date, expected a two-digit day (DD)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/second-over.toml",
-  "c": ":3:16: invalid time, expected second between 00 and 60",
-  "reference": ":3:5: invalid time, expected second between 00 and 60"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/second-over.toml",
-  "c": ":4:16: invalid time, expected second between 00 and 60",
-  "reference": ":4:5: invalid time, expected second between 00 and 60"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/time-no-leads.toml",
-  "c": ":2:16: invalid time, expected `HH:MM`",
-  "reference": ":2:5: invalid time, expected a two-digit hour (HH)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/time-no-leads.toml",
-  "c": ":3:16: invalid time, expected `HH:MM`",
-  "reference": ":3:5: invalid time, expected a two-digit hour (HH)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/y10k.toml",
-  "c": ":2:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":2:5: invalid date, expected a four-digit year (YYYY)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-datetime/y10k.toml",
-  "c": ":3:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":3:5: invalid date, expected a four-digit year (YYYY)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-time/time-no-leads-01.toml",
-  "c": ":2:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":2:5: invalid time, expected a two-digit hour (HH)"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-time/time-no-leads-01.toml",
-  "c": ":3:5: unsupported value (femu_cli reads strings, numbers, booleans, arrays and inline tables)",
-  "reference": ":3:5: invalid time, expected a two-digit hour (HH)"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-time/trailing-dot.toml",
-  "c": ":1:5: invalid time, expected digits after `.`",
-  "reference": ":1:5: invalid time, expected nanosecond"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-time/trailing-dot.toml",
-  "c": ":2:5: invalid time, expected digits after `.`",
-  "reference": ":2:5: invalid time, expected nanosecond"
- },
- {
-  "check": "compat-message",
-  "file": "test/external/toml-test/tests/invalid/local-time/trailing-dotdot.toml",
-  "c": ":1:5: invalid time, expected digits after `.`",
-  "reference": ":1:5: invalid time, expected nanosecond"
- },
- {
-  "check": "compat-prefixed-message",
-  "file": "test/external/toml-test/tests/invalid/local-time/trailing-dotdot.toml",
-  "c": ":2:5: invalid time, expected digits after `.`",
-  "reference": ":2:5: invalid time, expected nanosecond"
  },
  {
   "check": "compat-message",

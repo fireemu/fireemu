@@ -4043,87 +4043,209 @@ static bool toml_number(toml_t *t, toml_buf_t *out, size_t at) {
   return toml_fail_at(t, at, "string values must be quoted, expected literal string");
 }
 
-/* Two digits at `at` that read as at most `max`. */
-static bool toml_two_digits(const toml_t *t, size_t at, uint32_t max, uint32_t *out) {
-  if (!femu_toml_digit_run(t->s, t->len, at, 2U)) return false;
-  *out = (uint32_t)(t->s[at] - '0') * 10U + (uint32_t)(t->s[at + 1U] - '0');
-  return *out <= max;
+/* The reference (toml_parser 1.1.5) reads an unquoted value as one scalar: atoms (runs that stop at
+ * `.=,[]{} \t#\r\n`), `.` tokens, and blanks followed by another atom. */
+static bool toml_atom_char(uint8_t ch) {
+  return ch != '.' && ch != '=' && ch != ',' && ch != '[' && ch != ']' && ch != '{' && ch != '}' && ch != ' ' &&
+         ch != '\t' && ch != '#' && ch != '\r' && ch != '\n';
 }
 
-/* `HH:MM[:SS[.fraction]]` at `at` (TOML 1.1 makes the seconds optional); the end in `*end`. */
-static bool toml_time(toml_t *t, size_t at, size_t *end) {
-  uint32_t v;
-  if (!femu_toml_digit_run(t->s, t->len, at, 2U) || at + 2U >= t->len || t->s[at + 2U] != ':' ||
-      !femu_toml_digit_run(t->s, t->len, at + 3U, 2U)) {
-    return toml_fail_at(t, at, "invalid time, expected `HH:MM`");
-  }
-  if (!toml_two_digits(t, at, 23U, &v)) return toml_fail_at(t, at, "invalid time, expected hour between 00 and 23");
-  if (!toml_two_digits(t, at + 3U, 59U, &v)) return toml_fail_at(t, at, "invalid time, expected minute between 00 and 59");
-  size_t i = at + 5U;
-  if (i < t->len && t->s[i] == ':') {
-    if (!femu_toml_digit_run(t->s, t->len, i + 1U, 2U)) return toml_fail_at(t, at, "invalid time, expected a two-digit second (SS)");
-    if (!toml_two_digits(t, i + 1U, 60U, &v)) return toml_fail_at(t, at, "invalid time, expected second between 00 and 60");
-    i += 3U;
-    if (i < t->len && t->s[i] == '.') {
-      size_t digits = i + 1U;
-      while (digits < t->len && t->s[digits] >= '0' && t->s[digits] <= '9') digits++;
-      if (digits == i + 1U) return toml_fail_at(t, at, "invalid time, expected digits after `.`");
-      i = digits;
-    }
-  }
-  *end = i;
-  return true;
-}
+static bool toml_atom_start(uint8_t ch) { return toml_atom_char(ch) && ch != '"' && ch != '\''; }
 
-/* An offset datetime, local datetime, local date or local time starting at `at` (a datetime-shaped token). The
- * reference refuses every datetime in configuration files once the document has parsed, so this only validates it. */
-static bool toml_datetime(toml_t *t, size_t at) {
-  const uint8_t *s = t->s;
+/* The end of the scalar starting at `at`. */
+static size_t toml_scalar_end(const toml_t *t, size_t at) {
   size_t i = at;
-  if (femu_toml_digit_run(s, t->len, at, 2U) && at + 2U < t->len && s[at + 2U] == ':') {
-    if (!toml_time(t, at, &i)) return false;
-  } else {
-    uint32_t year = 0U, month, day;
-    if (!femu_toml_digit_run(s, t->len, at, 4U) || at + 4U >= t->len || s[at + 4U] != '-')
-      return toml_fail_at(t, at, "invalid date, expected `YYYY-MM-DD`");
-    for (size_t k = 0U; k < 4U; k++) year = year * 10U + (uint32_t)(s[at + k] - '0');
-    if (!femu_toml_digit_run(s, t->len, at + 5U, 2U)) return toml_fail_at(t, at, "invalid date, expected a two-digit month (MM)");
-    if (!toml_two_digits(t, at + 5U, 12U, &month) || month == 0U)
-      return toml_fail_at(t, at, "invalid date, expected month between 01 and 12");
-    if (at + 7U >= t->len || s[at + 7U] != '-') return toml_fail_at(t, at, "invalid date, expected `-`");
-    if (!femu_toml_digit_run(s, t->len, at + 8U, 2U)) return toml_fail_at(t, at, "invalid date, expected a two-digit day (DD)");
-    uint32_t last = femu_toml_month_days(year, month);
-    if (!toml_two_digits(t, at + 8U, last, &day) || day == 0U)
-      return toml_fail_at(t, at, "invalid date, expected day between 01 and %02u", last);
-    i = at + 10U;
-    bool has_time = i < t->len && (s[i] == 'T' || s[i] == 't');
-    if (!has_time && i + 3U < t->len && s[i] == ' ' && femu_toml_digit_run(s, t->len, i + 1U, 2U) && s[i + 3U] == ':')
-      has_time = true;
-    if (has_time) {
-      if (!toml_time(t, i + 1U, &i)) return false;
-      if (i < t->len && (s[i] == 'Z' || s[i] == 'z')) {
-        i++;
-      } else if (i < t->len && (s[i] == '+' || s[i] == '-')) {
-        uint32_t v;
-        if (!femu_toml_digit_run(s, t->len, i + 1U, 2U) || i + 3U >= t->len || s[i + 3U] != ':' ||
-            !femu_toml_digit_run(s, t->len, i + 4U, 2U)) {
-          return toml_fail_at(t, at, "invalid offset, expected `:` (HH:MM)");
-        }
-        if (!toml_two_digits(t, i + 1U, 23U, &v)) return toml_fail_at(t, at, "invalid offset, expected hour between 00 and 23");
-        if (!toml_two_digits(t, i + 4U, 59U, &v)) return toml_fail_at(t, at, "invalid offset, expected minute between 00 and 59");
-        i += 6U;
-      }
+  while (i < t->len) {
+    uint8_t ch = t->s[i];
+    if (ch == '.') {
+      i++;
+    } else if (toml_atom_start(ch)) {
+      while (i < t->len && toml_atom_char(t->s[i])) i++;
+    } else if (ch == ' ' || ch == '\t') {
+      size_t j = i;
+      while (j < t->len && (t->s[j] == ' ' || t->s[j] == '\t')) j++;
+      if (j == t->len || !toml_atom_start(t->s[j])) break;
+      i = j;
+    } else {
+      break;
     }
   }
-  if (i < t->len && is_token_char(s[i])) return toml_fail_at(t, at, "invalid datetime, expected nothing");
-  t->pos = i;
+  return i;
+}
+
+/* Whether the reference decodes `s[at..end)` as a datetime: optional signs (only without a blank), then digits
+ * followed by `-` or `:` (decode_unquoted_scalar and decode_datetime_or_float_or_integer). */
+static bool toml_scalar_is_datetime(const uint8_t *s, size_t at, size_t end) {
+  size_t i = at;
+  if (s[i] == '+' || s[i] == '-') {
+    if (memchr(s + at, ' ', end - at) != NULL) return false;
+    while (i < end && (s[i] == '+' || s[i] == '-')) i++;
+  }
+  size_t digits = i;
+  while (digits < end && s[digits] >= '0' && s[digits] <= '9') digits++;
+  return digits > i && digits < end && (s[digits] == '-' || s[digits] == ':');
+}
+
+/* decode_invalid: an unquoted scalar that is no value, told by how it ends. */
+static bool toml_invalid_scalar(toml_t *t, size_t at, size_t end) {
+  static const char *const kQuotes[] = {"\'\'\'", "\"\"\"", "\'", "\""};
+  for (size_t q = 0U; q < sizeof(kQuotes) / sizeof(kQuotes[0]); q++) {
+    size_t n = strlen(kQuotes[q]);
+    if (end - at >= n && memcmp(t->s + end - n, kQuotes[q], n) == 0) {
+      return toml_fail_at(t, at, "missing opening quote, expected `%s`", kQuotes[q]);
+    }
+  }
+  return toml_fail_at(t, at, "string values must be quoted, expected literal string");
+}
+
+/* The tokens of toml_datetime's Lexer: a digit run, one of `-:.Tt Zz+`, or the unknown rest. */
+typedef enum { DT_DIGITS, DT_DASH, DT_COLON, DT_DOT, DT_T, DT_SPACE, DT_Z, DT_PLUS, DT_UNKNOWN } toml_dt_kind_t;
+
+typedef struct {
+  const uint8_t *s;
+  size_t pos;
+  size_t end;
+} toml_dt_lexer_t;
+
+typedef struct {
+  toml_dt_kind_t kind;
+  size_t at;
+  size_t len;
+} toml_dt_token_t;
+
+static bool dt_next(toml_dt_lexer_t *lx, toml_dt_token_t *tk) {
+  if (lx->pos >= lx->end) return false;
+  uint8_t ch = lx->s[lx->pos];
+  size_t len = 1U;
+  tk->at = lx->pos;
+  switch (ch) {
+    case '-': tk->kind = DT_DASH; break;
+    case ':': tk->kind = DT_COLON; break;
+    case '.': tk->kind = DT_DOT; break;
+    case 'T': case 't': tk->kind = DT_T; break;
+    case ' ': tk->kind = DT_SPACE; break;
+    case 'Z': case 'z': tk->kind = DT_Z; break;
+    case '+': tk->kind = DT_PLUS; break;
+    default:
+      if (ch >= '0' && ch <= '9') {
+        tk->kind = DT_DIGITS;
+        while (lx->pos + len < lx->end && lx->s[lx->pos + len] >= '0' && lx->s[lx->pos + len] <= '9') len++;
+      } else {
+        tk->kind = DT_UNKNOWN;
+        len = lx->end - lx->pos;
+      }
+      break;
+  }
+  tk->len = len;
+  lx->pos += len;
   return true;
 }
 
-/* A datetime-shaped token: `YYYY-` or `HH:`. */
-static bool toml_datetime_shaped(const toml_t *t, size_t at) {
-  return (femu_toml_digit_run(t->s, t->len, at, 4U) && at + 4U < t->len && t->s[at + 4U] == '-') ||
-         (femu_toml_digit_run(t->s, t->len, at, 2U) && at + 2U < t->len && t->s[at + 2U] == ':');
+/* The next token, when it is of `kind`. */
+static bool dt_take(toml_dt_lexer_t *lx, toml_dt_kind_t kind, toml_dt_token_t *tk) {
+  return dt_next(lx, tk) && tk->kind == kind;
+}
+
+/* Whether the next token is of `kind`, without taking it. */
+static bool dt_peek_is(const toml_dt_lexer_t *lx, toml_dt_kind_t kind) {
+  toml_dt_lexer_t peek = *lx;
+  toml_dt_token_t tk;
+  return dt_next(&peek, &tk) && tk.kind == kind;
+}
+
+/* A two- or four-digit token's value (the length is checked first). */
+static uint32_t dt_value(const uint8_t *s, const toml_dt_token_t *tk) {
+  uint32_t v = 0U;
+  for (size_t k = 0U; k < tk->len; k++) v = v * 10U + (uint32_t)(s[tk->at + k] - '0');
+  return v;
+}
+
+/* DatetimeParseError's text: `invalid <what>` (or `invalid datetime`), then `, expected <expected>` if any. */
+static bool dt_fail(toml_t *t, size_t at, const char *what, const char *expected) {
+  if (expected == NULL) return toml_fail_at(t, at, "invalid %s", what != NULL ? what : "datetime");
+  return toml_fail_at(t, at, "invalid %s, expected %s", what != NULL ? what : "datetime", expected);
+}
+
+/* `HH:MM[:SS[.fraction]]` after a date or alone (Datetime::from_str's partial-time). */
+static bool dt_time(toml_t *t, size_t at, toml_dt_lexer_t *lx) {
+  toml_dt_token_t hour, minute, second, tk;
+  bool has_second = false;
+  if (!dt_take(lx, DT_DIGITS, &hour)) return dt_fail(t, at, "time", "hour");
+  if (!dt_take(lx, DT_COLON, &tk)) return dt_fail(t, at, "time", "`:` (HH:MM)");
+  if (!dt_take(lx, DT_DIGITS, &minute)) return dt_fail(t, at, "time", "minute");
+  if (dt_peek_is(lx, DT_COLON)) {
+    (void)dt_next(lx, &tk);
+    if (!dt_take(lx, DT_DIGITS, &second)) return dt_fail(t, at, "time", "second");
+    has_second = true;
+    if (dt_peek_is(lx, DT_DOT)) {
+      (void)dt_next(lx, &tk);
+      if (!dt_take(lx, DT_DIGITS, &tk)) return dt_fail(t, at, "time", "nanosecond");
+    }
+  }
+  if (hour.len != 2U) return dt_fail(t, at, "time", "a two-digit hour (HH)");
+  if (minute.len != 2U) return dt_fail(t, at, "time", "a two-digit minute (MM)");
+  if (has_second && second.len != 2U) return dt_fail(t, at, "time", "a two-digit second (SS)");
+  if (dt_value(t->s, &hour) > 23U) return dt_fail(t, at, "time", "hour between 00 and 23");
+  if (dt_value(t->s, &minute) > 59U) return dt_fail(t, at, "time", "minute between 00 and 59");
+  if (has_second && dt_value(t->s, &second) > 60U) return dt_fail(t, at, "time", "second between 00 and 60");
+  return true;
+}
+
+/* `Z` or `(+|-)HH:MM` after a date and time, if any. */
+static bool dt_offset(toml_t *t, size_t at, toml_dt_lexer_t *lx) {
+  toml_dt_token_t tk, hours, minutes;
+  if (!dt_next(lx, &tk) || tk.kind == DT_Z) return true;
+  if (tk.kind != DT_PLUS && tk.kind != DT_DASH) return dt_fail(t, at, "offset", "`Z`, +OFFSET, -OFFSET");
+  if (!dt_take(lx, DT_DIGITS, &hours)) return dt_fail(t, at, "offset", "hour");
+  if (!dt_take(lx, DT_COLON, &tk)) return dt_fail(t, at, "offset", "`:` (HH:MM)");
+  if (!dt_take(lx, DT_DIGITS, &minutes)) return dt_fail(t, at, "offset", "minute");
+  if (hours.len != 2U) return dt_fail(t, at, "offset", "a two-digit hour (HH)");
+  if (minutes.len != 2U) return dt_fail(t, at, "offset", "a two-digit minute (MM)");
+  if (dt_value(t->s, &hours) > 23U) return dt_fail(t, at, "offset", "hours between 00 and 23");
+  if (dt_value(t->s, &minutes) > 59U) return dt_fail(t, at, "offset", "minutes between 00 and 59");
+  return true;
+}
+
+/* An offset datetime, local datetime, local date or local time in `s[at..end)`, checked as toml_datetime 0.7.5's
+ * Datetime::from_str does, with its error text. The reference refuses every datetime in configuration files once
+ * the document has parsed, so this only validates it. */
+static bool toml_datetime(toml_t *t, size_t at, size_t end) {
+  toml_dt_lexer_t lx = {t->s, at, end};
+  toml_dt_token_t year, month, day, tk;
+  bool has_date = false;
+  if (!dt_take(&lx, DT_DIGITS, &year)) return dt_fail(t, at, NULL, "year or hour");
+  if (!dt_next(&lx, &tk) || (tk.kind != DT_DASH && tk.kind != DT_COLON)) {
+    return dt_fail(t, at, NULL, "`-` (YYYY-MM) or `:` (HH:MM)");
+  }
+  if (tk.kind == DT_DASH) {
+    if (!dt_take(&lx, DT_DIGITS, &month)) return dt_fail(t, at, "date", "month");
+    if (!dt_take(&lx, DT_DASH, &tk)) return dt_fail(t, at, "date", "`-` (MM-DD)");
+    if (!dt_take(&lx, DT_DIGITS, &day)) return dt_fail(t, at, "date", "day");
+    if (year.len != 4U) return dt_fail(t, at, "date", "a four-digit year (YYYY)");
+    if (month.len != 2U) return dt_fail(t, at, "date", "a two-digit month (MM)");
+    if (day.len != 2U) return dt_fail(t, at, "date", "a two-digit day (DD)");
+    uint32_t m = dt_value(t->s, &month), d = dt_value(t->s, &day);
+    if (m < 1U || m > 12U) return dt_fail(t, at, "date", "month between 01 and 12");
+    uint32_t last = femu_toml_month_days(dt_value(t->s, &year), m);
+    if (d < 1U || d > last) {
+      char expected[24];
+      (void)snprintf(expected, sizeof(expected), "day between 01 and %02u", last);
+      return dt_fail(t, at, "date", expected);
+    }
+    has_date = true;
+  } else {
+    lx.pos = at; /* a local time: read again from the start */
+  }
+  bool has_time = !has_date;
+  if (has_date && dt_next(&lx, &tk)) {
+    if (tk.kind != DT_T && tk.kind != DT_SPACE) return dt_fail(t, at, "date-time", "`T` between date and time");
+    has_time = true;
+  }
+  if (has_time && !dt_time(t, at, &lx)) return false;
+  if (has_date && has_time && !dt_offset(t, at, &lx)) return false;
+  if (lx.pos < end) return dt_fail(t, at, NULL, NULL);
+  t->pos = end;
+  return true;
 }
 
 static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
@@ -4142,13 +4264,24 @@ static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
     t->value_kind = ch == '[' ? TOML_V_ARRAY : TOML_V_TABLE;
     return ok;
   }
-  if (toml_datetime_shaped(t, start)) {
-    if (!toml_datetime(t, start)) return false;
+  size_t scalar_end = toml_scalar_end(t, start);
+  if (scalar_end > start && toml_scalar_is_datetime(t->s, start, scalar_end)) {
+    if (!toml_datetime(t, start, scalar_end)) return false;
     /* TOML has no null. A temporary marker lets us report the full key after parsing all tables. */
     t->datetime = true;
     t->value_kind = TOML_V_DATETIME;
     tb_puts(out, "null");
     return true;
+  }
+  /* Only a datetime may hold a blank (decode_unquoted_scalar). The reference reports errors in the document's
+   * structure before those of its scalars, so this is only reported when the scalar ends where a value may end. */
+  if (scalar_end > start && memchr(t->s + start, ' ', scalar_end - start) != NULL) {
+    size_t next = scalar_end;
+    while (next < t->len && (t->s[next] == ' ' || t->s[next] == '\t')) next++;
+    uint8_t after = next < t->len ? t->s[next] : (uint8_t)'\n';
+    if (after == '\n' || after == '\r' || after == '#' || after == ',' || after == ']' || after == '}') {
+      return toml_invalid_scalar(t, start, scalar_end);
+    }
   }
   while (is_token_char(toml_peek(t, 0U))) t->pos++;
   femu_slice_t tok = femu_slice_from_bytes(t->s + start, t->pos - start);
