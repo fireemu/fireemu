@@ -1,0 +1,93 @@
+{
+ "why": {
+  "lone-surrogate-emulator-ufffd": "Under the default emulator profile (`femu_cel_compile`), C intentionally maps lone surrogate escapes (`\\ud83d`, `\\ude00`) and halves cut from a UTF-16 surrogate pair (`'🔥a'[0:1]`) to UTF-8 U+FFFD (as asserted by `test_strict_firestore_lone_surrogates`), whereas the Rust reference (`fireemu_core_rules` in `LoneSurrogates::Official` mode) keeps them as `RulesValue::IllFormed(Vec<u16>)`. Consequently, in C `'\\ud83d' == '\\ufffd'` is true and UTF-8 string operations (`in map`, `<`/`<=`/`>`, `toUtf8()`, `hashing.*`) succeed on U+FFFD, while Rust returns false or `SOFT_ERR`.",
+  "split-empty-match-before-surrogate-pair": "C's `femu_re2_split` (`native/re2/femu_re2.c`) returns `FEMU_RE2_ERR_CUT_SURROGATE_PAIR` (`SOFT_ERR`) when an empty regex match occurs immediately before a supplementary Unicode character (`'é🔥x'.split('')`), whereas Rust's `split_pieces` splits the UTF-16 surrogate pair into two `IllFormed` halves (5 parts total)."
+ },
+ "cases": [
+  {
+   "expr": "'\\ud83d' == '\\ufffd'",
+   "problem": "C=ALLOW, ref=DENY",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "(('é🔥x'.split('')) is list) && (('é🔥x'.split('')).size() == 5)",
+   "problem": "C=SOFT_ERR, ref=ALLOW",
+   "why": "split-empty-match-before-surrogate-pair"
+  },
+  {
+   "expr": "('\\ud83d' in resource.data.obj)",
+   "problem": "C=DENY, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "('\\ud83d' in {'🔥': -2.5, 'd': true})",
+   "problem": "C=DENY, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "((hashing.md5('\\ud83d') > ('  AbC \\t\\n ').toUtf8()) == (timestamp.date(2024, 2, 29) > timestamp.value(-1)))",
+   "problem": "C=ALLOW, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "(((('\\ud83d\\ude00').replace('a😀b🚀c', 'R') > '\\ude00') ? ({'b': 2, 'a': 1} == resource.data.obj) : debug(resource.data.b)) && (true || (([]).hasAny(['a', 'b', 'c']) && ([1, 2, 2, 3].toSet()).hasAny([]))))",
+   "problem": "C=DENY, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "((request.method <= (resource.data.b ? '\\ude00' : 'b')) || (1 / 0 == 0))",
+   "problem": "C=ALLOW, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "('\\ud83d' <= '🔥')",
+   "problem": "C=ALLOW, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "('\\ud83d' in {'a': 1, 'c': 3})",
+   "problem": "C=DENY, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "('a\\ud83db' in {'a': {'b': 5}, 'x': '🔥'})",
+   "problem": "C=DENY, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "('日本語' < 'a\\ud83db')",
+   "problem": "C=DENY, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "((('a\\ud83db').toUtf8()).toBase64()).matches('[A-Za-z]+')",
+   "problem": "C=DENY, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "(('🔥a')[0:1] in resource.data)",
+   "problem": "C=DENY, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "debug((hashing.crc32c('a\\ud83db') > hashing.sha256('0')))",
+   "problem": "C=ALLOW, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "('\\ude00' in {'a': 1, 'b': 2})",
+   "problem": "C=DENY, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "('\\ude00' in {'a': {'b': 5}, 'x': '🔥'})",
+   "problem": "C=DENY, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  },
+  {
+   "expr": "(hashing.sha256('abc') <= ('\\ude00').toUtf8())",
+   "problem": "C=ALLOW, ref=SOFT_ERR",
+   "why": "lone-surrogate-emulator-ufffd"
+  }
+ ]
+}

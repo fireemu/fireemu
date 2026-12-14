@@ -2425,6 +2425,36 @@ static bool cel_cmp_numbers(const femu_cel_val_t *a, const femu_cel_val_t *b, in
   return true;
 }
 
+static int cel_map_diff_key_class(const femu_cel_val_t *lm,
+                                  const femu_cel_val_t *rm,
+                                  femu_slice_t key) {
+  const femu_cel_val_t *lv = cel_map_lookup(lm, key);
+  const femu_cel_val_t *rv = cel_map_lookup(rm, key);
+  if (lv == NULL && rv == NULL) return 0;
+  if (rv == NULL) return 1;
+  if (lv == NULL) return 2;
+  return cel_values_equal(lv, rv) ? 4 : 3;
+}
+
+static bool cel_map_diff_equal(const femu_cel_val_t *a, const femu_cel_val_t *b) {
+  const femu_cel_val_t *maps[4] = {
+      a->u.diff_v.lhs_map,
+      a->u.diff_v.rhs_map,
+      b->u.diff_v.lhs_map,
+      b->u.diff_v.rhs_map,
+  };
+  for (size_t m = 0U; m < 4U; m++) {
+    for (size_t i = 0U; i < maps[m]->u.map_v.count; i++) {
+      femu_slice_t key = maps[m]->u.map_v.entries[i].key;
+      if (cel_map_diff_key_class(maps[0], maps[1], key) !=
+          cel_map_diff_key_class(maps[2], maps[3], key)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 /* Container element equality (`eval.rs:5562`: `[1] == [1.0]` is `false`) */
 static bool cel_strict_equal(const femu_cel_val_t *a, const femu_cel_val_t *b) {
   if (a->kind != b->kind) return false;
@@ -2467,6 +2497,8 @@ static bool cel_strict_equal(const femu_cel_val_t *a, const femu_cel_val_t *b) {
         if (other == NULL || !cel_strict_equal(a->u.map_v.entries[i].val, other)) return false;
       }
       return true;
+    case FEMU_CEL_VAL_MAP_DIFF:
+      return cel_map_diff_equal(a, b);
     default:
       return false;
   }
@@ -2701,6 +2733,17 @@ static size_t cel_format_float(double f, char out[CEL_FLOAT_TEXT_CAP]) {
     /* Unreachable for a finite double; answer a well-formed zero rather than read past */
     out[0] = '0';
     return 1U;
+  }
+  /* Rust `f64::to_string` rounds exact halfway ties away from zero, whereas `snprintf` rounds
+   * ties-to-even. For `p = -k > 0` fractional digits, a binary fraction scaled by 10^p is a
+   * half-integer iff scaling by 2^p gives a half-integer (ending in 2.5 or 7.5); only 2.5
+   * differs between ties-to-even (2) and ties-away-from-zero (3) (same theorem as femu_json.c). */
+  int k = (exp10 + 1) - (int)digit_count;
+  if (k < 0 && -k <= 1074 && digits[digit_count - 1U] == '2') {
+    double whole = 0.0;
+    if (modf(ldexp(fabs(f), -k), &whole) == 0.5) {
+      digits[digit_count - 1U] = '3';
+    }
   }
 
   size_t pos = 0U;
@@ -3348,10 +3391,53 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       return make_str_val(femu_slice_from_bytes(dst, s.len));
     }
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("trim"))) {
+      /* Match Rust `str::trim()` (Unicode `White_Space`, `eval.rs:5967`). */
       size_t lo = 0U;
-      size_t hi = s.len;
-      while (lo < hi && (s.ptr[lo] == ' ' || s.ptr[lo] == '\t' || s.ptr[lo] == '\n' || s.ptr[lo] == '\r')) lo++;
-      while (hi > lo && (s.ptr[hi - 1U] == ' ' || s.ptr[hi - 1U] == '\t' || s.ptr[hi - 1U] == '\n' || s.ptr[hi - 1U] == '\r')) hi--;
+      size_t hi = 0U;
+      bool seen_non_ws = false;
+      size_t at = 0U;
+      while (at < s.len) {
+        size_t w = cel_text_step(s, at);
+        if (w == 0U) {
+          if (!seen_non_ws) {
+            lo = at;
+            seen_non_ws = true;
+          }
+          hi = s.len;
+          break;
+        }
+        uint32_t cp = 0U;
+        if (w == 1U) {
+          cp = s.ptr[at];
+        } else if (w == 2U) {
+          cp = ((uint32_t)(s.ptr[at] & 0x1FU) << 6U) | (uint32_t)(s.ptr[at + 1U] & 0x3FU);
+        } else if (w == 3U) {
+          cp = ((uint32_t)(s.ptr[at] & 0x0FU) << 12U) |
+               ((uint32_t)(s.ptr[at + 1U] & 0x3FU) << 6U) |
+               (uint32_t)(s.ptr[at + 2U] & 0x3FU);
+        } else {
+          cp = ((uint32_t)(s.ptr[at] & 0x07U) << 18U) |
+               ((uint32_t)(s.ptr[at + 1U] & 0x3FU) << 12U) |
+               ((uint32_t)(s.ptr[at + 2U] & 0x3FU) << 6U) |
+               (uint32_t)(s.ptr[at + 3U] & 0x3FU);
+        }
+        bool is_ws = (cp >= 0x0009U && cp <= 0x000DU) || cp == 0x0020U || cp == 0x0085U ||
+                     cp == 0x00A0U || cp == 0x1680U || (cp >= 0x2000U && cp <= 0x200AU) ||
+                     cp == 0x2028U || cp == 0x2029U || cp == 0x202FU || cp == 0x205FU ||
+                     cp == 0x3000U;
+        if (!is_ws) {
+          if (!seen_non_ws) {
+            lo = at;
+            seen_non_ws = true;
+          }
+          hi = at + w;
+        }
+        at += w;
+      }
+      if (!seen_non_ws) {
+        lo = 0U;
+        hi = 0U;
+      }
       return make_str_val(femu_slice_from_bytes(s.ptr + lo, hi - lo));
     }
     if (argc == 0U && femu_slice_eq(mname, femu_slice_from_cstr("toUtf8"))) {
@@ -3514,33 +3600,35 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       const femu_cel_val_t *b_items = args[0].u.list_v.items;
       size_t b_cnt = args[0].u.list_v.count;
 
-      if (femu_slice_eq(mname, femu_slice_from_cstr("hasAll"))) {
-        for (size_t j = 0U; j < b_cnt; j++) {
-          bool hit = false;
-          for (size_t i = 0U; i < a_cnt; i++) {
-            if (cel_values_equal(&a_items[i], &b_items[j])) { hit = true; break; }
-          }
-          if (!hit) return make_bool_val(false);
-        }
-        return make_bool_val(true);
-      }
-      if (femu_slice_eq(mname, femu_slice_from_cstr("hasAny"))) {
-        for (size_t j = 0U; j < b_cnt; j++) {
-          for (size_t i = 0U; i < a_cnt; i++) {
-            if (cel_values_equal(&a_items[i], &b_items[j])) return make_bool_val(true);
-          }
-        }
-        return make_bool_val(false);
-      }
-      if (femu_slice_eq(mname, femu_slice_from_cstr("hasOnly"))) {
-        for (size_t i = 0U; i < a_cnt; i++) {
-          bool hit = false;
+      if (is_set || args[0].kind == FEMU_CEL_VAL_LIST) {
+        if (femu_slice_eq(mname, femu_slice_from_cstr("hasAll"))) {
           for (size_t j = 0U; j < b_cnt; j++) {
-            if (cel_values_equal(&a_items[i], &b_items[j])) { hit = true; break; }
+            bool hit = false;
+            for (size_t i = 0U; i < a_cnt; i++) {
+              if (cel_values_equal(&a_items[i], &b_items[j])) { hit = true; break; }
+            }
+            if (!hit) return make_bool_val(false);
           }
-          if (!hit) return make_bool_val(false);
+          return make_bool_val(true);
         }
-        return make_bool_val(true);
+        if (femu_slice_eq(mname, femu_slice_from_cstr("hasAny"))) {
+          for (size_t j = 0U; j < b_cnt; j++) {
+            for (size_t i = 0U; i < a_cnt; i++) {
+              if (cel_values_equal(&a_items[i], &b_items[j])) return make_bool_val(true);
+            }
+          }
+          return make_bool_val(false);
+        }
+        if (femu_slice_eq(mname, femu_slice_from_cstr("hasOnly"))) {
+          for (size_t i = 0U; i < a_cnt; i++) {
+            bool hit = false;
+            for (size_t j = 0U; j < b_cnt; j++) {
+              if (cel_values_equal(&a_items[i], &b_items[j])) { hit = true; break; }
+            }
+            if (!hit) return make_bool_val(false);
+          }
+          return make_bool_val(true);
+        }
       }
       if (is_set && args[0].kind == FEMU_CEL_VAL_SET) {
         if (femu_slice_eq(mname, femu_slice_from_cstr("intersection"))) {
@@ -3658,7 +3746,6 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
         return found != NULL ? *found : args[1];
       }
       if (args[0].kind == FEMU_CEL_VAL_LIST) {
-        if (args[0].u.list_v.count == 0U) return make_soft_err();
         const femu_cel_val_t *cur = recv;
         for (size_t i = 0U; i < args[0].u.list_v.count; i++) {
           if (args[0].u.list_v.items[i].kind != FEMU_CEL_VAL_STRING) return make_soft_err();
@@ -3785,14 +3872,31 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     uint32_t mo = 0, dy = 0, hr = 0, mn = 0, sc = 0, ns = 0;
     split_timestamp_utc(recv->u.time_ns, &yr, &mo, &dy, &hr, &mn, &sc, &ns, &secs, &days);
     if (femu_slice_eq(mname, femu_slice_from_cstr("toMillis"))) {
-      return make_int_val(secs * 1000LL + (int64_t)(ns / 1000000U));
+      __int128 raw = femu_i128_to_native(recv->u.time_ns);
+      __int128 q = raw / 1000000;
+      __int128 r = raw % 1000000;
+      if (r < 0) q -= 1;
+      if (q > (__int128)INT64_MAX || q < (__int128)INT64_MIN) {
+        return make_int_val(INT64_MAX);
+      }
+      return make_int_val((int64_t)q);
     }
     if (femu_slice_eq(mname, femu_slice_from_cstr("year"))) return make_int_val(yr);
     if (femu_slice_eq(mname, femu_slice_from_cstr("month"))) return make_int_val((int64_t)mo);
     if (femu_slice_eq(mname, femu_slice_from_cstr("day"))) return make_int_val((int64_t)dy);
     if (femu_slice_eq(mname, femu_slice_from_cstr("hours"))) return make_int_val((int64_t)hr);
     if (femu_slice_eq(mname, femu_slice_from_cstr("minutes"))) return make_int_val((int64_t)mn);
-    if (femu_slice_eq(mname, femu_slice_from_cstr("seconds"))) return make_int_val((int64_t)sc);
+    if (femu_slice_eq(mname, femu_slice_from_cstr("seconds"))) {
+      /* Unix epoch seconds (`eval.rs:6293`), not second-of-minute */
+      __int128 raw = femu_i128_to_native(recv->u.time_ns);
+      __int128 q = raw / 1000000000;
+      __int128 r = raw % 1000000000;
+      if (r < 0) q -= 1;
+      if (q > (__int128)INT64_MAX || q < (__int128)INT64_MIN) {
+        return make_int_val(INT64_MAX);
+      }
+      return make_int_val((int64_t)q);
+    }
     if (femu_slice_eq(mname, femu_slice_from_cstr("nanos"))) return make_int_val((int64_t)ns);
     if (femu_slice_eq(mname, femu_slice_from_cstr("dayOfWeek"))) {
       /* ISO 8601: Monday=1 .. Sunday=7 (`1970-01-01` was Thursday=4) */
@@ -3855,16 +3959,19 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     }
     if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("distance")) &&
         args[0].kind == FEMU_CEL_VAL_LATLNG) {
+      #pragma STDC FP_CONTRACT OFF
       /* Haversine distance in metres on a sphere of radius 6 371 000 m (`eval.rs:6979`) */
       const double k_rad_per_deg = 3.14159265358979323846 / 180.0;
       double lat1 = recv->u.latlng_v.latitude;
       double lat2 = args[0].u.latlng_v.latitude;
-      double half_dlat = (lat2 - lat1) * k_rad_per_deg / 2.0;
+      double p1 = lat1 * k_rad_per_deg;
+      double p2 = lat2 * k_rad_per_deg;
+      double half_dlat = ((lat2 - lat1) * k_rad_per_deg) / 2.0;
       double half_dlng =
-          (args[0].u.latlng_v.longitude - recv->u.latlng_v.longitude) * k_rad_per_deg / 2.0;
-      double a = sin(half_dlat) * sin(half_dlat) +
-                 cos(lat1 * k_rad_per_deg) * cos(lat2 * k_rad_per_deg) * sin(half_dlng) *
-                     sin(half_dlng);
+          ((args[0].u.latlng_v.longitude - recv->u.latlng_v.longitude) * k_rad_per_deg) / 2.0;
+      double s_dlat = sin(half_dlat);
+      double s_dlng = sin(half_dlng);
+      double a = (s_dlat * s_dlat) + (cos(p1) * cos(p2)) * (s_dlng * s_dlng);
       return make_float_val(2.0 * 6371000.0 * asin(sqrt(a)));
     }
     return make_soft_err();
@@ -4308,14 +4415,6 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
                                          : make_soft_err();
         } else if (v.kind == FEMU_CEL_VAL_FLOAT) {
           vm->vstack[vm->vsp - 1U] = make_float_val(-v.u.float_v);
-        } else if (v.kind == FEMU_CEL_VAL_DURATION) {
-          femu_i128_t neg;
-          if (femu_i128_checked_sub(femu_i128_zero(), v.u.time_ns, &neg)) {
-            v.u.time_ns = neg;
-            vm->vstack[vm->vsp - 1U] = v;
-          } else {
-            vm->vstack[vm->vsp - 1U] = make_soft_err();
-          }
         } else {
           vm->vstack[vm->vsp - 1U] = make_soft_err();
         }

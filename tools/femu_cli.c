@@ -2699,6 +2699,138 @@ int main(int argc, char **argv) {
     femu_arena_destroy(&arena);
     return 0;
   }
+  if (argc >= 2 && strcmp(argv[1], "diff-cel-fuzz") == 0) {
+    /* Evaluate one Security Rules CEL expression per input line inside a fixed Firestore v2
+     * allow condition and emit one verdict line (`COMPILE_ERR`, `ALLOW`, `DENY`, `SOFT_ERR`,
+     * `HARD_ERR`, or `EVAL_ERR`) for differential fuzzing against `fireemu_core_rules`. */
+    static const char k_prefix[] =
+        "rules_version = '2';\n"
+        "service cloud.firestore {\n"
+        "  match /databases/{db}/documents/items/{id} {\n"
+        "    allow get: if (";
+    static const char k_suffix[] =
+        ");\n"
+        "  }\n"
+        "}\n";
+    static const char k_doc_json[] =
+        "{\"mapValue\":{\"fields\":{"
+        "\"i\":{\"integerValue\":\"7\"},"
+        "\"f\":{\"doubleValue\":2.5},"
+        "\"s\":{\"stringValue\":\"Hello\xF0\x9F\x94\xA5World\"},"
+        "\"b\":{\"booleanValue\":true},"
+        "\"n\":{\"nullValue\":null},"
+        "\"bs\":{\"bytesValue\":\"YWJj\"},"
+        "\"arr\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"},{\"integerValue\":\"2\"},{\"integerValue\":\"3\"}]}},"
+        "\"obj\":{\"mapValue\":{\"fields\":{\"a\":{\"integerValue\":\"1\"},\"b\":{\"stringValue\":\"two\"}}}}"
+        "}}}";
+
+    femu_arena_t res_arena;
+    femu_arena_t eval_arena;
+    if (!femu_arena_init(&res_arena, 65536U)) return 1;
+    if (!femu_arena_init(&eval_arena, 262144U)) {
+      femu_arena_destroy(&res_arena);
+      return 1;
+    }
+
+    femu_slice_t segs[5] = {
+        femu_slice_from_cstr("databases"),
+        femu_slice_from_cstr("(default)"),
+        femu_slice_from_cstr("documents"),
+        femu_slice_from_cstr("items"),
+        femu_slice_from_cstr("doc1"),
+    };
+    femu_cel_val_t res_cel;
+    femu_json_val_t jv;
+    femu_value_t fv;
+    if (femu_json_parse(femu_slice_from_cstr(k_doc_json), &res_arena, &jv) != FEMU_JSON_OK ||
+        !femu_fs_json_to_value(&jv, &res_arena, &fv) ||
+        !femu_cel_make_firestore_resource(femu_slice_from_cstr("(default)"),
+                                          femu_slice_from_cstr("items/doc1"),
+                                          &fv,
+                                          &res_arena,
+                                          &res_cel)) {
+      femu_arena_destroy(&eval_arena);
+      femu_arena_destroy(&res_arena);
+      return 1;
+    }
+
+    femu_cel_eval_req_t er;
+    memset(&er, 0, sizeof(er));
+    er.service = FEMU_CEL_SERVICE_FIRESTORE;
+    er.method = FEMU_CEL_METHOD_GET;
+    er.path_segs = segs;
+    er.path_seg_count = 5U;
+    er.request_time = femu_i128_from_sec_nanos(1788004860LL, 0U);
+    er.auth.present = true;
+    er.auth.uid = femu_slice_from_cstr("alice");
+    er.has_existing_resource = true;
+    er.existing_resource = &res_cel;
+    er.include_request_resource = false;
+    er.has_request_resource = false;
+    er.request_resource = NULL;
+
+    const size_t prefix_len = sizeof(k_prefix) - 1U;
+    const size_t suffix_len = sizeof(k_suffix) - 1U;
+    char *line = NULL;
+    size_t line_cap = 0U;
+    char *src_buf = NULL;
+    size_t src_cap = 0U;
+    ssize_t nread;
+    while ((nread = getline(&line, &line_cap, stdin)) > 0) {
+      size_t len = (size_t)nread;
+      while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) len--;
+      if (len == 0U) continue;
+
+      size_t need = prefix_len + len + suffix_len;
+      if (need > src_cap) {
+        size_t new_cap = need + 256U;
+        char *grown = (char *)realloc(src_buf, new_cap);
+        if (grown == NULL) {
+          free(src_buf);
+          free(line);
+          femu_arena_destroy(&eval_arena);
+          femu_arena_destroy(&res_arena);
+          return 1;
+        }
+        src_buf = grown;
+        src_cap = new_cap;
+      }
+      memcpy(src_buf, k_prefix, prefix_len);
+      memcpy(src_buf + prefix_len, line, len);
+      memcpy(src_buf + prefix_len + len, k_suffix, suffix_len);
+
+      femu_cel_ruleset_t *rules = NULL;
+      femu_cel_err_t ce = femu_cel_compile(
+          femu_slice_from_bytes((const uint8_t *)src_buf, need), &rules, NULL, NULL);
+      if (ce != FEMU_CEL_OK) {
+        puts("COMPILE_ERR");
+        continue;
+      }
+
+      femu_arena_reset_state(&eval_arena);
+      femu_cel_eval_res_t eres;
+      femu_cel_err_t ee = femu_cel_evaluate(rules, &er, &eval_arena, &eres);
+      femu_cel_destroy(rules);
+      if (ee != FEMU_CEL_OK) {
+        puts("EVAL_ERR");
+      } else if (eres.decision == FEMU_CEL_DECISION_ALLOW) {
+        puts("ALLOW");
+      } else if (eres.decision == FEMU_CEL_DECISION_DENY) {
+        puts("DENY");
+      } else if (eres.decision == FEMU_CEL_DECISION_SOFT_ERROR) {
+        puts("SOFT_ERR");
+      } else if (eres.decision == FEMU_CEL_DECISION_HARD_ERROR) {
+        puts("HARD_ERR");
+      } else {
+        puts("EVAL_ERR");
+      }
+    }
+    free(src_buf);
+    free(line);
+    femu_arena_destroy(&eval_arena);
+    femu_arena_destroy(&res_arena);
+    return 0;
+  }
   if (argc >= 2 && strcmp(argv[1], "diff-m5") == 0) {
     /* Execute scripted Firestore REST requests (`METHOD\tPATH\tHEX_BODY`) at `t = 1788004860s`
      * and print `HTTP_STATUS\tHEX_RESP_BODY` so `diff-oracle` cross-checks `FieldTransform`s,

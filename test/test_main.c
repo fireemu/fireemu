@@ -4902,6 +4902,51 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
   femu_arena_destroy(&arena);
 }
 
+static FEMU_TEST_NOINLINE void test_cel_diff_fuzz_regressions(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+
+  static const cel_probe_claim_t kClaims[] = {
+      /* 1. `timestamp.seconds()` returns Unix epoch seconds (Euclidean div by 1e9), not second-of-minute. */
+      {"timestamp.date(2024, 2, 29).seconds() == 1709164800", CEL_T},
+      {"timestamp.value(-1).seconds() == -1", CEL_T},
+      {"timestamp.value(-1).nanos() == 999000000", CEL_T},
+      {"timestamp.value(0).seconds() == 0", CEL_T},
+      {"request.time.seconds() == 1788004860", CEL_T},
+      {"(timestamp.value(9223372036854775807) + duration.value(1, 'w')).toMillis() == 9223372036854775807", CEL_T},
+      /* 2. `map.get([], default)` walks zero steps and returns the receiver map itself. */
+      {"{'a': 1}.get([], 9) == {'a': 1}", CEL_T},
+      {"{}.get([], 9) == {}", CEL_T},
+      /* 3. `list.hasAll/hasAny/hasOnly` accept only a list; `set.hasAll/hasAny/hasOnly` accept list or set. */
+      {"[1, 2, 3].hasAll([1, 2].toSet())", CEL_E},
+      {"[].hasAny([].toSet())", CEL_E},
+      {"['a'].hasOnly(['a'].toSet())", CEL_E},
+      {"[1, 2, 3].toSet().hasAll([1, 2].toSet())", CEL_T},
+      {"[1, 2, 3].toSet().hasAny([2])", CEL_T},
+      {"[1, 2].toSet().hasOnly([1, 2, 3].toSet())", CEL_T},
+      /* 4. `latlng.distance()` matches Rust IEEE-754 unfused haversine bit-for-bit. */
+      {"string(latlng.value(0.0, 0.0).distance(latlng.value(90.0, 180.0))) == '10007543.398010284'", CEL_T},
+      {"string(latlng.value(0.0, 0.0).distance(latlng.value(-90.0, -180.0))) == '10007543.398010284'", CEL_T},
+      /* 5. `string.trim()` strips all Unicode White_Space (matching Rust `str::trim`). */
+      {"'\\u00a0abc\\u3000'.trim() == 'abc'", CEL_T},
+      {"'\\x0babc\\x0c'.trim() == 'abc'", CEL_T},
+      {"'\\u0085\\u2000\\u2028\\u2029\\u202f\\u205f'.trim() == ''", CEL_T},
+      /* 6. `MapDiff == MapDiff` compares added/removed/changed/unchanged key sets. */
+      {"{'a': 1}.diff({'a': 2}) == {'a': 1}.diff({'a': 3})", CEL_T},
+      {"{'a': 1}.diff({'a': 2}) == {'a': 1}.diff({'a': 1})", CEL_F},
+      {"{'a': 1}.diff({'b': 2}) == {'b': 2}.diff({'a': 1})", CEL_F},
+      /* 7. `string(float)` rounds exact halfway ties away from zero like Rust `f64::to_string`. */
+      {"string(0.1 * 9007199254740992) == '900719925474099.3'", CEL_T},
+      {"string(-0.1 * 9007199254740992) == '-900719925474099.3'", CEL_T},
+      /* 8. Unary `-` applies only to int and float, not duration (`eval.rs:4481`). */
+      {"-(duration.value(1, 'w')) == duration.value(-1, 'w')", CEL_E},
+  };
+  check_cel_probe_claims(&arena, kClaims, sizeof(kClaims) / sizeof(kClaims[0]),
+                         FEMU_CEL_METHOD_GET);
+
+  femu_arena_destroy(&arena);
+}
+
 #undef CEL_T
 #undef CEL_F
 #undef CEL_E
@@ -29139,6 +29184,7 @@ void test_functions_python(void);
   X(run_pict_cel_security_rules) \
   X(test_re2_unicode_classes) \
   X(test_cel_reference_builtin_parity) \
+  X(test_cel_diff_fuzz_regressions) \
   X(run_pict_firestore_service_ops) \
   X(test_m4_e2e_auth_rules_firestore_storage_snapshots) \
   X(test_m4_mutation_boundary_edges) \
