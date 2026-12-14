@@ -380,6 +380,21 @@ fuzz-replay:
 fuzz:
 	sh scripts/run-fuzz.sh fuzz $(FUZZ_SECONDS)
 
+.PHONY: diff-proto-conformance
+diff-proto-conformance: build/femu_cli
+	@set -eu; manifest=tools/diff-oracle/Cargo.toml; \
+	ref="$${FEMU_PROTO_REFERENCE:-$$(dirname "$$(git rev-parse --path-format=absolute --git-common-dir)")/docs.local/handoff/codex-takeover/ref-0793/reference}"; \
+	if [ -d "$$ref/crates" ]; then \
+	  base=build/proto-oracle; dir=$$base/repo/tools/diff-oracle; mkdir -p "$$dir/src"; \
+	  ln -sfn "$$ref" "$$base/firebase-emulator"; \
+	  ln -sfn "$(CURDIR)/verification" "$$base/repo/verification"; \
+	  ln -sfn "$(CURDIR)/test" "$$base/repo/test"; \
+	  ln -sf "$(CURDIR)"/tools/diff-oracle/src/*.rs "$$dir/src/"; \
+	  cp tools/diff-oracle/Cargo.toml tools/diff-oracle/Cargo.lock "$$dir/"; manifest="$$dir/Cargo.toml"; \
+	  export CARGO_TARGET_DIR="$(CURDIR)/$$base/target"; \
+	fi; \
+	cargo run -j8 --release --manifest-path "$$manifest" -- proto-conformance ./build/femu_cli $(PROTO_ARGS)
+
 diff-test: build/femu_cli
 	sh scripts/run-diff-test.sh
 
