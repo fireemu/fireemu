@@ -14,7 +14,7 @@ A text message is checked as UTF-8 when it is complete (RFC 6455 8.1 allows fail
 Every case, and seeded mutations of them (bit flips, truncation, splices), must also give the same events as the
 reference. The handshake key is checked against RFC 6455's example and Python's hashlib.
 
-usage: compare_ws.py [--mutants N] [--seed S]
+usage: compare_ws.py [--mutants N] [--seed S] [--oracle PATH]
 """
 import argparse
 import base64
@@ -205,10 +205,13 @@ def run_both(all_cases, tmp):
 
 
 def main():
+    global ORACLE
     ap = argparse.ArgumentParser()
     ap.add_argument("--mutants", type=int, default=20000)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--oracle", help="the conformance-oracle executable (default: this tree's build)")
     args = ap.parse_args()
+    ORACLE = args.oracle or ORACLE
     rng = random.Random(args.seed)
     base = cases()
     all_cases = base + mutants(rng, base, args.mutants)
