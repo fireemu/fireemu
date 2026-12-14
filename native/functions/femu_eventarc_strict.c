@@ -1473,7 +1473,13 @@ static void handle_create_channel(const femu_ea_strict_input_t *input, const fem
     return;
   }
   char op_name[512];
-  if (!femu_ea_channels_create(world->channels, name, world->now_ns, op_name, sizeof(op_name))) {
+  femu_ea_change_t created = femu_ea_channels_create(world->channels, name, world->now_ns, op_name, sizeof(op_name));
+  if (created == FEMU_EA_CHANGE_FAILED) {
+    /* Memory or the random source failed; the reference cannot answer here at all, so this is not a 409. */
+    femu_ea_strict_failure(500U, "INTERNAL", "internal error", out);
+    return;
+  }
+  if (created == FEMU_EA_CHANGE_CONFLICT) {
     error_already_exists(out, name);
     return;
   }
@@ -1577,7 +1583,13 @@ void femu_ea_strict_evaluate(const femu_ea_strict_input_t *input, const femu_ea_
         return;
       }
       char op_name[512];
-      if (!femu_ea_channels_delete(world->channels, name, world->now_ns, op_name, sizeof(op_name))) {
+      femu_ea_change_t deleted =
+          femu_ea_channels_delete(world->channels, name, world->now_ns, op_name, sizeof(op_name));
+      if (deleted == FEMU_EA_CHANGE_FAILED) {
+        femu_ea_strict_failure(500U, "INTERNAL", "internal error", out);
+        return;
+      }
+      if (deleted == FEMU_EA_CHANGE_CONFLICT) {
         error_resource_not_found(out, name);
         return;
       }

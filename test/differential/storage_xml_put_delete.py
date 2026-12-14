@@ -1,0 +1,169 @@
+"""Compare the XML API's object upload and delete (PUT and DELETE /{bucket}/{name}) with Rust in both profiles.
+
+The emulator profile takes them unsigned; strict holds them to a V4 signed URL. The cases cover the signed-header
+list (missing, empty entry, a header it names that is absent, spellings and repeats), the content-length range header
+(in range, outside, unreadable, unsigned), the expiry parameters, conflicting repeats, the Content-Type that becomes the
+object's, object and bucket names, and a delete with and without credentials, of a present and a missing object.
+
+usage: storage_xml_put_delete.py NATIVE_CLI REFERENCE_CLI
+"""
+
+import http.client
+import json
+from pathlib import Path
+import re
+import sys
+import urllib.parse
+
+from storage_max_object_bytes import BUCKET
+from storage_metadata_blank import observe
+
+NAME = "xml/obj.txt"
+FUTURE_DATE = "20991231T000000Z"
+PAST_DATE = "20000101T000000Z"
+
+
+def signed(date=FUTURE_DATE, expires="900", headers="host", extra=""):
+    q = (f"X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=sa%40p.iam.gserviceaccount.com%2F20991231%2Fauto"
+         f"%2Fstorage%2Fgoog4_request&X-Goog-Date={date}&X-Goog-Expires={expires}")
+    if headers is not None:
+        q += f"&X-Goog-SignedHeaders={urllib.parse.quote(headers, safe='')}"
+    return q + "&X-Goog-Signature=abcdef" + extra
+
+
+CASES = [
+    # (label, method, name, query, headers, body, auth)
+    ("put-unsigned", "PUT", NAME, "", {}, b"hello", False),
+    ("put-unsigned-bearer", "PUT", NAME, "", {}, b"hello", True),
+    ("put-content-type", "PUT", NAME, "", {"Content-Type": "text/x-put"}, b"hello", False),
+    ("put-tab-type", "PUT", NAME, "", {"Content-Type": "text/a\tb"}, b"hello", False),
+    ("put-long-type", "PUT", NAME, "", {"Content-Type": "t/" + "x" * 300}, b"hello", False),
+    ("put-empty", "PUT", NAME, "", {}, b"", False),
+    ("put-signed", "PUT", NAME, signed(), {}, b"hello", False),
+    ("put-signed-names-type", "PUT", NAME, signed(headers="content-type;host"), {"Content-Type": "text/y"}, b"x", False),
+    ("put-signed-missing-header", "PUT", NAME, signed(headers="host;x-goog-meta-a"), {}, b"x", False),
+    ("put-signed-empty-entry", "PUT", NAME, signed(headers="host;"), {}, b"x", False),
+    ("put-signed-no-list", "PUT", NAME, signed(headers=None), {}, b"x", False),
+    ("put-lower-list", "PUT", NAME, "x-goog-signedheaders=host%3Bx-goog-meta-a", {}, b"x", False),
+    ("put-list-unsigned", "PUT", NAME, "X-Goog-SignedHeaders=host%3Bx-goog-meta-a", {}, b"x", False),
+    ("put-list-repeat", "PUT", NAME, "X-Goog-SignedHeaders=x-goog-meta-a&X-Goog-SignedHeaders=host", {}, b"x", False),
+    ("put-expired", "PUT", NAME, signed(date=PAST_DATE), {}, b"x", False),
+    ("put-bad-expires", "PUT", NAME, signed(expires="abc"), {}, b"x", False),
+    ("put-conflicting", "PUT", NAME, signed(extra="&X-Goog-Date=20990101T000000Z"), {}, b"x", False),
+    ("put-repeat-same", "PUT", NAME, signed(extra=f"&X-Goog-Date={FUTURE_DATE}"), {}, b"x", False),
+    ("put-range-in", "PUT", NAME, "", {"x-goog-content-length-range": "0,10"}, b"hello", False),
+    ("put-range-over", "PUT", NAME, "", {"x-goog-content-length-range": "0,3"}, b"hello", False),
+    ("put-range-under", "PUT", NAME, "", {"x-goog-content-length-range": "9,10"}, b"hello", False),
+    ("put-range-bad", "PUT", NAME, "", {"x-goog-content-length-range": "a,b"}, b"hello", False),
+    ("put-range-signed-unnamed", "PUT", NAME, signed(), {"x-goog-content-length-range": "0,10"}, b"hello", False),
+    ("put-range-signed-named", "PUT", NAME, signed(headers="host;x-goog-content-length-range"),
+     {"x-goog-content-length-range": "0,10"}, b"hello", False),
+    ("put-bad-name", "PUT", "a%0Ab", "", {}, b"x", False),
+    ("put-long-name", "PUT", "k" * 1025, "", {}, b"x", False),
+    ("put-upper-bucket", "PUT", NAME, "", {}, b"x", False, "UPPER-bucket"),
+    ("delete-missing", "DELETE", "xml/none.txt", "", {}, b"", True),
+    ("delete-unsigned-anon", "DELETE", NAME, "", {}, b"", False),
+    ("delete-bearer", "DELETE", NAME, "", {}, b"", True),
+    ("delete-client-marker", "DELETE", NAME, "", {"x-goog-api-client": "gl-go/1"}, b"", False),
+    ("delete-signed", "DELETE", NAME, signed(), {}, b"", False),
+    ("delete-expired", "DELETE", NAME, signed(date=PAST_DATE), {}, b"", False),
+    ("delete-conflicting", "DELETE", NAME, signed(extra="&X-Goog-Date=20990101T000000Z"), {}, b"", True),
+    ("delete-bad-name", "DELETE", "a%0Ab", "", {}, b"", True),
+]
+# Paths the JSON API's router reserves (`fallback_route`: a PUT or DELETE under `internal`, `v0`, `storage/v1` or
+# `upload/storage/v1`, judged on the path as sent with its leading slashes trimmed) and spellings around them.
+RULES = b'{"rules":{"files":[{"name":"s.rules","content":"service firebase.storage { match /b/{b}/o { match /{p=**} { allow read; } } }"}]}}'
+for raw in ("/internal/setRule%73", "/internal/setRules/", "//internal/setRules", "/%69nternal/setRules",
+            "/internal//setRules", "///internal/setRules//", "/v0/b/x", "/storage/v1/b/x", "/%73torage/v1/b/x",
+            "/upload/storage/v1/b/x/o", "/download/storage/v1/b/x/o/y", "/internal", "/b/x/o"):
+    for method in ("PUT", "DELETE"):
+        CASES.append((f"raw-{method}-{raw}", method, raw, "", {"Content-Type": "application/json"}, RULES, True))
+
+
+def send(host, method, path, body=b"", headers=None):
+    conn = http.client.HTTPConnection(host, timeout=5)
+    try:
+        conn.putrequest(method, path, skip_accept_encoding=True)
+        for name, value in (headers or {}).items():
+            conn.putheader(name, value)
+        conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        r = conn.getresponse()
+        return r.status, dict((k.lower(), v) for k, v in r.getheaders()), r.read()
+    finally:
+        conn.close()
+
+
+SHOWN = ("content-type", "etag", "x-goog-hash", "x-goog-stored-content-encoding", "x-goog-stored-content-length",
+         "content-length")
+
+
+def normalized(body):
+    text = body.decode("utf-8", "replace")
+    return re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+Z", "<time>", text)
+
+
+def stored(host, name):
+    status, _, body = send(host, "GET", f"/storage/v1/b/{BUCKET}/o/{urllib.parse.quote(name, safe='')}", b"",
+                           {"Authorization": "Bearer owner"})
+    if status != 200:
+        return status
+    doc = json.loads(body)
+    return {k: doc.get(k) for k in ("contentType", "size", "md5Hash", "crc32c", "metadata")}
+
+
+def exercise(host, index, case):
+    label, method, name, query, headers, body, auth = case[:7]
+    bucket = case[7] if len(case) > 7 else BUCKET
+    # Each case starts from the same object: present for a delete, absent for an upload.
+    send(host, "DELETE", f"/storage/v1/b/{BUCKET}/o/{urllib.parse.quote(NAME, safe='')}", b"",
+         {"Authorization": "Bearer owner"})
+    if method == "DELETE" and name == NAME:
+        send(host, "POST", f"/upload/storage/v1/b/{BUCKET}/o?uploadType=media&name={urllib.parse.quote(NAME)}", b"x",
+             {"Authorization": "Bearer owner"})
+    hdrs = dict(headers)
+    if auth:
+        hdrs["Authorization"] = "Bearer owner"
+    path = (name if label.startswith("raw-") else f"/{bucket}/{name}") + (f"?{query}" if query else "")
+    status, response_headers, response_body = send(host, method, path, body, hdrs)
+    shown = {k: response_headers.get(k) for k in SHOWN}
+    if "x-goog-generation" in response_headers:
+        shown["x-goog-generation"] = "present"
+    decoded = NAME if label.startswith("raw-") else urllib.parse.unquote(name)
+    return label, (status, shown, normalized(response_body)), stored(host, decoded if "\n" not in decoded else NAME)
+
+
+# Known differences, each with its issue: a pin that stops differing fails the comparison so it is removed.
+KNOWN = {
+    # docs.local/issues/open/2026-12-14-storage-raw-route-keywords.md: the strict bucket DELETE is recognised on the
+    # decoded path, the reference's on the path as sent.
+    ("strict", "raw-DELETE-/%73torage/v1/b/x"),
+    # Same issue: the strict refusal of an invalid bucket on the upload path spells the charset in upper case.
+    ("strict", "raw-PUT-/upload/storage/v1/b/x/o"),
+    ("strict", "raw-DELETE-/upload/storage/v1/b/x/o"),
+}
+
+
+def main():
+    native, rust = [Path(arg).resolve() for arg in sys.argv[1:3]]
+    differences, total = [], 0
+    for profile in ("emulator", "strict"):
+        expected = observe(rust, True, profile, CASES, exercise)
+        actual = observe(native, False, profile, CASES, exercise)
+        total += len(CASES)
+        for left, right in zip(expected, actual):
+            pinned = (profile, left[0]) in KNOWN
+            if (left != right) != pinned:
+                differences.append((profile, left, right))
+    for profile, left, right in differences[:10]:
+        if (profile, left[0]) in KNOWN:
+            print(f"{profile} {left[0]}: pinned as a known difference but now matches; remove the pin", file=sys.stderr)
+            continue
+        print(f"{profile} {left[0]}\n  reference {left[1:]}\n  server    {right[1:]}", file=sys.stderr)
+    if differences:
+        sys.exit(f"storage_xml_put_delete: {len(differences)} differences in {total} cases")
+    print(f"storage_xml_put_delete: {total - len(KNOWN)} cases matched, {len(KNOWN)} known differences")
+
+
+if __name__ == "__main__":
+    main()

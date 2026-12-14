@@ -354,19 +354,19 @@ static ea_op_t *alloc_op(femu_ea_channel_store_t *s) {
   return op;
 }
 
-bool femu_ea_channels_create(femu_ea_channel_store_t *store, const char *name, uint64_t now,
-                             char *op_name, size_t op_cap) {
+femu_ea_change_t femu_ea_channels_create(femu_ea_channel_store_t *store, const char *name, uint64_t now,
+                                         char *op_name, size_t op_cap) {
   now = settle(store, now);
-  if (find_channel(store, name) != NULL) return false;
+  if (find_channel(store, name) != NULL) return FEMU_EA_CHANGE_CONFLICT;
   if (store->channel_count == store->channel_cap) {
     size_t ncap = store->channel_cap ? store->channel_cap * 2U : 16U;
     ea_ch_record_t *nc = realloc(store->channels, ncap * sizeof(*nc));
-    if (!nc) return false;
+    if (!nc) return FEMU_EA_CHANGE_FAILED;
     store->channels = nc;
     store->channel_cap = ncap;
   }
   ea_op_t *op = alloc_op(store);
-  if (!op) return false;
+  if (!op) return FEMU_EA_CHANGE_FAILED;
 
   char parent[512];
   parent_of(name, parent);
@@ -376,7 +376,7 @@ bool femu_ea_channels_create(femu_ea_channel_store_t *store, const char *name, u
   memset(r, 0, sizeof(*r));
   if (!make_op_name(parent, now, op->name, sizeof(op->name)) || !gen_uuid(r->uid) || !gen_topic_suffix(&r->suffix)) {
     store->op_count--;
-    return false;
+    return FEMU_EA_CHANGE_FAILED;
   }
   store->channel_count++;
   snprintf(r->name, sizeof(r->name), "%s", name);
@@ -393,22 +393,22 @@ bool femu_ea_channels_create(femu_ea_channel_store_t *store, const char *name, u
   op->create_resp.update_time = op->create_resp.create_time;
 
   snprintf(op_name, op_cap, "%s", op->name);
-  return true;
+  return FEMU_EA_CHANGE_DONE;
 }
 
-bool femu_ea_channels_delete(femu_ea_channel_store_t *store, const char *name, uint64_t now,
-                             char *op_name, size_t op_cap) {
+femu_ea_change_t femu_ea_channels_delete(femu_ea_channel_store_t *store, const char *name, uint64_t now,
+                                         char *op_name, size_t op_cap) {
   now = settle(store, now);
   ea_ch_record_t *r = find_channel(store, name);
-  if (!r || r->deleting) return false;
+  if (!r || r->deleting) return FEMU_EA_CHANGE_CONFLICT;
   ea_op_t *op = alloc_op(store);
-  if (!op) return false;
+  if (!op) return FEMU_EA_CHANGE_FAILED;
 
   char parent[512];
   parent_of(name, parent);
   if (!make_op_name(parent, now, op->name, sizeof(op->name))) {
     store->op_count--;
-    return false;
+    return FEMU_EA_CHANGE_FAILED;
   }
 
   uint64_t base = now > r->ready_at ? now : r->ready_at;
@@ -438,7 +438,7 @@ bool femu_ea_channels_delete(femu_ea_channel_store_t *store, const char *name, u
   op->has_create_resp = false;
 
   snprintf(op_name, op_cap, "%s", op->name);
-  return true;
+  return FEMU_EA_CHANGE_DONE;
 }
 
 bool femu_ea_channels_operation_pretty(femu_ea_channel_store_t *store, const char *op_name, uint64_t now,

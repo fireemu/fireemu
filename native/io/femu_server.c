@@ -4533,6 +4533,12 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       }
       break;
     }
+    if (we == FEMU_WIRE_ERR_CONTROL_CHAR && c->is_storage_port) {
+      /* hyper refuses a header value holding a control character before the reference's Storage service sees the
+       * request: a 400 with no content type and no body. */
+      send_http1_slice(srv, c, 400U, "Bad Request", NULL, NULL, 0U, femu_slice_from_bytes(NULL, 0U), false);
+      break;
+    }
     if (we != FEMU_WIRE_OK) {
       send_http1_json(srv, c, 400U, "Bad Request",
                       "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", false);

@@ -72,13 +72,15 @@ bool femu_ea_position_parse(const char *token, femu_ea_position_t *out);
 femu_ea_lookup_t femu_ea_channels_lookup(femu_ea_channel_store_t *store, const char *name, uint64_t now);
 bool femu_ea_channels_declare(femu_ea_channel_store_t *store, const char *name, uint64_t now);
 
-/* Returns true if created (and fills op_name), false if channel already exists (409). */
-bool femu_ea_channels_create(femu_ea_channel_store_t *store, const char *name, uint64_t now,
-                             char *op_name, size_t op_cap);
+/* The answer of a channel create or delete: DONE (op_name filled); CONFLICT, the channel exists (create, 409) or
+ * is absent or already deleting (delete, 404); FAILED, memory or the random source failed and nothing changed. */
+typedef enum { FEMU_EA_CHANGE_DONE, FEMU_EA_CHANGE_CONFLICT, FEMU_EA_CHANGE_FAILED } femu_ea_change_t;
 
-/* Returns true if deletion started (and fills op_name), false if absent or already deleting (404). */
-bool femu_ea_channels_delete(femu_ea_channel_store_t *store, const char *name, uint64_t now,
-                             char *op_name, size_t op_cap);
+femu_ea_change_t femu_ea_channels_create(femu_ea_channel_store_t *store, const char *name, uint64_t now,
+                                         char *op_name, size_t op_cap);
+
+femu_ea_change_t femu_ea_channels_delete(femu_ea_channel_store_t *store, const char *name, uint64_t now,
+                                         char *op_name, size_t op_cap);
 
 /* Writes pretty-printed operation JSON (no trailing newline) into b. Returns false if operation not found. */
 bool femu_ea_channels_operation_pretty(femu_ea_channel_store_t *store, const char *op_name, uint64_t now,
