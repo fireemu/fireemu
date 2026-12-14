@@ -40,6 +40,7 @@
 #include "femu_tzdb_bundle.h"
 #include "femu_json.h"
 #include "femu_order_key.h"
+#include "femu_pb_groups.h"
 #include "femu_profile.h"
 #include "femu_ps_diff.h"
 #include "femu_ps_service.h"
@@ -2470,7 +2471,6 @@ int main(int argc, char **argv) {
     return cmd_diff_pb_order();
   }
   if (argc >= 2 && strcmp(argv[1], "diff-pb-conformance") == 0) {
-#include "FemuPbWire.h"
     /* The service does not export request objects. Exercise its parser, then expose the
      * length-delimited fields of the tested request shapes using the same wire reader. */
     static const char *const methods[] = {NULL, NULL, "Commit", "GetDocument", "RunQuery", "Commit", "BatchGetDocuments"};
@@ -2544,8 +2544,17 @@ int main(int argc, char **argv) {
         uint32_t status = 0;
         femu_slice_t response;
         if (!femu_services_dispatch_grpc_unary(&svc, femu_slice_from_cstr(path),
-              femu_slice_from_cstr("Bearer owner"), input, femu_i128_zero(), &arena, &status, &msg, &response)
-            || status == FEMU_GRPC_INTERNAL) {
+              femu_slice_from_cstr("Bearer owner"), input, femu_i128_zero(), &arena, &status, &msg, &response)) {
+          rc = 4;
+          break;
+        }
+        if (status == FEMU_GRPC_INTERNAL) {
+          /* Prost-style decode errors other than invalid UTF-8 (probed separately via
+           * exit status) map to wire rejection in the line protocol. */
+          if (msg && strncmp(msg, "failed to decode Protobuf message:", 34) == 0 &&
+              !strstr(msg, "invalid string value")) {
+            goto pb_rejected;
+          }
           rc = 4;
           break;
         }
@@ -2570,8 +2579,12 @@ int main(int argc, char **argv) {
       while (pos < end) {
         uint32_t field, first, next;
         uint8_t wt;
-        if (FemuPbWire_pb_read_tag(wire, end, pos, end, &field, &wt, &next)) goto pb_rejected;
+        if (femu_pb_tag(wire, end, pos, end, &field, &wt, &next)) goto pb_rejected;
         pos = next;
+        if (kind == 7 && ((field == 1 && wt != 0) || (field == 2 && wt != 0 && wt != 2) ||
+                          ((field == 3 || field == 4 || field == 6) && wt != 2))) {
+          goto pb_rejected;
+        }
         if (kind == 7 && field == 2 && (wt == 0 || wt == 2)) {
           if (!wt && pos == end) goto pb_rejected;
           uint32_t limit = end;
@@ -2591,7 +2604,7 @@ int main(int argc, char **argv) {
               last[1] = last[2] = last[5] = last[6] = (femu_slice_t){0};
             last[field] = part;
           }
-        } else if (FemuPbWire_pb_skip_payload(wire, end, wt, pos, end, &pos)) goto pb_rejected;
+        } else if (femu_pb_skip(wire, end, wt, pos, end, &pos)) goto pb_rejected;
       }
       printf("OK");
       for (unsigned f = 1; f <= 10; ++f) {

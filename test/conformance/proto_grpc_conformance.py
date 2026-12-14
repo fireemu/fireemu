@@ -70,6 +70,212 @@ def invalid_strings():
                     seen.add(target)
 
 
+def recursive_invalid_strings():
+    """Exercise 3-5 levels of recursive message nesting (Value cycles and StructuredQuery.Filter cycles)."""
+    bad = b"\xff"
+
+    def wrap(data, *tags):
+        for tag in reversed(tags):
+            data = field(tag, data)
+        return data
+
+    def map_val(key, val, prefix=b""):
+        return field(6, prefix + field(1, field(1, key) + field(2, val)))
+
+    def arr_val(val, prefix=b""):
+        return field(9, prefix + field(1, val))
+
+    def fn_arg_val(val):
+        return field(20, field(1, b"fn") + field(2, val))
+
+    def fn_opt_val(key, val):
+        return field(20, field(1, b"fn") + field(3, field(1, key) + field(2, val)))
+
+    def pipe_arg_val(val):
+        return field(21, field(1, field(1, b"st") + field(2, val)))
+
+    def pipe_opt_val(key, val):
+        return field(21, field(1, field(1, b"st") + field(3, field(1, key) + field(2, val))))
+
+    def composite(inner, prefix=b""):
+        # Filter.composite_filter (1) -> CompositeFilter.filters (2) -> Filter
+        return field(1, prefix + field(2, inner))
+
+    valid_entry = field(1, field(1, b"ok") + field(2, b"\x10\x01"))
+    valid_elem = field(1, b"\x10\x01")
+    valid_filter = field(2, field(3, field(2, field(2, b"ok"))))
+    unknown_group = bytes.fromhex("fb010801fc01")
+
+    def doc_commit(val):
+        doc = field(2, field(1, b"k") + field(2, val))
+        return "/google.firestore.v1.Firestore/Commit", field(2, field(1, doc))
+
+    def doc_update(val):
+        doc = field(2, field(1, b"k") + field(2, val))
+        return "/google.firestore.v1.Firestore/UpdateDocument", field(1, doc)
+
+    def doc_create(val):
+        doc = field(2, field(1, b"k") + field(2, val))
+        return "/google.firestore.v1.Firestore/CreateDocument", field(4, doc)
+
+    def doc_batch_write(val):
+        doc = field(2, field(1, b"k") + field(2, val))
+        return "/google.firestore.v1.Firestore/BatchWrite", field(2, field(1, doc))
+
+    def doc_write_stream(val):
+        doc = field(2, field(1, b"k") + field(2, val))
+        return "/google.firestore.v1.Firestore/Write", field(3, field(1, doc))
+
+    # 1. Value -> MapValue -> Value (depths 3, 4, 5) for string_value, reference_value,
+    #    field_reference_value, variable_reference_value, and MapValue.FieldsEntry.key.
+    for depth in (3, 4, 5):
+        v_str = field(17, bad)
+        for _ in range(depth):
+            v_str = map_val(b"m", v_str)
+        yield f"utf8-deep-Commit-MapValue-d{depth}-string", doc_commit(v_str)
+
+    v_ref = field(5, bad)
+    v_fref = field(19, bad)
+    v_vref = field(22, bad)
+    v_mkey = field(6, field(1, field(1, bad)))
+    for i in range(4):
+        pref = valid_entry if i == 1 else (unknown_group if i == 2 else b"")
+        v_ref = map_val(b"m", v_ref, pref)
+        v_fref = map_val(b"m", v_fref, pref)
+        v_vref = map_val(b"m", v_vref, pref)
+        v_mkey = map_val(b"m", v_mkey, pref)
+    yield "utf8-deep-Commit-MapValue-d4-reference", doc_commit(v_ref)
+    yield "utf8-deep-UpdateDocument-MapValue-d4-field_ref", doc_update(v_fref)
+    yield "utf8-deep-CreateDocument-MapValue-d4-var_ref", doc_create(v_vref)
+    yield "utf8-deep-BatchWrite-MapValue-d4-key", doc_batch_write(v_mkey)
+
+    # 2. Value -> ArrayValue -> Value (depths 3, 5) with leading valid elements and unknown group.
+    for depth in (3, 5):
+        v_arr = field(17, bad)
+        for i in range(depth):
+            pref = valid_elem if i % 2 == 0 else unknown_group
+            v_arr = arr_val(v_arr, pref)
+        yield f"utf8-deep-Commit-ArrayValue-d{depth}-string", doc_commit(v_arr)
+
+    # 3. Mixed Value cycles: MapValue <-> ArrayValue (depth 5), plus FieldTransform / Write stream.
+    v_mix = map_val(b"a", arr_val(map_val(b"b", arr_val(map_val(b"c", field(17, bad), valid_entry), valid_elem)), valid_elem))
+    yield "utf8-deep-Commit-MapArray-d5-string", doc_commit(v_mix)
+    yield "utf8-deep-Write-MapArray-d5-string", doc_write_stream(v_mix)
+    yield "utf8-deep-Commit-FieldTransform-MapArray-d5", (
+        "/google.firestore.v1.Firestore/Commit",
+        wrap(v_mix, 2, 7, 3),
+    )
+
+    # 4. Function & Pipeline Value cycles (depths 3-4) via Commit and ExecutePipeline.
+    v_fn_arg = fn_arg_val(fn_opt_val(b"o", fn_arg_val(map_val(b"k", field(17, bad)))))
+    v_fn_name = fn_opt_val(b"o1", fn_arg_val(fn_opt_val(b"o2", field(20, field(1, bad)))))
+    v_fn_opt_key = fn_arg_val(fn_opt_val(b"o1", fn_arg_val(field(20, field(3, field(1, bad))))))
+    yield "utf8-deep-Commit-Function-d4-string", doc_commit(v_fn_arg)
+    yield "utf8-deep-Commit-Function-d4-name", doc_commit(v_fn_name)
+    yield "utf8-deep-Commit-Function-d4-opt_key", doc_commit(v_fn_opt_key)
+
+    v_pipe_str = pipe_arg_val(pipe_opt_val(b"p", pipe_arg_val(arr_val(field(17, bad)))))
+    v_pipe_name = pipe_opt_val(b"p1", pipe_arg_val(pipe_opt_val(b"p2", field(21, field(1, field(1, bad))))))
+    v_pipe_key = pipe_arg_val(map_val(b"m", pipe_opt_val(b"p", field(21, field(1, field(3, field(1, bad)))))))
+    yield "utf8-deep-Commit-Pipeline-d4-string", doc_commit(v_pipe_str)
+    yield "utf8-deep-ExecutePipeline-Pipeline-d4-name", (
+        "/google.firestore.v1.Firestore/ExecutePipeline",
+        wrap(v_pipe_name, 2, 2, 2),
+    )
+    yield "utf8-deep-ExecutePipeline-Pipeline-d4-opt_key", (
+        "/google.firestore.v1.Firestore/ExecutePipeline",
+        wrap(v_pipe_key, 2, 1, 1, 2),
+    )
+
+    # 5. StructuredQuery.Filter -> CompositeFilter -> Filter cycles (depths 3, 4, 5)
+    #    ending in FieldFilter.field, UnaryFilter.field, and FieldFilter.value (with nested Value).
+    for depth in (3, 4, 5):
+        flt = field(2, field(1, field(2, bad)))  # Filter -> FieldFilter -> FieldReference.field_path
+        for i in range(depth):
+            flt = composite(flt, valid_filter if i == 0 else b"")
+        yield f"utf8-deep-RunQuery-Filter-d{depth}-field_path", (
+            "/google.firestore.v1.Firestore/RunQuery",
+            wrap(flt, 2, 3),
+        )
+
+    flt_unary = field(3, field(2, field(2, bad)))  # Filter -> UnaryFilter -> FieldReference.field_path
+    flt_val = field(2, field(3, v_mix))  # Filter -> FieldFilter.value -> 5-level Map/Array Value
+    for i in range(4):
+        pref = valid_filter if i == 1 else (unknown_group if i == 2 else b"")
+        flt_unary = composite(flt_unary, pref)
+        flt_val = composite(flt_val, pref)
+
+    yield "utf8-deep-RunQuery-Filter-d4-unary", (
+        "/google.firestore.v1.Firestore/RunQuery",
+        wrap(flt_unary, 2, 3),
+    )
+    yield "utf8-deep-RunQuery-Filter-d4-Value-d5", (
+        "/google.firestore.v1.Firestore/RunQuery",
+        wrap(flt_val, 2, 3),
+    )
+    yield "utf8-deep-RunAggregationQuery-Filter-d4-Value-d5", (
+        "/google.firestore.v1.Firestore/RunAggregationQuery",
+        wrap(flt_val, 2, 1, 3),
+    )
+    yield "utf8-deep-PartitionQuery-Filter-d4-unary", (
+        "/google.firestore.v1.Firestore/PartitionQuery",
+        wrap(flt_unary, 2, 3),
+    )
+    yield "utf8-deep-Listen-Filter-d4-Value-d5", (
+        "/google.firestore.v1.Firestore/Listen",
+        wrap(flt_val, 2, 2, 2, 3),
+    )
+    yield "utf8-deep-RunQuery-Cursor-MapArray-d5", (
+        "/google.firestore.v1.Firestore/RunQuery",
+        wrap(v_mix, 2, 7, 1),
+    )
+    yield "utf8-deep-RunQuery-FindNearest-MapArray-d5", (
+        "/google.firestore.v1.Firestore/RunQuery",
+        wrap(v_mix, 2, 9, 2),
+    )
+    # Also cover the remaining non-shortest edges of proto_string_fields.json.
+    yield "utf8-deep-RunQuery-OrderBy-field_path", (
+        "/google.firestore.v1.Firestore/RunQuery",
+        wrap(bad, 2, 4, 1, 2),
+    )
+    yield "utf8-deep-RunQuery-EndAt-Value", (
+        "/google.firestore.v1.Firestore/RunQuery",
+        wrap(v_mix, 2, 8, 1),
+    )
+    yield "utf8-deep-RunQuery-FindNearest-vector_field", (
+        "/google.firestore.v1.Firestore/RunQuery",
+        wrap(bad, 2, 9, 1, 2),
+    )
+    yield "utf8-deep-RunAggregationQuery-Sum-field_path", (
+        "/google.firestore.v1.Firestore/RunAggregationQuery",
+        wrap(bad, 2, 3, 2, 1, 2),
+    )
+    yield "utf8-deep-RunAggregationQuery-Avg-field_path", (
+        "/google.firestore.v1.Firestore/RunAggregationQuery",
+        wrap(bad, 2, 3, 3, 1, 2),
+    )
+    yield "utf8-deep-UpdateDocument-mask", (
+        "/google.firestore.v1.Firestore/UpdateDocument",
+        wrap(bad, 3, 1),
+    )
+    yield "utf8-deep-Commit-DocTransform-maximum", (
+        "/google.firestore.v1.Firestore/Commit",
+        wrap(v_mix, 2, 6, 2, 4),
+    )
+    yield "utf8-deep-Commit-DocTransform-minimum", (
+        "/google.firestore.v1.Firestore/Commit",
+        wrap(v_mix, 2, 6, 2, 5),
+    )
+    yield "utf8-deep-Commit-DocTransform-append_missing", (
+        "/google.firestore.v1.Firestore/Commit",
+        wrap(v_mix, 2, 6, 2, 6, 1),
+    )
+    yield "utf8-deep-Commit-DocTransform-remove_all", (
+        "/google.firestore.v1.Firestore/Commit",
+        wrap(v_mix, 2, 6, 2, 7, 1),
+    )
+
+
 def cases():
     db = f"projects/{h.PROJECT_ID}/databases/(default)".encode()
     name = db + b"/documents/c/d"
@@ -110,6 +316,7 @@ def cases():
             result[f"depth-{depth}"] = value(v)
     result["empty-commit"] = ("Commit", database)
     result.update(invalid_strings())
+    result.update(recursive_invalid_strings())
     return result
 
 
@@ -185,10 +392,15 @@ def main():
         raise RuntimeError(f"Regenerate {table} with --emit-c")
     if args.only:
         tests = {args.only: tests[args.only]}
-    root = Path(subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip()).parent
-    ref = Path(os.getenv("FEMU_PROTO_REFERENCE", root / "docs.local/handoff/codex-takeover/ref-0793/reference"))
+    ref_bin = os.getenv("FEMU_FIREEMU_REFERENCE")
+    if ref_bin:
+        expected_bin = Path(ref_bin)
+    else:
+        root = Path(subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip()).parent
+        ref = Path(os.getenv("FEMU_PROTO_REFERENCE", root / "docs.local/handoff/codex-takeover/ref-0793/reference"))
+        expected_bin = ref / "target/release/fireemu"
     actual = run("./build/femu_cli", False, tests)
-    expected = run(ref / "target/release/fireemu", True, tests)
+    expected = run(expected_bin, True, tests)
     for key in tests:
         if key.startswith("utf8-") and (expected[key][0] != "13" or
                                         not expected[key][1].endswith("invalid string value: data is not UTF-8 encoded")):
