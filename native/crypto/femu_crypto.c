@@ -25,9 +25,13 @@ _Thread_local size_t femu_crypto_encoded_blocks, femu_crypto_decoded_blocks;
 
 #ifdef __ARM_FEATURE_SHA2
 #define FEMU_ARM_SHA256 1
-static uint64_t g_sha256_hw_blocks = 0U;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static _Thread_local uint64_t g_sha256_hw_blocks = 0U;
+#endif
 static void sha256_arm(uint32_t *state, const uint8_t *block, const uint32_t *k, uint32_t *w) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
   g_sha256_hw_blocks++;
+#endif
   uint32x4_t a = vld1q_u32(state), e = vld1q_u32(state + 4);
   const uint32x4_t initial_a = a, initial_e = e;
   uint32x4_t words[4];
@@ -51,6 +55,7 @@ static void sha256_arm(uint32_t *state, const uint8_t *block, const uint32_t *k,
 #endif
 #endif
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
 uint64_t femu_sha256_hw_block_count(void) {
 #ifdef FEMU_ARM_SHA256
   return g_sha256_hw_blocks;
@@ -58,6 +63,7 @@ uint64_t femu_sha256_hw_block_count(void) {
   return 0U;
 #endif
 }
+#endif
 
 #if !defined(__CPROVER__) && !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__aarch64__) && \
     !defined(__AARCH64EB__) && defined(__ARM_FEATURE_CRC32)

@@ -913,6 +913,23 @@ static void rc_stream_emit_chunk(femu_server_t *srv, femu_conn_t *c, uint64_t ve
   }
 }
 
+static void rc_stream_end(femu_server_t *srv, femu_conn_t *c) {
+  if (!c->active || !c->rc_stream_active) return;
+  c->rc_stream_active = false;
+  c->close_after_write = true;
+  if (!femu_server_queue_response(srv, c, femu_slice_from_cstr("0\r\n\r\n"), femu_slice_from_bytes(NULL, 0U))) {
+    conn_close(srv, c);
+  }
+}
+
+static void rc_stream_abort_all(femu_server_t *srv) {
+  if (srv == NULL || srv->conns == NULL) return;
+  for (size_t i = 0U; i < srv->max_conns; i++) {
+    femu_conn_t *sc = &srv->conns[i];
+    if (sc->active && sc->rc_stream_active) rc_stream_end(srv, sc);
+  }
+}
+
 void femu_server_notify_rc_streams(femu_server_t *srv) {
   if (srv == NULL || srv->conns == NULL) return;
   femu_rc_store_t *st = femu_rc_get_store(srv, false);
@@ -920,6 +937,10 @@ void femu_server_notify_rc_streams(femu_server_t *srv) {
   for (size_t i = 0U; i < srv->max_conns; i++) {
     femu_conn_t *sc = &srv->conns[i];
     if (!sc->active || !sc->rc_stream_active) continue;
+    if (sc->rc_stream_gen != srv->remote_generation || st->head < sc->rc_stream_sent) {
+      rc_stream_end(srv, sc);
+      continue;
+    }
     while (sc->active && sc->rc_stream_active && sc->rc_stream_sent < st->head) {
       rc_stream_emit_chunk(srv, sc, sc->rc_stream_sent + 1U);
     }
@@ -2984,6 +3005,7 @@ static void close_bidi_stream_with_status(femu_server_t *srv,
 
 static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush) {
   femu_fs_webchannel_abort(srv);
+  rc_stream_abort_all(srv);
   for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     /* A product's streams are its own: the session reset is Firestore's. */
@@ -4520,6 +4542,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
           c->rc_stream_active = true;
           c->rc_stream_first = true;
           c->rc_stream_sent = rc.stream_sent;
+          c->rc_stream_gen = srv->remote_generation;
           femu_server_notify_rc_streams(srv);
         } else {
           conn_close(srv, c);
@@ -4563,6 +4586,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     }
 
     consume_http1_request(c, consumed, is_st_head);
+    if (c->rc_stream_active) c->rlen = 0U;
     if (!c->close_after_write) storage_body_release(srv, c);
     if (c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c)) {
       femu_server_sync_conn_events(srv, c); /* The deferred reply still carries this request's CORS headers. */
@@ -4641,7 +4665,16 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
     if (r == 0) {
       c->peer_eof = true;
       if (c->wc_discard_remaining > 0U) femu_fs_webchannel_discarded(srv, c);
+      if (c->rc_stream_active) {
+        c->rc_stream_active = false;
+        conn_close(srv, c);
+        return;
+      }
       break;
+    }
+    if (c->rc_stream_active) {
+      /* Discard any unexpected pipelined bytes so EV_READ stays armed for client disconnect detection. */
+      continue;
     }
     if (c->wc_discard_remaining > 0U) {
       /* The rest of an over-bound WebChannel body: read and dropped, then refused (the answer closes the connection,

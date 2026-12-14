@@ -302,6 +302,7 @@ typedef struct {
   bool rc_stream_active;
   bool rc_stream_first;
   uint64_t rc_stream_sent;
+  uint64_t rc_stream_gen;
 } femu_conn_t;
 
 typedef struct {

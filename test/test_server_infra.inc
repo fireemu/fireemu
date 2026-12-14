@@ -1173,6 +1173,10 @@ static void si_control_diagnostics(femu_server_t *srv) {
       size_t got = si_ask(srv, sfd, "", sbuf, sizeof(sbuf), expect, &sclosed);
       CHECK(!sclosed && got > 0U && strstr((const char *)sbuf, v == 1U ? "[{" : ",\r\n{") != NULL);
     }
+    /* Resetting the emulator must terminate existing RC streams so version numbers never stall. */
+    si_control(srv, "POST", "/reset", "", "200 OK", "");
+    (void)si_ask(srv, sfd, "", sbuf, sizeof(sbuf), "0\r\n\r\n", &sclosed);
+    CHECK(strstr((const char *)sbuf, "0\r\n\r\n") != NULL);
     close(sfd);
   }
 }
