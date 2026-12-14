@@ -684,42 +684,89 @@ impl Database {
                 body: self.rules_text(namespace).into_bytes(),
             })),
             "PUT" => {
-                let text = String::from_utf8_lossy(&request.body).into_owned();
-                match self.set_rules(namespace, &text, now_millis) {
-                    Ok(events) => Ok(Handled::Response {
-                        response: HttpResponse {
-                            status: 200,
-                            headers: json_headers(),
-                            body: br#"{"status":"ok"}"#.to_vec(),
-                        },
-                        events,
-                    }),
-                    Err(error) => {
-                        let detail = crate::rules_file::diagnostics(&text).ok().map_or_else(
-                            || format!("{error}\n"),
-                            |(errors, truncated)| {
-                                let mut text = if errors.is_empty() {
-                                    format!("{error}\n")
-                                } else {
-                                    use std::fmt::Write as _;
-                                    let mut text = String::new();
-                                    for diagnostic in &errors {
-                                        writeln!(text, "{diagnostic}")
-                                            .expect("writing to a string cannot fail");
-                                    }
-                                    text
-                                };
-                                if truncated {
-                                    text.push_str("Additional diagnostics were truncated.\n");
-                                }
-                                text
-                            },
-                        );
-                        Err(Refusal::bad(detail))
-                    }
+                let ParsedRules { text, compiled } =
+                    parse_rules_text(String::from_utf8_lossy(&request.body).into_owned());
+                match compiled {
+                    Ok(rules) => Ok(self.finish_rules_put(namespace, &text, rules, now_millis)),
+                    Err(detail) => Err(Refusal::bad(detail)),
                 }
             }
             _ => Err(Refusal::new(405, "Unsupported request type")),
+        }
+    }
+
+    /// Checks peer, routing, and administrator authorization for a `PUT /.settings/rules.json`
+    /// request while holding the database lock, returning the resolved namespace on success so
+    /// the caller can drop the lock before compiling the rules file.
+    pub(crate) fn authorize_rules_put(
+        &mut self,
+        request: &HttpRequest,
+        now_millis: i64,
+        peer: Peer,
+    ) -> Result<String, HttpResponse> {
+        let (raw_path, params) = request::split_target(&request.target);
+        if peer == Peer::Remote {
+            return Err(refusal_response(&Refusal::new(403, REMOTE_REFUSAL)));
+        }
+        if !fireemu_core_types::codec::percent_escapes_are_well_formed(&request.target) {
+            return Err(malformed_escape(
+                &request.target,
+                self.options.production_shapes,
+            ));
+        }
+        let authorization_count = request
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("Authorization"))
+            .count();
+        if let Err(refusal) = request::check_ambiguity(&request.target, authorization_count) {
+            return Err(refusal_response(&refusal));
+        }
+        let namespace = route(
+            params.get("ns").map(String::as_str),
+            request.header("Host"),
+            &self.options.default_namespace,
+        )
+        .map_err(|_| refusal_response(&Refusal::new(403, "Invalid Firebase database name")))?;
+        let streaming = request
+            .header("Accept")
+            .is_some_and(|v| v.contains("text/event-stream"));
+        let access = self
+            .access(request, &params, &namespace, streaming, false, now_millis)
+            .map_err(|refusal| refusal_response(&refusal))?;
+        let location = request::location(raw_path, true, &self.options.limits)
+            .map_err(|refusal| refusal_response(&refusal))?;
+        if !matches!(location, Location::Settings) {
+            return Err(refusal_response(&Refusal::new(403, "Permission denied.")));
+        }
+        let administrator = match access {
+            Access::Owner => true,
+            Access::Admin => self.options.rules == RulesMode::AllowAll,
+            _ => false,
+        };
+        if !administrator || raw_path.trim_matches('/') != ".settings/rules.json" {
+            return Err(refusal_response(&Refusal::new(403, "Permission denied.")));
+        }
+        Ok(namespace)
+    }
+
+    /// Installs rules compiled outside the database lock and builds the `PUT /.settings/rules.json`
+    /// response with any stream revocation events.
+    pub(crate) fn finish_rules_put(
+        &mut self,
+        namespace: &str,
+        text: &str,
+        rules: fireemu_core_database::rules::Rules,
+        now_millis: i64,
+    ) -> Handled {
+        let events = self.install_compiled_rules(namespace, text, rules, now_millis);
+        Handled::Response {
+            response: HttpResponse {
+                status: 200,
+                headers: json_headers(),
+                body: br#"{"status":"ok"}"#.to_vec(),
+            },
+            events,
         }
     }
 
@@ -1123,7 +1170,18 @@ impl Database {
                 call.access.principal(),
             )
         }
-        .map_err(|err| change_refusal(&err, || key_refusal(body.refused_key)))?;
+        .map_err(|err| {
+            change_refusal(&err, || {
+                // On the emulator profile, POST answers a forbidden key with the generic parse
+                // text (official emulator v4.11.2, measured 2026-12-07). Strict keeps the key
+                // text until production answers.
+                if self.options.production_shapes {
+                    key_refusal(body.refused_key)
+                } else {
+                    Refusal::bad(PARSE_ERROR)
+                }
+            })
+        })?;
         let name = Json::object([("name", Json::String(id))]);
         // Asked for, the ETag is the new child's (the official emulator).
         let tag = call
@@ -1381,6 +1439,24 @@ impl Database {
     /// Imports `text` into `namespace` as firebase-tools does: `PUT /.json` as the owner with
     /// `disableTriggers=true&writeSizeLimit=unlimited`. The error is the request's.
     pub fn import_text(&mut self, namespace: &str, text: &str, now: i64) -> Result<(), String> {
+        let parsed = (!text.is_empty()).then(|| {
+            parse_ordered(
+                text,
+                Reading {
+                    values_from: 0,
+                    pushed: false,
+                },
+            )
+        });
+        self.import_parsed(namespace, parsed, now)
+    }
+
+    fn import_parsed(
+        &mut self,
+        namespace: &str,
+        parsed: Option<ParsedBody>,
+        now: i64,
+    ) -> Result<(), String> {
         // A valid name needs no escaping in the query; the server keeps it lowercased.
         let namespace = &route(Some(namespace), None, namespace)
             .map_err(|_| "Invalid Firebase database name".to_owned())?;
@@ -1391,9 +1467,15 @@ impl Database {
                 "Authorization".to_owned(),
                 format!("Bearer {}", crate::access::OWNER),
             )],
-            body: text.as_bytes().to_vec(),
+            body: Vec::new(),
         };
-        let response = match self.handle(&request, now) {
+        let response = match self.handle_parsed(
+            ParsedRequest {
+                request: &request,
+                body: parsed,
+            },
+            now,
+        ) {
             Handled::Response { response, .. } => response,
             Handled::Stream { .. } => return Err("unexpected stream".to_owned()),
         };
@@ -1417,8 +1499,8 @@ impl Database {
     /// with server values is written now, so they resolve against this time and the data.
     pub fn install_import(&mut self, import: PreparedImport, now: i64) -> Result<(), String> {
         let (root, limits) = match import.content {
-            ImportContent::Deferred(text) => {
-                return self.import_text(&import.namespace, &text, now);
+            ImportContent::Deferred { parsed, .. } => {
+                return self.import_parsed(&import.namespace, parsed, now);
             }
             ImportContent::Built { root, limits } => (root, limits),
         };
@@ -1921,12 +2003,27 @@ pub struct ParsedRequest<'a> {
     body: Option<ParsedBody>,
 }
 
+/// A rules PUT body compiled (or diagnosed) outside the database lock.
+#[derive(Debug)]
+struct ParsedRules {
+    text: String,
+    compiled: Result<fireemu_core_database::rules::Rules, String>,
+}
+
 impl<'a> ParsedRequest<'a> {
     /// Parses the body of `request`, if it has one. Call it before taking the database lock.
     /// A body that is not UTF-8 is decoded as the official emulator decodes it and parsed here
     /// too, so the emulator profile reads it without decoding or parsing under the lock; the
-    /// strict profile refuses it there without reading it.
+    /// strict profile refuses it there without reading it. A `PUT /.settings/rules.json` body is
+    /// skipped here so unauthorized or remote requests never trigger rules compilation; the HTTP
+    /// server authorizes it first and then compiles it outside the lock.
     pub fn new(request: &'a HttpRequest) -> Self {
+        if is_rules_put(request) {
+            return Self {
+                request,
+                body: None,
+            };
+        }
         Self {
             request,
             body: parse_body(request),
@@ -1938,10 +2035,75 @@ impl<'a> ParsedRequest<'a> {
         self.request
     }
 
-    /// Whether the body was parsed: every request with a body has it parsed.
+    /// Whether the body was parsed: every data request with a body has it parsed.
     pub fn body_is_parsed(&self) -> bool {
         self.body.is_some()
     }
+}
+
+pub(crate) fn is_rules_put(request: &HttpRequest) -> bool {
+    let method = request
+        .header("X-HTTP-Method-Override")
+        .unwrap_or(&request.method);
+    if !method.eq_ignore_ascii_case("PUT") {
+        return false;
+    }
+    let (raw_path, _) = request::split_target(&request.target);
+    raw_path.trim_start_matches('/') == ".settings/rules.json"
+}
+
+/// Compiles (and diagnoses on failure) an authorized `PUT /.settings/rules.json` body outside the
+/// database lock.
+pub(crate) fn compile_rules_put(
+    body: &[u8],
+) -> Result<(String, fireemu_core_database::rules::Rules), HttpResponse> {
+    let ParsedRules { text, compiled } =
+        parse_rules_text(String::from_utf8_lossy(body).into_owned());
+    match compiled {
+        Ok(rules) => Ok((text, rules)),
+        Err(detail) => Err(refusal_response(&Refusal::bad(detail))),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RULES_COMPILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn rules_compile_calls() -> usize {
+    RULES_COMPILE_CALLS.with(std::cell::Cell::get)
+}
+
+fn parse_rules_text(text: String) -> ParsedRules {
+    #[cfg(test)]
+    RULES_COMPILE_CALLS.with(|c| c.set(c.get() + 1));
+    let compiled = match crate::rules_file::compile(&text) {
+        Ok(rules) => Ok(rules),
+        Err(error) => {
+            let detail = crate::rules_file::diagnostics(&text).ok().map_or_else(
+                || format!("{error}\n"),
+                |(errors, truncated)| {
+                    let mut out = if errors.is_empty() {
+                        format!("{error}\n")
+                    } else {
+                        use std::fmt::Write as _;
+                        let mut out = String::new();
+                        for diagnostic in &errors {
+                            writeln!(out, "{diagnostic}").expect("writing to a string cannot fail");
+                        }
+                        out
+                    };
+                    if truncated {
+                        out.push_str("Additional diagnostics were truncated.\n");
+                    }
+                    out
+                },
+            );
+            Err(detail)
+        }
+    };
+    ParsedRules { text, compiled }
 }
 
 /// A request body parsed ahead of the database lock.
@@ -2096,9 +2258,87 @@ pub struct PreparedImport {
 enum ImportContent {
     /// The data the file describes, built against `limits`.
     Built { root: Option<Node>, limits: Limits },
-    /// A file with server values, written again when installed: they resolve against the
-    /// time and the stored data then.
-    Deferred(String),
+    /// A file with server values or irregular members, parsed ahead of the lock and installed
+    /// without re-parsing or copying the raw text under the lock.
+    Deferred {
+        parsed: Option<ParsedBody>,
+        retained_bytes: u64,
+    },
+}
+
+fn json_heap_bytes(json: &Json) -> u64 {
+    match json {
+        Json::Null | Json::Bool(_) | Json::Number(_) => 0,
+        Json::String(s) => s.capacity() as u64,
+        Json::Array(items) => {
+            let slots =
+                (items.capacity() as u64).saturating_mul(std::mem::size_of::<Json>() as u64);
+            items
+                .iter()
+                .fold(slots, |acc, item| acc.saturating_add(json_heap_bytes(item)))
+        }
+        Json::Object(map) => {
+            // Rust std BTreeMap uses B = 6 (11 key-value slots per leaf node, 12 child pointers
+            // per internal node, and at least B - 1 = 5 entries per non-root node). Count a
+            // conservative upper bound on leaf and internal nodes across all levels.
+            const BTREE_CAPACITY: usize = 11;
+            const BTREE_MIN_ENTRIES: usize = 5;
+            const BTREE_CHILDREN: usize = 12;
+            if map.is_empty() {
+                return 0;
+            }
+            let leaf_nodes = if map.len() <= BTREE_CAPACITY {
+                1u64
+            } else {
+                map.len().div_ceil(BTREE_MIN_ENTRIES) as u64
+            };
+            let mut internal_nodes = 0u64;
+            let mut level = leaf_nodes;
+            while level > 1 {
+                level = level.div_ceil(BTREE_MIN_ENTRIES as u64 + 1);
+                internal_nodes = internal_nodes.saturating_add(level);
+            }
+            let slot_bytes = (std::mem::size_of::<String>() + std::mem::size_of::<Json>()) as u64;
+            let leaf_node_bytes = (BTREE_CAPACITY as u64)
+                .saturating_mul(slot_bytes)
+                .saturating_add(32);
+            let internal_node_bytes = leaf_node_bytes.saturating_add(
+                (BTREE_CHILDREN as u64).saturating_mul(std::mem::size_of::<usize>() as u64),
+            );
+            let nodes_total = leaf_nodes
+                .saturating_mul(leaf_node_bytes)
+                .saturating_add(internal_nodes.saturating_mul(internal_node_bytes));
+            map.iter().fold(nodes_total, |acc, (k, v)| {
+                acc.saturating_add(k.capacity() as u64)
+                    .saturating_add(json_heap_bytes(v))
+            })
+        }
+    }
+}
+
+fn parsed_body_retained_bytes(parsed: Option<&ParsedBody>) -> u64 {
+    let Some(parsed) = parsed else {
+        return 0;
+    };
+    let mut total = std::mem::size_of::<ParsedBody>() as u64;
+    if let Ok(json) = &parsed.json {
+        total = total.saturating_add(json_heap_bytes(json));
+    }
+    if let Some(official) = &parsed.official {
+        if let Ok(stored) = &official.stored {
+            total = total.saturating_add(json_heap_bytes(stored));
+        }
+        if let Some(measured) = &official.measured {
+            total = total.saturating_add(json_heap_bytes(measured));
+        }
+    }
+    total = total.saturating_add(
+        (parsed.order.capacity() as u64).saturating_mul(std::mem::size_of::<String>() as u64),
+    );
+    for key in &parsed.order {
+        total = total.saturating_add(key.capacity() as u64);
+    }
+    total
 }
 
 impl PreparedImport {
@@ -2108,11 +2348,11 @@ impl PreparedImport {
     }
 
     /// An estimate of the heap bytes held until it is installed (see
-    /// [`Node::retained_bytes`]), or the text's length for a file with server values.
+    /// [`Node::retained_bytes`]), or the pre-parsed body's retained size for a deferred import.
     pub fn retained_bytes(&self) -> u64 {
         match &self.content {
             ImportContent::Built { root, .. } => root.as_ref().map_or(0, Node::retained_bytes),
-            ImportContent::Deferred(text) => text.len() as u64,
+            ImportContent::Deferred { retained_bytes, .. } => *retained_bytes,
         }
     }
 }
@@ -2120,12 +2360,13 @@ impl PreparedImport {
 /// Checks the file `text` for `namespace` as `PUT /.json` as the owner checks it, with the
 /// same refusals as [`Database::import_text`], and builds its data once: the parsed value is
 /// consumed as the tree is built, so the file is never held three times.
+#[allow(clippy::needless_pass_by_value)]
 pub fn prepare_import(
     namespace: &str,
     text: String,
     limits: &Limits,
 ) -> Result<PreparedImport, String> {
-    prepare_import_reading(namespace, text, limits, false, true)
+    prepare_import_reading(namespace, &text, limits, false, true)
 }
 
 /// [`prepare_import`], where `lone_surrogate_values` says whether a lone surrogate escape in a value is `?`, as
@@ -2136,6 +2377,7 @@ pub fn prepare_import(
 /// member as the official emulator reads it, in both profiles, as a `PUT /.json` of it is; the
 /// switch says only how a null `.value` alone is read (as the official emulator reads it, or,
 /// strict, as a null). [`prepare_import`] reads such a file as the official emulator does.
+#[allow(clippy::needless_pass_by_value)]
 pub fn prepare_import_as(
     namespace: &str,
     text: String,
@@ -2144,7 +2386,7 @@ pub fn prepare_import_as(
 ) -> Result<PreparedImport, String> {
     prepare_import_reading(
         namespace,
-        text,
+        &text,
         limits,
         lone_surrogate_values,
         lone_surrogate_values,
@@ -2153,7 +2395,7 @@ pub fn prepare_import_as(
 
 fn prepare_import_reading(
     namespace: &str,
-    text: String,
+    text: &str,
     limits: &Limits,
     lone_surrogate_values: bool,
     official_members: bool,
@@ -2166,7 +2408,7 @@ fn prepare_import_reading(
     // The file is read straight into its tree, so the parsed value is never held next to it. A file that
     // reading declines (server values, a refusal to report) is read again the long way below, where the
     // text is still held.
-    match parse_node(&text, limits, lone_surrogate_values.then_some('?')) {
+    match parse_node(text, limits, lone_surrogate_values.then_some('?')) {
         Ok(Read::Tree(root)) => {
             return Ok(PreparedImport {
                 namespace,
@@ -2179,7 +2421,7 @@ fn prepare_import_reading(
         Ok(Read::Declined) => {}
         Err(_) => return Err(PARSE_ERROR.to_owned()),
     }
-    let read = parse_noting_irregular(&text, lone_surrogate_values.then_some('?'), false)
+    let read = parse_noting_irregular(text, lone_surrogate_values.then_some('?'), false)
         .map_err(|_| PARSE_ERROR.to_owned())?;
     let json = read.json;
     // A server value is resolved, and a body the official emulator's member-by-member reading
@@ -2192,14 +2434,35 @@ fn prepare_import_reading(
             production_shapes: !official_members,
             ..RestOptions::default()
         };
-        Database::new(options, 0).import_text(&namespace, &text, 0)?;
+        Database::new(options, 0).import_text(&namespace, text, 0)?;
+        let parsed = (!text.is_empty()).then(|| {
+            let mut parsed = parse_ordered(
+                text,
+                Reading {
+                    values_from: 0,
+                    pushed: false,
+                },
+            );
+            // PUT does not use the root key order, and when the official reading stands for the
+            // profile, the duplicate standard JSON tree is not needed either.
+            parsed.order.clear();
+            parsed.order.shrink_to_fit();
+            if parsed.official.is_some() && (official_members || parsed.mixed) {
+                parsed.json = Err(ParseError);
+            }
+            parsed
+        });
+        let retained_bytes = parsed_body_retained_bytes(parsed.as_ref());
         return Ok(PreparedImport {
             namespace,
-            content: ImportContent::Deferred(text),
+            content: ImportContent::Deferred {
+                parsed,
+                retained_bytes,
+            },
         });
     }
     let root = Node::from_json_owned(json, &Path::root(), limits)
-        .map_err(|err| write_refusal(&err, || data_refusal(&text)).message)?;
+        .map_err(|err| write_refusal(&err, || data_refusal(text)).message)?;
     Ok(PreparedImport {
         namespace,
         content: ImportContent::Built {
@@ -3205,5 +3468,330 @@ mod tests {
             0,
         );
         assert_eq!(crate::listen::views_built(), before);
+    }
+
+    #[test]
+    fn deferred_import_pre_parses_body_outside_lock_and_skips_member_union() {
+        let repeated = r#"{"a":{".p0":1},"a":{".p1":1},"a":0}"#.to_owned();
+        let sv = r#"{"t":{".sv":"timestamp"}}"#.to_owned();
+        for (text, expect_official) in [(repeated, true), (sv, false)] {
+            let union_before = crate::json_parse::union_calls();
+            let prepared = prepare_import("t1", text, &Limits::default()).unwrap();
+            let ImportContent::Deferred {
+                parsed,
+                retained_bytes,
+            } = &prepared.content
+            else {
+                panic!("expected ImportContent::Deferred");
+            };
+            assert!(*retained_bytes > 0);
+            let parsed = parsed.as_ref().expect("deferred import must be pre-parsed");
+            if expect_official {
+                let official = parsed
+                    .official
+                    .as_ref()
+                    .expect("irregular import must carry official reading");
+                assert!(
+                    official.measured.is_none(),
+                    "import must not build the POST member union"
+                );
+            }
+            let mut db = Database::new(RestOptions::default(), 1);
+            db.install_import(prepared, 1_700_000_000_000).unwrap();
+            let union_after = crate::json_parse::union_calls();
+            assert_eq!(
+                union_after, union_before,
+                "prepare_import and install_import must never invoke parse_member_union"
+            );
+        }
+    }
+
+    #[test]
+    fn rules_put_authorizes_before_compiling_outside_lock() {
+        let mut db = Database::new(
+            RestOptions {
+                rules: RulesMode::DenyAll,
+                ..RestOptions::default()
+            },
+            1,
+        );
+        let compiles_before = RULES_COMPILE_CALLS.with(std::cell::Cell::get);
+
+        // Unauthorized and remote rules PUTs must never compile rules.
+        let anon = HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.settings/rules.json?ns=t1".to_owned(),
+            headers: Vec::new(),
+            body: br#"{"rules":{".read":true}}"#.to_vec(),
+        };
+        assert!(ParsedRequest::new(&anon).body.is_none());
+        let err = db
+            .authorize_rules_put(&anon, 1_700_000_000_000, Peer::Loopback)
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+
+        let remote_owner = HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.settings/rules.json?ns=t1".to_owned(),
+            headers: vec![("Authorization".to_owned(), "Bearer owner".to_owned())],
+            body: br#"{"rules":{".read":true}}"#.to_vec(),
+        };
+        let err = db
+            .authorize_rules_put(&remote_owner, 1_700_000_000_000, Peer::Remote)
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(
+            RULES_COMPILE_CALLS.with(std::cell::Cell::get),
+            compiles_before,
+            "rejected rules PUT must never trigger rules compilation"
+        );
+
+        // Trailing slash and case-insensitive method checks.
+        let trailing_slash = HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.settings/rules.json/?ns=t1".to_owned(),
+            headers: vec![("Authorization".to_owned(), "Bearer owner".to_owned())],
+            body: br#"{"rules":{".read":true}}"#.to_vec(),
+        };
+        assert!(
+            !is_rules_put(&trailing_slash),
+            "trailing slash must not enter the rules PUT fast path"
+        );
+        let err = db
+            .authorize_rules_put(&trailing_slash, 1_700_000_000_000, Peer::Loopback)
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+
+        let lower_put = HttpRequest {
+            method: "put".to_owned(),
+            target: "/.settings/rules.json?ns=t1".to_owned(),
+            headers: vec![("Authorization".to_owned(), "Bearer owner".to_owned())],
+            body: br#"{"rules":{".read":true}}"#.to_vec(),
+        };
+        assert!(is_rules_put(&lower_put));
+
+        // Duplicate Authorization header is refused with 400 before compiling.
+        let dup_auth = HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.settings/rules.json?ns=t1".to_owned(),
+            headers: vec![
+                ("Authorization".to_owned(), "Bearer owner".to_owned()),
+                ("authorization".to_owned(), "Bearer owner".to_owned()),
+            ],
+            body: br#"{"rules":{".read":true}}"#.to_vec(),
+        };
+        let err = db
+            .authorize_rules_put(&dup_auth, 1_700_000_000_000, Peer::Loopback)
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+
+        assert_eq!(
+            RULES_COMPILE_CALLS.with(std::cell::Cell::get),
+            compiles_before,
+            "rejected rules PUT must never trigger rules compilation"
+        );
+    }
+
+    #[test]
+    fn rules_put_invalid_stream_auth_matches_dispatch() {
+        let mut strict_db = Database::new(
+            RestOptions {
+                rules: RulesMode::DenyAll,
+                credentials: Credentials {
+                    strict: true,
+                    ..Credentials::default()
+                },
+                ..RestOptions::default()
+            },
+            1,
+        );
+        let compiles_before = RULES_COMPILE_CALLS.with(std::cell::Cell::get);
+        let bad_stream_auth = HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.settings/rules.json?ns=t1&auth=a.b.c".to_owned(),
+            headers: vec![("Accept".to_owned(), "text/event-stream".to_owned())],
+            body: br#"{"rules":{".read":true}}"#.to_vec(),
+        };
+        let err = strict_db
+            .authorize_rules_put(&bad_stream_auth, 1_700_000_000_000, Peer::Loopback)
+            .unwrap_err();
+        let Handled::Response {
+            response: direct, ..
+        } = strict_db.handle(&bad_stream_auth, 1_700_000_000_000)
+        else {
+            panic!("expected response");
+        };
+        assert_eq!(err.status, 401);
+        assert_eq!(err.status, direct.status);
+        assert_eq!(err.headers, direct.headers);
+        assert_eq!(err.body, direct.body);
+        assert_eq!(
+            RULES_COMPILE_CALLS.with(std::cell::Cell::get),
+            compiles_before,
+            "invalid stream auth must never trigger rules compilation"
+        );
+    }
+
+    #[test]
+    fn rules_put_compiles_and_diagnoses_after_authorization() {
+        let mut db = Database::new(
+            RestOptions {
+                rules: RulesMode::DenyAll,
+                ..RestOptions::default()
+            },
+            1,
+        );
+
+        // Authorized loopback owner compiles outside the lock and installs on success.
+        let valid = HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.settings/rules.json?ns=t1".to_owned(),
+            headers: vec![("Authorization".to_owned(), "Bearer owner".to_owned())],
+            body: br#"{"rules":{".read":true,".write":false}}"#.to_vec(),
+        };
+        assert!(is_rules_put(&valid));
+        let namespace = db
+            .authorize_rules_put(&valid, 1_700_000_000_000, Peer::Loopback)
+            .unwrap();
+        let (text, compiled) = compile_rules_put(&valid.body).unwrap();
+        let Handled::Response { response, .. } =
+            db.finish_rules_put(&namespace, &text, compiled, 1_700_000_000_000)
+        else {
+            panic!("expected response");
+        };
+        assert_eq!(response.status, 200);
+
+        // Authorized invalid rules PUT produces diagnostics outside the lock.
+        let override_invalid = HttpRequest {
+            method: "POST".to_owned(),
+            target: "/.settings/rules.json?ns=t1".to_owned(),
+            headers: vec![
+                ("Authorization".to_owned(), "Bearer owner".to_owned()),
+                ("X-HTTP-Method-Override".to_owned(), "PUT".to_owned()),
+            ],
+            body: br#"{"rules":{".read":"unknownVar > 1"}}"#.to_vec(),
+        };
+        assert!(is_rules_put(&override_invalid));
+        db.authorize_rules_put(&override_invalid, 1_700_000_000_000, Peer::Loopback)
+            .unwrap();
+        let err = compile_rules_put(&override_invalid.body).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert!(!err.body.is_empty());
+    }
+
+    fn assert_pict_row_1214(profile: &str, method: &str, shape: &str, access: &str, wide: &str) {
+        let strict = profile == "strict";
+        let mut db = Database::new(
+            RestOptions {
+                production_shapes: strict,
+                rules: RulesMode::DenyAll,
+                ..RestOptions::default()
+            },
+            1,
+        );
+        let (http_method, target) = if method == "RULES_PUT" {
+            ("PUT", "/.settings/rules.json?ns=t1")
+        } else {
+            (method, "/u.json?ns=t1")
+        };
+        let body = match shape {
+            "valid" => r#"{"ok":1}"#.to_owned(),
+            "forbidden_key_top" => r#"{"a.b":1}"#.to_owned(),
+            "forbidden_key_nested" => r#"{"x":{"a$b":1}}"#.to_owned(),
+            "repeated_dot_union" => wide.to_owned(),
+            "valid_rules" => r#"{"rules":{".read":true,".write":false}}"#.to_owned(),
+            "invalid_rules" => r#"{"rules":{".read":"unknownVar > 1"}}"#.to_owned(),
+            other => panic!("unexpected shape {other}"),
+        };
+        let headers = if access == "owner" {
+            vec![("Authorization".to_owned(), "Bearer owner".to_owned())]
+        } else {
+            Vec::new()
+        };
+        let req = HttpRequest {
+            method: http_method.to_owned(),
+            target: target.to_owned(),
+            headers,
+            body: body.into_bytes(),
+        };
+        let parsed = ParsedRequest::new(&req);
+        assert_eq!(parsed.body.is_some(), method != "RULES_PUT");
+        let Handled::Response { response, .. } = db.handle_parsed(parsed, 1_700_000_000_000) else {
+            panic!("expected response");
+        };
+        let text = String::from_utf8_lossy(&response.body);
+        match (method, shape, access) {
+            ("RULES_PUT", _, "anonymous") => assert_eq!(response.status, 403, "{text}"),
+            ("RULES_PUT", "valid_rules", "owner")
+            | (_, "repeated_dot_union" | "valid", "owner") => {
+                assert_eq!(response.status, 200, "{text}");
+            }
+            ("RULES_PUT", "invalid_rules", "owner")
+            | ("PATCH", "forbidden_key_nested", "owner") => {
+                assert_eq!(response.status, 400, "{text}");
+            }
+            ("POST", "forbidden_key_top" | "forbidden_key_nested", "owner") if !strict => {
+                assert_eq!(response.status, 400, "{text}");
+                assert!(
+                    text.contains(PARSE_ERROR),
+                    "emulator POST forbidden key must return generic parse text, got: {text}"
+                );
+            }
+            ("POST" | "PUT", "forbidden_key_top" | "forbidden_key_nested", "owner") => {
+                assert_eq!(response.status, 400, "{text}");
+                assert!(
+                    text.contains("couldn't parse key beginning at"),
+                    "forbidden key must keep key text, got: {text}"
+                );
+            }
+            ("POST" | "PUT" | "PATCH", _, "anonymous") => {
+                assert!(
+                    matches!(response.status, 400 | 401),
+                    "anonymous write should be refused with 400 or 401, got {} {text}",
+                    response.status
+                );
+            }
+            other => panic!("unhandled case {other:?}: {} {text}", response.status),
+        }
+    }
+
+    #[test]
+    fn pict_table_recent_issues_1214() {
+        // Every row of `.coverage-ledger/recent-issues-1214.pict.tsv` (21 rows, 58 pairs,
+        // 10 required seed cases).
+        let rows = [
+            ("emulator", "POST", "forbidden_key_top", "owner"),
+            ("emulator", "POST", "forbidden_key_nested", "owner"),
+            ("strict", "POST", "forbidden_key_top", "owner"),
+            ("emulator", "PUT", "forbidden_key_top", "owner"),
+            ("emulator", "POST", "repeated_dot_union", "owner"),
+            ("strict", "POST", "repeated_dot_union", "owner"),
+            ("emulator", "RULES_PUT", "valid_rules", "owner"),
+            ("emulator", "RULES_PUT", "invalid_rules", "owner"),
+            ("strict", "RULES_PUT", "valid_rules", "owner"),
+            ("emulator", "RULES_PUT", "invalid_rules", "anonymous"),
+            ("strict", "PATCH", "valid", "anonymous"),
+            ("strict", "PATCH", "forbidden_key_nested", "owner"),
+            ("emulator", "POST", "valid", "owner"),
+            ("strict", "PUT", "valid", "anonymous"),
+            ("emulator", "PATCH", "repeated_dot_union", "anonymous"),
+            ("emulator", "PATCH", "forbidden_key_top", "anonymous"),
+            ("emulator", "POST", "forbidden_key_nested", "anonymous"),
+            ("strict", "PUT", "repeated_dot_union", "owner"),
+            ("strict", "RULES_PUT", "invalid_rules", "owner"),
+            ("strict", "PUT", "forbidden_key_nested", "owner"),
+            ("emulator", "RULES_PUT", "valid_rules", "anonymous"),
+        ];
+
+        let mut wide = String::from("{");
+        for i in 0..1000 {
+            use std::fmt::Write as _;
+            write!(wide, r#""a":{{".p{i}":1}},"#).unwrap();
+        }
+        wide.push_str(r#""a":0}"#);
+
+        for (profile, method, shape, access) in rows {
+            assert_pict_row_1214(profile, method, shape, access, &wide);
+        }
     }
 }

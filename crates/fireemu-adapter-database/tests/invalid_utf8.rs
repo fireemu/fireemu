@@ -37,12 +37,9 @@ const PATCH_TEXT: &str =
 /// - A `PATCH` below `/u` with a 767-byte key: the official emulator measures the segments of
 ///   the written path without their separators (measured with ASCII keys too: `/u` takes 767
 ///   bytes and refuses 768, `/u/v` takes 766), fireemu counts the separators and refuses it.
-/// - A `POST` whose key holds a forbidden character: both refuse it; the official emulator
-///   answers the generic parse text (measured with `{"a.b":1}` too), fireemu the key text.
-const KNOWN_DIFFERENCES: [(&str, &str, &str, bool); 3] = [
+const KNOWN_DIFFERENCES: [(&str, &str, &str, bool); 2] = [
     ("keylen-root", "a765+ff", "PUT", false),
     ("keylen-u", "a764+ff", "PATCH", false),
-    ("forbidden", "*", "POST", true),
 ];
 
 struct Row {

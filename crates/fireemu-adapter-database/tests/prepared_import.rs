@@ -171,8 +171,24 @@ fn a_file_with_server_values_is_checked_against_the_given_limits() {
     assert!(prepare_import("p", deep.to_owned(), &Limits::default()).is_ok());
     assert!(prepare_import("p", deep.to_owned(), &limits).is_err());
     let shallow = prepare_import("p", r#"{"a":{".sv":"timestamp"}}"#.to_owned(), &limits).unwrap();
-    // Until it is installed it holds the text, whose server values resolve then.
-    assert_eq!(shallow.retained_bytes(), 25);
+    let deeper = prepare_import(
+        "p",
+        r#"{"a":{"b":{".sv":"timestamp"}},"c":"payload-text"}"#.to_owned(),
+        &limits,
+    )
+    .unwrap();
+    // Until it is installed it holds the pre-parsed body, whose size reflects the parsed structure.
+    assert!(
+        shallow.retained_bytes() >= 25,
+        "{}",
+        shallow.retained_bytes()
+    );
+    assert!(
+        deeper.retained_bytes() > shallow.retained_bytes(),
+        "deeper={} shallow={}",
+        deeper.retained_bytes(),
+        shallow.retained_bytes()
+    );
 }
 
 #[test]
@@ -561,8 +577,8 @@ fn an_import_reads_members_as_the_rest_body_reader_does_in_both_profiles() {
 
 /// A file that spreads an object over many repeats of one key, each adding a member that
 /// begins with `.`, then replaces it with a scalar (the shape of the member-union issue). An
-/// import reads it in time linear in the file in both profiles: only a `POST` measures the
-/// union of the repeated members, so preparing and installing the import never builds it.
+/// import reads it without building the member union (verified deterministically in `rest`'s
+/// unit tests) and installs the same data in both profiles.
 #[test]
 fn an_import_of_a_wide_object_spread_over_a_repeated_key_takes_linear_time() {
     let repeats = 20_000;
@@ -572,7 +588,6 @@ fn an_import_of_a_wide_object_spread_over_a_repeated_key_takes_linear_time() {
     }
     text.push_str(r#""a":0}"#);
     for strict in [false, true] {
-        let started = std::time::Instant::now();
         let mut db = Database::new(
             RestOptions {
                 production_shapes: strict,
@@ -582,12 +597,58 @@ fn an_import_of_a_wide_object_spread_over_a_repeated_key_takes_linear_time() {
         );
         let installed = prepare_import_as("t1", text.clone(), &Limits::default(), !strict)
             .and_then(|import| db.install_import(import, NOW));
-        let elapsed = started.elapsed();
         assert!(installed.is_ok(), "strict={strict}: {installed:?}");
         assert_eq!(exported(&mut db), r#"{"a":0}"#, "strict={strict}");
+    }
+}
+
+/// With raised write limits past the parser's nesting limit, a repeated key whose first
+/// occurrence is `null` must still decline the streaming import and match `PUT /.json`.
+#[test]
+fn import_matches_rest_on_null_then_value_repeated_key_beyond_shipped_depth_limit() {
+    let limits = Limits {
+        max_depth: 513,
+        max_path_bytes: 2048,
+        ..Limits::default()
+    };
+    let mut text = String::from(r#"{"a":null,"a":1,"b":"#);
+    for _ in 0..512 {
+        text.push_str(r#"{"k":"#);
+    }
+    text.push('1');
+    for _ in 0..512 {
+        text.push('}');
+    }
+    text.push('}');
+
+    for strict in [false, true] {
+        let options = RestOptions {
+            limits,
+            production_shapes: strict,
+            ..RestOptions::default()
+        };
+        let mut imported = Database::new(options.clone(), 1);
+        let installed = prepare_import_as("t1", text.clone(), &limits, !strict)
+            .and_then(|import| imported.install_import(import, NOW));
+        let mut rest = Database::new(options, 1);
+        let request = HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.json?ns=t1&disableTriggers=true&writeSizeLimit=unlimited".to_owned(),
+            headers: vec![("Authorization".to_owned(), "Bearer owner".to_owned())],
+            body: text.as_bytes().to_vec(),
+        };
+        let Handled::Response { response, .. } = rest.handle(&request, NOW) else {
+            panic!("expected response");
+        };
+        assert_eq!(
+            installed.is_ok(),
+            response.status == 200,
+            "strict={strict}: import={installed:?}, rest={}",
+            response.status
+        );
         assert!(
-            elapsed < std::time::Duration::from_secs(5),
-            "strict={strict}: {repeats} repeats took {elapsed:?}"
+            installed.is_err() && response.status == 400,
+            "strict={strict}: expected both import and REST to refuse depth 513"
         );
     }
 }

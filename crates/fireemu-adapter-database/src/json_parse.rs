@@ -4,7 +4,20 @@
 //! the correctly rounded double of its text) and records where every object key starts, so
 //! a refused key can be reported by line and column as the official emulator reports it.
 
-use std::collections::BTreeMap;
+#[cfg(test)]
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+thread_local! {
+    static UNION_CALLS: Cell<usize> = const { Cell::new(0) };
+    static HAS_NON_DOT_KEY_CHECKS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn union_calls() -> usize {
+    UNION_CALLS.with(Cell::get)
+}
 
 use fireemu_core_database::node::{Assembly, Built, VALUE_KEY};
 use fireemu_core_database::path::PRIORITY_KEY;
@@ -99,6 +112,8 @@ pub fn parse_official_members(
 /// arrays item by item, and an object or an array kept over a leaf. The official emulator
 /// measures the path-length limit while it reads, so a member a later one replaces still counts.
 pub fn parse_member_union(text: &str, with: char) -> Result<Json, ParseError> {
+    #[cfg(test)]
+    UNION_CALLS.with(|c| c.set(c.get() + 1));
     let mut parser = Parser::new(text, false);
     parser.lone = Lone::Replace(with);
     parser.members = Members::Union;
@@ -201,6 +216,22 @@ fn indexed(items: Vec<Json>) -> Json {
     )
 }
 
+/// Whether `map` holds at least one key that does not begin with `.`.
+///
+/// Since `BTreeMap` orders keys lexicographically by UTF-8 bytes and all `.`-prefixed strings
+/// form one contiguous range (`"." <= key < "/"`), every key begins with `.` if and only if
+/// both the first and last keys do.
+fn has_non_dot_key(map: &BTreeMap<String, Json>) -> bool {
+    match (map.keys().next(), map.keys().next_back()) {
+        (Some(first), Some(last)) => {
+            #[cfg(test)]
+            HAS_NON_DOT_KEY_CHECKS.with(|c| c.set(c.get() + 2));
+            !first.starts_with('.') || !last.starts_with('.')
+        }
+        _ => false,
+    }
+}
+
 /// Both values a key was given, for [`Members::Union`].
 fn union(earlier: Json, later: Json) -> Json {
     match (earlier, later) {
@@ -210,7 +241,7 @@ fn union(earlier: Json, later: Json) -> Json {
             }
             // A leaf beside children (one value of the key was `.value` or `.sv`, another had
             // children) would hide the children from the limit: the children are measured.
-            if earlier.keys().any(|key| !key.starts_with('.')) {
+            if has_non_dot_key(&earlier) {
                 earlier.remove(VALUE_KEY);
                 earlier.remove(SERVER_VALUE_KEY);
             }
@@ -716,6 +747,7 @@ impl<'a> Parser<'a> {
     fn node_object(&mut self, depth: usize, bytes: usize, limits: &Limits) -> Result<Built, Halt> {
         self.at += 1;
         let mut members = Assembly::object(depth, bytes);
+        let mut empty_keys = BTreeSet::new();
         self.skip_whitespace();
         if self.peek() == Some(b'}') {
             self.at += 1;
@@ -735,8 +767,14 @@ impl<'a> Parser<'a> {
             let value = self.node(member_depth, member_bytes, limits)?;
             // The official emulator reads a repeated key and a null `.value` its own way
             // ([`OfficialObject`]); such a file is read the long way.
-            if members.holds(&key) || (key == VALUE_KEY && value.is_nothing()) {
+            if members.holds(&key)
+                || empty_keys.contains(&key)
+                || (key == VALUE_KEY && value.is_nothing())
+            {
                 return Err(Halt::Declined);
+            }
+            if value.is_nothing() {
+                empty_keys.insert(key.clone());
             }
             members.put(key, value);
             self.skip_whitespace();
@@ -928,4 +966,81 @@ enum Decoded {
     Char(char),
     /// A surrogate unit with no partner.
     Lone,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use super::*;
+
+    #[test]
+    fn has_non_dot_key_matches_linear_scan_across_boundaries() {
+        let cases: &[&[&str]] = &[
+            &[],
+            &[".priority"],
+            &[".a", ".priority", ".sv", ".value", ".z"],
+            &["", ".priority"],
+            &["-", ".priority"],
+            &[".priority", "/"],
+            &[".priority", "a"],
+            &["!", ".priority", "z"],
+            &["a", "b"],
+        ];
+        for keys in cases {
+            let map: BTreeMap<String, Json> =
+                keys.iter().map(|k| ((*k).to_owned(), Json::Null)).collect();
+            let expected = map.keys().any(|k| !k.starts_with('.'));
+            assert_eq!(has_non_dot_key(&map), expected, "keys={keys:?}");
+        }
+    }
+
+    #[test]
+    fn parse_member_union_handles_wide_repeated_dot_keys_and_drops_leaf_when_child_added() {
+        let repeats = 20_000;
+        let mut text = String::from("{");
+        for index in 0..repeats {
+            write!(text, r#""a":{{".p{index}":1}},"#).unwrap();
+        }
+        text.push_str(r#""a":{".value":1},"a":{"child":2}}"#);
+        let checks_before = HAS_NON_DOT_KEY_CHECKS.with(Cell::get);
+        let merged = parse_member_union(&text, '?').unwrap();
+        let checks_after = HAS_NON_DOT_KEY_CHECKS.with(Cell::get);
+        let delta = checks_after.saturating_sub(checks_before);
+        // Each object merge inspects only the two endpoints (2 keys), never scanning all N keys.
+        assert!(
+            delta >= 2 * repeats && delta <= 2 * (repeats + 4),
+            "expected O(1) key checks per merge, saw {delta} checks for {repeats} repeats"
+        );
+        let Json::Object(root) = merged else {
+            panic!("expected root object");
+        };
+        let Some(Json::Object(a)) = root.get("a") else {
+            panic!("expected object under a");
+        };
+        assert_eq!(a.len(), repeats + 1);
+        assert!(a.contains_key("child"));
+        assert!(!a.contains_key(VALUE_KEY));
+    }
+
+    #[test]
+    fn parse_node_declines_repeated_key_after_null_or_empty_value() {
+        let limits = Limits {
+            max_depth: 513,
+            max_path_bytes: 2048,
+            ..Limits::default()
+        };
+        for body in [
+            r#"{"a":null,"a":1}"#,
+            r#"{"a":null,"a":null}"#,
+            r#"{"a":{},"a":1}"#,
+            r#"{"a":{".priority":null},"a":1}"#,
+        ] {
+            let read = parse_node(body, &limits, Some('?')).unwrap();
+            assert!(
+                matches!(read, Read::Declined),
+                "expected Read::Declined for {body}"
+            );
+        }
+    }
 }

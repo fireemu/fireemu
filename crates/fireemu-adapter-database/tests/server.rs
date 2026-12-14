@@ -1875,3 +1875,84 @@ async fn foreign_origin_headers_are_refused_on_rest_options_websocket_and_long_p
         );
     }
 }
+
+#[tokio::test]
+async fn rules_put_over_http_refuses_trailing_slash_and_keeps_stream_auth_format() {
+    use fireemu_adapter_database::rest::{Credentials, RulesMode};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let database = Arc::new(Mutex::new(Database::new(
+        RestOptions {
+            credentials: Credentials {
+                strict: true,
+                id_tokens: None,
+            },
+            rules: RulesMode::DenyAll,
+            ..RestOptions::default()
+        },
+        1,
+    )));
+    tokio::spawn(serve(
+        listener,
+        Arc::clone(&database),
+        ServerConfig::default(),
+    ));
+
+    let send_raw = |head: String, body: &str| {
+        let address = address.clone();
+        let body = body.to_owned();
+        async move {
+            let mut stream = TcpStream::connect(&address).await.unwrap();
+            let req = format!(
+                "{head}Host: {address}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            String::from_utf8_lossy(&response).into_owned()
+        }
+    };
+
+    // Valid owner rules PUT succeeds over HTTP and installs the rules.
+    let installed_rules = r#"{"rules":{".read":true,".write":false}}"#;
+    let ok = send_raw(
+        "PUT /.settings/rules.json?ns=t1 HTTP/1.1\r\nAuthorization: Bearer owner\r\n".to_owned(),
+        installed_rules,
+    )
+    .await;
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+
+    // Trailing slash on the rules route is refused with 400 and leaves installed rules intact.
+    let slash = send_raw(
+        "PUT /.settings/rules.json/?ns=t1 HTTP/1.1\r\nAuthorization: Bearer owner\r\n".to_owned(),
+        r#"{"rules":{".read":false,".write":false}}"#,
+    )
+    .await;
+    assert!(slash.starts_with("HTTP/1.1 400"), "{slash}");
+
+    // Invalid JWT with Accept: text/event-stream answers plain-text 401 and leaves rules intact.
+    let stream_401 = send_raw(
+        "PUT /.settings/rules.json?ns=t1&auth=a.b.c HTTP/1.1\r\nAccept: text/event-stream\r\n"
+            .to_owned(),
+        r#"{"rules":{".read":false,".write":false}}"#,
+    )
+    .await;
+    assert!(stream_401.starts_with("HTTP/1.1 401"), "{stream_401}");
+    assert!(
+        stream_401
+            .to_ascii_lowercase()
+            .contains("content-type: text/plain"),
+        "expected text/plain 401 for event-stream Accept, got: {stream_401}"
+    );
+
+    // Installed rules remain unchanged after both rejected requests.
+    let current = send_raw(
+        "GET /.settings/rules.json?ns=t1 HTTP/1.1\r\nAuthorization: Bearer owner\r\n".to_owned(),
+        "",
+    )
+    .await;
+    assert!(current.starts_with("HTTP/1.1 200"), "{current}");
+    assert!(current.ends_with(installed_rules), "{current}");
+}

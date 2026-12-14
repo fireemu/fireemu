@@ -74,14 +74,15 @@ fn agree_exactly(text: &str, limits: &Limits, lone: Option<char>) {
     }
 }
 
-/// A file the official emulator reads member by member in its own way (a child given twice, a
-/// null `.value`) is declined, so that the import reads it the long way with the profile's
-/// reading. A null followed by a value of the same key reads the same either way and is built.
+/// A file the official emulator reads member by member in its own way (any repeated key, even
+/// after a null or empty value, or a null `.value`) is declined, so that the import reads it
+/// the long way with the profile's reading and shares the parser's nesting limit.
 #[test]
 fn a_file_the_official_emulator_reads_its_own_way_is_declined() {
     let limits = Limits::default();
     for text in [
         r#"{"a":1,"a":null}"#,
+        r#"{"a":null,"a":1}"#,
         r#"{"a":1,"a":2}"#,
         r#"{"x":{"a":{"b":1},"a":{"c":2}}}"#,
         r#"[{"a":1,"a":null}]"#,
@@ -102,7 +103,6 @@ fn a_plain_file_is_built_without_a_parsed_value() {
         "5",
         "\"s\"",
         r#"{"a":{"b":[1,null,{"c":true}],"d":2.5},"e":"x"}"#,
-        r#"{"a":null,"a":1}"#,
         r#"{"a":{"b":null}}"#,
         r#"{".priority":1,"a":1}"#,
         r#"{"a":{".value":"x",".priority":"p"}}"#,

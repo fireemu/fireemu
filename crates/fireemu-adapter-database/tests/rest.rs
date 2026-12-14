@@ -295,6 +295,7 @@ fn settings_are_forbidden_without_an_administrator_credential() {
 /// with a value the tree refuses before it (the first refused key is named).
 #[test]
 fn a_refused_key_is_located_in_every_body_that_can_hold_one() {
+    let parse = error("Invalid data; couldn't parse JSON object, array, or value.");
     let key = |at: &str| {
         error(&format!(
             "Invalid data; couldn't parse key beginning at {at}. Key value can't be empty or contain $ # [ ] / or ."
@@ -316,9 +317,14 @@ fn a_refused_key_is_located_in_every_body_that_can_hold_one() {
                 ("{\"ok\":{\"x\":1},\n\"a$\":1,\"b/\":2}", "2:1"),
                 ("{\"ok\":[{\"\":1}]}", "1:9"),
             ] {
+                let expected = if !strict && method == "POST" {
+                    parse.clone()
+                } else {
+                    key(at)
+                };
                 assert_eq!(
                     call(&mut db, method, "/k.json?ns=rk", body),
-                    (400, key(at)),
+                    (400, expected),
                     "{strict} {method} {body}"
                 );
             }

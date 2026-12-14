@@ -477,10 +477,23 @@ impl Database {
         text: &str,
         now: i64,
     ) -> Result<Vec<(u64, SseEvent)>, RulesError> {
+        let rules = rules_file::compile(text)?;
+        Ok(self.install_compiled_rules(namespace, text, rules, now))
+    }
+
+    /// Installs rules compiled outside the database lock and revokes listeners they no longer
+    /// allow.
+    pub(crate) fn install_compiled_rules(
+        &mut self,
+        namespace: &str,
+        text: &str,
+        rules: Rules,
+        now: i64,
+    ) -> Vec<(u64, SseEvent)> {
         // The emulator profile reads a regular expression's `\W`, `\D` and escaped letters as the
         // official emulator does; the strict profile keeps them errors (production has not
         // answered them).
-        let rules = rules_file::compile(text)?.with_jar_dialect(!self.options().production_shapes);
+        let rules = rules.with_jar_dialect(!self.options().production_shapes);
         if self
             .loaded_rules(namespace)
             .is_none_or(|loaded| loaded.text != text)
@@ -493,7 +506,7 @@ impl Database {
                 },
             );
         }
-        Ok(self.revoke(namespace, None, now))
+        self.revoke(namespace, None, now)
     }
 
     /// Loads `text` as the rules of `namespace` from outside a request (a rules file at

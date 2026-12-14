@@ -328,19 +328,17 @@ async fn answer(shared: &Arc<Shared>, request: Request<Incoming>, remote: bool) 
             .collect(),
         body: collected.to_bytes().into(),
     };
-    // Parsing can take long for a large body; it does not need the database.
+    let peer = if remote { Peer::Remote } else { Peer::Loopback };
+    if crate::rest::is_rules_put(&request) {
+        return handle_rules_put(shared, &request, peer);
+    }
     let parsed = ParsedRequest::new(&request);
-    let _admitted = shared
-        .config
-        .admission
-        .as_ref()
-        .map(|barrier| barrier.admit());
+    let _admitted = shared.config.admission.as_ref().map(|b| b.admit());
     let now = (shared.config.clock)();
     let mut database = shared
         .database
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let peer = if remote { Peer::Remote } else { Peer::Loopback };
     match database.handle_from(parsed, now, peer) {
         Handled::Response { response, events } => {
             deliver(shared, &mut database, events);
@@ -364,6 +362,43 @@ async fn answer(shared: &Arc<Shared>, request: Request<Incoming>, remote: bool) 
             spawn_keep_alive(Arc::clone(shared), id, sender.downgrade());
             streaming(response, receiver)
         }
+    }
+}
+
+/// Handles `PUT /.settings/rules.json` by authorizing under the lock, compiling/diagnosing the
+/// rules outside the lock, and installing only if compilation succeeds.
+fn handle_rules_put(shared: &Shared, request: &HttpRequest, peer: Peer) -> Response<Body> {
+    let _admitted = shared
+        .config
+        .admission
+        .as_ref()
+        .map(|barrier| barrier.admit());
+    let namespace = {
+        let now = (shared.config.clock)();
+        let mut database = shared
+            .database
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match database.authorize_rules_put(request, now, peer) {
+            Ok(namespace) => namespace,
+            Err(response) => return full(response),
+        }
+    };
+    let (text, rules) = match crate::rest::compile_rules_put(&request.body) {
+        Ok(compiled) => compiled,
+        Err(response) => return full(response),
+    };
+    let now = (shared.config.clock)();
+    let mut database = shared
+        .database
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match database.finish_rules_put(&namespace, &text, rules, now) {
+        Handled::Response { response, events } => {
+            deliver(shared, &mut database, events);
+            full(response)
+        }
+        Handled::Stream { .. } => unreachable!("rules PUT never returns a stream"),
     }
 }
 
@@ -1016,5 +1051,84 @@ mod tests {
             body: b"hello".to_vec(),
         });
         assert_eq!(written(ordinary).await, (200, Some(5), b"hello".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn server_rules_put_authorizes_before_compiling_and_refuses_trailing_slash() {
+        let shared = shared();
+        {
+            let mut db = shared.database.lock().unwrap();
+            *db = Database::new(
+                RestOptions {
+                    rules: crate::rest::RulesMode::DenyAll,
+                    ..RestOptions::default()
+                },
+                1,
+            );
+        }
+        let before = crate::rest::rules_compile_calls();
+
+        // Anonymous and remote rules PUTs must be rejected without compiling.
+        let anon = HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.settings/rules.json?ns=t1".to_owned(),
+            headers: Vec::new(),
+            body: br#"{"rules":{".read":true}}"#.to_vec(),
+        };
+        assert_eq!(
+            written(handle_rules_put(&shared, &anon, Peer::Loopback))
+                .await
+                .0,
+            403
+        );
+        let remote = HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.settings/rules.json?ns=t1".to_owned(),
+            headers: vec![("Authorization".to_owned(), "Bearer owner".to_owned())],
+            body: br#"{"rules":{".read":true}}"#.to_vec(),
+        };
+        assert_eq!(
+            written(handle_rules_put(&shared, &remote, Peer::Remote))
+                .await
+                .0,
+            403
+        );
+        assert_eq!(crate::rest::rules_compile_calls(), before);
+
+        // Authorized loopback owner compiles once and installs.
+        let ok_req = HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.settings/rules.json?ns=t1".to_owned(),
+            headers: vec![("Authorization".to_owned(), "Bearer owner".to_owned())],
+            body: br#"{"rules":{".read":true,".write":false}}"#.to_vec(),
+        };
+        assert_eq!(
+            written(handle_rules_put(&shared, &ok_req, Peer::Loopback))
+                .await
+                .0,
+            200
+        );
+        assert_eq!(crate::rest::rules_compile_calls(), before + 1);
+
+        // Trailing slash bypasses rules PUT fast path and is refused with 400 by normal dispatch.
+        let slash = HttpRequest {
+            method: "PUT".to_owned(),
+            target: "/.settings/rules.json/?ns=t1".to_owned(),
+            headers: vec![("Authorization".to_owned(), "Bearer owner".to_owned())],
+            body: br#"{"rules":{".read":false}}"#.to_vec(),
+        };
+        assert!(!crate::rest::is_rules_put(&slash));
+        let parsed = ParsedRequest::new(&slash);
+        let Handled::Response { response, .. } =
+            shared
+                .database
+                .lock()
+                .unwrap()
+                .handle_from(parsed, 0, Peer::Loopback)
+        else {
+            panic!("expected response");
+        };
+        assert_eq!(response.status, 400);
+        assert_eq!(crate::rest::rules_compile_calls(), before + 1);
     }
 }
