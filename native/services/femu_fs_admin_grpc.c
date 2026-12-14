@@ -694,7 +694,7 @@ static bool ga_decode(const ga_msg_t *m, femu_slice_t pb, ga_buf_t *out, uint32_
 
 /* --- The methods --- */
 
-typedef enum { GA_PROJECT, GA_DATABASE, GA_COLLECTION_GROUP, GA_INDEX, GA_FIELD, GA_OPERATION } ga_resource_t;
+typedef enum { GA_PROJECT, GA_DATABASE, GA_COLLECTION_GROUP, GA_INDEX, GA_FIELD, GA_USER_CREDS, GA_OPERATION } ga_resource_t;
 
 typedef enum {
   GA_BODY_NONE,
@@ -731,6 +731,9 @@ typedef struct {
 #define GA_Q_LIST(f, s, t, always)                                                                                    \
   {{"filter", f, GA_STR, false}, {"pageToken", t, GA_STR, false}, {(always) ? "pageSize" : NULL, s, GA_INT32, true}}
 
+/* UserCreds requests share the collection's refusal, even when the RPC names an individual credential. */
+#define GA_CREDS(rpc, kind) {GA_ADMIN, rpc, "GET", 0U, 1U, kind, "/userCreds", GA_BODY_NONE, 0U, NULL, GA_Q_NONE, NULL}
+
 static const ga_method_t k_ga_methods[] = {
     {GA_ADMIN, "CreateIndex", "POST", 0U, 1U, GA_COLLECTION_GROUP, "/indexes", GA_BODY_FIELD, 2U, &k_ga_index, GA_Q_NONE,
      &k_ga_operation},
@@ -758,6 +761,13 @@ static const ga_method_t k_ga_methods[] = {
      {{"updateMask", 2U, GA_MASK, false}, {NULL, 0U, GA_STR, false}, {NULL, 0U, GA_STR, false}}, &k_ga_operation},
     {GA_ADMIN, "DeleteDatabase", "DELETE", 0U, 1U, GA_DATABASE, "", GA_BODY_NONE, 0U, NULL,
      {{"etag", 3U, GA_STR, false}, {NULL, 0U, GA_STR, false}, {NULL, 0U, GA_STR, false}}, &k_ga_operation},
+    GA_CREDS("CreateUserCreds", GA_DATABASE),
+    GA_CREDS("GetUserCreds", GA_USER_CREDS),
+    GA_CREDS("ListUserCreds", GA_DATABASE),
+    GA_CREDS("EnableUserCreds", GA_USER_CREDS),
+    GA_CREDS("DisableUserCreds", GA_USER_CREDS),
+    GA_CREDS("ResetUserPassword", GA_USER_CREDS),
+    GA_CREDS("DeleteUserCreds", GA_USER_CREDS),
     {GA_LRO, "ListOperations", "GET", 0U, 4U, GA_DATABASE, "/operations", GA_BODY_NONE, 0U, NULL,
      GA_Q_LIST(1U, 2U, 3U, false), &k_ga_list_operations},
     {GA_LRO, "GetOperation", "GET", 0U, 1U, GA_OPERATION, "", GA_BODY_NONE, 0U, NULL, GA_Q_NONE, &k_ga_operation},
@@ -771,6 +781,7 @@ static const char *const k_ga_shape_database[] = {"projects", NULL, "databases",
 static const char *const k_ga_shape_group[] = {"projects", NULL, "databases", NULL, "collectionGroups", NULL};
 static const char *const k_ga_shape_index[] = {"projects", NULL, "databases", NULL, "collectionGroups", NULL, "indexes", NULL};
 static const char *const k_ga_shape_field[] = {"projects", NULL, "databases", NULL, "collectionGroups", NULL, "fields", NULL};
+static const char *const k_ga_shape_creds[] = {"projects", NULL, "databases", NULL, "userCreds", NULL};
 static const char *const k_ga_shape_operation[] = {"projects", NULL, "databases", NULL, "operations", NULL};
 
 static const char *ga_noun(ga_resource_t r, const char *const **shape, size_t *count) {
@@ -795,6 +806,10 @@ static const char *ga_noun(ga_resource_t r, const char *const **shape, size_t *c
       *shape = k_ga_shape_field;
       *count = GA_N(k_ga_shape_field);
       return "field";
+    case GA_USER_CREDS:
+      *shape = k_ga_shape_creds;
+      *count = GA_N(k_ga_shape_creds);
+      return "user credentials";
     case GA_OPERATION:
       break;
   }
@@ -848,8 +863,11 @@ static bool ga_resource_path(femu_slice_t name, ga_resource_t kind, ga_buf_t *pa
     } else {
       fits = ga_id_ok(s);
     }
-    if (seg > 0U) ga_byte(path, '/');
-    ga_routing_safe(path, s);
+    /* Validate the entire credential name, but route only its database prefix. */
+    if (kind != GA_USER_CREDS || seg < GA_N(k_ga_shape_database)) {
+      if (seg > 0U) ga_byte(path, '/');
+      ga_routing_safe(path, s);
+    }
     seg++;
     start = i + 1U;
   }
@@ -1021,7 +1039,7 @@ static bool ga_request(femu_slice_t path,
       m = &k_ga_methods[i];
     }
   }
-  /* The managed infrastructure (backups, user credentials, ...) and `WaitOperation` are not served. */
+  /* The managed infrastructure (backups, ...) and `WaitOperation` are not served. */
   if (m == NULL) return ga_refuse(FEMU_GRPC_UNIMPLEMENTED, "Method not implemented", out_status, out_message);
   if (!ga_well_formed(pb)) return ga_refuse(FEMU_GRPC_INVALID_ARGUMENT, "Malformed request", out_status, out_message);
 
@@ -1221,6 +1239,11 @@ bool femu_fs_admin_grpc(femu_services_t *svc,
     if (msg != NULL && msg->kind == FEMU_JSON_STRING && !pre.encode_err) {
       message = ga_arena_text(arena, msg->u.str_val.ptr, msg->u.str_val.len);
     }
+    goto done;
+  }
+  if (strcmp(m->suffix, "/userCreds") == 0) {
+    ga_free(&pre.framed);
+    message = "user credentials are not served";
     goto done;
   }
   if (pre.encoded) {

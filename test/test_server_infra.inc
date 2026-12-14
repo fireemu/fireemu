@@ -1085,6 +1085,63 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
 
 /* --- HTTP/1 on a product port --- */
 
+static void si_control(femu_server_t *srv, const char *method, const char *path, const char *body,
+                       const char *status, const char *expected) {
+  char request[2048];
+  static uint8_t response[65536];
+  int len = snprintf(request, sizeof(request), "%s %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                     "Content-Length: %zu\r\n\r\n%s", method, path, strlen(body), body);
+  CHECK(len > 0 && (size_t)len < sizeof(request));
+  int fd = m7_connect_loopback(srv->bound_http_port);
+  (void)si_ask(srv, fd, request, response, sizeof(response), NULL, NULL);
+  close(fd);
+  CHECK(strstr((const char *)response, status) != NULL);
+  CHECK(strstr((const char *)response, expected) != NULL);
+}
+
+static void si_control_diagnostics(femu_server_t *srv) {
+  const char *plan = "/v1/sessions/default/faultPlan";
+  si_control(srv, "GET", "/v1/limits", "", "200 OK", "AUTH-LIMIT-CUSTOM-CLAIMS-BYTES");
+  si_control(srv, "POST", "/v1/projects/demo-test/topics/jobs:publish", "{}", "404 Not Found", "no functions runtime");
+  si_control(srv, "GET", plan, "", "200 OK", "\"plan\":null");
+  si_control(srv, "PUT", plan, "{\"seed\":42,\"rules\":[{\"match\":{\"operation\":\"firestore.read\"},"
+             "\"action\":{\"type\":\"timeout\"}}]}", "200 OK", "\"rules\":1");
+  si_control(srv, "PUT", plan, "{\"rules\":[{}]}", "400 Bad Request", "match is required");
+  si_control(srv, "PUT", plan, "{\"rules\":[{\"match\":{\"operation\":\"firestore.read\"},"
+             "\"action\":{\"type\":\"transactionConflict\"}}]}", "400 Bad Request", "does not apply");
+  si_control(srv, "POST", "/v1/sessions", "{\"name\":\"other\",\"project\":\"demo-other\"}", "200 OK", "\"created\":true");
+  si_control(srv, "GET", "/v1/sessions/other/faultPlan", "", "200 OK", "\"plan\":null");
+  si_control(srv, "PUT", "/v1/sessions/other/faultPlan", "{\"rules\":[]}", "200 OK", "\"installed\":true");
+  si_control(srv, "GET", plan, "", "200 OK", "\"seed\":42");
+  si_control(srv, "DELETE", plan, "", "200 OK", "\"installed\":false");
+  si_control(srv, "GET", plan, "", "200 OK", "\"plan\":null");
+  si_control(srv, "GET", "/v1/sessions/unknown/faultPlan", "", "404 Not Found", "no session");
+  si_control(srv, "GET", "/v1/sessions/default/resources", "", "200 OK", "\"rootBudget\":64");
+  si_control(srv, "POST", "/v1/sessions/default/resources:assertQuiescent", "{\"allow\":1}", "400 Bad Request", "allow must");
+  si_control(srv, "POST", "/v1/sessions/default/resources:assertQuiescent", "{}", "500 Internal Server Error", "quiescence cannot be asserted");
+  si_control(srv, "GET", "/v1/firestore/missingIndexes", "", "409 Conflict", "strict profile");
+  femu_profile_set(&srv->services.profile, FEMU_PROFILE_STRICT);
+  si_control(srv, "GET", "/v1/sessions/default/firestore/missingIndexes", "", "200 OK", "\"indexesJson\":{}");
+  static const char query[] =
+      "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}],\"orderBy\":[{\"field\":{\"fieldPath\":\"a\"},"
+      "\"direction\":\"ASCENDING\"},{\"field\":{\"fieldPath\":\"b\"},\"direction\":\"DESCENDING\"}]}}";
+  char request[1024];
+  static uint8_t response[8192];
+  snprintf(request, sizeof(request), "POST /v1/projects/demo-test/databases/(default)/documents:runQuery HTTP/1.1\r\n"
+           "Host: localhost\r\nAuthorization: Bearer owner\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n%s", strlen(query), query);
+  for (unsigned i = 0U; i < 2U; i++) {
+    int fd = m7_connect_loopback(srv->bound_firestore_port);
+    (void)si_ask(srv, fd, request, response, sizeof(response), NULL, NULL);
+    close(fd);
+    CHECK(strstr((const char *)response, "FAILED_PRECONDITION") != NULL);
+  }
+  si_control(srv, "GET", "/v1/firestore/missingIndexes", "", "200 OK", "\"collectionGroup\":\"items\"");
+  si_control(srv, "DELETE", "/v1/sessions/default/firestore/missingIndexes", "", "200 OK", "\"cleared\":1");
+  femu_profile_set(&srv->services.profile, FEMU_PROFILE_EMULATOR);
+  si_control(srv, "DELETE", "/v1/firestore/missingIndexes", "", "200 OK", "\"cleared\":0");
+  si_control(srv, "DELETE", "/v1/sessions/default/firestore/missingIndexes", "", "200 OK", "\"cleared\":0");
+}
+
 /* Whole answers, pipelining, bodies (`Content-Length` and chunked), `100 Continue`, a declined route, and answers a
  * handler did not keep to. */
 static FEMU_TEST_NOINLINE void test_server_infra_product_http1(void) {
@@ -1092,6 +1149,7 @@ static FEMU_TEST_NOINLINE void test_server_infra_product_http1(void) {
   si_ops(&ops);
   femu_server_t srv;
   si_start(&srv, &ops);
+  si_control_diagnostics(&srv);
   static uint8_t buf[65536];
   bool closed = false;
 

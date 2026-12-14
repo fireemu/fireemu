@@ -6,6 +6,7 @@
 typedef struct {
   char name[FEMU_SESSION_ID_MAX + 1U];
   char project[FEMU_SESSION_ID_MAX + 1U];
+  char *fault_plan; /* Normalized JSON owned by the session. */
   char **buckets; /* a sorted set, as the reference's `BTreeSet` */
   size_t bucket_count;
   char **api_keys;

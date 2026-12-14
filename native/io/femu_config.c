@@ -836,6 +836,7 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   if (mode != NULL) {
     if (mode->kind == FEMU_JSON_STRING && femu_slice_eq(mode->u.str_val, femu_slice_from_cstr("realtime"))) {
       cfg->clock_frozen = false;
+      cfg->clock_realtime = true;
     } else if (mode->kind == FEMU_JSON_STRING && femu_slice_eq(mode->u.str_val, femu_slice_from_cstr("frozen"))) {
       cfg->clock_frozen = true;
     } else {
@@ -3062,12 +3063,15 @@ void femu_config_destroy(femu_config_t *cfg) {
 static bool config_parse_document(femu_slice_t text, bool is_toml, const char *label, cfg_ctx_t *c,
                                   femu_arena_t *inspection_arena, femu_json_val_t *inspection_root) {
   femu_config_t *out = c->cfg;
-  memset(out, 0, sizeof(*out));
-  femu_profile_init(&out->profile);
-  femu_profile_set(&out->profile, FEMU_PROFILE_STRICT);
-  femu_profile_set_production_exact(&out->profile, false);
-  out->require_demo_prefix = true;
-  out->pubsub_push_minimum_redelivery_interval_millis = FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_DEFAULT_MILLIS;
+  /* The snapshot bridge only needs the syntax tree, without runtime settings. */
+  if (out != NULL) {
+    memset(out, 0, sizeof(*out));
+    femu_profile_init(&out->profile);
+    femu_profile_set(&out->profile, FEMU_PROFILE_STRICT);
+    femu_profile_set_production_exact(&out->profile, false);
+    out->require_demo_prefix = true;
+    out->pubsub_push_minimum_redelivery_interval_millis = FEMU_CONFIG_PUBSUB_PUSH_REDELIVERY_DEFAULT_MILLIS;
+  }
   if (text.len > FEMU_CONFIG_MAX_BYTES) return cfg_fail(c, "config is larger than %u bytes", FEMU_CONFIG_MAX_BYTES);
   if (text.len > 0U && memchr(text.ptr, '\0', text.len) != NULL) return cfg_fail(c, "config holds a NUL byte");
   femu_arena_t scratch;
@@ -3097,10 +3101,12 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
   if (ok && femu_json_parse_preserve_number_kinds_ex(json, arena, opts, &root) != FEMU_JSON_OK) {
     ok = cfg_fail(c, "config does not parse");
   }
-  if (ok) ok = read_document(c, &root, arena);
+  if (ok && !out && is_toml && !member(&root, "schemaVersion"))
+    ok = cfg_fail(c, "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)");
+  if (ok && out != NULL) ok = read_document(c, &root, arena);
   if (ok && inspection_root != NULL) *inspection_root = root;
   if (inspection_arena == NULL) femu_arena_destroy(arena);
-  if (!ok) femu_config_destroy(out);
+  if (!ok && out != NULL) femu_config_destroy(out);
   return ok;
 }
 
@@ -3125,8 +3131,10 @@ static bool ends_with_toml(const char *path) {
 
 static bool config_load_document(const char *path, cfg_ctx_t *c, femu_arena_t *inspection_arena,
                                  femu_json_val_t *inspection_root) {
-  memset(c->cfg, 0, sizeof(*c->cfg));
-  femu_profile_init(&c->cfg->profile);
+  if (c->cfg != NULL) {
+    memset(c->cfg, 0, sizeof(*c->cfg));
+    femu_profile_init(&c->cfg->profile);
+  }
   FILE *fp = fopen(path, "rb");
   if (fp == NULL) return cfg_fail(c, "cannot read: %s", strerror(errno));
   char *buf = (char *)malloc((size_t)FEMU_CONFIG_MAX_BYTES + 1U);
@@ -3181,6 +3189,10 @@ static bool inspect_cli(const char *path, femu_config_t *out, femu_config_note_f
   }
   femu_ps_buf_free(&detail);
   return ok;
+}
+
+bool femu_config_read_raw_cli(const char *path, femu_arena_t *arena, femu_json_val_t *document) {
+  return inspect_cli(path, NULL, NULL, NULL, arena, document, NULL, "");
 }
 
 bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,

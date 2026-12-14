@@ -4,6 +4,7 @@
 #include "femu_http_drain_policy.h"
 #include "femu_control_diagnostics.h"
 #include "femu_server.h"
+#include "femu_ui.h"
 #include "femu_hosting.h"
 #include "femu_remote_config.h"
 #include "femu_logging_emulator.h"
@@ -1332,6 +1333,12 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   const size_t suffix_len = sizeof(k_resources_suffix) - 1U;
   bool is_resources = (p.len >= prefix_len + suffix_len && memcmp(p.ptr, k_session_prefix, prefix_len) == 0 &&
                        memcmp(p.ptr + p.len - suffix_len, k_resources_suffix, suffix_len) == 0);
+  static const char assertion[] = "/resources:assertQuiescent";
+  static const char missing[] = "/firestore/missingIndexes";
+  bool session_path = p.len >= prefix_len && memcmp(p.ptr, k_session_prefix, prefix_len) == 0;
+  bool diagnostic = femu_control_function_diagnostic(p) || femu_slice_eq(p, femu_slice_from_cstr("/v1/firestore/missingIndexes")) ||
+                    (session_path && (femu_control_diagnostic_ends_with(p, assertion, sizeof(assertion) - 1U) ||
+                                      femu_control_diagnostic_ends_with(p, missing, sizeof(missing) - 1U)));
   static const femu_http_header_t k_no_store[] = {
       {{(const uint8_t *)"Cache-Control", 13U}, {(const uint8_t *)"no-store", 8U}}};
   if (srv->non_loopback_control_auth && !is_health && !is_root_get && !request_token_matches(srv, req)) {
@@ -1340,7 +1347,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         "every control request needs Authorization: Bearer <control token> (FIREEMU_CONTROL_TOKEN in a fireemu exec "
         "command)\"}}";
     send_http1_slice(srv, c, 403U, "Forbidden", "application/json; charset=utf-8",
-                     is_resources ? k_no_store : NULL, is_resources ? 1U : 0U,
+                     is_resources || diagnostic ? k_no_store : NULL, is_resources || diagnostic ? 1U : 0U,
                      femu_slice_from_cstr(k_nl_token_err), ka);
     return;
   }
@@ -1365,7 +1372,6 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     return;
   }
 
-  const bool diagnostic = femu_control_function_diagnostic(p);
   if (diagnostic) is_privileged = true;
   if (!is_privileged && !is_health) {
     /* Functions history and logs require a control token for browser callers. */
@@ -1423,6 +1429,14 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     return;
   }
 
+  if (femu_slice_eq(m, femu_slice_from_cstr("GET")) && femu_slice_eq(p, femu_slice_from_cstr("/v1/limits"))) {
+    static const char limits[] =
+#include "femu_control_limits.inc"
+    ;
+    send_http1_json(srv, c, 200U, "OK", limits, ka);
+    return;
+  }
+
   /* The asynchronous verb binds the complete raw name before ordinary session dispatch. */
   static const char await_suffix[] = ":awaitIdle";
   const size_t await_len = sizeof(await_suffix) - 1U;
@@ -1472,6 +1486,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
+    femu_sessions_clear_plan(srv->sessions, femu_slice_from_cstr("default"));
     for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
       if (srv->store.snapshots[i].valid) {
         femu_slice_t sname = femu_slice_from_bytes(
@@ -1721,6 +1736,46 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     }
   }
 
+
+  /* The project spelling and the default session spelling feed the same Functions publisher. */
+  static const char project_prefix[] = "/v1/projects/";
+  static const char topic_suffix[] = ":publish";
+  static const char topic_path[] = "/topics/";
+  if (femu_slice_eq(m, femu_slice_from_cstr("POST")) && p.len >= sizeof(project_prefix) - 1U + sizeof(topic_suffix) - 1U &&
+      memcmp(p.ptr, project_prefix, sizeof(project_prefix) - 1U) == 0 &&
+      femu_control_diagnostic_ends_with(p, topic_suffix, sizeof(topic_suffix) - 1U)) {
+    const uint8_t *project = p.ptr + sizeof(project_prefix) - 1U;
+    const uint8_t *end = p.ptr + p.len - (sizeof(topic_suffix) - 1U);
+    const uint8_t *slash = memchr(project, '/', (size_t)(end - project));
+    if (slash == NULL || (size_t)(end - slash) <= sizeof(topic_path) - 1U ||
+        memcmp(slash, topic_path, sizeof(topic_path) - 1U) != 0 ||
+        memchr(slash + sizeof(topic_path) - 1U, '/', (size_t)(end - slash) - (sizeof(topic_path) - 1U)) != NULL) {
+      send_http1_json(srv, c, 404U, "Not Found", "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}", ka);
+      return;
+    }
+    if (srv->fn_rt == NULL) {
+      send_http1_json(srv, c, 404U, "Not Found", "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no functions runtime is configured\"}}", ka);
+      return;
+    }
+    if (!femu_slice_eq(femu_slice_from_bytes(project, (size_t)(slash - project)), femu_slice_from_cstr(srv->project_id))) {
+      char message[256];
+      snprintf(message, sizeof(message), "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : this runtime serves project %s\"}}", srv->project_id);
+      send_http1_json(srv, c, 404U, "Not Found", message, ka);
+      return;
+    }
+    static const char prefix[] = "/v1/sessions/default/pubsub";
+    size_t tail = (size_t)(p.ptr + p.len - slash);
+    uint8_t *path = femu_arena_alloc(&srv->scratch_arena, sizeof(prefix) - 1U + tail);
+    if (path == NULL) {
+      send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"message\":\"INTERNAL\"}}", ka);
+      return;
+    }
+    memcpy(path, prefix, sizeof(prefix) - 1U);
+    memcpy(path + sizeof(prefix) - 1U, slash, tail);
+    femu_http1_req_t alias = *req;
+    alias.path_raw = femu_slice_from_bytes(path, sizeof(prefix) - 1U + tail);
+    if (femu_fn_runtime_handle_control_http1(srv->fn_rt, c, &alias)) return;
+  }
 
   if (femu_fn_runtime_handle_control_http1(srv->fn_rt, c, req)) {
     return;
@@ -4732,6 +4787,7 @@ static const char *product_host(const femu_server_config_t *cfg, size_t index) {
     case FEMU_PRODUCT_PUBSUB: return cfg->hosts.pubsub;
     case FEMU_PRODUCT_TASKS: return cfg->hosts.tasks;
     case FEMU_PRODUCT_EVENTARC: return cfg->hosts.eventarc;
+    case FEMU_UI_PRODUCT_SLOT: return cfg->hosts.ui;
     case FEMU_HUB_SLOT: return cfg->hosts.hub;
     default: return NULL;
   }
@@ -4865,6 +4921,8 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   srv->scheduler = cfg->scheduler;
   srv->functions_max_running = cfg->functions_max_running == 0U ? FEMU_SERVER_DEFAULT_FUNCTIONS_CONCURRENCY : cfg->functions_max_running;
   srv->functions_date_configured = cfg->functions_date_configured;
+  srv->clock_start_pinned = cfg->has_clock_start;
+  srv->functions_source = cfg->functions_dir;
   srv->functions_date_virtual = cfg->functions_date_virtual;
   srv->functions_timers_virtual = cfg->functions_timers_virtual;
   srv->functions_task_deadline_seconds = cfg->functions_task_deadline_seconds;
@@ -5244,7 +5302,9 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     int na = auth ? snprintf(auth_env, sizeof(auth_env), ",\"FIREBASE_AUTH_EMULATOR_HOST\":\"%s:%u\"", control_host, auth) : 0;
     int ne = fn ? snprintf(functions_env, sizeof(functions_env), ",\"FIREEMU_FUNCTIONS_HOST\":\"%s:%u\"", fn_host, fn) : 0;
     int nu = fn ? snprintf(functions_url, sizeof(functions_url), ",\"functionsUrl\":\"http://%s:%u\"", fn_host, fn) : 0;
-    int nui = ui_p ? snprintf(ui_url, sizeof(ui_url), "\"http://127.0.0.1:%u/ui/\"", ui_p) : 4;
+    char ui_host[64];
+    int nui = ui_p ? snprintf(ui_url, sizeof(ui_url), "\"http://%s:%u/ui/\"",
+                              connectable_host(cfg->hosts.ui, ui_host), ui_p) : 4;
     /* Each enabled product contributes a leading comma after the two project variables. */
     char log_env[112] = "", log_urls[192] = "";
     if (*srv->logging_addr) {

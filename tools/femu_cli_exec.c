@@ -122,14 +122,14 @@ static int parse(execution *x, int argc, char **argv) {
       x->up[x->count++] = arg;
     } else {
       char *original = arg;
-      if (!strcmp(arg, "-P")) arg = "--project";
+      if (femu_cli_project_flag(arg)) arg = "--project";
       if (!strcmp(arg, "--auth-port")) arg = "--http-port";
       int service = 0;
       while (service < DATACONNECT && (!ports[service] || strcmp(ports[service], arg))) ++service;
       if (service == DATACONNECT && strcmp(arg, "--project") && strcmp(arg, "--only") &&
           strcmp(arg, "--config") && strcmp(arg, "--firebase-json") && strcmp(arg, "--ready-file") &&
           strcmp(arg, "--functions") && strcmp(arg, "--log-verbosity") && strcmp(arg, "--import") &&
-          strcmp(arg, "--export-on-exit")) {
+          strcmp(arg, "--clock-start") && strcmp(arg, "--export-on-exit")) {
         fprintf(stderr, "error: unknown argument %s\n", arg);
         return 2;
       }
@@ -174,10 +174,15 @@ static int parse(execution *x, int argc, char **argv) {
       else if (!strcmp(arg, "--export-on-exit")) x->export_dir = value;
       else if (!strcmp(arg, "--import")) x->import_dir = value;
       else if (!strcmp(arg, "--log-verbosity")) {
-        x->quiet = !strcasecmp(value, "quiet") || !strcasecmp(value, "silent");
-        if (x->quiet) value = "quiet";
-        else if (strcasecmp(value, "info") && strcasecmp(value, "debug")) {
+        if (!femu_cli_verbosity(value, &x->quiet)) {
           fprintf(stderr, "error: --log-verbosity \"%s\" is not one of quiet, silent, info, debug\n", value);
+          return 2;
+        }
+      } else if (!strcmp(arg, "--clock-start")) {
+        femu_i128_t start;
+        size_t at;
+        if (!femu_cli_clock_start(value, &start, &at)) {
+          fprintf(stderr, "error: --clock-start: invalid RFC 3339 timestamp at byte %zu\n", at);
           return 2;
         }
       }

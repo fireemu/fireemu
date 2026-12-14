@@ -27,6 +27,7 @@ static void free_strings(char **items, size_t count) {
 }
 
 static void session_release(session_t *s) {
+  free(s->fault_plan);
   free_strings(s->buckets, s->bucket_count);
   free_strings(s->api_keys, s->api_key_count);
   femu_session_snapshots_clear(&s->snapshots);
@@ -59,6 +60,14 @@ static const session_t *find_session(const femu_session_registry_t *reg, femu_sl
     if (slice_is(name, reg->rows[i].name)) return &reg->rows[i];
   }
   return NULL;
+}
+
+void femu_sessions_clear_plan(femu_session_registry_t *reg, femu_slice_t name) {
+  session_t *row = reg != NULL ? (session_t *)find_session(reg, name) : NULL;
+  if (row != NULL) {
+    free(row->fault_plan);
+    row->fault_plan = NULL;
+  }
 }
 
 const char *femu_sessions_project(const femu_session_registry_t *reg, femu_slice_t name) {
@@ -405,6 +414,7 @@ static bool route_reply(femu_server_route_reply_t *reply, uint16_t status, const
   reply->reason = status == 200U   ? "OK"
                   : status == 400U ? "Bad Request"
                   : status == 404U ? "Not Found"
+                  : status == 405U ? "Method Not Allowed"
                   : status == 409U ? "Conflict"
                   : status == 429U ? "Too Many Requests"
                                    : "Internal Server Error";
@@ -714,6 +724,7 @@ static bool reply_session_reset(femu_server_t *srv, femu_server_route_reply_t *r
   if (st != 200U) return route_error(srv, reply, st, st == 404U ? "NOT_FOUND" : "INTERNAL");
   reply->notify_listeners = true;
   femu_slice_t owner = femu_slice_from_cstr(project);
+  femu_sessions_clear_plan(reg, session);
   femu_ps_port_reset_scope(srv, &owner);
   char body[96U + 4U * (FEMU_SESSION_ID_MAX + 1U)];
   (void)snprintf(body, sizeof(body), "{\"project\":\"%s\",\"reset\":true,\"scope\":\"project\",\"session\":\"%.*s\"}", project,
@@ -908,6 +919,296 @@ static bool path_ends_with(femu_slice_t path, const char *suffix) {
   return path.len >= n && memcmp(path.ptr + path.len - n, suffix, n) == 0;
 }
 
+static const femu_json_val_t *control_field(const femu_json_val_t *obj, const char *key) {
+  return femu_json_object_get(obj, femu_slice_from_cstr(key));
+}
+
+static femu_slice_t control_string(const femu_json_val_t *obj, const char *key) {
+  const femu_json_val_t *v = control_field(obj, key);
+  return v != NULL && v->kind == FEMU_JSON_STRING ? v->u.str_val : femu_slice_from_bytes(NULL, 0U);
+}
+
+static bool control_uint(const femu_json_val_t *v, uint64_t *out) {
+  if (v != NULL && v->kind == FEMU_JSON_INT64 && v->u.int64_val >= 0) *out = (uint64_t)v->u.int64_val;
+  else if (v != NULL && v->kind == FEMU_JSON_UINT64) *out = v->u.uint64_val;
+  else return false;
+  return true;
+}
+
+static void put_uint(femu_sbuf_t *buf, uint64_t value) {
+  char text[32];
+  snprintf(text, sizeof(text), "%" PRIu64, value);
+  (void)femu_sbuf_puts(buf, text);
+}
+
+static void put_optional_string(femu_sbuf_t *buf, const femu_json_val_t *obj, const char *key) {
+  const femu_json_val_t *v = control_field(obj, key);
+  if (v != NULL && v->kind == FEMU_JSON_STRING) (void)femu_sbuf_put_json_str(buf, v->u.str_val);
+  else (void)femu_sbuf_puts(buf, "null");
+}
+
+/* Validate and normalize each rule before publishing any part of the new plan. */
+static const char *put_fault_rule(femu_sbuf_t *buf, const femu_json_val_t *rule) {
+  static const char *const operations[] = {
+      "firestore.commit", "firestore.read", "firestore.beginTransaction", "storage.upload", "storage.read",
+      "storage.delete", "storage.list", "storage.request", "functions.invoke", "functions.deliver"};
+  const femu_json_val_t *match = control_field(rule, "match");
+  if (match == NULL) return ".match is required";
+  femu_slice_t op = control_string(match, "operation");
+  const femu_json_val_t *event = control_field(match, "eventType");
+  if (control_field(match, "operation") == NULL && event != NULL && event->kind == FEMU_JSON_STRING)
+    op = femu_slice_from_cstr("functions.deliver");
+  bool known = false;
+  for (size_t i = 0U; i < sizeof(operations) / sizeof(*operations); i++) known |= slice_is(op, operations[i]);
+  if (!known) return ".match.operation must be one of firestore.commit, firestore.read, firestore.beginTransaction, storage.upload, storage.read, storage.delete, storage.list, storage.request, functions.invoke, functions.deliver";
+  const femu_json_val_t *nth = control_field(match, "nth");
+  uint64_t n;
+  (void)femu_sbuf_puts(buf, "{\"match\":{\"operation\":");
+  (void)femu_sbuf_put_json_str(buf, op);
+  (void)femu_sbuf_puts(buf, ",\"nth\":");
+  if (nth == NULL || nth->kind == FEMU_JSON_NULL) (void)femu_sbuf_puts(buf, "null");
+  else if (!control_uint(nth, &n) || n == 0U) return ".match.nth must be a positive integer";
+  else put_uint(buf, n);
+  (void)femu_sbuf_puts(buf, ",\"function\":");
+  put_optional_string(buf, match, "function");
+  (void)femu_sbuf_puts(buf, ",\"eventType\":");
+  put_optional_string(buf, match, "eventType");
+
+  const femu_json_val_t *action = control_field(rule, "action");
+  femu_slice_t type = control_string(action, "type");
+  (void)femu_sbuf_puts(buf, "},\"action\":{\"type\":");
+  (void)femu_sbuf_put_json_str(buf, type);
+  if (slice_is(type, "returnError")) {
+    femu_slice_t code = control_string(action, "code");
+    if (code.len == 0U) return ".action.code is required";
+    (void)femu_sbuf_puts(buf, ",\"code\":");
+    (void)femu_sbuf_put_json_str(buf, code);
+  } else if (slice_is(type, "delay")) {
+    if (!control_uint(control_field(action, "seconds"), &n) || n > 31622400U) return ".action.seconds must be 0..=31622400";
+    (void)femu_sbuf_puts(buf, ",\"seconds\":");
+    put_uint(buf, n);
+  } else if (slice_is(type, "duplicate")) {
+    if (!control_uint(control_field(action, "count"), &n) || n == 0U || n > 100U) return ".action.count must be 1..=100";
+    (void)femu_sbuf_puts(buf, ",\"count\":");
+    put_uint(buf, n);
+  } else if (!slice_is(type, "crashRunner") && !slice_is(type, "timeout") && !slice_is(type, "deadLetter") &&
+             !slice_is(type, "transactionConflict") && !slice_is(type, "dropConnection")) {
+    return ".action.type must be one of returnError, delay, duplicate, crashRunner, timeout, deadLetter, transactionConflict, dropConnection";
+  }
+  if (!femu_fault_action_allowed(slice_is(op, "functions.deliver"), slice_is(op, "functions.invoke"),
+                                 slice_is(op, "firestore.commit") || slice_is(op, "storage.upload"),
+                                 slice_is(type, "duplicate"), slice_is(type, "crashRunner") || slice_is(type, "deadLetter"),
+                                 slice_is(type, "transactionConflict")))
+    return ": action does not apply to operation";
+  (void)femu_sbuf_puts(buf, "}}");
+  return NULL;
+}
+
+static bool fault_plan_route(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply,
+                             session_t *row) {
+  char text[384];
+  if (slice_is(req->method, "GET")) {
+    femu_sbuf_t buf;
+    femu_sbuf_init(&buf, &srv->scratch_arena, 256U);
+    (void)femu_sbuf_puts(&buf, "{\"session\":");
+    (void)femu_sbuf_put_json_str(&buf, femu_slice_from_cstr(row->name));
+    (void)femu_sbuf_puts(&buf, ",\"plan\":");
+    (void)femu_sbuf_puts(&buf, row->fault_plan != NULL ? row->fault_plan : "null");
+    (void)femu_sbuf_puts(&buf, ",\"fired\":[],\"droppedFired\":0,\"counters\":{}}");
+    if (!femu_sbuf_finish_arena(&buf, &reply->body)) return route_error(srv, reply, 500U, "INTERNAL");
+    reply->status = 200U;
+    reply->reason = "OK";
+    reply->content_type = "application/json";
+    return true;
+  }
+  char *next = NULL;
+  if (slice_is(req->method, "PUT")) {
+    femu_json_val_t body;
+    if (femu_json_parse_preserve_number_kinds(req->body, &srv->scratch_arena, &body) != FEMU_JSON_OK)
+      return route_error(srv, reply, 400U, "INVALID_JSON_PAYLOAD");
+    const femu_json_val_t *rules = control_field(&body, "rules");
+    if (rules == NULL || rules->kind != FEMU_JSON_ARRAY) return route_error(srv, reply, 400U, "INVALID_ARGUMENT : rules must be an array");
+    uint64_t seed = 0U;
+    (void)control_uint(control_field(&body, "seed"), &seed);
+    femu_sbuf_t buf;
+    femu_sbuf_init(&buf, &srv->scratch_arena, 256U);
+    (void)femu_sbuf_puts(&buf, "{\"seed\":");
+    put_uint(&buf, seed);
+    (void)femu_sbuf_puts(&buf, ",\"rules\":[");
+    for (size_t i = 0U; i < rules->u.array_val.count; i++) {
+      if (i > 0U) (void)femu_sbuf_put_byte(&buf, ',');
+      const char *error = put_fault_rule(&buf, &rules->u.array_val.items[i]);
+      if (error != NULL) {
+        femu_sbuf_free(&buf);
+        snprintf(text, sizeof(text), "INVALID_ARGUMENT : rules[%zu]%s", i, error);
+        return route_error(srv, reply, 400U, text);
+      }
+    }
+    if (!femu_sbuf_put(&buf, "]}", 3U)) {
+      femu_sbuf_free(&buf);
+      return route_error(srv, reply, 500U, "INTERNAL");
+    }
+    next = (char *)buf.buf;
+    snprintf(text, sizeof(text), "{\"session\":\"%s\",\"installed\":true,\"rules\":%zu}", row->name, rules->u.array_val.count);
+  } else if (slice_is(req->method, "DELETE")) {
+    snprintf(text, sizeof(text), "{\"session\":\"%s\",\"installed\":false}", row->name);
+  } else return route_error(srv, reply, 405U, "METHOD_NOT_ALLOWED");
+  (void)reply_json(srv, reply, 200U, text);
+  if (reply->status == 200U) {
+    free(row->fault_plan);
+    row->fault_plan = next;
+  } else free(next);
+  return true;
+}
+
+static bool resource_assert(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply) {
+  femu_json_val_t body = {0};
+  if (req->body.len != 0U && femu_json_parse(req->body, &srv->scratch_arena, &body) != FEMU_JSON_OK)
+    return route_error(srv, reply, 400U, "INVALID_JSON_PAYLOAD");
+  const femu_json_val_t *allow = control_field(&body, "allow");
+  if (allow != NULL && allow->kind != FEMU_JSON_NULL) {
+    if (allow->kind != FEMU_JSON_ARRAY)
+      return route_error(srv, reply, 400U, "INVALID_ARGUMENT : allow must be an array of {service, kind, id, reason}");
+    if (allow->u.array_val.count > 64U)
+      return route_error(srv, reply, 400U, "INVALID_ARGUMENT : allow may list at most 64 roots");
+    static const char *const keys[] = {"service", "kind", "id", "reason"};
+    for (size_t i = 0U; i < allow->u.array_val.count; i++) {
+      for (size_t k = 0U; k < sizeof(keys) / sizeof(*keys); k++) {
+        const femu_json_val_t *value = control_field(&allow->u.array_val.items[i], keys[k]);
+        const char *error = NULL;
+        if (value == NULL || value->kind != FEMU_JSON_STRING) error = " (string) is required";
+        else if (value->u.str_val.len == 0U || value->u.str_val.len > 256U) error = " must be 1 to 256 bytes";
+        else {
+          femu_slice_t s = value->u.str_val;
+          for (size_t j = 0U; j < s.len; j++) {
+            const uint8_t *p = s.ptr + j;
+            if (*p < 32U || *p == 127U || (s.len - j >= 2U && p[0] == 0xc2 && p[1] <= 0x9f) ||
+                (s.len - j >= 3U && ((p[0] == 0xef && p[1] == 0xbb && p[2] == 0xbf) ||
+                 (p[0] == 0xe2 && p[1] == 0x80 && ((p[2] >= 0x8b && p[2] <= 0x8f) || (p[2] >= 0xaa && p[2] <= 0xae))) ||
+                 (p[0] == 0xe2 && p[1] == 0x81 && p[2] >= 0xa0 && p[2] <= 0xa9 && p[2] != 0xa5))))
+              error = " must not contain control or bidi formatting characters";
+          }
+        }
+        if (error != NULL) {
+          char message[160];
+          snprintf(message, sizeof(message), "INVALID_ARGUMENT : allow[].%s%s", keys[k], error);
+          return route_error(srv, reply, 400U, message);
+        }
+      }
+    }
+  }
+  /* As in resources_route, a partial report cannot establish quiescence. */
+  return reply_json(srv, reply, 500U,
+      "{\"error\":{\"code\":500,\"status\":\"INTERNAL\",\"message\":\"INTERNAL : a service could not report its resources, so quiescence cannot be asserted\"},"
+      "\"errors\":[{\"service\":\"resources\",\"message\":\"Some service collectors and default snapshot estimates are unavailable\"}]}");
+}
+
+static bool same_database(const femu_missing_report_t *a, const femu_missing_report_t *b) {
+  return b->dropped == 0U && strcmp(a->project, b->project) == 0 && strcmp(a->database, b->database) == 0;
+}
+
+/* Each override has a common prefix through the three collection modes. Combine its distinct group modes. */
+static bool same_override(const femu_missing_report_t *a, const femu_missing_report_t *b) {
+  return a->override_offset == b->override_offset && same_database(a, b) &&
+         memcmp(a->fragment, b->fragment, a->override_offset) == 0;
+}
+
+static void put_database_name(femu_sbuf_t *buf, const femu_missing_report_t *r) {
+  char name[32U + FEMU_MAX_PROJECT_DB_ID_BYTES * 2U];
+  snprintf(name, sizeof(name), "projects/%s/databases/%s", r->project, r->database);
+  (void)femu_sbuf_put_json_str(buf, femu_slice_from_cstr(name));
+}
+
+static bool missing_indexes_route(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t method,
+                                  const char *project) {
+  char text[256];
+  if (slice_is(method, "DELETE")) {
+    size_t cleared = femu_services_clear_missing(&srv->services, project);
+    snprintf(text, sizeof(text), "{\"cleared\":%zu}", cleared);
+    return reply_json(srv, reply, 200U, text);
+  }
+  if (!slice_is(method, "GET"))
+    return route_error(srv, reply, 400U, "INVALID_ARGUMENT : the missing-index reports are read with GET and cleared with DELETE");
+  if (srv->services.profile.kind != FEMU_PROFILE_STRICT || srv->bound_firestore_port == 0U)
+    return route_error(srv, reply, 409U, "FAILED_PRECONDITION : missing composite indexes (firestore.missingIndexes) are reported only under the strict profile with Firestore selected; the emulator profile assumes every index, and nothing is reported when Firestore is not selected");
+  femu_sbuf_t buf;
+  femu_sbuf_init(&buf, &srv->scratch_arena, 512U);
+  (void)femu_sbuf_puts(&buf, "{\"missingIndexes\":[");
+  size_t count = 0U;
+  uint64_t dropped = 0U;
+  const femu_missing_report_t *head = srv->services.missing_reports;
+  for (const femu_missing_report_t *r = head; r != NULL; r = r->next) {
+    if (project != NULL && strcmp(r->project, project) != 0) continue;
+    if (r->dropped > 0U) {
+      dropped = r->dropped > UINT64_MAX - dropped ? UINT64_MAX : dropped + r->dropped;
+      continue;
+    }
+    if (count++ > 0U) (void)femu_sbuf_put_byte(&buf, ',');
+    (void)femu_sbuf_puts(&buf, "{\"project\":");
+    (void)femu_sbuf_put_json_str(&buf, femu_slice_from_cstr(r->project));
+    (void)femu_sbuf_puts(&buf, ",\"database\":");
+    (void)femu_sbuf_put_json_str(&buf, femu_slice_from_cstr(r->database));
+    (void)femu_sbuf_puts(&buf, ",\"name\":");
+    put_database_name(&buf, r);
+    (void)femu_sbuf_puts(&buf, ",\"index\":");
+    (void)femu_sbuf_puts(&buf, r->fragment);
+    (void)femu_sbuf_puts(&buf, ",\"message\":");
+    (void)femu_sbuf_put_json_str(&buf, femu_slice_from_cstr(r->message));
+    (void)femu_sbuf_put_byte(&buf, '}');
+  }
+  if (count == 0U && dropped > 0U) {
+    femu_sbuf_free(&buf);
+    snprintf(text, sizeof(text), "FAILED_PRECONDITION : %" PRIu64 " quer%s of this project were served with a missing composite index that is not listed, because the list is full; the list is incomplete, not empty. DELETE it and run again", dropped, dropped == 1U ? "y" : "ies");
+    return route_error(srv, reply, 409U, text);
+  }
+  snprintf(text, sizeof(text), "],\"count\":%zu,\"dropped\":%" PRIu64 ",\"truncated\":%s,\"indexesJson\":{", count, dropped, dropped != 0U ? "true" : "false");
+  (void)femu_sbuf_puts(&buf, text);
+  bool first = true;
+  for (const femu_missing_report_t *r = head; r != NULL; r = r->next) {
+    if (r->dropped != 0U || (project != NULL && strcmp(r->project, project) != 0)) continue;
+    const femu_missing_report_t *prior = head;
+    while (prior != r && !same_database(r, prior)) prior = prior->next;
+    if (prior != r) continue;
+    if (!first) (void)femu_sbuf_put_byte(&buf, ',');
+    first = false;
+    put_database_name(&buf, r);
+    (void)femu_sbuf_puts(&buf, ":{\"indexes\":[");
+    for (unsigned single = 0U; single <= 1U; single++) {
+      bool comma = false;
+      for (const femu_missing_report_t *item = r; item != NULL; item = item->next) {
+        if ((item->override_offset != 0U) != (single != 0U) || !same_database(r, item)) continue;
+        if (single) {
+          const femu_missing_report_t *prev = r;
+          while (prev != item && !same_override(item, prev)) prev = prev->next;
+          if (prev != item) continue;
+        }
+        if (comma) (void)femu_sbuf_put_byte(&buf, ',');
+        else if (single) (void)femu_sbuf_puts(&buf, "],\"fieldOverrides\":[");
+        if (!single) {
+          (void)femu_sbuf_puts(&buf, item->fragment);
+        } else {
+          (void)femu_sbuf_put(&buf, item->fragment, strlen(item->fragment) - 2U);
+          for (const femu_missing_report_t *more = item->next; more != NULL; more = more->next) {
+            if (!same_override(item, more)) continue;
+            const char *mode = more->fragment + more->override_offset;
+            (void)femu_sbuf_put_byte(&buf, ',');
+            (void)femu_sbuf_put(&buf, mode, strlen(mode) - 2U);
+          }
+          (void)femu_sbuf_puts(&buf, "]}");
+        }
+        comma = true;
+      }
+    }
+    (void)femu_sbuf_puts(&buf, "]}");
+  }
+  (void)femu_sbuf_puts(&buf, "}}");
+  if (!femu_sbuf_finish_arena(&buf, &reply->body)) return route_error(srv, reply, 500U, "INTERNAL");
+  reply->status = 200U;
+  reply->reason = "OK";
+  reply->content_type = "application/json";
+  return true;
+}
+
 bool femu_control_sessions_route(femu_server_t *srv,
                                  const femu_http1_req_t *req,
                                  bool control_token_ok,
@@ -917,6 +1218,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
   femu_slice_t m = req->method;
   femu_slice_t p = req->path_raw;
 
+  if (slice_is(p, "/v1/firestore/missingIndexes")) return missing_indexes_route(srv, reply, m, NULL);
   if (slice_is(p, "/v1/rules")) {
     if (!slice_is(m, "DELETE")) return false; /* PUT is the server's; nothing else is served */
     /* Reference `RulesetSlot::clear`: the body is not read, and deleting twice answers the same. */
@@ -969,6 +1271,9 @@ bool femu_control_sessions_route(femu_server_t *srv,
         return route_error(srv, reply, 404U, "NOT_FOUND : no functions runtime is configured");
     }
     femu_slice_t action = femu_slice_from_bytes(rest.ptr + name_len, action_len);
+    if (slice_is(action, "/firestore/missingIndexes")) return missing_indexes_route(srv, reply, m, project);
+    if (slice_is(action, "/faultPlan")) return fault_plan_route(srv, req, reply, (session_t *)find_session(reg, session));
+    if (slice_is(action, "/resources:assertQuiescent") && slice_is(m, "POST")) return resource_assert(srv, req, reply);
     if (femu_control_clock_action(action)) {
       if (femu_control_runtime_due(srv->fn_rt != NULL, m, action)) return false;
       const size_t prefix = sizeof("/clock:") - 1U;
@@ -993,6 +1298,7 @@ bool femu_control_sessions_route(femu_server_t *srv,
     if (status != 200U) return route_error(srv, reply, status, "INTERNAL");
     reply->notify_listeners = true;
     femu_slice_t owner = femu_slice_from_cstr(project_copy);
+    (void)femu_services_clear_missing(&srv->services, project_copy);
     femu_services_auth_quota_drop_project(&srv->services, owner);
     femu_ps_port_reset_scope(srv, &owner);
     out_t o;

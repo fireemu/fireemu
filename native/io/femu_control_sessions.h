@@ -25,6 +25,8 @@
 #include "femu_server.h"
 #include "femu_session_registry.h"
 
+void femu_sessions_clear_plan(femu_session_registry_t *reg, femu_slice_t name);
+
 /* Diagnostic for an unknown name in session-scoped control routes. */
 bool femu_control_session_not_found(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t session);
 

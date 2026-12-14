@@ -338,6 +338,8 @@ typedef struct {
   bool storage_capability_published;
 
   femu_ready_file_t ready_file, hub_locator;
+  const char *functions_source;
+  bool clock_start_pinned;
   femu_vclock_t clock;
   femu_vclock_checkpoint_t baseline_clock;
   bool snap_clock_valid[FEMU_BTREE_MAX_SNAPSHOTS];
