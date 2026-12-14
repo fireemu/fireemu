@@ -44,6 +44,15 @@ static void test_cli_exec(void) {
   assert(femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"daemon\":{\"clock\":\"realtime\"}}"),
                            false, "world", &cfg, NULL, NULL, err, sizeof(err)));
   assert(cfg.clock_realtime && !cfg.clock_frozen);
+  assert(cfg.ttl_sweep_seconds == 86400 && cfg.history_bytes == 1073741824 && !cfg.history_versions);
+  femu_config_destroy(&cfg);
+  assert(femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"hosting\":{\"cacheControl\":\"production\",\"clientCountry\":\"ignored\"},"
+                                               "\"firestore\":{\"edition\":\"enterprise\",\"apiMode\":\"mongodb-compatible\",\"textIndexDefinitionFile\":\"text.json\","
+                                               "\"ttlSweepIntervalSeconds\":259200,\"history\":{\"maxBytes\":1048576,\"maxVersionsPerPath\":1}}}"),
+                           false, "world", &cfg, NULL, NULL, err, sizeof(err)));
+  assert(cfg.profile.hosting_cache_control_production && cfg.profile.hosting_client_country_ignored);
+  assert(cfg.firestore_mongodb && !strcmp(cfg.firestore_text_index_file, "text.json"));
+  assert(cfg.ttl_sweep_seconds == 259200 && cfg.history_bytes == 1048576 && cfg.history_versions == 1);
   femu_config_destroy(&cfg);
   for (unsigned mask = 0; mask < 8; ++mask)
     assert(femu_exec_refuse(mask & 1, mask & 2, mask & 4) == (mask == 1));

@@ -573,6 +573,23 @@ static const char *const variables[] = {
   "STORAGE_EMULATOR_HOST"
 };
 
+int femu_cli_attach_environment(const char *project) {
+  client_t c = {0};
+  if (!femu_arena_init(&c.arena, 65536)) return error(1, "out of memory");
+  int rc = resolve(&c, project);
+  const femu_json_val_t *map = field(&c.locator, "fireemuEnvironment");
+  if (!rc && (!map || map->kind != FEMU_JSON_OBJECT))
+    rc = error(1, "the running suite locator does not carry fireemuEnvironment (start the suite with a current fireemu build)");
+  for (size_t i = 0; !rc && i < sizeof(variables)/sizeof(*variables); i++) {
+    const femu_json_val_t *v = field(map, variables[i]);
+    if (!v || v->kind != FEMU_JSON_STRING) continue;
+    char *value = string(&c, v);
+    if (!value || setenv(variables[i], value, 1)) rc = error(1, "cannot install %s", variables[i]);
+  }
+  femu_arena_destroy(&c.arena);
+  return rc;
+}
+
 static int environment(client_t *c, bool json, bool shell) {
   const femu_json_val_t *map = field(&c->locator, "fireemuEnvironment");
   if (!map || map->kind != FEMU_JSON_OBJECT)

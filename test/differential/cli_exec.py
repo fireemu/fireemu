@@ -174,11 +174,11 @@ def main(native, rust, plans_only=False):
         observe(local, directory, plan, {}, 1)
         manifest.write_text('{"version":"15.28.2","auth":{"path":"auth_export","version":"15.28.2"}}')
         compare(plan)
-        for option in (["--clock-start", "2020-01-01T00:00:00Z"], ["--seed", "true"],
-                       ["--seed-ready-file", "seed.json"], ["--inspect-functions"]):
-            for args in (["up", *option], ["exec", "--plan", *option, "--", "true"],
-                         ["exec", *option, "--", "true"]):
-                assert option[0] in observe(local, directory, args, {}, 2)
+        for option in (["--clock-start", "2020-01-01T00:00:00Z"], ["--seed", "true"], ["--inspect-functions"]):
+            compare(["up", "--plan", "--json", *option])
+            compare(["exec", "--plan", "--json", *option, "--", "true"])
+        for args in (["up", "--seed-ready-file", "seed.json"], ["exec", "--seed-ready-file", "seed.json", "--", "true"]):
+            compare(args, 2)
         if plans_only:
             return
         with subprocess.Popen([local, "exec", *AUTH, "--owner-stdin", "--", sys.executable,

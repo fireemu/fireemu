@@ -418,6 +418,24 @@ int femu_cli_usage(void) {
   return 2;
 }
 
+/* Skip required option values just as the help scanner does. */
+int femu_cli_supervised_up(int argc, char **argv) {
+  if (argc < 2 || (strcmp(argv[1], "up") && strcmp(argv[1], "emulators:start"))) return 0;
+  for (int i = 2; i < argc; ++i) {
+    const char *arg = argv[i];
+    if (!strcmp(arg, "--attach") || !strncmp(arg, "--inspect-functions=", sizeof("--inspect-functions=") - 1) ||
+        !strcmp(arg, "--plan") || !strcmp(arg, "--json") || !strcmp(arg, "--seed") ||
+        !strcmp(arg, "--seed-ready-file") || !strcmp(arg, "--deny-inherited-emulator-env") ||
+        !strcmp(arg, "--allow-inherited-emulator-env")) return 1;
+    for (size_t t = 0; t < sizeof topics / sizeof topics[0]; t++) {
+      if (topics[t].page != up_page) continue;
+      for (size_t j = 0; topics[t].required[j]; ++j)
+        if (!strcmp(arg, topics[t].required[j])) { ++i; break; }
+    }
+  }
+  return 0;
+}
+
 static int print_help(const char *page) {
   if (fputs(page, stdout) == EOF || fflush(stdout) == EOF || ferror(stdout)) {
     fputs("error: cannot write help to stdout\n", stderr);

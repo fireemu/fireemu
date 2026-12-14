@@ -1003,9 +1003,11 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   }
   bool isolated = femu_function_workers(rt->srv->services.profile.functions_isolation_function, custom);
   char *default_argv[] = {executable, rt->runner_script, "--source", rt->functions_dir, isolated ? "--isolate" : NULL, NULL};
+  char *inspector = rt->srv->services.profile.functions_inspector;
+  char *debug_argv[] = {executable, inspector, rt->runner_script, "--source", rt->functions_dir, isolated ? "--isolate" : NULL, NULL};
   char *python_argv[7];
   if (rt->is_python) femu_python_argv(&rt->python, rt->runner_script, rt->functions_dir, python_argv);
-  char **argv_exec = rt->is_python ? python_argv : custom ? rt->runner_argv : default_argv;
+  char **argv_exec = rt->is_python ? python_argv : custom ? rt->runner_argv : *inspector ? debug_argv : default_argv;
 
   int p_in[2] = {-1, -1};
   int p_out[2] = {-1, -1};
@@ -1048,11 +1050,12 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
 
   if (rt->is_python) {
     const char *path = getenv("PATH");
-    char *vars[5] = {0};
+    char *vars[6] = {0};
     if (asprintf(&vars[0], "PATH=%s/bin%s%s", rt->python.venv, path ? ":" : "", path ? path : "") < 0 ||
         asprintf(&vars[1], "VIRTUAL_ENV=%s", rt->python.venv) < 0 ||
         asprintf(&vars[2], "PYTHONPATH=%s", rt->functions_dir) < 0 ||
-        !(vars[3] = strdup("PYTHONUNBUFFERED=1")) || !(vars[4] = strdup("PYTHONDONTWRITEBYTECODE=1"))) {
+        !(vars[3] = strdup("PYTHONUNBUFFERED=1")) || !(vars[4] = strdup("PYTHONDONTWRITEBYTECODE=1")) ||
+        (*inspector && asprintf(&vars[5], "FIREEMU_PYTHON_INSPECT_PORT=%s", inspector + strlen("--inspect=")) < 0)) {
       for (size_t i = 0; i < 5; ++i) free(vars[i]);
       for (size_t i = 0; i < ecnt; ++i) free(envp[i]);
       free(envp);
@@ -1061,7 +1064,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
       close(p_err[0]); close(p_err[1]);
       return false;
     }
-    for (size_t i = 0; i < 5; ++i) envp[ecnt++] = vars[i];
+    for (size_t i = 0; i < 6 && vars[i]; ++i) envp[ecnt++] = vars[i];
   }
 
   const uint16_t auth_port = femu_selected_port(rt->srv->auth_disabled, rt->srv->bound_http_port);
@@ -9318,13 +9321,16 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
 
   if (runner != NULL && runner_script_override == NULL) {
     while (runner[rt->runner_argc] != NULL) rt->runner_argc++;
+    bool inspect = rt->srv->services.profile.functions_inspector[0] != 0;
+    if (inspect) rt->runner_argc++;
     rt->runner_argv = calloc(rt->runner_argc + 5U, sizeof(*rt->runner_argv));
     if (rt->runner_argv == NULL || rt->runner_argc == 0U) {
       femu_fn_runtime_destroy(rt);
       return NULL;
     }
     for (size_t i = 0U; i < rt->runner_argc; i++) {
-      rt->runner_argv[i] = strdup(runner[i]);
+      rt->runner_argv[i] = strdup(inspect && i == 1 ? rt->srv->services.profile.functions_inspector :
+                                  runner[inspect && i > 1 ? i - 1 : i]);
       if (rt->runner_argv[i] == NULL) {
         femu_fn_runtime_destroy(rt);
         return NULL;

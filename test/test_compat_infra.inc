@@ -361,7 +361,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_json(void) {
                               "{\"schemaVersion\":1,\"firestore\":{\"edition\":\"enterprise\",\"apiMode\":\"native\"}}"),
                           false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
   CHECK(cfg.profile.firestore_enterprise);
-  CHECK(strcmp(notes, "firestore.apiMode is not implemented by femu_cli and is ignored\n") == 0);
+  CHECK(!cfg.firestore_mongodb && !notes[0]);
   femu_config_destroy(&cfg);
 
   /* The clock: a pinned start stands still unless `daemon.clock` says realtime; without one it follows real time
@@ -596,21 +596,27 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
     char notes[4096] = {0};
     snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":{\"bogus\":1}}", k_sections[i]);
     CHECK(!femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
-    snprintf(want, sizeof(want), "unknown config key %s.bogus", k_sections[i]);
+    bool hosting = strcmp(k_sections[i], "hosting") == 0;
+    bool limits = strcmp(k_sections[i], "limits") == 0;
+    if (hosting) strcpy(want, "hosting: unknown key \"bogus\"");
+    else snprintf(want, sizeof(want), "unknown config key %s.bogus", k_sections[i]);
     CHECK(strcmp(err, want) == 0);
     snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":[]}", k_sections[i]);
     CHECK(!femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, NULL, NULL, err, sizeof(err)));
     bool eventarc = strcmp(k_sections[i], "eventarc") == 0;
     if (eventarc) snprintf(want, sizeof(want), "eventarc.oauthCredentials must map lowercase SHA-256 digests to objects containing unique nonempty string scopes");
+    else if (hosting || limits) snprintf(want, sizeof(want), "%s must be an object", k_sections[i]);
     else snprintf(want, sizeof(want), "%s must be an object, found an array", k_sections[i]);
     CHECK(strcmp(err, want) == 0);
     bool scheduler = strcmp(k_sections[i], "scheduler") == 0;
     bool remote = strcmp(k_sections[i], "remoteConfig") == 0;
-    const char *value = remote ? "{\"email\":\"test@example.org\"}" : scheduler ? "\"virtual\"" : eventarc ? "\"permissive\"" : "1";
+    const char *value = hosting ? "\"none\"" : limits ? "\"firestore-standard-2025-01-01\"" :
+                        remote ? "{\"email\":\"test@example.org\"}" : scheduler ? "\"virtual\"" : eventarc ? "\"permissive\"" : "1";
     snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"%s\":{\"%s\":%s}}", k_sections[i], k_known[i], value);
     CHECK(femu_config_parse(femu_slice_from_cstr(doc), false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
     if (remote) CHECK(strcmp(cfg.profile.remote_update_user[0], "test@example.org") == 0);
-    if (scheduler || eventarc || remote) want[0] = '\0';
+    if (limits) strcpy(want, "limits.catalog is accepted for forward compatibility and currently has no effect\n");
+    else if (scheduler || eventarc || remote || hosting) want[0] = '\0';
     else snprintf(want, sizeof(want), "%s.%s is not implemented by femu_cli and is ignored\n", k_sections[i], k_known[i]);
     if (strcmp(notes, want) != 0) fprintf(stderr, "section %s: %s", k_sections[i], notes);
     CHECK(strcmp(notes, want) == 0);
@@ -635,14 +641,14 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
     femu_config_t cfg;
     char err[256] = {0}, notes[4096] = {0};
     CHECK(femu_config_parse(
-        femu_slice_from_cstr("{\"schemaVersion\":1,\"network\":{\"allowedHosts\":[]},\"limits\":{\"catalog\":1},"
-                             "\"trace\":{\"enabled\":true},\"remoteConfig\":{\"updateUser\":{\"email\":\"test@example.org\"}},\"bind\":\"x\","
+        femu_slice_from_cstr("{\"schemaVersion\":1,\"network\":{\"allowedHosts\":[]},\"limits\":{\"catalog\":\"firestore-standard-2025-01-01\"},"
+                             "\"trace\":{\"enabled\":true},\"remoteConfig\":{\"updateUser\":{\"email\":\"test@example.org\"}},\"bind\":\"localhost\","
                              "\"firebaseJson\":\"f\"}"),
         false, "t.json", &cfg, ci_collect_note, notes, err, sizeof(err)));
     CHECK(strcmp(notes,
-                 "limits.catalog is not implemented by femu_cli and is ignored\n"
                  "trace.enabled is not implemented by femu_cli and is ignored\n"
-                 "bind is not implemented by femu_cli and is ignored\n") == 0);
+                 "bind is accepted for forward compatibility and currently has no effect\n"
+                 "limits.catalog is accepted for forward compatibility and currently has no effect\n") == 0);
     CHECK(strcmp(cfg.firebase_json, "f") == 0);
     femu_config_destroy(&cfg);
   }

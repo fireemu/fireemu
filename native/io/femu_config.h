@@ -93,6 +93,11 @@ typedef struct {
   char **functions_runner; /* Owned, NULL-terminated command; NULL when absent. */
   /* `firestore.indexFile`: the default database's index file (`firebase.json`'s default entry wins). */
   char firestore_index_file[FEMU_CONFIG_MAX_PATH];
+  char firestore_text_index_file[FEMU_CONFIG_MAX_PATH];
+  bool firestore_mongodb, has_text_index_file;
+  const char *ineffective[5]; /* Static names of bind and the four accepted limit selectors. */
+  size_t ineffective_count;
+  uint64_t ttl_sweep_seconds, history_bytes, history_versions; /* Zero versions means no explicit per-path cap. */
   /* `firebaseJson`, as written (relative to the configuration file's directory, reference `main.rs` 2733); empty
    * when absent. The caller reads it (`femu_firebase_json.h`). */
   char firebase_json[FEMU_CONFIG_MAX_PATH];
@@ -145,6 +150,8 @@ char *femu_config_display_path(const char *path);
 
 /* Parse JSON or TOML into the given arena without applying defaults or checking runtime settings. */
 bool femu_config_read_raw_cli(const char *path, femu_arena_t *arena, femu_json_val_t *document);
+
+#define FEMU_CONFIG_NO_EFFECT " is accepted for forward compatibility and currently has no effect"
 
 /* Loads a CLI configuration and emits one diagnostic on failure. Pass both inspection arguments for config show. */
 bool femu_config_load_cli(const char *path, femu_config_t *out, femu_config_note_fn_t note, void *note_ctx,
