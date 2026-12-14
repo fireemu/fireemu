@@ -26,7 +26,7 @@ void proof_cli_only(void) {
   char bytes[4];
   size_t size = nondet_byte();
   __CPROVER_assume(size <= sizeof(bytes));
-  femu_slice_t trimmed = only_trim(bytes, bytes + size);
+  femu_slice_t trimmed = femu_cli_trim(bytes, bytes + size);
   size_t offset = (size_t)(trimmed.ptr - (const uint8_t *)bytes);
   assert(offset <= size && trimmed.len <= size - offset);
   if (trimmed.len != 0U) {
@@ -36,8 +36,8 @@ void proof_cli_only(void) {
   }
 
   const char spaces[] = "\xC2\xA0\xE3\x80\x80";
-  assert(only_trim(spaces, spaces + 2).len == 0U);
-  assert(only_trim(spaces + 2, spaces + 5).len == 0U);
+  assert(femu_cli_trim(spaces, spaces + 2).len == 0U);
+  assert(femu_cli_trim(spaces + 2, spaces + 5).len == 0U);
 
   bool primary = nondet_bool(), support = nondet_bool(), configured = nondet_bool();
   assert(!femu_only_startable(primary, support, configured) == (!primary && (!support || !configured)));
