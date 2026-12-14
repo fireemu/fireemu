@@ -418,8 +418,13 @@ async fn the_body_limit_counts_the_bytes_received() {
     assert_eq!(status, 200, "{text}");
     let (read, stored) = exchange(&address, "GET", "/u/k.json?ns=t1", b"").await;
     assert_eq!((read, stored.chars().count()), (200, 58));
-    let (status, _) = exchange(&address, "PUT", "/u.json?ns=t1", &body(65)).await;
-    assert_eq!(status, 413);
+    let (status, text) = exchange(&address, "PUT", "/u.json?ns=t1", &body(65)).await;
+    assert_eq!(status, 403, "{text}");
+    assert_eq!(text, "Payload exceeded maximum allowed size of 64 bytes.");
+    let strict_address = start(true, 64).await;
+    let (strict_status, strict_text) =
+        exchange(&strict_address, "PUT", "/u.json?ns=t1", &body(65)).await;
+    assert_eq!(strict_status, 413, "{strict_text}");
 }
 
 #[test]

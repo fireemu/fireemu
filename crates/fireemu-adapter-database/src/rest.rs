@@ -1171,16 +1171,9 @@ impl Database {
             )
         }
         .map_err(|err| {
-            change_refusal(&err, || {
-                // On the emulator profile, POST answers a forbidden key with the generic parse
-                // text (official emulator v4.11.2, measured 2026-12-07). Strict keeps the key
-                // text until production answers.
-                if self.options.production_shapes {
-                    key_refusal(body.refused_key)
-                } else {
-                    Refusal::bad(PARSE_ERROR)
-                }
-            })
+            // Both production (RTDB-OBS-20261215, 2 rounds) and the official emulator (v4.11.2)
+            // answer a POST with a forbidden key using the generic parse text.
+            change_refusal(&err, || Refusal::bad(PARSE_ERROR))
         })?;
         let name = Json::object([("name", Json::String(id))]);
         // Asked for, the ETag is the new child's (the official emulator).
@@ -2119,9 +2112,6 @@ struct ParsedBody {
     /// with other members or holds a null `.value`; `None` for every other body, which it
     /// reads as `json`.
     official: Option<OfficialReading>,
-    /// Whether the body repeats a key or mixes `.value` or `.sv` with other members (see
-    /// [`crate::json_parse::NotedBody::mixed`]).
-    mixed: bool,
     /// Whether the body is UTF-8. One that is not was decoded as the official emulator decodes
     /// it ([`decode_as_official`]) and parsed above.
     utf8: bool,
@@ -2130,11 +2120,10 @@ struct ParsedBody {
     refused_key: Option<(usize, usize)>,
 }
 
-/// How the official emulator's REST parser reads an irregular body. The emulator profile
-/// answers with it for every such body; the strict profile for the bodies that repeat a key or
-/// mix `.value` or `.sv` with other members, which production answered as the official
-/// emulator does in every member-order and path-length row of RTDB-PRIORITY-20261207-01 (two
-/// rounds). A null `.value` alone is unrecorded, so strict keeps reading it as a null.
+/// How the official emulator's REST parser reads an irregular body. Both the emulator profile
+/// and the strict profile answer with it: production answered every recorded member-order,
+/// path-length (RTDB-PRIORITY-20261207-01), and lone `{".value":null}` (RTDB-OBS-20261215) row
+/// the same way.
 #[derive(Debug)]
 struct OfficialReading {
     /// The value it stores, or the refusal of the body.
@@ -2198,7 +2187,6 @@ fn parse_ordered(text: &str, reading: Reading) -> ParsedBody {
                     })
                 })
                 .flatten(),
-            mixed: read.mixed,
             utf8: true,
             refused_key: first_refused_key(&read.keys),
             json: Ok(read.json),
@@ -2215,7 +2203,6 @@ fn parse_ordered(text: &str, reading: Reading) -> ParsedBody {
             replaced_lone_surrogate: false,
             order: Vec::new(),
             official: None,
-            mixed: false,
             utf8: true,
             refused_key: None,
         },
@@ -2373,10 +2360,10 @@ pub fn prepare_import(
 /// the official emulator stores it (the emulator profile), or refuses the file before anything is installed (the
 /// strict profile, production has not answered it). A key that holds one is refused either way.
 ///
-/// A file that repeats a key or mixes `.value` or `.sv` with other members is read member by
-/// member as the official emulator reads it, in both profiles, as a `PUT /.json` of it is; the
-/// switch says only how a null `.value` alone is read (as the official emulator reads it, or,
-/// strict, as a null). [`prepare_import`] reads such a file as the official emulator does.
+/// A file that repeats a key, mixes `.value` or `.sv` with other members, or holds a lone
+/// `{".value":null}` is read member by member as the official emulator reads it, in both
+/// profiles (observed in production by RTDB-PRIORITY-20261207-01 and RTDB-OBS-20261215), as a
+/// `PUT /.json` of it is. [`prepare_import`] reads such a file the same way.
 #[allow(clippy::needless_pass_by_value)]
 pub fn prepare_import_as(
     namespace: &str,
@@ -2447,7 +2434,7 @@ fn prepare_import_reading(
             // profile, the duplicate standard JSON tree is not needed either.
             parsed.order.clear();
             parsed.order.shrink_to_fit();
-            if parsed.official.is_some() && (official_members || parsed.mixed) {
+            if parsed.official.is_some() {
                 parsed.json = Err(ParseError);
             }
             parsed
@@ -2503,7 +2490,7 @@ fn body(request: &HttpRequest, parsed: Option<ParsedBody>, strict: bool) -> Resu
     }
     let (json, measured) = match parsed.official {
         _ if strict && parsed.replaced_lone_surrogate => (Err(ParseError), None),
-        Some(official) if !strict || parsed.mixed => (official.stored, official.measured),
+        Some(official) => (official.stored, official.measured),
         _ => (parsed.json, None),
     };
     Ok(Body {
@@ -3730,18 +3717,18 @@ mod tests {
             | ("PATCH", "forbidden_key_nested", "owner") => {
                 assert_eq!(response.status, 400, "{text}");
             }
-            ("POST", "forbidden_key_top" | "forbidden_key_nested", "owner") if !strict => {
+            ("POST", "forbidden_key_top" | "forbidden_key_nested", "owner") => {
                 assert_eq!(response.status, 400, "{text}");
                 assert!(
                     text.contains(PARSE_ERROR),
-                    "emulator POST forbidden key must return generic parse text, got: {text}"
+                    "POST forbidden key must return generic parse text in both profiles, got: {text}"
                 );
             }
-            ("POST" | "PUT", "forbidden_key_top" | "forbidden_key_nested", "owner") => {
+            ("PUT", "forbidden_key_top" | "forbidden_key_nested", "owner") => {
                 assert_eq!(response.status, 400, "{text}");
                 assert!(
                     text.contains("couldn't parse key beginning at"),
-                    "forbidden key must keep key text, got: {text}"
+                    "PUT forbidden key must keep key text, got: {text}"
                 );
             }
             ("POST" | "PUT" | "PATCH", _, "anonymous") => {

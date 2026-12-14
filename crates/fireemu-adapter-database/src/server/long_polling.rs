@@ -494,6 +494,7 @@ mod tests {
                 long_poll_idle_close: Duration::from_millis(15),
                 ..super::super::ServerConfig::default()
             },
+            production_shapes: false,
         });
         let connection = connect(&shared);
         (shared, connection)

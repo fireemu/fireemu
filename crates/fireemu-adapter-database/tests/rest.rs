@@ -317,7 +317,7 @@ fn a_refused_key_is_located_in_every_body_that_can_hold_one() {
                 ("{\"ok\":{\"x\":1},\n\"a$\":1,\"b/\":2}", "2:1"),
                 ("{\"ok\":[{\"\":1}]}", "1:9"),
             ] {
-                let expected = if !strict && method == "POST" {
+                let expected = if method == "POST" {
                     parse.clone()
                 } else {
                     key(at)

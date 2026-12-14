@@ -194,18 +194,39 @@ async fn streams_deliver_changes_and_keep_alives_and_close_with_the_client() {
 
 #[tokio::test]
 async fn oversized_bodies_are_refused() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let database = Arc::new(Mutex::new(Database::new(RestOptions::default(), 3)));
-    let config = ServerConfig {
-        max_body_bytes: 4,
-        ..ServerConfig::default()
-    };
-    tokio::spawn(serve(listener, Arc::clone(&database), config));
-    let response = exchange(&address, "PUT", "/a.json?ns=t1", "123456").await;
-    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
-    assert!(response.ends_with("Request body too large."), "{response}");
-    assert!(database.lock().unwrap().tree("t1").is_none());
+    for (strict, expected_status, expected_body) in [
+        (
+            false,
+            "HTTP/1.1 403",
+            "Payload exceeded maximum allowed size of 4 bytes.",
+        ),
+        (true, "HTTP/1.1 413", "Request body too large."),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let database = Arc::new(Mutex::new(Database::new(
+            RestOptions {
+                production_shapes: strict,
+                ..RestOptions::default()
+            },
+            3,
+        )));
+        let config = ServerConfig {
+            max_body_bytes: 4,
+            ..ServerConfig::default()
+        };
+        tokio::spawn(serve(listener, Arc::clone(&database), config));
+        let response = exchange(&address, "PUT", "/a.json?ns=t1", "123456").await;
+        assert!(
+            response.starts_with(expected_status),
+            "strict={strict}: {response}"
+        );
+        assert!(
+            response.ends_with(expected_body),
+            "strict={strict}: {response}"
+        );
+        assert!(database.lock().unwrap().tree("t1").is_none());
+    }
 }
 
 /// A minimal WebSocket client for the tests: masked text frames out, unmasked frames in.

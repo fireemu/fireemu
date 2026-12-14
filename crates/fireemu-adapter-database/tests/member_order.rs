@@ -130,13 +130,7 @@ fn members_are_read_in_order_as_the_official_emulator_reads_them() {
                     .join(",")
             );
             assert!(status == "200" || status == "400", "{members}: {status}");
-            // A null `.value` alone is unrecorded in production: the strict profile reads it
-            // as a null (`a_lone_null_value_is_a_null_under_strict_only`).
-            let (accepted, stored) = if strict && members == "W" {
-                (true, "null")
-            } else {
-                (status == "200", stored)
-            };
+            let accepted = status == "200";
             for method in ["PUT", "POST"] {
                 for nested in [false, true] {
                     let label = format!("{members} {method} nested={nested} {object}");
@@ -401,13 +395,11 @@ fn a_conditional_put_answers_a_stale_etag_before_a_body_it_refuses() {
     }
 }
 
-/// `{".value":null}` alone repeats no key and mixes no member, and production has not answered
-/// it. The official emulator refuses it (`W` in `member-order.official-4.11.2.tsv`), which the
-/// emulator profile follows; the strict profile keeps v0.79.0's reading, a null, so a `PUT`
-/// deletes the node. Beside `.priority` it is refused in both profiles, and once a body repeats
-/// a key or mixes members it is read as the official emulator reads it, in both.
+/// A lone `{".value":null}` is refused with 400 in both profiles (observed in production by
+/// RTDB-OBS-20261215, 2 rounds, and in the official emulator v4.11.2), leaving stored data
+/// unchanged.
 #[test]
-fn a_lone_null_value_is_a_null_under_strict_only() {
+fn a_lone_null_value_is_refused_in_both_profiles() {
     // (method, body, emulator answer and export, strict answer and export)
     let rows: [(&str, &str, u16, &str, u16, &str); 7] = [
         (
@@ -415,15 +407,15 @@ fn a_lone_null_value_is_a_null_under_strict_only() {
             r#"{".value":null}"#,
             400,
             r#"{"old":1}"#,
-            200,
-            "null",
+            400,
+            r#"{"old":1}"#,
         ),
         (
             "POST",
             r#"{".value":null}"#,
             400,
             r#"{"old":1}"#,
-            200,
+            400,
             r#"{"old":1}"#,
         ),
         (
@@ -431,8 +423,8 @@ fn a_lone_null_value_is_a_null_under_strict_only() {
             r#"{"w":{".value":null},"keep":1}"#,
             400,
             r#"{"old":1}"#,
-            200,
-            r#"{"keep":1}"#,
+            400,
+            r#"{"old":1}"#,
         ),
         (
             "PUT",

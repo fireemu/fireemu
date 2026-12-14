@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
+use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -172,6 +172,9 @@ struct Shared {
     listeners: Listeners,
     long_polls: long_polling::Connections,
     config: ServerConfig,
+    /// Cached from `Database::options().production_shapes` at server start so body-limit
+    /// refusals do not wait on the database lock.
+    production_shapes: bool,
 }
 
 /// Aborts a task when dropped.
@@ -185,12 +188,18 @@ impl Drop for AbortOnDrop {
 
 /// Serves `database` on `listener` until the task is dropped.
 pub async fn serve(listener: TcpListener, database: Arc<Mutex<Database>>, config: ServerConfig) {
+    let production_shapes = database
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .options()
+        .production_shapes;
     let shared = Arc::new(Shared {
         database,
         streams: Arc::new(Mutex::new(BTreeMap::new())),
         listeners: Mutex::new(BTreeMap::new()),
         long_polls: long_polling::Connections::default(),
         config,
+        production_shapes,
     });
     // Messages caused outside a request (a session reset) are delivered as soon as the
     // database wakes this task.
@@ -300,33 +309,9 @@ async fn answer(shared: &Arc<Shared>, request: Request<Incoming>, remote: bool) 
     if request.uri().path() == "/.lp" {
         return long_polling::answer(shared, &request).await;
     }
-    let (parts, body) = request.into_parts();
-    let collecting = Limited::new(body, shared.config.max_body_bytes).collect();
-    let Ok(collected) = tokio::time::timeout(shared.config.body_timeout, collecting).await else {
-        return plain(408, "Request timeout.");
-    };
-    let Ok(collected) = collected else {
-        return plain(413, "Request body too large.");
-    };
-    let request = HttpRequest {
-        method: parts.method.as_str().to_owned(),
-        target: parts
-            .uri
-            .path_and_query()
-            .map_or_else(|| parts.uri.path().to_owned(), |pq| pq.as_str().to_owned()),
-        headers: parts
-            .headers
-            .iter()
-            // A value that is not visible ASCII is kept with replacement characters, so a
-            // condition such as If-Match fails closed instead of disappearing.
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_owned(),
-                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                )
-            })
-            .collect(),
-        body: collected.to_bytes().into(),
+    let request = match collect_request(shared, request).await {
+        Ok(request) => request,
+        Err(response) => return *response,
     };
     let peer = if remote { Peer::Remote } else { Peer::Loopback };
     if crate::rest::is_rules_put(&request) {
@@ -363,6 +348,67 @@ async fn answer(shared: &Arc<Shared>, request: Request<Incoming>, remote: bool) 
             streaming(response, receiver)
         }
     }
+}
+
+async fn collect_request(
+    shared: &Shared,
+    request: Request<Incoming>,
+) -> Result<HttpRequest, Box<Response<Body>>> {
+    let (parts, body) = request.into_parts();
+    let collecting =
+        fireemu_adapter_support::body::collect_limited(body, shared.config.max_body_bytes);
+    let Ok(collected) = tokio::time::timeout(shared.config.body_timeout, collecting).await else {
+        return Err(Box::new(plain(408, "Request timeout.")));
+    };
+    let body_bytes = match collected {
+        Ok(bytes) => bytes,
+        Err(fireemu_adapter_support::body::CollectBodyError::TooLarge) => {
+            return Err(Box::new(oversized_body_response(shared)));
+        }
+        Err(fireemu_adapter_support::body::CollectBodyError::Read) => {
+            return Err(Box::new(plain(400, "Invalid request body.")));
+        }
+    };
+    Ok(HttpRequest {
+        method: parts.method.as_str().to_owned(),
+        target: parts
+            .uri
+            .path_and_query()
+            .map_or_else(|| parts.uri.path().to_owned(), |pq| pq.as_str().to_owned()),
+        headers: parts
+            .headers
+            .iter()
+            // A value that is not visible ASCII is kept with replacement characters, so a
+            // condition such as If-Match fails closed instead of disappearing.
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect(),
+        body: body_bytes.into(),
+    })
+}
+
+/// Answers a request whose body exceeded `max_body_bytes`: production (RTDB-OBS-20261215, 2
+/// rounds) returns 413; the official emulator (jar v4.11.2) returns 403 with the byte limit.
+fn oversized_body_response(shared: &Shared) -> Response<Body> {
+    if shared.production_shapes {
+        return plain(413, "Request body too large.");
+    }
+    full(HttpResponse {
+        status: 403,
+        headers: vec![(
+            "Content-Type".to_owned(),
+            "text/plain; charset=utf-8".to_owned(),
+        )],
+        body: format!(
+            "Payload exceeded maximum allowed size of {} bytes.",
+            shared.config.max_body_bytes
+        )
+        .into_bytes(),
+    })
 }
 
 /// Handles `PUT /.settings/rules.json` by authorizing under the lock, compiling/diagnosing the
@@ -861,6 +907,7 @@ mod tests {
             listeners: Mutex::new(BTreeMap::new()),
             long_polls: long_polling::Connections::default(),
             config: ServerConfig::default(),
+            production_shapes: false,
         }
     }
 
