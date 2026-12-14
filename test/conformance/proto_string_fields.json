@@ -168,7 +168,7 @@
   ".google.firestore.v1.StructuredQuery": [
     [1, "select", "StructuredQuery.select", ".google.firestore.v1.StructuredQuery.Projection"],
     [2, "from", "StructuredQuery.from", ".google.firestore.v1.StructuredQuery.CollectionSelector"],
-    [3, "where", "StructuredQuery.where", ".google.firestore.v1.StructuredQuery.Filter"],
+    [3, "where", "StructuredQuery.r#where", ".google.firestore.v1.StructuredQuery.Filter"],
     [4, "order_by", "StructuredQuery.order_by", ".google.firestore.v1.StructuredQuery.Order"],
     [7, "start_at", "StructuredQuery.start_at", ".google.firestore.v1.Cursor"],
     [8, "end_at", "StructuredQuery.end_at", ".google.firestore.v1.Cursor"],

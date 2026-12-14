@@ -22,6 +22,7 @@
 #include "../tools/femu_cli_doctor.h"
 #include "../tools/femu_cli_loopback.h"
 #include "FemuPbWire.h"
+#include "femu_pb_groups.h"
 #include "FemuWireSpec.h"
 #include "femu_appcheck.h"
 #include "femu_arena.h"
@@ -6926,6 +6927,156 @@ static FEMU_TEST_NOINLINE void test_proto_grpc_decode(void) {
           femu_i128_zero(), &arena, &status, &msg, &response));
     CHECK(status == probes[i].status && msg && strstr(msg, probes[i].detail));
   }
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
+static size_t pb_wrap_field(uint8_t tag, const uint8_t *inner, size_t inner_len, uint8_t *out) {
+  size_t p = 0U;
+  out[p++] = tag;
+  p += append_varint64(out + p, inner_len);
+  memcpy(out + p, inner, inner_len);
+  return p + inner_len;
+}
+
+static FEMU_TEST_NOINLINE void test_proto_groups_and_deep_utf8(void) {
+  /* 1. prost::encoding::skip_field recursion budget for nested groups.
+   * At top-level (recurse_count == 100), 100 nested empty groups succeed,
+   * 101 nested empty groups fail, 99 nested groups with an inner scalar succeed,
+   * and 100 nested groups with an inner scalar MUST fail (entering recursion for
+   * the inner scalar reaches recurse_count == 0). */
+  uint8_t g100_empty[200];
+  for (unsigned i = 0U; i < 100U; ++i) {
+    g100_empty[i] = 0x0bU;
+    g100_empty[199U - i] = 0x0cU;
+  }
+  uint32_t field = 0U, next = 0U;
+  uint8_t wire = 0U;
+  CHECK(femu_pb_tag(g100_empty, sizeof g100_empty, 0U, sizeof g100_empty, &field, &wire, &next) == 0U);
+  CHECK(field == 1U && wire == 3U && next == sizeof g100_empty);
+
+  uint8_t g101_empty[202];
+  for (unsigned i = 0U; i < 101U; ++i) {
+    g101_empty[i] = 0x0bU;
+    g101_empty[201U - i] = 0x0cU;
+  }
+  CHECK(femu_pb_tag(g101_empty, sizeof g101_empty, 0U, sizeof g101_empty, &field, &wire, &next) != 0U);
+
+  uint8_t g99_varint[200];
+  for (unsigned i = 0U; i < 99U; ++i) {
+    g99_varint[i] = 0x0bU;
+    g99_varint[199U - i] = 0x0cU;
+  }
+  g99_varint[99] = 0x08U;
+  g99_varint[100] = 0x01U;
+  CHECK(femu_pb_tag(g99_varint, sizeof g99_varint, 0U, sizeof g99_varint, &field, &wire, &next) == 0U);
+  CHECK(field == 1U && wire == 3U && next == sizeof g99_varint);
+
+  uint8_t g100_varint[202];
+  for (unsigned i = 0U; i < 100U; ++i) {
+    g100_varint[i] = 0x0bU;
+    g100_varint[201U - i] = 0x0cU;
+  }
+  g100_varint[100] = 0x08U;
+  g100_varint[101] = 0x01U;
+  CHECK(femu_pb_tag(g100_varint, sizeof g100_varint, 0U, sizeof g100_varint, &field, &wire, &next) != 0U);
+
+  /* Unbalanced groups: unclosed start, mismatched end, lone end. */
+  uint8_t unclosed[] = {0xfbU, 0x01U};
+  uint8_t mismatched[] = {0xfbU, 0x01U, 0x0bU, 0x14U, 0xfcU, 0x01U};
+  uint8_t lone_end[] = {0xfcU, 0x01U};
+  CHECK(femu_pb_tag(unclosed, sizeof unclosed, 0U, sizeof unclosed, &field, &wire, &next) != 0U);
+  CHECK(femu_pb_tag(mismatched, sizeof mismatched, 0U, sizeof mismatched, &field, &wire, &next) == FEMU_PB_GROUP_MISMATCH);
+  CHECK(femu_pb_tag(lone_end, sizeof lone_end, 0U, sizeof lone_end, &field, &wire, &next) != 0U);
+
+  /* 2. Shared message + group recursion budget inside Value -> ArrayValue -> Value (wire_depth == 2):
+   * remaining prost recurse_count is 98, so 98 nested empty unknown groups (field 31) succeed,
+   * 98 nested groups with an inner varint fail, and 99 nested empty groups fail.
+   * Also verify a group on a known Value field (field 1) is rejected with BAD_WIRE_TYPE. */
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  {
+    const uint8_t known_field_group[] = {0x0bU, 0x0cU, 0x10U, 0x01U};
+    femu_value_t decoded;
+    CHECK(femu_pb_decode_firestore_value(
+              femu_slice_from_bytes(known_field_group, sizeof known_field_group), &arena, &decoded) ==
+          FEMU_CODEC_ERR_BAD_WIRE_TYPE);
+  }
+  const struct { unsigned gdepth; bool with_varint; bool expect_ok; } nested_val_cases[] = {
+    {98U, false, true},
+    {98U, true, false},
+    {99U, false, false},
+  };
+  for (size_t ci = 0U; ci < sizeof nested_val_cases / sizeof nested_val_cases[0]; ++ci) {
+    uint8_t inner_val[512];
+    size_t iv_len = 0U;
+    for (unsigned i = 0U; i < nested_val_cases[ci].gdepth; ++i) {
+      inner_val[iv_len++] = 0xfbU;
+      inner_val[iv_len++] = 0x01U;
+    }
+    if (nested_val_cases[ci].with_varint) {
+      inner_val[iv_len++] = 0x08U;
+      inner_val[iv_len++] = 0x01U;
+    }
+    for (unsigned i = 0U; i < nested_val_cases[ci].gdepth; ++i) {
+      inner_val[iv_len++] = 0xfcU;
+      inner_val[iv_len++] = 0x01U;
+    }
+    inner_val[iv_len++] = 0x10U;
+    inner_val[iv_len++] = 0x01U;
+    uint8_t arr_body[544], outer_val[576];
+    size_t arr_len = pb_wrap_field(0x0aU, inner_val, iv_len, arr_body);
+    size_t ov_len = pb_wrap_field(0x4aU, arr_body, arr_len, outer_val);
+    femu_value_t decoded;
+    femu_codec_err_t cerr =
+        femu_pb_decode_firestore_value(femu_slice_from_bytes(outer_val, ov_len), &arena, &decoded);
+    CHECK((cerr == FEMU_CODEC_OK) == nested_val_cases[ci].expect_ok);
+  }
+
+  /* 3. Deep recursive UTF-8 rejection on StructuredQuery.r#where (3-level CompositeFilter)
+   * and nested MapValue/ArrayValue: prost escapes `where` as `StructuredQuery.r#where`. */
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+
+  uint8_t cur[256], tmp[256];
+  size_t cur_len = 0U;
+  /* FieldReference { field_path (2): "\xff" } */
+  const uint8_t bad_byte[1] = {0xffU};
+  cur_len = pb_wrap_field(0x12U, bad_byte, 1U, cur);
+  /* FieldFilter { field (1): FieldReference } */
+  cur_len = pb_wrap_field(0x0aU, cur, cur_len, tmp);
+  memcpy(cur, tmp, cur_len);
+  /* Filter { field_filter (2): FieldFilter } */
+  cur_len = pb_wrap_field(0x12U, cur, cur_len, tmp);
+  memcpy(cur, tmp, cur_len);
+  for (unsigned d = 0U; d < 3U; ++d) {
+    /* CompositeFilter { filters (2): Filter } -> Filter { composite_filter (1): CompositeFilter } */
+    cur_len = pb_wrap_field(0x12U, cur, cur_len, tmp);
+    cur_len = pb_wrap_field(0x0aU, tmp, cur_len, cur);
+  }
+  /* StructuredQuery { where (3): Filter } -> RunQueryRequest { structured_query (2): StructuredQuery } */
+  cur_len = pb_wrap_field(0x1aU, cur, cur_len, tmp);
+  cur_len = pb_wrap_field(0x12U, tmp, cur_len, cur);
+
+  uint32_t status = 0U;
+  const char *msg = NULL;
+  femu_slice_t response;
+  CHECK(femu_services_dispatch_grpc_unary(
+      &svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/RunQuery"),
+      femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(cur, cur_len),
+      femu_i128_zero(), &arena, &status, &msg, &response));
+  CHECK(status == FEMU_GRPC_INTERNAL);
+  CHECK(msg != NULL && strcmp(
+      msg,
+      "failed to decode Protobuf message: FieldReference.field_path: FieldFilter.field: "
+      "Filter.filter_type: CompositeFilter.filters: Filter.filter_type: "
+      "CompositeFilter.filters: Filter.filter_type: CompositeFilter.filters: "
+      "Filter.filter_type: StructuredQuery.r#where: RunQueryRequest.query_type: "
+      "invalid string value: data is not UTF-8 encoded") == 0);
+
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);
@@ -29833,6 +29984,7 @@ void test_functions_python(void);
   FEMU_TEST_SUITES_ARENA_ASAN(X) \
   X(test_utf8_and_firestore_paths) \
   X(test_proto_grpc_decode) \
+  X(test_proto_groups_and_deep_utf8) \
   X(test_order_key_tricky_boundaries) \
   X(test_cow_btree_snapshots_and_splits) \
   X(test_hosting) \

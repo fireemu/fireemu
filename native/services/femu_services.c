@@ -18614,12 +18614,13 @@ typedef struct {
 } grpc_pb_field_t;
 
 /* Reads the field at `*pos` and moves past it; false when the message does not decode. */
-static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t *out) {
+static bool grpc_pb_next_field_depth(femu_slice_t msg, uint32_t *pos, uint32_t max_group_depth,
+                                     grpc_pb_field_t *out) {
   uint8_t *p = (uint8_t *)(uintptr_t)msg.ptr;
   uint32_t lim = (uint32_t)msg.len;
   uint32_t next = 0U;
   memset(out, 0, sizeof(*out));
-  if (femu_pb_tag(p, lim, *pos, lim, &out->number, &out->wire_type, &next) != 0U) return false;
+  if (femu_pb_tag_depth(p, lim, *pos, lim, max_group_depth, &out->number, &out->wire_type, &next) != 0U) return false;
   if (out->wire_type == 0U) {
     uint32_t after = 0U;
     if (FemuPbWire_pb_read_varint64(p, lim, next, lim, &out->varint, &after) != 0U) return false;
@@ -18637,6 +18638,10 @@ static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t 
   if (femu_pb_skip(p, lim, out->wire_type, next, lim, &after) != 0U) return false;
   *pos = after;
   return true;
+}
+
+static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t *out) {
+  return grpc_pb_next_field_depth(msg, pos, FEMU_MAX_WIRE_RECURSION, out);
 }
 
 typedef struct {
@@ -18676,7 +18681,7 @@ bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *
       continue;
     }
     grpc_pb_field_t field;
-    if (!grpc_pb_next_field(current->bytes, &current->pos, &field)) return false;
+    if (!grpc_pb_next_field_depth(current->bytes, &current->pos, FEMU_MAX_WIRE_RECURSION - depth, &field)) return false;
     if (field.wire_type != 2U) continue;
     const grpc_string_field_t *rule = &grpc_string_fields[current->first];
     while (rule->number && rule->number != field.number) ++rule;

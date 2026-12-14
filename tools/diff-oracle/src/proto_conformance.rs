@@ -149,6 +149,13 @@ fn boundaries() -> Vec<Case> {
             "fa01ffffffffffffffffff01",
             "fb01fc01",
             "fb010801fc01",
+            "fb010b0cfc01",
+            "fb010b08010cfc01",
+            "fb010b14fc01",
+            "fb010c",
+            "fb010b0c",
+            "fb010000fc01",
+            "fb01fe01fc01",
             "fb01",
             "fc01",
             "fd0101020304",
@@ -198,8 +205,51 @@ fn boundaries() -> Vec<Case> {
         (7, "1001120302ac021004"),
         (7, "120180"),
         (7, "10"),
+        (7, "1314"),
     ] {
         cases.push((kind, from_hex_bytes(hex)));
+    }
+    // Nested group recursion boundaries against prost's RECURSION_LIMIT (100):
+    // depth 99 with inner scalar OK, depth 100 empty OK, depth 100 with inner scalar ERR,
+    // depth 101 empty ERR.
+    let nested_group = |depth: usize, inner: &[u8]| -> Vec<u8> {
+        let mut g = Vec::with_capacity(depth * 4 + inner.len());
+        for _ in 0..depth {
+            g.extend_from_slice(&[0xfb, 0x01]);
+        }
+        g.extend_from_slice(inner);
+        for _ in 0..depth {
+            g.extend_from_slice(&[0xfc, 0x01]);
+        }
+        g
+    };
+    for kind in 0..TYPES.len() {
+        let base = match kind {
+            0 => from_hex_bytes("1001"),
+            2 => from_hex_bytes("120161"),
+            _ => Vec::new(),
+        };
+        for (depth, inner) in [
+            (99usize, &[0x08u8, 0x01][..]),
+            (100, &[][..]),
+            (100, &[0x08u8, 0x01][..]),
+            (101, &[][..]),
+        ] {
+            let mut wire = base.clone();
+            wire.extend(nested_group(depth, inner));
+            cases.push((kind, wire));
+        }
+    }
+    // Shared message + group recursion budget inside Value -> ArrayValue -> Value (depth 2):
+    // remaining budget is 98 (98 empty OK, 98 + varint ERR, 99 empty ERR).
+    for (depth, inner) in [
+        (98usize, &[][..]),
+        (98, &[0x08u8, 0x01][..]),
+        (99, &[][..]),
+    ] {
+        let mut inner_val = nested_group(depth, inner);
+        inner_val.extend_from_slice(&[0x10, 0x01]);
+        cases.push((0, delimited(74, &delimited(10, &inner_val))));
     }
     let mut v = vec![16, 1];
     for depth in 1..=51 {
