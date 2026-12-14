@@ -29691,6 +29691,41 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
 #include "test_config_lint.inc"
 #include "test_cli_exec.inc"
 
+static void test_toml_diagnostic_order(void) {
+  static const struct { const char *input, *error; } cases[] = {
+      {"a=[1,,2]", ":1:6: extra comma in array, expected value"},
+      {"a=tru\nb=[1 # tail\n", ":2:5: unclosed array, expected `]`"},
+      {"a=\"\\q\"\n[b  \n", ":2:3: unclosed table, expected `]`"},
+      {"a={x=3 y=4}", ":1:9: extra assignment between key-value pairs, expected `,`"},
+      {"a=Truth", ":1:3: invalid boolean, expected `true`"},
+      {"a={}\na.b=2", ":2:1: cannot extend value of type inline table with a dotted key"},
+      {"a=\"é\\u00g0\"", ":1:9: too few unicode value digits, expected unicode hexadecimal value"},
+      {"a={x={},x.b=1}", ":1:9: duplicate key"},
+      {"a=1\na=tru", ":2:3: invalid boolean, expected `true`"},
+      {"a=1FALSE", ":1:4: invalid float, expected nothing"},
+      {"a=0x\na=1", ":2:1: duplicate key"},
+      {"a={b=}", ":1:6: invalid literal string, expected `'`"},
+      {"a=[1}", ":1:5: missing comma between array elements, expected `,`"},
+      {"z=0x\na=0o", ":2:3: integer number overflowed"},
+      {"a=[0x,0o]", ":1:4: integer number overflowed"},
+      {"a={z=0x,b=0o}", ":1:11: integer number overflowed"},
+      {"[a]\n[[a]]\nb=tru", ":3:3: invalid boolean, expected `true`"},
+      {"[a]\n[[a]]\n[b]\nc=tru", ":2:3: duplicate key"},
+      {"bad!=1", ":1:4: invalid unquoted key, expected letters, numbers, `-`, `_`"},
+  };
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    femu_slice_t json;
+    char err[256] = {0};
+    CHECK(!femu_config_toml_to_json(femu_slice_from_cstr(cases[i].input), "", &arena, &json, err, sizeof(err)));
+    if (strcmp(err, cases[i].error)) fprintf(stderr, "%s: %s\n", cases[i].input, err);
+    CHECK(strcmp(err, cases[i].error) == 0);
+    femu_arena_reset_state(&arena);
+  }
+  femu_arena_destroy(&arena);
+}
+
 static void test_cli_doctor(void) {
   struct sockaddr_in v4 = {.sin_family = AF_INET};
   struct sockaddr_in6 v6 = {.sin6_family = AF_INET6};
@@ -29718,6 +29753,7 @@ void test_functions_python(void);
   X(test_logging_emulator) \
   X(test_logging_websocket) \
   X(test_cli_doctor) \
+  X(test_toml_diagnostic_order) \
   X(test_config_lint_policy) \
   X(test_cli_exec) \
   X(test_arena_lifecycle_and_checkpoints) \
