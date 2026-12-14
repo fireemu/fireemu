@@ -3,6 +3,10 @@
 #include "femu_firebase_json.h"
 
 static void test_cli_exec(void) {
+  assert(!femu_exec_group_failed(true, true));
+  assert(femu_exec_group_failed(true, false));
+  assert(!femu_exec_group_failed(false, false));
+  assert(!femu_exec_group_failed(false, true));
   const char *specs[] = {"[{}]", "[]", "[{\"indexType\":\"OTHER\"}]", "[{},{}]", "[{\"matchType\":\"OTHER\"}]"};
   for (size_t i = 0; i < sizeof(specs) / sizeof(*specs); i++) {
     char json[512];

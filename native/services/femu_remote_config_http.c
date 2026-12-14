@@ -1,4 +1,5 @@
 #include "femu_remote_config.h"
+#include "femu_json_pretty.h"
 #include "femu_services_internal.h"
 #include "femu_functions_runtime.h"
 #include <stdarg.h>
@@ -53,40 +54,6 @@ static bool internal(request_t *r) {
   return true;
 }
 
-static void indent(femu_sbuf_t *b, unsigned level) {
-  put(b, "\n");
-  for (unsigned i = 0; i < level; ++i) put(b, "  ");
-}
-
-static void pretty(femu_sbuf_t *b, rc_json_t *value, unsigned level, bool client) {
-  bool object = value->kind == FEMU_JSON_OBJECT;
-  if (!object && value->kind != FEMU_JSON_ARRAY) {
-    femu_slice_t wire;
-    if (femu_json_write(value, b->arena, &wire)) { b->oom = true; return; }
-    if (client || value->kind != FEMU_JSON_STRING) femu_sbuf_put(b,wire.ptr,wire.len);
-    else for (size_t i = 0; i < wire.len; i++) {
-      if (wire.ptr[i] == '<') put(b, "\\u003c");
-      else if (wire.ptr[i] == '>') put(b, "\\u003e");
-      else femu_sbuf_put_byte(b,wire.ptr[i]);
-    }
-    return;
-  }
-  put(b,object ? "{" : "[");
-  for (size_t i = 0; i < rc_count(value); ++i) {
-    if (i) put(b,",");
-    indent(b,level+1);
-    if (object) {
-      const femu_json_member_t *m = &value->u.object_val.members[i];
-      femu_json_val_t key = {.kind=FEMU_JSON_STRING,.u.str_val=m->key};
-      pretty(b,&key,level+1,client);
-      put(b,": ");
-      pretty(b,m->value,level+1,client);
-    } else pretty(b,&value->u.array_val.items[i],level+1,client);
-  }
-  if (rc_count(value)) indent(b,level);
-  put(b,object ? "}" : "]");
-}
-
 static bool finish(request_t *r, femu_sbuf_t *b) {
   if (strstr(r->out->type, "charset=")) {
     femu_json_val_t root;
@@ -95,7 +62,7 @@ static bool finish(request_t *r, femu_sbuf_t *b) {
       return internal(r);
     }
     femu_sbuf_t formatted = {.arena=r->arena};
-    pretty(&formatted,&root,0,r->client);
+    femu_json_pretty(&formatted, &root, 0U, r->client);
     put(&formatted,"\n");
     femu_sbuf_free(b);
     *b = formatted;

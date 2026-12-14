@@ -75,6 +75,7 @@ typedef struct {
   uint16_t http_port;        /* Control HTTP/1.1 port (`0` = OS-assigned ephemeral) */
   uint16_t firestore_port;   /* Multiplexed HTTP/1.1 REST + `h2c` gRPC port (`0` = OS-assigned) */
   const char *project_id;    /* Default `"demo-fireemu"`, `1..=63` `[a-z0-9-]` */
+  int *ready_error;         /* CLI reports publication errors after the banner and skips the reactor. */
   const char *ready_file;    /* Optional atomic `ready.json` path */
   const char *control_token_override; /* Optional 64-hex token override (`--control-token`) */
   bool owner_stdin;          /* Shut down cleanly when `STDIN_FILENO` reaches EOF */
@@ -340,6 +341,7 @@ typedef struct femu_server {
   bool non_loopback_control_auth;
   femu_host_policy_t host_policy;
   bool stop_requested;
+  int stop_signal;
   /* Set while the Functions worker is loading: the data and Functions listeners accept nothing, so no Auth
    * or Firestore request is served before Blocking Auth hooks and triggers are registered. Connections wait
    * in the kernel backlog and are accepted once startup has finished. */

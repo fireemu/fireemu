@@ -1282,3 +1282,51 @@ PAL and F* verify that `femu_cel_count_hit` increases every nonmaximal unsigned 
 The pipeline uses the PAL-verified relative window boundary for array slices and search pagination. The CBMC window harness checks clipping and available row counts for symbolic 64-bit inputs. PipelineSample.tla models four requests with up to three stage positions each. It checks that sampling stages in a request share one draw and have distinct positions. It abstracts away the SplitMix64 arithmetic, admission failures and concurrent callers.
 
 The transform suite exercises the public REST entrypoint. ICU supplies normalization, word boundaries, case mapping and time zone data. These libraries, the regex engine, floating-point scoring and the C expression and search orchestration are outside the window proof. ICU dictionary segmentation and time zone data can differ from the Rust Unicode and Jiff versions. A passing native suite alone does not establish differential equivalence.
+
+### CLI command output
+
+Run `python3 test/differential/cli_output_all.py build/femu_cli /path/to/fireemu --report /tmp/cli-output.json` with the v0.79.3 debug executable. The report lists the arguments, suite state, exit status and both output streams for each run. The test compares the streams separately, including whitespace and final newlines. It does not impose an order across streams. It substitutes temporary roots, ephemeral loopback ports, clock timestamps, control tokens, temporary file PIDs and version numbers. The native unit test checks the exact version string.
+
+| Invocation | Standard output | Standard error and status |
+| --- | --- | --- |
+| Help, command help and aliases | Global or command page | Bad topics and invalid arity give usage errors (2) |
+| Version | Compatibility name and version | Extra arguments give usage errors (2) |
+| Init | Created files and next steps | Invalid profiles and missing arguments (2) |
+| Up and emulators:start | Banner, signal announcement, export destination | Owner EOF exits cleanly without an announcement. Ready publication failures report the OS error (1) |
+| Exec and emulators:exec | Plan, banner, seed start and completion, command start, child output, signal and export notices | Inherited environment diagnostics and child stderr. Normal completion preserves the child status |
+| Env | Assignments, shell or JSON | Missing suite (1) and invalid arguments (2) |
+| Clock | Session clock and changes | Discovery errors (1) and invalid actions (2) |
+| Ctl | Control response | Discovery or HTTP errors (1) and usage (2) |
+| Emulators:export | Project and absolute destination | Discovery errors (1) and usage (2) |
+| Doctor | Installation checks and remedies | Failed checks (1) and usage (2). See the installation exception below |
+| Capabilities | Profile manifest | Selection and argument errors (2) |
+| Config show, lint and schema | Text, indented JSON, schema or file confirmation | Usage (2) and output file errors (1) |
+
+The order-three PICT table crosses commands, argument shapes and suite availability. For commands without required operands, the missing case uses a value-taking flag where available. Extra cases exercise child processes, signals, export and real Hub discovery. `--count` controls additional oversized port samples and `--seed` sets their generator seed. The installation case expects the standalone reference debug binary without an adjacent runner and a native workspace with its runner. The exact difference is pinned in `test/conformance/cli_output_all_known_differences.json`. The shared runner cases use identical discovery metadata. A changed or unused pin fails the comparison.
+
+`verification/tla/CliOutputAll.tla` checks termination and announcement conditions of the abstract test fixture under weak fairness. It assumes cleanup or forced termination can reap the process. It does not prove OS signal delivery. The PAL and CBMC checks for the existing exit status, seed, port and configuration predicates do not verify stdio, process management, JSON formatting or the reference executable. These remain in the trusted boundary. The comparison checks the exercised invocations and cannot establish equality of every dynamically generated diagnostic.
+
+### CLI startup banner
+
+The compatibility banner identifies the reference as fireemu v0.79.3. The CLI reports the same compatibility version for `--version`. The capabilities endpoint retains the native package version. Run `python3 test/differential/cli_up_banner.py build/femu_cli /path/to/fireemu` against that reference. Set `FEMU_REFERENCE_REPO` to the matching checkout with its installed conformance Node SDK to include the HTTP and callable Functions fixture when the executable lives outside the checkout. The default run covers every PICT row and the additional boundary cases. Use `--count` and `--seed` for reproducible samples.
+
+The output order follows `print_banner` and the surrounding daemon startup in the reference. Quiet and silent runs suppress these diagnostics. A fatal bind or configuration error prevents a successful startup banner.
+
+| Output in order | Reference condition |
+| --- | --- |
+| RSA notices | An Auth consumer with session RSA, explicitly served App Check, or production blocking tokens in strict mode with Auth and Functions selected. The ID token line uses the requested address. Blocking tokens use a separate signer. |
+| Version and configuration | The verb is `up` or `exec`. The origin names explicit files, discovery, a referenced Firebase file, or the reason built-in defaults were used. |
+| Hosting | One URL per bound site, otherwise unselected or unconfigured. |
+| Firestore, Auth, Storage | Each bound listener gives its address and environment hints. Unselected products report that nothing is bound. Auth notes missing custom signers when unsigned tokens are disabled. Strict Auth reports fixture assertions or missing signed IdP issuers. |
+| Storage rules | A file or sorted target mappings take precedence. Missing rules mean open access for an emulator demo project, 403 for another emulator project, or 400 for strict. |
+| Functions, Eventarc, Tasks | A running codebase lists its source and HTTP URLs. Otherwise Functions distinguishes unselected from unconfigured. Each support listener reports its own bound address or the codebase requirement. |
+| Pub/Sub and Realtime Database | Bound products show their environment hints. Strict Pub/Sub also describes implicit forwarding or IAM grants. Database lists resolved instance rules and the default access policy with its source. Absent listeners give the configuration hint. |
+| Hub and logging | Zero disables these endpoints. Auto or a fixed port reports the bound endpoint. A nonfatal bind failure reports the requested address. Ordinary product port zero requests an ephemeral port. |
+| Control, profile, defaults and indexes | Control remains visible without Auth. The effective profile precedes the development default count, expanded by key in debug mode. Index recording is shown only with an output path. |
+| Edition and clock | The startup instant reports whether it was pinned. Frozen and following clocks have distinct instructions. |
+| App Check and UI | Served App Check shows exchange policy, JWKS and selected modes. Service-driven inclusion and trusted callables get separate notices. A bound UI advertises its URL. The reference can also report an unavailable UI. |
+| Firestore rules | Only for a bound listener. Disabled, loaded, strict refusal and emulator open access have distinct messages. Additional database rules follow when enforced. |
+| Auth codes and TOTP | Only for bound Auth. Logging chooses the code notice. A bound UI adds a browser link. Enabled TOTP with a frozen or pinned clock adds a warning. |
+| Loaded functions and debug details | A runtime lists manifest names. Debug ends with redacted configuration and product selection. |
+
+CBMC checks the TOTP and service-driven App Check notice predicates over all Boolean inputs in `proof_cli_up_banner`. It does not prove the formatting, runtime inventory, configuration discovery or operating system I/O. Differential tests compare complete stdout including line order, preserving port equality and normalizing temporary directories, wall-clock instants and generated public key IDs. The two missing eager blocking-key notices are pinned in `test/conformance/cli_up_banner_known_differences.json`. This comparison does not cover terminal colors, all discovery warnings, unavailable UI diagnostics or every multi-codebase layout.

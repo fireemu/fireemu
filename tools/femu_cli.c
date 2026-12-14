@@ -1508,15 +1508,7 @@ int femu_cli_open_export_directory(const char *path) {
 #include "femu_cli_hub_export.inc"
 #include "femu_cli_suite_import.inc"
 
-static void up_profile_banner(femu_profile_kind_t kind) {
-  /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */
-  printf("%s\n", femu_profile_banner_line(kind));
-  fflush(stdout);
-  if (kind == FEMU_PROFILE_STRICT) {
-    fprintf(stderr, "note: femu_cli applies the strict profile only where a product implements it; the rest answers as "
-                    "the emulator profile\n");
-  }
-}
+#include "femu_cli_banner.inc"
 
 static void warn_exposed_listener(const char *name, const char *host, uint16_t port) {
   if (!port || !*host) return;
@@ -1736,7 +1728,7 @@ static int cmd_up(int argc, char **argv) {
   const char *firebase_json_flag = NULL;
   const char *config_path = NULL;
   /* Validate every --only occurrence before loading files. The last valid occurrence selects the products. */
-  bool log_quiet = false;
+  bool log_quiet = false, debug = false;
   const char *write_indexes = NULL;
   bool inspect = false;
   uint16_t inspect_port = 0;
@@ -1761,16 +1753,8 @@ static int cmd_up(int argc, char **argv) {
       }
       if (!femu_product_selection_cli(argv[++i], &selection, "error: ")) return 2;
     } else if (strcmp(argv[i], "--firebase-json") == 0 && i + 1 < argc) {
-      if (firebase_json_flag != NULL) {
-        fprintf(stderr, "femu_cli up: --firebase-json given twice\n");
-        return 2;
-      }
       firebase_json_flag = argv[++i];
     } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-      if (config_path != NULL) {
-        fprintf(stderr, "femu_cli up: --config given twice\n");
-        return 2;
-      }
       config_path = argv[++i];
     } else if (strcmp(argv[i], "--no-config-discovery") == 0) {
       owned.no_config_discovery = true;
@@ -1837,10 +1821,10 @@ static int cmd_up(int argc, char **argv) {
                strcmp(argv[i], "--auth-port") == 0 || strcmp(argv[i], "--functions-port") == 0 || strcmp(argv[i], "--hosting-port") == 0 ||
                strcmp(argv[i], "--storage-port") == 0) {
       const char *option = argv[i];
-      const char *digits = i + 1 < argc ? argv[++i] : "";
+      const char *digits = i + 1 < argc ? argv[++i] : NULL;
       uint16_t port;
-      if (!femu_cli_parse_port(digits, &port)) {
-        fprintf(stderr, "femu_cli up: %s must be a port from 0 to 65535\n", option);
+      if (!digits || !femu_cli_parse_port(digits, &port)) {
+        femu_cli_port_error(option, digits);
         free(appcheck_config);
         up_owned_free(&owned);
         return 2;
@@ -1857,7 +1841,7 @@ static int cmd_up(int argc, char **argv) {
       else cfg.http_port = port;
     } else if (product_id < (size_t)FEMU_PRODUCT_COUNT && i + 1 < argc) {
       if (!femu_cli_parse_port(argv[i + 1], &product_flag_port[product_id])) {
-        fprintf(stderr, "femu_cli up: %s must be a port from 0 to 65535\n", argv[i]);
+        femu_cli_port_error(argv[i], argv[i + 1]);
         free(appcheck_config);
         up_owned_free(&owned);
         return 2;
@@ -1904,7 +1888,7 @@ static int cmd_up(int argc, char **argv) {
       bool automatic = i + 1 < argc && !strcmp(argv[i + 1], "auto");
       cfg.logging_port = 0;
       if (++i == argc || (!automatic && !femu_cli_parse_port(argv[i], &cfg.logging_port))) {
-        fprintf(stderr, "femu_cli up: --logging-port must be a port from 0 to 65535 or auto\n");
+        femu_cli_port_error("--logging-port", argv[i]);
         free(appcheck_config);
         up_owned_free(&owned);
         return 2;
@@ -1915,7 +1899,7 @@ static int cmd_up(int argc, char **argv) {
       has_hub_port_flag = true;
       hub_auto = i + 1 < argc && strcmp(argv[i + 1], "auto") == 0;
       if (i + 1 == argc || (!hub_auto && !femu_cli_parse_port(argv[i + 1], &hub_port))) {
-        fprintf(stderr, "femu_cli up: --hub-port must be a port from 0 to 65535 or auto\n");
+        femu_cli_port_error("--hub-port", argv[i + 1]);
         free(appcheck_config);
         up_owned_free(&owned);
         return 2;
@@ -1928,7 +1912,7 @@ static int cmd_up(int argc, char **argv) {
       if (strcmp(argv[i + 1], "auto") == 0) {
         femu_ui_enable(&cfg, 0U);
       } else if (!femu_cli_parse_port(argv[i + 1], &ui_port)) {
-        fprintf(stderr, "femu_cli up: --ui-port must be a port from 0 to 65535 or auto\n");
+        femu_cli_port_error("--ui-port", argv[i + 1]);
         free(appcheck_config);
         up_owned_free(&owned);
         return 2;
@@ -1939,6 +1923,7 @@ static int cmd_up(int argc, char **argv) {
       }
       ++i;
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
+      debug = !strcmp(argv[i + 1], "debug");
       if (!femu_cli_verbosity(argv[++i], &log_quiet)) {
         fprintf(stderr, "error: --log-verbosity \"%s\" is not one of quiet, silent, info, debug\n", argv[i]);
         free(appcheck_config);
@@ -1956,7 +1941,14 @@ static int cmd_up(int argc, char **argv) {
       cfg.has_clock_start = true;
       cfg.pinned_clock = !owned.config.clock_realtime;
     } else {
-      fprintf(stderr, "femu_cli up: unknown or incomplete option '%s'\n", argv[i]);
+      const char *arg = argv[i];
+      if (!strcmp(arg, "--functions") || !strcmp(arg, "--import"))
+        fprintf(stderr, "error: %s needs a directory\n", arg);
+      else if (product_id < FEMU_PRODUCT_COUNT || femu_cli_project_flag(arg) || !strcmp(arg, "--ui-port") ||
+               !strcmp(arg, "--config") || !strcmp(arg, "--firebase-json") || !strcmp(arg, "--ready-file") ||
+               !strcmp(arg, "--log-verbosity") || !strcmp(arg, "--clock-start"))
+        fprintf(stderr, "error: %s needs a value\n", femu_cli_project_flag(arg) ? "--project" : arg);
+      else fprintf(stderr, "error: unknown argument %s (run `fireemu %s --help` for the options)\n", arg, argv[1]);
       free(appcheck_config);
       up_owned_free(&owned);
       return 2;
@@ -2014,7 +2006,7 @@ static int cmd_up(int argc, char **argv) {
   }
   if (export_to_import) {
     if (import_dir == NULL) {
-      fprintf(stderr, "femu_cli up: --export-on-exit requires --import or a destination\n");
+      fprintf(stderr, "error: --export-on-exit must be used with --import, or be given a directory of its own\n");
       free(appcheck_config);
       up_owned_free(&owned);
       return 2;
@@ -2220,9 +2212,6 @@ static int cmd_up(int argc, char **argv) {
     }
   }
 
-  bool defer_banner = cfg.functions_dir && cfg.profile->functions_isolation_function && !cfg.functions_runner;
-  if (!defer_banner && !log_quiet) up_profile_banner(cfg.profile->kind);
-
   bool clock_start_pinned = cfg.has_clock_start;
   if (cfg.has_firestore_create_time) {
     cfg.clock_start = femu_server_config_clock_start(&cfg);
@@ -2298,6 +2287,8 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
 
+  int ready_error = 0;
+  cfg.ready_error = &ready_error;
   femu_server_t srv;
   bool started = femu_server_init_with_suite_import(&srv, &cfg, import_document,
                                                     import_accounts ? &artifact_config.project : NULL,
@@ -2305,7 +2296,6 @@ static int cmd_up(int argc, char **argv) {
   suite_close(&suite);
   femu_arena_destroy(&artifact_config.arena);
   free(import_accounts);
-  if (defer_banner && !log_quiet && !srv.refused_function_count) up_profile_banner(cfg.profile->kind);
   if (!started) {
     if (destination.parent >= 0) (void)close(destination.parent);
     if (srv.refused_function_count) {
@@ -2357,20 +2347,14 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(&owned);
     return loaded ? 2 : 1;
   }
-  if (!log_quiet && femu_ui_bound_port(&srv) != 0U) {
-    char host[64];
-    fprintf(stderr, "Emulator UI: http://%s:%u/ui/\n", femu_server_connect_host(srv.bind_hosts.ui, host), (unsigned)femu_ui_bound_port(&srv));
-  }
   if (!log_quiet) {
-    if (*srv.logging_addr)
-      printf("  logging (WS):     %s   FIREBASE_LOGGING_EMULATOR_HOST=%s   (EmulatorLog stream)\n", srv.logging_addr, srv.logging_addr);
-    else if (!cfg.logging_enabled)
-      puts("  logging:          disabled (emulators.logging / daemon.loggingPort / --logging-port set to 0)");
-    else
-      printf("  logging:          disabled (cannot bind 127.0.0.1:%u; choose one with --logging-port <n>)\n", (unsigned)cfg.logging_port);
+    up_banner(&srv, &cfg, &owned, &selection, config_path, firebase_json_flag, hub_port, write_indexes,
+              !strcmp(argv[1], "__exec-daemon") ? "exec" : "up", debug);
     fflush(stdout);
   }
-  int rc = femu_server_run(&srv);
+  if (ready_error) fprintf(stderr, "error: ready file: %s (os error %d)\n", strerror(ready_error), ready_error);
+  int rc = ready_error ? 1 : femu_server_run(&srv);
+  if (!log_quiet) femu_cli_announce_stop(srv.stop_signal);
   {
     const char *ack_path = getenv("FIREEMU_STOP_ACK_FILE");
     const char *launcher_pid = getenv("FIREEMU_LAUNCHER_PID");
@@ -2400,6 +2384,13 @@ static int cmd_up(int argc, char **argv) {
       fprintf(stderr, "femu_cli up: cannot export emulator data to '%s': %s%s%s\n", export_dir, error,
               errno ? ": " : "", errno ? strerror(errno) : "");
       exit_rc = 1;
+    } else if (!log_quiet) {
+      char cwd[PATH_MAX];
+      if (*export_dir == '/' || !getcwd(cwd, sizeof(cwd))) printf("exported to %s\n", export_dir);
+      else {
+        while (!strncmp(export_dir, "./", 2)) export_dir += 2;
+        printf("exported to %s/%s\n", cwd, export_dir);
+      }
     }
   }
   if (destination.parent >= 0) (void)close(destination.parent);
@@ -2442,16 +2433,17 @@ int main(int argc, char **argv) {
   if (argc >= 2 && !strcmp(argv[1], "__test-world-config")) return cmd_test_world_config(argc, argv);
   int help = femu_cli_help(argc, argv);
   if (help >= 0) return help;
+  if (argc >= 2 && !strcmp(argv[1], "__exec-daemon")) return cmd_up(argc, argv);
   if (femu_cli_supervised_up(argc, argv)) return femu_cli_exec(argc, argv);
   if (argc >= 2 && (!strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec"))) return femu_cli_exec(argc, argv);
   if (argc >= 2 && strcmp(argv[1], "doctor") == 0) return femu_cli_doctor(argc, argv);
   if (argc >= 2 && strcmp(argv[1], "init") == 0) return femu_cli_init(argc, argv);
   if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0 || strcmp(argv[1], "version") == 0)) {
     if (argc != 2) {
-      fprintf(stderr, "usage: femu_cli --version\n");
+      fprintf(stderr, "error: usage: fireemu --version\n");
       return 2;
     }
-    printf("femu_cli %s\n", FEMU_VERSION);
+    puts("fireemu 0.79.3");
     return 0;
   }
   if (argc >= 2 && (strcmp(argv[1], "env") == 0 || strcmp(argv[1], "clock") == 0 ||

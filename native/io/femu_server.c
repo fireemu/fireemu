@@ -71,8 +71,7 @@
 static volatile sig_atomic_t g_femu_sig_stop = 0;
 
 static void femu_on_term_signal(int sig) {
-  (void)sig;
-  g_femu_sig_stop = 1;
+  g_femu_sig_stop = sig;
 }
 
 static femu_i128_t os_monotonic_ns(void) {
@@ -1986,7 +1985,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     return;
   }
 
-  send_http1_json(srv, c, 404U, "Not Found", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}", ka);
+  send_http1_json(srv, c, 404U, "Not Found", "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}", ka);
 }
 
 /* --- Firestore Port HTTP/1.1 REST Dispatcher --- */
@@ -5569,11 +5568,16 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     wipe_bytes(env, sizeof(env));
     wipe_bytes(storage_env, sizeof(storage_env));
     wipe_bytes(st_userinfo, sizeof(st_userinfo));
+    errno = 0;
     bool published = !ready_requested || (dn > 0 && (size_t)dn < sizeof(desc) &&
                      femu_ready_file_publish(&srv->ready_file, cfg->ready_file,
                                              femu_slice_from_bytes((const uint8_t *)desc, (size_t)dn)));
+    int publish_error = errno;
     wipe_bytes(desc, sizeof(desc));
-    if (!published) {
+    if (!published && cfg->ready_error) {
+      *cfg->ready_error = publish_error ? publish_error : EINVAL;
+      srv->stop_requested = true;
+    } else if (!published) {
       femu_server_destroy(srv);
       return false;
     }
@@ -5901,6 +5905,7 @@ int femu_server_run(femu_server_t *srv) {
       break;
     }
   }
+  srv->stop_signal = g_femu_sig_stop;
   return srv->fatal_error ? 1 : 0;
 }
 

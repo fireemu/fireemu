@@ -440,9 +440,13 @@ struct femu_fn_runtime {
   femu_fn_http_proxy_t proxies[FEMU_FN_MAX_HTTP_PROXIES];
 };
 
+const femu_fn_registry_t *femu_fn_runtime_registry(const femu_fn_runtime_t *rt) {
+  return &rt->registry;
+}
+
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 const femu_fn_registry_t *femu_fn_test_registry(const femu_fn_runtime_t *rt) {
-  return &rt->registry;
+  return femu_fn_runtime_registry(rt);
 }
 
 const femu_fn_outbox_t *femu_fn_test_outbox(const femu_fn_runtime_t *rt) {

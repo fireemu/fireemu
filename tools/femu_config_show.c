@@ -1,4 +1,5 @@
 #include "femu_config_show.h"
+#include "femu_json_pretty.h"
 #include "femu_config_show_filter.h"
 
 #include <errno.h>
@@ -1069,11 +1070,11 @@ static bool show_filtered(femu_sbuf_t *out, femu_arena_t *arena, bool explicit_o
       if (!show_text_row(&filtered, row, only, path)) goto done;
       continue;
     }
-    femu_slice_t text;
-    if (femu_json_write(row, arena, &text) != FEMU_JSON_OK) goto done;
-    if (!femu_sbuf_put_byte(&filtered, filtered.len == 0U ? '[' : ',') || !femu_sbuf_put(&filtered, text.ptr, text.len)) goto done;
+    if (!femu_sbuf_puts(&filtered, filtered.len == 0U ? "[\n  " : ",\n  ")) goto done;
+    femu_json_pretty(&filtered, row, 1U, true);
+    if (filtered.oom) goto done;
   }
-  if (json && !femu_sbuf_puts(&filtered, filtered.len == 0U ? "[]\n" : "]\n")) goto done;
+  if (json && !femu_sbuf_puts(&filtered, filtered.len == 0U ? "[]\n" : "\n]\n")) goto done;
   ok = !filtered.oom && (filtered.len == 0U || fwrite(filtered.buf, 1U, filtered.len, stdout) == filtered.len);
 done:
   femu_sbuf_free(&filtered);
@@ -1089,6 +1090,10 @@ static int io_error(const char *action, const char *path, int code) {
   return 1;
 }
 
+static const char config_usage[] = "usage: fireemu config show [--config <path>] [--firebase-json <path>] [--only <services>] [--changed|--explicit] [--json]\n"
+                    "       fireemu config lint [--config <path>] [--firebase-json <path>] [--json] [--deny-ineffective] [--allow <key>]... [--allow-file <path>]\n"
+                    "       fireemu config schema [--out <path>]";
+
 static int schema_command(int argc, char **argv) {
   const size_t len = sizeof(config_schema) - 1U;
   if (argc == 3) {
@@ -1099,9 +1104,8 @@ static int schema_command(int argc, char **argv) {
     return io_error("write", "the schema", errno);
   }
   if (strcmp(argv[3], "--out") != 0 || argc > 5) {
-    fprintf(stderr, "error: unknown argument %s\nusage: fireemu config show [--config <path>] [--firebase-json <path>] [--only <services>] [--changed|--explicit] [--json]\n"
-                    "       fireemu config lint [--config <path>] [--firebase-json <path>] [--json] [--deny-ineffective] [--allow <key>]... [--allow-file <path>]\n"
-                    "       fireemu config schema [--out <path>]\n", strcmp(argv[3], "--out") ? argv[3] : argv[5]);
+    fprintf(stderr, "error: unknown argument %s\n%s (run `fireemu config --help` for the options)\n",
+            strcmp(argv[3], "--out") ? argv[3] : argv[5], config_usage);
     return 2;
   }
   if (argc == 4) {
@@ -1251,7 +1255,7 @@ static bool parse_inspection(int argc, char **argv, inspect_options_t *o) {
         return false;
       }
       if (++i == argc) {
-        fprintf(stderr, "error: %s needs a value\n", arg);
+        fprintf(stderr, "error: %s needs a %s\n", arg, o->manifest && dest == &o->only ? "list" : "value");
         return false;
       }
       if (dest) *dest = argv[i];
@@ -1901,6 +1905,7 @@ int femu_cli_config_show(int argc, char **argv) {
   if (argc >= 2 && !strcmp(argv[1], "capabilities")) return inspect_command(argc, argv, true);
   if (argc >= 3 && !strcmp(argv[2], "schema")) return schema_command(argc, argv);
   if (argc >= 3 && (!strcmp(argv[2], "lint") || !strcmp(argv[2], "show"))) return inspect_command(argc, argv, false);
-  fprintf(stderr, "usage: femu_cli config show [--config FILE] [--firebase-json FILE] [--only SERVICES] [--explicit] [--changed] [--json]\n");
+  if (argc < 3) fprintf(stderr, "error: %s\n", config_usage);
+  else fprintf(stderr, "error: unknown config command %s; %s\n", argv[2], config_usage);
   return 2;
 }
