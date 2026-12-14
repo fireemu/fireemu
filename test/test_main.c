@@ -1819,6 +1819,14 @@ static FEMU_TEST_NOINLINE void test_crypto_hashes_base64_and_jwt(void) {
   CHECK(femu_jwt_decode_and_verify(femu_slice_from_bytes((const uint8_t *)forged, (size_t)fl),
                                    femu_slice_from_cstr("sec"), true, &arena, &ver) ==
         FEMU_CRYPTO_ERR_UNSUPPORTED_ALG);
+
+  /* 5. Unused trailing bits set in a part (`In1` for `In0`, `e31` for `e30`) are read as the reference's
+   * base64url_decode reads them (RFC 4648 3.5 lets a decoder accept them): the token is not refused. */
+  CHECK(femu_jwt_decode_and_verify(femu_slice_from_cstr("eyJhbGciOiJub25lIn1.e31."), femu_slice_from_bytes(NULL, 0U),
+                                   true, &arena, &ver) == FEMU_CRYPTO_OK);
+  CHECK(ver.payload.kind == FEMU_JSON_OBJECT && femu_slice_eq(ver.alg, femu_slice_from_cstr("none")));
+  CHECK(femu_jwt_decode_and_verify(femu_slice_from_cstr("eyJhbGciOiJub25lIn0.e30=."), femu_slice_from_bytes(NULL, 0U),
+                                   true, &arena, &ver) == FEMU_CRYPTO_ERR_MALFORMED_JWT);
   femu_arena_destroy(&arena);
 }
 

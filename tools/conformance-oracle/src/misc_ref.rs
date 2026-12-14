@@ -2,6 +2,7 @@
 //!
 //! `time`: `P <hex>` parses RFC 3339 (`ok <nanos> <to_rfc3339|E> <to_rfc3339_protobuf|E>` or
 //! `err <offset> <expected>`); `F <nanos>` formats (`<to_rfc3339|E> <to_rfc3339_protobuf|E>`).
+//! `jwt`: `U <hex token>` reads an unsigned ID token as the reference does (`ok <hex payload>` or `err <kind>`).
 //! `glob`: `V <hex pattern>` validates (`ok` or `err <message>`); `M <hex pattern> <hex name>` matches (`0` or `1`).
 
 use crate::core_glob::{validate, Glob};
@@ -58,4 +59,27 @@ pub fn run_glob(bytes: &[u8]) -> Result<serde_json::Value, String> {
         }
     }
     Ok(serde_json::Value::from(out))
+}
+
+pub fn run_jwt(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let Some(h) = line.strip_prefix("U ") else {
+            return Err(format!("bad line {line}"));
+        };
+        out.push(match crate::core_jwt::decode_unsigned(&unhex(h)?) {
+            Ok((_, payload)) => format!("ok {}", hex(payload.as_bytes())),
+            Err(crate::core_jwt::JwtError::Malformed) => "err malformed".to_string(),
+            Err(crate::core_jwt::JwtError::UnsupportedAlgorithm(_)) => "err alg".to_string(),
+        });
+    }
+    Ok(serde_json::Value::from(out))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "-".to_string();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

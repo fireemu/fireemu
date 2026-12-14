@@ -193,6 +193,27 @@ static int run(char **argv, int argc, femu_arena_t *arena) {
   } else if (strcmp(op, "bcrypt") == 0) {
     if (argc != 3 || !HEX(1) || !HEX(2)) return -1;
     puts(femu_pwhash_bcrypt_verify(a[1], a[2]) ? "true" : "false");
+  } else if (strcmp(op, "jwtenc") == 0) {
+    /* jwtenc <payload> <secret>: an HS256 token, or err <code>. */
+    if (argc != 3 || !HEX(1) || !HEX(2)) return -1;
+    femu_slice_t token;
+    femu_crypto_err_t e = femu_jwt_encode_hs256(a[1], a[2], arena, &token);
+    if (e != FEMU_CRYPTO_OK) return printf("err %d\n", (int)e), 0;
+    put_hex(token.ptr, token.len);
+  } else if (strcmp(op, "jwtdec") == 0) {
+    /* jwtdec <token> <secret> <allow none 0|1>: ok <alg> <decoded payload bytes>, or err <code>. */
+    if (argc != 4 || !HEX(1) || !HEX(2)) return -1;
+    femu_jwt_verified_t v;
+    femu_crypto_err_t e = femu_jwt_decode_and_verify(a[1], a[2], NUM(3) != 0U, arena, &v);
+    if (e != FEMU_CRYPTO_OK) return printf("err %d\n", (int)e), 0;
+    const uint8_t *dot1 = memchr(a[1].ptr, '.', a[1].len);
+    const uint8_t *dot2 = memchr(dot1 + 1, '.', a[1].len - (size_t)(dot1 + 1 - a[1].ptr));
+    femu_slice_t raw;
+    if (femu_base64url_decode_ex(femu_slice_from_bytes(dot1 + 1, (size_t)(dot2 - dot1 - 1)), false, arena, &raw) != FEMU_CRYPTO_OK) {
+      return puts("err payload"), 0;
+    }
+    printf("ok %.*s ", (int)v.alg.len, (const char *)v.alg.ptr);
+    put_hex(raw.ptr, raw.len);
   } else if (strcmp(op, "rsaverify") == 0) {
     if (argc != 5 || !HEX(1) || !HEX(2) || !HEX(3) || !HEX(4)) return -1;
     if (!femu_rsa_public_key_valid(a[1], a[2])) return puts("refused"), 0;

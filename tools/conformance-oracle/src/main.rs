@@ -6,6 +6,7 @@
 
 mod core_glob;
 mod core_json;
+mod core_jwt;
 mod core_regex;
 mod core_regex_piece;
 mod core_time;
@@ -23,7 +24,7 @@ use std::io::{BufRead, Write};
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(mode) = args.next() else {
-        eprintln!("usage: conformance-oracle <toml|hpack|json|f64|ws|regex|regex-classes|time|glob|unicode-tables> [FILE...]");
+        eprintln!("usage: conformance-oracle <toml|hpack|json|f64|ws|regex|regex-classes|time|glob|jwt|unicode-tables> [FILE...]");
         std::process::exit(2);
     };
     if mode == "unicode-tables" {
@@ -54,6 +55,7 @@ fn main() {
             "regex-classes" => regex_ref::run_classes(&bytes),
             "time" => misc_ref::run_time(&bytes),
             "glob" => misc_ref::run_glob(&bytes),
+            "jwt" => misc_ref::run_jwt(&bytes),
             other => {
                 eprintln!("unknown mode {other}");
                 std::process::exit(2);

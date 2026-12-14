@@ -206,7 +206,7 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 
 # External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
 # paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
-.PHONY: conformance conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
+.PHONY: conformance conformance-jwt diff-order-fuzz diff-btree-fuzz conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc
 conformance-oracle:
 	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
 
@@ -281,7 +281,11 @@ conformance-utf8: build/conformance/utf8_driver
 conformance-misc: build/conformance/misc_driver conformance-oracle
 	python3 -B test/conformance/compare_misc.py --count $(or $(MISC_COUNT),20000)
 
-conformance: conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz
+# JWT (RFC 7515/7518 examples, Python hmac, the reference's decode_unsigned) through the crypto driver.
+conformance-jwt: build/conformance/crypto_driver conformance-oracle
+	python3 -B test/conformance/compare_jwt.py --random $(or $(JWT_RANDOM),4000) --seed $(or $(JWT_SEED),1)
+
+conformance: conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
@@ -402,6 +406,14 @@ diff-test: build/femu_cli
 	sh scripts/run-diff-test.sh
 
 .PHONY: diff-cel-fuzz
+# Firestore value order on generated and nudged values, against the reference's canonical_cmp.
+diff-order-fuzz: build/femu_cli
+	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- order-fuzz ./build/femu_cli --seeds $(or $(ORDER_FUZZ_SEEDS),1,2,3,4,5) --pairs $(or $(ORDER_FUZZ_PAIRS),20000)
+
+# The B-tree against a BTreeMap model with short, long-prefix and binary keys.
+diff-btree-fuzz: build/femu_cli
+	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- btree-fuzz ./build/femu_cli --seeds $(or $(BTREE_FUZZ_SEEDS),1,2,3,4,5) --steps $(or $(BTREE_FUZZ_STEPS),20000)
+
 diff-cel-fuzz: build/femu_cli
 	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- cel-fuzz ./build/femu_cli --count $(or $(CEL_FUZZ_COUNT),5000) --seed $(or $(CEL_FUZZ_SEED),1)
 

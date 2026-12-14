@@ -1,0 +1,3 @@
+{
+  "crit": "RFC 7515 4.1.11: a header with \"crit\" names extensions the recipient must understand, and the server understands none, so it refuses the token (a malformed \"crit\" too). The reference's decode_unsigned never reads \"crit\" and accepts an unsigned token that has one."
+}
