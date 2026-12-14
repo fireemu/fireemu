@@ -17,6 +17,8 @@
 /.tmt-work/
 /tmt-work/
 /.tmt-checkpoint*
+/.tmc/
+/.pgs-cache/
 /states/
 
 # OS / editor noise

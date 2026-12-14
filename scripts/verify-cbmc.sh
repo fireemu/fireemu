@@ -27,11 +27,44 @@ if [ -x /usr/bin/clang ]; then
 fi
 
 cbmc_bin=${CBMC_EXE:-$(command -v cbmc 2>/dev/null || echo /opt/homebrew/bin/cbmc)}
-if [ ! -x "$cbmc_bin" ]; then
-  echo "cbmc binary not found" >&2
+cc_pre=${CC_PRE:-$(command -v clang 2>/dev/null || command -v cc)}
+
+# Targeted Model Checking (TMC: /Users/tk/work/targeted-model-checking/tmc).
+# FEMU_MODEL_CHECKER は auto（既定: TMC優先・UNKNOWN/未対応フラグ時CBMCフォールバック）/ tmc / cbmc。
+checker_pref=${FEMU_MODEL_CHECKER:-auto}
+tmc_bin=""
+find_tmc() {
+  for cand in "${TMC_EXE:-}" "$(command -v tmc 2>/dev/null || true)" "/Users/tk/work/targeted-model-checking/tmc" "$HOME/work/targeted-model-checking/tmc"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+case "$checker_pref" in
+  auto)
+    tmc_bin=$(find_tmc) || tmc_bin=""
+    ;;
+  tmc)
+    tmc_bin=$(find_tmc) || { echo "tmc binary not found (set TMC_EXE or build ~/work/targeted-model-checking)" >&2; exit 1; }
+    ;;
+  cbmc)
+    tmc_bin=""
+    ;;
+  *)
+    echo "Unsupported FEMU_MODEL_CHECKER=$checker_pref (expected auto|tmc|cbmc)" >&2
+    exit 1
+    ;;
+esac
+if [ -z "$tmc_bin" ] && [ ! -x "$cbmc_bin" ]; then
+  echo "neither tmc nor cbmc binary found" >&2
   exit 1
 fi
-cc_pre=${CC_PRE:-$(command -v clang 2>/dev/null || command -v cc)}
+TMC_VER=""
+if [ -n "$tmc_bin" ]; then
+  TMC_VER=$("$tmc_bin" --version 2>/dev/null | head -n 1 || echo unknown)
+fi
 
 
 # 外部CDCL SATソルバ。FEMU_CBMC_SOLVER は auto（既定）/ cadical / kissat / builtin。
@@ -84,12 +117,52 @@ fi
 COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
 INC_FLAGS="-Inative/rtdb -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated"
 
+tmc_extract_unwind() {
+  uw=8
+  prev=""
+  for tok in $1; do
+    if [ "$prev" = "--unwind" ]; then
+      uw=$tok
+    fi
+    prev=$tok
+  done
+  printf '%s' "$uw"
+}
+
+tmc_eligible() {
+  case " $1 " in
+    *" --memory-leak-check "*|*" --z3 "*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 run_cbmc() {
   solver_flags=$1
   src=$2
   fn=$3
   extra_cpp=$4
   cbmc_args=$5
+  if [ -n "$tmc_bin" ] && tmc_eligible "$cbmc_args"; then
+    tmc_uw=$(tmc_extract_unwind "$cbmc_args")
+    tmc_extra=""
+    case " $cbmc_args " in
+      *" --unsigned-overflow-check "*) tmc_extra="--unsigned-overflow-check" ;;
+    esac
+    tmc_rc=0
+    # shellcheck disable=SC2086
+    "$tmc_bin" --engine independent --timeout-ms "${FEMU_TMC_TIMEOUT_MS:-30000}" --unwind "$tmc_uw" $tmc_extra $INC_FLAGS $extra_cpp "$src" "$fn" || tmc_rc=$?
+    if [ "$tmc_rc" -eq 0 ]; then
+      return 0
+    fi
+    if [ "$tmc_rc" -eq 10 ] || [ "$checker_pref" = "tmc" ]; then
+      return "$tmc_rc"
+    fi
+    echo "[tmc] fallback to cbmc for $fn (exit=$tmc_rc)" >&2
+  fi
+  if [ ! -x "$cbmc_bin" ]; then
+    echo "cbmc binary not found for fallback on $fn" >&2
+    return 1
+  fi
   # shellcheck disable=SC2086
   "$cbmc_bin" $solver_flags $COMMON_FLAGS $INC_FLAGS $extra_cpp $cbmc_args --function "$fn" "$src"
 }
@@ -101,6 +174,13 @@ harness() {
   heavy=$3
   extra_cpp=$4
   cbmc_args=$5
+
+  if [ -n "${FEMU_CBMC_ONLY:-}" ]; then
+    case ",$FEMU_CBMC_ONLY," in
+      *",$fn,"*) ;;
+      *) return 0 ;;
+    esac
+  fi
 
   solver_flags=""
   eff_solver="builtin-minisat2"
@@ -129,8 +209,8 @@ harness() {
   fi
   digest=$(
     {
-      printf 'tool-environment=%s\ncbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nsrc=%s\nfn=%s\n' \
-        "$CBMC_ENV_ID" "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$extra_cpp" "$cbmc_args" "$src" "$fn"
+      printf 'tool-environment=%s\nchecker=%s\ntmc=%s\ncbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nsrc=%s\nfn=%s\n' \
+        "$CBMC_ENV_ID" "$checker_pref" "$TMC_VER" "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$extra_cpp" "$cbmc_args" "$src" "$fn"
       cat "$pp_file"
     } | femu_sha256_stdin
   )
@@ -139,7 +219,7 @@ harness() {
   femu_schedule "$fn" "$digest" run_cbmc "$solver_flags" "$src" "$fn" "$extra_cpp" "$cbmc_args"
 }
 
-FEMU_SUMMARY_RE='^\*\* [0-9]+ of [0-9]+ failed'
+FEMU_SUMMARY_RE='^(\*\* [0-9]+ of [0-9]+ failed|(PASS|HIT|FAIL|UNKNOWN) )'
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 
 # 所要時間の長いものから投入する（全体の実時間は最長ハーネスで決まる）。
