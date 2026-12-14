@@ -28,7 +28,6 @@ import sys
 import re
 import tempfile
 
-PLUS_PORT = re.compile(r":\+(\d)")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DRIVER = os.path.join(ROOT, "build", "conformance", "misc_driver")
@@ -157,21 +156,12 @@ def main():
             print(f"  FAIL {group}: {why}")
 
     browser_set = set(browser)
-    known = {"plus-port": 0}
-    # The same value with the + removed: a plus-port value is known only when the plain one is a sound admission.
-    plain = [PLUS_PORT.sub(r":\1", v) for v in values if g_of(v) == "1" and PLUS_PORT.search(v)]
-    plain_answers = dict(zip(plain, driver(plain))) if plain else {}
-    plain_parsed = dict(zip(plain, node_parse(plain))) if plain else {}
-    admitted_plain = {v for v in plain if plain_answers[v] == "1" and plain_parsed[v] is not None
-                      and loopback_host(plain_parsed[v]["hostname"])}
     for v, p, g, r in zip(values, parsed, got, ref):
         if g == "1":
             groups["whatwg-sound"][0] += 1
             ok = (p is not None and p["protocol"] in ("http:", "https:") and not p["username"] and not p["password"]
                   and p["pathname"] in ("/", "") and not p["search"] and not p["hash"] and loopback_host(p["hostname"]))
-            if not ok and PLUS_PORT.search(v) and PLUS_PORT.sub(r":\1", v) in admitted_plain:
-                known["plus-port"] += 1
-            elif not ok:
+            if not ok:
                 fail("whatwg-sound", f"{v!r} admitted; WHATWG reads {p}")
         # A browser's Origin header is http or https (a WebSocket handshake carries the page's origin), so ws: and
         # the others are not origins the policy must admit.
@@ -182,9 +172,6 @@ def main():
         groups["reference"][0] += 1
         if g != r:
             fail("reference", f"{v!r}: server {g} reference {r}")
-    print("known differences from WHATWG: " + ", ".join(f"{k} {n}" for k, n in known.items()) +
-          " (a port written with a leading +: the reference's u16 parse takes it too, the host is loopback, and"
-          " no browser sends it)")
     total = 0
     for name, (n, f) in groups.items():
         total += f

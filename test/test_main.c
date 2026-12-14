@@ -12069,21 +12069,21 @@ static FEMU_TEST_NOINLINE void test_origin_is_loopback_reference_table(void) {
       {"http://[::1", false},
       {"http://[::1]x", false},
       {"http://[::1]:", false},
-      {"http://[::1]:+80", true},
+      {"http://[::1]:+80", false} /* reference 6947f3617 refuses a leading + */,
       {"http://[::1]:00000080", true},
       {"http://localhost:", false},
       {"http://localhost:0", true},
       {"http://localhost:65535", true},
       {"http://localhost:65536", false},
-      {"http://localhost:+80", true},
+      {"http://localhost:+80", false},
       /* The spellings the Storage service's former list refused, which the reference admits. */
       {"http://127.0.0.2:3000", true},
       {"http://[0::1]:9199", true},
       {"http://[0::1]:9199/", true},
       {"HTTPS://LOCALHOST/", true},
       {"http://localhost:3000/", true},
-      {"http://127.0.0.1:+80", true},
-      {"http://LOCALHOST:+3000/", true},
+      {"http://127.0.0.1:+80", false},
+      {"http://LOCALHOST:+3000/", false},
       {"http://localhost:++80", false},
       {"http://localhost:+", false},
       {"http://localhost:-80", false},
@@ -12366,8 +12366,7 @@ static FEMU_TEST_NOINLINE void test_server_origin_gate(void) {
 
   /* A loopback page, or a caller without `Origin`, keeps every port; CORS echoes the loopback origin. */
   static const char *const kLocal[] = {"http://localhost:3000", "http://127.0.0.1:5173", "http://[::1]:8080",
-                                       "HTTPS://LOCALHOST",     "http://127.0.0.2:3000", "http://[0::1]:9199/",
-                                       "http://localhost:+80"};
+                                       "HTTPS://LOCALHOST",     "http://127.0.0.2:3000", "http://[0::1]:9199/"};
   for (size_t i = 0U; i < sizeof(kLocal) / sizeof(kLocal[0]); i++) {
     char q[160], id[32];
     snprintf(id, sizeof(id), "local%zu", i);

@@ -317,11 +317,12 @@ static FEMU_TEST_NOINLINE void test_ui_1_pure_checks(void) {
   CHECK(femu_ui_inline_bytes(131073) == 131072);
   CHECK(femu_ui_inline_bytes(UINT64_MAX) == 131072);
   static const char *const k_local[] = {"localhost:4000", "127.0.0.1", "127.0.0.2", "LOCALHOST:4000", "[::1]:4000",
-                                        "localhost", "[::1]", "127.255.255.255:65535", "localhost:+80"};
+                                        "localhost", "[::1]", "127.255.255.255:65535"};
   for (size_t i = 0U; i < sizeof(k_local) / sizeof(k_local[0]); i++) {
     CHECK(femu_ui_host_is_local(femu_slice_from_cstr(k_local[i])));
   }
-  static const char *const k_foreign[] = {"evil.example:4000", "localhost.", "127.attacker.example",
+  /* A leading + in the port is refused since the reference's 6947f3617. */
+  static const char *const k_foreign[] = {"localhost:+80", "evil.example:4000", "localhost.", "127.attacker.example",
                                           "127.0.0.1.evil.example", "", "foo.localhost", "localhost:", "localhost:65536",
                                           "localhost/", "localhost?x", "localhost#", "user@localhost", "[::2]",
                                           "128.0.0.1", "localhost:80:80", "[::1", "0.0.0.0"};

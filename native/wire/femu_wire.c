@@ -434,13 +434,10 @@ static bool is_ipv6_loopback_literal(const uint8_t *p, size_t n) {
   return full[7] == 1U;
 }
 
-/* A port as Rust's `u16::from_str` reads it, which is what the reference's `authority_is_loopback` uses: one optional
- * leading `+`, then one or more ASCII digits (any number of leading zeros) whose value is at most 65535. */
+/* The port of the reference's `authority_is_loopback` (`valid_port`, 6947f3617): one or more ASCII digits (any number
+ * of leading zeros) whose value is at most 65535. A leading `+`, which `u16::from_str` alone takes, is refused as the
+ * URL standard refuses it. */
 static bool origin_port_ok(const uint8_t *p, size_t n) {
-  if (n > 0U && p[0] == (uint8_t)'+') {
-    p += 1;
-    n -= 1U;
-  }
   if (n == 0U) return false;
   uint32_t acc = 0U;
   for (size_t i = 0U; i < n; i++) {
