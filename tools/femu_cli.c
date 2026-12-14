@@ -1396,6 +1396,33 @@ static bool up_load_index_file(femu_server_t *srv, const char *database, const c
   return ok;
 }
 
+static bool up_validate_database_rules(const up_owned_t *o) {
+  if (o->rtdb.count == 0U) return true;
+  femu_rtdb_rest_options_t ropts;
+  femu_rtdb_rest_options_init(&ropts);
+  femu_rtdb_db_t *tmp = femu_rtdb_db_create(&ropts, 1ULL);
+  if (!tmp) return false;
+  bool all_ok = true;
+  for (size_t i = 0U; i < o->rtdb.count; i++) {
+    const char *path = o->rtdb.items[i].path;
+    const char *instance = o->rtdb.items[i].instance;
+    char *text = read_appcheck_config(path);
+    char *detail = NULL;
+    size_t len = 0U;
+    bool ok = text && femu_rtdb_db_load_rules(tmp, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
+    if (!ok) {
+      fprintf(stderr, "error: Failed to load initial Realtime Database rules:\n%s:%.*s\n", path, detail ? (int)len : 64,
+              detail ? detail : text ? "cannot load rules" : "cannot read rules file");
+      all_ok = false;
+    }
+    free(detail);
+    free(text);
+    if (!all_ok) break;
+  }
+  femu_rtdb_db_destroy(tmp);
+  return all_ok;
+}
+
 static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
   for (size_t i = 0U; i < o->rtdb.count; i++) {
     const char *path = o->rtdb.items[i].path;
@@ -2050,6 +2077,15 @@ static int cmd_up(int argc, char **argv) {
     free(appcheck_config);
     up_owned_free(&owned);
     return 2;
+  }
+
+  if (!up_validate_database_rules(&owned)) {
+    femu_arena_destroy(&artifact_config.arena);
+    free(import_accounts);
+    if (destination.parent >= 0) (void)close(destination.parent);
+    free(appcheck_config);
+    up_owned_free(&owned);
+    return 1;
   }
 
   femu_server_t srv;

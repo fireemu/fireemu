@@ -5265,7 +5265,9 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
     int na = auth ? snprintf(auth_env, sizeof(auth_env), ",\"FIREBASE_AUTH_EMULATOR_HOST\":\"%s:%u\"", control_host, auth) : 0;
     int ne = fn ? snprintf(functions_env, sizeof(functions_env), ",\"FIREEMU_FUNCTIONS_HOST\":\"%s:%u\"", fn_host, fn) : 0;
     int nu = fn ? snprintf(functions_url, sizeof(functions_url), ",\"functionsUrl\":\"http://%s:%u\"", fn_host, fn) : 0;
-    int nui = ui_p ? snprintf(ui_url, sizeof(ui_url), "\"http://127.0.0.1:%u/ui/\"", ui_p) : 4;
+    char ui_host[64];
+    int nui = ui_p ? snprintf(ui_url, sizeof(ui_url), "\"http://%s:%u/ui/\"",
+                              connectable_host(cfg->hosts.ui, ui_host), ui_p) : 4;
     /* Each enabled product contributes a leading comma after the two project variables. */
     char log_env[112] = "", log_urls[192] = "";
     if (*srv->logging_addr) {
