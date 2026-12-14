@@ -616,6 +616,12 @@ With the spill setting enabled, chunked Storage POST and PUT requests on the sha
 
 CLI Auth artifact import stages all account rows and their email ownership indexes before publishing the new store. A refused row or allocation failure preserves the previous store and token version. Export orders supported accounts by their creation epoch, retaining scan order for ties. The public Rust comparison covers empty, single and multiple accounts, shared email, account updates, deletion and recreation, cross-implementation restore, and rejected middle rows. A bounded arena sweep exercises allocation failures in the production import path. CBMC checks the production ordering comparator on symbolic inputs. CliAuthMultipleAccounts models atomic publication and detects a partial-publication negative control; its terminal-state model disables deadlock checking. JSON decoding, the complete store implementation, and unbounded allocation behavior are outside these proofs.
 
+### Suite import and macOS publication
+
+`SuiteImport.tla` models the selected and present products as sets. It checks that readiness requires all requested sections and that a failed startup discards the partial state. It abstracts each product restore as a single step. The C server installs Auth at initialization and restores the other products before publishing readiness. The model does not prove the decoders, service callbacks, or absence of external effects. The seeded table in `test/differential/suite_import.py` exercises all 15 nonempty service selections through export on exit and restart.
+
+The Hub policy contract and CBMC harness cover the Boolean ACL decision for a trusted user, allow, deny and empty staging requirement. Darwin descriptor ACL reads, clearing and readback, identity resolution, mount ownership flags and directory identity are trusted OS inputs. The proof does not establish filesystem behavior under concurrent replacement.
+
 ### Firestore REST BatchWrite admission
 
 The public fixture `test/differential/firestore_batch_write.py` compares both profiles against Rust and nine recorded R10 programs. The PICT table varies the rejected operation, position and prior document state. It checks all three documents after each batch, including independent successful writes around a failed precondition. A deterministic permutation corpus checks error indexes in source order. Only the outer update field map uses the first position of each decoded key and its last value. Canonical JSON lookup remains sorted.

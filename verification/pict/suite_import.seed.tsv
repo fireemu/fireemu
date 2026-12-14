@@ -1,0 +1,6 @@
+auth	firestore	storage	database
+yes	yes	yes	yes
+yes	no	no	no
+no	yes	no	no
+no	no	yes	no
+no	no	no	yes

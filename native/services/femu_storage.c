@@ -5340,7 +5340,7 @@ static const femu_json_val_t *se_patch_text(const femu_json_val_t *obj, const ch
 }
 
 typedef enum {
-  SE_PATCH_MERGE, SE_PATCH_REPLACE, SE_PATCH_COPY, SE_PATCH_GCS, SE_PATCH_UPLOAD
+  SE_PATCH_MERGE, SE_PATCH_REPLACE, SE_PATCH_COPY, SE_PATCH_GCS, SE_PATCH_UPLOAD, SE_PATCH_RESTORE
 } se_patch_kind_t;
 
 /* Applies metadata to `m`. A PUT clears omitted optional headers, and a copy swaps the custom map when it names one. */
@@ -5351,7 +5351,7 @@ static const char *se_apply_patch(se_ctx_t *c,
   if (doc == NULL || doc->kind != FEMU_JSON_OBJECT) return NULL;
   bool replace = kind == SE_PATCH_REPLACE;
   bool gcs_patch = kind == SE_PATCH_GCS;
-  bool preserve_empty = gcs_patch || kind == SE_PATCH_UPLOAD;
+  bool preserve_empty = gcs_patch || kind == SE_PATCH_UPLOAD || kind == SE_PATCH_RESTORE;
   bool preserve_header = preserve_empty || replace;
   const femu_json_val_t *ct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
   if (ct != NULL) {
@@ -5382,7 +5382,9 @@ static const char *se_apply_patch(se_ctx_t *c,
       !se_header_safe(m->cache_control)) {
     return "invalid metadata: a header field holds a control character or is too long";
   }
-  const femu_json_val_t *custom = femu_json_object_get(doc, femu_slice_from_cstr("metadata"));
+  const char *custom_key = kind == SE_PATCH_RESTORE ? "customMetadata" : "metadata";
+  const femu_json_val_t *custom = femu_json_object_get(doc, femu_slice_from_cstr(custom_key));
+  if (kind == SE_PATCH_RESTORE && custom && custom->kind != FEMU_JSON_OBJECT) return "invalid custom metadata";
   if (custom != NULL && (replace || kind == SE_PATCH_COPY || custom->kind == FEMU_JSON_NULL ||
                          (!gcs_patch && custom->kind != FEMU_JSON_OBJECT))) {
     m->custom_count = 0U;
@@ -9628,9 +9630,41 @@ bool femu_storage_managed_bucket_exists(femu_services_t *svc, femu_slice_t proje
  * cumulative `storage.maxStoredBytes`, archives replaced live generations when bucket versioning is enabled,
  * and adopts the forked B-tree only if every object succeeds so a mid-export failure never corrupts an existing
  * backup. */
-bool femu_storage_managed_put_batch(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
+static bool se_restore_metadata(se_ctx_t *c, se_obj_meta_t *m, const femu_json_val_t *doc) {
+  if (se_apply_patch(c, m, doc, SE_PATCH_RESTORE)) return false;
+  const char *keys[] = {"generation", "metageneration", "size"};
+  uint64_t *numbers[] = {&m->generation, &m->metageneration, &m->size};
+  for (size_t i = 0; i < 3; ++i) {
+    const femu_json_val_t *v = femu_json_object_get(doc, femu_slice_from_cstr(keys[i]));
+    if (!v) continue;
+    if (v->kind != FEMU_JSON_INT64 || v->u.int64_val < 0) return false;
+    uint64_t n = (uint64_t)v->u.int64_val;
+    if (i == 2 ? n != m->size : !n) return false;
+    *numbers[i] = n;
+  }
+  se_patch_text(doc, "timeCreated", false, &m->time_created);
+  se_patch_text(doc, "updated", false, &m->updated);
+  const femu_json_val_t *tokens = femu_json_object_get(doc, femu_slice_from_cstr("downloadTokens"));
+  if (!tokens) return true;
+  if (tokens->kind != FEMU_JSON_ARRAY) return false;
+  uint8_t *joined = femu_arena_alloc(c->arena, SE_MAX_CUSTOM_METADATA_BYTES);
+  if (!joined) return false;
+  size_t used = 0;
+  for (size_t i = 0; i < tokens->u.array_val.count; ++i) {
+    const femu_json_val_t *token = &tokens->u.array_val.items[i];
+    if (token->kind != FEMU_JSON_STRING || !token->u.str_val.len ||
+        used + (i != 0) + token->u.str_val.len > SE_MAX_CUSTOM_METADATA_BYTES) return false;
+    if (i) joined[used++] = ',';
+    memcpy(joined + used, token->u.str_val.ptr, token->u.str_val.len);
+    used += token->u.str_val.len;
+  }
+  m->download_tokens = femu_slice_from_bytes(joined, used);
+  return true;
+}
+
+static bool se_put_batch(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
                                     const femu_slice_t *object_names, const femu_slice_t *bodies, size_t count,
-                                    femu_i128_t now, femu_arena_t *arena) {
+                                    femu_i128_t now, femu_arena_t *arena, const femu_json_val_t *metadata) {
   femu_slice_t owner_proj;
   if (st_default_bucket_project(bucket, &owner_proj) && !femu_slice_eq(owner_proj, project)) return false;
   if (femu_storage_bucket_violation(bucket) != NULL) return false;
@@ -9665,7 +9699,7 @@ bool femu_storage_managed_put_batch(femu_services_t *svc, femu_slice_t project, 
     m.bucket = bucket;
     m.name = object_names[i];
     m.content_type = femu_slice_from_cstr("application/octet-stream");
-    if (!se_finish_new(&c, &m, bodies[i])) {
+    if (!se_finish_new(&c, &m, bodies[i]) || (metadata && !se_restore_metadata(&c, &m, metadata))) {
       svc->next_storage_gen = saved_gen;
       femu_btree_destroy(&staged);
       return false;
@@ -9731,11 +9765,25 @@ bool femu_storage_managed_put_batch(femu_services_t *svc, femu_slice_t project, 
       femu_btree_destroy(&staged);
       return false;
     }
-    svc->next_storage_gen = m.generation + 1ULL;
+    if (m.generation >= svc->next_storage_gen) svc->next_storage_gen = m.generation + 1ULL;
   }
 
   femu_btree_adopt_fork(&svc->storage_store, &staged);
   return true;
+}
+
+bool femu_storage_managed_put_batch(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
+                                    const femu_slice_t *object_names, const femu_slice_t *bodies, size_t count,
+                                    femu_i128_t now, femu_arena_t *arena) {
+  return se_put_batch(svc, project, bucket, object_names, bodies, count, now, arena, NULL);
+}
+
+bool femu_storage_restore_object(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket,
+                                 femu_slice_t name, femu_slice_t body, const femu_json_val_t *metadata,
+                                 femu_i128_t now, femu_arena_t *arena) {
+  femu_slice_t key, previous;
+  return build_storage_key(bucket, name, arena, &key) && !femu_btree_get(&svc->storage_store, key, &previous) &&
+         se_put_batch(svc, project, bucket, &name, &body, 1, now, arena, metadata);
 }
 
 bool femu_storage_managed_get(femu_services_t *svc, femu_slice_t project, femu_slice_t bucket, femu_slice_t object_name,

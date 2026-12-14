@@ -31,12 +31,12 @@ static bool artifact_write_project_json(const femu_auth_artifact_project_t *proj
 }
 
 /* Read one owned bounded regular file. The caller holds the containing directory open. */
-static char *artifact_read_at(int parent, const char *name, femu_slice_t *out) {
+static char *artifact_read_limited(int parent, const char *name, femu_slice_t *out, size_t limit) {
   int fd = openat(parent, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return NULL;
   struct stat st;
   char *data = NULL;
-  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 && st.st_size <= AUTH_ARTIFACT_MAX_FILE) {
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 && (uintmax_t)st.st_size <= limit) {
     size_t cap = (size_t)st.st_size + 1U, used = 0U;
     data = (char *)malloc(cap);
     if (data != NULL) {
@@ -57,6 +57,10 @@ static char *artifact_read_at(int parent, const char *name, femu_slice_t *out) {
   }
   (void)close(fd);
   return data;
+}
+
+static char *artifact_read_at(int parent, const char *name, femu_slice_t *out) {
+  return artifact_read_limited(parent, name, out, AUTH_ARTIFACT_MAX_FILE);
 }
 
 static bool artifact_load_settings_at(int auth, const char *project, femu_arena_t *arena,
@@ -227,6 +231,66 @@ typedef struct {
 
 enum { ART_AUTH = 1, ART_FIRESTORE = 2, ART_STORAGE = 4, ART_DATABASE = 8 };
 
+#ifdef __APPLE__
+#include <membership.h>
+#include <sys/acl.h>
+#include <sys/mount.h>
+
+/* A deny entry grants nothing. Only individual users already trusted by the parent walk may have allows. */
+static bool artifact_acl_ok(int fd, bool empty) {
+  acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+  if (!acl) return errno == ENOENT;
+  acl_entry_t entry;
+  int status = acl_get_entry(acl, ACL_FIRST_ENTRY, &entry);
+  while (status == 0) {
+    bool trusted = false;
+    acl_tag_t tag;
+    if (acl_get_tag_type(entry, &tag)) break;
+    if (!empty && tag == ACL_EXTENDED_ALLOW) {
+      void *uuid = acl_get_qualifier(entry);
+      id_t id;
+      int type;
+      trusted = uuid && !mbr_uuid_to_id(uuid, &id, &type) && type == ID_TYPE_UID &&
+                     (id == 0 || id == geteuid());
+      if (uuid) acl_free(uuid);
+    }
+    if (!femu_hub_acl_entry_allowed(empty, tag == ACL_EXTENDED_DENY, tag == ACL_EXTENDED_ALLOW, trusted)) break;
+    status = acl_get_entry(acl, ACL_NEXT_ENTRY, &entry);
+  }
+  bool ok = status == -1 && errno == EINVAL;
+  acl_free(acl);
+  if (!ok) errno = EPERM;
+  return ok;
+}
+#endif
+
+static bool artifact_parent_access(int fd) {
+#ifdef __APPLE__
+  struct statfs volume;
+  if (fstatfs(fd, &volume)) return false;
+  if (volume.f_flags & MNT_IGNORE_OWNERSHIP) { errno = EPERM; return false; }
+  return artifact_acl_ok(fd, false);
+#else
+  (void)fd;
+  return true;
+#endif
+}
+
+/* Read back even after a failed clear. Some volumes cannot store an ACL at all. */
+static bool artifact_private_directory(int fd) {
+#ifdef __APPLE__
+  acl_t empty = acl_init(0);
+  if (empty) {
+    (void)acl_set_fd_np(fd, empty, ACL_TYPE_EXTENDED);
+    acl_free(empty);
+  }
+  return artifact_acl_ok(fd, true);
+#else
+  (void)fd;
+  return true;
+#endif
+}
+
 static bool artifact_parent_trusted(int fd, bool *below_shared);
 static bool artifact_trusted(const struct stat *st, bool parent);
 
@@ -278,6 +342,7 @@ static int artifact_walk_parent(char *text, char *missing, bool *shared) {
       if (*text == '/') {
         int root = open("/", flags);
         if (root < 0) goto fail;
+        if (!artifact_parent_access(root)) { close(root); goto fail; }
         close(fd);
         fd = root;
       }
@@ -288,7 +353,7 @@ static int artifact_walk_parent(char *text, char *missing, bool *shared) {
       if (next < 0) goto fail;
       close(fd);
       fd = next;
-      if (fstat(fd, &st) || !artifact_trusted(&st, true)) goto fail;
+      if (fstat(fd, &st) || !artifact_parent_access(fd) || !artifact_trusted(&st, true)) goto fail;
       *shared |= (st.st_mode & 022) != 0;
     }
     part = rest;
@@ -388,6 +453,7 @@ static int artifact_make_parents(int anchor, const char *missing, artifact_desti
     component[n] = '\0';
     int next = mkdirat(parent, component, 0700) == 0
                    ? openat(parent, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    if (next >= 0 && !artifact_private_directory(next)) { close(next); next = -1; }
     /* Advance only through components created here, including a partial common prefix. */
     if (next >= 0 && on_exit && on_exit->parent >= 0 &&
         strcspn(on_exit->missing_parents, "/") == n && !memcmp(on_exit->missing_parents, component, n) &&
@@ -435,7 +501,7 @@ static bool artifact_parent_trusted(int fd, bool *below_shared) {
   bool have_prev = false;
   for (size_t hops = 0U; hops < 256U; hops++) {
     struct stat st;
-    if (fstat(cur, &st) != 0 || !artifact_trusted(&st, true)) {
+    if (fstat(cur, &st) != 0 || !artifact_parent_access(cur) || !artifact_trusted(&st, true)) {
       int err = errno;
       (void)close(cur);
       errno = err;
@@ -498,32 +564,6 @@ static bool artifact_prepare_destination(artifact_destination_t *target, const c
   bool allowed = artifact_target_allowed(root, target->auth_project);
   (void)close(root);
   if (!allowed) errno = EEXIST;
-  return allowed;
-}
-
-/* An empty source is a first run. A missing source is a first run only when the exit export names it. */
-static bool artifact_load_auth(const char *path, const char *project, const artifact_destination_t *target,
-                               femu_slice_t *accounts, char **data, artifact_auth_config_t *config) {
-  char name[NAME_MAX + 1U], missing[PATH_MAX];
-  int parent = artifact_open_parent(path, name, missing, NULL);
-  if (parent < 0) return false;
-  int root = missing[0] == '\0' ? openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
-  if (missing[0] != '\0') errno = ENOENT;
-  bool allowed = false;
-  if (root >= 0) {
-    allowed = artifact_entries_known(root, NULL, NULL, NULL);
-    if (!allowed) {
-      *data = artifact_load_auth_at(root, project, accounts, config);
-      allowed = *data != NULL;
-    }
-    (void)close(root);
-  } else if (errno == ENOENT && target->parent >= 0 && !target->present &&
-             strcmp(name, target->name) == 0 && strcmp(missing, target->missing_parents) == 0) {
-    struct stat source_parent, target_parent;
-    allowed = fstat(parent, &source_parent) == 0 && fstat(target->parent, &target_parent) == 0 &&
-              source_parent.st_dev == target_parent.st_dev && source_parent.st_ino == target_parent.st_ino;
-  }
-  (void)close(parent);
   return allowed;
 }
 
@@ -693,6 +733,7 @@ static const char *artifact_publish(const artifact_destination_t *target, artifa
   if (mkdirat(parent, stage, 0700)) goto done;
   root = openat(parent, stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (root < 0 || fstat(root, &identity)) { (void)unlinkat(parent, stage, AT_REMOVEDIR); goto done; }
+  if (!artifact_private_directory(root)) goto discard;
   artifact_budget_t budget = {25000, UINT64_C(1073741824), target->auth_project ? ART_AUTH : target->sections};
   error = "cannot preserve unmanaged export entries";
   if (previous >= 0 && !artifact_walk(previous, root, 0, &budget)) goto discard;

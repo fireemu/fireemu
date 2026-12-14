@@ -24,4 +24,11 @@ static inline bool femu_hub_trusted_directory(bool owner, bool shared, bool stic
   return owner && (!shared || sticky_parent);
 }
 
+/* An empty staging ACL permits no entry, even a deny. */
+static inline bool femu_hub_acl_entry_allowed(bool stage, bool deny, bool allow, bool trusted_user)
+  _ensures(return == (!stage && (deny || (allow && trusted_user))))
+{
+  return !stage && (deny || (allow && trusted_user));
+}
+
 #endif

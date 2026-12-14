@@ -416,6 +416,10 @@ bool femu_server_init(femu_server_t *srv, const femu_server_config_t *cfg);
 /* The CLI's validated artifact file is restored before any listener opens. */
 bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_config_t *cfg,
                                        femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings);
+/* Restore product state before publishing discovery files or entering the reactor. */
+bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_config_t *cfg,
+                                       femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings,
+                                       bool (*restore)(femu_server_t *, void *), void *context);
 void femu_server_destroy(femu_server_t *srv);
 
 /* Run one non-blocking reactor turn (`timeout_ms`: `0` = non-blocking, `>0` = bounded wait).

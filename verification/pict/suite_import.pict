@@ -1,0 +1,5 @@
+auth: yes, no
+firestore: yes, no
+storage: yes, no
+database: yes, no
+IF [auth] = "no" AND [firestore] = "no" AND [storage] = "no" THEN [database] = "yes";

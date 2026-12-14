@@ -1537,6 +1537,7 @@ int femu_cli_open_export_directory(const char *path) {
 }
 
 #include "femu_cli_hub_export.inc"
+#include "femu_cli_suite_import.inc"
 
 static void up_profile_banner(femu_profile_kind_t kind) {
   /* The reference's banner line (`main.rs` 5032-5037), naming the profile the daemon runs under. */
@@ -1846,12 +1847,6 @@ static int cmd_up(int argc, char **argv) {
   }
   bool auth_only_selection = selection.given && selection.appcheck_targets == FEMU_APPCHECK_TARGET_AUTH;
   for (size_t i = 0U; i < (size_t)FEMU_PRODUCT_COUNT; i++) auth_only_selection = auth_only_selection && !selection.named[i];
-  if (import_dir != NULL && !auth_only_selection) {
-    fprintf(stderr, "femu_cli up: --import currently requires --only auth\n");
-    free(appcheck_config);
-    up_owned_free(&owned);
-    return 2;
-  }
   bool functions_selected = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FUNCTIONS) != 0U;
 
   /* Without a `firebase.json` named (`--firebase-json` or the configuration's `firebaseJson`), the one in the working
@@ -2076,13 +2071,15 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(&owned);
     return 2;
   }
+  suite_import_t suite = {.root = -1};
   char *import_accounts = NULL;
   femu_slice_t import_document = {0};
   artifact_auth_config_t artifact_config = {0};
-  if (import_dir != NULL && !artifact_load_auth(import_dir, cfg.project_id, &destination,
+  if (import_dir != NULL && !suite_prepare(&suite, import_dir, cfg.project_id, &destination,
                                                 &import_document, &import_accounts, &artifact_config)) {
+    suite_close(&suite);
     femu_arena_destroy(&artifact_config.arena);
-    fprintf(stderr, "femu_cli up: cannot read supported Auth accounts or settings in '%s'\n", import_dir);
+    fprintf(stderr, "femu_cli up: cannot read export manifest or Auth data in '%s'\n", import_dir);
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
     up_owned_free(&owned);
@@ -2090,6 +2087,7 @@ static int cmd_up(int argc, char **argv) {
   }
 
   if (!up_validate_database_rules(&owned)) {
+    suite_close(&suite);
     femu_arena_destroy(&artifact_config.arena);
     free(import_accounts);
     if (destination.parent >= 0) (void)close(destination.parent);
@@ -2099,8 +2097,10 @@ static int cmd_up(int argc, char **argv) {
   }
 
   femu_server_t srv;
-  bool started = femu_server_init_with_auth_import(&srv, &cfg, import_document,
-                                                 import_dir != NULL ? &artifact_config.project : NULL);
+  bool started = femu_server_init_with_suite_import(&srv, &cfg, import_document,
+                                                    import_accounts ? &artifact_config.project : NULL,
+                                                    suite.root >= 0 ? suite_restore : NULL, &suite);
+  suite_close(&suite);
   femu_arena_destroy(&artifact_config.arena);
   free(import_accounts);
   if (defer_banner && !log_quiet && !srv.refused_function_count) up_profile_banner(cfg.profile->kind);

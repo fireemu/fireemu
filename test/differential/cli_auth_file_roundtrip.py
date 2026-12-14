@@ -152,7 +152,7 @@ def matrix_case(root, case, binaries, portctl, expected):
     if source_name == "Unsupported":
         manifest = source / "firebase-export-metadata.json"
         data = json.loads(manifest.read_text())
-        data["storage"] = {"version": "15.28.2", "path": "storage_export"}
+        data["dataconnect"] = {"version": "15.28.2", "path": "dataconnect_export"}
         manifest.write_text(json.dumps(data))
     if source_name == "Malformed":
         (source / "auth_export/accounts.json").write_text("{broken")
