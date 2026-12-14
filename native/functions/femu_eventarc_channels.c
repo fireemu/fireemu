@@ -1,4 +1,5 @@
 #include "femu_eventarc_channels.h"
+#include "femu_crypto.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -74,50 +75,35 @@ struct femu_ea_channel_store {
   size_t op_cap;
 };
 
-static void fill_random(void *buf, size_t n) {
-#if defined(_WIN32)
-  if (!femu_win_random(buf, n)) abort();
-#elif defined(__APPLE__)
-  arc4random_buf(buf, n);
-#else
-  int fd = open("/dev/urandom", O_RDONLY);
-  size_t got = 0U;
-  if (fd >= 0) {
-    while (got < n) {
-      ssize_t r = read(fd, (uint8_t *)buf + got, n - got);
-      if (r <= 0) break;
-      got += (size_t)r;
-    }
-    close(fd);
-  }
-  while (got < n) {
-    ((uint8_t *)buf)[got] = (uint8_t)(rand() & 0xFF);
-    got++;
-  }
-#endif
+/* Ids and operation names come from the operating system's CSPRNG (femu_crypto_random_bytes), as every other
+ * random value of the server does. When it fails, the change that needed them is refused and nothing is kept. */
+static bool rand_u64(uint64_t *out) {
+  return femu_crypto_random_bytes((uint8_t *)out, sizeof(*out));
 }
 
-static uint64_t rand_u64(void) {
-  uint64_t v = 0U;
-  fill_random(&v, sizeof(v));
-  return v;
-}
-
-static void gen_uuid(char out[64]) {
-  uint64_t hi = (rand_u64() & 0xffffffffffff0fffULL) | 0x0000000000004000ULL;
-  uint64_t lo = (rand_u64() & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;
+static bool gen_uuid(char out[64]) {
+  uint64_t hi, lo;
+  if (!rand_u64(&hi) || !rand_u64(&lo)) return false;
+  hi = (hi & 0xffffffffffff0fffULL) | 0x0000000000004000ULL;
+  lo = (lo & 0x3fffffffffffffffULL) | 0x8000000000000000ULL;
   snprintf(out, 64U, "%08x-%04x-%04x-%04x-%012llx",
            (unsigned)(hi >> 32), (unsigned)((hi >> 16) & 0xffffU), (unsigned)(hi & 0xffffU),
            (unsigned)(lo >> 48), (unsigned long long)(lo & 0xffffffffffffULL));
+  return true;
 }
 
-static void gen_hex8(char out[9]) {
-  uint32_t v = (uint32_t)rand_u64();
-  snprintf(out, 9U, "%08x", v);
+static bool gen_hex8(char out[9]) {
+  uint64_t v;
+  if (!rand_u64(&v)) return false;
+  snprintf(out, 9U, "%08x", (uint32_t)v);
+  return true;
 }
 
-static uint16_t gen_topic_suffix(void) {
-  return (uint16_t)(rand_u64() % 1000ULL);
+static bool gen_topic_suffix(uint16_t *out) {
+  uint64_t v;
+  if (!rand_u64(&v)) return false;
+  *out = (uint16_t)(v % 1000ULL);
+  return true;
 }
 
 void femu_ea_rfc3339(uint64_t nanos, char out[40]) {
@@ -335,24 +321,24 @@ bool femu_ea_channels_declare(femu_ea_channel_store_t *store, const char *name, 
     store->channels = nc;
     store->channel_cap = ncap;
   }
-  ea_ch_record_t *r = &store->channels[store->channel_count++];
+  ea_ch_record_t *r = &store->channels[store->channel_count];
   memset(r, 0, sizeof(*r));
+  if (!gen_uuid(r->uid) || !gen_topic_suffix(&r->suffix)) return false;
+  store->channel_count++;
   snprintf(r->name, sizeof(r->name), "%s", name);
-  gen_uuid(r->uid);
-  r->suffix = gen_topic_suffix();
   r->create_time = now;
   r->ready_at = now;
   r->update_time = now;
   return true;
 }
 
-static void make_op_name(const char *parent, uint64_t now, char *out, size_t cap) {
+static bool make_op_name(const char *parent, uint64_t now, char *out, size_t cap) {
   char h1[9], h2[9];
-  gen_hex8(h1);
-  gen_hex8(h2);
+  if (!gen_hex8(h1) || !gen_hex8(h2)) return false;
   snprintf(out, cap, "%s/operations/operation-%llu-%013llx-%s-%s",
            parent, (unsigned long long)(now / FEMU_EA_NANOS_PER_MILLI),
            (unsigned long long)(now / 1000ULL), h1, h2);
+  return true;
 }
 
 static ea_op_t *alloc_op(femu_ea_channel_store_t *s) {
@@ -384,14 +370,16 @@ bool femu_ea_channels_create(femu_ea_channel_store_t *store, const char *name, u
 
   char parent[512];
   parent_of(name, parent);
-  make_op_name(parent, now, op->name, sizeof(op->name));
   uint64_t end = sat_add(now, store->timing.create_ns);
 
-  ea_ch_record_t *r = &store->channels[store->channel_count++];
+  ea_ch_record_t *r = &store->channels[store->channel_count];
   memset(r, 0, sizeof(*r));
+  if (!make_op_name(parent, now, op->name, sizeof(op->name)) || !gen_uuid(r->uid) || !gen_topic_suffix(&r->suffix)) {
+    store->op_count--;
+    return false;
+  }
+  store->channel_count++;
   snprintf(r->name, sizeof(r->name), "%s", name);
-  gen_uuid(r->uid);
-  r->suffix = gen_topic_suffix();
   r->create_time = sat_sub(now, CHANNEL_BEFORE_OPERATION);
   r->ready_at = end;
   r->update_time = sat_add(end, UPDATE_AFTER_READY);
@@ -418,7 +406,10 @@ bool femu_ea_channels_delete(femu_ea_channel_store_t *store, const char *name, u
 
   char parent[512];
   parent_of(name, parent);
-  make_op_name(parent, now, op->name, sizeof(op->name));
+  if (!make_op_name(parent, now, op->name, sizeof(op->name))) {
+    store->op_count--;
+    return false;
+  }
 
   uint64_t base = now > r->ready_at ? now : r->ready_at;
   uint64_t end = sat_add(base, store->timing.delete_ns);

@@ -1,0 +1,37 @@
+// grpc-java interop client for the Firestore gRPC listener (see src/main/java/fireemu/interop/Main.java).
+// Versions are pinned here, resolved versions in gradle.lockfile, and every artifact's SHA-256 in
+// gradle/verification-metadata.xml.
+plugins {
+    id 'application'
+}
+
+repositories {
+    mavenCentral()
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+dependencyLocking {
+    lockAllConfigurations()
+}
+
+dependencies {
+    implementation 'io.grpc:grpc-netty-shaded:1.83.0'
+    implementation 'io.grpc:grpc-stub:1.83.0'
+    implementation 'io.grpc:grpc-protobuf:1.83.0'
+    implementation 'com.google.api.grpc:grpc-google-cloud-firestore-v1:3.47.0'
+    implementation 'com.google.api.grpc:proto-google-cloud-firestore-v1:3.47.0'
+    implementation 'com.google.protobuf:protobuf-java-util:4.33.6'
+    implementation 'com.google.code.gson:gson:2.14.0'
+}
+
+application {
+    mainClass = 'fireemu.interop.Main'
+}
+
+// Built into the repository's build/ tree, next to the grpc-go client.
+layout.buildDirectory = file('../../build/conformance/grpc-interop-java')

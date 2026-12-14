@@ -129,16 +129,7 @@ tmc_extract_unwind() {
   printf '%s' "$uw"
 }
 
-# tmc bounds a pointer to a struct member by that member, so a pointer to a first member converted back to its
-# struct (C11 6.7.2.1p15: femu_json's object nodes, the B-tree attachment owners) reads outside it. CBMC follows the
-# C rule. These proofs run on CBMC until tmc keeps the parent's bounds for a first member: targeted-model-checking
-# docs.local/issues/open/2026-12-14-first-member-container-of.md.
-TMC_FIRST_MEMBER_PROOFS=" proof_cow_btree_attached_value proof_cow_btree_attached_separator proof_fs_batch_write "
-
 tmc_eligible() {
-  case "$TMC_FIRST_MEMBER_PROOFS" in
-    *" $2 "*) return 1 ;;
-  esac
   case " $1 " in
     *" --memory-leak-check "*|*" --z3 "*) return 1 ;;
     *) return 0 ;;
@@ -151,7 +142,7 @@ run_cbmc() {
   fn=$3
   extra_cpp=$4
   cbmc_args=$5
-  if [ -n "$tmc_bin" ] && tmc_eligible "$cbmc_args" "$fn"; then
+  if [ -n "$tmc_bin" ] && tmc_eligible "$cbmc_args"; then
     tmc_uw=$(tmc_extract_unwind "$cbmc_args")
     tmc_extra=""
     case " $cbmc_args " in

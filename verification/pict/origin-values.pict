@@ -1,0 +1,9 @@
+# Browser Origin values for test/conformance/compare_origin.py --pict: each row is Scheme + Host + Port + Tail, and
+# goes through the same three checks as the generated values (WHATWG soundness and completeness, the reference).
+# The host spellings are the ones a parser may read as loopback or not: WHATWG's IPv4 forms (short, hex, octal,
+# integer), IPv6 forms, a trailing dot, case, percent-encoding, full-width digits and look-alike names.
+# pict-order: 2
+Scheme: http, https, httpupper, ws, httpcolononly, userinfo, evilinfo
+Host: localhost, localhostupper, localhostdot, localhostevil, ip4, ip4short, ip4hex, ip4octal, ip4int, ip4top, ip4out, ip6, ip6long, ip6mapped, ip6two, ip6zone, pctlocalhost, fullwidth, evil, empty
+Port: none, colon, p0, p4000, p65535, p65536, plus, zeros, double
+Tail: none, slash, path, query, fragment, backslash

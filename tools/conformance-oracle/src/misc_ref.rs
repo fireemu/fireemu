@@ -2,6 +2,10 @@
 //!
 //! `time`: `P <hex>` parses RFC 3339 (`ok <nanos> <to_rfc3339|E> <to_rfc3339_protobuf|E>` or
 //! `err <offset> <expected>`); `F <nanos>` formats (`<to_rfc3339|E> <to_rfc3339_protobuf|E>`).
+//! `jwt`: `U <hex token>` reads an unsigned ID token as the reference does (`ok <hex payload>` or `err <kind>`).
+//! `origin`: `O <hex origin>` gives `1` when the reference's origin_is_local admits it, else `0` (non-UTF-8: `0`).
+//! `disposition`: `D <hex name>` gives the default disposition, `R <hex stored|-|E> <hex name>` the read header (hex;
+//! `-` none stored, `E` an empty stored value).
 //! `glob`: `V <hex pattern>` validates (`ok` or `err <message>`); `M <hex pattern> <hex name>` matches (`0` or `1`).
 
 use crate::core_glob::{validate, Glob};
@@ -58,4 +62,66 @@ pub fn run_glob(bytes: &[u8]) -> Result<serde_json::Value, String> {
         }
     }
     Ok(serde_json::Value::from(out))
+}
+
+pub fn run_jwt(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let Some(h) = line.strip_prefix("U ") else {
+            return Err(format!("bad line {line}"));
+        };
+        out.push(match crate::core_jwt::decode_unsigned(&unhex(h)?) {
+            Ok((_, payload)) => format!("ok {}", hex(payload.as_bytes())),
+            Err(crate::core_jwt::JwtError::Malformed) => "err malformed".to_string(),
+            Err(crate::core_jwt::JwtError::UnsupportedAlgorithm(_)) => "err alg".to_string(),
+        });
+    }
+    Ok(serde_json::Value::from(out))
+}
+
+pub fn run_disposition(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    use crate::core_disposition::{default_disposition, read_disposition};
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        if let Some(h) = line.strip_prefix("D ") {
+            out.push(hex(default_disposition(&unhex(h)?).as_bytes()));
+        } else if let Some(rest) = line.strip_prefix("R ") {
+            let (st, n) = rest.split_once(' ').ok_or("bad R line")?;
+            // `-` is no stored disposition, `E` an empty one (a form field sent empty), else the stored bytes.
+            let stored = if st == "E" { Some(String::new()) } else if st == "-" { None } else { Some(unhex(st)?) };
+            out.push(hex(read_disposition(stored.as_deref(), &unhex(n)?).as_bytes()));
+        } else {
+            return Err(format!("bad line {line}"));
+        }
+    }
+    Ok(serde_json::Value::from(out))
+}
+
+pub fn run_origin(bytes: &[u8]) -> Result<serde_json::Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let Some(h) = line.strip_prefix("O ") else {
+            return Err(format!("bad line {line}"));
+        };
+        // `parse_origin_headers` refuses a value that is not UTF-8 before the policy sees it.
+        let raw: Vec<u8> = if h == "-" {
+            Vec::new()
+        } else {
+            (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16)).collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let local = std::str::from_utf8(&raw).is_ok_and(crate::core_loopback::origin_is_local);
+        out.push(if local { "1" } else { "0" }.to_string());
+    }
+    Ok(serde_json::Value::from(out))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "-".to_string();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

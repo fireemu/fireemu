@@ -115,24 +115,7 @@ static bool is_rfc3339_representable(femu_i128_t inst) {
 
 static bool fill_random_token_hex(char out_hex[65]) {
   uint8_t raw[32];
-#if defined(_WIN32)
-  if (!femu_win_random(raw, sizeof(raw))) return false;
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-  arc4random_buf(raw, sizeof(raw));
-#else
-  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  size_t off = 0U;
-  while (off < sizeof(raw)) {
-    ssize_t r = read(fd, raw + off, sizeof(raw) - off);
-    if (r <= 0) {
-      close(fd);
-      return false;
-    }
-    off += (size_t)r;
-  }
-  close(fd);
-#endif
+  if (!femu_crypto_random_bytes(raw, sizeof(raw))) return false;
   static const char kHex[] = "0123456789abcdef";
   for (size_t i = 0U; i < 32U; i++) {
     out_hex[2U * i] = kHex[(raw[i] >> 4U) & 0xFU];

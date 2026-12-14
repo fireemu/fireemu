@@ -10,6 +10,7 @@
 #include "femu_storage_quota.h"
 #include "femu_storage_config.h"
 #include "femu_storage_xml.h"
+#include "femu_storage_disposition.h"
 #include "femu_storage_versions.h"
 #include "femu_storage_glob.h"
 #include "femu_storage_pal.h"
@@ -193,6 +194,12 @@ static bool valid_header_meta_value(femu_slice_t v) {
     if ((c < 0x20U && c != '\t') || c == 0x7FU) return false;
   }
   return true;
+}
+
+/* A metadata string from a JSON body: the reference's `header_safe` refuses any char::is_control, so a tab and the
+ * C1 controls (U+0080..U+009F) are refused too, unlike a value taken from an HTTP header. */
+static bool valid_json_meta_value(femu_slice_t v) {
+  return !femu_utf8_has_control_char(v);
 }
 
 static femu_slice_t trim_ascii_ws(femu_slice_t s) {
@@ -849,7 +856,7 @@ static bool st_read_optional_header(const femu_json_val_t *doc, const char *key,
   if (!text && field->kind != FEMU_JSON_NULL) return false;
   *value = text ? field->u.str_val : femu_slice_from_cstr("");
   *empty = femu_storage_empty_header(false, preserve_empty, text, value->len);
-  return valid_header_meta_value(*value);
+  return valid_json_meta_value(*value);
 }
 
 static bool st_read_optional_headers(const femu_json_val_t *doc, bool preserve_empty, st_obj_meta_t *m) {
@@ -879,7 +886,7 @@ static bool parse_incoming_meta_json(const femu_json_val_t *jin,
   if (jct != NULL) {
     if (jct->kind == FEMU_JSON_NULL) {
       io_meta->content_type = femu_slice_from_cstr("application/octet-stream");
-    } else if (jct->kind == FEMU_JSON_STRING && valid_header_meta_value(jct->u.str_val)) {
+    } else if (jct->kind == FEMU_JSON_STRING && valid_json_meta_value(jct->u.str_val)) {
       io_meta->content_type = jct->u.str_val;
     } else {
       return false;
@@ -1082,7 +1089,6 @@ static uint64_t storage_upload_object_limit(const femu_services_t *svc) {
 
 /* --- Commit Object Helper (Shared by Raw, Multipart, & Resumable Finalize) --- */
 
-static femu_slice_t se_default_disposition(femu_arena_t *arena, femu_slice_t name);
 
 static bool commit_storage_object(femu_services_t *svc,
                                   bool is_gcs,
@@ -1231,7 +1237,7 @@ static bool commit_storage_object(femu_services_t *svc,
   }
 
   if (!is_gcs && femu_storage_event_default_disposition(next_m.empty_content_disposition, next_m.content_disposition.len)) {
-    next_m.content_disposition = se_default_disposition(arena, obj_name);
+    next_m.content_disposition = femu_storage_default_disposition(arena, obj_name);
     if (next_m.content_disposition.len == 0U) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
     }
@@ -2930,7 +2936,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     if (jct != NULL) {
       if (jct->kind == FEMU_JSON_NULL) {
         patched.content_type = femu_slice_from_cstr("application/octet-stream");
-      } else if (jct->kind == FEMU_JSON_STRING && valid_header_meta_value(jct->u.str_val)) {
+      } else if (jct->kind == FEMU_JSON_STRING && valid_json_meta_value(jct->u.str_val)) {
         patched.content_type = jct->u.str_val;
       } else {
         return reply_storage_err(is_gcs, arena, 400U, "Bad Request", "invalid",
@@ -4252,7 +4258,7 @@ static femu_slice_t se_basename(femu_slice_t name) {
   return femu_slice_from_bytes(name.ptr + st, name.len - st);
 }
 
-static femu_slice_t se_default_disposition(femu_arena_t *arena, femu_slice_t name) {
+femu_slice_t femu_storage_default_disposition(femu_arena_t *arena, femu_slice_t name) {
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 32U + name.len * 3U);
   (void)femu_sbuf_puts(&b, "inline; filename*=utf-8''");
@@ -4260,6 +4266,28 @@ static femu_slice_t se_default_disposition(femu_arena_t *arena, femu_slice_t nam
   femu_slice_t out = femu_slice_from_cstr("");
   (void)femu_sbuf_finish_arena(&b, &out);
   return out;
+}
+
+bool femu_storage_read_disposition(femu_arena_t *arena, bool has_stored, femu_slice_t stored, femu_slice_t name,
+                                   femu_slice_t *out) {
+  femu_sbuf_t d;
+  femu_sbuf_init(&d, arena, 64U + stored.len + name.len * 3U);
+  if (has_stored) {
+    static const char k_marker[] = "; filename*=";
+    size_t cut = stored.len;
+    for (size_t i = 0U; i + sizeof(k_marker) - 1U <= stored.len; i++) {
+      if (memcmp(stored.ptr + i, k_marker, sizeof(k_marker) - 1U) == 0) {
+        cut = i;
+        break;
+      }
+    }
+    (void)femu_sbuf_put(&d, stored.ptr, cut);
+  } else {
+    (void)femu_sbuf_puts(&d, "attachment");
+  }
+  (void)femu_sbuf_puts(&d, "; filename*=");
+  se_put_rfc5987(&d, se_basename(name));
+  return femu_sbuf_finish_arena(&d, out);
 }
 
 static bool se_reply_json(se_ctx_t *c, uint16_t status, femu_slice_t json) {
@@ -5390,6 +5418,19 @@ static const char *se_apply_patch(se_ctx_t *c,
     m->gcs_empty_cache_control = femu_storage_empty_header(
         kind == SE_PATCH_COPY, preserve_header, cache != NULL && cache->kind == FEMU_JSON_STRING, m->cache_control.len);
   }
+  /* The strings this document sets go through the reference's header_safe (char::is_control: tabs and the C1
+   * controls too); values kept from before were checked when they were set. Restoring a saved document is not a
+   * request and is not checked again. */
+  if (kind != SE_PATCH_RESTORE) {
+    static const char *const k_header_fields[] = {"contentType", "contentDisposition", "contentEncoding",
+                                                  "contentLanguage", "cacheControl"};
+    for (size_t i = 0U; i < sizeof(k_header_fields) / sizeof(k_header_fields[0]); i++) {
+      const femu_json_val_t *v = femu_json_object_get(doc, femu_slice_from_cstr(k_header_fields[i]));
+      if (v != NULL && v->kind == FEMU_JSON_STRING && femu_utf8_has_control_char(v->u.str_val)) {
+        return "invalid metadata: a header field holds a control character or is too long";
+      }
+    }
+  }
   /* A JSON type stays in the metadata document, including when the document belongs to a resumable upload. */
   if (!femu_storage_content_type_fits(true, m->content_type.len) || !se_header_safe(m->content_type) ||
       !se_header_safe(m->content_disposition) || !se_header_safe(m->content_encoding) || !se_header_safe(m->content_language) ||
@@ -5521,8 +5562,8 @@ static void se_production_media_headers(se_ctx_t *c, const se_obj_meta_t *m, se_
   if (style == SE_MEDIA_GCS) se_drop_header(c, "accept-ranges");
   if (style == SE_MEDIA_GCS) {
     se_hdr_out(c, "content-disposition", femu_slice_from_cstr("attachment"));
-  } else if (m->content_disposition.len > 0U) {
-    se_hdr_out(c, "content-disposition", m->content_disposition);
+  } else if (m->content_disposition.len > 0U || m->empty_content_disposition) {
+    se_hdr_out(c, "content-disposition", m->content_disposition); /* an empty stored value is sent empty */
   }
   se_hdr_out(c, "cache-control",
              m->cache_control.len > 0U ? m->cache_control
@@ -5622,25 +5663,9 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
   if (range == SE_RANGE_UNSATISFIABLE && style == SE_MEDIA_FIREBASE) {
     return se_firebase_range_not_satisfiable(c, m, range_hdr);
   }
-  femu_sbuf_t d;
-  femu_sbuf_init(&d, c->arena, 64U + m->content_disposition.len + m->name.len * 3U);
-  if (m->content_disposition.len > 0U) {
-    static const char k_marker[] = "; filename*=";
-    size_t cut = m->content_disposition.len;
-    for (size_t i = 0U; i + sizeof(k_marker) - 1U <= m->content_disposition.len; i++) {
-      if (memcmp(m->content_disposition.ptr + i, k_marker, sizeof(k_marker) - 1U) == 0) {
-        cut = i;
-        break;
-      }
-    }
-    (void)femu_sbuf_put(&d, m->content_disposition.ptr, cut);
-  } else {
-    (void)femu_sbuf_puts(&d, "attachment");
-  }
-  (void)femu_sbuf_puts(&d, "; filename*=");
-  se_put_rfc5987(&d, se_basename(m->name));
   femu_slice_t disposition;
-  if (!femu_sbuf_finish_arena(&d, &disposition)) return se_oom(c);
+  if (!femu_storage_read_disposition(c->arena, m->content_disposition.len > 0U || m->empty_content_disposition,
+                                     m->content_disposition, m->name, &disposition)) return se_oom(c);
 
   se_hdr_out(c, "accept-ranges", femu_slice_from_cstr("bytes"));
   se_hdr_out(c, "content-disposition", disposition);
@@ -6364,7 +6389,7 @@ static se_commit_t se_fb_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t byte
     return *c->status == 403U ? SE_COMMIT_DENIED : SE_COMMIT_FAILED;
   }
   if (femu_storage_event_default_disposition(m->empty_content_disposition, m->content_disposition.len)) {
-    m->content_disposition = se_default_disposition(c->arena, m->name);
+    m->content_disposition = femu_storage_default_disposition(c->arena, m->name);
     if (m->content_disposition.len == 0U) {
       (void)se_oom(c);
       return SE_COMMIT_FAILED;

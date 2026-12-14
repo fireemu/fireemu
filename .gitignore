@@ -25,3 +25,4 @@
 .DS_Store
 .claude/worktrees/
 /tools/conformance-oracle/target/
+tools/grpc-interop-java/.gradle/

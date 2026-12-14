@@ -1,4 +1,5 @@
 mod cel_fuzz;
+mod order_fuzz;
 mod proto_conformance;
 mod pubsub;
 mod rtdb;
@@ -753,7 +754,46 @@ fn is_valid_snap_name_ref(name: &[u8]) -> bool {
 }
 
 fn run_diff_btree(c_cli: &str) {
-    let mut rng = XorShift64(0x1357_9bdf_2468_ace0);
+    run_diff_btree_with(c_cli, 0x1357_9bdf_2468_ace0, 3000, BtreeKeys::Short);
+}
+
+/// Keys for the B-tree comparison. `Short` is the original alphabet. `Long` shares prefixes longer than a
+/// node's key prefix and varies only near the end. `Binary` holds NUL, 0xFF and the empty key.
+#[derive(Clone, Copy, Debug)]
+enum BtreeKeys {
+    Short,
+    Long,
+    Binary,
+}
+
+/// `btree-fuzz <femu_cli> [--seeds 1,2,3] [--steps N]`: the B-tree comparison over every key alphabet.
+fn run_btree_fuzz(c_cli: &str, args: &[String]) {
+    let mut seeds: Vec<u64> = vec![1, 2, 3, 4, 5];
+    let mut steps = 20_000u64;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seeds" => {
+                seeds = args[i + 1].split(',').map(|s| s.parse().expect("seed")).collect();
+                i += 2;
+            }
+            "--steps" => {
+                steps = args[i + 1].parse().expect("steps");
+                i += 2;
+            }
+            other => panic!("unknown btree-fuzz argument {other}"),
+        }
+    }
+    for keys in [BtreeKeys::Short, BtreeKeys::Long, BtreeKeys::Binary] {
+        for &seed in &seeds {
+            print!("[diff-oracle] btree-fuzz {keys:?} seed {seed}: ");
+            run_diff_btree_with(c_cli, 0x1357_9bdf_2468_ace0 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), steps, keys);
+        }
+    }
+}
+
+fn run_diff_btree_with(c_cli: &str, seed: u64, steps: u64, keys: BtreeKeys) {
+    let mut rng = XorShift64(seed);
     let mut cmds: Vec<String> = Vec::new();
     let mut expected: Vec<String> = Vec::new();
 
@@ -773,14 +813,37 @@ fn run_diff_btree(c_cli: &str) {
     ];
 
     let make_key = |idx: u64| -> Vec<u8> {
-        if idx % 5 == 0 {
-            format!("long_shared_prefix_0000_{:04}", idx % 320).into_bytes()
-        } else {
-            format!("k{:03}", idx % 320).into_bytes()
+        match keys {
+            BtreeKeys::Short => {
+                if idx % 5 == 0 {
+                    format!("long_shared_prefix_0000_{:04}", idx % 320).into_bytes()
+                } else {
+                    format!("k{:03}", idx % 320).into_bytes()
+                }
+            }
+            BtreeKeys::Long => {
+                let mut k = vec![b'p'; 200 + (idx % 3) as usize * 700];
+                k.extend_from_slice(format!("{:03}", (idx >> 8) % 400).as_bytes());
+                if idx % 7 == 0 {
+                    k.push(0x00);
+                }
+                k
+            }
+            BtreeKeys::Binary => {
+                let n = (idx % 6) as usize;
+                (0..n)
+                    .map(|i| match (idx >> (8 + 3 * i)) % 4 {
+                        0 => 0x00,
+                        1 => 0xFF,
+                        2 => 0x7F,
+                        _ => 0x80,
+                    })
+                    .collect()
+            }
         }
     };
 
-    for step in 0..3000u64 {
+    for step in 0..steps {
         let r = rng.next() % 100;
         if r < 40 {
             let k = make_key(rng.next());
@@ -3702,6 +3765,8 @@ fn main() {
         "rtdb-rules" => rtdb_rules::run_diff_rtdb_rules(c_cli),
         "rtdb-rules-answers" => rtdb_rules::run_rtdb_rules_answers(),
         "cel-fuzz" => cel_fuzz::run_diff_cel_fuzz(c_cli, args.get(3..).unwrap_or(&[])),
+        "order-fuzz" => order_fuzz::run(c_cli, args.get(3..).unwrap_or(&[])),
+        "btree-fuzz" => run_btree_fuzz(c_cli, args.get(3..).unwrap_or(&[])),
         "bench" => {
             let iters: u64 = args
                 .get(3)

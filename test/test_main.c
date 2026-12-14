@@ -42,6 +42,7 @@
 #include "femu_server.h"
 #include "femu_control_sessions.h"
 #include "femu_services.h"
+#include "femu_eventarc_channels.h"
 #include "femu_services_internal.h"
 #include "femu_pipeline_pal.h"
 #include "femu_slice.h"
@@ -1775,6 +1776,62 @@ static void test_crypto_paths(void) {
 }
 #endif
 
+/* Every random value of the server comes from femu_crypto_random_bytes (the operating system's CSPRNG): no copy
+ * of it fills with something weaker when it fails. When a draw fails, the change that needed it is refused and
+ * nothing is kept. */
+static FEMU_TEST_NOINLINE void test_random_values_come_from_the_crypto_csprng(void) {
+  size_t before = femu_crypto_debug_random_draws();
+  femu_grpc_write_stream_t *ws = femu_services_write_stream_create(NULL);
+  CHECK(ws != NULL && femu_crypto_debug_random_draws() > before);
+  femu_services_write_stream_destroy(ws);
+  femu_crypto_debug_fail_random(1U);
+  ws = femu_services_write_stream_create(NULL);
+  femu_crypto_debug_fail_random(0U);
+  CHECK(ws == NULL);
+  femu_services_write_stream_destroy(ws);
+
+  const char *name = "projects/demo/locations/us-central1/channels/rnd";
+  femu_ea_channel_store_t *store = femu_ea_channel_store_create();
+  CHECK(store != NULL);
+  before = femu_crypto_debug_random_draws();
+  CHECK(femu_ea_channels_declare(store, name, 1000U));
+  CHECK(femu_crypto_debug_random_draws() > before);
+  femu_ea_channel_store_destroy(store);
+
+  /* declare draws 3 times (uid twice, topic suffix), create 5 times (operation name twice first). */
+  for (size_t draw = 1U; draw <= 4U; draw++) {
+    store = femu_ea_channel_store_create();
+    CHECK(store != NULL);
+    femu_crypto_debug_fail_random(draw);
+    bool declared = femu_ea_channels_declare(store, name, 1000U);
+    femu_crypto_debug_fail_random(0U);
+    CHECK(draw > 3U ? declared : !declared);
+    CHECK((femu_ea_channels_lookup(store, name, 1000U).kind == FEMU_EA_LOOKUP_ABSENT) == !declared);
+    femu_ea_channel_store_destroy(store);
+  }
+  for (size_t draw = 1U; draw <= 6U; draw++) {
+    char op[512];
+    store = femu_ea_channel_store_create();
+    CHECK(store != NULL);
+    femu_crypto_debug_fail_random(draw);
+    bool created = femu_ea_channels_create(store, name, 1000U, op, sizeof(op));
+    femu_crypto_debug_fail_random(0U);
+    CHECK(draw > 5U ? created : !created);
+    CHECK((femu_ea_channels_lookup(store, name, 1000U).kind == FEMU_EA_LOOKUP_ABSENT) == !created);
+    femu_ea_listing_t listing = femu_ea_channels_list(store, "demo", "us-central1", NULL, 10U, 1000U);
+    CHECK(listing.count == (created ? 1U : 0U));
+    femu_ea_listing_free(&listing);
+    if (created) {
+      femu_crypto_debug_fail_random(1U);
+      bool deleted = femu_ea_channels_delete(store, name, 1000U, op, sizeof(op));
+      femu_crypto_debug_fail_random(0U);
+      CHECK(!deleted && femu_ea_channels_lookup(store, name, 1000U).kind != FEMU_EA_LOOKUP_DELETING);
+      CHECK(femu_ea_channels_delete(store, name, 1000U, op, sizeof(op)));
+    }
+    femu_ea_channel_store_destroy(store);
+  }
+}
+
 static FEMU_TEST_NOINLINE void test_crypto_hashes_base64_and_jwt(void) {
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   test_crypto_paths();
@@ -1819,6 +1876,14 @@ static FEMU_TEST_NOINLINE void test_crypto_hashes_base64_and_jwt(void) {
   CHECK(femu_jwt_decode_and_verify(femu_slice_from_bytes((const uint8_t *)forged, (size_t)fl),
                                    femu_slice_from_cstr("sec"), true, &arena, &ver) ==
         FEMU_CRYPTO_ERR_UNSUPPORTED_ALG);
+
+  /* 5. Unused trailing bits set in a part (`In1` for `In0`, `e31` for `e30`) are read as the reference's
+   * base64url_decode reads them (RFC 4648 3.5 lets a decoder accept them): the token is not refused. */
+  CHECK(femu_jwt_decode_and_verify(femu_slice_from_cstr("eyJhbGciOiJub25lIn1.e31."), femu_slice_from_bytes(NULL, 0U),
+                                   true, &arena, &ver) == FEMU_CRYPTO_OK);
+  CHECK(ver.payload.kind == FEMU_JSON_OBJECT && femu_slice_eq(ver.alg, femu_slice_from_cstr("none")));
+  CHECK(femu_jwt_decode_and_verify(femu_slice_from_cstr("eyJhbGciOiJub25lIn0.e30=."), femu_slice_from_bytes(NULL, 0U),
+                                   true, &arena, &ver) == FEMU_CRYPTO_ERR_MALFORMED_JWT);
   femu_arena_destroy(&arena);
 }
 
@@ -29663,6 +29728,7 @@ void test_functions_python(void);
   X(test_cow_btree_snapshots_and_splits) \
   X(test_hosting) \
   X(test_json_codec_and_zero_copy) \
+  X(test_random_values_come_from_the_crypto_csprng) \
   X(test_crypto_hashes_base64_and_jwt) \
   X(test_crypto_sha1_hotp_base32) \
   X(test_m2_mutation_boundaries) \

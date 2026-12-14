@@ -3,6 +3,7 @@
 #include <string.h>
 
 #ifndef C2PULSE
+#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -1223,11 +1224,13 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
   femu_slice_t sig_b64 = femu_slice_from_bytes(token.ptr + dot2 + 1U, token.len - dot2 - 1U);
 
   femu_slice_t hdr_raw, pay_raw;
-  femu_crypto_err_t berr = femu_base64url_decode(hdr_b64, arena, &hdr_raw);
+  /* The parts are read as the reference's jwt.rs base64url_decode reads them: unused trailing bits may be set
+   * (RFC 4648 3.5 lets a decoder accept them; the MAC covers the encoded text, not the decoded bytes). */
+  femu_crypto_err_t berr = femu_base64url_decode_ex(hdr_b64, false, arena, &hdr_raw);
   if (berr != FEMU_CRYPTO_OK) {
     return berr == FEMU_CRYPTO_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
   }
-  berr = femu_base64url_decode(pay_b64, arena, &pay_raw);
+  berr = femu_base64url_decode_ex(pay_b64, false, arena, &pay_raw);
   if (berr != FEMU_CRYPTO_OK) {
     return berr == FEMU_CRYPTO_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
   }
@@ -1274,7 +1277,7 @@ femu_crypto_err_t femu_jwt_decode_and_verify(femu_slice_t token,
       return FEMU_CRYPTO_ERR_INVALID_INPUT;
     }
     femu_slice_t sig_raw;
-    berr = femu_base64url_decode(sig_b64, arena, &sig_raw);
+    berr = femu_base64url_decode_ex(sig_b64, false, arena, &sig_raw);
     if (berr != FEMU_CRYPTO_OK) {
       return berr == FEMU_CRYPTO_ERR_OOM ? FEMU_CRYPTO_ERR_OOM : FEMU_CRYPTO_ERR_MALFORMED_JWT;
     }
@@ -1346,11 +1349,15 @@ bool femu_crypto_random_bytes(uint8_t *out, size_t len) {
   arc4random_buf(out, len);
   return true;
 #else
-  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  int fd;
+  do {
+    fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
   if (fd < 0) return false;
   size_t got = 0U;
   while (got < len) {
     ssize_t r = read(fd, out + got, len - got);
+    if (r < 0 && errno == EINTR) continue; /* a signal arrived before any byte: read again */
     if (r <= 0) {
       close(fd);
       secure_zero_mem(out, len);
