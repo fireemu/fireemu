@@ -4,17 +4,21 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
-#include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "femu_config.h"
@@ -242,66 +246,289 @@ static char *origin_url(client_t *c, char *origin) {
   return format(c, "http://%s:%s/", host, port);
 }
 
-static curl_socket_t loopback_socket(void *ctx, curlsocktype purpose, struct curl_sockaddr *address) {
-  (void)ctx;
-  if (purpose != CURLSOCKTYPE_IPCXN) return CURL_SOCKET_BAD;
-  if (address->family == AF_INET && address->addrlen >= sizeof(struct sockaddr_in)) {
-    const struct sockaddr_in *v4 = (const void *)&address->addr;
-    if ((ntohl(v4->sin_addr.s_addr) >> 24) != 127) return CURL_SOCKET_BAD;
-  } else if (address->family == AF_INET6 && address->addrlen >= sizeof(struct sockaddr_in6)) {
-    const struct sockaddr_in6 *v6 = (const void *)&address->addr;
-    if (!IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr)) return CURL_SOCKET_BAD;
-  } else return CURL_SOCKET_BAD;
-  return socket(address->family, address->socktype, address->protocol);
+static bool sockaddr_is_loopback(const struct sockaddr *sa, socklen_t len) {
+  if (sa->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
+    const struct sockaddr_in *v4 = (const void *)sa;
+    return (ntohl(v4->sin_addr.s_addr) >> 24) == 127U;
+  }
+  if (sa->sa_family == AF_INET6 && len >= (socklen_t)sizeof(struct sockaddr_in6)) {
+    const struct sockaddr_in6 *v6 = (const void *)sa;
+    return IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr);
+  }
+  return false;
 }
 
-/* libcurl delivers body bytes with size == 1. */
-static size_t receive(char *data, size_t size, size_t n, void *ctx) {
-  client_t *c = ctx;
-  if (size != 1 || !femu_hub_response_fits(c->length, n)) return 0;
-  memcpy(c->response + c->length, data, n);
-  c->length += n;
-  c->response[c->length] = 0;
-  return n;
+static uint64_t monotonic_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0U;
+  return (uint64_t)ts.tv_sec * 1000U + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
-static CURLcode request(client_t *c, const char *url, const char *token) {
-  CURL *curl = curl_easy_init();
-  if (!curl) return CURLE_FAILED_INIT;
-  struct curl_slist *headers = NULL;
-  CURLcode result = CURLE_OUT_OF_MEMORY;
+static bool poll_fd_until(int fd, short events, uint64_t deadline_ms, bool *timed_out) {
+  for (;;) {
+    uint64_t now = monotonic_ms();
+    if (now >= deadline_ms) {
+      *timed_out = true;
+      return false;
+    }
+    int timeout = (int)(deadline_ms - now > 60000U ? 60000U : deadline_ms - now);
+    struct pollfd pfd = {.fd = fd, .events = events};
+    int r = poll(&pfd, 1, timeout);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (r == 0) continue;
+    return true;
+  }
+}
+
+static int connect_loopback(const char *url, uint64_t connect_deadline_ms, bool *timed_out, const char **err_msg) {
+  if (strncmp(url, "http://", 7) != 0) {
+    *err_msg = "invalid loopback URL";
+    return -1;
+  }
+  const char *p = url + 7;
+  char host[128], port[16];
+  if (*p == '[') {
+    const char *end = strchr(p + 1, ']');
+    if (!end || end[1] != ':' || (size_t)(end - (p + 1)) >= sizeof(host)) {
+      *err_msg = "invalid IPv6 host";
+      return -1;
+    }
+    memcpy(host, p + 1, (size_t)(end - (p + 1)));
+    host[end - (p + 1)] = '\0';
+    p = end + 2;
+  } else {
+    const char *colon = strchr(p, ':');
+    if (!colon || (size_t)(colon - p) >= sizeof(host)) {
+      *err_msg = "invalid host";
+      return -1;
+    }
+    memcpy(host, p, (size_t)(colon - p));
+    host[colon - p] = '\0';
+    p = colon + 1;
+  }
+  const char *slash = strchr(p, '/');
+  size_t plen = slash ? (size_t)(slash - p) : strlen(p);
+  if (plen == 0 || plen >= sizeof(port)) {
+    *err_msg = "invalid port";
+    return -1;
+  }
+  memcpy(port, p, plen);
+  port[plen] = '\0';
+
+  struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM};
+  struct addrinfo *res = NULL;
+  int gai = getaddrinfo(host, port, &hints, &res);
+  if (gai != 0) {
+    *err_msg = gai_strerror(gai);
+    return -1;
+  }
+  int fd = -1;
+  for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+    if (!sockaddr_is_loopback(ai->ai_addr, ai->ai_addrlen)) continue;
+    int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (s < 0) continue;
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags >= 0) (void)fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
+    if (rc == 0) {
+      fd = s;
+      break;
+    }
+    if (errno == EINPROGRESS) {
+      if (poll_fd_until(s, POLLOUT, connect_deadline_ms, timed_out)) {
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+          fd = s;
+          break;
+        }
+        errno = so_err ? so_err : ECONNREFUSED;
+      } else {
+        close(s);
+        freeaddrinfo(res);
+        *err_msg = *timed_out ? "timed out" : strerror(errno);
+        return -1;
+      }
+    }
+    close(s);
+  }
+  freeaddrinfo(res);
+  if (fd < 0) *err_msg = strerror(errno ? errno : ECONNREFUSED);
+  return fd;
+}
+
+static bool decode_chunked_body(client_t *c, const char *src, size_t len) {
+  size_t pos = 0;
+  c->length = 0;
+  while (pos < len) {
+    const char *nl = memchr(src + pos, '\n', len - pos);
+    if (!nl) return false;
+    size_t line_len = (size_t)(nl - (src + pos));
+    char hex[32];
+    size_t hlen = 0;
+    while (hlen < line_len && hlen + 1 < sizeof(hex) && src[pos + hlen] != ';' &&
+           src[pos + hlen] != '\r' && src[pos + hlen] != ' ') {
+      hex[hlen] = src[pos + hlen];
+      hlen++;
+    }
+    hex[hlen] = '\0';
+    if (hlen == 0) return false;
+    char *endp = NULL;
+    unsigned long chunk = strtoul(hex, &endp, 16);
+    if (endp == hex || *endp != '\0') return false;
+    pos = (size_t)(nl - src) + 1U;
+    if (chunk == 0UL) {
+      c->response[c->length] = '\0';
+      return true;
+    }
+    if (chunk > len - pos || !femu_hub_response_fits(c->length, (size_t)chunk)) return false;
+    memcpy(c->response + c->length, src + pos, (size_t)chunk);
+    c->length += (size_t)chunk;
+    pos += (size_t)chunk;
+    if (pos + 2U <= len && src[pos] == '\r' && src[pos + 1U] == '\n') pos += 2U;
+    else if (pos + 1U <= len && src[pos] == '\n') pos += 1U;
+  }
+  return false;
+}
+
+/* Returns 0 on success, 1 on timeout, 2 on other error (with *err_msg set). */
+static int request(client_t *c, const char *url, const char *token, const char **err_msg) {
+  *err_msg = "request failed";
   c->response = femu_arena_alloc(&c->arena, 1048577);
-  if (!c->response) goto done;
-  c->response[0] = 0;
-  if (token) {
-    char *auth = format(c, "Authorization: Bearer %s", token);
-    if (!auth || !(headers = curl_slist_append(NULL, auth))) goto done;
+  if (!c->response) {
+    *err_msg = "out of memory";
+    return 2;
   }
-  if (c->body) {
-    struct curl_slist *next = curl_slist_append(headers, "Content-Type: application/json");
-    if (!next) goto done;
-    headers = next;
+  c->response[0] = '\0';
+  c->length = 0;
+  c->status = 0;
+
+  uint64_t now = monotonic_ms();
+  uint64_t connect_deadline = now + 5000U;
+  uint64_t total_deadline = now + 120000U;
+  bool timed_out = false;
+  int fd = connect_loopback(url, connect_deadline, &timed_out, err_msg);
+  if (fd < 0) return timed_out ? 1 : 2;
+
+  const char *host_start = url + 7;
+  const char *host_end = strchr(host_start, '/');
+  size_t host_len = host_end ? (size_t)(host_end - host_start) : strlen(host_start);
+  size_t body_len = c->body ? strlen(c->body) : 0U;
+  char *req_buf = format(c,
+                         "%s %s HTTP/1.1\r\nHost: %.*s\r\nConnection: close\r\n"
+                         "%s%s%s"
+                         "%s"
+                         "Content-Length: %zu\r\n\r\n%s",
+                         c->method, c->path, (int)host_len, host_start,
+                         token ? "Authorization: Bearer " : "", token ? token : "", token ? "\r\n" : "",
+                         c->body ? "Content-Type: application/json\r\n" : "",
+                         body_len, c->body ? c->body : "");
+  if (!req_buf) {
+    close(fd);
+    *err_msg = "out of memory";
+    return 2;
   }
-#define SET(option, value) do { result = curl_easy_setopt(curl, CURLOPT_##option, value); if (result) goto done; } while (0)
-  SET(URL, url);
-  SET(PROXY, "");
-  SET(OPENSOCKETFUNCTION, loopback_socket);
-  SET(CONNECTTIMEOUT_MS, 5000L);
-  SET(TIMEOUT_MS, 120000L);
-  SET(HTTP_VERSION, CURL_HTTP_VERSION_1_1);
-  SET(HTTPHEADER, headers);
-  SET(REQUEST_TARGET, c->path);
-  SET(CUSTOMREQUEST, c->method);
-  if (c->body) SET(POSTFIELDS, c->body);
-  SET(WRITEFUNCTION, receive);
-  SET(WRITEDATA, c);
-#undef SET
-  result = curl_easy_perform(curl);
-  if (!result) result = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &c->status);
-done:
-  curl_easy_cleanup(curl);
-  curl_slist_free_all(headers);
-  return result;
+
+  size_t req_len = strlen(req_buf);
+  size_t sent = 0;
+  while (sent < req_len) {
+    if (!poll_fd_until(fd, POLLOUT, total_deadline, &timed_out)) {
+      close(fd);
+      *err_msg = timed_out ? "timed out" : strerror(errno);
+      return timed_out ? 1 : 2;
+    }
+    ssize_t w = send(fd, req_buf + sent, req_len - sent, 0);
+    if (w < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+      close(fd);
+      *err_msg = strerror(errno);
+      return 2;
+    }
+    sent += (size_t)w;
+  }
+
+  size_t raw_cap = 1048577U + 16384U;
+  char *raw = malloc(raw_cap);
+  if (!raw) {
+    close(fd);
+    *err_msg = "out of memory";
+    return 2;
+  }
+  size_t raw_len = 0;
+  for (;;) {
+    if (!poll_fd_until(fd, POLLIN, total_deadline, &timed_out)) {
+      free(raw);
+      close(fd);
+      *err_msg = timed_out ? "timed out" : strerror(errno);
+      return timed_out ? 1 : 2;
+    }
+    if (raw_len >= raw_cap - 1U) {
+      free(raw);
+      close(fd);
+      *err_msg = "response exceeds limit";
+      return 2;
+    }
+    ssize_t r = recv(fd, raw + raw_len, raw_cap - 1U - raw_len, 0);
+    if (r < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+      free(raw);
+      close(fd);
+      *err_msg = strerror(errno);
+      return 2;
+    }
+    if (r == 0) break;
+    raw_len += (size_t)r;
+  }
+  close(fd);
+  raw[raw_len] = '\0';
+
+  const char *sep = strstr(raw, "\r\n\r\n");
+  if (!sep) {
+    free(raw);
+    *err_msg = "malformed HTTP response";
+    return 2;
+  }
+  const char *sp = strchr(raw, ' ');
+  if (!sp || sp >= sep) {
+    free(raw);
+    *err_msg = "malformed HTTP status line";
+    return 2;
+  }
+  c->status = strtol(sp + 1, NULL, 10);
+  bool chunked = false;
+  for (const char *h = raw; h < sep;) {
+    const char *eol = strstr(h, "\r\n");
+    if (!eol || eol > sep) break;
+    if ((size_t)(eol - h) >= 18U && strncasecmp(h, "transfer-encoding:", 18U) == 0) {
+      for (const char *v = h + 18U; v + 7U <= eol; v++) {
+        if (strncasecmp(v, "chunked", 7U) == 0) {
+          chunked = true;
+          break;
+        }
+      }
+    }
+    h = eol + 2;
+  }
+  const char *body_ptr = sep + 4;
+  size_t resp_body_len = raw_len - (size_t)(body_ptr - raw);
+  bool ok = false;
+  if (chunked) {
+    ok = decode_chunked_body(c, body_ptr, resp_body_len);
+  } else if (femu_hub_response_fits(0U, resp_body_len)) {
+    memcpy(c->response, body_ptr, resp_body_len);
+    c->length = resp_body_len;
+    c->response[c->length] = '\0';
+    ok = true;
+  }
+  free(raw);
+  if (!ok) {
+    *err_msg = "response body exceeds limit or invalid chunked encoding";
+    return 2;
+  }
+  return 0;
 }
 
 static char *trim(char *s) {
@@ -552,9 +779,10 @@ static int run(client_t *c, int argc, char **argv) {
     int rc = clock_args(c, args[0], args[1], backwards);
     if (rc) return rc;
   }
-  CURLcode result = request(c, url, token);
-  if (result == CURLE_OPERATION_TIMEDOUT) return error(1, "request to %s timed out; completion was not confirmed", url);
-  if (result) return error(1, "request to %s failed: %s", url, curl_easy_strerror(result));
+  const char *req_err = NULL;
+  int result = request(c, url, token, &req_err);
+  if (result == 1) return error(1, "request to %s timed out; completion was not confirmed", url);
+  if (result) return error(1, "request to %s failed: %s", url, req_err);
   if (exporting) return export_result(c, destination);
   char *response = trim(c->response);
   if (c->status < 200 || c->status >= 300)

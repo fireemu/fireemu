@@ -184,7 +184,7 @@ build/test_main: $(TEST_OBJS)
 
 build/femu_cli: $(CLI_OBJS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) $(LDLIBS) -lcurl -o build/femu_cli
+	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) $(LDLIBS) -o build/femu_cli
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
