@@ -1,5 +1,6 @@
 mod cel_fuzz;
 mod google_json;
+mod json_esf;
 mod order_fuzz;
 mod proto_conformance;
 mod pubsub;
@@ -3741,6 +3742,7 @@ fn main() {
 
     match mode {
         "google-json" => google_json::run(),
+        "json-esf" => json_esf::run(),
         "proto-conformance" => proto_conformance::run(c_cli, &args[args.len().min(3)..]),
         "diff" => {
             run_diff_order_and_wire(c_cli);

@@ -2,6 +2,7 @@
 
 #include "femu_firestore_admin.h"
 #include "femu_fs_json_syntax.h"
+#include "femu_json_esf.h"
 
 static void fs_js_check_refusal(femu_arena_t *arena, const uint8_t *bytes, size_t len, bool official, const char *want) {
   femu_arena_reset_state(arena);
@@ -23,6 +24,37 @@ static FEMU_TEST_NOINLINE void test_fs_json_syntax_parser(void) {
   CHECK(femu_arena_init(&arena, 65536U));
   femu_json_val_t val;
   femu_fs_json_syntax_err_t err;
+
+  femu_json_esf_error_t diag;
+  femu_slice_t input = femu_slice_from_cstr("[1");
+  CHECK(femu_json_esf_parse(input, false, &arena, &val, &diag) == FEMU_JSON_ESF_ERR_SYNTAX);
+  CHECK(diag.kind == FEMU_JSON_ESF_ARRAY_SEPARATOR && diag.has_position);
+  CHECK(diag.position == 2U && diag.context_start == 1U && diag.eof_prefix);
+  femu_slice_t message;
+  CHECK(femu_json_esf_render(&diag, input, &arena, &message));
+  CHECK(femu_slice_eq(message, femu_slice_from_cstr("Invalid JSON payload received. Unexpected end of string. Expected , or ] after array value.\n1\n ^")));
+  femu_arena_t tiny;
+  CHECK(femu_arena_init_bounded(&tiny, 1U, 1U));
+  CHECK(!femu_json_esf_render(&diag, input, &tiny, &message));
+  CHECK(femu_fs_json_syntax_parse(input, false, &tiny, &val, &err) == FEMU_FS_JSON_SYNTAX_ERR_OOM);
+  CHECK(femu_fs_json_syntax_parse(femu_slice_from_cstr("}"), false, &tiny, &val, NULL) ==
+        FEMU_FS_JSON_SYNTAX_ERR_SYNTAX);
+  CHECK(femu_fs_json_syntax_parse(femu_slice_from_cstr("}"), false, &tiny, &val, &err) ==
+        FEMU_FS_JSON_SYNTAX_ERR_OOM);
+  char decimal[255];
+  memset(decimal, '0', sizeof(decimal));
+  decimal[0] = '1';
+  decimal[1] = '.';
+  input = femu_slice_from_bytes((const uint8_t *)decimal, sizeof(decimal));
+  CHECK(femu_json_esf_parse(input, false, &tiny, &val, NULL) == FEMU_JSON_ESF_OK);
+  CHECK(val.kind == FEMU_JSON_DOUBLE && val.u.double_val == 1.0);
+  femu_arena_destroy(&tiny);
+  diag.kind = (femu_json_esf_kind_t)(FEMU_JSON_ESF_TRAILING + 1);
+  CHECK(!femu_json_esf_render(&diag, input, &arena, &message));
+  CHECK(femu_json_esf_parse(femu_slice_from_cstr("9223372036854775807"), false, &arena, &val, NULL) == FEMU_JSON_ESF_OK);
+  CHECK(val.kind == FEMU_JSON_INT64 && val.u.int64_val == INT64_MAX);
+  CHECK(femu_json_esf_parse(femu_slice_from_cstr("9223372036854775808"), false, &arena, &val, NULL) == FEMU_JSON_ESF_OK);
+  CHECK(val.kind == FEMU_JSON_UINT64 && val.u.uint64_val == (uint64_t)INT64_MAX + 1U);
 
   /* Recorded refusals matching json_syntax.rs tests. */
   static const struct {
@@ -134,6 +166,10 @@ static FEMU_TEST_NOINLINE void test_fs_json_syntax_parser(void) {
   fs_js_check_refusal(&arena, kBadUtf8, sizeof(kBadUtf8), false,
                       "Invalid JSON payload received. Encountered non UTF-8 code points.");
 
+  input = femu_slice_from_bytes(kBadUtf8, sizeof(kBadUtf8));
+  CHECK(femu_json_esf_parse(input, false, &arena, &val, &diag) == FEMU_JSON_ESF_ERR_SYNTAX);
+  CHECK(diag.kind == FEMU_JSON_ESF_UTF8 && !diag.has_position && !diag.eof_prefix);
+
   /* Depth limit 100 vs 101, and long UTF-8 key echo truncation at char boundary. */
   char deep101[102];
   memset(deep101, '[', 101U);
@@ -160,6 +196,10 @@ static FEMU_TEST_NOINLINE void test_fs_json_syntax_parser(void) {
   femu_arena_reset_state(&arena);
   CHECK(femu_fs_json_syntax_parse(femu_slice_from_bytes((const uint8_t *)long_key_body, pos), false, &arena, &val,
                                   &err) == FEMU_FS_JSON_SYNTAX_ERR_SYNTAX);
+  input = femu_slice_from_bytes((const uint8_t *)long_key_body, pos);
+  CHECK(femu_json_esf_parse(input, false, &arena, &val, &diag) == FEMU_JSON_ESF_ERR_SYNTAX);
+  CHECK(diag.kind == FEMU_JSON_ESF_DEPTH && !diag.has_position && !diag.eof_prefix);
+  CHECK(diag.depth_key.len == 1200U && memcmp(diag.depth_key.ptr, long_key_body + 101U, 1200U) == 0);
   CHECK(err.is_max_depth);
   CHECK(err.message.len < 1200U);
   CHECK(femu_utf8_validate(err.message.ptr, err.message.len));

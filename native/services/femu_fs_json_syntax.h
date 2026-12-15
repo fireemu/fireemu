@@ -7,29 +7,23 @@
 
 #include "femu_arena.h"
 #include "femu_fs_rest_json_syntax.h"
-#include "femu_json.h"
+#include "femu_json_esf.h"
 #include "femu_slice.h"
 #include "pal.h"
 
-#define FEMU_FS_JSON_SYNTAX_MAX_DEPTH 100U
-#define FEMU_FS_JSON_SYNTAX_MAX_ECHO 1024U
+#define FEMU_FS_JSON_SYNTAX_MAX_DEPTH FEMU_JSON_ESF_MAX_DEPTH
+#define FEMU_FS_JSON_SYNTAX_MAX_ECHO FEMU_JSON_ESF_MAX_ECHO
 
-/* Verified pure helper: context quote start matching `position.saturating_sub(20).max(context_start)`. */
 static inline size_t femu_fs_json_syntax_caret_begin(size_t position, size_t context_start)
   _ensures(return >= context_start)
 {
-  size_t sub = position > FEMU_FS_JSON_CARET_CONTEXT ? position - FEMU_FS_JSON_CARET_CONTEXT : 0U;
-  return sub > context_start ? sub : context_start;
+  return femu_json_esf_caret_begin(position, context_start);
 }
 
-/* Verified pure helper: ASCII hex nibble (`0..15`), or `16` when not a hex digit. */
 static inline uint8_t femu_fs_json_syntax_hex_nibble(uint8_t byte)
   _ensures(return <= 16U)
 {
-  if (byte >= '0' && byte <= '9') return (uint8_t)(byte - '0');
-  if (byte >= 'a' && byte <= 'f') return (uint8_t)(byte - 'a' + 10U);
-  if (byte >= 'A' && byte <= 'F') return (uint8_t)(byte - 'A' + 10U);
-  return 16U;
+  return femu_json_esf_hex_nibble(byte);
 }
 
 /* Whether a raw REST path ends with the exact suffix `suffix` (`suffix_len` bytes). */
