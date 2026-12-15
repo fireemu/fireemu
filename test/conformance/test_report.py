@@ -148,6 +148,14 @@ class CargoTests(unittest.TestCase):
             self.assertEqual(invoke(binary, name="http-sig-oracle").stdout.strip(), str(binary))
             self.assertNotEqual(invoke(stale).returncode, 0)
 
+            for flags, name in [(["--grpc"], "grpc-oracle"), (["--diff", "debug"], "femu-diff-oracle"),
+                                (["--diff", "release"], "femu-diff-oracle")]:
+                with self.subTest(flags=flags):
+                    command = [sys.executable, "-B", str(launcher), *flags, directory, sys.executable,
+                               "-c", "import sys; print(sys.argv[1])", "@oracle@"]
+                    self.assertEqual(invoke(binary, name=name).stdout.strip(), str(binary))
+                    self.assertNotEqual(invoke(stale).returncode, 0)
+
 
 class CacheTests(unittest.TestCase):
     target = "diff-reload-supervisor"

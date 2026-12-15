@@ -1969,6 +1969,24 @@ static void free_heap_scratch(femu_re2_scratch_t *sc) {
   memset(sc, 0, sizeof(*sc));
 }
 
+/* A consuming instruction has the same possible suffixes regardless of captures.
+ * Starts advance monotonically. After a successful search, positions before its
+ * end are never queried again. At and beyond the end, all consuming threads
+ * actually tried had higher priority than the final acceptance and failed.
+ * Thus each (position, instruction) needs expansion only once across searches,
+ * even for repeated short matches after long lookahead (a.*b|a).
+ * The first step is private to each start: split may substitute a low surrogate
+ * there. After that step consuming instructions see the original suffix. */
+/* Visited (position, instruction) pairs make repeated searches linear. The table is an accelerator only:
+ * past the cap, or when it cannot be allocated, the search runs without it (slower, same results). */
+#define FEMU_RE2_HISTORY_CAP_BYTES ((size_t)64U << 20)
+static uint8_t *search_history(size_t length, uint32_t states) {
+  size_t stride = (size_t)(states / 8U) + ((states % 8U) != 0U);
+  size_t rows = length ? length : 1U;
+  if (stride == 0U || rows > FEMU_RE2_HISTORY_CAP_BYTES / stride) return NULL;
+  return (uint8_t *)calloc(rows, stride);
+}
+
 /* Run PikeVM anchored at `start_pos`.
  * If `require_full_end` is true (`is_full_match`), only accepts `OP_MATCH` at `pos == cp_len`.
  * Otherwise (`replace_all` / `split`), returns the leftmost-first / greedy-or-lazy match starting
@@ -1979,7 +1997,7 @@ static bool run_pikevm_at(const femu_re2_prog_t *prog,
                           size_t cp_len,
                           size_t start_pos,
                           bool require_full_end,
-                          uint32_t *gen_io,
+                          uint8_t *history,
                           size_t *out_end,
                           int32_t *out_best_caps,
                           uint32_t num_slots) {
@@ -1991,7 +2009,6 @@ static bool run_pikevm_at(const femu_re2_prog_t *prog,
   memset(sc->visited_dense, 0, (size_t)prog->num_states * sizeof(uint32_t));
   memset(sc->eps_blocked, 0, (size_t)prog->num_states * sizeof(uint8_t));
   uint32_t gen = 1U;
-  (void)gen_io;
 
   uint32_t vis_cnt = 0U;
   uint32_t ccount = add_thread_eps(prog,
@@ -2049,6 +2066,13 @@ static bool run_pikevm_at(const femu_re2_prog_t *prog,
         }
       }
 
+      if (history != NULL && pos > start_pos && pos < cp_len) {
+        size_t stride = ((size_t)prog->num_states + 7U) / 8U;
+        uint8_t *byte = &history[pos * stride + pc / 8U];
+        uint8_t mask = (uint8_t)(1U << (pc % 8U));
+        if ((*byte & mask) != 0U) continue;
+        *byte |= mask;
+      }
       if (pos < cp_len && inst_consumes_cp(prog, inst, cps[pos])) {
         int32_t thread_caps[FEMU_RE2_MAX_CAPTURE_SLOTS];
         if (num_slots > 0U) {
@@ -2172,9 +2196,8 @@ static femu_re2_err_t is_full_match_with_scratch_mode(const femu_re2_prog_t *pro
   }
 
   size_t end_pos = 0U;
-  uint32_t gen = 1U;
   *out_matched =
-      run_pikevm_at(prog, scratch, cps, cp_len, 0U, true, &gen, &end_pos, NULL, 0U);
+      run_pikevm_at(prog, scratch, cps, cp_len, 0U, true, NULL, &end_pos, NULL, 0U);
   if (heap_cps) free(cps);
   return FEMU_RE2_OK;
 }
@@ -2308,13 +2331,13 @@ bool femu_re2_find_from(const femu_re2_prog_t *prog, femu_slice_t text, size_t s
   }
 
   bool found = false;
-  uint32_t gen = 1U;
+  uint8_t *history = search_history(cp_len, prog->num_states);
   for (size_t i = 0; i <= cp_len; i++) {
     if (offs[i] < start_byte) continue;
     int32_t caps[FEMU_RE2_MAX_CAPTURE_SLOTS];
     for (uint32_t k = 0; k < num_slots; k++) caps[k] = -1;
     size_t end = i;
-    if (!run_pikevm_at(prog, &sc, cps, cp_len, i, false, &gen, &end, caps, num_slots)) continue;
+    if (!run_pikevm_at(prog, &sc, cps, cp_len, i, false, history, &end, caps, num_slots)) continue;
     groups[0] = femu_slice_from_bytes(text.ptr ? text.ptr + offs[i] : NULL, offs[end] - offs[i]);
     for (uint32_t k = 1; k <= prog->num_groups; k++) {
       int32_t lo = caps[2*k], hi = caps[2*k+1];
@@ -2324,6 +2347,7 @@ bool femu_re2_find_from(const femu_re2_prog_t *prog, femu_slice_t text, size_t s
     found = true;
     break;
   }
+  free(history);
   free_heap_scratch(&sc);
   free(offs);
   free(cps);
@@ -2369,7 +2393,7 @@ static femu_re2_err_t replace_all_mode(const femu_re2_prog_t *prog,
 
   re2_dyn_buf_t out = {NULL, 0U, 0U};
   size_t i = 0U;
-  uint32_t gen = 1U;
+  uint8_t *history = search_history(cp_len, prog->num_states);
   bool ok = true;
 
   while (i <= cp_len) {
@@ -2377,7 +2401,7 @@ static femu_re2_err_t replace_all_mode(const femu_re2_prog_t *prog,
     for (uint32_t k = 0U; k < num_slots; k++) best_caps[k] = -1;
     size_t end_cp = i;
     bool found = run_pikevm_at(
-        prog, &sc, cps, cp_len, i, false, &gen, &end_cp, best_caps, num_slots);
+        prog, &sc, cps, cp_len, i, false, history, &end_cp, best_caps, num_slots);
     if (found && end_cp > i) {
       if (!expand_replacement(&out, replacement, text, offs, i, end_cp, best_caps, prog->num_groups)) {
         ok = false;
@@ -2412,6 +2436,7 @@ static femu_re2_err_t replace_all_mode(const femu_re2_prog_t *prog,
     }
   }
 
+  free(history);
   free_heap_scratch(&sc);
   free(cps);
   free(offs);
@@ -2472,14 +2497,14 @@ static bool re2_split_match_end_at(const femu_re2_prog_t *prog,
                                    uint32_t *elems,
                                    size_t cp_len,
                                    re2_split_pos_t at,
-                                   uint32_t *gen,
+                                   uint8_t *history,
                                    uint32_t **shifted_io,
                                    re2_split_pos_t *out_end,
                                    bool *out_oom) {
   *out_oom = false;
   if (!at.mid) {
     size_t end_cp = at.index;
-    if (!run_pikevm_at(prog, sc, elems, cp_len, at.index, false, gen, &end_cp, NULL, 0U)) {
+    if (!run_pikevm_at(prog, sc, elems, cp_len, at.index, false, history, &end_cp, NULL, 0U)) {
       return false;
     }
     out_end->index = end_cp;
@@ -2506,7 +2531,7 @@ static bool re2_split_match_end_at(const femu_re2_prog_t *prog,
       memcpy(&shifted[2], &elems[1], (cp_len - 1U) * sizeof(uint32_t));
     }
     size_t end_cp = 1U;
-    if (!run_pikevm_at(prog, sc, shifted, cp_len + 1U, 1U, false, gen, &end_cp, NULL, 0U)) {
+    if (!run_pikevm_at(prog, sc, shifted, cp_len + 1U, 1U, false, NULL, &end_cp, NULL, 0U)) {
       return false;
     }
     size_t consumed = end_cp - 1U;
@@ -2524,7 +2549,7 @@ static bool re2_split_match_end_at(const femu_re2_prog_t *prog,
   elems[at.index - 1U] = elem_hi;
   elems[at.index] = elem_lo;
   size_t end_cp = at.index;
-  bool found = run_pikevm_at(prog, sc, elems, cp_len, at.index, false, gen, &end_cp, NULL, 0U);
+  bool found = run_pikevm_at(prog, sc, elems, cp_len, at.index, false, history, &end_cp, NULL, 0U);
   elems[at.index - 1U] = saved_before;
   elems[at.index] = saved_whole;
   if (!found) return false;
@@ -2655,7 +2680,7 @@ static femu_re2_err_t split_mode(const femu_re2_prog_t *prog,
   size_t part_count = 0U;
   re2_split_pos_t last = {0U, false};
   re2_split_pos_t at = {0U, false};
-  uint32_t gen = 1U;
+  uint8_t *history = search_history(cp_len, prog->num_states);
   uint32_t *shifted = NULL;
   bool oom = false;
 
@@ -2663,7 +2688,7 @@ static femu_re2_err_t split_mode(const femu_re2_prog_t *prog,
    * character, advance one UTF-16 unit into the middle of the surrogate pair. */
   while (at.index <= cp_len) {
     re2_split_pos_t end_pos = at;
-    bool found = re2_split_match_end_at(prog, &sc, cps, cp_len, at, &gen, &shifted, &end_pos, &oom);
+    bool found = re2_split_match_end_at(prog, &sc, cps, cp_len, at, history, &shifted, &end_pos, &oom);
     if (oom) break;
     if (!found) {
       at.index++;
@@ -2681,6 +2706,7 @@ static femu_re2_err_t split_mode(const femu_re2_prog_t *prog,
       at.mid = false;
     }
   }
+  free(history);
   free(shifted);
 
   if (oom) {

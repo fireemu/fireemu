@@ -1,0 +1,3 @@
+Depth: direct, nested
+Exit: success, failure
+Diagnostic: none, symbolic, numeric

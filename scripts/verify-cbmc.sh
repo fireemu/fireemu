@@ -337,7 +337,7 @@ harness verification/cbmc/verify_cel_report.c proof_cel_report 0 "" "--object-bi
 harness verification/cbmc/verify_cel_report.c proof_cel_render 0 "" "--object-bits 14 --unwind 5"
 harness verification/cbmc/verify_re2_diagnostic.c proof_re2_diagnostic 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_re2_diagnostic.c proof_re2_cause 0 "" "--object-bits 12 --unwind 5"
-harness verification/cbmc/verify_re2_cel.c proof_re2_sparse_and_nfa 0 "" "--object-bits 12 --unwind 5"
+harness verification/cbmc/verify_re2_cel.c proof_re2_sparse_and_nfa 0 "" "--object-bits 12 --unwind 5 --slice-formula --no-sat-preprocessor"
 harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_object 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:15"
 harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_config 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:11"
 # A strict SAML configuration and its creation sequence are published together.

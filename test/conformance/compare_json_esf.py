@@ -15,7 +15,7 @@ import firestore_rest_json_syntax as corpus
 MODES = ("plain", "batch", "keys", "official")
 TABLE = Path("build/conformance/json-esf.tsv")
 DRIVER = "build/conformance/json_esf_driver"
-ORACLE = sys.argv[1] if len(sys.argv) > 1 else "tools/diff-oracle/target/debug/femu-diff-oracle"
+ORACLE = sys.argv[1]
 
 
 def pict(row):

@@ -243,7 +243,7 @@ def compare_diagnostics():
         lines = [f"P {pattern.encode().hex()}\n", f"T {text.encode().hex()}\n"]
         native_lines.extend(lines)
         ref_lines.extend(lines)
-    # The unanchored native searches currently rescan every suffix. A timeout is a failure.
+    # Keep a timeout to catch regressions in unanchored search on the long runtime cases.
     native = run([DRIVER], native_lines, timeout=180)
     with tempfile.NamedTemporaryFile("w", encoding="ascii") as f:
         f.writelines(ref_lines)
