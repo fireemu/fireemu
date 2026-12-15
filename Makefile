@@ -31,6 +31,7 @@ BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 STORE_SRCS := native/store/femu_cow_btree.c
 JSON_SRCS := native/json/generated/FemuJsonEscape.c native/json/femu_json.c native/json/femu_serde_json.c
+JSON_SRCS += native/json/femu_json_esf.c
 CRYPTO_SRCS := native/crypto/generated/FemuCrypto.c native/crypto/femu_crypto.c
 # Imported password hashes (accounts:batchCreate with a hashAlgorithm).
 CRYPTO_SRCS += native/crypto/femu_pwhash.c
@@ -716,3 +717,16 @@ test-win32-poll: build/test_win32_poll
 build/test_win32_poll: test/test_win32_poll.c native/os/femu_win32_poll_policy.h native/runtime/pal.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Inative/runtime -Inative/os test/test_win32_poll.c -o $@
+
+# ESF conformance uses only the base and JSON libraries.
+.PHONY: conformance-json-esf
+conformance: conformance-json-esf
+build/conformance/json_esf_driver: $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,test/conformance/json_esf_driver.c $(BASE_SRCS) $(JSON_SRCS))
+	@mkdir -p build/conformance
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
+
+conformance-json-esf: build/conformance/json_esf_driver
+	cargo build --locked -j4 --manifest-path tools/diff-oracle/Cargo.toml
+	pict verification/pict/json-esf-diagnostics.pict /e:verification/pict/json-esf-diagnostics.seed.tsv > build/conformance/json-esf.tsv
+	pict-check verification/pict/json-esf-diagnostics.pict verification/pict/json-esf-diagnostics.seed.tsv build/conformance/json-esf.tsv
+	python3 -B test/conformance/compare_json_esf.py

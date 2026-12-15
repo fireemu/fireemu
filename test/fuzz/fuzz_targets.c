@@ -2778,6 +2778,17 @@ static int fuzz_one(const uint8_t *data, size_t size) {
     FUZZ_REQUIRE(serr.message.ptr != NULL && serr.message.len > 0U);
     FUZZ_REQUIRE(femu_utf8_validate(serr.message.ptr, serr.message.len));
   }
+  femu_arena_reset_state(&arena);
+  femu_json_esf_error_t diag;
+  femu_json_esf_status_t parsed = femu_json_esf_parse(in, official, &arena, &val, &diag);
+  if (parsed == FEMU_JSON_ESF_ERR_SYNTAX) {
+    if (diag.has_position) {
+      FUZZ_REQUIRE(diag.position <= in.len && diag.context_start <= diag.position);
+    }
+    femu_slice_t rendered;
+    bool ok = femu_json_esf_render(&diag, in, &arena, &rendered);
+    if (ok) FUZZ_REQUIRE(femu_utf8_validate(rendered.ptr, rendered.len));
+  }
   femu_arena_destroy(&arena);
 
   if (!femu_arena_init_bounded(&arena, 1024U, bound)) return 0;

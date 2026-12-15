@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+fireemu-adapter-grpc = { path = "../../../firebase-emulator/crates/fireemu-adapter-grpc" }
 fireemu-core-types = { path = "../../../firebase-emulator/crates/fireemu-core-types" }
 fireemu-core-session = { path = "../../../firebase-emulator/crates/fireemu-core-session" }
 fireemu-core-auth = { path = "../../../firebase-emulator/crates/fireemu-core-auth" }
