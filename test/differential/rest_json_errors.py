@@ -227,11 +227,7 @@ def observe(binary, reference, profile, rows, sdk):
             if route in OBJECT_ROUTES and not seeded:
                 seed_object(hosts)
                 seeded = True
-            if reference and route in ("Auth_accounts:sendOobCode", "Auth_TenantAccounts:sendOobCode") and kind in ("Scalar", "Array"):
-                # An aborted admin request poisons the reference Auth store.
-                with daemon(binary, profile, reference, auth_only=True) as (isolated, fresh):
-                    results[route, kind] = request(isolated, fresh, route, body)
-            elif ROUTES[route][0] not in FN_HOSTS and route not in UI_ACTIONS:
+            if ROUTES[route][0] not in FN_HOSTS and route not in UI_ACTIONS:
                 results[route, kind] = request(hosts, state, route, body, pool)
 
     def exercise(info, root, rows):
