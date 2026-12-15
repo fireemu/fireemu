@@ -15,7 +15,8 @@ void proof_rest_json_positions(void) {
   sj_t parser = {.p = bytes, .n = len};
   sj_ws(&parser);
   assert(parser.i <= len);
-  assert(!sj_peek_error(&parser, "expected value"));
+  assert(!sj_peek_error(&parser, FEMU_SERDE_EXPECTED_SOME_VALUE));
+  assert(parser.code == FEMU_SERDE_EXPECTED_SOME_VALUE);
   assert(parser.at <= len);
   assert(parser.at == parser.i + (parser.i < len));
 }

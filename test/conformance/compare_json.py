@@ -15,6 +15,7 @@ two JSON readers, through test/conformance/json_driver.c and tools/conformance-o
 usage: compare_json.py [--generated N] [--doubles N] [--seed S]
 """
 import argparse
+import csv
 import json
 import os
 import random
@@ -231,6 +232,92 @@ def classify_value(doc, server, serde):
     return " + ".join(sorted(classes)) if classes else "unexplained"
 
 
+def pict_inputs():
+    path = os.path.join(ROOT, "verification", "pict", "json-serde-diagnostics.tsv")
+    with open(path, encoding="ascii") as f:
+        for row in csv.DictReader(f, delimiter="\t"):
+            kind = row["Kind"]
+            prefix, suffix = {"Root": (b"", b""), "Array": (b"[", b"]"),
+                              "Object": (b'{"a":', b"}")}[row["Shape"]]
+            before, after = {"Start": (b"", b""), "LF": (b"\n", b""), "CRLF": (b"\r\n", b""),
+                             "Multibyte": ('["é",'.encode(), b"]")}[row["Position"]]
+            body = {"Eof": b"", "Ident": b"tr!", "Number": b"01", "Escape": b'"\\x"',
+                    "Unicode": b'"\xe2\x82"', "Depth": b"[" * 128 + b"]" * 128,
+                    "Trailing": b"null", "Valid": b"0"}[kind]
+            doc = prefix + before + body
+            if kind != "Eof":
+                doc += after + suffix
+            yield doc + (b"!" if kind == "Trailing" else b"")
+
+
+def mutations(doc, rng):
+    i = rng.randrange(len(doc)) if doc else 0
+    byte = rng.randrange(256)
+    if doc and doc[i] == byte:
+        byte ^= 1
+    new = bytes([byte])
+    yield doc[:i] + new + doc[i:]
+    if doc:
+        yield doc[:i] + doc[i + 1:]
+        yield doc[:i] + new + doc[i + 1:]
+        yield doc[:rng.randrange(len(doc))]
+
+
+def diagnostic_rows(program, frames, count):
+    rows = run_lines([program, "diagnostics"], frames)
+    if len(rows) != count:
+        raise ValueError(f"{program}: expected {count} diagnostic rows, got {len(rows)}")
+    for row in rows:
+        status, kind, category, line, column, payload = row.split()
+        size, hex_text = payload.split(":")
+        display = bytes.fromhex(hex_text)
+        if len(display) != int(size):
+            raise ValueError("incorrect Display length")
+        yield status, kind, category, int(line), int(column), display.decode()
+
+
+def check_driver_frames():
+    # Use complete frames on both sides of the driver's 4 MiB input limit.
+    limit = 1 << 22
+    for n in (limit, limit + 1):
+        frame = f"{n}:" + "20" * (n - 1) + "31\n"
+        result = subprocess.run([DRIVER, "diagnostics"], input=frame, capture_output=True, text=True)
+        expected = (0, "ok - - 0 0 0:\n") if n == limit else (2, "")
+        if (result.returncode, result.stdout) != expected:
+            raise ValueError(f"incorrect frame handling at {n} bytes")
+    for frame in (":\n", "1!ff\n", "2:ff\n", "1:ffff\n", "1:fax", "1:ag\n", "1:ga\n"):
+        result = subprocess.run([DRIVER, "diagnostics"], input=frame, capture_output=True, text=True)
+        if result.returncode != 2 or result.stdout:
+            raise ValueError("invalid diagnostic frame was not rejected")
+
+
+def compare_diagnostics(inputs, seed, note):
+    check_driver_frames()
+    pict = list(pict_inputs())
+    originals = inputs + pict
+    rng = random.Random(seed)
+    mutants = [m for doc in originals for m in mutations(doc, rng)]
+    raw = b'{"$serde_json::private::RawValue":1}'
+    cases = originals + mutants + [raw]
+    frames = "".join(f"{len(b)}:{b.hex()}\n" for b in cases)
+    fields = ("status", "kind", "category", "line", "column", "display")
+    differences = 0
+    for doc, native, oracle in zip(cases, diagnostic_rows(DRIVER, frames, len(cases)),
+                                    diagnostic_rows(ORACLE, frames, len(cases))):
+        if native == oracle:
+            continue
+        differences += 1
+        if (doc == raw and native == ("ok", "-", "-", 0, 0, "") and
+                oracle == ("err", "Message", "Data", 1, 35,
+                           "invalid type: integer `1`, expected raw value at line 1 column 35")):
+            note("diagnostics", None, "reserved RawValue key with integer 1")
+            continue
+        for field, a, b in zip(fields, native, oracle):
+            if a != b:
+                note("diagnostics", None, f"{doc[:80].hex()} {field}: {a!r} / {b!r}")
+    print(f"diagnostics: {len(cases)} inputs ({len(pict)} PICT, {len(mutants)} mutations), {differences} different")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--generated", type=int, default=5000)
@@ -254,11 +341,15 @@ def main():
         native = native_results(files)
         ref = oracle_results(files)
         docs = {}
+        inputs = []
         for p in files:
             with open(p, "rb") as f:
-                docs[p] = f.read().decode("utf-8", "replace")
+                inputs.append(f.read())
+                docs[p] = inputs[-1].decode("utf-8", "replace")
 
     def label(p):
+        if p is None:
+            return "diagnostic input"
         return os.path.relpath(p, SUITE) if p in suite_files else "generated: " + json.dumps(docs[p])[:70]
 
     with open(BASELINE, encoding="utf-8") as f:
@@ -308,6 +399,7 @@ def main():
         elif server != ref_serde:
             note("serde_json", p, classify_value(docs[p], server, ref_serde))
 
+    compare_diagnostics(inputs, args.seed, note)
     total, bad_doubles = compare_doubles(special_doubles() + random_doubles(rng, args.doubles))
     for b, n, r in bad_doubles[:10]:
         print(f"FAIL f64 {b:016x}: server {n!r} serde_json {r!r}")

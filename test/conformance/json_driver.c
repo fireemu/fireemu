@@ -15,6 +15,7 @@
 
 #include "femu_arena.h"
 #include "femu_json.h"
+#include "femu_serde_json.h"
 #include "femu_ps_rest_json.h"
 
 static void put_json_string(const char *s) {
@@ -113,9 +114,74 @@ static int run_f64(void) {
   return 0;
 }
 
+/* Frames use decimal byte length and hex payload. Only the payload may contain arbitrary bytes. */
+static int run_diagnostics(void) {
+  static const char *const kinds[] = {
+    [FEMU_SERDE_MESSAGE] = "Message",
+    [FEMU_SERDE_IO_ERROR] = "Io",
+    [FEMU_SERDE_EOF_WHILE_PARSING_LIST] = "EofWhileParsingList",
+    [FEMU_SERDE_EOF_WHILE_PARSING_OBJECT] = "EofWhileParsingObject",
+    [FEMU_SERDE_EOF_WHILE_PARSING_STRING] = "EofWhileParsingString",
+    [FEMU_SERDE_EOF_WHILE_PARSING_VALUE] = "EofWhileParsingValue",
+    [FEMU_SERDE_EXPECTED_COLON] = "ExpectedColon",
+    [FEMU_SERDE_EXPECTED_LIST_COMMA_OR_END] = "ExpectedListCommaOrEnd",
+    [FEMU_SERDE_EXPECTED_OBJECT_COMMA_OR_END] = "ExpectedObjectCommaOrEnd",
+    [FEMU_SERDE_EXPECTED_SOME_IDENT] = "ExpectedSomeIdent",
+    [FEMU_SERDE_EXPECTED_SOME_VALUE] = "ExpectedSomeValue",
+    [FEMU_SERDE_EXPECTED_DOUBLE_QUOTE] = "ExpectedDoubleQuote",
+    [FEMU_SERDE_INVALID_ESCAPE] = "InvalidEscape",
+    [FEMU_SERDE_INVALID_NUMBER] = "InvalidNumber",
+    [FEMU_SERDE_NUMBER_OUT_OF_RANGE] = "NumberOutOfRange",
+    [FEMU_SERDE_INVALID_UNICODE_CODE_POINT] = "InvalidUnicodeCodePoint",
+    [FEMU_SERDE_CONTROL_CHARACTER_WHILE_PARSING_STRING] = "ControlCharacterWhileParsingString",
+    [FEMU_SERDE_KEY_MUST_BE_A_STRING] = "KeyMustBeAString",
+    [FEMU_SERDE_EXPECTED_NUMERIC_KEY] = "ExpectedNumericKey",
+    [FEMU_SERDE_FLOAT_KEY_MUST_BE_FINITE] = "FloatKeyMustBeFinite",
+    [FEMU_SERDE_LONE_LEADING_SURROGATE_IN_HEX_ESCAPE] = "LoneLeadingSurrogateInHexEscape",
+    [FEMU_SERDE_TRAILING_COMMA] = "TrailingComma",
+    [FEMU_SERDE_TRAILING_CHARACTERS] = "TrailingCharacters",
+    [FEMU_SERDE_UNEXPECTED_END_OF_HEX_ESCAPE] = "UnexpectedEndOfHexEscape",
+    [FEMU_SERDE_RECURSION_LIMIT_EXCEEDED] = "RecursionLimitExceeded",
+    [FEMU_SERDE_NESTED_RAW_VALUE] = "NestedRawValue",
+    [FEMU_SERDE_RAW_VALUE_WHITESPACE] = "RawValueWhitespace",
+  };
+  static const char *const categories[] = {
+    [FEMU_SERDE_SYNTAX] = "Syntax", [FEMU_SERDE_EOF] = "Eof",
+    [FEMU_SERDE_DATA] = "Data", [FEMU_SERDE_IO] = "Io"
+  };
+  static uint8_t bytes[1U << 22];
+  static char frame[2U * sizeof bytes + 32U];
+  while (fgets(frame, sizeof frame, stdin)) {
+    char *end;
+    unsigned long len = strtoul(frame, &end, 10);
+    if (end == frame || *end != ':' || len > sizeof bytes) return 2;
+    const char *hex = end + 1;
+    if (strlen(hex) != 2U * len + 1U || hex[2U * len] != '\n') return 2;
+    const char *digits = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+      const char *hi = strchr(digits, hex[2U * i]);
+      const char *lo = strchr(digits, hex[2U * i + 1U]);
+      if (!hi || !lo) return 2;
+      bytes[i] = (uint8_t)((hi - digits) * 16 + (lo - digits));
+    }
+    femu_serde_diag_t d;
+    if (femu_serde_json_validate(femu_slice_from_bytes(bytes, len), &d)) {
+      puts("ok - - 0 0 0:");
+      continue;
+    }
+    char msg[FEMU_SERDE_MESSAGE_SIZE];
+    femu_json_render_serde(&d, msg, sizeof msg);
+    printf("err %s %s %zu %zu %zu:", kinds[d.code], categories[d.category], d.line, d.column, strlen(msg));
+    for (size_t i = 0; msg[i]; i++) printf("%02x", (unsigned char)msg[i]);
+    putchar('\n');
+  }
+  return ferror(stdin) ? 2 : 0;
+}
+
 int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "json") == 0) return run_json();
   if (argc == 2 && strcmp(argv[1], "f64") == 0) return run_f64();
-  fprintf(stderr, "usage: json_driver json|f64\n");
+  if (argc == 2 && strcmp(argv[1], "diagnostics") == 0) return run_diagnostics();
+  fprintf(stderr, "usage: json_driver json|f64|diagnostics\n");
   return 2;
 }

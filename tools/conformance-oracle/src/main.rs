@@ -27,9 +27,13 @@ use std::io::{BufRead, Write};
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(mode) = args.next() else {
-        eprintln!("usage: conformance-oracle <toml|hpack|json|f64|ws|regex|regex-classes|time|glob|jwt|disposition|origin|urls|unicode-tables> [FILE...]");
+        eprintln!("usage: conformance-oracle <toml|hpack|json|diagnostics|f64|ws|regex|regex-classes|time|glob|jwt|disposition|origin|urls|unicode-tables> [FILE...]");
         std::process::exit(2);
     };
+    if mode == "diagnostics" {
+        json_ref::diagnostics().expect("invalid diagnostic stream");
+        return;
+    }
     if mode == "urls" {
         urls::run();
         return;

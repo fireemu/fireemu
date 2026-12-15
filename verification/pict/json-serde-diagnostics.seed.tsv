@@ -1,0 +1,8 @@
+Kind	Position	Shape
+Eof	Start	Root
+Eof	LF	Array
+Ident	CRLF	Object
+Unicode	Multibyte	Root
+Depth	Start	Root
+Trailing	Start	Root
+Valid	Start	Root
