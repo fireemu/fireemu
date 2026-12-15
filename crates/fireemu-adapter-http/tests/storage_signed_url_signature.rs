@@ -265,11 +265,13 @@ fn signed_payload_hash_binds_both_creation_and_replacement() {
 #[test]
 fn signed_payload_hash_checks_format_even_with_portless_host() {
     let s = strict_with_key();
-    let upper = hex(&Sha256::digest(b"good")).to_ascii_uppercase();
+    let lower = hex(&Sha256::digest(b"good"));
+    let upper = lower.to_ascii_uppercase();
     for (value, status) in [
-        (&upper[..63], 403),
+        (&lower[..63], 403),
         (&"z".repeat(64)[..], 403),
-        (upper.as_str(), 200),
+        (upper.as_str(), 403),
+        (lower.as_str(), 200),
         ("UNSIGNED-PAYLOAD", 200),
     ] {
         let headers = [("host", "127.0.0.1"), ("x-goog-content-sha256", value)];
@@ -578,6 +580,159 @@ fn an_unsigned_or_signature_less_request_is_judged_as_before() {
     let r = handle(&s, put(&url, &SENT, b"png!"));
     assert_eq!(r.status, 400, "{}", text(&r));
     assert!(text(&r).contains("MissingSecurityHeader"));
+}
+
+#[tokio::test]
+async fn real_storage_listener_forwards_x_goog_content_sha256_and_enforces_lowercase() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn send_put(
+        addr: std::net::SocketAddr,
+        url: &Url,
+        sha: &str,
+        body: &[u8],
+    ) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "PUT {}?{} HTTP/1.1\r\nHost: {HOST}\r\nx-goog-content-sha256: {sha}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            url.path,
+            url.query,
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    let state = Arc::new(strict_with_key());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(fireemu_adapter_http::storage_server::serve_storage(
+        listener,
+        Arc::clone(&state),
+    ));
+
+    let lower = hex(&Sha256::digest(b"good"));
+    let upper = lower.to_ascii_uppercase();
+
+    // 1. Mismatching body -> 403 and must not write object.
+    let headers_lower = [("host", HOST), ("x-goog-content-sha256", lower.as_str())];
+    let url_lower = sign(key(), EMAIL, "PUT", "up/live", DATE, "3600", &headers_lower);
+    let resp = send_put(addr, &url_lower, &lower, b"evil").await;
+    assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
+    assert!(!exists(&state, "up/live"));
+
+    // 2. Uppercase hex -> 403 and must not write object.
+    let headers_upper = [("host", HOST), ("x-goog-content-sha256", upper.as_str())];
+    let url_upper = sign(key(), EMAIL, "PUT", "up/live", DATE, "3600", &headers_upper);
+    let resp = send_put(addr, &url_upper, &upper, b"good").await;
+    assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
+    assert!(!exists(&state, "up/live"));
+
+    // 3. Matching lowercase hex -> 200 and object is written.
+    let resp = send_put(addr, &url_lower, &lower, b"good").await;
+    assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+    assert!(exists(&state, "up/live"));
+
+    server.abort();
+}
+
+#[test]
+fn xml_multipart_queries_do_not_overwrite_read_or_delete_regular_objects() {
+    for is_strict in [false, true] {
+        let s = if is_strict {
+            strict_with_key()
+        } else {
+            state(TokenAcceptance::EmulatorMock, None)
+        };
+
+        // Seed an existing regular object using a normal PUT (signed for strict).
+        let seed_url = if is_strict {
+            signed_put("mp/existing")
+        } else {
+            Url {
+                path: format!("/{BUCKET}/mp/existing"),
+                query: String::new(),
+            }
+        };
+        let seed_headers: &[(&str, &str)] = if is_strict { &SENT } else { &[] };
+        let seeded = handle(&s, put(&seed_url, seed_headers, b"original"));
+        assert_eq!(seeded.status, 200, "strict={is_strict}: {}", text(&seeded));
+
+        for (method, object, query) in [
+            ("PUT", "mp/new-part", "uploadId=u&partNumber=1"),
+            ("PUT", "mp/existing", "uploadId=u&partNumber=1"),
+            ("PUT", "mp/new-part", "uploadId=u"),
+            ("PUT", "mp/new-part", "partNumber=1"),
+            ("PUT", "mp/new-part", "uploads"),
+            ("GET", "mp/existing", "uploadId=u"),
+            ("GET", "mp/existing", "partNumber=1"),
+            ("GET", "mp/existing", "uploads"),
+            ("DELETE", "mp/existing", "uploadId=u"),
+        ] {
+            let url = Url {
+                path: format!("/{BUCKET}/{object}"),
+                query: query.to_owned(),
+            };
+            let body: &[u8] = if method == "PUT" { b"part-bytes" } else { b"" };
+            let r = handle(&s, request(method, &url, &[], body));
+            if !is_strict && method == "DELETE" {
+                // Emulator profile has no XML DELETE route (501 catch-all).
+                assert_eq!(
+                    r.status,
+                    501,
+                    "strict={is_strict} {method} {query}: {}",
+                    text(&r)
+                );
+            } else {
+                assert_eq!(
+                    r.status,
+                    400,
+                    "strict={is_strict} {method} {query}: {}",
+                    text(&r)
+                );
+                assert!(
+                    text(&r).contains("<Code>NotImplemented</Code>"),
+                    "strict={is_strict} {method} {query}: {}",
+                    text(&r)
+                );
+            }
+            assert!(
+                !exists(&s, "mp/new-part"),
+                "strict={is_strict} {method} {query} must not create new object"
+            );
+            assert!(
+                exists(&s, "mp/existing"),
+                "strict={is_strict} {method} {query} must not delete existing object"
+            );
+            let read_url = if is_strict {
+                sign(
+                    key(),
+                    EMAIL,
+                    "GET",
+                    "mp/existing",
+                    DATE,
+                    "3600",
+                    &[("host", HOST)],
+                )
+            } else {
+                Url {
+                    path: format!("/{BUCKET}/mp/existing"),
+                    query: String::new(),
+                }
+            };
+            let after = handle(&s, request("GET", &read_url, &[], b""));
+            assert_eq!(after.status, 200);
+            assert_eq!(
+                &after.body[..],
+                b"original",
+                "strict={is_strict} {method} {query} must not overwrite existing object"
+            );
+        }
+    }
 }
 
 mod round_trip {

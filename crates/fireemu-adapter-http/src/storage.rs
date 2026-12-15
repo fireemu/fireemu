@@ -4322,6 +4322,12 @@ fn handle_request(
         } => gcs_acl_entry_delete(state, &bucket, &name, &entity),
         Route::GcsUpload { bucket } => gcs_upload(state, &bucket, req, &params, &host, &admitted),
         Route::FormUpload { bucket } => form_upload(state, &bucket, req),
+        Route::XmlStyle { .. } if has_xml_multipart_query(&params) => Err(xml_error(
+            400,
+            "NotImplemented",
+            "A header or query you provided requested a function that is not implemented.",
+            Some("XML multipart uploads are not implemented."),
+        )),
         Route::XmlStyle { bucket, name } if req.method == "PUT" => {
             xml_style_put(state, &bucket, &name, req, &params)
         }
@@ -4365,6 +4371,15 @@ fn looks_like_firebase_id_token(token: &str) -> bool {
             .get("iss")
             .and_then(Value::as_str)
             .is_some_and(|iss| iss.starts_with("https://securetoken.google.com/"))
+}
+
+/// Whether an XML API query targets an unimplemented multipart upload operation
+/// (`uploadId`, `partNumber`, or `uploads`). Rejecting these prevents part uploads or
+/// queries from overwriting, reading, or deleting a regular object of the same name.
+fn has_xml_multipart_query(params: &BTreeMap<String, String>) -> bool {
+    params
+        .keys()
+        .any(|k| matches!(k.as_str(), "uploadId" | "partNumber" | "uploads"))
 }
 
 /// An XML API error document (`application/xml; charset=UTF-8`).

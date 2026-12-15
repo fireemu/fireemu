@@ -25124,20 +25124,38 @@ fn custom_attributes_gson_acceptance_and_diagnostics_match_production() {
         assert_eq!(body["error"]["message"], "CLAIMS_TOO_LARGE");
     }
 
-    // Truncated object.
+    // Truncated object (including numbers outside IEEE 754 f64 range).
     let (st, body) = update("{\"a\":1");
     assert_eq!(st, 400);
     assert_eq!(
         body["error"]["message"],
         "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 7 path $.a"
     );
+    let (st, body) = update("{\"a\":1e400");
+    assert_eq!(st, 400);
+    assert_eq!(
+        body["error"]["message"],
+        "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 11 path $.a"
+    );
 
-    // Trailing junk.
+    // Trailing junk (including after a number outside IEEE 754 f64 range).
     let (st, body) = update("{\"a\":1} trailing");
     assert_eq!(st, 400);
     assert_eq!(
         body["error"]["message"],
         "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 10 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
+    );
+    let (st, body) = update("1e400 x");
+    assert_eq!(st, 400);
+    assert_eq!(
+        body["error"]["message"],
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 8 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
+    );
+    let (st, body) = update("{\"a\":1e400} x");
+    assert_eq!(st, 400);
+    assert_eq!(
+        body["error"]["message"],
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 14 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
     );
 
     // Missing colon after quoted, non-ASCII, 64B, 65B, and special-char keys.
