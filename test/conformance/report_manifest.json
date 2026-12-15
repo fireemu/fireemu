@@ -574,6 +574,25 @@
       "parser": "scenarios_failures"
     },
     {
+      "target": "conformance-storage-xml-mpu-sdk",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Cloud Storage XML multipart upload, cancellation and failure cleanup",
+      "source_dirs": [
+        "native/services/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "Cloud Storage XML API and Python transfer_manager.upload_chunks_concurrently",
+      "oracle_version": "google-cloud-storage 2.19.0, google-resumable-media 2.7.2",
+      "requires": [
+        "uv"
+      ],
+      "parser": "storage_xml_mpu_sdk"
+    },
+    {
       "target": "conformance-sdk",
       "tier": "reference",
       "aggregates": [

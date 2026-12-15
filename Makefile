@@ -885,6 +885,11 @@ conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-ja
 conformance-slow: conformance-h2spec conformance-ws-autobahn conformance-re2-exhaustive diff-test-public-rest
 .PHONY: conformance-reference conformance-slow conformance-all conformance-report conformance-sdk verify-all-conformance verify-all-full
 conformance: diff-pipeline-double
+.PHONY: conformance-storage-xml-mpu-sdk
+conformance: conformance-storage-xml-mpu-sdk
+conformance-storage-xml-mpu-sdk: build/femu_cli
+	PYTHONDONTWRITEBYTECODE=1 uv run --no-project --no-build --python 3.12 test/sdk/storage_xml_mpu.py build/femu_cli
+
 conformance-sdk: build/femu_cli
 	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
 	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
