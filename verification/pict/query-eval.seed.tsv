@@ -1,0 +1,4 @@
+Filter	Direction	Cursor	Limit
+EQ	ASCENDING	none	16
+OR	DESCENDING	start	1
+NOT_IN	ASCENDING	end	4

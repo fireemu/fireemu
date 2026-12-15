@@ -345,6 +345,24 @@
       "parser": "diff_cel_fuzz"
     },
     {
+      "target": "diff-query-fuzz",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Firestore queries, RTDB reads, Remote Config and Pipeline",
+      "source_dirs": [
+        "native/services/",
+        "native/rtdb/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "fireemu query, rules and lexical libraries, JSON5, Unicode and CPython zoneinfo",
+      "oracle_version": "fireemu 0.79.4, json5 1.3.8, Unicode 17.0.0, tzdb 2026f",
+      "requires": [],
+      "parser": "checks_with_known"
+    },
+    {
       "target": "diff-order-fuzz",
       "tier": "standalone",
       "aggregates": [
@@ -568,6 +586,25 @@
         "FEMU_FIREEMU_REFERENCE"
       ],
       "parser": "diff_google_json"
+    },
+    {
+      "target": "diff-query-transform",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firestore Enterprise Pipeline transforms",
+      "source_dirs": [
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu daemon (Firestore REST ExecutePipeline)",
+      "oracle_version": "fireemu 0.79.4",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "checks_with_known"
     },
     {
       "target": "diff-test-firestore-pipeline",

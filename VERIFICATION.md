@@ -1386,7 +1386,19 @@ The reconstructed functions exercise 20 and 21 calls between functions. The Rust
 
 The pipeline uses the PAL-verified relative window boundary for array slices and search pagination. The CBMC window harness checks clipping and available row counts for symbolic 64-bit inputs. PipelineSample.tla models four requests with up to three stage positions each. It checks that sampling stages in a request share one draw and have distinct positions. It abstracts away the SplitMix64 arithmetic, admission failures and concurrent callers.
 
-The transform suite exercises the public REST entrypoint. ICU supplies normalization, word boundaries, case mapping and time zone data. These libraries, the regex engine, floating-point scoring and the C expression and search orchestration are outside the window proof. ICU dictionary segmentation and time zone data can differ from the Rust Unicode and Jiff versions. A passing native suite alone does not establish differential equivalence.
+The transform suite exercises the public REST entrypoint. ICU supplies normalization, word boundaries, case mapping and Gregorian arithmetic. Named zone conversions use the bundled TZif reader. ICU, the zone reader, the regex engine, floating-point scoring and the C expression and search orchestration are outside the window proof.
+
+### Standalone query and expression comparisons
+
+`make diff-query-fuzz` compares ordered document names and counts through the in-process REST driver against `FirestoreState::run_query` and `run_aggregation`. It uses the emulator profile, a mixed-type collection and the query PICT table. The RTDB probe compares anonymous root reads on an empty tree with `Rules::can_read`. It does not exercise writes or authenticated claims.
+
+The Rust build extracts the private Remote Config client functions from the reference checkout into Cargo's output directory. The probes compare condition truth values and JSON5 acceptance, including the SDK depth and comment restrictions. They do not compare the decoded JSON tree or the gzip transport. PAL and CBMC check one hexadecimal accumulator step, including the overflow decision. The rest of the normalizer remains outside that proof.
+
+`make diff-query-transform` separately compares Enterprise REST transforms in both profiles. The 26 response pairs in `pipeline_transform_known_differences.json` cover the reference's unsupported union child limit, unresolved language override and missing strict profile observations for sample and trim. Both response digests must match and every pin must be exercised.
+
+The lexical probes compare both token lists with the reference analyzer and upper/lower conversions with Rust strings. Unicode 17.0.0 WordBreakTest and NormalizationTest supply inputs to the analyzer, not assertions of full Unicode conformance. CPython zoneinfo reads the bundled 2026f bytes for local extraction and truncation. The test includes winter and summer instants for each supported zone. It does not exhaust transitions. External fixtures are SHA-256 pinned and cached under `build/query-data`.
+
+The default seed is 42 with 200 rounds. To replay another sample, run `python3 test/conformance/query_inputs.py 7 500 > build/query.jsonl` and pass `QUERY_FUZZ_INPUT=build/query.jsonl` to the target. Each pin in `test/conformance/query_known_differences.json` uses the SHA-256 of the input and both results as its key and requires a reason and exact occurrence count. New and stale differences fail the target.
 
 ### CLI command output
 

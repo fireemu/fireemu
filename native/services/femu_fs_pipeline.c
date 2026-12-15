@@ -6,6 +6,7 @@
 #ifdef FEMU_HAVE_ICU
 #include <unicode/ubrk.h>
 #include <unicode/ucal.h>
+#include "femu_calendar_zone.h"
 #include <unicode/ucasemap.h>
 #include <unicode/unorm2.h>
 #include <unicode/ustring.h>
@@ -207,20 +208,20 @@ static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_sl
   if (custom_gmt(zone)) return UNSUPPORTED;
   int start = week_start(unit);
 #ifdef FEMU_HAVE_ICU
-  UChar id[256], canonical[256];
-  UErrorCode status = U_ZERO_ERROR;
-  UBool system = false;
-  int32_t len = 0;
-  if (zone.len && zone.len < 256 && !is(zone, "Factory")) {
-    u_strFromUTF8(id, 256, &len, (const char *)zone.ptr, (int32_t)zone.len, &status);
-    ucal_getCanonicalTimeZoneID(id, len, canonical, 256, &system, &status);
-  }
-  if (!system || U_FAILURE(status))
+  char name[256] = {0};
+  if (zone.len && zone.len < sizeof(name) && !memchr(zone.ptr, 0, zone.len))
+    memcpy(name, zone.ptr, zone.len);
+  femu_fn_schedule_t rules = {0};
+  if (!femu_calendar_zone_open(name, &rules))
     return invalid(env, extract ? "timestamp_extract(...) given an invalid timezone" : "timestamp_trunc(...) given an invalid timezone");
-  UCalendar *cal = ucal_open(id, len, "en_US_POSIX", UCAL_GREGORIAN, &status);
+  /* ICU performs Gregorian arithmetic in UTC. Only the bundled TZif data
+   * determines which local date and time the instant represents. */
+  const UChar utc[] = {'U', 'T', 'C'};
+  UErrorCode status = U_ZERO_ERROR;
+  UCalendar *cal = ucal_open(utc, 3, "en_US_POSIX", UCAL_GREGORIAN, &status);
   if (U_FAILURE(status)) return INVALID;
   ucal_setGregorianChange(cal, -8640000000000000.0, &status);
-  ucal_setMillis(cal, (double)ts.seconds * 1000, &status);
+  ucal_setMillis(cal, (double)femu_calendar_local(&rules, ts.seconds) * 1000, &status);
   bool iso = is(unit, "isoweek") || is(unit, "isoyear");
   ucal_setAttribute(cal, UCAL_FIRST_DAY_OF_WEEK, iso ? UCAL_MONDAY : UCAL_SUNDAY);
   ucal_setAttribute(cal, UCAL_MINIMAL_DAYS_IN_FIRST_WEEK, iso ? 4 : 1);
@@ -278,30 +279,24 @@ static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_sl
         if (U_SUCCESS(status)) {
           /* Reject ambiguous (DST fall-back) or skipped (DST spring-forward) local wall times. */
           ucal_clear(cal);
-          ucal_setAttribute(cal, UCAL_REPEATED_WALL_TIME, UCAL_WALLTIME_FIRST);
           ucal_setDateTime(cal, ty, tm, td, th, tmin, tsec, &status);
-          double m_first = ucal_getMillis(cal, &status);
-          ucal_clear(cal);
-          ucal_setAttribute(cal, UCAL_REPEATED_WALL_TIME, UCAL_WALLTIME_LAST);
-          ucal_setDateTime(cal, ty, tm, td, th, tmin, tsec, &status);
-          double m_last = ucal_getMillis(cal, &status);
-          bool roundtrip = U_SUCCESS(status) && m_first == m_last;
-          if (roundtrip) {
-            ucal_setMillis(cal, m_first, &status);
-            roundtrip = U_SUCCESS(status) &&
-                        ucal_get(cal, UCAL_EXTENDED_YEAR, &status) == ty &&
-                        ucal_get(cal, UCAL_MONTH, &status) == tm &&
-                        ucal_get(cal, UCAL_DATE, &status) == td &&
-                        ucal_get(cal, UCAL_HOUR_OF_DAY, &status) == th &&
-                        ucal_get(cal, UCAL_MINUTE, &status) == tmin &&
-                        ucal_get(cal, UCAL_SECOND, &status) == tsec;
+          double millis = ucal_getMillis(cal, &status);
+          if (U_FAILURE(status) || !isfinite(millis)) {
+            ucal_close(cal);
+            return INVALID;
           }
-          if (U_SUCCESS(status) && !roundtrip) {
+          int64_t local = (int64_t)(millis / 1000.0);
+          int64_t seconds = femu_calendar_utc(&rules, local);
+          /* Reject gaps and folds as before. The earlier occurrence is
+           * ambiguous if the offset after the transition also maps here. */
+          int64_t later = seconds + 108000;
+          int64_t other = local - (femu_calendar_local(&rules, later) - later);
+          if (femu_calendar_local(&rules, seconds) != local ||
+              (seconds != other && femu_calendar_local(&rules, other) == local)) {
             ucal_close(cal);
             return UNSUPPORTED;
           }
-          double seconds = m_first / 1000.0;
-          if (seconds >= -62135596800.0 && seconds <= 253402300799.0) ts.seconds = (int64_t)seconds;
+          if (seconds >= -62135596800LL && seconds <= 253402300799LL) ts.seconds = seconds;
           else status = U_ILLEGAL_ARGUMENT_ERROR;
         }
       }
@@ -1748,23 +1743,45 @@ static Error tokenize(const Env *env, femu_slice_t input, bool query, Tokens *to
   if (!tokens->words) return OOM;
   UBreakIterator *it = ubrk_open(UBRK_WORD, "root", s, n, &status);
   if (U_FAILURE(status)) return INVALID;
-  int32_t start = ubrk_first(it);
-  for (int32_t end; (end = ubrk_next(it)) != UBRK_DONE; start = end) {
-    if (ubrk_getRuleStatus(it) < UBRK_WORD_NONE_LIMIT) continue;
-    int32_t begin = start;
-    for (int32_t i = start; i < end;) {
-      int32_t pos = i;
-      UChar32 c;
-      U16_NEXT(s, i, end, c);
-      if ((c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) ||
-          (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x323af)) {
-        if (pos > begin) tokens->words[tokens->count++] = femu_slice_from_bytes((const uint8_t *)(s + begin), (size_t)(pos - begin) * sizeof(UChar));
-        tokens->words[tokens->count++] = femu_slice_from_bytes((const uint8_t *)(s + pos), (size_t)(i - pos) * sizeof(UChar));
-        begin = i;
-      }
+  /* ICU tailors word boundaries using dictionaries. Undo dictionary breaks
+   * inside ALetter/Katakana runs and split alphabetic Other scalars (e.g.
+   * Hiragana) per UAX #29. Extend and Format preserve the preceding class. */
+  int32_t start = ubrk_first(it), boundary = ubrk_next(it);
+  int previous = -1;
+  bool word = false, other_letter = false;
+  for (int32_t i = 0; i < n;) {
+    int32_t pos = i;
+    UChar32 c;
+    U16_NEXT(s, i, n, c);
+    int cls = u_getIntPropertyValue(c, UCHAR_WORD_BREAK);
+    bool ignored = cls == U_WB_EXTEND || cls == U_WB_FORMAT || cls == U_WB_ZWJ;
+    bool alphabetic = u_hasBinaryProperty(c, UCHAR_ALPHABETIC);
+    bool single = cls == U_WB_OTHER && alphabetic;
+    bool split = pos == boundary;
+    if (split) boundary = ubrk_next(it);
+    if (ignored && previous != U_WB_CR && previous != U_WB_LF && previous != U_WB_NEWLINE) split = false;
+    if (!ignored) {
+      if (cls == previous && (cls == U_WB_ALETTER || cls == U_WB_KATAKANA)) split = false;
+      if (single || other_letter) split = true;
+      previous = cls;
+      other_letter = single;
     }
-    if (end > begin) tokens->words[tokens->count++] = femu_slice_from_bytes((const uint8_t *)(s + begin), (size_t)(end - begin) * sizeof(UChar));
+    bool ideograph = (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) ||
+                     (c >= 0xf900 && c <= 0xfaff) || (c >= 0x20000 && c <= 0x323af);
+    if (split || ideograph) {
+      if (word && start < pos) tokens->words[tokens->count++] = femu_slice_from_bytes((const uint8_t *)(s + start), (size_t)(pos - start) * sizeof(UChar));
+      start = pos;
+      word = false;
+    }
+    word |= alphabetic || (U_GET_GC_MASK(c) & U_GC_N_MASK);
+    if (ideograph) {
+      /* The lexical analyzer splits ideographs after selecting the word.
+       * Any following combining marks form a separate token. */
+      tokens->words[tokens->count++] = femu_slice_from_bytes((const uint8_t *)(s + pos), (size_t)(i - pos) * sizeof(UChar));
+      start = i;
+    }
   }
+  if (word && start < n) tokens->words[tokens->count++] = femu_slice_from_bytes((const uint8_t *)(s + start), (size_t)(n - start) * sizeof(UChar));
   ubrk_close(it);
   return FEMU_SVC_OK;
 #else
