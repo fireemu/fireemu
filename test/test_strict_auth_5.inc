@@ -1773,8 +1773,7 @@ static bool sa5_not_found(sac_env_t *e, uint16_t st) {
    (`management_answer` 3277-3380: the project by number, `responseType` with its true members, a false `enabled`
    left out, an empty list `{}`, a configuration missing from the addressed scope CONFIGURATION_NOT_FOUND;
    `strict_oidc_create_refusal` 8040-8110; recording atb/tenant/providers). A tenant's configurations are its own:
-   another tenant and the project neither see nor delete them. Only the owner's credential reaches them. The
-   emulator profile does not serve the route (unchanged). */
+   another tenant and the project neither see nor delete them. Only the owner's credential reaches them. */
 static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_provider_configs(void) {
   for (int profile = SAC_STRICT; profile <= SAC_EXACT; profile++) {
     sac_env_t e;
@@ -1892,26 +1891,13 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_provider_configs(void) {
           sac_has(&e, "\"clientSecret\":\"s2\""));
     sac_close(&e);
   }
-  /* The emulator profile does not serve them: the service leaves the request to the server's fallback, or refuses
-     it. */
   sac_env_t e;
   sac_open(&e, SAC_EMULATOR);
-  static const char *const kMethods[] = {"POST", "GET"};
-  for (size_t i = 0U; i < 2U; i++) {
-    femu_http1_req_t req;
-    memset(&req, 0, sizeof(req));
-    req.method = femu_slice_from_cstr(kMethods[i]);
-    req.path_raw = femu_slice_from_cstr(sa5_idp_path(&e, NULL, NULL));
-    req.query_raw = femu_slice_from_cstr("oauthIdpConfigId=oidc.atb-a");
-    req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
-    req.header_count = 1U;
-    req.body = femu_slice_from_cstr(kSa5Oidc);
-    uint16_t st = 500U;
-    const char *rsn = NULL, *ct = NULL;
-    bool answered = femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &rsn, &ct,
-                                                 e.c.xh, &e.c.xhc, &e.c.body);
-    CHECK(!answered || st != 200U);
-  }
+  const char *path = sa5_idp_path(&e, NULL, NULL);
+  CHECK(sac_owner(&e, "GET", path, "", "") == 200U && sac_body_is(&e, "{\"oauthIdpConfigs\":[]}"));
+  CHECK(sac_owner(&e, "POST", path, "oauthIdpConfigId=oidc.atb-a", kSa5Oidc) == 200U);
+  CHECK(sac_has(&e, "\"code\":false") && sac_has(&e, "\"token\":false"));
+  CHECK(sac_owner(&e, "GET", path, "", "") == 200U && sac_has(&e, "projects/p1/oauthIdpConfigs/oidc.atb-a"));
   sac_close(&e);
 }
 
@@ -2273,8 +2259,7 @@ static const char *sa5_didp_path(sac_env_t *e, const char *tenant, const char *i
    record-oidc `provider-config/default-supported`): the list of the IdPs one may name; an empty list `{}`; the project
    by number; a false `enabled` left out; a deleted one CONFIGURATION_NOT_FOUND. The `admin/` prefix of the Admin
    SDK's paths reaches the OIDC collection too. A tenant's are its own; only the owner's credential reaches them; bad
-   IDs, members of the wrong type, control characters and unknown mask paths are refused and write nothing. The
-   emulator profile does not serve the routes. */
+   IDs, members of the wrong type, control characters and unknown mask paths are refused and write nothing. */
 static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_configs(void) {
   static const char kWant[] = "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/facebook.com\",\"clientId\":\"fireemu-client\","
                               "\"clientSecret\":\"fireemu-secret\"}";
@@ -2359,22 +2344,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_configs(void) {
           sac_body_is(&e, "{}"));
     sac_close(&e);
   }
-  /* The emulator profile does not serve them. */
   sac_env_t e;
   sat_open(&e, SAC_EMULATOR);
-  femu_http1_req_t req;
-  memset(&req, 0, sizeof(req));
-  req.method = femu_slice_from_cstr("POST");
-  req.path_raw = femu_slice_from_cstr(sa5_didp_path(&e, NULL, NULL));
-  req.query_raw = femu_slice_from_cstr("idpId=facebook.com");
-  req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
-  req.header_count = 1U;
-  req.body = femu_slice_from_cstr(kBody);
-  uint16_t st = 500U;
-  const char *rsn = NULL, *ct = NULL;
-  bool answered = femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &e.arena, &st, &rsn, &ct, e.c.xh,
-                                               &e.c.xhc, &e.c.body);
-  CHECK(!answered || st != 200U);
+  CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=facebook.com", kBody) == 200U);
+  CHECK(sac_has(&e, "projects/p1/defaultSupportedIdpConfigs/facebook.com") && sac_has(&e, "\"enabled\":false"));
   sac_close(&e);
 }
 

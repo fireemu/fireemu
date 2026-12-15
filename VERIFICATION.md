@@ -482,6 +482,12 @@ The strict owner route checks the requested project against the Auth store selec
 
 `SamlTenantSnapshot` models restoration of two tenant namespaces. The model restores captured membership, keeps current provider records and their creation order for tenants present before and after restoration, and starts a recreated tenant with an empty provider collection. Its negative configurations check rollback to old settings and partial publication on failure. The runtime tests exercise both named and daemon restore, including account recovery and the named snapshot byte count. Named captures exclude tenant SAML keys from the retained tree. The daemon captures a private CoW view, and its restore purges older SAML rows before applying the current configuration. Transfer visits the registry keys and each corresponding SAML range and sequence key. It relies on the existing tenant lifecycle maintaining that every flattened tenant record belongs to a registered tenant.
 
+## Emulator provider management
+
+The emulator uses the existing Auth configuration stores for OIDC, inbound SAML and default providers. The owner check precedes tenant lookup. Named snapshots omit the three tenant provider ranges and their sequence keys. Restore carries forward live rows for retained tenants. The existing native limits on configuration counts, text and certificate sizes still apply.
+
+`AuthProviderConfigsEmulator` checks presence and enabled state for one ID per collection in a project and a seeded tenant. It models reset with no provider seeds and treats restore as preserving live settings. The PICT-driven `auth_provider_configs_emulator.py` compares HTTP responses, pagination, snapshot restore, reset and account artifact round trips with Rust v0.79.4. The routing, profile-specific JSON conversion and transfer of prefixed tree ranges are trusted C integration code. TLC does not verify their implementation.
+
 ## Strict OIDC sign-in attributes
 
 The signed OIDC route projects the verified assertion's nonstandard top-level claims into the issued ID token's `firebase.sign_in_attributes`. Existing session cookie issuance copies the verified ID token's Firebase claim object.

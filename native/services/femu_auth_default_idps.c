@@ -4,8 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Default identity provider configurations of Identity Platform (Admin v2, `defaultSupportedIdpConfigs`), under the
- * strict profile (reference identity_toolkit.rs `default_idp_config_management` 8107-8170, `valid_idp_id` 8224,
+/* Default identity provider configurations of Identity Platform (Admin v2, `defaultSupportedIdpConfigs`) (reference identity_toolkit.rs `default_idp_config_management` 8107-8170, `valid_idp_id` 8224,
  * `parse_default_idp` 8232, `apple_sign_in_config` 8242, `patch_default_idp` 8250, `default_idp_json` 8270,
  * `supported_idps` 4175; production's answers in AUTH-FEDERATION record-oidc `provider-config/default-supported`):
  *
@@ -126,9 +125,10 @@ static void didp_put(femu_sbuf_t *b, const didp_t *c, bool stored) {
 static void didp_put_answer(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t project, const didp_t *c) {
   (void)femu_sbuf_put_byte(b, '{');
   auth_idp_put_name(svc, b, project, AUTH_IDP_DEFAULT, c->id);
-  bool any = c->enabled || c->has_client_id || c->has_client_secret || c->apple.len > 0U;
+  bool emulator = svc->profile.kind == FEMU_PROFILE_EMULATOR;
+  bool any = emulator || c->enabled || c->has_client_id || c->has_client_secret || c->apple.len > 0U;
   if (any) (void)femu_sbuf_put_byte(b, ',');
-  didp_put(b, c, false);
+  didp_put(b, c, emulator);
   (void)femu_sbuf_put_byte(b, '}');
 }
 
@@ -304,7 +304,7 @@ static bool didp_list(const femu_services_t *svc,
     for (size_t i = 0U; i < l.count && at == l.count; i++) {
       if (femu_slice_eq(l.items[i].id, token)) at = i;
     }
-    if (at == l.count) return auth_idp_reply_v2(arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+    if (at == l.count) return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
     start = at + 1U;
   }
   size_t page = auth_idp_page_size(qp);
@@ -313,7 +313,7 @@ static bool didp_list(const femu_services_t *svc,
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 256U + shown * 256U);
   (void)femu_sbuf_put_byte(&b, '{');
-  if (shown > 0U) {
+  if (shown > 0U || svc->profile.kind == FEMU_PROFILE_EMULATOR) {
     (void)femu_sbuf_puts(&b, "\"defaultSupportedIdpConfigs\":[");
     for (size_t i = 0U; i < shown; i++) {
       if (i > 0U) (void)femu_sbuf_put_byte(&b, ',');
@@ -367,26 +367,26 @@ static bool didp_create(femu_services_t *svc,
                         const char **out_content_type,
                         femu_slice_t *out_body) {
   femu_slice_t id;
-  if (!femu_svc_get_qparam(qp, "idpId", &id) || !didp_valid_id(id)) return auth_idp_reply_v2(arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+  if (!femu_svc_get_qparam(qp, "idpId", &id) || !didp_valid_id(id)) return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
   femu_json_val_t body;
   if (femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT) {
-    return auth_idp_reply_v2(arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+    return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
   }
   didp_t c;
   memset(&c, 0, sizeof(c));
   c.id = id;
   if (!didp_bool(&body, "enabled", &c.enabled) || !didp_string(&body, "clientId", &c.has_client_id, &c.client_id) ||
       !didp_string(&body, "clientSecret", &c.has_client_secret, &c.client_secret) || !didp_apple(&body, arena, &c.apple)) {
-    return auth_idp_reply_v2(arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+    return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
   }
   didp_t existing;
   bool found = false;
   uint64_t seq = 0U;
   if (!didp_load(svc, id, arena, &found, &seq, &existing)) return auth_reply_oom(arena, AUTH_OUT);
-  if (found) return auth_idp_reply_v2(arena, 409U, "ALREADY_EXISTS", AUTH_OUT);
+  if (found) return auth_idp_reply_error(svc, arena, 409U, "ALREADY_EXISTS", AUTH_OUT);
   didp_list_t l;
   if (!didp_list_all(svc, arena, &l)) return auth_reply_oom(arena, AUTH_OUT);
-  if (l.count >= AUTH_DIDP_MAX_CONFIGS) return auth_idp_reply_v2(arena, 400U, "QUOTA_EXCEEDED : too many provider configurations", AUTH_OUT);
+  if (l.count >= AUTH_DIDP_MAX_CONFIGS) return auth_idp_reply_error(svc, arena, 400U, "QUOTA_EXCEEDED : too many provider configurations", AUTH_OUT);
   if (!didp_store(svc, &c, didp_next_seq(svc), true, arena)) return auth_reply_oom(arena, AUTH_OUT);
   return didp_reply(svc, project, &c, arena, AUTH_OUT);
 }
@@ -405,12 +405,12 @@ bool auth_default_idp_handle(femu_services_t *svc,
   if (!has_id) {
     return didp_is(req->method, "POST") ? didp_create(svc, project, req, qp, arena, AUTH_OUT) : didp_list(svc, project, qp, arena, AUTH_OUT);
   }
-  if (!didp_valid_id(id)) return auth_idp_reply_v2(arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+  if (!didp_valid_id(id)) return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
   didp_t c;
   bool found = false;
   uint64_t seq = 0U;
   if (!didp_load(svc, id, arena, &found, &seq, &c)) return auth_reply_oom(arena, AUTH_OUT);
-  if (!found) return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
+  if (!found) return auth_idp_reply_error(svc, arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
   if (didp_is(req->method, "GET")) return didp_reply(svc, project, &c, arena, AUTH_OUT);
   if (didp_is(req->method, "DELETE")) {
     femu_slice_t key = didp_key(arena, id);
@@ -430,11 +430,11 @@ bool auth_default_idp_handle(femu_services_t *svc,
   }
   femu_json_val_t body;
   if (femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT) {
-    return auth_idp_reply_v2(arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+    return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
   }
   femu_slice_t mask = femu_slice_from_bytes(NULL, 0U);
   (void)femu_svc_get_qparam(qp, "updateMask", &mask);
-  if (!didp_patch(&body, mask, arena, &c)) return auth_idp_reply_v2(arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+  if (!didp_patch(&body, mask, arena, &c)) return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
   if (!didp_store(svc, &c, seq, false, arena)) return auth_reply_oom(arena, AUTH_OUT);
   return didp_reply(svc, project, &c, arena, AUTH_OUT);
 }

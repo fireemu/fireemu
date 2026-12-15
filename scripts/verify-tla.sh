@@ -827,6 +827,7 @@ schedule_tlc AuthProviderDisplayTypes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthProviderDisplayTypes accept-invalid RowsAgree
 schedule_tlc AuthSignupDisplay "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthSignupDisplay skip-display DisplayWins
+schedule_tlc AuthProviderConfigsEmulator "$TLC_WORKERS_LIGHT"
 schedule_tlc AuthProviderDisplay "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthProviderDisplay drop-empty DisplayAgrees
 schedule_tlc AuthBatchPrimaryPhones "$TLC_WORKERS_LIGHT"
