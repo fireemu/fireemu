@@ -460,13 +460,14 @@ def parse_diff_reload_supervisor(text: str):
         "Enterprise text identifiers": ": 12 PICT rows, 0 differences",
         "Stable reload": ": 6 PICT rows and 5 search results, 0 differences",
         "Reload supervisor": ": 12 checks, 0 differences",
+        "TTL reload": ": 29 cases, 2 known differences, 0 unexpected",
     }
     lines = text.splitlines()
     for prefix, suffix in summaries.items():
         if [line for line in lines if line.startswith(prefix)] != [prefix + suffix]:
             return None, None, None, f"expected exactly one valid {prefix} summary"
     # Count diagnostic comparisons as inputs. FIFO is a native-only prerequisite.
-    return 3 + 13 + 12 + 6 + 5 + 12, 0, 3, ""
+    return 3 + 13 + 12 + 6 + 5 + 12 + 29, 0, 3 + 2, ""
 
 
 def parse_diff_google_json(text: str):

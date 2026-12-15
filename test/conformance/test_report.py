@@ -23,6 +23,7 @@ Search notes: 13 PICT rows, 0 differences
 Enterprise text identifiers: 12 PICT rows, 0 differences
 Stable reload: 6 PICT rows and 5 search results, 0 differences
 Reload supervisor: 12 checks, 0 differences
+TTL reload: 29 cases, 2 known differences, 0 unexpected
 """
 RTDB = "strict: 26 RTDB comparisons, 0 differences\nemulator: 28 RTDB comparisons, 0 differences\n"
 RE2 = """re2 partial: 16 rows, 0 failures
@@ -65,7 +66,7 @@ RTDB counted expressions: 5 table rows and 5 seeded cases matched
 class ParserTests(unittest.TestCase):
     def test_reload(self):
         parse = report.parse_diff_reload_supervisor
-        self.assertEqual(parse(RELOAD)[:3], (51, 0, 3))
+        self.assertEqual(parse(RELOAD)[:3], (80, 0, 5))
         for line in RELOAD.splitlines(True):
             with self.subTest(line=line):
                 self.assertIsNone(parse(RELOAD.replace(line, ""))[0])
@@ -73,7 +74,7 @@ class ParserTests(unittest.TestCase):
                 wrong = line.replace("0 ", "1 ").replace("passed", "failed")
                 self.assertIsNone(parse(RELOAD + wrong)[0])
                 self.assertIsNone(parse(RELOAD.replace(line, wrong))[0])
-        for count in ("3 known", "13 PICT", "12 PICT", "6 PICT", "5 search", "12 checks"):
+        for count in ("3 known", "13 PICT", "12 PICT", "6 PICT", "5 search", "12 checks", "29 cases", "2 known"):
             self.assertIsNone(parse(RELOAD.replace(count, "99"))[0])
 
     def test_optimized_reload_comparison(self):
@@ -88,6 +89,26 @@ try:
 except AssertionError:
     sys.exit(0)
 sys.exit("Optimized Python skipped the mismatch")
+"""
+        subprocess.run([sys.executable, "-B", "-c", program], cwd=script.parents[1], check=True,
+                       env=dict(os.environ, PYTHONPATH=str(driver), PYTHONOPTIMIZE="1"))
+
+    def test_optimized_ttl_comparison(self):
+        driver = script.parents[1] / "test/differential"
+        program = """
+import sys
+import reload_supervisor as reload
+import ttl_cases
+sys.argv = ["driver", "native", "reference"]
+reload.ttl_reload = lambda binary, document: binary.encode()
+for probe in (reload.check_ttl_reload,
+              lambda: ttl_cases.compare("control", b"wrong", b"reference", "startup"),
+              lambda: ttl_cases.check(False, "x")):
+    try:
+        probe()
+    except AssertionError:
+        continue
+    sys.exit("Optimized Python skipped a TTL mismatch")
 """
         subprocess.run([sys.executable, "-B", "-c", program], cwd=script.parents[1], check=True,
                        env=dict(os.environ, PYTHONPATH=str(driver), PYTHONOPTIMIZE="1"))

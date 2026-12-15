@@ -1,0 +1,13 @@
+Fault	Phase	Prefix
+name	startup	none
+name	startup	valid
+name	reload	none
+name	reload	valid
+conflict	startup	none
+conflict	startup	valid
+conflict	reload	none
+conflict	reload	valid
+limit	startup	none
+limit	startup	valid
+limit	reload	none
+limit	reload	valid

@@ -362,16 +362,23 @@ def auth_exit_export(binary):
         assert user_file.read_text() == "preserved"
 
 
-def invalid_ttl_config(binary):
+def invalid_ttl_config(binaries):
+    import ttl_cases
+
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
-        (root / "settings.json").write_text('{"schemaVersion":1,"firestore":{"indexFile":"indexes.json"}}')
-        (root / "indexes.json").write_text(json.dumps({"indexes": [], "fieldOverrides": [
-            {"collectionGroup": "items", "fieldPath": "__name__", "ttl": True, "indexes": []}]}))
-        result = subprocess.run([binary, "up", "--project", PROJECT, "--config", "settings.json", "--only", "firestore",
-                                 "--owner-stdin", "--firestore-port", "0", "--hub-port", "0"], cwd=root,
-                                input=b"", capture_output=True, timeout=10)
-        assert result.returncode == 2 and b"invalid or conflicting TTL policy" in result.stderr, result
+        (root / "settings.json").write_text('{"schemaVersion":1,"profile":"emulator","productionExact":false,"firestore":{"indexFile":"indexes.json"}}')
+        rows = list(ttl_cases.cases("startup"))
+        known = 0
+        for fault, document in rows:
+            (root / "indexes.json").write_text(document)
+            results = [subprocess.run([binary, "up", "--project", PROJECT, "--config", "settings.json", "--only", "firestore",
+                                       "--owner-stdin", "--firestore-port", "0", "--hub-port", "0"], cwd=root,
+                                      input=b"", capture_output=True, timeout=10) for binary in binaries]
+            native, reference = results
+            ttl_cases.check(native.returncode == reference.returncode == 1, (fault, native, reference))
+            known += ttl_cases.compare(fault, native.stderr, reference.stderr, "startup")
+        print(f"TTL startup: {len(rows)} cases, {known} known differences, 0 unexpected")
 
 
 def main():
@@ -380,7 +387,7 @@ def main():
     auth_exit_export(binaries[0])
     shared_export_parent(binaries[0])
     exercise(binaries[0], False, "strict-bucket", "0", "absent", 0)
-    invalid_ttl_config(binaries[0])
+    invalid_ttl_config(binaries)
     with TABLE.open() as table:
         cases = list(csv.reader(table, delimiter="\t"))[1:]
     for mode, ui, origin in cases + [(name, "0", "absent") for name in ("daemon", "functions", "export", "suite", "stale", "replace", "corrupt", "empty", "live")]:

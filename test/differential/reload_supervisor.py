@@ -18,7 +18,7 @@ PATH = DOCS + "/items/missing"
 
 
 @contextmanager
-def server(binary, mode, indexes=False, initial=None, profile=None):
+def server(binary, mode, indexes=False, initial=None, profile=None, edition="enterprise"):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         rules, config, ready = (root / name for name in ("firestore.rules", "config.json", "ready"))
@@ -27,7 +27,7 @@ def server(binary, mode, indexes=False, initial=None, profile=None):
         catalog = root / "indexes.json"
         if indexes:
             catalog.write_text(initial or definition("title"))
-            settings["firestore"] = {"edition": "enterprise", "apiMode": "native", "indexFile": str(catalog)}
+            settings["firestore"] = {"edition": edition, "apiMode": "native", "indexFile": str(catalog)}
         if profile:
             firebase = root / "firebase.json"
             firebase.write_text(json.dumps({"firestore": {"indexes": "indexes.json"}}))
@@ -301,7 +301,55 @@ def startup_diagnostics():
     print(f"Startup diagnostics: {len(cases)} known differences, 0 unexpected")
 
 
+def ttl_reload(binary, document):
+    from ttl_cases import check
+    initial = {"indexes": [{"collectionGroup": "items", "queryScope": "COLLECTION",
+                            "fields": [{"fieldPath": f, "order": "ASCENDING"} for f in ("title", "summary")]}],
+               "fieldOverrides": [{"collectionGroup": "items", "fieldPath": "expires", "ttl": True, "indexes": []}]}
+    with server(binary, "info", True, json.dumps(initial), "emulator", "standard") as (port, catalog, child):
+        check(port, child.stderr.read())
+        groups = DOCS.removesuffix("/documents") + "/collectionGroups/"
+
+        def read(suffix):
+            code, _, body = h1_request(port, "GET", groups + suffix, [("Authorization", "Bearer owner")])
+            check(code == 200, (suffix, code, body))
+            return json.loads(body)
+
+        def snapshot():
+            indexes = read("items/indexes")["indexes"]
+            field = read("items/fields/expires")
+            check(indexes and field["ttlConfig"]["state"] == "ACTIVE", (indexes, field))
+            # A refused file must not install the valid TTL rows that precede the faulty one.
+            check("ttlConfig" not in read("first/fields/expire"), "partial TTL install")
+            return indexes, field
+
+        before = snapshot()
+        child.stderr.read()
+        catalog.write_text(document)
+        deadline = time.monotonic() + 6
+        data = b""
+        while b"\n" not in data and time.monotonic() < deadline:
+            time.sleep(0.03)
+            data += child.stderr.read() or b""
+        check(data.startswith(b"warning: Firestore index reload failed; keeping the last-known-good indexes: "), data)
+        check(snapshot() == before, "indexes or TTL changed after a refused reload")
+        check(child.poll() is None, "server exited")
+        return data.replace(os.fsencode(catalog), b"indexes.json")
+
+
+def check_ttl_reload():
+    import ttl_cases
+    rows = list(ttl_cases.cases("reload"))
+    known = 0
+    for fault, document in rows:
+        native = ttl_reload(sys.argv[1], document)
+        reference = ttl_reload(sys.argv[2], document)
+        known += ttl_cases.compare(fault, native, reference, "reload")
+    print(f"TTL reload: {len(rows)} cases, {known} known differences, 0 unexpected")
+
+
 if __name__ == "__main__":
+    check_ttl_reload()
     startup_diagnostics()
     fifo(sys.argv[1])
     print("FIFO startup rejection, reload response and recovery passed")

@@ -4065,6 +4065,49 @@ static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t pat
   return true;
 }
 
+static const char *fsa_cfg_group_error(femu_slice_t group, char reason[128]) {
+  if (group.len && group.len <= FEMU_MAX_ID_UTF8_BYTES && memchr(group.ptr, '/', group.len)) return "identifier contains '/'";
+  return femu_fs_identifier_problem(group, reason);
+}
+
+/* All override keys, types and index modes have been checked before the TTL pass. */
+static bool fsa_cfg_ttl(const femu_json_val_t *list, const char *file, femu_arena_t *arena,
+                        femu_fs_ttl_catalog_t *policies, char *err, size_t cap) {
+  for (size_t i = 0; i < list->u.array_val.count; ++i) {
+    const femu_json_val_t *ov = &list->u.array_val.items[i];
+    const femu_json_val_t *ttl = femu_json_object_get(ov, femu_slice_from_cstr("ttl"));
+    if (!ttl || !ttl->u.bool_val) continue;
+    femu_slice_t group = femu_json_object_get(ov, femu_slice_from_cstr("collectionGroup"))->u.str_val;
+    femu_slice_t path = femu_json_object_get(ov, femu_slice_from_cstr("fieldPath"))->u.str_val;
+    if (fsa_eq("*", path))
+      return fsa_cfg_fail(err, cap, "%s: the wildcard field cannot carry a TTL policy (collection group %.*s)",
+                          file, (int)group.len, (const char *)group.ptr);
+    char reason[128] = {0};
+    femu_slice_t field;
+    const char *problem = fsa_cfg_group_error(group, reason);
+    if (!problem) {
+      if (!femu_services_config_field_path(path, arena, &field, reason, sizeof(reason))) problem = reason;
+      else if (fsa_eq("__name__", field)) problem = "__name__ is the document name and can never hold a timestamp";
+      else if (!fsa_ttl_set(policies, group, field, "", true)) {
+        for (size_t j = 0; j < policies->count; ++j) {
+          if (fsa_eq(policies->fields[j].group, group))
+            return fsa_cfg_fail(err, cap, "%s: fieldOverride %.*s.%.*s: collection group %s already has a TTL policy on field %s; a collection group may have at most one TTL field",
+                                file, (int)group.len, (const char *)group.ptr, (int)path.len, (const char *)path.ptr,
+                                policies->fields[j].group, policies->fields[j].field);
+        }
+        if (policies->count != FEMU_FS_MAX_TTL_FIELDS_PER_DATABASE) return fsa_cfg_fail(err, cap, "out of memory");
+        snprintf(reason, sizeof(reason), "this database already has %u TTL policies, which is the local maximum",
+                 (unsigned)FEMU_FS_MAX_TTL_FIELDS_PER_DATABASE);
+        problem = reason;
+      }
+    }
+    if (problem)
+      return fsa_cfg_fail(err, cap, "%s: fieldOverride %.*s.%.*s: %s", file, (int)group.len, (const char *)group.ptr,
+                          (int)path.len, (const char *)path.ptr, problem);
+  }
+  return true;
+}
+
 /* The `fieldOverrides` of an index file (`parse_field_overrides`; `deploy` under the strict profile): heap entries in
  * `*out`. */
 static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, bool deploy, femu_arena_t *arena,
@@ -4091,17 +4134,9 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, boo
     }
     const femu_json_val_t *ttl = femu_json_object_get(ov, femu_slice_from_cstr("ttl"));
     if (ttl != NULL && ttl->kind != FEMU_JSON_BOOL) {
-      ok = fsa_cfg_fail(err, cap, "field override %.*s: ttl must be a boolean", (int)(path.len > 200U ? 200U : path.len),
+      ok = fsa_cfg_fail(err, cap, "field override %.*s: ttl must be a boolean", (int)path.len,
                         (const char *)path.ptr);
       break;
-    }
-    if (ttl && ttl->u.bool_val) {
-      femu_slice_t field;
-      if (!fsa_collection_id_ok(group) || fsa_eq("*", path) || !femu_services_canonical_field_path(path, arena, &field) ||
-          !fsa_ttl_set(policies, group, field, "", true)) {
-        ok = fsa_cfg_fail(err, cap, "%s: invalid or conflicting TTL policy", file);
-        break;
-      }
     }
     const femu_json_val_t *indexes = femu_json_object_get(ov, femu_slice_from_cstr("indexes"));
     fsa_ov_at_t at = {file, i, group};
@@ -4136,11 +4171,17 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, boo
       }
       if (ok && !dup) modes[nm++] = mode;
     }
-    if (ok && !fsa_collection_id_ok(group)) ok = fsa_cfg_fail(err, cap, "Invalid collection group id.");
     femu_slice_t canonical = femu_slice_from_cstr("");
-    bool wildcard = femu_slice_eq(path, femu_slice_from_cstr("*"));
-    if (ok && !wildcard && !femu_services_canonical_field_path(path, arena, &canonical)) {
-      ok = fsa_cfg_fail(err, cap, "Invalid field path: %.*s", (int)(path.len > 400U ? 400U : path.len), (const char *)path.ptr);
+    if (ok && ttl && ttl->u.bool_val) {
+      char reason[128] = {0};
+      const char *problem = fsa_cfg_group_error(group, reason);
+      if (problem) ok = fsa_cfg_fail(err, cap, "%s", problem);
+      else if (!fsa_eq("*", path) && !femu_services_config_field_path(path, arena, &canonical, reason, sizeof(reason)))
+        ok = fsa_cfg_fail(err, cap, "%s", reason);
+    } else if (ok) {
+      if (!fsa_collection_id_ok(group)) ok = fsa_cfg_fail(err, cap, "Invalid collection group id.");
+      else if (!fsa_eq("*", path) && !femu_services_canonical_field_path(path, arena, &canonical))
+        ok = fsa_cfg_fail(err, cap, "Invalid field path: %.*s", (int)(path.len > 400U ? 400U : path.len), (const char *)path.ptr);
     }
     if (!ok) {
       free(modes);
@@ -4153,6 +4194,7 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, boo
     m++;
     if (o[m - 1U].collection_group == NULL || o[m - 1U].field == NULL) ok = fsa_cfg_fail(err, cap, "out of memory");
   }
+  if (ok) ok = fsa_cfg_ttl(list, file, arena, policies, err, cap);
   if (!ok) {
     fsa_overrides_free(o, m);
     return false;
