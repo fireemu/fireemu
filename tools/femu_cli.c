@@ -1194,12 +1194,12 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
         o->config_discovered = true;
         data = NULL;
       }
-    } else ok = femu_config_parse(femu_slice_from_bytes(data, n), toml != NULL, name, &o->config,
+    } else ok = femu_config_parse(femu_slice_from_bytes(data, n), toml != NULL, toml ? "" : name, &o->config,
                                 print_config_note, (void *)(uintptr_t)name, err, sizeof err);
   }
   free(data);
   fclose(fp);
-  if (!ok) fprintf(stderr, "error: %s: %s\n", name, err);
+  if (!ok) femu_config_discovery_error(name, toml != NULL, err);
   else if (!firebase) *path = name;
   return ok;
 }

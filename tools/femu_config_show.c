@@ -1590,6 +1590,11 @@ static bool discover_inspection(inspect_options_t *o, char *parent, size_t cap) 
 
 static const char discovered_hint[] = " (this file was found by searching from the working directory, not named on the command line; pass --config or --firebase-json to choose the file, or --no-config-discovery to use none)";
 
+void femu_config_discovery_error(const char *name, bool toml, const char *message) {
+  const char *separator = toml && message[0] == ':' ? "" : ": ";
+  fprintf(stderr, "error: %s%s%s%s\n", name, separator, message, toml ? discovered_hint : "");
+}
+
 static bool inspect_read(const char *path, bool discovered, femu_arena_t *arena, femu_slice_t *text) {
   int fd = open(path, O_RDONLY | O_NONBLOCK);
   if (fd < 0) {
