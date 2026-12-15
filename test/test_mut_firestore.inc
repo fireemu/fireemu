@@ -1507,7 +1507,7 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_json_write_doubles(void) {
     femu_slice_t out;
     CHECK(femu_json_write(&v, &arena, &out) == FEMU_JSON_OK);
     if (!femu_slice_eq(out, femu_slice_from_cstr(kMfDoubles[i].out))) {
-      fprintf(stderr, "  femu_json_write %s: %.*s, want %s\n", kMfDoubles[i].in, (int)out.len, (const char *)out.ptr, kMfDoubles[i].out);
+      fprintf(stderr, "  femu_json_write mismatch at case %zu\n", i);
     }
     CHECK(femu_slice_eq(out, femu_slice_from_cstr(kMfDoubles[i].out)));
   }

@@ -121,6 +121,67 @@ static void test_channels_and_tokens(void) {
 }
 
 static void test_strict_helpers(void) {
+  char timestamp[40];
+  femu_ea_rfc3339(UINT64_MAX, timestamp);
+  assert(strcmp(timestamp, "2554-07-21T23:34:33.709551615Z") == 0);
+
+  femu_ea_strict_route_t route = {.kind = FEMU_EA_STRICT_ROUTE_PUBLISH};
+  memset(route.project, 'p', sizeof(route.project) - 1U);
+  memset(route.location, 'l', sizeof(route.location) - 1U);
+  memset(route.channel, 'c', sizeof(route.channel) - 1U);
+  femu_ea_strict_input_t input = {.route = &route, .body = (const uint8_t *)"{}", .body_len = 2U};
+  femu_ea_strict_world_t world = {.project = route.project};
+  femu_ea_strict_ctx_t ctx = {0};
+  femu_ea_strict_outcome_t result;
+  femu_ea_strict_evaluate(&input, &world, &ctx, &result);
+  assert(result.status == 400U && result.body && strstr(result.body, "No events provided."));
+  femu_ea_strict_outcome_free(&result);
+
+  /* A stored prefix must not match a longer publish target. */
+  char full[sizeof(route) + sizeof("projects//locations//channels/")];
+  int len = snprintf(full, sizeof(full), "projects/%s/locations/%s/channels/%s", route.project, route.location, route.channel);
+  assert(len >= (int)sizeof(result.channel) && (size_t)len < sizeof(full));
+  full[sizeof(result.channel) - 1U] = '\0';
+  world.channels = femu_ea_channel_store_create();
+  assert(world.channels && femu_ea_channels_declare(world.channels, full, 0U));
+  static const char event[] = "{\"events\":[{\"@type\":\"" FEMU_EA_CLOUD_EVENT_TYPE_URL "\",\"id\":\"one\"}]}";
+  input.body = (const uint8_t *)event;
+  input.body_len = sizeof(event) - 1U;
+  femu_ea_strict_evaluate(&input, &world, &ctx, &result);
+  assert(result.status == 404U);
+  femu_ea_strict_outcome_free(&result);
+
+  /* A page token must preserve the full ID of a declared channel. */
+  route.kind = FEMU_EA_STRICT_ROUTE_LIST_CHANNELS;
+  strcpy(route.location, "-");
+  input.query = "pageSize=1";
+  input.body = NULL;
+  input.body_len = 0U;
+  strcpy(route.project, "demo-p");
+  char name[256] = "projects/demo-p/locations/us-central1/channels/";
+  size_t prefix = strlen(name);
+  memset(name + prefix, 'x', 128U);
+  name[prefix + 128U] = '\0';
+  assert(femu_ea_channels_declare(world.channels, name, 2U));
+  assert(femu_ea_channels_declare(world.channels, "projects/demo-p/locations/us-central1/channels/last", 3U));
+  world.now_ns = 4U;
+  femu_ea_strict_evaluate(&input, &world, &ctx, &result);
+  assert(result.status == 200U && result.body);
+  const char *key = "\"nextPageToken\": \"";
+  const char *start = strstr(result.body, key);
+  assert(start);
+  start += strlen(key);
+  const char *end = strchr(start, '"');
+  char token[2048];
+  assert(end && (size_t)(end - start) < sizeof(token));
+  memcpy(token, start, (size_t)(end - start));
+  token[end - start] = '\0';
+  femu_ea_position_t position;
+  assert(femu_ea_position_parse(token, &position));
+  assert(strcmp(position.id, name + prefix) == 0);
+  femu_ea_strict_outcome_free(&result);
+  femu_ea_channel_store_destroy(world.channels);
+
   assert(femu_ea_varint_len(0) == 1U);
   assert(femu_ea_varint_len(127) == 1U);
   assert(femu_ea_varint_len(128) == 2U);

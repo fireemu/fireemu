@@ -2257,7 +2257,7 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_endpoint(void) {
     const char *why = NULL;
     bool ok = femu_ps_push_endpoint_parse(femu_slice_from_cstr(rows[i].value), &endpoint, &why);
     if (rows[i].host == NULL) {
-      if (ok || why == NULL || strcmp(why, rows[i].why) != 0) fprintf(stderr, "ps7 endpoint %s: %s\n", rows[i].value, why);
+      if (ok || why == NULL || strcmp(why, rows[i].why) != 0) fprintf(stderr, "ps7 endpoint %s: %s\n", rows[i].value, why ? why : "(null)");
       CHECK(!ok && why != NULL && strcmp(why, rows[i].why) == 0);
       continue;
     }

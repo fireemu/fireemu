@@ -493,7 +493,7 @@ static const char *sa4_with_part(sac_env_t *e, const char *token, size_t index, 
   if (with != NULL) {
     parts.part[index] = with;
   } else {
-    for (size_t i = index; i + 1U < parts.count; i++) parts.part[i] = parts.part[i + 1U];
+    memmove(parts.part + index, parts.part + index + 1U, (parts.count - index - 1U) * sizeof(parts.part[0]));
     parts.count--;
   }
   return sa4_join(e, &parts);

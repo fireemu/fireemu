@@ -23194,7 +23194,8 @@ bool femu_services_wc_listen_response(femu_slice_t pb, bool strict, femu_arena_t
     if (has_cause) {
       uint32_t cp = 0U; uint64_t code = 0U; femu_slice_t message = femu_slice_from_bytes(NULL, 0U);
       while (cp < cause.len) { grpc_pb_field_t f; if (!grpc_pb_next_field(cause, &cp, &f)) goto fail; if (f.number == 1U && f.wire_type == 0U) code = f.varint; else if (f.number == 2U && f.wire_type == 2U) message = f.bytes; }
-      if (comma) (void)sbuf_put_byte(&b, ','); (void)sbuf_puts(&b, "\"cause\":{\"code\":"); (void)wc_json_int(&b, (int32_t)code);
+      if (comma) (void)sbuf_put_byte(&b, ',');
+      (void)sbuf_puts(&b, "\"cause\":{\"code\":"); (void)wc_json_int(&b, (int32_t)code);
       (void)sbuf_puts(&b, ",\"message\":"); (void)sbuf_put_json_str(&b, message); (void)sbuf_put_byte(&b, '}'); comma = true;
     }
     if (token.len) { femu_slice_t encoded; if (femu_base64_std_encode(token, arena, &encoded) != FEMU_CRYPTO_OK) goto fail; if (comma) (void)sbuf_put_byte(&b, ','); (void)sbuf_puts(&b, "\"resumeToken\":"); (void)sbuf_put_json_str(&b, encoded); comma = true; }
@@ -23220,7 +23221,8 @@ bool femu_services_wc_listen_response(femu_slice_t pb, bool strict, femu_arena_t
       if (f.number == 1U && f.wire_type == 2U) doc = f.bytes;
       else if (f.number == 4U && f.wire_type == 2U) { time = f.bytes; has_time = true; }
       else if (f.number == (field.number == 4U ? 6U : 2U) && f.wire_type == 0U) {
-        if (count == 128U) goto fail; ids[count++] = (int32_t)f.varint;
+        if (count == 128U) goto fail;
+        ids[count++] = (int32_t)f.varint;
       }
     }
     if (!doc.len) goto fail;

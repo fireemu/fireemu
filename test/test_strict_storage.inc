@@ -232,7 +232,7 @@ static uint16_t ss_guard_call(sp_world_t *w, const char *method, const char *obj
 
 static uint16_t ss_guard_upload(sp_world_t *w, const char *name, const char *extra_query) {
   char query[256];
-  snprintf(query, sizeof(query), "uploadType=media&name=%s%s", name, extra_query);
+  CHECK((size_t)snprintf(query, sizeof(query), "uploadType=media&name=%s%s", name, extra_query) < sizeof(query));
   return ss_owner(w, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o", query, "application/octet-stream", "hello");
 }
 
@@ -593,7 +593,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage_id_token_bearer(void) {
   /* The Firebase dialect reads the same token as an end user's credential, not as this refusal (the reference asserts
      only the message: an RS256 token on a session that does not sign is its own 401, `unsupported token algorithm`). */
   char firebase[1024];
-  snprintf(firebase, sizeof(firebase), "Firebase %s", id_token + 7);
+  CHECK((size_t)snprintf(firebase, sizeof(firebase), "Firebase %s", id_token + 7) < sizeof(firebase));
   (void)sp_text(&e.w, "GET", "/v0/b/" SS_BUCKET "/o/a.txt", "", firebase, NULL, NULL);
   CHECK(!sp_body_has(&e.w, "Invalid Credentials"));
   ss_close(&e);

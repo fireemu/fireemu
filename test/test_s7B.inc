@@ -944,7 +944,7 @@ static size_t s7b_model(char names[][64], size_t count, const char *prefix, cons
     if (cut != NULL) {
       snprintf(e.key, sizeof(e.key), "%.*s", (int)(cut - name) + (int)dlen, name);
     } else {
-      snprintf(e.key, sizeof(e.key), "%s", name);
+      CHECK((size_t)snprintf(e.key, sizeof(e.key), "%s", name) < sizeof(e.key));
       e.is_item = true;
     }
     if (n > 0U && !e.is_item && !out[n - 1U].is_item && strcmp(out[n - 1U].key, e.key) == 0) continue;
@@ -1756,7 +1756,7 @@ static FEMU_TEST_NOINLINE void test_s7b_rules_list_concrete_marker_names(void) {
     snprintf(patterns[1], sizeof(patterns[1]), "/files/%s/{rest=**} { allow list: if true; }", owner);
     snprintf(patterns[2], sizeof(patterns[2]), "/files/{owner} { match /{rest=**} { allow list: if owner == '%s'; } }", owner);
     for (size_t p = 0U; p < 3U; p++) {
-      snprintf(rules, sizeof(rules), "rules_version = '2'; service firebase.storage { match /b/{bucket}/o { match %s } }", patterns[p]);
+      CHECK((size_t)snprintf(rules, sizeof(rules), "rules_version = '2'; service firebase.storage { match /b/{bucket}/o { match %s } }", patterns[p]) < sizeof(rules));
       s7b_rules_env(&x, true, rules);
       for (int d = 1; d >= 0; d--) {
         snprintf(prefix, sizeof(prefix), "files/%s/", owner);

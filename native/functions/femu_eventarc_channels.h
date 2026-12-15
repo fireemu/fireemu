@@ -42,7 +42,8 @@ typedef struct {
 typedef struct {
   char location[128];
   uint64_t project_number;
-  char id[128];
+  /* A declared channel ID can occupy the entire final segment of a stored name. */
+  char id[sizeof(((femu_ea_channel_view_t *)0)->name)];
   char uid[64];
 } femu_ea_position_t;
 

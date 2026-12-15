@@ -3015,7 +3015,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_canonical_order(voi
 /* runQuery on collection `col` with `where` (a JSON filter) as `bearer`. */
 static uint16_t sf4_query(sf_ctx_t *c, const char *bearer, const char *col, const char *where) {
   char body[1024];
-  snprintf(body, sizeof(body), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"%s\"}],\"where\":%s}}", col, where);
+  CHECK((size_t)snprintf(body, sizeof(body), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"%s\"}],\"where\":%s}}", col, where) < sizeof(body));
   femu_slice_t rb;
   return fsc_req(&c->svc, &c->arena, c->now, "POST", FSC_DOCS ":runQuery", "", bearer, body, &rb);
 }

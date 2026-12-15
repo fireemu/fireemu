@@ -406,7 +406,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_pwhash_bcrypt(void) {
       "",
   };
   for (size_t i = 0U; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
-    if (SA3_BC("password123", kBad[i])) fprintf(stderr, "bcrypt accepted %s\n", kBad[i]);
+    if (SA3_BC("password123", kBad[i])) fprintf(stderr, "bcrypt accepted invalid case %zu\n", i);
     CHECK(!SA3_BC("password123", kBad[i]));
   }
 #undef SA3_BC

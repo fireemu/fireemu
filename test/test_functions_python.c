@@ -39,8 +39,8 @@ void test_functions_python(void) {
   const char *base = getenv("TMPDIR");
   assert(snprintf(tmp, sizeof tmp, "%s/femu-python-XXXXXX", base && *base ? base : "/tmp") < PATH_MAX);
   assert(mkdtemp(tmp) && realpath(tmp, root));
-  snprintf(package, sizeof package, "%s/package.json", root);
-  snprintf(requirements, sizeof requirements, "%s/requirements.txt", root);
+  assert((size_t)snprintf(package, sizeof package, "%s/package.json", root) < sizeof package);
+  assert((size_t)snprintf(requirements, sizeof requirements, "%s/requirements.txt", root) < sizeof requirements);
   FILE *table = fopen("verification/pict/functions-python.tsv", "r");
   char row[128], runtime[24];
   assert(table && fgets(row, sizeof row, table));
@@ -115,8 +115,8 @@ void test_functions_python(void) {
   char error[4096], bin[PATH_MAX], script[PATH_MAX], link[PATH_MAX];
   assert(!femu_python_preflight(root, "python312", &env, error, sizeof error));
   assert(strstr(error, "python3.12 -m venv venv"));
-  snprintf(bin, sizeof bin, "%s/bin", env.venv);
-  snprintf(script, sizeof script, "%s/probe", root);
+  assert((size_t)snprintf(bin, sizeof bin, "%s/bin", env.venv) < sizeof bin);
+  assert((size_t)snprintf(script, sizeof script, "%s/probe", root) < sizeof script);
   strcpy(link, env.interpreter);
   assert(!mkdir(env.venv, 0700) && !mkdir(bin, 0700));
   assert(!symlink("../../probe", link));
@@ -132,7 +132,7 @@ void test_functions_python(void) {
   fixture_file(script, "#!/bin/sh\necho 3.11; echo missing >&2; : > probe.done; exit 1\n");
   assert(!chmod(script, 0700));
   char done[PATH_MAX];
-  snprintf(done, sizeof done, "%s/probe.done", root);
+  assert((size_t)snprintf(done, sizeof done, "%s/probe.done", root) < sizeof done);
   for (int declared = 1; declared >= 0; --declared) {
     probe_until_launched(root, declared ? "python312" : NULL, done, &env, error, sizeof error);
     assert(strstr(error, declared ? "runs Python 3.11" : "requirements.txt'? (missing)"));

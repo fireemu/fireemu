@@ -1285,7 +1285,7 @@ static uint16_t s2_put(s2_env_t *s, const char *target, const s2_hdr_t *headers,
 static bool s2_exists(s2_env_t *s, const char *encoded_object) {
   s2_answer_t saved = g_s2;
   char target[512];
-  (void)snprintf(target, sizeof(target), "/%s/%s", SS_BUCKET, encoded_object);
+  CHECK((size_t)snprintf(target, sizeof(target), "/%s/%s", SS_BUCKET, encoded_object) < sizeof(target));
   uint16_t status = s2_send(s, "GET", target, NULL, 0U);
   g_s2 = saved;
   return status == 200U;
