@@ -103,7 +103,8 @@ def storage_vectors():
                 if canonical != expected:
                     observed.append([i, label, 'canonical', hashlib.sha256(canonical).hexdigest()])
                 check((i, label, 'digest'), hashlib.sha256(canonical).hexdigest().encode(), sign.splitlines()[-1])
-    known = json.loads(Path(__file__).with_name('http_sig_known_differences.json').read_text())
+    # Entries with `http1` belong to http1_framing.py.
+    known = [k for k in json.loads(Path(__file__).with_name('http_sig_known_differences.json').read_text()) if 'difference' in k]
     if any(not entry['reason'].strip() for entry in known) or observed != [entry['difference'] for entry in known]:
         raise ValueError(f'Unexplained or stale V4 differences: {observed}')
     return len(known)

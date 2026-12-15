@@ -10,12 +10,14 @@ mod storage_form {
 
 #[path = "../../conformance-oracle/src/hosting_range.rs"]
 mod hosting_range;
+mod hyper_framing;
 use std::io::{self, Read};
 fn main() {
     let mut b = vec![];
     io::stdin().read_to_end(&mut b).unwrap();
     match std::env::args().nth(1).unwrap().as_str() {
         "v4" => v4(&b),
+        "http1-batch" => hyper_framing::batch(&b),
         "range" => {
             use hosting_range::RangeOutcome::*;
             let size = std::env::args().nth(2).unwrap().parse().unwrap();

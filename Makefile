@@ -1012,3 +1012,26 @@ diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-query-transform)
 diff-query-transform: build/femu_cli
 	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
 	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" --transform-only
+
+# RFC 9112 message framing and refusals: the product parser against hyper 1.11.0, httparse, llhttp 9.3.0 and an
+# RFC 9112 model, over the llhttp request corpus, PICT and named framing cases, and seeded mutations.
+.PHONY: conformance-http1-framing
+conformance: conformance-http1-framing
+conformance-http1-framing: build/conformance/http1_framing_driver
+	cargo build --locked --manifest-path tools/http-sig-oracle/Cargo.toml --target-dir build/http-sig -j4
+	pict-check verification/pict/http1-framing.pict verification/pict/http1-framing.seed.tsv verification/pict/http1-framing.tsv
+	python3 -B test/conformance/http1_framing.py
+
+build/conformance/http1_framing_driver: test/conformance/http1_framing_driver.c $(filter-out $(OBJ_ROOT)/cli/tools/%,$(CLI_OBJS))
+	mkdir -p build/conformance
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(filter %.o,$^) $(LDFLAGS) $(LDLIBS) -o $@
+# Bounded CBMC proofs for the RFC 9112 framing helpers of native/wire/femu_wire.c.
+HTTP1_FRAMING_PROOFS = proof_content_length:7 proof_content_length_limit:27 proof_transfer_codings:11 proof_quoted_string:8 proof_chunk_ext:8 proof_absolute_form:16
+.PHONY: verify-http1-framing
+verify-http1-framing:
+	mkdir -p build/conformance
+	$(CC) -std=c11 -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 -E -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/json -Inative/json/generated -Inative/wire -Inative/wire/generated -Inative/io verification/cbmc/verify_http1_framing.c > build/conformance/http1_framing.i
+	set -e; for proof in $(HTTP1_FRAMING_PROOFS); do \
+	  cbmc build/conformance/http1_framing.i --function $${proof%%:*} --bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check --div-by-zero-check --unwinding-assertions --unwind $${proof##*:} >build/conformance/http1_framing_$${proof%%:*}.log 2>&1 || { tail -40 build/conformance/http1_framing_$${proof%%:*}.log; exit 1; }; \
+	  echo "$${proof%%:*}: $$(tail -1 build/conformance/http1_framing_$${proof%%:*}.log)"; \
+	done

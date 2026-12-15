@@ -34,5 +34,311 @@
       "6835c0cd7e63f2e34becade43beee99335c68c1455488da5b320cf13dc0a0ed5"
     ],
     "reason": "google-cloud-storage 3.4.1 (googleapis/python-storage@5ee391db2b2a9ffe92113359333151803acea259, google/cloud/storage/blob.py:623-634 and _signing.py:609-627) puts the bucket in the virtual host and signs /test-object. The fixture URL, signed digest and RSA signature agree. Only expectedCanonicalRequest incorrectly repeats /test-bucket in the path."
+  },
+  {
+    "http1": "head-open",
+    "c": "incomplete",
+    "rust": "refuse",
+    "reason": "The head is not complete. httparse refuses an invalid prefix as soon as it sees it; the product judges the head once it has all of it (bounded by 32 KiB and the header read timeout). RFC 9112 leaves when to refuse to the recipient."
+  },
+  {
+    "http1": "host-missing",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "RFC 9112 section 3.2: a server MUST answer 400 to an HTTP/1.1 request without Host. hyper does not check and fireemu's Host guard admits a missing Host (Rust issue 2026-12-15-http1-framing-host-missing)."
+  },
+  {
+    "http1": "host-missing",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "RFC 9112 section 3.2 refuses the missing Host at the end of the head; hyper waits for the rest of the body first (same Rust issue as host-missing/accept)."
+  },
+  {
+    "http1": "bare-lf",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "RFC 9112 section 2.2: a recipient MAY take a bare LF as a line end. The product refuses it, as llhttp's strict mode does; httparse takes it."
+  },
+  {
+    "http1": "bare-lf",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "RFC 9112 section 2.2 lets a recipient take or refuse a bare LF, not wait on it. hyper refuses a bare LF after a chunk size or chunk data but waits forever on one in the trailer section (Rust issue 2026-12-15-http1-framing-chunk-lines); it also waits on a bare LF in an unfinished head, where the product refuses at once."
+  },
+  {
+    "http1": "cl-duplicate",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "RFC 9110 section 8.6: a recipient MAY take repeated identical Content-Length fields as one, or refuse them. The product refuses; hyper takes them."
+  },
+  {
+    "http1": "chunk-ext",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "RFC 9112 section 7.1.1 chunk-ext grammar (BWS \";\" BWS token [BWS \"=\" BWS token/quoted-string]). hyper skips extension bytes up to the CR without checking them and allows whitespace after the size (Rust issue 2026-12-15-http1-framing-chunk-lines)."
+  },
+  {
+    "http1": "chunk-ext",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "An invalid chunk extension the product refuses at once; hyper skips it and then waits for the rest of a body framed by the wrong size (same Rust issue as chunk-ext/accept)."
+  },
+  {
+    "http1": "te-chunked-twice",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "RFC 9112 section 7: chunked MUST NOT be applied more than once. hyper looks only at the last coding and decodes one layer, passing chunk framing on as content (Rust issue 2026-12-15-http1-framing-transfer-codings)."
+  },
+  {
+    "http1": "te-chunked-twice",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "As te-chunked-twice/accept, with the body cut short: the product refuses at the head, hyper waits for chunks."
+  },
+  {
+    "http1": "te-unknown-coding",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "RFC 9112 section 6.1: a server SHOULD answer 501 to a transfer coding it does not understand. The product refuses (400); hyper strips the chunked layer and hands the still gzip-coded bytes to the service as the body (Rust issue 2026-12-15-http1-framing-transfer-codings)."
+  },
+  {
+    "http1": "te-syntax",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "RFC 9112 section 7 transfer-coding grammar: `gzip;` is not a coding. hyper checks only the last element."
+  },
+  {
+    "http1": "te-and-cl",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "RFC 9112 section 6.1: a server MAY reject a request with both Transfer-Encoding and Content-Length (and MUST close the connection after responding if it does not). The product rejects it; hyper frames the body by Transfer-Encoding."
+  },
+  {
+    "http1": "te-and-cl",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "As te-and-cl/accept, with the chunked body cut short."
+  },
+  {
+    "http1": "list-empty-element",
+    "c": "accept",
+    "rust": "refuse",
+    "reason": "RFC 9110 section 5.6.1: a recipient MUST ignore empty list elements, so `chunked,` is `chunked`. hyper reads the element after the last comma, finds it empty and answers 400 (Rust issue 2026-12-15-http1-framing-transfer-codings)."
+  },
+  {
+    "http1": "list-empty-element",
+    "c": "incomplete",
+    "rust": "refuse",
+    "reason": "As list-empty-element/accept: the product takes `chunked,` and waits for the chunks; hyper refuses the head."
+  },
+  {
+    "http1": "limit-body",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "The comparison caps bodies at 16 MiB (the product's per-service limit); hyper has no cap and waits for the declared bytes."
+  },
+  {
+    "http1": "limit-fields",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "The product takes up to 64 field lines, hyper 100 (RFC 9112 leaves the limit to the server; 431)."
+  },
+  {
+    "http1": "limit-head",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "The product's head limit is 32 KiB, hyper's read buffer about 400 KiB (RFC 9112 leaves the limit to the server; 431)."
+  },
+  {
+    "http1": "limit-chunk-line",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "The product takes chunk-size lines up to 256 bytes, hyper up to 16 KiB of extensions in total."
+  },
+  {
+    "http1": "target-chars",
+    "c": "accept",
+    "rust": "refuse",
+    "reason": "RFC 9112 section 3.2: a server SHOULD answer 400 to a request-target with invalid characters. The product takes the visible ASCII the official Realtime Database emulator takes (curl examples send raw quotes); Rust takes them only on the Database listener (TargetEscaper) and refuses `<`, `>` and the backtick in a path and `\"`, `<` and `>` in a query elsewhere."
+  },
+  {
+    "http1": "target-chars",
+    "c": "accept",
+    "rust": "framing",
+    "reason": "A fragment in the request-target is invalid (RFC 9112 section 3.2.1). The product keeps `#...` in the target, as Rust's Database listener does after escaping it; hyper drops the fragment on the other listeners (C issue 2026-12-15-http1-target-fragment)."
+  },
+  {
+    "http1": "target-chars",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "The product refuses octets outside US-ASCII in the request-target as hyper does; here the request is refused for another reason the model records after the target (for example an unknown transfer coding)."
+  },
+  {
+    "http1": "authority-form",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "CONNECT with an authority-form target: no fireemu listener is a proxy, so the product refuses (RFC 9110 section 9.3.6 allows 405/501); hyper passes it to the service."
+  },
+  {
+    "http1": "asterisk-form-method",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "RFC 9112 section 3.2.4: the asterisk-form is only for OPTIONS; the product refuses it with other methods, hyper passes it on."
+  },
+  {
+    "http1": "target-form",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "A request-target in none of the four forms (RFC 9112 section 3.2, SHOULD answer 400); the http crate takes some of them, such as `F`, as an authority."
+  },
+  {
+    "http1": "absolute-form-empty-path",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "`http://host?query`: valid, but the product's zero-copy target cannot represent the origin-form `/?query`, so it refuses (C issue 2026-12-15-http1-absolute-form-query)."
+  },
+  {
+    "http1": "absolute-form-scheme",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "An absolute-form target with a scheme other than http or https names a resource this server does not serve."
+  },
+  {
+    "http1": "absolute-form-userinfo",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "RFC 9110 section 4.2.4: a recipient SHOULD treat userinfo in an http(s) URI as an error. The product refuses; hyper ignores it."
+  },
+  {
+    "http1": "head-open",
+    "c": "incomplete",
+    "llhttp": "refuse",
+    "reason": "The head is not complete. llhttp refuses an invalid prefix as soon as it sees it; the product judges the head once it has all of it."
+  },
+  {
+    "http1": "head-open",
+    "c": "any",
+    "llhttp-rfc": "refuse",
+    "reason": "The model allows only waiting for an incomplete head; llhttp may refuse early what is already visibly invalid there (version 5.6, a duplicate or overflowing Content-Length)."
+  },
+  {
+    "http1": "authority-form",
+    "c": "refuse",
+    "llhttp": "accept",
+    "reason": "CONNECT is accepted by llhttp as a proxy request; no fireemu listener is a proxy."
+  },
+  {
+    "http1": "version-syntax",
+    "c": "refuse",
+    "llhttp": "accept",
+    "reason": "llhttp also parses RTSP and ICE request lines; they are not HTTP/1.1 (RFC 9112 section 2.3)."
+  },
+  {
+    "http1": "version-syntax",
+    "c": "any",
+    "llhttp-rfc": "accept",
+    "reason": "llhttp also parses RTSP and ICE request lines; they are not HTTP/1.1 (RFC 9112 section 2.3)."
+  },
+  {
+    "http1": "llhttp:invalid:Invalid method",
+    "c": "accept",
+    "llhttp": "refuse",
+    "reason": "llhttp knows a fixed list of methods; RFC 9110 section 9.1 makes any token a method (501 when not implemented is up to the service)."
+  },
+  {
+    "http1": "llhttp:invalid:Invalid method",
+    "c": "any",
+    "llhttp-rfc": "refuse",
+    "reason": "llhttp knows a fixed list of methods; RFC 9110 section 9.1 makes any token a method."
+  },
+  {
+    "http1": "llhttp:invalid:HTTP protocol and ANNOUNCE method",
+    "c": "accept",
+    "llhttp": "refuse",
+    "reason": "llhttp ties ANNOUNCE to RTSP; for HTTP it is an extension method like any token (RFC 9110 section 9.1)."
+  },
+  {
+    "http1": "llhttp:invalid:HTTP protocol and ANNOUNCE method",
+    "c": "any",
+    "llhttp-rfc": "refuse",
+    "reason": "llhttp ties ANNOUNCE to RTSP; for HTTP it is an extension method like any token (RFC 9110 section 9.1)."
+  },
+  {
+    "http1": "host-policy",
+    "c": "refuse",
+    "llhttp": "accept",
+    "reason": "Host `0.0.0.0=5000` is a valid reg-name but not a DNS name; the product's Host guard refuses it, as fireemu's Rust guard does. llhttp checks no Host."
+  },
+  {
+    "http1": "te-unknown-coding",
+    "c": "refuse",
+    "llhttp": "accept",
+    "reason": "llhttp frames `deflate, chunked` by its last coding; the product cannot decode deflate and refuses (RFC 9112 section 6.1 SHOULD 501)."
+  },
+  {
+    "http1": "absolute-form-empty-path",
+    "c": "refuse",
+    "llhttp": "accept",
+    "reason": "As absolute-form-empty-path for Rust: the product cannot represent `/?query`."
+  },
+  {
+    "http1": "absolute-form-userinfo",
+    "c": "refuse",
+    "llhttp": "accept",
+    "reason": "RFC 9110 section 4.2.4: userinfo SHOULD be treated as an error."
+  },
+  {
+    "http1": "asterisk-form-method",
+    "c": "refuse",
+    "llhttp": "accept",
+    "reason": "M-SEARCH * is SSDP, not HTTP/1.1: the asterisk-form is for OPTIONS only (RFC 9112 section 3.2.4)."
+  },
+  {
+    "http1": "request-line",
+    "c": "refuse",
+    "llhttp": "accept",
+    "reason": "llhttp still takes an HTTP/0.9 request line; RFC 9112 section 3 requires the version."
+  },
+  {
+    "http1": "request-line",
+    "c": "any",
+    "llhttp-rfc": "accept",
+    "reason": "llhttp still takes an HTTP/0.9 request line; RFC 9112 section 3 requires the version."
+  },
+  {
+    "http1": "line-open",
+    "c": "incomplete",
+    "rust": "refuse",
+    "reason": "A line (request line, field line or chunk-size line) has not ended. hyper refuses a byte that cannot belong to it as it arrives; the product judges the line once it ends (bounded by the head limit, 32 KiB, or 256 bytes for a chunk-size line). The model records only that the line is open, so it allows waiting alone; refusing early is also within RFC 9112."
+  },
+  {
+    "http1": "section-open",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "The trailer section has not ended. The product refuses an invalid trailer line as soon as the line ends; hyper reads the whole trailer section first. RFC 9112 leaves the timing to the recipient."
+  },
+  {
+    "http1": "cl-duplicate",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "As cl-duplicate/accept, with the body cut short: the product refuses at the head, hyper waits for the body."
+  },
+  {
+    "http1": "te-unknown-coding",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "As te-unknown-coding/accept, with the body cut short."
+  },
+  {
+    "http1": "obs-fold",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "RFC 9112 section 5.2: obs-fold MUST be refused or replaced. In a trailer section that has not ended yet, the product refuses the folded line at once, hyper waits for the section to end."
+  },
+  {
+    "http1": "target-form",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "As target-form/accept, with the body cut short."
   }
 ]
