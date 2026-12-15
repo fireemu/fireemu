@@ -1141,7 +1141,8 @@ export const en = {
   "remoteConfig.draftTag": "Unsaved draft",
   "remoteConfig.discardDraft": "Discard draft",
   "remoteConfig.firstPublishStale":
-    "No ETag is available for this draft. Review the latest template before enabling Force publish.",
+    "Could not confirm that the template is unpublished. Refresh or reapply your draft.",
+  "remoteConfig.reapplied": "Draft reapplied. Review the changes before publishing.",
   "remoteConfig.reapply": "Reapply draft to latest",
   "remoteConfig.reapplyMissingEtag":
     "Cannot reapply without a concrete ETag. Your draft is unchanged.",

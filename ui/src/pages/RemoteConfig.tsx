@@ -1,5 +1,5 @@
 import { createMemo, createResource, createSignal, For, Show, type Component } from "solid-js";
-import { errorOf, settle, type TextReply } from "../api/client";
+import { errorOf, settle, type ApiError, type TextReply } from "../api/client";
 import { publishRemoteConfigUpdate } from "../api/control";
 import {
   getRemoteConfigTemplate,
@@ -43,9 +43,23 @@ const parseTemplate = (raw: string): RemoteConfigTemplate | null => {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 
-// Replay only local edits. Arrays are ordered units and local edits win conflicts.
-const rebase = (base: unknown, local: unknown, latest: unknown): unknown => {
+const indexConditions = (items: unknown) => {
+  if (items === undefined) return new Map<string, unknown>();
+  if (!Array.isArray(items)) return null;
+  const indexed = new Map<string, unknown>();
+  for (const item of items) {
+    if (!isRecord(item) || typeof item.name !== "string" || indexed.has(item.name)) return null;
+    indexed.set(item.name, item);
+  }
+  return indexed;
+};
+
+const isParameterValue = (obj: unknown) =>
+  isRecord(obj) && (typeof obj.value === "string" || typeof obj.useInAppDefault === "boolean");
+
+const rebase = (base: unknown, local: unknown, latest: unknown, root = true): unknown => {
   if (JSON.stringify(base) === JSON.stringify(local)) return latest;
+  if (isParameterValue(local) || isParameterValue(latest)) return local;
   if (!isRecord(local) || !isRecord(latest) || (base !== undefined && !isRecord(base))) {
     return local;
   }
@@ -53,11 +67,33 @@ const rebase = (base: unknown, local: unknown, latest: unknown): unknown => {
   const result = new Map(Object.entries(latest));
   for (const key of new Set([...Object.keys(original), ...Object.keys(local)])) {
     const read = (obj: Record<string, unknown>) => (Object.hasOwn(obj, key) ? obj[key] : undefined);
-    const value = rebase(read(original), read(local), read(latest));
+    const value =
+      root && key === "conditions"
+        ? rebaseConditions(original[key], local[key], latest[key])
+        : rebase(read(original), read(local), read(latest), false);
     if (value === undefined) result.delete(key);
     else result.set(key, value);
   }
   return Object.fromEntries(result);
+};
+
+const rebaseConditions = (base: unknown, local: unknown, latest: unknown) => {
+  const original = indexConditions(base);
+  const edited = indexConditions(local);
+  const remote = indexConditions(latest);
+  if (!original || !edited || !remote) return local;
+  // Preserve remote priority unless the draft changed condition order or inserted a condition.
+  const retained = [...original.keys()].filter((name) => edited.has(name));
+  const reordered = [...edited.keys()].some((name, i) => name !== retained[i]);
+  const names = reordered
+    ? new Set([...edited.keys(), ...remote.keys()])
+    : new Set([...remote.keys(), ...edited.keys()]);
+  const merged = [];
+  for (const name of names) {
+    const item = rebase(original.get(name), edited.get(name), remote.get(name), false);
+    if (item !== undefined) merged.push(item);
+  }
+  return merged.length || local !== undefined ? merged : undefined;
 };
 
 const diffLines = (before: unknown, after: unknown, path = ""): string[] => {
@@ -169,7 +205,11 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
     await Promise.all([refetchTpl(), refetchVersions()]);
   };
 
+  let diffHeading: HTMLHeadingElement | undefined;
+
   const clearDraft = () => {
+    setForcePublish(false);
+    setNotice(null);
     setDraftState("editing");
     setDraft(null);
     setDraftBase(null);
@@ -193,7 +233,7 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
         setError(t("remoteConfig.reapplyMissingEtag"));
         return;
       }
-      const original = parseTemplate(base.body);
+      const original = base.etag === null ? {} : parseTemplate(base.body);
       const local = parseTemplate(source());
       const latest = parseTemplate(reply.body);
       if (!original || !local || !latest) {
@@ -203,7 +243,10 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
       setTemplate(fresh);
       setDraft(JSON.stringify(rebase(original, local, latest), null, 2));
       setDraftBase(reply);
+      setForcePublish(false);
       setDraftState("rebased");
+      setNotice(t("remoteConfig.reapplied"));
+      diffHeading?.focus();
     } finally {
       setReapplying(false);
     }
@@ -218,50 +261,76 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
     );
   });
 
-  const resolveIfMatch = (): string | null => {
+  const requestBase = () => (draft() === null ? serverReply() : draftBase());
+
+  const resolveIfMatch = async (base: TextReply | null) => {
     if (forcePublish()) return "*";
-    const tag = concreteEtag(draft() !== null ? draftBase()?.etag : currentEtag());
-    if (!tag) setError(t("remoteConfig.firstPublishStale"));
-    return tag;
+    const tag = concreteEtag(base?.etag);
+    if (tag) return tag;
+    if (base?.etag === null) {
+      const fresh = await getRemoteConfigTemplate(defaultProject());
+      if (base !== requestBase()) return null;
+      if (fresh.isErr()) {
+        setError(fresh.error.message);
+        return null;
+      }
+      if (fresh.value.etag === null) return "*";
+      if (draft() !== null) setDraftState("stale");
+    }
+    setError(t("remoteConfig.firstPublishStale"));
+    return null;
+  };
+
+  const handleFailure = (base: TextReply | null, error: ApiError) => {
+    if (base !== requestBase()) return;
+    if (error.status === 412 && draft() !== null) setDraftState("stale");
+    setError(error.message);
   };
 
   const validate = async () => {
     setError(null);
     setNotice(null);
-    const ifMatch = resolveIfMatch();
+    const base = requestBase();
+    const ifMatch = await resolveIfMatch(base);
     if (!ifMatch) return;
     const res = await validateRemoteConfigTemplate(defaultProject(), source(), ifMatch);
     res.match(
       () => setNotice(t("remoteConfig.validated")),
-      (e) => setError(e.message),
+      (e) => handleFailure(base, e),
     );
   };
 
   const publish = async () => {
     setError(null);
     setNotice(null);
-    const ifMatch = resolveIfMatch();
-    if (!ifMatch) return;
     setPublishing(true);
-    const res = await settle(
-      publishRemoteConfigTemplate(defaultProject(), source(), ifMatch),
-    ).finally(() => setPublishing(false));
-    res.match(
-      (reply) => {
-        const next = parseTemplate(reply.body);
+    try {
+      const base = requestBase();
+      const ifMatch = await resolveIfMatch(base);
+      if (!ifMatch) return;
+      const sent = source();
+      const res = await publishRemoteConfigTemplate(defaultProject(), sent, ifMatch);
+      if (res.isErr()) {
+        handleFailure(base, res.error);
+        return;
+      }
+      const reply = res.value;
+      const next = parseTemplate(reply.body);
+      if (source() === sent) {
         clearDraft();
-        setNotice(
-          t("remoteConfig.published", {
-            version: next?.version?.versionNumber ?? "?",
-          }),
-        );
-        void refreshAll();
-      },
-      (e) => {
-        if (e.status === 412 && draft() !== null) setDraftState("stale");
-        setError(e.message);
-      },
-    );
+      } else {
+        setForcePublish(false);
+        if (draft() !== null) {
+          setDraftBase(reply);
+          setDraftState("editing");
+        }
+      }
+      setTemplate(res);
+      setNotice(t("remoteConfig.published", { version: next?.version?.versionNumber ?? "?" }));
+      void refreshAll();
+    } finally {
+      setPublishing(false);
+    }
   };
 
   const addQuickParameter = () => {
@@ -612,10 +681,21 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
                   }
                 />
                 <Show when={draftState() === "rebased"}>
-                  <h3 class="mt-3 font-semibold">
+                  <h3
+                    ref={diffHeading}
+                    id="rc-diff-heading"
+                    tabIndex={-1}
+                    class="mt-3 font-semibold"
+                  >
                     {t("remoteConfig.diffPreview", { etag: draftBase()?.etag ?? "" })}
                   </h3>
-                  <pre class="inset overflow-auto p-3 text-sm" data-testid="rc-diff">
+                  <pre
+                    role="region"
+                    tabIndex={0}
+                    aria-labelledby="rc-diff-heading"
+                    class="inset overflow-auto p-3 text-sm"
+                    data-testid="rc-diff"
+                  >
                     {preview()}
                   </pre>
                 </Show>
