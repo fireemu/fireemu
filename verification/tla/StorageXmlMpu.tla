@@ -22,9 +22,10 @@ Init ==
   /\ publications = 0
   /\ acceptedFrom = Empty
 
-Start ==
+(* A failed start releases the reserved slot before returning to the caller. *)
+Start(replyReady) ==
   /\ phase = "new"
-  /\ phase' = "active"
+  /\ phase' = IF replyReady THEN "active" ELSE "new"
   /\ UNCHANGED <<pending, parts, request, object, publications, acceptedFrom>>
 
 BeginPut(w) ==
@@ -52,10 +53,10 @@ Prepare ==
   /\ \E m \in Slots \ {Empty} : Matches(m, parts) /\ request' = m
   /\ UNCHANGED <<phase, pending, parts, object, publications, acceptedFrom>>
 
-Complete(tagAllocated) ==
+Complete(replyReady) ==
   /\ request # Empty
   /\ request' = Empty
-  /\ IF tagAllocated /\ phase = "active" /\ Sized(request) /\ (AllowStale \/ Matches(request, parts))
+  /\ IF replyReady /\ phase = "active" /\ Sized(request) /\ (AllowStale \/ Matches(request, parts))
      THEN /\ phase' = "done"
           /\ acceptedFrom' = parts
           /\ parts' = Empty
@@ -76,7 +77,7 @@ Retry ==
   /\ UNCHANGED <<phase, pending, parts, request, object, acceptedFrom>>
 
 Next ==
-  \/ Start
+  \/ \E ready \in BOOLEAN : Start(ready)
   \/ \E w \in Indices : BeginPut(w) \/ (\E valid \in BOOLEAN : FinishPut(w, valid))
   \/ Prepare
   \/ \E allocated \in BOOLEAN : Complete(allocated)

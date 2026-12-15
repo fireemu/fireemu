@@ -29,10 +29,26 @@ static void mpu_element(se_ctx_t *c, femu_sbuf_t *b, const char *key, femu_slice
   femu_sbuf_puts(b, "<");
   femu_sbuf_puts(b, key);
   femu_sbuf_puts(b, ">");
-  se_sbuf_slice(b, femu_storage_xml_escape(value, c->arena));
+  femu_slice_t escaped = femu_storage_xml_escape(value, c->arena);
+  if (!escaped.ptr) {
+    b->oom = true;
+    return;
+  }
+  se_sbuf_slice(b, escaped);
   femu_sbuf_puts(b, "</");
   femu_sbuf_puts(b, key);
   femu_sbuf_puts(b, ">");
+}
+
+/* Numbers are formatted on the stack: an arena failure must not become an empty element. */
+static void mpu_number(se_ctx_t *c, femu_sbuf_t *b, const char *key, uint64_t value) {
+  char text[24];
+  int n = snprintf(text, sizeof(text), "%" PRIu64, value);
+  if (n < 0 || (size_t)n >= sizeof(text)) {
+    b->oom = true;
+    return;
+  }
+  mpu_element(c, b, key, femu_slice_from_bytes((const uint8_t *)text, (size_t)n));
 }
 
 static bool mpu_reply(se_ctx_t *c, femu_sbuf_t *b, const char *end) {
@@ -131,7 +147,13 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   mpu_element(c, &b, "Bucket", bucket);
   mpu_element(c, &b, "Key", name);
   mpu_element(c, &b, "UploadId", femu_slice_from_cstr(u->upload_id));
-  return mpu_reply(c, &b, "</InitiateMultipartUploadResult>");
+  femu_slice_t response;
+  femu_sbuf_puts(&b, "</InitiateMultipartUploadResult>");
+  if (!femu_sbuf_finish_arena(&b, &response)) {
+    storage_free_upload_slot(c->svc, u);
+    return se_oom(c);
+  }
+  return se_reply(c, 200U, "application/xml", response);
 }
 
 static bool mpu_spill_refusal(se_ctx_t *c) {
@@ -308,34 +330,42 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
   char hex[33];
   for (size_t i = 0; i < 16; i++)
     snprintf(hex + 2 * i, 3, "%02x", hash[i]);
-  bool ready = se_finish_session(c, &m, &assembled);
-  m.mpu_tag = se_fmt(c, "\"%s-%zu\"", hex, count);
-  if (!m.mpu_tag.len) {
+  if (!se_finish_session(c, &m, &assembled)) {
     se_session_release_spill(c->svc, &assembled);
+    if (*c->status == 503)
+      return se_xml_error_text(c, 503, "SlowDown", "Spill storage unavailable.", NULL);
     return se_oom(c);
   }
-  bool published = ready && se_put(c, &m, SE_EV_FINALIZE, NULL);
-  se_session_release_spill(c->svc, &assembled);
-  if ((!ready || !published) && *c->status == 503)
-    return se_xml_error_text(c, 503, "SlowDown", "Spill storage unavailable.", NULL);
-  if (!ready)
-    return se_oom(c);
-  if (!published && *c->status == 402)
-    return se_xml_error_text(c, 402, FEMU_STORAGE_QUOTA_REASON, FEMU_STORAGE_QUOTA_MESSAGE, NULL);
-  if (!published)
-    return se_xml_error_text(c, 500, "InternalError", "Could not publish the object.", NULL);
-  storage_free_upload_slot(c->svc, u);
+  /* Reserve the entire reply while completion is still retryable. */
+  m.mpu_tag = se_fmt(c, "\"%s-%zu\"", hex, count);
+  femu_slice_t checksum = se_fmt(c, "crc32c=%.*s", (int)m.crc32c_b64.len, m.crc32c_b64.ptr);
+  femu_slice_t generation = se_fmt(c, "%" PRIu64, m.generation);
+  femu_slice_t response;
   femu_sbuf_t b;
   mpu_begin(c, &b, "CompleteMultipartUploadResult");
   mpu_element(c, &b, "Location", location);
   mpu_element(c, &b, "Bucket", m.bucket);
   mpu_element(c, &b, "Key", m.name);
   mpu_element(c, &b, "ETag", m.mpu_tag);
-  se_hdr_out(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s", (int)m.crc32c_b64.len, m.crc32c_b64.ptr));
+  femu_sbuf_puts(&b, "</CompleteMultipartUploadResult>");
+  if (!femu_sbuf_finish_arena(&b, &response) || !m.mpu_tag.len || !checksum.len || !generation.len) {
+    se_session_release_spill(c->svc, &assembled);
+    return se_oom(c);
+  }
+  bool published = se_put(c, &m, SE_EV_FINALIZE, NULL);
+  se_session_release_spill(c->svc, &assembled);
+  if (!published && *c->status == 503)
+    return se_xml_error_text(c, 503, "SlowDown", "Spill storage unavailable.", NULL);
+  if (!published && *c->status == 402)
+    return se_xml_error_text(c, 402, FEMU_STORAGE_QUOTA_REASON, FEMU_STORAGE_QUOTA_MESSAGE, NULL);
+  if (!published)
+    return se_xml_error_text(c, 500, "InternalError", "Could not publish the object.", NULL);
+  storage_free_upload_slot(c->svc, u);
+  se_hdr_out(c, "x-goog-hash", checksum);
   se_hdr_out(c, "etag", m.mpu_tag);
   se_hdr_out(c, "x-goog-storage-class", m.storage_class);
-  se_hdr_out(c, "x-goog-generation", se_fmt(c, "%" PRIu64, m.generation));
-  return mpu_reply(c, &b, "</CompleteMultipartUploadResult>");
+  se_hdr_out(c, "x-goog-generation", generation);
+  return se_reply(c, 200U, "application/xml", response);
 }
 
 static bool mpu_list_parts(se_ctx_t *c, femu_storage_upload_t *u, const se_list_query_t *q) {
@@ -364,18 +394,18 @@ static bool mpu_list_parts(se_ctx_t *c, femu_storage_upload_t *u, const se_list_
   mpu_element(c, &b, "Key", femu_slice_from_cstr(u->obj_name));
   mpu_element(c, &b, "UploadId", femu_slice_from_cstr(u->upload_id));
   mpu_element(c, &b, "StorageClass", femu_slice_from_cstr(((se_mpu_t *)u->buf)->storage_class));
-  mpu_element(c, &b, "PartNumberMarker", se_fmt(c, "%" PRIu64, marker));
+  mpu_number(c, &b, "PartNumberMarker", (uint64_t)(marker));
   if (more)
-    mpu_element(c, &b, "NextPartNumberMarker", se_fmt(c, "%zu", end));
-  mpu_element(c, &b, "MaxParts", se_fmt(c, "%" PRIu64, max));
+    mpu_number(c, &b, "NextPartNumberMarker", (uint64_t)(end));
+  mpu_number(c, &b, "MaxParts", (uint64_t)(max));
   mpu_element(c, &b, "IsTruncated", femu_slice_from_cstr(more ? "true" : "false"));
   for (size_t n = marker + 1; n <= end; n++)
     if (parts[n].tag[0]) {
       femu_sbuf_puts(&b, "<Part>");
-      mpu_element(c, &b, "PartNumber", se_fmt(c, "%zu", n));
+      mpu_number(c, &b, "PartNumber", (uint64_t)(n));
       mpu_element(c, &b, "LastModified", femu_slice_from_cstr(parts[n].modified));
       mpu_element(c, &b, "ETag", femu_slice_from_cstr(parts[n].tag));
-      mpu_element(c, &b, "Size", se_fmt(c, "%zu", parts[n].length));
+      mpu_number(c, &b, "Size", (uint64_t)(parts[n].length));
       femu_sbuf_puts(&b, "</Part>");
     }
   return mpu_reply(c, &b, "</ListPartsResult>");
@@ -447,7 +477,7 @@ static bool mpu_list_uploads(se_ctx_t *c, femu_slice_t bucket, const se_list_que
     mpu_name(c, &b, "Prefix", prefix, encode);
   if (delimiter.len)
     mpu_name(c, &b, "Delimiter", delimiter, encode);
-  mpu_element(c, &b, "MaxUploads", se_fmt(c, "%" PRIu64, max));
+  mpu_number(c, &b, "MaxUploads", (uint64_t)(max));
   mpu_element(c, &b, "IsTruncated", femu_slice_from_cstr(count > max ? "true" : "false"));
   for (size_t i = 0; i < count && i < max; i++) {
     if (!items[i].upload) {

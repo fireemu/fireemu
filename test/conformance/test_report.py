@@ -168,6 +168,9 @@ class CacheTests(unittest.TestCase):
         self.ref.write_text("#!/bin/sh\necho fixture\n")
         self.ref.chmod(0o755)
         self.output = self.root / "report.json"
+        env = patch.dict(os.environ, FEMU_REFERENCE_REPO=str(self.root / "reference"))
+        env.start()
+        self.addCleanup(env.stop)
 
         # Keep the worktree hash real while isolating generated evidence outside the fixture repo.
         tree = self.root / "tree"
@@ -193,7 +196,8 @@ class CacheTests(unittest.TestCase):
 
         def fake_make(cmd, *args, **kwargs):
             if cmd[0] == "make":
-                return subprocess.CompletedProcess(cmd, 0, stdout=RELOAD)
+                output = "schedule: 3 checks, 0 failures" if self.target == "conformance-schedule" else RELOAD
+                return subprocess.CompletedProcess(cmd, 0, stdout=output)
             return original(cmd, *args, **kwargs)
 
         with patch.object(subprocess, "run", fake_make):
@@ -210,6 +214,36 @@ class CacheTests(unittest.TestCase):
     def test_reference_bytes(self):
         self.seed()
         self.ref.write_text("#!/bin/sh\necho fixture\n# different binary\n")
+        self.assertEqual(self.invoke("--from-logs"), 1)
+
+    def test_reference_sources(self):
+        repo = self.root / "reference"
+        cron = repo / "crates/fireemu-core-functions/src/cron.rs"
+        cron.parent.mkdir(parents=True)
+        cron.write_text("const N: u8 = 1;")
+        head = repo / ".git/HEAD"
+        head.parent.mkdir()
+        head.write_text("a" * 40)
+        self.target = "conformance-schedule"
+        with patch.object(report.shutil, "which", return_value="/fixture/tool"):
+            self.seed()
+            cron.write_text("const N: u8 = 2;")
+            self.assertEqual(self.invoke("--from-logs"), 1)
+            cron.write_text("const N: u8 = 1;")
+            self.assertEqual(self.invoke("--from-logs"), 0)
+            head.write_text("b" * 40)
+            self.assertEqual(self.invoke("--from-logs"), 1)
+
+    def test_linked_reference_crates(self):
+        repo = self.root / "reference"
+        repo.mkdir()
+        crates = self.root / "external-crates"
+        crates.mkdir()
+        (repo / "crates").symlink_to(crates, target_is_directory=True)
+        source = crates / "lib.rs"
+        source.write_text("fn before() {}")
+        self.seed()
+        source.write_text("fn after() {}")
         self.assertEqual(self.invoke("--from-logs"), 1)
 
     def test_worktree_bytes(self):
