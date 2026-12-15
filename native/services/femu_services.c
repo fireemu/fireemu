@@ -18612,9 +18612,14 @@ bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *
     if (!femu_slice_eq(path, femu_slice_from_cstr(roots[i].rpc))) continue;
     femu_pb_diag diag;
     if (femu_pb_diagnose(fields, roots[i].root, pb.ptr, pb.len, &diag) == PB_OK) return false;
-    /* Other methods retain their field-specific Malformed responses and tolerated extensions. */
+    /* These RPCs report all schema errors before authorization or semantic validation. */
     if (diag.cause != PB_UTF8 && diag.cause != PB_END_GROUP && diag.cause != PB_DEPTH &&
-        !femu_slice_eq(path, femu_slice_from_cstr("/google.firestore.v1.Firestore/Commit"))) return false;
+        strcmp(roots[i].rpc, "/google.firestore.v1.Firestore/Commit") != 0 &&
+        strcmp(roots[i].rpc, "/google.firestore.v1.Firestore/ListDocuments") != 0 &&
+        strcmp(roots[i].rpc, "/google.firestore.v1.Firestore/ListCollectionIds") != 0 &&
+        strcmp(roots[i].rpc, "/google.firestore.v1.Firestore/RunQuery") != 0 &&
+        strcmp(roots[i].rpc, "/google.firestore.v1.Firestore/PartitionQuery") != 0 &&
+        strcmp(roots[i].rpc, "/google.firestore.admin.v1.FirestoreAdmin/GetDatabase") != 0) return false;
     *status = diag.cause == PB_DEPTH ? FEMU_GRPC_INVALID_ARGUMENT : FEMU_GRPC_INTERNAL;
     char text[8192];
     *message = femu_pb_render(&diag, text, sizeof text) ? fs_fmt(arena, "%s", text) : NULL;

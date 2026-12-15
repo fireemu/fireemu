@@ -1221,7 +1221,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(voi
     n = fsc_pb_bytes(req, n, 2U, sq, sn);
     static const uint8_t k_bad[] = {0x08U, 0x80U};
     n = fsc_pb_bytes(req, n, 10U, k_bad, sizeof(k_bad));
-    CHECK(sf3_grpc(&c, "RunQuery", req, n, &msg, NULL) == 3U);
+    CHECK(sf3_grpc(&c, "RunQuery", req, n, &msg, NULL) == FEMU_GRPC_INTERNAL);
+    CHECK(msg && strcmp(msg, "failed to decode Protobuf message: ExplainOptions.analyze: RunQueryRequest.explain_options: invalid varint") == 0);
   }
   /* Count, over gRPC: `StructuredAggregationQuery { 1: query, 3: Aggregation { 1: Count {}, 7: alias } }`. */
   {
@@ -2507,9 +2508,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
   /* Malformed protobuf, and a name of the wrong wire type. */
   {
     static const uint8_t k_trunc[] = {0x0aU, 0x10U, 'p'};
-    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", k_trunc, sizeof(k_trunc), &msg, NULL) == 3U);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", k_trunc, sizeof(k_trunc), &msg, NULL) == 13U);
+    CHECK(msg && strcmp(msg, "failed to decode Protobuf message: GetDatabaseRequest.name: buffer underflow") == 0);
     static const uint8_t k_varint_name[] = {0x08U, 0x01U};
-    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", k_varint_name, sizeof(k_varint_name), &msg, NULL) == 3U);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", k_varint_name, sizeof(k_varint_name), &msg, NULL) == 13U);
+    CHECK(msg && strcmp(msg, "failed to decode Protobuf message: GetDatabaseRequest.name: invalid wire type: Varint (expected LengthDelimited)") == 0);
   }
   /* The managed infrastructure and WaitOperation are not served; another service is not this route's. */
   CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetBackup", "owner", req, 0U, &msg, NULL) == 12U);

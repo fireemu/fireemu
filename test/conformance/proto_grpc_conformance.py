@@ -315,6 +315,12 @@ def priority_cases():
             tests[f"{path}-{first}-{last}"] = "Commit", field(2, field(1, doc))
     parent = field(1, f"projects/{h.PROJECT_ID}/databases/(default)/documents".encode())
     tests.update({
+        "database-short": ("/google.firestore.admin.v1.FirestoreAdmin/GetDatabase", b"\x0a\x10p"),
+        "database-name": ("/google.firestore.admin.v1.FirestoreAdmin/GetDatabase", b"\x08\x01"),
+        "partition-time": ("PartitionQuery", parent + field(6, b"\x08")),
+        "query-explain": ("RunQuery", parent + field(10, b"\x08")),
+        "collection-zero": ("ListCollectionIds", parent + b"\x00\x01"),
+        "collection-short": ("ListCollectionIds", parent + b"\x10"),
         "list-page-size": ("ListDocuments", parent + field(2, b"c") + field(3, b"not-a-varint")),
         "query-unclosed-group": ("RunQuery", parent + field(2, b"\x53")),
         "collection-options": ("ListCollectionIds", parent + b"\x28\x01"),

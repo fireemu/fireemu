@@ -10,12 +10,14 @@ larger re2-exhaustive.txt.bz2). Each regexp and text pair lists where RE2 matche
 Only pairs both engines accept are compared with RE2; texts that are not UTF-8 are skipped (Rules strings are
 Unicode). Differences from RE2 are pinned with a reason in re2_known_differences.json.
 Compatibility: for every pattern and text, the compile verdict, the full match, replace_all and split() must equal
-the reference's.
+the reference's except for pinned Rust partial-match bugs. Each digest covers inputs and both complete outputs.
 
 usage: compare_re2.py [--exhaustive N|all]
 """
 import argparse
 import bz2
+import csv
+import hashlib
 import json
 import os
 import subprocess
@@ -255,6 +257,26 @@ def compare_diagnostics():
     return failures
 
 
+def check_partial():
+    """All bodies prefer empty at every offset, including after a previous empty match."""
+    failures = 0
+    with open("verification/pict/re2_partial.tsv", encoding="utf-8") as table:
+        rows = list(csv.DictReader(table, delimiter="\t"))
+    for row in rows:
+        body = {"emptyFirst": "|a", "lazyStar": "a*?", "lazyOptional": "a??"}[row["Body"]]
+        outer = {"star": "*", "plus": "+", "optional": "?", "twicePlus": "{2,}", "bounded": "{0,2}"}[row["Outer"]]
+        text = {"empty": "", "run": "aa", "mixed": "aba"}[row["Text"]]
+        pattern = f"(?:{body}){outer}"
+        result = run([DRIVER], [f"P {pattern.encode().hex()}\nT {text.encode().hex() or '-'}\n"])
+        rep = "0102" + "".join(c.encode().hex() + "0102" for c in text)
+        split = "".join("," + c.encode().hex() for c in text)
+        if len(result) != 2 or not result[1].endswith(f" rep={rep} split={split}"):
+            print("FAIL partial", row, result)
+            failures += 1
+    print(f"re2 partial: {len(rows)} rows, {failures} failures")
+    return failures
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -278,25 +300,15 @@ def main():
             ) as f:
                 yield from iter_search(f, limit)
 
-    exhaustive_mode = args.exhaustive < 0
-    if exhaustive_mode:
-        with open(EXHAUSTIVE_BASELINE, encoding="utf-8") as f:
-            ex_base = json.load(f)
-        ex_ref_pinned = ex_base["reference_differences"]
-        ex_re2_pinned = ex_base["re2_differences"]
-        ex_ref_seen = {}
-        ex_re2_seen = {}
-        base = ex_base
-        pinned = {}
-    else:
-        with open(BASELINE, encoding="utf-8") as f:
-            base = json.load(f)
-        pinned = {(e["pattern"], e["text"]): e for e in base["cases"]}
-        ex_ref_pinned = {}
-        ex_re2_pinned = {}
-        ex_ref_seen = {}
-        ex_re2_seen = {}
-    seen = set()
+    with open(EXHAUSTIVE_BASELINE if args.exhaustive < 0 else BASELINE, encoding="utf-8") as f:
+        base = json.load(f)
+    observed = {"reference_differences": {}, "re2_differences": {}}
+
+    def record(group, pattern, text, got, want):
+        entry = observed[group].setdefault(pattern, [0, hashlib.sha256()])
+        entry[0] += 1
+        entry[1].update(json.dumps([text.hex(), got, want]).encode())
+
     failures = 0
     total_regexps = 0
     compat = spec = skipped = refused = 0
@@ -309,27 +321,19 @@ def main():
         for (pattern, case), got, want in checked_rows(index, native, ref):
             pat_str = pattern.decode("utf-8", "replace")
             if got != want:
-                if exhaustive_mode and case is not None and pat_str in ex_ref_pinned:
-                    got_full = got.split(" ", 1)[0]
-                    want_full = want.split(" ", 1)[0]
-                    if got_full == want_full:
-                        ex_ref_seen[pat_str] = ex_ref_seen.get(pat_str, 0) + 1
-                    else:
-                        failures += 1
-                        if failures <= 50:
-                            print(f"FAIL reference full-match {pattern!r} text {case[0]!r}: server {got[:120]} / reference {want[:120]}")
+                if case is not None and got.split(" ", 1)[0] == want.split(" ", 1)[0]:
+                    record("reference_differences", pat_str, case[0], got, want)
                 else:
                     failures += 1
                     if failures <= 50:
-                        what = "pattern" if case is None else f"text {case[0]!r}"
-                        print(f"FAIL reference {pattern!r} {what}: server {got[:120]} / reference {want[:120]}")
+                        print(f"FAIL reference {pattern!r}: server {got[:120]} / reference {want[:120]}")
             compat += 1
             if case is None:
                 compiled = got == "compile ok"
                 refused += not compiled
                 continue
             text, full, partial = case
-            if not compiled or got != want:
+            if not compiled:
                 continue
             try:
                 text.decode("utf-8")
@@ -350,18 +354,14 @@ def main():
                 if span != want_span:
                     problems.append(f"first match {span}, RE2 {want_span}")
             spec += 1
-            key = (pat_str, text.decode("utf-8"))
             if problems:
-                if exhaustive_mode:
-                    if not full_mismatch and pat_str in ex_re2_pinned:
-                        ex_re2_seen[pat_str] = ex_re2_seen.get(pat_str, 0) + 1
-                        continue
-                elif key in pinned and pinned[key]["problem"] == "; ".join(problems):
-                    seen.add(key)
-                    continue
-                failures += 1
-                if failures <= 50:
-                    print(f"FAIL RE2 {key[0]!r} on {key[1]!r}: {'; '.join(problems)}")
+                if not full_mismatch and pat_str == r"\B" and want_span is not None and (
+                        0 < want_span[0] < len(text) and text[want_span[0]] & 0xC0 == 0x80):
+                    record("re2_differences", pat_str, text, got, partial)
+                else:
+                    failures += 1
+                    if failures <= 50:
+                        print(f"FAIL RE2 {pat_str!r} on {text!r}: {'; '.join(problems)}")
 
     with tempfile.TemporaryDirectory(prefix="re2-conf-") as tmp:
         for item in all_tests():
@@ -372,29 +372,19 @@ def main():
                 batch = []
         if batch:
             process_batch(batch, tmp)
-    if exhaustive_mode:
-        for label, expected_map, observed_map in (
-            ("reference", ex_ref_pinned, ex_ref_seen),
-            ("RE2", ex_re2_pinned, ex_re2_seen),
-        ):
-            for pat_str, e in expected_map.items():
-                got_cnt = observed_map.get(pat_str, 0)
-                if got_cnt != e["count"]:
-                    failures += 1
-                    print(f"STALE/CHANGED {label} pinned difference {pat_str!r}: expected {e['count']}, observed {got_cnt}")
-                if not base.get("why", {}).get(e["why"], "").strip():
-                    failures += 1
-                    print(f"FAIL {label} pinned difference {pat_str!r} names an unknown reason {e['why']!r}")
-        pinned_total = sum(ex_ref_seen.values()) + sum(ex_re2_seen.values())
-    else:
-        for key, e in pinned.items():
-            if key not in seen:
+    pinned_total = 0
+    for group, results in observed.items():
+        pins = base[group]
+        for pattern in sorted(pins.keys() | results.keys()):
+            pin = pins.get(pattern, {})
+            count, digest = results.get(pattern, (0, hashlib.sha256()))
+            if (not count or count != pin.get("count") or digest.hexdigest() != pin.get("sha256")
+                    or not base["why"].get(pin.get("why"), "").strip()):
                 failures += 1
-                print(f"STALE pinned difference {key}")
-            if not base.get("why", {}).get(e["why"], "").strip():
-                failures += 1
-                print(f"FAIL pinned difference {key} names an unknown reason {e['why']!r}")
-        pinned_total = len(seen)
+                print(f"NEW/STALE/CHANGED {group} {pattern!r}: {count} rows")
+            pinned_total += count
+        print(f"{group}: {len(results)} patterns, {sum(v[0] for v in results.values())} rows")
+    failures += check_partial()
     failures += compare_diagnostics()
     class_failures = compare_classes()
     failures += class_failures

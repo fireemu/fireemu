@@ -1641,7 +1641,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_query_refusal_edges(void)
   CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF2_DBS "/(default)/documents/c",
                 "mask.fieldPaths=a&mask.fieldPaths=b&currentDocument.exists=maybe", "owner", NULL, &rb) == 400U);
   CHECK(!fsc_has(rb, "property path"));
-  /* gRPC ListDocuments: valid mask paths beside a malformed field keep the generic text. */
+  /* gRPC ListDocuments: valid mask paths do not hide the wire error. */
   {
     uint8_t pb[256], mask[32];
     size_t mn = fsc_pb_str(mask, 0U, 1U, "a");
@@ -1654,8 +1654,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_query_refusal_edges(void)
     pn += mn;
     pn = fsc_pb_str(pb, pn, 3U, "not-a-varint");
     const char *msg = NULL;
-    CHECK(sf_grpc(&c, "ListDocuments", "Bearer owner", pb, pn, &msg) == 3U);
-    CHECK(msg != NULL && strcmp(msg, "Malformed ListDocumentsRequest") == 0);
+    CHECK(sf_grpc(&c, "ListDocuments", "Bearer owner", pb, pn, &msg) == FEMU_GRPC_INTERNAL);
+    CHECK(msg != NULL && strcmp(msg, "failed to decode Protobuf message: ListDocumentsRequest.page_size: invalid wire type: LengthDelimited (expected Varint)") == 0);
   }
   sf_close(&c);
 }

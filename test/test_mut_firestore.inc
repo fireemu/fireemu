@@ -1967,12 +1967,16 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_grpc_collection_ids(void) {
   CHECK(mf_find_bytes(framed, flen, "gc") != SIZE_MAX);
   free(framed);
 
-  /* An unknown field 5 (a varint) is skipped. */
+  /* Field 5 is request_options. A genuine unknown varint is still skipped. */
   {
     uint8_t x[8];
     size_t xn = fsc_pb_varint(x, 0U, 5U, 1U);
     uint32_t st = mf_grpc_lcids(&e, x, xn, &framed, &flen, &msg);
-    if (st != 0U) fprintf(stderr, "  field 5: %u %s\n", (unsigned)st, msg != NULL ? msg : "");
+    CHECK(st == FEMU_GRPC_INTERNAL);
+    CHECK(msg && strcmp(msg, "failed to decode Protobuf message: ListCollectionIdsRequest.request_options: invalid wire type: Varint (expected LengthDelimited)") == 0);
+    free(framed);
+    xn = fsc_pb_varint(x, 0U, 15U, 1U);
+    st = mf_grpc_lcids(&e, x, xn, &framed, &flen, &msg);
     CHECK(st == 0U && mf_find_bytes(framed, flen, "gc") != SIZE_MAX);
     free(framed);
   }
@@ -2005,14 +2009,15 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_grpc_collection_ids(void) {
   /* Field number 0 is no field (prost: "invalid tag value: 0"). */
   {
     uint8_t x[2] = {0x00U, 0x01U};
-    CHECK(mf_grpc_lcids(&e, x, 2U, &framed, &flen, &msg) == FEMU_GRPC_INVALID_ARGUMENT);
+    CHECK(mf_grpc_lcids(&e, x, 2U, &framed, &flen, &msg) == FEMU_GRPC_INTERNAL);
+    CHECK(msg && strcmp(msg, "failed to decode Protobuf message: invalid tag value: 0") == 0);
     free(framed);
   }
   /* A lone trailing byte (the tag of a varint field 2 without its value) is malformed. */
   {
     uint8_t x[1] = {0x10U};
-    CHECK(mf_grpc_lcids(&e, x, 1U, &framed, &flen, &msg) == FEMU_GRPC_INVALID_ARGUMENT);
-    CHECK(msg != NULL && strcmp(msg, "Malformed ListCollectionIdsRequest") == 0);
+    CHECK(mf_grpc_lcids(&e, x, 1U, &framed, &flen, &msg) == FEMU_GRPC_INTERNAL);
+    CHECK(msg != NULL && strcmp(msg, "failed to decode Protobuf message: ListCollectionIdsRequest.page_size: invalid varint") == 0);
     free(framed);
   }
   mf_env_destroy(&e);

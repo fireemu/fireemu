@@ -1421,47 +1421,36 @@ static bool emit_ast(re2_emitter_t *e, const re2_ast_node_t *n) {
       return true;
     }
     case RE2_AST_REPEAT: {
+      uint32_t body = e->count;
       for (uint32_t r = 0U; r < n->min_rep; r++) {
+        body = e->count;
         if (!emit_ast(e, n->left)) return false;
       }
       if (n->has_max) {
-        uint32_t opt_count = n->max_rep - n->min_rep;
-        for (uint32_t r = 0U; r < opt_count; r++) {
-          uint32_t split_pc = 0U;
-          uint32_t enter_pc = 0U;
-          if (!emit_alloc(e, FEMU_RE2_OP_SPLIT, &split_pc)) return false;
-          if (!emit_alloc(e, FEMU_RE2_OP_EPS_ENTER, &enter_pc)) return false;
+        /* A bounded copy cannot cycle. Let its preferred empty path reach the continuation. */
+        for (uint32_t r = n->min_rep; r < n->max_rep; r++) {
+          uint32_t split;
+          if (!emit_alloc(e, FEMU_RE2_OP_SPLIT, &split)) return false;
+          body = e->count;
           if (!emit_ast(e, n->left)) return false;
-          uint32_t guard_pc = 0U;
-          if (!emit_alloc(e, FEMU_RE2_OP_EPS_GUARD, &guard_pc)) return false;
-          uint32_t end_pc = e->count;
-          e->insts[enter_pc].aux = (uint16_t)guard_pc;
-          e->insts[enter_pc].out = enter_pc + 1U;
-          e->insts[guard_pc].out = end_pc;
-          if (n->greedy) {
-            e->insts[split_pc].out = enter_pc;
-            e->insts[split_pc].out1 = end_pc;
-          } else {
-            e->insts[split_pc].out = end_pc;
-            e->insts[split_pc].out1 = enter_pc;
-          }
+          e->insts[split].out = n->greedy ? body : e->count;
+          e->insts[split].out1 = n->greedy ? e->count : body;
         }
       } else {
-        uint32_t split_pc = 0U;
-        if (!emit_alloc(e, FEMU_RE2_OP_SPLIT, &split_pc)) return false;
-        uint32_t body_start = e->count;
-        if (!emit_ast(e, n->left)) return false;
-        uint32_t jmp_pc = 0U;
-        if (!emit_alloc(e, FEMU_RE2_OP_JMP, &jmp_pc)) return false;
-        uint32_t end_pc = e->count;
-        e->insts[jmp_pc].out = split_pc;
-        if (n->greedy) {
-          e->insts[split_pc].out = body_start;
-          e->insts[split_pc].out1 = end_pc;
-        } else {
-          e->insts[split_pc].out = end_pc;
-          e->insts[split_pc].out1 = body_start;
+        /* Compile x* as (x+)? and x{m,} as m-1 copies followed by x+.
+         * The loop split must be fresh when x matches empty. Revisiting the entry split
+         * would discard the preferred exit along with the cycle in the sparse set. */
+        uint32_t entry = 0U;
+        if (n->min_rep == 0U) {
+          if (!emit_alloc(e, FEMU_RE2_OP_SPLIT, &entry)) return false;
+          body = e->count;
+          if (!emit_ast(e, n->left)) return false;
         }
+        uint32_t loop;
+        if (!emit_alloc(e, FEMU_RE2_OP_SPLIT, &loop)) return false;
+        e->insts[loop].out = n->greedy ? body : e->count;
+        e->insts[loop].out1 = n->greedy ? e->count : body;
+        if (n->min_rep == 0U) e->insts[entry] = e->insts[loop];
       }
       return true;
     }
