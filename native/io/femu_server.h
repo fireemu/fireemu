@@ -75,6 +75,7 @@ typedef struct {
   uint16_t http_port;        /* Control HTTP/1.1 port (`0` = OS-assigned ephemeral) */
   uint16_t firestore_port;   /* Multiplexed HTTP/1.1 REST + `h2c` gRPC port (`0` = OS-assigned) */
   const char *project_id;    /* Default `"demo-fireemu"`, `1..=63` `[a-z0-9-]` */
+  int *ready_error;         /* CLI reports publication errors after the banner and skips the reactor. */
   const char *ready_file;    /* Optional atomic `ready.json` path */
   const char *control_token_override; /* Optional 64-hex token override (`--control-token`) */
   bool owner_stdin;          /* Shut down cleanly when `STDIN_FILENO` reaches EOF */
@@ -172,6 +173,14 @@ typedef struct {
   size_t accounted_data_bytes;
 
   /* Chunked / flow-controlled gRPC response `HEADERS` + `DATA` + `TRAILERS` (unary, server-stream, & bidi) */
+  bool is_rest;
+  bool rest_resp_end_stream_on_headers;
+  uint8_t *rest_hdr_blob;
+  size_t rest_hdr_blob_len;
+  femu_http1_req_t *rest_req;
+  uint8_t *rest_resp_hdr;
+  size_t rest_resp_hdr_len;
+
   bool is_bidi;
   bool bidi_is_listen;
   bool listen_refresh_due;
@@ -275,6 +284,7 @@ typedef struct {
   /* The stream slots, allocated at the first stream (`h2_stream_slots` of them; `h2_stream_cap` is the limit the
    * connection advertises). */
   femu_h2_stream_t *h2_streams;
+  femu_h2_stream_t *h2_active_rest_stream; /* Transiently set during synchronous h2c REST dispatch */
   size_t h2_stream_slots;
   uint32_t h2_stream_cap;
   /* `1 +` the index of the product port that accepted the connection (`0` = a shared port), the generation that
@@ -340,6 +350,7 @@ typedef struct femu_server {
   bool non_loopback_control_auth;
   femu_host_policy_t host_policy;
   bool stop_requested;
+  int stop_signal;
   /* Set while the Functions worker is loading: the data and Functions listeners accept nothing, so no Auth
    * or Firestore request is served before Blocking Auth hooks and triggers are registered. Connections wait
    * in the kernel backlog and are accepted once startup has finished. */

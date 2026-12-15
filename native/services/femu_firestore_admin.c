@@ -3,6 +3,7 @@
 #include "femu_fs_managed_export.h"
 #include "femu_fs_managed_export_codec.h"
 #include "femu_fs_index.h"
+#include "femu_fs_json_syntax.h"
 
 #include <inttypes.h>
 
@@ -3760,6 +3761,16 @@ bool femu_fs_admin_http1_ex(femu_services_t *svc,
   c.mutated = out_mutated;
   c.precommit = precommit;
   c.precommit_ctx = precommit_ctx;
+  if (body.len > 0U) {
+    const char *unused_reason = NULL;
+    const char *unused_ct = NULL;
+    femu_fs_json_syntax_status_t bst = femu_fs_json_syntax_parse_rest_body(
+        path_raw, body, svc->profile.kind == FEMU_PROFILE_STRICT, arena, &c.body_val,
+        out_status, &unused_reason, &unused_ct, out_body);
+    if (bst == FEMU_FS_JSON_SYNTAX_ERR_OOM) return fsa_error(&c.r, "INTERNAL", "Out of memory");
+    if (bst != FEMU_FS_JSON_SYNTAX_OK) return true;
+    c.body = &c.body_val;
+  }
   if (managed) {
     return fsa_error(&c.r, "UNIMPLEMENTED",
                      "fireemu does not serve backups, backup schedules, restore, clone or point-in-time recovery "
@@ -3783,10 +3794,6 @@ bool femu_fs_admin_http1_ex(femu_services_t *svc,
   if (c.a == NULL) return fsa_error(&c.r, "INTERNAL", "Out of memory");
   fsa_start(c.a, now);
   femu_svc_parse_qparams(query_raw, arena, &c.qp);
-  if (body.len > 0U) {
-    femu_json_parse_opts_t opts = {64U, false};
-    if (femu_json_parse_ex(body, arena, opts, &c.body_val, NULL) == FEMU_JSON_OK) c.body = &c.body_val;
-  }
   femu_slice_t project = seg[0];
   /* Production's refusal of another project when only the daemon's exists (scope decision C11). */
   if (svc->profile.kind == FEMU_PROFILE_STRICT && svc->profile.refuse_unknown_projects && svc->project_id.len > 0U &&

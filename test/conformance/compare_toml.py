@@ -121,6 +121,9 @@ def spec_equal(a, b):
 def c_message(text):
     """The C reader reports positioned errors as `:line:col: why` and others bare; the CLI prints the path then `: `
     before a bare message, as the reference does for its unpositioned errors."""
+    # The oracle returns read_to_string failures verbatim, before TOML path formatting.
+    if text == "config is not UTF-8":
+        return text
     return text if text.startswith(":") else ": " + text
 
 
@@ -156,6 +159,7 @@ def main():
         toml_mutate.main(args.seed, args.mutants, mutant_dir.name)
         args.extra.append(mutant_dir.name)
     extra = sorted(os.path.join(d, n) for d in args.extra for n in os.listdir(d) if n.endswith(".toml"))
+    extra_paths = set(extra)
     with open(KNOWN) as f:
         known = {(k["check"], k["file"]): k for k in json.load(f)}
     with open(BASELINE) as f:
@@ -195,7 +199,7 @@ def main():
             counts["compat"] += 1
             with open(path, "rb") as f:
                 data = f.read()
-            if origin in extra:
+            if origin in extra_paths:
                 source = "mutant"
             elif origin in case_files:
                 source = "valid" if r_rows[prefixed_of[origin]]["ok"] else "invalid"
@@ -208,7 +212,8 @@ def main():
             elif c["ok"] and not same(typed(json.dumps(c["value"])), typed(json.dumps(r["value"]))):
                 problem(check, origin, {"c": c["value"], "reference": r["value"]})
             elif not c["ok"] and c_message(c["error"]) != r["error"]:
-                if path in extra or prefixed.get(path) in extra:
+                if origin in extra_paths:
+                    problem(check + "-message", origin, {"c": c_message(c["error"]), "reference": r["error"], "input": repr(data)})
                     counts["extra_messages"] = counts.get("extra_messages", 0) + 1
                     continue
                 messages.append({"check": check + "-message", "file": os.path.relpath(origin, ROOT),

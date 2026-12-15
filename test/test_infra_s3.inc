@@ -1085,6 +1085,14 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   s3_config(&cfg, false, false);
   CHECK(femu_server_init(&srv, &cfg));
   s3_bearer(&srv, auth);
+  const char *broken = "{\n\"x\":}";
+  const char *invalid = "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}";
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/default/reset", auth, broken, resp, sizeof(resp)), 400U, invalid));
+  CHECK(strstr(resp, "Content-Type: application/json; charset=utf-8\r\n") != NULL);
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/identitytoolkit.googleapis.com/v1/accounts:lookup", NULL, broken, resp, sizeof(resp)), 400U, invalid));
+  CHECK(strstr(resp, "Content-Type: application/json; charset=utf-8\r\n") != NULL);
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/identitytoolkit.googleapis.com/v2/accounts/mfaEnrollment:start", NULL, broken, resp, sizeof(resp)), 400U,
+              "{\"error\":{\"code\":400,\"message\":\"Invalid JSON payload received.\",\"status\":\"INVALID_ARGUMENT\"}}"));
   static const char k_frozen[] =
       "{\"clock\":{\"backwardsSets\":0,\"clock\":\"2023-11-14T23:03:20.123456789Z\",\"running\":false},\"edition\":"
       "\"standard\",\"requireDemoPrefix\":true,\"session\":\"default\"}";
@@ -1113,6 +1121,8 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/sessions/", NULL, NULL, resp, sizeof(resp)), 404U,
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
   CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/sessions//x", NULL, NULL, resp, sizeof(resp)), 404U,
+              "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
+  CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/sessions/default/clock", auth, NULL, resp, sizeof(resp)), 404U,
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
   /* Other methods on a session are not found (reference `session_route`). */
   CHECK(s3_is(s3_ctl(&srv, "PATCH", "/v1/sessions/default", auth, "{}", resp, sizeof(resp)), 404U,
@@ -2339,7 +2349,9 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
                                     "--owner-stdin", NULL};
       char want[128];
       CHECK(ci_run_cli(k_args, out, sizeof(out), errout, sizeof(errout)) == 2);
-      snprintf(want, sizeof(want), "femu_cli up: %s must be a port from 0 to 65535\n", flag);
+      const char *reason = i == 0 ? "cannot parse integer from empty string" :
+                           i == 3 || i == 10 || i == 12 ? "number too large to fit in target type" : "invalid digit found in string";
+      snprintf(want, sizeof(want), "error: %s: %s\n", flag, reason);
       if (strcmp(errout, want) != 0) fprintf(stderr, "bad port %zu: %s", i, errout);
       CHECK(strcmp(errout, want) == 0 && out[0] == '\0');
     }
@@ -2347,7 +2359,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_cli(void) {
   /* The flag without a value is incomplete, as every other flag. */
   const char *const k_missing[] = {"femu_cli", "up", "--pubsub-port", NULL};
   CHECK(ci_run_cli(k_missing, out, sizeof(out), errout, sizeof(errout)) == 2);
-  CHECK(strcmp(errout, "femu_cli up: unknown or incomplete option '--pubsub-port'\n") == 0);
+  CHECK(strcmp(errout, "error: --pubsub-port needs a value\n") == 0);
   /* The ends of the range are ports. (65535 may be taken on this machine; only the parse is checked: no usage
    * error.) */
   const char *const k_max[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--functions-port", "0",

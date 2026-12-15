@@ -2159,6 +2159,10 @@ static FEMU_TEST_NOINLINE void test_mut_storage_metadata(void) {
   sp_world_init(&w, &svc, &arena, &fs_store);
   CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=t", NULL, "text/plain", "t") == 200U);
 
+  CHECK(sp_text(&w, "PATCH", "/storage/v1/b/b1/o/t", "", NULL, "application/json", "{\n\"x\":}") == 400U);
+  CHECK(sp_body_has(&w, "metadata JSON: expected value at line 2 column 5"));
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=t", NULL, "application/json", "[1,]") == 400U);
+  CHECK(sp_body_has(&w, "\"message\":\"metadata JSON: trailing comma at line 1 column 4\""));
   static char long_tokens[8192], want[8192];
   CHECK(mst_tokens_after(&w, "t", "\"a,b\"", "a,b"));
   CHECK(mst_tokens_after(&w, "t", "\"t\"", "t"));
@@ -3026,7 +3030,8 @@ static FEMU_TEST_NOINLINE void test_mut_storage_prod_errors(void) {
   CHECK(!sp_body_has(&w, "location"));
   CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=resumable&name=pe", NULL, "application/json", "{") ==
         400U);
-  CHECK(sp_body_has(&w, "\"reason\": \"invalid\"\n      }\n    ]\n  }\n}\n"));
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr(
+      "{\"error\":{\"code\":400,\"errors\":[{\"domain\":\"global\",\"message\":\"metadata JSON: EOF while parsing an object at line 1 column 1\",\"reason\":\"invalid\"}],\"message\":\"metadata JSON: EOF while parsing an object at line 1 column 1\"}}")));
   CHECK(!sp_body_has(&w, "location"));
 
   /* A one-byte token naming an entry resumes there. A token past every entry restarts. */

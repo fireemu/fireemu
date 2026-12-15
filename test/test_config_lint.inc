@@ -17,16 +17,17 @@ static void test_config_lint_policy(void) {
   FILE *file = fopen("firebase.json", "w");
   CHECK(file && fputs("{\"emulators\":{\"ui\":{\"port\":4012}}}", file) >= 0 && fclose(file) == 0);
   CHECK(ci_run_cli(args, out, sizeof(out), err, sizeof(err)) == 0);
-  CHECK(!strstr(out, "\"key\":\"firebaseJson\"") && strstr(out, "\"value\":4012"));
+  CHECK(strstr(out, "[\n  {\n    \"description\": ") == out);
+  CHECK(!strstr(out, "\"key\": \"firebaseJson\"") && strstr(out, "\"value\": 4012"));
   file = fopen("fireemu.json", "w");
   CHECK(file && fputs("{\"schemaVersion\":1,\"daemon\":{\"uiPort\":4013}}", file) >= 0 && fclose(file) == 0);
   CHECK(ci_run_cli(args, out, sizeof(out), err, sizeof(err)) == 0);
-  CHECK(strstr(out, "\"value\":4013") && !strstr(out, "\"value\":4012"));
+  CHECK(strstr(out, "\"value\": 4013") && !strstr(out, "\"value\": 4012"));
   args[5] = "--firebase-json";
   CHECK(ci_run_cli(args, out, sizeof(out), err, sizeof(err)) == 2);
   args[6] = "firebase.json";
   CHECK(ci_run_cli(args, out, sizeof(out), err, sizeof(err)) == 0);
-  CHECK(strstr(out, "explicit (--firebase-json)") && strstr(out, "\"value\":4012") && !strstr(out, "\"value\":4013"));
+  CHECK(strstr(out, "explicit (--firebase-json)") && strstr(out, "\"value\": 4012") && !strstr(out, "\"value\": 4013"));
   CHECK(unlink("firebase.json") == 0 && unlink("fireemu.json") == 0 && unlink("build") == 0);
   CHECK(chdir(cwd) == 0 && rmdir(dir) == 0);
 }

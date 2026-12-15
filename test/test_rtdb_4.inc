@@ -186,7 +186,7 @@ static int rt4_tree_refusal(rt4_db_t *db, femu_rtdb_err_t err, const femu_rtdb_b
   CHECK(err != FEMU_RTDB_ERR_OOM);
   if (err == FEMU_RTDB_ERR_PRIORITY_ON_ABSENT_NODE) return rt4_refuse(db, "could not set priority on non-existent node");
   if (patch) return rt4_refuse(db, RT4_PATCH_TEXT);
-  if (!body->has_refused_key) return rt4_refuse(db, RT4_PARSE_TEXT);
+  if (!body || !body->has_refused_key) return rt4_refuse(db, RT4_PARSE_TEXT);
   (void)snprintf(db->error, sizeof(db->error),
                  "Invalid data; couldn't parse key beginning at %zu:%zu. Key value can't be empty or contain $ # [ ] / or .",
                  body->refused_line, body->refused_column);
@@ -267,7 +267,7 @@ static int rt4_write(rt4_db_t *db, bool strict, char method, const char *path_te
     } else {
       femu_rtdb_err_t err =
         femu_rtdb_tree_set_child(&db->tree, &path, (const uint8_t *)RT4_PUSH_ID, id_len, body.json, context, NULL);
-      if (err != FEMU_RTDB_OK) status = rt4_tree_refusal(db, err, &body, false);
+      if (err != FEMU_RTDB_OK) status = rt4_tree_refusal(db, err, NULL, false);
     }
   } else {
     femu_rtdb_err_t err = femu_rtdb_tree_set(&db->tree, &path, body.json, context, NULL);
@@ -1071,6 +1071,25 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_members_official(void) {
 /* --- O7: the union of every value a key was given --- */
 
 static FEMU_TEST_NOINLINE void test_rtdb_4_members_union(void) {
+  /* A left fold copies about 200 million members here and exhausts this arena. */
+  {
+    char *text = malloc(600000U);
+    CHECK(text != NULL);
+    text[0] = '{';
+    size_t n = 1;
+    for (unsigned i = 0; i < 20000; ++i)
+      n += (size_t)snprintf(text + n, 30, "\"a\":{\".p%u\":1},", i);
+    strcpy(text + n, "\"a\":{\".value\":1},\"a\":{\"child\":2}}");
+    femu_arena_t arena;
+    CHECK(femu_arena_init_bounded(&arena, 32U << 20, 32U << 20));
+    femu_rtdb_json_read_opts_t opts = {FEMU_RTDB_JSON_LONE_REPLACE, '?', FEMU_RTDB_JSON_MEMBERS_UNION, 0, false, false};
+    femu_rtdb_json_read_t read;
+    CHECK(femu_rtdb_json_read((const uint8_t *)text, strlen(text), &opts, &arena, &read) == FEMU_RTDB_JSON_READ_OK);
+    const femu_rtdb_json_t *a = femu_rtdb_json_member(read.json, "a");
+    CHECK(a && a->count == 20001 && femu_rtdb_json_member(a, "child") && !femu_rtdb_json_member(a, ".value"));
+    femu_arena_destroy(&arena);
+    free(text);
+  }
   static const char *const cases[][2] = {
     {"{\"a\":1}", "{\"a\":1}"},
     {"{\"a\":1,\"a\":2}", "{\"a\":2}"},
@@ -1871,17 +1890,15 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_body_read(void) {
     /* A repeated key whose first value holds a lone surrogate escape. */
     rt4_expect_body_text('p', strict != 0, "{\"a\":\"\\ud800\",\"a\":null}", strict != 0 ? "ERR\t-\t61,61\t-\t11" : "{\"a\":\"?\"}\t-\t61,61\t-\t11");
   }
-  /* A null `.value` alone is unrecorded in production: the emulator profile refuses it as the official emulator
-     does, the strict profile reads it as it stands. */
+  /* Both profiles refuse a lone null .value. */
   rt4_expect_body_text('p', false, "{\".value\":null}", "ERR\t-\t2e76616c7565\t-\t10");
-  rt4_expect_body_text('p', true, "{\".value\":null}", "{\".value\":null}\t-\t2e76616c7565\t-\t10");
+  rt4_expect_body_text('p', true, "{\".value\":null}", "ERR\t-\t2e76616c7565\t-\t10");
   rt4_expect_body_text('o', false, "{\".value\":null}", "ERR\t{\".value\":null}\t2e76616c7565\t-\t10");
-  rt4_expect_body_text('o', true, "{\".value\":null}", "{\".value\":null}\t-\t2e76616c7565\t-\t10");
+  rt4_expect_body_text('o', true, "{\".value\":null}", "ERR\t{\".value\":null}\t2e76616c7565\t-\t10");
   rt4_expect_body_text('p', false, "{\"w\":{\".value\":null},\"keep\":1}", "ERR\t-\t77,6b656570\t-\t10");
-  rt4_expect_body_text('p', true, "{\"w\":{\".value\":null},\"keep\":1}", "{\"keep\":1,\"w\":{\".value\":null}}\t-\t77,6b656570\t-\t10");
+  rt4_expect_body_text('p', true, "{\"w\":{\".value\":null},\"keep\":1}", "ERR\t-\t77,6b656570\t-\t10");
   rt4_expect_body_text('a', false, "{\"w\":{\".value\":null},\"keep\":1}", "ERR\t-\t77,6b656570\t-\t10");
   rt4_expect_body_text('a', false, "{\".value\":null}", "{\".value\":null}\t-\t2e76616c7565\t-\t10");
-  /* a_lone_null_value_is_a_null_under_strict_only, through the writes. */
   static const struct {
     char method;
     const char *body;
@@ -1890,9 +1907,9 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_body_read(void) {
     int strict;
     const char *strict_export;
   } lone[] = {
-    {'p', "{\".value\":null}", 400, "{\"old\":1}", 200, "null"},
-    {'o', "{\".value\":null}", 400, "{\"old\":1}", 200, "{\"old\":1}"},
-    {'p', "{\"w\":{\".value\":null},\"keep\":1}", 400, "{\"old\":1}", 200, "{\"keep\":1}"},
+    {'p', "{\".value\":null}", 400, "{\"old\":1}", 400, "{\"old\":1}"},
+    {'o', "{\".value\":null}", 400, "{\"old\":1}", 400, "{\"old\":1}"},
+    {'p', "{\"w\":{\".value\":null},\"keep\":1}", 400, "{\"old\":1}", 400, "{\"old\":1}"},
     {'p', "{\".priority\":3,\".value\":null}", 400, "{\"old\":1}", 400, "{\"old\":1}"},
     {'p', "{\".value\":null,\".value\":1}", 400, "{\"old\":1}", 400, "{\"old\":1}"},
     {'p', "{\"w\":{\".value\":null},\"keep\":1,\"keep\":2}", 400, "{\"old\":1}", 400, "{\"old\":1}"},
@@ -2363,10 +2380,8 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_tsv_member_order(void) {
       }
       femu_rtdb_json_script_puts(&object, "}");
       CHECK(strcmp(cols[1], "200") == 0 || strcmp(cols[1], "400") == 0);
-      /* A null `.value` alone is unrecorded in production: the strict profile reads it as a null. */
-      bool lone_null = strict != 0 && strcmp(cols[0], "W") == 0;
-      bool accepted = lone_null || strcmp(cols[1], "200") == 0;
-      const char *stored = lone_null ? "null" : cols[2];
+      bool accepted = strcmp(cols[1], "200") == 0;
+      const char *stored = cols[2];
       for (int post = 0; post <= 1; post++) {
         for (int nested = 0; nested <= 1; nested++) {
           char path[64], at[96], label[256];

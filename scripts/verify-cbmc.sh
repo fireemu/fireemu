@@ -149,13 +149,29 @@ run_cbmc() {
       *" --unsigned-overflow-check "*) tmc_extra="--unsigned-overflow-check" ;;
     esac
     tmc_rc=0
+    tmc_out=$(mktemp "${TMPDIR:-/tmp}/tmc-out.XXXXXX")
     # shellcheck disable=SC2086
-    "$tmc_bin" --engine independent --timeout-ms "${FEMU_TMC_TIMEOUT_MS:-30000}" --unwind "$tmc_uw" $tmc_extra $INC_FLAGS $extra_cpp "$src" "$fn" || tmc_rc=$?
+    "$tmc_bin" --engine independent --timeout-ms "${FEMU_TMC_TIMEOUT_MS:-30000}" --unwind "$tmc_uw" $tmc_extra $INC_FLAGS $extra_cpp "$src" "$fn" >"$tmc_out" 2>&1 || tmc_rc=$?
+    cat "$tmc_out"
+    # tmc takes one --unwind and has no --unwindset, so a loop the proof bounds higher by name (femu_ps_ct_equal.0:21
+    # under --unwind 9) fails tmc's unwinding assertion. CBMC applies the per-loop bounds and checks every property of
+    # the proof again, so it decides those proofs.
+    tmc_unwind_only=0
+    if [ "$tmc_rc" -eq 10 ] && grep -q '^unwinding assertion$' "$tmc_out"; then
+      case " $cbmc_args " in
+        *" --unwindset "*) tmc_unwind_only=1 ;;
+      esac
+    fi
+    rm -f "$tmc_out"
     if [ "$tmc_rc" -eq 0 ]; then
       return 0
     fi
-    if [ "$tmc_rc" -eq 10 ] || [ "$checker_pref" = "tmc" ]; then
+    if [ "$tmc_unwind_only" = 1 ] && [ "$checker_pref" != "tmc" ]; then
+      echo "[tmc] fallback to cbmc for $fn (unwinding assertion under --unwind $tmc_uw; the proof sets --unwindset)" >&2
+    elif [ "$tmc_rc" -eq 10 ] || [ "$checker_pref" = "tmc" ]; then
       return "$tmc_rc"
+    else
+      echo "[tmc] fallback to cbmc for $fn (exit=$tmc_rc)" >&2
     fi
     echo "[tmc] fallback to cbmc for $fn (exit=$tmc_rc)" >&2
   fi
@@ -263,6 +279,7 @@ harness verification/cbmc/verify_utf8_path.c proof_firestore_id_safety 0 "" "--u
 harness verification/cbmc/verify_order_key.c proof_order_key_bounds 0 "" "--unwind 12"
 harness verification/cbmc/verify_json_crypto.c proof_crypto_task_base64 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_json_number_kind.c proof_json_number_kinds_with_options 0 "-DFEMU_SCALAR_SCANS" "--object-bits 12 --unwind 4 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_rest_json.c proof_rest_json_positions 0 "" "--object-bits 12 --unwind 6 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_json_crypto.c proof_json_escape_bounds 0 "" "--object-bits 12 --unwind 4"
 harness verification/cbmc/verify_json_crypto.c proof_json_decimal_append 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_json_number_kind.c proof_json_single_digit_number_kind 0 "-DFEMU_SCALAR_SCANS" "--unwind 4 --drop-unused-functions --slice-formula"
@@ -338,6 +355,7 @@ harness verification/cbmc/verify_listen_backlog.c proof_listen_backlog 0 "" "--u
 harness verification/cbmc/verify_listen_ids.c proof_listen_ids 0 "" "--unwind 6 --unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_listen_query.c proof_listen_query 0 "" "--unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_cli_exec.c proof_cli_exec 0 "" "--unwind 2 --unsigned-overflow-check"
+harness verification/cbmc/verify_cli_up_banner.c proof_cli_up_banner 0 "" "--unwind 2"
 harness verification/cbmc/verify_cli_only.c proof_cli_only 0 "-Inative/pubsub" "--unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_control_diagnostics.c proof_control_diagnostics 0 "" "--drop-unused-functions --slice-formula --unwind 20 --unsigned-overflow-check --memory-leak-check"
 harness verification/cbmc/verify_restore_reply.c proof_restore_reply 0 "" "--drop-unused-functions --slice-formula --unwind 65 --unsigned-overflow-check"
@@ -481,6 +499,7 @@ harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_count_digits 0 "-
 harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_table_lookup 1 "-Inative/rtdb" "--unwind 6"
 harness verification/cbmc/verify_rtdb_regex.c proof_rtdb_regex_utf8_units 0 "-Inative/rtdb" "--unwind 7"
 # Realtime Database JSON: the layout of Java's Double.toString against its length kernel, the malformed length of the body decoding.
+harness verification/cbmc/verify_rtdb_json.c proof_rtdb_union_width 0 "" "--unwind 2"
 harness verification/cbmc/verify_rtdb_json.c proof_rtdb_java_double_layout 0 "" "--unwind 34"
 harness verification/cbmc/verify_rtdb_json.c proof_rtdb_body_malformed_len 0 "" "--unwind 7"
 # Realtime Database REST: the namespace a request addresses (the tenant boundary), percent escapes, JSONP callbacks.

@@ -1,0 +1,5 @@
+Scheme: http, https, upper, custom, digit, short, missing
+User: none, password, escaped, repeated
+Host: dns, upper, dot, empty, ipv6, bare, broken, escaped, unicode, ipv4, space, control
+Port: none, empty, zero, normal, max, overflow, plus, text
+Tail: none, path, query, fragment, space, control, unicode, escape

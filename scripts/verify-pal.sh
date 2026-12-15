@@ -104,6 +104,7 @@ verify_kernel() {
 FEMU_SUMMARY_RE='^pal-summary:'
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 
+verify_kernel "femu_serde_position" "native/json/femu_serde_position.h" femu_serde_peek_position
 verify_kernel "femu_stream_initial" "native/io/femu_product_port.c" \
   femu_stream_initial_next femu_stream_initial_trailer femu_stream_initial_fits femu_h2_can_pull femu_write_wait_for_end femu_write_attach_terminal femu_write_poll_buffered_end
 
@@ -275,9 +276,9 @@ verify_kernel "femu_rtdb_hash" "native/rtdb/femu_rtdb_hash.c" \
   femu_rtdb_hash_hex_char femu_rtdb_hash_b64_char
 verify_kernel "femu_rtdb_query" "native/rtdb/femu_rtdb_query.c" \
   femu_rtdb_rank_cmp femu_rtdb_order_then femu_rtdb_bound_key_tie femu_rtdb_bound_admits key_prefix_complete
-# 17. Realtime Database JSON: the layout of Java's Double.toString (2 kernels)
+# 17. Realtime Database JSON: Java double layout and member union (3 kernels)
 verify_kernel "femu_rtdb_json" "native/rtdb/femu_rtdb_json.c" \
-  femu_rtdb_java_double_is_plain femu_rtdb_java_double_length
+  femu_rtdb_java_double_is_plain femu_rtdb_java_double_length femu_rtdb_union_width
 
 # 18. Realtime Database REST: namespace names, percent escapes, timeouts, limits, access without rules (6 kernels)
 verify_kernel "femu_rtdb_namespace" "native/rtdb/femu_rtdb_namespace.c" \
@@ -369,7 +370,7 @@ verify_kernel "functions_await_options" "native/functions/femu_fn_await_options.
 verify_kernel "functions_named_wait" "native/functions/femu_fn_await_scope.h" femu_fn_await_owns femu_fn_await_project_fits
 verify_kernel "femu_functions_event_trace" "native/functions/femu_functions_event_trace.h" femu_fn_event_trace_enabled femu_fn_event_trace_nonzero femu_fn_event_trace_object
 verify_kernel "femu_appcheck_text" "native/io/femu_appcheck_text.h" femu_appcheck_escape_scalar femu_appcheck_hex_value femu_appcheck_ttl_valid femu_appcheck_binding_problem
-verify_kernel "femu_cli_exec" "tools/femu_cli_exec.h" femu_exec_refuse femu_exec_status femu_exec_seed_completed femu_inspector_port_valid
+verify_kernel "femu_cli_exec" "tools/femu_cli_exec.h" femu_exec_group_failed femu_exec_refuse femu_exec_status femu_exec_seed_completed femu_inspector_port_valid
 verify_kernel "femu_cli_only" "native/io/femu_cli_only.h" femu_only_qualifier femu_only_space_width femu_only_startable
 verify_kernel "femu_control_diagnostics" "native/io/femu_control_diagnostics.h" femu_control_suffix_offset femu_control_function_action femu_fault_action_allowed femu_fault_occurrence femu_resources_quiet
 verify_kernel "femu_appcheck_fields" "native/io/femu_appcheck_fields.h" femu_appcheck_field_problem femu_appcheck_service_problem

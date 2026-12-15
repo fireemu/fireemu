@@ -4,6 +4,8 @@
  *         F N    femu_format_rfc3339 of N nanoseconds: "<rfc3339|E> <protobuf|E>"
  *   glob: V HEX  femu_st_glob_refusal: "ok" or "err <message>"
  *         M HEX HEX  femu_st_glob_matches of the pattern and the name: "0" or "1"
+ *   urls: I HEX (IdP scheme), A HEX (push URI), H HEX (host without port), G HEX (normalized name or -),
+ *         T (signed and fixture continuation tag lengths)
  *   xml:  X HEX  femu_storage_xml_escape, in hex
  * test/conformance/compare_misc.py compares the answers with the reference's. */
 #include <stdio.h>
@@ -18,6 +20,9 @@
 #include "femu_tzdb_bundle.h"
 #include "femu_storage_disposition.h"
 #include "femu_wire.h"
+#include "femu_auth_internal.h"
+#include "femu_host_guard.h"
+#include "femu_ps_pb_delivery.h"
 
 static size_t unhex(const char *s, uint8_t *out) {
   size_t n = 0;
@@ -63,12 +68,14 @@ static __int128 parse_i128(const char *s) {
 
 int main(int argc, char **argv) {
   if (argc != 2 || (strcmp(argv[1], "time") != 0 && strcmp(argv[1], "glob") != 0 && strcmp(argv[1], "xml") != 0 &&
-                    strcmp(argv[1], "tz") != 0 && strcmp(argv[1], "disposition") != 0 && strcmp(argv[1], "origin") != 0)) {
-    fprintf(stderr, "usage: misc_driver time|glob|xml|tz|disposition|origin\n");
+                    strcmp(argv[1], "tz") != 0 && strcmp(argv[1], "disposition") != 0 && strcmp(argv[1], "origin") != 0 &&
+                    strcmp(argv[1], "urls") != 0)) {
+    fprintf(stderr, "usage: misc_driver time|glob|xml|tz|disposition|origin|urls\n");
     return 2;
   }
-  static char line[1U << 16];
-  static uint8_t a[1U << 15], b[1U << 15];
+  /* Allow hex input on both sides of the http crate's 65534-byte URI limit. */
+  static char line[1U << 18];
+  static uint8_t a[1U << 17], b[1U << 17];
   while (fgets(line, sizeof(line), stdin) != NULL) {
     line[strcspn(line, "\n")] = '\0';
     if (line[0] == '\0') continue;
@@ -148,6 +155,27 @@ int main(int argc, char **argv) {
       else if (out.len == 0U) putchar('-');
       for (size_t i = 0; ok && i < out.len; i++) printf("%02x", out.ptr[i]);
       femu_arena_destroy(&arena);
+    } else if (line[0] == 'T') {
+      printf("%zu %zu", oidc_authority_len(FEMU_OIDC_AUTHORITY_SIGNED), oidc_authority_len(FEMU_OIDC_AUTHORITY_FIXTURE));
+    } else if (strchr("IAHG", line[0]) != NULL && strcmp(argv[1], "urls") == 0) {
+      size_t n = unhex(line + 2, a);
+      femu_slice_t input = femu_slice_from_bytes(a, n);
+      if (line[0] == 'I') {
+        printf("%d", auth_idp_uri_is_absolute(input));
+      } else if (line[0] == 'A') {
+        printf("%d", femu_ps_pb_push_endpoint_is_http_uri(input));
+      } else {
+        char name[FEMU_HOST_MAX_NAME_BYTES + 1U];
+        size_t len;
+        if (line[0] == 'H') {
+          femu_slice_t host = femu_storage_host_without_port(input);
+          for (size_t i = 0; i < host.len; i++) printf("%02x", host.ptr[i]);
+        } else if (femu_host_normalize_name(a, n, name, sizeof(name), &len)) {
+          for (size_t i = 0; i < len; i++) printf("%02x", (unsigned char)name[i]);
+        } else {
+          putchar('-');
+        }
+      }
     } else if (line[0] == 'O') {
       /* O <hex origin>: 1 when femu_origin_is_loopback admits it as a browser origin, else 0. */
       size_t n = unhex(line + 2, a);

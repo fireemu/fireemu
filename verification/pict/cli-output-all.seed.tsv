@@ -1,0 +1,7 @@
+Command	Shape	Suite
+up	normal	absent
+exec	normal	absent
+env	normal	live
+clock	normal	live
+ctl	normal	live
+emulators:export	normal	live

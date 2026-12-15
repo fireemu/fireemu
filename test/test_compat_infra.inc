@@ -434,7 +434,7 @@ static const ci_toml_case_t k_ci_toml[] = {
      "\"e\":[1,2],\"f\":{}}}}",
      NULL},
     {"[x]\n[x.y]\nz = 1\n[w]\n", "{\"x\":{\"y\":{\"z\":1}},\"w\":{}}", NULL},
-    {"schemaVersion = 1\nprofile = \"strict\n", NULL, "t.toml:2:11: unterminated string"},
+    {"schemaVersion = 1\nprofile = \"strict\n", NULL, "t.toml:2:18: invalid basic string, expected `\"`"},
     {"a = 1\na = 2\n", NULL, "t.toml:2:1: duplicate key"},
     {"[a]\n[a]\n", NULL, "t.toml:2:2: duplicate key"},
     {"a = 1\n[a]\n", NULL, "t.toml:2:2: duplicate key"},
@@ -497,18 +497,18 @@ static const ci_toml_case_t k_ci_toml[] = {
     {"a = 0x10\n", "{\"a\":16}", NULL},
     {"a = \"\"\"x\"\"\"\n", "{\"a\":\"x\"}", NULL},
     {"[[a]]\n", "{\"a\":[{}]}", NULL},
-    {"a = \"\\q\"\n", NULL, "t.toml:1:5: invalid escape"},
-    {"a = \"\\ud800\"\n", NULL, "t.toml:1:5: invalid escape"},
+    {"a = \"\\q\"\n", NULL, "t.toml:1:7: missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`"},
+    {"a = \"\\ud800\"\n", NULL, "t.toml:1:8: invalid value, expected unicode hexadecimal value"},
     {"a = 1 b\n", NULL, "t.toml:1:5: string values must be quoted, expected literal string"},
-    {"= 1\n", NULL, "t.toml:1:1: expected a key"},
-    {"a 1\n", NULL, "t.toml:1:3: expected ="},
-    {"a = [1,\n", NULL, "t.toml:2:1: unterminated array"},
+    {"= 1\n", NULL, "t.toml:1:1: unquoted keys cannot be empty, expected letters, numbers, `-`, `_`"},
+    {"a 1\n", NULL, "t.toml:1:3: key with no value, expected `=`"},
+    {"a = [1,\n", NULL, "t.toml:1:8: unclosed array, expected `]`"},
     {"a = {b = 1\n", NULL, "t.toml:1:11: unclosed inline table, expected `}`"},
     {"a = 99999999999999999999\n", NULL, "t.toml:1:5: invalid type: integer `99999999999999999999` as i128, expected any valid TOML value"},
     {"a = 01\n", NULL, "t.toml:1:5: unexpected leading zero, expected nothing"},
     {"a = \"x\ty\"\n", "{\"a\":\"x\\ty\"}", NULL},
-    {"a = \"x\x01y\"\n", NULL, "t.toml:1:5: control character in a string"},
-    {"[a\n", NULL, "t.toml:1:3: expected ]"},
+    {"a = \"x\x01y\"\n", NULL, "t.toml:1:7: invalid basic string, expected non-double-quote visible characters, `\\`"},
+    {"[a\n", NULL, "t.toml:1:3: unclosed table, expected `]`"},
 };
 
 static FEMU_TEST_NOINLINE void test_compat_infra_config_toml(void) {
@@ -547,7 +547,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_toml(void) {
   CHECK(strcmp(err, "unknown config key \"bogus\"") == 0);
   CHECK(!femu_config_parse(femu_slice_from_cstr("schemaVersion = 1\nprofile = \"emulator\n"), true, "t.toml", &cfg, NULL,
                            NULL, err, sizeof(err)));
-  CHECK(strcmp(err, "t.toml:2:11: unterminated string") == 0);
+  CHECK(strcmp(err, "t.toml:2:20: invalid basic string, expected `\"`") == 0);
 }
 
 /* Hostile documents: a NUL byte, invalid UTF-8, an oversized file, nesting deeper than the parser allows, control
@@ -561,7 +561,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_refusals(void) {
   CHECK(strcmp(err, "config holds a NUL byte") == 0);
   CHECK(!femu_config_parse(femu_slice_from_bytes(k_nul, sizeof(k_nul) - 1U), true, "t.toml", &cfg, NULL, NULL, err,
                            sizeof(err)));
-  CHECK(strcmp(err, "config holds a NUL byte") == 0);
+  CHECK(strcmp(err, "t.toml:1:1: invalid key-value pair, expected key") == 0);
   static const uint8_t k_utf8[] = "{\"schemaVersion\":1,\"profile\":\"\xff\"}";
   CHECK(!femu_config_parse(femu_slice_from_bytes(k_utf8, sizeof(k_utf8) - 1U), false, "t.json", &cfg, NULL, NULL, err,
                            sizeof(err)));
@@ -803,32 +803,32 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
 static const ci_toml_case_t k_ci_toml_edges[] = {
     {"a = 1\r\nb = 2\r\n", "{\"a\":1,\"b\":2}", NULL},
     {"a = 1\rb = 2\n", NULL, "t.toml:1:7: carriage return must be followed by newline, expected newline"},
-    {"a = 1\nb", NULL, "t.toml:2:2: expected ="},
+    {"a = 1\nb", NULL, "t.toml:2:2: key with no value, expected `=`"},
     {"a = \"\\u0030\\u0039\\u0061\\u0066\\u0041\\u0046\\u00C9\\u00e9\"",
      "{\"a\":\"09afAF\\u00c9\\u00e9\"}", NULL},
     {"a = \"\\u007f\\u0080\\u07FF\\u0800\\uFFFF\\U00010000\\U0010FFFF\\uD7FF\\uE000\"",
      "{\"a\":\"\\u007f\\u0080\\u07ff\\u0800\\uffff\\ud800\\udc00\\udbff\\udfff\\ud7ff\\ue000\"}", NULL},
-    {"a = \"\\u00/0\"", NULL, "t.toml:1:5: invalid escape"},
-    {"a = \"\\u00:0\"", NULL, "t.toml:1:5: invalid escape"},
-    {"a = \"\\u00`0\"", NULL, "t.toml:1:5: invalid escape"},
-    {"a = \"\\u00g0\"", NULL, "t.toml:1:5: invalid escape"},
-    {"a = \"\\u00@0\"", NULL, "t.toml:1:5: invalid escape"},
-    {"a = \"\\u00G0\"", NULL, "t.toml:1:5: invalid escape"},
-    {"a = \"\\U00110000\"", NULL, "t.toml:1:5: invalid escape"},
-    {"a = \"\\uDFFF\"", NULL, "t.toml:1:5: invalid escape"},
-    {"a = \"\\u00e9", NULL, "t.toml:1:5: unterminated string"},
-    {"a = \"\\u00e", NULL, "t.toml:1:5: invalid escape"},
-    {"a = \"\\", NULL, "t.toml:1:5: invalid escape"},
-    {"a = \"x\x1fy\"", NULL, "t.toml:1:5: control character in a string"},
-    {"a = 'x\x7fy'", NULL, "t.toml:1:5: control character in a string"},
+    {"a = \"\\u00/0\"", NULL, "t.toml:1:10: too few unicode value digits, expected unicode hexadecimal value"},
+    {"a = \"\\u00:0\"", NULL, "t.toml:1:10: too few unicode value digits, expected unicode hexadecimal value"},
+    {"a = \"\\u00`0\"", NULL, "t.toml:1:10: too few unicode value digits, expected unicode hexadecimal value"},
+    {"a = \"\\u00g0\"", NULL, "t.toml:1:10: too few unicode value digits, expected unicode hexadecimal value"},
+    {"a = \"\\u00@0\"", NULL, "t.toml:1:10: too few unicode value digits, expected unicode hexadecimal value"},
+    {"a = \"\\u00G0\"", NULL, "t.toml:1:10: too few unicode value digits, expected unicode hexadecimal value"},
+    {"a = \"\\U00110000\"", NULL, "t.toml:1:8: invalid value, expected unicode hexadecimal value"},
+    {"a = \"\\uDFFF\"", NULL, "t.toml:1:8: invalid value, expected unicode hexadecimal value"},
+    {"a = \"\\u00e9", NULL, "t.toml:1:12: invalid basic string, expected `\"`"},
+    {"a = \"\\u00e", NULL, "t.toml:1:11: invalid basic string, expected `\"`"},
+    {"a = \"\\", NULL, "t.toml:1:7: invalid basic string, expected `\"`"},
+    {"a = \"x\x1fy\"", NULL, "t.toml:1:7: invalid basic string, expected non-double-quote visible characters, `\\`"},
+    {"a = 'x\x7fy'", NULL, "t.toml:1:7: invalid literal string, expected non-single-quote visible characters"},
     {"AZaz09_- = 1", "{\"AZaz09_-\":1}", NULL},
-    {"a@ = 1", NULL, "t.toml:1:2: expected ="},
-    {"a[ = 1", NULL, "t.toml:1:2: expected ="},
-    {"a` = 1", NULL, "t.toml:1:2: expected ="},
-    {"a{ = 1", NULL, "t.toml:1:2: expected ="},
-    {"a/ = 1", NULL, "t.toml:1:2: expected ="},
-    {"a: = 1", NULL, "t.toml:1:2: expected ="},
-    {"@ = 1", NULL, "t.toml:1:1: expected a key"},
+    {"a@ = 1", NULL, "t.toml:1:2: invalid unquoted key, expected letters, numbers, `-`, `_`"},
+    {"a[ = 1", NULL, "t.toml:1:2: key with no value, expected `=`"},
+    {"a` = 1", NULL, "t.toml:1:2: invalid unquoted key, expected letters, numbers, `-`, `_`"},
+    {"a{ = 1", NULL, "t.toml:1:2: key with no value, expected `=`"},
+    {"a/ = 1", NULL, "t.toml:1:2: invalid unquoted key, expected letters, numbers, `-`, `_`"},
+    {"a: = 1", NULL, "t.toml:1:2: invalid unquoted key, expected letters, numbers, `-`, `_`"},
+    {"@ = 1", NULL, "t.toml:1:1: invalid unquoted key, expected letters, numbers, `-`, `_`"},
     {"a = 9223372036854775807\nb = -9223372036854775808\nc = -0\nd = 0\ne = +1_000",
      "{\"a\":9223372036854775807,\"b\":-9223372036854775808,\"c\":0,\"d\":0,\"e\":1000}", NULL},
     {"a = 9223372036854775808", NULL, "t.toml:1:5: u64 value was too large"},
@@ -841,9 +841,9 @@ static const ci_toml_case_t k_ci_toml_edges[] = {
     {"a = +", NULL, "t.toml:1:5: string values must be quoted, expected literal string"},
     {"a = -", NULL, "t.toml:1:5: string values must be quoted, expected literal string"},
     {"a = 1:0", NULL, "t.toml:1:5: invalid time, expected a two-digit hour (HH)"},
-    {"a = 1/2", NULL, "t.toml:1:6: expected the end of the line"},
-    {"a = [", NULL, "t.toml:1:6: unterminated array"},
-    {"a = [1", NULL, "t.toml:1:7: unterminated array"},
+    {"a = 1/2", NULL, "t.toml:1:5: string values must be quoted, expected literal string"},
+    {"a = [", NULL, "t.toml:1:6: unclosed array, expected `]`"},
+    {"a = [1", NULL, "t.toml:1:7: unclosed array, expected `]`"},
     {"a = [1 2]", NULL, "t.toml:1:6: string values must be quoted, expected literal string"},
     {"a = {b = 1,", NULL, "t.toml:1:12: unclosed inline table, expected `}`"},
     {"a = {b = 1 c}", NULL, "t.toml:1:10: string values must be quoted, expected literal string"},
@@ -855,6 +855,14 @@ static const ci_toml_case_t k_ci_toml_edges[] = {
     {"a = {b = 1,}", "{\"a\":{\"b\":1}}", NULL},
     {"a = [1]", "{\"a\":[1]}", NULL},
     {"a = 1_2", "{\"a\":12}", NULL},
+    /* Separator neighbours at the top of each digit range (tmtc survivors on femu_toml_digit thresholds). */
+    {"a = 9_9.9_9", "{\"a\":99.99}", NULL},
+    {"a = 0xf_f", "{\"a\":255}", NULL},
+    {"a = 0x1_f", "{\"a\":31}", NULL},
+    {"a = 0o7_7", "{\"a\":63}", NULL},
+    {"a = 0b1_1", "{\"a\":3}", NULL},
+    {"a = 0x1__2", NULL, "t.toml:1:8: `_` may only go between digits, expected nothing"},
+    {"a = 9__9.0", NULL, "t.toml:1:6: `_` may only go between digits, expected nothing"},
     {"a = [+1_0.0_1e+0_1, 0xF_f, 0o1_7, 0b1_0]", "{\"a\":[10.01e+01,255,15,2]}", NULL},
     {"a = -0.0", "{\"a\":-0.0}", NULL},
     {"a = 0x1_", NULL, "t.toml:1:8: `_` may only go between digits, expected nothing"},
@@ -906,7 +914,7 @@ static const ci_toml_case_t k_ci_toml_edges[] = {
     {"a = 1 ", "{\"a\":1}", NULL},
     {"a = 1 # c", "{\"a\":1}", NULL},
     {"a = 1 b", NULL, "t.toml:1:5: string values must be quoted, expected literal string"},
-    {"a = [ # c", NULL, "t.toml:1:10: unterminated array"},
+    {"a = [ # c", NULL, "t.toml:1:6: unclosed array, expected `]`"},
 };
 
 static FEMU_TEST_NOINLINE void test_compat_infra_toml_edges(void) {
@@ -1161,6 +1169,24 @@ static FEMU_TEST_NOINLINE void test_compat_infra_route_tables_decline(void) {
   femu_server_destroy(&srv);
 }
 
+/* `make test-leaks` runs the tests under leaks(1) with MallocStackLogging set. Every process that inherits it (the
+ * command `femu_cli exec` runs, too) writes `name(pid) MallocStackLogging: ...` notices on stderr, and unsetting the
+ * variable only changes the notice. Those lines come from libmalloc, not from femu_cli, so they are dropped here. */
+static void ci_drop_malloc_notices(char *text) {
+  char *w = text;
+  for (const char *r = text; *r != '\0';) {
+    const char *eol = strchr(r, '\n');
+    size_t n = eol != NULL ? (size_t)(eol - r) + 1U : strlen(r);
+    const char *mark = strstr(r, ") MallocStackLogging: ");
+    if (mark == NULL || mark >= r + n) {
+      memmove(w, r, n);
+      w += n;
+    }
+    r += n;
+  }
+  *w = '\0';
+}
+
 /* Runs `./build/femu_cli` with `args` (NULL-terminated) and `stdin` from /dev/null; collects stdout and stderr. */
 static int ci_run_cli(const char *const *args, char *out, size_t out_cap, char *errout, size_t err_cap) {
   int po[2], pe[2];
@@ -1193,6 +1219,7 @@ static int ci_run_cli(const char *const *args, char *out, size_t out_cap, char *
   }
   out[on] = '\0';
   errout[en] = '\0';
+  ci_drop_malloc_notices(errout);
   close(po[0]);
   close(pe[0]);
   int wstatus = 0;
@@ -1207,13 +1234,13 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   static char out[8192], errout[8192];
   static const char *const k_version[] = {"femu_cli", "--version", NULL};
   CHECK(ci_run_cli(k_version, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "femu_cli " FEMU_VERSION "\n") == 0 && errout[0] == '\0');
+  CHECK(strcmp(out, "fireemu 0.79.4\n") == 0 && errout[0] == '\0');
   static const char *const k_short[] = {"femu_cli", "-V", NULL};
   CHECK(ci_run_cli(k_short, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "femu_cli " FEMU_VERSION "\n") == 0);
+  CHECK(strcmp(out, "fireemu 0.79.4\n") == 0);
   static const char *const k_extra[] = {"femu_cli", "--version", "x", NULL};
   CHECK(ci_run_cli(k_extra, out, sizeof(out), errout, sizeof(errout)) == 2);
-  CHECK(out[0] == '\0' && strcmp(errout, "usage: femu_cli --version\n") == 0);
+  CHECK(out[0] == '\0' && strcmp(errout, "error: usage: fireemu --version\n") == 0);
 
   char dir[] = "/tmp/femu_ci_cli_XXXXXX";
   CHECK(mkdtemp(dir) != NULL);
@@ -1229,6 +1256,22 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   char want[512];
   snprintf(want, sizeof(want), "error: %s: unknown profile \"lenient\"\n", bad);
   CHECK(out[0] == '\0' && strcmp(errout, want) == 0);
+
+  char manifest[160], data[160], ns[192];
+  snprintf(manifest, sizeof(manifest), "%s/firebase-export-metadata.json", dir);
+  snprintf(data, sizeof(data), "%s/database_export", dir);
+  snprintf(ns, sizeof(ns), "%s/demo-t.json", data);
+  CHECK(mkdir(data, 0700) == 0);
+  fp = fopen(manifest, "wb");
+  CHECK(fp && fputs("{\"version\":\"1\",\"database\":{\"path\":\"database_export\"}}", fp) >= 0 && fclose(fp) == 0);
+  fp = fopen(ns, "wb");
+  CHECK(fp && fputs("{\".value\":null}", fp) >= 0 && fclose(fp) == 0);
+  const char *const invalid_import[] = {"femu_cli", "up", "--only", "database", "--database-port", "0",
+                                        "--project", "demo-t", "--import", dir, "--ready-file", ready, NULL};
+  CHECK(ci_run_cli(invalid_import, out, sizeof(out), errout, sizeof(errout)) == 1);
+  snprintf(want, sizeof(want), "error: --import %s: database: %s: Invalid data; couldn't parse JSON object, array, or value.\n", dir, ns);
+  CHECK(unlink(ns) == 0 && unlink(manifest) == 0 && rmdir(data) == 0);
+  CHECK(access(ready, F_OK) != 0 && strcmp(errout, want) == 0);
 
   /* A rules source that does not compile stops the start too. */
   fp = fopen(rules, "wb");
@@ -1247,6 +1290,8 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(fp != NULL && fputs("rules_version = '2';\nservice cloud.firestore { match /{d=**} { allow read; } }\n", fp) >= 0 &&
         fclose(fp) == 0);
   CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strstr(out, "fireemu up (v0.79.4)\n  config:           ") == out);
+  CHECK(strstr(out, "  firestore rules:  enforced from ") && strstr(out, rules));
   char banner[256];
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
   CHECK(strstr(out, banner) != NULL && strstr(strstr(out, banner) + 1, "  profile: ") == NULL);
@@ -1256,14 +1301,44 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   const char *const k_plain[] = {"femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--owner-stdin", NULL};
   CHECK(ci_run_cli(k_plain, out, sizeof(out), errout, sizeof(errout)) == 0);
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
-  CHECK(strstr(out, banner) != NULL);
+  CHECK(strstr(out, banner) != NULL && !*errout);
+  const char *const run[] = {"./build/femu_cli", "exec", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--", "echo", "child", NULL};
+  CHECK(ci_run_cli(run, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strstr(out, "  running command\nchild\n") != NULL && !*errout);
+  const char *const failed_start[] = {"femu_cli", "up", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--ui-port", "0",
+                                      "--ready-file", "/dev/null/ready", "--owner-stdin", NULL};
+  CHECK(ci_run_cli(failed_start, out, sizeof(out), errout, sizeof(errout)) == 1);
+  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && strstr(out, "fireemu up (v0.79.4)") == out);
+  const char *const failed_ready[] = {"./build/femu_cli", "exec", "--only", "auth", "--auth-port", "0", "--hub-port", "0",
+                                      "--ready-file", "/dev/null/ready", "--", "echo", "child", NULL};
+  CHECK(ci_run_cli(failed_ready, out, sizeof(out), errout, sizeof(errout)) == 1);
+  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && !strstr(out, "running command"));
+  const char *const seed[] = {"./build/femu_cli", "exec", "--only", "auth", "--auth-port", "0", "--hub-port", "0",
+                              "--seed", "echo seed", "--", "true", NULL};
+  CHECK(ci_run_cli(seed, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strstr(out, "  running seed command: echo seed\nseed\n  seed command completed\n  running command\n"));
+  const char *const unknown[] = {"femu_cli", "emulators:exec", "--bad", NULL};
+  CHECK(ci_run_cli(unknown, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(!*out && !strcmp(errout, "error: unknown argument --bad (run `fireemu emulators:exec --help` for the options)\n"));
+  const char *const config[] = {"femu_cli", "config", "bogus", NULL};
+  CHECK(ci_run_cli(config, out, sizeof(out), errout, sizeof(errout)) == 2);
+  CHECK(!*out && strstr(errout, "error: unknown config command bogus; usage: fireemu config show") == errout);
+  const char *const pinned[] = {"femu_cli", "up", "--only", "auth", "--http-port", "0", "--hub-port", "0",
+                                "--logging-port", "0", "--ui-port", "0", "--clock-start", "2026-08-29T12:01:00Z",
+                                "--owner-stdin", NULL};
+  CHECK(ci_run_cli(pinned, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strstr(out, "  totp clock:       TOTP codes are checked at the emulator clock,") != NULL);
+  fp = fopen(strict_cfg, "wb");
+  CHECK(fp != NULL && fputs("{\"schemaVersion\":1,\"auth\":{\"idTokenSigning\":\"session-rsa\"}}", fp) >= 0 && fclose(fp) == 0);
+  CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 0);
+  CHECK(strstr(out, "  id tokens:        RS256 (kid ") != NULL);
   /* Flags this build has no product for are refused, never dropped. */
   const char *const k_eventarc[] = {"femu_cli", "up", "--eventarc-port", "65536", NULL};
   CHECK(ci_run_cli(k_eventarc, out, sizeof(out), errout, sizeof(errout)) == 2);
-  CHECK(strcmp(errout, "femu_cli up: --eventarc-port must be a port from 0 to 65535\n") == 0);
+  CHECK(strcmp(errout, "error: --eventarc-port: number too large to fit in target type\n") == 0);
   const char *const k_tasks[] = {"femu_cli", "up", "--tasks-port", "65536", NULL};
   CHECK(ci_run_cli(k_tasks, out, sizeof(out), errout, sizeof(errout)) == 2);
-  CHECK(strcmp(errout, "femu_cli up: --tasks-port must be a port from 0 to 65535\n") == 0);
+  CHECK(strcmp(errout, "error: --tasks-port: number too large to fit in target type\n") == 0);
   CHECK(unlink(bad) == 0 && unlink(strict_cfg) == 0 && unlink(rules) == 0 && rmdir(dir) == 0);
 }
 

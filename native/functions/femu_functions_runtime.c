@@ -440,9 +440,13 @@ struct femu_fn_runtime {
   femu_fn_http_proxy_t proxies[FEMU_FN_MAX_HTTP_PROXIES];
 };
 
+const femu_fn_registry_t *femu_fn_runtime_registry(const femu_fn_runtime_t *rt) {
+  return &rt->registry;
+}
+
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 const femu_fn_registry_t *femu_fn_test_registry(const femu_fn_runtime_t *rt) {
-  return &rt->registry;
+  return femu_fn_runtime_registry(rt);
 }
 
 const femu_fn_outbox_t *femu_fn_test_outbox(const femu_fn_runtime_t *rt) {
@@ -7506,6 +7510,41 @@ static void rt_task_strict_error(fn_dynbuf_t *out, uint16_t status, const char *
   fn_db_puts(out, "\n  }\n}\n");
 }
 
+/* The reference visits the sorted Value maps from the request down to httpRequest. */
+static bool rt_task_unknown_field(fn_dynbuf_t *out, const femu_json_val_t *object,
+                                  const char *path, const char *const *names) {
+  if (object == NULL || object->kind != FEMU_JSON_OBJECT) return false;
+  for (size_t i = 0U; i < object->u.object_val.count; ++i) {
+    femu_slice_t key = object->u.object_val.members[i].key;
+    size_t j = 0U;
+    while (names[j] != NULL && !rt_slice_eq_cstr(key, names[j])) ++j;
+    if (names[j] != NULL) continue;
+    fn_dynbuf_t message;
+    fn_db_init(&message, 128U);
+    fn_db_puts(&message, "Invalid JSON payload received. Unknown name \"");
+    fn_db_append(&message, (const char *)key.ptr, key.len);
+    fn_db_puts(&message, "\"");
+    if (path != NULL) fn_db_printf(&message, " at '%s'", path);
+    fn_db_puts(&message, ": Cannot find field.");
+    if (message.oom) {
+      fn_db_free(&message);
+      out->oom = true;
+      return true;
+    }
+    fn_db_puts(out, "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": ");
+    fn_db_put_json_str(out, message.buf, message.len);
+    fn_db_puts(out, ",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n"
+                    "        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n");
+    if (path != NULL) fn_db_printf(out, "            \"field\": \"%s\",\n", path);
+    fn_db_puts(out, "            \"description\": ");
+    fn_db_put_json_str(out, message.buf, message.len);
+    fn_db_puts(out, "\n          }\n        ]\n      }\n    ]\n  }\n}\n");
+    fn_db_free(&message);
+    return true;
+  }
+  return false;
+}
+
 static void rt_task_strict_time_failure(fn_dynbuf_t *out, bool timestamp, bool duration) {
   const char *fields[2] = {"task.schedule_time", "task.dispatch_deadline"};
   const char *messages[2] = {
@@ -7706,6 +7745,16 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   int64_t secs = 0;
   uint32_t frac = 0U;
   if (strict) {
+    static const char *const request_fields[] = {"task", "responseView", NULL};
+    static const char *const task_fields[] = {"name", "appEngineHttpRequest", "httpRequest", "scheduleTime", "createTime",
+                                              "dispatchDeadline", "dispatchCount", "responseCount", "firstAttempt", "lastAttempt", NULL};
+    static const char *const http_fields[] = {"url", "httpMethod", "headers", "body", "oauthToken", "oidcToken", NULL};
+    if (rt_task_unknown_field(answer, request, NULL, request_fields) ||
+        rt_task_unknown_field(answer, task, "task", task_fields) ||
+        rt_task_unknown_field(answer, http, "task.http_request", http_fields)) {
+      *error = "out of memory";
+      return answer->oom ? 500U : 400U;
+    }
     bool bad_time = schedule.ptr != NULL && femu_parse_rfc3339(schedule, &due, NULL) != FEMU_CLOCK_OK;
     bool bad_duration = deadline != NULL && deadline->kind == FEMU_JSON_STRING &&
                         !femu_fn_task_strict_duration(deadline->u.str_val, &secs, &frac);

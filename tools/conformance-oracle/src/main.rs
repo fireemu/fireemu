@@ -9,6 +9,7 @@ mod core_json;
 mod core_jwt;
 mod core_disposition;
 mod core_loopback;
+mod urls;
 mod core_regex;
 mod core_regex_piece;
 mod core_time;
@@ -26,9 +27,13 @@ use std::io::{BufRead, Write};
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(mode) = args.next() else {
-        eprintln!("usage: conformance-oracle <toml|hpack|json|f64|ws|regex|regex-classes|time|glob|jwt|disposition|origin|unicode-tables> [FILE...]");
+        eprintln!("usage: conformance-oracle <toml|hpack|json|f64|ws|regex|regex-classes|time|glob|jwt|disposition|origin|urls|unicode-tables> [FILE...]");
         std::process::exit(2);
     };
+    if mode == "urls" {
+        urls::run();
+        return;
+    }
     if mode == "unicode-tables" {
         unicode_tables::print();
         return;

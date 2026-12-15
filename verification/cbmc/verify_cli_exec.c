@@ -8,6 +8,7 @@ uint16_t nondet_port(void);
 void proof_cli_exec(void) {
   bool deny = nondet_bool(), started = nondet_bool(), allowed = nondet_bool();
   assert(!femu_exec_refuse(deny, started, allowed) == (!deny || started || allowed));
+  assert(femu_exec_group_failed(deny, started) == (deny && !started));
   uint16_t port = nondet_port();
   assert(!femu_inspector_port_valid(port) == (port < 1024));
   uint8_t code = nondet_byte(), sig = nondet_byte();

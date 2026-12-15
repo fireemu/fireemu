@@ -17,9 +17,9 @@ CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generat
 LDFLAGS ?= -lm
 LDFLAGS += -pthread
 LDLIBS += -lz
-# Enterprise lexical analysis and time zone calendars use ICU when available.
+# Enterprise lexical analysis and time zone calendars use ICU when available (native builds only).
 ICU_PKG = PKG_CONFIG_PATH="/opt/homebrew/opt/icu4c/lib/pkgconfig:/usr/local/opt/icu4c/lib/pkgconfig:$(PKG_CONFIG_PATH)" pkg-config
-ICU_HAVE := $(shell $(ICU_PKG) --exists icu-i18n 2>/dev/null && echo 1 || echo 0)
+ICU_HAVE ?= $(if $(findstring -target ,$(CC)),0,$(shell $(ICU_PKG) --exists icu-i18n 2>/dev/null && echo 1 || echo 0))
 ifeq ($(ICU_HAVE),1)
 ICU_CFLAGS := -DFEMU_HAVE_ICU=1 $(shell $(ICU_PKG) --cflags icu-i18n)
 ICU_LIBS := $(shell $(ICU_PKG) --libs icu-i18n icu-uc)
@@ -30,7 +30,7 @@ endif
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 STORE_SRCS := native/store/femu_cow_btree.c
-JSON_SRCS := native/json/generated/FemuJsonEscape.c native/json/femu_json.c
+JSON_SRCS := native/json/generated/FemuJsonEscape.c native/json/femu_json.c native/json/femu_serde_json.c
 CRYPTO_SRCS := native/crypto/generated/FemuCrypto.c native/crypto/femu_crypto.c
 # Imported password hashes (accounts:batchCreate with a hashAlgorithm).
 CRYPTO_SRCS += native/crypto/femu_pwhash.c
@@ -40,6 +40,7 @@ RE2_SRCS := native/re2/generated/FemuRe2Spec.c native/re2/femu_re2.c
 CEL_SRCS := native/cel/generated/FemuCelSpec.c native/cel/femu_cel.c
 SERVICES_SRCS := native/services/generated/FemuTxAggSpec.c native/services/generated/FemuStorageAuthSpec.c native/services/femu_services.c native/services/femu_storage.c native/services/femu_auth.c native/services/femu_appcheck.c
 SERVICES_SRCS += native/services/femu_fs_pipeline.c
+SERVICES_SRCS += native/services/femu_fs_json_syntax.c
 # The compatibility profile, the configuration file, and one file per later product unit (one per line so
 # parallel units never edit the same line).
 IO_SRCS += native/io/femu_config.c
@@ -71,6 +72,7 @@ SERVICES_SRCS += native/services/femu_fs_webchannel.c
 SERVICES_SRCS += native/services/femu_fs_webchannel_server.c
 SERVICES_SRCS += native/services/femu_storage_versions.c
 SERVICES_SRCS += native/services/femu_storage_xml.c
+SERVICES_SRCS += native/services/femu_storage_form.c
 SERVICES_SRCS += native/services/femu_storage_production.c
 SERVICES_SRCS += native/services/femu_storage_config.c
 SERVICES_SRCS += native/services/femu_storage_glob.c
@@ -206,7 +208,7 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 
 # External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
 # paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
-.PHONY: conformance conformance-origin conformance-disposition conformance-jwt conformance-tz diff-order-fuzz diff-btree-fuzz conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc conformance-grpc-java
+.PHONY: conformance conformance-urls conformance-origin conformance-disposition conformance-jwt conformance-tz diff-order-fuzz diff-btree-fuzz conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc conformance-grpc-java
 conformance-oracle:
 	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
 
@@ -307,13 +309,19 @@ conformance-tz: build/conformance/misc_driver
 conformance-disposition: build/conformance/misc_driver conformance-oracle
 	python3 -B test/conformance/compare_disposition.py --count $(or $(DISPOSITION_COUNT),3000)
 
+.PHONY: conformance-wpt-url
+conformance-wpt-url:
+	sh test/external/fetch.sh wpt-url
+
 # Browser Origin policy: web-platform-tests' urltestdata.json and generated near-loopback origins, against the
 # WHATWG URL parser (Node) and the reference's origin_is_local.
-conformance-origin: build/conformance/misc_driver conformance-oracle
-	sh test/external/fetch.sh wpt-url
+conformance-origin: build/conformance/misc_driver conformance-oracle conformance-wpt-url
 	python3 -B test/conformance/compare_origin.py --count $(or $(ORIGIN_COUNT),20000) --pict verification/pict/origin-values.tsv
 
-conformance: conformance-origin conformance-disposition conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-tz conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
+conformance-urls: build/conformance/misc_driver conformance-oracle conformance-wpt-url
+	python3 -B test/conformance/compare_urls.py --count $(or $(URL_COUNT),30000) --seed $(or $(URL_SEED),793)
+
+conformance: conformance-urls conformance-origin conformance-disposition conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-tz conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
@@ -396,6 +404,7 @@ FUZZ_TARGETS += rtdb_rules_eval
 FUZZ_TARGETS += fs_webchannel
 FUZZ_TARGETS += toml
 FUZZ_TARGETS += h2_conn
+FUZZ_TARGETS += fs_json_syntax rest_json
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 
@@ -434,8 +443,22 @@ conformance-proto-grpc: build/femu_cli
 diff-proto-conformance: build/femu_cli
 	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- proto-conformance ./build/femu_cli $(PROTO_ARGS)
 
-diff-test: build/femu_cli
+diff-test: build/femu_cli diff-pipeline-double $(if $(FEMU_FIREEMU_REFERENCE),diff-rtdb-0794 diff-pipeline-refusals)
 	sh scripts/run-diff-test.sh
+
+.PHONY: diff-pipeline-double diff-rtdb-0794 diff-pipeline-refusals
+diff-pipeline-refusals: build/femu_cli
+	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" --double-only
+
+build/pipeline-double: tools/conformance-oracle/src/pipeline_double.rs
+	@mkdir -p build
+	rustc --edition=2021 -O $< -o $@
+
+diff-pipeline-double: build/femu_cli build/pipeline-double
+	python3 -B test/differential/pipeline_double.py build/femu_cli build/pipeline-double $(PIPELINE_DOUBLE_ARGS)
+
+diff-rtdb-0794: build/femu_cli
+	python3 -B test/differential/rtdb_0794.py "$(FEMU_FIREEMU_REFERENCE)" build/femu_cli
 
 .PHONY: diff-cel-fuzz
 # Firestore value order on generated and nudged values, against the reference's canonical_cmp.
@@ -456,20 +479,28 @@ diff-test-firestore-pipeline: build/femu_cli
 	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
 	python3 test/differential/firestore_standard_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
 
+.PHONY: diff-test-firestore-rest-h2c
+diff-test-firestore-rest-h2c: build/femu_cli
+	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
+	python3 -B test/differential/firestore_rest_h2c.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+
 # Use the same Rust checkout for the executable, fixtures and Functions SDK.
 # Interleave CLI checks between bursts of short-lived loopback connections so local ports can be reused.
 .PHONY: public-rest-ready public-rest-core public-rest-functions
 diff-test-public-rest: public-rest-core public-rest-functions
 
+PUBLIC_REST_REFERENCE = $(or $(FEMU_FIREEMU_REFERENCE),$(FEMU_REFERENCE_REPO)/target/debug/fireemu)
+
 public-rest-ready: build/femu_cli
-	@test -n "$(FEMU_REFERENCE_REPO)" && test -x "$(FEMU_REFERENCE_REPO)/target/debug/fireemu" || { echo "Set FEMU_REFERENCE_REPO to a Rust checkout with a debug fireemu build" >&2; exit 1; }
-	@sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_REFERENCE_REPO)/target/debug/fireemu"
+	@test -n "$(FEMU_REFERENCE_REPO)" && test -x "$(PUBLIC_REST_REFERENCE)" || { echo "Set FEMU_REFERENCE_REPO to a Rust checkout with a debug fireemu build" >&2; exit 1; }
+	@sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(PUBLIC_REST_REFERENCE)"
 
 public-rest-core: public-rest-ready
-	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
+	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$(PUBLIC_REST_REFERENCE)"; \
 	python3 scripts/gen-config-show-schema.py --reference "$$repo" --check; \
-	for name in remote_config hosting cli_hub_clients cli_doctor cli_init_help cli_exec cli_config cli_seed control_browser_refusal functions_control_headers firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_rules_compile_errors firestore_rest_parse_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh named_listen named_db_scope firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_listen_unary firestore_rest_unary firestore_partition_unary firestore_grpc_partition firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors firestore_rest_path_escapes cli_only ui_functions_console ui_service_selection ui_pubsub_database exec_selected_hosts firebase_project_alias cli_port_flags cli_config_number cli_config_cap functions_isolation_config cli_toml_number cli_toml_text cli_mfa_toml cli_cors_toml clock_calendar_duration clock_calendar_target clock_preview named_calendar named_session_clock_advance cli_source_display config_show_views config_show_schema config_show_text config_show_appcheck cli_accounts_document cli_mfa_year storage_copy_generation storage_language storage_version_target storage_793_list storage_entry storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_disposition storage_default_encoding storage_metadata_put storage_upload_empty storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection cli_auth_file_attributes cli_auth_attribute_numbers auth_attributes_text auth_attribute_precedence config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display auth_signin_config auth_authorized_domains auth_token_flags auth_require_api_key auth_multitenant_config auth_password_policy auth_totp_config firestore_listen_stream_lifetime firestore_location_limits auth_quota_config auth_blocking_config firestore_enforce_limits functions_blocking_token rules_denial_log auth_overrides auth_tenants auth_providers_seed auth_signup_quota auth_multi_api_key firestore_bulk_delete events_config network_hosts firestore_export_import ui_mint_token daemon_ui_port daemon_hub pubsub_rest_unsigned pubsub_named_control pubsub_project_reset pubsub_snapshot_clock; do \
-		python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
+	for name in remote_config hosting cli_up_banner cli_output_all cli_hub_clients cli_doctor cli_init_help cli_exec cli_config cli_seed control_browser_refusal functions_control_headers firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_read_floor firestore_rules_compile_errors firestore_rest_parse_errors firestore_rest_json_syntax rest_json_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh named_listen named_db_scope firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_listen_unary firestore_rest_unary firestore_partition_unary firestore_grpc_partition firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors firestore_rest_path_escapes cli_only ui_functions_console ui_service_selection ui_pubsub_database exec_selected_hosts firebase_project_alias cli_port_flags cli_config_number cli_config_cap functions_isolation_config cli_toml_number cli_toml_text cli_mfa_toml cli_cors_toml clock_calendar_duration clock_calendar_target clock_preview named_calendar named_session_clock_advance cli_source_display config_show_views config_show_schema config_show_text config_show_appcheck cli_accounts_document cli_mfa_year storage_copy_generation storage_language storage_version_target storage_793_list storage_entry storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_disposition storage_form_upload storage_metadata_controls storage_xml_put_delete storage_default_encoding storage_metadata_put storage_upload_empty storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection cli_auth_file_attributes cli_auth_attribute_numbers auth_attributes_text auth_attribute_precedence config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display auth_signin_config auth_authorized_domains auth_token_flags auth_require_api_key auth_multitenant_config auth_password_policy auth_totp_config firestore_listen_stream_lifetime firestore_location_limits auth_quota_config auth_blocking_config firestore_enforce_limits functions_blocking_token rules_denial_log auth_overrides auth_tenants auth_providers_seed auth_signup_quota auth_multi_api_key firestore_bulk_delete events_config network_hosts firestore_export_import ui_mint_token daemon_ui_port daemon_hub pubsub_rest_unsigned pubsub_named_control pubsub_project_reset pubsub_snapshot_clock; do \
+		FEMU_FUNCTIONS_SDK="$$repo/conformance/node_modules" python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
 	done; \
 	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --offset-only; \
 	python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --offset-only; \
@@ -512,7 +543,7 @@ public-rest-core: public-rest-ready
 	python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli
 
 public-rest-functions: public-rest-ready
-	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$$repo/target/debug/fireemu"; \
+	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$(PUBLIC_REST_REFERENCE)"; \
 	if command -v volta >/dev/null 2>&1; then real_node="$$(volta which node 2>/dev/null || true)"; if [ -n "$$real_node" ]; then PATH="$$(dirname "$$real_node"):$$PATH"; export PATH; fi; fi; \
 	FEMU_FUNCTIONS_SDK="$$repo/conformance/node_modules" python3 -B test/differential/daemon_logging.py build/femu_cli "$$rust"; \
 	python3 -B test/differential/hosting.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \

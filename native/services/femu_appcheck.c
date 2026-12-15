@@ -2452,6 +2452,21 @@ static ac_app_t *ac_open_exchange_app(femu_appcheck_t *ac,
   return app;
 }
 
+static bool ac_unknown_field(femu_arena_t *arena, femu_slice_t key, uint16_t *out_status,
+                             const char **out_reason, femu_slice_t *out_body) {
+  static const char prefix[] = "unknown request field ";
+  size_t prefix_len = sizeof(prefix) - 1U;
+  size_t len = prefix_len + key.len;
+  uint8_t *msg = femu_arena_alloc(arena, len);
+  if (msg == NULL) {
+    return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
+  }
+  memcpy(msg, prefix, prefix_len);
+  if (key.len != 0U) memcpy(msg + prefix_len, key.ptr, key.len);
+  return ac_reply_error_slice(arena, 400U, "INVALID_ARGUMENT", femu_slice_from_bytes(msg, len), NULL,
+                              out_status, out_reason, out_body);
+}
+
 static bool ac_handle_exchange(femu_appcheck_t *ac,
                                const femu_http1_req_t *req,
                                const ac_route_t *route,
@@ -2474,7 +2489,7 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
     femu_slice_t key = body.u.object_val.members[i].key;
     if (!ac_slice_is(key, "debugToken") && !ac_slice_is(key, "debug_token") && !ac_slice_is(key, "limitedUse") &&
         !ac_slice_is(key, "limited_use")) {
-      return AC_INVALID("unknown request field");
+      return ac_unknown_field(arena, key, out_status, out_reason, out_body);
     }
   }
   const femu_json_val_t *token = femu_json_object_get(&body, femu_slice_from_cstr("debugToken"));
@@ -2661,17 +2676,7 @@ static bool ac_create_debug_token(ac_registry_t *reg,
     } else if (ac_slice_is(key, "generate")) {
       generate_field = v;
     } else {
-      static const char prefix[] = "unknown request field ";
-      size_t prefix_len = sizeof(prefix) - 1U;
-      size_t len = prefix_len + key.len;
-      uint8_t *msg = femu_arena_alloc(arena, len);
-      if (msg == NULL) {
-        return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
-      }
-      memcpy(msg, prefix, prefix_len);
-      if (key.len != 0U) memcpy(msg + prefix_len, key.ptr, key.len);
-      return ac_reply_error_slice(arena, 400U, "INVALID_ARGUMENT", femu_slice_from_bytes(msg, len), NULL,
-                                  out_status, out_reason, out_body);
+      return ac_unknown_field(arena, key, out_status, out_reason, out_body);
     }
   }
   femu_slice_t display_name = femu_slice_from_cstr("debug token");

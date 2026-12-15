@@ -27,6 +27,7 @@
 #include "femu_fs_rest_mask.h"
 #include "femu_fs_json_container.h"
 #include "femu_fs_rest_json_syntax.h"
+#include "femu_fs_json_syntax.h"
 #include "femu_fs_query_cardinality.h"
 #include "femu_fs_query_limits.h"
 #include "femu_fs_partition_policy.h"
@@ -384,11 +385,9 @@ struct femu_fs_timeline {
   femu_slice_t project;
   femu_slice_t database;
   bool has_commit;
-  bool has_read;
   uint64_t generation;
   uint64_t wc_version;
   femu_i128_t commit_ns;
-  femu_i128_t read_ns;
   size_t history_count, history_cap, pending_keep;
   uint64_t pending_bytes;
   femu_tx_history_entry_t *history;
@@ -640,9 +639,7 @@ static femu_fs_timeline_t *fs_timeline_clone(const femu_fs_timeline_t *source, b
   if (copy == NULL) return NULL;
   copy->has_commit = source->has_commit;
   copy->wc_version = source->wc_version;
-  copy->has_read = retain_history && source->has_read;
   copy->commit_ns = source->commit_ns;
-  copy->read_ns = source->read_ns;
   if (retain_history && source->history != NULL && source->history_count > 0U) {
     size_t cap = source->history_count < FEMU_TX_HISTORY_SLOTS ? FEMU_TX_HISTORY_SLOTS : source->history_count;
     copy->history = (femu_tx_history_entry_t *)calloc(cap, sizeof(*copy->history));
@@ -764,7 +761,6 @@ void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project,
           item->history_count = 0U;
           fs_timeline_add_history(svc, item, svc->firestore_store, item->commit_ns);
         }
-        item->has_read = false;
       } else {
         *at = item->next;
         item->next = NULL;
@@ -1259,30 +1255,17 @@ void femu_services_bump_incarnation(femu_services_t *svc) {
 }
 
 /* Microsecond-aligned monotonic commit timestamp (`store.rs:5387-5396`), strictly advancing
- * past both `last_commit_ns` AND any previously returned `last_read_ns` so a frozen clock
- * can never assign a new commit to an already-emitted `readTime`! */
+ * past `commit_ns` only; reads never raise the commit floor. */
 static femu_i128_t next_firestore_commit_ns(const femu_services_t *svc, femu_slice_t project,
                                                 femu_slice_t database, femu_i128_t now) {
   femu_timestamp_t ts = i128_to_ts(now);
   uint32_t aligned_nanos = ts.nanos - (ts.nanos % 1000U);
   femu_i128_t aligned = femu_i128_from_sec_nanos(ts.seconds, aligned_nanos);
   const femu_fs_timeline_t *item = fs_timeline_lookup(svc, project, database);
-  if (item == NULL) return aligned;
-  bool has_floor = false;
-  femu_i128_t floor_ns = femu_i128_zero();
-  if (item->has_commit) {
-    floor_ns = item->commit_ns;
-    has_floor = true;
-  }
-  if (item->has_read && (!has_floor || femu_i128_cmp(item->read_ns, floor_ns) > 0)) {
-    femu_timestamp_t rts = i128_to_ts(item->read_ns);
-    uint32_t r_aligned_nanos = rts.nanos - (rts.nanos % 1000U);
-    floor_ns = femu_i128_from_sec_nanos(rts.seconds, r_aligned_nanos);
-    has_floor = true;
-  }
-  if (has_floor && femu_i128_cmp(aligned, floor_ns) <= 0) {
+  if (item == NULL || !item->has_commit) return aligned;
+  if (femu_i128_cmp(aligned, item->commit_ns) <= 0) {
     femu_i128_t bumped;
-    if (femu_i128_checked_add(floor_ns, femu_i128_from_i64(1000LL), &bumped)) {
+    if (femu_i128_checked_add(item->commit_ns, femu_i128_from_i64(1000LL), &bumped)) {
       return bumped;
     }
   }
@@ -6806,13 +6789,6 @@ femu_svc_err_t femu_fs_run_query(femu_services_t *svc,
       svc, project_id, database_id, query, NULL, true, false, auth, bypass_rules, now, arena, out_docs, out_count, NULL);
 }
 
-static bool fs_only_counts(const femu_aggregation_t *aggs, size_t count) {
-  for (size_t i = 0U; i < count; i++) {
-    if (aggs[i].op != FEMU_AGG_COUNT) return false;
-  }
-  return true;
-}
-
 static bool fs_all_counts_capped_at_zero(const femu_aggregation_t *aggs, size_t count) {
   for (size_t i = 0U; i < count; i++) {
     if (!femu_agg_is_zero_count(aggs[i].op == FEMU_AGG_COUNT, aggs[i].has_up_to, aggs[i].up_to)) return false;
@@ -8798,6 +8774,47 @@ static bool parse_json_structured_aggregation_query(const femu_json_val_t *jsaq,
 
 /* --- HTTP/1.1 Response Formatting Helpers --- */
 
+static bool reply_json_err_fmt(femu_arena_t *arena,
+                               uint16_t code,
+                               const char *reason,
+                               const char *status_str,
+                               const char *msg,
+                               bool message_first,
+                               uint16_t *out_status,
+                               const char **out_reason,
+                               const char **out_ct,
+                               femu_slice_t *out_body) {
+  *out_status = code;
+  *out_reason = reason;
+  *out_ct = "application/json";
+  svc_buf_t b;
+  sbuf_init(&b, arena, 192U);
+  if (message_first) {
+    char hdr[48];
+    int n = snprintf(hdr, sizeof(hdr), "{\"error\":{\"code\":%u,\"message\":", (unsigned)code);
+    (void)sbuf_put(&b, hdr, (size_t)n);
+    (void)sbuf_put_json_str(&b, femu_slice_from_cstr(msg));
+    (void)sbuf_puts(&b, ",\"status\":\"");
+    (void)sbuf_puts(&b, status_str);
+    (void)sbuf_puts(&b, "\"}}");
+  } else {
+    char hdr[96];
+    int n = snprintf(hdr, sizeof(hdr), "{\"error\":{\"code\":%u,\"status\":\"%s\",\"message\":",
+                     (unsigned)code, status_str);
+    (void)sbuf_put(&b, hdr, (size_t)n);
+    (void)sbuf_put_json_str(&b, femu_slice_from_cstr(msg));
+    (void)sbuf_puts(&b, "}}");
+  }
+  if (!sbuf_finish_arena(&b, out_body)) {
+    *out_status = 500U;
+    *out_reason = "Internal Server Error";
+    *out_body = femu_slice_from_cstr(
+        message_first ? "{\"error\":{\"code\":500,\"message\":\"Out of memory\",\"status\":\"INTERNAL\"}}"
+                      : "{\"error\":{\"code\":500,\"status\":\"INTERNAL\",\"message\":\"Out of memory\"}}");
+  }
+  return true;
+}
+
 static bool reply_json_err(femu_arena_t *arena,
                            uint16_t code,
                            const char *reason,
@@ -8807,24 +8824,7 @@ static bool reply_json_err(femu_arena_t *arena,
                            const char **out_reason,
                            const char **out_ct,
                            femu_slice_t *out_body) {
-  *out_status = code;
-  *out_reason = reason;
-  *out_ct = "application/json";
-  svc_buf_t b;
-  sbuf_init(&b, arena, 192U);
-  char hdr[96];
-  int n = snprintf(hdr, sizeof(hdr), "{\"error\":{\"code\":%u,\"status\":\"%s\",\"message\":",
-                   (unsigned)code, status_str);
-  (void)sbuf_put(&b, hdr, (size_t)n);
-  (void)sbuf_put_json_str(&b, femu_slice_from_cstr(msg));
-  (void)sbuf_puts(&b, "}}");
-  if (!sbuf_finish_arena(&b, out_body)) {
-    *out_status = 500U;
-    *out_reason = "Internal Server Error";
-    *out_body = femu_slice_from_cstr(
-        "{\"error\":{\"code\":500,\"status\":\"INTERNAL\",\"message\":\"Out of memory\"}}");
-  }
-  return true;
+  return reply_json_err_fmt(arena, code, reason, status_str, msg, true, out_status, out_reason, out_ct, out_body);
 }
 
 /* The front end's refusal of a bearer value that is no JWT, as REST answers it (reference `production_status.rs`
@@ -8837,9 +8837,9 @@ static bool reply_fs_credentials_missing(const char *rpc,
                                          femu_slice_t *out_body) {
   svc_buf_t b;
   sbuf_init(&b, arena, 640U);
-  (void)sbuf_puts(&b, "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\",\"message\":");
+  (void)sbuf_puts(&b, "{\"error\":{\"code\":401,\"message\":");
   (void)sbuf_put_json_str(&b, femu_slice_from_cstr(kFsInvalidCredentials));
-  (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":"
+  (void)sbuf_puts(&b, ",\"status\":\"UNAUTHENTICATED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":"
                       "\"CREDENTIALS_MISSING\",\"metadata\":{\"method\":\"google.firestore.v1.Firestore.");
   (void)sbuf_puts(&b, rpc);
   (void)sbuf_puts(&b, "\",\"service\":\"firestore.googleapis.com\"}}]}}");
@@ -8879,6 +8879,63 @@ static const char *fs_err_text(const femu_services_t *svc, femu_svc_err_t err, c
   return generic;
 }
 
+static bool reply_svc_err_fmt(const femu_services_t *svc,
+                              femu_svc_err_t err,
+                              bool message_first,
+                              femu_arena_t *arena,
+                              uint16_t *out_status,
+                              const char **out_reason,
+                              const char **out_ct,
+                              femu_slice_t *out_body) {
+  switch (err) {
+    case FEMU_SVC_ERR_NOT_FOUND:
+      return reply_json_err_fmt(arena, 404U, "Not Found", "NOT_FOUND", fs_err_text(svc, err, "Document not found"),
+                                message_first, out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_ALREADY_EXISTS:
+      return reply_json_err_fmt(arena, 409U, "Conflict", "ALREADY_EXISTS", fs_err_text(svc, err, "Document already exists"),
+                                message_first, out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_ABORTED:
+      return reply_json_err_fmt(arena, 409U, "Conflict", "ABORTED",
+                                fs_err_text(svc, err, "Transaction was aborted due to a concurrent modification or expiry."),
+                                message_first, out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_CONTENTION:
+      return reply_json_err_fmt(arena, 409U, "Conflict", "ABORTED", FS_TX_TOO_MUCH_CONTENTION,
+                                message_first, out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_DEADLOCK:
+      return reply_json_err_fmt(arena, 409U, "Conflict", "ABORTED", FS_TX_CROSS_TRANSACTION_CONTENTION,
+                                message_first, out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_RESOURCE_EXHAUSTED:
+      return reply_json_err_fmt(arena, 429U, "Too Many Requests", "RESOURCE_EXHAUSTED",
+                                "Resource exhausted",
+                                message_first, out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_UNIMPLEMENTED:
+      return reply_json_err_fmt(arena, 501U, "Not Implemented", "UNIMPLEMENTED",
+                                "Operation is not implemented",
+                                message_first, out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_FAILED_PRECONDITION:
+      return reply_json_err_fmt(arena, 400U, "Bad Request", "FAILED_PRECONDITION",
+                                fs_err_text(svc, err, "Precondition failed"), message_first, out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_PERMISSION_DENIED:
+      return reply_json_err_fmt(arena, 403U, "Forbidden", "PERMISSION_DENIED",
+                                fs_err_text(svc, err, "Missing or insufficient permissions."),
+                                message_first, out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_UNAUTHENTICATED:
+      return reply_json_err_fmt(arena, 401U, "Unauthorized", "UNAUTHENTICATED", fs_err_text(svc, err, "Unauthenticated"),
+                                message_first, out_status, out_reason, out_ct, out_body);
+    case FEMU_SVC_ERR_INVALID_ARGUMENT: {
+      const char *message = fs_err_text(svc, err, NULL);
+      if (svc && s_fs_refused_name.ptr && (!message || message == s_fs_decode_detail)) {
+        message = fs_doc_name_refusal(arena, s_fs_refused_name, true);
+      }
+      return reply_json_err_fmt(arena, 400U, "Bad Request", "INVALID_ARGUMENT", message ? message : "Invalid argument",
+                                message_first, out_status, out_reason, out_ct, out_body);
+    }
+    default:
+      return reply_json_err_fmt(arena, 500U, "Internal Server Error", "INTERNAL", "Internal error",
+                                message_first, out_status, out_reason, out_ct, out_body);
+  }
+}
+
 static bool reply_svc_err(const femu_services_t *svc,
                           femu_svc_err_t err,
                           femu_arena_t *arena,
@@ -8886,53 +8943,7 @@ static bool reply_svc_err(const femu_services_t *svc,
                           const char **out_reason,
                           const char **out_ct,
                           femu_slice_t *out_body) {
-  switch (err) {
-    case FEMU_SVC_ERR_NOT_FOUND:
-      return reply_json_err(arena, 404U, "Not Found", "NOT_FOUND", fs_err_text(svc, err, "Document not found"),
-                            out_status, out_reason, out_ct, out_body);
-    case FEMU_SVC_ERR_ALREADY_EXISTS:
-      return reply_json_err(arena, 409U, "Conflict", "ALREADY_EXISTS", fs_err_text(svc, err, "Document already exists"),
-                            out_status, out_reason, out_ct, out_body);
-    case FEMU_SVC_ERR_ABORTED:
-      return reply_json_err(arena, 409U, "Conflict", "ABORTED",
-                            fs_err_text(svc, err, "Transaction was aborted due to a concurrent modification or expiry."),
-                            out_status, out_reason, out_ct, out_body);
-    case FEMU_SVC_ERR_CONTENTION:
-      return reply_json_err(arena, 409U, "Conflict", "ABORTED", FS_TX_TOO_MUCH_CONTENTION,
-                            out_status, out_reason, out_ct, out_body);
-    case FEMU_SVC_ERR_DEADLOCK:
-      return reply_json_err(arena, 409U, "Conflict", "ABORTED", FS_TX_CROSS_TRANSACTION_CONTENTION,
-                            out_status, out_reason, out_ct, out_body);
-    case FEMU_SVC_ERR_RESOURCE_EXHAUSTED:
-      return reply_json_err(arena, 429U, "Too Many Requests", "RESOURCE_EXHAUSTED",
-                            "Resource exhausted",
-                            out_status, out_reason, out_ct, out_body);
-    case FEMU_SVC_ERR_UNIMPLEMENTED:
-      return reply_json_err(arena, 501U, "Not Implemented", "UNIMPLEMENTED",
-                            "Operation is not implemented",
-                            out_status, out_reason, out_ct, out_body);
-    case FEMU_SVC_ERR_FAILED_PRECONDITION:
-      return reply_json_err(arena, 400U, "Bad Request", "FAILED_PRECONDITION",
-                            fs_err_text(svc, err, "Precondition failed"), out_status, out_reason, out_ct, out_body);
-    case FEMU_SVC_ERR_PERMISSION_DENIED:
-      return reply_json_err(arena, 403U, "Forbidden", "PERMISSION_DENIED",
-                            fs_err_text(svc, err, "Missing or insufficient permissions."),
-                            out_status, out_reason, out_ct, out_body);
-    case FEMU_SVC_ERR_UNAUTHENTICATED:
-      return reply_json_err(arena, 401U, "Unauthorized", "UNAUTHENTICATED", fs_err_text(svc, err, "Unauthenticated"),
-                            out_status, out_reason, out_ct, out_body);
-    case FEMU_SVC_ERR_INVALID_ARGUMENT: {
-      const char *message = fs_err_text(svc, err, NULL);
-      if (svc && s_fs_refused_name.ptr && (!message || message == s_fs_decode_detail)) {
-        message = fs_doc_name_refusal(arena, s_fs_refused_name, true);
-      }
-      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", message ? message : "Invalid argument",
-                            out_status, out_reason, out_ct, out_body);
-    }
-    default:
-      return reply_json_err(arena, 500U, "Internal Server Error", "INTERNAL", "Internal error",
-                            out_status, out_reason, out_ct, out_body);
-  }
+  return reply_svc_err_fmt(svc, err, true, arena, out_status, out_reason, out_ct, out_body);
 }
 
 bool femu_services_reply_json_err(femu_arena_t *arena,
@@ -8944,7 +8955,7 @@ bool femu_services_reply_json_err(femu_arena_t *arena,
                                   const char **out_reason,
                                   const char **out_ct,
                                   femu_slice_t *out_body) {
-  return reply_json_err(arena, code, reason, status_str, msg, out_status, out_reason, out_ct, out_body);
+  return reply_json_err_fmt(arena, code, reason, status_str, msg, false, out_status, out_reason, out_ct, out_body);
 }
 
 bool femu_services_reply_svc_err(femu_svc_err_t err,
@@ -8953,7 +8964,7 @@ bool femu_services_reply_svc_err(femu_svc_err_t err,
                                  const char **out_reason,
                                  const char **out_ct,
                                  femu_slice_t *out_body) {
-  return reply_svc_err(NULL, err, arena, out_status, out_reason, out_ct, out_body);
+  return reply_svc_err_fmt(NULL, err, false, arena, out_status, out_reason, out_ct, out_body);
 }
 
 bool femu_services_eval_storage_rules(femu_services_t *svc,
@@ -9030,7 +9041,20 @@ static bool fs_handle_put_rules(femu_services_t *svc,
   femu_slice_t rsrc = body;
   bool official_envelope = false;
   femu_json_val_t jr;
-  if (femu_json_parse(body, arena, &jr) == FEMU_JSON_OK && jr.kind == FEMU_JSON_OBJECT) {
+  bool has_jr = false;
+  if (firestore_route) {
+    femu_fs_json_syntax_status_t bst = femu_fs_json_syntax_parse_rest_body(
+        femu_slice_from_cstr(":securityRules"), body, svc->profile.kind == FEMU_PROFILE_STRICT, arena, &jr,
+        out_status, out_reason, out_content_type, out_body);
+    if (bst == FEMU_FS_JSON_SYNTAX_ERR_OOM) {
+      return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (bst != FEMU_FS_JSON_SYNTAX_OK) return true;
+    has_jr = true;
+  } else {
+    has_jr = femu_json_parse(body, arena, &jr) == FEMU_JSON_OK;
+  }
+  if (has_jr && jr.kind == FEMU_JSON_OBJECT) {
     const femu_json_val_t *jsrc = femu_json_object_get(&jr, femu_slice_from_cstr("source"));
     if (jsrc != NULL && jsrc->kind == FEMU_JSON_STRING) {
       rsrc = jsrc->u.str_val;
@@ -9397,33 +9421,23 @@ static bool parse_doc_fields_object(const femu_json_val_t *root,
   return plain_json_to_fs_value_ex(root, arena, out_fields_map, out_oom);
 }
 
-static bool parse_doc_fields_body_ex(femu_slice_t body,
-                                     femu_arena_t *arena,
-                                     femu_value_t *out_fields_map,
-                                     bool *out_is_legacy_raw,
-                                     bool *out_oom,
-                                     const char **create_problem) {
+static bool parse_doc_fields_value_ex(const femu_json_val_t *jroot,
+                                      bool empty_body,
+                                      femu_arena_t *arena,
+                                      femu_value_t *out_fields_map,
+                                      bool *out_is_legacy_raw,
+                                      bool *out_oom,
+                                      const char **create_problem) {
   if (out_oom != NULL) *out_oom = false;
   if (out_is_legacy_raw != NULL) *out_is_legacy_raw = false;
-  if (body.len == 0U) {
+  if (empty_body) {
     *out_fields_map = (femu_value_t){.kind = FEMU_VAL_MAP};
     return true;
   }
-
-  femu_json_val_t jroot;
-  femu_json_err_t jerr = femu_json_parse(body, arena, &jroot);
-  if (jerr != FEMU_JSON_OK || jroot.kind != FEMU_JSON_OBJECT) {
-    if (jerr == FEMU_JSON_ERR_OOM && out_oom != NULL) *out_oom = true;
+  if (jroot == NULL || jroot->kind != FEMU_JSON_OBJECT) {
     return false;
   }
-  return parse_doc_fields_object(&jroot, arena, out_fields_map, out_is_legacy_raw, out_oom, true, create_problem);
-}
-
-static bool parse_doc_fields_body(femu_slice_t body,
-                                  femu_arena_t *arena,
-                                  femu_value_t *out_fields_map,
-                                  bool *out_is_legacy_raw) {
-  return parse_doc_fields_body_ex(body, arena, out_fields_map, out_is_legacy_raw, NULL, NULL);
+  return parse_doc_fields_object(jroot, arena, out_fields_map, out_is_legacy_raw, out_oom, true, create_problem);
 }
 
 typedef struct {
@@ -9544,7 +9558,7 @@ static bool reply_svc_err_stream(const femu_services_t *svc,
     *out_reason = "Internal Server Error";
     *out_ct = "application/json";
     *out_body = femu_slice_from_cstr(
-        "[{\"error\":{\"code\":500,\"status\":\"INTERNAL\",\"message\":\"Out of memory\"}}]");
+        "[{\"error\":{\"code\":500,\"message\":\"Out of memory\",\"status\":\"INTERNAL\"}}]");
     return true;
   }
   wrapped[0] = '[';
@@ -9564,18 +9578,6 @@ static femu_i128_t fs_timeline_now(const femu_fs_timeline_t *item, femu_i128_t n
 
 static femu_i128_t eff_firestore_now(const femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_i128_t now) {
   return fs_timeline_now(fs_timeline_lookup(svc, proj, db), now);
-}
-
-static femu_svc_err_t observe_firestore_read_ns(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
-                                               femu_i128_t now, femu_i128_t *out) {
-  femu_fs_timeline_t *item = fs_timeline_get(svc, proj, db);
-  if (item == NULL) return FEMU_SVC_ERR_OOM;
-  *out = fs_timeline_now(item, now);
-  if (!item->has_read || femu_i128_cmp(*out, item->read_ns) > 0) {
-    item->read_ns = *out;
-    item->has_read = true;
-  }
-  return FEMU_SVC_OK;
 }
 
 static femu_svc_err_t lookup_read_time_snapshot(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
@@ -10047,8 +10049,7 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
       if (rte != FEMU_SVC_OK) return rte;
       ro_ns = read_time_ns;
     } else {
-      femu_svc_err_t clock_error = observe_firestore_read_ns(svc, proj, db, now, &ro_ns);
-      if (clock_error != FEMU_SVC_OK) return clock_error;
+      /* Isolation comes from the forked B-tree snapshot (`slot->pinned_tree`); do not advance the commit floor. */
       ro_src = svc->firestore_store;
     }
   }
@@ -10153,11 +10154,12 @@ static femu_svc_err_t tx_touch_for_read(femu_services_t *svc,
     return FEMU_SVC_ERR_ABORTED;
   }
   if (!tx->snapshot_pinned) {
-    femu_svc_err_t clock_error = observe_firestore_read_ns(svc, proj, db, now, &tx->pinned_read_ns);
-    if (clock_error != FEMU_SVC_OK) return clock_error;
+    /* Pin the B-tree snapshot at the first read without raising the database's commit floor. */
+    tx->pinned_read_ns = eff_firestore_now(svc, proj, db, now);
     femu_btree_fork_view(svc->firestore_store, &tx->pinned_tree);
     tx->snapshot_pinned = true;
   }
+  tx->read_performed = true;
   tx->last_used_ns = now;
   if (out_tx != NULL) *out_tx = tx;
   *out_tree = &tx->pinned_tree;
@@ -10568,7 +10570,6 @@ static femu_svc_err_t parse_json_read_consistency(femu_services_t *svc,
                                                   femu_slice_t db,
                                                   const femu_json_val_t *jbody,
                                                   bool database_missing,
-                                                  bool reserve_latest_read,
                                                   femu_i128_t now,
                                                   femu_arena_t *arena,
                                                   femu_tx_entry_t **out_tx,
@@ -10613,8 +10614,7 @@ static femu_svc_err_t parse_json_read_consistency(femu_services_t *svc,
     }
     return FEMU_SVC_OK;
   }
-  if (!reserve_latest_read) return FEMU_SVC_OK;
-  return observe_firestore_read_ns(svc, proj, db, now, out_read_ns);
+  return FEMU_SVC_OK;
 }
 
 typedef enum {
@@ -10853,16 +10853,11 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     }
   }
 
-  bool any_non_verify = false;
-  for (size_t i = 0U; i < wcnt; i++) {
-    if (ops[i].kind != FEMU_WOP_VERIFY) {
-      any_non_verify = true;
-      break;
-    }
-  }
-
+  /* Every accepted commit consumes a monotonic commit time except an empty commit of a
+   * transaction that has already read (`store.rs:4782-4789, 4920-4925`). */
+  bool tx_empty_after_read = (tx != NULL && wcnt == 0U && tx->read_performed);
   femu_btree_fork_view(svc->firestore_store, out_final_tree);
-  femu_i128_t commit_ns = any_non_verify ? next_firestore_commit_ns(svc, proj, db, now) : eff_firestore_now(svc, proj, db, now);
+  femu_i128_t commit_ns = tx_empty_after_read ? tx->pinned_read_ns : next_firestore_commit_ns(svc, proj, db, now);
   femu_timestamp_t commit_ts = i128_to_ts(commit_ns);
   bool actual_mut = false;
   /* Under the strict profile a caller the rules judge is answered by the rules before any precondition (reference
@@ -11146,13 +11141,6 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   }
 
   *out_staged = staged;
-  if (!actual_mut) {
-    femu_svc_err_t clock_error = observe_firestore_read_ns(svc, proj, db, now, &commit_ns);
-    if (clock_error != FEMU_SVC_OK) {
-      femu_btree_destroy(out_final_tree);
-      return clock_error;
-    }
-  }
   *out_commit_ns = commit_ns;
   *out_has_mutation = actual_mut;
   *out_tx = tx;
@@ -11226,6 +11214,17 @@ static femu_svc_err_t try_commit_staged_write_batch(femu_services_t *svc, femu_s
       svc->on_trigger_batch_commit(svc->trigger_ctx);
     }
   } else {
+    /* A non-mutating commit still consumes its commit time unless it is an empty commit of a
+     * transaction that already performed a read (`store.rs:4920-4925`). */
+    if (!(tx != NULL && wcnt == 0U && tx->read_performed)) {
+      femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, proj, db);
+      if (timeline == NULL) {
+        femu_btree_destroy(final_tree);
+        return FEMU_SVC_ERR_OOM;
+      }
+      timeline->commit_ns = commit_ns;
+      timeline->has_commit = true;
+    }
     femu_btree_destroy(final_tree);
   }
   if (tx != NULL) {
@@ -12288,8 +12287,9 @@ static bool fs_reply_list_diagnostic(svc_buf_t *message,
   if (sbuf_finish_arena(message, &text)) {
     svc_buf_t b;
     sbuf_init(&b, arena, 256U);
-    (void)sbuf_puts(&b, "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":");
+    (void)sbuf_puts(&b, "{\"error\":{\"code\":400,\"message\":");
     (void)sbuf_put_json_str(&b, text);
+    (void)sbuf_puts(&b, ",\"status\":\"INVALID_ARGUMENT\"");
     if (field != NULL) {
       (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\","
                          "\"fieldViolations\":[{");
@@ -12583,7 +12583,7 @@ static bool rest_list_collection_ids(femu_services_t *svc,
                                      femu_slice_t proj,
                                      femu_slice_t db,
                                      femu_slice_t parent_rel,
-                                     femu_slice_t body,
+                                     const femu_json_val_t *parsed_body,
                                      bool admin_bypass,
                                      femu_i128_t now,
                                      femu_arena_t *arena,
@@ -12593,10 +12593,8 @@ static bool rest_list_collection_ids(femu_services_t *svc,
                                      femu_slice_t *out_body) {
   static const char *const kKeys[] = {"pageSize", "pageToken", "readTime", "requestOptions"};
   static const char *const kProtoKeys[] = {"page_size", "page_token", "read_time", "request_options"};
-  femu_json_val_t jbody;
-  femu_json_err_t jerr = femu_json_parse(body.len > 0U ? body : femu_slice_from_cstr("{}"), arena, &jbody);
-  if (jerr == FEMU_JSON_ERR_OOM) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
-  if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {
+  femu_json_val_t jbody = *parsed_body;
+  if (jbody.kind != FEMU_JSON_OBJECT) {
     return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", kFsPayloadInvalid,
                           out_status, out_reason, out_content_type, out_body);
   }
@@ -12658,7 +12656,7 @@ static bool rest_list_collection_ids(femu_services_t *svc,
   femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
   /* Latest listings sample the current snapshot without advancing the write floor. */
   femu_svc_err_t cerr =
-      parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, false, false, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+      parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, false, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
   if (cerr != FEMU_SVC_OK) FS_LIST_FAIL(cerr);
 
   femu_slice_t *ids = NULL;
@@ -13096,7 +13094,7 @@ static bool rest_partition_query(femu_services_t *svc,
                                  femu_slice_t proj,
                                  femu_slice_t db,
                                  femu_slice_t parent_rel,
-                                 femu_slice_t body,
+                                 const femu_json_val_t *parsed_body,
                                  bool admin_bypass,
                                  femu_i128_t now,
                                  femu_arena_t *arena,
@@ -13106,11 +13104,9 @@ static bool rest_partition_query(femu_services_t *svc,
                                  femu_slice_t *out_body) {
   static const char *const kKeys[] = {"structuredQuery", "partitionCount", "pageToken",
                                       "pageSize",        "readTime",       "requestOptions"};
-  femu_json_val_t jbody;
-  femu_json_err_t jerr = femu_json_parse(body.len > 0U ? body : femu_slice_from_cstr("{}"), arena, &jbody);
-  if (jerr == FEMU_JSON_ERR_OOM) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
+  femu_json_val_t jbody = *parsed_body;
   bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
-  if (jerr != FEMU_JSON_OK || (!strict && jbody.kind != FEMU_JSON_OBJECT)) FS_PARTITION_REFUSE(kFsPayloadInvalid);
+  if (!strict && jbody.kind != FEMU_JSON_OBJECT) FS_PARTITION_REFUSE(kFsPayloadInvalid);
   if (strict && fs_partition_schema_refusal(&jbody, arena, out_status, out_reason, out_content_type, out_body)) return true;
   if (strict ? fs_rest_member(&jbody, "parent", NULL, true) != NULL
              : !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
@@ -13450,7 +13446,7 @@ static femu_svc_err_t fs_rest_parse_writes(femu_services_t *svc, const femu_json
 static bool rest_batch_write(femu_services_t *svc,
                              femu_slice_t proj,
                              femu_slice_t db,
-                             femu_slice_t body,
+                             const femu_json_val_t *parsed_body,
                              const femu_cel_auth_t *auth,
                              bool admin_bypass,
                              femu_i128_t now,
@@ -13460,10 +13456,8 @@ static bool rest_batch_write(femu_services_t *svc,
                              const char **out_content_type,
                              femu_slice_t *out_body) {
   static const char *const kKeys[] = {"writes", "labels"};
-  femu_json_val_t jbody;
-  femu_json_err_t jerr = femu_json_parse(body, arena, &jbody);
-  if (jerr == FEMU_JSON_ERR_OOM) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
-  if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
+  femu_json_val_t jbody = *parsed_body;
+  if (jbody.kind != FEMU_JSON_OBJECT) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
   femu_slice_t unknown = {0};
   for (size_t i = 0U; i < jbody.u.object_val.count; i++) {
     femu_slice_t key = jbody.u.object_val.members[i].key;
@@ -14900,11 +14894,7 @@ static bool fs_reply_schema_refusal(const femu_json_val_t *body,
   svc_buf_t b;
   sbuf_init(&b, arena, 512U);
   if (streaming) (void)sbuf_put_byte(&b, '[');
-  (void)sbuf_puts(&b, "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":");
-  femu_slice_t message;
-  if (!fs_tc_descriptions(c, &message)) b.oom = true;
-  else (void)sbuf_put_json_str(&b, message);
-  (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[");
+  (void)sbuf_puts(&b, "{\"error\":{\"code\":400,\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[");
   for (size_t i = 0U; i < c->count; i++) {
     if (i > 0U) (void)sbuf_put_byte(&b, ',');
     (void)sbuf_puts(&b, "{\"description\":");
@@ -14915,7 +14905,11 @@ static bool fs_reply_schema_refusal(const femu_json_val_t *body,
     }
     (void)sbuf_put_byte(&b, '}');
   }
-  (void)sbuf_puts(&b, "]}]}}");
+  (void)sbuf_puts(&b, "]}],\"message\":");
+  femu_slice_t message;
+  if (!fs_tc_descriptions(c, &message)) b.oom = true;
+  else (void)sbuf_put_json_str(&b, message);
+  (void)sbuf_puts(&b, ",\"status\":\"INVALID_ARGUMENT\"}}");
   if (streaming) (void)sbuf_put_byte(&b, ']');
   if (!sbuf_finish_arena(&b, out_body)) {
     if (streaming) (void)reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
@@ -15064,50 +15058,6 @@ static bool fs_partition_parse_refusal(const femu_json_val_t *body,
 
 #undef FS_PARTITION_REFUSE
 
-/* The Rust frontend quotes a byte window as lossy UTF-8. Encode the resulting
- * message as a slice so JSON escaping also sees embedded NUL bytes. */
-static void fs_reply_missing_json_colon(femu_arena_t *arena, femu_slice_t body, size_t at,
-                                       uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
-  size_t begin = femu_fs_json_caret_start(at);
-  size_t end = femu_fs_json_caret_end(at, body.len);
-  static const char kIndent[] = "                    ";
-  _Static_assert(sizeof(kIndent) - 1U == FEMU_FS_JSON_CARET_CONTEXT, "caret indentation covers its window");
-  svc_buf_t message;
-  sbuf_init(&message, arena, 256U);
-  (void)sbuf_puts(&message, "Invalid JSON payload received. Expected : between key:value pair.\n");
-  for (size_t i = begin; i < end;) {
-    size_t width = femu_utf8_step(body.ptr, end, i);
-    if (width != 0U) {
-      (void)sbuf_put(&message, body.ptr + i, width);
-      i += width;
-    } else {
-      (void)sbuf_puts(&message, "\xef\xbf\xbd");
-      i += femu_fs_json_invalid_utf8_prefix(body.ptr, end, i);
-    }
-  }
-  (void)sbuf_put_byte(&message, '\n');
-  (void)sbuf_put(&message, kIndent, at - begin);
-  (void)sbuf_put_byte(&message, '^');
-
-  bool encoded = false;
-  if (!message.oom) {
-    svc_buf_t response;
-    sbuf_init(&response, arena, 256U);
-    (void)sbuf_puts(&response, "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":");
-    (void)sbuf_put_json_str(&response, femu_slice_from_bytes(message.buf, message.len));
-    (void)sbuf_puts(&response, "}}]");
-    encoded = sbuf_finish_arena(&response, out);
-  }
-  sbuf_free(&message);
-  if (!encoded) {
-    (void)reply_svc_err_stream(NULL, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
-    return;
-  }
-  *status = 400U;
-  *reason = "Bad Request";
-  *ct = "application/json";
-}
-
 /* Decode a REST RunQuery request without looking up snapshots or transactions.
  * False means the response already contains the request error. */
 /* A REST parent document `segments[6..end)` with an ID Firestore refuses: notes the full name so the INVALID_ARGUMENT
@@ -15131,7 +15081,7 @@ static bool fs_note_rest_parent(const femu_rest_path_t *route, size_t end, femu_
 
 static bool fs_decode_rest_run_query(femu_services_t *svc,
                                      const femu_rest_path_t *route,
-                                     femu_slice_t body,
+                                     const femu_json_val_t *parsed_body,
                                      femu_arena_t *arena,
                                      femu_json_val_t *out_json,
                                      femu_structured_query_t *out_query,
@@ -15153,19 +15103,8 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
     }
   }
 
-  femu_json_err_t err = femu_json_parse(body, arena, out_json);
-  if (err == FEMU_JSON_ERR_OOM) {
-    (void)reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
-    return false;
-  }
-  if (err == FEMU_JSON_ERR_SYNTAX) {
-    size_t at = femu_fs_json_missing_first_colon(body.ptr, body.len);
-    if (at != 0U) {
-      fs_reply_missing_json_colon(arena, body, at, out_status, out_reason, out_ct, out_body);
-      return false;
-    }
-  }
-  const femu_json_val_t *query = err == FEMU_JSON_OK && out_json->kind == FEMU_JSON_OBJECT
+  *out_json = *parsed_body;
+  const femu_json_val_t *query = out_json->kind == FEMU_JSON_OBJECT
                                     ? fs_jget(out_json, "structuredQuery")
                                     : NULL;
   fs_rest_query_counts_t counts;
@@ -15179,8 +15118,7 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
     }
     strict_counts = &counts;
   }
-  if (err == FEMU_JSON_OK &&
-      fs_reply_query_parse_refusal(out_json, svc->profile.kind == FEMU_PROFILE_STRICT, false, strict_counts != NULL, arena, out_status, out_reason, out_ct, out_body)) {
+  if (fs_reply_query_parse_refusal(out_json, svc->profile.kind == FEMU_PROFILE_STRICT, false, strict_counts != NULL, arena, out_status, out_reason, out_ct, out_body)) {
     return false;
   }
   /* The reference reads the parent before the query. */
@@ -15200,7 +15138,7 @@ static bool fs_decode_rest_run_query(femu_services_t *svc,
 
 static bool fs_reply_foreign_run_query(femu_services_t *svc,
                                         const femu_rest_path_t *route,
-                                        femu_slice_t body,
+                                        const femu_json_val_t *parsed_body,
                                         femu_arena_t *arena,
                                         uint16_t *out_status,
                                         const char **out_reason,
@@ -15208,7 +15146,7 @@ static bool fs_reply_foreign_run_query(femu_services_t *svc,
                                         femu_slice_t *out_body) {
   femu_json_val_t json;
   femu_structured_query_t query;
-  if (!fs_decode_rest_run_query(svc, route, body, arena, &json, &query, out_status, out_reason, out_ct, out_body)) {
+  if (!fs_decode_rest_run_query(svc, route, parsed_body, arena, &json, &query, out_status, out_reason, out_ct, out_body)) {
     return true;
   }
   double query_norm = 0.0;
@@ -15860,6 +15798,20 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_ERR_UNAUTHENTICATED;
   bool firestore = http_request_is_firestore(req);
+  femu_json_val_t fs_body;
+  memset(&fs_body, 0, sizeof(fs_body));
+  if (firestore) {
+    femu_fs_json_syntax_status_t bst = femu_fs_json_syntax_parse_rest_body(
+        req->path_raw, req->body, svc->profile.kind == FEMU_PROFILE_STRICT, arena, &fs_body,
+        out_status, out_reason, out_content_type, out_body);
+    if (bst == FEMU_FS_JSON_SYNTAX_ERR_OOM) {
+      if (femu_fs_json_syntax_is_streaming_path(req->path_raw)) {
+        return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    }
+    if (bst != FEMU_FS_JSON_SYNTAX_OK) return true;
+  }
   femu_rest_path_t rp;
   memset(&rp, 0, sizeof(rp));
   femu_wire_err_t rp_err = FEMU_WIRE_OK;
@@ -15887,14 +15839,14 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       femu_rest_path_t route;
       femu_bearer_verdict_t verdict = fs_foreign_run_query_caller(svc, req, audience, now, arena, &signed_result, &route);
       if (verdict == FEMU_BEARER_OK) {
-        return fs_reply_foreign_run_query(svc, &route, req->body, arena, out_status, out_reason, out_content_type,
+        return fs_reply_foreign_run_query(svc, &route, &fs_body, arena, out_status, out_reason, out_content_type,
                                           out_body);
       }
       if (verdict == FEMU_BEARER_EXPIRED) {
         auth_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
       }
     }
-    return reply_svc_err(svc, auth_err, arena, out_status, out_reason, out_content_type, out_body);
+    return reply_svc_err_fmt(svc, auth_err, firestore, arena, out_status, out_reason, out_content_type, out_body);
   }
 
   /* 1. Firebase Storage (`/v0/b/{bucket}/o[...]`) & GCS Admin (`/b/...`, `/storage/v1/b/...`, `/upload/...`, `/download/...`)
@@ -15919,7 +15871,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
 
   if (!firestore) rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
   if (rp_err == FEMU_WIRE_ERR_OOM) {
-    return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    return reply_svc_err_fmt(svc, FEMU_SVC_ERR_OOM, firestore, arena, out_status, out_reason, out_content_type, out_body);
   }
   if (rp_err != FEMU_WIRE_OK) {
     return false;
@@ -15981,12 +15933,18 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                             fault.status, fault.message, out_status, out_reason, out_content_type, out_body);
     }
 
-    /* Enterprise pipelines validate the request before admitting the database for the read. */
-    if (svc->profile.firestore_enterprise && rp.segment_count == 6U &&
-        femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
-        femu_slice_eq(rp.custom_method, femu_slice_from_cstr("executePipeline"))) {
-      return fs_pipeline_collection(svc, proj, db, req->body, &auth, admin_bypass, now, arena,
-                                    out_status, out_reason, out_content_type, out_body, NULL);
+    /* Enterprise pipelines validate the request before admitting the database for the read.
+     * On a Standard database in the emulator profile, or on any non-root documents path,
+     * `:executePipeline` names no route (`rest/mod.rs:1572` -> plain-text 404 Not Found). */
+    if (femu_slice_eq(rp.custom_method, femu_slice_from_cstr("executePipeline"))) {
+      if (svc->profile.firestore_enterprise && rp.segment_count == 6U &&
+          femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) {
+        return fs_pipeline_collection(svc, proj, db, req->body, &fs_body, &auth, admin_bypass, now, arena,
+                                      out_status, out_reason, out_content_type, out_body, NULL);
+      }
+      if (rp.segment_count != 6U || (!svc->profile.firestore_enterprise && svc->profile.kind != FEMU_PROFILE_STRICT)) {
+        return reply_not_found_text(out_status, out_reason, out_content_type, out_body);
+      }
     }
 
     bool collection_route = rp.custom_method.len == 0U && rp.segment_count % 2U == 1U;
@@ -16014,19 +15972,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
         femu_slice_eq(rp.custom_method, femu_slice_from_cstr("beginTransaction")) &&
         rp.segment_count == 6U) {
-      femu_json_val_t jbody;
-      memset(&jbody, 0, sizeof(jbody));
-      if (req->body.len > 0U) {
-        femu_json_err_t jerr = femu_json_parse(req->body, arena, &jbody);
-        if (jerr == FEMU_JSON_ERR_OOM) {
-          return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-        }
-        if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {
-          return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
-        }
+      if (fs_body.kind != FEMU_JSON_OBJECT) {
+        return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
-      const femu_json_val_t *jopt =
-          req->body.len > 0U ? femu_json_object_get(&jbody, femu_slice_from_cstr("options")) : NULL;
+      const femu_json_val_t *jopt = femu_json_object_get(&fs_body, femu_slice_from_cstr("options"));
       parsed_tx_opts_t opts;
       if (!parse_json_tx_options(jopt, false, arena, &opts)) {
         return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
@@ -16058,15 +16007,10 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
         femu_slice_eq(rp.custom_method, femu_slice_from_cstr("rollback")) &&
         rp.segment_count == 6U) {
-      femu_json_val_t jbody;
-      femu_json_err_t jerr = femu_json_parse(req->body, arena, &jbody);
-      if (jerr == FEMU_JSON_ERR_OOM) {
-        return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {
+      if (fs_body.kind != FEMU_JSON_OBJECT) {
         return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
-      const femu_json_val_t *jtx = femu_json_object_get(&jbody, femu_slice_from_cstr("transaction"));
+      const femu_json_val_t *jtx = femu_json_object_get(&fs_body, femu_slice_from_cstr("transaction"));
       femu_slice_t tok_raw;
       if (jtx == NULL || jtx->kind != FEMU_JSON_STRING || jtx->u.str_val.len == 0U ||
           femu_base64_std_decode(jtx->u.str_val, arena, &tok_raw) != FEMU_CRYPTO_OK) {
@@ -16088,7 +16032,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (rp.segment_count != 6U) {
         return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
-      return rest_batch_write(svc, proj, db, req->body, &auth, admin_bypass, now, arena, out_status, out_reason,
+      return rest_batch_write(svc, proj, db, &fs_body, &auth, admin_bypass, now, arena, out_status, out_reason,
                               out_content_type, out_body);
     }
     if (femu_slice_eq(rp.custom_method, femu_slice_from_cstr("listCollectionIds"))) {
@@ -16107,7 +16051,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (!sbuf_finish_arena(&pr, &lc_parent)) {
         return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      return rest_list_collection_ids(svc, proj, db, lc_parent, req->body, admin_bypass, now, arena, out_status,
+      return rest_list_collection_ids(svc, proj, db, lc_parent, &fs_body, admin_bypass, now, arena, out_status,
                                       out_reason, out_content_type, out_body);
     }
     if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
@@ -16120,7 +16064,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       }
       // tmt:ignore[comparison-boundary,integer-threshold] the count is 6 or an even number from 8 here, and the slot past the count is zeroed
       femu_slice_t pq_parent = rp.segment_count > 6U ? rp.segments[6] : femu_slice_from_cstr("");
-      return rest_partition_query(svc, proj, db, pq_parent, req->body, admin_bypass, now, arena, out_status,
+      return rest_partition_query(svc, proj, db, pq_parent, &fs_body, admin_bypass, now, arena, out_status,
                                   out_reason, out_content_type, out_body);
     }
 
@@ -16129,7 +16073,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_slice_eq(rp.custom_method, femu_slice_from_cstr("runQuery"))) {
       femu_json_val_t jbody;
       femu_structured_query_t sq;
-      if (!fs_decode_rest_run_query(svc, &rp, req->body, arena, &jbody, &sq, out_status, out_reason,
+      if (!fs_decode_rest_run_query(svc, &rp, &fs_body, arena, &jbody, &sq, out_status, out_reason,
                                     out_content_type, out_body)) {
         return true;
       }
@@ -16146,9 +16090,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       const femu_cow_btree_t *rtree = svc->firestore_store;
       femu_i128_t read_ns;
       femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
-      /* Like the Rust REST query, a plain latest query samples the current snapshot without advancing the write floor. */
+      /* Latest queries (plain or explain) sample the current snapshot without advancing the write floor. */
       femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, database_missing,
-                                                         explain != FS_EXPLAIN_NONE, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+                                                         now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
       if (cerr != FEMU_SVC_OK) {
         return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -16289,16 +16233,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
       }
-      femu_json_val_t jbody;
-      femu_json_err_t jerr = femu_json_parse(req->body, arena, &jbody);
-      if (jerr == FEMU_JSON_ERR_OOM) {
-        return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      if (jerr == FEMU_JSON_OK &&
-          fs_reply_query_parse_refusal(&jbody, svc->profile.kind == FEMU_PROFILE_STRICT, true, false, arena, out_status, out_reason, out_content_type, out_body)) {
+      femu_json_val_t jbody = fs_body;
+      if (fs_reply_query_parse_refusal(&jbody, svc->profile.kind == FEMU_PROFILE_STRICT, true, false, arena, out_status, out_reason, out_content_type, out_body)) {
         return true;
       }
-      if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {
+      if (jbody.kind != FEMU_JSON_OBJECT) {
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       const femu_json_val_t *jsaq =
@@ -16333,17 +16272,16 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       fs_explain_t explain = fs_json_explain(&jbody);
       bool latest = fs_jnull(fs_jget(&jbody, "transaction")) && fs_jnull(fs_jget(&jbody, "newTransaction")) &&
                     fs_jnull(fs_jget(&jbody, "readTime"));
-      bool latest_count = explain == FS_EXPLAIN_NONE && latest && fs_only_counts(aggs, agg_cnt);
+      bool zero_latest = explain == FS_EXPLAIN_NONE && latest && fs_all_counts_capped_at_zero(aggs, agg_cnt);
       femu_tx_entry_t *rtx = NULL;
       const femu_cow_btree_t *rtree = svc->firestore_store;
       femu_i128_t read_ns;
       femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
-      if (latest_count && !database_missing) {
-        /* An ordinary count samples the latest snapshot without reserving its read time for future writes. */
-        read_ns = fs_all_counts_capped_at_zero(aggs, agg_cnt) ? femu_i128_from_i64(-1000LL) : eff_firestore_now(svc, proj, db, now);
+      if (zero_latest && !database_missing) {
+        read_ns = femu_i128_from_i64(-1000LL);
       } else {
         femu_svc_err_t cerr = parse_json_read_consistency(
-            svc, admin_bypass, proj, db, &jbody, database_missing, true, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
+            svc, admin_bypass, proj, db, &jbody, database_missing, now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
         if (cerr != FEMU_SVC_OK) {
           return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -16420,12 +16358,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
         femu_slice_eq(rp.custom_method, femu_slice_from_cstr("batchGet")) &&
         rp.segment_count == 6U) {
-      femu_json_val_t jbody;
-      femu_json_err_t jerr = femu_json_parse(req->body, arena, &jbody);
-      if (jerr == FEMU_JSON_ERR_OOM) {
-        return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {
+      femu_json_val_t jbody = fs_body;
+      if (jbody.kind != FEMU_JSON_OBJECT) {
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       static const char *const kBatchGetKeys[] = {"documents", "mask", "transaction", "newTransaction", "readTime"};
@@ -16530,7 +16464,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       const femu_cow_btree_t *rtree = svc->firestore_store;
       femu_i128_t read_ns = eff_firestore_now(svc, proj, db, now);
       femu_slice_t new_tx_b64 = femu_slice_from_cstr("");
-      femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, database_missing, false,
+      femu_svc_err_t cerr = parse_json_read_consistency(svc, admin_bypass, proj, db, &jbody, database_missing,
                                                         now, arena, &rtx, &rtree, &read_ns, &new_tx_b64);
       if (cerr != FEMU_SVC_OK) {
         return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
@@ -16632,16 +16566,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     if (femu_slice_eq(req->method, femu_slice_from_cstr("POST")) &&
         femu_slice_eq(rp.custom_method, femu_slice_from_cstr("commit")) &&
         rp.segment_count == 6U) {
-      femu_json_val_t jbody;
-      /* Allow one refused level for diagnostics and two wrappers for the vector sentinel. */
-      enum { COMMIT_JSON_DEPTH = 6U + 3U * (FEMU_MAX_NESTING_DEPTH + 1U + 2U) };
-      _Static_assert(COMMIT_JSON_DEPTH <= FEMU_JSON_HARD_MAX_DEPTH, "Commit must stay within the JSON parser limit");
-      const femu_json_parse_opts_t opts = {COMMIT_JSON_DEPTH, false};
-      femu_json_err_t jerr = femu_json_parse_ex(req->body, arena, opts, &jbody, NULL);
-      if (jerr == FEMU_JSON_ERR_OOM) {
-        return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-      }
-      if (jerr != FEMU_JSON_OK || jbody.kind != FEMU_JSON_OBJECT) {
+      femu_json_val_t jbody = fs_body;
+      if (jbody.kind != FEMU_JSON_OBJECT) {
         return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       const femu_json_val_t *jwrites = femu_json_object_get(&jbody, femu_slice_from_cstr("writes"));
@@ -16776,7 +16702,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_value_t fields;
         bool body_oom = false;
         const char *body_problem = NULL;
-        if (!parse_doc_fields_body_ex(req->body, arena, &fields, NULL, &body_oom, &body_problem)) {
+        if (!parse_doc_fields_value_ex(&fs_body, req->body.len == 0U, arena, &fields, NULL, &body_oom, &body_problem)) {
           if (body_problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", body_problem,
                                                   out_status, out_reason, out_content_type, out_body);
           return reply_svc_err(svc, body_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
@@ -16963,7 +16889,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_fs_precond_t pc;
         femu_value_t fields;
         if (!extract_query_masks_and_precond(&qp, "updateMask.fieldPaths", arena, &umask, &pc) ||
-            !parse_doc_fields_body(req->body, arena, &fields, NULL)) {
+            !parse_doc_fields_value_ex(&fs_body, req->body.len == 0U, arena, &fields, NULL, NULL, NULL)) {
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
         femu_svc_err_t mask_err = fs_rest_mask_check(svc, arena, &umask, false);
@@ -18583,7 +18509,7 @@ static femu_svc_err_t pb_resolve_read_consistency(femu_services_t *svc,
   if (has_read_time) {
     return resolve_timestamp_read_time(svc, proj, db, read_ts_in, now, out_read_ns, out_tree);
   }
-  return observe_firestore_read_ns(svc, proj, db, now, out_read_ns);
+  return FEMU_SVC_OK;
 }
 
 bool femu_services_grpc_classify_bidi(femu_slice_t grpc_path,
@@ -18614,12 +18540,13 @@ typedef struct {
 } grpc_pb_field_t;
 
 /* Reads the field at `*pos` and moves past it; false when the message does not decode. */
-static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t *out) {
+static bool grpc_pb_next_field_depth(femu_slice_t msg, uint32_t *pos, uint32_t max_group_depth,
+                                     grpc_pb_field_t *out) {
   uint8_t *p = (uint8_t *)(uintptr_t)msg.ptr;
   uint32_t lim = (uint32_t)msg.len;
   uint32_t next = 0U;
   memset(out, 0, sizeof(*out));
-  if (femu_pb_tag(p, lim, *pos, lim, &out->number, &out->wire_type, &next) != 0U) return false;
+  if (femu_pb_tag_depth(p, lim, *pos, lim, max_group_depth, &out->number, &out->wire_type, &next) != 0U) return false;
   if (out->wire_type == 0U) {
     uint32_t after = 0U;
     if (FemuPbWire_pb_read_varint64(p, lim, next, lim, &out->varint, &after) != 0U) return false;
@@ -18637,6 +18564,10 @@ static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t 
   if (femu_pb_skip(p, lim, out->wire_type, next, lim, &after) != 0U) return false;
   *pos = after;
   return true;
+}
+
+static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t *out) {
+  return grpc_pb_next_field_depth(msg, pos, FEMU_MAX_WIRE_RECURSION, out);
 }
 
 typedef struct {
@@ -18676,7 +18607,7 @@ bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *
       continue;
     }
     grpc_pb_field_t field;
-    if (!grpc_pb_next_field(current->bytes, &current->pos, &field)) return false;
+    if (!grpc_pb_next_field_depth(current->bytes, &current->pos, FEMU_MAX_WIRE_RECURSION - depth, &field)) return false;
     if (field.wire_type != 2U) continue;
     const grpc_string_field_t *rule = &grpc_string_fields[current->first];
     while (rule->number && rule->number != field.number) ++rule;
@@ -20593,14 +20524,15 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       return true;
     }
 
-    bool latest_count = explain == FS_EXPLAIN_NONE && !has_tx && !has_new_tx && !has_rt && fs_only_counts(aggs, agg_cnt);
+    bool zero_latest = explain == FS_EXPLAIN_NONE && !has_tx && !has_new_tx && !has_rt &&
+                       fs_all_counts_capped_at_zero(aggs, agg_cnt);
     femu_tx_entry_t *rtx = NULL;
     const femu_cow_btree_t *rtree = svc->firestore_store;
     femu_i128_t read_ns;
     bool minted_tx = false;
     uint8_t new_tok[FEMU_TX_TOKEN_BYTES];
-    if (latest_count) {
-      read_ns = fs_all_counts_capped_at_zero(aggs, agg_cnt) ? femu_i128_from_i64(-1000LL) : eff_firestore_now(svc, proj, db, now);
+    if (zero_latest) {
+      read_ns = femu_i128_from_i64(-1000LL);
     } else {
       femu_svc_err_t cerr = pb_resolve_read_consistency(
           svc, admin_bypass, proj, db, has_tx, tx_tok, has_new_tx, &ntx_opts, has_rt, rts, now, &rtx, &rtree, &read_ns,
@@ -21690,12 +21622,9 @@ static femu_svc_err_t listen_snapshot(femu_services_t *svc, femu_grpc_listen_str
       t->tag_generation = timeline->generation;
     }
   }
-  if (ls->webchannel) {
-    /* A WebChannel snapshot reads the database clock without advancing the next commit's floor. */
-    *read_ns = fs_timeline_now(timeline, now);
-    return FEMU_SVC_OK;
-  }
-  return observe_firestore_read_ns(svc, project, database, now, read_ns);
+  /* Listen snapshots (both WebChannel and gRPC) sample the database clock without raising the commit floor. */
+  *read_ns = fs_timeline_now(timeline, now);
+  return FEMU_SVC_OK;
 }
 
 bool femu_services_listen_stream_step(femu_services_t *svc,

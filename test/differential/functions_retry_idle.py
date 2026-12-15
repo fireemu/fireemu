@@ -138,6 +138,8 @@ def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe
     else:
         args += ["--runner-script", ROOT / "tools/runner-node/femu_runner.mjs"]
     environment = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(root / "home"), "TMPDIR": str(root)}
+    if reference and (sdk.parent.parent / "tools/runner-node/index.mjs").is_file():
+        environment["FIREEMU_RUNNER_NODE"] = str(sdk.parent.parent / "tools/runner-node/index.mjs")
     if not reference:
         environment.update({key: os.environ[key] for key in ("TMT_C_TRACE_DIR", "TMT_C_MUTANT") if key in os.environ})
     with (root / "daemon.log").open("w") as stream:

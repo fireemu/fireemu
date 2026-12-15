@@ -112,3 +112,13 @@ void proof_rtdb_body_malformed_len(void) {
     assert(malformed == 3U);
   }
 }
+
+void proof_rtdb_union_width(void) {
+  size_t width, j;
+  __CPROVER_assume(width > 1);
+  size_t next = femu_rtdb_union_width(width);
+  __CPROVER_assume(j < next);
+  assert(next < width && next > 0);
+  assert(j <= j * 2 && j * 2 < width);
+  if (j == next - 1) assert(width - 2 * j == 1 || width - 2 * j == 2);
+}

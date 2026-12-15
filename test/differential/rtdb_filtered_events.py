@@ -24,7 +24,7 @@ RULES = json.dumps({"rules": {
 
 
 @contextmanager
-def running(binary, reference, profile, portctl):
+def running(binary, reference, profile, portctl, imports=None):
     with tempfile.TemporaryDirectory(prefix="rtdb-filtered-events-") as tmp:
         root = Path(tmp)
         config, ready = root / "fireemu.json", root / "ready.json"
@@ -34,6 +34,14 @@ def running(binary, reference, profile, portctl):
                    "--ui-port", "0", "--ready-file", str(ready), "--owner-stdin"]
         command += ["--hub-port", "0", "--logging-port", "0"] if reference else [
             "--http-port", "0", "--firestore-port", "0"]
+        if imports:
+            snapshot = root / "snapshot"
+            data = snapshot / "database_export"
+            data.mkdir(parents=True)
+            (snapshot / "firebase-export-metadata.json").write_text('{"version":"1","database":{"path":"database_export"}}')
+            for namespace, body in imports.items():
+                (data / f"{namespace}.json").write_text(body)
+            command += ["--import", str(snapshot)]
         if portctl:
             launcher = ("import os,sys; args=[os.environ['PORT'] if arg=='$PORT' else arg"
                         " for arg in sys.argv[1:]]; os.execv(args[0],args)")

@@ -1553,11 +1553,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_xml_put_refusals(void) {
     (void)snprintf(path, sizeof(path), "/%s/%s", SS_BUCKET, k_cases[i].name);
     CHECK(s2_owner_status_is(&s, path, 404U));
   }
-  /* The emulator profile keeps the official emulator's 501 for an XML upload. */
+  /* The emulator profile serves the XML upload too (reference `fallthrough`, `xml_style_put`): no signature check. */
   femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_EMULATOR);
   char target[512];
   s2_v4_url(target, sizeof(target), "f.png", "20260829T120000Z", 300U, S2_SIGNED_ALL, true);
-  CHECK(s2_put(&s, target, k_wide, 3U, "\x89PNG") == 501U);
+  CHECK(s2_put(&s, target, k_wide, 3U, "\x89PNG") == 200U);
   s2_close(&s);
 }
 
@@ -2135,7 +2135,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_xml_put_range_and_type(void)
                "&X-Goog-SignedHeaders=host%3B%3Bx-goog-content-length-range",
                k_range_only, 2U, "png!") == 400U);
   CHECK(s2_body_is(S2_XML_HEAD "InvalidArgument</Code><Message>Missing signed header.</Message></Error>"));
-  /* The content type is the request's. None stores the default; so do an empty one (the reference stores it empty: a known divergence, the C metadata reads an empty type as the default) and one over 255 bytes, which the C port refuses to store on every upload route. */
+  /* The content type is the request's, as sent: none stores the default, an empty one is stored empty and a long one
+   * whole, as the reference stores them (`req.header("content-type")`). */
   static const char k_plain[] = "/" SS_BUCKET "/t.bin?X-Goog-Signature=test&X-Goog-Date=20260829T120000Z&X-Goog-Expires=3600";
   char type255[256], type256[257];
   memset(type255, 'a', sizeof(type255));
@@ -2148,10 +2149,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_xml_put_range_and_type(void)
     const char *type;
     const char *stored;
   } k_types[] = {{NULL, "application/octet-stream"},
-                 {"", "application/octet-stream"},
+                 {"", ""},
                  {"x", "x"},
                  {type255, type255},
-                 {type256, "application/octet-stream"}};
+                 {type256, type256}};
   for (size_t i = 0U; i < sizeof(k_types) / sizeof(k_types[0]); i++) {
     s2_hdr_t h[2] = {{"authorization", NULL}, {"content-type", k_types[i].type}};
     CHECK(s2_put(&s, k_plain, h, 2U, "bytes") == 200U);

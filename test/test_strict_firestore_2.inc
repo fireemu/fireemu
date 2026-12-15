@@ -2126,9 +2126,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   }
   /* Twice, missing, too long. */
   {
-    const char *const a[] = SF2_UP("--firebase-json", fb_good, "--firebase-json", fb_good);
-    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
-    CHECK(strcmp(errout, "femu_cli up: --firebase-json given twice\n") == 0);
+    const char *const a[] = SF2_UP("--firebase-json", fb_bad_rules, "--firebase-json", fb_good);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 0);
     static char longp[1100];
     memset(longp, 'a', 1024U);
     longp[0] = '/';
@@ -2147,10 +2146,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   {
     const char *const a[] = SF2_UP("--config");
     CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
-    CHECK(strcmp(errout, "femu_cli up: unknown or incomplete option '--config'\n") == 0);
+    CHECK(strcmp(errout, "error: --config needs a value\n") == 0);
     const char *const b[] = SF2_UP("--firebase-json");
     CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
-    CHECK(strcmp(errout, "femu_cli up: unknown or incomplete option '--firebase-json'\n") == 0);
+    CHECK(strcmp(errout, "error: --firebase-json needs a value\n") == 0);
   }
 #undef SF2_UP
   static const char *const k_names[] = {"bad.rules", "good.rules", "bad.indexes.json", "good.indexes.json",

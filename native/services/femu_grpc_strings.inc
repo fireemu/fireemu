@@ -100,7 +100,7 @@ static const grpc_string_field_t grpc_string_fields[] = {
   {0, 0, NULL},
   {1, 106, "StructuredQuery.select: "}, /* .google.firestore.v1.StructuredQuery */
   {2, 110, "StructuredQuery.from: "},
-  {3, 112, "StructuredQuery.where: "},
+  {3, 112, "StructuredQuery.r#where: "},
   {4, 123, "StructuredQuery.order_by: "},
   {7, 125, "StructuredQuery.start_at: "},
   {8, 125, "StructuredQuery.end_at: "},

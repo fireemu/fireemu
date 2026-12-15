@@ -4442,7 +4442,8 @@ static const char *auth_admin_create_parse(const femu_services_t *svc,
                                            auth_admin_create_request_t *out) {
   memset(out, 0, sizeof(*out));
   femu_slice_t raw_phone;
-  if (!auth_opt_str(jb, "email", &out->email) || !auth_opt_str(jb, "password", &out->password) ||
+  if (!auth_opt_str(jb, "email", &out->email)) return "INVALID_ARGUMENT : email must be a string";
+  if (!auth_opt_str(jb, "password", &out->password) ||
       !auth_opt_str(jb, "phoneNumber", &raw_phone) || !auth_opt_str(jb, "localId", &out->uid) ||
       !auth_opt_str(jb, "displayName", &out->display_name) || !auth_opt_str(jb, "photoUrl", &out->photo_url) ||
       !auth_opt_bool(jb, "emailVerified", false, &out->email_verified) ||
@@ -8474,7 +8475,7 @@ static bool auth_dispatch_mfa_routes(femu_services_t *svc,
   memset(&jb, 0, sizeof(jb));
   if (body.len == 0U) {
     jb.kind = FEMU_JSON_OBJECT;
-  } else if (femu_json_parse(body, arena, &jb) != FEMU_JSON_OK || jb.kind != FEMU_JSON_OBJECT) {
+  } else if (femu_json_parse(body, arena, &jb) != FEMU_JSON_OK) {
     return auth_reply_invalid(arena, "Malformed JSON", AUTH_OUT);
   }
   bool enrollment = femu_slice_eq(resource, femu_slice_from_cstr("mfaEnrollment"));
@@ -9932,7 +9933,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (!femu_svc_get_qparam(&form_qp, "refresh_token", &rtok)) (void)femu_svc_get_qparam(&form_qp, "refreshToken", &rtok);
       if (!femu_svc_get_qparam(&form_qp, "grant_type", &grant)) (void)femu_svc_get_qparam(&form_qp, "grantType", &grant);
     }
-    if (strict) {
+    if (strict || rtok.len == 0U) {
       const char *refusal = NULL;
       if (grant.len == 0U) refusal = "MISSING_GRANT_TYPE";
       else if (!femu_slice_eq(grant, femu_slice_from_cstr("refresh_token"))) refusal = "INVALID_GRANT_TYPE";
@@ -10191,9 +10192,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     /* Imported timestamps distinguish the token -0 from integer zero and quote unsigned values exactly in errors. */
     femu_json_err_t parsed = is_batch_create ? femu_json_parse_preserve_number_kinds(req->body, arena, &jb)
                                              : femu_json_parse(req->body, arena, &jb);
-    /* Batch import and emulator queries read optional fields from any valid JSON value. */
-    bool any_json = is_batch_create || (is_admin_query && svc->profile.kind == FEMU_PROFILE_EMULATOR);
-    uint32_t issue = femu_auth_account_json_issue(any_json, parsed == FEMU_JSON_OK, jb.kind == FEMU_JSON_OBJECT);
+    /* Account handlers read optional fields from a Value. Non-objects have no named fields. */
+    bool detailed = is_batch_create || (is_admin_query && svc->profile.kind == FEMU_PROFILE_EMULATOR);
+    uint32_t issue = femu_auth_account_json_issue(detailed, parsed == FEMU_JSON_OK, true);
     if (issue == 2U) return auth_reply_malformed_json(req, arena, AUTH_OUT);
     if (issue == 1U) return auth_reply_invalid(arena, "Malformed JSON", AUTH_OUT);
   }
@@ -10264,6 +10265,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (jdn != NULL && jdn->kind == FEMU_JSON_STRING && auth_has_control_character(jdn->u.str_val)) {
       return auth_reply_invalid(arena, "INVALID_ARGUMENT : displayName must not contain control characters", AUTH_OUT);
     }
+    if (jem != NULL && jem->kind != FEMU_JSON_NULL && jem->kind != FEMU_JSON_STRING)
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT : email must be a string", AUTH_OUT);
     femu_slice_t email = (jem != NULL && jem->kind == FEMU_JSON_STRING) ? jem->u.str_val : femu_slice_from_cstr("");
     /* Any non-null `idToken` names a session to upgrade (reference `sign_up`: `has_session`); an empty or
      * non-string one is then refused as an invalid token, never read as absent. */
@@ -10792,7 +10795,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
     }
     /* Production answers an Admin lookup without identifiers as if it lacked a token (`lookup`, 11107-11110). */
-    if (!admin_bypass || (strict_lookup && auth_lookup_identifier_count(&jb) == 0U)) {
+    if (!admin_bypass || auth_lookup_identifier_count(&jb) == 0U) {
       return auth_reply_invalid(arena, "MISSING_ID_TOKEN", out_status, out_reason, out_content_type, out_body);
     }
     femu_sbuf_t rb;
@@ -10936,6 +10939,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return femu_services_reply_json_err(arena, 501U, "Not Implemented", "UNIMPLEMENTED", "Sign-in with IDP is not yet supported.",
                                           out_status, out_reason, out_content_type, out_body);
     }
+    if (jprov == NULL && auth_json_str_member(&jb, "identifier").ptr == NULL)
+      return auth_reply_invalid(arena, "MISSING_IDENTIFIER", AUTH_OUT);
     const femu_json_val_t *jcu = femu_json_object_get(&jb, femu_slice_from_cstr("continueUri"));
     if (jcu == NULL || jcu->kind != FEMU_JSON_STRING || jcu->u.str_val.len == 0U) {
       return auth_reply_invalid(arena, "MISSING_CONTINUE_URI", out_status, out_reason, out_content_type, out_body);
@@ -12384,6 +12389,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
   if (femu_slice_eq(cm, femu_slice_from_cstr("signInWithEmailLink"))) {
     const femu_json_val_t *jc = femu_json_object_get(&jb, femu_slice_from_cstr("oobCode"));
     const femu_json_val_t *jem = femu_json_object_get(&jb, femu_slice_from_cstr("email"));
+    if (jem == NULL || jem->kind != FEMU_JSON_STRING) return auth_reply_invalid(arena, "MISSING_EMAIL", AUTH_OUT);
+    if (jc == NULL || jc->kind != FEMU_JSON_STRING) return auth_reply_invalid(arena, "MISSING_OOB_CODE", AUTH_OUT);
     if (jc == NULL || jc->kind != FEMU_JSON_STRING || jc->u.str_val.len == 0U ||
         jem == NULL || jem->kind != FEMU_JSON_STRING || jem->u.str_val.len == 0U) {
       return auth_reply_invalid(arena, "INVALID_OOB_CODE", out_status, out_reason, out_content_type, out_body);
@@ -12567,7 +12574,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
   /* 3k. `accounts:sendVerificationCode` & `accounts:signInWithPhoneNumber` */
   if (femu_slice_eq(cm, femu_slice_from_cstr("sendVerificationCode"))) {
     const femu_json_val_t *jph = femu_json_object_get(&jb, femu_slice_from_cstr("phoneNumber"));
-    if (jph == NULL || jph->kind != FEMU_JSON_STRING || jph->u.str_val.len < 3U) {
+    if (jph == NULL || jph->kind != FEMU_JSON_STRING) return auth_reply_invalid(arena, "MISSING_PHONE_NUMBER", AUTH_OUT);
+    if (jph->u.str_val.len < 3U) {
       return auth_reply_invalid(arena, "INVALID_PHONE_NUMBER", out_status, out_reason, out_content_type, out_body);
     }
     if (!auth_run_blocking_hook(svc,

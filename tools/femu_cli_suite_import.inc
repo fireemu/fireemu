@@ -1,8 +1,11 @@
 /* The root remains pinned from Auth preparation until all selected products have been restored. */
 #include "femu_storage_targets.h"
+#include <limits.h>
 
 typedef struct {
   int root;
+  const char *source_path;
+  bool diagnosed;
   unsigned selected;
   femu_json_val_t manifest;
   femu_arena_t arena;
@@ -109,6 +112,7 @@ static bool suite_manifest(const femu_json_val_t *doc) {
 /* An empty source is a first run. A missing source is a first run only when the exit export names it. */
 static bool suite_prepare(suite_import_t *s, const char *path, const char *project, const artifact_destination_t *target,
                           femu_slice_t *accounts, char **data, artifact_auth_config_t *config) {
+  s->source_path = path;
   char name[NAME_MAX + 1U], missing[PATH_MAX];
   int parent = artifact_open_parent(path, name, missing, NULL);
   if (parent < 0) return false;
@@ -301,6 +305,21 @@ static bool suite_namespace(suite_import_t *s, int dir, const char *file, femu_s
   if (!db) return false;
   femu_rtdb_rest_handle(db, &request, (int64_t)(femu_i128_to_native(s->srv->clock.now) / 1000000), false, &response);
   bool ok = response.status == 200 || response.status == 204;
+  if (!ok && response.status == 400) {
+    femu_json_val_t refusal;
+    femu_slice_t raw = femu_slice_from_bytes(response.body.bytes, response.body.len);
+    if (femu_json_parse(raw, &s->arena, &refusal) == FEMU_JSON_OK) {
+      femu_slice_t reason = suite_string(&refusal, "error");
+      femu_slice_t section = suite_string(suite_get(&s->manifest, "database"), "path");
+      if (reason.len && reason.len <= INT_MAX) {
+        size_t len = strlen(s->source_path);
+        const char *separator = len && s->source_path[len - 1] == '/' ? "" : "/";
+        fprintf(stderr, "error: --import %s: database: %s%s%.*s/%s: %.*s\n", s->source_path, s->source_path,
+                separator, (int)section.len, section.ptr, file, (int)reason.len, reason.ptr);
+        s->diagnosed = true;
+      }
+    }
+  }
   femu_rtdb_response_free(&response);
   return ok;
 }
@@ -388,7 +407,7 @@ static bool suite_restore(femu_server_t *srv, void *context) {
     if (!section) continue;
     if (!suite_section(s, bits[i], section, femu_slice_from_cstr("(default)")) ||
         (bits[i] == ART_FIRESTORE && !suite_named_and_fields(s))) {
-      fprintf(stderr, "--import: cannot restore %s\n", keys[i]);
+      if (!s->diagnosed) fprintf(stderr, "--import: cannot restore %s\n", keys[i]);
       return false;
     }
   }

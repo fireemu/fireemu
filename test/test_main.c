@@ -22,6 +22,7 @@
 #include "../tools/femu_cli_doctor.h"
 #include "../tools/femu_cli_loopback.h"
 #include "FemuPbWire.h"
+#include "femu_pb_groups.h"
 #include "FemuWireSpec.h"
 #include "femu_appcheck.h"
 #include "femu_arena.h"
@@ -41,6 +42,7 @@
 #include "femu_tzdb_bundle.h"
 #include "femu_server.h"
 #include "femu_control_sessions.h"
+#include "femu_storage_form.h"
 #include "femu_services.h"
 #include "femu_eventarc_channels.h"
 #include "femu_services_internal.h"
@@ -1814,19 +1816,24 @@ static FEMU_TEST_NOINLINE void test_random_values_come_from_the_crypto_csprng(vo
     store = femu_ea_channel_store_create();
     CHECK(store != NULL);
     femu_crypto_debug_fail_random(draw);
-    bool created = femu_ea_channels_create(store, name, 1000U, op, sizeof(op));
+    femu_ea_change_t created = femu_ea_channels_create(store, name, 1000U, op, sizeof(op));
     femu_crypto_debug_fail_random(0U);
-    CHECK(draw > 5U ? created : !created);
-    CHECK((femu_ea_channels_lookup(store, name, 1000U).kind == FEMU_EA_LOOKUP_ABSENT) == !created);
+    /* A failed draw is a failure of the request, never the 409 of a channel that exists. */
+    CHECK(created == (draw > 5U ? FEMU_EA_CHANGE_DONE : FEMU_EA_CHANGE_FAILED));
+    CHECK((femu_ea_channels_lookup(store, name, 1000U).kind == FEMU_EA_LOOKUP_ABSENT) ==
+          (created != FEMU_EA_CHANGE_DONE));
     femu_ea_listing_t listing = femu_ea_channels_list(store, "demo", "us-central1", NULL, 10U, 1000U);
-    CHECK(listing.count == (created ? 1U : 0U));
+    CHECK(listing.count == (created == FEMU_EA_CHANGE_DONE ? 1U : 0U));
     femu_ea_listing_free(&listing);
-    if (created) {
+    if (created == FEMU_EA_CHANGE_DONE) {
+      CHECK(femu_ea_channels_create(store, name, 1000U, op, sizeof(op)) == FEMU_EA_CHANGE_CONFLICT);
       femu_crypto_debug_fail_random(1U);
-      bool deleted = femu_ea_channels_delete(store, name, 1000U, op, sizeof(op));
+      femu_ea_change_t deleted = femu_ea_channels_delete(store, name, 1000U, op, sizeof(op));
       femu_crypto_debug_fail_random(0U);
-      CHECK(!deleted && femu_ea_channels_lookup(store, name, 1000U).kind != FEMU_EA_LOOKUP_DELETING);
-      CHECK(femu_ea_channels_delete(store, name, 1000U, op, sizeof(op)));
+      CHECK(deleted == FEMU_EA_CHANGE_FAILED);
+      CHECK(femu_ea_channels_lookup(store, name, 1000U).kind != FEMU_EA_LOOKUP_DELETING);
+      CHECK(femu_ea_channels_delete(store, name, 1000U, op, sizeof(op)) == FEMU_EA_CHANGE_DONE);
+      CHECK(femu_ea_channels_delete(store, name, 1000U, op, sizeof(op)) == FEMU_EA_CHANGE_CONFLICT);
     }
     femu_ea_channel_store_destroy(store);
   }
@@ -6925,6 +6932,156 @@ static FEMU_TEST_NOINLINE void test_proto_grpc_decode(void) {
   femu_btree_destroy(&tree);
 }
 
+static size_t pb_wrap_field(uint8_t tag, const uint8_t *inner, size_t inner_len, uint8_t *out) {
+  size_t p = 0U;
+  out[p++] = tag;
+  p += append_varint64(out + p, inner_len);
+  memcpy(out + p, inner, inner_len);
+  return p + inner_len;
+}
+
+static FEMU_TEST_NOINLINE void test_proto_groups_and_deep_utf8(void) {
+  /* 1. prost::encoding::skip_field recursion budget for nested groups.
+   * At top-level (recurse_count == 100), 100 nested empty groups succeed,
+   * 101 nested empty groups fail, 99 nested groups with an inner scalar succeed,
+   * and 100 nested groups with an inner scalar MUST fail (entering recursion for
+   * the inner scalar reaches recurse_count == 0). */
+  uint8_t g100_empty[200];
+  for (unsigned i = 0U; i < 100U; ++i) {
+    g100_empty[i] = 0x0bU;
+    g100_empty[199U - i] = 0x0cU;
+  }
+  uint32_t field = 0U, next = 0U;
+  uint8_t wire = 0U;
+  CHECK(femu_pb_tag(g100_empty, sizeof g100_empty, 0U, sizeof g100_empty, &field, &wire, &next) == 0U);
+  CHECK(field == 1U && wire == 3U && next == sizeof g100_empty);
+
+  uint8_t g101_empty[202];
+  for (unsigned i = 0U; i < 101U; ++i) {
+    g101_empty[i] = 0x0bU;
+    g101_empty[201U - i] = 0x0cU;
+  }
+  CHECK(femu_pb_tag(g101_empty, sizeof g101_empty, 0U, sizeof g101_empty, &field, &wire, &next) != 0U);
+
+  uint8_t g99_varint[200];
+  for (unsigned i = 0U; i < 99U; ++i) {
+    g99_varint[i] = 0x0bU;
+    g99_varint[199U - i] = 0x0cU;
+  }
+  g99_varint[99] = 0x08U;
+  g99_varint[100] = 0x01U;
+  CHECK(femu_pb_tag(g99_varint, sizeof g99_varint, 0U, sizeof g99_varint, &field, &wire, &next) == 0U);
+  CHECK(field == 1U && wire == 3U && next == sizeof g99_varint);
+
+  uint8_t g100_varint[202];
+  for (unsigned i = 0U; i < 100U; ++i) {
+    g100_varint[i] = 0x0bU;
+    g100_varint[201U - i] = 0x0cU;
+  }
+  g100_varint[100] = 0x08U;
+  g100_varint[101] = 0x01U;
+  CHECK(femu_pb_tag(g100_varint, sizeof g100_varint, 0U, sizeof g100_varint, &field, &wire, &next) != 0U);
+
+  /* Unbalanced groups: unclosed start, mismatched end, lone end. */
+  uint8_t unclosed[] = {0xfbU, 0x01U};
+  uint8_t mismatched[] = {0xfbU, 0x01U, 0x0bU, 0x14U, 0xfcU, 0x01U};
+  uint8_t lone_end[] = {0xfcU, 0x01U};
+  CHECK(femu_pb_tag(unclosed, sizeof unclosed, 0U, sizeof unclosed, &field, &wire, &next) != 0U);
+  CHECK(femu_pb_tag(mismatched, sizeof mismatched, 0U, sizeof mismatched, &field, &wire, &next) == FEMU_PB_GROUP_MISMATCH);
+  CHECK(femu_pb_tag(lone_end, sizeof lone_end, 0U, sizeof lone_end, &field, &wire, &next) != 0U);
+
+  /* 2. Shared message + group recursion budget inside Value -> ArrayValue -> Value (wire_depth == 2):
+   * remaining prost recurse_count is 98, so 98 nested empty unknown groups (field 31) succeed,
+   * 98 nested groups with an inner varint fail, and 99 nested empty groups fail.
+   * Also verify a group on a known Value field (field 1) is rejected with BAD_WIRE_TYPE. */
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  {
+    const uint8_t known_field_group[] = {0x0bU, 0x0cU, 0x10U, 0x01U};
+    femu_value_t decoded;
+    CHECK(femu_pb_decode_firestore_value(
+              femu_slice_from_bytes(known_field_group, sizeof known_field_group), &arena, &decoded) ==
+          FEMU_CODEC_ERR_BAD_WIRE_TYPE);
+  }
+  const struct { unsigned gdepth; bool with_varint; bool expect_ok; } nested_val_cases[] = {
+    {98U, false, true},
+    {98U, true, false},
+    {99U, false, false},
+  };
+  for (size_t ci = 0U; ci < sizeof nested_val_cases / sizeof nested_val_cases[0]; ++ci) {
+    uint8_t inner_val[512];
+    size_t iv_len = 0U;
+    for (unsigned i = 0U; i < nested_val_cases[ci].gdepth; ++i) {
+      inner_val[iv_len++] = 0xfbU;
+      inner_val[iv_len++] = 0x01U;
+    }
+    if (nested_val_cases[ci].with_varint) {
+      inner_val[iv_len++] = 0x08U;
+      inner_val[iv_len++] = 0x01U;
+    }
+    for (unsigned i = 0U; i < nested_val_cases[ci].gdepth; ++i) {
+      inner_val[iv_len++] = 0xfcU;
+      inner_val[iv_len++] = 0x01U;
+    }
+    inner_val[iv_len++] = 0x10U;
+    inner_val[iv_len++] = 0x01U;
+    uint8_t arr_body[544], outer_val[576];
+    size_t arr_len = pb_wrap_field(0x0aU, inner_val, iv_len, arr_body);
+    size_t ov_len = pb_wrap_field(0x4aU, arr_body, arr_len, outer_val);
+    femu_value_t decoded;
+    femu_codec_err_t cerr =
+        femu_pb_decode_firestore_value(femu_slice_from_bytes(outer_val, ov_len), &arena, &decoded);
+    CHECK((cerr == FEMU_CODEC_OK) == nested_val_cases[ci].expect_ok);
+  }
+
+  /* 3. Deep recursive UTF-8 rejection on StructuredQuery.r#where (3-level CompositeFilter)
+   * and nested MapValue/ArrayValue: prost escapes `where` as `StructuredQuery.r#where`. */
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+
+  uint8_t cur[256], tmp[256];
+  size_t cur_len = 0U;
+  /* FieldReference { field_path (2): "\xff" } */
+  const uint8_t bad_byte[1] = {0xffU};
+  cur_len = pb_wrap_field(0x12U, bad_byte, 1U, cur);
+  /* FieldFilter { field (1): FieldReference } */
+  cur_len = pb_wrap_field(0x0aU, cur, cur_len, tmp);
+  memcpy(cur, tmp, cur_len);
+  /* Filter { field_filter (2): FieldFilter } */
+  cur_len = pb_wrap_field(0x12U, cur, cur_len, tmp);
+  memcpy(cur, tmp, cur_len);
+  for (unsigned d = 0U; d < 3U; ++d) {
+    /* CompositeFilter { filters (2): Filter } -> Filter { composite_filter (1): CompositeFilter } */
+    cur_len = pb_wrap_field(0x12U, cur, cur_len, tmp);
+    cur_len = pb_wrap_field(0x0aU, tmp, cur_len, cur);
+  }
+  /* StructuredQuery { where (3): Filter } -> RunQueryRequest { structured_query (2): StructuredQuery } */
+  cur_len = pb_wrap_field(0x1aU, cur, cur_len, tmp);
+  cur_len = pb_wrap_field(0x12U, tmp, cur_len, cur);
+
+  uint32_t status = 0U;
+  const char *msg = NULL;
+  femu_slice_t response;
+  CHECK(femu_services_dispatch_grpc_unary(
+      &svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/RunQuery"),
+      femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(cur, cur_len),
+      femu_i128_zero(), &arena, &status, &msg, &response));
+  CHECK(status == FEMU_GRPC_INTERNAL);
+  CHECK(msg != NULL && strcmp(
+      msg,
+      "failed to decode Protobuf message: FieldReference.field_path: FieldFilter.field: "
+      "Filter.filter_type: CompositeFilter.filters: Filter.filter_type: "
+      "CompositeFilter.filters: Filter.filter_type: CompositeFilter.filters: "
+      "Filter.filter_type: StructuredQuery.r#where: RunQueryRequest.query_type: "
+      "invalid string value: data is not UTF-8 encoded") == 0);
+
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 static FEMU_TEST_NOINLINE void test_m4_r4_review_regressions(void) {
   femu_cow_btree_t ftree;
   femu_btree_init(&ftree);
@@ -11912,21 +12069,21 @@ static FEMU_TEST_NOINLINE void test_origin_is_loopback_reference_table(void) {
       {"http://[::1", false},
       {"http://[::1]x", false},
       {"http://[::1]:", false},
-      {"http://[::1]:+80", true},
+      {"http://[::1]:+80", false} /* reference 6947f3617 refuses a leading + */,
       {"http://[::1]:00000080", true},
       {"http://localhost:", false},
       {"http://localhost:0", true},
       {"http://localhost:65535", true},
       {"http://localhost:65536", false},
-      {"http://localhost:+80", true},
+      {"http://localhost:+80", false},
       /* The spellings the Storage service's former list refused, which the reference admits. */
       {"http://127.0.0.2:3000", true},
       {"http://[0::1]:9199", true},
       {"http://[0::1]:9199/", true},
       {"HTTPS://LOCALHOST/", true},
       {"http://localhost:3000/", true},
-      {"http://127.0.0.1:+80", true},
-      {"http://LOCALHOST:+3000/", true},
+      {"http://127.0.0.1:+80", false},
+      {"http://LOCALHOST:+3000/", false},
       {"http://localhost:++80", false},
       {"http://localhost:+", false},
       {"http://localhost:-80", false},
@@ -12209,8 +12366,7 @@ static FEMU_TEST_NOINLINE void test_server_origin_gate(void) {
 
   /* A loopback page, or a caller without `Origin`, keeps every port; CORS echoes the loopback origin. */
   static const char *const kLocal[] = {"http://localhost:3000", "http://127.0.0.1:5173", "http://[::1]:8080",
-                                       "HTTPS://LOCALHOST",     "http://127.0.0.2:3000", "http://[0::1]:9199/",
-                                       "http://localhost:+80"};
+                                       "HTTPS://LOCALHOST",     "http://127.0.0.2:3000", "http://[0::1]:9199/"};
   for (size_t i = 0U; i < sizeof(kLocal) / sizeof(kLocal[0]); i++) {
     char q[160], id[32];
     snprintf(id, sizeof(id), "local%zu", i);
@@ -20618,9 +20774,10 @@ static void check_pipeline_wire_errors(void) {
     CHECK(fsc_has(body, "\"Pipeline cannot be empty.\""));
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
       char expected[512];
-      snprintf(expected, sizeof(expected), "[{\"error\":{\"code\":%u,\"status\":\"%s\",\"message\":\"%s%s\"}}]",
-               strict ? 501U : 400U, strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT",
-               !strict && cases[i].schema ? "Payload isn't valid for request." : cases[i].message, strict ? suffix : "");
+      snprintf(expected, sizeof(expected), "[{\"error\":{\"code\":%u,\"message\":\"%s%s\",\"status\":\"%s\"}}]",
+               strict ? 501U : 400U,
+               !strict && cases[i].schema ? "Payload isn't valid for request." : cases[i].message, strict ? suffix : "",
+               strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT");
       CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", cases[i].request, &body) == (strict ? 501U : 400U));
       CHECK(fsc_is(body, expected));
     }
@@ -20657,8 +20814,8 @@ static void check_pipeline_empty_source(void) {
       femu_slice_t body;
       CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", json, &body) == (strict ? 501U : 400U));
       char envelope[192];
-      snprintf(envelope, sizeof(envelope), "[{\"error\":{\"code\":%u,\"status\":\"%s\",\"message\":\"%s\"}}]",
-               strict ? 501U : 400U, strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT", expected);
+      snprintf(envelope, sizeof(envelope), "[{\"error\":{\"code\":%u,\"message\":\"%s\",\"status\":\"%s\"}}]",
+               strict ? 501U : 400U, expected, strict ? "UNIMPLEMENTED" : "INVALID_ARGUMENT");
       CHECK(fsc_is(body, envelope));
     } else {
       uint8_t request[128], wrapped[] = {0x0aU, 0U};
@@ -20781,6 +20938,19 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_select(void) {
     if (strcmp(collection, "Many") == 0) {
       CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", &body) == 200U);
       CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/b", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}", &body) == 200U);
+    }
+    if (rows == 0U) {
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/probe/a", "", "owner", "{\"fields\":{}}", &body) == 200U);
+      for (int strict = 1; strict >= 0; --strict) {
+        femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+        svc.profile.firestore_enterprise = true;
+        CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner",
+                      "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/probe\"}]},"
+                      "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"substring\","
+                      "\"args\":[{\"stringValue\":\"a\"},{\"doubleValue\":10000000.0}]}}}}}]}]}}}", &body) == (strict ? 501U : 400U));
+        CHECK(fsc_has(body, "Cannot coerce Float64 (1.0E7) to Int64"));
+        CHECK(fsc_has(body, "not observed locally") == (strict != 0));
+      }
     }
     const char *alias = strcmp(select, "Alias") == 0 ? "renamed" : "v";
     const char *source = strcmp(select, "Missing") == 0 ? "absent" : "v";
@@ -23759,11 +23929,12 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_parse_refusals(void) {
                   "{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"name\"},"
                   "\"op\":\"NOT_A_REAL_OPERATOR\",\"value\":{\"stringValue\":\"x\"}}}}", &rb) == 400U);
   CHECK(fsc_is(rb,
-               "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":"
-               "\"Invalid value at 'structured_query.where.field_filter.op' (" FSC_OP_TYPE "), \\\"NOT_A_REAL_OPERATOR\\\"\","
+               "[{\"error\":{\"code\":400,"
                "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.BadRequest\",\"fieldViolations\":[{"
                "\"description\":\"Invalid value at 'structured_query.where.field_filter.op' (" FSC_OP_TYPE
-               "), \\\"NOT_A_REAL_OPERATOR\\\"\",\"field\":\"structured_query.where.field_filter.op\"}]}]}}]"));
+               "), \\\"NOT_A_REAL_OPERATOR\\\"\",\"field\":\"structured_query.where.field_filter.op\"}]}],"
+               "\"message\":\"Invalid value at 'structured_query.where.field_filter.op' (" FSC_OP_TYPE
+               "), \\\"NOT_A_REAL_OPERATOR\\\"\",\"status\":\"INVALID_ARGUMENT\"}}]"));
 
   /* Inside a composite filter the path names the element; a number that is no integer is unknown too. */
   CHECK(fsc_query(&svc, &arena, now,
@@ -23814,7 +23985,7 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_parse_refusals(void) {
   CHECK(fsc_query(&svc, &arena, now,
                   "{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},"
                   "\"op\":\"equal\",\"value\":{\"integerValue\":\"1\"}}}}", &rb) == 400U);
-  CHECK(fsc_is(rb, "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"unknown field filter operator\"}}]"));
+  CHECK(fsc_is(rb, "[{\"error\":{\"code\":400,\"message\":\"unknown field filter operator\",\"status\":\"INVALID_ARGUMENT\"}}]"));
   CHECK(fsc_query(&svc, &arena, now,
                   "{\"from\":[{\"collectionId\":\"c\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},"
                   "\"op\":4294967296,\"value\":{\"integerValue\":\"1\"}}}}", &rb) == 400U);
@@ -23865,7 +24036,7 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_parse_refusals(void) {
   };
   for (size_t i = 0U; i < sizeof(kPlain) / sizeof(kPlain[0]); i++) {
     char want[256];
-    snprintf(want, sizeof(want), "[{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"%s\"}}]",
+    snprintf(want, sizeof(want), "[{\"error\":{\"code\":400,\"message\":\"%s\",\"status\":\"INVALID_ARGUMENT\"}}]",
              kPlain[i].message);
     CHECK(fsc_query(&svc, &arena, now, kPlain[i].query, &rb) == 400U);
     if (!fsc_is(rb, want)) fprintf(stderr, "row %zu: %.*s\n", i, (int)rb.len, (const char *)rb.ptr);
@@ -24319,11 +24490,12 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_refusal_reference_rows(
     jv.u.str_val = femu_slice_from_cstr(kRows[i].message);
     femu_slice_t escaped;
     CHECK(femu_json_write(&jv, &arena, &escaped) == FEMU_JSON_OK);
-    char *want = (char *)malloc(escaped.len + 32U);
+    char *want = (char *)malloc(escaped.len + 64U);
     CHECK(want != NULL);
-    snprintf(want, escaped.len + 32U, "\"message\":%.*s%s", (int)escaped.len, (const char *)escaped.ptr,
-             kRows[i].details ? ",\"details\":[{" : "}}]");
-    bool ok = fsc_has(rb, want) && rb.len > 0U && rb.ptr[0] == '[';
+    snprintf(want, escaped.len + 64U, "\"message\":%.*s,\"status\":\"INVALID_ARGUMENT\"}}]",
+             (int)escaped.len, (const char *)escaped.ptr);
+    bool ok = fsc_has(rb, want) && (fsc_has(rb, "\"details\":[{") == kRows[i].details) &&
+              rb.len > 0U && rb.ptr[0] == '[';
     if (!ok) fprintf(stderr, "reference row %zu: %.*s\n", i, (int)rb.len, (const char *)rb.ptr);
     CHECK(ok);
     free(want);
@@ -25720,6 +25892,71 @@ static uint16_t st_rules_route(femu_services_t *svc, femu_arena_t *arena, const 
   return st;
 }
 
+static femu_slice_t tsf_s(const char *text) { return femu_slice_from_cstr(text); }
+
+/* The form upload's pure parts (reference `parse_form_data`, `check_post_policy`). */
+static FEMU_TEST_NOINLINE void test_storage_form_parse_and_policy(void) {
+  femu_arena_t arena_store;
+  CHECK(femu_arena_init(&arena_store, 1U << 16));
+  femu_arena_t *arena = &arena_store;
+  femu_st_form_t form;
+  femu_slice_t error;
+  const char *ct = "multipart/form-data; boundary=\"b\"";
+  const char *body = "--b\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nk1\r\n"
+                     "--b\nContent-Disposition: form-data; name=x\n\nv\xff\n"
+                     "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\"\r\nContent-Type: text/p\r\n\r\n"
+                     "B\r\nY\r\n--b--\r\n";
+  CHECK(femu_storage_parse_form_data(tsf_s(ct), tsf_s(body), arena, &form, &error) == FEMU_ST_FORM_OK);
+  CHECK(form.count == 3U);
+  CHECK(!form.parts[0].file && femu_slice_eq(form.parts[0].name, tsf_s("key")) && femu_slice_eq(form.parts[0].value, tsf_s("k1")));
+  /* An LF-only part; text that is not UTF-8 reads as U+FFFD. */
+  CHECK(femu_slice_eq(form.parts[1].name, tsf_s("x")) && femu_slice_eq(form.parts[1].value, tsf_s("v\xef\xbf\xbd")));
+  CHECK(form.parts[2].file && form.parts[2].has_content_type && femu_slice_eq(form.parts[2].content_type, tsf_s("text/p")));
+  CHECK(femu_slice_eq(form.parts[2].value, tsf_s("B\r\nY")));
+  /* The refusals and their words. */
+  CHECK(femu_storage_parse_form_data(tsf_s("multipart/form-data"), tsf_s(body), arena, &form, &error) == FEMU_ST_FORM_REFUSED);
+  CHECK(femu_slice_eq(error, tsf_s("Bad content type. multipart/form-data")));
+  char longct[128];
+  (void)snprintf(longct, sizeof(longct), "multipart/form-data; boundary=%071d", 0);
+  CHECK(femu_storage_parse_form_data(tsf_s(longct), tsf_s(body), arena, &form, &error) == FEMU_ST_FORM_REFUSED);
+  CHECK(femu_slice_eq(error, tsf_s("multipart boundary is too long")));
+  CHECK(femu_storage_parse_form_data(tsf_s(ct), tsf_s("--b--\r\n"), arena, &form, &error) == FEMU_ST_FORM_REFUSED);
+  CHECK(femu_slice_eq(error, tsf_s("Failed to parse multipart part: Missing header-body separator.")));
+  CHECK(femu_storage_parse_form_data(tsf_s(ct), tsf_s("--b\r\nX: y\r\n\r\nz\r\n--b--"), arena, &form, &error) ==
+        FEMU_ST_FORM_REFUSED);
+  CHECK(femu_slice_eq(error, tsf_s("Failed to parse multipart form-data. Missing 'name' in Content-Disposition header.")));
+  CHECK(femu_slice_eq(femu_storage_form_trim(tsf_s("\xe3\x80\x80 a\t\xc2\xa0")), tsf_s("a")));
+
+  /* The policy: {"expiration":"2030-01-01T00:00:00Z","conditions":[["starts-with","$key","p/"],
+   * {"bucket":"bk"},["content-length-range",2,4]]} */
+  const char *doc = "eyJleHBpcmF0aW9uIjoiMjAzMC0wMS0wMVQwMDowMDowMFoiLCJjb25kaXRpb25zIjpbWyJzdGFydHMtd2l0aCIsIiRrZXki"
+                    "LCJwLyJdLHsiYnVja2V0IjoiYmsifSxbImNvbnRlbnQtbGVuZ3RoLXJhbmdlIiwyLDRdXX0=";
+  femu_slice_t names[3] = {tsf_s("Policy"), tsf_s("X-Goog-Signature"), tsf_s("key")};
+  femu_slice_t values[3] = {tsf_s(doc), tsf_s("s"), tsf_s("p/o")};
+  femu_slice_t detail;
+  const int64_t now = 1893455999; /* 2029-12-31T23:59:59Z */
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now, arena, &detail) == FEMU_ST_POLICY_OK);
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now + 1, arena, &detail) == FEMU_ST_POLICY_OK);
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now + 2, arena, &detail) == FEMU_ST_POLICY_EXPIRED);
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 5U, now, arena, &detail) == FEMU_ST_POLICY_TOO_LARGE);
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 1U, now, arena, &detail) == FEMU_ST_POLICY_TOO_SMALL);
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("other"), 3U, now, arena, &detail) == FEMU_ST_POLICY_CONDITION);
+  CHECK(femu_slice_eq(detail, tsf_s("{\"bucket\":\"bk\"}")));
+  values[2] = tsf_s("q/o");
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now, arena, &detail) == FEMU_ST_POLICY_CONDITION);
+  CHECK(femu_slice_eq(detail, tsf_s("[\"starts-with\",\"$key\",\"p/\"]")));
+  CHECK(femu_storage_check_post_policy(names + 1, values + 1, 2U, tsf_s("bk"), 3U, now, arena, &detail) ==
+        FEMU_ST_POLICY_UNSIGNED);
+  CHECK(femu_storage_check_post_policy(names, values, 1U, tsf_s("bk"), 3U, now, arena, &detail) == FEMU_ST_POLICY_UNSIGNED);
+  values[0] = tsf_s("e30!");
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now, arena, &detail) == FEMU_ST_POLICY_MALFORMED);
+  CHECK(femu_slice_eq(detail, tsf_s("the policy is not base64")));
+  values[0] = tsf_s("e30=");
+  CHECK(femu_storage_check_post_policy(names, values, 3U, tsf_s("bk"), 3U, now, arena, &detail) == FEMU_ST_POLICY_MALFORMED);
+  CHECK(femu_slice_eq(detail, tsf_s("the policy has no valid expiration")));
+  femu_arena_destroy(arena);
+}
+
 static FEMU_TEST_NOINLINE void test_storage_dedicated_ruleset(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 256U * 1024U));
@@ -26247,8 +26484,10 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   CHECK(sp_text(&w, "GET", "/v0/b/b1/o/closed%2Fa.txt", "", NULL, NULL, NULL) == 403U); /* Old rules stay */
   /* Only the exact path is the rules route. The listener's control-token and body-size checks compare the raw
    * path, so another spelling of it must not reach the handler behind them. */
+  /* `/%69nternal/setRules` is not among them: the reference reads the reserved prefixes on the path as sent, so it is an
+   * XML upload of `setRules` to the bucket `%69nternal` (storage_xml_put_delete.py). */
   static const char *const kRulesAliases[] = {"/internal/setRule%73", "/internal/setRules/", "//internal/setRules",
-                                              "/%69nternal/setRules", "/internal//setRules"};
+                                              "/internal//setRules"};
   for (size_t i = 0U; i < sizeof(kRulesAliases) / sizeof(kRulesAliases[0]); i++) {
     CHECK(sp_text(&w, "PUT", kRulesAliases[i], "", NULL, "application/json",
                   "{\"rules\":{\"files\":[{\"name\":\"s.rules\",\"content\":\"rules_version = '2';\\nservice "
@@ -29598,6 +29837,7 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_functions_database.inc"
 #include "test_functions_codebases.inc"
 #include "test_rtdb_13.inc"
+#include "test_fs_json_syntax.inc"
 #include "test_wiring_1.inc"
 #include "test_strict_storage_6.inc"
 #include "test_strict_auth_6.inc"
@@ -29691,6 +29931,41 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
 #include "test_config_lint.inc"
 #include "test_cli_exec.inc"
 
+static void test_toml_diagnostic_order(void) {
+  static const struct { const char *input, *error; } cases[] = {
+      {"a=[1,,2]", ":1:6: extra comma in array, expected value"},
+      {"a=tru\nb=[1 # tail\n", ":2:5: unclosed array, expected `]`"},
+      {"a=\"\\q\"\n[b  \n", ":2:3: unclosed table, expected `]`"},
+      {"a={x=3 y=4}", ":1:9: extra assignment between key-value pairs, expected `,`"},
+      {"a=Truth", ":1:3: invalid boolean, expected `true`"},
+      {"a={}\na.b=2", ":2:1: cannot extend value of type inline table with a dotted key"},
+      {"a=\"é\\u00g0\"", ":1:9: too few unicode value digits, expected unicode hexadecimal value"},
+      {"a={x={},x.b=1}", ":1:9: duplicate key"},
+      {"a=1\na=tru", ":2:3: invalid boolean, expected `true`"},
+      {"a=1FALSE", ":1:4: invalid float, expected nothing"},
+      {"a=0x\na=1", ":2:1: duplicate key"},
+      {"a={b=}", ":1:6: invalid literal string, expected `'`"},
+      {"a=[1}", ":1:5: missing comma between array elements, expected `,`"},
+      {"z=0x\na=0o", ":2:3: integer number overflowed"},
+      {"a=[0x,0o]", ":1:4: integer number overflowed"},
+      {"a={z=0x,b=0o}", ":1:11: integer number overflowed"},
+      {"[a]\n[[a]]\nb=tru", ":3:3: invalid boolean, expected `true`"},
+      {"[a]\n[[a]]\n[b]\nc=tru", ":2:3: duplicate key"},
+      {"bad!=1", ":1:4: invalid unquoted key, expected letters, numbers, `-`, `_`"},
+  };
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    femu_slice_t json;
+    char err[256] = {0};
+    CHECK(!femu_config_toml_to_json(femu_slice_from_cstr(cases[i].input), "", &arena, &json, err, sizeof(err)));
+    if (strcmp(err, cases[i].error)) fprintf(stderr, "%s: %s\n", cases[i].input, err);
+    CHECK(strcmp(err, cases[i].error) == 0);
+    femu_arena_reset_state(&arena);
+  }
+  femu_arena_destroy(&arena);
+}
+
 static void test_cli_doctor(void) {
   struct sockaddr_in v4 = {.sin_family = AF_INET};
   struct sockaddr_in6 v6 = {.sin6_family = AF_INET6};
@@ -29718,12 +29993,14 @@ void test_functions_python(void);
   X(test_logging_emulator) \
   X(test_logging_websocket) \
   X(test_cli_doctor) \
+  X(test_toml_diagnostic_order) \
   X(test_config_lint_policy) \
   X(test_cli_exec) \
   X(test_arena_lifecycle_and_checkpoints) \
   FEMU_TEST_SUITES_ARENA_ASAN(X) \
   X(test_utf8_and_firestore_paths) \
   X(test_proto_grpc_decode) \
+  X(test_proto_groups_and_deep_utf8) \
   X(test_order_key_tricky_boundaries) \
   X(test_cow_btree_snapshots_and_splits) \
   X(test_hosting) \
@@ -29866,6 +30143,7 @@ void test_functions_python(void);
   X(test_fs_conformance_query_refusal_reference_rows) \
   X(test_fs_conformance_listen_request_query) \
   X(test_fs_conformance_emulator_routes) \
+  X(test_storage_form_parse_and_policy) \
   X(test_storage_dedicated_ruleset) \
   X(test_storage_port_firebase_dialect) \
   X(test_storage_port_rules_and_identity) \
@@ -29950,7 +30228,8 @@ void test_functions_python(void);
   FEMU_TEST_SUITES_UI_1(X) \
   FEMU_TEST_SUITES_RTDB_12(X) \
   FEMU_TEST_SUITES_RTDB_12B(X) \
-  FEMU_TEST_SUITES_RTDB_13(X)
+  FEMU_TEST_SUITES_RTDB_13(X) \
+  FEMU_TEST_SUITES_FS_JSON_SYNTAX(X)
 
 typedef struct {
   const char *name;

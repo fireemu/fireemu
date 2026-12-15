@@ -478,7 +478,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_refresh(void) {
       } else {
         CHECK(sac_is(&e, sa2_token(&e, "{\"refresh_token\":\"x\"}"), 400U,
                      "{\"error\":{\"code\":400,\"message\":\"INVALID_REFRESH_TOKEN\",\"errors\":["));
-        CHECK(sac_is(&e, sa2_token(&e, "{}"), 400U, "\"message\":\"INVALID_REFRESH_TOKEN\""));
+        CHECK(sa2_secure_token_refusal(&e, sa2_token(&e, "{}"), "MISSING_GRANT_TYPE"));
       }
 
       /* Tampering: another account's identifier under this token's MAC, or another issue second. */
@@ -967,7 +967,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
     static const char *const kNothing[] = {"{}", "{\"localId\":[],\"email\":[]}", "{\"federatedUserId\":[]}"};
     for (size_t i = 0U; i < sizeof(kNothing) / sizeof(kNothing[0]); i++) {
       uint16_t st = sac_owner_post(&e, kLookup, kNothing[i]);
-      CHECK(strict ? (st == 400U && sac_has(&e, "\"MISSING_ID_TOKEN\"")) : st == 200U);
+      CHECK(st == 400U && sac_has(&e, "\"MISSING_ID_TOKEN\""));
     }
     CHECK(sac_owner_post(&e, kLookup, "{\"localId\":[\"nobody\"],\"email\":[\"none@example.com\"]}") == 200U);
     CHECK(sac_body_is(&e, "{\"kind\":\"identitytoolkit#GetAccountInfoResponse\"}"));

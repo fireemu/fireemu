@@ -15,3 +15,4 @@ test_compat_infra_route_tables_decline
 test_compat_infra_cli
 test_compat_infra_auth_token_flags
 test_cli_exec
+test_toml_diagnostic_order

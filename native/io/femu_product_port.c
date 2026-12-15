@@ -5,6 +5,7 @@
 #include "femu_stream_queue.h"
 #ifndef C2PULSE
 #include "femu_hub.h"
+#include "femu_rtdb_rest.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -654,13 +655,26 @@ static void refuse(femu_server_t *srv, femu_conn_t *c, uint16_t status, const ch
   femu_arena_destroy(&tmp);
 }
 
+static void refuse_large_body(femu_server_t *srv, femu_conn_t *c, const femu_product_ops_t *ops) {
+  if (ops != &femu_rtdb_product_ops) {
+    refuse(srv, c, 413U, "Payload Too Large", NULL, "payload too large", false);
+  } else if (srv->services.profile.kind == FEMU_PROFILE_STRICT) {
+    refuse(srv, c, 413U, "Payload Too Large", NULL, "Request body too large.", false);
+  } else {
+    char text[96];
+    snprintf(text, sizeof(text), "Payload exceeded maximum allowed size of %zu bytes.", ops_max_body(srv, ops));
+    refuse(srv, c, 403U, "Forbidden", "text/plain; charset=utf-8", text, false);
+  }
+}
+
 static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
   struct femu_product_conn *pc = c->product;
   const femu_product_ops_t *ops = port_ops(srv, c);
   while (c->active && !c->close_after_write && pc->mode == FEMU_PRODUCT_CONN_HTTP1 && c->rlen > 0U) {
     femu_http1_req_t req;
+    bool database = ops == &femu_rtdb_product_ops;
     femu_wire_err_t we = femu_http1_parse_request_with_policy(
-        femu_slice_from_bytes(c->rbuf, c->rlen), ops_max_body(srv, ops), &srv->host_policy, true, &req);
+        femu_slice_from_bytes(c->rbuf, c->rlen), database ? SIZE_MAX : ops_max_body(srv, ops), &srv->host_policy, true, &req);
     /* Reference `server.rs` `answer`: a page on another site is refused before any route, the WebSocket upgrade and
      * long polling included. */
     bool hub = ops == &femu_hub_ops;
@@ -685,6 +699,17 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
       req.consumed_bytes = 0;
       req.body_chunked = false;
       we = FEMU_WIRE_OK;
+    }
+    if (database && req.headers_complete) {
+      size_t received = req.body_chunked ? req.chunked_decoded_len : req.body.len;
+      if (received > ops_max_body(srv, ops)) {
+        refuse_large_body(srv, c, ops);
+        return;
+      }
+      if (we != FEMU_WIRE_OK && (we != FEMU_WIRE_NEED_MORE || c->peer_eof)) {
+        refuse(srv, c, 400U, "Bad Request", NULL, "Invalid request body.", false);
+        return;
+      }
     }
     if (we == FEMU_WIRE_NEED_MORE) {
       if (pc->request_since_ms == 0ULL) pc->request_since_ms = femu_product_now_ms();
@@ -715,7 +740,7 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
       return;
     }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) {
-      refuse(srv, c, 413U, "Payload Too Large", NULL, "payload too large", false);
+      refuse_large_body(srv, c, ops);
       return;
     }
     if (we != FEMU_WIRE_OK) {
@@ -807,12 +832,13 @@ void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c) {
     }
     if (r == 0) {
       c->peer_eof = true;
+      if (ops == &femu_rtdb_product_ops && pc->mode == FEMU_PRODUCT_CONN_HTTP1) http1_drain(srv, c);
       break;
     }
     if ((size_t)r > max_buf - c->rlen) {
       /* More than a request or a message can be: what is held is not answered out of turn. */
       if (pc->mode == FEMU_PRODUCT_CONN_HTTP1) {
-        refuse(srv, c, 413U, "Payload Too Large", NULL, "payload too large", false);
+        refuse_large_body(srv, c, ops);
         if (c->active) femu_server_flush_conn(srv, c);
       } else if (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET) {
         ws_send_close_and_end(srv, c, FEMU_WS_CLOSE_TOO_BIG);

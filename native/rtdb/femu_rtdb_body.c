@@ -162,9 +162,8 @@ femu_rtdb_body_err_t femu_rtdb_body_read(const uint8_t *bytes, size_t len, femu_
     return FEMU_RTDB_BODY_OK;
   }
   out->json = read.json;
-  /* The official emulator's reading of an irregular body: the emulator profile answers with it for every such body,
-   * the strict profile for the bodies that repeat a key or mix `.value` or `.sv` with other members. */
-  if (!read.irregular || (strict && !read.mixed)) {
+  /* Both profiles use official member order, including rejection of a lone null .value. */
+  if (!read.irregular) {
     return FEMU_RTDB_BODY_OK;
   }
   femu_rtdb_json_read_t official;

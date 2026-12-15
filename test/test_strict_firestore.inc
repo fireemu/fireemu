@@ -98,8 +98,8 @@ static bool sf_bytes_have(const uint8_t *p, size_t len, const char *needle) {
  * that has no ruleset with its usual denial (strict); the official emulator allows it (emulator). The owner is never
  * judged. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_refuse_without_ruleset(void) {
-  static const char kDenied[] = "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":"
-                                "\"Missing or insufficient permissions.\"}}";
+  static const char kDenied[] = "{\"error\":{\"code\":403,\"message\":"
+                                "\"Missing or insufficient permissions.\",\"status\":\"PERMISSION_DENIED\"}}";
   for (int strict = 0; strict <= 1; strict++) {
     sf_ctx_t c;
     sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);

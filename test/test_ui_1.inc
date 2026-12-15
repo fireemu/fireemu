@@ -317,11 +317,12 @@ static FEMU_TEST_NOINLINE void test_ui_1_pure_checks(void) {
   CHECK(femu_ui_inline_bytes(131073) == 131072);
   CHECK(femu_ui_inline_bytes(UINT64_MAX) == 131072);
   static const char *const k_local[] = {"localhost:4000", "127.0.0.1", "127.0.0.2", "LOCALHOST:4000", "[::1]:4000",
-                                        "localhost", "[::1]", "127.255.255.255:65535", "localhost:+80"};
+                                        "localhost", "[::1]", "127.255.255.255:65535"};
   for (size_t i = 0U; i < sizeof(k_local) / sizeof(k_local[0]); i++) {
     CHECK(femu_ui_host_is_local(femu_slice_from_cstr(k_local[i])));
   }
-  static const char *const k_foreign[] = {"evil.example:4000", "localhost.", "127.attacker.example",
+  /* A leading + in the port is refused since the reference's 6947f3617. */
+  static const char *const k_foreign[] = {"localhost:+80", "evil.example:4000", "localhost.", "127.attacker.example",
                                           "127.0.0.1.evil.example", "", "foo.localhost", "localhost:", "localhost:65536",
                                           "localhost/", "localhost?x", "localhost#", "user@localhost", "[::2]",
                                           "128.0.0.1", "localhost:80:80", "[::1", "0.0.0.0"};
@@ -1423,6 +1424,8 @@ static FEMU_TEST_NOINLINE void test_ui_1_bodies(void) {
   CHECK(ui1_status(g_ui1_resp) == 400U && strstr(ui1_body(g_ui1_resp), "INVALID_JSON_PAYLOAD") != NULL);
   ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default/clock:advance", "nope", UI1_RESP);
   CHECK(ui1_status(g_ui1_resp) == 400U && strstr(ui1_body(g_ui1_resp), "INVALID_JSON_PAYLOAD") != NULL);
+  ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default/clock:advance", "{\n\"x\":}", UI1_RESP);
+  CHECK(strcmp(ui1_body(g_ui1_resp), "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD : expected value at line 2 column 5\"}}") == 0);
   static char big[FEMU_UI_MAX_JSON_BODY_BYTES + 64U];
   memset(big, ' ', sizeof(big) - 1U);
   big[0] = '{';
@@ -1513,21 +1516,21 @@ static FEMU_TEST_NOINLINE void test_ui_1_firestore_watch(void) {
 }
 
 /* Starts `femu_cli up` (with `--ui-port <ui_port>` unless NULL) until it is ready, ends it by closing its stdin
-   (`--owner-stdin`), and tells whether it named the UI's address on stderr. */
+   (`--owner-stdin`), and tells whether it named the UI's address on stdout. */
 static bool ui1_cli_names_ui(const char *ui_port) {
   char dir[] = "/tmp/femu-ui1-XXXXXX";
   CHECK(mkdtemp(dir) != NULL);
-  char ready[128], err_path[128];
-  static char errout[65536];
+  char ready[128], out_path[128];
+  static char output[65536];
   snprintf(ready, sizeof(ready), "%s/ready.json", dir);
-  snprintf(err_path, sizeof(err_path), "%s/stderr.txt", dir);
+  snprintf(out_path, sizeof(out_path), "%s/stdout.txt", dir);
   int in[2];
   CHECK(pipe(in) == 0);
   pid_t pid = fork();
   CHECK(pid >= 0);
   if (pid == 0) {
-    int o = open("/dev/null", O_WRONLY), e = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (o < 0 || e < 0 || dup2(in[0], 0) < 0 || dup2(o, 1) < 0 || dup2(e, 2) < 0) _exit(127);
+    int o = open("/dev/null", O_WRONLY), e = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (o < 0 || e < 0 || dup2(in[0], 0) < 0 || dup2(e, 1) < 0 || dup2(o, 2) < 0) _exit(127);
     close(in[1]);
     if (ui_port != NULL) {
       execl("./build/femu_cli", "femu_cli", "up", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0", "--functions-port", "0",
@@ -1549,14 +1552,15 @@ static bool ui1_cli_names_ui(const char *ui_port) {
   close(in[1]);
   int wstatus = 0;
   bool clean = waitpid(pid, &wstatus, 0) == pid && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
-  s3_read_file(err_path, errout, sizeof(errout));
+  s3_read_file(out_path, output, sizeof(output));
   /* The directory goes before any check can end the test. */
-  (void)unlink(err_path);
+  (void)unlink(out_path);
   (void)unlink(ready);
   (void)rmdir(dir);
   CHECK(up && clean);
-  const char *line = strstr(errout, "Emulator UI: http://127.0.0.1:");
-  return line != NULL && strtoul(line + 30, NULL, 10) > 0UL;
+  static const char prefix[] = "  ui:               http://127.0.0.1:";
+  const char *line = strstr(output, prefix);
+  return line != NULL && strtoul(line + sizeof(prefix) - 1U, NULL, 10) > 0UL;
 }
 
 /* `femu_cli up --ui-port`: a port, `auto`, or 0 (off); anything else is a usage error. */

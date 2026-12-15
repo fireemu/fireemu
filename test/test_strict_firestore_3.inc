@@ -16,6 +16,7 @@
   X(test_strict_firestore_3_zero_count_pict) \
   X(test_strict_firestore_3_count_clock_pict) \
   X(test_strict_firestore_3_runquery_clock_pict) \
+  X(test_strict_firestore_3_read_floor_pict) \
   X(test_strict_firestore_3_namespace_clock_pict) \
   X(test_strict_firestore_3_named_snapshot_clock) \
   X(test_strict_firestore_3_name_cursor_pict) \
@@ -833,7 +834,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_count_clock_pict(void) {
     const char *expected_time = latest && strcmp(group, "AllZero") == 0 ? "1969-12-31T23:59:59.999999Z" : instant;
     CHECK(strcmp(read_time, expected_time) == 0);
 
-    bool first_hidden = prior_query || same_commit || !(latest ? groups[g].counts_only : explicit_time);
+    /* Like Rust `store.rs:5387`, no read (including AnalyzeQuery, Sum, CountWithSum, Explain, or
+     * Transaction) advances the commit floor; only an earlier commit at the same instant does. */
+    bool first_hidden = same_commit;
     for (unsigned i = 0U; i < 2U; i++) {
       const char *path = i == 0U ? FSC_DOCS "/items/first" : FSC_DOCS "/items/second";
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner",
@@ -1311,6 +1314,438 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(voi
   CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, sn, -1), &msg, &out) == 0U);
   CHECK(sf3_frames(out) == 3U);
   sf_close(&c);
+}
+
+/* Formats `transaction=<url-encoded b64>` into `out` so `+`, `/`, and `=` pass query decoding. */
+static void sf3_qs_tx(char *out, size_t cap, const char *b64) {
+  static const char kHex[] = "0123456789ABCDEF";
+  size_t pos = (size_t)snprintf(out, cap, "transaction=");
+  for (const char *p = b64; *p != '\0' && pos + 4U < cap; p++) {
+    unsigned char ch = (unsigned char)*p;
+    if (ch == '+' || ch == '/' || ch == '=') {
+      out[pos++] = '%';
+      out[pos++] = kHex[ch >> 4];
+      out[pos++] = kHex[ch & 0xFU];
+    } else {
+      out[pos++] = (char)ch;
+    }
+  }
+  out[pos] = '\0';
+}
+
+/* Extracts a length-delimited transaction token at `field_num` from the first matching gRPC frame. */
+static bool sf3_pb_extract_tx(femu_slice_t framed, uint32_t field_num, uint8_t out_tok[FEMU_TX_TOKEN_BYTES]) {
+  size_t pos = 0U;
+  uint8_t want_tag = (uint8_t)((field_num << 3) | 2U);
+  while (pos + 5U <= framed.len) {
+    size_t flen = ((size_t)framed.ptr[pos + 1U] << 24) | ((size_t)framed.ptr[pos + 2U] << 16) |
+                  ((size_t)framed.ptr[pos + 3U] << 8) | (size_t)framed.ptr[pos + 4U];
+    pos += 5U;
+    if (pos + flen > framed.len) return false;
+    const uint8_t *p = framed.ptr + pos;
+    for (size_t i = 0U; i + 2U + FEMU_TX_TOKEN_BYTES <= flen; i++) {
+      if (p[i] == want_tag && p[i + 1U] == FEMU_TX_TOKEN_BYTES) {
+        memcpy(out_tok, p + i + 2U, FEMU_TX_TOKEN_BYTES);
+        return true;
+      }
+    }
+    pos += flen;
+  }
+  return false;
+}
+
+/* No Firestore read (REST/gRPC queries, aggregations, explain, get/batchGet/list, gRPC Listen,
+ * or RO/RW transaction begin/read) raises the commit floor, while active transactions stay
+ * isolated via their forked snapshot view. Non-mutating commits advance the commit floor except
+ * for an empty commit of a transaction that has already read (`store.rs:4782-4926`). */
+static FEMU_TEST_NOINLINE void test_strict_firestore_3_read_floor_pict(void) {
+  static const char kDb[] = "projects/p1/databases/(default)";
+  static const char kSeedDoc[] = FSC_NAME "/items/seed";
+  const int64_t t1_sec = FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1;
+  char t1_str[FEMU_RFC3339_MAX_BYTES], t1_plus1[FEMU_RFC3339_MAX_BYTES], t1_plus2[FEMU_RFC3339_MAX_BYTES];
+  CHECK(femu_format_rfc3339(femu_i128_from_sec_nanos(t1_sec, 0U), true, t1_str, NULL) == FEMU_CLOCK_OK);
+  CHECK(femu_format_rfc3339(femu_i128_from_sec_nanos(t1_sec, 1000U), true, t1_plus1, NULL) == FEMU_CLOCK_OK);
+  CHECK(femu_format_rfc3339(femu_i128_from_sec_nanos(t1_sec, 2000U), true, t1_plus2, NULL) == FEMU_CLOCK_OK);
+
+  FILE *table = fopen("verification/pict/firestore-read-floor.tsv", "r");
+  CHECK(table != NULL);
+  char line[128];
+  CHECK(fgets(line, sizeof(line), table) != NULL);
+  size_t cases = 0U;
+  while (fgets(line, sizeof(line), table) != NULL) {
+    char op[32], transport[16], tx_mode[24], profile[16];
+    CHECK(sscanf(line, "%31s %15s %23s %15s", op, transport, tx_mode, profile) == 4);
+    bool is_grpc = strcmp(transport, "gRPC") == 0;
+    bool is_strict = strcmp(profile, "strict") == 0;
+    bool is_ro = strcmp(tx_mode, "ReadOnly") == 0;
+    bool is_rw = strcmp(tx_mode, "ReadWrite") == 0;
+    bool is_new_ro = strcmp(tx_mode, "NewReadOnly") == 0;
+    bool is_new_rw = strcmp(tx_mode, "NewReadWrite") == 0;
+    bool is_noop_empty = strcmp(op, "NoopCommitEmpty") == 0;
+    bool is_noop_verify = strcmp(op, "NoopCommitVerify") == 0;
+    bool is_noop_same = strcmp(op, "NoopCommitSameUpdate") == 0;
+    bool is_noop = is_noop_empty || is_noop_verify || is_noop_same;
+
+    sf_ctx_t c;
+    sf_open(&c, is_strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    sf3_put(&c, "items/seed", "{\"n\":{\"integerValue\":\"10\"}}");
+    c.now = femu_i128_from_sec_nanos(t1_sec, 0U);
+
+    femu_slice_t rb;
+    const char *gmsg = NULL;
+    femu_slice_t gout;
+    bool has_active_tx = false;
+    char tx_b64[128] = {0};
+    uint8_t tx_raw[FEMU_TX_TOKEN_BYTES];
+    memset(tx_raw, 0, sizeof(tx_raw));
+
+    if (is_ro || is_rw) {
+      if (!is_grpc) {
+        const char *bbody = is_ro ? "{\"options\":{\"readOnly\":{}}}" : "{\"options\":{\"readWrite\":{}}}";
+        CHECK(sf3_post(&c, "beginTransaction", bbody, &rb) == 200U);
+        CHECK(fsc_json_str(rb, "transaction", tx_b64, sizeof(tx_b64)));
+        femu_slice_t dec;
+        CHECK(femu_base64_std_decode(femu_slice_from_cstr(tx_b64), &c.arena, &dec) == FEMU_CRYPTO_OK &&
+              dec.len == FEMU_TX_TOKEN_BYTES);
+        memcpy(tx_raw, dec.ptr, FEMU_TX_TOKEN_BYTES);
+      } else {
+        uint8_t breq[128], opts[8];
+        size_t on = fsc_pb_bytes(opts, 0U, is_ro ? 2U : 3U, "", 0U);
+        size_t bn = fsc_pb_str(breq, 0U, 1U, kDb);
+        bn = fsc_pb_bytes(breq, bn, 2U, opts, on);
+        CHECK(sf3_grpc(&c, "BeginTransaction", breq, bn, &gmsg, &gout) == 0U);
+        CHECK(sf3_pb_extract_tx(gout, 1U, tx_raw));
+        femu_slice_t enc;
+        CHECK(femu_base64_std_encode(femu_slice_from_bytes(tx_raw, FEMU_TX_TOKEN_BYTES), &c.arena, &enc) ==
+                  FEMU_CRYPTO_OK &&
+              enc.len < sizeof(tx_b64));
+        memcpy(tx_b64, enc.ptr, enc.len);
+        tx_b64[enc.len] = '\0';
+      }
+      has_active_tx = !is_noop;
+    }
+
+    if (strcmp(op, "Listen") == 0) {
+      uint8_t from[16], sq[32], qt[128], tgt[160], lreq[256];
+      size_t fn = fsc_pb_str(from, 0U, 2U, "items");
+      size_t sn = fsc_pb_bytes(sq, 0U, 2U, from, fn);
+      size_t qn = fsc_pb_str(qt, 0U, 1U, FSC_NAME);
+      qn = fsc_pb_bytes(qt, qn, 2U, sq, sn);
+      size_t tn = fsc_pb_bytes(tgt, 0U, 2U, qt, qn);
+      tn += m5_pb_varint_field(tgt + tn, 5U, 2U);
+      size_t ln = fsc_pb_str(lreq, 0U, 1U, kDb);
+      ln = fsc_pb_bytes(lreq, ln, 2U, tgt, tn);
+      femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(&c.svc);
+      CHECK(ls != NULL);
+      uint32_t gs = 99U;
+      uint8_t *framed = NULL;
+      size_t flen = 0U;
+      CHECK(femu_services_listen_stream_step(&c.svc, ls, femu_slice_from_cstr("Bearer owner"),
+                                             femu_slice_from_bytes(lreq, ln), c.now, &c.arena, &gs, &gmsg, &framed,
+                                             &flen));
+      CHECK(gs == 0U);
+      free(framed);
+      femu_services_listen_stream_destroy(ls);
+    } else if (is_noop) {
+      if (is_noop_empty && (is_ro || is_rw)) {
+        if (!is_grpc) {
+          char qs[256];
+          sf3_qs_tx(qs, sizeof(qs), tx_b64);
+          CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/seed", qs, "owner", "", &rb) == 200U);
+        } else {
+          uint8_t greq[160];
+          size_t gn = fsc_pb_str(greq, 0U, 1U, kSeedDoc);
+          gn = fsc_pb_bytes(greq, gn, 3U, tx_raw, FEMU_TX_TOKEN_BYTES);
+          CHECK(sf3_grpc(&c, "GetDocument", greq, gn, &gmsg, NULL) == 0U);
+        }
+      }
+      if (!is_grpc) {
+        char cbody[512];
+        const char *writes_json = is_noop_empty
+                                      ? "[]"
+                                      : is_noop_verify
+                                            ? "[{\"verify\":\"" FSC_NAME "/items/seed\",\"currentDocument\":{\"exists\":true}}]"
+                                            : "[{\"update\":{\"name\":\"" FSC_NAME
+                                              "/items/seed\",\"fields\":{\"n\":{\"integerValue\":\"10\"}}}}]";
+        if (is_ro || is_rw) {
+          snprintf(cbody, sizeof(cbody), "{\"transaction\":\"%s\",\"writes\":%s}", tx_b64, writes_json);
+        } else {
+          snprintf(cbody, sizeof(cbody), "{\"writes\":%s}", writes_json);
+        }
+        CHECK(sf3_post(&c, "commit", cbody, &rb) == 200U);
+      } else {
+        uint8_t creq[384];
+        size_t cn = fsc_pb_str(creq, 0U, 1U, kDb);
+        if (is_noop_verify) {
+          uint8_t wbuf[128], pre[8];
+          size_t pn = m5_pb_varint_field(pre, 1U, 1U);
+          size_t wn = fsc_pb_str(wbuf, 0U, 5U, kSeedDoc);
+          wn = fsc_pb_bytes(wbuf, wn, 4U, pre, pn);
+          cn = fsc_pb_bytes(creq, cn, 2U, wbuf, wn);
+        } else if (is_noop_same) {
+          uint8_t val[8], ent[32], doc[160], wbuf[192];
+          size_t vn = m5_pb_varint_field(val, 2U, 10U);
+          size_t en = fsc_pb_str(ent, 0U, 1U, "n");
+          en = fsc_pb_bytes(ent, en, 2U, val, vn);
+          size_t dn = fsc_pb_str(doc, 0U, 1U, kSeedDoc);
+          dn = fsc_pb_bytes(doc, dn, 2U, ent, en);
+          size_t wn = fsc_pb_bytes(wbuf, 0U, 1U, doc, dn);
+          cn = fsc_pb_bytes(creq, cn, 2U, wbuf, wn);
+        }
+        if (is_ro || is_rw) cn = fsc_pb_bytes(creq, cn, 3U, tx_raw, FEMU_TX_TOKEN_BYTES);
+        CHECK(sf3_grpc(&c, "Commit", creq, cn, &gmsg, NULL) == 0U);
+      }
+    } else if (!is_grpc) {
+      char tx_clause[192] = "";
+      if (is_ro || is_rw) {
+        snprintf(tx_clause, sizeof(tx_clause), ",\"transaction\":\"%s\"", tx_b64);
+      } else if (is_new_ro) {
+        snprintf(tx_clause, sizeof(tx_clause), ",\"newTransaction\":{\"readOnly\":{}}");
+      } else if (is_new_rw) {
+        snprintf(tx_clause, sizeof(tx_clause), ",\"newTransaction\":{\"readWrite\":{}}");
+      }
+      if (strcmp(op, "Get") == 0) {
+        char qs[256] = "";
+        if (is_ro || is_rw) sf3_qs_tx(qs, sizeof(qs), tx_b64);
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/seed", qs, "owner", "", &rb) == 200U);
+      } else if (strcmp(op, "ListDocuments") == 0) {
+        char qs[256] = "";
+        if (is_ro || is_rw) sf3_qs_tx(qs, sizeof(qs), tx_b64);
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items", qs, "owner", "", &rb) == 200U);
+      } else if (strcmp(op, "ListCollectionIds") == 0) {
+        CHECK(sf3_post(&c, "listCollectionIds", "{}", &rb) == 200U);
+      } else if (strcmp(op, "BatchGet") == 0) {
+        char body[384];
+        snprintf(body, sizeof(body), "{\"documents\":[\"%s\"]%s}", kSeedDoc, tx_clause);
+        CHECK(sf3_post(&c, "batchGet", body, &rb) == 200U);
+      } else if (strcmp(op, "RunQuery") == 0 || strcmp(op, "ExplainPlanQuery") == 0 ||
+                 strcmp(op, "ExplainAnalyzeQuery") == 0) {
+        const char *ex = strcmp(op, "ExplainPlanQuery") == 0
+                             ? ",\"explainOptions\":{\"analyze\":false}"
+                             : strcmp(op, "ExplainAnalyzeQuery") == 0 ? ",\"explainOptions\":{\"analyze\":true}" : "";
+        char body[512];
+        snprintf(body, sizeof(body), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]}%s%s}", ex, tx_clause);
+        CHECK(sf3_post(&c, "runQuery", body, &rb) == 200U);
+      } else {
+        const char *aggs =
+            strcmp(op, "AggSum") == 0
+                ? "{\"alias\":\"s\",\"sum\":{\"field\":{\"fieldPath\":\"n\"}}}"
+                : strcmp(op, "AggAvg") == 0
+                      ? "{\"alias\":\"a\",\"avg\":{\"field\":{\"fieldPath\":\"n\"}}}"
+                      : strcmp(op, "AggMixed") == 0
+                            ? "{\"alias\":\"c\",\"count\":{}},{\"alias\":\"s\",\"sum\":{\"field\":{\"fieldPath\":\"n\"}}}"
+                            : "{\"alias\":\"c\",\"count\":{}}";
+        const char *ex = strcmp(op, "ExplainPlanAgg") == 0
+                             ? ",\"explainOptions\":{\"analyze\":false}"
+                             : strcmp(op, "ExplainAnalyzeAgg") == 0 ? ",\"explainOptions\":{\"analyze\":true}" : "";
+        char body[768];
+        snprintf(body, sizeof(body),
+                 "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},"
+                 "\"aggregations\":[%s]}%s%s}",
+                 aggs, ex, tx_clause);
+        CHECK(sf3_post(&c, "runAggregationQuery", body, &rb) == 200U);
+      }
+      if (is_new_ro || is_new_rw) {
+        CHECK(fsc_json_str(rb, "transaction", tx_b64, sizeof(tx_b64)));
+        has_active_tx = true;
+      }
+    } else {
+      uint8_t ntx_opts[8];
+      size_t ntx_len = 0U;
+      if (is_new_ro || is_new_rw) ntx_len = fsc_pb_bytes(ntx_opts, 0U, is_new_ro ? 2U : 3U, "", 0U);
+      if (strcmp(op, "Get") == 0) {
+        uint8_t req[160];
+        size_t rn = fsc_pb_str(req, 0U, 1U, kSeedDoc);
+        if (is_ro || is_rw) rn = fsc_pb_bytes(req, rn, 3U, tx_raw, FEMU_TX_TOKEN_BYTES);
+        CHECK(sf3_grpc(&c, "GetDocument", req, rn, &gmsg, &gout) == 0U);
+      } else if (strcmp(op, "ListDocuments") == 0) {
+        uint8_t req[192];
+        size_t rn = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+        rn = fsc_pb_str(req, rn, 2U, "items");
+        if (is_ro || is_rw) rn = fsc_pb_bytes(req, rn, 8U, tx_raw, FEMU_TX_TOKEN_BYTES);
+        CHECK(sf3_grpc(&c, "ListDocuments", req, rn, &gmsg, &gout) == 0U);
+      } else if (strcmp(op, "ListCollectionIds") == 0) {
+        uint8_t req[128];
+        size_t rn = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+        CHECK(sf3_grpc(&c, "ListCollectionIds", req, rn, &gmsg, &gout) == 0U);
+      } else if (strcmp(op, "BatchGet") == 0) {
+        uint8_t req[256];
+        size_t rn = fsc_pb_str(req, 0U, 1U, kDb);
+        rn = fsc_pb_str(req, rn, 2U, kSeedDoc);
+        if (is_ro || is_rw) rn = fsc_pb_bytes(req, rn, 4U, tx_raw, FEMU_TX_TOKEN_BYTES);
+        else if (is_new_ro || is_new_rw) rn = fsc_pb_bytes(req, rn, 5U, ntx_opts, ntx_len);
+        CHECK(sf3_grpc(&c, "BatchGetDocuments", req, rn, &gmsg, &gout) == 0U);
+        if (is_new_ro || is_new_rw) {
+          CHECK(sf3_pb_extract_tx(gout, 3U, tx_raw));
+          femu_slice_t enc;
+          CHECK(femu_base64_std_encode(femu_slice_from_bytes(tx_raw, FEMU_TX_TOKEN_BYTES), &c.arena, &enc) ==
+                    FEMU_CRYPTO_OK &&
+                enc.len < sizeof(tx_b64));
+          memcpy(tx_b64, enc.ptr, enc.len);
+          tx_b64[enc.len] = '\0';
+          has_active_tx = true;
+        }
+      } else if (strcmp(op, "RunQuery") == 0 || strcmp(op, "ExplainPlanQuery") == 0 ||
+                 strcmp(op, "ExplainAnalyzeQuery") == 0) {
+        uint8_t from[16], sq[32], req[256];
+        size_t fn = fsc_pb_str(from, 0U, 2U, "items");
+        size_t sn = fsc_pb_bytes(sq, 0U, 2U, from, fn);
+        size_t rn = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+        rn = fsc_pb_bytes(req, rn, 2U, sq, sn);
+        if (is_ro || is_rw) rn = fsc_pb_bytes(req, rn, 5U, tx_raw, FEMU_TX_TOKEN_BYTES);
+        else if (is_new_ro || is_new_rw) rn = fsc_pb_bytes(req, rn, 6U, ntx_opts, ntx_len);
+        if (strcmp(op, "ExplainPlanQuery") == 0) {
+          rn = fsc_pb_bytes(req, rn, 10U, "", 0U);
+        } else if (strcmp(op, "ExplainAnalyzeQuery") == 0) {
+          static const uint8_t kAn[] = {0x08U, 0x01U};
+          rn = fsc_pb_bytes(req, rn, 10U, kAn, sizeof(kAn));
+        }
+        CHECK(sf3_grpc(&c, "RunQuery", req, rn, &gmsg, &gout) == 0U);
+        if (is_new_ro || is_new_rw) {
+          CHECK(sf3_pb_extract_tx(gout, 2U, tx_raw));
+          femu_slice_t enc;
+          CHECK(femu_base64_std_encode(femu_slice_from_bytes(tx_raw, FEMU_TX_TOKEN_BYTES), &c.arena, &enc) ==
+                    FEMU_CRYPTO_OK &&
+                enc.len < sizeof(tx_b64));
+          memcpy(tx_b64, enc.ptr, enc.len);
+          tx_b64[enc.len] = '\0';
+          has_active_tx = true;
+        }
+      } else {
+        uint8_t from[16], sq[32], fref[16], fld[24], agg1[64], agg2[64], saq[256], req[384];
+        size_t fn = fsc_pb_str(from, 0U, 2U, "items");
+        size_t sn = fsc_pb_bytes(sq, 0U, 2U, from, fn);
+        size_t frn = fsc_pb_str(fref, 0U, 2U, "n");
+        size_t fln = fsc_pb_bytes(fld, 0U, 1U, fref, frn);
+        size_t sqn = fsc_pb_bytes(saq, 0U, 1U, sq, sn);
+        if (strcmp(op, "AggSum") == 0) {
+          size_t an = fsc_pb_bytes(agg1, 0U, 2U, fld, fln);
+          an = fsc_pb_str(agg1, an, 7U, "s");
+          sqn = fsc_pb_bytes(saq, sqn, 3U, agg1, an);
+        } else if (strcmp(op, "AggAvg") == 0) {
+          size_t an = fsc_pb_bytes(agg1, 0U, 3U, fld, fln);
+          an = fsc_pb_str(agg1, an, 7U, "a");
+          sqn = fsc_pb_bytes(saq, sqn, 3U, agg1, an);
+        } else if (strcmp(op, "AggMixed") == 0) {
+          size_t a1 = fsc_pb_bytes(agg1, 0U, 1U, "", 0U);
+          a1 = fsc_pb_str(agg1, a1, 7U, "c");
+          size_t a2 = fsc_pb_bytes(agg2, 0U, 2U, fld, fln);
+          a2 = fsc_pb_str(agg2, a2, 7U, "s");
+          sqn = fsc_pb_bytes(saq, sqn, 3U, agg1, a1);
+          sqn = fsc_pb_bytes(saq, sqn, 3U, agg2, a2);
+        } else {
+          size_t an = fsc_pb_bytes(agg1, 0U, 1U, "", 0U);
+          an = fsc_pb_str(agg1, an, 7U, "c");
+          sqn = fsc_pb_bytes(saq, sqn, 3U, agg1, an);
+        }
+        size_t rn = fsc_pb_str(req, 0U, 1U, FSC_NAME);
+        rn = fsc_pb_bytes(req, rn, 2U, saq, sqn);
+        if (is_ro || is_rw) rn = fsc_pb_bytes(req, rn, 4U, tx_raw, FEMU_TX_TOKEN_BYTES);
+        else if (is_new_ro || is_new_rw) rn = fsc_pb_bytes(req, rn, 5U, ntx_opts, ntx_len);
+        if (strcmp(op, "ExplainPlanAgg") == 0) {
+          rn = fsc_pb_bytes(req, rn, 8U, "", 0U);
+        } else if (strcmp(op, "ExplainAnalyzeAgg") == 0) {
+          static const uint8_t kAn[] = {0x08U, 0x01U};
+          rn = fsc_pb_bytes(req, rn, 8U, kAn, sizeof(kAn));
+        }
+        CHECK(sf3_grpc(&c, "RunAggregationQuery", req, rn, &gmsg, &gout) == 0U);
+        if (is_new_ro || is_new_rw) {
+          CHECK(sf3_pb_extract_tx(gout, 2U, tx_raw));
+          femu_slice_t enc;
+          CHECK(femu_base64_std_encode(femu_slice_from_bytes(tx_raw, FEMU_TX_TOKEN_BYTES), &c.arena, &enc) ==
+                    FEMU_CRYPTO_OK &&
+                enc.len < sizeof(tx_b64));
+          memcpy(tx_b64, enc.ptr, enc.len);
+          tx_b64[enc.len] = '\0';
+          has_active_tx = true;
+        }
+      }
+    }
+
+    bool expects_bumped = is_noop && !(is_noop_empty && (is_ro || is_rw));
+    char w1[FEMU_RFC3339_MAX_BYTES], w2[FEMU_RFC3339_MAX_BYTES];
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/other/probe", "", "owner",
+                  "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+    CHECK(fsc_json_str(rb, "updateTime", w1, sizeof(w1)));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/other/probe2", "", "owner",
+                  "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}", &rb) == 200U);
+    CHECK(fsc_json_str(rb, "updateTime", w2, sizeof(w2)));
+    const char *want_w1 = expects_bumped ? t1_plus1 : t1_str;
+    const char *want_w2 = expects_bumped ? t1_plus2 : t1_plus1;
+    if (strcmp(w1, want_w1) != 0 || strcmp(w2, want_w2) != 0) {
+      fprintf(stderr, "read-floor PICT %s %s %s %s: w1=%s (want %s) w2=%s (want %s)\n",
+              op, transport, tx_mode, profile, w1, want_w1, w2, want_w2);
+    }
+    CHECK(strcmp(w1, want_w1) == 0 && strcmp(w2, want_w2) == 0);
+
+    char replay_req[256];
+    snprintf(replay_req, sizeof(replay_req),
+             "{\"readTime\":\"%s\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"other\"}]}}", t1_str);
+    CHECK(sf3_post(&c, "runQuery", replay_req, &rb) == 200U);
+    CHECK(fsc_has(rb, "/other/probe\"") == !expects_bumped);
+    CHECK(!fsc_has(rb, "/other/probe2\""));
+
+    if (has_active_tx) {
+      char qs[256], qbody[256], rb_body[192];
+      sf3_qs_tx(qs, sizeof(qs), tx_b64);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/other/probe", qs, "owner", "", &rb) == 404U);
+      snprintf(qbody, sizeof(qbody),
+               "{\"transaction\":\"%s\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"other\"}]}}", tx_b64);
+      CHECK(sf3_post(&c, "runQuery", qbody, &rb) == 200U);
+      CHECK(!fsc_has(rb, "/other/probe\""));
+      snprintf(rb_body, sizeof(rb_body), "{\"transaction\":\"%s\"}", tx_b64);
+      CHECK(sf3_post(&c, "rollback", rb_body, &rb) == 200U);
+    }
+    sf_close(&c);
+    cases++;
+  }
+  CHECK(ferror(table) == 0 && fclose(table) == 0 && cases == 73U);
+
+  /* Edge cases: empty commit on an unread tx consumes a commit time; verify/empty commit after a
+   * same-instant write advances by +1us each time (`store.rs:4786, 4923`). */
+  for (int prof = 0; prof < 2; prof++) {
+    femu_profile_kind_t pk = prof == 0 ? FEMU_PROFILE_EMULATOR : FEMU_PROFILE_STRICT;
+    for (int ro = 0; ro < 2; ro++) {
+      sf_ctx_t c;
+      sf_open(&c, pk);
+      sf3_put(&c, "items/seed", "{\"n\":{\"integerValue\":\"10\"}}");
+      c.now = femu_i128_from_sec_nanos(t1_sec, 0U);
+      femu_slice_t rb;
+      char tx_b64[128], cbody[192], w1[FEMU_RFC3339_MAX_BYTES];
+      CHECK(sf3_post(&c, "beginTransaction", ro ? "{\"options\":{\"readOnly\":{}}}" : "{\"options\":{\"readWrite\":{}}}",
+                     &rb) == 200U);
+      CHECK(fsc_json_str(rb, "transaction", tx_b64, sizeof(tx_b64)));
+      snprintf(cbody, sizeof(cbody), "{\"transaction\":\"%s\",\"writes\":[]}", tx_b64);
+      CHECK(sf3_post(&c, "commit", cbody, &rb) == 200U);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/other/probe", "", "owner",
+                    "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+      CHECK(fsc_json_str(rb, "updateTime", w1, sizeof(w1)) && strcmp(w1, t1_plus1) == 0);
+      sf_close(&c);
+    }
+    for (int verify = 0; verify < 2; verify++) {
+      sf_ctx_t c;
+      sf_open(&c, pk);
+      sf3_put(&c, "items/seed", "{\"n\":{\"integerValue\":\"10\"}}");
+      c.now = femu_i128_from_sec_nanos(t1_sec, 0U);
+      femu_slice_t rb;
+      char w0[FEMU_RFC3339_MAX_BYTES], vc[FEMU_RFC3339_MAX_BYTES], w1[FEMU_RFC3339_MAX_BYTES];
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/other/w0", "", "owner",
+                    "{\"fields\":{\"v\":{\"integerValue\":\"0\"}}}", &rb) == 200U);
+      CHECK(fsc_json_str(rb, "updateTime", w0, sizeof(w0)) && strcmp(w0, t1_str) == 0);
+      if (verify) {
+        CHECK(sf3_post(&c, "commit",
+                       "{\"writes\":[{\"verify\":\"" FSC_NAME "/items/seed\",\"currentDocument\":{\"exists\":true}}]}",
+                       &rb) == 200U);
+        CHECK(fsc_json_str(rb, "commitTime", vc, sizeof(vc)) && strcmp(vc, t1_plus1) == 0);
+      } else {
+        CHECK(sf3_post(&c, "commit", "{\"writes\":[]}", &rb) == 200U);
+      }
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/other/w1", "", "owner",
+                    "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}", &rb) == 200U);
+      CHECK(fsc_json_str(rb, "updateTime", w1, sizeof(w1)) && strcmp(w1, t1_plus2) == 0);
+      sf_close(&c);
+    }
+  }
 }
 
 /* A gRPC Admin call (`/<service>/<rpc>`) with `bearer`; `out` receives the message (the frame's payload). */

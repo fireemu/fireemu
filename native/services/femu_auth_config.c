@@ -1529,7 +1529,7 @@ static femu_slice_t cfg_index_path(femu_arena_t *arena, femu_slice_t path, size_
 
 /* `check`: the value read as `kind` at `path`; `*out` NULL for JSON null (left out). */
 static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_slice_t path, femu_arena_t *arena,
-                      const femu_json_val_t **out, cfg_err_t *e) {
+                      const femu_json_val_t **out, cfg_err_t *e, bool skip_unknown) {
   *out = NULL;
   if (v == NULL || v->kind == FEMU_JSON_NULL) return true;
   switch (kind->tag) {
@@ -1600,7 +1600,7 @@ static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_sli
       size_t kept = 0U;
       for (size_t i = 0U; i < n; i++) {
         const femu_json_val_t *item;
-        if (!cfg_check(&v->u.array_val.items[i], kind->inner, cfg_index_path(arena, path, i), arena, &item, e)) return false;
+        if (!cfg_check(&v->u.array_val.items[i], kind->inner, cfg_index_path(arena, path, i), arena, &item, e, skip_unknown)) return false;
         if (item != NULL) items[kept++] = item;
       }
       *out = cj_arr(arena, items, kept);
@@ -1613,7 +1613,7 @@ static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_sli
         const femu_json_member_t *m = &v->u.object_val.members[i];
         femu_slice_t parts[] = {path, CFG_S("["), m->key, CFG_S("]")};
         const femu_json_val_t *item;
-        if (!cfg_check(m->value, kind->inner, cfg_concat(arena, parts, CFG_N(parts)), arena, &item, e)) return false;
+        if (!cfg_check(m->value, kind->inner, cfg_concat(arena, parts, CFG_N(parts)), arena, &item, e, skip_unknown)) return false;
         if (item != NULL) obj = cj_set(arena, obj, m->key, item);
       }
       *out = obj;
@@ -1633,6 +1633,7 @@ static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_sli
         for (size_t k = 0U; field == NULL && k < kind->field_count; k++) {
           if (cfg_is(m->key, kind->fields[k].json) || cfg_is(m->key, kind->fields[k].proto)) field = &kind->fields[k];
         }
+        if (field == NULL && skip_unknown) continue;
         if (field == NULL) {
           femu_slice_t parts[] = {CFG_S("Invalid JSON payload received. Unknown name \""), m->key, CFG_S("\" at '"), path,
                                   CFG_S("': Cannot find field.")};
@@ -1650,7 +1651,7 @@ static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_sli
         }
         femu_slice_t parts[] = {path, CFG_S("."), CFG_S(field->proto)};
         const femu_json_val_t *checked;
-        if (!cfg_check(m->value, field->kind, cfg_concat(arena, parts, CFG_N(parts)), arena, &checked, e)) return false;
+        if (!cfg_check(m->value, field->kind, cfg_concat(arena, parts, CFG_N(parts)), arena, &checked, e, skip_unknown)) return false;
         if (field->read_only || checked == NULL) continue;
         obj = cj_setc(arena, obj, field->json, checked);
       }
@@ -1683,7 +1684,7 @@ static const femu_json_val_t *cfg_parse_config_body(const femu_json_val_t *body,
     return NULL;
   }
   const femu_json_val_t *parsed;
-  if (!cfg_check(body, &kKConfig, CFG_S("config"), arena, &parsed, e)) return NULL;
+  if (!cfg_check(body, &kKConfig, CFG_S("config"), arena, &parsed, e, false)) return NULL;
   const femu_slice_t seg[] = {CFG_S("signIn"), CFG_S("phoneNumber"), CFG_S("testPhoneNumbers")};
   const femu_json_val_t *numbers = cj_lookup(parsed, seg, 3U);
   if (cj_is_obj(numbers)) {
@@ -4318,7 +4319,7 @@ bool auth_config_tenant_write(const femu_json_val_t *current,
     return cfg_reply_err(&e, arena, AUTH_OUT);
   }
   const femu_json_val_t *body;
-  if (!cfg_check(&raw, &kKTenant, CFG_S("tenant"), arena, &body, &e)) return cfg_reply_err(&e, arena, AUTH_OUT);
+  if (!cfg_check(&raw, &kKTenant, CFG_S("tenant"), arena, &body, &e, !strict)) return cfg_reply_err(&e, arena, AUTH_OUT);
   if (body == NULL) body = cj_obj(arena);
   const femu_json_val_t *numbers = cj_get(body, "testPhoneNumbers");
   if (cj_is_obj(numbers)) {
@@ -4482,7 +4483,7 @@ bool femu_auth_parse_tenant_seeds(const femu_json_val_t *value,
     cfg_err_t ce;
     memset(&ce, 0, sizeof(ce));
     const femu_json_val_t *parsed = NULL;
-    if (!cfg_check(members, &kKTenant, CFG_S("tenant"), scratch, &parsed, &ce)) {
+    if (!cfg_check(members, &kKTenant, CFG_S("tenant"), scratch, &parsed, &ce, false)) {
       femu_slice_t m = ce.message.len > 0U ? ce.message : CFG_S("refused");
       (void)snprintf(err, err_cap, "auth.tenants[%zu]: %.*s", i, (int)m.len, (const char *)m.ptr);
       return false;

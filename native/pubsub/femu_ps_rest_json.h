@@ -20,6 +20,7 @@
 #include "femu_arena.h"
 #include "femu_ps_error.h"
 #include "femu_slice.h"
+#include "femu_serde_json.h"
 
 typedef enum {
   FEMU_PS_JV_NULL = 0,
@@ -107,7 +108,7 @@ bool femu_ps_base64_std_decode(femu_arena_t *arena, femu_slice_t text, femu_slic
  * byte position (its de.rs `deserialize_any`, `SeqAccess`, `MapAccess`, `parse_number` and read.rs `parse_str`).
  * Nesting deeper than FEMU_PS_SERDE_MAX_DEPTH arrays and objects is "recursion limit exceeded". Never allocates more
  * than the message. */
-#define FEMU_PS_SERDE_MAX_DEPTH 127U
+#define FEMU_PS_SERDE_MAX_DEPTH FEMU_SERDE_MAX_DEPTH
 bool femu_ps_serde_json_check(femu_slice_t text, femu_ps_buf_t *out);
 
 #define FEMU_PS_DURATION_TEXT_MAX 40U

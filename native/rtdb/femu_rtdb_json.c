@@ -54,6 +54,15 @@ uint32_t femu_rtdb_java_double_length(uint32_t digit_count, int32_t exponent)
   return 2U + fraction + 1U + sign + exponent_digits;
 }
 
+/* Adjacent pairs write to the first half of the run. The odd tail survives unchanged. */
+static inline size_t femu_rtdb_union_width(size_t width)
+  _requires(width > 1)
+  _ensures(return > 0 && return < width)
+  _ensures(return == width / 2 + width % 2)
+{
+  return width / 2U + width % 2U;
+}
+
 #ifndef C2PULSE
 
 size_t femu_rtdb_java_double_layout(bool negative, const char *digits, size_t digit_count, int32_t exponent,
@@ -1031,15 +1040,24 @@ static const femu_rtdb_json_t *json_union(parser_t *p, const femu_rtdb_json_t *e
 static bool union_members(parser_t *p, entry_t *entries, size_t count, size_t *out_kept) {
   size_t kept = 0U;
   if (count > 1U) qsort(entries, count, sizeof(*entries), entry_cmp);
-  for (size_t i = 0U; i < count; i++) {
-    if (kept > 0U && same_key(&entries[kept - 1U], &entries[i])) {
-      entries[kept - 1U].value = json_union(p, entries[kept - 1U].value, entries[i].value);
-      if (entries[kept - 1U].value == NULL) {
-        return false;
+  for (size_t i = 0; i < count;) {
+    size_t end = i + 1;
+    while (end < count && same_key(&entries[i], &entries[end])) ++end;
+    /* Merge adjacent pairs in rounds. Each member is copied at most once per round instead of once per later occurrence. */
+    size_t width = end - i;
+    while (width > 1) {
+      size_t next = femu_rtdb_union_width(width);
+      for (size_t j = 0; j < next; ++j) {
+        size_t k = j * 2;
+        const femu_rtdb_json_t *value = entries[i + k].value;
+        if (k + 1 < width) value = json_union(p, value, entries[i + k + 1].value);
+        if (!value) return false;
+        entries[i + j].value = value;
       }
-    } else {
-      entries[kept++] = entries[i];
+      width = next;
     }
+    entries[kept++] = entries[i];
+    i = end;
   }
   *out_kept = kept;
   return true;

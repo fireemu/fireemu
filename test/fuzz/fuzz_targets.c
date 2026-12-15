@@ -2701,6 +2701,106 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   return 0;
 }
 
+#elif defined(FEMU_FUZZ_TARGET_REST_JSON)
+#include "femu_serde_json.h"
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  char message[FEMU_SERDE_MESSAGE_SIZE];
+  if (!femu_serde_json_check(femu_slice_from_bytes(data, size), message)) {
+    FUZZ_REQUIRE(memchr(message, 0, sizeof(message)) != NULL);
+    FUZZ_REQUIRE(strstr(message, " at line ") != NULL && strstr(message, " column ") != NULL);
+  }
+  return 0;
+}
+
+#elif defined(FEMU_FUZZ_TARGET_FS_JSON_SYNTAX)
+#include "femu_arena.h"
+#include "femu_fs_json_syntax.h"
+#include "femu_json.h"
+/* Firestore REST JSON syntax parser and request_body wrapper: exercises both production lenient grammar and
+ * official emulator 1.22.0 grammar, streaming vs non-streaming error framing, :executePipeline gating,
+ * emulator RFC 8259 fallback, UTF-8 validity of every diagnostic, and bounded-arena OOM paths. */
+static void fs_js_check_err_json(femu_slice_t path, uint16_t status, femu_slice_t body) {
+  FUZZ_REQUIRE(status == 400U || status == 501U);
+  FUZZ_REQUIRE(body.len > 0U && body.ptr != NULL);
+  FUZZ_REQUIRE(femu_utf8_validate(body.ptr, body.len));
+  femu_arena_t check_arena;
+  if (!femu_arena_init_bounded(&check_arena, 4096U, 16U * 1024U * 1024U)) return;
+  femu_json_val_t root;
+  FUZZ_REQUIRE(femu_json_parse(body, &check_arena, &root) == FEMU_JSON_OK);
+  const femu_json_val_t *wrap = &root;
+  if (femu_fs_json_syntax_is_streaming_path(path)) {
+    FUZZ_REQUIRE(root.kind == FEMU_JSON_ARRAY && root.u.array_val.count == 1U);
+    wrap = &root.u.array_val.items[0];
+  }
+  FUZZ_REQUIRE(wrap->kind == FEMU_JSON_OBJECT);
+  const femu_json_val_t *err = femu_json_object_get(wrap, femu_slice_from_cstr("error"));
+  FUZZ_REQUIRE(err != NULL && err->kind == FEMU_JSON_OBJECT && err->u.object_val.count == 3U);
+  const femu_json_val_t *jcode = femu_json_object_get(err, femu_slice_from_cstr("code"));
+  const femu_json_val_t *jmsg = femu_json_object_get(err, femu_slice_from_cstr("message"));
+  const femu_json_val_t *jstat = femu_json_object_get(err, femu_slice_from_cstr("status"));
+  FUZZ_REQUIRE(jcode != NULL && jcode->kind == FEMU_JSON_INT64 && jcode->u.int64_val == (int64_t)status);
+  FUZZ_REQUIRE(jmsg != NULL && jmsg->kind == FEMU_JSON_STRING && jmsg->u.str_val.len > 0U);
+  FUZZ_REQUIRE(jstat != NULL && jstat->kind == FEMU_JSON_STRING);
+  /* Verify wire key order: {"error":{"code":...,"message":...,"status":...}} */
+  const char *prefix = femu_fs_json_syntax_is_streaming_path(path) ? "[{\"error\":{\"code\":" : "{\"error\":{\"code\":";
+  size_t plen = strlen(prefix);
+  FUZZ_REQUIRE(body.len > plen && memcmp(body.ptr, prefix, plen) == 0);
+  femu_arena_destroy(&check_arena);
+}
+
+static int fuzz_one(const uint8_t *data, size_t size) {
+  if (size < 1U) return 0;
+  static const char *const kPaths[4] = {
+      "/v1/projects/p/databases/(default)/documents:commit",
+      "/v1/projects/p/databases/(default)/documents:runQuery",
+      "/v1/projects/p/databases/(default)/documents:batchGet",
+      "/v1/projects/p/databases/(default)/documents:executePipeline",
+  };
+  uint8_t flags = data[0];
+  bool tight = (flags & 1U) != 0U;
+  bool official = (flags & 2U) != 0U;
+  bool strict = (flags & 4U) != 0U;
+  femu_slice_t path = femu_slice_from_cstr(kPaths[(flags >> 3U) & 3U]);
+  femu_slice_t in = femu_slice_from_bytes(data + 1U, size - 1U);
+  size_t bound = tight ? 2048U : (size_t)16U * 1024U * 1024U;
+
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, 1024U, bound)) return 0;
+  femu_json_val_t val;
+  femu_fs_json_syntax_err_t serr;
+  femu_fs_json_syntax_status_t st = femu_fs_json_syntax_parse(in, official, &arena, &val, &serr);
+  if (st == FEMU_FS_JSON_SYNTAX_OK) {
+    if (val.kind == FEMU_JSON_OBJECT) {
+      (void)femu_json_object_get(&val, femu_slice_from_cstr("a"));
+    }
+  } else if (st == FEMU_FS_JSON_SYNTAX_ERR_SYNTAX) {
+    FUZZ_REQUIRE(serr.message.ptr != NULL && serr.message.len > 0U);
+    FUZZ_REQUIRE(femu_utf8_validate(serr.message.ptr, serr.message.len));
+  }
+  femu_arena_destroy(&arena);
+
+  if (!femu_arena_init_bounded(&arena, 1024U, bound)) return 0;
+  uint16_t http_status = 0U;
+  const char *reason = NULL;
+  const char *ct = NULL;
+  femu_slice_t out_body = {0};
+  femu_fs_json_syntax_status_t rst =
+      femu_fs_json_syntax_parse_rest_body(path, in, strict, &arena, &val, &http_status, &reason, &ct, &out_body);
+  if (rst == FEMU_FS_JSON_SYNTAX_OK) {
+    if (in.len == 0U) {
+      FUZZ_REQUIRE(val.kind == FEMU_JSON_OBJECT && val.u.object_val.count == 0U);
+    } else if (val.kind == FEMU_JSON_OBJECT) {
+      (void)femu_json_object_get(&val, femu_slice_from_cstr("fields"));
+    }
+  } else if (rst == FEMU_FS_JSON_SYNTAX_ERR_SYNTAX) {
+    FUZZ_REQUIRE(reason != NULL && ct != NULL);
+    fs_js_check_err_json(path, http_status, out_body);
+  }
+  femu_arena_destroy(&arena);
+  return 0;
+}
+
 #else
 #error "Select one fuzz target with -DFEMU_FUZZ_TARGET_<NAME>"
 #endif

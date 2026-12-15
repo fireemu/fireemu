@@ -88,6 +88,10 @@ static bool c_locale_strtod(const char *num_cstr, char **out_endptr, double *out
 #endif
 }
 
+bool femu_json_parse_f64_c_locale(const char *num_cstr, char **out_endptr, double *out_dv) {
+  return c_locale_strtod(num_cstr, out_endptr, out_dv);
+}
+
 /* Fail-closed C-locale `snprintf("%.*e")` (`-1` if POSIX `newlocale`/`uselocale` failed) */
 static int c_locale_snprintf_e(char *dst, size_t cap, int prec, double dv) {
 #if defined(_WIN32)
@@ -531,24 +535,17 @@ typedef struct json_arr_node {
   femu_json_val_t val;
 } json_arr_node_t;
 
-typedef struct json_obj_node {
-  femu_json_val_t val; /* Initial member, so a parsed member value can be converted back to its node. */
-  struct json_obj_node *next;
-  femu_slice_t key;
-  size_t seq_order;
-} json_obj_node_t;
-
 typedef struct {
   femu_slice_t key;
-  json_obj_node_t *node;
+  femu_json_obj_node_t *node;
   size_t seq_order;
 } obj_sort_item_t;
 
 int femu_json_parsed_member_source_cmp(const void *lhs, const void *rhs) {
   const femu_json_member_t *a = lhs;
   const femu_json_member_t *b = rhs;
-  const json_obj_node_t *left = (const json_obj_node_t *)a->value;
-  const json_obj_node_t *right = (const json_obj_node_t *)b->value;
+  const femu_json_obj_node_t *left = (const femu_json_obj_node_t *)a->value;
+  const femu_json_obj_node_t *right = (const femu_json_obj_node_t *)b->value;
   return (left->seq_order > right->seq_order) - (left->seq_order < right->seq_order);
 }
 
@@ -560,6 +557,68 @@ static int cmp_obj_sort_items(const void *pa, const void *pb) {
     return c;
   }
   return a->seq_order < b->seq_order ? -1 : (a->seq_order > b->seq_order ? 1 : 0);
+}
+
+femu_json_err_t femu_json_finalize_object(femu_json_obj_node_t *head,
+                                          size_t raw_count,
+                                          femu_arena_t *arena,
+                                          femu_json_val_t *out_val) {
+  if (raw_count == 0U) {
+    out_val->kind = FEMU_JSON_OBJECT;
+    out_val->u.object_val.members = NULL;
+    out_val->u.object_val.count = 0U;
+    return FEMU_JSON_OK;
+  }
+  obj_sort_item_t *sorted =
+      (obj_sort_item_t *)femu_arena_alloc(arena, raw_count * sizeof(obj_sort_item_t));
+  if (sorted == NULL) {
+    return FEMU_JSON_ERR_OOM;
+  }
+  size_t idx = 0U;
+  for (femu_json_obj_node_t *n = head; n != NULL; n = n->next) {
+    sorted[idx].key = n->key;
+    sorted[idx].node = n;
+    sorted[idx].seq_order = n->seq_order;
+    idx += 1U;
+  }
+  if (raw_count <= 16U) {
+    for (size_t i = 1U; i < raw_count; i++) {
+      obj_sort_item_t cur = sorted[i];
+      size_t j = i;
+      while (j > 0U && cmp_obj_sort_items(&sorted[j - 1U], &cur) > 0) {
+        sorted[j] = sorted[j - 1U];
+        j -= 1U;
+      }
+      sorted[j] = cur;
+    }
+  } else {
+    qsort(sorted, raw_count, sizeof(obj_sort_item_t), cmp_obj_sort_items);
+  }
+
+  /* Last-wins deduplication matching `BTreeMap::insert` (`json.rs:392`) */
+  size_t unique_count = 0U;
+  for (size_t i = 0U; i < raw_count; i++) {
+    if (i + 1U < raw_count && femu_slice_eq(sorted[i].key, sorted[i + 1U].key)) {
+      /* Keep the first position of a repeated key and the last value. */
+      sorted[i + 1U].node->seq_order = sorted[i].node->seq_order;
+      continue;
+    }
+    sorted[unique_count++] = sorted[i];
+  }
+
+  femu_json_member_t *members =
+      (femu_json_member_t *)femu_arena_alloc(arena, unique_count * sizeof(femu_json_member_t));
+  if (members == NULL) {
+    return FEMU_JSON_ERR_OOM;
+  }
+  for (size_t i = 0U; i < unique_count; i++) {
+    members[i].key = sorted[i].key;
+    members[i].value = &sorted[i].node->val;
+  }
+  out_val->kind = FEMU_JSON_OBJECT;
+  out_val->u.object_val.members = members;
+  out_val->u.object_val.count = unique_count;
+  return FEMU_JSON_OK;
 }
 
 static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_json_val_t *out_val) {
@@ -688,7 +747,7 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
         return FEMU_JSON_OK;
       }
 
-      json_obj_node_t *head = NULL, *tail = NULL;
+      femu_json_obj_node_t *head = NULL, *tail = NULL;
       size_t raw_count = 0U;
       for (;;) {
         p->pos = femu_json_skip_ws(p->src, p->len, p->pos);
@@ -698,8 +757,8 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
         if (p->src[p->pos] != '"') {
           return FEMU_JSON_ERR_SYNTAX;
         }
-        json_obj_node_t *node =
-            (json_obj_node_t *)femu_arena_calloc(p->arena, 1U, sizeof(json_obj_node_t));
+        femu_json_obj_node_t *node =
+            (femu_json_obj_node_t *)femu_arena_calloc(p->arena, 1U, sizeof(femu_json_obj_node_t));
         if (node == NULL) {
           return FEMU_JSON_ERR_OOM;
         }
@@ -742,56 +801,7 @@ static femu_json_err_t parse_value_rec(json_parser_t *p, uint32_t depth, femu_js
         }
       }
 
-      obj_sort_item_t *sorted =
-          (obj_sort_item_t *)femu_arena_alloc(p->arena, raw_count * sizeof(obj_sort_item_t));
-      if (sorted == NULL) {
-        return FEMU_JSON_ERR_OOM;
-      }
-      size_t idx = 0U;
-      for (json_obj_node_t *n = head; n != NULL; n = n->next) {
-        sorted[idx].key = n->key;
-        sorted[idx].node = n;
-        sorted[idx].seq_order = n->seq_order;
-        idx += 1U;
-      }
-      if (raw_count <= 16U) {
-        for (size_t i = 1U; i < raw_count; i++) {
-          obj_sort_item_t cur = sorted[i];
-          size_t j = i;
-          while (j > 0U && cmp_obj_sort_items(&sorted[j - 1U], &cur) > 0) {
-            sorted[j] = sorted[j - 1U];
-            j -= 1U;
-          }
-          sorted[j] = cur;
-        }
-      } else {
-        qsort(sorted, raw_count, sizeof(obj_sort_item_t), cmp_obj_sort_items);
-      }
-
-      /* Last-wins deduplication matching `BTreeMap::insert` (`json.rs:392`) */
-      size_t unique_count = 0U;
-      for (size_t i = 0U; i < raw_count; i++) {
-        if (i + 1U < raw_count && femu_slice_eq(sorted[i].key, sorted[i + 1U].key)) {
-          /* Keep the first position of a repeated key and the last value. */
-          sorted[i + 1U].node->seq_order = sorted[i].node->seq_order;
-          continue;
-        }
-        sorted[unique_count++] = sorted[i];
-      }
-
-      femu_json_member_t *members =
-          (femu_json_member_t *)femu_arena_alloc(p->arena, unique_count * sizeof(femu_json_member_t));
-      if (members == NULL) {
-        return FEMU_JSON_ERR_OOM;
-      }
-      for (size_t i = 0U; i < unique_count; i++) {
-        members[i].key = sorted[i].key;
-        members[i].value = &sorted[i].node->val;
-      }
-      out_val->kind = FEMU_JSON_OBJECT;
-      out_val->u.object_val.members = members;
-      out_val->u.object_val.count = unique_count;
-      return FEMU_JSON_OK;
+      return femu_json_finalize_object(head, raw_count, p->arena, out_val);
     }
 
     default:

@@ -1318,16 +1318,11 @@ static bool json_body(femu_server_t *srv, femu_conn_ref_t conn, const femu_http1
     *out = bodyless ? femu_slice_from_bytes(NULL, 0U) : femu_slice_from_cstr("{}");
     return true;
   }
-  femu_arena_t arena;
-  if (!femu_arena_init(&arena, req->body.len * 8U + 4096U)) {
-    reply_error(srv, conn, req->keep_alive, 500U, "INTERNAL : out of memory");
-    return false;
-  }
-  femu_json_val_t root;
-  femu_json_err_t e = femu_json_parse(req->body, &arena, &root);
-  femu_arena_destroy(&arena);
-  if (e != FEMU_JSON_OK) {
-    reply_error(srv, conn, req->keep_alive, 400U, "INVALID_JSON_PAYLOAD : the body is not valid JSON");
+  char diagnostic[FEMU_SERDE_MESSAGE_SIZE];
+  if (!femu_serde_json_check(req->body, diagnostic)) {
+    char message[FEMU_SERDE_MESSAGE_SIZE + sizeof("INVALID_JSON_PAYLOAD : ")];
+    (void)snprintf(message, sizeof(message), "INVALID_JSON_PAYLOAD : %s", diagnostic);
+    reply_error(srv, conn, req->keep_alive, 400U, message);
     return false;
   }
   *out = req->body;
@@ -1400,6 +1395,8 @@ static femu_product_verdict_t front_auth_mint_id_token(femu_server_t *srv, femu_
     return v;
   }
   if (req->body.len > FEMU_UI_MAX_JSON_BODY_BYTES) return answered_error(srv, conn, req, 413U, "PAYLOAD_TOO_LARGE");
+  femu_slice_t checked;
+  if (!json_body(srv, conn, req, &checked)) return FEMU_PRODUCT_REPLIED;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return answered_error(srv, conn, req, 500U, "INTERNAL : out of memory");
   femu_json_val_t root;

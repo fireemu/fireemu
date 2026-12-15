@@ -6,7 +6,7 @@ size_t nondet_size(void);
 uint8_t nondet_byte(void);
 
 void proof_fs_batch_write(void) {
-  json_obj_node_t a = {.seq_order = nondet_size()}, b = {.seq_order = nondet_size()};
+  femu_json_obj_node_t a = {.seq_order = nondet_size()}, b = {.seq_order = nondet_size()};
   femu_json_member_t left = {.value = &a.val}, right = {.value = &b.val};
   int order = femu_json_parsed_member_source_cmp(&left, &right);
   assert((order == 0) == (a.seq_order == b.seq_order));

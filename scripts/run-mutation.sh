@@ -116,7 +116,8 @@ if [ -n "${FEMU_MUT_MEMORY_MAX:-}" ] && command -v systemd-run >/dev/null 2>&1; 
   capped="systemd-run --user --scope -q -p MemoryMax=$FEMU_MUT_MEMORY_MAX -p MemorySwapMax=0"
 fi
 $capped make -j"${TMT_BUILD_JOBS:-8}" CC="$TMT_REAL_CC" build/test_main build/femu_cli >/dev/null
-sh scripts/check-test-suites.sh
+# The summary goes to stderr: tmtc writes its JSON or Markdown report on stdout.
+sh scripts/check-test-suites.sh >&2
 if [ "${FEMU_MUT_NO_SANITIZER:-0}" != 1 ] && "$tmtc" analyze --help 2>&1 | grep -q -- '--sanitizer-build-cmd'; then
   # ASanのオブジェクトもクローン元に作っておき、変異したファイルだけをコンパイルし直させる。
   $capped make -j"${TMT_BUILD_JOBS:-8}" build/test_main_asan >/dev/null
