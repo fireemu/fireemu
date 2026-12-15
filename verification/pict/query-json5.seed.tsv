@@ -1,0 +1,4 @@
+Sign	Number	Container	Comma
+none	integer	object	absent
+plus	hex	object	present
+minus	fraction	array	present

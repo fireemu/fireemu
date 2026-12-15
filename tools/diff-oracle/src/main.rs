@@ -3,6 +3,8 @@ mod google_json;
 mod own_grammars;
 mod json_esf;
 mod order_fuzz;
+mod query_fuzz;
+use query_fuzz::remote_config_conditions;
 mod proto_conformance;
 mod proto_diag;
 mod pubsub;
@@ -3775,6 +3777,7 @@ fn main() {
         "cel-programs" => cel_fuzz::run_programs(),
         "cel-fuzz" => cel_fuzz::run_diff_cel_fuzz(c_cli, args.get(3..).unwrap_or(&[])),
         "order-fuzz" => order_fuzz::run(c_cli, args.get(3..).unwrap_or(&[])),
+        "query-fuzz" => query_fuzz::run(),
         "btree-fuzz" => run_btree_fuzz(c_cli, args.get(3..).unwrap_or(&[])),
         "bench" => {
             let iters: u64 = args

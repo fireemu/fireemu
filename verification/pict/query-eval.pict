@@ -1,0 +1,4 @@
+Filter: EQ, GE, OR, IN, NOT_IN, ANY
+Direction: ASCENDING, DESCENDING
+Cursor: none, start, end
+Limit: 1, 4, 16

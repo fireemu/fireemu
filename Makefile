@@ -989,3 +989,22 @@ conformance-schedule: build/femu_cli
 	rustc --edition 2024 build/schedule/reference.rs -o build/schedule-oracle
 	cd tools/schedule && go build -mod=readonly -o ../../build/cron-oracle .
 	python3 test/conformance/compare_schedule.py build/femu_cli "$(PROVENANCE_REPO)"
+QUERY_OBJS := $(filter-out %/femu_fs_pipeline.o %/femu_remote_config_http.o,$(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS)))
+build/conformance/query_driver: test/conformance/query_driver.c native/services/femu_fs_pipeline.c native/services/femu_remote_config_http.c $(QUERY_OBJS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(QUERY_OBJS) $(LDFLAGS) $(LDLIBS) -o $@
+
+.PHONY: diff-query-fuzz
+conformance: diff-query-fuzz
+diff-test: diff-query-fuzz
+QUERY_ORACLE_DIR ?= $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)
+diff-query-fuzz: build/femu_cli build/conformance/query_driver build/conformance/misc_driver
+	cargo build --locked -j4 --manifest-path tools/diff-oracle/Cargo.toml --target-dir "$(QUERY_ORACLE_DIR)"
+	python3 -B test/conformance/compare_query.py "$(QUERY_ORACLE_DIR)/debug/femu-diff-oracle" $(QUERY_FUZZ_INPUT)
+
+.PHONY: diff-query-transform
+conformance-reference: diff-query-transform
+diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-query-transform)
+diff-query-transform: build/femu_cli
+	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" --transform-only

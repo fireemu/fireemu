@@ -3,8 +3,12 @@ name = "femu-diff-oracle"
 version = "0.1.0"
 edition = "2021"
 publish = false
+build = "src/query_build.rs"
 
 [dependencies]
+json5 = "=1.3.8"
+sha2 = "=0.10.9"
+fireemu-adapter-support = { path = "../../../firebase-emulator/crates/fireemu-adapter-support" }
 fireemu-adapter-grpc = { path = "../../../firebase-emulator/crates/fireemu-adapter-grpc" }
 fireemu-core-types = { path = "../../../firebase-emulator/crates/fireemu-core-types" }
 fireemu-core-session = { path = "../../../firebase-emulator/crates/fireemu-core-session" }
