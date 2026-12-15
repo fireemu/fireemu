@@ -344,6 +344,19 @@ def check_unsupported(binary):
         assert len(messages) == 1 and messages[0]["error"]["status"] == "UNIMPLEMENTED", messages
 
 
+def malformed_maps(binary, profile, reference):
+    with daemon(binary, profile, reference) as ready:
+        host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+        path = CHANNEL + "?" + urlencode({"database": DATABASE, "VER": 8, "RID": 1})
+        results = []
+        for raw in ("not-json", "{", "[1,]", '{\n"a" 0}'):
+            form = urlencode({"count": 1, "ofs": 0, "req0___data__": raw})
+            status, _, body = request(host, "POST", path, form, content_type="application/x-www-form-urlencoded")
+            assert status == 400, (status, body)
+            results.append(body)
+        return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path)
@@ -352,6 +365,9 @@ def main():
     for profile in ("emulator", "strict"):
         actual = exercise(args.native.resolve(), profile, False)
         if args.reference is not None:
+            got = malformed_maps(args.native.resolve(), profile, False)
+            want = malformed_maps(args.reference.resolve(), profile, True)
+            assert got == want, (profile, got, want)
             expected = exercise(args.reference.resolve(), profile, True)
             assert actual == expected, (profile, actual, expected)
         print(f"{profile}: {json.dumps(actual, separators=(',', ':'))}")

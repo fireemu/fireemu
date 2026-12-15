@@ -5,23 +5,6 @@
 
 #include "femu_services_internal.h"
 
-femu_fs_json_syntax_status_t femu_fs_json_syntax_parse(femu_slice_t body,
-                                                       bool official,
-                                                       femu_arena_t *arena,
-                                                       femu_json_val_t *out_val,
-                                                       femu_fs_json_syntax_err_t *out_err) {
-  femu_json_esf_error_t diag;
-  if (out_err != NULL) memset(out_err, 0, sizeof(*out_err));
-  femu_json_esf_status_t status = femu_json_esf_parse(body, official, arena, out_val, out_err ? &diag : NULL);
-  if (status == FEMU_JSON_ESF_OK) return FEMU_FS_JSON_SYNTAX_OK;
-  if (status == FEMU_JSON_ESF_ERR_OOM) return FEMU_FS_JSON_SYNTAX_ERR_OOM;
-  if (out_err != NULL) {
-    out_err->is_max_depth = diag.kind == FEMU_JSON_ESF_DEPTH;
-    if (!femu_json_esf_render(&diag, body, arena, &out_err->message)) return FEMU_FS_JSON_SYNTAX_ERR_OOM;
-  }
-  return FEMU_FS_JSON_SYNTAX_ERR_SYNTAX;
-}
-
 /* Check whether `body` is one of the exact recorded unparsable `:executePipeline` raw bodies
  * (`conformance/fs-ent-pipeline-requests.json` `o8a/precedence-main` and `o8a/nesting-main`). */
 static bool fs_js_is_recorded_pipeline_raw_chain(femu_slice_t body, size_t n) {
@@ -148,18 +131,24 @@ femu_fs_json_syntax_status_t femu_fs_json_syntax_parse_rest_body(femu_slice_t pa
     return FEMU_FS_JSON_SYNTAX_OK;
   }
 
-  if (femu_fs_json_syntax_is_pipeline_path(path_raw)) {
-    femu_fs_json_syntax_err_t err;
+  bool pipeline = femu_fs_json_syntax_is_pipeline_path(path_raw);
+  femu_json_esf_error_t diag;
+  femu_json_esf_status_t status = femu_json_esf_parse(body, pipeline && !strict, arena, out_val, &diag);
+  if (status == FEMU_JSON_ESF_ERR_OOM) return FEMU_FS_JSON_SYNTAX_ERR_OOM;
+  /* Render before fallback to preserve arena consumption and allocation failure precedence. */
+  femu_slice_t message = {0};
+  if (status == FEMU_JSON_ESF_ERR_SYNTAX && !femu_json_esf_render(&diag, body, arena, &message))
+    return FEMU_FS_JSON_SYNTAX_ERR_OOM;
+
+  if (pipeline) {
     if (strict) {
-      femu_fs_json_syntax_status_t st = femu_fs_json_syntax_parse(body, false, arena, out_val, &err);
-      if (st == FEMU_FS_JSON_SYNTAX_ERR_OOM) return st;
-      if (st == FEMU_FS_JSON_SYNTAX_ERR_SYNTAX) {
+      if (status == FEMU_JSON_ESF_ERR_SYNTAX) {
         if (fs_js_is_recorded_pipeline_raw_body(body)) {
-          return fs_js_write_error_reply(arena, 400U, "Bad Request", "INVALID_ARGUMENT", err.message, NULL, true,
+          return fs_js_write_error_reply(arena, 400U, "Bad Request", "INVALID_ARGUMENT", message, NULL, true,
                                          out_http_status, out_reason, out_ct, out_body);
         }
         return fs_js_write_error_reply(
-            arena, 501U, "Not Implemented", "UNIMPLEMENTED", err.message,
+            arena, 501U, "Not Implemented", "UNIMPLEMENTED", message,
             "; production has not refused a request of this shape with this text, so this refusal is not observed locally",
             true, out_http_status, out_reason, out_ct, out_body);
       }
@@ -177,19 +166,15 @@ femu_fs_json_syntax_status_t femu_fs_json_syntax_parse_rest_body(femu_slice_t pa
       return FEMU_FS_JSON_SYNTAX_OK;
     }
 
-    femu_fs_json_syntax_status_t st = femu_fs_json_syntax_parse(body, true, arena, out_val, &err);
-    if (st == FEMU_FS_JSON_SYNTAX_ERR_OOM) return st;
-    if (st == FEMU_FS_JSON_SYNTAX_ERR_SYNTAX) {
-      femu_slice_t msg = err.is_max_depth ? err.message : femu_slice_from_cstr("Payload isn't valid for request.");
+    if (status == FEMU_JSON_ESF_ERR_SYNTAX) {
+      femu_slice_t msg = diag.kind == FEMU_JSON_ESF_DEPTH ? message : femu_slice_from_cstr("Payload isn't valid for request.");
       return fs_js_write_error_reply(arena, 400U, "Bad Request", "INVALID_ARGUMENT", msg, NULL, true,
                                      out_http_status, out_reason, out_ct, out_body);
     }
     return FEMU_FS_JSON_SYNTAX_OK;
   }
 
-  femu_fs_json_syntax_err_t err;
-  femu_fs_json_syntax_status_t st = femu_fs_json_syntax_parse(body, false, arena, out_val, &err);
-  if (st == FEMU_FS_JSON_SYNTAX_OK || st == FEMU_FS_JSON_SYNTAX_ERR_OOM) return st;
+  if (status == FEMU_JSON_ESF_OK) return FEMU_FS_JSON_SYNTAX_OK;
 
   /* Under emulator profile, fall back to standard RFC 8259 JSON (container depth <= 127, matching serde_json::from_slice). */
   if (!strict) {
@@ -204,6 +189,6 @@ femu_fs_json_syntax_status_t femu_fs_json_syntax_parse_rest_body(femu_slice_t pa
   }
 
   bool streaming = femu_fs_json_syntax_is_streaming_path(path_raw);
-  return fs_js_write_error_reply(arena, 400U, "Bad Request", "INVALID_ARGUMENT", err.message, NULL, streaming,
+  return fs_js_write_error_reply(arena, 400U, "Bad Request", "INVALID_ARGUMENT", message, NULL, streaming,
                                  out_http_status, out_reason, out_ct, out_body);
 }

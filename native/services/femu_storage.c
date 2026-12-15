@@ -8,6 +8,7 @@
 #include "femu_session_scope.h"
 #include "femu_storage_production.h"
 #include "femu_serde_json.h"
+#include "femu_json_esf.h"
 #include "femu_storage_quota.h"
 #include "femu_storage_config.h"
 #include "femu_storage_xml.h"
@@ -6651,8 +6652,10 @@ static bool se_has_command(femu_slice_t commands, const char *want) {
 
 static femu_slice_t se_metadata_diagnostic(se_ctx_t *c) {
   char message[FEMU_SERDE_MESSAGE_SIZE];
-  if (femu_serde_json_check(c->req->body, message))
+  femu_serde_diag_t diag;
+  if (femu_serde_json_validate(c->req->body, &diag))
     return femu_slice_from_cstr("metadata JSON: the body is not a JSON document");
+  femu_json_render_serde(&diag, message, sizeof message);
   return se_fmt(c, "metadata JSON: %s", message);
 }
 
@@ -6892,9 +6895,9 @@ static bool se_gcs_parse_error(se_ctx_t *c) {
  * `gcs_parse_error`): production's parser words the one recorded body, `{` (stage 3 v9, both profiles); other malformed bodies use serde_json diagnostics. */
 static bool se_gcs_body_parse_error(se_ctx_t *c) {
   if (se_is(trim_ascii_ws(c->req->body), "{")) {
-    return se_prod_gcs_err(
-        c, 400U, femu_slice_from_cstr("Parse Error: Unexpected end of string. Expected an object key or }.\n\n^"),
-        "invalid", NULL, NULL);
+    femu_slice_t message;
+    if (!femu_json_esf_render_storage_eof((femu_slice_t){0}, c->arena, &message)) return se_oom(c);
+    return se_prod_gcs_err(c, 400U, message, "invalid", NULL, NULL);
   }
   return se_gcs_parse_error(c);
 }
@@ -6905,9 +6908,10 @@ static bool se_gcs_object_document(se_ctx_t *c, bool patch, const femu_json_val_
   uint32_t line, column;
   if (body.len < UINT32_MAX &&
       femu_storage_patch_blank_position(body.ptr, (uint32_t)body.len, &line, &column)) {
-    char message[112];
-    (void)snprintf(message, sizeof(message), "metadata JSON: EOF while parsing a value at line %" PRIu32 " column %" PRIu32,
-                   line, column);
+    femu_serde_diag_t diag = {FEMU_SERDE_EOF_WHILE_PARSING_VALUE, FEMU_SERDE_EOF, line, column, body.len, NULL};
+    char message[FEMU_SERDE_MESSAGE_SIZE + sizeof("metadata JSON: ")] = "metadata JSON: ";
+    const size_t prefix = sizeof("metadata JSON: ") - 1U;
+    femu_json_render_serde(&diag, message + prefix, sizeof message - prefix);
     (void)se_prod_gcs_err(c, 400U, femu_slice_from_cstr(message), "invalid", NULL, NULL);
     return false;
   }
@@ -7756,9 +7760,9 @@ static bool se_gcs_copy(se_ctx_t *c,
   /* gcs_copy ignores malformed optional metadata. Preserve failures for valid documents
    * that could not be materialized within the request budget. */
   if (!se_parse_body_json(c, c->req->body, &doc)) {
-    char diagnostic[FEMU_SERDE_MESSAGE_SIZE];
+    femu_serde_diag_t diagnostic;
     if (c->arena->allocation_failed) return se_oom(c);
-    if (femu_serde_json_check(c->req->body, diagnostic)) return se_gcs_parse_error(c);
+    if (femu_serde_json_validate(c->req->body, &diagnostic)) return se_gcs_parse_error(c);
     doc = NULL;
   }
   dst = src;
@@ -8307,15 +8311,8 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
       if (c->strict && split && se_bare_word_after_brace(meta_part, &word)) {
         /* The one malformed metadata part recorded (lean-v4, lean-v5: `{invalid-json`): the JSON API parser's
          * message, typed `text/html`, with the text after the brace and a caret under its end. */
-        femu_sbuf_t caret;
-        femu_sbuf_init(&caret, c->arena, 96U + 2U * word.len);
-        (void)femu_sbuf_puts(&caret, "Parse Error: Unexpected end of string. Expected : between key:value pair.\n");
-        (void)femu_sbuf_put(&caret, word.ptr, word.len);
-        (void)femu_sbuf_put_byte(&caret, (uint8_t)'\n');
-        for (size_t i = 0U; i < word.len; i++) (void)femu_sbuf_put_byte(&caret, (uint8_t)' ');
-        (void)femu_sbuf_put_byte(&caret, (uint8_t)'^');
         femu_slice_t message;
-        if (!femu_sbuf_finish_arena(&caret, &message)) return se_oom(c);
+        if (!femu_json_esf_render_storage_eof(word, c->arena, &message)) return se_oom(c);
         (void)se_prod_gcs_err(c, 400U, message, "invalid", NULL, NULL);
         *c->ct = "text/html; charset=UTF-8";
         return true;

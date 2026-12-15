@@ -12,7 +12,7 @@ typedef struct {
 } femu_google_buf_t;
 
 typedef enum { FEMU_GOOGLE_JSON, FEMU_GOOGLE_BOUNDED, FEMU_GOOGLE_RAW, FEMU_GOOGLE_LITERAL } femu_google_quote_t;
-typedef enum { FEMU_GOOGLE_UNKNOWN, FEMU_GOOGLE_ROOT, FEMU_GOOGLE_INVALID, FEMU_GOOGLE_ONEOF } femu_google_form_t;
+typedef enum { FEMU_GOOGLE_UNKNOWN, FEMU_GOOGLE_ROOT, FEMU_GOOGLE_INVALID, FEMU_GOOGLE_ONEOF, FEMU_GOOGLE_QUERY } femu_google_form_t;
 
 bool femu_google_field(femu_google_buf_t *path, femu_slice_t name);
 bool femu_google_index(femu_google_buf_t *path, size_t index, bool map_entry);

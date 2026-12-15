@@ -12437,6 +12437,18 @@ static void fs_list_parameter_message(svc_buf_t *b, const char *field, const cha
   fs_google_problem(b, FEMU_GOOGLE_INVALID, field, type, FEMU_GOOGLE_BOUNDED, value);
 }
 
+/* bind_list_parameters visits the decoded names in BTreeMap order before parsing scalar values. */
+static bool fs_list_known_parameter(femu_slice_t key) {
+  static const char *const names[] = {
+      "pageSize", "pageToken", "orderBy", "mask.fieldPaths", "showMissing", "transaction", "readTime",
+      "page_size", "page_token", "order_by", "mask.field_paths", "show_missing", "read_time",
+      "requestOptions.requestTags", "request_options.request_tags", "$.xgafv", "access_token", "alt", "callback",
+      "fields", "key", "oauth_token", "prettyPrint", "quotaUser", "uploadType", "upload_protocol"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    if (femu_slice_eq(key, femu_slice_from_cstr(names[i]))) return true;
+  return false;
+}
+
 /* REST `ListDocuments`: the request from the query string, the page as JSON. */
 static bool rest_list_documents(femu_services_t *svc,
                                 femu_slice_t proj,
@@ -12473,6 +12485,19 @@ static bool rest_list_documents(femu_services_t *svc,
   lreq.rest_diagnostics = true;
   lreq.database_missing = database_missing;
   const bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  if (strict) {
+    const femu_slice_t *unknown = NULL;
+    for (size_t i = 0; i < params.count; i++) {
+      const femu_slice_t *key = &params.keys[i];
+      if (!fs_list_known_parameter(*key) && (!unknown || femu_slice_cmp(*key, *unknown) < 0)) unknown = key;
+    }
+    if (unknown) {
+      svc_buf_t message;
+      sbuf_init(&message, arena, 128U);
+      fs_google_problem(&message, FEMU_GOOGLE_QUERY, NULL, NULL, FEMU_GOOGLE_BOUNDED, *unknown);
+      return fs_reply_list_diagnostic(&message, "", out_status, out_reason, out_content_type, out_body);
+    }
+  }
   femu_slice_t v;
   if (fs_list_query_scalar(&params, "pageSize", strict ? "page_size" : NULL, &v)) {
     /* The transcoder reads a signed int32 in either profile, with one optional sign. */

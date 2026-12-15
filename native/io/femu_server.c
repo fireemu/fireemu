@@ -1446,8 +1446,8 @@ static bool reject_rest_json(femu_server_t *srv, femu_conn_t *c, const femu_http
   femu_slice_t type = {0};
   (void)femu_http1_get_header(req, "content-type", &type);
   if (!control && rest_has_prefix(type, "application/x-www-form-urlencoded")) return false;
-  char diagnostic[FEMU_SERDE_MESSAGE_SIZE];
-  if (femu_serde_json_check(req->body, diagnostic)) return false;
+  femu_serde_diag_t diagnostic;
+  if (femu_serde_json_validate(req->body, &diagnostic)) return false;
   bool v2 = rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/v2/") ||
             rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/admin/v2/");
   const char *body = v2 ? "{\"error\":{\"code\":400,\"message\":\"Invalid JSON payload received.\",\"status\":\"INVALID_ARGUMENT\"}}"

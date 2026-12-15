@@ -2,7 +2,10 @@
 import csv
 import ctypes as c
 import json
+import os
+from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 
@@ -36,7 +39,7 @@ quote = bind("quote", c.c_int, Slice)
 message = bind("message", c.c_int, Slice, Slice, Slice)
 describe = bind("describe", c.c_int, Slice, Slice, c.c_int, Slice)
 echo = bind("echo", Slice)
-UNKNOWN, ROOT, INVALID, ONEOF = range(4)
+UNKNOWN, ROOT, INVALID, ONEOF, QUERY = range(5)
 JSON, BOUNDED, RAW = range(3)
 
 
@@ -47,6 +50,18 @@ def render(*steps):
         if not fn(c.byref(out), *args):
             raise ValueError(fn.__name__)
     return data.raw[:out.len].decode()
+
+
+# bind_list_parameters is private. Read the format string from the reference.
+repo = Path(os.environ.get("FEMU_REFERENCE_REPO") or "../firebase-emulator")
+source = (repo / "crates/fireemu-adapter-grpc/src/rest/mod.rs").read_text()
+template, = re.findall(r'("Invalid JSON payload received\. Unknown name .*Cannot bind query parameter.*?")\s*,', source)
+for name in ("", "x", 'a"b', "x" * 1024, "x" * 1023 + "€"):
+    got = render((message, QUERY, Slice(""), Slice(""), Slice(name)))
+    bounded = name if len(name.encode()) <= 1024 else name.encode()[:1024].decode(errors="ignore") + "..."
+    if got != json.loads(template).format(bounded):
+        raise ValueError("ListDocuments query refusal mismatch")
+print("ListDocuments: 5 refusal messages, 0 differences")
 
 
 def path(*segments):
