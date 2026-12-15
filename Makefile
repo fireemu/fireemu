@@ -758,3 +758,29 @@ conformance-json-esf: build/conformance/json_esf_driver
 	pict verification/pict/json-esf-diagnostics.pict /e:verification/pict/json-esf-diagnostics.seed.tsv > build/conformance/json-esf.tsv
 	pict-check verification/pict/json-esf-diagnostics.pict verification/pict/json-esf-diagnostics.seed.tsv build/conformance/json-esf.tsv
 	python3 -B test/conformance/compare_json_esf.py
+
+build/conformance/toml_raw_dump: $(OBJ_ROOT)/cli/test/conformance/toml_raw_dump.o $(CONFORMANCE_LIB_OBJS)
+	@mkdir -p build/conformance
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+-include $(OBJ_ROOT)/cli/test/conformance/toml_raw_dump.d
+
+# The production targets above expand their prerequisites before this section.
+TOML_SRCS := native/toml/femu_toml.c
+LIB_SRCS += $(TOML_SRCS)
+TOML_CLI_OBJ := $(OBJ_ROOT)/cli/native/toml/femu_toml.o
+TOML_TEST_OBJ := $(OBJ_ROOT)/test/native/toml/femu_toml.o
+TOML_SAN_OBJ := $(SAN_OBJ_ROOT)/native/toml/femu_toml.o
+TOML_FUZZ_OBJ := $(FUZZ_OBJ_ROOT)/native/toml/femu_toml.o
+CLI_OBJS += $(TOML_CLI_OBJ)
+TEST_OBJS += $(TOML_TEST_OBJ)
+SAN_OBJS += $(TOML_SAN_OBJ)
+-include $(TOML_CLI_OBJ:.o=.d) $(TOML_TEST_OBJ:.o=.d) $(TOML_SAN_OBJ:.o=.d) $(TOML_FUZZ_OBJ:.o=.d)
+build/femu_cli build/conformance/toml_raw_dump: $(TOML_CLI_OBJ)
+build/test_main build/test_main_iter: $(TOML_TEST_OBJ)
+build/test_main_asan: $(TOML_SAN_OBJ)
+$(addprefix build/fuzz/replay_,$(FUZZ_TARGETS)): $(TOML_FUZZ_OBJ)
+$(patsubst test/conformance/%.c,build/conformance/%,$(filter-out test/conformance/json_esf_driver.c test/conformance/toml_library_driver.c,$(wildcard test/conformance/*_driver.c))): $(TOML_CLI_OBJ)
+
+build/conformance/toml_library_driver: $(OBJ_ROOT)/cli/test/conformance/toml_library_driver.o $(TOML_CLI_OBJ) $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(BASE_SRCS) $(JSON_SRCS))
+	@mkdir -p build/conformance
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
