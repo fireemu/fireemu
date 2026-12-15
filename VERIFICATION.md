@@ -12,6 +12,12 @@ PAL proves that each adjacent-pair union round strictly reduces its width. CBMC 
 
 `make test-win32-poll` exercises all 18 rows of the PICT table for descriptor type, interest and observed state. PAL and CBMC check the local pipe readiness decision in `native/os/femu_win32_poll_policy.h`, including precedence on simultaneous flags. The Win32Child TLC model checks that the modeled supervisor assigns its job before starting a child and leaves no owned handles or descendants after release. This abstract model assumes successful job cleanup. The Win32 API calls, pipe sampling, CRT descriptor mapping, command-line quoting, filesystem permissions and the correspondence between the model and the adapter remain trusted. Cross-compilation checks the ABI declarations and linking. Windows runtime behavior needs separate testing.
 
+## HTTP/1 request head errors
+
+The differential test in `test/differential/http1_rfc9112_errors.py` compares status, Content-Type, body bytes and connection closure with fireemu across the full port, profile and RFC section table. Auth and control share a listener. The section labels identify the relevant syntax rules, not a requirement that every implementation choose the same status or limits. The C parser retains its own byte and field count limits.
+
+`verification/cbmc/verify_http1_errors.c` checks the status selector against a byte-counting specification with an eight-byte head limit and up to nine input bytes. This bounded check does not verify the parser, socket I/O or equivalence of the two implementations' acceptance limits.
+
 ## Verification Matrix (Milestones 1–6: `femu-base`, `femu-codec`, `femu-store`, `femu-json`, `femu-crypto`, `femu-io`, `femu-wire`, `femu-re2`, `femu-cel`, `femu-services`)
 
 | Layer | Tooling | Scope & Files | Properties Verified & Bounds | Command |

@@ -434,6 +434,7 @@ harness verification/cbmc/verify_fn_database.c proof_fn_database 0 "" "--unsigne
 harness verification/cbmc/verify_fn_message_ids.c proof_fn_message_ids 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_cli_hub_clients.c proof_cli_hub_clients 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_config_show_filter.c proof_config_show_filter 0 "" "--unsigned-overflow-check"
+harness verification/cbmc/verify_http1_errors.c proof_http1_errors 0 "" "--unwind 12 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_http_budget_target 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_chunk_progress 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_auth.c proof_storage_spill_bounds 0 "" "--unwind 6 --unsigned-overflow-check"
