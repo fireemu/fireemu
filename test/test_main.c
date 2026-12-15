@@ -25945,6 +25945,14 @@ static uint16_t st_rules_route(femu_services_t *svc, femu_arena_t *arena, const 
 static femu_slice_t tsf_s(const char *text) { return femu_slice_from_cstr(text); }
 
 /* The form upload's pure parts (reference `parse_form_data`, `check_post_policy`). */
+#include "femu_storage_mpu_pal.h"
+static FEMU_TEST_NOINLINE void test_storage_mpu_boundaries(void) {
+  CHECK(!femu_mpu_number(0) && femu_mpu_number(1) && femu_mpu_number(10000) && !femu_mpu_number(10001));
+  CHECK(femu_mpu_follows(0, 2, 0) && femu_mpu_follows(2, 5, 5242880));
+  CHECK(!femu_mpu_follows(2, 5, 5242879) && !femu_mpu_follows(2, 2, 5242880));
+  CHECK(!femu_mpu_follows(5, 2, UINT64_MAX));
+}
+
 static FEMU_TEST_NOINLINE void test_storage_form_parse_and_policy(void) {
   femu_arena_t arena_store;
   CHECK(femu_arena_init(&arena_store, 1U << 16));
@@ -26147,6 +26155,245 @@ static void sp_world_init(sp_world_t *w, femu_services_t *svc, femu_arena_t *are
   w->svc = svc;
   w->arena = arena;
   w->project = "demo-p1";
+}
+
+static FEMU_TEST_NOINLINE void test_storage_mpu_lifecycle(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  const char *path = "/bucket1/a&b";
+  femu_http_header_t meta[] = {
+      {femu_slice_from_cstr("Content-Type"), femu_slice_from_cstr("text/plain")},
+      {femu_slice_from_cstr("x-goog-meta-source"), femu_slice_from_cstr("one")},
+      {femu_slice_from_cstr("Content-Language"), femu_slice_from_cstr("en")}};
+  char oversized[257];
+  memset(oversized, 'x', 256);
+  oversized[256] = 0;
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, oversized, "") == 400U);
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, "bad\rvalue", "") == 400U);
+  oversized[255] = 0;
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, oversized, "") == 200U);
+  size_t session_bytes = svc.retained_upload_bytes;
+  femu_storage_clear_uploads(&svc);
+  svc.retained_upload_bytes = FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES - session_bytes + 1;
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, oversized, "") == 503U);
+  svc.retained_upload_bytes--;
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, oversized, "") == 200U);
+  CHECK(svc.retained_upload_bytes == FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES);
+  femu_storage_clear_uploads(&svc);
+  svc.retained_upload_bytes = 0;
+  femu_http_header_t invalid_range = {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("invalid")};
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/bucket1/o", "uploadType=resumable&name=rs", NULL, NULL, "") == 200U);
+  char resume[128];
+  snprintf(resume, sizeof(resume), "upload_id=%s", svc.uploads[0].upload_id);
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/other/o", resume, &invalid_range, 1, (femu_slice_t){0}) == 400U);
+  femu_storage_clear_uploads(&svc);
+  femu_http_header_t empty_key = {femu_slice_from_cstr("x-goog-meta-"), femu_slice_from_cstr("invalid")};
+  CHECK(sp_call(&w, "POST", path, "uploads", &empty_key, 1, (femu_slice_t){0}) == 400U);
+  char *large = malloc(FEMU_MAX_STORAGE_META_JSON_BYTES);
+  CHECK(large != NULL);
+  memset(large, 'a', FEMU_MAX_STORAGE_META_JSON_BYTES);
+  femu_http_header_t huge = {femu_slice_from_cstr("Cache-Control"), femu_slice_from_bytes((uint8_t *)large, FEMU_MAX_STORAGE_META_JSON_BYTES)};
+  huge.value.len -= strlen("{\"metadata\":{},\"cacheControl\":\"\"}");
+  CHECK(sp_call(&w, "POST", path, "uploads", &huge, 1, (femu_slice_t){0}) == 200U);
+  femu_storage_clear_uploads(&svc);
+  huge.value.len++;
+  CHECK(sp_call(&w, "POST", path, "uploads", &huge, 1, (femu_slice_t){0}) == 400U);
+  CHECK(sp_body_has(&w, "<Code>MetadataTooLarge</Code>"));
+  huge.name = meta[1].name;
+  huge.value.len = 8192 - strlen("source");
+  CHECK(sp_call(&w, "POST", path, "uploads", &huge, 1, (femu_slice_t){0}) == 200U);
+  femu_storage_clear_uploads(&svc);
+  huge.value.len++;
+  CHECK(sp_call(&w, "POST", path, "uploads", &huge, 1, (femu_slice_t){0}) == 400U);
+  free(large);
+  CHECK(sp_body_has(&w, "<Code>MetadataTooLarge</Code>"));
+  femu_http_header_t signed_meta[] = {
+      {femu_slice_from_cstr("Cache-Control"), femu_slice_from_cstr("public")},
+      {femu_slice_from_cstr("Content-Disposition"), femu_slice_from_cstr("inline")},
+      {femu_slice_from_cstr("Content-Encoding"), femu_slice_from_cstr("identity")},
+      meta[2], meta[0], meta[1], {femu_slice_from_cstr("x-goog-meta-a"), femu_slice_from_cstr("last")}};
+  const char *signed_start = "uploads&X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=sa%40p.iam.gserviceaccount.com%2F20231114%2Fauto"
+                             "%2Fstorage%2Fgoog4_request&X-Goog-Date=20231114T224640Z&X-Goog-Expires=900&X-Goog-Signature=abcdef"
+                             "&X-Goog-SignedHeaders=cache-control%3Bcontent-disposition%3Bcontent-encoding%3Bcontent-language%3Bhost%3Bx-goog-meta-a%3Bx-goog-meta-source";
+  svc.profile.kind = FEMU_PROFILE_STRICT;
+  CHECK(sp_call(&w, "POST", path, signed_start, signed_meta, 6, (femu_slice_t){0}) == 400U);
+  CHECK(sp_body_has(&w, "MalformedSecurityHeader") && sp_body_has(&w, "x-goog-meta-a"));
+  CHECK(sp_call(&w, "POST", path, signed_start, signed_meta, 7, (femu_slice_t){0}) == 200U);
+  svc.profile.kind = FEMU_PROFILE_EMULATOR;
+  CHECK(sp_body_has(&w, "<Key>a&amp;b</Key>"));
+  char query[128], part[160], tag[64];
+  snprintf(query, sizeof(query), "uploadId=%s", svc.uploads[0].upload_id);
+  snprintf(part, sizeof(part), "upload_id=%s", svc.uploads[0].upload_id);
+  CHECK(sp_text(&w, "PUT", "/upload/storage/v1/b/bucket1/o", part, NULL, NULL, "abc") == 404U);
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/bucket1/o", part, &invalid_range, 1, (femu_slice_t){0}) == 404U);
+  svc.uploads[0].ac_bound = true;
+  CHECK(sp_text(&w, "GET", path, query, NULL, NULL, NULL) == 403U);
+  CHECK(sp_body_has(&w, "<Code>AccessDenied</Code>"));
+  svc.uploads[0].ac_bound = false;
+  snprintf(part, sizeof(part), "%s&partNumber=0", query);
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "invalid") == 400U);
+  snprintf(part, sizeof(part), "%s&partNumber=10001", query);
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "invalid") == 400U);
+  snprintf(part, sizeof(part), "%s&partNumber=2", query);
+  svc.profile.storage_max_object_bytes = 3;
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "long") == 400U);
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "old") == 200U);
+  svc.retained_upload_spill_bytes = 1073741824ULL;
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "abc") == 503U);
+  CHECK(sp_body_has(&w, "<Code>SlowDown</Code>") && sp_header(&w, "retry-after", tag, sizeof(tag)));
+  svc.retained_upload_spill_bytes = 3;
+  femu_http_header_t sha = {femu_slice_from_cstr("x-goog-content-sha256"),
+      femu_slice_from_cstr("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad0")};
+  CHECK(sp_call(&w, "PUT", path, part, &sha, 1, femu_slice_from_cstr("abc")) == 400U);
+  sha.value.len--;
+  CHECK(sp_call(&w, "PUT", path, part, &sha, 1, femu_slice_from_cstr("abc")) == 200U);
+  CHECK(sp_header(&w, "etag", tag, sizeof(tag)) && !strcmp(tag, "\"900150983cd24fb0d6963f7d28e17f72\""));
+  femu_http_header_t hash = {femu_slice_from_cstr("x-goog-content-sha256"), femu_slice_from_cstr("wrong")};
+  CHECK(sp_call(&w, "PUT", path, part, &hash, 1, femu_slice_from_cstr("bad")) == 400U);
+  hash.name = femu_slice_from_cstr("content-md5");
+  CHECK(sp_call(&w, "PUT", path, part, &hash, 1, femu_slice_from_cstr("bad")) == 400U);
+  CHECK(sp_body_has(&w, "InvalidDigest"));
+  hash.value = femu_slice_from_cstr("kAFQmDzST7DWlj99KOF/cg==");
+  CHECK(sp_call(&w, "PUT", path, part, &hash, 1, femu_slice_from_cstr("bad")) == 400U);
+  CHECK(sp_body_has(&w, "BadDigest"));
+  svc.profile.storage_max_object_bytes = 6;
+  snprintf(part, sizeof(part), "%s&partNumber=10000", query);
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "unused") == 200U);
+  CHECK(svc.retained_upload_spill_bytes == 12);
+  snprintf(part, sizeof(part), "%s&part-number-marker=10001", query);
+  CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 400U);
+  snprintf(part, sizeof(part), "%s&part-number-marker=10000&max-parts=1001", query);
+  CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<MaxParts>1000</MaxParts>") && !sp_body_has(&w, "<Part>"));
+  snprintf(part, sizeof(part), "%s&max-parts=1", query);
+  CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<NextPartNumberMarker>2</NextPartNumberMarker>") && !sp_body_has(&w, "<PartNumber>10000"));
+  snprintf(part, sizeof(part), "%s&part-number-marker=2", query);
+  CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<PartNumber>10000</PartNumber>") && !sp_body_has(&w, "<PartNumber>2"));
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, "<CompleteMultipartUpload/>") == 400U);
+  CHECK(sp_body_has(&w, "MalformedXML"));
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, "<CompleteMultipartUpload><Part><PartNumber>") == 400U);
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL,
+                "<CompleteMultipartUpload><Part><PartNumber>2</PartNumber>"
+                "<ETag>&quot;900150983cd24fb0d6963f7d28e17f72&quot;</ETag></Part>"
+                "<Part><PartNumber>2</PartNumber><ETag>wrong</ETag></Part></CompleteMultipartUpload>") == 400U);
+  CHECK(sp_body_has(&w, "InvalidPartOrder"));
+  const char *manifest = "<CompleteMultipartUpload><Part><PartNumber>2</PartNumber>"
+                         "<ETag>&quot;900150983cd24fb0d6963f7d28e17f72&quot;</ETag></Part></CompleteMultipartUpload>";
+  svc.profile.storage_max_object_bytes = 2;
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 400U);
+  CHECK(sp_body_has(&w, "EntityTooLarge"));
+  svc.profile.storage_max_object_bytes = 3;
+  svc.profile.storage_max_stored_bytes = 2;
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 402U);
+  CHECK(sp_body_has(&w, "<Code>storageCapacityExceeded</Code>"));
+  svc.profile.storage_max_stored_bytes = 0;
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 200U);
+  CHECK(sp_header(&w, "x-goog-hash", tag, sizeof(tag)) && !strcmp(tag, "crc32c=Nks/tw=="));
+  CHECK(svc.retained_upload_spill_bytes == 0 && svc.retained_upload_bytes == 0);
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 404U);
+  CHECK(sp_text(&w, "GET", path, "", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("abc")));
+  CHECK(sp_header(&w, "x-goog-hash", tag, sizeof(tag)) && !strstr(tag, "md5="));
+  CHECK(sp_header(&w, "x-goog-meta-a", tag, sizeof(tag)) && !strcmp(tag, "last"));
+  CHECK(sp_header(&w, "x-goog-meta-source", tag, sizeof(tag)) && !strcmp(tag, "one"));
+  CHECK(sp_header(&w, "etag", tag, sizeof(tag)) && strlen(tag) == 36 && strstr(tag, "-1"));
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/bucket1/o/a%26b", "", NULL, NULL, NULL) == 200U);
+  CHECK(!sp_body_has(&w, "md5Hash") && sp_body_has(&w, "\"contentLanguage\":\"en\""));
+  CHECK(sp_body_has(&w, "\"cacheControl\":\"public\"") && sp_body_has(&w, "\"a\":\"last\""));
+  svc.profile.storage_max_object_bytes = 6000000;
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, NULL, "") == 200U);
+  snprintf(query, sizeof(query), "uploadId=%s", svc.uploads[0].upload_id);
+  snprintf(part, sizeof(part), "%s&partNumber=2", query);
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "a") == 200U);
+  snprintf(part, sizeof(part), "%s&partNumber=1", query);
+  size_t minimum = 5242880;
+  uint8_t *data = calloc(minimum, 1);
+  CHECK(data != NULL);
+  data[minimum - 1] = 42;
+  for (size_t size = minimum - 1; size <= minimum; size++) {
+    CHECK(sp_call(&w, "PUT", path, part, NULL, 0, femu_slice_from_bytes(data, size)) == 200U);
+    CHECK(sp_header(&w, "etag", tag, sizeof(tag)));
+    char first_page[160];
+    snprintf(first_page, sizeof(first_page), "%s&max-parts=1", query);
+    CHECK(sp_text(&w, "GET", path, first_page, NULL, NULL, NULL) == 200U);
+    CHECK(sp_body_has(&w, "<PartNumber>1</PartNumber>") && !sp_body_has(&w, "<PartNumber>2</PartNumber>"));
+    char xml[384];
+    for (unsigned next = 1; next <= 2; next++) {
+      snprintf(xml, sizeof(xml), "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>%s</ETag></Part>"
+               "<Part><PartNumber>%u</PartNumber><ETag>%s</ETag></Part></CompleteMultipartUpload>",
+               tag, next, next == 1 ? tag : "\"0cc175b9c0f1b6a831c399e269772661\"");
+      CHECK(sp_text(&w, "POST", path, query, NULL, NULL, xml) == (next == 2 && size == minimum ? 200U : 400U));
+      if (next == 1) CHECK(sp_body_has(&w, "<Code>InvalidPartOrder</Code>"));
+      else if (size < minimum) CHECK(sp_body_has(&w, "<Code>InvalidArgument</Code>"));
+    }
+  }
+  CHECK(sp_text(&w, "GET", path, "", NULL, NULL, NULL) == 200U);
+  CHECK(w.body.len == minimum + 1 && !memcmp(w.body.ptr, data, minimum) && w.body.ptr[minimum] == 'a');
+  free(data);
+  for (unsigned i = 0; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+    CHECK(sp_text(&w, "POST", i == 0 ? "/bucket1/a/b" : i == 2 ? "/bucket1/a/c" : "/bucket1/z", "uploads", NULL, NULL, "") == 200U);
+  }
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, NULL, "") == 503U);
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&max-uploads=3", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<Key>a/b</Key>") && sp_body_has(&w, "<Key>a/c</Key>") && sp_body_has(&w, "<Key>z</Key>"));
+  CHECK(sp_body_has(&w, "<NextKeyMarker>z</NextKeyMarker>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&max-uploads=1", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<NextKeyMarker>a/b</NextKeyMarker>") && !sp_body_has(&w, "<Key>z</Key>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=a&delimiter=/", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<CommonPrefixes><Prefix>a/</Prefix>") && !sp_body_has(&w, "<Upload>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&key-marker=a/b&max-uploads=1001", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<MaxUploads>1000</MaxUploads>") && !sp_body_has(&w, "<Key>a/b</Key>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=a&delimiter=/&max-uploads=1", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<IsTruncated>false</IsTruncated>") && !sp_body_has(&w, "<NextKeyMarker>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=zz", NULL, NULL, NULL) == 200U);
+  CHECK(!sp_body_has(&w, "<Upload>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&delimiter=/&max-uploads=1", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<NextKeyMarker>a/</NextKeyMarker>") && sp_body_has(&w, "<IsTruncated>true</IsTruncated>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=z&max-uploads=30", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<IsTruncated>false</IsTruncated>"));
+  const char *ids[FEMU_MAX_STORAGE_UPLOADS];
+  size_t count = 0;
+  for (size_t i = 1; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+    if (i == 2) continue;
+    size_t j = count++;
+    while (j && strcmp(ids[j - 1], svc.uploads[i].upload_id) > 0) {
+      ids[j] = ids[j - 1];
+      j--;
+    }
+    ids[j] = svc.uploads[i].upload_id;
+  }
+  femu_slice_t remaining = w.body;
+  for (size_t i = 0; i < count; i++) {
+    snprintf(query, sizeof(query), "<UploadId>%s</UploadId>", ids[i]);
+    while (remaining.len >= strlen(query) && memcmp(remaining.ptr, query, strlen(query))) {
+      remaining.ptr++;
+      remaining.len--;
+    }
+    CHECK(remaining.len >= strlen(query));
+  }
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=z&max-uploads=29", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<IsTruncated>true</IsTruncated>") && sp_body_has(&w, "<NextKeyMarker>z</NextKeyMarker>"));
+  snprintf(query, sizeof(query), "<UploadId>%s</UploadId>", ids[29]);
+  CHECK(!sp_body_has(&w, query));
+  snprintf(part, sizeof(part), "uploads&key-marker=z&upload-id-marker=%s&max-uploads=1", ids[15]);
+  CHECK(sp_text(&w, "GET", "/bucket1", part, NULL, NULL, NULL) == 200U);
+  snprintf(query, sizeof(query), "<UploadId>%s</UploadId>", ids[16]);
+  CHECK(sp_body_has(&w, query) && sp_body_has(&w, "<IsTruncated>true</IsTruncated>"));
+  snprintf(query, sizeof(query), "<NextUploadIdMarker>%s</NextUploadIdMarker>", ids[16]);
+  CHECK(sp_body_has(&w, query));
+  snprintf(query, sizeof(query), "uploadId=%s", svc.uploads[FEMU_MAX_STORAGE_UPLOADS - 1].upload_id);
+  CHECK(sp_text(&w, "DELETE", "/bucket1/z", query, NULL, NULL, NULL) == 204U);
+  CHECK(sp_text(&w, "DELETE", "/bucket1/z", query, NULL, NULL, NULL) == 404U);
+  femu_storage_clear_uploads(&svc);
+  CHECK(svc.retained_upload_bytes == 0);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
 }
 
 static FEMU_TEST_NOINLINE void test_storage_port_firebase_dialect(void) {
@@ -26526,17 +26773,17 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   CHECK(sp_ct_is(&w, "text/html; charset=utf-8"));
 
   CHECK(sp_text(&w, "PUT", "/b1/part", "partNumber=1", NULL, NULL, "data") == 400U);
-  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
-  CHECK(sp_text(&w, "PUT", "/b1/part", "uploadId=", NULL, NULL, "data") == 400U);
-  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
+  CHECK(sp_body_has(&w, "InvalidArgument"));
+  CHECK(sp_text(&w, "PUT", "/b1/part", "uploadId=", NULL, NULL, "data") == 404U);
+  CHECK(sp_body_has(&w, "NoSuchUpload"));
   CHECK(sp_text(&w, "POST", "/b1", "uploads", NULL, NULL, "") == 400U);
-  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
-  CHECK(sp_text(&w, "PUT", "/b1/part", "uploadId=u&partNumber=1", NULL, NULL, "data") == 400U);
-  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
-  CHECK(sp_text(&w, "POST", "/b1/part", "uploads", NULL, NULL, "") == 400U);
-  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
-  CHECK(sp_text(&w, "POST", "/b1/part", "uploadId=u", NULL, NULL, "") == 400U);
-  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
+  CHECK(sp_body_has(&w, "InvalidArgument"));
+  CHECK(sp_text(&w, "PUT", "/b1/part", "uploadId=u&partNumber=1", NULL, NULL, "data") == 404U);
+  CHECK(sp_body_has(&w, "NoSuchUpload"));
+  CHECK(sp_text(&w, "POST", "/b1/part", "uploads", NULL, NULL, "") == 200U);
+  CHECK(sp_body_has(&w, "InitiateMultipartUploadResult"));
+  CHECK(sp_text(&w, "POST", "/b1/part", "uploadId=u", NULL, NULL, "") == 404U);
+  CHECK(sp_body_has(&w, "NoSuchUpload"));
 
   /* PUT /internal/setRules swaps the Storage ruleset. */
   CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json", "{") == 400U);
@@ -26801,7 +27048,7 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   CHECK(strcmp(sp_header(&w, "content-disposition", hv, sizeof(hv)), "attachment; filename*=g.txt") == 0);
   CHECK(sp_text(&w, "GET", "/download/storage/v1/b/b1/o/closed%2Fg.txt", "", NULL, NULL, NULL) == 200U);
   CHECK(sp_text(&w, "PUT", "/b1/closed/g.txt", "uploads", NULL, NULL, "part") == 400U);
-  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
+  CHECK(sp_body_has(&w, "<Code>InvalidArgument</Code>"));
   CHECK(sp_text(&w, "GET", "/b1/closed/g.txt", "", NULL, NULL, NULL) == 200U);
   CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("gcs media")));
   CHECK(sp_text(&w, "GET", "/b1/closed/none.txt", "", NULL, NULL, NULL) == 404U);
@@ -30523,6 +30770,8 @@ void test_google_json(void);
   X(test_fs_conformance_query_refusal_reference_rows) \
   X(test_fs_conformance_listen_request_query) \
   X(test_fs_conformance_emulator_routes) \
+  X(test_storage_mpu_lifecycle) \
+  X(test_storage_mpu_boundaries) \
   X(test_storage_form_parse_and_policy) \
   X(test_storage_dedicated_ruleset) \
   X(test_storage_port_firebase_dialect) \

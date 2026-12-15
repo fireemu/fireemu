@@ -5,6 +5,8 @@ list (missing, empty entry, a header it names that is absent, spellings and repe
 (in range, outside, unreadable, unsigned), the expiry parameters, conflicting repeats, the Content-Type that becomes the
 object's, object and bucket names, and a delete with and without credentials, of a present and a missing object.
 
+The multipart cases compare initiation and routing with Rust. After initiation, the native server alone can run the XML lifecycle against the Cloud Storage API contract.
+
 usage: storage_xml_put_delete.py NATIVE_CLI REFERENCE_CLI
 """
 
@@ -138,6 +140,17 @@ def exercise(host, index, case):
     return label, (status, shown, normalized(response_body)), stored(host, decoded if "\n" not in decoded else NAME)
 
 
+def rsa_v4(key, canonical):
+    hashed = hashlib.sha256(canonical.encode()).hexdigest()
+    message = f"GOOG4-RSA-SHA256\n{FUTURE_DATE}\n20991231/auto/storage/goog4_request\n{hashed}"
+    with tempfile.TemporaryFile() as data:
+        data.write(message.encode())
+        data.seek(0)
+        signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", "/dev/stdin",
+                                             f"/dev/fd/{data.fileno()}"], input=key, pass_fds=(data.fileno(),))
+    return signature.hex()
+
+
 # The pinned listener omits the hash header (2026-12-15-gcs-xml-payload-header-forwarding).
 def payload_cases(native, rust):
     table = Path(__file__).resolve().parents[2] / "verification/pict/storage-payload.tsv"
@@ -152,6 +165,8 @@ def payload_cases(native, rust):
         pem.write_bytes(public)
         config = {"storage": {"signedUrlKeys": [str(pem)]},
                   "daemon": {"clock": "frozen", "clockStart": "2099-12-31T00:00:00Z"}}
+
+        lifecycle_cases(native, rust, key, config)
 
         def upload(host, index, case):
             kind, mode, endpoint, spelling = case
@@ -177,14 +192,7 @@ def payload_cases(native, rust):
                 query += "&partNumber=1&uploadId=example"
             lines = "".join(f"{k}:{v}\n" for k, v in fields.items())
             canonical = f"PUT\n{path}\n{query}\n{lines}\n{names}\n{value}"
-            hashed = hashlib.sha256(canonical.encode()).hexdigest()
-            message = f"GOOG4-RSA-SHA256\n{FUTURE_DATE}\n20991231/auto/storage/goog4_request\n{hashed}"
-            with tempfile.TemporaryFile() as data:
-                data.write(message.encode())
-                data.seek(0)
-                signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", "/dev/stdin",
-                                                     f"/dev/fd/{data.fileno()}"], input=key, pass_fds=(data.fileno(),))
-            target = f"{path}?{query}&X-Goog-Signature={signature.hex()}"
+            target = f"{path}?{query}&X-Goog-Signature={rsa_v4(key, canonical)}"
             status, _, raw = send(host, "PUT", target, body, headers)
             xml = ET.fromstring(raw) if raw else None
             if status == 403 and xml.findtext("CanonicalRequest") != canonical:
@@ -216,6 +224,174 @@ def payload_cases(native, rust):
     print(f"storage_xml_payload: {len(cases)} cases, {len(differences)} known differences")
 
 
+NS = "{http://s3.amazonaws.com/doc/2006-03-01/}"
+MINIMUM = 5 * 1024 * 1024
+
+
+def xml_result(body, root, elements):
+    xml = ET.fromstring(body)
+    assert xml.tag == NS + root, xml.tag
+    assert [node.tag for node in xml] == [NS + name for name in elements], root
+    return xml
+
+
+def lifecycle_cases(native, rust, key, config):
+    table = Path(__file__).resolve().parents[2] / "verification/pict/storage_xml_mpu.tsv"
+    with table.open() as stream:
+        cases = list(csv.reader(stream, delimiter="\t"))[1:]
+    auth = {"Authorization": "Bearer owner"}
+
+    def run(host, index, case, reference=False):
+        sequence, number, size, access, profile = case
+        name = f"mpu-{index}"
+        path = f"/{BUCKET}/{name}"
+        media = f"/storage/v1/b/{BUCKET}/o/{name}"
+        default = "signed" if profile == "strict" else "unsigned"
+
+        def request(method, query, body=b"", mode=default, target=path, headers=None, expected=200, code=None):
+            fields = {"host": host}
+            headers = dict(headers or {})
+            if mode == "expired":
+                query = signed(date="20000101T000000Z") + "&" + query
+            elif mode in ("signed", "wrongHash"):
+                value = "UNSIGNED-PAYLOAD"
+                if method == "PUT":
+                    value = hashlib.sha256(body + (b"x" if mode == "wrongHash" else b"")).hexdigest()
+                    fields["x-goog-content-sha256"] = headers["x-goog-content-sha256"] = value
+                fields.update({k.lower(): v for k, v in headers.items()})
+                fields = dict(sorted(fields.items()))
+                names = ";".join(fields)
+                query = signed(headers=names).split("&X-Goog-Signature=")[0] + "&" + query
+                lines = "".join(f"{k}:{v}\n" for k, v in fields.items())
+                canonical = f"{method}\n{target}\n{query}\n{lines}\n{names}\n{value}"
+                query += "&X-Goog-Signature=" + rsa_v4(key, canonical)
+            status, response, raw = send(host, method, target + "?" + query, body, headers)
+            if reference:
+                return status
+            assert status == expected, (case, method, status, expected)
+            if code:
+                assert ET.fromstring(raw).findtext("Code") == code, (case, method, code)
+            return response, raw
+
+        started = request("POST", "uploads=", headers={
+            "Content-Type": "text/mpu", "x-goog-meta-origin": "init", "Cache-Control": "public, max-age=60",
+            "Content-Disposition": "inline", "Content-Encoding": "identity", "Content-Language": "en",
+        })
+        if reference:
+            return started
+        xml = xml_result(started[1], "InitiateMultipartUploadResult", ["Bucket", "Key", "UploadId"])
+        assert xml.findtext(NS + "Bucket") == BUCKET and xml.findtext(NS + "Key") == name
+        uid = xml.findtext(NS + "UploadId")
+        assert uid
+        query = "uploadId=" + urllib.parse.quote(uid, safe="")
+
+        def listed():
+            _, raw = request("GET", "uploads=", target=f"/{BUCKET}")
+            bucket = ET.fromstring(raw)
+            assert bucket.tag == NS + "ListMultipartUploadsResult" and bucket.findtext(NS + "Bucket") == BUCKET
+            return [(item.findtext(NS + "Key"), item.findtext(NS + "UploadId")) for item in bucket.findall(NS + "Upload")]
+
+        assert listed() == [(name, uid)], case
+        request("GET", query, target=path + "-other", expected=404, code="NoSuchUpload")
+
+        def put(n, data, mode=default, expected=200, code=None):
+            response, raw = request("PUT", f"partNumber={n}&{query}", data, mode, expected=expected, code=code)
+            if expected == 200:
+                tag = '"' + hashlib.md5(data).hexdigest() + '"'
+                assert response.get("etag") == tag and not raw, case
+                return tag
+
+        # An authorization refusal must leave the part list empty. Retry with valid credentials to exercise the rest of the row.
+        content = b"z" * dict(tiny=3, below=MINIMUM - 1, minimum=MINIMUM)[size]
+        accepted = default
+        if access == "expired":
+            put(number, content, access, 400, "ExpiredToken")
+        elif access == "wrongHash":
+            put(number, content, access, 403, "SignatureDoesNotMatch")
+        elif access == "unsigned" and profile == "strict":
+            put(number, content, access, 403, "AccessDenied")
+        else:
+            accepted = access
+        if number in ("0", "10001"):
+            put(number, content, accepted, 400, "InvalidArgument")
+            number = "1"
+        assert not ET.fromstring(request("GET", query)[1]).findall(NS + "Part"), case
+        if sequence == "overwrite":
+            old = put(number, b"old")
+        tag = put(number, content, accepted)
+        parts = [(int(number), tag, content)]
+        if sequence in ("combine", "reverse"):
+            other = 1 if number == "10000" else 10000
+            extra = b"y" * MINIMUM if other == 1 or sequence == "reverse" else b"end"
+            parts.append((other, put(other, extra), extra))
+            parts.sort()
+        _, raw = request("GET", query)
+        listing = ET.fromstring(raw)
+        assert listing.tag == NS + "ListPartsResult" and listing.findtext(NS + "UploadId") == uid
+        entries = listing.findall(NS + "Part")
+        assert len(entries) == len(parts)
+        for item, (num, etag, data) in zip(entries, parts):
+            assert [field.tag for field in item] == [NS + x for x in ("PartNumber", "LastModified", "ETag", "Size")]
+            assert [item.findtext(NS + x) for x in ("PartNumber", "ETag", "Size")] == [str(num), etag, str(len(data))]
+        assert send(host, "GET", media, headers=auth)[0] == 404
+
+        def complete(selected, **kwargs):
+            payload = "".join(f"<Part><PartNumber>{n}</PartNumber><ETag>{e}</ETag></Part>" for n, e, _ in selected)
+            document = f'<CompleteMultipartUpload xmlns="{NS[1:-1]}">{payload}</CompleteMultipartUpload>'
+            if sequence == "combine":
+                document = document.replace("><", ">\r\n  <") + "\n"
+            return request("POST", query, document.encode(), **kwargs)
+
+        if sequence == "overwrite":
+            complete([(int(number), old, content)], expected=400, code="InvalidPart")
+        if sequence == "reverse":
+            complete(reversed(parts), expected=400, code="InvalidPartOrder")
+        if sequence == "mismatch":
+            complete([(int(number), '"00000000000000000000000000000000"', content)], expected=400, code="InvalidPart")
+        if sequence == "abort" or any(len(p[2]) < MINIMUM for p in parts[:-1]):
+            if sequence != "abort":
+                complete(parts, expected=400, code="InvalidArgument")
+            request("DELETE", query, expected=204)
+            request("DELETE", query, expected=404, code="NoSuchUpload")
+            complete(parts, expected=404, code="NoSuchUpload")
+            assert send(host, "GET", media, headers=auth)[0] == 404
+        else:
+            _, raw = complete(parts)
+            xml = xml_result(raw, "CompleteMultipartUploadResult", ["Location", "Bucket", "Key", "ETag"])
+            assert re.fullmatch(r'"[a-f0-9]{32}-' + str(len(parts)) + '"', xml.findtext(NS + "ETag"))
+            before = json.loads(send(host, "GET", media, headers=auth)[2])
+            assert "md5Hash" not in before and before["etag"]
+            # JSON and XML may use different entity tags. Compare the two XML responses.
+            status, response, data = send(host, "GET", path, headers=auth)
+            assert status == 200 and response["etag"] == xml.findtext(NS + "ETag")
+            assert response["x-goog-meta-origin"] == "init" and "md5=" not in response["x-goog-hash"]
+            assert data == b"".join(p[2] for p in parts)
+            assert before["cacheControl"] == "public, max-age=60" and before["contentDisposition"] == "inline"
+            assert before["contentEncoding"] == "identity" and before["contentLanguage"] == "en"
+            assert before["contentType"] == "text/mpu" and before["metadata"]["origin"] == "init"
+            complete(parts, expected=404, code="NoSuchUpload")
+            assert json.loads(send(host, "GET", media, headers=auth)[2])["generation"] == before["generation"]
+            assert send(host, "GET", media + "?alt=media", headers=auth)[2] == b"".join(p[2] for p in parts)
+        request("GET", query, expected=404, code="NoSuchUpload")
+        put(number, b"late", expected=404, code="NoSuchUpload")
+        assert not listed()
+        return 200
+
+    differences = {}
+    for profile in ("strict", "emulator"):
+        rows = [row for row in cases if row[-1] == profile]
+        settings = config if profile == "strict" else {"daemon": config["daemon"]}
+        expected = observe(rust, True, profile, rows, lambda *args: run(*args, reference=True), settings)
+        actual = observe(native, False, profile, rows, run, settings)
+        assert len(rows) == len(expected) == len(actual)
+        for row, left, right in zip(rows, expected, actual):
+            if left != right:
+                differences["/".join(row)] = [left, right]
+    known = json.loads(Path(__file__).with_name("storage_xml_mpu_known.json").read_text())
+    assert known["reason"].strip() and known["differences"] == differences, differences
+    print(f"storage_xml_mpu: {len(cases)} lifecycle cases, {len(differences)} known initiation differences")
+
+
 def multipart_cases(native, rust):
     table = Path(__file__).resolve().parents[2] / "verification/pict/xml-refusal.tsv"
     with table.open() as stream:
@@ -238,9 +414,6 @@ def multipart_cases(native, rust):
         if headers.get("content-type", "").startswith("application/xml"):
             xml = ET.fromstring(body)
             code = xml.findtext("Code")
-            if code == "NotImplemented":
-                assert xml.tag == "Error" and xml.findtext("Message") == (
-                    "A header or query you provided requested a function that is not implemented.")
         read, _, data = send(host, "GET", f"/storage/v1/b/{BUCKET}/o/{name}?alt=media", headers=auth)
         assert read == 404 or (read == 200 and data in (b"original", b"part"))
         return [status, code, "absent" if read == 404 else data.decode()]
@@ -250,7 +423,8 @@ def multipart_cases(native, rust):
     differences = {}
     assert len(cases) == len(expected) == len(actual) == 16
     for case, left, right in zip(cases, expected, actual):
-        assert right == [400, "NotImplemented", "absent" if case[1] == "absent" else "original"], (case, right)
+        status, code = (200, None) if case[0] == "initiate" else (404, "NoSuchUpload")
+        assert right == [status, code, "absent" if case[1] == "absent" else "original"], (case, right)
         if left != right:
             differences["/".join(case)] = left
     known = json.loads(Path(__file__).with_name("storage_xml_refusal_known.json").read_text())

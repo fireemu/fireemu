@@ -1,5 +1,5 @@
 {
-  "reason": "The reference routes multipart requests as ordinary object operations or falls through to a generic refusal. The XML API lists NotImplemented under 400 for unsupported queries.",
+  "reason": "The reference routes multipart requests as ordinary object operations or falls through to a generic refusal. Cloud Storage creates an upload for POST ?uploads and returns NoSuchUpload for operations on an unknown ID. Neither changes the live object.",
   "reference": {
     "put/absent/plain": [
       200,

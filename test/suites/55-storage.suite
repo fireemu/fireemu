@@ -15,3 +15,5 @@ test_storage_gcs_media_content_type
 test_storage_port_live_listener
 test_storage_port_chunked_uploads
 test_storage_port_set_rules_body_cap
+test_storage_mpu_boundaries
+test_storage_mpu_lifecycle

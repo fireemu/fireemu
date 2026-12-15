@@ -653,6 +653,9 @@ schedule_tlc_violation AppCheckDebugManagement no_full_reservation CounterExact
 schedule_tlc_violation AppCheckDebugManagement rewind CounterExact
 
 # 再開可能アップロードのセッションの終端状態と応答（native/services/femu_storage.c）。拒否されたセッションを取り消せると状態が書き換わる。
+schedule_tlc StorageXmlMpu "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageXmlMpu stale CurrentParts
+schedule_tlc_violation StorageXmlMpu replay Once
 schedule_tlc StorageSessionLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageSessionLifecycle cancel_finished DeniedStays
 # 制御APIのリセットと復元（native/io/femu_server.c）。servicesを先に動かし、失敗したら何も変えない。サーバのストアを先に動かすと半端な状態が残る。

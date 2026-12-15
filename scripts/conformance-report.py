@@ -590,6 +590,9 @@ PARSERS = {
     "conformance_proto_diag": parse_conformance_proto_diag,
     "conformance_toml_spec": parse_conformance_toml_spec,
     "conformance_toml_library": parse_conformance_toml_library,
+    "storage_xml_mpu_sdk": _regex_parser(
+        r"storage-xml-mpu-sdk: (\d+) scenarios, (\d+) failures",
+        lambda m: int(m.group(1)), lambda m: int(m.group(2)), lambda m: 0),
     "conformance_sdk": parse_conformance_sdk,
 }
 
