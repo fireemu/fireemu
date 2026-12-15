@@ -508,6 +508,30 @@
       "parser": "scenarios_failures"
     },
     {
+      "target": "conformance-sdk",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firebase JS SDK interop (Firestore WebChannel/gRPC/Lite, RTDB WS/LP/SSE, Auth, Storage, Admin)",
+      "source_dirs": [
+        "native/services/",
+        "native/rtdb/",
+        "native/io/",
+        "native/wire/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "firebase 12.18.0 & firebase-admin 14.3.0 (Node + headless Chromium) against fireemu daemon & official fixtures",
+      "oracle_version": "firebase 12.18.0, firebase-admin 14.3.0, playwright 1.62.1, fireemu b36fa01dd",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE",
+        "FEMU_REFERENCE_REPO",
+        "node"
+      ],
+      "parser": "conformance_sdk"
+    },
+    {
       "target": "diff-pipeline-refusals",
       "tier": "reference",
       "aggregates": [

@@ -510,6 +510,10 @@ parse_conformance_proto_diag = _regex_parser(
 parse_conformance_toml_spec = _regex_parser(
     r"(\d+) valid, (\d+) invalid, (\d+) differences",
     lambda m: int(m.group(1)) + int(m.group(2)), lambda m: int(m.group(3)), lambda m: 0)
+parse_conformance_sdk = _regex_parser(
+    r"sdk-interop:\s+(\d+)\s+scenarios\s+\((\d+)\s+official-fixture checks\),\s+(\d+)\s+pinned differences,\s+(\d+)\s+failures",
+    lambda m: int(m.group(1)), lambda m: int(m.group(4)), lambda m: int(m.group(3)),
+    lambda m: f"{m.group(2)} official-fixture checks")
 
 
 def parse_conformance_toml_library(text: str):
@@ -559,6 +563,7 @@ PARSERS = {
     "conformance_proto_diag": parse_conformance_proto_diag,
     "conformance_toml_spec": parse_conformance_toml_spec,
     "conformance_toml_library": parse_conformance_toml_library,
+    "conformance_sdk": parse_conformance_sdk,
 }
 
 
