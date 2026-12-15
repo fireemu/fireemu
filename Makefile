@@ -737,6 +737,7 @@ build/conformance/google_json.so: native/json/femu_google_json.c native/json/fem
 	$(CC) $(CPPFLAGS) $(CFLAGS) -shared -fPIC $< -o $@
 
 .PHONY: conformance-google-json
+conformance: conformance-google-json
 conformance-google-json: build/conformance/google_json.so
 	CARGO_BUILD_JOBS=4 cargo build --locked --manifest-path tools/diff-oracle/Cargo.toml
 	python3 test/conformance/compare_google_json.py $< tools/diff-oracle/target/debug/femu-diff-oracle
