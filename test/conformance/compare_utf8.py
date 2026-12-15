@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Checks the UTF-8 primitives (femu_utf8_step, femu_utf8_validate, femu_utf8_utf16_units) against Python's strict
-UTF-8 decoder, which follows RFC 3629 (no overlong forms, no surrogates, nothing above U+10FFFF), through
-test/conformance/utf8_driver.c.
+UTF-8 decoder and Rust's std::str::from_utf8 (Utf8Error::valid_up_to and error_len), which follow RFC 3629 (no
+overlong forms, no surrogates, nothing above U+10FFFF), through test/conformance/utf8_driver.c and
+tools/conformance-oracle (`utf8` mode).
 
 - femu_utf8_step on every sequence of one to three bytes (2^24 + 2^16 + 2^8) and on every four-byte sequence whose
   first two bytes start a four-byte form or come right after one (leads F0-F7), with the last two bytes covering every
   continuation boundary (0x7F, 0x80, 0xBF, 0xC0) and samples.
-- femu_utf8_validate and the UTF-16 length on Markus Kuhn's UTF-8 decoder stress test sequences and on seeded random
-  strings built from valid scalars, broken sequences and plain bytes.
+- femu_utf8_validate, femu_utf8_utf16_units, error offset (valid_up_to) and maximal ill-formed subpart / truncation
+  (error_len) on Markus Kuhn's UTF-8 decoder stress test sequences, boundary-offset truncated/malformed sequences, and
+  seeded random strings built from valid scalars, broken sequences and plain bytes.
 
 usage: compare_utf8.py [--random N] [--seed S]
 """
@@ -20,6 +22,7 @@ import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DRIVER = os.path.join(ROOT, "build", "conformance", "utf8_driver")
+ORACLE = os.path.join(ROOT, "tools", "conformance-oracle", "target", "release", "conformance-oracle")
 
 
 def expected_step(b):
@@ -41,8 +44,8 @@ def expected_validate(b):
     return f"1 {len(s.encode('utf-16-le')) // 2}"
 
 
-def run(lines):
-    p = subprocess.Popen([DRIVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1 << 20)
+def run(cmd, lines):
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1 << 20)
 
     def feed():
         for l in lines:
@@ -53,7 +56,7 @@ def run(lines):
     out = p.stdout.read().splitlines()
     t.join()
     if p.wait():
-        raise SystemExit(f"UTF-8 driver exited with {p.returncode}")
+        raise SystemExit(f"{cmd[0]} exited with {p.returncode}")
     return out
 
 
@@ -101,6 +104,19 @@ def random_strings(rng, n):
             yield b"".join(rng.choice(pieces) for _ in range(rng.randrange(0, 30)))
 
 
+def boundary_errors():
+    """Valid prefixes crossing the 16-byte SIMD boundary followed by truncated or invalid sequences."""
+    prefixes = [b"", b"a", b"a" * 15, b"a" * 16, b"a" * 17, b"\xc3\xa9" * 8 + b"x"]
+    tails = [
+        b"\xc2", b"\xdf", b"\xe0", b"\xe0\xa0", b"\xed", b"\xed\x9f", b"\xef", b"\xef\xbf",
+        b"\xf0", b"\xf0\x90", b"\xf0\x90\x80", b"\xf4", b"\xf4\x8f", b"\xf4\x8f\xbf",
+        b"\x80", b"\xc0\x80", b"\xc1\xbf", b"\xe0\x80\x80", b"\xe0\x9f\xbf", b"\xed\xa0\x80",
+        b"\xf0\x80\x80\x80", b"\xf0\x8f\xbf\xbf", b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80",
+        b"\xe0\xa0x", b"\xf0\x90x", b"\xf0\x90\x80x", b"\xf4\x8f\xbfx", b"\xc2x",
+    ]
+    return [p + t for p in prefixes for t in tails]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--random", type=int, default=100000)
@@ -108,22 +124,36 @@ def main():
     args = ap.parse_args()
     rng = random.Random(args.seed)
     steps = list(step_inputs(rng))
-    got = run(f"s {b.hex()}\n" for b in steps)
+    got = run([DRIVER], (f"s {b.hex()}\n" for b in steps))
     if len(got) != len(steps):
         raise SystemExit(f"UTF-8 steps: expected {len(steps)} results, got {len(got)}")
     bad = [(b, g) for b, g in zip(steps, got) if int(g) != expected_step(b)]
     for b, g in bad[:10]:
         print(f"FAIL step {b.hex()}: server {g} / Python {expected_step(b)}")
-    strings = KUHN + list(random_strings(rng, args.random))
-    got = run(f"v {s.hex() or '-'}\n" for s in strings)
+    strings = KUHN + boundary_errors() + list(random_strings(rng, args.random))
+    v_lines = [f"v {s.hex() or '-'}\n" for s in strings]
+    got = run([DRIVER], v_lines)
     if len(got) != len(strings):
         raise SystemExit(f"UTF-8 strings: expected {len(strings)} results, got {len(got)}")
-    bad_v = [(s, g) for s, g in zip(strings, got) if g != expected_validate(s)]
-    for s, g in bad_v[:10]:
-        print(f"FAIL validate {s.hex()}: server {g} / Python {expected_validate(s)}")
-    failures = len(bad) + len(bad_v)
-    print(f"utf-8: {len(steps)} sequences stepped, {len(strings)} strings validated and measured in UTF-16; "
-          f"{failures} failures")
+    rust = run([ORACLE, "utf8"], v_lines)
+    if len(rust) != len(strings):
+        raise SystemExit(f"UTF-8 Rust oracle: expected {len(strings)} results, got {len(rust)}")
+    bad_py = []
+    bad_rust = []
+    for s, g, r in zip(strings, got, rust):
+        py_want = expected_validate(s)
+        g_py = g if g.startswith("1 ") else "0"
+        if g_py != py_want:
+            bad_py.append((s, g, py_want))
+        if g != r:
+            bad_rust.append((s, g, r))
+    for s, g, w in bad_py[:10]:
+        print(f"FAIL validate (Python) {s.hex()}: server {g} / Python {w}")
+    for s, g, r in bad_rust[:10]:
+        print(f"FAIL validate (Rust Utf8Error) {s.hex()}: server {g} / Rust {r}")
+    failures = len(bad) + len(bad_py) + len(bad_rust)
+    print(f"utf-8: {len(steps)} sequences stepped, {len(strings)} strings validated and measured in UTF-16 "
+          f"(Python strict + Rust Utf8Error valid_up_to/error_len); {failures} failures")
     return 1 if failures else 0
 
 

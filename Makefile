@@ -289,8 +289,8 @@ conformance-ws: build/conformance/ws_driver conformance-oracle
 conformance-re2: build/conformance/re2_driver conformance-oracle
 	python3 -B test/conformance/compare_re2.py --exhaustive $(or $(RE2_EXHAUSTIVE),3000)
 
-# UTF-8 primitives against Python's strict decoder: every sequence of up to three bytes and the four-byte forms.
-conformance-utf8: build/conformance/utf8_driver
+# UTF-8 primitives against Python's strict decoder and Rust's std::str::from_utf8 (Utf8Error valid_up_to/error_len).
+conformance-utf8: build/conformance/utf8_driver conformance-oracle
 	python3 -B test/conformance/compare_utf8.py --random $(or $(UTF8_RANDOM),100000)
 
 # RFC 3339 timestamps, Cloud Storage matchGlob patterns and Storage XML error text against the reference's modules
@@ -815,9 +815,12 @@ check-toml-values:
 	pict-check verification/pict/toml-values.pict verification/pict/toml-values.seed.tsv build/conformance/toml-values.tsv
 	diff -u verification/pict/toml-values.tsv build/conformance/toml-values.tsv
 
-.PHONY: conformance-cel-programs conformance-oracle-sources
+.PHONY: conformance-cel-programs conformance-oracle-sources conformance-oracle-deps
 conformance-oracle-sources:
 	python3 -B test/conformance/check_oracle_sources.py
+
+conformance-oracle-deps:
+	python3 -B test/conformance/check_oracle_deps.py
 
 build/conformance/cel_program_driver: test/conformance/cel_program_driver.c $(filter-out $(OBJ_ROOT)/cli/tools/%,$(CLI_OBJS))
 	mkdir -p build/conformance
@@ -829,7 +832,7 @@ conformance-cel-programs: build/conformance/cel_program_driver
 	cargo build --release --manifest-path tools/diff-oracle/Cargo.toml
 	python3 test/conformance/compare_cel_programs.py $< tools/diff-oracle/target/release/femu-diff-oracle
 
-conformance: conformance-oracle-sources conformance-cel-programs
+conformance: conformance-oracle-sources conformance-oracle-deps conformance-cel-programs
 
 .PHONY: conformance-proto-diag
 PROTO_DIAG_PY = uv run --with protobuf==7.37.0 --with hpack==4.2.0 python -B test/conformance/proto_diag.py
@@ -869,10 +872,17 @@ conformance-grpc-diag: build/conformance/grpc_diag_driver
 # - `conformance-all`: umbrella target covering every conformance and differential tier.
 # - `conformance-report`: checks test/conformance/report_manifest.json completeness against Makefile, runs
 #   eligible targets, and writes build/conformance-report.{md,json}.
+.PHONY: conformance-re2-exhaustive conformance-ws-autobahn
+conformance-re2-exhaustive: build/conformance/re2_driver conformance-oracle
+	python3 -B test/conformance/compare_re2.py --exhaustive all
+
+conformance-ws-autobahn:
+	sh scripts/conformance-ws-autobahn.sh
+
 .PHONY: conformance-reference conformance-slow conformance-all conformance-report verify-all-conformance verify-all-full
 conformance: diff-pipeline-double
 conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0794 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
-conformance-slow: conformance-h2spec diff-test-public-rest
+conformance-slow: conformance-h2spec conformance-ws-autobahn conformance-re2-exhaustive diff-test-public-rest
 conformance-all: conformance conformance-reference conformance-slow
 
 conformance-report:
