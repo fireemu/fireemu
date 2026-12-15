@@ -11,7 +11,7 @@
     },
     "conformance-slow": {
       "kind": "aggregate",
-      "reason": "Aggregate target for slow or VM-isolated suites (conformance-h2spec, diff-test-public-rest)."
+      "reason": "Aggregate target for slow or VM-isolated suites (conformance-h2spec, conformance-ws-autobahn, conformance-re2-exhaustive, diff-test-public-rest)."
     },
     "conformance-all": {
       "kind": "aggregate",
@@ -285,8 +285,8 @@
         "native/base/"
       ],
       "oracle_kind": "spec+library",
-      "oracle_name": "RFC 3629, Markus Kuhn corpus & Python strict UTF-8 decoder",
-      "oracle_version": "RFC 3629, CPython",
+      "oracle_name": "RFC 3629, Markus Kuhn corpus, Python strict UTF-8 decoder & Rust std::str::Utf8Error",
+      "oracle_version": "RFC 3629, CPython, rustc std",
       "requires": [],
       "parser": "conformance_utf8"
     },
@@ -772,6 +772,62 @@
       "oracle_version": "fireemu b36fa01dd",
       "requires": [],
       "parser": "conformance_oracle_sources"
+    },
+    {
+      "target": "conformance-oracle-deps",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Oracle Cargo.lock version alignment",
+      "source_dirs": [
+        "tools/diff-oracle/",
+        "tools/conformance-oracle/",
+        "tools/grpc-oracle/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "reference Cargo.lock protocol/parser crate pins",
+      "oracle_version": "fireemu b36fa01dd",
+      "requires": [],
+      "parser": "conformance_oracle_deps"
+    },
+    {
+      "target": "conformance-re2-exhaustive",
+      "tier": "slow",
+      "aggregates": [
+        "conformance-slow",
+        "conformance-all"
+      ],
+      "component": "Security Rules regex (full RE2 exhaustive)",
+      "source_dirs": [
+        "native/re2/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "Go/RE2 full re2-exhaustive.txt.bz2 (106,880 patterns) & fireemu-core-rules regex",
+      "oracle_version": "Go regexp/testdata, Unicode 18.0.0, fireemu 0.79.4",
+      "requires": [],
+      "parser": "conformance_re2"
+    },
+    {
+      "target": "conformance-ws-autobahn",
+      "tier": "slow",
+      "aggregates": [
+        "conformance-slow",
+        "conformance-all"
+      ],
+      "component": "WebSocket server compliance (Autobahn TestSuite VM)",
+      "source_dirs": [
+        "native/wire/"
+      ],
+      "oracle_kind": "spec",
+      "oracle_name": "Autobahn TestSuite (RFC 6455 sections 1-7, 9-10) in disposable VM",
+      "oracle_version": "crossbario/autobahn-testsuite 25.10.1",
+      "requires": [
+        "zig",
+        "sbx"
+      ],
+      "parser": "conformance_ws_autobahn"
     }
   ]
 }

@@ -21,13 +21,14 @@ mod regex_ref;
 mod ws_ref;
 mod toml_config;
 mod unicode_tables;
+mod utf8_ref;
 
 use std::io::{BufRead, Write};
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(mode) = args.next() else {
-        eprintln!("usage: conformance-oracle <toml|hpack|json|diagnostics|f64|ws|regex|regex-classes|time|glob|jwt|disposition|origin|urls|unicode-tables> [FILE...]");
+        eprintln!("usage: conformance-oracle <toml|hpack|json|diagnostics|f64|ws|regex|regex-classes|time|glob|jwt|disposition|origin|urls|unicode-tables|utf8> [FILE...]");
         std::process::exit(2);
     };
     if mode == "toml-diag" { #[path = "toml_diag.rs"] mod toml_diag; return toml_diag::run().expect("invalid TOML diagnostic stream"); }
@@ -41,6 +42,10 @@ fn main() {
     }
     if mode == "unicode-tables" {
         unicode_tables::print();
+        return;
+    }
+    if mode == "utf8" {
+        utf8_ref::run();
         return;
     }
     let mut files: Vec<String> = args.collect();

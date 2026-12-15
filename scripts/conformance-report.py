@@ -252,13 +252,15 @@ def parse_conformance_json_esf(text: str):
 
 def parse_conformance_ws(text: str):
     m = re.search(
-        r"websocket:\s+(\d+)\s+RFC 6455 cases.*?,\s+(\d+)\s+mutants,\s+(?:\d+\s+PICT traces,\s+)?(\d+)\s+handshake keys;\s+(\d+)\s+failures",
+        r"websocket:\s+(\d+)\s+RFC 6455 cases.*?,\s+(\d+)\s+mutants,(?:\s+(\d+)\s+PICT traces,)?\s+(\d+)\s+handshake keys;\s+(\d+)\s+failures",
         text,
     )
     if not m:
         return None, None, None, ""
-    total = int(m.group(1)) + int(m.group(2)) + int(m.group(3))
-    return total, int(m.group(4)), 0, f"{m.group(1)} RFC + {m.group(2)} mutants + {m.group(3)} keys"
+    pict = int(m.group(3)) if m.group(3) else 0
+    total = int(m.group(1)) + int(m.group(2)) + pict + int(m.group(4))
+    pict_part = f" + {pict} PICT" if pict else ""
+    return total, int(m.group(5)), 0, f"{m.group(1)} RFC + {m.group(2)} mutants{pict_part} + {m.group(4)} keys"
 
 
 def parse_conformance_re2(text: str):
@@ -276,7 +278,7 @@ def parse_conformance_re2(text: str):
 
 def parse_conformance_utf8(text: str):
     m = re.search(
-        r"utf-8:\s+(\d+)\s+sequences stepped,\s+(\d+)\s+strings validated and measured in UTF-16;\s+(\d+)\s+failures",
+        r"utf-8:\s+(\d+)\s+sequences stepped,\s+(\d+)\s+strings validated and measured in UTF-16(?:\s*\([^)]*\))?;\s+(\d+)\s+failures",
         text,
     )
     if not m:
@@ -503,6 +505,14 @@ parse_conformance_oracle_sources = _regex_parser(
     r"(\d+) source files and (\d+) oracle excerpts checked, (\d+) changes",
     lambda m: int(m.group(1)) + int(m.group(2)), lambda m: int(m.group(3)), lambda m: 0,
     lambda m: f"{m.group(1)} files, {m.group(2)} excerpts")
+parse_conformance_oracle_deps = _regex_parser(
+    r"oracle-deps:\s+(\d+)\s+crate pins checked across\s+(\d+)\s+lockfiles,\s+(\d+)\s+mismatches",
+    lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: 0,
+    lambda m: f"{m.group(2)} lockfiles")
+parse_conformance_ws_autobahn = _regex_parser(
+    r"ws-autobahn:\s+(\d+)\s+cases,\s+(\d+)\s+OK,\s+(\d+)\s+NON-STRICT\s+\((\d+)\s+pinned\),\s+(\d+)\s+INFORMATIONAL,\s+(\d+)\s+FAILED\s+\((\d+)\s+total pinned\),\s+(\d+)\s+problems",
+    lambda m: int(m.group(1)), lambda m: int(m.group(8)), lambda m: int(m.group(7)),
+    lambda m: f"{m.group(2)} OK, {m.group(3)} NON-STRICT, {m.group(5)} INFORMATIONAL")
 parse_conformance_proto_diag = _regex_parser(
     r"(\d+) cases, (\d+) invalid strings, (\d+) differences",
     lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: 0,
@@ -559,6 +569,8 @@ PARSERS = {
     "conformance_cel_programs": parse_conformance_cel_programs,
     "conformance_grpc_diag": parse_conformance_grpc_diag,
     "conformance_oracle_sources": parse_conformance_oracle_sources,
+    "conformance_oracle_deps": parse_conformance_oracle_deps,
+    "conformance_ws_autobahn": parse_conformance_ws_autobahn,
     "conformance_proto_diag": parse_conformance_proto_diag,
     "conformance_toml_spec": parse_conformance_toml_spec,
     "conformance_toml_library": parse_conformance_toml_library,

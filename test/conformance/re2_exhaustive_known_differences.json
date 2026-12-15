@@ -1,0 +1,1064 @@
+{
+ "why": {
+  "greedy-over-lazy-pike-vm": "Unbounded greedy quantifier (*, +, {0,}, {1,}, {2,}) wrapping a lazy star (?:X*?): full matches agree, but native/re2/femu_re2.c (Pike VM) yields 1-character partial matches while Rust core_regex.rs yields the full greedy run. Tracked in docs.local/issues/open/2026-12-15-re2-exhaustive-greedy-over-lazy.md.",
+  "empty-alternative-star": "RE2 (and Perl) stop or prefer the empty first alternative (including zero-width assertions like \\A, ^, $, \\b, \\B) under *, +, ?, or {m,n}, whereas Rust core_regex.rs and C femu_re2.c prefer the longer non-empty match; only partial-match positions differ, not full matches.",
+  "greedy-over-lazy-partial": "Greedy outer quantifier wrapping a lazy inner quantifier (*?, ??): RE2 prefers the empty (0, 0) match, whereas both Rust core_regex.rs and C femu_re2.c match non-empty (0, 1); full matches agree.",
+  "word-boundary-inside-utf8": "RE2's byte-oriented NFA matches \\B inside a multi-byte UTF-8 sequence (e.g. between bytes 0xc2 and 0x80 of U+0080 in a\\u0080b); both Rust core_regex.rs and C femu_re2.c match only on Unicode scalar boundaries."
+ },
+ "reference_differences": {
+  "(?:(?:(a)*?)*)": {
+   "count": 217,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:(a)*?)+)": {
+   "count": 217,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:(a)*?){0,})": {
+   "count": 217,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:(a)*?){1,})": {
+   "count": 217,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:(a)*?){2,})": {
+   "count": 217,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:.*?)*)": {
+   "count": 163,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:.*?)+)": {
+   "count": 163,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:.*?){0,})": {
+   "count": 163,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:.*?){1,})": {
+   "count": 163,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:.*?){2,})": {
+   "count": 163,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:a*?)*)": {
+   "count": 330,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:a*?)+)": {
+   "count": 330,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:a*?){0,})": {
+   "count": 330,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:a*?){1,})": {
+   "count": 330,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:a*?){2,})": {
+   "count": 330,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:b*?)*)": {
+   "count": 242,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:b*?)+)": {
+   "count": 242,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:b*?){0,})": {
+   "count": 242,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:b*?){1,})": {
+   "count": 242,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "(?:(?:b*?){2,})": {
+   "count": 242,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:(a)*?)*))": {
+   "count": 112,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:(a)*?)+))": {
+   "count": 112,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:(a)*?){0,}))": {
+   "count": 112,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:(a)*?){1,}))": {
+   "count": 112,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:(a)*?){2,}))": {
+   "count": 112,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:.*?)*))": {
+   "count": 163,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:.*?)+))": {
+   "count": 163,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:.*?){0,}))": {
+   "count": 163,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:.*?){1,}))": {
+   "count": 163,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:.*?){2,}))": {
+   "count": 163,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:a*?)*))": {
+   "count": 182,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:a*?)+))": {
+   "count": 182,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:a*?){0,}))": {
+   "count": 182,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:a*?){1,}))": {
+   "count": 182,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:a*?){2,}))": {
+   "count": 182,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:b*?)*))": {
+   "count": 94,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:b*?)+))": {
+   "count": 94,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:b*?){0,}))": {
+   "count": 94,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:b*?){1,}))": {
+   "count": 94,
+   "why": "greedy-over-lazy-pike-vm"
+  },
+  "^(?:(?:(?:b*?){2,}))": {
+   "count": 94,
+   "why": "greedy-over-lazy-pike-vm"
+  }
+ },
+ "re2_differences": {
+  "(?:(?:(?:)|a)*)": {
+   "count": 31,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:)|a)+)": {
+   "count": 31,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:)|a)?)": {
+   "count": 31,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:\\A)|.)*)": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:\\A)|.)+)": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:\\A)|.)?)": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:\\A)|\\n)*)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:\\A)|\\n)+)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:\\A)|\\n)?)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:\\A)|a)*)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:\\A)|a)+)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:\\A)|a)?)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:^)|.)*)": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:^)|.)+)": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:^)|.)?)": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:^)|\\n)*)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:^)|\\n)+)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:^)|\\n)?)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:^)|a)*)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:^)|a)+)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(?:^)|a)?)": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "(?:(?:(a)*?)*)": {
+   "count": 34,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)*?)+)": {
+   "count": 34,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)*?)?)": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)*?){0,1})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)*?){0,2})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)*?){0,})": {
+   "count": 34,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)*?){1,2})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)*?){1,})": {
+   "count": 34,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)*?){2,})": {
+   "count": 34,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)*?){3,4})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)*?){4,5})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)??)*)": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)??)+)": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)??)?)": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)??){0,1})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)??){0,2})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)??){0,})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)??){1,2})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)??){1,})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)??){2,})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)??){3,4})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:(a)??){4,5})": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.*?)*)": {
+   "count": 3,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.*?)+)": {
+   "count": 3,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.*?)?)": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.*?){0,1})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.*?){0,2})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.*?){0,})": {
+   "count": 3,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.*?){1,2})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.*?){1,})": {
+   "count": 3,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.*?){2,})": {
+   "count": 3,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.*?){3,4})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.*?){4,5})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.??)*)": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.??)+)": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.??)?)": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.??){0,1})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.??){0,2})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.??){0,})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.??){1,2})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.??){1,})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.??){2,})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.??){3,4})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:.??){4,5})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a*?)*)": {
+   "count": 55,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a*?)+)": {
+   "count": 55,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a*?)?)": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a*?){0,1})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a*?){0,2})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a*?){0,})": {
+   "count": 55,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a*?){1,2})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a*?){1,})": {
+   "count": 55,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a*?){2,})": {
+   "count": 55,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a*?){3,4})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a*?){4,5})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a??)*)": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a??)+)": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a??)?)": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a??){0,1})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a??){0,2})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a??){0,})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a??){1,2})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a??){1,})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a??){2,})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a??){3,4})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:a??){4,5})": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b*?)*)": {
+   "count": 53,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b*?)+)": {
+   "count": 53,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b*?)?)": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b*?){0,1})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b*?){0,2})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b*?){0,})": {
+   "count": 53,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b*?){1,2})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b*?){1,})": {
+   "count": 53,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b*?){2,})": {
+   "count": 53,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b*?){3,4})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b*?){4,5})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b??)*)": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b??)+)": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b??)?)": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b??){0,1})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b??){0,2})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b??){0,})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b??){1,2})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b??){1,})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b??){2,})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b??){3,4})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:(?:b??){4,5})": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "(?:|a)*": {
+   "count": 1,
+   "why": "empty-alternative-star"
+  },
+  "(?:|a)+": {
+   "count": 1,
+   "why": "empty-alternative-star"
+  },
+  "\\B": {
+   "count": 337,
+   "why": "word-boundary-inside-utf8"
+  },
+  "^(?:(?:(?:(?:)|a)*))": {
+   "count": 31,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:)|a)+))": {
+   "count": 31,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:)|a)?))": {
+   "count": 31,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:\\A)|.)*))": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:\\A)|.)+))": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:\\A)|.)?))": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:\\A)|\\n)*))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:\\A)|\\n)+))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:\\A)|\\n)?))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:\\A)|a)*))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:\\A)|a)+))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:\\A)|a)?))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:^)|.)*))": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:^)|.)+))": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:^)|.)?))": {
+   "count": 80,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:^)|\\n)*))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:^)|\\n)+))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:^)|\\n)?))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:^)|a)*))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:^)|a)+))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(?:^)|a)?))": {
+   "count": 40,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:(?:(a)*?)*))": {
+   "count": 65,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)*?)+))": {
+   "count": 65,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)*?)?))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)*?){0,1}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)*?){0,2}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)*?){0,}))": {
+   "count": 65,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)*?){1,2}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)*?){1,}))": {
+   "count": 65,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)*?){2,}))": {
+   "count": 65,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)*?){3,4}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)*?){4,5}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)??)*))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)??)+))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)??)?))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)??){0,1}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)??){0,2}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)??){0,}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)??){1,2}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)??){1,}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)??){2,}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)??){3,4}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:(a)??){4,5}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.*?)*))": {
+   "count": 3,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.*?)+))": {
+   "count": 3,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.*?)?))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.*?){0,1}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.*?){0,2}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.*?){0,}))": {
+   "count": 3,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.*?){1,2}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.*?){1,}))": {
+   "count": 3,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.*?){2,}))": {
+   "count": 3,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.*?){3,4}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.*?){4,5}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.??)*))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.??)+))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.??)?))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.??){0,1}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.??){0,2}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.??){0,}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.??){1,2}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.??){1,}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.??){2,}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.??){3,4}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:.??){4,5}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a*?)*))": {
+   "count": 98,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a*?)+))": {
+   "count": 98,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a*?)?))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a*?){0,1}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a*?){0,2}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a*?){0,}))": {
+   "count": 98,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a*?){1,2}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a*?){1,}))": {
+   "count": 98,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a*?){2,}))": {
+   "count": 98,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a*?){3,4}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a*?){4,5}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a??)*))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a??)+))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a??)?))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a??){0,1}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a??){0,2}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a??){0,}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a??){1,2}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a??){1,}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a??){2,}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a??){3,4}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:a??){4,5}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b*?)*))": {
+   "count": 96,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b*?)+))": {
+   "count": 96,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b*?)?))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b*?){0,1}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b*?){0,2}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b*?){0,}))": {
+   "count": 96,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b*?){1,2}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b*?){1,}))": {
+   "count": 96,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b*?){2,}))": {
+   "count": 96,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b*?){3,4}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b*?){4,5}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b??)*))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b??)+))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b??)?))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b??){0,1}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b??){0,2}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b??){0,}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b??){1,2}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b??){1,}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b??){2,}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b??){3,4}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:(?:b??){4,5}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial"
+  },
+  "^(?:(?:|a)*)": {
+   "count": 1,
+   "why": "empty-alternative-star"
+  },
+  "^(?:(?:|a)+)": {
+   "count": 1,
+   "why": "empty-alternative-star"
+  }
+ }
+}
