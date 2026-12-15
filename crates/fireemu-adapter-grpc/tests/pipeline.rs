@@ -128,3 +128,134 @@ fn union_limits_apply_to_each_child_in_stage_order() {
         vec![9, 9]
     );
 }
+
+fn state_with_policy(policy: IndexValidationPolicy) -> RestState {
+    let clock = Arc::new(Mutex::new(VirtualClock::new(LogicalInstant::from_nanos(
+        1_700_000_000_000_000_000,
+    ))));
+    let gateway = Gateway {
+        enforce_limits: false,
+        ctx: PlanningContext {
+            edition: FirestoreEdition::Enterprise,
+            api_mode: FirestoreApiMode::Native,
+            policy,
+        },
+        indexes: IndexSet::default(),
+    };
+    RestState {
+        local: Arc::new(LocalBackend::new(gateway.clone(), clock, 7)),
+        gateway: Arc::new(gateway),
+        rules: None,
+        app_check: None,
+        control_token: None,
+    }
+}
+
+/// Production-observed `sample` refusals and full-width `trim` in both emulator and strict
+/// profiles (FS-PIPELINE-OBS-20261215).
+#[test]
+fn sample_refusals_and_fullwidth_trim_match_production_in_both_profiles() {
+    for policy in [
+        IndexValidationPolicy::Emulator,
+        IndexValidationPolicy::Production,
+    ] {
+        let s = state_with_policy(policy);
+        assert_eq!(
+            call(
+                &s,
+                "PATCH",
+                &format!("{DOCS}/probes/d1"),
+                &json!({"fields": {"x": {"integerValue": "1"}}})
+            )
+            .0,
+            200
+        );
+        let path = format!("{DOCS}:executePipeline");
+
+        let sample_cases = [
+            (
+                json!({"doubleValue": -0.1}),
+                json!({"stringValue": "percent"}),
+                "The 'size' parameter must be between 0.0 and 1.0.",
+            ),
+            (
+                json!({"doubleValue": 1.5}),
+                json!({"stringValue": "percent"}),
+                "The 'size' parameter must be between 0.0 and 1.0.",
+            ),
+            (
+                json!({"doubleValue": "NaN"}),
+                json!({"stringValue": "percent"}),
+                "The 'size' parameter must be between 0.0 and 1.0.",
+            ),
+            (
+                json!({"integerValue": "-1"}),
+                json!({"stringValue": "documents"}),
+                "The 'size' parameter must be non-negative.",
+            ),
+            (
+                json!({"doubleValue": 1.5}),
+                json!({"stringValue": "documents"}),
+                "Expected size to be INTEGER_VALUE, but was DOUBLE_VALUE.",
+            ),
+            (
+                json!({"stringValue": "5"}),
+                json!({"stringValue": "documents"}),
+                "Expected size to be INTEGER_VALUE, but was STRING_VALUE.",
+            ),
+            (
+                json!({"stringValue": "0.5"}),
+                json!({"stringValue": "percent"}),
+                "Expected value to be numeric for size, but received STRING_VALUE instead.",
+            ),
+            (
+                json!({"integerValue": "1"}),
+                json!({"stringValue": "bogus_mode"}),
+                "Unsupported Sample Mode: bogus_mode",
+            ),
+            (
+                json!({"integerValue": "1"}),
+                json!({"integerValue": "1"}),
+                "Expected SampleMode to be STRING_VALUE, but was INTEGER_VALUE.",
+            ),
+        ];
+        for (size, mode, expected_msg) in sample_cases {
+            let body = json!({
+                "structuredPipeline": {
+                    "pipeline": {
+                        "stages": [
+                            {"name": "collection", "args": [{"referenceValue": "/probes"}]},
+                            {"name": "sample", "args": [size, mode]},
+                        ]
+                    }
+                }
+            });
+            let (status, resp_body) = call(&s, "POST", &path, &body);
+            assert_eq!(status, 400, "policy={policy:?}: {resp_body}");
+            assert_eq!(
+                resp_body[0]["error"]["message"], expected_msg,
+                "policy={policy:?}: {resp_body}"
+            );
+        }
+
+        // Full-width space trim in both profiles.
+        let trim_body = json!({
+            "structuredPipeline": {
+                "pipeline": {
+                    "stages": [
+                        {"name": "documents", "args": [{"referenceValue": "/probes/d1"}]},
+                        {"name": "select", "args": [{"mapValue": {"fields": {
+                            "out": {"functionValue": {"name": "trim", "args": [{"stringValue": "\u{3000}abc\u{3000}"}]}}
+                        }}}]}
+                    ]
+                }
+            }
+        });
+        let (status, resp_body) = call(&s, "POST", &path, &trim_body);
+        assert_eq!(status, 200, "policy={policy:?}: {resp_body}");
+        assert_eq!(
+            resp_body[0]["results"][0]["fields"]["out"]["stringValue"],
+            "abc"
+        );
+    }
+}

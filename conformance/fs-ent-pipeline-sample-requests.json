@@ -1,0 +1,165 @@
+{
+  "generator": "docs.local/runs/fs-pipeline-obs-20261215/observe_pipeline.py",
+  "programs": [
+    {
+      "id": "fs-ent-pipeline-sample/probes/sample",
+      "seed": [],
+      "steps": [
+        {
+          "id": "sample-pct-neg-0.1",
+          "rpc": "executePipeline",
+          "body": {
+            "structuredPipeline": {
+              "pipeline": {
+                "stages": [
+                  { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
+                  { "name": "sample", "args": [{ "doubleValue": -0.1 }, { "stringValue": "percent" }] }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "sample-pct-1.5",
+          "rpc": "executePipeline",
+          "body": {
+            "structuredPipeline": {
+              "pipeline": {
+                "stages": [
+                  { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
+                  { "name": "sample", "args": [{ "doubleValue": 1.5 }, { "stringValue": "percent" }] }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "sample-pct-int-2",
+          "rpc": "executePipeline",
+          "body": {
+            "structuredPipeline": {
+              "pipeline": {
+                "stages": [
+                  { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
+                  { "name": "sample", "args": [{ "integerValue": "2" }, { "stringValue": "percent" }] }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "sample-pct-int-neg-1",
+          "rpc": "executePipeline",
+          "body": {
+            "structuredPipeline": {
+              "pipeline": {
+                "stages": [
+                  { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
+                  { "name": "sample", "args": [{ "integerValue": "-1" }, { "stringValue": "percent" }] }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "sample-pct-nan",
+          "rpc": "executePipeline",
+          "body": {
+            "structuredPipeline": {
+              "pipeline": {
+                "stages": [
+                  { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
+                  { "name": "sample", "args": [{ "doubleValue": "NaN" }, { "stringValue": "percent" }] }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "sample-docs-neg-1",
+          "rpc": "executePipeline",
+          "body": {
+            "structuredPipeline": {
+              "pipeline": {
+                "stages": [
+                  { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
+                  { "name": "sample", "args": [{ "integerValue": "-1" }, { "stringValue": "documents" }] }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "sample-docs-double-1.5",
+          "rpc": "executePipeline",
+          "body": {
+            "structuredPipeline": {
+              "pipeline": {
+                "stages": [
+                  { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
+                  { "name": "sample", "args": [{ "doubleValue": 1.5 }, { "stringValue": "documents" }] }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "sample-docs-str-5",
+          "rpc": "executePipeline",
+          "body": {
+            "structuredPipeline": {
+              "pipeline": {
+                "stages": [
+                  { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
+                  { "name": "sample", "args": [{ "stringValue": "5" }, { "stringValue": "documents" }] }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "sample-pct-str-0.5",
+          "rpc": "executePipeline",
+          "body": {
+            "structuredPipeline": {
+              "pipeline": {
+                "stages": [
+                  { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
+                  { "name": "sample", "args": [{ "stringValue": "0.5" }, { "stringValue": "percent" }] }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "sample-mode-invalid-str",
+          "rpc": "executePipeline",
+          "body": {
+            "structuredPipeline": {
+              "pipeline": {
+                "stages": [
+                  { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
+                  { "name": "sample", "args": [{ "integerValue": "1" }, { "stringValue": "invalid_mode" }] }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "id": "sample-mode-int",
+          "rpc": "executePipeline",
+          "body": {
+            "structuredPipeline": {
+              "pipeline": {
+                "stages": [
+                  { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
+                  { "name": "sample", "args": [{ "integerValue": "1" }, { "integerValue": "1" }] }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

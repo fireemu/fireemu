@@ -2279,7 +2279,9 @@ pub fn parse_text_index(
         Some(Value::String(_)) => LanguageOverridePolicy::Disabled,
         Some(_) => return Err("textLanguageOverrideFieldPath must be a string".to_owned()),
         None => match local.and_then(|l| l.get("languageOverride")) {
-            None => LanguageOverridePolicy::BackendDefaultUnresolved,
+            // Production defaults omitted textLanguageOverrideFieldPath to "language"
+            // (FS-PIPELINE-OBS-20261215).
+            None => LanguageOverridePolicy::ImplicitLanguageField,
             Some(Value::String(s)) if s == "implicit" => {
                 LanguageOverridePolicy::ImplicitLanguageField
             }

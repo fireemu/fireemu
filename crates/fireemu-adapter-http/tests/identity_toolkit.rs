@@ -18150,24 +18150,23 @@ fn malformed_admin_custom_attributes_diagnostics_are_bounded_and_do_not_echo_inp
     let key_65 = "k".repeat(65);
     let input_65 = format!("{{{key_65} value");
     let message_65 = diagnostic(&input_65);
-    assert_eq!(
-        message_65,
-        "INVALID_CLAIMS : customAttributes must be a JSON object"
+    assert!(
+        message_65.contains(&format!("path $.{key_65}")),
+        "{message_65}"
     );
     assert!(!message_65.contains(&input_65));
 
-    let at_scan_limit = format!("{{not json{}", " ".repeat(1_024 - 9));
-    let message_at_limit = diagnostic(&at_scan_limit);
+    // Production enforces AUTH-LIMIT-CUSTOM-CLAIMS-BYTES (1000 bytes) before JSON parsing
+    // (AUTH-CUSTOM-ATTRS-20261215).
+    let at_claims_limit = format!("{{not json{}", " ".repeat(1_000 - 9));
+    let message_at_limit = diagnostic(&at_claims_limit);
     assert!(message_at_limit.contains("Expected ':' at line 1 column 7 path $.not"));
     assert!(message_at_limit.len() <= 512);
 
-    let above_scan_limit = format!("{{not json{}", " ".repeat(1_025 - 9));
-    let message_above_limit = diagnostic(&above_scan_limit);
-    assert_eq!(
-        message_above_limit,
-        "INVALID_CLAIMS : customAttributes must be a JSON object"
-    );
-    assert!(!message_above_limit.contains(&above_scan_limit));
+    let above_claims_limit = format!("{{not json{}", " ".repeat(1_001 - 9));
+    let message_above_limit = diagnostic(&above_claims_limit);
+    assert_eq!(message_above_limit, "CLAIMS_TOO_LARGE");
+    assert!(!message_above_limit.contains(&above_claims_limit));
 
     let control_character = "{not \0json";
     let control_message = diagnostic(control_character);
@@ -25065,4 +25064,114 @@ fn a_valid_since_in_the_sign_in_second_records_the_same_second_notice() {
         assert_eq!(status, 200, "{body}");
         assert_eq!(seen.lock().unwrap().len(), expected, "validSince {seconds}");
     }
+}
+
+/// Custom attributes Gson parsing and diagnostics observed in production
+/// (AUTH-CUSTOM-ATTRS-20261215).
+#[test]
+fn custom_attributes_gson_acceptance_and_diagnostics_match_production() {
+    let s = strict_state();
+    let (status, _) = admin(
+        &s,
+        "POST",
+        &format!("{ADMIN}/accounts"),
+        &json!({"localId": "gson1", "email": "gson1@example.com", "password": "password123"}),
+    );
+    assert_eq!(status, 200);
+    let update = |attrs: &str| {
+        admin(
+            &s,
+            "POST",
+            &format!("{ADMIN}/accounts:update"),
+            &json!({"localId": "gson1", "customAttributes": attrs}),
+        )
+    };
+
+    // Lenient unquoted object keys accepted and readable back as valid JSON.
+    for (valid, expected_json) in [
+        ("{x:1}", json!({"x": 1})),
+        ("{x:1, y:\"ok\"}", json!({"x": 1, "y": "ok"})),
+    ] {
+        let (st, body) = update(valid);
+        assert_eq!(st, 200, "{valid}: {body}");
+        let (lst, lookup) = admin(
+            &s,
+            "POST",
+            &format!("{ADMIN}/accounts:lookup"),
+            &json!({"localId": ["gson1"]}),
+        );
+        assert_eq!(lst, 200, "{lookup}");
+        let stored = lookup["users"][0]["customAttributes"].as_str().unwrap();
+        let parsed: Value =
+            serde_json::from_str(stored).expect("lookup customAttributes must be valid JSON");
+        assert_eq!(parsed, expected_json);
+    }
+
+    // Empty string -> Not a JSON Object: null.
+    let (st, body) = update("");
+    assert_eq!(st, 400);
+    assert_eq!(
+        body["error"]["message"],
+        "INVALID_CLAIMS : Not a JSON Object: null"
+    );
+
+    // Oversized malformed input (> 1000 bytes) -> CLAIMS_TOO_LARGE before JSON parsing.
+    for len in [1024_usize, 1025] {
+        let oversized = format!("{{\"{}\" 1}}", "a".repeat(len - 6));
+        assert_eq!(oversized.len(), len);
+        let (st, body) = update(&oversized);
+        assert_eq!(st, 400);
+        assert_eq!(body["error"]["message"], "CLAIMS_TOO_LARGE");
+    }
+
+    // Truncated object.
+    let (st, body) = update("{\"a\":1");
+    assert_eq!(st, 400);
+    assert_eq!(
+        body["error"]["message"],
+        "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 7 path $.a"
+    );
+
+    // Trailing junk.
+    let (st, body) = update("{\"a\":1} trailing");
+    assert_eq!(st, 400);
+    assert_eq!(
+        body["error"]["message"],
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 10 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
+    );
+
+    // Missing colon after quoted, non-ASCII, 64B, 65B, and special-char keys.
+    let cases = [
+        (
+            "{not json",
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 7 path $.not\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        ),
+        (
+            "{\"a\" 1}",
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 7 path $.a\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        ),
+        (
+            "{\"あ\" 1}",
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 7 path $.あ\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        ),
+        (
+            "{\"<script>\" 1}",
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 14 path $.<script>\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        ),
+    ];
+    for (input, expected) in cases {
+        let (st, body) = update(input);
+        assert_eq!(st, 400, "{input}");
+        assert_eq!(body["error"]["message"], expected, "{input}");
+    }
+    let key65 = "a".repeat(65);
+    let input65 = format!("{{\"{key65}\" 1}}");
+    let (st, body) = update(&input65);
+    assert_eq!(st, 400);
+    assert_eq!(
+        body["error"]["message"],
+        format!(
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 71 path $.{key65}\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
+        )
+    );
 }

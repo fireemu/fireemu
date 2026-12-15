@@ -448,20 +448,27 @@ fn trim_follows_the_recorded_rows() {
     assert_eq!(both("trim", &[text("\t a \n")]), text("a"));
     assert_eq!(both("trim", &[text("\u{a0}a\u{a0}")]), text("a"));
     assert_eq!(both("trim", &[bytes(&[1])]), bytes(&[1]));
-    // Other white space, an empty set and bytes to trim were not shown.
-    assert!(is_unobserved(&strict("trim", &[text("\ra\r")])));
-    assert_eq!(emulator("trim", &[text("\ra\r")]), text("a"));
-    assert!(is_unobserved(&strict("trim", &[text("abc"), text("")])));
-    assert!(is_unobserved(&strict("trim", &[bytes(&[b' ', 1])])));
-    assert_eq!(emulator("trim", &[bytes(&[b' ', 1])]), bytes(&[1]));
-    assert!(is_unobserved(&strict(
-        "trim",
-        &[bytes(&[1, 2]), bytes(&[2])]
-    )));
+    // Observed in FS-PIPELINE-OBS-20261215: full-width/Unicode whitespace, empty set, and bytes.
+    assert_eq!(both("trim", &[text("\u{3000}abc\u{3000}")]), text("abc"));
     assert_eq!(
-        emulator("trim", &[bytes(&[1, 2]), bytes(&[2])]),
-        bytes(&[1])
+        both("ltrim", &[text("\u{3000}abc\u{3000}")]),
+        text("abc\u{3000}")
     );
+    assert_eq!(
+        both("rtrim", &[text("\u{3000}abc\u{3000}")]),
+        text("\u{3000}abc")
+    );
+    assert_eq!(both("trim", &[text("\u{3000} a \u{3000}")]), text("a"));
+    assert_eq!(both("trim", &[text("\ra\r")]), text("a"));
+    assert_eq!(both("trim", &[text("\x0ba\x0c")]), text("a"));
+    assert_eq!(both("trim", &[text("\u{2003}a\u{2003}")]), text("a"));
+    assert_eq!(both("trim", &[text("abc"), text("")]), text("abc"));
+    assert_eq!(
+        both("trim", &[text("\u{3000}a\u{3000}"), text("\u{3000}")]),
+        text("a")
+    );
+    assert_eq!(both("trim", &[bytes(&[b' ', 1])]), bytes(&[1]));
+    assert_eq!(both("trim", &[bytes(&[1, 2]), bytes(&[2])]), bytes(&[1]));
 }
 
 #[test]

@@ -399,22 +399,45 @@ fn text_definition(
     body: &Value,
 ) -> Result<TextIndexDefinition, tonic::Status> {
     if body.as_object().is_none_or(|object| {
-        object
-            .keys()
-            .any(|key| !matches!(key.as_str(), "queryScope" | "fields" | "searchIndexOptions"))
+        object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "queryScope" | "fields" | "searchIndexOptions" | "apiScope" | "density"
+            )
+        })
     }) || body["queryScope"] != "COLLECTION"
-        || body["searchIndexOptions"].as_object().is_none_or(|object| {
-            object.keys().any(|key| {
+        || body.get("apiScope").is_some_and(|v| v != "ANY_API")
+        || body.get("density").is_some_and(|v| v != "SPARSE_ANY")
+    {
+        return Err(text_unverified("text index request options"));
+    }
+    let options = match body.get("searchIndexOptions") {
+        None => None,
+        Some(v) => {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| text_unverified("text index request options"))?;
+            if obj.keys().any(|key| {
                 !matches!(
                     key.as_str(),
                     "textLanguage" | "textLanguageOverrideFieldPath"
                 )
-            })
-        })
-        || body["searchIndexOptions"]["textLanguage"] != "en"
-    {
-        return Err(text_unverified("text index request options"));
-    }
+            }) {
+                return Err(text_unverified("text index request options"));
+            }
+            Some(obj)
+        }
+    };
+    // Production defaults omitted textLanguage to "und" and omitted
+    // textLanguageOverrideFieldPath to "language" (FS-PIPELINE-OBS-20261215).
+    let language = match options.and_then(|o| o.get("textLanguage")) {
+        None => "und",
+        Some(v) => match v.as_str() {
+            Some("en") => "en",
+            Some("und") => "und",
+            _ => return Err(text_unverified("text index request options")),
+        },
+    };
     let fields = body["fields"]
         .as_array()
         .filter(|fields| !fields.is_empty())
@@ -438,7 +461,7 @@ fn text_definition(
             })
         })
         .collect::<Result<Vec<_>, tonic::Status>>()?;
-    let override_path = match body["searchIndexOptions"].get("textLanguageOverrideFieldPath") {
+    let override_path = match options.and_then(|o| o.get("textLanguageOverrideFieldPath")) {
         None => "language",
         Some(value) => value
             .as_str()
@@ -450,7 +473,7 @@ fn text_definition(
         query_scope: IndexQueryScope::Collection,
         api_scope: "ANY_API".into(),
         fields,
-        language: DefaultTextLanguage::Tag("en".into()),
+        language: DefaultTextLanguage::Tag(language.into()),
         language_override: LanguageOverridePolicy::ExplicitField(
             FieldPath::parse(override_path).map_err(text_unverified)?,
         ),
@@ -466,6 +489,14 @@ fn text_index_name(project: &str, database: &str, definition: &TextIndexDefiniti
     )
 }
 
+fn effective_override_path(policy: &LanguageOverridePolicy) -> Option<String> {
+    match policy {
+        LanguageOverridePolicy::ExplicitField(path) => Some(path.canonical()),
+        LanguageOverridePolicy::ImplicitLanguageField => Some("language".to_owned()),
+        LanguageOverridePolicy::Disabled | LanguageOverridePolicy::BackendDefaultUnresolved => None,
+    }
+}
+
 fn text_index_json(
     project: &str,
     database: &str,
@@ -474,9 +505,12 @@ fn text_index_json(
     let DefaultTextLanguage::Tag(_) = &definition.language else {
         return Err(text_unverified("default text language"));
     };
-    let LanguageOverridePolicy::ExplicitField(_) = &definition.language_override else {
+    if !matches!(
+        &definition.language_override,
+        LanguageOverridePolicy::ExplicitField(_) | LanguageOverridePolicy::ImplicitLanguageField
+    ) {
         return Err(text_unverified("text language override policy"));
-    };
+    }
     Ok(text_index_view(project, database, definition))
 }
 
@@ -548,7 +582,8 @@ fn create_text_index(
     state.local.with_native_text_snapshot(project, database, |_, catalog| {
         if let Some((_, _, existing)) = catalog.entries().find(|(p,d,existing)| *p == project && *d == database
             && existing.collection_id == definition.collection_id && existing.query_scope == definition.query_scope
-            && existing.fields == definition.fields && existing.language == definition.language && existing.language_override == definition.language_override) {
+            && existing.fields == definition.fields && existing.language == definition.language
+            && effective_override_path(&existing.language_override) == effective_override_path(&definition.language_override)) {
             state.local.check_native_text_epoch(catalog, |p,d,def| p == project && d == database && def.id == existing.id)?;
             return Ok(error(tonic::Code::AlreadyExists, &format!("index already exists with index ID = {}", existing.id), None));
         }
@@ -573,18 +608,21 @@ fn source_language<'a>(
     definition: &TextIndexDefinition,
     document: &'a fireemu_core_firestore::store::Document,
 ) -> Option<&'a fireemu_core_firestore::value::Value> {
-    let LanguageOverridePolicy::ExplicitField(path) = &definition.language_override else {
-        return None;
-    };
-    let mut segments = path.segments().iter();
-    let mut value = document.fields.get(segments.next()?)?;
-    for segment in segments {
-        let fireemu_core_firestore::value::Value::Map(fields) = value else {
-            return None;
-        };
-        value = fields.get(segment)?;
+    match &definition.language_override {
+        LanguageOverridePolicy::ImplicitLanguageField => document.fields.get("language"),
+        LanguageOverridePolicy::ExplicitField(path) => {
+            let mut segments = path.segments().iter();
+            let mut value = document.fields.get(segments.next()?)?;
+            for segment in segments {
+                let fireemu_core_firestore::value::Value::Map(fields) = value else {
+                    return None;
+                };
+                value = fields.get(segment)?;
+            }
+            Some(value)
+        }
+        LanguageOverridePolicy::Disabled | LanguageOverridePolicy::BackendDefaultUnresolved => None,
     }
-    Some(value)
 }
 
 /// Optional observer scope; unsupported work in another collection must not block this one.

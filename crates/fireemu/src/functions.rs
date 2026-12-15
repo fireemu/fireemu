@@ -6695,12 +6695,10 @@ fn blocking_auth_user_record(
     if shape == BlockingTokenShape::Emulated || user.disabled {
         record.insert("disabled".to_owned(), json!(user.disabled));
     }
-    if let Some(claims) = user
-        .custom_claims
-        .attributes_text()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    {
-        record.insert("custom_claims".to_owned(), claims);
+    if user.custom_claims.attributes_text().is_some() {
+        if let Ok(claims) = serde_json::from_str::<Value>(&user.custom_claims.canonical_json()) {
+            record.insert("custom_claims".to_owned(), claims);
+        }
     }
     if let Some(tenant) = tenant {
         record.insert("tenant_id".to_owned(), json!(tenant));

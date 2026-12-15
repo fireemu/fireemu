@@ -42,6 +42,12 @@ const REGEX_REQUESTS: &str =
     include_str!("../../../conformance/fs-ent-pipeline-regex-requests.json");
 const REGEX_PRODUCTION: &str =
     include_str!("../../../conformance/fs-ent-pipeline-regex-production.json");
+/// The Pipeline sample observation (FS-PIPELINE-OBS-20261215): its refusals are folded into
+/// the same table as the O-n rows.
+const SAMPLE_REQUESTS: &str =
+    include_str!("../../../conformance/fs-ent-pipeline-sample-requests.json");
+const SAMPLE_PRODUCTION: &str =
+    include_str!("../../../conformance/fs-ent-pipeline-sample-production.json");
 
 #[derive(Debug)]
 struct UnknownCandidate {
@@ -159,7 +165,7 @@ impl RefusalGate {
         } else {
             own_database(error.message(), database)
         };
-        let traced = !own.contains("projects/")
+        let traced = (own.starts_with("Unsupported Sample Mode: ") || !own.contains("projects/"))
             && shape.as_deref().is_some_and(|shape| {
                 let text = normalized_text(&own.replace(OWN_DATABASE, "projects/~/databases/~"));
                 recorded_text()
@@ -658,6 +664,9 @@ pub fn normalized_text(message: &str) -> String {
         }
     }
     out.push_str(rest);
+    if out.starts_with("Unsupported Sample Mode: ") {
+        return "Unsupported Sample Mode: ~".to_owned();
+    }
     match out.find(" at index ") {
         Some(at) => {
             let digits = out[at + " at index ".len()..]
@@ -874,6 +883,9 @@ fn recorded() -> &'static HashMap<String, HashSet<String>> {
     static RECORDED: LazyLock<HashMap<String, HashSet<String>>> = LazyLock::new(|| {
         let mut table = recorded_refusals(REQUESTS, PRODUCTION);
         for (shape, texts) in recorded_refusals(REGEX_REQUESTS, REGEX_PRODUCTION) {
+            table.entry(shape).or_default().extend(texts);
+        }
+        for (shape, texts) in recorded_refusals(SAMPLE_REQUESTS, SAMPLE_PRODUCTION) {
             table.entry(shape).or_default().extend(texts);
         }
         if let Some((_, message)) = recorded_grpc_select_width() {

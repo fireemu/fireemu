@@ -4005,7 +4005,8 @@ fn stage_type_error(stage: &pb::pipeline::Stage) -> Option<Status> {
                 Some(V::StringValue(mode)) if mode == "documents" || mode == "percent" => mode,
                 Some(V::StringValue(mode)) => {
                     return Some(Status::invalid_argument(format!(
-                        "Unsupported Sample Mode: {mode}"
+                        "Unsupported Sample Mode: {}",
+                        crate::rest::transcode::echo(mode)
                     )))
                 }
                 other => return expected("SampleMode", "STRING_VALUE", other),
@@ -4019,14 +4020,14 @@ fn stage_type_error(stage: &pb::pipeline::Stage) -> Option<Status> {
                 ("percent", Some(V::IntegerValue(n))) if !(0..=1).contains(n) => Some(
                     Status::invalid_argument("The 'size' parameter must be between 0.0 and 1.0."),
                 ),
-                ("percent", Some(V::DoubleValue(n)))
-                    if n.is_finite() && !(0.0..=1.0).contains(n) =>
-                {
-                    Some(Status::invalid_argument(
-                        "The 'size' parameter must be between 0.0 and 1.0.",
-                    ))
-                }
+                ("percent", Some(V::DoubleValue(n))) if !(0.0..=1.0).contains(n) => Some(
+                    Status::invalid_argument("The 'size' parameter must be between 0.0 and 1.0."),
+                ),
                 ("percent", Some(V::IntegerValue(_) | V::DoubleValue(_))) => None,
+                ("percent", other) => Some(Status::invalid_argument(format!(
+                    "Expected value to be numeric for size, but received {} instead.",
+                    value_type_name(other)
+                ))),
                 (_, other) => expected("size", "DOUBLE_VALUE", other),
             }
         }

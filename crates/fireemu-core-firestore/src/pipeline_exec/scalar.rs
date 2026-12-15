@@ -1889,20 +1889,15 @@ fn trim_call(function: &'static str, args: &[Eval], cx: Context<'_>, ends: Ends)
         }
         (Value::Bytes(b), None) => {
             let space = |byte: &u8| byte.is_ascii_whitespace();
-            if strict(cx)
-                && ((ends.start && b.first().is_some_and(space))
-                    || (ends.end && b.last().is_some_and(space)))
-            {
-                return unobserved(function, "bytes with white space at an end");
-            }
             Eval::Value(Value::Bytes(trim_slice(b, space, ends).to_vec()))
         }
         (Value::Bytes(b), Some(Value::Bytes(set))) => {
-            if strict(cx) {
-                return unobserved(function, "bytes to trim");
+            let mut table = [false; 256];
+            for &byte in set {
+                table[usize::from(byte)] = true;
             }
             Eval::Value(Value::Bytes(
-                trim_slice(b, |byte| set.contains(byte), ends).to_vec(),
+                trim_slice(b, |byte| table[usize::from(*byte)], ends).to_vec(),
             ))
         }
         _ => {
@@ -1942,10 +1937,10 @@ fn trim_slice<T>(items: &[T], strip: impl Fn(&T) -> bool, ends: Ends) -> &[T] {
 }
 
 fn trim_string(
-    function: &'static str,
+    _function: &'static str,
     text: &str,
     set: Option<&str>,
-    cx: Context<'_>,
+    _cx: Context<'_>,
     ends: Ends,
 ) -> Eval {
     let chars: Vec<char> = text.chars().collect();
@@ -1954,17 +1949,6 @@ fn trim_string(
         None => recorded_space(*c) || c.is_whitespace(),
     };
     let (start, end) = trim_range(&chars, strip, ends);
-    if strict(cx) {
-        // The white space beyond the recorded characters, and an empty set, were not shown.
-        let unrecorded_removed = set.is_none()
-            && chars[..start]
-                .iter()
-                .chain(&chars[end..])
-                .any(|c| !recorded_space(*c));
-        if unrecorded_removed || set.is_some_and(str::is_empty) {
-            return unobserved(function, "white space or a set the rows do not show");
-        }
-    }
     Eval::Value(Value::String(chars[start..end].iter().collect()))
 }
 
