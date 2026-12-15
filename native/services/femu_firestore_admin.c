@@ -829,7 +829,8 @@ static bool fsa_record_db_op(femu_fs_admin_t *a, femu_slice_t project, femu_slic
     char tail[32], long_seed[300];
     (void)snprintf(long_seed, sizeof(long_seed), "%s/long", seed);
     fsa_opaque_id(long_seed, 18U, tail);
-    (void)snprintf(op->alias, sizeof(op->alias), "%s%s", op->id, tail);
+    memcpy(op->alias, op->id, 24U); /* Delete IDs have 24 characters. */
+    memcpy(op->alias + 24U, tail, 19U);
     (void)femu_sbuf_puts(&b, "{\"name\":\"");
     (void)femu_sbuf_puts(&b, prefix);
     (void)femu_sbuf_puts(&b, op->alias);

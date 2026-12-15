@@ -1037,8 +1037,12 @@ static bool validate_strict_events(const ea_source_event_t *evs, size_t n, femu_
 static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_strict_world_t *world,
                            femu_ea_strict_outcome_t *out) {
   char cname[512];
-  snprintf(cname, sizeof(cname), "projects/%s/locations/%s/channels/%s",
-           input->route->project, input->route->location, input->route->channel);
+  int written = snprintf(cname, sizeof(cname), "projects/%s/locations/%s/channels/%s",
+                         input->route->project, input->route->location, input->route->channel);
+  if (written < 0) {
+    femu_ea_strict_failure(500U, "INTERNAL", "Cannot format channel name", out);
+    return;
+  }
 
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 16384U)) {
@@ -1119,7 +1123,7 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
     return;
   }
 
-  size_t req_sz = femu_ea_field_len(strlen(cname));
+  size_t req_sz = femu_ea_field_len((size_t)written);
   size_t large_idx[FEMU_EA_STRICT_MAX_EVENTS];
   size_t large_count = 0U;
   for (size_t i = 0U; i < ev_count; i++) {
@@ -1144,6 +1148,12 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
     return;
   }
 
+  /* Validate events first. A name wider than the store cannot match its truncated prefix. */
+  if ((size_t)written >= sizeof(cname)) {
+    femu_ea_strict_failure(404U, "NOT_FOUND", "Associated channel does not exist.", out);
+    femu_arena_destroy(&arena);
+    return;
+  }
   if (!adopt_declared(world, cname)) {
     femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
     femu_arena_destroy(&arena);

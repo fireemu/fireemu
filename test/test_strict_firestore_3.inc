@@ -1138,6 +1138,7 @@ static size_t sf3_pb_query(uint8_t *sq, const char *field, uint64_t v, const cha
   size_t fn = fsc_pb_str(from, 0U, 2U, "qn");
   size_t n = fsc_pb_bytes(sq, 0U, 2U, from, fn);
   if (field != NULL) {
+    CHECK(strlen(field) <= sizeof(ref) - 2U); /* One tag and a one-byte length. */
     size_t rn = fsc_pb_str(ref, 0U, 2U, field);
     size_t vn = m5_pb_varint_field(value, 2U, v);           /* Value.integer_value */
     size_t ffn = fsc_pb_bytes(ff, 0U, 1U, ref, rn);         /* FieldFilter.field */
@@ -1147,6 +1148,7 @@ static size_t sf3_pb_query(uint8_t *sq, const char *field, uint64_t v, const cha
     n = fsc_pb_bytes(sq, n, 3U, filter, fin);
   }
   if (order != NULL) {
+    CHECK(strlen(order) <= sizeof(ref) - 2U); /* One tag and a one-byte length. */
     size_t rn = fsc_pb_str(ref, 0U, 2U, order);
     size_t on = fsc_pb_bytes(ord, 0U, 1U, ref, rn);
     on += m5_pb_varint_field(ord + on, 2U, 2U);             /* Order.direction = DESCENDING */
@@ -1854,7 +1856,7 @@ static bool sf3_pb_json_is(const char *type, const uint8_t *pb, size_t n, const 
   femu_arena_init(&a, 1U << 16);
   const char *got = femu_fs_admin_grpc_pb_to_json(type, femu_slice_from_bytes(pb, n), &a);
   bool ok = want == NULL ? got == NULL : (got != NULL && strcmp(got, want) == 0);
-  if (!ok) fprintf(stderr, "pb_to_json %s: got %s, want %s\n", type, got ? got : "(null)", want ? want : "(null)");
+  if (!ok) fprintf(stderr, "pb_to_json %s: got %s, want %s\n", type ? type : "(null)", got ? got : "(null)", want ? want : "(null)");
   femu_arena_destroy(&a);
   return ok;
 }

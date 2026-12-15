@@ -655,9 +655,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_database_lifecycle(
 static void sf2_index_of(sf_ctx_t *c, femu_slice_t op, char *index_path, size_t icap, char *op_path, size_t ocap) {
   char text[600];
   CHECK(sf2_json_str(op, "metadata", "index", &c->arena, text, sizeof(text)));
-  snprintf(index_path, icap, "/v1/%s", text);
+  CHECK((size_t)snprintf(index_path, icap, "/v1/%s", text) < icap);
   CHECK(sf2_json_str(op, NULL, "name", &c->arena, text, sizeof(text)));
-  snprintf(op_path, ocap, "/v1/%s", text);
+  CHECK((size_t)snprintf(op_path, ocap, "/v1/%s", text) < ocap);
 }
 
 /* Reference `admin/index_rest.rs` (`parse_index`, `create_index`, `route`, `operation_json`) and `indexes.rs` (the
@@ -678,7 +678,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_indexes(void) {
     CHECK(fsc_has(rb, "\"state\":\"INITIALIZING\""));
     sf2_index_of(&c, rb, index_path, sizeof(index_path), op_path, sizeof(op_path));
     CHECK(strncmp(index_path, "/v1/projects/p1/databases/(default)/collectionGroups/items/indexes/", 67U) == 0);
-    snprintf(first_id, sizeof(first_id), "%s", index_path + 67);
+    CHECK((size_t)snprintf(first_id, sizeof(first_id), "%s", index_path + 67) < sizeof(first_id));
     CHECK(strlen(first_id) == 12U && first_id[0] == 'C');
     CHECK(strncmp(op_path, "/v1/projects/p1/databases/(default)/operations/", 47U) == 0 && strlen(op_path) == 47U + 88U);
     /* The same definition again names the existing index. */

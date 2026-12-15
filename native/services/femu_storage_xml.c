@@ -614,7 +614,7 @@ femu_st_verdict_t femu_storage_verify_v4(const femu_storage_settings_t *keys,
   sx_headers_t h = {header, header_ctx, false};
   bool oom = false;
   femu_slice_t canonical = sx_canonical(method, path_raw, &q, &h, arena, &oom);
-  femu_slice_t algorithm, credential = femu_slice_from_bytes(NULL, 0U), date = femu_slice_from_bytes(NULL, 0U);
+  femu_slice_t algorithm = {0}, credential = femu_slice_from_bytes(NULL, 0U), date = femu_slice_from_bytes(NULL, 0U);
   bool has_algorithm = sx_first(&q, "x-goog-algorithm", &algorithm);
   bool has_credential = sx_first(&q, "x-goog-credential", &credential);
   bool has_date = sx_first(&q, "x-goog-date", &date);

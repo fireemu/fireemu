@@ -1058,7 +1058,7 @@ static uint16_t s7c_emulator_status(const char *name) {
 static bool s7c_hdr_is(const char *row, const char *name, const char *want) {
   char got[1024];
   bool present = s7c_hdr(name, got, sizeof(got));
-  if (present == (want != NULL) && (!present || strcmp(got, want) == 0)) return true;
+  if (want ? (present && strcmp(got, want) == 0) : !present) return true;
   fprintf(stderr, "s7c emulator %s: %s is %s%.80s, want %.80s\n", row, name, present ? "" : "(absent)", present ? got : "",
           want != NULL ? want : "(absent)");
   return false;

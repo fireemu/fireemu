@@ -324,7 +324,7 @@ static bool parse_unsigned(rest_ctx_t *c, const jval_t *v, uint64_t limit, uint6
 }
 
 static bool parse_u32(rest_ctx_t *c, jval_t *v, uint32_t *out) {
-  uint64_t number;
+  uint64_t number = 0U; /* Successful parsing always supplies the value. */
   if (!parse_unsigned(c, v, UINT32_MAX, &number)) return false;
   *out = (uint32_t)number;
   return true;

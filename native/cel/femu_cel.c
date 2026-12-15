@@ -4285,7 +4285,9 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     }
     if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("distance")) &&
         args[0].kind == FEMU_CEL_VAL_LATLNG) {
+      #if defined(__clang__)
       #pragma STDC FP_CONTRACT OFF
+      #endif
       /* Haversine distance in metres on a sphere of radius 6 371 000 m (`eval.rs:6979`) */
       const double k_rad_per_deg = 3.14159265358979323846 / 180.0;
       double lat1 = recv->u.latlng_v.latitude;

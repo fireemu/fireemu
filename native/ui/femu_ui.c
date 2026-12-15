@@ -1534,7 +1534,7 @@ static femu_product_verdict_t front_storage(femu_server_t *srv, ui_ctx_t *ctx, f
   static const char *const k_forwarded[] = {"content-type", "content-range", "range", "x-upload-content-type"};
   static const char *const k_spelled[] = {"Content-Type", "Content-Range", "Range", "X-Upload-Content-Type"};
   for (size_t i = 0U; i < sizeof(k_forwarded) / sizeof(k_forwarded[0]); i++) {
-    femu_slice_t v;
+    femu_slice_t v = {0}; /* Only a matching header supplies a value. */
     if (req_header(req, k_forwarded[i], &v) == 0U) continue;
     if (femu_ui_has_control_chars(v)) {
       buf_free(&extra);

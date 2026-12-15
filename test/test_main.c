@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
@@ -26417,7 +26420,7 @@ static FEMU_TEST_NOINLINE void test_storage_mpu_lifecycle(void) {
   CHECK(svc.retained_upload_spill_bytes == 12);
   snprintf(part, sizeof(part), "%s&part-number-marker=10001", query);
   CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 400U);
-  snprintf(part, sizeof(part), "%s&part-number-marker=10000&max-parts=1001", query);
+  CHECK((size_t)snprintf(part, sizeof(part), "%s&part-number-marker=10000&max-parts=1001", query) < sizeof(part));
   CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 200U);
   CHECK(sp_body_has(&w, "<MaxParts>1000</MaxParts>") && !sp_body_has(&w, "<Part>"));
   snprintf(part, sizeof(part), "%s&max-parts=1", query);

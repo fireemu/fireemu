@@ -207,7 +207,10 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
              env->venv, bin, detail);
   } else {
     strcpy(env->interpreter, executable);
-    snprintf(env->venv, PATH_MAX, "%s/venv", absolute);
+    /* The longer executable path already fit in PATH_MAX. */
+    size_t len = strlen(absolute);
+    memcpy(env->venv, absolute, len);
+    memcpy(env->venv + len, "/venv", sizeof("/venv"));
     ok = true;
   }
 done:

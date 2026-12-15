@@ -174,6 +174,9 @@ OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
 TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
 CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c)
 
+# Keep the haversine sum unfused on GCC as well as Clang.
+$(OBJ_ROOT)/test/native/cel/femu_cel.o $(OBJ_ROOT)/cli/native/cel/femu_cel.o: CFLAGS += -ffp-contract=off
+
 $(OBJ_ROOT)/test/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
@@ -417,6 +420,7 @@ FUZZ_TARGETS += toml
 FUZZ_TARGETS += h2_conn
 FUZZ_TARGETS += fs_json_syntax rest_json
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
+$(SAN_OBJ_ROOT)/native/cel/femu_cel.o $(FUZZ_OBJ_ROOT)/native/cel/femu_cel.o: SAN_CFLAGS += -ffp-contract=off
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 
 $(FUZZ_OBJ_ROOT)/%.o: %.c
@@ -1081,3 +1085,7 @@ verify-http1-framing list-http1-framing:
 	done
 
 endif # port-intensive goals
+
+.PHONY: verify-linux-gcc
+verify-linux-gcc:
+	sh scripts/verify-linux-gcc.sh

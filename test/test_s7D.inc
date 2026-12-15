@@ -721,7 +721,7 @@ static bool s7d_load_only(bool strict, int which) {
   s7d_rules_begin(&wrapped);
   if (which == 0) {
     s7d_allow(&wrapped, S7D_P "/ls/{f}", "read", "\"\\ud83d\".size() == 1");
-    snprintf(text, sizeof(text), "%s", s7d_rules_end(&wrapped));
+    CHECK((size_t)snprintf(text, sizeof(text), "%s", s7d_rules_end(&wrapped)) < sizeof(text));
   } else if (which == 1) {
     snprintf(text, sizeof(text), "rules_version = '2';\nfunction ok() { return true; }\nservice firebase.storage {\n  match /b/{bucket}/o {\n    match /%s/fn/{f} {\n      allow read: if ok();\n    }\n  }\n}\n", S7D_P);
   } else {
@@ -1349,7 +1349,8 @@ static void s7d_paging_model(bool gaps) {
           qsort(expected, count, sizeof(expected[0]), s7d_cmp);
           char want[1024] = "", seen[1024] = "";
           for (size_t j = 0U; j < count; j++) {
-            snprintf(want + strlen(want), sizeof(want) - strlen(want), "%s%s", j > 0U ? "|" : "", expected[j]);
+            size_t used = strlen(want);
+            CHECK((size_t)snprintf(want + used, sizeof(want) - used, "%s%s", j > 0U ? "|" : "", expected[j]) < sizeof(want) - used);
           }
           char token[256] = "";
           bool have_token = false;

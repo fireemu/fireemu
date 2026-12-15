@@ -5831,7 +5831,7 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
                rfc);
   femu_ps_service_t *svc = femu_ps_schedule_resources(rt_strict(rt), def->generation) == FEMU_PS_SCHEDULE_REGIONAL
                                ? femu_ps_port_service(rt->srv) : NULL;
-  char message_id[FEMU_PS_MESSAGE_ID_LEN + 1U];
+  char message_id[1U + 20U + 1U]; /* Prefix, full uint64_t decimal width and terminator. */
   uint64_t suffix = femu_ps_schedule_next(rt->schedule_suffix);
   if (svc != NULL && !ce.oom) {
     snprintf(message_id, sizeof(message_id), "2%016" PRIu64, suffix);
@@ -7557,7 +7557,7 @@ static void rt_task_strict_time_failure(fn_dynbuf_t *out, bool timestamp, bool d
   femu_google_format(messages[1], sizeof(messages[1]), FEMU_GOOGLE_INVALID, fields[1], "type.googleapis.com/google.protobuf.Duration",
                      FEMU_GOOGLE_LITERAL, femu_slice_from_cstr("Field 'dispatchDeadline', Illegal duration format; duration must end with 's'"));
   const bool invalid[2] = {timestamp, duration};
-  char message[448];
+  char message[sizeof(messages)];
   (void)snprintf(message, sizeof(message), "%s%s%s", timestamp ? messages[0] : "",
                  timestamp && duration ? "\n" : "", duration ? messages[1] : "");
   fn_db_puts(out, "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": ");
@@ -8262,7 +8262,7 @@ const char *femu_fn_eventarc_resolve_fn(const femu_fn_runtime_t *rt, const char 
     const char *ev_type = def->kind == FEMU_FN_TRIG_ALERT ? FEMU_FN_ALERT_EVENT : def->eventarc_event_type;
     const char *ch = def->kind == FEMU_FN_TRIG_ALERT ? FEMU_EA_GOOGLE_CHANNEL : def->eventarc_channel;
     if (strcmp(ev_type, parsed->event_type) != 0) continue;
-    char canon[512];
+    char canon[sizeof("projects//") + sizeof(rt->srv->project_id) + sizeof(def->eventarc_channel)];
     if (strcmp(ch, FEMU_EA_GOOGLE_CHANNEL) == 0) {
       snprintf(canon, sizeof(canon), "%s", FEMU_EA_GOOGLE_CHANNEL);
     } else if (strncmp(ch, "projects/", 9U) == 0) {
@@ -8272,7 +8272,7 @@ const char *femu_fn_eventarc_resolve_fn(const femu_fn_runtime_t *rt, const char 
     }
     if (strcmp(canon, parsed->match_channel) != 0) continue;
     if (!ea_filters_match_def(def, parsed)) continue;
-    char key[512];
+    char key[sizeof(def->region) + sizeof(def->name) + sizeof("--0-") + sizeof(def->eventarc_channel)];
     if (strcmp(ch, FEMU_EA_GOOGLE_CHANNEL) == 0) {
       snprintf(key, sizeof(key), "%s-%s-0", def->region, def->name);
     } else {
