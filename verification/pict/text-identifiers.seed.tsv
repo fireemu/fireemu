@@ -1,0 +1,5 @@
+Kind	Key	Phase	Profile
+parent	collectionGroup	startup	emulator
+reserved	collectionId	reload	strict
+nul	collectionGroup	reload	emulator
+long	collectionId	startup	strict

@@ -1,3 +1,4 @@
+#include "femu_diagnostic.h"
 #include "femu_config_show.h"
 #include "femu_json_pretty.h"
 #include "femu_config_show_filter.h"
@@ -1547,7 +1548,7 @@ static bool regular_file(const char *path) {
 }
 
 static void discovery_warning(const char *path, const char *reason) {
-  fprintf(stderr, "warning: config discovery skipped %s: it %s, so it may have been put there by someone else; the built-in defaults apply. Load a file explicitly with --config or --firebase-json, or pass --no-config-discovery to silence this warning\n", path, reason);
+  femu_diagnostic_line("warning: config discovery skipped %s: it %s, so it may have been put there by someone else; the built-in defaults apply. Load a file explicitly with --config or --firebase-json, or pass --no-config-discovery to silence this warning", path, reason);
 }
 
 static bool discover_inspection(inspect_options_t *o, char *parent, size_t cap) {
@@ -1592,7 +1593,7 @@ static const char discovered_hint[] = " (this file was found by searching from t
 
 void femu_config_discovery_error(const char *name, bool toml, const char *message) {
   const char *separator = toml && message[0] == ':' ? "" : ": ";
-  fprintf(stderr, "error: %s%s%s%s\n", name, separator, message, toml ? discovered_hint : "");
+  femu_diagnostic_line("error: %s%s%s%s", name, separator, message, toml ? discovered_hint : "");
 }
 
 static bool inspect_read(const char *path, bool discovered, femu_arena_t *arena, femu_slice_t *text) {

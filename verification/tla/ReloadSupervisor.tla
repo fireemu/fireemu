@@ -2,7 +2,7 @@
 EXTENDS Naturals
 VARIABLES previous, delay, warned, published, candidate, observed
 vars == <<previous, delay, warned, published, candidate, observed>>
-Failures == {"missing", "syntaxA", "syntaxB"}
+Failures == {"missing", "fifo", "syntaxA", "syntaxB"}
 Versions == {"syntaxA", "syntaxB", "validA", "validB"}
 Stamps == [version : Versions, modified : 0..1, length : 1..2]
 Idle == [version |-> "none", modified |-> 0, length |-> 0]
@@ -29,7 +29,7 @@ Confirm == /\ candidate # Idle
               ELSE /\ candidate' = Idle
                    /\ warned' = FALSE
                    /\ UNCHANGED <<previous, delay, published>>
-Next == Scan \/ Confirm \/ (Finish("missing") /\ observed' = Idle)
+Next == Scan \/ Confirm \/ (\E error \in {"missing", "fifo"} : Finish(error) /\ observed' = Idle)
 Spec == Init /\ [][Next]_vars
 Bounded == delay \in {750, 1500, 3000, 6000, 8000}
 Recovered == previous \notin Failures => delay = 750 /\ ~warned

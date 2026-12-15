@@ -314,7 +314,7 @@ static bool suite_namespace(suite_import_t *s, int dir, const char *file, femu_s
       if (reason.len && reason.len <= INT_MAX) {
         size_t len = strlen(s->source_path);
         const char *separator = len && s->source_path[len - 1] == '/' ? "" : "/";
-        fprintf(stderr, "error: --import %s: database: %s%s%.*s/%s: %.*s\n", s->source_path, s->source_path,
+        femu_diagnostic_line("error: --import %s: database: %s%s%.*s/%s: %.*s", s->source_path, s->source_path,
                 separator, (int)section.len, section.ptr, file, (int)reason.len, reason.ptr);
         s->diagnosed = true;
       }
@@ -407,7 +407,7 @@ static bool suite_restore(femu_server_t *srv, void *context) {
     if (!section) continue;
     if (!suite_section(s, bits[i], section, femu_slice_from_cstr("(default)")) ||
         (bits[i] == ART_FIRESTORE && !suite_named_and_fields(s))) {
-      if (!s->diagnosed) fprintf(stderr, "--import: cannot restore %s\n", keys[i]);
+      if (!s->diagnosed) femu_diagnostic_line("--import: cannot restore %s", keys[i]);
       return false;
     }
   }
