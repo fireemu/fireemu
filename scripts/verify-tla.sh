@@ -961,6 +961,7 @@ schedule_tlc BlockingSigner "$TLC_WORKERS_LIGHT"
 schedule_tlc AppCheckBanner "$TLC_WORKERS_LIGHT"
 schedule_tlc GrpcDiag "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionWait "$TLC_WORKERS_LIGHT"
+schedule_tlc Re2Iteration "$TLC_WORKERS_LIGHT"
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
 if [ -n "$TLC_SHARED_CACHE" ]; then

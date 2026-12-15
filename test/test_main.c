@@ -4709,7 +4709,75 @@ static femu_cel_err_t cel_compile_call_chain(int fn_count, int root, femu_cel_ru
 #define CEL_F FEMU_CEL_DECISION_DENY
 #define CEL_E FEMU_CEL_DECISION_SOFT_ERROR
 
+static FEMU_TEST_NOINLINE void test_re2_large_miss(void) {
+  static uint8_t input[700000];
+  memset(input, 'a', sizeof(input));
+  femu_re2_prog_t prog;
+  femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U] = {0};
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a.*b|z{900}"), &prog) == FEMU_RE2_OK);
+  clock_t start = clock();
+  CHECK(!femu_re2_find(&prog, femu_slice_from_bytes(input, sizeof(input)), groups));
+  CHECK(clock() - start < 2 * CLOCKS_PER_SEC);
+  femu_re2_destroy(&prog);
+}
+
+static FEMU_TEST_NOINLINE void test_pipeline_dense_regex(void) {
+  extern femu_svc_err_t femu_test_pipeline_find_all(femu_arena_t *, femu_slice_t, femu_value_t *);
+  static uint8_t input[100000];
+  memset(input, 'a', sizeof(input));
+  femu_arena_t arena;
+  femu_value_t result;
+  CHECK(femu_arena_init(&arena, 4096U));
+  clock_t start = clock();
+  CHECK(femu_test_pipeline_find_all(&arena, femu_slice_from_bytes(input, sizeof(input)), &result) == FEMU_SVC_OK);
+  CHECK(clock() - start < 2 * CLOCKS_PER_SEC);
+  CHECK(result.kind == FEMU_VAL_ARRAY && result.u.array_val.count == sizeof(input));
+  for (size_t i = 0; i < sizeof(input); ++i) {
+    const femu_value_t *v = &result.u.array_val.items[i];
+    CHECK(v->kind == FEMU_VAL_STRING && v->u.slice_val.len == 1U && v->u.slice_val.ptr[0] == 'a');
+  }
+  femu_arena_destroy(&arena);
+}
+
+static void check_re2_iteration(void) {
+  femu_re2_prog_t prog;
+  femu_re2_iter_t *it;
+  femu_slice_t g[FEMU_RE2_MAX_GROUPS + 1U] = {0};
+  bool found;
+  femu_slice_t text = femu_slice_from_cstr("éaaé");
+  CHECK(femu_re2_compile(femu_slice_from_cstr("(^é)|(a+)|"), &prog) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_init(&prog, text, 1, &it) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found);
+  CHECK(g[0].ptr == text.ptr + 2 && g[1].ptr == NULL && g[2].len == 2);
+  for (size_t i = 4; i <= 6; i += 2) {
+    CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found);
+    CHECK(g[0].ptr == text.ptr + i && !g[0].len && !g[2].ptr);
+  }
+  for (int i = 0; i < 2; ++i) CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && !found);
+  femu_re2_iter_destroy(it);
+  femu_re2_destroy(&prog);
+
+  char run[513];
+  memset(run, 'a', 512);
+  run[512] = 0;
+  text = femu_slice_from_cstr(run);
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a.*b|(aa+?$)|a"), &prog) == FEMU_RE2_OK);
+  CHECK(femu_re2_find_from(&prog, text, 7, g) && g[1].len == 505);
+  femu_re2_destroy(&prog);
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a.*b|(a{3}$)|a"), &prog) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_init(&prog, text, 0, &it) == FEMU_RE2_OK);
+  for (size_t i = 0; i < 509; ++i) {
+    CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found);
+    CHECK(g[0].ptr == text.ptr + i && g[0].len == 1 && !g[1].ptr);
+  }
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found && g[1].len == 3);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && !found);
+  femu_re2_iter_destroy(it);
+  femu_re2_destroy(&prog);
+}
+
 static FEMU_TEST_NOINLINE void test_re2_linear_search(void) {
+  check_re2_iteration();
   char input[10001];
   memset(input, 'a', sizeof(input) - 1U);
   input[10000] = 0;
@@ -30974,6 +31042,8 @@ void test_google_json(void);
   X(run_pict_http_h2c_grpc_wire) \
   X(run_pict_re2_nfa_regex) \
   X(run_pict_cel_security_rules) \
+  X(test_re2_large_miss) \
+  X(test_pipeline_dense_regex) \
   X(test_re2_linear_search) \
   X(test_re2_unicode_classes) \
   X(test_rules_report) \
