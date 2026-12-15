@@ -90,15 +90,29 @@ async fn respond(
     }
     let mut host_values = req.headers().get_all(hyper::header::HOST).iter();
     if let Some(first_host) = host_values.next() {
-        if host_values.next().is_some() || first_host.to_str().is_err() {
-            return Ok(to_hyper(UiResponse::error(403, "FORBIDDEN_HOST")));
+        if host_values.next().is_some() {
+            return Ok(to_hyper(UiResponse::error(400, "INVALID_ARGUMENT")));
         }
+        if first_host.to_str().is_err() {
+            return Ok(to_hyper(UiResponse::error(400, "INVALID_ARGUMENT")));
+        }
+    }
+    let request_authority = req
+        .uri()
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .or_else(|| req.uri().scheme().map(|_| String::new()));
+    if request_authority.as_deref() == Some("") {
+        return Ok(to_hyper(UiResponse::error(400, "INVALID_ARGUMENT")));
     }
     let mut headers = std::collections::BTreeMap::new();
     for name in FORWARDED_HEADERS {
         if let Some(v) = req.headers().get(*name).and_then(|v| v.to_str().ok()) {
             headers.insert((*name).to_owned(), v.to_owned());
         }
+    }
+    if let Some(authority) = request_authority {
+        headers.insert("host".to_owned(), authority);
     }
     // Host, origin and token are checked before a byte of the body is read: a refused
     // request never makes the listener buffer an upload.
@@ -116,7 +130,12 @@ async fn respond(
     request.body =
         match fireemu_adapter_support::body::collect_limited(req.into_body(), limit).await {
             Ok(bytes) => bytes.to_vec(),
-            Err(_) => return Ok(to_hyper(UiResponse::error(413, "PAYLOAD_TOO_LARGE"))),
+            Err(fireemu_adapter_support::body::CollectBodyError::TooLarge) => {
+                return Ok(to_hyper(UiResponse::error(413, "PAYLOAD_TOO_LARGE")));
+            }
+            Err(fireemu_adapter_support::body::CollectBodyError::Read) => {
+                return Ok(to_hyper(UiResponse::error(400, "INVALID_ARGUMENT")));
+            }
         };
     let response = handle(&state, &request).await;
     if response

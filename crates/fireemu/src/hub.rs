@@ -696,10 +696,13 @@ fn mutation_preflight(req: &Request<Incoming>, path: &str) -> Response<Full<Byte
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
-/// Whether the `Host` header names loopback. The Hub can disable background triggers, so a
-/// page on a routable name must not reach it through DNS rebinding; every fireemu listener
-/// applies the same rule.
+/// Whether the effective host (absolute-form authority or `Host` header) names loopback.
+/// The Hub can disable background triggers, so a page on a routable name must not reach it
+/// through DNS rebinding; every fireemu listener applies the same rule.
 fn host_is_local(req: &Request<Incoming>) -> bool {
+    if let Some(authority) = req.uri().authority() {
+        return authority_is_loopback(authority.as_str());
+    }
     let mut hosts = req.headers().get_all(hyper::header::HOST).iter();
     let Some(first) = hosts.next() else {
         // HTTP/1.0 without a Host header cannot be a browser request.
@@ -715,11 +718,15 @@ async fn respond(
     state: Arc<HubState>,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
-    if req.version() == hyper::Version::HTTP_11 && !req.headers().contains_key(hyper::header::HOST)
-    {
+    let mut host_values = req.headers().get_all(hyper::header::HOST).iter();
+    let first_host = host_values.next();
+    let duplicate_host = host_values.next().is_some();
+    let missing_host = req.version() == hyper::Version::HTTP_11 && first_host.is_none();
+    let empty_authority = req.uri().scheme().is_some() && req.uri().authority().is_none();
+    if missing_host || duplicate_host || empty_authority {
         return Ok(json_response(
             StatusCode::BAD_REQUEST,
-            &fireemu_adapter_support::api_error::flat("HTTP/1.1 requires a Host header"),
+            &fireemu_adapter_support::api_error::flat("HTTP/1.1 requires a single valid Host header"),
             None,
         ));
     }

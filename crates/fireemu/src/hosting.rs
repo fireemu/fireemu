@@ -1373,10 +1373,16 @@ impl Site {
             return response(400, "Invalid local rewrite target", None);
         }
         let (parts, body) = request.into_parts();
-        let Ok(body) = fireemu_adapter_support::body::collect_limited(body, 32 * 1024 * 1024).await
-        else {
-            return response(413, "Hosting request body too large", None);
-        };
+        let body =
+            match fireemu_adapter_support::body::collect_limited(body, 32 * 1024 * 1024).await {
+                Ok(bytes) => bytes,
+                Err(fireemu_adapter_support::body::CollectBodyError::TooLarge) => {
+                    return response(413, "Hosting request body too large", None);
+                }
+                Err(fireemu_adapter_support::body::CollectBodyError::Read) => {
+                    return response(400, "Invalid request body", None);
+                }
+            };
         let uri = format!(
             "/{}/{region}/{id}{}",
             self.project,
@@ -1405,7 +1411,12 @@ impl Site {
         outbound = outbound
             .header("host", upstream.to_string())
             .header("x-original-url", parts.uri.to_string());
-        if let Some(host) = parts.headers.get("host") {
+        if let Some(host) = parts
+            .uri
+            .authority()
+            .map(hyper::http::uri::Authority::as_str)
+            .or_else(|| parts.headers.get("host").and_then(|v| v.to_str().ok()))
+        {
             outbound = outbound.header("x-forwarded-host", host);
         }
         let Ok(outbound) = outbound.body(Full::new(body)) else {

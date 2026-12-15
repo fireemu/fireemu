@@ -258,7 +258,11 @@ async fn respond(
         authorization: header("authorization"),
         origin: origin.map(str::to_owned),
         content_type: header("content-type"),
-        host: header("host"),
+        host: parts
+            .uri
+            .authority()
+            .map(|a| a.as_str().to_owned())
+            .or_else(|| header("host")),
         // Every instance, in wire order: duplicates and folded values must survive to the
         // classifier, which refuses them (spec 7.3). An unrenderable value becomes an empty
         // string, which is malformed too.
@@ -280,9 +284,13 @@ async fn respond(
     // Bound the body before reading it (spec 33.3): oversized payloads never allocate fully.
     let collected = fireemu_adapter_support::body::collect_limited(incoming, MAX_BODY_BYTES).await;
     let (status, body) = match collected {
-        Err(_) => (
+        Err(fireemu_adapter_support::body::CollectBodyError::TooLarge) => (
             413,
             fireemu_adapter_support::api_error::firebase_minimal(413, "PAYLOAD_TOO_LARGE"),
+        ),
+        Err(fireemu_adapter_support::body::CollectBodyError::Read) => (
+            400,
+            fireemu_adapter_support::api_error::firebase_minimal(400, "INVALID_ARGUMENT"),
         ),
         Ok(bytes) => {
             // Dispatched before the control API: the exchange and the JWKS are public on

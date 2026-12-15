@@ -180,16 +180,10 @@ async fn transfer_encoding_and_chunked_framing_follow_rfc9112() {
     .await;
     assert_eq!(status, 400, "chunked, chunked must be 400: {resp}");
 
-    // 3. Unknown transfer coding before final `chunked` (`gzip, chunked`) -> 501;
-    //    non-chunked final coding (`gzip`, `chunked, gzip`) and TE+CL -> 400.
-    let (status, resp) = send_raw(
-        addr,
-        b"PUT /demo-app.appspot.com/te-gzip HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
-    )
-    .await;
-    assert_eq!(status, 501, "gzip, chunked must be 501: {resp}");
-
+    // 3. Unknown transfer coding (`gzip, chunked`), non-chunked final coding (`gzip`,
+    //    `chunked, gzip`), and TE+CL -> 400.
     for bad_te in [
+        "Transfer-Encoding: gzip, chunked\r\n",
         "Transfer-Encoding: gzip\r\n",
         "Transfer-Encoding: chunked, gzip\r\n",
         "Transfer-Encoding: chunked\r\nContent-Length: 3\r\n",
@@ -201,16 +195,16 @@ async fn transfer_encoding_and_chunked_framing_follow_rfc9112() {
         assert_eq!(status, 400, "{bad_te} must be 400: {resp}");
     }
 
-    // 3b. Pipelined normal request followed by `gzip, chunked` preserves response order (200/404 then 501).
+    // 3b. Pipelined normal request followed by `gzip, chunked` preserves response order (200 then 400).
     let (first_status, full_resp) = send_raw(
         addr,
-        b"PUT /demo-app.appspot.com/pipe-ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nokPUT /demo-app.appspot.com/pipe-501 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        b"PUT /demo-app.appspot.com/pipe-ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nokPUT /demo-app.appspot.com/pipe-400 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
     )
     .await;
     assert_eq!(first_status, 200, "pipelined first request must succeed: {full_resp}");
     assert!(
-        full_resp.contains("HTTP/1.1 501 Not Implemented"),
-        "pipelined second request must receive 501 after first response: {full_resp}"
+        full_resp.contains("HTTP/1.1 400 Bad Request"),
+        "pipelined second request must receive 400 after first response: {full_resp}"
     );
 
     // 3c. Unconfirmed `Upgrade` header on keep-alive must not disable guard for subsequent requests.

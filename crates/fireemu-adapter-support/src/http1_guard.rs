@@ -4,15 +4,17 @@
 //! Specifically:
 //! - Rejects raw `#` (fragment delimiter) in the request-target (400) while preserving `%23`.
 //! - Normalizes `Transfer-Encoding` lists per RFC 9110 section 5.6.1 (ignores empty elements so
-//!   `Transfer-Encoding: chunked,` is accepted), rejects empty lists, non-chunked final codings,
-//!   repeated `chunked`, and TE+Content-Length conflicts (400), and rejects unknown transfer
-//!   codings before a final `chunked` such as `gzip, chunked` (501 per RFC 9112 section 6.1)
-//!   while preserving pipelined response ordering.
+//!   `Transfer-Encoding: chunked,` is accepted), and rejects empty lists, non-chunked final
+//!   codings, repeated `chunked`, unknown transfer codings (e.g. `gzip, chunked`), and
+//!   TE+Content-Length conflicts via hyper's normal 400 response path so pipelined responses,
+//!   100-continue, and streaming bodies never interleave out of order.
 //! - Validates `chunk-size` extensions strictly per RFC 9112 section 7.1.1 and rejects bare LF
 //!   in chunk-size lines, chunk-data terminators, and chunk trailers (preventing hangs on bare LF
 //!   in trailers).
 //! - Passes only an exact initial HTTP/2 client connection preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`)
-//!   and confirmed `101 Switching Protocols` upgrades through untouched.
+//!   and confirmed `101 Switching Protocols` upgrades through untouched, holding bytes received
+//!   immediately after an `Upgrade` request until the server's status line decides whether the
+//!   upgrade succeeded.
 
 use std::io;
 use std::pin::Pin;
@@ -37,9 +39,6 @@ const MAX_TE_CODINGS: usize = 64;
 /// preventing task starvation on pathological streams.
 const MAX_READ_ITERS_PER_POLL: usize = 16;
 
-const RESPONSE_501: &[u8] =
-    b"HTTP/1.1 501 Not Implemented\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
     /// Checking the exact initial 24-byte HTTP/2 client preface before HTTP/1.1 parsing.
@@ -62,6 +61,9 @@ enum State {
     ChunkEnd(u8),
     /// Reading a trailer line after the final `0` chunk.
     Trailer(Vec<u8>),
+    /// An `Upgrade` request's headers were forwarded; holding subsequent bytes raw until the
+    /// response status line confirms `101` (passthrough) or declines (resume HTTP/1.1 parsing).
+    AwaitingUpgradeDecision,
     /// Passing everything through untouched (exact HTTP/2 preface, confirmed 101 Upgrade,
     /// or delegated hyper 400).
     Passthrough,
@@ -73,6 +75,7 @@ struct Framing {
     ambiguous_length: bool,
     saw_te: bool,
     te_codings: Vec<String>,
+    upgrade: bool,
     header_bytes: usize,
 }
 
@@ -81,9 +84,6 @@ struct Framing {
 pub enum GuardOutcome {
     /// Normal progress; transformed bytes are ready in [`Http1FramingGuard::take_output`].
     Continue,
-    /// The current request must be answered directly with this HTTP status (e.g. 501 for unknown
-    /// `Transfer-Encoding`) after any preceding pipelined responses complete.
-    DirectReject(u16),
     /// The chunked request body violated RFC 9112 framing; the reader should fail with
     /// `InvalidData` so hyper aborts body collection and the handler returns 400.
     BodyError(&'static str),
@@ -95,11 +95,7 @@ pub struct Http1FramingGuard {
     state: State,
     framing: Framing,
     output: Vec<u8>,
-    /// Index in `output` where the current request started, so a `DirectReject` drops only
-    /// the rejected request's partial bytes and preserves any earlier pipelined requests.
-    request_start_output_len: usize,
-    /// Number of complete request header blocks forwarded to hyper since last drain.
-    dispatched_requests: usize,
+    deferred_after_upgrade: Vec<u8>,
 }
 
 impl Default for Http1FramingGuard {
@@ -116,15 +112,33 @@ impl Http1FramingGuard {
             state: State::Http2Preface(0),
             framing: Framing::default(),
             output: Vec::new(),
-            request_start_output_len: 0,
-            dispatched_requests: 0,
+            deferred_after_upgrade: Vec::new(),
         }
     }
 
-    /// Transitions the guard permanently into passthrough mode (used after a confirmed
-    /// `HTTP/1.1 101 Switching Protocols` response).
-    pub fn enter_passthrough(&mut self) {
+    /// Confirms that the server answered `101 Switching Protocols`: moves any bytes received
+    /// after the `Upgrade` request straight to output untouched and enters passthrough mode.
+    pub fn confirm_upgrade(&mut self) {
         self.state = State::Passthrough;
+        if !self.deferred_after_upgrade.is_empty() {
+            self.output
+                .extend_from_slice(&std::mem::take(&mut self.deferred_after_upgrade));
+        }
+    }
+
+    /// Records that the server answered an `Upgrade` request with a non-101 status: replays
+    /// any bytes held after the `Upgrade` request through normal HTTP/1.1 inspection.
+    pub fn decline_upgrade(&mut self) -> GuardOutcome {
+        if self.state != State::AwaitingUpgradeDecision {
+            return GuardOutcome::Continue;
+        }
+        self.state = State::Method(Vec::new());
+        let held = std::mem::take(&mut self.deferred_after_upgrade);
+        if held.is_empty() {
+            GuardOutcome::Continue
+        } else {
+            self.feed(&held)
+        }
     }
 
     /// Feeds incoming wire bytes into the guard.
@@ -139,10 +153,7 @@ impl Http1FramingGuard {
                 at += take;
                 let rem = left - take as u64;
                 self.state = match (&self.state, rem) {
-                    (State::Body(_), 0) => {
-                        self.request_start_output_len = self.output.len();
-                        State::Method(Vec::new())
-                    }
+                    (State::Body(_), 0) => State::Method(Vec::new()),
                     (State::Body(_), rem) => State::Body(rem),
                     (_, 0) => State::ChunkEnd(0),
                     (_, rem) => State::ChunkData(rem),
@@ -153,9 +164,13 @@ impl Http1FramingGuard {
                 self.output.extend_from_slice(&input[at..]);
                 return GuardOutcome::Continue;
             }
+            if self.state == State::AwaitingUpgradeDecision {
+                self.deferred_after_upgrade.extend_from_slice(&input[at..]);
+                return GuardOutcome::Continue;
+            }
             match self.step(input[at]) {
                 GuardOutcome::Continue => at += 1,
-                other => return other,
+                other @ GuardOutcome::BodyError(_) => return other,
             }
         }
         GuardOutcome::Continue
@@ -163,19 +178,19 @@ impl Http1FramingGuard {
 
     /// Takes buffered output bytes ready to pass to hyper.
     pub fn take_output(&mut self) -> Vec<u8> {
-        self.request_start_output_len = 0;
         std::mem::take(&mut self.output)
-    }
-
-    /// Takes the count of request header blocks newly forwarded to hyper since the last call.
-    pub fn take_dispatched_requests(&mut self) -> usize {
-        std::mem::take(&mut self.dispatched_requests)
     }
 
     /// Whether the guard is currently in passthrough mode.
     #[must_use]
     pub fn is_passthrough(&self) -> bool {
         self.state == State::Passthrough
+    }
+
+    /// Whether the guard is holding post-`Upgrade` bytes pending the server's status line.
+    #[must_use]
+    pub fn is_awaiting_upgrade(&self) -> bool {
+        self.state == State::AwaitingUpgradeDecision
     }
 
     fn step(&mut self, byte: u8) -> GuardOutcome {
@@ -189,7 +204,10 @@ impl Http1FramingGuard {
             State::ChunkSize(buf) => self.step_chunk_size(buf, byte),
             State::ChunkEnd(pos) => self.step_chunk_end(pos, byte),
             State::Trailer(buf) => self.step_trailer(buf, byte),
-            State::Body(_) | State::ChunkData(_) | State::Passthrough => {
+            State::Body(_)
+            | State::ChunkData(_)
+            | State::AwaitingUpgradeDecision
+            | State::Passthrough => {
                 self.state = state;
                 GuardOutcome::Continue
             }
@@ -207,7 +225,6 @@ impl Http1FramingGuard {
             }
             return GuardOutcome::Continue;
         }
-        // Not an HTTP/2 preface: replay the matched prefix bytes plus `byte` through HTTP/1.1.
         self.state = State::Method(Vec::new());
         for &b in &HTTP2_PREFACE[..matched] {
             let outcome = self.step(b);
@@ -225,7 +242,6 @@ impl Http1FramingGuard {
         } else if byte == b'\n' {
             if buf.is_empty() || buf == b"\r" {
                 // RFC 9112 section 2.2: ignore leading empty lines before the request-line.
-                self.request_start_output_len = self.output.len();
                 self.state = State::Method(Vec::new());
             } else {
                 self.framing = Framing::default();
@@ -274,9 +290,8 @@ impl Http1FramingGuard {
     fn step_header(&mut self, mut buf: Vec<u8>, byte: u8) -> GuardOutcome {
         self.framing.header_bytes = self.framing.header_bytes.saturating_add(1);
         if self.framing.header_bytes > MAX_HEADER_BLOCK_BYTES || buf.len() >= MAX_LINE_BYTES {
-            // Reject oversized header blocks deterministically so held Transfer-Encoding lines
-            // can never be silently dropped.
-            self.output.extend_from_slice(b"Transfer-Encoding: invalid\r\n\r\n");
+            self.output
+                .extend_from_slice(b"Transfer-Encoding: invalid\r\n\r\n");
             self.state = State::Passthrough;
             return GuardOutcome::Continue;
         }
@@ -313,8 +328,8 @@ impl Http1FramingGuard {
         GuardOutcome::Continue
     }
 
-    fn step_chunk_end(&mut self, stage: u8, byte: u8) -> GuardOutcome {
-        if stage == 0 {
+    fn step_chunk_end(&mut self, pos: u8, byte: u8) -> GuardOutcome {
+        if pos == 0 {
             if byte != b'\r' {
                 return GuardOutcome::BodyError("expected CR after chunk data");
             }
@@ -338,7 +353,6 @@ impl Http1FramingGuard {
             self.output.extend_from_slice(&buf);
             self.output.push(b'\n');
             self.state = if line.is_empty() {
-                self.request_start_output_len = self.output.len();
                 State::Method(Vec::new())
             } else {
                 State::Trailer(Vec::new())
@@ -378,6 +392,12 @@ impl Http1FramingGuard {
                         }
                     }
                 } else {
+                    if self.framing.te_codings.len() >= MAX_TE_CODINGS {
+                        self.output
+                            .extend_from_slice(b"Transfer-Encoding: invalid\r\n\r\n");
+                        self.state = State::Passthrough;
+                        return GuardOutcome::Continue;
+                    }
                     self.framing.te_codings.push("\u{FFFD}".to_owned());
                 }
                 self.state = State::Header(Vec::new());
@@ -392,13 +412,14 @@ impl Http1FramingGuard {
                         digits.then(|| trimmed.parse::<u64>().ok()).flatten(),
                     ) {
                         (None, Some(len)) => self.framing.length = Some(len),
-                        // Identical Content-Length values are accepted by hyper on keep-alive.
                         (Some(existing), Some(len)) if existing == len => {}
                         _ => self.framing.ambiguous_length = true,
                     }
                 } else {
                     self.framing.ambiguous_length = true;
                 }
+            } else if name.eq_ignore_ascii_case(b"upgrade") {
+                self.framing.upgrade = true;
             }
         }
 
@@ -411,34 +432,28 @@ impl Http1FramingGuard {
     fn finish_header_block(&mut self, raw_end: &[u8]) -> GuardOutcome {
         if self.framing.saw_te {
             let codings = &self.framing.te_codings;
-            let final_is_chunked = codings.last().is_some_and(|c| c == "chunked");
-            let chunked_count = codings.iter().filter(|c| c.as_str() == "chunked").count();
+            let single_chunked = codings.len() == 1 && codings[0] == "chunked";
             let has_cl_conflict =
                 self.framing.length.is_some() || self.framing.ambiguous_length;
 
-            // RFC 9112 section 6.3 & 7:
-            // - empty TE list, non-chunked final coding, repeated `chunked`, or TE+CL conflict -> 400
-            if codings.is_empty() || !final_is_chunked || chunked_count > 1 || has_cl_conflict {
-                self.output.extend_from_slice(b"Transfer-Encoding: invalid\r\n");
+            // Accept only a single effective `chunked` coding (after ignoring empty list
+            // elements per RFC 9110 section 5.6.1). Empty lists, repeated `chunked`, unknown
+            // codings (e.g. `gzip, chunked`), non-chunked final codings, and TE+CL conflicts are
+            // rewritten to `Transfer-Encoding: invalid` so hyper rejects with 400 in response
+            // order and closes the connection.
+            if !single_chunked || has_cl_conflict {
+                self.output
+                    .extend_from_slice(b"Transfer-Encoding: invalid\r\n");
                 self.output.extend_from_slice(raw_end);
                 self.output.push(b'\n');
                 self.state = State::Passthrough;
                 return GuardOutcome::Continue;
             }
 
-            // RFC 9112 section 6.1: unknown coding before final `chunked` (e.g. `gzip, chunked`) -> 501.
-            if codings.iter().any(|c| c != "chunked") {
-                // Drop only the rejected request's partial bytes so earlier pipelined requests remain intact.
-                self.output.truncate(self.request_start_output_len);
-                self.state = State::Passthrough;
-                return GuardOutcome::DirectReject(501);
-            }
-
-            // Valid single `chunked` (after ignoring empty list elements).
-            self.output.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+            self.output
+                .extend_from_slice(b"Transfer-Encoding: chunked\r\n");
             self.output.extend_from_slice(raw_end);
             self.output.push(b'\n');
-            self.dispatched_requests += 1;
             self.state = State::ChunkSize(Vec::new());
             return GuardOutcome::Continue;
         }
@@ -446,16 +461,12 @@ impl Http1FramingGuard {
         self.output.extend_from_slice(raw_end);
         self.output.push(b'\n');
         if self.framing.ambiguous_length {
-            // Conflicting or invalid Content-Length: hyper responds 400 and closes.
             self.state = State::Passthrough;
             return GuardOutcome::Continue;
         }
-        self.dispatched_requests += 1;
         self.state = match self.framing.length {
-            None | Some(0) => {
-                self.request_start_output_len = self.output.len();
-                State::Method(Vec::new())
-            }
+            None | Some(0) if self.framing.upgrade => State::AwaitingUpgradeDecision,
+            None | Some(0) => State::Method(Vec::new()),
             Some(len) => State::Body(len),
         };
         GuardOutcome::Continue
@@ -590,17 +601,11 @@ pub struct Http1GuardIo<S> {
     guard: Http1FramingGuard,
     pending_read: Vec<u8>,
     deferred_body_error: Option<&'static str>,
-    /// Number of complete requests delivered to hyper whose responses have not yet been flushed.
-    in_flight: usize,
-    /// Pending direct rejection waiting for `pending_read` to drain and `in_flight` to reach 0.
-    pending_reject: Option<&'static [u8]>,
-    reject_write: Option<(&'static [u8], usize)>,
     rejected_eof: bool,
     read_waker: Option<Waker>,
     /// Prefix of the current outbound response status line, used to detect confirmed `101`.
     response_prefix: Vec<u8>,
     at_response_start: bool,
-    /// Whether `poll_write` has written at least one byte since the last completed response flush.
     wrote_in_current_response: bool,
 }
 
@@ -613,45 +618,12 @@ impl<S> Http1GuardIo<S> {
             guard: Http1FramingGuard::new(),
             pending_read: Vec::new(),
             deferred_body_error: None,
-            in_flight: 0,
-            pending_reject: None,
-            reject_write: None,
             rejected_eof: false,
             read_waker: None,
             response_prefix: Vec::new(),
             at_response_start: true,
             wrote_in_current_response: false,
         }
-    }
-}
-
-impl<S: AsyncWrite + Unpin> Http1GuardIo<S> {
-    fn poll_write_rejection(&mut self, cx: &mut Context<'_>) -> Option<Poll<io::Result<()>>> {
-        let (response, written) = self.reject_write.as_mut()?;
-        while *written < response.len() {
-            match Pin::new(&mut self.inner).poll_write(cx, &response[*written..]) {
-                Poll::Ready(Ok(0)) => {
-                    self.reject_write = None;
-                    self.rejected_eof = true;
-                    return Some(Poll::Ready(Ok(())));
-                }
-                Poll::Ready(Ok(n)) => *written += n,
-                Poll::Ready(Err(e)) => {
-                    self.reject_write = None;
-                    self.rejected_eof = true;
-                    return Some(Poll::Ready(Err(e)));
-                }
-                Poll::Pending => return Some(Poll::Pending),
-            }
-        }
-        Some(match Pin::new(&mut self.inner).poll_flush(cx) {
-            Poll::Ready(_) => {
-                self.reject_write = None;
-                self.rejected_eof = true;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Pending => Poll::Pending,
-        })
     }
 }
 
@@ -662,10 +634,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Http1GuardIo<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-
-        if let Some(poll) = this.poll_write_rejection(cx) {
-            return poll;
-        }
 
         if this.rejected_eof {
             return Poll::Ready(Ok(()));
@@ -683,17 +651,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Http1GuardIo<S> {
                 this.rejected_eof = true;
                 return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, reason)));
             }
-            if let Some(response) = this.pending_reject {
-                if this.in_flight > 0 {
-                    this.read_waker = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
-                this.pending_reject = None;
-                this.reject_write = Some((response, 0));
-                return Pin::new(this).poll_read(cx, buf);
-            }
             if this.guard.is_passthrough() {
                 return Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
+            if this.guard.is_awaiting_upgrade() {
+                this.read_waker = Some(cx.waker().clone());
+                return Poll::Pending;
             }
             if iters >= MAX_READ_ITERS_PER_POLL {
                 cx.waker().wake_by_ref();
@@ -711,29 +674,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Http1GuardIo<S> {
                     }
                     match this.guard.feed(filled) {
                         GuardOutcome::Continue => {
-                            this.in_flight += this.guard.take_dispatched_requests();
                             let out = this.guard.take_output();
                             if !out.is_empty() {
                                 this.pending_read.extend_from_slice(&out);
                             }
-                        }
-                        GuardOutcome::DirectReject(501) => {
-                            this.in_flight += this.guard.take_dispatched_requests();
-                            let out = this.guard.take_output();
-                            if !out.is_empty() {
-                                this.pending_read.extend_from_slice(&out);
-                            }
-                            this.pending_reject = Some(RESPONSE_501);
-                        }
-                        GuardOutcome::DirectReject(_) => {
-                            this.rejected_eof = true;
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "rejected HTTP/1.1 request",
-                            )));
                         }
                         GuardOutcome::BodyError(reason) => {
-                            this.in_flight += this.guard.take_dispatched_requests();
                             let out = this.guard.take_output();
                             if out.is_empty() {
                                 this.rejected_eof = true;
@@ -770,10 +716,38 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Http1GuardIo<S> {
                 let take = need.min(n);
                 this.response_prefix.extend_from_slice(&buf[..take]);
                 if this.response_prefix.len() >= 12 {
-                    if this.response_prefix.starts_with(b"HTTP/1.1 101")
-                        || this.response_prefix.starts_with(b"HTTP/1.0 101")
-                    {
-                        this.guard.enter_passthrough();
+                    let is_101 = this.response_prefix.starts_with(b"HTTP/1.1 101")
+                        || this.response_prefix.starts_with(b"HTTP/1.0 101");
+                    let is_100 = this.response_prefix.starts_with(b"HTTP/1.1 100")
+                        || this.response_prefix.starts_with(b"HTTP/1.0 100");
+                    if is_101 {
+                        this.guard.confirm_upgrade();
+                        let out = this.guard.take_output();
+                        if !out.is_empty() {
+                            this.pending_read.extend_from_slice(&out);
+                        }
+                        if let Some(waker) = this.read_waker.take() {
+                            waker.wake();
+                        }
+                    } else if !is_100 && this.guard.is_awaiting_upgrade() {
+                        match this.guard.decline_upgrade() {
+                            GuardOutcome::Continue => {
+                                let out = this.guard.take_output();
+                                if !out.is_empty() {
+                                    this.pending_read.extend_from_slice(&out);
+                                }
+                            }
+                            GuardOutcome::BodyError(reason) => {
+                                let out = this.guard.take_output();
+                                if !out.is_empty() {
+                                    this.pending_read.extend_from_slice(&out);
+                                }
+                                this.deferred_body_error = Some(reason);
+                            }
+                        }
+                        if let Some(waker) = this.read_waker.take() {
+                            waker.wake();
+                        }
                     }
                     this.at_response_start = false;
                 }
@@ -788,14 +762,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Http1GuardIo<S> {
         if let Poll::Ready(Ok(())) = poll {
             if this.wrote_in_current_response {
                 this.wrote_in_current_response = false;
-                this.in_flight = this.in_flight.saturating_sub(1);
                 this.response_prefix.clear();
                 this.at_response_start = true;
-                if this.pending_reject.is_some() && this.in_flight == 0 {
-                    if let Some(waker) = this.read_waker.take() {
-                        waker.wake();
-                    }
-                }
             }
         }
         poll
@@ -829,7 +797,6 @@ mod tests {
         assert_eq!(outcome, GuardOutcome::Continue);
         assert!(out.starts_with(b"GET /a\x00b HTTP/1.1\r\n"));
 
-        // Leading empty CRLF before request-line must not bypass target inspection.
         let (outcome, out) = run_guard(&[b"\r\nGET /a#b HTTP/1.1\r\nHost: localhost\r\n\r\n"]);
         assert_eq!(outcome, GuardOutcome::Continue);
         assert!(out.starts_with(b"\r\nGET /a\x00b HTTP/1.1\r\n"));
@@ -841,7 +808,6 @@ mod tests {
 
     #[test]
     fn transfer_encoding_lists_follow_rfc9112() {
-        // Trailing comma (empty list element) is normalized to `chunked`.
         let (outcome, out) = run_guard(&[
             b"POST /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked,\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
         ]);
@@ -851,7 +817,6 @@ mod tests {
             b"POST /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
         );
 
-        // Leading comma and empty header line + chunked are normalized too.
         let (outcome, out) = run_guard(&[
             b"POST /x HTTP/1.1\r\nTransfer-Encoding:\r\nTransfer-Encoding: , chunked,\r\n\r\n0\r\n\r\n",
         ]);
@@ -861,9 +826,9 @@ mod tests {
             b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
         );
 
-        // Repeated chunked, non-chunked final coding (`gzip`, `chunked, gzip`), and TE+CL -> 400.
         for bad_te in [
             b"Transfer-Encoding: chunked, chunked\r\n".as_slice(),
+            b"Transfer-Encoding: gzip, chunked\r\n",
             b"Transfer-Encoding: gzip\r\n",
             b"Transfer-Encoding: chunked, gzip\r\n",
             b"Transfer-Encoding: chunked\r\nContent-Length: 3\r\n",
@@ -880,12 +845,6 @@ mod tests {
                 String::from_utf8_lossy(&out)
             );
         }
-
-        // Unknown coding before final `chunked` (`gzip, chunked`) -> direct 501.
-        let (outcome, _) = run_guard(&[
-            b"POST /x HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
-        ]);
-        assert_eq!(outcome, GuardOutcome::DirectReject(501));
     }
 
     #[test]
@@ -940,48 +899,41 @@ mod tests {
     }
 
     #[test]
-    fn exact_http2_preface_passes_while_pri_http1_and_failed_upgrade_remain_guarded() {
-        // Split exact 24-byte HTTP/2 preface -> Passthrough.
-        let (outcome, out) = run_guard(&[b"PRI * HTTP/", b"2.0\r\n\r\nSM\r\n\r\n", b"\x00#"]);
-        assert_eq!(outcome, GuardOutcome::Continue);
-        assert_eq!(out, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00#");
-
-        // `PRI / HTTP/1.1` followed by raw `#` on keep-alive must NOT bypass guard.
-        let (outcome, out) = run_guard(&[
-            b"PRI / HTTP/1.1\r\nHost: localhost\r\n\r\nGET /a#b HTTP/1.1\r\nHost: localhost\r\n\r\n",
-        ]);
-        assert_eq!(outcome, GuardOutcome::Continue);
-        assert!(
-            String::from_utf8_lossy(&out).contains("GET /a\x00b HTTP/1.1"),
-            "{}",
-            String::from_utf8_lossy(&out)
+    fn upgrade_holds_following_bytes_until_101_or_decline() {
+        // 1. Confirmed 101 preserves raw `#` and arbitrary frame bytes untouched.
+        let mut guard = Http1FramingGuard::new();
+        let req = b"GET /.ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\r\nGET /a#b\r\n";
+        assert_eq!(guard.feed(req), GuardOutcome::Continue);
+        assert_eq!(
+            guard.take_output(),
+            b"GET /.ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\r\n"
         );
+        assert!(guard.is_awaiting_upgrade());
+        guard.confirm_upgrade();
+        assert_eq!(guard.take_output(), b"GET /a#b\r\n");
 
-        // Unconfirmed `Upgrade` header + identical duplicate `Content-Length` must keep guarding.
-        let (outcome, out) = run_guard(&[
-            b"POST /a HTTP/1.1\r\nHost: localhost\r\nUpgrade: arbitrary\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nokGET /b#c HTTP/1.1\r\nHost: localhost\r\n\r\n",
-        ]);
-        assert_eq!(outcome, GuardOutcome::Continue);
+        // 2. Declined upgrade replays held bytes through HTTP/1.1 guard.
+        let mut guard = Http1FramingGuard::new();
+        let req = b"GET /ok HTTP/1.1\r\nHost: localhost\r\nUpgrade: arbitrary\r\n\r\nGET /a#b HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        assert_eq!(guard.feed(req), GuardOutcome::Continue);
+        let _ = guard.take_output();
+        assert!(guard.is_awaiting_upgrade());
+        assert_eq!(guard.decline_upgrade(), GuardOutcome::Continue);
         assert!(
-            String::from_utf8_lossy(&out).contains("GET /b\x00c HTTP/1.1"),
-            "{}",
-            String::from_utf8_lossy(&out)
+            String::from_utf8_lossy(&guard.take_output()).contains("GET /a\x00b HTTP/1.1")
         );
     }
 
     #[test]
-    fn pipelined_request_before_501_is_preserved_in_output() {
-        let mut guard = Http1FramingGuard::new();
-        let combined = concat!(
-            "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            "POST /bad HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
-        );
-        let outcome = guard.feed(combined.as_bytes());
-        assert_eq!(outcome, GuardOutcome::DirectReject(501));
-        assert_eq!(guard.take_dispatched_requests(), 1);
-        assert_eq!(
-            guard.take_output(),
-            b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        );
+    fn exact_http2_preface_passes_while_pri_http1_remains_guarded() {
+        let (outcome, out) = run_guard(&[b"PRI * HTTP/", b"2.0\r\n\r\nSM\r\n\r\n", b"\x00#"]);
+        assert_eq!(outcome, GuardOutcome::Continue);
+        assert_eq!(out, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00#");
+
+        let (outcome, out) = run_guard(&[
+            b"PRI / HTTP/1.1\r\nHost: localhost\r\n\r\nGET /a#b HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ]);
+        assert_eq!(outcome, GuardOutcome::Continue);
+        assert!(String::from_utf8_lossy(&out).contains("GET /a\x00b HTTP/1.1"));
     }
 }

@@ -1529,9 +1529,12 @@ async fn collect_body(body: Incoming, limit: usize) -> Result<Bytes, Refusal> {
     .await
     {
         Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(_)) => Err(Box::new(simple(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body too large",
+        Ok(Err(fireemu_adapter_support::body::CollectBodyError::TooLarge)) => Err(Box::new(
+            simple(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+        )),
+        Ok(Err(fireemu_adapter_support::body::CollectBodyError::Read)) => Err(Box::new(simple(
+            StatusCode::BAD_REQUEST,
+            "invalid request body",
         ))),
         Err(_) => Err(Box::new(simple(
             StatusCode::REQUEST_TIMEOUT,

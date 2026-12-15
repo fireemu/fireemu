@@ -386,24 +386,29 @@ async fn collect_request(
             return Err(Box::new(plain(400, "Invalid request body.")));
         }
     };
+    let mut headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        // A value that is not visible ASCII is kept with replacement characters, so a
+        // condition such as If-Match fails closed instead of disappearing.
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    if let Some(authority) = parts.uri.authority() {
+        headers.retain(|(name, _)| name != "host");
+        headers.push(("host".to_owned(), authority.as_str().to_owned()));
+    }
     Ok(HttpRequest {
         method: parts.method.as_str().to_owned(),
         target: parts
             .uri
             .path_and_query()
             .map_or_else(|| parts.uri.path().to_owned(), |pq| pq.as_str().to_owned()),
-        headers: parts
-            .headers
-            .iter()
-            // A value that is not visible ASCII is kept with replacement characters, so a
-            // condition such as If-Match fails closed instead of disappearing.
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_owned(),
-                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
-                )
-            })
-            .collect(),
+        headers,
         body: body_bytes.into(),
     })
 }
