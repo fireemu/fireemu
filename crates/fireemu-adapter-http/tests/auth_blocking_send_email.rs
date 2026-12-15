@@ -911,3 +911,42 @@ fn the_emulator_profile_never_answers_the_mail_conflicts() {
         assert!(body["oobLink"].is_string(), "{body}");
     }
 }
+
+#[test]
+fn admin_send_oob_code_rejects_non_objects_and_keeps_the_store_usable() {
+    for strict in [false, true] {
+        let (s, _) = state(strict, false);
+        let tenant = create_tenant(&s);
+        for accounts in [
+            format!("{V1}/projects/demo-app/accounts"),
+            format!("{V1}/projects/demo-app/tenants/{tenant}/accounts"),
+        ] {
+            let email = "reset@example.com";
+            create_account(&s, &accounts, email);
+            let path = format!("{accounts}:sendOobCode");
+            let reset = json!({"requestType": "PASSWORD_RESET", "email": email});
+            let (status, answer) = admin(&s, "POST", &path, &Value::Null);
+            assert_eq!(status, 400, "{strict} {path} null: {answer}");
+            assert_eq!(
+                answer["error"]["message"], "MISSING_REQ_TYPE",
+                "{strict} {path} null"
+            );
+            for body in [json!([]), json!(1), json!(false), json!("x")] {
+                let (status, answer) = admin(&s, "POST", &path, &body);
+                assert_eq!(status, 400, "{strict} {path} {body}: {answer}");
+                assert_eq!(
+                    answer,
+                    json!({"error": {
+                        "code": 400,
+                        "message": "INVALID_ARGUMENT",
+                        "errors": [{"message": "INVALID_ARGUMENT", "domain": "global", "reason": "invalid"}]
+                    }}),
+                    "{strict} {path} {body}"
+                );
+                let (status, link) = admin(&s, "POST", &path, &reset);
+                assert_eq!(status, 200, "{strict} {path} after {body}: {link}");
+                assert!(link["oobLink"].is_string(), "{link}");
+            }
+        }
+    }
+}
