@@ -131,6 +131,7 @@ typedef struct {
   femu_slice_t authority;    /* `:authority` */
   femu_slice_t content_type; /* `content-type` */
   femu_slice_t te;           /* `te` */
+  femu_slice_t grpc_encoding; /* First grpc-encoding field, independent of the extras limit. */
   femu_slice_t authorization;/* `authorization` */
   size_t origin_count;       /* Number of `origin` fields, every one counted (an empty value included) */
   femu_slice_t origin;       /* An `origin` value (the only one when `origin_count == 1`) */

@@ -305,6 +305,7 @@ class H2Client:
         return f
 
     def _drain_nonblocking(self, stream_wins, early_frames):
+        timeout = self.s.gettimeout()
         self.s.settimeout(0.0)
         try:
             while True:
@@ -312,8 +313,10 @@ class H2Client:
                 if not ch:
                     break
                 self.buf += ch
-        except (BlockingIOError, OSError):
+        except BlockingIOError:
             pass
+        finally:
+            self.s.settimeout(timeout)
         while len(self.buf) >= 9 and len(self.buf) >= 9 + int.from_bytes(self.buf[:3], "big"):
             n = int.from_bytes(self.buf[:3], "big")
             f = (self.buf[3], self.buf[4], int.from_bytes(self.buf[5:9], "big") & 0x7FFFFFFF, self.buf[9:9 + n])
@@ -356,7 +359,9 @@ class H2Client:
         if send_data:
             pos = 0
             while pos < len(body) or (pos == 0 and len(body) == 0):
+                previous_timeout = self.s.gettimeout()
                 self._drain_nonblocking(stream_wins, early_frames)
+                assert self.s.gettimeout() == previous_timeout
                 if len(body) == 0:
                     self.s.sendall(h2_frame(DATA, END_STREAM, sid, b""))
                     break

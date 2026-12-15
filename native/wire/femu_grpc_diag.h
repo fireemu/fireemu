@@ -28,6 +28,11 @@ typedef struct {
 femu_grpc_diag_t femu_grpc_diagnose(femu_slice_t body, const char *encoding, bool eof);
 /* False for a pending snapshot or if the supplied encoding exceeds the rendering capacity. */
 bool femu_grpc_render(femu_grpc_diag_t d, femu_grpc_status_t *raw, femu_grpc_status_t *firestore);
+bool femu_grpc_encoding_valid(_array const uint8_t *buf, size_t len, size_t capacity)
+  _requires(buf._length == len)
+  _ensures(return ==> len < capacity)
+  _ensures((len == 0 && capacity > 0) ==> return);
+
 bool femu_grpc_tonic_escape(uint8_t b)
   _ensures((b < 33 || b > 126 || b == 37) ==> return);
 

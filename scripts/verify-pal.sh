@@ -414,6 +414,6 @@ verify_kernel "femu_events_config" "native/io/femu_events_config.h" femu_events_
 verify_kernel "femu_host_guard" "native/io/femu_host_guard.h" femu_host_port_ok femu_host_is_ipv4 femu_host_normalize_name
 verify_kernel "femu_fs_managed_export" "native/services/femu_fs_managed_export.h" femu_leveldb_mask_crc femu_fs_managed_collection_limit_ok femu_fs_managed_parse_gcs femu_fs_managed_output_name_local
 
-verify_kernel "femu_grpc_diag" "native/wire/femu_grpc_diag.c" femu_grpc_end_class femu_grpc_tonic_escape
+verify_kernel "femu_grpc_diag" "native/wire/femu_grpc_diag.c" femu_grpc_end_class femu_grpc_tonic_escape femu_grpc_encoding_valid
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

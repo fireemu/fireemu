@@ -136,6 +136,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 #include "femu_fn_subscription.h"
 #include "femu_ps_delivery.h"
 #include "femu_json.h"
+#include "femu_serde_json.h"
 #include "femu_product_registry.h"
 #include "femu_ps_name.h"
 #include "femu_ps_port.h"
@@ -7485,35 +7486,14 @@ static void rt_task_headers(fn_dynbuf_t *out, const femu_json_val_t *headers) {
   fn_db_puts(out, "}");
 }
 
-static const char *rt_task_json_failure(femu_slice_t input, femu_json_err_t err, size_t offset, femu_arena_t *arena) {
-  const char *message = "expected value";
-  size_t first = 0U;
-  while (first < input.len && (input.ptr[first] == ' ' || input.ptr[first] == '\t' ||
-         input.ptr[first] == '\r' || input.ptr[first] == '\n')) first++;
-  if (err == FEMU_JSON_ERR_EOF && input.len - first <= 1U) {
-    unsigned char initial = first == input.len ? 0U : input.ptr[first];
-    message = initial == '{' ? "EOF while parsing an object" :
-              initial == '[' ? "EOF while parsing a list" :
-              initial == '"' ? "EOF while parsing a string" : "EOF while parsing a value";
-  } else if (err == FEMU_JSON_ERR_TRAILING_BYTES) {
-    message = "trailing characters";
-  } else if (err != FEMU_JSON_ERR_SYNTAX || offset != first) {
-    return "the task's httpRequest body is not JSON";
-  }
-  size_t line = 1U;
-  size_t column = err == FEMU_JSON_ERR_EOF ? 0U : 1U;
-  for (size_t i = 0U; i < offset && i < input.len; i++) {
-    if (input.ptr[i] == '\n') {
-      line++;
-      column = err == FEMU_JSON_ERR_EOF ? 0U : 1U;
-    } else {
-      column++;
-    }
-  }
-  char *text = femu_arena_alloc_aligned(arena, 160U, 1U);
-  if (text == NULL) return "the task's httpRequest body is not JSON";
-  (void)snprintf(text, 160U, "the task's httpRequest body is not JSON: %s at line %zu column %zu",
-                 message, line, column);
+static const char *rt_task_json_failure(femu_slice_t input, femu_arena_t *arena) {
+  static const char prefix[] = "the task's httpRequest body is not JSON";
+  char detail[FEMU_SERDE_MESSAGE_SIZE];
+  if (femu_serde_json_check(input, detail)) return prefix;
+  size_t cap = sizeof(prefix) + 2U + sizeof(detail);
+  char *text = femu_arena_alloc_aligned(arena, cap, 1U);
+  if (!text) return prefix;
+  (void)snprintf(text, cap, "%s: %s", prefix, detail);
   return text;
 }
 
@@ -7738,11 +7718,9 @@ static uint16_t rt_task_decode_request(const femu_json_val_t *encoded, bool stri
     return 400U;
   }
   femu_json_val_t body;
-  size_t error_offset = 0U;
-  femu_json_err_t json = femu_json_parse_ex(decoded, arena, (femu_json_parse_opts_t){FEMU_JSON_DEFAULT_MAX_DEPTH, false},
-                                             &body, &error_offset);
+  femu_json_err_t json = femu_json_parse(decoded, arena, &body);
   if (!strict && json != FEMU_JSON_OK && json != FEMU_JSON_ERR_OOM) {
-    *error = rt_task_json_failure(decoded, json, error_offset, arena);
+    *error = rt_task_json_failure(decoded, arena);
     return 400U;
   }
   if (json == FEMU_JSON_ERR_OOM || (!strict && femu_json_write(&body, arena, body_json) != FEMU_JSON_OK) ||

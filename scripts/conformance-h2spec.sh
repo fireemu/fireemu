@@ -42,7 +42,7 @@ fi
 mkdir -p "$out/src"
 git ls-files -co --exclude-standard Makefile native tools test | tar -cf - -T - | tar -xf - -C "$out/src"
 zlib_abs=$(cd "$out/zlib" && pwd)
-make -C "$out/src" -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc)" build/femu_cli \
+make -C "$out/src" -j"${H2SPEC_JOBS:-4}" build/femu_cli \
   CC="$zcc -D_DEFAULT_SOURCE" CFLAGS="-std=c11 -O3 -Wall -Wextra -Werror -I$zlib_abs" \
   LDFLAGS="-lm -pthread -static -L$zlib_abs" > "$out/build.log" 2>&1 || { tail -30 "$out/build.log"; exit 1; }
 cp "$out/src/build/femu_cli" "$out/femu_cli"
@@ -50,12 +50,17 @@ cp "$out/src/build/femu_cli" "$out/femu_cli"
 # h2spec for the target
 sh test/external/fetch.sh h2spec
 (cd build/external/h2spec && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch GOFLAGS=-mod=readonly \
-  go build -trimpath -o ../../h2spec-linux/h2spec ./cmd/h2spec)
+  go build -p "${H2SPEC_JOBS:-4}" -trimpath -o ../../h2spec-linux/h2spec ./cmd/h2spec)
 
 rm -f "$out/report.txt" "$out/junit.xml"
-# The VM works on a disposable copy of this tree; the JUnit report comes back on stdout after a marker line
-sbx vault --cpus 4 --memory 4G -- sh -c \
-  "FEMU_CLI=$out/femu_cli H2SPEC=$out/h2spec H2SPEC_JUNIT=/tmp/h2spec.xml sh test/conformance/h2spec_run.sh; rc=\$?;
+# Only the two executables and the runner belong in the VM. Worktree links may point outside the repository.
+stage=$(mktemp -d "$out/vault.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage/test/conformance"
+cp "$out/femu_cli" "$out/h2spec" "$stage/"
+cp test/conformance/h2spec_run.sh "$stage/test/conformance/"
+sbx vault --cwd "$(cd "$stage" && pwd)" --cpus 4 --memory 4G -- sh -c \
+  "FEMU_CLI=./femu_cli H2SPEC=./h2spec H2SPEC_JUNIT=/tmp/h2spec.xml sh test/conformance/h2spec_run.sh; rc=\$?;
    echo '--- junit ---'; cat /tmp/h2spec.xml; exit \$rc" > "$out/vault.txt" 2> "$out/vault.err" || { tail -30 "$out/vault.txt" "$out/vault.err"; exit 1; }
 sed -n '/^--- junit ---$/,$p' "$out/vault.txt" | sed 1d > "$out/junit.xml"
 sed '/^--- junit ---$/,$d' "$out/vault.txt" > "$out/report.txt"

@@ -854,13 +854,13 @@ static femu_cel_err_t fs_compile_ruleset(const femu_services_t *svc,
                                          char **out_source,
                                          uint32_t *out_line,
                                          uint32_t *out_col,
-                                         femu_cel_diagnostic_t *out_diagnostic) {
+                                         femu_cel_report_t *report) {
   *out_rules = NULL;
   *out_source = NULL;
   if (rules_source.len == 0U) return FEMU_CEL_OK;
-  femu_cel_err_t err = femu_cel_compile_lone_with_diagnostic(
-      rules_source, svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION, out_rules, out_line, out_col,
-      out_diagnostic);
+  bool strict = svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION;
+  femu_cel_err_t err = report ? femu_cel_compile_report(rules_source, strict, out_rules, report)
+                              : femu_cel_compile_lone(rules_source, strict, out_rules, out_line, out_col);
   if (err != FEMU_CEL_OK) return err;
   char *copy = (char *)malloc(rules_source.len + 1U);
   if (copy == NULL) {
@@ -905,7 +905,7 @@ static bool fs_db_ruleset_store(femu_services_t *svc,
 
 static femu_cel_err_t fs_set_default_rules(femu_services_t *svc, femu_slice_t rules_source,
                                            uint32_t *out_line, uint32_t *out_col,
-                                           femu_cel_diagnostic_t *out_diagnostic);
+                                           femu_cel_report_t *report);
 
 static femu_cel_err_t fs_load_database_rules(femu_services_t *svc,
                                              femu_slice_t database,
@@ -913,15 +913,15 @@ static femu_cel_err_t fs_load_database_rules(femu_services_t *svc,
                                              bool declare,
                                              uint32_t *out_line,
                                              uint32_t *out_col,
-                                             femu_cel_diagnostic_t *out_diagnostic) {
+                                             femu_cel_report_t *report) {
   if (svc == NULL) return FEMU_CEL_ERR_SYNTAX;
-  if (fs_is_default_database(database)) return fs_set_default_rules(svc, rules_source, out_line, out_col, out_diagnostic);
+  if (fs_is_default_database(database)) return fs_set_default_rules(svc, rules_source, out_line, out_col, report);
   if (!fs_database_id_is_valid(database)) return FEMU_CEL_ERR_SYNTAX;
   /* Only a declaration names a database without rules; a load at run time must compile. */
   if (rules_source.len == 0U && !declare) return FEMU_CEL_ERR_SYNTAX;
   femu_cel_ruleset_t *rules = NULL;
   char *source = NULL;
-  femu_cel_err_t err = fs_compile_ruleset(svc, rules_source, &rules, &source, out_line, out_col, out_diagnostic);
+  femu_cel_err_t err = fs_compile_ruleset(svc, rules_source, &rules, &source, out_line, out_col, report);
   if (err != FEMU_CEL_OK) return err;
   if (!fs_db_ruleset_store(svc, database, declare, rules, source, rules_source.len)) {
     femu_cel_destroy(rules);
@@ -1276,34 +1276,12 @@ static femu_i128_t next_firestore_commit_ns(const femu_services_t *svc, femu_sli
 
 static femu_cel_err_t fs_set_default_rules(femu_services_t *svc, femu_slice_t rules_source,
                                            uint32_t *out_line, uint32_t *out_col,
-                                           femu_cel_diagnostic_t *out_diagnostic) {
+                                           femu_cel_report_t *report) {
   if (svc == NULL) return FEMU_CEL_ERR_SYNTAX;
-  if (rules_source.len == 0U) {
-    if (svc->active_rules != NULL) {
-      femu_cel_destroy(svc->active_rules);
-      svc->active_rules = NULL;
-    }
-    free(svc->active_rules_source);
-    svc->active_rules_source = NULL;
-    svc->active_rules_source_len = 0U;
-    svc->rules_generation++;
-    svc->rules_interval = 0;
-    return FEMU_CEL_OK;
-  }
-
   femu_cel_ruleset_t *compiled = NULL;
-  femu_cel_err_t err = femu_cel_compile_lone_with_diagnostic(
-      rules_source, svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION, &compiled, out_line, out_col,
-      out_diagnostic);
+  char *scopy = NULL;
+  femu_cel_err_t err = fs_compile_ruleset(svc, rules_source, &compiled, &scopy, out_line, out_col, report);
   if (err != FEMU_CEL_OK) return err;
-
-  char *scopy = (char *)malloc(rules_source.len + 1U);
-  if (scopy == NULL) {
-    femu_cel_destroy(compiled);
-    return FEMU_CEL_ERR_OOM;
-  }
-  memcpy(scopy, rules_source.ptr, rules_source.len);
-  scopy[rules_source.len] = '\0';
 
   if (svc->active_rules != NULL) {
     femu_cel_destroy(svc->active_rules);
@@ -9199,9 +9177,8 @@ static bool fs_handle_put_rules(femu_services_t *svc,
       }
     }
   }
-  uint32_t ln = 1U, cl = 1U;
-  femu_cel_diagnostic_t diagnostic = FEMU_CEL_DIAGNOSTIC_NONE;
-  femu_cel_err_t cerr = fs_load_database_rules(svc, database, rsrc, false, &ln, &cl, &diagnostic);
+  femu_cel_report_t report = {0};
+  femu_cel_err_t cerr = fs_load_database_rules(svc, database, rsrc, false, NULL, NULL, &report);
   if (cerr == FEMU_CEL_ERR_OOM && !femu_slice_eq(database, femu_slice_from_cstr("(default)"))) {
     return reply_json_err(arena, 429U, "Too Many Requests", "RESOURCE_EXHAUSTED",
                           "femu_cli holds no more rulesets of named databases", out_status, out_reason,
@@ -9209,10 +9186,8 @@ static bool fs_handle_put_rules(femu_services_t *svc,
   }
   if (cerr != FEMU_CEL_OK) {
     const char *message = "Failed to compile security rules";
-    char positioned[96];
-    if (firestore_route && official_envelope && diagnostic == FEMU_CEL_DIAGNOSTIC_SEMICOLON_AS_EXPRESSION) {
-      (void)snprintf(positioned, sizeof(positioned), "Error compiling rules:\nL%" PRIu32 ":%" PRIu32
-                     " expected expression, found `;`", ln, cl);
+    char positioned[sizeof(report.message) + 64U];
+    if (firestore_route && official_envelope && femu_cel_render_report(&report, true, positioned, sizeof(positioned))) {
       message = positioned;
     }
     return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", message,
@@ -19412,7 +19387,8 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     femu_doc_path_view_t dvw;
     if (fs_parse_doc_name(arena, doc_name, &dvw) != FEMU_PATH_OK) {
       *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = fs_err_text(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Invalid document path");
+      const char *detail = fs_doc_name_refusal(arena, doc_name, true);
+      *out_grpc_msg = detail ? detail : fs_err_text(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Invalid document path");
       return true;
     }
     femu_tx_entry_t *rtx = NULL;
@@ -20721,7 +20697,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
   }
 
   *out_grpc_status = FEMU_GRPC_UNIMPLEMENTED;
-  *out_grpc_msg = "Method not implemented";
+  *out_grpc_msg = "";
   return true;
 }
 
