@@ -1,0 +1,104 @@
+{
+  "auth/gson/ {\"k\":": {
+    "reason": "Truncated member value. The adapter returns a generic refusal outside the recorded missing-colon shape, while Gson reports EOF.",
+    "native": {
+      "error": "malformed",
+      "message": "customAttributes must be a JSON object"
+    },
+    "reference": {
+      "error": "malformed",
+      "message": "java.io.EOFException: End of input at line 1 column 7 path $.k"
+    }
+  },
+  "auth/gson/": {
+    "reason": "Gson reads empty input as null. The adapter rejects it as malformed before object validation.",
+    "native": {
+      "error": "malformed",
+      "message": "customAttributes must be a JSON object"
+    },
+    "reference": {
+      "value": null,
+      "error": "nonobject",
+      "message": "Not a JSON Object: null"
+    }
+  },
+  "auth/gson/{\"a\":1}x": {
+    "reason": "Gson diagnoses trailing input specifically. The adapter exposes only a generic refusal here.",
+    "native": {
+      "error": "malformed",
+      "message": "customAttributes must be a JSON object"
+    },
+    "reference": {
+      "error": "malformed",
+      "message": "com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 9 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
+    }
+  },
+  "auth/gson/{\"a\" 1}": {
+    "reason": "The adapter recognizes only unquoted ASCII names for the recorded colon diagnostic. Gson also diagnoses quoted names.",
+    "native": {
+      "error": "malformed",
+      "message": "customAttributes must be a JSON object"
+    },
+    "reference": {
+      "error": "colon",
+      "message": "com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 7 path $.a\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+      "line": 1,
+      "column": 7,
+      "path": "$.a"
+    }
+  },
+  "auth/gson/{x:1}": {
+    "reason": "Gson's lenient reader accepts unquoted names. No Firebase recording establishes acceptance, so keep the reference object grammar.",
+    "native": {
+      "error": "malformed",
+      "message": "customAttributes must be a JSON object"
+    },
+    "reference": {
+      "value": {
+        "x": 1
+      }
+    }
+  },
+  "auth/gson/{雪 x": {
+    "reason": "The adapter limits echoed names to ASCII. Gson also reports a Unicode path.",
+    "native": {
+      "error": "malformed",
+      "message": "customAttributes must be a JSON object"
+    },
+    "reference": {
+      "error": "colon",
+      "message": "com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 5 path $.雪\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+      "line": 1,
+      "column": 5,
+      "path": "$.雪"
+    }
+  },
+  "auth/gson/{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b": {
+    "reason": "The adapter caps echoed path names at 64 bytes. Gson reports all 65 characters.",
+    "native": {
+      "error": "malformed",
+      "message": "customAttributes must be a JSON object"
+    },
+    "reference": {
+      "error": "colon",
+      "message": "com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 69 path $.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+      "line": 1,
+      "column": 69,
+      "path": "$.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "auth/gson/{x y                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             ": {
+    "reason": "The adapter caps diagnostic scans at 1024 bytes. Gson still diagnoses the missing colon at 1025 bytes.",
+    "native": {
+      "error": "malformed",
+      "message": "customAttributes must be a JSON object"
+    },
+    "reference": {
+      "error": "colon",
+      "message": "com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 5 path $.x\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+      "line": 1,
+      "column": 5,
+      "path": "$.x"
+    }
+  }
+}

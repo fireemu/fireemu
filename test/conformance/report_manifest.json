@@ -744,6 +744,18 @@
       "parser": "conformance_cel_programs"
     },
     {
+      "target": "conformance-own-grammars",
+      "tier": "standalone",
+      "aggregates": ["conformance", "conformance-all"],
+      "component": "RTDB JSON, Auth customAttributes and Eventarc ordered JSON",
+      "source_dirs": ["native/rtdb/", "native/services/", "native/functions/"],
+      "oracle_kind": "library",
+      "oracle_name": "fireemu and Gson",
+      "oracle_version": "fireemu b36fa01dd, Gson 2.11.0",
+      "requires": ["java"],
+      "parser": "conformance_own_grammars"
+    },
+    {
       "target": "conformance-oracle-sources",
       "tier": "standalone",
       "aggregates": [

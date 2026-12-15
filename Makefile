@@ -886,3 +886,20 @@ verify-all-full:
 
 # The protobuf and gRPC framing library comparisons need no Rust binary.
 conformance: conformance-proto-diag conformance-grpc-diag
+
+OWN_GRAMMAR_OBJS := $(addprefix $(OBJ_ROOT)/cli/test/conformance/own_,auth.o event.o rtdb.o)
+-include $(OWN_GRAMMAR_OBJS:.o=.d)
+build/conformance/own_grammars_driver: $(OWN_GRAMMAR_OBJS)
+.PHONY: conformance-own-grammars
+conformance: conformance-own-grammars
+conformance-own-grammars: build/conformance/own_grammars_driver
+	cargo build --locked -j4 --manifest-path tools/diff-oracle/Cargo.toml
+	python3 test/conformance/compare_own_grammars.py $< $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)/debug/femu-diff-oracle
+
+OWN_CBMC = PATH="/usr/bin:$$PATH" cbmc -DFEMU_SCALAR_SCANS $(CPPFLAGS) --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null
+.PHONY: verify-own-grammars
+verify-own-grammars:
+	$(OWN_CBMC) verification/cbmc/verify_auth_custom_attributes.c --function proof_auth_custom_attributes --unwind 8 --unwindset __builtin___vsnprintf_chk.0:321,__builtin___vsnprintf_chk.1:321
+	$(OWN_CBMC) verification/cbmc/verify_own_rtdb.c --function proof_own_rtdb --unwind 4 --unwindset strlen.0:10,__builtin___vsnprintf_chk.1:201 --slice-formula
+	$(OWN_CBMC) verification/cbmc/own_event.c --unwind 5 --unwindset __builtin___strcpy_chk.0:32 --drop-unused-functions --object-bits 12 --slice-formula
+	$(OWN_CBMC) verification/cbmc/own_event.c --function proof_eventarc_leaf --unwind 5 --unwindset __builtin___strcpy_chk.0:32,strchr.0:22 --drop-unused-functions --object-bits 12 --slice-formula
