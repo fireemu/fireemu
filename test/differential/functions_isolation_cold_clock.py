@@ -102,6 +102,8 @@ def sample(binary, reference, sdk, root, row):
     else:
         args += ["--runner-script", ROOT / "tools/runner-node/femu_runner.mjs"]
     env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(root), "TMPDIR": str(root)}
+    # A reference built outside a release package finds its Node runner only through this variable.
+    env.update({key: os.environ[key] for key in ("FIREEMU_RUNNER_NODE",) if key in os.environ})
     with log.open("w") as stream:
         child = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=stream, stderr=stream)
         try:

@@ -57,6 +57,8 @@ exports.selectedHosts = onRequest((req, res) => {
     else:
         args += ["--runner-script", ROOT / "tools/runner-node/femu_runner.mjs"]
     environment = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(root / "home"), "LANG": "C"}
+    # A reference built outside a release package finds its Node runner only through this variable.
+    environment.update({key: os.environ[key] for key in ("FIREEMU_RUNNER_NODE",) if key in os.environ})
     if not reference:
         # Preserve the compiler wrapper's trace and replay controls for the native child.
         environment.update({key: os.environ[key] for key in ("TMT_C_TRACE_DIR", "TMT_C_MUTANT") if key in os.environ})
