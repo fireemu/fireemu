@@ -9,11 +9,13 @@ Poll == /\ result = "waiting"
         /\ phase' \in {"pending", "complete", "failed"}
         /\ result' = CASE phase' = "complete" -> "pass"
                         [] phase' = "failed" -> "fail"
-                        [] remaining' = 0 -> "timeout"
+                        [] (phase' = "pending" /\ remaining' = 0) -> "timeout"
                         [] OTHER -> "waiting"
 Next == Poll \/ (result # "waiting" /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Poll)
-Confirmed == (result = "pass") <=> (phase = "complete")
+Confirmed == /\ ((result = "pass") <=> (phase = "complete"))
+             /\ ((result = "fail") <=> (phase = "failed"))
+             /\ ((result = "timeout") <=> (phase = "pending" /\ remaining = 0))
 Bounded == result = "waiting" => remaining > 0
 Terminates == <>(result # "waiting")
 ====

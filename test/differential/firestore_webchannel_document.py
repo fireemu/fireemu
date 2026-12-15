@@ -1,4 +1,8 @@
 """Compare public Firestore WebChannel subscriptions and write streams in both delivery modes."""
+
+if not __debug__:
+    raise SystemExit("This comparison requires assertions. Disable Python optimization.")
+
 import argparse
 import base64
 import csv
@@ -54,7 +58,7 @@ def daemon(binary, profile, reference):
                         process.wait()
 
 
-def request(host, method, path, body=None, token="owner", content_type="application/json", origin=None):
+def request_raw(host, method, path, body=None, token="owner", content_type="application/json", origin=None):
     owned = not isinstance(host, http.client.HTTPConnection)
     connection = http.client.HTTPConnection(host, timeout=5) if owned else host
     try:
@@ -65,10 +69,15 @@ def request(host, method, path, body=None, token="owner", content_type="applicat
             headers["Authorization"] = f"Bearer {token}"
         connection.request(method, path, body, headers)
         response = connection.getresponse()
-        return response.status, dict((key.lower(), val) for key, val in response.getheaders()), response.read()
+        return response.status, response.getheaders(), response.read()
     finally:
         if owned:
             connection.close()
+
+
+def request(host, method, path, body=None, token="owner", content_type="application/json", origin=None):
+    status, raw_headers, body = request_raw(host, method, path, body, token, content_type, origin)
+    return status, dict((key.lower(), val) for key, val in raw_headers), body
 
 
 def frames(body):
@@ -91,6 +100,7 @@ class Subscription:
         self.host = host
         self.aid = 0
         self.offset = 1
+        self.poll_headers = []
         status, headers, body = self.http("POST", {"database": database, "VER": 8, "RID": 1}, target, 0)
         assert status == 200, (status, body)
         self.sid = headers["x-http-session-id"]
@@ -111,9 +121,14 @@ class Subscription:
         self.offset += 1
 
     def poll(self):
-        status, _, body = self.http("GET", {"SID": self.sid, "RID": "rpc", "AID": self.aid,
-                                            "CI": 1, "TYPE": "xmlhttp", "TO": 100})
+        path = self.channel + "?" + urlencode({"SID": self.sid, "RID": "rpc", "AID": self.aid,
+                                               "CI": 1, "TYPE": "xmlhttp", "TO": 100})
+        status, raw_headers, body = request_raw(
+            self.host, "GET", path, None,
+            token=self.token, origin=self.origin, content_type="application/x-www-form-urlencoded",
+        )
         assert status == 200, (status, body)
+        self.poll_headers.append(normalize_headers(raw_headers, polling=True))
         out = []
         for aid, payload in frames(body):
             message, = payload
@@ -397,11 +412,24 @@ def snapshot(sub, response):
     return rows
 
 
+def normalize_headers(raw_headers, polling=False):
+    # Hyper adds a wall-clock Date. For CI=1 finite polls, C frames with Content-Length + Connection: keep-alive
+    # while hyper frames with Transfer-Encoding: chunked; preserve all application/CORS headers and duplicates.
+    skip = {"date", "content-length", "transfer-encoding", "connection"} if polling else {"date"}
+    return sorted((name.lower(), value) for name, value in raw_headers if name.lower() not in skip)
+
+
 def stream_headers(response):
     if response is None:
         return []
-    # Hyper adds a wall-clock Date. Preserve duplicates and all application headers.
-    return sorted((name.lower(), value) for name, value in response.getheaders() if name.lower() != "date")
+    return normalize_headers(response.getheaders())
+
+
+def poll_headers_summary(sub):
+    assert sub.poll_headers, "expected at least one CI=1 poll response"
+    unique = {tuple(h) for h in sub.poll_headers}
+    assert len(unique) == 1, f"inconsistent CI=1 poll headers: {sub.poll_headers}"
+    return sub.poll_headers[0]
 
 
 def delivered_change(rows):
@@ -421,7 +449,10 @@ def stream_case(binary, reference, profile, ci, rpc, origin):
             if rpc == "Listen":
                 initial = event_sequence(snapshot(sub, response))
                 set_value(host, 42)
-                return headers, initial, delivered_change(snapshot(sub, response))
+                change = delivered_change(snapshot(sub, response))
+                if ci == "1":
+                    headers = poll_headers_summary(sub)
+                return headers, initial, change
             watcher = Subscription(host, add_target(), origin=origin)
             with backchannel(watcher, "0") as watch:
                 watch_headers = stream_headers(watch)
@@ -450,7 +481,7 @@ def stream_case(binary, reference, profile, ci, rpc, origin):
             sub.forward({"streamToken": invalid})
             failure, = sub.poll()
             assert failure["error"]["status"] == "FAILED_PRECONDITION"
-            return (headers, watch_headers, changes, sorted(first), sorted(second), second["writeResults"], second["commitTime"],
+            return (headers, poll_headers_summary(sub), watch_headers, changes, sorted(first), sorted(second), second["writeResults"], second["commitTime"],
                     json.loads(body)["fields"], failure)
 
 

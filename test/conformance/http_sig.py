@@ -2,6 +2,7 @@
 import csv
 import hashlib
 import json
+import os
 import random
 import re
 import tempfile
@@ -11,7 +12,7 @@ from email.parser import BytesParser
 from pathlib import Path
 
 DRIVER = 'build/conformance/http_sig_driver'
-ORACLE = 'build/http-sig/debug/http-sig-oracle'
+ORACLE = os.environ.get('FEMU_HTTP_SIG_ORACLE', 'build/http-sig/debug/http-sig-oracle')
 checks = failures = 0
 
 

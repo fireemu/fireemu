@@ -22,7 +22,10 @@ import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DRIVER = os.path.join(ROOT, "build", "conformance", "utf8_driver")
-ORACLE = os.path.join(ROOT, "tools", "conformance-oracle", "target", "release", "conformance-oracle")
+ORACLE = os.environ.get(
+    "FEMU_CONFORMANCE_ORACLE",
+    os.path.join(ROOT, "build", "conformance-oracle", "release", "conformance-oracle"),
+)
 
 
 def expected_step(b):

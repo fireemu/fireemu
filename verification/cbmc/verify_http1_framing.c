@@ -7,8 +7,16 @@
 #define SHORT 6U
 
 size_t nondet_size(void);
+uint8_t nondet_u8(void);
 
 static bool is_ows(uint8_t c) { return c == (uint8_t)' ' || c == (uint8_t)'\t'; }
+
+/* RFC 9110 section 5.6.2. Keep both the DFA and witness domain independent of the parser. */
+static bool rfc_tchar(uint8_t c) {
+  return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == 39U || c == '*' ||
+         c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
+}
 
 /* Content-Length = 1*DIGIT with any leading zeros: every short string is taken exactly when it is all digits, with
  * its decimal value. */
@@ -72,13 +80,17 @@ void proof_transfer_codings(void) {
    * The specification reads each element as a match of "chunked" byte by byte, without indexing the input. */
   size_t spec_count = 0U;
   bool spec_last = before;
+  bool spec_invalid = false;
   size_t matched = 0U;
   bool content = false;
   bool broken = false;
   bool gap = false;
+  bool elem_bad = false;
   for (size_t i = 0U; i <= len; i++) {
     if (i == len || bytes[i] == (uint8_t)',') {
       if (content) {
+        if (spec_last) spec_invalid = true;
+        if (elem_bad) spec_invalid = true;
         spec_count++;
         spec_last = !broken && matched == 7U;
       }
@@ -86,17 +98,20 @@ void proof_transfer_codings(void) {
       content = false;
       broken = false;
       gap = false;
+      elem_bad = false;
     } else if (is_ows(bytes[i])) {
       gap = content;
     } else {
       uint8_t lower = bytes[i] >= (uint8_t)'A' && bytes[i] <= (uint8_t)'Z' ? (uint8_t)(bytes[i] + 32U) : bytes[i];
       broken |= gap || matched >= 7U || lower != (uint8_t)"chunked"[matched < 7U ? matched : 0U];
+      elem_bad |= gap || !rfc_tchar(bytes[i]);
       matched += matched < 7U ? 1U : 0U;
       content = true;
     }
   }
   assert(count == spec_count);
   assert(last == spec_last);
+  assert(invalid == spec_invalid);
   /* A coding after a `chunked` from an earlier field line is an error (RFC 9112 section 6.1). */
   if (before && count >= 1U) assert(invalid);
   assert((count == 0U) == !non_ows);
@@ -127,6 +142,38 @@ void proof_transfer_codings_quoted(void) {
   if (quotes == 1U) assert(invalid);
 }
 
+/* Structured quoted-comma witness (7+ bytes, beyond the 6-byte exhaustive proof above): a valid coding with a
+ * quoted parameter containing a comma (`c;p=","` with symbolic tchar names and an optional trailing `,chunked`)
+ * is parsed as one coding (or two with `,chunked`), never split at the quoted comma, and stays valid. */
+void proof_transfer_codings_quoted_comma(void) {
+  uint8_t c_name = nondet_u8();
+  uint8_t p_name = nondet_u8();
+  uint8_t q_inner = nondet_u8();
+  __CPROVER_assume(rfc_tchar(c_name) && rfc_tchar(p_name));
+  __CPROVER_assume(q_inner == (uint8_t)',' || q_inner == (uint8_t)';' || rfc_tchar(q_inner));
+  uint8_t bytes[15];
+  bytes[0] = c_name;
+  bytes[1] = (uint8_t)';';
+  bytes[2] = p_name;
+  bytes[3] = (uint8_t)'=';
+  bytes[4] = (uint8_t)'"';
+  bytes[5] = q_inner;
+  bytes[6] = (uint8_t)'"';
+  bool with_chunked = nondet_size() != 0U;
+  size_t len = 7U;
+  if (with_chunked) {
+    static const char tail[] = ",chunked";
+    for (size_t i = 0U; i < 8U; i++) bytes[7U + i] = (uint8_t)tail[i];
+    len = 15U;
+  }
+  bool last = false;
+  bool invalid = false;
+  size_t count = http1_transfer_codings(femu_slice_from_bytes(bytes, len), &last, &invalid);
+  assert(!invalid);
+  assert(count == (with_chunked ? 2U : 1U));
+  assert(last == with_chunked);
+}
+
 /* A coding list with a final `chunked` after other codings, no Content-Length and HTTP/1.1 is answered 501. */
 void proof_unsupported_coding(void) {
   size_t count = nondet_size();
@@ -154,7 +201,7 @@ void proof_transfer_parameters(void) {
   }
   if (len >= 2U && bytes[0] == (uint8_t)';') {
     bool tokens = true;
-    for (size_t i = 1U; i < len; i++) tokens &= is_tchar(bytes[i]);
+    for (size_t i = 1U; i < len; i++) tokens &= rfc_tchar(bytes[i]);
     if (tokens) assert(!ok);
   }
   if (len >= 4U && bytes[0] == (uint8_t)';') {
@@ -165,7 +212,7 @@ void proof_transfer_parameters(void) {
         equals++;
         shape &= i != 1U && i + 1U < len;
       } else {
-        shape &= is_tchar(bytes[i]);
+        shape &= rfc_tchar(bytes[i]);
       }
     }
     if (shape && equals == 1U) assert(ok);
@@ -216,7 +263,7 @@ void proof_chunk_ext(void) {
         equals++;
         tokens &= i != 1U && i + 1U < len;
       } else {
-        tokens &= is_tchar(bytes[i]);
+        tokens &= rfc_tchar(bytes[i]);
       }
     }
     if (tokens && equals <= 1U) assert(ok);

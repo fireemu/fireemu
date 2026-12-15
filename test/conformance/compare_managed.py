@@ -71,6 +71,19 @@ def compare(size, database, path):
           'body { kind:"__all__" output:"output-0" schema { kind:"__all__" } version:0 }')
 
 
+def no_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def loads_strict(text):
+    return json.loads(text, object_pairs_hook=no_duplicate_keys)
+
+
 def official(root, name, count):
     directory = root / name / "firestore_export"
     metadata = directory / META
@@ -86,12 +99,12 @@ def official(root, name, count):
 
     # Rust fireemu b36fa01dd exec --import, GET each path in protoc EntityProto
     # journal order. Keep typed fields, omit server-generated document times.
-    expected = json.loads(Path(__file__).with_name("managed_imports.json").read_text())[name]
+    expected = loads_strict(Path(__file__).with_name("managed_imports.json").read_text())[name]
     if len(expected) != count or len(values) != 4 * count:
         raise ValueError(f"{name}: incomplete decoded document inventory")
     for index, (project, database, path, fields) in enumerate(expected):
         want = [{"stringValue": s} for s in (project, database, path)] + [fields]
-        actual = [json.loads(v) for v in values[4 * index:4 * index + 4]]
+        actual = [loads_strict(v) for v in values[4 * index:4 * index + 4]]
         # Preserve signed zero and distinguish booleans from integers.
         if json.dumps(actual, sort_keys=True) != json.dumps(want, sort_keys=True):
             raise ValueError(f"{name}: decoded document {index} ({path}) differs from Rust")

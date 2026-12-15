@@ -26,7 +26,10 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DRIVER = os.path.join(ROOT, "build", "conformance", "re2_driver")
-ORACLE = os.path.join(ROOT, "tools", "conformance-oracle", "target", "release", "conformance-oracle")
+ORACLE = os.environ.get(
+    "FEMU_CONFORMANCE_ORACLE",
+    os.path.join(ROOT, "build", "conformance-oracle", "release", "conformance-oracle"),
+)
 BASELINE = os.path.join(ROOT, "test", "conformance", "re2_known_differences.json")
 EXHAUSTIVE_BASELINE = os.path.join(ROOT, "test", "conformance", "re2_exhaustive_known_differences.json")
 
@@ -127,8 +130,8 @@ def run_batch(batch, tmp):
     return index, native, ref
 
 
-def run(cmd, lines):
-    return subprocess.run(cmd, input="".join(lines), capture_output=True, text=True, check=True).stdout.splitlines()
+def run(cmd, lines, *, timeout=None):
+    return subprocess.run(cmd, input="".join(lines), timeout=timeout, capture_output=True, text=True, check=True).stdout.splitlines()
 
 
 def checked_rows(index, native, ref):
@@ -224,21 +227,29 @@ def compare_diagnostics():
             ref_lines.append(f"P {encoded}\n")
     with open(os.path.join(ROOT, "test/conformance/re2_runtime_differences.json"), encoding="utf-8") as f:
         cases = json.load(f)
-    runtime = [("a?" * 20 + "b", "a" * 20), ("(a|aa)*b", "a" * 24)]
-    pins = {(case["pattern"], case["text"]): case for case in cases}
-    if len(pins) != len(cases) or not set(pins).issubset(runtime):
-        raise ValueError("missing, stale or duplicate RE2 runtime pins")
+    runtime = [
+        ("a?" * 20 + "b", "a" * 20),
+        ("(a|aa)*b", "a" * 24),
+        ("(?:.*a){25}b", "a" * 10_000),
+    ]
+    pins = {}
+    for case in cases:
+        ch, n = case["text_repeat"]
+        key = (case["pattern"], ch * n, case["operation"])
+        if key in pins or not case["why"].strip():
+            raise ValueError("duplicate or unexplained RE2 runtime pin")
+        pins[key] = case
     for pattern, text in runtime:
-        for tag, value in (("P", pattern), ("T", text)):
-            line = f"{tag} {value.encode().hex()}\n"
-            native_lines.append(line)
-            ref_lines.append(line)
-    native = run([DRIVER], native_lines)
+        lines = [f"P {pattern.encode().hex()}\n", f"T {text.encode().hex()}\n"]
+        native_lines.extend(lines)
+        ref_lines.extend(lines)
+    # The unanchored native searches currently rescan every suffix. A timeout is a failure.
+    native = run([DRIVER], native_lines, timeout=180)
     with tempfile.NamedTemporaryFile("w", encoding="ascii") as f:
         f.writelines(ref_lines)
         f.flush()
         ref = json.loads(subprocess.run([ORACLE, "regex", f.name], capture_output=True, text=True,
-                                        check=True).stdout)["value"]
+                                        check=True, timeout=180).stdout)["value"]
     failures = 0
     for i, got, want in checked_rows(range(len(native_lines)), native, ref):
         if i < len(patterns):
@@ -248,16 +259,28 @@ def compare_diagnostics():
             if got == want == "compile ok":
                 continue
         else:
-            case = pins.get(runtime[(i - len(patterns)) // 2])
-            if case is None:
-                text = runtime[(i - len(patterns)) // 2][1].encode().hex()
-                if got == want == f"full=0 rep={text} split={text}":
-                    continue
-                case = {}
-            if case and got != want and case["why"].strip() and got == case["native"] and want == case["reference"]:
-                continue
+            pat, txt = runtime[(i - len(patterns)) // 2]
+            expected = {"full": "0", "rep": txt.encode().hex(), "split": txt.encode().hex()}
+            native_fields = got.split(" ")
+            ref_fields = want.split(" ")
+            if len(native_fields) != len(expected) or len(ref_fields) != len(expected):
+                raise ValueError(f"incomplete RE2 runtime result for {pat}")
+            for op, actual, reference in zip(expected, native_fields, ref_fields):
+                pin = pins.pop((pat, txt, op), None)
+                if pin is None:
+                    if actual == reference == f"{op}={expected[op]}":
+                        continue
+                else:
+                    value = txt.encode().hex() if pin["native"] == "input_hex" else pin["native"]
+                    if actual != reference and actual == f"{op}={value}" and reference == f"{op}={pin['reference']}":
+                        continue
+                failures += 1
+                print(f"FAIL re2 runtime {pat} {op}: native {actual[:120]} / reference {reference[:120]}")
+            continue
         failures += 1
         print(f"FAIL re2 diagnostic {i}: native {got} / reference {want}")
+    if pins:
+        raise ValueError("stale RE2 runtime pins")
     print(f"re2 diagnostics: {len(patterns)} compile errors, {len(cases)} pinned runtime differences, {failures} failures")
     return failures
 

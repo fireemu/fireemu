@@ -140,7 +140,13 @@ def run(command, files):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--driver", default=os.path.join(ROOT, "build/conformance/toml_driver"))
-    parser.add_argument("--oracle", default=os.path.join(ROOT, "tools/conformance-oracle/target/release/conformance-oracle"))
+    parser.add_argument(
+        "--oracle",
+        default=os.environ.get(
+            "FEMU_CONFORMANCE_ORACLE",
+            os.path.join(ROOT, "build/conformance-oracle/release/conformance-oracle"),
+        ),
+    )
     parser.add_argument("--extra", action="append", default=[], help="directory of extra .toml inputs (compatibility check only)")
     parser.add_argument("--report", help="write every mismatch as JSON lines here")
     parser.add_argument("--write-baseline", action="store_true", help="pin the current diagnostic differences")

@@ -1,0 +1,225 @@
+"""Fail-closed evidence tests for scripts/conformance-report.py."""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+script = Path(__file__).resolve().parents[2] / "scripts/conformance-report.py"
+spec = importlib.util.spec_from_file_location("report", script)
+report = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(report)
+
+RELOAD = "Reload supervisor: 12 checks, 0 differences\n"
+RTDB = "strict: 22 RTDB comparisons, 0 differences\nemulator: 24 RTDB comparisons, 0 differences\n"
+RE2 = """re2 partial: 16 rows, 0 failures
+re2 diagnostics: 41 compile errors, 3 pinned runtime differences, 0 failures
+re2 classes: 281 single-character patterns compared on every scalar value, 0 differ
+re2: 3944 regexps (0 refused by both engines), 107792 pairs compared with RE2 (2 pinned differences, 0 non-UTF-8 texts skipped), 125832 lines compared with the reference; 0 failures
+"""
+
+
+DIFF = """Pipeline doubles: 10 cases, 0 differences, seed 1
+50 checks, 0 failures
+[diff-oracle] Verified 10 all-pairs Protobuf decode (0 divergences).
+[diff-oracle] Verified 10 malformed/overwritten Proto3 wire (0 divergences).
+[diff-oracle] Verified 10 UTF-8, UTF-16 (0 divergences).
+[diff-oracle] Verified 10 stateful CoW B+Tree mutations (0 divergences).
+[diff-oracle] Verified 10 f64 JSON texts (0 divergences).
+[diff-oracle] Verified 10 JSON parse, UTF-16 (0 divergences).
+[diff-oracle] Verified 10 SHA-256, Base64 (0 divergences).
+[diff-oracle] 10 RFC 3339 ops matched reference 100%.
+[diff-oracle] 10 HostGuard cases matched reference 100%.
+[diff-oracle] 10 RE2 cases matched reference 100%.
+[diff-oracle] 10 CEL cases matched reference 100%.
+[diff-oracle] FieldTransforms, RunAggregationQuery (0 divergences).
+[diff-oracle] Storage list cases (0 divergences).
+[diff-oracle] Cloud Functions PathPattern (10 differential cases) matched reference (0 divergences).
+[diff-oracle] Pub/Sub names, labels (10 cases: summary) matched reference (0 divergences).
+[diff-oracle] Pub/Sub protobuf codec (1 message; 10 decode cases: summary) matched reference (0 divergences).
+[diff-oracle] RTDB keys (1 name_compare pairs, 1 byte keys), paths (1 parses, 1 joins), numbers (1 pairs), push ids (1 runs), server values (1), multipath updates (1) matched reference (0 divergences).
+[diff-oracle] RTDB tree: 10 script lines matched reference (0 divergences).
+[diff-oracle] RTDB hashes and queries: 10 script lines matched reference (0 divergences).
+[diff-oracle] RTDB JSON: 10 script lines matched reference (0 divergences; 1 double).
+[diff-oracle] RTDB regex admission: 10 literals; 10 matched the reference's `regex_admission::check` (0 divergences; 0 refused by C at its own bound; 0 more asked again under the large bound, 0 left unanswered by the reference and not admitted by C).
+[diff-rtdb-rules] 10 files: 5 loaded and 5 refused by the reference
+[diff-rtdb-rules] ok
+RTDB optional concatenation: 10 Rules cases passed
+RTDB counted expressions: 5 table rows and 5 seeded cases matched
+"""
+
+
+class ParserTests(unittest.TestCase):
+    def test_reload(self):
+        parse = report.parse_diff_reload_supervisor
+        self.assertEqual(parse(RELOAD)[:2], (12, 0))
+        self.assertIsNone(parse(RELOAD + RELOAD)[0])
+        self.assertIsNone(parse(RELOAD.replace("12", "13"))[0])
+
+    def test_rtdb(self):
+        parse = report.parse_diff_rtdb_0800
+        self.assertEqual(parse(RTDB)[:2], (46, 0))
+        self.assertIsNone(parse(RTDB.replace("22", "1").replace("24", "1"))[0])
+        self.assertIsNone(parse(RTDB + RTDB)[0])
+
+    def test_re2(self):
+        parse = report.parse_conformance_re2
+        self.assertEqual(parse(RE2)[1:3], (0, 5))
+        self.assertIsNone(parse(RE2.replace("3 pinned runtime", "1 pinned runtime"))[0])
+        self.assertIsNone(parse(RE2 + RE2)[0])
+        for line in RE2.splitlines(keepends=True):
+            self.assertIsNone(parse(RE2.replace(line, ""))[0])
+            self.assertIsNone(parse(RE2 + line)[0])
+        self.assertNotEqual(parse(RE2.replace("0 failures", "1 failures", 1))[1], 0)
+
+    def test_pipeline_inventory(self):
+        parse = report.parse_diff_pipeline_refusals
+        values = ("0.007814407348632812", "-0.007814407348632812", "1000000.0004882812", "-1000000.0004882812",
+                  "1000000000000000.2", "5e-324", "5.960464477539063e-08", "10000000.0", "2.0", "-0.0")
+        log = "".join(f"{profile} {value} match\n" for profile in ("emulator", "strict") for value in values)
+        self.assertEqual(parse(log)[:2], (20, 0))
+        self.assertIsNone(parse(log.replace("strict -0.0 match", "strict 2.0 match"))[0])
+
+    def test_public_rest(self):
+        ids = report.expected_public_rest_scripts()
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertIn("hosting.py", ids)
+        self.assertIn("hosting-functions-sdk", ids)
+        log = "Functions dotenv: 36 CLI matches, 1 known Rust differences\n"
+        log += "".join(f"[public-rest] ok {name}\n" for name in ids)
+        parse = report.parse_diff_test_public_rest
+        self.assertEqual(parse(log)[:3], (len(ids), 0, 1))
+        self.assertIsNone(parse(log.replace("[public-rest] ok hosting-functions-sdk\n", ""))[0])
+        self.assertIsNone(parse(log.replace("hosting-functions-sdk", "hosting.py"))[0])
+        self.assertIsNone(parse(log + "[public-rest] ok hosting.py\n")[0])
+
+    def test_incomplete_diff(self):
+        self.assertIsNone(report.parse_diff_test("[diff-oracle] Verified 1 all-pairs Protobuf (0 divergences).")[0])
+
+    def test_diff_inventory(self):
+        parse = report.parse_diff_test
+        self.assertEqual(parse(DIFF)[:2], (218, 0))
+        self.assertEqual(parse(DIFF.replace("0 divergences; 0 refused", "2 divergences; 0 refused"))[1], 2)
+        self.assertNotEqual(parse(DIFF.replace("0 left unanswered", "2 left unanswered"))[1], 0)
+        for line in DIFF.splitlines(keepends=True):
+            with self.subTest(line=line):
+                self.assertIsNone(parse(DIFF.replace(line, ""))[0])
+                self.assertIsNone(parse(DIFF + line)[0])
+
+
+class CargoTests(unittest.TestCase):
+    def test_build_target(self):
+        launcher = script.parents[1] / "test/conformance/run_with_oracle.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cargo = root / "cargo"
+            cargo.write_text('#!/bin/sh\ncat "$ARTIFACTS"\n')
+            cargo.chmod(0o755)
+            artifacts = root / "messages"
+            binary = root / "triple/release/conformance-oracle"
+            binary.parent.mkdir(parents=True)
+            binary.symlink_to(sys.executable)
+            stale = root / "release/conformance-oracle"
+            stale.parent.mkdir()
+            stale.symlink_to(sys.executable)
+            env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"], ARTIFACTS=str(artifacts),
+                       FEMU_CONFORMANCE_ORACLE=str(stale))
+            command = [sys.executable, "-B", str(launcher), directory, sys.executable, "-c",
+                       'import os; print(os.environ["FEMU_CONFORMANCE_ORACLE"])']
+
+            def invoke(*paths, name="conformance-oracle"):
+                artifacts.write_text("".join(json.dumps({"reason": "compiler-artifact", "executable": str(path),
+                                                          "target": {"name": name, "kind": ["bin"]}})
+                                             + "\n" for path in paths))
+                return subprocess.run(command, text=True, capture_output=True, env=env, timeout=10)
+
+            self.assertEqual(invoke(binary).stdout.strip(), str(binary))
+            self.assertNotEqual(invoke().returncode, 0)
+            self.assertNotEqual(invoke(binary, stale).returncode, 0)
+            command.insert(3, "--http-sig")
+            command[-1] = 'import os; print(os.environ["FEMU_HTTP_SIG_ORACLE"])'
+            self.assertEqual(invoke(binary, name="http-sig-oracle").stdout.strip(), str(binary))
+            self.assertNotEqual(invoke(stale).returncode, 0)
+
+
+class CacheTests(unittest.TestCase):
+    target = "diff-reload-supervisor"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.ref = self.root / "fireemu"
+        self.ref.write_text("#!/bin/sh\necho fixture\n")
+        self.ref.chmod(0o755)
+        self.output = self.root / "report.json"
+
+        # Keep the worktree hash real while isolating generated evidence outside the fixture repo.
+        tree = self.root / "tree"
+        tree.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=tree, check=True)
+        self.source = tree / "source.c"
+        self.source.write_text("int a;")
+        subprocess.run(["git", "add", "source.c"], cwd=tree, check=True)
+        self.source.write_text("int b;")
+        context = patch.multiple(report, ROOT=tree, git_info=lambda: ("abc", "abc", True))
+        context.start()
+        self.addCleanup(context.stop)
+
+    def invoke(self, *args):
+        argv = [str(script), "--targets", self.target, "--log-dir", str(self.root),
+                "--json-out", str(self.output), "--md-out", str(self.root / "report.md"), *args]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, FEMU_FIREEMU_REFERENCE=str(self.ref)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return report.main()
+
+    def seed(self):
+        original = subprocess.run
+
+        def fake_make(cmd, *args, **kwargs):
+            if cmd[0] == "make":
+                return subprocess.CompletedProcess(cmd, 0, stdout=RELOAD)
+            return original(cmd, *args, **kwargs)
+
+        with patch.object(subprocess, "run", fake_make):
+            self.assertEqual(self.invoke(), 0)
+        self.assertEqual(self.invoke("--from-logs"), 0)
+
+    def test_missing_log(self):
+        self.assertEqual(self.invoke("--from-logs"), 1)
+
+    def test_missing_reference(self):
+        self.ref.unlink()
+        self.assertEqual(self.invoke(), 1)
+
+    def test_reference_bytes(self):
+        self.seed()
+        self.ref.write_text("#!/bin/sh\necho fixture\n# different binary\n")
+        self.assertEqual(self.invoke("--from-logs"), 1)
+
+    def test_worktree_bytes(self):
+        self.seed()
+        self.source.write_text("int c;")
+        self.assertEqual(self.invoke("--from-logs"), 1)
+
+    def test_new_source(self):
+        self.seed()
+        self.source.with_suffix(".h").write_text("int d;")
+        self.assertEqual(self.invoke("--from-logs"), 1)
+
+    def test_unselected_log(self):
+        self.seed()
+        (self.root / "diff-rtdb-0800.log").write_text("incomplete")
+        self.assertEqual(self.invoke("--from-logs"), 0)
+        self.assertEqual(json.loads(self.output.read_text())["summary"]["passed"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

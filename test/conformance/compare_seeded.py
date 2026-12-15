@@ -1,5 +1,6 @@
 """Compare synthetic emulator seeds with the reference signer's Rust dependencies."""
 
+import os
 import random
 import subprocess
 
@@ -20,8 +21,9 @@ def main():
     ).splitlines()
     if not actual or actual.pop(0) != ZERO_BLOCK:
         raise SystemExit("RFC 8439 block mismatch")
+    oracle_bin = os.environ.get("FEMU_CONFORMANCE_ORACLE", "build/conformance-oracle/release/conformance-oracle")
     expected = subprocess.check_output(
-        ["tools/conformance-oracle/target/release/conformance-oracle", "seeded"],
+        [oracle_bin, "seeded"],
         text=True, input="".join(f"{s}\n" for s in seeds),
     ).splitlines()
     if len(actual) != len(seeds) or len(expected) != len(seeds):

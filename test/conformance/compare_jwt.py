@@ -36,7 +36,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import compare_crypto as cc  # noqa: E402
 
-ORACLE = os.path.join(cc.ROOT, "tools", "conformance-oracle", "target", "release", "conformance-oracle")
+ORACLE = os.environ.get(
+    "FEMU_CONFORMANCE_ORACLE",
+    os.path.join(cc.ROOT, "build", "conformance-oracle", "release", "conformance-oracle"),
+)
 KNOWN = os.path.join(HERE, "jwt_known_differences.json")
 
 # RFC 7515 Appendix A.1 (the same token as RFC 7519 3.1) and A.5.

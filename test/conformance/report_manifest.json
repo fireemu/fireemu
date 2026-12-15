@@ -491,6 +491,26 @@
       "parser": "diff_test"
     },
     {
+      "target": "diff-reload-supervisor",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firestore rules reload supervisor",
+      "source_dirs": [
+        "tools/",
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu daemon (rules reload warnings & recovery)",
+      "oracle_version": "fireemu 0.80.0",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "diff_reload_supervisor"
+    },
+    {
       "target": "conformance-proto-grpc",
       "tier": "reference",
       "aggregates": [

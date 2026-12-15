@@ -1,6 +1,7 @@
 """Compare formatting of the same ordered JSON trees, with both angle bracket policies."""
 import csv
 import json
+import os
 import random
 import subprocess
 
@@ -28,7 +29,8 @@ for _ in range(512):
 if len(cases) != 543:
     raise SystemExit("Incomplete pretty case inventory")
 stream = "".join(json.dumps(v, sort_keys=True) + "\n" for v in cases).encode()
-oracle = subprocess.check_output(["tools/conformance-oracle/target/release/conformance-oracle", "pretty"], input=stream)
+oracle_bin = os.environ.get("FEMU_CONFORMANCE_ORACLE", "build/conformance-oracle/release/conformance-oracle")
+oracle = subprocess.check_output([oracle_bin, "pretty"], input=stream)
 actual = subprocess.check_output(["build/conformance/pretty_driver"], input=stream).splitlines()
 expected = []
 for line in oracle.splitlines():
