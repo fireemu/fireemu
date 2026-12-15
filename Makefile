@@ -883,3 +883,6 @@ verify-all-conformance:
 
 verify-all-full:
 	sh scripts/verify-all.sh --all $(VERIFY_ARGS)
+
+# The protobuf and gRPC framing library comparisons need no Rust binary.
+conformance: conformance-proto-diag conformance-grpc-diag

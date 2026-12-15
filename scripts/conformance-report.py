@@ -472,6 +472,43 @@ def parse_diff_test_public_rest(text: str):
     return len(scripts), 0, 0, "public-rest-core + public-rest-functions scripts"
 
 
+def _regex_parser(pattern, inputs_of, diffs_of, known_of, detail_of=lambda m: ""):
+    def parse(text: str):
+        m = re.search(pattern, text)
+        if not m:
+            return None, None, None, ""
+        return inputs_of(m), diffs_of(m), known_of(m), detail_of(m)
+    return parse
+
+
+parse_conformance_cel_programs = _regex_parser(
+    r"(\d+) programs, (\d+) known official difference\(s\), (\d+) unexplained",
+    lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: int(m.group(2)))
+parse_conformance_grpc_diag = _regex_parser(
+    r"gRPC: (\d+) unary bodies, (\d+) raw or normalized",
+    lambda m: int(m.group(1)), lambda m: int(m.group(2)), lambda m: 0)
+parse_conformance_oracle_sources = _regex_parser(
+    r"(\d+) source files and (\d+) oracle excerpts checked, (\d+) changes",
+    lambda m: int(m.group(1)) + int(m.group(2)), lambda m: int(m.group(3)), lambda m: 0,
+    lambda m: f"{m.group(1)} files, {m.group(2)} excerpts")
+parse_conformance_proto_diag = _regex_parser(
+    r"(\d+) cases, (\d+) invalid strings, (\d+) differences",
+    lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: 0,
+    lambda m: f"{m.group(2)} invalid strings")
+parse_conformance_toml_spec = _regex_parser(
+    r"(\d+) valid, (\d+) invalid, (\d+) differences",
+    lambda m: int(m.group(1)) + int(m.group(2)), lambda m: int(m.group(3)), lambda m: 0)
+
+
+def parse_conformance_toml_library(text: str):
+    m = re.search(r"(\d+) inputs \{", text)
+    d = re.search(r"(\d+) differing inputs", text)
+    bad = sum(int(x) for x in re.findall(r"^(?:new|changed|stale) (\d+)", text, flags=re.M))
+    if not m or not d:
+        return None, None, None, ""
+    return int(m.group(1)), bad, int(d.group(1)), "known = pinned differing inputs"
+
+
 PARSERS = {
     "conformance_urls": parse_conformance_urls,
     "conformance_origin": parse_conformance_origin,
@@ -504,6 +541,12 @@ PARSERS = {
     "diff_test_firestore_rest_h2c": parse_diff_test_firestore_rest_h2c,
     "conformance_h2spec": parse_conformance_h2spec,
     "diff_test_public_rest": parse_diff_test_public_rest,
+    "conformance_cel_programs": parse_conformance_cel_programs,
+    "conformance_grpc_diag": parse_conformance_grpc_diag,
+    "conformance_oracle_sources": parse_conformance_oracle_sources,
+    "conformance_proto_diag": parse_conformance_proto_diag,
+    "conformance_toml_spec": parse_conformance_toml_spec,
+    "conformance_toml_library": parse_conformance_toml_library,
 }
 
 

@@ -76,6 +76,11 @@
       "oracle": "toml_config.rs",
       "lines": "104-152,2213-2287",
       "sha256": "b8d03a8604f4212b0346b38e39cb8fc9806f334623f109b845cf1246a3e61073"
+    },
+    "fireemu-adapter-pubsub/src/push.rs": {
+      "oracle": "urls.rs",
+      "lines": "78-141",
+      "sha256": "a24da3391b441140d35ace40b24408e5f4fe63f8e2d6ed1a839e22006d1dcca7"
     }
   },
   "copies": {
@@ -120,8 +125,8 @@
       "sha256": "435b50ee62de1605a4412a19e516dc3a3ed6550b24386e94480fe9e381aeba67"
     },
     "urls.rs": {
-      "lines": "1-104",
-      "sha256": "3b9ccc29193cc5796acd1bb3824a2d96f15df0463150cd71f07757b04d696790"
+      "lines": "1-138,190-192",
+      "sha256": "cc7e116a125ce60905e21f964328ee7314a2ac82b9914ed23ee067eecaffe557"
     },
     "toml_config.rs": {
       "lines": "1-91",
