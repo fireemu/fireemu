@@ -3260,7 +3260,7 @@ typedef struct {
    * whether the request writes an object there, and whether it continues a session that checked its bucket. */
   int gate_surface;
   femu_slice_t gate_bucket, gate_dst;
-  bool gate_writes, gate_continuation;
+  bool gate_writes, gate_continuation, invalid_bucket_refused;
   /* A bucket nothing declared that this request writes to, noted once the write succeeded. */
   femu_slice_t note_bucket;
   /* App Check (reference `handle_request`): the route as the reference classifies it (a Cloud Storage JSON API route,
@@ -5138,6 +5138,7 @@ static bool se_bucket_gate(se_ctx_t *c) {
     /* A name the store itself refuses is answered by the handlers as before. */
     if (femu_storage_bucket_violation(named[i]) == NULL && se_gcs_bucket_name_invalid(named[i]) &&
         !se_bucket_exists(c, named[i])) {
+      c->invalid_bucket_refused = true;
       (void)se_invalid_bucket_answer(c, c->gate_surface, named[i]);
       return false;
     }
@@ -9107,6 +9108,7 @@ static bool se_set_rules(se_ctx_t *c) {
 #define SE_MAX_ROUTE_SEGMENTS 12U
 
 typedef struct {
+  femu_slice_t raw[SE_MAX_ROUTE_SEGMENTS]; /* Route literals match the original bytes. */
   femu_slice_t seg[SE_MAX_ROUTE_SEGMENTS];
   size_t count; /* Capped at SE_MAX_ROUTE_SEGMENTS + 1 when the path is longer */
   femu_slice_t rest_after_first; /* Decoded remainder of the path after the first segment */
@@ -9124,6 +9126,7 @@ static bool se_split_path(se_ctx_t *c, se_path_t *out) {
     femu_slice_t raw = femu_slice_from_bytes(path.ptr + st, p - st);
     if (p < path.len) p++;
     if (out->count < SE_MAX_ROUTE_SEGMENTS) {
+      out->raw[out->count] = raw;
       if (!femu_svc_percent_decode_ex(raw, false, c->arena, &out->seg[out->count])) return false;
       out->count++;
     } else {
@@ -9139,7 +9142,7 @@ static bool se_split_path(se_ctx_t *c, se_path_t *out) {
 }
 
 static bool se_seg_is(const se_path_t *p, size_t i, const char *lit) {
-  return i < p->count && i < SE_MAX_ROUTE_SEGMENTS && se_is(p->seg[i], lit);
+  return i < p->count && i < SE_MAX_ROUTE_SEGMENTS && se_is(p->raw[i], lit);
 }
 
 /* The catch-all: paths under the emulator's own prefixes are unimplemented surface, anything else
@@ -9235,7 +9238,7 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
                    (acl_insert || (c->strict && ((extra == 1U && se_is(method, "GET") && se_uniform_access(c, bucket)) ||
                                                 (extra == 2U && se_is(method, "DELETE")))));
   if (acl_route) {
-    se_shape(c, FEMU_ST_WIRE_GCS, false, false);
+    if (se_is(method, "GET")) se_shape(c, FEMU_ST_WIRE_GCS, false, false);
     se_gate(c, SE_SURFACE_JSON, bucket, femu_slice_from_cstr(""), false);
     if (!se_principal(c, true)) return true;
     return extra == 1U ? se_gcs_acl(c, bucket, name) : se_gcs_acl_entry_delete(c, bucket, name, p->seg[base + 5U]);
@@ -9813,8 +9816,8 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   if (c.strict && !se_is(req->path_raw, "/internal/setRules")) {
     /* `production_framing`, then `frame` for a request shape the recordings cover. */
     femu_st_answer_t answer = {out_status, out_content_type, out_headers, out_header_count, out_header_cap, out_body};
-    /* An App Check refusal returns before `production_framing` (reference `handle_request`): it keeps its reason. */
-    if (!c.ac_denied) femu_storage_production_charset(!c.fb_dialect, &answer, arena);
+    /* App Check and invalid bucket refusals return before production_framing but still pass through frame. */
+    if (!c.ac_denied && !c.invalid_bucket_refused) femu_storage_production_charset(!c.fb_dialect, &answer, arena);
     framed = femu_storage_production_frame(&c.shape, &answer, arena);
   }
   c.hdr_cap = out_header_cap;

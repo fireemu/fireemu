@@ -1,0 +1,5 @@
+Profile	Method	Encoding
+strict	DELETE	upper
+strict	PUT	plain
+strict	DELETE	plain
+emulator	GET	plain
