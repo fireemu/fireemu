@@ -320,7 +320,7 @@ conformance-wpt-url:
 conformance-origin: build/conformance/misc_driver conformance-oracle conformance-wpt-url
 	python3 -B test/conformance/compare_origin.py --count $(or $(ORIGIN_COUNT),20000) --pict verification/pict/origin-values.tsv
 
-conformance-urls: build/conformance/misc_driver conformance-oracle conformance-wpt-url
+conformance-urls: build/conformance/urls_driver conformance-oracle conformance-wpt-url
 	python3 -B test/conformance/compare_urls.py --count $(or $(URL_COUNT),30000) --seed $(or $(URL_SEED),793)
 
 conformance: conformance-urls conformance-origin conformance-disposition conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-tz conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
@@ -762,3 +762,27 @@ conformance-json-esf: build/conformance/json_esf_driver
 	pict verification/pict/json-esf-diagnostics.pict /e:verification/pict/json-esf-diagnostics.seed.tsv > build/conformance/json-esf.tsv
 	pict-check verification/pict/json-esf-diagnostics.pict verification/pict/json-esf-diagnostics.seed.tsv build/conformance/json-esf.tsv
 	python3 -B test/conformance/compare_json_esf.py
+
+# Aggregate conformance tiers and machine-generated conformance report.
+# - `conformance`: fast standalone spec/library suites (plus diff-pipeline-double; no VM or full public-rest matrix).
+# - `conformance-reference`: wire/protocol/daemon suites requiring FEMU_FIREEMU_REFERENCE (~1-2 min).
+# - `conformance-slow`: heavy or VM-isolated suites separated from quick gates because conformance-h2spec
+#   cross-builds Linux musl + runs h2spec inside a disposable sbx VM (~90 s, needs zig/go/sbx) and
+#   diff-test-public-rest runs ~175 live daemon & Functions differential scripts (needs FEMU_REFERENCE_REPO).
+# - `conformance-all`: umbrella target covering every conformance and differential tier.
+# - `conformance-report`: checks test/conformance/report_manifest.json completeness against Makefile, runs
+#   eligible targets, and writes build/conformance-report.{md,json}.
+.PHONY: conformance-reference conformance-slow conformance-all conformance-report verify-all-conformance verify-all-full
+conformance: diff-pipeline-double
+conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0794 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
+conformance-slow: conformance-h2spec diff-test-public-rest
+conformance-all: conformance conformance-reference conformance-slow
+
+conformance-report:
+	python3 -B scripts/conformance-report.py $(CONFORMANCE_REPORT_ARGS)
+
+verify-all-conformance:
+	sh scripts/verify-all.sh --conformance $(VERIFY_ARGS)
+
+verify-all-full:
+	sh scripts/verify-all.sh --all $(VERIFY_ARGS)

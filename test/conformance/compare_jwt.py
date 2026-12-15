@@ -62,48 +62,87 @@ def unb64u(text):
     return raw if b64u(raw) == text else ("loose", raw)
 
 
+# Map femu_crypto_err_t integer codes to the three refusal categories:
+#   1 (OOM) -> memory_limit
+#   2 (INVALID_INPUT: short secret), 3 (INVALID_BASE64), 4 (MALFORMED_JWT), 6 (SIGNATURE_MISMATCH) -> spec_rejection
+#   5 (UNSUPPORTED_ALG: unsupported alg, alg=none disallowed, or fail-closed crit extension) -> product_policy
+ERR_CATEGORY = {
+    "1": "memory_limit",
+    "2": "spec_rejection",
+    "3": "spec_rejection",
+    "4": "spec_rejection",
+    "5": "product_policy",
+    "6": "spec_rejection",
+}
+
+
+def crit_well_formed(crit):
+    """RFC 7515 4.1.11: 'crit' must be a non-empty array of non-empty strings."""
+    return isinstance(crit, list) and len(crit) > 0 and all(isinstance(x, str) and len(x) > 0 for x in crit)
+
+
 def spec_verify(token, secret, allow_none):
-    """The set of acceptable answers: {'err'} or {('ok', alg, payload)}, and both when the RFC leaves it open."""
+    """The set of acceptable answers: {('err', category)} or {('ok', alg, payload)}, and both when the RFC leaves
+    loose trailing base64url bits open."""
     parts = token.split(b".")
-    if len(parts) != 3:
-        return {"err"}
+    if len(parts) != 3 or not parts[0] or not parts[1]:
+        return {("err", "spec_rejection")}
     loose = False
     decoded = []
-    for part in parts:
+    for part in parts[:2]:
         raw = unb64u(part)
         if raw is None:
-            return {"err"}
+            return {("err", "spec_rejection")}
         if isinstance(raw, tuple):
             loose = True
             raw = raw[1]
         decoded.append(raw)
-    header, payload, signature = decoded
+    header, payload = decoded
     try:
         h = json.loads(header.decode("utf-8"))
         p = json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return {"err"}
-    if not isinstance(h, dict) or not isinstance(p, dict) or "crit" in h or not isinstance(h.get("alg"), str):
-        return {"err"}
+        return {("err", "spec_rejection")}
+    if not isinstance(h, dict) or not isinstance(p, dict):
+        return {("err", "spec_rejection")}
+    if "crit" in h:
+        # Malformed 'crit' is a spec syntax error; a well-formed 'crit' names extensions rejected by product policy.
+        return {("err", "product_policy")} if crit_well_formed(h["crit"]) else {("err", "spec_rejection")}
+    if not isinstance(h.get("alg"), str):
+        return {("err", "spec_rejection")}
     alg = h["alg"]
     if alg == "none":
-        ok = allow_none and parts[2] == b""
-    elif alg == "HS256":
+        if not allow_none:
+            return {("err", "product_policy")}
+        if parts[2] != b"":
+            return {("err", "spec_rejection")}
+        answer = ("ok", alg, payload)
+        return {answer, ("err", "spec_rejection")} if loose else {answer}
+    if alg == "HS256":
+        if len(secret) < 32:
+            return {("err", "spec_rejection")}
+        sig_raw = unb64u(parts[2])
+        if sig_raw is None:
+            return {("err", "spec_rejection")}
+        if isinstance(sig_raw, tuple):
+            loose = True
+            sig_raw = sig_raw[1]
         mac = hmac.new(secret, parts[0] + b"." + parts[1], hashlib.sha256).digest()
-        ok = len(secret) >= 32 and hmac.compare_digest(mac, signature)
-    else:
-        ok = False
-    if not ok:
-        return {"err"}
-    answer = ("ok", alg, payload)
-    return {answer, "err"} if loose else {answer}
+        if not hmac.compare_digest(mac, sig_raw):
+            return {("err", "spec_rejection")}
+        answer = ("ok", alg, payload)
+        return {answer, ("err", "spec_rejection")} if loose else {answer}
+    return {("err", "product_policy")}
 
 
 def driver_answer(line):
     if line.startswith("ok "):
         _, alg, payload = line.split(" ")
         return ("ok", alg, b"" if payload == "-" else bytes.fromhex(payload))
-    return "err"
+    if line.startswith("err "):
+        code = line.split(" ", 1)[1]
+        return ("err", ERR_CATEGORY.get(code, f"unknown:{code}"))
+    return ("err", f"unexpected:{line}")
 
 
 def payload_text(rng):
@@ -330,7 +369,12 @@ def main():
             expected.append(spec_verify(token, secret, bool(allow)))
     got = [driver_answer(line) for line in cc.DRV.batch(requests)]
     bad = 0
+    spec_cats = {"ok": 0, "spec_rejection": 0, "product_policy": 0, "memory_limit": 0}
     for req, exp, g in zip(requests, expected, got):
+        if g[0] == "ok":
+            spec_cats["ok"] += 1
+        elif g[1] in spec_cats:
+            spec_cats[g[1]] += 1
         if g not in exp:
             bad += 1
             if bad <= 5:
@@ -338,15 +382,61 @@ def main():
     rep.groups.append(("jwt-spec (generated, mutated)", len(requests), bad))
     rep.failures += bad
 
+    # Memory-limit checks: bounded arena exhaustion must return FEMU_CRYPTO_ERR_OOM (memory_limit),
+    # while a sufficient arena accepts the exact same valid token / payload.
+    mem_reqs = [
+        ["jwtdec_cap", "32", H(A1_TOKEN.encode()), H(key), "0"],
+        ["jwtdec_cap", "64", H(A5_TOKEN.encode()), "-", "1"],
+        ["jwtdec_cap", "4096", H(A1_TOKEN.encode()), H(key), "0"],
+        ["jwtdec_cap", "4096", H(A5_TOKEN.encode()), "-", "1"],
+        ["jwtenc_cap", "32", H(b'{"sub":"alice","role":"admin"}'), H(secret)],
+        ["jwtenc_cap", "4096", H(b'{"sub":"alice","role":"admin"}'), H(secret)],
+    ]
+    mem_got = cc.DRV.batch(mem_reqs)
+    mem_checks = [
+        (mem_got[0], "err 1"),
+        (mem_got[1], "err 1"),
+        (mem_got[2], "ok HS256"),
+        (mem_got[3], "ok none"),
+        (mem_got[4], "err 1"),
+        ("ok" if not mem_got[5].startswith("err ") and mem_got[5] != "bad-request" else mem_got[5], "ok"),
+    ]
+    mem_bad = sum(g != e for g, e in mem_checks)
+    for idx, (g, e) in enumerate(mem_checks):
+        if g != e:
+            print(f"  FAIL jwt-memory-limit[{idx}]: expected {e!r} got {g!r}")
+
     known = json.load(open(KNOWN))
     seen = {k: 0 for k in known}
     ascii_tokens = [t for t in cases if all(32 < c < 127 for c in t)]
     reference = oracle_jwt(ascii_tokens)
     ours = [driver_answer(line) for line in cc.DRV.batch([["jwtdec", H(t), "-", "1"] for t in ascii_tokens])]
     bad = 0
+    ref_cat_order_diffs = {"rust_checks_alg_before_payload": 0, "crit_checked_by_c": 0}
     for token, ref, g in zip(ascii_tokens, reference, ours):
-        r = ("ok", "none", bytes.fromhex(ref[3:]) if ref[3:] != "-" else b"") if ref.startswith("ok ") else "err"
-        if r == g:
+        if ref.startswith("ok "):
+            r = ("ok", "none", bytes.fromhex(ref[3:]) if ref[3:] != "-" else b"")
+        elif ref == "err alg":
+            r = ("err", "product_policy")
+        else:
+            r = ("err", "spec_rejection")
+        # Verdict comparison (ok vs err, and exact payload on ok).
+        if r[0] == "ok" and g[0] == "ok":
+            if r == g:
+                continue
+        elif r[0] == "err" and g[0] == "err":
+            # Both reject; verify refusal category too, allowing only the two known check-order differences:
+            # 1) C checks 'crit' before alg/signature; 2) Rust decode_unsigned checks alg != "none" before payload JSON.
+            if r[1] != g[1]:
+                if known_class(token) == "crit":
+                    ref_cat_order_diffs["crit_checked_by_c"] += 1
+                    continue
+                if r[1] == "product_policy" and g[1] == "spec_rejection":
+                    ref_cat_order_diffs["rust_checks_alg_before_payload"] += 1
+                    continue
+                bad += 1
+                if bad <= 5:
+                    print(f"  FAIL jwt-reference-category: {token[:120]!r}\n    reference {r}\n    server    {g}")
             continue
         cls = known_class(token)
         if cls in known:
@@ -366,8 +456,15 @@ def main():
     for group, count, nbad in rep.groups:
         total += count
         print(f"{'ok ' if nbad == 0 else 'BAD'} {count:7} {nbad:5}  {group}")
-    print(f"{total} checks, {rep.failures} failures")
-    return 1 if rep.failures else 0
+    print(
+        f"refusal categories: spec_rejection={spec_cats['spec_rejection']} "
+        f"product_policy={spec_cats['product_policy']} "
+        f"memory_limit={len(mem_checks)}(bad={mem_bad}) "
+        f"ref_order_diffs={ref_cat_order_diffs}"
+    )
+    total_failures = rep.failures + mem_bad
+    print(f"{total} checks, {total_failures} failures")
+    return 1 if total_failures else 0
 
 
 if __name__ == "__main__":

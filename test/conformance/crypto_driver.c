@@ -200,6 +200,20 @@ static int run(char **argv, int argc, femu_arena_t *arena) {
     femu_crypto_err_t e = femu_jwt_encode_hs256(a[1], a[2], arena, &token);
     if (e != FEMU_CRYPTO_OK) return printf("err %d\n", (int)e), 0;
     put_hex(token.ptr, token.len);
+  } else if (strcmp(op, "jwtenc_cap") == 0) {
+    /* jwtenc_cap <cap_bytes> <payload> <secret>: same as jwtenc under a bounded arena cap. */
+    if (argc != 4 || !HEX(2) || !HEX(3)) return -1;
+    size_t cap = (size_t)NUM(1);
+    femu_arena_t bounded;
+    if (!femu_arena_init_bounded(&bounded, cap, cap)) return printf("err %d\n", (int)FEMU_CRYPTO_ERR_OOM), 0;
+    femu_slice_t token;
+    femu_crypto_err_t e = femu_jwt_encode_hs256(a[2], a[3], &bounded, &token);
+    if (e != FEMU_CRYPTO_OK) {
+      printf("err %d\n", (int)e);
+    } else {
+      put_hex(token.ptr, token.len);
+    }
+    femu_arena_destroy(&bounded);
   } else if (strcmp(op, "jwtdec") == 0) {
     /* jwtdec <token> <secret> <allow none 0|1>: ok <alg> <decoded payload bytes>, or err <code>. */
     if (argc != 4 || !HEX(1) || !HEX(2)) return -1;
@@ -214,6 +228,41 @@ static int run(char **argv, int argc, femu_arena_t *arena) {
     }
     printf("ok %.*s ", (int)v.alg.len, (const char *)v.alg.ptr);
     put_hex(raw.ptr, raw.len);
+  } else if (strcmp(op, "jwtdec_cap") == 0) {
+    /* jwtdec_cap <cap_bytes> <token> <secret> <allow none 0|1>: same as jwtdec under a bounded arena cap. */
+    if (argc != 5 || !HEX(2) || !HEX(3)) return -1;
+    size_t cap = (size_t)NUM(1);
+    femu_arena_t bounded;
+    if (!femu_arena_init_bounded(&bounded, cap, cap)) return printf("err %d\n", (int)FEMU_CRYPTO_ERR_OOM), 0;
+    femu_jwt_verified_t v;
+    femu_crypto_err_t e = femu_jwt_decode_and_verify(a[2], a[3], NUM(4) != 0U, &bounded, &v);
+    if (e != FEMU_CRYPTO_OK) {
+      printf("err %d\n", (int)e);
+    } else {
+      printf("ok %.*s\n", (int)v.alg.len, (const char *)v.alg.ptr);
+    }
+    femu_arena_destroy(&bounded);
+  } else if (strcmp(op, "rsakey") == 0) {
+    /* rsakey <n_hex> <e_hex>: checks femu_rsa_public_key_valid. */
+    if (argc != 3 || !HEX(1) || !HEX(2)) return -1;
+    puts(femu_rsa_public_key_valid(a[1], a[2]) ? "ok" : "refused");
+  } else if (strcmp(op, "pwhash_bounds") == 0) {
+    /* pwhash_bounds <json_options_hex> <hash_hex>: checks import spec validation and product work bounds. */
+    if (argc != 3 || !HEX(1) || !HEX(2)) return -1;
+    femu_json_val_t opts;
+    if (femu_json_parse(a[1], arena, &opts) != FEMU_JSON_OK || opts.kind != FEMU_JSON_OBJECT) {
+      return puts("bad-json"), 0;
+    }
+    femu_pwhash_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    const char *err = femu_pwhash_spec_from_options(&opts, arena, &spec);
+    if (err != NULL) {
+      printf("spec_err %s\n", err);
+    } else if (!femu_pwhash_within_work_bounds(&spec, a[2])) {
+      puts("bounds_refused");
+    } else {
+      puts("ok");
+    }
   } else if (strcmp(op, "rsaverify") == 0) {
     if (argc != 5 || !HEX(1) || !HEX(2) || !HEX(3) || !HEX(4)) return -1;
     if (!femu_rsa_public_key_valid(a[1], a[2])) return puts("refused"), 0;
