@@ -885,6 +885,14 @@ conformance-ws-autobahn:
 conformance: diff-pipeline-double
 conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0794 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
 conformance-slow: conformance-h2spec conformance-ws-autobahn conformance-re2-exhaustive diff-test-public-rest
+.PHONY: conformance-reference conformance-slow conformance-all conformance-report conformance-sdk verify-all-conformance verify-all-full
+conformance: diff-pipeline-double
+conformance-sdk: build/femu_cli
+	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
+	python3 -B test/conformance/sdk_interop.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-sdk conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0794 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
+conformance-slow: conformance-h2spec diff-test-public-rest
 conformance-all: conformance conformance-reference conformance-slow
 
 conformance-report:
