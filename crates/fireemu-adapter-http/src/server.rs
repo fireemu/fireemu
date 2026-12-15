@@ -1101,9 +1101,8 @@ async fn serve_inner(
         let remote_config = remote_config.clone();
         let blocking_auth_slots = blocking_auth_slots.clone();
         tokio::spawn(async move {
-            let io = TokioIo::new(GracefulClose::new(
-                stream,
-                DrainBounds::for_largest_body(MAX_BODY_BYTES),
+            let io = TokioIo::new(fireemu_adapter_support::http1_guard::Http1GuardIo::new(
+                GracefulClose::new(stream, DrainBounds::for_largest_body(MAX_BODY_BYTES)),
             ));
             let svc = service_fn(move |req| {
                 serve_request(

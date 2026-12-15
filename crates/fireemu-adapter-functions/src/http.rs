@@ -2261,9 +2261,11 @@ async fn serve_surface(
         let request_admission = admission.requests.clone();
         tokio::spawn(async move {
             let _connection = connection;
-            let io = TokioIo::new(GracefulClose::new(
-                stream,
-                DrainBounds::for_largest_body(MAX_FUNCTION_BODY_BYTES),
+            let io = TokioIo::new(fireemu_adapter_support::http1_guard::Http1GuardIo::new(
+                GracefulClose::new(
+                    stream,
+                    DrainBounds::for_largest_body(MAX_FUNCTION_BODY_BYTES),
+                ),
             ));
             let svc = service_fn(move |req| {
                 let surface = surface.clone();

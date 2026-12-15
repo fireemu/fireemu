@@ -932,9 +932,8 @@ pub fn serve_storage_with_budget(
             let remote_peer = !peer.ip().to_canonical().is_loopback();
             let state = state.clone();
             tokio::spawn(async move {
-                let io = TokioIo::new(GracefulClose::new(
-                    stream,
-                    DrainBounds::for_largest_body(body_cap),
+                let io = TokioIo::new(fireemu_adapter_support::http1_guard::Http1GuardIo::new(
+                    GracefulClose::new(stream, DrainBounds::for_largest_body(body_cap)),
                 ));
                 let svc = service_fn(move |req| {
                     respond(state.clone(), budget, remote_peer, body_cap, req)

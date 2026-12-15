@@ -1169,9 +1169,8 @@ where
         let rest = rest.clone();
         let hub = hub.clone();
         tokio::spawn(async move {
-            let io = TokioIo::new(GracefulClose::new(
-                stream,
-                DrainBounds::for_largest_body(MAX_REST_BODY_BYTES),
+            let io = TokioIo::new(fireemu_adapter_support::http1_guard::Http1GuardIo::new(
+                GracefulClose::new(stream, DrainBounds::for_largest_body(MAX_REST_BODY_BYTES)),
             ));
             let svc = service_fn(move |mut req: Request<Incoming>| {
                 if remote_peer {

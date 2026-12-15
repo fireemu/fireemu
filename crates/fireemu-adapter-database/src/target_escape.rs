@@ -63,10 +63,12 @@ pub struct TargetEscaper<S> {
 }
 
 /// Whether the target byte is escaped.
+/// Raw `#` is intentionally excluded: RFC 9112 section 3.2 treats a fragment delimiter in
+/// request-target as invalid (400), while `%23` passes through as-is.
 fn escaped_byte(byte: u8) -> bool {
     matches!(
         byte,
-        b'"' | b'#' | b'<' | b'>' | b'`' | b'{' | b'}' | b'|' | b'\\' | b'^'
+        b'"' | b'<' | b'>' | b'`' | b'{' | b'}' | b'|' | b'\\' | b'^'
     )
 }
 
@@ -286,18 +288,18 @@ mod tests {
 
     #[test]
     fn escaping_continues_across_reads() {
-        let whole = escaped(&[b"PUT /<a>`|\\^#.json?x=\" HTTP/1.1\r\n\r\n\"" as &[u8]]);
+        let whole = escaped(&[b"PUT /<a>`|\\^.json?x=\" HTTP/1.1\r\n\r\n\"" as &[u8]]);
         let split = escaped(&[
             b"PUT /<a",
             b">`|\\",
-            b"^#.json?x",
+            b"^.json?x",
             b"=\" HTTP/1.1\r",
             b"\n\r\n\"",
         ]);
         assert_eq!(whole, split);
         assert_eq!(
             String::from_utf8(whole).unwrap(),
-            "PUT /%3Ca%3E%60%7C%5C%5E%23.json?x=%22 HTTP/1.1\r\n\r\n\""
+            "PUT /%3Ca%3E%60%7C%5C%5E.json?x=%22 HTTP/1.1\r\n\r\n\""
         );
     }
 
@@ -305,7 +307,7 @@ mod tests {
         target
             .bytes()
             .map(|b| match b {
-                b'"' | b'#' | b'<' | b'>' | b'`' | b'{' | b'}' | b'|' | b'\\' | b'^' => {
+                b'"' | b'<' | b'>' | b'`' | b'{' | b'}' | b'|' | b'\\' | b'^' => {
                     format!("%{b:02X}")
                 }
                 other => char::from(other).to_string(),

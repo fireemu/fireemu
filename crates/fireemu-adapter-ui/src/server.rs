@@ -139,9 +139,8 @@ pub async fn serve_ui(listener: TcpListener, state: Arc<UiState>) -> std::io::Re
                 .await?;
         let state = state.clone();
         tokio::spawn(async move {
-            let io = TokioIo::new(GracefulClose::new(
-                stream,
-                DrainBounds::for_largest_body(UI_DRAIN_BODY_BYTES),
+            let io = TokioIo::new(fireemu_adapter_support::http1_guard::Http1GuardIo::new(
+                GracefulClose::new(stream, DrainBounds::for_largest_body(UI_DRAIN_BODY_BYTES)),
             ));
             let svc = service_fn(move |req| respond(state.clone(), req));
             let _ = http1::Builder::new().serve_connection(io, svc).await;

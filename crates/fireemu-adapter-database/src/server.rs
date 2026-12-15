@@ -260,7 +260,12 @@ pub async fn serve(listener: TcpListener, database: Arc<Mutex<Database>>, config
             let _ = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(shared_header_timeout)
-                .serve_connection(TokioIo::new(TargetEscaper::new(socket)), service)
+                .serve_connection(
+                    TokioIo::new(TargetEscaper::new(
+                        fireemu_adapter_support::http1_guard::Http1GuardIo::new(socket),
+                    )),
+                    service,
+                )
                 .with_upgrades()
                 .await;
         });

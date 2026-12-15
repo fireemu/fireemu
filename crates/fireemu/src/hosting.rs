@@ -1807,7 +1807,7 @@ pub async fn serve(
                 let (stream,_)=accepted.map_err(|e|e.to_string())?;let site=site.clone();
                 connections.spawn(async move {
                     let service=hyper::service::service_fn(move |request|{let site=site.clone();async move{Ok::<_,Infallible>(site.route(request).await)}});
-                    let _=hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream),service).await;
+                    let _=hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(fireemu_adapter_support::http1_guard::Http1GuardIo::new(stream)),service).await;
                 });
             }
             _=connections.join_next(),if !connections.is_empty()=>{}
