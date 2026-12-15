@@ -1666,6 +1666,9 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
     }
     return FEMU_WIRE_OK;
   }
+  if (!out->grpc_encoding.ptr && femu_slice_eq(name, femu_slice_from_cstr("grpc-encoding"))) {
+    out->grpc_encoding = val;
+  }
   if (femu_slice_eq(name, femu_slice_from_cstr("content-type"))) {
     out->content_type = val;
   } else if (femu_slice_eq(name, femu_slice_from_cstr("content-length"))) {

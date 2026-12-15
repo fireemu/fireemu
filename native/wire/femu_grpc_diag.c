@@ -14,6 +14,23 @@ static inline uint32_t femu_grpc_end_class(uint64_t buffered, uint64_t completed
   return completed == 0U ? 1U : 0U;
 }
 
+bool femu_grpc_encoding_valid(_array const uint8_t *buf, size_t len, size_t capacity)
+  _requires(buf._length == len)
+  _ensures(return ==> len < capacity)
+  _ensures((len == 0 && capacity > 0) ==> return)
+{
+  if (len >= capacity) return false;
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && buf._length == len && len < capacity)
+  {
+    uint8_t b = buf[i];
+    if (b < 32U || b > 126U) return false;
+    ++i;
+  }
+  return true;
+}
+
 bool femu_grpc_tonic_escape(uint8_t b)
 {
   return b <= 32U || b > 126U || b == '"' || b == '#' || b == '%' || b == '<' ||

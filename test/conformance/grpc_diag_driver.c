@@ -12,7 +12,12 @@ static void tonic_wire(const char *message) {
 }
 
 int main(void) {
+  uint8_t field[] = {'a', 'b', 0};
+  if (!femu_grpc_encoding_valid(field, 2, 3) || femu_grpc_encoding_valid(field, 2, 2) ||
+      femu_grpc_encoding_valid(field, 2, 1)) return 1;
   for (unsigned b = 0; b < 256; ++b) {
+    field[1] = (uint8_t)b;
+    if (femu_grpc_encoding_valid(field, 2, 3) != (b >= 32 && b <= 126)) return 1;
     bool escape = b < 32 || b > 126 || strchr(" \"#%<>`?{}", (int)b) != NULL;
     if (femu_grpc_tonic_escape((uint8_t)b) != escape) return 1;
   }

@@ -48,7 +48,7 @@ SERVICES_SRCS += native/services/femu_fs_json_syntax.c
 IO_SRCS += native/io/femu_config.c
 # WebSocket (RFC 6455) frames and the product ports: long-lived HTTP/1 answers, upgraded connections.
 WIRE_SRCS += native/wire/generated/FemuWsSpec.c
-WIRE_SRCS += native/wire/femu_ws.c
+WIRE_SRCS += native/wire/femu_ws.c native/wire/femu_grpc_diag.c
 IO_SRCS += native/io/femu_product_port.c
 IO_SRCS += native/io/femu_product_registry.c
 IO_SRCS += native/io/femu_control_sessions.c native/io/femu_fault_plan.c

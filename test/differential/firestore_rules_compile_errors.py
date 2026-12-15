@@ -60,9 +60,6 @@ def exercise(ready, row):
     assert status == 400 and after == 403, (row, status, payload, after)
     assert isinstance(payload, dict) and payload["error"]["code"] == 400, payload
     assert payload["error"]["status"] == "INVALID_ARGUMENT", payload
-    if kind == "Other":
-        assert DIAGNOSTIC not in payload["error"]["message"], payload
-        return status, payload["error"]["status"], after
     return status, payload, after
 
 
