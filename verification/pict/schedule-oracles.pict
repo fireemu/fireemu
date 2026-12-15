@@ -1,0 +1,8 @@
+Minute: all, stepped, list, last
+Day: any, first, last, leap
+Weekday: any, sunday, workweek
+Offset: UTC, east, west
+Groc: ordinal, interval, daily
+Key: normal, allowed, reserved
+Quote: plain, single, double
+Comment: yes, no

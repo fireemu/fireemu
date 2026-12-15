@@ -949,3 +949,43 @@ verify-hosting-date:
 	mkdir -p build/conformance
 	$(CC) -std=c11 -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 -E -Inative/hosting verification/cbmc/verify_hosting_date.c > build/conformance/hosting_date.i
 	cbmc build/conformance/hosting_date.i --function proof_hosting_date --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null --unwind 8
+# Standalone provenance and library checks.
+PROVENANCE_REPO = $(or $(FEMU_REFERENCE_REPO),$(HOME)/work/firebase-emulator)
+.PHONY: conformance-managed conformance-seeded conformance-pretty conformance-character conformance-data conformance-schedule
+conformance: conformance-pretty conformance-character conformance-managed conformance-seeded conformance-schedule
+conformance-oracle-sources: conformance-data
+
+build/conformance/managed-journal: tools/managed-journal/main.go tools/managed-journal/go.mod tools/managed-journal/go.sum
+	@mkdir -p build/conformance
+	cd tools/managed-journal && go build -mod=readonly -o ../../$@ .
+
+conformance-managed: build/conformance/managed_driver build/conformance/managed-journal
+	python3 test/conformance/compare_managed.py "$(PROVENANCE_REPO)"
+
+conformance-seeded: build/conformance/seeded_driver conformance-oracle
+	python3 test/conformance/compare_seeded.py
+
+build/conformance/seeded_driver: $(OBJ_ROOT)/cli/test/conformance/seeded_driver.o $(OBJ_ROOT)/cli/native/crypto/generated/FemuCrypto.o $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(BASE_SRCS) $(JSON_SRCS))
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+conformance-data:
+	python3 -B test/conformance/check_data_sources.py
+	python3 -B scripts/gen-content-types.py --check
+
+conformance-pretty: build/conformance/pretty_driver conformance-oracle
+	python3 -B test/conformance/compare_pretty.py
+
+build/conformance/character_driver: $(OBJ_ROOT)/cli/test/conformance/character_driver.o $(filter-out %/femu_rtdb_rules_regex.o,$(CONFORMANCE_LIB_OBJS))
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+conformance-character: build/conformance/character_driver
+	java test/conformance/CharacterCheck.java
+
+conformance-schedule: build/femu_cli
+	mkdir -p build/schedule
+	cp "$(PROVENANCE_REPO)/crates/fireemu-core-functions/src/cron.rs" "$(PROVENANCE_REPO)/crates/fireemu-core-functions/src/env.rs" "$(PROVENANCE_REPO)/crates/fireemu-core-types/src/time.rs" tools/schedule/reference.rs build/schedule/
+	rustc --edition 2024 build/schedule/reference.rs -o build/schedule-oracle
+	cd tools/schedule && go build -mod=readonly -o ../../build/cron-oracle .
+	python3 test/conformance/compare_schedule.py build/femu_cli "$(PROVENANCE_REPO)"

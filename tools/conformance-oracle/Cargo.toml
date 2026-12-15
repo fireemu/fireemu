@@ -18,6 +18,10 @@ bytes = "=1.12.1"
 tokio = { version = "=1.53.3", features = ["rt", "io-util"] }
 futures-util = { version = "=0.3.34", default-features = false }
 
+# The reference HTTP signer uses rsa's rand_core 0.6 interface.
+rand_chacha = "=0.3.1"
+rsa = "=0.9.10"
+
 [profile.release]
 codegen-units = 1
 

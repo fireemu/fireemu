@@ -152,5 +152,168 @@
       "lines": "1-91",
       "sha256": "41ac5e876009d6e25546a88644a5f82be1d53d7be4d0a67d18f3f2ca99dcbc79"
     }
+  },
+  "data": {
+    "review_revision": "b36fa01dd",
+    "reference_sha256": "33f1660eac9677518a62282701053d8dc4003e82648245f85212b12ee0dcc935",
+    "files": {
+      "test/data/firestore/fs-rules-main.rules": {
+        "sha256": "b4ee29537b69d7a97178fe15083771dd2f66cddede3cc81af7bbd396e318c9c2"
+      },
+      "test/data/firestore/index-merge-obs2-merges.tsv": {
+        "sha256": "e68e7ff4bad007bf7ead51f0e66c4bcd3edda8f3cd837a698e67c5d7dc14e4dd",
+        "source": "crates/fireemu-core-firestore/tests/fixtures/index-merge-obs2-merges.tsv"
+      },
+      "test/data/firestore/index-merge-obs2-p1.tsv": {
+        "sha256": "433e7815e2efd5e71ead98e75356ab9831adebfcb67cfb065a8f183f32aeca8d",
+        "source": "crates/fireemu-core-firestore/tests/fixtures/index-merge-obs2-p1.tsv"
+      },
+      "test/data/firestore/lean-firestore-partition-query.corpus": {
+        "sha256": "4d1f3b1e4cb06fc245771d66ad0140c3c6105482485dc7685410e4ca1a383b45",
+        "source": "crates/fireemu-adapter-grpc/tests/fixtures/lean-firestore-partition-query.corpus"
+      },
+      "test/data/firestore/lean-firestore-partition-request.corpus": {
+        "sha256": "5b21cd399b344cd541f0653b9057fc2e2b27e763f165222212d3bf731b467a78",
+        "source": "crates/fireemu-adapter-grpc/tests/fixtures/lean-firestore-partition-request.corpus"
+      },
+      "test/data/firestore/lean-index-merge.corpus": {
+        "sha256": "2a7518391ed00119d0ec5e5198a5540406d805b6181a84bdfdf8de64a9969964",
+        "source": "crates/fireemu-core-firestore/tests/fixtures/lean-index-merge.corpus"
+      },
+      "test/data/pubsub/grpc-oracle.json": {
+        "sha256": "22af6e4930248497366360e346fbe6c92c356150814d47cb355a23b3bad0cec1"
+      },
+      "test/data/pubsub/lean-pubsub-ack-lease.corpus": {
+        "sha256": "75f052d07036691770c71884e4f058117a072f47bf154d2145541d930a5013fa",
+        "source": "crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-ack-lease.corpus"
+      },
+      "test/data/pubsub/lean-pubsub-filter.corpus": {
+        "sha256": "ec414f4fd0d3bd7836acf001279a2a1311392c7786724ab0246c49d2fedc138e",
+        "source": "crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-filter.corpus"
+      },
+      "test/data/pubsub/lean-pubsub-names.corpus": {
+        "sha256": "f7f53395ce7fbbd91251173a3c61148feaf30cf26eef5312a629af0baf886e97",
+        "source": "crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-names.corpus"
+      },
+      "test/data/pubsub/lean-pubsub-pagination.corpus": {
+        "sha256": "60aaa044257158d3f0b91782c6a967bee983ead44921445a25a9573f12c8c6ec",
+        "source": "crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-pagination.corpus"
+      },
+      "test/data/pubsub/lean-pubsub-publish.corpus": {
+        "sha256": "707a13901ce51ab8c5dd577ce8a5376978257e6df829f9131b0304e6236043e0",
+        "source": "crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-publish.corpus"
+      },
+      "test/data/pubsub/lean-pubsub-subscription.corpus": {
+        "sha256": "43f7c8490cd374db19c18b9fa3b681092f8e7cb8a43494571408b2e8d7817337",
+        "source": "crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-subscription.corpus"
+      },
+      "test/data/pubsub/rest-oracle.json": {
+        "sha256": "1a320917a6d2e9d4022187e344b3310bf4ffff938744396e81938b4a1efd546b"
+      },
+      "test/data/rtdb/invalid-utf8.official-4.11.2.tsv": {
+        "sha256": "d4c16e600099a900233083c3f6e17c36f7f5369eb38ccdc91ac2623bd32d52f9",
+        "source": "crates/fireemu-adapter-database/tests/invalid-utf8.official-4.11.2.tsv"
+      },
+      "test/data/rtdb/java21-chars.txt": {
+        "sha256": "a23833aeddf9abefe66e4cef3a4a8838b999510e3e72eeaf13c048c54b67318c",
+        "source": "crates/fireemu-core-database/tests/fixtures/java21-chars.txt"
+      },
+      "test/data/rtdb/json-cases.golden": {
+        "sha256": "0f1bc3c2e9cdcb95a9f661a99537d8c0d8ac7d5757e7eb6b4982ade0d6dca969"
+      },
+      "test/data/rtdb/lean-rtdb-key-order.corpus": {
+        "sha256": "40245eb394a5d815d9a688f6ba86f36ddf63444b1d653b274ecead2d69d50e1a",
+        "source": "crates/fireemu-core-database/tests/fixtures/lean-rtdb-key-order.corpus"
+      },
+      "test/data/rtdb/lean-rtdb-node-hash.corpus": {
+        "sha256": "785eeebaad0bb0cae985cf9b1ece7a16bd282a279d7fafa822bb44e17cd63532",
+        "source": "crates/fireemu-core-database/tests/fixtures/lean-rtdb-node-hash.corpus"
+      },
+      "test/data/rtdb/lean-rtdb-node-json-shape.corpus": {
+        "sha256": "f028011b6ead0f4463d32e270ea3965eda0928e8409f06dfeb46b491f878ad0d",
+        "source": "crates/fireemu-core-database/tests/fixtures/lean-rtdb-node-json-shape.corpus"
+      },
+      "test/data/rtdb/lean-rtdb-path-merge.corpus": {
+        "sha256": "5f682b8169c6db551744236ce2bf786d33bc8b344ede723861ee78fa6b341573",
+        "source": "crates/fireemu-core-database/tests/fixtures/lean-rtdb-path-merge.corpus"
+      },
+      "test/data/rtdb/lean-rtdb-push-id.corpus": {
+        "sha256": "d02521d6b9b785ab053d21b12ebdcb5ac85456515e33e6ee0872f2d96b844b59",
+        "source": "crates/fireemu-core-database/tests/fixtures/lean-rtdb-push-id.corpus"
+      },
+      "test/data/rtdb/lean-rtdb-query-window.corpus": {
+        "sha256": "3cb1bbc5a00ab00efd299d8e13023c09984f84772cbcaad6b8dc6eee1afd3b6f",
+        "source": "crates/fireemu-core-database/tests/fixtures/lean-rtdb-query-window.corpus"
+      },
+      "test/data/rtdb/lean-rtdb-server-value.corpus": {
+        "sha256": "9c51e859f30e5976bd9a452a908e9578dcaa0af3feaebf41281fd39d21c4c8f1",
+        "source": "crates/fireemu-core-database/tests/fixtures/lean-rtdb-server-value.corpus"
+      },
+      "test/data/rtdb/member-extra.official-4.11.2.tsv": {
+        "sha256": "7b1c82823a035ee9cf2b7ae424c0d93752aaeaafa14a986b58209b534456c30e",
+        "source": "crates/fireemu-adapter-database/tests/member-extra.official-4.11.2.tsv"
+      },
+      "test/data/rtdb/member-extra2.official-4.11.2.tsv": {
+        "sha256": "1f487bdd31dbf2c8a717f6b3c06614c0bb3d828c1c1162c91e2e0e749e06487b",
+        "source": "crates/fireemu-adapter-database/tests/member-extra2.official-4.11.2.tsv"
+      },
+      "test/data/rtdb/member-odd.official-4.11.2.tsv": {
+        "sha256": "5554c7122afc42b2f657b623b1d41d46bcbb206edd3657596722618e94b7d4b7",
+        "source": "crates/fireemu-adapter-database/tests/member-odd.official-4.11.2.tsv"
+      },
+      "test/data/rtdb/member-order.official-4.11.2.tsv": {
+        "sha256": "cfa46e3a4f2d72c52c94ac8e431ff5ec0e92d44ccaf62bd3ba0195edd4db6139",
+        "source": "crates/fireemu-adapter-database/tests/member-order.official-4.11.2.tsv"
+      },
+      "test/data/rtdb/member-sv.official-4.11.2.tsv": {
+        "sha256": "3161ecabee0d0c2e89e9aa9fb880d3901948540526169743d35bae9717e3a929",
+        "source": "crates/fireemu-adapter-database/tests/member-sv.official-4.11.2.tsv"
+      },
+      "test/data/rtdb/multi-path-order.tsv": {
+        "sha256": "02a721f12aa26325f006561694e9957910073d3c0d941af03308c17b3fbb8a41"
+      },
+      "test/data/rtdb/query-scripts.golden": {
+        "sha256": "8d20db1f5f4a85e7a2bfdc33bc67941090d4bbd2bf42fc306f41efa9940b2cd6"
+      },
+      "test/data/rtdb/regex-admission-regress.golden": {
+        "sha256": "c07daae2aa9d5de50a80c403b43e704c559d9b7480798b37ea32ab5d2ea63e43"
+      },
+      "test/data/rtdb/regex-admission-trees.txt": {
+        "sha256": "387aa0a97ad6a9468b2ec95856d73c1c5c7633885faf1dc143c9ad13dd4995b4"
+      },
+      "test/data/rtdb/regex-admission.golden": {
+        "sha256": "efb12ec4067f1626d316300474aa7bf1178cb2ff2b9dad1b8b2e81d7ac612afa"
+      },
+      "test/data/rtdb/request-table.tsv": {
+        "sha256": "c3f7f5d72b448de116165ffafcca53eb0f63a5faf67a05be91b88bfad8deb734"
+      },
+      "test/data/rtdb/rest-edges.trace": {
+        "sha256": "d8c7daee6487a3617b920f80002861e08bdeee8c7bbc6946ef0d33c1e18836fb"
+      },
+      "test/data/rtdb/rest-patch.trace": {
+        "sha256": "9580bc4ad4afaebf3b528eb2f02415dbc583f22f4c05067c5a8aacae5f2d2568"
+      },
+      "test/data/rtdb/rest-pict.trace": {
+        "sha256": "275b43e31a5e4e9cc5d76981d2f23e6943c04210a8092f1027cbe02479f52f7f"
+      },
+      "test/data/rtdb/rest-reference.trace": {
+        "sha256": "8c546ea02860690fc3c23b031a68b4bc7c46eca7b6ba3776cd2f27fe37a227ed"
+      },
+      "test/data/rtdb/rules-eval-records.tsv": {
+        "sha256": "81ce67ced6a16390130fd3c7bf21f222f09dc878a5677ca93c5736291d6f59c8"
+      },
+      "test/data/rtdb/rules-load-cases.tsv": {
+        "sha256": "4366b02afa5d94a73171793c1c529eeb3497dace3fdbf5c6fc426902f8cc74a3"
+      },
+      "test/data/rtdb/rules-load-pict.tsv": {
+        "sha256": "ee03ac8be19ccbb580b01bd44b3014e84d2c7c4561ab0e9d8ac0047849d2adc3"
+      },
+      "test/data/rtdb/rules-load-records.tsv": {
+        "sha256": "4ba81315db1e774b6009674678285948bd98b64dfc6b92e26e6c30e6bf19505f"
+      },
+      "test/data/rtdb/tree-scripts.golden": {
+        "sha256": "30a53c2ff253d02f55d4ab6b909ffefb40ba3f624f33ed337f8562cbf8428975"
+      }
+    }
   }
 }

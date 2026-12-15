@@ -501,6 +501,10 @@ parse_conformance_cel_programs = _regex_parser(
 parse_conformance_grpc_diag = _regex_parser(
     r"gRPC: (\d+) unary bodies, (\d+) raw or normalized",
     lambda m: int(m.group(1)), lambda m: int(m.group(2)), lambda m: 0)
+parse_conformance_data = _regex_parser(
+    r"(\d+) data files and (\d+) regeneration checks passed[\s\S]*?Hosting: (\d+) cases, (\d+) differences",
+    lambda m: sum(map(int, m.groups()[:3])), lambda m: int(m.group(4)), lambda m: 0,
+    lambda m: f"{m.group(1)} files, {m.group(2)} regenerated tables, {m.group(3)} MIME rows")
 parse_conformance_oracle_sources = _regex_parser(
     r"(\d+) source files and (\d+) oracle excerpts checked, (\d+) changes",
     lambda m: int(m.group(1)) + int(m.group(2)), lambda m: int(m.group(3)), lambda m: 0,
@@ -575,6 +579,7 @@ PARSERS = {
     "diff_test_public_rest": parse_diff_test_public_rest,
     "conformance_cel_programs": parse_conformance_cel_programs,
     "conformance_grpc_diag": parse_conformance_grpc_diag,
+    "conformance_data": parse_conformance_data,
     "conformance_oracle_sources": parse_conformance_oracle_sources,
     "conformance_oracle_deps": parse_conformance_oracle_deps,
     "conformance_ws_autobahn": parse_conformance_ws_autobahn,

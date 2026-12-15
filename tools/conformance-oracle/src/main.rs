@@ -31,6 +31,8 @@ fn main() {
         eprintln!("usage: conformance-oracle <toml|hpack|json|diagnostics|f64|ws|regex|regex-classes|time|glob|jwt|disposition|origin|urls|unicode-tables|utf8> [FILE...]");
         std::process::exit(2);
     };
+    if mode == "seeded" { #[path = "seeded.rs"] mod seeded; return seeded::run().expect("seeded oracle failed"); }
+    if mode == "pretty" { #[path = "pretty.rs"] mod pretty; return pretty::run().expect("invalid pretty stream"); }
     if mode == "toml-diag" { #[path = "toml_diag.rs"] mod toml_diag; return toml_diag::run().expect("invalid TOML diagnostic stream"); }
     if mode == "diagnostics" {
         json_ref::diagnostics().expect("invalid diagnostic stream");
