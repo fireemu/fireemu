@@ -205,8 +205,8 @@ dependencies = [
  "prost",
  "prost-types",
  "serde_json",
- "tokio",
  "sha2",
+ "tokio",
 ]
 
 [[package]]
