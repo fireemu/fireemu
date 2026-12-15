@@ -120,8 +120,12 @@ int main(void) {
       for (size_t i = 0; i < tokens.count; i++) {
         if (i) putchar(',');
         putchar('"');
-        const UChar *s = (const UChar *)tokens.words[i].ptr;
-        for (size_t j = 0; j < tokens.words[i].len / sizeof(UChar); j++) printf("\\u%04x", (unsigned)s[j]);
+        const uint32_t *s = (const uint32_t *)tokens.words[i].ptr;
+        for (size_t j = 0; j < tokens.words[i].len / sizeof(*s); j++) {
+          uint32_t cp = s[j];
+          if (cp <= 0xffff) printf("\\u%04x", cp);
+          else printf("\\u%04x\\u%04x", 0xd800 + ((cp - 65536) >> 10), 0xdc00 + (cp & 1023));
+        }
         putchar('"');
       }
       puts("]");

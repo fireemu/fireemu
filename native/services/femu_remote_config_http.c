@@ -5,10 +5,7 @@
 #include "femu_functions_runtime.h"
 #include <stdarg.h>
 #include <ctype.h>
-#ifdef FEMU_HAVE_ICU
-#include <unicode/uchar.h>
-#include <unicode/utf8.h>
-#endif
+#include "femu_unicode.h"
 #include "femu_tzdb_bundle.h"
 #include <strings.h>
 #include <limits.h>
@@ -404,25 +401,23 @@ static bool native_payload(femu_slice_t raw, femu_arena_t *arena, femu_json_val_
           end++;
           continue;
         }
-#ifdef FEMU_HAVE_ICU
-        UChar32 cp;
+        int32_t cp;
         int32_t pos = (int32_t)end;
         if (ch == '\\' && raw.len-end >= 6 && raw.ptr[end+1] == 'u') {
           cp = 0;
           for (size_t j = end+2; j < end+6; j++) {
-            int digit = u_digit(raw.ptr[j], 16);
+            uint8_t h = raw.ptr[j];
+            int digit = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 :
+                        h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
             if (digit < 0) return false;
             cp = cp*16 + digit;
           }
           pos += 6;
         } else if (ch >= 128) {
-          U8_NEXT(raw.ptr, pos, (int32_t)raw.len, cp);
+          cp = fu_next(raw.ptr, &pos, (int32_t)raw.len);
         } else break;
-        if (!u_hasBinaryProperty(cp, end == start ? UCHAR_ID_START : UCHAR_ID_CONTINUE)) return false;
+        if (!(fu_prop(cp) & (end == start ? FU_Start : FU_Continue))) return false;
         end = (size_t)pos;
-#else
-        break;
-#endif
       }
       if (end == start) return false;
       size_t next = end;
