@@ -726,7 +726,9 @@ async fn respond(
     if missing_host || duplicate_host || empty_authority {
         return Ok(json_response(
             StatusCode::BAD_REQUEST,
-            &fireemu_adapter_support::api_error::flat("HTTP/1.1 requires a single valid Host header"),
+            &fireemu_adapter_support::api_error::flat(
+                "HTTP/1.1 requires a single valid Host header",
+            ),
             None,
         ));
     }

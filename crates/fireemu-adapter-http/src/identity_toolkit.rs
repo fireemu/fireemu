@@ -11612,10 +11612,7 @@ fn scan_json_number(bytes: &[u8], cursor: &mut usize) -> bool {
         }
     }
     // Reject malformed continuations such as `01`, `1.2.3`, or `1e2e3`.
-    if matches!(
-        bytes.get(i),
-        Some(b'0'..=b'9' | b'.' | b'e' | b'E')
-    ) {
+    if matches!(bytes.get(i), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) {
         return false;
     }
     *cursor = i;

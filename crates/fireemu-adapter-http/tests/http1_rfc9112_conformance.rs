@@ -151,7 +151,11 @@ async fn host_duplicate_invalid_and_absolute_form_return_rfc9112_statuses() {
     }
 
     // Absolute-form policy-disallowed authority (even when Host is localhost) -> 403
-    for uri in ["http://example.com/", "http://localhost:/", "http://[v1.x]/"] {
+    for uri in [
+        "http://example.com/",
+        "http://localhost:/",
+        "http://[v1.x]/",
+    ] {
         let req = format!("GET {uri} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         let (status, resp) = send_raw(addr, req.as_bytes()).await;
         assert_eq!(status, 403, "URI: {uri} -> {resp}");
@@ -201,7 +205,10 @@ async fn transfer_encoding_and_chunked_framing_follow_rfc9112() {
         b"PUT /demo-app.appspot.com/pipe-ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nokPUT /demo-app.appspot.com/pipe-400 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
     )
     .await;
-    assert_eq!(first_status, 200, "pipelined first request must succeed: {full_resp}");
+    assert_eq!(
+        first_status, 200,
+        "pipelined first request must succeed: {full_resp}"
+    );
     assert!(
         full_resp.contains("HTTP/1.1 400 Bad Request"),
         "pipelined second request must receive 400 after first response: {full_resp}"

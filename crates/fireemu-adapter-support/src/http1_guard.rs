@@ -433,8 +433,7 @@ impl Http1FramingGuard {
         if self.framing.saw_te {
             let codings = &self.framing.te_codings;
             let single_chunked = codings.len() == 1 && codings[0] == "chunked";
-            let has_cl_conflict =
-                self.framing.length.is_some() || self.framing.ambiguous_length;
+            let has_cl_conflict = self.framing.length.is_some() || self.framing.ambiguous_length;
 
             // Accept only a single effective `chunked` coding (after ignoring empty list
             // elements per RFC 9110 section 5.6.1). Empty lists, repeated `chunked`, unknown
@@ -919,9 +918,7 @@ mod tests {
         let _ = guard.take_output();
         assert!(guard.is_awaiting_upgrade());
         assert_eq!(guard.decline_upgrade(), GuardOutcome::Continue);
-        assert!(
-            String::from_utf8_lossy(&guard.take_output()).contains("GET /a\x00b HTTP/1.1")
-        );
+        assert!(String::from_utf8_lossy(&guard.take_output()).contains("GET /a\x00b HTTP/1.1"));
     }
 
     #[test]

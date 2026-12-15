@@ -587,12 +587,7 @@ async fn real_storage_listener_forwards_x_goog_content_sha256_and_enforces_lower
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    async fn send_put(
-        addr: std::net::SocketAddr,
-        url: &Url,
-        sha: &str,
-        body: &[u8],
-    ) -> String {
+    async fn send_put(addr: std::net::SocketAddr, url: &Url, sha: &str, body: &[u8]) -> String {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let req = format!(
             "PUT {}?{} HTTP/1.1\r\nHost: {HOST}\r\nx-goog-content-sha256: {sha}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

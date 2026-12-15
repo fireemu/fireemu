@@ -198,14 +198,14 @@ fn the_refusal_names_the_host_and_the_setting() {
     assert!(message.contains("\"evil.example\""), "{message}");
     assert!(message.contains("network.allowedHosts"), "{message}");
     // A syntactically invalid value is refused with 400 and never echoed back.
-    let invalid = admits(&HostPolicy::default(), Http11, [b"<script>".as_slice()])
-        .expect_err("refused");
+    let invalid =
+        admits(&HostPolicy::default(), Http11, [b"<script>".as_slice()]).expect_err("refused");
     assert_eq!(invalid.status_code(), 400);
     let message = invalid.message();
     assert!(!message.contains("<script>"), "{message}");
     // A syntactically valid but policy-disallowed value that is not a DNS name is 403 and not echoed.
-    let policy_refusal = admits(&HostPolicy::default(), Http11, [b"[v1.x]".as_slice()])
-        .expect_err("refused");
+    let policy_refusal =
+        admits(&HostPolicy::default(), Http11, [b"[v1.x]".as_slice()]).expect_err("refused");
     assert_eq!(policy_refusal.status_code(), 403);
     assert!(!policy_refusal.message().contains("[v1.x]"));
     assert!(policy_refusal.message().contains("network.allowedHosts"));
