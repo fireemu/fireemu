@@ -662,6 +662,27 @@ size_t femu_http1_dechunk(femu_slice_t raw, uint8_t *dst) {
   return decoded;
 }
 
+uint16_t femu_http1_parse_error_status(femu_wire_err_t error, femu_slice_t input, const char **reason) {
+  if (error == FEMU_WIRE_ERR_HEADER_TOO_LARGE) {
+    /* Only inspect the prefix the parser consumed, independently of socket read boundaries. */
+    if (input.len >= FEMU_HTTP1_MAX_HEADER_BYTES) {
+      size_t limit = FEMU_HTTP1_MAX_HEADER_BYTES;
+      const uint8_t *space = memchr(input.ptr, ' ', limit);
+      if (space != NULL && memchr(input.ptr, '\r', limit) == NULL) {
+        size_t start = (size_t)(space - input.ptr) + 1U;
+        if (memchr(input.ptr + start, ' ', limit - start) == NULL) {
+          *reason = "URI Too Long";
+          return 414U;
+        }
+      }
+    }
+    *reason = "Request Header Fields Too Large";
+    return 431U;
+  }
+  *reason = "Bad Request";
+  return 400U;
+}
+
 static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
                                                 size_t max_body_bytes,
                                                 bool allow_single_label_host,

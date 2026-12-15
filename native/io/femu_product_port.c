@@ -744,7 +744,9 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
       return;
     }
     if (we != FEMU_WIRE_OK) {
-      refuse(srv, c, 400U, "Bad Request", NULL, "bad request", false);
+      const char *reason;
+      uint16_t status = femu_http1_parse_error_status(we, femu_slice_from_bytes(c->rbuf, c->rlen), &reason);
+      refuse(srv, c, status, reason, NULL, "", false);
       return;
     }
     if (req.body_chunked) {
