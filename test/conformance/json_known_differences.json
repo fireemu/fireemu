@@ -1,4 +1,8 @@
 {
+ "diagnostics": {
+  "classes": ["reserved RawValue key with integer 1"],
+  "why": "With raw_value enabled, serde_json::Value interprets a leading $serde_json::private::RawValue as embedded JSON and rejects an integer payload. The C scanner validates ordinary object syntax, preserving the existing acceptance policy."
+ },
  "serde_json": {
   "classes": ["serde_json rounds this decimal to a neighbouring double"],
   "files": ["test_parsing/i_number_very_big_negative_int.json"],

@@ -1422,6 +1422,8 @@ static FEMU_TEST_NOINLINE void run_pict_cow_btree_range(void) {
   CHECK(rows == 23U);
 }
 
+#include "test_serde_diag.inc"
+
 static FEMU_TEST_NOINLINE void test_json_codec_and_zero_copy(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 8192U));
@@ -30016,6 +30018,7 @@ void test_functions_python(void);
   X(test_order_key_tricky_boundaries) \
   X(test_cow_btree_snapshots_and_splits) \
   X(test_hosting) \
+  X(test_serde_diagnostics) \
   X(test_json_codec_and_zero_copy) \
   X(test_random_values_come_from_the_crypto_csprng) \
   X(test_crypto_hashes_base64_and_jwt) \
