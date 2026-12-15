@@ -282,10 +282,10 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
     return null;
   };
 
-  const handleFailure = (base: TextReply | null, error: ApiError) => {
+  const handleFailure = (base: TextReply | null, err: ApiError) => {
     if (base !== requestBase()) return;
-    if (error.status === 412 && draft() !== null) setDraftState("stale");
-    setError(error.message);
+    if (err.status === 412 && draft() !== null) setDraftState("stale");
+    setError(err.message);
   };
 
   const validate = async () => {
@@ -690,7 +690,9 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
                 />
                 <Show when={draftState() === "rebased"}>
                   <h3
-                    ref={diffHeading}
+                    ref={(el) => {
+                      diffHeading = el;
+                    }}
                     id="rc-diff-heading"
                     tabIndex={-1}
                     class="mt-3 font-semibold"
