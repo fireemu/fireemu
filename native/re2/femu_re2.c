@@ -1688,7 +1688,14 @@ static femu_re2_err_t compile_mode(femu_slice_t pattern, bool allow_wtf8, femu_r
   return FEMU_RE2_OK;
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+_Thread_local bool femu_test_fail_compile_alloc;
+#endif
+
 femu_re2_err_t femu_re2_compile(femu_slice_t pattern, femu_re2_prog_t *out_prog) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_test_fail_compile_alloc) return FEMU_RE2_ERR_OOM;
+#endif
   return compile_mode(pattern, false, out_prog, NULL);
 }
 

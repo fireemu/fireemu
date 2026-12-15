@@ -291,7 +291,9 @@ static Error change_case(const Env *env, femu_slice_t input, bool upper, Value *
 
 static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_slice_t pattern, Value *out) {
   femu_re2_prog_t re;
-  if (femu_re2_compile(pattern, &re) != FEMU_RE2_OK) return invalid(env, "Unsupported regex syntax.");
+  femu_re2_err_t compiled = femu_re2_compile(pattern, &re);
+  if (compiled == FEMU_RE2_ERR_OOM) return OOM;
+  if (compiled != FEMU_RE2_OK) return invalid(env, "Unsupported regex syntax.");
   Error rc = FEMU_SVC_OK;
   bool all = is(op, "regex_find_all");
   bool contains = is(op, "regex_contains");

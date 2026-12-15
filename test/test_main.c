@@ -4737,6 +4737,11 @@ static FEMU_TEST_NOINLINE void test_pipeline_dense_regex(void) {
   femu_svc_err_t err = femu_test_pipeline_contains(&arena, &result);
   femu_test_fail_iter_alloc = false;
   CHECK(err == FEMU_SVC_ERR_OOM);
+  extern _Thread_local bool femu_test_fail_compile_alloc;
+  femu_test_fail_compile_alloc = true;
+  err = femu_test_pipeline_contains(&arena, &result);
+  femu_test_fail_compile_alloc = false;
+  CHECK(err == FEMU_SVC_ERR_OOM);
   CHECK(femu_test_pipeline_contains(&arena, &result) == FEMU_SVC_OK);
   CHECK(result.kind == FEMU_VAL_BOOL && result.u.bool_val);
   clock_t start = clock();
