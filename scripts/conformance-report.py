@@ -443,8 +443,9 @@ def parse_diff_pipeline_refusals(text: str):
 
 def parse_diff_rtdb_0800(text: str):
     matches = re.findall(r"^(strict|emulator): (\d+) RTDB comparisons, (\d+) differences$", text, re.M)
-    # rtdb_0800.py: 14 fixed comparisons per profile plus 8/10 from ref0800.tsv.
-    if sorted((profile, int(n)) for profile, n, _ in matches) != [("emulator", 24), ("strict", 22)]:
+    # rtdb_0800.py: 18 fixed comparisons per profile plus 8/10 from ref0800.tsv. The 767- and
+    # 768-byte key writes are each seeded, written and read back (6 comparisons, formerly 2).
+    if sorted((profile, int(n)) for profile, n, _ in matches) != [("emulator", 28), ("strict", 26)]:
         return None, None, None, "incomplete RTDB profile inventory"
     inputs = sum(int(m[1]) for m in matches)
     diffs = sum(int(m[2]) for m in matches)

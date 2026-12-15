@@ -24,7 +24,7 @@ Enterprise text identifiers: 12 PICT rows, 0 differences
 Stable reload: 6 PICT rows and 5 search results, 0 differences
 Reload supervisor: 12 checks, 0 differences
 """
-RTDB = "strict: 22 RTDB comparisons, 0 differences\nemulator: 24 RTDB comparisons, 0 differences\n"
+RTDB = "strict: 26 RTDB comparisons, 0 differences\nemulator: 28 RTDB comparisons, 0 differences\n"
 RE2 = """re2 partial: 16 rows, 0 failures
 re2 diagnostics: 41 compile errors, 3 pinned runtime differences, 0 failures
 re2 classes: 281 single-character patterns compared on every scalar value, 0 differ
@@ -94,8 +94,8 @@ sys.exit("Optimized Python skipped the mismatch")
 
     def test_rtdb(self):
         parse = report.parse_diff_rtdb_0800
-        self.assertEqual(parse(RTDB)[:2], (46, 0))
-        self.assertIsNone(parse(RTDB.replace("22", "1").replace("24", "1"))[0])
+        self.assertEqual(parse(RTDB)[:2], (54, 0))
+        self.assertIsNone(parse(RTDB.replace("26", "1").replace("28", "1"))[0])
         self.assertIsNone(parse(RTDB + RTDB)[0])
 
     def test_re2(self):

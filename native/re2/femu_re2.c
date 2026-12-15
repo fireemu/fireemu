@@ -2799,7 +2799,7 @@ static femu_re2_err_t split_mode(const femu_re2_prog_t *prog,
         continue;
       }
     } else {
-      int32_t begin;
+      int32_t begin = 0; /* run_pikevm writes slot 0 whenever it returns true; GCC 12 cannot see it. */
       if (!run_pikevm(prog, &sc, cps, cp_len, at.index, false, &filter, true,
                       &end_pos.index, &begin, 1U)) break;
       at.index = (size_t)begin;
