@@ -460,14 +460,14 @@ def parse_diff_reload_supervisor(text: str):
         "Enterprise text identifiers": ": 12 PICT rows, 0 differences",
         "Stable reload": ": 6 PICT rows and 5 search results, 0 differences",
         "Reload supervisor": ": 12 checks, 0 differences",
-        "TTL reload": ": 29 cases, 2 known differences, 0 unexpected",
+        "TTL reload": ": 37 cases, 2 known differences, 0 unexpected",
     }
     lines = text.splitlines()
     for prefix, suffix in summaries.items():
         if [line for line in lines if line.startswith(prefix)] != [prefix + suffix]:
             return None, None, None, f"expected exactly one valid {prefix} summary"
     # Count diagnostic comparisons as inputs. FIFO is a native-only prerequisite.
-    return 3 + 13 + 12 + 6 + 5 + 12 + 29, 0, 3 + 2, ""
+    return 3 + 13 + 12 + 6 + 5 + 12 + 37, 0, 3 + 2, ""
 
 
 def parse_diff_google_json(text: str):
@@ -738,35 +738,37 @@ def reference_sources(root: Path) -> dict:
     """Include dirty and untracked inputs, even in a source export without Git metadata."""
     digest = hashlib.sha256()
 
-    def add(path: Path):
+    def visit(path: Path, ancestors: set, installed=False):
         digest.update(os.fsencode(path.relative_to(root)) + b"\0")
-        digest.update(file_sha256(path).encode())
-
-    def visit(directory: Path, ancestors: set, installed=False):
-        identity = directory.resolve(strict=True)
+        if path.is_symlink():
+            digest.update(b"link\0" + os.fsencode(os.readlink(path)) + b"\0")
+            try:
+                identity = path.resolve(strict=True)
+            except (FileNotFoundError, NotADirectoryError):
+                digest.update(b"dangling\0")
+                return
+            # Node looks up imports relative to the real location, including through intermediate links.
+            digest.update(os.fsencode(identity) + b"\0")
+        else:
+            identity = None
+        if path.is_file():
+            digest.update(b"file\0" + file_sha256(path).encode())
+            return
+        if not path.is_dir():
+            raise ValueError("unsupported entry in reference sources")
+        digest.update(b"directory\0")
+        identity = identity or path.resolve(strict=True)
         if identity in ancestors:
             raise ValueError("cyclic directory link in reference sources")
         parents = ancestors | {identity}
-        for path in sorted(directory.iterdir()):
-            if not installed and path.name in {".git", ".worktree", "docs.local", "target", "node_modules", "__pycache__"}:
+        for child in sorted(path.iterdir()):
+            if not installed and child.name in {".git", ".worktree", "docs.local", "target", "node_modules", "__pycache__"}:
                 continue
-            if path.is_symlink():
-                # Node resolves relative imports from a module's real location, so the link target
-                # is part of the input even when the linked bytes are identical; dangling links too.
-                digest.update(os.fsencode(path.relative_to(root)) + b"\0link\0" + os.fsencode(os.readlink(path)) + b"\0")
-                if not path.exists():
-                    continue
-            if path.is_dir():
-                visit(path, parents, installed)
-            elif path.is_file():
-                add(path)
-            else:
-                raise ValueError("unsupported entry in reference sources")
+            visit(child, parents, installed)
 
     visit(root, set())
-    # Include hoisted, nested and lazily loaded dependencies without executing reference code.
     modules = root / "conformance/node_modules"
-    if modules.is_dir():
+    if modules.is_symlink() or modules.exists():
         visit(modules, set(), installed=True)
     return {"path": str(root), "commit": reference_commit(root), "sha256": digest.hexdigest()}
 
@@ -816,6 +818,7 @@ def evaluate_target_result(rc: int, inputs, diffs, detail: str) -> tuple[str, st
 
 def run_target(target: str, log_path: Path, provenance: dict) -> tuple[int, str, float]:
     env = dict(os.environ)
+    env.pop("PYTHONOPTIMIZE", None)
     env.setdefault("CARGO_BUILD_JOBS", "4")
     env.setdefault("JOBS", "4")
     # For diff-test inside the report, avoid duplicating reference-tier targets already run separately.

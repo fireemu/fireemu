@@ -1690,6 +1690,7 @@ static femu_re2_err_t compile_mode(femu_slice_t pattern, bool allow_wtf8, femu_r
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 _Thread_local bool femu_test_fail_compile_alloc;
+_Thread_local bool femu_test_fail_scratch_alloc;
 #endif
 
 femu_re2_err_t femu_re2_compile(femu_slice_t pattern, femu_re2_prog_t *out_prog) {
@@ -1700,6 +1701,9 @@ femu_re2_err_t femu_re2_compile(femu_slice_t pattern, femu_re2_prog_t *out_prog)
 }
 
 femu_re2_err_t femu_re2_compile_wtf8(femu_slice_t pattern, femu_re2_prog_t *out_prog) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_test_fail_compile_alloc) return FEMU_RE2_ERR_OOM;
+#endif
   return compile_mode(pattern, true, out_prog, NULL);
 }
 
@@ -1925,6 +1929,9 @@ static bool inst_consumes_cp(const femu_re2_prog_t *prog,
 }
 
 static bool alloc_heap_scratch(uint32_t num_states, uint32_t num_slots, femu_re2_scratch_t *sc) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_test_fail_scratch_alloc) return false;
+#endif
   memset(sc, 0, sizeof(*sc));
   sc->cap_states = num_states;
   sc->visited_dense = (uint32_t *)calloc(num_states, sizeof(uint32_t));

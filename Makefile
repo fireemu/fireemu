@@ -1,3 +1,5 @@
+unexport PYTHONOPTIMIZE
+
 # Acquire before prerequisites, including the reference comparisons. Each verify-all
 # layer invokes make separately, so concurrent sanitizer and differential jobs queue here.
 PORT_GOALS := test test-% diff-% public-rest-% conformance conformance-% verify-all-serial bench

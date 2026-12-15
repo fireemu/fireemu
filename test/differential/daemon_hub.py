@@ -367,10 +367,17 @@ def invalid_ttl_config(binaries):
 
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
-        (root / "settings.json").write_text('{"schemaVersion":1,"profile":"emulator","productionExact":false,"firestore":{"indexFile":"indexes.json"}}')
+        (root / "firebase.json").write_text('{"firestore":{"indexes":"indexes.json"}}')
         rows = list(ttl_cases.cases("startup"))
         known = 0
         for fault, document in rows:
+            strict = fault.startswith("strict")
+            settings = {"schemaVersion": 1, "profile": "strict" if strict else "emulator", "productionExact": strict}
+            if strict:
+                settings["firebaseJson"] = "firebase.json"
+            else:
+                settings["firestore"] = {"indexFile": "indexes.json"}
+            (root / "settings.json").write_text(json.dumps(settings))
             (root / "indexes.json").write_text(document)
             results = [subprocess.run([binary, "up", "--project", PROJECT, "--config", "settings.json", "--only", "firestore",
                                        "--owner-stdin", "--firestore-port", "0", "--hub-port", "0"], cwd=root,

@@ -1,3 +1,3 @@
-Fault: name, conflict, limit, wildcard, type, missingGroup, missingField, emptyId, longId, slash, dot, dots, reservedId, controlId, empty, segment, quote, special, control, reserved, longSegment, longPath, precedence, indexed, indexedGroup, indexedPath
+Fault: name, conflict, limit, wildcard, type, missingGroup, missingField, emptyId, longId, slash, dot, dots, reservedId, controlId, empty, segment, quote, special, control, reserved, longSegment, longPath, precedence, indexed, indexedGroup, indexedPath, strictMissing, strictMode, oversized, overrideScope, compositeScope
 Phase: startup, reload
 Prefix: none, valid

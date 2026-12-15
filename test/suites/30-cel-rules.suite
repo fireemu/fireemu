@@ -10,3 +10,4 @@ test_rules_report
 test_re2_linear_search
 test_re2_large_miss
 test_pipeline_dense_regex
+test_regex_oom

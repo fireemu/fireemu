@@ -23,7 +23,7 @@ Search notes: 13 PICT rows, 0 differences
 Enterprise text identifiers: 12 PICT rows, 0 differences
 Stable reload: 6 PICT rows and 5 search results, 0 differences
 Reload supervisor: 12 checks, 0 differences
-TTL reload: 29 cases, 2 known differences, 0 unexpected
+TTL reload: 37 cases, 2 known differences, 0 unexpected
 """
 RTDB = "strict: 26 RTDB comparisons, 0 differences\nemulator: 28 RTDB comparisons, 0 differences\n"
 RE2 = """re2 partial: 16 rows, 0 failures
@@ -66,7 +66,7 @@ RTDB counted expressions: 5 table rows and 5 seeded cases matched
 class ParserTests(unittest.TestCase):
     def test_reload(self):
         parse = report.parse_diff_reload_supervisor
-        self.assertEqual(parse(RELOAD)[:3], (80, 0, 5))
+        self.assertEqual(parse(RELOAD)[:3], (88, 0, 5))
         for line in RELOAD.splitlines(True):
             with self.subTest(line=line):
                 self.assertIsNone(parse(RELOAD.replace(line, ""))[0])
@@ -74,8 +74,121 @@ class ParserTests(unittest.TestCase):
                 wrong = line.replace("0 ", "1 ").replace("passed", "failed")
                 self.assertIsNone(parse(RELOAD + wrong)[0])
                 self.assertIsNone(parse(RELOAD.replace(line, wrong))[0])
-        for count in ("3 known", "13 PICT", "12 PICT", "6 PICT", "5 search", "12 checks", "29 cases", "2 known"):
+        for count in ("3 known", "13 PICT", "12 PICT", "6 PICT", "5 search", "12 checks", "37 cases", "2 known"):
             self.assertIsNone(parse(RELOAD.replace(count, "99"))[0])
+
+    def test_optimized_rtdb_comparison(self):
+        driver = script.parents[1] / "test/differential"
+        program = """
+import contextlib, sys
+import rtdb_0800 as driver
+sys.argv = ["driver", "rust", "wrong-C"]
+driver.running = lambda binary, *args: contextlib.nullcontext(binary.name)
+driver.exercise = lambda address, profile: [address]
+driver.rejected_imports = lambda *args: []
+driver.main()
+"""
+        proc = subprocess.run([sys.executable, "-B", "-c", program], cwd=script.parents[1],
+                              env=dict(os.environ, PYTHONPATH=str(driver), PYTHONOPTIMIZE="1"),
+                              capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("AssertionError", proc.stderr)
+        self.assertIn("wrong-C", proc.stderr)
+
+    def test_optimized_rtdb_setup(self):
+        driver = script.parents[1] / "test/differential"
+        program = """
+import http.client
+import rtdb_0800 as driver
+class EndOfTable(Exception):
+    pass
+class Connection:
+    def __init__(self, address, **kwargs):
+        self.profile = address
+    def request(self, method, path, body, headers):
+        if method == "PUT" and body == '{"old":1}':
+            print(self.profile)
+            self.status = 200
+        elif method == "PUT" and path.startswith("/.json"):
+            raise EndOfTable
+        else:
+            self.status = 400
+    def getresponse(self):
+        return self
+    def read(self):
+        return b""
+    def close(self):
+        pass
+http.client.HTTPConnection = Connection
+for profile in ("strict", "emulator"):
+    try:
+        list(driver.exercise(profile, profile))
+    except EndOfTable:
+        pass
+"""
+        for optimize in ("0", "1"):
+            proc = subprocess.run([sys.executable, "-B", "-c", program], cwd=script.parents[1],
+                                  env=dict(os.environ, PYTHONPATH=str(driver), PYTHONOPTIMIZE=optimize),
+                                  capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout.splitlines(), ["strict"] * 5 + ["emulator"] * 5)
+
+    def test_optimized_rtdb_shutdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            daemon = Path(tmp) / "daemon"
+            daemon.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+import sys
+ready = Path(sys.argv[sys.argv.index("--ready-file") + 1])
+ready.write_text('{"environment":{"FIREBASE_DATABASE_EMULATOR_HOST":"127.0.0.1:invalid"}}')
+sys.stdin.read()
+sys.exit("daemon shutdown failed")
+""")
+            daemon.chmod(0o755)
+            proc = subprocess.run([sys.executable, "-B", "-O", "test/differential/rtdb_0800.py", daemon, daemon],
+                                  cwd=script.parents[1], env=dict(os.environ, PYTHONOPTIMIZE="1"),
+                                  capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("AssertionError: daemon shutdown failed", proc.stderr)
+
+    def test_linux_stage(self):
+        for fault in ("directory", "untracked", "git", "tar", "missing", "valid"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "scripts").mkdir()
+                stage = root / "scripts/verify-linux-gcc.sh"
+                stage.write_bytes(script.with_name(stage.name).read_bytes())
+                (root / "tracked").write_text("input")
+                (root / "link").symlink_to("missing-target")
+                (root / ".gitignore").write_text("ignored\n")
+                subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+                subprocess.run(["git", "add", "."], cwd=root, check=True)
+                if fault == "directory":
+                    (root / "tracked").unlink()
+                    (root / "tracked").mkdir()
+                    (root / "tracked/ignored").touch()
+                if fault == "untracked":
+                    (root / "extra").touch()
+                tools = root / "ignored"
+                tools.mkdir()
+
+                def stub(name, command):
+                    path = tools / name
+                    path.write_text("#!/bin/sh\n" + command + "\n")
+                    path.chmod(0o755)
+
+                stub("curl", "touch reached; exit 1")
+                if fault == "git":
+                    stub("git", '/usr/bin/git "$@"; exit 1')
+                if fault == "tar":
+                    stub("tar", '/usr/bin/tar "$@" || exit 1; case "$*" in *-x*) exit 0;; *) exit 1;; esac')
+                if fault == "missing":
+                    stub("tar", '/usr/bin/tar "$@" || exit 1; find "$TMPDIR" -path "*/src/tracked" -delete')
+                tmp = tools / "tmp"
+                tmp.mkdir()
+                proc = subprocess.run(["sh", stage], cwd=root, capture_output=True,
+                                      env=dict(os.environ, PATH=str(tools) + ":" + os.environ["PATH"], TMPDIR=str(tmp)))
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual((root / "reached").exists(), fault == "valid", proc.stderr)
 
     def test_optimized_reload_comparison(self):
         driver = script.parents[1] / "test/differential"
@@ -100,7 +213,7 @@ import sys
 import reload_supervisor as reload
 import ttl_cases
 sys.argv = ["driver", "native", "reference"]
-reload.ttl_reload = lambda binary, document: binary.encode()
+reload.ttl_reload = lambda binary, document, profile: binary.encode()
 for probe in (reload.check_ttl_reload,
               lambda: ttl_cases.compare("control", b"wrong", b"reference", "startup"),
               lambda: ttl_cases.check(False, "x")):
@@ -246,11 +359,12 @@ class CacheTests(unittest.TestCase):
 
         def fake_make(cmd, *args, **kwargs):
             if cmd[0] == "make":
+                self.assertNotIn("PYTHONOPTIMIZE", kwargs["env"])
                 output = "schedule: 3 checks, 0 failures" if self.target == "conformance-schedule" else RELOAD
                 return subprocess.CompletedProcess(cmd, 0, stdout=output)
             return original(cmd, *args, **kwargs)
 
-        with patch.object(subprocess, "run", fake_make):
+        with patch.object(subprocess, "run", fake_make), patch.dict(os.environ, PYTHONOPTIMIZE="1"):
             self.assertEqual(self.invoke(), 0)
         self.assertEqual(self.invoke("--from-logs"), 0)
 
@@ -284,6 +398,32 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(self.invoke("--from-logs"), 0)
         shim.unlink()
         shim.symlink_to("../glob/dist/other.js")
+        self.assertEqual(self.invoke("--from-logs"), 1)
+
+    def test_modules_link(self):
+        self.check_link_switch(False)
+
+    def test_intermediate_link(self):
+        self.check_link_switch(True)
+
+    def check_link_switch(self, indirect):
+        modules = self.root / "reference/conformance/node_modules"
+        modules.parent.mkdir(parents=True)
+        link = modules
+        if indirect:
+            modules.mkdir()
+            link = self.root / "external"
+            (modules / "pkg").symlink_to(link)
+        for name in ("first", "second"):
+            target = self.root / name
+            target.mkdir()
+            (target / "index.js").write_text("require('../peer')")
+            if name == "second":
+                link.unlink()
+            link.symlink_to(target)
+            if name == "first":
+                self.seed()
+                self.assertEqual(self.invoke("--from-logs"), 0)
         self.assertEqual(self.invoke("--from-logs"), 1)
 
     def test_live_dependency_link(self):

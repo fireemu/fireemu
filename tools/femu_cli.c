@@ -1113,9 +1113,19 @@ typedef struct {
   femu_json_val_t catalog;
 } up_owned_t;
 
-/* Index and rules diagnostics name the offending collection and field in full, each up to
- * 1500 bytes and more when they are the error, so the buffer holds several of them. */
 #define UP_REASON_CAP 16384U
+
+/* The source is bounded by 1 MiB. The decoded labels fit in the input length. Reserve extra space for the file name, repeated valid identifiers and cause. */
+static char *up_index_reason(femu_slice_t source, const char *path, char fallback[UP_REASON_CAP], size_t *cap) {
+  *cap = source.len + strlen(path) + UP_REASON_CAP;
+  char *reason = malloc(*cap);
+  if (!reason) {
+    *cap = UP_REASON_CAP;
+    reason = fallback;
+  }
+  reason[0] = '\0';
+  return reason;
+}
 #include "femu_cli_reload.inc"
 
 static void up_owned_free(up_owned_t *o) {
@@ -1376,16 +1386,24 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
 
 /* Declares the databases `firebase.json` names in the services before anything is served. */
 static int up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot, uint8_t digest[32], const char *database, const char *path) {
-  char err[UP_REASON_CAP] = {0};
+  char fallback[UP_REASON_CAP];
   char *text = read_appcheck_config(path);
   if (text == NULL) {
     femu_diagnostic_line("error: %s: cannot read the index file", path);
     return 2;
   }
-  int status = up_configure_indexes(&srv->services, owner, slot, database, femu_slice_from_cstr(text), path, err, sizeof(err));
-  if (!status) femu_sha256(femu_slice_from_cstr(text), digest);
+  femu_slice_t source = femu_slice_from_cstr(text);
+  size_t cap;
+  char *err = up_index_reason(source, path, fallback, &cap);
+  int status = up_configure_indexes(&srv->services, owner, slot, database, source, path, err, cap);
+  if (!status) femu_sha256(source, digest);
   free(text);
-  if (status) femu_diagnostic_line("error: %s", err);
+  if (status) {
+    fputs("error: ", stderr);
+    femu_diagnostic_text(err);
+    fputc('\n', stderr);
+  }
+  if (err != fallback) free(err);
   return status;
 }
 

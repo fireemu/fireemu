@@ -299,7 +299,8 @@ static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_
   bool contains = is(op, "regex_contains");
   if (is(op, "regex_match")) {
     bool match = false;
-    if (femu_re2_is_full_match(&re, x, &match) != FEMU_RE2_OK) rc = INVALID;
+    femu_re2_err_t err = femu_re2_is_full_match(&re, x, &match);
+    if (err != FEMU_RE2_OK) rc = err == FEMU_RE2_ERR_OOM ? OOM : INVALID;
     else *out = boolean(match);
   } else if (!contains && re.num_groups > 1) rc = invalid(env, "At most one capture group is supported.");
   else {
@@ -337,6 +338,11 @@ static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_
 femu_svc_err_t femu_test_pipeline_contains(femu_arena_t *arena, femu_value_t *out) {
   const Env env = {.arena = arena};
   return regex_result(&env, femu_slice_from_cstr("regex_contains"), femu_slice_from_cstr("a"), femu_slice_from_cstr("a"), out);
+}
+
+femu_svc_err_t femu_test_pipeline_match(femu_arena_t *arena, femu_value_t *out) {
+  const Env env = {.arena = arena};
+  return regex_result(&env, femu_slice_from_cstr("regex_match"), femu_slice_from_cstr("a"), femu_slice_from_cstr("a"), out);
 }
 
 femu_svc_err_t femu_test_pipeline_find_all(femu_arena_t *arena, femu_slice_t text, femu_value_t *out) {

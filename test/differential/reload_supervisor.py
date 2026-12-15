@@ -301,12 +301,12 @@ def startup_diagnostics():
     print(f"Startup diagnostics: {len(cases)} known differences, 0 unexpected")
 
 
-def ttl_reload(binary, document):
+def ttl_reload(binary, document, profile):
     from ttl_cases import check
     initial = {"indexes": [{"collectionGroup": "items", "queryScope": "COLLECTION",
                             "fields": [{"fieldPath": f, "order": "ASCENDING"} for f in ("title", "summary")]}],
                "fieldOverrides": [{"collectionGroup": "items", "fieldPath": "expires", "ttl": True, "indexes": []}]}
-    with server(binary, "info", True, json.dumps(initial), "emulator", "standard") as (port, catalog, child):
+    with server(binary, "info", True, json.dumps(initial), profile, "standard") as (port, catalog, child):
         check(port, child.stderr.read())
         groups = DOCS.removesuffix("/documents") + "/collectionGroups/"
 
@@ -342,8 +342,9 @@ def check_ttl_reload():
     rows = list(ttl_cases.cases("reload"))
     known = 0
     for fault, document in rows:
-        native = ttl_reload(sys.argv[1], document)
-        reference = ttl_reload(sys.argv[2], document)
+        profile = "strict" if fault.startswith("strict") else "emulator"
+        native = ttl_reload(sys.argv[1], document, profile)
+        reference = ttl_reload(sys.argv[2], document, profile)
         known += ttl_cases.compare(fault, native, reference, "reload")
     print(f"TTL reload: {len(rows)} cases, {known} known differences, 0 unexpected")
 

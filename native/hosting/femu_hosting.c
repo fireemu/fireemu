@@ -316,7 +316,8 @@ static bool identifier(char c) {
 }
 
 /* Compile pathname globs to anchored RE2 patterns. Only named parameters capture. */
-bool femu_hosting_match(const char *pattern, bool regex, const char *path,
+/* Return -1 on OOM so routing cannot continue past an unevaluated rule. */
+static int match_pattern(const char *pattern, bool regex, const char *path,
                         const char *dest, char *out, size_t cap) {
   char expr[8192], names[32][64] = {{0}};
   size_t n = 0, groups = 0;
@@ -380,12 +381,19 @@ bool femu_hosting_match(const char *pattern, bool regex, const char *path,
   }
   femu_re2_prog_t re;
   femu_slice_t matches[FEMU_RE2_MAX_GROUPS + 1] = {0};
-  if (femu_re2_compile(femu_slice_from_cstr(pattern), &re) != FEMU_RE2_OK) return false;
+  femu_re2_err_t err = femu_re2_compile(femu_slice_from_cstr(pattern), &re);
+  if (err != FEMU_RE2_OK) return err == FEMU_RE2_ERR_OOM ? -1 : 0;
   bool ok = false;
-  if (!regex && !groups)
-    ok = femu_re2_is_full_match(&re, femu_slice_from_cstr(path), &ok) == FEMU_RE2_OK && ok;
-  else ok = femu_re2_find(&re, femu_slice_from_cstr(path), matches);
+  if (!regex && !groups) {
+    err = femu_re2_is_full_match(&re, femu_slice_from_cstr(path), &ok);
+  } else {
+    femu_re2_iter_t *it = NULL;
+    err = femu_re2_iter_init(&re, femu_slice_from_cstr(path), 0, &it);
+    if (err == FEMU_RE2_OK) err = femu_re2_iter_next(it, matches, &ok);
+    femu_re2_iter_destroy(it);
+  }
   femu_re2_destroy(&re);
+  if (err != FEMU_RE2_OK) return err == FEMU_RE2_ERR_OOM ? -1 : 0;
   if (!ok || !dest) return ok;
   size_t used = 0;
   while (*dest) {
@@ -415,6 +423,17 @@ bool femu_hosting_match(const char *pattern, bool regex, const char *path,
   return true;
 }
 
+bool femu_hosting_match(const char *pattern, bool regex, const char *path,
+                        const char *dest, char *out, size_t cap) {
+  return match_pattern(pattern, regex, path, dest, out, cap) > 0;
+}
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+int femu_test_hosting_match(bool regex) {
+  return match_pattern("/a", regex, "/a", NULL, NULL, 0);
+}
+#endif
+
 bool femu_hosting_header_valid(const char *key, const char *value) {
   if (!key || !*key || !value) return false;
   for (; *key; key++)
@@ -424,11 +443,11 @@ bool femu_hosting_header_valid(const char *key, const char *value) {
   return true;
 }
 
-static bool rule_matches(femu_arena_t *a, const json *rule, const char *path, char *out, size_t cap) {
+static int rule_matches(femu_arena_t *a, const json *rule, const char *path, char *out, size_t cap) {
   bool regex;
   const char *pattern = rule_pattern(a, rule, &regex);
   const char *dest = out ? str(a, get(rule, "destination")) : NULL;
-  return pattern && (!out || dest) && femu_hosting_match(pattern, regex, path, dest, out, cap);
+  return pattern && (!out || dest) ? match_pattern(pattern, regex, path, dest, out, cap) : 0;
 }
 
 static const char *header(femu_arena_t *a, const femu_http1_req_t *req, const char *name) {
@@ -480,7 +499,8 @@ static int asset(femu_arena_t *a, const site *s, const char *path) {
       snprintf(absolute, len, "%s/%s", s->path, relative);
       candidate = absolute;
     }
-    if (femu_hosting_match(pattern, false, candidate, NULL, NULL, 0)) return -1;
+    int match = match_pattern(pattern, false, candidate, NULL, NULL, 0);
+    if (match) return match < 0 ? -2 : -1;
   }
   return femu_hosting_open(s->root, relative);
 }
@@ -643,11 +663,13 @@ static bool digest_file(int fd, size_t len, bool production, char tag[67]) {
   return true;
 }
 
-static void custom(request *r, fields *f, const char *path, int status) {
+static bool custom(request *r, fields *f, const char *path, int status) {
   const json *rules = get(r->site->config, "headers");
   for (size_t i = 0; i < count(rules); i++) {
     const json *rule = item(rules, i);
-    if (!rule_matches(r->arena, rule, path, NULL, 0)) continue;
+    int match = rule_matches(r->arena, rule, path, NULL, 0);
+    if (match < 0) return false;
+    if (!match) continue;
     const json *entries = get(rule, "headers");
     for (size_t j = 0; j < count(entries); j++) {
       const json *entry = item(entries, j);
@@ -661,6 +683,7 @@ static void custom(request *r, fields *f, const char *path, int status) {
       set(f, key, str(r->arena, get(entry, "value")));
     }
   }
+  return true;
 }
 
 static void respond(request *r, int status, fields *f, const char *body, size_t length, bool configured) {
@@ -674,7 +697,7 @@ static void respond(request *r, int status, fields *f, const char *body, size_t 
   }
   if (!configured && r->path) {
     const char *path = strict(r) ? decode(r->arena, r->path) : r->path;
-    if (path) custom(r, f, path, status);
+    if (path && !custom(r, f, path, status)) goto fail;
   }
   size_t bytes = r->head || !body ? 0 : length;
   size_t cap = 65536 + bytes;
@@ -814,7 +837,10 @@ static void file_response(request *r, int fd, const char *path, int status, bool
     }
   } else if (vary) set(&f, "Vary", "Accept-Encoding");
   set(&f, "Content-Type", type);
-  if (status == 404) custom(r, &f, "/404.html", status);
+  if (status == 404 && !custom(r, &f, "/404.html", status)) {
+    close(fd);
+    return message(r, 500, NULL, "");
+  }
   if (!data && !r->head && len) {
     r->conn->hosting_fd = fd;
     r->conn->hosting_offset = offset;
@@ -964,7 +990,7 @@ static int localized(request *r, const char *path) {
                                 k ? "" : "_", pass ? (k ? "" : "ALL") : country, path);
             if ((size_t)size < sizeof(candidate)) {
               int fd = asset(r->arena, r->site, candidate);
-              if (fd >= 0) return fd;
+              if (fd != -1) return fd;
             }
           }
           p += n;
@@ -978,14 +1004,14 @@ static int localized(request *r, const char *path) {
                                 k ? "" : "_", pass ? (k ? "" : "ALL") : country, path);
             if ((size_t)size < sizeof(candidate)) {
               int fd = asset(r->arena, r->site, candidate);
-              if (fd >= 0) return fd;
+              if (fd != -1) return fd;
             }
           }
         }
       }
       if (!pass && (size_t)snprintf(candidate, sizeof(candidate), "/%s/ALL_%s%s", root, country, path) < sizeof(candidate)) {
         int fd = asset(r->arena, r->site, candidate);
-        if (fd >= 0) return fd;
+        if (fd != -1) return fd;
       }
     }
   }
@@ -1010,6 +1036,7 @@ static bool static_route(request *r) {
     if (!kind) strcpy(file, path);
     else snprintf(file, cap, "%.*s%s", (int)stem, path, kind == 1 ? "/index.html" : ".html");
     int fd = localized(r, file);
+    if (fd == -2) { message(r, 500, NULL, ""); return true; }
     if (fd < 0) continue;
     bool html = n >= 5 && !strcmp(path + n - 5, ".html");
     int action = femu_hosting_redirect(clean && html, slash, trailing, kind);
@@ -1045,7 +1072,7 @@ static bool proxy_head(femu_server_t *srv, femu_conn_t *c, const char *path, boo
   fields f = {0};
   set(&f, "Vary", "Accept-Encoding, Authorization, Cookie");
   const char *match = strict(&r) ? decode(&arena, path) : path;
-  if (match) custom(&r, &f, match, status);
+  if (match && !custom(&r, &f, match, status)) { femu_arena_destroy(&arena); return false; }
   const char *line = (const char *)head.ptr, *end = line + head.len;
   char *out = malloc(head.len + 65536U);
   bool ok = false, cached = false;
@@ -1187,6 +1214,7 @@ static void init(request *r, bool script) {
 
 static void missing(request *r) {
   int fd = localized(r, "/404.html");
+  if (fd == -2) return message(r, 500, NULL, "");
   if (fd >= 0) return file_response(r, fd, "/404.html", 404, false);
   if (strict(r)) {
     static const char page[] = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>404 Not Found</title>\n</head>\n<body>\n<h1>404 Not Found</h1>\n<p>No file or rule of this local site answers the requested path.</p>\n</body>\n</html>\n";
@@ -1359,7 +1387,9 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
   for (size_t i = 0; i < count(rules); i++) {
     const json *rule = item(rules, i);
     char location[16384];
-    if (rule_matches(a, rule, decoded, location, sizeof(location))) {
+    int match = rule_matches(a, rule, decoded, location, sizeof(location));
+    if (match < 0) return message(r, 500, NULL, "");
+    if (match) {
       const json *type = get(rule, "type");
       int code = type && type->kind == FEMU_JSON_INT64 && type->u.int64_val >= 300 && type->u.int64_val < 400
                      ? (int)type->u.int64_val : 301;
@@ -1368,6 +1398,7 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
   }
   if (strict(r) && femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
     int fd = localized(r, r->path);
+    if (fd == -2) return message(r, 500, NULL, "");
     if (fd >= 0) {
       close(fd);
       fields f = {0};
@@ -1394,10 +1425,13 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
   rules = get(v, "rewrites");
   for (size_t i = 0; i < count(rules); i++) {
     const json *rule = item(rules, i);
-    if (!rule_matches(a, rule, r->path, NULL, 0)) continue;
+    int match = rule_matches(a, rule, r->path, NULL, 0);
+    if (match < 0) return message(r, 500, NULL, "");
+    if (!match) continue;
     const char *dest = str(a, get(rule, "destination"));
     if (dest) {
       int fd = asset(a, r->site, dest);
+      if (fd == -2) return message(r, 500, NULL, "");
       if (fd >= 0) return file_response(r, fd, dest, !strcmp(dest, "/404.html") ? 404 : 200, true);
     } else if (get(rule, "function") || get(rule, "run")) return forward(r, rule);
     break;

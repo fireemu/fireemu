@@ -4724,6 +4724,46 @@ static FEMU_TEST_NOINLINE void test_re2_large_miss(void) {
   femu_re2_destroy(&prog);
 }
 
+static FEMU_TEST_NOINLINE void test_regex_oom(void) {
+  extern _Thread_local bool femu_test_fail_scratch_alloc, femu_test_fail_compile_alloc;
+  extern femu_svc_err_t femu_test_pipeline_match(femu_arena_t *, femu_value_t *);
+  extern int femu_test_hosting_match(bool);
+  femu_arena_t arena;
+  femu_value_t result;
+  CHECK(femu_arena_init(&arena, 65536U));
+  femu_test_fail_scratch_alloc = true;
+  femu_svc_err_t rc = femu_test_pipeline_match(&arena, &result);
+  int glob = femu_test_hosting_match(false), regex = femu_test_hosting_match(true);
+  femu_test_fail_scratch_alloc = false;
+  femu_test_fail_compile_alloc = true;
+  femu_cel_ruleset_t *rs = NULL;
+  femu_cel_err_t literal = femu_cel_compile(femu_slice_from_cstr(
+      "service cloud.firestore { match /x { allow get: if 'x'.matches('x'); } }"), &rs, NULL, NULL);
+  /* The `|| true` forms would turn a soft error into an allow: an OOM must stay a hard error. */
+  const char *expressions[] = {"'x'.matches(id)", "'x'.split(id).size() == 2", "'x'.replace(id, 'y') == 'y'",
+                               "'x'.matches(id) || true", "'x'.split(id).size() == 2 || true",
+                               "'x'.replace(id, 'y') == 'y' || true"};
+  enum { EXPRESSIONS = sizeof(expressions) / sizeof(expressions[0]) };
+  femu_cel_decision_t decisions[2][EXPRESSIONS];
+  for (size_t i = 0; i < EXPRESSIONS; ++i)
+    decisions[0][i] = cel_probe_decision(&arena, expressions[i], FEMU_CEL_METHOD_GET);
+  femu_test_fail_compile_alloc = false;
+  femu_test_fail_scratch_alloc = true;
+  for (size_t i = 0; i < EXPRESSIONS; ++i)
+    decisions[1][i] = cel_probe_decision(&arena, expressions[i], FEMU_CEL_METHOD_GET);
+  femu_test_fail_scratch_alloc = false;
+  CHECK(rc == FEMU_SVC_ERR_OOM);
+  CHECK(glob == -1 && regex == -1);
+  CHECK(literal == FEMU_CEL_ERR_OOM);
+  for (size_t i = 0; i < EXPRESSIONS; ++i) {
+    CHECK(decisions[0][i] == FEMU_CEL_DECISION_HARD_ERROR);
+    CHECK(decisions[1][i] == FEMU_CEL_DECISION_HARD_ERROR);
+  }
+  CHECK(femu_test_hosting_match(false) == 1 && femu_test_hosting_match(true) == 1);
+  CHECK(femu_test_pipeline_match(&arena, &result) == FEMU_SVC_OK && result.kind == FEMU_VAL_BOOL && result.u.bool_val);
+  femu_arena_destroy(&arena);
+}
+
 static FEMU_TEST_NOINLINE void test_pipeline_dense_regex(void) {
   extern femu_svc_err_t femu_test_pipeline_find_all(femu_arena_t *, femu_slice_t, femu_value_t *);
   static uint8_t input[100000];
@@ -31073,6 +31113,7 @@ void test_google_json(void);
   X(run_pict_re2_nfa_regex) \
   X(run_pict_cel_security_rules) \
   X(test_re2_large_miss) \
+  X(test_regex_oom) \
   X(test_pipeline_dense_regex) \
   X(test_re2_linear_search) \
   X(test_re2_unicode_classes) \
