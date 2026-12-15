@@ -82,9 +82,10 @@ const rebaseConditions = (base: unknown, local: unknown, latest: unknown) => {
   const edited = indexConditions(local);
   const remote = indexConditions(latest);
   if (!original || !edited || !remote) return local;
-  // Preserve remote priority unless the draft changed condition order or inserted a condition.
+  // Preserve remote priority unless the draft reordered existing conditions.
   const retained = [...original.keys()].filter((name) => edited.has(name));
-  const reordered = [...edited.keys()].some((name, i) => name !== retained[i]);
+  const editedRetained = [...edited.keys()].filter((name) => original.has(name));
+  const reordered = editedRetained.some((name, i) => name !== retained[i]);
   const names = reordered
     ? new Set([...edited.keys(), ...remote.keys()])
     : new Set([...remote.keys(), ...edited.keys()]);
@@ -291,11 +292,16 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
     setError(null);
     setNotice(null);
     const base = requestBase();
+    const sent = source();
     const ifMatch = await resolveIfMatch(base);
     if (!ifMatch) return;
-    const res = await validateRemoteConfigTemplate(defaultProject(), source(), ifMatch);
+    const res = await validateRemoteConfigTemplate(defaultProject(), sent, ifMatch);
     res.match(
-      () => setNotice(t("remoteConfig.validated")),
+      () => {
+        if (base === requestBase() && source() === sent && !publishing()) {
+          setNotice(t("remoteConfig.validated"));
+        }
+      },
       (e) => handleFailure(base, e),
     );
   };
@@ -316,13 +322,15 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
       }
       const reply = res.value;
       const next = parseTemplate(reply.body);
-      if (source() === sent) {
+      setForcePublish(false);
+      if (source() === sent && requestBase() === base) {
         clearDraft();
-      } else {
-        setForcePublish(false);
-        if (draft() !== null) {
+      } else if (draft() !== null) {
+        if (requestBase() === base) {
           setDraftBase(reply);
           setDraftState("editing");
+        } else {
+          setDraftState("stale");
         }
       }
       setTemplate(res);

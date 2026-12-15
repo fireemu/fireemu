@@ -255,6 +255,7 @@ const FORWARDED_HEADERS: &[&str] = &[
     fireemu_core_app_check::header::APP_CHECK_HEADER,
     "content-range",
     "x-goog-content-length-range",
+    "x-goog-content-sha256",
     "range",
     "x-goog-hash",
     "content-md5",
