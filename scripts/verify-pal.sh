@@ -123,7 +123,7 @@ verify_kernel "femu_fs_rest_json_syntax" "native/services/femu_fs_rest_json_synt
   femu_fs_json_bare_letter femu_fs_json_digit femu_fs_json_frontend_ws femu_fs_json_missing_first_colon femu_fs_json_caret_start femu_fs_json_caret_end femu_fs_json_invalid_utf8_prefix
 verify_kernel "femu_fs_rest_transaction" "native/services/femu_services.c" femu_fs_rest_selectors_conflict femu_fs_rest_cancel_owned
 verify_kernel "femu_rtdb_root" "native/rtdb/femu_rtdb_root.h" femu_rtdb_root_key_fits
-verify_kernel "femu_cli_reload" "tools/femu_cli_reload.h" femu_reload_delay femu_reload_warn
+verify_kernel "femu_cli_reload" "tools/femu_cli_reload.h" femu_reload_delay femu_reload_warn femu_reload_stable
 verify_kernel "femu_wc_document_resume_policy" "native/services/femu_services.c" femu_wc_resume_action
 verify_kernel "femu_wc_resume" "native/services/femu_fs_webchannel_server.c" \
   femu_wc_resume_next_slot
@@ -369,7 +369,7 @@ verify_kernel "femu_auth_domain" "native/io/femu_auth_domain.h" femu_auth_domain
 verify_kernel "femu_auth_password_policy" "native/io/femu_auth_password_policy.h" femu_auth_password_min_len_ok femu_auth_password_max_len_ok
 verify_kernel "femu_storage_event" "native/services/femu_storage_event.h" femu_storage_event_previous femu_storage_event_default_disposition femu_storage_event_text femu_storage_public_firebase
 verify_kernel "femu_json_attributes" "native/json/femu_json_attributes.h" femu_attributes_fixed_fraction femu_attributes_tie_candidate
-verify_kernel "femu_auth_custom_attributes" "native/services/femu_auth_custom_attributes.h" femu_auth_attributes_column
+verify_kernel "femu_auth_custom_attributes" "native/services/femu_auth_custom_attributes.h" femu_auth_attributes_column femu_auth_space_width
 verify_kernel "femu_auth_stored_json" "native/services/femu_auth_stored_json.h" femu_auth_stored_depth
 verify_kernel "femu_fs_partition_policy" "native/services/femu_fs_partition_policy.h" femu_fs_partition_precheck
 verify_kernel "femu_partition_grpc" "native/services/femu_partition_grpc.h" femu_partition_grpc_scope femu_partition_grpc_order femu_partition_unary_key

@@ -5138,6 +5138,17 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
    * (`rules-programs.json`, `recursion-depth-chain` and `recursion-depth-chain-21-calls`). */
   {
     femu_cel_ruleset_t *rs = NULL;
+    char source[4096] = "service cloud.firestore { match /databases/{db}/documents { ";
+    for (int i = 0; i < 22; ++i) {
+      size_t used = strlen(source);
+      int written = snprintf(source + used, sizeof source - used,
+                             "function veryLongFunctionIdentifier%d() { return veryLongFunctionIdentifier%d(); } ", i, i+1);
+      CHECK(written > 0 && (size_t)written < sizeof source - used);
+    }
+    strcat(source, "function veryLongFunctionIdentifier22() { return true; } match /probe/{id} { allow get: if veryLongFunctionIdentifier0(); } } }");
+    femu_cel_report_t report;
+    CHECK(femu_cel_compile_report(femu_slice_from_cstr(source), false, &rs, &report) == FEMU_CEL_ERR_CALL_DEPTH);
+    CHECK(report.complete && strstr(report.message, "Maximum allowed call depth of 20") != NULL);
     CHECK(cel_compile_call_chain(22, 0, &rs) == FEMU_CEL_ERR_CALL_DEPTH);
     CHECK(cel_compile_call_chain(21, 0, &rs) == FEMU_CEL_OK);
     femu_slice_t segs[5] = {
@@ -8272,6 +8283,35 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
    *    `ReadOnly { readTime }` history lookup, & `270s` TTL expiry
    * ========================================================================= */
   static const char kBeginRw[] = "{\"options\":{\"readWrite\":{}}}";
+  /* The first response must cross the transaction delivery barrier before dispatching the second request. */
+  {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(fport);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(fd >= 0 && connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
+    n = snprintf(req, sizeof(req),
+                 "POST /v1/projects/demo-m5/databases/(default)/documents:beginTransaction HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Length: %zu\r\n\r\n%s"
+                 "GET /v1/projects/demo-m5/databases/(default)/documents/missing/none HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                 sizeof(kBeginRw) - 1U, kBeginRw);
+    CHECK(n > 0 && (size_t)n < sizeof(req) && write(fd, req, (size_t)n) == n);
+    CHECK(shutdown(fd, SHUT_WR) == 0 && femu_set_nonblocking_cloexec(fd));
+    size_t got = 0;
+    bool eof = false;
+    for (int spin = 0; spin < 200 && !eof; ++spin) {
+      (void)femu_server_step(&srv, 1);
+      CHECK(got + 1 < sizeof(resp));
+      ssize_t count = read(fd, resp + got, sizeof(resp) - got - 1);
+      if (count > 0) got += (size_t)count;
+      else if (count == 0) eof = true;
+    }
+    close(fd);
+    resp[got] = 0;
+    const char *first = strstr((const char *)resp, "\"transaction\"");
+    CHECK(eof && first && strstr(first, "HTTP/1.1 404"));
+  }
   n = snprintf(req, sizeof(req),
                "POST /v1/projects/demo-m5/databases/(default)/documents:beginTransaction HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",

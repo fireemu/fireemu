@@ -674,8 +674,9 @@ def check_cancelled_transactions(port):
             "structuredQuery": query, "aggregations": [{"count": {}, "alias": "total"}]}, "newTransaction": {}}),
     ]
     try:
-        for index in range(66):
-            action, data = requests[index % len(requests)]
+        # Exceed FEMU_MAX_ACTIVE_TX on each route so even a leak confined to one route exhausts the pool.
+        max_active_tx = 64
+        for index, (action, data) in enumerate(requests * (max_active_tx + 1)):
             sid = 2 * index + 1
             fields = [(":method", "POST"), (":scheme", "http"), (":path", DOCS + ":" + action),
                       (":authority", f"127.0.0.1:{port}"), *headers]

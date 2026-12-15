@@ -613,6 +613,9 @@ bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_
 /* The shared property path diagnostic for an invalid Admin field, or NULL on allocation failure. */
 const char *femu_fs_admin_field_error(femu_arena_t *arena, femu_slice_t path);
 
+/* The Firestore identifier error, or NULL on success. A formatted error borrows diagnostic. */
+const char *femu_fs_identifier_problem(femu_slice_t collection, char diagnostic[128]);
+
 bool femu_services_valid_project_database(femu_slice_t project, femu_slice_t database);
 
 /* The canonical dotted form of a field path the data plane accepts (`FieldPath::parse`, then `canonical`); `false` for

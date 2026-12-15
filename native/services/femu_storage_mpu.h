@@ -10,6 +10,7 @@ typedef struct {
 
 typedef struct {
   char initiated[40];
+  const char *storage_class;
   se_mpu_part_t parts[10001];
 } se_mpu_t;
 
@@ -49,8 +50,20 @@ static bool mpu_active(const femu_storage_upload_t *u, femu_slice_t bucket) {
 
 static bool mpu_text(femu_slice_t v) { return femu_utf8_validate(v.ptr, v.len) && valid_json_meta_value(v); }
 
+static const char *mpu_storage_class(se_ctx_t *c) {
+  static const char *const classes[] = {"STANDARD", "NEARLINE", "COLDLINE", "ARCHIVE", "MULTI_REGIONAL", "REGIONAL"};
+  femu_slice_t value;
+  if (!se_hdr(c, "x-goog-storage-class", &value)) return "STANDARD";
+  if (!se_fwd(c, "x-goog-storage-class", &value)) return NULL;
+  for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++)
+    if (se_is(value, classes[i])) return classes[i];
+  return NULL;
+}
+
 static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   femu_sbuf_t b;
+  const char *storage_class = mpu_storage_class(c);
+  if (!storage_class) return mpu_bad(c, "InvalidArgument");
   femu_sbuf_init(&b, c->arena, 256U);
   femu_sbuf_puts(&b, "{\"metadata\":{");
   bool comma = false;
@@ -59,8 +72,10 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     if (key.len < 12 || !ascii_ieq_cstr(femu_slice_from_bytes(key.ptr, 12), "x-goog-meta-"))
       continue;
     key = femu_slice_from_bytes(key.ptr + 12, key.len - 12);
-    if (!key.len || !mpu_text(key) || !mpu_text(value) || ascii_ieq_cstr(key, SE_TOKENS_KEY))
+    if (!key.len || !mpu_text(key) || !mpu_text(value) || ascii_ieq_cstr(key, SE_TOKENS_KEY)) {
+      femu_sbuf_free(&b); /* the metadata buffer is heap-backed until finished into the arena */
       return mpu_bad(c, "InvalidArgument");
+    }
     if (comma)
       femu_sbuf_puts(&b, ",");
     femu_sbuf_put_json_str(&b, key);
@@ -74,8 +89,10 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   for (size_t i = 0; i < 4; i++) {
     femu_slice_t v;
     if (se_hdr(c, headers[i], &v)) {
-      if (!mpu_text(v))
+      if (!mpu_text(v)) {
+        femu_sbuf_free(&b);
         return mpu_bad(c, "InvalidArgument");
+      }
       se_put_field(&b, fields[i], v);
     }
   }
@@ -104,6 +121,7 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   u->cap = sizeof(se_mpu_t);
   c->svc->retained_upload_bytes += u->cap;
   u->upload_id[0] = 'x';
+  ((se_mpu_t *)u->buf)->storage_class = storage_class;
   size_t len;
   if (!se_slot_set_text(((se_mpu_t *)u->buf)->initiated, 40, &len, se_now_rfc3339(c))) {
     storage_free_upload_slot(c->svc, u);
@@ -160,6 +178,7 @@ static bool mpu_put(se_ctx_t *c, femu_storage_upload_t *u, femu_slice_t raw) {
   c->svc->retained_upload_spill_bytes += bytes.len;
   u->received = u->spill->len;
   ((se_mpu_t *)u->buf)->parts[n] = part;
+  se_hdr_out(c, "x-goog-storage-class", femu_slice_from_cstr(((se_mpu_t *)u->buf)->storage_class));
   se_hdr_out(c, "etag", se_fmt(c, "%s", part.tag));
   se_hdr_out(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s,md5=%.*s", (int)crc.len, crc.ptr, (int)md5.len, md5.ptr));
   return se_reply(c, 200, "application/xml", (femu_slice_t){0});
@@ -266,6 +285,12 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
   uint8_t *scratch = femu_arena_alloc(c->arena, 65536);
   if (!scratch || !se_session_meta(c, u, &m))
     return se_oom(c);
+  femu_slice_t encoded;
+  if (!femu_svc_percent_encode(m.name, c->arena, &encoded)) return se_oom(c);
+  femu_slice_t location = se_fmt(c, "http://%.*s.storage.googleapis.com/%.*s", (int)m.bucket.len, m.bucket.ptr,
+                                 (int)encoded.len, encoded.ptr);
+  if (!location.len) return se_oom(c);
+  m.storage_class = femu_slice_from_cstr(store->storage_class);
   femu_storage_upload_t assembled = {0};
   assembled.spill = se_blob_open();
   if (!assembled.spill)
@@ -285,11 +310,15 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
     snprintf(hex + 2 * i, 3, "%02x", hash[i]);
   bool ready = se_finish_session(c, &m, &assembled);
   m.mpu_tag = se_fmt(c, "\"%s-%zu\"", hex, count);
-  bool published = ready && m.mpu_tag.ptr && se_put(c, &m, SE_EV_FINALIZE, NULL);
+  if (!m.mpu_tag.len) {
+    se_session_release_spill(c->svc, &assembled);
+    return se_oom(c);
+  }
+  bool published = ready && se_put(c, &m, SE_EV_FINALIZE, NULL);
   se_session_release_spill(c->svc, &assembled);
   if ((!ready || !published) && *c->status == 503)
     return se_xml_error_text(c, 503, "SlowDown", "Spill storage unavailable.", NULL);
-  if (!ready || !m.mpu_tag.ptr)
+  if (!ready)
     return se_oom(c);
   if (!published && *c->status == 402)
     return se_xml_error_text(c, 402, FEMU_STORAGE_QUOTA_REASON, FEMU_STORAGE_QUOTA_MESSAGE, NULL);
@@ -298,23 +327,22 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
   storage_free_upload_slot(c->svc, u);
   femu_sbuf_t b;
   mpu_begin(c, &b, "CompleteMultipartUploadResult");
-  mpu_element(c, &b, "Location",
-              se_fmt(c, "http://%.*s.storage.googleapis.com/%.*s", (int)m.bucket.len, m.bucket.ptr, (int)m.name.len,
-                     m.name.ptr));
+  mpu_element(c, &b, "Location", location);
   mpu_element(c, &b, "Bucket", m.bucket);
   mpu_element(c, &b, "Key", m.name);
   mpu_element(c, &b, "ETag", m.mpu_tag);
   se_hdr_out(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s", (int)m.crc32c_b64.len, m.crc32c_b64.ptr));
   se_hdr_out(c, "etag", m.mpu_tag);
+  se_hdr_out(c, "x-goog-storage-class", m.storage_class);
   se_hdr_out(c, "x-goog-generation", se_fmt(c, "%" PRIu64, m.generation));
   return mpu_reply(c, &b, "</CompleteMultipartUploadResult>");
 }
 
-static bool mpu_list_parts(se_ctx_t *c, femu_storage_upload_t *u) {
+static bool mpu_list_parts(se_ctx_t *c, femu_storage_upload_t *u, const se_list_query_t *q) {
   uint64_t marker = 0, max = 1000;
   femu_slice_t value;
-  if ((se_q(c, "part-number-marker", &value) && (!femu_svc_parse_u64_strict(value, &marker) || marker > 10000)) ||
-      (se_q(c, "max-parts", &value) && (!femu_svc_parse_u64_strict(value, &max) || !max)))
+  if ((se_list_param(q, "part-number-marker", &value) && (!femu_svc_parse_u64_strict(value, &marker) || marker > 10000)) ||
+      (se_list_param(q, "max-parts", &value) && (!femu_svc_parse_u64_strict(value, &max) || !max)))
     return mpu_bad(c, "InvalidArgument");
   if (max > 1000)
     max = 1000;
@@ -335,7 +363,7 @@ static bool mpu_list_parts(se_ctx_t *c, femu_storage_upload_t *u) {
   mpu_element(c, &b, "Bucket", femu_slice_from_cstr(u->bucket));
   mpu_element(c, &b, "Key", femu_slice_from_cstr(u->obj_name));
   mpu_element(c, &b, "UploadId", femu_slice_from_cstr(u->upload_id));
-  mpu_element(c, &b, "StorageClass", femu_slice_from_cstr("STANDARD"));
+  mpu_element(c, &b, "StorageClass", femu_slice_from_cstr(((se_mpu_t *)u->buf)->storage_class));
   mpu_element(c, &b, "PartNumberMarker", se_fmt(c, "%" PRIu64, marker));
   if (more)
     mpu_element(c, &b, "NextPartNumberMarker", se_fmt(c, "%zu", end));
@@ -353,15 +381,25 @@ static bool mpu_list_parts(se_ctx_t *c, femu_storage_upload_t *u) {
   return mpu_reply(c, &b, "</ListPartsResult>");
 }
 
-static bool mpu_list_uploads(se_ctx_t *c, femu_slice_t bucket) {
+static void mpu_name(se_ctx_t *c, femu_sbuf_t *b, const char *element, femu_slice_t name, bool encode) {
+  if (encode && !femu_svc_percent_encode(name, c->arena, &name)) {
+    b->oom = true;
+    return;
+  }
+  mpu_element(c, b, element, name);
+}
+
+static bool mpu_list_uploads(se_ctx_t *c, femu_slice_t bucket, const se_list_query_t *q) {
   femu_slice_t key = {0}, id = {0}, prefix = {0}, delimiter = {0}, raw;
   uint64_t max = 1000;
-  se_q(c, "key-marker", &key);
-  se_q(c, "upload-id-marker", &id);
-  se_q(c, "prefix", &prefix);
-  se_q(c, "delimiter", &delimiter);
+  bool encode = se_list_param(q, "encoding-type", &raw);
+  if (encode && !se_is(raw, "url")) return mpu_bad(c, "InvalidArgument");
+  se_list_param(q, "key-marker", &key);
+  se_list_param(q, "upload-id-marker", &id);
+  se_list_param(q, "prefix", &prefix);
+  se_list_param(q, "delimiter", &delimiter);
   if (!mpu_text(key) || !mpu_text(id) || !mpu_text(prefix) || !mpu_text(delimiter) ||
-      (se_q(c, "max-uploads", &raw) && (!femu_svc_parse_u64_strict(raw, &max) || !max)))
+      (se_list_param(q, "max-uploads", &raw) && (!femu_svc_parse_u64_strict(raw, &max) || !max)))
     return mpu_bad(c, "InvalidArgument");
   if (max > 1000)
     max = 1000;
@@ -398,29 +436,30 @@ static bool mpu_list_uploads(se_ctx_t *c, femu_slice_t bucket) {
   femu_sbuf_t b;
   mpu_begin(c, &b, "ListMultipartUploadsResult");
   mpu_element(c, &b, "Bucket", bucket);
-  mpu_element(c, &b, "KeyMarker", key);
+  if (encode) mpu_element(c, &b, "EncodingType", femu_slice_from_cstr("url"));
+  mpu_name(c, &b, "KeyMarker", key, encode);
   mpu_element(c, &b, "UploadIdMarker", id);
   if (count > max) {
-    mpu_element(c, &b, "NextKeyMarker", items[max - 1].name);
+    mpu_name(c, &b, "NextKeyMarker", items[max - 1].name, encode);
     mpu_element(c, &b, "NextUploadIdMarker", items[max - 1].id);
   }
   if (prefix.len)
-    mpu_element(c, &b, "Prefix", prefix);
+    mpu_name(c, &b, "Prefix", prefix, encode);
   if (delimiter.len)
-    mpu_element(c, &b, "Delimiter", delimiter);
+    mpu_name(c, &b, "Delimiter", delimiter, encode);
   mpu_element(c, &b, "MaxUploads", se_fmt(c, "%" PRIu64, max));
   mpu_element(c, &b, "IsTruncated", femu_slice_from_cstr(count > max ? "true" : "false"));
   for (size_t i = 0; i < count && i < max; i++) {
     if (!items[i].upload) {
       femu_sbuf_puts(&b, "<CommonPrefixes>");
-      mpu_element(c, &b, "Prefix", items[i].name);
+      mpu_name(c, &b, "Prefix", items[i].name, encode);
       femu_sbuf_puts(&b, "</CommonPrefixes>");
       continue;
     }
     femu_sbuf_puts(&b, "<Upload>");
-    mpu_element(c, &b, "Key", items[i].name);
+    mpu_name(c, &b, "Key", items[i].name, encode);
     mpu_element(c, &b, "UploadId", items[i].id);
-    mpu_element(c, &b, "StorageClass", femu_slice_from_cstr("STANDARD"));
+    mpu_element(c, &b, "StorageClass", femu_slice_from_cstr(items[i].upload->storage_class));
     mpu_element(c, &b, "Initiated", femu_slice_from_cstr(items[i].upload->initiated));
     femu_sbuf_puts(&b, "</Upload>");
   }
@@ -436,7 +475,7 @@ static bool mpu_dispatch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se
       (uploads && (has_id || part)) || (part && !se_is(method, "PUT")))
     return mpu_bad(c, "InvalidArgument");
   if (uploads && se_is(method, "GET") && !name.len)
-    return mpu_list_uploads(c, bucket);
+    return mpu_list_uploads(c, bucket, q);
   if (!name.len)
     return mpu_bad(c, "InvalidArgument");
   if (uploads && se_is(method, "POST"))
@@ -455,7 +494,7 @@ static bool mpu_dispatch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se
     if (se_is(method, "POST"))
       return mpu_complete(c, u);
     if (se_is(method, "GET"))
-      return mpu_list_parts(c, u);
+      return mpu_list_parts(c, u, q);
     if (se_is(method, "DELETE")) {
       storage_free_upload_slot(c->svc, u);
       return se_reply(c, 204, "application/xml", (femu_slice_t){0});

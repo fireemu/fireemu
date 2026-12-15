@@ -1,4 +1,43 @@
 {
+  "auth/gson/\u3000": {
+    "reason": "The account adapter maps whitespace-only input to null before parsing. Standalone Gson reads this character as an unquoted string.",
+    "native": {
+      "value": null,
+      "error": "nonobject",
+      "message": "Not a JSON Object: null"
+    },
+    "reference": {
+      "value": "\u3000",
+      "error": "nonobject",
+      "message": "Not a JSON Object: \"\u3000\""
+    }
+  },
+  "auth/gson/\u00a0": {
+    "reason": "The account adapter maps whitespace-only input to null before parsing. Standalone Gson reads this character as an unquoted string.",
+    "native": {
+      "value": null,
+      "error": "nonobject",
+      "message": "Not a JSON Object: null"
+    },
+    "reference": {
+      "value": "\u00a0",
+      "error": "nonobject",
+      "message": "Not a JSON Object: \"\u00a0\""
+    }
+  },
+  "auth/gson/\u000b": {
+    "reason": "The account adapter maps whitespace-only input to null before parsing. Standalone Gson reads this character as an unquoted string.",
+    "native": {
+      "value": null,
+      "error": "nonobject",
+      "message": "Not a JSON Object: null"
+    },
+    "reference": {
+      "value": "\u000b",
+      "error": "nonobject",
+      "message": "Not a JSON Object: \"\\u000b\""
+    }
+  },
   "auth/gson/ {\"k\":": {
     "reason": "Truncated member value. The adapter returns a generic refusal outside the recorded missing-colon shape, while Gson reports EOF.",
     "native": {

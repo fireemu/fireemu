@@ -52,10 +52,10 @@ Prepare ==
   /\ \E m \in Slots \ {Empty} : Matches(m, parts) /\ request' = m
   /\ UNCHANGED <<phase, pending, parts, object, publications, acceptedFrom>>
 
-Complete ==
+Complete(tagAllocated) ==
   /\ request # Empty
   /\ request' = Empty
-  /\ IF phase = "active" /\ Sized(request) /\ (AllowStale \/ Matches(request, parts))
+  /\ IF tagAllocated /\ phase = "active" /\ Sized(request) /\ (AllowStale \/ Matches(request, parts))
      THEN /\ phase' = "done"
           /\ acceptedFrom' = parts
           /\ parts' = Empty
@@ -79,7 +79,7 @@ Next ==
   \/ Start
   \/ \E w \in Indices : BeginPut(w) \/ (\E valid \in BOOLEAN : FinishPut(w, valid))
   \/ Prepare
-  \/ Complete
+  \/ \E allocated \in BOOLEAN : Complete(allocated)
   \/ Cancel
   \/ Retry
   \/ phase = "aborted" /\ UNCHANGED vars
@@ -99,5 +99,7 @@ CurrentParts ==
   ELSE object = Empty
 
 TerminalStable == phase \in {"done", "aborted"} => UNCHANGED <<phase, parts, object, publications>>
-Closed == [][TerminalStable]_vars
+(* A failed allocation discards the completion request but leaves the live session available for retry. *)
+Retained == (phase = "active" /\ request # Empty /\ request' = Empty /\ publications' = publications) => UNCHANGED <<phase, parts, object>>
+Closed == [][TerminalStable /\ Retained]_vars
 =============================================================================

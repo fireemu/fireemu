@@ -12,6 +12,16 @@ from threading import Thread
 import time
 
 
+def doctor_reference(reference):
+    """Use the UI build for doctor while retaining the ordinary daemon for other comparisons."""
+    override = os.environ.get("FEMU_FIREEMU_UI_REFERENCE")
+    if override:
+        return Path(override).resolve(strict=True)
+    if reference.parts[-3:] == ("fireemu-ref-4e31", "debug", "fireemu"):
+        return (reference.parents[2] / "fireemu-ref-4e31-ui/debug/fireemu").resolve(strict=True)
+    return reference
+
+
 def resource_fixture(compare, env, native):
     observed = []
     payload = json.dumps({"complete": False, "errors": ["partial"], "services": [{
@@ -60,6 +70,7 @@ def resource_fixture(compare, env, native):
 
 
 def main(native, rust):
+    doctor = doctor_reference(rust)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         runner = root / "index.mjs"
@@ -78,21 +89,10 @@ def main(native, rust):
                                    capture_output=True, timeout=35)
                 out = p.stdout
                 if out.startswith(b"ok fireemu "):
-                    # The native app embeds the UI even when the Rust workspace lacks ui/dist.
-                    bundled = b"ok ui bundle                   bundled\n"
-                    placeholder = b"-- ui bundle                   not bundled (placeholder page)\n"
-                    remedy = (b"ui bundle: this binary was compiled without the single-page app. A release build embeds it; "
-                              b"from a source tree run `pnpm -C ui install && pnpm -C ui build` and rebuild\n")
-                    if binary == rust and placeholder in out:
-                        assert remedy in out
-                        out = out.replace(placeholder, bundled).replace(remedy, b"")
-                        out = out.replace(b"emulator)\n\n\nconnected", b"emulator)\n\nconnected")
-                        if out.endswith(b"emulator)\n\n"):
-                            out = out[:-1]
-                    assert bundled in out and remedy not in out
+                    assert b"ok ui bundle                   bundled\n" in out, "doctor requires a reference built with ui/dist"
                 out = re.sub(rb"(process\.resident_set_bytes\s+process\s+)\d+", rb"\1<rss>", out)
                 return p.returncode, out, p.stderr
-            expected = run(rust)
+            expected = run(doctor)
             actual = run(native)
             assert actual == expected, (args, actual, expected)
             return actual

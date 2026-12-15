@@ -15,6 +15,24 @@ static inline size_t femu_auth_attributes_column(size_t at, size_t line_start)
   return at - line_start + 2U;
 }
 
+/* UTF-8 width of a Unicode White_Space prefix. Missing continuation bytes are zero. */
+static inline size_t femu_auth_space_width(uint8_t a, uint8_t b, uint8_t c)
+  _ensures(return <= 3)
+  _ensures((return == 1) == ((a >= 9 && a <= 13) || a == 32))
+  _ensures((return == 2) == (a == 0xC2 && (b == 0x85 || b == 0xA0)))
+  _ensures((return == 3) == ((a == 0xE1 && b == 0x9A && c == 0x80) ||
+                            (a == 0xE2 && b == 0x80 && ((c >= 0x80 && c <= 0x8A) || c == 0xA8 || c == 0xA9 || c == 0xAF)) ||
+                            (a == 0xE2 && b == 0x81 && c == 0x9F) || (a == 0xE3 && b == 0x80 && c == 0x80)))
+{
+  if ((a >= 9U && a <= 13U) || a == ' ') return 1U;
+  if (a == 0xC2U && (b == 0x85U || b == 0xA0U)) return 2U;
+  if (a == 0xE1U && b == 0x9AU && c == 0x80U) return 3U;
+  if (a == 0xE2U && b == 0x80U && ((c >= 0x80U && c <= 0x8AU) || c == 0xA8U || c == 0xA9U || c == 0xAFU)) return 3U;
+  if (a == 0xE2U && b == 0x81U && c == 0x9FU) return 3U;
+  if (a == 0xE3U && b == 0x80U && c == 0x80U) return 3U;
+  return 0U;
+}
+
 #ifndef C2PULSE
 typedef enum {
   FEMU_ATTRIBUTES_OBJECT,
@@ -148,7 +166,15 @@ static inline femu_auth_attributes_diag_t auth_management_attributes(femu_slice_
   femu_slice_t s = *source;
   size_t i = 0U;
   while (i < s.len && auth_ascii_space(s.ptr[i])) ++i;
-  if (i == s.len) {
+  /* Only the blank-input diagnostic uses Rust trim semantics. Keep JSON separators unchanged. */
+  size_t at = i;
+  while (at < s.len) {
+    size_t width = femu_auth_space_width(s.ptr[at], s.len - at >= 2U ? s.ptr[at + 1U] : 0U,
+                                         s.len - at >= 3U ? s.ptr[at + 2U] : 0U);
+    if (width == 0U) break;
+    at += width;
+  }
+  if (at == s.len) {
     *claims = (femu_json_val_t){.kind = FEMU_JSON_NULL};
     return (femu_auth_attributes_diag_t){.kind = FEMU_ATTRIBUTES_NONOBJECT};
   }

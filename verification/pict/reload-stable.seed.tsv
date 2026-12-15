@@ -1,0 +1,5 @@
+Mode	Time	Length
+info	same	same
+quiet	changed	same
+silent	same	changed
+info	changed	changed

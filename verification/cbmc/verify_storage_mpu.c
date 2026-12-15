@@ -21,9 +21,13 @@ void proof_storage_mpu_xml(void) {
   assert(value.ptr >= bytes + 3 && value.ptr + value.len <= cursor.ptr);
   const char *expected = "\"900150983cd24fb0d6963f7d28e17f72\"";
   uint8_t escaped[] = "&quot;900150983cd24fb0d6963f7d28e17f72&quot;";
-  escaped[9] = nondet_byte();
-  assert(mpu_match(femu_slice_from_bytes(escaped, sizeof(escaped) - 1), expected) == (escaped[9] == '1'));
-  assert(mpu_match(femu_slice_from_cstr(expected), expected));
+  uint8_t quoted[] = "\"900150983cd24fb0d6963f7d28e17f72\"";
+  size_t pos = nondet_byte() % 32U;
+  uint8_t byte = nondet_byte();
+  escaped[6 + pos] = quoted[1 + pos] = byte;
+  bool equal = byte == (uint8_t)expected[1 + pos];
+  assert(mpu_match(femu_slice_from_bytes(escaped, sizeof(escaped) - 1), expected) == equal);
+  assert(mpu_match(femu_slice_from_bytes(quoted, sizeof(quoted) - 1), expected) == equal);
   femu_storage_upload_t u = {0};
   u.state = nondet_bool() ? FEMU_ST_UPLOAD_ACTIVE : FEMU_ST_UPLOAD_FREE;
   u.upload_id[0] = nondet_byte();

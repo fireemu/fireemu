@@ -2006,6 +2006,9 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs, femu_cel_r
           }
         }
       }
+      if (!report->complete) {
+        report_text(report, "%.*s", femu_slice_from_cstr("Maximum allowed call depth of 20 is reached."));
+      }
     }
   }
   free(adj);

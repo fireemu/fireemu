@@ -53,6 +53,9 @@ def cases(grammar):
     if grammar == "auth":
         yield from ['[1,2]', '"text"', "{not json", "{a\n b", '{"a" 1}', "{x:1}", "{雪 x", "{_a9 $x", "{a\txyz"]
         yield from ['{a:"\x7f"}', '{a:"\u0080"}', '{"a":1e400', '1e400 x']
+        yield from ["\u3000", "\u00a0", "\v"]
+        for n in (992, 993, 994):
+            yield '{x:"' + "a" * n + '"}'
         for n in (64, 65):
             yield "{" + "a" * n + " b"
         for n in (1024, 1025):
