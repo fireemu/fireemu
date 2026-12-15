@@ -11913,6 +11913,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
   /* 3h. `accounts:sendOobCode` (EndUser & Admin `returnOobLink`) */
   if (femu_slice_eq(cm, femu_slice_from_cstr("sendOobCode"))) {
+    /* The Admin generator (project and tenant routes) refuses an array or scalar body before reading it, as the
+     * reference does since its fix for the panic on such bodies; a `null` body reads as an empty request. */
+    if (is_project_accounts && admin_bypass && jb.kind != FEMU_JSON_OBJECT && jb.kind != FEMU_JSON_NULL) {
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT", out_status, out_reason, out_content_type, out_body);
+    }
     const femu_json_val_t *jret = femu_json_object_get(&jb, femu_slice_from_cstr("returnOobLink"));
     bool want_link = (jret != NULL && jret->kind == FEMU_JSON_BOOL && jret->u.bool_val);
     if (want_link && !admin_bypass) {
