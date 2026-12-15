@@ -758,3 +758,11 @@ conformance-json-esf: build/conformance/json_esf_driver
 	pict verification/pict/json-esf-diagnostics.pict /e:verification/pict/json-esf-diagnostics.seed.tsv > build/conformance/json-esf.tsv
 	pict-check verification/pict/json-esf-diagnostics.pict verification/pict/json-esf-diagnostics.seed.tsv build/conformance/json-esf.tsv
 	python3 -B test/conformance/compare_json_esf.py
+
+.PHONY: conformance-toml-library
+conformance: conformance-toml-library
+conformance-toml-library: build/conformance/toml_library_driver conformance-oracle
+	pict verification/pict/toml-library-diagnostics.pict /e:verification/pict/toml-library-diagnostics.seed.tsv > build/conformance/toml-library.tsv
+	pict-check verification/pict/toml-library-diagnostics.pict verification/pict/toml-library-diagnostics.seed.tsv build/conformance/toml-library.tsv
+	diff -u verification/pict/toml-library-diagnostics.tsv build/conformance/toml-library.tsv
+	python3 -B test/conformance/compare_toml_library.py

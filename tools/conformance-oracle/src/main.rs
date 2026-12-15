@@ -30,6 +30,7 @@ fn main() {
         eprintln!("usage: conformance-oracle <toml|hpack|json|diagnostics|f64|ws|regex|regex-classes|time|glob|jwt|disposition|origin|urls|unicode-tables> [FILE...]");
         std::process::exit(2);
     };
+    if mode == "toml-diag" { #[path = "toml_diag.rs"] mod toml_diag; return toml_diag::run().expect("invalid TOML diagnostic stream"); }
     if mode == "diagnostics" {
         json_ref::diagnostics().expect("invalid diagnostic stream");
         return;
