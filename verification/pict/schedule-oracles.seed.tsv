@@ -1,0 +1,4 @@
+Minute	Day	Weekday	Offset	Groc	Key	Quote	Comment
+all	any	any	UTC	daily	normal	plain	no
+last	leap	any	east	ordinal	allowed	double	yes
+stepped	last	workweek	west	interval	reserved	single	yes

@@ -1,0 +1,6 @@
+Size	Database	Path
+small	default	root
+exact	default	root
+pad	default	root
+split	default	root
+multi	named	nested

@@ -1,0 +1,3 @@
+Size: empty, small, exact, pad, split, multi
+Database: default, named
+Path: root, nested

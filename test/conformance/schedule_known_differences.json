@@ -1,0 +1,8 @@
+[
+  {
+    "input": "\nFOO=\n\"blah\"\n",
+    "fireemu": "ERR",
+    "external": "OK\tFOO=626c6168",
+    "reason": "firebase-tools 15.28.2 accepts a quoted value starting on the next line. Rust b36fa01dd and C both finish an empty assignment and reject the next line as a malformed key."
+  }
+]
