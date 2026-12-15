@@ -1,0 +1,85 @@
+{
+  "reason": "The reference routes multipart requests as ordinary object operations or falls through to a generic refusal. The XML API lists NotImplemented under 400 for unsupported queries.",
+  "reference": {
+    "put/absent/plain": [
+      200,
+      null,
+      "part"
+    ],
+    "put/present/plain": [
+      200,
+      null,
+      "part"
+    ],
+    "initiate/absent/plain": [
+      501,
+      null,
+      "absent"
+    ],
+    "complete/present/plain": [
+      501,
+      null,
+      "original"
+    ],
+    "abort/present/plain": [
+      501,
+      null,
+      "original"
+    ],
+    "put/absent/encoded": [
+      200,
+      null,
+      "part"
+    ],
+    "put/present/repeated": [
+      200,
+      null,
+      "part"
+    ],
+    "abort/absent/repeated": [
+      501,
+      null,
+      "absent"
+    ],
+    "initiate/present/encoded": [
+      501,
+      null,
+      "original"
+    ],
+    "abort/absent/encoded": [
+      501,
+      null,
+      "absent"
+    ],
+    "complete/absent/repeated": [
+      501,
+      null,
+      "absent"
+    ],
+    "list/present/plain": [
+      200,
+      null,
+      "original"
+    ],
+    "complete/present/encoded": [
+      501,
+      null,
+      "original"
+    ],
+    "list/absent/repeated": [
+      404,
+      null,
+      "absent"
+    ],
+    "initiate/present/repeated": [
+      501,
+      null,
+      "original"
+    ],
+    "list/absent/encoded": [
+      404,
+      null,
+      "absent"
+    ]
+  }
+}

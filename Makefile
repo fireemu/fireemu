@@ -536,7 +536,7 @@ public-rest-core: public-rest-ready
 	python3 test/differential/rtdb_ws.py "$$rust" build/femu_cli; \
 	python3 test/differential/rtdb_lp.py "$$rust" build/femu_cli; \
 	python3 test/differential/rtdb_coverage.py "$$rust" build/femu_cli; \
-	python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli
+	python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli --reference "$$rust"
 
 public-rest-functions: public-rest-ready
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$(PUBLIC_REST_REFERENCE)"; \
@@ -1026,12 +1026,16 @@ build/conformance/http1_framing_driver: test/conformance/http1_framing_driver.c 
 	mkdir -p build/conformance
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(filter %.o,$^) $(LDFLAGS) $(LDLIBS) -o $@
 # Bounded CBMC proofs for the RFC 9112 framing helpers of native/wire/femu_wire.c.
-HTTP1_FRAMING_PROOFS = proof_content_length:7 proof_content_length_limit:27 proof_transfer_codings:11 proof_quoted_string:8 proof_chunk_ext:8 proof_absolute_form:16
+HTTP1_FRAMING_PROOFS = proof_content_length:7 proof_content_length_limit:27 proof_transfer_codings:11 proof_transfer_codings_quoted:8 proof_unsupported_coding:2 proof_transfer_parameters:8 proof_quoted_string:8 proof_chunk_ext:8 proof_absolute_form:16
+# proof_transfer_codings checks the list splitting over bytes without DQUOTE or `;`, so the nested quoted-string and
+# parameter loops run at most once there (their own proofs cover them); unwinding them fully inside the list loop ran for hours.
+HTTP1_FRAMING_STUBS = --unwindset http1_quoted_string_end.0:1,http1_parameters_valid.0:2
 .PHONY: verify-http1-framing
 verify-http1-framing:
 	mkdir -p build/conformance
 	$(CC) -std=c11 -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 -E -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/json -Inative/json/generated -Inative/wire -Inative/wire/generated -Inative/io verification/cbmc/verify_http1_framing.c > build/conformance/http1_framing.i
 	set -e; for proof in $(HTTP1_FRAMING_PROOFS); do \
-	  cbmc build/conformance/http1_framing.i --function $${proof%%:*} --bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check --div-by-zero-check --unwinding-assertions --unwind $${proof##*:} >build/conformance/http1_framing_$${proof%%:*}.log 2>&1 || { tail -40 build/conformance/http1_framing_$${proof%%:*}.log; exit 1; }; \
+	  extra=; case $${proof%%:*} in proof_transfer_codings) extra="$(HTTP1_FRAMING_STUBS)";; esac; \
+	  cbmc build/conformance/http1_framing.i --function $${proof%%:*} $$extra --bounds-check --pointer-check --signed-overflow-check --unsigned-overflow-check --div-by-zero-check --unwinding-assertions --unwind $${proof##*:} >build/conformance/http1_framing_$${proof%%:*}.log 2>&1 || { tail -40 build/conformance/http1_framing_$${proof%%:*}.log; exit 1; }; \
 	  echo "$${proof%%:*}: $$(tail -1 build/conformance/http1_framing_$${proof%%:*}.log)"; \
 	done

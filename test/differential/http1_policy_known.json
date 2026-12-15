@@ -1,0 +1,58 @@
+{
+  "reasons": {
+    "missing": "The pinned release routes an HTTP/1.1 request without Host. RFC 9112 section 3.2 requires 400.",
+    "multiple": "The pinned Host guard uses 403 for duplicate fields. RFC 9112 section 3.2 requires 400.",
+    "fragment": "Hyper drops the raw fragment and routes the request. Section 3.2 recommends rejecting invalid targets with 400.",
+    "coding": "Hyper removes chunked and routes the unsupported coding. Storage returns its generic text response instead of a parser refusal under section 6.1."
+  },
+  "reference": {
+    "emulator/missing": [
+      501,
+      "text/plain; charset=utf-8",
+      15,
+      true
+    ],
+    "emulator/multiple": [
+      403,
+      "application/json; charset=utf-8",
+      515,
+      true
+    ],
+    "emulator/fragment": [
+      501,
+      "text/plain; charset=utf-8",
+      15,
+      true
+    ],
+    "emulator/coding": [
+      501,
+      "text/plain; charset=utf-8",
+      15,
+      true
+    ],
+    "strict/missing": [
+      501,
+      "text/plain; charset=utf-8",
+      15,
+      true
+    ],
+    "strict/multiple": [
+      403,
+      "application/json; charset=utf-8",
+      515,
+      true
+    ],
+    "strict/fragment": [
+      501,
+      "text/plain; charset=utf-8",
+      15,
+      true
+    ],
+    "strict/coding": [
+      501,
+      "text/plain; charset=utf-8",
+      15,
+      true
+    ]
+  }
+}

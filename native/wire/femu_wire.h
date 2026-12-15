@@ -83,7 +83,8 @@ typedef enum {
   FEMU_WIRE_ERR_H2_FRAME_SIZE,
   FEMU_WIRE_ERR_HPACK,
   FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL,
-  FEMU_WIRE_ERR_GRPC_BAD_FLAG
+  FEMU_WIRE_ERR_GRPC_BAD_FLAG,
+  FEMU_WIRE_ERR_UNSUPPORTED_CODING
 } femu_wire_err_t;
 
 /* Map a rejected request head to hyper's empty response after handling service-specific errors. */
@@ -116,6 +117,8 @@ typedef struct {
   size_t consumed_bytes;    /* Total bytes consumed from connection buffer */
   bool body_chunked;        /* Chunked framing was declared. Decode `body` only after a successful parse. */
   size_t chunked_decoded_len; /* Received payload bytes, including partial chunks on NEED_MORE. */
+  /* Only absolute URIs with a query but no path need a contiguous copy. Keep this last. */
+  uint8_t origin_storage[FEMU_HTTP1_MAX_HEADER_BYTES];
 } femu_http1_req_t;
 
 typedef struct {
@@ -222,7 +225,7 @@ femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
 /* As `femu_http1_parse_request`, and when `accept_chunked` a request whose only body framing is a lone
  * `Transfer-Encoding: chunked` (no `Content-Length`, HTTP/1.1) is taken instead of refused. Its framing is validated
  * in full, the decoded size is held to `max_body_bytes`, and `body` is left as the raw framing with `body_chunked`
- * set. Every other use of `Transfer-Encoding` remains `FEMU_WIRE_ERR_SMUGGLING_HEADERS`. */
+ * set. Unsupported codings before final chunked return FEMU_WIRE_ERR_UNSUPPORTED_CODING. */
 femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
                                             size_t max_body_bytes,
                                             bool allow_single_label_host,

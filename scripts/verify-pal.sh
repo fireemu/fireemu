@@ -164,6 +164,7 @@ verify_kernel "femu_wire" "native/wire/femu_wire.c" \
   femu_wire_has_strict_ctl femu_wire_has_header_ctl femu_wire_is_h2_preface24 femu_h2_write_frame_header femu_grpc_write_frame_header
 
 verify_kernel "femu_storage_http_budget" "native/io/femu_server.c" femu_storage_http_budget_target
+verify_kernel "femu_http1_unsupported" "native/wire/femu_wire.c" femu_http1_unsupported_coding
 verify_kernel "femu_storage_chunk_progress" "native/wire/femu_wire.c" femu_http1_chunked_payload_progress
 
 verify_kernel "femu_wire_unary_metadata" "native/wire/femu_wire.c" \

@@ -2,6 +2,7 @@
 
 import csv
 import http.client
+import json
 import os
 from pathlib import Path
 import socket
@@ -18,6 +19,14 @@ HOSTS = dict(auth="FIREBASE_AUTH_EMULATOR_HOST", firestore="FIRESTORE_EMULATOR_H
              storage="FIREBASE_STORAGE_EMULATOR_HOST", functions="FIREEMU_FUNCTIONS_HOST",
              database="FIREBASE_DATABASE_EMULATOR_HOST", pubsub="PUBSUB_EMULATOR_HOST",
              hosting="FIREEMU_HOSTING_HOST", hub="FIREBASE_EMULATOR_HUB")
+
+
+POLICY = {
+    "missing": b"GET / HTTP/1.1\r\n",
+    "multiple": b"GET / HTTP/1.1\r\nHost: localhost\r\nhOsT: localhost\r\n",
+    "fragment": b"GET /a#b HTTP/1.1\r\nHost: localhost\r\n",
+    "coding": b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n",
+}
 
 
 def request(port, section):
@@ -77,6 +86,9 @@ def observe(binary, reference, profile, rows, root):
             ports = {key: local_port(state["environment"][name]) for key, name in HOSTS.items()}
             ports.update(ui=ui, control=local_port(urlsplit(state["controlUrl"]).netloc))
             answers = {(p, s): exchange(ports[p], request(p, s)) for p, s in rows}
+            for name, prefix in POLICY.items():
+                raw = prefix + b"Connection: close\r\n\r\n" + (b"0\r\n\r\n" if name == "coding" else b"")
+                answers[name] = exchange(ports["storage"], raw)
         finally:
             child.stdin.close()
             try:
@@ -97,18 +109,27 @@ def main(native, reference):
     with TABLE.open() as table:
         cases = list(csv.DictReader(table, delimiter="\t"))
     differences = 0
+    policy = {}
     for profile in ("emulator", "strict"):
         rows = [(r["Port"], r["Section"]) for r in cases if r["Profile"] == profile]
         results = []
         for index, binary in enumerate((native, reference)):
             with tempfile.TemporaryDirectory() as directory:
                 results.append(observe(Path(binary).resolve(), index, profile, rows, Path(directory)))
+        for name in POLICY:
+            left, right = (result[name] for result in results)
+            assert left == (501 if name == "coding" else 400, None, b"", True), (name, summary(left))
+            if left != right:
+                policy[f"{profile}/{name}"] = list(summary(right))
         for key in rows:
             left, right = (result[key] for result in results)
             if left != right or right[0] < 400:
                 differences += 1
                 if differences <= 10:
                     print(profile, key, "native", summary(left), "reference", summary(right))
+    known = json.loads(Path(__file__).with_name("http1_policy_known.json").read_text())
+    assert policy == known["reference"] and all(known["reasons"][key.split("/")[1]].strip() for key in policy), policy
+    print(f"HTTP/1 policy: {2 * len(POLICY)} cases, {len(policy)} known differences")
     print(len(cases), "cases,", differences, "differences")
     return int(bool(differences))
 

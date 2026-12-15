@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 static void fixture_file(const char *path, const char *text) {
   FILE *file = fopen(path, "w");
@@ -113,12 +114,23 @@ void test_functions_python(void) {
   assert(!chmod(script, 0700));
   assert(!femu_python_preflight(root, NULL, &env, error, sizeof error));
   assert(strstr(error, "No such file or directory (os error 2)"));
-  fixture_file(script, "#!/bin/sh\necho 3.11; echo missing >&2; exit 1\n");
+  fixture_file(script, "#!/bin/sh\necho 3.11; echo missing >&2; : > probe.done; exit 1\n");
   assert(!chmod(script, 0700));
-  assert(!femu_python_preflight(root, "python312", &env, error, sizeof error));
-  assert(strstr(error, "runs Python 3.11"));
-  assert(!femu_python_preflight(root, NULL, &env, error, sizeof error));
-  assert(strstr(error, "requirements.txt'? (missing)"));
+  char done[PATH_MAX];
+  snprintf(done, sizeof done, "%s/probe.done", root);
+  for (int declared = 1; declared >= 0; --declared) {
+    struct timespec start, now;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &start));
+    /* Retry only an incomplete launch. Never retry a completed probe with the wrong diagnostic. */
+    while (true) {
+      assert(!femu_python_preflight(root, declared ? "python312" : NULL, &env, error, sizeof error));
+      if (access(done, F_OK) == 0) break;
+      assert(!clock_gettime(CLOCK_MONOTONIC, &now) && now.tv_sec - start.tv_sec < 30);
+      nanosleep(&(struct timespec){.tv_sec = 0, .tv_nsec = 10000000L}, NULL);
+    }
+    assert(!unlink(done));
+    assert(strstr(error, declared ? "runs Python 3.11" : "requirements.txt'? (missing)"));
+  }
   fixture_file(script, "#!/bin/sh\n[ \"$1 $2 $3\" = '-I -B -c' ] && [ -d \"$CLOUDSDK_CONFIG\" ] || exit 1\nprintf '3.12\\n1.0\\n2.0\\n'\n");
   assert(femu_python_preflight(root, "python312", &env, error, sizeof error));
   assert(!strcmp(env.sdk, "1.0") && !strcmp(env.admin, "2.0"));
