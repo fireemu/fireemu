@@ -457,6 +457,8 @@ harness verification/cbmc/verify_functions_activity.c proof_functions_activity 0
 harness verification/cbmc/verify_functions_ui_history.c proof_functions_ui_history_retention 0 "" \
   "--object-bits 12 --unwind 5 --memory-leak-check --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_functions.c proof_functions_dotenv_space_width 0 "" "--object-bits 12 --unwind 6"
+harness verification/cbmc/verify_functions.c proof_functions_dotenv_skip 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6 --drop-unused-functions"
+harness verification/cbmc/verify_http_sig_fixture.c proof_http_sig_fixture 0 "" "--object-bits 12 --unwind 9 --drop-unused-functions"
 harness verification/cbmc/verify_functions.c proof_functions_outbox_and_pal_kernels 0 "" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_option_conversions 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_lease_due 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"

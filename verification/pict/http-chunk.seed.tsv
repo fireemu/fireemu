@@ -1,0 +1,4 @@
+Hex	Extension	Trailer	Coding
+lower	none	none	lower
+sixteen	quoted	two	mixed
+upper	token	one	lower

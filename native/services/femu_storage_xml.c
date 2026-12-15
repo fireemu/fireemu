@@ -469,6 +469,7 @@ static femu_slice_t sx_canonical(femu_slice_t method, femu_slice_t path_raw, con
     sx_put_slice(&b, ev[i]);
   }
   sx_puts(&b, "\n");
+  femu_slice_t payload = femu_slice_from_cstr("UNSIGNED-PAYLOAD");
   femu_slice_t signed_names = femu_slice_from_bytes(NULL, 0U);
   (void)sx_first(q, "x-goog-signedheaders", &signed_names);
   size_t st = 0U;
@@ -494,13 +495,15 @@ static femu_slice_t sx_canonical(femu_slice_t method, femu_slice_t path_raw, con
       if (h->strip_host_port && femu_slice_eq(lname, femu_slice_from_cstr("host"))) {
         value = femu_storage_host_without_port(value);
       }
+      if (sx_ieq(lname, "x-goog-content-sha256")) payload = value;
       sx_collapsed(&b, value);
     }
     sx_puts(&b, "\n");
   }
   sx_puts(&b, "\n");
   sx_put_slice(&b, signed_names);
-  sx_puts(&b, "\nUNSIGNED-PAYLOAD");
+  sx_puts(&b, "\n");
+  sx_collapsed(&b, payload);
   if (b.oom) {
     *oom = true;
     return femu_slice_from_bytes(NULL, 0U);
@@ -618,7 +621,11 @@ femu_st_verdict_t femu_storage_verify_v4(const femu_storage_settings_t *keys,
     h.strip_host_port = true;
     femu_slice_t retry = sx_canonical(method, path_raw, &q, &h, arena, &oom);
     femu_slice_t retry_sign = oom ? retry : sx_string_to_sign(date, scope, retry, arena);
-    if (!oom && retry_sign.ptr != NULL && sx_verifies(keys, email, retry_sign, signature)) return FEMU_ST_VERDICT_VALID;
+    if (!oom && retry_sign.ptr != NULL && sx_verifies(keys, email, retry_sign, signature)) {
+      *canonical_request = retry;
+      *string_to_sign = retry_sign;
+      return FEMU_ST_VERDICT_VALID;
+    }
   }
   return FEMU_ST_VERDICT_MISMATCH;
 }

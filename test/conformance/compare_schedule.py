@@ -83,6 +83,28 @@ def run(command, data, count):
     return output
 
 
+def whitespace_inputs():
+    spaces = dict(plain=" ", lf="\n", blank="\n \t\n", crlf="\r\n", unicode="\u3000\n\xa0")
+    quotes = dict(single="'", double='"', bare="")
+    with Path("verification/pict/dotenv-space.tsv").open() as table:
+        rows = list(csv.DictReader(table, delimiter="\t"))
+    if len(rows) != 15:
+        raise SystemExit("Unexpected dotenv whitespace matrix size")
+    for row in rows:
+        gap = spaces[row["Space"]]
+        q = quotes[row["Style"]]
+        a, b, c = [gap if row["Position"] == p else " " for p in ("export", "key", "value")]
+        yield f"export{a}FOO{b}={c}{q}x{q} # tail\nBAR=y"
+    pick = random.Random(9112).choice
+    gaps = [*spaces.values(), "", "\t", "\v", "\f", "\ufeff", "\u2028"]
+    for _ in range(4096):
+        prefix = pick(["", "export" + pick(gaps)])
+        q = pick(["'", '"'])
+        value = pick(["", "a#b", "a\nb", "例", "a\\nb", "a\\tb"])
+        suffix = pick(["", " # tail", "\nBAR=y", "\nFOO=z"])
+        yield f"{pick(gaps)}{prefix}FOO{pick(gaps)}={pick(gaps)}{q}{value}{q}{suffix}"
+
+
 def main(cli, repo):
     cron, groc, env = generate()
     lines = [f"SCHED_NEXT\t{s.encode().hex()}\t{o}\t{a}\n" for s, o, a in cron + groc]
@@ -96,15 +118,22 @@ def main(cli, repo):
     observed = []
     inputs = cron + groc + env
     for i, (c, rust, other) in enumerate(zip(native, reference, external)):
-        if c != rust:
-            raise SystemExit(f"C/Rust mismatch at synthetic case {i}: {inputs[i]!r}, {c!r}, {rust!r}")
-        if other is not None and c != other:
-            observed.append(dict(input=list(inputs[i]) if i < len(cron) else inputs[i], fireemu=c, external=other))
+        if c != (other if i >= len(cron) + len(groc) else rust):
+            raise SystemExit(f"Native mismatch at synthetic case {i}: {inputs[i]!r}, {c!r}, {rust!r}, {other!r}")
+        if other is not None and rust != other:
+            observed.append(dict(input=list(inputs[i]) if i < len(cron) else inputs[i], fireemu=rust, external=other))
     if any(not item.get("reason", "").strip() for item in known) or observed != [
             {k: v for k, v in item.items() if k != "reason"} for item in known]:
         raise SystemExit(f"Unexplained or stale schedule differences: {observed!r}")
-    print(f"schedule: {len(cron)} cron, {len(groc)} groc, {len(env)} dotenv, "
-          f"{len(lines)} Rust, {len(cron)+len(env)} external, {len(lines)+len(cron)+len(env)} checks, 0 failures")
+    extra = list(whitespace_inputs())
+    data = "".join(f"DOTENV\t{s.encode().hex()}\n" for s in extra)
+    actual = run([cli, "diff-m7"], data, len(extra))
+    expected = run(["node", "tools/schedule/env.cjs", repo], json.dumps(extra), len(extra))
+    for i, (c, js) in enumerate(zip(actual, expected)):
+        if c != js:
+            raise SystemExit(f"Whitespace mismatch at synthetic case {i}: {extra[i]!r}, {c!r}, {js!r}")
+    print(f"schedule: {len(cron)} cron, {len(groc)} groc, {len(env)+len(extra)} dotenv, "
+          f"{len(lines)} Rust, {len(cron)+len(env)+len(extra)} external, {len(lines)+len(cron)+len(env)+len(extra)} checks, 0 failures")
     print(f"known differences: {len(known)}")
 
 

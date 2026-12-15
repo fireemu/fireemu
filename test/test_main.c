@@ -15087,6 +15087,24 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     CHECK(strcmp(femu_fn_env_get(&env, "a_z.A/Z_09"), "low_ok") == 0);
     CHECK(strcmp(femu_fn_env_get(&env, "UNTERM"), "abc\\") == 0);
 
+    static const struct { const char *text; const char *expected; } examples[] = {
+        {"FOO=\xef\xbb\xbf", ""}, {"FOO=\xc2\x85", "\xc2\x85"}, {"FOO=\n#x", ""},
+        {"FOO='x' ", "x"}, {"FOO='x'y", "'x'y"}, {"FOO=\n'unclosed", NULL},
+        {"FOO=\n'hi'\n#", "hi"}, {"FOO=\n'hi'#", "hi"}, {"FOO= ", ""},
+        {"exportFOO='x'", "x"}, {"FOO", NULL}, {"FOO=\nnext", NULL},
+        {"FOO=\n\"x\\\"y\"", "x\"y"}, {"FOO=\n'abc\\'def'", "abc\\'def"},
+    };
+    for (size_t i = 0; i < sizeof(examples) / sizeof(examples[0]); i++) {
+      const char *text = examples[i].text;
+      bool accepted = femu_fn_dotenv_parse(text, strlen(text), true, false, &env, err, sizeof(err));
+      CHECK(accepted == (examples[i].expected != NULL));
+      if (accepted) CHECK(strcmp(femu_fn_env_get(&env, "FOO"), examples[i].expected) == 0);
+    }
+    static const char spaced[] = "export\nFOO\n=\n \t\n\"first\nsecond\" # tail\nBAR=\nNEXT=x";
+    CHECK(femu_fn_dotenv_parse(spaced, sizeof(spaced) - 1U, true, false, &env, err, sizeof(err)));
+    CHECK(strcmp(femu_fn_env_get(&env, "FOO"), "first\nsecond") == 0);
+    CHECK(strcmp(femu_fn_env_get(&env, "BAR"), "") == 0);
+    CHECK(strcmp(femu_fn_env_get(&env, "NEXT"), "x") == 0);
     static const char kValidDotenv[] =
         "# comment line\r\n"
         "export _AZ_09=first # inline comment\r\n"

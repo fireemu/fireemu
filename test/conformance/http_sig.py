@@ -27,7 +27,88 @@ def check(label, actual, expected):
         print(f'{label}: {actual!r} != {expected!r}')
 
 
+def chunk_examples():
+    with Path('verification/pict/http-chunk.tsv').open() as table:
+        for size, ext, trail, coding in list(csv.reader(table, delimiter='\t'))[1:]:
+            digits = dict(lower='a', upper='A', padded='000a', sixteen='000000000000000A')[size]
+            suffix = dict(none='', flag=';flag', token=';name=value', quoted=';name="a;b"')[ext]
+            trailer = dict(none='', one='X-End: 1\r\n', two='X-End: 1\r\nX-Meta: done\r\n')[trail]
+            value = dict(lower='chunked', mixed='ChUnKeD')[coding]
+            raw = (f'PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: {value}\r\n\r\n'
+                   f'{digits}{suffix}\r\n0123456789\r\n0\r\n{trailer}\r\n').encode()
+            check((size, ext, trail, coding), run(DRIVER, 'http', raw), run(ORACLE, 'http', raw))
+
+
+def llhttp_messages():
+    root = Path('test/external/llhttp/9.3.0')
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob('*.md')):
+        digest.update(path.relative_to(root).as_posix().encode() + b'\0' + path.read_bytes())
+    if digest.hexdigest() != 'cf6c4305994e1b02f558ada2ed9e26d16804ccd0a547cbd18b42e3053348d1d3':
+        raise ValueError('llhttp corpus changed')
+    # Complete, single HTTP/1.1 messages with no additional transfer coding.
+    for stem, indices in [('content-length', [0, 1]), ('transfer-encoding', [1, 2, 3, 4, 5])]:
+        cases = re.findall(r'```http\n(.*?)\n```\s+```log\n(.*?)\n```', (root / 'request' / (stem + '.md')).read_text(), re.S)
+        for index in indices:
+            raw, log = cases[index]
+            if log.count('message complete') != 1:
+                raise ValueError((stem, index))
+            data = raw.replace('\n', '\nHost: localhost\n', 1).replace('\n', '\r\n').encode()
+            expected = ''.join(re.findall(r'span\[body\]="(.*?)"', log)).encode()
+            actual = run(DRIVER, 'http', data)
+            check((stem, index), actual, run(ORACLE, 'http', data))
+            check((stem, index, 'body'), actual.rsplit(b'\n', 1)[-1], expected)
+
+
+def storage_vectors():
+    from urllib.parse import urlsplit
+    root = Path('test/external/gcs-v4')
+    cases = json.loads((root / 'v4_signatures.json').read_text())['signingV4Tests']
+    if len(cases) != 29:
+        raise ValueError('incomplete signing vectors')
+    observed = []
+    for i, case in enumerate(cases):
+        url = urlsplit(case['expectedUrl'])
+        headers = {k.lower(): v for k, v in case.get('headers', {}).items()}
+        headers['host'] = url.netloc
+        query = url.query
+        expiry = next(p for p in query.split('&') if p.startswith('X-Goog-Expires='))
+        variants = [
+            ('original', query, headers),
+            ('reordered', '&'.join(reversed(query.split('&'))), headers),
+            ('duplicate', query + '&' + expiry, headers),
+            ('case', query.replace('X-Goog-Date=', 'x-goog-date='), headers),
+            ('expires', query.replace(expiry, expiry + '0'), headers),
+            ('host', query, dict(headers, host='other.invalid')),
+            ('signed', query.replace('X-Goog-SignedHeaders=', 'X-Goog-SignedHeaders=extra%3B'), headers),
+        ]
+        if 'x-goog-content-sha256' in headers:
+            variants.append(('digest', query, {**headers, 'x-goog-content-sha256': '0' * 64}))
+        for label, raw, fields in variants:
+            data = '\n'.join([case['method'], url.path, raw, *(k + ':' + v for k, v in fields.items())]).encode()
+            verdict, rest = run(DRIVER, 'v4', data).split(b'\n', 1)
+            sign, canonical = rest.split(b'\0')
+            rust = run(ORACLE, 'v4', data)
+            valid = label in ('original', 'reordered')
+            check((i, label), verdict, b'valid' if valid else b'mismatch')
+            if rust != verdict:
+                observed.append([i, label, rust.decode(), verdict.decode()])
+            if valid:
+                check((i, label, 'string'), sign == case['expectedStringToSign'].encode(), True)
+                expected = case['expectedCanonicalRequest'].encode()
+                if canonical != expected:
+                    observed.append([i, label, 'canonical', hashlib.sha256(canonical).hexdigest()])
+                check((i, label, 'digest'), hashlib.sha256(canonical).hexdigest().encode(), sign.splitlines()[-1])
+    known = json.loads(Path(__file__).with_name('http_sig_known_differences.json').read_text())
+    if any(not entry['reason'].strip() for entry in known) or observed != [entry['difference'] for entry in known]:
+        raise ValueError(f'Unexplained or stale V4 differences: {observed}')
+    return len(known)
+
+
 for file, expected_hash in {
+    'verification/pict/http-chunk.tsv': '8d07391a1febab46dd661ff5947a4e9a537216172ce2455dcf1b02868da9ac92',
+    'test/external/gcs-v4/v4_signatures.json': '5da2708039e2cf17173a031838e3448509d801ba4ce1577fde79970c072178fe',
+    'test/external/gcs-v4/public.pem': '560a3e75fd97e9694527a5115d71559016b028e9db3a49068eb14e474cea7af6',
     'test/external/llhttp/sample.md': '6f63df3a320cf8d06020438a1faca5fe7e45fb3da6555581d94737589c5be379',
     'test/external/superstatic/10.0.0.json': '9cb431a596199b72eb5fe02ea934315eb6bb5f67a1bfcfe0f0e05bff5ad51828',
     'test/external/superstatic/i18n.spec.ts': '737a4efdbc8d15a4cc4f5accc87d9157e8399852a0d1edc3e210a03b70a268da',
@@ -175,5 +256,11 @@ for index, data in enumerate(ordinary_requests()):
 
 if checks != 123 + 25 + 3520:
     raise ValueError(f'incomplete comparisons: {checks}')
+llhttp_messages()
+chunk_examples()
+known_count = storage_vectors()
+if checks != 3668 + 14 + 16 + 204 + 116:
+    raise ValueError(f'incomplete V4 comparisons: {checks}')
+print(f'known differences: {known_count}')
 print(f'{checks} checks, {failures} failures')
 raise SystemExit(bool(failures))

@@ -715,3 +715,19 @@ void proof_functions_task_stat_buckets(void) {
   assert(femu_fn_task_stat_count(&window, (femu_u128_t){.hi = 1U}, duration) == 0U);
 }
 #endif
+
+#ifdef CBMC_LINK_FUNCTIONS_C
+void proof_functions_dotenv_skip(void) {
+  char text[3] = {(char)nondet_u8(), (char)nondet_u8(), (char)nondet_u8()};
+  size_t end = nondet_u8();
+  size_t start = nondet_u8();
+  __CPROVER_assume(start <= end && end <= sizeof(text));
+  size_t stop = fn_skip_dotenv_space(text, start, end);
+  assert(start <= stop && stop <= end);
+  assert(stop == end || !fn_dotenv_space_at(text + stop, end - stop));
+  if (start < end) {
+    size_t width = fn_dotenv_space_at(text + start, end - start);
+    assert(width ? stop >= start + width : stop == start);
+  }
+}
+#endif
