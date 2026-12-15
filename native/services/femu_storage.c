@@ -8813,6 +8813,11 @@ static bool se_xml_style_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name
     return se_xml_error_text(c, 403U, "AccessDenied", "Access denied.", NULL);
   }
   if (!se_signed_headers_present(c, &q) || !se_signature_verifies(c) || !se_content_length_in_range(c)) return true;
+  se_list_query_t params = {q.names, q.values, q.count};
+  femu_slice_t ignored;
+  if (se_list_param(&params, "uploadId", &ignored) || se_list_param(&params, "partNumber", &ignored) ||
+      se_list_param(&params, "uploads", &ignored))
+    return se_xml_error_text(c, 400U, "NotImplemented", "A header or query you provided requested a function that is not implemented.", NULL);
   if (!se_upload_name_ok(c, bucket, name, false)) return true;
   if ((uint64_t)c->req->body.len > femu_storage_object_limit(&c->svc->profile)) {
     return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
@@ -9176,6 +9181,16 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
       (se_is(method, "DELETE") && se_raw_reserved(c->req->path_raw, true))) {
     if (!se_ac_gate(c)) return true;
     return se_plain_status(c, 501U);
+  }
+  /* Multipart requests must never fall through to an ordinary object operation. */
+  if (p->count > 0U && !se_is(method, "PUT") && c->req->query_raw.len > 0U) {
+    se_list_query_t params;
+    femu_slice_t ignored;
+    if (!se_list_query(c, &params)) return se_oom(c);
+    if (se_list_param(&params, "uploadId", &ignored) || se_list_param(&params, "uploads", &ignored)) {
+      if (!se_ac_gate(c)) return true;
+      return se_xml_error_text(c, 400U, "NotImplemented", "A header or query you provided requested a function that is not implemented.", NULL);
+    }
   }
   if (se_is(method, "GET") && p->count >= 2U && p->rest_after_first.len > 0U) {
     se_gate(c, SE_SURFACE_XML, p->seg[0], femu_slice_from_cstr(""), false);

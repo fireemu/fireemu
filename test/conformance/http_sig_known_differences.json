@@ -99,7 +99,7 @@
     "http1": "te-unknown-coding",
     "c": "refuse",
     "rust": "accept",
-    "reason": "RFC 9112 section 6.1: a server SHOULD answer 501 to a transfer coding it does not understand. The product refuses (400); hyper strips the chunked layer and hands the still gzip-coded bytes to the service as the body (Rust issue 2026-12-15-http1-framing-transfer-codings)."
+    "reason": "RFC 9112 section 6.1: a server SHOULD answer 501 to a transfer coding it does not understand. The product refuses (501); hyper strips the chunked layer and hands the still gzip-coded bytes to the service as the body (Rust issue 2026-12-15-http1-framing-transfer-codings)."
   },
   {
     "http1": "te-syntax",
@@ -162,10 +162,28 @@
     "reason": "RFC 9112 section 3.2: a server SHOULD answer 400 to a request-target with invalid characters. The product takes the visible ASCII the official Realtime Database emulator takes (curl examples send raw quotes); Rust takes them only on the Database listener (TargetEscaper) and refuses `<`, `>` and the backtick in a path and `\"`, `<` and `>` in a query elsewhere."
   },
   {
-    "http1": "target-chars",
-    "c": "accept",
-    "rust": "framing",
-    "reason": "A fragment in the request-target is invalid (RFC 9112 section 3.2.1). The product keeps `#...` in the target, as Rust's Database listener does after escaping it; hyper drops the fragment on the other listeners (C issue 2026-12-15-http1-target-fragment)."
+    "http1": "target-fragment",
+    "c": "refuse",
+    "rust": "accept",
+    "reason": "RFC 9112 section 3.2 excludes fragments. Reject with 400 to avoid routing a write to a different resource. Hyper accepts the request and removes the fragment."
+  },
+  {
+    "http1": "target-fragment",
+    "c": "refuse",
+    "rust": "incomplete",
+    "reason": "The parser rejects a raw fragment before consuming the body (RFC 9112 section 3.2). Hyper drops it and waits for the remaining body bytes."
+  },
+  {
+    "http1": "target-fragment",
+    "c": "refuse",
+    "llhttp": "accept",
+    "reason": "RFC 9112 section 3.2 excludes fragments. Reject with 400 to avoid routing a write to a different resource. The llhttp corpus permits a raw fragment in a request target."
+  },
+  {
+    "http1": "target-fragment",
+    "c": "any",
+    "llhttp-rfc": "accept",
+    "reason": "RFC 9112 section 3.2 excludes fragments. Reject with 400 to avoid routing a write to a different resource. The llhttp corpus permits a raw fragment in a request target."
   },
   {
     "http1": "target-chars",
@@ -190,12 +208,6 @@
     "c": "refuse",
     "rust": "accept",
     "reason": "A request-target in none of the four forms (RFC 9112 section 3.2, SHOULD answer 400); the http crate takes some of them, such as `F`, as an authority."
-  },
-  {
-    "http1": "absolute-form-empty-path",
-    "c": "refuse",
-    "rust": "accept",
-    "reason": "`http://host?query`: valid, but the product's zero-copy target cannot represent the origin-form `/?query`, so it refuses (C issue 2026-12-15-http1-absolute-form-query)."
   },
   {
     "http1": "absolute-form-scheme",
@@ -268,18 +280,6 @@
     "c": "refuse",
     "llhttp": "accept",
     "reason": "Host `0.0.0.0=5000` is a valid reg-name but not a DNS name; the product's Host guard refuses it, as fireemu's Rust guard does. llhttp checks no Host."
-  },
-  {
-    "http1": "te-unknown-coding",
-    "c": "refuse",
-    "llhttp": "accept",
-    "reason": "llhttp frames `deflate, chunked` by its last coding; the product cannot decode deflate and refuses (RFC 9112 section 6.1 SHOULD 501)."
-  },
-  {
-    "http1": "absolute-form-empty-path",
-    "c": "refuse",
-    "llhttp": "accept",
-    "reason": "As absolute-form-empty-path for Rust: the product cannot represent `/?query`."
   },
   {
     "http1": "absolute-form-userinfo",

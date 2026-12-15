@@ -52,9 +52,14 @@ void proof_transfer_codings(void) {
   uint8_t bytes[SHORT + 3U];
   size_t len = nondet_size();
   __CPROVER_assume(len <= sizeof(bytes));
+  /* Quoted strings and transfer parameters have their own proofs below. Nesting their loops inside the list loop made
+   * this proof run for hours, so the list is checked over bytes that hold neither a DQUOTE nor a `;`, where those loops
+   * run at most once and the Makefile bounds them so (the unwinding assertions confirm the bound). */
+  for (size_t i = 0U; i < len; i++) __CPROVER_assume(bytes[i] != (uint8_t)'"' && bytes[i] != (uint8_t)';');
   bool last = nondet_size() != 0U;
   bool before = last;
-  size_t count = http1_transfer_codings(femu_slice_from_bytes(bytes, len), &last);
+  bool invalid = false;
+  size_t count = http1_transfer_codings(femu_slice_from_bytes(bytes, len), &last, &invalid);
   size_t commas = 0U;
   bool non_ows = false;
   for (size_t i = 0U; i < len; i++) {
@@ -62,6 +67,8 @@ void proof_transfer_codings(void) {
     non_ows |= bytes[i] != (uint8_t)',' && !is_ows(bytes[i]);
   }
   assert(count <= commas + 1U);
+  /* A coding after a `chunked` from an earlier field line is an error (RFC 9112 section 6.1). */
+  if (before && count >= 1U) assert(invalid);
   assert((count == 0U) == !non_ows);
   if (count == 0U) assert(last == before);
   if (len >= 7U && bytes[len - 7U] == 'c' && bytes[len - 6U] == 'h' && bytes[len - 5U] == 'u' &&
@@ -72,6 +79,66 @@ void proof_transfer_codings(void) {
       for (size_t i = len - 7U; i > 0U && bytes[i - 1U] != (uint8_t)','; i--) lone &= is_ows(bytes[i - 1U]);
       if (lone) assert(last && count >= 1U);
     }
+  }
+}
+
+/* The full list parser, quoted strings and parameters included, over short inputs: memory safety, and an opening
+ * DQUOTE that never closes marks the list invalid. */
+void proof_transfer_codings_quoted(void) {
+  uint8_t bytes[SHORT];
+  size_t len = nondet_size();
+  __CPROVER_assume(len <= sizeof(bytes));
+  bool last = false;
+  bool invalid = false;
+  size_t count = http1_transfer_codings(femu_slice_from_bytes(bytes, len), &last, &invalid);
+  assert(count <= len);
+  size_t quotes = 0U;
+  for (size_t i = 0U; i < len; i++) quotes += bytes[i] == (uint8_t)'"';
+  if (quotes == 1U) assert(invalid);
+}
+
+/* A coding list with a final `chunked` after other codings, no Content-Length and HTTP/1.1 is answered 501. */
+void proof_unsupported_coding(void) {
+  size_t count = nondet_size();
+  bool last = nondet_size() != 0U;
+  bool invalid = nondet_size() != 0U;
+  bool cl = nondet_size() != 0U;
+  uint8_t minor = (uint8_t)nondet_size();
+  bool unsupported = femu_http1_unsupported_coding(count, last, invalid, cl, minor);
+  assert(unsupported == (minor == 1U && !cl && !invalid && last && count >= 2U));
+}
+
+/* Transfer parameters (RFC 9112 section 7) need a value: a bare `;name` is refused, `;name=value` with token characters
+ * is taken, and anything accepted ends inside a value. */
+void proof_transfer_parameters(void) {
+  uint8_t bytes[SHORT];
+  size_t len = nondet_size();
+  __CPROVER_assume(len <= sizeof(bytes));
+  bool ok = http1_parameters_valid(bytes, len, true);
+  if (len == 0U) assert(ok);
+  if (ok && len > 0U) {
+    bool equals = false;
+    for (size_t i = 0U; i < len; i++) equals |= bytes[i] == (uint8_t)'=';
+    assert(equals);
+    assert(!is_ows(bytes[len - 1U]) && bytes[len - 1U] != (uint8_t)';' && bytes[len - 1U] != (uint8_t)'=');
+  }
+  if (len >= 2U && bytes[0] == (uint8_t)';') {
+    bool tokens = true;
+    for (size_t i = 1U; i < len; i++) tokens &= is_tchar(bytes[i]);
+    if (tokens) assert(!ok);
+  }
+  if (len >= 4U && bytes[0] == (uint8_t)';') {
+    bool shape = true;
+    size_t equals = 0U;
+    for (size_t i = 1U; i < len; i++) {
+      if (bytes[i] == (uint8_t)'=') {
+        equals++;
+        shape &= i != 1U && i + 1U < len;
+      } else {
+        shape &= is_tchar(bytes[i]);
+      }
+    }
+    if (shape && equals == 1U) assert(ok);
   }
 }
 
@@ -99,7 +166,7 @@ void proof_chunk_ext(void) {
   uint8_t bytes[SHORT];
   size_t len = nondet_size();
   __CPROVER_assume(len <= sizeof(bytes));
-  bool ok = http1_chunk_ext_valid(bytes, len);
+  bool ok = http1_parameters_valid(bytes, len, false);
   if (len == 0U) assert(ok);
   if (ok && len > 0U) {
     size_t first = 0U;
@@ -127,7 +194,7 @@ void proof_chunk_ext(void) {
 }
 
 /* absolute-form: the authority and origin-form lie inside the target, the authority holds no `@`, and the origin-form
- * starts with `/`. */
+ * starts with `/` or a query that needs a slash prefix. */
 void proof_absolute_form(void) {
   uint8_t bytes[SHORT + 8U];
   size_t len = nondet_size();
@@ -141,7 +208,7 @@ void proof_absolute_form(void) {
     for (size_t i = 0U; i < authority.len; i++) {
       assert(authority.ptr[i] != (uint8_t)'@' && authority.ptr[i] != (uint8_t)'/' && authority.ptr[i] != (uint8_t)'?');
     }
-    assert(origin.len >= 1U && origin.ptr[0] == (uint8_t)'/');
+    assert(origin.len >= 1U && (origin.ptr[0] == (uint8_t)'/' || origin.ptr[0] == (uint8_t)'?'));
     if (authority.ptr + authority.len < bytes + len) {
       assert(origin.ptr == authority.ptr + authority.len && origin.ptr + origin.len == bytes + len);
     } else {

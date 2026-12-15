@@ -3,7 +3,7 @@
  * Input: records of a 4-byte big-endian length followed by that many bytes.
  * Output: {"verdict": accept|refuse|host|incomplete, "error", "status", "method", "target", "minor", "headers",
  * "body", "consumed", "keep_alive"}. Every well-formed Host name is admitted, so `host` marks only a Host the guard cannot
- * parse or a repeated one. Chunked framing is accepted as the Storage and Functions listeners accept it. */
+ * parse or a repeated one under HTTP/1.0. Chunked framing is enabled as on the Storage listener. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +21,7 @@ static const char *error_name(femu_wire_err_t e) {
     case FEMU_WIRE_ERR_HEADER_TOO_LARGE: return "header_too_large";
     case FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE: return "payload_too_large";
     case FEMU_WIRE_ERR_SMUGGLING_HEADERS: return "smuggling_headers";
+    case FEMU_WIRE_ERR_UNSUPPORTED_CODING: return "unsupported_coding";
     case FEMU_WIRE_ERR_HOST_FORBIDDEN: return "host_forbidden";
     default: return "other";
   }

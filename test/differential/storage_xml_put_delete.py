@@ -216,8 +216,51 @@ def payload_cases(native, rust):
     print(f"storage_xml_payload: {len(cases)} cases, {len(differences)} known differences")
 
 
+def multipart_cases(native, rust):
+    table = Path(__file__).resolve().parents[2] / "verification/pict/xml-refusal.tsv"
+    with table.open() as stream:
+        cases = list(csv.reader(stream, delimiter="\t"))[1:]
+    auth = {"Authorization": "Bearer owner"}
+
+    def probe(host, index, case):
+        op, state, spelling = case
+        name = f"part-{index}"
+        if state == "present":
+            assert send(host, "POST", f"/upload/storage/v1/b/{BUCKET}/o?uploadType=media&name={name}",
+                        b"original", auth)[0] == 200
+        method = dict(put="PUT", initiate="POST", complete="POST", list="GET", abort="DELETE")[op]
+        key = "uploads" if op == "initiate" else "uploadId=u"
+        query = dict(plain=key, encoded="%75" + key[1:], repeated=key + "&" + key)[spelling]
+        if op == "put":
+            query += "&partNumber=1"
+        status, headers, body = send(host, method, f"/{BUCKET}/{name}?{query}", b"part" if method == "PUT" else b"", auth)
+        code = None
+        if headers.get("content-type", "").startswith("application/xml"):
+            xml = ET.fromstring(body)
+            code = xml.findtext("Code")
+            if code == "NotImplemented":
+                assert xml.tag == "Error" and xml.findtext("Message") == (
+                    "A header or query you provided requested a function that is not implemented.")
+        read, _, data = send(host, "GET", f"/storage/v1/b/{BUCKET}/o/{name}?alt=media", headers=auth)
+        assert read == 404 or (read == 200 and data in (b"original", b"part"))
+        return [status, code, "absent" if read == 404 else data.decode()]
+
+    expected = observe(rust, True, "emulator", cases, probe)
+    actual = observe(native, False, "emulator", cases, probe)
+    differences = {}
+    assert len(cases) == len(expected) == len(actual) == 16
+    for case, left, right in zip(cases, expected, actual):
+        assert right == [400, "NotImplemented", "absent" if case[1] == "absent" else "original"], (case, right)
+        if left != right:
+            differences["/".join(case)] = left
+    known = json.loads(Path(__file__).with_name("storage_xml_refusal_known.json").read_text())
+    assert known["reason"].strip() and differences == known["reference"], differences
+    print(f"storage_xml_refusal: {len(cases)} cases, {len(differences)} known differences")
+
+
 def main():
     native, rust = [Path(arg).resolve() for arg in sys.argv[1:3]]
+    multipart_cases(native, rust)
     payload_cases(native, rust)
     differences, total = [], 0
     for profile in ("emulator", "strict"):

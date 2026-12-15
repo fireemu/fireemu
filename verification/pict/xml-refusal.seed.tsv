@@ -1,0 +1,6 @@
+Operation	Object	Key
+put	absent	plain
+put	present	plain
+initiate	absent	plain
+complete	present	plain
+abort	present	plain

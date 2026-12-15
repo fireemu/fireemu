@@ -2,6 +2,15 @@
 
 /* --- C-with-PAL Verified Input Canonicalization & Wire Header Kernels --- */
 
+/* Framing errors take precedence over an unsupported coding (RFC 9112 sections 6.1 and 6.3). */
+static inline bool femu_http1_unsupported_coding(uint64_t count, bool final_chunked, bool invalid,
+                                                  bool has_length, uint8_t minor)
+  _ensures(return ==> count > 1 && final_chunked && !invalid && !has_length && minor == 1)
+  _ensures(count > 1 && final_chunked && !invalid && !has_length && minor == 1 ==> return)
+{
+  return count > 1U && final_chunked && !invalid && !has_length && minor == 1U;
+}
+
 /* Count only payload already present when the current chunk is incomplete. */
 static inline uint64_t femu_http1_chunked_payload_progress(uint64_t decoded, uint64_t chunk,
                                                             uint64_t available, uint64_t cap)
@@ -578,18 +587,39 @@ static bool http1_parse_content_length(femu_slice_t s, uint64_t *out) {
   return true;
 }
 
+static size_t http1_token_end(const uint8_t *p, size_t n, size_t i);
+static size_t http1_quoted_string_end(const uint8_t *p, size_t n, size_t i);
+static bool http1_parameters_valid(const uint8_t *p, size_t n, bool require_value);
+
 /* Count the transfer codings in one `Transfer-Encoding` field value (RFC 9110 section 5.6.1: empty list elements are
  * ignored) and tell whether the last one is a bare `chunked`. */
-static size_t http1_transfer_codings(femu_slice_t value, bool *last_is_chunked) {
+static size_t http1_transfer_codings(femu_slice_t value, bool *last_is_chunked, bool *invalid) {
   size_t count = 0U;
   size_t start = 0U;
   while (start <= value.len) {
     size_t end = start;
-    while (end < value.len && value.ptr[end] != (uint8_t)',') end++;
+    while (end < value.len && value.ptr[end] != (uint8_t)',') {
+      if (value.ptr[end] == (uint8_t)'"') {
+        size_t after = http1_quoted_string_end(value.ptr, value.len, end);
+        if (after == 0U) {
+          *invalid = true;
+          end = value.len;
+          break;
+        }
+        end = after;
+      } else {
+        end++;
+      }
+    }
     femu_slice_t element = trim_ows(value.ptr + start, end - start);
     if (element.len > 0U) {
+      if (*last_is_chunked) *invalid = true;
       count++;
       *last_is_chunked = slice_ieq_cstr(element, "chunked");
+      size_t token = http1_token_end(element.ptr, element.len, 0U);
+      if (token == 0U || (token < element.len &&
+          (slice_ieq_cstr(femu_slice_from_bytes(element.ptr, token), "chunked") ||
+           !http1_parameters_valid(element.ptr + token, element.len - token, true)))) *invalid = true;
     }
     start = end + 1U;
   }
@@ -625,8 +655,8 @@ static size_t http1_token_end(const uint8_t *p, size_t n, size_t i) {
 
 /* RFC 9112 section 7.1.1, the bytes after the chunk size:
  * `*( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`, a name being a token and a value a token or a
- * quoted-string. Extensions are then ignored. */
-static bool http1_chunk_ext_valid(const uint8_t *p, size_t n) {
+ * quoted-string. Transfer parameters require a value (section 7). */
+static bool http1_parameters_valid(const uint8_t *p, size_t n, bool require_value) {
   size_t i = 0U;
   while (i < n) {
     i = http1_skip_ows(p, n, i);
@@ -646,6 +676,7 @@ static bool http1_chunk_ext_valid(const uint8_t *p, size_t n) {
         i = value_end;
       }
     } else {
+      if (require_value) return false;
       i = name_end; /* Whitespace after a name must lead to the next ";": trailing BWS is refused above. */
     }
   }
@@ -653,8 +684,7 @@ static bool http1_chunk_ext_valid(const uint8_t *p, size_t n) {
 }
 
 /* RFC 9112 section 3.2.2 absolute-form `http[s]://authority[path][?query]`: the authority, and the origin-form the
- * request is then routed by (`/` for an empty path). Userinfo is an error (RFC 9110 section 4.2.4), and a query on an
- * empty path, which has no contiguous origin-form here, is refused. */
+ * request is then routed by (`/` for an empty path). Userinfo is an error (RFC 9110 section 4.2.4), and the caller prepends a slash to a query-only suffix. */
 static bool http1_absolute_form(const uint8_t *t, size_t n, femu_slice_t *authority, femu_slice_t *origin) {
   size_t scheme = 0U;
   if (slice_has_iprefix(femu_slice_from_bytes(t, n), "http://")) {
@@ -674,7 +704,6 @@ static bool http1_absolute_form(const uint8_t *t, size_t n, femu_slice_t *author
     *origin = femu_slice_from_cstr("/");
     return true;
   }
-  if (t[end] == (uint8_t)'?') return false;
   *origin = femu_slice_from_bytes(t + end, n - end);
   return true;
 }
@@ -727,7 +756,7 @@ static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_bod
     }
     if (digits == 0U) return FEMU_WIRE_ERR_BAD_REQUEST;
     /* Chunk extensions are checked against their grammar, then ignored. */
-    if (!http1_chunk_ext_valid(line + digits, line_len - digits)) return FEMU_WIRE_ERR_BAD_REQUEST;
+    if (!http1_parameters_valid(line + digits, line_len - digits, false)) return FEMU_WIRE_ERR_BAD_REQUEST;
     pos += line_len + 2U;
     if (size == 0ULL) break;
     if (size > (uint64_t)(max_body - decoded)) return FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE;
@@ -778,6 +807,10 @@ size_t femu_http1_dechunk(femu_slice_t raw, uint8_t *dst) {
 }
 
 uint16_t femu_http1_parse_error_status(femu_wire_err_t error, femu_slice_t input, const char **reason) {
+  if (error == FEMU_WIRE_ERR_UNSUPPORTED_CODING) {
+    *reason = "Not Implemented";
+    return 501U;
+  }
   if (error == FEMU_WIRE_ERR_HEADER_TOO_LARGE) {
     /* Only inspect the prefix the parser consumed, independently of socket read boundaries. */
     if (input.len >= FEMU_HTTP1_MAX_HEADER_BYTES) {
@@ -837,7 +870,7 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   if (out_req == NULL || (buf.len > 0U && buf.ptr == NULL)) {
     return FEMU_WIRE_ERR_INVALID_INPUT;
   }
-  memset(out_req, 0, sizeof(*out_req));
+  memset(out_req, 0, offsetof(femu_http1_req_t, origin_storage));
 
   /* RFC 9112 section 2.2: empty lines before the request line are ignored. */
   size_t start = 0U;
@@ -894,7 +927,7 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   size_t target_len = (size_t)(sp2 - target_start);
   /* Section 3.2: a request-target is US-ASCII. */
   for (size_t i = 0U; i < target_len; i++) {
-    if (target_start[i] >= 0x80U) return FEMU_WIRE_ERR_BAD_REQUEST;
+    if (target_start[i] >= 0x80U || target_start[i] == (uint8_t)'#') return FEMU_WIRE_ERR_BAD_REQUEST;
   }
   femu_slice_t target = femu_slice_from_bytes(target_start, target_len);
   femu_slice_t target_authority = femu_slice_from_bytes(NULL, 0U);
@@ -904,6 +937,12 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
     /* Section 3.2.2: a server MUST accept the absolute-form. */
     if (!http1_absolute_form(target_start, target_len, &target_authority, &target)) {
       return FEMU_WIRE_ERR_BAD_REQUEST;
+    }
+    if (target.ptr[0] == (uint8_t)'?') {
+      /* The complete request line fits in the head, including the longer scheme prefix. */
+      out_req->origin_storage[0] = (uint8_t)'/';
+      memcpy(out_req->origin_storage + 1U, target.ptr, target.len);
+      target = femu_slice_from_bytes(out_req->origin_storage, target.len + 1U);
     }
     absolute_form = true;
   }
@@ -935,6 +974,7 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   uint64_t content_length = 0ULL;
   bool connection_close = false;
   bool has_transfer_encoding = false;
+  bool invalid_coding = false;
   size_t transfer_codings = 0U;
   bool last_coding_chunked = false;
   femu_slice_t hosts[2];
@@ -996,7 +1036,7 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
     } else if (slice_ieq_cstr(hname, "transfer-encoding")) {
       /* The field lines together form one list (RFC 9110 section 5.3). */
       has_transfer_encoding = true;
-      transfer_codings += http1_transfer_codings(hval, &last_coding_chunked);
+      transfer_codings += http1_transfer_codings(hval, &last_coding_chunked, &invalid_coding);
     } else if (slice_ieq_cstr(hname, "expect")) {
       if (slice_ieq_cstr(hval, "100-continue")) {
         out_req->expects_100_continue = true;
@@ -1022,8 +1062,9 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   /* RFC 9112 section 9.6: `close` ends the connection whatever else the list says. */
   if (connection_close) out_req->keep_alive = false;
 
-  /* HTTP/1.1 requires exactly one `Host` header; HTTP/1.0 allows 0 or 1 */
-  if (out_req->http_minor == 1U && host_count == 0U) {
+  /* RFC 9112 section 3.2: an HTTP/1.1 request without `Host`, and any request with more than one `Host` field line,
+   * gets 400. HTTP/1.0 may omit it. */
+  if ((out_req->http_minor == 1U && host_count == 0U) || host_count > 1U) {
     return FEMU_WIRE_ERR_BAD_REQUEST;
   }
   if (!femu_host_guard_admits_ex(false, hosts, host_count, allow_single_label_host, host_policy)) {
@@ -1035,6 +1076,11 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
     return FEMU_WIRE_ERR_HOST_FORBIDDEN;
   }
 
+  /* Section 6.3 requires 400 when chunked is not final. Section 6.1 applies to an
+   * unsupported coding before final chunked, without a conflicting length. */
+  if (femu_http1_unsupported_coding(transfer_codings, last_coding_chunked, invalid_coding, has_content_length,
+                                    out_req->http_minor))
+    return FEMU_WIRE_ERR_UNSUPPORTED_CODING;
   /* Smuggling defense: reject `Transfer-Encoding` + `Content-Length` or any coding list but a lone `chunked` */
   if (has_transfer_encoding &&
       (!accept_chunked || has_content_length || transfer_codings != 1U || !last_coding_chunked ||

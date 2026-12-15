@@ -673,7 +673,7 @@ static FEMU_TEST_NOINLINE void test_s7c_rebound_host(void) {
               strstr(resp, "hello") == NULL);
       }
       (void)s7c_raw_get(&srv, k_s7c_rebind_paths[path], "Host: localhost\r\nHost: evil.example\r\n", resp, sizeof(resp));
-      CHECK(strstr(resp, "HTTP/1.1 403 ") == resp && strstr(resp, "hello") == NULL);
+      CHECK(strstr(resp, "HTTP/1.1 400 ") == resp && strstr(resp, "hello") == NULL);
     }
     if (mode != 2U) {
       static const char *const k_loopback[] = {"127.0.0.1", "localhost:9199", "[::1]:9199", "10.0.2.2:9199",

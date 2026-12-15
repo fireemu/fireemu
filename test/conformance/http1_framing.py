@@ -280,6 +280,8 @@ class Rfc9112:
                 self.may('limit-fields')
 
     def target(self, method, target):
+        if b'#' in target:
+            raise Bad('target-fragment')
         if target == b'*':
             if method != b'OPTIONS':
                 raise Unmodeled('asterisk-form-method')
@@ -302,9 +304,7 @@ class Rfc9112:
             if (not host_ok(m.group(2)) or not m.group(2) or not pct_ok(path, PCHAR | {0x2F})
                     or not pct_ok(query[1:], PCHAR | {0x2F, 0x3F})):
                 raise Unmodeled('target-chars')
-            if not path and query:
-                raise Unmodeled('absolute-form-empty-path')
-            return path + query if path else b'/'
+            return (path or b'/') + query
         if method == b'CONNECT':
             raise Unmodeled('authority-form')
         raise Unmodeled('target-form')
@@ -603,6 +603,13 @@ def named_cases():
     c['get'] = request(line=b'GET / HTTP/1.1')
     c['http10-no-host'] = b'GET / HTTP/1.0\r\n\r\n'
     c['host-missing'] = b'GET / HTTP/1.1\r\n\r\n'
+    c['host-case'] = request(b'hOsT: localhost\r\n')
+    c['host-twice-http10'] = request(b'Host: localhost\r\n', line=b'GET / HTTP/1.0')
+    c['absolute-empty-query'] = request(line=b'GET https://localhost? HTTP/1.1')
+    c['absolute-fragment'] = request(line=b'GET https://localhost/a#b HTTP/1.1')
+    c['query-fragment'] = request(line=b'GET /a?b#c HTTP/1.1')
+    c['escaped-fragment'] = request(line=b'GET /a%23b HTTP/1.1')
+    c['te-custom'] = request(b'Transfer-Encoding: zstd, chunked\r\n', b'0\r\n\r\n')
     c['host-twice'] = request(b'Host: localhost\r\n')
     c['host-empty'] = request(host=b'Host:\r\n')
     c['host-port'] = request(host=b'Host: localhost:8080\r\n')
@@ -744,6 +751,7 @@ def named_cases():
     c['open-target-relative'] = request(b'Content-Length: 3\r\n', line=b'PUT o HTTP/1.1')
     c['target-word'] = request(line=b'GET F HTTP/1.1')
     c['open-head-bad-method'] = b'G(T / HTTP/1.1\r\nHost: lo'
+    c['open-fragment'] = request(CHUNKED, b'3\r\nab', line=b'POST /p?#=1 HTTP/1.1')
     c['open-no-host'] = b'POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhe'
     c['open-te-twice'] = request(b'Transfer-Encoding: chunked, chunked\r\n', b'3\r\nab')
     c['open-te-cl'] = request(CHUNKED + b'Content-Length: 3\r\n', b'3\r\nab')
@@ -885,6 +893,12 @@ def main(argv):
         model = Rfc9112(case['data'])
         case['model'] = model
         cv = c['verdict']
+        expected_status = {'host-missing': 400, 'host-twice': 400, 'host-twice-http10': 400, 'host-case': 400,
+                           'open-fragment': 400, 'absolute-fragment': 400, 'query-fragment': 400, 'target-fragment': 400,
+                           'te-custom': 501, 'te-two-lines': 501, 'te-two-chunked-lines': 400,
+                           'te-cl': 400, 'te-two-lines-chunked-first': 400}.get(case['name'].removeprefix('named:'))
+        if expected_status and c.get('status') != expected_status:
+            unexplained.append((case['name'], 'status', c, expected_status))
         policy = ['host-policy'] if cv == 'host' else []
         # 1. The product inside the RFC. A Host policy refusal stands for any refusal of an acceptable request.
         allowed = model.allowed | ({'host'} if not model.head_open() else set())

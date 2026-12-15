@@ -16050,13 +16050,22 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "\"executed\":1") != NULL);
 
-  static const char kAwait10s[] = "{\"timeoutSeconds\":10}";
+  static const char kIdlePoll[] = "{\"timeoutSeconds\":1}";
   n = snprintf(req, 16384U,
                "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-               sizeof(kAwait10s) - 1U, kAwait10s);
-  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
-  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+               sizeof(kIdlePoll) - 1U, kIdlePoll);
+  struct timespec start_idle, now_idle;
+  CHECK(clock_gettime(CLOCK_MONOTONIC, &start_idle) == 0);
+  for (;;) {
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U);
+    /* Settled answers 200 with `idle: true`; outstanding work past the 1s poll answers 504 DEADLINE_EXCEEDED. */
+    if (strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "\"idle\":true") != NULL) break;
+    CHECK(strstr((const char *)resp, "504 Gateway Timeout") != NULL &&
+          strstr((const char *)resp, "DEADLINE_EXCEEDED") != NULL);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &now_idle) == 0 && now_idle.tv_sec - start_idle.tv_sec < 60);
+  }
 
   n = snprintf(req, 16384U,
                "GET /v1/projects/demo-r1/databases/(default)/documents/sched_caught_up/1 HTTP/1.1\r\n"
@@ -26516,6 +26525,19 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=open%2Fbad.png", mp, 2U, femu_slice_from_cstr("--b\r\n\r\n--b--")) == 400U);
   CHECK(sp_ct_is(&w, "text/html; charset=utf-8"));
 
+  CHECK(sp_text(&w, "PUT", "/b1/part", "partNumber=1", NULL, NULL, "data") == 400U);
+  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
+  CHECK(sp_text(&w, "PUT", "/b1/part", "uploadId=", NULL, NULL, "data") == 400U);
+  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
+  CHECK(sp_text(&w, "POST", "/b1", "uploads", NULL, NULL, "") == 400U);
+  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
+  CHECK(sp_text(&w, "PUT", "/b1/part", "uploadId=u&partNumber=1", NULL, NULL, "data") == 400U);
+  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
+  CHECK(sp_text(&w, "POST", "/b1/part", "uploads", NULL, NULL, "") == 400U);
+  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
+  CHECK(sp_text(&w, "POST", "/b1/part", "uploadId=u", NULL, NULL, "") == 400U);
+  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
+
   /* PUT /internal/setRules swaps the Storage ruleset. */
   CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json", "{") == 400U);
   CHECK(sp_body_has(&w, "Request body must be valid JSON"));
@@ -26778,7 +26800,10 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("gcs media")));
   CHECK(strcmp(sp_header(&w, "content-disposition", hv, sizeof(hv)), "attachment; filename*=g.txt") == 0);
   CHECK(sp_text(&w, "GET", "/download/storage/v1/b/b1/o/closed%2Fg.txt", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "PUT", "/b1/closed/g.txt", "uploads", NULL, NULL, "part") == 400U);
+  CHECK(sp_body_has(&w, "<Code>NotImplemented</Code>"));
   CHECK(sp_text(&w, "GET", "/b1/closed/g.txt", "", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("gcs media")));
   CHECK(sp_text(&w, "GET", "/b1/closed/none.txt", "", NULL, NULL, NULL) == 404U);
   CHECK(sp_body_has(&w, "No such object: b1/closed/none.txt"));
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/closed%2Fg.txt", "generation=999999", NULL, NULL, NULL) == 404U);
@@ -29198,14 +29223,13 @@ static FEMU_TEST_NOINLINE void test_http1_chunked_request_body(void) {
   }
 #undef CH_HEAD
 
-  /* Only a lone `chunked` coding without a declared length is taken; anything else stays a smuggling refusal. */
+  /* Conflicting lengths and malformed framing remain 400 even when chunked is enabled. */
 #define SMUGGLE(headers) \
   CHECK(chunked_parse("PUT /b/x/o HTTP/1.1\r\nHost: localhost\r\n" headers "\r\n0\r\n\r\n", 16U, &req) == \
         FEMU_WIRE_ERR_SMUGGLING_HEADERS)
   SMUGGLE("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n");
   SMUGGLE("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n");
   SMUGGLE("Transfer-Encoding: gzip\r\n");
-  SMUGGLE("Transfer-Encoding: gzip, chunked\r\n");
   SMUGGLE("Transfer-Encoding: chunked, chunked\r\n");
   SMUGGLE("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n");
   SMUGGLE("Transfer-Encoding: identity\r\n");
@@ -29265,12 +29289,36 @@ static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
   /* The target's authority is the request's host (RFC 9112 section 3.2.2), so the Host guard sees it too. */
   CHECK(RFC9112("GET http://attacker.example/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
   CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\nHost: attacker.example\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
-  /* Userinfo is an error (RFC 9110 section 4.2.4); other schemes, an empty authority and a query on an empty path are
+  /* Userinfo is an error (RFC 9110 section 4.2.4); other schemes, an empty authority are
    * refused. */
   CHECK(RFC9112("GET http://u@localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
   CHECK(RFC9112("GET ftp://localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
   CHECK(RFC9112("GET http:///x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
-  CHECK(RFC9112("GET http://localhost?x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET http://localhost?x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_slice_eq(req.target, femu_slice_from_cstr("/?x")));
+  CHECK(femu_slice_eq(req.path_raw, femu_slice_from_cstr("/")));
+  CHECK(femu_slice_eq(req.query_raw, femu_slice_from_cstr("x")));
+  CHECK(RFC9112("GET / HTTP/1.1\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\nhost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112("GET /a#b HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET /a%23b HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  const char *why;
+  femu_wire_err_t coding = RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n");
+  CHECK(femu_http1_parse_error_status(coding, femu_slice_from_cstr(""), &why) == 501U);
+  CHECK(strcmp(why, "Not Implemented") == 0);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x ;a=1, chunked\r\n\r\n") ==
+        FEMU_WIRE_ERR_UNSUPPORTED_CODING);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x\t;a=\"a,b\", chunked\r\n\r\n") ==
+        FEMU_WIRE_ERR_UNSUPPORTED_CODING);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x;bad, chunked\r\n\r\n") ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x!, chunked\r\nContent-Length: 0\r\n\r\n") ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("PUT / HTTP/1.0\r\nTransfer-Encoding: x, chunked\r\n\r\n") == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x/, chunked\r\n\r\n") ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+
   CHECK(RFC9112("GET http:/localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
   /* Section 3.2: octets outside US-ASCII are not part of any request-target. */
   CHECK(RFC9112("GET /caf\xc3\xa9 HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
@@ -29365,7 +29413,7 @@ static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
   CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551609\r\n\r\n") ==
         FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
   CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x, chunked\r\n\r\n0\r\n\r\n") ==
-        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+        FEMU_WIRE_ERR_UNSUPPORTED_CODING);
   CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
                 "3;a ;b\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
   CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"

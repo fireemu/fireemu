@@ -4,9 +4,10 @@ from pathlib import Path
 parser = argparse.ArgumentParser(description="Compare strict Cloud Tasks GET over the public ports.")
 parser.add_argument("reference_build", type=Path)
 parser.add_argument("--native", type=Path, default=Path("build/femu_cli"))
+parser.add_argument("--reference", type=Path, default=None, help="reference fireemu binary (default: <reference_build>/target/debug/fireemu)")
 args = parser.parse_args()
 rust = args.reference_build.resolve()
-reference = rust / "target/debug/fireemu"
+reference = args.reference.resolve() if args.reference else rust / "target/debug/fireemu"
 native = args.native.resolve()
 runner_fixture = (rust / "tools/runner-node/generation-runner.test.mjs").read_text()
 express = runner_fixture.split("const expressDouble = `",1)[1].split("`;",1)[0].replace("options.verify(req,res,raw);", "options.verify?.(req,res,raw);req.rawBody??=raw;").replace("res.end('parser error')", "res.end(String(error.stack ?? error))").replace("if (i < middleware.length) middleware[i++](req,res,next);", "while (i < middleware.length && middleware[i].length === 4) i++; if (i < middleware.length) middleware[i++](req,res,next);")
