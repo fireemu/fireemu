@@ -915,7 +915,7 @@ static int32_t register_precompiled_regex(femu_cel_ruleset_t *rs, femu_slice_t p
   femu_re2_prog_t prog;
   femu_re2_err_t rerr = femu_re2_compile(pat, &prog);
   if (rerr != FEMU_RE2_OK) {
-    return -1;
+    return rerr == FEMU_RE2_ERR_OOM ? -2 : -1;
   }
   uint32_t slot = rs->regex_count++;
   rs->regexes[slot] = prog;
@@ -3760,9 +3760,8 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       if (regex_slot < vm->rs->regex_count) {
         prog = &vm->rs->regexes[regex_slot];
       } else {
-        if (femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog) != FEMU_RE2_OK) {
-          return make_soft_err();
-        }
+        femu_re2_err_t compiled = femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog);
+        if (compiled != FEMU_RE2_OK) return compiled == FEMU_RE2_ERR_OOM ? make_hard_err() : make_soft_err();
         prog = &dyn_prog;
       }
       bool matched = false;
@@ -3780,9 +3779,8 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
         return make_soft_err();
       }
       femu_re2_prog_t dyn_prog;
-      if (femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog) != FEMU_RE2_OK) {
-        return make_soft_err();
-      }
+      femu_re2_err_t compiled = femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog);
+      if (compiled != FEMU_RE2_OK) return compiled == FEMU_RE2_ERR_OOM ? make_hard_err() : make_soft_err();
       femu_slice_t rep_out;
       femu_re2_err_t rerr = femu_re2_replace_all_wtf8(&dyn_prog, s, args[1].u.slice_v, vm->arena, &rep_out);
       femu_re2_destroy(&dyn_prog);
@@ -3803,9 +3801,8 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       if (regex_slot < vm->rs->regex_count) {
         prog = &vm->rs->regexes[regex_slot];
       } else {
-        if (femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog) != FEMU_RE2_OK) {
-          return make_soft_err();
-        }
+        femu_re2_err_t compiled = femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog);
+        if (compiled != FEMU_RE2_OK) return compiled == FEMU_RE2_ERR_OOM ? make_hard_err() : make_soft_err();
         prog = &dyn_prog;
       }
       femu_slice_t *parts = NULL;

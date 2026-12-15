@@ -890,6 +890,22 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_configured_indexes(
     if (strcmp(err, k_bad[i].want) != 0) fprintf(stderr, "case %zu: %s\n", i, err);
     CHECK(strcmp(err, k_bad[i].want) == 0);
   }
+  /* A short fallback buffer must retain the cause even when the field cannot fit. */
+  {
+    char field[20001], doc[20200];
+    memset(field, 'x', sizeof(field) - 1);
+    field[sizeof(field) - 1] = 0;
+    snprintf(doc, sizeof(doc), "{\"fieldOverrides\":[{\"collectionGroup\":\"g\",\"fieldPath\":\"%s\",\"ttl\":true}]}", field);
+    CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc),
+                                           "i.json", err, sizeof(err)));
+    CHECK(strstr(err, "Must contain \"indexes\"") != NULL);
+    sf_ctx_t emulator;
+    sf_open(&emulator, FEMU_PROFILE_EMULATOR);
+    CHECK(!femu_fs_admin_configure_indexes(&emulator.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc),
+                                           "i.json", err, sizeof(err)));
+    CHECK(strstr(err, "segment 0 is 20000 bytes, maximum is 1500") != NULL);
+    sf_close(&emulator);
+  }
   /* More than 200 indexes is over the plan's limit. */
   {
     size_t cap = 201U * 120U + 64U;
@@ -2009,7 +2025,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_edges(vo
   CHECK(defs[2].fields[1].mode == FEMU_FS_INDEX_VECTOR && defs[2].fields[1].dimension == 4294967295U);
   CHECK(defs[3].fields[1].dimension == 7U);
   CHECK(defs[4].fields[1].dimension == 0U && defs[5].fields[1].dimension == 0U && defs[6].fields[1].dimension == 0U);
-  /* An unknown scope is echoed up to 200 bytes. */
+  /* An unknown scope is echoed in full. */
   {
     char scope[202];
     memset(scope, 'S', 201U);
@@ -2021,7 +2037,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_edges(vo
     CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc), "f.json", err,
                                            sizeof(err)));
     char expect[300];
-    snprintf(expect, sizeof(expect), "unsupported queryScope %.*s", 200, scope);
+    snprintf(expect, sizeof(expect), "unsupported queryScope %s", scope);
     CHECK(strcmp(err, expect) == 0);
   }
   sf_close(&c);
@@ -2202,9 +2218,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_fields(v
   CHECK(femu_fs_admin_configure_indexes(&c.svc, db, femu_slice_from_cstr(valid_ttl), "indexes.json", err, sizeof(err)));
   CHECK(!femu_fs_admin_configure_indexes(&c.svc, db, femu_slice_from_cstr(invalid_ttl), "indexes.json", err, sizeof(err)));
   CHECK(strcmp(err, "indexes.json: fieldOverride items.__name__: __name__ is the document name and can never hold a timestamp") == 0);
-  /* Check the complete service diagnostic independently of the CLI's fixed-size buffers. */
+  /* Check the complete service diagnostic independently of the CLI. */
   {
-    char long_name[1502], document[1800], actual[1800], expected[1800];
+    char long_name[1502], document[4096], actual[4096], expected[4096];
     memset(long_name, 'x', 1501U);
     long_name[1501] = 0;
     const char *causes[] = {"identifier is 1501 UTF-8 bytes, maximum is 1500", "segment 0 is 1501 bytes, maximum is 1500",

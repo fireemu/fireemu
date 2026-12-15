@@ -11,3 +11,13 @@ limit	startup	none
 limit	startup	valid
 limit	reload	none
 limit	reload	valid
+strictMissing	startup	none
+strictMissing	reload	none
+strictMode	startup	none
+strictMode	reload	none
+oversized	startup	none
+oversized	reload	none
+overrideScope	startup	none
+overrideScope	reload	none
+compositeScope	startup	none
+compositeScope	reload	none

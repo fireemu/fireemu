@@ -45,10 +45,23 @@ def document(fault, prefix):
         row["ttl"] = "true"
     if fault in ("indexed", "indexedGroup", "indexedPath"):
         row["indexes"] = []
+    if fault.startswith("strict"):
+        for prior in rows:
+            prior["indexes"] = []
+        row = policy("c" * 201, "f" * 201)
+        if fault == "strictMode":
+            row["indexes"] = [{}]
+    if fault == "oversized":
+        row = policy("items", "x" * 20000)
+    indexes = []
+    if fault == "overrideScope":
+        row["indexes"] = [{"order": "ASCENDING", "queryScope": "s" * 201}]
+    if fault == "compositeScope":
+        indexes.append({"collectionGroup": "items", "fields": [], "queryScope": "s" * 201})
     rows.append(row)
     if fault == "precedence":
         rows.append(dict(policy("later", "bad"), ttl=1))
-    return json.dumps({"indexes": [], "fieldOverrides": rows})
+    return json.dumps({"indexes": indexes, "fieldOverrides": rows})
 
 
 KNOWN = json.loads(Path(__file__).with_name("ttl_known.json").read_text())

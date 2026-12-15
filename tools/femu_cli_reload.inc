@@ -79,15 +79,15 @@ typedef struct {
   uint64_t next_ms;
 } up_watch_t;
 
-static bool up_apply_watch(femu_server_t *srv, up_watch_t *watch, femu_slice_t source, char reason[UP_REASON_CAP]) {
+static bool up_apply_watch(femu_server_t *srv, up_watch_t *watch, femu_slice_t source, char *reason, size_t cap) {
   femu_services_t *svc = &srv->services;
   if (watch->kind == WATCH_INDEX) {
     char detail[FEMU_SERDE_MESSAGE_SIZE];
     if (!femu_serde_json_check(source, detail)) {
-      snprintf(reason, UP_REASON_CAP, "%s: %s", watch->path, detail);
+      snprintf(reason, cap, "%s: %s", watch->path, detail);
       return false;
     }
-    return up_configure_indexes(svc, watch->owner, watch->slot, watch->database, source, watch->path, reason, UP_REASON_CAP) == 0;
+    return up_configure_indexes(svc, watch->owner, watch->slot, watch->database, source, watch->path, reason, cap) == 0;
   }
   uint32_t line = 0, column = 0;
   bool production = svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION;
@@ -117,8 +117,8 @@ static bool up_apply_watch(femu_server_t *srv, up_watch_t *watch, femu_slice_t s
     (void)femu_cel_compile_report(source, production, &unused, &report);
     femu_cel_destroy(unused);
   }
-  if (!femu_cel_render_report(&report, false, reason, UP_REASON_CAP))
-    snprintf(reason, UP_REASON_CAP, "%u:%u: cannot compile rules", (unsigned)line, (unsigned)column);
+  if (!femu_cel_render_report(&report, false, reason, cap))
+    snprintf(reason, cap, "%u:%u: cannot compile rules", (unsigned)line, (unsigned)column);
   return false;
 }
 
@@ -132,7 +132,9 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
   watch->confirming = false;
   struct stat info;
   int failure = 0;
-  char reason[UP_REASON_CAP];
+  char fallback[UP_REASON_CAP];
+  char *reason = fallback;
+  size_t cap = sizeof(fallback);
   reason[0] = '\0';
   errno = 0;
   char *text = read_regular_config(watch->path, &info);
@@ -163,7 +165,8 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
       return;
     }
     if (memcmp(watch->digest, digest, sizeof digest)) {
-      if (up_apply_watch(srv, watch, source, reason)) memcpy(watch->digest, digest, sizeof digest);
+      if (watch->kind == WATCH_INDEX) reason = up_index_reason(source, watch->path, fallback, &cap);
+      if (up_apply_watch(srv, watch, source, reason, cap)) memcpy(watch->digest, digest, sizeof digest);
       else failure = -1;
     }
   }
@@ -184,6 +187,7 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
     }
     fputc('\n', stderr);
   }
+  if (reason != fallback) free(reason);
   watch->delay_ms = femu_reload_delay(watch->delay_ms, failure && watch->last_error);
   memcpy(watch->last_reason, signature, sizeof signature);
   watch->last_error = failure;
