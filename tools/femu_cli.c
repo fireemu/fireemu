@@ -1062,6 +1062,11 @@ static char *read_config_rules(const char *path, size_t *out_len) {
   return read_compiled_rules(path, out_len, false, NULL);
 }
 
+typedef struct {
+  femu_arena_t arena;
+  femu_json_val_t entries;
+} up_text_file_t;
+
 /* What `up` keeps alive for the server's lifetime. */
 typedef struct {
   femu_config_t config;
@@ -1091,11 +1096,15 @@ typedef struct {
   femu_ps_project_number_t *pubsub_numbers;
   femu_arena_t text_arena;
   const femu_json_val_t *text_indexes;
+  up_text_file_t text_files[FEMU_FIREBASE_JSON_MAX_DATABASES + 1U];
+  femu_json_val_t catalog;
 } up_owned_t;
 
 #include "femu_cli_reload.inc"
 
 static void up_owned_free(up_owned_t *o) {
+  for (size_t i = 0; i <= FEMU_FIREBASE_JSON_MAX_DATABASES; ++i)
+    femu_arena_destroy(&o->text_files[i].arena);
   femu_arena_destroy(&o->text_arena);
   if (o->has_config) femu_config_destroy(&o->config);
   free(o->discovered_json);
@@ -1361,15 +1370,14 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
 }
 
 /* Declares the databases `firebase.json` names in the services before anything is served. */
-static bool up_load_index_file(femu_server_t *srv, uint8_t digest[32], const char *database, const char *path) {
+static bool up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot, uint8_t digest[32], const char *database, const char *path) {
   char err[512] = {0};
   char *text = read_appcheck_config(path);
   if (text == NULL) {
     fprintf(stderr, "error: %s: cannot read the index file\n", path);
     return false;
   }
-  bool ok = femu_fs_admin_configure_indexes(&srv->services, femu_slice_from_cstr(database), femu_slice_from_cstr(text), path,
-                                            err, sizeof(err));
+  bool ok = up_configure_indexes(&srv->services, owner, slot, database, femu_slice_from_cstr(text), path, err, sizeof(err));
   if (ok) femu_sha256(femu_slice_from_cstr(text), digest);
   free(text);
   if (!ok) fprintf(stderr, "error: %s\n", err);
@@ -1430,7 +1438,7 @@ static bool up_declare_firebase_json(femu_server_t *srv, up_owned_t *o) {
   bool has_default_file = def != NULL && def->indexes[0] != '\0';
   bool configured = o->has_config && o->config.firestore_index_file[0] != '\0';
   if (femu_ui_use_config_index(configured, has_default_file)) {
-    if (!up_load_index_file(srv, o->config_index_digest, "(default)", o->config.firestore_index_file)) return false;
+    if (!up_load_index_file(srv, o, FEMU_FIREBASE_JSON_MAX_DATABASES, o->config_index_digest, "(default)", o->config.firestore_index_file)) return false;
     srv->firestore_index_file = o->config.firestore_index_file;
   } else if (has_default_file) {
     srv->firestore_index_file = def->indexes;
@@ -1469,19 +1477,7 @@ static bool up_declare_firebase_json(femu_server_t *srv, up_owned_t *o) {
   for (size_t i = 0U; i < o->firebase_json.database_count; i++) {
     const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
     if (db->indexes[0] == '\0') continue;
-    char *text = read_appcheck_config(db->indexes);
-    if (text == NULL) {
-      fprintf(stderr, "error: %s: cannot read the index file\n", db->indexes);
-      return false;
-    }
-    bool ok = femu_fs_admin_configure_indexes(&srv->services, femu_slice_from_cstr(db->database), femu_slice_from_cstr(text),
-                                              db->indexes, err, sizeof(err));
-    if (ok) femu_sha256(femu_slice_from_cstr(text), o->index_digest[i]);
-    free(text);
-    if (!ok) {
-      fprintf(stderr, "error: %s\n", err);
-      return false;
-    }
+    if (!up_load_index_file(srv, o, i, o->index_digest[i], db->database, db->indexes)) return false;
   }
   return true;
 }

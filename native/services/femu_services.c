@@ -3382,7 +3382,6 @@ static const char *fs_fmt(femu_arena_t *arena, const char *fmt, ...) {
   return out;
 }
 
-static const char *fs_identifier_problem(femu_slice_t collection, char diagnostic[128]);
 
 /* Production's text for a document name the parser refused, or NULL where none is known (reference adapter-grpc
  * `decode.rs` `observed_document_path_error` over core-firestore `path.rs` `DocumentPath::parse` and core-types
@@ -3434,7 +3433,7 @@ static const char *fs_doc_name_refusal(femu_arena_t *arena, femu_slice_t name, b
     if (fault != FEMU_PATH_OK) {
       if (!rest) return NULL;
       char diagnostic[128];
-      const char *problem = fs_identifier_problem(seg, diagnostic);
+      const char *problem = femu_fs_identifier_problem(seg, diagnostic);
       return fs_fmt(arena, "invalid parent: segment %zu: %s", index, problem);
     }
     seg_start = i + 1U;
@@ -15704,7 +15703,7 @@ static bool fs_resource_database(femu_slice_t resource, femu_slice_t *out_proj, 
 }
 
 /* The same segment syntax applies to collection IDs and document IDs. */
-static const char *fs_identifier_problem(femu_slice_t collection, char diagnostic[128]) {
+const char *femu_fs_identifier_problem(femu_slice_t collection, char diagnostic[128]) {
   if (collection.len > FEMU_MAX_ID_UTF8_BYTES) {
     (void)snprintf(diagnostic, 128U, "identifier is %zu UTF-8 bytes, maximum is %u", collection.len, FEMU_MAX_ID_UTF8_BYTES);
     return diagnostic;
@@ -16765,7 +16764,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                arena, out_status, out_reason, out_content_type, out_body);
         }
         char diagnostic[128];
-        const char *problem = fs_identifier_problem(col_id, diagnostic);
+        const char *problem = femu_fs_identifier_problem(col_id, diagnostic);
         if (problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", problem,
                                            out_status, out_reason, out_content_type, out_body);
         /* Resolve document syntax before looking up a syntactically valid database. */

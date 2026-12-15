@@ -55,8 +55,20 @@ def exercise(address, profile):
                 yield send(row["Method"], ROWS, bodies[row["Body"]])
                 if row["Method"] == "PUT" or row["Body"] not in ("duplicate", "wide"):
                     yield send("GET", ROWS)
-    for size in (767, 768):
-        yield send("PUT", f"/.json?ns={PROJECT}", json.dumps({"k" * size: 1}))
+    root = f"/.json?ns={PROJECT}"
+    sentinel = {"sentinel": True}
+    for size, expected_status in ((767, 200), (768, 400)):
+        seeded = send("PUT", root, json.dumps(sentinel))
+        assert seeded[0] == 200, (profile, size, seeded)
+        yield seeded
+        value = {"k" * size: 1}
+        written = send("PUT", root, json.dumps(value))
+        assert written[0] == expected_status, (profile, size, written)
+        yield written
+        stored = send("GET", root)
+        expected = value if expected_status == 200 else sentinel
+        assert stored[0] == 200 and json.loads(stored[1]) == expected, (profile, size, stored)
+        yield stored
     for headers in ({}, OWNER):
         yield send("PUT", SETTINGS, '{"rules":', headers)
     yield send("PUT", SETTINGS, '{"rules":{".read":true}}')

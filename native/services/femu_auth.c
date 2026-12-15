@@ -13308,7 +13308,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
     }
 
-    if (femu_auth_attributes_input(attributes.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) == 2U) {
+    /* The store checks the normalized source after quoting lenient keys. */
+    if (attributes.ptr != NULL &&
+        femu_auth_attributes_input(urec.custom_attributes_text.len, FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) == 2U) {
       return auth_reply_invalid(arena, "CLAIMS_TOO_LARGE", AUTH_OUT);
     }
 

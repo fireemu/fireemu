@@ -271,6 +271,8 @@ typedef struct {
   femu_slice_t content_type;
   femu_slice_t content_disposition;
   bool empty_content_disposition;
+  bool multipart;
+  femu_slice_t storage_class;
   bool event_cache_present;
   bool event_encoding_present;
   bool event_language_present;
@@ -334,6 +336,9 @@ static void extract_stored_obj_meta(femu_slice_t bucket,
   se_load_content_type(jobj, &out->content_type);
   se_load_str(jobj, "contentDisposition", &out->content_disposition);
   out->empty_content_disposition = se_load_flag(jobj, "gcsEmptyContentDisposition");
+  femu_slice_t tag;
+  out->multipart = se_load_str(jobj, "multipartTag", &tag) && tag.len != 0;
+  se_load_str(jobj, "storageClass", &out->storage_class);
   out->event_encoding_present = se_load_str(jobj, "contentEncoding", &out->content_encoding);
   out->event_language_present = se_load_str(jobj, "contentLanguage", &out->content_language);
   se_load_str(jobj, "cacheControl", &out->cache_control);
@@ -636,7 +641,7 @@ static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
                                              femu_slice_t md5_b64,
                                              femu_arena_t *arena,
                                              femu_slice_t *out_json) {
-  if (md5_b64.len == 0U) {
+  if (!m->multipart && md5_b64.len == 0U) {
     femu_slice_t raw_bytes = femu_slice_from_bytes(NULL, 0U);
     if (m->data_b64.len > 0U && femu_base64_std_decode(m->data_b64, arena, &raw_bytes) != FEMU_CRYPTO_OK) {
       return false;
@@ -705,10 +710,15 @@ static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
   (void)femu_sbuf_puts(&b, mgen_buf);
   (void)femu_sbuf_puts(&b, "\",\"contentType\":");
   (void)femu_sbuf_put_json_str(&b, m->content_type);
-  (void)femu_sbuf_puts(&b, ",\"storageClass\":\"STANDARD\",\"size\":\"");
+  (void)femu_sbuf_puts(&b, ",\"storageClass\":");
+  (void)femu_sbuf_put_json_str(&b, m->storage_class.len ? m->storage_class : femu_slice_from_cstr("STANDARD"));
+  (void)femu_sbuf_puts(&b, ",\"size\":\"");
   (void)femu_sbuf_puts(&b, sz_buf);
-  (void)femu_sbuf_puts(&b, "\",\"md5Hash\":");
-  (void)femu_sbuf_put_json_str(&b, md5_b64);
+  (void)femu_sbuf_put_byte(&b, '"');
+  if (!m->multipart) {
+    (void)femu_sbuf_puts(&b, ",\"md5Hash\":");
+    (void)femu_sbuf_put_json_str(&b, md5_b64);
+  }
   (void)femu_sbuf_puts(&b, ",\"crc32c\":");
   (void)femu_sbuf_put_json_str(&b, m->crc32c_b64);
   (void)femu_sbuf_puts(&b, ",\"etag\":");
@@ -3705,6 +3715,7 @@ typedef struct {
   femu_slice_t crc32c_b64;
   femu_slice_t md5_b64;
   femu_slice_t mpu_tag;
+  femu_slice_t storage_class;
   femu_slice_t time_created;
   femu_slice_t updated;
   femu_slice_t download_tokens; /* Comma-separated */
@@ -3849,6 +3860,7 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
   out->gcs_empty_cache_control = se_load_flag(jobj, "gcsEmptyCacheControl");
   se_load_str(jobj, "crc32c", &out->crc32c_b64);
   se_load_str(jobj, "multipartTag", &out->mpu_tag);
+  se_load_str(jobj, "storageClass", &out->storage_class);
   se_load_str(jobj, "md5Hash", &out->md5_b64);
   se_load_str(jobj, "timeCreated", &out->time_created);
   se_load_str(jobj, "updated", &out->updated);
@@ -3884,8 +3896,11 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
 
 static void se_time_ms(femu_slice_t ts, char out[40]);
 
+static femu_slice_t se_storage_class(const se_obj_meta_t *m) {
+  return m->storage_class.len ? m->storage_class : femu_slice_from_cstr("STANDARD");
+}
+
 static femu_slice_t se_etag(femu_arena_t *arena, const se_obj_meta_t *m) {
-  if (m->mpu_tag.len) return m->mpu_tag;
   char buf[64];
   int n = snprintf(buf, sizeof(buf), "\"%" PRIu64 "-%" PRIu64 "\"", m->generation, m->metageneration);
   return femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)buf, (size_t)n));
@@ -3959,6 +3974,7 @@ static bool se_serialize_stored(const se_obj_meta_t *m, femu_arena_t *arena, fem
   se_put_field(&b, "updated", m->updated);
   se_put_field(&b, "crc32c", m->crc32c_b64);
   se_put_opt_field(&b, "multipartTag", m->mpu_tag);
+  se_put_opt_field(&b, "storageClass", m->storage_class);
   se_put_field(&b, "md5Hash", m->md5_b64);
   if (m->custom_defined && m->custom_count == 0U) {
     (void)femu_sbuf_puts(&b, ",\"metadata\":{}");
@@ -3985,7 +4001,7 @@ static bool se_firebase_json(const se_obj_meta_t *m, femu_arena_t *arena, femu_s
   se_put_field(&b, "contentType", m->content_type);
   se_put_time_field(&b, "timeCreated", m->time_created);
   se_put_time_field(&b, "updated", m->updated);
-  se_put_field(&b, "storageClass", femu_slice_from_cstr("STANDARD"));
+  se_put_field(&b, "storageClass", se_storage_class(m));
   se_put_u64_field(&b, "size", m->size);
   if (!m->mpu_tag.len) se_put_field(&b, "md5Hash", m->md5_b64);
   se_put_field(&b, "crc32c", m->crc32c_b64);
@@ -4070,7 +4086,7 @@ static bool se_gcs_json(const se_obj_meta_t *m, femu_slice_t host, femu_arena_t 
   se_put_u64_field(&b, "generation", m->generation);
   se_put_u64_field(&b, "metageneration", m->metageneration);
   se_put_field(&b, "contentType", m->content_type);
-  se_put_field(&b, "storageClass", femu_slice_from_cstr("STANDARD"));
+  se_put_field(&b, "storageClass", se_storage_class(m));
   se_put_u64_field(&b, "size", m->size);
   if (!m->mpu_tag.len) se_put_field(&b, "md5Hash", m->md5_b64);
   se_put_field(&b, "crc32c", m->crc32c_b64);
@@ -5564,6 +5580,12 @@ static void se_drop_header(se_ctx_t *c, const char *name) {
   *c->hdr_cnt = kept;
 }
 
+/* The completion tag identifies the initial metadata revision. Later revisions have their own entity tags. */
+static void se_multipart_headers(se_ctx_t *c, const se_obj_meta_t *m) {
+  se_hdr_out(c, "etag", m->metageneration == 1 ? m->mpu_tag : se_etag(c->arena, m));
+  se_hdr_out(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s", (int)m->crc32c_b64.len, m->crc32c_b64.ptr));
+}
+
 /* `production_media_headers`: the stored encoding and length, the metageneration, the dialect's disposition,
  * validator and checksum spelling, and on the Firebase dialect the custom metadata and the download tokens as
  * `x-goog-meta-*`. */
@@ -5582,7 +5604,9 @@ static void se_production_media_headers(se_ctx_t *c, const se_obj_meta_t *m, se_
              m->cache_control.len > 0U ? m->cache_control
                                        : femu_slice_from_cstr("no-cache, no-store, max-age=0, must-revalidate"));
   se_hdr_out(c, "pragma", femu_slice_from_cstr("no-cache"));
-  if (style == SE_MEDIA_FIREBASE) {
+  if (m->mpu_tag.len) {
+    se_multipart_headers(c, m);
+  } else if (style == SE_MEDIA_FIREBASE) {
     femu_slice_t md5 = femu_slice_from_cstr("");
     femu_sbuf_t hex;
     femu_sbuf_init(&hex, c->arena, 40U);
@@ -5611,9 +5635,10 @@ static void se_production_media_headers(se_ctx_t *c, const se_obj_meta_t *m, se_
   se_hdr_out(c, "x-goog-stored-content-encoding",
              m->content_encoding.len > 0U ? m->content_encoding : femu_slice_from_cstr("identity"));
   se_hdr_out(c, "x-goog-stored-content-length", se_fmt(c, "%" PRIu64, m->size));
-  se_hdr_out(c, "x-goog-hash",
-             se_fmt(c, "crc32c=%.*s%smd5=%.*s", (int)m->crc32c_b64.len, (const char *)m->crc32c_b64.ptr,
-                    style == SE_MEDIA_FIREBASE ? ", " : ",", (int)m->md5_b64.len, (const char *)m->md5_b64.ptr));
+  if (!m->mpu_tag.len)
+    se_hdr_out(c, "x-goog-hash",
+               se_fmt(c, "crc32c=%.*s%smd5=%.*s", (int)m->crc32c_b64.len, (const char *)m->crc32c_b64.ptr,
+                      style == SE_MEDIA_FIREBASE ? ", " : ",", (int)m->md5_b64.len, (const char *)m->md5_b64.ptr));
   if (style == SE_MEDIA_GCS) {
     se_hdr_out(c, "vary", femu_slice_from_cstr("Origin, X-Origin"));
     return;
@@ -5634,7 +5659,7 @@ static bool se_firebase_range_not_satisfiable(se_ctx_t *c, const se_obj_meta_t *
   *c->hdr_cnt = 0U;
   se_hdr_out(c, "accept-ranges", femu_slice_from_cstr("bytes"));
   se_hdr_out(c, "x-goog-generation", se_fmt(c, "%" PRIu64, m->generation));
-  se_hdr_out(c, "x-goog-storage-class", femu_slice_from_cstr("STANDARD"));
+  se_hdr_out(c, "x-goog-storage-class", se_storage_class(m));
   se_production_media_headers(c, m, SE_MEDIA_FIREBASE);
   femu_sbuf_t b;
   femu_slice_t asked = trim_ascii_ws(range_hdr), out;
@@ -5683,29 +5708,25 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
   se_hdr_out(c, "accept-ranges", femu_slice_from_cstr("bytes"));
   se_hdr_out(c, "content-disposition", disposition);
   se_hdr_out(c, "content-encoding", m->content_encoding);
-  se_hdr_out(c, "etag", se_etag(c->arena, m));
+  if (!m->mpu_tag.len) se_hdr_out(c, "etag", se_etag(c->arena, m));
   se_hdr_out(c, "cache-control", m->cache_control);
   se_hdr_out(c, "x-goog-generation", se_fmt(c, "%" PRIu64, m->generation));
   se_hdr_out(c, "x-goog-metadatageneration", se_fmt(c, "%" PRIu64, m->metageneration));
-  se_hdr_out(c, "x-goog-storage-class", femu_slice_from_cstr("STANDARD"));
-  se_hdr_out(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s,md5=%.*s", (int)m->crc32c_b64.len,
-                                      (const char *)m->crc32c_b64.ptr, (int)m->md5_b64.len,
-                                      (const char *)m->md5_b64.ptr));
+  se_hdr_out(c, "x-goog-storage-class", se_storage_class(m));
+  if (!m->mpu_tag.len)
+    se_hdr_out(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s,md5=%.*s", (int)m->crc32c_b64.len,
+                                        (const char *)m->crc32c_b64.ptr, (int)m->md5_b64.len,
+                                        (const char *)m->md5_b64.ptr));
   const char *ct = (const char *)se_fmt(c, "%.*s", (int)m->content_type.len, (const char *)m->content_type.ptr).ptr;
   if (ct == NULL || ct[0] == '\0' || !se_header_safe(m->content_type)) ct = "application/octet-stream";
   if (style != SE_MEDIA_EMULATOR) se_production_media_headers(c, m, style);
-  if (m->mpu_tag.len) {
-    se_drop_header(c, "etag");
-    se_drop_header(c, "x-goog-hash");
-    se_hdr_out(c, "etag", m->mpu_tag);
-    se_hdr_out(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s", (int)m->crc32c_b64.len, m->crc32c_b64.ptr));
-    if (style == SE_MEDIA_EMULATOR) {
-      for (size_t i = 0; i < m->custom_count; i++) {
-        femu_slice_t key = m->custom[i].key;
-        if (se_header_safe(key) && se_header_safe(m->custom[i].val)) {
-          const char *header = (const char *)se_fmt(c, "x-goog-meta-%.*s", (int)key.len, key.ptr).ptr;
-          if (header != NULL) se_hdr_out(c, header, m->custom[i].val);
-        }
+  else if (m->mpu_tag.len) {
+    se_multipart_headers(c, m);
+    for (size_t i = 0; i < m->custom_count; i++) {
+      femu_slice_t key = m->custom[i].key;
+      if (se_header_safe(key) && se_header_safe(m->custom[i].val)) {
+        const char *header = (const char *)se_fmt(c, "x-goog-meta-%.*s", (int)key.len, key.ptr).ptr;
+        if (header != NULL) se_hdr_out(c, header, m->custom[i].val);
       }
     }
   }
@@ -8421,7 +8442,7 @@ static const char *const k_se_forwarded[] = {
     "x-goog-upload-header-content-length", "x-upload-content-type", "x-upload-content-length",
     "origin",              "sec-fetch-site",         "sec-fetch-mode",
     "sec-fetch-dest",      "referer",                "cookie",
-    "x-goog-api-client", "x-goog-content-sha256"};
+    "x-goog-api-client", "x-goog-content-sha256", "x-goog-storage-class"};
 
 /* `StorageRequest::header`: a forwarded header's value; a repeated one reads as empty. A value that is not text is
  * absent, except `Authorization` and the browser metadata, which are kept as they are. */

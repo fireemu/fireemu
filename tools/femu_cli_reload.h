@@ -5,6 +5,12 @@
 #include <stdint.h>
 #include "pal.h"
 
+static inline bool femu_reload_stable(bool same_time, bool same_length, bool same_digest)
+  _ensures(return == (same_time && same_length && same_digest))
+{
+  return same_time && same_length && same_digest;
+}
+
 static inline bool femu_reload_warn(bool failed, bool same_reason)
   _ensures(return == (failed && !same_reason))
 {

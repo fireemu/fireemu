@@ -1,5 +1,51 @@
 #include <errno.h>
 #include "femu_cli_reload.h"
+#include "femu_serde_json.h"
+
+/* Prepare the complete text catalog before touching the admin state. The publication below
+ * cannot fail and runs between requests. Other databases retain their own generation arenas. */
+static bool up_configure_indexes(femu_services_t *svc, up_owned_t *owner, size_t slot, const char *database,
+                                 femu_slice_t source, const char *path, char *reason, size_t cap) {
+  femu_slice_t db = femu_slice_from_cstr(database);
+  if (!svc->profile.firestore_enterprise)
+    return femu_fs_admin_configure_indexes(svc, db, source, path, reason, cap);
+  up_text_file_t next = {0};
+  char diagnostic[128];
+  const char *why = "out of memory";
+  if (femu_arena_init(&next.arena, 65536U))
+    why = femu_config_file_text_indexes(source, svc->project_id, database, svc->profile.production_exact,
+                                        &next.arena, &next.entries, diagnostic);
+  const femu_json_val_t *parts[FEMU_FIREBASE_JSON_MAX_DATABASES + 2U] = {owner->text_indexes};
+  size_t count = owner->text_indexes ? owner->text_indexes->u.array_val.count : 0;
+  for (size_t i = 0; i <= FEMU_FIREBASE_JSON_MAX_DATABASES; ++i) {
+    parts[i + 1U] = i == slot ? &next.entries : &owner->text_files[i].entries;
+    count += parts[i + 1U]->u.array_val.count;
+  }
+  femu_json_val_t *items = !why && count ? femu_arena_calloc(&next.arena, count, sizeof(*items)) : NULL;
+  if (!why && count && !items) why = "out of memory";
+  if (why) {
+    if (why == diagnostic) snprintf(reason, cap, "%s", why);
+    else snprintf(reason, cap, "%s: %s", path, why);
+    femu_arena_destroy(&next.arena);
+    return false;
+  }
+  size_t offset = 0;
+  for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) {
+    if (!parts[i] || !parts[i]->u.array_val.count) continue;
+    memcpy(items + offset, parts[i]->u.array_val.items, parts[i]->u.array_val.count * sizeof(*items));
+    offset += parts[i]->u.array_val.count;
+  }
+  if (!femu_fs_admin_configure_indexes(svc, db, source, path, reason, cap)) {
+    femu_arena_destroy(&next.arena);
+    return false;
+  }
+  femu_arena_destroy(&owner->text_files[slot].arena);
+  owner->text_files[slot] = next;
+  owner->catalog = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {items, count}};
+  svc->fs_text_indexes = &owner->catalog;
+  return true;
+}
+
 /* Poll only on the outer event loop, between requests. Each source retains its own retry history. */
 typedef enum { WATCH_FIRESTORE, WATCH_STORAGE, WATCH_INDEX } watch_kind_t;
 typedef struct {
@@ -7,6 +53,12 @@ typedef struct {
   const char *database;
   femu_cel_ruleset_t **target;
   watch_kind_t kind;
+  up_owned_t *owner;
+  size_t slot;
+  bool confirming;
+  struct timespec candidate_time;
+  off_t candidate_length;
+  uint8_t candidate_digest[32];
   uint8_t digest[32];
   uint8_t last_reason[32];
   int last_error;
@@ -16,14 +68,21 @@ typedef struct {
 
 static bool up_apply_watch(femu_server_t *srv, up_watch_t *watch, femu_slice_t source, char reason[640]) {
   femu_services_t *svc = &srv->services;
-  if (watch->kind == WATCH_INDEX)
-    return femu_fs_admin_configure_indexes(svc, femu_slice_from_cstr(watch->database), source,
-                                            watch->path, reason, 640U);
-  if (!source.len) return false;
+  if (watch->kind == WATCH_INDEX) {
+    char detail[FEMU_SERDE_MESSAGE_SIZE];
+    if (!femu_serde_json_check(source, detail)) {
+      snprintf(reason, 640U, "%s: %s", watch->path, detail);
+      return false;
+    }
+    return up_configure_indexes(svc, watch->owner, watch->slot, watch->database, source, watch->path, reason, 640U);
+  }
   uint32_t line = 0, column = 0;
   bool production = svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION;
   femu_cel_err_t status;
-  if (watch->target) {
+  if (!source.len) {
+    /* The setters interpret an empty slice as clearing rules. A watched file must compile. */
+    status = FEMU_CEL_ERR_SYNTAX;
+  } else if (watch->target) {
     femu_cel_ruleset_t *next = NULL;
     status = femu_cel_compile_lone(source, production, &next, &line, &column);
     if (status == FEMU_CEL_OK) {
@@ -38,19 +97,34 @@ static bool up_apply_watch(femu_server_t *srv, up_watch_t *watch, femu_slice_t s
     status = femu_services_set_database_rules(svc, femu_slice_from_cstr(watch->database), source, &line, &column);
   }
   if (status == FEMU_CEL_OK) return true;
-  /* Obtain parser context only on failure. Never print source-derived messages. */
+  /* Obtain parser context only on failure. Use the same bounded diagnostic as the Rules compiler. */
   femu_cel_report_t report = {0};
   femu_cel_ruleset_t *unused = NULL;
   if (status != FEMU_CEL_ERR_OOM) {
     (void)femu_cel_compile_report(source, production, &unused, &report);
     femu_cel_destroy(unused);
   }
-  snprintf(reason, 640U, "%d:%u:%u:%s", (int)status, (unsigned)line, (unsigned)column, report.message);
+  if (!femu_cel_render_report(&report, false, reason, 640U))
+    snprintf(reason, 640U, "%u:%u: cannot compile rules", (unsigned)line, (unsigned)column);
   return false;
+}
+
+static uint64_t up_now_ms(void) {
+  return monotonic_ns() / 1000000U;
+}
+
+/* Diagnostics may contain user-supplied tokens and paths. Keep each warning on one line. */
+static void up_warn_text(const char *text) {
+  for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+    if (*p < 32U || *p == 127U) fprintf(stderr, "\\x%02x", (unsigned)*p);
+    else fputc(*p, stderr);
+  }
 }
 
 static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
   if (!watch->path || !*watch->path || now < watch->next_ms) return;
+  bool confirming = watch->confirming;
+  watch->confirming = false;
   struct stat info;
   int failure = 0;
   char reason[640] = {0};
@@ -61,32 +135,59 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
     errno = 0;
     text = read_appcheck_config(watch->path);
     if (!text) failure = errno ? errno : EINVAL;
+    else if (stat(watch->path, &info)) failure = errno;
   }
-  if (text) {
+  if (!failure) {
     femu_slice_t source = femu_slice_from_cstr(text);
     uint8_t digest[32];
     femu_sha256(source, digest);
-    if (memcmp(watch->digest, digest, sizeof digest)) {
-      if (up_apply_watch(srv, watch, source, reason)) {
-        memcpy(watch->digest, digest, sizeof digest);
-      } else failure = -1;
+#if defined(__APPLE__)
+    struct timespec modified = info.st_mtimespec;
+#else
+    struct timespec modified = info.st_mtim;
+#endif
+    if (!confirming) {
+      watch->candidate_time = modified;
+      watch->candidate_length = info.st_size;
+      memcpy(watch->candidate_digest, digest, sizeof digest);
+      watch->confirming = true;
+      watch->next_ms = up_now_ms() + 250U;
+      free(text);
+      return;
     }
-    free(text);
+    bool same_time = watch->candidate_time.tv_sec == modified.tv_sec && watch->candidate_time.tv_nsec == modified.tv_nsec;
+    if (!femu_reload_stable(same_time, watch->candidate_length == info.st_size,
+                            !memcmp(watch->candidate_digest, digest, sizeof digest))) {
+      watch->next_ms = up_now_ms() + watch->delay_ms;
+      free(text);
+      return;
+    }
+    if (memcmp(watch->digest, digest, sizeof digest)) {
+      if (up_apply_watch(srv, watch, source, reason)) memcpy(watch->digest, digest, sizeof digest);
+      else failure = -1;
+    }
   }
+  free(text);
   uint8_t signature[32] = {0};
   if (failure < 0) femu_sha256(femu_slice_from_cstr(reason), signature);
   bool same = failure == watch->last_error && !memcmp(signature, watch->last_reason, sizeof signature);
   if (femu_reload_warn(failure != 0, same)) {
     const char *label = watch->kind == WATCH_STORAGE ? "Storage rules" :
                         watch->kind == WATCH_INDEX ? "Firestore index" : "Firestore rules";
-    if (failure < 0) fprintf(stderr, "warning: %s reload failed; keeping the last-known-good %s\n",
-                             label, watch->kind == WATCH_INDEX ? "indexes" : "rules");
-    else fprintf(stderr, "warning: %s reload scan failed: %s\n", label, strerror(failure));
+    if (confirming) fprintf(stderr, "warning: %s reload failed; keeping the last-known-good %s: ",
+                            label, watch->kind == WATCH_INDEX ? "indexes" : "rules");
+    else fprintf(stderr, "warning: %s reload scan failed: ", label);
+    if (failure < 0) up_warn_text(reason);
+    else {
+      up_warn_text(watch->path);
+      fprintf(stderr, ": %s (os error %d)", strerror(failure), failure);
+    }
+    fputc('\n', stderr);
   }
   watch->delay_ms = femu_reload_delay(watch->delay_ms, failure && watch->last_error);
   memcpy(watch->last_reason, signature, sizeof signature);
   watch->last_error = failure;
-  watch->next_ms = now + watch->delay_ms;
+  watch->next_ms = up_now_ms() + watch->delay_ms;
 }
 
 static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, up_owned_t *owned) {
@@ -94,12 +195,13 @@ static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, u
   size_t count = 0;
   const femu_firebase_json_t *fb = &owned->firebase_json;
   if (!cfg->firestore_disabled) {
+    size_t default_slot = FEMU_FIREBASE_JSON_MAX_DATABASES;
     const uint8_t *index_digest = owned->config_index_digest;
     const char *rules = owned->config.rules_source;
     for (size_t i = 0; i < fb->database_count; ++i) {
       const femu_firebase_json_database_t *db = &fb->databases[i];
       if (strcmp(db->database, "(default)") == 0) {
-        if (*db->indexes) index_digest = owned->index_digest[i];
+        if (*db->indexes) { default_slot = i; index_digest = owned->index_digest[i]; }
         if (*db->rules) rules = db->rules;
         continue;
       }
@@ -108,7 +210,7 @@ static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, u
         memcpy(files[count++].digest, owned->database_digest[i], 32U);
       }
       if (*db->indexes) {
-        files[count] = (up_watch_t){.path = db->indexes, .database = db->database, .kind = WATCH_INDEX};
+        files[count] = (up_watch_t){.path = db->indexes, .database = db->database, .kind = WATCH_INDEX, .owner = owned, .slot = i};
         memcpy(files[count++].digest, owned->index_digest[i], 32U);
       }
     }
@@ -117,7 +219,7 @@ static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, u
       femu_sha256(cfg->firestore_rules, files[count++].digest);
     }
     if (srv->firestore_index_file) {
-      files[count] = (up_watch_t){.path = srv->firestore_index_file, .database = "(default)", .kind = WATCH_INDEX};
+      files[count] = (up_watch_t){.path = srv->firestore_index_file, .database = "(default)", .kind = WATCH_INDEX, .owner = owned, .slot = default_slot};
       memcpy(files[count++].digest, index_digest, 32U);
     }
   }
@@ -132,12 +234,22 @@ static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, u
     femu_sha256(cfg->storage_rules, files[count++].digest);
   }
   if (count) {
-    uint64_t first = monotonic_ns() / 1000000U + femu_reload_delay(0U, false);
-    for (size_t i = 0; i < count; ++i) files[i].next_ms = first;
+    uint64_t first = up_now_ms() + femu_reload_delay(0U, false);
+    for (size_t i = 0; i < count; ++i) {
+      files[i].delay_ms = femu_reload_delay(0U, false);
+      files[i].next_ms = first;
+    }
+    int timeout;
     do {
-      uint64_t now = monotonic_ns() / 1000000U;
-      for (size_t i = 0; i < count; ++i) up_poll_watch(srv, &files[i], now);
-    } while (femu_server_step(srv, 100));
+      uint64_t now = up_now_ms(), deadline = now + 100U;
+      for (size_t i = 0; i < count; ++i) {
+        up_poll_watch(srv, &files[i], now);
+        /* A watch without a path never advances next_ms; skipping it keeps the loop from spinning. */
+        if (files[i].path && *files[i].path && files[i].next_ms < deadline) deadline = files[i].next_ms;
+      }
+      now = up_now_ms();
+      timeout = deadline > now ? (int)(deadline - now) : 0;
+    } while (femu_server_step(srv, timeout));
   }
   /* Capture the terminating signal and the same exit status as an unwatched server. */
   return femu_server_run(srv);

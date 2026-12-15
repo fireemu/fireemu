@@ -510,7 +510,7 @@ static ssize_t socket_send_nosigpipe(int fd, const uint8_t *buf, size_t len) {
 
 static void flush_all_waiting_h2_streams(femu_server_t *srv, femu_conn_t *c);
 
-static void flush_pending_output(femu_server_t *srv, femu_conn_t *c) {
+static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume_pipeline) {
   for (;;) {
     while (c->wpos < c->wlen) {
       ssize_t w = socket_send_nosigpipe(c->fd, c->wbuf + c->wpos, c->wlen - c->wpos);
@@ -544,7 +544,7 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c) {
       if (!c->hosting_remaining) femu_fd_close_safe(&c->hosting_fd);
       continue;
     }
-    if (c->close_after_write || (c->peer_eof && !c->deferred_control && !c->paused_fn_proxy && !c->paused_await_idle)) {
+    if (c->close_after_write || (c->peer_eof && !resume_pipeline && !c->deferred_control && !c->paused_fn_proxy && !c->paused_await_idle)) {
       conn_close(srv, c);
       return;
     }
@@ -565,11 +565,16 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c) {
 static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c);
 
 static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
-  bool streaming = c->hosting_remaining != 0 || c->pending_rest_tx != 0U;
-  flush_pending_output(srv, c);
-  /* A pipelined request may already be in memory when the last file chunk is queued. */
-  if (streaming && c->active && !c->hosting_remaining && !c->pending_rest_tx && !c->close_after_write && c->rlen)
+  /* EOF ends input, but a file or transaction response can still block dispatch of buffered requests.
+   * After each barrier, drain once before honoring EOF. An incomplete tail cannot create a new barrier. */
+  for (;;) {
+    bool resume = (c->hosting_remaining || c->pending_rest_tx) && c->rlen && !c->paused_reentrant;
+    flush_pending_output(srv, c, resume);
+    if (!resume || !c->active || c->hosting_remaining || c->pending_rest_tx || c->close_after_write) return;
+    uint64_t generation = c->gen;
     drain_http1_buffer(srv, c);
+    if (!c->active || c->gen != generation) return;
+  }
 }
 
 bool femu_server_queue_conn(femu_server_t *srv, femu_conn_t *c, const uint8_t *bytes, size_t len) {
@@ -5673,6 +5678,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                                      &srv->bound_http_port, femu_tcp_listen_loopback, femu_fd_close_safe);
   if (srv->control_listen_fd < 0 ||
       !femu_event_loop_add(&srv->loop, srv->control_listen_fd, FEMU_EV_READ, TAG_LISTEN_CONTROL)) {
+    if (srv->control_listen_fd < 0) fprintf(stderr, "femu_server_init: control listener: %s\n", strerror(errno));
     femu_server_destroy(srv);
     return false;
   }
@@ -5701,6 +5707,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   if (!cfg->auth_disabled && (cfg->functions_selected || (cfg->functions_dir && *cfg->functions_dir)) &&
       srv->services.profile.kind == FEMU_PROFILE_STRICT && srv->services.profile.functions_auth_blocking_token_production &&
       !server_blocking_key(srv, cfg->has_functions_seed ? cfg->functions_seed : 42U)) {
+    fprintf(stderr, "femu_server_init: cannot prepare blocking key\n");
     femu_server_destroy(srv);
     return false;
   }
@@ -5710,6 +5717,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     if (srv->functions_listen_fd < 0 ||
         !femu_event_loop_add(
             &srv->loop, srv->functions_listen_fd, FEMU_EV_READ, TAG_LISTEN_FUNCTIONS)) {
+      if (srv->functions_listen_fd < 0) fprintf(stderr, "femu_server_init: Functions listener: %s\n", strerror(errno));
       femu_server_destroy(srv);
       return false;
     }

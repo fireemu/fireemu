@@ -421,6 +421,67 @@ static const char *text_definition(const femu_json_val_t *entry, femu_arena_t *a
 }
 #undef TEXT_ARGS
 
+/* Convert the search fields of an ordinary indexFile into READY definitions. Keep all zero-copy
+ * JSON slices in the generation arena so the caller can release its file buffer immediately. */
+const char *femu_config_file_text_indexes(femu_slice_t source, femu_slice_t project, const char *database,
+                                          bool exact, femu_arena_t *arena, femu_json_val_t *out, char diagnostic[128]) {
+  if (!source.len) return "the file does not parse as JSON"; /* empty file: no zero-byte copy */
+  uint8_t *bytes = femu_arena_alloc(arena, source.len);
+  if (!bytes) return "out of memory";
+  memcpy(bytes, source.ptr, source.len);
+  femu_json_val_t root;
+  if (femu_json_parse(femu_slice_from_bytes(bytes, source.len), arena, &root) != FEMU_JSON_OK)
+    return "the file does not parse as JSON";
+  const femu_json_val_t *list = member(&root, "indexes");
+  size_t n = list && list->kind == FEMU_JSON_ARRAY ? list->u.array_val.count : 0;
+  if (n > 200) return "indexes exceeds the 200 configuration limit for the supported billing-disabled plan";
+  femu_json_val_t *items = femu_arena_calloc(arena, n, sizeof(*items));
+  if (n && !items) return "out of memory";
+  *out = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {items, 0}};
+  for (size_t i = 0; i < n; ++i) {
+    const femu_json_val_t *index = &list->u.array_val.items[i], *fields = member(index, "fields");
+    if (!fields || fields->kind != FEMU_JSON_ARRAY) continue;
+    size_t count = fields->u.array_val.count;
+    femu_json_val_t *selected = femu_arena_calloc(arena, count, sizeof(*selected));
+    if (count && !selected) return "out of memory";
+    size_t used = 0;
+    for (size_t j = 0; j < count; ++j) {
+      const femu_json_val_t *f = &fields->u.array_val.items[j], *spec = member(member(f, "searchConfig"), "textSpec");
+      if (spec && spec->kind == FEMU_JSON_OBJECT) selected[used++] = *f;
+    }
+    if (!used) continue;
+    const femu_json_val_t *group = member(index, "collectionGroup");
+    if (!group || group->kind != FEMU_JSON_STRING || !group->u.str_val.len) group = member(index, "collectionId");
+    if (!group || group->kind != FEMU_JSON_STRING || !group->u.str_val.len) return "missing collectionGroup";
+    const char *problem = femu_fs_identifier_problem(group->u.str_val, diagnostic);
+    if (problem) return problem;
+    size_t cap = project.len + strlen(database) + group->u.str_val.len + 80U;
+    char *path = femu_arena_alloc(arena, cap);
+    femu_json_val_t *name = femu_arena_alloc(arena, sizeof(*name)), *array = femu_arena_alloc(arena, sizeof(*array));
+    femu_json_member_t *members = femu_arena_calloc(arena, 5, sizeof(*members));
+    if (!path || !name || !array || !members) return "out of memory";
+    int len = snprintf(path, cap, "projects/%.*s/databases/%s/collectionGroups/%.*s/indexes/file-text-%zu",
+                       (int)project.len, (const char *)project.ptr, database,
+                       (int)group->u.str_val.len, (const char *)group->u.str_val.ptr, i);
+    if (len < 0 || (size_t)len >= cap) return "invalid index.name";
+    *name = (femu_json_val_t){.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr(path)};
+    *array = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {selected, used}};
+    static const char *const keys[] = {"apiScope", "fields", "name", "queryScope", "searchIndexOptions"};
+    const femu_json_val_t *values[] = {member(index, keys[0]), array, name, member(index, keys[3]), member(index, keys[4])};
+    size_t m = 0;
+    for (size_t j = 0; j < COUNT_OF(keys); ++j)
+      if (values[j] && values[j]->kind != FEMU_JSON_NULL)
+        members[m++] = (femu_json_member_t){femu_slice_from_cstr(keys[j]), values[j]};
+    femu_json_val_t entry = {.kind = FEMU_JSON_OBJECT, .u.object_val = {members, m}};
+    text_identity_t identity;
+    const char *why = text_definition(&entry, arena, &identity);
+    if (arena->allocation_failed) return "out of memory";
+    if (why && exact) return why;
+    if (!why) items[out->u.array_val.count++] = entry;
+  }
+  return NULL;
+}
+
 const char *femu_config_text_indexes(femu_slice_t json, femu_arena_t *arena, const femu_json_val_t **out) {
   femu_json_val_t root;
   *out = NULL;

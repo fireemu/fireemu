@@ -9,6 +9,7 @@ import random
 import re
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 from urllib.parse import quote, urlsplit
 
 from functions_outbox_records import ROOT, SESSION, wait_for
@@ -388,6 +389,30 @@ def exercise(descriptor, events, profile, rows, retries, reference):
             check_pair(removed, DELETE, new, "new")
         old["downloadTokens"], new["downloadTokens"] = "old", "new"
         outcomes.append((old, new, created, replaced, removed))
+    if profile == "emulator" and not reference:
+        # Rust does not implement XML multipart uploads. Check both native SDK generations after the paired cases.
+        path = f"/{BUCKET}/xml-parts"
+        status, _, raw = request(host, "POST", path + "?uploads", headers={"x-goog-storage-class": "COLDLINE"})
+        if status != 200:
+            raise AssertionError(("initiate", status))
+        uid = ET.fromstring(raw).findtext("{*}UploadId")
+        target = path + "?uploadId=" + quote(uid, safe="")
+        status, headers, _ = request(host, "PUT", target + "&partNumber=1", b"part")
+        if status != 200:
+            raise AssertionError(("part", status))
+        body = f'<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{headers["etag"]}</ETag></Part></CompleteMultipartUpload>'
+        status, completed, _ = request(host, "POST", target, body.encode())
+        if status != 200:
+            raise AssertionError(("complete", status))
+        events_seen = drain()
+        if tuple(event["type"] for event in events_seen) != FINAL:
+            raise AssertionError("missing multipart finalize callbacks")
+        for event in events_seen:
+            data = event["data"]
+            if data["name"] != "xml-parts" or "md5Hash" in data or "crc32c=" + data["crc32c"] != completed["x-goog-hash"]:
+                raise AssertionError("incorrect multipart finalize checksum")
+            if data["storageClass"] != "COLDLINE":
+                raise AssertionError("incorrect multipart finalize storage class")
     minted["downloadTokens"] = "minted"
     return (minted, first, update, attempts, puts), samples, outcomes
 
