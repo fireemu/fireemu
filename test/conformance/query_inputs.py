@@ -88,6 +88,102 @@ def rows(seed, rounds):
         yield ["json5", text, None, None]
 
 
+
+def rule_case(rng, auth, action, kind):
+    claims = None
+    if auth != "guest":
+        provider = "anonymous" if auth == "anonymous" else "password"
+        claims = {"uid": rng.choice(["alice", "bob"]), "provider": provider,
+                  "token": {"admin": rng.choice([True, False]), "firebase": {"sign_in_provider": provider}}}
+
+    def tree(value):
+        return {"users": {} if value is None else {"alice": value}, "enabled": enabled}
+
+    enabled = rng.choice([True, False])
+    number = rng.randrange(-1000, 1000)
+    string = rng.choice(["Alice", "bob", "A1", "字", ""])
+    old = {"number": number, "string": string, "absent": None}[kind]
+    new = rng.choice([string, number + 1, None, {"score": number}])
+    atoms = ["auth == null", "auth != null && auth.uid == $uid", "auth != null && auth.token.admin == true",
+             "auth != null && auth.token.firebase.sign_in_provider == 'anonymous'",
+             "root.child('enabled').val() == true", "data.exists()", "data.isNumber() && data.val() + 1 > 0",
+             "data.isString() && data.val().toLowerCase().beginsWith('a')",
+             "data.isString() && data.val().matches(/^[a-z]+$/i)"]
+    if action == "read":
+        atoms += ["query.orderByChild == 'score'", "query.limitToFirst != null && query.limitToFirst <= 5",
+                  "query.orderByKey == true"]
+    else:
+        atoms += ["newData.hasChild('score')", "newData.isNumber() && newData.val() > data.val()",
+                  "newData.isString() && newData.val().matches(/^A/)"]
+    expr = f"({rng.choice(atoms)}) {rng.choice(['&&', '||'])} ({rng.choice(atoms)})"
+    level = {"." + action: expr}
+    if action == "validate":
+        level[".write"] = True
+    if rng.choice([True, False]):
+        level[".indexOn"] = rng.choice(["score", ["score", "name"]])
+    rules = {"rules": {"users": {"$uid": level}}}
+    return ["rules", json.dumps(rules), [claims, tree(old), tree(new), rng.randrange(100), rng.randrange(12)], action]
+
+
+def wide_rows(seed=794, rounds=20000):
+    rng = random.Random(seed)
+    values = VALUES + [{"integerValue": str(2**63 - 1)}, {"integerValue": "1"},
+                       {"doubleValue": "Infinity"}, {"doubleValue": "-Infinity"},
+                       array(VALUES[:4]), array(VALUES[4:])]
+    docs = []
+    for i, v in enumerate(values):
+        for prefix in ("", "parents/p/"):
+            docs.append({"name": f"{ROOT}/{prefix}wide/d{i:02}", "fields": {
+                "v": v, "tag": {"integerValue": str(i % 3)}}})
+    yield ["seed", docs]
+    with open("verification/pict/query-wide.tsv") as table:
+        cases = list(csv.reader(table, delimiter="\t"))[1:]
+    axes = [sorted(set(a)) for a in zip(*cases)]
+    for i in range(rounds + len(cases)):
+        case = cases[i] if i < len(cases) else [rng.choice(axis) for axis in axes]
+        auth, action, kind, op, size, order, cursor, scope, limit = case
+        yield rule_case(rng, auth, action, kind)
+        q = {"from": [{"collectionId": "wide", "allDescendants": scope == "group"}]}
+        if op in ("IN", "NOT_IN", "ARRAY_CONTAINS_ANY"):
+            q["where"] = field(op, array(rng.choices(VALUES, k=int(size))))
+        elif op in ("range", "composite"):
+            f = field(rng.choice(["GREATER_THAN", "LESS_THAN_OR_EQUAL"]), rng.choice(VALUES))
+            if op == "composite":
+                tag = field("EQUAL", {"integerValue": str(rng.randrange(3))})
+                tag["fieldFilter"]["field"]["fieldPath"] = "tag"
+                f = {"compositeFilter": {"op": "AND", "filters": [tag, f]}}
+            q["where"] = f
+        if limit != "all":
+            q["limit"] = int(limit)
+        if order != "implicit":
+            q["orderBy"] = [{"field": {"fieldPath": "v"}, "direction": order.upper() + "ENDING"}]
+        if cursor != "none":
+            value = rng.choice(VALUES)
+            if order == "implicit" and op not in ("range", "composite", "NOT_IN"):
+                value = {"referenceValue": rng.choice(docs)["name"]}
+            q["startAt" if cursor == "start" else "endAt"] = {
+                "values": [value], "before": rng.choice([True, False])}
+        yield ["wide", q]
+        yield ["strict", q]
+    for v in (values[12:14], values[14:15], values[15:16], values[14:16], VALUES[:2], VALUES[4:7]):
+        yield ["wide", {"from": [{"collectionId": "wide"}], "where": field("IN", array(v))}]
+    for value, pattern in [("aZ", "/^Az$/i"), ("Az", "/^aZ$/i"), ("a", "/^[A-Z]$/i"),
+                           ("4", "/^[0-9]$/i"), ("a", "/^[a-a]$/i"), ("Z", "/^[^a]$/i"),
+                           ("|", "/^(|)$/"), ("a", "/^(a|b)$/"), ("Alice", "/^A/"), ("bob", "/^[a-z]+$/i"), ("K", "/k/i"),
+                           ("ſ", "/[a-z]/i"), ("a\nb", "/a.b/"), ("😀", "/^..$/"),
+                           ("xyz", "/y/"), ("42", r"/^\d+$/"), ("A", r"/\W/")]:
+        for prefix in ("", "!"):
+            expr = f"{prefix}data.val().matches({pattern})"
+            rules = {"rules": {"users": {"$uid": {".read": expr}}}}
+            tree = {"users": {"alice": value}}
+            yield ["rules", json.dumps(rules), [None, tree, tree, 0, 0], "read"]
+    for n in [2**53-1, 2**53, 2**53+1, 2**63-1, 2**63, 2**64-1]:
+        for literal in [str(n), hex(n), str(n) + ".25"]:
+            yield ["payload", "{n:" + literal + "}", None, None]
+    for s in [r"'\x41\xFF'", r"'\v'", r"'\0'", r"'\q'", r"'\01'", r"'\x4'", r"'a\nb'", r"'\u0041'", r"'it\'s'", r"'\\'", "'字'", "'a\\\nb'"]:
+        yield ["payload", "{a:0,a:" + s + "}", None, None]
+
+
 if __name__ == "__main__":
     for row in rows(int(sys.argv[1]), int(sys.argv[2])):
         print(json.dumps(row, separators=(",", ":")))

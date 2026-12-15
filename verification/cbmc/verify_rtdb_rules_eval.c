@@ -157,7 +157,13 @@ static femu_rtdb_path_t path_of(uint16_t depth) {
   return path;
 }
 
+extern uint16_t nondet_unit(void);
+
 void proof_rtdb_rules_eval_read(void) {
+  uint16_t unit = nondet_unit();
+  uint32_t scalar = femu_rtdb_regex_unit(unit);
+  assert(scalar <= 0x10ffffU && (scalar < 0xd800U || scalar > 0xdfffU));
+  assert((scalar < 0xf0000U ? scalar : scalar - 0xf0000U + 0xd800U) == unit);
   make_rules();
   uint16_t depth = nondet_bool() ? 2U : (nondet_bool() ? 1U : 0U);
   femu_rtdb_path_t path = path_of(depth);

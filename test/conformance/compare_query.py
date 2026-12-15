@@ -11,7 +11,7 @@ import tarfile
 import urllib.request
 import zoneinfo
 
-from query_inputs import ROOT, rows
+from query_inputs import ROOT, rows, wide_rows
 
 DATA = Path("build/query-data")
 PIN = "ceb24d4080137d70833f86c25659c1331b80a387"
@@ -98,25 +98,51 @@ def firestore(inputs):
     def add(action, body):
         requests.append(f"POST\t/v1/{ROOT}:{action}\t{json.dumps(body).encode().hex()}")
 
-    add("commit", {"writes": [{"update": doc} for doc in inputs[0][1]]})
-    for _, query in inputs[1:]:
-        add("runQuery", {"structuredQuery": query})
+    for mode, value in inputs:
+        if mode == "seed":
+            add("commit", {"writes": [{"update": doc} for doc in value]})
+            continue
+        add("runQuery", {"structuredQuery": value})
+        ops = [{"alias": "n", "count": {}}]
+        if mode == "wide":
+            ops.extend({"alias": op + "V", op: {"field": {"fieldPath": "v"}}} for op in ("sum", "avg"))
         add("runAggregationQuery", {"structuredAggregationQuery": {
-            "structuredQuery": query, "aggregations": [{"alias": "n", "count": {}}]}})
-    responses = []
-    for i, line in enumerate(batch(["build/femu_cli", "diff-m5"], requests)):
+            "structuredQuery": value, "aggregations": ops}})
+
+    def parse(line):
         status, body = line.split("\t")
-        if status != "200":
-            raise RuntimeError(f"request {i}: HTTP {status}")
-        responses.append(json.loads(bytes.fromhex(body)))
-    if len(responses[0]["writeResults"]) != len(inputs[0][1]):
-        raise RuntimeError("incomplete seed commit")
-    yield True
-    for items, agg in zip(responses[1::2], responses[2::2]):
-        if len(agg) != 1 or not items:
-            raise RuntimeError("unexpected query response count")
-        names = [item["document"]["name"] for item in items if "document" in item]
-        yield [names, int(agg[0]["result"]["aggregateFields"]["n"]["integerValue"])]
+        result = json.loads(bytes.fromhex(body))
+        if status == "200":
+            return result
+        if isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        if status == "400" and result["error"]["status"] == "INVALID_ARGUMENT":
+            return "INVALID_ARGUMENT"
+        raise RuntimeError(f"unexpected HTTP {status}")
+
+    responses = iter(map(parse, batch(["build/femu_cli", "diff-m5"], requests)))
+    for mode, value in inputs:
+        items = next(responses)
+        if mode == "seed":
+            if len(items["writeResults"]) != len(value):
+                raise RuntimeError("incomplete seed commit")
+            yield True
+            continue
+        agg = next(responses)
+        if not items or not agg:
+            raise RuntimeError("empty query response")
+        names = items if isinstance(items, str) else [
+            item["document"]["name"] for item in items if "document" in item]
+        if isinstance(agg, str):
+            yield [names, agg]
+            continue
+        if len(agg) != 1:
+            raise RuntimeError("unexpected aggregation response count")
+        fields = agg[0]["result"]["aggregateFields"]
+        if mode == "wide":
+            yield [names, [fields[k] for k in ("n", "sumV", "avgV")]]
+        else:
+            yield [names, int(fields["n"]["integerValue"])]
 
 
 def calendar(inputs):
@@ -155,12 +181,16 @@ def main():
             for instant in (1798761600, 1814400000):
                 data.append(["extract", name, instant, "hour"])
                 data.append(["trunc", name, instant, "day"])
-    fs = {"seed", "query"}
+    data.extend([["payload", r[1], None, None] for r in data if r[0] == "json5"])
+    if len(sys.argv) <= 2:
+        data.extend(wide_rows())
+    fs = {"seed", "query", "wide"}
     clock = {"extract", "trunc"}
     actual_fs = iter(firestore([r for r in data if r[0] in fs]))
     expected_clock = iter(calendar([r for r in data if r[0] in clock]))
     actual = iter(map(json.loads, batch(["build/conformance/query_driver"],
-                                       [json.dumps(r) for r in data if r[0] not in fs])))
+                                       [json.dumps(["strict", {"structuredQuery": r[1]}, None, None]
+                                                   if r[0] == "strict" else r) for r in data if r[0] not in fs])))
     expected = iter(map(json.loads, batch([sys.argv[1], "query-fuzz"],
                                          [json.dumps(r) for r in data if r[0] not in clock])))
     pins = json.loads(Path(__file__).with_name("query_known_differences.json").read_text())
@@ -175,11 +205,19 @@ def main():
     for i, row in enumerate(data):
         mode = row[0]
         c = next(actual_fs if mode in fs else actual)
+        if mode == "strict" and c != "OK":
+            if isinstance(c, list) and len(c) == 1:
+                c = c[0]
+            c = c["error"]["status"]
         ref = next(expected_clock if mode in clock else expected)
         if i in admin and ref is not admin[i]:
             raise ValueError(f"reference disagrees with Admin SDK case {i}")
         counts[mode] += 1
-        if type(c) != type(ref) or c != ref:
+        # Preserve signed zero and distinguish integral doubles from integers in decoded payloads.
+        mismatch = type(c) != type(ref) or c != ref
+        if mode == "payload":
+            mismatch = json.dumps(c, sort_keys=True) != json.dumps(ref, sort_keys=True)
+        if mismatch:
             payload = json.dumps([row, c, ref], sort_keys=True, separators=(",", ":"))
             key = hashlib.sha256(payload.encode()).hexdigest()
             if remaining.get(key, 0):

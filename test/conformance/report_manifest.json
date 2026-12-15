@@ -370,7 +370,7 @@
         "conformance",
         "conformance-all"
       ],
-      "component": "Firestore queries, RTDB reads, Remote Config and Pipeline",
+      "component": "Firestore queries, indexes and aggregates, RTDB rules, Remote Config and Pipeline",
       "source_dirs": [
         "native/services/",
         "native/rtdb/"
