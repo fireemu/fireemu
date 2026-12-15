@@ -80,6 +80,7 @@ static inline uint8_t femu_config_scheduler_refusal(bool catch_up_ok, bool virtu
 }
 
 #ifndef C2PULSE
+#include "../toml/femu_toml_buffer.h"
 
 #include <errno.h>
 #include <sys/stat.h>
@@ -3472,12 +3473,12 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
     if (ok && text.len > 0U && memchr(text.ptr, '\0', text.len) != NULL) ok = cfg_fail(c, "config holds a NUL byte");
   }
   femu_json_val_t root;
-  femu_json_parse_opts_t opts = {32U, false};
+  femu_json_parse_opts_t opts = {is_toml ? FEMU_JSON_HARD_MAX_DEPTH : 32U, false};
   /* TOML integer tokens are already normalized to decimal. JSON -0 retains its floating-point kind. */
   if (ok && femu_json_parse_preserve_number_kinds_ex(json, arena, opts, &root) != FEMU_JSON_OK) {
     ok = cfg_fail(c, "config does not parse");
   }
-  if (ok && !out && is_toml && !member(&root, "schemaVersion"))
+  if (ok && is_toml && !member(&root, "schemaVersion"))
     ok = cfg_fail(c, "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)");
   if (ok && out != NULL) ok = read_document(c, &root, arena);
   if (ok && inspection_root != NULL) *inspection_root = root;
@@ -3582,7 +3583,51 @@ bool femu_config_inspect_text(const char *path, femu_slice_t input, femu_config_
 }
 
 /* --- TOML configuration policy --- */
-#include "../toml/femu_toml_buffer.h"
+
+/* Choose the first TOML string style that avoids escapes, as toml_writer does. */
+static void toml_path_string(toml_buf_t *out, femu_slice_t key) {
+  bool newline = false, control = false, slash = false;
+  size_t single = 0, dbl = 0, singles = 0, doubles = 0;
+  for (size_t i = 0; i < key.len; i++) {
+    uint8_t c = key.ptr[i];
+    single = c == '\'' ? single + 1U : 0U;
+    dbl = c == '"' ? dbl + 1U : 0U;
+    if (single > singles) singles = single;
+    if (dbl > doubles) doubles = dbl;
+    if (c == '\n') newline = true;
+    else if (c == '\\') slash = true;
+    else if ((c < 32U && c != '\t') || c == 127U) control = true;
+  }
+  bool literal = false, multi = newline;
+  if (!control && (slash || doubles || newline)) {
+    if (!singles && !newline) literal = true;
+    else if (!slash && doubles < 3U) multi = true;
+    else if (singles < 3U) literal = multi = true;
+  }
+  const char *quote = literal ? (multi ? "'''" : "'") : (multi ? "\"\"\"" : "\"");
+  tb_puts(out, quote);
+  if (newline) tb_puts(out, "\n");
+  dbl = 0;
+  for (size_t i = 0; i < key.len; i++) {
+    uint8_t c = key.ptr[i];
+    dbl = c == '"' ? dbl + 1U : 0U;
+    if (literal || c == '\n') tb_put(out, &c, 1U);
+    else if (c == '\\' || dbl > (multi ? 2U : 0U)) {
+      tb_puts(out, "\\");
+      tb_put(out, &c, 1U);
+      dbl = 0;
+    } else if (c == '\b') tb_puts(out, "\\b");
+    else if (c == '\t') tb_puts(out, "\\t");
+    else if (c == '\f') tb_puts(out, "\\f");
+    else if (c == '\r') tb_puts(out, "\\r");
+    else if (c < 32U || c == 127U) {
+      char escape[8];
+      (void)snprintf(escape, sizeof(escape), "\\u%04X", (unsigned)c);
+      tb_puts(out, escape);
+    } else tb_put(out, &c, 1U);
+  }
+  tb_puts(out, quote);
+}
 
 /* Match the reference's stack traversal of sorted tables and arrays. */
 static bool toml_nonfinite_path(const femu_json_val_t *value, toml_buf_t *path) {
@@ -3595,7 +3640,7 @@ static bool toml_nonfinite_path(const femu_json_val_t *value, toml_buf_t *path) 
       bool bare = entry->key.len != 0U;
       for (size_t k = 0; k < entry->key.len && bare; ++k) bare = is_bare_key_char(entry->key.ptr[k]);
       if (bare) tb_put(path, entry->key.ptr, entry->key.len);
-      else tb_put_json_string(path, entry->key);
+      else toml_path_string(path, entry->key);
       if (toml_nonfinite_path(entry->value, path)) return true;
       path->len = length;
     }
@@ -3613,7 +3658,7 @@ static bool toml_nonfinite_path(const femu_json_val_t *value, toml_buf_t *path) 
 
 /* The path of the special value the reference reports first, into `path`; false when out of memory. */
 static bool toml_special_path(femu_arena_t *arena, femu_slice_t json, femu_json_val_t *root, toml_buf_t *path) {
-  if (femu_json_parse(json, arena, root) != FEMU_JSON_OK) return false;
+  if (femu_json_parse_ex(json, arena, (femu_json_parse_opts_t){FEMU_JSON_HARD_MAX_DEPTH, false}, root, NULL) != FEMU_JSON_OK) return false;
   return toml_nonfinite_path(root, path) && !path->oom;
 }
 
@@ -3635,19 +3680,21 @@ static bool toml_special_error(const femu_toml_result_t *t, femu_slice_t text, f
         !toml_special_path(arena, again.json, &marked_root, &marked_path)) {
       found = false;
     } else {
-      is_datetime = marked_path.len == path.len && memcmp(marked_path.buf, path.buf, path.len) == 0;
+      is_datetime = marked_path.len == path.len && (!path.len || memcmp(marked_path.buf, path.buf, path.len) == 0);
     }
     free(marked_path.buf);
   }
   if (err != NULL && err_cap != 0U) {
-    if (!found) (void)snprintf(err, err_cap, "out of memory");
+    char *display = found && path.len ? femu_config_display_path(path.buf) : NULL;
+    if (!found || (path.len && !display)) (void)snprintf(err, err_cap, "out of memory");
     else if (member(&root, "schemaVersion") == NULL) {
       (void)snprintf(err, err_cap, "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)");
     } else if (is_datetime) {
-      (void)snprintf(err, err_cap, "%s: TOML datetime values are not supported; use a quoted string", path.buf);
+      (void)snprintf(err, err_cap, "%s: TOML datetime values are not supported; use a quoted string", display);
     } else {
-      (void)snprintf(err, err_cap, "%s: non-finite TOML numbers are not supported", path.buf);
+      (void)snprintf(err, err_cap, "%s: non-finite TOML numbers are not supported", display);
     }
+    free(display);
   }
   free(path.buf);
   return false;
@@ -3667,9 +3714,12 @@ bool femu_config_toml_to_json(femu_slice_t text,
         (void)snprintf(err, err_cap, "config is not UTF-8");
       } else {
         const femu_toml_diag_t *d = femu_toml_diagnostic(&result);
-        char message[256];
+        char message[FEMU_TOML_MESSAGE_CAP];
         femu_toml_message(d, message, sizeof(message));
-        (void)snprintf(err, err_cap, "%s:%zu:%zu: %s", label, d->line, d->column, message);
+        if (d->unexpected.present)
+          (void)snprintf(err, err_cap, "%s:%zu:%zu: %s", label, d->line, d->column, message);
+        else
+          (void)snprintf(err, err_cap, "%s%s%s", label, *label ? ": " : "", message);
       }
     }
     return false;

@@ -7,7 +7,8 @@
 
 typedef struct {
   size_t at, end;
-  char message[160];
+  const char *integer_suffix;
+  char message[FEMU_TOML_MESSAGE_CAP];
 } toml_conversion_error_t;
 
 /* A growable output buffer (heap; copied into the arena when done). */
@@ -42,7 +43,7 @@ static void tb_puts(toml_buf_t *b, const char *s) {
 }
 
 /* `bytes` as a JSON string (they are valid UTF-8: the document was checked). */
-static void tb_put_json_string(toml_buf_t *b, femu_slice_t bytes) {
+static inline void tb_put_json_string(toml_buf_t *b, femu_slice_t bytes) {
   tb_puts(b, "\"");
   for (size_t i = 0U; i < bytes.len; i++) {
     uint8_t ch = bytes.ptr[i];

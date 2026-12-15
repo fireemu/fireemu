@@ -7,7 +7,8 @@
 #include "femu_toml_number.h"
 #include "femu_toml_text.h"
 
-#define TOML_MAX_DEPTH 32U
+#define TOML_PRIVATE "$__toml_private_datetime"
+#define TOML_DEPTH_ERROR "cannot recurse further; max recursion depth met"
 
 typedef enum { TOML_VALUE, TOML_TABLE, TOML_TABLE_ARRAY } toml_kind_t;
 
@@ -27,6 +28,7 @@ static const char *const k_toml_value_kind_names[] = {"string", "integer", "floa
 
 typedef struct toml_node {
   femu_slice_t key;
+  size_t at, end;
   toml_kind_t kind;
   bool header_defined;     /* opened by its own `[header]` */
   bool dotted;             /* created by a dotted key; only such tables take more dotted keys */
@@ -48,6 +50,7 @@ typedef struct {
   femu_arena_t *arena;
   bool failed;
   bool nonfinite;
+  bool has_private;
   bool datetime;       /* a datetime value was read (refused after parsing, like the reference) */
   bool only_datetimes; /* re-parse that marks only datetimes, to tell which special value is reported */
   uint8_t value_kind;  /* `toml_value_kind_t` of the value just read */
@@ -357,12 +360,12 @@ static bool toml_string(toml_t *t, femu_slice_t *out, bool value) {
   return true;
 }
 
-#define TOML_MAX_KEY_PARTS 16U
 
-/* A dotted key: up to `TOML_MAX_KEY_PARTS` bare or quoted parts, and where each part starts. */
+/* A dotted key: up to `FEMU_TOML_LIMIT` bare or quoted parts, and where each part starts. */
 typedef struct {
-  femu_slice_t parts[TOML_MAX_KEY_PARTS];
-  size_t at[TOML_MAX_KEY_PARTS];
+  femu_slice_t parts[FEMU_TOML_LIMIT];
+  size_t at[FEMU_TOML_LIMIT];
+  size_t header_at, header_end;
   size_t count;
 } toml_key_t;
 
@@ -389,7 +392,11 @@ static bool toml_key_parts(toml_t *t, femu_slice_t *parts, size_t *at, size_t *c
       if (t->pos == s) return report(t, span(s, s), NO_CONTEXT, "unquoted keys cannot be empty", EXPECT(DESC("letters"), DESC("numbers"), LIT("-"), LIT("_")));
       part = femu_slice_from_bytes(t->s + s, t->pos - s);
     }
-    if (*count == TOML_MAX_KEY_PARTS) return toml_fail_at(t, t->pos, "key has too many parts");
+    if (*count == FEMU_TOML_LIMIT) {
+      toml_fail_at(t, t->pos, "recursion limit");
+      t->diag->unexpected = NO_CONTEXT;
+      return false;
+    }
     if (at != NULL) at[*count] = part_at;
     parts[(*count)++] = part;
     toml_skip_spaces(t);
@@ -406,6 +413,7 @@ static toml_node_t *node_new(toml_t *t, femu_slice_t key, toml_kind_t kind) {
   toml_node_t *n = (toml_node_t *)femu_arena_alloc(t->arena, sizeof(toml_node_t));
   if (n == NULL) return NULL;
   memset(n, 0, sizeof(*n));
+  if (key.len == sizeof(TOML_PRIVATE) - 1U && memcmp(key.ptr, TOML_PRIVATE, key.len) == 0) t->has_private = true;
   n->key = key;
   n->kind = kind;
   return n;
@@ -449,6 +457,8 @@ static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const toml_key_t *ke
         (void)toml_oom(t, key->at[i]);
         return NULL;
       }
+      next->at = key->at[i];
+      if (t->has_private) next->end = token_end(t, next->at);
       next->dotted = dotted;
       node_append(cur, next);
     } else if (next->kind == TOML_VALUE) {
@@ -471,13 +481,16 @@ static toml_node_t *toml_walk(toml_t *t, toml_node_t *root, const toml_key_t *ke
 }
 
 /* Store the value just read as the leaf `key->parts[count - 1]` of `table`. */
-static bool toml_put_leaf(toml_t *t, toml_node_t *table, const toml_key_t *key, const toml_buf_t *value) {
+static bool toml_put_leaf(toml_t *t, toml_node_t *table, const toml_key_t *key, size_t start, const toml_buf_t *value) {
   size_t last = key->count - 1U;
   if (node_child(table, key->parts[last]) != NULL) return toml_duplicate_key(t, key->at[last]);
   toml_node_t *leaf = node_new(t, key->parts[last], TOML_VALUE);
   uint8_t *copy = leaf != NULL ? (uint8_t *)femu_arena_alloc(t->arena, value->len + 1U) : NULL;
   if (copy == NULL || value->oom) return toml_oom(t, key->at[0]);
   if (value->len > 0U) memcpy(copy, value->buf, value->len);
+  copy[value->len] = 0;
+  leaf->at = start;
+  leaf->end = t->pos;
   leaf->value_json = femu_slice_from_bytes(copy, value->len);
   leaf->value_kind = t->value_kind;
   leaf->conversion_error = value->conversion_error;
@@ -487,6 +500,8 @@ static bool toml_put_leaf(toml_t *t, toml_node_t *table, const toml_key_t *key, 
 
 static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth);
 static bool toml_serialize(const toml_node_t *table, toml_buf_t *out);
+
+static bool toml_emit(toml_t *t, toml_node_t *root, toml_buf_t *out);
 
 /* An inline table is serialized at once (it cannot be extended later). */
 static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
@@ -498,7 +513,7 @@ static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
     if (!toml_skip_blank(t)) return false;
     if (toml_peek(t, 0U) == '}') {
       t->pos++;
-      return toml_serialize(root, out);
+      return toml_emit(t, root, out);
     }
     if (toml_peek(t, 0U) == -1) return report(t, span(after_separator, after_separator), NO_CONTEXT, "unclosed inline table", EXPECT(LIT("}")));
     toml_key_t key;
@@ -508,13 +523,14 @@ static bool toml_inline_table(toml_t *t, toml_buf_t *out, uint32_t depth) {
     t->pos++;
     if (!toml_skip_blank(t)) return false;
     if (toml_peek(t, 0U) == '}') return report(t, span(t->pos, t->pos), NO_CONTEXT, "invalid literal string", EXPECT(LIT("'")));
+    size_t start = t->pos;
     toml_buf_t value = {0};
     if (!toml_value(t, &value, depth)) {
       free(value.buf);
       return false;
     }
     toml_node_t *table = toml_walk(t, root, &key, key.count - 1U, true, true);
-    bool ok = table != NULL && toml_put_leaf(t, table, &key, &value);
+    bool ok = table != NULL && toml_put_leaf(t, table, &key, start, &value);
     free(value.buf);
     if (!ok) return false;
     size_t after_value = t->pos;
@@ -558,10 +574,11 @@ static bool toml_separator_error(toml_t *t, size_t at) {
 /* Rust converts numeric tokens only after decoding the document. Keep conversion
  * errors on their values until table order is known. Array elements share a buffer,
  * so the first failing element wins. No partial JSON is returned on failure. */
-static bool toml_defer_number(toml_t *t, toml_buf_t *out, size_t at, const char *fmt, ...) {
+static bool toml_defer_conversion(toml_t *t, toml_buf_t *out, size_t at, const char *fmt, ...) {
   if (!out->conversion_error) {
     toml_conversion_error_t *error = femu_arena_alloc(t->arena, sizeof(*error));
     if (!error) return toml_oom(t, at);
+    error->integer_suffix = NULL;
     error->at = at;
     error->end = t->pos;
     va_list args;
@@ -581,10 +598,10 @@ static bool toml_wide_integer(toml_t *t, toml_buf_t *out, size_t at, size_t firs
   for (size_t i = first; i < t->pos; ++i) {
     if (t->s[i] == '_') continue;
     uint32_t digit = femu_toml_digit(t->s[i]);
-    if (n > (limit - digit) / radix) return toml_defer_number(t, out, at, "integer number overflowed");
+    if (n > (limit - digit) / radix) return toml_defer_conversion(t, out, at, "integer number overflowed");
     n = n * radix + digit;
   }
-  const char *kind = !negative && n >= sign ? "u128" : "i128";
+  const char *suffix = !negative && n >= sign ? " as u128" : " as i128";
   char digits[40];
   size_t pos = sizeof(digits) - 1U;
   digits[pos] = '\0';
@@ -592,8 +609,13 @@ static bool toml_wide_integer(toml_t *t, toml_buf_t *out, size_t at, size_t firs
     digits[--pos] = (char)('0' + n % 10U);
     n /= 10U;
   } while (n != 0);
-  return toml_defer_number(t, out, at, "invalid type: integer `%s%s` as %s, expected any valid TOML value",
-                      negative ? "-" : "", digits + pos, kind);
+  if (out->conversion_error) return true;
+  if (negative) tb_puts(out, "-");
+  tb_puts(out, digits + pos);
+  if (!toml_defer_conversion(t, out, at, "invalid type: integer `%s%s`%s, expected any valid TOML value",
+                             negative ? "-" : "", digits + pos, suffix)) return false;
+  out->conversion_error->integer_suffix = suffix;
+  return true;
 }
 
 static bool toml_integer(toml_t *t, toml_buf_t *out, size_t at, size_t first, uint32_t radix, bool negative) {
@@ -604,10 +626,13 @@ static bool toml_integer(toml_t *t, toml_buf_t *out, size_t at, size_t first, ui
     if (!femu_toml_append(n, radix, femu_toml_digit(t->s[i]), &n)) return toml_wide_integer(t, out, at, first, radix, negative);
   }
   if (negative && n > (uint64_t)INT64_MAX + 1U) return toml_wide_integer(t, out, at, first, radix, true);
-  if (!negative && n > INT64_MAX) return toml_defer_number(t, out, at, "u64 value was too large");
   char num[24];
   (void)snprintf(num, sizeof(num), "%s%" PRIu64, negative && n > 0U ? "-" : "", n);
   tb_puts(out, num);
+  if (!negative && n > INT64_MAX && !out->conversion_error) {
+    if (!toml_defer_conversion(t, out, at, "u64 value was too large")) return false;
+    out->conversion_error->integer_suffix = "";
+  }
   return true;
 }
 
@@ -651,7 +676,7 @@ static bool toml_float(toml_t *t, toml_buf_t *out, size_t at, size_t i) {
   femu_json_val_t value;
   femu_json_err_t status = femu_json_parse_preserve_number_kinds(token, t->arena, &value);
   t->value_kind = TOML_V_FLOAT;
-  if (status == FEMU_JSON_ERR_NUMBER_RANGE) return toml_defer_number(t, out, at, "floating-point number overflowed");
+  if (status == FEMU_JSON_ERR_NUMBER_RANGE) return toml_defer_conversion(t, out, at, "floating-point number overflowed");
   if (status != FEMU_JSON_OK) return toml_oom(t, at);
   return true;
 }
@@ -713,7 +738,7 @@ static bool toml_number(toml_t *t, toml_buf_t *out, size_t at) {
                          femu_toml_digit(s[k + 1U]) >= 16U)) return toml_separator_error(t, k);
   }
   t->value_kind = TOML_V_INTEGER;
-  return toml_defer_number(t, out, at, "integer number overflowed");
+  return toml_defer_conversion(t, out, at, "integer number overflowed");
 }
 
 /* The reference (toml_parser 1.1.5) reads an unquoted value as one scalar: atoms (runs that stop at
@@ -830,7 +855,8 @@ static bool toml_scan_container(toml_t *t, unsigned depth) {
 static bool toml_scan_value(toml_t *t, unsigned depth) {
   int ch = toml_peek(t, 0U);
   if (ch == '[' || ch == '{') {
-    if (depth >= TOML_MAX_DEPTH) return toml_fail_at(t, t->pos, "nested too deeply");
+    if (depth >= FEMU_TOML_LIMIT)
+      return report(t, span(t->pos, t->pos + 1U), NO_CONTEXT, TOML_DEPTH_ERROR, NULL, 0U);
     return toml_scan_container(t, depth + 1U);
   }
   if (ch == '=') return report(t, span(t->pos, t->pos + 1U), span(t->pos, t->pos + 1U), "extra `=`", NOTHING);
@@ -1062,7 +1088,8 @@ static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
     return true;
   }
   if (ch == '[' || ch == '{') {
-    if (depth + 1U > TOML_MAX_DEPTH) return toml_fail_at(t, start, "nested too deeply");
+    if (depth >= FEMU_TOML_LIMIT)
+      return report(t, span(start, start + 1U), NO_CONTEXT, TOML_DEPTH_ERROR, NULL, 0U);
     bool ok = ch == '[' ? toml_array(t, out, depth + 1U) : toml_inline_table(t, out, depth + 1U);
     t->value_kind = ch == '[' ? TOML_V_ARRAY : TOML_V_TABLE;
     return ok;
@@ -1088,6 +1115,112 @@ static bool toml_value(toml_t *t, toml_buf_t *out, uint32_t depth) {
   if (ch == 't' || ch == 'T' || ch == 'f' || ch == 'F')
     return report(t, span(start, t->pos), NO_CONTEXT, "invalid boolean", EXPECT(LIT(ch == 't' || ch == 'T' ? "true" : "false")));
   return toml_number(t, out, start);
+}
+
+/* Serde displays finite floats in decimal notation, even when the shortest JSON uses an exponent. */
+static void toml_float_display(double number, char out[352]) {
+  char text[FEMU_JSON_F64_MAX_BYTES];
+  femu_json_format_f64(number, text);
+  char *e = strchr(text, 'e');
+  if (!e) {
+    memcpy(out, text, strlen(text) + 1U);
+    return;
+  }
+  int point = 1 + atoi(e + 1);
+  char *digits = text;
+  if (*digits == '-') {
+    *out++ = '-';
+    digits++;
+  }
+  /* Binary64 exponents range from -324 to 308 with at most 17 significant digits. */
+  if (point <= 0) {
+    *out++ = '0';
+    *out++ = '.';
+    for (int i = point; i < 0; i++) *out++ = '0';
+  }
+  for (; digits < e; digits++) {
+    if (*digits == '.') continue;
+    if (point == 0) *out++ = '.';
+    *out++ = *digits;
+    point--;
+  }
+  if (point >= 0) {
+    while (point-- > 0) *out++ = '0';
+    *out++ = '.';
+    *out++ = '0';
+  }
+  *out = '\0';
+}
+
+/* A map whose first sorted key is the Serde datetime field is decoded as one datetime.
+ * Resolve this only after the table is complete, preserving ordinary syntax and duplicate errors. */
+static bool toml_private_value(toml_t *t, toml_node_t *table, const toml_node_t *field) {
+  toml_buf_t error = {0};
+  toml_t source = *t;
+  source.pos = field->end;
+  size_t at = field->at;
+  unsigned kind = field->kind == TOML_TABLE_ARRAY ? TOML_V_ARRAY :
+                  field->kind == TOML_TABLE ? TOML_V_TABLE : field->value_kind;
+  const char *expected = "expected string containing a datetime";
+  if (kind == TOML_V_STRING) {
+    femu_slice_t decoded;
+    source.pos = at;
+    if (!toml_string(&source, &decoded, true)) return toml_oom(t, at);
+    femu_toml_diag_t diagnostic = {0};
+    toml_t date = {.s = decoded.ptr, .len = decoded.len, .diag = &diagnostic};
+    if (!toml_datetime(&date, 0U, decoded.len))
+      toml_defer_conversion(&source, &error, at, "%s", diagnostic.description);
+    else t->datetime = true;
+  } else if (kind == TOML_V_INTEGER || kind == TOML_V_BOOLEAN || kind == TOML_V_FLOAT) {
+    const char *type = k_toml_value_kind_names[kind];
+    const char *value = (const char *)field->value_json.ptr;
+    char decimal[352];
+    const char *suffix = "";
+    if (field->conversion_error && field->conversion_error->integer_suffix)
+      suffix = field->conversion_error->integer_suffix;
+    else if (field->conversion_error) error.conversion_error = field->conversion_error;
+    else if (kind == TOML_V_FLOAT) {
+      type = "floating point";
+      if (t->s[field->end - 1U] == 'n') value = "NaN";
+      else if (t->s[field->end - 1U] == 'f') value = t->s[at] == '-' ? "-inf" : "inf";
+      else {
+        double number;
+        char *end;
+        if (!femu_json_parse_f64_c_locale(value, &end, &number)) return toml_oom(t, at);
+        toml_float_display(number, decimal);
+        value = decimal;
+      }
+    }
+    toml_defer_conversion(&source, &error, at, "invalid type: %s `%s`%s, %s", type, value, suffix, expected);
+  } else {
+    toml_defer_conversion(&source, &error, at, "invalid type: %s, %s", kind == TOML_V_ARRAY ? "sequence" : "map", expected);
+  }
+  if (source.oom) return toml_oom(t, at);
+  table->kind = TOML_VALUE;
+  table->value_json = femu_slice_from_cstr("null");
+  table->conversion_error = error.conversion_error;
+  return true;
+}
+
+static bool toml_resolve_private(toml_t *t, toml_node_t *table) {
+  toml_node_t *first = table->first;
+  if (first && table->kind == TOML_TABLE) {
+    for (toml_node_t *n = first->next; n; n = n->next)
+      if (femu_slice_cmp(n->key, first->key) < 0) first = n;
+    if (femu_slice_eq(first->key, femu_slice_from_cstr(TOML_PRIVATE)))
+      return toml_private_value(t, table, first);
+  }
+  for (toml_node_t *n = table->first; n; n = n->next)
+    if (n->kind != TOML_VALUE && !toml_resolve_private(t, n)) return false;
+  return true;
+}
+
+static bool toml_emit(toml_t *t, toml_node_t *root, toml_buf_t *out) {
+  if (t->has_private && !toml_resolve_private(t, root)) return false;
+  if (root->kind != TOML_VALUE) return toml_serialize(root, out);
+  if (!out->conversion_error) out->conversion_error = root->conversion_error;
+  tb_puts(out, "null");
+  return true;
 }
 
 static bool toml_serialize(const toml_node_t *table, toml_buf_t *out) {
@@ -1130,6 +1263,8 @@ static bool toml_append_table(toml_t *t, toml_node_t *root, const toml_key_t *ke
   if (array == NULL) {
     array = node_new(t, key->parts[last], TOML_TABLE_ARRAY);
     if (array == NULL) return toml_oom(t, key->at[0]);
+    array->at = key->header_at;
+    array->end = key->header_end;
     node_append(parent, array);
   }
   node_append(array, row);
@@ -1149,6 +1284,8 @@ static bool toml_define_table(toml_t *t, toml_node_t *root, const toml_key_t *ke
   } else if (table->kind != TOML_TABLE || table->header_defined || table->dotted) {
     return toml_duplicate_key(t, key->at[last]);
   }
+  table->at = key->header_at;
+  table->end = t->pos;
   table->header_defined = true;
   *current = table;
   return true;
@@ -1156,12 +1293,14 @@ static bool toml_define_table(toml_t *t, toml_node_t *root, const toml_key_t *ke
 
 static bool toml_header(toml_t *t, toml_node_t *root, toml_node_t **current, toml_key_t *pending) {
   if (pending->count && !toml_append_table(t, root, pending, *current)) return false;
+  pending->header_at = t->pos;
   bool array = toml_peek(t, 1U) == '[';
   t->pos += array ? 2U : 1U;
   if (!toml_key(t, pending)) return false;
   if (array) {
     if (toml_peek(t, 0U) != ']' || toml_peek(t, 1U) != ']') return toml_fail_at(t, t->pos, "expected ]]");
     t->pos += 2U;
+    pending->header_end = t->pos;
     if (!toml_end_of_line(t)) return false;
     *current = node_new(t, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
     if (*current == NULL) return toml_oom(t, pending->at[0]);
@@ -1182,11 +1321,12 @@ static bool toml_key_value(toml_t *t, toml_node_t *current) {
   t->pos++;
   toml_skip_spaces(t);
   /* The decoder finishes the right-hand side before inserting the key. */
+  size_t start = t->pos;
   toml_buf_t value = {0};
   bool ok = toml_value(t, &value, 0U);
   if (ok) {
     toml_node_t *table = toml_walk(t, current, &key, key.count - 1U, true, false);
-    ok = table != NULL && toml_put_leaf(t, table, &key, &value);
+    ok = table != NULL && toml_put_leaf(t, table, &key, start, &value);
   }
   free(value.buf);
   return ok && toml_end_of_line(t);
@@ -1214,7 +1354,7 @@ static bool toml_convert(toml_t *t, femu_slice_t *json) {
   }
   if (pending.count && !toml_append_table(t, root, &pending, current)) return false;
   toml_buf_t out = {0};
-  (void)toml_serialize(root, &out);
+  if (!toml_emit(t, root, &out)) return false;
   if (out.oom) {
     free(out.buf);
     return toml_oom(t, t->pos);
@@ -1246,7 +1386,8 @@ const femu_toml_diag_t *femu_toml_diagnostic(const femu_toml_result_t *result) {
 femu_toml_status_t femu_toml_parse(femu_slice_t text, femu_arena_t *arena, bool dates_only, femu_toml_result_t *result) {
   *result = (femu_toml_result_t){0};
   if (text.len && !femu_utf8_validate(text.ptr, text.len)) return FEMU_TOML_INVALID_UTF8;
-  toml_t parser = {.s = text.ptr, .len = text.len, .arena = arena, .only_datetimes = dates_only,
+  size_t start = text.len >= 3U && memcmp(text.ptr, "\xef\xbb\xbf", 3U) == 0 ? 3U : 0U;
+  toml_t parser = {.pos = start, .s = text.ptr, .len = text.len, .arena = arena, .only_datetimes = dates_only,
                    .diag = &result->primary, .stage = FEMU_TOML_TABLE};
   if (toml_convert(&parser, &result->json)) {
     result->datetime = parser.datetime;
@@ -1254,7 +1395,7 @@ femu_toml_status_t femu_toml_parse(femu_slice_t text, femu_arena_t *arena, bool 
     return FEMU_TOML_OK;
   }
   if (parser.oom) return FEMU_TOML_OOM;
-  toml_t scan = {.s = text.ptr, .len = text.len, .diag = &result->structure, .stage = FEMU_TOML_STRUCTURE};
+  toml_t scan = {.pos = start, .s = text.ptr, .len = text.len, .diag = &result->structure, .stage = FEMU_TOML_STRUCTURE};
   (void)toml_scan_document(&scan);
   return FEMU_TOML_ERROR;
 }

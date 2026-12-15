@@ -45,6 +45,13 @@ def boundaries():
         yield f"header-{n}", b"[" + key + b"]"
         yield f"array-{n}", b"x=" + b"[" * n + b"0" + b"]" * n
         yield f"inline-{n}", b"x=" + b"{a=" * n + b"0" + b"}" * n
+    for i, pattern in enumerate(['a={P=1}', 'a={P=true}', 'a={P=[]}', 'a={P={}}', 'a={P="bad"}',
+                                 'a={P="2000-01-01"}', 'a={P=0xff}', 'a={P=1e20}', 'a={P=1e-6}',
+                                 'a={""=0,P=1}', 'a={b=0,P=1}', 'a.P.x=1', '[a.P]', '[[a.P]]',
+                                 'a={P=1}\nb==', 'a=[{P=1}]', 'a={P=1e300}', 'a={P=5e-324}',
+                                 'a={P=9223372036854775808}', 'a={P=18446744073709551616}',
+                                 'a={P=-9223372036854775809}', 'a={P=0xffffffffffffffff}']):
+        yield f"reserved-{i}", pattern.replace("P", '"$__toml_private_datetime"').encode()
     for bits in (63, 64, 127, 128):
         for sign in (-1, 1):
             for offset in (-1, 0, 1):

@@ -3,6 +3,11 @@
 #include "femu_arena.h"
 #include "femu_slice.h"
 
+/* The decoder limits each dotted path and each chain of nested containers independently. */
+#define FEMU_TOML_LIMIT 80U
+/* Includes the decimal expansion of a subnormal binary64 and the Serde type description. */
+#define FEMU_TOML_MESSAGE_CAP 448U
+
 typedef enum { FEMU_TOML_OK, FEMU_TOML_ERROR, FEMU_TOML_OOM, FEMU_TOML_INVALID_UTF8 } femu_toml_status_t;
 typedef enum { FEMU_TOML_NONE, FEMU_TOML_STRUCTURE, FEMU_TOML_TABLE, FEMU_TOML_VALUE } femu_toml_stage_t;
 
@@ -18,7 +23,7 @@ typedef struct {
 
 typedef struct {
   femu_toml_stage_t stage;
-  char description[256];
+  char description[FEMU_TOML_MESSAGE_CAP];
   bool has_expected;
   size_t count;
   femu_toml_expected_t expected[10];
