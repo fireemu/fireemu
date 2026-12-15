@@ -14,4 +14,10 @@ static inline uint64_t femu_wc_backchannel_cursor(bool admitted, uint64_t reques
   return admitted ? requested : 0U;
 }
 
+static inline bool femu_wc_continue(bool streaming, bool ended, uint64_t acknowledged, uint64_t terminal)
+  _ensures(return == (streaming && (!ended || acknowledged < terminal)))
+{
+  return streaming && (!ended || acknowledged < terminal);
+}
+
 #endif

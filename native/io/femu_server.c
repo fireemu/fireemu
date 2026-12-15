@@ -2296,7 +2296,13 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     return;
   }
 
-  if (c->h2_active_rest_stream == NULL && femu_fs_webchannel_serve(srv, c, req)) return; /* femu_fs_webchannel_server.c */
+  if (c->h2_active_rest_stream == NULL) {
+    uint64_t before = srv->services.mutation_seq;
+    if (femu_fs_webchannel_serve(srv, c, req)) {
+      if (before != srv->services.mutation_seq) notify_active_h2_listen_streams(srv, c);
+      return;
+    }
+  }
 
   /* Scoped `DELETE /emulator/v1/projects/{project}/databases/{database}/documents` */
   if (pe == FEMU_WIRE_OK && femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")) &&

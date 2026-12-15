@@ -1,0 +1,6 @@
+Profile	CI	RPC
+emulator	0	Listen
+emulator	0	Write
+strict	1	Write
+emulator	1	Listen
+strict	0	Listen

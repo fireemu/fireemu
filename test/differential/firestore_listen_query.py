@@ -109,6 +109,9 @@ def refusals(binary, reference, profile):
             (query_target(ROOT, {"orderBy": [False]}), "orderBy elements must be objects"),
             (query_target(ROOT, {"orderBy": [{"direction": "side"}]}), 'unknown order direction "side"'),
             (query_target(ROOT, {"orderBy": [{"field": False}]}), "field.fieldPath is required"),
+            (query_target(ROOT, {**simple, "limit": -2147483649}), "limit must be an int32"),
+            (query_target(ROOT, {**simple, "limit": 2147483648}), "limit must be an int32"),
+            (query_target(ROOT, {**simple, "limit": True}), "limit must be an int32"),
             (query_target(ROOT, simple, expectedCount=True), "expectedCount must be an int32"),
             (query_target(ROOT, simple, documents=add_target()["addTarget"]["documents"]), "Payload isn't valid for request."),
             ({"database": DATABASE, "addTarget": {"query": False}}, "query must be an object"),
@@ -152,14 +155,35 @@ def refusals(binary, reference, profile):
                                                 "cause": {"code": 6, "message": "Target ID already exists: 2"}}}], duplicate
         changed = write(host, [doc], 19)
         snapshot(channel, profile, {2: doc}, 19, changed)
-        if not reference:
-            for target in (query_target(ROOT, {**simple, "limit": 1}), query_target(ROOT, simple, resumeToken="YQ=="),
-                           query_target(ROOT, {**simple, "orderBy": ORDER + ORDER}),
-                           query_target(ROOT, {**simple, "orderBy": [{"field": {"fieldPath": "__name__"}, "direction": 2}]}),
-                           query_target(ROOT, {**simple, "orderBy": [{"field": {"fieldPath": "__name__"}, "direction": "DESCENDING"}]}),
-                           query_target(ROOT, {**simple, "orderBy": [{"field": {"fieldPath": "n"}}]})):
-                rows = Subscription(host, target).until(bool)
-                assert len(rows) == 1 and rows[0]["error"]["status"] == "UNIMPLEMENTED", (target, rows)
+        write(host, [ROOT + "/items/a"], 9)
+        write(host, [ROOT + "/items/b"], 3)
+        write(host, [ROOT + "/items/c"], 7)
+        histories = []
+        targets = [
+            query_target(ROOT, {**simple, "limit": 1}),
+            query_target(ROOT, simple, resumeToken="YQ=="),
+            query_target(ROOT, {**simple, "orderBy": ORDER + ORDER}),
+            query_target(ROOT, {**simple, "orderBy": [{"field": {"fieldPath": "__name__"}, "direction": 2}]}),
+            query_target(ROOT, {**simple, "orderBy": [{"field": {"fieldPath": "__name__"}, "direction": "DESCENDING"}]}),
+            query_target(ROOT, {**simple, "orderBy": [{"field": {"fieldPath": "n"}}]}),
+            query_target(ROOT, {**simple, "limit": {"value": "2"}}),
+            query_target(ROOT, {**simple, "limit": {}}),
+            query_target(ROOT, {**simple, "limit": 2147483647}),
+            query_target(ROOT, {**simple, "limit": -2147483648}),
+        ]
+        for target in targets:
+            channel = Subscription(host, target)
+            rows = channel.until(lambda batch: any(
+                boundary(row) or "error" in row or target_change(row) == ("REMOVE", [2]) for row in batch))
+            tokens = {}
+            for row in rows:
+                change = row.get("targetChange", {})
+                if "resumeToken" in change:
+                    token = change.pop("resumeToken")
+                    assert base64.b64decode(token, validate=True)
+                    change["resumeToken"] = tokens.setdefault(token, len(tokens))
+            histories.append(rows)
+        return histories
 
 
 def main():
@@ -177,10 +201,13 @@ def main():
             expected = exercise(args.reference.resolve(), True, row, collection)
             assert actual == expected, (row, actual, expected)
     for profile in ("emulator", "strict"):
-        refusals(args.native.resolve(), False, profile)
+        actual = refusals(args.native.resolve(), False, profile)
         if args.reference:
-            refusals(args.reference.resolve(), True, profile)
-    print(f"{len(rows)} query histories, malformed requests and target-local refusals passed")
+            expected = refusals(args.reference.resolve(), True, profile)
+            assert len(actual) == len(expected)
+            for i, (left, right) in enumerate(zip(actual, expected)):
+                assert left == right, (profile, i, left, right)
+    print(f"{len(rows)} query histories, {2 * len(actual)} extended targets, malformed requests and target-local refusals passed")
 
 
 if __name__ == "__main__":

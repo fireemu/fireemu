@@ -706,6 +706,9 @@ harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64_bound 0 "-In
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_frame 0 "-Inative/rtdb" "--object-bits 12 --unwind 8 --unwindset femu_arena_init_bounded.0:17"
 
 harness verification/cbmc/verify_http_drain.c proof_http_drain_take 0 "" "--unwind 2 --unsigned-overflow-check"
+harness verification/cbmc/verify_wc_chunk.c proof_wc_chunk 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 8 --unwindset strlen.0:32 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_wc_write.c proof_wc_write 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 8 --unwindset strlen.0:32 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_wc_write.c proof_wc_write_reset 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 8 --unwindset strlen.0:32 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_wc_listen_policy.c proof_wc_backchannel_cursor 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_pubsub_named_control.c proof_pubsub_named_control_budget 0 "-Inative/pubsub" "--drop-unused-functions --slice-formula --unwind 2"
 harness verification/cbmc/verify_fs_rest_transaction.c proof_fs_rest_transaction 0 "" ""
