@@ -32,15 +32,10 @@ const PATCH_TEXT: &str =
 /// answers exactly as the valid UTF-8 body of the same text does, and the status where only
 /// the text differs.
 ///
-/// - A 768-byte key at the root of a `PUT` body: the official emulator refuses it, fireemu
-///   accepts it.
 /// - A `PATCH` below `/u` with a 767-byte key: the official emulator measures the segments of
 ///   the written path without their separators (measured with ASCII keys too: `/u` takes 767
 ///   bytes and refuses 768, `/u/v` takes 766), fireemu counts the separators and refuses it.
-const KNOWN_DIFFERENCES: [(&str, &str, &str, bool); 2] = [
-    ("keylen-root", "a765+ff", "PUT", false),
-    ("keylen-u", "a764+ff", "PATCH", false),
-];
+const KNOWN_DIFFERENCES: [(&str, &str, &str, bool); 1] = [("keylen-u", "a764+ff", "PATCH", false)];
 
 struct Row {
     label: String,
@@ -240,6 +235,38 @@ fn the_strict_profile_refuses_every_body_that_is_not_utf8() {
             row.label
         );
     }
+}
+
+#[test]
+fn root_put_counts_the_leading_slash_only_for_body_keys() {
+    for (key, expected) in [
+        ("a".repeat(767), 200),
+        ("a".repeat(768), 400),
+        ("a".repeat(769), 400),
+        ("é".repeat(384), 400),
+    ] {
+        let body = format!(r#"{{"{key}":1}}"#);
+        assert_eq!(
+            status(&answer(false, "PUT", "/", body.into_bytes())),
+            expected,
+            "{} bytes",
+            key.len()
+        );
+    }
+}
+
+#[test]
+fn a_maximum_url_key_survives_export_and_import() {
+    let mut db = database(false);
+    for (length, expected) in [(768, 200), (769, 400)] {
+        let target = format!("/{}.json?ns=t1", "a".repeat(length));
+        assert_eq!(call(&mut db, "PUT", &target, b"1".to_vec()).0, expected);
+    }
+    let exports = db.export_texts();
+    assert_eq!(exports.len(), 1);
+    let mut copy = database(false);
+    copy.import_text("t1", &exports[0].1, NOW).unwrap();
+    assert_eq!(copy.export_texts(), exports);
 }
 
 /// A key whose malformed byte decodes to U+FFFD is measured in decoded bytes, exactly as the

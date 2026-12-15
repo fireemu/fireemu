@@ -850,14 +850,11 @@ impl Database {
     /// loopback peers only (ruling 17).
     pub fn handle_from(
         &mut self,
-        request: ParsedRequest<'_>,
+        parsed_request: ParsedRequest<'_>,
         now_millis: i64,
         peer: Peer,
     ) -> Handled {
-        let ParsedRequest {
-            request,
-            body: parsed,
-        } = request;
+        let request = parsed_request.request;
         let refused = (peer == Peer::Remote)
             .then(|| request::split_target(&request.target).0)
             .filter(|path| request::names_settings(path));
@@ -873,7 +870,7 @@ impl Database {
                 events: Vec::new(),
             };
         }
-        match self.dispatch(request, parsed, now_millis) {
+        match self.dispatch(parsed_request, now_millis) {
             Ok(handled) => handled,
             Err(refusal) => Handled::Response {
                 response: refusal_response(&refusal),
@@ -886,10 +883,14 @@ impl Database {
     #[allow(clippy::too_many_lines)]
     fn dispatch(
         &mut self,
-        request: &HttpRequest,
-        parsed: Option<ParsedBody>,
+        parsed_request: ParsedRequest<'_>,
         now_millis: i64,
     ) -> Result<Handled, Refusal> {
+        let ParsedRequest {
+            request,
+            body: parsed,
+            source,
+        } = parsed_request;
         let authorization_count = request
             .headers
             .iter()
@@ -1030,6 +1031,7 @@ impl Database {
             "PUT" => self.put(
                 &call,
                 body(request, parsed, self.options.production_shapes)?,
+                source,
             ),
             "DELETE" => self.put(
                 &call,
@@ -1039,6 +1041,7 @@ impl Database {
                     order: Vec::new(),
                     measured: None,
                 },
+                source,
             ),
             // The official emulator refuses a push below `.priority` before it validates
             // the body (even an empty one) or reads the rules (review 2026-12-06 M4), and so
@@ -1055,7 +1058,12 @@ impl Database {
         }
     }
 
-    fn put(&mut self, call: &Call<'_>, body: Body) -> Result<Handled, Refusal> {
+    fn put(
+        &mut self,
+        call: &Call<'_>,
+        body: Body,
+        source: RequestSource,
+    ) -> Result<Handled, Refusal> {
         let written_paths = [call.path.clone()];
         let before = self.before_write(&call.namespace, &written_paths);
         // A conditional write answers with the value it compares, so it needs the read as
@@ -1100,6 +1108,17 @@ impl Database {
         let op = WriteOp::Set(&call.path, &value);
         if !self.may_write(&call.namespace, &op, &call.access, call.context.now_millis) {
             return Err(Refusal::new(401, "Permission denied"));
+        }
+        // A root PUT counts the leading slash for direct keys (RTDB-OBS-20261215).
+        // Imports must still restore a full-length key written through the URL.
+        if let (RequestSource::Http, Json::Object(members)) = (source, &value) {
+            if call.path.is_root()
+                && members.keys().any(|key| {
+                    !key.starts_with('.') && key.len() >= self.options.limits.max_path_bytes
+                })
+            {
+                return Err(Refusal::bad(PARSE_ERROR));
+            }
         }
         let node = if call.disable_triggers {
             self.tree_mut(&call.namespace)
@@ -1430,7 +1449,7 @@ impl Database {
     }
 
     /// Imports `text` into `namespace` as firebase-tools does: `PUT /.json` as the owner with
-    /// `disableTriggers=true&writeSizeLimit=unlimited`. The error is the request's.
+    /// `disableTriggers=true&writeSizeLimit=unlimited`. Imports accept full-length root keys from URL writes.
     pub fn import_text(&mut self, namespace: &str, text: &str, now: i64) -> Result<(), String> {
         let parsed = (!text.is_empty()).then(|| {
             parse_ordered(
@@ -1466,6 +1485,7 @@ impl Database {
             ParsedRequest {
                 request: &request,
                 body: parsed,
+                source: RequestSource::Import,
             },
             now,
         ) {
@@ -1994,6 +2014,13 @@ fn condition<'a>(request: &'a HttpRequest, method: &str) -> Result<Option<Condit
 pub struct ParsedRequest<'a> {
     request: &'a HttpRequest,
     body: Option<ParsedBody>,
+    source: RequestSource,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RequestSource {
+    Http,
+    Import,
 }
 
 /// A rules PUT body compiled (or diagnosed) outside the database lock.
@@ -2015,11 +2042,13 @@ impl<'a> ParsedRequest<'a> {
             return Self {
                 request,
                 body: None,
+                source: RequestSource::Http,
             };
         }
         Self {
             request,
             body: parse_body(request),
+            source: RequestSource::Http,
         }
     }
 
