@@ -677,7 +677,7 @@ fn a_literal_pattern_that_does_not_compile_fails_the_ruleset() {
 /// ends the request, but the fifth in one request does.
 #[test]
 fn split_counts_toward_the_regex_exhaustion_cap() {
-    let exhausting = "resource.data.value.split('(a|aa)*b').size() == 1".to_owned();
+    let exhausting = "resource.data.value.split('(?:.*a){25}b').size() == 1".to_owned();
     let value = "a".repeat(10_000);
     let rules = |exhausting_allows: usize| {
         let mut allows = vec![exhausting.clone(); exhausting_allows];
@@ -1211,19 +1211,20 @@ fn scoped_flags_decide_a_rule() {
 /// cheap, and together they exhaust it, where one full match does not.
 #[test]
 fn the_step_budget_accumulates_across_split_starts() {
-    // One full match of `(a|aa)*b` over 18 letters takes about 116,000 of the 200,000 steps;
-    // the starts after it take the rest and more.
-    let value = "a".repeat(18);
-    let decide = |condition: &str| {
+    // One full match of `(?:.*a){25}b` over 1,500 letters stays below the 200,000-step budget,
+    // while splitting repeated segments accumulates steps across matches and exhausts it.
+    let single = "a".repeat(1_500);
+    let repeated = format!("{single}b").repeat(8);
+    let decide = |value: &str, condition: &str| {
         let ruleset = parse_ruleset(&source(&[condition.to_owned()])).unwrap();
-        evaluate_request(&ruleset, &request(Some(&value))).decision
+        evaluate_request(&ruleset, &request(Some(value))).decision
     };
     assert!(matches!(
-        decide("resource.data.value.matches('(a|aa)*b') == false"),
+        decide(&single, "resource.data.value.matches('(?:.*a){25}b') == false"),
         Decision::Allow
     ));
     assert!(matches!(
-        decide("resource.data.value.split('(a|aa)*b').size() == 1"),
+        decide(&repeated, "resource.data.value.split('(?:.*a){25}b').size() == 9"),
         Decision::Deny(DenyReason::BudgetExceeded {
             limit_id: "FIREEMU-REGEX-STEPS-PER-MATCH",
             ..

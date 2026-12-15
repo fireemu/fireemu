@@ -3658,7 +3658,7 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     match /notes/{id} {
-      allow get: if resource.data.value.matches('(a|aa)*b') == false;
+      allow get: if resource.data.value.matches('(?:.*a){25}b') == false;
       match /{rest=**} {
         allow get: if true;
       }
@@ -3733,7 +3733,7 @@ fn an_unconditional_allow_does_not_rescue_an_exhausted_expression_budget() {
 /// regex allows cannot multiply the work a single request may cost.
 #[test]
 fn regex_step_exhaustion_is_capped_per_request() {
-    let exhausting = "resource.data.value.matches('(a|aa)*b')";
+    let exhausting = "resource.data.value.matches('(?:.*a){25}b')";
     let request = {
         let mut request = ctx(Method::Get, "/databases/(default)/documents/notes/n1", None);
         request.resource = Some(doc(&[("value", RulesValue::String("a".repeat(10_000)))]));
@@ -3883,7 +3883,7 @@ fn an_error_on_one_binding_of_a_block_decides_only_if_it_stops_the_request() {
         evaluate_request(&ruleset, &request).decision,
         Decision::Allow
     ));
-    let exhausting = "a != path('/c') && resource.data.value.matches('(a|aa)*b')";
+    let exhausting = "a != path('/c') && resource.data.value.matches('(?:.*a){25}b')";
     let ruleset = firestore_rules(&format!(
         "    match /{{a=**}}/c/{{b=**}} {{\n{}      allow get: if a == path('/c');\n    }}",
         format!("      allow get: if {exhausting};\n").repeat(5)
