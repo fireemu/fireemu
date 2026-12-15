@@ -948,6 +948,7 @@ schedule_tlc_violation NamedListen stale Resumable
 schedule_tlc SuiteImport "$TLC_WORKERS_LIGHT"
 schedule_tlc RemoteConfig "$TLC_WORKERS_LIGHT"
 schedule_tlc PictReceiptPublication "$TLC_WORKERS_LIGHT"
+schedule_tlc PortLock "$TLC_WORKERS_LIGHT"
 schedule_tlc VerifyAllSchedule "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation VerifyAllSchedule early Joined
 schedule_tlc_violation VerifyAllSchedule program Joined

@@ -741,6 +741,8 @@ def run_target(target: str, log_path: Path, provenance: dict) -> tuple[int, str,
         stderr=subprocess.STDOUT,
         text=True,
     )
+    if proc.returncode and ("EADDRNOTAVAIL" in proc.stdout or "Errno 49]" in proc.stdout or "Errno 99]" in proc.stdout):
+        print(f"{target}: EADDRNOTAVAIL", file=sys.stderr)
     elapsed = round(time.monotonic() - t0, 2)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(proc.stdout, encoding="utf-8")
@@ -972,4 +974,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if os.environ.get("FEMU_PORT_LOCK_HELD") != "1" and not {"--check-manifest", "--from-logs"}.intersection(sys.argv):
+        os.execvp("sh", ["sh", str(ROOT / "scripts/with-port-lock.sh"), sys.executable, "-B", *sys.argv])
     sys.exit(main())

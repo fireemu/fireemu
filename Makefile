@@ -1,3 +1,12 @@
+# Acquire before prerequisites, including the reference comparisons. Each verify-all
+# layer invokes make separately, so concurrent sanitizer and differential jobs queue here.
+PORT_GOALS := test test-serial test-asan test-leaks diff-test diff-test-public-rest public-rest-core public-rest-functions public-rest-dotenv conformance conformance-reference conformance-slow conformance-all verify-all-serial
+ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter $(PORT_GOALS),$(MAKECMDGOALS))),)
+.NOTPARALLEL:
+.PHONY: $(MAKECMDGOALS)
+$(MAKECMDGOALS):
+	@sh scripts/with-port-lock.sh $(MAKE) --no-print-directory -j1 $@
+else
 # The system clang where there is one (what tmtc's source replays and the sanitizer builds use, so one object
 # tree serves them all); GCC builds clean too (make CC=gcc).
 ifeq ($(origin CC),default)
@@ -205,6 +214,8 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 .PHONY: conformance conformance-urls conformance-origin conformance-disposition conformance-jwt conformance-tz diff-order-fuzz diff-btree-fuzz conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc conformance-grpc-java
 CONFORMANCE_ORACLE_TARGET_DIR ?= build/conformance-oracle
 WITH_ORACLE = python3 -B test/conformance/run_with_oracle.py "$(CONFORMANCE_ORACLE_TARGET_DIR)"
+WITH_DIFF_DEBUG = python3 -B test/conformance/run_with_oracle.py --diff debug "$(QUERY_ORACLE_DIR)"
+WITH_DIFF_RELEASE = python3 -B test/conformance/run_with_oracle.py --diff release "$(QUERY_ORACLE_DIR)"
 WITH_HTTP_SIG = python3 -B test/conformance/run_with_oracle.py --http-sig build/http-sig
 conformance-oracle:
 	$(WITH_ORACLE)
@@ -351,6 +362,7 @@ test-random-sources:
 	sh scripts/check-random-sources.sh
 
 test: test-random-sources test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+	sh test/port-lock.sh
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	@$(MAKE) --no-print-directory test-cli-hub-clients
@@ -760,8 +772,7 @@ build/conformance/google_json.so: native/json/femu_google_json.c native/json/fem
 .PHONY: conformance-google-json
 conformance: conformance-google-json
 conformance-google-json: build/conformance/google_json.so
-	CARGO_BUILD_JOBS=4 cargo build --target-dir "$(QUERY_ORACLE_DIR)" --locked --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)"
-	python3 test/conformance/compare_google_json.py $< "$(QUERY_ORACLE_DIR)/debug/femu-diff-oracle"
+	$(WITH_DIFF_DEBUG) python3 test/conformance/compare_google_json.py $< @oracle@
 
 .PHONY: diff-google-json
 diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-google-json)
@@ -775,10 +786,9 @@ build/conformance/json_esf_driver: $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,test/confo
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
 conformance-json-esf: build/conformance/json_esf_driver
-	cargo build --target-dir "$(QUERY_ORACLE_DIR)" --locked -j4 --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)"
 	pict verification/pict/json-esf-diagnostics.pict /e:verification/pict/json-esf-diagnostics.seed.tsv > build/conformance/json-esf.tsv
 	pict-check verification/pict/json-esf-diagnostics.pict verification/pict/json-esf-diagnostics.seed.tsv build/conformance/json-esf.tsv
-	python3 -B test/conformance/compare_json_esf.py "$(QUERY_ORACLE_DIR)/debug/femu-diff-oracle"
+	$(WITH_DIFF_DEBUG) python3 -B test/conformance/compare_json_esf.py @oracle@
 
 build/conformance/toml_raw_dump: $(OBJ_ROOT)/cli/test/conformance/toml_raw_dump.o $(CONFORMANCE_LIB_OBJS)
 	@mkdir -p build/conformance
@@ -846,8 +856,7 @@ build/conformance/cel_program_driver: test/conformance/cel_program_driver.c $(fi
 conformance-cel-programs: build/conformance/cel_program_driver
 	cd test/external/cel-spec && shasum -a 256 -c SHA256SUMS && python3 extract.py | cmp - selected.json
 	cd verification/pict && pict-check rules_layers.pict rules_layers.seed.tsv rules_layers.tsv
-	cargo build --target-dir "$(QUERY_ORACLE_DIR)" --release --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)"
-	python3 test/conformance/compare_cel_programs.py $< "$(QUERY_ORACLE_DIR)/release/femu-diff-oracle"
+	$(WITH_DIFF_RELEASE) python3 test/conformance/compare_cel_programs.py $< @oracle@
 
 conformance: conformance-oracle-sources conformance-oracle-deps conformance-cel-programs
 
@@ -869,8 +878,7 @@ conformance-proto-diag: build/conformance/proto_diag
 	cmp build/proto_schema.inc native/codec/femu_pb_schema.inc
 	pict verification/pict/proto_diag.pict /e:verification/pict/proto_diag.seed.tsv >build/proto_diag.tsv
 	pict-check verification/pict/proto_diag.pict verification/pict/proto_diag.seed.tsv build/proto_diag.tsv
-	cargo build --target-dir "$(QUERY_ORACLE_DIR)" --locked --release --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)"
-	$(PROTO_DIAG_PY) "$(QUERY_ORACLE_DIR)/release/femu-diff-oracle"
+	$(WITH_DIFF_RELEASE) $(PROTO_DIAG_PY) @oracle@
 
 .PHONY: conformance-grpc-diag
 build/conformance/grpc_diag_driver: test/conformance/grpc_diag_driver.c native/wire/femu_grpc_diag.c native/wire/femu_grpc_diag.h native/wire/femu_wire.c native/wire/generated/FemuWireSpec.c $(BASE_SRCS)
@@ -878,8 +886,7 @@ build/conformance/grpc_diag_driver: test/conformance/grpc_diag_driver.c native/w
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
 
 conformance-grpc-diag: build/conformance/grpc_diag_driver
-	cargo build --locked --manifest-path tools/grpc-oracle/Cargo.toml --target-dir build/grpc-oracle
-	python3 -B test/conformance/grpc_diag.py
+	python3 -B test/conformance/run_with_oracle.py --grpc build/grpc-oracle python3 -B test/conformance/grpc_diag.py @oracle@
 
 # Aggregate conformance tiers and machine-generated conformance report.
 # - `conformance`: fast standalone spec/library suites (plus diff-pipeline-double; no VM or full public-rest matrix).
@@ -935,8 +942,7 @@ build/conformance/own_grammars_driver: $(OWN_GRAMMAR_OBJS)
 .PHONY: conformance-own-grammars
 conformance: conformance-own-grammars
 conformance-own-grammars: build/conformance/own_grammars_driver
-	cargo build --target-dir "$(QUERY_ORACLE_DIR)" --locked -j4 --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)"
-	python3 test/conformance/compare_own_grammars.py $< "$(QUERY_ORACLE_DIR)/debug/femu-diff-oracle"
+	$(WITH_DIFF_DEBUG) python3 test/conformance/compare_own_grammars.py $< @oracle@
 
 OWN_CBMC = PATH="/usr/bin:$$PATH" cbmc -DFEMU_SCALAR_SCANS $(CPPFLAGS) --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null
 .PHONY: verify-own-grammars
@@ -1031,8 +1037,7 @@ conformance: diff-query-fuzz
 diff-test: diff-query-fuzz
 QUERY_ORACLE_DIR ?= $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)
 diff-query-fuzz: build/femu_cli build/conformance/query_driver build/conformance/misc_driver
-	cargo build --locked -j4 --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" --target-dir "$(QUERY_ORACLE_DIR)"
-	python3 -B test/conformance/compare_query.py "$(QUERY_ORACLE_DIR)/debug/femu-diff-oracle" $(QUERY_FUZZ_INPUT)
+	$(WITH_DIFF_DEBUG) python3 -B test/conformance/compare_query.py @oracle@ $(QUERY_FUZZ_INPUT)
 
 .PHONY: diff-query-transform
 conformance-reference: diff-query-transform
@@ -1073,3 +1078,5 @@ verify-http1-framing list-http1-framing:
 	  cbmc build/conformance/http1_framing.i --function "$$@" --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null >build/conformance/http1_framing_$${proof%%:*}.log 2>&1 || { tail -40 build/conformance/http1_framing_$${proof%%:*}.log; exit 1; }; \
 	  echo "$${proof%%:*}: $$(tail -1 build/conformance/http1_framing_$${proof%%:*}.log)"; \
 	done
+
+endif # port-intensive goals

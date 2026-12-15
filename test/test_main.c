@@ -4708,6 +4708,42 @@ static femu_cel_err_t cel_compile_call_chain(int fn_count, int root, femu_cel_ru
 #define CEL_F FEMU_CEL_DECISION_DENY
 #define CEL_E FEMU_CEL_DECISION_SOFT_ERROR
 
+static FEMU_TEST_NOINLINE void test_re2_linear_search(void) {
+  char input[10001];
+  memset(input, 'a', sizeof(input) - 1U);
+  input[10000] = 0;
+  femu_slice_t text = femu_slice_from_cstr(input);
+  const char *patterns[] = {"(?:.*a){25}b", "a.*b|a"};
+  for (size_t k = 0; k < 2; ++k) {
+    femu_arena_t arena;
+    femu_re2_prog_t prog;
+    femu_slice_t result, *parts;
+    size_t count;
+    CHECK(femu_arena_init(&arena, 4096U));
+    CHECK(femu_re2_compile(femu_slice_from_cstr(patterns[k]), &prog) == FEMU_RE2_OK);
+    clock_t start = clock();
+    CHECK(femu_re2_replace_all(&prog, text, femu_slice_from_cstr("x"), &arena, &result) == FEMU_RE2_OK);
+    CHECK(clock() - start < CLOCKS_PER_SEC);
+    CHECK(result.len == text.len);
+    for (size_t i = 0; i < result.len; ++i) CHECK(result.ptr[i] == (k ? 'x' : 'a'));
+    start = clock();
+    CHECK(femu_re2_split(&prog, text, &arena, &parts, &count) == FEMU_RE2_OK);
+    CHECK(clock() - start < CLOCKS_PER_SEC);
+    CHECK(count == 1U);
+    if (k) CHECK(parts[0].len == 0U);
+    if (!k) CHECK(parts[0].len == text.len && memcmp(parts[0].ptr, input, text.len) == 0);
+    input[9999] = 'b';
+    femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U] = {0};
+    CHECK(femu_re2_find(&prog, text, groups));
+    CHECK(groups[0].ptr == text.ptr && groups[0].len == text.len);
+    CHECK(femu_re2_replace_all(&prog, text, femu_slice_from_cstr("x"), &arena, &result) == FEMU_RE2_OK);
+    CHECK(result.len == 1U && result.ptr[0] == 'x');
+    input[9999] = 'a';
+    femu_re2_destroy(&prog);
+    femu_arena_destroy(&arena);
+  }
+}
+
 /* Unicode classes and case folding as the reference's Rules engine reads them (Rust's char properties and
  * to_lowercase / to_uppercase, generated/femu_re2_unicode.h). Expected values from tools/conformance-oracle `regex`;
  * test/conformance/compare_re2.py compares 281 such patterns on every code point. */
@@ -30870,6 +30906,7 @@ void test_google_json(void);
   X(run_pict_http_h2c_grpc_wire) \
   X(run_pict_re2_nfa_regex) \
   X(run_pict_cel_security_rules) \
+  X(test_re2_linear_search) \
   X(test_re2_unicode_classes) \
   X(test_rules_report) \
   X(test_cel_reference_builtin_parity) \
