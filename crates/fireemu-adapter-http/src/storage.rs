@@ -8162,7 +8162,7 @@ fn xml_style_put(
 /// without a V4 signature, nothing is checked here. A header the handler does not forward is not
 /// on the request the signature sees (`check_signed_headers` has refused it by then).
 fn verify_signed_url(state: &StorageState, req: &StorageRequest) -> Result<(), StorageResponse> {
-    use crate::storage_signature::{verify_v4, SignedRequest, Verdict};
+    use crate::storage_signature::{verify_v4_with_body, SignedRequest, Verdict};
     if !state.is_strict() {
         return Ok(());
     }
@@ -8179,7 +8179,7 @@ fn verify_signed_url(state: &StorageState, req: &StorageRequest) -> Result<(), S
     if let Some(host) = &req.host {
         headers.insert("host".to_owned(), vec![host.clone()]);
     }
-    let verdict = verify_v4(
+    let verdict = verify_v4_with_body(
         &keys,
         &SignedRequest {
             method: &req.method,
@@ -8187,6 +8187,7 @@ fn verify_signed_url(state: &StorageState, req: &StorageRequest) -> Result<(), S
             query: &req.query,
             headers: &headers,
         },
+        &req.body,
     );
     let Verdict::Mismatch {
         string_to_sign,

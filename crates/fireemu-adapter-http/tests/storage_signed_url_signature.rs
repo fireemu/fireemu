@@ -164,7 +164,11 @@ fn sign(
     for (n, v) in signed_headers {
         writeln!(headers, "{n}:{v}").unwrap();
     }
-    let canonical = format!("{method}\n{path}\n{query}\n{headers}\n{names}\nUNSIGNED-PAYLOAD");
+    let payload = signed_headers
+        .iter()
+        .find(|(name, _)| *name == "x-goog-content-sha256")
+        .map_or("UNSIGNED-PAYLOAD", |(_, value)| *value);
+    let canonical = format!("{method}\n{path}\n{query}\n{headers}\n{names}\n{payload}");
     let to_sign = format!(
         "GOOG4-RSA-SHA256\n{date}\n{scope}\n{}",
         hex(&Sha256::digest(canonical.as_bytes()))
@@ -232,6 +236,47 @@ fn a_correctly_signed_upload_is_stored() {
     let r = handle(&s, put(&signed_put("up/a.png"), &SENT, b"png!"));
     assert_eq!(r.status, 200, "{}", text(&r));
     assert!(exists(&s, "up/a.png"));
+}
+
+#[test]
+fn signed_payload_hash_binds_both_creation_and_replacement() {
+    let s = strict_with_key();
+    let object = "up/hash";
+    let hash = hex(&Sha256::digest(b"good"));
+    let headers = [("host", HOST), ("x-goog-content-sha256", hash.as_str())];
+    let url = sign(key(), EMAIL, "PUT", object, DATE, "3600", &headers);
+    let upload = |body: &[u8]| handle(&s, put(&url, &headers[1..], body));
+    let reject = || {
+        let r = upload(b"evil");
+        assert_eq!(r.status, 403, "{}", text(&r));
+        assert!(text(&r).contains("<Code>SignatureDoesNotMatch</Code>"));
+    };
+    reject();
+    assert!(!exists(&s, object));
+    let ok = upload(b"good");
+    assert_eq!(ok.status, 200, "{}", text(&ok));
+    reject();
+    let read = sign(key(), EMAIL, "GET", object, DATE, "3600", &[("host", HOST)]);
+    let stored = handle(&s, request("GET", &read, &[], b""));
+    assert_eq!(stored.status, 200);
+    assert_eq!(&stored.body[..], b"good");
+}
+
+#[test]
+fn signed_payload_hash_checks_format_even_with_portless_host() {
+    let s = strict_with_key();
+    let upper = hex(&Sha256::digest(b"good")).to_ascii_uppercase();
+    for (value, status) in [
+        (&upper[..63], 403),
+        (&"z".repeat(64)[..], 403),
+        (upper.as_str(), 200),
+        ("UNSIGNED-PAYLOAD", 200),
+    ] {
+        let headers = [("host", "127.0.0.1"), ("x-goog-content-sha256", value)];
+        let url = sign(key(), EMAIL, "PUT", "up/format", DATE, "3600", &headers);
+        let r = handle(&s, put(&url, &headers[1..], b"good"));
+        assert_eq!(r.status, status, "{value}: {}", text(&r));
+    }
 }
 
 #[test]
