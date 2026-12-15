@@ -491,6 +491,9 @@ parse_conformance_oracle_sources = _regex_parser(
     r"(\d+) source files and (\d+) oracle excerpts checked, (\d+) changes",
     lambda m: int(m.group(1)) + int(m.group(2)), lambda m: int(m.group(3)), lambda m: 0,
     lambda m: f"{m.group(1)} files, {m.group(2)} excerpts")
+parse_conformance_proto_priority = _regex_parser(
+    r"(\d+) cases, \d+ observed differences, (\d+) known, (\d+) unexplained",
+    lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: int(m.group(2)))
 parse_conformance_proto_diag = _regex_parser(
     r"(\d+) cases, (\d+) invalid strings, (\d+) differences",
     lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: 0,
@@ -544,6 +547,7 @@ PARSERS = {
     "conformance_cel_programs": parse_conformance_cel_programs,
     "conformance_grpc_diag": parse_conformance_grpc_diag,
     "conformance_oracle_sources": parse_conformance_oracle_sources,
+    "conformance_proto_priority": parse_conformance_proto_priority,
     "conformance_proto_diag": parse_conformance_proto_diag,
     "conformance_toml_spec": parse_conformance_toml_spec,
     "conformance_toml_library": parse_conformance_toml_library,

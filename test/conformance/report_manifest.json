@@ -760,6 +760,51 @@
       "oracle_version": "fireemu b36fa01dd",
       "requires": [],
       "parser": "conformance_oracle_sources"
+    },
+    {
+      "target": "conformance-proto-priority",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firestore protobuf error precedence",
+      "source_dirs": [
+        "native/codec/",
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu (h2c gRPC responses)",
+      "oracle_version": "fireemu 0.79.4",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE",
+        "pict-check",
+        "uv"
+      ],
+      "parser": "conformance_proto_priority"
+    },
+    {
+      "target": "conformance-proto-binary",
+      "tier": "slow",
+      "aggregates": [
+        "conformance-slow",
+        "conformance-all"
+      ],
+      "component": "TestAllTypesProto3 binary input and output",
+      "source_dirs": [
+        "native/codec/"
+      ],
+      "oracle_kind": "spec",
+      "oracle_name": "Google protobuf conformance_test_runner",
+      "oracle_version": "v21.12 (f0dc78d7e6e331b8c6bb2d5283e06aa26883ca7c)",
+      "requires": [
+        "sbx",
+        "protoc",
+        "uv",
+        "pict-check",
+        "curl"
+      ],
+      "parser": "cases_differences"
     }
   ]
 }

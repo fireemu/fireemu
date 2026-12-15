@@ -47,3 +47,18 @@ void proof_grpc_render(void) {
     if (d.cause == FEMU_GRPC_DIAG_COMPLETE) assert(raw.code == FEMU_GRPC_OK);
   }
 }
+
+void proof_grpc_message_escape(void) {
+  femu_arena_t arena;
+  if (!femu_arena_init_bounded(&arena, 32, 32)) return;
+  bool tonic = nondet_bool();
+  uint8_t b = nondet_byte();
+  femu_slice_t result;
+  if (grpc_encode_message(femu_slice_from_bytes(&b, 1), tonic, &arena, &result)) {
+    bool escape = tonic ? femu_grpc_tonic_escape(b) : FemuWireSpec_grpc_msg_needs_pct_encode(b);
+    assert(result.len == (escape ? 3 : 1));
+    assert(result.ptr[0] == (escape ? '%' : b));
+    if (b == ' ' && tonic) assert(result.ptr[1] == '2' && result.ptr[2] == '0');
+  }
+  femu_arena_destroy(&arena);
+}

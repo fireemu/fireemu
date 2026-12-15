@@ -129,6 +129,7 @@ uint32_t femu_grpc_read_nanos_class(uint32_t nanos)
 #include <string.h>
 
 #include "FemuWireSpec.h"
+#include "femu_grpc_diag.h"
 
 static size_t write_u64_dec(uint8_t *dst, uint64_t val) {
   uint8_t rev[20];
@@ -1223,15 +1224,16 @@ femu_wire_err_t femu_grpc_parse_message(femu_slice_t buf,
   return FEMU_WIRE_OK;
 }
 
-bool femu_grpc_percent_encode_message(femu_slice_t msg,
+static bool grpc_encode_message(femu_slice_t msg, bool tonic,
                                       femu_arena_t *arena,
                                       femu_slice_t *out_encoded) {
   if (arena == NULL || out_encoded == NULL || (msg.len > 0U && msg.ptr == NULL)) {
     return false;
   }
+  if (msg.len > SIZE_MAX / 3U) return false;
   size_t out_cap = 0U;
   for (size_t i = 0U; i < msg.len; i++) {
-    out_cap += FemuWireSpec_grpc_msg_needs_pct_encode(msg.ptr[i]) ? 3U : 1U;
+    out_cap += (tonic ? femu_grpc_tonic_escape(msg.ptr[i]) : FemuWireSpec_grpc_msg_needs_pct_encode(msg.ptr[i])) ? 3U : 1U;
   }
   uint8_t *dst = (uint8_t *)femu_arena_alloc(arena, out_cap > 0U ? out_cap : 1U);
   if (dst == NULL) {
@@ -1241,7 +1243,7 @@ bool femu_grpc_percent_encode_message(femu_slice_t msg,
   size_t pos = 0U;
   for (size_t i = 0U; i < msg.len; i++) {
     uint8_t b = msg.ptr[i];
-    if (FemuWireSpec_grpc_msg_needs_pct_encode(b)) {
+    if (tonic ? femu_grpc_tonic_escape(b) : FemuWireSpec_grpc_msg_needs_pct_encode(b)) {
       dst[pos++] = '%';
       dst[pos++] = (uint8_t)kHexUpper[(b >> 4U) & 0xFU];
       dst[pos++] = (uint8_t)kHexUpper[b & 0xFU];
@@ -1251,6 +1253,10 @@ bool femu_grpc_percent_encode_message(femu_slice_t msg,
   }
   *out_encoded = femu_slice_from_bytes(dst, pos);
   return true;
+}
+
+bool femu_grpc_percent_encode_message(femu_slice_t msg, femu_arena_t *arena, femu_slice_t *out_encoded) {
+  return grpc_encode_message(msg, false, arena, out_encoded);
 }
 
 /* --- RFC 7541 HPACK Static Table (61 Entries) + Huffman Decoder + Request Header Block --- */
@@ -1885,7 +1891,7 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
                                      uint32_t grpc_status,
                                      femu_slice_t grpc_message,
                                      const femu_slice_t *opt_pb_body,
-                                     bool response_open,
+                                     bool response_open, bool tonic,
                                      const femu_http_header_t *headers,
                                      size_t header_count,
                                      femu_slice_t *out_frames) {
@@ -1900,7 +1906,7 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
   }
   femu_slice_t pct_msg = femu_slice_from_bytes(NULL, 0U);
   if (grpc_message.len > 0U) {
-    if (!femu_grpc_percent_encode_message(grpc_message, arena, &pct_msg)) {
+    if (!grpc_encode_message(grpc_message, tonic, arena, &pct_msg)) {
       return false;
     }
   }
@@ -2003,13 +2009,20 @@ static bool grpc_encode_unary_response(femu_arena_t *arena,
 bool femu_grpc_encode_unary_response(femu_arena_t *arena, uint32_t stream_id, uint32_t grpc_status,
                                      femu_slice_t grpc_message, const femu_slice_t *opt_pb_body,
                                      femu_slice_t *out_frames) {
-  return grpc_encode_unary_response(arena, stream_id, grpc_status, grpc_message, opt_pb_body, false, NULL, 0U, out_frames);
+  return grpc_encode_unary_response(arena, stream_id, grpc_status, grpc_message, opt_pb_body, false, false, NULL, 0U, out_frames);
 }
 
 bool femu_grpc_encode_unary_refusal(femu_arena_t *arena, uint32_t stream_id, uint32_t grpc_status,
                                     femu_slice_t grpc_message, const femu_http_header_t *headers, size_t header_count,
                                     femu_slice_t *out_frames) {
-  return grpc_encode_unary_response(arena, stream_id, grpc_status, grpc_message, NULL, false, headers, header_count, out_frames);
+  /* The emulator sends the rewritten recursion status directly. Production splits it into trailers and normalizes the message again. */
+  static const char prefix[] = "failed to decode Protobuf message:";
+  static const char suffix[] = "recursion limit reached";
+  bool rewritten = grpc_status == FEMU_GRPC_INVALID_ARGUMENT && grpc_message.ptr &&
+                   grpc_message.len >= sizeof prefix + sizeof suffix - 2U &&
+                   !memcmp(grpc_message.ptr, prefix, sizeof prefix - 1U) &&
+                   !memcmp(grpc_message.ptr + (grpc_message.len - (sizeof suffix - 1U)), suffix, sizeof suffix - 1U);
+  return grpc_encode_unary_response(arena, stream_id, grpc_status, grpc_message, NULL, false, rewritten, headers, header_count, out_frames);
 }
 
 bool femu_h2_encode_status_response(femu_arena_t *arena,
@@ -2103,7 +2116,7 @@ bool femu_grpc_encode_response_trailers_with_metadata(femu_arena_t *arena,
                                         const femu_http_header_t *headers,
                                         size_t header_count,
                                         femu_slice_t *out_frame) {
-  return grpc_encode_unary_response(arena, stream_id, grpc_status, grpc_message, NULL, true, headers, header_count, out_frame);
+  return grpc_encode_unary_response(arena, stream_id, grpc_status, grpc_message, NULL, true, false, headers, header_count, out_frame);
 }
 
 #endif /* !C2PULSE */
