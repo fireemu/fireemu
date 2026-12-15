@@ -889,6 +889,7 @@ impl Site {
             );
         }
     }
+    #[allow(clippy::too_many_lines)]
     async fn route(self: Arc<Self>, request: Request<Incoming>) -> Response<Body> {
         use fireemu_core_session::host_guard::HttpVersion;
         let request_authority = request
@@ -931,9 +932,15 @@ impl Site {
                 // the host the request came to, as the guard above admitted it: only a plain
                 // host (and port) can be put in front of the path
                 let host = request
-                    .headers()
-                    .get(hyper::header::HOST)
-                    .and_then(|value| value.to_str().ok())
+                    .uri()
+                    .authority()
+                    .map(hyper::http::uri::Authority::as_str)
+                    .or_else(|| {
+                        request
+                            .headers()
+                            .get(hyper::header::HOST)
+                            .and_then(|value| value.to_str().ok())
+                    })
                     .filter(|host| is_plain_host(host));
                 // a Host that is not plain (a `/`, `\\`, `@`, `?`, `#`, a space or a control
                 // character, an escape) cannot start an absolute URL on this origin: refused,

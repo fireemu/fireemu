@@ -25069,6 +25069,7 @@ fn a_valid_since_in_the_sign_in_second_records_the_same_second_notice() {
 /// Custom attributes Gson parsing and diagnostics observed in production
 /// (AUTH-CUSTOM-ATTRS-20261215).
 #[test]
+#[allow(clippy::too_many_lines)]
 fn custom_attributes_gson_acceptance_and_diagnostics_match_production() {
     let s = strict_state();
     let (status, _) = admin(

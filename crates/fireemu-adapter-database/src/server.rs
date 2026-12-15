@@ -600,7 +600,11 @@ fn upgrade(shared: &Arc<Shared>, mut request: Request<Incoming>) -> Response<Bod
         || request.uri().path().to_owned(),
         |pq| pq.as_str().to_owned(),
     );
-    let host = header(&request, "host").map(str::to_owned);
+    let host = request
+        .uri()
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .or_else(|| header(&request, "host").map(str::to_owned));
     let (opened, limit) = {
         let _admitted = shared
             .config

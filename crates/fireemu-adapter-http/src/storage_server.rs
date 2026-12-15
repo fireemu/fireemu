@@ -632,10 +632,15 @@ async fn respond(
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();
     let host = req
-        .headers()
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+        .uri()
+        .authority()
+        .map(|a| a.as_str().to_owned())
+        .or_else(|| {
+            req.headers()
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        });
     let mut headers = std::collections::BTreeMap::new();
     let mut duplicated: Vec<&str> = Vec::new();
     for name in FORWARDED_HEADERS {
@@ -667,6 +672,10 @@ async fn respond(
         } else if let Some(value) = value {
             headers.insert((*name).to_owned(), value);
         }
+    }
+    if let Some(authority) = req.uri().authority() {
+        // RFC 9112 section 3.2.2: absolute-form authority supersedes Host for downstream checks.
+        headers.insert("host".to_owned(), authority.as_str().to_owned());
     }
     if !duplicated.is_empty() {
         headers.insert(

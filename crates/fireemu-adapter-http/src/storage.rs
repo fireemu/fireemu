@@ -4321,13 +4321,15 @@ fn handle_request(
             entity,
         } => gcs_acl_entry_delete(state, &bucket, &name, &entity),
         Route::GcsUpload { bucket } => gcs_upload(state, &bucket, req, &params, &host, &admitted),
+        Route::FormUpload { .. } | Route::XmlStyle { .. } if has_xml_multipart_query(&params) => {
+            Err(xml_error(
+                400,
+                "NotImplemented",
+                "A header or query you provided requested a function that is not implemented.",
+                Some("XML multipart uploads are not implemented."),
+            ))
+        }
         Route::FormUpload { bucket } => form_upload(state, &bucket, req),
-        Route::XmlStyle { .. } if has_xml_multipart_query(&params) => Err(xml_error(
-            400,
-            "NotImplemented",
-            "A header or query you provided requested a function that is not implemented.",
-            Some("XML multipart uploads are not implemented."),
-        )),
         Route::XmlStyle { bucket, name } if req.method == "PUT" => {
             xml_style_put(state, &bucket, &name, req, &params)
         }

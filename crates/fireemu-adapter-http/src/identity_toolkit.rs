@@ -11622,15 +11622,19 @@ fn scan_json_number(bytes: &[u8], cursor: &mut usize) -> bool {
     true
 }
 
+fn skip_json_ws(bytes: &[u8], cursor: &mut usize) {
+    while matches!(bytes.get(*cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        *cursor += 1;
+    }
+}
+
 fn scan_json_value(attrs: &str, cursor: &mut usize, depth: usize) -> bool {
     const MAX_DEPTH: usize = 128;
     if depth > MAX_DEPTH {
         return false;
     }
     let bytes = attrs.as_bytes();
-    while matches!(bytes.get(*cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-        *cursor += 1;
-    }
+    skip_json_ws(bytes, cursor);
     match bytes.get(*cursor) {
         Some(&b'"') => scan_json_string(attrs, cursor),
         Some(b'-' | b'0'..=b'9') => scan_json_number(bytes, cursor),
@@ -11666,9 +11670,7 @@ fn scan_json_value(attrs: &str, cursor: &mut usize, depth: usize) -> bool {
         }
         Some(&b'[') => {
             *cursor += 1;
-            while matches!(bytes.get(*cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                *cursor += 1;
-            }
+            skip_json_ws(bytes, cursor);
             if bytes.get(*cursor) == Some(&b']') {
                 *cursor += 1;
                 return true;
@@ -11677,9 +11679,7 @@ fn scan_json_value(attrs: &str, cursor: &mut usize, depth: usize) -> bool {
                 if !scan_json_value(attrs, cursor, depth + 1) {
                     return false;
                 }
-                while matches!(bytes.get(*cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                    *cursor += 1;
-                }
+                skip_json_ws(bytes, cursor);
                 match bytes.get(*cursor) {
                     Some(&b',') => *cursor += 1,
                     Some(&b']') => {
@@ -11692,23 +11692,17 @@ fn scan_json_value(attrs: &str, cursor: &mut usize, depth: usize) -> bool {
         }
         Some(&b'{') => {
             *cursor += 1;
-            while matches!(bytes.get(*cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                *cursor += 1;
-            }
+            skip_json_ws(bytes, cursor);
             if bytes.get(*cursor) == Some(&b'}') {
                 *cursor += 1;
                 return true;
             }
             loop {
-                while matches!(bytes.get(*cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                    *cursor += 1;
-                }
+                skip_json_ws(bytes, cursor);
                 if !scan_json_string(attrs, cursor) {
                     return false;
                 }
-                while matches!(bytes.get(*cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                    *cursor += 1;
-                }
+                skip_json_ws(bytes, cursor);
                 if bytes.get(*cursor) != Some(&b':') {
                     return false;
                 }
@@ -11716,9 +11710,7 @@ fn scan_json_value(attrs: &str, cursor: &mut usize, depth: usize) -> bool {
                 if !scan_json_value(attrs, cursor, depth + 1) {
                     return false;
                 }
-                while matches!(bytes.get(*cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                    *cursor += 1;
-                }
+                skip_json_ws(bytes, cursor);
                 match bytes.get(*cursor) {
                     Some(&b',') => *cursor += 1,
                     Some(&b'}') => {
@@ -11797,7 +11789,11 @@ fn malformed_custom_attributes_message(attrs: &str) -> String {
             cursor += 1;
         }
         let mut after_val = cursor;
-        if scan_json_value(attrs, &mut after_val, 0) && attrs[after_val..].trim().is_empty() {
+        if scan_json_value(attrs, &mut after_val, 0)
+            && attrs[after_val..]
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
             let (line, column) = gson_line_col(attrs, attrs.len(), 1);
             return format!(
                 "INVALID_CLAIMS : java.io.EOFException: End of input at line {line} column {column} path $.{key}"
