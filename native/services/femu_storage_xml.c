@@ -285,9 +285,18 @@ femu_slice_t femu_storage_host_without_port(femu_slice_t host) {
   return name;
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static _Thread_local size_t escape_countdown;
+
+void femu_test_xml_escape_fail_at(size_t index) { escape_countdown = index; }
+#endif
+
 femu_slice_t femu_storage_xml_escape(femu_slice_t text, femu_arena_t *arena) {
   size_t n = 0U;
   for (size_t i = 0U; i < text.len; i++) n += text.ptr[i] == '&' ? 5U : ((text.ptr[i] == '<' || text.ptr[i] == '>') ? 4U : 1U);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (escape_countdown && --escape_countdown == 0) return femu_slice_from_bytes(NULL, 0U);
+#endif
   uint8_t *out = (uint8_t *)femu_arena_alloc(arena, n + 1U);
   if (out == NULL) return femu_slice_from_bytes(NULL, 0U);
   size_t o = 0U;

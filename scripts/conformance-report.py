@@ -695,6 +695,78 @@ def worktree_sha256() -> str:
     return digest.hexdigest()
 
 
+def reference_commit(root: Path) -> str | None:
+    """Read a snapshot's revision without invoking Git in the reference checkout."""
+    git = root / ".git"
+    if git.is_file():
+        git = root / git.read_text().strip().removeprefix("gitdir: ")
+    if not (git / "HEAD").is_file():
+        return None
+    head = (git / "HEAD").read_text().strip()
+    if head.startswith("ref: "):
+        ref = head[5:]
+        if not ref.startswith("refs/") or ".." in Path(ref).parts:
+            raise ValueError("invalid reference HEAD")
+        if (git / "commondir").is_file():
+            git = git / (git / "commondir").read_text().strip()
+        if (git / ref).is_file():
+            head = (git / ref).read_text().strip()
+        else:
+            packed = git / "packed-refs"
+            lines = packed.read_text().splitlines() if packed.is_file() else []
+            head = next((line.split()[0] for line in lines if line.endswith(" " + ref)), None)
+            if head is None:
+                return None  # Unborn branch.
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+        raise ValueError("invalid reference revision")
+    return head
+
+
+def reference_sources(root: Path) -> dict:
+    """Include dirty and untracked inputs, even in a source export without Git metadata."""
+    digest = hashlib.sha256()
+
+    def add(path: Path):
+        digest.update(os.fsencode(path.relative_to(root)) + b"\0")
+        digest.update(file_sha256(path).encode())
+
+    def visit(directory: Path, ancestors: set):
+        identity = directory.resolve(strict=True)
+        if identity in ancestors:
+            raise ValueError("cyclic directory link in reference sources")
+        parents = ancestors | {identity}
+        for path in sorted(directory.iterdir()):
+            if path.name in {".git", ".worktree", "docs.local", "target", "node_modules", "__pycache__"}:
+                continue
+            if path.is_dir():
+                visit(path, parents)
+            elif path.is_file():
+                add(path)
+            else:
+                raise ValueError("unsupported entry in reference sources")
+
+    visit(root, set())
+    # The schedule comparison imports these installed modules directly.
+    firebase = root / "conformance/node_modules/firebase-tools"
+    for name in ("package.json", "lib/functions/env.js", "lib/error.js"):
+        if (firebase / name).is_file():
+            add(firebase / name)
+    return {"path": str(root), "commit": reference_commit(root), "sha256": digest.hexdigest()}
+
+
+def reference_checkouts():
+    requested = os.environ.get("FEMU_REFERENCE_REPO")
+    # The Cargo path dependencies and the provenance checks have distinct defaults.
+    roots = [Path(requested)] if requested else [ROOT.parent / "firebase-emulator", Path.home() / "work/firebase-emulator"]
+    if not requested:
+        # run-diff-test.sh also looks beside the main checkout when it runs from a linked worktree.
+        common = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True)
+        if common.returncode == 0 and common.stdout.strip():
+            roots.append(Path(common.stdout.strip()).parent.parent / "firebase-emulator")
+    return [reference_sources(root) for root in dict.fromkeys(p.resolve() for p in roots) if root.is_dir()]
+
+
 def reference_info():
     ref = os.environ.get("FEMU_FIREEMU_REFERENCE", "")
     if not ref or not os.path.isfile(ref) or not os.access(ref, os.X_OK):
@@ -856,6 +928,7 @@ def main() -> int:
         "reference_version": ref_ver,
         "reference_sha256": file_sha256(Path(ref_bin)) if ref_bin else None,
         "reference_repo": os.environ.get("FEMU_REFERENCE_REPO"),
+        "reference_sources": reference_checkouts(),
     }
     generated_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 

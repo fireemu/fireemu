@@ -44,6 +44,7 @@
 #include "femu_server.h"
 #include "femu_control_sessions.h"
 #include "femu_storage_form.h"
+#include "femu_storage_xml.h"
 #include "femu_services.h"
 #include "femu_eventarc_channels.h"
 #include "femu_services_internal.h"
@@ -26240,6 +26241,13 @@ static FEMU_TEST_NOINLINE void test_storage_mpu_lifecycle(void) {
   sp_world_t w;
   sp_world_init(&w, &svc, &arena, &fs_store);
   const char *path = "/bucket1/a&b";
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  for (size_t i = 1; i <= 3; i++) {
+    femu_test_xml_escape_fail_at(i);
+    CHECK(sp_text(&w, "POST", path, "uploads", NULL, NULL, "") == 500U);
+    CHECK(svc.retained_upload_bytes == 0 && !svc.uploads[0].upload_id[0]);
+  }
+#endif
   femu_http_header_t meta[] = {
       {femu_slice_from_cstr("Content-Type"), femu_slice_from_cstr("text/plain")},
       {femu_slice_from_cstr("x-goog-meta-source"), femu_slice_from_cstr("one")},
@@ -26345,6 +26353,17 @@ static FEMU_TEST_NOINLINE void test_storage_mpu_lifecycle(void) {
   CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 200U);
   CHECK(sp_body_has(&w, "<MaxParts>1000</MaxParts>") && !sp_body_has(&w, "<Part>"));
   snprintf(part, sizeof(part), "%s&max-parts=1", query);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  /* One upload with empty markers, then one part with a continuation marker. */
+  for (size_t i = 1; i <= 9; i++) {
+    femu_test_xml_escape_fail_at(i);
+    CHECK(sp_text(&w, "GET", "/bucket1", "uploads", NULL, NULL, NULL) == 500U);
+  }
+  for (size_t i = 1; i <= 12; i++) {
+    femu_test_xml_escape_fail_at(i);
+    CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 500U);
+  }
+#endif
   CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 200U);
   CHECK(sp_body_has(&w, "<NextPartNumberMarker>2</NextPartNumberMarker>") && !sp_body_has(&w, "<PartNumber>10000"));
   snprintf(part, sizeof(part), "%s&part-number-marker=2", query);
@@ -26368,6 +26387,15 @@ static FEMU_TEST_NOINLINE void test_storage_mpu_lifecycle(void) {
   CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 402U);
   CHECK(sp_body_has(&w, "<Code>storageCapacityExceeded</Code>"));
   svc.profile.storage_max_stored_bytes = 0;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  size_t retained_before_completion = svc.retained_upload_bytes;
+  for (size_t i = 1; i <= 4; i++) {
+    femu_test_xml_escape_fail_at(i);
+    CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 500U);
+    CHECK(svc.retained_upload_bytes == retained_before_completion && svc.retained_upload_spill_bytes == 12);
+    CHECK(sp_text(&w, "GET", path, "", NULL, NULL, NULL) == 404U);
+  }
+#endif
   CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 200U);
   CHECK(sp_header(&w, "x-goog-hash", tag, sizeof(tag)) && !strcmp(tag, "crc32c=Nks/tw=="));
   CHECK(svc.retained_upload_spill_bytes == 0 && svc.retained_upload_bytes == 0);

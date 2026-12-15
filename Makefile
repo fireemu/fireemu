@@ -1,7 +1,8 @@
 # Acquire before prerequisites, including the reference comparisons. Each verify-all
 # layer invokes make separately, so concurrent sanitizer and differential jobs queue here.
-PORT_GOALS := test test-serial test-asan test-leaks diff-test diff-test-public-rest public-rest-core public-rest-functions public-rest-dotenv conformance conformance-reference conformance-slow conformance-all verify-all-serial
-ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter $(PORT_GOALS),$(MAKECMDGOALS))),)
+PORT_GOALS := test test-% diff-% public-rest-% conformance conformance-% verify-all-serial bench
+# conformance-report takes the lock itself, and only for live runs (not --from-logs or --check-manifest).
+ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter-out conformance-report,$(filter $(PORT_GOALS),$(MAKECMDGOALS)))),)
 .NOTPARALLEL:
 .PHONY: $(MAKECMDGOALS)
 $(MAKECMDGOALS):
