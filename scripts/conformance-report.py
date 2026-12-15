@@ -165,7 +165,7 @@ def parse_conformance_toml(text: str):
 
 def parse_conformance_hpack(text: str):
     m = re.search(
-        r"hpack conformance:.*?(\d+)\s+spec blocks,\s+(\d+)\s+mutants,\s+(\d+)\s+PICT rows,\s+"
+        r"hpack conformance:.*?(\d+)\s+spec blocks,\s+(\d+)\s+mutants,\s+(\d+)\s+PICT rows,\s+(?:\d+\s+dynamic table probes,\s+)?"
         r"(\d+)\s+blocks compared with Go,\s+(\d+)\s+field lists compared with h2,\s+"
         r"pinned differences\s+(\{[^}]*\}),\s+(\d+)\s+failures",
         text,
@@ -182,7 +182,7 @@ def parse_conformance_hpack(text: str):
 
 
 def parse_scenarios_failures(text: str):
-    m = re.search(r"(\d+)\s+(?:scenarios|rows),\s+(\d+)\s+failures", text)
+    m = re.search(r"(\d+)\s+(?:scenarios|rows),\s+(?:\d+\s+message differences,\s+)?(\d+)\s+failures", text)
     if not m:
         return None, None, None, ""
     return int(m.group(1)), int(m.group(2)), 0, ""
@@ -252,7 +252,7 @@ def parse_conformance_json_esf(text: str):
 
 def parse_conformance_ws(text: str):
     m = re.search(
-        r"websocket:\s+(\d+)\s+RFC 6455 cases.*?,\s+(\d+)\s+mutants,\s+(\d+)\s+handshake keys;\s+(\d+)\s+failures",
+        r"websocket:\s+(\d+)\s+RFC 6455 cases.*?,\s+(\d+)\s+mutants,\s+(?:\d+\s+PICT traces,\s+)?(\d+)\s+handshake keys;\s+(\d+)\s+failures",
         text,
     )
     if not m:
@@ -466,10 +466,22 @@ def parse_conformance_h2spec(text: str):
 
 def parse_diff_test_public_rest(text: str):
     # Count executed python differential script invocations echoed by make/scripts.
-    scripts = re.findall(r"test/differential/[A-Za-z0-9_]+\.py", text)
-    if not scripts:
+    # The recipes are silent (@), so count the scripts they run from the Makefile; set -e stops at the first failure.
+    if not text.strip():
         return None, None, None, ""
-    return len(scripts), 0, 0, "public-rest-core + public-rest-functions scripts"
+    recipe, keep = [], False
+    for line in DEFAULT_MAKEFILE.read_text(encoding="utf-8").splitlines():
+        if re.match(r"^public-rest-(core|functions):", line):
+            keep = True
+            continue
+        if keep and not line.startswith("\t"):
+            keep = False
+        if keep:
+            recipe.append(line)
+    body = "\n".join(recipe)
+    loop = sum(len(m.split()) for m in re.findall(r"for name in ([^;]*);", body))
+    direct = len(re.findall(r"test/differential/[A-Za-z0-9_]+\.py", body))
+    return loop + direct, 0, 0, "public-rest-core + public-rest-functions scripts (counted from the Makefile recipes)"
 
 
 def _regex_parser(pattern, inputs_of, diffs_of, known_of, detail_of=lambda m: ""):
