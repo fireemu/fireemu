@@ -9128,7 +9128,39 @@ static bool fs_handle_put_rules(femu_services_t *svc,
   } else {
     has_jr = femu_json_parse(body, arena, &jr) == FEMU_JSON_OK;
   }
-  if (has_jr && jr.kind == FEMU_JSON_OBJECT) {
+  if (firestore_route) {
+    /* The Firestore route reads only the official envelope, in the reference's words (`fireemu-adapter-grpc`
+     * `rest/mod.rs` `security_rules_route`): `rules.files` must be an array holding one file whose `content` is a
+     * string. */
+    const femu_json_val_t *jrules =
+        jr.kind == FEMU_JSON_OBJECT ? femu_json_object_get(&jr, femu_slice_from_cstr("rules")) : NULL;
+    const femu_json_val_t *jfiles = (jrules != NULL && jrules->kind == FEMU_JSON_OBJECT)
+                                        ? femu_json_object_get(jrules, femu_slice_from_cstr("files"))
+                                        : NULL;
+    if (jfiles == NULL || jfiles->kind != FEMU_JSON_ARRAY) {
+      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                            "rules.files must be an array of {name, content}",
+                            out_status, out_reason, out_content_type, out_body);
+    }
+    if (jfiles->u.array_val.count != 1U) {
+      char count_message[80];
+      (void)snprintf(count_message, sizeof(count_message), "Cloud Firestore takes exactly one rules file, got %zu",
+                     jfiles->u.array_val.count);
+      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", count_message,
+                            out_status, out_reason, out_content_type, out_body);
+    }
+    const femu_json_val_t *jc = jfiles->u.array_val.items[0].kind == FEMU_JSON_OBJECT
+                                    ? femu_json_object_get(&jfiles->u.array_val.items[0],
+                                                           femu_slice_from_cstr("content"))
+                                    : NULL;
+    if (jc == NULL || jc->kind != FEMU_JSON_STRING) {
+      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                            "rules.files[0].content must be the rules source",
+                            out_status, out_reason, out_content_type, out_body);
+    }
+    rsrc = jc->u.str_val;
+    official_envelope = true;
+  } else if (has_jr && jr.kind == FEMU_JSON_OBJECT) {
     const femu_json_val_t *jsrc = femu_json_object_get(&jr, femu_slice_from_cstr("source"));
     if (jsrc != NULL && jsrc->kind == FEMU_JSON_STRING) {
       rsrc = jsrc->u.str_val;

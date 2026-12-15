@@ -66,30 +66,46 @@ def exercise(ready, row):
     return status, payload, after
 
 
+# Bodies outside the official `{"rules": {"files": [{name, content}]}}` envelope, answered on both routes.
+ENVELOPES = {
+    "raw source": SOURCES["Missing"],
+    "source member": json.dumps({"source": SOURCES["Missing"]}),
+    "no rules": json.dumps({}),
+    "rules not object": json.dumps({"rules": []}),
+    "files not array": json.dumps({"rules": {"files": {}}}),
+    "no files": json.dumps({"rules": {"files": []}}),
+    "two files": json.dumps({"rules": {"files": [{"content": DENY}, {"content": DENY}]}}),
+    "file not object": json.dumps({"rules": {"files": ["x"]}}),
+    "content not string": json.dumps({"rules": {"files": [{"name": "firestore.rules", "content": 1}]}}),
+    "array body": json.dumps([]),
+}
+
+
 def collect(binary, profile, reference, rows):
     with daemon(binary, profile, reference) as ready:
         host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
         status, reply = request(host, "POST", f"/v1/projects/{PROJECT}/databases?databaseId=other",
                                 '{"locationId":"nam5","type":"FIRESTORE_NATIVE"}', "owner")
         assert status == 200, (status, reply)
-        if not reference:
-            token = ready["controlToken"]
-            for database in ("", "/databases/other"):
-                route = f"/emulator/v1/projects/{PROJECT}{database}:securityRules"
-                source = SOURCES["Missing"]
-                for body in (source, json.dumps({"source": source})):
-                    status, reply = request(host, "PUT", route, body, token)
-                    assert status == 400, (status, reply)
-                    assert reply["error"]["message"] == "Failed to compile security rules", reply
-        return [exercise(ready, row) for row in rows]
+        token = ready["controlToken"]
+        envelopes = {}
+        for database in ("", "/databases/other"):
+            route = f"/emulator/v1/projects/{PROJECT}{database}:securityRules"
+            for name, body in ENVELOPES.items():
+                envelopes[database, name] = request(host, "PUT", route, body, token)
+        return envelopes, [exercise(ready, row) for row in rows]
 
 
 def compare(native, reference, rows):
     differences = []
     for profile in ("emulator", "strict"):
         cases = [row for row in rows if row["Profile"] == profile]
-        expected = collect(reference, profile, True, cases)
-        actual = collect(native, profile, False, cases)
+        expected_envelopes, expected = collect(reference, profile, True, cases)
+        actual_envelopes, actual = collect(native, profile, False, cases)
+        for key, want in expected_envelopes.items():
+            assert want[0] == 400, (profile, key, want)
+            if want != actual_envelopes[key]:
+                differences.append(({"Profile": profile, "Envelope": list(key)}, want, actual_envelopes[key]))
         for row, want, have in zip(cases, expected, actual):
             if row["Source"] == "Missing":
                 assert want[1]["error"]["message"] == f"Error compiling rules:\nL1:91 {DIAGNOSTIC}", want
@@ -98,7 +114,7 @@ def compare(native, reference, rows):
     for mismatch in differences:
         print(json.dumps(mismatch, ensure_ascii=False))
     assert not differences, f"{len(differences)} of {len(rows)} Firestore rules rows differ"
-    print(f"{len(rows)} Firestore rules compile and replacement rows match")
+    print(f"{len(rows)} Firestore rules compile and replacement rows and {2 * 2 * len(ENVELOPES)} envelope cases match")
 
 
 def main():
