@@ -24,7 +24,7 @@
       "canonical",
       "6835c0cd7e63f2e34becade43beee99335c68c1455488da5b320cf13dc0a0ed5"
     ],
-    "reason": "The fixture includes the bucket in the expected path but its virtual-hosted URL, signed digest and RSA signature all omit it."
+    "reason": "google-cloud-storage 3.4.1 (googleapis/python-storage@5ee391db2b2a9ffe92113359333151803acea259, google/cloud/storage/blob.py:623-634 and _signing.py:609-627) puts the bucket in the virtual host and signs /test-object. The fixture URL, signed digest and RSA signature agree. Only expectedCanonicalRequest incorrectly repeats /test-bucket in the path."
   },
   {
     "difference": [
@@ -33,6 +33,6 @@
       "canonical",
       "6835c0cd7e63f2e34becade43beee99335c68c1455488da5b320cf13dc0a0ed5"
     ],
-    "reason": "The fixture includes the bucket in the expected path but its virtual-hosted URL, signed digest and RSA signature all omit it."
+    "reason": "google-cloud-storage 3.4.1 (googleapis/python-storage@5ee391db2b2a9ffe92113359333151803acea259, google/cloud/storage/blob.py:623-634 and _signing.py:609-627) puts the bucket in the virtual host and signs /test-object. The fixture URL, signed digest and RSA signature agree. Only expectedCanonicalRequest incorrectly repeats /test-bucket in the path."
   }
 ]

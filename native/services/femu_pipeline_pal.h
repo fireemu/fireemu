@@ -6,6 +6,16 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Number of days since the chosen first weekday. Sunday is 1. */
+static inline uint32_t femu_pipeline_week_offset(uint32_t weekday, uint32_t start)
+  _requires(weekday >= 1U && weekday <= 7U && start >= 1U && start <= 7U)
+  _ensures(return < 7U)
+  _ensures(weekday >= start ==> return == weekday - start)
+  _ensures(weekday < start ==> return == weekday + 7U - start)
+{
+  return weekday >= start ? weekday - start : weekday + 7U - start;
+}
+
 /* Cardinality admission before allocating concatenated or expanded rows. */
 static inline bool femu_pipeline_rows_fit(uint64_t held, uint64_t extra, uint64_t capacity)
   _ensures(return == (held <= capacity && extra <= capacity - held))

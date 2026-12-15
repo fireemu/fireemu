@@ -17,23 +17,6 @@ CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generat
 LDFLAGS ?= -lm
 LDFLAGS += -pthread
 LDLIBS += -lz
-# Enterprise lexical analysis and time zone calendars use ICU when available (native builds only).
-ICU_PKG = PKG_CONFIG_PATH="/opt/homebrew/opt/icu4c/lib/pkgconfig:/usr/local/opt/icu4c/lib/pkgconfig:$(PKG_CONFIG_PATH)" pkg-config
-ICU_HAVE ?= $(if $(findstring -target ,$(CC)),0,$(shell $(ICU_PKG) --exists icu-i18n 2>/dev/null && echo 1 || echo 0))
-ifeq ($(ICU_HAVE),1)
-# The Unicode results (word breaks, case mapping, normalization, calendars) were validated against the
-# reference with ICU 78.3 (Unicode 17). Other versions still build, but the Unicode-dependent comparisons
-# refuse to run (icu-version-check) because their results follow the host's ICU data.
-ICU_VALIDATED := 78.3 78.3
-ICU_VERSIONS := $(shell $(ICU_PKG) --modversion icu-i18n icu-uc)
-ifneq ($(ICU_VERSIONS),$(ICU_VALIDATED))
-$(warning ICU $(ICU_VERSIONS) differs from the validated ICU 78.3; Unicode results may differ from the reference)
-endif
-ICU_CFLAGS := -DFEMU_HAVE_ICU=1 $(shell $(ICU_PKG) --cflags icu-i18n)
-ICU_LIBS := $(shell $(ICU_PKG) --libs icu-i18n icu-uc)
-CPPFLAGS += $(ICU_CFLAGS)
-LDLIBS += $(ICU_LIBS)
-endif
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
@@ -715,7 +698,7 @@ WIN_OBJS := $(CLI_OBJS:$(OBJ_ROOT)/cli/%=$(WIN_ROOT)/%) $(WIN_ROOT)/native/os/fe
 -include $(wildcard $(WIN_OBJS:.o=.d))
 $(WIN_ROOT)/%.o: %.c native/os/femu_win32_compat.h
 	@mkdir -p $(dir $@)
-	$(WIN_CC) $(CFLAGS) $(filter-out $(ICU_CFLAGS),$(CPPFLAGS)) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
+	$(WIN_CC) $(CFLAGS) $(CPPFLAGS) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
 
 .PHONY: win32-link
 build/femu_cli.exe: $(WIN_OBJS) win32-link
@@ -944,6 +927,17 @@ conformance-proto-priority: build/femu_cli
 conformance-proto-binary:
 	pict-check verification/pict/proto_binary.pict verification/pict/proto_binary.seed.tsv verification/pict/proto_binary.tsv
 	bash test/external/protobuf/prepare.sh
+
+.PHONY: conformance-unicode
+conformance: conformance-unicode
+conformance-unicode: build/conformance/unicode_driver build/conformance/query_driver
+	python3 scripts/generate-unicode.py --check
+	python3 -B test/conformance/compare_unicode.py
+
+build/conformance/unicode_driver: test/conformance/unicode_driver.c native/base/femu_unicode.h native/base/femu_unicode_data.inc native/base/femu_arena.c native/base/femu_slice.h
+	@mkdir -p build/conformance
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< native/base/femu_arena.c $(LDFLAGS) -o $@
+
 .PHONY: conformance-http-sig
 conformance: conformance-http-sig
 conformance-http-sig: build/conformance/http_sig_driver
@@ -1000,7 +994,7 @@ conformance-schedule: build/femu_cli
 	cd tools/schedule && go build -mod=readonly -o ../../build/cron-oracle .
 	python3 test/conformance/compare_schedule.py build/femu_cli "$(PROVENANCE_REPO)"
 QUERY_OBJS := $(filter-out %/femu_fs_pipeline.o %/femu_remote_config_http.o,$(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS)))
-build/conformance/query_driver: test/conformance/query_driver.c native/services/femu_fs_pipeline.c native/services/femu_remote_config_http.c $(QUERY_OBJS)
+build/conformance/query_driver: test/conformance/query_driver.c native/base/femu_unicode.h native/base/femu_unicode_data.inc native/services/femu_fs_pipeline.c native/services/femu_remote_config_http.c $(QUERY_OBJS)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(QUERY_OBJS) $(LDFLAGS) $(LDLIBS) -o $@
 
@@ -1008,12 +1002,7 @@ build/conformance/query_driver: test/conformance/query_driver.c native/services/
 conformance: diff-query-fuzz
 diff-test: diff-query-fuzz
 QUERY_ORACLE_DIR ?= $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)
-.PHONY: icu-version-check
-icu-version-check:
-	@if [ "$(ICU_HAVE)" = 1 ] && [ "$(ICU_VERSIONS)" != "$(ICU_VALIDATED)" ]; then \
-	  echo "icu-version-check: ICU $(ICU_VERSIONS) is not the validated 78.3; the Unicode comparisons need ICU 78.3" >&2; exit 1; fi
-
-diff-query-fuzz: icu-version-check build/femu_cli build/conformance/query_driver build/conformance/misc_driver
+diff-query-fuzz: build/femu_cli build/conformance/query_driver build/conformance/misc_driver
 	cargo build --locked -j4 --manifest-path tools/diff-oracle/Cargo.toml --target-dir "$(QUERY_ORACLE_DIR)"
 	python3 -B test/conformance/compare_query.py "$(QUERY_ORACLE_DIR)/debug/femu-diff-oracle" $(QUERY_FUZZ_INPUT)
 

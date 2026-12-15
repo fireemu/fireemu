@@ -1057,7 +1057,7 @@ static bool read_schema_number(cfg_ctx_t *c, const femu_json_val_t *v, const cha
 static bool read_port(cfg_ctx_t *c, const femu_json_val_t *d, const char *name, bool *has, uint16_t *port) {
   const femu_json_val_t *v = member(d, name);
   if (v == NULL) return true;
-  uint64_t number;
+  uint64_t number = 0U;
   if (!read_schema_number(c, v, "daemon", name, 0U, UINT16_MAX, &number)) return false;
   *has = true;
   *port = (uint16_t)number;
@@ -3077,8 +3077,8 @@ static bool read_eventarc(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
     for (size_t j = 0; j < 32U; ++j) {
       uint8_t hi = digest.ptr[j * 2U];
       uint8_t lo = digest.ptr[j * 2U + 1U];
-      uint8_t hv = (uint8_t)(hi >= 'a' ? (hi - 'a' + 10U) : (hi - '0'));
-      uint8_t lv = (uint8_t)(lo >= 'a' ? (lo - 'a' + 10U) : (lo - '0'));
+      uint8_t hv = (uint8_t)(hi >= 'a' ? (hi - 'a' + 10) : (hi - '0'));
+      uint8_t lv = (uint8_t)(lo >= 'a' ? (lo - 'a' + 10) : (lo - '0'));
       creds[i].digest[j] = (uint8_t)((hv << 4) | lv);
     }
     creds[i].has_cloud_platform = false;

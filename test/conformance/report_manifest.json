@@ -32,6 +32,18 @@
   },
   "targets": [
     {
+      "target": "conformance-unicode",
+      "tier": "standalone",
+      "aggregates": ["conformance", "conformance-all"],
+      "component": "Unicode mapping, segmentation, JSON5 identifiers and calendar boundaries",
+      "source_dirs": ["native/base/", "native/services/"],
+      "oracle_kind": "spec",
+      "oracle_name": "Unicode NormalizationTest, WordBreakTest, SpecialCasing, CaseFolding, JSON5 and Python datetime",
+      "oracle_version": "18.0.0, 17.0.0, 18.0.0, 9.0.0",
+      "requires": [],
+      "parser": "checks_with_known"
+    },
+    {
       "target": "conformance-http-sig",
       "tier": "standalone",
       "aggregates": [
