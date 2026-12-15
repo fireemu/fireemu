@@ -5594,7 +5594,7 @@ static FEMU_TEST_NOINLINE void test_m4_e2e_auth_rules_firestore_storage_snapshot
 
   /* 3. Hot-reload combined Firestore + Storage Security Rules (`rules_version = '2'`) */
   static const char kRulesPayload[] =
-      "{\"source\":\"rules_version = '2';\\n"
+      "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"rules_version = '2';\\n"
       "service cloud.firestore {\\n"
       "  match /databases/{database}/documents {\\n"
       "    match /users/{uid} {\\n"
@@ -5613,7 +5613,7 @@ static FEMU_TEST_NOINLINE void test_m4_e2e_auth_rules_firestore_storage_snapshot
       "        request.resource.size < 1024;\\n"
       "    }\\n"
       "  }\\n"
-      "}\\n\"}";
+      "}\\n\"}]}}";
   n = snprintf(req, sizeof(req),
                "PUT /emulator/v1/projects/demo-fireemu:securityRules HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"

@@ -133,6 +133,8 @@ def sample(binary, reference, sdk, root, reuse, rows):
             "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",
             "--functions-port", "0", "--tasks-port", "0", "--storage-port", "0", "--ui-port", "auto"]
     env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(root / "home"), "TMPDIR": str(root)}
+    # A reference built outside a release package finds its Node runner only through this variable.
+    env.update({key: os.environ[key] for key in ("FIREEMU_RUNNER_NODE",) if key in os.environ})
     if reference:
         args += ["--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"]
     else:
