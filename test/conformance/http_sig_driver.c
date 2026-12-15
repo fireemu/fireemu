@@ -47,13 +47,15 @@ int main(int argc, char **argv) {
     femu_arena_destroy(&arena);
   } else if (!strcmp(argv[1], "glob") && argc == 3) {
     printf("%d", femu_hosting_match(argv[2], false, (char *)input, NULL, NULL, 0));
-  } else if (!strcmp(argv[1], "form") && argc == 3) {
+  } else if ((!strcmp(argv[1], "form") || !strcmp(argv[1], "form-error")) && argc == 3) {
     femu_arena_t a;
     femu_st_form_t form;
     femu_slice_t error;
     if (!femu_arena_init(&a, 4096)) return 5;
     femu_st_form_result_t rc = femu_storage_parse_form_data(femu_slice_from_cstr(argv[2]), body, &a, &form, &error);
-    if (rc == FEMU_ST_FORM_REFUSED) printf("invalid");
+    if (!strcmp(argv[1], "form-error")) {
+      emit(error);
+    } else if (rc == FEMU_ST_FORM_REFUSED) printf("invalid");
     else if (rc == FEMU_ST_FORM_OK) {
       for (size_t i = 0; i < form.count; i++) {
         emit(form.parts[i].name);

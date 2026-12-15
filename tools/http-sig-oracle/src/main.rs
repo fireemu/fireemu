@@ -1,3 +1,13 @@
+#[allow(dead_code)]
+mod storage_form {
+    use std::collections::BTreeMap;
+    include!("../../conformance-oracle/src/storage_form.rs");
+
+    pub fn diagnostic(ct: &str, body: &[u8]) -> String {
+        parse_form_data(ct, body).err().unwrap_or_default()
+    }
+}
+
 #[path = "../../conformance-oracle/src/hosting_range.rs"]
 mod hosting_range;
 use std::io::{self, Read};
@@ -18,6 +28,10 @@ fn main() {
             Ok(t) => print!("{}", httpdate::fmt_http_date(t)),
             Err(_) => print!("invalid"),
         },
+        "form-error" => {
+            let ct = std::env::args().nth(2).unwrap();
+            print!("{}", storage_form::diagnostic(&ct, &b));
+        }
         "form" => {
             let ct = std::env::args().nth(2).unwrap();
             let stream = futures_util::stream::iter([Ok::<_, io::Error>(b)]);

@@ -2,6 +2,7 @@
 import csv
 import hashlib
 import json
+import random
 import re
 import tempfile
 import subprocess
@@ -30,6 +31,7 @@ for file, expected_hash in {
     'test/external/llhttp/sample.md': '6f63df3a320cf8d06020438a1faca5fe7e45fb3da6555581d94737589c5be379',
     'test/external/superstatic/10.0.0.json': '9cb431a596199b72eb5fe02ea934315eb6bb5f67a1bfcfe0f0e05bff5ad51828',
     'test/external/superstatic/i18n.spec.ts': '737a4efdbc8d15a4cc4f5accc87d9157e8399852a0d1edc3e210a03b70a268da',
+    'verification/pict/http_form.tsv': '4fb2d46c11c227d96127f52ac6180c34f81e6ac7bb3e788ca86752961ee51cf6',
     'verification/pict/http_sig.tsv': '6335a54e5ece445c5f10b0cbd7698cff47aac00924e09632220e7c9d31fcb217',
 }.items():
     if hashlib.sha256(Path(file).read_bytes()).hexdigest() != expected_hash:
@@ -110,5 +112,68 @@ for date in (b'Sun, 06 Nov 1994 08:49:37 GMT', b'Thu, 01 Jan 1970 00:00:00 GMT',
     for language in ('C', 'fr_FR.UTF-8'):
         check((language, date), run(DRIVER, 'date', date, language), expected)
 
+if checks != 123:
+    raise ValueError(f'expected 123 original comparisons, got {checks}')
+
+# Compare the exact error selected by the product parser, independently of multer.
+def form_error_cases():
+    with Path('verification/pict/http_form.tsv').open() as rows:
+        for length, shape, eol in list(csv.reader(rows, delimiter='\t'))[1:]:
+            boundary = 'b' * {'short': 1, 'max': 70, 'over': 71, 'absent': 1}[length]
+            ct = 'multipart/form-data'
+            if length != 'absent':
+                ct += f'; boundary="{boundary}"'
+            sep = '\r\n' if eol == 'crlf' else '\n'
+            start = f'--{boundary}{sep}'
+            close = f'--{boundary}--{sep}'
+            named = start + f'Content-Disposition: form-data; name="field"{sep}{sep}text{sep}'
+            unnamed = start + f'Content-Disposition: form-data{sep}{sep}text{sep}'
+            body = {'complete': named + close, 'empty': '', 'unclosed': named,
+                    'no_parts': close, 'unnamed': unnamed + close,
+                    'unnamed_second': named + unnamed + close}[shape]
+            yield (length, shape, eol), ct, body.encode()
+
+
+for args in [('form-error',), ('unknown', 'multipart/form-data')]:
+    if subprocess.run([DRIVER, *args], input=b'', capture_output=True).returncode != 2:
+        raise ValueError(f'expected usage error: {args}')
+
+for label, ct, data in form_error_cases():
+    expected = run(ORACLE, 'form-error', data, ct)
+    success = label[0] in ('short', 'max') and label[1] == 'complete'
+    if bool(expected) == success:
+        raise ValueError(f'unexpected reference result: {label}')
+    check(label, run(DRIVER, 'form-error', data, ct), expected)
+
+
+def ordinary_requests():
+    rng = random.Random(20261215)
+    with Path('verification/pict/http_sig.tsv').open() as rows:
+        for method, target, framing in list(csv.reader(rows, delimiter='\t'))[1:]:
+            for i in range(320):
+                tag = f'{rng.getrandbits(64):016x}'
+                head = f'{method} {target} HTTP/1.1\r\nHost: localhost\r\nX-Tag: {tag}\r\n'
+                if framing == 'empty':
+                    yield (head + '\r\n').encode()
+                    continue
+                sizes = (0, 1, 15, 16, 255, 256, 4095, 4096)
+                size = sizes[i] if i < len(sizes) else rng.randrange(4097)
+                payload = rng.randbytes(size).hex()[:size]
+                if framing == 'fixed':
+                    yield (head + f'Content-Length: {size}\r\n\r\n' + payload).encode()
+                    continue
+                chunks = []
+                while payload:
+                    width = rng.randint(1, len(payload))
+                    chunks.append(f'{width:x}\r\n{payload[:width]}\r\n')
+                    payload = payload[width:]
+                yield (head + 'Transfer-Encoding: chunked\r\n\r\n' + ''.join(chunks) + '0\r\n\r\n').encode()
+
+
+for index, data in enumerate(ordinary_requests()):
+    check(('ordinary', index), run(DRIVER, 'http', data), run(ORACLE, 'http', data))
+
+if checks != 123 + 25 + 3520:
+    raise ValueError(f'incomplete comparisons: {checks}')
 print(f'{checks} checks, {failures} failures')
 raise SystemExit(bool(failures))

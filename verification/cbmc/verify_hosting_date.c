@@ -13,9 +13,11 @@ extern int nondet_int(void);
 static char previous, english;
 static void *active = &previous;
 static bool allocated;
+static bool retry;
+static int attempts, boundary_year;
 
 static void *acquire(void) {
-  allocated = nondet_bool();
+  allocated = retry || nondet_bool();
   return allocated ? &english : NULL;
 }
 static void *select_locale(void *p) {
@@ -29,12 +31,16 @@ static void release(void *p) {
 }
 static char *parse_token(const char *p, struct tm *date) {
   assert(active == &english);
+  if (retry) {
+    date->tm_year = attempts++ == 0 ? 8100 : boundary_year;
+    return (char *)p + 1;
+  }
   date->tm_year = nondet_int();
   return nondet_bool() ? (char *)p + 1 : NULL;
 }
 static size_t render(char *s, size_t size) {
   assert(allocated && size >= 2);
-  if (nondet_bool()) return 0;
+  if (!retry && nondet_bool()) return 0;
   s[0] = 'X';
   s[1] = 0;
   return 1;
@@ -49,8 +55,8 @@ static size_t render(char *s, size_t size) {
 #define strptime(p, format, date) parse_token(p, date)
 #define strftime(out, n, format, date) render(out, n)
 #define strftime_l(out, n, format, date, loc) render(out, n)
-#define timegm(p) 0
-#define gmtime_r(t, p) (nondet_bool() ? (p) : NULL)
+#define timegm(p) (assert((p)->tm_year >= 70 && (p)->tm_year <= 8099), 0)
+#define gmtime_r(t, p) ((retry || nondet_bool()) ? (p) : NULL)
 #include "femu_hosting_date.h"
 
 void proof_hosting_date(void) {
@@ -59,6 +65,14 @@ void proof_hosting_date(void) {
   char out[64];
   if (hosting_parse_date(input, &date)) assert(input[0] == 'X');
   assert(active == &previous && !allocated);
+  /* An out-of-range first token must not prevent a valid fallback. */
+  retry = true;
+  boundary_year = nondet_bool() ? 70 : 8099;
+  input[0] = 'X';
+  bool valid = hosting_parse_date(input, &date);
+  assert(valid && attempts == 2);
+  assert(active == &previous && !allocated);
+  retry = false;
   if (hosting_format_date(0, out)) assert(out[0] == 'X' && !out[1]);
   assert(active == &previous && !allocated);
 }
