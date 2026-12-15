@@ -17,7 +17,7 @@
 //! CANONICAL_QUERY_STRING \n     every parameter but X-Goog-Signature, sorted by name, encoded
 //! CANONICAL_HEADERS \n          `name:value\n` for each signed header, then one more `\n`
 //! SIGNED_HEADERS \n             the X-Goog-SignedHeaders value
-//! UNSIGNED-PAYLOAD
+//! PAYLOAD_HASH                 signed x-goog-content-sha256 value or UNSIGNED-PAYLOAD
 //! ```
 //!
 //! and the string to sign is `GOOG4-RSA-SHA256`, the date, the credential scope and the hex
@@ -354,6 +354,7 @@ fn mismatch_without_signature(request: &SignedRequest<'_>) -> Verdict {
 }
 
 /// The canonical request of `request` for the decoded query `pairs`.
+/// The final line repeats the normalized `x-goog-content-sha256` value when signed and uses `UNSIGNED-PAYLOAD` otherwise.
 #[must_use]
 pub fn canonical_request(request: &SignedRequest<'_>, pairs: &[(String, String)]) -> String {
     use std::fmt::Write as _;
@@ -381,6 +382,7 @@ pub fn canonical_request(request: &SignedRequest<'_>, pairs: &[(String, String)]
         .map(|(_, v)| v.as_str())
         .unwrap_or_default();
     let mut canonical_headers = String::new();
+    let mut payload_hash = None;
     for name in signed.split(';').filter(|n| !n.is_empty()) {
         let lower = name.to_ascii_lowercase();
         let value = request
@@ -395,9 +397,13 @@ pub fn canonical_request(request: &SignedRequest<'_>, pairs: &[(String, String)]
             })
             .unwrap_or_default();
         let _ = writeln!(canonical_headers, "{lower}:{value}");
+        if lower == "x-goog-content-sha256" {
+            payload_hash = Some(value);
+        }
     }
+    let payload_hash = payload_hash.as_deref().unwrap_or("UNSIGNED-PAYLOAD");
     format!(
-        "{}\n{path}\n{query}\n{canonical_headers}\n{signed}\nUNSIGNED-PAYLOAD",
+        "{}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{payload_hash}",
         request.method
     )
 }
@@ -580,6 +586,70 @@ mod tests {
             .unwrap();
         keys.add_file_contents(pem.as_bytes()).unwrap();
         keys
+    }
+
+    #[test]
+    fn signed_payload_hash_is_normalized_and_verified() {
+        let key = test_key();
+        let keys = keys_for(&key);
+        let hash = hex(&Sha256::digest(b"payload"));
+        let base = "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=sa%40p%2F20261103%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261103T120000Z&X-Goog-Expires=300&X-Goog-SignedHeaders=host%3Bx-goog-content-sha256";
+        let expected = format!(
+            "PUT\n/b/o\n{base}\nhost:h\nx-goog-content-sha256:{hash}\n\nhost;x-goog-content-sha256\n{hash}"
+        );
+        let to_sign = format!(
+            "{ALGORITHM}\n20261103T120000Z\n20261103/auto/storage/goog4_request\n{}",
+            hex(&Sha256::digest(expected.as_bytes()))
+        );
+        let signature = SigningKey::<Sha256>::new(key).sign(to_sign.as_bytes());
+        let query = format!("{base}&X-Goog-Signature={}", hex(&signature.to_bytes()));
+        let reversed = query.split('&').rev().collect::<Vec<_>>().join("&");
+        let mut map = headers(&[
+            ("host", "h"),
+            ("x-goog-content-sha256", &format!(" \t{hash} ")),
+        ]);
+        for query in [query.as_str(), reversed.as_str()] {
+            let request = SignedRequest {
+                method: "PUT",
+                path: "/b/o",
+                query,
+                headers: &map,
+            };
+            assert_eq!(
+                canonical_request(&request, &parse_query(query).unwrap()),
+                expected
+            );
+            assert_eq!(verify_v4(&keys, &request), Verdict::Valid);
+        }
+        map.insert("x-goog-content-sha256".into(), vec!["0".repeat(64)]);
+        let verify = |headers| {
+            verify_v4(
+                &keys,
+                &SignedRequest {
+                    method: "PUT",
+                    path: "/b/o",
+                    query: &query,
+                    headers,
+                },
+            )
+        };
+        assert!(is_mismatch(&verify(&map)));
+        assert!(is_mismatch(&verify(&headers(&[("host", "h")]))));
+    }
+
+    #[test]
+    fn unsigned_payload_hash_header_is_ignored() {
+        let query = "X-Goog-SignedHeaders=host";
+        let request = SignedRequest {
+            method: "PUT",
+            path: "/b/o",
+            query,
+            headers: &headers(&[("host", "h"), ("x-goog-content-sha256", "ignored")]),
+        };
+        assert_eq!(
+            canonical_request(&request, &parse_query(query).unwrap()),
+            "PUT\n/b/o\nX-Goog-SignedHeaders=host\nhost:h\n\nhost\nUNSIGNED-PAYLOAD"
+        );
     }
 
     #[test]
