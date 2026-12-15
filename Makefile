@@ -288,6 +288,7 @@ conformance-ws: build/conformance/ws_driver conformance-oracle
 # re2-exhaustive.txt.bz2 as well) and the reference's engine, plus 281 single-character class and case-folding
 # patterns on every Unicode scalar value.
 conformance-re2: build/conformance/re2_driver conformance-oracle
+	cd verification/pict && pict-check re2_partial.pict re2_partial.seed.tsv re2_partial.tsv
 	python3 -B test/conformance/compare_re2.py --exhaustive $(or $(RE2_EXHAUSTIVE),3000)
 
 # UTF-8 primitives against Python's strict decoder and Rust's std::str::from_utf8 (Utf8Error valid_up_to/error_len).
@@ -876,6 +877,7 @@ conformance-grpc-diag: build/conformance/grpc_diag_driver
 #   eligible targets, and writes build/conformance-report.{md,json}.
 .PHONY: conformance-re2-exhaustive conformance-ws-autobahn
 conformance-re2-exhaustive: build/conformance/re2_driver conformance-oracle
+	cd verification/pict && pict-check re2_partial.pict re2_partial.seed.tsv re2_partial.tsv
 	python3 -B test/conformance/compare_re2.py --exhaustive all
 
 conformance-ws-autobahn:

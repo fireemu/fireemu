@@ -545,7 +545,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_partition_grpc_matches_re
     n = sf5_partition_pb(pb, FSC_NAME, 100, "", 0);
     n = fsc_pb_bytes(pb, n, 6U, kBadTs, sizeof(kBadTs));
     CHECK(fsc_grpc(&e.svc, &e.arena, e.now, "PartitionQuery", "Bearer owner", pb, n, &msg, &framed, &framed_len,
-                   NULL) == FEMU_GRPC_INVALID_ARGUMENT);
+                   NULL) == FEMU_GRPC_INTERNAL);
+    CHECK(msg && strcmp(msg, "failed to decode Protobuf message: Timestamp.seconds: PartitionQueryRequest.consistency_selector: invalid varint") == 0);
     free(framed);
   }
   mf_env_destroy(&e);
@@ -629,7 +630,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_partition_grpc_refusals(v
   /* A malformed request. */
   {
     static const uint8_t kBad[] = {0x0AU, 0x7FU, 'p'};
-    CHECK(sf5_grpc_status(&e, "Bearer owner", kBad, sizeof(kBad), msg, sizeof(msg)) == FEMU_GRPC_INVALID_ARGUMENT);
+    CHECK(sf5_grpc_status(&e, "Bearer owner", kBad, sizeof(kBad), msg, sizeof(msg)) == FEMU_GRPC_INTERNAL);
+    CHECK(strcmp(msg, "failed to decode Protobuf message: PartitionQueryRequest.parent: buffer underflow") == 0);
   }
 
   /* A projection: only the strict profile refuses it ("Property masks are not supported."). */

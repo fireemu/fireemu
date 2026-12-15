@@ -1,1064 +1,1126 @@
 {
  "why": {
-  "greedy-over-lazy-pike-vm": "Unbounded greedy quantifier (*, +, {0,}, {1,}, {2,}) wrapping a lazy star (?:X*?): full matches agree, but native/re2/femu_re2.c (Pike VM) yields 1-character partial matches while Rust core_regex.rs yields the full greedy run. Tracked in docs.local/issues/open/2026-12-15-re2-exhaustive-greedy-over-lazy.md.",
-  "empty-alternative-star": "RE2 (and Perl) stop or prefer the empty first alternative (including zero-width assertions like \\A, ^, $, \\b, \\B) under *, +, ?, or {m,n}, whereas Rust core_regex.rs and C femu_re2.c prefer the longer non-empty match; only partial-match positions differ, not full matches.",
-  "greedy-over-lazy-partial": "Greedy outer quantifier wrapping a lazy inner quantifier (*?, ??): RE2 prefers the empty (0, 0) match, whereas both Rust core_regex.rs and C femu_re2.c match non-empty (0, 1); full matches agree.",
-  "word-boundary-inside-utf8": "RE2's byte-oriented NFA matches \\B inside a multi-byte UTF-8 sequence (e.g. between bytes 0xc2 and 0x80 of U+0080 in a\\u0080b); both Rust core_regex.rs and C femu_re2.c match only on Unicode scalar boundaries."
+  "empty-alternative-star": "Rust Rules bug: a preferred empty alternative or assertion loses priority to a consuming branch under repetition. RE2 preserves the empty path.",
+  "greedy-over-lazy-partial": "Rust Rules bug: greedy repetition overrides a lazy inner choice. RE2 preserves the preferred empty iteration, including in subsequent replace and split matches.",
+  "word-boundary-inside-utf8": "RE2's byte-oriented NFA matches \\B inside a multi-byte UTF-8 sequence (e.g. between bytes 0xc2 and 0x80 of U+0080 in a\\u0080b); both Rust core_regex.rs and C femu_re2.c match only on Unicode scalar boundaries. Splitting there would produce invalid UTF-8 Firestore strings."
  },
  "reference_differences": {
-  "(?:(?:(a)*?)*)": {
-   "count": 217,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:(a)*?)+)": {
-   "count": 217,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:(a)*?){0,})": {
-   "count": 217,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:(a)*?){1,})": {
-   "count": 217,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:(a)*?){2,})": {
-   "count": 217,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:.*?)*)": {
-   "count": 163,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:.*?)+)": {
-   "count": 163,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:.*?){0,})": {
-   "count": 163,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:.*?){1,})": {
-   "count": 163,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:.*?){2,})": {
-   "count": 163,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:a*?)*)": {
-   "count": 330,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:a*?)+)": {
-   "count": 330,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:a*?){0,})": {
-   "count": 330,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:a*?){1,})": {
-   "count": 330,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:a*?){2,})": {
-   "count": 330,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:b*?)*)": {
-   "count": 242,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:b*?)+)": {
-   "count": 242,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:b*?){0,})": {
-   "count": 242,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:b*?){1,})": {
-   "count": 242,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "(?:(?:b*?){2,})": {
-   "count": 242,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:(a)*?)*))": {
-   "count": 112,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:(a)*?)+))": {
-   "count": 112,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:(a)*?){0,}))": {
-   "count": 112,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:(a)*?){1,}))": {
-   "count": 112,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:(a)*?){2,}))": {
-   "count": 112,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:.*?)*))": {
-   "count": 163,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:.*?)+))": {
-   "count": 163,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:.*?){0,}))": {
-   "count": 163,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:.*?){1,}))": {
-   "count": 163,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:.*?){2,}))": {
-   "count": 163,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:a*?)*))": {
-   "count": 182,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:a*?)+))": {
-   "count": 182,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:a*?){0,}))": {
-   "count": 182,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:a*?){1,}))": {
-   "count": 182,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:a*?){2,}))": {
-   "count": 182,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:b*?)*))": {
-   "count": 94,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:b*?)+))": {
-   "count": 94,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:b*?){0,}))": {
-   "count": 94,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:b*?){1,}))": {
-   "count": 94,
-   "why": "greedy-over-lazy-pike-vm"
-  },
-  "^(?:(?:(?:b*?){2,}))": {
-   "count": 94,
-   "why": "greedy-over-lazy-pike-vm"
-  }
- },
- "re2_differences": {
-  "(?:(?:(?:)|a)*)": {
-   "count": 31,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:)|a)+)": {
-   "count": 31,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:)|a)?)": {
-   "count": 31,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:\\A)|.)*)": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:\\A)|.)+)": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:\\A)|.)?)": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:\\A)|\\n)*)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:\\A)|\\n)+)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:\\A)|\\n)?)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:\\A)|a)*)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:\\A)|a)+)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:\\A)|a)?)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:^)|.)*)": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:^)|.)+)": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:^)|.)?)": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:^)|\\n)*)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:^)|\\n)+)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:^)|\\n)?)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:^)|a)*)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:^)|a)+)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(?:^)|a)?)": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "(?:(?:(a)*?)*)": {
-   "count": 34,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)*?)+)": {
-   "count": 34,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)*?)?)": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)*?){0,1})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)*?){0,2})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)*?){0,})": {
-   "count": 34,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)*?){1,2})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)*?){1,})": {
-   "count": 34,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)*?){2,})": {
-   "count": 34,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)*?){3,4})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)*?){4,5})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)??)*)": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)??)+)": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)??)?)": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)??){0,1})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)??){0,2})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)??){0,})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)??){1,2})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)??){1,})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)??){2,})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)??){3,4})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:(a)??){4,5})": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.*?)*)": {
-   "count": 3,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.*?)+)": {
-   "count": 3,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.*?)?)": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.*?){0,1})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.*?){0,2})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.*?){0,})": {
-   "count": 3,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.*?){1,2})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.*?){1,})": {
-   "count": 3,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.*?){2,})": {
-   "count": 3,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.*?){3,4})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.*?){4,5})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.??)*)": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.??)+)": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.??)?)": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.??){0,1})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.??){0,2})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.??){0,})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.??){1,2})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.??){1,})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.??){2,})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.??){3,4})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:.??){4,5})": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a*?)*)": {
-   "count": 55,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a*?)+)": {
-   "count": 55,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a*?)?)": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a*?){0,1})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a*?){0,2})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a*?){0,})": {
-   "count": 55,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a*?){1,2})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a*?){1,})": {
-   "count": 55,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a*?){2,})": {
-   "count": 55,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a*?){3,4})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a*?){4,5})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a??)*)": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a??)+)": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a??)?)": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a??){0,1})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a??){0,2})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a??){0,})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a??){1,2})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a??){1,})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a??){2,})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a??){3,4})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:a??){4,5})": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b*?)*)": {
-   "count": 53,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b*?)+)": {
-   "count": 53,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b*?)?)": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b*?){0,1})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b*?){0,2})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b*?){0,})": {
-   "count": 53,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b*?){1,2})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b*?){1,})": {
-   "count": 53,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b*?){2,})": {
-   "count": 53,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b*?){3,4})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b*?){4,5})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b??)*)": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b??)+)": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b??)?)": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b??){0,1})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b??){0,2})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b??){0,})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b??){1,2})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b??){1,})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b??){2,})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b??){3,4})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "(?:(?:b??){4,5})": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
   "(?:|a)*": {
    "count": 1,
-   "why": "empty-alternative-star"
-  },
-  "(?:|a)+": {
-   "count": 1,
-   "why": "empty-alternative-star"
-  },
-  "\\B": {
-   "count": 337,
-   "why": "word-boundary-inside-utf8"
-  },
-  "^(?:(?:(?:(?:)|a)*))": {
-   "count": 31,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:)|a)+))": {
-   "count": 31,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:)|a)?))": {
-   "count": 31,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:\\A)|.)*))": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:\\A)|.)+))": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:\\A)|.)?))": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:\\A)|\\n)*))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:\\A)|\\n)+))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:\\A)|\\n)?))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:\\A)|a)*))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:\\A)|a)+))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:\\A)|a)?))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:^)|.)*))": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:^)|.)+))": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:^)|.)?))": {
-   "count": 80,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:^)|\\n)*))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:^)|\\n)+))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:^)|\\n)?))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:^)|a)*))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:^)|a)+))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(?:^)|a)?))": {
-   "count": 40,
-   "why": "empty-alternative-star"
-  },
-  "^(?:(?:(?:(a)*?)*))": {
-   "count": 65,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)*?)+))": {
-   "count": 65,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)*?)?))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)*?){0,1}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)*?){0,2}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)*?){0,}))": {
-   "count": 65,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)*?){1,2}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)*?){1,}))": {
-   "count": 65,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)*?){2,}))": {
-   "count": 65,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)*?){3,4}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)*?){4,5}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)??)*))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)??)+))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)??)?))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)??){0,1}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)??){0,2}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)??){0,}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)??){1,2}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)??){1,}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)??){2,}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)??){3,4}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:(a)??){4,5}))": {
-   "count": 177,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.*?)*))": {
-   "count": 3,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.*?)+))": {
-   "count": 3,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.*?)?))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.*?){0,1}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.*?){0,2}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.*?){0,}))": {
-   "count": 3,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.*?){1,2}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.*?){1,}))": {
-   "count": 3,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.*?){2,}))": {
-   "count": 3,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.*?){3,4}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.*?){4,5}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.??)*))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.??)+))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.??)?))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.??){0,1}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.??){0,2}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.??){0,}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.??){1,2}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.??){1,}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.??){2,}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.??){3,4}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:.??){4,5}))": {
-   "count": 166,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a*?)*))": {
-   "count": 98,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a*?)+))": {
-   "count": 98,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a*?)?))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a*?){0,1}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a*?){0,2}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a*?){0,}))": {
-   "count": 98,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a*?){1,2}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a*?){1,}))": {
-   "count": 98,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a*?){2,}))": {
-   "count": 98,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a*?){3,4}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a*?){4,5}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a??)*))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a??)+))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a??)?))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a??){0,1}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a??){0,2}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a??){0,}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a??){1,2}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a??){1,}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a??){2,}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a??){3,4}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:a??){4,5}))": {
-   "count": 280,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b*?)*))": {
-   "count": 96,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b*?)+))": {
-   "count": 96,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b*?)?))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b*?){0,1}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b*?){0,2}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b*?){0,}))": {
-   "count": 96,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b*?){1,2}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b*?){1,}))": {
-   "count": 96,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b*?){2,}))": {
-   "count": 96,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b*?){3,4}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b*?){4,5}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b??)*))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b??)+))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b??)?))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b??){0,1}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b??){0,2}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b??){0,}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b??){1,2}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b??){1,}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b??){2,}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b??){3,4}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
-  },
-  "^(?:(?:(?:b??){4,5}))": {
-   "count": 190,
-   "why": "greedy-over-lazy-partial"
+   "why": "empty-alternative-star",
+   "sha256": "9ed969e605f8cd70b284555fdc74ad4d02ed2613f543c9e7f2cd4fb3544e9577"
   },
   "^(?:(?:|a)*)": {
    "count": 1,
-   "why": "empty-alternative-star"
+   "why": "empty-alternative-star",
+   "sha256": "27511ff20f646ab0908dcdf4e708f93a62561d507c996b848b9947c0edaa1365"
+  },
+  "(?:|a)+": {
+   "count": 1,
+   "why": "empty-alternative-star",
+   "sha256": "9ed969e605f8cd70b284555fdc74ad4d02ed2613f543c9e7f2cd4fb3544e9577"
   },
   "^(?:(?:|a)+)": {
    "count": 1,
-   "why": "empty-alternative-star"
+   "why": "empty-alternative-star",
+   "sha256": "27511ff20f646ab0908dcdf4e708f93a62561d507c996b848b9947c0edaa1365"
+  },
+  "(?:(?:a*?){0,})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f870ef52a78b3e88923dec3cb88e1fa2a4e255076052795c228b6482a53f1d6f"
+  },
+  "^(?:(?:(?:a*?){0,}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ff3f76b0b37895f87c6de6c59d66520d8aee37ffe075c1df19016aee6c556d55"
+  },
+  "(?:(?:a*?){1,})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f870ef52a78b3e88923dec3cb88e1fa2a4e255076052795c228b6482a53f1d6f"
+  },
+  "^(?:(?:(?:a*?){1,}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ff3f76b0b37895f87c6de6c59d66520d8aee37ffe075c1df19016aee6c556d55"
+  },
+  "(?:(?:a*?){0,1})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "29883d798926643313d6d450701ae581e8c3d37595f79ef6aade3840db312d9d"
+  },
+  "^(?:(?:(?:a*?){0,1}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "af373392c43b83854568d89f7a63abb8cd003e89dbbdf2770ad52df834c04a87"
+  },
+  "(?:(?:a*?){0,2})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "2138554495b1972bb2958d02d1bff0151e03f48db1a34a2c92743cc4945c11bb"
+  },
+  "^(?:(?:(?:a*?){0,2}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c16adced1c4efe4a4d98bf644b20794f9d46db41c5d6e58002c2fbf60db20e87"
+  },
+  "(?:(?:a*?){1,2})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "29883d798926643313d6d450701ae581e8c3d37595f79ef6aade3840db312d9d"
+  },
+  "^(?:(?:(?:a*?){1,2}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "af373392c43b83854568d89f7a63abb8cd003e89dbbdf2770ad52df834c04a87"
+  },
+  "(?:(?:a*?){2,})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f870ef52a78b3e88923dec3cb88e1fa2a4e255076052795c228b6482a53f1d6f"
+  },
+  "^(?:(?:(?:a*?){2,}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ff3f76b0b37895f87c6de6c59d66520d8aee37ffe075c1df19016aee6c556d55"
+  },
+  "(?:(?:a*?){3,4})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "29883d798926643313d6d450701ae581e8c3d37595f79ef6aade3840db312d9d"
+  },
+  "^(?:(?:(?:a*?){3,4}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "af373392c43b83854568d89f7a63abb8cd003e89dbbdf2770ad52df834c04a87"
+  },
+  "(?:(?:a*?){4,5})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "29883d798926643313d6d450701ae581e8c3d37595f79ef6aade3840db312d9d"
+  },
+  "^(?:(?:(?:a*?){4,5}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "af373392c43b83854568d89f7a63abb8cd003e89dbbdf2770ad52df834c04a87"
+  },
+  "(?:(?:a*?)*)": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f870ef52a78b3e88923dec3cb88e1fa2a4e255076052795c228b6482a53f1d6f"
+  },
+  "^(?:(?:(?:a*?)*))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ff3f76b0b37895f87c6de6c59d66520d8aee37ffe075c1df19016aee6c556d55"
+  },
+  "(?:(?:a*?)+)": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f870ef52a78b3e88923dec3cb88e1fa2a4e255076052795c228b6482a53f1d6f"
+  },
+  "^(?:(?:(?:a*?)+))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ff3f76b0b37895f87c6de6c59d66520d8aee37ffe075c1df19016aee6c556d55"
+  },
+  "(?:(?:a*?)?)": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "29883d798926643313d6d450701ae581e8c3d37595f79ef6aade3840db312d9d"
+  },
+  "^(?:(?:(?:a*?)?))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "af373392c43b83854568d89f7a63abb8cd003e89dbbdf2770ad52df834c04a87"
+  },
+  "(?:(?:a??){0,})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f870ef52a78b3e88923dec3cb88e1fa2a4e255076052795c228b6482a53f1d6f"
+  },
+  "^(?:(?:(?:a??){0,}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ff3f76b0b37895f87c6de6c59d66520d8aee37ffe075c1df19016aee6c556d55"
+  },
+  "(?:(?:a??){1,})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f870ef52a78b3e88923dec3cb88e1fa2a4e255076052795c228b6482a53f1d6f"
+  },
+  "^(?:(?:(?:a??){1,}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ff3f76b0b37895f87c6de6c59d66520d8aee37ffe075c1df19016aee6c556d55"
+  },
+  "(?:(?:a??){0,1})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "e2dde892802b8f79d4a6a02069850c8b62b3d15548c0c30fe9981594213d58e9"
+  },
+  "^(?:(?:(?:a??){0,1}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "336960db8f19c280a52df95a9253c851bd001ecf005c4524ff9d867245a451f5"
+  },
+  "(?:(?:a??){0,2})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "352602817ee979daf2d3d0db6d6b74067c3d1a9f7052f8b9a27784821e83a93e"
+  },
+  "^(?:(?:(?:a??){0,2}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "7ae6ffddb2d271e67a4182c1fbac616f2820d609462877df825a35a11ac1d2a4"
+  },
+  "(?:(?:a??){1,2})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "6f1a21d4c0188aa193719c5f3b77ae62c7026b0748aa7165f564d0b4ffd98ae3"
+  },
+  "^(?:(?:(?:a??){1,2}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8772c95473a5ebe652bce81f40f9ee3f4da3ee43fd583dbe783c71f3e393290b"
+  },
+  "(?:(?:a??){2,})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f870ef52a78b3e88923dec3cb88e1fa2a4e255076052795c228b6482a53f1d6f"
+  },
+  "^(?:(?:(?:a??){2,}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ff3f76b0b37895f87c6de6c59d66520d8aee37ffe075c1df19016aee6c556d55"
+  },
+  "(?:(?:a??){3,4})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "106da2bbc2f11083245cdc0a1c15469d9e0ca4fa84a7b44cf1f8146a42b16b51"
+  },
+  "^(?:(?:(?:a??){3,4}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "55d9607a9f1320302a76855ccba2157aafaf0027bfe26e738a93eb50d629f563"
+  },
+  "(?:(?:a??){4,5})": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "008897c9c13b7509101ce47ce9a5515d9775d62e1382e8abf621269223e6f929"
+  },
+  "^(?:(?:(?:a??){4,5}))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "a765455bf9f80699ade0da6c529b827ecdce9015e15e6d6a1b10fad37d9fc1f2"
+  },
+  "(?:(?:a??)*)": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f870ef52a78b3e88923dec3cb88e1fa2a4e255076052795c228b6482a53f1d6f"
+  },
+  "^(?:(?:(?:a??)*))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ff3f76b0b37895f87c6de6c59d66520d8aee37ffe075c1df19016aee6c556d55"
+  },
+  "(?:(?:a??)+)": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f870ef52a78b3e88923dec3cb88e1fa2a4e255076052795c228b6482a53f1d6f"
+  },
+  "^(?:(?:(?:a??)+))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ff3f76b0b37895f87c6de6c59d66520d8aee37ffe075c1df19016aee6c556d55"
+  },
+  "(?:(?:a??)?)": {
+   "count": 457,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "e2dde892802b8f79d4a6a02069850c8b62b3d15548c0c30fe9981594213d58e9"
+  },
+  "^(?:(?:(?:a??)?))": {
+   "count": 280,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "336960db8f19c280a52df95a9253c851bd001ecf005c4524ff9d867245a451f5"
+  },
+  "(?:(?:b*?){0,})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "99a64e73ee9d5f1f9c02edae516ec7e3a80a19791e56ec57dbcd3f7d07d62119"
+  },
+  "^(?:(?:(?:b*?){0,}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8382ae11927f3cc8c73c7f8643c3a393e781a8088aab3529cf96b57e1264ed84"
+  },
+  "(?:(?:b*?){1,})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "99a64e73ee9d5f1f9c02edae516ec7e3a80a19791e56ec57dbcd3f7d07d62119"
+  },
+  "^(?:(?:(?:b*?){1,}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8382ae11927f3cc8c73c7f8643c3a393e781a8088aab3529cf96b57e1264ed84"
+  },
+  "(?:(?:b*?){0,1})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8e654d5ff7e37028c9e64bd96cdff39e5ee953d8094812cc9d9b4d7f99edae65"
+  },
+  "^(?:(?:(?:b*?){0,1}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "353cdf986596bf7d1c0a0c34cc35021f72434704ce5a35946440d2f86c957643"
+  },
+  "(?:(?:b*?){0,2})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "138871dc3086ddbaaceccc87651b6862f381d9d6028335117fd767eaffa15292"
+  },
+  "^(?:(?:(?:b*?){0,2}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "e7ace1fa66d5a067bd1e32da126ca6899d2b12f2d30e679439f4d204a2b65e72"
+  },
+  "(?:(?:b*?){1,2})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8e654d5ff7e37028c9e64bd96cdff39e5ee953d8094812cc9d9b4d7f99edae65"
+  },
+  "^(?:(?:(?:b*?){1,2}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "353cdf986596bf7d1c0a0c34cc35021f72434704ce5a35946440d2f86c957643"
+  },
+  "(?:(?:b*?){2,})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "99a64e73ee9d5f1f9c02edae516ec7e3a80a19791e56ec57dbcd3f7d07d62119"
+  },
+  "^(?:(?:(?:b*?){2,}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8382ae11927f3cc8c73c7f8643c3a393e781a8088aab3529cf96b57e1264ed84"
+  },
+  "(?:(?:b*?){3,4})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8e654d5ff7e37028c9e64bd96cdff39e5ee953d8094812cc9d9b4d7f99edae65"
+  },
+  "^(?:(?:(?:b*?){3,4}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "353cdf986596bf7d1c0a0c34cc35021f72434704ce5a35946440d2f86c957643"
+  },
+  "(?:(?:b*?){4,5})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8e654d5ff7e37028c9e64bd96cdff39e5ee953d8094812cc9d9b4d7f99edae65"
+  },
+  "^(?:(?:(?:b*?){4,5}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "353cdf986596bf7d1c0a0c34cc35021f72434704ce5a35946440d2f86c957643"
+  },
+  "(?:(?:b*?)*)": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "99a64e73ee9d5f1f9c02edae516ec7e3a80a19791e56ec57dbcd3f7d07d62119"
+  },
+  "^(?:(?:(?:b*?)*))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8382ae11927f3cc8c73c7f8643c3a393e781a8088aab3529cf96b57e1264ed84"
+  },
+  "(?:(?:b*?)+)": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "99a64e73ee9d5f1f9c02edae516ec7e3a80a19791e56ec57dbcd3f7d07d62119"
+  },
+  "^(?:(?:(?:b*?)+))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8382ae11927f3cc8c73c7f8643c3a393e781a8088aab3529cf96b57e1264ed84"
+  },
+  "(?:(?:b*?)?)": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8e654d5ff7e37028c9e64bd96cdff39e5ee953d8094812cc9d9b4d7f99edae65"
+  },
+  "^(?:(?:(?:b*?)?))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "353cdf986596bf7d1c0a0c34cc35021f72434704ce5a35946440d2f86c957643"
+  },
+  "(?:(?:b??){0,})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "99a64e73ee9d5f1f9c02edae516ec7e3a80a19791e56ec57dbcd3f7d07d62119"
+  },
+  "^(?:(?:(?:b??){0,}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8382ae11927f3cc8c73c7f8643c3a393e781a8088aab3529cf96b57e1264ed84"
+  },
+  "(?:(?:b??){1,})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "99a64e73ee9d5f1f9c02edae516ec7e3a80a19791e56ec57dbcd3f7d07d62119"
+  },
+  "^(?:(?:(?:b??){1,}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8382ae11927f3cc8c73c7f8643c3a393e781a8088aab3529cf96b57e1264ed84"
+  },
+  "(?:(?:b??){0,1})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f096d478c730c2c8246f47c807ddbb35cc55423fb3f679c0ee8836c67224a962"
+  },
+  "^(?:(?:(?:b??){0,1}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "62bef5066e63adeaae01e3c5ff9d49d4bb2359f4ca930c12373550cd3613b228"
+  },
+  "(?:(?:b??){0,2})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "1f38367cb5af6423ad291a0e47338b8a23c4e64c574b81ffe85195f46d71952c"
+  },
+  "^(?:(?:(?:b??){0,2}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "5a1c586ae806e69533470efdf6f556da7e569e02f0a1c0ab12ccc2c35d8beecd"
+  },
+  "(?:(?:b??){1,2})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "fbce20c1e9f3488e3b2509c450747580a735f8e8d09ab26854c0c5ef5e9892b8"
+  },
+  "^(?:(?:(?:b??){1,2}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "7342c5b10e551530e47906f688c5d48d0669ed50ddbf5ec055f6731dbc761618"
+  },
+  "(?:(?:b??){2,})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "99a64e73ee9d5f1f9c02edae516ec7e3a80a19791e56ec57dbcd3f7d07d62119"
+  },
+  "^(?:(?:(?:b??){2,}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8382ae11927f3cc8c73c7f8643c3a393e781a8088aab3529cf96b57e1264ed84"
+  },
+  "(?:(?:b??){3,4})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "49cce64c3b2a10da83767140f40bbc3698dedc6fea3dcbfd16257407c1962eb0"
+  },
+  "^(?:(?:(?:b??){3,4}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "17881128f9e6f15174609f3b04031aeb929b8cb8f90ea4ceda16c047fc5c31fe"
+  },
+  "(?:(?:b??){4,5})": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "4d6c8592a272831271a6ea1f4b92a311f609c984373896767243a3f21359c361"
+  },
+  "^(?:(?:(?:b??){4,5}))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "3bbfeb92e49abb72bc567e7c4b56a729b521b5adba8c17a0c41b4dd3697b66c2"
+  },
+  "(?:(?:b??)*)": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "99a64e73ee9d5f1f9c02edae516ec7e3a80a19791e56ec57dbcd3f7d07d62119"
+  },
+  "^(?:(?:(?:b??)*))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8382ae11927f3cc8c73c7f8643c3a393e781a8088aab3529cf96b57e1264ed84"
+  },
+  "(?:(?:b??)+)": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "99a64e73ee9d5f1f9c02edae516ec7e3a80a19791e56ec57dbcd3f7d07d62119"
+  },
+  "^(?:(?:(?:b??)+))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8382ae11927f3cc8c73c7f8643c3a393e781a8088aab3529cf96b57e1264ed84"
+  },
+  "(?:(?:b??)?)": {
+   "count": 367,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f096d478c730c2c8246f47c807ddbb35cc55423fb3f679c0ee8836c67224a962"
+  },
+  "^(?:(?:(?:b??)?))": {
+   "count": 190,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "62bef5066e63adeaae01e3c5ff9d49d4bb2359f4ca930c12373550cd3613b228"
+  },
+  "(?:(?:.*?){0,})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "082d08e1a7ed1b082e57fdd8a9af65065e9bd8dcf2dbe13cfaa6dd804c318e90"
+  },
+  "^(?:(?:(?:.*?){0,}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f0f24dbb59eaa870c9a8fb7f3a0d318db6e1bab5487a6fab08580c52227963a8"
+  },
+  "(?:(?:.*?){1,})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "082d08e1a7ed1b082e57fdd8a9af65065e9bd8dcf2dbe13cfaa6dd804c318e90"
+  },
+  "^(?:(?:(?:.*?){1,}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f0f24dbb59eaa870c9a8fb7f3a0d318db6e1bab5487a6fab08580c52227963a8"
+  },
+  "(?:(?:.*?){0,1})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "5e7b74b1e3f9684963341fe7417255fc42bc03271024d2b91e67817b9351bde6"
+  },
+  "^(?:(?:(?:.*?){0,1}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "88c4791532456405cf1cfb8f61cd5710d0f46badd68bb6c1f5f5bdacfd9c3d54"
+  },
+  "(?:(?:.*?){0,2})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "29e2657fe232dbe88d3582d3e5c00b58463973d264d354deedb4957343a94abc"
+  },
+  "^(?:(?:(?:.*?){0,2}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "d4e8b3c2b04f8c62dc75417cc07b47f4c4744b790c7a5d10c0bd2a86065d608a"
+  },
+  "(?:(?:.*?){1,2})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "5e7b74b1e3f9684963341fe7417255fc42bc03271024d2b91e67817b9351bde6"
+  },
+  "^(?:(?:(?:.*?){1,2}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "88c4791532456405cf1cfb8f61cd5710d0f46badd68bb6c1f5f5bdacfd9c3d54"
+  },
+  "(?:(?:.*?){2,})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "082d08e1a7ed1b082e57fdd8a9af65065e9bd8dcf2dbe13cfaa6dd804c318e90"
+  },
+  "^(?:(?:(?:.*?){2,}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f0f24dbb59eaa870c9a8fb7f3a0d318db6e1bab5487a6fab08580c52227963a8"
+  },
+  "(?:(?:.*?){3,4})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "5e7b74b1e3f9684963341fe7417255fc42bc03271024d2b91e67817b9351bde6"
+  },
+  "^(?:(?:(?:.*?){3,4}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "88c4791532456405cf1cfb8f61cd5710d0f46badd68bb6c1f5f5bdacfd9c3d54"
+  },
+  "(?:(?:.*?){4,5})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "5e7b74b1e3f9684963341fe7417255fc42bc03271024d2b91e67817b9351bde6"
+  },
+  "^(?:(?:(?:.*?){4,5}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "88c4791532456405cf1cfb8f61cd5710d0f46badd68bb6c1f5f5bdacfd9c3d54"
+  },
+  "(?:(?:.*?)*)": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "082d08e1a7ed1b082e57fdd8a9af65065e9bd8dcf2dbe13cfaa6dd804c318e90"
+  },
+  "^(?:(?:(?:.*?)*))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f0f24dbb59eaa870c9a8fb7f3a0d318db6e1bab5487a6fab08580c52227963a8"
+  },
+  "(?:(?:.*?)+)": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "082d08e1a7ed1b082e57fdd8a9af65065e9bd8dcf2dbe13cfaa6dd804c318e90"
+  },
+  "^(?:(?:(?:.*?)+))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f0f24dbb59eaa870c9a8fb7f3a0d318db6e1bab5487a6fab08580c52227963a8"
+  },
+  "(?:(?:.*?)?)": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "5e7b74b1e3f9684963341fe7417255fc42bc03271024d2b91e67817b9351bde6"
+  },
+  "^(?:(?:(?:.*?)?))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "88c4791532456405cf1cfb8f61cd5710d0f46badd68bb6c1f5f5bdacfd9c3d54"
+  },
+  "(?:(?:.??){0,})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "082d08e1a7ed1b082e57fdd8a9af65065e9bd8dcf2dbe13cfaa6dd804c318e90"
+  },
+  "^(?:(?:(?:.??){0,}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f0f24dbb59eaa870c9a8fb7f3a0d318db6e1bab5487a6fab08580c52227963a8"
+  },
+  "(?:(?:.??){1,})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "082d08e1a7ed1b082e57fdd8a9af65065e9bd8dcf2dbe13cfaa6dd804c318e90"
+  },
+  "^(?:(?:(?:.??){1,}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f0f24dbb59eaa870c9a8fb7f3a0d318db6e1bab5487a6fab08580c52227963a8"
+  },
+  "(?:(?:.??){0,1})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ec8a2435dc46c99949f0fb3db9fb6951ee4aff35389c0a82117df3b8e9375d05"
+  },
+  "^(?:(?:(?:.??){0,1}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "18f7726474a33cfb71215706f6d579143ae6593f11f56f92200b6d0f831382fd"
+  },
+  "(?:(?:.??){0,2})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "d15bd9582ec83065706636cd770c3ff2b034a8592ae9af0f09bafa5c1777e3a0"
+  },
+  "^(?:(?:(?:.??){0,2}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "d2067f712b1559a43dc809a90a9df9667fa2b1bf3ffcad01621b471ecb625fca"
+  },
+  "(?:(?:.??){1,2})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "6ea689b205ca509ed7614ee89e441cdbc698a91cb0592a6f471b4d3ddc0eca0e"
+  },
+  "^(?:(?:(?:.??){1,2}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "b9f99d4260084e90fbf3a3781e0d08942d6ae570985ea240892a81f1f116f1e7"
+  },
+  "(?:(?:.??){2,})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "082d08e1a7ed1b082e57fdd8a9af65065e9bd8dcf2dbe13cfaa6dd804c318e90"
+  },
+  "^(?:(?:(?:.??){2,}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f0f24dbb59eaa870c9a8fb7f3a0d318db6e1bab5487a6fab08580c52227963a8"
+  },
+  "(?:(?:.??){3,4})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "93db4c155182fd2accc465603ac05d3f04afa2b736421ed9cceaaeb4eeeed9eb"
+  },
+  "^(?:(?:(?:.??){3,4}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9c1c38173b26b739334b021c830522b27ac82ab5b12600790cfae5291ddc8fe2"
+  },
+  "(?:(?:.??){4,5})": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "6b0eaac7b67135eaa83248fb2639d99950709bb428f65e41391f0409f9ae9773"
+  },
+  "^(?:(?:(?:.??){4,5}))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "1f7e1262955a2e71223d7f5bd57097174cfed9750a94ea82dc750b588f652eee"
+  },
+  "(?:(?:.??)*)": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "082d08e1a7ed1b082e57fdd8a9af65065e9bd8dcf2dbe13cfaa6dd804c318e90"
+  },
+  "^(?:(?:(?:.??)*))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f0f24dbb59eaa870c9a8fb7f3a0d318db6e1bab5487a6fab08580c52227963a8"
+  },
+  "(?:(?:.??)+)": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "082d08e1a7ed1b082e57fdd8a9af65065e9bd8dcf2dbe13cfaa6dd804c318e90"
+  },
+  "^(?:(?:(?:.??)+))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "f0f24dbb59eaa870c9a8fb7f3a0d318db6e1bab5487a6fab08580c52227963a8"
+  },
+  "(?:(?:.??)?)": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "ec8a2435dc46c99949f0fb3db9fb6951ee4aff35389c0a82117df3b8e9375d05"
+  },
+  "^(?:(?:(?:.??)?))": {
+   "count": 166,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "18f7726474a33cfb71215706f6d579143ae6593f11f56f92200b6d0f831382fd"
+  },
+  "(?:(?:(a)*?){0,})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c00b04bc2c33a69d9f3e8bf30ccffc1794eefef2cf678c95331e826314b97b82"
+  },
+  "^(?:(?:(?:(a)*?){0,}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9a502e7c8a407875b603dd3d1d53b49a70c8ad8893b5c1a25ad9aec07dd207d0"
+  },
+  "(?:(?:(a)*?){1,})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c00b04bc2c33a69d9f3e8bf30ccffc1794eefef2cf678c95331e826314b97b82"
+  },
+  "^(?:(?:(?:(a)*?){1,}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9a502e7c8a407875b603dd3d1d53b49a70c8ad8893b5c1a25ad9aec07dd207d0"
+  },
+  "(?:(?:(a)*?){0,1})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "2da95002106ea4e508247fa2cce3336d3be09c6f5ca094c99c3750938f5d2b73"
+  },
+  "^(?:(?:(?:(a)*?){0,1}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "94cf078ede6cbba9fec77f7cf00836934ee90468e32d7bb463756a4b7c7a911d"
+  },
+  "(?:(?:(a)*?){0,2})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9878ca85f9af32ed9f080a81ddfe133dac89687da226b22f11c1bea980c4f653"
+  },
+  "^(?:(?:(?:(a)*?){0,2}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8f83d797c585c4660e3bcf2ed6cc538dbd219e155ef442811a34f6800cb775db"
+  },
+  "(?:(?:(a)*?){1,2})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "2da95002106ea4e508247fa2cce3336d3be09c6f5ca094c99c3750938f5d2b73"
+  },
+  "^(?:(?:(?:(a)*?){1,2}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "94cf078ede6cbba9fec77f7cf00836934ee90468e32d7bb463756a4b7c7a911d"
+  },
+  "(?:(?:(a)*?){2,})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c00b04bc2c33a69d9f3e8bf30ccffc1794eefef2cf678c95331e826314b97b82"
+  },
+  "^(?:(?:(?:(a)*?){2,}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9a502e7c8a407875b603dd3d1d53b49a70c8ad8893b5c1a25ad9aec07dd207d0"
+  },
+  "(?:(?:(a)*?){3,4})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "2da95002106ea4e508247fa2cce3336d3be09c6f5ca094c99c3750938f5d2b73"
+  },
+  "^(?:(?:(?:(a)*?){3,4}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "94cf078ede6cbba9fec77f7cf00836934ee90468e32d7bb463756a4b7c7a911d"
+  },
+  "(?:(?:(a)*?){4,5})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "2da95002106ea4e508247fa2cce3336d3be09c6f5ca094c99c3750938f5d2b73"
+  },
+  "^(?:(?:(?:(a)*?){4,5}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "94cf078ede6cbba9fec77f7cf00836934ee90468e32d7bb463756a4b7c7a911d"
+  },
+  "(?:(?:(a)*?)*)": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c00b04bc2c33a69d9f3e8bf30ccffc1794eefef2cf678c95331e826314b97b82"
+  },
+  "^(?:(?:(?:(a)*?)*))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9a502e7c8a407875b603dd3d1d53b49a70c8ad8893b5c1a25ad9aec07dd207d0"
+  },
+  "(?:(?:(a)*?)+)": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c00b04bc2c33a69d9f3e8bf30ccffc1794eefef2cf678c95331e826314b97b82"
+  },
+  "^(?:(?:(?:(a)*?)+))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9a502e7c8a407875b603dd3d1d53b49a70c8ad8893b5c1a25ad9aec07dd207d0"
+  },
+  "(?:(?:(a)*?)?)": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "2da95002106ea4e508247fa2cce3336d3be09c6f5ca094c99c3750938f5d2b73"
+  },
+  "^(?:(?:(?:(a)*?)?))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "94cf078ede6cbba9fec77f7cf00836934ee90468e32d7bb463756a4b7c7a911d"
+  },
+  "(?:(?:(a)??){0,})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c00b04bc2c33a69d9f3e8bf30ccffc1794eefef2cf678c95331e826314b97b82"
+  },
+  "^(?:(?:(?:(a)??){0,}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9a502e7c8a407875b603dd3d1d53b49a70c8ad8893b5c1a25ad9aec07dd207d0"
+  },
+  "(?:(?:(a)??){1,})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c00b04bc2c33a69d9f3e8bf30ccffc1794eefef2cf678c95331e826314b97b82"
+  },
+  "^(?:(?:(?:(a)??){1,}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9a502e7c8a407875b603dd3d1d53b49a70c8ad8893b5c1a25ad9aec07dd207d0"
+  },
+  "(?:(?:(a)??){0,1})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "6c44a56d7136b07dd21865277a152a0aec79a4757db69612d5debb8a8c8e555e"
+  },
+  "^(?:(?:(?:(a)??){0,1}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c01b77fedcbf079723394d43d5c0c9270a04af148e6089886a1e7938c02ea1f7"
+  },
+  "(?:(?:(a)??){0,2})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "aa55f4fc2f00e7f514ccfc668c9820e3a26400857fae0c579c96f1596a8f08fe"
+  },
+  "^(?:(?:(?:(a)??){0,2}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "4ca98933786b23f7088dfd54fedf6d70ecd34fb74d2a749b8eae4e8f39d8680e"
+  },
+  "(?:(?:(a)??){1,2})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "8560d93048644a82c475caff55fed0a2198aaecf2b27b702fcca71b523701723"
+  },
+  "^(?:(?:(?:(a)??){1,2}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "d3ffc6c0523a9d19173c346ccc65c8d308086765baf443243932f0b35c7ec180"
+  },
+  "(?:(?:(a)??){2,})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c00b04bc2c33a69d9f3e8bf30ccffc1794eefef2cf678c95331e826314b97b82"
+  },
+  "^(?:(?:(?:(a)??){2,}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9a502e7c8a407875b603dd3d1d53b49a70c8ad8893b5c1a25ad9aec07dd207d0"
+  },
+  "(?:(?:(a)??){3,4})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "6cdd8ab044d29c4e0211272b087ac5fcf66dcbb603f7f9e73049947b0228e01a"
+  },
+  "^(?:(?:(?:(a)??){3,4}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "2d399fe3a4c8ac0542d87644f2928293fe1572f76e8d76e5ce10f736e117d340"
+  },
+  "(?:(?:(a)??){4,5})": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "33bf7d67d3c657962e556a526bd4a8f546f7fdb212a9c9f7bda67f4bb4597f0b"
+  },
+  "^(?:(?:(?:(a)??){4,5}))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "cb925ce1f47228405faef9804a95c39ad9191d7cd04686640d1c6f5fb56ee493"
+  },
+  "(?:(?:(a)??)*)": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c00b04bc2c33a69d9f3e8bf30ccffc1794eefef2cf678c95331e826314b97b82"
+  },
+  "^(?:(?:(?:(a)??)*))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9a502e7c8a407875b603dd3d1d53b49a70c8ad8893b5c1a25ad9aec07dd207d0"
+  },
+  "(?:(?:(a)??)+)": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c00b04bc2c33a69d9f3e8bf30ccffc1794eefef2cf678c95331e826314b97b82"
+  },
+  "^(?:(?:(?:(a)??)+))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "9a502e7c8a407875b603dd3d1d53b49a70c8ad8893b5c1a25ad9aec07dd207d0"
+  },
+  "(?:(?:(a)??)?)": {
+   "count": 297,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "6c44a56d7136b07dd21865277a152a0aec79a4757db69612d5debb8a8c8e555e"
+  },
+  "^(?:(?:(?:(a)??)?))": {
+   "count": 177,
+   "why": "greedy-over-lazy-partial",
+   "sha256": "c01b77fedcbf079723394d43d5c0c9270a04af148e6089886a1e7938c02ea1f7"
+  },
+  "(?:(?:(?:)|a)*)": {
+   "count": 57,
+   "why": "empty-alternative-star",
+   "sha256": "0bd3ee8678bb28dc9b4138eba069797bb5dae369ad9783d500408d9bf32dfa8d"
+  },
+  "^(?:(?:(?:(?:)|a)*))": {
+   "count": 31,
+   "why": "empty-alternative-star",
+   "sha256": "1b7bd8244089ec8a4b7c42bd206fb3673dec2099380a04e29cf3beba2f83270b"
+  },
+  "(?:(?:(?:)|a)+)": {
+   "count": 57,
+   "why": "empty-alternative-star",
+   "sha256": "0bd3ee8678bb28dc9b4138eba069797bb5dae369ad9783d500408d9bf32dfa8d"
+  },
+  "^(?:(?:(?:(?:)|a)+))": {
+   "count": 31,
+   "why": "empty-alternative-star",
+   "sha256": "1b7bd8244089ec8a4b7c42bd206fb3673dec2099380a04e29cf3beba2f83270b"
+  },
+  "(?:(?:(?:)|a)?)": {
+   "count": 57,
+   "why": "empty-alternative-star",
+   "sha256": "32e883f72e100e05705e26262b7e6558dccffa7970b2934163f7def2170ea800"
+  },
+  "^(?:(?:(?:(?:)|a)?))": {
+   "count": 31,
+   "why": "empty-alternative-star",
+   "sha256": "edb6341b7174a6339c93afa9417297b00092dec0f3dc69b541c0a0c55343184a"
+  },
+  "(?:(?:(?:^)|.)*)": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "816c23c05103cf8ebc648b329977ecf0ad1af5b4aef1e587fc7313bbef0a8a60"
+  },
+  "^(?:(?:(?:(?:^)|.)*))": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "47a3c8125deb623f2be368a4db9b7ff23b691eb814f23d2144824e2a2137603e"
+  },
+  "(?:(?:(?:^)|.)+)": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "c2f230312be0fe1ad081c5dc1f4059f800b26b4f0439bd07f312ea2819443484"
+  },
+  "^(?:(?:(?:(?:^)|.)+))": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "47a3c8125deb623f2be368a4db9b7ff23b691eb814f23d2144824e2a2137603e"
+  },
+  "(?:(?:(?:^)|.)?)": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "10a7fee3b570a49ccb4843fb402d4b0f2007d7cbb7cce13323d423ecec40b7cb"
+  },
+  "^(?:(?:(?:(?:^)|.)?))": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "2c693113d7b806d16798ddb754a917f4d83988617d88d854d89b7526133df690"
+  },
+  "(?:(?:(?:^)|a)*)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "204b25803452099ffb594ed8f5ccf4a7f0f49dd6cf3c480304e7a3e949d6effd"
+  },
+  "^(?:(?:(?:(?:^)|a)*))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "c6f82376e735225abcffb8ae43b95970c18a27f2b10c093f294b5d2d736bd787"
+  },
+  "(?:(?:(?:^)|a)+)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "801cbf51764043a3e15a3a5288f676013af6a0ab8fef6b12cefc8ee3b7c4cde8"
+  },
+  "^(?:(?:(?:(?:^)|a)+))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "c6f82376e735225abcffb8ae43b95970c18a27f2b10c093f294b5d2d736bd787"
+  },
+  "(?:(?:(?:^)|a)?)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "9c994f754685c6600c991a4284ce57ef597a5fc37f0d2a91f21962ea18fcac4c"
+  },
+  "^(?:(?:(?:(?:^)|a)?))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "f0e690e7260c2198ca4e93e1ee5a331a87e2dbda2e72695c382b27d32a428a61"
+  },
+  "(?:(?:(?:^)|\\n)*)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "ef3a1078e71aa4fefec3d5dfc43582b3009372ad2e6d4e5cb51dccdd19e0e466"
+  },
+  "^(?:(?:(?:(?:^)|\\n)*))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "f73d10ceb68966c3a1f46e1c09c2cf5baa89069917e4972804f428e828eceb0f"
+  },
+  "(?:(?:(?:^)|\\n)+)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "7eadefb8036d5ba1f11ea084644f6e7f6d74e2d11c888a53bbc7b82f9938c2c4"
+  },
+  "^(?:(?:(?:(?:^)|\\n)+))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "f73d10ceb68966c3a1f46e1c09c2cf5baa89069917e4972804f428e828eceb0f"
+  },
+  "(?:(?:(?:^)|\\n)?)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "f09ff3d73669bed53cf3a3fcf2a1443fd3a8860b03ea2ed7220d4a43821f4ad7"
+  },
+  "^(?:(?:(?:(?:^)|\\n)?))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "0a23fb34dd0de8ae7b077f0c168159388fceba5a5d74e7c16e41e0c2efa6d87b"
+  },
+  "(?:(?:(?:\\A)|.)*)": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "816c23c05103cf8ebc648b329977ecf0ad1af5b4aef1e587fc7313bbef0a8a60"
+  },
+  "^(?:(?:(?:(?:\\A)|.)*))": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "47a3c8125deb623f2be368a4db9b7ff23b691eb814f23d2144824e2a2137603e"
+  },
+  "(?:(?:(?:\\A)|.)+)": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "c2f230312be0fe1ad081c5dc1f4059f800b26b4f0439bd07f312ea2819443484"
+  },
+  "^(?:(?:(?:(?:\\A)|.)+))": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "47a3c8125deb623f2be368a4db9b7ff23b691eb814f23d2144824e2a2137603e"
+  },
+  "(?:(?:(?:\\A)|.)?)": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "10a7fee3b570a49ccb4843fb402d4b0f2007d7cbb7cce13323d423ecec40b7cb"
+  },
+  "^(?:(?:(?:(?:\\A)|.)?))": {
+   "count": 80,
+   "why": "empty-alternative-star",
+   "sha256": "2c693113d7b806d16798ddb754a917f4d83988617d88d854d89b7526133df690"
+  },
+  "(?:(?:(?:\\A)|a)*)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "204b25803452099ffb594ed8f5ccf4a7f0f49dd6cf3c480304e7a3e949d6effd"
+  },
+  "^(?:(?:(?:(?:\\A)|a)*))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "c6f82376e735225abcffb8ae43b95970c18a27f2b10c093f294b5d2d736bd787"
+  },
+  "(?:(?:(?:\\A)|a)+)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "801cbf51764043a3e15a3a5288f676013af6a0ab8fef6b12cefc8ee3b7c4cde8"
+  },
+  "^(?:(?:(?:(?:\\A)|a)+))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "c6f82376e735225abcffb8ae43b95970c18a27f2b10c093f294b5d2d736bd787"
+  },
+  "(?:(?:(?:\\A)|a)?)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "9c994f754685c6600c991a4284ce57ef597a5fc37f0d2a91f21962ea18fcac4c"
+  },
+  "^(?:(?:(?:(?:\\A)|a)?))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "f0e690e7260c2198ca4e93e1ee5a331a87e2dbda2e72695c382b27d32a428a61"
+  },
+  "(?:(?:(?:\\A)|\\n)*)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "ef3a1078e71aa4fefec3d5dfc43582b3009372ad2e6d4e5cb51dccdd19e0e466"
+  },
+  "^(?:(?:(?:(?:\\A)|\\n)*))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "f73d10ceb68966c3a1f46e1c09c2cf5baa89069917e4972804f428e828eceb0f"
+  },
+  "(?:(?:(?:\\A)|\\n)+)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "7eadefb8036d5ba1f11ea084644f6e7f6d74e2d11c888a53bbc7b82f9938c2c4"
+  },
+  "^(?:(?:(?:(?:\\A)|\\n)+))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "f73d10ceb68966c3a1f46e1c09c2cf5baa89069917e4972804f428e828eceb0f"
+  },
+  "(?:(?:(?:\\A)|\\n)?)": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "f09ff3d73669bed53cf3a3fcf2a1443fd3a8860b03ea2ed7220d4a43821f4ad7"
+  },
+  "^(?:(?:(?:(?:\\A)|\\n)?))": {
+   "count": 40,
+   "why": "empty-alternative-star",
+   "sha256": "0a23fb34dd0de8ae7b077f0c168159388fceba5a5d74e7c16e41e0c2efa6d87b"
+  }
+ },
+ "re2_differences": {
+  "\\B": {
+   "count": 337,
+   "why": "word-boundary-inside-utf8",
+   "sha256": "d7a327a1b6a29e97045c70dccc6de2072da8510ab82915a46ff0eb5362a4e8a0"
   }
  }
 }

@@ -5819,6 +5819,26 @@ static FEMU_TEST_NOINLINE void test_m4_mutation_boundary_edges(void) {
         femu_slice_eq(sp_parts[1], femu_slice_from_cstr("y")));
   femu_re2_destroy(&re_comma);
 
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a{1,2}"), &re_cap) == FEMU_RE2_OK);
+  bool at_limit = false;
+  CHECK(femu_re2_is_full_match(&re_cap, femu_slice_from_cstr("aa"), &at_limit) == FEMU_RE2_OK && at_limit);
+  CHECK(femu_re2_is_full_match(&re_cap, femu_slice_from_cstr("aaa"), &at_limit) == FEMU_RE2_OK && !at_limit);
+  CHECK(femu_re2_replace_all(&re_cap, femu_slice_from_cstr("aaa"), femu_slice_from_cstr("<$0>"), &arena, &rep_out) == FEMU_RE2_OK);
+  CHECK(femu_slice_eq(rep_out, femu_slice_from_cstr("<aa><a>")));
+  femu_re2_destroy(&re_cap);
+
+  const char *nullable[] = {"(?:|a)*", "(?:a*?)+", "(?:a*?){2,}", "(?:a?\?)?"};
+  for (size_t i = 0; i < sizeof nullable / sizeof nullable[0]; ++i) {
+    CHECK(femu_re2_compile(femu_slice_from_cstr(nullable[i]), &re_empty) == FEMU_RE2_OK);
+    femu_slice_t aa = femu_slice_from_cstr("aa");
+    CHECK(femu_re2_replace_all(&re_empty, aa, femu_slice_from_cstr("X"), &arena, &rep_out) == FEMU_RE2_OK);
+    CHECK(femu_slice_eq(rep_out, femu_slice_from_cstr("XaXaX")));
+    CHECK(femu_re2_split(&re_empty, aa, &arena, &sp_parts, &sp_cnt) == FEMU_RE2_OK);
+    CHECK(sp_cnt == 3U && sp_parts[0].len == 0U && femu_slice_eq(sp_parts[1], femu_slice_from_cstr("a")) &&
+          femu_slice_eq(sp_parts[2], femu_slice_from_cstr("a")));
+    femu_re2_destroy(&re_empty);
+  }
+
   /* 2. `femu_cel` multi-block / multi-service `ALLOW` & `HARD_ERROR` short-circuiting,
    *    custom `expr_budget = 1`, `max_doc_reads = 1`, and custom `$(database)` path resolution */
   static const char kMultiRules[] =
@@ -9081,12 +9101,12 @@ static FEMU_TEST_NOINLINE void test_m5_r2_review_regressions(void) {
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
   /* 3. Subcollection `Listen` (`rooms/r1/msgs`) surviving `st->data_buf` free + stale `resume_token` `RESET` (`4`)
-   *    AND malformed `StructuredQuery` wire-type (`wt=3` start-group) returning `grpc-status: 3` immediately! */
+   *    AND malformed `StructuredQuery` wire-type (`wt=3` start-group) returning `grpc-status: 13` immediately. */
   int lfd = m5_h2_open(&srv, fport);
   uint8_t l_rx[32768];
   size_t l_rx_len = 0U;
 
-  /* Malformed `RunQuery` on stream 1 (`StructuredQuery` containing wire-type 3 start-group `0x53`) -> `grpc-status: 3` */
+  /* Malformed `RunQuery` on stream 1 (`StructuredQuery` containing wire-type 3 start-group `0x53`) -> `grpc-status: 13` */
   m5_h2_open_grpc_stream(lfd, &srv, 1U, "/google.firestore.v1.Firestore/RunQuery", NULL);
   uint8_t bad_sq[4] = {0x53U}; /* field 10, wire-type 3 (unsupported start-group) */
   uint8_t bad_rq[96];
@@ -9095,7 +9115,7 @@ static FEMU_TEST_NOINLINE void test_m5_r2_review_regressions(void) {
   m5_h2_send_grpc_msg(lfd, &srv, 1U, bad_rq, brqn, true);
   m5_h2_stream_collect_t bcol;
   m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 0U, true, &bcol);
-  CHECK(bcol.got_end_stream && bcol.grpc_status == FEMU_GRPC_INVALID_ARGUMENT);
+  CHECK(bcol.got_end_stream && bcol.grpc_status == FEMU_GRPC_INTERNAL);
 
   /* Subcollection `Listen` on stream 3 (`parent = .../documents/rooms/r1`, `collection_id = "msgs"`) */
   m5_h2_open_grpc_stream(lfd, &srv, 3U, "/google.firestore.v1.Firestore/Listen", NULL);
