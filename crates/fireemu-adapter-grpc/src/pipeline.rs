@@ -882,7 +882,9 @@ fn collection_query(
 pub struct UnionSource {
     /// Query authorized independently under the request's selected snapshot.
     pub input: pb::RunQueryRequest,
-    /// Where and select stages local to this source.
+    /// Nested inputs that must be combined before a branch-wide stage.
+    nested: Vec<(usize, Vec<UnionSource>)>,
+    /// Stages in their original execution order.
     pub stages: Vec<Stage>,
 }
 
@@ -1553,9 +1555,30 @@ fn flatten_union_sources(compiled: CompiledExecution) -> Result<Vec<UnionSource>
         query.select = None;
         query.r#where = None;
     }
+    // A limit after a nested union applies once to the combined stream.
+    let mut branch_wide = false;
+    for stage in &compiled.stages {
+        match stage {
+            Stage::Where(_) | Stage::Select { .. } | Stage::Union { .. } => {}
+            Stage::Limit(_) | Stage::Offset(_) | Stage::Sort(_) => branch_wide = true,
+            _ => {
+                return Err(Status::unimplemented(
+                    "union child contains a non-row-local stage",
+                ))
+            }
+        }
+    }
+    if branch_wide {
+        return Ok(vec![UnionSource {
+            input: first,
+            stages: compiled.stages,
+            nested: compiled.unions,
+        }]);
+    }
     let mut result = vec![UnionSource {
         input: first,
         stages: Vec::new(),
+        nested: Vec::new(),
     }];
     let mut unions = compiled.unions.into_iter();
     for (index, stage) in compiled.stages.into_iter().enumerate() {
@@ -1982,6 +2005,58 @@ pub(crate) fn has_subcollection_array(compiled: &CompiledExecution) -> bool {
     compiled.stages.iter().any(|stage| matches!(stage, Stage::Select { aliases, .. } if aliases.iter().any(|(_, expr)| matches!(expr, Expr::SubcollectionArray { .. }))))
 }
 
+fn union_requests(plans: &[(usize, Vec<UnionSource>)], requests: &mut Vec<pb::RunQueryRequest>) {
+    for (_, branches) in plans {
+        for branch in branches {
+            requests.push(branch.input.clone());
+            union_requests(&branch.nested, requests);
+        }
+    }
+}
+
+fn prepare_unions(
+    stages: &mut [Stage],
+    plans: Vec<(usize, Vec<UnionSource>)>,
+    results: &mut impl Iterator<
+        Item = (
+            Vec<fireemu_core_firestore::store::Document>,
+            Option<prost_types::Timestamp>,
+        ),
+    >,
+    unrecorded: Unrecorded,
+    runtime: &pipeline_exec::RuntimeContext,
+) -> Result<(), Status> {
+    for (position, sources) in plans {
+        let Some(Stage::Union { branches }) = stages.get_mut(position) else {
+            return Err(Status::internal("invalid union stage position"));
+        };
+        for source in sources {
+            let (documents, _) = results
+                .next()
+                .ok_or_else(|| Status::internal("missing union branch"))?;
+            let mut stages = source.stages;
+            let rows = union_rows(documents);
+            // The core union cursor accepts only row-local prepared stages.
+            let rows = if stages
+                .iter()
+                .all(|stage| matches!(stage, Stage::Where(_) | Stage::Select { .. }))
+            {
+                rows.collect::<Result<Vec<_>, _>>()?
+            } else {
+                prepare_unions(&mut stages, source.nested, results, unrecorded, runtime)?;
+                run_union_cursor(
+                    std::mem::take(&mut stages),
+                    rows,
+                    unrecorded,
+                    runtime.clone(),
+                )?
+            };
+            branches.push(pipeline_exec::PreparedUnionBranch { stages, rows });
+        }
+    }
+    Ok(())
+}
+
 /// Executes the admitted union plan from one guarded, immutable snapshot.
 pub(crate) fn execute_union(
     local: &crate::local::LocalBackend,
@@ -1996,49 +2071,45 @@ pub(crate) fn execute_union(
         ));
     }
     let mut requests = vec![compiled.input.clone()];
-    for (_, branches) in &compiled.unions {
-        requests.extend(branches.iter().map(|branch| branch.input.clone()));
-    }
+    union_requests(&compiled.unions, &mut requests);
     let mut results = local
         .map_pipeline_sources(&requests, guard, |docs, time, _| (docs, time))?
         .into_iter();
     let (primary, execution_time) = results
         .next()
         .ok_or_else(|| Status::internal("missing union input"))?;
-    for (position, branches) in compiled.unions {
-        let mut prepared = Vec::with_capacity(branches.len());
-        for branch in branches {
-            let (documents, _) = results
-                .next()
-                .ok_or_else(|| Status::internal("missing union branch"))?;
-            let rows = union_rows(documents).collect::<Result<Vec<_>, _>>()?;
-            prepared.push(pipeline_exec::PreparedUnionBranch {
-                stages: branch.stages,
-                rows,
-            });
-        }
-        let Some(Stage::Union { branches }) = compiled.stages.get_mut(position) else {
-            return Err(Status::internal("invalid union stage position"));
-        };
-        *branches = prepared;
-    }
-    let mut cursor =
-        pipeline_exec::Cursor::new_in_with_runtime(compiled.stages, unrecorded, runtime);
-    let mut output = Vec::new();
-    for row in union_rows(primary) {
-        if cursor.is_exhausted() {
-            break;
-        }
-        output.extend(cursor.push(row?).map_err(|error| eval_status(&error))?);
-    }
-    output.extend(cursor.finish().map_err(|error| eval_status(&error))?);
+    prepare_unions(
+        &mut compiled.stages,
+        compiled.unions,
+        &mut results,
+        unrecorded,
+        &runtime,
+    )?;
+    let output = run_union_cursor(compiled.stages, union_rows(primary), unrecorded, runtime)?;
     Ok(pack_results(
         output.iter().map(row_document).collect(),
         execution_time,
     ))
 }
 
-/// Transfer stored fields to the executor in the wire pipeline's parent, CRC and name order.
+fn run_union_cursor(
+    stages: Vec<Stage>,
+    rows: impl Iterator<Item = Result<pipeline_exec::Row, Status>>,
+    unrecorded: Unrecorded,
+    runtime: pipeline_exec::RuntimeContext,
+) -> Result<Vec<pipeline_exec::Row>, Status> {
+    let mut cursor = pipeline_exec::Cursor::new_in_with_runtime(stages, unrecorded, runtime);
+    let mut output = Vec::new();
+    for row in rows {
+        if cursor.is_exhausted() {
+            break;
+        }
+        output.extend(cursor.push(row?).map_err(|error| eval_status(&error))?);
+    }
+    output.extend(cursor.finish().map_err(|error| eval_status(&error))?);
+    Ok(output)
+}
+
 fn union_rows(
     mut documents: Vec<fireemu_core_firestore::store::Document>,
 ) -> impl Iterator<Item = Result<pipeline_exec::Row, Status>> {
@@ -5224,6 +5295,28 @@ fn with_code(mut status: Status, code: &str) -> Status {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn union_child_keeps_limit_after_offset() {
+        use serde_json::json;
+        let database = "projects/p/databases/db";
+        let parent = crate::decode::parse_parent(&format!("{database}/documents")).unwrap();
+        let body = json!({"structuredPipeline":{"pipeline":{"stages":[
+            {"name":"collection","args":[{"referenceValue":"/a"}]},
+            {"name":"union","args":[{"pipelineValue":{"stages":[
+                {"name":"collection","args":[{"referenceValue":"/b"}]},
+                {"name":"offset","args":[{"integerValue":"1"}]},
+                {"name":"limit","args":[{"integerValue":"2"}]}
+            ]}}]}
+        ]}}});
+        let request = crate::rest::pipeline_json::request_from_json(database, &body).unwrap();
+        let plan = compile_pipeline(&request, &parent, Unrecorded::OfficialEmulator).unwrap();
+        assert!(matches!(plan.stages.as_slice(), [Stage::Union { .. }]));
+        assert!(matches!(
+            plan.unions[0].1[0].stages.as_slice(),
+            [Stage::Offset(1), Stage::Limit(2)]
+        ));
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]
