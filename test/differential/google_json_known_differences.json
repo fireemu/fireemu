@@ -1,0 +1,12 @@
+{
+  "reason": "Remote Config interpolates decoded text between literal quotes in C. Rust v0.79.4 uses Value::String, escaping quotes and newlines inside the description. Remove the corresponding cases when service callers migrate.",
+  "issue": "2026-12-15-remote-config-json-quoting.md",
+  "cases": ["key/quote", "key/newline", "enum/quote", "enum/newline", "format/quote", "format/newline", "version/quote", "version/newline"],
+  "inputs": {"quote": "a\"b", "newline": "a\nb"},
+  "templates": {
+    "key": {"field": "remote_config", "message": "Invalid JSON payload received. Unknown name {} at 'remote_config': Cannot find field."},
+    "enum": {"field": "remote_config.parameters[0].value.value_type", "message": "Invalid value at 'remote_config.parameters[0].value.value_type' (type.googleapis.com/google.firebase.remoteconfig.v1.RemoteConfigParameter.ParameterValueType), {}"},
+    "format": {"field": "format", "message": "Invalid value at 'format' (type.googleapis.com/google.firebase.remoteconfig.v1.DownloadDefaultsRequest.Format), {}"},
+    "version": {"field": "version_number", "message": "Invalid value at 'version_number' (TYPE_INT64), {}"}
+  }
+}

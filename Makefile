@@ -716,3 +716,31 @@ test-win32-poll: build/test_win32_poll
 build/test_win32_poll: test/test_win32_poll.c native/os/femu_win32_poll_policy.h native/runtime/pal.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Inative/runtime -Inative/os test/test_win32_poll.c -o $@
+
+# Google JSON refusal rendering is linked into tests only.
+GOOGLE_JSON_TEST := native/json/femu_google_json.c test/test_google_json.c
+GOOGLE_JSON_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(GOOGLE_JSON_TEST))
+GOOGLE_JSON_SAN := $(patsubst %.c,$(SAN_OBJ_ROOT)/%.o,$(GOOGLE_JSON_TEST))
+TEST_OBJS += $(GOOGLE_JSON_OBJS)
+SAN_OBJS += $(GOOGLE_JSON_SAN)
+-include $(wildcard $(GOOGLE_JSON_OBJS:.o=.d) $(GOOGLE_JSON_SAN:.o=.d))
+build/test_main build/test_main_iter: $(GOOGLE_JSON_OBJS)
+build/test_main_asan: $(GOOGLE_JSON_SAN)
+
+build/google_unit: $(GOOGLE_JSON_TEST) native/json/femu_google_json.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DGOOGLE_JSON_STANDALONE $(GOOGLE_JSON_TEST) -o $@
+
+build/conformance/google_json.so: native/json/femu_google_json.c native/json/femu_google_json.h
+	@mkdir -p build/conformance
+	$(CC) $(CPPFLAGS) $(CFLAGS) -shared -fPIC $< -o $@
+
+.PHONY: conformance-google-json
+conformance-google-json: build/conformance/google_json.so
+	CARGO_BUILD_JOBS=4 cargo build --locked --manifest-path tools/diff-oracle/Cargo.toml
+	python3 test/conformance/compare_google_json.py $< tools/diff-oracle/target/debug/femu-diff-oracle
+
+.PHONY: diff-google-json
+diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-google-json)
+diff-google-json: build/femu_cli
+	python3 -B test/differential/google_json.py $< "$(PUBLIC_REST_REFERENCE)"

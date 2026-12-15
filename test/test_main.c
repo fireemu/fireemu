@@ -29997,6 +29997,7 @@ static void test_cli_doctor(void) {
 }
 
 void test_functions_python(void);
+void test_google_json(void);
 
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
@@ -30020,6 +30021,7 @@ void test_functions_python(void);
   X(test_hosting) \
   X(test_serde_diagnostics) \
   X(test_json_codec_and_zero_copy) \
+  X(test_google_json) \
   X(test_random_values_come_from_the_crypto_csprng) \
   X(test_crypto_hashes_base64_and_jwt) \
   X(test_crypto_sha1_hotp_base32) \
