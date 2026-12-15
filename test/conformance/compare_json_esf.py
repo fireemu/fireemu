@@ -1,7 +1,9 @@
 """Compare ESF values, source order and refusal bytes without starting a service."""
 import csv
 import json
+import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -173,8 +175,28 @@ def decode(line, mode, native):
     return tag, json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def storage():
+    # Both templates are private in fireemu-adapter-http. Read their literals directly,
+    # including the Rust expression that determines the caret indentation.
+    repo = Path(os.environ.get("FEMU_REFERENCE_REPO") or "../firebase-emulator")
+    source = (repo / "crates/fireemu-adapter-http/src/storage.rs").read_text()
+    brace, = re.findall(r'("Parse Error: Unexpected [^"]+")\.to_owned\(\)', source)
+    colon, = re.findall(r'("Parse Error: Unexpected [^"]+"),\s*" "\.repeat\(rest\.len\(\)\)', source)
+    words = ["", "a", "invalid-json", *("X" * n for n in (19, 20, 21, 1024, 1025))]
+    frames = "".join(f"storage:{len(w)}:{w.encode().hex()}\n" for w in words)
+    lines = subprocess.check_output([DRIVER], input=frames, text=True).splitlines()
+    if len(words) != len(lines):
+        raise ValueError("missing or extra Storage output")
+    for w, line in zip(words, lines):
+        expected = json.loads(colon).format(" " * len(w), rest=w) if w else json.loads(brace)
+        if line != f"err:{len(expected)}:{expected.encode().hex()}":
+            raise ValueError(f"Storage caret mismatch at length {len(w)}")
+    print(f"Storage: {len(words)} refusal messages, 0 differences")
+
+
 def main():
     start = time.monotonic()
+    storage()
     with TABLE.open() as f:
         rows = list(csv.reader(f, delimiter="\t"))[1:]
     cases = [(row[-1], pict(row)) for row in rows]

@@ -76,6 +76,10 @@ static bool location(femu_google_buf_t *out, femu_slice_t path) {
 bool femu_google_describe(femu_google_buf_t *out, femu_google_form_t form, femu_slice_t path,
                          femu_slice_t kind, femu_google_quote_t mode, femu_slice_t value) {
   switch (form) {
+    case FEMU_GOOGLE_QUERY:
+      return PUT("Invalid JSON payload received. Unknown name ") && femu_google_quote(out, FEMU_GOOGLE_BOUNDED, value) &&
+             PUT(": Cannot bind query parameter. Field '") && femu_google_echo(out, value) &&
+             PUT("' could not be found in request message.");
     case FEMU_GOOGLE_UNKNOWN:
     case FEMU_GOOGLE_ROOT:
       return PUT("Invalid JSON payload received. Unknown name ") && femu_google_quote(out, mode, value) &&

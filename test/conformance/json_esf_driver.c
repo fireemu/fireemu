@@ -47,6 +47,14 @@ int main(void) {
     }
     femu_arena_reset_state(&arena);
     femu_slice_t body = femu_slice_from_bytes(data, len), result;
+    if (!strcmp(mode, "storage")) {
+      if (!femu_json_esf_render_storage_eof(body, &arena, &result)) return 3;
+      printf("err:");
+      hex(result);
+      free(data);
+      putchar('\n');
+      continue;
+    }
     femu_json_val_t value;
     femu_json_esf_error_t err;
     char parents[FEMU_JSON_ESF_MAX_DEPTH + 1];

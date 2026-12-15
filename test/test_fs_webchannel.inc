@@ -373,7 +373,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_handshake(void) {
     fswc_open(&t, true, true);
     fswc_req(&t, FEMU_WC_WRITE, "POST", FSWC_DB "&RID=1", "count=1&ofs=0&req0___data__=not-json", NULL, NULL);
     CHECK(t.reply.status == 400U && strcmp(t.reply.content_type, "application/json; charset=utf-8") == 0);
-    CHECK(fswc_body_has(&t, "\"status\":\"INVALID_ARGUMENT\"") && fswc_body_has(&t, "invalid message JSON"));
+    CHECK(fswc_body_has(&t, "\"status\":\"INVALID_ARGUMENT\"") && fswc_body_has(&t, "invalid message JSON: expected ident at line 1 column 2"));
     CHECK(femu_wc_session_count(t.hub) == 0U && t.stream.closed == 1U);
     fswc_close(&t);
   }

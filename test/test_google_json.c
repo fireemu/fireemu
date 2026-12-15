@@ -26,6 +26,7 @@ void test_google_json(void) {
     int form;
     const char *path, *kind, *value, *text;
   } rows[] = {
+    {FEMU_GOOGLE_QUERY, "", "", "x", "Invalid JSON payload received. Unknown name \"x\": Cannot bind query parameter. Field 'x' could not be found in request message."},
     {FEMU_GOOGLE_UNKNOWN, "remote_config", "", "\"a\\\"b\\n\"", "Invalid JSON payload received. Unknown name \"a\\\"b\\n\" at 'remote_config': Cannot find field."},
     {FEMU_GOOGLE_UNKNOWN, "", "", "\"x\"", "Invalid JSON payload received. Unknown name \"x\": Cannot find field."},
     {FEMU_GOOGLE_ROOT, "", "", "\"\"", "Invalid JSON payload received. Unknown name \"\": Root element must be a message."},

@@ -216,6 +216,19 @@ static const char *const messages[] = {
   [FEMU_JSON_ESF_TRAILING] = "Parsing terminated before end of input.",
 };
 
+bool femu_json_esf_render_storage_eof(femu_slice_t word, femu_arena_t *arena, femu_slice_t *message) {
+  esf_buf_t b;
+  esf_buf_init(&b, arena, 128U);
+  (void)esf_buf_puts(&b, "Parse Error: Unexpected end of string. ");
+  (void)esf_buf_puts(&b, messages[word.len ? FEMU_JSON_ESF_COLON : FEMU_JSON_ESF_KEY_OR_END]);
+  (void)esf_buf_put_byte(&b, '\n');
+  (void)esf_buf_put(&b, word.ptr, word.len);
+  (void)esf_buf_put_byte(&b, '\n');
+  for (size_t i = 0; i < word.len; ++i) (void)esf_buf_put_byte(&b, ' ');
+  (void)esf_buf_put_byte(&b, '^');
+  return esf_buf_finish_arena(&b, message);
+}
+
 bool femu_json_esf_render(const femu_json_esf_error_t *err, femu_slice_t body,
                           femu_arena_t *arena, femu_slice_t *message) {
   if ((unsigned)err->kind >= sizeof(messages) / sizeof(messages[0])) return false;

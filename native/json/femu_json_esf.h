@@ -79,4 +79,7 @@ femu_json_esf_status_t femu_json_esf_visit(femu_slice_t body, bool official, fem
 bool femu_json_esf_render(const femu_json_esf_error_t *err, femu_slice_t body,
                           femu_arena_t *arena, femu_slice_t *message);
 
+/* Storage reports EOF after an opening brace or a validated ASCII word. Echo the entire word. */
+bool femu_json_esf_render_storage_eof(femu_slice_t word, femu_arena_t *arena, femu_slice_t *message);
+
 #endif

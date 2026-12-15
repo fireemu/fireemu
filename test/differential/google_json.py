@@ -8,6 +8,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 import remote_config as rc
+from firestore_webchannel_document import DATABASE, daemon, request
 
 
 def exercise(state, _port):
@@ -34,7 +35,24 @@ def exercise(state, _port):
     return result
 
 
+def list_parameters(binary, profile, reference):
+    with daemon(binary, profile, reference) as ready:
+        host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+        results = []
+        for query in ("unknownParameter=1", "z=1&a=2&pageSize=x", "key=x&fields=x&requestOptions.requestTags=t",
+                      "a%22b=1", "x" * 1023 + "%E2%82%AC=1", "page_size=1&show_missing=false"):
+            status, _, body = request(host, "GET", f"/v1/{DATABASE}/documents/items?{query}")
+            results.append((status, json.loads(body)))
+        return results
+
+
 def main():
+    for profile in ("emulator", "strict"):
+        actual = list_parameters(Path(sys.argv[1]).resolve(), profile, False)
+        expected = list_parameters(Path(sys.argv[2]).resolve(), profile, True)
+        for i, (got, want) in enumerate(zip(actual, expected)):
+            assert got == want, (profile, i, got, want)
+    print("ListDocuments: 12 query cases matched")
     pins = json.loads(Path(__file__).with_name("google_json_known_differences.json").read_text())
     with patch.object(rc, "exercise", exercise):
         reference = rc.sample(Path(sys.argv[2]).resolve(), True)
