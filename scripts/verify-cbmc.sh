@@ -149,13 +149,29 @@ run_cbmc() {
       *" --unsigned-overflow-check "*) tmc_extra="--unsigned-overflow-check" ;;
     esac
     tmc_rc=0
+    tmc_out=$(mktemp "${TMPDIR:-/tmp}/tmc-out.XXXXXX")
     # shellcheck disable=SC2086
-    "$tmc_bin" --engine independent --timeout-ms "${FEMU_TMC_TIMEOUT_MS:-30000}" --unwind "$tmc_uw" $tmc_extra $INC_FLAGS $extra_cpp "$src" "$fn" || tmc_rc=$?
+    "$tmc_bin" --engine independent --timeout-ms "${FEMU_TMC_TIMEOUT_MS:-30000}" --unwind "$tmc_uw" $tmc_extra $INC_FLAGS $extra_cpp "$src" "$fn" >"$tmc_out" 2>&1 || tmc_rc=$?
+    cat "$tmc_out"
+    # tmc takes one --unwind and has no --unwindset, so a loop the proof bounds higher by name (femu_ps_ct_equal.0:21
+    # under --unwind 9) fails tmc's unwinding assertion. CBMC applies the per-loop bounds and checks every property of
+    # the proof again, so it decides those proofs.
+    tmc_unwind_only=0
+    if [ "$tmc_rc" -eq 10 ] && grep -q '^unwinding assertion$' "$tmc_out"; then
+      case " $cbmc_args " in
+        *" --unwindset "*) tmc_unwind_only=1 ;;
+      esac
+    fi
+    rm -f "$tmc_out"
     if [ "$tmc_rc" -eq 0 ]; then
       return 0
     fi
-    if [ "$tmc_rc" -eq 10 ] || [ "$checker_pref" = "tmc" ]; then
+    if [ "$tmc_unwind_only" = 1 ] && [ "$checker_pref" != "tmc" ]; then
+      echo "[tmc] fallback to cbmc for $fn (unwinding assertion under --unwind $tmc_uw; the proof sets --unwindset)" >&2
+    elif [ "$tmc_rc" -eq 10 ] || [ "$checker_pref" = "tmc" ]; then
       return "$tmc_rc"
+    else
+      echo "[tmc] fallback to cbmc for $fn (exit=$tmc_rc)" >&2
     fi
     echo "[tmc] fallback to cbmc for $fn (exit=$tmc_rc)" >&2
   fi

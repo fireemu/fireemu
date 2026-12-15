@@ -22,6 +22,13 @@ static toml_key_t key_of(const char *parent, const char *leaf) {
   return key;
 }
 
+/* A `[[key]]` row as `toml_header` makes it: allocated when the header is read, attached at the next header or EOF. */
+static toml_node_t *new_row(toml_t *parser) {
+  toml_node_t *row = node_new(parser, femu_slice_from_bytes(NULL, 0U), TOML_TABLE);
+  if (row != NULL) row->header_defined = true;
+  return row;
+}
+
 /* `[[a.rows]]` twice: rows are appended in order under one table of arrays, each failure leaves the tree as it was,
  * and the result serializes as a JSON array of the rows. */
 static void check_rows(void) {
@@ -29,29 +36,32 @@ static void check_rows(void) {
   const toml_key_t path = key_of("appCheck", "apps");
   toml_t parser = {0};
   toml_node_t root = {.kind = TOML_TABLE};
-  toml_node_t *current = &root;
-  bool ok = toml_append_table(&parser, &root, &path, &current);
+  toml_node_t *first = new_row(&parser);
+  if (first == NULL) {
+    assert(capacity == 0U && root.first == NULL);
+    return;
+  }
+  bool ok = toml_append_table(&parser, &root, &path, first);
   assert(ok == (capacity >= 3U) && parser.failed != ok);
   if (!ok) {
-    assert(current == &root && (root.first == NULL || root.first->first == NULL));
+    assert(root.first == NULL || root.first->first == NULL);
     return;
   }
   toml_node_t *apps = root.first->first;
-  toml_node_t *first = current;
   assert(apps->kind == TOML_TABLE_ARRAY && apps->first == first && first == apps->last && first->header_defined);
   toml_node_t one = {.key = femu_slice_from_cstr("i"), .kind = TOML_VALUE, .value_json = femu_slice_from_cstr("1")};
   node_append(first, &one);
-  ok = toml_append_table(&parser, &root, &path, &current);
-  assert(ok == (capacity == 4U) && parser.failed != ok);
-  assert(apps->first == first && first->first == &one && first->last == &one);
-  if (!ok) {
-    assert(current == first && apps->last == first && first->next == NULL);
+  toml_node_t *second = new_row(&parser);
+  if (second == NULL) {
+    assert(capacity == 3U && apps->last == first && first->next == NULL);
     return;
   }
-  assert(current != first && apps->last == current && first->next == current);
-  assert(current->first == NULL && current->next == NULL);
+  ok = toml_append_table(&parser, &root, &path, second);
+  assert(ok && !parser.failed && capacity == 4U);
+  assert(apps->first == first && first->first == &one && first->last == &one);
+  assert(apps->last == second && first->next == second && second->first == NULL && second->next == NULL);
   toml_node_t two = {.key = one.key, .kind = TOML_VALUE, .value_json = femu_slice_from_cstr("2")};
-  node_append(current, &two);
+  node_append(second, &two);
   toml_buf_t out = {0};
   assert(toml_serialize(&root, &out));
   static const char expected[] = "{\"appCheck\":{\"apps\":[{\"i\":1},{\"i\":2}]}}";
@@ -83,11 +93,11 @@ static void check_conflict(toml_kind_t kind) {
   char message[64] = {0};
   toml_t parser = {.s = (const uint8_t *)"[[appCheck.apps]]", .len = 17U, .label = "f", .err = message,
                    .err_cap = sizeof(message)};
-  toml_node_t *current = &root;
+  toml_node_t row = {.kind = TOML_TABLE, .header_defined = true};
   used = 0U;
   capacity = 4U;
-  assert(!toml_append_table(&parser, &root, &path, &current));
-  assert(parser.failed && current == &root && old.first == NULL && used == 0U);
+  assert(!toml_append_table(&parser, &root, &path, &row));
+  assert(parser.failed && old.first == NULL && row.next == NULL && used == 0U);
   assert(strcmp(message, "f:1:12: duplicate key") == 0);
 }
 

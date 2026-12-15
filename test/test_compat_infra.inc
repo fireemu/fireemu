@@ -1169,6 +1169,24 @@ static FEMU_TEST_NOINLINE void test_compat_infra_route_tables_decline(void) {
   femu_server_destroy(&srv);
 }
 
+/* `make test-leaks` runs the tests under leaks(1) with MallocStackLogging set. Every process that inherits it (the
+ * command `femu_cli exec` runs, too) writes `name(pid) MallocStackLogging: ...` notices on stderr, and unsetting the
+ * variable only changes the notice. Those lines come from libmalloc, not from femu_cli, so they are dropped here. */
+static void ci_drop_malloc_notices(char *text) {
+  char *w = text;
+  for (const char *r = text; *r != '\0';) {
+    const char *eol = strchr(r, '\n');
+    size_t n = eol != NULL ? (size_t)(eol - r) + 1U : strlen(r);
+    const char *mark = strstr(r, ") MallocStackLogging: ");
+    if (mark == NULL || mark >= r + n) {
+      memmove(w, r, n);
+      w += n;
+    }
+    r += n;
+  }
+  *w = '\0';
+}
+
 /* Runs `./build/femu_cli` with `args` (NULL-terminated) and `stdin` from /dev/null; collects stdout and stderr. */
 static int ci_run_cli(const char *const *args, char *out, size_t out_cap, char *errout, size_t err_cap) {
   int po[2], pe[2];
@@ -1180,10 +1198,6 @@ static int ci_run_cli(const char *const *args, char *out, size_t out_cap, char *
     if (devnull < 0 || dup2(devnull, 0) < 0 || dup2(po[1], 1) < 0 || dup2(pe[1], 2) < 0) _exit(127);
     close(po[0]);
     close(pe[0]);
-    /* `make test-leaks` runs this binary under leaks(1), which exports MallocStackLogging. A child that inherits it
-       (the command `exec` runs) prints two notices on stderr, which the stderr checks here would read as output. */
-    unsetenv("MallocStackLogging");
-    unsetenv("MallocStackLoggingNoCompact");
     execv("./build/femu_cli", (char *const *)(uintptr_t)args);
     _exit(127);
   }
@@ -1205,6 +1219,7 @@ static int ci_run_cli(const char *const *args, char *out, size_t out_cap, char *
   }
   out[on] = '\0';
   errout[en] = '\0';
+  ci_drop_malloc_notices(errout);
   close(po[0]);
   close(pe[0]);
   int wstatus = 0;
