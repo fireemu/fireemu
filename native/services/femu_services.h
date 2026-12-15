@@ -827,6 +827,8 @@ bool femu_fs_doc_to_json(const femu_fs_doc_t *doc,
                          const femu_fs_mask_t *mask,
                          femu_arena_t *arena,
                          femu_slice_t *out_json);
+/* Standalone protobuf conformance only. This does not validate Firestore writes. */
+bool femu_fs_roundtrip_pb_value(femu_slice_t wire, femu_arena_t *arena, femu_slice_t *out);
 bool femu_fs_doc_to_pb(const femu_fs_doc_t *doc,
                        const femu_fs_mask_t *mask,
                        femu_arena_t *arena,

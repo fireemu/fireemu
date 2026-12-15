@@ -35,6 +35,7 @@ void femu_write_be16(_array uint8_t *out, size_t cap, size_t off, uint16_t val)
 }
 
 #ifndef C2PULSE
+#include "femu_pb_raw_value.h"
 
 /* Memcomparable kind tags matching `FemuOrderSpec.fst` (`spec_encode_value_cont`) */
 enum {
@@ -611,48 +612,6 @@ static inline uint64_t read_le64(const uint8_t *p) {
          ((uint64_t)p[7U] << 56U);
 }
 
-typedef struct pb_raw_value pb_raw_value_t;
-typedef struct pb_raw_array_node pb_raw_array_node_t;
-typedef struct pb_raw_map_node pb_raw_map_node_t;
-
-struct pb_raw_array_node {
-  pb_raw_array_node_t *next;
-  pb_raw_value_t *elem;
-};
-
-struct pb_raw_map_node {
-  pb_raw_map_node_t *next;
-  femu_slice_t key;
-  pb_raw_value_t *val; /* NULL if `MapEntry` omitted field 2 (`value`) */
-  size_t seq_order;
-};
-
-struct pb_raw_value {
-  uint32_t active_fno; /* 0 if unset */
-  union {
-    uint64_t u64_val;
-    femu_slice_t slice_val;
-    struct {
-      int64_t seconds;
-      int32_t nanos;
-    } ts;
-    struct {
-      double lat;
-      double lng;
-    } gp;
-    struct {
-      pb_raw_array_node_t *head;
-      pb_raw_array_node_t *tail;
-      size_t count;
-    } arr;
-    struct {
-      pb_raw_map_node_t *head;
-      pb_raw_map_node_t *tail;
-      size_t count;
-    } map;
-  } u;
-};
-
 static femu_codec_err_t pb_merge_raw_value(uint8_t *base,
                                            uint32_t total_size,
                                            uint32_t first,
@@ -900,6 +859,7 @@ static femu_codec_err_t pb_merge_array_wire(uint8_t *base,
       pb_raw_array_node_t *node =
           (pb_raw_array_node_t *)femu_arena_calloc(arena, 1U, sizeof(pb_raw_array_node_t));
       if (elem == NULL || node == NULL) return FEMU_CODEC_ERR_OOM;
+      elem->retain_pipeline_messages = rv->retain_pipeline_messages;
       femu_codec_err_t err =
           pb_merge_raw_value(base, total_size, sf, sl, wire_depth + 1U, arena, elem);
       if (err != FEMU_CODEC_OK) return err;
@@ -984,6 +944,7 @@ static femu_codec_err_t pb_merge_map_wire(uint8_t *base,
           if (entry_val == NULL) {
             entry_val = (pb_raw_value_t *)femu_arena_calloc(arena, 1U, sizeof(pb_raw_value_t));
             if (entry_val == NULL) return FEMU_CODEC_ERR_OOM;
+            entry_val->retain_pipeline_messages = rv->retain_pipeline_messages;
           }
           /* Repeated `value = 2` inside the SAME `MapEntry` merges into `entry_val`! */
           femu_codec_err_t verr =
@@ -1147,28 +1108,28 @@ static femu_codec_err_t pb_merge_raw_value(uint8_t *base,
          `FEMU_CODEC_ERR_UNSUPPORTED_VALUE_TYPE` only if still active after wire merging.
          Truly unknown field numbers (e.g. `>= 23`) hit `default:` and are skipped without
          disturbing `rv->active_fno`. */
-      case 20U: /* function_value (message Function, Pipeline oneof member) */ {
+      case 20U: /* function_value */
+      case 21U: { /* pipeline_value */
         if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
         uint32_t sf = 0U, sl = 0U;
         st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
         if (st != 0U) return map_wire_status(st);
-        femu_codec_err_t err =
-            pb_validate_function_or_stage_wire(base, total_size, sf, sl, wire_depth + 1U, arena);
+        femu_codec_err_t err = fno == 20U
+            ? pb_validate_function_or_stage_wire(base, total_size, sf, sl, wire_depth + 1U, arena)
+            : pb_validate_pipeline_wire(base, total_size, sf, sl, wire_depth + 1U, arena);
         if (err != FEMU_CODEC_OK) return err;
-        rv->active_fno = 20U;
-        pos = sl;
-        break;
-      }
-
-      case 21U: /* pipeline_value (message Pipeline, Pipeline oneof member) */ {
-        if (wt != 2U) return FEMU_CODEC_ERR_BAD_WIRE_TYPE;
-        uint32_t sf = 0U, sl = 0U;
-        st = FemuPbWire_pb_read_len_delim(base, total_size, pos, last, &sf, &sl);
-        if (st != 0U) return map_wire_status(st);
-        femu_codec_err_t err =
-            pb_validate_pipeline_wire(base, total_size, sf, sl, wire_depth + 1U, arena);
-        if (err != FEMU_CODEC_OK) return err;
-        rv->active_fno = 21U;
+        /* Only the wire round-trip needs these payloads. Preserve occurrence order
+         * for message merging and discard previous parts on a oneof switch. */
+        if (rv->retain_pipeline_messages) {
+          pb_message_part_t *part = femu_arena_alloc(arena, sizeof(*part));
+          if (!part) return FEMU_CODEC_ERR_OOM;
+          part->payload = femu_slice_from_bytes(base + sf, sl - sf);
+          part->next = NULL;
+          if (rv->active_fno == fno) rv->u.message.tail->next = part;
+          else rv->u.message.head = part;
+          rv->u.message.tail = part;
+        }
+        rv->active_fno = fno;
         pos = sl;
         break;
       }
@@ -1390,6 +1351,17 @@ static femu_codec_err_t convert_raw_value(const pb_raw_value_t *rv,
   }
 }
 
+femu_codec_err_t femu_pb_decode_raw_value(femu_slice_t wire, femu_arena_t *arena, bool retain_pipeline_messages, pb_raw_value_t *root) {
+  if (!arena || !root) return FEMU_CODEC_ERR_INVALID_INPUT;
+  if (wire.len > UINT32_MAX) return FEMU_CODEC_ERR_WIRE_OVERFLOW;
+  memset(root, 0, sizeof(*root));
+  root->retain_pipeline_messages = retain_pipeline_messages;
+  if (wire.len == 0U) return FEMU_CODEC_OK;
+  if (!wire.ptr) return FEMU_CODEC_ERR_WIRE_EOF;
+  return pb_merge_raw_value((uint8_t *)(uintptr_t)wire.ptr, (uint32_t)wire.len, 0U,
+                            (uint32_t)wire.len, 0U, arena, root);
+}
+
 femu_codec_err_t femu_pb_decode_firestore_value_ex(femu_slice_t wire_bytes,
                                                 femu_arena_t *arena,
                                                 femu_value_t *out_val, femu_map_key_error_t *key_error) {
@@ -1397,25 +1369,8 @@ femu_codec_err_t femu_pb_decode_firestore_value_ex(femu_slice_t wire_bytes,
   if (arena == NULL || out_val == NULL) {
     return FEMU_CODEC_ERR_INVALID_INPUT;
   }
-  if (wire_bytes.len > (size_t)UINT32_MAX) {
-    return FEMU_CODEC_ERR_WIRE_OVERFLOW;
-  }
-  if (wire_bytes.len == 0U) {
-    return FEMU_CODEC_ERR_MISSING_VALUE_TYPE;
-  }
-  if (wire_bytes.ptr == NULL) {
-    return FEMU_CODEC_ERR_WIRE_EOF;
-  }
   pb_raw_value_t root;
-  memset(&root, 0, sizeof(root));
-  femu_codec_err_t werr = pb_merge_raw_value(
-      (uint8_t *)(uintptr_t)wire_bytes.ptr,
-      (uint32_t)wire_bytes.len,
-      0U,
-      (uint32_t)wire_bytes.len,
-      0U,
-      arena,
-      &root);
+  femu_codec_err_t werr = femu_pb_decode_raw_value(wire_bytes, arena, false, &root);
   if (werr != FEMU_CODEC_OK) {
     return werr;
   }
