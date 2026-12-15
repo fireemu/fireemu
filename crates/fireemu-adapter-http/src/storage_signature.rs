@@ -240,10 +240,23 @@ pub struct SignedRequest<'a> {
     pub headers: &'a BTreeMap<String, Vec<String>>,
 }
 
+/// Checks only the signature, without validating the body.
 /// Verifies the V4 signature of `request` against `keys`. With no key registered, or without an
 /// `X-Goog-Signature`, the verdict is [`Verdict::NotV4`]: the caller keeps its other checks.
 #[must_use]
 pub fn verify_v4(keys: &SignerKeys, request: &SignedRequest<'_>) -> Verdict {
+    verify_v4_inner(keys, request, None)
+}
+
+pub(crate) fn verify_v4_with_body(
+    keys: &SignerKeys,
+    request: &SignedRequest<'_>,
+    body: &[u8],
+) -> Verdict {
+    verify_v4_inner(keys, request, Some(body))
+}
+
+fn verify_v4_inner(keys: &SignerKeys, request: &SignedRequest<'_>, body: Option<&[u8]>) -> Verdict {
     if keys.is_empty() {
         return Verdict::NotV4;
     }
@@ -259,7 +272,7 @@ pub fn verify_v4(keys: &SignerKeys, request: &SignedRequest<'_>) -> Verdict {
     let Some(signature) = first("x-goog-signature") else {
         return Verdict::NotV4;
     };
-    let canonical = canonical_request(request, &pairs);
+    let (canonical, payload_hash) = canonical_with_payload(request, &pairs);
     let (algorithm, credential, date) = (
         first("x-goog-algorithm"),
         first("x-goog-credential"),
@@ -298,8 +311,19 @@ pub fn verify_v4(keys: &SignerKeys, request: &SignedRequest<'_>) -> Verdict {
                 .is_ok()
         })
     };
+    // Retrying without the host port leaves the signed payload hash unchanged.
+    let verified = || {
+        if let (Some(body), Some(hash)) = (body, payload_hash.as_deref()) {
+            if hash != "UNSIGNED-PAYLOAD"
+                && (hash.len() != 64 || !hash.eq_ignore_ascii_case(&hex(&Sha256::digest(body))))
+            {
+                return mismatch();
+            }
+        }
+        Verdict::Valid
+    };
     if verifies(&string_to_sign) {
-        return Verdict::Valid;
+        return verified();
     }
     // `@google-cloud/storage` signs `host` as the host name alone, without the port (a production
     // host has none), so a URL it built for a local endpoint names `127.0.0.1` while the request
@@ -318,7 +342,7 @@ pub fn verify_v4(keys: &SignerKeys, request: &SignedRequest<'_>) -> Verdict {
                 ..*request
             };
             if verifies(&sign_text(&canonical_request(&retry, &pairs))) {
-                return Verdict::Valid;
+                return verified();
             }
         }
     }
@@ -357,6 +381,13 @@ fn mismatch_without_signature(request: &SignedRequest<'_>) -> Verdict {
 /// The final line repeats the normalized `x-goog-content-sha256` value when signed and uses `UNSIGNED-PAYLOAD` otherwise.
 #[must_use]
 pub fn canonical_request(request: &SignedRequest<'_>, pairs: &[(String, String)]) -> String {
+    canonical_with_payload(request, pairs).0
+}
+
+fn canonical_with_payload(
+    request: &SignedRequest<'_>,
+    pairs: &[(String, String)],
+) -> (String, Option<String>) {
     use std::fmt::Write as _;
     let path = match percent_decode(request.path) {
         Some(decoded) => encode_path(&decoded),
@@ -401,11 +432,12 @@ pub fn canonical_request(request: &SignedRequest<'_>, pairs: &[(String, String)]
             payload_hash = Some(value);
         }
     }
-    let payload_hash = payload_hash.as_deref().unwrap_or("UNSIGNED-PAYLOAD");
-    format!(
-        "{}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{payload_hash}",
+    let payload = payload_hash.as_deref().unwrap_or("UNSIGNED-PAYLOAD");
+    let canonical = format!(
+        "{}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{payload}",
         request.method
-    )
+    );
+    (canonical, payload_hash)
 }
 
 fn collapse_whitespace(value: &str) -> String {
