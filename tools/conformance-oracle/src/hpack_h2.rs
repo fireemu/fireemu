@@ -6,9 +6,9 @@
 //! size (SETTINGS_HEADER_TABLE_SIZE, default 4096). A line `-` is an empty block. Output: one entry per block, until the first connection error:
 //! `{"fields": [[name_hex, value_hex], ...], "over_size": bool}` for a decoded block, where pseudo-header fields come
 //! first in the order method, scheme, authority, path, protocol, status, followed by the regular fields grouped by
-//! name in order of first appearance (the iteration order of `http::HeaderMap`); `{"error": "stream"}` for a block
-//! the reference resets the stream for; `{"error": "connection", "reason": <GOAWAY code>}` for a block that ends the
-//! connection.
+//! name in order of first appearance (the iteration order of `http::HeaderMap`). Errors include a zero-based block
+//! index, the scope ("stream" or "connection"), the numeric RST_STREAM or GOAWAY reason and, for resets, the
+//! stream ID supplied by h2.
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -108,6 +108,7 @@ pub fn run(bytes: &[u8]) -> Result<Value, String> {
         }
         let mut results = Vec::new();
         while results.len() < blocks.len() {
+            let block = results.len();
             match codec.next().await {
                 Some(Ok(Frame::Headers(headers))) => {
                     let over_size = headers.is_over_size();
@@ -141,13 +142,15 @@ pub fn run(bytes: &[u8]) -> Result<Value, String> {
                     results.push(json!({"error": format!("unexpected frame {other:?}")}));
                     break;
                 }
-                Some(Err(h2::proto::Error::Reset(..))) => results.push(json!({"error": "stream"})),
+                Some(Err(h2::proto::Error::Reset(id, reason, _))) => {
+                    results.push(json!({"error": "stream", "block": block, "stream": u32::from(id), "reason": u32::from(reason)}));
+                }
                 Some(Err(h2::proto::Error::GoAway(_, reason, _))) => {
-                    results.push(json!({"error": "connection", "reason": u32::from(reason)}));
+                    results.push(json!({"error": "connection", "block": block, "reason": u32::from(reason)}));
                     break;
                 }
                 Some(Err(_)) | None => {
-                    results.push(json!({"error": "connection"}));
+                    results.push(json!({"error": "unexpected end or transport error", "block": block}));
                     break;
                 }
             }

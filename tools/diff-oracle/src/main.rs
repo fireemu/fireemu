@@ -3,6 +3,7 @@ mod google_json;
 mod json_esf;
 mod order_fuzz;
 mod proto_conformance;
+mod proto_diag;
 mod pubsub;
 mod rtdb;
 mod rtdb_rules;
@@ -3743,6 +3744,7 @@ fn main() {
     match mode {
         "google-json" => google_json::run(),
         "json-esf" => json_esf::run(),
+        "proto-diag" => proto_diag::run(),
         "proto-conformance" => proto_conformance::run(c_cli, &args[args.len().min(3)..]),
         "diff" => {
             run_diff_order_and_wire(c_cli);

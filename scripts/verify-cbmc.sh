@@ -527,6 +527,7 @@ harness verification/cbmc/verify_rtdb_coverage.c proof_rtdb_coverage 0 "" ""
 harness verification/cbmc/verify_rtdb_rules_eval.c proof_rtdb_rules_eval_read 0 "-DCBMC_RTDB_RULES_ABSTRACT_RUN" "--unwind 6 --unwindset femu_arena_init_bounded.0:17,strlen.0:10"
 # Pub/Sub protobuf codec: varint writer against the verified reader, key split and scalar kernels, reader safety.
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_varint_roundtrip 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
+harness verification/cbmc/verify_pb_diag.c proof_pb_diag 0 "-Inative/pubsub" "--object-bits 12 --unwind 4 --unwindset consume.0:1,scan.0:3,scan.1:2"
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_scalar_kernels 0 "-Inative/pubsub" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_ps_pb.c proof_ps_pb_reader_safety 0 "-Inative/pubsub" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_pwhash.c proof_pwhash_work_bounds 0 "" "--object-bits 12 --unwind 12"
@@ -713,6 +714,8 @@ harness verification/cbmc/verify_fs_bulk_delete.c proof_fs_bulk_delete 0 "" "--u
 harness verification/cbmc/verify_events_config.c proof_events_config 0 "" ""
 harness verification/cbmc/verify_host_guard.c proof_host_guard 0 "" "--unwind 32"
 harness verification/cbmc/verify_fs_managed_export.c proof_fs_managed_export 0 "" "--unwind 22"
+harness verification/cbmc/verify_grpc_diag.c proof_grpc_diag 0 "" "--object-bits 12 --unwind 12"
+harness verification/cbmc/verify_grpc_diag.c proof_grpc_render 0 "" "--object-bits 12 --unwind 100 --unwindset __builtin___vsnprintf_chk.1:513"
 # femu-registry-end
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
 if [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then
