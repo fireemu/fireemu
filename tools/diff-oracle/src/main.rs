@@ -1,4 +1,5 @@
 mod cel_fuzz;
+mod google_json;
 mod order_fuzz;
 mod proto_conformance;
 mod pubsub;
@@ -3739,6 +3740,7 @@ fn main() {
     let c_cli = args.get(2).map(String::as_str).unwrap_or("./build/femu_cli");
 
     match mode {
+        "google-json" => google_json::run(),
         "proto-conformance" => proto_conformance::run(c_cli, &args[args.len().min(3)..]),
         "diff" => {
             run_diff_order_and_wire(c_cli);

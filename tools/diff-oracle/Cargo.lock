@@ -173,6 +173,7 @@ version = "0.1.0"
 dependencies = [
  "fireemu-adapter-database",
  "fireemu-adapter-functions",
+ "fireemu-adapter-grpc",
  "fireemu-core-auth",
  "fireemu-core-database",
  "fireemu-core-events",
