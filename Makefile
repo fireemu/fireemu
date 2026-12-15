@@ -32,6 +32,7 @@ CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 STORE_SRCS := native/store/femu_cow_btree.c
 JSON_SRCS := native/json/generated/FemuJsonEscape.c native/json/femu_json.c native/json/femu_serde_json.c
 JSON_SRCS += native/json/femu_json_esf.c
+JSON_SRCS += native/json/femu_google_json.c
 CRYPTO_SRCS := native/crypto/generated/FemuCrypto.c native/crypto/femu_crypto.c
 # Imported password hashes (accounts:batchCreate with a hashAlgorithm).
 CRYPTO_SRCS += native/crypto/femu_pwhash.c
@@ -722,6 +723,9 @@ build/test_win32_poll: test/test_win32_poll.c native/os/femu_win32_poll_policy.h
 GOOGLE_JSON_TEST := native/json/femu_google_json.c test/test_google_json.c
 GOOGLE_JSON_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(GOOGLE_JSON_TEST))
 GOOGLE_JSON_SAN := $(patsubst %.c,$(SAN_OBJ_ROOT)/%.o,$(GOOGLE_JSON_TEST))
+# The renderer now also belongs to the production JSON sources.
+GOOGLE_JSON_OBJS := $(filter-out $(TEST_OBJS),$(GOOGLE_JSON_OBJS))
+GOOGLE_JSON_SAN := $(filter-out $(SAN_OBJS),$(GOOGLE_JSON_SAN))
 TEST_OBJS += $(GOOGLE_JSON_OBJS)
 SAN_OBJS += $(GOOGLE_JSON_SAN)
 -include $(wildcard $(GOOGLE_JSON_OBJS:.o=.d) $(GOOGLE_JSON_SAN:.o=.d))

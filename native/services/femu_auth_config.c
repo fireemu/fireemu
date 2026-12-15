@@ -1,4 +1,5 @@
 #include "femu_auth_domain.h"
+#include "femu_google_json.h"
 #include "femu_auth_quota.h"
 #include "femu_auth_tenant_seed.h"
 #include "femu_auth_internal.h"
@@ -1383,9 +1384,8 @@ static const cfg_kind_t kKConfig = CFG_MSG(kConfig);
 /* `invalid_value`: "Invalid value at '{path}' ({kind}), {value}". */
 static bool cfg_fail_invalid_value(cfg_err_t *e, femu_arena_t *arena, femu_slice_t path, femu_slice_t kind, const femu_json_val_t *value) {
   femu_slice_t text = cj_text(arena, value);
-  femu_slice_t parts[] = {CFG_S("Invalid value at '"), path, CFG_S("' ("), kind, CFG_S("), "), text};
   e->field = path;
-  e->message = cfg_concat(arena, parts, CFG_N(parts));
+  e->message = femu_google_description(arena, FEMU_GOOGLE_INVALID, path, kind, FEMU_GOOGLE_LITERAL, text);
   e->kind = e->message.ptr != NULL && text.ptr != NULL ? CFG_ERR_VIOLATION : CFG_ERR_OOM;
   return false;
 }
@@ -1520,11 +1520,12 @@ static bool cfg_parse_float_text(femu_slice_t s, femu_arena_t *arena, const femu
   return v != NULL;
 }
 
-static femu_slice_t cfg_index_path(femu_arena_t *arena, femu_slice_t path, size_t index) {
-  char n[32];
-  int len = snprintf(n, sizeof(n), "[%zu]", index);
-  femu_slice_t parts[] = {path, femu_slice_from_bytes((const uint8_t *)n, (size_t)len)};
-  return cfg_concat(arena, parts, 2U);
+static femu_slice_t cfg_child_path(femu_arena_t *arena, femu_slice_t path, femu_slice_t child, bool map) {
+  femu_google_buf_t b = {femu_arena_alloc(arena, path.len + child.len + 3), path.len + child.len + 2, 0};
+  if (!b.data || !femu_google_field(&b, path)) return (femu_slice_t){0};
+  if (!(map ? femu_google_map_key(&b, child) : femu_google_field(&b, child))) return (femu_slice_t){0};
+  b.data[b.len] = 0;
+  return femu_slice_from_bytes((const uint8_t *)b.data, b.len);
 }
 
 /* `check`: the value read as `kind` at `path`; `*out` NULL for JSON null (left out). */
@@ -1591,8 +1592,8 @@ static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_sli
       }
     case PK_LIST: {
       if (v->kind != FEMU_JSON_ARRAY) {
-        femu_slice_t parts[] = {CFG_S("Invalid value at '"), path, CFG_S("', Proto field is repeated but value is not a list")};
-        return cfg_fail_violation(e, path, cfg_concat(arena, parts, CFG_N(parts)));
+        return cfg_fail_violation(e, path, femu_google_description(arena, FEMU_GOOGLE_INVALID, path, CFG_S(""),
+                                                                   FEMU_GOOGLE_LITERAL, CFG_S("Proto field is repeated but value is not a list")));
       }
       size_t n = v->u.array_val.count;
       const femu_json_val_t **items = (const femu_json_val_t **)femu_arena_alloc(arena, (n + 1U) * sizeof(*items));
@@ -1600,7 +1601,11 @@ static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_sli
       size_t kept = 0U;
       for (size_t i = 0U; i < n; i++) {
         const femu_json_val_t *item;
-        if (!cfg_check(&v->u.array_val.items[i], kind->inner, cfg_index_path(arena, path, i), arena, &item, e, skip_unknown)) return false;
+        char index[32];
+        femu_google_buf_t b = {index, sizeof(index), 0};
+        (void)femu_google_index(&b, i, false);
+        femu_slice_t parts[] = {path, femu_slice_from_bytes((const uint8_t *)index, b.len)};
+        if (!cfg_check(&v->u.array_val.items[i], kind->inner, cfg_concat(arena, parts, 2), arena, &item, e, skip_unknown)) return false;
         if (item != NULL) items[kept++] = item;
       }
       *out = cj_arr(arena, items, kept);
@@ -1611,9 +1616,8 @@ static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_sli
       const femu_json_val_t *obj = cj_obj(arena);
       for (size_t i = 0U; obj != NULL && i < v->u.object_val.count; i++) {
         const femu_json_member_t *m = &v->u.object_val.members[i];
-        femu_slice_t parts[] = {path, CFG_S("["), m->key, CFG_S("]")};
         const femu_json_val_t *item;
-        if (!cfg_check(m->value, kind->inner, cfg_concat(arena, parts, CFG_N(parts)), arena, &item, e, skip_unknown)) return false;
+        if (!cfg_check(m->value, kind->inner, cfg_child_path(arena, path, m->key, true), arena, &item, e, skip_unknown)) return false;
         if (item != NULL) obj = cj_set(arena, obj, m->key, item);
       }
       *out = obj;
@@ -1621,8 +1625,8 @@ static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_sli
     }
     case PK_MSG: {
       if (v->kind != FEMU_JSON_OBJECT) {
-        femu_slice_t parts[] = {CFG_S("Invalid value at '"), path, CFG_S("', Starting a message with a scalar")};
-        return cfg_fail_violation(e, path, cfg_concat(arena, parts, CFG_N(parts)));
+        return cfg_fail_violation(e, path, femu_google_description(arena, FEMU_GOOGLE_INVALID, path, CFG_S(""),
+                                                                   FEMU_GOOGLE_LITERAL, CFG_S("Starting a message with a scalar")));
       }
       const femu_json_val_t *obj = cj_obj(arena);
       const char *oneofs[4];
@@ -1635,23 +1639,18 @@ static bool cfg_check(const femu_json_val_t *v, const cfg_kind_t *kind, femu_sli
         }
         if (field == NULL && skip_unknown) continue;
         if (field == NULL) {
-          femu_slice_t parts[] = {CFG_S("Invalid JSON payload received. Unknown name \""), m->key, CFG_S("\" at '"), path,
-                                  CFG_S("': Cannot find field.")};
-          return cfg_fail_violation(e, path, cfg_concat(arena, parts, CFG_N(parts)));
+          return cfg_fail_violation(e, path, femu_google_description(arena, FEMU_GOOGLE_UNKNOWN, path, CFG_S(""), FEMU_GOOGLE_RAW, m->key));
         }
         if (field->oneof != NULL && !cj_is_null(m->value)) {
           for (size_t k = 0U; k < oneof_count; k++) {
             if (strcmp(oneofs[k], field->oneof) == 0) {
-              femu_slice_t parts[] = {CFG_S("Invalid value at '"), path, CFG_S("' (oneof), oneof field '"), CFG_S(field->oneof),
-                                      CFG_S("' is already set. Cannot set '"), m->key, CFG_S("'")};
-              return cfg_fail_violation(e, path, cfg_concat(arena, parts, CFG_N(parts)));
+              return cfg_fail_violation(e, path, femu_google_description(arena, FEMU_GOOGLE_ONEOF, path, CFG_S(field->oneof), FEMU_GOOGLE_LITERAL, m->key));
             }
           }
           if (oneof_count < CFG_N(oneofs)) oneofs[oneof_count++] = field->oneof;
         }
-        femu_slice_t parts[] = {path, CFG_S("."), CFG_S(field->proto)};
         const femu_json_val_t *checked;
-        if (!cfg_check(m->value, field->kind, cfg_concat(arena, parts, CFG_N(parts)), arena, &checked, e, skip_unknown)) return false;
+        if (!cfg_check(m->value, field->kind, cfg_child_path(arena, path, CFG_S(field->proto), false), arena, &checked, e, skip_unknown)) return false;
         if (field->read_only || checked == NULL) continue;
         obj = cj_setc(arena, obj, field->json, checked);
       }
@@ -1680,7 +1679,7 @@ static femu_slice_t cfg_keypad_number(femu_arena_t *arena, femu_slice_t number) 
 static const femu_json_val_t *cfg_parse_config_body(const femu_json_val_t *body, femu_arena_t *arena, cfg_err_t *e) {
   if (!cj_is_obj(body)) {
     cfg_fail_violation(e, femu_slice_from_bytes(NULL, 0U),
-                       CFG_S("Invalid JSON payload received. Unknown name \"\": Root element must be a message."));
+                       femu_google_description(arena, FEMU_GOOGLE_ROOT, CFG_S(""), CFG_S(""), FEMU_GOOGLE_RAW, CFG_S("")));
     return NULL;
   }
   const femu_json_val_t *parsed;
@@ -2806,8 +2805,9 @@ bool femu_auth_parse_mfa_seed(const femu_json_val_t *value, femu_profile_t *prof
     } else if (refusal.kind == CFG_MFA_RANGE) {
       (void)snprintf(err, err_cap, "INVALID_ADJACENT_INTERVAL_RANGE : Allowed number of adjacent intervals must be between 0 and 10, inclusive");
     } else {
-      (void)snprintf(err, err_cap, "Invalid value at '%s' (type.googleapis.com/google.cloud.identitytoolkit.admin.v2.%s), \"%.*s\"",
-                     refusal.field, refusal.type_name, (int)refusal.value.len, (const char *)refusal.value.ptr);
+      char kind[192];
+      snprintf(kind, sizeof(kind), "type.googleapis.com/google.cloud.identitytoolkit.admin.v2.%s", refusal.type_name);
+      femu_google_format(err, err_cap, FEMU_GOOGLE_INVALID, refusal.field, kind, FEMU_GOOGLE_RAW, refusal.value);
     }
     return false;
   }
@@ -2851,10 +2851,9 @@ static bool cfg_reply_mfa_refusal(const cfg_mfa_refusal_t *r,
                                "and 10, inclusive",
                                AUTH_OUT);
   }
-  femu_slice_t parts[] = {CFG_S("Invalid value at '"), CFG_S(r->field),
-                          CFG_S("' (type.googleapis.com/google.cloud.identitytoolkit.admin.v2."), CFG_S(r->type_name),
-                          CFG_S("), \""), r->value, CFG_S("\"")};
-  femu_slice_t message = cfg_concat(arena, parts, CFG_N(parts));
+  char kind[192];
+  snprintf(kind, sizeof(kind), "type.googleapis.com/google.cloud.identitytoolkit.admin.v2.%s", r->type_name);
+  femu_slice_t message = femu_google_description(arena, FEMU_GOOGLE_INVALID, CFG_S(r->field), CFG_S(kind), FEMU_GOOGLE_RAW, r->value);
   if (message.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
   return cfg_reply_violation(arena, CFG_S(r->field), message, AUTH_OUT);
 }
@@ -4315,7 +4314,7 @@ bool auth_config_tenant_write(const femu_json_val_t *current,
   memset(&e, 0, sizeof(e));
   if (!cj_is_obj(&raw)) {
     cfg_fail_violation(&e, femu_slice_from_bytes(NULL, 0U),
-                       CFG_S("Invalid JSON payload received. Unknown name \"\": Root element must be a message."));
+                       femu_google_description(arena, FEMU_GOOGLE_ROOT, CFG_S(""), CFG_S(""), FEMU_GOOGLE_RAW, CFG_S("")));
     return cfg_reply_err(&e, arena, AUTH_OUT);
   }
   const femu_json_val_t *body;
@@ -5031,9 +5030,8 @@ static bool cfg_client_recaptcha_config(const femu_services_t *svc,
   femu_slice_t client_type, version;
   if (qp == NULL || !femu_svc_get_qparam(qp, "clientType", &client_type)) return cfg_reply_refusal_c(arena, "MISSING_CLIENT_TYPE", AUTH_OUT);
   if (!cfg_in_list(client_type, kClientTypes, CFG_N(kClientTypes))) {
-    femu_slice_t parts[] = {CFG_S("Invalid value at 'client_type' (type.googleapis.com/google.cloud.identitytoolkit.v2.ClientType), \""),
-                            client_type, CFG_S("\"")};
-    femu_slice_t message = cfg_concat(arena, parts, CFG_N(parts));
+    femu_slice_t message = femu_google_description(arena, FEMU_GOOGLE_INVALID, CFG_S("client_type"),
+                                                   CFG_S("type.googleapis.com/google.cloud.identitytoolkit.v2.ClientType"), FEMU_GOOGLE_RAW, client_type);
     if (message.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
     return cfg_reply_violation(arena, CFG_S("client_type"), message, AUTH_OUT);
   }

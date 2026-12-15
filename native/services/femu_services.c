@@ -9,6 +9,7 @@
 #ifndef C2PULSE
 
 #include "femu_services.h"
+#include "femu_google_json.h"
 #include "femu_pb_raw_value.h"
 #include "femu_fault_plan.h"
 #include "femu_wc_target_capacity.h"
@@ -1392,18 +1393,48 @@ typedef struct fs_json_value_path {
   const struct fs_json_value_path *parent;
   const char *prefix;
   size_t index;
-  const char *suffix;
+  bool entry;
   femu_slice_t property;
   unsigned depth;
 } fs_json_value_path_t;
 
-static void fs_json_value_path_write(svc_buf_t *buf, const fs_json_value_path_t *path) {
-  if (path->parent) fs_json_value_path_write(buf, path->parent);
-  char index[32];
-  (void)snprintf(index, sizeof(index), "[%zu]", path->index);
-  (void)sbuf_puts(buf, path->prefix);
-  (void)sbuf_puts(buf, index);
-  (void)sbuf_puts(buf, path->suffix);
+static bool fs_json_value_path_write(femu_google_buf_t *buf, const fs_json_value_path_t *path) {
+  return (!path->parent || fs_json_value_path_write(buf, path->parent)) &&
+         femu_google_field(buf, femu_slice_from_cstr(path->prefix)) && femu_google_index(buf, path->index, path->entry);
+}
+
+static void fs_google_problem(svc_buf_t *buf, femu_google_form_t form, const char *path, const char *kind,
+                              femu_google_quote_t mode, femu_slice_t value) {
+  femu_slice_t text = femu_google_description(buf->arena, form, femu_slice_from_cstr(path), femu_slice_from_cstr(kind), mode, value);
+  if (!text.ptr) buf->oom = true;
+  else (void)sbuf_put(buf, text.ptr, text.len);
+}
+
+static void fs_bytes_problem(svc_buf_t *buf, const char *path, femu_slice_t encoded) {
+  fs_google_problem(buf, FEMU_GOOGLE_INVALID, path, "TYPE_BYTES", FEMU_GOOGLE_LITERAL, femu_slice_from_cstr("Base64 decoding failed for "));
+  (void)sbuf_put_json_str(buf, encoded);
+}
+
+static const char *fs_json_value_refusal(femu_arena_t *arena, const fs_json_value_path_t *path, const char *child,
+                                    const char *kind, femu_google_quote_t mode, femu_slice_t value, bool *oom) {
+  femu_google_buf_t b = {NULL, SIZE_MAX - 1, 0};
+  if (!fs_json_value_path_write(&b, path) || (child && !femu_google_field(&b, femu_slice_from_cstr(child)))) goto fail;
+  b.data = femu_arena_alloc(arena, b.len + 1);
+  b.capacity = b.len;
+  b.len = 0;
+  if (!b.data || !fs_json_value_path_write(&b, path) || (child && !femu_google_field(&b, femu_slice_from_cstr(child)))) goto fail;
+  femu_slice_t at = femu_slice_from_bytes((const uint8_t *)b.data, b.len);
+  femu_slice_t msg = femu_google_description(arena, kind ? FEMU_GOOGLE_INVALID : FEMU_GOOGLE_UNKNOWN, at,
+                                             femu_slice_from_cstr(kind), mode, value);
+  if (msg.ptr) return (const char *)msg.ptr;
+fail:
+  if (oom) *oom = true;
+  return NULL;
+}
+
+static const char *fs_value_zone_problem(femu_arena_t *arena, const fs_json_value_path_t *path, bool *oom) {
+  return fs_json_value_refusal(arena, path, "timestamp_value", "type.googleapis.com/google.protobuf.Timestamp", FEMU_GOOGLE_LITERAL,
+                          femu_slice_from_cstr("Field 'timestampValue', Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset."), oom);
 }
 
 static const char *fs_finish_value_problem(svc_buf_t *buf, bool *out_oom) {
@@ -1413,36 +1444,13 @@ static const char *fs_finish_value_problem(svc_buf_t *buf, bool *out_oom) {
   return NULL;
 }
 
-static const char *fs_json_problem_at(femu_arena_t *arena, const fs_json_value_path_t *path, const char *field_suffix,
-                                      femu_slice_t text, bool *out_oom) {
-  svc_buf_t buf;
-  sbuf_init(&buf, arena, 128U);
-  if (path) {
-    (void)sbuf_puts(&buf, "Invalid value at '");
-    fs_json_value_path_write(&buf, path);
-    (void)sbuf_puts(&buf, field_suffix);
-  } else {
-    (void)sbuf_puts(&buf, "integerValue ");
-  }
-  (void)sbuf_put_json_str(&buf, text);
-  if (!path) (void)sbuf_puts(&buf, " is not an int64");
-  return fs_finish_value_problem(&buf, out_oom);
-}
-
 static const char *fs_json_unknown_value_problem(femu_arena_t *arena, const fs_json_value_path_t *path,
                                                  femu_slice_t key, bool *out_oom) {
+  if (path) return fs_json_value_refusal(arena, path, NULL, NULL, FEMU_GOOGLE_JSON, key, out_oom);
   svc_buf_t buf;
   sbuf_init(&buf, arena, 128U);
-  if (path) {
-    (void)sbuf_puts(&buf, "Invalid JSON payload received. Unknown name ");
-    (void)sbuf_put_json_str(&buf, key);
-    (void)sbuf_puts(&buf, " at '");
-    fs_json_value_path_write(&buf, path);
-    (void)sbuf_puts(&buf, "': Cannot find field.");
-  } else {
-    (void)sbuf_puts(&buf, "unknown value key ");
-    fs_put_rust_debug_str(&buf, key);
-  }
+  (void)sbuf_puts(&buf, "unknown value key ");
+  fs_put_rust_debug_str(&buf, key);
   return fs_finish_value_problem(&buf, out_oom);
 }
 
@@ -1456,21 +1464,15 @@ static const char *fs_json_timestamp_value_problem(femu_arena_t *arena, const fs
     int64_t seconds = i128_to_ts(time).seconds;
     return seconds < FEMU_FS_MIN_TIMESTAMP_SECS || seconds > FEMU_FS_MAX_TIMESTAMP_SECS ? kFsTimestampRange : NULL;
   }
+  if (path && femu_fs_batch_zone_missing(input.ptr, input.len)) return fs_value_zone_problem(arena, path, out_oom);
   svc_buf_t buf;
   sbuf_init(&buf, arena, 128U);
-  if (path && femu_fs_batch_zone_missing(input.ptr, input.len)) {
-    (void)sbuf_puts(&buf, "Invalid value at '");
-    fs_json_value_path_write(&buf, path);
-    (void)sbuf_puts(&buf, ".timestamp_value' (type.googleapis.com/google.protobuf.Timestamp), Field 'timestampValue', "
-                         "Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset.");
-  } else {
-    (void)sbuf_puts(&buf, "invalid timestamp ");
-    fs_put_rust_debug_str(&buf, input);
-    char suffix[96];
-    (void)snprintf(suffix, sizeof(suffix), ": invalid RFC 3339 timestamp at byte %zu: expected %s",
-                   offset, femu_rfc3339_expected(input, offset));
-    (void)sbuf_puts(&buf, suffix);
-  }
+  (void)sbuf_puts(&buf, "invalid timestamp ");
+  fs_put_rust_debug_str(&buf, input);
+  char suffix[96];
+  (void)snprintf(suffix, sizeof(suffix), ": invalid RFC 3339 timestamp at byte %zu: expected %s",
+                 offset, femu_rfc3339_expected(input, offset));
+  (void)sbuf_puts(&buf, suffix);
   return fs_finish_value_problem(&buf, out_oom);
 }
 
@@ -1578,15 +1580,26 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
       return payload->kind == FEMU_JSON_DOUBLE ? "integerValue must be an int64" : "integerValue must be a string or number";
     int64_t parsed;
     if (fs_rust_parse_int(payload->u.str_val, INT64_MIN, INT64_MAX, &parsed)) return NULL;
-    return fs_json_problem_at(arena, path, ".integer_value' (TYPE_INT64), ", payload->u.str_val, out_oom);
+    if (path) return fs_json_value_refusal(arena, path, "integer_value", "TYPE_INT64", FEMU_GOOGLE_JSON, payload->u.str_val, out_oom);
+    svc_buf_t buf;
+    sbuf_init(&buf, arena, 128U);
+    (void)sbuf_puts(&buf, "integerValue ");
+    (void)sbuf_put_json_str(&buf, payload->u.str_val);
+    (void)sbuf_puts(&buf, " is not an int64");
+    return fs_finish_value_problem(&buf, out_oom);
   }
   if (femu_slice_eq(member->key, femu_slice_from_cstr("bytesValue")) ||
       femu_slice_eq(member->key, femu_slice_from_cstr("bytes_value"))) {
     if (payload->kind != FEMU_JSON_STRING) return "bytesValue must be a base64 string";
     if (femu_fs_create_bytes_valid(payload->u.str_val)) return NULL;
     if (!path) return "invalid base64";
-    return fs_json_problem_at(arena, path, ".bytes_value' (TYPE_BYTES), Base64 decoding failed for ",
-                              payload->u.str_val, out_oom);
+    svc_buf_t detail;
+    sbuf_init(&detail, arena, 128U);
+    (void)sbuf_puts(&detail, "Base64 decoding failed for ");
+    (void)sbuf_put_json_str(&detail, payload->u.str_val);
+    const char *text = fs_finish_value_problem(&detail, out_oom);
+    if (!text) return NULL;
+    return fs_json_value_refusal(arena, path, "bytes_value", "TYPE_BYTES", FEMU_GOOGLE_LITERAL, femu_slice_from_cstr(text), out_oom);
   }
   if (femu_slice_eq(member->key, femu_slice_from_cstr("booleanValue")))
     return payload->kind == FEMU_JSON_BOOL ? NULL : "booleanValue must be a boolean";
@@ -1637,7 +1650,7 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
     items = femu_json_object_get(vector, femu_slice_from_cstr("values"));
     if (!femu_fs_json_container_keys(vector->u.object_val.count, items != NULL)) return "Payload isn't valid for request.";
     if (path) {
-      vector_field = (fs_json_value_path_t){path, ".map_value.fields", 1U, ".value", path->property, path->depth};
+      vector_field = (fs_json_value_path_t){path, "map_value.fields", 1U, true, path->property, path->depth};
       path = &vector_field;
     }
     map = false;
@@ -1655,7 +1668,7 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
   for (size_t i = 0U; i < count; i++) {
     fs_json_value_path_t nested;
     if (path) {
-      nested = (fs_json_value_path_t){path, map ? ".map_value.fields" : ".array_value.values", i, map ? ".value" : "",
+      nested = (fs_json_value_path_t){path, map ? "map_value.fields" : "array_value.values", i, map,
                                       path->property, path->depth + (vector ? 0U : 1U)};
     }
     const femu_json_val_t *item = map ? items->u.object_val.members[i].value : &items->u.array_val.items[i];
@@ -1673,7 +1686,7 @@ static const char *fs_document_value_problem(const femu_json_val_t *fields, cons
                                               femu_arena_t *arena, bool *out_oom, fs_stored_value_diagnostic_t *deferred) {
   if (!fields || fields->kind != FEMU_JSON_OBJECT) return NULL;
   for (size_t i = 0U; i < fields->u.object_val.count; i++) {
-    fs_json_value_path_t field = {write, write ? ".update.fields" : "document.fields", i, ".value",
+    fs_json_value_path_t field = {write, write ? "update.fields" : "document.fields", i, true,
                                   fields->u.object_val.members[i].key, 0U};
     const char *problem = fs_json_value_problem_ex(fields->u.object_val.members[i].value, &field, arena, out_oom, deferred);
     if (problem || (out_oom && *out_oom)) return problem;
@@ -1687,7 +1700,7 @@ static const char *fs_writes_value_problem(const femu_json_val_t *writes, femu_a
     const femu_json_val_t *update = femu_json_object_get(&writes->u.array_val.items[i], femu_slice_from_cstr("update"));
     if (!update) continue;
     const femu_json_val_t *fields = femu_json_object_get(update, femu_slice_from_cstr("fields"));
-    fs_json_value_path_t write = {.prefix = "writes", .index = i, .suffix = ""};
+    fs_json_value_path_t write = {.prefix = "writes", .index = i};
     const char *problem = fs_document_value_problem(fields, &write, arena, out_oom, &deferred);
     if (problem || *out_oom) return problem;
   }
@@ -10629,8 +10642,7 @@ static femu_svc_err_t fs_decode_rest_transaction(femu_services_t *svc, femu_slic
   if (decoded == FEMU_CRYPTO_ERR_OOM) return FEMU_SVC_ERR_OOM;
   svc_buf_t message;
   sbuf_init(&message, arena, 128U);
-  (void)sbuf_puts(&message, "Invalid value at 'transaction' (TYPE_BYTES), Base64 decoding failed for ");
-  (void)sbuf_put_json_str(&message, encoded);
+  fs_bytes_problem(&message, "transaction", encoded);
   if (!sbuf_put_byte(&message, 0)) {
     sbuf_free(&message);
     return FEMU_SVC_ERR_OOM;
@@ -12119,8 +12131,10 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   }
 
   if (req->has_transaction && req->has_read_time) {
-    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                   "Invalid value (oneof), oneof field 'consistency_selector' is already set. Cannot set 'transaction'");
+    femu_slice_t text = femu_google_description(arena, FEMU_GOOGLE_ONEOF, (femu_slice_t){0}, femu_slice_from_cstr("consistency_selector"),
+                                                FEMU_GOOGLE_LITERAL, femu_slice_from_cstr("transaction"));
+    if (!text.ptr) return FEMU_SVC_ERR_OOM;
+    return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, (const char *)text.ptr);
   }
   femu_i128_t read_ns;
   if (req->has_read_time) {
@@ -12420,16 +12434,7 @@ static bool fs_reply_list_diagnostic(svc_buf_t *message,
 }
 
 static void fs_list_parameter_message(svc_buf_t *b, const char *field, const char *type, femu_slice_t value) {
-  (void)sbuf_puts(b, "Invalid value at '");
-  (void)sbuf_puts(b, field);
-  (void)sbuf_puts(b, "' (");
-  (void)sbuf_puts(b, type);
-  (void)sbuf_puts(b, "), \"");
-  bool cut;
-  int n = fs_echo_len(value, &cut);
-  (void)sbuf_put(b, value.ptr, (size_t)n);
-  if (cut) (void)sbuf_puts(b, "...");
-  (void)sbuf_put_byte(b, '"');
+  fs_google_problem(b, FEMU_GOOGLE_INVALID, field, type, FEMU_GOOGLE_BOUNDED, value);
 }
 
 /* REST `ListDocuments`: the request from the query string, the page as JSON. */
@@ -12508,13 +12513,12 @@ static bool rest_list_documents(femu_services_t *svc,
     svc_buf_t message;
     sbuf_init(&message, arena, 256U);
     if (problem != NULL) {
-      (void)sbuf_puts(&message, "Invalid value at 'read_time' (type.googleapis.com/google.protobuf.Timestamp), "
-                               "Field 'read_time', ");
+      fs_google_problem(&message, FEMU_GOOGLE_INVALID, "read_time", "type.googleapis.com/google.protobuf.Timestamp",
+                        FEMU_GOOGLE_LITERAL, femu_slice_from_cstr("Field 'read_time', "));
       (void)sbuf_puts(&message, problem);
       return fs_reply_list_diagnostic(&message, "read_time", out_status, out_reason, out_content_type, out_body);
     }
-    (void)sbuf_puts(&message,
-                    "Invalid value (oneof), oneof field 'consistency_selector' is already set. Cannot set 'transaction'");
+    fs_google_problem(&message, FEMU_GOOGLE_ONEOF, NULL, "consistency_selector", FEMU_GOOGLE_LITERAL, femu_slice_from_cstr("transaction"));
     return fs_reply_list_diagnostic(&message, "", out_status, out_reason, out_content_type, out_body);
   }
   if (lreq.has_transaction) {
@@ -12527,8 +12531,7 @@ static bool rest_list_documents(femu_services_t *svc,
     if (result != FEMU_CRYPTO_OK) {
       svc_buf_t message;
       sbuf_init(&message, arena, 128U);
-      (void)sbuf_puts(&message, "Invalid value at 'transaction' (TYPE_BYTES), Base64 decoding failed for ");
-      (void)sbuf_put_json_str(&message, q_tx);
+      fs_bytes_problem(&message, "transaction", q_tx);
       return fs_reply_list_diagnostic(&message, NULL, out_status, out_reason, out_content_type, out_body);
     }
   }
@@ -13424,34 +13427,27 @@ static void fs_batch_write_apply(femu_services_t *svc,
 static const char *fs_batch_value_problem(const femu_json_val_t *value, size_t row, size_t field, femu_arena_t *arena) {
   static const char *const keys[] = {"nullValue", "booleanValue", "integerValue", "doubleValue", "timestampValue",
                                      "stringValue", "bytesValue", "referenceValue", "geoPointValue", "arrayValue", "mapValue"};
+  const fs_json_value_path_t write = {.prefix = "writes", .index = row};
+  const fs_json_value_path_t path = {.parent = &write, .prefix = "update.fields", .index = field, .entry = true};
   if (value->kind == FEMU_JSON_OBJECT && value->u.object_val.count == 1U) {
     const femu_json_member_t *member = value->u.object_val.members;
     const femu_json_val_t *payload = member->value;
     if (!fs_json_keys_within(value, keys, sizeof(keys) / sizeof(keys[0]))) {
-      femu_json_val_t key = {.kind = FEMU_JSON_STRING, .u.str_val = member->key};
-      femu_slice_t quoted;
-      if (femu_json_write(&key, arena, &quoted) != FEMU_JSON_OK) return NULL;
-      return fs_fmt(arena, "Invalid JSON payload received. Unknown name %.*s at 'writes[%zu].update.fields[%zu].value': Cannot find field.",
-                    (int)quoted.len, (const char *)quoted.ptr, row, field);
+      return fs_json_value_refusal(arena, &path, NULL, NULL, FEMU_GOOGLE_JSON, member->key, NULL);
     }
     if (femu_slice_eq(member->key, femu_slice_from_cstr("timestampValue")) && payload->kind == FEMU_JSON_STRING &&
         femu_fs_batch_zone_missing(payload->u.str_val.ptr, payload->u.str_val.len)) {
-      return fs_fmt(arena, "Invalid value at 'writes[%zu].update.fields[%zu].value.timestamp_value' (type.googleapis.com/google.protobuf.Timestamp), Field 'timestampValue', Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset.",
-                    row, field);
+      return fs_value_zone_problem(arena, &path, NULL);
     }
     if (femu_slice_eq(member->key, femu_slice_from_cstr("arrayValue")) && payload->kind == FEMU_JSON_OBJECT &&
         payload->u.object_val.count == 1U) {
       const femu_json_val_t *items = femu_json_object_get(payload, femu_slice_from_cstr("values"));
       if (items && items->kind == FEMU_JSON_STRING) {
-        femu_slice_t quoted;
-        if (femu_json_write(items, arena, &quoted) != FEMU_JSON_OK) return NULL;
-        return fs_fmt(arena, "Invalid value at 'writes[%zu].update.fields[%zu].value.array_value.values' (type.googleapis.com/google.firestore.v1.Value), %.*s",
-                      row, field, (int)quoted.len, (const char *)quoted.ptr);
+        return fs_json_value_refusal(arena, &path, "array_value.values", "type.googleapis.com/google.firestore.v1.Value",
+                                FEMU_GOOGLE_JSON, items->u.str_val, NULL);
       }
     }
   }
-  const fs_json_value_path_t write = {.prefix = "writes", .index = row, .suffix = ""};
-  const fs_json_value_path_t path = {.parent = &write, .prefix = ".update.fields", .index = field, .suffix = ".value"};
   return fs_json_value_problem(value, &path, arena);
 }
 
@@ -13578,7 +13574,7 @@ static bool rest_batch_write(femu_services_t *svc,
     }
     svc_buf_t message;
     sbuf_init(&message, arena, 128U);
-    (void)sbuf_puts(&message, "Invalid JSON payload received. Unknown name \"transaction\": Cannot find field.");
+    fs_google_problem(&message, FEMU_GOOGLE_UNKNOWN, NULL, NULL, FEMU_GOOGLE_RAW, unknown);
     return fs_reply_list_diagnostic(&message, "", out_status, out_reason, out_content_type, out_body);
   }
   if (fs_owner_only_refuses(svc, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
@@ -14525,37 +14521,13 @@ typedef struct {
   bool oom;
 } fs_tc_checker_t;
 
-/* Appends `text` within the echo bound: past it, the text is cut at a character boundary and
- * ends in `...`, and nothing more is written (`transcode.rs` Bounded). */
-typedef struct {
-  svc_buf_t b;
-  size_t start;
-  bool cut;
-} fs_tc_bounded_t;
-
-static void fs_tc_bounded_put(fs_tc_bounded_t *w, const uint8_t *text, size_t len) {
-  if (w->cut) return;
-  size_t used = w->b.len - w->start;
-  // tmt:ignore[comparison-boundary,integer-threshold] used never exceeds 1024, and at 1024 the room is 0 either way
-  size_t room = used < FS_TC_MAX_ECHO ? FS_TC_MAX_ECHO - used : 0U;
-  if (len <= room) {
-    (void)sbuf_put(&w->b, text, len);
-    return;
-  }
-  size_t end = room;
-  while (end > 0U && (text[end] & 0xC0U) == 0x80U) end--;
-  (void)sbuf_put(&w->b, text, end);
-  (void)sbuf_puts(&w->b, "...");
-  w->cut = true;
-}
-
-static void fs_tc_bounded_puts(fs_tc_bounded_t *w, const char *text) {
-  fs_tc_bounded_put(w, (const uint8_t *)text, strlen(text));
+static void fs_tc_bounded_puts(femu_google_buf_t *w, const char *text) {
+  (void)femu_google_quote(w, FEMU_GOOGLE_LITERAL, femu_slice_from_cstr(text));
 }
 
 /* Compact JSON of `v` as serde_json writes it (members in key order), within the echo bound. */
-static void fs_tc_echo_json(fs_tc_bounded_t *w, const femu_json_val_t *v) {
-  if (w->cut) return;
+static void fs_tc_echo_json(femu_google_buf_t *w, const femu_json_val_t *v) {
+  if (w->len == w->capacity) return;
   switch (v->kind) {
     case FEMU_JSON_NULL: fs_tc_bounded_puts(w, "null"); return;
     case FEMU_JSON_BOOL: fs_tc_bounded_puts(w, v->u.bool_val ? "true" : "false"); return;
@@ -14571,18 +14543,12 @@ static void fs_tc_echo_json(fs_tc_bounded_t *w, const femu_json_val_t *v) {
       fs_tc_bounded_puts(w, n);
       return;
     }
-    case FEMU_JSON_STRING: {
-      svc_buf_t s;
-      sbuf_init(&s, w->b.arena, v->u.str_val.len + 8U);
-      (void)sbuf_put_json_str(&s, v->u.str_val);
-      if (s.oom) w->b.oom = true;
-      else fs_tc_bounded_put(w, s.buf, s.len);
-      sbuf_free(&s);
+    case FEMU_JSON_STRING:
+      (void)femu_google_quote(w, FEMU_GOOGLE_JSON, v->u.str_val);
       return;
-    }
     case FEMU_JSON_ARRAY:
       fs_tc_bounded_puts(w, "[");
-      for (size_t i = 0U; i < v->u.array_val.count && !w->cut; i++) {
+      for (size_t i = 0U; i < v->u.array_val.count && w->len < w->capacity; i++) {
         if (i > 0U) fs_tc_bounded_puts(w, ",");
         fs_tc_echo_json(w, &v->u.array_val.items[i]);
       }
@@ -14590,7 +14556,7 @@ static void fs_tc_echo_json(fs_tc_bounded_t *w, const femu_json_val_t *v) {
       return;
     case FEMU_JSON_OBJECT:
       fs_tc_bounded_puts(w, "{");
-      for (size_t i = 0U; i < v->u.object_val.count && !w->cut; i++) {
+      for (size_t i = 0U; i < v->u.object_val.count && w->len < w->capacity; i++) {
         if (i > 0U) fs_tc_bounded_puts(w, ",");
         femu_json_val_t key;
         memset(&key, 0, sizeof(key));
@@ -14607,28 +14573,21 @@ static void fs_tc_echo_json(fs_tc_bounded_t *w, const femu_json_val_t *v) {
 }
 
 /* The path of the member being checked (`structured_query.where.filters[1]`), within the bound. */
-static void fs_tc_put_path(const fs_tc_checker_t *c, fs_tc_bounded_t *w) {
-  for (size_t i = 0U; i < c->depth && !w->cut; i++) {
+static femu_slice_t fs_tc_path(const fs_tc_checker_t *c) {
+  char data[FS_TC_MAX_ECHO + 1];
+  femu_google_buf_t path = {data, sizeof(data), 0};
+  for (size_t i = 0U; i < c->depth; i++) {
     const fs_tc_segment_t *s = &c->path[i];
-    if (s->field != NULL) {
-      if (w->b.len > w->start) fs_tc_bounded_puts(w, ".");
-      fs_tc_bounded_puts(w, s->field);
-    } else {
-      char idx[40];
-      (void)snprintf(idx, sizeof(idx), s->entry ? "[%zu].value" : "[%zu]", s->index);
-      fs_tc_bounded_puts(w, idx);
-    }
+    if (s->field ? !femu_google_field(&path, femu_slice_from_cstr(s->field)) : !femu_google_index(&path, s->index, s->entry)) break;
   }
+  char text[FS_TC_MAX_ECHO + 3];
+  femu_google_buf_t b = {text, sizeof(text), 0};
+  (void)femu_google_echo(&b, femu_slice_from_bytes((const uint8_t *)data, path.len));
+  return femu_svc_arena_dup(c->arena, femu_slice_from_bytes((const uint8_t *)text, b.len));
 }
 
 static bool fs_tc_full(const fs_tc_checker_t *c) {
   return c->count >= FS_TC_MAX_VIOLATIONS;
-}
-
-static void fs_tc_bounded_init(fs_tc_bounded_t *w, femu_arena_t *arena) {
-  sbuf_init(&w->b, arena, 64U);
-  w->start = 0U;
-  w->cut = false;
 }
 
 /* Records a violation at the current path. `kind` selects its text:
@@ -14646,65 +14605,32 @@ typedef struct {
 
 static void fs_tc_refuse(fs_tc_checker_t *c, const fs_tc_violation_t *v) {
   if (fs_tc_full(c) || c->oom) return;
-  fs_tc_bounded_t path;
-  fs_tc_bounded_init(&path, c->arena);
-  fs_tc_put_path(c, &path);
-  femu_slice_t path_sl;
-  if (path.b.oom || !sbuf_finish_arena(&path.b, &path_sl)) {
-    c->oom = true;
-    return;
-  }
-  svc_buf_t d;
-  sbuf_init(&d, c->arena, 128U);
-  if (v->kind == 0 || v->kind == 3) {
-    (void)sbuf_puts(&d, "Invalid value at '");
-    (void)sbuf_put(&d, path_sl.ptr, path_sl.len);
-    (void)sbuf_puts(&d, "' (");
-    (void)sbuf_puts(&d, v->type_name);
-    (void)sbuf_puts(&d, "), ");
-    if (v->kind == 3) {
-      (void)sbuf_puts(&d, "Field '");
-      (void)sbuf_puts(&d, v->json);
-      (void)sbuf_puts(&d, "', ");
-      (void)sbuf_puts(&d, v->problem);
-    } else {
-      fs_tc_bounded_t echo;
-      fs_tc_bounded_init(&echo, c->arena);
-      fs_tc_echo_json(&echo, v->value);
-      if (echo.b.oom) d.oom = true;
-      else (void)sbuf_put(&d, echo.b.buf, echo.b.len);
-      sbuf_free(&echo.b);
-    }
-  } else {
-    fs_tc_bounded_t echo;
-    fs_tc_bounded_init(&echo, c->arena);
-    fs_tc_bounded_put(&echo, v->key.ptr, v->key.len);
-    if (v->kind == 1) {
-      (void)sbuf_puts(&d, "Invalid JSON payload received. Unknown name \"");
-      (void)sbuf_put(&d, echo.b.buf, echo.b.len);
-      (void)sbuf_put_byte(&d, '"');
-    } else {
-      (void)sbuf_puts(&d, "Invalid value");
-    }
-    if (path_sl.len > 0U) {
-      (void)sbuf_puts(&d, " at '");
-      (void)sbuf_put(&d, path_sl.ptr, path_sl.len);
-      (void)sbuf_put_byte(&d, '\'');
-    }
-    if (v->kind == 1) {
-      (void)sbuf_puts(&d, ": Cannot find field.");
-    } else {
-      (void)sbuf_puts(&d, " (oneof), oneof field '");
-      (void)sbuf_puts(&d, v->oneof);
-      (void)sbuf_puts(&d, "' is already set. Cannot set '");
-      (void)sbuf_put(&d, echo.b.buf, echo.b.len);
-      (void)sbuf_put_byte(&d, '\'');
-    }
-    if (echo.b.oom) d.oom = true;
-    sbuf_free(&echo.b);
-  }
+  femu_slice_t path_sl = fs_tc_path(c);
   femu_slice_t desc;
-  if (d.oom || !sbuf_finish_arena(&d, &desc)) {
+  if (v->kind == 1) {
+    desc = femu_google_description(c->arena, FEMU_GOOGLE_UNKNOWN, path_sl, (femu_slice_t){0}, FEMU_GOOGLE_BOUNDED, v->key);
+  } else if (v->kind == 3) {
+    const char *detail = fs_fmt(c->arena, "Field '%s', %s", v->json, v->problem);
+    if (!detail) { c->oom = true; return; }
+    desc = femu_google_description(c->arena, FEMU_GOOGLE_INVALID, path_sl, femu_slice_from_cstr(v->type_name),
+                                   FEMU_GOOGLE_LITERAL, femu_slice_from_cstr(detail));
+  } else {
+    /* One extra byte distinguishes an exact fit from a cut through a UTF-8 sequence. */
+    char prefix[FS_TC_MAX_ECHO + 1];
+    femu_google_buf_t json = {prefix, sizeof(prefix), 0};
+    femu_slice_t value = v->key;
+    if (v->kind == 0) {
+      fs_tc_echo_json(&json, v->value);
+      value = femu_slice_from_bytes((const uint8_t *)json.data, json.len);
+    }
+    char data[FS_TC_MAX_ECHO + 3];
+    femu_google_buf_t b = {data, sizeof(data), 0};
+    (void)femu_google_echo(&b, value);
+    desc = femu_google_description(c->arena, v->kind == 0 ? FEMU_GOOGLE_INVALID : FEMU_GOOGLE_ONEOF, path_sl,
+                                   femu_slice_from_cstr(v->kind == 0 ? v->type_name : v->oneof), FEMU_GOOGLE_LITERAL,
+                                   femu_slice_from_bytes((const uint8_t *)data, b.len));
+  }
+  if (!path_sl.ptr || !desc.ptr) {
     c->oom = true;
     return;
   }
@@ -14958,7 +14884,8 @@ static void fs_tc_root(fs_tc_checker_t *c, const fs_tc_schema_t *schema, const f
   if (body->kind == FEMU_JSON_OBJECT) {
     fs_tc_message(c, schema, body);
   } else {
-    c->descriptions[0] = femu_slice_from_cstr("Invalid JSON payload received. Unknown name \"\": Root element must be a message.");
+    c->descriptions[0] = femu_google_description(c->arena, FEMU_GOOGLE_ROOT, (femu_slice_t){0}, (femu_slice_t){0}, FEMU_GOOGLE_RAW, (femu_slice_t){0});
+    if (!c->descriptions[0].ptr) c->oom = true;
     c->count = 1U;
   }
 }
@@ -16698,8 +16625,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           if (decoded != FEMU_CRYPTO_OK) {
             svc_buf_t message;
             sbuf_init(&message, arena, 128U);
-            (void)sbuf_puts(&message, "Invalid value at 'transaction' (TYPE_BYTES), Base64 decoding failed for ");
-            (void)sbuf_put_json_str(&message, jtx->u.str_val);
+            fs_bytes_problem(&message, "transaction", jtx->u.str_val);
             return fs_reply_list_diagnostic(&message, NULL, out_status, out_reason, out_content_type, out_body);
           }
           has_tx = true;

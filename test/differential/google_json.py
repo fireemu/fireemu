@@ -42,10 +42,11 @@ def main():
     changed = {key for key in reference if native[key] != reference[key]}
     if changed != set(pins["cases"]):
         raise AssertionError(("unexpected or stale", changed ^ set(pins["cases"])))
-    for key in changed:
+    for key in reference:
         template = pins["templates"][key.split("/")[0]]
         text = pins["inputs"][key.split("/")[1]]
-        for actual, quoted in [(reference[key], json.dumps(text)), (native[key], '"' + text + '"')]:
+        native_text = '"' + text + '"' if key in changed else json.dumps(text)
+        for actual, quoted in [(reference[key], json.dumps(text)), (native[key], native_text)]:
             message = template["message"].replace("{}", quoted)
             violation = {"field": template["field"], "description": message}
             detail = {"@type": "type.googleapis.com/google.rpc.BadRequest", "fieldViolations": [violation]}

@@ -99,6 +99,7 @@ static inline uint32_t femu_fn_schedule_pick(_array const femu_fn_schedule_head_
 }
 
 #ifndef C2PULSE
+#include "femu_google_json.h"
 
 #ifndef _WIN32
 #include <poll.h>
@@ -7541,7 +7542,7 @@ static void rt_task_strict_error(fn_dynbuf_t *out, uint16_t status, const char *
 }
 
 /* The reference visits the sorted Value maps from the request down to httpRequest. */
-static bool rt_task_unknown_field(fn_dynbuf_t *out, const femu_json_val_t *object,
+static bool rt_task_unknown_field(femu_arena_t *arena, fn_dynbuf_t *out, const femu_json_val_t *object,
                                   const char *path, const char *const *names) {
   if (object == NULL || object->kind != FEMU_JSON_OBJECT) return false;
   for (size_t i = 0U; i < object->u.object_val.count; ++i) {
@@ -7549,27 +7550,20 @@ static bool rt_task_unknown_field(fn_dynbuf_t *out, const femu_json_val_t *objec
     size_t j = 0U;
     while (names[j] != NULL && !rt_slice_eq_cstr(key, names[j])) ++j;
     if (names[j] != NULL) continue;
-    fn_dynbuf_t message;
-    fn_db_init(&message, 128U);
-    fn_db_puts(&message, "Invalid JSON payload received. Unknown name \"");
-    fn_db_append(&message, (const char *)key.ptr, key.len);
-    fn_db_puts(&message, "\"");
-    if (path != NULL) fn_db_printf(&message, " at '%s'", path);
-    fn_db_puts(&message, ": Cannot find field.");
-    if (message.oom) {
-      fn_db_free(&message);
+    femu_slice_t message = femu_google_description(arena, FEMU_GOOGLE_UNKNOWN, femu_slice_from_cstr(path),
+                                                   (femu_slice_t){0}, FEMU_GOOGLE_RAW, key);
+    if (!message.ptr) {
       out->oom = true;
       return true;
     }
     fn_db_puts(out, "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": ");
-    fn_db_put_json_str(out, message.buf, message.len);
+    fn_db_put_json_str(out, (const char *)message.ptr, message.len);
     fn_db_puts(out, ",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n"
                     "        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n");
     if (path != NULL) fn_db_printf(out, "            \"field\": \"%s\",\n", path);
     fn_db_puts(out, "            \"description\": ");
-    fn_db_put_json_str(out, message.buf, message.len);
+    fn_db_put_json_str(out, (const char *)message.ptr, message.len);
     fn_db_puts(out, "\n          }\n        ]\n      }\n    ]\n  }\n}\n");
-    fn_db_free(&message);
     return true;
   }
   return false;
@@ -7577,10 +7571,11 @@ static bool rt_task_unknown_field(fn_dynbuf_t *out, const femu_json_val_t *objec
 
 static void rt_task_strict_time_failure(fn_dynbuf_t *out, bool timestamp, bool duration) {
   const char *fields[2] = {"task.schedule_time", "task.dispatch_deadline"};
-  const char *messages[2] = {
-      "Invalid value at 'task.schedule_time' (type.googleapis.com/google.protobuf.Timestamp), Field 'scheduleTime', Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset.",
-      "Invalid value at 'task.dispatch_deadline' (type.googleapis.com/google.protobuf.Duration), Field 'dispatchDeadline', Illegal duration format; duration must end with 's'",
-  };
+  char messages[2][256];
+  femu_google_format(messages[0], sizeof(messages[0]), FEMU_GOOGLE_INVALID, fields[0], "type.googleapis.com/google.protobuf.Timestamp",
+                     FEMU_GOOGLE_LITERAL, femu_slice_from_cstr("Field 'scheduleTime', Illegal timestamp format; timestamps must end with 'Z' or have a valid timezone offset."));
+  femu_google_format(messages[1], sizeof(messages[1]), FEMU_GOOGLE_INVALID, fields[1], "type.googleapis.com/google.protobuf.Duration",
+                     FEMU_GOOGLE_LITERAL, femu_slice_from_cstr("Field 'dispatchDeadline', Illegal duration format; duration must end with 's'"));
   const bool invalid[2] = {timestamp, duration};
   char message[448];
   (void)snprintf(message, sizeof(message), "%s%s%s", timestamp ? messages[0] : "",
@@ -7779,9 +7774,9 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     static const char *const task_fields[] = {"name", "appEngineHttpRequest", "httpRequest", "scheduleTime", "createTime",
                                               "dispatchDeadline", "dispatchCount", "responseCount", "firstAttempt", "lastAttempt", NULL};
     static const char *const http_fields[] = {"url", "httpMethod", "headers", "body", "oauthToken", "oidcToken", NULL};
-    if (rt_task_unknown_field(answer, request, NULL, request_fields) ||
-        rt_task_unknown_field(answer, task, "task", task_fields) ||
-        rt_task_unknown_field(answer, http, "task.http_request", http_fields)) {
+    if (rt_task_unknown_field(arena, answer, request, NULL, request_fields) ||
+        rt_task_unknown_field(arena, answer, task, "task", task_fields) ||
+        rt_task_unknown_field(arena, answer, http, "task.http_request", http_fields)) {
       *error = "out of memory";
       return answer->oom ? 500U : 400U;
     }

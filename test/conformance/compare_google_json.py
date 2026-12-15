@@ -34,6 +34,7 @@ map_key = bind("map_key", Slice)
 index = bind("index", c.c_size_t, c.c_bool)
 quote = bind("quote", c.c_int, Slice)
 message = bind("message", c.c_int, Slice, Slice, Slice)
+describe = bind("describe", c.c_int, Slice, Slice, c.c_int, Slice)
 echo = bind("echo", Slice)
 UNKNOWN, ROOT, INVALID, ONEOF = range(4)
 JSON, BOUNDED, RAW = range(3)
@@ -66,7 +67,9 @@ def refusal(form, at, kind, detail):
 
 
 def unknown(at, key, mode=BOUNDED):
-    return refusal(UNKNOWN, at, "", render((quote, mode, Slice(key))))
+    result = refusal(UNKNOWN, at, "", render((quote, mode, Slice(key))))
+    assert result[1] == render((describe, UNKNOWN, Slice(at), Slice(""), mode, Slice(key)))
+    return result
 
 
 def response(rows):
