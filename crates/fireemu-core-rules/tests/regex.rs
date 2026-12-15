@@ -134,8 +134,10 @@ fn fixed_width_alternative_diagnostics_charge_every_attempted_branch() {
             diagnostics.attempted_branch_probes,
             diagnostics.charged_branch_probes
         );
+        assert!(diagnostics.charged_steps > 0);
     }
-    assert!(last.attempted_branch_probes > first.attempted_branch_probes);
+    assert_eq!(first.result, Ok(true));
+    assert_eq!(last.result, Ok(true));
     assert_eq!(forbidden.result, Ok(false));
 }
 
@@ -210,8 +212,17 @@ fn replace_all_replaces_every_match_with_a_literal() {
 
 #[test]
 fn pathological_patterns_report_step_budget_exhaustion_without_spending_subject_depth() {
+    // Classic backtracking traps finish cleanly under the Pike VM.
     let re = Regex::new("(a+)+b").unwrap();
-    let error = re.is_full_match(&"a".repeat(18)).unwrap_err();
+    assert_eq!(re.is_full_match(&"a".repeat(18)).unwrap(), false);
+    assert_eq!(
+        re.replace_all(&"a".repeat(18), "replacement").unwrap(),
+        "a".repeat(18)
+    );
+    // Patterns with many active NFA states still respect the VM step budget.
+    let heavy = Regex::new("(?:.*a){25}b").unwrap();
+    let input = "a".repeat(10_000);
+    let error = heavy.is_full_match(&input).unwrap_err();
     let RegexRuntimeError::StepBudgetExceeded { current, maximum } = error else {
         panic!("unexpected runtime error: {error}");
     };
@@ -221,7 +232,7 @@ fn pathological_patterns_report_step_budget_exhaustion_without_spending_subject_
         format!("regular expression step budget exceeded: {current} > {maximum}")
     );
     assert!(matches!(
-        re.replace_all(&"a".repeat(18), "replacement"),
+        heavy.replace_all(&input, "replacement"),
         Err(RegexRuntimeError::StepBudgetExceeded { current, maximum })
             if current > maximum
     ));
@@ -477,13 +488,18 @@ fn deep_linear_matches_fail_within_a_small_thread_stack() {
                 assert!(Regex::new("(a|b)*").unwrap().is_full_match(&input).unwrap());
 
                 let matcher = Regex::new("(a|aa)*b").unwrap();
+                assert_eq!(matcher.is_full_match(&input).unwrap(), false);
+                assert_eq!(matcher.replace_all(&input, "x").unwrap(), input);
+
+                let heavy = Regex::new("(?:.*a){25}b").unwrap();
+                let long_input = "a".repeat(10_000);
                 assert!(matches!(
-                    matcher.is_full_match(&input),
+                    heavy.is_full_match(&long_input),
                     Err(RegexRuntimeError::StepBudgetExceeded { current, maximum })
                         if current > maximum
                 ));
                 assert!(matches!(
-                    matcher.replace_all(&input, "x"),
+                    heavy.replace_all(&long_input, "x"),
                     Err(RegexRuntimeError::StepBudgetExceeded { current, maximum })
                         if current > maximum
                 ));
@@ -533,7 +549,7 @@ fn matcher_uses_compile_time_structure_metadata_and_skips_group_free_capture_cop
     assert_eq!(diagnostics.result, Ok(true));
     assert_eq!(diagnostics.structure_nodes_visited, 0, "{diagnostics:?}");
     assert_eq!(diagnostics.capture_slots_copied, 0, "{diagnostics:?}");
-    assert!(diagnostics.attempted_branch_probes > 0, "{diagnostics:?}");
+    assert!(diagnostics.charged_steps > 0, "{diagnostics:?}");
 }
 
 #[test]
