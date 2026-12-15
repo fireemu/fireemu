@@ -5,19 +5,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-  size_t at, end;
-  const char *integer_suffix;
-  char message[FEMU_TOML_MESSAGE_CAP];
-} toml_conversion_error_t;
-
 /* A growable output buffer (heap; copied into the arena when done). */
 typedef struct {
   char *buf;
   size_t len;
   size_t cap;
   bool oom;
-  toml_conversion_error_t *conversion_error;
 } toml_buf_t;
 
 static void tb_put(toml_buf_t *b, const void *src, size_t n) {
@@ -61,7 +54,7 @@ static inline void tb_put_json_string(toml_buf_t *b, femu_slice_t bytes) {
   tb_puts(b, "\"");
 }
 
-static bool is_bare_key_char(int ch) {
+static inline bool is_bare_key_char(int ch) {
   return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
 }
 

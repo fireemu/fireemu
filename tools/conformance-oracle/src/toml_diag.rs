@@ -33,13 +33,37 @@ fn diagnostic(error: ParseError) -> Value {
         "context": error.context().map(range), "unexpected": error.unexpected().map(range)})
 }
 
+fn typed(value: toml::Value) -> Value {
+    use toml::Value::*;
+    let (kind, text) = match value {
+        Array(items) => return Value::Array(items.into_iter().map(typed).collect()),
+        Table(items) => {
+            return Value::Object(items.into_iter().map(|(k, v)| (k, typed(v))).collect())
+        }
+        String(s) => ("string", s),
+        Integer(i) => ("integer", i.to_string()),
+        Boolean(b) => ("bool", b.to_string()),
+        Float(f) => ("float", f.to_string()),
+        Datetime(d) => {
+            let kind = match (d.date, d.time, d.offset) {
+                (_, _, Some(_)) => "datetime",
+                (None, _, _) => "time-local",
+                (_, None, _) => "date-local",
+                _ => "datetime-local",
+            };
+            (kind, d.to_string())
+        }
+    };
+    json!({"type": kind, "value": text})
+}
+
 fn row(id: &str, bytes: &[u8]) -> Value {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return json!({"id": id, "utf8": false, "structure": null, "document": null});
     };
     let first = structure(text);
-    let failure = match toml::de::DeTable::parse(text) {
-        Err(e) => Some((
+    let parsed = match toml::de::DeTable::parse(text) {
+        Err(e) => Err((
             if first.is_some() {
                 "structure"
             } else {
@@ -47,14 +71,12 @@ fn row(id: &str, bytes: &[u8]) -> Value {
             },
             e,
         )),
-        Ok(_) => toml::from_str::<toml::Value>(text)
-            .err()
-            .map(|e| ("value", e)),
+        Ok(_) => toml::from_str::<toml::Value>(text).map_err(|e| ("value", e)),
     };
-    let document = match failure {
-        Some((stage, e)) => json!({"ok": false, "stage": stage, "message": e.message(),
+    let document = match parsed {
+        Err((stage, e)) => json!({"ok": false, "stage": stage, "message": e.message(),
             "span": e.span().map(|s| [s.start, s.end])}),
-        None => json!({"ok": true}),
+        Ok(v) => json!({"ok": true, "value": typed(v)}),
     };
     json!({"id": id, "utf8": true, "structure": first.map(diagnostic).unwrap_or(json!({"ok": true})), "document": document})
 }

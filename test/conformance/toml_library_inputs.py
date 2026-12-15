@@ -70,6 +70,15 @@ def inputs():
     for path in sorted(Path(__file__).with_name("toml-cases").glob("*.toml")):
         yield "manual/" + path.name, path.read_bytes()
     yield from pict()
+    with TABLE.with_name("toml-values.tsv").open() as stream:
+        for i, row in enumerate(csv.DictReader(stream, delimiter="\t")):
+            suffix = {"omitted": "", "seconds": ":56", "short": ":56.02", "nine": ":56.123456789",
+                      "long": ":56.123456789987"}[row["Precision"]]
+            zone = {"local": "", "utc": "Z", "minus": "-07:45", "plus": "+05:30"}[row["Offset"]]
+            date = "2000-02-29T12:34" + suffix + zone
+            text = {"top": f"x={date}", "array": f"x=[nan,{date},-inf]",
+                    "inline": f"x={{d={date}}}", "row": f"[[x]]\nd={date}"}[row["Container"]]
+            yield f"values/{i}", text.encode()
     for name, data in boundaries():
         yield "boundary/" + name, data
     rng = random.Random(1)

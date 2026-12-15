@@ -792,3 +792,21 @@ conformance-toml-library: build/conformance/toml_library_driver conformance-orac
 	pict-check verification/pict/toml-library-diagnostics.pict verification/pict/toml-library-diagnostics.seed.tsv build/conformance/toml-library.tsv
 	diff -u verification/pict/toml-library-diagnostics.tsv build/conformance/toml-library.tsv
 	python3 -B test/conformance/compare_toml_library.py
+
+.PHONY: conformance-toml-spec
+conformance-toml-spec: build/conformance/toml_library_driver
+	python3 -B test/conformance/compare_toml_spec.py
+
+# Use the shared proof runner with just the TOML registry entries.
+.PHONY: verify-pal-toml
+verify-pal-toml:
+	@sed -n '1,/^# femu-registry-begin/p; /^verify_kernel .*toml/{s/femu_toml_digit_run$$/femu_toml_digit_run femu_toml_fraction_step/;p;}; /^# femu-registry-end/,$$p' scripts/verify-pal.sh | sh -c '. /dev/stdin' scripts/verify-pal.sh
+
+.PHONY: check-toml-values
+conformance: conformance-toml-spec
+conformance-toml-library: check-toml-values
+check-toml-values:
+	@mkdir -p build/conformance
+	pict verification/pict/toml-values.pict /e:verification/pict/toml-values.seed.tsv > build/conformance/toml-values.tsv
+	pict-check verification/pict/toml-values.pict verification/pict/toml-values.seed.tsv build/conformance/toml-values.tsv
+	diff -u verification/pict/toml-values.tsv build/conformance/toml-values.tsv

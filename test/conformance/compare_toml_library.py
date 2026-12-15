@@ -4,6 +4,8 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import math
+import re
 from pathlib import Path
 import subprocess
 
@@ -12,6 +14,22 @@ from toml_library_inputs import ROOT, inputs
 KNOWN = Path(__file__).with_name("toml_library_known_differences.json")
 FIELDS = {"structure": ("description", "expected", "unexpected", "context"),
           "document": ("stage", "message", "span")}
+
+
+def normalize(value):
+    if isinstance(value, list):
+        return [normalize(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    if value.keys() != {"type", "value"} or not isinstance(value["type"], str):
+        return {k: normalize(v) for k, v in value.items()}
+    kind, text = value["type"], value["value"]
+    if kind == "float":
+        number = float(text)
+        text = "nan" if math.isnan(number) else number.hex()
+    elif kind.startswith(("date", "time")):
+        text = re.sub(r"\.(\d+)", lambda m: ("." + m[1][:9]).rstrip("0").rstrip("."), text)
+    return kind, text
 
 
 def require(condition, name, field):
@@ -29,7 +47,7 @@ def validate(row, name, size):
             continue
         require(isinstance(obj, dict) and type(obj.get("ok")) is bool, name, part)
         if obj["ok"]:
-            require(obj.keys() == {"ok"}, name, part)
+            require(obj.keys() == ({"ok", "value"} if part == "document" else {"ok"}), name, part)
             continue
         require(obj.keys() == {"ok", *fields}, name, part)
         if part == "structure":
@@ -95,6 +113,9 @@ def differences(ref, native):
     if ref["utf8"]:
         for part, fields in FIELDS.items():
             left, right = ref[part], native[part]
+            if part == "document" and left["ok"] and right["ok"]:
+                if normalize(left["value"]) != normalize(right["value"]):
+                    diff["document.value"] = [left["value"], right["value"]]
             for key in ("ok", *fields):
                 if left.get(key) != right.get(key):
                     diff[f"{part}.{key}"] = [left.get(key), right.get(key)]

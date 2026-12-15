@@ -1,4 +1,5 @@
 #include <assert.h>
+#include "../../native/io/femu_toml_json.h"
 #include "../../native/toml/femu_toml.c"
 
 /* A bounded arena for exactly the node requests of the two-row construction. */
@@ -35,7 +36,7 @@ static void check_rows(void) {
   used = 0U;
   const toml_key_t path = key_of("appCheck", "apps");
   toml_t parser = {0};
-  toml_node_t root = {.kind = TOML_TABLE};
+  toml_node_t root = {.kind = TOML_TABLE, .value_kind = TOML_V_TABLE};
   toml_node_t *first = new_row(&parser);
   if (first == NULL) {
     assert(capacity == 0U && root.first == NULL);
@@ -49,7 +50,7 @@ static void check_rows(void) {
   }
   toml_node_t *apps = root.first->first;
   assert(apps->kind == TOML_TABLE_ARRAY && apps->first == first && first == apps->last && first->header_defined);
-  toml_node_t one = {.key = femu_slice_from_cstr("i"), .kind = TOML_VALUE, .value_json = femu_slice_from_cstr("1")};
+  toml_node_t one = {.key = femu_slice_from_cstr("i"), .kind = TOML_VALUE, .value_kind = TOML_V_INTEGER, .as.integer = 1};
   node_append(first, &one);
   toml_node_t *second = new_row(&parser);
   if (second == NULL) {
@@ -60,10 +61,11 @@ static void check_rows(void) {
   assert(ok && !parser.failed && capacity == 4U);
   assert(apps->first == first && first->first == &one && first->last == &one);
   assert(apps->last == second && first->next == second && second->first == NULL && second->next == NULL);
-  toml_node_t two = {.key = one.key, .kind = TOML_VALUE, .value_json = femu_slice_from_cstr("2")};
+  toml_node_t two = {.key = one.key, .kind = TOML_VALUE, .value_kind = TOML_V_INTEGER, .as.integer = 2};
   node_append(second, &two);
   toml_buf_t out = {0};
-  assert(toml_serialize(&root, &out));
+  bool serialized = toml_serialize(&root, &out);
+  assert(serialized == !out.oom);
   static const char expected[] = "{\"appCheck\":{\"apps\":[{\"i\":1},{\"i\":2}]}}";
   if (out.oom) {
     assert(out.buf == NULL && out.len == 0U);
@@ -101,7 +103,7 @@ static void check_conflict(toml_kind_t kind) {
   const toml_key_t path = key_of("appCheck", "apps");
   toml_node_t old = {.key = path.parts[1], .kind = kind};
   toml_node_t parent = {.key = path.parts[0], .kind = TOML_TABLE};
-  toml_node_t root = {.kind = TOML_TABLE};
+  toml_node_t root = {.kind = TOML_TABLE, .value_kind = TOML_V_TABLE};
   node_append(&root, &parent);
   node_append(&parent, &old);
   femu_toml_diag_t diag = {0};
