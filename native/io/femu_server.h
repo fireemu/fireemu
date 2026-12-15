@@ -90,6 +90,7 @@ typedef struct {
   uint16_t hosting_port;
   bool hosting_port_explicit;
   uint16_t functions_port;   /* Dedicated Cloud Functions HTTP/Callable port (`0` = ephemeral) */
+  bool functions_selected; /* Includes selection without a codebase. */
   bool has_functions_seed;
   uint64_t functions_seed;
   bool functions_tasks_virtual;
@@ -404,6 +405,9 @@ typedef struct femu_server {
   struct femu_fault_plan *fault_snapshots[FEMU_BTREE_MAX_SNAPSHOTS];
   struct femu_rc_store *rc_snapshots[FEMU_BTREE_MAX_SNAPSHOTS][2];
   uint64_t remote_generation;
+  femu_rsa2048_key_t blocking_key;
+  char blocking_kid[17];
+  char blocking_jwks[480];
   struct femu_fn_runtime *fn_rt;
   uint64_t refused_function_count; /* Startup diagnostic retained after the runtime is torn down. */
   bool functions_tasks_virtual;

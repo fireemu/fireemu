@@ -28932,6 +28932,18 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_disabled(void) {
   CHECK(!femu_server_init(&srv, &cfg));
 }
 
+static FEMU_TEST_NOINLINE void test_blocking_signer_seed(void) {
+  femu_rsa2048_key_t key;
+  uint8_t modulus[FEMU_RSA2048_BYTES], digest[FEMU_SHA256_DIGEST_BYTES];
+  static const uint8_t expected[] = {0x3d, 0x03, 0xa5, 0x69, 0x33, 0x2e, 0xa1, 0x65};
+  CHECK(femu_rsa2048_generate_seeded(&key, 42U ^ 0xB10CU));
+  femu_rsa2048_public_modulus(&key, modulus);
+  femu_rsa2048_wipe(&key);
+  for (size_t i = 0; i < sizeof key; ++i) CHECK(((const unsigned char *)&key)[i] == 0);
+  femu_sha256(femu_slice_from_bytes(modulus, sizeof modulus), digest);
+  CHECK(memcmp(digest, expected, sizeof expected) == 0);
+}
+
 static FEMU_TEST_NOINLINE void test_appcheck_rsa_primitives(void) {
   /* Known answer produced by OpenSSL (`openssl dgst -sha256 -sign`) with a key that was discarded: only the
    * public modulus and one signature are kept here. */
@@ -30152,6 +30164,7 @@ void test_functions_python(void);
   X(test_storage_port_json_api_dialect) \
   X(test_storage_gcs_media_content_type) \
   X(test_storage_port_live_listener) \
+  X(test_blocking_signer_seed) \
   X(test_appcheck_rsa_primitives) \
   X(test_appcheck_configuration) \
   X(test_appcheck_exchange_and_jwks) \

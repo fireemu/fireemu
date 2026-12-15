@@ -167,6 +167,26 @@ void femu_sha256_compress_block(_array uint32_t *state,
   state[7U] = state[7U] + h;
 }
 
+/* ChaCha20 quarter round. Each pointer owns a different word of the state. */
+static inline void rsa_quarter(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+  uint32_t x = *a;
+  uint32_t y = *b;
+  uint32_t z = *c;
+  uint32_t w = *d;
+  x = x + y;
+  w = femu_sha256_rotr32(w ^ x, 16U);
+  z = z + w;
+  y = femu_sha256_rotr32(y ^ z, 20U);
+  x = x + y;
+  w = femu_sha256_rotr32(w ^ x, 24U);
+  z = z + w;
+  y = femu_sha256_rotr32(y ^ z, 25U);
+  *a = x;
+  *b = y;
+  *c = z;
+  *d = w;
+}
+
 #ifndef C2PULSE
 
 static const uint32_t kSha256RoundConstants[64] = {
@@ -1734,7 +1754,62 @@ static bool rsa_is_probable_prime(const uint64_t p[RSA_PRIME_LIMBS]) {
 
 /* A random 1024-bit prime with its two top bits set (so that a product of two has exactly 2048 bits) and
  * with p - 1 coprime to the public exponent. */
-static bool rsa_generate_prime(uint64_t p[RSA_PRIME_LIMBS], bool (*cancel)(const void *), const void *ctx) {
+/* Emulator-only stream matching rand_core seed_from_u64 and ChaCha20Rng. Never use for production secrets. */
+typedef struct {
+  uint32_t key[8];
+  uint64_t counter;
+} rsa_seed_stream_t;
+
+static void rsa_seed_init(rsa_seed_stream_t *stream, uint64_t seed) {
+  stream->counter = 0;
+  for (unsigned i = 0; i < 8; ++i) {
+    seed = seed * UINT64_C(6364136223846793005) + UINT64_C(11634580027462260723);
+    uint32_t x = (uint32_t)(((seed >> 18) ^ seed) >> 27);
+    unsigned r = (unsigned)(seed >> 59);
+    stream->key[i] = (x >> r) | (x << ((32U - r) & 31U));
+  }
+}
+
+static void rsa_seed_block(rsa_seed_stream_t *stream, uint8_t out[64]) {
+  uint32_t base[16] = {0x61707865U, 0x3320646eU, 0x79622d32U, 0x6b206574U};
+  memcpy(base + 4, stream->key, sizeof(stream->key));
+  base[12] = (uint32_t)stream->counter;
+  base[13] = (uint32_t)(stream->counter >> 32);
+  ++stream->counter;
+  uint32_t x[16];
+  memcpy(x, base, sizeof(x));
+  for (unsigned round = 0; round < 10; ++round) {
+    for (unsigned i = 0; i < 4; ++i)
+      rsa_quarter(&x[i], &x[4+i], &x[8+i], &x[12+i]);
+    for (unsigned i = 0; i < 4; ++i)
+      rsa_quarter(&x[i], &x[4+(i+1)%4], &x[8+(i+2)%4], &x[12+(i+3)%4]);
+  }
+  for (unsigned i = 0; i < 16; ++i)
+    for (unsigned j = 0; j < 4; ++j)
+      out[4*i+j] = (uint8_t)((x[i] + base[i]) >> (8*j));
+  secure_zero_mem(x, sizeof(x));
+  secure_zero_mem(base, sizeof(base));
+}
+
+/* num-bigint-dig tests just the first odd candidate coprime to the primes through 53 per draw. */
+static bool rsa_seed_adjust(uint64_t *p) {
+  static const uint8_t primes[] = {3,5,7,11,13,17,19,23,29,31,37,41,43,47,53};
+  uint64_t rem = rsa_mod_small(p, RSA_PRIME_LIMBS, UINT64_C(16294579238595022365));
+  for (unsigned delta = 0; delta < (1U << 20); delta += 2) {
+    size_t i = 0;
+    while (i < sizeof(primes) && (rem + delta) % primes[i]) ++i;
+    if (i != sizeof(primes)) continue;
+    uint64_t carry = delta;
+    for (i = 0; i < RSA_PRIME_LIMBS && carry; ++i) {
+      p[i] += carry;
+      carry = p[i] < carry;
+    }
+    return !carry;
+  }
+  return false;
+}
+
+static bool rsa_generate_prime(uint64_t p[RSA_PRIME_LIMBS], rsa_seed_stream_t *stream, bool (*cancel)(const void *), const void *ctx) {
   uint8_t composite[RSA_SIEVE_LIMIT];
   memset(composite, 0, sizeof(composite));
   // tmt:ignore[comparison-boundary] 45^2 < 2047..2049 < 46^2; an unsieved table only adds composite trial divisors
@@ -1747,18 +1822,22 @@ static bool rsa_generate_prime(uint64_t p[RSA_PRIME_LIMBS], bool (*cancel)(const
   for (uint32_t attempt = 0U; attempt < 100000U; attempt++) {
     if (cancel != NULL && cancel(ctx)) return false;
     uint8_t raw[RSA_PRIME_LIMBS * 8U];
-    if (!femu_crypto_random_bytes(raw, sizeof(raw))) return false;
+    if (stream) {
+      rsa_seed_block(stream, raw);
+      rsa_seed_block(stream, raw + 64);
+    } else if (!femu_crypto_random_bytes(raw, sizeof(raw))) return false;
     raw[0] |= 0xC0U;
     raw[sizeof(raw) - 1U] |= 0x01U;
     rsa_limbs_from_be(p, RSA_PRIME_LIMBS, raw);
     secure_zero_mem(raw, sizeof(raw));
+    if (stream && !rsa_seed_adjust(p)) continue;
     bool divisible = false;
     // tmt:ignore[comparison-boundary] d is odd so never 2048, 2049 = 3 * 683; without trial division Miller-Rabin still rejects composites
     for (uint32_t d = 3U; d < RSA_SIEVE_LIMIT && !divisible; d += 2U) {
       if (!composite[d] && rsa_mod_small(p, RSA_PRIME_LIMBS, d) == 0ULL) divisible = true;
     }
     if (divisible) continue;
-    if (rsa_mod_small(p, RSA_PRIME_LIMBS, RSA_PUBLIC_EXPONENT) == 1ULL) continue;
+    if (!stream && rsa_mod_small(p, RSA_PRIME_LIMBS, RSA_PUBLIC_EXPONENT) == 1ULL) continue;
     if (rsa_is_probable_prime(p)) return true;
   }
   return false;
@@ -1777,7 +1856,7 @@ static uint64_t rsa_inverse_mod_e(uint64_t x) {
   return result;
 }
 
-bool femu_rsa2048_generate_cancellable(femu_rsa2048_key_t *out_key, bool (*cancel)(const void *), const void *ctx) {
+static bool rsa_generate(femu_rsa2048_key_t *out_key, rsa_seed_stream_t *stream, bool (*cancel)(const void *), const void *ctx) {
   if (out_key == NULL) return false;
   memset(out_key, 0, sizeof(*out_key));
   const size_t h = RSA_PRIME_LIMBS;
@@ -1787,7 +1866,12 @@ bool femu_rsa2048_generate_cancellable(femu_rsa2048_key_t *out_key, bool (*cance
   uint64_t numerator[FEMU_RSA2048_LIMBS + 1U];
   memset(phi, 0, sizeof(phi));
   memset(numerator, 0, sizeof(numerator));
-  bool ok = rsa_generate_prime(p, cancel, ctx) && rsa_generate_prime(q, cancel, ctx) && !rsa_limbs_equal(p, q, h);
+  bool ok;
+  do {
+    ok = rsa_generate_prime(p, stream, cancel, ctx) && rsa_generate_prime(q, stream, cancel, ctx);
+  } while (ok && stream && (rsa_limbs_equal(p, q, h) || rsa_mod_small(p, h, RSA_PUBLIC_EXPONENT) == 1 ||
+                            rsa_mod_small(q, h, RSA_PUBLIC_EXPONENT) == 1));
+  ok = ok && !rsa_limbs_equal(p, q, h);
   if (ok) {
     /* n = p * q */
     for (size_t i = 0U; i < h; i++) {
@@ -1847,6 +1931,18 @@ bool femu_rsa2048_generate_cancellable(femu_rsa2048_key_t *out_key, bool (*cance
   secure_zero_mem(phi, sizeof(phi));
   secure_zero_mem(numerator, sizeof(numerator));
   if (!ok) femu_rsa2048_wipe(out_key);
+  return ok;
+}
+
+bool femu_rsa2048_generate_cancellable(femu_rsa2048_key_t *out_key, bool (*cancel)(const void *), const void *ctx) {
+  return rsa_generate(out_key, NULL, cancel, ctx);
+}
+
+bool femu_rsa2048_generate_seeded(femu_rsa2048_key_t *out_key, uint64_t seed) {
+  rsa_seed_stream_t stream;
+  rsa_seed_init(&stream, seed);
+  bool ok = rsa_generate(out_key, &stream, NULL, NULL);
+  secure_zero_mem(&stream, sizeof(stream));
   return ok;
 }
 

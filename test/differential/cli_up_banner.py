@@ -1,4 +1,4 @@
-"""Compare complete startup banners against fireemu v0.79.3."""
+"""Compare complete startup banners against fireemu v0.79.4."""
 
 import argparse
 import csv
@@ -86,6 +86,12 @@ def boundary_cases(root, case, flags):
         config.update(daemon={"clockStart": "2026-08-29T12:01:00Z", "clock": "frozen"}, auth={"logActionCodes": False})
     elif case == "signing":
         config["auth"] = {"idTokenSigning": "session-rsa"}
+    elif case == "blocking":
+        # Explicit App Check makes its key ready before the banner on both implementations.
+        config.update(profile="strict", functions={"authBlockingToken": "production"}, daemon={"seed": 0},
+                      appCheck={"enabled": True, "debugTokens": "any"})
+    elif case == "emulated":
+        config.update(profile="strict", productionExact=True, functions={"authBlockingToken": "emulated"})
     elif case == "services":
         config["appCheck"] = {"enabled": True, "services": {"auth": "enforced"}}
     elif case == "following":
@@ -116,14 +122,7 @@ def boundary_cases(root, case, flags):
     (root / "fireemu.json").write_text(json.dumps(config))
 
 
-def compare(row, expected, actual, known):
-    if row["Only"] == "all" and row["Exact"] == "true":
-        item = known["blocking-key"]
-        before = "".join(line + "\n" for line in item["rust"])
-        after = "".join(line + "\n" for line in item["native"])
-        if not item["reason"] or not expected.startswith(before) or actual == expected:
-            raise AssertionError(f"Changed or obsolete blocking-key difference: {row}")
-        expected = after + expected[len(before):]
+def compare(row, expected, actual):
     if actual == expected:
         return True
     print(row, flush=True)
@@ -140,7 +139,7 @@ def main():
     args = parser.parse_args()
     rows = list(csv.DictReader(TABLE.read_text().splitlines(), delimiter="\t"))
     known = json.loads((ROOT / "test/conformance/cli_up_banner_known_differences.json").read_text())
-    for case in ("pinned", "appcheck", "disabled", "hosting", "no-discovery", "ui", "minimal", "quiet", "debug", "discovery"):
+    for case in ("pinned", "blocking", "emulated", "appcheck", "disabled", "hosting", "no-discovery", "ui", "minimal", "quiet", "debug", "discovery"):
         rows.append(dict(rows[0], case=case))
     for case in ("signing", "services", "following"):
         rows.append(dict(rows[0], Only="auth", case=case))
@@ -156,7 +155,7 @@ def main():
             rows = rng.sample(rows, args.count)
         else:
             rows.extend(rng.choices(rows, k=args.count - len(rows)))
-    failures = lines = exceptions = 0
+    failures = lines = 0
     for row in rows:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -180,11 +179,10 @@ exports.call = onCall(() => 42);
             expected = banner(args.reference.resolve(), root, flags, rust_runner)
             actual = banner(args.native.resolve(), root, flags, native_runner)
             lines += len(expected.splitlines())
-            exceptions += row["Only"] == "all" and row["Exact"] == "true"
-            failures += not compare(row, expected, actual, known)
-    if args.count is None and (not exceptions or set(known) != {"blocking-key"}):
+            failures += not compare(row, expected, actual)
+    if known:
         raise AssertionError("Unused known difference")
-    print(f"{len(rows)} rows, {lines} lines, known differences: {exceptions}, mismatches: {failures}")
+    print(f"{len(rows)} rows, {lines} lines, known differences: {len(known)}, mismatches: {failures}")
     raise SystemExit(bool(failures))
 
 

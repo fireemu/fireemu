@@ -2020,6 +2020,7 @@ static int cmd_up(int argc, char **argv) {
   /* Without a `firebase.json` named (`--firebase-json` or the configuration's `firebaseJson`), the one in the working
    * directory still gives the Functions source, as it did before this build read `firebase.json` itself. A named one
    * is read whole (`apply_up_firebase_json`) and stands alone. */
+  cfg.functions_selected = functions_selected;
   if (cfg.functions_dir == NULL && !owned.has_firebase_json && !owned.no_config_discovery && functions_selected) {
     char error[512];
     if (!access("firebase.json", F_OK) &&

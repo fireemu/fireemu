@@ -5369,6 +5369,25 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
   return femu_server_init_with_suite_import(srv, cfg, auth_accounts, auth_settings, NULL, NULL);
 }
 
+static bool server_blocking_key(femu_server_t *srv, uint64_t seed) {
+  if (!femu_rsa2048_generate_seeded(&srv->blocking_key, seed ^ 0xB10CU)) return false;
+  uint8_t modulus[FEMU_RSA2048_BYTES], digest[FEMU_SHA256_DIGEST_BYTES];
+  femu_rsa2048_public_modulus(&srv->blocking_key, modulus);
+  femu_slice_t n = femu_slice_from_bytes(modulus, sizeof modulus), encoded;
+  femu_sha256(n, digest);
+  for (size_t i = 0; i < 8; ++i)
+    snprintf(srv->blocking_kid + 2*i, 3, "%02x", (unsigned)digest[i]);
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 512)) return false;
+  int len = -1;
+  if (femu_base64url_encode(n, &arena, &encoded) == FEMU_CRYPTO_OK)
+    len = snprintf(srv->blocking_jwks, sizeof srv->blocking_jwks,
+                   "{\"keys\":[{\"alg\":\"RS256\",\"e\":\"AQAB\",\"kid\":\"%s\",\"kty\":\"RSA\",\"n\":\"%.*s\",\"use\":\"sig\"}]}",
+                   srv->blocking_kid, (int)encoded.len, (const char *)encoded.ptr);
+  femu_arena_destroy(&arena);
+  return len > 0 && (size_t)len < sizeof srv->blocking_jwks;
+}
+
 bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_config_t *cfg,
                                        femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings,
                                        bool (*restore)(femu_server_t *, void *), void *context) {
@@ -5622,6 +5641,12 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     }
   }
 
+  if (!cfg->auth_disabled && (cfg->functions_selected || (cfg->functions_dir && *cfg->functions_dir)) &&
+      srv->services.profile.kind == FEMU_PROFILE_STRICT && srv->services.profile.functions_auth_blocking_token_production &&
+      !server_blocking_key(srv, cfg->has_functions_seed ? cfg->functions_seed : 42U)) {
+    femu_server_destroy(srv);
+    return false;
+  }
   if (cfg->functions_dir != NULL && cfg->functions_dir[0] != '\0') {
     srv->functions_listen_fd =
         femu_tcp_listen_host(cfg->hosts.functions, cfg->functions_port, &srv->bound_functions_port);
@@ -5878,6 +5903,8 @@ void femu_server_destroy(femu_server_t *srv) {
     femu_fn_runtime_destroy(srv->fn_rt);
     srv->fn_rt = NULL;
   }
+  femu_rsa2048_wipe(&srv->blocking_key);
+  srv->blocking_kid[0] = 0;
   femu_log_destroy(srv->services.logging);
   srv->services.logging = NULL;
   for (size_t i = 0U; i < srv->max_conns; i++) {
