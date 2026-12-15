@@ -4652,12 +4652,18 @@ async fn refuse_rebound_hosts(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use fireemu_core_session::host_guard::HttpVersion;
-    match fireemu_core_session::host_guard::admits_request(
+    let request_authority = request
+        .uri()
+        .authority()
+        .map(|a| a.as_str().as_bytes())
+        .or_else(|| request.uri().scheme().map(|_| b"".as_slice()));
+    match fireemu_core_session::host_guard::admits_request_with_authority(
         match request.version() {
             axum::http::Version::HTTP_11 => HttpVersion::Http11,
             axum::http::Version::HTTP_2 => HttpVersion::Http2,
             _ => HttpVersion::Http10,
         },
+        request_authority,
         request
             .headers()
             .get_all(axum::http::header::HOST)

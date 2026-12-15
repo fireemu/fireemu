@@ -1182,17 +1182,25 @@ where
                 let hub = hub.clone();
                 async move {
                     use fireemu_core_session::host_guard::HttpVersion;
-                    if let Err(refusal) = fireemu_core_session::host_guard::admits_request(
-                        match req.version() {
-                            hyper::Version::HTTP_11 => HttpVersion::Http11,
-                            hyper::Version::HTTP_2 => HttpVersion::Http2,
-                            _ => HttpVersion::Http10,
-                        },
-                        req.headers()
-                            .get_all(hyper::header::HOST)
-                            .iter()
-                            .map(hyper::header::HeaderValue::as_bytes),
-                    ) {
+                    let request_authority = req
+                        .uri()
+                        .authority()
+                        .map(|a| a.as_str().as_bytes())
+                        .or_else(|| req.uri().scheme().map(|_| b"".as_slice()));
+                    if let Err(refusal) =
+                        fireemu_core_session::host_guard::admits_request_with_authority(
+                            match req.version() {
+                                hyper::Version::HTTP_11 => HttpVersion::Http11,
+                                hyper::Version::HTTP_2 => HttpVersion::Http2,
+                                _ => HttpVersion::Http10,
+                            },
+                            request_authority,
+                            req.headers()
+                                .get_all(hyper::header::HOST)
+                                .iter()
+                                .map(hyper::header::HeaderValue::as_bytes),
+                        )
+                    {
                         // DNS rebinding: a page whose name was re-pointed at this listener.
                         return Ok(Response::builder()
                             .status(refusal.status_code())

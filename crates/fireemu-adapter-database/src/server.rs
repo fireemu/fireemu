@@ -269,12 +269,18 @@ pub async fn serve(listener: TcpListener, database: Arc<Mutex<Database>>, config
 
 async fn answer(shared: &Arc<Shared>, request: Request<Incoming>, remote: bool) -> Response<Body> {
     use fireemu_core_session::host_guard::HttpVersion;
-    if let Err(refusal) = fireemu_core_session::host_guard::admits_request(
+    let request_authority = request
+        .uri()
+        .authority()
+        .map(|a| a.as_str().as_bytes())
+        .or_else(|| request.uri().scheme().map(|_| b"".as_slice()));
+    if let Err(refusal) = fireemu_core_session::host_guard::admits_request_with_authority(
         match request.version() {
             hyper::Version::HTTP_11 => HttpVersion::Http11,
             hyper::Version::HTTP_2 => HttpVersion::Http2,
             _ => HttpVersion::Http10,
         },
+        request_authority,
         request
             .headers()
             .get_all(hyper::header::HOST)

@@ -1993,12 +1993,18 @@ async fn respond_support_request(
 /// Reject missing or forbidden Host headers before routing.
 fn rebound_host_refusal(req: &Request<Incoming>) -> Option<Response<OutBody>> {
     use fireemu_core_session::host_guard::HttpVersion;
-    fireemu_core_session::host_guard::admits_request(
+    let request_authority = req
+        .uri()
+        .authority()
+        .map(|a| a.as_str().as_bytes())
+        .or_else(|| req.uri().scheme().map(|_| b"".as_slice()));
+    fireemu_core_session::host_guard::admits_request_with_authority(
         match req.version() {
             hyper::Version::HTTP_11 => HttpVersion::Http11,
             hyper::Version::HTTP_2 => HttpVersion::Http2,
             _ => HttpVersion::Http10,
         },
+        request_authority,
         req.headers()
             .get_all(hyper::header::HOST)
             .iter()

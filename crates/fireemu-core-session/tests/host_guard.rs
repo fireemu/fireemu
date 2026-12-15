@@ -197,12 +197,18 @@ fn the_refusal_names_the_host_and_the_setting() {
     let message = refusal.message();
     assert!(message.contains("\"evil.example\""), "{message}");
     assert!(message.contains("network.allowedHosts"), "{message}");
-    // A malformed value is never echoed back.
-    let message = admits(&HostPolicy::default(), Http11, [b"<script>".as_slice()])
-        .expect_err("refused")
-        .message();
+    // A syntactically invalid value is refused with 400 and never echoed back.
+    let invalid = admits(&HostPolicy::default(), Http11, [b"<script>".as_slice()])
+        .expect_err("refused");
+    assert_eq!(invalid.status_code(), 400);
+    let message = invalid.message();
     assert!(!message.contains("<script>"), "{message}");
-    assert!(message.contains("network.allowedHosts"), "{message}");
+    // A syntactically valid but policy-disallowed value that is not a DNS name is 403 and not echoed.
+    let policy_refusal = admits(&HostPolicy::default(), Http11, [b"[v1.x]".as_slice()])
+        .expect_err("refused");
+    assert_eq!(policy_refusal.status_code(), 403);
+    assert!(!policy_refusal.message().contains("[v1.x]"));
+    assert!(policy_refusal.message().contains("network.allowedHosts"));
 }
 
 /// The PICT table (docs.local/pict/host-guard, 2-way over host shape x opt-in x allowlist x
@@ -276,6 +282,7 @@ fn the_pairwise_table_matches_the_oracle() {
             let status = match version {
                 Http2 => None,
                 Http11 if shape == "missing" => Some(400),
+                _ if matches!(shape, "duplicate" | "non-ascii" | "userinfo" | "empty") => Some(400),
                 _ if expected => None,
                 _ => Some(403),
             };
@@ -670,5 +677,83 @@ fn the_listed_defaults_are_exactly_what_the_default_policy_admits() {
         // A look-alike that merely ends in the same letters is not under the domain.
         assert!(!one(&default, &format!("evil{bare}")), "{suffix}");
         assert!(!one(&default, &format!("{bare}.evil.example")), "{suffix}");
+    }
+}
+
+#[test]
+fn rfc9112_distinguishes_400_syntax_and_duplicate_from_403_policy_and_handles_absolute_form() {
+    use fireemu_core_session::host_guard::admits_with_authority;
+    let default = HostPolicy::default();
+
+    // Duplicate Host headers -> 400
+    assert_eq!(
+        admits(&default, Http11, [b"localhost".as_slice(), b"localhost"])
+            .expect_err("duplicate")
+            .status_code(),
+        400
+    );
+
+    // Invalid Host syntax -> 400
+    for invalid in [
+        "local host",
+        "localhost:80a",
+        "localhost:80:1",
+        "[::g]",
+        "[::1",
+        "[::1]x",
+        "local%2g",
+        "user@localhost",
+        "a/b",
+        "",
+        ":80",
+        "[v.x]",
+        "[v1.]",
+    ] {
+        let err = admits(&default, Http11, [invalid.as_bytes()]).expect_err(invalid);
+        assert_eq!(err.status_code(), 400, "{invalid}");
+    }
+
+    // Valid RFC 9110/3986 Host syntax but disallowed by policy -> 403
+    for disallowed in [
+        "example.com",
+        "localhost:99999",
+        "localhost:",
+        "[v1.x]",
+        "[V1.a:b]",
+        "a%20b",
+    ] {
+        let err = admits(&default, Http11, [disallowed.as_bytes()]).expect_err(disallowed);
+        assert_eq!(err.status_code(), 403, "{disallowed}");
+    }
+
+    // Absolute-form: authority supersedes Host header for policy, and invalid/empty authority -> 400
+    assert!(admits_with_authority(
+        &default,
+        Http11,
+        Some(b"localhost:9199"),
+        [b"example.com".as_slice()]
+    )
+    .is_ok());
+
+    for invalid_auth in ["localhost:80a", ":80", "", "[::1", "user@localhost"] {
+        let err = admits_with_authority(
+            &default,
+            Http11,
+            Some(invalid_auth.as_bytes()),
+            [b"localhost".as_slice()],
+        )
+        .expect_err(invalid_auth);
+        assert_eq!(err.status_code(), 400, "authority={invalid_auth}");
+    }
+
+    for disallowed_auth in ["example.com", "localhost:", "[v1.x]", "localhost:99999"] {
+        let err = admits_with_authority(
+            &default,
+            Http11,
+            Some(disallowed_auth.as_bytes()),
+            [b"localhost".as_slice()],
+        )
+        .expect_err(disallowed_auth);
+        assert_eq!(err.status_code(), 403, "authority={disallowed_auth}");
     }
 }
