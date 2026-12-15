@@ -17,7 +17,13 @@ spec = importlib.util.spec_from_file_location("report", script)
 report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
 
-RELOAD = "Reload supervisor: 12 checks, 0 differences\n"
+RELOAD = """Startup diagnostics: 3 known differences, 0 unexpected
+FIFO startup rejection, reload response and recovery passed
+Search notes: 13 PICT rows, 0 differences
+Enterprise text identifiers: 12 PICT rows, 0 differences
+Stable reload: 6 PICT rows and 5 search results, 0 differences
+Reload supervisor: 12 checks, 0 differences
+"""
 RTDB = "strict: 22 RTDB comparisons, 0 differences\nemulator: 24 RTDB comparisons, 0 differences\n"
 RE2 = """re2 partial: 16 rows, 0 failures
 re2 diagnostics: 41 compile errors, 3 pinned runtime differences, 0 failures
@@ -59,9 +65,32 @@ RTDB counted expressions: 5 table rows and 5 seeded cases matched
 class ParserTests(unittest.TestCase):
     def test_reload(self):
         parse = report.parse_diff_reload_supervisor
-        self.assertEqual(parse(RELOAD)[:2], (12, 0))
-        self.assertIsNone(parse(RELOAD + RELOAD)[0])
-        self.assertIsNone(parse(RELOAD.replace("12", "13"))[0])
+        self.assertEqual(parse(RELOAD)[:3], (51, 0, 3))
+        for line in RELOAD.splitlines(True):
+            with self.subTest(line=line):
+                self.assertIsNone(parse(RELOAD.replace(line, ""))[0])
+                self.assertIsNone(parse(RELOAD + line)[0])
+                wrong = line.replace("0 ", "1 ").replace("passed", "failed")
+                self.assertIsNone(parse(RELOAD + wrong)[0])
+                self.assertIsNone(parse(RELOAD.replace(line, wrong))[0])
+        for count in ("3 known", "13 PICT", "12 PICT", "6 PICT", "5 search", "12 checks"):
+            self.assertIsNone(parse(RELOAD.replace(count, "99"))[0])
+
+    def test_optimized_reload_comparison(self):
+        driver = script.parents[1] / "test/differential"
+        program = """
+import reload_supervisor as reload
+import sys
+sys.argv = ["driver", "native", "reference"]
+reload.search_notes = lambda binary, *args: binary
+try:
+    reload.check_notes()
+except AssertionError:
+    sys.exit(0)
+sys.exit("Optimized Python skipped the mismatch")
+"""
+        subprocess.run([sys.executable, "-B", "-c", program], cwd=script.parents[1], check=True,
+                       env=dict(os.environ, PYTHONPATH=str(driver), PYTHONOPTIMIZE="1"))
 
     def test_rtdb(self):
         parse = report.parse_diff_rtdb_0800
@@ -214,6 +243,26 @@ class CacheTests(unittest.TestCase):
     def test_reference_bytes(self):
         self.seed()
         self.ref.write_text("#!/bin/sh\necho fixture\n# different binary\n")
+        self.assertEqual(self.invoke("--from-logs"), 1)
+
+    def test_schedule_dependency(self):
+        logger = self.root / "reference/conformance/node_modules/firebase-tools/lib/logger.js"
+        logger.parent.mkdir(parents=True)
+        logger.write_text("exports.debug = () => {};")
+        self.target = "conformance-schedule"
+        with patch.object(report.shutil, "which", return_value="/fixture/tool"):
+            self.seed()
+            logger.write_text("exports.debug = () => { throw Error(); };")
+            self.assertEqual(self.invoke("--from-logs"), 1)
+
+    def test_dangling_dependency_link(self):
+        shim = self.root / "reference/conformance/node_modules/.bin/glob"
+        shim.parent.mkdir(parents=True)
+        shim.symlink_to("../glob/dist/missing.js")
+        self.seed()
+        self.assertEqual(self.invoke("--from-logs"), 0)
+        shim.unlink()
+        shim.symlink_to("../glob/dist/other.js")
         self.assertEqual(self.invoke("--from-logs"), 1)
 
     def test_reference_sources(self):

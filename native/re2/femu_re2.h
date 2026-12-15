@@ -219,8 +219,7 @@ femu_re2_err_t femu_re2_is_full_match(const femu_re2_prog_t *prog,
                                       femu_slice_t text,
                                       bool *out_matched);
 
-/* The iterator borrows the program and text until destroy. Empty matches advance
- * one scalar, including a final empty match before exhaustion. femu_re2_iter_next writes
+/* The iterator borrows the program and text until destroy. Empty matches advance one scalar and are skipped when they start at the previous match endpoint. femu_re2_iter_next writes
  * prog->num_groups + 1 slices to groups (FEMU_RE2_MAX_GROUPS + 1 always suffices). */
 typedef struct femu_re2_iter femu_re2_iter_t;
 femu_re2_err_t femu_re2_iter_init(const femu_re2_prog_t *prog, femu_slice_t text,

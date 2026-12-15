@@ -452,10 +452,20 @@ def parse_diff_rtdb_0800(text: str):
 
 
 def parse_diff_reload_supervisor(text: str):
-    rows = re.findall(r"^Reload supervisor: (\d+) checks, (\d+) differences$", text, re.M)
-    if len(rows) != 1 or int(rows[0][0]) != 12:
-        return None, None, None, "expected one 12-check reload summary"
-    return 12, int(rows[0][1]), 0, ""
+    summaries = {
+        "Startup diagnostics": ": 3 known differences, 0 unexpected",
+        "FIFO startup": " rejection, reload response and recovery passed",
+        "Search notes": ": 13 PICT rows, 0 differences",
+        "Enterprise text identifiers": ": 12 PICT rows, 0 differences",
+        "Stable reload": ": 6 PICT rows and 5 search results, 0 differences",
+        "Reload supervisor": ": 12 checks, 0 differences",
+    }
+    lines = text.splitlines()
+    for prefix, suffix in summaries.items():
+        if [line for line in lines if line.startswith(prefix)] != [prefix + suffix]:
+            return None, None, None, f"expected exactly one valid {prefix} summary"
+    # Count diagnostic comparisons as inputs. FIFO is a native-only prerequisite.
+    return 3 + 13 + 12 + 6 + 5 + 12, 0, 3, ""
 
 
 def parse_diff_google_json(text: str):
@@ -730,27 +740,29 @@ def reference_sources(root: Path) -> dict:
         digest.update(os.fsencode(path.relative_to(root)) + b"\0")
         digest.update(file_sha256(path).encode())
 
-    def visit(directory: Path, ancestors: set):
+    def visit(directory: Path, ancestors: set, installed=False):
         identity = directory.resolve(strict=True)
         if identity in ancestors:
             raise ValueError("cyclic directory link in reference sources")
         parents = ancestors | {identity}
         for path in sorted(directory.iterdir()):
-            if path.name in {".git", ".worktree", "docs.local", "target", "node_modules", "__pycache__"}:
+            if not installed and path.name in {".git", ".worktree", "docs.local", "target", "node_modules", "__pycache__"}:
                 continue
             if path.is_dir():
-                visit(path, parents)
+                visit(path, parents, installed)
             elif path.is_file():
                 add(path)
+            elif path.is_symlink():
+                # A dangling link (such as a stale .bin shim) still changes what the install resolves.
+                digest.update(os.fsencode(path.relative_to(root)) + b"\0link\0" + os.fsencode(os.readlink(path)) + b"\0")
             else:
                 raise ValueError("unsupported entry in reference sources")
 
     visit(root, set())
-    # The schedule comparison imports these installed modules directly.
-    firebase = root / "conformance/node_modules/firebase-tools"
-    for name in ("package.json", "lib/functions/env.js", "lib/error.js"):
-        if (firebase / name).is_file():
-            add(firebase / name)
+    # Include hoisted, nested and lazily loaded dependencies without executing reference code.
+    modules = root / "conformance/node_modules"
+    if modules.is_dir():
+        visit(modules, set(), installed=True)
     return {"path": str(root), "commit": reference_commit(root), "sha256": digest.hexdigest()}
 
 

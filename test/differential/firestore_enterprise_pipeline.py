@@ -70,7 +70,15 @@ def case(binary, profile):
             if cli_args.transform_only:
                 def patch(name, fields):
                     assert request(host, "PATCH", path + "/items/" + name, {"fields": fields})[0] == 200
-                return transform.cases(run, collection, patch)
+                results = transform.cases(run, collection, patch)
+                for op in ("regex_find", "regex_find_all"):
+                    for subject, pattern in (("aa", "a*"), ("aab", "a*"), ("aé", "a|$"), ("é界", "a*"), ("aaé界", "(a+)?"), ("éa", "(a+)?")):
+                        expr = transform.function(op, transform.string(subject), transform.string(pattern))
+                        response = run([transform.stage("select", transform.mapping(x=expr))])
+                        if response[0] != 200:
+                            raise AssertionError((op, subject, pattern, response))
+                        results[op, subject, pattern] = response
+                return results
             sort={'name':'sort','args':[{'mapValue':{'fields':{'direction':{'stringValue':'ascending'},'expression':{'fieldReferenceValue':'v'}}}}]}
             badsort={'name':'sort','args':[{'functionValue':{'name':'ascending','args':[{'fieldReferenceValue':'v'}]}}]}
             limit={'name':'limit','args':[{'integerValue':'1'}]}

@@ -2384,6 +2384,7 @@ struct femu_re2_iter {
   femu_slice_t text;
   uint32_t *cps;
   size_t *offs, len, pos;
+  bool after_nonempty;
   femu_re2_scratch_t sc;
   re2_filter_t filter;
 };
@@ -2397,11 +2398,18 @@ void femu_re2_iter_destroy(femu_re2_iter_t *it) {
   free(it);
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+_Thread_local bool femu_test_fail_iter_alloc;
+#endif
+
 femu_re2_err_t femu_re2_iter_init(const femu_re2_prog_t *prog, femu_slice_t text,
                                   size_t start_byte, femu_re2_iter_t **out) {
   if (!out || !prog || prog->num_groups > FEMU_RE2_MAX_GROUPS || start_byte > text.len ||
       (text.len && !text.ptr)) return FEMU_RE2_ERR_SYNTAX;
   *out = NULL;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_test_fail_iter_alloc) return FEMU_RE2_ERR_OOM;
+#endif
   femu_re2_iter_t *it = calloc(1, sizeof(*it));
   if (!it) return FEMU_RE2_ERR_OOM;
   it->prog = prog;
@@ -2425,19 +2433,30 @@ femu_re2_err_t femu_re2_iter_next(femu_re2_iter_t *it, femu_slice_t *groups, boo
   if (!filter_prepare(&it->filter, it->prog, it->cps, it->len)) return FEMU_RE2_ERR_OOM;
   int32_t caps[FEMU_RE2_MAX_CAPTURE_SLOTS];
   size_t end;
-  *found = run_pikevm(it->prog, &it->sc, it->cps, it->len, it->pos, false, &it->filter,
-                      true, &end, caps, 2U * (it->prog->num_groups + 1U));
-  if (!*found) {
-    it->pos = it->len + 1U;
-    return FEMU_RE2_OK;
+  while (it->pos <= it->len) {
+    *found = run_pikevm(it->prog, &it->sc, it->cps, it->len, it->pos, false, &it->filter,
+                        true, &end, caps, 2U * (it->prog->num_groups + 1U));
+    if (!*found) {
+      it->pos = it->len + 1U;
+      return FEMU_RE2_OK;
+    }
+    /* Only a nonempty match leaves pos at the previous endpoint. */
+    bool empty = end == (size_t)caps[0];
+    bool overlap = it->after_nonempty && end == it->pos;
+    it->after_nonempty = !empty;
+    it->pos = end + empty;
+    if (!overlap) break;
+    *found = false;
   }
-  it->pos = end + (end == (size_t)caps[0]);
+  if (!*found) return FEMU_RE2_OK;
   for (uint32_t k = 0; k <= it->prog->num_groups; ++k) {
     int32_t lo = caps[2*k], hi = caps[2*k+1];
     size_t limit = k ? (size_t)hi : end;
     groups[k] = (femu_slice_t){0};
-    if (lo >= 0 && limit >= (size_t)lo && limit <= it->len && it->text.ptr)
-      groups[k] = femu_slice_from_bytes(it->text.ptr + it->offs[lo], it->offs[limit] - it->offs[lo]);
+    /* An empty text may have no storage; its empty match still needs a non-null slice. */
+    const uint8_t *base = it->text.ptr ? it->text.ptr : (const uint8_t *)"";
+    if (lo >= 0 && limit >= (size_t)lo && limit <= it->len)
+      groups[k] = femu_slice_from_bytes(base + it->offs[lo], it->offs[limit] - it->offs[lo]);
   }
   return FEMU_RE2_OK;
 }
