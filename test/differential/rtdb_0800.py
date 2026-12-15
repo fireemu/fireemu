@@ -1,4 +1,4 @@
-"""Compare RTDB import, refusal order and body transport with fireemu 0.79.4."""
+"""Compare RTDB import, refusal order and body transport with fireemu 0.80.0."""
 import csv
 import http.client
 import json
@@ -48,13 +48,15 @@ def exercise(address, profile):
 
     for ns in imports:
         yield send("GET", "/.json?ns="+ns)
-    with open("verification/pict/ref0794.tsv") as table:
+    with open("verification/pict/ref0800.tsv") as table:
         for row in csv.DictReader(table, delimiter="\t"):
             if row["Profile"] == profile:
                 assert send("PUT", ROWS, '{"old":1}')[0] == 200
                 yield send(row["Method"], ROWS, bodies[row["Body"]])
                 if row["Method"] == "PUT" or row["Body"] not in ("duplicate", "wide"):
                     yield send("GET", ROWS)
+    for size in (767, 768):
+        yield send("PUT", f"/.json?ns={PROJECT}", json.dumps({"k" * size: 1}))
     for headers in ({}, OWNER):
         yield send("PUT", SETTINGS, '{"rules":', headers)
     yield send("PUT", SETTINGS, '{"rules":{".read":true}}')

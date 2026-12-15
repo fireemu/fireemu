@@ -1434,7 +1434,8 @@ static Error sample_type_error(const Env *env, const Json *value, const char *ex
     if (get(value, kinds[i].key)) { actual = kinds[i].name; break; }
   char *message = femu_arena_alloc(env->arena, 128);
   if (!message) return OOM;
-  snprintf(message, 128, "Expected %s, but was %s.", expected, actual);
+  if (expected) snprintf(message, 128, "Expected %s, but was %s.", expected, actual);
+  else snprintf(message, 128, "Expected value to be numeric for size, but received %s instead.", actual);
   return invalid(env, message);
 }
 
@@ -1451,7 +1452,7 @@ static Error sample(const Env *env, const Json *args, Row *rows, size_t *n, size
   bool documents = is(mode, "documents");
   if (!documents && !is(mode, "percent")) return invalid_suffix(env, "Unsupported Sample Mode: ", mode);
   if (!get(arg, "integerValue") && (documents || !get(arg, "doubleValue")))
-    return sample_type_error(env, arg, documents ? "size to be INTEGER_VALUE" : "size to be DOUBLE_VALUE");
+    return sample_type_error(env, arg, documents ? "size to be INTEGER_VALUE" : NULL);
   Value size;
   TRY(literal(env, arg, &size));
   if (documents) {

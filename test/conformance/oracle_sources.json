@@ -1,6 +1,6 @@
 {
-  "revision": "b36fa01dd",
-  "version": "0.79.4",
+  "revision": "4e31c2c7f",
+  "version": "0.80.0",
   "sources": {
     "fireemu/src/hosting/production.rs": {
       "oracle": "hosting_range.rs",
@@ -29,8 +29,8 @@
     },
     "fireemu-core-rules/src/regex.rs": {
       "oracle": "core_regex.rs",
-      "lines": "1-2167",
-      "sha256": "2f187ac579edafcb7ce2c807600c143f9aaba357d5eff7e9d8380362d1b328f7"
+      "lines": "1-1733",
+      "sha256": "92846b87e1f8510138ad538ea9139a9f758c4b36a2a894a5d47e8a8e6206b066"
     },
     "fireemu-core-rules/src/value.rs": {
       "oracle": "core_regex_piece.rs",
@@ -49,7 +49,7 @@
     },
     "fireemu-adapter-http/src/storage.rs": {
       "oracle": "core_disposition.rs",
-      "lines": "1832-1835,1848-1860,4914-4919,4928-4936",
+      "lines": "1832-1835,1848-1860,4936-4941,4950-4958",
       "sha256": "818c598a8888e5f74be754fb124be4351ff2f9e93870f101878abc03318b291b"
     },
     "fireemu-core-firestore/src/pipeline_exec/scalar.rs": {
@@ -59,17 +59,17 @@
     },
     "fireemu-adapter-http/src/identity_toolkit.rs": {
       "oracle": "urls.rs",
-      "lines": "15369-15370,16121-16135",
+      "lines": "15555-15556,16307-16321",
       "sha256": "748d47ff1e36372cc5d97c8caf14c19f2a92367eb59b9c1fef0bbd6764053bd6"
     },
     "fireemu-adapter-http/src/storage_signature.rs": {
       "oracle": "urls.rs",
-      "lines": "329-340",
+      "lines": "353-364",
       "sha256": "4e7f39215c2329d3da4bf385b7644bbbbbdc52244c694a15be8364f0fa1cc422"
     },
     "fireemu-core-session/src/host_guard.rs": {
       "oracle": "urls.rs",
-      "lines": "50-50,302-328",
+      "lines": "50-50,335-361",
       "sha256": "02f049dcf1e47ea20046759e3047792b10da928d38101f1942baad2ec8a84557"
     },
     "fireemu-adapter-pubsub/src/convert.rs": {
@@ -121,8 +121,8 @@
       "sha256": "4512d80901383a12cd61b22b4c7a98ba696f26be13f9c40d46c275c1172243bf"
     },
     "core_regex.rs": {
-      "lines": "1-2170",
-      "sha256": "5a9c377975a759c901a5bd6678186cbdc7c324dc5968f62e4f7487e3c33a5b52"
+      "lines": "1-1735",
+      "sha256": "d63b69d7fb92490190b7465e803a39ad387519a5ee75ff49d406b95466b367ba"
     },
     "core_regex_piece.rs": {
       "lines": "1-30",
@@ -154,8 +154,8 @@
     }
   },
   "data": {
-    "review_revision": "b36fa01dd",
-    "reference_sha256": "33f1660eac9677518a62282701053d8dc4003e82648245f85212b12ee0dcc935",
+    "review_revision": "4e31c2c7f",
+    "reference_sha256": "f992d984f7e124f09978b6fb454217456e7091d1e3f0bfcf9a1dbbaffc643e8d",
     "files": {
       "test/data/firestore/fs-rules-main.rules": {
         "sha256": "b4ee29537b69d7a97178fe15083771dd2f66cddede3cc81af7bbd396e318c9c2"
@@ -297,7 +297,7 @@
         "sha256": "275b43e31a5e4e9cc5d76981d2f23e6943c04210a8092f1027cbe02479f52f7f"
       },
       "test/data/rtdb/rest-reference.trace": {
-        "sha256": "8c546ea02860690fc3c23b031a68b4bc7c46eca7b6ba3776cd2f27fe37a227ed"
+        "sha256": "65c78fd0316211879a53dc45fab7e7c1e305b85e7cc435056180fef313a56714"
       },
       "test/data/rtdb/rules-eval-records.tsv": {
         "sha256": "81ce67ced6a16390130fd3c7bf21f222f09dc878a5677ca93c5736291d6f59c8"

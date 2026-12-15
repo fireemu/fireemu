@@ -8,6 +8,7 @@
  * strict profile refuses a credential that names no one instead of treating it as anonymous. A namespace is chosen by its validated name alone and every read and
  * write goes to that namespace's own tree. */
 
+#include "femu_rtdb_root.h"
 #include "femu_rtdb_rest.h"
 
 #include <stdio.h>
@@ -1370,6 +1371,16 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     return;
   }
   if (refuse_write(call, may_write(call, &call->path, value))) return;
+  /* Only direct keys of an HTTP root PUT count the leading slash. Imports and URL keys retain the full limit. */
+  if (femu_rtdb_path_is_root(&call->path) && value->kind == FEMU_RTDB_JSON_OBJECT) {
+    for (size_t i = 0; i < value->count; ++i) {
+      const femu_rtdb_member_t *member = &value->members[i];
+      if (member->key_len != 0U && member->key[0] != '.' && !femu_rtdb_root_key_fits(member->key_len, call->db->options.core.limits.max_path_bytes)) {
+        answer_error(call->response, 400U, PARSE_ERROR);
+        return;
+      }
+    }
+  }
   femu_rtdb_tree_t written;
   if (!femu_rtdb_tree_init(&written, &call->db->options.core.limits)) {
     answer_out_of_memory(call->response);

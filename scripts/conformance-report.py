@@ -428,7 +428,7 @@ def parse_diff_pipeline_refusals(text: str):
     return len(rows), diffs, 0, "emulator + strict profiles"
 
 
-def parse_diff_rtdb_0794(text: str):
+def parse_diff_rtdb_0800(text: str):
     matches = re.findall(r"^(strict|emulator):\s+(\d+)\s+RTDB comparisons,\s+(\d+)\s+differences", text, re.M)
     if not matches:
         return None, None, None, ""
@@ -583,7 +583,7 @@ PARSERS = {
     "cases_differences": parse_cases_differences,
     "conformance_h2frames": parse_conformance_h2frames,
     "diff_pipeline_refusals": parse_diff_pipeline_refusals,
-    "diff_rtdb_0794": parse_diff_rtdb_0794,
+    "diff_rtdb_0800": parse_diff_rtdb_0800,
     "diff_google_json": parse_diff_google_json,
     "diff_test_firestore_pipeline": parse_diff_test_firestore_pipeline,
     "diff_test_firestore_rest_h2c": parse_diff_test_firestore_rest_h2c,

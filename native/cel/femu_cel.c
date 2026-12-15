@@ -1983,7 +1983,29 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs, femu_cel_r
     if (verdict == FEMU_CEL_ERR_RECURSION) {
       report_text(report, "%.*s", femu_slice_from_cstr("Recursive call is not allowed."));
     } else {
-      report_text(report, "Maximum allowed call depth of 20 is reached for [%.*s]", rs->fns[subject].name);
+      /* Follow the first deepest edge in declaration order through the caller of the forbidden call. */
+      uint8_t stack[sizeof report->message];
+      size_t used = 0;
+      for (uint32_t step = 0; step <= FEMU_CEL_MAX_CALL_DEPTH; ++step) {
+        femu_slice_t name = rs->fns[subject].name;
+        if (name.len > sizeof stack - used) break;
+        memcpy(stack + used, name.ptr, name.len);
+        used += name.len;
+        if (step == FEMU_CEL_MAX_CALL_DEPTH) {
+          report_text(report, "Maximum allowed call depth of 20 is reached for [%.*s] call stack.",
+                      femu_slice_from_bytes(stack, used));
+          break;
+        }
+        if (sizeof stack - used < 2U) break;
+        stack[used++] = '-';
+        stack[used++] = '>';
+        for (uint32_t next = 0; next < n; ++next) {
+          if (adj[(size_t)subject * n + next] && memo[next] + 1U == memo[subject]) {
+            subject = next;
+            break;
+          }
+        }
+      }
     }
   }
   free(adj);

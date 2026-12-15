@@ -215,6 +215,7 @@ typedef struct {
   /* A unary call, or the head message of a `Write` stream, held while its write waits for another
    * transaction's locks (see `femu_conn_t`). */
   bool paused_tx_lock;
+  uint64_t pending_rest_tx;
   uint64_t tx_wait_owner;
   uint64_t tx_wait_deadline_ms;
   femu_i128_t tx_wait_virtual_start; /* the virtual clock when the wait began (the strict profile counts it too) */
@@ -238,6 +239,7 @@ typedef struct {
    * it is not consumed, and is dispatched again after a release or a poll until its wait ends at
    * `tx_wait_deadline_ms` (monotonic). `tx_wait_owner` names its wait record in the services. */
   bool paused_tx_lock;
+  uint64_t pending_rest_tx;
   uint64_t tx_wait_owner;
   uint64_t tx_wait_deadline_ms;
   femu_i128_t tx_wait_virtual_start; /* the virtual clock when the wait began (the strict profile counts it too) */

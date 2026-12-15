@@ -1264,7 +1264,7 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
   CHECK(strcmp(mauth_import_one(m, b), "") == 0);
   mauth_fill(a, 'v', 993U);
   snprintf(b, sizeof(b), "\"localId\":\"c2\",\"customAttributes\":\"{\\\"k\\\":\\\"%s\\\"}\"", a);
-  CHECK(strcmp(mauth_import_one(m, b), "limit exceeded: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: 1001 exceeds maximum 1000 (InclusiveMaximum, BoundaryConformance)") == 0);
+  CHECK(strcmp(mauth_import_one(m, b), "CLAIMS_TOO_LARGE") == 0);
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"c3\",\"customAttributes\":\"{\\\"a\\\":1,\\\"sub\\\":\\\"x\\\"}\""),
                "FORBIDDEN_CLAIM : sub") == 0);
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"c4\",\"customAttributes\":\"{\\\"iss\\\":1}\""), "FORBIDDEN_CLAIM : iss") == 0);

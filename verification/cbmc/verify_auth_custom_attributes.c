@@ -45,7 +45,7 @@ void proof_auth_custom_attributes(void) {
   femu_arena_t arena;
   femu_auth_attributes_diag_t diag = femu_auth_parse_custom_attributes(femu_slice_from_bytes(data, len), &arena, &claims);
   assert((diag.kind == FEMU_ATTRIBUTES_OBJECT) == (primary == FEMU_JSON_OK && object));
-  assert(retried == (primary != FEMU_JSON_ERR_OOM && diag.kind != FEMU_ATTRIBUTES_OBJECT));
+  assert(retried == (primary == FEMU_JSON_OK && !object));
   assert((diag.kind == FEMU_ATTRIBUTES_NONOBJECT) == (retried && detail == FEMU_JSON_OK));
   assert((diag.kind == FEMU_ATTRIBUTES_OOM) == (primary == FEMU_JSON_ERR_OOM || (retried && detail == FEMU_JSON_ERR_OOM)));
   if (diag.kind == FEMU_ATTRIBUTES_COLON) {
@@ -56,4 +56,14 @@ void proof_auth_custom_attributes(void) {
   }
   const char *message = femu_auth_render_custom_attributes(diag, &claims, &arena);
   assert((message == NULL) == (oom || diag.kind == FEMU_ATTRIBUTES_OOM || diag.kind == FEMU_ATTRIBUTES_OBJECT));
+}
+
+/* Each input byte contributes at most itself and a pair of quotes. */
+void proof_auth_quote_keys(void) {
+  uint8_t input[6], output[18];
+  size_t n = nondet_byte();
+  __CPROVER_assume(n <= sizeof input);
+  for (size_t i = 0; i < n; ++i) input[i] = nondet_byte();
+  size_t written = auth_quote_keys(femu_slice_from_bytes(input, n), output);
+  assert(written >= n && written <= 3U * n && (written - n) % 2U == 0U);
 }

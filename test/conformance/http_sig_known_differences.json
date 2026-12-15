@@ -1,24 +1,6 @@
 [
   {
     "difference": [
-      16,
-      "original",
-      "mismatch",
-      "valid"
-    ],
-    "reason": "Rust always uses UNSIGNED-PAYLOAD even when the payload hash is signed. The 63-digit field verifies as signed text but fails body validation."
-  },
-  {
-    "difference": [
-      16,
-      "reordered",
-      "mismatch",
-      "valid"
-    ],
-    "reason": "Rust always uses UNSIGNED-PAYLOAD even when the payload hash is signed. The 63-digit field verifies as signed text but fails body validation."
-  },
-  {
-    "difference": [
       28,
       "original",
       "canonical",
@@ -40,18 +22,6 @@
     "c": "incomplete",
     "rust": "refuse",
     "reason": "The head is not complete. httparse refuses an invalid prefix as soon as it sees it; the product judges the head once it has all of it (bounded by 32 KiB and the header read timeout). RFC 9112 leaves when to refuse to the recipient."
-  },
-  {
-    "http1": "host-missing",
-    "c": "refuse",
-    "rust": "accept",
-    "reason": "RFC 9112 section 3.2: a server MUST answer 400 to an HTTP/1.1 request without Host. hyper does not check and fireemu's Host guard admits a missing Host (Rust issue 2026-12-15-http1-framing-host-missing)."
-  },
-  {
-    "http1": "host-missing",
-    "c": "refuse",
-    "rust": "incomplete",
-    "reason": "RFC 9112 section 3.2 refuses the missing Host at the end of the head; hyper waits for the rest of the body first (same Rust issue as host-missing/accept)."
   },
   {
     "http1": "bare-lf",

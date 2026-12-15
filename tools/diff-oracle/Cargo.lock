@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "fireemu-adapter-database"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "bytes",
  "fireemu-adapter-support",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "fireemu-adapter-functions"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "bytes",
  "fireemu-adapter-grpc",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "fireemu-adapter-grpc"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "bytes",
  "fireemu-adapter-support",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "fireemu-adapter-support"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "bytes",
  "getrandom",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "fireemu-core-app-check"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "fireemu-core-auth",
  "fireemu-core-types",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "fireemu-core-auth"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "fireemu-core-limits",
  "fireemu-core-types",
@@ -320,21 +320,21 @@ dependencies = [
 
 [[package]]
 name = "fireemu-core-database"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "fireemu-core-rules",
 ]
 
 [[package]]
 name = "fireemu-core-events"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "fireemu-core-types",
 ]
 
 [[package]]
 name = "fireemu-core-firestore"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "fireemu-core-limits",
  "fireemu-core-types",
@@ -342,28 +342,28 @@ dependencies = [
 
 [[package]]
 name = "fireemu-core-functions"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "fireemu-core-types",
 ]
 
 [[package]]
 name = "fireemu-core-limits"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "fireemu-core-types",
 ]
 
 [[package]]
 name = "fireemu-core-pubsub"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "fireemu-core-types",
 ]
 
 [[package]]
 name = "fireemu-core-rules"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "fireemu-core-limits",
  "fireemu-core-types",
@@ -371,28 +371,28 @@ dependencies = [
 
 [[package]]
 name = "fireemu-core-session"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "fireemu-core-types",
 ]
 
 [[package]]
 name = "fireemu-core-storage"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "fireemu-core-types",
 ]
 
 [[package]]
 name = "fireemu-core-types"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "crc32c",
 ]
 
 [[package]]
 name = "fireemu-proto-firestore"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "prost",
  "prost-types",
@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "fireemu-proto-pubsub"
-version = "0.79.4"
+version = "0.80.0"
 dependencies = [
  "prost",
  "prost-types",

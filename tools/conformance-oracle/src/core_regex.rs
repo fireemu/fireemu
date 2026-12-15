@@ -1,5 +1,4 @@
-//! Copied without its tests from the Rust fireemu 0.79.3 reference, crates/fireemu-core-rules/src/regex.rs (the
-//! Rules regex engine), with `Piece` taken from `core_regex_piece.rs`. Do not edit; re-copy on a reference update.
+//! Rules engine from fireemu 4e31c2c7f with the local Piece import.
 #![allow(dead_code, clippy::all)]
 //! A small RE2-style regular expression engine for `string.matches()` / `string.replace()`.
 //!
@@ -11,12 +10,11 @@
 //! has no backreferences and no lookarounds, and neither does this: both are compile errors,
 //! which is what the official runtime reports for the same patterns.
 //!
-//! Matching is backtracking over chars with a step budget, so pathological patterns fail
-//! closed instead of hanging (`matches()` is a full match, as in the Rules language).
+//! A prioritized Thompson VM visits each instruction at most once per subject position
+//! in a search. Full matches only accept at the end of the subject.
 //! `replace()` expands `$0` / `$1` ... and `$$` in the replacement, as the official
 //! runtime does.
 
-use core::cell::{Cell, RefCell};
 use core::fmt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -84,7 +82,7 @@ pub(crate) fn escape_diagnostic_text(text: &str) -> String {
 /// Runtime failure while executing a compiled regular expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegexRuntimeError {
-    /// The matcher consumed more backtracking steps than its safety limit permits.
+    /// The matcher consumed more VM steps than its safety limit permits.
     StepBudgetExceeded {
         /// Steps observed when the limit was detected.
         current: u64,
@@ -140,12 +138,8 @@ pub struct RegexMatchDiagnostics {
     pub capture_slots_copied: u64,
 }
 
-/// Maximum backtracking steps per match attempt.
+/// Maximum VM steps per match attempt.
 const STEP_BUDGET: u64 = 200_000;
-
-/// Maximum simultaneously active matcher functions. This bounds native stack use even when
-/// a linear match consumes a long subject without exhausting the step budget.
-const DEPTH_BUDGET: u64 = 32;
 
 /// Maximum nested groups accepted while compiling a pattern.
 const PARSE_DEPTH_BUDGET: u64 = 8;
@@ -386,30 +380,11 @@ struct Flags {
 /// The span of each capturing group in the current match attempt, indexed 1-based.
 type Captures = Vec<Option<(usize, usize)>>;
 
-#[derive(Debug, Clone)]
-enum AtomicLeaf {
-    Char(char),
-    LoneUnit(u16),
-    Any,
-    Class {
-        negated: bool,
-        items: Vec<ClassItem>,
-    },
-    /// A leaf read under inline flags ([`Node::Flagged`]).
-    Flagged(Flags, Box<AtomicLeaf>),
-}
-
-#[derive(Debug, Clone)]
-struct NodeAnalysis {
-    deterministic: bool,
-    single_leaf: Option<AtomicLeaf>,
-}
-
 /// A compiled pattern.
 #[derive(Debug, Clone)]
 pub struct Regex {
     node: Arc<Node>,
-    analysis: Arc<HashMap<usize, NodeAnalysis>>,
+    program: Arc<Program>,
     groups: usize,
 }
 
@@ -842,84 +817,6 @@ impl Parser<'_> {
     }
 }
 
-fn node_key(node: &Node) -> usize {
-    std::ptr::from_ref(node).addr()
-}
-
-fn analyze_node(node: &Node, analyses: &mut HashMap<usize, NodeAnalysis>) -> NodeAnalysis {
-    let metadata = match node {
-        Node::Char(character) => NodeAnalysis {
-            deterministic: true,
-            single_leaf: Some(AtomicLeaf::Char(*character)),
-        },
-        Node::LoneUnit(unit) => NodeAnalysis {
-            deterministic: true,
-            single_leaf: Some(AtomicLeaf::LoneUnit(*unit)),
-        },
-        Node::Any => NodeAnalysis {
-            deterministic: true,
-            single_leaf: Some(AtomicLeaf::Any),
-        },
-        Node::Class { negated, items } => NodeAnalysis {
-            deterministic: true,
-            single_leaf: Some(AtomicLeaf::Class {
-                negated: *negated,
-                items: items.clone(),
-            }),
-        },
-        Node::Flagged(flags, leaf) => NodeAnalysis {
-            deterministic: true,
-            single_leaf: analyze_node(leaf, analyses)
-                .single_leaf
-                .map(|leaf| AtomicLeaf::Flagged(*flags, Box::new(leaf))),
-        },
-        Node::Start | Node::End | Node::Assert(_) => NodeAnalysis {
-            deterministic: true,
-            single_leaf: None,
-        },
-        Node::Group(index, inner) => {
-            let inner = analyze_node(inner, analyses);
-            NodeAnalysis {
-                deterministic: inner.deterministic,
-                single_leaf: index.is_none().then_some(inner.single_leaf).flatten(),
-            }
-        }
-        Node::Seq(items) => {
-            let children = items
-                .iter()
-                .map(|item| analyze_node(item, analyses))
-                .collect::<Vec<_>>();
-            NodeAnalysis {
-                deterministic: children.iter().all(|child| child.deterministic),
-                single_leaf: match children.as_slice() {
-                    [child] => child.single_leaf.clone(),
-                    _ => None,
-                },
-            }
-        }
-        Node::Alt(branches) => {
-            let children = branches
-                .iter()
-                .map(|branch| analyze_node(branch, analyses))
-                .collect::<Vec<_>>();
-            NodeAnalysis {
-                deterministic: !children.is_empty()
-                    && children.iter().all(|child| child.single_leaf.is_some()),
-                single_leaf: None,
-            }
-        }
-        Node::Repeat { node, .. } => {
-            analyze_node(node, analyses);
-            NodeAnalysis {
-                deterministic: false,
-                single_leaf: None,
-            }
-        }
-    };
-    analyses.insert(node_key(node), metadata.clone());
-    metadata
-}
-
 impl Regex {
     /// Compiles a pattern.
     pub fn new(pattern: &str) -> Result<Self, RegexError> {
@@ -991,11 +888,10 @@ impl Regex {
         if p.pos < p.chars.len() {
             return Err(RegexError("unexpected )".into()));
         }
-        let mut analysis = HashMap::new();
-        analyze_node(&node, &mut analysis);
+        let program = Arc::new(Compiler::default().compile(&node)?);
         Ok(Self {
             node,
-            analysis: Arc::new(analysis),
+            program,
             groups: p.groups,
         })
     }
@@ -1030,38 +926,16 @@ impl Regex {
     }
 
     fn full_match_elements(&self, chars: &[u32]) -> RegexMatchDiagnostics {
-        let steps = Cell::new(0);
-        let depth = Cell::new(0);
-        let peak_depth = Cell::new(0);
-        let attempted_branch_probes = Cell::new(0);
-        let charged_branch_probes = Cell::new(0);
-        let structure_nodes_visited = Cell::new(0);
-        let capture_slots_copied = Cell::new(0);
-        let caps = RefCell::new(if self.groups == 0 {
-            Vec::new()
-        } else {
-            vec![None; self.groups + 1]
-        });
-        let ctx = MatchContext {
-            chars,
-            steps: &steps,
-            depth: &depth,
-            peak_depth: &peak_depth,
-            attempted_branch_probes: &attempted_branch_probes,
-            charged_branch_probes: &charged_branch_probes,
-            capture_slots_copied: &capture_slots_copied,
-            caps: &caps,
-            analysis: &self.analysis,
-        };
-        let result = match_node(&self.node, &ctx, 0, &mut |end| Ok(end == chars.len()));
+        let mut vm = Vm::default();
+        let result = vm.run(self, chars, 0, Mode::Full).map(|hit| hit.is_some());
         RegexMatchDiagnostics {
             result,
-            charged_steps: steps.get(),
-            maximum_depth: peak_depth.get(),
-            attempted_branch_probes: attempted_branch_probes.get(),
-            charged_branch_probes: charged_branch_probes.get(),
-            structure_nodes_visited: structure_nodes_visited.get(),
-            capture_slots_copied: capture_slots_copied.get(),
+            charged_steps: vm.steps,
+            maximum_depth: 1,
+            attempted_branch_probes: vm.probes,
+            charged_branch_probes: vm.probes,
+            structure_nodes_visited: 0,
+            capture_slots_copied: vm.copies,
         }
     }
 
@@ -1090,55 +964,18 @@ impl Regex {
         let chars: Vec<u32> = subject.iter().copied().map(element_of_piece).collect();
         let mut out: Vec<Piece> = Vec::new();
         let mut i = 0;
-        let steps = Cell::new(0);
-        let depth = Cell::new(0);
-        let peak_depth = Cell::new(0);
-        let attempted_branch_probes = Cell::new(0);
-        let charged_branch_probes = Cell::new(0);
-        let capture_slots_copied = Cell::new(0);
-        while i <= chars.len() {
-            let caps = RefCell::new(if self.groups == 0 {
-                Vec::new()
-            } else {
-                vec![None; self.groups + 1]
-            });
-            let ctx = MatchContext {
-                chars: &chars,
-                steps: &steps,
-                depth: &depth,
-                peak_depth: &peak_depth,
-                attempted_branch_probes: &attempted_branch_probes,
-                charged_branch_probes: &charged_branch_probes,
-                capture_slots_copied: &capture_slots_copied,
-                caps: &caps,
-                analysis: &self.analysis,
-            };
-            let mut best: Option<(usize, Captures)> = None;
-            let found = match_node(&self.node, &ctx, i, &mut |end| {
-                best = Some((end, clone_current_captures(&ctx)));
-                Ok(true)
-            })?;
-            match (found, best) {
-                (true, Some((end, groups))) if end > i => {
-                    out.extend(expand(replacement, subject, i, end, &groups));
-                    i = end;
-                }
-                (true, Some((end, groups))) => {
-                    // Empty match: emit the replacement and advance one char.
-                    out.extend(expand(replacement, subject, i, end, &groups));
-                    if i < subject.len() {
-                        out.push(subject[i]);
-                    }
-                    i += 1;
-                }
-                _ => {
-                    if i < subject.len() {
-                        out.push(subject[i]);
-                    }
-                    i += 1;
-                }
+        let mut vm = Vm::default();
+        while let Some(hit) = vm.run(self, &chars, i, Mode::Search)? {
+            out.extend_from_slice(&subject[i..hit.start]);
+            out.extend(expand(replacement, subject, hit.start, hit.end, &hit.caps));
+            i = hit.end;
+            if hit.start == hit.end {
+                let Some(&piece) = subject.get(i) else { break };
+                out.push(piece);
+                i += 1;
             }
         }
+        out.extend_from_slice(&subject[i..]);
         Ok(out)
     }
 
@@ -1156,15 +993,23 @@ impl Regex {
         subject: &[Piece],
     ) -> Result<Vec<SplitPart>, RegexRuntimeError> {
         let mut elements: Vec<u32> = subject.iter().copied().map(element_of_piece).collect();
-        let counters = MatchCounters::default();
+        let mut vm = Vm::default();
         let mut parts: Vec<SplitPart> = Vec::new();
         let mut last = SplitPosition::at(0);
         let mut at = SplitPosition::at(0);
         while at.index <= subject.len() {
-            let found = self.match_end_at(subject, &mut elements, at, &counters)?;
-            let Some(end) = found else {
-                at = SplitPosition::at(at.index + 1);
-                continue;
+            let end = if at.mid {
+                let Some(end) = self.match_end_at(subject, &mut elements, at, &mut vm)? else {
+                    at = SplitPosition::at(at.index + 1);
+                    continue;
+                };
+                end
+            } else {
+                let Some(hit) = vm.run(self, &elements, at.index, Mode::Search)? else {
+                    break;
+                };
+                at = SplitPosition::at(hit.start);
+                SplitPosition::at(hit.end)
             };
             parts.push(SplitPart::between(subject, last, at));
             last = end;
@@ -1200,13 +1045,8 @@ impl Regex {
         subject: &[Piece],
         elements: &mut [u32],
         at: SplitPosition,
-        counters: &MatchCounters,
+        vm: &mut Vm,
     ) -> Result<Option<SplitPosition>, RegexRuntimeError> {
-        if !at.mid {
-            return Ok(self
-                .first_match_end(elements, at.index, counters)?
-                .map(SplitPosition::at));
-        }
         let Some(Piece::Char(pair)) = subject.get(at.index).copied() else {
             unreachable!("only a supplementary character has a middle")
         };
@@ -1218,7 +1058,7 @@ impl Regex {
             shifted.push(element_of_piece(Piece::Lone(low)));
             shifted.extend_from_slice(&elements[1..]);
             return Ok(self
-                .first_match_end(&shifted, 1, counters)?
+                .first_match_end(&shifted, 1, vm)?
                 .map(|end| SplitPosition::from_shifted_middle(0, end - 1)));
         }
         // The high half stands in for the element before, which only an assertion (`\b`,
@@ -1227,7 +1067,7 @@ impl Regex {
         let whole = elements[at.index];
         elements[at.index - 1] = element_of_piece(Piece::Lone(high));
         elements[at.index] = element_of_piece(Piece::Lone(low));
-        let found = self.first_match_end(elements, at.index, counters);
+        let found = self.first_match_end(elements, at.index, vm);
         elements[at.index - 1] = before;
         elements[at.index] = whole;
         Ok(found?.map(|end| SplitPosition::from_shifted_middle(at.index, end - at.index)))
@@ -1238,30 +1078,9 @@ impl Regex {
         &self,
         elements: &[u32],
         start: usize,
-        counters: &MatchCounters,
+        vm: &mut Vm,
     ) -> Result<Option<usize>, RegexRuntimeError> {
-        let caps = RefCell::new(if self.groups == 0 {
-            Vec::new()
-        } else {
-            vec![None; self.groups + 1]
-        });
-        let ctx = MatchContext {
-            chars: elements,
-            steps: &counters.steps,
-            depth: &counters.depth,
-            peak_depth: &counters.peak_depth,
-            attempted_branch_probes: &counters.attempted_branch_probes,
-            charged_branch_probes: &counters.charged_branch_probes,
-            capture_slots_copied: &counters.capture_slots_copied,
-            caps: &caps,
-            analysis: &self.analysis,
-        };
-        let mut first = None;
-        match_node(&self.node, &ctx, start, &mut |end| {
-            first = Some(end);
-            Ok(true)
-        })?;
-        Ok(first)
+        Ok(vm.run(self, elements, start, Mode::At)?.map(|hit| hit.end))
     }
 }
 
@@ -1285,17 +1104,6 @@ impl SplitPart {
             cut: from.mid || to.mid,
         }
     }
-}
-
-/// The work counters one `split()` shares across its match attempts.
-#[derive(Default)]
-struct MatchCounters {
-    steps: Cell<u64>,
-    depth: Cell<u64>,
-    peak_depth: Cell<u64>,
-    attempted_branch_probes: Cell<u64>,
-    charged_branch_probes: Cell<u64>,
-    capture_slots_copied: Cell<u64>,
 }
 
 /// A position in a split subject: before piece `index`, or (`mid`) between the two halves of
@@ -1355,12 +1163,12 @@ fn pieces_between(subject: &[Piece], from: SplitPosition, to: SplitPosition) -> 
 }
 
 /// Whether a zero-width node holds at `pos`.
-fn assertion_holds(node: &Node, ctx: &MatchContext<'_>, pos: usize) -> bool {
+fn assertion_holds(node: &Node, chars: &[u32], pos: usize) -> bool {
     let before = pos
         .checked_sub(1)
-        .and_then(|index| ctx.chars.get(index))
+        .and_then(|index| chars.get(index))
         .copied();
-    let after = ctx.chars.get(pos).copied();
+    let after = chars.get(pos).copied();
     let newline = u32::from('\n');
     let word = |element: Option<u32>| {
         element
@@ -1564,84 +1372,287 @@ fn expand(
     out
 }
 
-/// Everything one match attempt needs: the subject, the step budget and the capture slots.
-struct MatchContext<'a> {
-    chars: &'a [u32],
-    steps: &'a Cell<u64>,
-    depth: &'a Cell<u64>,
-    peak_depth: &'a Cell<u64>,
-    attempted_branch_probes: &'a Cell<u64>,
-    charged_branch_probes: &'a Cell<u64>,
-    capture_slots_copied: &'a Cell<u64>,
-    caps: &'a RefCell<Captures>,
-    analysis: &'a HashMap<usize, NodeAnalysis>,
+#[derive(Debug)]
+enum Inst {
+    Accept,
+    Test(Arc<Node>, usize),
+    Save(usize, bool, usize),
+    Split(usize, usize),
 }
 
-type MatchResult = Result<bool, RegexRuntimeError>;
+#[derive(Debug, Default)]
+struct Program {
+    code: Vec<Inst>,
+    entry: usize,
+}
 
-struct MatchDepthGuard<'a>(&'a Cell<u64>);
+#[derive(Default)]
+struct Compiler {
+    program: Program,
+    leaves: HashMap<usize, Arc<Node>>,
+    visits: usize,
+}
 
-impl Drop for MatchDepthGuard<'_> {
-    fn drop(&mut self) {
-        self.0.set(self.0.get().saturating_sub(1));
+impl Compiler {
+    fn emit(&mut self, inst: Inst) -> Result<usize, RegexError> {
+        let pc = self.program.code.len();
+        if pc >= 262_144 {
+            return Err(RegexError(PATTERN_TOO_LONG.into()));
+        }
+        self.program.code.push(inst);
+        Ok(pc)
+    }
+
+    fn compile(mut self, root: &Node) -> Result<Program, RegexError> {
+        let accept = self.emit(Inst::Accept)?;
+        self.program.entry = self.build(root, accept)?;
+        Ok(self.program)
+    }
+
+    // Compile backwards so that each fragment knows its continuation.
+    fn build(&mut self, node: &Node, next: usize) -> Result<usize, RegexError> {
+        self.visits += 1;
+        // Even a repeated empty sequence can expand exponentially without emitting code.
+        if self.visits > 200_000 {
+            return Err(RegexError(PATTERN_TOO_LONG.into()));
+        }
+        let mut entry = next;
+        match node {
+            Node::Seq(items) => {
+                for item in items.iter().rev() {
+                    entry = self.build(item, entry)?;
+                }
+            }
+            Node::Group(None, inner) => return self.build(inner, next),
+            Node::Group(Some(i), inner) => {
+                let close = self.emit(Inst::Save(*i, false, next))?;
+                let body = self.build(inner, close)?;
+                entry = self.emit(Inst::Save(*i, true, body))?;
+            }
+            Node::Alt(items)
+                if !items.iter().all(|n| {
+                    matches!(
+                        n,
+                        Node::Char(_)
+                            | Node::Any
+                            | Node::Class { .. }
+                            | Node::Flagged(..)
+                            | Node::LoneUnit(_)
+                    )
+                }) =>
+            {
+                for (i, item) in items.iter().rev().enumerate() {
+                    let branch = self.build(item, next)?;
+                    entry = if i == 0 {
+                        branch
+                    } else {
+                        self.emit(Inst::Split(branch, entry))?
+                    };
+                }
+            }
+            Node::Repeat {
+                node,
+                min,
+                max,
+                greedy,
+            } => {
+                let choice = |body| {
+                    if *greedy {
+                        Inst::Split(body, next)
+                    } else {
+                        Inst::Split(next, body)
+                    }
+                };
+                let mut required = *min;
+                if let Some(limit) = max {
+                    for _ in *min..*limit {
+                        let body = self.build(node, entry)?;
+                        entry = self.emit(choice(body))?;
+                    }
+                } else {
+                    // Compile star as optional plus. A nullable body must reach the
+                    // loop exit before a lower-priority consuming alternative.
+                    let back = self.emit(Inst::Accept)?;
+                    let body = self.build(node, back)?;
+                    self.program.code[back] = choice(body);
+                    entry = if required == 0 {
+                        self.emit(choice(body))?
+                    } else {
+                        required -= 1;
+                        body
+                    };
+                }
+                for _ in 0..required {
+                    entry = self.build(node, entry)?;
+                }
+            }
+            _ => {
+                let leaf = self
+                    .leaves
+                    .entry(std::ptr::from_ref(node).addr())
+                    .or_insert_with(|| Arc::new(node.clone()))
+                    .clone();
+                entry = self.emit(Inst::Test(leaf, next))?;
+            }
+        }
+        Ok(entry)
     }
 }
 
-fn enter_match<'a>(ctx: &MatchContext<'a>) -> Result<MatchDepthGuard<'a>, RegexRuntimeError> {
-    let current = ctx.depth.get().saturating_add(1);
-    ctx.peak_depth.set(ctx.peak_depth.get().max(current));
-    if current > DEPTH_BUDGET {
-        return Err(RegexRuntimeError::DepthBudgetExceeded {
-            current,
-            maximum: DEPTH_BUDGET,
-        });
+struct Thread {
+    pc: usize,
+    start: usize,
+    caps: Captures,
+}
+
+struct Hit {
+    start: usize,
+    end: usize,
+    caps: Captures,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Full,
+    Search,
+    At,
+}
+
+#[derive(Default)]
+struct Vm {
+    steps: u64,
+    probes: u64,
+    copies: u64,
+    seen: Vec<usize>,
+    generation: usize,
+}
+
+impl Vm {
+    fn charge(&mut self, amount: u64) -> Result<(), RegexRuntimeError> {
+        self.steps += amount;
+        if self.steps > STEP_BUDGET {
+            return Err(RegexRuntimeError::StepBudgetExceeded {
+                current: self.steps,
+                maximum: STEP_BUDGET,
+            });
+        }
+        Ok(())
     }
-    ctx.depth.set(current);
-    Ok(MatchDepthGuard(ctx.depth))
-}
 
-fn charge_step(ctx: &MatchContext<'_>) -> Result<(), RegexRuntimeError> {
-    charge_steps(ctx, 1)
-}
-
-fn charge_steps(ctx: &MatchContext<'_>, amount: u64) -> Result<(), RegexRuntimeError> {
-    let current = ctx.steps.get().saturating_add(amount);
-    ctx.steps.set(current);
-    if current > STEP_BUDGET {
-        return Err(RegexRuntimeError::StepBudgetExceeded {
-            current,
-            maximum: STEP_BUDGET,
-        });
+    fn test(
+        &mut self,
+        node: &Node,
+        chars: &[u32],
+        pos: usize,
+    ) -> Result<Option<usize>, RegexRuntimeError> {
+        if matches!(node, Node::Start | Node::End | Node::Assert(_)) {
+            return Ok(assertion_holds(node, chars, pos).then_some(pos));
+        }
+        let Some(&actual) = chars.get(pos) else {
+            return Ok(None);
+        };
+        // Single-element alternatives all have the same successor and no captures.
+        if let Node::Alt(items) = node {
+            for item in items {
+                self.charge(1)?;
+                self.probes += 1;
+                if leaf_node_matches(item, actual, Flags::default()) {
+                    return Ok(Some(pos + 1));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(leaf_node_matches(node, actual, Flags::default()).then_some(pos + 1))
     }
-    Ok(())
-}
 
-fn capture_snapshot(ctx: &MatchContext<'_>) -> Result<Captures, RegexRuntimeError> {
-    let slots = u64::try_from(ctx.caps.borrow().len()).unwrap_or(u64::MAX);
-    charge_steps(ctx, slots)?;
-    Ok(clone_current_captures(ctx))
-}
-
-fn record_capture_copy(ctx: &MatchContext<'_>, slots: usize) {
-    let slots = u64::try_from(slots).unwrap_or(u64::MAX);
-    ctx.capture_slots_copied
-        .set(ctx.capture_slots_copied.get().saturating_add(slots));
-}
-
-fn clone_current_captures(ctx: &MatchContext<'_>) -> Captures {
-    let captures = ctx.caps.borrow();
-    record_capture_copy(ctx, captures.len());
-    captures.clone()
-}
-
-fn clone_captures(ctx: &MatchContext<'_>, captures: &Captures) -> Captures {
-    record_capture_copy(ctx, captures.len());
-    captures.clone()
-}
-
-fn restore_captures(ctx: &MatchContext<'_>, captures: &Captures) {
-    record_capture_copy(ctx, captures.len());
-    ctx.caps.borrow_mut().clone_from(captures);
+    fn run(
+        &mut self,
+        re: &Regex,
+        chars: &[u32],
+        start: usize,
+        mode: Mode,
+    ) -> Result<Option<Hit>, RegexRuntimeError> {
+        let program = &re.program;
+        self.seen.resize(program.code.len(), 0);
+        let mut current = Vec::new();
+        let mut next = Vec::new();
+        let mut best = None;
+        for pos in start..=chars.len() {
+            self.generation += 1;
+            // Earlier starts precede fresh starts. Reverse once for depth-first
+            // epsilon expansion, pushing the lower-priority branch first.
+            if best.is_none() && (pos == start || mode == Mode::Search) {
+                current.push(Thread {
+                    pc: program.entry,
+                    start: pos,
+                    caps: if re.groups == 0 {
+                        Vec::new()
+                    } else {
+                        vec![None; re.groups + 1]
+                    },
+                });
+            }
+            current.reverse();
+            while let Some(mut t) = current.pop() {
+                if self.seen[t.pc] == self.generation {
+                    continue;
+                }
+                self.seen[t.pc] = self.generation;
+                self.charge(1)?;
+                match &program.code[t.pc] {
+                    Inst::Accept => {
+                        if mode != Mode::Full || pos == chars.len() {
+                            best = Some(Hit {
+                                start: t.start,
+                                end: pos,
+                                caps: t.caps,
+                            });
+                            // Only higher-priority consuming threads may supersede this hit.
+                            current.clear();
+                            break;
+                        }
+                    }
+                    Inst::Split(first, second) => {
+                        let slots = t.caps.len() as u64;
+                        self.charge(slots)?;
+                        self.copies += slots;
+                        current.push(Thread {
+                            pc: *second,
+                            start: t.start,
+                            caps: t.caps.clone(),
+                        });
+                        t.pc = *first;
+                        current.push(t);
+                    }
+                    Inst::Save(i, open, to) => {
+                        let from = if *open {
+                            pos
+                        } else {
+                            t.caps[*i].map_or(pos, |span| span.0)
+                        };
+                        t.caps[*i] = Some((from, pos));
+                        t.pc = *to;
+                        current.push(t);
+                    }
+                    Inst::Test(node, to) => {
+                        if let Some(end) = self.test(node, chars, pos)? {
+                            t.pc = *to;
+                            if end == pos {
+                                current.push(t);
+                            } else {
+                                next.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            if next.is_empty() && (best.is_some() || mode != Mode::Search) {
+                break;
+            }
+            std::mem::swap(&mut current, &mut next);
+        }
+        Ok(best)
+    }
 }
 
 fn class_matches(negated: bool, items: &[ClassItem], c: char, flags: Flags) -> bool {
@@ -1711,11 +1722,6 @@ fn element_in_class(actual: u32, negated: bool, items: &[ClassItem], flags: Flag
     }
 }
 
-fn atomic_end(node: &Node, ctx: &MatchContext<'_>, pos: usize) -> Option<usize> {
-    let actual = *ctx.chars.get(pos)?;
-    leaf_node_matches(node, actual, Flags::default()).then_some(pos + 1)
-}
-
 /// Whether a leaf node matches one subject element under `flags`; no other node does.
 fn leaf_node_matches(node: &Node, actual: u32, flags: Flags) -> bool {
     match node {
@@ -1726,445 +1732,4 @@ fn leaf_node_matches(node: &Node, actual: u32, flags: Flags) -> bool {
         Node::Flagged(flags, leaf) => leaf_node_matches(leaf, actual, *flags),
         _ => false,
     }
-}
-
-fn atomic_leaf_matches(leaf: &AtomicLeaf, ctx: &MatchContext<'_>, pos: usize) -> bool {
-    let Some(actual) = ctx.chars.get(pos).copied() else {
-        return false;
-    };
-    atomic_leaf_matches_element(leaf, actual, Flags::default())
-}
-
-fn atomic_leaf_matches_element(leaf: &AtomicLeaf, actual: u32, flags: Flags) -> bool {
-    match leaf {
-        AtomicLeaf::Char(expected) => element_is_char(actual, *expected, flags),
-        AtomicLeaf::LoneUnit(expected) => element_is_lone_unit(actual, *expected),
-        AtomicLeaf::Any => element_is_any(actual, flags),
-        AtomicLeaf::Class { negated, items } => element_in_class(actual, *negated, items, flags),
-        AtomicLeaf::Flagged(flags, leaf) => atomic_leaf_matches_element(leaf, actual, *flags),
-    }
-}
-
-fn is_precomputed_deterministic(node: &Node, ctx: &MatchContext<'_>) -> bool {
-    ctx.analysis
-        .get(&node_key(node))
-        .is_some_and(|analysis| analysis.deterministic)
-}
-
-enum DeterministicTask<'a> {
-    Match(&'a Node),
-    CloseGroup { index: usize, start: usize },
-}
-
-fn deterministic_end(
-    node: &Node,
-    ctx: &MatchContext<'_>,
-    pos: usize,
-) -> Result<Option<usize>, RegexRuntimeError> {
-    let original_captures = clone_current_captures(ctx);
-    let mut end = pos;
-    let mut pending = vec![DeterministicTask::Match(node)];
-    while let Some(task) = pending.pop() {
-        match task {
-            DeterministicTask::Match(node) => {
-                charge_step(ctx)?;
-                match node {
-                    Node::Char(_)
-                    | Node::LoneUnit(_)
-                    | Node::Any
-                    | Node::Class { .. }
-                    | Node::Flagged(..) => {
-                        let Some(next) = atomic_end(node, ctx, end) else {
-                            *ctx.caps.borrow_mut() = original_captures;
-                            return Ok(None);
-                        };
-                        end = next;
-                    }
-                    Node::Start | Node::End | Node::Assert(_)
-                        if assertion_holds(node, ctx, end) => {}
-                    Node::Start | Node::End | Node::Assert(_) => {
-                        *ctx.caps.borrow_mut() = original_captures;
-                        return Ok(None);
-                    }
-                    Node::Group(index, inner) => {
-                        if let Some(index) = index {
-                            pending.push(DeterministicTask::CloseGroup {
-                                index: *index,
-                                start: end,
-                            });
-                        }
-                        pending.push(DeterministicTask::Match(inner));
-                    }
-                    Node::Seq(items) => {
-                        pending.extend(items.iter().rev().map(DeterministicTask::Match));
-                    }
-                    Node::Alt(branches) => {
-                        let mut selected = None;
-                        for branch in branches {
-                            ctx.attempted_branch_probes
-                                .set(ctx.attempted_branch_probes.get().saturating_add(1));
-                            let previous_steps = ctx.steps.get();
-                            let charge = charge_step(ctx);
-                            if ctx.steps.get() > previous_steps {
-                                ctx.charged_branch_probes
-                                    .set(ctx.charged_branch_probes.get().saturating_add(1));
-                            }
-                            charge?;
-                            let leaf = ctx
-                                .analysis
-                                .get(&node_key(branch))
-                                .and_then(|analysis| analysis.single_leaf.as_ref());
-                            if leaf.is_some_and(|leaf| atomic_leaf_matches(leaf, ctx, end)) {
-                                selected = Some(branch);
-                                break;
-                            }
-                        }
-                        let Some(selected) = selected else {
-                            *ctx.caps.borrow_mut() = original_captures;
-                            return Ok(None);
-                        };
-                        pending.push(DeterministicTask::Match(selected));
-                    }
-                    Node::Repeat { .. } => {
-                        unreachable!("deterministic nodes contain no repeats")
-                    }
-                }
-            }
-            DeterministicTask::CloseGroup { index, start } => {
-                if let Some(slot) = ctx.caps.borrow_mut().get_mut(index) {
-                    *slot = Some((start, end));
-                }
-            }
-        }
-    }
-    Ok(Some(end))
-}
-
-/// Backtracking matcher in continuation-passing style: `k(end)` is called for every way
-/// `node` can match starting at `pos`; returns `true` as soon as `k` accepts.
-fn match_node(
-    node: &Node,
-    ctx: &MatchContext,
-    pos: usize,
-    k: &mut dyn FnMut(usize) -> MatchResult,
-) -> MatchResult {
-    let _depth = enter_match(ctx)?;
-    if is_precomputed_deterministic(node, ctx) {
-        let original_captures = clone_current_captures(ctx);
-        let end = match deterministic_end(node, ctx, pos) {
-            Ok(Some(end)) => end,
-            Ok(None) => return Ok(false),
-            Err(error) => {
-                *ctx.caps.borrow_mut() = original_captures;
-                return Err(error);
-            }
-        };
-        let result = k(end);
-        if !matches!(result, Ok(true)) {
-            *ctx.caps.borrow_mut() = original_captures;
-        }
-        return result;
-    }
-    charge_step(ctx)?;
-    match node {
-        Node::Char(_)
-        | Node::LoneUnit(_)
-        | Node::Any
-        | Node::Class { .. }
-        | Node::Flagged(..)
-        | Node::Start
-        | Node::End
-        | Node::Assert(_) => {
-            unreachable!("deterministic nodes return before recursive matching")
-        }
-        Node::Group(None, inner) => match_node(inner, ctx, pos, k),
-        Node::Group(Some(index), inner) => {
-            let index = *index;
-            match_node(inner, ctx, pos, &mut |end| {
-                let previous = ctx.caps.borrow().get(index).copied().flatten();
-                if let Some(slot) = ctx.caps.borrow_mut().get_mut(index) {
-                    *slot = Some((pos, end));
-                }
-                match k(end) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => {}
-                    Err(error) => return Err(error),
-                }
-                if let Some(slot) = ctx.caps.borrow_mut().get_mut(index) {
-                    *slot = previous;
-                }
-                Ok(false)
-            })
-        }
-        Node::Alt(branches) => {
-            for branch in branches {
-                if match_node(branch, ctx, pos, k)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        Node::Seq(items) => match_seq(items, ctx, pos, k),
-        Node::Repeat {
-            node,
-            min,
-            max,
-            greedy,
-        } => match_repeat(node, *min, *max, *greedy, ctx, pos, 0, k),
-    }
-}
-
-fn match_seq(
-    items: &[Node],
-    ctx: &MatchContext,
-    pos: usize,
-    k: &mut dyn FnMut(usize) -> MatchResult,
-) -> MatchResult {
-    let _depth = enter_match(ctx)?;
-    let original_captures = clone_current_captures(ctx);
-    let mut remaining = items;
-    let mut end = pos;
-    while let Some((first, rest)) = remaining.split_first() {
-        if !is_precomputed_deterministic(first, ctx) {
-            break;
-        }
-        let next = match deterministic_end(first, ctx, end) {
-            Ok(Some(next)) => next,
-            Ok(None) => {
-                *ctx.caps.borrow_mut() = original_captures;
-                return Ok(false);
-            }
-            Err(error) => {
-                *ctx.caps.borrow_mut() = original_captures;
-                return Err(error);
-            }
-        };
-        end = next;
-        remaining = rest;
-    }
-    let result = match remaining.split_first() {
-        None => k(end),
-        Some((first, rest)) => {
-            match_node(first, ctx, end, &mut |next| match_seq(rest, ctx, next, k))
-        }
-    };
-    if !matches!(result, Ok(true)) {
-        *ctx.caps.borrow_mut() = original_captures;
-    }
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-fn match_repeat(
-    node: &Node,
-    min: usize,
-    max: Option<usize>,
-    greedy: bool,
-    ctx: &MatchContext,
-    pos: usize,
-    count: usize,
-    k: &mut dyn FnMut(usize) -> MatchResult,
-) -> MatchResult {
-    let _depth = enter_match(ctx)?;
-    if is_precomputed_deterministic(node, ctx) {
-        charge_step(ctx)?;
-        return match_deterministic_repeat(node, min, max, greedy, ctx, pos, count, k);
-    }
-    match_backtracking_repeat(node, min, max, greedy, ctx, pos, count, k)
-}
-
-enum RepeatTask {
-    Explore {
-        pos: usize,
-        count: usize,
-        captures: Captures,
-    },
-    Stop {
-        pos: usize,
-        captures: Captures,
-    },
-}
-
-/// The ends one more iteration of `node` can reach from `pos`. An empty iteration is a
-/// candidate only while the count is below the minimum (`allow_empty`), as in RE2 and
-/// ECMAScript: `(.*){2}` matches one character. Above the minimum it adds nothing, and
-/// leaving it out keeps the loop finite.
-fn repeat_candidates(
-    node: &Node,
-    ctx: &MatchContext<'_>,
-    pos: usize,
-    allow_empty: bool,
-) -> Result<Vec<(usize, Captures)>, RegexRuntimeError> {
-    let original_captures = clone_current_captures(ctx);
-    let mut candidates = Vec::new();
-    let result = match_node(node, ctx, pos, &mut |end| {
-        if end > pos || allow_empty {
-            candidates.push((end, capture_snapshot(ctx)?));
-        }
-        Ok(false)
-    });
-    *ctx.caps.borrow_mut() = original_captures;
-    result?;
-    Ok(candidates)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn match_backtracking_repeat(
-    node: &Node,
-    min: usize,
-    max: Option<usize>,
-    greedy: bool,
-    ctx: &MatchContext<'_>,
-    pos: usize,
-    count: usize,
-    k: &mut dyn FnMut(usize) -> MatchResult,
-) -> MatchResult {
-    let original_captures = clone_current_captures(ctx);
-    let mut tasks = vec![RepeatTask::Explore {
-        pos,
-        count,
-        captures: clone_captures(ctx, &original_captures),
-    }];
-
-    while let Some(task) = tasks.pop() {
-        match task {
-            RepeatTask::Stop { pos, captures } => {
-                *ctx.caps.borrow_mut() = captures;
-                match k(pos) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => {}
-                    Err(error) => {
-                        *ctx.caps.borrow_mut() = original_captures;
-                        return Err(error);
-                    }
-                }
-            }
-            RepeatTask::Explore {
-                pos,
-                count,
-                captures,
-            } => {
-                restore_captures(ctx, &captures);
-                if let Err(error) = charge_step(ctx) {
-                    *ctx.caps.borrow_mut() = original_captures;
-                    return Err(error);
-                }
-                let can_stop = count >= min;
-                let can_more = max.is_none_or(|maximum| count < maximum);
-
-                if !greedy && can_stop {
-                    match k(pos) {
-                        Ok(true) => return Ok(true),
-                        Ok(false) => restore_captures(ctx, &captures),
-                        Err(error) => {
-                            *ctx.caps.borrow_mut() = original_captures;
-                            return Err(error);
-                        }
-                    }
-                }
-
-                if greedy && can_stop {
-                    tasks.push(RepeatTask::Stop {
-                        pos,
-                        captures: clone_captures(ctx, &captures),
-                    });
-                }
-                if !can_more {
-                    continue;
-                }
-
-                let candidates = match repeat_candidates(node, ctx, pos, count < min) {
-                    Ok(candidates) => candidates,
-                    Err(error) => {
-                        *ctx.caps.borrow_mut() = original_captures;
-                        return Err(error);
-                    }
-                };
-                tasks.extend(candidates.into_iter().rev().map(|(end, captures)| {
-                    RepeatTask::Explore {
-                        pos: end,
-                        count: count + 1,
-                        captures,
-                    }
-                }));
-            }
-        }
-    }
-
-    *ctx.caps.borrow_mut() = original_captures;
-    Ok(false)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn match_deterministic_repeat(
-    node: &Node,
-    min: usize,
-    max: Option<usize>,
-    greedy: bool,
-    ctx: &MatchContext,
-    pos: usize,
-    count: usize,
-    k: &mut dyn FnMut(usize) -> MatchResult,
-) -> MatchResult {
-    let original_captures = clone_current_captures(ctx);
-    if !greedy {
-        let mut end = pos;
-        let mut current_count = count;
-        loop {
-            let candidate_captures = clone_current_captures(ctx);
-            if current_count >= min {
-                match k(end) {
-                    Ok(true) => return Ok(true),
-                    Ok(false) => *ctx.caps.borrow_mut() = candidate_captures,
-                    Err(error) => return Err(error),
-                }
-            }
-            if max.is_some_and(|maximum| current_count >= maximum) {
-                break;
-            }
-            let Some(next) = deterministic_end(node, ctx, end)? else {
-                break;
-            };
-            if next <= end {
-                // An empty iteration repeats as often as the minimum still needs.
-                if current_count < min {
-                    current_count = min;
-                    continue;
-                }
-                break;
-            }
-            end = next;
-            current_count += 1;
-        }
-        *ctx.caps.borrow_mut() = original_captures;
-        return Ok(false);
-    }
-
-    let mut candidates = vec![(pos, clone_captures(ctx, &original_captures))];
-    // Whether the last candidate ends in an empty iteration, which repeats as often as the
-    // minimum still needs.
-    let mut empty_tail = false;
-    while max.is_none_or(|maximum| count + candidates.len() - 1 < maximum) {
-        let current = candidates.last().map_or(pos, |(end, _)| *end);
-        let Some(end) = deterministic_end(node, ctx, current)? else {
-            break;
-        };
-        if end <= current {
-            empty_tail = true;
-            break;
-        }
-        candidates.push((end, capture_snapshot(ctx)?));
-    }
-    let last = candidates.len() - 1;
-    for (added, (end, captures)) in candidates.into_iter().enumerate().rev() {
-        if count + added < min && !(empty_tail && added == last) {
-            continue;
-        }
-        *ctx.caps.borrow_mut() = captures;
-        if k(end)? {
-            return Ok(true);
-        }
-    }
-    *ctx.caps.borrow_mut() = original_captures;
-    Ok(false)
 }

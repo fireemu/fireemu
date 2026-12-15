@@ -151,7 +151,7 @@ def rsa_v4(key, canonical):
     return signature.hex()
 
 
-# The pinned listener omits the hash header (2026-12-15-gcs-xml-payload-header-forwarding).
+# Compare signed payloads and verify the exact canonical request reported on failure.
 def payload_cases(native, rust):
     table = Path(__file__).resolve().parents[2] / "verification/pict/storage-payload.tsv"
     with table.open() as stream:
@@ -168,7 +168,9 @@ def payload_cases(native, rust):
 
         lifecycle_cases(native, rust, key, config)
 
-        def upload(host, index, case):
+        port_retries = []
+
+        def upload(host, index, case, reference=False):
             kind, mode, endpoint, spelling = case
             body = {"text": b"hello", "empty": b"", "binary": b"a\x00\xff"}[kind]
             digest = hashlib.sha256(body).hexdigest()
@@ -195,7 +197,11 @@ def payload_cases(native, rust):
             target = f"{path}?{query}&X-Goog-Signature={rsa_v4(key, canonical)}"
             status, _, raw = send(host, "PUT", target, body, headers)
             xml = ET.fromstring(raw) if raw else None
-            if status == 403 and xml.findtext("CanonicalRequest") != canonical:
+            # Rust retains the first canonical request when verification succeeds on the portless retry.
+            reported = canonical.replace(f"host:{authority}\n", f"host:{host}\n", 1) if reference else canonical
+            if status == 403 and reported != canonical:
+                port_retries.append("/".join(case))
+            if status == 403 and xml.findtext("CanonicalRequest") != reported:
                 raise AssertionError((case, "the server verified a different canonical request"))
             read, _, saved = send(host, "GET", f"/storage/v1/b/{BUCKET}/o/{name}?alt=media",
                                   headers={"Authorization": "Bearer owner"})
@@ -205,8 +211,10 @@ def payload_cases(native, rust):
                     xml.findtext("Message") if xml is not None else None, read]
 
         actual = observe(native, False, "strict", cases, upload, config)
-        expected = observe(rust, True, "strict", cases, upload, config)
+        expected = observe(rust, True, "strict", cases, lambda *args: upload(*args, reference=True), config)
     known = json.loads(Path(__file__).with_name("storage_xml_payload_known.json").read_text())
+    if not known["canonical_reason"].strip() or sorted(port_retries) != known["port_retries"]:
+        raise AssertionError(f"New or stale canonical host differences: {sorted(port_retries)}")
     assert len(expected) == len(actual) == len(cases) == 32
     differences = {}
     for case, left, right in zip(cases, expected, actual):

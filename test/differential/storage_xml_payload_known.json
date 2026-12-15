@@ -1,33 +1,61 @@
 {
-  "reason": "v0.79.4 omits x-goog-content-sha256 from the HTTP forwarding list and refuses the signed field before verifying RSA.",
+  "reason": "4e31c2c7f compares hexadecimal body hashes case-insensitively. The native XML listener requires lowercase.",
   "differences": {
-    "binary/blank/port/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "binary/invalid/bare/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "binary/long/port/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "binary/match/bare/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [200, null, null, 200]],
-    "binary/part/bare/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "binary/short/port/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "binary/streaming/port/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "binary/unsigned/bare/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [200, null, null, 200]],
-    "binary/upper/bare/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "binary/wrong/bare/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "empty/blank/bare/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "empty/invalid/bare/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "empty/long/port/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "empty/match/bare/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [200, null, null, 200]],
-    "empty/short/port/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "empty/streaming/bare/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "empty/unsigned/port/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [200, null, null, 200]],
-    "empty/upper/bare/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "empty/wrong/bare/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "text/blank/bare/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "text/invalid/port/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "text/long/bare/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "text/match/port/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [200, null, null, 200]],
-    "text/short/bare/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "text/streaming/bare/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "text/unsigned/bare/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [200, null, null, 200]],
-    "text/upper/port/mixed": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]],
-    "text/wrong/port/lower": [[400, "MalformedSecurityHeader", "Invalid argument.", 404], [403, "SignatureDoesNotMatch", "Access denied.", 404]]
-  }
+    "text/upper/port/mixed": [
+      [
+        200,
+        null,
+        null,
+        200
+      ],
+      [
+        403,
+        "SignatureDoesNotMatch",
+        "Access denied.",
+        404
+      ]
+    ],
+    "empty/upper/bare/lower": [
+      [
+        200,
+        null,
+        null,
+        200
+      ],
+      [
+        403,
+        "SignatureDoesNotMatch",
+        "Access denied.",
+        404
+      ]
+    ],
+    "binary/upper/bare/lower": [
+      [
+        200,
+        null,
+        null,
+        200
+      ],
+      [
+        403,
+        "SignatureDoesNotMatch",
+        "Access denied.",
+        404
+      ]
+    ]
+  },
+  "canonical_reason": "On a portless retry followed by a payload failure, 4e31c2c7f reports the initial Host with port. Native reports the verified Host.",
+  "port_retries": [
+    "binary/invalid/bare/lower",
+    "binary/part/bare/mixed",
+    "binary/wrong/bare/mixed",
+    "empty/blank/bare/mixed",
+    "empty/invalid/bare/lower",
+    "empty/streaming/bare/mixed",
+    "empty/wrong/bare/lower",
+    "text/blank/bare/lower",
+    "text/long/bare/mixed",
+    "text/short/bare/mixed",
+    "text/streaming/bare/mixed"
+  ]
 }

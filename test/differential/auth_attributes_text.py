@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import json
 from pathlib import Path
 import tempfile
 
@@ -28,6 +29,10 @@ VALUES = {
     "Reserved": '{"sub":"example"}',
     "Broken": "{",
     "Blank": "",
+    "RawDEL": '{a:"\x7f"}',
+    "RawC1": '{a:"\u0080"}',
+    "OverflowEOF": '{"a":1e400',
+    "OverflowTrailing": '1e400 x',
     "Sorted": '{"a":1,"b":2}',
 }
 
@@ -83,14 +88,33 @@ def main():
     table = "auth-attributes-text" + (".seed" if args.required_cases else "") + ".tsv"
     with (ROOT / "verification/pict" / table).open() as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
+    boundaries = ("RawDEL", "RawC1", "OverflowEOF", "OverflowTrailing")
+    first = len(rows)
+    rows.extend(dict(Profile="Emulator", Route="Update", Value=value, Next="Read") for value in boundaries)
     with tempfile.TemporaryDirectory(prefix="auth-attribute-text-") as tmp:
         rust = exercise(Path(tmp) / "rust", args.reference.resolve(), True, rows)
         native = exercise(Path(tmp) / "native", args.native.resolve(), False, rows)
+    pins = json.loads((ROOT / "test/conformance/own_grammars_known.json").read_text())
+    for i in range(first, first + 2):
+        normalized = VALUES[rows[i]["Value"]].replace("{a:", '{"a":')
+        assert native[i][1:] == [(200, None, None), (200, [(f"attr-{i}", True, normalized)])]
+    for i in range(first + 2, len(rows)):
+        pin = pins["auth/rust/" + VALUES[rows[i]["Value"]]]
+        assert pin["reason"].strip() and pin["native"] != pin["reference"]
+        for result, side in ((native, "native"), (rust, "reference")):
+            status, _, error = result[i][1]
+            message = "INVALID_CLAIMS : " + pin[side]["message"]
+            assert status == 400 and error["message"] == message
+            assert result[i][2] == (200, [(f"attr-{i}", False, None)])
+            for item in error["errors"]:
+                assert item["message"] == message
+                item["message"] = ""
+            error["message"] = ""
     mismatches = [i for i in range(len(rows)) if rust[i] != native[i]]
     for i in mismatches:
         print((rows[i], rust[i], native[i]))
     assert not mismatches, f"{len(mismatches)} of {len(rows)} account attribute cases differ"
-    print(f"{len(rows)} account attribute text cases match")
+    print(f"{len(rows)} account attribute text cases, 2 known diagnostics, 0 unexplained")
 
 
 if __name__ == "__main__":

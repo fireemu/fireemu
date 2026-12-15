@@ -367,6 +367,18 @@ struct femu_oidc_used;
 void femu_oidc_used_forget_daemon(struct femu_oidc_used *u);
 void femu_oidc_used_destroy(struct femu_oidc_used *u);
 
+/* Match by immutable allocation ID so delayed cancellation cannot clear a reused slot. */
+void femu_services_cancel_rest_tx(femu_services_t *svc, uint64_t id) {
+  if (!svc || !id) return;
+  for (size_t i = 0; i < FEMU_MAX_ACTIVE_TX; ++i) {
+    femu_tx_entry_t *tx = &svc->txs[i];
+    if (femu_fs_rest_cancel_owned(id, tx->tx_id, tx->state == FEMU_TX_SLOT_ACTIVE_RO || tx->state == FEMU_TX_SLOT_ACTIVE_RW)) {
+      tx_slot_clear(tx);
+      return;
+    }
+  }
+}
+
 void femu_services_tx_wait_cancel(femu_services_t *svc, uint64_t owner) {
   if (svc == NULL || owner == 0ULL) return;
   for (size_t i = 0U; i < FEMU_MAX_ACTIVE_TX; i++) {
@@ -10704,6 +10716,7 @@ static femu_svc_err_t parse_json_read_consistency(femu_services_t *svc,
     femu_svc_err_t be = tx_begin(svc, admin_bypass, opts->mode_read_only, proj, db, opts->is_read_only,
                                 opts->has_read_time, opts->read_time_ns, opts->retry_tok, now, tok32);
     if (be != FEMU_SVC_OK) return be;
+    if (svc->rest_handoff) *svc->rest_handoff = svc->next_tx_id - 1U;
     femu_svc_err_t te = tx_touch_for_read(
         svc, proj, db, femu_slice_from_bytes(tok32, FEMU_TX_TOKEN_BYTES), now, out_tx, out_tree, out_read_ns);
     if (te != FEMU_SVC_OK) return te;
@@ -16028,6 +16041,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (be != FEMU_SVC_OK) {
         return reply_svc_err(svc, be, arena, out_status, out_reason, out_content_type, out_body);
       }
+      if (svc->rest_handoff) *svc->rest_handoff = svc->next_tx_id - 1U;
       femu_slice_t b64;
       if (femu_base64_std_encode(femu_slice_from_bytes(tok32, FEMU_TX_TOKEN_BYTES), arena, &b64) !=
           FEMU_CRYPTO_OK) {

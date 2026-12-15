@@ -226,7 +226,7 @@ def compare_diagnostics():
         cases = json.load(f)
     runtime = [("a?" * 20 + "b", "a" * 20), ("(a|aa)*b", "a" * 24)]
     pins = {(case["pattern"], case["text"]): case for case in cases}
-    if len(pins) != len(cases) or set(pins) != set(runtime):
+    if len(pins) != len(cases) or not set(pins).issubset(runtime):
         raise ValueError("missing, stale or duplicate RE2 runtime pins")
     for pattern, text in runtime:
         for tag, value in (("P", pattern), ("T", text)):
@@ -248,8 +248,13 @@ def compare_diagnostics():
             if got == want == "compile ok":
                 continue
         else:
-            case = pins[runtime[(i - len(patterns)) // 2]]
-            if got != want and case["why"].strip() and got == case["native"] and want == case["reference"]:
+            case = pins.get(runtime[(i - len(patterns)) // 2])
+            if case is None:
+                text = runtime[(i - len(patterns)) // 2][1].encode().hex()
+                if got == want == f"full=0 rep={text} split={text}":
+                    continue
+                case = {}
+            if case and got != want and case["why"].strip() and got == case["native"] and want == case["reference"]:
                 continue
         failures += 1
         print(f"FAIL re2 diagnostic {i}: native {got} / reference {want}")

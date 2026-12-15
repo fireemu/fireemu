@@ -1,4 +1,4 @@
-"""Compare complete startup banners against fireemu v0.79.4."""
+"""Compare complete startup banners against fireemu v0.80.0."""
 
 import argparse
 import csv

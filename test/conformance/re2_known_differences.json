@@ -1,28 +1,5 @@
 {
- "why": {
-  "empty-alternative-star": "Rust Rules bug: a preferred empty alternative or assertion loses priority to a consuming branch under repetition. RE2 preserves the empty path."
- },
- "reference_differences": {
-  "(?:|a)*": {
-   "count": 1,
-   "why": "empty-alternative-star",
-   "sha256": "9ed969e605f8cd70b284555fdc74ad4d02ed2613f543c9e7f2cd4fb3544e9577"
-  },
-  "^(?:(?:|a)*)": {
-   "count": 1,
-   "why": "empty-alternative-star",
-   "sha256": "27511ff20f646ab0908dcdf4e708f93a62561d507c996b848b9947c0edaa1365"
-  },
-  "(?:|a)+": {
-   "count": 1,
-   "why": "empty-alternative-star",
-   "sha256": "9ed969e605f8cd70b284555fdc74ad4d02ed2613f543c9e7f2cd4fb3544e9577"
-  },
-  "^(?:(?:|a)+)": {
-   "count": 1,
-   "why": "empty-alternative-star",
-   "sha256": "27511ff20f646ab0908dcdf4e708f93a62561d507c996b848b9947c0edaa1365"
-  }
- },
+ "why": {},
+ "reference_differences": {},
  "re2_differences": {}
 }
