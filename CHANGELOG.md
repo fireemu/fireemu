@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Identity Toolkit's project and tenant Admin `accounts:sendOobCode` routes now return `400 INVALID_ARGUMENT` for array and scalar JSON bodies (a `null` body is read as an empty request, as before) in both profiles. A malformed request no longer closes the connection or breaks subsequent Auth requests.
+
 ## [0.79.4] - 2026-12-15
 
 ### Fixed

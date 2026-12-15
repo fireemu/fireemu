@@ -5779,6 +5779,11 @@ fn dispatch(
         Handler::AdminQuery => admin_query(store, body, options.query_limits),
         // Admin link generators: the code and link come back to the caller.
         Handler::AdminSendOobCode => {
+            // An array or scalar body cannot take `returnOobLink` below (indexing it panics). A
+            // JSON `null` becomes an empty object there and keeps its old answer.
+            if !body.is_object() && !body.is_null() {
+                return error(400, "INVALID_ARGUMENT");
+            }
             if let Err(response) = opt_bool(body, "returnOobLink") {
                 return response;
             }
