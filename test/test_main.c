@@ -29197,6 +29197,177 @@ static FEMU_TEST_NOINLINE void test_http1_chunked_request_body(void) {
         FEMU_WIRE_ERR_SMUGGLING_HEADERS);
 }
 
+/* Each input is parsed from a heap copy of exactly its length, so a read past the end shows under ASan. The copy
+ * lives until the next call, as the parsed request points into it. */
+static uint8_t *rfc9112_input;
+
+static femu_wire_err_t rfc9112_parse(const char *raw, size_t len, femu_http1_req_t *req) {
+  free(rfc9112_input);
+  rfc9112_input = malloc(len > 0U ? len : 1U);
+  if (rfc9112_input == NULL) return FEMU_WIRE_ERR_INVALID_INPUT;
+  memcpy(rfc9112_input, raw, len);
+  return femu_http1_parse_request_ex(femu_slice_from_bytes(rfc9112_input, len), 1U << 20U, false, true, req);
+}
+
+#define RFC9112(raw) rfc9112_parse((raw), sizeof(raw) - 1U, &req)
+
+/* RFC 9112 message framing found by test/conformance/http1_framing.py: what the RFC requires taking or refusing. */
+static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
+  femu_http1_req_t req;
+  uint8_t decoded[64];
+
+  /* Section 2.2: a bare LF or CR in the head is refused as soon as it is seen, not waited past. */
+  CHECK(RFC9112("GET / HTTP/1.1\nHost: localhost\n\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\n\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\rX") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nX: a\rb") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r") == FEMU_WIRE_NEED_MORE);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\n\r") == FEMU_WIRE_NEED_MORE);
+  /* The body is content: bare LF there is data. */
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n\n\r") == FEMU_WIRE_OK);
+  /* Section 2.2: empty lines before the request line are ignored, and counted as consumed. */
+  CHECK(RFC9112("\r\n\r\nGET /a HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_slice_eq(req.target, femu_slice_from_cstr("/a")) && req.consumed_bytes == 40U);
+  CHECK(RFC9112("\r\n") == FEMU_WIRE_NEED_MORE);
+  CHECK(RFC9112("\r\n\r") == FEMU_WIRE_NEED_MORE);
+  CHECK(RFC9112("\nGET / HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+
+  /* Section 3.2.2: a server MUST accept the absolute-form; the target becomes its path and query. */
+  CHECK(RFC9112("GET http://localhost:8080/a/b?c=d HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_slice_eq(req.target, femu_slice_from_cstr("/a/b?c=d")) &&
+        femu_slice_eq(req.path_raw, femu_slice_from_cstr("/a/b")) &&
+        femu_slice_eq(req.query_raw, femu_slice_from_cstr("c=d")));
+  CHECK(RFC9112("GET HTTPS://LOCALHOST HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_slice_eq(req.target, femu_slice_from_cstr("/")) && femu_slice_eq(req.path_raw, femu_slice_from_cstr("/")));
+  CHECK(RFC9112("GET http://127.0.0.1/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112("GET http://[::1]:9/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  /* The target's authority is the request's host (RFC 9112 section 3.2.2), so the Host guard sees it too. */
+  CHECK(RFC9112("GET http://attacker.example/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\nHost: attacker.example\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  /* Userinfo is an error (RFC 9110 section 4.2.4); other schemes, an empty authority and a query on an empty path are
+   * refused. */
+  CHECK(RFC9112("GET http://u@localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET ftp://localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET http:///x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  CHECK(RFC9112("GET http://localhost?x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET http:/localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  /* Section 3.2: octets outside US-ASCII are not part of any request-target. */
+  CHECK(RFC9112("GET /caf\xc3\xa9 HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET /a?\xff HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+
+  /* RFC 9110 section 8.6: Content-Length is 1*DIGIT, so any number of leading zeros; only overflow is refused. */
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0000000000000000000000005\r\n\r\nhello") ==
+        FEMU_WIRE_OK);
+  CHECK(req.body.len == 5U);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551616\r\n\r\n") ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 00000000000000000000018446744073709551616\r\n\r\n") ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+
+  /* RFC 9110 section 5.6.1: empty list elements are ignored, so these all say `chunked`. */
+#define TE_BODY "\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked," TE_BODY) == FEMU_WIRE_OK);
+  CHECK(femu_http1_dechunk(req.body, decoded) == 5U && memcmp(decoded, "hello", 5U) == 0);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: , chunked" TE_BODY) == FEMU_WIRE_OK);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: ,,chunked ,\t," TE_BODY) == FEMU_WIRE_OK);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding:\r\nTransfer-Encoding: chunked" TE_BODY) ==
+        FEMU_WIRE_OK);
+  /* Still one coding, and only `chunked`. */
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: ," TE_BODY) == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked,chunked" TE_BODY) ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: ," TE_BODY) ==
+        FEMU_WIRE_OK);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked;a=b" TE_BODY) ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chun ked" TE_BODY) ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+#undef TE_BODY
+
+  /* Section 7.1: chunk-size is 1*HEXDIG; leading zeros are allowed however many, an overflowing value is not. */
+#define CHUNKED_HEAD "PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+  CHECK(RFC9112(CHUNKED_HEAD "00000000000000000000003\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_http1_dechunk(req.body, decoded) == 3U);
+  CHECK(RFC9112(CHUNKED_HEAD "0000000000000000000000\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112(CHUNKED_HEAD "10000000000000000\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "00000000010000000000000000\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  /* Section 7.1.1: *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] ). */
+  CHECK(RFC9112(CHUNKED_HEAD "3 ;a\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112(CHUNKED_HEAD "3\t; a = b \t;\tc\r\nabc\r\n0 ; d\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"b; \\\"c\\\\\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"\xe9\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_http1_dechunk(req.body, decoded) == 3U && memcmp(decoded, "abc", 3U) == 0);
+  CHECK(RFC9112(CHUNKED_HEAD "3 \r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;=b\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a \r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=b \r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a@b\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=b=c\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"b\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"b\\\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"\x01\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"\\\x01\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"b\"c\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3g;b\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "0;\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+#undef CHUNKED_HEAD
+
+  /* Section 9.6: `close` ends the connection after the response, wherever it is in the list. */
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close, keep-alive\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(!req.keep_alive);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n") ==
+        FEMU_WIRE_OK);
+  CHECK(!req.keep_alive);
+  CHECK(RFC9112("GET / HTTP/1.0\r\nConnection: close\r\nConnection: Keep-Alive\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(!req.keep_alive);
+  CHECK(RFC9112("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n") == FEMU_WIRE_OK && req.keep_alive);
+  CHECK(RFC9112("GET / HTTP/1.0\r\n\r\n") == FEMU_WIRE_OK && !req.keep_alive);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\n\r\n") == FEMU_WIRE_OK && req.keep_alive);
+
+  /* Boundaries the mutation run found untested. */
+  CHECK(RFC9112("\r") == FEMU_WIRE_NEED_MORE);
+  CHECK(RFC9112("\r\n\r") == FEMU_WIRE_NEED_MORE);
+  CHECK(RFC9112("GET /a\x80 HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET /a\x7f HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_CONTROL_CHAR);
+  CHECK(RFC9112("GET /a~ HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: /\r\n\r\n") == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: :\r\n\r\n") == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0/\r\n\r\n") == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0:\r\n\r\n") == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n0123456789") == FEMU_WIRE_OK &&
+        req.body.len == 9U);
+  /* 2^64 - 1 is a valid length, too large for this server; 2^64 is not a length. */
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n") ==
+        FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551609\r\n\r\n") ==
+        FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x, chunked\r\n\r\n0\r\n\r\n") ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "3;a ;b\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "3;a=\"\\ \\\t\\~\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "3;a=\"\\\x1f\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "3;a=\"\x1f\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "3;a=\" \t!\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  /* The shortest absolute-form targets. */
+  CHECK(RFC9112("GET http:// HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  CHECK(RFC9112("GET https:// HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  CHECK(RFC9112("GET http:/ HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET https:/ HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET http://h HTTP/1.1\r\nHost: h\r\n\r\n") != FEMU_WIRE_ERR_BAD_REQUEST);
+  free(rfc9112_input);
+  rfc9112_input = NULL;
+}
+
+#undef RFC9112
+
 static bool resp_has(const uint8_t *resp, const char *needle) { return strstr((const char *)resp, needle) != NULL; }
 
 static FEMU_TEST_NOINLINE void test_storage_port_chunked_uploads(void) {
@@ -30306,6 +30477,7 @@ void test_google_json(void);
   X(test_appcheck_runner_reads_declared_callable_options) \
   X(test_appcheck_runner_esm_build_fails_closed) \
   X(test_http1_chunked_request_body) \
+  X(test_http1_rfc9112_framing) \
   X(test_storage_port_chunked_uploads) \
   X(test_storage_port_set_rules_body_cap) \
   FEMU_TEST_SUITES_MUT_CORE(X) \

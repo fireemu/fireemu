@@ -12,7 +12,12 @@ httparse = "=1.10.1"
 httpdate = "=1.0.3"
 multer = "=3.1.0"
 futures-util = "0.3"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "time", "io-util", "macros", "test-util"] }
+bytes = "1"
+http-body-util = "=0.1.5"
+http = "=1.5.0"
+hyper = { version = "=1.11.0", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.20", default-features = false, features = ["tokio"] }
 
 [build-dependencies]
 sha2 = "=0.10.9"

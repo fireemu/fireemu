@@ -51,6 +51,23 @@
       "parser": "checks_with_known"
     },
     {
+      "target": "conformance-http1-framing",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "HTTP/1.1 request framing and refusals (RFC 9112 sections 2-7)",
+      "source_dirs": [
+        "native/wire/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "RFC 9112/9110 model, hyper server with fireemu host_guard, llhttp request corpus",
+      "oracle_version": "RFC 9112, 1.11.0, b36fa01dd, 9.3.0",
+      "requires": [],
+      "parser": "conformance_http1_framing"
+    },
+    {
       "target": "conformance-urls",
       "tier": "standalone",
       "aggregates": [

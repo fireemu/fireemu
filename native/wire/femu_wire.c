@@ -562,6 +562,123 @@ static bool parse_u64_strict(femu_slice_t s, uint64_t *out) {
   return true;
 }
 
+/* RFC 9110 section 8.6 `Content-Length = 1*DIGIT`: any number of leading zeros; refused only when the value does
+ * not fit in 64 bits. */
+static bool http1_parse_content_length(femu_slice_t s, uint64_t *out) {
+  if (s.len == 0U) return false;
+  uint64_t acc = 0ULL;
+  for (size_t i = 0U; i < s.len; i++) {
+    uint8_t c = s.ptr[i];
+    if (c < (uint8_t)'0' || c > (uint8_t)'9') return false;
+    uint64_t d = (uint64_t)(c - (uint8_t)'0');
+    if (acc > (UINT64_MAX - d) / 10ULL) return false;
+    acc = acc * 10ULL + d;
+  }
+  *out = acc;
+  return true;
+}
+
+/* Count the transfer codings in one `Transfer-Encoding` field value (RFC 9110 section 5.6.1: empty list elements are
+ * ignored) and tell whether the last one is a bare `chunked`. */
+static size_t http1_transfer_codings(femu_slice_t value, bool *last_is_chunked) {
+  size_t count = 0U;
+  size_t start = 0U;
+  while (start <= value.len) {
+    size_t end = start;
+    while (end < value.len && value.ptr[end] != (uint8_t)',') end++;
+    femu_slice_t element = trim_ows(value.ptr + start, end - start);
+    if (element.len > 0U) {
+      count++;
+      *last_is_chunked = slice_ieq_cstr(element, "chunked");
+    }
+    start = end + 1U;
+  }
+  return count;
+}
+
+/* Index just past the RFC 9110 section 5.6.4 quoted-string that opens at `p[i]`, or 0 when it is not one. */
+static size_t http1_quoted_string_end(const uint8_t *p, size_t n, size_t i) {
+  for (i++; i < n; i++) {
+    uint8_t c = p[i];
+    if (c == (uint8_t)'"') return i + 1U;
+    if (c == (uint8_t)'\\') {
+      /* quoted-pair = "\" ( HTAB / SP / VCHAR / obs-text ) */
+      if (i + 1U >= n || (p[i + 1U] < 0x20U && p[i + 1U] != (uint8_t)'\t') || p[i + 1U] == 0x7FU) return 0U;
+      i++;
+    } else if ((c < 0x20U && c != (uint8_t)'\t') || c == 0x7FU) {
+      /* qdtext = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text */
+      return 0U;
+    }
+  }
+  return 0U;
+}
+
+static size_t http1_skip_ows(const uint8_t *p, size_t n, size_t i) {
+  while (i < n && (p[i] == (uint8_t)' ' || p[i] == (uint8_t)'\t')) i++;
+  return i;
+}
+
+static size_t http1_token_end(const uint8_t *p, size_t n, size_t i) {
+  while (i < n && is_tchar(p[i])) i++;
+  return i;
+}
+
+/* RFC 9112 section 7.1.1, the bytes after the chunk size:
+ * `*( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`, a name being a token and a value a token or a
+ * quoted-string. Extensions are then ignored. */
+static bool http1_chunk_ext_valid(const uint8_t *p, size_t n) {
+  size_t i = 0U;
+  while (i < n) {
+    i = http1_skip_ows(p, n, i);
+    if (i >= n || p[i] != (uint8_t)';') return false;
+    i = http1_skip_ows(p, n, i + 1U);
+    size_t name_end = http1_token_end(p, n, i);
+    if (name_end == i) return false;
+    size_t after = http1_skip_ows(p, n, name_end);
+    if (after < n && p[after] == (uint8_t)'=') {
+      i = http1_skip_ows(p, n, after + 1U);
+      if (i < n && p[i] == (uint8_t)'"') {
+        i = http1_quoted_string_end(p, n, i);
+        if (i == 0U) return false;
+      } else {
+        size_t value_end = http1_token_end(p, n, i);
+        if (value_end == i) return false;
+        i = value_end;
+      }
+    } else {
+      i = name_end; /* Whitespace after a name must lead to the next ";": trailing BWS is refused above. */
+    }
+  }
+  return true;
+}
+
+/* RFC 9112 section 3.2.2 absolute-form `http[s]://authority[path][?query]`: the authority, and the origin-form the
+ * request is then routed by (`/` for an empty path). Userinfo is an error (RFC 9110 section 4.2.4), and a query on an
+ * empty path, which has no contiguous origin-form here, is refused. */
+static bool http1_absolute_form(const uint8_t *t, size_t n, femu_slice_t *authority, femu_slice_t *origin) {
+  size_t scheme = 0U;
+  if (slice_has_iprefix(femu_slice_from_bytes(t, n), "http://")) {
+    scheme = 7U;
+  } else if (slice_has_iprefix(femu_slice_from_bytes(t, n), "https://")) {
+    scheme = 8U;
+  } else {
+    return false;
+  }
+  size_t end = scheme;
+  while (end < n && t[end] != (uint8_t)'/' && t[end] != (uint8_t)'?') {
+    if (t[end] == (uint8_t)'@') return false;
+    end++;
+  }
+  *authority = femu_slice_from_bytes(t + scheme, end - scheme);
+  if (end == n) {
+    *origin = femu_slice_from_cstr("/");
+    return true;
+  }
+  if (t[end] == (uint8_t)'?') return false;
+  *origin = femu_slice_from_bytes(t + end, n - end);
+  return true;
+}
+
 /* Longest chunk-size line (size, extensions, CRLF) accepted. */
 #define FEMU_HTTP1_MAX_CHUNK_LINE_BYTES 256U
 
@@ -603,17 +720,14 @@ static femu_wire_err_t chunked_walk(const uint8_t *p, size_t len, size_t max_bod
     uint64_t size = 0ULL;
     size_t digits = 0U;
     while (digits < line_len && hex_digit_value(line[digits]) >= 0) {
-      if (digits >= 16U) return FEMU_WIRE_ERR_BAD_REQUEST;
+      /* `1*HEXDIG`: leading zeros are allowed however many; a value past 64 bits is refused. */
+      if (size > (UINT64_MAX >> 4U)) return FEMU_WIRE_ERR_BAD_REQUEST;
       size = (size << 4U) | (uint64_t)hex_digit_value(line[digits]);
       digits++;
     }
     if (digits == 0U) return FEMU_WIRE_ERR_BAD_REQUEST;
-    if (digits < line_len) {
-      /* Chunk extensions are skipped, never interpreted. */
-      if (line[digits] != (uint8_t)';' || femu_wire_has_header_ctl(line + digits, line_len - digits)) {
-        return FEMU_WIRE_ERR_BAD_REQUEST;
-      }
-    }
+    /* Chunk extensions are checked against their grammar, then ignored. */
+    if (!http1_chunk_ext_valid(line + digits, line_len - digits)) return FEMU_WIRE_ERR_BAD_REQUEST;
     pos += line_len + 2U;
     if (size == 0ULL) break;
     if (size > (uint64_t)(max_body - decoded)) return FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE;
@@ -725,15 +839,24 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   }
   memset(out_req, 0, sizeof(*out_req));
 
-  /* Locate `\r\n\r\n` within `FEMU_HTTP1_MAX_HEADER_BYTES` */
+  /* RFC 9112 section 2.2: empty lines before the request line are ignored. */
+  size_t start = 0U;
+  while (start + 1U < buf.len && buf.ptr[start] == '\r' && buf.ptr[start + 1U] == '\n') start += 2U;
+
+  /* Locate `\r\n\r\n` within `FEMU_HTTP1_MAX_HEADER_BYTES`. Every line of the head ends in CRLF (section 2.2), so
+   * a bare LF or a CR followed by anything else is refused as soon as it is seen. */
   size_t scan_lim = buf.len < FEMU_HTTP1_MAX_HEADER_BYTES ? buf.len : FEMU_HTTP1_MAX_HEADER_BYTES;
   size_t hdr_end = SIZE_MAX;
-  for (size_t i = 0U; i + 3U < scan_lim; i++) {
-    if (buf.ptr[i] == '\r' && buf.ptr[i + 1U] == '\n' &&
-        buf.ptr[i + 2U] == '\r' && buf.ptr[i + 3U] == '\n') {
+  for (size_t i = start; i < scan_lim; i++) {
+    if (buf.ptr[i] == '\n') return FEMU_WIRE_ERR_BAD_REQUEST;
+    if (buf.ptr[i] != '\r') continue;
+    if (i + 1U >= scan_lim) break;
+    if (buf.ptr[i + 1U] != '\n') return FEMU_WIRE_ERR_BAD_REQUEST;
+    if (i + 3U < scan_lim && buf.ptr[i + 2U] == '\r' && buf.ptr[i + 3U] == '\n') {
       hdr_end = i;
       break;
     }
+    i++;
   }
   if (hdr_end == SIZE_MAX) {
     if (buf.len >= FEMU_HTTP1_MAX_HEADER_BYTES) {
@@ -743,9 +866,9 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   }
 
   /* Parse request-line: `METHOD SP request-target SP HTTP/1.{0|1}\r\n` */
-  const uint8_t *p = buf.ptr;
-  const uint8_t *line_end = (const uint8_t *)memchr(p, '\r', hdr_end + 1U);
-  if (line_end == NULL || (size_t)(line_end - p) > hdr_end || line_end[1] != '\n') {
+  const uint8_t *p = buf.ptr + start;
+  const uint8_t *line_end = (const uint8_t *)memchr(p, '\r', hdr_end - start + 1U);
+  if (line_end == NULL || line_end[1] != '\n') {
     return FEMU_WIRE_ERR_BAD_REQUEST;
   }
   size_t rline_len = (size_t)(line_end - p);
@@ -769,9 +892,20 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
     return FEMU_WIRE_ERR_BAD_REQUEST;
   }
   size_t target_len = (size_t)(sp2 - target_start);
+  /* Section 3.2: a request-target is US-ASCII. */
+  for (size_t i = 0U; i < target_len; i++) {
+    if (target_start[i] >= 0x80U) return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+  femu_slice_t target = femu_slice_from_bytes(target_start, target_len);
+  femu_slice_t target_authority = femu_slice_from_bytes(NULL, 0U);
+  bool absolute_form = false;
   if (target_start[0] != (uint8_t)'/' && !(method_len == 7U && memcmp(p, "OPTIONS", 7U) == 0 &&
                                            target_len == 1U && target_start[0] == (uint8_t)'*')) {
-    return FEMU_WIRE_ERR_BAD_REQUEST;
+    /* Section 3.2.2: a server MUST accept the absolute-form. */
+    if (!http1_absolute_form(target_start, target_len, &target_authority, &target)) {
+      return FEMU_WIRE_ERR_BAD_REQUEST;
+    }
+    absolute_form = true;
   }
 
   const uint8_t *ver = sp2 + 1U;
@@ -781,27 +915,28 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   }
 
   out_req->method = femu_slice_from_bytes(p, method_len);
-  out_req->target = femu_slice_from_bytes(target_start, target_len);
+  out_req->target = target;
   out_req->http_minor = (uint8_t)(ver[7] - '0');
   out_req->keep_alive = (out_req->http_minor == 1U);
 
-  const uint8_t *qmark = (const uint8_t *)memchr(target_start, '?', target_len);
+  const uint8_t *qmark = (const uint8_t *)memchr(target.ptr, '?', target.len);
   if (qmark == NULL) {
     out_req->path_raw = out_req->target;
     out_req->query_raw = femu_slice_from_bytes(NULL, 0U);
   } else {
-    size_t plen = (size_t)(qmark - target_start);
-    out_req->path_raw = femu_slice_from_bytes(target_start, plen);
-    out_req->query_raw = femu_slice_from_bytes(qmark + 1U, target_len - plen - 1U);
+    size_t plen = (size_t)(qmark - target.ptr);
+    out_req->path_raw = femu_slice_from_bytes(target.ptr, plen);
+    out_req->query_raw = femu_slice_from_bytes(qmark + 1U, target.len - plen - 1U);
   }
 
   /* Parse headers */
-  size_t cur = rline_len + 2U;
+  size_t cur = start + rline_len + 2U;
   bool has_content_length = false;
   uint64_t content_length = 0ULL;
+  bool connection_close = false;
   bool has_transfer_encoding = false;
-  size_t transfer_encoding_count = 0U;
-  femu_slice_t transfer_encoding = femu_slice_from_bytes(NULL, 0U);
+  size_t transfer_codings = 0U;
+  bool last_coding_chunked = false;
   femu_slice_t hosts[2];
   size_t host_count = 0U;
 
@@ -846,7 +981,7 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
       host_count += 1U;
     } else if (slice_ieq_cstr(hname, "content-length")) {
       uint64_t cl = 0ULL;
-      if (!parse_u64_strict(hval, &cl)) {
+      if (!http1_parse_content_length(hval, &cl)) {
         return FEMU_WIRE_ERR_SMUGGLING_HEADERS;
       }
       if (has_content_length && cl != content_length) {
@@ -859,9 +994,9 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
       has_content_length = true;
       content_length = cl;
     } else if (slice_ieq_cstr(hname, "transfer-encoding")) {
+      /* The field lines together form one list (RFC 9110 section 5.3). */
       has_transfer_encoding = true;
-      transfer_encoding_count += 1U;
-      transfer_encoding = hval;
+      transfer_codings += http1_transfer_codings(hval, &last_coding_chunked);
     } else if (slice_ieq_cstr(hname, "expect")) {
       if (slice_ieq_cstr(hval, "100-continue")) {
         out_req->expects_100_continue = true;
@@ -873,7 +1008,7 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
         while (te < hval.len && hval.ptr[te] != (uint8_t)',') te++;
         femu_slice_t tok = trim_ows(hval.ptr + tp, te - tp);
         if (slice_ieq_cstr(tok, "close")) {
-          out_req->keep_alive = false;
+          connection_close = true;
         } else if (slice_ieq_cstr(tok, "keep-alive")) {
           out_req->keep_alive = true;
         }
@@ -884,6 +1019,9 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
     cur += hlen + 2U;
   }
 
+  /* RFC 9112 section 9.6: `close` ends the connection whatever else the list says. */
+  if (connection_close) out_req->keep_alive = false;
+
   /* HTTP/1.1 requires exactly one `Host` header; HTTP/1.0 allows 0 or 1 */
   if (out_req->http_minor == 1U && host_count == 0U) {
     return FEMU_WIRE_ERR_BAD_REQUEST;
@@ -891,11 +1029,16 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   if (!femu_host_guard_admits_ex(false, hosts, host_count, allow_single_label_host, host_policy)) {
     return FEMU_WIRE_ERR_HOST_FORBIDDEN;
   }
+  /* An absolute-form target names the host the request is for (section 3.2.2), so it passes the same guard. */
+  if (absolute_form &&
+      !femu_host_guard_admits_ex(false, &target_authority, 1U, allow_single_label_host, host_policy)) {
+    return FEMU_WIRE_ERR_HOST_FORBIDDEN;
+  }
 
-  /* Smuggling defense: reject `Transfer-Encoding` + `Content-Length` or unsupported chunked framing */
+  /* Smuggling defense: reject `Transfer-Encoding` + `Content-Length` or any coding list but a lone `chunked` */
   if (has_transfer_encoding &&
-      (!accept_chunked || has_content_length || transfer_encoding_count != 1U || out_req->http_minor != 1U ||
-       !slice_ieq_cstr(transfer_encoding, "chunked"))) {
+      (!accept_chunked || has_content_length || transfer_codings != 1U || !last_coding_chunked ||
+       out_req->http_minor != 1U)) {
     return FEMU_WIRE_ERR_SMUGGLING_HEADERS;
   }
   out_req->headers_complete = true;
