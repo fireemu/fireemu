@@ -10,6 +10,7 @@ from pathlib import Path
 import random
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -92,6 +93,25 @@ def normalize(raw, root, binary):
     return re.sub(r'(?m)^(fireemu )\d+\.\d+\.\d+$', r'\1<version>', value)
 
 
+# `doctor` looks for runner-node/index.mjs beside the binary and in its parent; the native build also looks for its
+# own workspace runner above the binary. Each implementation runs from a copy in a fresh install directory, so both see
+# the same layout: none (no runner anywhere) or one with the bundled runner beside the binary.
+INSTALLATIONS = ("installation", "bundled")
+
+
+def install(binary, directory, bundled):
+    bin_dir = directory / "bin"
+    bin_dir.mkdir(parents=True)
+    program = bin_dir / "fireemu"
+    shutil.copy2(binary, program)
+    if bundled:
+        runner = bin_dir / "runner-node"
+        runner.mkdir()
+        (runner / "index.mjs").touch()
+        (runner / "callable-app-check.mjs").write_text("const SUPPORTED_MAJORS = [6, 7];")
+    return program
+
+
 def observe(binary, rows, live):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -113,10 +133,12 @@ def observe(binary, rows, live):
                         pass
                 else:
                     case_env = dict(env, FIRESTORE_EMULATOR_HOST="old.invalid:42") if shape == "warning" else env
-                    if shape == "installation":
+                    program = binary
+                    if shape in INSTALLATIONS:
                         case_env = env.copy()
                         del case_env["FIREEMU_RUNNER_NODE"]
-                    proc = subprocess.run([binary, *args], cwd=cwd, env=case_env, stdin=subprocess.DEVNULL,
+                        program = install(binary, root / f"install-{i}", shape == "bundled")
+                    proc = subprocess.run([program, *args], cwd=cwd, env=case_env, stdin=subprocess.DEVNULL,
                                           capture_output=True, timeout=20)
                     result = [proc.returncode, proc.stdout, proc.stderr]
                 if (cwd / "ready.json").exists() or (shape == "ready" and (cwd / "ready").exists()):
@@ -153,7 +175,7 @@ def main():
                               ("clock", ["advance", "bad"]), ("exec", ["--"]), ("init", ["--firebase-json"])):
             rows.append((command, "operand", [command, *tail]))
         if state == "absent":
-            rows.append(("doctor", "installation", ["doctor"]))
+            rows.extend(("doctor", shape, ["doctor"]) for shape in INSTALLATIONS)
             for shape in ("interrupt", "terminate", "eof"):
                 rows.append(("exec", shape, ["exec", *FLAGS]))
             rows.append(("up", "terminate", ["up", *FLAGS, "--ui-port", "0"]))
