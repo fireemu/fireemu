@@ -1974,6 +1974,10 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       if (!get(at(get(fn, "args"), 0), "stringValue")) return invalid(env, "FS_TEXT_QUERY: document_matches requires a string");
       ++prefix;
       TRY(search(env, options, str(at(get(fn, "args"), 0), "stringValue"), rows, n));
+      if (env->lexical_note_pending && *env->lexical_note_pending) {
+        *env->lexical_note_pending = false;
+        fputs("[firestore] text search uses fireemu-lexical-v1: approximate BM25, language-neutral tokenization; no stemming, synonyms, typo correction or language autodetection\n", stderr);
+      }
     } else if (is(op, "unnest")) {
       TRY(expand(env, args, options, rows, n));
     } else if (is(op, "remove_fields")) {

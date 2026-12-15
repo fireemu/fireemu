@@ -2,15 +2,28 @@
 #include "femu_cli_reload.h"
 #include "femu_serde_json.h"
 
+static bool up_install_indexes(femu_services_t *svc, femu_slice_t db, femu_slice_t source, const char *path,
+                               char *reason, size_t cap) {
+  size_t searches = 0;
+  if (!femu_fs_admin_configure_indexes_counted(svc, db, source, path, reason, cap, &searches)) return false;
+  if (searches) {
+    fputs("note: ", stderr);
+    femu_diagnostic_text(path);
+    fprintf(stderr, ": %zu search %s (searchConfig) loaded outside ordinary query planning: supported Enterprise text definitions are available to local lexical search; geo search remains unsupported\n",
+            searches, searches == 1 ? "index" : "indexes");
+  }
+  return true;
+}
+
 /* Prepare the complete text catalog before touching the admin state. The publication below
  * cannot fail and runs between requests. Other databases retain their own generation arenas. */
-static bool up_configure_indexes(femu_services_t *svc, up_owned_t *owner, size_t slot, const char *database,
+static int up_configure_indexes(femu_services_t *svc, up_owned_t *owner, size_t slot, const char *database,
                                  femu_slice_t source, const char *path, char *reason, size_t cap) {
   femu_slice_t db = femu_slice_from_cstr(database);
   if (!svc->profile.firestore_enterprise)
-    return femu_fs_admin_configure_indexes(svc, db, source, path, reason, cap);
+    return up_install_indexes(svc, db, source, path, reason, cap) ? 0 : 1;
   up_text_file_t next = {0};
-  char diagnostic[128];
+  char diagnostic[128] = {0};
   const char *why = "out of memory";
   if (femu_arena_init(&next.arena, 65536U))
     why = femu_config_file_text_indexes(source, svc->project_id, database, svc->profile.production_exact,
@@ -24,10 +37,10 @@ static bool up_configure_indexes(femu_services_t *svc, up_owned_t *owner, size_t
   femu_json_val_t *items = !why && count ? femu_arena_calloc(&next.arena, count, sizeof(*items)) : NULL;
   if (!why && count && !items) why = "out of memory";
   if (why) {
-    if (why == diagnostic) snprintf(reason, cap, "%s", why);
+    if (diagnostic[0]) snprintf(reason, cap, "%s", why);
     else snprintf(reason, cap, "%s: %s", path, why);
     femu_arena_destroy(&next.arena);
-    return false;
+    return diagnostic[0] ? 1 : 2;
   }
   size_t offset = 0;
   for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) {
@@ -35,15 +48,15 @@ static bool up_configure_indexes(femu_services_t *svc, up_owned_t *owner, size_t
     memcpy(items + offset, parts[i]->u.array_val.items, parts[i]->u.array_val.count * sizeof(*items));
     offset += parts[i]->u.array_val.count;
   }
-  if (!femu_fs_admin_configure_indexes(svc, db, source, path, reason, cap)) {
+  if (!up_install_indexes(svc, db, source, path, reason, cap)) {
     femu_arena_destroy(&next.arena);
-    return false;
+    return 1;
   }
   femu_arena_destroy(&owner->text_files[slot].arena);
   owner->text_files[slot] = next;
   owner->catalog = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {items, count}};
   svc->fs_text_indexes = &owner->catalog;
-  return true;
+  return 0;
 }
 
 /* Poll only on the outer event loop, between requests. Each source retains its own retry history. */
@@ -74,7 +87,7 @@ static bool up_apply_watch(femu_server_t *srv, up_watch_t *watch, femu_slice_t s
       snprintf(reason, 640U, "%s: %s", watch->path, detail);
       return false;
     }
-    return up_configure_indexes(svc, watch->owner, watch->slot, watch->database, source, watch->path, reason, 640U);
+    return up_configure_indexes(svc, watch->owner, watch->slot, watch->database, source, watch->path, reason, 640U) == 0;
   }
   uint32_t line = 0, column = 0;
   bool production = svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION;
@@ -113,14 +126,6 @@ static uint64_t up_now_ms(void) {
   return monotonic_ns() / 1000000U;
 }
 
-/* Diagnostics may contain user-supplied tokens and paths. Keep each warning on one line. */
-static void up_warn_text(const char *text) {
-  for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
-    if (*p < 32U || *p == 127U) fprintf(stderr, "\\x%02x", (unsigned)*p);
-    else fputc(*p, stderr);
-  }
-}
-
 static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
   if (!watch->path || !*watch->path || now < watch->next_ms) return;
   bool confirming = watch->confirming;
@@ -128,15 +133,9 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
   struct stat info;
   int failure = 0;
   char reason[640] = {0};
-  char *text = NULL;
-  if (stat(watch->path, &info)) failure = errno;
-  else if (!S_ISREG(info.st_mode)) failure = EINVAL;
-  else {
-    errno = 0;
-    text = read_appcheck_config(watch->path);
-    if (!text) failure = errno ? errno : EINVAL;
-    else if (stat(watch->path, &info)) failure = errno;
-  }
+  errno = 0;
+  char *text = read_regular_config(watch->path, &info);
+  if (!text) failure = errno ? errno : EINVAL;
   if (!failure) {
     femu_slice_t source = femu_slice_from_cstr(text);
     uint8_t digest[32];
@@ -177,9 +176,9 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
     if (confirming) fprintf(stderr, "warning: %s reload failed; keeping the last-known-good %s: ",
                             label, watch->kind == WATCH_INDEX ? "indexes" : "rules");
     else fprintf(stderr, "warning: %s reload scan failed: ", label);
-    if (failure < 0) up_warn_text(reason);
+    if (failure < 0) femu_diagnostic_text(reason);
     else {
-      up_warn_text(watch->path);
+      femu_diagnostic_text(watch->path);
       fprintf(stderr, ": %s (os error %d)", strerror(failure), failure);
     }
     fputc('\n', stderr);

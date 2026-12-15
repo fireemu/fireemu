@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "femu_diagnostic.h"
 #include "femu_http_drain_policy.h"
 #include "femu_control_diagnostics.h"
 #include "femu_serde_json.h"
@@ -1082,7 +1083,7 @@ static bool init_appcheck(femu_server_t *srv, const femu_server_config_t *cfg) {
   char err[256] = {0};
   if (config_json != NULL &&
       !femu_appcheck_configure(srv->services.appcheck, femu_slice_from_cstr(config_json), err, sizeof(err))) {
-    fprintf(stderr, "femu_server_init: invalid appCheck configuration: %s\n", err);
+    femu_diagnostic_line("femu_server_init: invalid appCheck configuration: %s", err);
     return false;
   }
   if (cfg->appcheck_targets != NULL) {
@@ -5532,11 +5533,11 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                (ov->tenant_id.len > 0U && memchr(ov->tenant_id.ptr, '\\', ov->tenant_id.len) != NULL);
     if (bad) {
       if (ov->tenant_id.len > 0U) {
-        fprintf(stderr, "cannot apply auth.configOverrides[%zu] to %.*s/tenants/%.*s\n", i,
+        femu_diagnostic_line("cannot apply auth.configOverrides[%zu] to %.*s/tenants/%.*s", i,
                 (int)ov->project_id.len, (const char *)ov->project_id.ptr,
                 (int)ov->tenant_id.len, (const char *)ov->tenant_id.ptr);
       } else {
-        fprintf(stderr, "cannot apply auth.configOverrides[%zu] to %.*s\n", i,
+        femu_diagnostic_line("cannot apply auth.configOverrides[%zu] to %.*s", i,
                 (int)ov->project_id.len, (const char *)ov->project_id.ptr);
       }
       femu_server_destroy(srv);
@@ -5549,11 +5550,11 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                (ov->tenant_id.len > 0U && memchr(ov->tenant_id.ptr, '\\', ov->tenant_id.len) != NULL);
     if (bad) {
       if (ov->tenant_id.len > 0U) {
-        fprintf(stderr, "cannot apply auth.passwordPolicyOverrides[%zu] to %.*s/tenants/%.*s\n", i,
+        femu_diagnostic_line("cannot apply auth.passwordPolicyOverrides[%zu] to %.*s/tenants/%.*s", i,
                 (int)ov->project_id.len, (const char *)ov->project_id.ptr,
                 (int)ov->tenant_id.len, (const char *)ov->tenant_id.ptr);
       } else {
-        fprintf(stderr, "cannot apply auth.passwordPolicyOverrides[%zu] to %.*s\n", i,
+        femu_diagnostic_line("cannot apply auth.passwordPolicyOverrides[%zu] to %.*s", i,
                 (int)ov->project_id.len, (const char *)ov->project_id.ptr);
       }
       femu_server_destroy(srv);
@@ -5616,7 +5617,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   if (auth_accounts.ptr != NULL) {
     const char *refusal = femu_auth_artifact_import_accounts_at(&srv->services, auth_accounts, &srv->scratch_arena, start);
     if (refusal != NULL) {
-      fprintf(stderr, "femu_cli up: cannot import Auth accounts: %s\n", refusal);
+      femu_diagnostic_line("femu_cli up: cannot import Auth accounts: %s", refusal);
       femu_server_destroy(srv);
       return false;
     }
@@ -5792,7 +5793,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
         sizeof(fn_err));
     if (srv->fn_rt == NULL) {
       if (!srv->refused_function_count)
-        fprintf(stderr, "femu_server_init: failed starting Functions runtime: %s\n",
+        femu_diagnostic_line("femu_server_init: failed starting Functions runtime: %s",
                 fn_err[0] ? fn_err : "unknown error");
       femu_server_destroy(srv);
       return false;

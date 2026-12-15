@@ -4167,6 +4167,15 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
                                      const char *path,
                                      char *err,
                                      size_t err_cap) {
+  return femu_fs_admin_configure_indexes_counted(svc, database, text, path, err, err_cap, NULL);
+}
+
+bool femu_fs_admin_configure_indexes_counted(femu_services_t *svc,
+                                     femu_slice_t database,
+                                     femu_slice_t text,
+                                     const char *path,
+                                     char *err,
+                                     size_t err_cap, size_t *search_count) {
   femu_fs_admin_t *a = fsa_of(svc);
   if (a == NULL) return fsa_cfg_fail(err, err_cap, "%s: out of memory", path);
   if (database.len >= FSA_ID_MAX) return fsa_cfg_fail(err, err_cap, "%s: the database id is too long", path);
@@ -4280,6 +4289,7 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
   slot->count = count;
   slot->overrides = overrides;
   slot->override_count = override_count;
+  if (search_count) *search_count = n - count;
   return true;
 }
 

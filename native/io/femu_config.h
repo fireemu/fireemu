@@ -150,6 +150,7 @@ char *femu_config_display_path(const char *path);
 
 const char *femu_config_load_text_indexes(const femu_config_t *cfg, femu_arena_t *arena, const femu_json_val_t **out,
                                           char *detail, size_t capacity);
+/* Only collection identifier failures populate diagnostic. Their messages stand alone. */
 const char *femu_config_file_text_indexes(femu_slice_t source, femu_slice_t project, const char *database,
                                           bool exact, femu_arena_t *arena, femu_json_val_t *out, char diagnostic[128]);
 const char *femu_config_text_indexes(femu_slice_t json, femu_arena_t *arena, const femu_json_val_t **out);

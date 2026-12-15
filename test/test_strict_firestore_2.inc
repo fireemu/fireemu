@@ -2114,7 +2114,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   /* Index files: a refused definition (of a database after the first) and a missing file stop the start. */
   {
     const char *const a[] = SF2_UP("--config", cfg_emulator, "--firebase-json", fb_bad_idx);
-    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 1);
     CHECK(strcmp(errout, "error: index without collectionGroup\n") == 0);
     const char *const b[] = SF2_UP("--config", cfg_emulator, "--firebase-json", fb_missing_idx);
     CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);

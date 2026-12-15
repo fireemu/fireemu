@@ -1774,6 +1774,18 @@ static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *r
   return rt_complete_attempt_inner(rt, true, rec, ok, failure, now_ms, status, has_response, history_timeout, history_error);
 }
 
+static void fn_db_diagnostic(fn_dynbuf_t *out, femu_slice_t field) {
+  size_t start = 0;
+  for (size_t i = 0; i < field.len; ++i) {
+    unsigned byte = field.ptr[i];
+    if (byte >= 32U && byte != 127U) continue;
+    if (i > start) fn_db_append(out, (const char *)field.ptr + start, i - start);
+    fn_db_printf(out, "\\x%02x", byte);
+    start = i + 1;
+  }
+  if (start < field.len) fn_db_append(out, (const char *)field.ptr + start, field.len - start);
+}
+
 /* Use the final registry so a manifest override replaces the discovery warnings too. */
 static bool rt_check_ignored(const femu_fn_registry_t *reg, bool report, femu_arena_t *arena,
                              char *error, size_t cap) {
@@ -1806,14 +1818,14 @@ static bool rt_check_ignored(const femu_fn_registry_t *reg, bool report, femu_ar
       if (fatal++ != 0U) fn_db_puts(out, "; ");
     } else {
       fn_db_puts(out, "warning: functions[");
-      fn_db_append(out, (const char *)fields[1].ptr, fields[1].len);
+      fn_db_diagnostic(out, fields[1]);
       fn_db_puts(out, "-");
     }
-    fn_db_append(out, (const char *)fields[2].ptr, fields[2].len);
+    fn_db_diagnostic(out, fields[2]);
     fn_db_puts(out, reject ? " (" : "]: function ignored (");
-    fn_db_append(out, (const char *)fields[3].ptr, fields[3].len);
+    fn_db_diagnostic(out, fields[3]);
     fn_db_puts(out, "): ");
-    fn_db_append(out, (const char *)fields[4].ptr, fields[4].len);
+    fn_db_diagnostic(out, fields[4]);
     if (!reject) fn_db_puts(out, "\n");
   }
   if (failures.oom || warnings.oom) {
