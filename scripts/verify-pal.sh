@@ -146,9 +146,9 @@ verify_kernel "femu_cow_btree" "native/store/femu_cow_btree.c" \
 verify_kernel "femu_json" "native/json/femu_json.c" \
   femu_json_is_ws femu_json_utf8_scalar_len femu_json_skip_ws femu_json_decimal_append
 
-# 6. femu_crypto.{h,c} (5 kernels)
+# 6. femu_crypto.{h,c} (6 kernels)
 verify_kernel "femu_crypto" "native/crypto/femu_crypto.c" \
-  femu_b64url_encoded_len femu_b64url_decoded_len femu_sha256_rotr32 femu_crc32c_byte_sw femu_sha256_compress_block
+  femu_b64url_encoded_len femu_b64url_decoded_len femu_sha256_rotr32 femu_crc32c_byte_sw femu_sha256_compress_block rsa_quarter
 
 # 7. femu_clock.{h,c} (5 kernels)
 verify_kernel "femu_clock" "native/io/femu_clock.c" \

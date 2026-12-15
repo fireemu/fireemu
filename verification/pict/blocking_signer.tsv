@@ -1,0 +1,5 @@
+Seed	Mode	Fixture
+42	exact	no
+123456789	exact	yes
+42	explicit	yes
+123456789	explicit	no

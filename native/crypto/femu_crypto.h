@@ -223,6 +223,8 @@ typedef struct {
   uint64_t d[FEMU_RSA2048_LIMBS];
 } femu_rsa2048_key_t;
 
+/* Reproducible emulator keys only. Anyone knowing the seed can reproduce the private key. */
+bool femu_rsa2048_generate_seeded(femu_rsa2048_key_t *out_key, uint64_t seed);
 bool femu_rsa2048_generate(femu_rsa2048_key_t *out_key);
 /* Like the synchronous generator, with cancellation between prime candidates when `cancel` is non-NULL. */
 bool femu_rsa2048_generate_cancellable(femu_rsa2048_key_t *out_key, bool (*cancel)(const void *), const void *ctx);

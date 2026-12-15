@@ -23,6 +23,18 @@ int64_t nondet_i64(void);
 
 /* Bounded CBMC proof of non-recursive memcomparable encoders & Pulse-extracted Protobuf wire scanner */
 void proof_order_key_bounds(void) {
+  /* An empty message is valid protobuf but cannot be stored as a Firestore Value. */
+  femu_arena_t arena = {0};
+  femu_slice_t empty = {0};
+  pb_raw_value_t root;
+  bool retain = nondet_u8() != 0U;
+  femu_codec_err_t raw_status = femu_pb_decode_raw_value(empty, &arena, retain, &root);
+  assert(raw_status == FEMU_CODEC_OK && root.active_fno == 0U);
+  assert(root.retain_pipeline_messages == retain);
+  femu_value_t value;
+  femu_codec_err_t storage_status = femu_pb_decode_firestore_value(empty, &arena, &value);
+  assert(storage_status == FEMU_CODEC_ERR_MISSING_VALUE_TYPE);
+
   /* 1. 80-bit int64 number key strict monotonicity across arbitrary 64-bit signed integers */
   int64_t ia = nondet_i64();
   int64_t ib = nondet_i64();

@@ -2020,6 +2020,7 @@ static int cmd_up(int argc, char **argv) {
   /* Without a `firebase.json` named (`--firebase-json` or the configuration's `firebaseJson`), the one in the working
    * directory still gives the Functions source, as it did before this build read `firebase.json` itself. A named one
    * is read whole (`apply_up_firebase_json`) and stands alone. */
+  cfg.functions_selected = functions_selected;
   if (cfg.functions_dir == NULL && !owned.has_firebase_json && !owned.no_config_discovery && functions_selected) {
     char error[512];
     if (!access("firebase.json", F_OK) &&
@@ -2487,22 +2488,16 @@ int main(int argc, char **argv) {
       int kind = line[0] - '0';
       femu_slice_t input = femu_slice_from_bytes(wire, len);
       if (kind <= 1) {
-        femu_fs_doc_t doc = {0};
-        femu_value_t value;
-        femu_map_entry_t entry = {femu_slice_from_cstr("v"), &value};
-        if (kind == 0) {
-          if (femu_pb_decode_firestore_value(input, &arena, &value) != FEMU_CODEC_OK) goto pb_rejected;
-          doc.name = femu_slice_from_cstr("");
-          doc.fields_map.kind = FEMU_VAL_MAP;
-          doc.fields_map.u.map_val.entries = &entry;
-          doc.fields_map.u.map_val.count = 1U;
-        } else if (!femu_fs_pb_to_doc_fields(input, &arena, &doc.name, &doc.fields_map)) {
-          goto pb_rejected;
-        }
         femu_slice_t encoded;
-        if (!femu_fs_doc_to_pb(&doc, NULL, &arena, &encoded)) {
-          rc = 3;
-          break;
+        if (kind == 0) {
+          if (!femu_fs_roundtrip_pb_value(input, &arena, &encoded)) goto pb_rejected;
+        } else {
+          femu_fs_doc_t doc = {0};
+          if (!femu_fs_pb_to_doc_fields(input, &arena, &doc.name, &doc.fields_map)) goto pb_rejected;
+          if (!femu_fs_doc_to_pb(&doc, NULL, &arena, &encoded)) {
+            rc = 3;
+            break;
+          }
         }
         printf("OK ");
         print_hex(encoded.ptr, encoded.len);

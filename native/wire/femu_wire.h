@@ -86,6 +86,9 @@ typedef enum {
   FEMU_WIRE_ERR_GRPC_BAD_FLAG
 } femu_wire_err_t;
 
+/* Map a rejected request head to hyper's empty response after handling service-specific errors. */
+uint16_t femu_http1_parse_error_status(femu_wire_err_t error, femu_slice_t input, const char **reason);
+
 typedef enum {
   FEMU_CONN_PROTO_NEED_MORE = 0,
   FEMU_CONN_PROTO_H2C,

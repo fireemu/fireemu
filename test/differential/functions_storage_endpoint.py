@@ -101,6 +101,10 @@ def observe(binary, reference, root, modules, functions_port, row):
 
         log = root / "daemon.log"
         env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(root / "home"), "LANG": "C"}
+        if reference:
+            # A reference built outside a release package has no runner beside it.
+            env["FIREEMU_RUNNER_NODE"] = os.environ.get(
+                "FIREEMU_RUNNER_NODE", str(Path(modules).resolve().parents[1] / "tools/runner-node/index.mjs"))
         with log.open("w") as stream:
             child = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.STDOUT)
             try:

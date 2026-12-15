@@ -1,0 +1,117 @@
+"""Compare HTTP/1 parser refusals. Usage: http1_rfc9112_errors.py NATIVE_CLI REFERENCE_CLI."""
+
+import csv
+import http.client
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+from functions_storage_endpoint import fixture, local_port, ROOT
+from ui_service_selection import wait_ready
+
+TABLE = ROOT / "verification/pict/http1-rfc9112-errors.tsv"
+HOSTS = dict(auth="FIREBASE_AUTH_EMULATOR_HOST", firestore="FIRESTORE_EMULATOR_HOST",
+             storage="FIREBASE_STORAGE_EMULATOR_HOST", functions="FIREEMU_FUNCTIONS_HOST",
+             database="FIREBASE_DATABASE_EMULATOR_HOST", pubsub="PUBSUB_EMULATOR_HOST",
+             hosting="FIREEMU_HOSTING_HOST", hub="FIREBASE_EMULATOR_HUB")
+
+
+def request(port, section):
+    path = b"/v1/sessions" if port == "control" else b"/"
+    line = b"GET " + path + b" HTTP/1.1"
+    # RFC 9112 sections. Field values and limits also use RFC 9110 sections 5.5 and 5.4.
+    lines = {"2.3_version": line[:-3] + b"9.0", "3.1_method": b"G@T" + line[3:],
+             "3_long": b"GET /" + b"a" * 65536 + b" HTTP/1.1",
+             "3.2_target": b"GET /bad\tpath HTTP/1.1"}
+    fields = {"2.2_cr": b"X: a\rb", "5_name": b"X@: v", "5_value": b"X: a\x01b",
+              "5_del": b"X: a\x7fb",
+              "5.1_space": b"X : v", "5.2_fold": b"X: a\r\n b", "5_count": b"X: v\r\n" * 99 + b"X: v",
+              "6.3_length": b"Content-Length: invalid",
+              "6.3_conflict": b"Content-Length: 0\r\nContent-Length: 1",
+              "6.3_coding": b"Transfer-Encoding: gzip"}
+    assert section in lines or section in fields
+    return lines.get(section, line) + b"\r\nHost: localhost\r\n" + fields.get(section, b"") + (b"\r\n" if section in fields else b"") + b"\r\n"
+
+
+def exchange(port, data):
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+        sock.sendall(data)
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            body = response.read()
+            try:
+                closed = sock.recv(1) == b""
+            except ConnectionResetError:
+                closed = True
+            except TimeoutError:
+                closed = False
+            return response.status, response.getheader("Content-Type"), body, closed
+
+
+def observe(binary, reference, profile, rows, root):
+    modules = Path(os.environ.get("FEMU_REFERENCE_REPO", Path.home() / "work/firebase-emulator")) / "tools/sdk-smoke/node_modules"
+    config = fixture(root, modules, dict(Profile=profile, Dotenv="absent", Environment="ordinary"))
+    (root / "public").mkdir()
+    project = root / "firebase.json"
+    project.write_text('{"hosting":{"public":"public"}}')
+    ready = root / "ready.json"
+    args = [binary, "up", "--project", "demo-http", "--config", config, "--firebase-json", project,
+            "--only", "auth,firestore,database,pubsub,functions,hosting,storage", "--owner-stdin",
+            "--ready-file", ready, "--ui-port", "auto", "--hub-port", "auto"]
+    for name in ("http", "firestore", "database", "pubsub", "functions", "tasks", "hosting", "storage"):
+        args.extend([f"--{name}-port", "0"])
+    args.extend(["--eventarc-port", "0", "--logging-port", "0"])
+    env = os.environ.copy()
+    if reference:
+        env["FIREEMU_RUNNER_NODE"] = str(modules.parents[1] / "runner-node/index.mjs")
+    else:
+        args.extend(["--runner-script", ROOT / "tools/runner-node/femu_runner.mjs"])
+    with tempfile.NamedTemporaryFile() as log:
+        child = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=log, stderr=log)
+        try:
+            state, ui = wait_ready(child, ready, Path(log.name))
+            ports = {key: local_port(state["environment"][name]) for key, name in HOSTS.items()}
+            ports.update(ui=ui, control=local_port(urlsplit(state["controlUrl"]).netloc))
+            answers = {(p, s): exchange(ports[p], request(p, s)) for p, s in rows}
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        assert child.returncode == 0, child.returncode
+        return answers
+
+
+def summary(answer):
+    status, content_type, body, closed = answer
+    return status, content_type, len(body), closed
+
+
+def main(native, reference):
+    with TABLE.open() as table:
+        cases = list(csv.DictReader(table, delimiter="\t"))
+    differences = 0
+    for profile in ("emulator", "strict"):
+        rows = [(r["Port"], r["Section"]) for r in cases if r["Profile"] == profile]
+        results = []
+        for index, binary in enumerate((native, reference)):
+            with tempfile.TemporaryDirectory() as directory:
+                results.append(observe(Path(binary).resolve(), index, profile, rows, Path(directory)))
+        for key in rows:
+            left, right = (result[key] for result in results)
+            if left != right or right[0] < 400:
+                differences += 1
+                if differences <= 10:
+                    print(profile, key, "native", summary(left), "reference", summary(right))
+    print(len(cases), "cases,", differences, "differences")
+    return int(bool(differences))
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:]))

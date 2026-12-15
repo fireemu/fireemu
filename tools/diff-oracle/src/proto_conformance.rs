@@ -171,6 +171,16 @@ fn boundaries() -> Vec<Case> {
     }
     for (kind, hex) in [
         (0, ""),
+        (0, "f80101"),         // Unknown fields leave the oneof unset.
+        (0, "4a020a00"),       // An empty Value still occupies an array element.
+        (0, "32050a030a016b"), // A missing map value defaults to an empty Value.
+        (0, "a20100"), // Function
+        (0, "aa0100"), // Pipeline
+        (0, "a201030a0166a2010412021001"), // Merge name and argument.
+        (0, "aa01050a030a0173aa01020a00"), // Append a second stage.
+        (0, "a201030a01661001a20100"), // A different member clears the name.
+        (0, "4a050a03aa0100"), // Pipeline inside an array.
+        (0, "a201030a01ff1001"), // Validate even a replaced message.
         (0, "108100"),
         (0, "900001"),
         (0, "108080808080808080808000"),
@@ -312,11 +322,15 @@ fn normalize(kind: usize, line: String) -> String {
         return line;
     }
     let encoded = from_hex_bytes(line.strip_prefix("OK ").unwrap());
-    let doc = pb::Document::decode(&encoded[..]).expect("invalid C document encoding");
     let bytes = if kind == 0 {
-        doc.fields["v"].encode_to_vec()
+        // A synthetic Document and map entry would consume two extra recursion levels.
+        pb::Value::decode(&encoded[..])
+            .expect("invalid C Value encoding")
+            .encode_to_vec()
     } else {
-        doc.encode_to_vec()
+        pb::Document::decode(&encoded[..])
+            .expect("invalid C document encoding")
+            .encode_to_vec()
     };
     format!("OK {}", to_hex(&bytes))
 }

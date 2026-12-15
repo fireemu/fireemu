@@ -433,6 +433,8 @@ def sample(root, binary, reference, modules, port, profile, rows, retries):
     else:
         args += ["--runner-script", ROOT / "tools/runner-node/femu_runner.mjs"]
     env = {"PATH": os.environ["PATH"], "HOME": str(root / "home"), "LANG": "C"}
+    # A reference built outside a release package finds its Node runner only through this variable.
+    env.update({key: os.environ[key] for key in ("FIREEMU_RUNNER_NODE",) if key in os.environ})
     if not reference:
         env.update({key: os.environ[key] for key in ("TMT_C_TRACE_DIR", "TMT_C_MUTANT") if key in os.environ})
     with log.open("w") as output:

@@ -180,3 +180,18 @@ void proof_rsa_public_inputs(void) {
   assert(limbs[1] == bytes[0]);
   for (size_t i = 0U; i < 8U; i++) assert((uint8_t)(limbs[0] >> (8U * i)) == bytes[8U - i]);
 }
+
+void proof_blocking_seed_stream(void) {
+  rsa_seed_stream_t stream;
+  rsa_seed_init(&stream, nondet_u64());
+  assert(stream.counter == 0);
+  struct {
+    uint8_t left, bytes[64], right;
+  } block = {0};
+  rsa_seed_block(&stream, block.bytes);
+  assert(stream.counter == 1);
+  assert(block.left == 0 && block.right == 0);
+  secure_zero_mem(&stream, sizeof stream);
+  for (unsigned i = 0; i < 8; ++i) assert(stream.key[i] == 0);
+  assert(stream.counter == 0);
+}

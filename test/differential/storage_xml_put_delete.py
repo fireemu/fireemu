@@ -134,16 +134,6 @@ def exercise(host, index, case):
 
 
 # Known differences, each with its issue: a pin that stops differing fails the comparison so it is removed.
-KNOWN = {
-    # docs.local/issues/open/2026-12-14-storage-raw-route-keywords.md: the strict bucket DELETE is recognised on the
-    # decoded path, the reference's on the path as sent.
-    ("strict", "raw-DELETE-/%73torage/v1/b/x"),
-    # Same issue: the strict refusal of an invalid bucket on the upload path spells the charset in upper case.
-    ("strict", "raw-PUT-/upload/storage/v1/b/x/o"),
-    ("strict", "raw-DELETE-/upload/storage/v1/b/x/o"),
-}
-
-
 def main():
     native, rust = [Path(arg).resolve() for arg in sys.argv[1:3]]
     differences, total = [], 0
@@ -152,17 +142,13 @@ def main():
         actual = observe(native, False, profile, CASES, exercise)
         total += len(CASES)
         for left, right in zip(expected, actual):
-            pinned = (profile, left[0]) in KNOWN
-            if (left != right) != pinned:
+            if left != right:
                 differences.append((profile, left, right))
     for profile, left, right in differences[:10]:
-        if (profile, left[0]) in KNOWN:
-            print(f"{profile} {left[0]}: pinned as a known difference but now matches; remove the pin", file=sys.stderr)
-            continue
         print(f"{profile} {left[0]}\n  reference {left[1:]}\n  server    {right[1:]}", file=sys.stderr)
     if differences:
         sys.exit(f"storage_xml_put_delete: {len(differences)} differences in {total} cases")
-    print(f"storage_xml_put_delete: {total - len(KNOWN)} cases matched, {len(KNOWN)} known differences")
+    print(f"storage_xml_put_delete: {total} cases matched")
 
 
 if __name__ == "__main__":

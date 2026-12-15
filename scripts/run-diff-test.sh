@@ -3,6 +3,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd)
+# The Functions differential tests start both emulators with an empty HOME. Volta's node shim does not answer there
+# (`node --version` hangs), so the runners never say hello. Resolve the real node with the caller's HOME and put its
+# directory first, so every child process runs it directly.
+if real_node=$(node -p process.execPath 2>/dev/null) && [ -x "$real_node" ]; then
+  PATH="$(dirname "$real_node"):$PATH"
+  export PATH
+fi
 mkdir -p "$root/build"
 run_dir=$(mktemp -d "$root/build/diff-oracle-run.XXXXXXXX")
 trap 'rm -f "$run_dir/oracle"; rmdir "$run_dir"' EXIT

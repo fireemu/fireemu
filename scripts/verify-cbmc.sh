@@ -263,6 +263,7 @@ harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomi
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_overwrite 0 "" "$BTREE_SNAP_ARGS"
 harness verification/cbmc/verify_json_crypto.c proof_crypto_standard_alphabet 0 "" "--object-bits 12"
 harness verification/cbmc/verify_json_crypto.c proof_rsa_public_inputs 0 "" "--object-bits 12 --unwind 10 --unwindset memcmp.0:1025"
+harness verification/cbmc/verify_json_crypto.c proof_blocking_seed_stream 0 "" "--object-bits 12 --unwind 66"
 harness verification/cbmc/verify_json_crypto.c proof_crypto_ct_and_b64url 0 "" "--object-bits 12 --unwind 5"
 
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_leaf 0 "" "$BTREE_UPSERT_ARGS"
@@ -434,6 +435,7 @@ harness verification/cbmc/verify_fn_database.c proof_fn_database 0 "" "--unsigne
 harness verification/cbmc/verify_fn_message_ids.c proof_fn_message_ids 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_cli_hub_clients.c proof_cli_hub_clients 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_config_show_filter.c proof_config_show_filter 0 "" "--unsigned-overflow-check"
+harness verification/cbmc/verify_http1_errors.c proof_http1_errors 0 "" "--unwind 12 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_http_budget_target 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_http_budget.c proof_storage_chunk_progress 0 "" "--unwind 6 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_auth.c proof_storage_spill_bounds 0 "" "--unwind 6 --unsigned-overflow-check"

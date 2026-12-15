@@ -1791,11 +1791,12 @@ static void auth_format_whole_second(int64_t ms, char out[FEMU_RFC3339_MAX_BYTES
   }
 }
 
-/* `metadata.creationTime` and `metadata.lastSignInTime` are cut to the whole second, and the latter is
+/* Signed blocking tokens carry epoch milliseconds. Other events use whole-second timestamps. The last sign-in is
  * absent while the account never signed in (reference `events.rs`, `user_record_json`). `signing_in` is the
  * view a blocking function gets: the sign-in in progress counts as the last one, and so does the creation. */
 static bool serialize_auth_event_user_record(const auth_user_rec_t *u,
                                              bool signing_in,
+                                             bool signed_token,
                                              femu_i128_t now,
                                              femu_arena_t *arena,
                                              femu_slice_t *out_json) {
@@ -1824,10 +1825,17 @@ static bool serialize_auth_event_user_record(const auth_user_rec_t *u,
   else (void)femu_sbuf_puts(&b, "null");
   (void)femu_sbuf_puts(&b, u->disabled ? ",\"disabled\":true" : ",\"disabled\":false");
   (void)femu_sbuf_puts(&b, ",\"metadata\":{\"creationTime\":");
-  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(rfc_created));
-  if (has_signed_in) {
-    (void)femu_sbuf_puts(&b, ",\"lastSignInTime\":");
-    (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(rfc_signed_in));
+  if (signed_token) {
+    char millis[96];
+    snprintf(millis, sizeof millis, "%" PRId64 ",\"lastSignInTime\":%" PRId64,
+             u->has_created_at ? u->created_at_ms : now_ms, now_ms);
+    (void)femu_sbuf_puts(&b, millis);
+  } else {
+    (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(rfc_created));
+    if (has_signed_in) {
+      (void)femu_sbuf_puts(&b, ",\"lastSignInTime\":");
+      (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(rfc_signed_in));
+    }
   }
   (void)femu_sbuf_puts(&b, "},\"providerData\":[");
   bool first_p = true;
@@ -1859,6 +1867,11 @@ static bool serialize_auth_event_user_record(const auth_user_rec_t *u,
       (void)femu_sbuf_puts(&b, ",\"email\":");
       (void)femu_sbuf_put_json_str(&b, u->providers[i].email);
     }
+    if (signed_token) {
+      const auth_idp_info_t *provider = &u->providers[i];
+      auth_put_profile_str(&b, ",\"displayName\":", provider->display_name, provider->display_name_empty);
+      auth_put_profile_str(&b, ",\"photoURL\":", provider->photo_url, provider->photo_url_empty);
+    }
     (void)femu_sbuf_puts(&b, "}");
   }
   (void)femu_sbuf_puts(&b, "],\"customClaims\":");
@@ -1872,6 +1885,15 @@ static bool serialize_auth_event_user_record(const auth_user_rec_t *u,
   } else {
     (void)femu_sbuf_puts(&b, "{}");
   }
+  femu_slice_t tenant = auth_tenant_current();
+  if (signed_token && u->mfa_factors) {
+    (void)femu_sbuf_puts(&b, ",\"mfaInfo\":");
+    auth_put_mfa_info(&b, u->mfa_factors, false);
+  }
+  if (signed_token && tenant.len) {
+    (void)femu_sbuf_puts(&b, ",\"tenantId\":");
+    (void)femu_sbuf_put_json_str(&b, tenant);
+  }
   (void)femu_sbuf_puts(&b, ",\"tokensValidAfterTime\":null}");
   return femu_sbuf_finish_arena(&b, out_json);
 }
@@ -1883,7 +1905,7 @@ static bool auth_stage_user_event(femu_services_t *svc,
                                   femu_arena_t *arena) {
   if (svc->on_auth_stage_event == NULL) return true;
   femu_slice_t uev_json;
-  if (!serialize_auth_event_user_record(u, false, now, arena, &uev_json)) return false;
+  if (!serialize_auth_event_user_record(u, false, false, now, arena, &uev_json)) return false;
   if (!svc->on_auth_stage_event(svc->trigger_ctx, kind, uev_json, now)) {
     if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
     return false;
@@ -2264,12 +2286,13 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
   if (svc->on_auth_blocking == NULL) return true;
 
   femu_slice_t uev_json = femu_slice_from_cstr("{}");
-  if (u != NULL && !serialize_auth_event_user_record(u, true, now, arena, &uev_json)) {
+  bool signed_token = svc->profile.kind == FEMU_PROFILE_STRICT && svc->profile.functions_auth_blocking_token_production;
+  if (u != NULL && !serialize_auth_event_user_record(u, true, signed_token, now, arena, &uev_json)) {
     (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     return false;
   }
 
-  const size_t kOverridesCap = 16384U;
+  const size_t kOverridesCap = FEMU_AUTH_BLOCKING_RESPONSE_LIMIT;
   char *overrides_buf = (char *)femu_arena_alloc(arena, kOverridesCap);
   if (overrides_buf == NULL) {
     (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -2498,22 +2521,38 @@ static bool auth_run_before_sign_in_with_ctx(femu_services_t *svc,
   return true;
 }
 
-static bool auth_run_before_sign_in(femu_services_t *svc,
-                                    bool is_new_account,
-                                    auth_user_rec_t *u,
-                                    femu_i128_t now,
-                                    femu_arena_t *arena,
-                                    const femu_json_val_t **out_session_claims,
-                                    auth_blocking_delta_t *out_delta,
-                                    auth_new_account_refusal_t *refusal,
-                                    uint16_t *out_status,
-                                    const char **out_reason,
-                                    const char **out_content_type,
-                                    femu_slice_t *out_body) {
-  return auth_run_before_sign_in_with_ctx(
-      svc, is_new_account, u,
-      femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
-      now, arena, out_session_claims, out_delta, refusal, out_status, out_reason, out_content_type, out_body);
+/* Google's fixture profile is a projection of the assertion. Never forward the encoded credential here. */
+static bool auth_blocking_profile(femu_arena_t *arena, femu_slice_t provider, const femu_json_val_t *claims,
+                                  femu_slice_t *out) {
+  if (!femu_slice_eq(provider, femu_slice_from_cstr("google.com")))
+    return femu_json_write(claims, arena, out) == FEMU_JSON_OK;
+  static const char *const keys[] = {"email", "family_name", "given_name", "granted_scopes", "id",
+                                     "locale", "name", "picture", "verified_email"};
+  femu_json_val_t values[9] = {0};
+  femu_json_member_t members[9];
+  for (size_t i = 0; i < 9; ++i) {
+    members[i].key = femu_slice_from_cstr(keys[i]);
+    members[i].value = &values[i];
+    const femu_json_val_t *v = femu_json_object_get(claims, members[i].key);
+    if (v && (v->kind == FEMU_JSON_STRING || i == 1 || i == 2)) values[i] = *v;
+  }
+  bool email = values[0].kind == FEMU_JSON_STRING;
+  if (email) {
+    femu_slice_t key = auth_email_key(arena, values[0].u.str_val);
+    if (!key.ptr) return false;
+    values[0].u.str_val = auth_stored_email(key);
+  }
+  values[3].kind = values[4].kind = values[5].kind = FEMU_JSON_STRING;
+  values[3].u.str_val = femu_slice_from_cstr(email
+      ? "openid https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email"
+      : "openid https://www.googleapis.com/auth/userinfo.profile");
+  values[4].u.str_val = auth_json_str_member(claims, "sub");
+  values[5].u.str_val = femu_slice_from_cstr("en");
+  const femu_json_val_t *verified = femu_json_object_get(claims, femu_slice_from_cstr("email_verified"));
+  values[8].kind = FEMU_JSON_BOOL;
+  values[8].u.bool_val = verified && verified->kind == FEMU_JSON_BOOL && verified->u.bool_val;
+  femu_json_val_t profile = {.kind = FEMU_JSON_OBJECT, .u.object_val = {members, 9}};
+  return femu_json_write(&profile, arena, out) == FEMU_JSON_OK;
 }
 
 static bool auth_build_idp_blocking_ctx(femu_arena_t *arena,
@@ -2522,12 +2561,19 @@ static bool auth_build_idp_blocking_ctx(femu_arena_t *arena,
                                         femu_slice_t id_tok,
                                         femu_slice_t acc_tok,
                                         femu_slice_t ref_tok,
+                                        femu_slice_t profile,
                                         femu_slice_t *out) {
   femu_sbuf_t sb;
   femu_sbuf_init(&sb, arena, 256U);
   femu_sbuf_puts(&sb, "{\"eventType\":\"");
   femu_sbuf_puts(&sb, event_type);
   femu_sbuf_puts(&sb, "\"");
+  femu_sbuf_puts(&sb, ",\"signInMethod\":");
+  femu_sbuf_put_json_str(&sb, provider_id);
+  if (profile.len) {
+    femu_sbuf_puts(&sb, ",\"rawUserInfo\":");
+    femu_sbuf_put_json_str(&sb, profile);
+  }
   if (id_tok.len > 0U || acc_tok.len > 0U || ref_tok.len > 0U) {
     femu_sbuf_puts(&sb, ",\"credential\":{\"providerId\":");
     femu_sbuf_put_json_str(&sb, provider_id);
@@ -3179,7 +3225,7 @@ static bool parse_idp_assertion(femu_slice_t raw_tok,
                                 femu_slice_t *out_email,
                                 bool *out_email_verified,
                                 femu_slice_t *out_dname,
-                                femu_slice_t *out_photo) {
+                                femu_slice_t *out_photo, femu_json_val_t *out_claims) {
   *out_sub = femu_slice_from_cstr("");
   *out_email = femu_slice_from_cstr("");
   *out_email_verified = femu_slice_eq(provider_id, femu_slice_from_cstr("google.com"));
@@ -3208,6 +3254,7 @@ static bool parse_idp_assertion(femu_slice_t raw_tok,
   if (femu_json_parse(json_sl, arena, &ja) != FEMU_JSON_OK || ja.kind != FEMU_JSON_OBJECT) {
     return false;
   }
+  *out_claims = ja;
   const femu_json_val_t *jsub = femu_json_object_get(&ja, femu_slice_from_cstr("sub"));
   if (jsub == NULL) jsub = femu_json_object_get(&ja, femu_slice_from_cstr("rawId"));
   if (jsub == NULL) jsub = femu_json_object_get(&ja, femu_slice_from_cstr("user_id"));
@@ -6958,9 +7005,8 @@ static bool auth_pending_attributes(const auth_user_rec_t *u, femu_slice_t key, 
   return true;
 }
 
-static bool auth_pending_blocking_ctx(const auth_user_rec_t *u, femu_slice_t key, femu_arena_t *arena,
-                                      femu_slice_t *out) {
-  *out = femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}");
+static bool auth_pending_blocking_ctx(const auth_user_rec_t *u, femu_slice_t key, femu_slice_t provider,
+                                      femu_arena_t *arena, femu_slice_t *out) {
   const femu_json_val_t *encoded = NULL;
   for (size_t i = 0U; u->mfa_pending != NULL && i < u->mfa_pending->u.array_val.count; i++) {
     const femu_json_val_t *p = &u->mfa_pending->u.array_val.items[i];
@@ -6969,7 +7015,11 @@ static bool auth_pending_blocking_ctx(const auth_user_rec_t *u, femu_slice_t key
       encoded = femu_json_object_get(p, femu_slice_from_cstr("blockingCtx64"));
     }
   }
-  if (encoded == NULL) return true;
+  if (encoded == NULL) {
+    femu_slice_t empty = femu_slice_from_cstr("");
+    return auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeSignIn",
+                                       provider, empty, empty, empty, empty, out);
+  }
   if (encoded->kind != FEMU_JSON_STRING) return false;
   femu_slice_t decoded;
   if (femu_base64url_decode(encoded->u.str_val, arena, &decoded) != FEMU_CRYPTO_OK) return false;
@@ -8330,7 +8380,7 @@ static bool auth_mfa_sign_in_finalize_phone(femu_services_t *svc,
     }
     if (pass == 0) {
       femu_slice_t bsi_ctx;
-      if (!auth_pending_blocking_ctx(&u, key, arena, &bsi_ctx)) return auth_reply_oom(arena, AUTH_OUT);
+      if (!auth_pending_blocking_ctx(&u, key, provider, arena, &bsi_ctx)) return auth_reply_oom(arena, AUTH_OUT);
       if (!auth_run_blocking_hook(svc, 1U, /* beforeSignIn */ &u, bsi_ctx,
                                   now, arena, &session_claims, NULL, &delta, AUTH_OUT)) {
         return true;
@@ -8419,7 +8469,7 @@ static bool auth_mfa_sign_in_finalize(femu_services_t *svc,
     if (verdict != AUTH_TOTP_ACCEPTED) return auth_reply_invalid(arena, "INVALID_CODE", AUTH_OUT);
     if (pass == 0) {
       femu_slice_t bsi_ctx;
-      if (!auth_pending_blocking_ctx(&u, key, arena, &bsi_ctx)) return auth_reply_oom(arena, AUTH_OUT);
+      if (!auth_pending_blocking_ctx(&u, key, provider, arena, &bsi_ctx)) return auth_reply_oom(arena, AUTH_OUT);
       if (!auth_run_blocking_hook(svc, 1U, /* beforeSignIn */ &u, bsi_ctx,
                                   now, arena, &session_claims, NULL, &delta, AUTH_OUT)) {
         return true;
@@ -10448,7 +10498,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (!auth_run_blocking_hook(svc,
                                   0U, /* beforeCreate */
                                   &urec,
-                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeCreate\"}"),
+                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeCreate\",\"signInMethod\":\"password\"}"),
                                   now,
                                   arena,
                                   NULL,
@@ -10462,8 +10512,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       /* beforeSignIn runs even when beforeCreate's response disabled the account; whether the new account
        * gets a session is decided after it is created (below). */
-      if (!auth_run_before_sign_in(svc, true, &urec, now, arena, &sess_claims, NULL, &su_refusal,
-                                   out_status, out_reason, out_content_type, out_body)) {
+      if (!auth_run_before_sign_in_with_ctx(svc, true, &urec,
+          femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\",\"signInMethod\":\"password\"}"),
+          now, arena, &sess_claims, NULL, &su_refusal, AUTH_OUT)) {
         return true;
       }
     }
@@ -10639,7 +10690,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (!auth_run_blocking_hook(svc,
                                 1U, /* beforeSignIn */
                                 &urec,
-                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\"}"),
+                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\",\"signInMethod\":\"password\"}"),
                                 now,
                                 arena,
                                 &sess_claims,
@@ -11155,12 +11206,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     }
 
     femu_slice_t raw_sub, a_email, a_dname, a_photo;
+    femu_json_val_t fixture_claims;
     bool a_ev = false;
     if (oidc_verified) {
       if (!auth_oidc_user_info(&oidc, arena, &raw_sub, &a_email, &a_ev, &a_dname, &a_photo)) {
         return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       }
-    } else if (!parse_idp_assertion(cred_tok, provider_id, arena, &raw_sub, &a_email, &a_ev, &a_dname, &a_photo)) {
+    } else if (!parse_idp_assertion(cred_tok, provider_id, arena, &raw_sub, &a_email, &a_ev, &a_dname, &a_photo, &fixture_claims)) {
       return auth_reply_invalid(arena, "INVALID_IDP_RESPONSE", out_status, out_reason, out_content_type, out_body);
     }
 
@@ -11513,7 +11565,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       uint64_t gate_tv = svc->next_token_version;
       if (assigned_new_tv) target_u.token_version = gate_tv;
-      femu_slice_t gate_blocking_ctx = femu_slice_from_bytes(NULL, 0U);
+      femu_slice_t gate_blocking_ctx = {0}, gate_profile = {0};
+      /* A pending sign-in exposes only the verified attributes retained with that credential. */
+      if (oidc_verified && svc->on_auth_blocking && svc->profile.functions_auth_blocking_token_production &&
+          femu_json_write(&gate_attributes, arena, &gate_profile) != FEMU_JSON_OK) {
+        femu_btree_destroy(&gate_staged);
+        return auth_reply_oom(arena, AUTH_OUT);
+      }
       if (svc->on_auth_blocking != NULL && svc->profile.auth_forward_inbound_credentials) {
         uint8_t allow_mask = 0U;
         if (svc->on_auth_blocking_policy != NULL) {
@@ -11529,10 +11587,18 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         femu_slice_t kept_ref = (allow_mask & 4U) != 0U ? inbound_ref_tok : femu_slice_from_bytes(NULL, 0U);
         if (kept_id.len > 0U || kept_acc.len > 0U || kept_ref.len > 0U) {
           if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeSignIn", provider_id,
-                                           kept_id, kept_acc, kept_ref, &gate_blocking_ctx)) {
+                                           kept_id, kept_acc, kept_ref, gate_profile, &gate_blocking_ctx)) {
             femu_btree_destroy(&gate_staged);
             return auth_reply_oom(arena, AUTH_OUT);
           }
+        }
+      }
+      if (gate_profile.len && !gate_blocking_ctx.len) {
+        femu_slice_t empty = {0};
+        if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeSignIn", provider_id,
+                                         empty, empty, empty, gate_profile, &gate_blocking_ctx)) {
+          femu_btree_destroy(&gate_staged);
+          return auth_reply_oom(arena, AUTH_OUT);
         }
       }
       bool answered = auth_begin_second_factor_staged_ex(
@@ -11541,6 +11607,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (answered && *out_status == 200U && assigned_new_tv) svc->next_token_version = gate_tv + 1ULL;
       return answered;
     }
+    femu_slice_t blocking_profile = {0};
+    if (svc->on_auth_blocking && svc->profile.kind == FEMU_PROFILE_STRICT &&
+        svc->profile.functions_auth_blocking_token_production &&
+        !auth_blocking_profile(arena, provider_id, oidc_verified ? &oidc.claims : &fixture_claims, &blocking_profile))
+      return auth_reply_oom(arena, AUTH_OUT);
     uint64_t idp_pre_tver = target_u.token_version;
     femu_slice_t ujson, id_tok, ref_tok = femu_slice_from_cstr("");
     femu_slice_t uk = auth_uid_key(arena, target_u.uid);
@@ -11560,7 +11631,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
       femu_slice_t bc_ctx;
       if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeCreate", provider_id,
-                                       inbound_id_tok, inbound_acc_tok, inbound_ref_tok, &bc_ctx)) {
+                                       inbound_id_tok, inbound_acc_tok, inbound_ref_tok, blocking_profile, &bc_ctx)) {
         return auth_reply_oom(arena, AUTH_OUT);
       }
       if (!auth_run_blocking_hook(svc,
@@ -11582,7 +11653,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     auth_new_account_refusal_t idp_refusal;
     femu_slice_t bsi_ctx;
     if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeSignIn", provider_id,
-                                     inbound_id_tok, inbound_acc_tok, inbound_ref_tok, &bsi_ctx)) {
+                                     inbound_id_tok, inbound_acc_tok, inbound_ref_tok, blocking_profile, &bsi_ctx)) {
       return auth_reply_oom(arena, AUTH_OUT);
     }
     if (!auth_run_before_sign_in_with_ctx(svc, is_new_user, &target_u, bsi_ctx, now, arena, &idp_sess_claims,
@@ -11842,6 +11913,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
   /* 3h. `accounts:sendOobCode` (EndUser & Admin `returnOobLink`) */
   if (femu_slice_eq(cm, femu_slice_from_cstr("sendOobCode"))) {
+    /* The Admin generator (project and tenant routes) refuses an array or scalar body before reading it, as the
+     * reference does since its fix for the panic on such bodies; a `null` body reads as an empty request. */
+    if (is_project_accounts && admin_bypass && jb.kind != FEMU_JSON_OBJECT && jb.kind != FEMU_JSON_NULL) {
+      return auth_reply_invalid(arena, "INVALID_ARGUMENT", out_status, out_reason, out_content_type, out_body);
+    }
     const femu_json_val_t *jret = femu_json_object_get(&jb, femu_slice_from_cstr("returnOobLink"));
     bool want_link = (jret != NULL && jret->kind == FEMU_JSON_BOOL && jret->u.bool_val);
     if (want_link && !admin_bypass) {
@@ -12047,31 +12123,23 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
     }
 
-    femu_sbuf_t email_ctx;
-    femu_sbuf_init(&email_ctx, arena, 192U + email.len);
-    (void)femu_sbuf_puts(&email_ctx, "{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSendEmail\",\"email\":");
-    (void)femu_sbuf_put_json_str(&email_ctx, email);
-    (void)femu_sbuf_puts(&email_ctx, ",\"emailType\":");
-    (void)femu_sbuf_put_json_str(&email_ctx, rtype);
-    (void)femu_sbuf_put_byte(&email_ctx, '}');
-    femu_slice_t email_ctx_sl;
-    if (!femu_sbuf_finish_arena(&email_ctx, &email_ctx_sl)) {
-      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-    }
-    if (!auth_run_blocking_hook(svc,
-                                2U, /* beforeSendEmail */
-                                NULL,
-                                email_ctx_sl,
-                                now,
-                                arena,
-                                NULL,
-                                NULL,
-                                NULL,
-                                out_status,
-                                out_reason,
-                                out_content_type,
-                                out_body)) {
-      return true;
+    /* Identity Platform invokes beforeSendEmail for password reset and email link sign-in. */
+    if (svc->profile.kind == FEMU_PROFILE_STRICT && (kind_id == 1U || kind_id == 2U)) {
+      femu_sbuf_t email_ctx;
+      femu_sbuf_init(&email_ctx, arena, 192U + email.len);
+      (void)femu_sbuf_puts(&email_ctx, "{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSendEmail\",\"email\":");
+      (void)femu_sbuf_put_json_str(&email_ctx, email);
+      (void)femu_sbuf_puts(&email_ctx, ",\"emailType\":");
+      (void)femu_sbuf_put_json_str(&email_ctx, kind_id == 2U ? femu_slice_from_cstr("EMAIL_SIGN_IN") : rtype);
+      femu_slice_t tenant = auth_tenant_current();
+      if (tenant.len) {
+        (void)femu_sbuf_puts(&email_ctx, ",\"tenantId\":");
+        (void)femu_sbuf_put_json_str(&email_ctx, tenant);
+      }
+      (void)femu_sbuf_put_byte(&email_ctx, '}');
+      femu_slice_t email_ctx_sl;
+      if (!femu_sbuf_finish_arena(&email_ctx, &email_ctx_sl)) return auth_reply_oom(arena, AUTH_OUT);
+      if (!auth_run_blocking_hook(svc, 2U, NULL, email_ctx_sl, now, arena, NULL, NULL, NULL, AUTH_OUT)) return true;
     }
 
     uint64_t seq = svc->next_oob_seq;
@@ -12466,14 +12534,15 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         !auth_run_blocking_hook(svc,
                                 0U, /* beforeCreate */
                                 &urec,
-                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeCreate\"}"),
+                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeCreate\",\"signInMethod\":\"emailLink\"}"),
                                 now, arena, NULL, NULL, NULL,
                                 out_status, out_reason, out_content_type, out_body)) {
       return true;
     }
     auth_new_account_refusal_t el_refusal;
-    if (!auth_run_before_sign_in(svc, is_new, &urec, now, arena, &el_sess_claims, &el_delta, &el_refusal,
-                                 out_status, out_reason, out_content_type, out_body)) {
+    if (!auth_run_before_sign_in_with_ctx(svc, is_new, &urec,
+          femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\",\"signInMethod\":\"emailLink\"}"),
+          now, arena, &el_sess_claims, &el_delta, &el_refusal, AUTH_OUT)) {
       return true;
     }
     if (!is_new && urec.disabled) {
@@ -12578,21 +12647,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (jph->u.str_val.len < 3U) {
       return auth_reply_invalid(arena, "INVALID_PHONE_NUMBER", out_status, out_reason, out_content_type, out_body);
     }
-    if (!auth_run_blocking_hook(svc,
-                                3U, /* beforeSendSms */
-                                NULL,
-                                femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSendSms\"}"),
-                                now,
-                                arena,
-                                NULL,
-                                NULL,
-                                NULL,
-                                out_status,
-                                out_reason,
-                                out_content_type,
-                                out_body)) {
-      return true;
-    }
+    /* The reference lists beforeSendSms but does not dispatch it for verification codes. */
     uint64_t seq = svc->next_oob_seq;
     femu_slice_t sinfo, vkey, vrec_sl, vcode;
     if (!auth_draw_phone_code(svc, jph->u.str_val, NULL, now, arena, &sinfo, &vkey, &vrec_sl, &vcode)) {
@@ -12723,7 +12778,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (!auth_run_blocking_hook(svc,
                                   0U, /* beforeCreate */
                                   &urec,
-                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeCreate\"}"),
+                                  femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeCreate\",\"signInMethod\":\"phone\"}"),
                                   now,
                                   arena,
                                   NULL,
@@ -12737,8 +12792,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       }
     }
     auth_new_account_refusal_t ph_refusal;
-    if (!auth_run_before_sign_in(svc, is_new, &urec, now, arena, &ph_sess_claims, &ph_delta, &ph_refusal,
-                                 out_status, out_reason, out_content_type, out_body)) {
+    if (!auth_run_before_sign_in_with_ctx(svc, is_new, &urec,
+          femu_slice_from_cstr("{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSignIn\",\"signInMethod\":\"phone\"}"),
+          now, arena, &ph_sess_claims, &ph_delta, &ph_refusal, AUTH_OUT)) {
       return true;
     }
     if (!is_new && urec.disabled) {

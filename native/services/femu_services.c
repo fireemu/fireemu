@@ -9,6 +9,7 @@
 #ifndef C2PULSE
 
 #include "femu_services.h"
+#include "femu_pb_raw_value.h"
 #include "femu_fault_plan.h"
 #include "femu_wc_target_capacity.h"
 #include "femu_listen_ids.h"
@@ -2444,6 +2445,79 @@ static bool encode_pb_geopoint_mode(svc_buf_t *b, double latitude, double longit
     p += 8U;
   }
   return sbuf_put_tag_len(b, 8U, p) && sbuf_put(b, gp, p);
+}
+
+/* Re-encode the merged wire tree before Firestore applies its domain restrictions.
+ * The reader bounds recursion, including map entries and unknown groups. */
+static bool encode_raw_pb_value(svc_buf_t *b, const pb_raw_value_t *v) {
+  if (!v || !v->active_fno) return true;
+  uint32_t field = v->active_fno;
+  switch (field) {
+    case 1U:
+      return sbuf_put_byte(b, 8U) && sbuf_put_byte(b, v->u.u64_val != 0U);
+    case 2U:
+      return sbuf_put_byte(b, 16U) && sbuf_put_varint(b, v->u.u64_val);
+    case 11U:
+      return sbuf_put_byte(b, 88U) && sbuf_put_varint(b, (uint64_t)(int32_t)v->u.u64_val);
+    case 3U:
+      return sbuf_put_byte(b, 25U) && sbuf_put(b, &v->u.u64_val, 8U);
+    case 5U: case 17U: case 18U: case 19U: case 22U:
+      return sbuf_put_tag_len(b, field, v->u.slice_val.len) &&
+             sbuf_put(b, v->u.slice_val.ptr, v->u.slice_val.len);
+    case 8U:
+      return encode_pb_geopoint_mode(b, v->u.gp.lat, v->u.gp.lng, true);
+    case 10U:
+      return encode_pb_timestamp_msg(b, field, (femu_timestamp_t){v->u.ts.seconds, (uint32_t)v->u.ts.nanos});
+    case 6U: case 9U: case 20U: case 21U:
+      break;
+    default:
+      return false;
+  }
+
+  svc_buf_t body;
+  sbuf_init(&body, b->arena, 0U);
+  bool ok = true;
+  if (field == 20U || field == 21U) {
+    /* Concatenation implements protobuf merge for validated submessages. */
+    for (const pb_message_part_t *part = v->u.message.head; ok && part; part = part->next) {
+      ok = sbuf_put(&body, part->payload.ptr, part->payload.len);
+    }
+  } else if (field == 9U) {
+    for (const pb_raw_array_node_t *n = v->u.arr.head; ok && n; n = n->next) {
+      svc_buf_t item;
+      sbuf_init(&item, b->arena, 0U);
+      ok = encode_raw_pb_value(&item, n->elem) &&
+           sbuf_put_tag_len(&body, 1U, item.len) && sbuf_put(&body, item.buf, item.len);
+      sbuf_free(&item);
+    }
+  } else {
+    for (const pb_raw_map_node_t *n = v->u.map.head; ok && n; n = n->next) {
+      svc_buf_t entry, item;
+      sbuf_init(&entry, b->arena, 0U);
+      sbuf_init(&item, b->arena, 0U);
+      ok = encode_raw_pb_value(&item, n->val) &&
+           sbuf_put_tag_len(&entry, 1U, n->key.len) && sbuf_put(&entry, n->key.ptr, n->key.len) &&
+           sbuf_put_tag_len(&entry, 2U, item.len) && sbuf_put(&entry, item.buf, item.len) &&
+           sbuf_put_tag_len(&body, 1U, entry.len) && sbuf_put(&body, entry.buf, entry.len);
+      sbuf_free(&item);
+      sbuf_free(&entry);
+    }
+  }
+  ok = ok && sbuf_put_tag_len(b, field, body.len) && sbuf_put(b, body.buf, body.len);
+  sbuf_free(&body);
+  return ok;
+}
+
+bool femu_fs_roundtrip_pb_value(femu_slice_t wire, femu_arena_t *arena, femu_slice_t *out) {
+  pb_raw_value_t root;
+  if (femu_pb_decode_raw_value(wire, arena, true, &root) != FEMU_CODEC_OK) return false;
+  svc_buf_t b;
+  sbuf_init(&b, arena, 0U);
+  if (!encode_raw_pb_value(&b, &root)) {
+    sbuf_free(&b);
+    return false;
+  }
+  return sbuf_finish_arena(&b, out);
 }
 
 static bool encode_pb_value_mode(svc_buf_t *b, const femu_value_t *fv, uint32_t depth, bool canonical) {
@@ -9054,7 +9128,39 @@ static bool fs_handle_put_rules(femu_services_t *svc,
   } else {
     has_jr = femu_json_parse(body, arena, &jr) == FEMU_JSON_OK;
   }
-  if (has_jr && jr.kind == FEMU_JSON_OBJECT) {
+  if (firestore_route) {
+    /* The Firestore route reads only the official envelope, in the reference's words (`fireemu-adapter-grpc`
+     * `rest/mod.rs` `security_rules_route`): `rules.files` must be an array holding one file whose `content` is a
+     * string. */
+    const femu_json_val_t *jrules =
+        jr.kind == FEMU_JSON_OBJECT ? femu_json_object_get(&jr, femu_slice_from_cstr("rules")) : NULL;
+    const femu_json_val_t *jfiles = (jrules != NULL && jrules->kind == FEMU_JSON_OBJECT)
+                                        ? femu_json_object_get(jrules, femu_slice_from_cstr("files"))
+                                        : NULL;
+    if (jfiles == NULL || jfiles->kind != FEMU_JSON_ARRAY) {
+      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                            "rules.files must be an array of {name, content}",
+                            out_status, out_reason, out_content_type, out_body);
+    }
+    if (jfiles->u.array_val.count != 1U) {
+      char count_message[80];
+      (void)snprintf(count_message, sizeof(count_message), "Cloud Firestore takes exactly one rules file, got %zu",
+                     jfiles->u.array_val.count);
+      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", count_message,
+                            out_status, out_reason, out_content_type, out_body);
+    }
+    const femu_json_val_t *jc = jfiles->u.array_val.items[0].kind == FEMU_JSON_OBJECT
+                                    ? femu_json_object_get(&jfiles->u.array_val.items[0],
+                                                           femu_slice_from_cstr("content"))
+                                    : NULL;
+    if (jc == NULL || jc->kind != FEMU_JSON_STRING) {
+      return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT",
+                            "rules.files[0].content must be the rules source",
+                            out_status, out_reason, out_content_type, out_body);
+    }
+    rsrc = jc->u.str_val;
+    official_envelope = true;
+  } else if (has_jr && jr.kind == FEMU_JSON_OBJECT) {
     const femu_json_val_t *jsrc = femu_json_object_get(&jr, femu_slice_from_cstr("source"));
     if (jsrc != NULL && jsrc->kind == FEMU_JSON_STRING) {
       rsrc = jsrc->u.str_val;

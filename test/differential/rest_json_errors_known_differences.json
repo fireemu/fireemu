@@ -1,80 +1,6 @@
 [
   {
-    "reason": "The native provider management routes are strict-only. Emulator provider creation is not implemented.",
-    "issue": "2026-12-15-rest-json-auth-provider-management.md",
-    "profiles": [
-      "emulator"
-    ],
-    "routes": [
-      "Auth_AdminPOSTdefaultSupportedIdpConfigs",
-      "Auth_AdminPOSTinboundSamlConfigs",
-      "Auth_AdminPOSToauthIdpConfigs",
-      "Auth_TenantPOSTdefaultSupportedIdpConfigs",
-      "Auth_TenantPOSTinboundSamlConfigs",
-      "Auth_TenantPOSToauthIdpConfigs",
-      "Auth_V2POSTdefaultSupportedIdpConfigs",
-      "Auth_V2POSTinboundSamlConfigs",
-      "Auth_V2POSToauthIdpConfigs"
-    ],
-    "inputs": [
-      "Array",
-      "Duplicate",
-      "Empty",
-      "Nul",
-      "Scalar",
-      "Type",
-      "Unknown"
-    ],
-    "native": [
-      400,
-      "application/json",
-      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}"
-    ],
-    "reference": [
-      400,
-      "application/json; charset=utf-8",
-      "{\"error\":{\"code\":400,\"errors\":[{\"domain\":\"global\",\"message\":\"INVALID_ARGUMENT\",\"reason\":\"invalid\"}],\"message\":\"INVALID_ARGUMENT\"}}"
-    ]
-  },
-  {
-    "reason": "The native provider management routes are strict-only. Emulator provider updates are not implemented.",
-    "issue": "2026-12-15-rest-json-auth-provider-management.md",
-    "profiles": [
-      "emulator"
-    ],
-    "routes": [
-      "Auth_AdminPATCHdefaultSupportedIdpConfigs",
-      "Auth_AdminPATCHinboundSamlConfigs",
-      "Auth_AdminPATCHoauthIdpConfigs",
-      "Auth_TenantPATCHdefaultSupportedIdpConfigs",
-      "Auth_TenantPATCHinboundSamlConfigs",
-      "Auth_TenantPATCHoauthIdpConfigs",
-      "Auth_V2PATCHdefaultSupportedIdpConfigs",
-      "Auth_V2PATCHinboundSamlConfigs",
-      "Auth_V2PATCHoauthIdpConfigs"
-    ],
-    "inputs": [
-      "Array",
-      "Duplicate",
-      "Empty",
-      "Nul",
-      "Scalar",
-      "Type",
-      "Unknown"
-    ],
-    "native": [
-      400,
-      "application/json",
-      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}"
-    ],
-    "reference": [
-      404,
-      "application/json; charset=utf-8",
-      "{\"error\":{\"code\":404,\"errors\":[{\"domain\":\"global\",\"message\":\"NOT_FOUND\",\"reason\":\"invalid\"}],\"message\":\"NOT_FOUND\"}}"
-    ]
-  },
-  {
-    "reason": "The reference closes the connection when an admin OOB request indexes a non-object. Native returns a structured error instead of reproducing a panic.",
+    "reason": "The reference v0.79.4 panics on an array or scalar admin OOB body and closes the connection (fixed on fireemu branch fix/admin-send-oob-non-object, not released). Native answers 400 INVALID_ARGUMENT, as that fix does. Remove this pin once the reference ships the fix: the test then reports it stale.",
     "issue": "2026-12-15-rest-json-auth-oob-disconnect.md",
     "profiles": [
       "emulator",
@@ -91,7 +17,7 @@
     "native": [
       400,
       "application/json; charset=utf-8",
-      "{\"error\":{\"code\":400,\"errors\":[{\"domain\":\"global\",\"message\":\"MISSING_REQ_TYPE\",\"reason\":\"invalid\"}],\"message\":\"MISSING_REQ_TYPE\"}}"
+      "{\"error\":{\"code\":400,\"errors\":[{\"domain\":\"global\",\"message\":\"INVALID_ARGUMENT\",\"reason\":\"invalid\"}],\"message\":\"INVALID_ARGUMENT\"}}"
     ],
     "reference": [
       0,
