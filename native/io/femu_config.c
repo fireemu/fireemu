@@ -80,7 +80,8 @@ static inline uint8_t femu_config_scheduler_refusal(bool catch_up_ok, bool virtu
 }
 
 #ifndef C2PULSE
-#include "../toml/femu_toml_buffer.h"
+#include "femu_toml_json.h"
+#include <math.h>
 
 #include <errno.h>
 #include <sys/stat.h>
@@ -3313,7 +3314,8 @@ static bool read_network(cfg_ctx_t *c, const femu_json_val_t *root) {
   return true;
 }
 
-static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
+static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena,
+                              const toml_node_t *toml_version) {
   if (root->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "config must be a JSON object");
   for (size_t i = 0U; i < root->u.object_val.count; i++) {
     femu_slice_t key = root->u.object_val.members[i].key;
@@ -3328,9 +3330,13 @@ static bool validate_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_ar
     return cfg_fail(c, "$schema must be the schema location of a release such as \"" FEMU_SCHEMA_MAIN "\"");
   }
   if (!read_firebase_json_reference(c, root)) return false;
-  const femu_json_val_t *version = member(root, "schemaVersion");
-  if (version == NULL || version->kind != FEMU_JSON_INT64 || version->u.int64_val != 1) {
-    return cfg_fail(c, "schemaVersion must be 1");
+  if (toml_version) {
+    if (toml_version->value_kind != TOML_V_INTEGER || toml_version->as.integer != 1)
+      return cfg_fail(c, "schemaVersion must be 1");
+  } else {
+    const femu_json_val_t *version = member(root, "schemaVersion");
+    if (!version || version->kind != FEMU_JSON_INT64 || version->u.int64_val != 1)
+      return cfg_fail(c, "schemaVersion must be 1");
   }
   if (!read_profile(c, root)) return false;
   if (!read_limits(c, root)) return false;
@@ -3398,14 +3404,15 @@ static bool finish_notes(cfg_ctx_t *c, femu_ps_buf_t *pending, bool valid) {
   return valid;
 }
 
-static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena) {
-  if (c->note == NULL) return validate_document(c, root, arena);
+static bool read_document(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_t *arena,
+                          const toml_node_t *toml_version) {
+  if (c->note == NULL) return validate_document(c, root, arena, toml_version);
   femu_ps_buf_t pending;
   femu_ps_buf_init(&pending);
   cfg_ctx_t staged = *c;
   staged.note = collect_note;
   staged.note_ctx = &pending;
-  bool valid = validate_document(&staged, root, arena);
+  bool valid = validate_document(&staged, root, arena, toml_version);
   return finish_notes(c, &pending, valid);
 }
 
@@ -3435,6 +3442,9 @@ void femu_config_destroy(femu_config_t *cfg) {
   cfg->pubsub_project_number_count = 0U;
 }
 
+static bool project_toml(femu_slice_t text, const char *label, femu_arena_t *arena, femu_slice_t *out_json,
+                         char *err, size_t err_cap, const toml_node_t **version);
+
 static bool config_parse_document(femu_slice_t text, bool is_toml, const char *label, cfg_ctx_t *c,
                                   femu_arena_t *inspection_arena, femu_json_val_t *inspection_root) {
   femu_config_t *out = c->cfg;
@@ -3455,6 +3465,7 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
   femu_arena_t *arena = inspection_arena != NULL ? inspection_arena : &scratch;
   if (inspection_arena == NULL && !femu_arena_init(arena, 65536U)) return cfg_fail(c, "out of memory");
   femu_slice_t json = text;
+  const toml_node_t *toml_version = NULL;
   bool ok = true;
   if (inspection_arena != NULL && !is_toml && text.len > 0U) {
     uint8_t *copy = (uint8_t *)femu_arena_alloc(arena, text.len);
@@ -3466,7 +3477,7 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
   }
   if (is_toml) {
     /* The CLI prints its escaped path once, followed immediately by a source position when present. */
-    ok = femu_config_toml_to_json(text, c->detail != NULL ? "" : label, arena, &json, c->err, c->err_cap);
+    ok = project_toml(text, c->detail != NULL ? "" : label, arena, &json, c->err, c->err_cap, &toml_version);
     /* A TOML document with a NUL byte is refused with the TOML reader's own position and words, as the reference
      * reports it. Should the reader ever accept one, the document is still refused here: nothing with a NUL byte is
      * used. */
@@ -3475,12 +3486,14 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
   femu_json_val_t root;
   femu_json_parse_opts_t opts = {is_toml ? FEMU_JSON_HARD_MAX_DEPTH : 32U, false};
   /* TOML integer tokens are already normalized to decimal. JSON -0 retains its floating-point kind. */
-  if (ok && femu_json_parse_preserve_number_kinds_ex(json, arena, opts, &root) != FEMU_JSON_OK) {
-    ok = cfg_fail(c, "config does not parse");
+  if (ok) {
+    femu_json_err_t status = femu_json_parse_preserve_number_kinds_ex(json, arena, opts, &root);
+    if (is_toml && status == FEMU_JSON_ERR_OOM) ok = cfg_fail(c, "out of memory");
+    else if (status != FEMU_JSON_OK) ok = cfg_fail(c, "config does not parse");
   }
-  if (ok && is_toml && !member(&root, "schemaVersion"))
+  if (ok && is_toml && !toml_version)
     ok = cfg_fail(c, "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)");
-  if (ok && out != NULL) ok = read_document(c, &root, arena);
+  if (ok && out != NULL) ok = read_document(c, &root, arena, toml_version);
   if (ok && inspection_root != NULL) *inspection_root = root;
   if (inspection_arena == NULL) femu_arena_destroy(arena);
   if (!ok && out != NULL) femu_config_destroy(out);
@@ -3629,88 +3642,66 @@ static void toml_path_string(toml_buf_t *out, femu_slice_t key) {
   tb_puts(out, quote);
 }
 
-/* Match the reference's stack traversal of sorted tables and arrays. */
-static bool toml_nonfinite_path(const femu_json_val_t *value, toml_buf_t *path) {
-  if (value->kind == FEMU_JSON_NULL) return true;
-  size_t length = path->len;
-  if (value->kind == FEMU_JSON_OBJECT) {
-    for (size_t i = value->u.object_val.count; i > 0U; --i) {
-      const femu_json_member_t *entry = &value->u.object_val.members[i - 1U];
-      if (length != 0U) tb_puts(path, ".");
+/* Select the greatest key containing a special value, or the last array
+ * element containing one. Keep the tree in source order for JSON output. */
+static const toml_node_t *toml_special(const toml_node_t *node) {
+  if (node->value_kind == TOML_V_DATETIME ||
+      (node->value_kind == TOML_V_FLOAT && !isfinite(node->as.floating.number))) return node;
+  const toml_node_t *winner = NULL, *selected = NULL;
+  for (const toml_node_t *n = node->first; n; n = n->next) {
+    const toml_node_t *candidate = toml_special(n);
+    if (candidate && (!winner || node->value_kind == TOML_V_ARRAY || femu_slice_cmp(n->key, winner->key) > 0)) {
+      winner = n;
+      selected = candidate;
+    }
+  }
+  return selected;
+}
+
+static bool toml_special_path(const toml_node_t *node, const toml_node_t *target, toml_buf_t *path) {
+  if (node == target) return true;
+  size_t length = path->len, index = 0;
+  for (const toml_node_t *entry = node->first; entry; entry = entry->next, ++index) {
+    if (node->value_kind == TOML_V_ARRAY) {
+      char suffix[24];
+      snprintf(suffix, sizeof(suffix), "[%zu]", index);
+      tb_puts(path, suffix);
+    } else {
+      if (length) tb_puts(path, ".");
       bool bare = entry->key.len != 0U;
       for (size_t k = 0; k < entry->key.len && bare; ++k) bare = is_bare_key_char(entry->key.ptr[k]);
       if (bare) tb_put(path, entry->key.ptr, entry->key.len);
       else toml_path_string(path, entry->key);
-      if (toml_nonfinite_path(entry->value, path)) return true;
-      path->len = length;
     }
-  } else if (value->kind == FEMU_JSON_ARRAY) {
-    for (size_t i = value->u.array_val.count; i > 0U; --i) {
-      char index[24];
-      (void)snprintf(index, sizeof(index), "[%zu]", i - 1U);
-      tb_puts(path, index);
-      if (toml_nonfinite_path(&value->u.array_val.items[i - 1U], path)) return true;
-      path->len = length;
-    }
+    if (toml_special_path(entry, target, path)) return true;
+    path->len = length;
   }
   return false;
 }
 
-/* The path of the special value the reference reports first, into `path`; false when out of memory. */
-static bool toml_special_path(femu_arena_t *arena, femu_slice_t json, femu_json_val_t *root, toml_buf_t *path) {
-  if (femu_json_parse_ex(json, arena, (femu_json_parse_opts_t){FEMU_JSON_HARD_MAX_DEPTH, false}, root, NULL) != FEMU_JSON_OK) return false;
-  return toml_nonfinite_path(root, path) && !path->oom;
-}
-
-/* A document with datetimes or non-finite floats parsed. Like the reference, it is refused for a missing
- * schemaVersion first, then for the special value its stack traversal reaches first. To tell a datetime from a
- * non-finite float when both occur, the text is parsed again with only datetimes marked: the first marked path is the
- * same exactly when the reported value is a datetime. */
-static bool toml_special_error(const femu_toml_result_t *t, femu_slice_t text, femu_arena_t *arena,
-                               char *err, size_t err_cap) {
-  femu_json_val_t root;
+static bool toml_special_error(const toml_node_t *root, const toml_node_t *target, char *err, size_t err_cap) {
+  if (!err || !err_cap) return false;
   toml_buf_t path = {0};
-  bool found = toml_special_path(arena, t->json, &root, &path);
-  bool is_datetime = t->datetime && !t->nonfinite;
-  if (found && t->datetime && t->nonfinite) {
-    femu_toml_result_t again;
-    femu_json_val_t marked_root;
-    toml_buf_t marked_path = {0};
-    if (femu_toml_parse(text, arena, true, &again) != FEMU_TOML_OK ||
-        !toml_special_path(arena, again.json, &marked_root, &marked_path)) {
-      found = false;
-    } else {
-      is_datetime = marked_path.len == path.len && (!path.len || memcmp(marked_path.buf, path.buf, path.len) == 0);
-    }
-    free(marked_path.buf);
-  }
-  if (err != NULL && err_cap != 0U) {
-    char *display = found && path.len ? femu_config_display_path(path.buf) : NULL;
-    if (!found || (path.len && !display)) (void)snprintf(err, err_cap, "out of memory");
-    else if (member(&root, "schemaVersion") == NULL) {
-      (void)snprintf(err, err_cap, "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)");
-    } else if (is_datetime) {
-      (void)snprintf(err, err_cap, "%s: TOML datetime values are not supported; use a quoted string", display);
-    } else {
-      (void)snprintf(err, err_cap, "%s: non-finite TOML numbers are not supported", display);
-    }
-    free(display);
-  }
+  bool found = toml_special_path(root, target, &path);
+  char *display = found && !path.oom && path.len ? femu_config_display_path(path.buf) : NULL;
+  if (!display) snprintf(err, err_cap, "out of memory");
+  else if (target->value_kind == TOML_V_DATETIME)
+    snprintf(err, err_cap, "%s: TOML datetime values are not supported; use a quoted string", display);
+  else snprintf(err, err_cap, "%s: non-finite TOML numbers are not supported", display);
+  free(display);
   free(path.buf);
   return false;
 }
 
-bool femu_config_toml_to_json(femu_slice_t text,
-                              const char *label,
-                              femu_arena_t *arena,
-                              femu_slice_t *out_json,
-                              char *err,
-                              size_t err_cap) {
+static bool project_toml(femu_slice_t text, const char *label, femu_arena_t *arena, femu_slice_t *out_json,
+                         char *err, size_t err_cap, const toml_node_t **version) {
   femu_toml_result_t result;
-  femu_toml_status_t status = femu_toml_parse(text, arena, false, &result);
+  femu_toml_status_t status = femu_toml_parse(text, arena, &result);
   if (status != FEMU_TOML_OK) {
     if (err && err_cap) {
-      if (status == FEMU_TOML_INVALID_UTF8) {
+      if (status == FEMU_TOML_OOM) {
+        snprintf(err, err_cap, "out of memory");
+      } else if (status == FEMU_TOML_INVALID_UTF8) {
         (void)snprintf(err, err_cap, "config is not UTF-8");
       } else {
         const femu_toml_diag_t *d = femu_toml_diagnostic(&result);
@@ -3724,9 +3715,33 @@ bool femu_config_toml_to_json(femu_slice_t text,
     }
     return false;
   }
-  if (result.nonfinite || result.datetime) return toml_special_error(&result, text, arena, err, err_cap);
-  *out_json = result.json;
-  return true;
+  *version = NULL;
+  for (const toml_node_t *n = result.root->first; n; n = n->next)
+    if (femu_slice_eq(n->key, femu_slice_from_cstr("schemaVersion"))) *version = n;
+  const toml_node_t *special = toml_special(result.root);
+  if (special) {
+    if (*version) return toml_special_error(result.root, special, err, err_cap);
+    if (err && err_cap) snprintf(err, err_cap, "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)");
+    return false;
+  }
+  toml_buf_t json = {0};
+  uint8_t *dst = toml_serialize(result.root, &json) ? femu_arena_alloc(arena, json.len + 1U) : NULL;
+  if (dst) {
+    memcpy(dst, json.buf, json.len + 1U);
+    *out_json = femu_slice_from_bytes(dst, json.len);
+  } else if (err && err_cap) snprintf(err, err_cap, "out of memory");
+  free(json.buf);
+  return dst != NULL;
+}
+
+bool femu_config_toml_to_json(femu_slice_t text,
+                              const char *label,
+                              femu_arena_t *arena,
+                              femu_slice_t *out_json,
+                              char *err,
+                              size_t err_cap) {
+  const toml_node_t *version;
+  return project_toml(text, label, arena, out_json, err, err_cap, &version);
 }
 
 #endif /* !C2PULSE */
