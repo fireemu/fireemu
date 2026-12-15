@@ -1,3 +1,4 @@
+# pict-order: 3
 Kind: Oidc, Saml, Default
 Scope: Project, Tenant
 Prefix: Admin, V2
