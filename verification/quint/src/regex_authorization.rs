@@ -253,10 +253,6 @@ fn fixture(case: &str) -> Result<Fixture> {
             rules: STEP_EXHAUSTED,
             resource_value: Some("a".repeat(210_000)),
         },
-        "depthExhausted" => Fixture {
-            rules: DEPTH_EXHAUSTED,
-            resource_value: Some("a".repeat(64)),
-        },
         "exhaustedBesideAllow" => Fixture {
             rules: STEP_EXHAUSTED_BESIDE_NESTED_ALLOW,
             resource_value: Some("a".repeat(210_000)),
@@ -373,19 +369,6 @@ service cloud.firestore {
       allow get: if resource.data.value.replace('v', 'x') == resource.data.value;
       allow get: if resource.data.value.replace('u', 'x') == resource.data.value;
       match /{rest=**} { allow get: if true; }
-    }
-  }
-}
-";
-
-// Adjacent ambiguous groups accumulate continuation frames. A repeated group no longer does
-// because the production matcher deliberately iterates repetition candidates.
-const DEPTH_EXHAUSTED: &str = r"
-rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /notes/{id} {
-      allow get: if resource.data.value.matches('(a|aa)(a|aa)(a|aa)(a|aa)(a|aa)(a|aa)(a|aa)(a|aa)(a|aa)(a|aa)b') == false;
     }
   }
 }

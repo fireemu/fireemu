@@ -204,11 +204,9 @@ module RegexLinearRepeatConnect {
     lastCase: case,
     outcome: if (case.in(Set("atomicFirst", "atomicThird", "nonAtomic"))) "Matched"
       else if (case == "forbidden") "NotMatched" else "Exhausted",
-    workClass: if (case == "atomicFirst") "FirstBranch"
-      else if (case == "atomicThird") "ThirdBranch"
-      else if (case == "forbidden") "Rejected"
-      else if (case == "nonAtomic") "Fallback" else "Exhausted",
-    depthClass: if (case == "nonAtomic") "Nested" else "Constant",
+    workClass: if (case.in(Set("atomicFirst", "atomicThird", "nonAtomic"))) "Linear"
+      else if (case == "forbidden") "Rejected" else "Exhausted",
+    depthClass: "Constant",
     probeAccounting: "Charged",
   }
   action init = all {

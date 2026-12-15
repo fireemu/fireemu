@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use fireemu_core_rules::regex::Regex;
 
-#[path = "regex_admission/java21_case.rs"]
-mod java21_case;
+use super::regex_admission::java21_case;
 
 /// A `/pattern/flags` literal and its compiled search.
 #[derive(Debug, Clone)]
@@ -731,8 +730,8 @@ mod tests {
             ("[[:alpha:]]", "", "b]", false),
             ("^[ａ-ｚ]$", "i", "C", false),
             ("^[^Ä]$", "i", "ä", false),
-            ("^k$", "i", "K", false),
-            ("^K$", "i", "k", true),
+            ("^k$", "i", "\u{212a}", false),
+            ("^\u{212a}$", "i", "k", true),
         ] {
             let pattern = Pattern::new(text.to_owned(), flags.to_owned());
             assert_eq!(

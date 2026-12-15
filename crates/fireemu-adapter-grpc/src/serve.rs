@@ -1145,6 +1145,7 @@ where
 /// The deadline is a parameter so that a test can watch a stalled sender give its permit back
 /// without waiting out [`BODY_READ_DEADLINE`], which is sized for a real client on a real
 /// connection. Production callers use [`serve_multiplexed`].
+#[allow(clippy::too_many_lines)]
 pub async fn serve_multiplexed_with<S>(
     listener: TcpListener,
     grpc: S,
@@ -2435,6 +2436,7 @@ mod document_not_found_layout_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines, clippy::result_large_err)]
     async fn rest_transaction_handoff_rolls_back_only_cancelled_attempts() {
         use std::future::Future;
         use std::task::{Context, Waker};
@@ -2493,11 +2495,11 @@ mod document_not_found_layout_tests {
                     .unwrap();
                     tokio::time::timeout(Duration::from_secs(5), async {
                         loop {
-                            let stats = db
+                            let bookkeeping = db
                                 .with(|db| Ok(db.transaction_bookkeeping_stats()))
                                 .unwrap();
-                            if stats.finished == 1 {
-                                assert_eq!(stats.active, 0);
+                            if bookkeeping.finished == 1 {
+                                assert_eq!(bookkeeping.active, 0);
                                 break;
                             }
                             tokio::task::yield_now().await;

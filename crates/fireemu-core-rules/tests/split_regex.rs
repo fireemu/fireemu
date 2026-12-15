@@ -1220,11 +1220,17 @@ fn the_step_budget_accumulates_across_split_starts() {
         evaluate_request(&ruleset, &request(Some(value))).decision
     };
     assert!(matches!(
-        decide(&single, "resource.data.value.matches('(?:.*a){25}b') == false"),
+        decide(
+            &single,
+            "resource.data.value.matches('(?:.*a){25}b') == false"
+        ),
         Decision::Allow
     ));
     assert!(matches!(
-        decide(&repeated, "resource.data.value.split('(?:.*a){25}b').size() == 9"),
+        decide(
+            &repeated,
+            "resource.data.value.split('(?:.*a){25}b').size() == 9"
+        ),
         Decision::Deny(DenyReason::BudgetExceeded {
             limit_id: "FIREEMU-REGEX-STEPS-PER-MATCH",
             ..

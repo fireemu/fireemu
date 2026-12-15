@@ -134,7 +134,7 @@ fn is_key_byte(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '/'
 }
 
-/// ECMAScript `\s` includes BOM and excludes NEXT LINE, unlike Unicode White_Space.
+/// ECMAScript `\s` includes BOM and excludes NEXT LINE, unlike Unicode `White_Space`.
 fn is_js_whitespace(c: char) -> bool {
     c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
 }

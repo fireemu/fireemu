@@ -214,7 +214,7 @@ fn replace_all_replaces_every_match_with_a_literal() {
 fn pathological_patterns_report_step_budget_exhaustion_without_spending_subject_depth() {
     // Classic backtracking traps finish cleanly under the Pike VM.
     let re = Regex::new("(a+)+b").unwrap();
-    assert_eq!(re.is_full_match(&"a".repeat(18)).unwrap(), false);
+    assert!(!re.is_full_match(&"a".repeat(18)).unwrap());
     assert_eq!(
         re.replace_all(&"a".repeat(18), "replacement").unwrap(),
         "a".repeat(18)
@@ -488,7 +488,7 @@ fn deep_linear_matches_fail_within_a_small_thread_stack() {
                 assert!(Regex::new("(a|b)*").unwrap().is_full_match(&input).unwrap());
 
                 let matcher = Regex::new("(a|aa)*b").unwrap();
-                assert_eq!(matcher.is_full_match(&input).unwrap(), false);
+                assert!(!matcher.is_full_match(&input).unwrap());
                 assert_eq!(matcher.replace_all(&input, "x").unwrap(), input);
 
                 let heavy = Regex::new("(?:.*a){25}b").unwrap();

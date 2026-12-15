@@ -166,7 +166,7 @@
     },
     "crates/fireemu-core-rules/src/lint.rs": {
       "kind": "sha256",
-      "value": "10701d95236c3f80b0bd476fb4ab902dcf4449d8c941d727e7f52edf9b13bf86"
+      "value": "a4cbcf30ed3bdfedc83da145d3eed07fcfb3c91e3a66b403756b5809a67a40ae"
     },
     "crates/fireemu-core-rules/src/parse.rs": {
       "kind": "sha256",
@@ -174,11 +174,11 @@
     },
     "crates/fireemu-core-rules/src/regex.rs": {
       "kind": "sha256",
-      "value": "6e0acb880cba2a23d6f18bf2ccffd0cfa1998af391738bc3a6e4053f7b50b2fc"
+      "value": "3edd6057fe0642dbf32b39de8bf90748eb85fc65281d6b1dce00c0b962322c47"
     },
     "crates/fireemu-core-rules/src/runtime.rs": {
       "kind": "sha256",
-      "value": "8ee6f4a4ee7e8753293dcf90decc45371daa07c220fc9c32ea14eed549043c53"
+      "value": "bc8b62af78bde7ff53acb95129641e856836859aad6a73be6fb0663c23620b26"
     },
     "crates/fireemu-core-rules/src/scope.rs": {
       "kind": "sha256",
@@ -286,7 +286,7 @@
     },
     "verification/quint/specs/RegexAuthorization.qnt": {
       "kind": "sha256",
-      "value": "5ba60a880b3adfa61bd7b8a9b907bdef533433630811e56a9fda8e25fc30655c"
+      "value": "7c1fc435135af23550c7740b3ac5ff189b7eeba00b9bb17b54daeb69aaadf87b"
     },
     "verification/quint/src/cargo_authority.rs": {
       "kind": "sha256",
@@ -310,7 +310,7 @@
     },
     "verification/quint/src/model.rs": {
       "kind": "sha256",
-      "value": "f0f1d9cef6025bea10af1763eeacbd7f36ac482875e4c0b727f9ebae7c483455"
+      "value": "7d3c902e6608061ccb4fc007c6ae8b42b18905c20f2e56593e3e040baeeb9d5c"
     },
     "verification/quint/src/process.rs": {
       "kind": "sha256",
@@ -322,7 +322,7 @@
     },
     "verification/quint/src/regex_authorization.rs": {
       "kind": "sha256",
-      "value": "01671d142928b58bbd026d7c1e3f311298e84484cf1dcb75967fbad4e0373d4f"
+      "value": "78204c3c55dfae4be872710d64498e6e78c6bc5a39c02844871ff075a7ccfbf1"
     },
     "verification/quint/src/server.rs": {
       "kind": "sha256",
@@ -330,7 +330,7 @@
     },
     "verification/quint/tests/regex_authorization_connect.rs": {
       "kind": "sha256",
-      "value": "db52e501a3e268be7a0faecadb451144cee13c28b3cf2cbbcd71797442dea152"
+      "value": "19c96f1be9ee236158fe493ab1aa615a6d4c310a8c54628f92a42b4ac34910c8"
     }
   },
   "invariants": [
@@ -364,7 +364,6 @@
     "matched",
     "notMatched",
     "stepExhausted",
-    "depthExhausted",
     "exhaustedBesideAllow",
     "exhaustedPastCap",
     "parentNegated",

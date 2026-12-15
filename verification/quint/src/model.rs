@@ -664,7 +664,6 @@ const MODELS: &[ModelDescriptor] = &[
             "matched",
             "notMatched",
             "stepExhausted",
-            "depthExhausted",
             "exhaustedBesideAllow",
             "exhaustedPastCap",
             "parentNegated",

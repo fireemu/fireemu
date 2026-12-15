@@ -2789,7 +2789,7 @@ const UPPER: &[(u16, u16)] = &[
     (65370, 65338),
 ];
 
-pub(super) fn alphabetic(unit: u16) -> bool {
+pub(crate) fn alphabetic(unit: u16) -> bool {
     ALPHABETIC.partition_point(|&(_, hi)| hi < unit) < ALPHABETIC.len()
         && ALPHABETIC[ALPHABETIC.partition_point(|&(_, hi)| hi < unit)].0 <= unit
 }
@@ -2798,9 +2798,9 @@ fn mapped(table: &[(u16, u16)], unit: u16) -> u16 {
         .binary_search_by_key(&unit, |&(from, _)| from)
         .map_or(unit, |i| table[i].1)
 }
-pub(super) fn lower(unit: u16) -> u16 {
+pub(crate) fn lower(unit: u16) -> u16 {
     mapped(LOWER, unit)
 }
-pub(super) fn upper(unit: u16) -> u16 {
+pub(crate) fn upper(unit: u16) -> u16 {
     mapped(UPPER, unit)
 }

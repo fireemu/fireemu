@@ -312,7 +312,7 @@ fn verify_v4_inner(keys: &SignerKeys, request: &SignedRequest<'_>, body: Option<
         })
     };
     // Retrying without the host port leaves the signed payload hash unchanged.
-    let verified = || {
+    let check_payload = || {
         if let (Some(body), Some(hash)) = (body, payload_hash.as_deref()) {
             if hash != "UNSIGNED-PAYLOAD"
                 && (hash.len() != 64 || !hash.eq_ignore_ascii_case(&hex(&Sha256::digest(body))))
@@ -323,7 +323,7 @@ fn verify_v4_inner(keys: &SignerKeys, request: &SignedRequest<'_>, body: Option<
         Verdict::Valid
     };
     if verifies(&string_to_sign) {
-        return verified();
+        return check_payload();
     }
     // `@google-cloud/storage` signs `host` as the host name alone, without the port (a production
     // host has none), so a URL it built for a local endpoint names `127.0.0.1` while the request
@@ -342,7 +342,7 @@ fn verify_v4_inner(keys: &SignerKeys, request: &SignedRequest<'_>, body: Option<
                 ..*request
             };
             if verifies(&sign_text(&canonical_request(&retry, &pairs))) {
-                return verified();
+                return check_payload();
             }
         }
     }

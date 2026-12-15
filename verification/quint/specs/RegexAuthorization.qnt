@@ -133,7 +133,6 @@ module RegexAuthorizationConnect {
     "matched",
     "notMatched",
     "stepExhausted",
-    "depthExhausted",
     "exhaustedBesideAllow",
     "exhaustedPastCap",
     "parentNegated",
@@ -149,7 +148,6 @@ module RegexAuthorizationConnect {
   pure def expectedDenialClass(case: str): str =
     if (case.in(Set("matched", "nestedNegated", "exhaustedBesideAllow"))) "None"
     else if (case == "stepExhausted") "FIREEMU-REGEX-STEPS-PER-MATCH"
-    else if (case == "depthExhausted") "FIREEMU-REGEX-DEPTH-PER-MATCH"
     else if (case == "exhaustedPastCap") "FIREEMU-REGEX-EXHAUSTIONS-PER-REQUEST"
     else "RuleMismatch"
 
@@ -188,9 +186,6 @@ module RegexAuthorizationScenarios {
 
   run stepExhausted = init.then(evaluateCase("stepExhausted"))
     .expect(observable.decision == "Deny" and observable.denialClass == "FIREEMU-REGEX-STEPS-PER-MATCH")
-
-  run depthExhausted = init.then(evaluateCase("depthExhausted"))
-    .expect(observable.decision == "Deny" and observable.denialClass == "FIREEMU-REGEX-DEPTH-PER-MATCH")
 
   run exhaustedBesideAllow = init.then(evaluateCase("exhaustedBesideAllow"))
     .expect(observable.decision == "Allow" and observable.denialClass == "None")

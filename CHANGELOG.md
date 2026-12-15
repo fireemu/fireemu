@@ -8,9 +8,25 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.80.0] - 2026-12-15
+
+### Added
+
+- Emulator UI (Remote Config): after a `412` stale-ETag conflict on publish or validate, the editor now offers an explicit "Reapply draft to latest" action that fetches the latest template and ETag, 3-way merges parameters and conditions (preserving condition priority and parameter value exclusivity), previews the diff, and resets Force publish so subsequent publishes stay ETag-guarded.
+
 ### Fixed
 
 - Identity Toolkit's project and tenant Admin `accounts:sendOobCode` routes now return `400 INVALID_ARGUMENT` for array and scalar JSON bodies (a `null` body is read as an empty request, as before) in both profiles. A malformed request no longer closes the connection or breaks subsequent Auth requests.
+- Security Rules: replaced the backtracking regex evaluator with an RE2-compatible Pike VM, fixing leftmost-first nullable/lazy repetition ranges (`(?:|a)*`, `(?:(?:a*?){0,})`) and preventing exponential step/depth budget exhaustion on non-matching inputs such as `a?{20}b` and `(a|aa)*b`.
+- Security Rules: `RULES-FUNCTION-CALL-DEPTH` diagnostics now include the full longest call stack (`[h0->h1->...->h20] call stack.`) matching the official compiler.
+- Realtime Database: under the `emulator` (jar) dialect, case-insensitive regexes now fold non-ASCII characters and character ranges using JDK 21 tables, and `[[:alpha:]]` is parsed as a character class followed by a literal `]` (closing the remaining 71 differential corpus rows to 0).
+- Realtime Database: REST root `PUT /.json` body keys now count the leading separator byte (767 bytes allowed, 768 bytes refused with `400`), matching production recordings (2026-12-15) and the official emulator while preserving 768-byte URL keys and export/import round-trips.
+- Cloud Storage: V4 signed URL verification now honors a signed `x-goog-content-sha256` header in the canonical request, forwards the header through the HTTP listener, and verifies the request body's SHA-256 digest before storing an object.
+- Functions dotenv (`parse_strict`): aligned whitespace handling with ECMAScript `\s` (handling quotes after full-width whitespace and preserving `U+0085`) and accepted complete quoted values starting on the line after `=` while rejecting unterminated or trailing-junk lines.
+- HTTP/1.1 listeners now reject requests missing a `Host` header with `400 Bad Request` per RFC 9112 §3.2 (including under `network.allowedHosts = ["*"]`), while continuing to allow HTTP/1.0 requests without `Host`.
+- Firestore Enterprise Pipeline: `union` child branches now evaluate `limit`, `offset`, and `sort` stages per branch instead of answering `501 Unimplemented`.
+- Firestore REST: transactions newly minted by cancelled `:beginTransaction`, `:batchGet`, `:runQuery`, and `:runAggregationQuery` requests are now rolled back instead of holding locks until lease expiry.
+- Daemon reload supervisors for Firestore Rules, Storage Rules, and Firestore indexes now deduplicate repeated scan-failure warnings and back off retries up to 8 seconds, resetting on recovery.
 
 ## [0.79.4] - 2026-12-15
 
@@ -1914,7 +1930,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.79.4...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.0...HEAD
+[0.80.0]: https://github.com/fireemu/fireemu/compare/v0.79.4...v0.80.0
 [0.79.4]: https://github.com/fireemu/fireemu/compare/v0.79.3...v0.79.4
 [0.79.3]: https://github.com/fireemu/fireemu/compare/v0.79.2...v0.79.3
 [0.79.2]: https://github.com/fireemu/fireemu/compare/v0.79.1...v0.79.2

@@ -3220,8 +3220,8 @@ mod host_tests {
             client.read_to_string(&mut response).await?;
             Ok::<_, std::io::Error>(response)
         };
-        let (served, response) = tokio::join!(connection, receive);
-        served.map_err(std::io::Error::other)?;
+        let (conn_res, response) = tokio::join!(connection, receive);
+        conn_res.map_err(std::io::Error::other)?;
         response
     }
 

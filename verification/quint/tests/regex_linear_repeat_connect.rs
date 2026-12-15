@@ -22,10 +22,10 @@ fn driver() -> RegexLinearRepeatDriver {
 #[test]
 fn production_diagnostics_distinguish_branch_charges_depth_and_failure() {
     for (case, outcome, work, depth) in [
-        ("atomicFirst", "Matched", "FirstBranch", "Constant"),
-        ("atomicThird", "Matched", "ThirdBranch", "Constant"),
+        ("atomicFirst", "Matched", "Linear", "Constant"),
+        ("atomicThird", "Matched", "Linear", "Constant"),
         ("forbidden", "NotMatched", "Rejected", "Constant"),
-        ("nonAtomic", "Matched", "Fallback", "Nested"),
+        ("nonAtomic", "Matched", "Linear", "Constant"),
         ("exhausted", "Exhausted", "Exhausted", "Constant"),
     ] {
         let mut driver = driver();

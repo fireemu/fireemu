@@ -999,7 +999,7 @@ mod symbolic;
 mod tests;
 
 #[path = "regex_admission/java21_case.rs"]
-mod java21_case;
+pub(super) mod java21_case;
 
 #[path = "regex_admission/minimize.rs"]
 mod minimize;

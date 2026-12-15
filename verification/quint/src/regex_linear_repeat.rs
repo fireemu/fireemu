@@ -128,10 +128,8 @@ impl RegexLinearRepeatDriver {
             "Rejected"
         } else if diagnostics.maximum_depth > 5 {
             "Fallback"
-        } else if diagnostics.charged_steps <= 26 {
-            "FirstBranch"
         } else {
-            "ThirdBranch"
+            "Linear"
         };
         let depth_class = if diagnostics.maximum_depth <= 5 {
             "Constant"
