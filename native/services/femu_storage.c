@@ -8392,7 +8392,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
  * `check_signed_headers`, `check_content_length_range` and `verify_signed_url`. */
 
 /* The headers the reference's storage server forwards to the handler (`storage_server.rs` `FORWARDED_HEADERS`, the
- * App Check header aside). A header outside the list is absent to the handler. */
+ * App Check header aside), plus the V4 payload hash. A header outside the list is absent to the handler. */
 static const char *const k_se_forwarded[] = {
     "authorization",       "content-type",           "content-range",
     "x-goog-content-length-range", "range",          "x-goog-hash",
@@ -8401,7 +8401,7 @@ static const char *const k_se_forwarded[] = {
     "x-goog-upload-header-content-length", "x-upload-content-type", "x-upload-content-length",
     "origin",              "sec-fetch-site",         "sec-fetch-mode",
     "sec-fetch-dest",      "referer",                "cookie",
-    "x-goog-api-client"};
+    "x-goog-api-client", "x-goog-content-sha256"};
 
 /* `StorageRequest::header`: a forwarded header's value; a repeated one reads as empty. A value that is not text is
  * absent, except `Authorization` and the browser metadata, which are kept as they are. */
@@ -8610,7 +8610,8 @@ static bool se_signature_verifies(se_ctx_t *c) {
   femu_slice_t to_sign = femu_slice_from_cstr(""), canonical = femu_slice_from_cstr("");
   femu_st_verdict_t v = femu_storage_verify_v4(keys, c->req->method, c->req->path_raw, c->req->query_raw,
                                                se_signed_header_value, c, c->arena, &to_sign, &canonical);
-  if (v != FEMU_ST_VERDICT_MISMATCH) return true;
+  if (v == FEMU_ST_VERDICT_NOT_V4) return true;
+  if (v == FEMU_ST_VERDICT_VALID && femu_storage_v4_body_matches(canonical, c->req->body)) return true;
   femu_slice_t s1 = femu_storage_xml_escape(to_sign, c->arena), s2 = femu_storage_xml_escape(canonical, c->arena);
   (void)se_xml_error_with(c, 403U, "SignatureDoesNotMatch", "Access denied.",
                           "The request signature we calculated does not match the signature you provided. Check your "

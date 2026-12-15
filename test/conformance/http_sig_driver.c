@@ -54,6 +54,8 @@ int main(int argc, char **argv) {
     femu_slice_t sign, canonical;
     femu_st_verdict_t verdict = femu_storage_verify_v4(&settings, femu_slice_from_cstr(fields[0]),
         femu_slice_from_cstr(fields[1]), femu_slice_from_cstr(fields[2]), fixture_header, headers, &arena, &sign, &canonical);
+    if (argc == 3 && verdict == FEMU_ST_VERDICT_VALID &&
+        !femu_storage_v4_body_matches(canonical, femu_slice_from_cstr(argv[2]))) verdict = FEMU_ST_VERDICT_MISMATCH;
     puts(verdict == FEMU_ST_VERDICT_VALID ? "valid" : verdict == FEMU_ST_VERDICT_MISMATCH ? "mismatch" : "absent");
     emit(sign);
     putchar(0);

@@ -1,0 +1,5 @@
+Body	Hash	Host	Header
+text	match	port	lower
+text	wrong	port	lower
+empty	match	bare	mixed
+binary	wrong	bare	mixed

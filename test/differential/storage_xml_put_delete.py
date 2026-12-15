@@ -8,12 +8,17 @@ object's, object and bucket names, and a delete with and without credentials, of
 usage: storage_xml_put_delete.py NATIVE_CLI REFERENCE_CLI
 """
 
+import csv
+import hashlib
 import http.client
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 import urllib.parse
+import xml.etree.ElementTree as ET
 
 from storage_max_object_bytes import BUCKET
 from storage_metadata_blank import observe
@@ -133,9 +138,87 @@ def exercise(host, index, case):
     return label, (status, shown, normalized(response_body)), stored(host, decoded if "\n" not in decoded else NAME)
 
 
-# Known differences, each with its issue: a pin that stops differing fails the comparison so it is removed.
+# The pinned listener omits the hash header (2026-12-15-gcs-xml-payload-header-forwarding).
+def payload_cases(native, rust):
+    table = Path(__file__).resolve().parents[2] / "verification/pict/storage-payload.tsv"
+    with table.open() as stream:
+        cases = list(csv.reader(stream, delimiter="\t"))[1:]
+    cases.extend([["binary", "part", "bare", "mixed"], ["text", "absent", "port", "lower"]])
+    # Only the public key goes to disk. OpenSSL reads the ephemeral private key from stdin.
+    key = subprocess.check_output(["openssl", "genrsa", "2048"], stderr=subprocess.DEVNULL)
+    public = subprocess.check_output(["openssl", "pkey", "-pubout"], input=key)
+    with tempfile.TemporaryDirectory() as directory:
+        pem = Path(directory) / "public.pem"
+        pem.write_bytes(public)
+        config = {"storage": {"signedUrlKeys": [str(pem)]},
+                  "daemon": {"clock": "frozen", "clockStart": "2099-12-31T00:00:00Z"}}
+
+        def upload(host, index, case):
+            kind, mode, endpoint, spelling = case
+            body = {"text": b"hello", "empty": b"", "binary": b"a\x00\xff"}[kind]
+            digest = hashlib.sha256(body).hexdigest()
+            wrong = digest[:-1] + ("1" if digest[-1] == "0" else "0")
+            value = dict(match=digest, wrong=wrong, part=wrong, absent=digest,
+                         upper=digest.upper(), short=digest[:-1], long=digest + "0", invalid="z" * 64,
+                         unsigned="UNSIGNED-PAYLOAD", missing="UNSIGNED-PAYLOAD",
+                         streaming="STREAMING-GOOG4-RSA-SHA256-PAYLOAD", blank="")[mode]
+            name = f"payload-{index}"
+            path = f"/{BUCKET}/{name}"
+            authority = host if endpoint == "port" else host.rsplit(":", 1)[0]
+            fields = {"host": authority}
+            headers = {}
+            if mode != "missing":
+                fields["x-goog-content-sha256"] = value
+            if mode not in ("missing", "absent"):
+                headers["x-goog-content-sha256" if spelling == "lower" else "X-Goog-Content-Sha256"] = value
+            names = ";".join(fields)
+            query = signed(headers=names).split("&X-Goog-Signature=")[0]
+            if mode == "part":
+                query += "&partNumber=1&uploadId=example"
+            lines = "".join(f"{k}:{v}\n" for k, v in fields.items())
+            canonical = f"PUT\n{path}\n{query}\n{lines}\n{names}\n{value}"
+            hashed = hashlib.sha256(canonical.encode()).hexdigest()
+            message = f"GOOG4-RSA-SHA256\n{FUTURE_DATE}\n20991231/auto/storage/goog4_request\n{hashed}"
+            with tempfile.TemporaryFile() as data:
+                data.write(message.encode())
+                data.seek(0)
+                signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", "/dev/stdin",
+                                                     f"/dev/fd/{data.fileno()}"], input=key, pass_fds=(data.fileno(),))
+            target = f"{path}?{query}&X-Goog-Signature={signature.hex()}"
+            status, _, raw = send(host, "PUT", target, body, headers)
+            xml = ET.fromstring(raw) if raw else None
+            if status == 403 and xml.findtext("CanonicalRequest") != canonical:
+                raise AssertionError((case, "the server verified a different canonical request"))
+            read, _, saved = send(host, "GET", f"/storage/v1/b/{BUCKET}/o/{name}?alt=media",
+                                  headers={"Authorization": "Bearer owner"})
+            if read != 404 and (read != 200 or saved != body):
+                raise AssertionError((case, "unexpected stored bytes", read))
+            return [status, xml.findtext("Code") if xml is not None else None,
+                    xml.findtext("Message") if xml is not None else None, read]
+
+        actual = observe(native, False, "strict", cases, upload, config)
+        expected = observe(rust, True, "strict", cases, upload, config)
+    known = json.loads(Path(__file__).with_name("storage_xml_payload_known.json").read_text())
+    assert len(expected) == len(actual) == len(cases) == 32
+    differences = {}
+    for case, left, right in zip(cases, expected, actual):
+        mode = case[1]
+        wanted = [200, None, None, 200] if mode in ("match", "unsigned", "missing") else [
+            403, "SignatureDoesNotMatch", "Access denied.", 404]
+        if mode == "absent":
+            wanted = [400, "MalformedSecurityHeader", "Invalid argument.", 404]
+        if right != wanted:
+            raise AssertionError((case, right, wanted))
+        if left != right:
+            differences["/".join(case)] = [left, right]
+    if not known["reason"].strip() or differences != known["differences"]:
+        raise AssertionError(f"New or stale payload differences: {differences}")
+    print(f"storage_xml_payload: {len(cases)} cases, {len(differences)} known differences")
+
+
 def main():
     native, rust = [Path(arg).resolve() for arg in sys.argv[1:3]]
+    payload_cases(native, rust)
     differences, total = [], 0
     for profile in ("emulator", "strict"):
         expected = observe(rust, True, profile, CASES, exercise)

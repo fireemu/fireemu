@@ -337,6 +337,7 @@ harness verification/cbmc/verify_hosting.c proof_hosting 0 "-Inative/hosting" "-
 harness verification/cbmc/verify_hub_policy.c proof_hub_policy 0 "-Inative/io" "--unwind 1"
 harness verification/cbmc/verify_ui_index.c proof_ui_index 0 "-Inative/ui" "--unwind 1"
 harness verification/cbmc/verify_ui_console.c proof_ui_console 0 "-Inative/ui" "--unwind 1"
+harness verification/cbmc/verify_storage_payload.c proof_storage_payload 0 "" "--unwind 68 --unsigned-overflow-check --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_storage_copy_empty.c proof_storage_copy_empty 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_storage_optional_text.c proof_storage_optional_text 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fn_subscription.c proof_fn_subscription 0 "" "--unsigned-overflow-check"

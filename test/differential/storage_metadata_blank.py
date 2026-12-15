@@ -59,10 +59,10 @@ def exercise(host, index, case):
     return status, (headers.get("Content-Type"), body) if status == 400 else None
 
 
-def observe(binary, reference, profile, cases, run):
+def observe(binary, reference, profile, cases, run, config_extra=None):
     with tempfile.TemporaryDirectory() as directory:
         config, ready = Path(directory) / "config.json", Path(directory) / "ready.json"
-        config.write_text(json.dumps({"schemaVersion": 1, "profile": profile}))
+        config.write_text(json.dumps({"schemaVersion": 1, "profile": profile, **(config_extra or {})}))
         with subprocess.Popen(launch_command(binary, config, ready, reference), stdin=subprocess.PIPE,
                               stdout=subprocess.DEVNULL) as child:
             try:

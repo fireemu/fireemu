@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "femu_storage_pal.h"
 #include "femu_clock.h"
 #include "femu_crypto.h"
 
@@ -509,6 +510,23 @@ static femu_slice_t sx_canonical(femu_slice_t method, femu_slice_t path_raw, con
     return femu_slice_from_bytes(NULL, 0U);
   }
   return femu_slice_from_bytes(b.p, b.len);
+}
+
+/* Use the exact payload field covered by RSA, including on the portless host retry. */
+bool femu_storage_v4_body_matches(femu_slice_t canonical, femu_slice_t body) {
+  size_t start = canonical.len;
+  while (start != 0U && canonical.ptr[start - 1U] != '\n') start--;
+  if (start == 0U) return false;
+  femu_slice_t payload = femu_slice_from_bytes(canonical.ptr + start, canonical.len - start);
+  if (femu_slice_eq(payload, femu_slice_from_cstr("UNSIGNED-PAYLOAD"))) return true;
+  uint8_t digest[FEMU_SHA256_DIGEST_BYTES];
+  if (payload.len != 2U * sizeof(digest)) return false;
+  femu_sha256(body, digest);
+  for (size_t i = 0U; i < sizeof(digest); i++) {
+    if (!femu_storage_hex_matches(payload.ptr[2U * i], digest[i] >> 4U) ||
+        !femu_storage_hex_matches(payload.ptr[2U * i + 1U], digest[i] & 15U)) return false;
+  }
+  return true;
 }
 
 static femu_slice_t sx_string_to_sign(femu_slice_t date, femu_slice_t scope, femu_slice_t canonical, femu_arena_t *arena) {
