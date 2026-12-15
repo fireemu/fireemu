@@ -58,6 +58,31 @@ void test_google_json(void) {
   const char *rc = "Invalid value at 'remote_config.parameters[0].value.value_type' (type.googleapis.com/google.firebase.remoteconfig.v1.RemoteConfigParameter.ParameterValueType), \"a\\\"b\\n\"";
   assert(msg.len == strlen(rc) && !memcmp(result, rc, msg.len));
 
+  for (size_t cap = 0; cap <= strlen(rc) + 1; cap++) {
+    memset(result, '!', sizeof(result));
+    femu_google_format(result, cap, FEMU_GOOGLE_INVALID, "remote_config.parameters[0].value.value_type",
+                       "type.googleapis.com/google.firebase.remoteconfig.v1.RemoteConfigParameter.ParameterValueType",
+                       FEMU_GOOGLE_JSON, S("a\"b\n"));
+    assert(result[cap] == '!');
+    if (cap) assert(strlen(result) == cap - 1 && !memcmp(result, rc, cap - 1));
+  }
+  assert(femu_google_indexed(result, sizeof(result), "parameters", 2, true, "value_type") == strlen("parameters[2].value.value_type"));
+  assert(!strcmp(result, "parameters[2].value.value_type"));
+  assert(femu_google_indexed(result, sizeof(result), "events", 0, false, NULL) == 9);
+  assert(!strcmp(result, "events[0]"));
+
+  femu_slice_t nul = femu_slice_from_bytes((const uint8_t *)"a\0b", 3);
+  for (int mode = FEMU_GOOGLE_BOUNDED; mode <= FEMU_GOOGLE_RAW; mode++) {
+    femu_google_format(result, sizeof(result), FEMU_GOOGLE_INVALID, "x", NULL, mode, nul);
+    assert(!strcmp(result, "Invalid value at 'x', \"a\""));
+  }
+  femu_google_format(result, sizeof(result), FEMU_GOOGLE_INVALID, "x", NULL, FEMU_GOOGLE_JSON, nul);
+  assert(!strcmp(result, "Invalid value at 'x', \"a\\u0000b\""));
+  femu_google_buf_t count = {NULL, SIZE_MAX - 1, 0};
+  assert(femu_google_describe(&count, FEMU_GOOGLE_INVALID, S("x"), S(""), FEMU_GOOGLE_JSON, nul));
+  assert(count.len == strlen(result));
+  assert(!femu_google_indexed(result, 0, "x", 1, false, NULL));
+
   char long_key[1030];
   memset(long_key, 'x', sizeof(long_key));
   memcpy(long_key + 1022, "日本", 6);

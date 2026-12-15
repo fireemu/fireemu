@@ -696,6 +696,17 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_indexes(void) {
     CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner", "{\"queryScope\":\"DATABASE\",\"fields\":[]}", &rb) == 400U);
     CHECK(fsc_has(rb, "Invalid value at 'index.query_scope' (type.googleapis.com/google.firestore.admin.v1.Index.QueryScope), "
                       "\\\"DATABASE\\\"") && fsc_has(rb, "google.rpc.BadRequest"));
+    /* The admin endpoint caps only the echoed scope, before adding the closing quote. */
+    for (size_t len = 199; len <= 201; len++) {
+      char scope[202], request[256], expected[256];
+      memset(scope, 'x', len);
+      scope[len] = 0;
+      snprintf(request, sizeof(request), "{\"queryScope\":\"%s\",\"fields\":[]}", scope);
+      CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner", request, &rb) == 400U);
+      scope[200] = 0;
+      snprintf(expected, sizeof(expected), "Index.QueryScope), \\\"%s\\\"", scope);
+      CHECK(fsc_has(rb, expected));
+    }
     CHECK(sf2_admin(&c, "POST", SF2_IDX, NULL, "owner",
                     "{\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"a\",\"order\":\"ASCENDING\",\"arrayConfig\":"
                     "\"CONTAINS\"},{\"fieldPath\":\"b\",\"order\":\"ASCENDING\"}]}",

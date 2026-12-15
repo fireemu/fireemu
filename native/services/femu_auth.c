@@ -1,4 +1,5 @@
 #include "femu_logging_emulator.h"
+#include "femu_google_json.h"
 #include <stdarg.h>
 #include "femu_auth_internal.h"
 #include "femu_auth_artifact_defaults.h"
@@ -4418,15 +4419,15 @@ static bool auth_reply_delete_attribute_value(femu_arena_t *arena,
                                               const char **out_content_type,
                                               femu_slice_t *out_body) {
   char field[48];
-  int fn = snprintf(field, sizeof(field), "delete_attribute[%zu]", index);
+  size_t fn = femu_google_indexed(field, sizeof(field), "delete_attribute", index, false, NULL);
   femu_sbuf_t msg;
   femu_sbuf_init(&msg, arena, 160U + value.len * 2U);
-  (void)femu_sbuf_puts(&msg, "Invalid value at '");
-  (void)femu_sbuf_put(&msg, field, (size_t)fn);
-  (void)femu_sbuf_puts(&msg, "' (type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName), ");
   auth_put_rust_debug_str(&msg, value);
-  femu_slice_t message;
-  if (!femu_sbuf_finish_arena(&msg, &message)) return auth_reply_oom(arena, AUTH_OUT);
+  femu_slice_t detail;
+  if (!femu_sbuf_finish_arena(&msg, &detail)) return auth_reply_oom(arena, AUTH_OUT);
+  femu_slice_t message = femu_google_description(arena, FEMU_GOOGLE_INVALID, femu_slice_from_cstr(field),
+                                                 femu_slice_from_cstr("type.googleapis.com/google.cloud.identitytoolkit.v1.SetAccountInfoRequest.UserAttributeName"), FEMU_GOOGLE_LITERAL, detail);
+  if (!message.ptr) return auth_reply_oom(arena, AUTH_OUT);
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 4U * message.len + 256U);
   (void)femu_sbuf_puts(&b, "{\"error\":{\"code\":400,\"message\":");
@@ -4826,14 +4827,9 @@ static bool auth_batch_rows_undecodable(const femu_json_val_t *rows,
     }
     if (type == NULL) continue;
     char field[64];
-    int fn = snprintf(field, sizeof(field), "users[%zu].%s", i, member);
+    size_t fn = femu_google_indexed(field, sizeof(field), "users", i, false, member);
     femu_sbuf_t msg;
     femu_sbuf_init(&msg, arena, 160U);
-    (void)femu_sbuf_puts(&msg, "Invalid value at '");
-    (void)femu_sbuf_put(&msg, field, (size_t)fn);
-    (void)femu_sbuf_puts(&msg, "' (");
-    (void)femu_sbuf_puts(&msg, type);
-    (void)femu_sbuf_puts(&msg, "), ");
     if (type[5] == 'B') {
       (void)femu_sbuf_puts(&msg, "Base64 decoding failed for ");
       auth_put_rust_debug_str(&msg, value->u.str_val);
@@ -4845,8 +4841,11 @@ static bool auth_batch_rows_undecodable(const femu_json_val_t *rows,
       }
       (void)femu_sbuf_put(&msg, text.ptr, text.len);
     }
-    femu_slice_t message;
-    if (!femu_sbuf_finish_arena(&msg, &message)) return auth_reply_oom(arena, AUTH_OUT);
+    femu_slice_t detail;
+    if (!femu_sbuf_finish_arena(&msg, &detail)) return auth_reply_oom(arena, AUTH_OUT);
+    femu_slice_t message = femu_google_description(arena, FEMU_GOOGLE_INVALID, femu_slice_from_cstr(field),
+                                                   femu_slice_from_cstr(type), FEMU_GOOGLE_LITERAL, detail);
+    if (!message.ptr) return auth_reply_oom(arena, AUTH_OUT);
     return auth_reply_proto_field_error(arena, femu_slice_from_bytes((const uint8_t *)field, (size_t)fn), message, AUTH_OUT);
   }
   return false;
@@ -6316,10 +6315,12 @@ static bool auth_admin_query_strict(const femu_services_t *svc,
     else if (!femu_slice_eq(name, femu_slice_from_cstr("USER_ID")) && !femu_slice_eq(name, femu_slice_from_cstr("SORT_BY_FIELD_UNSPECIFIED"))) {
       femu_sbuf_t msg;
       femu_sbuf_init(&msg, arena, 160U + name.len * 2U);
-      (void)femu_sbuf_puts(&msg, "Invalid value at 'sort_by' (type.googleapis.com/google.cloud.identitytoolkit.v1.QueryUserInfoRequest.SortByField), ");
       auth_put_rust_debug_str(&msg, name);
-      femu_slice_t message;
-      if (!femu_sbuf_finish_arena(&msg, &message)) return auth_reply_oom(arena, AUTH_OUT);
+      femu_slice_t detail;
+      if (!femu_sbuf_finish_arena(&msg, &detail)) return auth_reply_oom(arena, AUTH_OUT);
+      femu_slice_t message = femu_google_description(arena, FEMU_GOOGLE_INVALID, femu_slice_from_cstr("sort_by"),
+                                                     femu_slice_from_cstr("type.googleapis.com/google.cloud.identitytoolkit.v1.QueryUserInfoRequest.SortByField"), FEMU_GOOGLE_LITERAL, detail);
+      if (!message.ptr) return auth_reply_oom(arena, AUTH_OUT);
       return auth_reply_proto_field_error(arena, femu_slice_from_cstr("sort_by"), message, AUTH_OUT);
     }
   }
@@ -6481,13 +6482,10 @@ static bool auth_create_session_cookie(const femu_services_t *svc,
      * it before the token is read; zero is a value like any other (`create_session_cookie` 12559-12578). */
     if ((jduration->kind != FEMU_JSON_STRING && jduration->kind != FEMU_JSON_INT64) || !auth_query_i64(jduration, 0, &lifetime)) {
       femu_slice_t shown;
-      femu_sbuf_t msg;
       if (femu_json_write(jduration, arena, &shown) != FEMU_JSON_OK) return auth_reply_oom(arena, AUTH_OUT);
-      femu_sbuf_init(&msg, arena, 64U + shown.len);
-      (void)femu_sbuf_puts(&msg, "Invalid value at 'valid_duration' (TYPE_INT64), ");
-      (void)femu_sbuf_put(&msg, shown.ptr, shown.len);
-      femu_slice_t message;
-      if (!femu_sbuf_finish_arena(&msg, &message)) return auth_reply_oom(arena, AUTH_OUT);
+      femu_slice_t message = femu_google_description(arena, FEMU_GOOGLE_INVALID, femu_slice_from_cstr("valid_duration"),
+                                                     femu_slice_from_cstr("TYPE_INT64"), FEMU_GOOGLE_LITERAL, shown);
+      if (!message.ptr) return auth_reply_oom(arena, AUTH_OUT);
       return auth_reply_proto_field_error(arena, femu_slice_from_cstr("valid_duration"), message, AUTH_OUT);
     }
   } else {

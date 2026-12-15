@@ -1,4 +1,5 @@
 #include "femu_ps_rest.h"
+#include "femu_google_json.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -210,22 +211,18 @@ static bool reject_duplicates(rest_ctx_t *c, const char *resource, jval_t *obj) 
   return true;
 }
 
-/* `RestError::unknown_json_field`. */
-static bool fail_unknown_field(rest_ctx_t *c, femu_slice_t name) {
-  femu_ps_buf_t d;
-  femu_ps_buf_init(&d);
-  femu_ps_buf_str(&d, "Invalid JSON payload received. Unknown name \"");
-  femu_ps_buf_slice(&d, name);
-  femu_ps_buf_str(&d, "\": Cannot find field.");
+static bool fail_unknown_nested_field(rest_ctx_t *c, femu_slice_t name, const char *parent) {
+  femu_slice_t text = femu_google_description(&c->arena, FEMU_GOOGLE_UNKNOWN, femu_slice_from_cstr(parent),
+                                               (femu_slice_t){0}, FEMU_GOOGLE_RAW, name);
+  if (!text.ptr) return fail_oom(c);
   fail_invalid(c, "");
-  femu_ps_buf_bytes(&c->error.message, d.ptr, d.len);
-  femu_slice_t text = femu_ps_jv_copy(&c->arena, femu_slice_from_bytes((const uint8_t *)d.ptr, d.len));
-  femu_ps_buf_free(&d);
+  femu_ps_buf_bytes(&c->error.message, text.ptr, text.len);
   femu_ps_jv_t *details = femu_ps_jv_arr(&c->arena);
   femu_ps_jv_t *detail = femu_ps_jv_obj(&c->arena);
   femu_ps_jv_t *violations = femu_ps_jv_arr(&c->arena);
   femu_ps_jv_t *violation = femu_ps_jv_obj(&c->arena);
   if (!femu_ps_jv_put(detail, "@type", femu_ps_jv_cstr(&c->arena, "type.googleapis.com/google.rpc.BadRequest")) ||
+      (parent && !femu_ps_jv_put(violation, "field", femu_ps_jv_cstr(&c->arena, parent))) ||
       !femu_ps_jv_put(violation, "description", femu_ps_jv_str(&c->arena, text)) ||
       !femu_ps_jv_push(violations, violation) || !femu_ps_jv_put(detail, "fieldViolations", violations) ||
       !femu_ps_jv_push(details, detail)) {
@@ -235,32 +232,8 @@ static bool fail_unknown_field(rest_ctx_t *c, femu_slice_t name) {
   return false;
 }
 
-/* `RestError::unknown_nested_json_field`. */
-static bool fail_unknown_nested_field(rest_ctx_t *c, femu_slice_t name, const char *parent) {
-  femu_ps_buf_t d;
-  femu_ps_buf_init(&d);
-  femu_ps_buf_str(&d, "Invalid JSON payload received. Unknown name \"");
-  femu_ps_buf_slice(&d, name);
-  femu_ps_buf_str(&d, "\" at '");
-  femu_ps_buf_str(&d, parent);
-  femu_ps_buf_str(&d, "': Cannot find field.");
-  fail_invalid(c, "");
-  femu_ps_buf_bytes(&c->error.message, d.ptr, d.len);
-  femu_slice_t text = femu_ps_jv_copy(&c->arena, femu_slice_from_bytes((const uint8_t *)d.ptr, d.len));
-  femu_ps_buf_free(&d);
-  femu_ps_jv_t *details = femu_ps_jv_arr(&c->arena);
-  femu_ps_jv_t *detail = femu_ps_jv_obj(&c->arena);
-  femu_ps_jv_t *violations = femu_ps_jv_arr(&c->arena);
-  femu_ps_jv_t *violation = femu_ps_jv_obj(&c->arena);
-  if (!femu_ps_jv_put(detail, "@type", femu_ps_jv_cstr(&c->arena, "type.googleapis.com/google.rpc.BadRequest")) ||
-      !femu_ps_jv_put(violation, "field", femu_ps_jv_cstr(&c->arena, parent)) ||
-      !femu_ps_jv_put(violation, "description", femu_ps_jv_str(&c->arena, text)) ||
-      !femu_ps_jv_push(violations, violation) || !femu_ps_jv_put(detail, "fieldViolations", violations) ||
-      !femu_ps_jv_push(details, detail)) {
-    return fail_oom(c);
-  }
-  c->error.details = details;
-  return false;
+static bool fail_unknown_field(rest_ctx_t *c, femu_slice_t name) {
+  return fail_unknown_nested_field(c, name, NULL);
 }
 
 /* `string_field`: a non-empty string. */
@@ -1759,29 +1732,24 @@ static bool seek(rest_ctx_t *c, femu_slice_t subscription, jval_t *body, femu_sl
     if (!c->strict) return fail_invalid(c, "seek takes either a time or a snapshot");
     const char *conflict;
     if (!seek_conflicting_target(c, raw, &conflict)) return false;
-    femu_ps_buf_t first;
-    femu_ps_buf_init(&first);
-    femu_ps_buf_str(&first, "Invalid value (oneof), oneof field 'target' is already set. Cannot set '");
-    femu_ps_buf_str(&first, conflict);
-    femu_ps_buf_str(&first, "'");
-    static const char k_second[] =
-        "Invalid JSON payload received. Unknown name \"subscription\": Root element must be a message.";
+    char first[160], root[160];
+    femu_google_format(first, sizeof(first), FEMU_GOOGLE_ONEOF, NULL, "target", FEMU_GOOGLE_LITERAL, femu_slice_from_cstr(conflict));
+    femu_google_format(root, sizeof(root), FEMU_GOOGLE_ROOT, NULL, NULL, FEMU_GOOGLE_RAW, femu_slice_from_cstr("subscription"));
     bool second = strcmp(conflict, "time") == 0 || jfield(c, body, "subscription") != NULL;
     fail_invalid(c, "");
-    femu_ps_buf_bytes(&c->error.message, first.ptr, first.len);
+    femu_ps_buf_str(&c->error.message, first);
     if (second) {
       femu_ps_buf_str(&c->error.message, "\n");
-      femu_ps_buf_str(&c->error.message, k_second);
+      femu_ps_buf_str(&c->error.message, root);
     }
     femu_ps_jv_t *details = femu_ps_jv_arr(&c->arena);
     femu_ps_jv_t *detail = femu_ps_jv_obj(&c->arena);
     femu_ps_jv_t *violations = femu_ps_jv_arr(&c->arena);
     femu_ps_jv_t *v1 = femu_ps_jv_obj(&c->arena);
-    bool ok = femu_ps_jv_put(v1, "description", str_of(c, first.ptr, first.len)) && femu_ps_jv_push(violations, v1);
-    femu_ps_buf_free(&first);
+    bool ok = femu_ps_jv_put(v1, "description", str_of(c, first, strlen(first))) && femu_ps_jv_push(violations, v1);
     if (ok && second) {
       femu_ps_jv_t *v2 = femu_ps_jv_obj(&c->arena);
-      ok = femu_ps_jv_put(v2, "description", femu_ps_jv_cstr(&c->arena, k_second)) && femu_ps_jv_push(violations, v2);
+      ok = femu_ps_jv_put(v2, "description", str_of(c, root, strlen(root))) && femu_ps_jv_push(violations, v2);
     }
     ok = ok && femu_ps_jv_put(detail, "@type", femu_ps_jv_cstr(&c->arena, "type.googleapis.com/google.rpc.BadRequest")) &&
          femu_ps_jv_put(detail, "fieldViolations", violations) && femu_ps_jv_push(details, detail);

@@ -354,8 +354,7 @@ static const char *fs_pipeline_transaction_problem(const femu_json_val_t *option
   if (retry && retry->kind == FEMU_JSON_STRING && !femu_fs_create_bytes_valid(retry->u.str_val)) {
     svc_buf_t message;
     sbuf_init(&message, arena, 128U);
-    (void)sbuf_puts(&message, "Invalid value at 'new_transaction.read_write.retry_transaction' (TYPE_BYTES), Base64 decoding failed for ");
-    (void)sbuf_put_json_str(&message, retry->u.str_val);
+    fs_bytes_problem(&message, "new_transaction.read_write.retry_transaction", retry->u.str_val);
     return fs_finish_value_problem(&message, oom);
   }
   return NULL;

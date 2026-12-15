@@ -1,4 +1,5 @@
 #include "femu_remote_config.h"
+#include "femu_google_json.h"
 #include "femu_json_pretty.h"
 #include "femu_services_internal.h"
 #include "femu_functions_runtime.h"
@@ -297,7 +298,8 @@ static bool download(request_t *r, rc_json_t *doc) {
     return invalid(r, "[VALIDATION_ERROR]: The message's format field is unspecified or unrecognized.");
   if (!plist && !js && !rc_eq(fmt, "XML")) {
     char msg[512];
-    snprintf(msg, sizeof(msg), "Invalid value at 'format' (type.googleapis.com/google.firebase.remoteconfig.v1.DownloadDefaultsRequest.Format), \"%.*s\"", RC_FMT(fmt));
+    femu_google_format(msg, sizeof(msg), FEMU_GOOGLE_INVALID, "format",
+                       "type.googleapis.com/google.firebase.remoteconfig.v1.DownloadDefaultsRequest.Format", FEMU_GOOGLE_JSON, fmt);
     return error_detail(r, 400, "INVALID_ARGUMENT", msg, "format");
   }
   size_t n;
@@ -1213,7 +1215,7 @@ bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool auth
       for (size_t i = 0; i < requested.len; ++i) {
         if (isdigit(requested.ptr[i]) || requested.ptr[i] == '-') continue;
         char msg[512];
-        snprintf(msg,sizeof(msg),"Invalid value at 'version_number' (TYPE_INT64), \"%.*s\"",RC_FMT(requested));
+        femu_google_format(msg, sizeof(msg), FEMU_GOOGLE_INVALID, "version_number", "TYPE_INT64", FEMU_GOOGLE_JSON, requested);
         return error_detail(&r,400,"INVALID_ARGUMENT",msg,"version_number");
       }
       return invalid(&r,"Invalid version number");

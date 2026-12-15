@@ -1,4 +1,5 @@
 #include "femu_firestore_admin.h"
+#include "femu_google_json.h"
 #include "femu_fs_bulk_delete.h"
 #include "femu_fs_managed_export.h"
 #include "femu_fs_managed_export_codec.h"
@@ -1215,8 +1216,8 @@ static bool fsa_parse_index(femu_slice_t group, const femu_json_val_t *body, fem
       char v[256];
       if (!fsa_value_text(scope, arena, v, sizeof(v))) v[0] = '\0';
       char msg[400];
-      (void)snprintf(msg, sizeof(msg),
-                     "Invalid value at 'index.query_scope' (type.googleapis.com/google.firestore.admin.v1.Index.QueryScope), %s", v);
+      femu_google_format(msg, sizeof(msg), FEMU_GOOGLE_INVALID, "index.query_scope",
+                         "type.googleapis.com/google.firestore.admin.v1.Index.QueryScope", FEMU_GOOGLE_LITERAL, femu_slice_from_cstr(v));
       return fsa_violation(r, "index.query_scope", msg) && false;
     }
     return fsa_error(r, "INVALID_ARGUMENT", "query_scope must be specified.") && false;
@@ -1227,10 +1228,10 @@ static bool fsa_parse_index(femu_slice_t group, const femu_json_val_t *body, fem
     d->collection_group_scope = true;
   } else {
     char msg[600];
-    (void)snprintf(msg, sizeof(msg),
-                   "Invalid value at 'index.query_scope' (type.googleapis.com/google.firestore.admin.v1.Index.QueryScope), "
-                   "\"%.*s\"",
-                   (int)(scope->u.str_val.len > 200U ? 200U : scope->u.str_val.len), (const char *)scope->u.str_val.ptr);
+    femu_slice_t shown = scope->u.str_val;
+    if (shown.len > 200U) shown.len = 200U;
+    femu_google_format(msg, sizeof(msg), FEMU_GOOGLE_INVALID, "index.query_scope",
+                       "type.googleapis.com/google.firestore.admin.v1.Index.QueryScope", FEMU_GOOGLE_RAW, shown);
     return fsa_violation(r, "index.query_scope", msg) && false;
   }
   const femu_json_val_t *fields = femu_json_object_get(body, femu_slice_from_cstr("fields"));
@@ -1248,10 +1249,8 @@ static bool fsa_parse_index(femu_slice_t group, const femu_json_val_t *body, fem
     }
     if (n_set > 1U) {
       char field[40], msg[200];
-      (void)snprintf(field, sizeof(field), "index.fields[%zu]", i);
-      (void)snprintf(msg, sizeof(msg),
-                     "Invalid value at 'index.fields[%zu]' (oneof), oneof field 'value_mode' is already set. Cannot set '%s'",
-                     i, names[1]);
+      femu_google_indexed(field, sizeof(field), "index.fields", i, false, NULL);
+      femu_google_format(msg, sizeof(msg), FEMU_GOOGLE_ONEOF, field, "value_mode", FEMU_GOOGLE_LITERAL, femu_slice_from_cstr(names[1]));
       fsa_def_free(d);
       return fsa_violation(r, field, msg) && false;
     }
@@ -1380,8 +1379,9 @@ static bool fsa_parse_enum(fsa_ctx_t *c, const char *key, const char *field, con
   char text[300];
   if (!fsa_value_text(v, c->arena, text, sizeof(text))) memcpy(text, "?", 2U);
   char msg[600];
-  (void)snprintf(msg, sizeof(msg), "Invalid value at '%s' (type.googleapis.com/google.firestore.admin.v1.%s), %s", field,
-                 type_name, text);
+  char kind[192];
+  snprintf(kind, sizeof(kind), "type.googleapis.com/google.firestore.admin.v1.%s", type_name);
+  femu_google_format(msg, sizeof(msg), FEMU_GOOGLE_INVALID, field, kind, FEMU_GOOGLE_LITERAL, femu_slice_from_cstr(text));
   *refused = true;
   return fsa_violation(&c->r, field, msg);
 }
@@ -3539,7 +3539,12 @@ static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *pat
     before = fsa_modes(f, path, &ancestor);
     femu_slice_t bad_scope = {0};
     if (enable && !fsa_parse_modes(cfg, &after, modes, &bad_scope)) {
-      if (bad_scope.ptr) return fsa_error_echo(&c->r, "INVALID_ARGUMENT", "Invalid value at 'field.index_config.indexes.query_scope', \"", bad_scope, "\"");
+      if (bad_scope.ptr) {
+        femu_slice_t message = femu_google_description(c->arena, FEMU_GOOGLE_INVALID, femu_slice_from_cstr("field.index_config.indexes.query_scope"),
+                                                       (femu_slice_t){0}, FEMU_GOOGLE_RAW, bad_scope);
+        if (!message.ptr) return fsa_error(&c->r, "INTERNAL", "Out of memory");
+        return fsa_error(&c->r, "INVALID_ARGUMENT", (const char *)message.ptr);
+      }
       return fsa_error(&c->r, "INVALID_ARGUMENT", "index field value_mode must be specified.");
     }
     patch = fsa_prepare_override(f, path, *slot, before, after, enable, c->now);
