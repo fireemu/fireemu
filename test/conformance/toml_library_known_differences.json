@@ -1,1 +1,1132 @@
-{}
+{
+  "pict/structure/start/none": {
+    "sha256": "99fcf78a7686f29062c9196629ad22b215935443e2fc8f14638a6ac9d3e5c5cf",
+    "fields": {
+      "structure.description": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        [
+          82,
+          83
+        ],
+        [
+          34,
+          34
+        ]
+      ],
+      "document.message": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "document.span": [
+        [
+          82,
+          83
+        ],
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "pict/structure/bom/clean": {
+    "sha256": "d3089d43991eed7d28fa9cb7de3e64e07c2289031792129bbcc0c685ba556c6e",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "invalid unquoted key, expected letters, numbers, `-`, `_`"
+      ],
+      "document.span": [
+        null,
+        [
+          0,
+          3
+        ]
+      ]
+    },
+    "reason": "C retains a leading BOM in the first key. Rust skips it."
+  },
+  "pict/value/eof/none": {
+    "sha256": "71a31df193589fdb5dc956dd7dd3c9713a92101231f6c56fec346e06210e1aa7",
+    "fields": {
+      "structure.description": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        [
+          104,
+          105
+        ],
+        [
+          56,
+          56
+        ]
+      ],
+      "document.message": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "document.span": [
+        [
+          104,
+          105
+        ],
+        [
+          56,
+          56
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "pict/value/middle/none": {
+    "sha256": "96a87728535e95439766e78e7cf74e81056b17e9deaa1146758aa7af98c4a344",
+    "fields": {
+      "structure.description": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        [
+          104,
+          105
+        ],
+        [
+          56,
+          56
+        ]
+      ],
+      "document.message": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "document.span": [
+        [
+          104,
+          105
+        ],
+        [
+          56,
+          56
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "pict/value/crlf/none": {
+    "sha256": "6abf07ecac205a75862e0df941e5949bdf6a9c874c4b33555b2805d4e899c7c6",
+    "fields": {
+      "structure.description": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        [
+          105,
+          106
+        ],
+        [
+          57,
+          57
+        ]
+      ],
+      "document.message": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "document.span": [
+        [
+          105,
+          106
+        ],
+        [
+          57,
+          57
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "pict/table/lf/none": {
+    "sha256": "389804bcba6c60e712440d6079cb5008d05f56d68c8d10b6b21b62f627eec150",
+    "fields": {
+      "structure.description": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        [
+          90,
+          91
+        ],
+        [
+          42,
+          42
+        ]
+      ],
+      "document.message": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "document.span": [
+        [
+          90,
+          91
+        ],
+        [
+          42,
+          42
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "pict/value/unicode/none": {
+    "sha256": "77dcdbff1d2085e4f41e6d526ffd2dc3bb2e24b820892be0fe3f5b3375b61f5b",
+    "fields": {
+      "structure.description": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        [
+          112,
+          113
+        ],
+        [
+          64,
+          64
+        ]
+      ],
+      "document.message": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "document.span": [
+        [
+          112,
+          113
+        ],
+        [
+          64,
+          64
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "pict/value/bom/none": {
+    "sha256": "7814b3b53ad562e2a6993b00b3811a54307be218c88dd2a524389058ed0ba8c0",
+    "fields": {
+      "structure.description": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        [
+          85,
+          86
+        ],
+        [
+          37,
+          37
+        ]
+      ],
+      "document.message": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "document.span": [
+        [
+          85,
+          86
+        ],
+        [
+          37,
+          37
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "boundary/bom": {
+    "sha256": "cab9d400c3caa5cf9168350d0b58dec8f90f19b7a1cf96764cf7516d6a86894e",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "invalid unquoted key, expected letters, numbers, `-`, `_`"
+      ],
+      "document.span": [
+        null,
+        [
+          0,
+          3
+        ]
+      ]
+    },
+    "reason": "C retains a leading BOM in the first key. Rust skips it."
+  },
+  "boundary/key-17": {
+    "sha256": "46bd5011dd17e378d7ca4dab399b858680281536493603a84e3ea99c44de8346",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          33,
+          33
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/header-17": {
+    "sha256": "396e24c832cf25e056dd2cdd2a98d5381efc478300f933ce99b12ce04b9680fc",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/key-31": {
+    "sha256": "9c620dd5c2012215cdb40226852f48880c8bd591f1bd8ba7302a1922047482a0",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          33,
+          33
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/header-31": {
+    "sha256": "80029e2d643d6b9cfda2b289094d2ec3903e4935c82cbfc822d77afb1bf8bd69",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/key-32": {
+    "sha256": "07b46f9aafbd487b59e54f43ccc31852b6403bea6cc17b031d8f3587f797f405",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          33,
+          33
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/header-32": {
+    "sha256": "134f651c796bfa3c7ac858378c902a48458d2b4452c2208fb87187a69c78aed1",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/key-33": {
+    "sha256": "7ca30541f9890372b8216e7035dba39e35bfef28e2795b61ed4631b7415e7cac",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          33,
+          33
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/header-33": {
+    "sha256": "68ba4e117b070a0157249612430d166d3b7f1ae97f75df03a44f2123fc1b11eb",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/array-33": {
+    "sha256": "a10656951b51f75c835295ff2616456f5e5c4ac00d8a4225f6691dd51b7f70a6",
+    "fields": {
+      "structure.ok": [
+        true,
+        false
+      ],
+      "structure.description": [
+        null,
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        null,
+        [
+          34,
+          34
+        ]
+      ],
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "structure"
+      ],
+      "document.message": [
+        null,
+        "nested too deeply"
+      ],
+      "document.span": [
+        null,
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "boundary/inline-33": {
+    "sha256": "7f9e0241b4b4e792707af7440902548f7a1d1334c299d48b99988ac37d94a33c",
+    "fields": {
+      "structure.ok": [
+        true,
+        false
+      ],
+      "structure.description": [
+        null,
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        null,
+        [
+          98,
+          98
+        ]
+      ],
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "structure"
+      ],
+      "document.message": [
+        null,
+        "nested too deeply"
+      ],
+      "document.span": [
+        null,
+        [
+          98,
+          98
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "boundary/key-79": {
+    "sha256": "f4cb7d6e867d8de3e58ff4926cc4f38ffd0ca5cb1afabf3cafa2241e3a0c4456",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          33,
+          33
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/header-79": {
+    "sha256": "2a0b8f50b64a9636b7eaadc82a8e33ac1c05e919bbd99ec77cd32c5e66907add",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/array-79": {
+    "sha256": "8fbc83ebeb47b288252bdc6ad31cc10733b23e83f6bad93a91d95da4d3297566",
+    "fields": {
+      "structure.ok": [
+        true,
+        false
+      ],
+      "structure.description": [
+        null,
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        null,
+        [
+          34,
+          34
+        ]
+      ],
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "structure"
+      ],
+      "document.message": [
+        null,
+        "nested too deeply"
+      ],
+      "document.span": [
+        null,
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "boundary/inline-79": {
+    "sha256": "da707243185aa2d002598f0cea9ed7b884e7024f2476cf15a9ed14ca11885f8f",
+    "fields": {
+      "structure.ok": [
+        true,
+        false
+      ],
+      "structure.description": [
+        null,
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        null,
+        [
+          98,
+          98
+        ]
+      ],
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "structure"
+      ],
+      "document.message": [
+        null,
+        "nested too deeply"
+      ],
+      "document.span": [
+        null,
+        [
+          98,
+          98
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "boundary/key-80": {
+    "sha256": "de7cbf66b1434127c276463bb1963f001b90a1231f2d4dde2a4ddc1c6b9873ed",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          33,
+          33
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/header-80": {
+    "sha256": "104660a07863b5ecfb44c6abefd5dc07b28c21dcee18bf7360b8700e3ca4eab0",
+    "fields": {
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "table"
+      ],
+      "document.message": [
+        null,
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/array-80": {
+    "sha256": "48d1fd75509538759b0f93460179e6201c54e90437aa2dbebca87470c376f022",
+    "fields": {
+      "structure.ok": [
+        true,
+        false
+      ],
+      "structure.description": [
+        null,
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        null,
+        [
+          34,
+          34
+        ]
+      ],
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "structure"
+      ],
+      "document.message": [
+        null,
+        "nested too deeply"
+      ],
+      "document.span": [
+        null,
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "boundary/inline-80": {
+    "sha256": "92ba799d75743ca3531bc59289ff819c066451452cb4f504023419f6dd11fbb7",
+    "fields": {
+      "structure.ok": [
+        true,
+        false
+      ],
+      "structure.description": [
+        null,
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        null,
+        [
+          98,
+          98
+        ]
+      ],
+      "document.ok": [
+        true,
+        false
+      ],
+      "document.stage": [
+        null,
+        "structure"
+      ],
+      "document.message": [
+        null,
+        "nested too deeply"
+      ],
+      "document.span": [
+        null,
+        [
+          98,
+          98
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "boundary/key-81": {
+    "sha256": "9adaed9e2f2157b878349bc7da08b95c6074a87f754d85bd6ad00a1d64044f32",
+    "fields": {
+      "document.message": [
+        "recursion limit",
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          33,
+          33
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/header-81": {
+    "sha256": "66e0f99f051ccdb54fb2f1273de9e05a96614006f9764dfef18b907d59f1f88d",
+    "fields": {
+      "document.message": [
+        "recursion limit",
+        "key has too many parts"
+      ],
+      "document.span": [
+        null,
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C limits dotted keys to 16 parts. Rust permits 80."
+  },
+  "boundary/array-81": {
+    "sha256": "ecd179f133e99fb4f2ef62b56439a4c20e950e946cc30fef41372e52de53b588",
+    "fields": {
+      "structure.description": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        [
+          82,
+          83
+        ],
+        [
+          34,
+          34
+        ]
+      ],
+      "document.message": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "document.span": [
+        [
+          82,
+          83
+        ],
+        [
+          34,
+          34
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "boundary/inline-81": {
+    "sha256": "f647af66c7ffe06fc51c0ec9cbb5b9f4cd15dfb61f91d84228a357e6ce0cc639",
+    "fields": {
+      "structure.description": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "structure.unexpected": [
+        [
+          242,
+          243
+        ],
+        [
+          98,
+          98
+        ]
+      ],
+      "document.message": [
+        "cannot recurse further; max recursion depth met",
+        "nested too deeply"
+      ],
+      "document.span": [
+        [
+          242,
+          243
+        ],
+        [
+          98,
+          98
+        ]
+      ]
+    },
+    "reason": "C stops at container depth 32. Rust allows up to 80."
+  },
+  "boundary/private-0": {
+    "sha256": "a7fc012806dd50f35525f87dbde390774ded6c5f280b55d75c84bc49f0ca1c07",
+    "fields": {
+      "document.ok": [
+        false,
+        true
+      ],
+      "document.stage": [
+        "value",
+        null
+      ],
+      "document.message": [
+        "invalid type: floating point `-0.0`, expected string containing a datetime",
+        null
+      ],
+      "document.span": [
+        [
+          27,
+          31
+        ],
+        null
+      ]
+    },
+    "reason": "C decodes the Serde private datetime key as an ordinary key."
+  },
+  "boundary/private-1": {
+    "sha256": "ec40a45741b04fe17a0ef3ed6151634fcb7a4e674196b0f691a909e780633ddc",
+    "fields": {
+      "document.ok": [
+        false,
+        true
+      ],
+      "document.stage": [
+        "value",
+        null
+      ],
+      "document.message": [
+        "invalid type: floating point `inf`, expected string containing a datetime",
+        null
+      ],
+      "document.span": [
+        [
+          27,
+          31
+        ],
+        null
+      ]
+    },
+    "reason": "C decodes the Serde private datetime key as an ordinary key."
+  },
+  "boundary/private-2": {
+    "sha256": "2196c214bc8c0d26db2ef9902ad8feeb583db8a13b6a2196952090581a9f8a0e",
+    "fields": {
+      "document.ok": [
+        false,
+        true
+      ],
+      "document.stage": [
+        "value",
+        null
+      ],
+      "document.message": [
+        "invalid type: floating point `-inf`, expected string containing a datetime",
+        null
+      ],
+      "document.span": [
+        [
+          27,
+          31
+        ],
+        null
+      ]
+    },
+    "reason": "C decodes the Serde private datetime key as an ordinary key."
+  },
+  "boundary/private-3": {
+    "sha256": "cd18145c83885a2188aa3498947611647f87ff104c71631571d96e804d32c4a6",
+    "fields": {
+      "document.ok": [
+        false,
+        true
+      ],
+      "document.stage": [
+        "value",
+        null
+      ],
+      "document.message": [
+        "invalid type: floating point `NaN`, expected string containing a datetime",
+        null
+      ],
+      "document.span": [
+        [
+          27,
+          30
+        ],
+        null
+      ]
+    },
+    "reason": "C decodes the Serde private datetime key as an ordinary key."
+  },
+  "boundary/private-4": {
+    "sha256": "27ee5ad72d864e72cad4883fdb3e43dbd92560d19258cb64445d3fe0480130e5",
+    "fields": {
+      "document.ok": [
+        false,
+        true
+      ],
+      "document.stage": [
+        "value",
+        null
+      ],
+      "document.message": [
+        "invalid type: map, expected string containing a datetime",
+        null
+      ],
+      "document.span": [
+        [
+          27,
+          32
+        ],
+        null
+      ]
+    },
+    "reason": "C decodes the Serde private datetime key as an ordinary key."
+  },
+  "boundary/private-5": {
+    "sha256": "25e14ed13d7f54766e80b8fa3b0f637fda2d191f4bbf7585e593fec910ce2412",
+    "fields": {
+      "document.ok": [
+        false,
+        true
+      ],
+      "document.stage": [
+        "value",
+        null
+      ],
+      "document.message": [
+        "invalid type: map, expected string containing a datetime",
+        null
+      ],
+      "document.span": [
+        [
+          27,
+          46
+        ],
+        null
+      ]
+    },
+    "reason": "C decodes the Serde private datetime key as an ordinary key."
+  },
+  "boundary/private-6": {
+    "sha256": "259353f0f08831847bd4b75b80373af9774f9ff21ea05611607fc6c3ce3c0463",
+    "fields": {
+      "document.ok": [
+        false,
+        true
+      ],
+      "document.stage": [
+        "value",
+        null
+      ],
+      "document.message": [
+        "invalid type: map, expected string containing a datetime",
+        null
+      ],
+      "document.span": [
+        [
+          27,
+          37
+        ],
+        null
+      ]
+    },
+    "reason": "C decodes the Serde private datetime key as an ordinary key."
+  },
+  "boundary/private-8": {
+    "sha256": "d0b7ccf8132deb410c8d705c5a979386cf9b41c77b52af9fc2ddeb0d46b25786",
+    "fields": {
+      "document.ok": [
+        false,
+        true
+      ],
+      "document.stage": [
+        "value",
+        null
+      ],
+      "document.message": [
+        "invalid type: integer `1`, expected string containing a datetime",
+        null
+      ],
+      "document.span": [
+        [
+          27,
+          28
+        ],
+        null
+      ]
+    },
+    "reason": "C decodes the Serde private datetime key as an ordinary key."
+  }
+}

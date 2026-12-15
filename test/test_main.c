@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../native/toml/femu_toml.h"
 #include "../tools/femu_cli_doctor.h"
 #include "../tools/femu_cli_loopback.h"
 #include "FemuPbWire.h"
@@ -29945,6 +29946,43 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
 #include "test_config_lint.inc"
 #include "test_cli_exec.inc"
 
+static void test_toml_library(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  femu_toml_result_t r;
+  CHECK(femu_toml_parse(femu_slice_from_cstr("a=tru\nb=[1"), &arena, false, &r) == FEMU_TOML_ERROR);
+  CHECK(r.primary.stage == FEMU_TOML_TABLE && !strcmp(r.primary.description, "invalid boolean"));
+  const femu_toml_diag_t *d = femu_toml_diagnostic(&r);
+  CHECK(d == &r.structure && d->stage == FEMU_TOML_STRUCTURE);
+  CHECK(d->line == 2 && d->column == 5);
+  CHECK(d->unexpected.present && d->unexpected.start == 10 && d->unexpected.end == 10);
+  CHECK(d->context.present && d->context.start == 8 && d->context.end == 9);
+  CHECK(d->has_expected && d->count == 1 && d->expected[0].literal);
+  char message[256];
+  femu_toml_message(d, message, sizeof(message));
+  CHECK(!strcmp(message, "unclosed array, expected `]`"));
+  CHECK(femu_toml_parse(femu_slice_from_cstr("x=="), &arena, false, &r) == FEMU_TOML_ERROR);
+  CHECK(r.structure.has_expected && !r.structure.count);
+  femu_toml_message(&r.structure, message, sizeof(message));
+  CHECK(!strcmp(message, "extra `=`, expected nothing"));
+  CHECK(femu_toml_parse(femu_slice_from_cstr("a=0x"), &arena, false, &r) == FEMU_TOML_ERROR);
+  CHECK(femu_toml_diagnostic(&r) == &r.primary && r.primary.stage == FEMU_TOML_VALUE);
+  CHECK(!r.primary.has_expected && r.primary.unexpected.start == 2 && r.primary.unexpected.end == 4);
+  CHECK(femu_toml_parse(femu_slice_from_cstr("x=[nan,12:34]"), &arena, false, &r) == FEMU_TOML_OK);
+  CHECK(r.datetime && r.nonfinite && !femu_toml_diagnostic(&r));
+  CHECK(femu_toml_parse(femu_slice_from_cstr("a=\"\\q\""), &arena, false, &r) == FEMU_TOML_ERROR);
+  CHECK(r.primary.count == 10 && !strcmp(r.primary.expected[9].text, "U"));
+  femu_toml_message(&r.primary, message, 5U);
+  CHECK(!strcmp(message, "miss"));
+  CHECK(femu_toml_parse(femu_slice_from_cstr("x=\xff"), &arena, false, &r) == FEMU_TOML_INVALID_UTF8);
+  CHECK(!femu_toml_diagnostic(&r));
+  femu_arena_destroy(&arena);
+  CHECK(femu_arena_init_bounded(&arena, 1U, 1U));
+  CHECK(femu_toml_parse(femu_slice_from_cstr("a=["), &arena, false, &r) == FEMU_TOML_OOM);
+  CHECK(r.structure.stage == FEMU_TOML_NONE && !strcmp(r.primary.description, "out of memory"));
+  femu_arena_destroy(&arena);
+}
+
 static void test_toml_diagnostic_order(void) {
   static const struct { const char *input, *error; } cases[] = {
       {"a=[1,,2]", ":1:6: extra comma in array, expected value"},
@@ -30008,6 +30046,7 @@ void test_google_json(void);
   X(test_logging_emulator) \
   X(test_logging_websocket) \
   X(test_cli_doctor) \
+  X(test_toml_library) \
   X(test_toml_diagnostic_order) \
   X(test_config_lint_policy) \
   X(test_cli_exec) \
