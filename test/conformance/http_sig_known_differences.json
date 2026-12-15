@@ -1,0 +1,38 @@
+[
+  {
+    "difference": [
+      16,
+      "original",
+      "mismatch",
+      "valid"
+    ],
+    "reason": "Rust always uses UNSIGNED-PAYLOAD even when the payload hash is signed."
+  },
+  {
+    "difference": [
+      16,
+      "reordered",
+      "mismatch",
+      "valid"
+    ],
+    "reason": "Rust always uses UNSIGNED-PAYLOAD even when the payload hash is signed."
+  },
+  {
+    "difference": [
+      28,
+      "original",
+      "canonical",
+      "6835c0cd7e63f2e34becade43beee99335c68c1455488da5b320cf13dc0a0ed5"
+    ],
+    "reason": "The fixture includes the bucket in the expected path but its virtual-hosted URL, signed digest and RSA signature all omit it."
+  },
+  {
+    "difference": [
+      28,
+      "reordered",
+      "canonical",
+      "6835c0cd7e63f2e34becade43beee99335c68c1455488da5b320cf13dc0a0ed5"
+    ],
+    "reason": "The fixture includes the bucket in the expected path but its virtual-hosted URL, signed digest and RSA signature all omit it."
+  }
+]

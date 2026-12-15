@@ -489,9 +489,20 @@ static bool fn_is_dotenv_ws(char c) {
 }
 
 static size_t fn_dotenv_space_at(const char *value, size_t available) {
+  if (available >= 3U && memcmp(value, "\xef\xbb\xbf", 3U) == 0) return 3U;
+  if (available >= 2U && memcmp(value, "\xc2\x85", 2U) == 0) return 0U;
   return femu_fn_dotenv_space_width((uint8_t)value[0],
                                     available >= 2U ? (uint8_t)value[1] : 0U,
                                     available >= 3U ? (uint8_t)value[2] : 0U);
+}
+
+static size_t fn_skip_dotenv_space(const char *text, size_t pos, size_t end) {
+  while (pos < end) {
+    size_t width = fn_dotenv_space_at(text + pos, end - pos);
+    if (!width) break;
+    pos += width;
+  }
+  return pos;
 }
 
 static bool fn_is_dotenv_key_byte(char c) {
@@ -595,133 +606,62 @@ bool femu_fn_dotenv_parse(const char *content,
 
   size_t pos = 0U;
   while (pos < nlen) {
-    size_t nl = pos;
-    while (nl < nlen && norm[nl] != '\n') nl++;
-    const char *line = norm + pos;
-    size_t line_len = nl - pos;
-    pos = (nl < nlen) ? (nl + 1U) : nlen;
-
-    size_t l = 0U;
-    size_t r = line_len;
-    while (l < r && fn_is_dotenv_ws(line[l])) l++;
-    while (r > l && fn_is_dotenv_ws(line[r - 1U])) r--;
-    if (l == r || line[l] == '#') {
+    /* LINE_RE permits whitespace across physical lines before export, the key and '='. */
+    pos = fn_skip_dotenv_space(norm, pos, nlen);
+    if (pos == nlen) break;
+    if (norm[pos] == '#') {
+      while (pos < nlen && norm[pos] != '\n') pos++;
       continue;
     }
-
-    const char *assign = line + l;
-    size_t assign_len = r - l;
-    if (assign_len > 7U && memcmp(assign, "export ", 7U) == 0) {
-      assign += 7U;
-      assign_len -= 7U;
-      while (assign_len > 0U && fn_is_dotenv_ws(assign[0])) {
-        assign++;
-        assign_len--;
+    if (nlen - pos > 6U && memcmp(norm + pos, "export", 6U) == 0 && norm[pos + 6U] != '=') {
+      pos += 6U;
+      pos = fn_skip_dotenv_space(norm, pos, nlen);
+    }
+    const char *assign = norm + pos;
+    while (pos < nlen && fn_is_dotenv_key_byte(norm[pos])) pos++;
+    size_t k_end = (size_t)(norm + pos - assign);
+    pos = fn_skip_dotenv_space(norm, pos, nlen);
+    if (!k_end || pos == nlen || norm[pos] != '=') {
+      fn_set_err(err_buf, err_cap, "Invalid dotenv file, error on lines: invalid assignment");
+      femu_fn_env_destroy(&staged);
+      free(norm);
+      return false;
+    }
+    size_t begin = ++pos;
+    pos = fn_skip_dotenv_space(norm, pos, nlen);
+    /* Only the quoted alternatives consume leading newlines. */
+    size_t close_idx = 0U;
+    bool quoted = pos < nlen && (norm[pos] == '\'' || norm[pos] == '"');
+    if (quoted && !fn_find_closing_quote(norm + pos + 1U, nlen - pos - 1U, norm[pos], &close_idx)) {
+      quoted = !validate_keys;
+      close_idx = nlen - pos - 1U;
+    }
+    if (quoted && validate_keys) {
+      size_t tail = pos + close_idx + 2U;
+      while (tail < nlen && norm[tail] != '\n') {
+        size_t width = fn_dotenv_space_at(norm + tail, nlen - tail);
+        if (!width) break;
+        tail += width;
       }
+      quoted = tail == nlen || norm[tail] == '\n' || norm[tail] == '#';
     }
-
-    const char *eq = memchr(assign, '=', assign_len);
-    if (!eq) {
-      fn_set_err(err_buf, err_cap, "Invalid dotenv file, error on lines: %.*s", (int)(r - l), line + l);
-      femu_fn_env_destroy(&staged);
-      free(norm);
-      return false;
-    }
-
-    size_t k_end = (size_t)(eq - assign);
-    while (k_end > 0U && fn_is_dotenv_ws(assign[k_end - 1U])) k_end--;
-    if (k_end == 0U) {
-      fn_set_err(err_buf, err_cap, "Invalid dotenv file, error on lines: %.*s", (int)(r - l), line + l);
-      femu_fn_env_destroy(&staged);
-      free(norm);
-      return false;
-    }
-    for (size_t k = 0U; k < k_end; k++) {
-      if (!fn_is_dotenv_key_byte(assign[k])) {
-        fn_set_err(err_buf, err_cap, "Invalid dotenv file, error on lines: %.*s", (int)(r - l), line + l);
+    if (quoted) {
+      size_t ulen = 0U;
+      char *uval = fn_unescape_dotenv_val(norm + pos + 1U, close_idx, norm[pos], &ulen);
+      if (!uval || !femu_fn_env_set(&staged, assign, k_end, uval, ulen, is_secret)) {
+        free(uval);
         femu_fn_env_destroy(&staged);
         free(norm);
         return false;
       }
-    }
-
-    /* Value starts on original `line` after `=`, trimming leading horizontal whitespace (`env.rs:169`). */
-    size_t eq_in_line = (size_t)((eq - line) + 1);
-    while (eq_in_line < line_len &&
-           (line[eq_in_line] == ' ' || line[eq_in_line] == '\t' ||
-            line[eq_in_line] == '\v' || line[eq_in_line] == '\f')) {
-      eq_in_line++;
-    }
-    const char *head = line + eq_in_line;
-    size_t head_len = line_len - eq_in_line;
-
-    if (head_len > 0U && (head[0] == '\'' || head[0] == '"')) {
-      char quote = head[0];
-      const char *body = head + 1U;
-      size_t body_len = head_len - 1U;
-      size_t close_idx = 0U;
-      if (fn_find_closing_quote(body, body_len, quote, &close_idx)) {
-        size_t ulen = 0U;
-        char *uval = fn_unescape_dotenv_val(body, close_idx, quote, &ulen);
-        if (!uval || !femu_fn_env_set(&staged, assign, k_end, uval, ulen, is_secret)) {
-          free(uval);
-          femu_fn_env_destroy(&staged);
-          free(norm);
-          return false;
-        }
-        free(uval);
-      } else {
-        /* Multi-line quoted value (`env.rs:193-210`). */
-        size_t cap = body_len + 64U;
-        char *acc = (char *)malloc(cap);
-        if (!acc) {
-          femu_fn_env_destroy(&staged);
-          free(norm);
-          return false;
-        }
-        memcpy(acc, body, body_len);
-        size_t alen = body_len;
-
-        while (pos < nlen) {
-          size_t nl2 = pos;
-          while (nl2 < nlen && norm[nl2] != '\n') nl2++;
-          const char *next_line = norm + pos;
-          size_t next_len = nl2 - pos;
-          pos = (nl2 < nlen) ? (nl2 + 1U) : nlen;
-
-          if (alen + 1U + next_len + 1U > cap) {
-            cap = (alen + next_len + 64U) * 2U;
-            char *g = (char *)realloc(acc, cap);
-            if (!g) {
-              free(acc);
-              femu_fn_env_destroy(&staged);
-              free(norm);
-              return false;
-            }
-            acc = g;
-          }
-          acc[alen++] = '\n';
-          size_t c2 = 0U;
-          if (fn_find_closing_quote(next_line, next_len, quote, &c2)) {
-            memcpy(acc + alen, next_line, c2);
-            alen += c2;
-            break;
-          }
-          memcpy(acc + alen, next_line, next_len);
-          alen += next_len;
-        }
-        size_t ulen = 0U;
-        char *uval = fn_unescape_dotenv_val(acc, alen, quote, &ulen);
-        free(acc);
-        if (!uval || !femu_fn_env_set(&staged, assign, k_end, uval, ulen, is_secret)) {
-          free(uval);
-          femu_fn_env_destroy(&staged);
-          free(norm);
-          return false;
-        }
-        free(uval);
-      }
+      free(uval);
+      pos += close_idx + 1U;
+      while (pos < nlen && norm[pos] != '\n') pos++;
     } else {
+      pos = begin;
+      while (pos < nlen && norm[pos] != '\n') pos++;
+      const char *head = norm + begin;
+      size_t head_len = pos - begin;
       const char *hash = memchr(head, '#', head_len);
       size_t v_end = hash ? (size_t)(hash - head) : head_len;
       size_t v_start = 0U;

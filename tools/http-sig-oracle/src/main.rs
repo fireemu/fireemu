@@ -15,6 +15,7 @@ fn main() {
     let mut b = vec![];
     io::stdin().read_to_end(&mut b).unwrap();
     match std::env::args().nth(1).unwrap().as_str() {
+        "v4" => v4(&b),
         "range" => {
             use hosting_range::RangeOutcome::*;
             let size = std::env::args().nth(2).unwrap().parse().unwrap();
@@ -94,4 +95,38 @@ fn main() {
         }
         _ => panic!(),
     }
+}
+
+extern crate self as fireemu_core_types;
+include!(concat!(env!("OUT_DIR"), "/reference.rs"));
+
+fn v4(input: &[u8]) {
+    use storage_signature::{verify_v4, SignedRequest, SignerKeys, Verdict};
+    let mut keys = SignerKeys::default();
+    keys.add_file_contents(include_bytes!("../../../test/external/gcs-v4/public.pem"))
+        .unwrap();
+    let mut lines = std::str::from_utf8(input).unwrap().lines();
+    let method = lines.next().unwrap();
+    let path = lines.next().unwrap();
+    let query = lines.next().unwrap();
+    let headers = lines
+        .map(|line| {
+            let (key, value) = line.split_once(':').unwrap();
+            (key.to_owned(), vec![value.to_owned()])
+        })
+        .collect();
+    let request = SignedRequest {
+        method,
+        path,
+        query,
+        headers: &headers,
+    };
+    print!(
+        "{}",
+        match verify_v4(&keys, &request) {
+            Verdict::Valid => "valid",
+            Verdict::Mismatch { .. } => "mismatch",
+            Verdict::NotV4 => "absent",
+        }
+    );
 }

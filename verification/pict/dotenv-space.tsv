@@ -1,0 +1,16 @@
+Position	Space	Style
+value	lf	double
+key	blank	single
+export	plain	bare
+key	lf	bare
+key	plain	double
+value	plain	single
+export	unicode	single
+value	crlf	bare
+value	blank	bare
+key	crlf	single
+export	blank	double
+key	unicode	double
+export	crlf	double
+export	lf	single
+value	unicode	bare
