@@ -539,7 +539,7 @@ fn lint_functions(functions: &[DeclaredFunction<'_>], calls: &[CallSite], ctx: &
     }
 
     // Call depth: longest chain of frames reachable from an allow condition.
-    let mut memo: Vec<Option<u64>> = vec![None; functions.len()];
+    let mut memo = vec![None; functions.len()];
     let mut deepest = 0u64;
     let mut deepest_root: Option<usize> = None;
     for root in roots {
@@ -553,27 +553,58 @@ fn lint_functions(functions: &[DeclaredFunction<'_>], calls: &[CallSite], ctx: &
         // The official compiler counts *calls*, not frames: a chain of 21 functions -- 20
         // function-to-function calls -- compiles, and one more does not
         // (`conformance/rules-programs.json`, `recursion-depth-chain-21-calls`).
+        const ID: &str = "RULES-FUNCTION-CALL-DEPTH";
+        let calls = deepest.saturating_sub(1);
+        let mut subject = functions[root].decl.name.clone();
+        if let fireemu_core_limits::model::LimitMaximum::Fixed(max) = limit(ID).maximum {
+            if calls > max {
+                // The stack ends at the caller of the first disallowed call.
+                let mut node = root;
+                for _ in 0..max {
+                    let Some(next) = memo[node].and_then(|path| path.next) else {
+                        break;
+                    };
+                    subject.push_str("->");
+                    subject.push_str(&functions[next].decl.name);
+                    node = next;
+                }
+            }
+        }
         ctx.check(
-            "RULES-FUNCTION-CALL-DEPTH",
-            deepest.saturating_sub(1),
+            ID,
+            calls,
             Some(functions[root].decl.span),
-            Some(functions[root].decl.name.clone()),
+            Some(subject),
             "function call depth",
         );
     }
 }
 
-fn depth_of(node: usize, edges: &[BTreeSet<usize>], memo: &mut Vec<Option<u64>>) -> u64 {
-    if let Some(d) = memo[node] {
-        return d;
+#[derive(Clone, Copy)]
+struct CallPath {
+    depth: u64,
+    next: Option<usize>,
+}
+
+fn depth_of(node: usize, edges: &[BTreeSet<usize>], memo: &mut [Option<CallPath>]) -> u64 {
+    if let Some(path) = memo[node] {
+        return path.depth;
     }
-    let mut best = 0;
-    for next in &edges[node] {
-        best = best.max(depth_of(*next, edges, memo));
+    let mut best = CallPath {
+        depth: 1,
+        next: None,
+    };
+    for &next in &edges[node] {
+        let depth = depth_of(next, edges, memo) + 1;
+        if depth > best.depth {
+            best = CallPath {
+                depth,
+                next: Some(next),
+            };
+        }
     }
-    let d = best + 1;
-    memo[node] = Some(d);
-    d
+    memo[node] = Some(best);
+    best.depth
 }
 
 /// Tarjan's strongly connected components; returns every node in a non-trivial SCC or with
