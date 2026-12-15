@@ -1,8 +1,10 @@
 #!/bin/sh
 # 全検証レイヤを並列に実行し、結果をレイヤ順にまとめて出す。
 #
-#   sh scripts/verify-all.sh            キャッシュを使う（変更の無いレイヤ・ハーネスは即座に通る）
-#   sh scripts/verify-all.sh --no-cache すべて検証し直す（リリース前・ツール更新後）
+#   sh scripts/verify-all.sh                キャッシュを使う（形式検証 + 単体 + サニタイザ + fuzz-replay + diff-test）
+#   sh scripts/verify-all.sh --no-cache     すべて検証し直す（リリース前・ツール更新後）
+#   sh scripts/verify-all.sh --conformance  上記に加え、外部適合性検査（conformance、参照バイナリ指定時は conformance-reference）を実行
+#   sh scripts/verify-all.sh --all          上記に加え、時間がかかる VM/全製品E2E 適合性検査（conformance-slow）も実行
 #
 # 形式検証（PICT / TLA+ / SMT / F* / PAL / CBMC）は互いに独立なので同時に走らせる。
 # The default build order is serial. An up-to-date CLI can also serve the differential oracle while sanitizer checks run.
@@ -10,11 +12,15 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 
 pass_args=""
+with_conformance=${FEMU_VERIFY_CONFORMANCE:-0}
+with_slow=${FEMU_VERIFY_SLOW:-0}
 for arg in "$@"; do
   case "$arg" in
     --no-cache|--force) pass_args="--no-cache" ;;
+    --conformance) with_conformance=1 ;;
+    --all) with_conformance=1; with_slow=1 ;;
     *)
-      echo "Unknown option: $arg (supported: --no-cache)" >&2
+      echo "Unknown option: $arg (supported: --no-cache, --conformance, --all)" >&2
       exit 1
       ;;
   esac
@@ -82,6 +88,17 @@ run_make_chain() {
   elif grep -q '^ok ' "$logs/$target.status"; then
     run_layer diff-test make diff-test
   fi
+  if [ "$with_conformance" = 1 ] && [ -f "$logs/diff-test.status" ] && grep -q '^ok ' "$logs/diff-test.status"; then
+    run_layer conformance make conformance
+    if [ -n "${FEMU_FIREEMU_REFERENCE:-}" ] && [ -x "${FEMU_FIREEMU_REFERENCE:-}" ] && grep -q '^ok ' "$logs/conformance.status"; then
+      run_layer conformance-reference make conformance-reference
+    fi
+    if [ "$with_slow" = 1 ] && grep -q '^ok ' "$logs/conformance.status"; then
+      if [ ! -f "$logs/conformance-reference.status" ] || grep -q '^ok ' "$logs/conformance-reference.status"; then
+        run_layer conformance-slow make conformance-slow
+      fi
+    fi
+  fi
 }
 
 # 重い層に並列度を譲るため、同時に走る層の数だけ各層の並列度を控えめにする。
@@ -106,8 +123,19 @@ for pid in $pids; do
 done
 pids=""
 
+extra_layers=""
+if [ "$with_conformance" = 1 ]; then
+  extra_layers="conformance"
+  if [ -n "${FEMU_FIREEMU_REFERENCE:-}" ] && [ -x "${FEMU_FIREEMU_REFERENCE:-}" ]; then
+    extra_layers="$extra_layers conformance-reference"
+  fi
+  if [ "$with_slow" = 1 ]; then
+    extra_layers="$extra_layers conformance-slow"
+  fi
+fi
+
 failed=0
-for name in verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test-cbmc-program test test-asan test-leaks fuzz-replay diff-test; do
+for name in verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test-cbmc-program test test-asan test-leaks fuzz-replay diff-test $extra_layers; do
   if [ ! -f "$logs/$name.status" ]; then
     printf '%-14s SKIPPED (an earlier build step failed)\n' "$name"
     failed=1

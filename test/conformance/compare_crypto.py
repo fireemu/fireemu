@@ -466,6 +466,90 @@ def rsa_keygen(rng, keys):
     REP.failures += bad
 
 
+def refusal_classification():
+    """Verify the three refusal categories separately: spec_rejection, memory_limit, product_policy."""
+    categories = {"spec_rejection": [], "memory_limit": [], "product_policy": []}
+
+    # 1. Spec rejections (RFC 8018, 7914, 9106, 4648, 8017 domain / syntax errors).
+    n_2048_even = "80" + "00" * 255  # 2048-bit even modulus (violates RFC 8017)
+    n_2048_odd = "80" + "00" * 254 + "01"
+    categories["spec_rejection"] = [
+        (["pbkdf2", "sha256", "61", "62", "0", "32"], "refused"),
+        (["pbkdf2", "sha256", "61", "62", "1", "0"], "refused"),
+        (["scrypt", "61", "62", "4", "0", "1", "32"], "refused"),
+        (["scrypt", "61", "62", "4", "1", "0", "32"], "refused"),
+        (["scrypt", "61", "62", "4", "1", "1", "0"], "refused"),
+        (["scrypt", "61", "62", "16", "1", "1", "32"], "refused"),  # log_n >= 16 * r
+        (["scrypt", "61", "62", "4", "1024", "1048576", "32"], "refused"),  # r * p >= 2^30
+        (["argon2", "id", "17", "1", "32", "1", "61", "0102030405060708", "-", "-", "32"], "refused"),  # bad version
+        (["argon2", "id", "19", "0", "32", "1", "61", "0102030405060708", "-", "-", "32"], "refused"),  # t = 0
+        (["argon2", "id", "19", "1", "32", "0", "61", "0102030405060708", "-", "-", "32"], "refused"),  # p = 0
+        (["argon2", "id", "19", "1", "4", "1", "61", "0102030405060708", "-", "-", "32"], "refused"),  # m < 8*p
+        (["argon2", "id", "19", "1", "32", "1", "61", "01020304050607", "-", "-", "32"], "refused"),  # salt < 8 B
+        (["argon2", "id", "19", "1", "32", "1", "61", "0102030405060708", "-", "-", "3"], "refused"),  # out < 4 B
+        (["b64url_dec", b"A".hex()], "refused"),  # len % 4 == 1
+        (["b64url_dec", b"AB+D".hex()], "refused"),  # non-url alphabet
+        (["b64url_dec", b"YQ==".hex()], "refused"),  # padding in unpadded base64url
+        (["b64url_dec", b"e31".hex()], "refused"),  # nonzero trailing bits under strict decode
+        (["b64std_dec", b"A===".hex()], "refused"),  # invalid padding
+        (["b32dec", b"mzxw6===".hex()], "refused"),  # lowercase rejected by RFC 4648 base32 decoder
+        (["rsakey", n_2048_even, "010001"], "refused"),  # even modulus
+        (["rsakey", n_2048_odd, "02"], "refused"),  # even exponent
+        (["rsakey", n_2048_odd, "01"], "refused"),  # e < 3
+        (["rsakey", n_2048_odd, n_2048_odd], "refused"),  # e >= n
+    ]
+
+    # 2. Implementation memory limits (valid spec parameters above FEMU_PWHASH_MAX_WORK_BYTES / FEMU_RSA_MAX_BYTES).
+    n_8200_odd = "80" + "00" * 1023 + "01"  # 1025 bytes > FEMU_RSA_MAX_BYTES (1024)
+    categories["memory_limit"] = [
+        (["scrypt", "706c656173656c65746d65696e", "536f6469756d43686c6f72696465", "20", "8", "1", "64"], "refused"),  # RFC 7914 #4 (1 GiB)
+        (["scrypt", "61", "62", "17", "8", "1", "32"], "refused"),  # V=128 MiB + B + 2*chunk > 128 MiB
+        (["scrypt", "61", "62", "10", "8", "131072", "32"], "refused"),  # B=128 MiB > 128 MiB total
+        (["argon2", "id", "19", "1", "131073", "1", "61", "0102030405060708", "-", "-", "32"], "refused"),  # > 128 MiB
+        (["rsakey", n_8200_odd, "010001"], "refused"),  # > 8192-bit stack limb cap
+    ]
+
+    # 3. Product policy limits (valid spec & within primitive memory cap, refused by emulator/Firebase import policy).
+    def pw(opts, stored=b"x" * 32):
+        return ["pwhash_bounds", json.dumps(opts, separators=(",", ":")).encode().hex(), H(stored)]
+
+    n_1024_odd = "80" + "00" * 126 + "01"  # 1024-bit RSA: mathematically valid, below 2048-bit product policy
+    categories["product_policy"] = [
+        (["rsakey", n_1024_odd, "010001"], "refused"),
+        (["rsakey", n_2048_odd, "010001"], "ok"),
+        (pw({"hashAlgorithm": "PBKDF2_SHA256", "rounds": 120000}), "ok"),
+        (pw({"hashAlgorithm": "PBKDF2_SHA256", "rounds": 120001}), "spec_err INVALID_HASH_ROUNDS"),
+        (pw({"hashAlgorithm": "PBKDF2_SHA256", "rounds": 10}, b"x" * 129), "bounds_refused"),
+        (pw({"hashAlgorithm": "ARGON2", "argon2Parameters": {
+            "memoryCostKib": 32768, "iterations": 1, "parallelism": 1, "hashLengthBytes": 32, "hashType": "ARGON2_ID"}}), "ok"),
+        (pw({"hashAlgorithm": "ARGON2", "argon2Parameters": {
+            "memoryCostKib": 32769, "iterations": 1, "parallelism": 1, "hashLengthBytes": 32, "hashType": "ARGON2_ID"}}),
+         "spec_err INVALID_ARGON2_MEMORY_COST"),
+        (pw({"hashAlgorithm": "ARGON2", "argon2Parameters": {
+            "memoryCostKib": 32, "iterations": 17, "parallelism": 1, "hashLengthBytes": 32, "hashType": "ARGON2_ID"}}),
+         "spec_err INVALID_ARGON2_ITERATIONS"),
+        (pw({"hashAlgorithm": "BCRYPT"}, b"$2b$16$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234"), "ok"),
+        (pw({"hashAlgorithm": "BCRYPT"}, b"$2b$17$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234"), "bounds_refused"),
+        (pw({"hashAlgorithm": "STANDARD_SCRYPT", "cpuMemCost": 32768, "blockSize": 8, "parallelization": 1, "dkLen": 32}), "ok"),
+        (pw({"hashAlgorithm": "STANDARD_SCRYPT", "cpuMemCost": 65536, "blockSize": 8, "parallelization": 1, "dkLen": 32}),
+         "spec_err INVALID_HASH_PARAMETER"),
+        (pw({"hashAlgorithm": "PBKDF2_SHA512", "rounds": 10}), "spec_err INVALID_HASH_ALGORITHM"),
+    ]
+
+    summary = {}
+    failures = 0
+    for cat, items in categories.items():
+        reqs = [r for r, _ in items]
+        exps = [e for _, e in items]
+        got = DRV.batch(reqs)
+        bad = [(r, e, g) for r, e, g in zip(reqs, exps, got) if not match(e, g)]
+        summary[cat] = (len(items), len(bad))
+        failures += len(bad)
+        for r, e, g in bad[:5]:
+            print(f"  FAIL refusal-{cat}: {' '.join(x[:40] for x in r)}\n    expected {e}\n    got      {g}")
+    return summary, failures
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--random", type=int, default=200)
@@ -488,12 +572,19 @@ def main():
     random_openssl(rng, max(8, args.random // 10))
     random_bcrypt(rng, max(4, args.random // 20))
     rsa_keygen(rng, args.rsa_keys)
+    refusals, refusal_failures = refusal_classification()
     total = 0
     for group, count, bad in REP.groups:
         total += count
         print(f"{'ok ' if bad == 0 else 'BAD'} {count:7} {bad:5}  {group}")
-    print(f"{total} checks, {REP.failures} failures")
-    return 1 if REP.failures else 0
+    print(
+        "refusal categories: "
+        + " ".join(f"{cat}={cnt}(bad={bad})" for cat, (cnt, bad) in refusals.items())
+        + f" (rfc7914_memory_limit=1)"
+    )
+    total_failures = REP.failures + refusal_failures
+    print(f"{total} checks, {total_failures} failures")
+    return 1 if total_failures else 0
 
 
 if __name__ == "__main__":
