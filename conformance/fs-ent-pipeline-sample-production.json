@@ -11,47 +11,135 @@
       "steps": {
         "sample-pct-neg-0.1": {
           "status": 400,
-          "body": [{ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "The 'size' parameter must be between 0.0 and 1.0." } }]
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "The 'size' parameter must be between 0.0 and 1.0."
+              }
+            }
+          ]
         },
         "sample-pct-1.5": {
           "status": 400,
-          "body": [{ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "The 'size' parameter must be between 0.0 and 1.0." } }]
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "The 'size' parameter must be between 0.0 and 1.0."
+              }
+            }
+          ]
         },
         "sample-pct-int-2": {
           "status": 400,
-          "body": [{ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "The 'size' parameter must be between 0.0 and 1.0." } }]
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "The 'size' parameter must be between 0.0 and 1.0."
+              }
+            }
+          ]
         },
         "sample-pct-int-neg-1": {
           "status": 400,
-          "body": [{ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "The 'size' parameter must be between 0.0 and 1.0." } }]
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "The 'size' parameter must be between 0.0 and 1.0."
+              }
+            }
+          ]
         },
         "sample-pct-nan": {
           "status": 400,
-          "body": [{ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "The 'size' parameter must be between 0.0 and 1.0." } }]
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "The 'size' parameter must be between 0.0 and 1.0."
+              }
+            }
+          ]
         },
         "sample-docs-neg-1": {
           "status": 400,
-          "body": [{ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "The 'size' parameter must be non-negative." } }]
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "The 'size' parameter must be non-negative."
+              }
+            }
+          ]
         },
         "sample-docs-double-1.5": {
           "status": 400,
-          "body": [{ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "Expected size to be INTEGER_VALUE, but was DOUBLE_VALUE." } }]
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "Expected size to be INTEGER_VALUE, but was DOUBLE_VALUE."
+              }
+            }
+          ]
         },
         "sample-docs-str-5": {
           "status": 400,
-          "body": [{ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "Expected size to be INTEGER_VALUE, but was STRING_VALUE." } }]
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "Expected size to be INTEGER_VALUE, but was STRING_VALUE."
+              }
+            }
+          ]
         },
         "sample-pct-str-0.5": {
           "status": 400,
-          "body": [{ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "Expected value to be numeric for size, but received STRING_VALUE instead." } }]
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "Expected value to be numeric for size, but received STRING_VALUE instead."
+              }
+            }
+          ]
         },
         "sample-mode-invalid-str": {
           "status": 400,
-          "body": [{ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "Unsupported Sample Mode: invalid_mode" } }]
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "Unsupported Sample Mode: invalid_mode"
+              }
+            }
+          ]
         },
         "sample-mode-int": {
           "status": 400,
-          "body": [{ "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "Expected SampleMode to be STRING_VALUE, but was INTEGER_VALUE." } }]
+          "body": [
+            {
+              "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "Expected SampleMode to be STRING_VALUE, but was INTEGER_VALUE."
+              }
+            }
+          ]
         }
       }
     }

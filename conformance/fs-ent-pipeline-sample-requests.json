@@ -13,7 +13,10 @@
               "pipeline": {
                 "stages": [
                   { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
-                  { "name": "sample", "args": [{ "doubleValue": -0.1 }, { "stringValue": "percent" }] }
+                  {
+                    "name": "sample",
+                    "args": [{ "doubleValue": -0.1 }, { "stringValue": "percent" }]
+                  }
                 ]
               }
             }
@@ -27,7 +30,10 @@
               "pipeline": {
                 "stages": [
                   { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
-                  { "name": "sample", "args": [{ "doubleValue": 1.5 }, { "stringValue": "percent" }] }
+                  {
+                    "name": "sample",
+                    "args": [{ "doubleValue": 1.5 }, { "stringValue": "percent" }]
+                  }
                 ]
               }
             }
@@ -41,7 +47,10 @@
               "pipeline": {
                 "stages": [
                   { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
-                  { "name": "sample", "args": [{ "integerValue": "2" }, { "stringValue": "percent" }] }
+                  {
+                    "name": "sample",
+                    "args": [{ "integerValue": "2" }, { "stringValue": "percent" }]
+                  }
                 ]
               }
             }
@@ -55,7 +64,10 @@
               "pipeline": {
                 "stages": [
                   { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
-                  { "name": "sample", "args": [{ "integerValue": "-1" }, { "stringValue": "percent" }] }
+                  {
+                    "name": "sample",
+                    "args": [{ "integerValue": "-1" }, { "stringValue": "percent" }]
+                  }
                 ]
               }
             }
@@ -69,7 +81,10 @@
               "pipeline": {
                 "stages": [
                   { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
-                  { "name": "sample", "args": [{ "doubleValue": "NaN" }, { "stringValue": "percent" }] }
+                  {
+                    "name": "sample",
+                    "args": [{ "doubleValue": "NaN" }, { "stringValue": "percent" }]
+                  }
                 ]
               }
             }
@@ -83,7 +98,10 @@
               "pipeline": {
                 "stages": [
                   { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
-                  { "name": "sample", "args": [{ "integerValue": "-1" }, { "stringValue": "documents" }] }
+                  {
+                    "name": "sample",
+                    "args": [{ "integerValue": "-1" }, { "stringValue": "documents" }]
+                  }
                 ]
               }
             }
@@ -97,7 +115,10 @@
               "pipeline": {
                 "stages": [
                   { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
-                  { "name": "sample", "args": [{ "doubleValue": 1.5 }, { "stringValue": "documents" }] }
+                  {
+                    "name": "sample",
+                    "args": [{ "doubleValue": 1.5 }, { "stringValue": "documents" }]
+                  }
                 ]
               }
             }
@@ -111,7 +132,10 @@
               "pipeline": {
                 "stages": [
                   { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
-                  { "name": "sample", "args": [{ "stringValue": "5" }, { "stringValue": "documents" }] }
+                  {
+                    "name": "sample",
+                    "args": [{ "stringValue": "5" }, { "stringValue": "documents" }]
+                  }
                 ]
               }
             }
@@ -125,7 +149,10 @@
               "pipeline": {
                 "stages": [
                   { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
-                  { "name": "sample", "args": [{ "stringValue": "0.5" }, { "stringValue": "percent" }] }
+                  {
+                    "name": "sample",
+                    "args": [{ "stringValue": "0.5" }, { "stringValue": "percent" }]
+                  }
                 ]
               }
             }
@@ -139,7 +166,10 @@
               "pipeline": {
                 "stages": [
                   { "name": "collection", "args": [{ "referenceValue": "/probes" }] },
-                  { "name": "sample", "args": [{ "integerValue": "1" }, { "stringValue": "invalid_mode" }] }
+                  {
+                    "name": "sample",
+                    "args": [{ "integerValue": "1" }, { "stringValue": "invalid_mode" }]
+                  }
                 ]
               }
             }

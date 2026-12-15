@@ -8,6 +8,15 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.80.1] - 2026-12-15
+
+### Fixed
+
+- Firestore Enterprise Pipeline: `sample` now matches production `400 INVALID_ARGUMENT` wording across both `emulator` and `strict` profiles (including `NaN`/out-of-range `percent`, negative `documents`, non-integer/non-numeric `size`, and unsupported modes); `trim`/`ltrim`/`rtrim` now strip full-width (`\u3000`) and other Unicode whitespace, accept empty trim sets, and support 1-arg/2-arg `bytes` trimming in linear `O(n + m)` time; and TOKENIZED text indexes with omitted `searchIndexOptions` or `textLanguageOverrideFieldPath` now resolve to production's defaults (`textLanguage: "und"`, `textLanguageOverrideFieldPath: "language"`) across the control API and public Admin API.
+- Identity Toolkit (`accounts:update`): `customAttributes` now enforces the 1,000-byte `CLAIMS_TOO_LARGE` limit before JSON parsing, accepts Gson-lenient unquoted object keys (normalized to valid JSON for `accounts:lookup` and Blocking Auth events), returns `INVALID_CLAIMS : Not a JSON Object: null` for empty strings, and reproduces production Gson diagnostics for truncated objects, trailing tokens, and missing colons after quoted, non-ASCII, and >64-byte keys.
+- Emulator UI (Storage): object detail delete and metadata save now pass `ifGenerationMatch` / `ifMetagenerationMatch` preconditions enforced atomically by the UI Storage front in both `emulator` and `strict` profiles, disable actions while metadata is loading, reload on `412` conflict or same-name upload, and prevent deleting or overwriting a concurrently replaced generation.
+- Emulator UI (Firestore JSON editor): editing sibling fields inside an array's map element now preserves unchanged typed fields (`Timestamp`, `Reference`, `Bytes`, `Int64`), integer literals outside JS `Number.MAX_SAFE_INTEGER` (up to signed 64-bit bounds) are preserved without `JSON.parse` rounding (including in the Format JSON action) while unedited large `doubleValue` fields keep their original type, and out-of-range int64 literals or excessive nesting are rejected explicitly.
+
 ## [0.80.0] - 2026-12-15
 
 ### Added
@@ -1930,7 +1939,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.1...HEAD
+[0.80.1]: https://github.com/fireemu/fireemu/compare/v0.80.0...v0.80.1
 [0.80.0]: https://github.com/fireemu/fireemu/compare/v0.79.4...v0.80.0
 [0.79.4]: https://github.com/fireemu/fireemu/compare/v0.79.3...v0.79.4
 [0.79.3]: https://github.com/fireemu/fireemu/compare/v0.79.2...v0.79.3
