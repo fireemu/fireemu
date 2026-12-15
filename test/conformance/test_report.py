@@ -265,6 +265,19 @@ class CacheTests(unittest.TestCase):
         shim.symlink_to("../glob/dist/other.js")
         self.assertEqual(self.invoke("--from-logs"), 1)
 
+    def test_live_dependency_link(self):
+        lib = self.root / "reference/conformance/node_modules/firebase-tools/lib/functions"
+        (lib / "extra").mkdir(parents=True)
+        (lib / "real.js").write_text("require('../error');")
+        (lib / "extra/real.js").write_text("require('../error');")
+        env = lib / "env.js"
+        env.symlink_to("real.js")
+        self.seed()
+        self.assertEqual(self.invoke("--from-logs"), 0)
+        env.unlink()
+        env.symlink_to("extra/real.js")
+        self.assertEqual(self.invoke("--from-logs"), 1)
+
     def test_reference_sources(self):
         repo = self.root / "reference"
         cron = repo / "crates/fireemu-core-functions/src/cron.rs"

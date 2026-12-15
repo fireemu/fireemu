@@ -748,13 +748,16 @@ def reference_sources(root: Path) -> dict:
         for path in sorted(directory.iterdir()):
             if not installed and path.name in {".git", ".worktree", "docs.local", "target", "node_modules", "__pycache__"}:
                 continue
+            if path.is_symlink():
+                # Node resolves relative imports from a module's real location, so the link target
+                # is part of the input even when the linked bytes are identical; dangling links too.
+                digest.update(os.fsencode(path.relative_to(root)) + b"\0link\0" + os.fsencode(os.readlink(path)) + b"\0")
+                if not path.exists():
+                    continue
             if path.is_dir():
                 visit(path, parents, installed)
             elif path.is_file():
                 add(path)
-            elif path.is_symlink():
-                # A dangling link (such as a stale .bin shim) still changes what the install resolves.
-                digest.update(os.fsencode(path.relative_to(root)) + b"\0link\0" + os.fsencode(os.readlink(path)) + b"\0")
             else:
                 raise ValueError("unsupported entry in reference sources")
 
