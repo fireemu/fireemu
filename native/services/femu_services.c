@@ -7144,6 +7144,14 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   femu_svc_err_t saved_code = svc->fs_err_detail_code;
   uint8_t saved_warn_cnt = svc->observed_limit_warning_count;
   femu_svc_err_t shape = validate_structured_query(svc, arena, query, proj, db);
+  /* Strict cursors bind only to explicit clauses. Let the runner report an invalid
+   * cursor before a missing index can mask the structural error. */
+  if (shape == FEMU_SVC_OK && strict && !aggregation &&
+      !femu_fs_aggregate_cursor_fits(query->order_count,
+                                     query->start_at.present ? query->start_at.value_count : 0U,
+                                     query->end_at.present ? query->end_at.value_count : 0U)) {
+    shape = FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
   if (shape == FEMU_SVC_OK && aggregation) {
     femu_structured_query_t norm_q;
     femu_slice_t req_fields[5];

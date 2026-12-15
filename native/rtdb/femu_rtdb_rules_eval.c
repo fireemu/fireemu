@@ -20,7 +20,17 @@ bool femu_rtdb_coverage_fits(uint32_t count, uint32_t used, uint32_t bytes)
   return count < 64U && used <= 65536U && bytes <= 65536U - used;
 }
 
+/* Rust's UTF-16 view maps each surrogate and every higher unit to a distinct scalar. */
+static uint32_t femu_rtdb_regex_unit(uint16_t unit)
+  _ensures(unit < 55296 ==> return == unit)
+  _ensures(unit >= 55296 ==> return == 983040 + (unit - 55296))
+{
+  if (unit < 55296U) return unit;
+  return 983040U + ((uint32_t)unit - 55296U);
+}
+
 #ifndef C2PULSE
+#include "femu_re2.h"
 #include "femu_rtdb_coverage.h"
 
 #include <math.h>
@@ -1489,7 +1499,6 @@ static bool units_call(eval_t *ev, const uint16_t *s, size_t n, femu_rtdb_rules_
     case FEMU_RTDB_RULES_M_TO_UPPER_CASE:
       return units_case(ev, s, n, m == FEMU_RTDB_RULES_M_TO_LOWER_CASE, out);
     default:
-      /* `matches` (a later slice) and anything else: an error. */
       return false;
   }
 }
@@ -1563,6 +1572,96 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
     uint64_t amount = text_len(object);
     for (size_t i = 0U; i < count; i++) amount += text_len(&args[i]);
     if (!charge(ev, amount)) return false;
+    if (m == FEMU_RTDB_RULES_M_MATCHES) {
+      if (count != 1U || args[0].kind != V_REGEX || !args[0].node) return false;
+      const femu_rtdb_rules_expr_t *pattern = args[0].node;
+      const uint8_t *src = args[0].text;
+      size_t len = pattern->text_len;
+      /* Match the common grammar of both RTDB dialects. An unsupported construct is
+       * an evaluation error even under negation. RE2's Unicode case folding is wider
+       * than the ASCII expansion in rules/pattern.rs. */
+      if (len > (SIZE_MAX - 16U) / 4U || !charge(ev, len)) return false;
+      uint8_t *buf = ev_alloc(ev, 4U * len + 16U);
+      if (!buf) return false;
+      memcpy(buf, "(?s)", 4U);
+      size_t w = 4U;
+      if (!len || src[0] != '^') {
+        memcpy(buf + w, ".*", 2U);
+        w += 2U;
+      }
+      bool in_class = false, quantified = false;
+      for (size_t i = 0; i < len; i++) {
+        uint8_t c = src[i];
+        if (!c || c >= 128U) return false;
+        bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (c == '\\') {
+          if (++i == len || !src[i] || !strchr("dw.^$+*?()[]{}|/-", src[i])) return false;
+          buf[w++] = '\\';
+          buf[w++] = src[i];
+          quantified = false;
+          continue;
+        }
+        if (in_class) {
+          if (c == '[') return false;
+          if (c == ']') in_class = false;
+          if (pattern->boolean && i + 1U < len && src[i+1] == '-') {
+            if (i + 2U >= len) return false;
+            uint8_t hi = src[i+2];
+            if (hi < c || !((c >= 'a' && hi <= 'z') || (c >= 'A' && hi <= 'Z') ||
+                            (c >= '0' && hi <= '9'))) return false;
+            buf[w++] = c;
+            buf[w++] = '-';
+            buf[w++] = hi;
+            if (letter) {
+              buf[w++] = c ^ 32U;
+              buf[w++] = '-';
+              buf[w++] = hi ^ 32U;
+            }
+            i += 2U;
+            continue;
+          }
+          if (pattern->boolean && c == '-') return false;
+        } else {
+          if (c == '[') {
+            if (i+1 == len || src[i+1] == ']' || (src[i+1] == '^' && i+2 < len && src[i+2] == ']')) return false;
+            in_class = true;
+          }
+          /* The admission grammar treats an operator starting an alternative as a literal. */
+          if ((c == '(' || c == '|' || c == '^') && i + 1U < len &&
+              strchr("|)*+?{", src[i+1])) return false;
+          if (c == '{' || c == '}' || c == ']') return false;
+          bool repeat = c == '+' || c == '*' || c == '?';
+          if (repeat && quantified) return false;
+          quantified = repeat;
+        }
+        if (letter && pattern->boolean) {
+          if (!in_class) buf[w++] = '[';
+          buf[w++] = c;
+          buf[w++] = c ^ 32U;
+          if (!in_class) buf[w++] = ']';
+        } else buf[w++] = c;
+      }
+      if (in_class) return false;
+      if (!len || src[len-1] != '$') {
+        memcpy(buf + w, ".*", 2U);
+        w += 2U;
+      }
+      const uint16_t *units = NULL;
+      size_t n = 0U;
+      if (!units_of(ev, object, &units, &n) || n > SIZE_MAX / 4U) return false;
+      uint8_t *subject = ev_alloc(ev, n * 4U);
+      if (!subject) return false;
+      size_t bytes = 0U;
+      for (size_t i = 0; i < n; i++) bytes += utf8_put(subject + bytes, femu_rtdb_regex_unit(units[i]));
+      femu_re2_prog_t prog = {0};
+      if (femu_re2_compile(femu_slice_from_bytes(buf, w), &prog) != FEMU_RE2_OK) return false;
+      bool matched = false;
+      femu_re2_err_t err = femu_re2_is_full_match(&prog, femu_slice_from_bytes(subject, bytes), &matched);
+      femu_re2_destroy(&prog);
+      if (err != FEMU_RE2_OK) return false;
+      *out = v_bool(matched);
+      return true;
+    }
   }
   switch (object->kind) {
     case V_SNAP:
@@ -1639,7 +1738,6 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
           return true;
         }
         default:
-          /* `matches` (a later slice) and anything else: an error. */
           return false;
       }
     }
@@ -1895,6 +1993,7 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
       return true;
     case FEMU_RTDB_RULES_EXPR_REGEX:
       *out = v_of(V_REGEX);
+      out->text = node_text(ev, node);
       out->node = node;
       return true;
     case FEMU_RTDB_RULES_EXPR_ARRAY: {

@@ -356,8 +356,20 @@ static bool native_payload(femu_slice_t raw, femu_arena_t *arena, femu_json_val_
           if (c == '\r' && i+1 < raw.len && raw.ptr[i+1] == '\n') i++;
           continue;
         }
-        if (c != 39) femu_sbuf_put_byte(&b, '\\');
-        femu_sbuf_put_byte(&b, c);
+        if (c == 'x') {
+          if (raw.len - i < 3 || !isxdigit(raw.ptr[i+1]) || !isxdigit(raw.ptr[i+2])) return false;
+          put(&b, "\\u00");
+          femu_sbuf_put(&b, raw.ptr+i+1, 2);
+          i += 2;
+        } else if (c == 'v' || c == '0') {
+          if (c == '0' && i+1 < raw.len && isdigit(raw.ptr[i+1])) return false;
+          put(&b, c == 'v' ? "\\u000b" : "\\u0000");
+        } else {
+          if (!c || isdigit(c)) return false;
+          /* JSON5 identity escapes contribute the character without the backslash. */
+          if (strchr("\"\\bfnrtu", c)) femu_sbuf_put_byte(&b, '\\');
+          femu_sbuf_put_byte(&b, c);
+        }
       } else {
         if (c == '"') femu_sbuf_put_byte(&b, '\\');
         femu_sbuf_put_byte(&b, c);
@@ -472,7 +484,7 @@ static bool native_payload(femu_slice_t raw, femu_arena_t *arena, femu_json_val_
   }
   if (quote || depth) return false;
   femu_slice_t normalized;
-  return femu_sbuf_finish_arena(&b,&normalized) && !femu_json_parse(normalized,arena,input);
+  return femu_sbuf_finish_arena(&b,&normalized) && !femu_json_parse_preserve_number_kinds(normalized,arena,input);
 }
 
 static size_t headers(const femu_http1_req_t *req, const char *name);
