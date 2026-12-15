@@ -174,7 +174,7 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
   bool session_rsa = p->id_token_signing_session_rsa &&
       (only->appcheck_targets & (FEMU_APPCHECK_TARGET_AUTH | FEMU_APPCHECK_TARGET_STORAGE |
                                  FEMU_APPCHECK_TARGET_FIRESTORE | FEMU_APPCHECK_TARGET_FUNCTIONS));
-  if (session_rsa || (femu_appcheck_is_served(s->services.appcheck) && !femu_appcheck_is_implicit(s->services.appcheck)))
+  if (s->blocking_kid[0] || session_rsa || (femu_appcheck_is_served(s->services.appcheck) && !femu_appcheck_is_implicit(s->services.appcheck)))
     puts("  generating the RSA signing keys ...");
   if (session_rsa && femu_auth_view_session_key_ensure(&s->services)) {
     /* This preamble uses the requested HTTP address, even when port zero was requested. */
@@ -182,6 +182,8 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
     printf("  id tokens:        RS256 (kid %s)   JWKS: http://%s/.well-known/jwks.json\n", s->services.auth_session_kid, addr);
     puts("  note: the Firebase Admin SDK verifies only unsigned tokens while FIREBASE_AUTH_EMULATOR_HOST is set; keep auth.idTokenSigning = \"unsigned-emulator\" when the Admin SDK calls verifyIdToken");
   }
+  if (s->blocking_kid[0])
+    printf("  blocking tokens:  production (RS256 kid %s), key held in memory only\n", s->blocking_kid);
   printf("fireemu %s (v0.79.4)\n", verb);
   banner_origin(o, config, firebase);
   if (only->given && !only->hosting) puts("  hosting:          not selected by --only (nothing is bound)");

@@ -263,6 +263,7 @@ harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomi
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_overwrite 0 "" "$BTREE_SNAP_ARGS"
 harness verification/cbmc/verify_json_crypto.c proof_crypto_standard_alphabet 0 "" "--object-bits 12"
 harness verification/cbmc/verify_json_crypto.c proof_rsa_public_inputs 0 "" "--object-bits 12 --unwind 10 --unwindset memcmp.0:1025"
+harness verification/cbmc/verify_json_crypto.c proof_blocking_seed_stream 0 "" "--object-bits 12 --unwind 66"
 harness verification/cbmc/verify_json_crypto.c proof_crypto_ct_and_b64url 0 "" "--object-bits 12 --unwind 5"
 
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_leaf 0 "" "$BTREE_UPSERT_ARGS"
