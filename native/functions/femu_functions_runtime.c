@@ -2763,6 +2763,8 @@ typedef struct {
   size_t complete_wire;
   size_t complete_decoded;
   size_t partial_data;
+  /* The zero-size last chunk has been read; only the trailer section (or its terminating empty line) remains. */
+  bool last_chunk_seen;
 } rt_chunk_progress_t;
 
 /* RFC 9112 §7.1 chunked body validator and optional decoder:
@@ -2834,6 +2836,7 @@ static int rt_parse_chunked_body(const uint8_t *body,
       total_decoded += chunk_sz;
       pos += chunk_sz + 2U;
     } else {
+      if (progress_opt != NULL) progress_opt->last_chunk_seen = true;
       /* Parse optional trailer-section terminated by CRLF */
       size_t trailer_start = pos;
       for (;;) {
@@ -4773,12 +4776,12 @@ static bool rt_cb_auth_blocking(void *ctx,
     for (;;) {
       ssize_t r = read(bfd, rbuf, sizeof(rbuf));
       if (r > 0) {
-        fn_db_append(&resp, rbuf, (size_t)r);
-        made_progress = true;
-        if (resp.len > (4U * 1024U * 1024U)) {
+        if ((size_t)r > FEMU_AUTH_BLOCKING_RESPONSE_LIMIT - resp.len) {
           io_err = true;
           break;
         }
+        fn_db_append(&resp, rbuf, (size_t)r);
+        made_progress = true;
       } else if (r == 0) {
         eof_seen = true;
         break;
@@ -4844,12 +4847,11 @@ static bool rt_cb_auth_blocking(void *ctx,
     return false;
   }
 
-  /* Fail-closed HTTP/1.x framing & JSON validation:
-   * Require valid HTTP status (`200..599`) AND explicit complete `Content-Length` or `chunked` body
-   * so worker crashes after headers never silently masquerade as an empty `200 OK` response! */
+  /* Only a clean EOF reaches here. Explicit framing must still be complete, and
+   * a successful response must contain a full JSON object even when close-delimited. */
   rt_http_resp_hdr_t bhdr;
   int hrc = rt_parse_http_resp_headers((const uint8_t *)(resp.buf ? resp.buf : ""), resp.len, &bhdr);
-  if (hrc != 1 || (!bhdr.has_content_length && !bhdr.is_chunked)) {
+  if (hrc != 1) {
     fn_db_free(&resp);
     if (out_http_status) *out_http_status = 503U;
     if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
@@ -4861,9 +4863,9 @@ static bool rt_cb_auth_blocking(void *ctx,
   fn_db_init(&chunk_dec, 0U);
   const char *json_body = NULL;
   size_t json_len = 0U;
-  if (bhdr.has_content_length) {
+  if (!bhdr.is_chunked) {
     size_t body_avail = resp.len - bhdr.header_end;
-    if (body_avail < bhdr.content_length) {
+    if (bhdr.has_content_length && body_avail < bhdr.content_length) {
       fn_db_free(&resp);
       if (out_http_status) *out_http_status = 503U;
       if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
@@ -4871,16 +4873,20 @@ static bool rt_cb_auth_blocking(void *ctx,
       return false;
     }
     json_body = resp.buf + bhdr.header_end;
-    json_len = bhdr.content_length;
+    json_len = bhdr.has_content_length ? bhdr.content_length : body_avail;
   } else {
     size_t consumed = 0U;
+    rt_chunk_progress_t chunk_progress;
     fn_db_init(&chunk_dec, 256U);
-    if (rt_parse_chunked_body((const uint8_t *)(resp.buf + bhdr.header_end),
-                              resp.len - bhdr.header_end,
-                              &chunk_dec,
-                              &consumed,
-                              NULL) != 1 ||
-        chunk_dec.oom) {
+    int chunk_rc = rt_parse_chunked_body((const uint8_t *)(resp.buf + bhdr.header_end),
+                                         resp.len - bhdr.header_end,
+                                         &chunk_dec,
+                                         &consumed,
+                                         &chunk_progress);
+    /* The reference's decoder (`fireemu-adapter-functions` `http.rs` `decode_chunked`) ends the body at the zero-size
+     * last chunk: every data chunk before it arrived whole, and what follows it (trailers, the final empty line) is
+     * not read. A body cut inside a data chunk never reaches the last chunk and is still refused. */
+    if ((chunk_rc != 1 && !chunk_progress.last_chunk_seen) || chunk_dec.oom) {
       fn_db_free(&chunk_dec);
       fn_db_free(&resp);
       if (out_http_status) *out_http_status = 503U;

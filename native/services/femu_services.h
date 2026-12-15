@@ -42,6 +42,8 @@ typedef bool (*femu_svc_st_stage_event_fn_t)(void *ctx,
                                              femu_i128_t time_deleted_ns,
                                              femu_i128_t admitted_ns,
                                              bool gcs_upload);
+/* Blocking Auth counts HTTP headers and transfer framing toward the wire limit. */
+#define FEMU_AUTH_BLOCKING_RESPONSE_LIMIT (64U * 1024U)
 /* Admission failed before the hook was called. This callback result is not a wire status. */
 #define FEMU_SVC_AUTH_BLOCKING_CAPACITY UINT16_MAX
 typedef bool (*femu_svc_auth_blocking_fn_t)(void *ctx,

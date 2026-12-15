@@ -32,6 +32,8 @@ def options(root, row):
             args += [f"--{name}-port", "0" if port == "zero" else port]
     if row["Config"] != "none":
         config = dict(schemaVersion=1, profile=row["Profile"], productionExact=row["Exact"] == "true")
+        if row["Blocking"] == "production":
+            config.update(daemon={"seed": 0}, functions={"authBlockingToken": "production"})
         if row["Rules"] == "present":
             for product, service in (("firestore", "cloud.firestore"), ("storage", "firebase.storage")):
                 path = root / f"{product}.rules"
@@ -122,7 +124,18 @@ def boundary_cases(root, case, flags):
     (root / "fireemu.json").write_text(json.dumps(config))
 
 
+def implicit_key_snapshot(output):
+    # Independent RSA searches can finish on either side of the banner snapshot.
+    pattern = r"(?<=/v1/jwks \(kid )(fireemu-app-check-<id>|being generated in the background)(?=\)\n)"
+    normalized, count = re.subn(pattern, "<implicit-key-state>", output)
+    assert count == 1, "Missing or invalid implicit App Check key state"
+    return normalized
+
+
 def compare(row, expected, actual):
+    if row.get("case") == "functions" or (row["Blocking"] == "production" and "case" not in row):
+        expected = implicit_key_snapshot(expected)
+        actual = implicit_key_snapshot(actual)
     if actual == expected:
         return True
     print(row, flush=True)

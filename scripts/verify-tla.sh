@@ -946,6 +946,7 @@ schedule_tlc H2RestGrpcMux "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation H2RestGrpcMux rest_trailers RestHasNoTrailers
 schedule_tlc_violation H2RestGrpcMux double_resp RespondAtMostOnce
 schedule_tlc BlockingSigner "$TLC_WORKERS_LIGHT"
+schedule_tlc AppCheckBanner "$TLC_WORKERS_LIGHT"
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
 if [ -n "$TLC_SHARED_CACHE" ]; then

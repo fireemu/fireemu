@@ -5641,6 +5641,13 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     }
   }
 
+  /* Let implicit App Check generation overlap Blocking Auth signing key generation. */
+  if (femu_appcheck_is_implicit(srv->services.appcheck) && !femu_appcheck_prewarm(srv->services.appcheck)) {
+    fprintf(stderr, "femu_server_init: cannot start the App Check key worker\n");
+    femu_server_destroy(srv);
+    return false;
+  }
+
   if (!cfg->auth_disabled && (cfg->functions_selected || (cfg->functions_dir && *cfg->functions_dir)) &&
       srv->services.profile.kind == FEMU_PROFILE_STRICT && srv->services.profile.functions_auth_blocking_token_production &&
       !server_blocking_key(srv, cfg->has_functions_seed ? cfg->functions_seed : 42U)) {
@@ -5756,12 +5763,6 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     }
   }
 
-  /* Start after launching the Functions worker, but before publishing the endpoint descriptor. */
-  if (femu_appcheck_is_implicit(srv->services.appcheck) && !femu_appcheck_prewarm(srv->services.appcheck)) {
-    fprintf(stderr, "femu_server_init: cannot start the App Check key worker\n");
-    femu_server_destroy(srv);
-    return false;
-  }
   if (restore && !restore(srv, context)) {
     femu_server_destroy(srv);
     return false;

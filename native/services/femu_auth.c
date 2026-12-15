@@ -2292,7 +2292,7 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
     return false;
   }
 
-  const size_t kOverridesCap = 16384U;
+  const size_t kOverridesCap = FEMU_AUTH_BLOCKING_RESPONSE_LIMIT;
   char *overrides_buf = (char *)femu_arena_alloc(arena, kOverridesCap);
   if (overrides_buf == NULL) {
     (void)femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);

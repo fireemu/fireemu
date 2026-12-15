@@ -61,6 +61,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         result = verify(json.loads(self.rfile.read(int(self.headers["Content-Length"])))["data"]["jwt"])
+        selector = Path(__file__).with_suffix(".mode")
+        if selector.exists():
+            mode = selector.read_text()
+            body = b'{"result":{}}'
+            head = b"HTTP/1.0 200 OK\r\n\r\n"
+            if mode in ("length", "short"):
+                size = len(body) + (mode == "short")
+                head = f"HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n".encode()
+            elif mode in ("chunked", "unfinished", "missing_trailer_end"):
+                head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                body = f"{len(body):x}\r\n".encode() + body + b"\r\n"
+                if mode == "chunked":
+                    body += b"0\r\n\r\n"
+                elif mode == "missing_trailer_end":
+                    body += b"0\r\n"
+            elif mode in ("limit", "oversize"):
+                body = body.ljust(65536 + (mode == "oversize") - len(head))
+            elif mode == "broken":
+                body = body[:-1]
+            elif mode == "empty":
+                body = b""
+            elif mode == "array":
+                body = b"[]"
+            else:
+                assert mode == "eof"
+            self.wfile.write(head + body)
+            self.close_connection = True
+            return
         with Path(__file__).with_suffix(".results").open("a") as stream:
             print(json.dumps(result), file=stream)
         response = b'{"result":{}}'
@@ -86,7 +114,10 @@ while True:
 '''
 
 
-def probe(binary, root, row):
+FRAMING = ("length", "chunked", "eof", "limit", "short", "unfinished", "broken", "empty", "array", "oversize", "missing_trailer_end")
+
+
+def probe(binary, root, row, framing=False):
     seed = int(row["Seed"])
     fixture = row["Fixture"] == "yes"
     python = root / "functions/venv/bin/python"
@@ -122,6 +153,14 @@ exec "{sys.executable}" -B "$@"
         try:
             info = wait_ready(ready, child, binary.name)
             port = int(info["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
+            if framing:
+                statuses = {}
+                for mode in FRAMING:
+                    driver.with_suffix(".mode").write_text(mode)
+                    status, _ = http_json(port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=k",
+                                          {"email": f"{mode}@example.com", "password": "secret12"})
+                    statuses[mode] = status
+                return statuses
             for i in range(2):
                 status, _ = http_json(port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=k",
                                       {"email": f"test{i}@example.com", "password": "secret12"})
@@ -154,6 +193,15 @@ exec "{sys.executable}" -B "$@"
 table = ROOT / "verification/pict/blocking_signer.tsv"
 rows = list(csv.DictReader(table.read_text().splitlines(), delimiter="\t"))
 assert rows
+with tempfile.TemporaryDirectory() as tmp:
+    expected, actual = [probe(Path(binary).resolve(), Path(tmp) / label, rows[0], framing=True)
+                        for binary, label in zip((sys.argv[2], sys.argv[1]), ("rust", "native"))]
+    known = json.loads((ROOT / "test/conformance/blocking_response_known_differences.json").read_text())
+    differences = {mode: (expected[mode], actual[mode]) for mode in FRAMING if expected[mode] != actual[mode]}
+    assert all(item["reason"].strip() for item in known.values())
+    assert differences == {mode: (item["rust"], item["native"]) for mode, item in known.items()}, differences
+    assert actual == {mode: 200 if mode in ("length", "chunked", "eof", "limit", "missing_trailer_end") else 503 for mode in FRAMING}, actual
+print(f"{len(FRAMING)} blocking response cases, {len(known)} known differences, 0 unexpected differences")
 count = 0
 for row in rows:
     with tempfile.TemporaryDirectory() as tmp:
