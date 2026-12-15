@@ -70,3 +70,37 @@ void proof_rtdb_regex_optional_range_guard(void) {
   assert(ok == (count <= 4999U));
   assert(ctx.failure == (ok ? F_OK : F_RESOURCE));
 }
+
+/* A two-state DFA with a missing transition, plus the singleton fast path. */
+void proof_rtdb_regex_accepts(void) {
+  uint16_t word[2] = {nondet_u16(), nondet_u16()};
+  uint16_t single[2] = {nondet_u16(), nondet_u16()};
+  edge_t edge = {nondet_u16(), nondet_u16(), 1U};
+  state_t states[2] = {{.edges = &edge, .count = 1U}, {.accept = true}};
+  automaton_t a = {.singleton = nondet_bool(), .units = single, .unit_count = 2U,
+                   .graph = {.states = states, .count = 2U, .deterministic = true}};
+  size_t n = nondet_u32();
+  __CPROVER_assume(n <= 2U);
+  bool result;
+  ctx_t ctx = {0};
+  bool expected = a.singleton ? n == 2U && word[0] == single[0] && word[1] == single[1]
+                              : n == 1U && edge.lo <= word[0] && word[0] <= edge.hi;
+  assert(accepts(&ctx, &a, word, n, &result));
+  assert(result == expected);
+  ctx.work = g_max_work;
+  if (n) assert(!accepts(&ctx, &a, word, n, &result));
+}
+
+/* The anchored empty pattern bypasses compilation and still owns temporary storage. */
+void proof_rtdb_regex_empty_match(void) {
+  const uint32_t pattern[] = {'^', '$'};
+  uint16_t unit = nondet_u16();
+  size_t n = nondet_bool() ? 1U : 0U;
+  bool result = nondet_bool();
+  uint64_t work = 0U;
+  t_load_work = 42U;
+  bool ok = femu_rtdb_rules_regex_match(pattern, 2U, false, nondet_bool(), &unit, n, &result, &work);
+  assert(t_load_work == 42U);
+  assert(!ok || result == (n == 0U));
+  assert(work == 0U);
+}

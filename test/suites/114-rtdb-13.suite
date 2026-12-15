@@ -2,6 +2,7 @@
 test_rtdb_13_kernels
 test_rtdb_13_number_text
 test_rtdb_13_case
+test_rtdb_13_strict_matches
 test_rtdb_13_recorded_reads
 test_rtdb_13_recorded_writes
 test_rtdb_13_cascade

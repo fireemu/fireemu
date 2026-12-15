@@ -45,7 +45,7 @@ int main(void) {
         fwrite(body.ptr, 1, body.len, stdout);
         putchar('\n');
       }
-    } else if (rc_eq(op, "rules")) {
+    } else if (rc_eq(op, "rules") || rc_eq(op, "rules_jar")) {
       femu_rtdb_rules_t *rules = femu_rtdb_rules_load(text.ptr, text.len);
       if (!rules || !rules->ok || v[2].kind != FEMU_JSON_ARRAY || rc_count(v + 2) != 5) return 10;
       rc_json_t *args = v[2].u.array_val.items;
@@ -62,7 +62,8 @@ int main(void) {
         if (i && (!femu_rtdb_tree_init(&trees[i-1], NULL) ||
                   femu_rtdb_tree_set(&trees[i-1], &root, parsed[i].json, (femu_rtdb_sv_context_t){1}, NULL))) return 13;
       }
-      femu_rtdb_requester_t who = {.auth = parsed[0].json, .now = args[3].u.int64_val};
+      femu_rtdb_requester_t who = {.auth = parsed[0].json, .now = args[3].u.int64_val,
+                                   .jar_dialect = rc_eq(op, "rules_jar")};
       femu_rtdb_query_t query;
       femu_rtdb_query_init(&query, FEMU_RTDB_ORDER_CHILD, &child);
       uint32_t limit = (uint32_t)args[4].u.int64_val;

@@ -1,1 +1,18 @@
-{}
+{
+  "cbeecee27de688b10b0eacd6ec1c5401589df805a82e18a2cf10f0a4451a9441": {
+    "count": 1,
+    "reason": "Official expr2/517 folds Ä to ä with JDK 21. Rust 0.79.4 rejects non-ASCII folding."
+  },
+  "c6343382a1da22cf051c56d03a5e9aecee4869865d80c6ec61da098a5e6e90f8": {
+    "count": 1,
+    "reason": "Official expr2/511 folds the fullwidth range to include Ｃ. Rust 0.79.4 rejects non-ASCII folding."
+  },
+  "27a619033403463f399deadaf98afa7e48ef63492f4d8e17e174e9c46bf836ac": {
+    "count": 1,
+    "reason": "Official expr2/383 reads [[:alpha:]] as a class followed by a literal closing bracket and matches a]. Rust excludes POSIX-looking classes."
+  },
+  "9383c11e5b6c36697fde78a24af327333aa0dd7ae601a2d0b0517ffcdc5721fb": {
+    "count": 1,
+    "reason": "Official expr2/385 includes the opening bracket as a member and matches []. Rust excludes POSIX-looking classes."
+  }
+}
