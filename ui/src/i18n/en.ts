@@ -1141,7 +1141,12 @@ export const en = {
   "remoteConfig.draftTag": "Unsaved draft",
   "remoteConfig.discardDraft": "Discard draft",
   "remoteConfig.firstPublishStale":
-    "This template is no longer unpublished, or its state could not be read. Refresh and apply your changes to the current template, or enable Force publish.",
+    "No ETag is available for this draft. Review the latest template before enabling Force publish.",
+  "remoteConfig.reapply": "Reapply draft to latest",
+  "remoteConfig.reapplyMissingEtag":
+    "Cannot reapply without a concrete ETag. Your draft is unchanged.",
+  "remoteConfig.diffPreview": "Draft changes against {etag} (− server, + draft)",
+  "remoteConfig.noChanges": "No changes",
   "remoteConfig.triggerObjectOnly": "Trigger payload must be a JSON object.",
   "database.treeTruncated": "+{count} more keys (edit or query below)",
   "rules.covCovered": "covered",

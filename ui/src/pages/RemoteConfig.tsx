@@ -1,5 +1,5 @@
 import { createMemo, createResource, createSignal, For, Show, type Component } from "solid-js";
-import { errorOf, settle } from "../api/client";
+import { errorOf, settle, type TextReply } from "../api/client";
 import { publishRemoteConfigUpdate } from "../api/control";
 import {
   getRemoteConfigTemplate,
@@ -40,11 +40,53 @@ const parseTemplate = (raw: string): RemoteConfigTemplate | null => {
   return null;
 };
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+
+// Replay only local edits. Arrays are ordered units and local edits win conflicts.
+const rebase = (base: unknown, local: unknown, latest: unknown): unknown => {
+  if (JSON.stringify(base) === JSON.stringify(local)) return latest;
+  if (!isRecord(local) || !isRecord(latest) || (base !== undefined && !isRecord(base))) {
+    return local;
+  }
+  const original = base ?? {};
+  const result = new Map(Object.entries(latest));
+  for (const key of new Set([...Object.keys(original), ...Object.keys(local)])) {
+    const read = (obj: Record<string, unknown>) => (Object.hasOwn(obj, key) ? obj[key] : undefined);
+    const value = rebase(read(original), read(local), read(latest));
+    if (value === undefined) result.delete(key);
+    else result.set(key, value);
+  }
+  return Object.fromEntries(result);
+};
+
+const diffLines = (before: unknown, after: unknown, path = ""): string[] => {
+  if (isRecord(before) && isRecord(after)) {
+    return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap((key) =>
+      diffLines(
+        Object.hasOwn(before, key) ? before[key] : undefined,
+        Object.hasOwn(after, key) ? after[key] : undefined,
+        path + "/" + key.replaceAll("~", "~0").replaceAll("/", "~1"),
+      ),
+    );
+  }
+  if (JSON.stringify(before) === JSON.stringify(after)) return [];
+  const lines = [];
+  if (before !== undefined) lines.push(`- ${path} ${JSON.stringify(before)}`);
+  if (after !== undefined) lines.push(`+ ${path} ${JSON.stringify(after)}`);
+  return lines;
+};
+
+const concreteEtag = (etag?: string | null) => (etag?.trim() && etag.trim() !== "*" ? etag : null);
+
 const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (props) => {
   const defaultProject = () => appState.config().project || props.project;
   const [tab, setTab] = createSignal<RcTab>("template");
   const [draft, setDraft] = createSignal<string | null>(null);
-  const [draftBaseEtag, setDraftBaseEtag] = createSignal<string | null>(null);
+  const [draftBase, setDraftBase] = createSignal<TextReply | null>(null);
+  const [draftState, setDraftState] = createSignal<"editing" | "stale" | "rebased">("editing");
+  const [reapplying, setReapplying] = createSignal(false);
+  const [publishing, setPublishing] = createSignal(false);
   const [forcePublish, setForcePublish] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<string | null>(null);
@@ -70,8 +112,9 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
     ),
   );
 
-  const [tplRes, { refetch: refetchTpl }] = createResource(defaultProject, (p) =>
-    settle(getRemoteConfigTemplate(p)),
+  const [tplRes, { refetch: refetchTpl, mutate: setTemplate }] = createResource(
+    defaultProject,
+    (p) => settle(getRemoteConfigTemplate(p)),
   );
   const [versionsRes, { refetch: refetchVersions }] = createResource(defaultProject, (p) =>
     settle(listRemoteConfigVersions(p)),
@@ -86,7 +129,7 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
 
   const editDraft = (next: string) => {
     if (draft() === null) {
-      setDraftBaseEtag(currentEtag());
+      setDraftBase(serverReply());
     }
     setDraft(next);
   };
@@ -126,31 +169,66 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
     await Promise.all([refetchTpl(), refetchVersions()]);
   };
 
-  /**
-   * The precondition for a write: the ETag the shown template (or the draft's own base) was
-   * read at, never a wildcard unless Force publish is checked. The one exception is the first
-   * publish of an unpublished template, whose only precondition is `*`: it is sent only after
-   * a fresh read shows the template is still unpublished, so a version another client
-   * published meanwhile is never replaced silently.
-   */
-  const resolveIfMatch = async (): Promise<string | null> => {
-    if (forcePublish()) return "*";
-    const base = draft() !== null ? draftBaseEtag() : currentEtag();
-    if (base) return base;
-    const fresh = await getRemoteConfigTemplate(defaultProject());
-    const stillUnpublished = fresh.match(
-      (reply) => !reply.etag && !parseTemplate(reply.body)?.version?.versionNumber,
-      () => false,
+  const clearDraft = () => {
+    setDraftState("editing");
+    setDraft(null);
+    setDraftBase(null);
+  };
+
+  const reapply = async () => {
+    const base = draftBase();
+    if (!base || draftState() !== "stale" || reapplying()) return;
+    setError(null);
+    setNotice(null);
+    setReapplying(true);
+    try {
+      const fresh = await getRemoteConfigTemplate(defaultProject());
+      if (base !== draftBase() || draftState() !== "stale") return;
+      if (fresh.isErr()) {
+        setError(fresh.error.message);
+        return;
+      }
+      const reply = fresh.value;
+      if (!concreteEtag(reply.etag)) {
+        setError(t("remoteConfig.reapplyMissingEtag"));
+        return;
+      }
+      const original = parseTemplate(base.body);
+      const local = parseTemplate(source());
+      const latest = parseTemplate(reply.body);
+      if (!original || !local || !latest) {
+        setError(t("editor.invalidJson"));
+        return;
+      }
+      setTemplate(fresh);
+      setDraft(JSON.stringify(rebase(original, local, latest), null, 2));
+      setDraftBase(reply);
+      setDraftState("rebased");
+    } finally {
+      setReapplying(false);
+    }
+  };
+
+  const preview = createMemo(() => {
+    if (draftState() !== "rebased") return "";
+    const local = parseTemplate(source());
+    if (!local) return t("editor.invalidJson");
+    return (
+      diffLines(parseTemplate(draftBase()!.body), local).join("\n") || t("remoteConfig.noChanges")
     );
-    if (stillUnpublished) return "*";
-    setError(t("remoteConfig.firstPublishStale"));
-    return null;
+  });
+
+  const resolveIfMatch = (): string | null => {
+    if (forcePublish()) return "*";
+    const tag = concreteEtag(draft() !== null ? draftBase()?.etag : currentEtag());
+    if (!tag) setError(t("remoteConfig.firstPublishStale"));
+    return tag;
   };
 
   const validate = async () => {
     setError(null);
     setNotice(null);
-    const ifMatch = await resolveIfMatch();
+    const ifMatch = resolveIfMatch();
     if (!ifMatch) return;
     const res = await validateRemoteConfigTemplate(defaultProject(), source(), ifMatch);
     res.match(
@@ -162,14 +240,16 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
   const publish = async () => {
     setError(null);
     setNotice(null);
-    const ifMatch = await resolveIfMatch();
+    const ifMatch = resolveIfMatch();
     if (!ifMatch) return;
-    const res = await publishRemoteConfigTemplate(defaultProject(), source(), ifMatch);
+    setPublishing(true);
+    const res = await settle(
+      publishRemoteConfigTemplate(defaultProject(), source(), ifMatch),
+    ).finally(() => setPublishing(false));
     res.match(
       (reply) => {
         const next = parseTemplate(reply.body);
-        setDraft(null);
-        setDraftBaseEtag(null);
+        clearDraft();
         setNotice(
           t("remoteConfig.published", {
             version: next?.version?.versionNumber ?? "?",
@@ -177,7 +257,10 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
         );
         void refreshAll();
       },
-      (e) => setError(e.message),
+      (e) => {
+        if (e.status === 412 && draft() !== null) setDraftState("stale");
+        setError(e.message);
+      },
     );
   };
 
@@ -251,7 +334,7 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
     <div>
       <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
         <h1 class="page-title">{t("remoteConfig.title")}</h1>
-        <AsyncButton class="btn" onClick={refreshAll} testId="rc-refresh">
+        <AsyncButton class="btn" disabled={reapplying()} onClick={refreshAll} testId="rc-refresh">
           {t("app.refresh")}
         </AsyncButton>
       </div>
@@ -528,10 +611,28 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
                     })
                   }
                 />
+                <Show when={draftState() === "rebased"}>
+                  <h3 class="mt-3 font-semibold">
+                    {t("remoteConfig.diffPreview", { etag: draftBase()?.etag ?? "" })}
+                  </h3>
+                  <pre class="inset overflow-auto p-3 text-sm" data-testid="rc-diff">
+                    {preview()}
+                  </pre>
+                </Show>
                 <div class="mt-3 flex flex-wrap items-center gap-3">
+                  <Show when={draftState() === "stale"}>
+                    <AsyncButton
+                      class="btn"
+                      disabled={!props.isDefault || tplRes.loading || reapplying() || publishing()}
+                      testId="rc-reapply"
+                      onClick={reapply}
+                    >
+                      {t("remoteConfig.reapply")}
+                    </AsyncButton>
+                  </Show>
                   <AsyncButton
                     class="btn btn-primary"
-                    disabled={!props.isDefault}
+                    disabled={!props.isDefault || reapplying() || publishing()}
                     testId="rc-publish"
                     onClick={publish}
                   >
@@ -551,8 +652,7 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
                       class="btn"
                       data-testid="rc-discard-draft"
                       onClick={() => {
-                        setDraft(null);
-                        setDraftBaseEtag(null);
+                        clearDraft();
                         setError(null);
                       }}
                     >
@@ -626,7 +726,7 @@ const RemoteConfigScope: Component<{ project: string; isDefault: boolean }> = (p
                                   );
                                   res.match(
                                     (rolled) => {
-                                      setDraft(null);
+                                      clearDraft();
                                       setNotice(
                                         t("remoteConfig.rolledBack", {
                                           source: v.versionNumber,

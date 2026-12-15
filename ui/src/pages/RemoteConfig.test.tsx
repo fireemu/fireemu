@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { Route, Router } from "@solidjs/router";
-import { okAsync } from "neverthrow";
+import { errAsync, okAsync } from "neverthrow";
 import * as control from "../api/control";
 import * as rc from "../api/remoteConfig";
 import { appState } from "../state";
@@ -214,7 +214,59 @@ describe("RemoteConfig page", () => {
       expect(sentIfMatch()).toEqual(["etag-fireemu-2"]);
     });
 
-    it("publishes a first template when it is still unpublished at the moment of publishing", async () => {
+    const staleDraft = async () => {
+      const ui = mountPage();
+      const editor = (await ui.findByTestId("rc-template-editor")) as HTMLTextAreaElement;
+      fireEvent.input(editor, { target: { value: SAMPLE.replace("Hello", "Local") } });
+      vi.mocked(rc.publishRemoteConfigTemplate).mockReturnValueOnce(
+        errAsync({ status: 412, message: "Stale template" }),
+      );
+      fireEvent.click(ui.getByTestId("rc-publish"));
+      await ui.findByText("Stale template");
+      return { ui, editor };
+    };
+
+    it("rebases only on explicit reapply and previews changes before conditional publish", async () => {
+      const { ui, editor } = await staleDraft();
+      vi.mocked(rc.getRemoteConfigTemplate).mockReturnValueOnce(okAsync(PUBLISHED_B));
+      fireEvent.click(ui.getByTestId("rc-refresh"));
+      await waitFor(() => expect(ui.getByTestId("rc-etag").textContent).toBe("etag-v1"));
+      expect(ui.queryByTestId("rc-diff")).toBeNull();
+      const latest = JSON.parse(SAMPLE.replace("Hello", "Remote"));
+      latest.parameters.b = JSON.parse(PUBLISHED_B.body).parameters.b;
+      latest.version.versionNumber = "4";
+      vi.mocked(rc.getRemoteConfigTemplate).mockReturnValueOnce(
+        okAsync({ status: 200, body: JSON.stringify(latest), etag: "etag-v4" }),
+      );
+      fireEvent.click(ui.getByTestId("rc-reapply"));
+      const diff = await ui.findByTestId("rc-diff");
+      expect(diff.textContent).toContain("Remote");
+      expect(diff.textContent).toContain("Local");
+      expect(sentIfMatch()).toEqual(["etag-fireemu-2"]);
+      latest.parameters.welcome_text.defaultValue.value = "Local";
+      expect(JSON.parse(editor.value)).toEqual(latest);
+      fireEvent.click(ui.getByTestId("rc-publish"));
+      await ui.findByText(/Published version 3/);
+      expect(sentIfMatch()).toEqual(["etag-fireemu-2", "etag-v4"]);
+      expect(JSON.parse(vi.mocked(rc.publishRemoteConfigTemplate).mock.calls[1]![1])).toEqual(
+        latest,
+      );
+      expect(ui.queryByTestId("rc-diff")).toBeNull();
+    });
+
+    it.each([null, "*"])("keeps the draft and original precondition for ETag %s", async (etag) => {
+      const { ui, editor } = await staleDraft();
+      const original = editor.value;
+      vi.mocked(rc.getRemoteConfigTemplate).mockReturnValueOnce(okAsync({ ...PUBLISHED_B, etag }));
+      fireEvent.click(ui.getByTestId("rc-reapply"));
+      await ui.findByText(/concrete ETag/);
+      expect(editor.value).toBe(original);
+      expect(ui.queryByTestId("rc-diff")).toBeNull();
+      fireEvent.click(ui.getByTestId("rc-publish"));
+      await waitFor(() => expect(sentIfMatch()).toEqual(["etag-fireemu-2", "etag-fireemu-2"]));
+    });
+
+    it("requires explicit force for a first publish without an ETag", async () => {
       vi.mocked(rc.getRemoteConfigTemplate).mockReturnValue(okAsync(UNPUBLISHED));
       const ui = mountPage();
       const editor = (await waitFor(() =>
@@ -222,8 +274,11 @@ describe("RemoteConfig page", () => {
       )) as HTMLTextAreaElement;
       fireEvent.input(editor, { target: { value: DRAFT_A } });
       fireEvent.click(ui.getByTestId("rc-publish"));
-      await waitFor(() => expect(rc.publishRemoteConfigTemplate).toHaveBeenCalled());
-      expect(sentIfMatch()).toEqual(["*"]);
+      await ui.findByRole("alert");
+      expect(sentIfMatch()).toEqual([]);
+      fireEvent.click(ui.getByRole("checkbox"));
+      fireEvent.click(ui.getByTestId("rc-publish"));
+      await waitFor(() => expect(sentIfMatch()).toEqual(["*"]));
     });
   });
 });
