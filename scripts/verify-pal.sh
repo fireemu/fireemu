@@ -206,6 +206,7 @@ verify_kernel "femu_services" "native/services/femu_services.c" \
 
 verify_kernel "femu_auth_phone_digits" "native/services/femu_services.c" femu_auth_phone_digits
 
+verify_kernel "femu_storage_hex" "native/services/femu_storage_xml.c" femu_storage_hex_matches
 verify_kernel "femu_storage_targets" "native/services/femu_services.c" femu_storage_target_midpoint femu_storage_bucket_char
 verify_kernel "femu_storage_spill_bounds" "native/services/femu_services.c" \
   femu_storage_spill_range_ok femu_storage_spill_budget_admits

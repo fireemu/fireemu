@@ -94,6 +94,10 @@ def storage_vectors():
             if rust != verdict:
                 observed.append([i, label, rust.decode(), verdict.decode()])
             if valid:
+                # Vector 16 signs a truncated (63-digit) hash. RSA succeeds but no body can match.
+                content = fields.get('x-testcasemetadata-payload-value', '')
+                with_body = run(DRIVER, 'v4', data, content).split(b'\n', 1)[0]
+                check((i, label, 'body'), with_body, b'mismatch' if i == 16 else b'valid')
                 check((i, label, 'string'), sign == case['expectedStringToSign'].encode(), True)
                 expected = case['expectedCanonicalRequest'].encode()
                 if canonical != expected:
@@ -259,7 +263,7 @@ if checks != 123 + 25 + 3520:
 llhttp_messages()
 chunk_examples()
 known_count = storage_vectors()
-if checks != 3668 + 14 + 16 + 204 + 116:
+if checks != 3668 + 14 + 16 + 204 + 116 + 58:
     raise ValueError(f'incomplete V4 comparisons: {checks}')
 print(f'known differences: {known_count}')
 print(f'{checks} checks, {failures} failures')

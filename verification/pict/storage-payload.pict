@@ -1,0 +1,4 @@
+Body: text, empty, binary
+Hash: match, wrong, upper, short, long, invalid, unsigned, missing, streaming, blank
+Host: port, bare
+Header: lower, mixed

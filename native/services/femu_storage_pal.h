@@ -17,6 +17,12 @@ static inline uint32_t femu_storage_target_midpoint(uint32_t lo, uint32_t hi)
   return lo + (hi - lo) / 2U;
 }
 
+static inline bool femu_storage_hex_matches(uint8_t ch, uint8_t digit)
+  _ensures(return == ((digit < 10U && ch == 48U + digit) || (digit >= 10U && digit < 16U && ch == 87U + digit)))
+{
+  return digit < 10U ? ch == 48U + digit : digit < 16U && ch == 87U + digit;
+}
+
 static inline bool femu_storage_bucket_char(uint8_t ch)
   _ensures(return == ((ch >= 97U && ch <= 122U) || (ch >= 48U && ch <= 57U) || ch == 45U || ch == 95U || ch == 46U))
 {
