@@ -83,7 +83,16 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 static int fuzz_one(const uint8_t *data, size_t size) {
   femu_http1_req_t req;
   memset(&req, 0, sizeof(req));
-  if (femu_http1_parse_request(femu_slice_from_bytes(data, size), 1024U * 1024U, true, &req) != FEMU_WIRE_OK) {
+  /* As the listeners parse: with caller-owned bytes for the origin-form of `http://host?q`, so that target reaches the
+   * dispatcher as `/?q` (the entry points without them answer it FEMU_WIRE_ERR_OOM). A single-label Host is admitted
+   * as before. */
+  static uint8_t origin_bytes[FEMU_HTTP1_MAX_HEADER_BYTES];
+  femu_http1_origin_t origin = {origin_bytes, sizeof(origin_bytes), 0U};
+  femu_host_policy_t policy;
+  memset(&policy, 0, sizeof(policy));
+  policy.single_label = true;
+  if (femu_http1_parse_request_with_policy(femu_slice_from_bytes(data, size), 1024U * 1024U, &policy, false, &origin,
+                                           &req) != FEMU_WIRE_OK) {
     return 0;
   }
   femu_arena_t arena;

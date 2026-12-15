@@ -67,6 +67,36 @@ void proof_transfer_codings(void) {
     non_ows |= bytes[i] != (uint8_t)',' && !is_ows(bytes[i]);
   }
   assert(count <= commas + 1U);
+  /* The exact list: split at every comma, trim OWS, drop empty elements (RFC 9110 section 5.6.1); `last` is whether
+   * the last element left is `chunked` in any case, so `chunked,x` holds two elements and does not end in chunked.
+   * The specification reads each element as a match of "chunked" byte by byte, without indexing the input. */
+  size_t spec_count = 0U;
+  bool spec_last = before;
+  size_t matched = 0U;
+  bool content = false;
+  bool broken = false;
+  bool gap = false;
+  for (size_t i = 0U; i <= len; i++) {
+    if (i == len || bytes[i] == (uint8_t)',') {
+      if (content) {
+        spec_count++;
+        spec_last = !broken && matched == 7U;
+      }
+      matched = 0U;
+      content = false;
+      broken = false;
+      gap = false;
+    } else if (is_ows(bytes[i])) {
+      gap = content;
+    } else {
+      uint8_t lower = bytes[i] >= (uint8_t)'A' && bytes[i] <= (uint8_t)'Z' ? (uint8_t)(bytes[i] + 32U) : bytes[i];
+      broken |= gap || matched >= 7U || lower != (uint8_t)"chunked"[matched < 7U ? matched : 0U];
+      matched += matched < 7U ? 1U : 0U;
+      content = true;
+    }
+  }
+  assert(count == spec_count);
+  assert(last == spec_last);
   /* A coding after a `chunked` from an earlier field line is an error (RFC 9112 section 6.1). */
   if (before && count >= 1U) assert(invalid);
   assert((count == 0U) == !non_ows);

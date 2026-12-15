@@ -29250,7 +29250,10 @@ static femu_wire_err_t rfc9112_parse(const char *raw, size_t len, femu_http1_req
   rfc9112_input = malloc(len > 0U ? len : 1U);
   if (rfc9112_input == NULL) return FEMU_WIRE_ERR_INVALID_INPUT;
   memcpy(rfc9112_input, raw, len);
-  return femu_http1_parse_request_ex(femu_slice_from_bytes(rfc9112_input, len), 1U << 20U, false, true, req);
+  static uint8_t origin_bytes[FEMU_HTTP1_MAX_HEADER_BYTES];
+  femu_http1_origin_t origin = {origin_bytes, sizeof(origin_bytes), 0U};
+  return femu_http1_parse_request_with_policy(femu_slice_from_bytes(rfc9112_input, len), 1U << 20U, NULL, true, &origin,
+                                              req);
 }
 
 #define RFC9112(raw) rfc9112_parse((raw), sizeof(raw) - 1U, &req)
@@ -29289,11 +29292,11 @@ static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
   /* The target's authority is the request's host (RFC 9112 section 3.2.2), so the Host guard sees it too. */
   CHECK(RFC9112("GET http://attacker.example/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
   CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\nHost: attacker.example\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
-  /* Userinfo is an error (RFC 9110 section 4.2.4); other schemes, an empty authority are
-   * refused. */
+  /* Userinfo is an error (RFC 9110 section 4.2.4); other schemes and an empty host (RFC 9110 section 4.2.1) are refused
+   * with 400, before the Host policy. */
   CHECK(RFC9112("GET http://u@localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
   CHECK(RFC9112("GET ftp://localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
-  CHECK(RFC9112("GET http:///x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  CHECK(RFC9112("GET http:///x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
   CHECK(RFC9112("GET http://localhost?x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
   CHECK(femu_slice_eq(req.target, femu_slice_from_cstr("/?x")));
   CHECK(femu_slice_eq(req.path_raw, femu_slice_from_cstr("/")));
@@ -29424,9 +29427,9 @@ static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
                 "3;a=\"\x1f\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
   CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
                 "3;a=\" \t!\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
-  /* The shortest absolute-form targets. */
-  CHECK(RFC9112("GET http:// HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
-  CHECK(RFC9112("GET https:// HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  /* The shortest absolute-form targets: an empty host is invalid (RFC 9110 section 4.2.1). */
+  CHECK(RFC9112("GET http:// HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET https:// HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
   CHECK(RFC9112("GET http:/ HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
   CHECK(RFC9112("GET https:/ HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
   CHECK(RFC9112("GET http://h HTTP/1.1\r\nHost: h\r\n\r\n") != FEMU_WIRE_ERR_BAD_REQUEST);
@@ -29435,6 +29438,184 @@ static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
 }
 
 #undef RFC9112
+
+/* The origin-form built for `http://host?q` lives in caller-owned bytes, not in the request: a copy of the request
+ * keeps pointing at valid bytes after the original is gone, and the request stays small enough to copy and keep on
+ * the stack (the server holds several copies on one call path). Rows: verification/pict/http1-origin.tsv. */
+/* RFC 9112 section 3.2: a Host value that is not `uri-host [ ":" port ]` (RFC 3986 section 3.2.2) gets 400, as a missing
+ * or repeated Host does. Only a well-formed value the Host policy does not admit gets the policy's 403. Each pair below
+ * sits on the boundary between the two. */
+static FEMU_TEST_NOINLINE void test_http1_host_value_status(void) {
+  static const struct { const char *host; femu_wire_err_t rc; } rows[] = {
+      {"localhost", FEMU_WIRE_OK},
+      {"LOCALHOST:8080", FEMU_WIRE_OK},
+      {"127.0.0.1:9", FEMU_WIRE_OK},
+      {"[::1]:80", FEMU_WIRE_OK},
+      {"[1:2:3:4:5:6:7::]", FEMU_WIRE_OK},          /* Seven groups and `::`: an IPv6address. */
+      {"[1::2:3:4:5:6:7:8]", FEMU_WIRE_ERR_BAD_REQUEST}, /* `::` standing for no group is not. */
+      {"[::ffff:127.0.0.1]", FEMU_WIRE_OK},
+      {"[::ffff:127.0.0.01]", FEMU_WIRE_ERR_BAD_REQUEST}, /* dec-octet has no leading zero. */
+      {"[v1.x:y]", FEMU_WIRE_ERR_HOST_FORBIDDEN},    /* IPvFuture is well formed; the policy does not take it. */
+      {"[v.x]", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"[::g]", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"[::1", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"[::1]x", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"[::1]:8a", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"example.com", FEMU_WIRE_ERR_HOST_FORBIDDEN}, /* Well formed, not admitted by the default policy. */
+      {"example.com:80", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"localhost:99999", FEMU_WIRE_ERR_HOST_FORBIDDEN}, /* port = *DIGIT; the range is the policy's. */
+      {"localhost:", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"localhost:80a", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"localhost:80:1", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"local%20host", FEMU_WIRE_ERR_HOST_FORBIDDEN}, /* pct-encoded is reg-name; no DNS name decodes from it here. */
+      {"local%2", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"local%2g", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"a_b~c!$&'()*+,;=", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"a\"b", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"local host", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"a/b", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"user@localhost", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"b\xc3\xbc" "cher.de", FEMU_WIRE_ERR_BAD_REQUEST}, /* reg-name is ASCII; an IDN travels as its A-label. */
+      {"xn--bcher-kva.de", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"", FEMU_WIRE_ERR_HOST_FORBIDDEN},            /* An empty uri-host is well formed. */
+  };
+  for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    char raw[160];
+    int n = snprintf(raw, sizeof(raw), "GET / HTTP/1.1\r\nHost: %s\r\n\r\n", rows[i].host);
+    CHECK(n > 0 && (size_t)n < sizeof(raw));
+    femu_http1_req_t req;
+    femu_wire_err_t rc = femu_http1_parse_request_with_policy(femu_slice_from_bytes((const uint8_t *)raw, (size_t)n),
+                                                              1U << 20U, NULL, false, NULL, &req);
+    if (rc != rows[i].rc) fprintf(stderr, "host %s: got %d want %d\n", rows[i].host, (int)rc, (int)rows[i].rc);
+    CHECK(rc == rows[i].rc);
+    CHECK(femu_http1_host_syntax_ok(femu_slice_from_cstr(rows[i].host)) == (rows[i].rc != FEMU_WIRE_ERR_BAD_REQUEST));
+    if (rc == FEMU_WIRE_ERR_BAD_REQUEST) {
+      const char *why = NULL;
+      CHECK(femu_http1_parse_error_status(rc, femu_slice_from_bytes((const uint8_t *)raw, (size_t)n), &why) == 400U);
+    }
+  }
+  /* An absolute-form target names the host too (section 3.2.2), so its authority sits on the same boundary; an http or
+   * https URI also needs a non-empty host (RFC 9110 section 4.2.1). */
+  static const struct { const char *target; femu_wire_err_t rc; } targets[] = {
+      {"http://localhost/", FEMU_WIRE_OK},
+      {"http://localhost:80/", FEMU_WIRE_OK},
+      {"http://[::1]:80/", FEMU_WIRE_OK},
+      {"http://example.com/", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"http://[v1.x]/", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"http://localhost:/", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"http://localhost:80a/", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"http://[::1/", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"http://[::g]/", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"http://local%2g/", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"http:///", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"https://?x", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"http://:80/", FEMU_WIRE_ERR_BAD_REQUEST},
+  };
+  static uint8_t origin_bytes[64];
+  for (size_t i = 0U; i < sizeof(targets) / sizeof(targets[0]); i++) {
+    char raw[160];
+    int n = snprintf(raw, sizeof(raw), "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", targets[i].target);
+    CHECK(n > 0 && (size_t)n < sizeof(raw));
+    femu_http1_origin_t origin = {origin_bytes, sizeof(origin_bytes), 0U};
+    femu_http1_req_t req;
+    femu_wire_err_t rc = femu_http1_parse_request_with_policy(femu_slice_from_bytes((const uint8_t *)raw, (size_t)n),
+                                                              1U << 20U, NULL, false, &origin, &req);
+    if (rc != targets[i].rc) fprintf(stderr, "target %s: got %d want %d\n", targets[i].target, (int)rc, (int)targets[i].rc);
+    CHECK(rc == targets[i].rc);
+  }
+  /* HTTP/1.0 may omit Host, but a Host it sends is judged the same way. */
+  femu_http1_req_t req;
+  CHECK(femu_http1_parse_request_with_policy(femu_slice_from_cstr("GET / HTTP/1.0\r\nHost: local host\r\n\r\n"), 1U << 20U,
+                                             NULL, false, NULL, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(femu_http1_parse_request_with_policy(femu_slice_from_cstr("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n"),
+                                             1U << 20U, NULL, false, NULL, &req) == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+}
+
+static FEMU_TEST_NOINLINE void test_http1_origin_ownership(void) {
+  CHECK(sizeof(femu_http1_req_t) <= 4096U);
+  FILE *table = fopen("verification/pict/http1-origin.tsv", "r");
+  CHECK(table != NULL);
+  if (table == NULL) return;
+  char row[128], target[32], storage[16], after[16];
+  CHECK(fgets(row, sizeof(row), table) != NULL && strcmp(row, "Target\tStorage\tAfter\n") == 0);
+  size_t rows = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    CHECK(sscanf(row, "%31s %15s %15s", target, storage, after) == 3);
+    static const struct { const char *name, *line, *target, *path, *query; size_t needed; } forms[] = {
+        {"origin", "/a?x=1", "/a?x=1", "/a", "x=1", 0U},
+        {"absolute_path", "http://localhost/a?x=1", "/a?x=1", "/a", "x=1", 0U},
+        {"absolute_query", "http://localhost?x=1", "/?x=1", "/", "x=1", 5U},
+        {"absolute_empty_query", "https://localhost?", "/?", "/", "", 2U},
+    };
+    size_t f = 0U;
+    while (f < sizeof(forms) / sizeof(forms[0]) && strcmp(forms[f].name, target) != 0) f++;
+    CHECK(f < sizeof(forms) / sizeof(forms[0]));
+    if (f == sizeof(forms) / sizeof(forms[0])) break;
+    char raw[128];
+    int n = snprintf(raw, sizeof(raw), "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", forms[f].line);
+    /* The input and the origin bytes are exact-size heap copies, so a read or write past either shows under ASan. */
+    uint8_t *input = malloc((size_t)n);
+    uint8_t *bytes = strcmp(storage, "none") == 0 ? NULL : malloc(strcmp(storage, "short") == 0 ? 1U : 16U);
+    femu_http1_req_t *req = malloc(sizeof(*req));
+    CHECK(input != NULL && req != NULL && (bytes != NULL || strcmp(storage, "none") == 0));
+    if (input == NULL || req == NULL) break;
+    memcpy(input, raw, (size_t)n);
+    femu_http1_origin_t origin = {bytes, strcmp(storage, "short") == 0 ? 1U : 16U, 99U};
+    femu_http1_origin_t *given = bytes == NULL ? NULL : &origin;
+    femu_wire_err_t rc =
+        femu_http1_parse_request_with_policy(femu_slice_from_bytes(input, (size_t)n), 1U << 20U, NULL, true, given, req);
+    bool built = forms[f].needed > 0U;
+    if (built && (bytes == NULL || origin.cap < forms[f].needed)) {
+      /* No room: refused before the head is judged, with the size to grow to when there is an origin to report it in. */
+      CHECK(rc == FEMU_WIRE_ERR_OOM && !req->headers_complete);
+      if (given != NULL) CHECK(origin.needed == forms[f].needed);
+      const char *why = NULL;
+      CHECK(femu_http1_parse_error_status(rc, femu_slice_from_bytes(input, (size_t)n), &why) == 500U &&
+            strcmp(why, "Internal Server Error") == 0);
+    } else {
+      CHECK(rc == FEMU_WIRE_OK);
+      if (given != NULL) CHECK(origin.needed == forms[f].needed);
+      /* A borrowed target points into the input, a built one into the caller's bytes, never into the request. */
+      const uint8_t *home = built ? bytes : input;
+      CHECK(req->target.ptr >= home && req->target.ptr + req->target.len <= home + (built ? origin.cap : (size_t)n));
+      femu_http1_req_t copy = *req;
+      if (strcmp(after, "copy_clobber") == 0) {
+        memset(req, 0xA5, sizeof(*req));
+      } else if (strcmp(after, "reparse_other") == 0) {
+        /* Parsing another request that borrows its target leaves the caller's bytes alone. */
+        static const char other[] = "GET /b HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        CHECK(femu_http1_parse_request_with_policy(femu_slice_from_cstr(other), 1U << 20U, NULL, true, given, req) ==
+              FEMU_WIRE_OK);
+        CHECK(femu_slice_eq(req->target, femu_slice_from_cstr("/b")));
+        if (given != NULL) CHECK(origin.needed == 0U);
+      }
+      CHECK(femu_slice_eq(copy.target, femu_slice_from_cstr(forms[f].target)));
+      CHECK(femu_slice_eq(copy.path_raw, femu_slice_from_cstr(forms[f].path)));
+      CHECK(femu_slice_eq(copy.query_raw, femu_slice_from_cstr(forms[f].query)));
+    }
+    free(req);
+    free(bytes);
+    free(input);
+    rows++;
+  }
+  CHECK(rows == 13U);
+  fclose(table);
+  /* The state a connection starts in (`femu_server_parse_http1`'s first parse): an origin with no bytes yet. A built
+   * origin-form is refused with the size to allocate, a borrowed one parses without touching it. */
+  static const struct { const char *raw; femu_wire_err_t rc; size_t needed; } empty[] = {
+      {"GET http://localhost?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", FEMU_WIRE_ERR_OOM, 5U},
+      {"GET https://localhost? HTTP/1.1\r\nHost: localhost\r\n\r\n", FEMU_WIRE_ERR_OOM, 2U},
+      {"GET http://localhost/a?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", FEMU_WIRE_OK, 0U},
+      {"GET /a?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", FEMU_WIRE_OK, 0U},
+  };
+  for (size_t i = 0U; i < sizeof(empty) / sizeof(empty[0]); i++) {
+    femu_http1_origin_t origin = {NULL, 0U, 99U};
+    femu_http1_req_t req;
+    CHECK(femu_http1_parse_request_with_policy(femu_slice_from_cstr(empty[i].raw), 1U << 20U, NULL, true, &origin,
+                                               &req) == empty[i].rc);
+    CHECK(origin.needed == empty[i].needed && origin.bytes == NULL && origin.cap == 0U);
+  }
+}
 
 static bool resp_has(const uint8_t *resp, const char *needle) { return strstr((const char *)resp, needle) != NULL; }
 
@@ -30102,6 +30283,41 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_rtdb_12b.inc"
 #include "test_rtdb_12.inc"
 #include "test_infra_s3.inc"
+
+/* An absolute-form target with an empty path and a query is the origin-form `/?query` (RFC 9112 section 3.2.2) on
+ * every listener: the shared Firestore port (`drain_http1_requests`), the Storage port and a product port
+ * (`femu_product_port.c`) answer it exactly as they answer `/?query`, the first such request allocating the
+ * connection's origin bytes, and two in a row on one connection reusing them. */
+static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
+  static char resp[8192], want[8192], req[512];
+  femu_server_t srv;
+  femu_server_config_t cfg;
+  s3_config(&cfg, true, false);
+  cfg.storage_port_enabled = true;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t ports[] = {srv.bound_firestore_port, srv.bound_storage_port, srv.bound_product_port[FEMU_PRODUCT_DATABASE]};
+  for (size_t i = 0U; i < sizeof(ports) / sizeof(ports[0]); i++) {
+    CHECK(ports[i] != 0U);
+    char absolute[64];
+    snprintf(absolute, sizeof(absolute), "http://127.0.0.1:%u?ns=demo-test&alt=media", (unsigned)ports[i]);
+    s3_send(&srv, ports[i], "GET", "/?ns=demo-test&alt=media", NULL, NULL, 0U, want, sizeof(want));
+    s3_send(&srv, ports[i], "GET", absolute, NULL, NULL, 0U, resp, sizeof(resp));
+    CHECK(strncmp(want, "HTTP/1.1 ", 9U) == 0 && strncmp(want, "HTTP/1.1 500", 12U) != 0);
+    CHECK(strcmp(resp, want) == 0);
+    /* Two on one connection: the second reuses the bytes the first allocated. */
+    int n = snprintf(req, sizeof(req),
+                     "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 0\r\n\r\n"
+                     "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                     absolute, (unsigned)ports[i], absolute, (unsigned)ports[i]);
+    size_t got =
+        loopback_exchange(&srv, ports[i], (const uint8_t *)req, (size_t)n, (uint8_t *)resp, sizeof(resp) - 1U);
+    resp[got] = '\0';
+    const char *second = strstr(resp + 1, "HTTP/1.1 ");
+    size_t status_len = (size_t)(strchr(want, '\r') - want);
+    CHECK(strncmp(resp, want, status_len) == 0 && second != NULL && strncmp(second, want, status_len) == 0);
+  }
+  femu_server_destroy(&srv);
+}
 #include "test_rtdb_4.inc"
 #include "test_rtdb_5.inc"
 #include "test_rtdb_6.inc"
@@ -30546,6 +30762,9 @@ void test_google_json(void);
   X(test_appcheck_runner_esm_build_fails_closed) \
   X(test_http1_chunked_request_body) \
   X(test_http1_rfc9112_framing) \
+  X(test_http1_origin_ownership) \
+  X(test_http1_host_value_status) \
+  X(test_http1_origin_live) \
   X(test_storage_port_chunked_uploads) \
   X(test_storage_port_set_rules_body_cap) \
   FEMU_TEST_SUITES_MUT_CORE(X) \

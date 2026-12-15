@@ -413,6 +413,7 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   free(c->h2_discard_hdr_buf);
   free(c->h2_hpack);
   free(c->rbuf);
+  free(c->http1_origin.bytes);
   storage_body_release(srv, c);
   free(c->wbuf);
   memset(c, 0, sizeof(*c));
@@ -4732,6 +4733,21 @@ static bool remote_control_path(femu_slice_t path) {
          femu_slice_eq(path, femu_slice_from_cstr("/reset"));
 }
 
+femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size_t max_body_bytes, bool accept_chunked,
+                                        femu_http1_req_t *req) {
+  femu_slice_t input = femu_slice_from_bytes(c->rbuf, c->rlen);
+  femu_wire_err_t we = femu_http1_parse_request_with_policy(input, max_body_bytes, &srv->host_policy, accept_chunked,
+                                                            &c->http1_origin, req);
+  if (we != FEMU_WIRE_ERR_OOM || c->http1_origin.needed == 0U || c->http1_origin.bytes != NULL) return we;
+  /* Allocated once at the head limit, which bounds every origin-form, so the bytes never move while a request parsed
+   * from this connection, or a copy of one, still points into them. */
+  c->http1_origin.bytes = malloc(FEMU_HTTP1_MAX_HEADER_BYTES);
+  if (c->http1_origin.bytes == NULL) return FEMU_WIRE_ERR_OOM;
+  c->http1_origin.cap = FEMU_HTTP1_MAX_HEADER_BYTES;
+  return femu_http1_parse_request_with_policy(input, max_body_bytes, &srv->host_policy, accept_chunked,
+                                              &c->http1_origin, req);
+}
+
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
   while (c->active && !c->close_after_write && !c->hosting_remaining && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->deferred_control && !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
@@ -4757,9 +4773,8 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     bool shared_storage_upload = is_st_head && srv->services.profile.storage_spill_object_bytes != 0U &&
                                  ((c->rlen >= 5U && memcmp(c->rbuf, "POST ", 5U) == 0) ||
                                   (c->rlen >= 4U && memcmp(c->rbuf, "PUT ", 4U) == 0));
-    femu_wire_err_t we = femu_http1_parse_request_with_policy(
-        femu_slice_from_bytes(c->rbuf, c->rlen), max_body, &srv->host_policy,
-        c->is_storage_port || c->hosting_slot || shared_storage_upload, &req);
+    femu_wire_err_t we =
+        femu_server_parse_http1(srv, c, max_body, c->is_storage_port || c->hosting_slot || shared_storage_upload, &req);
     /* A page on another site drives no route of this server, preflight included (reference `server.rs`, `serve.rs`
      * `has_forbidden_origin`, `storage_server.rs`): 403 as soon as the header block is in, before any route and before
      * the body (no `100 Continue`, no body limit), as hyper hands the request to the reference's service first. A body

@@ -299,6 +299,9 @@ typedef struct {
   uint8_t *rbuf;
   size_t rlen;
   size_t rcap;
+  /* The origin-form an HTTP/1.1 request at the head of `rbuf` needs built (`femu_http1_origin_t`), allocated at the
+   * first such request and freed with the connection, so a parsed request and its copies stay valid as rbuf does. */
+  femu_http1_origin_t http1_origin;
 
   uint8_t *wbuf;
   size_t wpos;
@@ -499,6 +502,11 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
 bool femu_server_queue_conn(femu_server_t *srv, femu_conn_t *c, const uint8_t *bytes, size_t len);
 void femu_server_flush_conn(femu_server_t *srv, femu_conn_t *c);
 void femu_server_close_conn(femu_server_t *srv, femu_conn_t *c);
+
+/* Parse the HTTP/1.1 request at the head of `c->rbuf` with the server's Host policy, building an origin-form in the
+ * connection's own bytes (`c->http1_origin`). FEMU_WIRE_ERR_OOM means those bytes could not be allocated. */
+femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size_t max_body_bytes, bool accept_chunked,
+                                        femu_http1_req_t *req);
 void femu_server_process_h2c(femu_server_t *srv, femu_conn_t *c);
 
 /* --- gRPC stream routes (bidirectional and server streams of a product) ---

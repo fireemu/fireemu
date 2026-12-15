@@ -26,7 +26,11 @@ POLICY = {
     "multiple": b"GET / HTTP/1.1\r\nHost: localhost\r\nhOsT: localhost\r\n",
     "fragment": b"GET /a#b HTTP/1.1\r\nHost: localhost\r\n",
     "coding": b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n",
+    # Section 3.2: a Host value that is not uri-host [":" port] gets 400, like a missing or repeated one.
+    "invalid": b"GET / HTTP/1.1\r\nHost: local host\r\n",
 }
+# A well-formed Host the policy does not admit keeps the Host guard's 403, answered as the reference answers it.
+DISALLOWED = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
 
 
 def request(port, section):
@@ -89,6 +93,7 @@ def observe(binary, reference, profile, rows, root):
             for name, prefix in POLICY.items():
                 raw = prefix + b"Connection: close\r\n\r\n" + (b"0\r\n\r\n" if name == "coding" else b"")
                 answers[name] = exchange(ports["storage"], raw)
+            answers["disallowed"] = exchange(ports["storage"], DISALLOWED)
         finally:
             child.stdin.close()
             try:
@@ -121,6 +126,8 @@ def main(native, reference):
             assert left == (501 if name == "coding" else 400, None, b"", True), (name, summary(left))
             if left != right:
                 policy[f"{profile}/{name}"] = list(summary(right))
+        left, right = (result["disallowed"] for result in results)
+        assert left[0] == 403 and left == right, ("disallowed", summary(left), summary(right))
         for key in rows:
             left, right = (result[key] for result in results)
             if left != right or right[0] < 400:
@@ -129,7 +136,7 @@ def main(native, reference):
                     print(profile, key, "native", summary(left), "reference", summary(right))
     known = json.loads(Path(__file__).with_name("http1_policy_known.json").read_text())
     assert policy == known["reference"] and all(known["reasons"][key.split("/")[1]].strip() for key in policy), policy
-    print(f"HTTP/1 policy: {2 * len(POLICY)} cases, {len(policy)} known differences")
+    print(f"HTTP/1 policy: {2 * (len(POLICY) + 1)} cases, {len(policy)} known differences")
     print(len(cases), "cases,", differences, "differences")
     return int(bool(differences))
 

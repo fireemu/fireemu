@@ -1029,6 +1029,8 @@ build/conformance/http1_framing_driver: test/conformance/http1_framing_driver.c 
 HTTP1_FRAMING_PROOFS = proof_content_length:7 proof_content_length_limit:27 proof_transfer_codings:11 proof_transfer_codings_quoted:8 proof_unsupported_coding:2 proof_transfer_parameters:8 proof_quoted_string:8 proof_chunk_ext:8 proof_absolute_form:16
 # proof_transfer_codings checks the list splitting over bytes without DQUOTE or `;`, so the nested quoted-string and
 # parameter loops run at most once there (their own proofs cover them); unwinding them fully inside the list loop ran for hours.
+# It also checks the exact element count and whether the last element is chunked against a byte-by-byte DFA of the list
+# rule; that roughly doubled its time (about 6.5 to 15 minutes on a loaded M-series machine).
 HTTP1_FRAMING_STUBS = --unwindset http1_quoted_string_end.0:1,http1_parameters_valid.0:2
 .PHONY: verify-http1-framing
 verify-http1-framing:
