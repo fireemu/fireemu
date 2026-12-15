@@ -744,7 +744,7 @@ static void file_response(request *r, int fd, const char *path, int status, bool
   const char *match = header(r->arena, r->req, "if-none-match");
   bool has_match = femu_http1_get_header(r->req, "if-none-match", NULL);
   const char *since = header(r->arena, r->req, "if-modified-since");
-  struct tm date = {0};
+  time_t date = 0;
   bool parsed = hosting_parse_date(since, &date);
   const char *requested = strict(r) && status == 200 ? header(r->arena, r->req, "range") : "";
   bool gzip = strict(r) && len <= 32U * 1024U * 1024U && accepts_gzip(r);
@@ -770,11 +770,11 @@ static void file_response(request *r, int fd, const char *path, int status, bool
   }
   set(&f, "ETag", tag);
   if (strict(r) && status == 200 &&
-      (has_match ? etag_matches(match, tag) : parsed && st.st_mtime <= timegm(&date))) {
+      (has_match ? etag_matches(match, tag) : parsed && st.st_mtime <= date)) {
     close(fd);
     return respond(r, 304, &f, "", 0, false);
   }
-  if (!strict(r) && rewritten && ((*tag && !strcmp(tag, match)) || (parsed && st.st_mtime < timegm(&date)))) {
+  if (!strict(r) && rewritten && ((*tag && !strcmp(tag, match)) || (parsed && st.st_mtime < date))) {
     close(fd);
     return message(r, 304, NULL, "");
   }

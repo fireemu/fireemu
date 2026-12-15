@@ -54,11 +54,13 @@ def daemon(binary, profile, reference):
                         process.wait()
 
 
-def request(host, method, path, body=None, token="owner", content_type="application/json"):
+def request(host, method, path, body=None, token="owner", content_type="application/json", origin=None):
     owned = not isinstance(host, http.client.HTTPConnection)
     connection = http.client.HTTPConnection(host, timeout=5) if owned else host
     try:
         headers = {"Content-Type": content_type}
+        if origin:
+            headers["Origin"] = origin
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         connection.request(method, path, body, headers)
@@ -82,7 +84,8 @@ def frames(body):
 
 
 class Subscription:
-    def __init__(self, host, target, database=DATABASE, token="owner", rpc="Listen"):
+    def __init__(self, host, target, database=DATABASE, token="owner", rpc="Listen", origin=None):
+        self.origin = origin
         self.channel = CHANNEL.replace("Listen", rpc)
         self.token = token
         self.host = host
@@ -99,7 +102,7 @@ class Subscription:
             "count": 1, "ofs": offset, "req0___data__": json.dumps(target, separators=(",", ":")),
         })
         return request(self.host, method, self.channel + "?" + urlencode(params), form,
-                       token=self.token, content_type="application/x-www-form-urlencoded")
+                       token=self.token, origin=self.origin, content_type="application/x-www-form-urlencoded")
 
     def forward(self, target):
         status, _, body = self.http("POST", {"VER": 8, "RID": self.offset + 1, "SID": self.sid, "AID": self.aid},
@@ -357,9 +360,12 @@ def backchannel(sub, ci):
         return
     conn = http.client.HTTPConnection(sub.host, timeout=5)
     try:
+        headers = {"Authorization": "Bearer owner"}
+        if sub.origin:
+            headers["Origin"] = sub.origin
         conn.request("GET", sub.channel + "?" + urlencode({
             "SID": sub.sid, "RID": "rpc", "AID": sub.aid, "CI": ci, "TYPE": "xmlhttp",
-        }), headers={"Authorization": "Bearer owner"})
+        }), headers=headers)
         response = conn.getresponse()
         assert response.status == 200 and response.chunked
         yield response
@@ -391,24 +397,40 @@ def snapshot(sub, response):
     return rows
 
 
-def stream_case(binary, reference, profile, ci, rpc):
+def stream_headers(response):
+    if response is None:
+        return []
+    # Hyper adds a wall-clock Date. Preserve duplicates and all application headers.
+    return sorted((name.lower(), value) for name, value in response.getheaders() if name.lower() != "date")
+
+
+def delivered_change(rows):
+    change, = documents(rows, "documentChange")
+    doc = change["document"]
+    assert change["targetIds"] == [2] and doc["name"] == DOCUMENT
+    assert doc["fields"] == {"n": {"integerValue": "42"}}
+    return event_sequence(rows), change
+
+
+def stream_case(binary, reference, profile, ci, rpc, origin):
     with daemon(binary, profile, reference) as ready:
         host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
-        sub = Subscription(host, add_target() if rpc == "Listen" else {"database": DATABASE}, rpc=rpc)
+        sub = Subscription(host, add_target() if rpc == "Listen" else {"database": DATABASE}, rpc=rpc, origin=origin)
         with backchannel(sub, ci) as response:
+            headers = stream_headers(response)
             if rpc == "Listen":
                 initial = event_sequence(snapshot(sub, response))
                 set_value(host, 42)
-                return initial, event_sequence(snapshot(sub, response))
-            watcher = Subscription(host, add_target())
+                return headers, initial, delivered_change(snapshot(sub, response))
+            watcher = Subscription(host, add_target(), origin=origin)
             with backchannel(watcher, "0") as watch:
+                watch_headers = stream_headers(watch)
                 snapshot(watcher, watch)
                 first, = receive(sub, response)
                 assert first["streamId"] and first["writeResults"] == []
                 sub.forward({"streamToken": first["streamToken"], "writes": [{"update": {
                     "name": DOCUMENT, "fields": {"n": {"integerValue": "42"}}}}]})
-                changes = snapshot(watcher, watch)
-                assert len(documents(changes, "documentChange")) == 1
+                changes = delivered_change(snapshot(watcher, watch))
                 second, = receive(sub, response)
                 assert second["streamToken"] != first["streamToken"]
             status, _, body = request(host, "GET", "/v1/" + DOCUMENT)
@@ -428,7 +450,7 @@ def stream_case(binary, reference, profile, ci, rpc):
             sub.forward({"streamToken": invalid})
             failure, = sub.poll()
             assert failure["error"]["status"] == "FAILED_PRECONDITION"
-            return (sorted(first), sorted(second), second["writeResults"], second["commitTime"],
+            return (headers, watch_headers, changes, sorted(first), sorted(second), second["writeResults"], second["commitTime"],
                     json.loads(body)["fields"], failure)
 
 
@@ -451,7 +473,7 @@ def write_errors(binary, reference, profile):
         sub.forward({"streamToken": opening["streamToken"], "writes": [{}]})
         errors.extend(sub.poll())
         assert len(errors) == 5 and all("error" in item for item in errors)
-        return errors
+        return stream_headers(response), errors
 
 
 def check_streams(native, reference):
@@ -460,8 +482,12 @@ def check_streams(native, reference):
         if reference:
             assert errors == write_errors(reference, True, profile), profile
     with (Path(__file__).resolve().parents[2] / "verification/pict/wc_stream.tsv").open() as table:
-        for row in csv.DictReader(table, delimiter="\t"):
-            case = row["Profile"], row["CI"], row["RPC"]
+        rows = list(csv.DictReader(table, delimiter="\t"))
+        if len(rows) != 8 or len({tuple(row.values()) for row in rows}) != 8:
+            raise ValueError("Expected eight distinct WebChannel streaming cases")
+        for row in rows:
+            origin = {"absent": None, "loopback": "http://localhost:3000"}[row["Origin"]]
+            case = row["Profile"], row["CI"], row["RPC"], origin
             actual = stream_case(native, False, *case)
             if reference:
                 assert actual == stream_case(reference, True, *case), case

@@ -33,6 +33,6 @@ void proof_wc_chunk(void) {
   reply.action = nondet_bool() ? FEMU_WC_REPLY_FULL : FEMU_WC_REPLY_HOLD;
   if (nondet_bool()) reply.body = femu_slice_from_bytes((const uint8_t *)"x", 1U);
   send_part(NULL, NULL, nondet_bool(), &reply);
-  assert(!failed || closed);
+  assert(closed == failed);
   if (!closed) assert(calls == (reply.body.len ? 3U : 0U) + (reply.action == FEMU_WC_REPLY_FULL));
 }

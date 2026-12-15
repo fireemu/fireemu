@@ -188,18 +188,30 @@ for headers, candidates in fixture['i18n']:
             check((headers, path), run(DRIVER, 'i18n', request.encode(), root), path.encode())
             Path(root, path.lstrip('/')).unlink()
 
+date_pins = json.loads(Path(__file__).with_name('hosting_date_known_differences.json').read_text())
+pinned_dates = {pin['input'].encode(): pin for pin in date_pins}
+if len(pinned_dates) != len(date_pins) or any(not pin['reason'].strip() for pin in date_pins):
+    raise ValueError('Duplicate or unexplained Hosting date pin')
 for date in (b'Sun, 06 Nov 1994 08:49:37 GMT', b'Thu, 01 Jan 1970 00:00:00 GMT',
              b'Sunday, 06-Nov-94 08:49:37 GMT', b'Sun Nov  6 08:49:37 1994',
              b'Sun Nov 06 08:49:37 1994', b'Tuesday, 01-Jan-69 00:00:00 GMT',
+             b'Mon, 01 Jan 1601 00:00:00 GMT', b'Wed, 31 Dec 1969 23:59:59 GMT',
              b'Wed, 01 Jan 1969 00:00:00 GMT', b'Fri, 01 Jan 9999 00:00:00 GMT',
              b'Mon, 06 Nov 1994 08:49:37 GMT', b'Thu, 31 Feb 2000 00:00:00 GMT',
              b'Sun, 06 Nov 1994 08:49:37 GMT extra', b'invalid'):
     expected = run(ORACLE, 'date', date)
+    pin = pinned_dates.pop(date, None)
+    if pin:
+        if expected != pin['reference'].encode() or pin['native'] == pin['reference']:
+            raise ValueError(f'Stale Hosting date pin: {date}')
+        expected = pin['native'].encode()
     for language in ('C', 'fr_FR.UTF-8'):
         check((language, date), run(DRIVER, 'date', date, language), expected)
 
-if checks != 123:
-    raise ValueError(f'expected 123 original comparisons, got {checks}')
+if pinned_dates:
+    raise ValueError(f'Unused Hosting date pins: {list(pinned_dates)}')
+if checks != 127:
+    raise ValueError(f'expected 127 original comparisons, got {checks}')
 
 # Compare the exact error selected by the product parser, independently of multer.
 def form_error_cases():
@@ -229,7 +241,7 @@ for label, ct, data in form_error_cases():
     success = label[0] in ('short', 'max') and label[1] == 'complete'
     if bool(expected) == success:
         raise ValueError(f'unexpected reference result: {label}')
-    check(label, run(DRIVER, 'form-error', data, ct), expected)
+    check(label, run(DRIVER, 'form-error', data, ct), (b'ok:' if success else b'refused:') + expected)
 
 
 def ordinary_requests():
@@ -259,12 +271,12 @@ def ordinary_requests():
 for index, data in enumerate(ordinary_requests()):
     check(('ordinary', index), run(DRIVER, 'http', data), run(ORACLE, 'http', data))
 
-if checks != 123 + 25 + 3520:
+if checks != 127 + 25 + 3520:
     raise ValueError(f'incomplete comparisons: {checks}')
 llhttp_messages()
 chunk_examples()
-known_count = storage_vectors()
-if checks != 3668 + 14 + 16 + 204 + 116 + 58:
+known_count = storage_vectors() + len(date_pins)
+if checks != 3672 + 14 + 16 + 204 + 116 + 58:
     raise ValueError(f'incomplete V4 comparisons: {checks}')
 print(f'known differences: {known_count}')
 print(f'{checks} checks, {failures} failures')

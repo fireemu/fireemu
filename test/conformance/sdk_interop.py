@@ -9,6 +9,7 @@ usage: sdk_interop.py NATIVE_CLI REFERENCE_CLI [--only NAME1,NAME2]
 from __future__ import annotations
 
 import argparse
+import filecmp
 import json
 import os
 import subprocess
@@ -20,6 +21,32 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "test" / "sdk" / "runner.mjs"
 KNOWN_PATH = Path(__file__).with_name("sdk_interop_known.json")
 PROJECT = "demo-sdk-interop"
+
+# Keep this ordered inventory independent of the runner so common omissions fail.
+SCENARIOS = {
+    "firestore_webchannel_listen_long_polling": "webchannel-listen-lp",
+    "firestore_webchannel_listen_streaming": "webchannel-listen-stream",
+    "firestore_webchannel_write_and_txn": "webchannel-write",
+    "firestore_node_values_and_ordering": "grpc-admin",
+    "firestore_node_lite_rest": "rest-lite",
+    "firestore_node_transactions": "grpc-admin",
+    "firestore_node_listen": "grpc-web-node",
+    "rtdb_ws_crud_and_query": "websocket-v5",
+    "rtdb_ws_listen_and_transaction": "websocket-v5",
+    "rtdb_ws_ondisconnect": "websocket-v5",
+    "rtdb_long_polling_browser": "rtdb-long-polling",
+    "rtdb_sse_browser": "rtdb-sse",
+    "rtdb_admin_sdk": "websocket-admin",
+    "auth_client_signup_signin_errors": "http-auth-client",
+    "auth_client_token_refresh_and_profile": "http-auth-client",
+    "auth_admin_lifecycle_and_verify": "http-auth-admin",
+    "storage_client_and_admin": "http-storage",
+}
+FIXTURE_CHECKS = {
+    "firestore_node_values_and_ordering": 2,
+    "auth_client_signup_signin_errors": 6,
+    "storage_client_and_admin": 3,
+}
 
 FIRESTORE_RULES = """rules_version = '2';
 service cloud.firestore {
@@ -145,15 +172,15 @@ def fixture_step_value(fixture_path: Path, step_id: str):
 
 def check_official_fixtures(native_by_name: dict[str, dict], conformance_dir: Path) -> tuple[int, list[str]]:
     fixtures_dir = conformance_dir / "fixtures"
-    if not fixtures_dir.is_dir():
-        return 0, []
     checks = 0
     errors = []
 
     # 1. Firestore type ordering & value round-trip vs official emulator fixture
     if "firestore_node_values_and_ordering" in native_by_name and native_by_name["firestore_node_values_and_ordering"]["ok"]:
         fs_fix = fixtures_dir / "firestore" / "values-and-ordering.json"
-        if fs_fix.is_file():
+        if not fs_fix.is_file():
+            errors.append(f"missing official fixture: {fs_fix}")
+        else:
             expected_order = fixture_step_value(fs_fix, "type-ordering")
             actual_order = native_by_name["firestore_node_values_and_ordering"]["result"]["typeOrdering"]
             checks += 1
@@ -169,7 +196,9 @@ def check_official_fixtures(native_by_name: dict[str, dict], conformance_dir: Pa
     # 2. Auth sign-up / sign-in error codes & JWT shape vs official emulator fixture
     if "auth_client_signup_signin_errors" in native_by_name and native_by_name["auth_client_signup_signin_errors"]["ok"]:
         auth_fix = fixtures_dir / "auth" / "sign-up-and-sign-in-errors.json"
-        if auth_fix.is_file():
+        if not auth_fix.is_file():
+            errors.append(f"missing official fixture: {auth_fix}")
+        else:
             res = native_by_name["auth_client_signup_signin_errors"]["result"]
             mapping = [
                 ("dupCode", "sign-up-with-an-email-already-in-use"),
@@ -202,7 +231,9 @@ def check_official_fixtures(native_by_name: dict[str, dict], conformance_dir: Pa
     # 3. Storage client protocol & Rules denials vs official emulator fixture
     if "storage_client_and_admin" in native_by_name and native_by_name["storage_client_and_admin"]["ok"]:
         st_fix = fixtures_dir / "storage" / "client-protocol-and-rules.json"
-        if st_fix.is_file():
+        if not st_fix.is_file():
+            errors.append(f"missing official fixture: {st_fix}")
+        else:
             client = native_by_name["storage_client_and_admin"]["result"]["client"]
             st_checks = [
                 ("deniedWriteCode", "upload-into-a-rules-closed-path-is-denied"),
@@ -215,6 +246,9 @@ def check_official_fixtures(native_by_name: dict[str, dict], conformance_dir: Pa
                 if client[field] != want_code:
                     errors.append(f"official fixture storage/client-protocol-and-rules#{step_id}: got {client[field]!r}, want {want_code!r}")
 
+    expected = sum(FIXTURE_CHECKS.get(name, 0) for name in native_by_name)
+    if checks != expected:
+        errors.append(f"ran {checks} official-fixture checks, expected {expected}")
     return checks, errors
 
 
@@ -225,7 +259,18 @@ def main() -> int:
     ap.add_argument("--only", help="Comma-separated scenario names to run")
     args = ap.parse_args()
 
-    ref_repo = Path(os.environ.get("FEMU_REFERENCE_REPO", "/Users/tk/work/firebase-emulator"))
+    if os.path.samefile(args.native_cli, args.reference_cli) or filecmp.cmp(args.native_cli, args.reference_cli, shallow=False):
+        ap.error("the reference executable must be independent of the native CLI")
+
+    selected = set(args.only.split(",")) if args.only is not None else set(SCENARIOS)
+    unknown = selected.difference(SCENARIOS)
+    if unknown:
+        ap.error(f"unknown SDK scenarios: {sorted(unknown)}")
+    expected = [(name, transport) for name, transport in SCENARIOS.items() if name in selected]
+
+    if not os.environ.get("FEMU_REFERENCE_REPO"):
+        ap.error("set FEMU_REFERENCE_REPO to the reference source directory")
+    ref_repo = Path(os.environ["FEMU_REFERENCE_REPO"])
     conformance_dir = ref_repo / "conformance"
     if not (conformance_dir / "node_modules" / "firebase").is_dir():
         sys.exit(f"Missing firebase SDK in {conformance_dir / 'node_modules'}")
@@ -233,13 +278,14 @@ def main() -> int:
     native = run_side(args.native_cli, conformance_dir, args.only)
     ref = run_side(args.reference_cli, conformance_dir, args.only)
 
-    if [r["name"] for r in native] != [r["name"] for r in ref]:
-        sys.exit("native and reference runs listed different scenarios")
+    for side, rows in (("native", native), ("reference", ref)):
+        actual = [(row["name"], row["transport"]) for row in rows]
+        if actual != expected:
+            sys.exit(f"{side} SDK scenario inventory mismatch: got {actual}, expected {expected}")
 
     known = json.loads(KNOWN_PATH.read_text(encoding="utf-8"))
     if args.only:
-        only_set = set(args.only.split(","))
-        known = {k: v for k, v in known.items() if k in only_set}
+        known = {k: v for k, v in known.items() if k in selected}
 
     failures = 0
     pinned_count = 0

@@ -195,7 +195,7 @@ build/femu_cli: $(CLI_OBJS)
 # External conformance drivers (test/conformance/<name>_driver.c) link the production library objects unchanged.
 CONFORMANCE_LIB_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS))
 .PRECIOUS: $(OBJ_ROOT)/cli/test/conformance/%_driver.o
--include $(patsubst %.c,$(OBJ_ROOT)/cli/%.d,$(wildcard test/conformance/*_driver.c))
+-include $(patsubst %.c,$(OBJ_ROOT)/cli/%.d,$(wildcard test/conformance/*_driver.c)) $(OBJ_ROOT)/cli/test/conformance/http_related.d
 build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFORMANCE_LIB_OBJS)
 	@mkdir -p build/conformance
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
@@ -482,8 +482,13 @@ diff-test-firestore-rest-h2c: build/femu_cli
 
 # Use the same Rust checkout for the executable, fixtures and Functions SDK.
 # Interleave CLI checks between bursts of short-lived loopback connections so local ports can be reused.
-.PHONY: public-rest-ready public-rest-core public-rest-functions
-diff-test-public-rest: public-rest-core public-rest-functions
+.PHONY: public-rest-ready public-rest-core public-rest-functions public-rest-dotenv
+diff-test-public-rest: public-rest-dotenv public-rest-core public-rest-functions
+
+PORTCTL ?= $(HOME)/.agents/skills/port-registry/scripts/portctl.py
+public-rest-dotenv: public-rest-ready
+	pict-check verification/pict/functions-dotenv-unquoted-space.pict verification/pict/functions-dotenv-unquoted-space.seed.tsv verification/pict/functions-dotenv-unquoted-space.tsv
+	python3 -B test/differential/functions_dotenv_unquoted_space.py --native build/femu_cli --reference "$(PUBLIC_REST_REFERENCE)" --node-modules "$(FEMU_REFERENCE_REPO)/conformance/node_modules" --portctl "$(PORTCTL)"
 
 PUBLIC_REST_REFERENCE = $(or $(FEMU_FIREEMU_REFERENCE),$(FEMU_REFERENCE_REPO)/target/debug/fireemu)
 

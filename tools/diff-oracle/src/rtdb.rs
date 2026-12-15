@@ -2794,7 +2794,13 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
     }
     let fresh: Vec<usize> = (0..jobs.len()).filter(|&i| !known[i]).collect();
     eprintln!("[diff-oracle] rtdb regex: {} literals, {} of them not yet answered by the reference", jobs.len(), fresh.len());
-    for (&i, reply) in fresh.iter().zip(regex_ask_workers(&jobs, &fresh, 6, 4 << 20, 20, &sink, false)) {
+    let workers = std::env::var("FEMU_RTDB_RULES_JOBS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(6)
+        .min(6);
+    for (&i, reply) in fresh.iter().zip(regex_ask_workers(&jobs, &fresh, workers, 4 << 20, 20, &sink, false)) {
         replies[i] = reply;
     }
     let stopped: Vec<usize> = fresh.iter().copied().filter(|&i| replies[i].is_none()).collect();

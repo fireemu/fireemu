@@ -1,3 +1,4 @@
 Profile: emulator, strict
 CI: 0, 1
 RPC: Listen, Write
+Origin: absent, loopback
