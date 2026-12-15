@@ -390,6 +390,61 @@ static bool femu_host_guard_admits_ex(bool is_http2,
   return femu_host_policy_admits_name(&fallback, lower, lower_len);
 }
 
+static bool host_hexdig(uint8_t c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* RFC 3986 section 2.3 unreserved and section 2.2 sub-delims. */
+static bool host_reg_char(uint8_t c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' ||
+         c == '_' || c == '~' || c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')' || c == '*' ||
+         c == '+' || c == ',' || c == ';' || c == '=';
+}
+
+bool femu_http1_host_syntax_ok(femu_slice_t value) {
+  const uint8_t *p = value.ptr;
+  size_t n = value.len;
+  if (n > 0U && p == NULL) return false;
+  size_t pos = 0U;
+  if (n > 0U && p[0] == (uint8_t)'[') {
+    /* IP-literal = "[" ( IPv6address / IPvFuture ) "]" */
+    const uint8_t *ket = (const uint8_t *)memchr(p + 1, ']', n - 1U);
+    if (ket == NULL) return false;
+    size_t len = (size_t)(ket - (p + 1));
+    const uint8_t *lit = p + 1;
+    if (!is_strict_ipv6(lit, len)) {
+      /* IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" ) */
+      size_t k = 1U;
+      if (len < 4U || (lit[0] != (uint8_t)'v' && lit[0] != (uint8_t)'V')) return false;
+      while (k < len && host_hexdig(lit[k])) k++;
+      if (k == 1U || k >= len - 1U || lit[k] != (uint8_t)'.') return false;
+      for (k++; k < len; k++) {
+        if (!host_reg_char(lit[k]) && lit[k] != (uint8_t)':') return false;
+      }
+    }
+    pos = len + 2U;
+  } else {
+    /* IPv4address and reg-name = *( unreserved / pct-encoded / sub-delims ); IPv4address is a reg-name too. */
+    while (pos < n && p[pos] != (uint8_t)':') {
+      if (p[pos] == (uint8_t)'%') {
+        if (n - pos < 3U || !host_hexdig(p[pos + 1U]) || !host_hexdig(p[pos + 2U])) return false;
+        pos += 3U;
+      } else if (host_reg_char(p[pos])) {
+        pos += 1U;
+      } else {
+        return false;
+      }
+    }
+  }
+  if (pos == n) return true;
+  if (p[pos] != (uint8_t)':') return false;
+  /* port = *DIGIT; its range is the policy's concern. */
+  for (pos++; pos < n; pos++) {
+    if (p[pos] < (uint8_t)'0' || p[pos] > (uint8_t)'9') return false;
+  }
+  return true;
+}
+
 bool femu_host_guard_admits(bool is_http2,
                             const femu_slice_t *host_headers,
                             size_t host_count,
@@ -807,6 +862,11 @@ size_t femu_http1_dechunk(femu_slice_t raw, uint8_t *dst) {
 }
 
 uint16_t femu_http1_parse_error_status(femu_wire_err_t error, femu_slice_t input, const char **reason) {
+  if (error == FEMU_WIRE_ERR_OOM) {
+    /* The server could not allocate what the request needs (an origin-form): not the client's fault. */
+    *reason = "Internal Server Error";
+    return 500U;
+  }
   if (error == FEMU_WIRE_ERR_UNSUPPORTED_CODING) {
     *reason = "Not Implemented";
     return 501U;
@@ -836,13 +896,14 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
                                                 bool allow_single_label_host,
                                                 const femu_host_policy_t *host_policy,
                                                 bool accept_chunked,
+                                                femu_http1_origin_t *origin,
                                                 femu_http1_req_t *out_req);
 
 femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
                                          size_t max_body_bytes,
                                          bool allow_single_label_host,
                                          femu_http1_req_t *out_req) {
-  return http1_parse_request_impl(buf, max_body_bytes, allow_single_label_host, NULL, false, out_req);
+  return http1_parse_request_impl(buf, max_body_bytes, allow_single_label_host, NULL, false, NULL, out_req);
 }
 
 femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
@@ -850,15 +911,16 @@ femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
                                             bool allow_single_label_host,
                                             bool accept_chunked,
                                             femu_http1_req_t *out_req) {
-  return http1_parse_request_impl(buf, max_body_bytes, allow_single_label_host, NULL, accept_chunked, out_req);
+  return http1_parse_request_impl(buf, max_body_bytes, allow_single_label_host, NULL, accept_chunked, NULL, out_req);
 }
 
 femu_wire_err_t femu_http1_parse_request_with_policy(femu_slice_t buf,
                                                      size_t max_body_bytes,
                                                      const femu_host_policy_t *host_policy,
                                                      bool accept_chunked,
+                                                     femu_http1_origin_t *origin,
                                                      femu_http1_req_t *out_req) {
-  return http1_parse_request_impl(buf, max_body_bytes, false, host_policy, accept_chunked, out_req);
+  return http1_parse_request_impl(buf, max_body_bytes, false, host_policy, accept_chunked, origin, out_req);
 }
 
 static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
@@ -866,11 +928,13 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
                                                 bool allow_single_label_host,
                                                 const femu_host_policy_t *host_policy,
                                                 bool accept_chunked,
+                                                femu_http1_origin_t *origin,
                                                 femu_http1_req_t *out_req) {
   if (out_req == NULL || (buf.len > 0U && buf.ptr == NULL)) {
     return FEMU_WIRE_ERR_INVALID_INPUT;
   }
-  memset(out_req, 0, offsetof(femu_http1_req_t, origin_storage));
+  memset(out_req, 0, sizeof(*out_req));
+  if (origin != NULL) origin->needed = 0U;
 
   /* RFC 9112 section 2.2: empty lines before the request line are ignored. */
   size_t start = 0U;
@@ -938,11 +1002,23 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
     if (!http1_absolute_form(target_start, target_len, &target_authority, &target)) {
       return FEMU_WIRE_ERR_BAD_REQUEST;
     }
+    /* The authority names the host as a Host value does, so a malformed one gets 400 like a malformed Host, and only a
+     * well-formed one reaches the Host policy below. An http or https URI with an empty host is invalid (RFC 9110
+     * section 4.2.1). */
+    if (target_authority.len == 0U || target_authority.ptr[0] == (uint8_t)':' ||
+        !femu_http1_host_syntax_ok(target_authority)) {
+      return FEMU_WIRE_ERR_BAD_REQUEST;
+    }
     if (target.ptr[0] == (uint8_t)'?') {
-      /* The complete request line fits in the head, including the longer scheme prefix. */
-      out_req->origin_storage[0] = (uint8_t)'/';
-      memcpy(out_req->origin_storage + 1U, target.ptr, target.len);
-      target = femu_slice_from_bytes(out_req->origin_storage, target.len + 1U);
+      /* `/` and the query are not contiguous in the input, so the origin-form is built in the caller's bytes. The
+       * request line fits in the head with the longer scheme prefix, so this never exceeds the head limit. */
+      size_t needed = target.len + 1U;
+      if (origin == NULL) return FEMU_WIRE_ERR_OOM;
+      origin->needed = needed;
+      if (origin->bytes == NULL || origin->cap < needed) return FEMU_WIRE_ERR_OOM;
+      origin->bytes[0] = (uint8_t)'/';
+      memcpy(origin->bytes + 1U, target.ptr, target.len);
+      target = femu_slice_from_bytes(origin->bytes, needed);
     }
     absolute_form = true;
   }
@@ -1065,6 +1141,11 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   /* RFC 9112 section 3.2: an HTTP/1.1 request without `Host`, and any request with more than one `Host` field line,
    * gets 400. HTTP/1.0 may omit it. */
   if ((out_req->http_minor == 1U && host_count == 0U) || host_count > 1U) {
+    return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+  /* The same section requires 400 for an invalid Host value. Only a well-formed one reaches the Host policy, whose
+   * refusal is 403. */
+  if (host_count == 1U && !femu_http1_host_syntax_ok(hosts[0])) {
     return FEMU_WIRE_ERR_BAD_REQUEST;
   }
   if (!femu_host_guard_admits_ex(false, hosts, host_count, allow_single_label_host, host_policy)) {

@@ -45,8 +45,10 @@ static void put_json_bytes(femu_slice_t s) {
 
 static void parse_one(const uint8_t *p, size_t n, const femu_host_policy_t *policy) {
   static femu_http1_req_t req;
+  static uint8_t origin_bytes[FEMU_HTTP1_MAX_HEADER_BYTES];
+  femu_http1_origin_t origin = {origin_bytes, sizeof(origin_bytes), 0U};
   femu_wire_err_t rc = femu_http1_parse_request_with_policy(femu_slice_from_bytes(p, n), DRIVER_MAX_BODY, policy,
-                                                            true, &req);
+                                                            true, &origin, &req);
   const char *verdict = rc == FEMU_WIRE_OK ? "accept"
                         : rc == FEMU_WIRE_NEED_MORE ? "incomplete"
                         : rc == FEMU_WIRE_ERR_HOST_FORBIDDEN ? "host"
@@ -54,7 +56,13 @@ static void parse_one(const uint8_t *p, size_t n, const femu_host_policy_t *poli
   const char *reason = NULL;
   printf("{\"verdict\":\"%s\",\"error\":\"%s\"", verdict, error_name(rc));
   if (rc != FEMU_WIRE_OK && rc != FEMU_WIRE_NEED_MORE) {
-    printf(",\"status\":%u", (unsigned)femu_http1_parse_error_status(rc, femu_slice_from_bytes(p, n), &reason));
+    /* The status the Storage listener answers (`drain_http1_requests` in femu_server.c): the Host guard's 403 and the
+     * body limit's 413 are answered there, every other refusal by `femu_http1_parse_error_status`. */
+    unsigned status = rc == FEMU_WIRE_ERR_HOST_FORBIDDEN      ? 403U
+                      : rc == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE ? 413U
+                                                              : (unsigned)femu_http1_parse_error_status(
+                                                                    rc, femu_slice_from_bytes(p, n), &reason);
+    printf(",\"status\":%u", status);
   }
   if (rc == FEMU_WIRE_OK) {
     printf(",\"method\":");

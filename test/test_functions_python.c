@@ -19,6 +19,21 @@ static void fixture_file(const char *path, const char *text) {
   assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
 }
 
+/* Run the probe until the script itself started (it leaves `done`): a launch that never reached the script, which
+ * load can cause right after the script was rewritten, is retried; a probe that ran is never retried. */
+static void probe_until_launched(const char *root, const char *runtime, const char *done, femu_python_env_t *env,
+                                 char *error, size_t cap) {
+  struct timespec start, now;
+  assert(!clock_gettime(CLOCK_MONOTONIC, &start));
+  while (true) {
+    assert(!femu_python_preflight(root, runtime, env, error, cap));
+    if (access(done, F_OK) == 0) break;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &now) && now.tv_sec - start.tv_sec < 30);
+    nanosleep(&(struct timespec){.tv_sec = 0, .tv_nsec = 10000000L}, NULL);
+  }
+  assert(!unlink(done));
+}
+
 void test_functions_python(void) {
   char tmp[PATH_MAX], root[PATH_MAX], package[PATH_MAX], requirements[PATH_MAX];
   const char *base = getenv("TMPDIR");
@@ -119,16 +134,7 @@ void test_functions_python(void) {
   char done[PATH_MAX];
   snprintf(done, sizeof done, "%s/probe.done", root);
   for (int declared = 1; declared >= 0; --declared) {
-    struct timespec start, now;
-    assert(!clock_gettime(CLOCK_MONOTONIC, &start));
-    /* Retry only an incomplete launch. Never retry a completed probe with the wrong diagnostic. */
-    while (true) {
-      assert(!femu_python_preflight(root, declared ? "python312" : NULL, &env, error, sizeof error));
-      if (access(done, F_OK) == 0) break;
-      assert(!clock_gettime(CLOCK_MONOTONIC, &now) && now.tv_sec - start.tv_sec < 30);
-      nanosleep(&(struct timespec){.tv_sec = 0, .tv_nsec = 10000000L}, NULL);
-    }
-    assert(!unlink(done));
+    probe_until_launched(root, declared ? "python312" : NULL, done, &env, error, sizeof error);
     assert(strstr(error, declared ? "runs Python 3.11" : "requirements.txt'? (missing)"));
   }
   fixture_file(script, "#!/bin/sh\n[ \"$1 $2 $3\" = '-I -B -c' ] && [ -d \"$CLOUDSDK_CONFIG\" ] || exit 1\nprintf '3.12\\n1.0\\n2.0\\n'\n");
@@ -138,9 +144,20 @@ void test_functions_python(void) {
   femu_python_argv(&env, "runner.py", root, argv);
   assert(!strcmp(argv[0], link) && !strcmp(argv[1], "runner.py") && !strcmp(argv[2], "--source"));
   assert(argv[3] == root && !strcmp(argv[4], "--codebase") && !strcmp(argv[5], "default") && !argv[6]);
-  fixture_file(script, "#!/bin/sh\nprintf '3.12\\n1.0\\n'\nexec yes output\n");
-  assert(!femu_python_preflight(root, "python312", &env, error, sizeof error));
-  fixture_file(script, "#!/bin/sh\nprintf '3.12\\n1.0\\n'\nexec yes diagnostic >&2\n");
-  assert(!femu_python_preflight(root, "python312", &env, error, sizeof error));
+  /* Output past the 64 KiB capture limit stops the interpreter (SIGXFSZ), which reads as a failed SDK probe: on
+   * standard output with no detail, on standard error with the last line kept (cut wherever the limit fell). */
+  char expected[PATH_MAX + 160];
+  snprintf(expected, sizeof expected,
+           "Failed to find location of Firebase Functions SDK. Did you forget to run '. \"%s/venv/bin/activate\" && "
+           "python3.12 -m pip install -r requirements.txt'?",
+           root);
+  fixture_file(script, "#!/bin/sh\nprintf '3.12\\n1.0\\n'\n: > probe.done\nexec yes output\n");
+  probe_until_launched(root, "python312", done, &env, error, sizeof error);
+  assert(!strcmp(error, expected));
+  fixture_file(script, "#!/bin/sh\nprintf '3.12\\n1.0\\n'\n: > probe.done\nexec yes diagnostic >&2\n");
+  probe_until_launched(root, "python312", done, &env, error, sizeof error);
+  size_t prefix = strlen(expected), total = strlen(error);
+  assert(!strncmp(error, expected, prefix) && !strncmp(error + prefix, " (d", 3) && error[total - 1] == ')');
+  assert(!strncmp(error + prefix + 2, "diagnostic", total - prefix - 3));
   assert(!unlink(script) && !unlink(link) && !rmdir(bin) && !rmdir(env.venv) && !rmdir(root));
 }

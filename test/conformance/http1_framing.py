@@ -15,7 +15,10 @@ Where it and the Rust stack or llhttp still differ, the difference must be pinne
 http_sig_known_differences.json under the RFC rule that permits or requires it.
 """
 import hashlib
+import itertools
+import ipaddress
 import json
+import os
 import random
 import re
 import struct
@@ -66,12 +69,23 @@ def pct_ok(s, allowed):
     return True
 
 
+def ipv6_ok(text):
+    """RFC 3986 section 3.2.2 IPv6address, by Python's own parser (no zone, no leading zero in a dec-octet)."""
+    if not re.fullmatch(rb'[0-9A-Fa-f:.]+', text):
+        return False
+    try:
+        ipaddress.IPv6Address(text.decode('ascii'))
+    except ValueError:
+        return False
+    return True
+
+
 def host_ok(value):
     """RFC 9110 section 7.2: uri-host [ ":" port ]."""
     if value.startswith(b'['):
         end = value.find(b']')
-        if end < 0 or not re.fullmatch(rb'[0-9A-Fa-f:.]+|v[0-9A-Fa-f]+\.[!$&\'()*+,;=:A-Za-z0-9._~-]+',
-                                       value[1:end]):
+        if end < 0 or not (ipv6_ok(value[1:end]) or
+                           re.fullmatch(rb'[vV][0-9A-Fa-f]+\.[!$&\'()*+,;=:A-Za-z0-9._~-]+', value[1:end])):
             return False
         rest = value[end + 1:]
     else:
@@ -80,6 +94,14 @@ def host_ok(value):
         if not pct_ok(name, UNRESERVED | SUB_DELIMS):
             return False
     return rest == b'' or (rest[0] == 0x3A and all(c in DIGIT for c in rest[1:]))
+
+
+def authority_ok(value):
+    """The authority of an http or https URI: uri-host [ ":" port ] with a non-empty host (RFC 9110 section 4.2.1: a
+    recipient MUST reject an empty host identifier as invalid). Userinfo is judged on its own."""
+    if not host_ok(value):
+        return False
+    return bool(value[:value.find(b']') + 1] if value.startswith(b'[') else value.split(b':', 1)[0])
 
 
 def quoted_end(s, i):
@@ -186,6 +208,8 @@ class Rfc9112:
         self.lenient = False
         self.framing = None
         self.section = None  # Where the field section being read (head or trailers) starts.
+        self.persist = set()  # Whether the connection may persist after an accepted message (section 9.3).
+        self.unmodeled = None  # The rule the model leaves open (Unmodeled), if any.
         try:
             self.framing = self.parse()
             self.allowed = {'accept'}
@@ -206,12 +230,44 @@ class Rfc9112:
                 self.allowed.add('incomplete')
             self.lenient = False
         except Unmodeled as rule:
+            self.unmodeled = str(rule)
             self.rules.append(str(rule))
             if self.head_open():
                 self.rules.append('head-open')
             self.allowed = {'accept', 'refuse', 'incomplete'}
         if self.lenient:
             self.allowed.add('refuse')
+
+    # The statuses the RFCs name for refusing on a rule; any other rule that permits refusal is answered 400.
+    # RFC 9112 section 6.1 (501 for an unknown transfer coding), RFC 6585 section 5 (431), RFC 9110 sections 15.5.14
+    # (413 for a body past the limit; a length past what the recipient can represent at all, 2**64 - 1 here, may also be
+    # a 400, RFC 9110 section 8.6 and RFC 9112 section 7.1),
+    # 15.5.15 (414), 15.6.6 (505 for the major version) and 9.3.6 (CONNECT: 405 or 501 from a non-proxy).
+    STATUS = {'te-unknown-coding': {501}, 'limit-head': {414, 431}, 'limit-fields': {431}, 'limit-body': {413},
+              'length-overflow': {400, 413},
+              'version-major': {400, 505}, 'version-minor': {400, 505}, 'authority-form': {400, 405, 501}}
+    # Rules that record where the input stands, not a reason to refuse it.
+    STATE_RULES = {'head-open', 'section-open', 'line-open', 'absolute-form', 'list-empty-element'}
+
+    def head_acceptable(self):
+        """Whether the RFC lets a server take the head alone, whatever follows it: a refusal by the Host policy then
+        answers before any of the body is judged. A head the model leaves open (Unmodeled) is not acceptable: the RFC
+        lets the server refuse it on its own rule, and a Host policy 403 must not stand in for that rule's status. The
+        body limit is the exception, since it is judged on the body the head announces."""
+        end = re.search(rb'\r?\n\r?\n', self.b.lstrip(b'\r\n'))
+        if end is None:
+            return False
+        offset = len(self.b) - len(self.b.lstrip(b'\r\n'))
+        head = Rfc9112(self.b[:offset + end.end()])
+        return bool(head.allowed & {'accept', 'incomplete'}) and head.unmodeled in (None, 'limit-body')
+
+    def statuses(self):
+        """The statuses a refusal of this input may carry: the union over the rules that permit or require it."""
+        out = set()
+        for rule in self.rules:
+            if rule not in self.STATE_RULES:
+                out |= self.STATUS.get(rule, {400})
+        return out
 
     def may(self, rule):
         """A rule that permits refusal; the model goes on as a lenient recipient would."""
@@ -301,7 +357,7 @@ class Rfc9112:
                 # RFC 9110 section 4.2.4: a recipient SHOULD treat userinfo as an error.
                 raise Unmodeled('absolute-form-userinfo')
             path, query = m.group(3), (m.group(4) or b'')
-            if (not host_ok(m.group(2)) or not m.group(2) or not pct_ok(path, PCHAR | {0x2F})
+            if (not authority_ok(m.group(2)) or not pct_ok(path, PCHAR | {0x2F})
                     or not pct_ok(query[1:], PCHAR | {0x2F, 0x3F})):
                 raise Unmodeled('target-chars')
             return (path or b'/') + query
@@ -397,6 +453,8 @@ class Rfc9112:
                 self.may('cl-duplicate')
             elif len(values) > 1:
                 self.may('cl-list')
+            if values[0] > (1 << 64) - 1:
+                raise Unmodeled('length-overflow')
             if values[0] > MAX_BODY:
                 raise Unmodeled('limit-body')
             if len(b) - pos < values[0]:
@@ -405,6 +463,11 @@ class Rfc9112:
             pos += values[0]
         else:
             body = b''
+        # Section 9.3: HTTP/1.1 persists unless `close` is a connection option; HTTP/1.0 persists only when the client
+        # sent `keep-alive` and the server chooses to honor it.
+        options = {t.strip(OWS).lower() for v in named(b'connection') for t in v.split(b',')}
+        self.persist = ({False} if b'close' in options else {True} if minor == 1
+                        else {True, False} if b'keep-alive' in options else {False})
         return dict(method=method, target=target, minor=minor, fields=fields, body=body, consumed=pos)
 
     def chunked(self, pos):
@@ -422,6 +485,8 @@ class Rfc9112:
             size = int(m.group(), 16)
             if size == 0:
                 break
+            if size > (1 << 64) - 1:
+                raise Unmodeled('length-overflow')
             if len(body) + size > MAX_BODY:
                 raise Unmodeled('limit-body')
             if len(b) - pos < size:
@@ -615,6 +680,29 @@ def named_cases():
     c['host-port'] = request(host=b'Host: localhost:8080\r\n')
     c['host-bad-port'] = request(host=b'Host: localhost:80a\r\n')
     c['host-space'] = request(host=b'Host: local host\r\n')
+    # The boundary between a malformed Host value (400) and a well-formed one the Host policy judges (RFC 9112 section
+    # 3.2, RFC 3986 section 3.2.2): each pair differs in one byte or one group.
+    for name, value in {
+        'host-ipv6-seven': b'[1:2:3:4:5:6:7::]', 'host-ipv6-eight': b'[1::2:3:4:5:6:7:8]',
+        'host-ipv4-mapped': b'[::ffff:127.0.0.1]', 'host-ipv4-mapped-zero': b'[::ffff:127.0.0.01]',
+        'host-ipvfuture': b'[v1.x:y]', 'host-ipvfuture-no-version': b'[v.x]', 'host-ipv6-hex': b'[::g]',
+        'host-ipv6-open': b'[::1', 'host-ipv6-trailing': b'[::1]x', 'host-ipv6-port': b'[::1]:80',
+        'host-ipv6-bad-port': b'[::1]:8a', 'host-port-empty': b'localhost:', 'host-port-range': b'localhost:99999',
+        'host-two-ports': b'localhost:80:1', 'host-pct': b'local%20host', 'host-pct-short': b'local%2',
+        'host-pct-bad': b'local%2g', 'host-sub-delims': b"a_b~c!$&'()*+,;=", 'host-dquote': b'a"b',
+        'host-slash': b'a/b', 'host-userinfo': b'user@localhost', 'host-utf8': 'b\u00fccher.de'.encode(),
+        'host-a-label': b'xn--bcher-kva.de',
+    }.items():
+        c[name] = request(host=b'Host: ' + value + b'\r\n')
+    # The same boundary for the authority of an absolute-form target, which must also be non-empty for http(s).
+    for name, target in {
+        'absolute-disallowed': b'http://example.com/', 'absolute-bad-port': b'http://localhost:80a/',
+        'absolute-empty-port': b'http://localhost:/', 'absolute-open-bracket': b'http://[::1/',
+        'absolute-ipv6': b'http://[::1]:80/', 'absolute-ipvfuture': b'http://[v1.x]/',
+        'absolute-pct-bad': b'http://local%2g/', 'absolute-empty-authority': b'http:///',
+        'absolute-empty-authority-query': b'https://?x', 'absolute-port-only': b'http://:80/',
+    }.items():
+        c[name] = request(line=b'GET ' + target + b' HTTP/1.1')
     # Request line, section 3.
     for name, line in {
         'line-double-space': b'GET  / HTTP/1.1', 'line-tab': b'GET\t/ HTTP/1.1', 'line-trailing-space': b'GET / HTTP/1.1 ',
@@ -864,8 +952,26 @@ def mutation_cases(count, seed=20261215):
 
 # --- Comparison ---
 
+DEFAULT_MUTANTS = 6000
+# Every Host value of up to four bytes over these, a 400 from the product exactly when the value is not
+# uri-host [":" port] (RFC 9112 section 3.2); the space is field OWS at either end and invalid inside.
+HOST_ALPHABET = [b'[', b']', b':', b'.', b'%', b'1', b'a', b'v', b'g', b' ', b'@', b'_']
+# Boundary checks of the default run: every accepted message after which the connection persists is followed by a
+# second request, so a change in how many messages persist, or in which ones, shows here.
+BOUNDARY_CHECKS = {'fixed': 121, 'mutant': 1518}
+
+
+def rust_status(r):
+    """The status fireemu's Rust stack answers a refusal with, or None when hyper refused without answering one (a body
+    that failed to decode after the head reached the service)."""
+    if 'host' in r and not r['host']:
+        return 403  # host_guard.rs answers 403 before any body is read.
+    return r.get('status')
+
+
 def main(argv):
-    mutants = int(argv[1]) if len(argv) > 1 else 6000
+    mutants = int(argv[1]) if len(argv) > 1 else DEFAULT_MUTANTS
+    exact = mutants == DEFAULT_MUTANTS
     corpus, skipped = llhttp_cases()
     named = named_cases()
     pict = pict_cases()
@@ -876,29 +982,27 @@ def main(argv):
     known = [k for k in json.loads(KNOWN.read_text()) if 'http1' in k]
     if any(not k['reason'].strip() for k in known):
         raise ValueError('a pinned HTTP/1 difference has no reason')
-    used = Counter()
+    matched = [set() for _ in known]
     unexplained = []
     sentinel_runs = []
+    boundary = Counter()
     rust_off_rfc = Counter()
 
     def explain(case, model, judge, c_verdict, other, extra_rules=()):
         for rule in model.rules + list(extra_rules) + [case['name']]:
             for index, k in enumerate(known):
                 if k['http1'] == rule and k['c'] == c_verdict and k.get(judge) == other:
-                    used[index] += 1
+                    matched[index].add(case['name'])
                     return True
         return False
+
+    def statuses(values):
+        return ' '.join(str(v) for v in sorted(values))
 
     for case, c, rust in zip(cases, c_results, rust_results):
         model = Rfc9112(case['data'])
         case['model'] = model
         cv = c['verdict']
-        expected_status = {'host-missing': 400, 'host-twice': 400, 'host-twice-http10': 400, 'host-case': 400,
-                           'open-fragment': 400, 'absolute-fragment': 400, 'query-fragment': 400, 'target-fragment': 400,
-                           'te-custom': 501, 'te-two-lines': 501, 'te-two-chunked-lines': 400,
-                           'te-cl': 400, 'te-two-lines-chunked-first': 400}.get(case['name'].removeprefix('named:'))
-        if expected_status and c.get('status') != expected_status:
-            unexplained.append((case['name'], 'status', c, expected_status))
         policy = ['host-policy'] if cv == 'host' else []
         # 1. The product inside the RFC. A Host policy refusal stands for any refusal of an acceptable request.
         allowed = model.allowed | ({'host'} if not model.head_open() else set())
@@ -907,6 +1011,16 @@ def main(argv):
         elif cv == 'accept' and model.framing is not None and 'accept' in model.allowed:
             if not same_framing(c_framing(c), model.framing):
                 unexplained.append((case['name'], 'rfc-framing', c, model.framing))
+            if c['keep_alive'] not in model.persist:
+                unexplained.append((case['name'], 'rfc-keep-alive', c['keep_alive'], sorted(model.persist)))
+        # 1b. Which refusal: the status, input by input. A Host policy refusal of a request the RFC lets the server take
+        # is the product's own 403; any other refusal carries a status the RFC names for one of the rules it breaks.
+        if cv in ('refuse', 'host'):
+            want = {403} if cv == 'host' and model.head_acceptable() else model.statuses()
+            if c.get('status') not in want and not explain(case, model, 'rfc-status', str(c.get('status')),
+                                                          statuses(want), policy):
+                unexplained.append((case['name'], 'rfc-status', c.get('status'), sorted(want), model.rules,
+                                    case['data'][:200]))
         # 2. The product against fireemu's Rust stack.
         rv = rust_verdict(rust)
         if rv not in allowed and not (rv == 'refuse' and 'head-open' in model.rules):
@@ -914,14 +1028,22 @@ def main(argv):
         if refusal(cv) != refusal(rv):
             if not explain(case, model, 'rust', refusal(cv), refusal(rv), policy):
                 unexplained.append((case['name'], 'rust', cv, rv, model.rules, case['data'][:200]))
+        elif refusal(cv) == 'refuse':
+            # Both refuse: with the same status, a Host policy 403 told apart from a syntax 400 or a 501.
+            rs = rust_status(rust)
+            if rs is not None and rs != c.get('status') and not explain(case, model, 'rust-status',
+                                                                        str(c.get('status')), str(rs), policy):
+                unexplained.append((case['name'], 'rust-status', c.get('status'), rs, model.rules, case['data'][:200]))
         elif cv == 'accept':
             if not same_framing(c_framing(c), rust_framing(rust), consumed=False):
                 if not explain(case, model, 'rust', cv, 'framing'):
                     unexplained.append((case['name'], 'rust-framing', c, rust))
-            # Where the message ends: cut at the product's end and followed by another request, hyper must serve
-            # that request next.
-            if c['keep_alive']:
-                sentinel_runs.append(case['data'][:c['consumed']])
+        # Where the message ends: cut at the product's end and followed by another request, hyper must serve that
+        # request next. The RFC decides whether the connection persists; the product's own choice only adds checks.
+        # (Where hyper refused the message, the difference is pinned above and there is no boundary to compare.)
+        if cv == 'accept' and rv == 'accept' and (model.persist == {True} or c['keep_alive']):
+            sentinel_runs.append(case['data'][:c['consumed']])
+            boundary['mutant' if case['name'].startswith('mutant:') else 'fixed'] += 1
         # 3. llhttp's strict expectation, for its own corpus.
         if 'llhttp' in case:
             lv = case['llhttp']
@@ -933,25 +1055,63 @@ def main(argv):
             if cv == lv == 'accept' and bytes.fromhex(c['body']) != case['llhttp_body']:
                 unexplained.append((case['name'], 'llhttp-body', c['body'], case['llhttp_body']))
 
+    # The Host value boundary: a malformed value gets 400, a well-formed one is accepted or left to the Host policy (403).
+    # The authority of an absolute-form target sits on the same boundary and must not be empty; the space is left out
+    # there, since it would end the request-target.
+    host_values = [b''.join(t) for n in range(5) for t in itertools.product(HOST_ALPHABET, repeat=n)]
+    authorities = [v for v in host_values if b' ' not in v]
+    host_results = batch([DRIVER], [b'GET / HTTP/1.1\r\nHost: ' + v + b'\r\n\r\n' for v in host_values] +
+                         [b'GET http://' + v + b'/ HTTP/1.1\r\nHost: localhost\r\n\r\n' for v in authorities])
+    for value, ok, c in zip(host_values + authorities,
+                            [host_ok(v.strip(OWS)) for v in host_values] +
+                            [b'@' not in v and authority_ok(v) for v in authorities], host_results):
+        refused = c['verdict'] == 'refuse' and c.get('status') == 400
+        taken = c['verdict'] == 'accept' or (c['verdict'] == 'host' and c.get('status') == 403)
+        if not (taken if ok else refused):
+            unexplained.append(('host-syntax', value, c))
     ends = batch([ORACLE, 'http1-batch'], [data + SENTINEL for data in sentinel_runs])
     for data, end in zip(sentinel_runs, ends):
         if end.get('second') != '/__end' or end['verdict'] != 'accept':
             unexplained.append(('boundary', 'rust-boundary', end, data[:200]))
+    for part, want in BOUNDARY_CHECKS.items():
+        if (exact or part == 'fixed') and boundary[part] != want:
+            unexplained.append(('boundary', 'count', part, boundary[part], want))
 
-    stale = [k for i, k in enumerate(known) if not used[i]]
-    for item in unexplained[:int(__import__('os').environ.get('HTTP1_SHOW', '60'))]:
+    # Every pin names the inputs it explains. An input it no longer explains, or one it newly does, fails the run: a
+    # difference that went away leaves a stale entry, and a new one cannot hide behind a pin kept alive by another.
+    # A run with another number of mutants checks the named, PICT and llhttp inputs only.
+    stale = []
+    for index, k in enumerate(known):
+        pinned = set(k.get('inputs', ()))
+        seen = matched[index]
+        if not exact:
+            pinned = {n for n in pinned if not n.startswith('mutant:')}
+            seen = {n for n in seen if not n.startswith('mutant:')}
+        gone, new = sorted(pinned - seen), sorted(seen - pinned)
+        if gone or new or (exact and not matched[index]):
+            stale.append((k['http1'], k['c'], {j: k[j] for j in k if j not in ('http1', 'c', 'reason', 'inputs')},
+                          'gone', gone[:20], 'new', new[:20]))
+    if os.environ.get('HTTP1_PIN_INPUTS'):
+        # For a person updating the pins: the inputs each pin explained in this run, in the pin file's order.
+        Path(os.environ['HTTP1_PIN_INPUTS']).write_text(json.dumps([sorted(m) for m in matched]))
+    for item in unexplained[:int(os.environ.get('HTTP1_SHOW', '60'))]:
         print('UNEXPLAINED', *item)
-    for k in stale:
-        print('STALE', k)
+    for item in stale:
+        print('STALE', *item)
     verdicts = Counter((c['verdict'], rust_verdict(r)) for c, r in zip(c_results, rust_results))
+    refusals = Counter((c.get('status'), rust_status(r)) for c, r in zip(c_results, rust_results)
+                       if refusal(c['verdict']) == refusal(rust_verdict(r)) == 'refuse')
     print(f'llhttp request tests: {len(corpus)} strict, skipped {dict(skipped)}')
+    print(f'Host values: {len(host_values)}, absolute-form authorities: {len(authorities)}')
     print(f'cases: llhttp {len(corpus)}, named {len(named)}, pict {len(pict)}, mutants {mutants}; '
-          f'boundary checks {len(sentinel_runs)}')
+          f'boundary checks {len(sentinel_runs)} ({dict(boundary)})')
     print('verdicts (C, Rust):', dict(sorted(verdicts.items())))
-    print('pinned:', {k['http1'] + '/' + k['c'] + '/' + k.get('rust', k.get('llhttp', k.get('llhttp-rfc', ''))): used[i]
+    print('statuses when both refuse (C, Rust):', dict(sorted(refusals.items(), key=str)))
+    print('pinned:', {k['http1'] + '/' + k['c'] + '/' + next(str(k[j]) for j in k if j not in ('http1', 'c', 'reason',
+                                                                                             'inputs')): len(matched[i])
                       for i, k in enumerate(known)})
     print('Rust outside RFC 9112 by first rule:', dict(rust_off_rfc))
-    explained = sum(used.values())
+    explained = sum(len(m) for m in matched)
     print(f'HTTP/1 framing: {len(cases)} inputs, {explained} known, {len(unexplained) + len(stale)} unexplained')
     return 1 if unexplained or stale else 0
 
