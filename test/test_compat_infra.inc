@@ -1180,6 +1180,10 @@ static int ci_run_cli(const char *const *args, char *out, size_t out_cap, char *
     if (devnull < 0 || dup2(devnull, 0) < 0 || dup2(po[1], 1) < 0 || dup2(pe[1], 2) < 0) _exit(127);
     close(po[0]);
     close(pe[0]);
+    /* `make test-leaks` runs this binary under leaks(1), which exports MallocStackLogging. A child that inherits it
+       (the command `exec` runs) prints two notices on stderr, which the stderr checks here would read as output. */
+    unsetenv("MallocStackLogging");
+    unsetenv("MallocStackLoggingNoCompact");
     execv("./build/femu_cli", (char *const *)(uintptr_t)args);
     _exit(127);
   }
