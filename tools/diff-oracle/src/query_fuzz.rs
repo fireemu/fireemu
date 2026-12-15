@@ -120,12 +120,14 @@ pub fn run() {
                     json!([names, fields])
                 }
             }
-            "rules" => {
+            "rules" | "rules_jar" => {
                 use fireemu_core_database::{
                     query::{OrderBy, QueryParams},
                     Limits, Node,
                 };
-                let rules = rules_file::compile(text).unwrap();
+                let rules = rules_file::compile(text)
+                    .unwrap()
+                    .with_jar_dialect(row[0] == "rules_jar");
                 let args = row[2].as_array().unwrap();
                 let parsed = |i: usize| {
                     fireemu_adapter_database::json_parse::parse_with_keys(&args[i].to_string())

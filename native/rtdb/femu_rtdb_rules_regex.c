@@ -12,7 +12,7 @@
  *   counted   `{n,m}` and `{n,}` (and `+`) without unfolding the copies: the subsets of the unfolded automaton are
  *             walked as (copy, state) sets, so a count of two thousand million costs what a small one costs
  *
- * Only the answer matters here (admitted, or which refusal): the automaton is thrown away. Where this file would
+ * Admission discards the graph. Evaluation rebuilds it and consumes the subject before release. Where this file would
  * need more memory or steps than its bounds allow it refuses with FEMU_RTDB_RULES_REGEX_UNDECIDED_TEXT; it never
  * admits a literal it has not followed to the end.
  *
@@ -61,6 +61,12 @@ static uint32_t femu_rtdb_rules_regex_tail_source(uint32_t prefix, uint32_t coun
   _ensures(return < count || return == 4294967295)
 {
   return prefix == count ? initial : prefix;
+}
+
+static bool femu_rtdb_regex_contains(uint16_t lo, uint16_t hi, uint16_t unit)
+  _ensures(return == (lo <= unit && unit <= hi))
+{
+  return lo <= unit && unit <= hi;
 }
 
 #ifndef C2PULSE
@@ -121,11 +127,10 @@ typedef struct {
   size_t free_count;
 } ctx_t;
 
-/* Test hook: the most steps any load, and the most states and edges any graph, has needed since the process
-   started. */
-static uint64_t g_peak_work;
-static uint64_t g_peak_states;
-static uint64_t g_peak_edges;
+/* Test hook: peak load work and graph sizes on this thread. */
+static _Thread_local uint64_t g_peak_work;
+static _Thread_local uint64_t g_peak_states;
+static _Thread_local uint64_t g_peak_edges;
 
 void femu_rtdb_rules_regex_debug_peaks(uint64_t out[3]) {
   out[0] = g_peak_work;
@@ -1929,6 +1934,7 @@ typedef struct {
   size_t count;
   size_t at;
   bool ignore_case;
+  bool strict;
   ast_t *nodes;
   size_t node_count;
   size_t node_cap;
@@ -2192,6 +2198,10 @@ static uint32_t read_repeat(reader_t *r, uint32_t tree) {
         fail(r->ctx, F_SYNTAX);
         return NO_NODE;
       }
+      if (r->strict && bounded && min > max) {
+        fail(r->ctx, F_SYNTAX);
+        return NO_NODE;
+      }
       tree = ast_one(r, bounded ? A_BOUNDED : A_MINIMUM, tree);
       if (tree != NO_NODE) {
         r->nodes[tree].min = min;
@@ -2245,6 +2255,10 @@ static uint32_t read_class_member(reader_t *r) {
   if (!take(r, '-')) return mode_char(r, first);
   if (peek_is(r, ']')) return ast_pair(r, A_UNION, mode_char(r, first), mode_char(r, '-'));
   uint16_t last = read_escaped_char(r, &ok);
+  if (ok && r->strict && !r->ignore_case && first > last) {
+    fail(r->ctx, F_SYNTAX);
+    return NO_NODE;
+  }
   return ok ? mode_range(r, first, last) : NO_NODE;
 }
 
@@ -2279,6 +2293,10 @@ static uint32_t read_atom(reader_t *r) {
     return NO_NODE;
   }
   uint16_t unit = next_unit(r, &ok);
+  if (ok && r->strict && (unit == '|' || unit == ')' || unit == '*' || unit == '+' || unit == '?' || unit == '{')) {
+    fail(r->ctx, F_SYNTAX);
+    return NO_NODE;
+  }
   return ok ? mode_char(r, unit) : NO_NODE;
 }
 
@@ -2379,7 +2397,32 @@ static bool ast_leaves(reader_t *r, uint32_t node, u32s_t *pending, u32s_t *out)
   return ok;
 }
 
-static bool compile(reader_t *r, uint32_t root) {
+/* The final graph is minimized. Missing transitions reject the word.
+ * Resource exhaustion is an evaluation error even under negation. */
+static bool accepts(ctx_t *ctx, const automaton_t *a, const uint16_t *word, size_t n, bool *result) {
+  *result = false;
+  if (a->singleton) {
+    if (!spend(ctx, n)) return false;
+    *result = n == a->unit_count && (!n || memcmp(a->units, word, n * sizeof(*word)) == 0);
+    return true;
+  }
+  const graph_t *g = &a->graph;
+  uint32_t at = g->initial;
+  for (size_t i = 0; i < n; i++) {
+    if (at >= g->count) return fail(ctx, F_INCONCLUSIVE);
+    const state_t *state = &g->states[at];
+    if (!spend(ctx, (uint64_t)state->count + 1U)) return false;
+    uint32_t j = 0;
+    while (j < state->count && !femu_rtdb_regex_contains(state->edges[j].lo, state->edges[j].hi, word[i])) j++;
+    if (j == state->count) return true;
+    at = state->edges[j].to;
+  }
+  if (at >= g->count) return fail(ctx, F_INCONCLUSIVE);
+  *result = g->states[at].accept;
+  return true;
+}
+
+static bool compile(reader_t *r, uint32_t root, const uint16_t *word, size_t n, bool *result) {
   ctx_t *ctx = r->ctx;
   task_t *tasks = NULL;
   size_t task_count = 0U, task_cap = 0U;
@@ -2472,7 +2515,10 @@ static bool compile(reader_t *r, uint32_t root) {
     if (ok) values[value_count++] = value;
   }
   /* (Whatever is left is freed with the check.) */
-  (void)value_count;
+  if (ok && result) {
+    if (value_count != 1U) return fail(ctx, F_INCONCLUSIVE);
+    ok = accepts(ctx, values, word, n, result);
+  }
   return ok && !failed(ctx);
 }
 
@@ -2497,7 +2543,8 @@ static const char *failure_text(failure_t failure) {
   return NULL;
 }
 
-const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, bool ignore_case, bool *oom) {
+static const char *regex_run(const uint32_t *pattern, size_t len, bool ignore_case, bool strict, bool *oom,
+                             const uint16_t *word, size_t n, bool *result, uint64_t *work) {
   *oom = false;
   ctx_t ctx;
   memset(&ctx, 0, sizeof(ctx));
@@ -2510,6 +2557,7 @@ const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, boo
   memset(&reader, 0, sizeof(reader));
   reader.ctx = &ctx;
   reader.ignore_case = ignore_case;
+  reader.strict = strict;
   uint16_t *units = NULL;
   if (len <= (SIZE_MAX / sizeof(uint16_t) - 8U) / 2U) {
     units = (uint16_t *)ctx_realloc(&ctx, NULL, (2U * len + 8U) * sizeof(uint16_t));
@@ -2541,16 +2589,33 @@ const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, boo
     if (count > 0U) {
       uint32_t root = read_expression(&reader);
       if (root != NO_NODE && !failed(&ctx) && reader.at != reader.count) fail(&ctx, F_SYNTAX);
-      if (root != NO_NODE && !failed(&ctx)) (void)compile(&reader, root);
+      if (failed(&ctx) || root == NO_NODE || !compile(&reader, root, word, n, result)) fail(&ctx, F_INCONCLUSIVE);
+    } else if (result) {
+      *result = n == 0U;
     }
   }
   failure_t failure = ctx.failure;
   /* (A literal stops at the first step past the bound, so the sum stays at or below it.) */
-  t_load_work = ctx.work >= g_max_work - t_load_work ? g_max_work : t_load_work + ctx.work;
+  if (work) *work = ctx.work;
+  else t_load_work = ctx.work >= g_max_work - t_load_work ? g_max_work : t_load_work + ctx.work;
   if (t_load_work > g_peak_work) g_peak_work = t_load_work;
   ctx_release(&ctx);
   if (failure == F_ALLOCATION) *oom = true;
   return failure_text(failure);
+}
+
+const char *femu_rtdb_rules_regex_admit(const uint32_t *pattern, size_t len, bool ignore_case, bool *oom) {
+  return regex_run(pattern, len, ignore_case, false, oom, NULL, 0U, NULL, NULL);
+}
+
+bool femu_rtdb_rules_regex_match(const uint32_t *pattern, size_t len, bool ignore_case, bool strict,
+                                 const uint16_t *word, size_t n, bool *result, uint64_t *work) {
+  uint64_t saved = t_load_work;
+  t_load_work = 0;
+  bool oom;
+  const char *error = regex_run(pattern, len, ignore_case, strict, &oom, word, n, result, work);
+  t_load_work = saved;
+  return !oom && !error;
 }
 
 #endif

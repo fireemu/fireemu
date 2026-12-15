@@ -252,6 +252,8 @@ harness verification/cbmc/verify_cow_btree.c proof_cow_btree_remove_rebalance 0 
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_backoff 0 "-Inative/pubsub" "--object-bits 12 --unwind 66"
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_ack_index 1 "-Inative/pubsub" "--object-bits 12 --unwind 9 --unwindset femu_ps_ct_equal.0:21"
 harness verification/cbmc/verify_rtdb_rules_eval.c proof_rtdb_rules_eval_write 0 "-DCBMC_RTDB_RULES_ABSTRACT_RUN" "--unwind 6 --unwindset femu_arena_init_bounded.0:17,strlen.0:10"
+harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_accepts 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
+harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_empty_match 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_optional_range_chain 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_split 0 "" "$BTREE_UPSERT_ARGS"
 harness verification/cbmc/verify_cel_report.c proof_cel_report 0 "" "--object-bits 14 --unwind 36"

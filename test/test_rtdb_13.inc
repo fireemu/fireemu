@@ -14,6 +14,7 @@
   X(test_rtdb_13_kernels)                    \
   X(test_rtdb_13_number_text)                \
   X(test_rtdb_13_case)                       \
+  X(test_rtdb_13_strict_matches)             \
   X(test_rtdb_13_recorded_reads)             \
   X(test_rtdb_13_recorded_writes)            \
   X(test_rtdb_13_cascade)                    \
@@ -525,12 +526,38 @@ static size_t rt13_split(char *line, char **cols, size_t max) {
   return n;
 }
 
+/* Under negation, distinguish a valid non-match from an evaluation error.
+ * Expected decisions come from the strict v0.79.4 read evaluator. */
+static FEMU_TEST_NOINLINE void test_rtdb_13_strict_matches(void) {
+  static const struct { const char *pattern; bool allowed; } cases[] = {
+      {"/^\\0$/", false}, {"/^\\9$/", false}, {"/^\\A$/", false}, {"/^\\Z$/", false},
+      {"/^\\a$/", false}, {"/^\\z$/", false}, {"/^\\/$/", true}, {"/^\\:$/", true},
+      {"/^\\@$/", true}, {"/^\\[$/", true}, {"/^\\`$/", true}, {"/^\\{$/", true},
+      {"/^[a-a]$/", true}, {"/^[b-a]$/", false}, {"/[[:alpha:]]/", false}, {"/^[a]$/", true},
+      {"/^\x7f$/i", true}, {"/^\xc2\x80$/i", false}, {"/^[\\\\a]$/", false},
+      {"/^[a]\\\\$/", true}, {"/^\\]$/", true},
+  };
+  femu_rtdb_tree_t *tree = rt13_seed();
+  femu_rtdb_path_t path = rt13_path("/t");
+  femu_rtdb_requester_t who = rt13_who(rt13_auth(), 123);
+  who.jar_dialect = false;
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    char expr[64];
+    snprintf(expr, sizeof(expr), "!'!'.matches(%s)", cases[i].pattern);
+    femu_rtdb_rules_t *rules = rt13_rule_at_t(".read", expr);
+    bool allowed = femu_rtdb_rules_can_read(rules, tree, &path, NULL, FEMU_RTDB_READ_GET, &who);
+    femu_rtdb_rules_free(rules);
+    CHECK(allowed == cases[i].allowed);
+  }
+  rt13_tree_free(tree);
+}
+
 static FEMU_TEST_NOINLINE void test_rtdb_13_recorded_reads(void) {
   femu_rtdb_tree_t *tree = rt13_seed();
   FILE *fp = rt1_open_corpus("rules-eval-records.tsv");
   char *line = NULL;
   size_t cap = 0U;
-  size_t rows = 0U, compared = 0U, skipped = 0U, pending = 0U, allowed_total = 0U;
+  size_t rows = 0U, compared = 0U, skipped = 0U, allowed_total = 0U;
   while (getline(&line, &cap, fp) > 0) {
     if (strncmp(line, "read\t", 5U) != 0) continue;
     char *cols[8];
@@ -555,30 +582,19 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_recorded_reads(void) {
     bool allowed = femu_rtdb_rules_can_read(rules, tree, &t, has_query ? &query : NULL, FEMU_RTDB_READ_GET, &who);
     femu_rtdb_rules_free(rules);
     if (allowed) allowed_total++;
-    if (mark[0] == '\0') {
-      compared++;
-      if (allowed != expected) {
-        fprintf(stderr, "rtdb-13 %s/%s %.300s %s: read %d, expected %d\n", cols[1], cols[2], cols[4], cols[5],
-                allowed, expected);
-        CHECK(!"recorded read");
-      }
-      continue;
+    CHECK(!mark[0] || strcmp(mark, "matches") == 0 || strcmp(mark, "denies") == 0);
+    compared++;
+    if (allowed != expected) {
+      fprintf(stderr, "rtdb-13 %s/%s: read %d, expected %d\n", cols[1], cols[2], allowed, expected);
+      CHECK(!"recorded read");
     }
-    /* `matches` and `denies`: never allowed where the record denies; a denial where it allows waits for the
-       matcher (slice 3). */
-    CHECK(strcmp(mark, "matches") == 0 || strcmp(mark, "denies") == 0);
-    if (allowed && !expected) {
-      fprintf(stderr, "rtdb-13 %s/%s %.300s: allowed where the record denies\n", cols[1], cols[2], cols[4]);
-      CHECK(!"allowed where denied");
-    }
-    if (allowed != expected) pending++;
   }
   free(line);
   fclose(fp);
   rt13_tree_free(tree);
-  fprintf(stderr, "rtdb-13 recorded reads: %zu rows, %zu compared, %zu skipped (no index), %zu pending the matcher\n",
-          rows, compared, skipped, pending);
-  CHECK(rows == 11544U);
+  fprintf(stderr, "rtdb-13 recorded reads: %zu rows, %zu compared, %zu skipped (no index)\n",
+          rows, compared, skipped);
+  CHECK(rows == 11544U && compared == 11537U && skipped == 7U);
   CHECK(compared > 6000U && allowed_total > 2500U);
 }
 

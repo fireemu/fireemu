@@ -21,6 +21,14 @@ LDLIBS += -lz
 ICU_PKG = PKG_CONFIG_PATH="/opt/homebrew/opt/icu4c/lib/pkgconfig:/usr/local/opt/icu4c/lib/pkgconfig:$(PKG_CONFIG_PATH)" pkg-config
 ICU_HAVE ?= $(if $(findstring -target ,$(CC)),0,$(shell $(ICU_PKG) --exists icu-i18n 2>/dev/null && echo 1 || echo 0))
 ifeq ($(ICU_HAVE),1)
+# The Unicode results (word breaks, case mapping, normalization, calendars) were validated against the
+# reference with ICU 78.3 (Unicode 17). Other versions still build, but the Unicode-dependent comparisons
+# refuse to run (icu-version-check) because their results follow the host's ICU data.
+ICU_VALIDATED := 78.3 78.3
+ICU_VERSIONS := $(shell $(ICU_PKG) --modversion icu-i18n icu-uc)
+ifneq ($(ICU_VERSIONS),$(ICU_VALIDATED))
+$(warning ICU $(ICU_VERSIONS) differs from the validated ICU 78.3; Unicode results may differ from the reference)
+endif
 ICU_CFLAGS := -DFEMU_HAVE_ICU=1 $(shell $(ICU_PKG) --cflags icu-i18n)
 ICU_LIBS := $(shell $(ICU_PKG) --libs icu-i18n icu-uc)
 CPPFLAGS += $(ICU_CFLAGS)
@@ -1000,7 +1008,12 @@ build/conformance/query_driver: test/conformance/query_driver.c native/services/
 conformance: diff-query-fuzz
 diff-test: diff-query-fuzz
 QUERY_ORACLE_DIR ?= $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)
-diff-query-fuzz: build/femu_cli build/conformance/query_driver build/conformance/misc_driver
+.PHONY: icu-version-check
+icu-version-check:
+	@if [ "$(ICU_HAVE)" = 1 ] && [ "$(ICU_VERSIONS)" != "$(ICU_VALIDATED)" ]; then \
+	  echo "icu-version-check: ICU $(ICU_VERSIONS) is not the validated 78.3; the Unicode comparisons need ICU 78.3" >&2; exit 1; fi
+
+diff-query-fuzz: icu-version-check build/femu_cli build/conformance/query_driver build/conformance/misc_driver
 	cargo build --locked -j4 --manifest-path tools/diff-oracle/Cargo.toml --target-dir "$(QUERY_ORACLE_DIR)"
 	python3 -B test/conformance/compare_query.py "$(QUERY_ORACLE_DIR)/debug/femu-diff-oracle" $(QUERY_FUZZ_INPUT)
 

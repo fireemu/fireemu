@@ -177,6 +177,41 @@ def wide_rows(seed=794, rounds=20000):
             rules = {"rules": {"users": {"$uid": {".read": expr}}}}
             tree = {"users": {"alice": value}}
             yield ["rules", json.dumps(rules), [None, tree, tree, 0, 0], "read"]
+    # Keep the pre-existing stream stable when extending the regex corpus.
+    regex_rng = random.Random(seed)
+    atoms = dict(ascii="/^[a-z]+$/i", unicode="/^😀$/", count="/^a{1,3}$/",
+                 complement=r"/^\W$/", escape=r"/^\n$/", range="/^[A-z]$/i",
+                 nested="/^a+?$/", units="/^..$/", shorthand=r"/^\d+$/",
+                 operator="/^(|)$/", union="/^a|z$/")
+    subjects = dict(empty="", ascii="a", number="42", emoji="😀", newline="\n", accented="Ä", pair="aa")
+    with open("verification/pict/rtdb_matches.tsv") as table:
+        matrix = list(csv.reader(table, delimiter="\t"))[1:]
+    for i in range(len(matrix) + 2000):
+        if i < len(matrix):
+            atom, subject, negated, dialect = matrix[i]
+            pattern, value = atoms[atom], subjects[subject]
+        else:
+            dialect = regex_rng.choice(["strict", "emulator"])
+            negated = regex_rng.choice(["yes", "no"])
+            value = "".join(regex_rng.choices("abcAz09!_Ä😀\n", k=regex_rng.randrange(6)))
+            body = regex_rng.choice(["a", "[a-z]", "[^0-9]", "(a|z)", ".", "😀", r"\d", r"\W", r"\n"])
+            repeat = regex_rng.choice(["", "*", "+", "?", "{2}", "{1,3}", "+?"])
+            flag = regex_rng.choice(["", "i"]) if body.isascii() else ""
+            pattern = f"/^{body}{repeat}$/{flag}"
+        prefix = "!" if negated == "yes" else ""
+        expr = f"{prefix}data.val().matches({pattern})"
+        rules = {"rules": {"users": {"$uid": {".read": expr}}}}
+        tree = {"users": {"alice": value}}
+        yield ["rules_jar" if dialect == "emulator" else "rules", json.dumps(rules), [None, tree, tree, 0, 0], "read"]
+    for pattern in ("/^[z-a]$/", "/^a{2,1}$/"):
+        rules = {"rules": {"users": {"$uid": {".read": f"!data.val().matches({pattern})"}}}}
+        tree = {"users": {"alice": "a"}}
+        yield ["rules", json.dumps(rules), [None, tree, tree, 0, 0], "read"]
+    # Official expr2 recordings 517, 511, 383 and 385 also run through the Rust evaluator.
+    for value, pattern in [("ä", "/^Ä$/i"), ("Ｃ", "/^[ａ-ｚ]$/i"), ("a]", "/[[:alpha:]]/"), ("[]", "/[[:alpha:]]/")]:
+        rules = {"rules": {"users": {"$uid": {".read": f"data.val().matches({pattern})"}}}}
+        tree = {"users": {"alice": value}}
+        yield ["rules_jar", json.dumps(rules), [None, tree, tree, 0, 0], "read"]
     for n in [2**53-1, 2**53, 2**53+1, 2**63-1, 2**63, 2**64-1]:
         for literal in [str(n), hex(n), str(n) + ".25"]:
             yield ["payload", "{n:" + literal + "}", None, None]
