@@ -458,42 +458,42 @@ typedef struct {
   femu_cow_btree_t *staged;
   bool remove;
   bool ok;
-} tn_saml_transfer_t;
+} tn_provider_transfer_t;
 
 /* Each registered namespace has its own provider range. Account data need not be traversed. */
-static bool tn_transfer_saml_scope(femu_slice_t key, femu_slice_t value, void *ctx) {
+static bool tn_transfer_providers_scope(femu_slice_t key, femu_slice_t value, void *ctx) {
   (void)value;
   const size_t registry_prefix = sizeof(kRegPrefix) - 1U;
   if (key.len <= registry_prefix) return true;
   femu_slice_t tenant = femu_slice_from_bytes(key.ptr + registry_prefix, key.len - registry_prefix);
   if (!tn_id_ok(tenant)) return true;
-  tn_saml_transfer_t *move = ctx;
+  tn_provider_transfer_t *move = ctx;
   if (!move->remove && !tn_has(move->staged, kRegPrefix, tenant)) return true;
   uint8_t key_buf[FEMU_AUTH_TENANT_ID_MAX + 8U];
   femu_slice_t prefix = tn_fixed_key(key_buf, kDataPrefix, tenant);
   key_buf[prefix.len++] = (uint8_t)'/';
-  move->ok = auth_saml_config_transfer_prefixed(move->source, move->staged, prefix, move->remove);
+  move->ok = auth_provider_transfer_prefixed(move->source, move->staged, prefix, move->remove);
   return move->ok;
 }
 
-static bool tn_transfer_saml(const femu_cow_btree_t *source, femu_cow_btree_t *staged, bool remove) {
+static bool tn_transfer_providers(const femu_cow_btree_t *source, femu_cow_btree_t *staged, bool remove) {
   femu_range_bound_t from = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(kRegPrefix)};
   femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(kRegEnd)};
-  tn_saml_transfer_t move = {source, staged, remove, true};
-  (void)femu_btree_range_scan(source, from, to, false, 0U, 0U, tn_transfer_saml_scope, &move);
+  tn_provider_transfer_t move = {source, staged, remove, true};
+  (void)femu_btree_range_scan(source, from, to, false, 0U, 0U, tn_transfer_providers_scope, &move);
   return move.ok;
 }
 
-bool auth_tenant_drop_saml(femu_cow_btree_t *staged) {
+bool auth_tenant_drop_providers(femu_cow_btree_t *staged) {
   femu_cow_btree_t view;
   femu_btree_fork_view(staged, &view);
-  bool ok = tn_transfer_saml(&view, staged, true);
+  bool ok = tn_transfer_providers(&view, staged, true);
   femu_btree_destroy(&view);
   return ok;
 }
 
-bool auth_tenant_restore_saml(const femu_cow_btree_t *live, femu_cow_btree_t *staged) {
-  return auth_tenant_drop_saml(staged) && tn_transfer_saml(live, staged, false);
+bool auth_tenant_restore_providers(const femu_cow_btree_t *live, femu_cow_btree_t *staged) {
+  return auth_tenant_drop_providers(staged) && tn_transfer_providers(live, staged, false);
 }
 
 bool auth_tenant_live_matches(const femu_cow_btree_t *project_store, femu_slice_t tenant, uint64_t incarnation) {
@@ -619,11 +619,11 @@ bool femu_auth_tenant_stage_replacement(femu_services_t *svc, const femu_slice_t
   femu_btree_adopt_fork(live, &back);
   live->commit_version = version;
   live->epoch = epoch;
-  /* Daemon checkpoints may still hold older SAML rows. The live collection wins on restore or reset. */
+  /* Daemon checkpoints may still hold older provider rows. The live collection wins on restore or reset. */
   bool ok = e == FEMU_STORE_OK && tn_write_history(&before, out_next) &&
             auth_saml_config_drop(out_next) && auth_saml_config_copy(&before, out_next) &&
             auth_oidc_and_didp_config_drop(out_next) && auth_oidc_and_didp_config_copy(&before, out_next) &&
-            (checkpoint == NULL || auth_tenant_restore_saml(&before, out_next));
+            (checkpoint == NULL || auth_tenant_restore_providers(&before, out_next));
   femu_btree_destroy(&before);
   if (!ok) femu_btree_destroy(out_next);
   return ok;
@@ -827,8 +827,8 @@ typedef enum {
   TN_ROUTE_PROJECT_ADMIN, /* v1/projects/{p}/accounts..., v1/projects/{p}:* */
   TN_ROUTE_SECURE_TOKEN,  /* securetoken v1/token */
   TN_ROUTE_CLIENT_CONFIG, /* v2/passwordPolicy, v2/recaptchaConfig */
-  TN_ROUTE_TENANT_IDP,    /* [admin/]v2/projects/{p}/tenants/{t}/{oauthIdpConfigs,defaultSupportedIdpConfigs}[/{id}] (strict) */
-  TN_ROUTE_SAML           /* [admin/]v2/projects/{p}[/tenants/{t}]/inboundSamlConfigs[/{id}] (strict) */
+  TN_ROUTE_TENANT_IDP,    /* [admin/]v2/projects/{p}/tenants/{t}/{oauthIdpConfigs,defaultSupportedIdpConfigs}[/{id}] */
+  TN_ROUTE_SAML           /* [admin/]v2/projects/{p}[/tenants/{t}]/inboundSamlConfigs[/{id}] */
 } tn_route_t;
 
 /* The route class and, for a tenant path, the tenant and the route without its `tenants/{t}` segments. */
@@ -1240,16 +1240,24 @@ bool auth_tenant_enter(femu_services_t *svc,
   femu_slice_t path_tenant = femu_slice_from_bytes(NULL, 0U);
   tn_route_t route = tn_classify(rp, &path_tenant, &scope->rp);
   if (route == TN_ROUTE_NONE) return false;
+  if (svc->profile.kind == FEMU_PROFILE_EMULATOR && (route == TN_ROUTE_SAML || route == TN_ROUTE_TENANT_IDP)) {
+    if (path_tenant.ptr == NULL) return false;
+    size_t base = tn_is(rp->segments[0], "identitytoolkit.googleapis.com") ? 1U : 0U;
+    if (tn_is(rp->segments[base], "admin")) return auth_reply_not_found(AUTH_OUT);
+    if (!admin_bypass) return auth_config_reply_admin_refusal(req, qp, arena, AUTH_OUT);
+    route = TN_ROUTE_TENANT_IDP;
+  }
   if (route == TN_ROUTE_SAML) {
     if (!strict || !admin_bypass) return false;
     return tn_saml_enter(svc, req, rp, default_project_id, path_tenant, arena, scope, AUTH_OUT);
   }
   if (route == TN_ROUTE_TENANT_IDP) {
     /* A denied caller gets the unscoped route's response, which says nothing about the tenant. */
-    if (!strict || !admin_bypass) return false;
+    if ((!strict && svc->profile.kind != FEMU_PROFILE_EMULATOR) || !admin_bypass) return false;
     uint64_t inc;
     const femu_json_val_t *doc;
     if (!tn_load(&svc->auth_store, path_tenant, arena, &inc, &doc)) {
+      if (!strict) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
       return auth_config_reply_v2(arena, 404U, "TENANT_NOT_FOUND", AUTH_OUT);
     }
     (void)tn_classify(rp, &path_tenant, &scope->rp);

@@ -1,0 +1,10 @@
+Kind	Scope	Prefix
+Oidc	Project	Admin
+Saml	Tenant	V2
+Default	Tenant	V2
+Saml	Project	Admin
+Oidc	Project	V2
+Oidc	Tenant	V2
+Saml	Project	V2
+Default	Project	V2
+Default	Project	Admin

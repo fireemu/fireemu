@@ -77,6 +77,13 @@ bool auth_idp_reply_v2(femu_arena_t *arena,
                        const char **out_reason,
                        const char **out_content_type,
                        femu_slice_t *out_body);
+bool auth_idp_reply_error(const femu_services_t *svc, femu_arena_t *arena,
+                       uint16_t code,
+                       const char *message,
+                       uint16_t *out_status,
+                       const char **out_reason,
+                       const char **out_content_type,
+                       femu_slice_t *out_body);
 /* `"name":"projects/{number or ID}/[tenants/{t}/]<collection>/{id}"`. */
 void auth_idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t project, auth_idp_collection_t collection, femu_slice_t id);
 /* `pageSize`: a whole number (else 20), within 1 to 1000. */
@@ -96,7 +103,7 @@ bool auth_default_idp_handle(femu_services_t *svc,
                              const char **out_reason,
                              const char **out_content_type,
                              femu_slice_t *out_body);
-/* The shared provider router has applied the strict profile and owner check. */
+/* The shared provider router has checked the owner credential. */
 /* Looks up the registered SAML provider in the installed scope. */
 bool auth_saml_config_get_enabled(const femu_services_t *svc, femu_slice_t id, femu_arena_t *arena,
                                   bool *found, bool *enabled);
@@ -110,10 +117,10 @@ bool auth_saml_config_drop(femu_cow_btree_t *staged);
 #define FEMU_AUTH_TENANT_ID_MAX 128U
 /* A flattened tenant key prefix, including the slash that precedes the requested local key. */
 #define FEMU_AUTH_TENANT_DATA_PREFIX_MAX (FEMU_AUTH_TENANT_ID_MAX + sizeof("tn/"))
-bool auth_saml_config_transfer_prefixed(const femu_cow_btree_t *source, femu_cow_btree_t *staged,
+bool auth_provider_transfer_prefixed(const femu_cow_btree_t *source, femu_cow_btree_t *staged,
                                          femu_slice_t prefix, bool remove);
-bool auth_tenant_drop_saml(femu_cow_btree_t *staged);
-bool auth_tenant_restore_saml(const femu_cow_btree_t *live, femu_cow_btree_t *staged);
+bool auth_tenant_drop_providers(femu_cow_btree_t *staged);
+bool auth_tenant_restore_providers(const femu_cow_btree_t *live, femu_cow_btree_t *staged);
 /* URL grammar shared by provider configuration payloads. */
 bool auth_idp_valid_url(femu_slice_t url, bool https_only);
 /* `admin/v2/defaultSupportedIdps`: production's list of the identity providers a default configuration may name. */
