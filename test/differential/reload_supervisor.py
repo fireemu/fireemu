@@ -117,18 +117,24 @@ def fifo(binary):
         for option, path in (("--config", config), ("--config", rules), ("--firebase-json", rules)):
             result = subprocess.run([binary, "up", "--only", "firestore", "--project", PROJECT, option, str(path)],
                                     capture_output=True, timeout=2)
-            assert result.returncode > 0 and str(rules).encode() in result.stderr, option
+            if not (result.returncode > 0 and str(rules).encode() in result.stderr):
+                raise AssertionError(option)
     with server(binary, "info") as (port, rules, child):
         pipe = rules.with_name("pipe")
         os.mkfifo(pipe)
         pipe.replace(rules)
         time.sleep(1.3)
-        assert b"Firestore rules reload scan failed" in (child.stderr.read() or b"")
-        assert h1_request(port, "GET", PATH)[0] == 403
+        if b"Firestore rules reload scan failed" not in (child.stderr.read() or b""):
+            raise AssertionError('Missing FIFO scan warning')
+        status = h1_request(port, "GET", PATH)[0]
+        if status != 403:
+            raise AssertionError('FIFO replaced active rules')
         rules.unlink()
         rules.write_text(TEMPLATE % "true")
         time.sleep(1.6)
-        assert h1_request(port, "GET", PATH)[0] == 404
+        status = h1_request(port, "GET", PATH)[0]
+        if status != 404:
+            raise AssertionError('Rules did not recover after FIFO')
 
 
 def notes(child, catalog, warnings=None):
@@ -145,7 +151,8 @@ def search_notes(binary, mode, count, profile):
     indexes.append({"collectionGroup": "items", "queryScope": "COLLECTION",
                     "fields": [{"fieldPath": field, "order": "ASCENDING"} for field in ("title", "summary")]})
     with server(binary, mode, True, json.dumps({"indexes": indexes}), profile) as (port, catalog, child):
-        assert port
+        if not port:
+            raise AssertionError("Missing Firestore port")
         stages = [stage("collection", {"referenceValue": "/items"}), stage("search", query=function("document_matches", string("coffee")))]
         data = json.dumps({"structuredPipeline": {"pipeline": {"stages": stages}}}).encode()
         result = [notes(child, catalog)]
@@ -162,7 +169,8 @@ def check_notes():
     for row in rows:
         expected = search_notes(sys.argv[2], *row)
         actual = search_notes(sys.argv[1], *row)
-        assert actual == expected, (row, actual, expected)
+        if actual != expected:
+            raise AssertionError((row, actual, expected))
     print(f"Search notes: {len(rows)} PICT rows, 0 differences")
 
 
@@ -180,19 +188,24 @@ def search(binary):
         stages = [stage("collection", {"referenceValue": "/items"}), stage("search", query=function("document_matches", string("coffee")))]
         results, warnings = [], []
         startup = notes(child, catalog)
-        assert len(startup) == 1 and "searchConfig" in startup[0]
+        if not (len(startup) == 1 and "searchConfig" in startup[0]):
+            raise AssertionError('Missing startup search warning')
         invalid = definition("summary").replace('"items"', json.dumps("items\0suffix"))
         for edit in (None, definition("summary"), "{", definition("title"), invalid):
             if edit is not None:
                 catalog.write_text(edit)
                 time.sleep(1.45)
-                assert notes(child, catalog, warnings) == (startup if edit in (definition("summary"), definition("title")) else [])
+                expected = startup if edit in (definition("summary"), definition("title")) else []
+                if notes(child, catalog, warnings) != expected:
+                    raise AssertionError('Unexpected reload search notes')
             code, body = request("POST", DOCS + ":executePipeline", {"structuredPipeline": {"pipeline": {"stages": stages}}})
             messages = notes(child, catalog, warnings)
             if edit is None:
-                assert len(messages) == 1 and "fireemu-lexical-v1" in messages[0]
+                if not (len(messages) == 1 and "fireemu-lexical-v1" in messages[0]):
+                    raise AssertionError('Missing lexical search note')
             else:
-                assert not messages
+                if messages:
+                    raise AssertionError("Unexpected search notes")
             results.append((code, [doc["name"].rsplit("/", 1)[1] for page in body for doc in page.get("results", [])]))
         return results, warnings
 
@@ -213,7 +226,8 @@ def identifier(binary, kind, key, phase, profile):
             for name in ("title", "summary"):
                 data = {"fields": {name: string("coffee")}}
                 code, _, _ = h1_request(port, "PATCH", DOCS + "/items/" + name, headers, json.dumps(data).encode())
-                assert code == 200, code
+                if code != 200:
+                    raise AssertionError(code)
             stages = [stage("collection", {"referenceValue": "/items"}), stage("search", query=function("document_matches", string("coffee")))]
             data = {"structuredPipeline": {"pipeline": {"stages": stages}}}
 

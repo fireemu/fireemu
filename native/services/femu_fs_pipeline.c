@@ -294,14 +294,12 @@ static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_
   if (femu_re2_compile(pattern, &re) != FEMU_RE2_OK) return invalid(env, "Unsupported regex syntax.");
   Error rc = FEMU_SVC_OK;
   bool all = is(op, "regex_find_all");
+  bool contains = is(op, "regex_contains");
   if (is(op, "regex_match")) {
     bool match = false;
     if (femu_re2_is_full_match(&re, x, &match) != FEMU_RE2_OK) rc = INVALID;
     else *out = boolean(match);
-  } else if (is(op, "regex_contains")) {
-    femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1] = {0};
-    *out = boolean(femu_re2_find(&re, x, groups));
-  } else if (re.num_groups > 1) rc = invalid(env, "At most one capture group is supported.");
+  } else if (!contains && re.num_groups > 1) rc = invalid(env, "At most one capture group is supported.");
   else {
     size_t count = 0, cap = 0;
     femu_re2_iter_t *it = NULL;
@@ -312,6 +310,7 @@ static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_
       bool found;
       if (err == FEMU_RE2_OK) err = femu_re2_iter_next(it, groups, &found);
       if (err != FEMU_RE2_OK) { rc = err == FEMU_RE2_ERR_OOM ? OOM : INVALID; break; }
+      if (contains) { *out = boolean(found); break; }
       if (!found) break;
       femu_slice_t capture = groups[re.num_groups];
       Value match = capture.ptr ? string_value(capture) : (Value){.kind = FEMU_VAL_NULL};
@@ -333,6 +332,11 @@ static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_
 }
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
+femu_svc_err_t femu_test_pipeline_contains(femu_arena_t *arena, femu_value_t *out) {
+  const Env env = {.arena = arena};
+  return regex_result(&env, femu_slice_from_cstr("regex_contains"), femu_slice_from_cstr("a"), femu_slice_from_cstr("a"), out);
+}
+
 femu_svc_err_t femu_test_pipeline_find_all(femu_arena_t *arena, femu_slice_t text, femu_value_t *out) {
   const Env env = {.arena = arena};
   return regex_result(&env, femu_slice_from_cstr("regex_find_all"), text, femu_slice_from_cstr("a"), out);

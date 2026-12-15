@@ -4731,6 +4731,14 @@ static FEMU_TEST_NOINLINE void test_pipeline_dense_regex(void) {
   femu_arena_t arena;
   femu_value_t result;
   CHECK(femu_arena_init(&arena, 4096U));
+  extern femu_svc_err_t femu_test_pipeline_contains(femu_arena_t *, femu_value_t *);
+  extern _Thread_local bool femu_test_fail_iter_alloc;
+  femu_test_fail_iter_alloc = true;
+  femu_svc_err_t err = femu_test_pipeline_contains(&arena, &result);
+  femu_test_fail_iter_alloc = false;
+  CHECK(err == FEMU_SVC_ERR_OOM);
+  CHECK(femu_test_pipeline_contains(&arena, &result) == FEMU_SVC_OK);
+  CHECK(result.kind == FEMU_VAL_BOOL && result.u.bool_val);
   clock_t start = clock();
   CHECK(femu_test_pipeline_find_all(&arena, femu_slice_from_bytes(input, sizeof(input)), &result) == FEMU_SVC_OK);
   CHECK(clock() - start < 2 * CLOCKS_PER_SEC);
@@ -4752,11 +4760,18 @@ static void check_re2_iteration(void) {
   CHECK(femu_re2_iter_init(&prog, text, 1, &it) == FEMU_RE2_OK);
   CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found);
   CHECK(g[0].ptr == text.ptr + 2 && g[1].ptr == NULL && g[2].len == 2);
-  for (size_t i = 4; i <= 6; i += 2) {
-    CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found);
-    CHECK(g[0].ptr == text.ptr + i && !g[0].len && !g[2].ptr);
-  }
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found);
+  CHECK(g[0].ptr == text.ptr + 6 && !g[0].len && !g[2].ptr);
   for (int i = 0; i < 2; ++i) CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && !found);
+  femu_re2_iter_destroy(it);
+  femu_re2_destroy(&prog);
+
+  text = femu_slice_from_cstr("aé");
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a|$"), &prog) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_init(&prog, text, 0, &it) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found && g[0].len == 1);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found);
+  CHECK(g[0].ptr == text.ptr + text.len && !g[0].len);
   femu_re2_iter_destroy(it);
   femu_re2_destroy(&prog);
 
@@ -4774,6 +4789,13 @@ static void check_re2_iteration(void) {
     CHECK(g[0].ptr == text.ptr + i && g[0].len == 1 && !g[1].ptr);
   }
   CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found && g[1].len == 3);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && !found);
+  femu_re2_iter_destroy(it);
+  femu_re2_destroy(&prog);
+  /* An empty match in an empty text without storage is still a match, distinct from an unset group. */
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a*"), &prog) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_init(&prog, (femu_slice_t){0}, 0, &it) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found && g[0].ptr && g[0].len == 0);
   CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && !found);
   femu_re2_iter_destroy(it);
   femu_re2_destroy(&prog);
