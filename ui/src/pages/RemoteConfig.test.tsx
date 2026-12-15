@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { Route, Router } from "@solidjs/router";
-import { errAsync, okAsync } from "neverthrow";
+import { errAsync, okAsync, ResultAsync } from "neverthrow";
 import * as control from "../api/control";
 import * as rc from "../api/remoteConfig";
 import { appState } from "../state";
@@ -182,6 +182,12 @@ describe("RemoteConfig page", () => {
       fireEvent.click(ui.getByTestId("rc-publish"));
       await waitFor(() => expect(ui.getByRole("alert")).toBeTruthy());
       expect(rc.publishRemoteConfigTemplate).not.toHaveBeenCalled();
+      fireEvent.click(ui.getByTestId("rc-reapply"));
+      await ui.findByTestId("rc-diff");
+      expect(JSON.parse(editor.value).parameters).toEqual({
+        ...JSON.parse(DRAFT_A).parameters,
+        ...JSON.parse(PUBLISHED_B.body).parameters,
+      });
     });
 
     it("does not let a stale draft inherit the ETag a refresh loads", async () => {
@@ -266,19 +272,110 @@ describe("RemoteConfig page", () => {
       await waitFor(() => expect(sentIfMatch()).toEqual(["etag-fireemu-2", "etag-fireemu-2"]));
     });
 
-    it("requires explicit force for a first publish without an ETag", async () => {
+    it("rechecks unpublished state before each validation and first publish", async () => {
       vi.mocked(rc.getRemoteConfigTemplate).mockReturnValue(okAsync(UNPUBLISHED));
       const ui = mountPage();
-      const editor = (await waitFor(() =>
-        ui.getByTestId("rc-template-editor"),
-      )) as HTMLTextAreaElement;
-      fireEvent.input(editor, { target: { value: DRAFT_A } });
+      fireEvent.input(await ui.findByTestId("rc-template-editor"), { target: { value: DRAFT_A } });
+      fireEvent.click(ui.getByTestId("rc-validate"));
+      await waitFor(() =>
+        expect(rc.validateRemoteConfigTemplate).toHaveBeenCalledWith("demo-rc", DRAFT_A, "*"),
+      );
+      expect(rc.getRemoteConfigTemplate).toHaveBeenCalledTimes(2);
       fireEvent.click(ui.getByTestId("rc-publish"));
-      await ui.findByRole("alert");
-      expect(sentIfMatch()).toEqual([]);
-      fireEvent.click(ui.getByRole("checkbox"));
+      await ui.findByText(/Published version 3/);
+      expect(rc.getRemoteConfigTemplate).toHaveBeenCalledTimes(4);
+      expect(sentIfMatch()).toEqual(["*"]);
+    });
+
+    it("clears force on discard and successful publish", async () => {
+      const ui = mountPage();
+      const editor = await ui.findByTestId("rc-template-editor");
+      const force = ui.getByRole("checkbox") as HTMLInputElement;
+      fireEvent.input(editor, { target: { value: DRAFT_A } });
+      fireEvent.click(force);
+      fireEvent.click(ui.getByTestId("rc-discard-draft"));
+      expect(force.checked).toBe(false);
+      fireEvent.input(editor, { target: { value: DRAFT_A } });
+      fireEvent.click(force);
+      fireEvent.click(ui.getByTestId("rc-publish"));
+      await ui.findByText(/Published version 3/);
+      expect(sentIfMatch()).toEqual(["*"]);
+      expect(force.checked).toBe(false);
+    });
+
+    it("reapplies after validation conflicts, merging conditions by name and values atomically", async () => {
+      const condition = (name: string, expression: string) => ({ name, expression });
+      const template = (value: object, conditions: object[]) =>
+        JSON.stringify({
+          parameters: { flag: { defaultValue: value, conditionalValues: { a: value } } },
+          conditions,
+        });
+      const a = condition("a", "old");
+      const b = condition("b", "old");
+      const local = condition("a", "local");
+      const remote = condition("b", "remote");
+      const added = condition("c", "new");
+      vi.mocked(rc.getRemoteConfigTemplate)
+        .mockReturnValueOnce(
+          okAsync({ status: 200, body: template({ value: "a" }, [a, b]), etag: "v1" }),
+        )
+        .mockReturnValueOnce(
+          okAsync({
+            status: 200,
+            body: template({ useInAppDefault: true }, [a, remote, added]),
+            etag: "v2",
+          }),
+        );
+      vi.mocked(rc.validateRemoteConfigTemplate).mockReturnValueOnce(
+        errAsync({ status: 412, message: "Stale" }),
+      );
+      const ui = mountPage();
+      const editor = (await ui.findByTestId("rc-template-editor")) as HTMLTextAreaElement;
+      fireEvent.input(editor, { target: { value: template({ value: "x" }, [local, b]) } });
+      fireEvent.click(ui.getByTestId("rc-validate"));
+      const reapply = await ui.findByTestId("rc-reapply");
+      const force = ui.getByRole("checkbox") as HTMLInputElement;
+      fireEvent.click(force);
+      fireEvent.click(reapply);
+      const diff = await ui.findByRole("region", { name: /Draft changes against v2/ });
+      expect(diff.tabIndex).toBe(0);
+      const heading = ui.getByRole("heading", { name: /Draft changes against v2/ });
+      expect(heading.tabIndex).toBe(-1);
+      expect(document.activeElement).toBe(heading);
+      expect(ui.getByText(/Draft reapplied/).closest('[role="status"]')).toBeTruthy();
+      expect(force.checked).toBe(false);
+      expect(JSON.parse(editor.value)).toEqual(
+        JSON.parse(template({ value: "x" }, [local, remote, added])),
+      );
+    });
+
+    it("keeps edits made during publish and uses the returned ETag next", async () => {
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      vi.mocked(rc.publishRemoteConfigTemplate).mockReturnValueOnce(
+        ResultAsync.fromSafePromise(
+          pending.then(() => ({ status: 200, body: DRAFT_A, etag: "v3" })),
+        ),
+      );
+      const ui = mountPage();
+      const editor = (await ui.findByTestId("rc-template-editor")) as HTMLTextAreaElement;
+      fireEvent.input(editor, { target: { value: DRAFT_A } });
+      const force = ui.getByRole("checkbox") as HTMLInputElement;
+      fireEvent.click(force);
       fireEvent.click(ui.getByTestId("rc-publish"));
       await waitFor(() => expect(sentIfMatch()).toEqual(["*"]));
+      const updated = DRAFT_A.replace("local", "edited");
+      fireEvent.input(editor, { target: { value: updated } });
+      finish();
+      await ui.findByText(/Published version/);
+      expect(editor.value).toBe(updated);
+      expect(force.checked).toBe(false);
+      fireEvent.click(ui.getByTestId("rc-publish"));
+      await waitFor(() =>
+        expect(rc.publishRemoteConfigTemplate).toHaveBeenLastCalledWith("demo-rc", updated, "v3"),
+      );
     });
   });
 });
