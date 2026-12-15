@@ -6,7 +6,9 @@
 //! the attacker's domain. The guard admits only names an attacker cannot serve a page from.
 
 use fireemu_core_session::host_guard::{
-    admits, default_names, default_suffixes, AllowedHost, HostPolicy, RefusalLog, DOCS_URL,
+    admits, default_names, default_suffixes, AllowedHost, HostPolicy,
+    HttpVersion::{Http10, Http11, Http2},
+    RefusalLog, DOCS_URL,
 };
 use proptest::prelude::*;
 
@@ -19,7 +21,7 @@ fn policy(entries: &[&str], single_label: bool) -> HostPolicy {
 }
 
 fn one(policy: &HostPolicy, host: &str) -> bool {
-    admits(policy, false, [host.as_bytes()]).is_ok()
+    admits(policy, Http11, [host.as_bytes()]).is_ok()
 }
 
 #[test]
@@ -100,18 +102,18 @@ fn a_public_name_and_malformed_authorities_are_refused_by_default() {
 }
 
 #[test]
-fn a_missing_host_is_admitted_and_a_repeated_one_refused() {
+fn http10_allows_missing_host_and_refuses_repetitions() {
     let default = HostPolicy::default();
-    assert!(admits(&default, false, std::iter::empty::<&[u8]>()).is_ok());
-    assert!(admits(&default, false, [b"localhost".as_slice(), b"localhost"]).is_err());
-    assert!(admits(&default, false, [b"localhost".as_slice(), b"evil.example"]).is_err());
+    assert!(admits(&default, Http10, std::iter::empty::<&[u8]>()).is_ok());
+    assert!(admits(&default, Http10, [b"localhost".as_slice(), b"localhost"]).is_err());
+    assert!(admits(&default, Http10, [b"localhost".as_slice(), b"evil.example"]).is_err());
 }
 
 #[test]
 fn http2_is_not_checked_because_no_browser_speaks_cleartext_http2() {
     let default = HostPolicy::default();
-    assert!(admits(&default, true, [b"evil.example".as_slice()]).is_ok());
-    assert!(admits(&default, true, [b"a".as_slice(), b"b"]).is_ok());
+    assert!(admits(&default, Http2, [b"evil.example".as_slice()]).is_ok());
+    assert!(admits(&default, Http2, [b"a".as_slice(), b"b"]).is_ok());
 }
 
 #[test]
@@ -188,7 +190,7 @@ fn allowed_host_entries_are_validated() {
 fn the_refusal_names_the_host_and_the_setting() {
     let refusal = admits(
         &HostPolicy::default(),
-        false,
+        Http11,
         [b"Evil.Example:9199".as_slice()],
     )
     .expect_err("refused");
@@ -196,7 +198,7 @@ fn the_refusal_names_the_host_and_the_setting() {
     assert!(message.contains("\"evil.example\""), "{message}");
     assert!(message.contains("network.allowedHosts"), "{message}");
     // A malformed value is never echoed back.
-    let message = admits(&HostPolicy::default(), false, [b"<script>".as_slice()])
+    let message = admits(&HostPolicy::default(), Http11, [b"<script>".as_slice()])
         .expect_err("refused")
         .message();
     assert!(!message.contains("<script>"), "{message}");
@@ -204,15 +206,14 @@ fn the_refusal_names_the_host_and_the_setting() {
 }
 
 /// The PICT table (docs.local/pict/host-guard, 2-way over host shape x opt-in x allowlist x
-/// surface x profile) evaluated against an oracle written independently of the guard. Surface
-/// and profile change nothing but the HTTP version (the h2 surfaces are not checked).
+/// surface x profile) evaluated against an oracle written independently of the guard. Each row runs against all three HTTP versions.
 #[test]
 fn the_pairwise_table_matches_the_oracle() {
     let table = include_str!("data/host_guard_pict.tsv");
     let mut rows = 0;
     for line in table.lines().skip(1) {
         let fields: Vec<&str> = line.split('\t').collect();
-        let [shape, opt_in, allowlist, surface, _profile] = fields[..] else {
+        let [shape, opt_in, allowlist, _surface, _profile] = fields[..] else {
             panic!("bad row {line:?}");
         };
         let entries: &[&str] = match allowlist {
@@ -224,7 +225,6 @@ fn the_pairwise_table_matches_the_oracle() {
         };
         let single_label = opt_in == "on";
         let policy = policy(entries, single_label);
-        let http2 = surface.ends_with("-h2");
         let values: Vec<&[u8]> = match shape {
             "missing" => vec![],
             "duplicate" => vec![b"localhost:9199", b"localhost:9199"],
@@ -252,32 +252,40 @@ fn the_pairwise_table_matches_the_oracle() {
             other => panic!("{other}"),
         };
         let any = allowlist == "star";
-        let expected = http2
-            || match shape {
-                "missing"
-                | "localhost"
-                | "localhost-upper"
-                | "ns-localhost"
-                | "loopback-v4"
-                | "loopback-v6"
-                | "android-10-0-2-2"
-                | "lan-v4"
-                | "lan-v6"
-                | "docker-internal"
-                | "containers-internal"
-                | "firebaseio-ns" => true,
-                "duplicate" | "bad-port" | "non-ascii" | "userinfo" | "empty" => false,
-                "single-label" | "single-label-trailing-dot" => single_label || any,
-                "public-name" | "public-name-trailing-dot" => any,
-                "allowlisted-exact" => matches!(allowlist, "exact" | "suffix" | "star"),
-                "allowlisted-sub" => matches!(allowlist, "suffix" | "star"),
-                other => panic!("{other}"),
+        let expected = match shape {
+            "missing"
+            | "localhost"
+            | "localhost-upper"
+            | "ns-localhost"
+            | "loopback-v4"
+            | "loopback-v6"
+            | "android-10-0-2-2"
+            | "lan-v4"
+            | "lan-v6"
+            | "docker-internal"
+            | "containers-internal"
+            | "firebaseio-ns" => true,
+            "duplicate" | "bad-port" | "non-ascii" | "userinfo" | "empty" => false,
+            "single-label" | "single-label-trailing-dot" => single_label || any,
+            "public-name" | "public-name-trailing-dot" => any,
+            "allowlisted-exact" => matches!(allowlist, "exact" | "suffix" | "star"),
+            "allowlisted-sub" => matches!(allowlist, "suffix" | "star"),
+            other => panic!("{other}"),
+        };
+        for version in [Http10, Http11, Http2] {
+            let status = match version {
+                Http2 => None,
+                Http11 if shape == "missing" => Some(400),
+                _ if expected => None,
+                _ => Some(403),
             };
-        assert_eq!(
-            admits(&policy, http2, values.iter().copied()).is_ok(),
-            expected,
-            "{line}"
-        );
+            let result = admits(&policy, version, values.iter().copied());
+            assert_eq!(
+                result.err().map(|r| r.status_code()),
+                status,
+                "{line} {version:?}"
+            );
+        }
         rows += 1;
     }
     assert!(rows > 250, "{rows}");
@@ -378,8 +386,8 @@ proptest! {
     /// admitted by every wider policy.
     #[test]
     fn wider_policies_admit_a_superset(bytes in prop::collection::vec(any::<u8>(), 0..40)) {
-        let narrow = admits(&HostPolicy::default(), false, [bytes.as_slice()]).is_ok();
-        let wide = admits(&policy(&["*"], true), false, [bytes.as_slice()]).is_ok();
+        let narrow = admits(&HostPolicy::default(), Http11, [bytes.as_slice()]).is_ok();
+        let wide = admits(&policy(&["*"], true), Http11, [bytes.as_slice()]).is_ok();
         prop_assert!(!narrow || wide);
     }
 }
@@ -408,7 +416,7 @@ fn a_name_up_to_the_dns_limit_is_parsed_and_a_longer_one_refused() {
 
 #[test]
 fn the_refusal_body_is_the_google_rpc_error_shape() {
-    let body = admits(&HostPolicy::default(), false, [b"evil.example".as_slice()])
+    let body = admits(&HostPolicy::default(), Http11, [b"evil.example".as_slice()])
         .expect_err("refused")
         .body();
     assert!(
@@ -432,7 +440,7 @@ fn the_refusal_body_is_the_google_rpc_error_shape() {
 }
 
 fn refusal(host: &str) -> fireemu_core_session::host_guard::HostRefusal {
-    admits(&HostPolicy::default(), false, [host.as_bytes()]).expect_err("refused")
+    admits(&HostPolicy::default(), Http11, [host.as_bytes()]).expect_err("refused")
 }
 
 #[test]

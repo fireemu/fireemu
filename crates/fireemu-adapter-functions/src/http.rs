@@ -1990,10 +1990,15 @@ async fn respond_support_request(
     .await
 }
 
-/// The 403 a request whose `Host` the DNS-rebinding policy refuses gets, before any route runs.
+/// Reject missing or forbidden Host headers before routing.
 fn rebound_host_refusal(req: &Request<Incoming>) -> Option<Response<OutBody>> {
+    use fireemu_core_session::host_guard::HttpVersion;
     fireemu_core_session::host_guard::admits_request(
-        req.version() == hyper::Version::HTTP_2,
+        match req.version() {
+            hyper::Version::HTTP_11 => HttpVersion::Http11,
+            hyper::Version::HTTP_2 => HttpVersion::Http2,
+            _ => HttpVersion::Http10,
+        },
         req.headers()
             .get_all(hyper::header::HOST)
             .iter()
@@ -2002,7 +2007,7 @@ fn rebound_host_refusal(req: &Request<Incoming>) -> Option<Response<OutBody>> {
     .err()
     .map(|refusal| {
         typed(
-            StatusCode::FORBIDDEN,
+            StatusCode::from_u16(refusal.status_code()).unwrap_or(StatusCode::FORBIDDEN),
             fireemu_core_session::host_guard::REFUSAL_CONTENT_TYPE,
             &refusal.body(),
         )
@@ -3186,5 +3191,54 @@ mod progressive_sse_tests {
         assert_eq!(second.as_ref(), b"data: second\n\n");
         assert!(started.response.body.recv().await.is_none());
         server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::{http1, rebound_host_refusal, service_fn, typed, StatusCode, TokioIo};
+    use fireemu_core_session::host_guard::{current, install, AllowedHost, HostPolicy};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn exchange(request: &[u8]) -> std::io::Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let (server, _) = listener.accept().await?;
+        let service = service_fn(|req| async move {
+            Ok::<_, std::convert::Infallible>(
+                rebound_host_refusal(&req)
+                    .unwrap_or_else(|| typed(StatusCode::OK, "text/plain", "accepted")),
+            )
+        });
+        let connection = http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(TokioIo::new(server), service);
+        let receive = async {
+            client.write_all(request).await?;
+            let mut response = String::new();
+            client.read_to_string(&mut response).await?;
+            Ok::<_, std::io::Error>(response)
+        };
+        let (served, response) = tokio::join!(connection, receive);
+        served.map_err(std::io::Error::other)?;
+        response
+    }
+
+    #[tokio::test]
+    async fn missing_host_over_tcp() -> std::io::Result<()> {
+        let http11 = b"GET / HTTP/1.1\r\n\r\n";
+        let denied = exchange(http11).await?;
+        assert!(denied.starts_with("HTTP/1.1 400 "), "{denied}");
+        let accepted = exchange(b"GET / HTTP/1.0\r\n\r\n").await?;
+        assert!(accepted.starts_with("HTTP/1.0 200 "), "{accepted}");
+
+        let original = current();
+        install(HostPolicy::new(vec![AllowedHost::Any], false));
+        let result = exchange(http11).await;
+        install((*original).clone());
+        let denied = result?;
+        assert!(denied.starts_with("HTTP/1.1 400 "), "{denied}");
+        Ok(())
     }
 }
