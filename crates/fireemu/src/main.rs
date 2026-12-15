@@ -3960,6 +3960,44 @@ fn rules_reload_scan_count(path: &str) -> u64 {
         .unwrap_or_default()
 }
 
+#[derive(Default)]
+struct ReloadFailureTracker {
+    last_error: Option<String>,
+    retry_delay: std::time::Duration,
+}
+
+impl ReloadFailureTracker {
+    const BASE: std::time::Duration = std::time::Duration::from_millis(750);
+
+    fn delay(&self) -> std::time::Duration {
+        self.retry_delay.max(Self::BASE)
+    }
+
+    fn failure(&mut self, reason: String) -> bool {
+        let previous = self.last_error.replace(reason);
+        self.retry_delay = if previous.is_some() {
+            (self.delay() * 2).min(std::time::Duration::from_secs(8))
+        } else {
+            Self::BASE
+        };
+        previous != self.last_error
+    }
+
+    fn success(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn warn_reload_failure(
+    tracker: &mut ReloadFailureTracker,
+    context: &str,
+    error: impl std::fmt::Display,
+) {
+    if tracker.failure(error.to_string()) {
+        errln!("warning: {context}: {error}");
+    }
+}
+
 fn start_rules_reload_supervisor(
     path: String,
     label: &'static str,
@@ -3989,8 +4027,10 @@ fn start_rules_reload_supervisor(
         .map(|(_, signature, _)| *signature)
         .filter(|_| !initial_differs);
     tokio::spawn(async move {
+        let reload_context = format!("{label} reload failed; keeping the last-known-good rules");
+        let mut failures = ReloadFailureTracker::default();
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            tokio::time::sleep(failures.delay()).await;
             let Some(rules) = weak.upgrade() else {
                 return;
             };
@@ -3998,7 +4038,11 @@ fn start_rules_reload_supervisor(
                 match watched_file_off_thread(&path).await {
                     Ok(candidate) => candidate,
                     Err(reason) => {
-                        errln!("warning: {label} reload scan failed: {reason}");
+                        warn_reload_failure(
+                            &mut failures,
+                            &format!("{label} reload scan failed"),
+                            reason,
+                        );
                         continue;
                     }
                 };
@@ -4007,9 +4051,7 @@ fn start_rules_reload_supervisor(
             {
                 Ok(candidate) => candidate,
                 Err(error) => {
-                    errln!(
-                        "warning: {label} reload failed; keeping the last-known-good rules: {error}"
-                    );
+                    warn_reload_failure(&mut failures, &reload_context, error);
                     continue;
                 }
             };
@@ -4022,21 +4064,22 @@ fn start_rules_reload_supervisor(
                 stable_stamp,
                 stable_signature,
             ) {
+                failures.success();
                 continue;
             }
             #[cfg(test)]
             note_rules_reload_scan(&path);
             observed_stamp = Some(stable_stamp);
             if observed_signature == Some(stable_signature) {
+                failures.success();
                 continue;
             }
-            observed_signature = Some(stable_signature);
+            // Retry rejected content and detect restoration of the previous generation.
+            observed_signature = None;
             let source = match String::from_utf8(bytes) {
                 Ok(source) => source,
                 Err(error) => {
-                    errln!(
-                        "warning: {label} reload failed; keeping the last-known-good rules: {error}"
-                    );
+                    warn_reload_failure(&mut failures, &reload_context, error);
                     continue;
                 }
             };
@@ -4044,15 +4087,15 @@ fn start_rules_reload_supervisor(
                 Ok(candidate) => {
                     let _admitted = barrier.admit();
                     match rules.replace_loaded(candidate) {
-                        Ok(_) => errln!("note: reloaded {label} from {path}"),
-                        Err(error) => errln!(
-                            "warning: {label} reload failed; keeping the last-known-good rules: {error}"
-                        ),
+                        Ok(_) => {
+                            observed_signature = Some(stable_signature);
+                            failures.success();
+                            errln!("note: reloaded {label} from {path}");
+                        }
+                        Err(error) => warn_reload_failure(&mut failures, &reload_context, error),
                     }
                 }
-                Err(error) => errln!(
-                    "warning: {label} reload failed; keeping the last-known-good rules: {error}"
-                ),
+                Err(error) => warn_reload_failure(&mut failures, &reload_context, error),
             }
         }
     });
@@ -4079,8 +4122,10 @@ fn start_index_reload_supervisor(
     let mut observed_stamp = initial.as_ref().map(|(stamp, _, _)| *stamp);
     let mut observed_signature = initial.as_ref().map(|(_, signature, _)| *signature);
     tokio::spawn(async move {
+        let reload_context = "Firestore index reload failed; keeping the last-known-good indexes";
+        let mut failures = ReloadFailureTracker::default();
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            tokio::time::sleep(failures.delay()).await;
             let Some(backend) = weak.upgrade() else {
                 return;
             };
@@ -4088,7 +4133,11 @@ fn start_index_reload_supervisor(
                 match watched_file_off_thread(&path).await {
                     Ok(candidate) => candidate,
                     Err(reason) => {
-                        errln!("warning: Firestore index reload scan failed: {reason}");
+                        warn_reload_failure(
+                            &mut failures,
+                            "Firestore index reload scan failed",
+                            reason,
+                        );
                         continue;
                     }
                 };
@@ -4097,9 +4146,7 @@ fn start_index_reload_supervisor(
             {
                 Ok(candidate) => candidate,
                 Err(error) => {
-                    errln!(
-                        "warning: Firestore index reload failed; keeping the last-known-good indexes: {error}"
-                    );
+                    warn_reload_failure(&mut failures, reload_context, error);
                     continue;
                 }
             };
@@ -4112,30 +4159,34 @@ fn start_index_reload_supervisor(
                 stable_stamp,
                 stable_signature,
             ) {
+                failures.success();
                 continue;
             }
             let text = match String::from_utf8(bytes) {
                 Ok(text) => text,
                 Err(error) => {
-                    errln!(
-                        "warning: Firestore index reload failed; keeping the last-known-good indexes: {error}"
-                    );
+                    warn_reload_failure(&mut failures, reload_context, error);
                     continue;
                 }
             };
             match control::parse_index_file(&path, &text, checks) {
                 Ok((indexes, ttl_policies, mut notes)) => {
-                    match reload_file_text_indexes(&backend, text_reload.as_ref(), &database, &path, &text) {
+                    match reload_file_text_indexes(
+                        &backend,
+                        text_reload.as_ref(),
+                        &database,
+                        &path,
+                        &text,
+                    ) {
                         Ok(text_notes) => notes.extend(text_notes),
                         Err(error) => {
-                            errln!(
-                                "warning: Firestore index reload failed; keeping the last-known-good indexes: {error}"
-                            );
+                            warn_reload_failure(&mut failures, reload_context, error);
                             continue;
                         }
                     }
                     if backend.replace_database_indexes(&database, indexes) {
                         backend.replace_shared_ttl_catalog(&database, ttl_policies);
+                        failures.success();
                         observed_stamp = Some(stable_stamp);
                         observed_signature = Some(stable_signature);
                         errln!("note: reloaded Firestore indexes for {database} from {path}");
@@ -4143,14 +4194,14 @@ fn start_index_reload_supervisor(
                             errln!("note: {note}");
                         }
                     } else {
-                        errln!(
-                            "warning: Firestore index reload failed; keeping the last-known-good indexes: index catalog lock poisoned"
+                        warn_reload_failure(
+                            &mut failures,
+                            reload_context,
+                            "index catalog lock poisoned",
                         );
                     }
                 }
-                Err(error) => errln!(
-                    "warning: Firestore index reload failed; keeping the last-known-good indexes: {error}"
-                ),
+                Err(error) => warn_reload_failure(&mut failures, reload_context, error),
             }
         }
     });
@@ -6159,6 +6210,34 @@ rwIDAQAB
 #[cfg(test)]
 mod config_reload_tests {
     use super::*;
+
+    #[test]
+    fn nfrload_1_repeated_failure_is_quiet_and_backoff_is_capped() {
+        let mut tracker = ReloadFailureTracker::default();
+        for (attempt, millis) in [750, 1500, 3000, 6000, 8000, 8000].into_iter().enumerate() {
+            assert_eq!(tracker.failure("missing".into()), attempt == 0);
+            assert_eq!(tracker.delay(), std::time::Duration::from_millis(millis));
+        }
+        assert!(tracker.failure("permission denied".into()));
+        assert_eq!(tracker.delay(), std::time::Duration::from_secs(8));
+        assert!(!tracker.failure("permission denied".into()));
+        assert!(tracker.failure("missing".into()));
+    }
+
+    #[test]
+    fn nfrload_2_recovery_resets_warning_and_delay() {
+        let mut tracker = ReloadFailureTracker::default();
+        let base = std::time::Duration::from_millis(750);
+        assert_eq!(tracker.delay(), base);
+        assert!(tracker.failure("missing".into()));
+        assert!(!tracker.failure("missing".into()));
+        assert_eq!(tracker.delay(), base * 2);
+        tracker.success();
+        assert_eq!(tracker.delay(), base);
+        assert!(tracker.failure("missing".into()));
+        assert_eq!(tracker.delay(), base);
+        assert!(!tracker.failure("missing".into()));
+    }
 
     #[test]
     fn diagnostic_text_only_escapes_controls_and_format_characters() {
