@@ -134,6 +134,11 @@ fn is_key_byte(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '/'
 }
 
+/// ECMAScript `\s` includes BOM and excludes NEXT LINE, unlike Unicode White_Space.
+fn is_js_whitespace(c: char) -> bool {
+    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
+}
+
 /// Parses one dotenv file, collecting the lines it could not read rather than failing on the
 /// first (`parse`).
 #[must_use]
@@ -147,26 +152,26 @@ pub fn parse(data: &str) -> Parsed {
             None => (rest, ""),
         };
         rest = tail;
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches(is_js_whitespace);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let assignment = trimmed
             .strip_prefix("export ")
             .unwrap_or(trimmed)
-            .trim_start();
+            .trim_start_matches(is_js_whitespace);
         let Some(eq) = assignment.find('=') else {
             out.errors.push(trimmed.to_owned());
             continue;
         };
-        let key = assignment[..eq].trim();
+        let key = assignment[..eq].trim_matches(is_js_whitespace);
         if key.is_empty() || !key.chars().all(is_key_byte) {
             out.errors.push(trimmed.to_owned());
             continue;
         }
         // A quoted value may run past the end of its line; the official pattern's `s` flag
         // lets its quoted alternatives cross newlines.
-        let after = assignment[eq + 1..].trim_start_matches([' ', '\t', '\u{b}', '\u{c}']);
+        let after = assignment[eq + 1..].trim_start_matches(is_js_whitespace);
         let (value, remainder) = read_value(after, rest);
         rest = remainder;
         out.envs.insert(key.to_owned(), value);
@@ -175,13 +180,23 @@ pub fn parse(data: &str) -> Parsed {
 }
 
 /// Reads one value starting at `head` (the rest of its own line), continuing into `tail` (the
-/// rest of the file) when it opens a quote that its line does not close.
+/// rest of the file) for quoted values.
 fn read_value<'a>(head: &str, tail: &'a str) -> (String, &'a str) {
+    // Only a quote can start a value on a later line. Leave other lines for the parser.
+    let (head, tail) = if head.is_empty() {
+        let next = tail.trim_start_matches(is_js_whitespace);
+        if !next.starts_with(['\'', '"']) {
+            return (String::new(), tail);
+        }
+        next.split_once('\n').unwrap_or((next, ""))
+    } else {
+        (head, tail)
+    };
     let quote = head.chars().next().filter(|c| *c == '\'' || *c == '"');
     let Some(quote) = quote else {
         // Unquoted: everything up to the first `#`, trimmed.
         let end = head.find('#').unwrap_or(head.len());
-        return (head[..end].trim().to_owned(), tail);
+        return (head[..end].trim_matches(is_js_whitespace).to_owned(), tail);
     };
     let body = &head[quote.len_utf8()..];
     if let Some(end) = find_close(body, quote) {
@@ -356,6 +371,36 @@ mod tests {
                 ("K".to_owned(), "line one\nline two".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn dotenv_uses_ecmascript_whitespace() {
+        let parsed = parse_strict(
+            "A=\u{3000}\"one\"\nB=\u{3000}'two'\nC=\u{85}three\u{85} # comment\nD=\u{feff}four\u{feff}\n",
+        )
+        .unwrap();
+        assert_eq!(parsed["A"], "one");
+        assert_eq!(parsed["B"], "two");
+        assert_eq!(parsed["C"], "\u{85}three\u{85}");
+        assert_eq!(parsed["D"], "four");
+        assert_eq!(parse_strict("FOO=x\u{85}").unwrap()["FOO"], "x\u{85}");
+    }
+
+    #[test]
+    fn quoted_values_can_start_after_a_newline() {
+        assert_eq!(parse_strict("\nFOO=\n\"blah\"\n").unwrap()["FOO"], "blah");
+        let parsed = parse_strict("FOO= \r\n\t 'a\\nb'\r\nBAR=1\r\n").unwrap();
+        assert_eq!(parsed["FOO"], r"a\nb");
+        assert_eq!(parsed["BAR"], "1");
+    }
+
+    #[test]
+    fn empty_values_leave_the_next_assignment_intact() {
+        let parsed = parse_strict("FOO=\nBAR=1\n").unwrap();
+        assert_eq!(parsed["FOO"], "");
+        assert_eq!(parsed["BAR"], "1");
+        assert_eq!(parse_strict("FOO=\n").unwrap()["FOO"], "");
+        assert!(parse_strict("FOO=\ninvalid\n").is_err());
     }
 
     #[test]
