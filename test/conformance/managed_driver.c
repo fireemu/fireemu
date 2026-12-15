@@ -1,5 +1,6 @@
 /* Exercise the production codec directly. No filesystem or daemon is involved. */
 #include "femu_fs_managed_export_codec.h"
+#include "femu_services.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -46,6 +47,19 @@ int main(int argc, char **argv) {
     femu_fs_managed_doc_t *docs;
     ok = femu_fs_managed_read_output(input, 100, &arena, &docs, &count, &bytes, &error) == FEMU_FS_IMP_OK;
     if (ok) printf("%zu %llu\n", count, (unsigned long long)bytes);
+    for (size_t i = 0; ok && i < count; i++) {
+      const femu_value_t values[] = {
+        {.kind = FEMU_VAL_STRING, .u.slice_val = docs[i].project},
+        {.kind = FEMU_VAL_STRING, .u.slice_val = docs[i].database},
+        {.kind = FEMU_VAL_STRING, .u.slice_val = docs[i].rel_path},
+        docs[i].fields_map
+      };
+      for (size_t j = 0; ok && j < sizeof(values) / sizeof(values[0]); j++) {
+        femu_slice_t json;
+        ok = femu_fs_value_to_json(&values[j], &arena, &json) &&
+             fwrite(json.ptr, 1, json.len, stdout) == json.len && putchar('\n') != EOF;
+      }
+    }
   }
   femu_arena_destroy(&arena);
   return ok && !ferror(stdout) ? 0 : 1;

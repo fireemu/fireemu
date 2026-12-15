@@ -265,6 +265,11 @@ static void hosting_requests(int root) {
   exchange_asset(srv, "/page", "range", "bytes=-9", 206, "Content-Range: bytes 0-8/9", "page.html");
   exchange_asset(srv, "/page", "range", "bytes=-2", 206, "Content-Range: bytes 7-8/9", "ml");
   exchange_asset(srv, "/page", "range", "bytes=9-", 416, "Content-Range: bytes */9", "");
+  const struct timespec before_epoch[2] = {{-1, 0}, {-1, 0}};
+  CHECK(utimensat(root, "page.html", before_epoch, 0) == 0);
+  exchange_asset(srv, "/page", NULL, NULL, 200, "Last-Modified: Wed, 31 Dec 1969 23:59:59 GMT\r\n", "page.html");
+  exchange_asset(srv, "/page", "if-modified-since", "Wed, 31 Dec 1969 23:59:58 GMT", 200, NULL, "page.html");
+  exchange_asset(srv, "/page", "if-modified-since", "Wed, 31 Dec 1969 23:59:59 GMT", 304, NULL, "");
   const struct timespec stamp[2] = {{946684800, 0}, {946684800, 0}};
   CHECK(utimensat(root, "page.html", stamp, 0) == 0);
   exchange_asset(srv, "/page", "if-modified-since", "Fri, 31 Dec 1999 23:59:59 GMT", 200, NULL, "page.html");

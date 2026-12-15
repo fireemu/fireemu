@@ -758,7 +758,7 @@
         "native/hosting/"
       ],
       "oracle_kind": "product",
-      "oracle_name": "fireemu daemon & CLI (public-rest-core + public-rest-functions)",
+      "oracle_name": "fireemu daemon & CLI (public-rest-core + public-rest-functions + public-rest-dotenv)",
       "oracle_version": "fireemu 0.79.4",
       "requires": [
         "FEMU_FIREEMU_REFERENCE",
@@ -902,7 +902,8 @@
       "source_dirs": [
         "tools/diff-oracle/",
         "tools/conformance-oracle/",
-        "tools/grpc-oracle/"
+        "tools/grpc-oracle/",
+        "tools/http-sig-oracle/"
       ],
       "oracle_kind": "library",
       "oracle_name": "reference Cargo.lock protocol/parser crate pins",
@@ -922,10 +923,10 @@
         "native/re2/"
       ],
       "oracle_kind": "spec+library",
-      "oracle_name": "Go/RE2 full re2-exhaustive.txt.bz2 (106,880 patterns) & fireemu-core-rules regex",
+      "oracle_name": "Go/RE2 full re2-exhaustive.txt.bz2 (107,012 patterns) & fireemu-core-rules regex",
       "oracle_version": "Go regexp/testdata, Unicode 18.0.0, fireemu 0.79.4",
       "requires": [],
-      "parser": "conformance_re2"
+      "parser": "conformance_re2_exhaustive"
     },
     {
       "target": "conformance-ws-autobahn",

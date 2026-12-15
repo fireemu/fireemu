@@ -66,10 +66,10 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "related") && argc == 3) return http_related(body, argv[2]);
   if (!strcmp(argv[1], "date") && argc == 3) {
     if (!setlocale(LC_TIME, argv[2])) return 3;
-    struct tm date = {0};
+    time_t date = 0;
     char out[64];
     if (!hosting_parse_date((char *)input, &date)) printf("invalid");
-    else if (hosting_format_date(timegm(&date), out)) printf("%s", out);
+    else if (hosting_format_date(date, out)) printf("%s", out);
     else return 4;
   } else if (!strcmp(argv[1], "range") && argc == 3) {
     size_t start, len;
@@ -103,6 +103,9 @@ int main(int argc, char **argv) {
     if (!femu_arena_init(&a, 4096)) return 5;
     femu_st_form_result_t rc = femu_storage_parse_form_data(femu_slice_from_cstr(argv[2]), body, &a, &form, &error);
     if (!strcmp(argv[1], "form-error")) {
+      if (rc == FEMU_ST_FORM_OK) printf("ok:");
+      else if (rc == FEMU_ST_FORM_REFUSED) printf("refused:");
+      else { femu_arena_destroy(&a); return 5; }
       emit(error);
     } else if (rc == FEMU_ST_FORM_REFUSED) printf("invalid");
     else if (rc == FEMU_ST_FORM_OK) {

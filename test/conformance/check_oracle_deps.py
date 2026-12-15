@@ -2,9 +2,9 @@
 """Verify that protocol and behavior-defining crate versions in the Rust conformance/diff
 oracles match the reference fireemu Cargo.lock.
 
-Checks tools/diff-oracle/Cargo.lock, tools/conformance-oracle/Cargo.lock and
-tools/grpc-oracle/Cargo.lock against $FEMU_REFERENCE_REPO/Cargo.lock. Fails if any tracked
-crate resolves to a version not used by the reference product.
+Checks tools/diff-oracle/Cargo.lock, tools/conformance-oracle/Cargo.lock, tools/grpc-oracle/Cargo.lock and
+tools/http-sig-oracle/Cargo.lock against $FEMU_REFERENCE_REPO/Cargo.lock. Fails if any tracked
+crate differs from the reference or the independent multipart oracle pin.
 """
 from __future__ import annotations
 
@@ -18,12 +18,21 @@ ORACLES = (
     "tools/diff-oracle/Cargo.lock",
     "tools/conformance-oracle/Cargo.lock",
     "tools/grpc-oracle/Cargo.lock",
+    "tools/http-sig-oracle/Cargo.lock",
 )
 TRACKED_CRATES = (
     "bytes",
     "h2",
     "http",
+    "http-body-util",
+    "httparse",
+    "httpdate",
     "hyper",
+    "hyper-util",
+    "multer",
+    "rsa",
+    "sha2",
+    "futures-util",
     "jiff-tzdb",
     "prost",
     "prost-types",
@@ -34,6 +43,10 @@ TRACKED_CRATES = (
     "toml_parser",
     "tonic",
 )
+
+# The reference has its own multipart parser. Multer is an independent comparator.
+HTTP_REQUIRED = {"bytes", "futures-util", "http", "http-body-util", "httparse", "httpdate",
+                 "hyper", "hyper-util", "multer", "rsa", "serde_json", "sha2", "tokio"}
 
 PKG_RE = re.compile(r'\[\[package\]\]\nname = "([^"]+)"\nversion = "([^"]+)"')
 
@@ -64,16 +77,17 @@ def main() -> int:
             continue
         oracle_pkgs = parse_lock(lock_path)
         for crate in TRACKED_CRATES:
-            if crate not in oracle_pkgs:
+            required = rel == "tools/http-sig-oracle/Cargo.lock" and crate in HTTP_REQUIRED
+            if not required and crate not in oracle_pkgs:
                 continue
             checked += 1
-            got = oracle_pkgs[crate]
-            want = ref_pkgs.get(crate, set())
-            if not got.issubset(want):
+            got = oracle_pkgs.get(crate, set())
+            want = {"3.1.0"} if crate == "multer" else ref_pkgs.get(crate, set())
+            if not got or not got.issubset(want):
                 mismatches += 1
                 print(
                     f"FAIL: {rel}: {crate} resolved to {sorted(got)}, "
-                    f"reference Cargo.lock has {sorted(want)}",
+                    f"expected versions {sorted(want)}",
                     file=sys.stderr,
                 )
     print(f"oracle-deps: {checked} crate pins checked across {len(ORACLES)} lockfiles, {mismatches} mismatches")

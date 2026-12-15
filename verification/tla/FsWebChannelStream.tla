@@ -3,10 +3,10 @@ EXTENDS Naturals
 CONSTANT AllowStale
 (* Issued responses include the handshake. A replacement replays from ack, even when
    the application stream has ended. A keepalive leaves all delivery counters intact. *)
-VARIABLES owner, pending, cursor, committed, ack, issued, accepted, ended, stale
-vars == <<owner, pending, cursor, committed, ack, issued, accepted, ended, stale>>
+VARIABLES owner, pending, cursor, committed, ack, issued, accepted, ended, stale, heartbeat
+vars == <<owner, pending, cursor, committed, ack, issued, accepted, ended, stale, heartbeat>>
 Init == /\ owner = 0 /\ pending = 0 /\ cursor = 0 /\ committed = 0
-        /\ ack = 0 /\ issued = 0 /\ accepted = 0 /\ ended = FALSE /\ stale = FALSE
+        /\ ack = 0 /\ issued = 0 /\ accepted = 0 /\ ended = FALSE /\ stale = FALSE /\ heartbeat = FALSE
 Attach == /\ owner < 3 /\ owner' = owner + 1 /\ cursor' = ack
           /\ UNCHANGED <<pending, committed, ack, issued, accepted, ended, stale>>
 Write == /\ ~ended /\ issued < 3
@@ -26,7 +26,15 @@ Flush == /\ pending > 0 /\ pending' = 0
 Ack == /\ ack < cursor /\ ack' = cursor
        /\ UNCHANGED <<owner, pending, cursor, committed, issued, accepted, ended, stale>>
 Terminate == /\ ~ended /\ ended' = TRUE /\ UNCHANGED <<owner, pending, cursor, committed, ack, issued, accepted, stale>>
-Next == Attach \/ Write \/ Prepare \/ Flush \/ Ack \/ Terminate \/ (ended /\ pending = 0 /\ UNCHANGED vars)
+Delivery == <<owner, pending, cursor, committed, ack, issued, accepted, ended, stale>>
+Keepalive == /\ owner > 0 /\ pending = 0 /\ cursor = issued /\ ~ended
+             /\ heartbeat' = ~heartbeat /\ UNCHANGED Delivery
+Next == \/ /\ Attach \/ Write \/ Prepare \/ Flush \/ Ack \/ Terminate
+           /\ UNCHANGED heartbeat
+        \/ Keepalive
+        \/ (ended /\ pending = 0 /\ UNCHANGED vars)
+Replay == [][owner' # owner => cursor' = ack]_vars
+Idle == [][heartbeat' # heartbeat => UNCHANGED Delivery]_vars
 OnlyOwner == ~stale
 Safe == /\ ack <= cursor /\ cursor <= committed /\ committed <= issued
         /\ (issued = 0 \/ accepted < issued)

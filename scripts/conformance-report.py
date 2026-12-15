@@ -263,6 +263,12 @@ def parse_conformance_ws(text: str):
     return total, int(m.group(5)), 0, f"{m.group(1)} RFC + {m.group(2)} mutants{pict_part} + {m.group(4)} keys"
 
 
+def parse_conformance_re2_exhaustive(text: str):
+    if not re.search(r"^re2:\s+107956\s+regexps\b", text, re.M):
+        return None, None, None, ""
+    return parse_conformance_re2(text)
+
+
 def parse_conformance_re2(text: str):
     m = re.search(
         r"re2:\s+(\d+)\s+regexps.*?,\s+(\d+)\s+pairs compared with RE2\s+\((\d+)\s+pinned differences.*?,\s+(\d+)\s+lines compared with the reference;\s+(\d+)\s+failures",
@@ -469,11 +475,12 @@ def parse_conformance_h2spec(text: str):
 def parse_diff_test_public_rest(text: str):
     # Count executed python differential script invocations echoed by make/scripts.
     # The recipes are silent (@), so count the scripts they run from the Makefile; set -e stops at the first failure.
-    if not text.strip():
+    dotenv = re.search(r"^Functions dotenv: 36 CLI matches, (\d+) known Rust differences$", text, re.M)
+    if not dotenv:
         return None, None, None, ""
     recipe, keep = [], False
     for line in DEFAULT_MAKEFILE.read_text(encoding="utf-8").splitlines():
-        if re.match(r"^public-rest-(core|functions):", line):
+        if re.match(r"^public-rest-(core|functions|dotenv):", line):
             keep = True
             continue
         if keep and not line.startswith("\t"):
@@ -483,7 +490,7 @@ def parse_diff_test_public_rest(text: str):
     body = "\n".join(recipe)
     loop = sum(len(m.split()) for m in re.findall(r"for name in ([^;]*);", body))
     direct = len(re.findall(r"test/differential/[A-Za-z0-9_]+\.py", body))
-    return loop + direct, 0, 0, "public-rest-core + public-rest-functions scripts (counted from the Makefile recipes)"
+    return loop + direct, 0, int(dotenv.group(1)), "public-rest-core + public-rest-functions + public-rest-dotenv scripts (counted from the Makefile recipes)"
 
 
 def _regex_parser(pattern, inputs_of, diffs_of, known_of, detail_of=lambda m: ""):
@@ -527,8 +534,9 @@ parse_conformance_proto_diag = _regex_parser(
 parse_conformance_toml_spec = _regex_parser(
     r"(\d+) valid, (\d+) invalid, (\d+) differences",
     lambda m: int(m.group(1)) + int(m.group(2)), lambda m: int(m.group(3)), lambda m: 0)
+# Reject cached partial runs, including --only and missing official fixtures.
 parse_conformance_sdk = _regex_parser(
-    r"sdk-interop:\s+(\d+)\s+scenarios\s+\((\d+)\s+official-fixture checks\),\s+(\d+)\s+pinned differences,\s+(\d+)\s+failures",
+    r"sdk-interop:\s+(17)\s+scenarios\s+\((11)\s+official-fixture checks\),\s+(\d+)\s+pinned differences,\s+(\d+)\s+failures",
     lambda m: int(m.group(1)), lambda m: int(m.group(4)), lambda m: int(m.group(3)),
     lambda m: f"{m.group(2)} official-fixture checks")
 
@@ -563,6 +571,7 @@ PARSERS = {
     "conformance_json_esf": parse_conformance_json_esf,
     "conformance_ws": parse_conformance_ws,
     "conformance_re2": parse_conformance_re2,
+    "conformance_re2_exhaustive": parse_conformance_re2_exhaustive,
     "conformance_utf8": parse_conformance_utf8,
     "conformance_misc": parse_conformance_misc,
     "diff_proto_conformance": parse_diff_proto_conformance,

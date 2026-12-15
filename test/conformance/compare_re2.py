@@ -290,15 +290,33 @@ def main():
     goroot = subprocess.run(["go", "env", "GOROOT"], capture_output=True, text=True, check=True).stdout.strip()
     testdata = os.path.join(goroot, "src", "regexp", "testdata")
 
+    def checked_patterns(stream, count, digest):
+        fingerprint = hashlib.sha256()
+
+        def lines():
+            for line in stream:
+                fingerprint.update(line.encode("utf-8"))
+                yield line
+
+        actual = 0
+        for item in iter_search(lines()):
+            actual += 1
+            yield item
+        if actual != count or fingerprint.hexdigest() != digest:
+            raise SystemExit(f"RE2 corpus changed: {actual} patterns (expected {count}), SHA-256 {fingerprint.hexdigest()}")
+
     def all_tests():
         with open(os.path.join(testdata, "re2-search.txt"), encoding="utf-8", newline="\n") as f:
-            yield from iter_search(f)
+            yield from checked_patterns(f, 944, "b6876d87b65a31a3d909f58f7100d9f7b501dfd4c79c3e6a73c50868de434c9d")
         if args.exhaustive != 0:
             limit = None if args.exhaustive < 0 else args.exhaustive
             with bz2.open(
                 os.path.join(testdata, "re2-exhaustive.txt.bz2"), "rt", encoding="utf-8", newline="\n"
             ) as f:
-                yield from iter_search(f, limit)
+                if limit is None:
+                    yield from checked_patterns(f, 107012, "928b1d9f2428385e4fbce4354ca987c68a169f76f86394291988f4918513dafd")
+                else:
+                    yield from iter_search(f, limit)
 
     with open(EXHAUSTIVE_BASELINE if args.exhaustive < 0 else BASELINE, encoding="utf-8") as f:
         base = json.load(f)

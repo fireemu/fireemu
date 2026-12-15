@@ -83,7 +83,7 @@ static void send_part(femu_server_t *srv, femu_conn_t *c, bool keep_alive, const
 }
 
 /* `channel_http_response`: the reply with the data port's `cors_headers` (the loopback origin or `*`, credentials,
- * the methods, `Vary: Origin` with an origin, and the exposed session headers). */
+ * the methods, `Vary: origin` with an origin, and the exposed session headers). */
 static void send_reply(femu_server_t *srv, femu_conn_t *c, femu_slice_t origin, bool keep_alive,
                        const femu_wc_reply_t *reply) {
   femu_http_header_t h[8];
@@ -96,41 +96,44 @@ static void send_reply(femu_server_t *srv, femu_conn_t *c, femu_slice_t origin, 
   h[n++].value = femu_slice_from_cstr("GET, POST, PUT, PATCH, DELETE, OPTIONS");
   if (origin.len > 0U) {
     h[n].name = femu_slice_from_cstr("Vary");
-    h[n++].value = femu_slice_from_cstr("Origin");
+    h[n++].value = femu_slice_from_cstr("origin");
   }
   h[n].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
   h[n++].value = femu_slice_from_cstr("x-http-session-id, x-http-initial-response, content-type");
-  if (reply->session_id.len > 0U) {
-    h[n].name = femu_slice_from_cstr("X-HTTP-Session-Id");
-    h[n++].value = reply->session_id;
-  }
   femu_arena_t arena;
   if (!femu_arena_init(&arena, reply->body.len + 1024U)) {
     femu_server_close_conn(srv, c);
     return;
   }
   if (reply->streaming) {
-    char *head = femu_arena_alloc(&arena, origin.len + 1024U);
+    const size_t capacity = origin.len + 1024U;
+    char *head = femu_arena_alloc(&arena, capacity);
     if (!head) {
       femu_arena_destroy(&arena);
       femu_server_close_conn(srv, c);
       return;
     }
-    int size = snprintf(head, origin.len + 1024U,
-        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: %s\r\n"
-        "Access-Control-Allow-Origin: %.*s\r\nAccess-Control-Allow-Credentials: true\r\n"
-        "Access-Control-Expose-Headers: x-http-session-id, x-http-initial-response, content-type\r\n"
-        "Vary: Origin\r\nCache-Control: no-store\r\n\r\n",
-        reply->content_type, (int)h[0].value.len, h[0].value.ptr);
-    // tmt:ignore[comparison-boundary,integer-threshold,comparison-margin] The fixed headers and internal MIME type add over 1 and under 512 bytes. The only variable field fits origin.len or one wildcard.
-    if (size < 0 || (size_t)size >= origin.len + 1024U ||
-        !femu_server_send_conn_raw(srv, c, (uint8_t *)head, (size_t)size, false)) {
+    /* Serialize the same CORS headers for both reply types. Only a full reply may carry a session ID. */
+    int size = snprintf(head, capacity, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: %s\r\n", reply->content_type);
+    size_t used = size < 0 ? capacity : (size_t)size;
+    for (size_t i = 0U; i < n && used < capacity; i++) {
+      size = snprintf(head + used, capacity - used, "%.*s: %.*s\r\n", (int)h[i].name.len,
+                      (const char *)h[i].name.ptr, (int)h[i].value.len, (const char *)h[i].value.ptr);
+      used = size < 0 ? capacity : used + (size_t)size;
+    }
+    if (used <= capacity - 2U) memcpy(head + used, "\r\n", 2U);
+    if (used > capacity - 2U ||
+        !femu_server_send_conn_raw(srv, c, (uint8_t *)head, used + 2U, false)) {
       femu_server_close_conn(srv, c);
     } else {
       send_part(srv, c, keep_alive, reply);
     }
     femu_arena_destroy(&arena);
     return;
+  }
+  if (reply->session_id.len > 0U) {
+    h[n].name = femu_slice_from_cstr("X-HTTP-Session-Id");
+    h[n++].value = reply->session_id;
   }
   femu_slice_t wire;
   if (femu_http1_format_response(&arena, reply->status, reply->reason, reply->content_type, h, n, reply->body,
