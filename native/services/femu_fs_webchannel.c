@@ -3,7 +3,7 @@
 
 #include "femu_fs_webchannel_policy.h"
 
-/* Only the backchannel cursor policy is registered for PAL translation. */
+/* Only the backchannel delivery policy is registered for PAL translation. */
 #ifndef C2PULSE
 
 #include "femu_fs_webchannel.h"
@@ -336,6 +336,7 @@ struct femu_wc_session {
   /* The held back channel (`backchannel_owner`): its connection and what it waits for. */
   uint64_t generation;
   bool held;
+  bool streaming;
   void *held_conn;
   uint64_t held_conn_gen;
   bool held_keep_alive;
@@ -438,12 +439,14 @@ static void close_stream(femu_wc_hub_t *hub, femu_wc_session_t *s) {
 
 static void send_held(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_reply_t *reply) {
   if (!s->held) return;
-  s->held = false;
+  femu_wc_reply_t part = *reply;
+  part.streaming = s->streaming;
+  s->held = part.action == FEMU_WC_REPLY_HOLD;
   if (hub->send != NULL) {
     hub->send(hub->send_ctx, s->held_conn, s->held_conn_gen,
-              femu_slice_from_bytes(s->origin, s->origin_len), s->held_keep_alive, reply);
+              femu_slice_from_bytes(s->origin, s->origin_len), s->held_keep_alive, &part);
   }
-  s->held_conn = NULL;
+  if (!s->held) s->held_conn = NULL;
 }
 
 static femu_wc_reply_t text_reply(uint16_t status, const char *reason, const char *body) {
@@ -641,14 +644,19 @@ static bool acknowledge(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t aid, 
   return true;
 }
 
-/* Completes the held back channel with the pending arrays (2307 `backchannel_loop`, one batch per response). */
+/* Commit each batch before sending it. Only the client can acknowledge it. */
 static void serve_held(femu_wc_hub_t *hub, femu_wc_session_t *s) {
   if (!s->held) return;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return;
   femu_wc_reply_t r;
   size_t first = 0U, count = 0U, units = 0U;
-  if (pending_batch(s, s->held_cursor, &first, &count, &units) && batch_reply(s, first, count, &arena, &r)) {
+  while (s->held && pending_batch(s, s->held_cursor, &first, &count, &units) && batch_reply(s, first, count, &arena, &r)) {
+    s->held_cursor = s->out[first + count - 1U].aid;
+    if (femu_wc_continue(s->streaming, s->stream_ended, s->acknowledged_aid, s->terminal_aid)) {
+      r.action = FEMU_WC_REPLY_HOLD;
+      s->held_deadline_ms = s->last_seen_ms + FEMU_WC_KEEPALIVE_MS;
+    }
     send_held(hub, s, &r);
   }
   femu_arena_destroy(&arena);
@@ -1132,22 +1140,24 @@ static void backchannel(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_
   femu_wc_reply_t empty = text_reply(200U, "OK", "");
   send_held(hub, s, &empty);
   size_t first = 0U, count = 0U, units = 0U;
+  *reply = text_reply(200U, "OK", "");
   if (pending_batch(s, acked, &first, &count, &units)) {
-    if (!batch_reply(s, first, count, arena, reply)) *reply = text_reply(500U, "Internal Server Error", "out of memory");
-    return;
+    if (!batch_reply(s, first, count, arena, reply)) {
+      *reply = text_reply(500U, "Internal Server Error", "out of memory");
+      return;
+    }
+    acked = s->out[first + count - 1U].aid;
+    reply->streaming = !long_poll;
+    if (!femu_wc_continue(!long_poll, s->stream_ended, s->acknowledged_aid, s->terminal_aid)) return;
   }
-  /* (An ended stream whose last array was acknowledged ended the session in `acknowledge` above.) */
+  s->streaming = reply->streaming = !long_poll;
   s->held = true;
   s->held_conn = conn;
   s->held_conn_gen = conn_gen;
   s->held_keep_alive = keep_alive;
   s->held_cursor = acked;
   s->held_deadline_ms = now_ms + (long_poll ? wait : FEMU_WC_KEEPALIVE_MS);
-  memset(reply, 0, sizeof(*reply));
   reply->action = FEMU_WC_REPLY_HOLD;
-  reply->status = 200U;
-  reply->reason = "OK";
-  reply->content_type = k_text_plain;
 }
 
 /* Removes the sessions that ended for good (terminated, idle without a back channel, or past their terminal
@@ -1246,12 +1256,21 @@ void femu_wc_oversized(femu_wc_hub_t *hub, femu_wc_kind_t kind, femu_slice_t que
 void femu_wc_tick(femu_wc_hub_t *hub, uint64_t now_ms) {
   for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
     femu_wc_session_t *s = &hub->sessions[i];
-    if (!s->used || !s->held || now_ms < s->held_deadline_ms) continue;
+    if (!s->used || !s->held) continue;
+    // tmt:ignore[comparison-boundary,comparison-margin:s->held_cursor < ((unsigned long long)(s->next_aid) + 1ULL)] At equality pending_batch finds no later array and sends nothing.
+    if (s->streaming && s->held_cursor < s->next_aid) serve_held(hub, s);
+    if (!s->held || now_ms < s->held_deadline_ms) continue;
     femu_arena_t arena;
     if (!femu_arena_init(&arena, 256U)) continue;
     femu_wc_reply_t r;
     /* Silence: a framed keep-alive (a completed request with no bytes would be an error to the client). */
-    if (noop_reply(s->held_cursor, &arena, &r)) send_held(hub, s, &r);
+    if (noop_reply(s->held_cursor, &arena, &r)) {
+      if (s->streaming) {
+        r.action = FEMU_WC_REPLY_HOLD;
+        s->held_deadline_ms = now_ms + FEMU_WC_KEEPALIVE_MS;
+      }
+      send_held(hub, s, &r);
+    }
     femu_arena_destroy(&arena);
     s->last_seen_ms = now_ms; /* the response released: `BackchannelBody::release` touches the session */
   }

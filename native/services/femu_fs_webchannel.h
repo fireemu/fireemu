@@ -103,6 +103,7 @@ typedef enum {
 
 typedef struct {
   femu_wc_action_t action;
+  bool streaming;
   uint16_t status;
   const char *reason;
   const char *content_type; /* NULL: no `Content-Type` */
@@ -112,7 +113,7 @@ typedef struct {
 
 typedef struct femu_wc_hub femu_wc_hub_t;
 
-/* Completes a held back channel: `conn` and `conn_gen` are what `femu_wc_handle` was given, `origin` is the one its
+/* Sends a batch (HOLD) or completes a held back channel (FULL): `conn` and `conn_gen` are what `femu_wc_handle` was given, `origin` is the one its
  * request carried. The callback answers the connection (or ignores it when it is gone). */
 typedef void (*femu_wc_send_fn)(void *ctx, void *conn, uint64_t conn_gen, femu_slice_t origin, bool keep_alive,
                                 const femu_wc_reply_t *reply);

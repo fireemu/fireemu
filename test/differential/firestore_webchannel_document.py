@@ -1,4 +1,4 @@
-"""Compare a single Firestore document subscription over public CI=1 WebChannel."""
+"""Compare public Firestore WebChannel subscriptions and write streams in both delivery modes."""
 import argparse
 import base64
 import csv
@@ -82,7 +82,8 @@ def frames(body):
 
 
 class Subscription:
-    def __init__(self, host, target, database=DATABASE, token="owner"):
+    def __init__(self, host, target, database=DATABASE, token="owner", rpc="Listen"):
+        self.channel = CHANNEL.replace("Listen", rpc)
         self.token = token
         self.host = host
         self.aid = 0
@@ -97,7 +98,7 @@ class Subscription:
         form = None if target is None else urlencode({
             "count": 1, "ofs": offset, "req0___data__": json.dumps(target, separators=(",", ":")),
         })
-        return request(self.host, method, CHANNEL + "?" + urlencode(params), form,
+        return request(self.host, method, self.channel + "?" + urlencode(params), form,
                        token=self.token, content_type="application/x-www-form-urlencoded")
 
     def forward(self, target):
@@ -319,14 +320,6 @@ def check_resume_refusals(binary, profile, reference):
 def check_unsupported(binary):
     with daemon(binary, "emulator", False) as ready:
         host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
-        subscription = Subscription(host, add_target())
-        status, _, body = subscription.http("GET", {
-            "SID": subscription.sid, "RID": "rpc", "AID": 0, "CI": 0, "TYPE": "xmlhttp",
-        })
-        assert status == 200, (status, body)
-        [(_, [message])] = frames(body)
-        assert message["error"]["status"] == "UNIMPLEMENTED", message
-
         status, _, body = request(host, "PATCH", "/v1/" + DOCUMENT,
                                   json.dumps({"fields": {"n": {"integerValue": "17"}}}))
         assert status == 200, (status, body)
@@ -357,6 +350,124 @@ def malformed_maps(binary, profile, reference):
         return results
 
 
+@contextmanager
+def backchannel(sub, ci):
+    if ci == "1":
+        yield None
+        return
+    conn = http.client.HTTPConnection(sub.host, timeout=5)
+    try:
+        conn.request("GET", sub.channel + "?" + urlencode({
+            "SID": sub.sid, "RID": "rpc", "AID": sub.aid, "CI": ci, "TYPE": "xmlhttp",
+        }), headers={"Authorization": "Bearer owner"})
+        response = conn.getresponse()
+        assert response.status == 200 and response.chunked
+        yield response
+    finally:
+        conn.close()
+
+
+def receive(sub, response):
+    if response is None:
+        return sub.poll()
+    size = int(response.readline())
+    messages = []
+    for aid, (item,) in json.loads(response.read(size)):
+        if item == "noop":
+            assert aid == sub.aid
+        else:
+            assert aid == sub.aid + 1
+            sub.aid = aid
+            messages.append(item)
+    return messages
+
+
+def snapshot(sub, response):
+    rows = []
+    deadline = time.monotonic() + 5
+    while not any(map(boundary, rows)):
+        assert time.monotonic() < deadline
+        rows.extend(receive(sub, response))
+    return rows
+
+
+def stream_case(binary, reference, profile, ci, rpc):
+    with daemon(binary, profile, reference) as ready:
+        host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+        sub = Subscription(host, add_target() if rpc == "Listen" else {"database": DATABASE}, rpc=rpc)
+        with backchannel(sub, ci) as response:
+            if rpc == "Listen":
+                initial = event_sequence(snapshot(sub, response))
+                set_value(host, 42)
+                return initial, event_sequence(snapshot(sub, response))
+            watcher = Subscription(host, add_target())
+            with backchannel(watcher, "0") as watch:
+                snapshot(watcher, watch)
+                first, = receive(sub, response)
+                assert first["streamId"] and first["writeResults"] == []
+                sub.forward({"streamToken": first["streamToken"], "writes": [{"update": {
+                    "name": DOCUMENT, "fields": {"n": {"integerValue": "42"}}}}]})
+                changes = snapshot(watcher, watch)
+                assert len(documents(changes, "documentChange")) == 1
+                second, = receive(sub, response)
+                assert second["streamToken"] != first["streamToken"]
+            status, _, body = request(host, "GET", "/v1/" + DOCUMENT)
+            assert status == 200
+            # Replace the reader without acknowledging the last array. Replay must keep its token.
+            sub.aid -= 1
+            replay, = sub.poll()
+            assert replay == second
+            if ci == "0":
+                assert response.read() == b""
+            raw = base64.b64decode(second["streamToken"])
+            alternate = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+            sub.forward({"streamToken": alternate})
+            ack, = sub.poll()
+            assert "streamToken" in ack and ack["writeResults"] == []
+            invalid = base64.b64encode(base64.b64decode(ack["streamToken"]) + b"extra").decode()
+            sub.forward({"streamToken": invalid})
+            failure, = sub.poll()
+            assert failure["error"]["status"] == "FAILED_PRECONDITION"
+            return (sorted(first), sorted(second), second["writeResults"], second["commitTime"],
+                    json.loads(body)["fields"], failure)
+
+
+def write_errors(binary, reference, profile):
+    with daemon(binary, profile, reference) as ready:
+        host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+        sub = Subscription(host, {}, rpc="Write")
+        with backchannel(sub, "0") as response:
+            (aid, (error,)), = json.loads(response.read(int(response.readline())))
+            assert aid == 1 and error["error"]["status"] == "INVALID_ARGUMENT"
+            status, _, data = sub.http("POST", {"SID": sub.sid, "RID": 2, "AID": 0}, {}, 1)
+            assert status == 200 and list(frames(data)) == [1, 1, 0]
+            assert sub.poll() == [error] and response.read() == b""
+        errors = [error]
+        for message in ({"writes": "invalid"}, {"streamToken": "!"}, {"streamId": "resume"}):
+            sub = Subscription(host, {"database": DATABASE, **message}, rpc="Write")
+            errors.extend(sub.poll())
+        sub = Subscription(host, {"database": DATABASE}, rpc="Write")
+        opening, = sub.poll()
+        sub.forward({"streamToken": opening["streamToken"], "writes": [{}]})
+        errors.extend(sub.poll())
+        assert len(errors) == 5 and all("error" in item for item in errors)
+        return errors
+
+
+def check_streams(native, reference):
+    for profile in ("emulator", "strict"):
+        errors = write_errors(native, False, profile)
+        if reference:
+            assert errors == write_errors(reference, True, profile), profile
+    with (Path(__file__).resolve().parents[2] / "verification/pict/wc_stream.tsv").open() as table:
+        for row in csv.DictReader(table, delimiter="\t"):
+            case = row["Profile"], row["CI"], row["RPC"]
+            actual = stream_case(native, False, *case)
+            if reference:
+                assert actual == stream_case(reference, True, *case), case
+            print("WebChannel", *case, "passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path)
@@ -374,6 +485,7 @@ def main():
         check_resume_refusals(args.native.resolve(), profile, False)
         if args.reference is not None:
             check_resume_refusals(args.reference.resolve(), profile, True)
+    check_streams(args.native.resolve(), args.reference.resolve() if args.reference else None)
     check_unsupported(args.native.resolve())
     check_resume(args.native.resolve(), args.reference.resolve() if args.reference is not None else None)
 

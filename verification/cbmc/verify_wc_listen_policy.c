@@ -10,4 +10,8 @@ void proof_wc_backchannel_cursor(void) {
   uint64_t requested = nondet_u64();
   uint64_t cursor = femu_wc_backchannel_cursor(admitted, requested);
   assert(admitted ? cursor == requested : cursor == 0U);
+  bool streaming = nondet_bool(), ended = nondet_bool();
+  uint64_t terminal = nondet_u64();
+  bool keep = femu_wc_continue(streaming, ended, cursor, terminal);
+  assert(keep == (streaming && !(ended && cursor >= terminal)));
 }

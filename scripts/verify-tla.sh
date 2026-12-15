@@ -571,6 +571,8 @@ schedule_tlc ControlSessions "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ControlSessions no_tenancy OneOwnerPerKey
 # FirestoreのWebChannelのセッション（native/services/femu_fs_webchannel.c）。古いmap・終了後の書き込み・置き換えられた後方チャネル・未commitのAIDを受け入れると破れる。
 schedule_tlc FsWebChannel "$TLC_WORKERS_LIGHT"
+schedule_tlc FsWebChannelStream "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FsWebChannelStream stale OnlyOwner
 schedule_tlc FsWebChannelDocument "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelDocument keepData NoOldData
 schedule_tlc FirestoreRestTransaction "$TLC_WORKERS_LIGHT"
