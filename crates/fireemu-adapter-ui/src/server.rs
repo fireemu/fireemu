@@ -66,6 +66,10 @@ async fn respond(
     state: Arc<UiState>,
     req: Request<Incoming>,
 ) -> Result<Response<OutBody>, std::io::Error> {
+    if req.version() == hyper::Version::HTTP_11 && !req.headers().contains_key(hyper::header::HOST)
+    {
+        return Ok(to_hyper(UiResponse::error(400, "MISSING_HOST")));
+    }
     let method = req.method().as_str().to_owned();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();

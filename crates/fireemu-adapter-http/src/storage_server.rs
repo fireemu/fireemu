@@ -472,15 +472,20 @@ async fn respond(
     body_cap: usize,
     req: Request<Incoming>,
 ) -> Result<Response<StorageBody>, std::io::Error> {
+    use fireemu_core_session::host_guard::HttpVersion;
     if let Err(refusal) = fireemu_core_session::host_guard::admits_request(
-        req.version() == hyper::Version::HTTP_2,
+        match req.version() {
+            hyper::Version::HTTP_11 => HttpVersion::Http11,
+            hyper::Version::HTTP_2 => HttpVersion::Http2,
+            _ => HttpVersion::Http10,
+        },
         req.headers()
             .get_all(hyper::header::HOST)
             .iter()
             .map(hyper::header::HeaderValue::as_bytes),
     ) {
         return Ok(Response::builder()
-            .status(StatusCode::FORBIDDEN)
+            .status(refusal.status_code())
             .header(
                 "content-type",
                 fireemu_core_session::host_guard::REFUSAL_CONTENT_TYPE,

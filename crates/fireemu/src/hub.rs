@@ -715,6 +715,14 @@ async fn respond(
     state: Arc<HubState>,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    if req.version() == hyper::Version::HTTP_11 && !req.headers().contains_key(hyper::header::HOST)
+    {
+        return Ok(json_response(
+            StatusCode::BAD_REQUEST,
+            &fireemu_adapter_support::api_error::flat("HTTP/1.1 requires a Host header"),
+            None,
+        ));
+    }
     let origin = match fireemu_core_session::loopback::parse_origin_headers(
         req.headers()
             .get_all(hyper::header::ORIGIN)

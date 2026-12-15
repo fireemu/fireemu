@@ -10142,9 +10142,9 @@ mod tests {
 
     #[test]
     fn the_host_policy_follows_the_network_section() {
-        use fireemu_core_session::host_guard::admits;
+        use fireemu_core_session::host_guard::{admits, HttpVersion};
         let host = |cfg: &RuntimeConfig, name: &str| {
-            admits(&cfg.host_policy(), false, [name.as_bytes()]).is_ok()
+            admits(&cfg.host_policy(), HttpVersion::Http11, [name.as_bytes()]).is_ok()
         };
         let default = RuntimeConfig::from_json(&json!({"schemaVersion": 1})).unwrap();
         assert!(host(&default, "localhost:9199"));

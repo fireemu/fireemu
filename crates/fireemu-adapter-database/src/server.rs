@@ -268,8 +268,13 @@ pub async fn serve(listener: TcpListener, database: Arc<Mutex<Database>>, config
 }
 
 async fn answer(shared: &Arc<Shared>, request: Request<Incoming>, remote: bool) -> Response<Body> {
+    use fireemu_core_session::host_guard::HttpVersion;
     if let Err(refusal) = fireemu_core_session::host_guard::admits_request(
-        request.version() == hyper::Version::HTTP_2,
+        match request.version() {
+            hyper::Version::HTTP_11 => HttpVersion::Http11,
+            hyper::Version::HTTP_2 => HttpVersion::Http2,
+            _ => HttpVersion::Http10,
+        },
         request
             .headers()
             .get_all(hyper::header::HOST)
@@ -279,7 +284,8 @@ async fn answer(shared: &Arc<Shared>, request: Request<Incoming>, remote: bool) 
         // DNS rebinding: a page whose name was re-pointed at this listener. Checked before
         // the WebSocket upgrade and long polling, which a page can open too.
         let mut response = Response::new(Full::new(Bytes::from(refusal.body())).boxed());
-        *response.status_mut() = hyper::StatusCode::FORBIDDEN;
+        *response.status_mut() = hyper::StatusCode::from_u16(refusal.status_code())
+            .unwrap_or(hyper::StatusCode::FORBIDDEN);
         response.headers_mut().insert(
             hyper::header::CONTENT_TYPE,
             hyper::header::HeaderValue::from_static(
