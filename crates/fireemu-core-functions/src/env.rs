@@ -182,16 +182,24 @@ pub fn parse(data: &str) -> Parsed {
 /// Reads one value starting at `head` (the rest of its own line), continuing into `tail` (the
 /// rest of the file) for quoted values.
 fn read_value<'a>(head: &str, tail: &'a str) -> (String, &'a str) {
-    // Only a quote can start a value on a later line. Leave other lines for the parser.
-    let (head, tail) = if head.is_empty() {
+    // Consume later lines only if the entire quoted alternative matches.
+    if head.is_empty() {
         let next = tail.trim_start_matches(is_js_whitespace);
-        if !next.starts_with(['\'', '"']) {
+        let Some(quote @ ('\'' | '"')) = next.chars().next() else {
+            return (String::new(), tail);
+        };
+        let body = &next[quote.len_utf8()..];
+        let Some(end) = find_close(body, quote) else {
+            return (String::new(), tail);
+        };
+        let after = &body[end + quote.len_utf8()..];
+        let (suffix, rest) = after.split_once('\n').unwrap_or((after, ""));
+        let suffix = suffix.trim_start_matches(is_js_whitespace);
+        if !suffix.is_empty() && !suffix.starts_with('#') {
             return (String::new(), tail);
         }
-        next.split_once('\n').unwrap_or((next, ""))
-    } else {
-        (head, tail)
-    };
+        return (unescape(&body[..end], quote), rest);
+    }
     let quote = head.chars().next().filter(|c| *c == '\'' || *c == '"');
     let Some(quote) = quote else {
         // Unquoted: everything up to the first `#`, trimmed.
@@ -392,6 +400,21 @@ mod tests {
         let parsed = parse_strict("FOO= \r\n\t 'a\\nb'\r\nBAR=1\r\n").unwrap();
         assert_eq!(parsed["FOO"], r"a\nb");
         assert_eq!(parsed["BAR"], "1");
+    }
+
+    #[test]
+    fn next_line_requires_a_complete_quoted_value() {
+        let unterminated = "FOO=\n\"not closed\nBAR=1\n";
+        assert!(parse_strict(unterminated).is_err());
+        let parsed = parse(unterminated);
+        assert_eq!(parsed.envs["FOO"], "");
+        assert_eq!(parsed.envs["BAR"], "1");
+        assert!(parse_strict("FOO=\n\"abc\" trailing\n").is_err());
+        assert_eq!(parse_strict("FOO=\n\"abc\" # ok\n").unwrap()["FOO"], "abc");
+        assert_eq!(
+            parse_strict("FOO=\n\"line1\nline2\"\n").unwrap()["FOO"],
+            "line1\nline2"
+        );
     }
 
     #[test]

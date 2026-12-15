@@ -1394,7 +1394,7 @@ struct Compiler {
 impl Compiler {
     fn emit(&mut self, inst: Inst) -> Result<usize, RegexError> {
         let pc = self.program.code.len();
-        if pc >= 65_536 {
+        if pc >= 262_144 {
             return Err(RegexError(PATTERN_TOO_LONG.into()));
         }
         self.program.code.push(inst);
@@ -1786,6 +1786,13 @@ mod vm_tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn large_counted_sequence_rejects_a_short_mismatch() {
+        let pattern = format!("(?:{}){{1000}}", "ab".repeat(40));
+        let re = Regex::new(&pattern).unwrap();
+        assert_eq!(re.is_full_match("x"), Ok(false));
     }
 
     #[test]
