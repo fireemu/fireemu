@@ -2,6 +2,11 @@
   "revision": "b36fa01dd",
   "version": "0.79.4",
   "sources": {
+    "fireemu/src/hosting/production.rs": {
+      "oracle": "hosting_range.rs",
+      "lines": "24-90",
+      "sha256": "8866320f1a7db10c82f135025d125fb3e84e81665a9cc4110240adbb8bffda54"
+    },
     "fireemu-core-storage/src/glob.rs": {
       "oracle": "core_glob.rs",
       "lines": "1-495",
@@ -83,7 +88,22 @@
       "sha256": "a24da3391b441140d35ace40b24408e5f4fe63f8e2d6ed1a839e22006d1dcca7"
     }
   },
+  "additional_sources": {
+    "fireemu-adapter-http/src/storage.rs": {
+      "oracle": "storage_form.rs",
+      "lines": "60-60,1956-2150",
+      "sha256": "81050ab00e41602316ec9c2a2c5f00bfae50028aba4e1b637950619191d7572a"
+    }
+  },
   "copies": {
+    "storage_form.rs": {
+      "lines": "1-196",
+      "sha256": "81050ab00e41602316ec9c2a2c5f00bfae50028aba4e1b637950619191d7572a"
+    },
+    "hosting_range.rs": {
+      "lines": "1-67",
+      "sha256": "8866320f1a7db10c82f135025d125fb3e84e81665a9cc4110240adbb8bffda54"
+    },
     "core_glob.rs": {
       "lines": "1-497",
       "sha256": "28d544b81fdd48c8964c4bea56e1d09482906e27ccb762752a1e356c73d4c53d"

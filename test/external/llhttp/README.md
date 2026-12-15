@@ -1,0 +1,1 @@
+The four ordinary request examples and their logs in sample.md are lines 1–66 and 196–246 of [llhttp 9.3.0 test/request/sample.md](https://github.com/nodejs/llhttp/blob/36151b9a7d6320072e24e472a769a5e09f9e969d/test/request/sample.md). The driver expands tabs and CRLF and adds a localhost Host field for the product parser. The Rust parser supplies the expected fields.

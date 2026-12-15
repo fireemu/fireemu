@@ -1,0 +1,14 @@
+[package]
+name = "http-sig-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+httparse = "=1.10.1"
+httpdate = "=1.0.3"
+multer = "=3.1.0"
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt"] }
+
+[workspace]
