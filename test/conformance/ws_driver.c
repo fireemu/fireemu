@@ -3,7 +3,7 @@
  *   ws_driver frames   reads one file path per line on stdin. Each file is one test: the first line is the frame and
  *                      message limit in bytes, the rest is the client's byte stream. The stream goes through the loop
  *                      of femu_product_port.c `ws_drain` (decode a frame, push it, stop at a violation, a close or the
- *                      end of the bytes) and one JSON line is printed: {"file": <path>, "events": [...], "end": <how
+ *                      end of the bytes) and one JSON line is printed: {"file": <path>, "trace": [...], "end": <how
  *                      it ended>}, in the format of tools/conformance-oracle's `ws` mode.
  *   ws_driver accept   reads one Sec-WebSocket-Key per line and prints femu_ws_accept_key's answer.
  * test/conformance/compare_ws.py compares both with RFC 6455 and the reference. */
@@ -46,9 +46,17 @@ static void run_file(const char *path) {
   size_t off = (size_t)(nl - buf) + 1U;
   femu_ws_assembler_t a;
   femu_ws_assembler_init(&a, limit);
-  printf("{\"file\":\"%s\",\"events\":[", path);
-  bool first = true;
+  printf("{\"file\":\"%s\",\"trace\":[", path);
+  const size_t start = off;
   for (;;) {
+    /* Snapshot before decode and push, including partial headers and EOF. Offsets exclude the limit line. */
+    printf("%s{\"offset\":%zu,\"opcode\":", off == start ? "" : ",", off - start);
+    if (off == len) printf("null");
+    else printf("%u", (unsigned)(buf[off] & 15U));
+    printf(",\"open\":");
+    if (a.open) printf("[%u,%zu]", (unsigned)a.open_opcode, a.len);
+    else printf("null");
+    printf("}");
     femu_ws_frame_t fr;
     femu_ws_status_t st = femu_ws_decode_frame(buf + off, len - off, (uint64_t)limit, &fr);
     if (st == FEMU_WS_NEED_MORE) {
@@ -66,8 +74,7 @@ static void run_file(const char *path) {
           else printf("],\"end\":\"close none\"}\n");
           break;
         }
-        printf("%s\"", first ? "" : ",");
-        first = false;
+        printf(",\"");
         if (m.kind == FEMU_WS_MSG_TEXT) printf("text "), put_hex(m.payload.ptr, m.payload.len);
         else if (m.kind == FEMU_WS_MSG_BINARY) printf("binary "), put_hex(m.payload.ptr, m.payload.len);
         else if (m.kind == FEMU_WS_MSG_PING) printf("ping "), put_hex(m.payload.ptr, m.payload.len);

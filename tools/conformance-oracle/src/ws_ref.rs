@@ -1,7 +1,7 @@
 //! WebSocket frames as the reference reads them (`core_websocket.rs`, the reference's own decoder and assembler) in
 //! the loop of its `server.rs` `run_realtime`: decode a frame, push it, stop at a violation, a close or the end of the
 //! bytes. The input file is one test: the first line is the frame and message limit in bytes, the rest (after the
-//! newline) is the client's byte stream. The result is the list of events and how the stream ended.
+//! newline) is the client's byte stream. The result is the trace of frame boundaries and events and how the stream ended.
 
 use crate::core_websocket::{decode, Assembler, Decoded, Message, ProtocolError};
 
@@ -29,8 +29,14 @@ pub fn run(bytes: &[u8]) -> Result<serde_json::Value, String> {
     let limit: usize = std::str::from_utf8(&bytes[..newline]).map_err(|e| e.to_string())?.trim().parse().map_err(|e| format!("{e}"))?;
     let mut buffer = &bytes[newline + 1..];
     let mut assembler = Assembler::new(limit);
-    let mut events = Vec::new();
+    let stream_len = buffer.len();
+    let mut trace = Vec::new();
     let end = loop {
+        trace.push(serde_json::json!({
+            "offset": stream_len - buffer.len(),
+            "opcode": buffer.first().map(|b| b & 15),
+            "open": assembler.fragment_state()
+        }));
         match decode(buffer, limit) {
             Err(e) => break error_name(e),
             Ok(Decoded::Incomplete) => break format!("incomplete {}", buffer.len()),
@@ -39,10 +45,10 @@ pub fn run(bytes: &[u8]) -> Result<serde_json::Value, String> {
                 match assembler.push(frame) {
                     Err(e) => break error_name(e),
                     Ok(None) => {}
-                    Ok(Some(Message::Text(t))) => events.push(format!("text {}", hex(t.as_bytes()))),
-                    Ok(Some(Message::Binary(b))) => events.push(format!("binary {}", hex(&b))),
-                    Ok(Some(Message::Ping(p))) => events.push(format!("ping {}", hex(&p))),
-                    Ok(Some(Message::Pong)) => events.push("pong".to_string()),
+                    Ok(Some(Message::Text(t))) => trace.push(format!("text {}", hex(t.as_bytes())).into()),
+                    Ok(Some(Message::Binary(b))) => trace.push(format!("binary {}", hex(&b)).into()),
+                    Ok(Some(Message::Ping(p))) => trace.push(format!("ping {}", hex(&p)).into()),
+                    Ok(Some(Message::Pong)) => trace.push("pong".to_string().into()),
                     Ok(Some(Message::Close(code))) => {
                         break match code {
                             Some(c) => format!("close {c}"),
@@ -53,5 +59,5 @@ pub fn run(bytes: &[u8]) -> Result<serde_json::Value, String> {
             }
         }
     };
-    Ok(serde_json::json!({"events": events, "end": end}))
+    Ok(serde_json::json!({"trace": trace, "end": end}))
 }

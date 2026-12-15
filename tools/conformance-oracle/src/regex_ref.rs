@@ -1,9 +1,9 @@
 //! The Rules regex engine as the reference runs it (`core_regex.rs`). The input file holds lines `P <hex pattern>`
 //! and `T <hex text>`; each pattern applies to the texts after it. For a pattern the result is `compile ok` or
-//! `compile error`; for a text it is `full=<0|1|E> rep=<hex|E> split=<hex,...|E>`, where `rep` is `replace_all`
+//! `compile error` with a category and hex-encoded cause and Display. W takes big-endian UTF-16 units. For a text it is `full=<0|1|E> rep=<hex|E> split=<hex,...|E>`, where `rep` is `replace_all`
 //! with the replacement "\x01$0\x02" and `split` lists the parts of `split()` in hex.
 
-use crate::core_regex::Regex;
+use crate::core_regex::{Regex, RegexRuntimeError};
 use crate::core_regex_piece::Piece;
 
 fn unhex(s: &str) -> Result<String, String> {
@@ -45,29 +45,59 @@ pub fn run_classes(bytes: &[u8]) -> Result<serde_json::Value, String> {
     Ok(serde_json::Value::from(out))
 }
 
+fn runtime(error: RegexRuntimeError) -> String {
+    let kind = match error {
+        RegexRuntimeError::StepBudgetExceeded { .. } => "steps",
+        RegexRuntimeError::DepthBudgetExceeded { .. } => "depth",
+    };
+    format!("E:{kind}:{}", hex(&error.to_string()))
+}
+
 pub fn run(bytes: &[u8]) -> Result<serde_json::Value, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    let mut current: Option<Result<Regex, ()>> = None;
+    let mut current = None;
     for line in text.lines() {
-        if let Some(p) = line.strip_prefix("P ") {
-            let compiled = Regex::new(&unhex(p)?).map_err(|_| ());
-            out.push(if compiled.is_ok() { "compile ok".to_string() } else { "compile error".to_string() });
-            current = Some(compiled);
+        if line.starts_with("P ") || line.starts_with("W ") {
+            let compiled = if let Some(p) = line.strip_prefix("W ") {
+                if !p.is_ascii() || p.len() % 4 != 0 {
+                    return Err("expected UTF-16 units in hex".into());
+                }
+                let units = (0..p.len()).step_by(4)
+                    .map(|i| u16::from_str_radix(&p[i..i + 4], 16))
+                    .collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+                Regex::from_pieces(&crate::core_regex_piece::pieces(&units))
+            } else {
+                Regex::new(&unhex(&line[2..])?)
+            };
+            match &compiled {
+                Ok(_) => out.push("compile ok".to_string()),
+                Err(e) => {
+                    let category = if e.is_lone_surrogate_in_class() {
+                        "surrogate"
+                    } else if e.is_fireemu_limit() {
+                        "limit"
+                    } else {
+                        "syntax"
+                    };
+                    out.push(format!("compile error {category} message={} display={}", hex(&e.0), hex(&e.to_string())));
+                }
+            }
+            current = compiled.ok();
         } else if let Some(t) = line.strip_prefix("T ") {
             let subject = unhex(t)?;
-            let Some(Ok(re)) = current.as_ref() else {
+            let Some(re) = current.as_ref() else {
                 out.push("skip".to_string());
                 continue;
             };
             let full = match re.is_full_match(&subject) {
-                Ok(true) => "1",
-                Ok(false) => "0",
-                Err(_) => "E",
+                Ok(true) => "1".to_string(),
+                Ok(false) => "0".to_string(),
+                Err(e) => runtime(e),
             };
             let rep = match re.replace_all(&subject, "\u{1}$0\u{2}") {
                 Ok(r) => hex(&r),
-                Err(_) => "E".to_string(),
+                Err(e) => runtime(e),
             };
             let pieces: Vec<Piece> = subject.chars().map(Piece::Char).collect();
             let split = match re.split_pieces(&pieces) {
@@ -86,7 +116,7 @@ pub fn run(bytes: &[u8]) -> Result<serde_json::Value, String> {
                     })
                     .collect::<Vec<_>>()
                     .join(","),
-                Err(_) => "E".to_string(),
+                Err(e) => runtime(e),
             };
             out.push(format!("full={full} rep={rep} split={split}"));
         }

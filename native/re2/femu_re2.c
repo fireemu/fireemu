@@ -430,6 +430,7 @@ typedef struct {
   uint32_t groups;
   uint32_t depth;
   femu_re2_err_t err;
+  femu_re2_diagnostic_t *detail;
 
   femu_re2_class_t *class_buf;
   uint32_t class_cap;
@@ -636,9 +637,28 @@ static bool parse_hex_digit(uint32_t c, uint32_t *out) {
   return false;
 }
 
+/* Save expanded characters before the parser releases its decoding buffers. */
+static void re2_cause(femu_re2_diagnostic_t *detail, const char *prefix, const uint32_t *chars,
+                      size_t count, const char *suffix) {
+  if (detail == NULL) return;
+  detail->prefix = prefix;
+  detail->suffix = suffix;
+  for (size_t i = 0; i < count; ++i) {
+    uint8_t bytes[4];
+    uint32_t width = (uint32_t)re2_encode_elem(chars[i], false, bytes);
+    if (!femu_re2_can_emit_states(detail->length, width, FEMU_RE2_MAX_PATTERN_BYTES)) {
+      detail->category = "resource";
+      return;
+    }
+    memcpy(detail->argument + detail->length, bytes, width);
+    detail->length += width;
+  }
+}
+
 static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *out) {
   if (p->pos >= p->len) {
     p->err = FEMU_RE2_ERR_SYNTAX;
+    if (p->detail != NULL) p->detail->prefix = "dangling escape";
     return false;
   }
   uint32_t e = p->cps[p->pos++];
@@ -686,8 +706,14 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
             val = (val << 4U) | (uint64_t)hv;
           }
         }
-        if (p->pos >= p->len || p->cps[p->pos] != '}' || count == 0U) {
+        if (p->pos >= p->len || p->cps[p->pos] != '}') {
           p->err = FEMU_RE2_ERR_SYNTAX;
+          if (p->detail != NULL) p->detail->prefix = "unterminated \\x{...}";
+          return false;
+        }
+        if (count == 0U) {
+          p->err = FEMU_RE2_ERR_SYNTAX;
+          if (p->detail != NULL) p->detail->prefix = "\\x names no character";
           return false;
         }
         p->pos++;
@@ -696,6 +722,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
           uint32_t hv = 0U;
           if (p->pos >= p->len || !parse_hex_digit(p->cps[p->pos], &hv)) {
             p->err = FEMU_RE2_ERR_SYNTAX;
+            if (p->detail != NULL) p->detail->prefix = "\\x needs two hex digits";
             return false;
           }
           p->pos++;
@@ -704,6 +731,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
       }
       if (val > 0x10FFFFULL || (val >= 0xD800ULL && val <= 0xDFFFULL)) {
         p->err = FEMU_RE2_ERR_SYNTAX;
+        if (p->detail != NULL) p->detail->prefix = "\\x names no character";
         return false;
       }
       out->kind = ESC_CHAR;
@@ -722,6 +750,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
         }
         if (p->pos >= p->len || p->cps[p->pos] != '}') {
           p->err = FEMU_RE2_ERR_SYNTAX;
+          if (p->detail != NULL) p->detail->prefix = "unterminated \\p{...}";
           return false;
         }
         name_len = p->pos - name_start;
@@ -729,6 +758,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
       } else {
         if (p->pos >= p->len) {
           p->err = FEMU_RE2_ERR_SYNTAX;
+          if (p->detail != NULL) p->detail->prefix = "dangling \\p";
           return false;
         }
         name_start = p->pos;
@@ -738,6 +768,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
       uint16_t bit = 0U;
       if (!parse_named_unicode(&p->cps[name_start], name_len, &bit)) {
         p->err = FEMU_RE2_ERR_SYNTAX;
+        re2_cause(p->detail, "unknown class \\p{", p->cps + name_start, name_len, "}");
         return false;
       }
       out->kind = ESC_NAMED;
@@ -748,6 +779,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
     case 'b': case 'B': case 'A': case 'z': {
       if (in_class) {
         p->err = FEMU_RE2_ERR_SYNTAX;
+        if (p->detail != NULL) p->detail->prefix = "invalid escape in class";
         return false;
       }
       out->kind = ESC_ASSERT;
@@ -764,6 +796,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
         return true;
       }
       p->err = FEMU_RE2_ERR_SYNTAX;
+      re2_cause(p->detail, "unknown escape \\", p->cps + p->pos - 1U, 1U, "");
       return false;
   }
 }
@@ -907,6 +940,7 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
         re2_posix_kind_t pk = RE2_POSIX_ALNUM;
         if (!parse_posix_name(&p->cps[name_start], name_len, &pk)) {
           p->err = FEMU_RE2_ERR_SYNTAX;
+          re2_cause(p->detail, "unknown POSIX class [:", p->cps + name_start, name_len, ":]");
           return NULL;
         }
         for (uint32_t b = 0U; b < 128U; b++) {
@@ -927,6 +961,7 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
 
     if (p->pos >= p->len) {
       p->err = FEMU_RE2_ERR_SYNTAX;
+      if (p->detail != NULL) p->detail->prefix = "unterminated class";
       return NULL;
     }
     uint32_t c = p->cps[p->pos++];
@@ -960,15 +995,21 @@ static re2_ast_node_t *parse_bracket_class(re2_parser_t *p) {
         if (!parse_escape_item(p, true, &esc)) return NULL;
         if (esc.kind != ESC_CHAR) {
           p->err = FEMU_RE2_ERR_SYNTAX;
+          if (p->detail != NULL) p->detail->prefix = "bad range end";
           return NULL;
         }
         hi = esc.val;
       } else if (hi_c >= FEMU_RE2_LONE_BASE) {
         p->err = FEMU_RE2_ERR_SYNTAX;
+        if (p->detail != NULL) {
+          p->detail->category = "surrogate";
+          p->detail->prefix = "a lone surrogate in a class";
+        }
         return NULL;
       }
       if (hi < lo) {
         p->err = FEMU_RE2_ERR_SYNTAX;
+        if (p->detail != NULL) p->detail->prefix = "invalid range";
         return NULL;
       }
       if (!add_class_range(cls, lo, hi, &p->err)) return NULL;
@@ -1001,6 +1042,7 @@ static re2_ast_node_t *parse_group(re2_parser_t *p) {
     capturing = false;
     if (p->pos >= p->len) {
       p->err = FEMU_RE2_ERR_SYNTAX;
+      if (p->detail != NULL) p->detail->prefix = "bad group";
       p->depth--;
       return NULL;
     }
@@ -1016,6 +1058,7 @@ static re2_ast_node_t *parse_group(re2_parser_t *p) {
       for (;;) {
         if (p->pos >= p->len) {
           p->err = FEMU_RE2_ERR_SYNTAX;
+          if (p->detail != NULL) p->detail->prefix = "bad group flags";
           p->depth--;
           return NULL;
         }
@@ -1040,6 +1083,7 @@ static re2_ast_node_t *parse_group(re2_parser_t *p) {
           return alloc_ast(p, RE2_AST_EMPTY);
         } else {
           p->err = FEMU_RE2_ERR_SYNTAX;
+          if (p->detail != NULL) p->detail->prefix = "bad group flags";
           p->depth--;
           return NULL;
         }
@@ -1062,6 +1106,7 @@ static re2_ast_node_t *parse_group(re2_parser_t *p) {
   }
   if (p->pos >= p->len || p->cps[p->pos] != ')') {
     p->err = FEMU_RE2_ERR_SYNTAX;
+    if (p->detail != NULL) p->detail->prefix = "unterminated group";
     p->depth--;
     return NULL;
   }
@@ -1110,6 +1155,7 @@ static re2_ast_node_t *parse_atom(re2_parser_t *p) {
     case '+':
     case '?':
       p->err = FEMU_RE2_ERR_SYNTAX;
+      re2_cause(p->detail, "nothing to repeat before ", p->cps + p->pos - 1U, 1U, "");
       return NULL;
     case '[':
       return parse_bracket_class(p);
@@ -1165,10 +1211,17 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
   } else if (c == '{') {
     size_t save = p->pos;
     p->pos++;
+    bool overflow = false;
     uint64_t mn = 0ULL;
     size_t d1 = 0U;
     while (p->pos < p->len && p->cps[p->pos] >= '0' && p->cps[p->pos] <= '9') {
-      if (mn <= 10000ULL) mn = mn * 10ULL + (uint64_t)(p->cps[p->pos] - '0');
+      uint64_t digit = p->cps[p->pos] - '0';
+      if (!femu_re2_digit_fits(mn, digit)) {
+        overflow = true;
+        mn = UINT64_MAX;
+      } else {
+        mn = mn * 10ULL + digit;
+      }
       p->pos++;
       d1++;
     }
@@ -1184,7 +1237,13 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
       size_t d2 = 0U;
       mx = 0ULL;
       while (p->pos < p->len && p->cps[p->pos] >= '0' && p->cps[p->pos] <= '9') {
-        if (mx <= 10000ULL) mx = mx * 10ULL + (uint64_t)(p->cps[p->pos] - '0');
+        uint64_t digit = p->cps[p->pos] - '0';
+        if (!femu_re2_digit_fits(mx, digit)) {
+          overflow = true;
+          mx = UINT64_MAX;
+        } else {
+          mx = mx * 10ULL + digit;
+        }
         p->pos++;
         d2++;
       }
@@ -1194,6 +1253,7 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
     }
     if (p->pos >= p->len || p->cps[p->pos] != '}') {
       p->err = FEMU_RE2_ERR_SYNTAX;
+      if (p->detail != NULL) p->detail->prefix = overflow ? "bad repeat" : "unterminated repeat";
       return NULL;
     }
     p->pos++;
@@ -1201,6 +1261,7 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
     uint32_t max32 = mx > 10000ULL ? 10000U : (uint32_t)mx;
     if (!femu_re2_repeat_bounds_valid(min32, max32, has_max)) {
       p->err = FEMU_RE2_ERR_REPEAT_RANGE;
+      if (p->detail != NULL) p->detail->prefix = overflow ? "bad repeat" : "repeat out of range";
       return NULL;
     }
     min_rep = min32;
@@ -1409,7 +1470,7 @@ static bool emit_ast(re2_emitter_t *e, const re2_ast_node_t *n) {
 }
 
 static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
-                                        bool allow_wtf8,
+                                        bool allow_wtf8, femu_re2_diagnostic_t *detail,
                                         femu_re2_inst_t *inst_buf,
                                         uint32_t inst_cap,
                                         femu_re2_class_t *class_buf,
@@ -1522,6 +1583,7 @@ static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
   re2_parser_t p;
   memset(&p, 0, sizeof(p));
   p.cps = exp_cps;
+  p.detail = detail;
   p.len = exp_len;
   p.class_buf = class_buf;
   p.class_cap = class_cap;
@@ -1538,6 +1600,7 @@ static femu_re2_err_t compile_into_mode(femu_slice_t pattern,
     return p.err != FEMU_RE2_OK ? p.err : FEMU_RE2_ERR_SYNTAX;
   }
   if (p.pos < p.len) {
+    if (detail != NULL) detail->prefix = "unexpected )";
     if (heap_ast) free(ast_pool);
     if (heap_cps_bufs) {
       free(raw_cps);
@@ -1582,10 +1645,11 @@ femu_re2_err_t femu_re2_compile_into(femu_slice_t pattern,
                                      femu_re2_class_t *class_buf,
                                      uint32_t class_cap,
                                      femu_re2_prog_t *out_prog) {
-  return compile_into_mode(pattern, false, inst_buf, inst_cap, class_buf, class_cap, out_prog);
+  return compile_into_mode(pattern, false, NULL, inst_buf, inst_cap, class_buf, class_cap, out_prog);
 }
 
-static femu_re2_err_t compile_mode(femu_slice_t pattern, bool allow_wtf8, femu_re2_prog_t *out_prog) {
+static femu_re2_err_t compile_mode(femu_slice_t pattern, bool allow_wtf8, femu_re2_prog_t *out_prog,
+                                   femu_re2_diagnostic_t *detail) {
   if (out_prog == NULL) return FEMU_RE2_ERR_SYNTAX;
   memset(out_prog, 0, sizeof(*out_prog));
 
@@ -1601,7 +1665,7 @@ static femu_re2_err_t compile_mode(femu_slice_t pattern, bool allow_wtf8, femu_r
 
   femu_re2_prog_t tmp;
   femu_re2_err_t err = compile_into_mode(
-      pattern, allow_wtf8, inst_tmp, FEMU_RE2_MAX_STATES, cls_tmp, FEMU_RE2_MAX_CLASSES, &tmp);
+      pattern, allow_wtf8, detail, inst_tmp, FEMU_RE2_MAX_STATES, cls_tmp, FEMU_RE2_MAX_CLASSES, &tmp);
   if (err != FEMU_RE2_OK) {
     free(inst_tmp);
     free(cls_tmp);
@@ -1636,11 +1700,37 @@ static femu_re2_err_t compile_mode(femu_slice_t pattern, bool allow_wtf8, femu_r
 }
 
 femu_re2_err_t femu_re2_compile(femu_slice_t pattern, femu_re2_prog_t *out_prog) {
-  return compile_mode(pattern, false, out_prog);
+  return compile_mode(pattern, false, out_prog, NULL);
 }
 
 femu_re2_err_t femu_re2_compile_wtf8(femu_slice_t pattern, femu_re2_prog_t *out_prog) {
-  return compile_mode(pattern, true, out_prog);
+  return compile_mode(pattern, true, out_prog, NULL);
+}
+
+femu_re2_err_t femu_re2_compile_diagnostic(femu_slice_t pattern, bool allow_wtf8,
+                                            femu_re2_prog_t *out_prog, femu_re2_diagnostic_t *detail) {
+  if (detail == NULL) return compile_mode(pattern, allow_wtf8, out_prog, NULL);
+  detail->category = "syntax";
+  detail->prefix = "invalid syntax";
+  detail->suffix = "";
+  detail->length = 0U;
+  femu_re2_err_t err = compile_mode(pattern, allow_wtf8, out_prog, detail);
+  switch (err) {
+    case FEMU_RE2_OK: detail->category = "ok"; detail->prefix = ""; break;
+    case FEMU_RE2_ERR_PATTERN_TOO_LONG: detail->category = "limit"; detail->prefix = "pattern too long"; break;
+    case FEMU_RE2_ERR_NESTING_TOO_DEEP: detail->category = "limit"; detail->prefix = "pattern nesting too deep"; break;
+    case FEMU_RE2_ERR_BACKREF_UNSUPPORTED: detail->prefix = "backreferences are not supported"; break;
+    case FEMU_RE2_ERR_LOOKAROUND_UNSUPPORTED: detail->prefix = "lookarounds are not supported"; break;
+    case FEMU_RE2_ERR_LONE_IN_CLASS:
+      detail->category = "surrogate";
+      detail->prefix = "a lone surrogate in a class";
+      break;
+    case FEMU_RE2_ERR_OOM: detail->category = "resource"; detail->prefix = "out of memory"; break;
+    case FEMU_RE2_ERR_STATE_LIMIT: detail->category = "resource"; detail->prefix = "state limit"; break;
+    case FEMU_RE2_ERR_INVALID_UTF8: detail->category = "encoding"; detail->prefix = "invalid UTF-8"; break;
+    default: break;
+  }
+  return err;
 }
 
 void femu_re2_destroy(femu_re2_prog_t *prog) {

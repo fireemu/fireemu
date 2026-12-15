@@ -1,0 +1,131 @@
+{
+  "revision": "b36fa01dd",
+  "version": "0.79.4",
+  "sources": {
+    "fireemu-core-storage/src/glob.rs": {
+      "oracle": "core_glob.rs",
+      "lines": "1-495",
+      "sha256": "ea83abcb4194bbf16083a1ae226b34a01d387463bb22ec4c69f97cc336fd93b8"
+    },
+    "fireemu-core-types/src/json.rs": {
+      "oracle": "core_json.rs",
+      "lines": "1-404",
+      "sha256": "1eb98a536cd16e81ba455b05a6d42c327521ff51f76ee6e3722441d967b76a80"
+    },
+    "fireemu-core-auth/src/jwt.rs": {
+      "oracle": "core_jwt.rs",
+      "lines": "44-69,726-741,753-760,766-778",
+      "sha256": "be019e44209e6375549a4a5c4d0c5d634083f0229ad0e43689075bb08fd9f55c"
+    },
+    "fireemu-core-types/src/time.rs": {
+      "oracle": "core_time.rs",
+      "lines": "1-494",
+      "sha256": "e3d96f715affec9282509817c241b7a7ac6d5d692998253a5a604557b97ad083"
+    },
+    "fireemu-core-rules/src/regex.rs": {
+      "oracle": "core_regex.rs",
+      "lines": "1-2167",
+      "sha256": "2f187ac579edafcb7ce2c807600c143f9aaba357d5eff7e9d8380362d1b328f7"
+    },
+    "fireemu-core-rules/src/value.rs": {
+      "oracle": "core_regex_piece.rs",
+      "lines": "318-345",
+      "sha256": "5b8efc4834928b47287ed73a154f068feebe92a11a5b56336e89a56feb95b0f5"
+    },
+    "fireemu-adapter-database/src/websocket.rs": {
+      "oracle": "core_websocket.rs",
+      "lines": "1-4,6-9,14-305",
+      "sha256": "36e7d903bda7e8e360a166d07732cd9054fc20ece6a006d566bcf2ccb5c61108"
+    },
+    "fireemu-core-session/src/loopback.rs": {
+      "oracle": "core_loopback.rs",
+      "lines": "2-47,76-92",
+      "sha256": "a1aec496143bb068a1ba1572d7b583f4c1c07fffbeca6ec5b4941ed4da519cda"
+    },
+    "fireemu-adapter-http/src/storage.rs": {
+      "oracle": "core_disposition.rs",
+      "lines": "1832-1835,1848-1860,4914-4919,4928-4936",
+      "sha256": "818c598a8888e5f74be754fb124be4351ff2f9e93870f101878abc03318b291b"
+    },
+    "fireemu-core-firestore/src/pipeline_exec/scalar.rs": {
+      "oracle": "pipeline_double.rs",
+      "lines": "792-901",
+      "sha256": "a41d838963bc9502ea44df67fe1f6adbcd30a7caac0b1e6053b21abb3982f21e"
+    },
+    "fireemu-adapter-http/src/identity_toolkit.rs": {
+      "oracle": "urls.rs",
+      "lines": "15369-15370,16121-16135",
+      "sha256": "748d47ff1e36372cc5d97c8caf14c19f2a92367eb59b9c1fef0bbd6764053bd6"
+    },
+    "fireemu-adapter-http/src/storage_signature.rs": {
+      "oracle": "urls.rs",
+      "lines": "329-340",
+      "sha256": "4e7f39215c2329d3da4bf385b7644bbbbbdc52244c694a15be8364f0fa1cc422"
+    },
+    "fireemu-core-session/src/host_guard.rs": {
+      "oracle": "urls.rs",
+      "lines": "50-50,302-328",
+      "sha256": "02f049dcf1e47ea20046759e3047792b10da928d38101f1942baad2ec8a84557"
+    },
+    "fireemu-adapter-pubsub/src/convert.rs": {
+      "oracle": "urls.rs",
+      "lines": "561-564",
+      "sha256": "d443e9f10c4753a330a5e73100cc8fd80edffc2e452bb8e7b484672219356402"
+    },
+    "fireemu/src/main.rs": {
+      "oracle": "toml_config.rs",
+      "lines": "104-152,2213-2287",
+      "sha256": "b8d03a8604f4212b0346b38e39cb8fc9806f334623f109b845cf1246a3e61073"
+    }
+  },
+  "copies": {
+    "core_glob.rs": {
+      "lines": "1-497",
+      "sha256": "28d544b81fdd48c8964c4bea56e1d09482906e27ccb762752a1e356c73d4c53d"
+    },
+    "core_json.rs": {
+      "lines": "1-407",
+      "sha256": "5b965d36069e0c9ab209141f74bcadc134dd4d79c27c67866b7febc7911a3f66"
+    },
+    "core_jwt.rs": {
+      "lines": "1-61",
+      "sha256": "db6d5e9d9e26475955865bbb85c0553fb52356a77499f3ba15ab9817177243ef"
+    },
+    "core_time.rs": {
+      "lines": "1-496",
+      "sha256": "4512d80901383a12cd61b22b4c7a98ba696f26be13f9c40d46c275c1172243bf"
+    },
+    "core_regex.rs": {
+      "lines": "1-2170",
+      "sha256": "5a9c377975a759c901a5bd6678186cbdc7c324dc5968f62e4f7487e3c33a5b52"
+    },
+    "core_regex_piece.rs": {
+      "lines": "1-30",
+      "sha256": "fba7db0e8ac31284f92d1f2c7bc6b1e5fe69915d6251f3b7b0c5fc06fbabbbff"
+    },
+    "core_websocket.rs": {
+      "lines": "1-303",
+      "sha256": "d096318a373b1c249d287003797d0891007652341b285a91780aef5aeaa1d8e0"
+    },
+    "core_loopback.rs": {
+      "lines": "1-65",
+      "sha256": "5e883a9c37f1d52f4b0b3f9e84c46586de40f208b6e6783cef5cba64ad8cdaa2"
+    },
+    "core_disposition.rs": {
+      "lines": "1-35",
+      "sha256": "ed12727f8a6f66c527abb9f663b73a4c639e55c73d499be47d66452b6b0f190c"
+    },
+    "pipeline_double.rs": {
+      "lines": "1-118",
+      "sha256": "435b50ee62de1605a4412a19e516dc3a3ed6550b24386e94480fe9e381aeba67"
+    },
+    "urls.rs": {
+      "lines": "1-104",
+      "sha256": "3b9ccc29193cc5796acd1bb3824a2d96f15df0463150cd71f07757b04d696790"
+    },
+    "toml_config.rs": {
+      "lines": "1-91",
+      "sha256": "41ac5e876009d6e25546a88644a5f82be1d53d7be4d0a67d18f3f2ca99dcbc79"
+    }
+  }
+}
