@@ -458,25 +458,48 @@ impl RestRollback {
     fn from_response(
         state: &RestState,
         request: &RestRequest,
-        response: &RestResponse,
+        response: &RoutedResponse<Vec<pb::RunQueryResponse>>,
     ) -> Option<Self> {
-        if request.method != "POST" || response.status != 200 {
+        if request.method != "POST" {
             return None;
         }
         let (resource, action) = request.path.rsplit_once(':')?;
-        let announcement = match action {
-            "beginTransaction" => &response.body,
-            "batchGet" if !request.body["newTransaction"].is_null() => response.body.get(0)?,
+        if action != "beginTransaction"
+            && ((request.body["newTransaction"].is_null()
+                && request.body["new_transaction"].is_null())
+                || !request.body["transaction"].is_null())
+        {
+            return None;
+        }
+        let transaction = match (action, response) {
+            ("runQuery" | "runAggregationQuery", RoutedResponse::RunQuery(rows)) => {
+                rows.first()?.transaction.clone()
+            }
+            (
+                "beginTransaction" | "batchGet" | "runAggregationQuery",
+                RoutedResponse::Response(response),
+            ) if response.status == 200 => {
+                let announcement = if action == "beginTransaction" {
+                    &response.body
+                } else {
+                    response.body.get(0)?
+                };
+                let token = announcement.get("transaction")?.as_str()?;
+                crate::rest::json::base64_decode_field("transaction", token).ok()?
+            }
             _ => return None,
         };
-        let token = announcement.get("transaction")?.as_str()?;
+        if transaction.is_empty() {
+            return None;
+        }
         let resource = crate::rest::decode_path(resource).ok()?;
-        let database = resource.strip_prefix("/v1/")?.strip_suffix("/documents")?;
+        let parent = crate::decode::parse_parent(resource.strip_prefix("/v1/")?).ok()?;
+        let database = crate::gateway::database_name(&parent);
         Some(Self {
             local: state.local.clone(),
             request: pb::RollbackRequest {
-                database: database.to_owned(),
-                transaction: crate::rest::json::base64_decode_field("transaction", token).ok()?,
+                database,
+                transaction,
                 ..Default::default()
             },
         })
@@ -518,12 +541,7 @@ async fn rest_attempt(
         let result = crate::local::LocalBackend::with_commit_wait_owner(owner.as_ref(), || {
             crate::local::LocalBackend::without_waiting(|| state.handle_routed(&request.request))
         });
-        let rollback = match &result.0 {
-            RoutedResponse::Response(response) => {
-                RestRollback::from_response(&state, &request.request, response)
-            }
-            RoutedResponse::RunQuery(_) => None,
-        };
+        let rollback = RestRollback::from_response(&state, &request.request, &result.0);
         (result, RestHandoff(rollback))
     })
     .await
@@ -2394,6 +2412,28 @@ mod document_not_found_layout_tests {
         })
     }
 
+    fn announced_transaction(
+        action: &str,
+        result: &RoutedResponse<Vec<pb::RunQueryResponse>>,
+    ) -> Vec<u8> {
+        match result {
+            RoutedResponse::RunQuery(rows) => rows[0].transaction.clone(),
+            RoutedResponse::Response(response) => {
+                assert_eq!(response.status, 200);
+                let announcement = if action == "beginTransaction" {
+                    &response.body
+                } else {
+                    &response.body[0]
+                };
+                crate::rest::json::base64_decode_field(
+                    "transaction",
+                    announcement["transaction"].as_str().unwrap(),
+                )
+                .unwrap()
+            }
+        }
+    }
+
     #[tokio::test]
     async fn rest_transaction_handoff_rolls_back_only_cancelled_attempts() {
         use std::future::Future;
@@ -2401,7 +2441,12 @@ mod document_not_found_layout_tests {
         use std::time::Duration;
 
         let root = "projects/demo-app/databases/(default)/documents";
-        for action in ["beginTransaction", "batchGet"] {
+        for action in [
+            "beginTransaction",
+            "batchGet",
+            "runQuery",
+            "runAggregationQuery",
+        ] {
             for cancel in [true, false] {
                 let state = state(false, false);
                 let db = state
@@ -2413,11 +2458,21 @@ mod document_not_found_layout_tests {
                     tests::envelope_with_permit(try_admit_rest_work(&limiter).unwrap());
                 envelope.request.method = "POST".into();
                 envelope.request.path = format!("/v1/{root}:{action}");
-                if action == "batchGet" {
-                    envelope.request.body = serde_json::json!({
-                        "documents": [format!("{root}/cases/missing")],
-                        "newTransaction": {"readWrite": {}}
-                    });
+                let query = serde_json::json!({"from": [{"collectionId": "cases"}]});
+                envelope.request.body = match action {
+                    "beginTransaction" => serde_json::json!({}),
+                    "batchGet" => {
+                        serde_json::json!({"documents": [format!("{root}/cases/missing")]})
+                    }
+                    "runQuery" => serde_json::json!({"structuredQuery": query}),
+                    "runAggregationQuery" => serde_json::json!({"structuredAggregationQuery": {
+                        "structuredQuery": query, "aggregations": [{"alias": "count", "count": {}}]
+                    }}),
+                    _ => unreachable!(),
+                };
+                let mut existing = envelope.request.clone();
+                if action != "beginTransaction" {
+                    envelope.request.body["newTransaction"] = serde_json::json!({"readWrite": {}});
                 }
                 let mut attempt = Box::pin(rest_attempt(
                     state.clone(),
@@ -2451,10 +2506,9 @@ mod document_not_found_layout_tests {
                     .await
                     .unwrap_or_else(|_| panic!("{action} leaked a transaction"));
                 } else {
-                    let (RoutedResponse::Response(response), false) = attempt.await.unwrap() else {
+                    let (result, false) = attempt.await.unwrap() else {
                         panic!("{action} failed")
                     };
-                    assert_eq!(response.status, 200);
                     // Wait for any accidental deferred rollback before using the token.
                     tokio::time::timeout(Duration::from_secs(5), async {
                         while Arc::strong_count(&state.local) != 1 {
@@ -2463,16 +2517,17 @@ mod document_not_found_layout_tests {
                     })
                     .await
                     .unwrap();
-                    let announcement = if action == "batchGet" {
-                        &response.body[0]
-                    } else {
-                        &response.body
-                    };
-                    let token = crate::rest::json::base64_decode_field(
-                        "transaction",
-                        announcement["transaction"].as_str().unwrap(),
-                    )
-                    .unwrap();
+                    let token = announced_transaction(action, &result);
+                    assert!(!token.is_empty());
+                    if action != "beginTransaction" {
+                        // Even a response echoing the caller's token must not arm rollback.
+                        existing.body["transaction"] =
+                            serde_json::json!(crate::rest::json::base64_encode(&token));
+                        assert!(
+                            RestRollback::from_response(&state, &existing, &result).is_none(),
+                            "{action}"
+                        );
+                    }
                     state
                         .local
                         .rollback(&pb::RollbackRequest {
