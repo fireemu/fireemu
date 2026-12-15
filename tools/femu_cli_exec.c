@@ -10,6 +10,7 @@
 #include "femu_cli_port_parser.h"
 #include "femu_event_loop.h"
 #include "femu_config.h"
+#include "femu_config_show.h"
 #include "femu_firebase_json.h"
 #include "femu_profile.h"
 #include "femu_ps_error.h"
@@ -335,12 +336,12 @@ static bool discover(execution *x, const char **config, const char **firebase) {
     size_t n = fread(data, 1, cap, f);
     femu_slice_t input = femu_slice_from_bytes(data, n);
     if (!ferror(f)) ok = *config ?
-      femu_config_parse(input, toml != NULL, name, &x->cfg, NULL, NULL, error, sizeof(error)) :
+      femu_config_parse(input, toml != NULL, toml ? "" : name, &x->cfg, NULL, NULL, error, sizeof(error)) :
       femu_firebase_json_parse(input, name, base, x->fb, NULL, NULL, error, sizeof(error));
     free(data);
   }
   fclose(f);
-  if (!ok) fprintf(stderr, "error: %s: %s\n", name, error);
+  if (!ok) femu_config_discovery_error(name, toml != NULL, error);
   return ok;
 }
 

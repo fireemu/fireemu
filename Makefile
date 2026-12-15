@@ -31,6 +31,8 @@ BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 STORE_SRCS := native/store/femu_cow_btree.c
 JSON_SRCS := native/json/generated/FemuJsonEscape.c native/json/femu_json.c native/json/femu_serde_json.c
+JSON_SRCS += native/json/femu_json_esf.c
+JSON_SRCS += native/json/femu_google_json.c
 CRYPTO_SRCS := native/crypto/generated/FemuCrypto.c native/crypto/femu_crypto.c
 # Imported password hashes (accounts:batchCreate with a hashAlgorithm).
 CRYPTO_SRCS += native/crypto/femu_pwhash.c
@@ -46,7 +48,7 @@ SERVICES_SRCS += native/services/femu_fs_json_syntax.c
 IO_SRCS += native/io/femu_config.c
 # WebSocket (RFC 6455) frames and the product ports: long-lived HTTP/1 answers, upgraded connections.
 WIRE_SRCS += native/wire/generated/FemuWsSpec.c
-WIRE_SRCS += native/wire/femu_ws.c
+WIRE_SRCS += native/wire/femu_ws.c native/wire/femu_grpc_diag.c
 IO_SRCS += native/io/femu_product_port.c
 IO_SRCS += native/io/femu_product_registry.c
 IO_SRCS += native/io/femu_control_sessions.c native/io/femu_fault_plan.c
@@ -318,7 +320,7 @@ conformance-wpt-url:
 conformance-origin: build/conformance/misc_driver conformance-oracle conformance-wpt-url
 	python3 -B test/conformance/compare_origin.py --count $(or $(ORIGIN_COUNT),20000) --pict verification/pict/origin-values.tsv
 
-conformance-urls: build/conformance/misc_driver conformance-oracle conformance-wpt-url
+conformance-urls: build/conformance/urls_driver conformance-oracle conformance-wpt-url
 	python3 -B test/conformance/compare_urls.py --count $(or $(URL_COUNT),30000) --seed $(or $(URL_SEED),793)
 
 conformance: conformance-urls conformance-origin conformance-disposition conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-tz conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
@@ -716,3 +718,171 @@ test-win32-poll: build/test_win32_poll
 build/test_win32_poll: test/test_win32_poll.c native/os/femu_win32_poll_policy.h native/runtime/pal.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Inative/runtime -Inative/os test/test_win32_poll.c -o $@
+
+# Google JSON refusal rendering is linked into tests only.
+GOOGLE_JSON_TEST := native/json/femu_google_json.c test/test_google_json.c
+GOOGLE_JSON_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(GOOGLE_JSON_TEST))
+GOOGLE_JSON_SAN := $(patsubst %.c,$(SAN_OBJ_ROOT)/%.o,$(GOOGLE_JSON_TEST))
+# The renderer now also belongs to the production JSON sources.
+GOOGLE_JSON_OBJS := $(filter-out $(TEST_OBJS),$(GOOGLE_JSON_OBJS))
+GOOGLE_JSON_SAN := $(filter-out $(SAN_OBJS),$(GOOGLE_JSON_SAN))
+TEST_OBJS += $(GOOGLE_JSON_OBJS)
+SAN_OBJS += $(GOOGLE_JSON_SAN)
+-include $(wildcard $(GOOGLE_JSON_OBJS:.o=.d) $(GOOGLE_JSON_SAN:.o=.d))
+build/test_main build/test_main_iter: $(GOOGLE_JSON_OBJS)
+build/test_main_asan: $(GOOGLE_JSON_SAN)
+
+build/google_unit: $(GOOGLE_JSON_TEST) native/json/femu_google_json.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DGOOGLE_JSON_STANDALONE $(GOOGLE_JSON_TEST) -o $@
+
+build/conformance/google_json.so: native/json/femu_google_json.c native/json/femu_google_json.h
+	@mkdir -p build/conformance
+	$(CC) $(CPPFLAGS) $(CFLAGS) -shared -fPIC $< -o $@
+
+.PHONY: conformance-google-json
+conformance: conformance-google-json
+conformance-google-json: build/conformance/google_json.so
+	CARGO_BUILD_JOBS=4 cargo build --locked --manifest-path tools/diff-oracle/Cargo.toml
+	python3 test/conformance/compare_google_json.py $< tools/diff-oracle/target/debug/femu-diff-oracle
+
+.PHONY: diff-google-json
+diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-google-json)
+diff-google-json: build/femu_cli
+	python3 -B test/differential/google_json.py $< "$(PUBLIC_REST_REFERENCE)"
+# ESF conformance uses only the base and JSON libraries.
+.PHONY: conformance-json-esf
+conformance: conformance-json-esf
+build/conformance/json_esf_driver: $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,test/conformance/json_esf_driver.c $(BASE_SRCS) $(JSON_SRCS))
+	@mkdir -p build/conformance
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
+
+conformance-json-esf: build/conformance/json_esf_driver
+	cargo build --locked -j4 --manifest-path tools/diff-oracle/Cargo.toml
+	pict verification/pict/json-esf-diagnostics.pict /e:verification/pict/json-esf-diagnostics.seed.tsv > build/conformance/json-esf.tsv
+	pict-check verification/pict/json-esf-diagnostics.pict verification/pict/json-esf-diagnostics.seed.tsv build/conformance/json-esf.tsv
+	python3 -B test/conformance/compare_json_esf.py
+
+build/conformance/toml_raw_dump: $(OBJ_ROOT)/cli/test/conformance/toml_raw_dump.o $(CONFORMANCE_LIB_OBJS)
+	@mkdir -p build/conformance
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+-include $(OBJ_ROOT)/cli/test/conformance/toml_raw_dump.d
+
+# The production targets above expand their prerequisites before this section.
+TOML_SRCS := native/toml/femu_toml.c
+LIB_SRCS += $(TOML_SRCS)
+TOML_CLI_OBJ := $(OBJ_ROOT)/cli/native/toml/femu_toml.o
+TOML_TEST_OBJ := $(OBJ_ROOT)/test/native/toml/femu_toml.o
+TOML_SAN_OBJ := $(SAN_OBJ_ROOT)/native/toml/femu_toml.o
+TOML_FUZZ_OBJ := $(FUZZ_OBJ_ROOT)/native/toml/femu_toml.o
+CLI_OBJS += $(TOML_CLI_OBJ)
+TEST_OBJS += $(TOML_TEST_OBJ)
+SAN_OBJS += $(TOML_SAN_OBJ)
+-include $(TOML_CLI_OBJ:.o=.d) $(TOML_TEST_OBJ:.o=.d) $(TOML_SAN_OBJ:.o=.d) $(TOML_FUZZ_OBJ:.o=.d)
+build/femu_cli build/conformance/toml_raw_dump: $(TOML_CLI_OBJ)
+build/test_main build/test_main_iter: $(TOML_TEST_OBJ)
+build/test_main_asan: $(TOML_SAN_OBJ)
+$(addprefix build/fuzz/replay_,$(FUZZ_TARGETS)): $(TOML_FUZZ_OBJ)
+$(patsubst test/conformance/%.c,build/conformance/%,$(filter-out test/conformance/json_esf_driver.c test/conformance/toml_library_driver.c,$(wildcard test/conformance/*_driver.c))): $(TOML_CLI_OBJ)
+
+build/conformance/toml_library_driver: $(OBJ_ROOT)/cli/test/conformance/toml_library_driver.o $(TOML_CLI_OBJ) $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(BASE_SRCS) $(JSON_SRCS))
+	@mkdir -p build/conformance
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+.PHONY: conformance-toml-library
+conformance: conformance-toml-library
+conformance-toml-library: build/conformance/toml_library_driver conformance-oracle
+	pict verification/pict/toml-library-diagnostics.pict /e:verification/pict/toml-library-diagnostics.seed.tsv > build/conformance/toml-library.tsv
+	pict-check verification/pict/toml-library-diagnostics.pict verification/pict/toml-library-diagnostics.seed.tsv build/conformance/toml-library.tsv
+	diff -u verification/pict/toml-library-diagnostics.tsv build/conformance/toml-library.tsv
+	python3 -B test/conformance/compare_toml_library.py
+
+.PHONY: conformance-toml-spec
+conformance-toml-spec: build/conformance/toml_library_driver
+	python3 -B test/conformance/compare_toml_spec.py
+
+# Use the shared proof runner with just the TOML registry entries.
+.PHONY: verify-pal-toml
+verify-pal-toml:
+	@sed -n '1,/^# femu-registry-begin/p; /^verify_kernel .*toml/{s/femu_toml_digit_run$$/femu_toml_digit_run femu_toml_fraction_step/;p;}; /^# femu-registry-end/,$$p' scripts/verify-pal.sh | sh -c '. /dev/stdin' scripts/verify-pal.sh
+
+.PHONY: check-toml-values
+conformance: conformance-toml-spec
+conformance-toml-library: check-toml-values
+check-toml-values:
+	@mkdir -p build/conformance
+	pict verification/pict/toml-values.pict /e:verification/pict/toml-values.seed.tsv > build/conformance/toml-values.tsv
+	pict-check verification/pict/toml-values.pict verification/pict/toml-values.seed.tsv build/conformance/toml-values.tsv
+	diff -u verification/pict/toml-values.tsv build/conformance/toml-values.tsv
+
+.PHONY: conformance-cel-programs conformance-oracle-sources
+conformance-oracle-sources:
+	python3 -B test/conformance/check_oracle_sources.py
+
+build/conformance/cel_program_driver: test/conformance/cel_program_driver.c $(filter-out $(OBJ_ROOT)/cli/tools/%,$(CLI_OBJS))
+	mkdir -p build/conformance
+	$(CC) $(CFLAGS) $(CPPFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+conformance-cel-programs: build/conformance/cel_program_driver
+	cd test/external/cel-spec && shasum -a 256 -c SHA256SUMS && python3 extract.py | cmp - selected.json
+	cd verification/pict && pict-check rules_layers.pict rules_layers.seed.tsv rules_layers.tsv
+	cargo build --release --manifest-path tools/diff-oracle/Cargo.toml
+	python3 test/conformance/compare_cel_programs.py $< tools/diff-oracle/target/release/femu-diff-oracle
+
+conformance: conformance-oracle-sources conformance-cel-programs
+
+.PHONY: conformance-proto-diag
+PROTO_DIAG_PY = uv run --with protobuf==7.37.0 --with hpack==4.2.0 python -B test/conformance/proto_diag.py
+PROTO_DIAG_ROOT = $(or $(FEMU_REFERENCE_REPO),../firebase-emulator)/crates/fireemu-proto-firestore/proto
+build/fs.pb: $(wildcard $(PROTO_DIAG_ROOT)/google/*/*.proto $(PROTO_DIAG_ROOT)/google/firestore/*/*.proto $(PROTO_DIAG_ROOT)/google/firestore/admin/v1/*.proto)
+	@mkdir -p build
+	protoc -I$(PROTO_DIAG_ROOT) --include_imports --descriptor_set_out=$@ google/firestore/v1/firestore.proto google/firestore/admin/v1/firestore_admin.proto
+
+build/proto_schema.inc: build/fs.pb test/conformance/proto_diag.py test/conformance/proto_string_fields.json
+	$(PROTO_DIAG_PY) --schema >$@.tmp && mv $@.tmp $@
+
+build/conformance/proto_diag: build/proto_schema.inc test/conformance/proto_diag_driver.c native/codec/femu_pb_diag.c native/codec/femu_pb_diag.h $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(BASE_SRCS) native/codec/generated/FemuPbWire.c native/pubsub/femu_ps_pb_wire.c native/pubsub/femu_ps_error.c native/pubsub/generated/femu_ps_pb_schema.c native/pubsub/femu_ps_label.c native/pubsub/generated/femu_ps_label_table.c native/pubsub/generated/femu_ps_debug_table.c)
+	@mkdir -p build/conformance
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG -Ibuild $(filter %.c %.o,$^) -o $@
+
+conformance-proto-diag: build/conformance/proto_diag
+	pict verification/pict/proto_diag.pict /e:verification/pict/proto_diag.seed.tsv >build/proto_diag.tsv
+	pict-check verification/pict/proto_diag.pict verification/pict/proto_diag.seed.tsv build/proto_diag.tsv
+	cargo build --locked --release --manifest-path tools/diff-oracle/Cargo.toml
+	$(PROTO_DIAG_PY) $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)/release/femu-diff-oracle
+
+.PHONY: conformance-grpc-diag
+build/conformance/grpc_diag_driver: test/conformance/grpc_diag_driver.c native/wire/femu_grpc_diag.c native/wire/femu_grpc_diag.h native/wire/femu_wire.c native/wire/generated/FemuWireSpec.c $(BASE_SRCS)
+	@mkdir -p build/conformance
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
+
+conformance-grpc-diag: build/conformance/grpc_diag_driver
+	cargo build --locked --manifest-path tools/grpc-oracle/Cargo.toml --target-dir build/grpc-oracle
+	python3 -B test/conformance/grpc_diag.py
+
+# Aggregate conformance tiers and machine-generated conformance report.
+# - `conformance`: fast standalone spec/library suites (plus diff-pipeline-double; no VM or full public-rest matrix).
+# - `conformance-reference`: wire/protocol/daemon suites requiring FEMU_FIREEMU_REFERENCE (~1-2 min).
+# - `conformance-slow`: heavy or VM-isolated suites separated from quick gates because conformance-h2spec
+#   cross-builds Linux musl + runs h2spec inside a disposable sbx VM (~90 s, needs zig/go/sbx) and
+#   diff-test-public-rest runs ~175 live daemon & Functions differential scripts (needs FEMU_REFERENCE_REPO).
+# - `conformance-all`: umbrella target covering every conformance and differential tier.
+# - `conformance-report`: checks test/conformance/report_manifest.json completeness against Makefile, runs
+#   eligible targets, and writes build/conformance-report.{md,json}.
+.PHONY: conformance-reference conformance-slow conformance-all conformance-report verify-all-conformance verify-all-full
+conformance: diff-pipeline-double
+conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0794 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
+conformance-slow: conformance-h2spec diff-test-public-rest
+conformance-all: conformance conformance-reference conformance-slow
+
+conformance-report:
+	python3 -B scripts/conformance-report.py $(CONFORMANCE_REPORT_ARGS)
+
+verify-all-conformance:
+	sh scripts/verify-all.sh --conformance $(VERIFY_ARGS)
+
+verify-all-full:
+	sh scripts/verify-all.sh --all $(VERIFY_ARGS)
+
+# The protobuf and gRPC framing library comparisons need no Rust binary.
+conformance: conformance-proto-diag conformance-grpc-diag

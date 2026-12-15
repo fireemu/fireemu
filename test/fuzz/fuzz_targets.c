@@ -2706,7 +2706,9 @@ static int fuzz_one(const uint8_t *data, size_t size) {
 
 static int fuzz_one(const uint8_t *data, size_t size) {
   char message[FEMU_SERDE_MESSAGE_SIZE];
-  if (!femu_serde_json_check(femu_slice_from_bytes(data, size), message)) {
+  femu_serde_diag_t diag;
+  if (!femu_serde_json_validate(femu_slice_from_bytes(data, size), &diag)) {
+    femu_json_render_serde(&diag, message, sizeof message);
     FUZZ_REQUIRE(memchr(message, 0, sizeof(message)) != NULL);
     FUZZ_REQUIRE(strstr(message, " at line ") != NULL && strstr(message, " column ") != NULL);
   }
@@ -2768,15 +2770,17 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   femu_arena_t arena;
   if (!femu_arena_init_bounded(&arena, 1024U, bound)) return 0;
   femu_json_val_t val;
-  femu_fs_json_syntax_err_t serr;
-  femu_fs_json_syntax_status_t st = femu_fs_json_syntax_parse(in, official, &arena, &val, &serr);
-  if (st == FEMU_FS_JSON_SYNTAX_OK) {
-    if (val.kind == FEMU_JSON_OBJECT) {
-      (void)femu_json_object_get(&val, femu_slice_from_cstr("a"));
+  femu_json_esf_error_t diag;
+  femu_json_esf_status_t parsed = femu_json_esf_parse(in, official, &arena, &val, &diag);
+  if (parsed == FEMU_JSON_ESF_OK && val.kind == FEMU_JSON_OBJECT)
+    (void)femu_json_object_get(&val, femu_slice_from_cstr("a"));
+  if (parsed == FEMU_JSON_ESF_ERR_SYNTAX) {
+    if (diag.has_position) {
+      FUZZ_REQUIRE(diag.position <= in.len && diag.context_start <= diag.position);
     }
-  } else if (st == FEMU_FS_JSON_SYNTAX_ERR_SYNTAX) {
-    FUZZ_REQUIRE(serr.message.ptr != NULL && serr.message.len > 0U);
-    FUZZ_REQUIRE(femu_utf8_validate(serr.message.ptr, serr.message.len));
+    femu_slice_t rendered;
+    bool ok = femu_json_esf_render(&diag, in, &arena, &rendered);
+    if (ok) FUZZ_REQUIRE(rendered.ptr && rendered.len && femu_utf8_validate(rendered.ptr, rendered.len));
   }
   femu_arena_destroy(&arena);
 

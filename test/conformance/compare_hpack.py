@@ -24,6 +24,7 @@ re-pinned with --write-baseline, which keeps the reasons.
 """
 import argparse
 import collections
+import csv
 import json
 import os
 import random
@@ -218,6 +219,49 @@ def _token(b):
     return len(b) > 0 and all(_tchar(x) for x in b)
 
 
+def table_probes(tmp, failures):
+    """Observe the connection table through indexed reads on a new stream, including after RST_STREAM."""
+    prefix = "828684010161"  # GET http / and :authority a, without indexing.
+    probes = {}
+    with open(os.path.join(ROOT, "verification/pict/hpack-table.tsv"), encoding="ascii") as f:
+        for i, row in enumerate(csv.DictReader(f, delimiter="\t")):
+            capacity = int(row["Capacity"])
+            duplicate = row["DuplicateMethod"]
+            index = int(row["Index"])
+            # x:a and x:b occupy 34 bytes each. Duplicate :method is a stream error even after a regular header.
+            # Signal the selected size on the wire as well as the SETTINGS upper bound.
+            update = bytes([0x3f, 34 * capacity - 31]).hex()
+            first = update + prefix + "4001780161"
+            second = prefix + ("82" if duplicate == "before" else "") + "4001780162" + ("82" if duplicate == "after" else "")
+            probe = prefix + bytes([128 + index]).hex()
+            path = os.path.join(tmp, f"table{i}.hex")
+            with open(path, "w", encoding="ascii") as out:
+                out.write(f"table {34 * capacity}\n{first}\n{second}\n{probe}\n")
+            probes[path] = (capacity, duplicate, index)
+    decoded = run_tool([DRIVER], probes)
+    reference = run_tool([ORACLE, "hpack"], probes)
+    for path, (capacity, duplicate, index) in probes.items():
+        c = decoded[path]["value"]
+        r = reference[path]["value"]
+        reset = duplicate != "none"
+        missing = index > 61 + capacity
+        scopes = ["accept", "stream" if reset else "accept", "connection" if missing else "accept"]
+        if [b["server"] for b in c] != scopes or [b.get("error", "accept") for b in r] != scopes:
+            failures.append(f"table {capacity}/{duplicate}/{index}: expected scopes {scopes}, got {c} and {r}")
+            continue
+        if reset and r[1] != {"error": "stream", "reason": 1, "stream": 3, "block": 1}:
+            failures.append(f"table {capacity}/{duplicate}/{index}: wrong reset {r[1]}")
+        if missing:
+            # Same GOAWAY code difference as goaway-reason:compression-error-vs-1 in the existing corpus.
+            if c[2]["fields"] != "hpack_error" or r[2] != {"error": "connection", "reason": 1, "block": 2}:
+                failures.append(f"table {capacity}/{duplicate}/{index}: wrong eviction response {c[2]} and {r[2]}")
+        else:
+            expected = ["78", "62" if index == 62 else "61"]
+            if c[2]["fields"][-1:] != [expected] or r[2]["fields"] != normalize(c[2]["fields"]):
+                failures.append(f"table {capacity}/{duplicate}/{index}: expected {expected}, got {c[2]} and {r[2]}")
+    return len(probes)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mutants", type=int, default=0)
@@ -232,6 +276,7 @@ def main():
     examples = {}
     rng = random.Random(args.seed)
     with tempfile.TemporaryDirectory(prefix="hpack-conformance-") as tmp:
+        probe_count = table_probes(tmp, failures)
         cases = []
         for i, s in enumerate(stories):
             cases.append(("story", s, s["blocks"], os.path.join(tmp, f"s{i:05d}.hex")))
@@ -289,9 +334,22 @@ def main():
                         failures.append(f"spec {story['id']} block {j}: got {str(got)[:200]} want {str(want)[:200]}")
             for j in range(min(len(c_blocks), len(r_blocks))):
                 c, r = c_blocks[j], r_blocks[j]
-                c_conn = c["fields"] == "hpack_error"
+                # complete_h2_stream_headers maps server HPACK errors to GOAWAY(9)
+                # and semantic errors to RST_STREAM(1). The h2 Codec validates only a subset of request semantics.
+                c_conn = c["server"] == "connection"
+                if c_conn != (c["fields"] == "hpack_error"):
+                    failures.append(f"compat {kind} {story['id']} block {j}: HPACK and request decoder disagree on scope")
+                if r.get("error"):
+                    if r.get("block") != j or r.get("error") not in ("connection", "stream"):
+                        failures.append(f"compat {kind} {story['id']} block {j}: unexpected h2 diagnostic {r}")
+                    if r.get("error") == "stream" and (r.get("stream") != 2 * j + 1 or r.get("reason") != 1):
+                        failures.append(f"compat {kind} {story['id']} block {j}: wrong stream or reset reason {r}")
+                    if r.get("error") == "connection" and (j + 1 != len(r_blocks) or r.get("reason") is None):
+                        failures.append(f"compat {kind} {story['id']} block {j}: incomplete or nonterminal GOAWAY {r}")
                 r_conn = r.get("error") == "connection"
                 if c_conn != r_conn:
+                    if r_conn and r.get("reason") != 1:
+                        failures.append(f"compat {kind} {story['id']} block {j}: unexpected h2 connection reason {r}")
                     cat = classify_connection_diff(blocks[j], c["fields"]) if r_conn else "decoder-error-h2-accepts"
                     diffs[cat] += 1
                     examples.setdefault(cat, f"{kind} {story['id']} block {j}: {blocks[j][:160]}")
@@ -343,7 +401,7 @@ def main():
     for line in failures[: args.report]:
         print(line)
     print(f"hpack conformance: {len(stories)} stories (RFC 7541, handwritten, hpack-test-case), {spec_blocks} spec blocks, {args.mutants} mutants, "
-          f"{len(rows)} PICT rows, "
+          f"{len(rows)} PICT rows, {probe_count} dynamic table probes, "
           f"{go_blocks} blocks compared with Go, {h2_field_blocks} field lists compared with h2, "
           f"pinned differences {dict(sorted(diffs.items()))}, {len(failures)} failures")
     return 1 if failures else 0

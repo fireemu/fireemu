@@ -1,6 +1,9 @@
 mod cel_fuzz;
+mod google_json;
+mod json_esf;
 mod order_fuzz;
 mod proto_conformance;
+mod proto_diag;
 mod pubsub;
 mod rtdb;
 mod rtdb_rules;
@@ -3739,6 +3742,9 @@ fn main() {
     let c_cli = args.get(2).map(String::as_str).unwrap_or("./build/femu_cli");
 
     match mode {
+        "google-json" => google_json::run(),
+        "json-esf" => json_esf::run(),
+        "proto-diag" => proto_diag::run(),
         "proto-conformance" => proto_conformance::run(c_cli, &args[args.len().min(3)..]),
         "diff" => {
             run_diff_order_and_wire(c_cli);
@@ -3764,6 +3770,7 @@ fn main() {
         "rtdb-regex-worker" => rtdb::run_rtdb_regex_worker(),
         "rtdb-rules" => rtdb_rules::run_diff_rtdb_rules(c_cli),
         "rtdb-rules-answers" => rtdb_rules::run_rtdb_rules_answers(),
+        "cel-programs" => cel_fuzz::run_programs(),
         "cel-fuzz" => cel_fuzz::run_diff_cel_fuzz(c_cli, args.get(3..).unwrap_or(&[])),
         "order-fuzz" => order_fuzz::run(c_cli, args.get(3..).unwrap_or(&[])),
         "btree-fuzz" => run_btree_fuzz(c_cli, args.get(3..).unwrap_or(&[])),

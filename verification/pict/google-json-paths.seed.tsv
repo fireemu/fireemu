@@ -1,0 +1,8 @@
+Part	Quote	Key
+field	json	ascii
+entry	json	quote
+entry	json	newline
+index	bounded	unicode
+field	bounded	exact
+field	bounded	split
+key	raw	unicode

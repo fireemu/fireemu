@@ -6,6 +6,14 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Append one of the first nine fractional digits, padding missing digits with zero. */
+static inline uint32_t femu_toml_fraction_step(uint32_t prefix, uint32_t digit)
+  _requires(prefix <= 99999999U && digit <= 9U)
+  _ensures(return == prefix * 10U + digit && return <= 999999999U)
+{
+  return prefix * 10U + digit;
+}
+
 /* Gregorian leap years, as toml_datetime checks local and offset dates. */
 static inline bool femu_toml_leap_year(uint32_t year)
   _requires(year <= 9999U)

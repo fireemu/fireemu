@@ -1,4 +1,5 @@
 #include "femu_remote_config.h"
+#include "femu_google_json.h"
 #include "femu_services_internal.h"
 #include "femu_crypto.h"
 #include <ctype.h>
@@ -134,15 +135,16 @@ const char *femu_rc_validate_fields(femu_rc_version_t *v, char *message, size_t 
     femu_slice_t k = root->u.object_val.members[i].key;
     if (!rc_eq(k, "version") && !rc_eq(k, "conditions") && !rc_eq(k, "parameters") && !rc_eq(k, "parameterGroups")) {
       strcpy(field, "remote_config");
-      FAIL("Invalid JSON payload received. Unknown name \"%.*s\" at 'remote_config': Cannot find field.", RC_FMT(k));
+      return femu_google_format(message, size, FEMU_GOOGLE_UNKNOWN, field, NULL, FEMU_GOOGLE_JSON, k);
     }
   }
   if (version && version->kind != FEMU_JSON_OBJECT) return "version must be an object";
   if (conditions && conditions->kind != FEMU_JSON_ARRAY) return "conditions must be an array";
   if ((groups && groups->kind != FEMU_JSON_OBJECT) || (params && params->kind != FEMU_JSON_OBJECT)) {
     strcpy(field, "remote_config");
-    FAIL("Invalid value at 'remote_config' (Map), Cannot bind a list to map for field '%s'.",
-         params && params->kind != FEMU_JSON_OBJECT ? "parameters" : "parameterGroups");
+    const char *detail = params && params->kind != FEMU_JSON_OBJECT
+        ? "Cannot bind a list to map for field 'parameters'." : "Cannot bind a list to map for field 'parameterGroups'.";
+    return femu_google_format(message, size, FEMU_GOOGLE_INVALID, field, "Map", FEMU_GOOGLE_LITERAL, femu_slice_from_cstr(detail));
   }
   rc_json_t *description = rc_get(version, "description");
   if (description && description->kind != FEMU_JSON_NULL && description->kind != FEMU_JSON_STRING)
@@ -174,8 +176,9 @@ const char *femu_rc_validate_fields(femu_rc_version_t *v, char *message, size_t 
       if (rc_get(p, "valueType") && !rc_eq(t,"STRING") && !rc_eq(t,"PARAMETER_VALUE_TYPE_UNSPECIFIED") &&
           !rc_eq(t,"BOOLEAN") && !rc_eq(t,"NUMBER") && !rc_eq(t,"JSON")) {
         if (g) FAIL("parameter \"%.*s\" has an unknown valueType \"%.*s\"", RC_FMT(key), RC_FMT(t));
-        snprintf(field, 128, "remote_config.parameters[%zu].value.value_type", i);
-        FAIL("Invalid value at '%s' (type.googleapis.com/google.firebase.remoteconfig.v1.RemoteConfigParameter.ParameterValueType), \"%.*s\"", field, RC_FMT(t));
+        femu_google_indexed(field, 128, "remote_config.parameters", i, true, "value_type");
+        return femu_google_format(message, size, FEMU_GOOGLE_INVALID, field,
+                                  "type.googleapis.com/google.firebase.remoteconfig.v1.RemoteConfigParameter.ParameterValueType", FEMU_GOOGLE_JSON, t);
       }
       for (size_t j = 0; j <= rc_count(refs); j++) {
         rc_json_t *item = j ? refs->u.object_val.members[j-1].value : rc_get(p, "defaultValue");
@@ -187,8 +190,8 @@ const char *femu_rc_validate_fields(femu_rc_version_t *v, char *message, size_t 
           bool scalar = value->kind == FEMU_JSON_BOOL || value->kind == FEMU_JSON_INT64 ||
                         value->kind == FEMU_JSON_UINT64 || value->kind == FEMU_JSON_DOUBLE;
           if (!g && !j && scalar && femu_json_write(value, &v->arena, &wire) == FEMU_JSON_OK) {
-            snprintf(field, 128, "remote_config.parameters[%zu].value.default_value.value", i);
-            FAIL("Invalid value at '%s' (TYPE_STRING), %.*s", field, RC_FMT(wire));
+            femu_google_indexed(field, 128, "remote_config.parameters", i, true, "default_value.value");
+            return femu_google_format(message, size, FEMU_GOOGLE_INVALID, field, "TYPE_STRING", FEMU_GOOGLE_LITERAL, wire);
           }
           return "parameter value must be a string";
         }

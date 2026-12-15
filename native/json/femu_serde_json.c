@@ -10,20 +10,20 @@ typedef struct {
   const uint8_t *p;
   size_t n;
   size_t i;
-  const char *msg; /* the first error */
+  femu_serde_code_t code; /* the first error */
   size_t at;       /* its byte position */
 } sj_t;
 
 /* `error`: the position is what was consumed. */
-static bool sj_error(sj_t *s, const char *msg) {
-  s->msg = msg;
+static bool sj_error(sj_t *s, femu_serde_code_t code) {
+  s->code = code;
   s->at = s->i;
   return false;
 }
 
 /* `peek_error`: the position includes the byte peeked at, if there is one. */
-static bool sj_peek_error(sj_t *s, const char *msg) {
-  s->msg = msg;
+static bool sj_peek_error(sj_t *s, femu_serde_code_t code) {
+  s->code = code;
   s->at = femu_serde_peek_position(s->i, s->n);
   return false;
 }
@@ -38,17 +38,28 @@ static bool sj_value(sj_t *s, uint32_t depth);
 
 static bool sj_ident(sj_t *s, const char *rest) {
   for (; *rest != '\0'; rest++) {
-    if (s->i >= s->n) return sj_error(s, "EOF while parsing a value");
+    if (s->i >= s->n) return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_VALUE);
     uint8_t ch = s->p[s->i++];
-    if (ch != (uint8_t)*rest) return sj_error(s, "expected ident");
+    if (ch != (uint8_t)*rest) return sj_error(s, FEMU_SERDE_EXPECTED_SOME_IDENT);
   }
   return true;
+}
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+_Thread_local bool femu_serde_test_fail_allocation;
+#endif
+
+static char *sj_allocate_number(size_t size) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_serde_test_fail_allocation) return NULL;
+#endif
+  return malloc(size);
 }
 
 /* Whether the number text overflows an f64 (serde_json's NumberOutOfRange). */
 static bool sj_out_of_range(const uint8_t *text, size_t len) {
   char small[64];
-  char *copy = len < sizeof(small) ? small : (char *)malloc(len + 1U);
+  char *copy = len < sizeof small ? small : sj_allocate_number(len + 1U);
   if (copy == NULL) return false;
   memcpy(copy, text, len);
   copy[len] = '\0';
@@ -59,15 +70,15 @@ static bool sj_out_of_range(const uint8_t *text, size_t len) {
 
 /* `parse_any_number` from its first byte (after a `-`). */
 static bool sj_number(sj_t *s, size_t start) {
-  if (s->i >= s->n) return sj_error(s, "EOF while parsing a value"); /* `-` at the end */
+  if (s->i >= s->n) return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_VALUE); /* `-` at the end */
   uint8_t c = s->p[s->i++];
   bool zero_significand = c == '0';
   if (c == '0') {
-    if (sj_digit(s)) return sj_peek_error(s, "invalid number");
+    if (sj_digit(s)) return sj_peek_error(s, FEMU_SERDE_INVALID_NUMBER);
   } else if (c >= '1' && c <= '9') {
     while (sj_digit(s)) s->i++;
   } else {
-    return sj_error(s, "invalid number");
+    return sj_error(s, FEMU_SERDE_INVALID_NUMBER);
   }
   if (s->i < s->n && s->p[s->i] == '.') {
     s->i++;
@@ -77,28 +88,28 @@ static bool sj_number(sj_t *s, size_t start) {
       s->i++;
       any = true;
     }
-    if (!any) return sj_peek_error(s, s->i < s->n ? "invalid number" : "EOF while parsing a value");
+    if (!any) return sj_peek_error(s, s->i < s->n ? FEMU_SERDE_INVALID_NUMBER : FEMU_SERDE_EOF_WHILE_PARSING_VALUE);
   }
   if (s->i < s->n && (s->p[s->i] == 'e' || s->p[s->i] == 'E')) {
     s->i++;
     bool positive_exp = true;
     if (s->i < s->n && (s->p[s->i] == '+' || s->p[s->i] == '-')) positive_exp = s->p[s->i++] == '+';
-    if (s->i >= s->n) return sj_error(s, "EOF while parsing a value");
+    if (s->i >= s->n) return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_VALUE);
     uint8_t first = s->p[s->i++];
-    if (first < '0' || first > '9') return sj_error(s, "invalid number");
+    if (first < '0' || first > '9') return sj_error(s, FEMU_SERDE_INVALID_NUMBER);
     int64_t exp = first - '0';
     while (sj_digit(s)) {
       int64_t digit = s->p[s->i++] - '0';
       if (exp > (INT32_MAX - digit) / 10) {
         /* `parse_exponent_overflow`: past i32, a non-zero number with a positive exponent is out of range. */
-        if (!zero_significand && positive_exp) return sj_error(s, "number out of range");
+        if (!zero_significand && positive_exp) return sj_error(s, FEMU_SERDE_NUMBER_OUT_OF_RANGE);
         while (sj_digit(s)) s->i++;
         return true;
       }
       exp = exp * 10 + digit;
     }
   }
-  if (sj_out_of_range(s->p + start, s->i - start)) return sj_error(s, "number out of range");
+  if (sj_out_of_range(s->p + start, s->i - start)) return sj_error(s, FEMU_SERDE_NUMBER_OUT_OF_RANGE);
   return true;
 }
 
@@ -114,7 +125,7 @@ static int sj_hex(uint8_t ch) {
 static bool sj_hex4(sj_t *s, uint32_t *out) {
   if (s->n - s->i < 4U) {
     s->i = s->n;
-    return sj_error(s, "EOF while parsing a string");
+    return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_STRING);
   }
   uint32_t v = 0U;
   bool bad = false;
@@ -123,7 +134,7 @@ static bool sj_hex4(sj_t *s, uint32_t *out) {
     bad |= h < 0;
     v = v * 16U + (uint32_t)(h < 0 ? 0 : h);
   }
-  if (bad) return sj_error(s, "invalid escape");
+  if (bad) return sj_error(s, FEMU_SERDE_INVALID_ESCAPE);
   *out = v;
   return true;
 }
@@ -169,7 +180,7 @@ static bool sj_string(sj_t *s) {
   size_t decoded = 0U;   /* bytes in serde_json's buffer before `run` */
   size_t bad = SIZE_MAX; /* the buffer offset of the first invalid byte */
   for (;;) {
-    if (s->i >= s->n) return sj_error(s, "EOF while parsing a string");
+    if (s->i >= s->n) return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_STRING);
     uint8_t ch = s->p[s->i];
     if (ch == '"' || ch == '\\') {
       size_t len = s->i - run;
@@ -182,7 +193,7 @@ static bool sj_string(sj_t *s) {
     if (ch == '"') {
       s->i++;
       if (bad == SIZE_MAX) return true;
-      sj_error(s, "invalid unicode code point");
+      sj_error(s, FEMU_SERDE_INVALID_UNICODE_CODE_POINT);
       size_t tail = decoded - bad;
       size_t line_start = s->at;
       while (line_start > 0U && s->p[line_start - 1U] != '\n') line_start--;
@@ -191,26 +202,26 @@ static bool sj_string(sj_t *s) {
     }
     if (ch == '\\') {
       s->i++;
-      if (s->i >= s->n) return sj_error(s, "EOF while parsing a string");
+      if (s->i >= s->n) return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_STRING);
       uint8_t e = s->p[s->i++];
       if (e == 'u') {
         uint32_t v;
         if (!sj_hex4(s, &v)) return false;
-        if (v >= 0xDC00U && v <= 0xDFFFU) return sj_error(s, "lone leading surrogate in hex escape");
+        if (v >= 0xDC00U && v <= 0xDFFFU) return sj_error(s, FEMU_SERDE_LONE_LEADING_SURROGATE_IN_HEX_ESCAPE);
         if (v >= 0xD800U && v <= 0xDBFFU) {
-          if (s->i >= s->n) return sj_error(s, "EOF while parsing a string");
-          if (s->p[s->i++] != '\\') return sj_error(s, "unexpected end of hex escape");
-          if (s->i >= s->n) return sj_error(s, "EOF while parsing a string");
-          if (s->p[s->i++] != 'u') return sj_error(s, "unexpected end of hex escape");
+          if (s->i >= s->n) return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_STRING);
+          if (s->p[s->i++] != '\\') return sj_error(s, FEMU_SERDE_UNEXPECTED_END_OF_HEX_ESCAPE);
+          if (s->i >= s->n) return sj_error(s, FEMU_SERDE_EOF_WHILE_PARSING_STRING);
+          if (s->p[s->i++] != 'u') return sj_error(s, FEMU_SERDE_UNEXPECTED_END_OF_HEX_ESCAPE);
           uint32_t low;
           if (!sj_hex4(s, &low)) return false;
-          if (low < 0xDC00U || low > 0xDFFFU) return sj_error(s, "lone leading surrogate in hex escape");
+          if (low < 0xDC00U || low > 0xDFFFU) return sj_error(s, FEMU_SERDE_LONE_LEADING_SURROGATE_IN_HEX_ESCAPE);
           decoded += 4U;
         } else {
           decoded += v < 0x80U ? 1U : v < 0x800U ? 2U : 3U;
         }
       } else if (e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't') {
-        return sj_error(s, "invalid escape");
+        return sj_error(s, FEMU_SERDE_INVALID_ESCAPE);
       } else {
         decoded += 1U;
       }
@@ -218,7 +229,7 @@ static bool sj_string(sj_t *s) {
       continue;
     }
     s->i++;
-    if (ch < 0x20U) return sj_error(s, "control character (\\u0000-\\u001F) found while parsing a string");
+    if (ch < 0x20U) return sj_error(s, FEMU_SERDE_CONTROL_CHARACTER_WHILE_PARSING_STRING);
   }
 }
 
@@ -227,7 +238,7 @@ static bool sj_array(sj_t *s, uint32_t depth) {
   bool first = true;
   for (;;) {
     sj_ws(s);
-    if (s->i >= s->n) return sj_peek_error(s, "EOF while parsing a list");
+    if (s->i >= s->n) return sj_peek_error(s, FEMU_SERDE_EOF_WHILE_PARSING_LIST);
     uint8_t peek = s->p[s->i];
     if (peek == ']') {
       s->i++;
@@ -238,10 +249,10 @@ static bool sj_array(sj_t *s, uint32_t depth) {
     } else if (peek == ',') {
       s->i++;
       sj_ws(s);
-      if (s->i >= s->n) return sj_peek_error(s, "EOF while parsing a value");
-      if (s->p[s->i] == ']') return sj_peek_error(s, "trailing comma");
+      if (s->i >= s->n) return sj_peek_error(s, FEMU_SERDE_EOF_WHILE_PARSING_VALUE);
+      if (s->p[s->i] == ']') return sj_peek_error(s, FEMU_SERDE_TRAILING_COMMA);
     } else {
-      return sj_peek_error(s, "expected `,` or `]`");
+      return sj_peek_error(s, FEMU_SERDE_EXPECTED_LIST_COMMA_OR_END);
     }
     if (!sj_value(s, depth)) return false;
   }
@@ -252,7 +263,7 @@ static bool sj_object(sj_t *s, uint32_t depth) {
   bool first = true;
   for (;;) {
     sj_ws(s);
-    if (s->i >= s->n) return sj_peek_error(s, "EOF while parsing an object");
+    if (s->i >= s->n) return sj_peek_error(s, FEMU_SERDE_EOF_WHILE_PARSING_OBJECT);
     uint8_t peek = s->p[s->i];
     if (peek == '}') {
       s->i++;
@@ -260,21 +271,21 @@ static bool sj_object(sj_t *s, uint32_t depth) {
     }
     if (first) {
       first = false;
-      if (peek != '"') return sj_peek_error(s, "key must be a string");
+      if (peek != '"') return sj_peek_error(s, FEMU_SERDE_KEY_MUST_BE_A_STRING);
     } else if (peek == ',') {
       s->i++;
       sj_ws(s);
-      if (s->i >= s->n) return sj_peek_error(s, "EOF while parsing a value");
-      if (s->p[s->i] == '}') return sj_peek_error(s, "trailing comma");
-      if (s->p[s->i] != '"') return sj_peek_error(s, "key must be a string");
+      if (s->i >= s->n) return sj_peek_error(s, FEMU_SERDE_EOF_WHILE_PARSING_VALUE);
+      if (s->p[s->i] == '}') return sj_peek_error(s, FEMU_SERDE_TRAILING_COMMA);
+      if (s->p[s->i] != '"') return sj_peek_error(s, FEMU_SERDE_KEY_MUST_BE_A_STRING);
     } else {
-      return sj_peek_error(s, "expected `,` or `}`");
+      return sj_peek_error(s, FEMU_SERDE_EXPECTED_OBJECT_COMMA_OR_END);
     }
     s->i++;
     if (!sj_string(s)) return false;
     sj_ws(s);
-    if (s->i >= s->n) return sj_peek_error(s, "EOF while parsing an object");
-    if (s->p[s->i] != ':') return sj_peek_error(s, "expected `:`");
+    if (s->i >= s->n) return sj_peek_error(s, FEMU_SERDE_EOF_WHILE_PARSING_OBJECT);
+    if (s->p[s->i] != ':') return sj_peek_error(s, FEMU_SERDE_EXPECTED_COLON);
     s->i++;
     if (!sj_value(s, depth)) return false;
   }
@@ -283,7 +294,7 @@ static bool sj_object(sj_t *s, uint32_t depth) {
 /* `deserialize_any`; `depth` is serde_json's `remaining_depth`. */
 static bool sj_value(sj_t *s, uint32_t depth) {
   sj_ws(s);
-  if (s->i >= s->n) return sj_peek_error(s, "EOF while parsing a value");
+  if (s->i >= s->n) return sj_peek_error(s, FEMU_SERDE_EOF_WHILE_PARSING_VALUE);
   size_t start = s->i;
   uint8_t c = s->p[s->i];
   switch (c) {
@@ -294,21 +305,21 @@ static bool sj_value(sj_t *s, uint32_t depth) {
     case '"': s->i++; return sj_string(s);
     case '[':
     case '{':
-      if (depth <= 1U) return sj_peek_error(s, "recursion limit exceeded");
+      if (depth <= 1U) return sj_peek_error(s, FEMU_SERDE_RECURSION_LIMIT_EXCEEDED);
       s->i++;
       return c == '[' ? sj_array(s, depth - 1U) : sj_object(s, depth - 1U);
     default:
       if (c >= '0' && c <= '9') return sj_number(s, start);
-      return sj_peek_error(s, "expected value");
+      return sj_peek_error(s, FEMU_SERDE_EXPECTED_SOME_VALUE);
   }
 }
 
-bool femu_serde_json_check(femu_slice_t text, char message[FEMU_SERDE_MESSAGE_SIZE]) {
-  sj_t s = {text.ptr, text.len, 0U, NULL, 0U};
+bool femu_serde_json_validate(femu_slice_t text, femu_serde_diag_t *out) {
+  sj_t s = {text.ptr, text.len, 0U, FEMU_SERDE_MESSAGE, 0U};
   bool ok = sj_value(&s, FEMU_SERDE_MAX_DEPTH + 1U);
   if (ok) {
     sj_ws(&s);
-    if (s.i < s.n) ok = sj_peek_error(&s, "trailing characters");
+    if (s.i < s.n) ok = sj_peek_error(&s, FEMU_SERDE_TRAILING_CHARACTERS);
   }
   if (ok) return true;
   /* `position_of_index`: lines count the newlines before the position; the column is the bytes since the last one. */
@@ -319,6 +330,64 @@ bool femu_serde_json_check(femu_slice_t text, char message[FEMU_SERDE_MESSAGE_SI
       line_start = k + 1U;
     }
   }
-  (void)snprintf(message, FEMU_SERDE_MESSAGE_SIZE, "%s at line %zu column %zu", s.msg, line, s.at - line_start);
+  femu_serde_category_t category = FEMU_SERDE_SYNTAX;
+  switch (s.code) {
+    case FEMU_SERDE_EOF_WHILE_PARSING_LIST:
+    case FEMU_SERDE_EOF_WHILE_PARSING_OBJECT:
+    case FEMU_SERDE_EOF_WHILE_PARSING_STRING:
+    case FEMU_SERDE_EOF_WHILE_PARSING_VALUE:
+      category = FEMU_SERDE_EOF;
+      break;
+    default: break;
+  }
+  *out = (femu_serde_diag_t){s.code, category, line, s.at - line_start, s.at, NULL};
+  return false;
+}
+
+void femu_json_render_serde(const femu_serde_diag_t *d, char *buf, size_t cap) {
+  const char *msg;
+  switch (d->code) {
+    case FEMU_SERDE_MESSAGE:
+    case FEMU_SERDE_IO_ERROR:
+      msg = d->detail;
+      break;
+    case FEMU_SERDE_EOF_WHILE_PARSING_LIST: msg = "EOF while parsing a list"; break;
+    case FEMU_SERDE_EOF_WHILE_PARSING_OBJECT: msg = "EOF while parsing an object"; break;
+    case FEMU_SERDE_EOF_WHILE_PARSING_STRING: msg = "EOF while parsing a string"; break;
+    case FEMU_SERDE_EOF_WHILE_PARSING_VALUE: msg = "EOF while parsing a value"; break;
+    case FEMU_SERDE_EXPECTED_COLON: msg = "expected `:`"; break;
+    case FEMU_SERDE_EXPECTED_LIST_COMMA_OR_END: msg = "expected `,` or `]`"; break;
+    case FEMU_SERDE_EXPECTED_OBJECT_COMMA_OR_END: msg = "expected `,` or `}`"; break;
+    case FEMU_SERDE_EXPECTED_SOME_IDENT: msg = "expected ident"; break;
+    case FEMU_SERDE_EXPECTED_SOME_VALUE: msg = "expected value"; break;
+    case FEMU_SERDE_EXPECTED_DOUBLE_QUOTE: msg = "expected `\"`"; break;
+    case FEMU_SERDE_INVALID_ESCAPE: msg = "invalid escape"; break;
+    case FEMU_SERDE_INVALID_NUMBER: msg = "invalid number"; break;
+    case FEMU_SERDE_NUMBER_OUT_OF_RANGE: msg = "number out of range"; break;
+    case FEMU_SERDE_INVALID_UNICODE_CODE_POINT: msg = "invalid unicode code point"; break;
+    case FEMU_SERDE_CONTROL_CHARACTER_WHILE_PARSING_STRING: msg = "control character (\\u0000-\\u001F) found while parsing a string"; break;
+    case FEMU_SERDE_KEY_MUST_BE_A_STRING: msg = "key must be a string"; break;
+    case FEMU_SERDE_EXPECTED_NUMERIC_KEY: msg = "invalid value: expected key to be a number in quotes"; break;
+    case FEMU_SERDE_FLOAT_KEY_MUST_BE_FINITE: msg = "float key must be finite (got NaN or +/-inf)"; break;
+    case FEMU_SERDE_LONE_LEADING_SURROGATE_IN_HEX_ESCAPE: msg = "lone leading surrogate in hex escape"; break;
+    case FEMU_SERDE_TRAILING_COMMA: msg = "trailing comma"; break;
+    case FEMU_SERDE_TRAILING_CHARACTERS: msg = "trailing characters"; break;
+    case FEMU_SERDE_UNEXPECTED_END_OF_HEX_ESCAPE: msg = "unexpected end of hex escape"; break;
+    case FEMU_SERDE_RECURSION_LIMIT_EXCEEDED: msg = "recursion limit exceeded"; break;
+    case FEMU_SERDE_NESTED_RAW_VALUE: msg = "unsupported nesting of RawValue"; break;
+    case FEMU_SERDE_RAW_VALUE_WHITESPACE: msg = "RawValue has leading or trailing whitespace"; break;
+    default: msg = ""; break;
+  }
+  if (d->line == 0U) {
+    (void)snprintf(buf, cap, "%s", msg);
+  } else {
+    (void)snprintf(buf, cap, "%s at line %zu column %zu", msg, d->line, d->column);
+  }
+}
+
+bool femu_serde_json_check(femu_slice_t text, char message[FEMU_SERDE_MESSAGE_SIZE]) {
+  femu_serde_diag_t diag;
+  if (femu_serde_json_validate(text, &diag)) return true;
+  femu_json_render_serde(&diag, message, FEMU_SERDE_MESSAGE_SIZE);
   return false;
 }

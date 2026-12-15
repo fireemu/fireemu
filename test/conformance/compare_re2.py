@@ -21,7 +21,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DRIVER = os.path.join(ROOT, "build", "conformance", "re2_driver")
@@ -92,17 +91,13 @@ def parse_search(lines, limit=None):
 
 
 def run(cmd, lines):
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    return subprocess.run(cmd, input="".join(lines), capture_output=True, text=True, check=True).stdout.splitlines()
 
-    def feed():
-        p.stdin.write("".join(lines))
-        p.stdin.close()
-    t = threading.Thread(target=feed)
-    t.start()
-    out = p.stdout.read().splitlines()
-    t.join()
-    p.wait()
-    return out
+
+def checked_rows(index, native, ref):
+    if len(index) != len(native) or len(index) != len(ref):
+        raise ValueError(f"re2 row counts: expected {len(index)}, native {len(native)}, reference {len(ref)}")
+    return zip(index, native, ref)
 
 
 def first_match(rep_hex, text):
@@ -158,7 +153,7 @@ def compare_classes():
             out.update(range(a, b + 1))
         return out
     bad = 0
-    for pattern, got, want in zip(CLASS_PATTERNS, native, ref):
+    for pattern, got, want in checked_rows(CLASS_PATTERNS, native, ref):
         if got == want:
             continue
         bad += 1
@@ -170,6 +165,59 @@ def compare_classes():
               f"({', '.join(f'U+{c:04X}' for c in sorted(a - b)[:4])}), {len(b - a)} only the reference "
               f"({', '.join(f'U+{c:04X}' for c in sorted(b - a)[:4])})")
     return bad
+
+
+def compare_diagnostics():
+    patterns = [
+        "[", "[z-a]", r"[a-\d]", r"[\b]", "[[:nope:]]", r"\p{Nope}", r"\p{漢}", r"\p{", r"\p",
+        "\\", r"\x", r"\x{", r"\x{}", r"\x{d800}", r"\q", "\\\x00", r"\1", "(?", "(?i", "(?X)", "(",
+        ")", "(?=a)", "*", "+", "?", "a{1", "a{1,0}", "a{1001}", "a{18446744073709551616}",
+        "a{18446744073709551609}", "a{18446744073709551615}", "a{1,18446744073709551615}", "a{1,18446744073709551616}",
+        "a{18446744073709551616", "a{1,18446744073709551616", r"\p{" + "A" * 2044 + "}",
+        "(" * 9 + ")" * 9, "a" * 2049, "[\ud800]", "[a-\udfff]",
+    ]
+    native_lines, ref_lines = [], []
+    for pattern in patterns:
+        encoded = pattern.encode("utf-8", "surrogatepass").hex()
+        if any(0xd800 <= ord(c) <= 0xdfff for c in pattern):
+            native_lines.append(f"W {encoded}\n")
+            ref_lines.append(f"W {pattern.encode('utf-16-be', 'surrogatepass').hex()}\n")
+        else:
+            native_lines.append(f"P {encoded}\n")
+            ref_lines.append(f"P {encoded}\n")
+    with open(os.path.join(ROOT, "test/conformance/re2_runtime_differences.json"), encoding="utf-8") as f:
+        cases = json.load(f)
+    runtime = [("a?" * 20 + "b", "a" * 20), ("(a|aa)*b", "a" * 24)]
+    pins = {(case["pattern"], case["text"]): case for case in cases}
+    if len(pins) != len(cases) or set(pins) != set(runtime):
+        raise ValueError("missing, stale or duplicate RE2 runtime pins")
+    for pattern, text in runtime:
+        for tag, value in (("P", pattern), ("T", text)):
+            line = f"{tag} {value.encode().hex()}\n"
+            native_lines.append(line)
+            ref_lines.append(line)
+    native = run([DRIVER], native_lines)
+    with tempfile.NamedTemporaryFile("w", encoding="ascii") as f:
+        f.writelines(ref_lines)
+        f.flush()
+        ref = json.loads(subprocess.run([ORACLE, "regex", f.name], capture_output=True, text=True,
+                                        check=True).stdout)["value"]
+    failures = 0
+    for i, got, want in checked_rows(range(len(native_lines)), native, ref):
+        if i < len(patterns):
+            if got == want and got.startswith("compile error ") and "message=" in got and "display=" in got:
+                continue
+        elif (i - len(patterns)) % 2 == 0:
+            if got == want == "compile ok":
+                continue
+        else:
+            case = pins[runtime[(i - len(patterns)) // 2]]
+            if got != want and case["why"].strip() and got == case["native"] and want == case["reference"]:
+                continue
+        failures += 1
+        print(f"FAIL re2 diagnostic {i}: native {got} / reference {want}")
+    print(f"re2 diagnostics: {len(patterns)} compile errors, {len(cases)} pinned runtime differences, {failures} failures")
+    return failures
 
 
 def main():
@@ -205,7 +253,7 @@ def main():
     failures = 0
     compat = spec = skipped = refused = 0
     compiled = None
-    for (pattern, case), got, want in zip(index, native, ref):
+    for (pattern, case), got, want in checked_rows(index, native, ref):
         if got != want:
             failures += 1
             what = "pattern" if case is None else f"text {case[0]!r}"
@@ -230,7 +278,7 @@ def main():
         problems = []
         if fields["full"] != ("0" if full == "-" else "1"):
             problems.append(f"full match {fields['full']}, RE2 {full}")
-        if fields["rep"] != "E":
+        if not fields["rep"].startswith("E:"):
             span = first_match(fields["rep"], text)
             want_span = None if partial == "-" else tuple(int(x) for x in partial.split(" ")[0].split("-"))
             if span != want_span:
@@ -250,6 +298,7 @@ def main():
         if not base.get("why", {}).get(e["why"], "").strip():
             failures += 1
             print(f"FAIL pinned difference {key} names an unknown reason {e['why']!r}")
+    failures += compare_diagnostics()
     class_failures = compare_classes()
     failures += class_failures
     print(f"re2 classes: {len(CLASS_PATTERNS)} single-character patterns compared on every scalar value, "

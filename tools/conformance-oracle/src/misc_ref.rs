@@ -11,13 +11,20 @@
 use crate::core_glob::{validate, Glob};
 use crate::core_time::LogicalInstant;
 
-fn unhex(s: &str) -> Result<String, String> {
+fn unhex_bytes(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
     if s == "-" {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
-    let bytes: Result<Vec<u8>, _> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16)).collect();
-    String::from_utf8(bytes.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
+        .collect::<Result<Vec<u8>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+fn unhex(s: &str) -> Result<String, String> {
+    String::from_utf8(unhex_bytes(s)?).map_err(|e| e.to_string())
 }
 
 fn formats(t: LogicalInstant) -> String {
@@ -71,7 +78,15 @@ pub fn run_jwt(bytes: &[u8]) -> Result<serde_json::Value, String> {
         let Some(h) = line.strip_prefix("U ") else {
             return Err(format!("bad line {line}"));
         };
-        out.push(match crate::core_jwt::decode_unsigned(&unhex(h)?) {
+        let raw = unhex_bytes(h)?;
+        let token = match std::str::from_utf8(&raw) {
+            Ok(s) => s,
+            Err(_) => {
+                out.push("err malformed".to_string());
+                continue;
+            }
+        };
+        out.push(match crate::core_jwt::decode_unsigned(token) {
             Ok((_, payload)) => format!("ok {}", hex(payload.as_bytes())),
             Err(crate::core_jwt::JwtError::Malformed) => "err malformed".to_string(),
             Err(crate::core_jwt::JwtError::UnsupportedAlgorithm(_)) => "err alg".to_string(),

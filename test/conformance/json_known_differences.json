@@ -1,4 +1,8 @@
 {
+ "diagnostics": {
+  "classes": ["reserved RawValue key with integer 1"],
+  "why": "With raw_value enabled, serde_json::Value interprets a leading $serde_json::private::RawValue as embedded JSON and rejects an integer payload. This is a serde data-model convention, not JSON syntax. Keep the key as an ordinary member, as server.rs ordered_refresh_json does, so an object cannot silently become a scalar."
+ },
  "serde_json": {
   "classes": ["serde_json rounds this decimal to a neighbouring double"],
   "files": ["test_parsing/i_number_very_big_negative_int.json"],

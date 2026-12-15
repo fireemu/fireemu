@@ -53,6 +53,14 @@ typedef enum {
   FEMU_CEL_DIAGNOSTIC_SEMICOLON_AS_EXPRESSION
 } femu_cel_diagnostic_t;
 
+/* The lexer has consumed the eight ASCII bytes of the function keyword. */
+static inline size_t femu_cel_function_start(size_t after)
+  _ensures(after >= 8 ==> return == after - 8)
+  _ensures(after < 8 ==> return == 0)
+{
+  return after >= 8U ? after - 8U : 0U;
+}
+
 /* A semicolon token in place of a primary expression has a positioned diagnostic. */
 static inline bool femu_cel_primary_is_semicolon(_array const uint8_t *punct, size_t len)
   _requires(punct._length == len)
@@ -202,6 +210,7 @@ typedef struct {
 typedef struct {
   femu_cel_decision_t decision;
   uint32_t expressions_evaluated;
+  uint32_t max_call_depth;
   uint32_t doc_reads_charged;
   bool absent_resource_used;
 } femu_cel_eval_res_t;
@@ -352,6 +361,20 @@ femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
                                                      uint32_t *out_err_line,
                                                      uint32_t *out_err_col,
                                                      femu_cel_diagnostic_t *out_diagnostic);
+
+/* A successful load advances to evaluation. The caller owns all diagnostic text.
+ * Unsupported diagnostics and truncated messages are explicitly non-renderable. */
+typedef struct {
+  const char *stage;
+  uint32_t line, column;
+  size_t offset;
+  char message[512];
+  bool complete;
+} femu_cel_report_t;
+
+femu_cel_err_t femu_cel_compile_report(femu_slice_t source, bool strict, femu_cel_ruleset_t **rules,
+                                       femu_cel_report_t *report);
+bool femu_cel_render_report(const femu_cel_report_t *report, bool official, char *out, size_t capacity);
 
 void femu_cel_destroy(femu_cel_ruleset_t *rules);
 

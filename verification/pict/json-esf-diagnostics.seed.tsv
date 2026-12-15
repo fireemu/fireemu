@@ -1,0 +1,16 @@
+Case	Position	Before	After	Profile
+empty	first	0	0	plain
+value	first	0	21	plain
+value	eof	0	0	plain
+colon	middle	19	19	batch
+colon	middle	20	20	keys
+colon	middle	21	21	official
+object	middle	split	split	plain
+depth100	middle	0	0	plain
+depth101	middle	0	0	official
+depth127	middle	0	0	keys
+depth128	middle	0	0	batch
+comma	middle	0	0	official
+escape	middle	0	0	official
+trailing	middle	0	0	plain
+invalidUTF8	first	0	0	keys

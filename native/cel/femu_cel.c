@@ -115,6 +115,7 @@ typedef struct cel_ast_expr cel_ast_expr_t;
 
 typedef struct {
   cel_pseg_kind_t kind;
+  uint32_t capture_offset;
   femu_slice_t text;
   cel_ast_expr_t *bind_expr;
   uint32_t line;
@@ -245,6 +246,7 @@ typedef struct {
   femu_slice_t params[FEMU_CEL_MAX_FN_ARGS];
   uint32_t let_count;
   cel_let_compiled_t lets[FEMU_CEL_MAX_LET_BINDINGS];
+  size_t declaration;
   uint32_t body_pc;
   uint32_t line;
   uint32_t col;
@@ -337,7 +339,7 @@ typedef struct {
   double f64_v;
   uint32_t line;
   uint32_t col;
-  size_t end_pos;
+  size_t start_pos, end_pos;
 } cel_tok_t;
 
 typedef struct {
@@ -347,6 +349,7 @@ typedef struct {
   uint32_t expr_depth;
   femu_cel_err_t err;
   size_t err_offset;
+  femu_cel_report_t *report;
   femu_cel_diagnostic_t diagnostic;
   femu_cel_ruleset_t *rs;
 } cel_parser_t;
@@ -369,6 +372,25 @@ static void compute_line_col(const uint8_t *src,
   }
   *out_line = line;
   *out_col = col;
+}
+
+/* Format only bounded printable text. Decoded escape sequences must never
+ * inject controls or an embedded terminator into an error response. */
+static void report_text(femu_cel_report_t *r, const char *format, femu_slice_t text) {
+  if (r == NULL || text.len >= sizeof r->message) return;
+  for (size_t i = 0; i < text.len; ++i) {
+    if (text.ptr[i] < 32U || text.ptr[i] > 126U) return;
+  }
+  int n = snprintf(r->message, sizeof r->message, format, (int)text.len,
+                   text.len ? (const char *)text.ptr : "");
+  r->complete = n >= 0 && (size_t)n < sizeof r->message;
+}
+
+bool femu_cel_render_report(const femu_cel_report_t *r, bool official, char *out, size_t capacity) {
+  if (!r || !r->complete || !out || !capacity) return false;
+  int n = snprintf(out, capacity, official ? "Error compiling rules:\nL%u:%u %.*s" : "%u:%u: %.*s",
+                   r->line, r->column, (int)sizeof r->message, r->message);
+  return n >= 0 && (size_t)n < capacity;
 }
 
 static bool p_fail(cel_parser_t *p, femu_cel_err_t err, size_t off) {
@@ -417,6 +439,7 @@ static bool skip_trivia(cel_parser_t *p) {
         p->pos++;
       }
       if (!closed) {
+        if (p->report) report_text(p->report, "%.*s", femu_slice_from_cstr("unterminated block comment"));
         return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
       }
       continue;
@@ -556,6 +579,7 @@ static bool lex_string(cel_parser_t *p, uint8_t quote, cel_tok_t *out) {
 static bool next_token(cel_parser_t *p, cel_tok_t *out) {
   if (!skip_trivia(p)) return false;
   memset(out, 0, sizeof(*out));
+  out->start_pos = p->pos;
   compute_line_col(p->src, p->len, p->pos, &out->line, &out->col);
   if (p->pos >= p->len) {
     out->kind = TOK_EOF;
@@ -653,6 +677,7 @@ static bool next_token(cel_parser_t *p, cel_tok_t *out) {
     }
   }
 
+  if (p->report) report_text(p->report, "unexpected character `%.*s`", femu_slice_from_bytes(p->src + start, 1U));
   return p_fail(p, FEMU_CEL_ERR_SYNTAX, start);
 }
 
@@ -676,6 +701,16 @@ static bool expect_punct(cel_parser_t *p, const char *s) {
   cel_tok_t t;
   if (!next_token(p, &t)) return false;
   if (!tok_is_punct(&t, s)) {
+    if (p->report) {
+      const char *format = t.kind == TOK_EOF ? "expected `%s`, found end of input" :
+                           t.kind == TOK_PUNCT ? "expected `%s`, found `%.*s`" :
+                           t.kind == TOK_IDENT ? "expected `%s`, found identifier `%.*s`" :
+                           t.kind == TOK_STR ? "expected `%s`, found string" : "expected `%s`, found number";
+      int n = snprintf(p->report->message, sizeof p->report->message, format, s,
+                       (int)t.text.len, t.text.ptr ? (const char *)t.text.ptr : "");
+      p->report->complete = n >= 0 && (size_t)n < sizeof p->report->message;
+      save = t.start_pos;
+    }
     p->pos = save;
     return p_fail(p, FEMU_CEL_ERR_SYNTAX, save);
   }
@@ -749,6 +784,7 @@ static bool parse_path_segments(cel_parser_t *p,
         p->pos += 3U;
         if (!expect_punct(p, "}")) return false;
         tmp[cnt].kind = CEL_PSEG_WILDCARD_REC;
+        tmp[cnt].capture_offset = (uint32_t)id_tok.start_pos;
         tmp[cnt].text = arena_dup_slice(&p->rs->arena, id_tok.text.ptr, id_tok.text.len);
       } else {
         if (!expect_punct(p, "}")) return false;
@@ -1053,6 +1089,7 @@ static cel_ast_expr_t *parse_primary(cel_parser_t *p) {
         me->u.map_v.count = mcnt;
         return me;
       }
+      report_text(p->report, "expected expression, found `%.*s`", t.text);
       if (femu_cel_primary_is_semicolon(t.text.ptr, t.text.len)) {
         p->diagnostic = FEMU_CEL_DIAGNOSTIC_SEMICOLON_AS_EXPRESSION;
       }
@@ -1060,6 +1097,9 @@ static cel_ast_expr_t *parse_primary(cel_parser_t *p) {
       return NULL;
     }
     default:
+      if (p->report && t.kind == TOK_EOF) {
+        report_text(p->report, "%.*s", femu_slice_from_cstr("expected expression, found end of input"));
+      }
       p_fail(p, FEMU_CEL_ERR_SYNTAX, at);
       return NULL;
   }
@@ -1155,7 +1195,10 @@ static cel_ast_expr_t *parse_postfix(cel_parser_t *p) {
           p_fail(p, FEMU_CEL_ERR_OOM, save);
           return NULL;
         } else if (perr != FEMU_RE2_ERR_LONE_IN_CLASS) {
-          p_fail(p, FEMU_CEL_ERR_REGEX_COMPILE, save);
+          if (p->report) {
+            report_text(p->report, "Invalid regular expression pattern. Pattern: %.*s.", tmp_args[0]->u.str_v);
+          }
+          p_fail(p, FEMU_CEL_ERR_REGEX_COMPILE, p->report ? e->start : save);
           return NULL;
         }
       } else if (literal_pattern) {
@@ -1165,7 +1208,10 @@ static cel_ast_expr_t *parse_postfix(cel_parser_t *p) {
           return NULL;
         }
         if (regex_slot < 0) {
-          p_fail(p, FEMU_CEL_ERR_REGEX_COMPILE, save);
+          if (p->report) {
+            report_text(p->report, "Invalid regular expression pattern. Pattern: %.*s.", tmp_args[0]->u.str_v);
+          }
+          p_fail(p, FEMU_CEL_ERR_REGEX_COMPILE, p->report ? e->start : save);
           return NULL;
         }
       }
@@ -1573,6 +1619,7 @@ static bool parse_function_decl(cel_parser_t *p, uint32_t scope_id) {
   p->rs->fns = nf;
   cel_fn_compiled_t *fn = &p->rs->fns[p->rs->fn_count++];
   memset(fn, 0, sizeof(*fn));
+  fn->declaration = femu_cel_function_start(fn_at);
   fn->name = fname;
   fn->scope_id = scope_id;
   fn->param_count = pcnt;
@@ -1682,19 +1729,24 @@ static bool parse_match_block(cel_parser_t *p,
   uint32_t scnt = 0U;
   if (!parse_path_segments(p, true, &segs, &scnt)) return false;
 
-  uint32_t rec_wc_count = 0U;
+  const cel_path_seg_t *first = NULL, *second = NULL;
   uint32_t own_caps = 0U;
   for (uint32_t i = 0U; i < scnt; i++) {
     if (segs[i].kind == CEL_PSEG_CAPTURE) own_caps++;
     else if (segs[i].kind == CEL_PSEG_WILDCARD_REC) {
       own_caps++;
-      rec_wc_count++;
-      if (p->rs->rules_version != 2U && i + 1U != scnt) {
-        return p_fail(p, FEMU_CEL_ERR_SYNTAX, m_at);
-      }
+      if (!first) first = &segs[i];
+      else if (!second) second = &segs[i];
     }
   }
-  if (rec_wc_count > 1U) {
+  if (second || (first && p->rs->rules_version != 2U && first != &segs[scnt - 1U])) {
+    if (p->report) {
+      p->report->stage = "static";
+      m_at = (second ? second : first)->capture_offset;
+      report_text(p->report, "%.*s", femu_slice_from_cstr(second ?
+          "a match may contain at most one recursive wildcard" :
+          "in rules_version 1 a recursive wildcard must be the final path segment"));
+    }
     return p_fail(p, FEMU_CEL_ERR_SYNTAX, m_at);
   }
 
@@ -1733,6 +1785,10 @@ static bool parse_match_block(cel_parser_t *p,
       }
       ccnt++;
     } else {
+      if (p->report && t.kind == TOK_EOF) {
+        report_text(p->report, "%.*s", femu_slice_from_cstr("expected `}` before end of input"));
+        it_at = p->pos;
+      }
       return p_fail(p, FEMU_CEL_ERR_SYNTAX, it_at);
     }
   }
@@ -1830,16 +1886,17 @@ static int32_t dfs_call_graph(uint32_t u,
                               uint32_t n,
                               const uint8_t *adj,
                               uint8_t *color,
-                              uint32_t *memo_depth) {
+                              uint32_t *memo_depth, uint32_t *cycle) {
   color[u] = 1U; /* Visiting (gray) -> back-edge means cycle! */
   uint32_t best = 1U;
   for (uint32_t v = 0U; v < n; v++) {
     if (adj[(size_t)u * n + v] == 0U) continue;
     if (color[v] == 1U) {
+      *cycle = v;
       return -1; /* Cycle detected (`RULES-RECURSION`) */
     }
     if (color[v] == 0U) {
-      int32_t sub = dfs_call_graph(v, n, adj, color, memo_depth);
+      int32_t sub = dfs_call_graph(v, n, adj, color, memo_depth, cycle);
       if (sub < 0) return -1;
     }
     uint32_t cand = 1U + memo_depth[v];
@@ -1868,7 +1925,7 @@ static void collect_condition_roots(const femu_cel_ruleset_t *rs,
   }
 }
 
-static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs) {
+static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs, femu_cel_report_t *report) {
   uint32_t n = rs->fn_count;
   if (n == 0U) return FEMU_CEL_OK;
   uint8_t *adj = (uint8_t *)calloc((size_t)n * n, sizeof(uint8_t));
@@ -1899,21 +1956,36 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs) {
   if (arity_err) {
     verdict = FEMU_CEL_ERR_FN_LIMIT;
   }
+  uint32_t subject = 0U;
   /* A cycle is an error wherever it is; all cycles are found before any depth is judged */
   for (uint32_t i = 0U; verdict == FEMU_CEL_OK && i < n; i++) {
-    if (color[i] == 0U && dfs_call_graph(i, n, adj, color, memo) < 0) {
+    if (color[i] == 0U && dfs_call_graph(i, n, adj, color, memo, &subject) < 0) {
       verdict = FEMU_CEL_ERR_RECURSION;
     }
   }
   /* The depth counts function-to-function calls, not frames, along the chains a condition
    * can start: 21 functions in a row make 20 calls and compile, one more does not
    * (`lint.rs:541`, `rules-programs.json` `recursion-depth-chain-21-calls`). */
-  for (uint32_t i = 0U; verdict == FEMU_CEL_OK && i < n; i++) {
-    if (roots[i] != 0U && memo[i] > FEMU_CEL_MAX_CALL_DEPTH + 1U) {
-      verdict = FEMU_CEL_ERR_CALL_DEPTH;
+  if (verdict == FEMU_CEL_OK) {
+    uint32_t deepest = FEMU_CEL_MAX_CALL_DEPTH + 1U;
+    for (uint32_t i = 0U; i < n; i++) {
+      if (roots[i] != 0U && memo[i] > deepest) {
+        deepest = memo[i];
+        subject = i;
+        verdict = FEMU_CEL_ERR_CALL_DEPTH;
+      }
     }
   }
 
+  if (report && (verdict == FEMU_CEL_ERR_RECURSION || verdict == FEMU_CEL_ERR_CALL_DEPTH)) {
+    report->stage = "lint";
+    report->offset = rs->fns[subject].declaration;
+    if (verdict == FEMU_CEL_ERR_RECURSION) {
+      report_text(report, "%.*s", femu_slice_from_cstr("Recursive call is not allowed."));
+    } else {
+      report_text(report, "Maximum allowed call depth of 20 is reached for [%.*s]", rs->fns[subject].name);
+    }
+  }
   free(adj);
   free(color);
   free(memo);
@@ -2187,12 +2259,10 @@ femu_cel_err_t femu_cel_compile_lone(femu_slice_t source,
                                                out_err_col, NULL);
 }
 
-femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
-                                                     bool lone_surrogates_production,
-                                                     femu_cel_ruleset_t **out_rules,
-                                                     uint32_t *out_err_line,
-                                                     uint32_t *out_err_col,
-                                                     femu_cel_diagnostic_t *out_diagnostic) {
+static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_production,
+                                     femu_cel_ruleset_t **out_rules, uint32_t *out_err_line,
+                                     uint32_t *out_err_col, femu_cel_diagnostic_t *out_diagnostic,
+                                     femu_cel_report_t *report) {
   if (out_err_line != NULL) *out_err_line = 1U;
   if (out_err_col != NULL) *out_err_col = 1U;
   if (out_diagnostic != NULL) *out_diagnostic = FEMU_CEL_DIAGNOSTIC_NONE;
@@ -2210,6 +2280,10 @@ femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
   for (size_t i = 0U; i < source.len; i++) {
     uint8_t b = source.ptr[i];
     if ((b < 0x20U && b != '\t' && b != '\n' && b != '\r') || b == 0x7FU) {
+      if (report) {
+        report->offset = i;
+        report_text(report, "%.*s", femu_slice_from_cstr("control character in source"));
+      }
       if (out_err_line != NULL && out_err_col != NULL) {
         compute_line_col(source.ptr, source.len, i, out_err_line, out_err_col);
       }
@@ -2231,6 +2305,7 @@ femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
 
   cel_parser_t p;
   memset(&p, 0, sizeof(p));
+  p.report = report;
   p.src = source.ptr;
   p.len = source.len;
   p.rs = rs;
@@ -2251,6 +2326,10 @@ femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
     } else if (femu_slice_eq(vt.text, femu_slice_from_cstr("2"))) {
       rs->rules_version = 2U;
     } else {
+      if (report) {
+        report->stage = "static";
+        report_text(report, "unsupported rules_version `%.*s`", vt.text);
+      }
       p_fail(&p, FEMU_CEL_ERR_UNSUPPORTED_VERSION, sv0);
       goto fail;
     }
@@ -2276,6 +2355,10 @@ femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
       continue;
     }
     if (!tok_is_ident(&kw, "service")) {
+      if (report) {
+        report_text(report, "%.*s", femu_slice_from_cstr("expected `service`"));
+        kw_at = kw.start_pos;
+      }
       p_fail(&p, FEMU_CEL_ERR_SYNTAX, kw_at);
       goto fail;
     }
@@ -2334,6 +2417,13 @@ femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
         bcnt++;
       } else {
         /* Note: `allow` directly inside `service` outside `match` is invalid (`parse.rs:844`) */
+        if (report && tok_is_ident(&bt, "allow")) {
+          report_text(report, "%.*s", femu_slice_from_cstr("`allow` is only valid inside a `match` block"));
+          it_at = bt.start_pos;
+        } else if (report && bt.kind == TOK_EOF) {
+          report_text(report, "%.*s", femu_slice_from_cstr("expected `}` before end of input"));
+          it_at = p.pos;
+        }
         p_fail(&p, FEMU_CEL_ERR_SYNTAX, it_at);
         goto fail;
       }
@@ -2347,6 +2437,7 @@ femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
   }
 
   if (scnt == 0U) {
+    if (report) report_text(report, "%.*s", femu_slice_from_cstr("expected at least one `service` block"));
     p_fail(&p, FEMU_CEL_ERR_SYNTAX, p.pos);
     goto fail;
   }
@@ -2360,7 +2451,7 @@ femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
   memcpy(rs->services, tmp_services, scnt * sizeof(cel_service_compiled_t));
 
   /* Verify non-recursive call graph & call depth <= 20 */
-  femu_cel_err_t cg_err = verify_call_graph(rs);
+  femu_cel_err_t cg_err = verify_call_graph(rs, report);
   if (cg_err != FEMU_CEL_OK) {
     femu_cel_destroy(rs);
     return cg_err;
@@ -2418,10 +2509,31 @@ fail:
   if (out_err_line != NULL && out_err_col != NULL) {
     compute_line_col(source.ptr, source.len, p.err_offset, out_err_line, out_err_col);
   }
+  if (report) report->offset = p.err_offset;
   if (out_diagnostic != NULL) *out_diagnostic = p.diagnostic;
   femu_cel_err_t ret = p.err != FEMU_CEL_OK ? p.err : FEMU_CEL_ERR_SYNTAX;
   femu_cel_destroy(rs);
   return ret;
+}
+
+femu_cel_err_t femu_cel_compile_lone_with_diagnostic(femu_slice_t source,
+                                                     bool lone_surrogates_production,
+                                                     femu_cel_ruleset_t **out_rules,
+                                                     uint32_t *out_err_line,
+                                                     uint32_t *out_err_col,
+                                                     femu_cel_diagnostic_t *out_diagnostic) {
+  return compile_source(source, lone_surrogates_production, out_rules, out_err_line, out_err_col, out_diagnostic, NULL);
+}
+
+femu_cel_err_t femu_cel_compile_report(femu_slice_t source, bool strict, femu_cel_ruleset_t **rules,
+                                       femu_cel_report_t *report) {
+  if (!report) return FEMU_CEL_ERR_SYNTAX;
+  *report = (femu_cel_report_t){.stage = "syntax"};
+  femu_cel_err_t err = compile_source(source, strict, rules, NULL, NULL, NULL, report);
+  if (err == FEMU_CEL_OK) report->stage = "evaluation";
+  if (err == FEMU_CEL_ERR_OOM) report->stage = "resource";
+  compute_line_col(source.ptr, source.len, report->offset, &report->line, &report->column);
+  return err;
 }
 
 void femu_cel_destroy(femu_cel_ruleset_t *rs) {
@@ -3040,7 +3152,7 @@ typedef struct {
 
   cel_vm_frame_t cstack[CEL_VM_MAX_CALL_STACK];
   uint32_t csp;
-  uint32_t user_call_depth;
+  uint32_t user_call_depth, max_call_depth;
 } cel_vm_t;
 
 /* Whether `path` is `databases/<the request's database>/documents/<collection>/<id>...` with an even, non-zero number
@@ -5004,6 +5116,7 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
         }
         fr->cap_bind_count = vm->match_bind_count;
         vm->user_call_depth++;
+        if (vm->max_call_depth < vm->user_call_depth) vm->max_call_depth = vm->user_call_depth;
         pc = fn->body_pc;
         break;
       }
@@ -5652,6 +5765,7 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
   }
 
   out_res->expressions_evaluated = vm->expr_used;
+  out_res->max_call_depth = vm->max_call_depth;
   out_res->doc_reads_charged = vm->doc_reads_used;
   out_res->absent_resource_used = vm->absent_resource_used;
   if (agg == 1U) out_res->decision = FEMU_CEL_DECISION_ALLOW;

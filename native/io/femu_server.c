@@ -5,6 +5,7 @@
 #include "femu_control_diagnostics.h"
 #include "femu_serde_json.h"
 #include "femu_server.h"
+#include "femu_grpc_diag.h"
 #include "femu_ui.h"
 #include "femu_hosting.h"
 #include "femu_remote_config.h"
@@ -1446,8 +1447,8 @@ static bool reject_rest_json(femu_server_t *srv, femu_conn_t *c, const femu_http
   femu_slice_t type = {0};
   (void)femu_http1_get_header(req, "content-type", &type);
   if (!control && rest_has_prefix(type, "application/x-www-form-urlencoded")) return false;
-  char diagnostic[FEMU_SERDE_MESSAGE_SIZE];
-  if (femu_serde_json_check(req->body, diagnostic)) return false;
+  femu_serde_diag_t diagnostic;
+  if (femu_serde_json_validate(req->body, &diagnostic)) return false;
   bool v2 = rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/v2/") ||
             rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/admin/v2/");
   const char *body = v2 ? "{\"error\":{\"code\":400,\"message\":\"Invalid JSON payload received.\",\"status\":\"INVALID_ARGUMENT\"}}"
@@ -3731,7 +3732,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   femu_slice_t auth_hdr = femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len);
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   uint32_t gstatus = FEMU_GRPC_UNIMPLEMENTED;
-  const char *gmsg = "Method not implemented";
+  const char *gmsg = "";
   uint8_t *framed = NULL;
   size_t framed_len = 0U;
   bool mutated = false;
@@ -3747,7 +3748,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     /* A product port's unary methods are the product's alone: none reaches Firestore's. */
     femu_server_grpc_unary_route_fn_t fn = srv->product_ops[c->product_port - 1U]->grpc_unary;
     if (fn == NULL || !fn(srv, path, auth_hdr, pb_msg, now, &gstatus, &gmsg, &framed, &framed_len, &mutated)) {
-      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "Method not implemented");
+      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "");
     } else if (gstatus == FEMU_GRPC_OK) {
       queue_framed_grpc_or_wait_window(srv, c, st, framed, framed_len);
     } else {
@@ -3810,7 +3811,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   }
 
   send_trailers_only_and_close_stream(
-      srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "Method not implemented");
+      srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "");
 }
 
 /* The HPACK decoder borrows scratch storage. Preserve one token until the first request
@@ -3927,6 +3928,25 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
       hdrs.authorization.len >= sizeof(st->auth_hdr)) {
     send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INVALID_ARGUMENT, "Header too long");
     return c->active;
+  }
+  /* tonic rejects unsupported encodings before consuming the first DATA frame. */
+  if (c->product_port == 0U && hdrs.grpc_encoding.ptr) {
+    femu_grpc_status_t raw, status;
+    char encoding[sizeof(status.message)];
+    femu_slice_t value = hdrs.grpc_encoding;
+    if (!femu_grpc_encoding_valid(value.ptr, value.len, sizeof(encoding))) {
+      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "");
+      return c->active;
+    }
+    memcpy(encoding, value.ptr, value.len);
+    encoding[value.len] = '\0';
+    femu_grpc_diag_t diag = femu_grpc_diagnose((femu_slice_t){0}, encoding, false);
+    if (diag.cause == FEMU_GRPC_DIAG_ENCODING) {
+      bool rendered = femu_grpc_render(diag, &raw, &status);
+      send_trailers_only_and_close_stream(srv, c, st, rendered ? status.code : FEMU_GRPC_UNIMPLEMENTED,
+                                          rendered ? status.message : "");
+      return c->active;
+    }
   }
   memcpy(st->method, hdrs.method.ptr, hdrs.method.len);
   st->method[hdrs.method.len] = '\0';

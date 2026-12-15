@@ -2,7 +2,7 @@
 """Checks an h2spec JUnit report against the pinned list of cases the server is known to fail, each with the reason.
 
 A case that fails and is not pinned is a failure; so is a pinned case that now passes (re-pin by removing it).
-Skipped cases are listed but do not fail the check.
+Require the complete v2.6.0 report. The h2c REST response body enables all flow-control cases.
 
 usage: check_h2spec.py JUNIT_XML KNOWN_FAILURES_JSON
 """
@@ -24,10 +24,13 @@ def main():
             failed.add(key)
         elif case.find("skipped") is not None:
             skipped.append(key)
-    if total == 0:
-        print("check_h2spec: the report has no test cases")
-        return 1
     problems = 0
+    if total != 147:
+        print(f"FAIL: expected 147 h2spec cases, got {total}")
+        problems += 1
+    if skipped:
+        print(f"FAIL: expected no skips, got {len(skipped)}")
+        problems += 1
     for key in sorted(failed - set(known)):
         print(f"FAIL (not pinned): {key}")
         problems += 1

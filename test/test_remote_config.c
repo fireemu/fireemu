@@ -46,6 +46,10 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   RC_RUN("PUT", base, "", "{\"parameters\":{\"flag\":{\"defaultValue\":{\"value\":true}}}}", 400);
   RC_HAS("TYPE_STRING");
   RC_HAS("fieldViolations");
+  RC_RUN("PUT", base, "", "{\"parameters\":[]}", 400);
+  RC_HAS("Invalid value at 'remote_config' (Map), Cannot bind a list to map for field 'parameters'.");
+  RC_RUN("PUT", base, "", "{\"parameters\":{},\"parameterGroups\":[]}", 400);
+  RC_HAS("Invalid value at 'remote_config' (Map), Cannot bind a list to map for field 'parameterGroups'.");
   const char *bad_type = "{\"parameters\":{\"flag\":{\"conditionalValues\":[]}}}";
   RC_RUN("PUT", base, "", bad_type, 400);
   RC_HAS("INVALID_ARGUMENT");

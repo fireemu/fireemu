@@ -19,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../native/toml/femu_toml.h"
 #include "../tools/femu_cli_doctor.h"
 #include "../tools/femu_cli_loopback.h"
 #include "FemuPbWire.h"
@@ -1421,6 +1422,8 @@ static FEMU_TEST_NOINLINE void run_pict_cow_btree_range(void) {
   fclose(fp);
   CHECK(rows == 23U);
 }
+
+#include "test_serde_diag.inc"
 
 static FEMU_TEST_NOINLINE void test_json_codec_and_zero_copy(void) {
   femu_arena_t arena;
@@ -29943,6 +29946,99 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
 #include "test_config_lint.inc"
 #include "test_cli_exec.inc"
 
+static void test_toml_library(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  femu_toml_result_t r;
+  CHECK(femu_toml_parse(femu_slice_from_cstr("a=tru\nb=[1"), &arena, &r) == FEMU_TOML_ERROR);
+  CHECK(r.primary.stage == FEMU_TOML_TABLE && !strcmp(r.primary.description, "invalid boolean"));
+  const femu_toml_diag_t *d = femu_toml_diagnostic(&r);
+  CHECK(d == &r.structure && d->stage == FEMU_TOML_STRUCTURE);
+  CHECK(d->line == 2 && d->column == 5);
+  CHECK(d->unexpected.present && d->unexpected.start == 10 && d->unexpected.end == 10);
+  CHECK(d->context.present && d->context.start == 8 && d->context.end == 9);
+  CHECK(d->has_expected && d->count == 1 && d->expected[0].literal);
+  char message[256];
+  femu_toml_message(d, message, sizeof(message));
+  CHECK(!strcmp(message, "unclosed array, expected `]`"));
+  CHECK(femu_toml_parse(femu_slice_from_cstr("x=="), &arena, &r) == FEMU_TOML_ERROR);
+  CHECK(r.structure.has_expected && !r.structure.count);
+  femu_toml_message(&r.structure, message, sizeof(message));
+  CHECK(!strcmp(message, "extra `=`, expected nothing"));
+  CHECK(femu_toml_parse(femu_slice_from_cstr("a=0x"), &arena, &r) == FEMU_TOML_ERROR);
+  CHECK(femu_toml_diagnostic(&r) == &r.primary && r.primary.stage == FEMU_TOML_VALUE);
+  CHECK(!r.primary.has_expected && r.primary.unexpected.start == 2 && r.primary.unexpected.end == 4);
+  CHECK(femu_toml_parse(femu_slice_from_cstr("x=[nan,12:34]"), &arena, &r) == FEMU_TOML_OK);
+  CHECK(!femu_toml_diagnostic(&r) && r.root->value_kind == TOML_V_TABLE);
+  const toml_node_t *array = r.root->first;
+  CHECK(array->value_kind == TOML_V_ARRAY && array->first->value_kind == TOML_V_FLOAT);
+  CHECK(isnan(array->first->as.floating.number) && array->last->value_kind == TOML_V_DATETIME);
+  CHECK(!array->last->as.datetime.has_second && array->last->as.datetime.minute == 34);
+  CHECK(femu_toml_parse(femu_slice_from_cstr("z=2000-02-29T23:59:60.1234567899-07:45\na=-inf"), &arena, &r) == FEMU_TOML_OK);
+  const femu_toml_datetime_t *date = &r.root->first->as.datetime;
+  CHECK(date->has_date && date->has_time && date->has_second && date->has_offset && !date->zulu);
+  CHECK(date->year == 2000 && date->month == 2 && date->day == 29 && date->hour == 23 && date->minute == 59);
+  CHECK(date->second == 60 && date->nanosecond == 123456789 && date->offset_minutes == -465);
+  CHECK(r.root->last->as.floating.number == -INFINITY);
+  CHECK(femu_toml_parse(femu_slice_from_cstr("v=1979-05-27T07:32:00.02Z"), &arena, &r) == FEMU_TOML_OK);
+  date = &r.root->first->as.datetime;
+  CHECK(date->zulu && date->has_offset && date->has_second && date->nanosecond == 20000000);
+  CHECK(femu_toml_parse(femu_slice_from_cstr("v=1979-05-27T07:32+05:30"), &arena, &r) == FEMU_TOML_OK);
+  date = &r.root->first->as.datetime;
+  CHECK(!date->zulu && !date->has_second && date->offset_minutes == 330);
+  CHECK(femu_toml_parse(femu_slice_from_cstr("v={\"$__toml_private_datetime\"='12:34'}"), &arena, &r) == FEMU_TOML_OK);
+  CHECK(r.root->first->value_kind == TOML_V_DATETIME && r.root->first->as.datetime.hour == 12);
+  CHECK(femu_toml_parse(femu_slice_from_cstr("v=[-nan,+inf,-0.0,1.25]"), &arena, &r) == FEMU_TOML_OK);
+  const toml_node_t *item = r.root->first->first;
+  CHECK(isnan(item->as.floating.number) && signbit(item->as.floating.number));
+  CHECK(item->next->as.floating.number == INFINITY && signbit(item->next->next->as.floating.number));
+  CHECK(r.root->first->last->as.floating.number == 1.25);
+  CHECK(femu_toml_parse(femu_slice_from_cstr("a=\"\\q\""), &arena, &r) == FEMU_TOML_ERROR);
+  CHECK(r.primary.count == 10 && !strcmp(r.primary.expected[9].text, "U"));
+  femu_toml_message(&r.primary, message, 5U);
+  CHECK(!strcmp(message, "miss"));
+  CHECK(femu_toml_parse(femu_slice_from_cstr("x=\xff"), &arena, &r) == FEMU_TOML_INVALID_UTF8);
+  CHECK(!femu_toml_diagnostic(&r));
+  femu_arena_destroy(&arena);
+  CHECK(femu_arena_init_bounded(&arena, 1U, 1U));
+  CHECK(femu_toml_parse(femu_slice_from_cstr("a=["), &arena, &r) == FEMU_TOML_OOM);
+  CHECK(r.structure.stage == FEMU_TOML_NONE && !strcmp(r.primary.description, "out of memory"));
+  femu_arena_destroy(&arena);
+  static const char input[] = "z={a=[-9223372036854775808,-1,0x1f,-0,true,false,\"ab\",+1_2.5E+02]}\na=0";
+  static const char expected[] = "{\"z\":{\"a\":[-9223372036854775808,-1,31,0,true,false,\"ab\",12.5E+02]},\"a\":0}";
+  bool success = false;
+  for (size_t cap = 1U; cap <= 4096U; cap += 8U) {
+    CHECK(femu_arena_init_bounded(&arena, cap, cap));
+    femu_slice_t json = {0};
+    success = femu_config_toml_to_json(femu_slice_from_cstr(input), "file", &arena, &json, message, sizeof(message));
+    if (success) CHECK(femu_slice_eq(json, femu_slice_from_cstr(expected)));
+    else CHECK(!strcmp(message, "out of memory") && !json.ptr);
+    femu_arena_destroy(&arena);
+    if (success) break;
+  }
+  CHECK(success);
+  femu_config_t config;
+  char notes[4096] = {0};
+  const char *invalid = "schemaVersion=1\nfirestore.rules='unused'\ndaemon.httpPort=65536";
+  CHECK(!femu_config_parse(femu_slice_from_cstr(invalid), true, "", &config, ci_collect_note, notes, message, sizeof(message)));
+  CHECK(!notes[0]);
+  CHECK(femu_config_parse(femu_slice_from_cstr("schemaVersion=1\nfirestore.rules='unused'"), true, "", &config,
+                          ci_collect_note, notes, message, sizeof(message)));
+  CHECK(strstr(notes, "firestore.rules") != NULL);
+  femu_config_destroy(&config);
+  CHECK(femu_config_parse(femu_slice_from_cstr("schemaVersion=1"), true, "", &config, NULL, NULL, message, sizeof(message)));
+  femu_config_destroy(&config);
+  CHECK(!femu_config_parse(femu_slice_from_cstr("schemaVersion=2"), true, "", &config, NULL, NULL, message, sizeof(message)));
+  CHECK(!strcmp(message, "schemaVersion must be 1"));
+  CHECK(!femu_config_parse(femu_slice_from_cstr("schemaVersion=0"), true, "", &config, NULL, NULL, message, sizeof(message)));
+  CHECK(!femu_config_parse(femu_slice_from_cstr("schemaVersion=1.0"), true, "", &config, NULL, NULL, message, sizeof(message)));
+  CHECK(femu_config_parse(femu_slice_from_cstr("schemaVersion=2"), true, "", NULL, NULL, NULL, message, sizeof(message)));
+  CHECK(!femu_config_parse(femu_slice_from_cstr("x=1"), true, "", NULL, NULL, NULL, message, sizeof(message)));
+  CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":2}"), false, "", &config, NULL, NULL, message, sizeof(message)));
+  CHECK(femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1}"), false, "", &config, NULL, NULL, message, sizeof(message)));
+  femu_config_destroy(&config);
+}
+
 static void test_toml_diagnostic_order(void) {
   static const struct { const char *input, *error; } cases[] = {
       {"a=[1,,2]", ":1:6: extra comma in array, expected value"},
@@ -29964,6 +30060,17 @@ static void test_toml_diagnostic_order(void) {
       {"[a]\n[[a]]\nb=tru", ":3:3: invalid boolean, expected `true`"},
       {"[a]\n[[a]]\n[b]\nc=tru", ":2:3: duplicate key"},
       {"bad!=1", ":1:4: invalid unquoted key, expected letters, numbers, `-`, `_`"},
+      {"schemaVersion=1\nz=[nan,12:34]\na=inf", "z[1]: TOML datetime values are not supported; use a quoted string"},
+      {"schemaVersion=1\na=12:34\nz=[12:34,{x=nan}]", "z[1].x: non-finite TOML numbers are not supported"},
+      {"schemaVersion=1\n\"a.b\"=nan", "\"a.b\": non-finite TOML numbers are not supported"},
+      {"x=inf", "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)"},
+      {"x=1e999", ":1:3: floating-point number overflowed"},
+      {"x=-9223372036854775809", ":1:3: invalid type: integer `-9223372036854775809` as i128, expected any valid TOML value"},
+      {"x=9223372036854775808", ":1:3: u64 value was too large"},
+      {"x={\"$__toml_private_datetime\"=inf}", ":1:31: invalid type: floating point `inf`, expected string containing a datetime"},
+      {"x={\"$__toml_private_datetime\"=-inf}", ":1:31: invalid type: floating point `-inf`, expected string containing a datetime"},
+      {"x={\"$__toml_private_datetime\"=1}", ":1:31: invalid type: integer `1`, expected string containing a datetime"},
+      {"x={\"$__toml_private_datetime\"=true}", ":1:31: invalid type: boolean `true`, expected string containing a datetime"},
   };
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 16384U));
@@ -29995,6 +30102,7 @@ static void test_cli_doctor(void) {
 }
 
 void test_functions_python(void);
+void test_google_json(void);
 
 /* Every suite, in run order. `FEMU_TEST_SUITE_FILE=<path>` runs only the suites the file names (one per line,
    `#` starts a comment), still in this order: tmtc's per-test-file selection (`test_files` in tmt.toml) runs each
@@ -30005,6 +30113,7 @@ void test_functions_python(void);
   X(test_logging_emulator) \
   X(test_logging_websocket) \
   X(test_cli_doctor) \
+  X(test_toml_library) \
   X(test_toml_diagnostic_order) \
   X(test_config_lint_policy) \
   X(test_cli_exec) \
@@ -30016,7 +30125,9 @@ void test_functions_python(void);
   X(test_order_key_tricky_boundaries) \
   X(test_cow_btree_snapshots_and_splits) \
   X(test_hosting) \
+  X(test_serde_diagnostics) \
   X(test_json_codec_and_zero_copy) \
+  X(test_google_json) \
   X(test_random_values_come_from_the_crypto_csprng) \
   X(test_crypto_hashes_base64_and_jwt) \
   X(test_crypto_sha1_hotp_base32) \

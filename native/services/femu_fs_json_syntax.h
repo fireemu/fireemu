@@ -7,30 +7,9 @@
 
 #include "femu_arena.h"
 #include "femu_fs_rest_json_syntax.h"
-#include "femu_json.h"
+#include "femu_json_esf.h"
 #include "femu_slice.h"
 #include "pal.h"
-
-#define FEMU_FS_JSON_SYNTAX_MAX_DEPTH 100U
-#define FEMU_FS_JSON_SYNTAX_MAX_ECHO 1024U
-
-/* Verified pure helper: context quote start matching `position.saturating_sub(20).max(context_start)`. */
-static inline size_t femu_fs_json_syntax_caret_begin(size_t position, size_t context_start)
-  _ensures(return >= context_start)
-{
-  size_t sub = position > FEMU_FS_JSON_CARET_CONTEXT ? position - FEMU_FS_JSON_CARET_CONTEXT : 0U;
-  return sub > context_start ? sub : context_start;
-}
-
-/* Verified pure helper: ASCII hex nibble (`0..15`), or `16` when not a hex digit. */
-static inline uint8_t femu_fs_json_syntax_hex_nibble(uint8_t byte)
-  _ensures(return <= 16U)
-{
-  if (byte >= '0' && byte <= '9') return (uint8_t)(byte - '0');
-  if (byte >= 'a' && byte <= 'f') return (uint8_t)(byte - 'a' + 10U);
-  if (byte >= 'A' && byte <= 'F') return (uint8_t)(byte - 'A' + 10U);
-  return 16U;
-}
 
 /* Whether a raw REST path ends with the exact suffix `suffix` (`suffix_len` bytes). */
 static inline bool femu_fs_json_syntax_ends_with(_array const uint8_t *path, size_t path_len,
@@ -70,19 +49,6 @@ typedef enum {
   FEMU_FS_JSON_SYNTAX_ERR_SYNTAX,
   FEMU_FS_JSON_SYNTAX_ERR_OOM
 } femu_fs_json_syntax_status_t;
-
-typedef struct {
-  femu_slice_t message; /* Full rendered refusal text in `arena` (may contain embedded NULs). */
-  bool is_max_depth;    /* True when the failure is the `MAX_DEPTH` recursion refusal. */
-} femu_fs_json_syntax_err_t;
-
-/* Port of `rest/json_syntax.rs`: parses `body` with production's lenient grammar (`official == false`)
- * or the official emulator 1.22.0 grammar (`official == true`). */
-femu_fs_json_syntax_status_t femu_fs_json_syntax_parse(femu_slice_t body,
-                                                       bool official,
-                                                       femu_arena_t *arena,
-                                                       femu_json_val_t *out_val,
-                                                       femu_fs_json_syntax_err_t *out_err);
 
 /* Port of `serve.rs::request_body` and `serve.rs::pipeline_body`:
  * - Empty body returns `{}`.

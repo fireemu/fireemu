@@ -105,6 +105,7 @@ FEMU_SUMMARY_RE='^pal-summary:'
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 
 verify_kernel "femu_serde_position" "native/json/femu_serde_position.h" femu_serde_peek_position
+verify_kernel "femu_json_esf" "native/json/femu_json_esf.c" femu_json_esf_caret_begin femu_json_esf_hex_nibble femu_json_esf_bare_letter femu_json_esf_digit femu_json_esf_frontend_ws femu_json_esf_caret_end femu_json_esf_invalid_utf8_prefix
 verify_kernel "femu_stream_initial" "native/io/femu_product_port.c" \
   femu_stream_initial_next femu_stream_initial_trailer femu_stream_initial_fits femu_h2_can_pull femu_write_wait_for_end femu_write_attach_terminal femu_write_poll_buffered_end
 
@@ -117,7 +118,7 @@ verify_kernel "femu_http_drain" "native/io/femu_server.c" \
   femu_http_drain_take femu_defer_control_request
 
 verify_kernel "femu_wc_listen_policy" "native/services/femu_fs_webchannel.c" femu_wc_backchannel_cursor
-verify_kernel "femu_cel_diagnostic" "native/cel/femu_cel.h" femu_cel_primary_is_semicolon
+verify_kernel "femu_cel_diagnostic" "native/cel/femu_cel.h" femu_cel_primary_is_semicolon femu_cel_function_start
 verify_kernel "femu_fs_rest_json_syntax" "native/services/femu_fs_rest_json_syntax.h" \
   femu_fs_json_bare_letter femu_fs_json_digit femu_fs_json_frontend_ws femu_fs_json_missing_first_colon femu_fs_json_caret_start femu_fs_json_caret_end femu_fs_json_invalid_utf8_prefix
 verify_kernel "femu_fs_rest_transaction" "native/services/femu_services.c" femu_fs_rest_selectors_conflict
@@ -172,9 +173,9 @@ verify_kernel "femu_grpc_read_nanos" "native/wire/femu_wire.c" femu_grpc_read_na
 
 verify_kernel "femu_config_release_number" "native/io/femu_config.c" femu_config_release_number femu_config_zone_input femu_config_scheduler_refusal
 
-# 10. femu_re2.{h,c} (5 kernels)
+# 10. femu_re2.{h,c} (6 kernels)
 verify_kernel "femu_re2" "native/re2/femu_re2.c" \
-  femu_re2_bitset256_test femu_re2_bitset256_set femu_re2_repeat_bounds_valid femu_re2_can_emit_states femu_re2_bitset256_invert
+  femu_re2_bitset256_test femu_re2_bitset256_set femu_re2_repeat_bounds_valid femu_re2_can_emit_states femu_re2_bitset256_invert femu_re2_digit_fits
 
 # 11. femu_cel.{h,c} (7 kernels)
 verify_kernel "femu_cel" "native/cel/femu_cel.c" \
@@ -231,6 +232,7 @@ verify_kernel "femu_ps_label" "native/pubsub/femu_ps_label.c" \
   femu_ps_ranges_contain
 
 # 15b. femu_ps_pb_wire.{h,c} + femu_ps_pb_resource.{h,c}: protobuf key split, varint length and writer, length check, int32 narrowing, time split and duration/deadline ranges and byte capacity (9 kernels)
+verify_kernel "femu_pb_diag" "native/codec/femu_pb_diag.c" femu_pb_wire_matches
 verify_kernel "femu_ps_pb_wire" "native/pubsub/femu_ps_pb_wire.c" \
   femu_ps_pb_key_split femu_ps_pb_varint_len femu_ps_pb_varint_put femu_ps_pb_len_fits femu_ps_pb_int32_from_varint rust_byte_capacity
 verify_kernel "femu_ps_pb_resource" "native/pubsub/femu_ps_pb_resource.c" \
@@ -412,5 +414,6 @@ verify_kernel "femu_events_config" "native/io/femu_events_config.h" femu_events_
 verify_kernel "femu_host_guard" "native/io/femu_host_guard.h" femu_host_port_ok femu_host_is_ipv4 femu_host_normalize_name
 verify_kernel "femu_fs_managed_export" "native/services/femu_fs_managed_export.h" femu_leveldb_mask_crc femu_fs_managed_collection_limit_ok femu_fs_managed_parse_gcs femu_fs_managed_output_name_local
 
+verify_kernel "femu_grpc_diag" "native/wire/femu_grpc_diag.c" femu_grpc_end_class femu_grpc_tonic_escape femu_grpc_encoding_valid
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

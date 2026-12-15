@@ -1,0 +1,3 @@
+Kind: Eof, Ident, Number, Escape, Unicode, Depth, Trailing, Valid
+Position: Start, LF, CRLF, Multibyte
+Shape: Root, Array, Object

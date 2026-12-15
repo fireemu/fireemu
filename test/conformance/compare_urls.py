@@ -1,4 +1,5 @@
-"""Compare URL predicates and Host transformations with fireemu 0.79.3, and HTTP URI acceptance with Node."""
+"""Compare URL/Origin layers with fireemu 0.79.4 (http::Uri acceptance, component extraction,
+fireemu admission policies) and HTTP URI acceptance with Node's WHATWG URL parser."""
 import argparse
 from collections import Counter
 import csv
@@ -9,9 +10,10 @@ import re
 import subprocess
 import sys
 
-from compare_origin import DRIVER, NODE, ORACLE, WPT
+from compare_origin import NODE, ORACLE, WPT
 
 HERE = Path(__file__).resolve().parent
+URLS_DRIVER = HERE.parents[1] / "build" / "conformance" / "urls_driver"
 AXES = {
     "Scheme": dict(http="http://", https="https://", upper="HtTpS://", custom="x+1.-:", digit="1:", short="http:", missing=""),
     "User": dict(none="", password="u:p@", escaped="u%40@", repeated="a@b@"),
@@ -84,6 +86,120 @@ def classify(value, rust):
     return "unknown"
 
 
+def decode_c_extract(raw):
+    ep = raw["push_endpoint"]
+    if ep["ok"]:
+        push_ep = {
+            "ok": True,
+            "host": bytes.fromhex(ep["host_hex"]).decode("utf-8"),
+            "port": ep["port"],
+            "authority": bytes.fromhex(ep["authority_hex"]).decode("utf-8"),
+            "path": bytes.fromhex(ep["path_hex"]).decode("utf-8"),
+        }
+    else:
+        push_ep = {
+            "ok": False,
+            "error": bytes.fromhex(ep["error_hex"]).decode("utf-8"),
+        }
+    return {
+        "uri_is_absolute": raw["uri_is_absolute"],
+        "host_without_port": bytes.fromhex(raw["host_without_port_hex"]).decode("utf-8"),
+        "normalize_name": None if raw["normalize_name_hex"] is None else bytes.fromhex(raw["normalize_name_hex"]).decode("utf-8"),
+        "push_endpoint": push_ep,
+    }
+
+
+# Targeted boundary probes covering every parse_push_endpoint error branch, http/https case folding,
+# strict vs emulator push admission, and Origin vs push loopback differences. Run separately so the
+# existing WPT + PICT + random corpus counts and WHATWG known-difference histogram stay unchanged.
+POLICY_PROBES = [
+    "",
+    "https://example.com",
+    "HTTPS://example.com/hook",
+    "Http://localhost:8080/hook",
+    "http://localhost",
+    "http://localhost/",
+    "http://localhost:80/a",
+    "http://localhost:+80/a",
+    "http://localhost:65535/a",
+    "http://localhost:65536/a",
+    "http://localhost:0/a",
+    "http://localhost:abc/a",
+    "http://localhost:/a",
+    "http://127.0.0.1/hook",
+    "http://127.0.0.2/hook",
+    "http://[::1]/hook",
+    "http://[::1]:8080/hook",
+    "http://[::1]:+80/hook",
+    "http://[::1]bad/hook",
+    "http://[::1/hook",
+    "http://::1/hook",
+    "http://user@localhost/hook",
+    "http://localhost/a#frag",
+    "http://localhost#frag",
+    "http://localhost/a b",
+    "http://localhost\t/a",
+    "http://example.com/hook",
+    "http://LOCALHOST/hook",
+    "https://localhost:443/hook",
+    "http://127.0.0.1:8080?x=1",
+]
+
+
+def compare_batch(batch_values, refs, actual, layer_errors, uri_stats, max_print=10):
+    errors = 0
+    for i, v in enumerate(batch_values):
+        ref_row = json.loads(refs[i])
+        c_row = json.loads(actual[i])
+        c_ext = decode_c_extract(c_row["extract"])
+        c_pol = c_row["policy"]
+        r_uri = ref_row["http_uri"]
+        r_ext = ref_row["extract"]
+        r_pol = ref_row["policy"]
+
+        # Layer 1: http::Uri acceptance & component extraction consistency.
+        if r_uri["accepted"]:
+            uri_stats["http_uri_accepted"] += 1
+            if r_uri["scheme"] is not None:
+                uri_stats["with_scheme"] += 1
+            if r_uri["authority"] is not None:
+                uri_stats["with_authority"] += 1
+            if r_uri["host"] is not None:
+                uri_stats["with_host"] += 1
+            if r_uri["port"] is not None:
+                uri_stats["with_port"] += 1
+            if r_uri["path_and_query"] is not None:
+                uri_stats["with_path_and_query"] += 1
+        expected_push_emu = bool(r_uri["accepted"] and r_uri["host"] is not None and r_uri["scheme"] in ("http", "https"))
+        if expected_push_emu != r_pol["push_emulator"]:
+            layer_errors["http_uri_consistency"] += 1
+            errors += 1
+
+        # Layer 2: Component extraction (C vs Rust).
+        for field in ("uri_is_absolute", "host_without_port", "normalize_name", "push_endpoint"):
+            if c_ext[field] != r_ext[field]:
+                layer_errors[f"extract.{field}"] += 1
+                if errors < max_print:
+                    print(f"C mismatch extract.{field}", repr(v[:120]), repr(c_ext[field])[:200], repr(r_ext[field])[:200])
+                errors += 1
+
+        # Layer 3: Fireemu admission policies (C vs Rust).
+        for field in ("push_emulator", "push_https", "push_local", "push_strict", "origin_local"):
+            if c_pol[field] != r_pol[field]:
+                layer_errors[f"policy.{field}"] += 1
+                if errors < max_print:
+                    print(f"C mismatch policy.{field}", repr(v[:120]), c_pol[field], r_pol[field], "http_uri=", r_uri)
+                errors += 1
+
+        # Cross-check C's two local push predicates against each other.
+        if c_pol["push_local"] != c_ext["push_endpoint"]["ok"]:
+            layer_errors["c_push_local_vs_parse"] += 1
+            if errors < max_print:
+                print("C push_local vs push_endpoint_parse mismatch", repr(v[:120]), c_pol["push_local"], c_ext["push_endpoint"])
+            errors += 1
+    return errors
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--count", type=int, default=30000)
@@ -93,27 +209,27 @@ def main():
     known = json.loads((HERE / "urls_known_differences.json").read_text())
     witnesses = [r["input"] if "input" in r else "http://a/" + "x" * (r["bytes"] - 9) for r in known.values()]
     values = inputs(args, witnesses)
-    payload = "".join(json.dumps(v) + "\n" for v in values).encode()
+    all_values = values + POLICY_PROBES
+    payload = "".join(json.dumps(v) + "\n" for v in all_values).encode()
     refs = subprocess.check_output([ORACLE, "urls"], input=payload).splitlines()
-    nodes = subprocess.check_output(["node", NODE], input=payload).splitlines()
-    commands = "".join(f"{mode} {v.encode().hex()}\n" for v in values for mode in "IAHG")
-    actual = subprocess.check_output([DRIVER, "urls"], input=("T\n" + commands).encode()).decode().splitlines()
+    node_payload = "".join(json.dumps(v) + "\n" for v in values).encode()
+    nodes = subprocess.check_output(["node", NODE], input=node_payload).splitlines()
+    commands = "".join(f"U {v.encode().hex() or '-'}\n" for v in all_values)
+    actual = subprocess.check_output([str(URLS_DRIVER)], input=("T\n" + commands).encode()).decode().splitlines()
     if list(map(int, actual[0].split())) != json.loads(refs[0]):
         sys.exit("OIDC tag length mismatch")
-    if len(actual) != 1 + 4 * len(values) or len(refs) != len(values) + 1 or len(nodes) != len(values):
+    if len(actual) != 1 + len(all_values) or len(refs) != len(all_values) + 1 or len(nodes) != len(values):
         sys.exit("unexpected output row count")
+
     pinned = list(known)
     counts = Counter()
-    errors = 0
+    uri_stats = Counter()
+    layer_errors = Counter()
+    errors = compare_batch(all_values, refs[1:], actual[1:], layer_errors, uri_stats)
+
     for i, v in enumerate(values):
-        absolute, push, stripped, normalized = json.loads(refs[i + 1])
-        expected = [str(int(absolute)), str(int(push)), stripped.encode().hex(),
-                    "-" if normalized is None else normalized.encode().hex()]
-        got = actual[1 + 4 * i:5 + 4 * i]
-        if got != expected:
-            if errors < 10:
-                print("C mismatch", repr(v[:120]), str(got)[:200], str(expected)[:200])
-            errors += 1
+        # Spec comparison: http::Uri push admission vs Node WHATWG URL (existing known differences preserved).
+        push = json.loads(refs[i + 1])["policy"]["push_emulator"]
         url = json.loads(nodes[i])
         differs = push != bool(url and url["protocol"] in ("http:", "https:"))
         key = classify(v, push) if differs else None
@@ -123,9 +239,24 @@ def main():
             counts[key] += 1
             if key not in known and counts[key] <= 30:
                 print("unexpected", key, push, repr(v[:120]))
-    print(f"inputs={len(values)} Rust checks={4*len(values)+2} C mismatches={errors} WHATWG differences={sum(counts.values())}", dict(counts))
+
+    layered_checks = 9 * len(all_values) + 2
+    print(
+        f"layers: http::Uri accepted={uri_stats['http_uri_accepted']} "
+        f"(scheme={uri_stats['with_scheme']} authority={uri_stats['with_authority']} "
+        f"host={uri_stats['with_host']} port={uri_stats['with_port']} "
+        f"path_and_query={uri_stats['with_path_and_query']}); "
+        f"extract checks={4 * len(all_values)} mismatches={sum(v for k, v in layer_errors.items() if k.startswith('extract.'))}; "
+        f"policy checks={5 * len(all_values) + 2} (incl. {len(POLICY_PROBES)} probes) "
+        f"mismatches={sum(v for k, v in layer_errors.items() if k.startswith('policy.'))}"
+    )
+    print(
+        f"inputs={len(values)} Rust checks={4 * len(values) + 2} layered checks={layered_checks} "
+        f"C mismatches={errors} WHATWG differences={sum(counts.values())}",
+        dict(counts),
+    )
     if errors:
-        sys.exit("C and reference disagree")
+        sys.exit(f"C and reference disagree: {dict(layer_errors)}")
     if set(known) != set(counts):
         sys.exit(f"unexpected or stale classes: {set(known) ^ set(counts)}")
 

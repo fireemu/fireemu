@@ -863,6 +863,25 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_list_diagnostics(void) {
       {"ShowMissing", "showMissing=bad", "showMissing=true&", "show_missing",
        "Invalid value at 'show_missing' (TYPE_BOOL), \"bad\"", NULL},
   };
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t body;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", "upload_protocol=x", "owner", NULL, &body) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", "key=x&unknown=1", "owner", NULL, &body) ==
+          (strict ? 400U : 200U));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/lst", "z=0&fields=x&b=1&y=2", "owner", NULL, &body) ==
+          (strict ? 400U : 200U));
+    if (strict) {
+      femu_json_val_t root;
+      CHECK(femu_json_parse(body, &c.arena, &root) == FEMU_JSON_OK);
+      const femu_json_val_t *error = femu_json_object_get(&root, femu_slice_from_cstr("error"));
+      const femu_json_val_t *got = femu_json_object_get(error, femu_slice_from_cstr("message"));
+      CHECK(got && got->kind == FEMU_JSON_STRING && femu_slice_eq(got->u.str_val, femu_slice_from_cstr(
+          "Invalid JSON payload received. Unknown name \"b\": Cannot bind query parameter. Field 'b' could not be found in request message.")));
+    }
+    sf_close(&c);
+  }
   FILE *table = fopen("verification/pict/firestore-list-diagnostics.tsv", "r");
   CHECK(table != NULL);
   char row[96];

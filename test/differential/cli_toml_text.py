@@ -4,6 +4,7 @@ import csv
 import json
 from pathlib import Path
 import random
+import subprocess
 import sys
 import tempfile
 
@@ -95,9 +96,50 @@ def verify_comments(path, native, rust):
             assert expected[0] == int((code < 32 and code not in (9, 10, 13)) or code == 127), (layout, code, expected)
 
 
+def verify_diagnostics(path, native, rust):
+    cases = {
+        "bom": ["", "a=1", "schemaVersion=2", "\ufeff", "\ufeffschemaVersion=1", "\ufeffx==", "\ufeff\ufeffschemaVersion=1"],
+        "depth": ["x=" + left * n + "0" + right * n
+                  for left, right in [("[", "]"), ("{a=", "}")] for n in (32, 33, 80, 81)],
+        "parts": [pattern.format(".".join(["a"] * n))
+                  for pattern in ("{}=1", "[{}]") for n in (16, 17, 80, 81)],
+        "private": ['a={"$__toml_private_datetime"=' + value + "}"
+                    for value in ("1", "true", "[]", "{}", "nan", "12:30", "1e300", "5e-324",
+                                  "-inf", "1.2345678901234568e16", "9223372036854775808", "18446744073709551616", str(2**127),
+                                  str(2**128 - 1), '"bad"', '"2000-01-01"')],
+        "path": ['"a' + escape + 'b"=nan' for escape in
+                 (r"\n", r"\t", r"\r", r"\b", r"\f", r"\u001b", r"\u007f", r"\\", r'\"')],
+    }
+    cases["depth"].append("a=1\na=2\nx=" + "[" * 81 + "0" + "]" * 81)
+    cases["private"].extend(['a."$__toml_private_datetime"=1', 'a={b=1,"$__toml_private_datetime"=1}',
+                             'a={""=1,"$__toml_private_datetime"=1}', 'a={"$__toml_private_datetime"="2000-01-01",b=0}',
+                             'a=9223372036854775807', 'a=9223372036854775808'])
+    cases["path"].extend(json.dumps(key) + "=nan" for key in
+                         ["a b", 'a\x1f"', "a\x1f", "a \\", "a\t\\", "a\x1f\\", 'a"', "'\\", "''\\", "'''\\",
+                          "'" + '"' * 2, "'" + '"' * 3, "a\n" + '"' * 3, "a\u200b"])
+    cases["path"].extend(["a=nan\nb=12:30", "a=12:30\nb=nan", "a=12:30\nbb=nan"])
+    failures = []
+    for group, documents in cases.items():
+        for text in documents:
+            path.write_text(text if group == "bom" else "schemaVersion=1\n" + text)
+            expected, actual = (outcome(cli, path, "schemaVersion") for cli in (rust, native))
+            if expected != actual:
+                failures.append((group, text, expected, actual))
+    discovered = path.with_name("fireemu.toml")
+    discovered.write_text("a=[")
+    for args in (["up"], ["exec", "--", "true"]):
+        results = [subprocess.run([Path(cli).resolve(), *args], cwd=path.parent, capture_output=True, timeout=10)
+                   for cli in (rust, native)]
+        if [(r.returncode, r.stdout, r.stderr) for r in results] != [(1, b"", results[0].stderr)] * 2:
+            failures.append(("label", args, *[r.stderr for r in results]))
+    assert not failures, failures
+    print(f"{sum(map(len, cases.values())) + 2} TOML diagnostics match")
+
+
 def main(native, rust):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "settings.toml"
+        verify_diagnostics(path, native, rust)
         verify_inline(path, native, rust)
         verify_comments(path, native, rust)
         for count, (text, valid) in enumerate(cases(), start=1):

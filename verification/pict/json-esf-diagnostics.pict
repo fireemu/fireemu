@@ -1,0 +1,13 @@
+Case: empty, value, key, colon, array, object, quote, escape, comma, trailing, depth100, depth101, depth127, depth128, invalidUTF8
+Position: first, middle, eof, lf, crlf
+Before: 0, 19, 20, 21, split
+After: 0, 19, 20, 21, split
+Profile: plain, batch, keys, official
+
+IF [Case] IN {"empty", "invalidUTF8"} THEN [Position] = "first" AND [Before] = "0" AND [After] = "0";
+IF [Case] IN {"depth100", "depth101", "depth127", "depth128"} THEN [Position] = "middle" AND [Before] = "0" AND [After] = "0";
+IF [Position] = "first" THEN [Case] IN {"empty", "value", "invalidUTF8"} AND [Before] = "0";
+IF [Position] = "eof" THEN [After] = "0" AND [Case] IN {"value", "key", "colon", "array", "object", "quote"};
+IF [Before] = "split" THEN [Case] IN {"colon", "array", "object", "trailing"} AND [Position] = "middle";
+IF [Case] = "quote" THEN [After] = "0";
+IF [Case] = "value" AND [Position] = "middle" THEN [Before] <> "0";

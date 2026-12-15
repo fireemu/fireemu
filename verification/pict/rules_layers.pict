@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Method: matches, split, replace
+Pattern: valid, group, class

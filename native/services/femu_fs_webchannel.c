@@ -15,6 +15,7 @@
 
 #include "femu_crypto.h"
 #include "femu_json.h"
+#include "femu_serde_json.h"
 #include "femu_rtdb_rest.h"
 #include "femu_wire.h"
 
@@ -766,7 +767,7 @@ static bool deliver_one(femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t j
 }
 
 /* Delivers the contiguous prefix of the buffer; `false` with `*err` when a map is not JSON (it stays buffered). */
-static bool drain_maps(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t now_ms, wc_status_t *err) {
+static bool drain_maps(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t now_ms, femu_arena_t *reply_arena, wc_status_t *err) {
   while (s->map_count > 0U && s->maps[0].id == s->next_map) {
     if (!s->stream_open || s->stream_ended) {
       clear_maps(s);
@@ -786,6 +787,19 @@ static bool drain_maps(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t now_ms
     if (je != FEMU_JSON_OK) {
       err->code = FEMU_GRPC_INVALID_ARGUMENT;
       err->message = "invalid message JSON";
+      femu_serde_diag_t diag;
+      if (!femu_serde_json_validate(femu_slice_from_bytes(s->maps[0].raw, s->maps[0].len), &diag)) {
+        static const char prefix[] = "invalid message JSON: ";
+        char *text = femu_arena_alloc(reply_arena, sizeof(prefix) + FEMU_SERDE_MESSAGE_SIZE);
+        if (text == NULL) {
+          err->code = FEMU_GRPC_RESOURCE_EXHAUSTED;
+          err->message = "out of memory";
+          return false;
+        }
+        memcpy(text, prefix, sizeof(prefix) - 1U);
+        femu_json_render_serde(&diag, text + sizeof(prefix) - 1U, FEMU_SERDE_MESSAGE_SIZE);
+        err->message = text;
+      }
       return false;
     }
     uint8_t *raw = s->maps[0].raw;
@@ -866,7 +880,7 @@ static bool deliver_form(femu_wc_hub_t *hub, femu_wc_session_t *s, const wc_form
     }
     if (decoded[j].len > 0U) memcpy(copy, decoded[j].ptr, decoded[j].len);
   }
-  if (!drain_maps(hub, s, now_ms, err)) {
+  if (!drain_maps(hub, s, now_ms, arena, err)) {
     size_t retained = 0U;
     for (size_t i = 0U; i < s->map_count; i++) retained += s->maps[i].len;
     if (retained > hub->map_byte_limit) {

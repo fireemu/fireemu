@@ -52,7 +52,8 @@ def run(lines):
     t.start()
     out = p.stdout.read().splitlines()
     t.join()
-    p.wait()
+    if p.wait():
+        raise SystemExit(f"UTF-8 driver exited with {p.returncode}")
     return out
 
 
@@ -108,11 +109,15 @@ def main():
     rng = random.Random(args.seed)
     steps = list(step_inputs(rng))
     got = run(f"s {b.hex()}\n" for b in steps)
+    if len(got) != len(steps):
+        raise SystemExit(f"UTF-8 steps: expected {len(steps)} results, got {len(got)}")
     bad = [(b, g) for b, g in zip(steps, got) if int(g) != expected_step(b)]
     for b, g in bad[:10]:
         print(f"FAIL step {b.hex()}: server {g} / Python {expected_step(b)}")
     strings = KUHN + list(random_strings(rng, args.random))
     got = run(f"v {s.hex() or '-'}\n" for s in strings)
+    if len(got) != len(strings):
+        raise SystemExit(f"UTF-8 strings: expected {len(strings)} results, got {len(got)}")
     bad_v = [(s, g) for s, g in zip(strings, got) if g != expected_validate(s)]
     for s, g in bad_v[:10]:
         print(f"FAIL validate {s.hex()}: server {g} / Python {expected_validate(s)}")

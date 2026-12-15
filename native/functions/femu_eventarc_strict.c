@@ -1,4 +1,5 @@
 #include "femu_eventarc_strict.h"
+#include "femu_google_json.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -213,15 +214,9 @@ void femu_ea_strict_failure(uint16_t status, const char *canonical, const char *
 }
 
 static void echo_str(const char *s, size_t len, char out[MAX_ECHO + 8U]) {
-  if (len <= MAX_ECHO) {
-    memcpy(out, s, len);
-    out[len] = '\0';
-    return;
-  }
-  size_t end = MAX_ECHO;
-  while (end > 0U && (((unsigned char)s[end]) & 0xC0U) == 0x80U) end--;
-  memcpy(out, s, end);
-  memcpy(out + end, "...", 4U);
+  femu_google_buf_t b = {out, MAX_ECHO + 7U, 0};
+  (void)femu_google_echo(&b, femu_slice_from_bytes((const uint8_t *)s, len));
+  out[b.len] = 0;
 }
 
 static void write_bad_request_detail(femu_ea_buf_t *b, const char *const *fields, const char *const *descs,
@@ -632,21 +627,14 @@ static size_t event_any_size(size_t inner) {
 }
 
 static void error_unknown_name(femu_ea_strict_outcome_t *out, femu_slice_t name, const char *at) {
-  char echoed[MAX_ECHO + 8U];
-  echo_str((const char *)name.ptr, name.len, echoed);
   char msg[MAX_ECHO + 256U];
-  if (at) {
-    snprintf(msg, sizeof(msg), "Invalid JSON payload received. Unknown name \"%s\" at '%s': Cannot find field.",
-             echoed, at);
-  } else {
-    snprintf(msg, sizeof(msg), "Invalid JSON payload received. Unknown name \"%s\": Cannot find field.", echoed);
-  }
+  femu_google_format(msg, sizeof(msg), FEMU_GOOGLE_UNKNOWN, at, NULL, FEMU_GOOGLE_BOUNDED, name);
   invalid_argument_one(out, msg, at);
 }
 
 static void error_invalid_value(femu_ea_strict_outcome_t *out, const char *path, const char *kind, const char *detail) {
   char msg[MAX_ECHO + 320U];
-  snprintf(msg, sizeof(msg), "Invalid value at '%s' (%s), %s", path, kind, detail);
+  femu_google_format(msg, sizeof(msg), FEMU_GOOGLE_INVALID, path, kind, FEMU_GOOGLE_LITERAL, femu_slice_from_cstr(detail));
   invalid_argument_one(out, msg, path);
 }
 
@@ -692,13 +680,15 @@ static bool parse_one_attribute(const char *path, const femu_json_val_t *val, ea
     }
     if (set) {
       char msg[256];
-      snprintf(msg, sizeof(msg), "Invalid value (oneof), oneof field 'attr' is already set. Cannot set '%.*s'",
-               (int)mname.len, (const char *)mname.ptr);
+      femu_google_format(msg, sizeof(msg), FEMU_GOOGLE_ONEOF, NULL, "attr", FEMU_GOOGLE_LITERAL, mname);
       invalid_argument_one(err_out, msg, NULL);
       return false;
     }
     char at[128];
-    snprintf(at, sizeof(at), "%s.%s", path, field);
+    femu_google_buf_t child = {at, sizeof(at) - 1, 0};
+    (void)femu_google_field(&child, femu_slice_from_cstr(path));
+    (void)femu_google_field(&child, femu_slice_from_cstr(field));
+    at[child.len] = 0;
     if (strcmp(field, "ce_boolean") == 0) {
       if (mval->kind != FEMU_JSON_BOOL) { error_wrong_type(err_out, at, "TYPE_BOOL", mval); return false; }
       out_a->kind = EA_ATTR_BOOL;
@@ -769,7 +759,7 @@ static bool parse_one_event(size_t index, const femu_json_val_t *ev, femu_arena_
   memset(out_ev, 0, sizeof(*out_ev));
   out_ev->json = ev;
   char at[48];
-  snprintf(at, sizeof(at), "events[%zu]", index);
+  femu_google_indexed(at, sizeof(at), "events", index, false, NULL);
   if (ev->kind != FEMU_JSON_OBJECT) {
     invalid_argument_one(err_out, "Invalid JSON payload received.", at);
     return false;
@@ -835,7 +825,7 @@ static bool parse_one_event(size_t index, const femu_json_val_t *ev, femu_arena_
       }
       for (size_t a = 0U; a < ac; a++) {
         char apath[64];
-        snprintf(apath, sizeof(apath), "attributes[%zu].value", a);
+        femu_google_indexed(apath, sizeof(apath), "attributes", a, true, NULL);
         memset(&arr[a], 0, sizeof(arr[a]));
         arr[a].name = mval->u.object_val.members[a].key;
         if (!parse_one_attribute(apath, mval->u.object_val.members[a].value, &arr[a], err_out)) return false;
@@ -852,8 +842,7 @@ static bool parse_one_event(size_t index, const femu_json_val_t *ev, femu_arena_
                femu_slice_eq(mname, femu_slice_from_cstr("proto_data"))) {
       if (data_set) {
         char msg[256];
-        snprintf(msg, sizeof(msg), "Invalid value (oneof), oneof field 'data' is already set. Cannot set '%.*s'",
-                 (int)mname.len, (const char *)mname.ptr);
+        femu_google_format(msg, sizeof(msg), FEMU_GOOGLE_ONEOF, NULL, "data", FEMU_GOOGLE_LITERAL, mname);
         invalid_argument_one(err_out, msg, NULL);
         return false;
       }
@@ -932,7 +921,7 @@ static bool validate_strict_events(const ea_source_event_t *evs, size_t n, femu_
   for (size_t i = 0U; i < n; i++) {
     const ea_source_event_t *e = &evs[i];
     char at[48];
-    snprintf(at, sizeof(at), "events[%zu]", i);
+    femu_google_indexed(at, sizeof(at), "events", i, false, NULL);
     const struct { const char *name; femu_slice_t v; } reqs[4] = {
         {"id", e->id}, {"source", e->source}, {"spec_version", e->spec_version}, {"type", e->event_type}};
     for (size_t r = 0U; r < 4U; r++) {
@@ -983,7 +972,7 @@ static bool validate_strict_events(const ea_source_event_t *evs, size_t n, femu_
     char ct_field[64];
     size_t vcount = 0U;
     if (ct_attr->kind != EA_ATTR_STRING || !femu_slice_eq(ct_attr->str_val, femu_slice_from_cstr("application/json"))) {
-      snprintf(ct_field, sizeof(ct_field), "%s.datacontenttype", at);
+      femu_google_indexed(ct_field, sizeof(ct_field), "events", i, false, "datacontenttype");
       vfields[vcount] = ct_field;
       vdescs[vcount] = "CloudEvent attribute `datacontenttype' must have mime-type `application/json'.";
       vcount++;
@@ -1014,7 +1003,7 @@ static bool validate_strict_events(const ea_source_event_t *evs, size_t n, femu_
     for (size_t j = 0U; j < i; j++) {
       if (femu_slice_eq(evs[i].source, evs[j].source) && femu_slice_eq(evs[i].id, evs[j].id)) {
         char at[48];
-        snprintf(at, sizeof(at), "events[%zu]", i);
+        femu_google_indexed(at, sizeof(at), "events", i, false, NULL);
         invalid_argument_one(out, "The source + id pair needs to be unique in a batch call", at);
         return false;
       }
@@ -1119,7 +1108,7 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
     const char *fields[FEMU_EA_STRICT_MAX_EVENTS];
     const char *descs[FEMU_EA_STRICT_MAX_EVENTS];
     for (size_t i = 0U; i < large_count; i++) {
-      snprintf(field_bufs[i], sizeof(field_bufs[i]), "events[%zu]", large_idx[i]);
+      femu_google_indexed(field_bufs[i], sizeof(field_bufs[i]), "events", large_idx[i], false, NULL);
       fields[i] = field_bufs[i];
       descs[i] = msg;
     }

@@ -28,6 +28,9 @@ for (const queue of ["work", "peer"]) {
 """
 
 
+INVALID_BODIES = [b"[1,]", b'{\n"x":}', b'{"x":', b'1 true']
+
+
 def exercise(root, info, ui, rows):
     control = info["controlUrl"].split("/v1", 1)[0].rstrip("/")
     token = info["controlToken"]
@@ -72,6 +75,16 @@ def exercise(root, info, ui, rows):
         return sorted(json.loads(line) for line in runs.read_text().splitlines()) if runs.exists() else []
 
     outcomes = []
+    for raw in INVALID_BODIES:
+        conn = HTTPConnection(info["environment"]["CLOUD_TASKS_EMULATOR_HOST"], timeout=10)
+        try:
+            task = {"httpRequest": {"body": base64.b64encode(raw).decode()}}
+            conn.request("POST", "/" + QUEUES + "work/tasks", json.dumps({"task": task}), {"Content-Type": "application/json"})
+            reply = conn.getresponse()
+            assert reply.status == 400, reply.status
+            outcomes.append({"error": reply.read().decode()})
+        finally:
+            conn.close()
     prefix = QUEUES + "work/tasks/"
     for row in rows:
         # Refill both token buckets on the virtual task clock.
@@ -169,6 +182,7 @@ def main():
             root = Path(directory)
             rust = sample(reference, True, sdk, root / "rust", reuse, cases)
             c = sample(native, False, sdk, root / "native", reuse, cases)
+        cases[:0] = [{"Reuse": reuse, "InvalidBody": raw.decode()} for raw in INVALID_BODIES]
         cases.extend({"Reuse": reuse, "Generated": v} for v in ("null", "number"))
         assert len(cases) == len(rust) == len(c)
         for row, expected, actual in zip(cases, rust, c):
@@ -181,7 +195,7 @@ def main():
                 print(json.dumps({**row, "difference": diff}), flush=True)
                 failures.append(row)
     assert not failures, failures
-    print(len(rows), "task name and lookup cases plus four generated names match")
+    print(len(rows), "task name and lookup cases plus four generated names and eight invalid bodies match")
 
 
 if __name__ == "__main__":

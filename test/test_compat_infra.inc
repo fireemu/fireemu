@@ -600,7 +600,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_refusals(void) {
   for (size_t i = 0U; i < 100U; i++) deep_toml[n++] = ']';
   deep_toml[n] = '\0';
   CHECK(!femu_config_parse(femu_slice_from_cstr(deep_toml), true, "t.toml", &cfg, NULL, NULL, err, sizeof(err)));
-  CHECK(strcmp(err, "t.toml:1:37: nested too deeply") == 0);
+  CHECK(strcmp(err, "t.toml:1:85: cannot recurse further; max recursion depth met") == 0);
 
   /* A path may not hold a control character, and must fit. */
   CHECK(!femu_config_parse(femu_slice_from_cstr("{\"schemaVersion\":1,\"rules\":{\"source\":\"a\\u0000b\"}}"), false,
@@ -762,7 +762,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_config_sections(void) {
     CHECK(!femu_config_parse(femu_slice_from_bytes(k_ff1, 1U), true, "t.toml", &cfg, NULL, NULL, err, sizeof(err)));
     CHECK(strcmp(err, "config is not UTF-8") == 0);
     CHECK(!femu_config_parse(femu_slice_from_bytes(k_ff1, 0U), true, "t.toml", &cfg, NULL, NULL, err, sizeof(err)));
-    CHECK(strcmp(err, "schemaVersion must be 1") == 0);
+    CHECK(strcmp(err, "a TOML configuration must set schemaVersion = 1 (firebase.json is JSON only)") == 0);
   }
 
   /* A one-byte message buffer holds the terminator only, for JSON and TOML errors alike. */
