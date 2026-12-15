@@ -5488,6 +5488,30 @@ static bool fs_field_path_scan(femu_slice_t fp, fs_fp_fault_t *fault, bool rest_
 
 static bool fs_field_path_is_valid(femu_slice_t fp) { return fs_field_path_scan(fp, NULL, false); }
 
+/* Use the complete grammar pass for FieldPath::parse. Unlike a REST mask, a stored path may be exactly 1500 bytes. */
+bool femu_services_config_field_path(femu_slice_t path, femu_arena_t *arena, femu_slice_t *out, char *reason, size_t cap) {
+  fs_fp_fault_t fault;
+  if (fs_field_path_scan(path, &fault, true) || (fault.kind == FS_FP_TOO_LONG && fault.bytes == FEMU_FS_MAX_PATH_BYTES)) {
+    if (canonical_field_path(path, arena, out)) return true;
+    snprintf(reason, cap, "out of memory");
+    return false;
+  }
+  switch (fault.kind) {
+    case FS_FP_EMPTY: snprintf(reason, cap, "field path is empty"); break;
+    case FS_FP_EMPTY_SEGMENT: snprintf(reason, cap, "field path segment %zu is empty", fault.segment); break;
+    case FS_FP_UNQUOTED: snprintf(reason, cap, "character at byte %zu must be backtick-quoted", fault.offset); break;
+    case FS_FP_UNTERMINATED: snprintf(reason, cap, "unterminated backtick quote at byte %zu", fault.offset); break;
+    case FS_FP_CONTROL: snprintf(reason, cap, "control character at byte %zu", fault.offset); break;
+    case FS_FP_RESERVED: snprintf(reason, cap, "segment %zu matches the reserved pattern __.*__", fault.segment); break;
+    case FS_FP_SEGMENT_TOO_LONG:
+      snprintf(reason, cap, "segment %zu is %zu bytes, maximum is 1500", fault.segment, fault.bytes);
+      break;
+    case FS_FP_TOO_LONG: snprintf(reason, cap, "field path is %zu bytes, maximum is 1500", fault.bytes); break;
+    case FS_FP_OK: break;
+  }
+  return false;
+}
+
 /* At most 1024 bytes of `text` as production echoes it, cut at a character boundary and marked `...` (reference
  * `codec.rs` `echo`). */
 static int fs_echo_len(femu_slice_t text, bool *cut) {

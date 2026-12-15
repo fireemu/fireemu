@@ -612,6 +612,8 @@ bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t 
  * profile. `false`: an invalid id, or the table is full. */
 bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_id);
 
+bool femu_services_config_field_path(femu_slice_t path, femu_arena_t *arena, femu_slice_t *out, char *reason, size_t cap);
+
 /* The shared property path diagnostic for an invalid Admin field, or NULL on allocation failure. */
 const char *femu_fs_admin_field_error(femu_arena_t *arena, femu_slice_t path);
 

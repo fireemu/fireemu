@@ -1113,6 +1113,9 @@ typedef struct {
   femu_json_val_t catalog;
 } up_owned_t;
 
+/* Index and rules diagnostics name the offending collection and field in full, each up to
+ * 1500 bytes and more when they are the error, so the buffer holds several of them. */
+#define UP_REASON_CAP 16384U
 #include "femu_cli_reload.inc"
 
 static void up_owned_free(up_owned_t *o) {
@@ -1373,7 +1376,7 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
 
 /* Declares the databases `firebase.json` names in the services before anything is served. */
 static int up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot, uint8_t digest[32], const char *database, const char *path) {
-  char err[512] = {0};
+  char err[UP_REASON_CAP] = {0};
   char *text = read_appcheck_config(path);
   if (text == NULL) {
     femu_diagnostic_line("error: %s: cannot read the index file", path);

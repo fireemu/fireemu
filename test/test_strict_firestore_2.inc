@@ -2201,7 +2201,27 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_fields(v
   const char *invalid_ttl = "{\"indexes\":[],\"fieldOverrides\":[{\"collectionGroup\":\"items\",\"fieldPath\":\"__name__\",\"ttl\":true,\"indexes\":[]}]}";
   CHECK(femu_fs_admin_configure_indexes(&c.svc, db, femu_slice_from_cstr(valid_ttl), "indexes.json", err, sizeof(err)));
   CHECK(!femu_fs_admin_configure_indexes(&c.svc, db, femu_slice_from_cstr(invalid_ttl), "indexes.json", err, sizeof(err)));
-  CHECK(strstr(err, "invalid or conflicting TTL policy") != NULL);
+  CHECK(strcmp(err, "indexes.json: fieldOverride items.__name__: __name__ is the document name and can never hold a timestamp") == 0);
+  /* Check the complete service diagnostic independently of the CLI's fixed-size buffers. */
+  {
+    char long_name[1502], document[1800], actual[1800], expected[1800];
+    memset(long_name, 'x', 1501U);
+    long_name[1501] = 0;
+    const char *causes[] = {"identifier is 1501 UTF-8 bytes, maximum is 1500", "segment 0 is 1501 bytes, maximum is 1500",
+                            "field path is 1501 bytes, maximum is 1500"};
+    sf_ctx_t emulator;
+    sf_open(&emulator, FEMU_PROFILE_EMULATOR);
+    for (size_t i = 0; i < 3; ++i) {
+      if (i == 2) long_name[1] = '.';
+      const char *group = i == 0 ? long_name : "items";
+      const char *field = i == 0 ? "end" : long_name;
+      snprintf(document, sizeof(document), "{\"fieldOverrides\":[{\"collectionGroup\":\"%s\",\"fieldPath\":\"%s\",\"ttl\":true}]}", group, field);
+      snprintf(expected, sizeof(expected), "indexes.json: fieldOverride %s.%s: %s", group, field, causes[i]);
+      CHECK(!femu_fs_admin_configure_indexes(&emulator.svc, db, femu_slice_from_cstr(document), "indexes.json", actual, sizeof(actual)));
+      CHECK(strcmp(actual, expected) == 0);
+    }
+    sf_close(&emulator);
+  }
   /* No mode at all. */
   CHECK(!sf2_cfg_one(&c, "{\"fieldPath\":\"a\"}", err, sizeof(err)));
   CHECK(strcmp(err, "index field a has no mode") == 0);

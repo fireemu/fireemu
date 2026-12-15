@@ -79,15 +79,15 @@ typedef struct {
   uint64_t next_ms;
 } up_watch_t;
 
-static bool up_apply_watch(femu_server_t *srv, up_watch_t *watch, femu_slice_t source, char reason[640]) {
+static bool up_apply_watch(femu_server_t *srv, up_watch_t *watch, femu_slice_t source, char reason[UP_REASON_CAP]) {
   femu_services_t *svc = &srv->services;
   if (watch->kind == WATCH_INDEX) {
     char detail[FEMU_SERDE_MESSAGE_SIZE];
     if (!femu_serde_json_check(source, detail)) {
-      snprintf(reason, 640U, "%s: %s", watch->path, detail);
+      snprintf(reason, UP_REASON_CAP, "%s: %s", watch->path, detail);
       return false;
     }
-    return up_configure_indexes(svc, watch->owner, watch->slot, watch->database, source, watch->path, reason, 640U) == 0;
+    return up_configure_indexes(svc, watch->owner, watch->slot, watch->database, source, watch->path, reason, UP_REASON_CAP) == 0;
   }
   uint32_t line = 0, column = 0;
   bool production = svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION;
@@ -117,8 +117,8 @@ static bool up_apply_watch(femu_server_t *srv, up_watch_t *watch, femu_slice_t s
     (void)femu_cel_compile_report(source, production, &unused, &report);
     femu_cel_destroy(unused);
   }
-  if (!femu_cel_render_report(&report, false, reason, 640U))
-    snprintf(reason, 640U, "%u:%u: cannot compile rules", (unsigned)line, (unsigned)column);
+  if (!femu_cel_render_report(&report, false, reason, UP_REASON_CAP))
+    snprintf(reason, UP_REASON_CAP, "%u:%u: cannot compile rules", (unsigned)line, (unsigned)column);
   return false;
 }
 
@@ -132,7 +132,8 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
   watch->confirming = false;
   struct stat info;
   int failure = 0;
-  char reason[640] = {0};
+  char reason[UP_REASON_CAP];
+  reason[0] = '\0';
   errno = 0;
   char *text = read_regular_config(watch->path, &info);
   if (!text) failure = errno ? errno : EINVAL;
