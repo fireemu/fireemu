@@ -925,6 +925,127 @@
         "curl"
       ],
       "parser": "cases_differences"
+    },
+    {
+      "target": "conformance-managed",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Firestore managed export",
+      "source_dirs": [
+        "native/services/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "goleveldb journal, protoc and Firebase emulator fixtures",
+      "oracle_version": "v1.0.0 and 1.22.0",
+      "requires": [
+        "FEMU_REFERENCE_REPO",
+        "protoc",
+        "go"
+      ],
+      "parser": "cases_differences"
+    },
+    {
+      "target": "conformance-pretty",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "JSON pretty printing",
+      "source_dirs": [
+        "native/services/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "serde_json::to_string_pretty",
+      "oracle_version": "1.0.157",
+      "requires": [
+        "cargo"
+      ],
+      "parser": "cases_differences"
+    },
+    {
+      "target": "conformance-seeded",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Seeded RSA and ChaCha20",
+      "source_dirs": [
+        "native/crypto/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "rand_chacha, rsa and RFC 8439",
+      "oracle_version": "0.3.1 and 0.9.10",
+      "requires": [
+        "cargo"
+      ],
+      "parser": "cases_differences"
+    },
+    {
+      "target": "conformance-character",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "RTDB regex case handling",
+      "source_dirs": [
+        "native/rtdb/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "Java Character",
+      "oracle_version": "JDK 21",
+      "requires": [
+        "java"
+      ],
+      "parser": "cases_differences"
+    },
+    {
+      "target": "conformance-data",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Fixture provenance and Hosting content types",
+      "source_dirs": [
+        "test/data/",
+        "native/hosting/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "Reference fixtures, captures and generated tables",
+      "oracle_version": "fireemu b36fa01dd",
+      "requires": [
+        "FEMU_REFERENCE_REPO"
+      ],
+      "parser": "conformance_data"
+    },
+    {
+      "target": "conformance-schedule",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Functions cron, groc and dotenv",
+      "source_dirs": [
+        "native/functions/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "fireemu, robfig/cron and firebase-tools",
+      "oracle_version": "b36fa01dd, 3.0.1 and 15.28.2",
+      "requires": [
+        "FEMU_REFERENCE_REPO",
+        "go",
+        "rustc",
+        "node",
+        "curl"
+      ],
+      "parser": "checks_with_known"
     }
   ]
 }
