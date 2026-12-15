@@ -282,10 +282,9 @@ fn the_emulator_profile_reads_complement_classes_and_escaped_letters_as_the_offi
 }
 
 /// The 14k-row differential corpus of the regular-expression dialect, run with the emulator profile's dialect on:
-/// no row moves the wrong way (an allow where the official emulator denies, or a load that differs), and of the 323
-/// rows fireemu denied where the official emulator allows, 252 now decide as it does. The 71 others stay errors,
-/// hence denied: each uses the `i` flag with non-ASCII text, which needs a Java 21 case-folding table (a declared
-/// difference, owner ledger line 2288).
+/// no row moves the wrong way (an allow where the official emulator denies, or a load that differs), and all 323
+/// rows fireemu previously denied where the official emulator allows now decide as it does, including the 71 rows
+/// that use the `i` flag with non-ASCII text via the Java 21 case-folding table.
 #[test]
 fn the_emulator_profile_moves_no_corpus_row_the_wrong_way() {
     let corpus: Vec<serde_json::Value> = serde_json::from_str(include_str!(
@@ -307,7 +306,7 @@ fn the_emulator_profile_moves_no_corpus_row_the_wrong_way() {
         .collect();
     assert!(wrong_way.is_empty(), "{wrong_way:#?}");
     assert_eq!(denied, 323);
-    assert_eq!(failures.len(), 71, "{failures:#?}");
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]

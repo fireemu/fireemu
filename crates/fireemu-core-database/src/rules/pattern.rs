@@ -4,6 +4,9 @@ use std::sync::Arc;
 
 use fireemu_core_rules::regex::Regex;
 
+#[path = "regex_admission/java21_case.rs"]
+mod java21_case;
+
 /// A `/pattern/flags` literal and its compiled search.
 #[derive(Debug, Clone)]
 pub struct Pattern {
@@ -35,8 +38,7 @@ impl Pattern {
     /// rule is false whether or not it is negated, and never passes here where the official
     /// emulator denies. `.` matches any character, a newline included, as there.
     ///
-    /// `i` is read only for a pattern of ASCII characters, as the official emulator folds it:
-    /// see [`fold_case`]. The subject is never transformed.
+    /// The strict profile limits `i` to ASCII patterns. The emulator profile folds Java UTF-16 units with the same JDK 21 tables as regex admission. Neither profile transforms the subject.
     pub fn new(text: String, flags: String) -> Self {
         let other_dialect = opens_special_group(&text)
             || text.contains("[[:")
@@ -45,6 +47,9 @@ impl Pattern {
         // `viewed`: the text is already written as UTF-16 units (see `jar_source`).
         let compile = |text: &str, viewed: bool| {
             let source = if flags.contains('i') {
+                if !viewed && !text.is_ascii() {
+                    return None;
+                }
                 fold_case(text)?
             } else if viewed {
                 text.to_owned()
@@ -56,9 +61,8 @@ impl Pattern {
         let search = (!other_dialect && !escapes_a_letter(&text))
             .then(|| compile(&text, false))
             .flatten();
-        // The emulator profile reads the constructs of `jar_source` as the official emulator does, for a pattern
-        // its grammar accepts (a POSIX class is not read).
-        let jar_search = if super::parse::regex_shape(&text).is_err() || text.contains("[[:") {
+        // jar_class escapes the inner `[` in `[[:alpha:]]`, leaving the final `]` as a literal.
+        let jar_search = if super::parse::regex_shape(&text).is_err() {
             None
         } else if search.is_some() {
             search.clone()
@@ -110,15 +114,23 @@ fn utf16_view(text: &str) -> String {
 
 /// [`utf16_view`] of units that may hold a surrogate without its pair.
 fn view_of_units(units: impl Iterator<Item = u16>) -> String {
-    units
-        .map(|unit| {
-            let code = match unit {
-                0xD800.. => 0xF_0000 + u32::from(unit - 0xD800),
-                _ => u32::from(unit),
-            };
-            char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
-        })
-        .collect()
+    units.map(view_unit).collect()
+}
+
+fn view_unit(unit: u16) -> char {
+    let code = match unit {
+        0xD800.. => 0xF_0000 + u32::from(unit - 0xD800),
+        _ => u32::from(unit),
+    };
+    char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+/// Inverse of `view_unit` for pattern characters in the UTF-16 view.
+fn pattern_unit(c: char) -> Option<u16> {
+    match u32::from(c) {
+        code @ 0xF_0000..=0xF_27FF => u16::try_from(code - 0xF_0000 + 0xD800).ok(),
+        code => u16::try_from(code).ok(),
+    }
 }
 
 /// The pattern as the official emulator's grammar reads the constructs this engine reads otherwise, written for
@@ -380,14 +392,8 @@ fn opens_special_group(text: &str) -> bool {
 /// a range is split where letters begin or end: each run adds `[lo-end]` when it holds no
 /// letters and `[upper(lo)-upper(end)]` and `[lower(lo)-lower(end)]` when it does, `lo`
 /// staying the range's first character for every run. `\w`, `\d` and `.` are not folded,
-/// and the subject is left as it is. Only ASCII patterns are read: beyond ASCII, Java's case
-/// tables and this text's differ (KELVIN SIGN, dotless i, full-width letters), so a
-/// pattern with any other character is an error, as is a range a fold reverses, a class
-/// that opens with `]` and a `[` inside a class.
+/// and the subject is left as it is. A regex-wide `(?i)` would also fold the subject.
 fn fold_case(text: &str) -> Option<String> {
-    if !text.is_ascii() {
-        return None;
-    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len() * 2);
     let mut i = 0;
@@ -399,8 +405,9 @@ fn fold_case(text: &str) -> Option<String> {
                 i += 2;
             }
             '[' => i = fold_class(&chars, i + 1, &mut out)?,
-            c if c.is_ascii_alphabetic() => {
-                let (lower, upper) = (c.to_ascii_lowercase(), c.to_ascii_uppercase());
+            c if java21_case::alphabetic(pattern_unit(c)?) => {
+                let unit = pattern_unit(c)?;
+                let (lower, upper) = (java21_case::lower(unit), java21_case::upper(unit));
                 push_class(&mut out, &[(lower, lower), (upper, upper)]);
                 i += 1;
             }
@@ -431,7 +438,7 @@ fn class_item(chars: &[char], i: usize) -> Option<(ClassItem, usize)> {
             };
             Some((item, i + 2))
         }
-        // `[` is a plain member there (`[[:` was refused before).
+        // `[` is a plain member there.
         c => Some((ClassItem::Char(*c), i + 1)),
     }
 }
@@ -464,12 +471,15 @@ fn fold_class(chars: &[char], start: usize, out: &mut String) -> Option<usize> {
                     return None;
                 };
                 i = next;
-                ranges.extend(fold_range(lo, hi));
+                ranges.extend(fold_range(pattern_unit(lo)?, pattern_unit(hi)?));
             }
             // A letter stands for both its cases; anything else is its own case.
             ClassItem::Char(c) => {
-                ranges.push((c.to_ascii_lowercase(), c.to_ascii_lowercase()));
-                ranges.push((c.to_ascii_uppercase(), c.to_ascii_uppercase()));
+                let unit = pattern_unit(c)?;
+                let lower = java21_case::lower(unit);
+                let upper = java21_case::upper(unit);
+                ranges.push((lower, lower));
+                ranges.push((upper, upper));
             }
         }
     }
@@ -495,62 +505,39 @@ fn fold_class(chars: &[char], start: usize, out: &mut String) -> Option<usize> {
 /// `[lower(lo)-lower(end)]`, any other run `[lo-end]`. A run closed at `hi` ends at `hi` and
 /// takes the class of the run before it, so `[ -A]` is the plain `[ -A]`. A range that is
 /// reversed, before or after the fold, stands for nothing there (recorded rows: `[Z-y]`).
-fn fold_range(lo: char, hi: char) -> Vec<(char, char)> {
-    if lo > hi {
-        return Vec::new();
-    }
+fn fold_range(lo: u16, hi: u16) -> Vec<(u16, u16)> {
     let mut ranges = Vec::new();
-    let mut letters = lo.is_ascii_alphabetic();
-    let mut c = lo;
-    loop {
-        if c.is_ascii_alphabetic() != letters || c == hi {
-            let end = if c == hi { c } else { previous_char(c) };
+    let mut letters = java21_case::alphabetic(lo);
+    for unit in lo..=hi {
+        let next = java21_case::alphabetic(unit);
+        if next != letters || unit == hi {
+            let end = if unit == hi { unit } else { unit - 1 };
             if letters {
-                ranges.push((lo.to_ascii_uppercase(), end.to_ascii_uppercase()));
-                ranges.push((lo.to_ascii_lowercase(), end.to_ascii_lowercase()));
+                ranges.push((java21_case::upper(lo), java21_case::upper(end)));
+                ranges.push((java21_case::lower(lo), java21_case::lower(end)));
             } else {
                 ranges.push((lo, end));
             }
-            letters = c.is_ascii_alphabetic();
+            letters = next;
         }
-        if c == hi {
-            break;
-        }
-        c = next_char(c);
     }
     ranges.retain(|(a, b)| a <= b);
     ranges
 }
 
-/// The ASCII character before `c` (`c` is above `lo`, so ASCII too).
-fn previous_char(c: char) -> char {
-    char::from_u32(u32::from(c).saturating_sub(1)).unwrap_or(c)
-}
-
-/// The ASCII character after `c` (`c` is below `hi`, so ASCII too).
-fn next_char(c: char) -> char {
-    char::from_u32(u32::from(c) + 1).unwrap_or(c)
-}
-
-fn push_class(out: &mut String, ranges: &[(char, char)]) {
+fn push_class(out: &mut String, ranges: &[(u16, u16)]) {
     out.push('[');
     push_ranges(out, ranges);
     out.push(']');
 }
 
 /// Each range as `a-b` (or `a`), punctuation escaped.
-fn push_ranges(out: &mut String, ranges: &[(char, char)]) {
-    let push = |out: &mut String, c: char| {
-        if !c.is_ascii_alphanumeric() {
-            out.push('\\');
-        }
-        out.push(c);
-    };
+fn push_ranges(out: &mut String, ranges: &[(u16, u16)]) {
     for &(a, b) in ranges {
-        push(out, a);
+        push_member_char(out, view_unit(a));
         if a != b {
             out.push('-');
-            push(out, b);
+            push_member_char(out, view_unit(b));
         }
     }
 }
@@ -730,6 +717,30 @@ mod tests {
         assert_eq!(matches(r"^[\d\w]$", "_"), Some(true));
         // An escaped backslash before W leaves a plain W.
         assert_eq!(matches(r"^\\W$", r"\W"), Some(true));
+    }
+
+    #[test]
+    fn jar_folds_java_letters_and_reads_a_literal_bracket_in_a_class() {
+        // Official expr2 rows 517, 511, 383 and 385.
+        for (text, flags, subject, expected) in [
+            ("^Ä$", "i", "ä", true),
+            ("^[ａ-ｚ]$", "i", "Ｃ", true),
+            ("[[:alpha:]]", "", "a]", true),
+            ("[[:alpha:]]", "", "[]", true),
+            ("[[:alpha:]]", "", "a", false),
+            ("[[:alpha:]]", "", "b]", false),
+            ("^[ａ-ｚ]$", "i", "C", false),
+            ("^[^Ä]$", "i", "ä", false),
+            ("^k$", "i", "K", false),
+            ("^K$", "i", "k", true),
+        ] {
+            let pattern = Pattern::new(text.to_owned(), flags.to_owned());
+            assert_eq!(
+                pattern.matches(subject, true),
+                Some(expected),
+                "{text} {subject}"
+            );
+        }
     }
 
     #[test]
