@@ -80,7 +80,7 @@ impl LoadedRules {
             let message = match diagnostic.limit_id {
                 "RULES-RECURSION" => "Recursive call is not allowed.".to_owned(),
                 "RULES-FUNCTION-CALL-DEPTH" => format!(
-                    "Maximum allowed call depth of {} is reached for [{}]",
+                    "Maximum allowed call depth of {} is reached for [{}] call stack.",
                     diagnostic.maximum,
                     diagnostic.subject.as_deref().unwrap_or("the call chain")
                 ),
@@ -499,6 +499,36 @@ mod tests {
 
     const V1: &str = "service cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read: if false; } } }";
     const V2: &str = "service cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read: if true; } } }";
+
+    fn depth_chain() -> String {
+        use std::fmt::Write as _;
+        let mut source = String::from("rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n");
+        for i in 0..21 {
+            writeln!(source, "    function h{i}() {{ return h{}(); }}", i + 1).unwrap();
+        }
+        source.push_str("    function h21() { return true; }\n    match /probe/{id} { allow read: if h0(); } } }");
+        source
+    }
+
+    const DEPTH_ERROR: &str = "Maximum allowed call depth of 20 is reached for [h0->h1->h2->h3->h4->h5->h6->h7->h8->h9->h10->h11->h12->h13->h14->h15->h16->h17->h18->h19->h20] call stack.";
+
+    #[test]
+    fn call_depth_message_matches_official_compiler() {
+        let error = LoadedRules::from_source(&depth_chain()).unwrap_err();
+        assert_eq!(error.message, DEPTH_ERROR);
+    }
+
+    #[test]
+    fn call_depth_reports_longest_branch() {
+        let source = depth_chain()
+            .replace(
+                "function h0",
+                "function short() { return true; } function h0",
+            )
+            .replace("return h1();", "return short() || h1() || h21();");
+        let error = LoadedRules::from_source(&source).unwrap_err();
+        assert_eq!(error.message, DEPTH_ERROR);
+    }
 
     #[test]
     fn scope_build_observation_crosses_parser_thread_and_counts_services() {
