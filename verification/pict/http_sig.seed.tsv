@@ -1,0 +1,3 @@
+Method	Target	Body
+POST	/	fixed
+PUT	/file	chunked

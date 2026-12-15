@@ -11,6 +11,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "femu_hosting.h"
+#include "femu_hosting_date.h"
 #include "femu_listener_policy.h"
 #include "femu_crypto.h"
 #include "femu_firebase_json.h"
@@ -744,7 +745,7 @@ static void file_response(request *r, int fd, const char *path, int status, bool
   bool has_match = femu_http1_get_header(r->req, "if-none-match", NULL);
   const char *since = header(r->arena, r->req, "if-modified-since");
   struct tm date = {0};
-  bool parsed = strptime(since, "%a, %d %b %Y %H:%M:%S GMT", &date) != NULL;
+  bool parsed = hosting_parse_date(since, &date);
   const char *requested = strict(r) && status == 200 ? header(r->arena, r->req, "range") : "";
   bool gzip = strict(r) && len <= 32U * 1024U * 1024U && accepts_gzip(r);
   /* Content digests require the entire representation. Stream the digest when the body is not buffered. */
@@ -777,8 +778,7 @@ static void file_response(request *r, int fd, const char *path, int status, bool
     close(fd);
     return message(r, 304, NULL, "");
   }
-  struct tm tm;
-  if (gmtime_r(&st.st_mtime, &tm) && strftime(modified, sizeof(modified), "%a, %d %b %Y %H:%M:%S GMT", &tm))
+  if (hosting_format_date(st.st_mtime, modified))
     set(&f, "Last-Modified", modified);
   bool vary;
   const char *type = femu_hosting_mime(path, &vary);
@@ -1139,8 +1139,7 @@ static void generated(request *r, const char *type, const char *body) {
   set(&f, "ETag", tag);
   static time_t started = 0;
   if (started == 0) started = time(NULL);
-  struct tm tm;
-  if (gmtime_r(&started, &tm) && strftime(modified, sizeof(modified), "%a, %d %b %Y %H:%M:%S GMT", &tm)) {
+  if (hosting_format_date(started, modified)) {
     set(&f, "Last-Modified", modified);
   }
   if (r->srv->services.profile.production_exact) set(&f, "Cache-Control", "max-age=3600");

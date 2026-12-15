@@ -886,3 +886,19 @@ verify-all-full:
 
 # The protobuf and gRPC framing library comparisons need no Rust binary.
 conformance: conformance-proto-diag conformance-grpc-diag
+
+.PHONY: conformance-http-sig
+conformance: conformance-http-sig
+conformance-http-sig: build/conformance/http_sig_driver
+	cargo build --locked --manifest-path tools/http-sig-oracle/Cargo.toml --target-dir build/http-sig -j4
+	python3 test/conformance/http_sig.py
+
+build/conformance/http_sig_driver: test/conformance/http_sig_driver.c $(OBJ_ROOT)/cli/test/conformance/http_related.o native/hosting/femu_hosting.c native/hosting/femu_hosting_date.h $(filter-out $(OBJ_ROOT)/cli/tools/% $(OBJ_ROOT)/cli/native/hosting/femu_hosting.o $(OBJ_ROOT)/cli/native/services/femu_storage.o,$(CLI_OBJS))
+	mkdir -p build/conformance
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(filter %.o,$^) $(LDFLAGS) $(LDLIBS) -o $@
+
+.PHONY: verify-hosting-date
+verify-hosting-date:
+	mkdir -p build/conformance
+	$(CC) -std=c11 -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 -E -Inative/hosting verification/cbmc/verify_hosting_date.c > build/conformance/hosting_date.i
+	cbmc build/conformance/hosting_date.i --function proof_hosting_date --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null --unwind 8
