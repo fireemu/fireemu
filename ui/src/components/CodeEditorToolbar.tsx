@@ -2,14 +2,76 @@ import { createEffect, createSignal, Show, type Component } from "solid-js";
 import { t } from "../i18n";
 
 /**
- * Formats a JSON string with 2-space indentation, returning `null` if invalid.
+ * Formats a JSON string with 2-space indentation while preserving raw number literals verbatim
+ * (so int64 literals like 9007199254740993 are never rounded by JSON.parse/stringify).
+ * Returns `null` if invalid.
  */
 export const formatJsonText = (raw: string): string | null => {
   try {
-    return JSON.stringify(JSON.parse(raw), null, 2);
+    JSON.parse(raw);
   } catch {
     return null;
   }
+  let out = "";
+  let indent = 0;
+  let i = 0;
+  const len = raw.length;
+  const pad = () => "  ".repeat(indent);
+  const skipWs = () => {
+    while (i < len && (raw[i] === " " || raw[i] === "\t" || raw[i] === "\n" || raw[i] === "\r")) {
+      i++;
+    }
+  };
+  while (i < len) {
+    skipWs();
+    if (i >= len) break;
+    const ch = raw[i];
+    if (ch === '"') {
+      const start = i;
+      i++;
+      while (i < len) {
+        if (raw[i] === "\\") {
+          i += 2;
+        } else if (raw[i] === '"') {
+          i++;
+          break;
+        } else {
+          i++;
+        }
+      }
+      out += raw.slice(start, i);
+    } else if (ch === "{" || ch === "[") {
+      const close = ch === "{" ? "}" : "]";
+      i++;
+      skipWs();
+      if (raw[i] === close) {
+        i++;
+        out += ch + close;
+      } else {
+        indent++;
+        out += `${ch}\n${pad()}`;
+      }
+    } else if (ch === "}" || ch === "]") {
+      indent = Math.max(0, indent - 1);
+      out += `\n${pad()}${ch}`;
+      i++;
+    } else if (ch === ":") {
+      out += ": ";
+      i++;
+    } else if (ch === ",") {
+      out += `,\n${pad()}`;
+      i++;
+    } else {
+      const start = i;
+      while (i < len) {
+        const c = raw[i];
+        if (c === undefined || ",]} \t\n\r".includes(c)) break;
+        i++;
+      }
+      out += raw.slice(start, i);
+    }
+  }
+  return out;
 };
 
 /**

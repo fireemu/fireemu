@@ -1,8 +1,19 @@
 import { err, ok, type Result } from "neverthrow";
 import type { FsValue } from "./firestoreValue";
 
+const INT64_MIN = -9223372036854775808n;
+const INT64_MAX = 9223372036854775807n;
+const MAX_JSON_DEPTH = 128;
+const INT_LITERAL_RE = /^-?(?:0|[1-9]\d*)$/;
+const RAW_INT = Symbol("rawInt");
+
+type RawIntToken = { readonly [RAW_INT]: string };
+
+const isRawInt = (value: unknown): value is RawIntToken =>
+  typeof value === "object" && value !== null && RAW_INT in value;
+
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
+  typeof value === "object" && value !== null && !Array.isArray(value) && !isRawInt(value);
 
 const plainDeepEqual = (a: unknown, b: unknown): boolean => {
   if (Object.is(a, b)) return true;
@@ -17,6 +28,130 @@ const plainDeepEqual = (a: unknown, b: unknown): boolean => {
     );
   }
   return false;
+};
+
+/**
+ * Parse a JSON string that has already passed `JSON.parse`, preserving exact `BigInt` values for
+ * integer literals outside JS `Number.isSafeInteger` so int64 IDs are never silently rounded.
+ */
+const parseJsonWithExactInts = (raw: string): Result<unknown, string> => {
+  let i = 0;
+  const len = raw.length;
+  const skipWs = () => {
+    while (i < len && (raw[i] === " " || raw[i] === "\t" || raw[i] === "\n" || raw[i] === "\r")) {
+      i++;
+    }
+  };
+  const parseString = (): string => {
+    const start = i;
+    i++; // opening '"'
+    while (i < len) {
+      if (raw[i] === "\\") {
+        i += 2;
+      } else if (raw[i] === '"') {
+        i++;
+        break;
+      } else {
+        i++;
+      }
+    }
+    return JSON.parse(raw.slice(start, i)) as string;
+  };
+  const parseValue = (depth: number): Result<unknown, string> => {
+    if (depth > MAX_JSON_DEPTH) {
+      return err(`JSON nesting exceeds maximum supported depth (${MAX_JSON_DEPTH}).`);
+    }
+    skipWs();
+    const ch = raw[i];
+    if (ch === '"') return ok(parseString());
+    if (ch === "{") {
+      i++;
+      skipWs();
+      const obj: Record<string, unknown> = {};
+      if (raw[i] === "}") {
+        i++;
+        return ok(obj);
+      }
+      while (i < len) {
+        skipWs();
+        const key = parseString();
+        skipWs();
+        i++; // ':'
+        const val = parseValue(depth + 1);
+        if (val.isErr()) return val;
+        Object.defineProperty(obj, key, {
+          value: val.value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+        skipWs();
+        if (raw[i] === ",") {
+          i++;
+          continue;
+        }
+        i++; // '}'
+        break;
+      }
+      return ok(obj);
+    }
+    if (ch === "[") {
+      i++;
+      skipWs();
+      const arr: unknown[] = [];
+      if (raw[i] === "]") {
+        i++;
+        return ok(arr);
+      }
+      while (i < len) {
+        const val = parseValue(depth + 1);
+        if (val.isErr()) return val;
+        arr.push(val.value);
+        skipWs();
+        if (raw[i] === ",") {
+          i++;
+          continue;
+        }
+        i++; // ']'
+        break;
+      }
+      return ok(arr);
+    }
+    if (raw.startsWith("true", i)) {
+      i += 4;
+      return ok(true);
+    }
+    if (raw.startsWith("false", i)) {
+      i += 5;
+      return ok(false);
+    }
+    if (raw.startsWith("null", i)) {
+      i += 4;
+      return ok(null);
+    }
+    // Number token
+    const start = i;
+    while (i < len) {
+      const c = raw[i];
+      if (c === undefined || ",]} \t\n\r".includes(c)) break;
+      i++;
+    }
+    const token = raw.slice(start, i);
+    if (INT_LITERAL_RE.test(token)) {
+      const num = Number(token);
+      if (Number.isSafeInteger(num)) {
+        return ok(num);
+      }
+      // Defer int64 range check to plainJsonToFsValue so an unedited doubleValue formatted
+      // without a decimal point by JSON.stringify (e.g. 9007199254740992 or 1e20) still
+      // matches its original doubleValue.
+      return ok({ [RAW_INT]: token } satisfies RawIntToken);
+    }
+    const num = Number(token);
+    if (!Number.isFinite(num)) return err("Numbers must be finite.");
+    return ok(num);
+  };
+  return parseValue(0);
 };
 
 /** Convert a Firestore REST typed value to plain JSON for readable export or editing. */
@@ -71,7 +206,45 @@ export const plainJsonToFsValue = (
   }
   if (value === null) return ok({ nullValue: null });
   if (typeof value === "boolean") return ok({ booleanValue: value });
-  if (typeof value === "string") return ok({ stringValue: value });
+  if (isRawInt(value)) {
+    const token = value[RAW_INT];
+    if (
+      original !== undefined &&
+      "doubleValue" in original &&
+      Object.is(Number(token), original.doubleValue)
+    ) {
+      return ok(original);
+    }
+    const bi = BigInt(token);
+    if (bi < INT64_MIN || bi > INT64_MAX) {
+      return err(
+        `Integer ${token} is outside the 64-bit signed integer range; edit it in the typed editor or store it as a string.`,
+      );
+    }
+    return ok({ integerValue: bi.toString() });
+  }
+  if (typeof value === "string") {
+    if (
+      original !== undefined &&
+      "integerValue" in original &&
+      !Number.isSafeInteger(Number(original.integerValue)) &&
+      INT_LITERAL_RE.test(value)
+    ) {
+      const bi = BigInt(value);
+      if (bi >= INT64_MIN && bi <= INT64_MAX) {
+        return ok({ integerValue: bi.toString() });
+      }
+    }
+    return ok({ stringValue: value });
+  }
+  if (typeof value === "bigint") {
+    if (value < INT64_MIN || value > INT64_MAX) {
+      return err(
+        `Integer ${value.toString()} is outside the 64-bit signed integer range; edit it in the typed editor or store it as a string.`,
+      );
+    }
+    return ok({ integerValue: value.toString() });
+  }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) return err("Numbers must be finite.");
     return ok(
@@ -84,22 +257,59 @@ export const plainJsonToFsValue = (
       original && "arrayValue" in original ? (original.arrayValue.values ?? []) : [];
     const origPlain = origItems.map(fsValueToPlain);
     const usedOrig = new Set<number>();
-    const values: FsValue[] = [];
+    const matched: (FsValue | undefined)[] = Array.from({ length: value.length });
+    // Pass 1a: exact matches at the same index.
     for (let i = 0; i < value.length; i++) {
-      let matched: FsValue | undefined;
       if (i < origItems.length && !usedOrig.has(i) && plainDeepEqual(value[i], origPlain[i])) {
         usedOrig.add(i);
-        matched = origItems[i];
-      } else {
-        const found = origPlain.findIndex(
-          (candidate, idx) => !usedOrig.has(idx) && plainDeepEqual(value[i], candidate),
-        );
-        if (found >= 0) {
-          usedOrig.add(found);
-          matched = origItems[found];
+        matched[i] = origItems[i];
+      }
+    }
+    // Pass 1b: exact matches at another index (reordered / shifted).
+    for (let i = 0; i < value.length; i++) {
+      if (matched[i] !== undefined) continue;
+      const found = origPlain.findIndex(
+        (candidate, idx) => !usedOrig.has(idx) && plainDeepEqual(value[i], candidate),
+      );
+      if (found >= 0) {
+        usedOrig.add(found);
+        matched[i] = origItems[found];
+      }
+    }
+    // Pass 2: unambiguous pairing for modified map elements so unchanged sibling fields
+    // (timestamps, references, bytes, etc.) retain their original Firestore types.
+    const unmatchedNewMaps: number[] = [];
+    for (let i = 0; i < value.length; i++) {
+      if (matched[i] === undefined && isPlainObject(value[i])) {
+        unmatchedNewMaps.push(i);
+      }
+    }
+    const unmatchedOrigMaps: number[] = [];
+    for (let j = 0; j < origItems.length; j++) {
+      const origItem = origItems[j];
+      if (!usedOrig.has(j) && origItem !== undefined && "mapValue" in origItem) {
+        unmatchedOrigMaps.push(j);
+      }
+    }
+    if (unmatchedNewMaps.length === 1 && unmatchedOrigMaps.length === 1) {
+      const newIdx = unmatchedNewMaps[0];
+      const origIdx = unmatchedOrigMaps[0];
+      if (newIdx !== undefined && origIdx !== undefined) {
+        usedOrig.add(origIdx);
+        matched[newIdx] = origItems[origIdx];
+      }
+    } else {
+      for (const i of unmatchedNewMaps) {
+        const origItem = origItems[i];
+        if (!usedOrig.has(i) && origItem !== undefined && "mapValue" in origItem) {
+          usedOrig.add(i);
+          matched[i] = origItem;
         }
       }
-      const converted = plainJsonToFsValue(value[i], true, matched);
+    }
+    const values: FsValue[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const converted = plainJsonToFsValue(value[i], true, matched[i]);
       if (converted.isErr()) return err(`[${i}]: ${converted.error}`);
       values.push(converted.value);
     }
@@ -125,12 +335,14 @@ export const plainJsonToFsFields = (
   raw: string,
   original?: Record<string, FsValue>,
 ): Result<Record<string, FsValue>, string> => {
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(raw) as unknown;
+    JSON.parse(raw);
   } catch (e) {
     return err(e instanceof Error ? e.message : "Invalid JSON");
   }
+  const exact = parseJsonWithExactInts(raw);
+  if (exact.isErr()) return err(exact.error);
+  const parsed = exact.value;
   if (!isPlainObject(parsed)) {
     return err("Document JSON must be a JSON object.");
   }

@@ -3227,14 +3227,14 @@ fn precondition(
 
 /// The preconditions of a JSON API request. The official emulator reads none of them (measured,
 /// firebase-tools 15.28.2: PATCH, DELETE and the reads complete whatever the guards say, a
-/// malformed value included), so the emulator profile ignores them too and only the strict
-/// profile answers as production does.
+/// malformed value included), so the emulator profile ignores them on the public HTTP port,
+/// while the strict profile and [`handle_with_preconditions`] (Admin UI) enforce them.
 fn precondition_named(
     state: &StorageState,
     params: &BTreeMap<String, String>,
     prefix: &str,
 ) -> Result<Precondition, StorageResponse> {
-    if !state.is_strict() {
+    if !state.is_strict() && !ENFORCE_PRECONDITIONS.with(std::cell::Cell::get) {
         return Ok(Precondition::default());
     }
     let pre = Precondition {
@@ -3776,6 +3776,28 @@ fn bare_word_after_brace(text: &str) -> Option<&str> {
 fn object_name(name: &str) -> Result<ObjectName, StorageResponse> {
     ObjectName::try_new(name)
         .map_err(|e| gcs_json_error(400, &format!("invalid object name: {e}"), "invalid"))
+}
+
+thread_local! {
+    static ENFORCE_PRECONDITIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct EnforcePreconditionsGuard(bool);
+
+impl Drop for EnforcePreconditionsGuard {
+    fn drop(&mut self) {
+        ENFORCE_PRECONDITIONS.with(|flag| flag.set(self.0));
+    }
+}
+
+/// Like [`handle`], but enforces generation and metageneration preconditions even under the
+/// emulator profile. Used by the Admin UI so conditional deletes and metadata patches cannot
+/// silently apply to a concurrently replaced object generation.
+#[must_use]
+pub fn handle_with_preconditions(state: &StorageState, req: StorageRequest) -> StorageResponse {
+    let prev = ENFORCE_PRECONDITIONS.with(|flag| flag.replace(true));
+    let _guard = EnforcePreconditionsGuard(prev);
+    handle(state, req)
 }
 
 /// The request is taken by value: upload routes move [`StorageRequest::body`] all the way

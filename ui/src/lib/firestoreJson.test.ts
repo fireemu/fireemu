@@ -161,6 +161,199 @@ describe("firestoreJson", () => {
     expect(out.brandNew).toEqual({ stringValue: "hello" });
   });
 
+  it("preserves unchanged typed sibling fields inside edited array maps", () => {
+    const original = {
+      items: {
+        arrayValue: {
+          values: [
+            {
+              mapValue: {
+                fields: {
+                  at: { timestampValue: "2026-01-01T00:00:00Z" },
+                  ref: { referenceValue: "projects/p/databases/(default)/documents/a/1" },
+                  raw: { bytesValue: "AQID" },
+                  n: { integerValue: "1" },
+                },
+              },
+            },
+          ],
+        },
+      },
+    };
+    // Edit only sibling field `n` (same array length)
+    const edited = plainJsonToFsFields(
+      JSON.stringify({
+        items: [
+          {
+            at: "2026-01-01T00:00:00Z",
+            ref: "projects/p/databases/(default)/documents/a/1",
+            raw: "AQID",
+            n: 2,
+          },
+        ],
+      }),
+      original,
+    );
+    expect(edited.isOk()).toBe(true);
+    expect(edited._unsafeUnwrap().items).toEqual({
+      arrayValue: {
+        values: [
+          {
+            mapValue: {
+              fields: {
+                at: { timestampValue: "2026-01-01T00:00:00Z" },
+                ref: { referenceValue: "projects/p/databases/(default)/documents/a/1" },
+                raw: { bytesValue: "AQID" },
+                n: { integerValue: "2" },
+              },
+            },
+          },
+        ],
+      },
+    });
+
+    // Also preserve when an unrelated scalar element is inserted alongside the single edited map
+    const inserted = plainJsonToFsFields(
+      JSON.stringify({
+        items: [
+          "tag",
+          {
+            at: "2026-01-01T00:00:00Z",
+            ref: "projects/p/databases/(default)/documents/a/1",
+            raw: "AQID",
+            n: 3,
+          },
+        ],
+      }),
+      original,
+    );
+    expect(inserted.isOk()).toBe(true);
+    expect(inserted._unsafeUnwrap().items).toEqual({
+      arrayValue: {
+        values: [
+          { stringValue: "tag" },
+          {
+            mapValue: {
+              fields: {
+                at: { timestampValue: "2026-01-01T00:00:00Z" },
+                ref: { referenceValue: "projects/p/databases/(default)/documents/a/1" },
+                raw: { bytesValue: "AQID" },
+                n: { integerValue: "3" },
+              },
+            },
+          },
+        ],
+      },
+    });
+  });
+
+  it("preserves exact int64 integer literals and rejects out-of-range integers", () => {
+    const okRes = plainJsonToFsFields(
+      '{"safeMax": 9007199254740991, "safeMin": -9007199254740991, "bigPos": 9007199254740993, "bigNeg": -9007199254740993, "i64Max": 9223372036854775807, "i64Min": -9223372036854775808, "flt": 1.5}',
+    );
+    expect(okRes.isOk()).toBe(true);
+    expect(okRes._unsafeUnwrap()).toEqual({
+      safeMax: { integerValue: "9007199254740991" },
+      safeMin: { integerValue: "-9007199254740991" },
+      bigPos: { integerValue: "9007199254740993" },
+      bigNeg: { integerValue: "-9007199254740993" },
+      i64Max: { integerValue: "9223372036854775807" },
+      i64Min: { integerValue: "-9223372036854775808" },
+      flt: { doubleValue: 1.5 },
+    });
+
+    // Reject integers outside signed 64-bit bounds rather than silently rounding.
+    expect(plainJsonToFsFields('{"tooBig": 9223372036854775808}').isErr()).toBe(true);
+    expect(plainJsonToFsFields('{"tooSmall": -9223372036854775809}').isErr()).toBe(true);
+  });
+
+  it("preserves unedited large doubleValues, quoted int64 edits, swapped+edited array maps, and rejects excessive nesting", () => {
+    // Unedited large doubleValue formatted without decimal point by JSON.stringify stays doubleValue
+    const originalDoubles = {
+      d53: { doubleValue: 9007199254740992 },
+      d18: { doubleValue: 1.7e18 },
+      d20: { doubleValue: 1e20 },
+      bigInt: { integerValue: "9007199254740993" },
+      other: { stringValue: "a" },
+    };
+    const plainText = JSON.stringify({
+      ...fsFieldsToPlainJson(originalDoubles),
+      bigInt: "9007199254740995",
+      other: "b",
+    });
+    const saved = plainJsonToFsFields(plainText, originalDoubles);
+    expect(saved.isOk()).toBe(true);
+    expect(saved._unsafeUnwrap()).toEqual({
+      d53: { doubleValue: 9007199254740992 },
+      d18: { doubleValue: 1.7e18 },
+      d20: { doubleValue: 1e20 },
+      bigInt: { integerValue: "9007199254740995" },
+      other: { stringValue: "b" },
+    });
+
+    // Swapped + edited array maps: [A, B] -> [B, A']
+    const origArr = {
+      items: {
+        arrayValue: {
+          values: [
+            {
+              mapValue: {
+                fields: {
+                  at: { timestampValue: "2026-01-01T00:00:00Z" },
+                  n: { integerValue: "1" },
+                },
+              },
+            },
+            {
+              mapValue: {
+                fields: {
+                  at: { timestampValue: "2026-02-02T00:00:00Z" },
+                  n: { integerValue: "2" },
+                },
+              },
+            },
+          ],
+        },
+      },
+    };
+    const swapped = plainJsonToFsFields(
+      JSON.stringify({
+        items: [
+          { at: "2026-02-02T00:00:00Z", n: 2 },
+          { at: "2026-01-01T00:00:00Z", n: 99 },
+        ],
+      }),
+      origArr,
+    );
+    expect(swapped.isOk()).toBe(true);
+    expect(swapped._unsafeUnwrap().items).toEqual({
+      arrayValue: {
+        values: [
+          {
+            mapValue: {
+              fields: {
+                at: { timestampValue: "2026-02-02T00:00:00Z" },
+                n: { integerValue: "2" },
+              },
+            },
+          },
+          {
+            mapValue: {
+              fields: {
+                at: { timestampValue: "2026-01-01T00:00:00Z" },
+                n: { integerValue: "99" },
+              },
+            },
+          },
+        ],
+      },
+    });
+
+    // Deeply nested JSON returns an Err instead of throwing RangeError
+    const deep = '{"a":'.repeat(150) + "1" + "}".repeat(150);
+    expect(plainJsonToFsFields(deep).isErr()).toBe(true);
+  });
+
   it("keeps a __proto__ field in the plain JSON so the server can refuse its reserved name", () => {
     // JSON.parse creates an own `__proto__` key, as a REST reply or a form map would.
     const fields = JSON.parse(

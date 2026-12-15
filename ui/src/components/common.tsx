@@ -137,6 +137,8 @@ export const ConfirmButton: Component<{
   question: string;
   /** What the action reaches (project, session, path, recursion, undo), for heavy actions. */
   details?: string | undefined;
+  /** Called when the confirmation prompt is opened (e.g. to snapshot a generation before confirm). */
+  onAsk?: (() => void) | undefined;
   onConfirm: () => Promise<unknown>;
   /**
    * While true, neither the action nor its confirmation can be clicked; an open question stays
@@ -157,7 +159,10 @@ export const ConfirmButton: Component<{
           class={props.class ?? "btn btn-danger"}
           data-testid={props.testId}
           disabled={props.disabled}
-          onClick={() => setAsking(true)}
+          onClick={() => {
+            props.onAsk?.();
+            setAsking(true);
+          }}
         >
           {props.label}
         </button>

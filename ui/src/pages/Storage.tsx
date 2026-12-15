@@ -146,17 +146,24 @@ const ObjectPreview: Component<{ bucket: string; object: ObjectInfo }> = (props)
 const ObjectDetail: Component<{
   bucket: string;
   name: string;
+  refreshKey: number;
   onClose: () => void;
   onDeleted: () => void;
 }> = (props) => {
   const [meta, { refetch }] = createResource(
-    () => [props.bucket, props.name] as const,
+    () => [props.bucket, props.name, props.refreshKey] as const,
     ([b, n]) => settle(getObject(b, n)),
   );
   const [error, setError] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<string | null>(null);
   const [editingMeta, setEditingMeta] = createSignal(false);
   const [metaDraft, setMetaDraft] = createSignal("{}");
+  const [editBase, setEditBase] = createSignal<{
+    generation: string;
+    metageneration: string;
+    existingKeys: string[];
+  } | null>(null);
+  const [deleteGeneration, setDeleteGeneration] = createSignal<string | null>(null);
   const download = async () => {
     const r = await downloadObject(props.bucket, props.name);
     r.match(
@@ -193,19 +200,43 @@ const ObjectDetail: Component<{
       }
       clean[k] = v;
     }
-    for (const existingKey of Object.keys(m()?.metadata ?? {})) {
+    const base = editBase();
+    if (!base) return;
+    for (const existingKey of base.existingKeys) {
       if (!Object.hasOwn(clean, existingKey)) {
         clean[existingKey] = null;
       }
     }
-    const r = await patchObjectMetadata(props.bucket, props.name, clean);
+    const r = await patchObjectMetadata(props.bucket, props.name, clean, {
+      ifGenerationMatch: base.generation,
+      ifMetagenerationMatch: base.metageneration,
+    });
     r.match(
       () => {
         setEditingMeta(false);
+        setEditBase(null);
         setNotice(t("storage.metadataSaved"));
         void refetch();
       },
-      (e) => setError(e.message),
+      (e) => {
+        if (e.status === 412) {
+          setError(
+            "Object changed on the server since you started editing. Latest metadata reloaded; review and click Save again to apply.",
+          );
+          void Promise.resolve(refetch()).then(() => {
+            const latest = m();
+            if (latest) {
+              setEditBase({
+                generation: latest.generation,
+                metageneration: latest.metageneration,
+                existingKeys: Object.keys(latest.metadata ?? {}),
+              });
+            }
+          });
+        } else {
+          setError(e.message);
+        }
+      },
     );
   };
   const m = () => meta()?.unwrapOr(null) ?? null;
@@ -230,11 +261,25 @@ const ObjectDetail: Component<{
             label={t("storage.deleteObject")}
             question={t("storage.deleteObjectConfirm", { name: props.name })}
             testId="object-delete"
+            disabled={!m() || meta.loading}
+            onAsk={() => setDeleteGeneration(m()?.generation ?? null)}
             onConfirm={async () => {
-              const r = await deleteObject(props.bucket, props.name);
+              setError(null);
+              const gen = deleteGeneration() ?? m()?.generation;
+              if (!gen) return;
+              const r = await deleteObject(props.bucket, props.name, gen);
               r.match(
                 () => props.onDeleted(),
-                (e) => setError(e.message),
+                (e) => {
+                  if (e.status === 412) {
+                    setError(
+                      "Object was replaced by a newer generation before delete was confirmed. Latest details reloaded.",
+                    );
+                    void refetch();
+                  } else {
+                    setError(e.message);
+                  }
+                },
               );
             }}
           />
@@ -272,9 +317,21 @@ const ObjectDetail: Component<{
                   type="button"
                   class="btn btn-sm"
                   data-testid="object-edit-metadata"
+                  disabled={meta.loading}
                   onClick={() => {
-                    setMetaDraft(JSON.stringify(o().metadata ?? {}, null, 2));
-                    setEditingMeta(!editingMeta());
+                    if (editingMeta()) {
+                      setEditingMeta(false);
+                      setEditBase(null);
+                    } else {
+                      const current = o();
+                      setMetaDraft(JSON.stringify(current.metadata ?? {}, null, 2));
+                      setEditBase({
+                        generation: current.generation,
+                        metageneration: current.metageneration,
+                        existingKeys: Object.keys(current.metadata ?? {}),
+                      });
+                      setEditingMeta(true);
+                    }
                   }}
                 >
                   {editingMeta() ? t("app.cancel") : t("storage.editMetadata")}
@@ -292,6 +349,7 @@ const ObjectDetail: Component<{
                 <textarea
                   class="input mono h-28"
                   data-testid="object-metadata-editor"
+                  aria-label={t("storage.customMetadata")}
                   spellcheck={false}
                   value={metaDraft()}
                   onInput={(e) => setMetaDraft(e.currentTarget.value)}
@@ -396,6 +454,7 @@ const Storage: Component = () => {
   );
   const link = (folder: string) => storageHref(folder, bucket());
   const [dragging, setDragging] = createSignal(false);
+  const [detailRefresh, setDetailRefresh] = createSignal(0);
   // One batch at a time, one file at a time, into the bucket and prefix shown when the batch was
   // added. A batch added while another runs waits for it. The first failure stops its batch and
   // names the file; what was stored before it stays, and the queued batches still run.
@@ -419,6 +478,10 @@ const Storage: Component = () => {
       if (stored.length > before) {
         setNotice(`${t("storage.upload")}: ${stored.join(", ")}`);
         void list.refresh();
+        const cur = selected();
+        if (cur && targetBucket === bucket() && stored.slice(before).includes(cur)) {
+          setDetailRefresh((v) => v + 1);
+        }
       }
     },
   });
@@ -578,6 +641,7 @@ const Storage: Component = () => {
             <ObjectDetail
               bucket={bucket()}
               name={selected()!}
+              refreshKey={detailRefresh()}
               onClose={() => setSelected(null)}
               onDeleted={() => {
                 setSelected(null);
@@ -622,7 +686,14 @@ const Storage: Component = () => {
                 {(o) => (
                   <tr data-testid={`object-row-${o.name}`}>
                     <td class="mono">
-                      <button type="button" class="link" onClick={() => setSelected(o.name)}>
+                      <button
+                        type="button"
+                        class="link"
+                        onClick={() => {
+                          setSelected(o.name);
+                          setDetailRefresh((v) => v + 1);
+                        }}
+                      >
                         {o.name.slice(prefix().length)}
                       </button>
                     </td>

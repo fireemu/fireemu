@@ -3121,3 +3121,152 @@ async fn storage_buckets_and_config_reflect_default_bucket_and_disabled_services
     assert_eq!(appspot_list[0]["name"], "demo-app.appspot.com");
     assert_eq!(appspot_list[0]["default"], true);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn storage_ui_enforces_generation_preconditions_in_both_profiles() {
+    use fireemu_core_auth::jwt::TokenAcceptance;
+
+    for acceptance in [TokenAcceptance::EmulatorMock, TokenAcceptance::Verified] {
+        let mut owned = Arc::try_unwrap(state()).ok().expect("unique ui state");
+        Arc::get_mut(&mut owned.storage)
+            .expect("unique storage state")
+            .token_acceptance = acceptance;
+        let ui = Arc::new(owned);
+
+        // Upload G1
+        let mut upload_g1 = request(
+            "POST",
+            "/ui/api/storage/upload/storage/v1/b/demo-app.appspot.com/o?uploadType=media&name=doc.txt",
+            &Value::Null,
+        );
+        upload_g1.body = b"gen-1".to_vec();
+        upload_g1
+            .headers
+            .insert("content-type".to_owned(), "text/plain".to_owned());
+        let (st, g1) = call(&ui, upload_g1).await;
+        assert_eq!(st, 200, "{g1}");
+        let g1_gen = g1["generation"].as_str().unwrap().to_owned();
+        let g1_meta = g1["metageneration"].as_str().unwrap().to_owned();
+
+        // Another client replaces doc.txt with G2
+        let mut upload_g2 = request(
+            "POST",
+            "/ui/api/storage/upload/storage/v1/b/demo-app.appspot.com/o?uploadType=media&name=doc.txt",
+            &Value::Null,
+        );
+        upload_g2.body = b"gen-2".to_vec();
+        upload_g2
+            .headers
+            .insert("content-type".to_owned(), "text/plain".to_owned());
+        let (st, g2) = call(&ui, upload_g2).await;
+        assert_eq!(st, 200, "{g2}");
+        let g2_gen = g2["generation"].as_str().unwrap().to_owned();
+        assert_ne!(g1_gen, g2_gen);
+
+        // Stale UI PATCH with G1's generation/metageneration must fail with 412
+        let (st, patch_err) = call(
+            &ui,
+            request(
+                "PATCH",
+                &format!(
+                    "/ui/api/storage/storage/v1/b/demo-app.appspot.com/o/doc.txt?ifGenerationMatch={g1_gen}&ifMetagenerationMatch={g1_meta}"
+                ),
+                &json!({"metadata": {"stale": "1"}}),
+            ),
+        )
+        .await;
+        assert_eq!(st, 412, "acceptance={acceptance:?}: {patch_err}");
+
+        // Stale UI DELETE with G1's generation must fail with 412 and keep G2 intact
+        let (st, del_err) = call(
+            &ui,
+            request(
+                "DELETE",
+                &format!(
+                    "/ui/api/storage/storage/v1/b/demo-app.appspot.com/o/doc.txt?ifGenerationMatch={g1_gen}"
+                ),
+                &Value::Null,
+            ),
+        )
+        .await;
+        assert_eq!(st, 412, "acceptance={acceptance:?}: {del_err}");
+
+        // G2 is still present with its generation and without stale metadata
+        let (st, current) = call(
+            &ui,
+            request(
+                "GET",
+                "/ui/api/storage/storage/v1/b/demo-app.appspot.com/o/doc.txt",
+                &Value::Null,
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{current}");
+        assert_eq!(current["generation"], g2_gen);
+        let g2_meta1 = current["metageneration"].as_str().unwrap().to_owned();
+        assert!(current.get("metadata").is_none() || current["metadata"].get("stale").is_none());
+
+        // Same generation, advance metageneration once, then stale metageneration PATCH must 412
+        let (st, patched) = call(
+            &ui,
+            request(
+                "PATCH",
+                &format!(
+                    "/ui/api/storage/storage/v1/b/demo-app.appspot.com/o/doc.txt?ifGenerationMatch={g2_gen}&ifMetagenerationMatch={g2_meta1}"
+                ),
+                &json!({"metadata": {"v": "2"}}),
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{patched}");
+        let (st, meta_conflict) = call(
+            &ui,
+            request(
+                "PATCH",
+                &format!(
+                    "/ui/api/storage/storage/v1/b/demo-app.appspot.com/o/doc.txt?ifGenerationMatch={g2_gen}&ifMetagenerationMatch={g2_meta1}"
+                ),
+                &json!({"metadata": {"v": "stale"}}),
+            ),
+        )
+        .await;
+        assert_eq!(st, 412, "acceptance={acceptance:?}: {meta_conflict}");
+
+        // Under EmulatorMock, public storage::handle must still ignore preconditions immediately
+        // after UI handle_with_preconditions ran on the same thread.
+        if acceptance == TokenAcceptance::EmulatorMock {
+            let public_resp = fireemu_adapter_http::storage::handle(
+                &ui.storage,
+                fireemu_adapter_http::storage::StorageRequest {
+                    method: "PATCH".to_owned(),
+                    path: "/storage/v1/b/demo-app.appspot.com/o/doc.txt".to_owned(),
+                    query: format!("ifGenerationMatch={g1_gen}"),
+                    host: None,
+                    headers: BTreeMap::from([(
+                        "authorization".to_owned(),
+                        "Bearer owner".to_owned(),
+                    )]),
+                    app_check: Vec::new(),
+                    body: serde_json::to_vec(&json!({"metadata": {"v": "pub"}})).unwrap(),
+                    remote_peer: false,
+                },
+            );
+            assert_eq!(public_resp.status, 200);
+        }
+
+        // Deleting with G2's generation succeeds
+        let (st, _) = call(
+            &ui,
+            request(
+                "DELETE",
+                &format!(
+                    "/ui/api/storage/storage/v1/b/demo-app.appspot.com/o/doc.txt?ifGenerationMatch={g2_gen}"
+                ),
+                &Value::Null,
+            ),
+        )
+        .await;
+        assert_eq!(st, 204);
+    }
+}

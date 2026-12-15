@@ -391,7 +391,7 @@ fn storage(state: &UiState, path: &str, req: &UiRequest) -> UiResponse {
     // The Storage handler takes the request by value and moves the body into the object
     // store. This front only borrows its own request, so it still copies once here; the
     // copy ends at this boundary.
-    let response = fireemu_adapter_http::storage::handle(
+    let response = fireemu_adapter_http::storage::handle_with_preconditions(
         &state.storage,
         StorageRequest {
             method: req.method.clone(),

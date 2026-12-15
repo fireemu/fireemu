@@ -44,8 +44,16 @@ export const listObjects = (
 export const getObject = (bucket: string, name: string): ResultAsync<ObjectInfo, ApiError> =>
   request<ObjectInfo>("GET", `${bucketUrl(bucket)}/o/${encodeURIComponent(name)}`);
 
-export const deleteObject = (bucket: string, name: string): ResultAsync<Json, ApiError> =>
-  request("DELETE", `${bucketUrl(bucket)}/o/${encodeURIComponent(name)}`);
+export const deleteObject = (
+  bucket: string,
+  name: string,
+  ifGenerationMatch?: string,
+): ResultAsync<Json, ApiError> => {
+  const query = ifGenerationMatch
+    ? `?${new URLSearchParams({ ifGenerationMatch }).toString()}`
+    : "";
+  return request("DELETE", `${bucketUrl(bucket)}/o/${encodeURIComponent(name)}${query}`);
+};
 
 export const uploadObject = (
   bucket: string,
@@ -73,8 +81,23 @@ export const patchObjectMetadata = (
   bucket: string,
   name: string,
   metadata: Record<string, string | null>,
-): ResultAsync<ObjectInfo, ApiError> =>
-  request<ObjectInfo>("PATCH", `${bucketUrl(bucket)}/o/${encodeURIComponent(name)}`, { metadata });
+  preconditions?: { ifGenerationMatch?: string; ifMetagenerationMatch?: string },
+): ResultAsync<ObjectInfo, ApiError> => {
+  const params = new URLSearchParams();
+  if (preconditions?.ifGenerationMatch) {
+    params.set("ifGenerationMatch", preconditions.ifGenerationMatch);
+  }
+  if (preconditions?.ifMetagenerationMatch) {
+    params.set("ifMetagenerationMatch", preconditions.ifMetagenerationMatch);
+  }
+  const qs = params.toString();
+  const suffix = qs ? `?${qs}` : "";
+  return request<ObjectInfo>(
+    "PATCH",
+    `${bucketUrl(bucket)}/o/${encodeURIComponent(name)}${suffix}`,
+    { metadata },
+  );
+};
 
 export const objectDownloadUrl = (storageAddr: string, bucket: string, name: string): string =>
   `http://${storageAddr}/download/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(name)}?alt=media`;
