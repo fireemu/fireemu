@@ -513,6 +513,9 @@ parse_conformance_ws_autobahn = _regex_parser(
     r"ws-autobahn:\s+(\d+)\s+cases,\s+(\d+)\s+OK,\s+(\d+)\s+NON-STRICT\s+\((\d+)\s+pinned\),\s+(\d+)\s+INFORMATIONAL,\s+(\d+)\s+FAILED\s+\((\d+)\s+total pinned\),\s+(\d+)\s+problems",
     lambda m: int(m.group(1)), lambda m: int(m.group(8)), lambda m: int(m.group(7)),
     lambda m: f"{m.group(2)} OK, {m.group(3)} NON-STRICT, {m.group(5)} INFORMATIONAL")
+parse_conformance_proto_priority = _regex_parser(
+    r"(\d+) cases, \d+ observed differences, (\d+) known, (\d+) unexplained",
+    lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: int(m.group(2)))
 parse_conformance_proto_diag = _regex_parser(
     r"(\d+) cases, (\d+) invalid strings, (\d+) differences",
     lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: 0,
@@ -571,6 +574,7 @@ PARSERS = {
     "conformance_oracle_sources": parse_conformance_oracle_sources,
     "conformance_oracle_deps": parse_conformance_oracle_deps,
     "conformance_ws_autobahn": parse_conformance_ws_autobahn,
+    "conformance_proto_priority": parse_conformance_proto_priority,
     "conformance_proto_diag": parse_conformance_proto_diag,
     "conformance_toml_spec": parse_conformance_toml_spec,
     "conformance_toml_library": parse_conformance_toml_library,

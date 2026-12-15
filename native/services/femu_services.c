@@ -18602,127 +18602,29 @@ static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t 
   return grpc_pb_next_field_depth(msg, pos, FEMU_MAX_WIRE_RECURSION, out);
 }
 
-typedef struct {
-  uint32_t number;
-  unsigned child;
-  const char *context;
-} grpc_string_field_t;
+#include "femu_pb_diag.h"
+#include "femu_pb_schema.inc"
 
-#include "femu_grpc_strings.inc"
-
-/* Walk known length-delimited fields in wire order. Leave malformed wire and depth errors to the existing decoder.
- * Each frame retains the next unread position and the enclosing field for prost's inside-out diagnostic. */
+/* Keep the shared admin entry point. A wire failure precedes resource lookup and semantic validation. */
 bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *arena,
                               uint32_t *status, const char **message) {
-  unsigned start = 0U;
-  for (size_t i = 0; i < sizeof grpc_string_roots / sizeof grpc_string_roots[0]; ++i) {
-    if (femu_slice_eq(path, femu_slice_from_cstr(grpc_string_roots[i].path))) {
-      start = grpc_string_roots[i].start;
-      break;
+  for (size_t i = 0; i < sizeof roots / sizeof roots[0]; ++i) {
+    if (!femu_slice_eq(path, femu_slice_from_cstr(roots[i].rpc))) continue;
+    femu_pb_diag diag;
+    if (femu_pb_diagnose(fields, roots[i].root, pb.ptr, pb.len, &diag) == PB_OK) return false;
+    /* Other methods retain their field-specific Malformed responses and tolerated extensions. */
+    if (diag.cause != PB_UTF8 && diag.cause != PB_END_GROUP && diag.cause != PB_DEPTH &&
+        !femu_slice_eq(path, femu_slice_from_cstr("/google.firestore.v1.Firestore/Commit"))) return false;
+    *status = diag.cause == PB_DEPTH ? FEMU_GRPC_INVALID_ARGUMENT : FEMU_GRPC_INTERNAL;
+    char text[8192];
+    *message = femu_pb_render(&diag, text, sizeof text) ? fs_fmt(arena, "%s", text) : NULL;
+    if (!*message) {
+      *status = FEMU_GRPC_INTERNAL;
+      *message = "Out of memory";
     }
-  }
-  if (!start || pb.len > UINT32_MAX) return false;
-  typedef struct {
-    femu_slice_t bytes;
-    uint32_t pos;
-    unsigned first;
-    const char *context;
-  } frame_t;
-  frame_t stack[FEMU_MAX_WIRE_RECURSION + 1U];
-  stack[0] = (frame_t){pb, 0U, start, NULL};
-  unsigned depth = 0U;
-  for (;;) {
-    frame_t *current = &stack[depth];
-    if (current->pos == current->bytes.len) {
-      if (!depth) return false;
-      --depth;
-      continue;
-    }
-    grpc_pb_field_t field;
-    if (!grpc_pb_next_field_depth(current->bytes, &current->pos, FEMU_MAX_WIRE_RECURSION - depth, &field)) return false;
-    if (field.wire_type != 2U) continue;
-    const grpc_string_field_t *rule = &grpc_string_fields[current->first];
-    while (rule->number && rule->number != field.number) ++rule;
-    if (!rule->number) continue;
-    if (rule->child) {
-      if (depth == FEMU_MAX_WIRE_RECURSION) return false;
-      stack[++depth] = (frame_t){field.bytes, 0U, rule->child, rule->context};
-      continue;
-    }
-    if (femu_utf8_validate(field.bytes.ptr, field.bytes.len)) continue;
-
-    *status = FEMU_GRPC_INTERNAL;
-    *message = "Out of memory";
-    /* Synthetic map-entry fields contribute no context. */
-    const char *leaf = rule->context ? rule->context : "";
-    size_t size = strlen(leaf) + 1U;
-    for (unsigned i = depth; i; --i) {
-      if (stack[i].context) size += strlen(stack[i].context);
-    }
-    char *labels = femu_arena_alloc(arena, size);
-    if (!labels) return true;
-    size_t used = strlen(leaf);
-    memcpy(labels, leaf, used);
-    for (unsigned i = depth; i; --i) {
-      if (!stack[i].context) continue;
-      size_t length = strlen(stack[i].context);
-      memcpy(labels + used, stack[i].context, length);
-      used += length;
-    }
-    labels[used] = 0;
-    const char *detail = fs_fmt(arena, "failed to decode Protobuf message: %sinvalid string value: data is not UTF-8 encoded", labels);
-    if (detail) *message = detail;
     return true;
   }
-}
-
-static const char *grpc_write_error_path(unsigned depth, const char *reason, femu_arena_t *arena) {
-  static const char *const context[] = {"CommitRequest.writes: ", "Write.operation: ", "Document.fields: ", ""};
-  char path[32U * (FEMU_MAX_WIRE_RECURSION + 1U)];
-  size_t used = 0U;
-  while (depth) {
-    unsigned parent = --depth;
-    const char *label = parent < 4U ? context[parent] : parent % 2U ? "ArrayValue.values: " : "Value.value_type: ";
-    size_t len = strlen(label);
-    if (len >= sizeof(path) - used) return NULL;
-    memcpy(path + used, label, len);
-    used += len;
-  }
-  path[used] = 0;
-  return fs_fmt(arena, "failed to decode Protobuf message: %s%s", path, reason);
-}
-
-/* Recover prost's field context only on a failed Commit decode. Each
- * embedded message consumes one level, including the map entry and its value. */
-static const char *grpc_write_error(femu_slice_t msg, unsigned level, femu_arena_t *arena, uint32_t *status) {
-  uint32_t pos = 0U;
-  while (pos < msg.len) {
-    grpc_pb_field_t field;
-    uint32_t start = pos;
-    unsigned depth = level;
-    const char *reason = "unexpected end group tag";
-    if (!grpc_pb_next_field(msg, &pos, &field)) {
-      uint32_t number, next;
-      uint8_t wire;
-      if (femu_pb_tag((uint8_t *)(uintptr_t)msg.ptr, (uint32_t)msg.len, start, (uint32_t)msg.len,
-                      &number, &wire, &next) != FEMU_PB_GROUP_MISMATCH) return NULL;
-      *status = FEMU_GRPC_INTERNAL;
-    } else {
-      if (field.wire_type != 2U) continue;
-      /* Write.update, Document.fields, map entry value, then alternating Value and ArrayValue. */
-      uint32_t child = level == 1U ? 1U : level <= 3U ? 2U : level % 2U ? 1U : 9U;
-      if (field.number != child) continue;
-      if (level < FEMU_MAX_WIRE_RECURSION) {
-        const char *error = grpc_write_error(field.bytes, level + 1U, arena, status);
-        if (error) return error;
-        continue;
-      }
-      depth++;
-      reason = "recursion limit reached";
-    }
-    return grpc_write_error_path(depth, reason, arena);
-  }
-  return NULL;
+  return false;
 }
 
 #include "femu_pipeline_grpc.inc"
@@ -19283,7 +19185,12 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
   femu_cel_auth_t auth;
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_OK;
-  if (femu_grpc_invalid_string(grpc_path, pb_req, arena, out_grpc_status, out_grpc_msg)) return true;
+  if (femu_grpc_invalid_string(grpc_path, pb_req, arena, out_grpc_status, out_grpc_msg)) {
+    if (*out_grpc_status == FEMU_GRPC_INVALID_ARGUMENT && svc->profile.kind == FEMU_PROFILE_STRICT &&
+        femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline")))
+      *out_grpc_msg = "Request contains an invalid argument.";
+    return true;
+  }
   femu_slice_t resource = grpc_request_resource(rpc, pb_req);
   if (!fs_extract_bearer(svc, auth_header, fs_resource_project(resource), now, arena, &auth, &admin_bypass,
                          &auth_err, NULL)) {
@@ -19337,11 +19244,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       uint32_t fno = 0U, next = 0U;
       uint8_t wt = 0U;
       uint8_t tag_error = femu_pb_tag((uint8_t *)(uintptr_t)pb_req.ptr, lim, pos, lim, &fno, &wt, &next);
-      if (tag_error == FEMU_PB_GROUP_MISMATCH) {
-        *out_grpc_status = FEMU_GRPC_INTERNAL;
-        *out_grpc_msg = "failed to decode Protobuf message: unexpected end group tag";
-        return true;
-      }
       if (tag_error != 0U) {
         *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
         *out_grpc_msg = "Malformed GetDocumentRequest";
@@ -19883,11 +19785,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       uint32_t fno = 0U, next = 0U;
       uint8_t wt = 0U;
       uint8_t tag_error = femu_pb_tag((uint8_t *)(uintptr_t)pb_req.ptr, lim, pos, lim, &fno, &wt, &next);
-      if (tag_error == FEMU_PB_GROUP_MISMATCH) {
-        *out_grpc_status = FEMU_GRPC_INTERNAL;
-        *out_grpc_msg = "failed to decode Protobuf message: unexpected end group tag";
-        return true;
-      }
       if (tag_error != 0U) {
         *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
         *out_grpc_msg = "Malformed CommitRequest";
@@ -19947,11 +19844,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
           if (!pb_parse_write_msg(
                   femu_slice_from_bytes(pb_req.ptr + pf, (size_t)(pl - pf)), arena, &ops[wi])) {
             *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-            const char *detail = grpc_write_error(femu_slice_from_bytes(pb_req.ptr + pf, pl - pf), 1U, arena, out_grpc_status);
-            if (detail) {
-              *out_grpc_msg = detail;
-              return true;
-            }
             *out_grpc_msg = s_fs_map_detail ? s_fs_map_detail : "Malformed Write";
             return true;
           }
@@ -20047,11 +19939,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       uint32_t fno = 0U, next = 0U;
       uint8_t wt = 0U;
       uint8_t tag_error = femu_pb_tag((uint8_t *)(uintptr_t)pb_req.ptr, lim, pos, lim, &fno, &wt, &next);
-      if (tag_error == FEMU_PB_GROUP_MISMATCH) {
-        *out_grpc_status = FEMU_GRPC_INTERNAL;
-        *out_grpc_msg = "failed to decode Protobuf message: unexpected end group tag";
-        return true;
-      }
       if (tag_error != 0U) {
         *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
         *out_grpc_msg = "Malformed BatchGetDocumentsRequest";
@@ -20275,11 +20162,6 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       uint32_t fno = 0U, next = 0U;
       uint8_t wt = 0U;
       uint8_t tag_error = femu_pb_tag((uint8_t *)(uintptr_t)pb_req.ptr, lim, pos, lim, &fno, &wt, &next);
-      if (tag_error == FEMU_PB_GROUP_MISMATCH) {
-        *out_grpc_status = FEMU_GRPC_INTERNAL;
-        *out_grpc_msg = "failed to decode Protobuf message: unexpected end group tag";
-        return true;
-      }
       if (tag_error != 0U) {
         *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
         *out_grpc_msg = "Malformed RunQueryRequest";

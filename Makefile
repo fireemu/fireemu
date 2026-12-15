@@ -29,6 +29,7 @@ endif
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
+CODEC_SRCS += native/codec/femu_pb_diag.c
 STORE_SRCS := native/store/femu_cow_btree.c
 JSON_SRCS := native/json/generated/FemuJsonEscape.c native/json/femu_json.c native/json/femu_serde_json.c
 JSON_SRCS += native/json/femu_json_esf.c
@@ -849,6 +850,7 @@ build/conformance/proto_diag: build/proto_schema.inc test/conformance/proto_diag
 	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG -Ibuild $(filter %.c %.o,$^) -o $@
 
 conformance-proto-diag: build/conformance/proto_diag
+	cmp build/proto_schema.inc native/codec/femu_pb_schema.inc
 	pict verification/pict/proto_diag.pict /e:verification/pict/proto_diag.seed.tsv >build/proto_diag.tsv
 	pict-check verification/pict/proto_diag.pict verification/pict/proto_diag.seed.tsv build/proto_diag.tsv
 	cargo build --locked --release --manifest-path tools/diff-oracle/Cargo.toml
@@ -913,3 +915,14 @@ verify-own-grammars:
 	$(OWN_CBMC) verification/cbmc/verify_own_rtdb.c --function proof_own_rtdb --unwind 4 --unwindset strlen.0:10,__builtin___vsnprintf_chk.1:201 --slice-formula
 	$(OWN_CBMC) verification/cbmc/own_event.c --unwind 5 --unwindset __builtin___strcpy_chk.0:32 --drop-unused-functions --object-bits 12 --slice-formula
 	$(OWN_CBMC) verification/cbmc/own_event.c --function proof_eventarc_leaf --unwind 5 --unwindset __builtin___strcpy_chk.0:32,strchr.0:22 --drop-unused-functions --object-bits 12 --slice-formula
+.PHONY: conformance-proto-priority conformance-proto-binary
+conformance-reference: conformance-proto-priority
+conformance-slow: conformance-proto-binary
+
+conformance-proto-priority: build/femu_cli
+	pict-check verification/pict/proto_priority.pict verification/pict/proto_priority.seed.tsv verification/pict/proto_priority.tsv
+	PYTHONDONTWRITEBYTECODE=1 uv run --with hpack==4.2.0 python test/conformance/proto_grpc_conformance.py --priority
+
+conformance-proto-binary:
+	pict-check verification/pict/proto_binary.pict verification/pict/proto_binary.seed.tsv verification/pict/proto_binary.tsv
+	bash test/external/protobuf/prepare.sh

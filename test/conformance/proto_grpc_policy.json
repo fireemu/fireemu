@@ -1,0 +1,47 @@
+{
+  "list-page-size": {
+    "reason": "Preserve the malformed request response asserted by test_strict_firestore_2.inc for a length-delimited page_size.",
+    "native": [
+      "3",
+      "Malformed ListDocumentsRequest",
+      "",
+      "Malformed ListDocumentsRequest"
+    ],
+    "reference": [
+      "13",
+      "failed to decode Protobuf message: ListDocumentsRequest.page_size: invalid wire type: LengthDelimited (expected Varint)",
+      "",
+      "failed to decode Protobuf message: ListDocumentsRequest.page_size: invalid wire type: LengthDelimited (expected Varint)"
+    ]
+  },
+  "query-unclosed-group": {
+    "reason": "Preserve the invalid argument status asserted by the HTTP/2 RunQuery test in test_main.c for a missing group terminator.",
+    "native": [
+      "3",
+      "Invalid RunQueryRequest",
+      "",
+      "Invalid RunQueryRequest"
+    ],
+    "reference": [
+      "13",
+      "failed to decode Protobuf message: RunQueryRequest.query_type: invalid varint",
+      "",
+      "failed to decode Protobuf message: RunQueryRequest.query_type: invalid varint"
+    ]
+  },
+  "collection-options": {
+    "reason": "test_mut_firestore.inc requires field 5 to be ignored, so normal authorization runs. The generated reference schema treats it as request_options.",
+    "native": [
+      "7",
+      "Missing or insufficient permissions.",
+      "",
+      "Missing or insufficient permissions."
+    ],
+    "reference": [
+      "13",
+      "failed to decode Protobuf message: ListCollectionIdsRequest.request_options: invalid wire type: Varint (expected LengthDelimited)",
+      "",
+      "failed to decode Protobuf message: ListCollectionIdsRequest.request_options: invalid wire type: Varint (expected LengthDelimited)"
+    ]
+  }
+}
