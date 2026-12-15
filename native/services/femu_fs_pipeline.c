@@ -303,11 +303,16 @@ static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_
     *out = boolean(femu_re2_find(&re, x, groups));
   } else if (re.num_groups > 1) rc = invalid(env, "At most one capture group is supported.");
   else {
-    size_t count = 0, cap = 0, pos = 0;
+    size_t count = 0, cap = 0;
+    femu_re2_iter_t *it = NULL;
+    femu_re2_err_t err = femu_re2_iter_init(&re, x, 0, &it);
     Value *items = NULL;
     for (;;) {
       femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1] = {0};
-      if (!femu_re2_find_from(&re, x, pos, groups)) break;
+      bool found;
+      if (err == FEMU_RE2_OK) err = femu_re2_iter_next(it, groups, &found);
+      if (err != FEMU_RE2_OK) { rc = err == FEMU_RE2_ERR_OOM ? OOM : INVALID; break; }
+      if (!found) break;
       femu_slice_t capture = groups[re.num_groups];
       Value match = capture.ptr ? string_value(capture) : (Value){.kind = FEMU_VAL_NULL};
       if (!all) { *out = match; break; }
@@ -319,18 +324,20 @@ static Error regex_result(const Env *env, femu_slice_t op, femu_slice_t x, femu_
         items = next;
       }
       items[count++] = match;
-      size_t end = groups[0].ptr ? (size_t)(groups[0].ptr - x.ptr) + groups[0].len : pos;
-      if (!groups[0].len) {
-        if (end >= x.len) break;
-        do { ++end; } while (end < x.len && (x.ptr[end] & 192U) == 128U);
-      }
-      pos = end;
     }
+    femu_re2_iter_destroy(it);
     if (all) *out = (Value){.kind = FEMU_VAL_ARRAY, .u.array_val = {items, count}};
   }
   femu_re2_destroy(&re);
   return rc;
 }
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+femu_svc_err_t femu_test_pipeline_find_all(femu_arena_t *arena, femu_slice_t text, femu_value_t *out) {
+  const Env env = {.arena = arena};
+  return regex_result(&env, femu_slice_from_cstr("regex_find_all"), text, femu_slice_from_cstr("a"), out);
+}
+#endif
 
 static int entry_order(const void *a, const void *b) {
   const femu_map_entry_t *x = a, *y = b;

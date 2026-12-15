@@ -8,3 +8,5 @@ test_cel_diff_fuzz_regressions
 test_cel_lone_surrogates_and_split
 test_rules_report
 test_re2_linear_search
+test_re2_large_miss
+test_pipeline_dense_regex
