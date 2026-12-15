@@ -1070,6 +1070,11 @@ typedef struct {
   uint8_t *discovered_json;
   size_t discovered_len;
   bool no_config_discovery;
+  /* Hash the exact bytes accepted at startup, before releasing temporary sources. */
+  uint8_t database_digest[FEMU_FIREBASE_JSON_MAX_DATABASES][32];
+  uint8_t index_digest[FEMU_FIREBASE_JSON_MAX_DATABASES][32];
+  uint8_t config_index_digest[32];
+  uint8_t storage_digest[FEMU_STORAGE_RULE_TARGETS][32];
   char *firestore_rules;
   char *storage_rules;
   femu_storage_targets_t *storage_targets;
@@ -1087,6 +1092,8 @@ typedef struct {
   femu_arena_t text_arena;
   const femu_json_val_t *text_indexes;
 } up_owned_t;
+
+#include "femu_cli_reload.inc"
 
 static void up_owned_free(up_owned_t *o) {
   femu_arena_destroy(&o->text_arena);
@@ -1346,6 +1353,7 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
     char *text = read_compiled_rules(fb->storage[i].rules, &n, cfg->profile->lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION,
                                      &o->storage_targets->rules[i]);
     if (text == NULL) return false;
+    femu_sha256(femu_slice_from_cstr(text), o->storage_digest[i]);
     free(text);
   }
   cfg->storage_targets = o->storage_targets;
@@ -1353,7 +1361,7 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
 }
 
 /* Declares the databases `firebase.json` names in the services before anything is served. */
-static bool up_load_index_file(femu_server_t *srv, const char *database, const char *path) {
+static bool up_load_index_file(femu_server_t *srv, uint8_t digest[32], const char *database, const char *path) {
   char err[512] = {0};
   char *text = read_appcheck_config(path);
   if (text == NULL) {
@@ -1362,6 +1370,7 @@ static bool up_load_index_file(femu_server_t *srv, const char *database, const c
   }
   bool ok = femu_fs_admin_configure_indexes(&srv->services, femu_slice_from_cstr(database), femu_slice_from_cstr(text), path,
                                             err, sizeof(err));
+  if (ok) femu_sha256(femu_slice_from_cstr(text), digest);
   free(text);
   if (!ok) fprintf(stderr, "error: %s\n", err);
   return ok;
@@ -1413,7 +1422,7 @@ static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
   return true;
 }
 
-static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
+static bool up_declare_firebase_json(femu_server_t *srv, up_owned_t *o) {
   /* The configuration's `firestore.indexFile` is the default database's index file unless `firebase.json`'s default
    * entry names one (reference `config.rs` 4241, `daemon.rs` 2553). */
   const femu_firebase_json_database_t *def =
@@ -1421,7 +1430,7 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
   bool has_default_file = def != NULL && def->indexes[0] != '\0';
   bool configured = o->has_config && o->config.firestore_index_file[0] != '\0';
   if (femu_ui_use_config_index(configured, has_default_file)) {
-    if (!up_load_index_file(srv, "(default)", o->config.firestore_index_file)) return false;
+    if (!up_load_index_file(srv, o->config_index_digest, "(default)", o->config.firestore_index_file)) return false;
     srv->firestore_index_file = o->config.firestore_index_file;
   } else if (has_default_file) {
     srv->firestore_index_file = def->indexes;
@@ -1443,6 +1452,7 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
     if (db->rules[0] != '\0') {
       text = read_config_rules(db->rules, &n);
       if (text == NULL) return false;
+      femu_sha256(femu_slice_from_cstr(text), o->database_digest[i]);
     }
     uint32_t line = 0U, col = 0U;
     femu_cel_err_t cerr = femu_services_declare_database_rules(
@@ -1466,6 +1476,7 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
     }
     bool ok = femu_fs_admin_configure_indexes(&srv->services, femu_slice_from_cstr(db->database), femu_slice_from_cstr(text),
                                               db->indexes, err, sizeof(err));
+    if (ok) femu_sha256(femu_slice_from_cstr(text), o->index_digest[i]);
     free(text);
     if (!ok) {
       fprintf(stderr, "error: %s\n", err);
@@ -2354,7 +2365,7 @@ static int cmd_up(int argc, char **argv) {
     fflush(stdout);
   }
   if (ready_error) fprintf(stderr, "error: ready file: %s (os error %d)\n", strerror(ready_error), ready_error);
-  int rc = ready_error ? 1 : femu_server_run(&srv);
+  int rc = ready_error ? 1 : up_run_watched(&srv, &cfg, &owned);
   if (!log_quiet) femu_cli_announce_stop(srv.stop_signal);
   {
     const char *ack_path = getenv("FIREEMU_STOP_ACK_FILE");
@@ -2444,7 +2455,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "error: usage: fireemu --version\n");
       return 2;
     }
-    puts("fireemu 0.79.4");
+    puts("fireemu 0.80.0");
     return 0;
   }
   if (argc >= 2 && (strcmp(argv[1], "env") == 0 || strcmp(argv[1], "clock") == 0 ||

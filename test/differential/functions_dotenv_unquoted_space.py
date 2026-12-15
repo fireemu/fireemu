@@ -22,19 +22,20 @@ PADDING = {"Ascii": " \t", "NoBreak": "\u00a0", "EmSpace": "\u2003", "Ideographi
 
 def value(case):
     padding = PADDING[case["Padding"]]
-    kept = padding if case["Padding"] == "ZeroWidth" else ""
+    whitespace = " \t" + PADDING["AllMultibyte"][1:]
+    left, right = padding.lstrip(whitespace), padding.rstrip(whitespace)
     form = case["Form"]
     if form == "Quoted":
         return f'"{padding}ok{padding}" # ignored', f"{padding}ok{padding}"
     if form == "LeadingQuote":
-        expected = "ok" if case["Padding"] == "Ascii" else f'{kept}"ok"{kept}'
+        expected = "ok" if not left else f'{left}"ok"{right}'
         return f'{padding}"ok"{padding} # ignored', expected
     if form == "Internal":
-        return f"{padding}one{padding}two{padding}", f"{kept}one{padding}two{kept}"
+        return f"{padding}one{padding}two{padding}", f"{left}one{padding}two{right}"
     if form == "Blank":
-        return f"{padding} # ignored", kept
+        return f"{padding} # ignored", left.rstrip(whitespace)
     comment = " # ignored" if form == "Comment" else ""
-    return f"{padding}ok{padding}{comment}", f"{kept}ok{kept}"
+    return f"{padding}ok{padding}{comment}", f"{left}ok{right}"
 
 
 def invoke(root, binary, reference, modules, portctl, profile, env_file, rows):

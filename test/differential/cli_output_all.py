@@ -218,12 +218,19 @@ def main():
             if left == right:
                 matched[command] += 1
                 continue
-            key = f"{command}/{shape}"
+            key = f"{state}/{command}/{shape}"
             if key in known:
                 pin = known[key]
+                expected_text = left[1].replace(pin["native"], pin["rust"])
+                marker = pin.get("before")
+                if marker:
+                    assert expected_text.count(marker) == 1, key
+                    expected_text = expected_text.replace(marker, pin["rust_suffix"] + marker)
+                else:
+                    expected_text += pin["rust_suffix"]
                 if (pin["reason"] and pin["issue"] and left[0] == pin["native_status"] and right[0] == pin["rust_status"]
-                        and left[2] == right[2] == "" and left[1].count(pin["native"]) == 1
-                        and left[1].replace(pin["native"], pin["rust"]) + pin["rust_suffix"] == right[1]):
+                        and left[2] == right[2] and left[1].count(pin["native"]) == 1
+                        and expected_text == right[1]):
                     used.add(key)
                     continue
             failures += 1

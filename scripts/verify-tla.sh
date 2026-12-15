@@ -576,6 +576,8 @@ schedule_tlc_violation FsWebChannelStream stale OnlyOwner
 schedule_tlc FsWebChannelDocument "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelDocument keepData NoOldData
 schedule_tlc FirestoreRestTransaction "$TLC_WORKERS_LIGHT"
+schedule_tlc FirestoreRestHandoff "$TLC_WORKERS_LIGHT"
+schedule_tlc ReloadSupervisor "$TLC_WORKERS_LIGHT"
 schedule_tlc PartitionQuerySnapshot "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PartitionQuerySnapshot clock-token StableContinuation
 schedule_tlc_violation PartitionQuerySnapshot observe-clock ClockUnchanged

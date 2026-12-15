@@ -1,24 +1,6 @@
 [
   {
     "difference": [
-      16,
-      "original",
-      "mismatch",
-      "valid"
-    ],
-    "reason": "Rust always uses UNSIGNED-PAYLOAD even when the payload hash is signed. The 63-digit field verifies as signed text but fails body validation."
-  },
-  {
-    "difference": [
-      16,
-      "reordered",
-      "mismatch",
-      "valid"
-    ],
-    "reason": "Rust always uses UNSIGNED-PAYLOAD even when the payload hash is signed. The 63-digit field verifies as signed text but fails body validation."
-  },
-  {
-    "difference": [
       28,
       "original",
       "canonical",
@@ -41,20 +23,6 @@
     "rust": "refuse",
     "inputs": ["mutant:1007", "mutant:1009", "mutant:1052", "mutant:1062", "mutant:1090", "mutant:1110", "mutant:1130", "mutant:1161", "mutant:1193", "mutant:1198", "mutant:1230", "mutant:1238", "mutant:124", "mutant:1251", "mutant:1265", "mutant:1276", "mutant:1290", "mutant:1292", "mutant:133", "mutant:1335", "mutant:1362", "mutant:1377", "mutant:1400", "mutant:1401", "mutant:1408", "mutant:1420", "mutant:1425", "mutant:145", "mutant:1486", "mutant:1490", "mutant:1514", "mutant:1519", "mutant:1569", "mutant:160", "mutant:1626", "mutant:1648", "mutant:1668", "mutant:1706", "mutant:1714", "mutant:1717", "mutant:1772", "mutant:1820", "mutant:1865", "mutant:1898", "mutant:1908", "mutant:1991", "mutant:2008", "mutant:202", "mutant:2021", "mutant:2058", "mutant:2072", "mutant:2140", "mutant:2159", "mutant:2220", "mutant:2232", "mutant:2253", "mutant:2256", "mutant:2268", "mutant:2274", "mutant:2329", "mutant:2333", "mutant:2366", "mutant:2399", "mutant:2413", "mutant:2422", "mutant:2556", "mutant:2615", "mutant:2617", "mutant:2655", "mutant:2700", "mutant:2795", "mutant:2822", "mutant:2831", "mutant:2834", "mutant:2846", "mutant:2864", "mutant:2901", "mutant:2986", "mutant:3053", "mutant:3058", "mutant:3151", "mutant:3212", "mutant:3221", "mutant:3255", "mutant:33", "mutant:3329", "mutant:3332", "mutant:3369", "mutant:3494", "mutant:3521", "mutant:3564", "mutant:3597", "mutant:360", "mutant:3630", "mutant:3637", "mutant:3656", "mutant:3688", "mutant:3697", "mutant:3726", "mutant:3822", "mutant:3857", "mutant:3904", "mutant:3980", "mutant:3984", "mutant:401", "mutant:4021", "mutant:404", "mutant:4058", "mutant:407", "mutant:4085", "mutant:4131", "mutant:4134", "mutant:4139", "mutant:4153", "mutant:4154", "mutant:4186", "mutant:4262", "mutant:427", "mutant:4382", "mutant:4388", "mutant:4401", "mutant:4405", "mutant:4428", "mutant:4457", "mutant:4487", "mutant:450", "mutant:4503", "mutant:451", "mutant:4514", "mutant:4519", "mutant:4524", "mutant:453", "mutant:4536", "mutant:4550", "mutant:4588", "mutant:46", "mutant:4603", "mutant:4615", "mutant:465", "mutant:4676", "mutant:4688", "mutant:47", "mutant:4782", "mutant:4785", "mutant:4811", "mutant:4832", "mutant:4865", "mutant:4875", "mutant:4878", "mutant:4899", "mutant:4929", "mutant:4943", "mutant:4961", "mutant:5019", "mutant:5031", "mutant:5080", "mutant:5090", "mutant:5111", "mutant:5118", "mutant:5119", "mutant:5127", "mutant:5137", "mutant:5155", "mutant:5160", "mutant:5176", "mutant:5190", "mutant:5259", "mutant:5287", "mutant:5292", "mutant:5320", "mutant:5338", "mutant:5339", "mutant:5355", "mutant:5379", "mutant:5406", "mutant:544", "mutant:5533", "mutant:5582", "mutant:5595", "mutant:5601", "mutant:5636", "mutant:5638", "mutant:5665", "mutant:5717", "mutant:572", "mutant:5729", "mutant:5732", "mutant:5759", "mutant:5780", "mutant:5925", "mutant:5971", "mutant:5992", "mutant:623", "mutant:655", "mutant:672", "mutant:709", "mutant:722", "mutant:726", "mutant:793", "mutant:809", "mutant:814", "mutant:819", "mutant:82", "mutant:84", "mutant:851", "mutant:883", "mutant:904", "mutant:921", "mutant:922", "mutant:925", "mutant:97", "mutant:980", "mutant:981", "mutant:993", "named:open-head-bad-method"],
     "reason": "The head is not complete. httparse refuses an invalid prefix as soon as it sees it; the product judges the head once it has all of it (bounded by 32 KiB and the header read timeout). RFC 9112 leaves when to refuse to the recipient."
-  },
-  {
-    "http1": "host-missing",
-    "c": "refuse",
-    "rust": "accept",
-    "inputs": ["mutant:1097", "mutant:1151", "mutant:1164", "mutant:1189", "mutant:1286", "mutant:1287", "mutant:1296", "mutant:1390", "mutant:1487", "mutant:1571", "mutant:1589", "mutant:1634", "mutant:1677", "mutant:1737", "mutant:1764", "mutant:1897", "mutant:191", "mutant:1911", "mutant:2062", "mutant:2077", "mutant:2237", "mutant:2284", "mutant:2357", "mutant:2382", "mutant:2386", "mutant:2532", "mutant:2579", "mutant:2585", "mutant:2839", "mutant:2856", "mutant:2993", "mutant:3279", "mutant:3287", "mutant:3408", "mutant:345", "mutant:3615", "mutant:3625", "mutant:3733", "mutant:3778", "mutant:3792", "mutant:3796", "mutant:3880", "mutant:394", "mutant:3989", "mutant:405", "mutant:4117", "mutant:4167", "mutant:4204", "mutant:4241", "mutant:4323", "mutant:4344", "mutant:4396", "mutant:4399", "mutant:4486", "mutant:4561", "mutant:4570", "mutant:4602", "mutant:4618", "mutant:4669", "mutant:4699", "mutant:4750", "mutant:4775", "mutant:4847", "mutant:4957", "mutant:4990", "mutant:5065", "mutant:5207", "mutant:5573", "mutant:5586", "mutant:5671", "mutant:5682", "mutant:5748", "mutant:5789", "mutant:581", "mutant:5844", "mutant:634", "mutant:702", "mutant:775", "mutant:787", "mutant:830", "mutant:852", "mutant:932", "mutant:956", "mutant:959", "mutant:979", "named:host-missing"],
-    "reason": "RFC 9112 section 3.2: a server MUST answer 400 to an HTTP/1.1 request without Host. hyper does not check and fireemu's Host guard admits a missing Host (Rust issue 2026-12-15-http1-framing-host-missing)."
-  },
-  {
-    "http1": "host-missing",
-    "c": "refuse",
-    "rust": "incomplete",
-    "inputs": ["mutant:425", "named:open-no-host"],
-    "reason": "RFC 9112 section 3.2 refuses the missing Host at the end of the head; hyper waits for the rest of the body first (same Rust issue as host-missing/accept)."
   },
   {
     "http1": "bare-lf",

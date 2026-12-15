@@ -443,6 +443,7 @@ typedef struct {
   femu_grpc_listen_stream_t *listeners;
   uint64_t mutation_seq;
   uint64_t next_tx_id;
+  uint64_t *rest_handoff; /* Only set during synchronous REST dispatch. */
   uint64_t next_write_stream_seq;
   uint64_t history_versions, history_bytes;
   femu_fs_timeline_t *fs_timelines;
@@ -718,6 +719,7 @@ void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project,
 
 /* Forgets the wait record of the request `owner` (it was answered, timed out, or its client went
  * away). */
+void femu_services_cancel_rest_tx(femu_services_t *svc, uint64_t id);
 void femu_services_tx_wait_cancel(femu_services_t *svc, uint64_t owner);
 /* How many transactions have a commit recorded as waiting for another's locks. */
 size_t femu_services_tx_wait_count(const femu_services_t *svc);

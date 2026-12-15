@@ -4635,10 +4635,11 @@ static bool auth_admin_create(femu_services_t *svc,
 /* Both management routes parse the same object. The batch limit is reported as a row error. */
 static const char *auth_account_claims(femu_slice_t text, femu_arena_t *arena, bool batch, auth_user_rec_t *user) {
   if (!femu_auth_attributes_parse(batch, text.ptr != NULL, text.len)) return NULL;
+  if (text.len > FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES) return "CLAIMS_TOO_LARGE";
   femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
   femu_slice_t copy = femu_svc_arena_dup(arena, text);
   if (claims == NULL || copy.ptr == NULL) return "";
-  femu_auth_attributes_diag_t diag = femu_auth_parse_custom_attributes(copy, arena, claims);
+  femu_auth_attributes_diag_t diag = auth_management_attributes(&copy, arena, claims);
   if (diag.kind != FEMU_ATTRIBUTES_OBJECT) {
     const char *message = femu_auth_render_custom_attributes(diag, claims, arena);
     return message != NULL ? message : "";
@@ -4654,7 +4655,7 @@ static const char *auth_account_claims(femu_slice_t text, femu_arena_t *arena, b
     return message;
   }
   user->custom_claims = claims;
-  user->custom_attributes_text = text;
+  user->custom_attributes_text = copy;
   return NULL;
 }
 

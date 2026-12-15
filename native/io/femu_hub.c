@@ -24,7 +24,7 @@
 #include <unistd.h>
 
 _Static_assert(FEMU_HUB_SLOT < FEMU_SERVER_MAX_PRODUCT_PORTS, "Hub needs a dedicated listener");
-#define HUB_VERSION "0.79.4"
+#define HUB_VERSION "0.80.0"
 
 static const char *host(const char *bind) {
   return *bind ? bind : "127.0.0.1";

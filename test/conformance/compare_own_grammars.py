@@ -27,11 +27,11 @@ def gson():
 def check_source():
     repo = Path(os.environ.get("FEMU_REFERENCE_REPO") or "../firebase-emulator")
     source = (repo / "crates/fireemu-adapter-http/src/identity_toolkit.rs").read_text()
-    signature = "fn malformed_custom_attributes_message("
-    start = source.index(signature)
-    excerpt = source[start:source.index("\n}", start) + 2]
-    if excerpt not in Path("tools/diff-oracle/src/own_auth.rs").read_text():
-        raise ValueError("Auth diagnostic source changed")
+    adapter = Path("tools/diff-oracle/src/own_auth.rs").read_text()
+    for function in ("parse_lenient_gson_object", "quote_lenient_gson_keys", "gson_line_col", "scan_object_key", "malformed_custom_attributes_message"):
+        start = source.index(f"fn {function}(")
+        if source[start:source.index("\n}", start) + 2] not in adapter:
+            raise ValueError(f"Auth source changed for {function}")
     recordings = json.loads((repo / "conformance/auth-account-production.json").read_text())
     return recordings["programs"]["auth-account/admin/custom-attributes"]["steps"]
 
@@ -52,6 +52,7 @@ def cases(grammar):
                          ensure_ascii=False)
     if grammar == "auth":
         yield from ['[1,2]', '"text"', "{not json", "{a\n b", '{"a" 1}', "{x:1}", "{雪 x", "{_a9 $x", "{a\txyz"]
+        yield from ['{a:"\x7f"}', '{a:"\u0080"}', '{"a":1e400', '1e400 x']
         for n in (64, 65):
             yield "{" + "a" * n + " b"
         for n in (1024, 1025):

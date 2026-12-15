@@ -436,12 +436,13 @@ conformance-proto-grpc: build/femu_cli
 
 .PHONY: diff-proto-conformance
 diff-proto-conformance: build/femu_cli
-	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- proto-conformance ./build/femu_cli $(PROTO_ARGS)
+	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- proto-conformance ./build/femu_cli $(PROTO_ARGS)
 
-diff-test: build/femu_cli diff-pipeline-double $(if $(FEMU_FIREEMU_REFERENCE),diff-rtdb-0794 diff-pipeline-refusals)
+diff-test: build/femu_cli diff-pipeline-double $(if $(FEMU_FIREEMU_REFERENCE),diff-rtdb-0800 diff-pipeline-refusals)
+	$(if $(FEMU_FIREEMU_REFERENCE),python3 -B test/differential/reload_supervisor.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)")
 	sh scripts/run-diff-test.sh
 
-.PHONY: diff-pipeline-double diff-rtdb-0794 diff-pipeline-refusals
+.PHONY: diff-pipeline-double diff-rtdb-0800 diff-pipeline-refusals
 diff-pipeline-refusals: build/femu_cli
 	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" --double-only
 
@@ -452,21 +453,21 @@ build/pipeline-double: tools/conformance-oracle/src/pipeline_double.rs
 diff-pipeline-double: build/femu_cli build/pipeline-double
 	python3 -B test/differential/pipeline_double.py build/femu_cli build/pipeline-double $(PIPELINE_DOUBLE_ARGS)
 
-diff-rtdb-0794: build/femu_cli
-	python3 -B test/differential/rtdb_0794.py "$(FEMU_FIREEMU_REFERENCE)" build/femu_cli
+diff-rtdb-0800: build/femu_cli
+	python3 -B test/differential/rtdb_0800.py "$(FEMU_FIREEMU_REFERENCE)" build/femu_cli
 
 .PHONY: diff-cel-fuzz
 # Firestore value order on generated and nudged values, against the reference's canonical_cmp.
 diff-order-fuzz: build/femu_cli
-	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- order-fuzz ./build/femu_cli --seeds $(or $(ORDER_FUZZ_SEEDS),1,2,3,4,5) --pairs $(or $(ORDER_FUZZ_PAIRS),20000)
-	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- order-fuzz ./build/femu_cli --pict verification/pict/order-value-pairs.tsv
+	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- order-fuzz ./build/femu_cli --seeds $(or $(ORDER_FUZZ_SEEDS),1,2,3,4,5) --pairs $(or $(ORDER_FUZZ_PAIRS),20000)
+	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- order-fuzz ./build/femu_cli --pict verification/pict/order-value-pairs.tsv
 
 # The B-tree against a BTreeMap model with short, long-prefix and binary keys.
 diff-btree-fuzz: build/femu_cli
-	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- btree-fuzz ./build/femu_cli --seeds $(or $(BTREE_FUZZ_SEEDS),1,2,3,4,5) --steps $(or $(BTREE_FUZZ_STEPS),20000)
+	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- btree-fuzz ./build/femu_cli --seeds $(or $(BTREE_FUZZ_SEEDS),1,2,3,4,5) --steps $(or $(BTREE_FUZZ_STEPS),20000)
 
 diff-cel-fuzz: build/femu_cli
-	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- cel-fuzz ./build/femu_cli --count $(or $(CEL_FUZZ_COUNT),5000) --seed $(or $(CEL_FUZZ_SEED),1)
+	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- cel-fuzz ./build/femu_cli --count $(or $(CEL_FUZZ_COUNT),5000) --seed $(or $(CEL_FUZZ_SEED),1)
 
 # The wire comparison uses the Rust daemon executable, separate from the core diff oracle.
 diff-test-firestore-pipeline: build/femu_cli
@@ -741,8 +742,8 @@ build/conformance/google_json.so: native/json/femu_google_json.c native/json/fem
 .PHONY: conformance-google-json
 conformance: conformance-google-json
 conformance-google-json: build/conformance/google_json.so
-	CARGO_BUILD_JOBS=4 cargo build --locked --manifest-path tools/diff-oracle/Cargo.toml
-	python3 test/conformance/compare_google_json.py $< tools/diff-oracle/target/debug/femu-diff-oracle
+	CARGO_BUILD_JOBS=4 cargo build --target-dir "$(QUERY_ORACLE_DIR)" --locked --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)"
+	python3 test/conformance/compare_google_json.py $< "$(QUERY_ORACLE_DIR)/debug/femu-diff-oracle"
 
 .PHONY: diff-google-json
 diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-google-json)
@@ -756,10 +757,10 @@ build/conformance/json_esf_driver: $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,test/confo
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
 conformance-json-esf: build/conformance/json_esf_driver
-	cargo build --locked -j4 --manifest-path tools/diff-oracle/Cargo.toml
+	cargo build --target-dir "$(QUERY_ORACLE_DIR)" --locked -j4 --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)"
 	pict verification/pict/json-esf-diagnostics.pict /e:verification/pict/json-esf-diagnostics.seed.tsv > build/conformance/json-esf.tsv
 	pict-check verification/pict/json-esf-diagnostics.pict verification/pict/json-esf-diagnostics.seed.tsv build/conformance/json-esf.tsv
-	python3 -B test/conformance/compare_json_esf.py
+	python3 -B test/conformance/compare_json_esf.py "$(QUERY_ORACLE_DIR)/debug/femu-diff-oracle"
 
 build/conformance/toml_raw_dump: $(OBJ_ROOT)/cli/test/conformance/toml_raw_dump.o $(CONFORMANCE_LIB_OBJS)
 	@mkdir -p build/conformance
@@ -827,8 +828,8 @@ build/conformance/cel_program_driver: test/conformance/cel_program_driver.c $(fi
 conformance-cel-programs: build/conformance/cel_program_driver
 	cd test/external/cel-spec && shasum -a 256 -c SHA256SUMS && python3 extract.py | cmp - selected.json
 	cd verification/pict && pict-check rules_layers.pict rules_layers.seed.tsv rules_layers.tsv
-	cargo build --release --manifest-path tools/diff-oracle/Cargo.toml
-	python3 test/conformance/compare_cel_programs.py $< tools/diff-oracle/target/release/femu-diff-oracle
+	cargo build --target-dir "$(QUERY_ORACLE_DIR)" --release --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)"
+	python3 test/conformance/compare_cel_programs.py $< "$(QUERY_ORACLE_DIR)/release/femu-diff-oracle"
 
 conformance: conformance-oracle-sources conformance-oracle-deps conformance-cel-programs
 
@@ -850,8 +851,8 @@ conformance-proto-diag: build/conformance/proto_diag
 	cmp build/proto_schema.inc native/codec/femu_pb_schema.inc
 	pict verification/pict/proto_diag.pict /e:verification/pict/proto_diag.seed.tsv >build/proto_diag.tsv
 	pict-check verification/pict/proto_diag.pict verification/pict/proto_diag.seed.tsv build/proto_diag.tsv
-	cargo build --locked --release --manifest-path tools/diff-oracle/Cargo.toml
-	$(PROTO_DIAG_PY) $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)/release/femu-diff-oracle
+	cargo build --target-dir "$(QUERY_ORACLE_DIR)" --locked --release --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)"
+	$(PROTO_DIAG_PY) "$(QUERY_ORACLE_DIR)/release/femu-diff-oracle"
 
 .PHONY: conformance-grpc-diag
 build/conformance/grpc_diag_driver: test/conformance/grpc_diag_driver.c native/wire/femu_grpc_diag.c native/wire/femu_grpc_diag.h native/wire/femu_wire.c native/wire/generated/FemuWireSpec.c $(BASE_SRCS)
@@ -881,7 +882,7 @@ conformance-ws-autobahn:
 
 .PHONY: conformance-reference conformance-slow conformance-all conformance-report verify-all-conformance verify-all-full
 conformance: diff-pipeline-double
-conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0794 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
+conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0800 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
 conformance-slow: conformance-h2spec conformance-ws-autobahn conformance-re2-exhaustive diff-test-public-rest
 .PHONY: conformance-reference conformance-slow conformance-all conformance-report conformance-sdk verify-all-conformance verify-all-full
 conformance: diff-pipeline-double
@@ -894,7 +895,7 @@ conformance-sdk: build/femu_cli
 	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
 	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
 	python3 -B test/conformance/sdk_interop.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
-conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-sdk conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0794 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
+conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-sdk conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0800 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
 conformance-slow: conformance-h2spec diff-test-public-rest
 conformance-all: conformance conformance-reference conformance-slow
 
@@ -916,8 +917,8 @@ build/conformance/own_grammars_driver: $(OWN_GRAMMAR_OBJS)
 .PHONY: conformance-own-grammars
 conformance: conformance-own-grammars
 conformance-own-grammars: build/conformance/own_grammars_driver
-	cargo build --locked -j4 --manifest-path tools/diff-oracle/Cargo.toml
-	python3 test/conformance/compare_own_grammars.py $< $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)/debug/femu-diff-oracle
+	cargo build --target-dir "$(QUERY_ORACLE_DIR)" --locked -j4 --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)"
+	python3 test/conformance/compare_own_grammars.py $< "$(QUERY_ORACLE_DIR)/debug/femu-diff-oracle"
 
 OWN_CBMC = PATH="/usr/bin:$$PATH" cbmc -DFEMU_SCALAR_SCANS $(CPPFLAGS) --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null
 .PHONY: verify-own-grammars
@@ -1013,7 +1014,7 @@ conformance: diff-query-fuzz
 diff-test: diff-query-fuzz
 QUERY_ORACLE_DIR ?= $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)
 diff-query-fuzz: build/femu_cli build/conformance/query_driver build/conformance/misc_driver
-	cargo build --locked -j4 --manifest-path tools/diff-oracle/Cargo.toml --target-dir "$(QUERY_ORACLE_DIR)"
+	cargo build --locked -j4 --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" --target-dir "$(QUERY_ORACLE_DIR)"
 	python3 -B test/conformance/compare_query.py "$(QUERY_ORACLE_DIR)/debug/femu-diff-oracle" $(QUERY_FUZZ_INPUT)
 
 .PHONY: diff-query-transform

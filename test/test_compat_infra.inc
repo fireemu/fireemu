@@ -5,6 +5,7 @@
 #include "femu_auth_internal.h"
 #include "femu_config.h"
 #include "femu_profile.h"
+#include "../tools/femu_cli_reload.h"
 
 #define FEMU_TEST_SUITES_COMPAT_INFRA(X)        \
   X(test_compat_infra_profile_derivations)      \
@@ -1231,13 +1232,17 @@ static int ci_run_cli(const char *const *args, char *out, size_t out_cap, char *
  * reference's `error: <file>: <message>`; a strict configuration starts the daemon under it and prints the banner
  * line exactly once. */
 static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
+  CHECK(femu_reload_delay(0U, false) == 750U);
+  CHECK(femu_reload_warn(true, false));
+  CHECK(!femu_reload_warn(true, true));
+  CHECK(!femu_reload_warn(false, false));
   static char out[8192], errout[8192];
   static const char *const k_version[] = {"femu_cli", "--version", NULL};
   CHECK(ci_run_cli(k_version, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "fireemu 0.79.4\n") == 0 && errout[0] == '\0');
+  CHECK(strcmp(out, "fireemu 0.80.0\n") == 0 && errout[0] == '\0');
   static const char *const k_short[] = {"femu_cli", "-V", NULL};
   CHECK(ci_run_cli(k_short, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "fireemu 0.79.4\n") == 0);
+  CHECK(strcmp(out, "fireemu 0.80.0\n") == 0);
   static const char *const k_extra[] = {"femu_cli", "--version", "x", NULL};
   CHECK(ci_run_cli(k_extra, out, sizeof(out), errout, sizeof(errout)) == 2);
   CHECK(out[0] == '\0' && strcmp(errout, "error: usage: fireemu --version\n") == 0);
@@ -1290,7 +1295,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(fp != NULL && fputs("rules_version = '2';\nservice cloud.firestore { match /{d=**} { allow read; } }\n", fp) >= 0 &&
         fclose(fp) == 0);
   CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strstr(out, "fireemu up (v0.79.4)\n  config:           ") == out);
+  CHECK(strstr(out, "fireemu up (v0.80.0)\n  config:           ") == out);
   CHECK(strstr(out, "  firestore rules:  enforced from ") && strstr(out, rules));
   char banner[256];
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
@@ -1308,7 +1313,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   const char *const failed_start[] = {"femu_cli", "up", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--ui-port", "0",
                                       "--ready-file", "/dev/null/ready", "--owner-stdin", NULL};
   CHECK(ci_run_cli(failed_start, out, sizeof(out), errout, sizeof(errout)) == 1);
-  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && strstr(out, "fireemu up (v0.79.4)") == out);
+  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && strstr(out, "fireemu up (v0.80.0)") == out);
   const char *const failed_ready[] = {"./build/femu_cli", "exec", "--only", "auth", "--auth-port", "0", "--hub-port", "0",
                                       "--ready-file", "/dev/null/ready", "--", "echo", "child", NULL};
   CHECK(ci_run_cli(failed_ready, out, sizeof(out), errout, sizeof(errout)) == 1);

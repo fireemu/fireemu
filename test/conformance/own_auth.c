@@ -6,7 +6,8 @@ void own_auth(const uint8_t *data, size_t len) {
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 65536U)) exit(1);
   femu_json_val_t value;
-  femu_auth_attributes_diag_t diag = femu_auth_parse_custom_attributes(femu_slice_from_bytes(data, len), &arena, &value);
+  femu_slice_t source = femu_slice_from_bytes(data, len);
+  femu_auth_attributes_diag_t diag = auth_management_attributes(&source, &arena, &value);
   if (diag.kind == FEMU_ATTRIBUTES_OOM) exit(1);
   putchar('{');
   if (diag.kind == FEMU_ATTRIBUTES_OBJECT || diag.kind == FEMU_ATTRIBUTES_NONOBJECT) {
@@ -18,8 +19,12 @@ void own_auth(const uint8_t *data, size_t len) {
   }
   if (diag.kind != FEMU_ATTRIBUTES_OBJECT) {
     if (diag.kind == FEMU_ATTRIBUTES_COLON) {
-      printf("\"error\":\"colon\",\"line\":%zu,\"column\":%zu,\"path\":\"$.%.*s\",",
-             diag.line, diag.column, (int)diag.key.len, (const char *)diag.key.ptr);
+      femu_json_val_t key = {.kind = FEMU_JSON_STRING, .u.str_val = diag.key};
+      femu_slice_t encoded;
+      if (femu_json_write(&key, &arena, &encoded) != FEMU_JSON_OK || encoded.len < 2U) exit(1);
+      printf("\"error\":\"colon\",\"line\":%zu,\"column\":%zu,\"path\":\"$.", diag.line, diag.column);
+      fwrite(encoded.ptr + 1U, 1U, encoded.len - 2U, stdout);
+      printf("\",");
     } else {
       printf("\"error\":\"%s\",", diag.kind == FEMU_ATTRIBUTES_NONOBJECT ? "nonobject" : "malformed");
     }

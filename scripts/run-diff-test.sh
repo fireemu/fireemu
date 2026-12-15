@@ -77,7 +77,9 @@ build_root = root
 local_reference = (root.parent / "firebase-emulator").resolve()
 canonical_reference = (origin.parent / "firebase-emulator").resolve()
 has_local_reference = (local_reference / "crates").is_dir()
-if root != origin and (canonical_reference / "crates").is_dir():
+if os.environ.get("FEMU_REFERENCE_REPO"):
+    manifest = Path(subprocess.check_output([sys.executable, "-B", root / "scripts/diff-oracle-manifest.py"], text=True).strip())
+elif root != origin and (canonical_reference / "crates").is_dir():
     canonical_manifest = origin / relative_manifest
     same_source = subprocess.run(
         ["diff", "-rq", "-x", "target", str(local_manifest.parent), str(canonical_manifest.parent)],

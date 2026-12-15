@@ -79,6 +79,12 @@ def make_checkout(parent):
     checkout = parent / "femu"
     (checkout / "scripts").mkdir(parents=True)
     shutil.copy2(ROOT / "scripts/run-diff-test.sh", checkout / "scripts/run-diff-test.sh")
+    shutil.copy2(ROOT / "scripts/diff-oracle-manifest.py", checkout / "scripts/diff-oracle-manifest.py")
+    checks = checkout / "verification/rtdb-rules"
+    checks.mkdir(parents=True)
+    for check in ("check_optional_concatenation.py", "check_finite_repeat.py"):
+        (checks / check).write_text("import sys, pathlib\nassert sys.argv[2] == '--oracle'\n"
+                                    "assert all(pathlib.Path(sys.argv[i]).is_file() for i in (1, 3))\n")
     oracle = checkout / "tools/diff-oracle"
     (oracle / "src").mkdir(parents=True)
     (oracle / "Cargo.toml").write_text("synthetic\n")
@@ -192,6 +198,13 @@ def main():
             actual, log = launch(overridden, env | {name: value})
             assert expected == actual and "cold" in log, (name, log)
             assert (overridden / "tools/diff-oracle/target").is_dir()
+        pinned = base / "pinned"
+        (pinned / "crates").mkdir(parents=True)
+        (pinned / "crates/revision").write_text("pinned reference")
+        selected = env | {"FEMU_REFERENCE_REPO": str(pinned)}
+        assert "cold" in launch(main, selected)[1]
+        assert "warm" in launch(main, selected)[1]
+        assert (main.parent / "firebase-emulator/crates/revision").read_text() == "first reference"
         explicit = env | {"FEMU_RTDB_RULES_CACHE_DIR": str(base / "explicit")}
         assert "cold" in launch(main, explicit)[1]
         assert "warm" in launch(main, explicit)[1]

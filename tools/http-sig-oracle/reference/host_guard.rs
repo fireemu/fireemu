@@ -187,22 +187,46 @@ impl HostPolicy {
     }
 }
 
+/// HTTP versions handled by the listener guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpVersion {
+    /// Host is optional.
+    Http10,
+    /// RFC 9112 section 3.2 requires Host.
+    Http11,
+    /// The guard leaves HTTP/2 authority handling to the service.
+    Http2,
+}
+
 /// A refused `Host`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostRefusal {
-    /// The normalized name, when the value was a well-formed authority; a malformed value is
-    /// never echoed.
-    name: Option<String>,
+pub struct HostRefusal(RefusalReason);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum RefusalReason {
+    Missing,
+    Malformed,
+    Forbidden(String),
 }
 
 impl HostRefusal {
-    /// The message of the 403 answer.
+    /// HTTP response status for this refusal.
+    #[must_use]
+    pub const fn status_code(&self) -> u16 {
+        match self.0 {
+            RefusalReason::Missing => 400,
+            RefusalReason::Malformed | RefusalReason::Forbidden(_) => 403,
+        }
+    }
+
+    /// The response message.
     #[must_use]
     pub fn message(&self) -> String {
-        let named = self.name.as_ref().map_or_else(
-            || "this Host header".to_owned(),
-            |name| format!("Host {name:?}"),
-        );
+        let named = match &self.0 {
+            RefusalReason::Missing => return "HTTP/1.1 requires a Host header".to_owned(),
+            RefusalReason::Malformed => "this Host header".to_owned(),
+            RefusalReason::Forbidden(name) => format!("Host {name:?}"),
+        };
         format!(
             "fireemu does not answer {named}: as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in {SETTING} (single-label names too with network.allowNonLoopbackHosts); see {DOCS_URL}"
         )
@@ -211,52 +235,61 @@ impl HostRefusal {
     /// The `warning:` line the daemon logs for this refusal.
     #[must_use]
     pub fn warning(&self) -> String {
-        let named = self.name.as_ref().map_or_else(
-            || "a malformed Host header".to_owned(),
-            |name| format!("Host {name:?}"),
-        );
+        let named = match &self.0 {
+            RefusalReason::Missing => return format!("warning: {}", self.message()),
+            RefusalReason::Malformed => "a malformed Host header".to_owned(),
+            RefusalReason::Forbidden(name) => format!("Host {name:?}"),
+        };
         format!(
             "warning: refused {named} as a defence against DNS rebinding; if a client of yours uses it, add it to {SETTING} ({DOCS_URL})"
         )
     }
 
-    /// The JSON body of the 403 answer, in the Google RPC error shape.
+    /// The JSON body of the refusal, in the Google RPC error shape.
     #[must_use]
     pub fn body(&self) -> String {
+        let status = match self.0 {
+            RefusalReason::Missing => "INVALID_ARGUMENT",
+            _ => "PERMISSION_DENIED",
+        };
+        let code = self.status_code();
         let message = self.message().replace('\\', "\\\\").replace('"', "\\\"");
         format!(
-            "{{\"error\":{{\"code\":403,\"message\":\"{message}\",\"status\":\"PERMISSION_DENIED\"}}}}"
+            "{{\"error\":{{\"code\":{code},\"message\":\"{message}\",\"status\":\"{status}\"}}}}"
         )
     }
 }
 
-/// Whether a request with these `Host` values may be served. `http2` requests are not
+/// Whether a request with these `Host` values may be served. HTTP/2 requests are not
 /// checked (see the module documentation).
 ///
 /// # Errors
-/// The refusal, when the request must be answered 403.
+/// The refusal, when the request must be rejected.
 pub fn admits<'a>(
     policy: &HostPolicy,
-    http2: bool,
+    version: HttpVersion,
     hosts: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<(), HostRefusal> {
-    if http2 {
+    if version == HttpVersion::Http2 {
         return Ok(());
     }
     let mut hosts = hosts.into_iter();
     let Some(host) = hosts.next() else {
+        if version == HttpVersion::Http11 {
+            return Err(HostRefusal(RefusalReason::Missing));
+        }
         return Ok(());
     };
     if hosts.next().is_some() {
-        return Err(HostRefusal { name: None });
+        return Err(HostRefusal(RefusalReason::Malformed));
     }
     match parse_authority(host) {
         Some(Authority::Address) => Ok(()),
         Some(Authority::Name(name)) if policy.admits_name(&name) => Ok(()),
-        Some(Authority::Name(name)) => Err(HostRefusal {
-            name: Some(name.into_owned()),
-        }),
-        None => Err(HostRefusal { name: None }),
+        Some(Authority::Name(name)) => {
+            Err(HostRefusal(RefusalReason::Forbidden(name.into_owned())))
+        }
+        None => Err(HostRefusal(RefusalReason::Malformed)),
     }
 }
 
@@ -349,9 +382,9 @@ pub fn current() -> Arc<HostPolicy> {
 /// flood of names cannot fill the log or memory.
 #[derive(Debug)]
 pub struct RefusalLog {
-    /// The refused names already logged (`None` for a malformed `Host`), and whether the
+    /// The refusal reasons already logged, and whether the
     /// closing line was logged.
-    state: Mutex<(BTreeSet<Option<String>>, bool)>,
+    state: Mutex<(BTreeSet<RefusalReason>, bool)>,
     capacity: usize,
 }
 
@@ -371,7 +404,7 @@ impl RefusalLog {
     pub fn first_warning(&self, refusal: &HostRefusal) -> Option<String> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let (seen, closed) = &mut *state;
-        if seen.contains(&refusal.name) || *closed {
+        if seen.contains(&refusal.0) || *closed {
             return None;
         }
         if seen.len() >= self.capacity {
@@ -381,7 +414,7 @@ impl RefusalLog {
                 self.capacity
             ));
         }
-        seen.insert(refusal.name.clone());
+        seen.insert(refusal.0.clone());
         Some(refusal.warning())
     }
 }
@@ -395,12 +428,12 @@ pub const REFUSAL_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 /// [`admits`] against the installed policy.
 ///
 /// # Errors
-/// The refusal, when the request must be answered 403.
+/// The refusal, when the request must be rejected.
 pub fn admits_request<'a>(
-    http2: bool,
+    version: HttpVersion,
     hosts: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<(), HostRefusal> {
-    let verdict = admits(&current(), http2, hosts);
+    let verdict = admits(&current(), version, hosts);
     if let Err(refusal) = &verdict {
         if let Some(line) = REFUSALS.first_warning(refusal) {
             eprintln!("{line}");
