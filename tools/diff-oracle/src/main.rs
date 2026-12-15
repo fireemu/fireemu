@@ -1,5 +1,6 @@
 mod cel_fuzz;
 mod google_json;
+mod own_grammars;
 mod json_esf;
 mod order_fuzz;
 mod proto_conformance;
@@ -3742,6 +3743,7 @@ fn main() {
     let c_cli = args.get(2).map(String::as_str).unwrap_or("./build/femu_cli");
 
     match mode {
+        "own-grammars" => own_grammars::run(c_cli),
         "google-json" => google_json::run(),
         "json-esf" => json_esf::run(),
         "proto-diag" => proto_diag::run(),

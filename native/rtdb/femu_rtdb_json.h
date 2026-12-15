@@ -122,6 +122,27 @@ bool femu_rtdb_json_writes_nothing(const femu_rtdb_json_t *json);
 /* The member `key` of an object; NULL when `json` is not an object or does not hold it. */
 const femu_rtdb_json_t *femu_rtdb_json_member(const femu_rtdb_json_t *json, const char *key);
 
+/* ParseError has no position. Only a rejected key has a location, taken from the opening quote.
+ * PATCH uses its own wording regardless of the underlying refusal. */
+typedef enum {
+  FEMU_RTDB_DIAG_NONE,
+  FEMU_RTDB_DIAG_SYNTAX,
+  FEMU_RTDB_DIAG_PATCH,
+  FEMU_RTDB_DIAG_KEY,
+} femu_rtdb_json_diag_kind_t;
+
+typedef struct {
+  femu_rtdb_json_diag_kind_t kind;
+  size_t line;
+  size_t column;
+} femu_rtdb_json_diag_t;
+
+femu_rtdb_json_diag_t femu_rtdb_json_key_diag(const femu_rtdb_json_key_at_t *keys, size_t count);
+
+/* Returns a static message, or the caller's buffer for a key diagnostic. */
+#define FEMU_RTDB_JSON_DIAG_BYTES 200U
+const char *femu_rtdb_json_render_diag(femu_rtdb_json_diag_t diag, char *text);
+
 /* --- Request bodies (femu_rtdb_body.c) --- */
 
 /* The length of the malformed sequence `bytes` begins with, as Java's UTF-8 decoder reads it: the maximal subpart

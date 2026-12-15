@@ -522,6 +522,9 @@ def parse_conformance_toml_library(text: str):
 
 
 PARSERS = {
+    "conformance_own_grammars": _regex_parser(
+        r"Own grammars: (\d+) inputs, (\d+) known, (\d+) unexplained",
+        lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: int(m.group(2))),
     "conformance_urls": parse_conformance_urls,
     "conformance_origin": parse_conformance_origin,
     "checks_with_known": parse_checks_with_known,

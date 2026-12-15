@@ -6,6 +6,7 @@
  * before it reads the JSON (measured against firebase-database-emulator v4.11.2): a sequence inside a string is
  * stored as U+FFFD, one anywhere else breaks the JSON, and every limit is measured on the decoded text. */
 
+#include <stdio.h>
 #include <string.h>
 
 #include "femu_rtdb_json.h"
@@ -101,17 +102,33 @@ static bool body_key_is(const uint8_t *key, size_t key_len, const char *name) {
 }
 
 /* `first_refused_key`: the first key that is not `.priority`, `.value` or `.sv` and is not a valid key. */
-static const femu_rtdb_json_key_at_t *first_refused_key(const femu_rtdb_json_key_at_t *keys, size_t count) {
+femu_rtdb_json_diag_t femu_rtdb_json_key_diag(const femu_rtdb_json_key_at_t *keys, size_t count) {
   for (size_t i = 0U; i < count; i++) {
     const femu_rtdb_json_key_at_t *at = &keys[i];
     bool special = body_key_is(at->key, at->key_len, FEMU_RTDB_PRIORITY_KEY) ||
                    body_key_is(at->key, at->key_len, FEMU_RTDB_VALUE_KEY) ||
                    body_key_is(at->key, at->key_len, FEMU_RTDB_SERVER_VALUE_KEY);
     if (!special && femu_rtdb_validate_key(at->key, at->key_len) != FEMU_RTDB_OK) {
-      return at;
+      return (femu_rtdb_json_diag_t){FEMU_RTDB_DIAG_KEY, at->line, at->column};
     }
   }
-  return NULL;
+  return (femu_rtdb_json_diag_t){FEMU_RTDB_DIAG_NONE, 0U, 0U};
+}
+
+const char *femu_rtdb_json_render_diag(femu_rtdb_json_diag_t diag, char *text) {
+  switch (diag.kind) {
+    case FEMU_RTDB_DIAG_SYNTAX:
+      return "Invalid data; couldn't parse JSON object, array, or value.";
+    case FEMU_RTDB_DIAG_PATCH:
+      return "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?";
+    case FEMU_RTDB_DIAG_KEY:
+      (void)snprintf(text, FEMU_RTDB_JSON_DIAG_BYTES,
+                     "Invalid data; couldn't parse key beginning at %zu:%zu. Key value can't be empty or contain $ # [ ] / or .",
+                     diag.line, diag.column);
+      return text;
+    default:
+      return "";
+  }
 }
 
 femu_rtdb_body_err_t femu_rtdb_body_read(const uint8_t *bytes, size_t len, femu_rtdb_body_method_t method,
@@ -140,12 +157,10 @@ femu_rtdb_body_err_t femu_rtdb_body_read(const uint8_t *bytes, size_t len, femu_
     return FEMU_RTDB_BODY_OK;
   }
   out->replaced_lone_surrogate = read.replaced;
-  const femu_rtdb_json_key_at_t *refused = first_refused_key(read.keys, read.key_count);
-  if (refused != NULL) {
-    out->has_refused_key = true;
-    out->refused_line = refused->line;
-    out->refused_column = refused->column;
-  }
+  femu_rtdb_json_diag_t refused = femu_rtdb_json_key_diag(read.keys, read.key_count);
+  out->has_refused_key = refused.kind == FEMU_RTDB_DIAG_KEY;
+  out->refused_line = refused.line;
+  out->refused_column = refused.column;
   femu_rtdb_json_key_at_t *order =
     (femu_rtdb_json_key_at_t *)femu_arena_calloc(arena, read.key_count + 1U, sizeof(*order));
   if (order == NULL) {

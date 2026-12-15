@@ -1,3 +1,4 @@
+#include "femu_auth_custom_attributes.h"
 #include "femu_logging_emulator.h"
 #include "femu_google_json.h"
 #include <stdarg.h>
@@ -4631,77 +4632,16 @@ static bool auth_admin_create(femu_services_t *svc,
 
 /* --- Management API `customAttributes` (`parse_custom_claims`) --- */
 
-static bool auth_ascii_space(uint8_t c) {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
-}
-
-static bool auth_ascii_name_start(uint8_t c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
-}
-
-/* Production's words for attributes that are no JSON (`malformed_custom_attributes_message`): Gson's diagnostic for
- * the one recorded shape, an unquoted object name followed by a value without its colon (`{not json`), and a
- * bounded generic refusal for everything else. The caller's text is echoed only as that short ASCII name. NULL
- * when out of memory. */
-static const char *auth_malformed_custom_attributes(femu_slice_t a, femu_arena_t *arena) {
-  static const char kGeneric[] = "INVALID_CLAIMS : customAttributes must be a JSON object";
-  size_t at = 0U;
-  if (a.len > 1024U) return kGeneric;
-  while (at < a.len && auth_ascii_space(a.ptr[at])) at++;
-  if (at >= a.len || a.ptr[at] != '{') return kGeneric;
-  at++;
-  while (at < a.len && auth_ascii_space(a.ptr[at])) at++;
-  size_t key_start = at;
-  if (at >= a.len || !auth_ascii_name_start(a.ptr[at])) return kGeneric;
-  at++;
-  while (at < a.len && (auth_ascii_name_start(a.ptr[at]) || (a.ptr[at] >= '0' && a.ptr[at] <= '9'))) at++;
-  size_t key_end = at;
-  if (key_end - key_start > 64U || at >= a.len || !auth_ascii_space(a.ptr[at])) return kGeneric;
-  while (at < a.len && auth_ascii_space(a.ptr[at])) at++;
-  if (at >= a.len || !auth_ascii_name_start(a.ptr[at])) return kGeneric;
-  /* Gson's lenient reader has consumed the first byte of the unexpected value when it reports the delimiter. */
-  size_t line = 1U, line_start = 0U;
-  for (size_t i = 0U; i <= at; i++) {
-    if (a.ptr[i] != '\n') continue;
-    line++;
-    line_start = i + 1U;
-  }
-  char *message = (char *)femu_arena_alloc(arena, 320U);
-  if (message == NULL) return NULL;
-  snprintf(message, 320U,
-           "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line %zu column %zu path $.%.*s\n"
-           "See https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
-           line, at - line_start + 2U, (int)(key_end - key_start), (const char *)a.ptr + key_start);
-  return message;
-}
-
 /* Both management routes parse the same object. The batch limit is reported as a row error. */
 static const char *auth_account_claims(femu_slice_t text, femu_arena_t *arena, bool batch, auth_user_rec_t *user) {
   if (!femu_auth_attributes_parse(batch, text.ptr != NULL, text.len)) return NULL;
   femu_json_val_t *claims = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
   femu_slice_t copy = femu_svc_arena_dup(arena, text);
   if (claims == NULL || copy.ptr == NULL) return "";
-  const femu_json_parse_opts_t input = {FEMU_JSON_DEFAULT_MAX_DEPTH, true};
-  femu_json_err_t parsed = femu_json_parse_ex(copy, arena, input, claims, NULL);
-  if (parsed == FEMU_JSON_ERR_OOM) return "";
-  if (parsed != FEMU_JSON_OK || claims->kind != FEMU_JSON_OBJECT) {
-    /* Rust formats a second parse of the rejected text using serde_json, including unsigned integers and -0. */
-    const femu_json_parse_opts_t diagnostic = {127U, false};
-    femu_json_err_t detail = femu_json_parse_preserve_number_kinds_ex(copy, arena, diagnostic, claims);
-    if (detail == FEMU_JSON_ERR_OOM) return "";
-    if (detail != FEMU_JSON_OK) {
-      const char *message = auth_malformed_custom_attributes(text, arena);
-      return message != NULL ? message : "";
-    }
-    static const char kNotObject[] = "INVALID_CLAIMS : Not a JSON Object: ";
-    femu_slice_t shown;
-    if (femu_json_write(claims, arena, &shown) != FEMU_JSON_OK) return "";
-    char *message = (char *)femu_arena_alloc(arena, sizeof(kNotObject) + shown.len);
-    if (message == NULL) return "";
-    memcpy(message, kNotObject, sizeof(kNotObject) - 1U);
-    memcpy(message + sizeof(kNotObject) - 1U, shown.ptr, shown.len);
-    message[sizeof(kNotObject) - 1U + shown.len] = '\0';
-    return message;
+  femu_auth_attributes_diag_t diag = femu_auth_parse_custom_attributes(copy, arena, claims);
+  if (diag.kind != FEMU_ATTRIBUTES_OBJECT) {
+    const char *message = femu_auth_render_custom_attributes(diag, claims, arena);
+    return message != NULL ? message : "";
   }
   for (size_t i = 0U; i < claims->u.object_val.count; i++) {
     femu_slice_t name = claims->u.object_val.members[i].key;

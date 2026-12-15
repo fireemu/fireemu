@@ -10,6 +10,7 @@
 
 #include "femu_arena.h"
 #include "femu_crypto.h"
+#include "femu_eventarc_ordered.inc"
 
 #define EVENTARC_SERVICE "eventarc.googleapis.com"
 #define PUBLISHING_SERVICE "eventarcpublishing.googleapis.com"
@@ -640,12 +641,27 @@ static void error_invalid_value(femu_ea_strict_outcome_t *out, const char *path,
 
 static void error_wrong_type(femu_ea_strict_outcome_t *out, const char *path, const char *kind,
                              const femu_json_val_t *val) {
-  femu_ea_buf_t b;
-  femu_ea_buf_init(&b, 64U);
-  femu_ea_buf_put_json_val(&b, val);
+  /* Rust converts Ordered to Value before quoting a rejected field. Only the error path needs a sorted tree. */
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 4096U)) {
+    femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
+    return;
+  }
+  femu_slice_t shown;
+  femu_json_val_t sorted;
+  femu_json_err_t status = femu_json_write(val, &arena, &shown);
+  if (status == FEMU_JSON_OK && (val->kind == FEMU_JSON_OBJECT || val->kind == FEMU_JSON_ARRAY)) {
+    status = femu_json_parse_preserve_number_kinds(shown, &arena, &sorted);
+    if (status == FEMU_JSON_OK) status = femu_json_write(&sorted, &arena, &shown);
+  }
+  if (status != FEMU_JSON_OK) {
+    femu_arena_destroy(&arena);
+    femu_ea_strict_failure(500U, "INTERNAL", "failed to render rejected value", out);
+    return;
+  }
   char echoed[MAX_ECHO + 8U];
-  echo_str(b.buf ? b.buf : "", b.len, echoed);
-  femu_ea_buf_free(&b);
+  echo_str((const char *)shown.ptr, shown.len, echoed);
+  femu_arena_destroy(&arena);
   error_invalid_value(out, path, kind, echoed);
 }
 
@@ -764,7 +780,13 @@ static bool parse_one_event(size_t index, const femu_json_val_t *ev, femu_arena_
     invalid_argument_one(err_out, "Invalid JSON payload received.", at);
     return false;
   }
-  const femu_json_val_t *jtype = femu_json_object_get(ev, femu_slice_from_cstr("@type"));
+  const femu_json_val_t *jtype = NULL;
+  for (size_t i = 0; i < ev->u.object_val.count; i++) {
+    if (femu_slice_eq(ev->u.object_val.members[i].key, femu_slice_from_cstr("@type"))) {
+      jtype = ev->u.object_val.members[i].value;
+      break;
+    }
+  }
   if (!jtype || jtype->kind != FEMU_JSON_STRING) {
     error_invalid_value(err_out, at, "Any",
                         "Missing @type for any field in google.cloud.eventarc.publishing.v1.PublishEventsRequest");
@@ -1024,20 +1046,32 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
     return;
   }
   femu_json_val_t doc;
-  femu_json_err_t pst = femu_json_parse_preserve_number_kinds(
+  femu_ea_ordered_diag_t pst = femu_ea_ordered_parse(
       femu_slice_from_bytes(input->body, input->body_len), &arena, &doc);
-  if (pst == FEMU_JSON_ERR_OOM) {
+  if (pst.kind == EA_OOM) {
     femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
     femu_arena_destroy(&arena);
     return;
   }
-  if (pst != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) {
+  if (pst.kind != EA_OK || doc.kind != FEMU_JSON_OBJECT) {
     invalid_argument_one(out, "Invalid JSON payload received.", NULL);
     femu_arena_destroy(&arena);
     return;
   }
 
-  ea_source_event_t *evs = NULL;
+  /* Repeated events arrays concatenate in wire order. Their total count is bounded by the body length. */
+  size_t total = 0;
+  for (size_t i = 0; i < doc.u.object_val.count; i++) {
+    const femu_json_member_t *m = &doc.u.object_val.members[i];
+    if (femu_slice_eq(m->key, femu_slice_from_cstr("events")) && m->value->kind == FEMU_JSON_ARRAY)
+      total += m->value->u.array_val.count;
+  }
+  ea_source_event_t *evs = total ? femu_arena_calloc(&arena, total, sizeof(*evs)) : NULL;
+  if (total && !evs) {
+    femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
+    femu_arena_destroy(&arena);
+    return;
+  }
   size_t ev_count = 0U;
   for (size_t i = 0U; i < doc.u.object_val.count; i++) {
     femu_slice_t k = doc.u.object_val.members[i].key;
@@ -1051,20 +1085,13 @@ static void handle_publish(const femu_ea_strict_input_t *input, const femu_ea_st
         return;
       }
       size_t ac = v->u.array_val.count;
-      ea_source_event_t *arr = ac ? femu_arena_alloc(&arena, ac * sizeof(*arr)) : NULL;
-      if (ac && !arr) {
-        femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
-        femu_arena_destroy(&arena);
-        return;
-      }
       for (size_t j = 0U; j < ac; j++) {
-        if (!parse_one_event(j, &v->u.array_val.items[j], &arena, &arr[j], out)) {
+        if (!parse_one_event(j, &v->u.array_val.items[j], &arena, &evs[ev_count + j], out)) {
           femu_arena_destroy(&arena);
           return;
         }
       }
-      evs = arr;
-      ev_count = ac;
+      ev_count += ac;
     } else {
       error_unknown_name(out, k, NULL);
       femu_arena_destroy(&arena);
@@ -1397,20 +1424,26 @@ static void handle_create_channel(const femu_ea_strict_input_t *input, const fem
     return;
   }
   femu_json_val_t doc;
-  femu_json_err_t pst = femu_json_parse_preserve_number_kinds(
+  femu_ea_ordered_diag_t pst = femu_ea_ordered_parse(
       femu_slice_from_bytes(input->body, input->body_len), &arena, &doc);
-  if (pst == FEMU_JSON_ERR_OOM) {
+  if (pst.kind == EA_OOM) {
     femu_ea_strict_failure(500U, "INTERNAL", "out of memory", out);
     femu_arena_destroy(&arena);
     return;
   }
-  if (pst != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) {
+  if (pst.kind != EA_OK || doc.kind != FEMU_JSON_OBJECT) {
     invalid_argument_one(out, "Invalid JSON payload received.", NULL);
     femu_arena_destroy(&arena);
     return;
   }
-  const femu_json_val_t *jname = femu_json_object_get(&doc, femu_slice_from_cstr("name"));
-  bool has_name = (jname && jname->kind == FEMU_JSON_STRING && jname->u.str_val.len > 0U);
+  bool has_name = false;
+  for (size_t i = 0; i < doc.u.object_val.count; i++) {
+    const femu_json_member_t *m = &doc.u.object_val.members[i];
+    if (femu_slice_eq(m->key, femu_slice_from_cstr("name")) && m->value->kind == FEMU_JSON_STRING && m->value->u.str_val.len > 0U) {
+      has_name = true;
+      break;
+    }
+  }
   femu_arena_destroy(&arena);
   if (!has_name) {
     femu_ea_buf_t b;

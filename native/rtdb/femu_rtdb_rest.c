@@ -24,8 +24,8 @@
 #include "femu_rtdb_update.h"
 
 #define OWNER "owner"
-#define PARSE_ERROR "Invalid data; couldn't parse JSON object, array, or value."
-#define PATCH_ERROR "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"
+#define PARSE_ERROR femu_rtdb_json_render_diag((femu_rtdb_json_diag_t){.kind = FEMU_RTDB_DIAG_SYNTAX}, NULL)
+#define PATCH_ERROR femu_rtdb_json_render_diag((femu_rtdb_json_diag_t){.kind = FEMU_RTDB_DIAG_PATCH}, NULL)
 #define ALLOWED_METHODS "OPTIONS,GET,POST,PUT,DELETE,PATCH"
 #define REMOTE_REFUSAL                                                                                                 \
   "this route answers loopback peers only: network.allowNonLoopbackHosts exposes the emulators, not the control API, " \
@@ -1275,11 +1275,9 @@ static void handle_get(rest_call_t *call, bool has_query, const femu_rtdb_query_
 /* `key_refusal`: the position of the first key a write refuses, or the parse text. */
 static void answer_key_refusal(rest_call_t *call, const femu_rtdb_body_t *body) {
   if (body != NULL && body->has_refused_key) {
-    char text[200];
-    (void)snprintf(text, sizeof(text),
-                   "Invalid data; couldn't parse key beginning at %zu:%zu. Key value can't be empty or contain $ # [ ] / or .",
-                   body->refused_line, body->refused_column);
-    answer_error(call->response, 400U, text);
+    char text[FEMU_RTDB_JSON_DIAG_BYTES];
+    femu_rtdb_json_diag_t diag = {FEMU_RTDB_DIAG_KEY, body->refused_line, body->refused_column};
+    answer_error(call->response, 400U, femu_rtdb_json_render_diag(diag, text));
     return;
   }
   answer_error(call->response, 400U, PARSE_ERROR);

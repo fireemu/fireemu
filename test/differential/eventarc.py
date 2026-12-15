@@ -295,6 +295,14 @@ def run_strict_mode(binary, is_ref, sdk):
             pub_decl = ea_url + f"/v1/projects/{PROJECT}/locations/us-central1/channels/my-chan:publishEvents"
             st, _, _, _, body = req(pub_decl, "POST", json.dumps({"events": []}), headers=auth_good)
             obs["pub_empty"] = (st, normalize_dynamic(body))
+            # Validate fields in wire order. Echo a wrong-typed value as an ordinary JSON tree.
+            for case, raw in [
+                ("pub_echo", '{"events":[{"@type":"type.googleapis.com/io.cloudevents.v1.CloudEvent","id":{"z":1,"a":2,"z":3}}]}'),
+                ("pub_order", '{"z":1,"a":2,"z":3}'),
+                ("pub_repeat", '{"events":[{}],"events":[]}'),
+            ]:
+                st, _, _, _, body = req(pub_decl, "POST", raw, headers=auth_good)
+                obs[case] = (st, normalize_dynamic(body))
             st, _, _, _, body = req(pub_decl, "POST", json.dumps({"events": [{"id": "1"}]}), headers=auth_good)
             obs["pub_missing_type_url"] = (st, normalize_dynamic(body))
             st, _, _, _, body = req(ea_url + f"/v1/projects/{PROJECT}/locations/us-central1/channels/ch-one:publishEvents", "POST", json.dumps({
