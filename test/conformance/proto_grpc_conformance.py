@@ -344,7 +344,7 @@ def rpc(port, method, data):
             else:
                 raise RuntimeError(response)
             if flags & h.END_STREAM:
-                return metadata["grpc-status"], unquote(metadata.get("grpc-message", "")), body.hex()
+                return metadata["grpc-status"], unquote(metadata.get("grpc-message", "")), body.hex(), metadata.get("grpc-message", "")
     finally:
         c.s.close()
 

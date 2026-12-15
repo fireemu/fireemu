@@ -232,6 +232,7 @@ verify_kernel "femu_ps_label" "native/pubsub/femu_ps_label.c" \
   femu_ps_ranges_contain
 
 # 15b. femu_ps_pb_wire.{h,c} + femu_ps_pb_resource.{h,c}: protobuf key split, varint length and writer, length check, int32 narrowing, time split and duration/deadline ranges and byte capacity (9 kernels)
+verify_kernel "femu_pb_diag" "native/codec/femu_pb_diag.c" femu_pb_wire_matches
 verify_kernel "femu_ps_pb_wire" "native/pubsub/femu_ps_pb_wire.c" \
   femu_ps_pb_key_split femu_ps_pb_varint_len femu_ps_pb_varint_put femu_ps_pb_len_fits femu_ps_pb_int32_from_varint rust_byte_capacity
 verify_kernel "femu_ps_pb_resource" "native/pubsub/femu_ps_pb_resource.c" \
@@ -413,5 +414,6 @@ verify_kernel "femu_events_config" "native/io/femu_events_config.h" femu_events_
 verify_kernel "femu_host_guard" "native/io/femu_host_guard.h" femu_host_port_ok femu_host_is_ipv4 femu_host_normalize_name
 verify_kernel "femu_fs_managed_export" "native/services/femu_fs_managed_export.h" femu_leveldb_mask_crc femu_fs_managed_collection_limit_ok femu_fs_managed_parse_gcs femu_fs_managed_output_name_local
 
+verify_kernel "femu_grpc_diag" "native/wire/femu_grpc_diag.c" femu_grpc_end_class femu_grpc_tonic_escape
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

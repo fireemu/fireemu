@@ -320,24 +320,6 @@ def s_rest_window_update_half_closed(c):
     return " / ".join([c.reaction(), c.reaction()])
 
 
-# Where the reference answers differently, and why the server keeps its answer. Any other difference fails.
-KNOWN_DIFFERENCES = {
-    "priority_bad_length": "RFC 9113 6.3 makes a PRIORITY frame of the wrong length a stream error (FRAME_SIZE_ERROR); "
-                           "the reference's h2 crate ends the whole connection with PROTOCOL_ERROR",
-    "goaway_on_stream": "RFC 9113 6.8 makes GOAWAY on a stream a connection error of type PROTOCOL_ERROR; the "
-                        "reference's h2 crate takes it as the client going away and answers GOAWAY NO_ERROR",
-    "headers_on_closed_stream": "RFC 9113 5.1 allows a stream error after minimal processing; the server resets only "
-                                "that stream so other RPCs on the connection go on, where h2 ends the connection",
-    "discarded_block_continuation": "same as headers_on_closed_stream, with the block split across CONTINUATION: the "
-                                    "server keeps the connection and its HPACK table, where h2 ends the connection",
-    "discarded_block_bad_hpack": "RFC 7541 and RFC 9113 4.3 make a block that cannot be decompressed a "
-                                 "COMPRESSION_ERROR; h2 answers PROTOCOL_ERROR because it ends the connection for the "
-                                 "late HEADERS before decoding the block",
-    "skipped_stream_ids": "a late HEADERS on a stream that ran and closed is a stream error here (as in "
-                          "headers_on_closed_stream); h2 makes every id at or below the last one a connection error",
-}
-
-
 SCENARIOS = {
     # name: (function, reactions RFC 9113 allows, section)
     "priority_stream0": (s_priority_stream0, {"GOAWAY PROTOCOL_ERROR"}, "6.3"),
@@ -550,16 +532,26 @@ def main():
     names = [args.only] if args.only else list(SCENARIOS)
     native = run_all(args.native, False, names)
     ref = run_all(args.reference, True, names)
-    failures = 0
+    with open(os.path.join(os.path.dirname(__file__), "h2_known_differences.json"), encoding="utf-8") as f:
+        known = json.load(f)
+    stale = set(known) - set(SCENARIOS)
+    for name in sorted(stale):
+        print(f"stale known difference {name}: no such scenario")
+    failures = len(stale)
     for name in names:
         _, allowed, section = SCENARIOS[name]
         spec_ok = native[name] in allowed
         same = native[name] == ref[name]
-        known = name in KNOWN_DIFFERENCES
-        if same and known:
-            print(f"stale known difference {name}: the reference now answers the same")
-        failures += (not spec_ok) + ((not same) != known)
-        print(f"{'ok ' if spec_ok else 'BAD'} {'same' if same else 'DIFF'} {name:28} RFC 9113 {section:6} "
+        if name in known:
+            pin = known[name]
+            matches = (not same and bool(pin.get("why", "").strip()) and
+                       (native[name], ref[name]) == (pin["native"], pin["reference"]))
+            if not matches:
+                print(f"stale or changed known difference {name}: expected {pin}")
+        else:
+            matches = same
+        failures += (not spec_ok) + (not matches)
+        print(f"{'ok ' if spec_ok and matches else 'BAD'} {'same' if same else 'DIFF'} {name:28} RFC 9113 {section:6} "
               f"native: {native[name]:32} reference: {ref[name]}")
     print(f"{len(names)} scenarios, {failures} failures")
     return 1 if failures else 0

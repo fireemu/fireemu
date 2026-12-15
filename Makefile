@@ -830,3 +830,32 @@ conformance-cel-programs: build/conformance/cel_program_driver
 	python3 test/conformance/compare_cel_programs.py $< tools/diff-oracle/target/release/femu-diff-oracle
 
 conformance: conformance-oracle-sources conformance-cel-programs
+
+.PHONY: conformance-proto-diag
+PROTO_DIAG_PY = uv run --with protobuf==7.37.0 --with hpack==4.2.0 python -B test/conformance/proto_diag.py
+PROTO_DIAG_ROOT = $(or $(FEMU_REFERENCE_REPO),../firebase-emulator)/crates/fireemu-proto-firestore/proto
+build/fs.pb: $(wildcard $(PROTO_DIAG_ROOT)/google/*/*.proto $(PROTO_DIAG_ROOT)/google/firestore/*/*.proto $(PROTO_DIAG_ROOT)/google/firestore/admin/v1/*.proto)
+	@mkdir -p build
+	protoc -I$(PROTO_DIAG_ROOT) --include_imports --descriptor_set_out=$@ google/firestore/v1/firestore.proto google/firestore/admin/v1/firestore_admin.proto
+
+build/proto_schema.inc: build/fs.pb test/conformance/proto_diag.py test/conformance/proto_string_fields.json
+	$(PROTO_DIAG_PY) --schema >$@.tmp && mv $@.tmp $@
+
+build/conformance/proto_diag: build/proto_schema.inc test/conformance/proto_diag_driver.c native/codec/femu_pb_diag.c native/codec/femu_pb_diag.h $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(BASE_SRCS) native/codec/generated/FemuPbWire.c native/pubsub/femu_ps_pb_wire.c native/pubsub/femu_ps_error.c native/pubsub/generated/femu_ps_pb_schema.c native/pubsub/femu_ps_label.c native/pubsub/generated/femu_ps_label_table.c native/pubsub/generated/femu_ps_debug_table.c)
+	@mkdir -p build/conformance
+	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG -Ibuild $(filter %.c %.o,$^) -o $@
+
+conformance-proto-diag: build/conformance/proto_diag
+	pict verification/pict/proto_diag.pict /e:verification/pict/proto_diag.seed.tsv >build/proto_diag.tsv
+	pict-check verification/pict/proto_diag.pict verification/pict/proto_diag.seed.tsv build/proto_diag.tsv
+	cargo build --locked --release --manifest-path tools/diff-oracle/Cargo.toml
+	$(PROTO_DIAG_PY) $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)/release/femu-diff-oracle
+
+.PHONY: conformance-grpc-diag
+build/conformance/grpc_diag_driver: test/conformance/grpc_diag_driver.c native/wire/femu_grpc_diag.c native/wire/femu_grpc_diag.h native/wire/femu_wire.c native/wire/generated/FemuWireSpec.c $(BASE_SRCS)
+	@mkdir -p build/conformance
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
+
+conformance-grpc-diag: build/conformance/grpc_diag_driver
+	cargo build --locked --manifest-path tools/grpc-oracle/Cargo.toml --target-dir build/grpc-oracle
+	python3 -B test/conformance/grpc_diag.py
