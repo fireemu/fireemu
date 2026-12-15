@@ -35,7 +35,10 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SUITE = os.path.join(ROOT, "build/external/hpack-test-case")
 DRIVER = os.path.join(ROOT, "build/conformance/hpack_driver")
-ORACLE = os.path.join(ROOT, "tools/conformance-oracle/target/release/conformance-oracle")
+ORACLE = os.environ.get(
+    "FEMU_CONFORMANCE_ORACLE",
+    os.path.join(ROOT, "build/conformance-oracle/release/conformance-oracle"),
+)
 GO_ORACLE = os.path.join(ROOT, "build/conformance/conformance-oracle-go")
 BASELINE = os.path.join(ROOT, "test/conformance/hpack_known_differences.json")
 CASES = os.path.join(ROOT, "test/conformance/hpack-cases")

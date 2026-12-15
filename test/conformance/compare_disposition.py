@@ -24,7 +24,10 @@ import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DRIVER = os.path.join(ROOT, "build", "conformance", "misc_driver")
-ORACLE = os.path.join(ROOT, "tools", "conformance-oracle", "target", "release", "conformance-oracle")
+ORACLE = os.environ.get(
+    "FEMU_CONFORMANCE_ORACLE",
+    os.path.join(ROOT, "build", "conformance-oracle", "release", "conformance-oracle"),
+)
 KNOWN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "disposition_known_differences.json")
 ATTR_CHAR = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$&+-.^_`|~")
 PCT = re.compile(rb"%[0-9A-F]{2}")

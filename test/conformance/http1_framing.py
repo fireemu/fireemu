@@ -28,7 +28,7 @@ from collections import Counter
 from pathlib import Path
 
 DRIVER = 'build/conformance/http1_framing_driver'
-ORACLE = 'build/http-sig/debug/http-sig-oracle'
+ORACLE = os.environ.get('FEMU_HTTP_SIG_ORACLE', 'build/http-sig/debug/http-sig-oracle')
 KNOWN = Path(__file__).with_name('http_sig_known_differences.json')
 MAX_BODY = 16 * 1024 * 1024  # The driver's body limit.
 SENTINEL = b'GET /__end HTTP/1.1\r\nHost: localhost\r\n\r\n'
@@ -102,6 +102,70 @@ def authority_ok(value):
     if not host_ok(value):
         return False
     return bool(value[:value.find(b']') + 1] if value.startswith(b'[') else value.split(b':', 1)[0])
+
+
+def host_policy_admits(value):
+    """Independent model of the wildcard Host policy (`*`, matching host_guard.rs parse_authority):
+    admits IPv4, bracketed IPv6, or ASCII DNS labels (A-Za-z0-9-_ with optional single trailing dot, <= 253 bytes),
+    each with an optional non-empty ASCII-digit port in 0..65535."""
+    try:
+        raw = value.decode('ascii')
+    except UnicodeDecodeError:
+        return False
+
+    def port_ok(port):
+        return bool(port) and port.isdigit() and int(port) <= 65535
+
+    if raw.startswith('['):
+        end = raw.find(']')
+        if end < 0:
+            return False
+        addr, suffix = raw[1:end], raw[end + 1:]
+        if '%' in addr:  # Rust's Ipv6Addr::from_str has no zone IDs; Python 3.9+ accepts them
+            return False
+        try:
+            ipaddress.IPv6Address(addr)
+        except ValueError:
+            return False
+        return suffix == '' or (suffix.startswith(':') and port_ok(suffix[1:]))
+    if ':' in raw:
+        host, port = raw.split(':', 1)
+        if not port_ok(port):
+            return False
+    else:
+        host = raw
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        pass
+    name = host[:-1] if host.endswith('.') else host
+    if not name or len(name) > 253:
+        return False
+    labels = name.split('.')
+    return all(label and all(c.isascii() and (c.isalnum() or c in '-_') for c in label) for label in labels)
+
+
+def split_quoted_list(value):
+    """Split an RFC 9110 #list on commas outside quoted-strings; return None on malformed quoted-string."""
+    parts = []
+    start = 0
+    i = 0
+    while i < len(value):
+        c = value[i]
+        if c == 0x22:
+            end = quoted_end(value, i)
+            if end is None:
+                return None
+            i = end
+        elif c == 0x2C:
+            parts.append(value[start:i])
+            start = i + 1
+            i += 1
+        else:
+            i += 1
+    parts.append(value[start:])
+    return parts
 
 
 def quoted_end(s, i):
@@ -426,7 +490,10 @@ class Rfc9112:
                 self.may('te-and-cl')
             codings = []
             for value in codings_fields:
-                elements = [e.strip(OWS) for e in value.split(b',')]
+                raw_elements = split_quoted_list(value)
+                if raw_elements is None:
+                    raise Bad('te-syntax')
+                elements = [e.strip(OWS) for e in raw_elements]
                 if any(not e for e in elements):
                     self.rules.append('list-empty-element')
                 codings.extend(e for e in elements if e)
@@ -777,7 +844,9 @@ def named_cases():
         'leading-comma': b', chunked', 'commas': b',,chunked,,', 'gzip-chunked': b'gzip, chunked',
         'chunked-gzip': b'chunked, gzip', 'double': b'chunked, chunked', 'identity': b'identity', 'identity-chunked':
         b'identity, chunked', 'empty': b'', 'comma': b',', 'quoted': b'"chunked"', 'param': b'chunked;q=1',
-        'param-gzip': b'gzip;level=1, chunked', 'bad-param': b'gzip;, chunked', 'space-inside': b'chun ked',
+        'param-gzip': b'gzip;level=1, chunked', 'param-quoted-comma': b'x;a="b,c", chunked',
+        'param-escaped-quote': b'x;a="b\\"c", chunked', 'param-quoted-ctl': b'x;a="b\x01c", chunked',
+        'bad-param': b'gzip;, chunked', 'space-inside': b'chun ked',
         'unknown': b'xyz', 'vertical': b'chunked\x0b', 'nul': b'chunked\x00',
     }.items():
         c['te-' + name] = request(b'Transfer-Encoding: ' + value + b'\r\n', body)
@@ -964,8 +1033,10 @@ BOUNDARY_CHECKS = {'fixed': 121, 'mutant': 1518}
 def rust_status(r):
     """The status fireemu's Rust stack answers a refusal with, or None when hyper refused without answering one (a body
     that failed to decode after the head reached the service)."""
+    if r.get('host_status') is not None:
+        return r['host_status']
     if 'host' in r and not r['host']:
-        return 403  # host_guard.rs answers 403 before any body is read.
+        return 403
     return r.get('status')
 
 
@@ -1055,20 +1126,28 @@ def main(argv):
             if cv == lv == 'accept' and bytes.fromhex(c['body']) != case['llhttp_body']:
                 unexplained.append((case['name'], 'llhttp-body', c['body'], case['llhttp_body']))
 
-    # The Host value boundary: a malformed value gets 400, a well-formed one is accepted or left to the Host policy (403).
-    # The authority of an absolute-form target sits on the same boundary and must not be empty; the space is left out
-    # there, since it would end the request-target.
+    # The Host value boundary: a malformed value gets 400; a well-formed value is either accepted (if the wildcard Host
+    # policy admits it) or refused by the Host policy with 403 (if it is syntactically valid per RFC 9112/3986 but not a
+    # guard-admitted address/DNS name). Absolute-form authorities are checked against the same Host policy.
     host_values = [b''.join(t) for n in range(5) for t in itertools.product(HOST_ALPHABET, repeat=n)]
     authorities = [v for v in host_values if b' ' not in v]
     host_results = batch([DRIVER], [b'GET / HTTP/1.1\r\nHost: ' + v + b'\r\n\r\n' for v in host_values] +
                          [b'GET http://' + v + b'/ HTTP/1.1\r\nHost: localhost\r\n\r\n' for v in authorities])
-    for value, ok, c in zip(host_values + authorities,
-                            [host_ok(v.strip(OWS)) for v in host_values] +
-                            [b'@' not in v and authority_ok(v) for v in authorities], host_results):
-        refused = c['verdict'] == 'refuse' and c.get('status') == 400
-        taken = c['verdict'] == 'accept' or (c['verdict'] == 'host' and c.get('status') == 403)
-        if not (taken if ok else refused):
-            unexplained.append(('host-syntax', value, c))
+    for kind, value, syntax_ok, policy_ok, c in zip(
+        ['host'] * len(host_values) + ['authority'] * len(authorities),
+        host_values + authorities,
+        [host_ok(v.strip(OWS)) for v in host_values] + [b'@' not in v and authority_ok(v) for v in authorities],
+        [host_policy_admits(v.strip(OWS)) for v in host_values] + [host_policy_admits(v) for v in authorities],
+        host_results,
+    ):
+        if not syntax_ok:
+            ok = c['verdict'] == 'refuse' and c.get('status') == 400
+        elif policy_ok:
+            ok = c['verdict'] == 'accept'
+        else:
+            ok = c['verdict'] == 'host' and c.get('status') == 403
+        if not ok:
+            unexplained.append(('host-syntax', kind, value, syntax_ok, policy_ok, c))
     ends = batch([ORACLE, 'http1-batch'], [data + SENTINEL for data in sentinel_runs])
     for data, end in zip(sentinel_runs, ends):
         if end.get('second') != '/__end' or end['verdict'] != 'accept':

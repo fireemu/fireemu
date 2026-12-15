@@ -58,12 +58,17 @@ fn head(parts: &hyper::http::request::Parts, policy: &HostPolicy) -> Value {
         hyper::Version::HTTP_2 => HttpVersion::Http2,
         _ => HttpVersion::Http11,
     };
+    let host_status = match admits(policy, version, hosts) {
+        Ok(()) => None,
+        Err(refusal) => Some(refusal.status_code()),
+    };
     json!({
         "method": parts.method.as_str(),
         "target": parts.uri.to_string(),
         "version": format!("{:?}", parts.version),
         "headers": headers,
-        "host": admits(policy, version, hosts).is_ok(),
+        "host": host_status.is_none(),
+        "host_status": host_status,
         // Until the body ends, the request is still arriving.
         "verdict": "incomplete",
     })

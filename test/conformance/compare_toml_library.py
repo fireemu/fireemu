@@ -5,6 +5,7 @@ from collections import Counter
 import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -125,7 +126,13 @@ def differences(ref, native):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--oracle-only", action="store_true")
-    parser.add_argument("--oracle", default=ROOT / "tools/conformance-oracle/target/release/conformance-oracle")
+    parser.add_argument(
+        "--oracle",
+        default=os.environ.get(
+            "FEMU_CONFORMANCE_ORACLE",
+            str(ROOT / "build/conformance-oracle/release/conformance-oracle"),
+        ),
+    )
     parser.add_argument("--driver", default=ROOT / "build/conformance/toml_library_driver")
     parser.add_argument("--known", type=Path, default=KNOWN)
     parser.add_argument("--report", type=Path, help="Write differences as [oracle, native] pairs")

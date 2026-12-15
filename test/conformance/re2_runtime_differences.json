@@ -1,1 +1,35 @@
-[]
+[
+  {
+    "pattern": "(?:.*a){25}b",
+    "text_repeat": [
+      "a",
+      10000
+    ],
+    "operation": "full",
+    "why": "C does not enforce Rust's 200,000-step runtime budget. Native full match returns false while Rust returns StepBudgetExceeded (200001 > 200000).",
+    "native": "0",
+    "reference": "E:steps:726567756c61722065787072657373696f6e2073746570206275646765742065786365656465643a20323030303031203e20323030303030"
+  },
+  {
+    "pattern": "(?:.*a){25}b",
+    "text_repeat": [
+      "a",
+      10000
+    ],
+    "operation": "rep",
+    "why": "C does not enforce Rust's 200,000-step runtime budget. Native replace_all returns the input unchanged while Rust returns StepBudgetExceeded (200001 > 200000).",
+    "native": "input_hex",
+    "reference": "E:steps:726567756c61722065787072657373696f6e2073746570206275646765742065786365656465643a20323030303031203e20323030303030"
+  },
+  {
+    "pattern": "(?:.*a){25}b",
+    "text_repeat": [
+      "a",
+      10000
+    ],
+    "operation": "split",
+    "why": "C does not enforce Rust's 200,000-step runtime budget. Native split returns one part containing the entire input while Rust returns StepBudgetExceeded (200001 > 200000).",
+    "native": "input_hex",
+    "reference": "E:steps:726567756c61722065787072657373696f6e2073746570206275646765742065786365656465643a20323030303031203e20323030303030"
+  }
+]

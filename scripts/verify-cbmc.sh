@@ -1,6 +1,78 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+
+check_cbmc_registry_parity() {
+  python3 -B - <<'PY'
+import os
+import re
+import sys
+import subprocess
+from pathlib import Path
+
+makefile = Path("Makefile").read_text(encoding="utf-8")
+# Use the same shell registrations and Make recipes as execution, including loop
+# expansion, per-proof flags and command-line Make overrides.
+def inventory(command):
+    return subprocess.check_output(command, text=True).splitlines()
+
+source = Path("verification/cbmc/verify_http1_framing.c")
+proofs = set(re.findall(r"^\s*void\s+(proof_\w+)\s*\(\s*(?:void)?\s*\)\s*\{", source.read_text(), re.M))
+if not proofs:
+    sys.exit("[cbmc-parity] no HTTP/1 proofs found")
+
+harnesses = set()
+aggregate = {}
+for row in inventory(["sh", "scripts/verify-cbmc.sh", "--list-registry"]):
+    src, fn, args = row.split("\t")
+    if fn in harnesses:
+        sys.exit(f"[cbmc-parity] duplicate harness: {fn}")
+    harnesses.add(fn)
+    if src == str(source):
+        aggregate[fn] = args.split()
+
+standalone = {}
+for row in inventory(["make", "-s", "--no-print-directory", "list-http1-framing"]):
+    fn, *args = row.split()
+    if fn in standalone:
+        sys.exit(f"[cbmc-parity] duplicate standalone proof: {fn}")
+    standalone[fn] = args
+
+errors = []
+for fn in sorted(proofs | aggregate.keys() | standalone.keys()):
+    if fn not in proofs or fn not in aggregate or aggregate[fn] != standalone.get(fn):
+        errors.append(f"{fn}: in harness={fn in proofs}, aggregate={aggregate.get(fn)}, standalone={standalone.get(fn)}")
+
+# 2. Every standalone Makefile cbmc --function <fn> must be registered in scripts/verify-cbmc.sh.
+for m in re.finditer(r"--function\s+([A-Za-z_][A-Za-z0-9_]*)", makefile):
+    fn = m.group(1)
+    if fn not in harnesses:
+        errors.append(f"Makefile standalone CBMC function missing from scripts/verify-cbmc.sh: {fn}")
+
+# 3. Validate FEMU_CBMC_ONLY before running or touching cache state.
+only = os.environ.get("FEMU_CBMC_ONLY", "")
+if only:
+    wants = [w for w in only.split(",") if w]
+    if not wants:
+        errors.append(f"FEMU_CBMC_ONLY={only!r} selected 0 harnesses")
+    else:
+        missing_only = [w for w in wants if w not in harnesses]
+        if missing_only:
+            errors.append(f"FEMU_CBMC_ONLY matched no registered harness for: {', '.join(missing_only)}")
+
+if errors:
+    for err in errors:
+        print(f"[cbmc-parity] ERROR: {err}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+initialize_cbmc() {
+check_cbmc_registry_parity
+if [ "${1:-}" = "--check-registry" ]; then
+  exit 0
+fi
+
 . scripts/verify-lib.sh
 
 femu_verify_init cbmc build/cbmc-cache "$@"
@@ -183,6 +255,8 @@ run_cbmc() {
   "$cbmc_bin" $solver_flags $COMMON_FLAGS $INC_FLAGS $extra_cpp $cbmc_args --function "$fn" "$src"
 }
 
+FEMU_CBMC_MATCHED=","
+
 # harness <src> <fn> <heavy 0|1> <追加の-Dフラグ> <CBMC引数>
 harness() {
   src=$1
@@ -193,7 +267,7 @@ harness() {
 
   if [ -n "${FEMU_CBMC_ONLY:-}" ]; then
     case ",$FEMU_CBMC_ONLY," in
-      *",$fn,"*) ;;
+      *",$fn,"*) FEMU_CBMC_MATCHED="${FEMU_CBMC_MATCHED}${fn}," ;;
       *) return 0 ;;
     esac
   fi
@@ -236,6 +310,9 @@ harness() {
 }
 
 FEMU_SUMMARY_RE='^(\*\* [0-9]+ of [0-9]+ failed|(PASS|HIT|FAIL|UNKNOWN) )'
+}
+
+register_harnesses() {
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 
 # 所要時間の長いものから投入する（全体の実時間は最長ハーネスで決まる）。
@@ -748,11 +825,47 @@ harness verification/cbmc/own_event.c proof_eventarc_leaf 0 "-DFEMU_SCALAR_SCANS
 harness verification/cbmc/verify_hosting_date.c proof_hosting_date 0 "-Inative/hosting -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_content_length 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 7"
 harness verification/cbmc/verify_http1_framing.c proof_content_length_limit 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 27"
-harness verification/cbmc/verify_http1_framing.c proof_transfer_codings 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 11"
+harness verification/cbmc/verify_http1_framing.c proof_transfer_codings 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 11 --unwindset http1_quoted_string_end.0:1,http1_parameters_valid.0:2"
+harness verification/cbmc/verify_http1_framing.c proof_transfer_codings_quoted 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
+harness verification/cbmc/verify_http1_framing.c proof_transfer_codings_quoted_comma 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 17"
+harness verification/cbmc/verify_http1_framing.c proof_unsupported_coding 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 2"
+harness verification/cbmc/verify_http1_framing.c proof_transfer_parameters 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_quoted_string 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_chunk_ext 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_absolute_form 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 16"
 # femu-registry-end
+}
+
+if [ "${1:-}" = "--list-registry" ]; then
+  harness() { printf '%s\t%s\t%s\n' "$1" "$2" "$5"; }
+  register_harnesses
+  exit 0
+fi
+initialize_cbmc "$@"
+register_harnesses
+if [ -n "${FEMU_CBMC_ONLY:-}" ]; then
+  old_ifs=$IFS
+  IFS=,
+  missing_only=""
+  for want in $FEMU_CBMC_ONLY; do
+    if [ -z "$want" ]; then
+      continue
+    fi
+    case "$FEMU_CBMC_MATCHED" in
+      *",$want,"*) ;;
+      *) missing_only="${missing_only:+$missing_only, }$want" ;;
+    esac
+  done
+  IFS=$old_ifs
+  if [ -n "$missing_only" ]; then
+    echo "[cbmc] ERROR: FEMU_CBMC_ONLY matched no registered harness for: $missing_only" >&2
+    exit 1
+  fi
+  if [ "$FEMU_JOB_COUNT" -eq 0 ]; then
+    echo "[cbmc] ERROR: FEMU_CBMC_ONLY='$FEMU_CBMC_ONLY' selected 0 harnesses" >&2
+    exit 1
+  fi
+fi
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
 if [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then
   python3 "$cache_helper" record "$CBMC_ENV_ID" "$CBMC_ATTEMPT" "$cbmc_run" ||
