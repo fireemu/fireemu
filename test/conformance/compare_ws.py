@@ -18,6 +18,7 @@ usage: compare_ws.py [--mutants N] [--seed S] [--oracle PATH]
 """
 import argparse
 import base64
+import csv
 import hashlib
 import json
 import os
@@ -189,6 +190,33 @@ def mutants(rng, base, n):
     return out
 
 
+def pict_cases():
+    """Drive the same eight axes as the unit suite through both assemblers."""
+    ops = dict(cont=CONT, text=TEXT, binary=BINARY, op3=3, close=CLOSE, ping=PING, pong=PONG, opB=11)
+    with open(os.path.join(ROOT, "verification/pict/ws-frames.tsv"), newline="") as table:
+        for i, row in enumerate(csv.DictReader(table, delimiter="\t")):
+            stream = b""
+            if row["Fragment"] != "idle":
+                stream += frame(ops[row["Fragment"].removeprefix("open_")], b"abc", fin=False)
+            if row["Interleave"] != "none":
+                stream += frame(ops[row["Interleave"].removesuffix("_before")], b"x")
+            op = ops[row["Opcode"]]
+            masked = row["Mask"] == "masked"
+            fin = row["Fin"] == "fin"
+            rsv = 4 if row["Rsv"] == "rsv1" else 0
+            if row["LenEnc"] == "l64msb":
+                header = frame(op, fin=fin, rsv=rsv, masked=masked, length_form=127)
+                stream += header[:2] + ((1 << 63) + 1).to_bytes(8, "big") + header[10:]
+            else:
+                payload = bytearray(b"a" * int(row["LenEnc"][1:]))
+                if op == CLOSE and len(payload) >= 2:
+                    payload[:2] = b"\x03\xe8"
+                if row["Utf8"] == "invalid":
+                    payload[-1] = 255
+                stream += frame(op, payload, fin=fin, rsv=rsv, masked=masked)
+            yield f"PICT {i}", LIMIT, stream, None, None
+
+
 def run_both(all_cases, tmp):
     paths = []
     for i, (_, limit, stream, _, _) in enumerate(all_cases):
@@ -201,7 +229,14 @@ def run_both(all_cases, tmp):
                                                     check=True).stdout.splitlines()]
     ref = [json.loads(l) for l in subprocess.run([ORACLE, "ws"], input=listing, capture_output=True, text=True,
                                                  check=True).stdout.splitlines()]
-    return [(n["events"], n["end"]) for n in native], [(r["value"]["events"], r["value"]["end"]) for r in ref]
+    if [n["file"] for n in native] != paths or [r["file"] for r in ref] != paths:
+        raise SystemExit("missing, extra or reordered WebSocket results")
+
+    def observe(row):
+        trace = row["trace"]
+        return [item for item in trace if isinstance(item, str)], row["end"], trace
+
+    return [observe(n) for n in native], [observe(r["value"]) for r in ref]
 
 
 def main():
@@ -214,14 +249,23 @@ def main():
     ORACLE = args.oracle or ORACLE
     rng = random.Random(args.seed)
     base = cases()
-    all_cases = base + mutants(rng, base, args.mutants)
+    pict = list(pict_cases())
+    if len(pict) != 60:
+        raise SystemExit(f"expected 60 WebSocket PICT rows, got {len(pict)}")
+    all_cases = base + mutants(rng, base, args.mutants) + pict
     with tempfile.TemporaryDirectory(prefix="ws-conf-") as tmp:
         native, ref = run_both(all_cases, tmp)
     failures = 0
     for (name, _, _, events, end), got, want in zip(all_cases, native, ref):
-        if events is not None and got != (events, end):
+        if events is not None and got[:2] != (events, end):
             failures += 1
             print(f"FAIL RFC 6455 {name}: expected {events} {end}, got {got[0]} {got[1]}"[:400])
+        if name == "5 binary while a text is open" and got[2] != [
+            {"offset": 0, "opcode": TEXT, "open": None},
+            {"offset": 7, "opcode": BINARY, "open": [TEXT, 1]},
+        ]:
+            failures += 1
+            print(f"FAIL frame position and fragment state {name}: {got[2]}")
         if got != want:
             failures += 1
             print(f"FAIL reference {name}: server {got} / reference {want}"[:400])
@@ -241,12 +285,14 @@ def main():
     want = [expected(k) for k in keys]
     if want[0] != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=":
         raise SystemExit("the RFC 6455 example key is computed wrongly by the test itself")
+    if len(got) != len(keys):
+        raise SystemExit("missing or extra handshake results")
     bad_keys = [(k, g, w) for k, g, w in zip(keys, got, want) if g != w]
     for k, g, w in bad_keys[:5]:
         print(f"FAIL accept key {k!r}: server {g} / expected {w}")
     failures += len(bad_keys)
     print(f"websocket: {len(base)} RFC 6455 cases (Autobahn sections 1-7, 9), {args.mutants} mutants, "
-          f"{len(keys)} handshake keys; {failures} failures")
+          f"{len(pict)} PICT traces, {len(keys)} handshake keys; {failures} failures")
     return 1 if failures else 0
 
 

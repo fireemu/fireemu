@@ -814,3 +814,19 @@ check-toml-values:
 	pict verification/pict/toml-values.pict /e:verification/pict/toml-values.seed.tsv > build/conformance/toml-values.tsv
 	pict-check verification/pict/toml-values.pict verification/pict/toml-values.seed.tsv build/conformance/toml-values.tsv
 	diff -u verification/pict/toml-values.tsv build/conformance/toml-values.tsv
+
+.PHONY: conformance-cel-programs conformance-oracle-sources
+conformance-oracle-sources:
+	python3 -B test/conformance/check_oracle_sources.py
+
+build/conformance/cel_program_driver: test/conformance/cel_program_driver.c $(filter-out $(OBJ_ROOT)/cli/tools/%,$(CLI_OBJS))
+	mkdir -p build/conformance
+	$(CC) $(CFLAGS) $(CPPFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+conformance-cel-programs: build/conformance/cel_program_driver
+	cd test/external/cel-spec && shasum -a 256 -c SHA256SUMS && python3 extract.py | cmp - selected.json
+	cd verification/pict && pict-check rules_layers.pict rules_layers.seed.tsv rules_layers.tsv
+	cargo build --release --manifest-path tools/diff-oracle/Cargo.toml
+	python3 test/conformance/compare_cel_programs.py $< tools/diff-oracle/target/release/femu-diff-oracle
+
+conformance: conformance-oracle-sources conformance-cel-programs

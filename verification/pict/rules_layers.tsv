@@ -1,0 +1,10 @@
+Profile	Method	Pattern
+emulator	matches	valid
+emulator	matches	group
+strict	split	class
+strict	replace	group
+emulator	split	valid
+emulator	replace	class
+emulator	split	group
+strict	replace	valid
+strict	matches	class

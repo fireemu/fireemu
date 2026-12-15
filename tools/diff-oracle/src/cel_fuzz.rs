@@ -207,9 +207,14 @@ fn eval_ref(expr: &str, ctx: &RequestContext, lone: LoneSurrogates) -> (Verdict,
     src.push_str(expr);
     src.push_str(RULESET_SUFFIX);
 
-    let loaded = match LoadedRules::from_source(&src) {
+    eval_program(&src, ctx, lone).map(|(v, value, _)| (v, value)).unwrap_or((Verdict::CompileErr, None))
+}
+
+fn eval_program(src: &str, ctx: &RequestContext, lone: LoneSurrogates)
+    -> Result<(Verdict, Option<ExprValue>, fireemu_core_rules::eval::EvaluationReport), fireemu_core_rules::parse::ParseError> {
+    let loaded = match LoadedRules::from_source(src) {
         Ok(l) => l.with_lone_surrogates(lone),
-        Err(_) => return (Verdict::CompileErr, None),
+        Err(e) => return Err(e),
     };
     let rs = loaded.ruleset.as_ref().expect("compiled ruleset");
     let (report, coverage) = evaluate_request_traced(rs, ctx, None);
@@ -245,7 +250,7 @@ fn eval_ref(expr: &str, ctx: &RequestContext, lone: LoneSurrogates) -> (Verdict,
         Decision::Deny(DenyReason::Unsupported(_)) => Verdict::SoftErr,
     };
 
-    (verdict, top_val)
+    Ok((verdict, top_val, report))
 }
 
 fn format_cel_string_literal(s: &str) -> String {
@@ -2014,5 +2019,37 @@ pub fn run_diff_cel_fuzz(c_cli_arg: &str, extra_args: &[String]) {
 
     if total_failures > 0 {
         std::process::exit(1);
+    }
+}
+
+/// Each JSON line carries a complete source file and a profile.
+pub fn run_programs() {
+    let mut ctx = build_request_context();
+    ctx.resource = None;
+    ctx.auth = None;
+    ctx.time_unix_nanos = 0;
+    for row in std::io::stdin().lock().lines() {
+        let (source, strict): (String, bool) = serde_json::from_str(&row.unwrap()).unwrap();
+        let lone = if strict { LoneSurrogates::Production } else { LoneSurrogates::Official };
+        let result = match eval_program(&source, &ctx, lone) {
+            Ok((v, _, r)) => serde_json::json!(["evaluation", v.as_str(), r.expressions_evaluated,
+                r.max_call_depth, r.absent_resource_used]),
+            Err(e) => {
+                // Validation is private. Parse independently, then identify the two
+                // call-graph diagnostics promoted from lint by LoadedRules.
+                let stage = if fireemu_core_rules::parse::parse_ruleset(&source).is_err() {
+                    "syntax"
+                } else if e.message == "Recursive call is not allowed."
+                    || e.message.starts_with("Maximum allowed call depth of ")
+                    || e.message.starts_with("RULES-") {
+                    "lint"
+                } else {
+                    "static"
+                };
+                serde_json::json!([stage, e.line, e.column, e.offset, e.message, e.to_string(),
+                    format!("Error compiling rules:\nL{}:{} {}", e.line, e.column, e.message)])
+            }
+        };
+        println!("{result}");
     }
 }

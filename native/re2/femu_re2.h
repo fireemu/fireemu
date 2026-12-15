@@ -152,6 +152,14 @@ static inline void femu_re2_bitset256_set(_array uint64_t *words, uint8_t b)
   words[idx] = words[idx] | (1ULL << bit);
 }
 
+/* Check before appending a digit to a 64-bit repeat count (Rust usize on the reference host). */
+static inline bool femu_re2_digit_fits(uint64_t value, uint64_t digit)
+  _requires(digit <= 9U)
+  _ensures(return == (value < 1844674407370955161ULL || (value == 1844674407370955161ULL && digit <= 5U)))
+{
+  return value < 1844674407370955161ULL || (value == 1844674407370955161ULL && digit <= 5U);
+}
+
 static inline bool femu_re2_repeat_bounds_valid(uint32_t min_rep, uint32_t max_rep, bool has_max)
   _ensures(return == (min_rep <= 1000U && (!has_max || (max_rep >= min_rep && max_rep <= 1000U))))
 {
@@ -182,6 +190,20 @@ femu_re2_err_t femu_re2_compile_into(femu_slice_t pattern,
                                      femu_re2_class_t *class_buf,
                                      uint32_t class_cap,
                                      femu_re2_prog_t *out_prog);
+
+/* The cause is prefix + argument[0..length] + suffix. The argument may contain NUL.
+ * Use FEMU_RE2_DISPLAY_PREFIX before the cause for RegexError::fmt. */
+#define FEMU_RE2_DISPLAY_PREFIX "invalid regular expression: "
+typedef struct {
+  const char *category;
+  const char *prefix;
+  const char *suffix;
+  uint8_t argument[FEMU_RE2_MAX_PATTERN_BYTES];
+  uint32_t length;
+} femu_re2_diagnostic_t;
+
+femu_re2_err_t femu_re2_compile_diagnostic(femu_slice_t pattern, bool allow_wtf8,
+                                            femu_re2_prog_t *out_prog, femu_re2_diagnostic_t *detail);
 
 /* Heap-backed compile / destroy */
 femu_re2_err_t femu_re2_compile(femu_slice_t pattern, femu_re2_prog_t *out_prog);

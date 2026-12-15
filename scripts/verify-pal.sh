@@ -118,7 +118,7 @@ verify_kernel "femu_http_drain" "native/io/femu_server.c" \
   femu_http_drain_take femu_defer_control_request
 
 verify_kernel "femu_wc_listen_policy" "native/services/femu_fs_webchannel.c" femu_wc_backchannel_cursor
-verify_kernel "femu_cel_diagnostic" "native/cel/femu_cel.h" femu_cel_primary_is_semicolon
+verify_kernel "femu_cel_diagnostic" "native/cel/femu_cel.h" femu_cel_primary_is_semicolon femu_cel_function_start
 verify_kernel "femu_fs_rest_json_syntax" "native/services/femu_fs_rest_json_syntax.h" \
   femu_fs_json_bare_letter femu_fs_json_digit femu_fs_json_frontend_ws femu_fs_json_missing_first_colon femu_fs_json_caret_start femu_fs_json_caret_end femu_fs_json_invalid_utf8_prefix
 verify_kernel "femu_fs_rest_transaction" "native/services/femu_services.c" femu_fs_rest_selectors_conflict
@@ -173,9 +173,9 @@ verify_kernel "femu_grpc_read_nanos" "native/wire/femu_wire.c" femu_grpc_read_na
 
 verify_kernel "femu_config_release_number" "native/io/femu_config.c" femu_config_release_number femu_config_zone_input femu_config_scheduler_refusal
 
-# 10. femu_re2.{h,c} (5 kernels)
+# 10. femu_re2.{h,c} (6 kernels)
 verify_kernel "femu_re2" "native/re2/femu_re2.c" \
-  femu_re2_bitset256_test femu_re2_bitset256_set femu_re2_repeat_bounds_valid femu_re2_can_emit_states femu_re2_bitset256_invert
+  femu_re2_bitset256_test femu_re2_bitset256_set femu_re2_repeat_bounds_valid femu_re2_can_emit_states femu_re2_bitset256_invert femu_re2_digit_fits
 
 # 11. femu_cel.{h,c} (7 kernels)
 verify_kernel "femu_cel" "native/cel/femu_cel.c" \

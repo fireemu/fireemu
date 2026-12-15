@@ -1,6 +1,6 @@
 /* Conformance driver for the Rules regex engine (native/re2/femu_re2.c). Reads lines `P <hex pattern>` and
- * `T <hex text>` (a pattern applies to the texts after it) and prints, in the format of tools/conformance-oracle's
- * `regex` mode, `compile ok` or `compile error` for a pattern and `full=<0|1|E> rep=<hex|E> split=<hex,...|E>` for a
+ * `W <hex WTF-8 pattern>` and `T <hex text>` (a pattern applies to the texts after it) and prints, in the format of tools/conformance-oracle's
+ * `regex` mode, `compile ok` or `compile error` with a category and hex cause and display and `full=<0|1|E> rep=<hex|E> split=<hex,...|E>` for a
  * text: the full match, femu_re2_replace_all with the replacement "\x01$0\x02", and the parts of femu_re2_split. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +22,12 @@ static size_t unhex(const char *s, uint8_t *out) {
 
 static void put_hex(const uint8_t *p, size_t n) {
   for (size_t i = 0; i < n; i++) printf("%02x", p[i]);
+}
+
+static void put_cause(const femu_re2_diagnostic_t *detail) {
+  put_hex((const uint8_t *)detail->prefix, strlen(detail->prefix));
+  put_hex(detail->argument, detail->length);
+  put_hex((const uint8_t *)detail->suffix, strlen(detail->suffix));
 }
 
 int main(void) {
@@ -71,11 +77,21 @@ int main(void) {
       femu_re2_destroy(&cls);
       continue;
     }
-    if (line[0] == 'P') {
+    if (line[0] == 'P' || line[0] == 'W') {
       if (state == 1) femu_re2_destroy(&prog);
       memset(&prog, 0, sizeof(prog));
-      state = femu_re2_compile(femu_slice_from_bytes(buf, n), &prog) == FEMU_RE2_OK ? 1 : 2;
-      printf(state == 1 ? "compile ok\n" : "compile error\n");
+      femu_re2_diagnostic_t detail;
+      state = femu_re2_compile_diagnostic(femu_slice_from_bytes(buf, n), line[0] == 'W', &prog, &detail) == FEMU_RE2_OK ? 1 : 2;
+      if (state == 1) {
+        printf("compile ok\n");
+      } else {
+        printf("compile error %s message=", detail.category);
+        put_cause(&detail);
+        printf(" display=");
+        put_hex((const uint8_t *)FEMU_RE2_DISPLAY_PREFIX, sizeof(FEMU_RE2_DISPLAY_PREFIX) - 1U);
+        put_cause(&detail);
+        printf("\n");
+      }
       continue;
     }
     if (state != 1) {
@@ -85,20 +101,21 @@ int main(void) {
     femu_slice_t text = femu_slice_from_bytes(buf, n);
     bool matched = false;
     femu_re2_err_t e = femu_re2_is_full_match(&prog, text, &matched);
-    printf("full=%s", e != FEMU_RE2_OK ? "E" : matched ? "1" : "0");
+    if (e != FEMU_RE2_OK) printf("full=E:native:%d", (int)e);
+    else printf("full=%d", matched ? 1 : 0);
     femu_arena_reset_state(&arena);
     femu_slice_t rep;
     static const uint8_t repl[] = {0x01, '$', '0', 0x02};
     e = femu_re2_replace_all(&prog, text, femu_slice_from_bytes(repl, sizeof(repl)), &arena, &rep);
     printf(" rep=");
-    if (e != FEMU_RE2_OK) printf("E");
+    if (e != FEMU_RE2_OK) printf("E:native:%d", (int)e);
     else put_hex(rep.ptr, rep.len);
     femu_slice_t *parts = NULL;
     size_t count = 0;
     e = femu_re2_split(&prog, text, &arena, &parts, &count);
     printf(" split=");
     if (e != FEMU_RE2_OK) {
-      printf("E");
+      printf("E:native:%d", (int)e);
     } else {
       for (size_t i = 0; i < count; i++) {
         if (i > 0) printf(",");

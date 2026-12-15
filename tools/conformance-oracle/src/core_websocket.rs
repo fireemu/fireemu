@@ -301,3 +301,10 @@ fn close_message(payload: &[u8]) -> Result<Message, ProtocolError> {
         }
     }
 }
+// Oracle-only observation.
+// Keep the extracted code above byte-identical. Inspect state before push because errors invalidate it.
+impl Assembler {
+    pub(super) fn fragment_state(&self) -> Option<(u8, usize)> {
+        self.open.as_ref().map(|(opcode, payload)| (opcode.bits(), payload.len()))
+    }
+}
