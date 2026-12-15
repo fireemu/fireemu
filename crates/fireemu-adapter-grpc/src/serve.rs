@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::{Bytes, BytesMut};
 use fireemu_adapter_support::connection::{DrainBounds, GracefulClose};
+use fireemu_proto_firestore::google::firestore::v1 as pb;
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Body, Frame, Incoming};
@@ -448,6 +449,92 @@ fn body_rejection_response(rejection: BodyRejection) -> RestResponse {
     }
 }
 
+struct RestRollback {
+    local: Arc<crate::local::LocalBackend>,
+    request: pb::RollbackRequest,
+}
+
+impl RestRollback {
+    fn from_response(
+        state: &RestState,
+        request: &RestRequest,
+        response: &RestResponse,
+    ) -> Option<Self> {
+        if request.method != "POST" || response.status != 200 {
+            return None;
+        }
+        let (resource, action) = request.path.rsplit_once(':')?;
+        let announcement = match action {
+            "beginTransaction" => &response.body,
+            "batchGet" if !request.body["newTransaction"].is_null() => response.body.get(0)?,
+            _ => return None,
+        };
+        let token = announcement.get("transaction")?.as_str()?;
+        let resource = crate::rest::decode_path(resource).ok()?;
+        let database = resource.strip_prefix("/v1/")?.strip_suffix("/documents")?;
+        Some(Self {
+            local: state.local.clone(),
+            request: pb::RollbackRequest {
+                database: database.to_owned(),
+                transaction: crate::rest::json::base64_decode_field("transaction", token).ok()?,
+                ..Default::default()
+            },
+        })
+    }
+}
+
+impl Drop for RestRollback {
+    fn drop(&mut self) {
+        if !self.request.transaction.is_empty() {
+            let _ = self.local.rollback(&self.request);
+        }
+    }
+}
+
+// Like gRPC's DeferredRollback, keep the database lock off the runtime worker.
+// Even if the runtime discards the queued closure, its captured guard still runs.
+struct RestHandoff(Option<RestRollback>);
+
+impl Drop for RestHandoff {
+    fn drop(&mut self) {
+        if let Some(rollback) = self.0.take() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn_blocking(move || drop(rollback))),
+                Err(_) => drop(rollback),
+            }
+        }
+    }
+}
+
+async fn rest_attempt(
+    state: Arc<RestState>,
+    request: Arc<RestEnvelope>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    wait_lease: Option<&crate::local::CommitWaitLease>,
+) -> std::io::Result<(RoutedResponse<Vec<pb::RunQueryResponse>>, bool)> {
+    let owner = wait_lease.map(|lease| lease.owner().clone());
+    let (result, mut handoff) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let result = crate::local::LocalBackend::with_commit_wait_owner(owner.as_ref(), || {
+            crate::local::LocalBackend::without_waiting(|| state.handle_routed(&request.request))
+        });
+        let rollback = match &result.0 {
+            RoutedResponse::Response(response) => {
+                RestRollback::from_response(&state, &request.request, response)
+            }
+            RoutedResponse::RunQuery(_) => None,
+        };
+        (result, RestHandoff(rollback))
+    })
+    .await
+    .map_err(|error| std::io::Error::other(format!("Firestore REST task failed: {error}")))?;
+    // No further await separates a successful transaction response from the HTTP caller.
+    if let Some(mut rollback) = handoff.0.take() {
+        rollback.request.transaction.clear();
+    }
+    Ok(result)
+}
+
 #[allow(clippy::too_many_lines, clippy::result_large_err)]
 async fn rest_call(
     state: Arc<RestState>,
@@ -558,18 +645,13 @@ async fn rest_call(
     let response = loop {
         let attempt_permit = permit;
         let seen = state.local.release_count();
-        let (attempt_state, attempt_request) = (Arc::clone(&state), Arc::clone(&request));
-        let owner = wait_lease.as_ref().map(|lease| lease.owner().clone());
-        let (response, contended) = tokio::task::spawn_blocking(move || {
-            let _permit = attempt_permit;
-            crate::local::LocalBackend::with_commit_wait_owner(owner.as_ref(), || {
-                crate::local::LocalBackend::without_waiting(|| {
-                    attempt_state.handle_routed(&attempt_request.request)
-                })
-            })
-        })
-        .await
-        .map_err(|error| std::io::Error::other(format!("Firestore REST task failed: {error}")))?;
+        let (response, contended) = rest_attempt(
+            Arc::clone(&state),
+            Arc::clone(&request),
+            attempt_permit,
+            wait_lease.as_ref(),
+        )
+        .await?;
         if !contended || deadline.expired() {
             break response;
         }
@@ -2204,7 +2286,7 @@ mod tests {
         assert!(try_admit_rest_work(&limiter).is_some());
     }
 
-    fn envelope_with_permit(permit: tokio::sync::OwnedSemaphorePermit) -> RestEnvelope {
+    pub(super) fn envelope_with_permit(permit: tokio::sync::OwnedSemaphorePermit) -> RestEnvelope {
         RestEnvelope {
             request: crate::rest::RestRequest {
                 method: "GET".to_owned(),
@@ -2305,6 +2387,98 @@ mod document_not_found_layout_tests {
             control_token: None,
             app_check: None,
         })
+    }
+
+    #[tokio::test]
+    async fn rest_transaction_handoff_rolls_back_only_cancelled_attempts() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        let root = "projects/demo-app/databases/(default)/documents";
+        for action in ["beginTransaction", "batchGet"] {
+            for cancel in [true, false] {
+                let state = state(false, false);
+                let db = state
+                    .local
+                    .database_handle(&crate::decode::parse_parent(root).unwrap())
+                    .unwrap();
+                let limiter = Arc::new(tokio::sync::Semaphore::new(2));
+                let mut envelope =
+                    tests::envelope_with_permit(try_admit_rest_work(&limiter).unwrap());
+                envelope.request.method = "POST".into();
+                envelope.request.path = format!("/v1/{root}:{action}");
+                if action == "batchGet" {
+                    envelope.request.body = serde_json::json!({
+                        "documents": [format!("{root}/cases/missing")],
+                        "newTransaction": {"readWrite": {}}
+                    });
+                }
+                let mut attempt = Box::pin(rest_attempt(
+                    state.clone(),
+                    Arc::new(envelope),
+                    try_admit_rest_work(&limiter).unwrap(),
+                    None,
+                ));
+                if cancel {
+                    // Keep the worker from minting the token until its waiter is gone.
+                    db.with(|_| {
+                        assert!(attempt
+                            .as_mut()
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                            .is_pending());
+                        drop(attempt);
+                        Ok(())
+                    })
+                    .unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let stats = db
+                                .with(|db| Ok(db.transaction_bookkeeping_stats()))
+                                .unwrap();
+                            if stats.finished == 1 {
+                                assert_eq!(stats.active, 0);
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{action} leaked a transaction"));
+                } else {
+                    let (RoutedResponse::Response(response), false) = attempt.await.unwrap() else {
+                        panic!("{action} failed")
+                    };
+                    assert_eq!(response.status, 200);
+                    // Wait for any accidental deferred rollback before using the token.
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while Arc::strong_count(&state.local) != 1 {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    let announcement = if action == "batchGet" {
+                        &response.body[0]
+                    } else {
+                        &response.body
+                    };
+                    let token = crate::rest::json::base64_decode_field(
+                        "transaction",
+                        announcement["transaction"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    state
+                        .local
+                        .rollback(&pb::RollbackRequest {
+                            database: "projects/demo-app/databases/(default)".into(),
+                            transaction: token,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                }
+            }
+        }
     }
 
     async fn wire(state: Arc<RestState>, method: &str, path: &str) -> (String, Vec<u8>) {
