@@ -879,7 +879,7 @@ test("worker:recycle with requestId targets only the worker that actually served
 async function crashingWorkers(options, source) {
   const stdin = new PassThrough();
   const servers = [];
-  let hello, reportExit, exited, dead;
+  let hello, reportExit, exited, killed;
   const said = new Promise(resolve => { hello = resolve; });
   const gone = new Promise(resolve => { exited = resolve; });
   const manifest = { codebase: "default", functions: [{ name: "alpha", generation: 2, trigger: { type: "http" } }] };
@@ -891,7 +891,7 @@ async function crashingWorkers(options, source) {
       if (req.url.endsWith("?drop")) return req.socket.destroy();
       if (req.url.endsWith("?partial")) res.write("half");
       else if (!req.url.endsWith("?crash")) return res.end("ok");
-      dead = child;
+      killed = new Promise(resolve => { child.kill = () => { resolve(); return true; }; });
       reportExit = () => child.emit("exit", 33, null);
       server.close();
       setTimeout(() => server.closeAllConnections(), req.url.endsWith("?partial") ? 30 : 0);
@@ -912,7 +912,7 @@ async function crashingWorkers(options, source) {
   const { httpPort } = await said;
   await ready;
   return {
-    gone, exit: () => reportExit(), killed: () => dead.killed,
+    gone, exit: () => reportExit(), killed: () => killed,
     get: query => new Promise(resolve => {
       const req = request({ host: "127.0.0.1", port: httpPort, path: "/p/us-central1/alpha" + query, agent: false },
         res => { res.resume(); res.on("end", () => resolve(res.statusCode)); res.on("error", () => resolve("cut")); });
@@ -940,8 +940,14 @@ test("a caller is told of a crash only when the dead worker can no longer be cho
       assert.equal(await fixture.get(""), 200);
     }
     // One that closes its port but never ends is killed, and only its exit releases the caller.
-    assert.equal(await fixture.get("?crash"), 502);
-    assert.equal(fixture.killed(), true);
+    let released = false;
+    const stuck = fixture.get("?crash").then(status => { released = true; return status; });
+    await new Promise(r => setTimeout(r, 100)); // the request has reached the worker
+    await fixture.killed();
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(released, false);
+    fixture.exit();
+    assert.equal(await stuck, 502);
     assert.equal(await fixture.get(""), 200);
     // A worker that only drops the connection stays alive, and its caller is answered without an exit.
     const started = Date.now();

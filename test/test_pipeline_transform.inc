@@ -269,6 +269,8 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":\"NaN\"},{\"doubleValue\":1}]}}", "Vectors cannot contain NaN values."},
     {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"fieldReferenceValue\":\"v\"}", "Value type is not supported: FIELD_REFERENCE_VALUE"},
     {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"functionValue\":{\"name\":\"rand\",\"args\":[]}}]}}", "Value type is not supported: FUNCTION_VALUE"},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1},{\"fieldReferenceValue\":\"v\"},{\"functionValue\":{\"name\":\"rand\",\"args\":[]}}]}}", "Value type is not supported: FIELD_REFERENCE_VALUE"},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"functionValue\":{\"name\":\"rand\",\"args\":[]}},\"z\":{\"fieldReferenceValue\":\"v\"}", "Value type is not supported: FUNCTION_VALUE"},
     {"\"__type__\":{\"integer_value\":\"1\"}", "Field __type__ must be a string; founds LONG."},
     {"\"__type__\":{\"geoPointValue\":{}}", "Field __type__ must be a string; founds GEO_POINT."},
     {"\"__type__\":{\"map_value\":{}}", "Field __type__ must be a string; founds MAP."},
@@ -334,6 +336,18 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
       if (code != 200U) fprintf(stderr, "reference %zu stage %d: %u %.*s\n", i, stage, code, (int)body.len, (const char *)body.ptr);
       CHECK(code == 200U && fsc_has(body, stage == 1 ? "\"v\":" : "\"x\":"));
     }
+  }
+  /* A later argument is judged like the first, and a stage's name must be a string. */
+  static const struct { const char *stage, *refusal; } arguments[] = {
+    {"{\"name\":\"where\",\"args\":[{\"functionValue\":{\"name\":\"equal\",\"args\":[{\"doubleValue\":1},{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{}}}}}]}}]}", "Cannot have a zero length vector."},
+    {"{\"name\":5,\"args\":[{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"x\"}}}}]}", "Payload isn't valid for request."},
+  };
+  for (size_t i = 0; i < sizeof(arguments) / sizeof(*arguments); ++i) {
+    char body_text[768];
+    snprintf(body_text, sizeof(body_text), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/near\"}]},%s]}}}", arguments[i].stage);
+    uint16_t code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", body_text, &body);
+    if (code != 400U || !fsc_has(body, arguments[i].refusal)) fprintf(stderr, "argument %zu: %u %.*s\n", i, code, (int)body.len, (const char *)body.ptr);
+    CHECK(code == 400U && fsc_has(body, arguments[i].refusal));
   }
   /* Only a stage reserves the tag's name among its outputs; a function of that name is judged as a function. */
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner",
