@@ -577,6 +577,7 @@ femu_json_err_t femu_json_finalize_object(femu_json_obj_node_t *head,
   size_t idx = 0U;
   for (femu_json_obj_node_t *n = head; n != NULL; n = n->next) {
     sorted[idx].key = n->key;
+    n->repeated = false;
     sorted[idx].node = n;
     sorted[idx].seq_order = n->seq_order;
     idx += 1U;
@@ -600,6 +601,7 @@ femu_json_err_t femu_json_finalize_object(femu_json_obj_node_t *head,
   for (size_t i = 0U; i < raw_count; i++) {
     if (i + 1U < raw_count && femu_slice_eq(sorted[i].key, sorted[i + 1U].key)) {
       /* Keep the first position of a repeated key and the last value. */
+      sorted[i + 1U].node->repeated = true;
       sorted[i + 1U].node->seq_order = sorted[i].node->seq_order;
       continue;
     }

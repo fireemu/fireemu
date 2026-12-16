@@ -1740,6 +1740,18 @@ static const char *fs_writes_value_problem(const femu_json_val_t *writes, femu_a
 /* The dispatcher clears this request-arena diagnostic before each request, including each bidi message. */
 static _Thread_local const char *s_fs_map_detail;
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static _Thread_local unsigned fs_fail_site;
+void femu_test_fail_pipeline_allocation(unsigned site) { fs_fail_site = site; }
+static bool fs_fail_allocation(unsigned site) {
+  if (fs_fail_site != site) return false;
+  fs_fail_site = 0;
+  return true;
+}
+#else
+#define fs_fail_allocation(site) false
+#endif
+
 static void fs_map_key_refusal(femu_arena_t *arena, uint32_t reason, femu_slice_t key) {
   switch (reason) {
     case 1U: s_fs_map_detail = "invalid field path: field name __name__ is reserved"; break;
@@ -1755,14 +1767,17 @@ static void fs_map_key_refusal(femu_arena_t *arena, uint32_t reason, femu_slice_
         i += width;
       }
       break;
-    case 4U: s_fs_map_detail = fs_fmt(arena, "field name '%.*s' is reserved.", (int)key.len, (const char *)key.ptr); break;
+    case 4U: s_fs_map_detail = fs_fail_allocation(3) ? NULL : fs_fmt(arena, "field name '%.*s' is reserved.", (int)key.len, (const char *)key.ptr); break;
   }
 }
 
 static femu_codec_err_t fs_decode_pb_value(femu_slice_t wire, femu_arena_t *arena, femu_value_t *out) {
   femu_map_key_error_t problem;
   femu_codec_err_t err = femu_pb_decode_firestore_value_ex(wire, arena, out, &problem);
-  if (problem.reason) fs_map_key_refusal(arena, problem.reason, problem.key);
+  if (problem.reason) {
+    fs_map_key_refusal(arena, problem.reason, problem.key);
+    if (!s_fs_map_detail) return FEMU_CODEC_ERR_OOM;
+  }
   if (err == FEMU_CODEC_ERR_INVALID_VECTOR) s_fs_map_detail = "invalid value: vector element is not a number";
   if (err == FEMU_CODEC_ERR_MISSING_VALUE_TYPE) s_fs_map_detail = "invalid value: value without value_type";
   if (err == FEMU_CODEC_ERR_NESTING_DEPTH)
@@ -1960,6 +1975,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
         if (reason == 4U && tagged && femu_slice_eq(k, femu_slice_from_cstr("__type__"))) reason = 0U;
         if (reason) {
           fs_map_key_refusal(arena, reason, k);
+          if (!s_fs_map_detail && io_oom) *io_oom = true;
           return false;
         }
         if (!json_to_value_depth(jfields->u.object_val.members[i].value, arena, depth + 1U, &vs[i], io_oom, tagged)) {
@@ -1989,12 +2005,17 @@ static bool fs_json_to_value_ex(const femu_json_val_t *jv,
 }
 
 static bool fs_pipeline_literal(const femu_json_val_t *jv, femu_arena_t *arena, femu_value_t *out, bool *io_oom) {
-  return json_to_value_depth(jv, arena, 0U, out, io_oom, true);
+  const char *saved = s_fs_map_detail;
+  bool ok = json_to_value_depth(jv, arena, 0U, out, io_oom, true);
+  s_fs_map_detail = saved;
+  return ok;
 }
 
 bool femu_fs_json_to_value(const femu_json_val_t *jv, femu_arena_t *arena, femu_value_t *out_val) {
   return json_to_value_depth(jv, arena, 0U, out_val, NULL, false);
 }
+
+static bool fs_output_tree(svc_buf_t *b, const femu_value_t *v, bool wire);
 
 static bool write_value_json(svc_buf_t *b, const femu_value_t *fv) {
   switch (fv->kind) {
@@ -2057,18 +2078,9 @@ static bool write_value_json(svc_buf_t *b, const femu_value_t *fv) {
       }
       return sbuf_puts(b, "}}");
     }
-    case FEMU_VAL_ARRAY: {
-      if (!sbuf_puts(b, "{\"arrayValue\":{")) return false;
-      if (fv->u.array_val.count > 0U) {
-        if (!sbuf_puts(b, "\"values\":[")) return false;
-        for (size_t i = 0U; i < fv->u.array_val.count; i++) {
-          if (i > 0U && !sbuf_put_byte(b, ',')) return false;
-          if (!write_value_json(b, &fv->u.array_val.items[i])) return false;
-        }
-        if (!sbuf_put_byte(b, ']')) return false;
-      }
-      return sbuf_puts(b, "}}");
-    }
+    case FEMU_VAL_ARRAY:
+    case FEMU_VAL_MAP:
+      return fs_output_tree(b, fv, false);
     case FEMU_VAL_VECTOR: {
       if (!sbuf_puts(b, "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[")) {
         return false;
@@ -2079,22 +2091,6 @@ static bool write_value_json(svc_buf_t *b, const femu_value_t *fv) {
         if (!write_value_json(b, &element)) return false;
       }
       return sbuf_puts(b, "]}}}}}") ;
-    }
-    case FEMU_VAL_MAP: {
-      if (!sbuf_puts(b, "{\"mapValue\":{")) return false;
-      if (fv->u.map_val.count > 0U) {
-        if (!sbuf_puts(b, "\"fields\":{")) return false;
-        for (size_t i = 0U; i < fv->u.map_val.count; i++) {
-          if (i > 0U && !sbuf_put_byte(b, ',')) return false;
-          if (!sbuf_put_json_str(b, fv->u.map_val.entries[i].key) ||
-              !sbuf_put_byte(b, ':') ||
-              !write_value_json(b, fv->u.map_val.entries[i].value)) {
-            return false;
-          }
-        }
-        if (!sbuf_put_byte(b, '}')) return false;
-      }
-      return sbuf_puts(b, "}}");
     }
   }
   return false;
@@ -2454,10 +2450,104 @@ static bool sbuf_put_tag_len(svc_buf_t *b, uint32_t field_no, size_t len) {
 
 static bool encode_pb_value_mode(svc_buf_t *b, const femu_value_t *fv, uint32_t depth, bool canonical);
 
+/* A frame holds offsets only. Growing the output cannot invalidate a parent.
+ * Protobuf visits siblings backwards so each length is known when its tag is written.
+ * Reverse each leaf and header once, then reverse the completed value once. */
+typedef struct fs_output_frame {
+  struct fs_output_frame *parent, *child;
+  const femu_value_t *value;
+  size_t next, start, child_start;
+} fs_output_frame_t;
+
+static void fs_reverse_tail(svc_buf_t *b, size_t start) {
+  for (size_t end = b->len; start < end && start < --end; ++start) {
+    uint8_t byte = b->buf[start];
+    b->buf[start] = b->buf[end];
+    b->buf[end] = byte;
+  }
+}
+
+static bool fs_reverse_header(svc_buf_t *b, uint32_t tag, size_t size) {
+  size_t offset = b->len;
+  if (!sbuf_put_tag_len(b, tag, size)) return false;
+  fs_reverse_tail(b, offset);
+  return true;
+}
+
+static bool fs_output_tree(svc_buf_t *b, const femu_value_t *v, bool wire) {
+  size_t start = b->len;
+  fs_output_frame_t root = {0}, *frame = &root;
+  for (;;) {
+    bool map = v->kind == FEMU_VAL_MAP;
+    if (!map && v->kind != FEMU_VAL_ARRAY) {
+      size_t offset = b->len;
+      if (wire) {
+        if (!encode_pb_value_mode(b, v, 0, true)) return false;
+        fs_reverse_tail(b, offset);
+      } else if (!write_value_json(b, v)) return false;
+    } else {
+      size_t count = map ? v->u.map_val.count : v->u.array_val.count;
+      frame->value = v;
+      frame->start = b->len;
+      frame->next = 0;
+      if (!wire) {
+        if (!sbuf_puts(b, map ? "{\"mapValue\":{" : "{\"arrayValue\":{")) return false;
+        if (count && !sbuf_puts(b, map ? "\"fields\":{" : "\"values\":[")) return false;
+      }
+      goto advance;
+    }
+    for (;;) {
+      if (frame == &root) {
+        if (wire) fs_reverse_tail(b, start);
+        return true;
+      }
+      frame = frame->parent;
+      v = frame->value;
+      map = v->kind == FEMU_VAL_MAP;
+      if (wire) {
+        size_t offset = frame->child_start;
+        if (!fs_reverse_header(b, map ? 2U : 1U, b->len - offset)) return false;
+        if (map) {
+          femu_slice_t key = v->u.map_val.entries[v->u.map_val.count - frame->next].key;
+          size_t key_start = b->len;
+          if (!sbuf_put(b, key.ptr, key.len)) return false;
+          fs_reverse_tail(b, key_start);
+          if (!fs_reverse_header(b, 1U, key.len) || !fs_reverse_header(b, 1U, b->len - offset)) return false;
+        }
+      }
+advance:
+      {
+        size_t count = map ? v->u.map_val.count : v->u.array_val.count;
+        if (frame->next < count) {
+          size_t i = wire ? count - 1U - frame->next : frame->next;
+          if (!wire && i && !sbuf_put_byte(b, ',')) return false;
+          if (!wire && map && (!sbuf_put_json_str(b, v->u.map_val.entries[i].key) || !sbuf_put_byte(b, ':'))) return false;
+          v = map ? v->u.map_val.entries[i].value : &v->u.array_val.items[i];
+          ++frame->next;
+          frame->child_start = b->len;
+          if (!frame->child) {
+            frame->child = fs_fail_allocation(wire ? 1 : 2) ? NULL : femu_arena_calloc(b->arena, 1, sizeof(*frame));
+            if (!frame->child) return false;
+            frame->child->parent = frame;
+          }
+          frame = frame->child;
+          break;
+        }
+        if (wire) {
+          if (!fs_reverse_header(b, map ? 6U : 9U, b->len - frame->start)) return false;
+        } else {
+          if (count && !sbuf_put_byte(b, map ? '}' : ']')) return false;
+          if (!sbuf_puts(b, "}}")) return false;
+        }
+      }
+    }
+  }
+}
+
 static bool encode_pb_map_entry_mode(svc_buf_t *b, femu_slice_t key, const femu_value_t *val, uint32_t field_no, uint32_t depth, bool canonical) {
   svc_buf_t vb;
   sbuf_init(&vb, b->arena, 64U);
-  if (!encode_pb_value_mode(&vb, val, depth, canonical)) {
+  if (!(canonical ? fs_output_tree(&vb, val, true) : encode_pb_value_mode(&vb, val, depth, false))) {
     sbuf_free(&vb);
     return false;
   }
@@ -2579,8 +2669,8 @@ bool femu_fs_roundtrip_pb_value(femu_slice_t wire, femu_arena_t *arena, femu_sli
 }
 
 static bool encode_pb_value_mode(svc_buf_t *b, const femu_value_t *fv, uint32_t depth, bool canonical) {
-  /* Only pipeline results use canonical encoding. A projected value may sit below a full alias path. */
-  if (depth > FEMU_MAX_NESTING_DEPTH + 2U + (canonical ? FS_PIPELINE_PATH_PARTS : 0U)) return false;
+  /* Pipeline containers use fs_output_tree. Only the fixed vector sentinel nests here. */
+  if (depth > FEMU_MAX_NESTING_DEPTH + 2U) return false;
   switch (fv->kind) {
     case FEMU_VAL_NULL:
       /* `11: null_value = 0` (`0x58, 0x00`) */
@@ -9308,8 +9398,19 @@ static bool apply_field_transforms_ast(const femu_field_transform_t *tfs,
   for (size_t t = 0U; t < cnt; t++) {
     const femu_field_transform_t *tf = &tfs[t];
     femu_slice_t segs[32];
-    size_t scnt = split_field_path(tf->field_path, segs);
-    if (scnt == 0U) return false;
+    size_t scnt = 0, pos = 0;
+    while (pos < tf->field_path.len) {
+      femu_slice_t part = fs_next_field_segment(tf->field_path, &pos);
+      if (scnt < 32U) segs[scnt] = part;
+      ++scnt;
+    }
+    if (!scnt) return false;
+    size_t nesting = scnt - 1U + (tf->kind == FEMU_FT_APPEND_MISSING || tf->kind == FEMU_FT_REMOVE_ALL);
+    if (nesting > FEMU_MAX_NESTING_DEPTH) {
+      *out_problem = fs_fail_allocation(4) ? NULL : fs_fmt(arena, "FS-LIMIT-NESTED-MAP-ARRAY-DEPTH: %zu exceeds 20 (Exact)", nesting);
+      if (!*out_problem) *out_oom = true;
+      return false;
+    }
     for (size_t s = 0U; s < scnt; s++) {
       if (femu_firestore_validate_field_name(segs[s], false) != FEMU_PATH_OK) return false;
     }
@@ -11132,7 +11233,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
                                       &problem)) {
         femu_btree_destroy(out_final_tree);
         if (!tf_oom && tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
-        if (rest && problem != NULL) return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
+        if (problem != NULL) return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, problem);
         return tf_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT;
       }
       if (fs_fields_refused(svc, arena, op->doc_name, &merged, true) || !validate_fields_map_write(&merged) ||
@@ -18629,6 +18730,9 @@ bool femu_services_grpc_classify_bidi(femu_slice_t grpc_path,
   return false;
 }
 
+static bool grpc_stream_parent_ids(femu_slice_t project, femu_slice_t database, femu_arena_t *arena,
+                                   uint32_t *status, const char **message);
+
 /* The database decoder appends the documents root before checking the path. */
 static void grpc_database_refusal(femu_arena_t *arena, femu_slice_t resource, const char *fallback,
                                   uint32_t *status, const char **message) {
@@ -18637,6 +18741,8 @@ static void grpc_database_refusal(femu_arena_t *arena, femu_slice_t resource, co
   *message = fallback;
   if (!parse_parent_resource_name(resource, &project, &database, &relative) || relative.len ||
       !femu_fs_document_name_quotable(resource.len) || memchr(resource.ptr, 0, resource.len)) return;
+  if (!grpc_stream_parent_ids(project, database, arena, status, message)) return;
+  /* Valid project and database identifiers are ASCII, so bytes equal UTF-16 units. */
   *message = fs_fmt(arena, "Document name \"%.*s/documents\" lacks \"/\" at index %zu.",
                     (int)resource.len, (const char *)resource.ptr, resource.len + sizeof("/documents") - 1U);
   if (!*message) {

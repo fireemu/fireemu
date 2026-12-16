@@ -44,7 +44,7 @@ def value(arg):
 def generate(reference):
     def read(part):
         path = reference / "conformance" / f"fs-ent-pipeline-{part}.json"
-        return json.loads(path.read_text())["programs"]
+        return json.loads(path.read_text(encoding="utf-8"))["programs"]
 
     production = read("production")
     rows, direct = set(), set()

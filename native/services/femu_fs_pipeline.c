@@ -1930,9 +1930,9 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
   return FEMU_SVC_OK;
 }
 
-static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, bool *derived, unsigned depth);
+static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth);
 
-static Error append_branch(const Env *env, const Json *stages, Row **rows, size_t *n, bool *derived, unsigned depth) {
+static Error append_branch(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth) {
   const Json *source = at(stages, 0), *args = get(source, "args");
   femu_slice_t ref = str(at(args, 0), "referenceValue");
   if (depth >= 8 || !is(str(source, "name"), "collection") || length(args) != 1 || get(source, "options"))
@@ -1940,17 +1940,14 @@ static Error append_branch(const Env *env, const Json *stages, Row **rows, size_
   if (ref.len < 2 || ref.ptr[0] != '/' || memchr(ref.ptr + 1, '/', ref.len - 1)) return INVALID;
   Row *other = NULL;
   size_t count = 0;
-  bool projected = false;
   TRY(env->scan(env->source, femu_slice_from_bytes(ref.ptr + 1, ref.len - 1), &other, &count));
-  TRY(transform(env, stages, &other, &count, &projected, depth + 1));
+  TRY(transform(env, stages, &other, &count, depth + 1));
   if (!count) return FEMU_SVC_OK;
   if (!*n) {
     *rows = other;
     *n = count;
-    *derived = projected;
     return FEMU_SVC_OK;
   }
-  if (*derived != projected) return UNSUPPORTED;
   if (!femu_pipeline_rows_fit(*n, count, SIZE_MAX / sizeof(Row))) return OOM;
   Row *both = femu_arena_calloc(env->arena, *n + count, sizeof(*both));
   if (!both) return OOM;
@@ -1961,7 +1958,7 @@ static Error append_branch(const Env *env, const Json *stages, Row **rows, size_
   return FEMU_SVC_OK;
 }
 
-static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, bool *derived, unsigned depth) {
+static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth) {
   uint64_t seed = 0;
   bool started = false;
   size_t prefix = 1;
@@ -1985,10 +1982,9 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       bool aggregate = is(op, "aggregate");
       if (length(args) != (aggregate ? 2U : 1U) || !aliases(arg)) return INVALID;
       TRY(group_rows(env, aliases(at(args, aggregate ? 1 : 0)), aggregate ? aliases(arg) : NULL, rows, n));
-      *derived = true;
     } else if (is(op, "union")) {
       if (length(args) != 1) return INVALID;
-      TRY(append_branch(env, get(get(arg, "pipelineValue"), "stages"), rows, n, derived, depth));
+      TRY(append_branch(env, get(get(arg, "pipelineValue"), "stages"), rows, n, depth));
     } else if (is(op, "sample")) {
       TRY(sample(env, args, *rows, n, s - prefix, &seed, &started));
     } else if (is(op, "find_nearest")) {
@@ -2029,7 +2025,6 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
         if (select) *r = (Row){0};
         r->fields_map = map;
       }
-      if (select) *derived = true;
     } else if (is(op, "where")) {
       if (length(args) != 1) return INVALID;
       size_t kept = 0;
@@ -2058,15 +2053,14 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
           TRY(env->assign(&row->fields_map, entry->key, entry->value, env->arena));
         }
       }
-      if (full) *derived = true;
     } else return UNSUPPORTED;
   }
   return FEMU_SVC_OK;
 }
 
-Error femu_pipeline_transform(const Env *env, const Json *stages, Row **rows, size_t *count, bool *derived) {
+Error femu_pipeline_transform(const Env *env, const Json *stages, Row **rows, size_t *count) {
   uint64_t state = (env->daemon_seed ^ UINT64_C(0x0045585052524e47)) +
                    *env->expression_rng * UINT64_C(0x9e3779b97f4a7c15);
   *env->expression_rng = splitmix(&state);
-  return transform(env, stages, rows, count, derived, 0);
+  return transform(env, stages, rows, count, 0);
 }

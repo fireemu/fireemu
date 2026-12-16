@@ -154,6 +154,7 @@ typedef struct femu_json_obj_node {
   struct femu_json_obj_node *next;
   femu_slice_t key;
   size_t seq_order;
+  bool repeated;
 } femu_json_obj_node_t;
 
 /* Sort and deduplicate (last-wins, preserving first `seq_order`) a linked list of object member nodes. */

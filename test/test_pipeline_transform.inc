@@ -712,7 +712,153 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_argument_shapes(void) {
   CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner",
                 "{\"fields\":{\"v\":{\"integerValue\":\"42\"}}}", &body) == 200U);
   const char *format = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},%s]}}}";
-  char line[128], request[4096], stage[3072];
+  char line[128], request[4608], stage[4096];
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  extern void femu_test_fail_pipeline_allocation(unsigned site);
+  for (unsigned site = 1; site <= 4; ++site) {
+    const char *step = site == 3 ? "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__bad__\":{\"integerValue\":1}}}}}}}]}" :
+        "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"a.b\":{\"fieldReferenceValue\":\"v\"}}}}]}";
+    CHECK(snprintf(request, sizeof(request), format, step) > 0);
+    if (site == 4) {
+      CHECK(snprintf(request, sizeof(request), "{\"writes\":[{\"transform\":{\"document\":\"projects/p1/databases/(default)/documents/pipe/a\",\"fieldTransforms\":[{\"fieldPath\":\"a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a\",\"increment\":{\"integerValue\":1}}]}}]}") > 0);
+    }
+    femu_test_fail_pipeline_allocation(site);
+    CHECK(fsc_req(&svc, &arena, now, "POST", site == 4 ? FSC_DOCS ":commit" : FSC_DOCS ":executePipeline", "", "owner", request, &body) == 500U);
+  }
+#endif
+  static const struct { const char *steps; unsigned emulator, strict; const char *text; } review[] = {
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":\"x\"}}}}]}", 400, 501, "error"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{},\"extra\":1}}}}}]}", 400, 501, "error"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"arrayValue\":{\"values\":[],\"extra\":1}}}}}]}", 400, 501, "error"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"abs\",\"args\":[{\"integerValue\":1}],\"extra\":1}}}}}]}", 400, 501, "error"},
+      {"{\"name\":\"distinct\",\"args\":[{\"timestampValue\":\"bad\"},{\"integerValue\":1}]}", 400, 501, "error"},
+      {"{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"v\":{\"fieldReferenceValue\":\"v\"}}}}]}]}}]},{\"name\":\"remove_fields\",\"args\":[{\"fieldReferenceValue\":\"__name__\"}]}", 200, 200, "createTime"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"v\":{\"fieldReferenceValue\":\"v\"}}}}]},{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]}]}}]},{\"name\":\"remove_fields\",\"args\":[{\"fieldReferenceValue\":\"__name__\"}]}", 200, 200, "createTime"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":-0}]}}}}}}}}]}", 200, 200, "executionTime"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__b__\":{\"integerValue\":1},\"__a__\":{\"integerValue\":2},\"__b__\":{\"integerValue\":3}}}}}}}]}", 400, 501, "field name '__a__'"},
+      {"{\"name\":\"where\",\"args\":[{\"functionValue\":{\"name\":\"equal\",\"args\":[{\"fieldReferenceValue\":\"v\"},{\"integerValue\":\"1\"}]}}]},{\"name\":\"select\",\"args\":[{\"integerValue\":\"1\"}]}", 400, 501, "got an integer"},
+      {"{\"name\":\"remove_fields\",\"args\":[{\"fieldReferenceValue\":\"v\"}]},{\"name\":\"select\",\"args\":[{\"integerValue\":\"1\"}]}", 400, 501, "got an integer"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"v\":{\"fieldReferenceValue\":\"v\"}}}}]},{\"name\":\"select\",\"args\":[{\"integerValue\":\"1\"}]}", 400, 501, "got an integer"},
+      {"{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{\"fields\":{\"a\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[]}}}}}}}}]}", 400, 501, "received 1"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{}}}]},{\"name\":\"limit\",\"args\":[{\"booleanValue\":true}]}", 400, 501, "BOOLEAN_VALUE"},
+      {"{\"name\":null,\"args\":[]}", 400, 501, "Unsupported stage:"},
+      {"{\"name\":\"\"}", 400, 501, "Unsupported stage:"},
+      {"{\"name\":\"where\",\"args\":[{\"functionValue\":{\"name\":\"equal\",\"args\":[{\"fieldReferenceValue\":\"v\"},{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":\"Infinity\"}]}}}}}]}}]}", 200, 200, "executionTime"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__b__\":{\"integerValue\":\"1\"},\"__a__\":{\"integerValue\":\"1\"}}}}}}}]}", 400, 400, "field name '__b__'"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"a\":{\"functionValue\":{\"name\":\"is_error\",\"args\":[{\"mapValue\":{\"fields\":{\"__x__\":{\"integerValue\":\"1\"}}}}]}}}}}]}", 400, 501, "field name '__x__'"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"a\":{\"functionValue\":{\"name\":\"if_error\",\"args\":[{\"mapValue\":{\"fields\":{\"__x__\":{\"integerValue\":\"1\"}}}},{\"integerValue\":\"1\"}]}}}}}]}", 400, 501, "field name '__x__'"},
+      {"{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"v\":{\"fieldReferenceValue\":\"v\"}}}}]}]}}]}", 200, 200, "createTime"},
+      {"{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"v\":{\"fieldReferenceValue\":\"v\"}}}}]}]}}]},{\"name\":\"limit\",\"args\":[{\"integerValue\":\"2\"}]}", 200, 200, "createTime"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"v\":{\"fieldReferenceValue\":\"v\"}}}}]},{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]}]}}]}", 200, 200, "createTime"},
+      {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"v\":{\"fieldReferenceValue\":\"v\"}}}}]},{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]}]}}]},{\"name\":\"limit\",\"args\":[{\"integerValue\":\"2\"}]}", 200, 200, "createTime"},
+  };
+  for (unsigned strict = 0; strict < 2; ++strict) {
+    svc.profile.kind = strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+    for (size_t i = 0; i < sizeof(review)/sizeof(review[0]); ++i) {
+      CHECK(snprintf(request, sizeof(request), format, review[i].steps) > 0);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (strict ? review[i].strict : review[i].emulator));
+      CHECK(fsc_has(body, review[i].text));
+    }
+    const char *ids[] = {"projects/démo-oneof/databases/(default)/documents", "projects/p1/databases/(default)é/documents"};
+    for (unsigned j = 0; j < 2; ++j) {
+      uint8_t req[128], *reply = NULL;
+      size_t len = m5_pb_cstr(req, 1, ids[j]), bytes = 0;
+      uint32_t status;
+      const char *msg;
+      bool mutated;
+      CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/Commit"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(req, len), now, &arena, &status, &msg, &reply, &bytes, &mutated));
+      CHECK(status == (j ? 5U : 3U) && msg && strstr(msg, j ? "does not exist" : "invalid character at byte offset 1"));
+      free(reply);
+    }
+    for (unsigned left = 0; left < 2; ++left) {
+      uint8_t value[512], stage_pb[640], pipeline[1024], wrapped[1100], req[1200], *reply = NULL;
+      size_t vn = m5_pb_cstr(value, 5, "/pipe");
+      size_t sn = m5_pb_cstr(stage_pb, 1, "collection");
+      sn += m5_pb_bytes(stage_pb + sn, 2, value, vn);
+      size_t source = m5_pb_bytes(pipeline, 1, stage_pb, sn);
+      uint8_t field[16], entry[32], map[64];
+      size_t fn = m5_pb_cstr(field, 19, "v"), en = m5_pb_cstr(entry, 1, "out");
+      en += m5_pb_bytes(entry + en, 2, field, fn);
+      size_t mn = m5_pb_bytes(map, 1, entry, en);
+      vn = m5_pb_bytes(value, 6, map, mn);
+      sn = m5_pb_cstr(stage_pb, 1, "select");
+      sn += m5_pb_bytes(stage_pb + sn, 2, value, vn);
+      size_t both = source + m5_pb_bytes(pipeline + source, 1, stage_pb, sn);
+      vn = m5_pb_bytes(value, 21, pipeline, left ? source : both);
+      sn = m5_pb_cstr(stage_pb, 1, "union");
+      sn += m5_pb_bytes(stage_pb + sn, 2, value, vn);
+      size_t pn = left ? both : source;
+      pn += m5_pb_bytes(pipeline + pn, 1, stage_pb, sn);
+      size_t wn = m5_pb_bytes(wrapped, 1, pipeline, pn);
+      size_t rn = m5_pb_cstr(req, 1, "projects/p1/databases/(default)"), bytes = 0;
+      rn += m5_pb_bytes(req + rn, 2, wrapped, wn);
+      uint32_t status;
+      const char *msg;
+      bool mutated;
+      CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(req, rn), now, &arena, &status, &msg, &reply, &bytes, &mutated));
+      CHECK(status == 0 && bytes > 5);
+      size_t pos = 5;
+      for (unsigned j = 0; j < 2; ++j) {
+        CHECK(pos + 2 < bytes && reply[pos] == 0x12 && reply[pos+1] < 128);
+        size_t size = reply[pos+1];
+        pos += 2;
+        CHECK(size && pos + size <= bytes);
+        CHECK(reply[pos] == (left == j ? 0x0a : 0x12));
+        if (left != j) CHECK(size == 11 && !memcmp(reply + pos, "\x12\x09\x0a\x03out\x12\x02\x10\x2a", 11));
+        pos += size;
+      }
+      free(reply);
+    }
+    const unsigned depths[] = {31, 32, 33, 40, 200, 400, 750};
+    for (size_t j = 0; j < sizeof(depths)/sizeof(depths[0]); ++j) {
+      unsigned depth = depths[j];
+      char path[1500];
+      for (unsigned k = 0; k < depth; ++k) {
+        path[2*k] = 'a';
+        path[2*k+1] = k+1 == depth ? 0 : '.';
+      }
+      if (depth <= 200) {
+        CHECK(snprintf(request, sizeof(request), "{\"writes\":[{\"transform\":{\"document\":\"projects/p1/databases/(default)/documents/pipe/a\",\"fieldTransforms\":[{\"fieldPath\":\"%s\",\"increment\":{\"integerValue\":\"1\"}}]}}]}", path) > 0);
+        CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":commit", "", "owner", request, &body) == 400U);
+        CHECK(fsc_has(body, "exceeds 20 (Exact)"));
+        CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", request, &body) == 200U);
+        CHECK(snprintf(stage, sizeof(stage), "DEPTH: %u exceeds 20 (Exact)", depth-1) > 0 && fsc_has(body, stage));
+        uint8_t tf[512], transform[640], write[768], req[896], *reply = NULL;
+        size_t tn = m5_pb_cstr(tf, 1, path);
+        tn += m5_pb_bytes(tf + tn, 3, "\x10\x01", 2);
+        size_t dn = m5_pb_cstr(transform, 1, "projects/p1/databases/(default)/documents/pipe/a");
+        dn += m5_pb_bytes(transform + dn, 2, tf, tn);
+        size_t wn = m5_pb_bytes(write, 6, transform, dn);
+        size_t rn = m5_pb_cstr(req, 1, "projects/p1/databases/(default)"), bytes = 0;
+        rn += m5_pb_bytes(req + rn, 2, write, wn);
+        uint32_t status;
+        const char *msg;
+        bool mutated;
+        CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/Commit"),
+            femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(req, rn), now, &arena, &status, &msg, &reply, &bytes, &mutated));
+        CHECK(status == 3 && msg && strstr(msg, stage));
+        free(reply);
+        CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/BatchWrite"),
+            femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(req, rn), now, &arena, &status, &msg, &reply, &bytes, &mutated));
+        CHECK(status == 0 && reply && memmem(reply, bytes, stage, strlen(stage)));
+        free(reply);
+      } else {
+        CHECK(snprintf(stage, sizeof(stage), "{\"name\":\"add_fields\",\"args\":[{\"mapValue\":{\"fields\":{\"%s\":{\"fieldReferenceValue\":\"v\"}}}}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"%s\":{\"fieldReferenceValue\":\"a\"}}}}]}", path, path) > 0);
+        CHECK(snprintf(request, sizeof(request), format, stage) > 0);
+        CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
+        CHECK(fsc_has(body, "42"));
+        if (depth == 750) {
+          CHECK(snprintf(stage, sizeof(stage), "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"%s.a\":{\"fieldReferenceValue\":\"v\"},\"%s.b\":{\"fieldReferenceValue\":\"v\"}}}}]}", path, path) > 0);
+          CHECK(snprintf(request, sizeof(request), format, stage) > 0);
+          CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (strict ? 501U : 400U));
+          CHECK(fsc_has(body, "longer than 1500 bytes"));
+        }
+      }
+    }
+  }
+
   FILE *matrix = fopen("verification/pict/pipeline-refusal.tsv", "r");
   CHECK(matrix && fgets(line, sizeof(line), matrix));
   size_t tested = 0;

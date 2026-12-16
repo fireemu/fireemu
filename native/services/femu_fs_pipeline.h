@@ -30,5 +30,5 @@ const char *femu_pipeline_suffix(femu_arena_t *arena, const char *prefix, femu_s
 femu_svc_err_t femu_pipeline_sample_args(const femu_pipeline_env_t *env, const femu_json_val_t *args, femu_value_t *size);
 bool femu_pipeline_extended(const femu_json_val_t *stages);
 femu_svc_err_t femu_pipeline_transform(const femu_pipeline_env_t *env, const femu_json_val_t *stages,
-                                      femu_fs_doc_t **docs, size_t *count, bool *derived);
+                                      femu_fs_doc_t **docs, size_t *count);
 #endif

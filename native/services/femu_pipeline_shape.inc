@@ -47,6 +47,8 @@ static bool fs_shape_value(fs_shape_cursor_t *cursor, const femu_json_val_t *val
     femu_json_member_t entries[FS_SHAPE_MAX_FIELDS];
     if (count > FS_SHAPE_MAX_FIELDS || (cursor->grpc && count > 1)) return false;
     if (count) memcpy(entries, fields->u.object_val.members, count * sizeof(*entries));
+    for (size_t i = 0; count > 1 && i < count; ++i)
+      if (((const femu_json_obj_node_t *)entries[i].value)->repeated) return false;
     if (count > 1) qsort(entries, count, sizeof(*entries), femu_json_parsed_member_source_cmp);
     for (size_t i = 0; i < count; ++i)
       if (!fs_shape_name(cursor, entries[i].key, false) || !fs_shape_value(cursor, entries[i].value)) return false;

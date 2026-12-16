@@ -201,7 +201,7 @@ bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, si
     const femu_fs_doc_t *doc = &producer->docs[index];
     svc_buf_t encoded;
     sbuf_init(&encoded, &scratch, 256U);
-    ok = fs_pipeline_encode_doc(doc, producer->selected, &encoded) && !encoded.oom;
+    ok = fs_pipeline_encode_doc(doc, &encoded) && !encoded.oom;
     uint64_t weight = femu_pipeline_sat_add((uint64_t)encoded.len, 11U);
     if (ok && femu_pipeline_batch_cut(bytes, weight, index != producer->index)) {
       sbuf_free(&encoded);
@@ -313,7 +313,7 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   }
   svc_buf_t request; sbuf_init(&request, arena, 256U);
   if (!fs_pg_stages(&request, pipeline)) {
-    bool out_of_memory = request.oom;
+    bool out_of_memory = request.oom || arena->allocation_failed;
     sbuf_free(&request);
     if (out_of_memory) goto oom;
     goto unsupported;
@@ -332,6 +332,7 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   if (!fs_pipeline_collection(svc, proj, db, json, NULL, auth, admin, now, &producer->arena, &http_status,
                               &reason, &ct, &reply, producer)) goto oom;
   producer->input = NULL;
+  if (producer->arena.allocation_failed) goto oom;
   if (http_status == 200U) {
     *out_producer = producer;
     *status = FEMU_GRPC_OK;
