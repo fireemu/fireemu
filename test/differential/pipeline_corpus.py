@@ -1082,6 +1082,18 @@ def pipeline_sources(profile):
                 variants[f"id{i}"] = [ref(""), string_value(key)]
             variants["short"] = [ref("")]
             variants["bad id"] = [ref(""), ref("/c")]
+        if name == "documents":
+            # which argument is named: the first that repeats an earlier one, unless one before it is wrong
+            a, b, d, e = (ref("/c/" + key) for key in "abde")
+            here = DOCS[len("/v1/"):]
+            several = [[a, a, b], [b, a, a], [b, a, d, a, b], [d, b, a, b, d, a], [e, d, b, a, d], [a, a, a], [b, a, b, a],
+                       [a, ref("/c")], [a, b, ref("/c/")], [a, a, ref("/c")], [a, ref("/c"), a], [a, ref("")],
+                       [a, string_value("/c/b")], [a, b, V], [a, ref("/c"), V], [V, a], [string_value("/c/a"), V],
+                       [ref("/c/aa"), a, ref("/c/a/d/x")], [a, ref("/c/a/d/x"), a], [a, ref(here + "/c/b")],
+                       [ref(here + "/c/b"), a], [ref(here + "/c/b"), ref(here + "/c/a"), ref(here + "/c/b")],
+                       [ref(here + "/c/a"), ref("projects")], [ref(here + "/c/a"), ref("project")]]
+            for i, args in enumerate(several):
+                variants[f"several{i}"] = args
         wrong = {
             "collection": [[ref("/____")], [ref("/____/a/c")], [ref("/c/")], [string_value("/c")]],
             "documents": [[ref("/c")], [string_value("/c/a")], [ref("/c/a"), ref("/c/a")]],
