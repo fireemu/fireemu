@@ -1232,7 +1232,7 @@ static femu_svc_err_t fs_check_function_arity(const fs_function_spec_t *spec, fe
 
 /* A literal container never introduces another operand, even inside a function. */
 typedef struct {
-  bool strict, grpc, check_keys, predicate, defer_constant;
+  bool strict, grpc, predicate, defer_constant;
   femu_slice_t wrong_type;
 } fs_operand_check_t;
 
@@ -1249,7 +1249,7 @@ static bool fs_operand_slice(svc_buf_t *buf, femu_slice_t text) {
    so an operand of an unobserved form behind it is not looked for: the call is refused with the same status. */
 static bool fs_operand_text(svc_buf_t *buf, const femu_json_val_t *arg, femu_arena_t *arena, unsigned depth, bool grpc, bool *oom) {
   if (buf->len > FS_OPERAND_LIMIT) return true;
-  if (depth > 32) return false;
+  if (depth > 100) return false;
   const femu_json_val_t *s = fs_value_payload(arg, "stringValue");
   if (s && s->kind == FEMU_JSON_STRING)
     return sbuf_put_byte(buf, '"') && fs_operand_slice(buf, s->u.str_val) && sbuf_put_byte(buf, '"');
@@ -1421,34 +1421,6 @@ static femu_svc_err_t fs_decode_operand(const femu_json_val_t *expr, femu_arena_
     *message = femu_slice_from_cstr("The argument 'type' for function 'is_type' must be a literal of type string from the following list: [null, array, boolean, bytes, timestamp, geo_point, number, int32, int64, float64, decimal128, map, reference, string, vector, max_key, min_key, object_id, regex, bson_timestamp]");
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
-  if (fs_stage_is(op, "map")) {
-    bool constant = strict && !deferred;
-    for (size_t i = 0; i < argc; ++i) {
-      if (!fs_pipeline_expression_kind(&args->u.array_val.items[i])) continue;
-      if (check->check_keys && !(i % 2)) {
-        *message = femu_slice_from_cstr("map keys must be constants/literals");
-        return FEMU_SVC_ERR_INVALID_ARGUMENT;
-      }
-      constant = false;
-    }
-    if (!check->check_keys && !constant) return FEMU_SVC_OK;
-    for (size_t i = 0; i < argc; i += 2) {
-      const femu_json_val_t *key = &args->u.array_val.items[i];
-      if (fs_value_payload(key, "stringValue")) continue;
-      bool oom = false;
-      femu_value_t v;
-      if (!fs_pipeline_literal(key, arena, &v, &oom)) return oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_OK;
-      if (constant && v.kind != FEMU_VAL_INT64 && v.kind != FEMU_VAL_BOOL) {
-        *message = femu_slice_from_cstr("map: a key of this type; this behavior is not observed locally");
-        return FEMU_SVC_ERR_UNIMPLEMENTED;
-      }
-      const char *label = v.kind == FEMU_VAL_REFERENCE ? "ENTITY_REF" : femu_pipeline_kind_name(v.kind);
-      const char *text = fs_fmt(arena, "map key must be of type STRING, given type is %s", label);
-      if (!text) return FEMU_SVC_ERR_OOM;
-      *message = femu_slice_from_cstr(text);
-      return FEMU_SVC_ERR_INVALID_ARGUMENT;
-    }
-  }
   if (strict && !deferred) {
     const char *detail = NULL;
     femu_pipeline_env_t env = {.arena = arena, .literal = fs_pipeline_literal, .assign = fs_pipeline_assign, .lookup = fs_pipeline_lookup,
@@ -1458,6 +1430,44 @@ static femu_svc_err_t fs_decode_operand(const femu_json_val_t *expr, femu_arena_
     return err;
   }
   return FEMU_SVC_OK;
+}
+
+/* The keys of every map(...) call of an operand, outer calls first. They are looked at after all else in the stage. */
+static femu_svc_err_t fs_check_map_keys(const femu_json_val_t *expr, femu_arena_t *arena, femu_slice_t *message) {
+  const femu_json_val_t *fn = fs_value_payload(expr, "functionValue");
+  const femu_json_val_t *name = fs_jget(fn, "name"), *args = fs_jget(fn, "args");
+  size_t argc = args && args->kind == FEMU_JSON_ARRAY ? args->u.array_val.count : 0;
+  bool map = name && name->kind == FEMU_JSON_STRING && fs_stage_is(name->u.str_val, "map");
+  for (size_t i = 0; map && i < argc; i += 2)
+    if (fs_pipeline_expression_kind(&args->u.array_val.items[i])) {
+      *message = femu_slice_from_cstr("map keys must be constants/literals");
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+  for (size_t i = 0; map && i < argc; i += 2) {
+    bool oom = false;
+    femu_value_t key;
+    if (!fs_pipeline_literal(&args->u.array_val.items[i], arena, &key, &oom)) {
+      if (oom) return FEMU_SVC_ERR_OOM;
+      continue;
+    }
+    if (key.kind == FEMU_VAL_STRING) continue;
+    const char *text = fs_fmt(arena, "map key must be of type STRING, given type is %s",
+        key.kind == FEMU_VAL_REFERENCE ? "ENTITY_REF" : femu_pipeline_kind_name(key.kind));
+    if (!text) return FEMU_SVC_ERR_OOM;
+    *message = femu_slice_from_cstr(text);
+    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
+  for (size_t i = 0; i < argc; ++i) {
+    femu_svc_err_t err = fs_check_map_keys(&args->u.array_val.items[i], arena, message);
+    if (err != FEMU_SVC_OK) return err;
+  }
+  return FEMU_SVC_OK;
+}
+
+static femu_svc_err_t fs_decode_keyed_operand(const femu_json_val_t *expr, femu_arena_t *arena, femu_slice_t *message,
+    fs_operand_check_t *check) {
+  femu_svc_err_t err = fs_decode_operand(expr, arena, message, check, NULL, 0, false);
+  return err == FEMU_SVC_OK ? fs_check_map_keys(expr, arena, message) : err;
 }
 
 static femu_svc_err_t fs_decode_sort(const femu_json_val_t *args, femu_arena_t *arena, bool strict,
@@ -1543,7 +1553,6 @@ static femu_svc_err_t fs_prepare_expressions(const femu_json_val_t *step, femu_a
   if (!name || name->kind != FEMU_JSON_STRING) return FEMU_SVC_OK;
   femu_slice_t op = name->u.str_val;
   check->predicate = fs_stage_is(op, "where");
-  check->check_keys = !fs_stage_is(op, "sort") && !fs_stage_is(op, "aggregate") && !fs_stage_is(op, "distinct");
   size_t count = args && args->kind == FEMU_JSON_ARRAY ? args->u.array_val.count : 0;
   if (fs_stage_is(op, "sort") && (!args || args->kind == FEMU_JSON_NULL ||
       (args->kind == FEMU_JSON_ARRAY && (!count || fs_pipeline_empty_options(step, 2U))))) {
@@ -1555,7 +1564,7 @@ static femu_svc_err_t fs_prepare_expressions(const femu_json_val_t *step, femu_a
     return FEMU_SVC_OK;
   }
   if (count == 1 && fs_stage_is(op, "where"))
-    return fs_decode_operand(args->u.array_val.items, arena, message, check, NULL, 0, false);
+    return fs_decode_keyed_operand(args->u.array_val.items, arena, message, check);
   if (fs_stage_is(op, "remove_fields")) {
     for (size_t i = 0; i < count; ++i) {
       const femu_json_val_t *arg = &args->u.array_val.items[i];
@@ -1566,7 +1575,7 @@ static femu_svc_err_t fs_prepare_expressions(const femu_json_val_t *step, femu_a
     return FEMU_SVC_OK;
   }
   if ((count == 2 && fs_stage_is(op, "unnest")) || ((count == 1 || count == 2) && fs_stage_is(op, "replace_with")))
-    return fs_decode_operand(args->u.array_val.items, arena, message, check, NULL, 0, false);
+    return fs_decode_keyed_operand(args->u.array_val.items, arena, message, check);
   bool aggregate = fs_stage_is(op, "aggregate");
   if (aggregate ? count != 2 : count != 1 || !(fs_stage_is(op, "select") || fs_stage_is(op, "distinct") || fs_stage_is(op, "add_fields")))
     return FEMU_SVC_OK;
@@ -1582,6 +1591,10 @@ static femu_svc_err_t fs_prepare_expressions(const femu_json_val_t *step, femu_a
         femu_svc_err_t err = fs_decode_operand(inputs ? &inputs->u.array_val.items[k] : expr, arena, message, check, NULL, 0, false);
         if (err != FEMU_SVC_OK) return err;
       }
+    }
+    for (size_t j = 0; !aggregate && !fs_stage_is(op, "distinct") && j < fields->u.object_val.count; ++j) {
+      femu_svc_err_t err = fs_check_map_keys(fields->u.object_val.members[j].value, arena, message);
+      if (err != FEMU_SVC_OK) return err;
     }
   }
   return FEMU_SVC_OK;
@@ -1972,9 +1985,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       static const char coercion[] = "Cannot coerce Float64 (";
       bool unobserved = (!strncmp(detail, "Unsupported language_code: ", 27) && strcmp(detail + 27, "auto") && strcmp(detail + 27, "not a language")) ||
           !strncmp(detail, "FS_TEXT_QUERY: ", 15) || strncmp(detail, coercion, sizeof(coercion) - 1) == 0;
-      if (!strncmp(detail, "The argument '", 14) || !strncmp(detail, "map_set keys ", 13) ||
-          !strcmp(detail, "Cannot join non-string types.") || !strncmp(detail, "log(...) base", 13) ||
-          !strcmp(detail, "timestamp_trunc(...) given an invalid timezone") || !strcmp(detail, "timestamp_extract(...) given an invalid timezone"))
+      if (strict_profile && !unobserved)
         unobserved = !fs_shape_recorded(shape_root, detail, producer != NULL);
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(detail), femu_slice_from_cstr(""), unobserved, status, reason, ct, out);
     }

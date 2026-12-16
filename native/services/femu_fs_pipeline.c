@@ -924,6 +924,8 @@ static Error check_index_or_join(const Env *env, const char *name, Policy policy
     if (env->strict && ((missing && (wrong || invalid_element)) || (wrong > 1 && !first)))
       return refusal(env, name, "ambiguous invalid arguments");
     if (missing) { *done = true; return FEMU_SVC_OK; }
+    for (size_t i = 0; (!wrong || first) && i < v[0].u.array_val.count; ++i)
+      if (v[0].u.array_val.items[i].kind == FEMU_VAL_BYTES) return refusal(env, name, "byte-array joining is unobserved");
     if (wrong) return refusal(env, name, !first ? "array argument type is unobserved" :
         first == 1 ? "delimiter type is unobserved" : "null replacement type is unobserved");
     if (invalid_element) return invalid(env, "Cannot join non-string types.");
@@ -1179,8 +1181,11 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
     *out = a.kind == FEMU_VAL_INT64 ? a : real(trunc(number(a)));
     return FEMU_SVC_OK;
   }
-  if ((is(op, "minimum_n") || is(op, "maximum_n")) && a.kind == FEMU_VAL_ARRAY && b.kind == FEMU_VAL_INT64)
+  if ((is(op, "minimum_n") || is(op, "maximum_n")) && a.kind == FEMU_VAL_ARRAY && b.kind == FEMU_VAL_INT64) {
+    if (b.u.int64_val < 0)
+      return refusal(env, is(op, "maximum_n") ? "maximum_n" : "minimum_n", "negative count refusal is unobserved");
     return extrema(env, a, b.u.int64_val, is(op, "maximum_n"), out);
+  }
   if ((is(op, "dot_product") || is(op, "euclidean_distance") || is(op, "cosine_distance")) &&
       a.kind == FEMU_VAL_VECTOR && b.kind == FEMU_VAL_VECTOR) {
     if (!a.u.vector_val.count || a.u.vector_val.count != b.u.vector_val.count) return UNSUPPORTED;
@@ -1559,7 +1564,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
       }
       ++slashes;
     }
-    return UNSUPPORTED;
+    return refusal(env, "reference_slice", "unrecorded argument shape");
   }
 
   if (is(op, "conditional") && n == 3) {
@@ -1628,7 +1633,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     }
     if (take < 0 && is(op, "array_first_n")) return invalid(env, "The function `array_first_n(...)` requires non-negative count.");
     if (take < 0 && is(op, "array_last_n")) return invalid(env, "The function `array_last_n(...)` requires non-negative count.");
-    if (take < 0) return INVALID;
+    if (take < 0) return refusal(env, "array_slice", "negative length error text is unobserved");
     size_t begin = (size_t)femu_pipeline_boundary(0, count, start < 0 ? 0 : (uint64_t)start);
     size_t end = (size_t)femu_pipeline_boundary(begin, count, (uint64_t)take);
     *out = a;
@@ -1708,6 +1713,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     int64_t pos = b.u.int64_val;
     if (pos < 0) for (size_t i = 0; i < x.len; ++i)
       if (a.kind == FEMU_VAL_BYTES || (x.ptr[i] & 192U) != 128U) ++pos;
+    if (pos < 0 && env->strict) return refusal(env, "substring", "a negative position before the start");
     size_t start = 0, end = 0;
     for (size_t i = 0; i < x.len; ++i) {
       if (a.kind == FEMU_VAL_BYTES || (x.ptr[i] & 192U) != 128U) {
@@ -1781,7 +1787,8 @@ static bool identity_name(const femu_json_member_t *item) {
   return document_name(item->key) && document_name(str(item->value, "fieldReferenceValue"));
 }
 
-static Error project(const Env *env, const Row *row, const Json *fields, bool group, bool select, Value *map) {
+/* `group` is the stage whose groups the fields make, or NULL. */
+static Error project(const Env *env, const Row *row, const Json *fields, const char *group, bool select, Value *map) {
   if (!fields || fields->u.object_val.count > 64) return INVALID;
   for (size_t j = 0; j < fields->u.object_val.count; ++j) {
     const femu_json_member_t *item = &fields->u.object_val.members[j];
@@ -1791,7 +1798,7 @@ static Error project(const Env *env, const Row *row, const Json *fields, bool gr
     bool absent;
     Error rc = eval(env, row, item->value, 0, &v, &absent);
     if (group && env->strict && rc == INVALID)
-      return refusal(env, "distinct", "a refusal inside this stage's expression");
+      return refusal(env, group, "a refusal inside this stage's expression");
     if (rc == UNSUPPORTED && env->detail && !*env->detail && get(item->value, "functionValue")) {
       femu_slice_t op = str(get(item->value, "functionValue"), "name");
       return femu_pipeline_unknown_function(env, op);
@@ -1920,7 +1927,7 @@ static Error group_rows(const Env *env, const Json *fields, const Json *acc, Row
   }
   for (size_t i = 0; i < *n; ++i) {
     Value map = {.kind = FEMU_VAL_MAP};
-    TRY(project(env, &(*rows)[i], fields, true, false, &map));
+    TRY(project(env, &(*rows)[i], fields, acc ? "aggregate" : "distinct", false, &map));
     femu_slice_t k;
     TRY(key(env, &map, &k));
     size_t bucket = femu_crc32_ieee(k) % cap;
@@ -2609,7 +2616,7 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       for (size_t i = 0; i < *n; ++i) {
         Row *r = &(*rows)[i];
         Value map = select ? (Value){.kind = FEMU_VAL_MAP} : r->fields_map;
-        TRY(project(env, r, fields, false, select, &map));
+        TRY(project(env, r, fields, NULL, select, &map));
         if (select) {
           femu_slice_t name = {0};
           for (size_t j = 0; j < fields->u.object_val.count; ++j)
