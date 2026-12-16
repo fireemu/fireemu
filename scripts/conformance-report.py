@@ -822,7 +822,7 @@ def run_target(target: str, log_path: Path, provenance: dict) -> tuple[int, str,
         env["FEMU_REPORT_TARGET"] = "1"
     t0 = time.monotonic()
     proc = subprocess.run(
-        ["make", "--no-print-directory", target],
+        ["make", "--no-print-directory", "--keep-going", target],
         cwd=ROOT,
         env=env,
         stdout=subprocess.PIPE,

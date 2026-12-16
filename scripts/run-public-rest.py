@@ -9,7 +9,8 @@ or expect a product's default port, so they run alone after the others. FEMU_PUB
 (default 6; 1 keeps the queue's order). A closed connection holds its local port for 30 s on macOS, which has 16,384
 of them, so no comparison starts while the system has more than SOCKETS_HELD TCP control blocks (a closed loopback
 connection leaves two; netstat does not list them). The output of a comparison is printed whole when it ends, followed by
-`[public-rest] ok ID`. After a failure nothing more is started, and the exit status is 1.
+`[public-rest] ok ID`. A failure does not stop the others, so one run
+names every failure; the exit status is then 1.
 """
 
 import os
@@ -98,8 +99,6 @@ class Pool:
         for name, command in jobs:
             while len(self.active) >= limit:
                 self.reap()
-            if self.failed:
-                break
             self.wait_for_ports()
             self.start(name, command)
         while self.active:
@@ -131,8 +130,7 @@ def main():
             pool.run(jobs, 1)
         else:
             pool.run([job for job in jobs if job[0] not in EXCLUSIVE], limit)
-            if not pool.failed:
-                pool.run([job for job in jobs if job[0] in EXCLUSIVE], 1)
+            pool.run([job for job in jobs if job[0] in EXCLUSIVE], 1)
     finally:
         pool.stop()
     slowest = ", ".join(f"{name} {seconds:.0f}s" for seconds, name in sorted(pool.times, reverse=True)[:8])
