@@ -27,6 +27,7 @@
   X(test_strict_firestore_3_grpc_admin_requests) \
   X(test_strict_firestore_3_decode_texts) \
   X(test_firestore_value_clock_and_query_reasons) \
+  X(test_firestore_refusals_stay_with_their_request) \
   X(test_strict_firestore_3_query_bound_refusals) \
   X(test_strict_firestore_3_query_count_protojson) \
   X(test_strict_firestore_3_explain_options) \
@@ -2738,6 +2739,102 @@ static FEMU_TEST_NOINLINE void test_firestore_value_clock_and_query_reasons(void
     sf_close(&c);
   }
 }
+
+#define SF3_VECTOR(x) "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[" x "]}}}}}"
+static FEMU_TEST_NOINLINE void test_firestore_refusals_stay_with_their_request(void) {
+  for (int strict = 0; strict <= 1; ++strict) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t body;
+    /* The second write of the batch has a refusal of its own, whose text is not the vector's. */
+    const char *batch = "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/qn/a\",\"fields\":{\"v\":" SF3_VECTOR("{\"doubleValue\":\"NaN\"}") "}}},"
+                        "{\"update\":{\"name\":\"" FSC_NAME "/qn/b\",\"fields\":{\"big\":{\"stringValue\":\"%s\"}}}}]}";
+    size_t size = 1100000U;
+    char *big = (char *)malloc(size + 1U), *request = (char *)malloc(size + 1024U);
+    CHECK(big != NULL && request != NULL);
+    memset(big, 'x', size);
+    big[size] = 0;
+    snprintf(request, size + 1024U, batch, big);
+    CHECK(sf3_post(&c, "batchWrite", request, &body) == 200U);
+    const char *text = "Vector cannot contain NaN values.";
+    CHECK(fsc_has(body, text));
+    size_t seen = 0U;
+    for (size_t i = 0U; i + strlen(text) <= body.len; i++) seen += !memcmp(body.ptr + i, text, strlen(text));
+    CHECK(seen == 1U);
+    free(big);
+    free(request);
+
+    /* A valid member in the other spelling is not the one that is named. */
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", SF3_DBS "/(default)/documents/qn/d", "", "owner",
+                  "{\"fields\":{\"a\":{\"integer_value\":\"1\"},\"b\":{\"stringValue\":1}}}", &body) == 400U);
+    CHECK(fsc_has(body, "stringValue must be a string"));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", SF3_DBS "/(default)/documents/qn/d", "", "owner",
+                  "{\"fields\":{\"a\":{\"integer_value\":\"1\"}}}", &body) == 200U);
+    CHECK(fsc_has(body, "\"a\":{\"integerValue\":\"1\"}"));
+
+    /* RunQuery leaves a text in the request's arena. A Write stream that fails without one does not answer it. */
+    uint8_t from[64], order[32], ref[8], pb[256], req[512];
+    size_t sn = sf3_pb_query(from, NULL, 0U, NULL);
+    size_t on = fsc_pb_bytes(order, 0U, 1U, ref, fsc_pb_str(ref, 0U, 2U, "n"));
+    on += m5_pb_varint_field(order + on, 2U, 7U);
+    sn = fsc_pb_bytes(from, sn, 4U, order, on);
+    const char *msg = NULL;
+    femu_arena_t own;
+    CHECK(femu_arena_init(&own, 4096U));
+    femu_arena_t shared = c.arena;
+    c.arena = own;
+    CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, from, sn, -1), &msg, NULL) == 3U);
+    CHECK(msg != NULL && strstr(msg, "order direction 7") != NULL);
+    femu_arena_destroy(&c.arena);
+    c.arena = shared;
+    femu_grpc_write_stream_t *ws = femu_services_write_stream_create(&c.svc);
+    CHECK(ws != NULL);
+    uint8_t doc[128], write[192], mask[8];
+    size_t dn = fsc_pb_str(doc, 0U, 1U, FSC_NAME "/qn/w");
+    size_t wn = fsc_pb_bytes(write, 0U, 1U, doc, dn);
+    wn = fsc_pb_bytes(write, wn, 3U, mask, fsc_pb_str(mask, 0U, 1U, ""));
+    for (int step = 0; step < 2; ++step) {
+      size_t n = step ? fsc_pb_bytes(pb, 0U, 3U, write, wn) : fsc_pb_str(pb, 0U, 1U, "projects/p1/databases/(default)");
+      uint32_t st = 99U;
+      uint8_t *framed = NULL;
+      size_t flen = 0U;
+      bool mutated = false;
+      CHECK(femu_services_write_stream_step(&c.svc, ws, femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(pb, n),
+                                            c.now, &c.arena, &st, &msg, &framed, &flen, &mutated));
+      free(framed);
+      CHECK(st == (step ? 3U : 0U));
+    }
+    CHECK(msg != NULL && strstr(msg, "order direction") == NULL);
+    femu_services_write_stream_destroy(ws);
+
+    /* Listen refuses findNearest whatever it holds, but a clause that is cut off is a broken message. */
+    for (int cut = 0; cut < 2; ++cut) {
+      uint8_t sq[64], qt[128], tgt[160], lreq[256];
+      size_t qn = sf3_pb_query(sq, NULL, 0U, NULL);
+      sq[qn++] = 0x4aU;
+      sq[qn++] = cut ? 0x7fU : 0x00U;
+      size_t tn = fsc_pb_str(qt, 0U, 1U, FSC_NAME);
+      tn = fsc_pb_bytes(qt, tn, 2U, sq, qn);
+      size_t gn = fsc_pb_bytes(tgt, 0U, 2U, qt, tn);
+      gn += m5_pb_varint_field(tgt + gn, 5U, 2U);
+      size_t ln = fsc_pb_str(lreq, 0U, 1U, "projects/p1/databases/(default)");
+      ln = fsc_pb_bytes(lreq, ln, 2U, tgt, gn);
+      femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(&c.svc);
+      CHECK(ls != NULL);
+      uint32_t st = 99U;
+      uint8_t *framed = NULL;
+      size_t flen = 0U;
+      CHECK(femu_services_listen_stream_step(&c.svc, ls, femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(lreq, ln),
+                                             c.now, &c.arena, &st, &msg, &framed, &flen));
+      CHECK(st == (cut ? 3U : 0U) && (cut || flen > 0U));
+      if (cut) CHECK(msg != NULL && !strcmp(msg, "Malformed StructuredQuery"));
+      free(framed);
+      femu_services_listen_stream_destroy(ls);
+    }
+    sf_close(&c);
+  }
+}
+#undef SF3_VECTOR
 
 /* The REST adapter keeps the typed query refusal in both profiles. The profile still determines cursor arity. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_query_bound_refusals(void) {

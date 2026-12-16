@@ -1577,16 +1577,19 @@ static size_t fs_effective_value_keys(const femu_json_val_t *value, const femu_j
   return count;
 }
 
+/* The payload of a value that has only this member, in either spelling. */
+static const femu_json_val_t *fs_value_payload(const femu_json_val_t *value, const char *name) {
+  const femu_json_member_t *only = NULL;
+  if (fs_effective_value_keys(value, &only) != 1U) return NULL;
+  return femu_slice_eq(fs_value_key(only->key), femu_slice_from_cstr(name)) ? only->value : NULL;
+}
+
 /* A vector is one scalar despite the map and array used to encode it. */
 static const femu_json_val_t *fs_vector_array_payload(const femu_json_val_t *fields) {
   if (!fields || fields->kind != FEMU_JSON_OBJECT || fields->u.object_val.count != 2U) return NULL;
-  const femu_json_val_t *kind = femu_json_object_get(fields, femu_slice_from_cstr("__type__"));
-  const femu_json_val_t *value = femu_json_object_get(fields, femu_slice_from_cstr("value"));
-  const femu_json_val_t *name = femu_json_object_get(kind, femu_slice_from_cstr("stringValue"));
-  if (!name || name->kind != FEMU_JSON_STRING || fs_effective_value_keys(kind, NULL) != 1U ||
-      !femu_slice_eq(name->u.str_val, femu_slice_from_cstr("__vector__")) ||
-      !value || value->kind != FEMU_JSON_OBJECT || fs_effective_value_keys(value, NULL) != 1U) return NULL;
-  return femu_json_object_get(value, femu_slice_from_cstr("arrayValue"));
+  const femu_json_val_t *name = fs_value_payload(femu_json_object_get(fields, femu_slice_from_cstr("__type__")), "stringValue");
+  if (!name || name->kind != FEMU_JSON_STRING || !femu_slice_eq(name->u.str_val, femu_slice_from_cstr("__vector__"))) return NULL;
+  return fs_value_payload(femu_json_object_get(fields, femu_slice_from_cstr("value")), "arrayValue");
 }
 
 static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_json_value_path_t *path,
@@ -1595,7 +1598,8 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
   const femu_json_member_t *member;
   if (fs_effective_value_keys(v, &member) != 1U) return "a value must have exactly one *Value key";
   const femu_json_val_t *payload = member->value;
-  if (femu_slice_eq(member->key, femu_slice_from_cstr("integerValue"))) {
+  const femu_slice_t tag = fs_value_key(member->key);
+  if (femu_slice_eq(tag, femu_slice_from_cstr("integerValue"))) {
     if (payload->kind == FEMU_JSON_INT64) return NULL;
     if (payload->kind != FEMU_JSON_STRING)
       return payload->kind == FEMU_JSON_DOUBLE ? "integerValue must be an int64" : "integerValue must be a string or number";
@@ -1609,8 +1613,7 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
     (void)sbuf_puts(&buf, " is not an int64");
     return fs_finish_value_problem(&buf, out_oom);
   }
-  if (femu_slice_eq(member->key, femu_slice_from_cstr("bytesValue")) ||
-      femu_slice_eq(member->key, femu_slice_from_cstr("bytes_value"))) {
+  if (femu_slice_eq(tag, femu_slice_from_cstr("bytesValue"))) {
     if (payload->kind != FEMU_JSON_STRING) return "bytesValue must be a base64 string";
     if (femu_fs_create_bytes_valid(payload->u.str_val)) return NULL;
     if (!path) return "invalid base64";
@@ -1622,9 +1625,9 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
     if (!text) return NULL;
     return fs_json_value_refusal(arena, path, "bytes_value", "TYPE_BYTES", FEMU_GOOGLE_LITERAL, femu_slice_from_cstr(text), out_oom);
   }
-  if (femu_slice_eq(member->key, femu_slice_from_cstr("booleanValue")))
+  if (femu_slice_eq(tag, femu_slice_from_cstr("booleanValue")))
     return payload->kind == FEMU_JSON_BOOL ? NULL : "booleanValue must be a boolean";
-  if (femu_slice_eq(member->key, femu_slice_from_cstr("referenceValue"))) {
+  if (femu_slice_eq(tag, femu_slice_from_cstr("referenceValue"))) {
     if (payload->kind != FEMU_JSON_STRING) return "referenceValue must be a string";
     if (deferred && !deferred->timestamp_range && deferred->kind == 0U) {
       deferred->kind = fs_stored_reference_error(payload->u.str_val);
@@ -1632,9 +1635,9 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
     }
     return NULL;
   }
-  if (femu_slice_eq(member->key, femu_slice_from_cstr("stringValue")))
+  if (femu_slice_eq(tag, femu_slice_from_cstr("stringValue")))
     return payload->kind == FEMU_JSON_STRING ? NULL : "stringValue must be a string";
-  if (femu_slice_eq(member->key, femu_slice_from_cstr("timestampValue"))) {
+  if (femu_slice_eq(tag, femu_slice_from_cstr("timestampValue"))) {
     const char *problem = fs_json_timestamp_value_problem(arena, path, payload, out_oom);
     /* Syntax fails during JSON conversion. Range checks follow conversion of every write. */
     if (deferred && problem == kFsTimestampRange) {
@@ -1643,10 +1646,10 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
     }
     return problem;
   }
-  if (femu_slice_eq(member->key, femu_slice_from_cstr("geoPointValue"))) return fs_json_geopoint_problem(payload, NULL);
-  if (femu_slice_eq(member->key, femu_slice_from_cstr("nullValue")))
+  if (femu_slice_eq(tag, femu_slice_from_cstr("geoPointValue"))) return fs_json_geopoint_problem(payload, NULL);
+  if (femu_slice_eq(tag, femu_slice_from_cstr("nullValue")))
     return fs_json_null_payload(payload) ? NULL : "nullValue must be null, a string, or an integer";
-  if (femu_slice_eq(member->key, femu_slice_from_cstr("doubleValue"))) {
+  if (femu_slice_eq(tag, femu_slice_from_cstr("doubleValue"))) {
     if (payload->kind == FEMU_JSON_INT64 || payload->kind == FEMU_JSON_DOUBLE) return NULL;
     if (payload->kind != FEMU_JSON_STRING) return "doubleValue must be a number";
     double parsed;
@@ -1658,8 +1661,8 @@ static const char *fs_json_value_problem_ex(const femu_json_val_t *v, const fs_j
     (void)sbuf_puts(&buf, " is not a number");
     return fs_finish_value_problem(&buf, out_oom);
   }
-  bool map = femu_slice_eq(member->key, femu_slice_from_cstr("mapValue"));
-  if (!map && !femu_slice_eq(member->key, femu_slice_from_cstr("arrayValue")))
+  bool map = femu_slice_eq(tag, femu_slice_from_cstr("mapValue"));
+  if (!map && !femu_slice_eq(tag, femu_slice_from_cstr("arrayValue")))
     return fs_json_unknown_value_problem(arena, path, member->key, out_oom);
   if (payload->kind != FEMU_JSON_OBJECT) return map ? "mapValue must be an object" : "arrayValue must be an object";
   const femu_json_val_t *items = femu_json_object_get(payload, femu_slice_from_cstr(map ? "fields" : "values"));
@@ -13389,6 +13392,7 @@ static void fs_batch_write_apply(femu_services_t *svc,
     bool has_mut = false;
     femu_tx_entry_t *matched_tx = NULL;
     svc->fs_err_detail = NULL;
+    s_fs_map_detail = NULL;
     femu_svc_err_t werr = stage_write_batch(svc, FEMU_FS_ROUTE_BATCH_WRITE, proj, db, &ops[i], 1U, false, femu_slice_from_bytes(NULL, 0U),
                                             auth, admin_bypass, now, arena, &final_tree, &staged, &commit_ns,
                                             &has_mut, &matched_tx, NULL, !as_pb);
@@ -18077,10 +18081,8 @@ static bool pb_parse_structured_query_counted(femu_slice_t pb,
       return false;
     }
     pos = next;
-    if (listen && fno == 9U && wt == 2U) {
-      out->find_nearest.present = true;
-      return true;
-    }
+    /* Listen refuses the clause whatever it holds, but a broken query stays broken. */
+    if (listen && fno == 9U && wt == 2U) out->find_nearest.present = true;
     if (fno == 2U && wt == 2U) {
       uint32_t pf = 0U, pl = 0U;
       if (FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)owned.ptr, lim, pos, lim, &pf, &pl) != 0U) {
@@ -18104,6 +18106,7 @@ static bool pb_parse_structured_query_counted(femu_slice_t pb,
     }
   }
   if (selectors) *selectors = from_cnt;
+  if (out->find_nearest.present) return true;
   if (from_cnt > 1U) return fs_decode_refuse("StructuredQuery.from cannot have more than one collection selector.");
 
   femu_query_order_t *ords = NULL;
@@ -20820,6 +20823,7 @@ static bool write_stream_step(bool web, femu_services_t *svc,
   if (svc == NULL || ws == NULL) return false;
   ws->terminal = FEMU_WRITE_TERMINAL_ORDINARY;
   s_fs_map_detail = NULL;
+  s_fs_decode_detail = NULL;
   svc->fs_err_detail = NULL;
 
   if (!web && femu_grpc_invalid_string(femu_slice_from_cstr("/google.firestore.v1.Firestore/Write"), pb_msg, arena,
@@ -22585,6 +22589,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
   *out_framed_len = 0U;
   if (svc == NULL || ls == NULL) return false;
   s_fs_map_detail = NULL;
+  s_fs_decode_detail = NULL;
   svc->fs_err_detail = NULL;
   if (!ls->bound_db) {
     *out_grpc_status = FEMU_GRPC_OK;
@@ -22988,6 +22993,7 @@ static uint32_t wc_listen_query_target(const femu_json_val_t *query, svc_buf_t *
       }
       if (filter) {
         s_fs_map_detail = NULL;
+        s_fs_decode_detail = NULL;
         *error = unary ? fs_rq_unary_filter(filter, false, &decoded) : fs_rq_field_filter(filter, target->arena, &decoded);
         if (*error == kFsQueryJsonRefused) *error = s_fs_map_detail;
         if (*error) return *error == kFsQueryOom ? FEMU_GRPC_RESOURCE_EXHAUSTED : FEMU_GRPC_INVALID_ARGUMENT;

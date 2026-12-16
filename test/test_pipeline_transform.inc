@@ -257,6 +257,9 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     if (strcmp(order, want)) fprintf(stderr, "nearest row %zu: %s, want %s\n", i, order, want);
     CHECK(!strcmp(order, want));
   }
+  const char *window = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/near\"}]},{\"name\":\"limit\",\"args\":[{\"integer_value\":\"1\"}]},"
+                       "{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"v\":{\"fieldReferenceValue\":\"v\"}}}}]}]}}}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", window, &body) == 200U && fsc_has(body, "{\"fields\":{\"v\":{\"mapValue\""));
   const char *scalars = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{"
 #define FSC_DISTANCE(name) "\"" name "\":{\"functionValue\":{\"name\":\"" name "\",\"args\":[" FSC_VECTOR("3.0", "0.0") "," FSC_VECTOR("3.0", "4.0") "]}}"
       FSC_DISTANCE("dot_product") "," FSC_DISTANCE("euclidean_distance") "," FSC_DISTANCE("cosine_distance") "}}}]}]}}}";
@@ -269,6 +272,8 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     {"{\"map_value\":{\"fields\":{\"string_value\":{\"mapValue\":{\"fields\":{\"z\":{\"boolean_value\":true}}}}}}}",
      "{\"mapValue\":{\"fields\":{\"string_value\":{\"mapValue\":{\"fields\":{\"z\":{\"booleanValue\":true}}}}}}}"},
     {"{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\",\"fooValue\":null}]}}", NULL},
+    {FSC_VECTOR("\"NaN\"", "1.0"), NULL},
+    {"{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[]}}}}}", NULL},
   };
   for (size_t i = 0; i < sizeof(spelled) / sizeof(*spelled); ++i) {
     char request[1024], want[256];
@@ -278,8 +283,8 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     snprintf(want, sizeof(want), "\"x\":%s", spelled[i].stored ? spelled[i].stored : "");
     CHECK(spelled[i].stored ? code == 200U && fsc_has(body, want) : code == 400U);
   }
-#undef FSC_DISTANCE
 #undef FSC_VECTOR
+#undef FSC_DISTANCE
   const char *catalog = "[{\"index\":{\"name\":\"projects/p1/databases/(default)/collectionGroups/pipe/indexes/words\",\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"title\",\"searchConfig\":{\"textSpec\":{\"indexSpecs\":[{\"indexType\":\"TOKENIZED\",\"matchType\":\"MATCH_GLOBALLY\"}]}}}]},\"xFirebaseTestd\":{\"state\":\"READY\"}}]";
   femu_json_val_t entries;
   CHECK(femu_json_parse(femu_slice_from_cstr(catalog), &arena, &entries) == FEMU_JSON_OK);

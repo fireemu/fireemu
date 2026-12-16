@@ -429,7 +429,17 @@ static const char *fs_pipeline_value_problem(const femu_json_val_t *value, femu_
     const char *error = fs_pipeline_value_problem(entry, arena, oom);
     if (error || *oom) return error;
   }
-  return NULL;
+  const femu_json_val_t *vector = map ? fs_vector_array_payload(items) : NULL;
+  const femu_json_val_t *elements = fs_pipeline_member(vector, "values", NULL);
+  if (!vector) return NULL;
+  if (!elements || elements->kind != FEMU_JSON_ARRAY || !elements->u.array_val.count) return "Cannot have a zero length vector.";
+  for (size_t i = 0U; i < elements->u.array_val.count; ++i) {
+    const femu_json_val_t *number = fs_value_payload(&elements->u.array_val.items[i], "doubleValue");
+    double parsed;
+    if (number && number->kind == FEMU_JSON_STRING && fs_parse_double_text(number->u.str_val, &parsed) && isnan(parsed))
+      return "Vectors cannot contain NaN values.";
+  }
+  return elements->u.array_val.count > FEMU_MAX_VECTOR_DIMENSIONS ? "Vectors must be at most 2048 dimensions." : NULL;
 }
 
 static const char *fs_pipeline_stage_args_problem(const femu_json_val_t *stage, femu_arena_t *arena, bool *oom) {
@@ -1073,9 +1083,9 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     const femu_json_val_t *param = &params->u.array_val.items[0];
     bool offset = femu_slice_eq(op->u.str_val, femu_slice_from_cstr("offset"));
     if (offset || femu_slice_eq(op->u.str_val, femu_slice_from_cstr("limit"))) {
-      const femu_json_val_t *number = femu_json_object_get(param, femu_slice_from_cstr("integerValue"));
+      const femu_json_val_t *number = fs_value_payload(param, "integerValue");
       int64_t n = 0;
-      if (param->kind != FEMU_JSON_OBJECT || fs_effective_value_keys(param, NULL) != 1U || !number ||
+      if (!number ||
           !((number->kind == FEMU_JSON_INT64 && (n = number->u.int64_val, true)) ||
             (number->kind == FEMU_JSON_STRING && parse_i64_decimal_slice(number->u.str_val, &n))))
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
@@ -1093,10 +1103,9 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       if (offset) window->start = boundary;
       else window->end = boundary;
     } else if (femu_slice_eq(op->u.str_val, femu_slice_from_cstr("select")) && selection == NULL && !plan.has_removals) {
-      const femu_json_val_t *map = femu_json_object_get(param, femu_slice_from_cstr("mapValue"));
+      const femu_json_val_t *map = fs_value_payload(param, "mapValue");
       const femu_json_val_t *fields = femu_json_object_get(map, femu_slice_from_cstr("fields"));
-      if (param->kind != FEMU_JSON_OBJECT || fs_effective_value_keys(param, NULL) != 1U ||
-          !map || map->kind != FEMU_JSON_OBJECT || map->u.object_val.count != 1U ||
+      if (!map || map->kind != FEMU_JSON_OBJECT || map->u.object_val.count != 1U ||
           !fields || fields->kind != FEMU_JSON_OBJECT)
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
       if (fields->u.object_val.count > 64U) {
