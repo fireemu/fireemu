@@ -8,6 +8,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
+#include "femu_process_group.h"
 #include "femu_functions_pal.h"
 #include "femu_auth_blocking.h"
 #include "femu_functions.h"
@@ -1262,7 +1263,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
 #ifndef _WIN32
   if (pid == 0) {
     /* Dedicated worker process group so supervisor teardown kills all worker descendants cleanly. */
-    (void)setpgid(0, 0);
+    (void)femu_process_group_lead(0);
     (void)dup2(p_in[0], STDIN_FILENO);
     (void)dup2(p_out[1], STDOUT_FILENO);
     (void)dup2(p_err[1], STDERR_FILENO);
@@ -1280,9 +1281,9 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   for (size_t i = 0U; i < ecnt; i++) free(envp[i]);
   free(envp);
 
-  /* Also call `setpgid(pid, pid)` in parent to eliminate child startup race before signaling `-pgid`. */
+  /* Also set the group in the parent to eliminate child startup race before signaling `-pgid`. */
 #ifndef _WIN32
-  (void)setpgid(pid, pid);
+  (void)femu_process_group_lead(pid);
 #endif
 
   close(p_in[0]);

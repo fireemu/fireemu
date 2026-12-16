@@ -75,7 +75,7 @@ typedef struct {
   uint16_t http_port;        /* Control HTTP/1.1 port (`0` = OS-assigned ephemeral) */
   uint16_t firestore_port;   /* Multiplexed HTTP/1.1 REST + `h2c` gRPC port (`0` = OS-assigned) */
   const char *project_id;    /* Default `"demo-fireemu"`, `1..=63` `[a-z0-9-]` */
-  int *ready_error;         /* CLI reports publication errors after the banner and skips the reactor. */
+  bool defer_ready;          /* Keep ready.json back until femu_server_publish_ready (the CLI's banner comes first) */
   const char *ready_file;    /* Optional atomic `ready.json` path */
   const char *control_token_override; /* Optional 64-hex token override (`--control-token`) */
   bool owner_stdin;          /* Shut down cleanly when `STDIN_FILENO` reaches EOF */
@@ -372,6 +372,8 @@ typedef struct femu_server {
   bool storage_capability_published;
 
   femu_ready_file_t ready_file, hub_locator;
+  char *ready_pending;       /* The deferred descriptor. It holds the control token: wiped when published or destroyed. */
+  size_t ready_pending_len;
   const char *functions_source;
   bool clock_start_pinned;
   uint64_t ttl_sweep_interval_seconds;
@@ -457,6 +459,8 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
 bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_config_t *cfg,
                                        femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings,
                                        bool (*restore)(femu_server_t *, void *), void *context);
+/* Publishes the ready.json that `defer_ready` kept back. Returns 0, or the errno of the failure. */
+int femu_server_publish_ready(femu_server_t *srv, const char *path);
 void femu_server_destroy(femu_server_t *srv);
 
 /* Run one non-blocking reactor turn (`timeout_ms`: `0` = non-blocking, `>0` = bounded wait).

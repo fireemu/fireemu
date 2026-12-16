@@ -5936,16 +5936,17 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     wipe_bytes(env, sizeof(env));
     wipe_bytes(storage_env, sizeof(storage_env));
     wipe_bytes(st_userinfo, sizeof(st_userinfo));
-    errno = 0;
-    bool published = !ready_requested || (dn > 0 && (size_t)dn < sizeof(desc) &&
-                     femu_ready_file_publish(&srv->ready_file, cfg->ready_file,
-                                             femu_slice_from_bytes((const uint8_t *)desc, (size_t)dn)));
-    int publish_error = errno;
+    bool published = !ready_requested;
+    if (ready_requested && dn > 0 && (size_t)dn < sizeof(desc)) {
+      srv->ready_pending = malloc((size_t)dn);
+      if (srv->ready_pending != NULL) {
+        memcpy(srv->ready_pending, desc, (size_t)dn);
+        srv->ready_pending_len = (size_t)dn;
+        published = cfg->defer_ready || femu_server_publish_ready(srv, cfg->ready_file) == 0;
+      }
+    }
     wipe_bytes(desc, sizeof(desc));
-    if (!published && cfg->ready_error) {
-      *cfg->ready_error = publish_error ? publish_error : EINVAL;
-      srv->stop_requested = true;
-    } else if (!published) {
+    if (!published) {
       femu_server_destroy(srv);
       return false;
     }
@@ -5954,8 +5955,26 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   return true;
 }
 
+static void drop_pending_ready(femu_server_t *srv) {
+  if (srv->ready_pending != NULL) wipe_bytes(srv->ready_pending, srv->ready_pending_len);
+  free(srv->ready_pending);
+  srv->ready_pending = NULL;
+  srv->ready_pending_len = 0U;
+}
+
+int femu_server_publish_ready(femu_server_t *srv, const char *path) {
+  if (srv->ready_pending == NULL) return EINVAL;
+  errno = 0;
+  bool published = femu_ready_file_publish(&srv->ready_file, path,
+                                           femu_slice_from_bytes((const uint8_t *)srv->ready_pending, srv->ready_pending_len));
+  int error = published ? 0 : (errno ? errno : EINVAL);
+  drop_pending_ready(srv);
+  return error;
+}
+
 void femu_server_destroy(femu_server_t *srv) {
   if (srv == NULL) return;
+  drop_pending_ready(srv);
   femu_rc_destroy(srv);
   femu_ready_file_withdraw(&srv->ready_file);
   femu_ready_file_withdraw(&srv->hub_locator);

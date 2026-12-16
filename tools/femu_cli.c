@@ -2324,8 +2324,7 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
 
-  int ready_error = 0;
-  cfg.ready_error = &ready_error;
+  cfg.defer_ready = true;
   femu_server_t srv;
   bool started = femu_server_init_with_suite_import(&srv, &cfg, import_document,
                                                     import_accounts ? &artifact_config.project : NULL,
@@ -2391,6 +2390,8 @@ static int cmd_up(int argc, char **argv) {
               !strcmp(argv[1], "__exec-daemon") ? "exec" : "up", debug);
     fflush(stdout);
   }
+  /* `exec` shares this stdout and starts its command when the file appears, so the file comes after the banner. */
+  int ready_error = cfg.ready_file != NULL && *cfg.ready_file ? femu_server_publish_ready(&srv, cfg.ready_file) : 0;
   if (ready_error) fprintf(stderr, "error: ready file: %s (os error %d)\n", strerror(ready_error), ready_error);
   int rc = ready_error ? 1 : up_run_watched(&srv, &cfg, &owned);
   if (!log_quiet) femu_cli_announce_stop(srv.stop_signal);

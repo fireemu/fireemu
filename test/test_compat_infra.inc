@@ -18,6 +18,8 @@
   X(test_compat_infra_server_profile)           \
   X(test_compat_infra_server_rules_at_init)     \
   X(test_compat_infra_route_tables_decline)     \
+  X(test_compat_infra_ready_after_banner)       \
+  X(test_compat_infra_process_group)            \
   X(test_compat_infra_cli)                      \
   X(test_compat_infra_auth_token_flags)
 
@@ -1226,6 +1228,88 @@ static int ci_run_cli(const char *const *args, char *out, size_t out_cap, char *
   int wstatus = 0;
   CHECK(waitpid(pid, &wstatus, 0) == pid && WIFEXITED(wstatus));
   return WEXITSTATUS(wstatus);
+}
+
+/* A parent and its new child both make the child a group leader, as `exec` and the Functions workers do. Neither call may
+ * report a failure, whichever comes first. On a loaded macOS machine bare setpgid calls fail for about 1 child in 300. */
+static FEMU_TEST_NOINLINE void test_compat_infra_process_group(void) {
+  /* A session leader always gets EPERM from setpgid although it leads its group: the refusal alone is no failure. */
+  pid_t leader = fork();
+  CHECK(leader >= 0);
+  if (leader == 0) {
+    if (setsid() < 0 || setpgid(0, 0) == 0 || errno != EPERM) _exit(2);
+    _exit(femu_process_group_lead(0) == 0 ? 0 : 1);
+  }
+  int leader_status = 0;
+  CHECK(waitpid(leader, &leader_status, 0) == leader && WIFEXITED(leader_status) && WEXITSTATUS(leader_status) == 0);
+  for (int i = 0; i < 1500; i++) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) _exit(femu_process_group_lead(0) == 0 && getpgid(0) == getpid() ? 0 : 1);
+    /* The child may already be gone, which is no failure to group it. */
+    CHECK(femu_process_group_lead(child) == 0 || errno == ESRCH);
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+}
+
+/* `exec` writes to the stdout its daemon writes to, and starts the seed or the command once ready.json exists. The
+ * daemon therefore publishes the file only after its whole banner: while a full pipe holds the banner back there is no
+ * ready.json, and when the file appears the banner is already in the pipe. */
+static FEMU_TEST_NOINLINE void test_compat_infra_ready_after_banner(void) {
+  char dir[] = "/tmp/femu-ready-order-XXXXXX", ready[64];
+  CHECK(mkdtemp(dir) != NULL);
+  snprintf(ready, sizeof(ready), "%s/ready.json", dir);
+  int po[2], owner[2];
+  CHECK(pipe(po) == 0 && pipe(owner) == 0);
+  CHECK(fcntl(po[0], F_SETFL, O_NONBLOCK) == 0 && fcntl(po[1], F_SETFL, O_NONBLOCK) == 0);
+  static char fill[4096], out[16384];
+  memset(fill, '#', sizeof(fill));
+  while (write(po[1], fill, sizeof(fill)) > 0) {
+  }
+  while (write(po[1], fill, 1U) > 0) {
+  }
+  CHECK(errno == EAGAIN && fcntl(po[1], F_SETFL, 0) == 0);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    if (dup2(owner[0], 0) < 0 || dup2(po[1], 1) < 0) _exit(127);
+    close(po[0]);
+    close(po[1]);
+    close(owner[0]);
+    close(owner[1]);
+    execl("./build/femu_cli", "femu_cli", "up", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--ui-port", "0",
+          "--logging-port", "0", "--ready-file", ready, "--owner-stdin", (char *)NULL);
+    _exit(127);
+  }
+  close(po[1]);
+  close(owner[0]);
+  struct timespec tick = {0, 10000000L};
+  for (int i = 0; i < 150; i++) {
+    CHECK(access(ready, F_OK) != 0);
+    nanosleep(&tick, NULL);
+  }
+  size_t got = 0U;
+  bool published = false;
+  for (int i = 0; i < 3000; i++) {
+    /* Look for the file first: everything printed before it was published is then in the pipe. */
+    published = access(ready, F_OK) == 0;
+    ssize_t k;
+    while ((k = read(po[0], fill, sizeof(fill))) > 0) {
+      for (ssize_t j = 0; j < k; j++) {
+        if (fill[j] != '#' && got < sizeof(out) - 1U) out[got++] = fill[j];
+      }
+    }
+    if (published) break;
+    nanosleep(&tick, NULL);
+  }
+  out[got] = '\0';
+  CHECK(published && strstr(out, "fireemu up (v0.80.0)\n") == out && strstr(out, "\n  clock mode: ") != NULL);
+  close(owner[1]);
+  int status = 0;
+  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  close(po[0]);
+  CHECK(access(ready, F_OK) != 0 && rmdir(dir) == 0);
 }
 
 /* `femu_cli --version` (`main.rs` 328-332) and `femu_cli up --config`: a configuration error stops the start with the

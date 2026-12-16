@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "femu_process_group.h"
 #include "../native/toml/femu_toml.h"
 #include "../tools/femu_cli_doctor.h"
 #include "../tools/femu_cli_loopback.h"
