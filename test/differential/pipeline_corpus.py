@@ -10,6 +10,7 @@ import argparse
 import itertools
 import csv
 import http.client
+import itertools
 import json
 import os
 import re
@@ -1064,7 +1065,8 @@ def pipeline_sources(profile):
                      "/😀/./c", "/../a", "/__x__", "/c/__x__/c", "/😀/a", "/😀",
                      "/" + "a" * 1500, "/" + "a" * 1501, "/c/" + "a" * 1501 + "/c",
                      "/c/a" * 100 + "/c", "/c/a" * 101 + "/c", "/p/a/c/z", "/c/__x__", "/c/.",
-                     "/c/..", "/__x__/a", "/c/" + "a" * 1501, "/p/a" * 101]
+                     "/c/..", "/__x__/a", "/c/" + "a" * 1501, "/p/a" * 101,
+                     "/____", "/____/a/c", "/c/____", "/____/a", "/c/____/c", "/____/____/____"]
             for i, path in enumerate(paths):
                 variants[f"path{i}"] = [ref(path)] + (defaults[1:] if name == "collection_group" else [])
         if name == "collection_group":
@@ -1072,8 +1074,19 @@ def pipeline_sources(profile):
                 variants[f"id{i}"] = [ref(""), string_value(key)]
             variants["short"] = [ref("")]
             variants["bad id"] = [ref(""), ref("/c")]
+        wrong = {
+            "collection": [[ref("/____")], [ref("/____/a/c")], [ref("/c/")], [string_value("/c")]],
+            "documents": [[ref("/c")], [string_value("/c/a")], [ref("/c/a"), ref("/c/a")]],
+            "collection_group": [[ref(""), string_value("c/d")], [ref(""), ref("/c")], [ref("/c"), string_value("c")]],
+            "database": [[ref("/c/a")]],
+        }[name]
+        later = [stage("limit", string_value("x")), stage("limit"), stage("nothing"), stage("select", mapping({})),
+                 stage("select", mapping({"__x__": V})), stage("where", function("nothing")), stage("sort"),
+                 stage("limit", {"integerValue": "-1"}), dict(stage("limit", ONE), options={"k": ONE})]
         options = dict(stage(name, *defaults), options={"bad": string_value("x")})
         requests = {name + " " + k: pipeline(stage(name, *args)) for k, args in variants.items()}
+        for (i, args), (j, after) in itertools.product(enumerate(wrong), enumerate(later)):
+            requests[f"{name} wrong {i} before {j}"] = pipeline(stage(name, *args), after)
         requests[name + " option"] = pipeline(options)
         source = stage(name, *defaults)
         requests[name + " with union"] = pipeline(source, stage("union", {"pipelineValue": {"stages": [empty]}}))
@@ -1307,7 +1320,7 @@ def seeds(probe):
     if probe in (pipeline_review5, review5_elsewhere, pipeline_names, pipeline_values, pipeline_branches):
         docs.append(("pipe/a", "v", "42"))
     if probe == pipeline_sources:
-        docs.append(("p/a/c/z", "n", "3"))
+        docs.extend([("p/a/c/z", "n", "3"), ("c-/a", "n", "4")])
     if probe == pipeline_refusals_2:
         docs.extend([("a?documentId=q", "n", "1"), ("a-b?documentId=q", "n", "1")])
     writes = {

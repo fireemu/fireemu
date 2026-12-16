@@ -30993,6 +30993,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_ui_1.inc"
 #include "test_arena_asan.inc"
 #include "test_fs_webchannel.inc"
+#include "test_fs_owner_reads.inc"
 
 /* A latest BatchGet returns a read time without reserving the next commit timestamp. */
 static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(void) {
@@ -31353,6 +31354,8 @@ void test_google_json(void);
   X(test_fs_enterprise_pipeline_sort) \
   X(test_pipeline_corpus) \
   X(test_fs_pipeline_sources) \
+  X(test_fs_owner_only_named_database) \
+  X(test_fs_pipeline_documents_reads) \
   X(test_fs_enterprise_pipeline_transform) \
   X(test_fs_pipeline_argument_shapes) \
   X(test_fs_pipeline_growth) \

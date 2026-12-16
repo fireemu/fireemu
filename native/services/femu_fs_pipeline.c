@@ -2019,6 +2019,7 @@ static bool index_scope(const Env *env, femu_slice_t name) {
 }
 
 static const Json *search_fields(const Env *env) {
+  if (!env->collection.len) return NULL; /* a source of no single collection */
   for (size_t i = 0; i < length(env->indexes); ++i) {
     const Json *entry = at(env->indexes, i), *index = get(entry, "index");
     if (!index) index = entry;
