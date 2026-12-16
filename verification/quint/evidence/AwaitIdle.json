@@ -550,7 +550,7 @@
     },
     "crates/fireemu-adapter-grpc/src/rest/json.rs": {
       "kind": "sha256",
-      "value": "0982e4bf4c7bc643536a0ddd039771719d3a9bab1efeab409a25cf50dfc42282"
+      "value": "0d6f9e8543d96a0db22a6558d36a13678b1c9a3fb9e5cedef89e7f18156851cb"
     },
     "crates/fireemu-adapter-grpc/src/rest/json_syntax.rs": {
       "kind": "sha256",
@@ -558,7 +558,7 @@
     },
     "crates/fireemu-adapter-grpc/src/rest/mod.rs": {
       "kind": "sha256",
-      "value": "0e3cd1a6f24448c241250955762a022d825981dc7e81e3c0af70790f53e4e8e2"
+      "value": "ea10c8e9e8a41a4e68e4b69c0415e96654d286fc321c1917be6b7d9bbc9ea2b7"
     },
     "crates/fireemu-adapter-grpc/src/rest/pipeline_json.rs": {
       "kind": "sha256",
@@ -602,7 +602,7 @@
     },
     "crates/fireemu-adapter-grpc/src/text_search.rs": {
       "kind": "sha256",
-      "value": "b09107023564bff2bcb645f5a5ac9d9d85dd7e85d47cafd8c6b22e830d66655e"
+      "value": "2968e1fb0d33025b6bf8dd2840d23f28af2ae454c67c9270d3f73f63f780fda0"
     },
     "crates/fireemu-adapter-grpc/src/webchannel.rs": {
       "kind": "sha256",
@@ -1018,7 +1018,7 @@
     },
     "crates/fireemu-core-firestore/src/pipeline.rs": {
       "kind": "sha256",
-      "value": "cfdaee31cce8abd38ff1b68019906ac07199ecd4e920731e8f035d4b38785c1e"
+      "value": "e5280995f6f8b96eb00e9ae586d15c54e1449392bf349febd9c2936533a4bba6"
     },
     "crates/fireemu-core-firestore/src/pipeline_exec.rs": {
       "kind": "sha256",
