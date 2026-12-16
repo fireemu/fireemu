@@ -70,7 +70,8 @@ def sample(binary, reference, sdk, root, row, count=None):
         try:
             if refused:
                 result = child.wait(timeout=12)
-                assert not ready.exists() and result == 1
+                if ready.exists() or result != 1:
+                    raise AssertionError("Expected exit status 1 without a ready file")
                 return result, log.read_bytes(), child.stderr.read()
             def ui_ready():
                 if child.poll() is not None:

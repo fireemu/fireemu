@@ -144,7 +144,8 @@ class Subscription:
         out = []
         deadline = time.monotonic() + 5
         while not condition(out):
-            assert time.monotonic() < deadline, out
+            if time.monotonic() >= deadline:
+                raise AssertionError(out)
             out.extend(self.poll())
         return out
 
@@ -407,7 +408,8 @@ def snapshot(sub, response):
     rows = []
     deadline = time.monotonic() + 5
     while not any(map(boundary, rows)):
-        assert time.monotonic() < deadline
+        if time.monotonic() >= deadline:
+            raise AssertionError("Timed out waiting for the expected event")
         rows.extend(receive(sub, response))
     return rows
 

@@ -100,7 +100,8 @@ def refuse(root, engine, portctl, label, factors, mode="Strict", user=USER):
     ready = root / "ready.json"
     command = launch(*engine, config, ready, ["--import", str(source), "--export-on-exit", str(output)], portctl)
     run = subprocess.run(command, cwd=root, input=b"", capture_output=True, timeout=10)
-    assert run.returncode != 0 and not ready.exists(), label
+    if run.returncode == 0 or ready.exists():
+        raise AssertionError(label)
     assert not output.exists() and artifact(source) == before, label
     return run.returncode, run.stderr.decode()
 

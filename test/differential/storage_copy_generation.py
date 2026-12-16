@@ -102,7 +102,8 @@ def observe(binary, reference, profile, cases):
             try:
                 deadline = time.monotonic() + 15
                 while not ready.exists():
-                    assert child.poll() is None and time.monotonic() < deadline, binary
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError(binary)
                     time.sleep(.02)
                 host = json.loads(ready.read_text())["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
                 setup = request(host, "PATCH", BASE, b'{"versioning":{"enabled":true}}', JSON)

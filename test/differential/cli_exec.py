@@ -48,7 +48,8 @@ def stop_case(binary, directory, sig, repeat=False):
         try:
             deadline = time.monotonic() + 15
             while not marker.exists():
-                assert proc.poll() is None and time.monotonic() < deadline, binary
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise AssertionError(binary)
                 time.sleep(0.01)
             if sig:
                 proc.send_signal(sig)
@@ -58,7 +59,8 @@ def stop_case(binary, directory, sig, repeat=False):
                 time.sleep(0.65)
                 proc.send_signal(signal.SIGHUP)
             expected = 129 if repeat else 143 if sig else 130
-            assert proc.wait(timeout=5) == expected, (binary, sig, proc.returncode)
+            if proc.wait(timeout=5) != expected:
+                raise AssertionError((binary, sig, proc.returncode))
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -187,7 +189,8 @@ def main(native, rust, plans_only=False):
             try:
                 proc.stdin.write(b"owner data")
                 proc.stdin.flush()
-                assert proc.wait(timeout=10) == 23, proc.returncode
+                if proc.wait(timeout=10) != 23:
+                    raise AssertionError(proc.returncode)
             finally:
                 proc.stdin.close()
         with TABLE.open() as rows:

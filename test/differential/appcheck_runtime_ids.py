@@ -49,7 +49,8 @@ def inspect(binary, reference, path, apps, should_start):
         child = subprocess.Popen(args, cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
         try:
             if not should_start:
-                assert child.wait(timeout=10) > 0 and not ready.exists()
+                if child.wait(timeout=10) <= 0 or ready.exists():
+                    raise AssertionError("Expected startup rejection without a ready file")
                 assert b"appCheck" in log.read_bytes()
                 return
             state, port = wait_ready(child, ready, log)

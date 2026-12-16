@@ -3,6 +3,13 @@
 #include <stdbool.h>
 #include "pal.h"
 
+/* An earlier allocation failure can remain recorded after the arena is rewound. */
+static inline bool femu_hosting_copy_failed(bool failed, bool copied, bool valid)
+  _ensures(return == (valid && !copied && failed))
+{
+  return failed && !copied && valid;
+}
+
 /* 0 exact, 1 directory index, 2 extension inferred. */
 static inline int femu_hosting_redirect(bool clean, int slash, bool trailing, int kind)
   _requires(kind >= 0 && kind <= 2)

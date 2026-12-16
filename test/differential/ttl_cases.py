@@ -51,6 +51,10 @@ def document(fault, prefix):
         row = policy("c" * 201, "f" * 201)
         if fault == "strictMode":
             row["indexes"] = [{}]
+        if fault == "strictNull":
+            row["indexes"] = [None]
+    if fault == "emulatorNull":
+        row["indexes"] = [None]
     if fault == "oversized":
         row = policy("items", "x" * 20000)
     indexes = []

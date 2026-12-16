@@ -157,7 +157,8 @@ def sample(binary, reference, sdk, root, reuse, rows):
         child = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=stream, stderr=stream)
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, binary.name)
-            assert ready.is_file(), log.read_text()
+            if not ready.is_file():
+                raise AssertionError(log.read_text())
             info = json.loads(ready.read_text())
             ui = info.get("uiUrl") or re.search(r"Emulator UI: (http://127\.0\.0\.1:[0-9]+)", log.read_text())[1]
             return exercise(root, info, re.sub(r"/ui/?$", "", ui.rstrip("/")), rows)

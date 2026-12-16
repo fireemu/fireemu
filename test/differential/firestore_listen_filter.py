@@ -192,7 +192,8 @@ def listen(host, transport, method="Listen"):
         finally:
             process.stdin.close()
             try:
-                assert process.wait(timeout=8) == 0
+                if process.wait(timeout=8) != 0:
+                    raise AssertionError("Listener exited unsuccessfully")
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()

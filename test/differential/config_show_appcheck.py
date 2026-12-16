@@ -114,7 +114,8 @@ def schema_start(binary, config, reference):
             child.terminate()
             child.wait(5)
             raise
-        assert (child.returncode == 0) == accepted, error
+        if (child.returncode == 0) != accepted:
+            raise AssertionError(error)
         return accepted, error
 
 

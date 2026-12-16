@@ -54,7 +54,8 @@ def upload_cases(binary, config, profile, rows, reference):
         try:
             deadline = time.monotonic() + 30
             while not ready.exists() and time.monotonic() < deadline:
-                assert child.poll() is None, child.returncode
+                if child.poll() is not None:
+                    raise AssertionError(child.returncode)
                 time.sleep(.02)
             base = "http://" + json.loads(ready.read_text())["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
 

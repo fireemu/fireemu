@@ -90,7 +90,8 @@ exports.deleteSecond = auth.user().onDelete(user => fs.appendFileSync(marker("de
         child = subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
         try:
             await_value(lambda: ready.is_file() or child.poll() is not None)
-            assert ready.is_file(), log.read_text()
+            if not ready.is_file():
+                raise AssertionError(log.read_text())
             desc = json.loads(ready.read_text())
             token = desc["controlToken"]
             control = desc["controlUrl"].split("/v1")[0].rstrip("/") + "/v1/sessions/default"

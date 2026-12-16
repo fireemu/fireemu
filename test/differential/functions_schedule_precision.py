@@ -96,7 +96,8 @@ def sample(binary, reference, sdk, profile, cases):
             child = subprocess.Popen(args, cwd=root, stdin=subprocess.PIPE, stdout=log, stderr=log)
             try:
                 wait_for(lambda: ready.is_file() or child.poll() is not None, str(binary))
-                assert ready.is_file(), (root / "daemon.log").read_text()
+                if not ready.is_file():
+                    raise AssertionError((root / 'daemon.log').read_text())
                 return exercise(json.loads(ready.read_text()), cases)
             finally:
                 child.stdin.close()

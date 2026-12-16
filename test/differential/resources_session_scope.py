@@ -65,7 +65,8 @@ def sample(binary, reference, modules, enabled, rows):
             try:
                 deadline = time.monotonic() + 30
                 while not ready.is_file():
-                    assert child.poll() is None and time.monotonic() < deadline, (binary, (root / "daemon.log").read_text())
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError((binary, (root / 'daemon.log').read_text()))
                     time.sleep(.02)
                 startup = json.loads(ready.read_text())
                 control = "http://" + urlsplit(startup["controlUrl"]).netloc

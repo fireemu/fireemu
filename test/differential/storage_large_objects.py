@@ -37,7 +37,8 @@ def request(address, method, route, payload=None, token="owner", extra_headers=N
                 line = connection.sock.recv(4096, socket.MSG_PEEK)
                 if b"\r\n\r\n" in line:
                     break
-                assert line and time.monotonic() < deadline, line
+                if not line or time.monotonic() >= deadline:
+                    raise AssertionError(line)
                 time.sleep(.01)
             if line.startswith(b"HTTP/1.1 100 "):
                 remaining = line.index(b"\r\n\r\n") + 4
@@ -66,7 +67,8 @@ def wait_ready(child, ready, log):
     deadline = time.monotonic() + 15
     while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
         time.sleep(.04)
-    assert ready.exists(), log.read_text()
+    if not ready.exists():
+        raise AssertionError(log.read_text())
     return json.loads(ready.read_text())
 
 

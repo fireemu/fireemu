@@ -131,7 +131,8 @@ def refusals(root, initial, native, portctl):
             result = subprocess.run(launch(native, False, cfg, ready, flags, portctl),
                                     cwd=folder, capture_output=True, input=b"", timeout=10)
             assert result.returncode in (1, 2) and str(source).encode() in result.stderr, bad
-            assert not ready.exists() and snapshot(source) == before, bad
+            if ready.exists() or snapshot(source) != before:
+                raise AssertionError(bad)
     (source / SIDECAR).write_text(json.dumps(valid))
     before = snapshot(source)
     with running(native, False, cfg, ["--import", str(source), "--export-on-exit"], portctl, exit_codes=(1,)) as address:

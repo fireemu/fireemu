@@ -129,7 +129,8 @@ def run(binary, reference, profile, style, storage, mapping, action=None, only="
                 deadline = time.monotonic() + 15
                 while not ready.exists():
                     if child.poll() is not None:
-                        assert child.returncode > 0, (binary, child.stderr.read())
+                        if child.returncode <= 0:
+                            raise AssertionError((binary, child.stderr.read()))
                         if action is None:
                             errors = child.stderr.read()
                             assert b"error:" in errors and b"Sanitizer" not in errors, errors
@@ -138,7 +139,8 @@ def run(binary, reference, profile, style, storage, mapping, action=None, only="
                                 return "invalid rules" if "invalid.rules" in error else "missing rules"
                             return error
                         raise AssertionError((style, profile, binary, child.stderr.read()))
-                    assert time.monotonic() < deadline, binary
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(binary)
                     time.sleep(.01)
                 if action is None:
                     return "started"
@@ -152,7 +154,8 @@ def run(binary, reference, profile, style, storage, mapping, action=None, only="
                     child.kill()
                     child.wait(8)
                 if ready.exists() or action is not None:
-                    assert child.returncode == 0, (binary, child.stderr.read())
+                    if child.returncode != 0:
+                        raise AssertionError((binary, child.stderr.read()))
 
 
 def invalid_cases():

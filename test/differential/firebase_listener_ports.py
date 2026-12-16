@@ -80,7 +80,8 @@ def observe(binary, reference, modules, case):
                 while not ready.exists():
                     if child.poll() is not None:
                         return "refused" if child.returncode > 0 else "exited"
-                    assert time.monotonic() < deadline, (binary, case)
+                    if time.monotonic() >= deadline:
+                        raise AssertionError((binary, case))
                     time.sleep(.01)
                 info = json.loads(ready.read_text())
                 env = info["environment"]

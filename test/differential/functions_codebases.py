@@ -80,9 +80,11 @@ def sample(binary, root, selection, isolation, edit, custom=False):
         try:
             wait_for(lambda: ready.exists() or child.poll() is not None, "startup")
             if edit == "duplicate" or selection == "unknown":
-                assert not ready.exists() and child.wait(5) != 0, log.read_text()
+                if ready.exists() or child.wait(5) == 0:
+                    raise AssertionError(log.read_text())
                 return
-            assert ready.exists(), log.read_text()
+            if not ready.exists():
+                raise AssertionError(log.read_text())
             info = json.loads(ready.read_text())
             host = info["environment"]["FIREEMU_FUNCTIONS_HOST"]
             control = info["controlUrl"].split("/v1", 1)[0].rstrip("/")

@@ -97,11 +97,13 @@ def exercise(binary, reference, mode, ui, origin, port):
             while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
                 time.sleep(.02)
             if mode == "conflict":
-                assert proc.poll() == 1 and not ready.exists(), log.read_text()
+                if proc.poll() != 1 or ready.exists():
+                    raise AssertionError(log.read_text())
                 diagnostic = log.read_text()
                 assert "127.0.0.1:4400" in diagnostic and os.strerror(errno.EADDRINUSE) in diagnostic, diagnostic
                 return "conflict"
-            assert ready.exists(), log.read_text()
+            if not ready.exists():
+                raise AssertionError(log.read_text())
             info = json.loads(ready.read_text())
             addr = info["environment"].get(KEY)
             if mode in ("disabled", "busy") or (mode == "default" and not addr):

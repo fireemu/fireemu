@@ -60,7 +60,8 @@ def roundtrip(root, engine, case, portctl):
         ready = root / "ready.json"
         command = launch(*engine, config, ready, flags, portctl)
         result = subprocess.run(command, cwd=root, input=b"", capture_output=True, timeout=10)
-        assert result.returncode != 0 and not ready.exists(), case
+        if result.returncode == 0 or ready.exists():
+            raise AssertionError(case)
         assert snapshot(source) == before and snapshot(output) == published, case
         return "refused"
 

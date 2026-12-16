@@ -441,6 +441,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_override_refusals(void) {
       {true, "{\"fieldOverrides\":[{\"collectionGroup\":\"g\",\"fieldPath\":\"a\",\"ttl\":true}]}",
        "f.json: fieldOverrides[0] (g.a): Must contain \"indexes\" (an array, empty for a TTL-only override)"},
       {false, "{\"fieldOverrides\":[{\"collectionGroup\":\"g\",\"fieldPath\":\"a\",\"ttl\":true}]}", NULL},
+      {false, "{\"fieldOverrides\":[{\"collectionGroup\":\"g\",\"fieldPath\":\"a\",\"indexes\":[null]}]}",
+       "field override a: exactly one order, arrayConfig, or vectorConfig is required"},
+      {true, "{\"fieldOverrides\":[{\"collectionGroup\":\"g\",\"fieldPath\":\"a\",\"indexes\":[null]}]}",
+       "f.json: fieldOverrides[0] (g.a): Must contain exactly one of \"arrayConfig,order\" in each of its indexes"},
       {true, "{\"fieldOverrides\":[{\"collectionGroup\":\"g\",\"fieldPath\":\"a\",\"indexes\":[{\"order\":\"ASCENDING\","
              "\"arrayConfig\":\"CONTAINS\"}]}]}",
        "f.json: fieldOverrides[0] (g.a): Must contain exactly one of \"arrayConfig,order\" in each of its indexes"},
