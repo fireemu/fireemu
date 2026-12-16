@@ -678,7 +678,9 @@ mod tests {
         let mut valid_search = stage("search", vec![]);
         valid_search.options.push(("query".into(), query_expr));
         valid_search.options.push(("limit".into(), Arg::Integer(0)));
-        valid_search.options.push(("offset".into(), Arg::Integer(0)));
+        valid_search
+            .options
+            .push(("offset".into(), Arg::Integer(0)));
         valid_search
             .options
             .push(("retrieval_depth".into(), Arg::Integer(0)));

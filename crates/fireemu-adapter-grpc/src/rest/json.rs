@@ -527,7 +527,7 @@ fn vector_map_from_json(
     }))
 }
 
-fn is_known_value_key(key: &str) -> bool {
+pub(super) fn is_known_value_key(key: &str) -> bool {
     matches!(
         key,
         "nullValue"
@@ -2622,10 +2622,7 @@ mod tests {
         let Some(V::MapValue(map)) = nested.value_type else {
             panic!("expected mapValue");
         };
-        assert_eq!(
-            map.fields["a"].value_type,
-            Some(V::StringValue("x".into()))
-        );
+        assert_eq!(map.fields["a"].value_type, Some(V::StringValue("x".into())));
         let Some(V::ArrayValue(arr)) = &map.fields["b"].value_type else {
             panic!("expected arrayValue");
         };

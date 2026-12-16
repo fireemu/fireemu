@@ -2670,42 +2670,53 @@ fn validate_typed_bytes(value: &Value, path: &str) -> Result<(), Status> {
     let Some(object) = value.as_object() else {
         return Ok(());
     };
-    if object.len() != 1 {
+    let mut active: Option<(&str, &Value)> = None;
+    for (k, v) in object {
+        let key = k.as_str();
+        if !json::is_known_value_key(key) {
+            return Ok(());
+        }
+        if v.is_null() && key != "nullValue" {
+            continue;
+        }
+        if active.is_some() {
+            return Ok(());
+        }
+        active = Some((key, v));
+    }
+    let Some((key, inner)) = active else {
         return Ok(());
-    }
-    if let Some(text) = object
-        .get("bytesValue")
-        .or_else(|| object.get("bytes_value"))
-        .and_then(Value::as_str)
-    {
-        let standard = text.bytes().any(|b| matches!(b, b'+' | b'/'));
-        let url = text.bytes().any(|b| matches!(b, b'-' | b'_'));
-        if text.bytes().any(|b| matches!(b, b'\r' | b'\n')) || (standard && url) {
-            let field = format!("{path}.bytes_value");
-            let message = format!(
-                "Invalid value at '{field}' (TYPE_BYTES), Base64 decoding failed for \"{}\"",
-                fireemu_core_types::codec::echo(text)
-            );
-            return Err(crate::production_status::bad_request(&[(field, message)]));
+    };
+    match key {
+        "bytesValue" | "bytes_value" => {
+            if let Some(text) = inner.as_str() {
+                let standard = text.bytes().any(|b| matches!(b, b'+' | b'/'));
+                let url = text.bytes().any(|b| matches!(b, b'-' | b'_'));
+                if text.bytes().any(|b| matches!(b, b'\r' | b'\n')) || (standard && url) {
+                    let field = format!("{path}.bytes_value");
+                    let message = format!(
+                        "Invalid value at '{field}' (TYPE_BYTES), Base64 decoding failed for \"{}\"",
+                        fireemu_core_types::codec::echo(text)
+                    );
+                    return Err(crate::production_status::bad_request(&[(field, message)]));
+                }
+            }
         }
-    }
-    if let Some(items) = object
-        .get("arrayValue")
-        .and_then(|v| v.get("values"))
-        .and_then(Value::as_array)
-    {
-        for (i, item) in items.iter().enumerate() {
-            validate_typed_bytes(item, &format!("{path}.array_value.values[{i}]"))?;
+        "arrayValue" => {
+            if let Some(items) = inner.get("values").and_then(Value::as_array) {
+                for (i, item) in items.iter().enumerate() {
+                    validate_typed_bytes(item, &format!("{path}.array_value.values[{i}]"))?;
+                }
+            }
         }
-    }
-    if let Some(fields) = object
-        .get("mapValue")
-        .and_then(|v| v.get("fields"))
-        .and_then(Value::as_object)
-    {
-        for (i, item) in fields.values().enumerate() {
-            validate_typed_bytes(item, &format!("{path}.map_value.fields[{i}].value"))?;
+        "mapValue" => {
+            if let Some(fields) = inner.get("fields").and_then(Value::as_object) {
+                for (i, item) in fields.values().enumerate() {
+                    validate_typed_bytes(item, &format!("{path}.map_value.fields[{i}].value"))?;
+                }
+            }
         }
+        _ => {}
     }
     Ok(())
 }
@@ -3047,5 +3058,51 @@ mod rule_coverage_bound_tests {
         assert_eq!(status, 200);
         assert!(called.get());
         assert_eq!(evaluations(&id_node(&body)), 1);
+    }
+
+    #[test]
+    fn validate_typed_bytes_rejects_bad_base64_with_omitted_null_siblings() {
+        // Direct bytesValue with mixed standard/URL-safe base64 + omitted null sibling.
+        let err = super::validate_typed_bytes(
+            &json!({"bytesValue": "a+b-==", "stringValue": null}),
+            "document.fields[0].value",
+        )
+        .expect_err("null sibling must not bypass strict base64 validation");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err
+            .message()
+            .contains("document.fields[0].value.bytes_value"));
+
+        // Nested mapValue and arrayValue with omitted null siblings.
+        let nested_err = super::validate_typed_bytes(
+            &json!({
+                "mapValue": {
+                    "fields": {
+                        "arr": {
+                            "arrayValue": {
+                                "values": [
+                                    {"bytesValue": "YQ==\n", "integerValue": null}
+                                ]
+                            },
+                            "stringValue": null
+                        }
+                    }
+                },
+                "booleanValue": null
+            }),
+            "document.fields[0].value",
+        )
+        .expect_err("null siblings on outer map/array must not bypass nested bytes validation");
+        assert_eq!(nested_err.code(), tonic::Code::InvalidArgument);
+        assert!(nested_err.message().contains(
+            "document.fields[0].value.map_value.fields[0].value.array_value.values[0].bytes_value"
+        ));
+
+        // Valid base64 with omitted null sibling passes.
+        super::validate_typed_bytes(
+            &json!({"bytesValue": "YQ==", "stringValue": null}),
+            "document.fields[0].value",
+        )
+        .expect("valid base64 with omitted null sibling must pass");
     }
 }

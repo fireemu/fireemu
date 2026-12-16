@@ -2986,11 +2986,7 @@ async fn revoking_a_session_keeps_an_open_webchannel_listener_alive_in_both_mode
             authorization: Some(format!("Bearer {token}")),
             app_check: Vec::new(),
             origin: None,
-            body: form(&[
-                ("count", "1"),
-                ("ofs", "0"),
-                ("req0___data__", &doc_target),
-            ]),
+            body: form(&[("count", "1"), ("ofs", "0"), ("req0___data__", &doc_target)]),
         }));
         assert_eq!(status, 200);
         let sid = headers
@@ -3000,8 +2996,28 @@ async fn revoking_a_session_keeps_an_open_webchannel_listener_alive_in_both_mode
             .unwrap();
 
         let revoke_at = LogicalInstant::from_unix_seconds(1_788_004_862);
+        let is_target_remove = |p: &Value| {
+            p.pointer("/targetChange/targetChangeType") == Some(&json!("REMOVE"))
+                && p.pointer("/targetChange/targetIds")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| ids.contains(&json!(11)))
+        };
         if long_polling {
             let initial = read_long_poll(&hub, &sid, 0).await;
+            let initial_payloads = response_payloads(&initial);
+            assert!(
+                initial_payloads
+                    .iter()
+                    .any(|p| p.pointer("/targetChange/targetChangeType") == Some(&json!("CURRENT"))),
+                "long-polling listener must reach CURRENT before revocation: {initial_payloads:?}"
+            );
+            assert!(
+                initial_payloads.iter().any(|p| {
+                    p.pointer("/documentChange/document/fields/revision/integerValue")
+                        == Some(&json!("1"))
+                }),
+                "long-polling listener must deliver initial doc before revocation: {initial_payloads:?}"
+            );
             let initial_aid = last_array_id(&initial);
             clock.lock().unwrap().advance_to(revoke_at).unwrap();
             auth.lock().unwrap().revoke_tokens(&uid, revoke_at).unwrap();
@@ -3012,8 +3028,8 @@ async fn revoking_a_session_keeps_an_open_webchannel_listener_alive_in_both_mode
             let next = read_long_poll(&hub, &sid, initial_aid).await;
             let payloads = response_payloads(&next);
             assert!(
-                payloads.iter().all(|p| p.get("error").is_none()),
-                "long-polling listener must not terminate on revocation: {payloads:?}"
+                payloads.iter().all(|p| p.get("error").is_none() && !is_target_remove(p)),
+                "long-polling listener must not terminate or remove target on revocation: {payloads:?}"
             );
             assert!(
                 payloads.iter().any(|p| {
@@ -3040,12 +3056,33 @@ async fn revoking_a_session_keeps_an_open_webchannel_listener_alive_in_both_mode
             }) else {
                 panic!("expected streamed back channel");
             };
-            let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            assert!(!first_chunk.is_empty());
+            let mut saw_current = false;
+            let mut saw_initial = false;
+            let init_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while (!saw_current || !saw_initial) && tokio::time::Instant::now() < init_deadline {
+                let remaining =
+                    init_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let chunk = tokio::time::timeout(remaining, body.next())
+                    .await
+                    .expect("streaming listener timed out waiting for initial snapshot")
+                    .expect("streaming listener closed before initial snapshot")
+                    .unwrap();
+                for batch in chunks(std::str::from_utf8(&chunk).unwrap()) {
+                    for payload in response_payloads(&batch) {
+                        if payload.pointer("/targetChange/targetChangeType")
+                            == Some(&json!("CURRENT"))
+                        {
+                            saw_current = true;
+                        }
+                        if payload.pointer("/documentChange/document/fields/revision/integerValue")
+                            == Some(&json!("1"))
+                        {
+                            saw_initial = true;
+                        }
+                    }
+                }
+            }
+            assert!(saw_current && saw_initial);
 
             clock.lock().unwrap().advance_to(revoke_at).unwrap();
             auth.lock().unwrap().revoke_tokens(&uid, revoke_at).unwrap();
@@ -3064,8 +3101,8 @@ async fn revoking_a_session_keeps_an_open_webchannel_listener_alive_in_both_mode
                 for batch in chunks(std::str::from_utf8(&chunk).unwrap()) {
                     for payload in response_payloads(&batch) {
                         assert!(
-                            payload.get("error").is_none(),
-                            "streaming listener must not emit error on revocation: {payload:?}"
+                            payload.get("error").is_none() && !is_target_remove(payload),
+                            "streaming listener must not emit error or REMOVE on revocation: {payload:?}"
                         );
                         if payload.pointer("/documentChange/document/fields/revision/integerValue")
                             == Some(&json!("2"))
