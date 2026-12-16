@@ -4,6 +4,7 @@ import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createServer, request } from "node:http";
+import { connect } from "node:net";
 
 // Use nanosecond timestamps and file identities to notice rapid writes and atomic renames.
 async function fingerprint(base) {
@@ -282,7 +283,7 @@ export async function supervise({
       // A lone shared worker uses the daemon's established restart and manifest reconciliation path.
       const restart = published && !isolated && bases.length === 1 && workers.get(base.key) === worker;
       fail(new Error("Functions worker exited"));
-      if (restart) stop(1);
+      if (restart) stop(1, true);
     });
     child.once("close", () => fail(new Error("Functions worker exited")));
     child.stdin.on("error", error => fail(error));
@@ -377,6 +378,32 @@ export async function supervise({
     }
     if (stopped) throw new Error("Functions runtime is stopping");
     return worker;
+  }
+
+  // A crash closes the worker's sockets before its exit is reported. A caller that learns of the crash may ask
+  // again at once, so it learns only when the dead worker can no longer be chosen. A worker that still accepts
+  // connections merely dropped this one, and its caller need not wait for an exit.
+  async function crashSettled(worker) {
+    const within = ms => {
+      let timer;
+      return Promise.race([worker.exited, new Promise(resolve => { timer = setTimeout(resolve, ms); })])
+        .finally(() => clearTimeout(timer));
+    };
+    if (worker.failed) return;
+    await within(250);
+    if (worker.failed) return;
+    const accepts = await new Promise(resolve => {
+      const probe = connect({ host: "127.0.0.1", port: worker.port });
+      probe.once("connect", () => { probe.destroy(); resolve(true); });
+      probe.once("error", () => resolve(false));
+    });
+    if (accepts || worker.failed) return;
+    await within(2000);
+    // It neither accepts connections nor ends. Once it is killed, its exit takes the usual path.
+    if (worker.failed) return;
+    if (worker.detached) killWorkerGroup(worker.child);
+    else try { worker.child.kill("SIGKILL"); } catch {}
+    await worker.exited;
   }
 
   async function acquire(name, opts) {
@@ -518,7 +545,7 @@ export async function supervise({
     }
   }
 
-  function stop(exitCode = 0) {
+  function stop(exitCode = 0, restarting = false) {
     if (stopped) return;
     stopped = true;
     resolvePlan(null);
@@ -529,10 +556,13 @@ export async function supervise({
       entry.reject(new Error("Functions runtime is stopping"));
     }
     timers.clear();
-    if (server) {
-      try { server.close(); } catch {}
-      try { server.closeAllConnections?.(); } catch {}
-    }
+    // Before a restart the callers stay connected until this process is gone: a closed connection answers
+    // them, and the daemon replaces the runner only when it sees the process end.
+    const disconnect = () => {
+      try { server?.close(); } catch {}
+      try { server?.closeAllConnections?.(); } catch {}
+    };
+    if (!restarting) disconnect();
     const active = [...workers.values(), ...draining];
     workers.clear();
     const stopError = new Error("Functions runtime is stopping");
@@ -543,7 +573,7 @@ export async function supervise({
     detachedPids.clear();
     stdin.pause?.();
     if (exit === defaultExit) process.exitCode = exitCode;
-    setTimeout(() => exit(exitCode), 20).unref?.();
+    setTimeout(() => { exit(exitCode); disconnect(); }, 20).unref?.();
   }
 
   const reader = new Reader(message => {
@@ -720,12 +750,16 @@ export async function supervise({
           headers: fwdHeaders,
           agent: false,
         }, upstream => {
-          upstream.on("error", () => res.destroy());
+          upstream.on("error", async () => {
+            await crashSettled(worker);
+            if (!stopped) res.destroy();
+          });
           if (aborted || stopped || worker.failed || res.destroyed) return upstream.destroy();
           res.writeHead(upstream.statusCode, upstream.rawHeaders);
           upstream.pipe(res);
         });
-        proxy.on("error", () => {
+        proxy.on("error", async () => {
+          await crashSettled(worker);
           if (aborted || stopped || res.destroyed || res.writableEnded) return;
           if (res.headersSent) {
             res.destroy();

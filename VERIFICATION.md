@@ -279,6 +279,12 @@ The read-only App Check configuration view validates project and app identifiers
 
 For an imported MFA factor, PAL proves which optional string has the first type error in enrollment ID, display name, enrollment time and phone order. CBMC calls the production field reader with four independent JSON lookup results, including absent, null, empty and non-string cases. The harness models keyed lookup because CBMC 6.11 loses pointer provenance in the nested array of JSON union members. Native and public HTTP tests cover real parsing, lookup, exact row diagnostics, sibling rows and rejected overwrites. The existing MfaImportLimit and MfaImportGeneratedId models cover publication and ID allocation.
 
+## Firestore unchanged writes and query diagnostics
+
+TLC checks `FirestoreNoop` for up to five successful commits on one frozen clock. Each commit advances the clock by one microsecond. Only a changed document receives a new update time. The model treats each successful BatchWrite item as a separate commit. It abstracts away decoding, storage, transaction admission and clock overflow.
+
+`make diff-firestore-oneof` compares REST Value decoding, gRPC query errors and fixed-clock write histories with v0.80.2. The comparison pins both outcomes where the reference counts JSON null members that ProtoJSON treats as absent. PAL and CBMC check the presence predicate for all combinations of a JSON null payload and the NullValue discriminator. Identifying the discriminator from the input key remains the decoder’s responsibility. The C adapters and the connection between the model and the running services are tested empirically.
+
 ## Firestore integer aggregates
 
 SUM and AVG keep the integer prefix in two 64-bit limbs. PAL proves the low limb, the high limb carry and sign adjustment, and the signed 64-bit fit predicate. CBMC compares a step with signed 128-bit addition for every input whose high limb is strictly between the signed 64-bit endpoints. Three Z3 bit-vector queries check sign extension and carry, narrowing and the inductive bounds for fewer than UINT64_MAX prior contributions.

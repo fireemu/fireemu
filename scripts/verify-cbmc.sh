@@ -679,7 +679,7 @@ harness verification/cbmc/verify_appcheck_firestore_operation.c proof_appcheck_f
 harness verification/cbmc/verify_fs_rest_mask.c proof_fs_rest_mask 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fs_rest_write_shape.c proof_fs_rest_write_shape 0 "" "--unwind 8 --unsigned-overflow-check"
 harness verification/cbmc/verify_fs_rest_precondition.c proof_fs_rest_precondition 0 "" "--unsigned-overflow-check"
-harness verification/cbmc/verify_fs_scalar_payload.c proof_fs_scalar_payload 0 "-Inative/pubsub -Inative/ui" "--unwind 14 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_fs_scalar_payload.c proof_fs_scalar_payload 0 "-Inative/pubsub -Inative/ui" "--unwind 26 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_fs_document_name.c proof_fs_document_name 0 "-DFEMU_SCALAR_SCANS" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fs_batch_write.c proof_fs_batch_write 0 "-DFEMU_SCALAR_SCANS" "--unwind 26 --unsigned-overflow-check"
 harness verification/cbmc/verify_fs_map_key_policy.c proof_fs_map_ascii_key 0 "-DFEMU_SCALAR_SCANS" "--unwind 10 --unsigned-overflow-check"

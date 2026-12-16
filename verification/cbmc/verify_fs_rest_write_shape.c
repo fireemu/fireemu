@@ -5,6 +5,9 @@
 bool nondet_bool(void);
 
 void proof_fs_rest_write_shape(void) {
+  const bool json_null = nondet_bool();
+  const bool null_value = nondet_bool();
+  assert(femu_fs_value_member_present(json_null, null_value) == (json_null ? null_value : true));
   const bool members[] = {nondet_bool(), nondet_bool(), nondet_bool(),
                           nondet_bool(), nondet_bool(), nondet_bool()};
   uint32_t expected = 0U;

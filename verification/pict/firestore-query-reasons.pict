@@ -1,0 +1,4 @@
+# pict-order: 3
+Profile: strict, emulator
+Method: RunQuery, RunAggregationQuery, Listen
+Clause: from, offset, direction, select, cursor, empty, wide, nan, text, order, field, unary, composite, filter, limit, arity, missingField, missingVector, scalar, measure, missingLimit, threshold, reserved

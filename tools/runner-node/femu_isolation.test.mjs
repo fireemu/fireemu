@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { createServer, request } from "node:http";
 import { spawn } from "node:child_process";
@@ -870,4 +873,106 @@ test("worker:recycle with requestId targets only the worker that actually served
 
   stdin.write(encodeFrame({ type: "shutdown" }));
   for (const s of servers) s.close();
+});
+
+// A worker whose sockets close before its exit is reported, as a loaded machine shows it.
+async function crashingWorkers(options, source) {
+  const stdin = new PassThrough();
+  const servers = [];
+  let hello, reportExit, exited, killed;
+  const said = new Promise(resolve => { hello = resolve; });
+  const gone = new Promise(resolve => { exited = resolve; });
+  const manifest = { codebase: "default", functions: [{ name: "alpha", generation: 2, trigger: { type: "http" } }] };
+  const spawnImpl = () => {
+    const child = makeFakeChild((msg, c) => {
+      if (msg.type === "clock:set") c.sendToParent({ type: "result", invocationId: msg.invocationId, ok: true });
+    });
+    const server = createServer((req, res) => {
+      if (req.url.endsWith("?drop")) return req.socket.destroy();
+      if (req.url.endsWith("?partial")) res.write("half");
+      else if (!req.url.endsWith("?crash")) return res.end("ok");
+      killed = new Promise(resolve => { child.kill = () => { resolve(); return true; }; });
+      reportExit = () => child.emit("exit", 33, null);
+      server.close();
+      setTimeout(() => server.closeAllConnections(), req.url.endsWith("?partial") ? 30 : 0);
+    });
+    servers.push(server);
+    server.listen(0, "127.0.0.1", () => child.sendToParent({ type: "hello", httpPort: server.address().port, manifest }));
+    return child;
+  };
+  const ready = supervise({
+    ...options, Reader: TestReader, localSecrets: new Map(), admitted: () => true, spawnImpl, stdin,
+    onSigterm: () => {}, exit: exited,
+    send: message => {
+      if (message.type === "hello") hello(message);
+      if (message.type === "sources:refresh") queueMicrotask(() => stdin.write(encodeFrame({ type: "sources:plan", sources: [source] })));
+      if (message.type === "isolation:discovery") queueMicrotask(() => stdin.write(encodeFrame({ type: "isolation:plan", names: ["alpha"] })));
+    },
+  });
+  const { httpPort } = await said;
+  await ready;
+  return {
+    gone, exit: () => reportExit(), killed: () => killed,
+    get: query => new Promise(resolve => {
+      const req = request({ host: "127.0.0.1", port: httpPort, path: "/p/us-central1/alpha" + query, agent: false },
+        res => { res.resume(); res.on("end", () => resolve(res.statusCode)); res.on("error", () => resolve("cut")); });
+      req.on("error", () => resolve("closed"));
+      req.end();
+    }),
+    async close() {
+      stdin.write(encodeFrame({ type: "shutdown" }));
+      for (const server of servers) { server.close(); server.closeAllConnections(); }
+    },
+  };
+}
+
+test("a caller is told of a crash only when the dead worker can no longer be chosen", async () => {
+  const fixture = await crashingWorkers({});
+  try {
+    assert.equal(await fixture.get(""), 200);
+    // The exit may be reported long after the sockets close, and part of an answer may have been sent.
+    for (const [query, answer, delay] of [["?crash", 502, 60], ["?crash", 502, 600], ["?partial", "cut", 600]]) {
+      const crash = fixture.get(query);
+      const early = await Promise.race([crash, new Promise(r => setTimeout(r, delay, "waiting"))]);
+      assert.equal(early, "waiting", `${query} after ${delay} ms`);
+      fixture.exit();
+      assert.equal(await crash, answer);
+      assert.equal(await fixture.get(""), 200);
+    }
+    // One that closes its port but never ends is killed, and only its exit releases the caller.
+    let released = false;
+    const stuck = fixture.get("?crash").then(status => { released = true; return status; });
+    await new Promise(r => setTimeout(r, 100)); // the request has reached the worker
+    await fixture.killed();
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(released, false);
+    fixture.exit();
+    assert.equal(await stuck, 502);
+    assert.equal(await fixture.get(""), 200);
+    // A worker that only drops the connection stays alive, and its caller is answered without an exit.
+    const started = Date.now();
+    assert.equal(await fixture.get("?drop"), 502);
+    assert.ok(Date.now() - started < 3000);
+    assert.equal(await fixture.get(""), 200);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("the callers of a lone shared worker stay connected until the supervisor exits", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "femu-shared-"));
+  const fixture = await crashingWorkers({ managed: true, isolated: false }, { name: "default", source: folder, ignore: [], secrets: {} });
+  try {
+    assert.equal(await fixture.get(""), 200);
+    let answer = "waiting";
+    const crash = fixture.get("?crash").then(status => { answer = status; });
+    await new Promise(r => setTimeout(r, 60));
+    fixture.exit();
+    assert.equal(await fixture.gone, 1);
+    assert.equal(answer, "waiting");
+    await crash;
+  } finally {
+    await fixture.close();
+    await rm(folder, { recursive: true });
+  }
 });

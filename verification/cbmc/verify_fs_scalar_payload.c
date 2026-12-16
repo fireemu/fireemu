@@ -6,19 +6,41 @@ uint8_t nondet_byte(void);
 int64_t nondet_int64(void);
 size_t nondet_size(void);
 
-/* `fixture_fields`: femu_services.c now includes the protobuf schema table named `fields`. Model lookup in a three-key fixture without passing a member array through
- * a union. CBMC 6.11 can lose that pointer when lowering the JSON union. */
-static femu_json_val_t fixture_fields, kind, value, text, array;
-static bool has_type, has_value, has_string, has_array;
+/* `fixture_fields`: femu_services.c now includes the protobuf schema table named `fields`. The lookup in the two-key
+ * fixture is modelled; the members of the two inner values are real arrays, read by the code under proof. */
+static femu_json_val_t fixture_fields, kind, value, text, array, null_value;
+static bool has_type, has_value;
 
 const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_slice_t key) {
   if (obj == &fixture_fields) {
     if (has_type && femu_slice_eq(key, femu_slice_from_cstr("__type__"))) return &kind;
     if (has_value && femu_slice_eq(key, femu_slice_from_cstr("value"))) return &value;
   }
-  if (obj == &kind && has_string && femu_slice_eq(key, femu_slice_from_cstr("stringValue"))) return &text;
-  if (obj == &value && has_array && femu_slice_eq(key, femu_slice_from_cstr("arrayValue"))) return &array;
   return NULL;
+}
+
+/* Fills up to two members and says whether exactly one is set and it is `wanted`, in either spelling. */
+static bool fill(femu_json_val_t *object, femu_json_member_t members[2], size_t count, const char *json, const char *proto,
+                 const femu_json_val_t *payload) {
+  size_t set = 0U;
+  bool wanted = false;
+  for (size_t i = 0U; i < 2U; i++) {
+    uint8_t name = nondet_byte();
+    __CPROVER_assume(name < 7U);
+    bool null = nondet_byte() != 0U;
+    static const char *const others[] = {"nullValue", "null_value", "bogus", "integerValue", "integer_value"};
+    members[i].key = femu_slice_from_cstr(name == 0U ? json : name == 1U ? proto : others[name - 2U]);
+    members[i].value = null ? &null_value : payload;
+    /* A null leaves a member of Value out; `nullValue` itself and a wrong name stay. */
+    if (i < count && (!null || (name >= 2U && name < 5U))) {
+      set++;
+      wanted = name < 2U;
+    }
+  }
+  object->kind = FEMU_JSON_OBJECT;
+  object->u.object_val.members = members;
+  object->u.object_val.count = count;
+  return set == 1U && wanted;
 }
 
 void proof_fs_scalar_payload(void) {
@@ -50,17 +72,15 @@ void proof_fs_scalar_payload(void) {
 
   size_t tag_count = nondet_byte(), data_count = nondet_byte(), field_count = nondet_byte();
   __CPROVER_assume(tag_count <= 2U && data_count <= 2U && field_count <= 3U);
-  fixture_fields.kind = kind.kind = value.kind = array.kind = FEMU_JSON_OBJECT;
+  static femu_json_member_t tags[2], data[2];
+  null_value.kind = FEMU_JSON_NULL;
+  fixture_fields.kind = array.kind = FEMU_JSON_OBJECT;
   fixture_fields.u.object_val.count = field_count;
-  kind.u.object_val.count = tag_count;
-  value.u.object_val.count = data_count;
   has_type = nondet_byte() != 0U;
   has_value = nondet_byte() != 0U;
-  has_string = nondet_byte() != 0U;
-  has_array = nondet_byte() != 0U;
   __CPROVER_assume((size_t)has_type + (size_t)has_value <= field_count);
-  __CPROVER_assume((size_t)has_string <= tag_count && (size_t)has_array <= data_count);
-  bool exact = field_count == 2U && tag_count == 1U && data_count == 1U &&
-               has_type && has_value && has_string && has_array && sentinel;
+  bool tagged = fill(&kind, tags, tag_count, "stringValue", "string_value", &text);
+  bool holds = fill(&value, data, data_count, "arrayValue", "array_value", &array);
+  bool exact = field_count == 2U && has_type && has_value && tagged && holds && sentinel;
   assert(fs_vector_array_payload(&fixture_fields) == (exact ? &array : NULL));
 }

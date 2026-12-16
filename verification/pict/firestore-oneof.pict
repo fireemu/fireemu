@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Route: patch, create, commit, batchWrite, runQuery, runAggregationQuery, cursor, transform
+Shape: single, before, after, sentinel, two, absent, unknown, map, array, empty, type, unknownNull

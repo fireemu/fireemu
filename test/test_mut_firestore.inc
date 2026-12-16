@@ -2053,7 +2053,7 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_grpc_batch_write_framing(void)
     uint32_t st = fsc_grpc(&e.svc, &e.arena, e.now, "BatchWrite", "Bearer owner", req, n, &msg, &framed, &flen, NULL);
     if ((st == 0U) != kExtra[i].ok) fprintf(stderr, "  batchWrite extra %zu: %u %s\n", i, (unsigned)st, msg != NULL ? msg : "");
     CHECK((st == 0U) == kExtra[i].ok);
-    if (!kExtra[i].ok) CHECK(msg != NULL && strcmp(msg, "Malformed BatchWriteRequest") == 0);
+    if (!kExtra[i].ok) CHECK(st == 13U && msg != NULL && strstr(msg, "failed to decode Protobuf message: BatchWriteRequest.") != NULL);
     free(framed);
   }
   /* A lone trailing byte is malformed. */
@@ -2063,8 +2063,8 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_grpc_batch_write_framing(void)
     n = fsc_pb_bytes(req, n, 2U, wr, wn);
     req[n++] = 0x48U; /* the tag of varint field 9, without its value */
     CHECK(fsc_grpc(&e.svc, &e.arena, e.now, "BatchWrite", "Bearer owner", req, n, &msg, &framed, &flen, NULL) ==
-          FEMU_GRPC_INVALID_ARGUMENT);
-    CHECK(msg != NULL && strcmp(msg, "Malformed BatchWriteRequest") == 0);
+          FEMU_GRPC_INTERNAL);
+    CHECK(msg != NULL && strcmp(msg, "failed to decode Protobuf message: invalid varint") == 0);
     free(framed);
   }
   mf_env_destroy(&e);
