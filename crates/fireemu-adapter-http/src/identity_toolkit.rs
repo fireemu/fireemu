@@ -11749,7 +11749,7 @@ fn scan_json_value(attrs: &str, cursor: &mut usize, depth: usize) -> bool {
 fn diagnose_gson_bare_word(attrs: &str, start: usize, troubleshooting_url: &str) -> Option<String> {
     let bytes = attrs.as_bytes();
     let &first = bytes.get(start)?;
-    if matches!(first, b'{' | b'[' | b'"' | b'\'') || is_gson_bare_word_delimiter(first) {
+    if matches!(first, b'"' | b'\'') || is_gson_bare_word_delimiter(first) {
         return None;
     }
     let mut cursor = start;
@@ -11777,7 +11777,7 @@ fn diagnose_gson_bare_word(attrs: &str, start: usize, troubleshooting_url: &str)
         return Some("INVALID_CLAIMS : Not a JSON Object: false".to_owned());
     }
     let mut num_cursor = 0;
-    if scan_json_number(word.as_bytes(), &mut num_cursor) && num_cursor == word.len() {
+    if scan_json_number(word.as_bytes(), &mut num_cursor) {
         return Some(format!("INVALID_CLAIMS : Not a JSON Object: {word}"));
     }
     serde_json::to_string(word).ok().map(|quoted| {
@@ -11799,6 +11799,9 @@ fn malformed_custom_attributes_message(attrs: &str) -> String {
     {
         return FALLBACK.to_owned();
     }
+
+    // Gson's JsonReader skips a leading UTF-8 BOM before tokenizing and counting columns.
+    let attrs = attrs.strip_prefix('\u{feff}').unwrap_or(attrs);
 
     // 1. Trailing tokens after a valid JSON value (e.g. `{"a":1} trailing`, `1e400 x`).
     {

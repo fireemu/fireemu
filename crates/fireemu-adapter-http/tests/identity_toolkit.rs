@@ -25288,6 +25288,89 @@ const BARE_WORD_PICT_ROWS: &[(&str, &str, &str, &str)] = &[
     ("spaces", "malformed_number_dot", "delim_slash", "none"),
 ];
 
+// Production-observed bare-word diagnostics (2026-12-16 on fireemu-oracle-idp).
+const BARE_WORD_CASES: &[(&str, &str)] = &[
+    ("1.2.3", r#"INVALID_CLAIMS : Not a JSON Object: "1.2.3""#),
+    ("trueX", r#"INVALID_CLAIMS : Not a JSON Object: "trueX""#),
+    ("1x", r#"INVALID_CLAIMS : Not a JSON Object: "1x""#),
+    ("TRUE", "INVALID_CLAIMS : Not a JSON Object: true"),
+    ("FALSE", "INVALID_CLAIMS : Not a JSON Object: false"),
+    ("NULL", "INVALID_CLAIMS : Not a JSON Object: null"),
+    ("1e400", "INVALID_CLAIMS : Not a JSON Object: 1e400"),
+    ("foo", r#"INVALID_CLAIMS : Not a JSON Object: "foo""#),
+    ("  foo  ", r#"INVALID_CLAIMS : Not a JSON Object: "foo""#),
+    ("1e2e3", r#"INVALID_CLAIMS : Not a JSON Object: "1e2e3""#),
+    ("01", r#"INVALID_CLAIMS : Not a JSON Object: "01""#),
+    ("-", r#"INVALID_CLAIMS : Not a JSON Object: "-""#),
+    ("NaN", r#"INVALID_CLAIMS : Not a JSON Object: "NaN""#),
+    ("Infinity", r#"INVALID_CLAIMS : Not a JSON Object: "Infinity""#),
+    ("a\"b", r#"INVALID_CLAIMS : Not a JSON Object: "a\"b""#),
+    ("true-foo", r#"INVALID_CLAIMS : Not a JSON Object: "true-foo""#),
+    ("false.foo", r#"INVALID_CLAIMS : Not a JSON Object: "false.foo""#),
+    ("nullあ", r#"INVALID_CLAIMS : Not a JSON Object: "nullあ""#),
+    (
+        "a\u{2028}b\u{2028}c\u{2029}d\u{2029}e",
+        r#"INVALID_CLAIMS : Not a JSON Object: "a\u2028b\u2028c\u2029d\u2029e""#,
+    ),
+    ("\u{feff}TRUE", "INVALID_CLAIMS : Not a JSON Object: true"),
+    (
+        "\u{feff}foo bar",
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 6 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+    ),
+    (
+        "{\"a\":true",
+        "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 10 path $.a",
+    ),
+    (
+        "{\"a\":false",
+        "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 11 path $.a",
+    ),
+    (
+        "{\"a\":null",
+        "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 10 path $.a",
+    ),
+    (
+        ":foo",
+        "INVALID_CLAIMS : customAttributes must be a JSON object",
+    ),
+    (
+        "'foo'",
+        "INVALID_CLAIMS : customAttributes must be a JSON object",
+    ),
+    (
+        "true foo",
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 7 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+    ),
+    (
+        "true:foo",
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 6 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+    ),
+    (
+        "not json",
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 6 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+    ),
+    (
+        "1e400 x",
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 8 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+    ),
+    (
+        "foo:bar",
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 5 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+    ),
+    (
+        "foo/bar",
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 5 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+    ),
+    (
+        "foo\nbar",
+        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 2 column 2 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+    ),
+    (
+        "foo\x01bar",
+        "INVALID_CLAIMS : customAttributes must be a JSON object",
+    ),
+];
+
 #[test]
 fn custom_attributes_bare_word_diagnostics_match_production_gson() {
     let s = strict_state();
@@ -25308,62 +25391,7 @@ fn custom_attributes_bare_word_diagnostics_match_production_gson() {
         )
     };
 
-    // Production-observed bare-word diagnostics (2026-12-16 on fireemu-oracle-idp).
-    let cases = [
-        ("1.2.3", r#"INVALID_CLAIMS : Not a JSON Object: "1.2.3""#),
-        ("trueX", r#"INVALID_CLAIMS : Not a JSON Object: "trueX""#),
-        ("1x", r#"INVALID_CLAIMS : Not a JSON Object: "1x""#),
-        ("TRUE", "INVALID_CLAIMS : Not a JSON Object: true"),
-        ("FALSE", "INVALID_CLAIMS : Not a JSON Object: false"),
-        ("NULL", "INVALID_CLAIMS : Not a JSON Object: null"),
-        ("1e400", "INVALID_CLAIMS : Not a JSON Object: 1e400"),
-        ("foo", r#"INVALID_CLAIMS : Not a JSON Object: "foo""#),
-        ("  foo  ", r#"INVALID_CLAIMS : Not a JSON Object: "foo""#),
-        ("1e2e3", r#"INVALID_CLAIMS : Not a JSON Object: "1e2e3""#),
-        ("01", r#"INVALID_CLAIMS : Not a JSON Object: "01""#),
-        ("-", r#"INVALID_CLAIMS : Not a JSON Object: "-""#),
-        ("NaN", r#"INVALID_CLAIMS : Not a JSON Object: "NaN""#),
-        ("Infinity", r#"INVALID_CLAIMS : Not a JSON Object: "Infinity""#),
-        ("a\"b", r#"INVALID_CLAIMS : Not a JSON Object: "a\"b""#),
-        ("true-foo", r#"INVALID_CLAIMS : Not a JSON Object: "true-foo""#),
-        ("false.foo", r#"INVALID_CLAIMS : Not a JSON Object: "false.foo""#),
-        ("nullあ", r#"INVALID_CLAIMS : Not a JSON Object: "nullあ""#),
-        ("a\u{2028}b\u{2029}c", r#"INVALID_CLAIMS : Not a JSON Object: "a\u2028b\u2029c""#),
-        (
-            "true foo",
-            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 7 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
-        ),
-        (
-            "true:foo",
-            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 6 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
-        ),
-        (
-            "not json",
-            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 6 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
-        ),
-        (
-            "1e400 x",
-            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 8 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
-        ),
-        (
-            "foo:bar",
-            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 5 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
-        ),
-        (
-            "foo/bar",
-            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 5 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
-        ),
-        (
-            "foo\nbar",
-            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 2 column 2 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
-        ),
-        (
-            "foo\x01bar",
-            "INVALID_CLAIMS : customAttributes must be a JSON object",
-        ),
-    ];
-
-    for (input, expected) in cases {
+    for &(input, expected) in BARE_WORD_CASES {
         let (st, body) = update(input);
         assert_eq!(st, 400, "{input:?}");
         assert_eq!(body["error"]["message"], expected, "{input:?}");
