@@ -1,4 +1,4 @@
-"""Compare URL/Origin layers with fireemu 0.80.0 (http::Uri acceptance, component extraction,
+"""Compare URL/Origin layers with fireemu 0.80.2 (http::Uri acceptance, component extraction,
 fireemu admission policies) and HTTP URI acceptance with Node's WHATWG URL parser."""
 import argparse
 from collections import Counter

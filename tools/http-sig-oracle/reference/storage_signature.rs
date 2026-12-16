@@ -312,10 +312,12 @@ fn verify_v4_inner(keys: &SignerKeys, request: &SignedRequest<'_>, body: Option<
         })
     };
     // Retrying without the host port leaves the signed payload hash unchanged.
+    // Cloud Storage requires lowercase 64-hex SHA-256 for `x-goog-content-sha256`
+    // (or literal `UNSIGNED-PAYLOAD`); uppercase hex is rejected.
     let check_payload = || {
         if let (Some(body), Some(hash)) = (body, payload_hash.as_deref()) {
             if hash != "UNSIGNED-PAYLOAD"
-                && (hash.len() != 64 || !hash.eq_ignore_ascii_case(&hex(&Sha256::digest(body))))
+                && (hash.len() != 64 || hash != hex(&Sha256::digest(body)))
             {
                 return mismatch();
             }

@@ -28,7 +28,7 @@ def check_source():
     repo = Path(os.environ.get("FEMU_REFERENCE_REPO") or "../firebase-emulator")
     source = (repo / "crates/fireemu-adapter-http/src/identity_toolkit.rs").read_text()
     adapter = Path("tools/diff-oracle/src/own_auth.rs").read_text()
-    for function in ("parse_lenient_gson_object", "quote_lenient_gson_keys", "gson_line_col", "scan_object_key", "malformed_custom_attributes_message"):
+    for function in ("parse_lenient_gson_object", "quote_lenient_gson_keys", "gson_line_col", "scan_object_key", "scan_json_string", "scan_json_number", "scan_json_value", "malformed_custom_attributes_message"):
         start = source.index(f"fn {function}(")
         if source[start:source.index("\n}", start) + 2] not in adapter:
             raise ValueError(f"Auth source changed for {function}")

@@ -6,6 +6,19 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Ordered comparisons reject NaN at both bounds. */
+static inline bool femu_pipeline_percent_bounds(bool nonnegative, bool at_most_one)
+  _ensures(return == (nonnegative && at_most_one))
+{
+  return nonnegative && at_most_one;
+}
+
+#ifndef C2PULSE
+static inline bool femu_pipeline_percent_valid(double value) {
+  return femu_pipeline_percent_bounds(value >= 0.0, value <= 1.0);
+}
+#endif
+
 /* Number of days since the chosen first weekday. Sunday is 1. */
 static inline uint32_t femu_pipeline_week_offset(uint32_t weekday, uint32_t start)
   _requires(weekday >= 1U && weekday <= 7U && start >= 1U && start <= 7U)

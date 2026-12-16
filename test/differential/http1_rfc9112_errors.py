@@ -23,7 +23,9 @@ TABLE = ROOT / "verification/pict/http1-rfc9112-errors.tsv"
 HOSTS = dict(auth="FIREBASE_AUTH_EMULATOR_HOST", firestore="FIRESTORE_EMULATOR_HOST",
              storage="FIREBASE_STORAGE_EMULATOR_HOST", functions="FIREEMU_FUNCTIONS_HOST",
              database="FIREBASE_DATABASE_EMULATOR_HOST", pubsub="PUBSUB_EMULATOR_HOST",
-             hosting="FIREEMU_HOSTING_HOST", hub="FIREBASE_EMULATOR_HUB")
+             hosting="FIREEMU_HOSTING_HOST", hub="FIREBASE_EMULATOR_HUB",
+             eventarc="CLOUD_EVENTARC_EMULATOR_HOST", tasks="CLOUD_TASKS_EMULATOR_HOST",
+             logging="FIREBASE_LOGGING_EMULATOR_HOST")
 
 
 POLICY = {
@@ -82,7 +84,7 @@ def observe(binary, reference, profile, rows, root):
             "--ready-file", ready, "--ui-port", "auto", "--hub-port", "auto"]
     for name in ("http", "firestore", "database", "pubsub", "functions", "tasks", "hosting", "storage"):
         args.extend([f"--{name}-port", "0"])
-    args.extend(["--eventarc-port", "0", "--logging-port", "0"])
+    args.extend(["--eventarc-port", "0", "--logging-port", "auto"])
     env = os.environ.copy()
     if reference:
         env["FIREEMU_RUNNER_NODE"] = str(modules.parents[1] / "runner-node/index.mjs")
@@ -92,7 +94,8 @@ def observe(binary, reference, profile, rows, root):
         child = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=log, stderr=log)
         try:
             state, ui = wait_ready(child, ready, Path(log.name))
-            ports = {key: local_port(state["environment"][name]) for key, name in HOSTS.items()}
+            ports = {key: local_port(state["environment"][name], "http://" if key == "eventarc" else "")
+                     for key, name in HOSTS.items()}
             ports.update(ui=ui, control=local_port(urlsplit(state["controlUrl"]).netloc))
             answers = {(p, s): exchange(ports[p], request(p, s)) for p, s in rows}
             for name, prefix in POLICY.items():
@@ -112,10 +115,9 @@ def observe(binary, reference, profile, rows, root):
 
 POLICY_BODY_SHA256 = {
     "missing": "d508db4027ac7c33cca4f2fbc6070a3a87bac0b1322cbac0610e43d469e29ec9",
-    "multiple": "a935484a100099e5b133efa7ceebbffc5f6b575aee53c97a10bda5100af2cde7",
-    "fragment": "cc8afc1a45a0ebcda37f1fde9f42d5213f57c92ab6c4172c4c182f666bd71701",
-    "coding": "cc8afc1a45a0ebcda37f1fde9f42d5213f57c92ab6c4172c4c182f666bd71701",
-    "invalid": "a935484a100099e5b133efa7ceebbffc5f6b575aee53c97a10bda5100af2cde7",
+    "multiple": "1a475c941e2ccf68c15f528d10b8b1491081f3459abae5cd3ae22c27d523ac2d",
+    "invalid": "4fea8d432f076d04e740ce8a96a64030d4684b86256dacdf4a918c5df076489c",
+    "coding": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 }
 
 
@@ -157,7 +159,7 @@ def main(native, reference):
                     print(profile, key, "native", summary(left), "reference", summary(right))
     known = json.loads(Path(__file__).with_name("http1_policy_known.json").read_text())
     expected_digests = {key: POLICY_BODY_SHA256[key.split("/")[1]] for key in policy}
-    assert policy == known["reference"] and all(known["reasons"][key.split("/")[1]].strip() for key in policy), policy
+    assert policy == known["reference"] and all(known["reasons"][key.split("/")[1]].strip() for key in policy), (policy, policy_digests)
     assert policy_digests == expected_digests, (policy_digests, expected_digests)
     print(f"HTTP/1 policy: {2 * (len(POLICY) + 1)} cases, {len(policy)} known differences")
     print(len(cases), "cases,", differences, "differences")

@@ -68,6 +68,8 @@ def cases(run, collection, patch):
     for i in range(4):
         result["draw", i] = run([stage("sample", integer(1), string("documents"))])
         result["fraction", i] = run([stage("sample", {"doubleValue": 0.5}, string("percent"))])
+    for value in (-0.1, 1.5, "NaN", "Infinity", "-Infinity"):
+        result["percent-size", value] = run([stage("sample", {"doubleValue": value}, string("percent"))])
     for size, mode in ((-1, "documents"), (2, "percent")):
         result["bad-size", mode] = run([stage("sample", integer(size), string(mode))])
     for mode, size in (("other", integer(1)), ("documents", {"doubleValue": 1.5}), ("percent", string("50"))):

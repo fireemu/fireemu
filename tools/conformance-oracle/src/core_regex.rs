@@ -1,4 +1,4 @@
-//! Rules engine from fireemu 4e31c2c7f with the local Piece import.
+//! Rules engine from fireemu 33fe3b84d with the local Piece import.
 #![allow(dead_code, clippy::all)]
 //! A small RE2-style regular expression engine for `string.matches()` / `string.replace()`.
 //!

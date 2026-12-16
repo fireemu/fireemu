@@ -17,8 +17,6 @@ def doctor_reference(reference):
     override = os.environ.get("FEMU_FIREEMU_UI_REFERENCE")
     if override:
         return Path(override).resolve(strict=True)
-    if reference.parts[-3:] == ("fireemu-ref-4e31", "debug", "fireemu"):
-        return (reference.parents[2] / "fireemu-ref-4e31-ui/debug/fireemu").resolve(strict=True)
     return reference
 
 

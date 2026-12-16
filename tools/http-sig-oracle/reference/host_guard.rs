@@ -205,7 +205,9 @@ pub struct HostRefusal(RefusalReason);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum RefusalReason {
     Missing,
-    Malformed,
+    Duplicate,
+    InvalidSyntax,
+    ForbiddenPolicy,
     Forbidden(String),
 }
 
@@ -214,8 +216,8 @@ impl HostRefusal {
     #[must_use]
     pub const fn status_code(&self) -> u16 {
         match self.0 {
-            RefusalReason::Missing => 400,
-            RefusalReason::Malformed | RefusalReason::Forbidden(_) => 403,
+            RefusalReason::Missing | RefusalReason::Duplicate | RefusalReason::InvalidSyntax => 400,
+            RefusalReason::ForbiddenPolicy | RefusalReason::Forbidden(_) => 403,
         }
     }
 
@@ -224,7 +226,13 @@ impl HostRefusal {
     pub fn message(&self) -> String {
         let named = match &self.0 {
             RefusalReason::Missing => return "HTTP/1.1 requires a Host header".to_owned(),
-            RefusalReason::Malformed => "this Host header".to_owned(),
+            RefusalReason::Duplicate => {
+                return "HTTP/1.1 forbids multiple Host headers".to_owned();
+            }
+            RefusalReason::InvalidSyntax => {
+                return "HTTP/1.1 Host or request-target authority has invalid syntax".to_owned();
+            }
+            RefusalReason::ForbiddenPolicy => "this Host header".to_owned(),
             RefusalReason::Forbidden(name) => format!("Host {name:?}"),
         };
         format!(
@@ -236,8 +244,13 @@ impl HostRefusal {
     #[must_use]
     pub fn warning(&self) -> String {
         let named = match &self.0 {
-            RefusalReason::Missing => return format!("warning: {}", self.message()),
-            RefusalReason::Malformed => "a malformed Host header".to_owned(),
+            RefusalReason::Missing | RefusalReason::Duplicate => {
+                return format!("warning: {}", self.message());
+            }
+            RefusalReason::InvalidSyntax => {
+                return "warning: refused a malformed Host header".to_owned();
+            }
+            RefusalReason::ForbiddenPolicy => "a disallowed Host header".to_owned(),
             RefusalReason::Forbidden(name) => format!("Host {name:?}"),
         };
         format!(
@@ -249,8 +262,10 @@ impl HostRefusal {
     #[must_use]
     pub fn body(&self) -> String {
         let status = match self.0 {
-            RefusalReason::Missing => "INVALID_ARGUMENT",
-            _ => "PERMISSION_DENIED",
+            RefusalReason::Missing | RefusalReason::Duplicate | RefusalReason::InvalidSyntax => {
+                "INVALID_ARGUMENT"
+            }
+            RefusalReason::ForbiddenPolicy | RefusalReason::Forbidden(_) => "PERMISSION_DENIED",
         };
         let code = self.status_code();
         let message = self.message().replace('\\', "\\\\").replace('"', "\\\"");
@@ -270,27 +285,157 @@ pub fn admits<'a>(
     version: HttpVersion,
     hosts: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<(), HostRefusal> {
+    admits_with_authority(policy, version, None, hosts)
+}
+
+/// Whether a request with an optional absolute-form `request_authority` and `Host` header
+/// values may be served.
+///
+/// Per RFC 9112 section 3.2 and 3.2.2:
+/// - HTTP/1.1 requests lacking `Host`, carrying multiple `Host` fields, or carrying a
+///   syntactically invalid `Host` field value are rejected with 400.
+/// - When the request-target is in absolute-form (`request_authority` is `Some`), the
+///   policy decision uses `request_authority` rather than the `Host` header (an empty or
+///   syntactically invalid authority is rejected with 400; a syntactically valid authority
+///   outside `policy` is rejected with 403).
+///
+/// # Errors
+/// The refusal, when the request must be rejected.
+pub fn admits_with_authority<'a>(
+    policy: &HostPolicy,
+    version: HttpVersion,
+    request_authority: Option<&'a [u8]>,
+    hosts: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), HostRefusal> {
     if version == HttpVersion::Http2 {
         return Ok(());
     }
     let mut hosts = hosts.into_iter();
-    let Some(host) = hosts.next() else {
-        if version == HttpVersion::Http11 {
-            return Err(HostRefusal(RefusalReason::Missing));
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return Err(HostRefusal(RefusalReason::Duplicate));
+    }
+    if host.is_none() && version == HttpVersion::Http11 {
+        return Err(HostRefusal(RefusalReason::Missing));
+    }
+    if let Some(host_bytes) = host {
+        if !is_valid_host_syntax(host_bytes) {
+            return Err(HostRefusal(RefusalReason::InvalidSyntax));
         }
+    }
+    let target = match request_authority {
+        Some(auth) => {
+            if !is_valid_host_syntax(auth) {
+                return Err(HostRefusal(RefusalReason::InvalidSyntax));
+            }
+            Some(auth)
+        }
+        None => host,
+    };
+    let Some(target) = target else {
         return Ok(());
     };
-    if hosts.next().is_some() {
-        return Err(HostRefusal(RefusalReason::Malformed));
-    }
-    match parse_authority(host) {
+    match parse_authority(target) {
         Some(Authority::Address) => Ok(()),
         Some(Authority::Name(name)) if policy.admits_name(&name) => Ok(()),
         Some(Authority::Name(name)) => {
             Err(HostRefusal(RefusalReason::Forbidden(name.into_owned())))
         }
-        None => Err(HostRefusal(RefusalReason::Malformed)),
+        None => Err(HostRefusal(RefusalReason::ForbiddenPolicy)),
     }
+}
+
+/// Whether `raw` conforms to RFC 9110 section 7.2 `Host = uri-host [ ":" port ]` with a
+/// non-empty `uri-host` (RFC 9110 section 4.2.1 requires rejecting an empty host).
+fn is_valid_host_syntax(raw: &[u8]) -> bool {
+    let Ok(raw) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    if raw.is_empty() {
+        return false;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((literal, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        if !(suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return false;
+        }
+        return literal.parse::<Ipv6Addr>().is_ok() || is_ipvfuture(literal);
+    }
+    let (host, port) = match raw.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (raw, None),
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(port) = port {
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    is_valid_reg_name(host.as_bytes())
+}
+
+/// RFC 3986 section 3.2.2 `IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )`.
+fn is_ipvfuture(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 || !matches!(bytes[0], b'v' | b'V') {
+        return false;
+    }
+    let mut i = 1;
+    let hex_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+        i += 1;
+    }
+    if i == hex_start || bytes.get(i) != Some(&b'.') {
+        return false;
+    }
+    i += 1;
+    if i >= bytes.len() {
+        return false;
+    }
+    bytes[i..]
+        .iter()
+        .all(|&b| is_unreserved(b) || is_sub_delim(b) || b == b':')
+}
+
+/// RFC 3986 section 3.2.2 `reg-name = *( unreserved / pct-encoded / sub-delims )`.
+fn is_valid_reg_name(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_unreserved(b) || is_sub_delim(b) {
+            i += 1;
+        } else if b == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn is_sub_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+    )
 }
 
 enum Authority<'a> {
@@ -433,7 +578,19 @@ pub fn admits_request<'a>(
     version: HttpVersion,
     hosts: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<(), HostRefusal> {
-    let verdict = admits(&current(), version, hosts);
+    admits_request_with_authority(version, None, hosts)
+}
+
+/// [`admits_with_authority`] against the installed policy.
+///
+/// # Errors
+/// The refusal, when the request must be rejected.
+pub fn admits_request_with_authority<'a>(
+    version: HttpVersion,
+    request_authority: Option<&'a [u8]>,
+    hosts: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), HostRefusal> {
+    let verdict = admits_with_authority(&current(), version, request_authority, hosts);
     if let Err(refusal) = &verdict {
         if let Some(line) = REFUSALS.first_warning(refusal) {
             eprintln!("{line}");

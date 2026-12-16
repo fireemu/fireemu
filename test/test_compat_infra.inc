@@ -1331,8 +1331,10 @@ static FEMU_TEST_NOINLINE void test_compat_infra_ready_after_banner(void) {
     close(po[1]);
     close(owner[0]);
     close(owner[1]);
-    execl("./build/femu_cli", "femu_cli", "up", "--no-config-discovery", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--ui-port", "0",
-          "--logging-port", "0", "--ready-file", ready, "--owner-stdin", (char *)NULL);
+    if (setenv("TMPDIR", dir, 1) != 0) _exit(127);
+    execl("./build/femu_cli", "femu_cli", "up", "--no-config-discovery", "--project", "demo-banner", "--only", "auth",
+          "--auth-port", "0", "--hub-port", "auto", "--ui-port", "0", "--logging-port", "0", "--ready-file", ready,
+          "--owner-stdin", (char *)NULL);
     _exit(127);
   }
   close(po[1]);
@@ -1357,7 +1359,17 @@ static FEMU_TEST_NOINLINE void test_compat_infra_ready_after_banner(void) {
     nanosleep(&tick, NULL);
   }
   out[got] = '\0';
-  CHECK(published && strstr(out, "fireemu up (v0.80.0)\n") == out && strstr(out, "\n  clock mode: ") != NULL);
+  CHECK(published && strstr(out, "fireemu up (v0.80.2)\n") == out && strstr(out, "\n  clock mode: ") != NULL);
+  /* Read only the version prefix of the private locator. */
+  char locator[80];
+  snprintf(locator, sizeof(locator), "%s/hub-demo-banner.json", dir);
+  static const char prefix[] = "{\"version\":\"0.80.2\",";
+  char observed[sizeof(prefix) - 1U];
+  int fd = open(locator, O_RDONLY);
+  CHECK(fd >= 0);
+  CHECK(read(fd, observed, sizeof(observed)) == (ssize_t)sizeof(observed));
+  CHECK(close(fd) == 0);
+  CHECK(memcmp(observed, prefix, sizeof(observed)) == 0);
   close(owner[1]);
   int status = 0;
   CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -1376,10 +1388,10 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   static char out[8192], errout[8192];
   static const char *const k_version[] = {"femu_cli", "--version", NULL};
   CHECK(ci_run_cli(k_version, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "fireemu 0.80.0\n") == 0 && errout[0] == '\0');
+  CHECK(strcmp(out, "fireemu 0.80.2\n") == 0 && errout[0] == '\0');
   static const char *const k_short[] = {"femu_cli", "-V", NULL};
   CHECK(ci_run_cli(k_short, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strcmp(out, "fireemu 0.80.0\n") == 0);
+  CHECK(strcmp(out, "fireemu 0.80.2\n") == 0);
   static const char *const k_extra[] = {"femu_cli", "--version", "x", NULL};
   CHECK(ci_run_cli(k_extra, out, sizeof(out), errout, sizeof(errout)) == 2);
   CHECK(out[0] == '\0' && strcmp(errout, "error: usage: fireemu --version\n") == 0);
@@ -1432,7 +1444,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   CHECK(fp != NULL && fputs("rules_version = '2';\nservice cloud.firestore { match /{d=**} { allow read; } }\n", fp) >= 0 &&
         fclose(fp) == 0);
   CHECK(ci_run_cli(k_strict, out, sizeof(out), errout, sizeof(errout)) == 0);
-  CHECK(strstr(out, "fireemu up (v0.80.0)\n  config:           ") == out);
+  CHECK(strstr(out, "fireemu up (v0.80.2)\n  config:           ") == out);
   CHECK(strstr(out, "  firestore rules:  enforced from ") && strstr(out, rules));
   char banner[256];
   snprintf(banner, sizeof(banner), "%s\n", femu_profile_banner_line(FEMU_PROFILE_STRICT));
@@ -1450,7 +1462,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_cli(void) {
   const char *const failed_start[] = {"femu_cli", "up", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--ui-port", "0",
                                       "--ready-file", "/dev/null/ready", "--owner-stdin", NULL};
   CHECK(ci_run_cli(failed_start, out, sizeof(out), errout, sizeof(errout)) == 1);
-  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && strstr(out, "fireemu up (v0.80.0)") == out);
+  CHECK(!strcmp(errout, "error: ready file: Not a directory (os error 20)\n") && strstr(out, "fireemu up (v0.80.2)") == out);
   const char *const failed_ready[] = {"./build/femu_cli", "exec", "--only", "auth", "--auth-port", "0", "--hub-port", "0",
                                       "--ready-file", "/dev/null/ready", "--", "echo", "child", NULL};
   CHECK(ci_run_cli(failed_ready, out, sizeof(out), errout, sizeof(errout)) == 1);

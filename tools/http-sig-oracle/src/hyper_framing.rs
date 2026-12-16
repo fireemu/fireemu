@@ -8,7 +8,7 @@
 //! is fireemu's own `Host` guard (`host_guard.rs`, every well-formed name allowed), `extra`
 //! tells that something followed the first message, and `second` names the target of a
 //! second request.
-use crate::host_guard::{admits, AllowedHost, HostPolicy, HttpVersion};
+use crate::host_guard::{admits_with_authority, AllowedHost, HostPolicy, HttpVersion};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::{body::Incoming, server::conn::http1, Request, Response};
@@ -58,7 +58,12 @@ fn head(parts: &hyper::http::request::Parts, policy: &HostPolicy) -> Value {
         hyper::Version::HTTP_2 => HttpVersion::Http2,
         _ => HttpVersion::Http11,
     };
-    let host_status = match admits(policy, version, hosts) {
+    let authority = parts
+        .uri
+        .authority()
+        .map(|value| value.as_str().as_bytes())
+        .or_else(|| parts.uri.scheme().map(|_| b"".as_slice()));
+    let host_status = match admits_with_authority(policy, version, authority, hosts) {
         Ok(()) => None,
         Err(refusal) => Some(refusal.status_code()),
     };

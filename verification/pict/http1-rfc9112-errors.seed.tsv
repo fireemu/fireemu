@@ -3,3 +3,6 @@ firestore	emulator	2.2_cr
 storage	emulator	5_value
 control	strict	5_count
 auth	strict	3_long
+eventarc	emulator	3.2_target
+tasks	strict	5_value
+logging	emulator	6.3_length

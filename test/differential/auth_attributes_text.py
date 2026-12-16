@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import json
 from pathlib import Path
 import tempfile
 
@@ -103,27 +102,26 @@ def main():
     with tempfile.TemporaryDirectory(prefix="auth-attribute-text-") as tmp:
         rust = exercise(Path(tmp) / "rust", args.reference.resolve(), True, rows)
         native = exercise(Path(tmp) / "native", args.native.resolve(), False, rows)
-    pins = json.loads((ROOT / "test/conformance/own_grammars_known.json").read_text())
+    diagnostics = [
+        "java.io.EOFException: End of input at line 1 column 11 path $.a",
+        "com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 8 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
+    ]
     for i in range(first, first + 2):
         normalized = VALUES[rows[i]["Value"]].replace("{a:", '{"a":')
         assert native[i][1:] == [(200, None, None), (200, [(f"attr-{i}", True, normalized)])]
     for i in range(first + 2, len(rows)):
-        pin = pins["auth/rust/" + VALUES[rows[i]["Value"]]]
-        assert pin["reason"].strip() and pin["native"] != pin["reference"]
-        for result, side in ((native, "native"), (rust, "reference")):
+        for result in (native, rust):
             status, _, error = result[i][1]
-            message = "INVALID_CLAIMS : " + pin[side]["message"]
+            message = "INVALID_CLAIMS : " + diagnostics[i - first - 2]
             assert status == 400 and error["message"] == message
             assert result[i][2] == (200, [(f"attr-{i}", False, None)])
             for item in error["errors"]:
                 assert item["message"] == message
-                item["message"] = ""
-            error["message"] = ""
     mismatches = [i for i in range(len(rows)) if rust[i] != native[i]]
     for i in mismatches:
         print((rows[i], rust[i], native[i]))
     assert not mismatches, f"{len(mismatches)} of {len(rows)} account attribute cases differ"
-    print(f"{len(rows)} account attribute text cases, 2 known diagnostics, 0 unexplained")
+    print(f"{len(rows)} account attribute text cases, 2 matching overflow diagnostics, 0 unexplained")
 
 
 if __name__ == "__main__":

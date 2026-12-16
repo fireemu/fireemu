@@ -1,5 +1,5 @@
 {
-  "reason": "Rust v0.80.0 does not implement XML multipart uploads. POST ?uploads cannot initiate a session there. Each native lifecycle continues against the Cloud Storage XML API contract after initiation.",
+  "reason": "Rust v0.80.2 does not implement XML multipart uploads. POST ?uploads returns a generic 501 there. Each native lifecycle continues against the Cloud Storage XML API contract after initiation.",
   "differences": {
     "combine/1/minimum/signed/strict": [501, 200],
     "abort/10000/tiny/signed/strict": [501, 200],

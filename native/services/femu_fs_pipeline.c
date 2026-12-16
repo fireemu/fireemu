@@ -1479,8 +1479,7 @@ static Error sample(const Env *env, const Json *args, Row *rows, size_t *n, size
     if (size.u.int64_val < 0) return invalid(env, "The 'size' parameter must be non-negative.");
   } else {
     if (!numeric(size)) return INVALID;
-    if (!isfinite(number(size))) return UNSUPPORTED;
-    if (number(size) < 0 || number(size) > 1)
+    if (!femu_pipeline_percent_valid(number(size)))
       return invalid(env, "The 'size' parameter must be between 0.0 and 1.0.");
   }
   if (!*started) {

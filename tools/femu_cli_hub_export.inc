@@ -412,7 +412,7 @@ static const char *hub_write_suite(int root, void *ctx) {
   if (storage) femu_ps_buf_str(&manifest, ",\"storage\":{\"path\":\"storage_export\",\"version\":\"15.28.2\"}");
   if (db) femu_ps_buf_str(&manifest, ",\"database\":{\"path\":\"database_export\",\"version\":\"4.11.2\"}");
   if (!error && named && named->count) {
-    femu_ps_buf_str(&manifest, ",\"fireemu\":{\"version\":\"0.80.0\",\"firestoreDatabases\":");
+    femu_ps_buf_str(&manifest, ",\"fireemu\":{\"version\":\"0.80.2\",\"firestoreDatabases\":");
     if (!femu_ps_jv_write(named, false, FEMU_PS_SCHEMA_MAP, &manifest)) error = "cannot encode the Firestore manifest";
     femu_ps_buf_str(&manifest, "}");
   }

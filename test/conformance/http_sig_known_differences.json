@@ -182,8 +182,8 @@
     "http1": "target-chars",
     "c": "refuse",
     "rust": "accept",
-    "inputs": ["mutant:3398", "named:absolute-bad-port", "named:absolute-port-only", "named:target-utf8"],
-    "reason": "The product refuses octets outside US-ASCII in the request-target as hyper does; here the request is refused for another reason the model records after the target (for example an unknown transfer coding). An absolute-form authority that is not uri-host [\":\" port] or has an empty host (`http://localhost:80a/`, `http://:80/`) is refused with 400, as a malformed Host is (RFC 9112 section 3.2, RFC 9110 section 4.2.1); hyper takes both and fireemu routes them, a reference bug (firebase-emulator docs.local/issues/open/2026-12-16-http1-invalid-host-400.md)."
+    "inputs": ["mutant:3398", "named:target-utf8"],
+    "reason": "The product refuses octets outside US-ASCII in the request-target as hyper does; here the request is refused for another reason the model records after the target (for example an unknown transfer coding)."
   },
   {
     "http1": "authority-form",
@@ -212,13 +212,6 @@
     "rust": "accept",
     "inputs": ["named:target-absolute-ftp"],
     "reason": "An absolute-form target with a scheme other than http or https names a resource this server does not serve."
-  },
-  {
-    "http1": "absolute-form-userinfo",
-    "c": "refuse",
-    "rust": "accept",
-    "inputs": ["llhttp:uri:`host:port` and basic auth"],
-    "reason": "RFC 9110 section 4.2.4: a recipient SHOULD treat userinfo in an http(s) URI as an error. The product refuses; hyper ignores it."
   },
   {
     "http1": "head-open",
@@ -361,20 +354,6 @@
     "reason": "As target-form/accept, with the body cut short."
   },
   {
-    "http1": "host-multiple",
-    "c": "400",
-    "rust-status": "403",
-    "inputs": ["mutant:1003", "mutant:1010", "mutant:105", "mutant:127", "mutant:1279", "mutant:1295", "mutant:1371", "mutant:1399", "mutant:1443", "mutant:1451", "mutant:1523", "mutant:1573", "mutant:1627", "mutant:1643", "mutant:1659", "mutant:1667", "mutant:169", "mutant:1727", "mutant:1738", "mutant:1751", "mutant:1779", "mutant:178", "mutant:1797", "mutant:1832", "mutant:1858", "mutant:1917", "mutant:1934", "mutant:211", "mutant:2119", "mutant:2128", "mutant:2155", "mutant:2183", "mutant:2208", "mutant:2223", "mutant:2227", "mutant:2308", "mutant:238", "mutant:2436", "mutant:2466", "mutant:2604", "mutant:2616", "mutant:2627", "mutant:268", "mutant:2697", "mutant:2727", "mutant:2825", "mutant:2845", "mutant:2857", "mutant:2865", "mutant:2899", "mutant:2911", "mutant:2972", "mutant:3036", "mutant:3114", "mutant:3134", "mutant:3158", "mutant:3195", "mutant:321", "mutant:3245", "mutant:3297", "mutant:3395", "mutant:3400", "mutant:3401", "mutant:3412", "mutant:3456", "mutant:3471", "mutant:3489", "mutant:36", "mutant:3601", "mutant:3629", "mutant:3707", "mutant:3717", "mutant:3751", "mutant:3760", "mutant:3777", "mutant:3781", "mutant:3856", "mutant:3868", "mutant:3891", "mutant:3899", "mutant:3900", "mutant:3910", "mutant:3922", "mutant:393", "mutant:3938", "mutant:3969", "mutant:399", "mutant:4", "mutant:4005", "mutant:4026", "mutant:4063", "mutant:4145", "mutant:4176", "mutant:4185", "mutant:4201", "mutant:4215", "mutant:4255", "mutant:4267", "mutant:4278", "mutant:4282", "mutant:4304", "mutant:44", "mutant:4456", "mutant:45", "mutant:4517", "mutant:4544", "mutant:4552", "mutant:4667", "mutant:467", "mutant:4692", "mutant:4735", "mutant:4781", "mutant:4816", "mutant:4843", "mutant:4936", "mutant:5052", "mutant:5059", "mutant:5066", "mutant:5196", "mutant:5244", "mutant:5246", "mutant:5270", "mutant:5285", "mutant:5388", "mutant:5411", "mutant:5420", "mutant:5435", "mutant:5494", "mutant:5521", "mutant:555", "mutant:5561", "mutant:5613", "mutant:5672", "mutant:5695", "mutant:5720", "mutant:576", "mutant:5784", "mutant:579", "mutant:5835", "mutant:5850", "mutant:5912", "mutant:5917", "mutant:5934", "mutant:5959", "mutant:606", "mutant:611", "mutant:651", "mutant:656", "mutant:729", "mutant:866", "mutant:884", "mutant:902", "mutant:936", "mutant:982", "named:host-case", "named:host-twice", "named:host-twice-http10"],
-    "reason": "RFC 9112 section 3.2: more than one Host field line MUST get 400, which the product answers. hyper takes the head and fireemu's Host guard refuses the repeated Host with 403."
-  },
-  {
-    "http1": "host-invalid",
-    "c": "400",
-    "rust-status": "403",
-    "inputs": ["mutant:1024", "mutant:1114", "mutant:1177", "mutant:1228", "mutant:1231", "mutant:1250", "mutant:1285", "mutant:1327", "mutant:134", "mutant:1417", "mutant:1452", "mutant:1509", "mutant:1670", "mutant:1686", "mutant:1853", "mutant:197", "mutant:1982", "mutant:2018", "mutant:2075", "mutant:2106", "mutant:2133", "mutant:219", "mutant:240", "mutant:2447", "mutant:2554", "mutant:2601", "mutant:2632", "mutant:27", "mutant:272", "mutant:2840", "mutant:2991", "mutant:3050", "mutant:3063", "mutant:3105", "mutant:3120", "mutant:314", "mutant:3179", "mutant:3225", "mutant:3320", "mutant:3363", "mutant:3428", "mutant:344", "mutant:3460", "mutant:3464", "mutant:3547", "mutant:3616", "mutant:3638", "mutant:3673", "mutant:3758", "mutant:3823", "mutant:3840", "mutant:3889", "mutant:3909", "mutant:3967", "mutant:4008", "mutant:4009", "mutant:4070", "mutant:4091", "mutant:4094", "mutant:421", "mutant:4264", "mutant:4275", "mutant:4362", "mutant:4419", "mutant:4422", "mutant:4488", "mutant:4546", "mutant:4610", "mutant:4695", "mutant:4719", "mutant:4776", "mutant:4808", "mutant:4815", "mutant:4825", "mutant:4940", "mutant:4960", "mutant:5002", "mutant:5012", "mutant:5211", "mutant:5428", "mutant:5468", "mutant:5492", "mutant:56", "mutant:5753", "mutant:5843", "mutant:587", "mutant:5884", "mutant:5892", "mutant:5937", "mutant:5985", "mutant:667", "mutant:676", "mutant:942", "named:host-bad-port", "named:host-dquote", "named:host-ipv4-mapped-zero", "named:host-ipv6-bad-port", "named:host-ipv6-eight", "named:host-ipv6-hex", "named:host-ipv6-open", "named:host-ipv6-trailing", "named:host-ipvfuture-no-version", "named:host-pct-bad", "named:host-pct-short", "named:host-slash", "named:host-space", "named:host-two-ports", "named:host-userinfo", "named:host-utf8"],
-    "reason": "Reference bug, RFC 9112 3.2 requires 400: a Host value that is not uri-host [\":\" port] (RFC 3986 section 3.2.2) gets 400 from the product, as a missing or repeated Host does, while fireemu's Host guard answers 403 (firebase-emulator docs.local/issues/open/2026-12-16-http1-invalid-host-400.md). A well-formed value the Host policy does not admit keeps 403 in both."
-  },
-  {
     "http1": "cl-duplicate",
     "c": "400",
     "rust-status": "403",
@@ -390,9 +369,9 @@
   },
   {
     "http1": "host-policy",
-    "c": "refuse",
-    "rust": "accept",
-    "inputs": ["named:absolute-empty-port", "named:absolute-ipvfuture"],
-    "reason": "Reference bug: the authority of an absolute-form target is well formed but not one the Host policy admits (an empty port, an IPvFuture literal). RFC 9112 section 3.2.2 makes that authority the request's host, so the product's Host guard judges it as it judges a Host field and answers 403; fireemu's guard reads only the Host field and routes the request (firebase-emulator docs.local/issues/open/2026-12-16-http1-invalid-host-400.md)."
+    "c": "403",
+    "rust-status": "400",
+    "inputs": ["named:host-empty"],
+    "reason": "RFC 9112 section 3.2 allows an empty Host when the authority is undefined. Native refuses it under host policy. The v0.80.2 guard classifies it as a syntax error."
   }
 ]
