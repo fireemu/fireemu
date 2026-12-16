@@ -1715,6 +1715,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_server_live(void) {
            FSWC_PATH, sid);
   int back = fswc_live_send(&srv, req);
   size_t back_got = 0U;
+  fswc_live_hold(&srv, 0U);
   fswc_live_read(&srv, back, resp, sizeof(resp), &back_got, 50, false);
   CHECK(back_got == 0U);
   /* The empty Write handshake fails because it omits the database. */

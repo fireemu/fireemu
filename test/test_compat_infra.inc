@@ -20,6 +20,7 @@
   X(test_compat_infra_route_tables_decline)     \
   X(test_compat_infra_ready_after_banner)       \
   X(test_compat_infra_process_group)            \
+  X(test_compat_infra_publish_ready)            \
   X(test_compat_infra_cli)                      \
   X(test_compat_infra_auth_token_flags)
 
@@ -1242,6 +1243,26 @@ static FEMU_TEST_NOINLINE void test_compat_infra_process_group(void) {
   }
   int leader_status = 0;
   CHECK(waitpid(leader, &leader_status, 0) == leader && WIFEXITED(leader_status) && WEXITSTATUS(leader_status) == 0);
+  errno = 0;
+  CHECK(femu_process_group_lead(leader) == -1 && errno == ESRCH);
+  /* The same refusal seen from the parent. The child holds its session until the pipe closes. */
+  int up[2], down[2];
+  char byte = 0;
+  CHECK(pipe(up) == 0 && pipe(down) == 0);
+  leader = fork();
+  CHECK(leader >= 0);
+  if (leader == 0) {
+    close(down[1]);
+    if (setsid() < 0 || write(up[1], "s", 1U) != 1) _exit(2);
+    _exit(read(down[0], &byte, 1U) == 0 ? 0 : 1);
+  }
+  close(down[0]);
+  CHECK(read(up[0], &byte, 1U) == 1);
+  CHECK(setpgid(leader, leader) == -1 && errno == EPERM && femu_process_group_lead(leader) == 0);
+  close(down[1]);
+  close(up[0]);
+  close(up[1]);
+  CHECK(waitpid(leader, &leader_status, 0) == leader && WIFEXITED(leader_status) && WEXITSTATUS(leader_status) == 0);
   for (int i = 0; i < 1500; i++) {
     pid_t child = fork();
     CHECK(child >= 0);
@@ -1251,6 +1272,38 @@ static FEMU_TEST_NOINLINE void test_compat_infra_process_group(void) {
     int status = 0;
     CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   }
+}
+
+/* `defer_ready` keeps the descriptor back until femu_server_publish_ready, which publishes it at most once. */
+static FEMU_TEST_NOINLINE void test_compat_infra_publish_ready(void) {
+  char dir[] = "/tmp/femu-ready-api-XXXXXX", path[64];
+  CHECK(mkdtemp(dir) != NULL);
+  snprintf(path, sizeof(path), "%s/ready.json", dir);
+  CHECK(femu_server_publish_ready(NULL, path) == EINVAL);
+  static femu_server_t srv;
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-ready";
+  cfg.defer_ready = true;
+  /* Nothing was asked for, so nothing is kept. */
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.ready_pending == NULL && femu_server_publish_ready(&srv, path) == EINVAL && access(path, F_OK) != 0);
+  femu_server_destroy(&srv);
+  cfg.ready_file = path;
+  /* Destroyed before publication: the file never appears. */
+  CHECK(femu_server_init(&srv, &cfg));
+  CHECK(srv.ready_pending != NULL && access(path, F_OK) != 0);
+  femu_server_destroy(&srv);
+  CHECK(access(path, F_OK) != 0);
+  for (int fail = 0; fail < 2; fail++) {
+    CHECK(femu_server_init(&srv, &cfg));
+    int error = femu_server_publish_ready(&srv, fail != 0 ? "/dev/null/ready" : path);
+    CHECK(error == (fail != 0 ? ENOTDIR : 0) && (access(path, F_OK) == 0) == (fail == 0));
+    CHECK(srv.ready_pending == NULL && srv.ready_pending_len == 0U && femu_server_publish_ready(&srv, path) == EINVAL);
+    femu_server_destroy(&srv);
+    CHECK(access(path, F_OK) != 0);
+  }
+  CHECK(rmdir(dir) == 0);
 }
 
 /* `exec` writes to the stdout its daemon writes to, and starts the seed or the command once ready.json exists. The
@@ -1278,7 +1331,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_ready_after_banner(void) {
     close(po[1]);
     close(owner[0]);
     close(owner[1]);
-    execl("./build/femu_cli", "femu_cli", "up", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--ui-port", "0",
+    execl("./build/femu_cli", "femu_cli", "up", "--no-config-discovery", "--only", "auth", "--auth-port", "0", "--hub-port", "0", "--ui-port", "0",
           "--logging-port", "0", "--ready-file", ready, "--owner-stdin", (char *)NULL);
     _exit(127);
   }

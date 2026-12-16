@@ -5963,7 +5963,7 @@ static void drop_pending_ready(femu_server_t *srv) {
 }
 
 int femu_server_publish_ready(femu_server_t *srv, const char *path) {
-  if (srv->ready_pending == NULL) return EINVAL;
+  if (srv == NULL || srv->ready_pending == NULL) return EINVAL;
   errno = 0;
   bool published = femu_ready_file_publish(&srv->ready_file, path,
                                            femu_slice_from_bytes((const uint8_t *)srv->ready_pending, srv->ready_pending_len));
