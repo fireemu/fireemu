@@ -26,6 +26,7 @@
   X(test_strict_firestore_3_grpc_admin_codec) \
   X(test_strict_firestore_3_grpc_admin_requests) \
   X(test_strict_firestore_3_decode_texts) \
+  X(test_firestore_value_clock_and_query_reasons) \
   X(test_strict_firestore_3_query_bound_refusals) \
   X(test_strict_firestore_3_query_count_protojson) \
   X(test_strict_firestore_3_explain_options) \
@@ -2655,6 +2656,89 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
   sf_close(&c);
 }
 
+static FEMU_TEST_NOINLINE void test_firestore_value_clock_and_query_reasons(void) {
+  for (int strict = 0; strict <= 1; ++strict) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t body;
+    const char *path = SF3_DBS "/(default)/documents/qn/d";
+    const char *doc = "{\"fields\":{\"v\":{\"integerValue\":null,\"stringValue\":\"x\"}}}";
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", doc, &body) == 200U);
+    femu_slice_t first = body;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", doc, &body) == 200U);
+    CHECK(femu_slice_eq(first, body));
+    CHECK(sf3_run_query(&c, "{\"from\":[{\"collectionId\":\"qn\"}]}", &body) == 200U);
+    CHECK(fsc_has(body, "\"readTime\":\"2026-08-29T12:01:00.000001Z\""));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner",
+                  "{\"fields\":{\"v\":{\"stringValue\":1}}}", &body) == 400U);
+    char message[128];
+    CHECK(sf3_error_message(body, message, sizeof(message)) && !strcmp(message, "stringValue must be a string"));
+    /* A null leaves out a member that Value has. A wrong name is refused with a null too. */
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner",
+                  "{\"fields\":{\"v\":{\"stringValue\":\"x\",\"fooValue\":null}}}", &body) == 400U);
+    CHECK(fsc_has(body, "a value must have exactly one *Value key"));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "DELETE", SF3_DBS "/(default)/documents/qn/missing", "", "owner", "", &body) == 200U);
+    CHECK(sf3_run_query(&c, "{\"from\":[{\"collectionId\":\"qn\"}]}", &body) == 200U);
+    CHECK(fsc_has(body, "\"readTime\":\"2026-08-29T12:01:00.000002Z\""));
+    CHECK(sf3_post(&c, "commit", "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/qn/d\"},"
+                   "\"updateTransforms\":[{\"fieldPath\":\"n\",\"appendMissingElements\":{\"values\":["
+                   "{\"nullValue\":null},{\"bogus\":1}]}}]}]}", &body) == 400U);
+    CHECK(fsc_has(body, "writes[0].update_transforms[0].append_missing_elements.values[1]"));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", SF3_DBS "/missing-db/documents:runQuery", "", "owner",
+                  "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"a/b\"}]}}", &body) == 400U);
+    char token[256], commit[512];
+    CHECK(sf3_post(&c, "beginTransaction", "{}", &body) == 200U);
+    CHECK(fsc_json_str(body, "transaction", token, sizeof(token)));
+    snprintf(commit, sizeof(commit), "{\"transaction\":\"%s\",\"writes\":[{\"delete\":\"" FSC_NAME "/qn/missing\"}]}", token);
+    CHECK(sf3_post(&c, "commit", commit, &body) == 200U);
+    CHECK(sf3_post(&c, "commit", commit, &body) == 409U);
+    uint8_t from[64], request[256];
+    size_t count = sf3_pb_query(from, NULL, 0U, NULL);
+    memcpy(from + count, from, count);
+    const char *why = NULL;
+    CHECK(sf3_grpc(&c, "RunQuery", request, sf3_pb_run_query(request, from, 2U * count, -1), &why, NULL) == 3U);
+    CHECK(why && !strcmp(why, "StructuredQuery.from cannot have more than one collection selector."));
+    static const struct {
+      const char *name;
+      const char *error;
+    } vectors[] = {
+        {"empty", "Cannot have a zero length vector."},
+        {"nan", "findNearest query vector must contain between 1 and 2048 finite dimensions"},
+        {"reserved", "The distanceResultField.property.name \"__name__\" is reserved."},
+        {"measure", "Unknown Distance Measure."},
+        {"zero", "Unknown Distance Measure."},
+        {"dot", "FindNearest.limit must be a positive integer of no more than 1000"},
+        {"badName", "The distanceResultField.property.name \"__bad__\" is reserved."},
+        {"limit", "FindNearest.limit must be a positive integer of no more than 1000"},
+        {"scalar", "Query Value must be of type vector."},
+    };
+    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); ++i) {
+      const char *name = vectors[i].name;
+      double dim = !strcmp(name, "nan") ? NAN : 1.0;
+      uint8_t value[384], nearest[448], ref[16], limit[8], sq[512], req[768], agg[600];
+      size_t vn = !strcmp(name, "scalar") ? m5_pb_val_f64(value, dim)
+                                         : m5_pb_val_vector(value, &dim, strcmp(name, "empty") != 0);
+      size_t fn = fsc_pb_bytes(nearest, 0U, 1U, ref, fsc_pb_str(ref, 0U, 2U, "v"));
+      fn = fsc_pb_bytes(nearest, fn, 2U, value, vn);
+      unsigned measure = !strcmp(name, "measure") ? 4U : !strcmp(name, "dot") ? 3U : !strcmp(name, "zero") ? 0U : 1U;
+      fn += m5_pb_varint_field(nearest + fn, 3U, measure);
+      if (strcmp(name, "limit") && strcmp(name, "dot"))
+        fn = fsc_pb_bytes(nearest, fn, 4U, limit, m5_pb_varint_field(limit, 1U, measure == 0U ? 0U : 1U));
+      if (!strcmp(name, "badName")) fn = fsc_pb_str(nearest, fn, 5U, "__bad__");
+      if (!strcmp(name, "reserved")) fn = fsc_pb_str(nearest, fn, 5U, "__name__");
+      size_t n = fsc_pb_bytes(sq, sf3_pb_query(sq, NULL, 0, NULL), 9U, nearest, fn);
+      const char *reason = NULL;
+      CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, n, -1), &reason, NULL) == 3U);
+      CHECK(reason && !strcmp(reason, vectors[i].error));
+      size_t an = fsc_pb_bytes(agg, 0U, 1U, sq, n);
+      an = fsc_pb_bytes(agg, an, 3U, "\x0a\x00", 2U);
+      CHECK(sf3_grpc(&c, "RunAggregationQuery", req, sf3_pb_run_query(req, agg, an, -1), &reason, NULL) == 3U);
+      CHECK(reason && !strcmp(reason, vectors[i].error));
+    }
+    sf_close(&c);
+  }
+}
+
 /* The REST adapter keeps the typed query refusal in both profiles. The profile still determines cursor arity. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_query_bound_refusals(void) {
 #define SF3_BOUNDS(fields) "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"qn\"}]" fields "}}"
@@ -2925,18 +3009,18 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_decode_texts(void) {
       size_t wn = m5_pb_varint_field(wrap, 1U, (uint64_t)(int64_t)-1); /* Int32Value { value: -1 } */
       size_t qn = fsc_pb_bytes(sq, sn, 5U, wrap, wn);
       CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, qn, -1), &gmsg, NULL) == 3U);
-      CHECK(gmsg != NULL && strcmp(gmsg, strict ? "limit is negative" : "Invalid RunQueryRequest") == 0);
+      CHECK(gmsg != NULL && strcmp(gmsg, "limit is negative") == 0);
       qn = sn + m5_pb_varint_field(sq + sn, 6U, (uint64_t)(int64_t)-3);
       CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, qn, -1), &gmsg, NULL) == 3U);
-      CHECK(gmsg != NULL && strcmp(gmsg, strict ? "offset is negative" : "Invalid RunQueryRequest") == 0);
-      /* The non-REST query executor keeps its profile-specific cursor detail. */
+      CHECK(gmsg != NULL && strcmp(gmsg, "offset is negative") == 0);
+      /* Both profiles report the cursor arity error. */
       uint8_t cursor[32], integer[8];
       size_t in = m5_pb_varint_field(integer, 2U, 1U);
       size_t cn = fsc_pb_bytes(cursor, 0U, 1U, integer, in);
       cn = fsc_pb_bytes(cursor, cn, 1U, integer, in);
       qn = fsc_pb_bytes(sq, sn, 7U, cursor, cn);
       CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, qn, -1), &gmsg, NULL) == 3U);
-      CHECK(gmsg != NULL && strcmp(gmsg, strict ? "Cursor has too many values." : "Invalid argument") == 0);
+      CHECK(gmsg != NULL && strcmp(gmsg, "Cursor has too many values.") == 0);
       /* A field filter without an operator, and a unary filter without one. */
       uint8_t ref[32], ff[64], filter[96], uf[64];
       size_t rn = fsc_pb_str(ref, 0U, 2U, "n");
@@ -2947,12 +3031,12 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_decode_texts(void) {
       size_t fin = fsc_pb_bytes(filter, 0U, 2U, ff, fn);
       qn = fsc_pb_bytes(sq, sn, 3U, filter, fin);
       CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, qn, -1), &gmsg, NULL) == 3U);
-      CHECK(gmsg != NULL && strcmp(gmsg, strict ? "Unknown FieldFilter operator." : "Invalid RunQueryRequest") == 0);
+      CHECK(gmsg != NULL && strcmp(gmsg, "Unknown FieldFilter operator.") == 0);
       size_t un = fsc_pb_bytes(uf, 0U, 2U, ref, rn);
       fin = fsc_pb_bytes(filter, 0U, 3U, uf, un);
       qn = fsc_pb_bytes(sq, sn, 3U, filter, fin);
       CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, qn, -1), &gmsg, NULL) == 3U);
-      CHECK(gmsg != NULL && strcmp(gmsg, strict ? "Unknown UnaryFilter operator." : "Invalid RunQueryRequest") == 0);
+      CHECK(gmsg != NULL && strcmp(gmsg, "Unknown UnaryFilter operator.") == 0);
       sf_close(&c);
     }
   }

@@ -208,6 +208,7 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   svc.profile.kind = FEMU_PROFILE_EMULATOR;
   /* Rows without a distance come before the rows that have one, and one row lies on each threshold. */
   static const struct { const char *id, *value; } near[] = {
+    {"A", FSC_VECTOR("\"Infinity\"", "1.0")},
     {"a", "{\"integerValue\":\"1\"}"}, {"b", "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1}]}}}}}"},
     {"c", FSC_VECTOR("0.0", "0.0")}, {"d", FSC_VECTOR("1.7e308", "1.7e308")}, {"e", FSC_VECTOR("3.0", "4.0")}, {"f", FSC_VECTOR("0.0", "1.0")},
   };
@@ -217,14 +218,28 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     snprintf(fields, sizeof(fields), "{\"fields\":{\"v\":%s}}", near[i].value);
     CHECK(fsc_req(&svc, &arena, now, "PATCH", path, "", "owner", fields, &body) == 200U);
   }
-  static const struct { const char *measure, *threshold, *order; } ranks[] = {
-    {"EUCLIDEAN", "", "fce"}, {"EUCLIDEAN", ",\"distanceThreshold\":1.0", "fc"}, {"COSINE", "", "fed"},
-    {"COSINE", ",\"distanceThreshold\":0.25", "fe"}, {"DOT_PRODUCT", "", "defc"}, {"DOT_PRODUCT", ",\"distanceThreshold\":1.0", "def"},
+  /* An infinite element is stored and read back. The other writes of a batch pass beside a refused vector. */
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/near/A", "", "owner", "", &body) == 200U && fsc_has(body, FSC_VECTOR("\"Infinity\"", "1.0")));
+  const char *batch = "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/batch/a\",\"fields\":{\"v\":" FSC_VECTOR("\"NaN\"", "1.0") "}}},"
+                      "{\"update\":{\"name\":\"" FSC_NAME "/batch/b\",\"fields\":{}}}]}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", batch, &body) == 200U);
+  CHECK(fsc_has(body, "Vector cannot contain NaN values."));
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/batch/a", "", "owner", "", &body) == 404U);
+  CHECK(fsc_req(&svc, &arena, now, "GET", FSC_DOCS "/batch/b", "", "owner", "", &body) == 200U);
+  static const struct { const char *measure, *threshold, *order, *query; } ranks[] = {
+    {"EUCLIDEAN", "", "fce", FSC_VECTOR("0.0", "1.0")},
+    {"EUCLIDEAN", ",\"distanceThreshold\":1.0", "fc", FSC_VECTOR("0.0", "1.0")},
+    {"COSINE", "", "fed", FSC_VECTOR("0.0", "1.0")},
+    {"COSINE", ",\"distanceThreshold\":0.25", "fe", FSC_VECTOR("0.0", "1.0")},
+    {"DOT_PRODUCT", "", "defc", FSC_VECTOR("0.0", "1.0")},
+    {"DOT_PRODUCT", ",\"distanceThreshold\":1.0", "def", FSC_VECTOR("0.0", "1.0")},
+    {"DOT_PRODUCT", "", "efc", FSC_VECTOR("1.0", "1.0")}, /* The product with d overflows. */
   };
   for (size_t i = 0; i <= sizeof(ranks) / sizeof(*ranks); ++i) {
     char request[1024], order[8] = "";
     bool pipeline = i == sizeof(ranks) / sizeof(*ranks);
     if (pipeline) {
+      CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/near/A", "", "owner", "", &body) == 200U);
       CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/near/c", "", "owner", "", &body) == 200U);
       CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/near/d", "", "owner", "", &body) == 200U);
       snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/near\"}]},"
@@ -232,7 +247,7 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
                "\"options\":{\"limit\":{\"integerValue\":\"9\"},\"distance_field\":{\"fieldReferenceValue\":\"gap\"}}}]}}}", FSC_VECTOR("0.0", "1.0"));
     } else {
       snprintf(request, sizeof(request), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"near\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},"
-               "\"queryVector\":%s,\"distanceMeasure\":\"%s\",\"limit\":9%s}}}", FSC_VECTOR("0.0", "1.0"), ranks[i].measure, ranks[i].threshold);
+               "\"queryVector\":%s,\"distanceMeasure\":\"%s\",\"limit\":9%s}}}", ranks[i].query, ranks[i].measure, ranks[i].threshold);
     }
     CHECK(fsc_req(&svc, &arena, now, "POST", pipeline ? FSC_DOCS ":executePipeline" : FSC_DOCS ":runQuery", "", "owner", request, &body) == 200U);
     size_t used = 0;
@@ -246,8 +261,23 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
 #define FSC_DISTANCE(name) "\"" name "\":{\"functionValue\":{\"name\":\"" name "\",\"args\":[" FSC_VECTOR("3.0", "0.0") "," FSC_VECTOR("3.0", "4.0") "]}}"
       FSC_DISTANCE("dot_product") "," FSC_DISTANCE("euclidean_distance") "," FSC_DISTANCE("cosine_distance") "}}}]}]}}}";
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", scalars, &body) == 200U);
-  CHECK(fsc_has(body, "\"dot_product\":{\"doubleValue\":9") && fsc_has(body, "\"euclidean_distance\":{\"doubleValue\":4") &&
-        fsc_has(body, "\"cosine_distance\":{\"doubleValue\":0.4"));
+  CHECK(fsc_has(body, "\"dot_product\":{\"doubleValue\":9.0}") && fsc_has(body, "\"euclidean_distance\":{\"doubleValue\":4.0}") &&
+        fsc_has(body, "\"cosine_distance\":{\"doubleValue\":0.4}"));
+  /* Either spelling of a member and a null beside it are read at every depth. The keys of a map are user data. */
+  static const struct { const char *value, *stored; } spelled[] = {
+    {"{\"array_value\":{\"values\":[{\"integer_value\":\"1\",\"string_value\":null}]}}", "{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"}]}}"},
+    {"{\"map_value\":{\"fields\":{\"string_value\":{\"mapValue\":{\"fields\":{\"z\":{\"boolean_value\":true}}}}}}}",
+     "{\"mapValue\":{\"fields\":{\"string_value\":{\"mapValue\":{\"fields\":{\"z\":{\"booleanValue\":true}}}}}}}"},
+    {"{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\",\"fooValue\":null}]}}", NULL},
+  };
+  for (size_t i = 0; i < sizeof(spelled) / sizeof(*spelled); ++i) {
+    char request[1024], want[256];
+    snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},"
+             "{\"name\":\"add_fields\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":%s}}}]}]}}}", spelled[i].value);
+    unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
+    snprintf(want, sizeof(want), "\"x\":%s", spelled[i].stored ? spelled[i].stored : "");
+    CHECK(spelled[i].stored ? code == 200U && fsc_has(body, want) : code == 400U);
+  }
 #undef FSC_DISTANCE
 #undef FSC_VECTOR
   const char *catalog = "[{\"index\":{\"name\":\"projects/p1/databases/(default)/collectionGroups/pipe/indexes/words\",\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"title\",\"searchConfig\":{\"textSpec\":{\"indexSpecs\":[{\"indexType\":\"TOKENIZED\",\"matchType\":\"MATCH_GLOBALLY\"}]}}}]},\"xFirebaseTestd\":{\"state\":\"READY\"}}]";

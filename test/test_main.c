@@ -8790,7 +8790,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 0U, true, &lcol);
   CHECK(lcol.got_end_stream && lcol.grpc_status == FEMU_GRPC_ABORTED);
 
-  /* Also verify `Listen` rejects `findNearest` targets with `grpc-status: 12` (`UNIMPLEMENTED`) on stream 3 of `listen_fd` */
+  /* Also verify `Listen` rejects `findNearest` targets without closing stream 3 */
   m5_h2_open_grpc_stream(listen_fd, &srv, 3U, "/google.firestore.v1.Firestore/Listen", NULL);
   double qv2[2] = {1.0, 0.0};
   uint8_t qv_pb[384], fn_pb[440], sq_fn[480], qt_fn[560], tgt_fn[600], lreq_fn[680];
@@ -8800,6 +8800,8 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   fnn += m5_pb_bytes(fn_pb + fnn, 2U, qv_pb, qvn);
   fnn += m5_pb_varint_field(fn_pb + fnn, 3U, 1ULL);
   fnn += m5_pb_bytes(fn_pb + fnn, 4U, val_10, limn);
+  /* Even an invalid measure must produce the target-level unsupported cause. */
+  fnn += m5_pb_varint_field(fn_pb + fnn, 3U, 4ULL);
   size_t sqfnn = m5_pb_bytes(sq_fn, 2U, col_live, cln);
   sqfnn += m5_pb_bytes(sq_fn + sqfnn, 9U, fn_pb, fnn);
   size_t qtfnn = m5_pb_cstr(qt_fn, 1U, "projects/demo-m5/databases/(default)/documents");
@@ -8809,8 +8811,13 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   size_t lrfnn = m5_pb_cstr(lreq_fn, 1U, "projects/demo-m5/databases/(default)");
   lrfnn += m5_pb_bytes(lreq_fn + lrfnn, 2U, tgt_fn, tgfnn);
   m5_h2_send_grpc_msg(listen_fd, &srv, 3U, lreq_fn, lrfnn, false);
-  m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 3U, 0U, true, &lcol);
-  CHECK(lcol.got_end_stream && lcol.grpc_status == FEMU_GRPC_UNIMPLEMENTED);
+  m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 3U, 1U, false, &lcol);
+  CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 1U && lcol.data_concat[5] == 0x12U);
+
+  uint8_t cause[80];
+  size_t cause_len = m5_pb_varint_field(cause, 1U, FEMU_GRPC_UNIMPLEMENTED);
+  cause_len += m5_pb_cstr(cause + cause_len, 2U, "Listen does not support findNearest targets");
+  CHECK(lcol.data_len >= cause_len && !memcmp(lcol.data_concat + lcol.data_len - cause_len, cause, cause_len));
 
   close(write_fd);
   close(listen_fd);
