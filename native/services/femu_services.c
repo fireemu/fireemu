@@ -2478,14 +2478,10 @@ static bool fs_reverse_header(svc_buf_t *b, uint32_t tag, size_t size) {
   return true;
 }
 
-/* The expanded size of a derived value can be exponential in the request (FEMU_VALUE_KEY_MAX_NODES). */
-enum { FS_OUTPUT_VALUE_MAX_BYTES = 64 << 20 };
-
 static bool fs_output_tree(svc_buf_t *b, const femu_value_t *v, bool wire) {
   size_t start = b->len;
   fs_output_frame_t root = {0}, *frame = &root;
   for (;;) {
-    if (b->len - start > FS_OUTPUT_VALUE_MAX_BYTES) return false;
     bool map = v->kind == FEMU_VAL_MAP;
     if (!map && v->kind != FEMU_VAL_ARRAY) {
       size_t offset = b->len;

@@ -446,7 +446,7 @@ static bool fs_check_options(fs_check_t *c, const femu_json_val_t *step, const f
   if (fs_pipeline_empty_options(step, 2U)) return false;
   const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(step, "options", NULL), false);
   static const char *const unary[] = {"where", "select", "limit", "offset", "add_fields", "distinct"};
-  if (!c->grpc && bad) {
+  if (bad) {
     bool variadic = fs_stage_is(op->u.str_val, "sort") || fs_stage_is(op->u.str_val, "remove_fields");
     bool eligible = (variadic && count > 0U) || (count == 2U && fs_stage_is(op->u.str_val, "aggregate"));
     for (size_t j = 0U; count == 1U && !eligible && j < sizeof(unary) / sizeof(unary[0]); ++j)

@@ -39,14 +39,29 @@ static int fs_pipeline_sort_cmp(const void *a, const void *b) {
   return femu_pipeline_stable_order(0, false, x->ordinal, y->ordinal);
 }
 
-/* The HTTP server closes a connection whose response is larger than this. */
-enum { FS_PIPELINE_MAX_RESPONSE_BYTES = 64 << 20 };
+/* Values that stages derive can share subtrees, so a short request can describe an exponential answer.
+ * Each node takes at least 16 bytes of JSON. */
+enum { FS_PIPELINE_MAX_RESPONSE_BYTES = 64 << 20, FS_PIPELINE_NODE_BYTES = 16 };
+
+static bool fs_pipeline_fits(const femu_value_t *value, uint64_t *left) {
+  uint64_t size = FS_PIPELINE_NODE_BYTES;
+  if (value->kind == FEMU_VAL_STRING || value->kind == FEMU_VAL_BYTES || value->kind == FEMU_VAL_REFERENCE) size += value->u.slice_val.len;
+  if (value->kind == FEMU_VAL_VECTOR) size += (uint64_t)value->u.vector_val.count * FS_PIPELINE_NODE_BYTES;
+  if (size > *left) return false;
+  *left -= size;
+  if (value->kind == FEMU_VAL_ARRAY)
+    for (size_t i = 0; i < value->u.array_val.count; ++i)
+      if (!fs_pipeline_fits(&value->u.array_val.items[i], left)) return false;
+  if (value->kind == FEMU_VAL_MAP)
+    for (size_t i = 0; i < value->u.map_val.count; ++i)
+      if (!fs_pipeline_fits(value->u.map_val.entries[i].value, left)) return false;
+  return true;
+}
 
 static bool fs_pipeline_encode_doc(const femu_fs_doc_t *doc, svc_buf_t *b) {
   bool ok = doc->name.len == 0U || (sbuf_put_tag_len(b, 1U, doc->name.len) && sbuf_put(b, doc->name.ptr, doc->name.len));
   for (size_t i = 0U; i < doc->fields_map.u.map_val.count && ok; i++)
-    ok = b->len <= FS_PIPELINE_MAX_RESPONSE_BYTES &&
-        encode_pb_map_entry_mode(b, doc->fields_map.u.map_val.entries[i].key, doc->fields_map.u.map_val.entries[i].value, 2U, 0U, true);
+    ok = encode_pb_map_entry_mode(b, doc->fields_map.u.map_val.entries[i].key, doc->fields_map.u.map_val.entries[i].value, 2U, 0U, true);
   if (ok && doc->name.ptr && !doc->omit_timestamps)
     ok = encode_pb_timestamp_msg(b, 3U, doc->create_time) && encode_pb_timestamp_msg(b, 4U, doc->update_time);
 
@@ -1458,7 +1473,8 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   if (parsed_body != NULL) {
     root = *parsed_body;
   } else {
-    femu_json_err_t je = femu_json_parse(body, arena, &root);
+    /* A translated gRPC request: 100 protobuf levels take more JSON levels than REST admits. */
+    femu_json_err_t je = femu_json_parse_ex(body, arena, (femu_json_parse_opts_t){.max_depth = FEMU_JSON_HARD_MAX_DEPTH}, &root, NULL);
     if (je != FEMU_JSON_OK)
       return reply_svc_err_stream(svc, je == FEMU_JSON_ERR_OOM ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
                                   arena, status, reason, ct, out);
@@ -1718,7 +1734,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     }
   }
   size_t batch_count = 0U;
-  uint64_t batch_bytes = 0U;
+  uint64_t batch_bytes = 0U, left = FS_PIPELINE_MAX_RESPONSE_BYTES;
   for (size_t i = 0U; i < count; i++) {
     femu_fs_doc_t encoded_doc = docs[i];
     femu_value_t fields = {.kind = FEMU_VAL_MAP};
@@ -1731,16 +1747,20 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       }
       fields = encoded_doc.fields_map;
     }
+    /* gRPC sends each document in its own message. */
+    if (producer) left = FS_PIPELINE_MAX_RESPONSE_BYTES;
+    if (!fs_pipeline_fits(&encoded_doc.fields_map, &left)) {
+      sbuf_free(&b);
+      return fs_pipeline_error(svc, arena, femu_slice_from_cstr("a pipeline response over 64 MiB is unsupported locally"), (femu_slice_t){0}, true, NULL,
+                               status, reason, ct, out);
+    }
     if (producer) {
       docs[i] = encoded_doc;
       continue;
     }
     size_t pb_size;
-    if (!fs_pipeline_document_size(&encoded_doc, arena, &pb_size) || b.len > FS_PIPELINE_MAX_RESPONSE_BYTES) {
-      sbuf_free(&b);
-      if (arena->allocation_failed) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
-      return fs_pipeline_error(svc, arena, femu_slice_from_cstr("a pipeline response over 64 MiB is unsupported locally"), (femu_slice_t){0}, true, NULL,
-                               status, reason, ct, out);
+    if (!fs_pipeline_document_size(&encoded_doc, arena, &pb_size)) {
+      sbuf_free(&b); return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
     }
     uint64_t weight = femu_pipeline_sat_add((uint64_t)pb_size, 11U);
     if (femu_pipeline_batch_cut(batch_bytes, weight, batch_count > 0U)) {

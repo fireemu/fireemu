@@ -21656,7 +21656,10 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc_map_entry(void) 
     CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
       femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, rn), now, &arena, &status, &message, &framed, &framed_len, &mutated));
     bool valid = strcmp(key, "Present") == 0 && strcmp(value, "Present") == 0;
-    CHECK(status == (valid ? 0U : 12U));
+    /* An entry without a key is an output with an empty name. */
+    bool empty_name = strcmp(key, "Missing") == 0 && strcmp(value, "Present") == 0;
+    CHECK(status == (valid ? 0U : empty_name ? 3U : 12U));
+    if (empty_name) CHECK(strcmp(message, "Invalid empty property path string.") == 0);
     if (valid) CHECK(framed != NULL && framed_len > 5U); else CHECK(framed == NULL && framed_len == 0U);
     free(framed); femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); rows++;
   }

@@ -45,11 +45,14 @@ static bool fs_pg_supported_value(const grpc_pb_field_t *field, unsigned depth, 
   return field->number == 5U || field->number == 6U || field->number == 19U;
 }
 
+/* The request decoder has already refused a message nested over 100 levels. */
+enum { FS_PG_MAX_DEPTH = 100 };
+
 static bool fs_pg_call(svc_buf_t *out, femu_slice_t pb, unsigned depth);
 static bool fs_pg_pipeline(svc_buf_t *out, femu_slice_t pb, unsigned depth);
 
 static bool fs_pg_value_impl(svc_buf_t *out, femu_slice_t pb, unsigned depth, bool sort) {
-  if (depth > 8U || pb.len > UINT32_MAX) return false;
+  if (depth > FS_PG_MAX_DEPTH || pb.len > UINT32_MAX) return false;
   uint32_t pos = 0U; grpc_pb_field_t f, value = {0}; bool found = false;
   while (pos < pb.len) {
     if (!grpc_pb_next_field(pb, &pos, &f)) return false;
@@ -101,7 +104,7 @@ static bool fs_pg_value(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
 
 /* Stage and Function share name, repeated args and the options map on the wire. */
 static bool fs_pg_call(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
-  if (depth > 8U || pb.len > UINT32_MAX) return false;
+  if (depth > FS_PG_MAX_DEPTH || pb.len > UINT32_MAX) return false;
   femu_slice_t name = {0};
   grpc_pb_field_t f;
   uint32_t pos = 0;
@@ -136,7 +139,7 @@ static bool fs_pg_call(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
 }
 
 static bool fs_pg_pipeline(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
-  if (depth > 8U || pb.len > UINT32_MAX || !sbuf_puts(out, "{\"stages\":[")) return false;
+  if (depth > FS_PG_MAX_DEPTH || pb.len > UINT32_MAX || !sbuf_puts(out, "{\"stages\":[")) return false;
   uint32_t pos = 0;
   size_t count = 0;
   while (pos < pb.len) {

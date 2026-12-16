@@ -733,6 +733,261 @@ def unary_malformed(profile):
     return {rpc + " " + n: ("GRPC", "/" + rpc, msg) for rpc in methods for n, msg in BAD.items()}
 
 
+# google.firestore.v1.Value field numbers and the encoders of the scalar kinds.
+SCALARS = {
+    "nullValue": lambda v: vf(11, 0),
+    "booleanValue": lambda v: vf(1, int(v)),
+    "integerValue": lambda v: vf(2, int(v)),
+    "doubleValue": lambda v: b"\x19" + struct.pack("<d", float(v)),
+    "referenceValue": lambda v: lf(5, v),
+    "stringValue": lambda v: lf(17, v),
+    "fieldReferenceValue": lambda v: lf(19, v),
+    "variableReferenceValue": lambda v: lf(22, v),
+}
+
+
+def wire_map(number, fields):
+    return b"".join(lf(number, lf(1, key) + lf(2, wire_value(value))) for key, value in fields.items())
+
+
+def wire_step(step):
+    if set(step) - {"name", "args", "options"}:
+        raise ValueError("no protobuf form")
+    args = b"".join(lf(2, wire_value(arg)) for arg in step.get("args", []))
+    return lf(1, step.get("name", "")) + args + wire_map(3, step.get("options", {}))
+
+
+def wire_value(value):
+    if len(value) != 1:
+        raise ValueError("no protobuf form")
+    ((kind, data),) = value.items()
+    if kind in SCALARS:
+        return SCALARS[kind](data)
+    if kind == "mapValue":
+        return lf(6, wire_map(1, data.get("fields", {})))
+    if kind == "arrayValue":
+        return lf(9, b"".join(lf(1, wire_value(item)) for item in data.get("values", [])))
+    if kind == "functionValue":
+        return lf(20, wire_step(data))
+    if kind == "pipelineValue":
+        return lf(21, b"".join(lf(1, wire_step(step)) for step in data.get("stages", [])))
+    raise ValueError("no protobuf form")
+
+
+def steps_of(request):
+    method, path, body = request
+    if method != "POST" or not path.endswith(":executePipeline") or set(body) != {"structuredPipeline"}:
+        return None
+    return body["structuredPipeline"].get("pipeline", {}).get("stages")
+
+
+def in_union(requests):
+    """The same steps in a branch, whose refusals must match those of the outer pipeline."""
+    wrapped = {}
+    for name, request in requests.items():
+        steps = steps_of(request)
+        if steps:
+            wrapped["union " + name] = pipeline(empty, stage("union", {"pipelineValue": {"stages": steps}}))
+    return wrapped
+
+
+def over_grpc(requests):
+    """The same steps as protobuf. Requests that only JSON can express are left out."""
+    sent = {}
+    for name, request in requests.items():
+        steps = steps_of(request)
+        # The C services carry a gRPC message as a C string, which ends at a NUL.
+        if not steps or "\\u0000" in json.dumps(steps):
+            continue
+        try:
+            stages = b"".join(lf(1, wire_step(step)) for step in steps)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        message = lf(1, "projects/demo-n/databases/(default)") + lf(2, lf(1, stages))
+        sent["grpc " + name] = ("GRPC", "/google.firestore.v1.Firestore/ExecutePipeline", message)
+    return sent
+
+
+def everywhere(requests):
+    inside = in_union(requests)
+    return {**requests, **inside, **over_grpc(requests), **over_grpc(inside)}
+
+
+def review5_elsewhere(profile):
+    requests = pipeline_review5(profile)
+    return {**in_union(requests), **over_grpc(requests)}
+
+
+def sort_elsewhere(profile):
+    requests = pipeline_sort(profile)
+    return {**in_union(requests), **over_grpc(requests)}
+
+
+PIPE = stage("collection", {"referenceValue": "/pipe"})
+V = field_ref("v")
+COUNT = function("count")
+OUTPUT_NAMES = {
+    "plain": ["a"],
+    "two": ["a", "b"],
+    "dup": ["a", "`a`"],
+    "dup2": ["`a`", "a"],
+    "parent": ["a", "a.b"],
+    "child": ["a.b", "a"],
+    "quoted parent": ["`x y`", "`x y`.b"],
+    "sibling": ["a.c", "a.b"],
+    "reserved": ["__x__"],
+    "four underscores": ["____"],
+    "reserved child": ["a.__x__"],
+    "reserved parent": ["__x__.a"],
+    "document name": ["__name__"],
+    "nested": ["c.d", "b.a"],
+    "reserved then bad": ["__x__", "a..b"],
+    "bad then reserved": ["a..b", "__x__"],
+    "empty": [""],
+    "space": ["a b"],
+    "long": ["a" * 1500],
+    "longest": ["a" * 1499],
+    "long then reserved": ["a" * 1500, "__x__"],
+    "escape": ["`a\\`b`"],
+    "escape parent": ["`a\\\\b`", "`a\\\\b`.c"],
+    "quoted dot": ["`a.b`", "a.b"],
+    "unterminated": ["`a"],
+    "digit": ["1a"],
+    "none": [],
+}
+
+
+def pipeline_names(profile):
+    """Output names, empty maps, the order of two refusals, and the bounds on unions."""
+    requests = {}
+
+    def run(key, *steps):
+        requests[key] = pipeline(*steps)
+
+    for source, label in [(PIPE, "full"), (empty, "empty")]:
+        for name, aliases in OUTPUT_NAMES.items():
+            key, fields = label + " " + name, mapping({alias: V for alias in aliases})
+            for step in ["select", "add_fields", "distinct"]:
+                run(key + " " + step, source, stage(step, fields))
+            run(key + " accumulator", source, stage("aggregate", mapping({a: COUNT for a in aliases}), mapping({})))
+            run(key + " group", source, stage("aggregate", mapping({"n": COUNT}), fields))
+            if len(aliases) == 1:
+                run(key + " unnest", source, stage("unnest", V, field_ref(aliases[0])))
+                indexed = dict(stage("unnest", V, field_ref("a")), options={"index_field": field_ref(aliases[0])})
+                run(key + " index", source, indexed)
+    grouped = mapping({"c": V, "b": V})
+    run("shared name", PIPE, stage("aggregate", mapping({"b": COUNT, "a": COUNT, "c": COUNT}), grouped))
+    select = lambda fields: stage("select", mapping(fields))
+    steps = {
+        "limit type": stage("limit", string_value("x")),
+        "limit negative": stage("limit", {"integerValue": "-1"}),
+        "offset negative": stage("offset", {"integerValue": "-1"}),
+        "offset type": stage("offset", string_value("x")),
+        "bad name": select({"a..b": V}),
+        "reserved name": select({"__x__": V}),
+        "empty select": select({}),
+        "overlap": select({"a": V, "a.b": V}),
+        "distinct bad": stage("distinct", mapping({"a..b": V})),
+        "distinct empty": stage("distinct", mapping({})),
+        "add reserved": stage("add_fields", mapping({"__x__": V})),
+        "unknown function": select({"a": function("no_such", V)}),
+        "function arity": select({"a": function("add", V)}),
+        "valid": select({"a": V}),
+        "one argument": stage("aggregate", mapping({"n": COUNT})),
+        "where function": stage("where", function("no_such", V)),
+        "sort without orders": stage("sort"),
+        "unknown stage": stage("no_such"),
+    }
+    for first in ["empty select", "reserved name", "distinct empty", "unknown function", "limit negative", "offset type"]:
+        for second in steps:
+            run("then " + first + ", " + second, PIPE, steps[first], steps[second])
+    run("three refusals", PIPE, steps["empty select"], steps["reserved name"], steps["limit negative"])
+    run("empty add_fields", PIPE, stage("add_fields", mapping({})), steps["valid"])
+    run("empty add_fields, reserved", PIPE, stage("add_fields", mapping({})), steps["reserved name"])
+    for depth in [1, 7, 8, 9, 15, 16, 20, 30, 31, 32, 33, 34, 40]:
+        inner = [PIPE, steps["valid"]]
+        for _ in range(depth):
+            inner = [empty, stage("union", {"pipelineValue": {"stages": inner}})]
+        run(f"union depth {depth}", *inner)
+    for count in [254, 255, 256]:
+        limits = [stage("limit", {"integerValue": "5"})] * (count - 2)
+        run(f"stages {count}", PIPE, *limits, stage("union", {"pipelineValue": {"stages": [PIPE]}}))
+    requests = everywhere(requests)
+    run("late source", PIPE, PIPE)
+    return requests
+
+
+VECTOR = mapping(
+    {"__type__": string_value("__vector__"), "value": {"arrayValue": {"values": [{"doubleValue": 1.5}, {"doubleValue": 2.5}]}}}
+)
+
+
+def pipeline_values(profile):
+    """Comparison of values that stages nest deeply, replace_with, find_nearest and each stage alone."""
+    requests = {}
+
+    def run(key, *steps):
+        requests[key] = pipeline(*steps)
+
+    A = field_ref("a")
+    aggregate = lambda name, groups={}: stage("aggregate", mapping({"n": function(name, A)}), mapping(groups))
+    uses = {
+        "distinct": stage("distinct", mapping({"y": A})),
+        "equal": stage("where", function("equal", A, A)),
+        "less_than": stage("where", function("less_than", A, A)),
+        "group": aggregate("count", {"y": A}),
+        "count_distinct": aggregate("count_distinct"),
+        "maximum": aggregate("maximum"),
+        "array_agg_distinct": aggregate("array_agg_distinct"),
+        "array_contains": stage("where", function("array_contains", function("array", A), A)),
+        "sort": stage("sort", mapping({"expression": A, "direction": string_value("ascending")})),
+        "logical_maximum": stage("add_fields", mapping({"z": function("logical_maximum", A, A)})),
+    }
+    for depth in [19, 20, 21, 22, 40]:
+        for name, use in uses.items():
+            run(f"depth {depth} {name}", PIPE, stage("select", mapping({".".join("a" * depth): V})), use)
+    merged = stage("collection", {"referenceValue": "/merge"})
+    literal = mapping({"x y": ONE, "a.b": ONE, "a": ONE, "n.m": ONE})
+    for mode in [
+        "full_replace",
+        "merge_overwrite_existing",
+        "merge_keep_existing",
+        "merge_prefer_nest",
+        "merge_prefer_parent",
+    ]:
+        for name, value in [("map", field_ref("o")), ("literal", literal), ("missing", field_ref("none"))]:
+            run(f"replace {mode} {name}", merged, stage("replace_with", value, string_value(mode)))
+    for path in ["d", "__x__", "a.__x__", "a.d", "`x y`", "a..b", "__name__", ""]:
+        for source, label in [(stage("collection", {"referenceValue": "/vectors"}), "full"), (empty, "empty")]:
+            nearest = stage("find_nearest", field_ref("e"), VECTOR, string_value("euclidean"))
+            nearest["options"] = {"limit": ONE, "distance_field": field_ref(path)}
+            run(f"distance field {label} {path}", source, nearest)
+    option = {"k": ONE}
+    for name, step in {
+        "pipeline alias": stage("select", mapping({"a": {"pipelineValue": {}}})),
+        "pipeline add_fields": stage("add_fields", mapping({"a": {"pipelineValue": {}}})),
+        "two limits": stage("limit", ONE, ONE),
+        "no limit": stage("limit"),
+        "no offset": stage("offset"),
+        "no select": stage("select"),
+        "two selects": stage("select", mapping({"a": V}), mapping({"b": V})),
+        "select type": stage("select", string_value("x")),
+        "update": stage("update"),
+        "delete": stage("delete"),
+        "insert": stage("insert"),
+        "sort option": dict(stage("sort", mapping({"expression": V, "direction": string_value("ascending")})), options=option),
+        "limit option": dict(stage("limit", ONE), options=option),
+        "select option": dict(stage("select", mapping({"a": V})), options=option),
+        "late collection_group": stage("collection_group"),
+        "late documents": stage("documents"),
+        "late database": stage("database"),
+        "upper case": stage("LIMIT", ONE),
+        "no name": {"args": []},
+    }.items():
+        run(name, PIPE, step)
+    return everywhere(requests)
+
+
 PROBES = [
     pipeline_review5,
     pipeline_sort,
@@ -742,6 +997,10 @@ PROBES = [
     plain_spelling,
     aggregate_recorded_shape,
     unary_malformed,
+    review5_elsewhere,
+    sort_elsewhere,
+    pipeline_names,
+    pipeline_values,
 ]
 
 
@@ -789,17 +1048,25 @@ def enterprise(binary, profile, reference):
                 child.wait()
 
 
+# Keys that are not plain names, for stages that merge one map into another.
+MERGED = {
+    "v": ONE,
+    "a": mapping({"b": {"integerValue": "7"}}),
+    "o": mapping({"x y": ONE, "a.b": ONE, "v": {"integerValue": "9"}, "p": mapping({"q": ONE}), "`": ONE, "b\\c": ONE}),
+}
+
+
 def seeds(probe):
     if probe == unary_malformed:
         return {}
     docs = [("c/a", "k", "1")]
     if probe != aggregate_recorded_shape:
         docs.extend([("c/a", "n", "2"), ("c/b", "n", "1")])
-    if probe == pipeline_review5:
+    if probe in (pipeline_review5, review5_elsewhere, pipeline_names, pipeline_values):
         docs.append(("pipe/a", "v", "42"))
     if probe == pipeline_refusals_2:
         docs.extend([("a?documentId=q", "n", "1"), ("a-b?documentId=q", "n", "1")])
-    return {
+    writes = {
         "seed " + path + " " + key: (
             "POST" if "?" in path else "PATCH",
             DOCS + "/" + path,
@@ -807,6 +1074,10 @@ def seeds(probe):
         )
         for path, key, value in docs
     }
+    if probe == pipeline_values:
+        writes["seed merge/a"] = ("PATCH", DOCS + "/merge/a", {"fields": MERGED})
+        writes["seed vectors/a"] = ("PATCH", DOCS + "/vectors/a", {"fields": {"e": VECTOR}})
+    return writes
 
 
 def encode(x):
