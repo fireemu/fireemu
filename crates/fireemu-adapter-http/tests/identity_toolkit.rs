@@ -25194,3 +25194,255 @@ fn custom_attributes_gson_acceptance_and_diagnostics_match_production() {
         )
     );
 }
+
+// PICT 2-way matrix (64 rows from custom-attributes-bare-words.pict).
+const BARE_WORD_PICT_ROWS: &[(&str, &str, &str, &str)] = &[
+    ("none", "malformed_number_dot", "none", "none"),
+    ("none", "keyword_suffix", "none", "none"),
+    ("none", "number_alpha_suffix", "none", "none"),
+    ("none", "true_upper", "none", "none"),
+    ("none", "false_upper", "none", "none"),
+    ("none", "null_upper", "none", "none"),
+    ("none", "overflow_number", "none", "none"),
+    ("none", "bare_ident", "space_token", "none"),
+    ("none", "overflow_number", "space_token", "none"),
+    ("none", "bare_ident", "delim_colon", "none"),
+    ("none", "bare_ident", "delim_slash", "none"),
+    ("none", "bare_ident", "newline_token", "none"),
+    ("spaces", "bare_ident", "ws_only", "none"),
+    ("none", "bare_with_quote", "none", "none"),
+    ("none", "bare_ident", "none", "forbidden_ctrl"),
+    ("none", "keyword_suffix", "space_token", "forbidden_ctrl"),
+    ("none", "null_upper", "delim_slash", "forbidden_ctrl"),
+    ("none", "true_upper", "delim_slash", "forbidden_ctrl"),
+    ("none", "overflow_number", "ws_only", "forbidden_ctrl"),
+    ("none", "bare_with_quote", "newline_token", "forbidden_ctrl"),
+    ("newline", "null_upper", "ws_only", "none"),
+    ("none", "false_upper", "newline_token", "forbidden_ctrl"),
+    ("none", "null_upper", "delim_colon", "forbidden_ctrl"),
+    ("none", "true_upper", "newline_token", "forbidden_ctrl"),
+    ("none", "true_upper", "ws_only", "forbidden_ctrl"),
+    ("none", "bare_hyphen", "delim_colon", "forbidden_ctrl"),
+    ("spaces", "keyword_suffix", "delim_slash", "none"),
+    ("none", "overflow_number", "delim_colon", "forbidden_ctrl"),
+    ("newline", "bare_hyphen", "newline_token", "none"),
+    ("none", "malformed_number_dot", "ws_only", "forbidden_ctrl"),
+    ("none", "keyword_suffix", "newline_token", "forbidden_ctrl"),
+    ("none", "keyword_suffix", "ws_only", "forbidden_ctrl"),
+    (
+        "none",
+        "malformed_number_dot",
+        "newline_token",
+        "forbidden_ctrl",
+    ),
+    ("newline", "bare_with_quote", "delim_slash", "none"),
+    ("none", "keyword_suffix", "delim_colon", "forbidden_ctrl"),
+    (
+        "none",
+        "malformed_number_dot",
+        "delim_slash",
+        "forbidden_ctrl",
+    ),
+    ("none", "bare_with_quote", "space_token", "forbidden_ctrl"),
+    ("none", "null_upper", "newline_token", "forbidden_ctrl"),
+    ("none", "bare_hyphen", "ws_only", "forbidden_ctrl"),
+    ("spaces", "null_upper", "space_token", "none"),
+    ("spaces", "false_upper", "delim_slash", "none"),
+    ("spaces", "bare_hyphen", "delim_slash", "none"),
+    ("newline", "malformed_number_dot", "delim_colon", "none"),
+    ("spaces", "bare_with_quote", "delim_colon", "none"),
+    ("spaces", "overflow_number", "delim_slash", "none"),
+    (
+        "none",
+        "number_alpha_suffix",
+        "delim_slash",
+        "forbidden_ctrl",
+    ),
+    (
+        "none",
+        "number_alpha_suffix",
+        "space_token",
+        "forbidden_ctrl",
+    ),
+    ("none", "false_upper", "ws_only", "forbidden_ctrl"),
+    ("newline", "bare_with_quote", "ws_only", "none"),
+    ("newline", "number_alpha_suffix", "ws_only", "none"),
+    ("newline", "bare_hyphen", "space_token", "none"),
+    ("newline", "false_upper", "space_token", "none"),
+    ("none", "false_upper", "delim_colon", "forbidden_ctrl"),
+    ("spaces", "true_upper", "space_token", "none"),
+    ("spaces", "overflow_number", "newline_token", "none"),
+    ("newline", "bare_ident", "none", "none"),
+    ("newline", "true_upper", "delim_colon", "none"),
+    (
+        "none",
+        "malformed_number_dot",
+        "space_token",
+        "forbidden_ctrl",
+    ),
+    ("newline", "keyword_suffix", "newline_token", "none"),
+    ("spaces", "number_alpha_suffix", "delim_colon", "none"),
+    ("spaces", "bare_hyphen", "none", "none"),
+    ("newline", "overflow_number", "delim_colon", "none"),
+    ("spaces", "number_alpha_suffix", "newline_token", "none"),
+    ("spaces", "malformed_number_dot", "delim_slash", "none"),
+];
+
+#[test]
+fn custom_attributes_bare_word_diagnostics_match_production_gson() {
+    let s = strict_state();
+    let (created_status, _) = admin(
+        &s,
+        "POST",
+        &format!("{ADMIN}/accounts"),
+        &json!({"localId": "bare-word-claims"}),
+    );
+    assert_eq!(created_status, 200);
+
+    let update = |attrs: &str| {
+        admin(
+            &s,
+            "POST",
+            &format!("{ADMIN}/accounts:update"),
+            &json!({"localId": "bare-word-claims", "customAttributes": attrs}),
+        )
+    };
+
+    // Production-observed bare-word diagnostics (2026-12-16 on fireemu-oracle-idp).
+    let cases = [
+        ("1.2.3", r#"INVALID_CLAIMS : Not a JSON Object: "1.2.3""#),
+        ("trueX", r#"INVALID_CLAIMS : Not a JSON Object: "trueX""#),
+        ("1x", r#"INVALID_CLAIMS : Not a JSON Object: "1x""#),
+        ("TRUE", "INVALID_CLAIMS : Not a JSON Object: true"),
+        ("FALSE", "INVALID_CLAIMS : Not a JSON Object: false"),
+        ("NULL", "INVALID_CLAIMS : Not a JSON Object: null"),
+        ("1e400", "INVALID_CLAIMS : Not a JSON Object: 1e400"),
+        ("foo", r#"INVALID_CLAIMS : Not a JSON Object: "foo""#),
+        ("  foo  ", r#"INVALID_CLAIMS : Not a JSON Object: "foo""#),
+        ("1e2e3", r#"INVALID_CLAIMS : Not a JSON Object: "1e2e3""#),
+        ("01", r#"INVALID_CLAIMS : Not a JSON Object: "01""#),
+        ("-", r#"INVALID_CLAIMS : Not a JSON Object: "-""#),
+        ("NaN", r#"INVALID_CLAIMS : Not a JSON Object: "NaN""#),
+        ("Infinity", r#"INVALID_CLAIMS : Not a JSON Object: "Infinity""#),
+        ("a\"b", r#"INVALID_CLAIMS : Not a JSON Object: "a\"b""#),
+        (
+            "not json",
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 6 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        ),
+        (
+            "1e400 x",
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 8 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        ),
+        (
+            "foo:bar",
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 5 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        ),
+        (
+            "foo/bar",
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 5 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        ),
+        (
+            "foo\nbar",
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 2 column 2 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        ),
+        (
+            "foo\x01bar",
+            "INVALID_CLAIMS : customAttributes must be a JSON object",
+        ),
+    ];
+
+    for (input, expected) in cases {
+        let (st, body) = update(input);
+        assert_eq!(st, 400, "{input:?}");
+        assert_eq!(body["error"]["message"], expected, "{input:?}");
+    }
+}
+
+#[test]
+fn custom_attributes_bare_word_pict_matrix() {
+    let s = strict_state();
+    let (created_status, _) = admin(
+        &s,
+        "POST",
+        &format!("{ADMIN}/accounts"),
+        &json!({"localId": "bare-word-pict"}),
+    );
+    assert_eq!(created_status, 200);
+    let update = |attrs: &str| {
+        admin(
+            &s,
+            "POST",
+            &format!("{ADMIN}/accounts:update"),
+            &json!({"localId": "bare-word-pict", "customAttributes": attrs}),
+        )
+    };
+
+    for &(lead_ws, token_kind, trailing, ctrl) in BARE_WORD_PICT_ROWS {
+        let prefix = match lead_ws {
+            "none" => "",
+            "spaces" => "  ",
+            "newline" => "\n",
+            other => panic!("unexpected LeadWS: {other}"),
+        };
+        let (token, expected_val) = match token_kind {
+            "null_upper" => ("NULL", "null"),
+            "true_upper" => ("TRUE", "true"),
+            "false_upper" => ("FALSE", "false"),
+            "overflow_number" => ("1e400", "1e400"),
+            "malformed_number_dot" => ("1.2.3", "\"1.2.3\""),
+            "number_alpha_suffix" => ("1x", "\"1x\""),
+            "keyword_suffix" => ("trueX", "\"trueX\""),
+            "bare_ident" => ("foo", "\"foo\""),
+            "bare_hyphen" => ("-", "\"-\""),
+            "bare_with_quote" => ("a\"b", "\"a\\\"b\""),
+            other => panic!("unexpected TokenKind: {other}"),
+        };
+        let suffix = match trailing {
+            "none" => "",
+            "ws_only" => "  ",
+            "space_token" => " bar",
+            "newline_token" => "\nbar",
+            "delim_colon" => ":bar",
+            "delim_slash" => "/bar",
+            other => panic!("unexpected Trailing: {other}"),
+        };
+        let mut input = format!("{prefix}{token}{suffix}");
+        if ctrl == "forbidden_ctrl" {
+            input.push('\x01');
+        }
+        let (st, body) = update(&input);
+        assert_eq!(
+            st, 400,
+            "pict row ({lead_ws}, {token_kind}, {trailing}, {ctrl})"
+        );
+        let msg = body["error"]["message"].as_str().unwrap();
+        if ctrl == "forbidden_ctrl" {
+            assert_eq!(
+                msg, "INVALID_CLAIMS : customAttributes must be a JSON object",
+                "pict row ({lead_ws}, {token_kind}, {trailing}, {ctrl})"
+            );
+        } else if matches!(trailing, "none" | "ws_only") {
+            assert_eq!(
+                msg,
+                format!("INVALID_CLAIMS : Not a JSON Object: {expected_val}"),
+                "pict row ({lead_ws}, {token_kind}, {trailing}, {ctrl})"
+            );
+        } else {
+            let lead_lines = usize::from(lead_ws == "newline");
+            let lead_cols = if lead_ws == "spaces" { 2 } else { 0 };
+            let (exp_line, exp_col) = match trailing {
+                "space_token" => (1 + lead_lines, lead_cols + token.len() + 1 + 2),
+                "newline_token" => (2 + lead_lines, 2),
+                "delim_colon" | "delim_slash" => (1 + lead_lines, lead_cols + token.len() + 2),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                msg,
+                format!(
+                    "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line {exp_line} column {exp_col} path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
+                ),
+                "pict row ({lead_ws}, {token_kind}, {trailing}, {ctrl})"
+            );
+        }
+    }
+}

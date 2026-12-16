@@ -11572,6 +11572,27 @@ fn scan_json_string(attrs: &str, cursor: &mut usize) -> bool {
     false
 }
 
+fn is_gson_bare_word_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'/' | b'\\'
+            | b';'
+            | b'#'
+            | b'='
+            | b'{'
+            | b'}'
+            | b'['
+            | b']'
+            | b':'
+            | b','
+            | b' '
+            | b'\t'
+            | b'\r'
+            | b'\n'
+            | 0x0c
+    )
+}
+
 /// Scans an RFC 8259 JSON number lexeme without converting it to a numeric type, so values
 /// outside IEEE 754 `f64` range (e.g. `1e400`) still advance past the token for syntax
 /// diagnostics.
@@ -11611,8 +11632,11 @@ fn scan_json_number(bytes: &[u8], cursor: &mut usize) -> bool {
             i += 1;
         }
     }
-    // Reject malformed continuations such as `01`, `1.2.3`, or `1e2e3`.
-    if matches!(bytes.get(i), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) {
+    // Reject malformed continuations such as `01`, `1.2.3`, `1e2e3`, or `1x`.
+    if bytes
+        .get(i)
+        .is_some_and(|&b| !is_gson_bare_word_delimiter(b))
+    {
         return false;
     }
     *cursor = i;
@@ -11722,6 +11746,45 @@ fn scan_json_value(attrs: &str, cursor: &mut usize, depth: usize) -> bool {
     }
 }
 
+fn diagnose_gson_bare_word(attrs: &str, start: usize, troubleshooting_url: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let &first = bytes.get(start)?;
+    if matches!(first, b'{' | b'[' | b'"' | b'\'') || is_gson_bare_word_delimiter(first) {
+        return None;
+    }
+    let mut cursor = start;
+    while bytes
+        .get(cursor)
+        .is_some_and(|&b| !is_gson_bare_word_delimiter(b))
+    {
+        cursor += 1;
+    }
+    let word = &attrs[start..cursor];
+    let rest = &attrs[cursor..];
+    if let Some(rel) = rest.find(|c: char| !c.is_ascii_whitespace()) {
+        let (line, column) = gson_line_col(attrs, cursor + rel, 2);
+        return Some(format!(
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line {line} column {column} path $\nSee {troubleshooting_url}"
+        ));
+    }
+    if word.eq_ignore_ascii_case("null") {
+        return Some("INVALID_CLAIMS : Not a JSON Object: null".to_owned());
+    }
+    if word.eq_ignore_ascii_case("true") {
+        return Some("INVALID_CLAIMS : Not a JSON Object: true".to_owned());
+    }
+    if word.eq_ignore_ascii_case("false") {
+        return Some("INVALID_CLAIMS : Not a JSON Object: false".to_owned());
+    }
+    let mut num_cursor = 0;
+    if scan_json_number(word.as_bytes(), &mut num_cursor) && num_cursor == word.len() {
+        return Some(format!("INVALID_CLAIMS : Not a JSON Object: {word}"));
+    }
+    serde_json::to_string(word)
+        .ok()
+        .map(|quoted| format!("INVALID_CLAIMS : Not a JSON Object: {quoted}"))
+}
+
 fn malformed_custom_attributes_message(attrs: &str) -> String {
     const TROUBLESHOOTING_URL: &str =
         "https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json";
@@ -11748,12 +11811,17 @@ fn malformed_custom_attributes_message(attrs: &str) -> String {
         }
     }
 
-    // 2. Top-level object diagnostics (missing colon or truncated object after a key/value).
+    // 2. Top-level bare word (Gson lenient unquoted literal: null/bool/number/string, or trailing junk).
     let bytes = attrs.as_bytes();
     let mut cursor = 0;
     while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
         cursor += 1;
     }
+    if let Some(message) = diagnose_gson_bare_word(attrs, cursor, TROUBLESHOOTING_URL) {
+        return message;
+    }
+
+    // 3. Top-level object diagnostics (missing colon or truncated object after a key/value).
     if bytes.get(cursor) != Some(&b'{') {
         return FALLBACK.to_owned();
     }
