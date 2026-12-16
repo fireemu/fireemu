@@ -12,8 +12,8 @@ femu_crypto_err_t femu_base64_std_encode(femu_slice_t raw, femu_arena_t *arena, 
   return FEMU_CRYPTO_OK;
 }
 
-femu_json_err_t femu_json_write(const femu_json_val_t *val, femu_arena_t *arena, femu_slice_t *encoded) {
-  assert(val->kind == FEMU_JSON_STRING);
+femu_json_err_t femu_json_write_string(femu_slice_t text, femu_arena_t *arena, femu_slice_t *encoded) {
+  assert(text.len != 0U);
   if (nondet_bool()) return FEMU_JSON_ERR_OOM;
   *encoded = femu_slice_from_cstr("\"AA==\"");
   return FEMU_JSON_OK;
