@@ -8,6 +8,7 @@
 # with the default test command, selecting them with --candidate ID.
 set -eu
 [ "$#" -gt 0 ] || { echo "run-suite-files: name at least one file of test/suites" >&2; exit 2; }
+unset FEMU_TEST_LIST_SUITES # would list the suites and succeed without running any
 for name in "$@"; do
   file=test/suites/$name.suite
   [ -s "$file" ] || { echo "run-suite-files: no suite file $file" >&2; exit 2; }
