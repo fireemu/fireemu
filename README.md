@@ -240,7 +240,7 @@ On an 18-core macOS host, `FEMU_VERIFY_JOBS=3 make verify-tla` took 240.02 secon
 
 ### Superoptimization before a release
 
-`make superopt BASE=<last release>` runs [pulse-superopt](https://pypi.org/project/pulse-superopt/) on the byte scans in `native/runtime/femu_simd_scan.h`. It needs `uv tool install pulse-superopt`, a built [PulseEquiv](https://github.com/t-k/pulse-equiv) (`PULSE_EQUIV_ROOT`, default `~/work/pulse-equiv`) and LLVM 22 (`FEMU_LLVM_BIN`).
+`make superopt BASE=<last release>` runs [pulse-superopt](https://pypi.org/project/pulse-superopt/) on the byte scans in `native/runtime/femu_simd_scan.h`. It needs `uv tool install pulse-superopt` (0.6.0 or later), a built [PulseEquiv](https://github.com/t-k/pulse-equiv) (`PULSE_EQUIV_ROOT`, default `~/work/pulse-equiv`) and LLVM; `pulse-opt doctor` shows the tools it finds.
 
 1. `make verify-smt`, here with PulseEquiv required, compiles the header as it is now and proves that the NEON, SSE2 and scalar forms of every scan are equal (`verification/pequiv.json`). Add a new scan there. The proof bundles that `pulse-opt` writes are not kept: each is tied to the hash of one build of the checker and covers the arm64 form only.
 2. `scripts/superopt.sh search` looks for a better form of every scan and fails when it proves one.

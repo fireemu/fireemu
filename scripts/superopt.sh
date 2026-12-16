@@ -8,33 +8,13 @@ set -eu
 cd "$(dirname "$0")/.."
 PULSE_EQUIV_ROOT=${PULSE_EQUIV_ROOT:-$HOME/work/pulse-equiv}
 export PULSE_EQUIV_ROOT
-llvm=${FEMU_LLVM_BIN:-/opt/homebrew/opt/llvm@22/bin}
-# The tool takes llvm-objdump from PATH only.
-[ ! -x "$llvm/llvm-objdump" ] || PATH="$llvm:$PATH"
-
-need_tool() {
-  command -v pulse-opt >/dev/null 2>&1 || { echo "superopt: install it with: uv tool install pulse-superopt" >&2; exit 1; }
-}
 
 search() {
-  need_tool
-  found=0 scans=0
-  for scan in $(sed -n 's/^static inline uint32_t \(femu_simd_[a-z0-9_]*\)(const uint8_t \*p) {$/\1/p' native/runtime/femu_simd_scan.h); do
-    scans=$((scans + 1))
-    out=build/superopt/$scan log=build/superopt/$scan.log
-    mkdir -p build/superopt
-    pulse-opt suggest native/runtime/femu_simd_scan.h --fn "$scan" --objective pareto --force --out "$out" >"$log" 2>&1 ||
-      { cat "$log" >&2; exit 1; }
-    if grep -q 'no strictly improving verified candidates' "$log"; then
-      echo "superopt: $scan: nothing better"
-    else
-      found=1
-      echo "superopt: $scan: candidates in $out"
-      grep VERIFIED "$log" || cat "$log"
-    fi
-  done
-  [ "$scans" -gt 0 ] || { echo "superopt: no scan found in the header" >&2; exit 1; }
-  return "$found"
+  command -v pulse-opt >/dev/null 2>&1 || { echo "superopt: install it with: uv tool install pulse-superopt" >&2; exit 1; }
+  mkdir -p build
+  # Exit 10: a better form is proved, see build/superopt.
+  pulse-opt suggest native/runtime/femu_simd_scan.h --fn-regex '^femu_simd_(first|any)_' --objective pareto \
+    --fail-on-improvement --force --out build/superopt
 }
 
 # Build bench/scan_callers.c of this tree against the product sources in $1.
