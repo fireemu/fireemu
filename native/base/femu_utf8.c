@@ -9,8 +9,10 @@ bool femu_utf8_validate(_array const uint8_t *text, size_t size)
     _invariant(at <= size)
   {
 #ifndef C2PULSE
-    while (size - at >= 16U) {
+    /* A character outside ASCII at once would only pay for the scan. */
+    while (size - at >= 16U && text[at] < 0x80U) {
       if (femu_simd_any_non_ascii16(text + at)) {
+        at += femu_simd_first_non_ascii16(text + at);
         break;
       }
       at += 16U;
@@ -39,8 +41,12 @@ static inline size_t femu_utf8_count_utf16_units(_array const uint8_t *text, siz
     _invariant(at <= size && units <= at && (at == 0 || units > 0))
   {
 #ifndef C2PULSE
-    while (size - at >= 16U) {
+    /* A character outside ASCII at once would only pay for the scan. */
+    while (size - at >= 16U && text[at] < 0x80U) {
       if (femu_simd_any_non_ascii16(text + at)) {
+        uint32_t hit = femu_simd_first_non_ascii16(text + at);
+        at += hit;
+        units += hit;
         break;
       }
       at += 16U;

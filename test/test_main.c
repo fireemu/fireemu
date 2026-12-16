@@ -38,6 +38,7 @@
 #include "femu_crypto.h"
 #include "femu_event_loop.h"
 #include "femu_json.h"
+#include "femu_simd_scan.h"
 #include "femu_order_key.h"
 #include "femu_re2.h"
 #include "femu_cel.h"
@@ -198,6 +199,40 @@ static FEMU_TEST_NOINLINE void test_arena_lifecycle_and_checkpoints(void) {
     uint8_t *p18 = (uint8_t *)femu_arena_alloc_aligned(&reuse_b, 1U, 8U);
     CHECK(p18 != NULL && (((uintptr_t)p18) & 7U) == 0U && reuse_b.total_used == 18U);
     femu_arena_destroy(&reuse_b);
+  }
+}
+
+/* Every byte at every place, alone and before a later hit, against the definition of each scan. */
+static FEMU_TEST_NOINLINE void test_simd_scans(void) {
+  for (unsigned at = 0; at < 16U; ++at)
+    for (unsigned byte = 0; byte < 256U; ++byte)
+      for (unsigned later = 0; later < 2U; ++later) {
+        uint8_t text[17];
+        memset(text, 'a', sizeof(text));
+        if (later) text[15] = 0U;
+        text[at] = (uint8_t)byte;
+        uint32_t zero = 16U, slash = 16U, special = 16U, high = 16U;
+        for (uint32_t i = 16U; i-- > 0U;) {
+          uint8_t b = text[i];
+          if (b == 0U) zero = i;
+          if (b == 0U || b == '/') slash = i;
+          if (b < 0x20U || b == '"' || b == '\\') special = i;
+          if (b >= 0x80U) high = i;
+        }
+        CHECK(femu_simd_first_zero16(text) == zero && femu_simd_any_zero16(text) == (zero < 16U));
+        CHECK(femu_simd_first_zero_or_slash16(text) == slash && femu_simd_any_zero_or_slash16(text) == (slash < 16U));
+        CHECK(femu_simd_first_json_special16(text) == special && femu_simd_any_json_special16(text) == (special < 16U));
+        CHECK(femu_simd_first_non_ascii16(text) == high && femu_simd_any_non_ascii16(text) == (high < 16U));
+      }
+  /* The units before and after a character at every place of two blocks. */
+  for (unsigned at = 0; at < 30U; ++at) {
+    uint8_t text[34];
+    memset(text, 'a', sizeof(text));
+    memcpy(text + at, "\xf0\x9f\x98\x80", 4U);
+    size_t units = 0U;
+    CHECK(femu_utf8_validate(text, sizeof(text)) && femu_utf8_utf16_units(text, sizeof(text), &units) && units == 32U);
+    text[at + 3U] = 'a';
+    CHECK(!femu_utf8_validate(text, sizeof(text)) && !femu_utf8_utf16_units(text, sizeof(text), &units));
   }
 }
 
@@ -31166,6 +31201,7 @@ void test_google_json(void);
   X(test_cli_exec) \
   X(test_arena_lifecycle_and_checkpoints) \
   FEMU_TEST_SUITES_ARENA_ASAN(X) \
+  X(test_simd_scans) \
   X(test_utf8_and_firestore_paths) \
   X(test_proto_grpc_decode) \
   X(test_proto_groups_and_deep_utf8) \

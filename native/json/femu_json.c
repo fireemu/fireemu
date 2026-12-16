@@ -282,7 +282,7 @@ static size_t scan_json_plain_run(const uint8_t *src, size_t len, size_t at) {
   size_t p = at;
   while (len - p >= 16U) {
     if (femu_simd_any_json_special16(src + p)) {
-      break;
+      return p + femu_simd_first_json_special16(src + p);
     }
     p += 16U;
   }

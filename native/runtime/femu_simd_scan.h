@@ -128,9 +128,9 @@ static inline uint32_t femu_simd_first_json_special16(const uint8_t *p) {
 }
 
 /*
- * Fast boolean predicates proved equivalent to `femu_simd_first_*16(p) != 16U`
- * via pulse-superopt + PulseEquiv F* LRAT (solver-free replayable bundles in
- * `verification/pulse-superopt/`).
+ * Whether there is a hit at all: `femu_simd_first_*16(p) != 16U`. `verification/pequiv.json` proves the NEON, SSE2 and
+ * scalar forms equal. The NEON forms were found by pulse-superopt (`make superopt`).
+ * On a hit a caller takes the place from `femu_simd_first_*16`; looking for it byte by byte made JSON slower.
  */
 static inline uint32_t femu_simd_any_non_ascii16(const uint8_t *p) {
 #if !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && \

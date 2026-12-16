@@ -238,6 +238,14 @@ The supported local `tla2tools` launcher reuses completed checks in the canonica
 
 On an 18-core macOS host, `FEMU_VERIFY_JOBS=3 make verify-tla` took 240.02 seconds with an empty receipt cache and 18.33 seconds in a second worktree using that cache. All 298 verdicts and state counts matched. The second run reused 288 checks and ran the 10 hyphenated negative controls independently. The earlier full-gate run took 371 seconds for 296 TLC checks while other verification layers were running. Set `FEMU_TLA_CACHE_DIR` to a fresh directory to measure an independent cold-to-warm pair without changing the default cache.
 
+### Superoptimization before a release
+
+`make superopt BASE=<last release>` runs [pulse-superopt](https://pypi.org/project/pulse-superopt/) on the byte scans in `native/runtime/femu_simd_scan.h`. It needs `uv tool install pulse-superopt`, a built [PulseEquiv](https://github.com/t-k/pulse-equiv) (`PULSE_EQUIV_ROOT`, default `~/work/pulse-equiv`) and LLVM 22 (`FEMU_LLVM_BIN`).
+
+1. `make verify-smt` compiles the header as it is now and proves that the NEON, SSE2 and scalar forms of every scan are equal (`verification/pequiv.json`). Add a new scan there. The proof bundles that `pulse-opt` writes are not kept: each is tied to the hash of one build of the checker and covers the arm64 form only.
+2. `scripts/superopt.sh search` looks for a better form of every scan and fails when it proves one.
+3. `scripts/superopt.sh bench` times the callers (JSON parsing, UTF-8 checks, order keys) against the base and fails when one is over 10% slower. A scan that wins alone can lose here: returning only whether there is a hit made ordinary JSON 50% slower, because every string ends in one.
+
 ### Mutation testing
 
 `sh scripts/run-mutation.sh [tmtc analyze options]` (what `make verify-mutation` runs) prepares the tree and runs `tmtc`. The test suites are grouped in `test/suites/*.suite` (each suite in exactly one group, checked by `scripts/check-test-suites.sh`); `tmtc` runs each group once to record which mutation sites it reaches, then replays a mutant against only those groups and stops at the first that kills it. Builds are incremental (objects under `build/obj/<compiler>/`), so a mutant that needs a rebuild recompiles one file, and `tmt.toml` runs 16 jobs, since the suites mostly wait on sockets and the Node worker. On the first 781 mutants of the compatibility work this took 5 min 45 s instead of 34 min 54 s, with identical verdicts. Do not rebuild `build/` in the same tree while `tmtc` runs: the probes run the instrumented binaries there.

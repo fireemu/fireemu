@@ -716,6 +716,12 @@ verify-cbmc:
 verify-smt:
 	sh scripts/verify-smt.sh
 
+# Before a release: the equality of the byte scans, a search for better forms, and the callers' times against BASE.
+.PHONY: superopt
+superopt: verify-smt
+	sh scripts/superopt.sh search
+	sh scripts/superopt.sh bench $(BASE)
+
 verify-tla:
 	sh scripts/verify-tla.sh
 
