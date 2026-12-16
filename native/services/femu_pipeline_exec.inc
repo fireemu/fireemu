@@ -425,7 +425,7 @@ static const char *fs_pipeline_type_tag_problem(const femu_json_val_t *fields, f
     const char *name = "UNKNOWN";
     (void)fs_effective_value_keys(tag, &only);
     for (size_t i = 0U; i < sizeof(kTypes) / sizeof(kTypes[0]); ++i)
-      if (femu_slice_eq(fs_value_key(only->key), femu_slice_from_cstr(kTypes[i].key))) name = kTypes[i].name;
+      if (fs_value_key_is(only->key, kTypes[i].key)) name = kTypes[i].name;
     message = fs_fmt(arena, "Field __type__ must be a string; founds %s.", name);
   }
   if (expression || !text) {

@@ -1560,6 +1560,11 @@ static bool fs_json_null_payload(const femu_json_val_t *payload) {
 /* The JSON name of a Value member that is spelled either way (ProtoJSON), or an empty slice for no member. */
 static femu_slice_t fs_value_key(femu_slice_t key);
 
+static bool fs_value_key_is(femu_slice_t key, const char *name) {
+  const femu_slice_t found = fs_value_key(key);
+  return femu_slice_eq(found, femu_slice_from_cstr(name));
+}
+
 /* Counts the members that are set. A null leaves a member out, but only one that Value has: a wrong name stays wrong. */
 static size_t fs_effective_value_keys(const femu_json_val_t *value, const femu_json_member_t **only_out) {
   if (!value || value->kind != FEMU_JSON_OBJECT) return 0U;
@@ -1581,7 +1586,7 @@ static size_t fs_effective_value_keys(const femu_json_val_t *value, const femu_j
 static const femu_json_val_t *fs_value_payload(const femu_json_val_t *value, const char *name) {
   const femu_json_member_t *only = NULL;
   if (fs_effective_value_keys(value, &only) != 1U) return NULL;
-  return femu_slice_eq(fs_value_key(only->key), femu_slice_from_cstr(name)) ? only->value : NULL;
+  return fs_value_key_is(only->key, name) ? only->value : NULL;
 }
 
 /* A vector is one scalar despite the map and array used to encode it. */
@@ -1949,7 +1954,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
         const femu_json_val_t *child = jfields->u.object_val.members[i].value;
         const femu_json_member_t *only;
         bool integer = fs_effective_value_keys(child, &only) == 1U &&
-                       femu_slice_eq(fs_value_key(only->key), femu_slice_from_cstr("integerValue"));
+                       fs_value_key_is(only->key, "integerValue");
         uint32_t reason = femu_fs_map_key_classify(k, integer);
         /* Only a stored map reserves the name. A pipeline literal may carry any string there. */
         if (reason == 4U && tagged && femu_slice_eq(k, femu_slice_from_cstr("__type__"))) reason = 0U;
