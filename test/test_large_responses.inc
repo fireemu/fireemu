@@ -8,7 +8,8 @@
   X(test_large_responses_budget) \
   X(test_large_responses_pipeline) \
   X(test_large_responses_database) \
-  X(test_large_responses_event_stream)
+  X(test_large_responses_event_stream) \
+  X(test_large_responses_websocket)
 
 enum { LR_DOCUMENTS = 20, LR_TEXT = 1000000, LR_TOTAL = LR_DOCUMENTS * LR_TEXT, LR_ROOM = 3 * (LR_TOTAL + 100000) };
 
@@ -389,11 +390,8 @@ static FEMU_TEST_NOINLINE void test_large_responses_http2(void) {
   femu_server_destroy(&srv);
 }
 
-static FEMU_TEST_NOINLINE void test_large_responses_database(void) {
-  femu_server_t srv;
-  femu_profile_t profile;
-  rt5_daemon(&srv, &profile, FEMU_PROFILE_EMULATOR, false, false);
-  uint16_t port = srv.bound_product_port[FEMU_PRODUCT_DATABASE];
+/* LR_DOCUMENTS texts under /big, and no connection left. */
+static void lr_database(femu_server_t *srv, uint16_t port) {
   lr_input_t in = {malloc(LR_ROOM), 0, false};
   char *body = malloc(LR_TEXT + 2U), head[256];
   CHECK(in.bytes && body);
@@ -403,17 +401,26 @@ static FEMU_TEST_NOINLINE void test_large_responses_database(void) {
     int n = snprintf(head, sizeof(head), "PUT /big/d%u.json?ns=demo-test&print=silent HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: %u\r\n\r\n",
                      i, (unsigned)LR_TEXT + 2U);
     int fd = m7_connect_loopback(port);
-    m7_send_all(&srv, fd, head, (size_t)n);
-    m7_send_all(&srv, fd, body, LR_TEXT + 2U);
+    m7_send_all(srv, fd, head, (size_t)n);
+    m7_send_all(srv, fd, body, LR_TEXT + 2U);
     in.len = 0;
     in.ended = false;
-    for (int turn = 0; turn < 200000 && !in.ended; ++turn) lr_read(&srv, fd, &in);
+    for (int turn = 0; turn < 200000 && !in.ended; ++turn) lr_read(srv, fd, &in);
     CHECK(in.ended && in.len > 12U && !memcmp(in.bytes, "HTTP/1.1 204", 12U));
     close(fd);
   }
-  for (int turn = 0; turn < 5000 && lr_conn(&srv); ++turn) (void)femu_server_step(&srv, 1);
+  for (int turn = 0; turn < 5000 && lr_conn(srv); ++turn) (void)femu_server_step(srv, 1);
+  CHECK(!lr_conn(srv));
   free(body);
   free(in.bytes);
+}
+
+static FEMU_TEST_NOINLINE void test_large_responses_database(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_EMULATOR, false, false);
+  uint16_t port = srv.bound_product_port[FEMU_PRODUCT_DATABASE];
+  lr_database(&srv, port);
   lr_rows(&srv, port, "database", "/big.json?ns=demo-test", "/none.json?ns=demo-test", 200U);
   femu_server_destroy(&srv);
 }
@@ -473,6 +480,74 @@ static FEMU_TEST_NOINLINE void test_large_responses_event_stream(void) {
   free(body);
   free(answer.bytes);
   free(late_in.bytes);
+  free(in.bytes);
+  femu_server_destroy(&srv);
+}
+
+/* The letters in the whole text frames of a WebSocket from `*at` on. */
+static size_t lr_ws_letters(const lr_input_t *in, size_t *at) {
+  size_t letters = 0;
+  for (;;) {
+    const uint8_t *f = in->bytes + *at;
+    size_t left = in->len - *at, head = 2U, len;
+    if (left < 4U) return letters;
+    len = f[1];
+    if (len == 126U) {
+      head = 4U;
+      len = (size_t)f[2] << 8 | f[3];
+    }
+    CHECK(f[0] == (0x80U | FEMU_WS_OP_TEXT) && len < 65536U);
+    if (left - head < len) return letters;
+    for (size_t i = 0; i < len; ++i) letters += f[head + i] == 'z';
+    *at += head + len;
+  }
+}
+
+/* A value over the limit is many frames. All arrive at a client that reads late, the server still reads what that
+   client sends meanwhile, and the buffer is given back. */
+static FEMU_TEST_NOINLINE void test_large_responses_websocket(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_EMULATOR, false, false);
+  uint16_t port = srv.bound_product_port[FEMU_PRODUCT_DATABASE];
+  lr_database(&srv, port);
+  lr_input_t in = {malloc(LR_ROOM), 0, false};
+  CHECK(in.bytes);
+  static const char upgrade[] = "GET /.ws?v=5&ns=demo-test HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                                "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+  static const char listen[] = "{\"t\":\"d\",\"d\":{\"r\":1,\"a\":\"q\",\"b\":{\"p\":\"/big\",\"h\":\"\"}}}";
+  static const char put[] = "{\"t\":\"d\",\"d\":{\"r\":2,\"a\":\"p\",\"b\":{\"p\":\"/big/s\",\"d\":7}}}";
+  static const uint8_t mask[] = {1, 2, 3, 4};
+  uint8_t frame[256];
+  int fd = m7_connect_loopback(port);
+  m7_send_all(&srv, fd, upgrade, sizeof(upgrade) - 1U);
+  uint8_t *end = NULL;
+  for (int turn = 0; turn < 5000 && !end; ++turn) {
+    lr_read(&srv, fd, &in);
+    end = memmem(in.bytes, in.len, "\r\n\r\n", 4U);
+  }
+  CHECK(end && !memcmp(in.bytes, "HTTP/1.1 101", 12U));
+  size_t at = (size_t)(end + 4 - in.bytes);
+  m7_send_all(&srv, fd, (const char *)frame, si_client_frame(frame, true, FEMU_WS_OP_TEXT, (const uint8_t *)listen, sizeof(listen) - 1U, mask));
+  const femu_conn_t *c = NULL;
+  for (int turn = 0; turn < 5000 && !(c && c->wlen - c->wpos > femu_server_conn_write_limit(c)); ++turn) {
+    (void)femu_server_step(&srv, 1);
+    c = lr_conn(&srv);
+  }
+  CHECK(c && c->wlen - c->wpos > femu_server_conn_write_limit(c));
+  /* Half of a message, then the rest: neither waits for the client to read. */
+  size_t n = si_client_frame(frame, true, FEMU_WS_OP_TEXT, (const uint8_t *)put, sizeof(put) - 1U, mask), held = c->wlen;
+  m7_send_all(&srv, fd, (const char *)frame, n / 2U);
+  for (int turn = 0; turn < 50; ++turn) (void)femu_server_step(&srv, 0);
+  m7_send_all(&srv, fd, (const char *)frame + n / 2U, n - n / 2U);
+  for (int turn = 0; turn < 5000 && c->active && c->wlen <= held; ++turn) (void)femu_server_step(&srv, 1);
+  CHECK(c->active && c->wlen > held);
+  for (int turn = 0; turn < 200000 && !in.ended && c->wlen; ++turn) lr_read(&srv, fd, &in);
+  for (int turn = 0; turn < 5000 && !memmem(in.bytes + in.len - 200U, 200U, "\"r\":2", 5U); ++turn) lr_read(&srv, fd, &in);
+  CHECK(!in.ended && lr_ws_letters(&in, &at) == LR_TOTAL && at == in.len);
+  CHECK(memmem(in.bytes + in.len - 400U, 400U, "\"d\":7", 5U) && memmem(in.bytes + in.len - 200U, 200U, "\"r\":2", 5U));
+  CHECK(c->active && c->wcap <= femu_server_conn_write_limit(c));
+  close(fd);
   free(in.bytes);
   femu_server_destroy(&srv);
 }

@@ -105,6 +105,10 @@ static femu_conn_t *conn_of(const femu_server_t *srv, femu_conn_ref_t ref) {
 
 /* Before each frame, chunk or answer: a client that let more than the port's bound pile up unread is closed as too
  * slow (one message larger than the bound still goes out to a client that reads it). */
+size_t femu_product_port_ws_pending_limit(const femu_server_t *srv, const femu_conn_t *c) {
+  return c->product->mode == FEMU_PRODUCT_CONN_WEBSOCKET ? ops_max_pending(port_ops(srv, c)) : 0U;
+}
+
 static bool product_room(femu_server_t *srv, femu_conn_t *c) {
   if (!c->active) return false;
   if (c->wlen - c->wpos > ops_max_pending(port_ops(srv, c))) {
