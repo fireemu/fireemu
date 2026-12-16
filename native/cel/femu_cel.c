@@ -378,40 +378,20 @@ static void compute_line_col(const uint8_t *src,
 }
 
 /* The same answer as compute_line_col, counted from the last position asked for instead of from the start of the
- * source. The parser asks once per token and moves back only to reread a few of them. */
+ * source: the parser asks once per token. Rereading a token asks for the same position again, so a smaller one is
+ * not expected; it starts over, which is slower and still right. */
 static void parser_line_col(cel_parser_t *p, size_t offset, uint32_t *out_line, uint32_t *out_col) {
-  if (offset > p->len) offset = p->len;
-  size_t at = p->seen_pos;
-  uint32_t line = p->seen_line, col = p->seen_col;
-  for (; at < offset; at++) {
-    if (p->src[at] == '\n') {
-      line++;
-      col = 0U;
-    } else if ((p->src[at] & 0xC0U) != 0x80U) {
-      col++;
+  if (offset < p->seen_pos) p->seen_pos = p->seen_line = p->seen_col = 0U;
+  for (; p->seen_pos < offset; p->seen_pos++) {
+    if (p->src[p->seen_pos] == '\n') {
+      p->seen_line++;
+      p->seen_col = 0U;
+    } else if ((p->src[p->seen_pos] & 0xC0U) != 0x80U) {
+      p->seen_col++;
     }
   }
-  bool crossed = false;
-  while (at > offset) {
-    at--;
-    if (p->src[at] == '\n') {
-      line--;
-      crossed = true;
-    } else if (!crossed && (p->src[at] & 0xC0U) != 0x80U) {
-      col--;
-    }
-  }
-  if (crossed) {
-    col = 0U;
-    for (size_t i = offset; i > 0U && p->src[i - 1U] != '\n'; i--) {
-      if ((p->src[i - 1U] & 0xC0U) != 0x80U) col++;
-    }
-  }
-  p->seen_pos = offset;
-  p->seen_line = line;
-  p->seen_col = col;
-  *out_line = line + 1U;
-  *out_col = col + 1U;
+  *out_line = p->seen_line + 1U;
+  *out_col = p->seen_col + 1U;
 }
 
 /* Format only bounded printable text. Decoded escape sequences must never
