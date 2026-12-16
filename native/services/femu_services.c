@@ -9401,7 +9401,12 @@ static bool apply_field_transforms_ast(const femu_field_transform_t *tfs,
     size_t scnt = 0, pos = 0;
     while (pos < tf->field_path.len) {
       femu_slice_t part = fs_next_field_segment(tf->field_path, &pos);
-      if (scnt < 32U) segs[scnt] = part;
+      if (femu_firestore_validate_field_name(part, false) != FEMU_PATH_OK) {
+        if (femu_slice_eq(part, femu_slice_from_cstr("__name__")))
+          *out_problem = "field name '__name__' is reserved.";
+        return false;
+      }
+      if (scnt < sizeof(segs) / sizeof(*segs)) segs[scnt] = part;
       ++scnt;
     }
     if (!scnt) return false;
@@ -9410,9 +9415,6 @@ static bool apply_field_transforms_ast(const femu_field_transform_t *tfs,
       *out_problem = fs_fail_allocation(4) ? NULL : fs_fmt(arena, "FS-LIMIT-NESTED-MAP-ARRAY-DEPTH: %zu exceeds 20 (Exact)", nesting);
       if (!*out_problem) *out_oom = true;
       return false;
-    }
-    for (size_t s = 0U; s < scnt; s++) {
-      if (femu_firestore_validate_field_name(segs[s], false) != FEMU_PATH_OK) return false;
     }
 
     const femu_value_t *old_v = lookup_field_path(io_merged, tf->field_path);

@@ -13,11 +13,11 @@ static inline bool femu_pipeline_stage_arity(bool sorting, size_t count)
   return sorting ? count > 0U : count == 1U;
 }
 
-/* Stage zero denotes absence. A singleton never needs a key. */
+/* Stage zero denotes absence. Even a singleton can fail during key evaluation. */
 static inline bool femu_pipeline_project_before_sort(size_t selection, size_t sort, size_t count)
-  _ensures(return == (selection > 0 && selection < sort && count > 1))
+  _ensures(return == (selection > 0 && selection < sort && count > 0))
 {
-  return selection != 0U && selection < sort && count > 1U;
+  return selection != 0U && selection < sort && count > 0U;
 }
 
 /* Descending order reverses the key comparison, never the input ordinal. */

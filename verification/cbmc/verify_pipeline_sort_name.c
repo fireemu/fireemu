@@ -12,7 +12,7 @@
 #include "../../native/services/femu_services.c"
 
 void proof_pipeline_sort_name(bool descending, size_t i, size_t j, uint8_t a, uint8_t b, bool prefix, bool second, bool reverse, uint8_t c, uint8_t d, bool missing, size_t count) {
-  assert(femu_pipeline_project_before_sort(i, j, count) == (i != 0U && j > i && count >= 2U));
+  assert(femu_pipeline_project_before_sort(i, j, count) == (i != 0U && j > i && count >= 1U));
   const uint8_t x[] = {'a', a}, y[] = {'a', b};
   assert(femu_pipeline_stage_arity(descending, i) == (i == 1U || (descending && i > 1U)));
   fs_pipeline_order_t orders[] = {{.descending = descending}, {.descending = reverse}};

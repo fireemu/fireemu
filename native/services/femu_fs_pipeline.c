@@ -84,10 +84,14 @@ static const Json *aliases(const Json *arg) {
 }
 
 bool femu_pipeline_extended(const Json *stages) {
+  bool sorted = false;
   for (size_t i = 1; i < length(stages); ++i) {
     const Json *step = at(stages, i);
     femu_slice_t name = str(step, "name");
-    if (is(name, "select")) {
+    if (is(name, "sort")) {
+      if (sorted) return true;
+      sorted = true;
+    } else if (is(name, "select")) {
       const Json *fields = aliases(at(get(step, "args"), 0));
       if (fields) for (size_t j = 0; j < fields->u.object_val.count; ++j)
         if (!get(fields->u.object_val.members[j].value, "fieldReferenceValue")) return true;
@@ -629,6 +633,10 @@ static Error trim(femu_slice_t op, Value a, const Value *set, Value *out) {
 }
 
 static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, bool *missing) {
+  if (env->sorting && !numeric(a) && (is(op, "abs") || is(op, "sqrt") || is(op, "negate"))) {
+    if (a.kind == FEMU_VAL_NULL) return FEMU_SVC_OK;
+    return femu_pipeline_wrong_number(env, op, a.kind);
+  }
   if (is(op, "not") && a.kind == FEMU_VAL_BOOL) *out = boolean(!a.u.bool_val);
   else if (is(op, "storage_size") && a.kind == FEMU_VAL_STRING) *out = integer((int64_t)a.u.slice_val.len + 1);
   else if (is(op, "namespace") && a.kind == FEMU_VAL_REFERENCE) *out = string_value(femu_slice_from_cstr(""));
@@ -784,6 +792,13 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
   } else if (absent || *missing) {
     *missing = !is(op, "map_get");
   } else if (is(op, "add") || is(op, "subtract") || is(op, "multiply") || is(op, "divide") || is(op, "mod")) {
+    if (env->sorting && a.kind != FEMU_VAL_NULL && b.kind != FEMU_VAL_NULL) {
+      if (!numeric(a) || !numeric(b)) return femu_pipeline_wrong_number(env, op, numeric(a) ? b.kind : a.kind);
+      if (a.kind == FEMU_VAL_INT64 && b.kind == FEMU_VAL_INT64 && !b.u.int64_val) {
+        if (is(op, "divide")) return invalid(env, "divide(...) requires a non-zero right operand");
+        if (is(op, "mod")) return invalid(env, "mod(...) requires a non-zero divisor");
+      }
+    }
     if (numeric(a) && numeric(b)) TRY(arithmetic(op, a, b, out));
   } else if ((is(op, "map_get") || is(op, "get_field")) && a.kind == FEMU_VAL_MAP && b.kind == FEMU_VAL_STRING) {
     *missing = true;
@@ -931,6 +946,8 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     Env inner = *env;
     const char *caught = NULL;
     inner.detail = &caught;
+    femu_slice_t ignored = {0};
+    if (env->sorting) inner.wrong_number = &ignored;
     Error rc = eval(&inner, row, at(args, 0), depth + 1, &a, &absent);
     if (rc != FEMU_SVC_OK && rc != INVALID) return rc;
     if (n == 1) *out = boolean(rc == INVALID);
@@ -1247,7 +1264,12 @@ static Error project(const Env *env, const Row *row, const Json *fields, bool gr
     const femu_json_member_t *item = &fields->u.object_val.members[j];
     Value v;
     bool absent;
-    TRY(eval(env, row, item->value, 0, &v, &absent));
+    Error rc = eval(env, row, item->value, 0, &v, &absent);
+    if (rc == UNSUPPORTED && env->detail && !*env->detail && get(item->value, "functionValue")) {
+      femu_slice_t op = str(get(item->value, "functionValue"), "name");
+      return femu_pipeline_unknown_function(env, op);
+    }
+    if (rc != FEMU_SVC_OK) return rc;
     TRY(env->assign(map, item->key, absent && !group ? NULL : &v, env->arena));
   }
   return FEMU_SVC_OK;
@@ -1684,11 +1706,33 @@ static bool language_tag(femu_slice_t tag) {
   return true;
 }
 
+int femu_pipeline_name_cmp(femu_slice_t a, femu_slice_t b) {
+  size_t n = a.len < b.len ? a.len : b.len;
+  for (size_t i = 0; i < n; ++i) {
+    if (a.ptr[i] == b.ptr[i]) continue;
+    if (a.ptr[i] == '/') return -1;
+    if (b.ptr[i] == '/') return 1;
+    return a.ptr[i] < b.ptr[i] ? -1 : 1;
+  }
+  return a.len < b.len ? -1 : a.len > b.len;
+}
+
+Error femu_pipeline_sort_value(const Env *env, const Row *row, const Json *expr, Value *out) {
+  bool missing;
+  Env sort = *env;
+  sort.sorting = true;
+  Error err = eval(&sort, row, expr, 0, out, &missing);
+  if (err == INVALID && env->strict)
+    return unobserved(env, "sort: a refusal inside this stage's expression; this behavior is not observed locally");
+  if (err == FEMU_SVC_OK && missing) *out = (Value){.kind = FEMU_VAL_NULL};
+  return err;
+}
+
 static int newest_first(const void *a, const void *b) {
   const Row *x = a, *y = b;
   if (x->create_time.seconds != y->create_time.seconds) return x->create_time.seconds > y->create_time.seconds ? -1 : 1;
   if (x->create_time.nanos != y->create_time.nanos) return x->create_time.nanos > y->create_time.nanos ? -1 : 1;
-  return femu_slice_cmp(x->name, y->name);
+  return femu_pipeline_name_cmp(x->name, y->name);
 }
 
 static int recent_cmp(const void *a, const void *b) {
@@ -1977,7 +2021,7 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       else if (cut) { *rows += cut; *n -= cut; }
     } else if (is(op, "sort")) {
       if (!length(args)) return INVALID;
-      TRY(env->sort(*rows, *n, args, env->arena));
+      TRY(env->sort(env, *rows, *n, args));
     } else if (is(op, "aggregate") || is(op, "distinct")) {
       bool aggregate = is(op, "aggregate");
       if (length(args) != (aggregate ? 2U : 1U) || !aliases(arg)) return INVALID;
