@@ -8,6 +8,17 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.80.3] - 2026-12-16
+
+### Fixed
+
+- Firestore REST / ProtoJSON: non-`nullValue` `null` members on `Value` objects (for example `{"stringValue":"x","integerValue":null}` and standalone `{"stringValue":null}`) are now treated as omitted/unset across writes, queries, nested maps/arrays, and field transforms while continuing to reject unknown field names and preserving strict Base64 validation even with omitted `null` siblings.
+- Firestore Enterprise Pipeline (`search`): invalid values for known `search` options (`query`, `offset`, `limit`, `retrieval_depth`, `sort`, `add_fields`, `select`, `language_code`, `query_enhancement`) now report the expected type or range instead of `no such option`.
+- Firestore Enterprise text search: lexical search weights now use platform-independent correctly rounded arithmetic, and keyword delimiter handling matches the updated tokenizer contract.
+- Security Rules: interpolated path segments containing `/` or empty strings now remain a single segment and read as missing documents (`exists() == false`, `!exists() == true`) instead of splitting on `/` to read nested documents, matching production observations (2026-12-16).
+- Identity Toolkit (`accounts:update`): `customAttributes` parsing and diagnostics now strip a single leading UTF-8 BOM (after the 1,000-byte size check) and match production Gson bare-word diagnostics.
+- Capabilities manifest: updated the `FN-SCH-1` time zone description from `chrono-tz` to `jiff/IANA tzdb`.
+
 ## [0.80.2] - 2026-12-16
 
 ### Fixed
@@ -1949,7 +1960,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.2...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.3...HEAD
+[0.80.3]: https://github.com/fireemu/fireemu/compare/v0.80.2...v0.80.3
 [0.80.2]: https://github.com/fireemu/fireemu/compare/v0.80.1...v0.80.2
 [0.80.1]: https://github.com/fireemu/fireemu/compare/v0.80.0...v0.80.1
 [0.80.0]: https://github.com/fireemu/fireemu/compare/v0.79.4...v0.80.0

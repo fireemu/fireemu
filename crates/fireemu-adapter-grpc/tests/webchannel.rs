@@ -2915,10 +2915,11 @@ async fn waiting_webchannel_writes_preserve_deadlines_and_reset_guards() {
 }
 
 /// Under production's `TokenSemantics::Firestore` contract (recorded in `AUTH-FS-CROSS`),
-/// revoking a user's Auth session does not terminate an already-open WebChannel listener while
+/// revoking a user's Auth session does not terminate an already-open `WebChannel` listener while
 /// its ID token remains unexpired—in either streaming (`CI=0`) or forced-long-polling (`CI=1`)
 /// mode.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn revoking_a_session_keeps_an_open_webchannel_listener_alive_in_both_modes() {
     let rules_source = "rules_version = '2';\nservice cloud.firestore { match /databases/{d}/documents { match /private/{uid} { allow read, write: if request.auth != null && request.auth.uid == uid; } match /other/{id} { allow read, write: if true; } } }";
     for long_polling in [false, true] {

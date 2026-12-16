@@ -2496,6 +2496,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn value_from_json_treats_non_nullvalue_null_members_as_omitted() {
         use pb::value::ValueType as V;
 
