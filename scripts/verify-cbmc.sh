@@ -76,9 +76,11 @@ fi
 . scripts/verify-lib.sh
 
 femu_verify_init cbmc build/cbmc-cache "$@"
-# A run directory whose process is gone does not count as another active verifier.
-echo $$ >"$FEMU_SCRATCH/pid"
 cache_helper=scripts/cbmc-cache-seed.py
+# Every proof started below inherits descriptor 9. A run directory counts as another active verifier until all the
+# processes that hold it are gone.
+exec 9>"$FEMU_SCRATCH/owner"
+python3 "$cache_helper" hold 9 || echo "[cbmc] could not lock the run directory" >&2
 cbmc_run=${FEMU_SCRATCH##*/}
 CBMC_ATTEMPT=""
 CBMC_STATE=1

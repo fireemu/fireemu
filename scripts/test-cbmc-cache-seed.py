@@ -195,27 +195,54 @@ cat "$1/001.rc" "$1/002.rc"
 
 def check_abandoned(root):
     """A crash leaves a run directory behind. It must not void every later run, but a live or unknown owner counts."""
-    directory = cache(root)
+    source_tree, target_tree = root / "source", root / "target"
+    directory, target = cache(source_tree), cache(target_tree)
     proofs = {f"proof_by_cbmc@{'a' * 64}.ok": SUCCESS, f"proof_by_tmc@{'b' * 64}.ok": b"PASS proof_by_tmc (bounded, unwind=8)\n",
               f"proof_again@{'c' * 64}.ok": b"HIT proof_again (bounded, unwind=26)\n", f"main@{'d' * 64}.ok": b"PASS main (bounded, unwind=5)\n"}
-    for name, text in proofs.items():
+    refused = {f"proof_failed@{'e' * 64}.ok": b"FAIL proof_failed (bounded, unwind=8)\n",
+               f"proof_other@{'f' * 64}.ok": b"PASS proof_by_tmc (bounded, unwind=8)\n",
+               f"proof_main@{'0' * 64}.ok": b"HIT main (bounded, unwind=5)\n"}
+    for name, text in (proofs | refused).items():
         (directory / name).write_bytes(text)
-    (directory / f"proof_failed@{'e' * 64}.ok").write_bytes(b"FAIL proof_failed (bounded, unwind=8)\n")
-    gone = subprocess.Popen(["true"])
-    gone.wait()
     left = directory / "run.left"
     left.mkdir()
-    for owner, active in ((str(gone.pid), False), (str(os.getpid()), True), ("", True), ("0", True), ("-1", True), (None, True)):
-        if owner is None:
-            (left / "pid").unlink()
-        else:
-            (left / "pid").write_text(owner + "\n")
-        state = action(root, "begin", "run.mine").stdout.split()
-        result = action(root, "record", "env-a", state[0], "run.mine")
-        assert result.returncode == int(active), (owner, result)
+    owner = left / "owner"
+
+    def check(active):
+        state = action(source_tree, "begin", "run.mine").stdout.split()
+        if active:
+            assert state[1] == "1", state
+        assert action(source_tree, "record", "env-a", state[0], "run.mine").returncode == int(active)
         if not active:
             assert set(json.loads((directory / "seed-manifest.json").read_text())["stamps"]) == set(proofs)
-            assert action(root, "begin", "run.mine").stdout.split()[1] == "0"
+            assert action(source_tree, "begin", "run.mine").stdout.split()[1] == "0"
+            again = action(source_tree, "begin", "run.mine").stdout.split()
+            assert again[1] == "2"
+            assert set((directory / "seed-recorded").read_text().split()) == set(proofs)
+            assert action(source_tree, "record", "env-a", again[0], "run.mine").returncode == 0
+        seeded = action(target_tree, "seed", "env-a", source_tree)
+        assert seeded.returncode == int(active), seeded
+
+    check(True)
+    owner.write_text("")
+    check(True)
+    # The verifier is killed while one of its proofs still runs.
+    script = 'exec 9>"$1"; python3 "$2" hold 9; sleep 60 & echo $!; kill -9 $$'
+    process = subprocess.Popen(["sh", "-c", script, "sh", str(owner), str(HELPER)], stdout=subprocess.PIPE, text=True)
+    proof = int(process.stdout.readline())
+    try:
+        assert process.wait(timeout=10) == -9
+        assert owner.read_text() == "held\n"
+        check(True)
+        assert not list(target.glob("*.ok"))
+    finally:
+        os.kill(proof, 15)
+    process.stdout.read()  # ends when the proof has closed its output
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and subprocess.run(["ps", "-p", str(proof)], capture_output=True).returncode == 0:
+        time.sleep(0.01)
+    check(False)
+    assert {path.name for path in target.glob("*.ok")} == set(proofs)
 
 
 def check_registry(root):
@@ -303,6 +330,38 @@ echo '** 0 of 1 failed (1 iterations)'
     with (root / "z3").open("a") as output:
         output.write("# changed solver with the same version\n")
     check(["proof_smt"])
+
+    # tmc decides both proofs here. While one runs, its run directory must count as active.
+    state = root / "state"
+    tmc = root / "tmc"
+    tmc.write_text(f"""#!/bin/sh
+if [ "$1" = --version ]; then echo fixture; exit 0; fi
+for proof; do :; done
+echo "$proof" >> invocations
+"{sys.executable}" scripts/cbmc-cache-seed.py begin run.other >> state
+echo "PASS $proof (bounded, unwind=8)"
+""")
+    tmc.chmod(0o755)
+    env.update(FEMU_MODEL_CHECKER="auto", TMC_EXE=str(tmc))
+
+    def check_tmc(expected, states=None):
+        log.write_text("")
+        state.write_text("")
+        result = subprocess.run(["sh", "scripts/verify-cbmc.sh"], cwd=root, env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result
+        assert [line for line in log.read_text().splitlines() if line == "proof_sat"] == expected, log.read_text()
+        assert [line.split()[1] for line in state.read_text().splitlines()] == ["1"] * (len(expected) if states is None else states), state.read_text()
+
+    check_tmc(["proof_sat"])
+    intrusion = next(line for line in tmc.read_text().splitlines(True) if "begin run.other" in line)
+    tmc.write_text(tmc.read_text().replace(intrusion, "cat build/cbmc-cache/run.*/owner >> owners\n"))
+    check_tmc(["proof_sat"], states=0)
+    assert set((root / "owners").read_text().split()) == {"held"}
+    check_tmc([])
+    # A changed checker of the same version proves everything again.
+    with tmc.open("a") as output:
+        output.write("# changed\n")
+    check_tmc(["proof_sat"], states=0)
 
 
 def main():
