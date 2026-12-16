@@ -83,14 +83,28 @@ static const Json *aliases(const Json *arg) {
   return !fields ? &empty : fields->kind == FEMU_JSON_OBJECT ? fields : NULL;
 }
 
+static bool document_name(femu_slice_t path) {
+  return is(path, "__name__") || is(path, "`__name__`");
+}
+
 bool femu_pipeline_extended(const Json *stages) {
+  bool sorted = false, selected = false, removed = false;
   for (size_t i = 1; i < length(stages); ++i) {
     const Json *step = at(stages, i);
     femu_slice_t name = str(step, "name");
-    if (is(name, "select")) {
+    if (is(name, "sort")) {
+      if (sorted) return true;
+      sorted = true;
+    } else if (is(name, "remove_fields")) {
+      if (selected) return true;
+      removed = true;
+    } else if (is(name, "select")) {
+      if (removed || selected) return true;
+      selected = true;
       const Json *fields = aliases(at(get(step, "args"), 0));
       if (fields) for (size_t j = 0; j < fields->u.object_val.count; ++j)
-        if (!get(fields->u.object_val.members[j].value, "fieldReferenceValue")) return true;
+        if (document_name(fields->u.object_val.members[j].key) || document_name(str(fields->u.object_val.members[j].value, "fieldReferenceValue")) ||
+            !get(fields->u.object_val.members[j].value, "fieldReferenceValue")) return true;
     } else if (is(name, "where") || is(name, "add_fields") || is(name, "aggregate") ||
                is(name, "distinct") || is(name, "unnest") || is(name, "replace_with") ||
                is(name, "sample") || is(name, "union") || is(name, "find_nearest") || is(name, "search")) return true;
@@ -104,10 +118,15 @@ static Value boolean(bool b) { return (Value){.kind = FEMU_VAL_BOOL, .u.bool_val
 static bool numeric(Value v) { return v.kind == FEMU_VAL_INT64 || v.kind == FEMU_VAL_DOUBLE; }
 static double number(Value v) { return v.kind == FEMU_VAL_INT64 ? (double)v.u.int64_val : v.u.double_val; }
 
-static Error key(const Env *env, const Value *v, femu_slice_t *out) {
-  femu_codec_err_t rc = femu_encode_order_key(v, env->arena, out);
+/* Stages can nest a stored value deeper than a document may. */
+Error femu_pipeline_value_key(const Env *env, const Value *v, femu_slice_t *out) {
+  femu_codec_err_t rc = femu_pipeline_order_key(v, env->arena, out);
+  if (rc == FEMU_CODEC_ERR_KEY_TOO_LARGE) return unobserved(env, FEMU_PIPELINE_TOO_LARGE);
+  if (rc == FEMU_CODEC_ERR_NESTING_DEPTH) return unobserved(env, "comparing a value nested this deeply is unsupported locally");
   return rc == FEMU_CODEC_OK ? FEMU_SVC_OK : rc == FEMU_CODEC_ERR_OOM ? OOM : INVALID;
 }
+
+static Error key(const Env *env, const Value *v, femu_slice_t *out) { return femu_pipeline_value_key(env, v, out); }
 
 static Error compare(const Env *env, const Value *a, const Value *b, int *order) {
   femu_slice_t x, y;
@@ -629,6 +648,10 @@ static Error trim(femu_slice_t op, Value a, const Value *set, Value *out) {
 }
 
 static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, bool *missing) {
+  if (env->sorting && !numeric(a) && (is(op, "abs") || is(op, "sqrt") || is(op, "negate"))) {
+    if (a.kind == FEMU_VAL_NULL) return FEMU_SVC_OK;
+    return femu_pipeline_wrong_number(env, op, a.kind);
+  }
   if (is(op, "not") && a.kind == FEMU_VAL_BOOL) *out = boolean(!a.u.bool_val);
   else if (is(op, "storage_size") && a.kind == FEMU_VAL_STRING) *out = integer((int64_t)a.u.slice_val.len + 1);
   else if (is(op, "namespace") && a.kind == FEMU_VAL_REFERENCE) *out = string_value(femu_slice_from_cstr(""));
@@ -784,6 +807,13 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
   } else if (absent || *missing) {
     *missing = !is(op, "map_get");
   } else if (is(op, "add") || is(op, "subtract") || is(op, "multiply") || is(op, "divide") || is(op, "mod")) {
+    if (env->sorting && a.kind != FEMU_VAL_NULL && b.kind != FEMU_VAL_NULL) {
+      if (!numeric(a) || !numeric(b)) return femu_pipeline_wrong_number(env, op, numeric(a) ? b.kind : a.kind);
+      if (a.kind == FEMU_VAL_INT64 && b.kind == FEMU_VAL_INT64 && !b.u.int64_val) {
+        if (is(op, "divide")) return invalid(env, "divide(...) requires a non-zero right operand");
+        if (is(op, "mod")) return invalid(env, "mod(...) requires a non-zero divisor");
+      }
+    }
     if (numeric(a) && numeric(b)) TRY(arithmetic(op, a, b, out));
   } else if ((is(op, "map_get") || is(op, "get_field")) && a.kind == FEMU_VAL_MAP && b.kind == FEMU_VAL_STRING) {
     *missing = true;
@@ -870,7 +900,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   }
   femu_slice_t path = str(expr, "fieldReferenceValue");
   if (path.len) {
-    if (is(path, "__name__") && row->name.len) {
+    if ((is(path, "__name__") || is(path, "`__name__`")) && row->name.len) {
       *out = (Value){.kind = FEMU_VAL_REFERENCE, .u.slice_val = row->name};
       return FEMU_SVC_OK;
     }
@@ -888,7 +918,6 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   const Json *args = get(fn, "args");
   femu_slice_t op = str(fn, "name");
   size_t n = length(args);
-  if (has_options(fn)) return UNSUPPORTED;
   if (is(op, "score")) return invalid(env, "The 'score' function can only be used in the search(...) stage.");
   if (!n && is(op, "current_timestamp")) {
     *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = env->now};
@@ -931,6 +960,8 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     Env inner = *env;
     const char *caught = NULL;
     inner.detail = &caught;
+    femu_slice_t ignored = {0};
+    if (env->sorting) inner.wrong_number = &ignored;
     Error rc = eval(&inner, row, at(args, 0), depth + 1, &a, &absent);
     if (rc != FEMU_SVC_OK && rc != INVALID) return rc;
     if (n == 1) *out = boolean(rc == INVALID);
@@ -1241,14 +1272,26 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   return FEMU_SVC_OK;
 }
 
-static Error project(const Env *env, const Row *row, const Json *fields, bool group, Value *map) {
+static bool identity_name(const femu_json_member_t *item) {
+  return document_name(item->key) && document_name(str(item->value, "fieldReferenceValue"));
+}
+
+static Error project(const Env *env, const Row *row, const Json *fields, bool group, bool select, Value *map) {
   if (!fields || fields->u.object_val.count > 64) return INVALID;
   for (size_t j = 0; j < fields->u.object_val.count; ++j) {
     const femu_json_member_t *item = &fields->u.object_val.members[j];
+    /* A selected or added document name stays the name of the row. */
+    if (!group && identity_name(item)) continue;
     Value v;
     bool absent;
-    TRY(eval(env, row, item->value, 0, &v, &absent));
-    TRY(env->assign(map, item->key, absent && !group ? NULL : &v, env->arena));
+    Error rc = eval(env, row, item->value, 0, &v, &absent);
+    if (rc == UNSUPPORTED && env->detail && !*env->detail && get(item->value, "functionValue")) {
+      femu_slice_t op = str(get(item->value, "functionValue"), "name");
+      return femu_pipeline_unknown_function(env, op);
+    }
+    if (rc != FEMU_SVC_OK) return rc;
+    if (absent && select) TRY(femu_pipeline_select_missing(map, item->key, env->arena));
+    else TRY(env->assign(map, item->key, absent && !group ? NULL : &v, env->arena));
   }
   return FEMU_SVC_OK;
 }
@@ -1357,7 +1400,7 @@ static Error group_rows(const Env *env, const Json *fields, const Json *acc, Row
   }
   for (size_t i = 0; i < *n; ++i) {
     Value map = {.kind = FEMU_VAL_MAP};
-    TRY(project(env, &(*rows)[i], fields, true, &map));
+    TRY(project(env, &(*rows)[i], fields, true, false, &map));
     femu_slice_t k;
     TRY(key(env, &map, &k));
     size_t bucket = femu_crc32_ieee(k) % cap;
@@ -1684,11 +1727,33 @@ static bool language_tag(femu_slice_t tag) {
   return true;
 }
 
+int femu_pipeline_name_cmp(femu_slice_t a, femu_slice_t b) {
+  size_t n = a.len < b.len ? a.len : b.len;
+  for (size_t i = 0; i < n; ++i) {
+    if (a.ptr[i] == b.ptr[i]) continue;
+    if (a.ptr[i] == '/') return -1;
+    if (b.ptr[i] == '/') return 1;
+    return a.ptr[i] < b.ptr[i] ? -1 : 1;
+  }
+  return a.len < b.len ? -1 : a.len > b.len;
+}
+
+Error femu_pipeline_sort_value(const Env *env, const Row *row, const Json *expr, Value *out) {
+  bool missing;
+  Env sort = *env;
+  sort.sorting = true;
+  Error err = eval(&sort, row, expr, 0, out, &missing);
+  if (err == INVALID && env->strict)
+    return unobserved(env, "sort: a refusal inside this stage's expression; this behavior is not observed locally");
+  if (err == FEMU_SVC_OK && missing) *out = (Value){.kind = FEMU_VAL_NULL};
+  return err;
+}
+
 static int newest_first(const void *a, const void *b) {
   const Row *x = a, *y = b;
   if (x->create_time.seconds != y->create_time.seconds) return x->create_time.seconds > y->create_time.seconds ? -1 : 1;
   if (x->create_time.nanos != y->create_time.nanos) return x->create_time.nanos > y->create_time.nanos ? -1 : 1;
-  return femu_slice_cmp(x->name, y->name);
+  return femu_pipeline_name_cmp(x->name, y->name);
 }
 
 static int recent_cmp(const void *a, const void *b) {
@@ -1930,27 +1995,24 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
   return FEMU_SVC_OK;
 }
 
-static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, bool *derived, unsigned depth);
+static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth);
 
-static Error append_branch(const Env *env, const Json *stages, Row **rows, size_t *n, bool *derived, unsigned depth) {
+static Error append_branch(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth) {
   const Json *source = at(stages, 0), *args = get(source, "args");
   femu_slice_t ref = str(at(args, 0), "referenceValue");
-  if (depth >= 8 || !is(str(source, "name"), "collection") || length(args) != 1 || get(source, "options"))
+  if (depth >= FEMU_PIPELINE_UNION_DEPTH || !is(str(source, "name"), "collection") || length(args) != 1)
     return UNSUPPORTED;
   if (ref.len < 2 || ref.ptr[0] != '/' || memchr(ref.ptr + 1, '/', ref.len - 1)) return INVALID;
   Row *other = NULL;
   size_t count = 0;
-  bool projected = false;
   TRY(env->scan(env->source, femu_slice_from_bytes(ref.ptr + 1, ref.len - 1), &other, &count));
-  TRY(transform(env, stages, &other, &count, &projected, depth + 1));
+  TRY(transform(env, stages, &other, &count, depth + 1));
   if (!count) return FEMU_SVC_OK;
   if (!*n) {
     *rows = other;
     *n = count;
-    *derived = projected;
     return FEMU_SVC_OK;
   }
-  if (*derived != projected) return UNSUPPORTED;
   if (!femu_pipeline_rows_fit(*n, count, SIZE_MAX / sizeof(Row))) return OOM;
   Row *both = femu_arena_calloc(env->arena, *n + count, sizeof(*both));
   if (!both) return OOM;
@@ -1961,7 +2023,13 @@ static Error append_branch(const Env *env, const Json *stages, Row **rows, size_
   return FEMU_SVC_OK;
 }
 
-static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, bool *derived, unsigned depth) {
+static bool has_key(const Value *map, femu_slice_t key_name) {
+  for (size_t i = 0; i < map->u.map_val.count; ++i)
+    if (femu_slice_eq(map->u.map_val.entries[i].key, key_name)) return true;
+  return false;
+}
+
+static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth) {
   uint64_t seed = 0;
   bool started = false;
   size_t prefix = 1;
@@ -1979,16 +2047,14 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       if (is(op, "limit")) *n = cut;
       else if (cut) { *rows += cut; *n -= cut; }
     } else if (is(op, "sort")) {
-      if (!length(args)) return INVALID;
-      TRY(env->sort(*rows, *n, args, env->arena));
+      TRY(env->sort(env, *rows, *n, args));
     } else if (is(op, "aggregate") || is(op, "distinct")) {
       bool aggregate = is(op, "aggregate");
       if (length(args) != (aggregate ? 2U : 1U) || !aliases(arg)) return INVALID;
       TRY(group_rows(env, aliases(at(args, aggregate ? 1 : 0)), aggregate ? aliases(arg) : NULL, rows, n));
-      *derived = true;
     } else if (is(op, "union")) {
       if (length(args) != 1) return INVALID;
-      TRY(append_branch(env, get(get(arg, "pipelineValue"), "stages"), rows, n, derived, depth));
+      TRY(append_branch(env, get(get(arg, "pipelineValue"), "stages"), rows, n, depth));
     } else if (is(op, "sample")) {
       TRY(sample(env, args, *rows, n, s - prefix, &seed, &started));
     } else if (is(op, "find_nearest")) {
@@ -2016,7 +2082,8 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       for (size_t k = 0; k < length(args); ++k) {
         femu_slice_t path = str(at(args, k), "fieldReferenceValue");
         if (!path.len) return INVALID;
-        for (size_t i = 0; i < *n; ++i) if (!env->remove(&(*rows)[i], path, env->arena)) return INVALID;
+        for (size_t i = 0; i < *n; ++i) if (!env->remove(&(*rows)[i], path, env->arena))
+          return env->arena->allocation_failed ? FEMU_SVC_ERR_OOM : INVALID;
       }
     } else if (is(op, "select") || is(op, "add_fields")) {
       bool select = is(op, "select");
@@ -2025,11 +2092,15 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       for (size_t i = 0; i < *n; ++i) {
         Row *r = &(*rows)[i];
         Value map = select ? (Value){.kind = FEMU_VAL_MAP} : r->fields_map;
-        TRY(project(env, r, fields, false, &map));
-        if (select) *r = (Row){0};
+        TRY(project(env, r, fields, false, select, &map));
+        if (select) {
+          femu_slice_t name = {0};
+          for (size_t j = 0; j < fields->u.object_val.count; ++j)
+            if (identity_name(&fields->u.object_val.members[j])) name = r->name;
+          *r = (Row){.name = name, .omit_timestamps = true};
+        }
         r->fields_map = map;
       }
-      if (select) *derived = true;
     } else if (is(op, "where")) {
       if (length(args) != 1) return INVALID;
       size_t kept = 0;
@@ -2054,19 +2125,20 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
         if (full) *row = (Row){.fields_map = map};
         else for (size_t j = 0; j < map.u.map_val.count; ++j) {
           const femu_map_entry_t *entry = &map.u.map_val.entries[j];
-          if (keep && env->lookup(&row->fields_map, entry->key)) continue;
-          TRY(env->assign(&row->fields_map, entry->key, entry->value, env->arena));
+          if (keep && has_key(&row->fields_map, entry->key)) continue;
+          if (!femu_pipeline_set_key(&row->fields_map, entry->key, entry->value, env->arena)) return OOM;
         }
       }
-      if (full) *derived = true;
     } else return UNSUPPORTED;
   }
   return FEMU_SVC_OK;
 }
 
-Error femu_pipeline_transform(const Env *env, const Json *stages, Row **rows, size_t *count, bool *derived) {
-  uint64_t state = (env->daemon_seed ^ UINT64_C(0x0045585052524e47)) +
-                   *env->expression_rng * UINT64_C(0x9e3779b97f4a7c15);
-  *env->expression_rng = splitmix(&state);
-  return transform(env, stages, rows, count, derived, 0);
+uint64_t femu_pipeline_expression_seed(uint64_t seed, uint64_t request) {
+  uint64_t state = (seed ^ UINT64_C(0x0045585052524e47)) + request * UINT64_C(0x9e3779b97f4a7c15);
+  return splitmix(&state);
+}
+
+Error femu_pipeline_transform(const Env *env, const Json *stages, Row **rows, size_t *count) {
+  return transform(env, stages, rows, count, 0);
 }

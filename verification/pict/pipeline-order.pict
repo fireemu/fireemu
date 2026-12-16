@@ -1,0 +1,4 @@
+Prefix: plain, where, limit, select, union
+Style: camel, snake
+Profile: strict, emulator
+Position: first, second

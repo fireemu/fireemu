@@ -1,0 +1,6 @@
+Profile	Source	Tail
+emulator	full	remove
+strict	empty	plain
+emulator	empty	remove
+strict	full	remove
+emulator	full	plain
