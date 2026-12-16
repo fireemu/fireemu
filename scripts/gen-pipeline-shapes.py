@@ -7,7 +7,8 @@ from pathlib import Path
 import re
 
 TABLE = Path(__file__).resolve().parents[1] / "native/services/femu_pipeline_shapes.inc"
-REFUSALS = ("Stage 'sort(", "Expected ordering[", "Order ", "Expected Order.direction ",
+REFUSALS = ("The 'score' function", "Invalid property path ", "The field reference '",
+            "The request is invalid because the 'select(...)' stage", "Stage 'sort(", "Expected ordering[", "Order ", "Expected Order.direction ",
             "Unsupported direction ", "The function '", "Stage 'aggregate(", "Stage 'distinct(", "Expected accumulators ", "Expected groups ",
             "Expected limit ", "Expected fields to be ", "Field __type__ ", "Vector ",
             "Value type is not supported: ", "field name '", "The 'select(...)' stage requires")
@@ -45,19 +46,54 @@ def value(arg):
 def functions(reference):
     """Resolve the reference's registry entries, including named module constants."""
     source = reference / "crates/fireemu-core-firestore/src/pipeline_exec"
-    table = source.with_suffix(".rs").read_text().split("const FUNCTIONS: &[Function] = &[", 1)[1].split("\n];", 1)[0]
+    core = source.with_suffix(".rs").read_text()
+    table = core.split("const FUNCTIONS: &[Function] = &[", 1)[1].split("\n];", 1)[0]
     modules = {name: (source / f"{name}.rs").read_text() for name in ("logic", "scalar")}
     names = {}
-    for entry in re.split(r"(?m)^    (?=[a-zA-Z])", table)[1:]:
-        constant = re.match(r"(logic|scalar)::(\w+),", entry)
+    # A registry item ends with a comma at the outer indentation level. Reject
+    # unknown syntax, including entries that do not start with an identifier.
+    entries = re.split(r"(?m)^    (?=[^\s)}])", table)
+    if entries[0].strip():
+        raise ValueError(entries[0])
+    for entry in entries[1:]:
+        entry = entry.strip()
+        if not entry.endswith(","):
+            raise ValueError(entry)
+        constant = re.fullmatch(r"(logic|scalar)::(\w+),", entry)
+        module_source = core
         if constant:
             module, key = constant.groups()
-            entry = modules[module].split(f"const {key}: Function =", 1)[1].split(";", 1)[0]
+            module_source = modules[module]
+            entry = module_source.split(f"const {key}: Function =", 1)[1].split(";", 1)[0]
         name = re.search(r'"([a-z_0-9]+)"', entry)
         if not name or name[1] in names:
             raise ValueError(f"Unexpected registry entry: {entry}")
-        single = re.search(r'Arity::(Exact|AtLeast)\((\d+)\),\s*(?:(?:true|false),\s*)?"([^"]+)"', entry)
-        names[name[1]] = (int(single[2]), single[1] == "AtLeast", single[3]) if single else (0, False, "")
+        entry = entry.strip()
+        helper = re.match(r'(comparison|document_function)\(\s*"\w+",\s*"([^"]+)"', entry)
+        if helper:
+            body = core.split("const fn " + helper[1] + "(", 1)[1].split("\n}", 1)[0]
+            count = int(re.search(r'arity: Arity::Exact\((\d+)\)', body)[1])
+            names[name[1]] = (count, count, helper[2], "")
+            continue
+        if not re.match(r'(?:Function \{|(?:array_access_function|map_family_function|function)\()', entry):
+            raise ValueError(entry)
+        arity = re.search(r'Arity::(Exact|Between|AtLeast|Any|Pairs)(?:\((\d+)(?:, (\d+))?\))?,\s*'
+                          r'(?:(?:returns_boolean: )?(?:true|false),\s*)?(?:signature: )?("[^"]*"|\w+),', entry)
+        if not arity:
+            raise ValueError(entry)
+        kind, low, high, signature = arity.groups()
+        if not signature.startswith('"'):
+            signature = re.search(r'const ' + signature + r': &str =\s*("[^"]+");', module_source)[1]
+        signature = json.loads(signature)
+        minimum = int(low) if kind not in ("Any", "Pairs") else 0
+        maximum = int(high) if kind == "Between" else minimum if kind == "Exact" else None
+        options = ""
+        for text, start, end in re.findall(r'\(\s*"([^"]+)",\s*(\d+),\s*(\d+|usize::MAX),?\s*\)', entry):
+            stop = "+∞)" if end == "usize::MAX" else end + "]"
+            options += f"\n- {text} with [{start}..{stop} argument(s)."
+        if not signature and not options and name[1] not in ("array", "map", "array_reverse", "array_transform"):
+            raise ValueError(entry)
+        names[name[1]] = (minimum, maximum, signature, options)
     if not {"add", "equal", "and"} <= names.keys():
         raise ValueError("Incomplete pipeline function registry")
     return sorted(names.items())
@@ -99,11 +135,40 @@ def generate(reference):
                 rows.add((message, tuple(token for stage in stages for token in call(stage))))
     if not rows or not direct:
         raise ValueError("Missing pipeline evidence")
+    registry = dict(functions(reference))
+    for message, tokens in rows:
+        refusal = re.match(r"The function '(.+)' (?:takes |does not accept )", message)
+        if not refusal:
+            continue
+        name = re.match(r"\w+", refusal[1])[0]
+        # Accumulators and production-only functions have their own signatures.
+        context_only = {"bit_not", "bit_left_shift", "bit_right_shift", "document_matches", "matches", "geo_distance"}
+        if name in context_only or ("aggregate" in tokens and name in {"count", "count_distinct", "minimum", "sum"}):
+            intervals = re.findall(r"\[(\d+)\.\.(\d+|\+∞)", message)
+            if not intervals:
+                raise ValueError(message)
+            count = int(re.search(r"(?:but |does not accept )(\d+)", message)[1])
+            if any(int(a) <= count and (b == "+∞" or count <= int(b)) for a, b in intervals):
+                raise ValueError(message)
+            continue
+        if name not in registry:
+            raise ValueError(f"Missing declaration for {name}")
+        low, high, signature, options = registry[name]
+        count = int(re.search(r"(?:but |does not accept )(\d+)", message)[1])
+        if options:
+            expected = f"The function '{name}' does not accept {count} argument(s). Valid options are:{options}"
+        else:
+            interval = f"[{low}..{high}]" if high is not None else f"[{low}..+∞)"
+            verb = "was" if count == 1 else "were"
+            expected = f"The function '{signature}' takes {interval} argument(s), but {count} {verb} provided."
+        if expected != message or (low <= count and (high is None or count <= high)):
+            raise ValueError(f"Registry mismatch: {message} vs {expected}")
     width = max(tokens.count("*") + sum(t.startswith("=") for t in tokens) for _, tokens in rows)
     lines = ["/* Generated by scripts/gen-pipeline-shapes.py. */",
-             "static const struct { const char *name; unsigned count; bool variadic; const char *signature; } fs_pipeline_functions[] = {",
-             *(f'  {{"{name}", {count}, {str(variadic).lower()}, {json.dumps(signature)}}},'
-               for name, (count, variadic, signature) in functions(reference)),
+             "typedef struct { const char *name; unsigned low, high; const char *signature, *options; } fs_function_spec_t;",
+             "static const fs_function_spec_t fs_pipeline_functions[] = {",
+             *(f'  {{"{name}", {low}, {high if high is not None else "UINT32_MAX"}, {json.dumps(signature)}, {json.dumps(options)}}},'
+               for name, (low, high, signature, options) in registry.items()),
              "};",
              f"enum {{ FS_SHAPE_MAX_FIELDS = {width} }};",
              "static const char *const fs_direct_infinities[] = {" + ", ".join(map(json.dumps, sorted(direct))) + "};",

@@ -59,6 +59,7 @@ static bool fs_shape_value(fs_shape_cursor_t *cursor, const femu_json_val_t *val
 
 static bool fs_shape_call(fs_shape_cursor_t *cursor, const femu_json_val_t *call) {
   const femu_json_val_t *name = fs_jget(call, "name"), *args = fs_jget(call, "args"), *options = fs_jget(call, "options");
+  if (call->kind != FEMU_JSON_OBJECT || call->u.object_val.count != 1U + !!args + !!options) return false;
   if (!name || name->kind != FEMU_JSON_STRING || !fs_shape_take(cursor, name->u.str_val)) return false;
   if (options && (options->kind != FEMU_JSON_OBJECT || options->u.object_val.count)) return false;
   if (args && args->kind != FEMU_JSON_ARRAY) return false;
@@ -67,19 +68,27 @@ static bool fs_shape_call(fs_shape_cursor_t *cursor, const femu_json_val_t *call
   return fs_shape_take(cursor, femu_slice_from_cstr(")"));
 }
 
-static bool fs_shape_recorded(const femu_json_val_t *root, const char *message, bool grpc) {
+/* A missing message requests the recorded diagnostic for an unknown function. */
+static const char *fs_shape_match(const femu_json_val_t *root, const char *message, bool grpc) {
+  if (!root) return NULL;
   const femu_json_val_t *structured = fs_pipeline_member(root, "structuredPipeline", "structured_pipeline");
   const femu_json_val_t *pipeline = fs_jget(structured, "pipeline"), *stages = fs_jget(pipeline, "stages");
   const femu_json_val_t *options = fs_jget(structured, "options");
   if (!stages || stages->kind != FEMU_JSON_ARRAY || pipeline->u.object_val.count != 1U ||
       (options && options->kind != FEMU_JSON_OBJECT) || !fs_pipeline_empty_options(structured, 1U) ||
-      root->u.object_val.count != (fs_jget(root, "database") ? 2U : 1U)) return false;
+      root->u.object_val.count != (fs_jget(root, "database") ? 2U : 1U)) return NULL;
   for (size_t i = 0; i < sizeof(fs_recorded_shapes)/sizeof(*fs_recorded_shapes); ++i) {
-    if (strcmp(message, fs_recorded_shapes[i].message)) continue;
+    const char *candidate = fs_recorded_shapes[i].message;
+    if (message ? strcmp(message, candidate) != 0 :
+        !strstr(candidate, "does not exist") && !strstr(candidate, "only be used in the search")) continue;
     fs_shape_cursor_t cursor = {fs_recorded_shapes[i].tokens, grpc};
     size_t j = 0;
     while (j < stages->u.array_val.count && fs_shape_call(&cursor, &stages->u.array_val.items[j])) ++j;
-    if (j == stages->u.array_val.count && !*cursor.next) return true;
+    if (j == stages->u.array_val.count && !*cursor.next) return candidate;
   }
-  return false;
+  return NULL;
+}
+
+static bool fs_shape_recorded(const femu_json_val_t *root, const char *message, bool grpc) {
+  return fs_shape_match(root, message, grpc) != NULL;
 }

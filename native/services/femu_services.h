@@ -100,6 +100,7 @@ struct femu_fs_doc {
   femu_value_t fields_map; /* `FEMU_VAL_MAP` */
   femu_timestamp_t create_time;
   femu_timestamp_t update_time;
+  bool omit_timestamps;
 };
 
 /* --- StructuredQuery AST (REST JSON & Protobuf shared representation) --- */

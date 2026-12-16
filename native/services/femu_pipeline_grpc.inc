@@ -12,11 +12,7 @@ static bool fs_pg_atom(svc_buf_t *out, const grpc_pb_field_t *value) {
     return n > 0 && (size_t)n < sizeof(number) && sbuf_put(out, number, (size_t)n);
   }
   if (value->number == 17U) {
-    if (femu_slice_eq(value->bytes, femu_slice_from_cstr("ascending")))
-      return sbuf_puts(out, "{\"stringValue\":\"ascending\"}");
-    if (femu_slice_eq(value->bytes, femu_slice_from_cstr("descending")))
-      return sbuf_puts(out, "{\"stringValue\":\"descending\"}");
-    return false;
+    return sbuf_puts(out, "{\"stringValue\":") && sbuf_put_json_str(out, value->bytes) && sbuf_put_byte(out, '}');
   }
   if (value->number == 19U && fs_pipeline_plain_path(value->bytes))
     return fs_pg_plain_field(out, value->bytes);
@@ -41,7 +37,7 @@ static bool fs_pg_map_entry(femu_slice_t pb, femu_slice_t *key, femu_slice_t *en
   return entry->ptr != NULL;
 }
 
-/* Keep the original field-only sort decoder strict about direction literals. */
+/* The shared order decoder validates direction strings. */
 static bool fs_pg_supported_value(const grpc_pb_field_t *field, unsigned depth, bool sort) {
   if (field->number == 2U) return field->wire_type == 0U;
   if (field->wire_type != 2U) return false;

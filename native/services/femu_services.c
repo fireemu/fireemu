@@ -2299,6 +2299,10 @@ static bool map_set_path(femu_value_t *map,
       /* Delete key if present */
       if (found_idx < 0) return true;
       size_t cnt = map->u.map_val.count;
+      if (fs_fail_allocation(12)) {
+        arena->allocation_failed = true;
+        return false;
+      }
       femu_map_entry_t *ents = (femu_map_entry_t *)femu_arena_alloc(arena, (cnt <= 1U ? 1U : cnt - 1U) * sizeof(femu_map_entry_t));
       if (ents == NULL) return false;
       size_t k = 0U;
@@ -5615,6 +5619,7 @@ static bool fs_field_path_scan(femu_slice_t fp, fs_fp_fault_t *fault, bool rest_
   if (rest_mask && !femu_fs_rest_mask_length_allowed(total)) {
     return fs_fp_fail(fault, (fs_fp_fault_t){FS_FP_TOO_LONG, segment, i, total});
   }
+  if (fault) fault->bytes = total;
   return true;
 }
 

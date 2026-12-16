@@ -145,6 +145,10 @@ static inline bool femu_checked_vector_key_bytes(uint64_t dim_count, uint64_t ma
 void femu_encode_f64_number_key(double d, uint8_t out10[10]);
 void femu_encode_i64_number_key(int64_t i, uint8_t out10[10]);
 
+/* One maximal alias can wrap an entire stored value. Measurement bounds emission too. */
+enum { FEMU_PIPELINE_KEY_DEPTH = 750 + FEMU_MAX_NESTING_DEPTH };
+femu_codec_err_t femu_pipeline_order_key(const femu_value_t *val, femu_arena_t *arena, femu_slice_t *out_key);
+
 /* Encode any Firestore `Value` (up to `FEMU_MAX_NESTING_DEPTH`) into an arena-allocated memcomparable key */
 femu_codec_err_t femu_encode_order_key(const femu_value_t *val,
                                        femu_arena_t *arena,

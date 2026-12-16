@@ -83,6 +83,10 @@ static const Json *aliases(const Json *arg) {
   return !fields ? &empty : fields->kind == FEMU_JSON_OBJECT ? fields : NULL;
 }
 
+static bool document_name(femu_slice_t path) {
+  return is(path, "__name__") || is(path, "`__name__`");
+}
+
 bool femu_pipeline_extended(const Json *stages) {
   bool sorted = false, selected = false, removed = false;
   for (size_t i = 1; i < length(stages); ++i) {
@@ -99,7 +103,7 @@ bool femu_pipeline_extended(const Json *stages) {
       selected = true;
       const Json *fields = aliases(at(get(step, "args"), 0));
       if (fields) for (size_t j = 0; j < fields->u.object_val.count; ++j)
-        if (!get(fields->u.object_val.members[j].value, "fieldReferenceValue")) return true;
+        if (document_name(fields->u.object_val.members[j].key) || !get(fields->u.object_val.members[j].value, "fieldReferenceValue")) return true;
     } else if (is(name, "where") || is(name, "add_fields") || is(name, "aggregate") ||
                is(name, "distinct") || is(name, "unnest") || is(name, "replace_with") ||
                is(name, "sample") || is(name, "union") || is(name, "find_nearest") || is(name, "search")) return true;
@@ -1262,10 +1266,15 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   return FEMU_SVC_OK;
 }
 
+static bool identity_name(const femu_json_member_t *item) {
+  return document_name(item->key) && document_name(str(item->value, "fieldReferenceValue"));
+}
+
 static Error project(const Env *env, const Row *row, const Json *fields, bool group, bool select, Value *map) {
   if (!fields || fields->u.object_val.count > 64) return INVALID;
   for (size_t j = 0; j < fields->u.object_val.count; ++j) {
     const femu_json_member_t *item = &fields->u.object_val.members[j];
+    if (select && identity_name(item)) continue;
     Value v;
     bool absent;
     Error rc = eval(env, row, item->value, 0, &v, &absent);
@@ -2060,7 +2069,8 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       for (size_t k = 0; k < length(args); ++k) {
         femu_slice_t path = str(at(args, k), "fieldReferenceValue");
         if (!path.len) return INVALID;
-        for (size_t i = 0; i < *n; ++i) if (!env->remove(&(*rows)[i], path, env->arena)) return INVALID;
+        for (size_t i = 0; i < *n; ++i) if (!env->remove(&(*rows)[i], path, env->arena))
+          return env->arena->allocation_failed ? FEMU_SVC_ERR_OOM : INVALID;
       }
     } else if (is(op, "select") || is(op, "add_fields")) {
       bool select = is(op, "select");
@@ -2070,7 +2080,12 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
         Row *r = &(*rows)[i];
         Value map = select ? (Value){.kind = FEMU_VAL_MAP} : r->fields_map;
         TRY(project(env, r, fields, false, select, &map));
-        if (select) *r = (Row){0};
+        if (select) {
+          femu_slice_t name = {0};
+          for (size_t j = 0; j < fields->u.object_val.count; ++j)
+            if (identity_name(&fields->u.object_val.members[j])) name = r->name;
+          *r = (Row){.name = name, .omit_timestamps = true};
+        }
         r->fields_map = map;
       }
     } else if (is(op, "where")) {
