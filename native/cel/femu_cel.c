@@ -352,6 +352,9 @@ typedef struct {
   femu_cel_report_t *report;
   femu_cel_diagnostic_t diagnostic;
   femu_cel_ruleset_t *rs;
+  /* The last position asked for, with its line and column counted from zero. */
+  size_t seen_pos;
+  uint32_t seen_line, seen_col;
 } cel_parser_t;
 
 static void compute_line_col(const uint8_t *src,
@@ -372,6 +375,43 @@ static void compute_line_col(const uint8_t *src,
   }
   *out_line = line;
   *out_col = col;
+}
+
+/* The same answer as compute_line_col, counted from the last position asked for instead of from the start of the
+ * source. The parser asks once per token and moves back only to reread a few of them. */
+static void parser_line_col(cel_parser_t *p, size_t offset, uint32_t *out_line, uint32_t *out_col) {
+  if (offset > p->len) offset = p->len;
+  size_t at = p->seen_pos;
+  uint32_t line = p->seen_line, col = p->seen_col;
+  for (; at < offset; at++) {
+    if (p->src[at] == '\n') {
+      line++;
+      col = 0U;
+    } else if ((p->src[at] & 0xC0U) != 0x80U) {
+      col++;
+    }
+  }
+  bool crossed = false;
+  while (at > offset) {
+    at--;
+    if (p->src[at] == '\n') {
+      line--;
+      crossed = true;
+    } else if (!crossed && (p->src[at] & 0xC0U) != 0x80U) {
+      col--;
+    }
+  }
+  if (crossed) {
+    col = 0U;
+    for (size_t i = offset; i > 0U && p->src[i - 1U] != '\n'; i--) {
+      if ((p->src[i - 1U] & 0xC0U) != 0x80U) col++;
+    }
+  }
+  p->seen_pos = offset;
+  p->seen_line = line;
+  p->seen_col = col;
+  *out_line = line + 1U;
+  *out_col = col + 1U;
 }
 
 /* Format only bounded printable text. Decoded escape sequences must never
@@ -580,7 +620,7 @@ static bool next_token(cel_parser_t *p, cel_tok_t *out) {
   if (!skip_trivia(p)) return false;
   memset(out, 0, sizeof(*out));
   out->start_pos = p->pos;
-  compute_line_col(p->src, p->len, p->pos, &out->line, &out->col);
+  parser_line_col(p, p->pos, &out->line, &out->col);
   if (p->pos >= p->len) {
     out->kind = TOK_EOF;
     out->end_pos = p->pos;
@@ -750,7 +790,7 @@ static bool parse_path_segments(cel_parser_t *p,
     p->pos++; /* consume `/` */
     size_t seg_at = p->pos;
     uint32_t ln = 1U, cl = 1U;
-    compute_line_col(p->src, p->len, seg_at, &ln, &cl);
+    parser_line_col(p, seg_at, &ln, &cl);
 
     if (cnt >= 128U) {
       return p_fail(p, FEMU_CEL_ERR_MATCH_LIMIT, seg_at);
@@ -926,7 +966,7 @@ static cel_ast_expr_t *parse_primary(cel_parser_t *p) {
   if (!skip_trivia(p)) return NULL;
   size_t at = p->pos;
   uint32_t ln = 1U, cl = 1U;
-  compute_line_col(p->src, p->len, at, &ln, &cl);
+  parser_line_col(p, at, &ln, &cl);
 
   if (p->pos < p->len && p->src[p->pos] == '/') {
     cel_path_seg_t *segs = NULL;
@@ -1723,7 +1763,7 @@ static bool parse_match_block(cel_parser_t *p,
                               cel_match_block_t *out) {
   size_t m_at = p->pos;
   memset(out, 0, sizeof(*out));
-  compute_line_col(p->src, p->len, m_at, &out->line, &out->col);
+  parser_line_col(p, m_at, &out->line, &out->col);
 
   cel_path_seg_t *segs = NULL;
   uint32_t scnt = 0U;
