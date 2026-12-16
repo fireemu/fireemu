@@ -429,7 +429,7 @@ static bool fs_check_unnest(fs_check_t *c, const femu_json_val_t *step) {
   return fs_check_refuse(c, message, (femu_slice_t){0});
 }
 
-static bool fs_check_count(fs_check_t *c, const femu_json_val_t *step, femu_slice_t op, bool alone) {
+static bool fs_check_count(fs_check_t *c, const femu_json_val_t *step, femu_slice_t op) {
   const femu_json_val_t *arg = fs_jget(step, "args")->u.array_val.items, *number = fs_value_payload(arg, "integerValue");
   int64_t n = 0;
   if (!number) {
@@ -443,8 +443,7 @@ static bool fs_check_count(fs_check_t *c, const femu_json_val_t *step, femu_slic
   char message[128];
   snprintf(message, sizeof(message), "The '%.*s(...)' cannot have a negative value: %lld", (int)op.len, (const char *)op.ptr, (long long)n);
   c->negative = true;
-  return fs_pipeline_invalid(c->svc, c->arena, femu_slice_from_cstr(message), (femu_slice_t){0}, !c->root || n != -1 || !alone,
-                             c->status, c->reason, c->ct, c->out);
+  return fs_check_refuse(c, femu_slice_from_cstr(message), (femu_slice_t){0});
 }
 
 static bool fs_check_operands(fs_check_t *c, const femu_json_val_t *step, femu_slice_t op) {
@@ -574,8 +573,12 @@ static bool fs_check_stage(fs_check_t *c, const femu_json_val_t *stages, size_t 
   const femu_json_val_t *step = &stages->u.array_val.items[i];
   const femu_json_val_t *op = fs_jget(step, "name"), *params = fs_jget(step, "args");
   femu_slice_t name = op->u.str_val;
-  /* Their options are part of the query and are checked with it. */
-  if (fs_stage_is(name, "search")) return false;
+  /* The other options of these two are part of the query and are checked with it. */
+  if (fs_stage_is(name, "search")) {
+    if (i != 1) return fs_check_unsupported(c, "search must occur once immediately after collection");
+    return !fs_jget(fs_jget(step, "options"), "query") &&
+           fs_check_refuse(c, femu_slice_from_cstr("FS_TEXT_QUERY: search requires query"), (femu_slice_t){0});
+  }
   if (fs_stage_is(name, "find_nearest")) return fs_check_distance_field(c, step);
   bool select = fs_stage_is(name, "select"), names = fs_is_alias_stage(name);
   fs_aliases_t aliases = {0};
@@ -593,7 +596,7 @@ static bool fs_check_stage(fs_check_t *c, const femu_json_val_t *stages, size_t 
       return fs_check_unsupported(c, "replace_with mode is not observed locally");
   }
   if (fs_stage_is(name, "limit") || fs_stage_is(name, "offset"))
-    return fs_check_count(c, step, name, !depth && stages->u.array_val.count == 2U);
+    return fs_check_count(c, step, name);
   return fs_stage_is(name, "union") && fs_check_union(c, step, depth);
 }
 
@@ -603,7 +606,7 @@ static bool fs_check_rest(fs_check_t *c, const femu_json_val_t *step, fs_check_l
   if (!op || op->kind != FEMU_JSON_STRING || !params || params->kind != FEMU_JSON_ARRAY || !params->u.array_val.count) return false;
   femu_slice_t name = op->u.str_val;
   fs_aliases_t aliases;
-  if (fs_stage_is(name, "limit") || fs_stage_is(name, "offset")) return fs_check_count(c, step, name, false);
+  if (fs_stage_is(name, "limit") || fs_stage_is(name, "offset")) return fs_check_count(c, step, name);
   if (fs_is_alias_stage(name)) return fs_check_alias_stage(c, step, name, &aliases, later);
   if (!fs_stage_is(name, "select")) return false;
   if (fs_read_aliases(c, step, true, &aliases)) return true;

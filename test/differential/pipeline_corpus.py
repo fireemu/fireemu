@@ -1068,7 +1068,8 @@ def pipeline_sources(profile):
                      "/c/a" * 100 + "/c", "/c/a" * 101 + "/c", "/p/a/c/z", "/c/__x__", "/c/.",
                      "/c/..", "/__x__/a", "/c/" + "a" * 1501, "/p/a" * 101,
                      "/____", "/____/a/c", "/c/____", "/____/a", "/c/____/c", "/____/____/____",
-                     "/" + "a" * 1499, "/c/" + "a" * 1500]
+                     "/" + "a" * 1499, "/c/" + "a" * 1500,
+                     "/_", "/__", "/___", "/c/___", "/c/a/__x__", "/c/a/..", "/c/a/" + "a" * 1501, "/c/a/b/..", "/ｆ//c"]
             # a nested strict pipeline reads these as full document names
             here = DOCS[len("/v1/"):]
             paths += [here, here + "/", here + "/c/a", here + "/cg/a", here + "/c", here + "x/c/a", here + "/__x__/a", here + "/c/__x__",
@@ -1097,9 +1098,11 @@ def pipeline_sources(profile):
             for i, args in enumerate(several):
                 variants[f"several{i}"] = args
         wrong = {
-            "collection": [[ref("/____")], [ref("/____/a/c")], [ref("/c/")], [string_value("/c")]],
-            "documents": [[ref("/c")], [string_value("/c/a")], [ref("/c/a"), ref("/c/a")]],
-            "collection_group": [[ref(""), string_value("c/d")], [ref(""), ref("/c")], [ref("/c"), string_value("c")]],
+            "collection": [[ref("/____")], [ref("/____/a/c")], [ref("/c/")], [string_value("/c")], [],
+                           [ref("/c"), ref("/c")], [ref("/____"), ref("/c")]],
+            "documents": [[ref("/____/a")], [ref("/c/____")], [],
+                          [ref("/c")], [string_value("/c/a")], [ref("/c/a"), ref("/c/a")]],
+            "collection_group": [[ref("")], [], [ref(""), string_value("c/d")], [ref(""), ref("/c")], [ref("/c"), string_value("c")]],
             "database": [[ref("/c/a")]],
         }[name]
         later = [stage("limit", string_value("x")), stage("limit"), stage("nothing"), stage("select", mapping({})),
@@ -1114,6 +1117,13 @@ def pipeline_sources(profile):
         requests[name + " with union"] = pipeline(source, stage("union", {"pipelineValue": {"stages": [empty]}}))
         requests[name + " missing query"] = pipeline(source, stage("search"))
         query = function("document_matches", string_value("test"))
+        requests[name + " late missing query"] = pipeline(source, stage("limit", ONE), stage("search"))
+        for (i, one), (j, other) in itertools.product(enumerate([stage("search"), dict(stage("search"), options={"query": query})]),
+                                                     enumerate([stage("limit", {"integerValue": "-1"}), stage("select", mapping({})),
+                                                                stage("select", mapping({"__x__": V})), stage("search")])):
+            requests[f"{name} search {i} before {j}"] = pipeline(source, one, other)
+            requests[f"{name} search {i} after {j}"] = pipeline(source, other, one)
+        requests[name + " late search"] = pipeline(source, stage("limit", ONE), dict(stage("search"), options={"query": query}))
         if placement == "outer" and transport != "gRPC":
             for key in [" none", " with union"] if name == "database" else [" with union"]:
                 method, path, body = requests[name + key]
