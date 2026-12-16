@@ -159,7 +159,8 @@ def main():
                 for binary in (reference, native):
                     result = subprocess.run([binary, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
                     actual = (result.returncode, result.stdout, result.stderr)
-                    assert not ready.exists()
+                    if ready.exists():
+                        raise AssertionError("Unexpected ready file")
                     if binary == reference:
                         assert actual == expected, (message[:90], result.returncode, result.stderr[:180])
                     elif actual != expected:
@@ -171,7 +172,8 @@ def main():
             if expected[0]:
                 assert expected[:2] == (1, b"") and expected[2].startswith(f"error: {diagnostic(str(path))}: ".encode()), expected
                 assert b"appCheck." in expected[2], expected
-                assert outcome(reference, start) == expected and not ready.exists()
+                if outcome(reference, start) != expected or ready.exists():
+                    raise AssertionError("Unexpected startup result or leftover ready file")
             for args in ([show, start] if expected[0] else [show]):
                 actual = outcome(native, args)
                 if actual != expected or ready.exists():

@@ -68,7 +68,8 @@ def complete_calls(descriptor, read):
     deadline = time.monotonic() + 10
     snapshot = read_with_gauges()
     while not snapshot[1]["status"]["runnerAlive"]:
-        assert time.monotonic() < deadline, "Functions worker did not recover after reset"
+        if time.monotonic() >= deadline:
+            raise AssertionError('Functions worker did not recover after reset')
         time.sleep(0.02)
         snapshot = read_with_gauges()
     # Each day completes one successful and one terminally failed scheduled invocation.

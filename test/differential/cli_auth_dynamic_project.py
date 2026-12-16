@@ -114,7 +114,8 @@ def sparse_and_unsupported(root, engines, portctl):
             command = launch(binary, reference, config, ready, ["--import", str(output), "--export-on-exit"], portctl)
             original = artifact(output)
             result = subprocess.run(command, cwd=folder, input=b"", capture_output=True, timeout=10)
-            assert result.returncode != 0 and not ready.exists()
+            if result.returncode == 0 or ready.exists():
+                raise AssertionError("Expected startup rejection without a ready file")
             assert str(output).encode() in result.stderr and artifact(output) == original
 
 def main():

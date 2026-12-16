@@ -415,6 +415,7 @@ class Rfc9112:
         m = re.fullmatch(rb'([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*)([^?#]*)(\?[^#]*)?', target)
         if m:
             self.rules.append('absolute-form')
+            self.authority = m.group(2)
             if m.group(1).lower() not in (b'http', b'https'):
                 raise Unmodeled('absolute-form-scheme')
             if b'@' in m.group(2):
@@ -467,6 +468,7 @@ class Rfc9112:
         if minor > 1:
             self.may('version-minor')
             minor = 1
+        self.authority = None
         target = self.target(method, raw_target)
         fields, pos = self.fields(pos, True)
         if pos - first > self.HEAD_LIMIT:
@@ -535,7 +537,8 @@ class Rfc9112:
         options = {t.strip(OWS).lower() for v in named(b'connection') for t in v.split(b',')}
         self.persist = ({False} if b'close' in options else {True} if minor == 1
                         else {True, False} if b'keep-alive' in options else {False})
-        return dict(method=method, target=target, minor=minor, fields=fields, body=body, consumed=pos)
+        return dict(method=method, target=target, minor=minor, fields=routed(fields, self.authority), body=body,
+                    consumed=pos)
 
     def chunked(self, pos):
         b = self.b
@@ -616,13 +619,23 @@ def c_framing(c):
                 body=bytes.fromhex(c['body']), consumed=c['consumed'])
 
 
+def routed(fields, authority):
+    """RFC 9112 section 3.2.2: the authority of an absolute-form target replaces Host, which HTTP/1.0 may omit."""
+    if authority is None:
+        return fields
+    if not any(n.lower() == b'host' for n, v in fields):
+        return fields + [(b'host', authority)]
+    return [(n, authority if n.lower() == b'host' else v) for n, v in fields]
+
+
 def rust_framing(r):
-    target = r['target']
-    m = re.fullmatch(r'[A-Za-z][A-Za-z0-9+.-]*://[^/?]*(.*)', target)
+    target, authority = r['target'], None
+    m = re.fullmatch(r'[A-Za-z][A-Za-z0-9+.-]*://([^/?]*)(.*)', target)
     if m:
-        target = m.group(1) or '/'
+        authority, target = m.group(1).encode(), m.group(2) or '/'
     return dict(method=r['method'].encode(), target=target.encode(), minor=1 if r['version'] == 'HTTP/1.1' else 0,
-                fields=[(n.encode(), bytes.fromhex(v)) for n, v in r['headers']], body=bytes.fromhex(r['body']))
+                fields=routed([(n.encode(), bytes.fromhex(v)) for n, v in r['headers']], authority),
+                body=bytes.fromhex(r['body']))
 
 
 def same_framing(a, b, *, consumed=True):
@@ -770,6 +783,7 @@ def named_cases():
         'absolute-empty-authority-query': b'https://?x', 'absolute-port-only': b'http://:80/',
     }.items():
         c[name] = request(line=b'GET ' + target + b' HTTP/1.1')
+        c[name + '-http10'] = request(line=b'GET ' + target + b' HTTP/1.0', host=b'')
     # Request line, section 3.
     for name, line in {
         'line-double-space': b'GET  / HTTP/1.1', 'line-tab': b'GET\t/ HTTP/1.1', 'line-trailing-space': b'GET / HTTP/1.1 ',

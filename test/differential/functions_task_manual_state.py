@@ -158,7 +158,8 @@ def sample(binary, reference, sdk, root, profile, rows):
                                  stdin=subprocess.PIPE, stdout=stream, stderr=stream)
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, binary.name)
-            assert ready.is_file(), (root / "daemon.log").read_text()
+            if not ready.is_file():
+                raise AssertionError((root / 'daemon.log').read_text())
             info = json.loads(ready.read_text())
             control = info["controlUrl"].split("/v1", 1)[0].rstrip("/")
             code, _, body = call(control, SESSION + "/clock:advance", info["controlToken"],

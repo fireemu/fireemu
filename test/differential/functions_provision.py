@@ -68,9 +68,11 @@ def run_manifest(binary, rust, row, functions):
                 while not ready.exists() and daemon.poll() is None and time.monotonic() < deadline:
                     time.sleep(.03)
                 if opened and row["Shape"] == "invalid":
-                    assert daemon.poll() not in (0, None) and not ready.exists() and "googBad" in log.read_text(), log.read_text()
+                    if daemon.poll() in (0, None) or ready.exists() or 'googBad' not in log.read_text():
+                        raise AssertionError(log.read_text())
                     return None
-                assert ready.exists(), log.read_text()
+                if not ready.exists():
+                    raise AssertionError(log.read_text())
                 host = json.loads(ready.read_text())["environment"].get("PUBSUB_EMULATOR_HOST")
                 assert bool(host) == opened
                 if not opened:

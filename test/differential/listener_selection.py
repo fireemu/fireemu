@@ -57,9 +57,11 @@ def observe(binary, reference, row):
                 deadline = time.monotonic() + 15
                 while not ready.is_file():
                     if child.poll() is not None:
-                        assert child.returncode > 0 and b"Sanitizer" not in (root / "log").read_bytes()
+                        if child.returncode <= 0 or b'Sanitizer' in (root / 'log').read_bytes():
+                            raise AssertionError("Expected a clean startup rejection")
                         return "refused"
-                    assert time.monotonic() < deadline, (binary, row)
+                    if time.monotonic() >= deadline:
+                        raise AssertionError((binary, row))
                     time.sleep(.01)
                 info = json.loads(ready.read_text())
                 control = urlsplit(info["controlUrl"])
@@ -98,7 +100,8 @@ def observe(binary, reference, row):
                     child.wait()
                     raise
                 if child.returncode == 0:
-                    assert not ready.exists()
+                    if ready.exists():
+                        raise AssertionError("Unexpected ready file")
                 if ports.get("storage", 9199) == 9199:
                     with socket.socket() as check:
                         check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

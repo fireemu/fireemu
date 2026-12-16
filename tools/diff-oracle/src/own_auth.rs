@@ -44,7 +44,7 @@ pub fn parse(input: &str) -> Value {
     json!({"error":"malformed", "message":message})
 }
 
-// Private adapters copied from fireemu 4e31c2c7f.
+// Private adapters copied from fireemu 33fe3b84d.
 fn parse_lenient_gson_object(
     attrs: &str,
 ) -> Option<(std::collections::BTreeMap<String, JsonValue>, String)> {
@@ -202,6 +202,198 @@ fn scan_object_key(attrs: &str, cursor: &mut usize) -> Option<String> {
     }
 }
 
+fn scan_json_string(attrs: &str, cursor: &mut usize) -> bool {
+    let bytes = attrs.as_bytes();
+    if bytes.get(*cursor) != Some(&b'"') {
+        return false;
+    }
+    let mut i = *cursor + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                *cursor = i + 1;
+                return true;
+            }
+            b'\\' => {
+                i += 1;
+                let Some(&esc) = bytes.get(i) else {
+                    return false;
+                };
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,
+                    b'u' => {
+                        if i + 4 >= bytes.len()
+                            || !bytes[i + 1..=i + 4].iter().all(u8::is_ascii_hexdigit)
+                        {
+                            return false;
+                        }
+                        i += 5;
+                    }
+                    _ => return false,
+                }
+            }
+            0x00..=0x1f => return false,
+            _ => {
+                let Some(ch) = attrs[i..].chars().next() else {
+                    return false;
+                };
+                i += ch.len_utf8();
+            }
+        }
+    }
+    false
+}
+
+/// Scans an RFC 8259 JSON number lexeme without converting it to a numeric type, so values
+/// outside IEEE 754 `f64` range (e.g. `1e400`) still advance past the token for syntax
+/// diagnostics.
+fn scan_json_number(bytes: &[u8], cursor: &mut usize) -> bool {
+    let mut i = *cursor;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(&b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    // Reject malformed continuations such as `01`, `1.2.3`, or `1e2e3`.
+    if matches!(bytes.get(i), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) {
+        return false;
+    }
+    *cursor = i;
+    true
+}
+
+fn skip_json_ws(bytes: &[u8], cursor: &mut usize) {
+    while matches!(bytes.get(*cursor), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        *cursor += 1;
+    }
+}
+
+fn scan_json_value(attrs: &str, cursor: &mut usize, depth: usize) -> bool {
+    const MAX_DEPTH: usize = 128;
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let bytes = attrs.as_bytes();
+    skip_json_ws(bytes, cursor);
+    match bytes.get(*cursor) {
+        Some(&b'"') => scan_json_string(attrs, cursor),
+        Some(b'-' | b'0'..=b'9') => scan_json_number(bytes, cursor),
+        Some(&b't') if attrs[*cursor..].starts_with("true") => {
+            if bytes
+                .get(*cursor + 4)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                return false;
+            }
+            *cursor += 4;
+            true
+        }
+        Some(&b'f') if attrs[*cursor..].starts_with("false") => {
+            if bytes
+                .get(*cursor + 5)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                return false;
+            }
+            *cursor += 5;
+            true
+        }
+        Some(&b'n') if attrs[*cursor..].starts_with("null") => {
+            if bytes
+                .get(*cursor + 4)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                return false;
+            }
+            *cursor += 4;
+            true
+        }
+        Some(&b'[') => {
+            *cursor += 1;
+            skip_json_ws(bytes, cursor);
+            if bytes.get(*cursor) == Some(&b']') {
+                *cursor += 1;
+                return true;
+            }
+            loop {
+                if !scan_json_value(attrs, cursor, depth + 1) {
+                    return false;
+                }
+                skip_json_ws(bytes, cursor);
+                match bytes.get(*cursor) {
+                    Some(&b',') => *cursor += 1,
+                    Some(&b']') => {
+                        *cursor += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        Some(&b'{') => {
+            *cursor += 1;
+            skip_json_ws(bytes, cursor);
+            if bytes.get(*cursor) == Some(&b'}') {
+                *cursor += 1;
+                return true;
+            }
+            loop {
+                skip_json_ws(bytes, cursor);
+                if !scan_json_string(attrs, cursor) {
+                    return false;
+                }
+                skip_json_ws(bytes, cursor);
+                if bytes.get(*cursor) != Some(&b':') {
+                    return false;
+                }
+                *cursor += 1;
+                if !scan_json_value(attrs, cursor, depth + 1) {
+                    return false;
+                }
+                skip_json_ws(bytes, cursor);
+                match bytes.get(*cursor) {
+                    Some(&b',') => *cursor += 1,
+                    Some(&b'}') => {
+                        *cursor += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
 fn malformed_custom_attributes_message(attrs: &str) -> String {
     const TROUBLESHOOTING_URL: &str =
         "https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json";
@@ -214,11 +406,10 @@ fn malformed_custom_attributes_message(attrs: &str) -> String {
         return FALLBACK.to_owned();
     }
 
-    // 1. Trailing tokens after a valid JSON value (e.g. `{"a":1} trailing`).
+    // 1. Trailing tokens after a valid JSON value (e.g. `{"a":1} trailing`, `1e400 x`).
     {
-        let mut de = serde_json::Deserializer::from_str(attrs).into_iter::<Value>();
-        if let Some(Ok(_)) = de.next() {
-            let offset = de.byte_offset();
+        let mut offset = 0;
+        if scan_json_value(attrs, &mut offset, 0) {
             let rest = &attrs[offset..];
             if let Some(rel) = rest.find(|c: char| !c.is_ascii_whitespace()) {
                 let (line, column) = gson_line_col(attrs, offset + rel, 2);
@@ -260,21 +451,22 @@ fn malformed_custom_attributes_message(attrs: &str) -> String {
         );
     }
 
-    // Truncated object after `key: value` (e.g. `{"a":1`).
+    // Truncated object after `key: value` (e.g. `{"a":1`, `{"a":1e400`).
     if bytes.get(cursor) == Some(&b':') {
         cursor += 1;
         while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
             cursor += 1;
         }
-        let mut de = serde_json::Deserializer::from_str(&attrs[cursor..]).into_iter::<Value>();
-        if let Some(Ok(_)) = de.next() {
-            let after_val = cursor + de.byte_offset();
-            if attrs[after_val..].trim().is_empty() {
-                let (line, column) = gson_line_col(attrs, attrs.len(), 1);
-                return format!(
-                    "INVALID_CLAIMS : java.io.EOFException: End of input at line {line} column {column} path $.{key}"
-                );
-            }
+        let mut after_val = cursor;
+        if scan_json_value(attrs, &mut after_val, 0)
+            && attrs[after_val..]
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            let (line, column) = gson_line_col(attrs, attrs.len(), 1);
+            return format!(
+                "INVALID_CLAIMS : java.io.EOFException: End of input at line {line} column {column} path $.{key}"
+            );
         }
     }
 

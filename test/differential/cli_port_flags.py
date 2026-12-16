@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 
+from fixed_ports import free_port
+
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/cli-port-flags.tsv"
 SIGN = {"none": "", "plus": "+", "minus": "-", "repeated": "++"}
 PADDING = {"none": "", "extra": "000000", "long": "0" * 1024}
@@ -37,9 +39,11 @@ def observe(binary, reference, root, name, value, *, active=False):
             while not ready.is_file():
                 if child.poll() is not None:
                     diagnostic = log.read_text()
-                    assert child.returncode == 2 and flag in diagnostic and "Sanitizer" not in diagnostic, (name, child.returncode)
+                    if child.returncode != 2 or flag not in diagnostic or 'Sanitizer' in diagnostic:
+                        raise AssertionError((name, child.returncode))
                     return "refused"
-                assert time.monotonic() < deadline, (binary, name, "startup timeout")
+                if time.monotonic() >= deadline:
+                    raise AssertionError((binary, name, 'startup timeout'))
                 time.sleep(.005)
             info = json.loads(ready.read_text())
             env = info["environment"]
@@ -57,7 +61,8 @@ def observe(binary, reference, root, name, value, *, active=False):
                     match = re.search(r"http://127[.]0[.]0[.]1:([0-9]+)/ui/", address or "")
                     if match or reference or not enabled or child.poll() is not None:
                         break
-                    assert time.monotonic() < deadline
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("Timed out waiting for the expected event")
                     time.sleep(.005)
                 assert bool(match) == enabled
                 if match:
@@ -76,7 +81,8 @@ def observe(binary, reference, root, name, value, *, active=False):
                 child.wait()
                 raise
             if started:
-                assert child.returncode == 0 and not ready.exists(), (binary, name, child.returncode)
+                if child.returncode != 0 or ready.exists():
+                    raise AssertionError((binary, name, child.returncode))
                 if active and name == "ui" and value != "auto" and int(value) == 0:
                     assert "Emulator UI: http://" not in log.read_text()
 
@@ -106,10 +112,7 @@ def main(native, reference):
             for _ in range(4):
                 compare(name, "+" + "0" * rng.randrange(20) + str(rng.randrange(65530, 65542)))
         for name in ("database", "pubsub", "ui"):
-            with socket.socket() as reservation:
-                reservation.bind(("127.0.0.1", 0))
-                port = reservation.getsockname()[1]
-            compare(name, f"+000000{port}", active=True)
+            compare(name, f"+000000{free_port()}", active=True)
             compare(name, "+000000", active=True)
         compare("ui", "auto", active=True)
     assert not errors, (len(errors), errors[:6])

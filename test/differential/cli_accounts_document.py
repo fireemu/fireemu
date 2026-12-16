@@ -37,7 +37,8 @@ def observe(root, engine, case):
         ready = root / "ready.json"
         result = subprocess.run(launch(*engine, config, ready, flags, None), cwd=root, input=b"",
                                 capture_output=True, timeout=10)
-        assert result.returncode == 1 and not ready.exists(), (case, result.returncode)
+        if result.returncode != 1 or ready.exists():
+            raise AssertionError((case, result.returncode))
         reason = b"--import" if engine[1] else b"cannot import Auth accounts:"
         assert reason in result.stderr, (case, result.stderr)
         assert snapshot(source) == before and snapshot(output) == prior

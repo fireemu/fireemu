@@ -2483,7 +2483,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "error: usage: fireemu --version\n");
       return 2;
     }
-    puts("fireemu 0.80.0");
+    puts("fireemu 0.80.2");
     return 0;
   }
   if (argc >= 2 && (strcmp(argv[1], "env") == 0 || strcmp(argv[1], "clock") == 0 ||

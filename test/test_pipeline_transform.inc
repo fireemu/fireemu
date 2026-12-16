@@ -1,3 +1,5 @@
+#include "femu_fs_pipeline.h"
+
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   femu_cow_btree_t tree;
   femu_btree_init(&tree);
@@ -8,6 +10,10 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   CHECK(femu_arena_init(&arena, 262144U));
   femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
   femu_slice_t body;
+  femu_http_header_t headers[2];
+  const char *rpc = "/google.firestore.v1.Firestore/ExecutePipeline";
+  CHECK(!femu_services_grpc_error_headers(rpc, FEMU_GRPC_INTERNAL, "other", headers));
+  CHECK(!femu_services_grpc_error_headers("/google.firestore.v1.Firestore/RunQuery", FEMU_GRPC_INVALID_ARGUMENT, "other", headers));
   const char *doc = "{\"fields\":{\"v\":{\"integerValue\":\"2\"},\"nested\":{\"mapValue\":{\"fields\":{\"x\":{\"booleanValue\":true}}}},\"a\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"4\"},{\"integerValue\":\"5\"}]}},\"vec\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1}]}}}}}}}";
   CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", doc, &body) == 200U);
   CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/b", "", "owner", doc, &body) == 200U);
@@ -31,6 +37,219 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     CHECK(code == (i == 9 ? 400U : 200U));
     CHECK(fsc_has(body, cases[i].expected) && !fsc_has(body, cases[i].absent));
   }
+  static const struct { const char *stage, *text; unsigned strict, emulator; const char *alternate; } refusals[] = {
+    {"{\"name\":\"sample\",\"args\":[{\"integerValue\":\"1\"},{\"stringValue\":\"documents\"},{\"stringValue\":\"extra\"}]}", "Stage 'sample(size: int64 | double, mode: SampleMode)' takes [2..2] argument(s), received 3.", 400, 400, NULL},
+    {"{\"name\":\"sample\",\"args\":[{\"stringValue\":\"x\"}]}", "Stage 'sample(size: int64 | double, mode: SampleMode)' takes [2..2] argument(s), received 1.", 501, 400, NULL},
+    {"{\"name\":\"distinct\",\"args\":[{\"stringValue\":\"x\"}]}", "Expected fields to be MAP_VALUE, but was STRING_VALUE.", 501, 400, NULL},
+    {"{\"name\":\"union\",\"args\":[{\"mapValue\":{\"fields\":{}}}]}", "Expected other to be PIPELINE_VALUE, but was MAP_VALUE.", 501, 400, NULL},
+    {"{\"name\":\"remove_fields\",\"args\":[{\"mapValue\":{\"fields\":{}}}]}", "Expected fields[0] to be FIELD_REFERENCE_VALUE, but was MAP_VALUE.", 501, 400, NULL},
+    {"{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{\"fields\":{}}}]}", "Stage 'aggregate(accumulators: Map[FieldPath, Expr], groups: Map[FieldPath, Expr])' takes [2..2] argument(s), received 1.", 400, 400, NULL},
+    {"{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{\"fields\":{}}},{\"integerValue\":\"1\"}]}", "Expected groups to be MAP_VALUE, but was INTEGER_VALUE.", 501, 400, NULL},
+    {"{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{\"fields\":{\"c\":{\"functionValue\":{\"name\":\"count\",\"args\":[]}}}}},{\"integerValue\":\"1\"}]}", "Expected groups to be MAP_VALUE, but was INTEGER_VALUE.", 400, 400, NULL},
+    {"{\"name\":\"aggregate\",\"args\":[{\"stringValue\":\"x\"},{\"mapValue\":{\"fields\":{}}}]}", "Expected accumulators to be MAP_VALUE, but was STRING_VALUE.", 501, 400, NULL},
+    {"{\"name\":\"limit\",\"args\":[{\"integerValue\":\"1\"}]},{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{\"fields\":{\"c\":{\"functionValue\":{\"name\":\"count\",\"args\":[{\"fieldReferenceValue\":\"n\"}]}}}}}]}", "Stage 'aggregate(accumulators: Map[FieldPath, Expr], groups: Map[FieldPath, Expr])' takes [2..2] argument(s), received 1.", 400, 400, NULL},
+    {"{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{\"fields\":{\"c\":{\"functionValue\":{\"name\":\"count\",\"args\":[]}}}}},{\"mapValue\":{\"fields\":{}}},{\"mapValue\":{\"fields\":{}}}]}", "Stage 'aggregate(accumulators: Map[FieldPath, Expr], groups: Map[FieldPath, Expr])' takes [2..2] argument(s), received 3.", 400, 400, NULL},
+    {"{\"name\":\"distinct\",\"args\":[{\"mapValue\":{\"fields\":{\"k\":{\"fieldReferenceValue\":\"g\"}}}},{\"mapValue\":{\"fields\":{\"j\":{\"fieldReferenceValue\":\"g\"}}}}]}", "Stage 'distinct(fields: Map[FieldPath, Expr])' takes [1..1] argument(s), received 2.", 400, 400, NULL},
+    {"{\"name\":\"distinct\",\"args\":[],\"options\":{}}", "received 0", 400, 400, NULL},
+    {"{\"name\":\"sample\",\"args\":[{\"integerValue\":1},{\"stringValue\":\"other\"}]},{\"name\":\"where\",\"args\":[]}", "Unsupported Sample Mode: other", 501, 400, NULL},
+    {"{\"name\":\"sample\",\"args\":[{\"integerValue\":1},{\"stringValue\":\"other\"}],\"options\":{\"bad\":{\"integerValue\":1}}}", "Unsupported Sample Mode: other", 501, 400, NULL},
+    {"{\"name\":\"sample\",\"args\":[{\"integerValue\":1},{\"integerValue\":1}]}", "SampleMode to be STRING_VALUE", 400, 400, NULL},
+    {"{\"name\":\"sample\",\"args\":[{\"stringValue\":\"x\"},{\"stringValue\":\"percent\"}]}", "numeric for size", 400, 400, NULL},
+    {"{\"name\":\"sample\",\"args\":[{\"doubleValue\":\"NaN\"},{\"stringValue\":\"percent\"}]}", "between 0.0 and 1.0", 400, 400, NULL},
+    {"{\"name\":\"sample\",\"args\":[{\"integerValue\":-1},{\"stringValue\":\"documents\"}]}", "must be non-negative", 400, 400, NULL},
+    {"{\"name\":\"where\",\"args\":[{\"pipelineValue\":{}}]},{\"name\":\"distinct\",\"args\":[]}", "Stage 'distinct", 501, 400, NULL},
+    {"{\"name\":\"replace_with\",\"args\":[{\"fieldReferenceValue\":\"vec\"},{\"integerValue\":1}]}", "a replace mode", 501, 501, "unsupported locally"},
+    {"{\"name\":\"remove_fields\",\"args\":[{\"fieldReferenceValue\":\"vec\"},{\"integerValue\":1}]}", "fields[1]", 501, 400, NULL},
+    {"{\"name\":\"aggregate\",\"args\":[]}", "received 0", 400, 400, NULL},
+    {"{\"name\":\"distinct\",\"args\":[{\"integerValue\":1}]}", "fields to be MAP_VALUE", 400, 400, NULL},
+    {"{\"name\":\"union\",\"args\":[]}", "received 0", 400, 400, NULL},
+    {"{\"name\":\"search\",\"args\":[],\"options\":{\"sort\":{\"integerValue\":1}}}", "ordering array", 501, 400, NULL},
+    {"{\"name\":\"search\",\"args\":[],\"options\":{\"select\":{\"integerValue\":1}}}", "alias map", 501, 400, NULL},
+    {"{\"name\":\"search\",\"args\":[],\"options\":{\"query_enhancement\":{\"integerValue\":1}}}", "a string", 501, 400, NULL},
+    {"{\"name\":\"search\",\"args\":[],\"options\":{\"language_code\":{\"integerValue\":1}}}", "a string", 501, 400, NULL},
+    {"{\"name\":\"search\",\"args\":[],\"options\":{\"add_fields\":{\"integerValue\":1}}}", "alias map", 501, 400, NULL},
+    {"{\"name\":\"find_nearest\",\"args\":[{\"integerValue\":1},{\"mapValue\":{}},{\"stringValue\":\"cosine\"}]}", "a vector field", 501, 501, "unsupported locally"},
+    {"{\"name\":\"find_nearest\",\"args\":[{\"fieldReferenceValue\":\"vec\"},{\"mapValue\":{}},{\"stringValue\":\"cosine\"}],\"options\":{\"distance_field\":{\"integerValue\":1}}}", "a field name", 501, 501, "unsupported locally"},
+    {"{\"name\":\"unnest\",\"args\":[{\"fieldReferenceValue\":\"vec\"},{\"fieldReferenceValue\":\"vec\"}],\"options\":{\"index_field\":{\"integerValue\":1}}}", "a field name", 501, 501, "unsupported locally"},
+    {"{\"name\":\"where\",\"args\":[{\"pipelineValue\":{\"stages\":[]}}]}", "got a pipeline", 501, 400, NULL},
+    {"{\"name\":\"search\",\"args\":[],\"options\":{\"offset\":{\"integerValue\":0}}}", "search requires query", 501, 400, NULL},
+    {"{\"name\":\"search\",\"args\":[],\"options\":{\"limit\":{\"integerValue\":\"0\"}}}", "search requires query", 501, 400, NULL},
+    {"{\"name\":\"find_nearest\",\"args\":[{\"fieldReferenceValue\":\"vec\"},{\"mapValue\":{}},{\"stringValue\":\"cosine\"}],\"options\":{\"limit\":{\"integerValue\":1}}}", "this nearest vector form", 501, 501, NULL},
+    {"{\"name\":\"unnest\",\"args\":[{\"integerValue\":1},{\"fieldReferenceValue\":\"v\"}],\"options\":{\"index_field\":{\"fieldReferenceValue\":\"idx\"}}}", "index for a non-array value", 501, 501, NULL},
+    {"{\"name\":\"unnest\",\"args\":[{\"integerValue\":1},{\"stringValue\":\"v\"}],\"options\":{}}", "unnest alias type", 501, 501, NULL},
+    {"{\"name\":\"search\",\"args\":[],\"options\":{\"query\":{\"functionValue\":{\"name\":\"other\",\"args\":[]}}}}", "without function options", 501, 501, NULL},
+    {"{\"name\":\"find_nearest\",\"args\":[{\"fieldReferenceValue\":\"vec\"},{\"arrayValue\":{\"values\":[]}},{\"stringValue\":\"cosine\"}],\"options\":{}}", "this nearest vector form", 501, 501, NULL},
+    {"{\"name\":\"where\",\"args\":[]}", "takes 1 argument(s), got 0", 501, 400, NULL},
+    {"{\"name\":\"add_fields\",\"args\":[{\"integerValue\":1}]}", "a map of aliases to expressions, got an integer", 501, 400, NULL},
+    {"{\"name\":\"remove_fields\",\"args\":[{\"integerValue\":1}]}", "Expected fields[0] to be FIELD_REFERENCE_VALUE", 400, 400, NULL},
+    {"{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{}},{\"integerValue\":1}]}", "Expected groups to be MAP_VALUE", 501, 400, NULL},
+    {"{\"name\":\"distinct\",\"args\":[]}", "takes [1..1] argument(s), received 0", 400, 400, NULL},
+    {"{\"name\":\"union\",\"args\":[{\"integerValue\":1}]}", "Expected other to be PIPELINE_VALUE", 400, 400, NULL},
+    {"{\"name\":\"sample\",\"args\":[{\"integerValue\":1},{\"stringValue\":\"documents\"},{\"integerValue\":1}]}", "received 3", 501, 400, NULL},
+    {"{\"name\":\"unnest\",\"args\":[{\"integerValue\":1},{\"integerValue\":2}]}", "must be an alias", 501, 501, "is unsupported locally"},
+    {"{\"name\":\"replace_with\",\"args\":[]}", "takes 1..=2", 501, 501, "is unsupported locally"},
+    {"{\"name\":\"search\",\"options\":{\"limit\":{\"integerValue\":-1}}}", "nonnegative integer", 501, 400, NULL},
+    {"{\"name\":\"search\",\"options\":{\"bad\\n\":{\"integerValue\":1}}}", "bad\\\\n", 501, 400, NULL},
+    {"{\"name\":\"find_nearest\",\"args\":[]}", "takes 3 argument(s), got 0", 501, 501, "is unsupported locally"},
+    {"{\"name\":\"find_nearest\",\"args\":[{\"fieldReferenceValue\":\"vec\"},{\"integerValue\":1},{\"stringValue\":\"cosine\"}]}", "argument 1 must be a vector value", 501, 501, "is unsupported locally"},
+    {"{\"name\":\"find_nearest\",\"args\":[{\"fieldReferenceValue\":\"vec\"},{\"mapValue\":{}},{\"stringValue\":\"other\"}]}", "argument 2 must be a distance measure", 501, 501, "is unsupported locally"},
+    {"{\"name\":\"find_nearest\",\"args\":[{\"fieldReferenceValue\":\"vec\"},{\"mapValue\":{}},{\"stringValue\":\"cosine\"}],\"options\":{\"limit\":{\"integerValue\":0}}}", "must be a positive integer", 501, 501, "is unsupported locally"}
+  };
+  for (unsigned strict = 0; strict < 2; ++strict) {
+    svc.profile.kind = strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+    for (size_t i = 0; i < sizeof(refusals)/sizeof(*refusals); ++i) {
+      char request[1024];
+      snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},%s]}}}", refusals[i].stage);
+      unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
+      CHECK(code == (strict ? refusals[i].strict : refusals[i].emulator));
+      const char *expected = !strict && refusals[i].alternate ? refusals[i].alternate : refusals[i].text;
+      CHECK(fsc_has(body, expected));
+      if (strstr(expected, "takes 3 argument")) CHECK(fsc_has(body, "this text is not observed locally"));
+    }
+    static const struct { const char *values, *error; } vectors[] = {
+      {"", "Cannot have a zero length vector."},
+      {"{\"doubleValue\":\"Infinity\"}", "between 1 and 2048 finite dimensions"},
+      {"{\"doubleValue\":\"NaN\"}", "between 1 and 2048 finite dimensions"},
+      {"{\"doubleValue\":0}", "COSINE_DISTANCE_ON_ZERO_VECTOR"}
+    };
+    for (size_t i = 0; i < sizeof(vectors)/sizeof(*vectors); ++i) {
+      char request[1024];
+      snprintf(request, sizeof(request), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"pipe\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"vec\"},\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[%s]}}}}},\"distanceMeasure\":\"COSINE\",\"limit\":2}}}", vectors[i].values);
+      unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", request, &body);
+      if (!strict && i == 3) CHECK(code == 200 && !fsc_has(body, "document"));
+      else CHECK(code == 400 && fsc_has(body, vectors[i].error));
+    }
+  }
+  svc.profile.kind = FEMU_PROFILE_EMULATOR;
+  /* Do not echo an oversized key or cut through a UTF-8 sequence. */
+  for (unsigned length = 1024; length <= 1025; ++length) {
+    char key[1026], request[2048];
+    memset(key, 'x', length);
+    key[length] = 0;
+    static const char *const templates[] = {
+      "{\"structuredPipeline\":{\"options\":{\"%s\":{\"integerValue\":1}}}}",
+      "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"where\",\"args\":[{\"integerValue\":1}],\"options\":{\"%s\":{\"integerValue\":1}}}]}}}",
+      "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"integerValue\":1},{\"stringValue\":\"%s\"}]}]}}}"
+    };
+    for (size_t j = 0; j < sizeof(templates)/sizeof(*templates); ++j) {
+      snprintf(request, sizeof(request), templates[j], key);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 400);
+      CHECK(fsc_has(body, length == 1024 ? key : "..."));
+      if (length == 1025) CHECK(!fsc_has(body, key));
+    }
+  }
+  uint64_t sample_requests = svc.fs_sample_requests;
+  static const char *const valid[] = {
+    "{\"name\":\"sample\",\"args\":[{\"integer_value\":\"0\"},{\"string_value\":\"percent\"}]}",
+    "{\"name\":\"sample\",\"args\":[{\"integerValue\":1},{\"stringValue\":\"percent\"}]}",
+    "{\"name\":\"replace_with\",\"args\":[{\"pipelineValue\":null,\"field_reference_value\":\"nested\"}]}"
+  };
+  for (size_t i = 0; i < sizeof(valid)/sizeof(*valid); ++i) {
+    char request[512];
+    snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},%s]}}}", valid[i]);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200);
+  }
+  svc.fs_sample_requests = sample_requests;
+  const char *unicode = femu_pipeline_suffix(&arena, "", femu_slice_from_cstr("\xc2\x80\xc2\xa0"));
+  CHECK(unicode && !strcmp(unicode, "\\u0080\xc2\xa0"));
+  const char *escaped = femu_pipeline_suffix(&arena, "", femu_slice_from_bytes((const uint8_t *)"\0\r\n\x1f \x7f", 6));
+  CHECK(escaped && !strcmp(escaped, "\\u0000\\u000d\\u000a\\u001f \\u007f"));
+  femu_arena_t large;
+  CHECK(femu_arena_init(&large, 8U * 1024U * 1024U));
+  char dimensions[65536];
+  size_t used = 0;
+  for (size_t i = 1; i <= 2049; ++i) {
+    used += (size_t)snprintf(dimensions + used, sizeof(dimensions) - used, "%s{\"doubleValue\":1}", i == 1 ? "" : ",");
+    if (i < 2048) continue;
+    char request[66000];
+    snprintf(request, sizeof(request), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"pipe\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"vec\"},\"queryVector\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[%s]}}}}},\"distanceMeasure\":\"COSINE\",\"limit\":2}}}", dimensions);
+    unsigned code = fsc_req(&svc, &large, now, "POST", FSC_DOCS ":runQuery", "", "owner", request, &body);
+    CHECK(i == 2048 ? code == 200 : code == 400 && fsc_has(body, "between 1 and 2048 finite dimensions"));
+    if (i == 2048) {
+      char *invalid = strstr(request, "doubleValue");
+      CHECK(invalid != NULL);
+      memmove(invalid + 16, invalid + 14, strlen(invalid + 14) + 1);
+      memcpy(invalid, "stringValue\":\"x\"", 16);
+      CHECK(fsc_req(&svc, &large, now, "POST", FSC_DOCS ":runQuery", "", "owner", request, &body) == 400);
+      CHECK(fsc_has(body, "vector element is not a number"));
+    }
+  }
+  femu_arena_destroy(&large);
+  /* find_nearest: a zero vector on either side has no distance under any measure. Only strict refuses a value that is
+   * no vector; the emulator profile skips the row, as both skip another dimension. */
+#define FSC_VECTOR(x, y) "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":" x "},{\"doubleValue\":" y "}]}}}}}"
+  static const char *const measures[] = {"euclidean", "cosine", "dot_product"};
+  static const struct { const char *row, *query; unsigned emulator, strict; bool hit; } sides[] = {
+    {FSC_VECTOR("0.0", "2.0"), FSC_VECTOR("3.0", "4.0"), 200U, 200U, true},
+    {FSC_VECTOR("0.0", "-0.0"), FSC_VECTOR("3.0", "4.0"), 501U, 501U, false},
+    {FSC_VECTOR("3.0", "4.0"), FSC_VECTOR("0.0", "0.0"), 501U, 501U, false},
+    {FSC_VECTOR("1e300", "1e300"), FSC_VECTOR("1e300", "-1e300"), 0U, 0U, false},
+    {"{\"integerValue\":\"1\"}", FSC_VECTOR("3.0", "4.0"), 200U, 501U, false},
+  };
+  for (size_t m = 0; m < 3U; ++m) {
+    for (size_t i = 0; i < 2U * sizeof(sides) / sizeof(*sides); ++i) {
+      size_t row = i / 2U;
+      svc.profile.kind = i % 2U ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+      unsigned want = i % 2U ? sides[row].strict : sides[row].emulator;
+      bool hit = sides[row].hit;
+      /* The squares of 1e300 overflow, and only the Euclidean distance scales them down. */
+      if (!want) want = m == 0U ? 200U : 501U, hit = m == 0U;
+      char request[2048];
+      CHECK(snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},"
+                     "{\"name\":\"add_fields\",\"args\":[{\"mapValue\":{\"fields\":{\"side\":%s}}}]},{\"name\":\"find_nearest\",\"args\":[{\"fieldReferenceValue\":\"side\"},%s,"
+                     "{\"stringValue\":\"%s\"}],\"options\":{\"limit\":{\"integerValue\":\"1\"},\"distance_field\":{\"fieldReferenceValue\":\"gap\"}}}]}}}",
+                     sides[row].row, sides[row].query, measures[m]) < (int)sizeof(request));
+      unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
+      if (code != want) fprintf(stderr, "%s row %zu: %u, %.*s\n", measures[m], i, code, (int)body.len, body.ptr);
+      CHECK(code == want && fsc_has(body, "\"gap\"") == hit);
+      CHECK(want == 200U || fsc_has(body, row == 4U ? "find_nearest: non-vector field;" : "find_nearest: non-finite or zero vector distance;"));
+    }
+  }
+  svc.profile.kind = FEMU_PROFILE_EMULATOR;
+  /* Rows without a distance come before the rows that have one, and one row lies on each threshold. */
+  static const struct { const char *id, *value; } near[] = {
+    {"a", "{\"integerValue\":\"1\"}"}, {"b", "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1}]}}}}}"},
+    {"c", FSC_VECTOR("0.0", "0.0")}, {"d", FSC_VECTOR("1.7e308", "1.7e308")}, {"e", FSC_VECTOR("3.0", "4.0")}, {"f", FSC_VECTOR("0.0", "1.0")},
+  };
+  for (size_t i = 0; i < sizeof(near) / sizeof(*near); ++i) {
+    char path[128], fields[512];
+    snprintf(path, sizeof(path), "%s/near/%s", FSC_DOCS, near[i].id);
+    snprintf(fields, sizeof(fields), "{\"fields\":{\"v\":%s}}", near[i].value);
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", path, "", "owner", fields, &body) == 200U);
+  }
+  static const struct { const char *measure, *threshold, *order; } ranks[] = {
+    {"EUCLIDEAN", "", "fce"}, {"EUCLIDEAN", ",\"distanceThreshold\":1.0", "fc"}, {"COSINE", "", "fed"},
+    {"COSINE", ",\"distanceThreshold\":0.25", "fe"}, {"DOT_PRODUCT", "", "defc"}, {"DOT_PRODUCT", ",\"distanceThreshold\":1.0", "def"},
+  };
+  for (size_t i = 0; i <= sizeof(ranks) / sizeof(*ranks); ++i) {
+    char request[1024], order[8] = "";
+    bool pipeline = i == sizeof(ranks) / sizeof(*ranks);
+    if (pipeline) {
+      CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/near/c", "", "owner", "", &body) == 200U);
+      CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/near/d", "", "owner", "", &body) == 200U);
+      snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/near\"}]},"
+               "{\"name\":\"find_nearest\",\"args\":[{\"fieldReferenceValue\":\"v\"},%s,{\"stringValue\":\"euclidean\"}],"
+               "\"options\":{\"limit\":{\"integerValue\":\"9\"},\"distance_field\":{\"fieldReferenceValue\":\"gap\"}}}]}}}", FSC_VECTOR("0.0", "1.0"));
+    } else {
+      snprintf(request, sizeof(request), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"near\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},"
+               "\"queryVector\":%s,\"distanceMeasure\":\"%s\",\"limit\":9%s}}}", FSC_VECTOR("0.0", "1.0"), ranks[i].measure, ranks[i].threshold);
+    }
+    CHECK(fsc_req(&svc, &arena, now, "POST", pipeline ? FSC_DOCS ":executePipeline" : FSC_DOCS ":runQuery", "", "owner", request, &body) == 200U);
+    size_t used = 0;
+    for (size_t at = 0; at + 6U < body.len && used + 1U < sizeof(order); ++at)
+      if (!memcmp(body.ptr + at, "/near/", 6U)) order[used++] = (char)body.ptr[at + 6U];
+    const char *want = pipeline ? "fe" : ranks[i].order;
+    if (strcmp(order, want)) fprintf(stderr, "nearest row %zu: %s, want %s\n", i, order, want);
+    CHECK(!strcmp(order, want));
+  }
+  const char *scalars = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{"
+#define FSC_DISTANCE(name) "\"" name "\":{\"functionValue\":{\"name\":\"" name "\",\"args\":[" FSC_VECTOR("3.0", "0.0") "," FSC_VECTOR("3.0", "4.0") "]}}"
+      FSC_DISTANCE("dot_product") "," FSC_DISTANCE("euclidean_distance") "," FSC_DISTANCE("cosine_distance") "}}}]}]}}}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", scalars, &body) == 200U);
+  CHECK(fsc_has(body, "\"dot_product\":{\"doubleValue\":9") && fsc_has(body, "\"euclidean_distance\":{\"doubleValue\":4") &&
+        fsc_has(body, "\"cosine_distance\":{\"doubleValue\":0.4"));
+#undef FSC_DISTANCE
+#undef FSC_VECTOR
   const char *catalog = "[{\"index\":{\"name\":\"projects/p1/databases/(default)/collectionGroups/pipe/indexes/words\",\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"title\",\"searchConfig\":{\"textSpec\":{\"indexSpecs\":[{\"indexType\":\"TOKENIZED\",\"matchType\":\"MATCH_GLOBALLY\"}]}}}]},\"xFirebaseTestd\":{\"state\":\"READY\"}}]";
   femu_json_val_t entries;
   CHECK(femu_json_parse(femu_slice_from_cstr(catalog), &arena, &entries) == FEMU_JSON_OK);
@@ -63,6 +282,21 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   const char *ranked = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/book\"}]},{\"name\":\"search\",\"options\":{\"query\":{\"functionValue\":{\"name\":\"document_matches\",\"args\":[{\"stringValue\":\"coffee\"}]}},\"add_fields\":{\"mapValue\":{\"fields\":{\"rank\":{\"functionValue\":{\"name\":\"score\"}}}}},\"sort\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"expression\":{\"functionValue\":{\"name\":\"score\"}},\"direction\":{\"stringValue\":\"descending\"}}}}]}},\"limit\":{\"integerValue\":\"1\"}}}]}}}";
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", ranked, &body) == 200U);
   CHECK(fsc_has(body, "/book/b") && !fsc_has(body, "/book/a") && fsc_has(body, "\"rank\":{\"doubleValue\":0.75595"));
+  /* Words that follow each other as in the query add to the score. */
+  double order_rank[2] = {0.0, 0.0};
+  for (size_t i = 0; i < 2U; ++i) {
+    char request[1024];
+    const char *word = strstr(ranked, "coffee");
+    snprintf(request, sizeof(request), "%.*s%s%s", (int)(word - ranked), ranked, i ? "coffee hot" : "hot coffee", word + 6);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
+    char text[2048];
+    snprintf(text, sizeof(text), "%.*s", (int)body.len, (const char *)body.ptr);
+    const char *rank = strstr(text, "\"rank\":{\"doubleValue\":");
+    CHECK(rank != NULL && strstr(text, "/book/a") != NULL);
+    order_rank[i] = strtod(rank + 22, NULL);
+  }
+  if (fabs(order_rank[0] - order_rank[1] - 0.3) > 1e-12) fprintf(stderr, "ranks %.17g %.17g\n", order_rank[0], order_rank[1]);
+  CHECK(fabs(order_rank[0] - order_rank[1] - 0.3) <= 1e-12);
   static const struct { const char *query, *hit, *skip; } lexical[] = {
     {"\"STRASSE 東\"", "/book/b", "/book/a"},
     {"\"coffee -straße\"", "/book/a", "/book/b"},
@@ -117,6 +351,14 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   CHECK(fsc_has(body, "\"digits\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"1\"},{\"stringValue\":\"2\"}]}}"));
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"integerValue\":\"2\"},{\"stringValue\":\"percent\"}]}]}}}", &body) == 400U);
   CHECK(fsc_has(body, "between 0.0 and 1.0"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"doubleValue\":\"NaN\"},{\"stringValue\":\"percent\"}]}]}}}", &body) == 400U);
+  CHECK(fsc_has(body, "between 0.0 and 1.0"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"doubleValue\":-0.1},{\"stringValue\":\"percent\"}]}]}}}", &body) == 400U);
+  CHECK(fsc_has(body, "between 0.0 and 1.0"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"doubleValue\":0.0},{\"stringValue\":\"percent\"}]}]}}}", &body) == 200U);
+  CHECK(!fsc_has(body, "/pipe/a") && !fsc_has(body, "/pipe/b"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"sample\",\"args\":[{\"doubleValue\":1.0},{\"stringValue\":\"percent\"}]}]}}}", &body) == 200U);
+  CHECK(fsc_has(body, "/pipe/a") && fsc_has(body, "/pipe/b"));
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"regex_find\",\"args\":[{\"stringValue\":\"ab\"},{\"stringValue\":\"(a)(b)\"}]}}}}}]}]}}}", &body) == 400U);
   CHECK(fsc_has(body, "At most one capture group"));
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"timestamp_extract\",\"args\":[{\"functionValue\":{\"name\":\"unix_seconds_to_timestamp\",\"args\":[{\"integerValue\":\"0\"}]}},{\"stringValue\":\"day\"},{\"stringValue\":\"Not/AZone\"}]}}}}}]}]}}}", &body) == 400U);

@@ -27,7 +27,8 @@ def daemon(binary, root, services, *flags, refused=False):
             while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
                 time.sleep(.02)
             if refused:
-                assert proc.poll() in (1, 2) and not ready.exists()
+                if proc.poll() not in (1, 2) or ready.exists():
+                    raise AssertionError("Expected exit status 1 or 2 without a ready file")
                 yield None
                 return
             if not ready.exists():
@@ -49,7 +50,8 @@ def daemon(binary, root, services, *flags, refused=False):
             yield call
         finally:
             output = proc.communicate(timeout=10)[0]
-        assert proc.returncode == 0 and not ready.exists(), output
+        if proc.returncode != 0 or ready.exists():
+            raise AssertionError(output)
 
 
 def macos_acl(binary, root):

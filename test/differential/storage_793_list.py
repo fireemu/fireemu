@@ -117,7 +117,8 @@ def observe(binary, reference, profile, rows, cases, queries, glob_cases):
             try:
                 deadline = time.monotonic() + 15
                 while not ready.exists():
-                    assert child.poll() is None and time.monotonic() < deadline
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError("Daemon exited or timed out during startup")
                     time.sleep(.02)
                 host = json.loads(ready.read_text())["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
                 assert request(host, "PATCH", BASE, b'{"versioning":{"enabled":true}}', {"Content-Type": "application/json"})[0] == 200

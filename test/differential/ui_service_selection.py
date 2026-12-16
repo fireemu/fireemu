@@ -41,7 +41,7 @@ def wait_ready(process, ready, log):
             if address:
                 return state, int(address[1])
         time.sleep(0.01)
-    raise AssertionError(f"Missing UI address, daemon exit code {process.poll()}")
+    raise AssertionError(f"Missing UI address, daemon exit code {process.poll()}: {log.read_text()[-1000:]}")
 
 
 def inspect_ui(state, port, row, index_path):

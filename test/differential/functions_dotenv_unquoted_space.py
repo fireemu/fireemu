@@ -82,7 +82,8 @@ exports.readValues = onRequest((req, res) => {{
         try:
             limit = time.monotonic() + 20
             while not ready.exists():
-                assert child.poll() is None and time.monotonic() < limit, log.read_text()
+                if child.poll() is not None or time.monotonic() >= limit:
+                    raise AssertionError(log.read_text())
                 time.sleep(0.05)
             address = json.loads(ready.read_text())["environment"]["FIREEMU_FUNCTIONS_HOST"]
             assert address.startswith("127.0.0.1:"), address
@@ -100,7 +101,8 @@ exports.readValues = onRequest((req, res) => {{
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=3)
-        assert child.returncode == 0 and not ready.exists(), log.read_text()
+        if child.returncode != 0 or ready.exists():
+            raise AssertionError(log.read_text())
     return [result[key] for key in keys]
 
 

@@ -24,7 +24,8 @@ def exercise(binary, profile, reference):
             for _ in range(200):
                 if ready.exists():
                     break
-                assert child.poll() is None
+                if child.poll() is not None:
+                    raise AssertionError("Daemon exited early")
                 time.sleep(.02)
             started = json.loads(ready.read_text())
             auth = started['environment']['FIREBASE_AUTH_EMULATOR_HOST']

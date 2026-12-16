@@ -70,7 +70,15 @@ def case(binary, profile):
             if cli_args.transform_only:
                 def patch(name, fields):
                     assert request(host, "PATCH", path + "/items/" + name, {"fields": fields})[0] == 200
-                results = transform.cases(run, collection, patch)
+                def grpc_run(step):
+                    return transform.grpc_diagnostic(host, pathlib.Path(d), step)
+                results = transform.cases(run, collection, patch, grpc_run)
+                results["snake-source"] = request(host, "POST", path + ":executePipeline", {
+                    "structured_pipeline": {"pipeline": {"stages": [
+                        transform.stage("collection", {"reference_value": "/items", "pipeline_value": None}),
+                        transform.stage("where", {"function_value": transform.stage("greater_than", {"field_reference_value": "v"}, {"integer_value": "1"})})
+                    ]}}})
+                results.update(transform.nearest(lambda method, suffix, body: request(host, method, path + suffix, body), grpc_run))
                 for op in ("regex_find", "regex_find_all"):
                     for subject, pattern in (("aa", "a*"), ("aab", "a*"), ("aé", "a|$"), ("é界", "a*"), ("aaé界", "(a+)?"), ("éa", "(a+)?")):
                         expr = transform.function(op, transform.string(subject), transform.string(pattern))
@@ -279,9 +287,12 @@ def case(binary, profile):
                     result[f"chain_{i}"] = body
                 result["sort_first"] = run([sort, remove])
                 assert result["sort_first"][0] == 200
+                for i, invalid in enumerate(([], [{"integerValue": "1"}])):
+                    result[f"refused_{i}"] = run([empty, {"name": "remove_fields", "args": invalid}])
+                # No stored value is 32 levels deep, so the path removes nothing. C does not read a path that long.
+                deep = {"name": "remove_fields", "args": [{"fieldReferenceValue": ".".join(["v"] * 32)}]}
+                assert run([empty, deep])[0] == (501 if binary == BINARIES[1] else 200)
                 if binary == BINARIES[1]:
-                    for invalid in ([], [{"integerValue": "1"}], [{"fieldReferenceValue": ".".join(["v"] * 32)}]):
-                        assert run([empty, {"name": "remove_fields", "args": invalid}])[0] == 501
                     for unsupported in ([remove, select], [select, remove]):
                         assert run(unsupported)[0] == 501
                 return result

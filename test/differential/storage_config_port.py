@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 from storage_gcs_cancel_id import request
 from storage_max_object_bytes import BUCKET, launch_command
 
+from fixed_ports import bind_fixed
+
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/storage-config-port.tsv"
 NUMBER_TABLE = TABLE.with_name("firebase-port-number.tsv")
@@ -46,14 +48,16 @@ def run(binary, reference, root, config, firebase, selection, flags, send_flag=T
             while not ready.exists():
                 if child.poll() is not None:
                     error = child.stderr.read()
-                    assert child.returncode > 0 and b"Sanitizer" not in error, (binary, error)
+                    if child.returncode <= 0 or b'Sanitizer' in error:
+                        raise AssertionError((binary, error))
                     for line in error.splitlines():
                         if line.startswith(b"error: firebase.json: emulators."):
                             return line.split(b"firebase.json: ")[-1].decode()
                     if b"firebase.json does not parse" in error:
                         return "invalid document"
                     return "invalid flag" if b"--storage-port" in error else "bind failed"
-                assert time.monotonic() < deadline, binary
+                if time.monotonic() >= deadline:
+                    raise AssertionError(binary)
                 time.sleep(.01)
             started = True
             env = json.loads(ready.read_text())["environment"]
@@ -77,12 +81,13 @@ def run(binary, reference, root, config, firebase, selection, flags, send_flag=T
                 child.kill()
                 child.wait(8)
             if started:
-                assert child.returncode == 0, child.stderr.read()
+                if child.returncode != 0:
+                    raise AssertionError(child.stderr.read())
 
 
 def reserve(stack):
     sock = stack.enter_context(socket.socket())
-    sock.bind(("127.0.0.1", 0))
+    bind_fixed(sock)
     return sock
 
 

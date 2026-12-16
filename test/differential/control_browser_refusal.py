@@ -51,7 +51,8 @@ def daemon(binary, reference):
             try:
                 deadline = time.monotonic() + 20
                 while not ready.is_file():
-                    assert child.poll() is None and time.monotonic() < deadline, log.name
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError(log.name)
                     time.sleep(.02)
                 descriptor = json.loads(ready.read_text())
                 base = "http://" + urlsplit(descriptor["controlUrl"]).netloc

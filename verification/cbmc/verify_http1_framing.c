@@ -176,6 +176,9 @@ void proof_transfer_codings_quoted_comma(void) {
 
 /* A coding list with a final `chunked` after other codings, no Content-Length and HTTP/1.1 is answered 501. */
 void proof_unsupported_coding(void) {
+  bool absolute = nondet_u8() != 0;
+  uint8_t slot = femu_http1_host_slot(absolute);
+  assert(slot == (absolute ? 1 : 0));
   size_t count = nondet_size();
   bool last = nondet_size() != 0U;
   bool invalid = nondet_size() != 0U;

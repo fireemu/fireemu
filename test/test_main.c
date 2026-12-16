@@ -23,6 +23,8 @@
 #include <unistd.h>
 
 #include "femu_process_group.h"
+#include "femu_count_power.h"
+#include "femu_vector_distance.h"
 #include "../native/toml/femu_toml.h"
 #include "../tools/femu_cli_doctor.h"
 #include "../tools/femu_cli_loopback.h"
@@ -4725,6 +4727,8 @@ static FEMU_TEST_NOINLINE void test_re2_large_miss(void) {
   femu_re2_destroy(&prog);
 }
 
+static void check_regex_http(const char *condition, const char *fault, uint16_t expected);
+
 static FEMU_TEST_NOINLINE void test_regex_oom(void) {
   extern _Thread_local bool femu_test_fail_scratch_alloc, femu_test_fail_compile_alloc;
   extern femu_svc_err_t femu_test_pipeline_match(femu_arena_t *, femu_value_t *);
@@ -4745,21 +4749,31 @@ static FEMU_TEST_NOINLINE void test_regex_oom(void) {
                                "'x'.matches(id) || true", "'x'.split(id).size() == 2 || true",
                                "'x'.replace(id, 'y') == 'y' || true"};
   enum { EXPRESSIONS = sizeof(expressions) / sizeof(expressions[0]) };
-  femu_cel_decision_t decisions[2][EXPRESSIONS];
-  for (size_t i = 0; i < EXPRESSIONS; ++i)
-    decisions[0][i] = cel_probe_decision(&arena, expressions[i], FEMU_CEL_METHOD_GET);
   femu_test_fail_compile_alloc = false;
-  femu_test_fail_scratch_alloc = true;
-  for (size_t i = 0; i < EXPRESSIONS; ++i)
-    decisions[1][i] = cel_probe_decision(&arena, expressions[i], FEMU_CEL_METHOD_GET);
-  femu_test_fail_scratch_alloc = false;
+  FILE *cases = fopen("verification/pict/cel_regex_oom.tsv", "r");
+  char rules[256], fault[16];
+  CHECK(cases && fgets(rules, sizeof(rules), cases));
+  size_t i, rows = 0;
+  int later;
+  while (fscanf(cases, "%zu%d%15s", &i, &later, fault) == 3) {
+    CHECK(i < EXPRESSIONS && (later == 0 || later == 1));
+    snprintf(rules, sizeof(rules), "%s%s", expressions[i], later ? "; allow get: if true" : "");
+    femu_test_fail_compile_alloc = !strcmp(fault, "compile");
+    femu_test_fail_scratch_alloc = !strcmp(fault, "scratch");
+    CHECK(femu_test_fail_compile_alloc || femu_test_fail_scratch_alloc || !strcmp(fault, "none"));
+    femu_cel_decision_t got = cel_probe_decision(&arena, rules, FEMU_CEL_METHOD_GET);
+    femu_test_fail_compile_alloc = femu_test_fail_scratch_alloc = false;
+    /* Splitting the whole string drops trailing empty parts. */
+    femu_cel_decision_t normal = i == 1 && !later ? FEMU_CEL_DECISION_DENY : FEMU_CEL_DECISION_ALLOW;
+    CHECK(got == (!strcmp(fault, "none") ? normal : FEMU_CEL_DECISION_HARD_ERROR));
+    check_regex_http(rules, fault, got == FEMU_CEL_DECISION_ALLOW ? 404U : 403U);
+    rows++;
+  }
+  CHECK(feof(cases) && !ferror(cases) && rows == EXPRESSIONS * 6);
+  fclose(cases);
   CHECK(rc == FEMU_SVC_ERR_OOM);
   CHECK(glob == -1 && regex == -1);
   CHECK(literal == FEMU_CEL_ERR_OOM);
-  for (size_t i = 0; i < EXPRESSIONS; ++i) {
-    CHECK(decisions[0][i] == FEMU_CEL_DECISION_HARD_ERROR);
-    CHECK(decisions[1][i] == FEMU_CEL_DECISION_HARD_ERROR);
-  }
   CHECK(femu_test_hosting_match(false) == 1 && femu_test_hosting_match(true) == 1);
   CHECK(femu_test_pipeline_match(&arena, &result) == FEMU_SVC_OK && result.kind == FEMU_VAL_BOOL && result.u.bool_val);
   femu_arena_destroy(&arena);
@@ -8123,6 +8137,7 @@ static FEMU_TEST_NOINLINE void run_pict_firestore_tx_agg_vector(void) {
         CHECK(gst == (rules_deny ? FEMU_GRPC_PERMISSION_DENIED : FEMU_GRPC_OK));
       }
     } else if (strcmp(feat, "FindNearestVector") == 0) {
+      svc.profile.kind = FEMU_PROFILE_STRICT;
       const bool expect_zero_cos_err = (!rules_deny && strcmp(dcase, "DimOrNormEdge") == 0);
       if (!is_grpc) {
         hreq.method = femu_slice_from_cstr("POST");
@@ -8422,7 +8437,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
-  /* Zero query vector with `COSINE` -> `400` 1-element JSON array `[{"error":...}]` */
+  /* The emulator skips every candidate for a zero COSINE query. */
   static const char kZeroCos[] =
       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"vecs\"}],"
       "\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},"
@@ -8435,7 +8450,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
   const char *zb = strstr((const char *)resp, "\r\n\r\n");
-  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL && zb != NULL && zb[4] == '[');
+  CHECK(strstr((const char *)resp, "200 OK") != NULL && zb && strstr(zb, "readTime") && !strstr(zb, "document"));
 
   /* `:runAggregationQuery` over `findNearest(EUCLIDEAN)` summing `distanceResultField` (`0.0 + 5.0 = 5.0`) */
   static const char kAggVec[] =
@@ -21098,7 +21113,7 @@ static void check_pipeline_empty_source(void) {
       CHECK(status == (strict ? 12U : 3U) && frames == NULL && length == 0U && !mutated);
       CHECK(message && strcmp(message, expected) == 0);
       femu_http_header_t headers[2];
-      CHECK(femu_services_grpc_error_headers(message, headers) == 1U);
+      CHECK(femu_services_grpc_error_headers("/google.firestore.v1.Firestore/ExecutePipeline", status, message, headers) == 1U);
       CHECK(fsc_is(headers[0].name, "fireemu-code"));
       CHECK(fsc_is(headers[0].value, strict ? "FS_PIPE_UNSUPPORTED_STAGE" : "FS_PIPE_INVALID"));
     }
@@ -29781,7 +29796,24 @@ static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
   CHECK(RFC9112("GET http://[::1]:9/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
   /* The target's authority is the request's host (RFC 9112 section 3.2.2), so the Host guard sees it too. */
   CHECK(RFC9112("GET http://attacker.example/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
-  CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\nHost: attacker.example\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\nHost: attacker.example\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_slice_eq(req.headers[0].value, femu_slice_from_cstr("localhost")));
+  CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\nHost: bad host\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  /* HTTP/1.0 may omit Host. The authority still decides, and the handlers still find it. */
+  CHECK(RFC9112("GET http://localhost:81/x HTTP/1.0\r\nA: b\r\n\r\n") == FEMU_WIRE_OK && req.header_count == 2U);
+  CHECK(femu_slice_eq(req.headers[1].name, femu_slice_from_cstr("host")) &&
+        femu_slice_eq(req.headers[1].value, femu_slice_from_cstr("localhost:81")));
+  CHECK(RFC9112("GET http://attacker.example/x HTTP/1.0\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  /* The added field counts against the field limit. */
+  for (size_t fields = FEMU_HTTP1_MAX_HEADERS - 1U; fields <= FEMU_HTTP1_MAX_HEADERS; fields++) {
+    char full[1024] = "GET http://localhost/x HTTP/1.0\r\n";
+    for (size_t i = 0U; i < fields; i++) strcat(full, "A: b\r\n");
+    strcat(full, "\r\n");
+    CHECK(rfc9112_parse(full, strlen(full), &req) == (fields < FEMU_HTTP1_MAX_HEADERS ? FEMU_WIRE_OK : FEMU_WIRE_ERR_HEADER_TOO_LARGE));
+  }
+  CHECK(RFC9112("GET /x HTTP/1.0\r\n\r\n") == FEMU_WIRE_OK && req.header_count == 0U);
+  CHECK(femu_wire_sniff_connection_proto(femu_slice_from_cstr("PRI / HTTP/1.1\r\n")) == FEMU_CONN_PROTO_HTTP1);
   /* Userinfo is an error (RFC 9110 section 4.2.4); other schemes and an empty host (RFC 9110 section 4.2.1) are refused
    * with 400, before the Host policy. */
   CHECK(RFC9112("GET http://u@localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
@@ -30747,6 +30779,24 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_strict_firestore_3.inc"
 #include "test_fs_rest_field_masks.inc"
 #include "test_strict_firestore_4.inc"
+
+/* The document is absent. A permitted request reaches the lookup (404), a denied one stops at 403. */
+static void check_regex_http(const char *condition, const char *fault, uint16_t expected) {
+  extern _Thread_local bool femu_test_fail_scratch_alloc, femu_test_fail_compile_alloc;
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  char source[512];
+  snprintf(source, sizeof(source), "rules_version = '2'; service cloud.firestore { match "
+           "/databases/{db}/documents/probe/{id} { allow get: if %s; } }", condition);
+  CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(source), NULL, NULL) == FEMU_CEL_OK);
+  femu_test_fail_compile_alloc = !strcmp(fault, "compile");
+  femu_test_fail_scratch_alloc = !strcmp(fault, "scratch");
+  uint16_t status = sf4_get(&c, NULL, "probe/x");
+  femu_test_fail_compile_alloc = femu_test_fail_scratch_alloc = false;
+  CHECK(status == expected);
+  sf_close(&c);
+}
+
 #include "test_strict_storage.inc"
 #include "test_strict_storage_2.inc"
 #include "test_strict_storage_3.inc"
@@ -30788,6 +30838,33 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
   const uint16_t ports[] = {srv.bound_firestore_port, srv.bound_storage_port, srv.bound_product_port[FEMU_PRODUCT_DATABASE]};
   for (size_t i = 0U; i < sizeof(ports) / sizeof(ports[0]); i++) {
     CHECK(ports[i] != 0U);
+    static const char *const partial[] = {
+        "Content-Length: 9\r\n\r\ntrue",
+        "Transfer-Encoding: chunked\r\n\r\n4\r\ntrue\r\n"};
+    for (size_t j = 0; j < 2; ++j) {
+      int fd = socket(AF_INET, SOCK_STREAM, 0);
+      struct sockaddr_in addr = {0};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(ports[i]);
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      CHECK(fd >= 0 && connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
+      int len = snprintf(req, sizeof(req), "PUT /cut.json?ns=demo-test HTTP/1.1\r\nHost: localhost\r\n%s", partial[j]);
+      CHECK(len > 0 && (size_t)len < sizeof(req) && write(fd, req, (size_t)len) == len);
+      CHECK(shutdown(fd, SHUT_WR) == 0 && femu_set_nonblocking_cloexec(fd));
+      size_t used = 0;
+      for (int spin = 0; spin < 200 && used < 12; ++spin) {
+        (void)femu_server_step(&srv, 1);
+        ssize_t count = read(fd, resp + used, sizeof(resp) - used);
+        if (count > 0) used += (size_t)count;
+        if (count == 0) break;
+      }
+      close(fd);
+      CHECK(used >= 12 && !memcmp(resp, "HTTP/1.1 400", 12));
+    }
+    if (ports[i] == srv.bound_product_port[FEMU_PRODUCT_DATABASE]) {
+      s3_send(&srv, ports[i], "GET", "/cut.json?ns=demo-test", NULL, NULL, 0U, resp, sizeof(resp));
+      CHECK(s3_is(resp, 200, "null"));
+    }
     char absolute[64];
     snprintf(absolute, sizeof(absolute), "http://127.0.0.1:%u?ns=demo-test&alt=media", (unsigned)ports[i]);
     s3_send(&srv, ports[i], "GET", "/?ns=demo-test&alt=media", NULL, NULL, 0U, want, sizeof(want));

@@ -208,7 +208,7 @@ static FEMU_TEST_NOINLINE void test_logging_websocket(void) {
     char status[13] = {0};
     log_test_read(pair[0], status, 12);
     bool forbidden = !strcmp(host, "foreign") || !strcmp(origin, "foreign");
-    CHECK(!strcmp(status, forbidden ? "HTTP/1.1 403" : !strcmp(upgrade, "other") ? "HTTP/1.1 400" : "HTTP/1.1 101"));
+    CHECK(!strcmp(status, !strcmp(host, "absent") ? "HTTP/1.1 400" : forbidden ? "HTTP/1.1 403" : !strcmp(upgrade, "other") ? "HTTP/1.1 400" : "HTTP/1.1 101"));
     close(pair[0]);
     close(pair[1]);
   }
@@ -227,8 +227,8 @@ static FEMU_TEST_NOINLINE void test_logging_websocket(void) {
     close(pair[0]);
   }
   const char *heads[] = {"GET / HTTP/1.1\r\nHost: remote.example\r\n\r\n",
-                         "GET / HTTP/1.1\r\nOrigin: https://remote.example\r\n\r\n",
-                         "GET / HTTP/1.1\r\nOrigin: http://localhost\r\nOrigin: http://localhost\r\n\r\n",
+                         "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://remote.example\r\n\r\n",
+                         "GET / HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nOrigin: http://localhost\r\n\r\n",
                          "GET / HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n\r\n"};
   for (size_t i = 0; i < 6; i++) {
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
@@ -247,7 +247,7 @@ static FEMU_TEST_NOINLINE void test_logging_websocket(void) {
     }
     char status[13] = {0};
     log_test_read(pair[0], status, 12);
-    CHECK(!strcmp(status, i < 4 ? "HTTP/1.1 403" : i == 4 ? "HTTP/1.1 431" : "HTTP/1.1 408"));
+    CHECK(!strcmp(status, i == 3 ? "HTTP/1.1 400" : i < 4 ? "HTTP/1.1 403" : i == 4 ? "HTTP/1.1 431" : "HTTP/1.1 408"));
     close(pair[0]);
   }
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);

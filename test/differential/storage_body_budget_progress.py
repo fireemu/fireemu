@@ -33,7 +33,8 @@ def exercise(binary, config, reference, profile, rows):
     try:
         deadline = time.monotonic() + 20
         while not ready.exists() and time.monotonic() < deadline:
-            assert child.poll() is None, child.returncode
+            if child.poll() is not None:
+                raise AssertionError(child.returncode)
             time.sleep(.02)
         address = json.loads(ready.read_text())["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
         peer = urllib.parse.urlsplit("http://" + address)
@@ -62,7 +63,8 @@ def exercise(binary, config, reference, profile, rows):
                     preview = conn.sock.recv(4096, socket.MSG_PEEK)
                     if b"\r\n\r\n" in preview:
                         break
-                    assert preview and time.monotonic() < deadline
+                    if not preview or time.monotonic() >= deadline:
+                        raise AssertionError("Missing or late response preview")
                     time.sleep(.01)
                 if preview.startswith(b"HTTP/1.1 100 "):
                     remaining = preview.index(b"\r\n\r\n") + 4

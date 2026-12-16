@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 from cli_auth_file_roundtrip import running
 from config_show_functions import RUNNER, config_row, http_function
 
+from fixed_ports import bind_fixed
+
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/daemon_hub.tsv"
 PROJECT = "demo-hub-test"
 KEY = "FIREBASE_EMULATOR_HUB"
@@ -95,11 +97,13 @@ def exercise(binary, reference, mode, ui, origin, port):
             while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
                 time.sleep(.02)
             if mode == "conflict":
-                assert proc.poll() == 1 and not ready.exists(), log.read_text()
+                if proc.poll() != 1 or ready.exists():
+                    raise AssertionError(log.read_text())
                 diagnostic = log.read_text()
                 assert "127.0.0.1:4400" in diagnostic and os.strerror(errno.EADDRINUSE) in diagnostic, diagnostic
                 return "conflict"
-            assert ready.exists(), log.read_text()
+            if not ready.exists():
+                raise AssertionError(log.read_text())
             info = json.loads(ready.read_text())
             addr = info["environment"].get(KEY)
             if mode in ("disabled", "busy") or (mode == "default" and not addr):
@@ -408,7 +412,7 @@ def main():
                     if exc.errno != errno.EADDRINUSE:
                         raise
             else:
-                sock.bind(("127.0.0.1", 0))
+                bind_fixed(sock)
             if mode == "busy":
                 with tempfile.TemporaryDirectory() as d:
                     result = subprocess.run([binaries[0], "exec", "--only", "auth", "--auth-port", "0", "--", "true"],

@@ -1,8 +1,8 @@
-"""Compare RTDB import, refusal order and body transport with fireemu 0.80.0."""
+"""Compare RTDB import, refusal order and body transport with fireemu 0.80.2."""
 import csv
 import http.client
 import json
-import os
+import re
 from pathlib import Path
 import socket
 import sys
@@ -40,8 +40,13 @@ def exercise(address, profile):
             response = conn.getresponse()
             data = response.read()
             if response.status == 200 and method == "POST":
-                if len(json.loads(data)["name"]) != 20:
-                    raise AssertionError("Invalid push ID length")
+                name = json.loads(data)["name"]
+                if not isinstance(name, str) or not re.fullmatch(r"[-_A-Za-z0-9]{20}", name):
+                    raise AssertionError("Invalid push ID")
+                parent, query = path.split(".json?", 1)
+                status, stored = send("GET", f"{parent}/{name}.json?{query}")
+                if status != 200 or json.loads(stored) != json.loads(body):
+                    raise AssertionError("POST push ID did not resolve to the submitted value")
                 data = send("GET", path)[1]
                 data = sorted(json.dumps(v, sort_keys=True) for v in json.loads(data).values())
             return response.status, data
@@ -50,6 +55,10 @@ def exercise(address, profile):
 
     for ns in imports:
         yield send("GET", "/.json?ns="+ns)
+    posted = send("POST", ROWS, '{"sentinel":42}')
+    if posted[0] != 200:
+        raise AssertionError("Expected a successful POST")
+    yield posted
     with open("verification/pict/ref0800.tsv") as table:
         for row in csv.DictReader(table, delimiter="\t"):
             if row["Profile"] == profile:
@@ -121,8 +130,4 @@ def main():
 
 
 if __name__ == "__main__":
-    # The shared daemon context manager uses assertions to validate readiness and wait for shutdown.
-    if sys.flags.optimize:
-        os.environ.pop("PYTHONOPTIMIZE", None)
-        os.execv(sys.executable, [sys.executable, "-B", __file__, *sys.argv[1:]])
     main()

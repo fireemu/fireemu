@@ -13,6 +13,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from fixed_ports import bind_fixed
+
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / "build/femu_cli"
 RUST = Path("/Users/tk/work/fireemu-fstar/docs.local/handoff/codex-takeover/ref-0793/reference/target/debug/fireemu")
@@ -74,7 +76,8 @@ exports.probe.__trigger = {httpsTrigger:{}};
                 if ready.exists():
                     break
                 time.sleep(.05)
-            assert not busy and ready.exists(), cmd
+            if busy or not ready.exists():
+                raise AssertionError(cmd)
             desc = json.loads(ready.read_text())
             addr = desc["environment"].get(ENV)
             if binary == NATIVE:
@@ -117,7 +120,7 @@ def event(stream):
     return data
 
 
-def observe(binary):
+def observe(binary, reference=False):
     result = []
     with daemon(binary, "auto", config=0, firebase={"port": 0}) as desc:
         env = desc["environment"]
@@ -126,7 +129,12 @@ def observe(binary):
         with (ROOT / "verification/pict/logging.tsv").open() as table:
             for row in csv.DictReader(table, delimiter="\t"):
                 with connect(addr, *row.values()) as (status, _):
-                    result.append(status)
+                    if row["Host"] == "absent":
+                        # RFC 9112 section 3.2 requires 400 even on a WebSocket handshake.
+                        rust = 403 if row["Origin"] == "foreign" else 101 if row["Upgrade"] == "websocket" else 400
+                        assert status == (rust if reference else 400), (row, status)
+                    else:
+                        result.append(status)
         endpoint = ("127.0.0.1", int(addr.rsplit(":", 1)[1]))
         with socket.create_connection(endpoint, timeout=15) as stalled:
             stalled.sendall(b"GET / HTTP/1.1\r\n")
@@ -230,16 +238,15 @@ def main():
             with daemon(binary) as desc:
                 assert ENV not in desc["environment"]
         with socket.socket() as guard:
-            guard.bind(("127.0.0.1", 0))
+            port = bind_fixed(guard)
             guard.listen()
-            port = guard.getsockname()[1]
             with daemon(binary, port, busy=True):
                 pass
         for options in ({"flag": port}, {"config": port}, {"firebase": {"port": port, "enabled": False}},
                         {"firebase": {"port": port, "enabled": "ignored"}}, {"config": 0, "firebase": {"host": "127.0.0.1", "port": port}}):
             with daemon(binary, **options) as desc:
                 assert desc["environment"][ENV] == f"127.0.0.1:{port}"
-    a, b = observe(native), observe(reference)
+    a, b = observe(native), observe(reference, True)
     assert a == b, (a, b)
     print("Logging differential passed")
 

@@ -12,13 +12,15 @@ from urllib.parse import urlsplit
 
 from functions_storage_endpoint import fixture, PROJECT, ROOT
 
+from fixed_ports import bind_fixed
+
 TABLE = ROOT / "verification/pict/firebase-listener-ports.tsv"
 KEYS = {"auth": "http", "firestore": "firestore", "functions": "functions"}
 
 
 def reserve(stack):
     sock = stack.enter_context(socket.socket())
-    sock.bind(("127.0.0.1", 0))
+    bind_fixed(sock)
     sock.listen()
     return sock
 
@@ -78,7 +80,8 @@ def observe(binary, reference, modules, case):
                 while not ready.exists():
                     if child.poll() is not None:
                         return "refused" if child.returncode > 0 else "exited"
-                    assert time.monotonic() < deadline, (binary, case)
+                    if time.monotonic() >= deadline:
+                        raise AssertionError((binary, case))
                     time.sleep(.01)
                 info = json.loads(ready.read_text())
                 env = info["environment"]

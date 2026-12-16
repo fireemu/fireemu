@@ -148,7 +148,8 @@ def check_notes(native, reference, directory):
                     expected = outcome(reference, ["config", "show", "--json", "--config", path], None)
                     assert expected[:2] == (1, b"") and expected[2].startswith(f"error: {path}: ".encode()), row
                 result = outcome(binary, args, None)
-                assert result == expected and not ready.exists(), (row, binary, expected, result)
+                if result != expected or ready.exists():
+                    raise AssertionError((row, binary, expected, result))
                 continue
 
             with subprocess.Popen([binary, *args], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -202,7 +203,8 @@ def main(native, reference):
                          "--http-port", "0", "--firestore-port", "0", "--storage-port", "0"]
                 for binary in (reference, native):
                     result = outcome(binary, start, key)
-                    assert result == expected and not ready.exists(), (binary, text, expected, result)
+                    if result != expected or ready.exists():
+                        raise AssertionError((binary, text, expected, result))
                 compared += 1
     assert not failures, (len(failures), failures[:2])
     print(f"{compared} configuration number rows and diagnostics matched, plus {note_count} startup note cases")

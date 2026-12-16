@@ -51,7 +51,8 @@ def daemon(binary, directory, options, product=False):
                         message = log.read_text()
                         assert "productionExact requires the strict profile" in message, message
                         return False, None, None
-                    assert time.monotonic() < deadline, log.read_text()
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(log.read_text())
                     time.sleep(0.02)
                 discovery = json.loads(ready.read_text())
                 if product:

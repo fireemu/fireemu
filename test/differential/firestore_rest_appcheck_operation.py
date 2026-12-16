@@ -57,7 +57,8 @@ def sample(binary, reference, profile, mode, routes):
             try:
                 deadline = time.monotonic() + 30
                 while not ready.is_file():
-                    assert child.poll() is None and time.monotonic() < deadline, binary
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError(binary)
                     time.sleep(.02)
                 started = json.loads(ready.read_text())
                 data = "http://" + started["environment"]["FIRESTORE_EMULATOR_HOST"]

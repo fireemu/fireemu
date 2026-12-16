@@ -62,27 +62,5 @@
       "column": 5,
       "path": "$.雪"
     }
-  },
-  "auth/rust/{\"a\":1e400": {
-    "reason": "Gson retains the numeric lexeme and diagnoses the surrounding syntax. Rust rejects the out-of-range double before diagnosing the syntax.",
-    "native": {
-      "error": "malformed",
-      "message": "java.io.EOFException: End of input at line 1 column 11 path $.a"
-    },
-    "reference": {
-      "error": "malformed",
-      "message": "customAttributes must be a JSON object"
-    }
-  },
-  "auth/rust/1e400 x": {
-    "reason": "Gson retains the numeric lexeme and diagnoses the surrounding syntax. Rust rejects the out-of-range double before diagnosing the syntax.",
-    "native": {
-      "error": "malformed",
-      "message": "com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 8 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"
-    },
-    "reference": {
-      "error": "malformed",
-      "message": "customAttributes must be a JSON object"
-    }
   }
 }

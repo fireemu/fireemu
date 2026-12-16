@@ -17,8 +17,6 @@ def doctor_reference(reference):
     override = os.environ.get("FEMU_FIREEMU_UI_REFERENCE")
     if override:
         return Path(override).resolve(strict=True)
-    if reference.parts[-3:] == ("fireemu-ref-4e31", "debug", "fireemu"):
-        return (reference.parents[2] / "fireemu-ref-4e31-ui/debug/fireemu").resolve(strict=True)
     return reference
 
 
@@ -152,7 +150,8 @@ def main(native, rust):
             try:
                 deadline = time.monotonic() + 20
                 while not ready.exists():
-                    assert child.poll() is None and time.monotonic() < deadline
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError("Daemon exited or timed out during startup")
                     time.sleep(.02)
                 url = json.loads(ready.read_text())["controlUrl"]
                 code, out, _ = compare("--connect", url)

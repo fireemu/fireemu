@@ -9,7 +9,8 @@ exec 9>>"${FEMU_PORT_LOCK_FILE:-/tmp/fireemu-fstar-port.lock}"
 if [ "$(uname -s)" = Darwin ]; then
   if ! lockf -s -t 0 9; then
     echo "Waiting for another port-intensive check to finish." >&2
-    lockf 9
+    # lockf(1) spins on a descriptor and burns a core. flock(2) takes the same lock asleep, and fd 9 keeps it.
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 9>&9
   fi
 else
   if ! flock -n 9; then

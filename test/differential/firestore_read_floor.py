@@ -271,7 +271,8 @@ def run_operation(host, tmpdir, op, transport, tx_mode):
         finally:
             lp.stdin.close()
             try:
-                assert lp.wait(timeout=6) == 0
+                if lp.wait(timeout=6) != 0:
+                    raise AssertionError("Listener exited unsuccessfully")
             except subprocess.TimeoutExpired:
                 lp.kill()
                 lp.wait()

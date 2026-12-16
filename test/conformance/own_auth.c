@@ -12,7 +12,8 @@ void own_auth(const uint8_t *data, size_t len) {
   putchar('{');
   if (diag.kind == FEMU_ATTRIBUTES_OBJECT || diag.kind == FEMU_ATTRIBUTES_NONOBJECT) {
     femu_slice_t json;
-    if (femu_json_write(&value, &arena, &json) != FEMU_JSON_OK) exit(1);
+    if (diag.key.len != 0U) json = diag.key; /* A number outside the range of a double. */
+    else if (femu_json_write(&value, &arena, &json) != FEMU_JSON_OK) exit(1);
     printf("\"value\":");
     fwrite(json.ptr, 1U, json.len, stdout);
     if (diag.kind == FEMU_ATTRIBUTES_NONOBJECT) putchar(',');

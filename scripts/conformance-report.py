@@ -403,13 +403,8 @@ def parse_diff_test(text: str):
         if counts and not sum(counts):
             return None, None, None, "empty differential subsystem"
         total += sum(counts)
-    pipeline = re.findall(r"^Pipeline doubles: (\d+) cases, (\d+) differences", text, re.M)
-    query = re.findall(r"^(\d+) checks, (\d+) failures$", text, re.M)
-    if len(pipeline) != 1 or len(query) != 1 or not int(pipeline[0][0]) or not int(query[0][0]):
-        return None, None, None, "missing or duplicate pipeline/query prerequisite"
-    # Their inputs and known differences are reported by separate leaf targets.
-    divs = int(pipeline[0][1]) + int(query[0][1])
-    divs += sum(map(int, re.findall(r"\((\d+) divergences?[;)]", text)))
+    # FEMU_REPORT_TARGET leaves the pipeline and query prerequisites to their own targets in this report.
+    divs = sum(map(int, re.findall(r"\((\d+) divergences?[;)]", text)))
     divs += sum(map(int, re.findall(r"(\d+) left unanswered by the reference", text)))
     return total, divs, 0, f"{len(summaries)} oracle summaries"
 
@@ -445,7 +440,7 @@ def parse_diff_rtdb_0800(text: str):
     matches = re.findall(r"^(strict|emulator): (\d+) RTDB comparisons, (\d+) differences$", text, re.M)
     # rtdb_0800.py: 18 fixed comparisons per profile plus 8/10 from ref0800.tsv. The 767- and
     # 768-byte key writes are each seeded, written and read back (6 comparisons, formerly 2).
-    if sorted((profile, int(n)) for profile, n, _ in matches) != [("emulator", 28), ("strict", 26)]:
+    if sorted((profile, int(n)) for profile, n, _ in matches) != [("emulator", 29), ("strict", 27)]:
         return None, None, None, "incomplete RTDB profile inventory"
     inputs = sum(int(m[1]) for m in matches)
     diffs = sum(int(m[2]) for m in matches)
@@ -460,14 +455,14 @@ def parse_diff_reload_supervisor(text: str):
         "Enterprise text identifiers": ": 12 PICT rows, 0 differences",
         "Stable reload": ": 6 PICT rows and 5 search results, 0 differences",
         "Reload supervisor": ": 12 checks, 0 differences",
-        "TTL reload": ": 37 cases, 2 known differences, 0 unexpected",
+        "TTL reload": ": 39 cases, 2 known differences, 0 unexpected",
     }
     lines = text.splitlines()
     for prefix, suffix in summaries.items():
         if [line for line in lines if line.startswith(prefix)] != [prefix + suffix]:
             return None, None, None, f"expected exactly one valid {prefix} summary"
     # Count diagnostic comparisons as inputs. FIFO is a native-only prerequisite.
-    return 3 + 13 + 12 + 6 + 5 + 12 + 37, 0, 3 + 2, ""
+    return 3 + 13 + 12 + 6 + 5 + 12 + 39, 0, 3 + 2, ""
 
 
 def parse_diff_google_json(text: str):
@@ -600,8 +595,8 @@ PARSERS = {
         r"HTTP/1 framing: (\d+) inputs, (\d+) known, (\d+) unexplained",
         lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: int(m.group(2))),
     "conformance_own_grammars": _regex_parser(
-        r"Own grammars: (\d+) inputs, (\d+) known, (\d+) unexplained",
-        lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: int(m.group(2))),
+        r"Own grammars: (\d+) inputs, (\d+) known, (\d+) bare words, (\d+) unexplained",
+        lambda m: int(m.group(1)), lambda m: int(m.group(4)), lambda m: int(m.group(2)) + int(m.group(3))),
     "conformance_urls": parse_conformance_urls,
     "conformance_origin": parse_conformance_origin,
     "checks_with_known": parse_checks_with_known,
@@ -824,9 +819,10 @@ def run_target(target: str, log_path: Path, provenance: dict) -> tuple[int, str,
     # For diff-test inside the report, avoid duplicating reference-tier targets already run separately.
     if target == "diff-test":
         env.pop("FEMU_FIREEMU_REFERENCE", None)
+        env["FEMU_REPORT_TARGET"] = "1"
     t0 = time.monotonic()
     proc = subprocess.run(
-        ["make", "--no-print-directory", target],
+        ["make", "--no-print-directory", "--keep-going", target],
         cwd=ROOT,
         env=env,
         stdout=subprocess.PIPE,

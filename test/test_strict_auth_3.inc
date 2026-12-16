@@ -1202,7 +1202,15 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_custom_attributes(void) {
        "https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
       /* Gson reports the first missing delimiter or incomplete value. */
       {"", "INVALID_CLAIMS : Not a JSON Object: null"},
-      {"not json", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      /* Gson reads a bare word as a string, and a second one as malformed. */
+      {"not json", "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 6 path $\\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
+      {" 1.2.3 ", "INVALID_CLAIMS : Not a JSON Object: \\\"1.2.3\\\""},
+      {"1e2e3", "INVALID_CLAIMS : Not a JSON Object: \\\"1e2e3\\\""},
+      {"trueX", "INVALID_CLAIMS : Not a JSON Object: \\\"trueX\\\""},
+      {"-1e400", "INVALID_CLAIMS : Not a JSON Object: -1e400"},
+      {"TRUE", "INVALID_CLAIMS : Not a JSON Object: true"},
+      {"False", "INVALID_CLAIMS : Not a JSON Object: false"},
+      {"nULL", "INVALID_CLAIMS : Not a JSON Object: null"},
       {"{", "INVALID_CLAIMS : customAttributes must be a JSON object"},
       {"{ ", "INVALID_CLAIMS : customAttributes must be a JSON object"},
       {"{1a b", "INVALID_CLAIMS : customAttributes must be a JSON object"},

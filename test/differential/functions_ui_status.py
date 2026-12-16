@@ -26,7 +26,8 @@ def advance_and_release(descriptor, read, markers, *, restore=False):
     post("/clock:advance", {"seconds": 31})
     deadline = time.monotonic() + 10
     while not (markers / "started").exists():
-        assert time.monotonic() < deadline, "the first due task did not reach its handler"
+        if time.monotonic() >= deadline:
+            raise AssertionError('the first due task did not reach its handler')
         time.sleep(0.01)
     dispatching = read()
     (markers / "release").touch()
@@ -44,7 +45,8 @@ def advance_and_release(descriptor, read, markers, *, restore=False):
     post("/clock:advance", {"seconds": 60})
     deadline = time.monotonic() + 10
     while not (markers / "scheduled-started").exists():
-        assert time.monotonic() < deadline, "the due background event did not reach its handler"
+        if time.monotonic() >= deadline:
+            raise AssertionError('the due background event did not reach its handler')
         time.sleep(0.01)
     event_running = read()
     (markers / "release-scheduled").touch()
@@ -56,7 +58,8 @@ def advance_and_release(descriptor, read, markers, *, restore=False):
     deadline = time.monotonic() + 10
     reset = read()
     while not reset[1]["status"]["runnerAlive"]:
-        assert time.monotonic() < deadline, "the reset runner did not come back"
+        if time.monotonic() >= deadline:
+            raise AssertionError('the reset runner did not come back')
         time.sleep(0.01)
         reset = read()
     return [dispatching, completed, failed, event_running, event_completed, reset]

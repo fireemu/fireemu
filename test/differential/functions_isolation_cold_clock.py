@@ -108,7 +108,8 @@ def sample(binary, reference, sdk, root, row):
         child = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=stream, stderr=stream)
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, (binary.name, row))
-            assert ready.is_file(), (row, log.read_text())
+            if not ready.is_file():
+                raise AssertionError((row, log.read_text()))
             return observe(json.loads(ready.read_text()), root, row)
         finally:
             child.stdin.close()

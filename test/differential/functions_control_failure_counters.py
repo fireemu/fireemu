@@ -47,7 +47,8 @@ def sample(binary, reference, root, modules, profile):
     ) as child:
         try:
             await_value(lambda: ready.is_file() or child.poll() is not None)
-            assert ready.is_file(), log.read_text()
+            if not ready.is_file():
+                raise AssertionError(log.read_text())
             descriptor = json.loads(ready.read_text())
             control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/") + "/v1/sessions/default"
             token = descriptor["controlToken"]

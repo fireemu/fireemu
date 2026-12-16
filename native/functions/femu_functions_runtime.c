@@ -1263,7 +1263,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
 #ifndef _WIN32
   if (pid == 0) {
     /* Dedicated worker process group so supervisor teardown kills all worker descendants cleanly. */
-    (void)femu_process_group_lead(0);
+    if (femu_process_group_lead(0)) _exit(126); /* Outside its group, the worker would outlive the kill of `-pgid`. */
     (void)dup2(p_in[0], STDIN_FILENO);
     (void)dup2(p_out[1], STDOUT_FILENO);
     (void)dup2(p_err[1], STDERR_FILENO);

@@ -2,6 +2,15 @@
 
 /* --- C-with-PAL Verified Input Canonicalization & Wire Header Kernels --- */
 
+/* RFC 9112 section 3.2.2. Slot zero is Host, slot one is the absolute URI authority. */
+static inline uint8_t femu_http1_host_slot(bool absolute)
+  _ensures(return <= 1)
+  _ensures(absolute ==> return == 1)
+  _ensures(!absolute ==> return == 0)
+{
+  return absolute ? 1U : 0U;
+}
+
 /* Framing errors take precedence over an unsupported coding (RFC 9112 sections 6.1 and 6.3). */
 static inline bool femu_http1_unsupported_coding(uint64_t count, bool final_chunked, bool invalid,
                                                   bool has_length, uint8_t minor)
@@ -201,8 +210,8 @@ femu_conn_proto_t femu_wire_sniff_connection_proto(femu_slice_t buf) {
   if (memcmp(buf.ptr, kH2Preface, cmp_n) == 0) {
     return FEMU_CONN_PROTO_NEED_MORE;
   }
-  /* If it started with `"PRI "` yet diverged from the 24-byte HTTP/2 preface, reject immediately */
-  if (buf.len >= 4U && memcmp(buf.ptr, "PRI ", 4U) == 0) {
+  /* Reserve the asterisk preface while allowing PRI as an HTTP/1 method. */
+  if (buf.len >= 5U && memcmp(buf.ptr, "PRI *", 5U) == 0) {
     return FEMU_CONN_PROTO_INVALID;
   }
   if (buf.ptr[0] < (uint8_t)'A' || buf.ptr[0] > (uint8_t)'Z') {
@@ -1053,7 +1062,7 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   bool invalid_coding = false;
   size_t transfer_codings = 0U;
   bool last_coding_chunked = false;
-  femu_slice_t hosts[2];
+  femu_slice_t *host = NULL;
   size_t host_count = 0U;
 
   while (cur < hdr_end) {
@@ -1091,9 +1100,7 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
     out_req->header_count += 1U;
 
     if (slice_ieq_cstr(hname, "host")) {
-      if (host_count < 2U) {
-        hosts[host_count] = hval;
-      }
+      host = &out_req->headers[out_req->header_count - 1U].value;
       host_count += 1U;
     } else if (slice_ieq_cstr(hname, "content-length")) {
       uint64_t cl = 0ULL;
@@ -1143,18 +1150,21 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
   if ((out_req->http_minor == 1U && host_count == 0U) || host_count > 1U) {
     return FEMU_WIRE_ERR_BAD_REQUEST;
   }
+  if (host == NULL && absolute_form) {
+    /* Handlers read the host of the request from this field. */
+    if (out_req->header_count >= FEMU_HTTP1_MAX_HEADERS) return FEMU_WIRE_ERR_HEADER_TOO_LARGE;
+    femu_http_header_t *field = &out_req->headers[out_req->header_count++];
+    *field = (femu_http_header_t){femu_slice_from_cstr("host"), target_authority};
+    host = &field->value;
+  }
   /* The same section requires 400 for an invalid Host value. Only a well-formed one reaches the Host policy, whose
    * refusal is 403. */
-  if (host_count == 1U && !femu_http1_host_syntax_ok(hosts[0])) {
-    return FEMU_WIRE_ERR_BAD_REQUEST;
-  }
-  if (!femu_host_guard_admits_ex(false, hosts, host_count, allow_single_label_host, host_policy)) {
-    return FEMU_WIRE_ERR_HOST_FORBIDDEN;
-  }
-  /* An absolute-form target names the host the request is for (section 3.2.2), so it passes the same guard. */
-  if (absolute_form &&
-      !femu_host_guard_admits_ex(false, &target_authority, 1U, allow_single_label_host, host_policy)) {
-    return FEMU_WIRE_ERR_HOST_FORBIDDEN;
+  if (host != NULL) {
+    if (!femu_http1_host_syntax_ok(*host)) return FEMU_WIRE_ERR_BAD_REQUEST;
+    const femu_slice_t candidates[] = {*host, target_authority};
+    *host = candidates[femu_http1_host_slot(absolute_form)];
+    if (!femu_host_guard_admits_ex(false, host, 1U, allow_single_label_host, host_policy))
+      return FEMU_WIRE_ERR_HOST_FORBIDDEN;
   }
 
   /* Section 6.3 requires 400 when chunked is not final. Section 6.1 applies to an

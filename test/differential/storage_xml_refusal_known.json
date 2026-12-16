@@ -1,15 +1,15 @@
 {
-  "reason": "The reference routes multipart requests as ordinary object operations or falls through to a generic refusal. Cloud Storage creates an upload for POST ?uploads and returns NoSuchUpload for operations on an unknown ID. Neither changes the live object.",
+  "reason": "Emulator profile: Rust v0.80.2 rejects XML part PUT and list GET with 400 NotImplemented. Initiation, completion and abort return a generic 501. Native implements initiation and reports NoSuchUpload for unknown IDs. Both preserve the live object.",
   "reference": {
     "put/absent/plain": [
-      200,
-      null,
-      "part"
+      400,
+      "NotImplemented",
+      "absent"
     ],
     "put/present/plain": [
-      200,
-      null,
-      "part"
+      400,
+      "NotImplemented",
+      "original"
     ],
     "initiate/absent/plain": [
       501,
@@ -27,14 +27,14 @@
       "original"
     ],
     "put/absent/encoded": [
-      200,
-      null,
-      "part"
+      400,
+      "NotImplemented",
+      "absent"
     ],
     "put/present/repeated": [
-      200,
-      null,
-      "part"
+      400,
+      "NotImplemented",
+      "original"
     ],
     "abort/absent/repeated": [
       501,
@@ -57,8 +57,8 @@
       "absent"
     ],
     "list/present/plain": [
-      200,
-      null,
+      400,
+      "NotImplemented",
       "original"
     ],
     "complete/present/encoded": [
@@ -67,8 +67,8 @@
       "original"
     ],
     "list/absent/repeated": [
-      404,
-      null,
+      400,
+      "NotImplemented",
       "absent"
     ],
     "initiate/present/repeated": [
@@ -77,8 +77,8 @@
       "original"
     ],
     "list/absent/encoded": [
-      404,
-      null,
+      400,
+      "NotImplemented",
       "absent"
     ]
   }

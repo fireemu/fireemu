@@ -48,9 +48,11 @@ def daemon(binary, stamp, reference, *, enabled=True, static_digests=(), extra_a
             while time.monotonic() < deadline:
                 if ready.exists():
                     break
-                assert child.poll() is None, child.returncode
+                if child.poll() is not None:
+                    raise AssertionError(child.returncode)
                 time.sleep(.02)
-            assert ready.exists(), f"{binary} did not publish readiness"
+            if not ready.exists():
+                raise AssertionError(f'{binary} did not publish readiness')
             startup = json.loads(ready.read_text())
             base = "http://" + urlsplit(startup["controlUrl"]).netloc
 

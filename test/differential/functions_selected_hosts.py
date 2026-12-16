@@ -66,7 +66,8 @@ exports.selectedHosts = onRequest((req, res) => {
         child = subprocess.Popen(args, cwd=root, env=environment, stdin=subprocess.PIPE, stdout=output, stderr=output)
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, (binary.name, row))
-            assert ready.is_file(), (binary.name, row, child.returncode)
+            if not ready.is_file():
+                raise AssertionError((binary.name, row, child.returncode))
             info = json.loads(ready.read_text())
             env = info["environment"]
             control = urlsplit(info["controlUrl"]).netloc

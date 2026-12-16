@@ -3,6 +3,8 @@
 extern int nondet_int(void);
 extern bool nondet_bool(void);
 void proof_hosting(void) {
+  bool failed = nondet_bool(), copied = nondet_bool(), valid = nondet_bool();
+  assert(femu_hosting_copy_failed(failed, copied, valid) == (failed && valid && !copied));
   int slash = nondet_int(), kind = nondet_int();
   __CPROVER_assume(slash >= -1 && slash <= 1 && kind >= 0 && kind <= 2);
   bool clean = nondet_bool(), trailing = nondet_bool();

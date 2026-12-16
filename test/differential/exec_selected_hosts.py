@@ -134,7 +134,8 @@ def run(native, rust, row, missing_rules=False, requested=PROJECT, expected_proj
                 child.terminate()
                 child.wait(timeout=12)
                 raise
-        assert not ready.exists()
+        if ready.exists():
+            raise AssertionError("Unexpected ready file")
         if missing_rules:
             assert code > 0 and not result.exists() and b"test.rules" in (root / "log").read_bytes()
             return

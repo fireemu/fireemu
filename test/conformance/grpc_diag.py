@@ -19,7 +19,7 @@ def cases():
     seeds = MODEL.with_suffix(".seed.tsv")
     model = MODEL.with_suffix(".pict")
     TABLE.write_bytes(subprocess.check_output(["pict", model, f"/e:{seeds}"]))
-    subprocess.run(["pict-check", model, seeds, TABLE], check=True)
+    subprocess.run(["node", "scripts/pict-check.mjs", model, seeds, TABLE], check=True)
     with TABLE.open() as table:
         for row in csv.DictReader(table, delimiter="\t"):
             f = int(row["Flag"])

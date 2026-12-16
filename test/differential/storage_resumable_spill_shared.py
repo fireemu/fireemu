@@ -27,7 +27,8 @@ def exercise(binary, reference, directory, case):
     try:
         deadline = time.monotonic() + 10
         while not ready.exists() and time.monotonic() < deadline:
-            assert child.poll() is None, child.returncode
+            if child.poll() is not None:
+                raise AssertionError(child.returncode)
             time.sleep(.02)
         environment = json.loads(ready.read_text())["environment"]
         dedicated = environment["FIREBASE_STORAGE_EMULATOR_HOST"]

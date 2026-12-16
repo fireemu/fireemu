@@ -31,7 +31,8 @@ def probe(binary, reference, profile, edition, cases):
             for _ in range(250):
                 if ready.exists():
                     break
-                assert child.poll() is None, child.returncode
+                if child.poll() is not None:
+                    raise AssertionError(child.returncode)
                 time.sleep(.02)
             data = json.loads(ready.read_text())
             host = data['environment']['FIRESTORE_EMULATOR_HOST']

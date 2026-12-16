@@ -15,6 +15,8 @@
 #    ASanの再判定を止めるときはFEMU_MUT_NO_SANITIZER=1。
 # 使い方: sh scripts/run-mutation.sh [tmtc analyzeの引数...]
 #         別のtmtcを使うときはTMTC_EXE=/path/to/tmtc。
+#         Do not wrap this in with-port-lock.sh: that would hold the lock for the whole campaign, builds included.
+#         In the daytime, scripts/run-mutation-remote.sh moves a campaign off this machine.
 #         Set TMT_REAL_CC to select a compiler for prebuild, instrumentation, and source replay.
 set -eu
 cd "$(dirname "$0")/.."

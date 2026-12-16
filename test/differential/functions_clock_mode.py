@@ -252,7 +252,8 @@ def observe(info, root, virtual):
             if results[-1][-2:] == ["auto interval", "auto timeout"]:
                 break
             results.pop()
-            assert time.monotonic() < deadline, "timers queued before resume did not run"
+            if time.monotonic() >= deadline:
+                raise AssertionError('timers queued before resume did not run')
             time.sleep(0.02)
         invoke("?cross=manual")
         post("freeze", {})

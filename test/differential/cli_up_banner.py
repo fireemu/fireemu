@@ -1,4 +1,4 @@
-"""Compare complete startup banners against fireemu v0.80.0."""
+"""Compare complete startup banners against fireemu v0.80.2."""
 
 import argparse
 import csv
@@ -12,6 +12,8 @@ import socket
 import subprocess
 import tempfile
 import time
+
+from fixed_ports import bind_fixed
 
 ROOT = Path(__file__).resolve().parents[2]
 TABLE = ROOT / "verification/pict/cli_up_banner.tsv"
@@ -27,8 +29,7 @@ def options(root, row):
         for name, sock in (("hub", hub), ("logging", logging)):
             port = row["Ports"]
             if port == "fixed":
-                sock.bind(("127.0.0.1", 0))
-                port = str(sock.getsockname()[1])
+                port = str(bind_fixed(sock))
             args += [f"--{name}-port", "0" if port == "zero" else port]
     if row["Config"] != "none":
         config = dict(schemaVersion=1, profile=row["Profile"], productionExact=row["Exact"] == "true")

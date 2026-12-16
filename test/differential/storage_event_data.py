@@ -466,7 +466,8 @@ def sample(root, binary, reference, modules, port, profile, rows, retries):
         child = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, binary.name)
-            assert ready.is_file(), log.read_text()
+            if not ready.is_file():
+                raise AssertionError(log.read_text())
             return exercise(json.loads(ready.read_text()), events, profile, rows, retries, reference)
         finally:
             child.stdin.close()

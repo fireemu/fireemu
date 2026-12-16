@@ -22,7 +22,8 @@ RECORDS = {"empty": 0, "running": 1, "pending": 2, "retry": 1, "running_again": 
 def wait_for(condition, description):
     deadline = time.monotonic() + 10
     while not condition():
-        assert time.monotonic() < deadline, description
+        if time.monotonic() >= deadline:
+            raise AssertionError(description)
         time.sleep(0.02)
 
 
@@ -80,7 +81,8 @@ exports.queue = onTaskDispatched(() => {});
         child = subprocess.Popen(args, cwd=root, stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.STDOUT)
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, str(binary))
-            assert ready.is_file(), log.read_text()
+            if not ready.is_file():
+                raise AssertionError(log.read_text())
             descriptor = json.loads(ready.read_text())
             control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/")
             token = descriptor["controlToken"]

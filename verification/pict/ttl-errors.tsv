@@ -21,6 +21,10 @@ overrideScope	startup	none
 overrideScope	reload	none
 compositeScope	startup	none
 compositeScope	reload	none
+strictNull	startup	none
+strictNull	reload	valid
+emulatorNull	startup	none
+emulatorNull	reload	valid
 reservedId	startup	none
 reserved	reload	none
 precedence	startup	none
