@@ -69,6 +69,10 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_documents_reads(void) {
   char request[512];
   snprintf(request, sizeof(request), "{\"transaction\":\"%.*s\",\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"documents\","
            "\"args\":[{\"referenceValue\":\"/c/a\"},{\"referenceValue\":\"/c/b\"}]}]}}}", (int)id->u.str_val.len, (const char *)id->u.str_val.ptr);
+  extern void femu_test_fail_pipeline_allocation(unsigned site);
+  femu_test_fail_pipeline_allocation(15);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) != 200U);
+  CHECK(svc.txs[0].read_key_count == 0);
   unsigned failed = 0;
   bool answered = false;
   for (size_t limit = 8192; limit <= 1048576 && !answered; limit += 4096) {

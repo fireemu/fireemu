@@ -1517,6 +1517,7 @@ static femu_structured_query_t fs_source_query(const femu_json_val_t *stage) {
     q.collection_id = femu_slice_from_bytes(path.ptr + pos, path.len - pos);
     if (pos > 1) q.parent_doc = femu_slice_from_bytes(path.ptr + 1, pos - 2);
   } else if (fs_stage_is(name, "collection_group")) {
+    /* The ancestor is checked and then ignored, as production does: every collection of the id is read. */
     q.collection_id = fs_value_payload(args->u.array_val.items + 1, "stringValue")->u.str_val;
     q.all_descendants = true;
   } else {
@@ -1555,6 +1556,17 @@ static femu_svc_err_t fs_source_names(fs_pipeline_source_t *src, const femu_json
   return FEMU_SVC_OK;
 }
 
+/* Records every name in the transaction, or none of them. */
+static bool fs_source_record_reads(femu_tx_entry_t *tx, const femu_slice_t *names, size_t n) {
+  size_t before = tx->read_key_count;
+  for (size_t i = 0; i < n; ++i) {
+    if (!(i && fs_fail_allocation(15)) && tx_record_doc_read(tx, names[i])) continue;
+    while (tx->read_key_count > before) free(tx->read_keys[--tx->read_key_count]);
+    return false;
+  }
+  return true;
+}
+
 static femu_svc_err_t fs_source_documents(fs_pipeline_source_t *src, const femu_json_val_t *args, femu_fs_doc_t **docs, size_t *count) {
   svc_read_budget_t budget = {0};
   size_t n = args->u.array_val.count;
@@ -1571,8 +1583,7 @@ static femu_svc_err_t fs_source_documents(fs_pipeline_source_t *src, const femu_
     if (exists) ++*count;
   }
   /* A source that fails leaves the caller's transaction as it was. */
-  for (size_t i = 0; src->tx->entry && i < n; ++i)
-    if (!tx_record_doc_read(src->tx->entry, names[i])) return FEMU_SVC_ERR_OOM;
+  if (src->tx->entry && !fs_source_record_reads(src->tx->entry, names, n)) return FEMU_SVC_ERR_OOM;
   if (*count > 1) qsort(*docs, *count, sizeof(**docs), fs_source_name_cmp);
   return FEMU_SVC_OK;
 }
