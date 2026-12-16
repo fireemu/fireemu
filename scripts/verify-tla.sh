@@ -428,6 +428,10 @@ schedule_tlc ListenCoalescing "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenCoalescing Forget FinalValue
 schedule_tlc_violation ListenCoalescing Mix Snapshot
 schedule_tlc_violation ListenCoalescing Revive Cancelled
+schedule_tlc LargeOutputHold "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation LargeOutputHold PileUp Bounded
+schedule_tlc_violation LargeOutputHold ForgetInput Kept
+schedule_tlc_violation LargeOutputHold CloseAtEof AllAnswered
 schedule_tlc StorageUploadType "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageUploadType late RuleInput
 schedule_tlc_violation StorageUploadType stale FinalizedType
@@ -907,6 +911,8 @@ schedule_tlc_violation FirestoreBatchWriteAdmission partial NoEarlyWrite
 schedule_tlc_violation FirestoreOrdinaryCountClock legacy CountDoesNotAdvanceFloor
 schedule_tlc_violation FirestoreOrdinaryCountClock legacy-query QueryDoesNotAdvanceFloor
 schedule_tlc_violation FirestoreOrdinaryCountClock legacy-collection-ids CollectionIdsDoesNotAdvanceFloor
+schedule_tlc PipelineSources "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PipelineSources eager_reads FailureRecordsNothing
 schedule_tlc FirestoreReadFloor "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreReadFloor legacy ReadsDoNotAdvanceFloor
 schedule_tlc_violation FirestoreReadFloor no-isolation TxIsolation

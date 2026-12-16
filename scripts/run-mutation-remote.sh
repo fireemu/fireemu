@@ -14,6 +14,9 @@
 #     Ubuntu側の枠は FEMU_REMOTE_SLOTS（既定2）本。1本が-j 16で走る。Ubuntu機は利用者のほかの作業（vitest、
 #     Firebaseエミュレータ、ブラウザ）と共有なので、load averageが48を超えている間は始めずに待つ。
 #   - Ubuntu機に届かないときは終了コード75（Macで流す）。
+#   - 共有の処理を通る変異は、生き残るまでに全スイートを流すので1件150秒ほどかかる。変更に関係するスイートだけを
+#     --test-files 'test/suites/4*.suite' のように渡すと短くなる。検出は確かなままで、生き残りが多めに出るだけ。
+#     FEMU_MUT_NO_SANITIZER=1はUbuntu側にも渡る（ASanの再判定を後で、残した行だけに流すとき）。
 # Linuxの結果はMacと同じ判定になることを確かめてある（2026-12-10、femu_auth_view.cとfemu_storage_quota.cの105変異。
 # ASanの再判定を含めて一致したのは、scripts/tmt-sanitizer-test.shで同時実行を絞ってから）。
 set -eu
@@ -112,7 +115,7 @@ started=$(date +%s)
 echo "run-mutation-remote: ${host}:${remote_dir} で実行する（上限${left}分、メモリ${mem}）" >&2
 rc=0
 # 前面のsshを待つ間はTERMの処理が遅れるので、裏で走らせてwaitで待つ（waitはシグナルで抜ける）。
-ssh -n -o BatchMode=yes "$host" "cd '$remote_dir' && export PATH=\$HOME/work/femu-offload/tmtc-src/build:\$PATH TMT_REAL_CC=/usr/bin/clang FEMU_MUT_SLOT_DIR=\$HOME/work/femu-offload/slots FEMU_MUT_SLOTS=$slots FEMU_MUT_MAX_LOAD=48 && rm -f mut-out.json && echo \$\$ > '$lock/pid' && FEMU_MUT_MEMORY_MAX=$mem exec timeout --signal=TERM --kill-after=60 $secs sh scripts/run-mutation.sh -j 16 $args" &
+ssh -n -o BatchMode=yes "$host" "cd '$remote_dir' && export PATH=\$HOME/work/femu-offload/tmtc-src/build:\$PATH TMT_REAL_CC=/usr/bin/clang FEMU_MUT_SLOT_DIR=\$HOME/work/femu-offload/slots FEMU_MUT_SLOTS=$slots FEMU_MUT_MAX_LOAD=48 FEMU_MUT_NO_SANITIZER=${FEMU_MUT_NO_SANITIZER:-0} && rm -f mut-out.json && echo \$\$ > '$lock/pid' && FEMU_MUT_MEMORY_MAX=$mem exec timeout --signal=TERM --kill-after=60 $secs sh scripts/run-mutation.sh -j 16 $args" &
 ssh_pid=$!
 wait "$ssh_pid" || rc=$?
 if [ -n "$out" ]; then

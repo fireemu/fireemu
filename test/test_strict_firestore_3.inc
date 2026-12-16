@@ -2855,15 +2855,51 @@ static FEMU_TEST_NOINLINE void test_firestore_refusals_stay_with_their_request(v
     CHECK(msg != NULL && strstr(msg, "order direction") == NULL);
     femu_services_write_stream_destroy(ws);
 
+    static const struct { const char *rpc, *input, *text; } malformed[] = {
+      {"BeginTransaction", FSC_NAME, "lacks \"/\" at index"},
+      {"Commit", FSC_NAME, "lacks \"/\" at index"},
+      {"BatchWrite", FSC_NAME, "lacks \"/\" at index"},
+      {"Rollback", FSC_NAME, "lacks \"/\" at index"},
+      {"CreateDocument", FSC_NAME, "identifier is empty"},
+      {"DeleteDocument", FSC_NAME, "is not a document name"},
+      {"ListCollectionIds", "projects/p1/databases/(default)", "invalid parent: projects/p1/databases/(default)"}
+    };
+    for (size_t j = 0; j < sizeof(malformed)/sizeof(*malformed); ++j) {
+      uint8_t input[128];
+      size_t size = fsc_pb_str(input, 0U, 1U, malformed[j].input);
+      CHECK(sf3_grpc(&c, malformed[j].rpc, input, size, &msg, NULL) == 3U);
+      CHECK(msg && strstr(msg, malformed[j].text));
+    }
+    for (int listen = 0; listen < 2; ++listen) {
+      size_t n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+      femu_slice_t request = femu_slice_from_bytes(pb, n);
+      femu_slice_t owner = femu_slice_from_cstr("Bearer owner");
+      uint32_t st = 99U;
+      uint8_t *framed = NULL;
+      size_t flen = 0;
+      if (listen) {
+        femu_grpc_listen_stream_t *stream = femu_services_listen_stream_create(&c.svc);
+        CHECK(stream && femu_services_listen_stream_step(&c.svc, stream, owner, request, c.now, &c.arena, &st, &msg, &framed, &flen));
+        femu_services_listen_stream_destroy(stream);
+      } else {
+        bool mutated = false;
+        femu_grpc_write_stream_t *stream = femu_services_write_stream_create(&c.svc);
+        CHECK(stream && femu_services_write_stream_step(&c.svc, stream, owner, request, c.now, &c.arena, &st, &msg, &framed, &flen, &mutated));
+        CHECK(!mutated);
+        femu_services_write_stream_destroy(stream);
+      }
+      CHECK(st == 3U && msg && strstr(msg, FSC_NAME "/documents\" lacks \"/\" at index "));
+      free(framed);
+    }
     /* Listen refuses findNearest whatever it holds, but a clause that is cut off is a broken message. */
-    for (int cut = 0; cut < 4; ++cut) {
+    for (int cut = 0; cut < 5; ++cut) {
       uint8_t sq[64], qt[128], tgt[160], lreq[256];
       size_t qn = sf3_pb_query(sq, NULL, 0U, NULL);
       if (cut == 2) qn = fsc_pb_bytes(sq, qn, 3U, "\x80", 1U); /* a filter whose only tag never ends */
       sq[qn++] = 0x4aU;
       sq[qn++] = cut == 1 ? 0x7fU : 0x00U;
       if (cut == 3) qn = fsc_pb_bytes(sq, qn, 3U, "\x80", 1U); /* the same after the clause */
-      size_t tn = fsc_pb_str(qt, 0U, 1U, FSC_NAME);
+      size_t tn = fsc_pb_str(qt, 0U, 1U, cut == 4 ? "projects/p1/databases/other/documents" : FSC_NAME);
       tn = fsc_pb_bytes(qt, tn, 2U, sq, qn);
       size_t gn = fsc_pb_bytes(tgt, 0U, 2U, qt, tn);
       gn += m5_pb_varint_field(tgt + gn, 5U, 2U);
@@ -2876,8 +2912,11 @@ static FEMU_TEST_NOINLINE void test_firestore_refusals_stay_with_their_request(v
       size_t flen = 0U;
       CHECK(femu_services_listen_stream_step(&c.svc, ls, femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(lreq, ln),
                                              c.now, &c.arena, &st, &msg, &framed, &flen));
-      CHECK(st == (cut ? 13U : 0U) && (cut || flen > 0U));
-      if (cut) CHECK(msg != NULL && strstr(msg, cut == 1 ? "StructuredQuery.find_nearest" : "StructuredQuery.r#where") != NULL);
+      if (cut == 4) {
+        femu_slice_t response = femu_slice_from_bytes(framed, flen);
+        CHECK(st == 0U && fsc_has(response, "query parent does not belong to the stream database"));
+      } else CHECK(st == (cut ? 13U : 0U) && (cut || flen > 0U));
+      if (cut && cut != 4) CHECK(msg != NULL && strstr(msg, cut == 1 ? "StructuredQuery.find_nearest" : "StructuredQuery.r#where") != NULL);
       free(framed);
       femu_services_listen_stream_destroy(ls);
     }

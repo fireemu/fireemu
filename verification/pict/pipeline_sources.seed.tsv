@@ -1,0 +1,3 @@
+Profile	Placement	Transport	Source
+emulator	outer	REST	collection
+strict	union	gRPC	database

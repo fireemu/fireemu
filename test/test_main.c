@@ -38,6 +38,7 @@
 #include "femu_crypto.h"
 #include "femu_event_loop.h"
 #include "femu_json.h"
+#include "femu_simd_scan.h"
 #include "femu_order_key.h"
 #include "femu_re2.h"
 #include "femu_cel.h"
@@ -199,6 +200,75 @@ static FEMU_TEST_NOINLINE void test_arena_lifecycle_and_checkpoints(void) {
     CHECK(p18 != NULL && (((uintptr_t)p18) & 7U) == 0U && reuse_b.total_used == 18U);
     femu_arena_destroy(&reuse_b);
   }
+}
+
+/* Every byte at every place, alone and before a later hit, against the definition of each scan. */
+static FEMU_TEST_NOINLINE void test_simd_scans(void) {
+  for (unsigned at = 0; at < 16U; ++at)
+    for (unsigned byte = 0; byte < 256U; ++byte)
+      for (unsigned later = 0; later < 3U; ++later) {
+        uint8_t text[16]; /* exactly the block, so that ASan sees a longer read */
+        memset(text, 'a', sizeof(text));
+        if (later) text[15] = later == 1U ? 0U : 0x80U;
+        text[at] = (uint8_t)byte;
+        uint32_t zero = 16U, slash = 16U, special = 16U, high = 16U;
+        for (uint32_t i = 16U; i-- > 0U;) {
+          uint8_t b = text[i];
+          if (b == 0U) zero = i;
+          if (b == 0U || b == '/') slash = i;
+          if (b < 0x20U || b == '"' || b == '\\') special = i;
+          if (b >= 0x80U) high = i;
+        }
+        CHECK(femu_simd_first_zero16(text) == zero && femu_simd_any_zero16(text) == (zero < 16U));
+        CHECK(femu_simd_first_zero_or_slash16(text) == slash && femu_simd_any_zero_or_slash16(text) == (slash < 16U));
+        CHECK(femu_simd_first_json_special16(text) == special && femu_simd_any_json_special16(text) == (special < 16U));
+        CHECK(femu_simd_first_non_ascii16(text) == high && femu_simd_any_non_ascii16(text) == (high < 16U));
+      }
+  /* The units before and after a character at every place of two blocks. */
+  for (unsigned at = 0; at <= 30U; ++at) {
+    uint8_t text[34];
+    memset(text, 'a', sizeof(text));
+    memcpy(text + at, "\xf0\x9f\x98\x80", 4U);
+    size_t units = 0U;
+    CHECK(femu_utf8_validate(text, sizeof(text)) && femu_utf8_utf16_units(text, sizeof(text), &units) && units == 32U);
+    text[at + 3U] = 'a';
+    CHECK(!femu_utf8_validate(text, sizeof(text)) && !femu_utf8_utf16_units(text, sizeof(text), &units));
+  }
+  /* A block cut inside a character. */
+  uint8_t cut[16];
+  memset(cut, 'a', sizeof(cut));
+  CHECK(femu_utf8_validate(cut, sizeof(cut)) && femu_utf8_validate(NULL, 0U));
+  cut[15] = 0xF0U;
+  CHECK(!femu_utf8_validate(cut, sizeof(cut)));
+}
+
+/* Every pair of NULs in a key of 40 bytes: each is written as 00 FF and nothing else changes. */
+static FEMU_TEST_NOINLINE void test_order_key_nul_pairs(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+  uint8_t text[40], want[80];
+  size_t frame = 0U;
+  for (size_t first = 0; first <= sizeof(text); ++first)
+    for (size_t second = first; second <= sizeof(text); ++second) {
+      for (size_t i = 0; i < sizeof(text); ++i) text[i] = (uint8_t)('A' + i);
+      if (first < sizeof(text)) text[first] = 0U;
+      if (second < sizeof(text)) text[second] = 0U;
+      size_t n = 0U;
+      for (size_t i = 0; i < sizeof(text); ++i) {
+        want[n++] = text[i];
+        if (!text[i]) want[n++] = 0xFFU;
+      }
+      femu_value_t value;
+      memset(&value, 0, sizeof(value));
+      value.kind = FEMU_VAL_BYTES;
+      value.u.slice_val = femu_slice_from_bytes(text, sizeof(text));
+      femu_slice_t key;
+      CHECK(femu_encode_order_key(&value, &arena, &key) == FEMU_CODEC_OK && key.len > n);
+      if (!frame) frame = key.len - n; /* the tag and the end */
+      CHECK(key.len - n == frame && memmem(key.ptr, key.len, want, n));
+      femu_arena_reset_state(&arena);
+    }
+  femu_arena_destroy(&arena);
 }
 
 static FEMU_TEST_NOINLINE void test_utf8_and_firestore_paths(void) {
@@ -2786,7 +2856,10 @@ static size_t loopback_exchange(femu_server_t *srv,
 
   size_t sent = 0U;
   size_t got = 0U;
-  for (int spin = 0; spin < 200; spin++) {
+  /* A loaded machine can use up any number of turns before the first byte arrives, so the silence is timed. */
+  uint64_t silent_until = 0U;
+  for (int spin = 0; spin < 200 || femu_product_now_ms() < silent_until; spin++) {
+    if (spin == 0) silent_until = femu_product_now_ms() + 5000U;
     (void)femu_server_step(srv, 1);
     if (sent < req_len) {
       ssize_t w = write(fd, req_bytes + sent, req_len - sent);
@@ -2795,7 +2868,8 @@ static size_t loopback_exchange(femu_server_t *srv,
     ssize_t r = read(fd, resp_buf + got, resp_cap - 1U - got);
     if (r > 0) {
       got += (size_t)r;
-    } else if (r == 0 && got > 0U) {
+      silent_until = 0U;
+    } else if (r == 0) {
       break;
     }
     if (sent == req_len && got > 0U) {
@@ -4938,6 +5012,78 @@ static FEMU_TEST_NOINLINE void test_re2_unicode_classes(void) {
     if (matched != cases[i].want) fprintf(stderr, "case %zu: %s\n", i, cases[i].pattern);
     CHECK(matched == cases[i].want);
     femu_re2_destroy(&prog);
+  }
+}
+
+/* Each expression's line and column, against a plain count from the start of the source. */
+static uint32_t check_rules_positions(femu_slice_t source) {
+  uint32_t *line = malloc((source.len + 1U) * sizeof(*line)), *column = malloc((source.len + 1U) * sizeof(*column));
+  CHECK(line && column);
+  uint32_t l = 1U, c = 1U;
+  for (size_t i = 0U; i <= source.len; i++) {
+    line[i] = l;
+    column[i] = c;
+    if (i == source.len) break;
+    if (source.ptr[i] == '\n') {
+      l++;
+      c = 1U;
+    } else if ((source.ptr[i] & 0xC0U) != 0x80U) {
+      c++;
+    }
+  }
+  femu_cel_ruleset_t *rules = NULL;
+  CHECK(femu_cel_compile(source, &rules, NULL, NULL) == FEMU_CEL_OK);
+  const femu_cel_coverage_t *coverage = femu_cel_coverage(rules, FEMU_CEL_SERVICE_FIRESTORE);
+  CHECK(coverage != NULL && coverage->size > 0U);
+  uint32_t size = coverage->size;
+  for (uint32_t i = 0U; i < size; i++) {
+    const femu_cel_position_t *p = &coverage->positions[i];
+    CHECK(p->start < source.len && p->line == line[p->start] && p->column == column[p->start]);
+  }
+  femu_cel_destroy(rules);
+  free(line);
+  free(column);
+  return size;
+}
+
+static FEMU_TEST_NOINLINE void test_rules_positions(void) {
+  /* Every place where the parser reads a token ahead and goes back, on one line and across lines, with characters
+   * of two, three and four bytes before and between the tokens. */
+  static const char *const conditions[] = {
+      "true", "!true", "-1 < 2", "- 1 < 2", "a.b.c", "a['\u3042']", "a[1:2]", "a[ 1 ]", "[1, 2, 3]", "[ ]", "{'k': 1, 'm': [2]}",
+      "{ }", "(a && b) || c", "a ? b : c", "a == 1 ? 'x' : 'y'", "a is string", "1 + 2 * 3 - 4 / 5 % 6 == 7", "a in ['\u00e9', '\U0001f600']",
+      "get(/databases/$(db)/documents/x/$(d)).data.v == 1", "f(a, 1)", "a.size() >= 0 && !(b.c.matches('x.*'))"};
+  static const char *const gaps[] = {" ", "\n", "\r\n", "\n\n  ", " /* \u3042\n\U0001f600 */ ", " // \u00e9 x\n\t", "\t"};
+  char source[4096];
+  for (size_t i = 0U; i < sizeof(conditions) / sizeof(conditions[0]); i++) {
+    for (size_t g = 0U; g < sizeof(gaps) / sizeof(gaps[0]); g++) {
+      for (int strings = 0; strings < 2; strings++) {
+        /* Replace each space outside a string by the gap. */
+        char spaced[2048];
+        size_t n = 0U;
+        bool quoted = false;
+        for (const char *q = conditions[i]; *q; q++) {
+          if (*q == '\'') quoted = !quoted;
+          if (*q == ' ' && !quoted) {
+            size_t len = strlen(gaps[g]);
+            CHECK(n + len + 1U < sizeof(spaced));
+            memcpy(spaced + n, gaps[g], len);
+            n += len;
+          } else {
+            CHECK(n + 2U < sizeof(spaced));
+            spaced[n++] = *q;
+          }
+        }
+        spaced[n] = '\0';
+        int len = snprintf(source, sizeof(source),
+            "rules_version = '2';%s%sservice cloud.firestore {%s"
+            "function f(a, b) { let x = a;%sreturn x == b; }%s"
+            "match /databases/{db}/documents {%smatch /c/{d} {%sallow get, list:%sif %s;%sallow write: if %s; } } }",
+            gaps[g], strings ? "/* \u3042\u3044 */" : "", gaps[g], gaps[g], gaps[g], gaps[g], gaps[g], gaps[g], spaced, gaps[g], spaced);
+        CHECK(len > 0 && (size_t)len < sizeof(source));
+        CHECK(check_rules_positions(femu_slice_from_cstr(source)) > 2U);
+      }
+    }
   }
 }
 
@@ -21010,8 +21156,8 @@ static void check_pipeline_transactions(void) {
   CHECK(femu_json_parse(body, &arena, &reply) == FEMU_JSON_OK && reply.kind == FEMU_JSON_ARRAY && reply.u.array_val.count == 1U);
   const femu_json_val_t *token = femu_json_object_get(&reply.u.array_val.items[0], femu_slice_from_cstr("transaction"));
   CHECK(token && token->kind == FEMU_JSON_STRING && token->u.str_val.len > 0U && token->u.str_val.len < 128U);
-  /* A reserved collection fails in the query engine after obtaining the snapshot. */
-  static const char reserved[] = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/.\"}]}]}},";
+  /* An invalid document ID fails during the batch read after obtaining the snapshot. */
+  static const char reserved[] = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"documents\",\"args\":[{\"referenceValue\":\"/../a\"}]}]}},";
   snprintf(request, sizeof(request), "%s\"transaction\":\"%.*s\",\"autoCommitTransaction\":true}", reserved,
            (int)token->u.str_val.len, (const char *)token->u.str_val.ptr);
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 400U);
@@ -21060,6 +21206,35 @@ static void check_pipeline_wire_errors(void) {
     CHECK(fsc_has(body, strict ? "fieldViolations" : "Payload isn't valid for request."));
     CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{}", &body) == 400U);
     CHECK(fsc_has(body, "\"Pipeline cannot be empty.\""));
+    char request[8704];
+    for (unsigned over = 0; over < 2; ++over) {
+      snprintf(request, sizeof(request),
+               "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},"
+               "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"exists\","
+               "\"args\":[{\"stringValue\":\"%08191d%s\"}]}}}}}]}]}}}", 0, over ? "\xe2\x82\xac" "END" : "Z");
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (strict ? 501U : 400U));
+      CHECK(fsc_has(body, over ? "000...\\\" for function" : "000Z\\\" for function"));
+      CHECK(!fsc_has(body, "END"));
+    }
+    /* The text stops at 8,192 bytes: between characters, after a NUL as well, and without a quote for an array. */
+    static const struct {
+      const char *before, *end, *after, *shown;
+      unsigned digits;
+    } cuts[] = {
+      {"{\"stringValue\":\"", "YEND", "\"}", "00Y...\\\" for function", 8191},
+      {"{\"stringValue\":\"", "\xf0\x9f\x98\x80" "END", "\"}", "000...\\\" for function", 8189},
+      {"{\"stringValue\":\"\\u0000", "YEND", "\"}", "00Y...\\\" for function", 8190},
+      {"{\"arrayValue\":{\"values\":[{\"stringValue\":\"", "END", "\"}]}}", "000... for function", 8200},
+      {"{\"arrayValue\":{\"values\":[{\"stringValue\":\"", "", "\"},{\"stringValue\":\"END\"}]}}", "000... for function", 8200},
+    };
+    for (size_t i = 0; i < sizeof(cuts) / sizeof(*cuts); ++i) {
+      snprintf(request, sizeof(request),
+               "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},"
+               "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"exists\","
+               "\"args\":[%s%0*d%s%s]}}}}}]}]}}}", cuts[i].before, (int)cuts[i].digits, 0, cuts[i].end, cuts[i].after);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (strict ? 501U : 400U));
+      CHECK(fsc_has(body, cuts[i].shown) && !fsc_has(body, "END"));
+    }
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
       char expected[512];
       snprintf(expected, sizeof(expected), "[{\"error\":{\"code\":%u,\"message\":\"%s%s\",\"status\":\"%s\"}}]",
@@ -21584,7 +21759,10 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc_map_entry(void) 
     CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
       femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, rn), now, &arena, &status, &message, &framed, &framed_len, &mutated));
     bool valid = strcmp(key, "Present") == 0 && strcmp(value, "Present") == 0;
-    CHECK(status == (valid ? 0U : 12U));
+    /* An entry without a key is an output with an empty name. */
+    bool empty_name = strcmp(key, "Missing") == 0 && strcmp(value, "Present") == 0;
+    CHECK(status == (valid ? 0U : empty_name ? 3U : 12U));
+    if (empty_name) CHECK(strcmp(message, "Invalid empty property path string.") == 0);
     if (valid) CHECK(framed != NULL && framed_len > 5U); else CHECK(framed == NULL && framed_len == 0U);
     free(framed); femu_arena_destroy(&arena); femu_services_destroy(&svc); femu_btree_destroy(&tree); rows++;
   }
@@ -21674,6 +21852,7 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc_depth(void) {
 }
 
 #include "test_pipeline_transform.inc"
+#include "test_pipeline_corpus.inc"
 
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_stage_order(void) {
   FILE *matrix = fopen("verification/pict/enterprise-pipeline-stage-order.tsv", "r");
@@ -30917,6 +31096,8 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_ui_1.inc"
 #include "test_arena_asan.inc"
 #include "test_fs_webchannel.inc"
+#include "test_fs_owner_reads.inc"
+#include "test_large_responses.inc"
 
 /* A latest BatchGet returns a read time without reserving the next commit timestamp. */
 static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(void) {
@@ -31166,6 +31347,8 @@ void test_google_json(void);
   X(test_cli_exec) \
   X(test_arena_lifecycle_and_checkpoints) \
   FEMU_TEST_SUITES_ARENA_ASAN(X) \
+  X(test_simd_scans) \
+  X(test_order_key_nul_pairs) \
   X(test_utf8_and_firestore_paths) \
   X(test_proto_grpc_decode) \
   X(test_proto_groups_and_deep_utf8) \
@@ -31203,6 +31386,7 @@ void test_google_json(void);
   X(test_re2_linear_search) \
   X(test_re2_unicode_classes) \
   X(test_rules_report) \
+  X(test_rules_positions) \
   X(test_cel_reference_builtin_parity) \
   X(test_cel_diff_fuzz_regressions) \
   X(test_cel_lone_surrogates_and_split) \
@@ -31274,7 +31458,14 @@ void test_google_json(void);
   X(test_fs_enterprise_pipeline_collection) \
   X(test_fs_enterprise_pipeline_select) \
   X(test_fs_enterprise_pipeline_sort) \
+  X(test_pipeline_corpus) \
+  X(test_fs_pipeline_sources) \
+  X(test_fs_owner_only_named_database) \
+  X(test_fs_pipeline_documents_reads) \
+  X(test_fs_stored_micros) \
   X(test_fs_enterprise_pipeline_transform) \
+  X(test_fs_pipeline_argument_shapes) \
+  X(test_fs_pipeline_growth) \
   X(test_fs_enterprise_pipeline_stage_order) \
   X(test_fs_enterprise_pipeline_grpc) \
   X(test_fs_enterprise_pipeline_grpc_width) \
@@ -31368,6 +31559,7 @@ void test_google_json(void);
   FEMU_TEST_SUITES_STRICT_FIRESTORE_5(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_6(X) \
   FEMU_TEST_SUITES_FS_WEBCHANNEL(X) \
+  FEMU_TEST_SUITES_LARGE_RESPONSES(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_2(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_3(X) \

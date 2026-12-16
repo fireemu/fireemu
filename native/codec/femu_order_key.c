@@ -198,10 +198,10 @@ static femu_codec_err_t measure_escaped_bytes_checked(femu_slice_t s, size_t *ou
   size_t extra_zeros = 0U;
   size_t at = 0U;
   while (s.len - at >= 16U) {
-    uint32_t hit = femu_simd_first_zero16(s.ptr + at);
-    if (hit == 16U) {
+    if (!femu_simd_any_zero16(s.ptr + at)) {
       at += 16U;
     } else {
+      uint32_t hit = femu_simd_first_zero16(s.ptr + at);
       extra_zeros += 1U;
       at += (size_t)hit + 1U;
     }
@@ -225,12 +225,12 @@ static size_t emit_escaped_bytes(uint8_t *dst, size_t cap, femu_slice_t s) {
   size_t written = 0U;
   size_t at = 0U;
   while (s.len - at >= 16U) {
-    uint32_t hit = femu_simd_first_zero16(s.ptr + at);
-    if (hit == 16U) {
+    if (!femu_simd_any_zero16(s.ptr + at)) {
       memcpy(dst + written, s.ptr + at, 16U);
       written += 16U;
       at += 16U;
     } else {
+      uint32_t hit = femu_simd_first_zero16(s.ptr + at);
       if (hit > 0U) {
         memcpy(dst + written, s.ptr + at, (size_t)hit);
         written += (size_t)hit;
@@ -268,10 +268,10 @@ static femu_codec_err_t measure_reference_segments_checked(femu_slice_t s, size_
   size_t extra = 0U;
   size_t at = 0U;
   while (s.len - at >= 16U) {
-    uint32_t hit = femu_simd_first_zero_or_slash16(s.ptr + at);
-    if (hit == 16U) {
+    if (!femu_simd_any_zero_or_slash16(s.ptr + at)) {
       at += 16U;
     } else {
+      uint32_t hit = femu_simd_first_zero_or_slash16(s.ptr + at);
       extra += 1U;
       at += (size_t)hit + 1U;
     }
@@ -295,12 +295,12 @@ static size_t emit_reference_segments(uint8_t *dst, size_t cap, femu_slice_t s) 
   size_t written = 0U;
   size_t at = 0U;
   while (s.len - at >= 16U) {
-    uint32_t hit = femu_simd_first_zero_or_slash16(s.ptr + at);
-    if (hit == 16U) {
+    if (!femu_simd_any_zero_or_slash16(s.ptr + at)) {
       memcpy(dst + written, s.ptr + at, 16U);
       written += 16U;
       at += 16U;
     } else {
+      uint32_t hit = femu_simd_first_zero_or_slash16(s.ptr + at);
       if (hit > 0U) {
         memcpy(dst + written, s.ptr + at, (size_t)hit);
         written += (size_t)hit;
@@ -335,12 +335,15 @@ static size_t emit_reference_segments(uint8_t *dst, size_t cap, femu_slice_t s) 
 }
 
 static femu_codec_err_t measure_value_key_checked(const femu_value_t *v,
-                                                  uint32_t depth,
+                                                  uint32_t depth, uint32_t limit, uint32_t *nodes,
                                                   size_t *out_len) {
   if (v == NULL) {
     return FEMU_CODEC_ERR_INVALID_INPUT;
   }
+  if (*nodes == 0U) return FEMU_CODEC_ERR_KEY_TOO_LARGE;
+  --*nodes;
   uint64_t budget = max_key_budget();
+  if (budget > FEMU_VALUE_KEY_MAX_BYTES) budget = FEMU_VALUE_KEY_MAX_BYTES;
   switch (v->kind) {
     case FEMU_VAL_NULL:
     case FEMU_VAL_BOOL:
@@ -382,7 +385,7 @@ static femu_codec_err_t measure_value_key_checked(const femu_value_t *v,
       *out_len = 17U;
       return FEMU_CODEC_OK;
     case FEMU_VAL_ARRAY: {
-      if (depth >= FEMU_MAX_NESTING_DEPTH) {
+      if (depth >= limit) {
         return FEMU_CODEC_ERR_NESTING_DEPTH;
       }
       if (v->u.array_val.count > 0U && v->u.array_val.items == NULL) {
@@ -392,7 +395,7 @@ static femu_codec_err_t measure_value_key_checked(const femu_value_t *v,
       for (size_t i = 0U; i < v->u.array_val.count; i++) {
         size_t elem_len = 0U;
         femu_codec_err_t e =
-            measure_value_key_checked(&v->u.array_val.items[i], depth + 1U, &elem_len);
+            measure_value_key_checked(&v->u.array_val.items[i], depth + 1U, limit, nodes, &elem_len);
         if (e != FEMU_CODEC_OK) return e;
         if (!femu_checked_add_u64(n, (uint64_t)elem_len, budget, &n)) {
           return FEMU_CODEC_ERR_KEY_TOO_LARGE;
@@ -413,7 +416,7 @@ static femu_codec_err_t measure_value_key_checked(const femu_value_t *v,
       return FEMU_CODEC_OK;
     }
     case FEMU_VAL_MAP: {
-      if (depth >= FEMU_MAX_NESTING_DEPTH) {
+      if (depth >= limit) {
         return FEMU_CODEC_ERR_NESTING_DEPTH;
       }
       if (v->u.map_val.count > 0U && v->u.map_val.entries == NULL) {
@@ -425,7 +428,7 @@ static femu_codec_err_t measure_value_key_checked(const femu_value_t *v,
         femu_codec_err_t ke = measure_escaped_bytes_checked(v->u.map_val.entries[i].key, &klen);
         if (ke != FEMU_CODEC_OK) return ke;
         femu_codec_err_t ve =
-            measure_value_key_checked(v->u.map_val.entries[i].value, depth + 1U, &vlen);
+            measure_value_key_checked(v->u.map_val.entries[i].value, depth + 1U, limit, nodes, &vlen);
         if (ve != FEMU_CODEC_OK) return ve;
         uint64_t entry_tot = 0ULL;
         if (!femu_checked_add_u64(1ULL, (uint64_t)klen, budget, &entry_tot) ||
@@ -552,14 +555,15 @@ static size_t emit_value_key(uint8_t *dst, size_t cap, const femu_value_t *v) {
   return 0U;
 }
 
-femu_codec_err_t femu_encode_order_key(const femu_value_t *val,
+static femu_codec_err_t encode_order_key(uint32_t limit, const femu_value_t *val,
                                        femu_arena_t *arena,
                                        femu_slice_t *out_key) {
   if (val == NULL || arena == NULL || out_key == NULL) {
     return FEMU_CODEC_ERR_INVALID_INPUT;
   }
   size_t exact_len = 0U;
-  femu_codec_err_t merr = measure_value_key_checked(val, 0U, &exact_len);
+  uint32_t nodes = FEMU_VALUE_KEY_MAX_NODES;
+  femu_codec_err_t merr = measure_value_key_checked(val, 0U, limit, &nodes, &exact_len);
   if (merr != FEMU_CODEC_OK) {
     return merr;
   }
@@ -574,6 +578,14 @@ femu_codec_err_t femu_encode_order_key(const femu_value_t *val,
   out_key->ptr = buf;
   out_key->len = written;
   return FEMU_CODEC_OK;
+}
+
+femu_codec_err_t femu_encode_order_key(const femu_value_t *val, femu_arena_t *arena, femu_slice_t *out_key) {
+  return encode_order_key(FEMU_MAX_NESTING_DEPTH, val, arena, out_key);
+}
+
+femu_codec_err_t femu_pipeline_order_key(const femu_value_t *val, femu_arena_t *arena, femu_slice_t *out_key) {
+  return encode_order_key(FEMU_PIPELINE_KEY_DEPTH, val, arena, out_key);
 }
 
 /* =========================================================================

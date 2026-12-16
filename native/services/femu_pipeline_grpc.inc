@@ -12,11 +12,7 @@ static bool fs_pg_atom(svc_buf_t *out, const grpc_pb_field_t *value) {
     return n > 0 && (size_t)n < sizeof(number) && sbuf_put(out, number, (size_t)n);
   }
   if (value->number == 17U) {
-    if (femu_slice_eq(value->bytes, femu_slice_from_cstr("ascending")))
-      return sbuf_puts(out, "{\"stringValue\":\"ascending\"}");
-    if (femu_slice_eq(value->bytes, femu_slice_from_cstr("descending")))
-      return sbuf_puts(out, "{\"stringValue\":\"descending\"}");
-    return false;
+    return sbuf_puts(out, "{\"stringValue\":") && sbuf_put_json_str(out, value->bytes) && sbuf_put_byte(out, '}');
   }
   if (value->number == 19U && fs_pipeline_plain_path(value->bytes))
     return fs_pg_plain_field(out, value->bytes);
@@ -41,7 +37,7 @@ static bool fs_pg_map_entry(femu_slice_t pb, femu_slice_t *key, femu_slice_t *en
   return entry->ptr != NULL;
 }
 
-/* Keep the original field-only sort decoder strict about direction literals. */
+/* The shared order decoder validates direction strings. */
 static bool fs_pg_supported_value(const grpc_pb_field_t *field, unsigned depth, bool sort) {
   if (field->number == 2U) return field->wire_type == 0U;
   if (field->wire_type != 2U) return false;
@@ -49,11 +45,14 @@ static bool fs_pg_supported_value(const grpc_pb_field_t *field, unsigned depth, 
   return field->number == 5U || field->number == 6U || field->number == 19U;
 }
 
+/* The request decoder has already refused a message nested over 100 levels. */
+enum { FS_PG_MAX_DEPTH = 100 };
+
 static bool fs_pg_call(svc_buf_t *out, femu_slice_t pb, unsigned depth);
 static bool fs_pg_pipeline(svc_buf_t *out, femu_slice_t pb, unsigned depth);
 
 static bool fs_pg_value_impl(svc_buf_t *out, femu_slice_t pb, unsigned depth, bool sort) {
-  if (depth > 8U || pb.len > UINT32_MAX) return false;
+  if (depth > FS_PG_MAX_DEPTH || pb.len > UINT32_MAX) return false;
   uint32_t pos = 0U; grpc_pb_field_t f, value = {0}; bool found = false;
   while (pos < pb.len) {
     if (!grpc_pb_next_field(pb, &pos, &f)) return false;
@@ -105,7 +104,7 @@ static bool fs_pg_value(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
 
 /* Stage and Function share name, repeated args and the options map on the wire. */
 static bool fs_pg_call(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
-  if (depth > 8U || pb.len > UINT32_MAX) return false;
+  if (depth > FS_PG_MAX_DEPTH || pb.len > UINT32_MAX) return false;
   femu_slice_t name = {0};
   grpc_pb_field_t f;
   uint32_t pos = 0;
@@ -140,7 +139,7 @@ static bool fs_pg_call(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
 }
 
 static bool fs_pg_pipeline(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
-  if (depth > 8U || pb.len > UINT32_MAX || !sbuf_puts(out, "{\"stages\":[")) return false;
+  if (depth > FS_PG_MAX_DEPTH || pb.len > UINT32_MAX || !sbuf_puts(out, "{\"stages\":[")) return false;
   uint32_t pos = 0;
   size_t count = 0;
   while (pos < pb.len) {
@@ -201,7 +200,7 @@ bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, si
     const femu_fs_doc_t *doc = &producer->docs[index];
     svc_buf_t encoded;
     sbuf_init(&encoded, &scratch, 256U);
-    ok = fs_pipeline_encode_doc(doc, producer->selected, &encoded) && !encoded.oom;
+    ok = fs_pipeline_encode_doc(doc, &encoded) && !encoded.oom;
     uint64_t weight = femu_pipeline_sat_add((uint64_t)encoded.len, 11U);
     if (ok && femu_pipeline_batch_cut(bytes, weight, index != producer->index)) {
       sbuf_free(&encoded);
@@ -313,7 +312,7 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   }
   svc_buf_t request; sbuf_init(&request, arena, 256U);
   if (!fs_pg_stages(&request, pipeline)) {
-    bool out_of_memory = request.oom;
+    bool out_of_memory = request.oom || arena->allocation_failed;
     sbuf_free(&request);
     if (out_of_memory) goto oom;
     goto unsupported;
@@ -332,6 +331,7 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   if (!fs_pipeline_collection(svc, proj, db, json, NULL, auth, admin, now, &producer->arena, &http_status,
                               &reason, &ct, &reply, producer)) goto oom;
   producer->input = NULL;
+  if (producer->arena.allocation_failed) goto oom;
   if (http_status == 200U) {
     *out_producer = producer;
     *status = FEMU_GRPC_OK;

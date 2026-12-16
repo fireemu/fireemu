@@ -1,0 +1,4 @@
+Prefix	Style	Profile	Position
+plain	camel	strict	first
+plain	camel	strict	second
+union	snake	emulator	second

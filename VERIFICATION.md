@@ -1293,7 +1293,7 @@ FunctionsPromise models a timer backing a pending promise or iterator, at most t
 
 FunctionsFollowing checks two queued batches across freeze and resume. It models each batch as an atomic step and checks conservation and automatic wakeup eligibility. Freezing prevents a new automatic batch from starting. It does not interrupt callbacks in a batch already in progress. Allowing automatic execution while frozen violates Frozen. The public comparison exercises both transition directions with timeouts and intervals. Neither test proves wall-clock precision or fairness under load.
 
-For Enterprise pipeline name sorting, PAL checks the stable comparison decision and CBMC checks bounded document ordering and gRPC direction decoding. The REST and gRPC comparisons include offsets, ties and both sort directions. These checks do not cover arbitrary pipeline expressions.
+For Enterprise pipeline name sorting, PAL checks the stable comparison decision and projection before key evaluation for nonempty inputs, and CBMC checks bounded document ordering and gRPC direction decoding. The REST and gRPC comparisons include offsets, ties and both sort directions. Sorting evaluates expression keys once per input row, treats absent values as null, and encodes references by path segment. The registry extraction, expression decoder, evaluation and error mapping remain outside these kernel proofs.
 
 Remote Config template history uses a 300-slot ring. PAL proves that a positive version maps to an in-bounds slot, and CBMC checks that bound and the first 300 mappings. The RemoteConfig TLA+ model explores six commits with three retained entries, conditional writes, validation, rollback and client notification counts. It assumes serialized transitions and successful event admission. The C suite exercises the actual retention boundary and PICT combinations of namespace, precondition and validation mode. HTTP routing, the JSON transcoder, condition evaluation, zlib decoding, UI forwarding and Functions delivery are outside these proofs. The live comparison in test/differential/remote_config.py requires the 0.79.3 daemon and loopback sockets.
 
@@ -1365,7 +1365,11 @@ The server retains the validated checkpoint name in its dispatch frame before fl
 
 ### Enterprise pipeline source diagnostics
 
-The Enterprise pipeline source check treats an absent repeated stages field or JSON null like an empty array. PAL and CBMC verify the status for every stage count in both profiles. REST and gRPC comparisons cover the wire diagnostics, including the empty pipeline gRPC fireemu-code, and the collection-only success case. In protobuf an omitted and an empty repeated field share the same encoding.
+The Enterprise pipeline source check treats an absent repeated stages field or JSON null like an empty array. PAL and CBMC verify the status for every stage count in both profiles. REST and gRPC comparisons cover the wire diagnostics, including the empty pipeline gRPC fireemu-code, and all four source stages. In protobuf an omitted and an empty repeated field share the same encoding.
+
+The pipeline corpus crosses both profiles and transports with outer and union inputs. It checks parent paths, collection groups, explicit document reads, database scope, ordering and refusals. A database source returns every document at any depth, in name order. Version 0.80.2 of the reference does that only for the first source over gRPC and leaves nested documents out over REST and in union branches, so a unit test holds those two cases. When rules are active, ExecutePipeline requires an administrator even under an allow-all rule. Source paths containing control characters are rejected without echoing the path.
+
+`PipelineSources.tla` models admission, snapshot selection and read tracking for one found and one missing document under bounded writes. TLC checks that denied requests expose no rows, that reads stay on the selected snapshot and that a read-write transaction records missing documents. The model abstracts the authorization decision and the storage engine. It does not prove the C adapter, the rules evaluator, the diagnostic text or the arena accounting.
 
 ### Storage list cursors with matchGlob
 

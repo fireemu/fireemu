@@ -409,7 +409,7 @@ harness verification/cbmc/verify_functions_remote_publish.c proof_functions_remo
 harness verification/cbmc/verify_pipeline_value_wire.c proof_pipeline_value_wire 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --unwind 7"
 harness verification/cbmc/verify_pipeline_option_names.c proof_pipeline_option_names 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --unwind 2"
 harness verification/cbmc/verify_pipeline_sort_name.c proof_pipeline_sort_name 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 7 --unwindset strlen.0:40,memcmp.0:40,__builtin___vsnprintf_chk.1:32"
-harness verification/cbmc/verify_pipeline_sort_name.c proof_pipeline_sort_direction 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 7 --unwindset strlen.0:40,memcmp.0:40,__builtin___vsnprintf_chk.1:32"
+harness verification/cbmc/verify_pipeline_sort_name.c proof_pipeline_sort_direction 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 7 --unwindset strlen.0:40,memcmp.0:40,__builtin___vsnprintf_chk.1:32,femu_utf8_validate.1:12,scan_json_plain_run.1:12"
 harness verification/cbmc/verify_pipeline_plain_name.c proof_pipeline_plain_name 0 "" "--unwind 7"
 harness verification/cbmc/verify_firestore_created_time.c proof_firestore_created_time 0 "" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 5"
 harness verification/cbmc/verify_pipeline_plain_path.c proof_pipeline_plain_path 0 "" "--object-bits 16 --unwind 7"

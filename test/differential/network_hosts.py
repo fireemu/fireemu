@@ -82,7 +82,7 @@ def run_live_checks(binary: Path, cfg_base: dict, hosts: list[str], workdir: Pat
         (workdir / "firebase.json").write_text(json.dumps({"emulators": bindings}))
     if ipv6:
         cfg["firebaseJson"] = "firebase.json"
-        (workdir / "firebase.json").write_text(json.dumps({"emulators": {"auth": {"host": "[::1]"}}}))
+        (workdir / "firebase.json").write_text(json.dumps({"emulators": {"auth": {"host": "[::1]"}, "storage": {"port": free_port()}}}))
     cfg_path = workdir / "fireemu.json"
     cfg_path.write_text(json.dumps(cfg) + "\n", encoding="utf-8")
     proc = subprocess.Popen(
@@ -95,7 +95,7 @@ def run_live_checks(binary: Path, cfg_base: dict, hosts: list[str], workdir: Pat
         deadline = time.monotonic() + 15.0
         while not ready_file.exists():
             if proc.poll() is not None:
-                raise RuntimeError(f"{binary} exited early: {proc.stderr.read()}")
+                raise RuntimeError(f"{binary} exited early: {proc.stderr.read()} ({cfg_path.read_text()})")
             if time.monotonic() > deadline:
                 raise RuntimeError(f"{binary} ready file timed out")
             time.sleep(0.05)
