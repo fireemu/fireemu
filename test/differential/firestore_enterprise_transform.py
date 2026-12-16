@@ -63,6 +63,8 @@ def nearest(call, grpc_run):
             mixed = vector(*(["NaN"] if size == 1 else [1]*size))
             mixed["mapValue"]["fields"]["value"]["arrayValue"]["values"].insert(0, string("x"))
             odd = {**clause, "queryVector": mixed}
+            if size == 1:
+                mixed["mapValue"]["fields"]["value"]["arrayValue"]["values"][0]["doubleValue"] = None
             result["mixed", measure, size] = call("POST", ":runQuery", {"structuredQuery": {**query, "findNearest": odd}})
         result["zero-doc", measure] = call("POST", ":runQuery", {"structuredQuery": {**query, "from": [{"collectionId": "zeros"}]}})
     return result
@@ -117,6 +119,10 @@ def cases(run, collection, patch, grpc_run):
         "mode-first": [bad, stage("where")],
         "mode-option": [stage("sample", *bad["args"], other=integer(1))],
         "null": [stage("where", dict(tests["where"]["args"][0], pipelineValue=None))],
+        "args-null": [{"name": "distinct", "args": None}],
+        "args-null-where": [{"name": "where", "args": None}],
+        "options-null": [{"name": "distinct", "args": [], "options": None}],
+        "options-null-valid": [dict(tests["where"], options=None)],
         "snake": [stage("remove_fields", {"field_reference_value": "nested"})],
         "map": [stage("add_fields", {"map_value": {"fields": {"x": integer(1)}}})],
         "mode": [stage("sample", {"integer_value": "1"}, {"string_value": "percent"})],
@@ -277,7 +283,7 @@ def grpc_diagnostic(host, directory, step):
         return lf({'referenceValue': 5, 'stringValue': 17, 'fieldReferenceValue': 19}[key], v)
 
     def wire(item):
-        return lf(1, item["name"]) + b"".join(lf(2, value(x)) for x in item["args"]) + entries(3, item.get("options", {}))
+        return lf(1, item["name"]) + b"".join(lf(2, value(x)) for x in (item["args"] or [])) + entries(3, item.get("options") or {})
 
     db = "projects/demo-pipeline/databases/(default)"
     if isinstance(step, tuple):

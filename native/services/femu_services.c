@@ -14121,7 +14121,7 @@ static const char *fs_query_vector_problem(const femu_json_val_t *vector) {
   /* The decoder already rejected this nonempty vector. Numeric elements leave only NaN or excess width. */
   for (size_t i = values->u.array_val.count; i; --i) {
     const femu_json_val_t *item = values->u.array_val.items + (i - 1);
-    if (!fs_jget(item, "doubleValue") && !fs_jget(item, "integerValue"))
+    if (fs_jnull(fs_jget(item, "doubleValue")) && fs_jnull(fs_jget(item, "integerValue")))
       return "invalid value: vector element is not a number";
   }
   return invalid;

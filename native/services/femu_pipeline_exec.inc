@@ -641,13 +641,17 @@ static bool fs_stage_count_map(const femu_json_val_t *value, size_t arity) {
 /* Signature errors precede registry checks. Only recorded diagnostics carry a 400 in strict mode. */
 static bool fs_stage_problem(femu_services_t *svc, femu_arena_t *arena, const femu_json_val_t *step,
     bool signature, size_t stage_count, const femu_json_val_t *first, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
-  const femu_json_val_t *name = fs_jget(step, "name"), *args = fs_jget(step, "args"), *opts = fs_jget(step, "options");
+  /* An explicit null is an absent field (proto3 JSON). */
+  const femu_json_val_t *name = fs_jget(step, "name"), *args = fs_pipeline_member(step, "args", NULL);
+  const femu_json_val_t *opts = fs_pipeline_member(step, "options", NULL);
   if (!name || name->kind != FEMU_JSON_STRING || (args && args->kind != FEMU_JSON_ARRAY)) return false;
   const fs_stage_t *spec = fs_stage_lookup(name->u.str_val);
   if (!spec || (signature && !spec->signature)) return false;
   const char *op = spec->name;
   bool plain = !opts || (opts->kind == FEMU_JSON_OBJECT && !opts->u.object_val.count);
-  bool recorded_shape = stage_count == 2 && plain;
+  /* The recordings spell both members out: a request with a null is not one of them. */
+  bool spelled = args == fs_jget(step, "args") && opts == fs_jget(step, "options");
+  bool recorded_shape = stage_count == 2 && plain && spelled;
   size_t n = args ? args->u.array_val.count : 0, count = spec->count;
   const femu_json_val_t *a = n ? args->u.array_val.items : NULL;
   bool remove = !strcmp(op, "remove_fields"), replace = !strcmp(op, "replace_with");
