@@ -1365,7 +1365,9 @@ def expression_edges(profile):
     for label, fields in {"key then unknown": {"a": function("map", s, one), "b": unknown},
                           "type then key": {"a": function("map", one, function("map", s, two))},
                           "key then type": {"a": function("map", s, function("map", one, two))},
-                          "two": {"a": function("map", one, one), "b": function("map", s, one)}}.items():
+                          "two": {"a": function("map", one, one), "b": function("map", s, one)},
+                          "second": {"a": function("map", text("k"), one), "b": function("map", s, one)},
+                          "third": {"a": one, "b": function("map", text("k"), one, text("j"), two), "c": function("map", text("k"), one, one, two)}}.items():
         for name in ("select", "add_fields", "distinct"):
             requests[f"edge map order {label} {name}"] = pipeline(odd, stage(name, mapping(fields)))
     items = array(integer(10), integer(20), integer(30))
@@ -1382,7 +1384,7 @@ def expression_edges(profile):
             for value in (integer(1250), integer(-1250), double(12.5), double(-12.5), two):
                 probe(f"{name} {at} {next(iter(value.values()))}", function(name, value, integer(at)))
     # Places around the limits of the two kinds of numbers.
-    for at in (-400, -309, -308, -20, -19, -18, -17, -16, -15, 1, 14, 15, 16, 300, 308, 309, 400):
+    for at in (-400, -309, -308, -20, -19, -18, -17, -16, -15, -3, -2, -1, 1, 14, 15, 16, 300, 308, 309, 400):
         for value in (integer(1250), integer(2**63 - 1), integer(-(2**63)), double(12.5), double(-1.005), double(1e300), double(5e-324),
                       double("NaN"), double("Infinity"), double("-Infinity"), double(-0.0)):
             for name in ("round", "trunc"):
@@ -1395,6 +1397,10 @@ def expression_edges(profile):
                  "unix_seconds_to_timestamp", "unix_millis_to_timestamp", "unix_micros_to_timestamp"):
         for label, value in numbers.items():
             probe(f"{name} alone {label}", function(name, value), on_row)
+    for name in ("timestamp_add", "timestamp_subtract"):
+        for label, value in numbers.items():
+            for unit in ("microsecond", "day"):
+                probe(f"{name} amount {unit} {label}", function(name, instant, text(unit), value), on_row)
     for name in ("add", "subtract", "multiply", "divide", "mod", "pow", "log"):
         for left, right in itertools.product(numbers, repeat=2):
             probe(f"{name} of {left} {right}", function(name, numbers[left], numbers[right]), on_row)

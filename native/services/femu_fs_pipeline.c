@@ -798,7 +798,10 @@ static Error int_argument(const Env *env, const char *name, Value arg) {
   if (isfinite(d)) {
     if (!femu_rtdb_java_double(d, java)) return OOM;
     text = java;
-  } else if (env->strict) return refusal(env, name, "a double with no recorded text");
+  } else if (env->strict) {
+    /* Recorded texts shorten this one name; a refusal of ours gives the function's own. */
+    return refusal(env, !strcmp(name, "timestamp_sub") ? "timestamp_subtract" : name, "a double with no recorded text");
+  }
   char *message = femu_arena_alloc(env->arena, 80);
   if (!message) return OOM;
   snprintf(message, 80, "Cannot coerce Float64 (%s) to Int64", text);
@@ -851,7 +854,7 @@ static Error round_to(const Env *env, Value input, int64_t places, Value *out) {
     while (places++ < 0) unit *= 10;
     int64_t i = input.u.int64_val, rest = i % unit, base = i - rest;
     if (llabs(rest) >= unit / 2 && __builtin_add_overflow(base, i < 0 ? -unit : unit, &base))
-      return invalid(env, "round(...) int64 overflow");
+      return env->strict ? refusal(env, "round", "an integer that rounds past the largest") : invalid(env, "round(...) int64 overflow");
     *out = integer(base);
   } else {
     double d = number(input);

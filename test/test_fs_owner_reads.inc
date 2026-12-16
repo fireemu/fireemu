@@ -148,6 +148,15 @@ static FEMU_TEST_NOINLINE void test_fs_stored_micros(void) {
   is = femu_json_object_get(&after, femu_slice_from_cstr("updateTime"));
   CHECK(was && is && femu_slice_eq(was->u.str_val, is->u.str_val));
 
+  /* A rule sees the value as it is stored, through either name for it. */
+  CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(
+      "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents { match /ruled/{id} { allow read, write: if "
+      "request.resource.data.t.nanos() == 500000000 && request.resource.data.t == "
+      "getAfter(/databases/$(db)/documents/ruled/$(id)).data.t; } } }"), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS "/ruled", "documentId=create", NULL, "{" FIELDS("500000999") "}", &body) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/ruled/patch", "", NULL, "{" FIELDS("500000999") "}", &body) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/ruled/patch", "", NULL, "{" FIELDS("500001") "}", &body) == 403U);
+
   /* Array transforms compare and keep elements as stored: two of the three are one, and any of them removes it. */
 #define TRANSFORM(op, values) "{\"writes\":[{\"transform\":{\"document\":\"" NAME "set\",\"fieldTransforms\":[{\"fieldPath\":\"a\",\"" op \
   "\":{\"values\":[" values "]}}]}}]}"
