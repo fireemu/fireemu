@@ -1147,8 +1147,15 @@ static femu_wire_err_t http1_parse_request_impl(femu_slice_t buf,
 
   /* RFC 9112 section 3.2: an HTTP/1.1 request without `Host`, and any request with more than one `Host` field line,
    * gets 400. HTTP/1.0 may omit it. */
-  if (((absolute_form || out_req->http_minor == 1U) && host_count == 0U) || host_count > 1U) {
+  if ((out_req->http_minor == 1U && host_count == 0U) || host_count > 1U) {
     return FEMU_WIRE_ERR_BAD_REQUEST;
+  }
+  if (host == NULL && absolute_form) {
+    /* Handlers read the host of the request from this field. */
+    if (out_req->header_count >= FEMU_HTTP1_MAX_HEADERS) return FEMU_WIRE_ERR_HEADER_TOO_LARGE;
+    femu_http_header_t *field = &out_req->headers[out_req->header_count++];
+    *field = (femu_http_header_t){femu_slice_from_cstr("host"), target_authority};
+    host = &field->value;
   }
   /* The same section requires 400 for an invalid Host value. Only a well-formed one reaches the Host policy, whose
    * refusal is 403. */

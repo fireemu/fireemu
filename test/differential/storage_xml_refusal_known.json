@@ -1,5 +1,5 @@
 {
-  "reason": "Rust v0.80.2 rejects XML part PUT and list GET with 400 NotImplemented. Initiation, completion and abort return a generic 501. Native implements initiation and reports NoSuchUpload for unknown IDs. Both preserve the live object.",
+  "reason": "Emulator profile: Rust v0.80.2 rejects XML part PUT and list GET with 400 NotImplemented. Initiation, completion and abort return a generic 501. Native implements initiation and reports NoSuchUpload for unknown IDs. Both preserve the live object.",
   "reference": {
     "put/absent/plain": [
       400,

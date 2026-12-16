@@ -160,6 +160,46 @@ static inline femu_auth_attributes_diag_t auth_position(femu_slice_t text, size_
   return (femu_auth_attributes_diag_t){kind, line, column, key};
 }
 
+static inline bool auth_word_is(femu_slice_t word, const char *lower) {
+  size_t n = strlen(lower);
+  if (word.len != n) return false;
+  for (size_t i = 0U; i < n; ++i)
+    if ((word.ptr[i] | 32U) != (uint8_t)lower[i]) return false;
+  return true;
+}
+
+/* Gson reads a run of characters without a delimiter as null, a boolean or a string. Any other character after the
+ * word is malformed. False leaves the text to the caller: it starts no ASCII word, or the word is a JSON value that
+ * the strict parser already judged. */
+static inline bool auth_bare_word(femu_slice_t s, size_t start, femu_arena_t *arena, femu_json_val_t *claims,
+                                  femu_auth_attributes_diag_t *diag) {
+  static const char delimiters[] = "/\\;#={}[]:, \t\f\r\n";
+  size_t end = start;
+  while (end < s.len && s.ptr[end] < 128U && memchr(delimiters, s.ptr[end], sizeof(delimiters) - 1U) == NULL) ++end;
+  if (end == start || s.ptr[start] == '"' || s.ptr[start] == '\'') return false;
+  if (end < s.len && (s.ptr[end] >= 128U || s.ptr[end] == '/' || s.ptr[end] == '#')) return false;
+  femu_slice_t word = femu_slice_from_bytes(s.ptr + start, end - start);
+  while (end < s.len && auth_ascii_space(s.ptr[end])) ++end;
+  if (end < s.len) {
+    *diag = auth_position(s, end, (femu_slice_t){0}, FEMU_ATTRIBUTES_TRAILING);
+    return true;
+  }
+  *diag = (femu_auth_attributes_diag_t){.kind = FEMU_ATTRIBUTES_NONOBJECT};
+  if (auth_word_is(word, "null")) *claims = (femu_json_val_t){.kind = FEMU_JSON_NULL};
+  else if (auth_word_is(word, "true") || auth_word_is(word, "false"))
+    *claims = (femu_json_val_t){.kind = FEMU_JSON_BOOL, .u.bool_val = word.len == 4U};
+  else {
+    *claims = (femu_json_val_t){.kind = FEMU_JSON_STRING, .u.str_val = word};
+    /* Only a number outside the range of a double is still a JSON value here. It keeps its spelling, without quotes. */
+    femu_json_val_t number;
+    const femu_json_parse_opts_t opts = {FEMU_JSON_DEFAULT_MAX_DEPTH, true};
+    femu_json_err_t result = femu_json_parse_ex(word, arena, opts, &number, NULL);
+    if (result == FEMU_JSON_ERR_OOM) diag->kind = FEMU_ATTRIBUTES_OOM;
+    if (result == FEMU_JSON_OK) diag->key = word;
+  }
+  return true;
+}
+
 /* Keep the caller's original spelling for strict objects and return normalized text for lenient ones. */
 static inline femu_auth_attributes_diag_t auth_management_attributes(femu_slice_t *source, femu_arena_t *arena,
                                                                     femu_json_val_t *claims) {
@@ -200,6 +240,7 @@ static inline femu_auth_attributes_diag_t auth_management_attributes(femu_slice_
   }
   /* Limit echoed diagnostics only after validating lenient object strings. */
   if (!auth_safe_diagnostic(s)) return generic;
+  if (auth_bare_word(s, i, arena, claims, &d)) return d;
   size_t offset = 0U;
   femu_json_val_t val;
   femu_json_err_t result = femu_json_parse_ex(s, arena, opts, &val, &offset);
@@ -246,7 +287,8 @@ static inline const char *femu_auth_render_custom_attributes(femu_auth_attribute
   if (diag.kind == FEMU_ATTRIBUTES_NONOBJECT) {
     static const char kNotObject[] = "INVALID_CLAIMS : Not a JSON Object: ";
     femu_slice_t shown;
-    if (femu_json_write(claims, arena, &shown) != FEMU_JSON_OK) return NULL;
+    if (diag.key.len != 0U) shown = diag.key;
+    else if (femu_json_write(claims, arena, &shown) != FEMU_JSON_OK) return NULL;
     if (shown.len > SIZE_MAX - sizeof(kNotObject)) return NULL;
     char *message = (char *)femu_arena_alloc(arena, sizeof(kNotObject) + shown.len);
     if (message == NULL) return NULL;

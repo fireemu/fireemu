@@ -5,11 +5,13 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 
 HERE = Path(__file__).parent
 TABLE = Path("verification/pict/own-grammars.tsv")
+BARE_WORD = re.compile(r"[ \t\n\f\r]*[^\s/\\\\;#={}\[\]:,\"']")
 GSON_SHA = "57928d6e5a6edeb2abd3770a8f95ba44dce45f3b23b7a9dc2b309c581552a78b"
 
 
@@ -28,7 +30,7 @@ def check_source():
     repo = Path(os.environ.get("FEMU_REFERENCE_REPO") or "../firebase-emulator")
     source = (repo / "crates/fireemu-adapter-http/src/identity_toolkit.rs").read_text()
     adapter = Path("tools/diff-oracle/src/own_auth.rs").read_text()
-    for function in ("parse_lenient_gson_object", "quote_lenient_gson_keys", "gson_line_col", "scan_object_key", "scan_json_string", "scan_json_number", "scan_json_value", "malformed_custom_attributes_message"):
+    for function in ("parse_lenient_gson_object", "quote_lenient_gson_keys", "gson_line_col", "scan_object_key", "scan_json_string", "skip_json_ws", "scan_json_number", "scan_json_value", "malformed_custom_attributes_message"):
         start = source.index(f"fn {function}(")
         if source[start:source.index("\n}", start) + 2] not in adapter:
             raise ValueError(f"Auth source changed for {function}")
@@ -53,6 +55,9 @@ def cases(grammar):
     if grammar == "auth":
         yield from ['[1,2]', '"text"', "{not json", "{a\n b", '{"a" 1}', "{x:1}", "{雪 x", "{_a9 $x", "{a\txyz"]
         yield from ['{a:"\x7f"}', '{a:"\u0080"}', '{"a":1e400', '1e400 x']
+        yield from ["1e400", "-1E400", "1.2.3", "1e2e3", "trueX", "true1", "true-", "nullx", "TRUE", "False", "nULL", "1x", "1-2",
+                    "01", "1.", "-", "NaN", "not json", "trueX y", "true x", "1 x", " x\n y", "a'b", 'a"b', "a<b", "x,",
+                    "x:1", "x]", "x{", "1.2.3}", "x;", "x=1", "x\\y", '"a"b', "[1]2"]
         yield from ["\u3000", "\u00a0", "\v"]
         for n in (992, 993, 994):
             yield '{x:"' + "a" * n + '"}'
@@ -88,13 +93,14 @@ def run(command, inputs):
 
 def same(left, right):
     # Python equality conflates true with 1 and discards the sign of floating zero.
-    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+    # A number outside the range of a double reads as an infinity on both sides.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
 
 
 def main(native, oracle):
     recordings = check_source()
     known = json.loads((HERE / "own_grammars_known.json").read_text())
-    total = failures = matched = 0
+    total = failures = matched = words = 0
     for grammar in ("auth", "event", "rtdb"):
         inputs = list(dict.fromkeys(cases(grammar)))
         total += len(inputs)
@@ -108,8 +114,14 @@ def main(native, oracle):
                 if "INVALID_CLAIMS : " + actual[inputs.index(raw)]["message"] != message:
                     raise ValueError(f"Firebase recording mismatch for {case}")
         for name, expected in references.items():
-            for text, c, ref in zip(inputs, actual, expected):
+            for n, (text, c, ref) in enumerate(zip(inputs, actual, expected)):
                 if same(c, ref):
+                    continue
+                # Production reads a bare word as Gson does. The reference calls it malformed, or trailing bytes
+                # after the JSON value it starts with. C follows Gson, which checks these inputs as well.
+                if (grammar == "auth" and name == "rust" and BARE_WORD.match(text) and ref["error"] == "malformed"
+                        and same(c, references["gson"][n])):
+                    words += 1
                     continue
                 key = f"{grammar}/{name}/{text}"
                 pin = known.pop(key, None)
@@ -119,10 +131,13 @@ def main(native, oracle):
                 print(json.dumps([key, c, ref], ensure_ascii=True))
                 failures += 1
         print(f"{grammar}: {len(inputs)} inputs against {', '.join(references)}")
+    if not words:
+        print("The reference now reads bare words as Gson does: drop BARE_WORD")
+        failures += 1
     for key in known:
         print("Stale difference", repr(key))
         failures += 1
-    print(f"Own grammars: {total} inputs, {matched} known, {failures} unexplained")
+    print(f"Own grammars: {total} inputs, {matched} known, {words} bare words, {failures} unexplained")
     return int(bool(failures))
 
 

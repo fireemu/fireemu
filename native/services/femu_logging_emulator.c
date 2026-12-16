@@ -462,16 +462,17 @@ static bool upgrade(client_t *c, char *head, size_t len) {
   char *origin = NULL, *key = NULL;
   bool websocket = false, origins = false;
   for (size_t i = 0; i < req.header_count; i++) {
-    /* The header slices and absolute authority belong to the mutable handshake buffer. */
-    char *line = (char *)req.headers[i].name.ptr;
+    /* The values belong to the mutable handshake buffer. The name of an added Host field does not. */
+    femu_slice_t name = req.headers[i].name;
     char *v = (char *)req.headers[i].value.ptr;
-    line[req.headers[i].name.len] = 0;
     v[req.headers[i].value.len] = 0;
-    if (!strcasecmp(line, "Host") && !local(v, false))
+#define NAMED(text) (name.len == sizeof(text) - 1U && !strncasecmp((const char *)name.ptr, text, sizeof(text) - 1U))
+    if (NAMED("Host") && !local(v, false))
       return refuse(c, "403 Forbidden", "the Logging emulator answers loopback Hosts only");
-    if (!strcasecmp(line, "Origin")) { origins = origin != NULL; origin = v; }
-    if (!strcasecmp(line, "Upgrade") && !strcasecmp(v, "websocket")) websocket = true;
-    if (!strcasecmp(line, "Sec-WebSocket-Key")) key = v;
+    if (NAMED("Origin")) { origins = origin != NULL; origin = v; }
+    if (NAMED("Upgrade") && !strcasecmp(v, "websocket")) websocket = true;
+    if (NAMED("Sec-WebSocket-Key")) key = v;
+#undef NAMED
   }
   if (origins || (origin && !local(origin, true))) return refuse(c, "403 Forbidden", "the Logging emulator answers loopback Origins only");
   if (!websocket) return refuse(c, "400 Bad Request", "expected a WebSocket upgrade");

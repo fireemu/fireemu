@@ -29787,6 +29787,12 @@ static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
   CHECK(femu_slice_eq(req.headers[0].value, femu_slice_from_cstr("localhost")));
   CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\nHost: bad host\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
   CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  /* HTTP/1.0 may omit Host. The authority still decides, and the handlers still find it. */
+  CHECK(RFC9112("GET http://localhost:81/x HTTP/1.0\r\nA: b\r\n\r\n") == FEMU_WIRE_OK && req.header_count == 2U);
+  CHECK(femu_slice_eq(req.headers[1].name, femu_slice_from_cstr("host")) &&
+        femu_slice_eq(req.headers[1].value, femu_slice_from_cstr("localhost:81")));
+  CHECK(RFC9112("GET http://attacker.example/x HTTP/1.0\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  CHECK(RFC9112("GET /x HTTP/1.0\r\n\r\n") == FEMU_WIRE_OK && req.header_count == 0U);
   CHECK(femu_wire_sniff_connection_proto(femu_slice_from_cstr("PRI / HTTP/1.1\r\n")) == FEMU_CONN_PROTO_HTTP1);
   /* Userinfo is an error (RFC 9110 section 4.2.4); other schemes and an empty host (RFC 9110 section 4.2.1) are refused
    * with 400, before the Host policy. */

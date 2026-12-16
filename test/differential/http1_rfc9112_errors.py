@@ -112,6 +112,21 @@ def exchange(port, data):
             return response.status, response.getheader("Content-Type"), body, closed
 
 
+def routed(ports):
+    """What the services answer when the authority of an absolute-form target and Host name different hosts."""
+    def ask(name, method, authority, path, body=b""):
+        head = (f"{method} http://{authority}{path} HTTP/1.1\r\nHost: other.localhost:1\r\nConnection: close\r\n"
+                f"Authorization: Bearer owner\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n")
+        status, _, data, _ = exchange(ports[name], head.encode() + body)
+        return status, json.loads(data)
+
+    database, storage = f"127.0.0.1:{ports['database']}", f"127.0.0.1:{ports['storage']}"
+    written = ask("database", "PUT", f"route.localhost:{ports['database']}", "/at.json", b"1")
+    upload = "/upload/storage/v1/b/demo-http.appspot.com/o?uploadType=media&name=routed"
+    link = ask("storage", "POST", storage, upload, b"1")[1].get("selfLink", "").replace(storage, "AUTHORITY")
+    return [written] + [ask("database", "GET", database, f"/at.json?ns={ns}") for ns in ("route", "other")] + [link]
+
+
 def observe(binary, reference, profile, rows, root):
     modules = Path(os.environ.get("FEMU_REFERENCE_REPO", Path.home() / "work/firebase-emulator")) / "tools/sdk-smoke/node_modules"
     config = fixture(root, modules, dict(Profile=profile, Dotenv="absent", Environment="ordinary"))
@@ -142,6 +157,7 @@ def observe(binary, reference, profile, rows, root):
                 raw = prefix + b"Connection: close\r\n\r\n" + (b"0\r\n\r\n" if name == "coding" else b"")
                 answers[name] = exchange(ports["storage"], raw)
             answers["disallowed"] = exchange(ports["storage"], DISALLOWED)
+            answers["routed"] = routed(ports)
         finally:
             child.stdin.close()
             try:
@@ -231,6 +247,9 @@ def main(native, reference):
                 policy_digests[f"{profile}/{name}"] = body_digest(body)
         left, right = (result["disallowed"] for result in results)
         assert left[0] == 403 and left == right, ("disallowed", summary(left), summary(right))
+        # RFC 9112 section 3.2.2: the namespace and the link come from the target, not from Host.
+        want = [(200, 1), (200, 1), (200, None), "http://AUTHORITY/storage/v1/b/demo-http.appspot.com/o/routed"]
+        assert all(result["routed"] == want for result in results), [result["routed"] for result in results]
         for key in rows:
             left, right = (result[key] for result in results)
             if key[1] in EXTRA:

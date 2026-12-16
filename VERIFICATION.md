@@ -60,7 +60,7 @@ The REST handoff model checks that cancellation preserves a supplied transaction
 | `73d3116c4` | Existing Java case tables and bracket handling match the four previously pinned decisions. |
 | `c2f151464` | Existing ECMAScript whitespace and multiline dotenv handling agree with the new reference. |
 
-For percent sampling, CBMC alone establishes NaN rejection. It checks the production wrapper against finiteness and membership in the closed interval [0, 1] for a symbolic double. This proof excludes parsing, random selection and diagnostic rendering.
+For percent sampling, only model checking establishes NaN rejection: TMC, or CBMC with `FEMU_MODEL_CHECKER=cbmc` or where TMC gives no verdict. It checks the production wrapper against finiteness and membership in the closed interval [0, 1] for a symbolic double. This proof excludes parsing, random selection and diagnostic rendering.
 
 The Pipeline integer refusal uses the RTDB Java double formatter. PAL verifies its plain notation range and layout length. The choice of round-tripping digits relies on the C library and is checked against the pinned Rust function with `make diff-pipeline-double`. Set `PIPELINE_DOUBLE_ARGS="--seed 794 --count 300000"` to reproduce the default random sample. With `FEMU_FIREEMU_REFERENCE` set, `make diff-test` also compares the Enterprise REST response and RTDB startup, writes, rules and HTTP/1 body errors against the executable.
 
