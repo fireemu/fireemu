@@ -306,10 +306,12 @@ const ADJACENCY_SCALE: f64 = 0.3;
 /// It grows without bound but with diminishing increments, and it ignores document length and
 /// corpus statistics: production gave equal scores to the same occurrence count with or without
 /// 20 padding tokens, and in different collections and databases.
-#[allow(clippy::cast_precision_loss)] // Counts are far below 2^52.
+///
+/// Uses a platform-independent, correctly rounded cube root so scores are bit-identical across
+/// macOS, Linux, and Windows regardless of system libm rounding.
 #[must_use]
 pub fn occurrence_weight(occurrences: usize) -> f64 {
-    OCCURRENCE_SCALE * (occurrences as f64).cbrt()
+    OCCURRENCE_SCALE * exact_cbrt_usize(occurrences)
 }
 /// Contribution of one consecutive pair of positive query tokens `(a, b)` whose ordered
 /// adjacency (`a` immediately followed by `b` in one field) occurs `adjacencies` times:
@@ -318,10 +320,198 @@ pub fn occurrence_weight(occurrences: usize) -> f64 {
 /// The first adjacency (0.3) outweighs any single extra occurrence of one token (at most
 /// `0.6 * (2^(1/3) - 1)`, about 0.156), as production ranked an exact reverse-order pair above
 /// a document with one more occurrence of a term.
-#[allow(clippy::cast_precision_loss)] // Counts are far below 2^52.
+///
+/// Uses a platform-independent, correctly rounded `n^(3/4)` so scores are bit-identical across
+/// macOS, Linux, and Windows regardless of system libm rounding.
 #[must_use]
 pub fn adjacency_weight(adjacencies: usize) -> f64 {
-    ADJACENCY_SCALE * (adjacencies as f64).powf(0.75)
+    ADJACENCY_SCALE * exact_pow_three_quarters_usize(adjacencies)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct U256([u64; 4]);
+
+impl U256 {
+    const fn from_u64(v: u64) -> Self {
+        Self([v, 0, 0, 0])
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        let mut out = [0_u64; 4];
+        for i in 0..4 {
+            let mut carry = 0_u128;
+            for j in 0..(4 - i) {
+                let prod =
+                    u128::from(self.0[i]) * u128::from(rhs.0[j]) + u128::from(out[i + j]) + carry;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    out[i + j] = prod as u64;
+                }
+                carry = prod >> 64;
+            }
+        }
+        Self(out)
+    }
+
+    fn bit_len(self) -> u32 {
+        for i in (0..4).rev() {
+            if self.0[i] != 0 {
+                #[allow(clippy::cast_possible_truncation)]
+                let limb_bits = (i as u32) * 64;
+                return limb_bits + (64 - self.0[i].leading_zeros());
+            }
+        }
+        0
+    }
+
+    fn shl(self, shift: u32) -> Self {
+        if shift == 0 {
+            return self;
+        }
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = shift % 64;
+        let mut out = [0_u64; 4];
+        for i in (word_shift..4).rev() {
+            let mut v = self.0[i - word_shift] << bit_shift;
+            if bit_shift != 0 && i > word_shift {
+                v |= self.0[i - word_shift - 1] >> (64 - bit_shift);
+            }
+            out[i] = v;
+        }
+        Self(out)
+    }
+
+    fn cmp_value(self, other: Self) -> std::cmp::Ordering {
+        for i in (0..4).rev() {
+            let ord = self.0[i].cmp(&other.0[i]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+
+    fn cmp_scaled(a: Self, exp_a: i32, b: Self, exp_b: i32) -> std::cmp::Ordering {
+        let len_a = a.bit_len();
+        let len_b = b.bit_len();
+        if len_a == 0 || len_b == 0 {
+            return len_a.cmp(&len_b);
+        }
+        #[allow(clippy::cast_possible_wrap)]
+        let top_a = (len_a as i32) + exp_a;
+        #[allow(clippy::cast_possible_wrap)]
+        let top_b = (len_b as i32) + exp_b;
+        if top_a != top_b {
+            return top_a.cmp(&top_b);
+        }
+        match exp_a.cmp(&exp_b) {
+            std::cmp::Ordering::Equal => a.cmp_value(b),
+            std::cmp::Ordering::Greater => {
+                let shift = u32::try_from(exp_a - exp_b).unwrap_or(0);
+                a.shl(shift).cmp_value(b)
+            }
+            std::cmp::Ordering::Less => {
+                let shift = u32::try_from(exp_b - exp_a).unwrap_or(0);
+                a.cmp_value(b.shl(shift))
+            }
+        }
+    }
+}
+
+fn split_normal_f64(x: f64) -> (u64, i32) {
+    let bits = x.to_bits();
+    let biased_exp = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(0);
+    let exp = biased_exp - 1023 - 52;
+    let sig = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    (sig, exp)
+}
+
+fn round_nearest_even(y: f64, cmp: impl Fn(u64, i32) -> std::cmp::Ordering) -> f64 {
+    let (sig_y, exp_y) = split_normal_f64(y);
+    let (lo, hi) = match cmp(sig_y, exp_y) {
+        std::cmp::Ordering::Equal => return y,
+        std::cmp::Ordering::Less => {
+            let mut lo = y;
+            loop {
+                let next = f64::from_bits(lo.to_bits() + 1);
+                let (s, e) = split_normal_f64(next);
+                match cmp(s, e) {
+                    std::cmp::Ordering::Equal => return next,
+                    std::cmp::Ordering::Less => lo = next,
+                    std::cmp::Ordering::Greater => break (lo, next),
+                }
+            }
+        }
+        std::cmp::Ordering::Greater => {
+            let mut hi = y;
+            loop {
+                let prev = f64::from_bits(hi.to_bits() - 1);
+                let (s, e) = split_normal_f64(prev);
+                match cmp(s, e) {
+                    std::cmp::Ordering::Equal => return prev,
+                    std::cmp::Ordering::Greater => hi = prev,
+                    std::cmp::Ordering::Less => break (prev, hi),
+                }
+            }
+        }
+    };
+    let (sig_lo, exp_lo) = split_normal_f64(lo);
+    match cmp(sig_lo * 2 + 1, exp_lo - 1) {
+        std::cmp::Ordering::Less => hi,
+        std::cmp::Ordering::Greater => lo,
+        std::cmp::Ordering::Equal => {
+            if lo.to_bits() & 1 == 0 {
+                lo
+            } else {
+                hi
+            }
+        }
+    }
+}
+
+#[allow(clippy::cast_precision_loss)] // Counts are far below 2^52; larger values stay finite.
+fn exact_cbrt_usize(n: usize) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return 1.0;
+    }
+    let x = n as f64;
+    let (sig_x, exp_x) = split_normal_f64(x);
+    let target = U256::from_u64(sig_x);
+    let mut y = f64::from_bits(x.to_bits() / 3 + 0x2a9f_7893_e000_0000);
+    for _ in 0..8 {
+        y = (2.0 * y + x / (y * y)) / 3.0;
+    }
+    round_nearest_even(y, |sig, exp| {
+        let s = U256::from_u64(sig);
+        let cube = s.mul(s).mul(s);
+        U256::cmp_scaled(cube, exp * 3, target, exp_x)
+    })
+}
+
+#[allow(clippy::cast_precision_loss)] // Counts are far below 2^52; larger values stay finite.
+fn exact_pow_three_quarters_usize(count: usize) -> f64 {
+    if count == 0 {
+        return 0.0;
+    }
+    if count == 1 {
+        return 1.0;
+    }
+    let value = count as f64;
+    let (sig_x, exp_x) = split_normal_f64(value);
+    let sx = U256::from_u64(sig_x);
+    let target = sx.mul(sx).mul(sx);
+    let target_exp = exp_x * 3;
+    let root = value.sqrt();
+    let approx = root * root.sqrt();
+    round_nearest_even(approx, |sig, exp| {
+        let mantissa = U256::from_u64(sig);
+        let sq = mantissa.mul(mantissa);
+        let fourth = sq.mul(sq);
+        U256::cmp_scaled(fourth, exp * 4, target, target_exp)
+    })
 }
 type DocumentPostings = BTreeMap<usize, BTreeMap<usize, Vec<usize>>>;
 
@@ -753,5 +943,112 @@ mod backfill_tests {
         let original = first(&catalog);
         advance(&mut catalog, Vec::new());
         assert_eq!(original, first(&catalog));
+    }
+}
+
+#[cfg(test)]
+mod weight_rounding_tests {
+    use super::{adjacency_weight, occurrence_weight};
+
+    #[test]
+    fn occurrence_and_adjacency_weights_match_exact_ieee754_rounding() {
+        // Exact IEEE 754 bit patterns computed with 60-digit Decimal:
+        // 297/329 catch macOS cbrt rounding drift, 84 catches Linux powf drift,
+        // 518 catches macOS powf drift.
+        let occurrence_cases: &[(usize, u64)] = &[
+            (0, 0x0000_0000_0000_0000),
+            (1, 0x3fe3_3333_3333_3333),
+            (8, 0x3ff3_3333_3333_3333),
+            (27, 0x3ffc_cccc_cccc_cccc),
+            (84, 0x4005_058d_9936_848b),
+            (297, 0x4010_033d_7762_d7a5),
+            (329, 0x4010_9178_9641_2cc8),
+            (518, 0x4013_4653_52f3_beba),
+            (100_000, 0x403b_d97a_feab_12f3),
+        ];
+        for &(n, expected_bits) in occurrence_cases {
+            let actual = occurrence_weight(n);
+            assert_eq!(
+                actual.to_bits(),
+                expected_bits,
+                "occurrence_weight({n}) = {actual:?} (0x{:016x}) != expected 0x{expected_bits:016x}",
+                actual.to_bits()
+            );
+        }
+
+        let adjacency_cases: &[(usize, u64)] = &[
+            (0, 0x0000_0000_0000_0000),
+            (1, 0x3fd3_3333_3333_3333),
+            (16, 0x4003_3333_3333_3333),
+            (81, 0x4020_3333_3333_3333),
+            (84, 0x4020_a5df_ee48_af3f),
+            (297, 0x4035_7681_3a7d_4460),
+            (329, 0x4037_2cc7_5407_3261),
+            (518, 0x4040_4972_a505_d132),
+            (100_000, 0x409a_5c18_8d0d_5634),
+        ];
+        for &(n, expected_bits) in adjacency_cases {
+            let actual = adjacency_weight(n);
+            assert_eq!(
+                actual.to_bits(),
+                expected_bits,
+                "adjacency_weight({n}) = {actual:?} (0x{:016x}) != expected 0x{expected_bits:016x}",
+                actual.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn weights_are_strictly_monotonic_and_finite() {
+        let samples = [
+            0_usize,
+            1,
+            2,
+            8,
+            16,
+            27,
+            81,
+            84,
+            297,
+            329,
+            518,
+            100_000,
+            1_000_000,
+            1_000_000_000,
+        ];
+        for pair in samples.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            assert!(
+                occurrence_weight(a) < occurrence_weight(b),
+                "occurrence_weight must increase from {a} to {b}"
+            );
+            assert!(
+                adjacency_weight(a) < adjacency_weight(b),
+                "adjacency_weight must increase from {a} to {b}"
+            );
+        }
+        assert!(occurrence_weight(usize::MAX).is_finite());
+        assert!(adjacency_weight(usize::MAX).is_finite());
+    }
+
+    #[test]
+    fn first_10000_weights_match_arbitrary_precision_checksum() {
+        // FNV-1a 64-bit checksums of `occurrence_weight(n).to_bits()` and
+        // `adjacency_weight(n).to_bits()` for n in 1..=10_000 computed with
+        // 50-digit Decimal exact rounding. Catches any single-ULP drift across OSes.
+        let mut h_occ = 0xcbf2_9ce4_8422_2325_u64;
+        let mut h_adj = 0xcbf2_9ce4_8422_2325_u64;
+        for n in 1..=10_000_usize {
+            h_occ = (h_occ ^ occurrence_weight(n).to_bits()).wrapping_mul(0x0100_0000_01b3);
+            h_adj = (h_adj ^ adjacency_weight(n).to_bits()).wrapping_mul(0x0100_0000_01b3);
+        }
+        assert_eq!(
+            h_occ, 0xed7f_d9ee_4c86_cdb0,
+            "occurrence_weight 1..=10_000 checksum mismatch"
+        );
+        assert_eq!(
+            h_adj, 0x202a_0e28_2429_9e29,
+            "adjacency_weight 1..=10_000 checksum mismatch"
+        );
     }
 }
