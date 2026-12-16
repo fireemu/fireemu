@@ -29805,6 +29805,13 @@ static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
   CHECK(femu_slice_eq(req.headers[1].name, femu_slice_from_cstr("host")) &&
         femu_slice_eq(req.headers[1].value, femu_slice_from_cstr("localhost:81")));
   CHECK(RFC9112("GET http://attacker.example/x HTTP/1.0\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  /* The added field counts against the field limit. */
+  for (size_t fields = FEMU_HTTP1_MAX_HEADERS - 1U; fields <= FEMU_HTTP1_MAX_HEADERS; fields++) {
+    char full[1024] = "GET http://localhost/x HTTP/1.0\r\n";
+    for (size_t i = 0U; i < fields; i++) strcat(full, "A: b\r\n");
+    strcat(full, "\r\n");
+    CHECK(rfc9112_parse(full, strlen(full), &req) == (fields < FEMU_HTTP1_MAX_HEADERS ? FEMU_WIRE_OK : FEMU_WIRE_ERR_HEADER_TOO_LARGE));
+  }
   CHECK(RFC9112("GET /x HTTP/1.0\r\n\r\n") == FEMU_WIRE_OK && req.header_count == 0U);
   CHECK(femu_wire_sniff_connection_proto(femu_slice_from_cstr("PRI / HTTP/1.1\r\n")) == FEMU_CONN_PROTO_HTTP1);
   /* Userinfo is an error (RFC 9110 section 4.2.4); other schemes and an empty host (RFC 9110 section 4.2.1) are refused

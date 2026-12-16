@@ -54,6 +54,13 @@ def nearest(call, grpc_run):
                       "limit": 40, "distanceResultField": "d"}
             query = {"from": [{"collectionId": "vectors"}], "findNearest": clause}
             result["nearest", measure, i] = call("POST", ":runQuery", {"structuredQuery": query})
+            rows = [row["document"]["fields"]["d"] for row in result["nearest", measure, i][1] if "document" in row]
+            assert len(rows) == 40 or measure == "COSINE"
+            bound = rows[len(rows) // 2]
+            near = {**query, "findNearest": {**clause, "distanceThreshold": float(next(iter(bound.values())))}}
+            result["threshold", measure, i] = call("POST", ":runQuery", {"structuredQuery": near})
+            kept = sum("document" in row for row in result["threshold", measure, i][1])
+            assert len(rows) // 2 < kept < len(rows), (measure, kept)
         for name, query_vector in (("far", vector(1e200, 3, 1e200)), ("wide", vector(1, 1)), ("zero", vector(0, 0, 0)),
                                    ("empty", vector()), ("nan", vector("NaN")), ("infinite", vector("Infinity")),
                                    ("max", vector(*([1] * 2048))), ("over", vector(*([1] * 2049)))):

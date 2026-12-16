@@ -205,8 +205,51 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
       CHECK(want == 200U || fsc_has(body, row == 4U ? "find_nearest: non-vector field;" : "find_nearest: non-finite or zero vector distance;"));
     }
   }
-#undef FSC_VECTOR
   svc.profile.kind = FEMU_PROFILE_EMULATOR;
+  /* Rows without a distance come before the rows that have one, and one row lies on each threshold. */
+  static const struct { const char *id, *value; } near[] = {
+    {"a", "{\"integerValue\":\"1\"}"}, {"b", "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1}]}}}}}"},
+    {"c", FSC_VECTOR("0.0", "0.0")}, {"d", FSC_VECTOR("1.7e308", "1.7e308")}, {"e", FSC_VECTOR("3.0", "4.0")}, {"f", FSC_VECTOR("0.0", "1.0")},
+  };
+  for (size_t i = 0; i < sizeof(near) / sizeof(*near); ++i) {
+    char path[128], fields[512];
+    snprintf(path, sizeof(path), "%s/near/%s", FSC_DOCS, near[i].id);
+    snprintf(fields, sizeof(fields), "{\"fields\":{\"v\":%s}}", near[i].value);
+    CHECK(fsc_req(&svc, &arena, now, "PATCH", path, "", "owner", fields, &body) == 200U);
+  }
+  static const struct { const char *measure, *threshold, *order; } ranks[] = {
+    {"EUCLIDEAN", "", "fce"}, {"EUCLIDEAN", ",\"distanceThreshold\":1.0", "fc"}, {"COSINE", "", "fed"},
+    {"COSINE", ",\"distanceThreshold\":0.25", "fe"}, {"DOT_PRODUCT", "", "defc"}, {"DOT_PRODUCT", ",\"distanceThreshold\":1.0", "def"},
+  };
+  for (size_t i = 0; i <= sizeof(ranks) / sizeof(*ranks); ++i) {
+    char request[1024], order[8] = "";
+    bool pipeline = i == sizeof(ranks) / sizeof(*ranks);
+    if (pipeline) {
+      CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/near/c", "", "owner", "", &body) == 200U);
+      CHECK(fsc_req(&svc, &arena, now, "DELETE", FSC_DOCS "/near/d", "", "owner", "", &body) == 200U);
+      snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/near\"}]},"
+               "{\"name\":\"find_nearest\",\"args\":[{\"fieldReferenceValue\":\"v\"},%s,{\"stringValue\":\"euclidean\"}],"
+               "\"options\":{\"limit\":{\"integerValue\":\"9\"},\"distance_field\":{\"fieldReferenceValue\":\"gap\"}}}]}}}", FSC_VECTOR("0.0", "1.0"));
+    } else {
+      snprintf(request, sizeof(request), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"near\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},"
+               "\"queryVector\":%s,\"distanceMeasure\":\"%s\",\"limit\":9%s}}}", FSC_VECTOR("0.0", "1.0"), ranks[i].measure, ranks[i].threshold);
+    }
+    CHECK(fsc_req(&svc, &arena, now, "POST", pipeline ? FSC_DOCS ":executePipeline" : FSC_DOCS ":runQuery", "", "owner", request, &body) == 200U);
+    size_t used = 0;
+    for (size_t at = 0; at + 6U < body.len && used + 1U < sizeof(order); ++at)
+      if (!memcmp(body.ptr + at, "/near/", 6U)) order[used++] = (char)body.ptr[at + 6U];
+    const char *want = pipeline ? "fe" : ranks[i].order;
+    if (strcmp(order, want)) fprintf(stderr, "nearest row %zu: %s, want %s\n", i, order, want);
+    CHECK(!strcmp(order, want));
+  }
+  const char *scalars = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{"
+#define FSC_DISTANCE(name) "\"" name "\":{\"functionValue\":{\"name\":\"" name "\",\"args\":[" FSC_VECTOR("3.0", "0.0") "," FSC_VECTOR("3.0", "4.0") "]}}"
+      FSC_DISTANCE("dot_product") "," FSC_DISTANCE("euclidean_distance") "," FSC_DISTANCE("cosine_distance") "}}}]}]}}}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", scalars, &body) == 200U);
+  CHECK(fsc_has(body, "\"dot_product\":{\"doubleValue\":9") && fsc_has(body, "\"euclidean_distance\":{\"doubleValue\":4") &&
+        fsc_has(body, "\"cosine_distance\":{\"doubleValue\":0.4"));
+#undef FSC_DISTANCE
+#undef FSC_VECTOR
   const char *catalog = "[{\"index\":{\"name\":\"projects/p1/databases/(default)/collectionGroups/pipe/indexes/words\",\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"title\",\"searchConfig\":{\"textSpec\":{\"indexSpecs\":[{\"indexType\":\"TOKENIZED\",\"matchType\":\"MATCH_GLOBALLY\"}]}}}]},\"xFirebaseTestd\":{\"state\":\"READY\"}}]";
   femu_json_val_t entries;
   CHECK(femu_json_parse(femu_slice_from_cstr(catalog), &arena, &entries) == FEMU_JSON_OK);
@@ -239,6 +282,21 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   const char *ranked = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/book\"}]},{\"name\":\"search\",\"options\":{\"query\":{\"functionValue\":{\"name\":\"document_matches\",\"args\":[{\"stringValue\":\"coffee\"}]}},\"add_fields\":{\"mapValue\":{\"fields\":{\"rank\":{\"functionValue\":{\"name\":\"score\"}}}}},\"sort\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"expression\":{\"functionValue\":{\"name\":\"score\"}},\"direction\":{\"stringValue\":\"descending\"}}}}]}},\"limit\":{\"integerValue\":\"1\"}}}]}}}";
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", ranked, &body) == 200U);
   CHECK(fsc_has(body, "/book/b") && !fsc_has(body, "/book/a") && fsc_has(body, "\"rank\":{\"doubleValue\":0.75595"));
+  /* Words that follow each other as in the query add to the score. */
+  double order_rank[2] = {0.0, 0.0};
+  for (size_t i = 0; i < 2U; ++i) {
+    char request[1024];
+    const char *word = strstr(ranked, "coffee");
+    snprintf(request, sizeof(request), "%.*s%s%s", (int)(word - ranked), ranked, i ? "coffee hot" : "hot coffee", word + 6);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
+    char text[2048];
+    snprintf(text, sizeof(text), "%.*s", (int)body.len, (const char *)body.ptr);
+    const char *rank = strstr(text, "\"rank\":{\"doubleValue\":");
+    CHECK(rank != NULL && strstr(text, "/book/a") != NULL);
+    order_rank[i] = strtod(rank + 22, NULL);
+  }
+  if (fabs(order_rank[0] - order_rank[1] - 0.3) > 1e-12) fprintf(stderr, "ranks %.17g %.17g\n", order_rank[0], order_rank[1]);
+  CHECK(fabs(order_rank[0] - order_rank[1] - 0.3) <= 1e-12);
   static const struct { const char *query, *hit, *skip; } lexical[] = {
     {"\"STRASSE 東\"", "/book/b", "/book/a"},
     {"\"coffee -straße\"", "/book/a", "/book/b"},

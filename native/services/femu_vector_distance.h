@@ -15,10 +15,7 @@ static inline bool femu_vector_euclidean(const double *a, const double *b, size_
     double part = fabs(a[i] - b[i]);
     if (!isfinite(part)) return false;
     if (part == 0.0) continue;
-    if (scale == 0.0) {
-      scale = part;
-      sum = 1.0;
-    } else if (part > scale) {
+    if (part > scale) {
       double ratio = scale / part;
       sum = 1.0 + sum * ratio * ratio;
       scale = part;
@@ -75,8 +72,8 @@ static inline bool femu_vector_pipeline_cosine(const double *a, const double *b,
     bb += b[i] * b[i];
   }
   double product = aa * bb;
-  if (!isfinite(dot) || !isfinite(product) || product <= 0.0) return false;
   *out = 1.0 - dot / sqrt(product);
-  return isfinite(*out);
+  /* Without a finite product the quotient is zero or undefined, and over a zero product it is not finite. */
+  return isfinite(product) && isfinite(*out);
 }
 #endif

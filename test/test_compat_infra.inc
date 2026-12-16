@@ -1282,6 +1282,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_vector_distance(void) {
   static const double most[2] = {DBL_MAX, 1.0}, least[2] = {-DBL_MAX, 1.0}, zero[2] = {0.0, -0.0}, inf[2] = {INFINITY, 1.0};
   CHECK(!femu_vector_euclidean(most, least, 2U, &got) && !femu_vector_dot(most, least, 2U, &got));
   CHECK(femu_vector_euclidean(zero, zero, 2U, &got) && got == 0.0 && femu_vector_dot(zero, most, 2U, &got) && got == 0.0);
+  CHECK(femu_vector_euclidean((double[]){0.0, 3.0, 0.0, 4.0}, (double[4]){0.0}, 4U, &got) && got == 5.0);
   CHECK(!femu_vector_cosine(zero, far, 2U, &got) && !femu_vector_cosine(far, zero, 2U, &got));
   CHECK(!femu_vector_cosine(inf, far, 2U, &got) && !femu_vector_euclidean(inf, far, 2U, &got));
   static const double nan[2] = {NAN, 1.0}, all[2] = {DBL_MAX, DBL_MAX};
