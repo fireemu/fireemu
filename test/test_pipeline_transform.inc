@@ -699,6 +699,48 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   femu_btree_destroy(&tree);
 }
 
+/* Each select stage refers to its input twice, so a value doubles with every stage while it shares its subtrees. */
+static FEMU_TEST_NOINLINE void test_fs_pipeline_growth(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  svc.profile.firestore_enterprise = true;
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t body;
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner",
+                "{\"fields\":{\"v\":{\"integerValue\":\"42\"}}}", &body) == 200U);
+  static const char start[] = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},"
+      "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"fieldReferenceValue\":\"v\"}}}}]}";
+  static const char twice[] = ",{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x.a\":{\"fieldReferenceValue\":\"x\"},\"x.b\":{\"fieldReferenceValue\":\"x\"}}}}]}";
+  static const char sort[] = ",{\"name\":\"sort\",\"args\":[{\"mapValue\":{\"fields\":{\"direction\":{\"stringValue\":\"ascending\"},\"expression\":{\"fieldReferenceValue\":\"x\"}}}}]}";
+  static const char none[] = ",{\"name\":\"limit\",\"args\":[{\"integerValue\":\"0\"}]}";
+  static const struct { unsigned stages; const char *tail, *last; unsigned code; const char *text; } rows[] = {
+    {10, "", "", 200, "\"42\""},
+    {22, "", "", 501, "a pipeline response over 64 MiB is unsupported locally"},
+    {30, "", "", 501, "a pipeline response over 64 MiB is unsupported locally"},
+    {20, sort, none, 200, "executionTime"},
+    {22, sort, none, 500, "Internal error"},
+    {30, sort, none, 500, "Internal error"},
+    {30, none, "", 200, "executionTime"}
+  };
+  for (size_t i = 0; i < sizeof(rows) / sizeof(*rows); ++i) {
+    char request[8192];
+    size_t used = (size_t)snprintf(request, sizeof(request), "%s", start);
+    for (unsigned j = 0; j < rows[i].stages; ++j) used += (size_t)snprintf(request + used, sizeof(request) - used, "%s", twice);
+    used += (size_t)snprintf(request + used, sizeof(request) - used, "%s%s]}}}", rows[i].tail, rows[i].last);
+    CHECK(used < sizeof(request));
+    unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
+    if (code != rows[i].code) fprintf(stderr, "row %zu: %u %.*s\n", i, code, body.len > 200 ? 200 : (int)body.len, body.ptr);
+    CHECK(code == rows[i].code && fsc_has(body, rows[i].text));
+  }
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_pipeline_argument_shapes(void) {
   femu_cow_btree_t tree;
   femu_btree_init(&tree);
@@ -737,6 +779,21 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_argument_shapes(void) {
     CHECK(snprintf(request, sizeof(request), format, stage) > 0);
     femu_test_fail_pipeline_allocation(5 + i);
     CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 500U);
+  }
+  char long_name[1501];
+  memset(long_name, 'a', 1500);
+  long_name[1500] = 0;
+  CHECK(snprintf(stage, sizeof(stage), "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"%s\":{\"fieldReferenceValue\":\"v\"}}}}]}", long_name) > 0);
+  const char *const decoded[] = {"{\"name\":\"remove_fields\",\"args\":[{\"fieldReferenceValue\":\"`a\\\\`b`\"}]}", stage};
+  for (unsigned i = 0; i < 2; ++i) {
+    CHECK(snprintf(request, sizeof(request), format, decoded[i]) > 0);
+    femu_test_fail_pipeline_allocation(13 + i);
+    /* A failure stays recorded in the arena, so it gets one of its own. */
+    femu_arena_t failing;
+    CHECK(femu_arena_init(&failing, 262144U));
+    CHECK(fsc_req(&svc, &failing, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 500U);
+    femu_arena_destroy(&failing);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (i ? 400U : 200U));
   }
 #endif
   CHECK(femu_pipeline_name_cmp(femu_slice_from_cstr("a/q"), femu_slice_from_cstr("a-b/q")) < 0);

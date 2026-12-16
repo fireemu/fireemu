@@ -31354,6 +31354,7 @@ void test_google_json(void);
   X(test_pipeline_corpus) \
   X(test_fs_enterprise_pipeline_transform) \
   X(test_fs_pipeline_argument_shapes) \
+  X(test_fs_pipeline_growth) \
   X(test_fs_enterprise_pipeline_stage_order) \
   X(test_fs_enterprise_pipeline_grpc) \
   X(test_fs_enterprise_pipeline_grpc_width) \
