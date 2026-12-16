@@ -40,10 +40,34 @@ static bool fs_check_error(fs_check_t *c, femu_svc_err_t err) {
   return reply_svc_err_stream(c->svc, err, c->arena, c->status, c->reason, c->ct, c->out);
 }
 
+/* `message` as the recordings spell it: the request's own database stands for the recorded one. A text naming another
+ * database traces to no recording: NULL. */
+static const char *fs_check_recorded_text(fs_check_t *c, femu_slice_t message) {
+  static const char kProjects[] = "projects/", kOwn[] = "projects/~/databases/~";
+  const char *text = (const char *)message.ptr, *found = strstr(text, kProjects);
+  if (!found) return text;
+  const char *own = fs_fmt(c->arena, "projects/%.*s/databases/%.*s", (int)c->project.len, (const char *)c->project.ptr,
+                           (int)c->database.len, (const char *)c->database.ptr);
+  size_t own_len = own ? strlen(own) : 0, used = 0;
+  /* Both ids have a byte at least, so no replacement is longer than what it replaces. */
+  char *out = own_len >= sizeof(kOwn) - 1U ? femu_arena_alloc(c->arena, message.len + 1U) : NULL;
+  if (!out) return NULL;
+  for (; found; found = strstr(text, kProjects)) {
+    if (strncmp(found, own, own_len) || !strchr("/\" ", found[own_len])) return NULL;
+    memcpy(out + used, text, (size_t)(found - text));
+    used += (size_t)(found - text);
+    memcpy(out + used, kOwn, sizeof(kOwn) - 1U);
+    used += sizeof(kOwn) - 1U;
+    text = found + own_len;
+  }
+  memcpy(out + used, text, strlen(text) + 1U);
+  return out;
+}
+
 /* Strict answers a refusal only where production was recorded giving it. */
 static bool fs_check_refuse(fs_check_t *c, femu_slice_t message, femu_slice_t field) {
-  bool recorded = message.len && !memchr(message.ptr, 0, message.len) &&
-      fs_shape_recorded(c->root, (const char *)message.ptr, c->grpc);
+  const char *text = message.len && !memchr(message.ptr, 0, message.len) ? fs_check_recorded_text(c, message) : NULL;
+  bool recorded = text && fs_shape_recorded(c->root, text, c->grpc);
   return fs_pipeline_invalid(c->svc, c->arena, message, field, !recorded, c->status, c->reason, c->ct, c->out);
 }
 

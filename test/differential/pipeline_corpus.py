@@ -1065,11 +1065,20 @@ def pipeline_sources(profile):
                      "/" + "a" * 1500, "/" + "a" * 1501, "/c/" + "a" * 1501 + "/c",
                      "/c/a" * 100 + "/c", "/c/a" * 101 + "/c", "/p/a/c/z", "/c/__x__", "/c/.",
                      "/c/..", "/__x__/a", "/c/" + "a" * 1501, "/p/a" * 101,
-                     "/____", "/____/a/c", "/c/____", "/____/a", "/c/____/c", "/____/____/____"]
+                     "/____", "/____/a/c", "/c/____", "/____/a", "/c/____/c", "/____/____/____",
+                     "/" + "a" * 1499, "/c/" + "a" * 1500]
+            # a nested strict pipeline reads these as full document names
+            here = DOCS[len("/v1/"):]
+            paths += [here, here + "/", here + "/c/a", here + "/cg/a", here + "/c", here + "x/c/a", here + "/__x__/a", here + "/c/__x__",
+                      here + "/c/a/__x__/b", here + "/c//a", here + "/c/a" * 100, here + "/c/a" * 101, here[:-len("/documents")],
+                      here.replace("(default)", "other") + "/c/a", here.replace("demo-n", "other") + "/c/a",
+                      here.replace("demo-n", "demo-fs-query-index").replace("(default)", "entpipe1"),
+                      here.replace("documents", "document") + "/c/a", "projects", "projects/", "project", "projectsx",
+                      "projects/demo-n", "projects/demo-n/databases", "projects/demo-n/databases/", "éprojects"]
             for i, path in enumerate(paths):
                 variants[f"path{i}"] = [ref(path)] + (defaults[1:] if name == "collection_group" else [])
         if name == "collection_group":
-            for i, key in enumerate(["", "c/d", "__x__", "missing", "x" * 1501, ".", "..", "____"]):
+            for i, key in enumerate(["", "c/d", "__x__", "missing", "x" * 1501, ".", "..", "____", "x" * 1500]):
                 variants[f"id{i}"] = [ref(""), string_value(key)]
             variants["short"] = [ref("")]
             variants["bad id"] = [ref(""), ref("/c")]
@@ -1091,6 +1100,10 @@ def pipeline_sources(profile):
         requests[name + " with union"] = pipeline(source, stage("union", {"pipelineValue": {"stages": [empty]}}))
         requests[name + " missing query"] = pipeline(source, stage("search"))
         query = function("document_matches", string_value("test"))
+        if placement == "outer" and transport != "gRPC":
+            for key in [" none", " with union"] if name == "database" else [" with union"]:
+                method, path, body = requests[name + key]
+                requests[name + key + " in a transaction"] = method, path, dict(body, newTransaction={"readOnly": {}})
         requests[name + " with search"] = pipeline(source, dict(stage("search"), options={"query": query}))
         if placement == "union":
             requests = in_union(requests)
@@ -1183,6 +1196,7 @@ def seeds(probe):
         docs.append(("pipe/a", "v", "42"))
     if probe == pipeline_sources:
         docs.extend([("p/a/c/z", "n", "3"), ("c-/a", "n", "4")])
+        docs.extend([(f"p/{parent}/c/{name}", "n", "5") for parent in "ba" for name in ["x", "y", "w"]])
     if probe == pipeline_refusals_2:
         docs.extend([("a?documentId=q", "n", "1"), ("a-b?documentId=q", "n", "1")])
     writes = {
