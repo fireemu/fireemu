@@ -824,6 +824,7 @@ def run_target(target: str, log_path: Path, provenance: dict) -> tuple[int, str,
     # For diff-test inside the report, avoid duplicating reference-tier targets already run separately.
     if target == "diff-test":
         env.pop("FEMU_FIREEMU_REFERENCE", None)
+        env["FEMU_REPORT_TARGET"] = "1"
     t0 = time.monotonic()
     proc = subprocess.run(
         ["make", "--no-print-directory", target],

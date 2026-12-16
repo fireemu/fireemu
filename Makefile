@@ -3,11 +3,17 @@ unexport PYTHONOPTIMIZE
 # Acquire before prerequisites, including the reference comparisons. Each verify-all
 # layer invokes make separately, so concurrent sanitizer and differential jobs queue here.
 PORT_GOALS := test test-% diff-% public-rest-% conformance conformance-% verify-all-serial bench
-# conformance-report takes the lock itself, and only for live runs (not --from-logs or --check-manifest).
-ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter-out conformance-report,$(filter $(PORT_GOALS),$(MAKECMDGOALS)))),)
+# conformance-report takes the lock itself, and only for live runs (not --from-logs or --check-manifest);
+# test-cbmc-program opens no port.
+ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter-out conformance-report test-cbmc-program,$(filter $(PORT_GOALS),$(MAKECMDGOALS)))),)
+# The long compilations run first, so a checkout that is still building does not hold up the others. Their lock is
+# the checkout's own. A failure here is reported by the build inside the port lock.
+PORT_PREBUILD = $(if $(filter test test-serial test-leaks,$@),build/test_main) $(if $(filter test-asan test-leaks,$@),build/test_main_asan) build/femu_cli
 .NOTPARALLEL:
 .PHONY: $(MAKECMDGOALS)
 $(MAKECMDGOALS):
+	@mkdir -p build
+	-@FEMU_PORT_LOCK_FILE=build/.prebuild.lock sh scripts/with-port-lock.sh $(MAKE) --no-print-directory -j$(or $(JOBS),8) $(PORT_PREBUILD) >/dev/null
 	@sh scripts/with-port-lock.sh $(MAKE) --no-print-directory -j1 $@
 else
 # The system clang where there is one (what tmtc's source replays and the sanitizer builds use, so one object
@@ -18,7 +24,10 @@ endif
 # Parallel compile jobs for the binaries the test targets need (macOS make 3.81 cannot set -j from a makefile,
 # so those targets build through a recursive $(MAKE) -j).
 JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
-CFLAGS ?= -std=c11 -O3 -Wall -Wextra -Werror
+# The table checker of this checkout: an installed pict-check may be another version with other arguments.
+PICT_CHECK := node $(CURDIR)/scripts/pict-check.mjs
+# No fused multiply-add: clang forms it on arm64 and not on x86-64, and the sums of products then differ in the last bit.
+CFLAGS ?= -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror
 CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated \
             -Inative/store -Inative/json -Inative/json/generated \
             -Inative/crypto -Inative/crypto/generated \
@@ -159,7 +168,7 @@ LIB_SRCS += native/hosting/femu_hosting.c
 .PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test diff-test-firestore-pipeline diff-test-public-rest bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
 
 # ASan+UBSan build of the full test suite (any report aborts the run).
-SAN_CFLAGS ?= -std=c11 -O1 -g -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
+SAN_CFLAGS ?= -std=c11 -O1 -g -ffp-contract=off -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
 # Sanitizer runtimes ship with the system clang on macOS; elsewhere use $(CC).
 SAN_CC ?= $(shell if [ -x /usr/bin/clang ]; then echo /usr/bin/clang; else echo $(CC); fi)
 FUZZ_SECONDS ?= 60
@@ -299,7 +308,7 @@ conformance-ws: build/conformance/ws_driver
 # re2-exhaustive.txt.bz2 as well) and the reference's engine, plus 281 single-character class and case-folding
 # patterns on every Unicode scalar value.
 conformance-re2: build/conformance/re2_driver
-	cd verification/pict && pict-check re2_partial.pict re2_partial.seed.tsv re2_partial.tsv
+	cd verification/pict && $(PICT_CHECK) re2_partial.pict re2_partial.seed.tsv re2_partial.tsv
 	$(WITH_ORACLE) python3 -B test/conformance/compare_re2.py --exhaustive $(or $(RE2_EXHAUSTIVE),3000)
 
 # UTF-8 primitives against Python's strict decoder and Rust's std::str::from_utf8 (Utf8Error valid_up_to/error_len).
@@ -369,6 +378,7 @@ test-random-sources:
 
 test: test-random-sources test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
+	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	@$(MAKE) --no-print-directory test-cli-hub-clients
@@ -460,7 +470,8 @@ conformance-proto-grpc: build/femu_cli
 diff-proto-conformance: build/femu_cli
 	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- proto-conformance ./build/femu_cli $(PROTO_ARGS)
 
-diff-test: build/femu_cli diff-pipeline-double $(if $(FEMU_FIREEMU_REFERENCE),diff-rtdb-0800 diff-pipeline-refusals diff-reload-supervisor)
+# The conformance report lists the two reference-free checks as targets of their own, so there diff-test leaves them out.
+diff-test: build/femu_cli $(if $(FEMU_REPORT_TARGET),,diff-pipeline-double) $(if $(FEMU_FIREEMU_REFERENCE),diff-rtdb-0800 diff-pipeline-refusals diff-reload-supervisor)
 	sh scripts/run-diff-test.sh
 
 .PHONY: diff-reload-supervisor
@@ -516,7 +527,7 @@ diff-test-public-rest: public-rest-dotenv public-rest-core public-rest-functions
 
 PORTCTL ?= $(HOME)/.agents/skills/port-registry/scripts/portctl.py
 public-rest-dotenv: public-rest-ready
-	pict-check verification/pict/functions-dotenv-unquoted-space.pict verification/pict/functions-dotenv-unquoted-space.seed.tsv verification/pict/functions-dotenv-unquoted-space.tsv
+	$(PICT_CHECK) verification/pict/functions-dotenv-unquoted-space.pict verification/pict/functions-dotenv-unquoted-space.seed.tsv verification/pict/functions-dotenv-unquoted-space.tsv
 	python3 -B test/differential/functions_dotenv_unquoted_space.py --native build/femu_cli --reference "$(PUBLIC_REST_REFERENCE)" --node-modules "$(FEMU_REFERENCE_REPO)/conformance/node_modules" --portctl "$(PORTCTL)"
 	@echo "[public-rest] ok functions_dotenv_unquoted_space.py"
 
@@ -795,7 +806,7 @@ build/conformance/json_esf_driver: $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,test/confo
 
 conformance-json-esf: build/conformance/json_esf_driver
 	pict verification/pict/json-esf-diagnostics.pict /e:verification/pict/json-esf-diagnostics.seed.tsv > build/conformance/json-esf.tsv
-	pict-check verification/pict/json-esf-diagnostics.pict verification/pict/json-esf-diagnostics.seed.tsv build/conformance/json-esf.tsv
+	$(PICT_CHECK) verification/pict/json-esf-diagnostics.pict verification/pict/json-esf-diagnostics.seed.tsv build/conformance/json-esf.tsv
 	$(WITH_DIFF_DEBUG) python3 -B test/conformance/compare_json_esf.py @oracle@
 
 build/conformance/toml_raw_dump: $(OBJ_ROOT)/cli/test/conformance/toml_raw_dump.o $(CONFORMANCE_LIB_OBJS)
@@ -828,7 +839,7 @@ build/conformance/toml_library_driver: $(OBJ_ROOT)/cli/test/conformance/toml_lib
 conformance: conformance-toml-library
 conformance-toml-library: build/conformance/toml_library_driver
 	pict verification/pict/toml-library-diagnostics.pict /e:verification/pict/toml-library-diagnostics.seed.tsv > build/conformance/toml-library.tsv
-	pict-check verification/pict/toml-library-diagnostics.pict verification/pict/toml-library-diagnostics.seed.tsv build/conformance/toml-library.tsv
+	$(PICT_CHECK) verification/pict/toml-library-diagnostics.pict verification/pict/toml-library-diagnostics.seed.tsv build/conformance/toml-library.tsv
 	diff -u verification/pict/toml-library-diagnostics.tsv build/conformance/toml-library.tsv
 	$(WITH_ORACLE) python3 -B test/conformance/compare_toml_library.py
 
@@ -847,7 +858,7 @@ conformance-toml-library: check-toml-values
 check-toml-values:
 	@mkdir -p build/conformance
 	pict verification/pict/toml-values.pict /e:verification/pict/toml-values.seed.tsv > build/conformance/toml-values.tsv
-	pict-check verification/pict/toml-values.pict verification/pict/toml-values.seed.tsv build/conformance/toml-values.tsv
+	$(PICT_CHECK) verification/pict/toml-values.pict verification/pict/toml-values.seed.tsv build/conformance/toml-values.tsv
 	diff -u verification/pict/toml-values.tsv build/conformance/toml-values.tsv
 
 .PHONY: conformance-cel-programs conformance-oracle-sources conformance-oracle-deps
@@ -863,7 +874,7 @@ build/conformance/cel_program_driver: test/conformance/cel_program_driver.c $(fi
 
 conformance-cel-programs: build/conformance/cel_program_driver
 	cd test/external/cel-spec && shasum -a 256 -c SHA256SUMS && python3 extract.py | cmp - selected.json
-	cd verification/pict && pict-check rules_layers.pict rules_layers.seed.tsv rules_layers.tsv
+	cd verification/pict && $(PICT_CHECK) rules_layers.pict rules_layers.seed.tsv rules_layers.tsv
 	$(WITH_DIFF_RELEASE) python3 test/conformance/compare_cel_programs.py $< @oracle@
 
 conformance: conformance-oracle-sources conformance-oracle-deps conformance-cel-programs
@@ -885,7 +896,7 @@ build/conformance/proto_diag: build/proto_schema.inc test/conformance/proto_diag
 conformance-proto-diag: build/conformance/proto_diag
 	cmp build/proto_schema.inc native/codec/femu_pb_schema.inc
 	pict verification/pict/proto_diag.pict /e:verification/pict/proto_diag.seed.tsv >build/proto_diag.tsv
-	pict-check verification/pict/proto_diag.pict verification/pict/proto_diag.seed.tsv build/proto_diag.tsv
+	$(PICT_CHECK) verification/pict/proto_diag.pict verification/pict/proto_diag.seed.tsv build/proto_diag.tsv
 	$(WITH_DIFF_RELEASE) $(PROTO_DIAG_PY) @oracle@
 
 .PHONY: conformance-grpc-diag
@@ -907,7 +918,7 @@ conformance-grpc-diag: build/conformance/grpc_diag_driver
 #   eligible targets, and writes build/conformance-report.{md,json}.
 .PHONY: conformance-re2-exhaustive conformance-ws-autobahn
 conformance-re2-exhaustive: build/conformance/re2_driver
-	cd verification/pict && pict-check re2_partial.pict re2_partial.seed.tsv re2_partial.tsv
+	cd verification/pict && $(PICT_CHECK) re2_partial.pict re2_partial.seed.tsv re2_partial.tsv
 	$(WITH_ORACLE) python3 -B test/conformance/compare_re2.py --exhaustive all
 
 conformance-ws-autobahn:
@@ -969,11 +980,11 @@ conformance-reference: conformance-proto-priority
 conformance-slow: conformance-proto-binary
 
 conformance-proto-priority: build/femu_cli
-	pict-check verification/pict/proto_priority.pict verification/pict/proto_priority.seed.tsv verification/pict/proto_priority.tsv
+	$(PICT_CHECK) verification/pict/proto_priority.pict verification/pict/proto_priority.seed.tsv verification/pict/proto_priority.tsv
 	PYTHONDONTWRITEBYTECODE=1 uv run --with hpack==4.2.0 python test/conformance/proto_grpc_conformance.py --priority
 
 conformance-proto-binary:
-	pict-check verification/pict/proto_binary.pict verification/pict/proto_binary.seed.tsv verification/pict/proto_binary.tsv
+	$(PICT_CHECK) verification/pict/proto_binary.pict verification/pict/proto_binary.seed.tsv verification/pict/proto_binary.tsv
 	bash test/external/protobuf/prepare.sh
 
 .PHONY: conformance-unicode
@@ -1047,7 +1058,7 @@ build/conformance/query_driver: test/conformance/query_driver.c native/base/femu
 
 .PHONY: diff-query-fuzz
 conformance: diff-query-fuzz
-diff-test: diff-query-fuzz
+diff-test: $(if $(FEMU_REPORT_TARGET),,diff-query-fuzz)
 QUERY_ORACLE_DIR ?= $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)
 diff-query-fuzz: build/femu_cli build/conformance/query_driver build/conformance/misc_driver
 	$(WITH_DIFF_DEBUG) python3 -B test/conformance/compare_query.py @oracle@ $(QUERY_FUZZ_INPUT)
@@ -1064,7 +1075,7 @@ diff-query-transform: build/femu_cli
 .PHONY: conformance-http1-framing
 conformance: conformance-http1-framing
 conformance-http1-framing: build/conformance/http1_framing_driver
-	pict-check verification/pict/http1-framing.pict verification/pict/http1-framing.seed.tsv verification/pict/http1-framing.tsv
+	$(PICT_CHECK) verification/pict/http1-framing.pict verification/pict/http1-framing.seed.tsv verification/pict/http1-framing.tsv
 	$(WITH_HTTP_SIG) python3 -B test/conformance/http1_framing.py
 
 build/conformance/http1_framing_driver: test/conformance/http1_framing_driver.c $(filter-out $(OBJ_ROOT)/cli/tools/%,$(CLI_OBJS))

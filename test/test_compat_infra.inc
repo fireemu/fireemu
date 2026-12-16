@@ -20,6 +20,8 @@
   X(test_compat_infra_route_tables_decline)     \
   X(test_compat_infra_ready_after_banner)       \
   X(test_compat_infra_process_group)            \
+  X(test_compat_infra_count_power)              \
+  X(test_compat_infra_vector_distance)          \
   X(test_compat_infra_publish_ready)            \
   X(test_compat_infra_cli)                      \
   X(test_compat_infra_auth_token_flags)
@@ -1233,16 +1235,84 @@ static int ci_run_cli(const char *const *args, char *out, size_t out_cap, char *
 
 /* A parent and its new child both make the child a group leader, as `exec` and the Functions workers do. Neither call may
  * report a failure, whichever comes first. On a loaded macOS machine bare setpgid calls fail for about 1 child in 300. */
+/* Exact values. In each table, glibc's cbrt or pow misses the second line and Apple's the third. */
+static FEMU_TEST_NOINLINE void test_compat_infra_count_power(void) {
+  static const struct { uint32_t count; double power; } roots[] = {
+    {0U, 0.0}, {1U, 1.0}, {8U, 2.0}, {27U, 3.0}, {1000000U, 100.0},
+    {2U, 0x1.428a2f98d728bp+0}, {5U, 0x1.b5c0fbcfec4d4p+0}, {7U, 0x1.e9b5dba58189ep+0}, {10U, 0x1.13c484138704fp+1},
+    {297U, 0x1.ab0111c4f6768p+2}, {319U, 0x1.b54c20a21c37ap+2}, {409U, 0x1.db1106631291dp+2},
+    {UINT32_MAX, 0x1.965fea534f6e8p+10},
+  };
+  for (size_t i = 0; i < sizeof(roots) / sizeof(*roots); ++i) CHECK(femu_cube_root(roots[i].count) == roots[i].power);
+  static const struct { uint32_t count; double power; } powers[] = {
+    {0U, 0.0}, {1U, 1.0}, {16U, 8.0}, {81U, 27.0}, {10000U, 1000.0},
+    {84U, 0x1.bbf1fe2792414p+4}, {1344U, 0x1.bbf1fe2792414p+7}, {2172U, 0x1.3e28d38fedd15p+8},
+    {518U, 0x1.b2514685f0753p+6}, {1366U, 0x1.c16269efd208fp+7}, {3641U, 0x1.d4b8e11807946p+8},
+    {UINT32_MAX, 0x1.fffffffe80000p+23},
+  };
+  for (size_t i = 0; i < sizeof(powers) / sizeof(*powers); ++i)
+    CHECK(femu_three_quarter_power(powers[i].count) == powers[i].power);
+}
+
+/* Expected values: the documented order of operations in Python floats, which never fuse. Each row's dot product changes
+ * when fused, and its two cosine distances differ from each other. */
+static FEMU_TEST_NOINLINE void test_compat_infra_vector_distance(void) {
+  static const struct { double a[3], b[3], euclidean, dot, cosine, pipeline; } rows[] = {
+    {{0.7, 1.2, 0.1}, {0.9, 0.6, -0.6}, 0x1.e30513d6a7202p-1, 0x1.4a3d70a3d70a4p+0, 0x1.0144d5cca7238p-2, 0x1.0144d5cca7234p-2},
+    {{-0.2, -0.8, -0.3}, {-0.7, -1.2, 0.5}, 0x1.06526aa25a13ap+0, 0x1.e666666666665p-1, 0x1.1127d4a9ed538p-2, 0x1.1127d4a9ed53ap-2},
+    {{-0.3, 0.8, -0.1}, {1.2, 1.3, -1.1}, 0x1.deeea11683f48p+0, 0x1.947ae147ae148p-1, 0x1.1e4c2a6364bb4p-1, 0x1.1e4c2a6364bb6p-1},
+    {{0.2, 0.2, 0.7}, {-0.2, -0.5, 0.8}, 0x1.9ff3656bdf345p-1, 0x1.ae147ae147ae0p-2, 0x1.b14ba00a9e3e0p-2, 0x1.b14ba00a9e3e2p-2},
+    {{0.3, -0.5, -1.3}, {0.8, -1.3, 0.9}, 0x1.326621f479397p+1, -0x1.1eb851eb851eep-2, 0x1.1c642bb36cdc4p+0, 0x1.1c642bb36cdc3p+0},
+    {{0.1, 0.2, -0.8}, {-1.2, 0.8, 0.6}, 0x1.0051de6ddd53fp+1, -0x1.c28f5c28f5c28p-2, 0x1.56cf890dc440dp+0, 0x1.56cf890dc440ep+0},
+  };
+  double got;
+  for (size_t i = 0; i < sizeof(rows) / sizeof(*rows); ++i) {
+    CHECK(femu_vector_euclidean(rows[i].a, rows[i].b, 3U, &got) && got == rows[i].euclidean);
+    CHECK(femu_vector_dot(rows[i].a, rows[i].b, 3U, &got) && got == rows[i].dot);
+    CHECK(femu_vector_cosine(rows[i].a, rows[i].b, 3U, &got) && got == rows[i].cosine);
+    CHECK(femu_vector_pipeline_cosine(rows[i].a, rows[i].b, 3U, &got) && got == rows[i].pipeline);
+  }
+  /* Squares that would overflow or vanish still give a distance, except in a pipeline's cosine. */
+  static const double far[2] = {3e200, 0.0}, up[2] = {0.0, 4e200}, tiny[2] = {3e-300, 0.0}, low[2] = {0.0, 4e-300};
+  CHECK(femu_vector_euclidean(far, up, 2U, &got) && fabs(got / 5e200 - 1.0) < 1e-15);
+  CHECK(femu_vector_euclidean(tiny, low, 2U, &got) && fabs(got / 5e-300 - 1.0) < 1e-15);
+  CHECK(femu_vector_cosine(far, up, 2U, &got) && got == 1.0 && femu_vector_cosine(tiny, tiny, 2U, &got) && got == 0.0);
+  CHECK(!femu_vector_pipeline_cosine(far, up, 2U, &got) && !femu_vector_pipeline_cosine(tiny, low, 2U, &got));
+  /* Refused: a difference or a product out of range, a zero vector's direction, and values that are not finite. */
+  static const double most[2] = {DBL_MAX, 1.0}, least[2] = {-DBL_MAX, 1.0}, zero[2] = {0.0, -0.0}, inf[2] = {INFINITY, 1.0};
+  CHECK(!femu_vector_euclidean(most, least, 2U, &got) && !femu_vector_dot(most, least, 2U, &got));
+  CHECK(femu_vector_euclidean(zero, zero, 2U, &got) && got == 0.0 && femu_vector_dot(zero, most, 2U, &got) && got == 0.0);
+  CHECK(!femu_vector_cosine(zero, far, 2U, &got) && !femu_vector_cosine(far, zero, 2U, &got));
+  CHECK(!femu_vector_cosine(inf, far, 2U, &got) && !femu_vector_euclidean(inf, far, 2U, &got));
+  static const double nan[2] = {NAN, 1.0}, all[2] = {DBL_MAX, DBL_MAX};
+  CHECK(!femu_vector_euclidean(nan, far, 2U, &got) && !femu_vector_dot(nan, far, 2U, &got));
+  CHECK(!femu_vector_cosine(far, nan, 2U, &got) && !femu_vector_pipeline_cosine(nan, far, 2U, &got));
+  CHECK(!femu_vector_dot(inf, zero, 2U, &got) && !femu_vector_pipeline_cosine(inf, far, 2U, &got));
+  CHECK(!femu_vector_euclidean(all, zero, 2U, &got)); /* Every component fits, and the distance does not. */
+  CHECK(femu_vector_euclidean(zero, zero, 0U, &got) && got == 0.0 && !femu_vector_cosine(zero, zero, 0U, &got));
+}
+
+/* Ends a forked child without _exit: `leaks --atExit` stops a process there until someone continues it. */
+static _Noreturn void compat_infra_child_end(bool ok) {
+  signal(SIGUSR1, SIG_DFL);
+  signal(SIGUSR2, SIG_DFL);
+  for (;;) raise(ok ? SIGUSR1 : SIGUSR2);
+}
+
+static bool compat_infra_child_ok(pid_t child) {
+  int status = 0;
+  return waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGUSR1;
+}
+
 static FEMU_TEST_NOINLINE void test_compat_infra_process_group(void) {
   /* A session leader always gets EPERM from setpgid although it leads its group: the refusal alone is no failure. */
   pid_t leader = fork();
   CHECK(leader >= 0);
   if (leader == 0) {
-    if (setsid() < 0 || setpgid(0, 0) == 0 || errno != EPERM) _exit(2);
-    _exit(femu_process_group_lead(0) == 0 ? 0 : 1);
+    bool refused = setsid() >= 0 && setpgid(0, 0) == -1 && errno == EPERM;
+    compat_infra_child_end(refused && femu_process_group_lead(0) == 0);
   }
-  int leader_status = 0;
-  CHECK(waitpid(leader, &leader_status, 0) == leader && WIFEXITED(leader_status) && WEXITSTATUS(leader_status) == 0);
+  CHECK(compat_infra_child_ok(leader));
   errno = 0;
   CHECK(femu_process_group_lead(leader) == -1 && errno == ESRCH);
   /* The same refusal seen from the parent. The child holds its session until the pipe closes. */
@@ -1253,24 +1323,22 @@ static FEMU_TEST_NOINLINE void test_compat_infra_process_group(void) {
   CHECK(leader >= 0);
   if (leader == 0) {
     close(down[1]);
-    if (setsid() < 0 || write(up[1], "s", 1U) != 1) _exit(2);
-    _exit(read(down[0], &byte, 1U) == 0 ? 0 : 1);
+    compat_infra_child_end(setsid() >= 0 && write(up[1], "s", 1U) == 1 && read(down[0], &byte, 1U) == 0);
   }
   close(down[0]);
+  close(up[1]); /* A child that fails early must end this read, not block it. */
   CHECK(read(up[0], &byte, 1U) == 1);
   CHECK(setpgid(leader, leader) == -1 && errno == EPERM && femu_process_group_lead(leader) == 0);
   close(down[1]);
   close(up[0]);
-  close(up[1]);
-  CHECK(waitpid(leader, &leader_status, 0) == leader && WIFEXITED(leader_status) && WEXITSTATUS(leader_status) == 0);
+  CHECK(compat_infra_child_ok(leader));
   for (int i = 0; i < 1500; i++) {
     pid_t child = fork();
     CHECK(child >= 0);
-    if (child == 0) _exit(femu_process_group_lead(0) == 0 && getpgid(0) == getpid() ? 0 : 1);
+    if (child == 0) compat_infra_child_end(femu_process_group_lead(0) == 0 && getpgid(0) == getpid());
     /* The child may already be gone, which is no failure to group it. */
     CHECK(femu_process_group_lead(child) == 0 || errno == ESRCH);
-    int status = 0;
-    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(compat_infra_child_ok(child));
   }
 }
 

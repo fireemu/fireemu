@@ -71,6 +71,7 @@ def case(binary, profile):
                 def patch(name, fields):
                     assert request(host, "PATCH", path + "/items/" + name, {"fields": fields})[0] == 200
                 results = transform.cases(run, collection, patch)
+                results.update(transform.nearest(lambda method, suffix, body: request(host, method, path + suffix, body)))
                 for op in ("regex_find", "regex_find_all"):
                     for subject, pattern in (("aa", "a*"), ("aab", "a*"), ("aé", "a|$"), ("é界", "a*"), ("aaé界", "(a+)?"), ("éa", "(a+)?")):
                         expr = transform.function(op, transform.string(subject), transform.string(pattern))

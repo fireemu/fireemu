@@ -10,15 +10,21 @@ trap cleanup EXIT
 export TMPDIR="$tmp" FEMU_PORT_LOCK_FILE="$tmp/port.lock"
 unset FEMU_PORT_LOCK_HELD
 lock="$root/scripts/with-port-lock.sh"
-# Exercise the real outer rules. Substitute only the workload inside the lock.
+# Exercise the real outer rules. Substitute only the workload inside the lock and the build before it. The first
+# checkout keeps the lock until the second has built, so a build that waits for the lock fails here.
 unset MAKEFLAGS MFLAGS MAKEOVERRIDES
 for dir in first second; do
   mkdir "$tmp/$dir"
   ln -s "$root/scripts" "$tmp/$dir/scripts"
   cat >"$tmp/$dir/Makefile" <<'MAKE'
-ifeq ($(FEMU_PORT_LOCK_HELD),1)
+ifneq ($(filter build/%,$(MAKECMDGOALS)),)
+build/%:
+	@touch "$(TMPDIR)/prebuilt-$(notdir $(CURDIR))"
+else ifeq ($(FEMU_PORT_LOCK_HELD),1)
 diff-reload-supervisor:
-	@echo ready >"$(TMPDIR)/ready"; sleep 1; echo done >"$(TMPDIR)/done"
+	@test -f "$(TMPDIR)/prebuilt-first" && echo ready >"$(TMPDIR)/ready"
+	@for i in $$(seq 1 100); do test -f "$(TMPDIR)/prebuilt-second" && break; sleep 0.1; done
+	@test -f "$(TMPDIR)/prebuilt-second" && sleep 1 && echo done >"$(TMPDIR)/done"
 diff-test-firestore-rest-h2c:
 	@test -f "$(TMPDIR)/done"
 else

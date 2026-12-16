@@ -15,7 +15,7 @@ typedef struct {
   const char **detail;
   const femu_json_val_t *indexes;
   femu_slice_t project, database, collection;
-  bool production_exact;
+  bool strict, production_exact;
   bool *lexical_note_pending;
   femu_svc_err_t (*scan)(void *, femu_slice_t, femu_fs_doc_t **, size_t *);
   const femu_value_t *(*lookup)(const femu_value_t *, femu_slice_t);

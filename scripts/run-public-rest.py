@@ -98,9 +98,9 @@ class Pool:
         for name, command in jobs:
             while len(self.active) >= limit:
                 self.reap()
-            self.wait_for_ports()
             if self.failed:
                 break
+            self.wait_for_ports()
             self.start(name, command)
         while self.active:
             self.reap()

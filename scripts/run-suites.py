@@ -14,9 +14,16 @@ COMPLETED = re.compile(rb"^(Selected suites passed|All unit, live loopback E2E)"
 ZERO_LEAKS = re.compile(rb"^Process [0-9]+: 0 leaks for 0 total leaked bytes", re.MULTILINE)
 
 
+# A suite whose forked child calls _exit never ends under `leaks --atExit`, which stops the child there.
+LEAKS_LIMIT_SECONDS = float(os.environ.get("FEMU_LEAKS_LIMIT") or 900)
+
+
 class Processes:
-    def __init__(self):
+    def __init__(self, limit=None):
         self.active = {}
+        self.limit = limit
+        self.deadlines = {}
+        self.hung = set()
         self.interrupted = None
 
     def interrupt(self, signum, frame):
@@ -33,6 +40,8 @@ class Processes:
             self.active[key] = subprocess.Popen(
                 command, env=env, stdout=output, stderr=stderr, start_new_session=True
             )
+        if self.limit:
+            self.deadlines[key] = time.monotonic() + self.limit
 
     def wait(self):
         while True:
@@ -42,7 +51,30 @@ class Processes:
                 if status is not None:
                     del self.active[key]
                     return key, status if status >= 0 else 128 - status
+                if time.monotonic() > self.deadlines.get(key, float("inf")):
+                    self.stop_hung(key, process.pid)
+                    self.deadlines[key] = float("inf")
             time.sleep(0.01)
+
+    def stop_hung(self, key, root):
+        """Report and kill the whole tree: a test's child may have started a session of its own."""
+        lines = subprocess.check_output(["ps", "-ax", "-o", "pid=,ppid=,stat=,command="], text=True).splitlines()
+        rows = [(int(line.split()[0]), int(line.split()[1]), line) for line in lines]
+        tree = [root]
+        for parent in tree:
+            tree += [pid for pid, ppid, _ in rows if ppid == parent]
+        self.hung.add(key)
+        print(f"run-suites: {getattr(key, 'stem', key)} did not end within {self.limit:g} s. A process in state T is a "
+              "forked child that `leaks` stopped in _exit: end it with exec or a signal.", file=sys.stderr)
+        for pid, _, line in rows:
+            if pid in tree:
+                print("  " + line.strip()[:200], file=sys.stderr)
+        for pid in reversed(tree):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        self.signal_sessions({root}, signal.SIGKILL)
 
     def close(self):
         # Keep unreaped group IDs reserved until shutdown signals have been sent.
@@ -115,11 +147,12 @@ def run(bin_path, leaks, groups, jobs, directory, processes):
         data = (directory / (group.stem + ".log")).read_bytes()
         status = statuses[group]
         valid = ZERO_LEAKS.search(data) if leaks else status == 0
-        if not (valid and COMPLETED.search(data)):
+        if group in processes.hung or not (valid and COMPLETED.search(data)):
             failed.append(group)
             emit_log(f"== {group.stem} (exit {status})", data)
 
-    if failed and os.environ.get("FEMU_SUITES_RECHECK") == "1":
+    # The recheck runs without `leaks`, so it says nothing about a failed leak check.
+    if failed and not leaks and os.environ.get("FEMU_SUITES_RECHECK") == "1":
         again = []
         for group in failed:
             log = directory / (group.stem + ".recheck.log")
@@ -150,7 +183,7 @@ def main():
     if re.fullmatch("[0-9]+", value) is None or len(value) > 9:
         sys.exit("run-suites: FEMU_SUITES_JOBS must be a nonnegative integer (0 runs all groups concurrently)")
     jobs = min(int(value) or len(groups), len(groups))
-    processes = Processes()
+    processes = Processes(LEAKS_LIMIT_SECONDS if len(sys.argv) == 3 else None)
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, processes.interrupt)
     with tempfile.TemporaryDirectory(prefix="femu-suites.") as directory:

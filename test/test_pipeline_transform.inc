@@ -31,6 +31,38 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     CHECK(code == (i == 9 ? 400U : 200U));
     CHECK(fsc_has(body, cases[i].expected) && !fsc_has(body, cases[i].absent));
   }
+  /* find_nearest: a zero vector on either side has no distance under any measure. Only strict refuses a value that is
+   * no vector; the emulator profile skips the row, as both skip another dimension. */
+#define FSC_VECTOR(x, y) "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":" x "},{\"doubleValue\":" y "}]}}}}}"
+  static const char *const measures[] = {"euclidean", "cosine", "dot_product"};
+  static const struct { const char *row, *query; unsigned emulator, strict; bool hit; } sides[] = {
+    {FSC_VECTOR("0.0", "2.0"), FSC_VECTOR("3.0", "4.0"), 200U, 200U, true},
+    {FSC_VECTOR("0.0", "-0.0"), FSC_VECTOR("3.0", "4.0"), 501U, 501U, false},
+    {FSC_VECTOR("3.0", "4.0"), FSC_VECTOR("0.0", "0.0"), 501U, 501U, false},
+    {FSC_VECTOR("1e300", "1e300"), FSC_VECTOR("1e300", "-1e300"), 0U, 0U, false},
+    {"{\"integerValue\":\"1\"}", FSC_VECTOR("3.0", "4.0"), 200U, 501U, false},
+  };
+  for (size_t m = 0; m < 3U; ++m) {
+    for (size_t i = 0; i < 2U * sizeof(sides) / sizeof(*sides); ++i) {
+      size_t row = i / 2U;
+      svc.profile.kind = i % 2U ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+      unsigned want = i % 2U ? sides[row].strict : sides[row].emulator;
+      bool hit = sides[row].hit;
+      /* The squares of 1e300 overflow, and only the Euclidean distance scales them down. */
+      if (!want) want = m == 0U ? 200U : 501U, hit = m == 0U;
+      char request[2048];
+      CHECK(snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},"
+                     "{\"name\":\"add_fields\",\"args\":[{\"mapValue\":{\"fields\":{\"side\":%s}}}]},{\"name\":\"find_nearest\",\"args\":[{\"fieldReferenceValue\":\"side\"},%s,"
+                     "{\"stringValue\":\"%s\"}],\"options\":{\"limit\":{\"integerValue\":\"1\"},\"distance_field\":{\"fieldReferenceValue\":\"gap\"}}}]}}}",
+                     sides[row].row, sides[row].query, measures[m]) < (int)sizeof(request));
+      unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
+      if (code != want) fprintf(stderr, "%s row %zu: %u, %.*s\n", measures[m], i, code, (int)body.len, body.ptr);
+      CHECK(code == want && fsc_has(body, "\"gap\"") == hit);
+      CHECK(want == 200U || fsc_has(body, row == 4U ? "find_nearest: non-vector field;" : "find_nearest: non-finite or zero vector distance;"));
+    }
+  }
+#undef FSC_VECTOR
+  svc.profile.kind = FEMU_PROFILE_EMULATOR;
   const char *catalog = "[{\"index\":{\"name\":\"projects/p1/databases/(default)/collectionGroups/pipe/indexes/words\",\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"title\",\"searchConfig\":{\"textSpec\":{\"indexSpecs\":[{\"indexType\":\"TOKENIZED\",\"matchType\":\"MATCH_GLOBALLY\"}]}}}]},\"xFirebaseTestd\":{\"state\":\"READY\"}}]";
   femu_json_val_t entries;
   CHECK(femu_json_parse(femu_slice_from_cstr(catalog), &arena, &entries) == FEMU_JSON_OK);
