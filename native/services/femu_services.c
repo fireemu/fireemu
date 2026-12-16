@@ -1952,8 +1952,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
                        femu_slice_eq(fs_value_key(only->key), femu_slice_from_cstr("integerValue"));
         uint32_t reason = femu_fs_map_key_classify(k, integer);
         /* Only a stored map reserves the name. A pipeline literal may carry any string there. */
-        if (reason == 4U && tagged && femu_slice_eq(k, femu_slice_from_cstr("__type__")) &&
-            fs_value_payload(child, "stringValue") != NULL) reason = 0U;
+        if (reason == 4U && tagged && femu_slice_eq(k, femu_slice_from_cstr("__type__"))) reason = 0U;
         if (reason) {
           fs_map_key_refusal(arena, reason, k);
           return false;

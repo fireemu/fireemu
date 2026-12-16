@@ -28,6 +28,7 @@
   X(test_strict_firestore_3_decode_texts) \
   X(test_firestore_value_clock_and_query_reasons) \
   X(test_firestore_refusals_stay_with_their_request) \
+  X(test_firestore_first_commits_without_changes) \
   X(test_strict_firestore_3_query_bound_refusals) \
   X(test_strict_firestore_3_query_count_protojson) \
   X(test_strict_firestore_3_explain_options) \
@@ -2772,6 +2773,33 @@ static FEMU_TEST_NOINLINE void test_firestore_refusals_stay_with_their_request(v
                   "{\"fields\":{\"a\":{\"integer_value\":\"1\"}}}", &body) == 200U);
     CHECK(fsc_has(body, "\"a\":{\"integerValue\":\"1\"}"));
 
+    /* Only a pipeline literal may carry another tag: a stored map reserves the name, and says LONG for an integer only. */
+    static const struct { const char *value, *text; } stored[] = {
+      {"{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"x\"}}}}", "field name '__type__' is reserved."},
+      {"{\"mapValue\":{\"fields\":{\"__type__\":{\"doubleValue\":1}}}}", "field name '__type__' is reserved."},
+      {"{\"mapValue\":{\"fields\":{\"__type__\":{\"integer_value\":\"1\"}}}}", "Field __type__ must be a string; founds LONG."},
+      {SF3_VECTOR(""), "Cannot have a zero length vector."},
+      {"{\"booleanValue\":true},\"z\":{\"stringValue\":1}", "stringValue must be a string"},
+    };
+    for (size_t i = 0U; i < sizeof(stored) / sizeof(stored[0]); ++i) {
+      char json[512];
+      snprintf(json, sizeof(json), "{\"fields\":{\"a\":%s}}", stored[i].value);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", SF3_DBS "/(default)/documents/qn/d", "", "owner", json, &body) == 400U);
+      if (!fsc_has(body, stored[i].text)) fprintf(stderr, "stored row %zu: %.*s\n", i, (int)body.len, (const char *)body.ptr);
+      CHECK(fsc_has(body, stored[i].text));
+    }
+    for (size_t count = 2048U; count <= 2049U; ++count) {
+      size_t capacity = count * 18U + 256U;
+      char *json = (char *)malloc(capacity);
+      CHECK(json != NULL);
+      size_t at = (size_t)snprintf(json, capacity, "{\"fields\":{\"a\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[");
+      for (size_t i = 0U; i < count; ++i) at += (size_t)snprintf(json + at, capacity - at, "%s{\"doubleValue\":1}", i ? "," : "");
+      snprintf(json + at, capacity - at, "]}}}}}}}");
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", SF3_DBS "/(default)/documents/qn/wide", "", "owner", json, &body) == (count > 2048U ? 400U : 200U));
+      if (count > 2048U) CHECK(fsc_has(body, "Vectors must be at most 2048 dimensions."));
+      free(json);
+    }
+
     /* RunQuery leaves a text in the request's arena. A Write stream that fails without one does not answer it. */
     uint8_t from[64], order[32], ref[8], pb[256], req[512];
     size_t sn = sf3_pb_query(from, NULL, 0U, NULL);
@@ -2835,6 +2863,27 @@ static FEMU_TEST_NOINLINE void test_firestore_refusals_stay_with_their_request(v
   }
 }
 #undef SF3_VECTOR
+
+/* The clock of a database moves even when its first commits change nothing. */
+static FEMU_TEST_NOINLINE void test_firestore_first_commits_without_changes(void) {
+  for (int strict = 0; strict <= 1; ++strict) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    char times[3][48] = {{0}};
+    for (int i = 0; i < 3; ++i) {
+      femu_slice_t body;
+      CHECK(sf3_post(&c, "commit", "{\"writes\":[{\"delete\":\"" FSC_NAME "/qn/missing\"}]}", &body) == 200U);
+      const char key[] = "\"commitTime\":\"";
+      size_t at = 0U;
+      while (at + sizeof(key) < body.len && memcmp(body.ptr + at, key, sizeof(key) - 1U)) at++;
+      CHECK(at + sizeof(key) < body.len);
+      at += sizeof(key) - 1U;
+      for (size_t n = 0U; at + n < body.len && body.ptr[at + n] != '"' && n + 1U < sizeof(times[i]); ++n) times[i][n] = (char)body.ptr[at + n];
+      CHECK(times[i][0] != 0 && (i == 0 || strcmp(times[i - 1], times[i]) != 0));
+    }
+    sf_close(&c);
+  }
+}
 
 /* The REST adapter keeps the typed query refusal in both profiles. The profile still determines cursor arity. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_query_bound_refusals(void) {
