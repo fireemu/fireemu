@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 
+from fixed_ports import free_port
+
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/cli-port-flags.tsv"
 SIGN = {"none": "", "plus": "+", "minus": "-", "repeated": "++"}
 PADDING = {"none": "", "extra": "000000", "long": "0" * 1024}
@@ -106,10 +108,7 @@ def main(native, reference):
             for _ in range(4):
                 compare(name, "+" + "0" * rng.randrange(20) + str(rng.randrange(65530, 65542)))
         for name in ("database", "pubsub", "ui"):
-            with socket.socket() as reservation:
-                reservation.bind(("127.0.0.1", 0))
-                port = reservation.getsockname()[1]
-            compare(name, f"+000000{port}", active=True)
+            compare(name, f"+000000{free_port()}", active=True)
             compare(name, "+000000", active=True)
         compare("ui", "auto", active=True)
     assert not errors, (len(errors), errors[:6])
