@@ -8,6 +8,7 @@
 #include "femu_vector_distance.h"
 #include "femu_calendar_zone.h"
 #include "femu_clock.h"
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,16 +36,6 @@ static Error unobserved(const Env *env, const char *message) {
 }
 
 /* The shared formatter chooses the shortest round-tripping digits, including even ties and the nearest two digits for subnormals. */
-static Error int_argument(const Env *env, Value arg) {
-  if (arg.kind != FEMU_VAL_DOUBLE || !isfinite(arg.u.double_val)) return FEMU_SVC_OK;
-  char text[FEMU_RTDB_JAVA_DOUBLE_MAX_BYTES];
-  if (!femu_rtdb_java_double(arg.u.double_val, text)) return OOM;
-  char *message = femu_arena_alloc(env->arena, 80);
-  if (!message) return OOM;
-  snprintf(message, 80, "Cannot coerce Float64 (%s) to Int64", text);
-  return invalid(env, message);
-}
-
 static Error invalid_suffix(const Env *env, const char *prefix, femu_slice_t suffix) {
   const char *message = femu_pipeline_suffix(env->arena, prefix, suffix);
   return message ? invalid(env, message) : OOM;
@@ -264,7 +255,7 @@ static Error calendar(const Env *env, bool extract, femu_timestamp_t ts, femu_sl
   return FEMU_SVC_OK;
 }
 
-static Error time_math(femu_slice_t op, Value a, Value b, Value c, Value *out) {
+static Error time_math(const Env *env, femu_slice_t op, Value a, Value b, Value c, Value *out) {
   bool diff = is(op, "timestamp_diff");
   if (a.kind != FEMU_VAL_TIMESTAMP || (diff ? b.kind != FEMU_VAL_TIMESTAMP || c.kind != FEMU_VAL_STRING :
       b.kind != FEMU_VAL_STRING || c.kind != FEMU_VAL_INT64)) return INVALID;
@@ -279,10 +270,13 @@ static Error time_math(femu_slice_t op, Value a, Value b, Value c, Value *out) {
     *out = integer((int64_t)(ns / (scale * 1000)));
   } else {
     int64_t delta;
-    if (__builtin_mul_overflow(scale, c.u.int64_val, &delta)) return INVALID;
-    if (is(op, "timestamp_subtract") && __builtin_sub_overflow((int64_t)0, delta, &delta)) return INVALID;
+    bool subtract = is(op, "timestamp_subtract");
+    if (__builtin_mul_overflow(scale, c.u.int64_val, &delta) || (subtract && __builtin_sub_overflow((int64_t)0, delta, &delta)))
+      return invalid(env, subtract ? "timestamp_subtract(...) result is out of range" : "timestamp_add(...) result is out of range");
     ns += (__int128)delta * 1000;
-    if (ns < (__int128)-62135596800LL * 1000000000 || ns >= (__int128)253402300800LL * 1000000000) return INVALID;
+    if (ns < (__int128)-62135596800LL * 1000000000 || ns >= (__int128)253402300800LL * 1000000000)
+      return invalid(env, subtract ? "timestamp_sub(...) received a timestamp value that is out of range." :
+                                     "timestamp_add(...) received a timestamp value that is out of range.");
     int64_t rem = (int64_t)(ns % 1000000000);
     if (rem < 0) rem += 1000000000;
     *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = {(int64_t)((ns - rem) / 1000000000), (uint32_t)rem}};
@@ -550,28 +544,6 @@ static const char *type_name(Value value) {
   return names[value.kind];
 }
 
-static Error round_to(const Env *env, Value input, int64_t places, Value *out) {
-  if (input.kind == FEMU_VAL_INT64) {
-    if (places >= 0) { *out = input; return FEMU_SVC_OK; }
-    if (places < -18) { *out = integer(0); return FEMU_SVC_OK; }
-    int64_t unit = 1;
-    while (places++ < 0) unit *= 10;
-    int64_t i = input.u.int64_val, rest = i % unit, base = i - rest;
-    if (llabs(rest) >= unit / 2 && __builtin_add_overflow(base, i < 0 ? -unit : unit, &base))
-      return invalid(env, "round(...) int64 overflow");
-    *out = integer(base);
-  } else {
-    double d = number(input);
-    if (places > 308) *out = input;
-    else if (places < -308) *out = real(0);
-    else {
-      double scale = pow(10, fabs((double)places));
-      *out = real(places < 0 ? round(d / scale) * scale : isfinite(d * scale) ? round(d * scale) / scale : d);
-    }
-  }
-  return FEMU_SVC_OK;
-}
-
 typedef struct {
   const Value *value;
   femu_slice_t key;
@@ -817,6 +789,85 @@ static Error refusal(const Env *env, const char *name, const char *reason) {
   return unobserved(env, text);
 }
 
+/* The refusal of a double where an integer belongs. */
+static Error int_argument(const Env *env, const char *name, Value arg) {
+  if (arg.kind != FEMU_VAL_DOUBLE) return FEMU_SVC_OK;
+  double d = arg.u.double_val;
+  char java[FEMU_RTDB_JAVA_DOUBLE_MAX_BYTES];
+  const char *text = isnan(d) ? "NaN" : d > 0 ? "inf" : "-inf";
+  if (isfinite(d)) {
+    if (!femu_rtdb_java_double(d, java)) return OOM;
+    text = java;
+  } else if (env->strict) {
+    /* Recorded texts shorten this one name; a refusal of ours gives the function's own. */
+    return refusal(env, !strcmp(name, "timestamp_sub") ? "timestamp_subtract" : name, "a double with no recorded text");
+  }
+  char *message = femu_arena_alloc(env->arena, 80);
+  if (!message) return OOM;
+  snprintf(message, 80, "Cannot coerce Float64 (%s) to Int64", text);
+  return invalid(env, message);
+}
+
+static Error exponential(const Env *env, double x, Value *out) {
+  double y = exp(x);
+  if (isfinite(x) && (isinf(y) || y == 0)) return invalid(env, "exp(...) overflow or underflow");
+  if (isfinite(x) && y < DBL_MIN) return refusal(env, "exp", "subnormal underflow behavior is unobserved");
+  *out = real(y);
+  return FEMU_SVC_OK;
+}
+
+static Error logarithm(const Env *env, bool decimal, double x, Value *out) {
+  if (x <= 0 && !isinf(x)) {
+    char java[FEMU_RTDB_JAVA_DOUBLE_MAX_BYTES], *message = femu_arena_alloc(env->arena, 96);
+    if (!message || !femu_rtdb_java_double(x, java)) return OOM;
+    snprintf(message, 96, "%s(...) requires a positive number but got %s", decimal ? "log10" : "ln", java);
+    return invalid(env, message);
+  }
+  *out = real(isnan(x) || x < 0 ? NAN : decimal ? log10(x) : log(x));
+  return FEMU_SVC_OK;
+}
+
+static Error logarithm_of_base(const Env *env, double x, double base, Value *out) {
+  bool bad_base = base <= 0 || base == 1, no_number = isnan(x) || (isinf(x) && x < 0);
+  bool no_base = isnan(base) || (isinf(base) && base > 0);
+  if ((no_number && bad_base) || (x <= 0 && no_base)) return refusal(env, "log", "mixed special and invalid arguments");
+  if (no_number || no_base) {
+    *out = real(NAN);
+    return FEMU_SVC_OK;
+  }
+  if (x <= 0 || bad_base) return invalid(env, "log(...) base must be larger than 0 and argument must be larger than 0");
+  *out = real(log(x) / log(base));
+  return FEMU_SVC_OK;
+}
+
+static Error round_to(const Env *env, Value input, int64_t places, Value *out) {
+  if (env->strict) {
+    bool whole = input.kind == FEMU_VAL_INT64;
+    if (!whole && !isfinite(number(input))) return refusal(env, "round", "a number that is not finite");
+    if (whole ? places < -18 : places < -15 || (places > 15 && places < 309))
+      return refusal(env, "round", "places the rows do not show");
+  }
+  if (input.kind == FEMU_VAL_INT64) {
+    if (places >= 0) { *out = input; return FEMU_SVC_OK; }
+    if (places < -18) { *out = integer(0); return FEMU_SVC_OK; }
+    int64_t unit = 1;
+    while (places++ < 0) unit *= 10;
+    int64_t i = input.u.int64_val, rest = i % unit, base = i - rest;
+    if (llabs(rest) >= unit / 2 && __builtin_add_overflow(base, i < 0 ? -unit : unit, &base))
+      return env->strict ? refusal(env, "round", "an integer that rounds past the largest") : invalid(env, "round(...) int64 overflow");
+    *out = integer(base);
+  } else {
+    double d = number(input);
+    if (places > 308) *out = input;
+    else if (places < -308) *out = real(0);
+    else {
+      double scale = pow(10, fabs((double)places));
+      *out = real(places < 0 ? round(d / scale) * scale : isfinite(d * scale) ? round(d * scale) / scale : d);
+    }
+  }
+  return FEMU_SVC_OK;
+}
+
 static const char *const parameter_labels[] = {
   NULL, "Number", "Int64", "String", "String | Bytes", "String or Regex", "Array", "Map",
   "Boolean", "Reference", "Timestamp", NULL, NULL, NULL, "String"
@@ -991,7 +1042,7 @@ static Error report_argument_issues(const Env *env, const char *name, Policy pol
   if (policy == ACCESS && first) return refusal(env, name, "an unrecorded index type");
   if (policy == SET_MAP && first) return invalid_suffix(env, "map_set keys must be of type STRING, given type is ",
       femu_slice_from_cstr(femu_pipeline_kind_name(v[first].kind)));
-  if (expected == INTEGER && v[first].kind == FEMU_VAL_DOUBLE && policy != RECORDED_STRING && policy != FLOAT_INPUT) return int_argument(env, v[first]);
+  if (expected == INTEGER && v[first].kind == FEMU_VAL_DOUBLE && policy != RECORDED_STRING && policy != FLOAT_INPUT) return int_argument(env, name, v[first]);
   if (policy == ARRAY_COUNT && first) return refusal(env, name, "unobserved integer argument");
   const char *label = policy == SHIFT && !first ? "Timestamp or BsonTimestamp" : parameter_labels[expected];
   if (policy == FLOAT_INPUT && n == 1 && strcmp(name, "trunc") &&
@@ -1028,6 +1079,13 @@ static Error check_arguments(const Env *env, const Signature *sig, const Value *
     return refusal(env, name, "argument shape or special value is unobserved");
   if (env->strict && !strcmp(name, "substring") && n == 3 && v[2].kind == FEMU_VAL_NULL)
     return refusal(env, name, "a null length");
+  for (size_t i = 0; env->strict && policy == FLOAT_INPUT && i < n; ++i) {
+    if (v[i].kind != FEMU_VAL_DOUBLE) continue;
+    bool truncates = !strcmp(name, "trunc"), negative_zero = !v[i].u.double_val && signbit(v[i].u.double_val);
+    if (!isfinite(v[i].u.double_val) || (negative_zero && !truncates))
+      return refusal(env, name, "argument shape or special value is unobserved");
+    if (negative_zero) return refusal(env, name, "argument shape is unobserved");
+  }
   *done = issues.wrong || issues.missing;
   if (!*done) return check_value_constraints(env, sig, v, n);
   return report_argument_issues(env, name, policy, v, n, issues);
@@ -1048,7 +1106,8 @@ static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, b
     } else *out = string_value(is(op, "document_id") ? femu_slice_from_bytes(path.ptr + doc, path.len - doc) :
                               femu_slice_from_bytes(path.ptr + coll, doc - 1 - coll));
   } else if (is(op, "negate") && numeric(a)) {
-    if ((a.kind == FEMU_VAL_INT64 && a.u.int64_val == INT64_MIN) || !isfinite(number(a))) return UNSUPPORTED;
+    if (a.kind == FEMU_VAL_INT64 && a.u.int64_val == INT64_MIN) return refusal(env, "negate", "integer overflow");
+    if (!isfinite(number(a))) return refusal(env, "negate", "unrecorded input values");
     *out = a.kind == FEMU_VAL_INT64 ? integer(-a.u.int64_val) : real(-number(a));
   } else if (is(op, "array_length") && a.kind == FEMU_VAL_ARRAY) *out = integer((int64_t)a.u.array_val.count);
   else if (is(op, "map_length") && a.kind == FEMU_VAL_MAP) *out = integer((int64_t)a.u.map_val.count);
@@ -1065,7 +1124,9 @@ static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, b
     int64_t scale = is(op, "unix_seconds_to_timestamp") ? 1 : is(op, "unix_millis_to_timestamp") ? 1000 : 1000000;
     int64_t sec = a.u.int64_val / scale, rem = a.u.int64_val % scale;
     if (rem < 0) { --sec; rem += scale; }
-    if (sec < -62135596800LL || sec > 253402300799LL) return INVALID;
+    if (sec < -62135596800LL || sec > 253402300799LL) return invalid(env,
+        scale == 1 ? "unix_seconds_to_timestamp(...) argument out of range" :
+        scale == 1000 ? "unix_millis_to_timestamp(...) argument out of range" : "unix_micros_to_timestamp(...) argument out of range");
     *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = {sec, (uint32_t)(rem * (1000000000 / scale))}};
   } else if (is(op, "abs") && numeric(a)) {
     if (a.kind == FEMU_VAL_INT64 && a.u.int64_val == INT64_MIN) return invalid(env, "abs(...) cannot be used on minimum Int64 value (-2^63)");
@@ -1073,12 +1134,15 @@ static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, b
   } else if (is(op, "sqrt") && numeric(a)) {
     if (number(a) < 0) return invalid(env, "sqrt(...) cannot be used on negative numbers");
     *out = real(sqrt(number(a)));
-  } else if (is(op, "exp") && numeric(a)) *out = real(exp(number(a)));
-  else if ((is(op, "log10") || is(op, "ln") || is(op, "log")) && numeric(a)) {
-    if (number(a) <= 0) return INVALID;
-    *out = real(is(op, "log10") ? log10(number(a)) : log(number(a)));
+  } else if (is(op, "exp") && numeric(a)) {
+    return exponential(env, number(a), out);
+  } else if ((is(op, "log10") || is(op, "ln") || is(op, "log")) && numeric(a)) {
+    return logarithm(env, is(op, "log10"), number(a), out);
   } else if ((is(op, "ceil") || is(op, "floor") || is(op, "trunc") || is(op, "round")) && numeric(a)) {
     double x = number(a);
+    if (env->strict && isinf(x) && (is(op, "ceil") || is(op, "floor")))
+      return refusal(env, is(op, "ceil") ? "ceil" : "floor", "an infinite number");
+    if (env->strict && !isfinite(x) && is(op, "round")) return refusal(env, "round", "a number that is not finite");
     *out = a.kind == FEMU_VAL_INT64 ? a : real(is(op, "ceil") ? ceil(x) : is(op, "floor") ? floor(x) : is(op, "round") ? round(x) : trunc(x));
   } else if ((is(op, "to_lower") || is(op, "to_upper")) && a.kind == FEMU_VAL_BYTES) {
     femu_slice_t bytes = a.u.slice_val;
@@ -1217,13 +1281,12 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
   } else if (absent || *missing) {
     *missing = !is(op, "map_get");
   } else if (is(op, "add") || is(op, "subtract") || is(op, "multiply") || is(op, "divide") || is(op, "mod")) {
-    if (env->sorting && a.kind != FEMU_VAL_NULL && b.kind != FEMU_VAL_NULL) {
-      if (a.kind == FEMU_VAL_INT64 && b.kind == FEMU_VAL_INT64 && !b.u.int64_val) {
-        if (is(op, "divide")) return invalid(env, "divide(...) requires a non-zero right operand");
-        if (is(op, "mod")) return invalid(env, "mod(...) requires a non-zero divisor");
-      }
-    }
-    if (numeric(a) && numeric(b)) TRY(arithmetic(op, a, b, out));
+    /* Only two integers fail. */
+    if (numeric(a) && numeric(b) && arithmetic(op, a, b, out) != FEMU_SVC_OK)
+      return invalid(env, is(op, "divide") ? "divide(...) requires a non-zero right operand" :
+                          is(op, "mod") ? "mod(...) requires a non-zero divisor" :
+                          is(op, "add") ? "add(...) int64 overflow" :
+                          is(op, "subtract") ? "subtract(...) int64 overflow" : "multiply(...) overflow error");
   } else if ((is(op, "map_get") || is(op, "get_field")) && a.kind == FEMU_VAL_MAP && b.kind == FEMU_VAL_STRING) {
     *missing = true;
     for (size_t i = 0; i < a.u.map_val.count; ++i) {
@@ -1235,13 +1298,12 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
       }
     }
   } else if (is(op, "pow") && numeric(a) && numeric(b)) {
+    if (env->strict && !(isfinite(number(a)) && isfinite(number(b)))) return refusal(env, "pow", "a number that is not finite");
     if (number(a) < 0 && isfinite(number(b)) && trunc(number(b)) != number(b))
       return invalid(env, "pow(...) the base cannot be negative when the exponent is not an integer.");
     *out = real(pow(number(a), number(b)));
   } else if (is(op, "log") && numeric(a) && numeric(b)) {
-    if (number(a) <= 0 || number(b) <= 0 || number(b) == 1)
-      return invalid(env, "log(...) base must be larger than 0 and argument must be larger than 0");
-    *out = real(log(number(a)) / log(number(b)));
+    return logarithm_of_base(env, number(a), number(b), out);
   } else if ((is(op, "array_get") || is(op, "offset")) && a.kind == FEMU_VAL_ARRAY && b.kind == FEMU_VAL_INT64) {
     int64_t i = b.u.int64_val;
     if (i < 0) i += (int64_t)a.u.array_val.count;
@@ -1476,6 +1538,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   }
   if (is(op, "minimum") || is(op, "maximum") || is(op, "sum")) {
     bool sum = is(op, "sum"), maximum = is(op, "maximum");
+    const char *name = sum ? "sum" : maximum ? "maximum" : "minimum";
     if ((n == 1 && a.kind != FEMU_VAL_ARRAY) || (sum && n != 1)) return UNSUPPORTED;
     size_t count = n == 1 ? a.u.array_val.count : n;
     for (size_t i = 0; i < count; ++i) {
@@ -1483,10 +1546,10 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
       if (n == 1) item = a.u.array_val.items[i];
       else if (i) TRY(eval(env, row, at(args, i), depth + 1, &item, &absent));
       if (item.kind == FEMU_VAL_NULL || (sum && !numeric(item))) continue;
-      if (!numeric(item) || !isfinite(number(item))) return UNSUPPORTED;
+      if (!numeric(item) || !isfinite(number(item))) return refusal(env, name, "unrecorded input values");
       if (out->kind == FEMU_VAL_NULL) *out = item;
       else if (sum) {
-        if (arithmetic(femu_slice_from_cstr("add"), *out, item, out) != FEMU_SVC_OK) return UNSUPPORTED;
+        if (arithmetic(femu_slice_from_cstr("add"), *out, item, out) != FEMU_SVC_OK) return refusal(env, name, "integer overflow");
       } else {
         int cmp;
         TRY(compare(env, &item, out, &cmp));
@@ -1613,7 +1676,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   if ((n == 2 || n == 3) && a.kind == FEMU_VAL_ARRAY && (is(op, "array_slice") ||
       (n == 2 && (is(op, "array_first_n") || is(op, "array_last_n"))))) {
     b = checked[1];
-    TRY(int_argument(env, b));
+    TRY(int_argument(env, sig->name, b));
     if (b.kind != FEMU_VAL_INT64) return INVALID;
     size_t count = a.u.array_val.count;
     int64_t start = 0, take = INT64_MAX;
@@ -1623,7 +1686,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
       if (n == 3) {
         Value len;
         len = checked[2];
-        TRY(int_argument(env, len));
+        TRY(int_argument(env, sig->name, len));
         if (len.kind != FEMU_VAL_INT64) return INVALID;
         take = len.u.int64_val;
       }
@@ -1696,8 +1759,8 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     if (n == 3) c = checked[2];
     *missing = false;
     if (a.kind == FEMU_VAL_NULL || b.kind == FEMU_VAL_NULL || c.kind == FEMU_VAL_NULL) return FEMU_SVC_OK;
-    if (is(op, "timestamp_add") || is(op, "timestamp_subtract")) TRY(int_argument(env, c));
-    if (shift) return time_math(op, a, b, c, out);
+    if (is(op, "timestamp_add") || is(op, "timestamp_subtract")) TRY(int_argument(env, sig->name, c));
+    if (shift) return time_math(env, op, a, b, c, out);
     if (a.kind != FEMU_VAL_TIMESTAMP || b.kind != FEMU_VAL_STRING || c.kind != FEMU_VAL_STRING) return INVALID;
     return calendar(env, is(op, "timestamp_extract"), a.u.timestamp_val, b.u.slice_val, c.u.slice_val, out);
   }
@@ -1705,8 +1768,8 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     Value len = integer(INT64_MAX);
     b = checked[1];
     if (n == 3) len = checked[2];
-    TRY(int_argument(env, b));
-    TRY(int_argument(env, len));
+    TRY(int_argument(env, sig->name, b));
+    TRY(int_argument(env, sig->name, len));
     if (b.kind != FEMU_VAL_INT64 || len.kind != FEMU_VAL_INT64) return INVALID;
     if (len.u.int64_val < 0) return invalid(env, "substring(...) length must be non-negative");
     femu_slice_t x = a.u.slice_val;
@@ -1733,14 +1796,14 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   else if (absent && n != 2) *missing = true;
   else if (n == 1) {
     if (is(op, "unix_seconds_to_timestamp") || is(op, "unix_millis_to_timestamp") || is(op, "unix_micros_to_timestamp"))
-      TRY(int_argument(env, a));
+      TRY(int_argument(env, sig->name, a));
     return unary_value(env, op, a, out, missing);
   }
   else if (n == 2) {
     if (sig) b = checked[1];
     else TRY(eval(env, row, at(args, 1), depth + 1, &b, missing));
     if (is(op, "round") || (a.kind == FEMU_VAL_ARRAY && (is(op, "maximum_n") || is(op, "minimum_n"))))
-      TRY(int_argument(env, b));
+      TRY(int_argument(env, sig->name, b));
     return binary_value(env, op, a, absent, b, out, missing);
   } else return UNSUPPORTED;
   return FEMU_SVC_OK;

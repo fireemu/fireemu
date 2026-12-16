@@ -202,6 +202,11 @@ static bool fs_pipeline_error_detail(femu_services_t *svc, femu_arena_t *arena, 
     (void)sbuf_put_json_str(&b, function);
     (void)sbuf_puts(&b, "},\"reason\":\"FUNCTION_WRONG_TYPE\"}]");
   }
+  static const char out_of_range[] = "(...) received a timestamp value that is out of range.";
+  if (!strict_refusal && message.len >= sizeof(out_of_range) - 1 &&
+      !memcmp(message.ptr + message.len - (sizeof(out_of_range) - 1), out_of_range, sizeof(out_of_range) - 1))
+    (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"domain\":"
+                        "\"firestore.googleapis.com\",\"reason\":\"INVALID_TIMESTAMP_OUT_OF_RANGE\"}]");
   if (overlap.len != 0U && !strict_refusal) {
     (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"domain\":\"firestore.googleapis.com\",\"metadata\":{\"field\":");
     (void)sbuf_put_json_str(&b, overlap);
@@ -1432,14 +1437,16 @@ static femu_svc_err_t fs_decode_operand(const femu_json_val_t *expr, femu_arena_
   return FEMU_SVC_OK;
 }
 
-/* The keys of every map(...) call of an operand, outer calls first. They are looked at after all else in the stage. */
+/* The keys of every map(...) call of an operand, outer calls first. They are looked at after all else in the stage,
+ * so fs_decode_operand has already bounded the depth and refused a variable that no function binds. */
 static femu_svc_err_t fs_check_map_keys(const femu_json_val_t *expr, femu_arena_t *arena, femu_slice_t *message) {
   const femu_json_val_t *fn = fs_value_payload(expr, "functionValue");
   const femu_json_val_t *name = fs_jget(fn, "name"), *args = fs_jget(fn, "args");
   size_t argc = args && args->kind == FEMU_JSON_ARRAY ? args->u.array_val.count : 0;
   bool map = name && name->kind == FEMU_JSON_STRING && fs_stage_is(name->u.str_val, "map");
   for (size_t i = 0; map && i < argc; i += 2)
-    if (fs_pipeline_expression_kind(&args->u.array_val.items[i])) {
+    if (fs_pipeline_expression_kind(&args->u.array_val.items[i]) ||
+        fs_value_payload(&args->u.array_val.items[i], "variableReferenceValue")) {
       *message = femu_slice_from_cstr("map keys must be constants/literals");
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
@@ -1653,6 +1660,7 @@ static femu_structured_query_t fs_source_query(const femu_json_val_t *stage) {
     q.collection_id = femu_slice_from_bytes(path.ptr + pos, path.len - pos);
     if (pos > 1) q.parent_doc = femu_slice_from_bytes(path.ptr + 1, pos - 2);
   } else if (fs_stage_is(name, "collection_group")) {
+    /* The ancestor is checked and then ignored, as production does: every collection of the id is read. */
     q.collection_id = fs_value_payload(args->u.array_val.items + 1, "stringValue")->u.str_val;
     q.all_descendants = true;
   } else {
@@ -1691,6 +1699,17 @@ static femu_svc_err_t fs_source_names(fs_pipeline_source_t *src, const femu_json
   return FEMU_SVC_OK;
 }
 
+/* Records every name in the transaction, or none of them. */
+static bool fs_source_record_reads(femu_tx_entry_t *tx, const femu_slice_t *names, size_t n) {
+  size_t before = tx->read_key_count;
+  for (size_t i = 0; i < n; ++i) {
+    if (!(i && fs_fail_allocation(15)) && tx_record_doc_read(tx, names[i])) continue;
+    while (tx->read_key_count > before) free(tx->read_keys[--tx->read_key_count]);
+    return false;
+  }
+  return true;
+}
+
 static femu_svc_err_t fs_source_documents(fs_pipeline_source_t *src, const femu_json_val_t *args, femu_fs_doc_t **docs, size_t *count) {
   svc_read_budget_t budget = {0};
   size_t n = args->u.array_val.count;
@@ -1707,8 +1726,7 @@ static femu_svc_err_t fs_source_documents(fs_pipeline_source_t *src, const femu_
     if (exists) ++*count;
   }
   /* A source that fails leaves the caller's transaction as it was. */
-  for (size_t i = 0; src->tx->entry && i < n; ++i)
-    if (!tx_record_doc_read(src->tx->entry, names[i])) return FEMU_SVC_ERR_OOM;
+  if (src->tx->entry && !fs_source_record_reads(src->tx->entry, names, n)) return FEMU_SVC_ERR_OOM;
   if (*count > 1) qsort(*docs, *count, sizeof(**docs), fs_source_name_cmp);
   return FEMU_SVC_OK;
 }

@@ -31462,6 +31462,7 @@ void test_google_json(void);
   X(test_fs_pipeline_sources) \
   X(test_fs_owner_only_named_database) \
   X(test_fs_pipeline_documents_reads) \
+  X(test_fs_stored_micros) \
   X(test_fs_enterprise_pipeline_transform) \
   X(test_fs_pipeline_argument_shapes) \
   X(test_fs_pipeline_growth) \

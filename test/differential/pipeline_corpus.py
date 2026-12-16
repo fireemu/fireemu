@@ -1083,6 +1083,9 @@ def pipeline_sources(profile):
         if name == "collection_group":
             for i, key in enumerate(["", "c/d", "__x__", "missing", "x" * 1501, ".", "..", "____", "x" * 1500]):
                 variants[f"id{i}"] = [ref(""), string_value(key)]
+            # the ancestor is checked and then ignored: production reads every collection of the id
+            for i, path in enumerate(("/p/a", "/p/b", "/p/none", "/c/a")):
+                variants[f"ancestor{i}"] = [ref(path), string_value("c")]
             variants["short"] = [ref("")]
             variants["bad id"] = [ref(""), ref("/c")]
         if name == "documents":
@@ -1350,8 +1353,25 @@ def expression_edges(profile):
             requests[f"edge map {label} {kind} distinct"] = pipeline(odd, stage("distinct", mapping({"x": call})))
             requests[f"edge map {label} {kind} group"] = pipeline(odd, stage("aggregate", mapping({"c": function("count")}), mapping({"x": call})))
             requests[f"edge map {label} {kind} catch"] = pipeline(odd, stage("select", mapping({"x": function("if_error", call, one)})))
+    # A key or a value that the function around the map binds.
+    bound = {"variableReferenceValue": "v"}
+    for label, body in {"key": function("map", bound, one), "value": function("map", text("k"), bound),
+                        "second key": function("map", text("k"), one, bound, two), "late literal": function("map", one, one, bound, two),
+                        "inner": function("map", text("k"), function("map", bound, one))}.items():
+        for name in ("array_transform", "array_filter"):
+            for of, values in (("text", array(text("a"), text("b"))), ("long", array(one)), ("none", array())):
+                probe(f"{name} map {label} {of}", function(name, values, text("v"), body))
+    unknown = function("no_such_function", one)
+    for label, fields in {"key then unknown": {"a": function("map", s, one), "b": unknown},
+                          "type then key": {"a": function("map", one, function("map", s, two))},
+                          "key then type": {"a": function("map", s, function("map", one, two))},
+                          "two": {"a": function("map", one, one), "b": function("map", s, one)},
+                          "second": {"a": function("map", text("k"), one), "b": function("map", s, one)},
+                          "third": {"a": one, "b": function("map", text("k"), one, text("j"), two), "c": function("map", text("k"), one, one, two)}}.items():
+        for name in ("select", "add_fields", "distinct"):
+            requests[f"edge map order {label} {name}"] = pipeline(odd, stage(name, mapping(fields)))
     items = array(integer(10), integer(20), integer(30))
-    for at in (-4, -3, -1, 0, 2, 3, 4):
+    for at in (-(2**63), -4, -3, -1, 0, 2, 3, 4, 2**63 - 1):
         for name in ("array_get", "offset"):
             probe(f"{name} {at}", function(name, items, integer(at)))
         for name in ("array_first_n", "array_last_n", "maximum_n", "minimum_n"):
@@ -1363,6 +1383,46 @@ def expression_edges(profile):
         for name in ("round", "trunc", "pow", "log"):
             for value in (integer(1250), integer(-1250), double(12.5), double(-12.5), two):
                 probe(f"{name} {at} {next(iter(value.values()))}", function(name, value, integer(at)))
+    # Places around the limits of the two kinds of numbers.
+    for at in (-400, -309, -308, -20, -19, -18, -17, -16, -15, -3, -2, -1, 1, 14, 15, 16, 300, 308, 309, 400):
+        for value in (integer(1250), integer(2**63 - 1), integer(-(2**63)), double(12.5), double(-1.005), double(1e300), double(5e-324),
+                      double("NaN"), double("Infinity"), double("-Infinity"), double(-0.0)):
+            for name in ("round", "trunc"):
+                probe(f"{name} {at} {next(iter(value.values()))}", function(name, value, integer(at)), (("rows", odd),))
+    # Every function of numbers, at the special values of both kinds.
+    numbers = {str(v): double(v) for v in ("NaN", "Infinity", "-Infinity", -0.0, 0.0, 5e-324, 1e300, 2.5, -2.5, 0.5, 710.5, -745.5)}
+    numbers.update({str(v): integer(v) for v in (2**63 - 1, -(2**63), 0, 2, -1, 7)})
+    on_row = (("rows", odd),)
+    for name in ("abs", "ceil", "floor", "round", "trunc", "sqrt", "exp", "ln", "log", "log10", "negate",
+                 "unix_seconds_to_timestamp", "unix_millis_to_timestamp", "unix_micros_to_timestamp"):
+        for label, value in numbers.items():
+            probe(f"{name} alone {label}", function(name, value), on_row)
+    for name in ("timestamp_add", "timestamp_subtract"):
+        for label, value in numbers.items():
+            for unit in ("microsecond", "day"):
+                probe(f"{name} amount {unit} {label}", function(name, instant, text(unit), value), on_row)
+    for name in ("add", "subtract", "multiply", "divide", "mod", "pow", "log"):
+        for left, right in itertools.product(numbers, repeat=2):
+            probe(f"{name} of {left} {right}", function(name, numbers[left], numbers[right]), on_row)
+    for name in ("sum", "maximum", "minimum"):
+        for left, right in itertools.product(numbers, repeat=2):
+            probe(f"{name} of {left} {right}", function(name, array(numbers[left], numbers[right])), on_row)
+    ends = {f"{sec}.{nanos}": {"timestampValue": time} for sec, nanos, time in (
+        ("first", 0, "0001-01-01T00:00:00Z"), ("last", 9, "9999-12-31T23:59:59.999999999Z"), ("before 1970", 5, "1969-12-31T23:59:59.500000001Z"),
+        ("1970", 0, "1970-01-01T00:00:00Z"), ("now", 1, "2026-12-17T01:02:03.000001Z"))}
+    for seconds in (-62135596801, -62135596800, 253402300799, 253402300800):
+        for name, scale in (("seconds", 1), ("millis", 1000), ("micros", 1000000)):
+            for off in (-1, 0, 1, scale - 1):
+                probe(f"unix {name} {seconds} {off}", function(f"unix_{name}_to_timestamp", integer(seconds * scale + off)), on_row)
+    for label, instant_at in ends.items():
+        for name in ("seconds", "millis", "micros"):
+            probe(f"to unix {name} {label}", function(f"timestamp_to_unix_{name}", instant_at), on_row)
+        for unit in ("microsecond", "millisecond", "second", "minute", "hour", "day"):
+            for count in (-(2**63), -1, 0, 1, 2**63 - 1):
+                for name in ("timestamp_add", "timestamp_subtract"):
+                    probe(f"{name} {label} {unit} {count}", function(name, instant_at, text(unit), integer(count)), on_row)
+            for other, second in ends.items():
+                probe(f"timestamp_diff {label} {other} {unit}", function("timestamp_diff", instant_at, second, text(unit)), on_row)
     for key in ("k", "z", "", "kk"):
         for label, container in [("one", mapping({"k": one})), ("two", mapping({"a": two, "k": one})), ("empty", mapping({}))]:
             for name in ("get_field", "map_get"):
@@ -1438,6 +1498,116 @@ def expression_edges(profile):
     return {**requests, **over_grpc(wire)}
 
 
+def typed(kind, value):
+    return {kind + "Value": value}
+
+
+# One value of every kind at the edges of what a document stores: (label, value).
+def edge_values():
+    array = lambda *items: typed("array", {"values": list(items)})
+    fields = lambda **items: typed("map", {"fields": items})
+    vector = lambda *items: fields(__type__=typed("string", "__vector__"), value=array(*items))
+    double = lambda item: typed("double", item)
+    times = ["1970-01-01T00:00:00Z", "0001-01-01T00:00:00Z", "9999-12-31T23:59:59.999999999Z", "2026-12-17T01:02:03.1Z",
+             "2026-12-17T01:02:03.123456789Z", "2026-12-17T10:02:03.5+09:00", "1969-12-31T23:59:59.000000999Z", "2026-12-17t01:02:03z",
+             "10000-01-01T00:00:00Z", "2026-12-17T01:02:60Z", "2026-12-31T23:59:60Z", "9999-12-31T23:59:60Z", "0000-01-01T00:00:60Z",
+             "2026-12-17T01:02:60.5Z", "2026-12-17T01:02:60+00:00", "2026-12-17t01:02:60Z", "2026-13-17T01:02:60Z", "2026-12-17T01:02:61Z"]
+    bytes_ = ["", "AP8=", "_-8", "YQ", "a*", "AA\r\nEC", "YQ=", "YWI==", "YWJjZ", "+-/_", "YQ==\n", "Y=Q", "Zm9v\nYmFy", "x" * 1100 + "\n"]
+    references = ["projects/demo-n/databases/(default)/documents/c/a", "projects/demo-n/databases/(default)", "projects/p/databases/d/documents/c/a",
+                  "c/a", "projects/demo-n/databases/(default)/documents/c", ""]
+    yield from ((f"double {v}", double(v)) for v in ("NaN", "Infinity", "-Infinity", -0.0, 5e-324, 1e300, 0.1, 1e21))
+    yield from ((f"integer {v}", typed("integer", str(v))) for v in (0, 2**53 + 1, 2**63 - 1, -(2**63)))
+    yield from ((f"time {v}", typed("timestamp", v)) for v in times)
+    yield from ((f"bytes {i}", typed("bytes", v)) for i, v in enumerate(bytes_))
+    yield from ((f"reference {v}", typed("reference", v)) for v in references)
+    yield from ((f"string {i}", typed("string", v)) for i, v in enumerate(("", "a\0b", "e\u0301", "\U0001f600", "\u2028")))
+    yield from ((f"point {v}", typed("geoPoint", v)) for v in (
+        {"latitude": 1.5, "longitude": -0.0}, {"latitude": 90}, {"latitude": 90.1, "longitude": 0}, {"longitude": 180.5}))
+    yield from [
+        ("null", typed("null", None)), ("true", typed("boolean", True)), ("empty array", array()), ("empty map", fields()),
+        ("array", array(typed("integer", "1"), typed("timestamp", times[4]))), ("nested array", array(array(typed("integer", "1")))),
+        ("map", fields(b=typed("integer", "1"), a=typed("timestamp", times[4]))), ("map of reference", fields(z=typed("reference", "c"), b=typed("reference", "d"))),
+        ("map in array", array(fields(a=array(typed("bytes", "+-"))))), ("vector", vector(double(1.0), double(2.5))),
+        ("vector of integers", vector(typed("integer", "1"))), ("vector of NaN", vector(double("NaN"))), ("empty vector", vector()),
+    ]
+    root = "projects/demo-n/databases/(default)/documents/"
+    # Only the shape of a stored reference counts: these may name what no document can be called.
+    yield from ((f"reference {label}", typed("reference", name)) for label, name in {
+        "dot id": root + "c/..", "reserved": root + "__x__/a", "line break": root + "c/a\nb", "line break in a collection": root + "c\nb", "bad project": "projects/BAD_P/databases/(default)/documents/c/a",
+        "bad database": "projects/p/databases/B D/documents/c/a", "no project": "projects//databases/d/documents/c/a", "no database": "projects/p/databases//documents/c/a", "wrong word": "projects/p/databases/d/document/c/a",
+        "slash first": "/" + root + "c/a", "slash last": root + "c/a/", "empty pair": root + "c/a//", "three": root + "c/a/b", "long id": root + "c/" + "x" * 1501, "102 levels": root + "/".join(["w"] * 204)}.items())
+    yield from ((f"more bytes {value!r}", typed("bytes", value)) for value in ("+_", "/-", "/_", "AA\r", "AA\n", "a*\n", "AAA", "A"))
+    broken, sound = typed("bytes", "AA\n"), typed("bytes", "AA")
+    yield from [("second item broken", array(sound, broken)), ("second key broken", fields(a=sound, b=broken)), ("two broken", array(fields(a=broken), broken))]
+    yield from ((f"more time {value}", typed("timestamp", value)) for value in ("2026-12-17 01:02:60Z", "2026-12-17T01:02:60z", "2026-12-17T01:0260ZZ", "2026-12-17T01:02:59Z"))
+
+
+def run_query(collection, **members):
+    return "POST", DOCS + ":runQuery", {"structuredQuery": {"from": [{"collectionId": collection}], "select": {"fields": [{"fieldPath": "__name__"}]}, **members}}
+
+
+def field_filter(path, op, value):
+    return {"fieldFilter": {"field": {"fieldPath": path}, "op": op, "value": value}}
+
+
+# Each value written by every REST route, read back, and used in filters and cursors.
+def stored_values(_profile):
+    cases = {}
+    root = DOCS.removeprefix("/v1/")
+    for at, (label, value) in enumerate(edge_values()):
+        write = lambda route, v: {"update": {"name": f"{root}/{route}/k{at:03}", "fields": {"v": v}}}
+        cases[f"{label} patch"] = "PATCH", f"{DOCS}/v/k{at:03}", {"fields": {"v": value}}
+        cases[f"{label} create"] = "POST", f"{DOCS}/create?documentId=k{at:03}", {"fields": {"v": typed("map", {"fields": {"x": value}})}}
+        cases[f"{label} batch"] = "POST", DOCS + ":batchWrite", {"writes": [write("batch", typed("array", {"values": [typed("map", {"fields": {"x": value}})]}))]}
+        cases[f"{label} commit"] = "POST", DOCS + ":commit", {"writes": [write("commit", value)]}
+        union = {"fieldPath": "u", "appendMissingElements": {"values": [value, value]}}
+        cases[f"{label} union"] = "POST", DOCS + ":commit", {"writes": [{"transform": {"document": f"{root}/commit/k{at:03}", "fieldTransforms": [union]}}]}
+        cases[f"{label} read"] = "GET", f"{DOCS}/commit/k{at:03}", None
+        for op in ("EQUAL", "LESS_THAN_OR_EQUAL"):
+            cases[f"{label} {op}"] = run_query("v", where=field_filter("v", op, value))
+        cases[f"{label} IN"] = run_query("v", where=field_filter("v", "IN", typed("array", {"values": [value, typed("integer", "77")]})))
+        for end in ("startAt", "endAt"):
+            cases[f"{label} {end}"] = run_query("v", orderBy=[{"field": {"fieldPath": "v"}}], **{end: {"values": [value]}})
+        cases[f"{label} second"] = run_query("v", orderBy=[{"field": {"fieldPath": "v"}}, {"field": {"fieldPath": "n"}}], startAt={"values": [typed("null", None), value]})
+        removal = {"fieldPath": "u", "removeAllFromArray": {"values": [value]}}
+        cases[f"{label} remove"] = "POST", DOCS + ":commit", {"writes": [{"transform": {"document": f"{root}/commit/k{at:03}", "fieldTransforms": [removal]}}]}
+    cases["order"] = run_query("v", orderBy=[{"field": {"fieldPath": "v"}}])
+    return cases
+
+
+# References used as document names: in filters on __name__ and in cursors that stand where __name__ is ordered.
+def name_references(_profile):
+    database = DOCS.removeprefix("/v1/").removesuffix("/documents")
+    names = {
+        "document": "/documents/c/a", "deep": "/documents/c/a/s/x", "absent": "/documents/z/q", "collection": "/documents/c", "deep collection": "/documents/c/a/s",
+        "root": "/documents", "root slash": "/documents/", "database": "", "trailing": "/documents/c/a/", "double": "/documents/c//a", "dot": "/documents/./a",
+        "dots": "/documents/c/..", "reserved": "/documents/__x__/a", "reserved id": "/documents/c/__x__", "line break": "/documents/c/a\nb",
+        "long collection": "/documents/" + "x" * 1400, "long id": "/documents/c/" + "x" * 1501, "no documents": "/other/c/a",
+    }
+    names = {label: database + name for label, name in names.items()}
+    names.update({"empty": "", "relative": "c/a", "slashes": "////", "other database": "projects/demo-n/databases/d2/documents/c/a",
+                  "other project": "projects/p2/databases/(default)/documents/c/a", "other collection": "projects/p2/databases/d/documents/c",
+                  "control": "projects/a\nb/databases/d/documents/c/a", "c1 control": "projects/a\u0085b/databases/d/documents/c/a", "nbsp": "projects/a\u00a0b/databases/d/documents/c/a",
+                  "160 bytes": "p" * 160, "161 bytes": "p" * 161, "project prefix": "projects/demo/databases/(default)/documents/c/a"})
+    cases = {}
+    for label, name in names.items():
+        value = typed("reference", name)
+        for op in ("EQUAL", "LESS_THAN", "GREATER_THAN_OR_EQUAL", "NOT_EQUAL", "IN", "NOT_IN"):
+            items = {"values": [typed("reference", database + "/documents/c/b"), value]}
+            cases[f"{label} {op}"] = run_query("c", where=field_filter("__name__", op, typed("array", items) if op.endswith("IN") else value))
+        for end in ("startAt", "endAt"):
+            cases[f"{label} {end}"] = run_query("c", orderBy=[{"field": {"fieldPath": "__name__"}}], **{end: {"values": [value], "before": True}})
+        for count in (1, 2, 3):
+            cases[f"{label} {count} values"] = run_query("c", orderBy=[{"field": {"fieldPath": "n"}}], startAt={"values": [value] * count})
+    key = typed("reference", database + "/documents/c/a")
+    cases["not a key"] = run_query("c", where=field_filter("__name__", "EQUAL", typed("string", "a")))
+    cases["array for a key"] = run_query("c", where=field_filter("__name__", "EQUAL", typed("array", {"values": [key]})))
+    cases["foreign key in an array"] = run_query("c", where=field_filter("__name__", "EQUAL", typed("array", {"values": [typed("reference", "c/a")]})))
+    cases["mixed list"] = run_query("c", where=field_filter("__name__", "IN", typed("array", {"values": [typed("string", "a"), typed("reference", "c/a")]})))
+    cases["string cursor"] = run_query("c", orderBy=[{"field": {"fieldPath": "__name__"}}], startAt={"values": [typed("string", "a")]})
+    return cases
+
+
 PROBES = [
     pipeline_review5,
     pipeline_sort,
@@ -1455,6 +1625,8 @@ PROBES = [
     pipeline_sources,
     pipeline_expressions,
     expression_edges,
+    stored_values,
+    name_references,
 ]
 
 
@@ -1668,7 +1840,7 @@ def collect(binary, reference):
                 for name, (method, path, data) in {**setup, **cases}.items():
                     request = data.hex() if method == "GRPC" else encode(data)
                     # Probes with their own document sets must retain requests also run against the common seeds.
-                    key = (probe if probe in (aggregate_recorded_shape, pipeline_sources, pipeline_expressions) else None, method, path, request)
+                    key = (probe if probe in (aggregate_recorded_shape, pipeline_sources, pipeline_expressions, expression_edges, stored_values, name_references) else None, method, path, request)
                     if name not in setup and key in seen:
                         dropped += 1
                         continue
@@ -1677,6 +1849,9 @@ def collect(binary, reference):
                     if name in setup and status != 200:
                         raise RuntimeError((group, name, status, body))
                     rows[profile, group, name] = (method, path, request, status, normalize(body))
+                # The next service may be given the same port.
+                if host in OPEN:
+                    OPEN.pop(host).close()
             print(
                 profile,
                 group,

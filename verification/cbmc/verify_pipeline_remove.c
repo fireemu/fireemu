@@ -5,6 +5,14 @@
 #undef memcpy
 #undef memmove
 #undef memset
+#include <string.h>
+/* CBMC 6.11 has no body for memchr on this platform; the C standard's. An arbitrary answer sends a plain path into the branch for escaped ones. */
+void *memchr(const void *bytes, int value, size_t count) {
+  const unsigned char *at = bytes;
+  for (size_t i = 0U; i < count; ++i)
+    if (at[i] == (unsigned char)value) return (void *)(at + i);
+  return NULL;
+}
 #include "../../native/base/femu_arena.c"
 #include "../../native/base/femu_utf8.c"
 #include "../../native/codec/generated/FemuPbWire.c"
@@ -39,6 +47,20 @@ static void *unexpected_allocation(femu_arena_t *arena, size_t bytes) {
 #undef femu_slice_eq
 #endif
 
+/* Called once per constant path, so the number of segments is known and no loop for a deep path is encoded. */
+static void check_remove(const char *path, bool name) {
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 128U)) return;
+  /* CBMC 6.11 loses entry pointers through the value union. Public comparisons exercise populated maps. */
+  femu_fs_doc_t doc = {.name = femu_slice_from_cstr("a"), .create_time.seconds = 7, .update_time.seconds = 8,
+                       .fields_map = {.kind = FEMU_VAL_MAP}};
+  assert(fs_pipeline_remove_field(&doc, femu_slice_from_cstr(path), &arena));
+  assert(doc.create_time.seconds == 7 && doc.update_time.seconds == 8);
+  assert(doc.name.len == (name ? 0U : 1U));
+  assert(doc.fields_map.u.map_val.count == 0U);
+  femu_arena_destroy(&arena);
+}
+
 void proof_pipeline_remove(bool nested, bool name, size_t depth, size_t stage, size_t sort) {
   femu_json_val_t literal = {.kind = FEMU_JSON_BOOL, .u.bool_val = nested};
   femu_json_val_t quoted = {.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr(name ? "true" : "false")};
@@ -67,19 +89,9 @@ void proof_pipeline_remove(bool nested, bool name, size_t depth, size_t stage, s
   assert(!before || !after);
   uint32_t target = femu_pipeline_remove_target(depth, name);
   assert(target == ((depth < 1U || depth > 31U) ? 0U : (name && depth == 1U) ? 2U : 1U));
-  femu_arena_t arena;
-  if (!femu_arena_init(&arena, 128U)) return;
-  /* CBMC 6.11 loses entry pointers through the value union. Public comparisons exercise populated maps. */
-  femu_fs_doc_t doc = {.name = femu_slice_from_cstr("a"), .create_time.seconds = 7, .update_time.seconds = 8,
-                       .fields_map = {.kind = FEMU_VAL_MAP}};
-  bool ok;
-  if (name) ok = fs_pipeline_remove_field(&doc, femu_slice_from_cstr("__name__"), &arena);
-  else ok = fs_pipeline_remove_field(&doc, femu_slice_from_cstr(nested ? "v.x" : "v"), &arena);
-  assert(doc.create_time.seconds == 7 && doc.update_time.seconds == 8);
-  assert(doc.name.len == (name ? 0U : 1U));
-  assert(ok);
-  assert(doc.fields_map.u.map_val.count == 0U);
-  femu_arena_destroy(&arena);
+  if (name) check_remove("__name__", true);
+  else if (nested) check_remove("v.x", false);
+  else check_remove("v", false);
 }
 
 #ifdef FEMU_PROVE_MISSING_CHILD
