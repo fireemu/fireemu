@@ -11,12 +11,13 @@ REFUSALS = ("Stage 'collection_group(", "Stage 'documents(", "Expected collectio
             "Expected collection_id ", "Expected paths[", "Document path name ", "Duplicate path ", "Collection id ",
             "The kind / collection group ", "The query kind ", "The 'score' function", "Invalid property path ", "The field reference '",
             "The request is invalid because the '", "Stage 'sort(", "Expected ordering[", "Order ", "Expected Order.direction ",
-            "Unsupported direction ", "The function '", "Stage 'aggregate(", "Stage 'distinct(", "Expected accumulators ", "Expected groups ",
+            "Unsupported direction ", "The function ", "Stage 'aggregate(", "Stage 'distinct(", "Expected accumulators ", "Expected groups ",
             "Expected limit ", "Expected fields to be ", "Field __type__ ", "Vector ",
             "Value type is not supported: ", "field name '", "The 'select(...)' stage requires",
             "Stage 'select':", "Stage 'add_fields':", "Stage 'distinct':", "Stage 'aggregate':", "Stage 'unnest':", "The nested field reference '",
             "The 'add_fields(...)' stage", "The 'distinct(...)' stage", "The 'aggregate(...)' stage", "The 'union(...)' stage",
-            "Index field `", "Invalid empty property path")
+            "Index field `", "Invalid empty property path", "The argument ", "map key", "map_set keys ", "Cannot join non-string types.",
+            "The 'element_alias' argument", "log(...) base", "timestamp_trunc(...) given an invalid timezone", "timestamp_extract(...) given an invalid timezone")
 
 
 def plain(name):

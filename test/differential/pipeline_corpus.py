@@ -7,6 +7,7 @@ Only time metadata varies. The default seed and request order reproduce random s
 """
 
 import argparse
+import itertools
 import csv
 import http.client
 import json
@@ -1090,6 +1091,142 @@ def pipeline_sources(profile):
     return cases
 
 
+ODD_FIELDS = {
+    "a`b": {"integerValue": "1"},
+    "a\\b": {"mapValue": {"fields": {"c`": {"integerValue": "2"}, "c": {"integerValue": "3"}}}},
+    "a.b": {"mapValue": {"fields": {"d": {"integerValue": "4"}}}},
+    "a": {"mapValue": {"fields": {"b": {"integerValue": "5"}, "`": {"integerValue": "6"}}}},
+    "s": string_value("x"),
+    "z": {"integerValue": "0"},
+    "u": {"nullValue": None},
+}
+
+
+def pipeline_expressions(profile):
+    """Operand types, null propagation, missing fields, and refusals before and during row evaluation."""
+    requests = {}
+
+    def run(key, *steps):
+        requests[key] = pipeline(*steps)
+
+    odd = stage("collection", {"referenceValue": "/odd"})
+    select = lambda fields: stage("select", mapping(fields))
+    constants = {
+        "s": string_value("x"),
+        "i": ONE,
+        "n": {"nullValue": None},
+        "a": {"arrayValue": {"values": [ONE]}},
+        "m": mapping({"k": ONE}),
+        "t": {"booleanValue": True},
+        "f": {"booleanValue": False},
+        "r": FIELD_N,
+    }
+    constants.update(x=field_ref("missing"), u=field_ref("u"), S=field_ref("s"))
+    sort = lambda value: stage("sort", mapping({"expression": value, "direction": string_value("ascending")}))
+    for name, valid in {"string_concat": "ss", "array_concat": "aa", "map_merge": "mm", "map_remove": "ms", "switch_on": "ti"}.items():
+        for kinds in dict.fromkeys([valid, "ii", "in", "ni", "ir", "ri", "fi", "sii", "fii", "tin", "ini", "min", "nmi",
+                                    valid[0] + "i", valid[0] + "n", valid[0] + "x", "x" + valid[1], "i" + valid[1]]):
+            call = function(name, *(constants[kind] for kind in kinds))
+            for label, source in [("rows", odd), ("none", empty)]:
+                run(f"{name} {kinds} {label}", source, select({"x": call}))
+    for name in "abs sqrt negate add subtract multiply divide mod".split():
+        unary = name in ARITIES[1].split()
+        for kinds in (["S", "u", "x", "m"] if unary else ["Si", "iS", "Su", "uS", "xS", "Sx", "in", "ns", "sn", "mi"]):
+            call = function(name, *(constants[kind] for kind in kinds))
+            run(f"sort {name} {kinds}", odd, sort(call))
+            run(f"catch {name} {kinds}", odd, sort(function("if_error", call, ONE)))
+    for names, kinds in [
+        ("array_length array_first array_last array_reverse map_keys map_values map_entries document_id collection_id parent not", "sinx"),
+        ("abs sqrt negate floor ceil exp ln log10 to_lower to_upper char_length byte_length string_reverse", "smnx"),
+        ("unix_micros_to_timestamp unix_millis_to_timestamp unix_seconds_to_timestamp timestamp_to_unix_micros timestamp_to_unix_millis timestamp_to_unix_seconds", "snx"),
+    ]:
+        for name, kind in itertools.product(names.split(), kinds):
+            call = function(name, constants[kind])
+            run(f"{name} {kind}", odd, select({"x": call}))
+            run(f"empty {name} {kind}", empty, select({"x": call}))
+    for name in "add subtract multiply divide mod pow round map_get array_get array_concat map_merge map_remove string_concat starts_with ends_with string_contains regex_match regex_find regex_find_all regex_contains like".split():
+        for kinds in ["si", "is", "ns", "sn", "xs", "mx"]:
+            call = function(name, *(constants[kind] for kind in kinds))
+            run(f"select {name} {kinds}", odd, select({"x": call}))
+        call = function(name, field_ref("s"), ONE)
+        run(f"where {name}", odd, stage("where", call))
+        run(f"distinct {name}", odd, stage("distinct", mapping({"x": call})))
+        run(f"aggregate {name}", odd, stage("aggregate", mapping({"x": function("sum", call)}), mapping({})))
+    # One representative per operand rule, including a valid unit or direction when checking a different position.
+    constants.update(d={"doubleValue": 0.5}, y={"bytesValue": "YQ=="}, v=VECTOR, h=string_value("day"),
+                     q=string_value("first"), T={"timestampValue": "1970-01-01T00:00:01Z"},
+                     g={"geoPointValue": {"latitude": 1.0, "longitude": 2.0}},
+                     R={"referenceValue": "projects/demo-n/databases/(default)/documents/c/a"})
+    for names, examples in [
+        ("namespace storage_size length reverse minimum maximum sum", "i n x"),
+        ("exists is_absent", "s i d t n y m a v"),
+        ("array_length", "y T g R v"),
+        ("to_upper to_lower", "y"),
+        ("and or xor nor", "ti fi it nt ni"),
+        ("array_contains array_contains_any array_contains_all equal_any not_equal_any", "si as an na ax xa"),
+        ("maximum_n minimum_n array_first_n array_last_n", "si as ns ad ax"),
+        ("array_slice", "sii asi ais ani"),
+        ("array_index_of_all", "si ai as ax"),
+        ("array_index_of", "siq aii aiS aiq"),
+        ("join", "sss ass ais asi ans"),
+        ("array_filter", "isi asi"),
+        ("array_transform", "aSii"),
+        ("map", "is ms Ss mS"),
+        ("map_set", "isi mii mni nsi msi"),
+        ("is_type", "ii iS"),
+        ("concat", "is si yi ai ns"),
+        ("get_field offset has_ancestor replace_document_id cmp", "si ni"),
+        ("reference_slice", "sii rii"),
+        ("string_repeat string_index_of trim ltrim rtrim split", "is si sn ys"),
+        ("string_replace_one string_replace_all substring", "iss sis ssi snn"),
+        ("timestamp_add timestamp_subtract", "ihi Tsi Ths Thn"),
+        ("timestamp_diff", "iTh Tih TTs"),
+        ("timestamp_trunc timestamp_extract", "ih Tsi Thi"),
+        ("log trunc round divide mod", "ii id di sn"),
+        ("dot_product cosine_distance euclidean_distance", "iv vi vn"),
+        ("vector_length", "i x"),
+        ("conditional", "isi nsi"),
+    ]:
+        for name, kinds in itertools.product(names.split(), examples.split()):
+            call = function(name, *(constants[kind] for kind in kinds))
+            run(f"types {name} {kinds}", odd, select({"x": call}))
+            if name in ("exists", "is_absent", "map", "map_set", "join", "is_type", "array_index_of", "timestamp_add", "array_contains_all"):
+                run(f"static {name} {kinds}", empty, select({"x": call}))
+    for name in ("exists", "is_absent"):
+        run(f"{name} embedded control", odd, select({"x": function(name, string_value("a\x00b\nc"))}))
+    # Syntax is checked in both branches. Evaluation only visits the selected branch.
+    for kind, inner in [("wrong", function("array_length", constants["s"])), ("unknown", function("string_concat", ONE, ONE))]:
+        for name, args in [
+            ("conditional", [constants["t"], ONE, inner]),
+            ("if_error", [inner, ONE]),
+            ("if_null", [ONE, inner]),
+            ("if_absent", [ONE, inner]),
+            ("coalesce", [ONE, inner]),
+            ("switch_on", [constants["f"], inner, ONE]),
+        ]:
+            for label, source in [("rows", odd), ("none", empty)]:
+                run(f"branch {name} {kind} {label}", source, select({"x": function(name, *args)}))
+    run("nested constant", empty, select({"x": function("map_merge", mapping({}), function("array", ONE))}))
+    run("nested sum", col, stage("aggregate", mapping({"x": function("sum", function("sum", FIELD_N))}), mapping({})))
+    table = Path(__file__).resolve().parents[2] / "verification/pict/pipeline_expression.tsv"
+    with table.open() as rows:
+        for row in csv.DictReader(rows, delimiter="\t"):
+            if row["Profile"] != profile:
+                continue
+            expr = function("array_concat", field_ref("s"), constants["n"])
+            op = row["Stage"]
+            step = {
+                "select": select({"x": expr}),
+                "where": stage("where", expr),
+                "sort": sort(expr),
+                "aggregate": stage("aggregate", mapping({"x": function("sum", expr)}), mapping({})),
+                "distinct": stage("distinct", mapping({"x": expr})),
+            }[op]
+            case = {f"pict {op} {row['Rows']}": pipeline(odd if row["Rows"] == "yes" else empty, step)}
+            requests.update(over_grpc(case) if row["Transport"] == "GRPC" else case)
+    return {**requests, **over_grpc({k: v for k, v in requests.items() if k.startswith(("sort ", "where ", "types exists v", "types is_absent v"))})}
+
+
 PROBES = [
     pipeline_review5,
     pipeline_sort,
@@ -1105,6 +1242,7 @@ PROBES = [
     pipeline_values,
     pipeline_branches,
     pipeline_sources,
+    pipeline_expressions,
 ]
 
 
@@ -1183,6 +1321,8 @@ def seeds(probe):
     if probe == pipeline_values:
         writes["seed merge/a"] = ("PATCH", DOCS + "/merge/a", {"fields": MERGED})
         writes["seed vectors/a"] = ("PATCH", DOCS + "/vectors/a", {"fields": {"e": VECTOR}})
+    if probe == pipeline_expressions:
+        writes = {"seed c/a n": writes["seed c/a n"], "seed odd/a": ("PATCH", DOCS + "/odd/a", {"fields": ODD_FIELDS})}
     return writes
 
 
@@ -1304,8 +1444,8 @@ def collect(binary, reference):
                 dropped = 0
                 for name, (method, path, data) in {**setup, **cases}.items():
                     request = data.hex() if method == "GRPC" else encode(data)
-                    # Collection c has the same inputs across probes except for the aggregate probe.
-                    key = (probe if probe in (aggregate_recorded_shape, pipeline_sources) else None, method, path, request)
+                    # Probes with their own document sets must retain requests also run against the common seeds.
+                    key = (probe if probe in (aggregate_recorded_shape, pipeline_sources, pipeline_expressions) else None, method, path, request)
                     if name not in setup and key in seen:
                         dropped += 1
                         continue
