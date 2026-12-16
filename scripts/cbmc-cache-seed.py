@@ -14,12 +14,24 @@ import subprocess
 import sys
 import uuid
 
-STAMP = re.compile(r"proof_[A-Za-z0-9_]+@[a-f0-9]{64}\.ok")
+STAMP = re.compile(r"(?:proof_[A-Za-z0-9_]+|main)@[a-f0-9]{64}\.ok")
 SUCCESS = re.compile(rb"\*\* 0 of [1-9][0-9]* failed(?: \([0-9]+ iterations?\))?\n")
+# tmc names the proof. HIT: the same tmc proved the same input earlier.
+TMC_SUCCESS = re.compile(rb"(?:PASS|HIT) ([A-Za-z0-9_]+) \(bounded, unwind=[0-9]+\)\n")
+OWNER = "owner"
+HELD = b"held\n"
 MANIFEST = "seed-manifest.json"
 ATTEMPT = "seed-attempt"
 RECORDED = "seed-recorded"
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def succeeded(name, data):
+    """Whether a stamp's text reports success, for the proof in the stamp's name when the text names one."""
+    if SUCCESS.fullmatch(data):
+        return True
+    match = TMC_SUCCESS.fullmatch(data)
+    return match is not None and match[1].decode() == name.split("@", 1)[0]
 
 
 def digest(data):
@@ -44,11 +56,10 @@ def hashlib_file(stream):
     return value.hexdigest()
 
 
-def fingerprint(cbmc, preprocessor, solver):
+def fingerprint(cbmc, preprocessor, solver, checker=""):
     tools = [cbmc, preprocessor]
     tools.extend(path for name in ("cc", "gcc", "clang", "sh") if (path := shutil.which(name)))
-    if solver:
-        tools.append(solver)
+    tools.extend(path for path in (solver, checker) if path)
     sdk = []
     if sys.platform == "darwin" and (xcrun := shutil.which("xcrun")):
         for flags in (["--show-sdk-path"], ["--show-sdk-version"], ["--find", "clang"]):
@@ -134,8 +145,40 @@ def state_lock(directory, *, shared=False):
         os.close(fd)
 
 
+def hold(descriptor):
+    """Lock the owner file open at this descriptor. The verifier's children inherit it, so the lock outlives a killed
+    verifier for as long as any of its proofs still runs."""
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.write(descriptor, HELD)
+
+
+def abandoned(directory, name):
+    """Whether every process of the verifier that made this run directory is gone, as after a crash."""
+    try:
+        run = os.open(name, DIRECTORY, dir_fd=directory)
+    except OSError:
+        return False
+    try:
+        fd = os.open(OWNER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=run)
+    except OSError:
+        return False
+    finally:
+        os.close(run)
+    try:
+        # Without the text the verifier may be between making the file and locking it.
+        if not stat.S_ISREG(os.fstat(fd).st_mode) or os.read(fd, len(HELD) + 1) != HELD:
+            return False
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def has_run(directory, except_run=None):
-    return any(name.startswith("run.") and name != except_run for name in os.listdir(directory))
+    return any(name.startswith("run.") and name != except_run and not abandoned(directory, name)
+               for name in os.listdir(directory))
 
 
 def last_manifest(directory):
@@ -166,7 +209,7 @@ def list_recorded(directory):
     names = []
     for name, expected in sorted(manifest["stamps"].items()):
         data = read_regular(directory, name, 1024) if STAMP.fullmatch(name) else None
-        if data is not None and SUCCESS.fullmatch(data) and digest(data) == expected:
+        if data is not None and succeeded(name, data) and digest(data) == expected:
             names.append(name + "\n")
     publish(directory, RECORDED, "".join(names).encode(), replace=True)
     return True
@@ -199,7 +242,7 @@ def record(directory, identity, attempt, own_run):
         for name in sorted(os.listdir(directory)):
             if STAMP.fullmatch(name):
                 data = read_regular(directory, name, 1024)
-                if data is not None and SUCCESS.fullmatch(data):
+                if data is not None and succeeded(name, data):
                     stamps[name] = digest(data)
         manifest = {"attempt": attempt, "environment": identity, "stamps": stamps}
         publish(directory, MANIFEST, json.dumps(manifest).encode(), replace=True)
@@ -224,7 +267,7 @@ def seed(source, destination, identity):
             skipped += 1
             continue
         proof = read_regular(source, name, 1024)
-        if proof is None or not SUCCESS.fullmatch(proof) or digest(proof) != expected:
+        if proof is None or not succeeded(name, proof) or digest(proof) != expected:
             skipped += 1
         else:
             verified[name] = proof
@@ -240,6 +283,9 @@ def main():
     action, *args = sys.argv[1:]
     if action == "fingerprint":
         print(fingerprint(*args))
+        return
+    if action == "hold":
+        hold(int(args[0]))
         return
     identity, *source = args
     with cache_dir(Path.cwd()) as destination:
