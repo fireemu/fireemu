@@ -719,11 +719,11 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_growth(void) {
   static const char none[] = ",{\"name\":\"limit\",\"args\":[{\"integerValue\":\"0\"}]}";
   static const struct { unsigned stages; const char *tail, *last; unsigned code; const char *text; } rows[] = {
     {10, "", "", 200, "\"42\""},
-    {22, "", "", 501, "a pipeline response over 64 MiB is unsupported locally"},
-    {30, "", "", 501, "a pipeline response over 64 MiB is unsupported locally"},
+    {22, "", "", 501, FEMU_PIPELINE_TOO_LARGE},
+    {30, "", "", 501, FEMU_PIPELINE_TOO_LARGE},
     {20, sort, none, 200, "executionTime"},
-    {22, sort, none, 500, "Internal error"},
-    {30, sort, none, 500, "Internal error"},
+    {22, sort, none, 501, FEMU_PIPELINE_TOO_LARGE},
+    {30, sort, none, 501, FEMU_PIPELINE_TOO_LARGE},
     {30, none, "", 200, "executionTime"}
   };
   for (size_t i = 0; i < sizeof(rows) / sizeof(*rows); ++i) {
@@ -736,6 +736,60 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_growth(void) {
     if (code != rows[i].code) fprintf(stderr, "row %zu: %u %.*s\n", i, code, body.len > 200 ? 200 : (int)body.len, body.ptr);
     CHECK(code == rows[i].code && fsc_has(body, rows[i].text));
   }
+  /* Every value and every stage alone stays small enough; only all of them together do not. */
+  char name[1401], deep[1500];
+  memset(name, 'k', 1400);
+  name[1400] = 0;
+  for (size_t i = 0; i < 1499; ++i) deep[i] = i % 2 ? '.' : 'a';
+  deep[1499] = 0;
+#define GROWTH_FIELD "{\"fieldReferenceValue\":\"x\"}"
+#define GROWTH_CALL(name, args) "{\"functionValue\":{\"name\":\"" name "\",\"args\":[" args "]}}"
+#define GROWTH_SELECT(name, value) ",{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"" name "\":" value "}}}]}"
+  static const char pair[] = GROWTH_SELECT("x", GROWTH_CALL("array", GROWTH_FIELD "," GROWTH_FIELD));
+  static const char joined[] = GROWTH_SELECT("x", GROWTH_CALL("array_concat", GROWTH_FIELD "," GROWTH_FIELD));
+  static const char text[] = GROWTH_SELECT("x", "{\"stringValue\":\"ab\"}");
+  static const char texts[] = GROWTH_SELECT("x", GROWTH_CALL("string_concat", GROWTH_FIELD "," GROWTH_FIELD));
+  static const char same[] = GROWTH_CALL("equal", GROWTH_FIELD "," GROWTH_FIELD);
+  char named[3200], wrap[1700], outer[1700];
+  (void)snprintf(named, sizeof(named), ",{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x.%s\":" GROWTH_FIELD ",\"x.b\":" GROWTH_FIELD "}}}]}", name);
+  (void)snprintf(outer, sizeof(outer), GROWTH_SELECT("%s", GROWTH_FIELD), deep);
+  (void)snprintf(wrap, sizeof(wrap), GROWTH_SELECT("%s", "{\"fieldReferenceValue\":\"a\"}"), deep);
+  static const char sort_a[] = ",{\"name\":\"sort\",\"args\":[{\"mapValue\":{\"fields\":{\"direction\":{\"stringValue\":\"ascending\"},\"expression\":{\"fieldReferenceValue\":\"a\"}}}}]}";
+  enum { NO_MORE = 0, COMPARE_OFTEN = 1 };
+  const struct { const char *first, *each; unsigned times; const char *last; int more; unsigned code; const char *text; } together[] = {
+    {"", pair, 10, "", COMPARE_OFTEN, 200, "{\"booleanValue\":true}"},
+    {"", pair, 21, "", COMPARE_OFTEN, 501, FEMU_PIPELINE_TOO_LARGE},
+    {pair, joined, 10, none, NO_MORE, 200, "executionTime"},
+    {pair, joined, 30, none, NO_MORE, 501, FEMU_PIPELINE_TOO_LARGE},
+    {text, texts, 10, none, NO_MORE, 200, "executionTime"},
+    {text, texts, 40, none, NO_MORE, 501, FEMU_PIPELINE_TOO_LARGE},
+    {"", named, 3, "", NO_MORE, 200, "kkkk"},
+    {"", named, 17, "", NO_MORE, 501, FEMU_PIPELINE_TOO_LARGE},
+    {outer, wrap, 300, none, NO_MORE, 200, "executionTime"},
+    {outer, wrap, 300, "", NO_MORE, 200, "\"integerValue\":\"42\""},
+    {outer, wrap, 4, sort_a, NO_MORE, 200, "\"integerValue\":\"42\""},
+    {outer, wrap, 300, sort_a, NO_MORE, 501, "comparing a value nested this deeply is unsupported locally"}
+  };
+  size_t capacity = 600000;
+  char *long_request = malloc(capacity);
+  CHECK(long_request);
+  for (size_t i = 0; i < sizeof(together) / sizeof(*together); ++i) {
+    size_t used = (size_t)snprintf(long_request, capacity, "%s%s", start, together[i].first);
+    for (unsigned j = 0; j < together[i].times; ++j) used += (size_t)snprintf(long_request + used, capacity - used, "%s", together[i].each);
+    if (together[i].more == COMPARE_OFTEN) {
+      used += (size_t)snprintf(long_request + used, capacity - used, ",{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"e\":{\"functionValue\":{\"name\":\"and\",\"args\":[");
+      for (unsigned j = 0; j < 200; ++j) used += (size_t)snprintf(long_request + used, capacity - used, "%s%s", j ? "," : "", same);
+      used += (size_t)snprintf(long_request + used, capacity - used, "]}}}}}]}");
+    }
+    used += (size_t)snprintf(long_request + used, capacity - used, "%s]}}}", together[i].last);
+    CHECK(used < capacity);
+    unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", long_request, &body);
+    if (code != together[i].code || !fsc_has(body, together[i].text))
+      fprintf(stderr, "together %zu: %u %.*s\n", i, code, body.len > 300 ? 300 : (int)body.len, body.ptr);
+    CHECK(code == together[i].code && fsc_has(body, together[i].text));
+    femu_arena_reset_state(&arena);
+  }
+  free(long_request);
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);

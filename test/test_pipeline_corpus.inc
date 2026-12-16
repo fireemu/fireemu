@@ -1,6 +1,60 @@
 #include "femu_firestore_admin.h"
 
 /* Follow the server's separate admin, bidirectional and unary dispatch paths. */
+typedef struct { uint64_t number; femu_slice_t raw, payload; } corpus_member_t;
+
+static bool corpus_varint(femu_slice_t *in, uint64_t *out) {
+  *out = 0;
+  for (unsigned shift = 0; shift < 64 && in->len; shift += 7) {
+    uint8_t byte = *in->ptr++;
+    --in->len;
+    *out |= (uint64_t)(byte & 127) << shift;
+    if (byte < 128) return true;
+  }
+  return false;
+}
+
+static bool corpus_member(femu_slice_t *in, corpus_member_t *out) {
+  const uint8_t *start = in->ptr;
+  uint64_t tag, size = 0;
+  CHECK(corpus_varint(in, &tag));
+  out->payload = (femu_slice_t){0};
+  if ((tag & 7) == 0) CHECK(corpus_varint(in, &(uint64_t){0}));
+  else if ((tag & 7) == 2) CHECK(corpus_varint(in, &size));
+  else size = (tag & 7) == 1 ? 8 : 4;
+  CHECK(size <= in->len);
+  if ((tag & 7) == 2) out->payload = femu_slice_from_bytes(in->ptr, (size_t)size);
+  in->ptr += size;
+  in->len -= (size_t)size;
+  out->number = tag >> 3;
+  out->raw = femu_slice_from_bytes(start, (size_t)(in->ptr - start));
+  return true;
+}
+
+/* The documents of ExecutePipelineResponse frames in hex, without their create and update times, as the recorder writes them. */
+static const char *corpus_documents(femu_arena_t *arena, femu_slice_t frames) {
+  char *text = femu_arena_alloc(arena, frames.len * 2 + 1);
+  size_t used = 0, documents = 0;
+  CHECK(text);
+  while (frames.len) {
+    CHECK(frames.len >= 5 && !frames.ptr[0]);
+    size_t size = (size_t)frames.ptr[1] << 24 | (size_t)frames.ptr[2] << 16 | (size_t)frames.ptr[3] << 8 | frames.ptr[4];
+    CHECK(size <= frames.len - 5);
+    femu_slice_t response = femu_slice_from_bytes(frames.ptr + 5, size);
+    frames = femu_slice_from_bytes(frames.ptr + 5 + size, frames.len - 5 - size);
+    corpus_member_t result, field;
+    while (response.len && corpus_member(&response, &result)) {
+      if (result.number != 2) continue;
+      if (documents++) text[used++] = ',';
+      while (result.payload.len && corpus_member(&result.payload, &field))
+        for (size_t i = 0; field.number != 3 && field.number != 4 && i < field.raw.len; ++i, used += 2)
+          snprintf(text + used, 3, "%02x", field.raw.ptr[i]);
+    }
+  }
+  text[used] = 0;
+  return text;
+}
+
 static bool corpus_grpc(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, const char *path,
                         femu_slice_t request, uint32_t *status, const char **message) {
   femu_slice_t owner = femu_slice_from_cstr("Bearer owner"), rpc = femu_slice_from_cstr(path);
@@ -17,6 +71,9 @@ static bool corpus_grpc(femu_services_t *svc, femu_arena_t *arena, femu_i128_t n
     CHECK(stream);
     handled = femu_services_listen_stream_step(svc, stream, owner, request, now, arena, status, message, &frames, &size);
     femu_services_listen_stream_destroy(stream);
+  } else if (!strcmp(path, "/google.firestore.v1.Firestore/ExecutePipeline")) {
+    handled = femu_services_dispatch_grpc_framed(svc, rpc, owner, request, now, arena, status, message, &frames, &size, &mutated);
+    if (handled && *status == 0) *message = corpus_documents(arena, femu_slice_from_bytes(frames, size));
   } else {
     handled = femu_fs_admin_grpc(svc, rpc, owner, request, now, arena, status, message, &frames, &size, &mutated);
     if (!handled) {

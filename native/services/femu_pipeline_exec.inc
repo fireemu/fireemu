@@ -39,23 +39,60 @@ static int fs_pipeline_sort_cmp(const void *a, const void *b) {
   return femu_pipeline_stable_order(0, false, x->ordinal, y->ordinal);
 }
 
-/* Values that stages derive can share subtrees, so a short request can describe an exponential answer.
- * Each node takes at least 16 bytes of JSON. */
-enum { FS_PIPELINE_MAX_RESPONSE_BYTES = 64 << 20, FS_PIPELINE_NODE_BYTES = 16 };
+/* Values that stages derive can share subtrees, so a short request can describe exponentially many nodes.
+ * One evaluation may use a fixed amount of memory and more for each document it reads, and so may its answer.
+ * A node takes at least 16 bytes of JSON or of memory. */
+#define FS_PIPELINE_BASE_MEMORY (UINT64_C(256) << 20)
+#define FS_PIPELINE_BASE_RESPONSE (UINT64_C(64) << 20)
+enum {
+  FS_PIPELINE_NODE_BYTES = 16,
+  FS_PIPELINE_DOCUMENT_BYTES = 1024, /* a row beside its fields */
+  FS_PIPELINE_MEMORY_RATIO = 64,
+  FS_PIPELINE_RESPONSE_RATIO = 8
+};
 
-static bool fs_pipeline_fits(const femu_value_t *value, uint64_t *left) {
-  uint64_t size = FS_PIPELINE_NODE_BYTES;
-  if (value->kind == FEMU_VAL_STRING || value->kind == FEMU_VAL_BYTES || value->kind == FEMU_VAL_REFERENCE) size += value->u.slice_val.len;
-  if (value->kind == FEMU_VAL_VECTOR) size += (uint64_t)value->u.vector_val.count * FS_PIPELINE_NODE_BYTES;
-  if (size > *left) return false;
-  *left -= size;
-  if (value->kind == FEMU_VAL_ARRAY)
-    for (size_t i = 0; i < value->u.array_val.count; ++i)
-      if (!fs_pipeline_fits(&value->u.array_val.items[i], left)) return false;
-  if (value->kind == FEMU_VAL_MAP)
-    for (size_t i = 0; i < value->u.map_val.count; ++i)
-      if (!fs_pipeline_fits(value->u.map_val.entries[i].value, left)) return false;
-  return true;
+typedef struct fs_size_frame {
+  struct fs_size_frame *parent, *child;
+  const femu_value_t *value;
+  size_t next;
+} fs_size_frame_t;
+
+static size_t fs_value_children(const femu_value_t *v) {
+  return v->kind == FEMU_VAL_ARRAY ? v->u.array_val.count : v->kind == FEMU_VAL_MAP ? v->u.map_val.count : 0;
+}
+
+/* Take the size of a value from what is left, without recursion: derived values nest without a limit. */
+static femu_svc_err_t fs_value_take(const femu_value_t *v, femu_arena_t *arena, fs_size_frame_t *root, uint64_t *left, bool *fits) {
+  fs_size_frame_t *frame = NULL;
+  uint64_t extra = 0;
+  *fits = false;
+  for (;;) {
+    uint64_t size = FS_PIPELINE_NODE_BYTES + extra;
+    if (v->kind == FEMU_VAL_STRING || v->kind == FEMU_VAL_BYTES || v->kind == FEMU_VAL_REFERENCE) size += v->u.slice_val.len;
+    if (v->kind == FEMU_VAL_VECTOR) size += (uint64_t)v->u.vector_val.count * FS_PIPELINE_NODE_BYTES;
+    if (size > *left) return FEMU_SVC_OK;
+    *left -= size;
+    if (fs_value_children(v)) {
+      fs_size_frame_t *inner = frame ? frame->child : root;
+      if (!inner) {
+        inner = femu_arena_calloc(arena, 1, sizeof(*inner));
+        if (!inner) return FEMU_SVC_ERR_OOM;
+        inner->parent = frame;
+        frame->child = inner;
+      }
+      inner->value = v;
+      inner->next = 0;
+      frame = inner;
+    }
+    while (frame && frame->next == fs_value_children(frame->value)) frame = frame->parent;
+    if (!frame) break;
+    size_t i = frame->next++;
+    bool map = frame->value->kind == FEMU_VAL_MAP;
+    extra = map ? frame->value->u.map_val.entries[i].key.len : 0;
+    v = map ? frame->value->u.map_val.entries[i].value : &frame->value->u.array_val.items[i];
+  }
+  *fits = true;
+  return FEMU_SVC_OK;
 }
 
 static bool fs_pipeline_encode_doc(const femu_fs_doc_t *doc, svc_buf_t *b) {
@@ -701,7 +738,7 @@ static const char *fs_pipeline_value_problem(const femu_json_val_t *value, bool 
 static const char *fs_pipeline_args_problem(const femu_json_val_t *stage, bool is_stage, bool where, femu_arena_t *arena, bool *oom, bool strict) {
   const femu_json_val_t *args = fs_pipeline_member(stage, "args", NULL);
   if (!args || args->kind != FEMU_JSON_ARRAY) return NULL;
-  /* These stages take a map of output names, where the tag's name is reserved whatever it holds. */
+  /* These stages take a map of output names; the stage check refuses the reserved ones. */
   const femu_json_val_t *name = fs_pipeline_member(stage, "name", NULL);
   /* The ordering map is a stage descriptor, not a Firestore literal. */
   if (is_stage && name && name->kind == FEMU_JSON_STRING && femu_slice_eq(name->u.str_val, femu_slice_from_cstr("sort")))
@@ -711,13 +748,6 @@ static const char *fs_pipeline_args_problem(const femu_json_val_t *stage, bool i
        fs_stage_is(name->u.str_val, "distinct") || fs_stage_is(name->u.str_val, "aggregate"));
   for (size_t i = 0U; i < args->u.array_val.count; ++i) {
     const femu_json_val_t *arg = &args->u.array_val.items[i];
-    const femu_json_val_t *fields = names ? fs_pipeline_member(fs_value_payload(arg, "mapValue"), "fields", NULL) : NULL;
-    if (fields && fields->kind == FEMU_JSON_OBJECT && femu_json_object_get(fields, femu_slice_from_cstr("__type__"))) {
-      const char *message = fs_fmt(arena, "Stage '%.*s': field name '__type__' is reserved.", (int)name->u.str_val.len,
-                                   (const char *)name->u.str_val.ptr);
-      if (!message) *oom = true;
-      return message;
-    }
     bool predicate = is_stage && name && name->kind == FEMU_JSON_STRING && femu_slice_eq(name->u.str_val, femu_slice_from_cstr("where"));
     const char *error = fs_pipeline_value_problem(arg, names, where, predicate, arena, oom, strict);
     if (error || *oom) return error;
@@ -1097,9 +1127,8 @@ static femu_svc_err_t fs_pipeline_order_rows(const femu_pipeline_env_t *env, fem
       femu_svc_err_t err = femu_pipeline_sort_value(env, &docs[i], orders[k].expression, &value);
       if (err != FEMU_SVC_OK) return err;
       /* Reference keys encode each path component separately, including across a union. */
-      femu_codec_err_t result = femu_pipeline_order_key(&value, arena, &items[i].keys[k]);
-      if (result != FEMU_CODEC_OK)
-        return result == FEMU_CODEC_ERR_OOM || result == FEMU_CODEC_ERR_KEY_TOO_LARGE ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT;
+      err = femu_pipeline_value_key(env, &value, &items[i].keys[k]);
+      if (err != FEMU_SVC_OK) return err;
     }
   }
   qsort(items, count, sizeof(*items), fs_pipeline_sort_cmp);
@@ -1442,10 +1471,30 @@ typedef struct {
   femu_i128_t now;
   femu_arena_t *arena;
   fs_pipeline_tx_t *tx;
+  uint64_t read; /* size of the documents read so far */
+  size_t ceiling; /* the arena's own limit while an evaluation has a lower one */
 } fs_pipeline_source_t;
 
-static femu_svc_err_t fs_pipeline_scan(void *context, femu_slice_t collection, femu_fs_doc_t **docs, size_t *count) {
-  fs_pipeline_source_t *src = context;
+static size_t fs_pipeline_raise(size_t limit, uint64_t more, size_t ceiling) {
+  return more > ceiling || limit > ceiling - (size_t)more ? ceiling : limit + (size_t)more;
+}
+
+/* Reading a document raises the memory limit by its copy and by what stages may derive from it. */
+static femu_svc_err_t fs_pipeline_count_documents(fs_pipeline_source_t *src, const femu_fs_doc_t *docs, size_t count, uint64_t *size) {
+  fs_size_frame_t root = {0};
+  *size = 0;
+  for (size_t i = 0; i < count; ++i) {
+    uint64_t left = UINT64_MAX;
+    bool fits;
+    femu_svc_err_t err = fs_value_take(&docs[i].fields_map, src->arena, &root, &left, &fits);
+    if (err != FEMU_SVC_OK) return err;
+    *size += UINT64_MAX - left + FS_PIPELINE_DOCUMENT_BYTES;
+  }
+  src->read += *size;
+  return FEMU_SVC_OK;
+}
+
+static femu_svc_err_t fs_pipeline_read(fs_pipeline_source_t *src, femu_slice_t collection, femu_fs_doc_t **docs, size_t *count) {
   femu_structured_query_t q = {.parent_doc = femu_slice_from_cstr(""), .collection_id = collection};
   femu_svc_err_t err = femu_fs_run_query_ex(src->svc, src->proj, src->db, &q, src->view, true,
       src->auth, src->admin, src->now, src->arena, docs, count, NULL);
@@ -1454,6 +1503,18 @@ static femu_svc_err_t fs_pipeline_scan(void *context, femu_slice_t collection, f
     return FEMU_SVC_ERR_OOM;
   if (*count > 1U) qsort(*docs, *count, sizeof(**docs), fs_pipeline_scan_cmp);
   return FEMU_SVC_OK;
+}
+
+static femu_svc_err_t fs_pipeline_scan(void *context, femu_slice_t collection, femu_fs_doc_t **docs, size_t *count) {
+  fs_pipeline_source_t *src = context;
+  size_t limit = src->arena->max_total_bytes, before = src->arena->total_used;
+  uint64_t size = 0;
+  src->arena->max_total_bytes = src->ceiling;
+  femu_svc_err_t err = fs_pipeline_read(src, collection, docs, count);
+  if (err == FEMU_SVC_OK) err = fs_pipeline_count_documents(src, *docs, *count, &size);
+  limit = fs_pipeline_raise(limit, src->arena->total_used - before, src->ceiling);
+  src->arena->max_total_bytes = fs_pipeline_raise(limit, size * FS_PIPELINE_MEMORY_RATIO, src->ceiling);
+  return err;
 }
 
 static bool fs_pipeline_internal(uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
@@ -1618,7 +1679,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, status, reason, ct, out);
   if (!fs_pipeline_empty_options(stage, 2U)) {
     const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(stage, "options", NULL), false);
-    if (!producer && bad) return fs_pipeline_option_refusal(svc, arena, bad, name, status, reason, ct, out);
+    if (bad) return fs_pipeline_option_refusal(svc, arena, bad, name, status, reason, ct, out);
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_UNIMPLEMENTED, arena, status, reason, ct, out);
   }
   const fs_pipeline_order_t *sort_cursor = NULL;
@@ -1669,7 +1730,8 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     femu_btree_fork_view(view ? view : svc->firestore_store, &producer->view);
     view = &producer->view;
   }
-  fs_pipeline_source_t source = {svc, proj, db, view, auth, admin, now, arena, tx};
+  fs_pipeline_source_t source = {.svc = svc, .proj = proj, .db = db, .view = view, .auth = auth, .admin = admin, .now = now,
+                                 .arena = arena, .tx = tx, .ceiling = arena->max_total_bytes};
   femu_svc_err_t err = fs_pipeline_scan(&source, collection, &docs, &count);
   if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);
   fs_pipeline_apply_window(before, &docs, &count);
@@ -1693,8 +1755,16 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       .scan = fs_pipeline_scan, .lookup = fs_pipeline_lookup, .assign = fs_pipeline_assign,
       .remove = fs_pipeline_remove_field, .sort = fs_pipeline_order_stage, .literal = fs_pipeline_literal
     };
+    bool failed_before = arena->allocation_failed;
+    arena->max_total_bytes = fs_pipeline_raise(arena->total_used, FS_PIPELINE_BASE_MEMORY + source.read * FS_PIPELINE_MEMORY_RATIO,
+                                               source.ceiling);
     if (extended) err = femu_pipeline_transform(&env, stages, &docs, &count);
     else if (plan.sort) err = fs_pipeline_order_rows(&env, docs, count, sort_cursor, width, projected ? selection : NULL);
+    arena->max_total_bytes = source.ceiling;
+    if (err == FEMU_SVC_ERR_OOM && arena->allocation_failed && !failed_before) {
+      arena->allocation_failed = false;
+      return fs_pipeline_error(svc, arena, femu_slice_from_cstr(FEMU_PIPELINE_TOO_LARGE), (femu_slice_t){0}, true, NULL, status, reason, ct, out);
+    }
     if (detail && err == FEMU_SVC_ERR_UNIMPLEMENTED)
       return fs_pipeline_error(svc, arena, femu_slice_from_cstr(detail), femu_slice_from_cstr(""), true, NULL, status, reason, ct, out);
     if (detail && err == FEMU_SVC_ERR_INVALID_ARGUMENT) {
@@ -1734,7 +1804,8 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     }
   }
   size_t batch_count = 0U;
-  uint64_t batch_bytes = 0U, left = FS_PIPELINE_MAX_RESPONSE_BYTES;
+  uint64_t batch_bytes = 0U, left = FS_PIPELINE_BASE_RESPONSE + source.read * FS_PIPELINE_RESPONSE_RATIO;
+  fs_size_frame_t size_root = {0};
   for (size_t i = 0U; i < count; i++) {
     femu_fs_doc_t encoded_doc = docs[i];
     femu_value_t fields = {.kind = FEMU_VAL_MAP};
@@ -1747,11 +1818,12 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       }
       fields = encoded_doc.fields_map;
     }
-    /* gRPC sends each document in its own message. */
-    if (producer) left = FS_PIPELINE_MAX_RESPONSE_BYTES;
-    if (!fs_pipeline_fits(&encoded_doc.fields_map, &left)) {
+    bool fits;
+    err = fs_value_take(&encoded_doc.fields_map, arena, &size_root, &left, &fits);
+    if (err != FEMU_SVC_OK) { sbuf_free(&b); return reply_svc_err_stream(svc, err, arena, status, reason, ct, out); }
+    if (!fits) {
       sbuf_free(&b);
-      return fs_pipeline_error(svc, arena, femu_slice_from_cstr("a pipeline response over 64 MiB is unsupported locally"), (femu_slice_t){0}, true, NULL,
+      return fs_pipeline_error(svc, arena, femu_slice_from_cstr(FEMU_PIPELINE_TOO_LARGE), (femu_slice_t){0}, true, NULL,
                                status, reason, ct, out);
     }
     if (producer) {

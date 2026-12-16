@@ -35,6 +35,10 @@ femu_svc_err_t femu_pipeline_wrong_number(const femu_pipeline_env_t *env, femu_s
 int femu_pipeline_name_cmp(femu_slice_t a, femu_slice_t b);
 femu_svc_err_t femu_pipeline_sort_value(const femu_pipeline_env_t *env, const femu_fs_doc_t *row,
                                         const femu_json_val_t *expr, femu_value_t *out);
+/* The refusal of a pipeline whose derived values need more memory than one evaluation may use. */
+#define FEMU_PIPELINE_TOO_LARGE "a pipeline that derives this much data is unsupported locally"
+/* The bytes that order a value. A value too large or too deep to compare is refused with its own text. */
+femu_svc_err_t femu_pipeline_value_key(const femu_pipeline_env_t *env, const femu_value_t *value, femu_slice_t *out);
 /* Set one entry by its key, which may hold any characters. */
 bool femu_pipeline_set_key(femu_value_t *map, femu_slice_t key, const femu_value_t *value, femu_arena_t *arena);
 femu_svc_err_t femu_pipeline_select_missing(femu_value_t *fields, femu_slice_t path, femu_arena_t *arena);

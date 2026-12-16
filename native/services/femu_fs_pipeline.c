@@ -119,10 +119,14 @@ static bool numeric(Value v) { return v.kind == FEMU_VAL_INT64 || v.kind == FEMU
 static double number(Value v) { return v.kind == FEMU_VAL_INT64 ? (double)v.u.int64_val : v.u.double_val; }
 
 /* Stages can nest a stored value deeper than a document may. */
-static Error key(const Env *env, const Value *v, femu_slice_t *out) {
+Error femu_pipeline_value_key(const Env *env, const Value *v, femu_slice_t *out) {
   femu_codec_err_t rc = femu_pipeline_order_key(v, env->arena, out);
-  return rc == FEMU_CODEC_OK ? FEMU_SVC_OK : rc == FEMU_CODEC_ERR_OOM || rc == FEMU_CODEC_ERR_KEY_TOO_LARGE ? OOM : INVALID;
+  if (rc == FEMU_CODEC_ERR_KEY_TOO_LARGE) return unobserved(env, FEMU_PIPELINE_TOO_LARGE);
+  if (rc == FEMU_CODEC_ERR_NESTING_DEPTH) return unobserved(env, "comparing a value nested this deeply is unsupported locally");
+  return rc == FEMU_CODEC_OK ? FEMU_SVC_OK : rc == FEMU_CODEC_ERR_OOM ? OOM : INVALID;
 }
+
+static Error key(const Env *env, const Value *v, femu_slice_t *out) { return femu_pipeline_value_key(env, v, out); }
 
 static Error compare(const Env *env, const Value *a, const Value *b, int *order) {
   femu_slice_t x, y;
@@ -1996,7 +2000,7 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
 static Error append_branch(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth) {
   const Json *source = at(stages, 0), *args = get(source, "args");
   femu_slice_t ref = str(at(args, 0), "referenceValue");
-  if (depth >= FEMU_PIPELINE_UNION_DEPTH || !is(str(source, "name"), "collection") || length(args) != 1 || get(source, "options"))
+  if (depth >= FEMU_PIPELINE_UNION_DEPTH || !is(str(source, "name"), "collection") || length(args) != 1)
     return UNSUPPORTED;
   if (ref.len < 2 || ref.ptr[0] != '/' || memchr(ref.ptr + 1, '/', ref.len - 1)) return INVALID;
   Row *other = NULL;

@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from firestore_create_collection_id import server
-from firestore_grpc_kindless_list import lf, vf
+from firestore_grpc_kindless_list import lf, take_varint, vf
 
 DOCS = "/v1/projects/demo-n/databases/(default)/documents"
 OUTPUT = Path("test/data/firestore/pipeline.tsv")
@@ -988,6 +988,58 @@ def pipeline_values(profile):
     return everywhere(requests)
 
 
+def pipeline_branches(profile):
+    """Branch sources, refusals left over from a branch, the reserved type tag, and deep values in comparisons."""
+    requests = {}
+
+    def run(key, *steps):
+        requests[key] = pipeline(*steps)
+
+    union = lambda *steps: stage("union", {"pipelineValue": {"stages": list(steps)}})
+    select = lambda fields: stage("select", mapping(fields))
+    limit = stage("limit", ONE)
+    run("empty options", empty, union(dict(PIPE, options={})))
+    run("null options", empty, union(dict(PIPE, options=None)))
+    run("unknown option", empty, union(dict(PIPE, options={"k": ONE})))
+    run("outer unknown option", dict(PIPE, options={"k": ONE}))
+    run("outer empty options", dict(PIPE, options={}))
+    empty_select, reserved, negative = select({}), select({"__x__": V}), stage("limit", {"integerValue": "-1"})
+    for outer_name, outer in [
+        ("add_fields", stage("add_fields", mapping({}))),
+        ("select", empty_select),
+        ("reserved", reserved),
+    ]:
+        for inner_name, inner in [("empty", [empty_select]), ("reserved", [reserved]), ("none", [])]:
+            for last_name, last in [("negative", [negative]), ("plain", [])]:
+                name = f"leftover {outer_name} {inner_name} {last_name}"
+                run(name, PIPE, outer, union(PIPE, *inner, *last))
+                run(name + " after", PIPE, union(PIPE, *inner, *last), outer)
+    bad_limit = stage("limit", string_value("x"))
+    tag = {"__type__": V}
+    run("type tag, limit", PIPE, select(tag), bad_limit)
+    for step in ["select", "add_fields", "distinct"]:
+        run(f"type tag {step}", PIPE, stage(step, mapping(tag)))
+        run(f"type tag {step}, limit", PIPE, stage(step, mapping(tag)), bad_limit)
+        run(f"type tag {step}, bad name", PIPE, stage(step, mapping({"a..b": V, **tag})))
+        run(f"type tag {step}, reserved", PIPE, stage(step, mapping({"__a__": V, **tag})))
+    run("type tag accumulator", PIPE, stage("aggregate", mapping({"__type__": COUNT}), mapping({})))
+    run("type tag group", PIPE, stage("aggregate", mapping({"n": COUNT}), mapping(tag)))
+    run("type tag group, bad name", PIPE, stage("aggregate", mapping({"n": COUNT}), mapping({"a..b": V, **tag})))
+    A = field_ref("a")
+    order = mapping({"expression": A, "direction": string_value("ascending")})
+    nest = lambda value: select({".".join("a" * 700): value})
+    for depth in [1, 2, 3]:
+        nested = [nest(V if i == 0 else A) for i in range(depth)]
+        for name, use in {
+            "sort": stage("sort", order),
+            "distinct": stage("distinct", mapping({"y": A})),
+            "equal": stage("where", function("equal", A, A)),
+            "remove": stage("remove_fields", A),
+        }.items():
+            run(f"nested {depth} {name}", PIPE, *nested, use, stage("limit", {"integerValue": "0"}))
+    return everywhere(requests)
+
+
 PROBES = [
     pipeline_review5,
     pipeline_sort,
@@ -1001,6 +1053,7 @@ PROBES = [
     sort_elsewhere,
     pipeline_names,
     pipeline_values,
+    pipeline_branches,
 ]
 
 
@@ -1062,7 +1115,7 @@ def seeds(probe):
     docs = [("c/a", "k", "1")]
     if probe != aggregate_recorded_shape:
         docs.extend([("c/a", "n", "2"), ("c/b", "n", "1")])
-    if probe in (pipeline_review5, review5_elsewhere, pipeline_names, pipeline_values):
+    if probe in (pipeline_review5, review5_elsewhere, pipeline_names, pipeline_values, pipeline_branches):
         docs.append(("pipe/a", "v", "42"))
     if probe == pipeline_refusals_2:
         docs.extend([("a?documentId=q", "n", "1"), ("a-b?documentId=q", "n", "1")])
@@ -1084,9 +1137,65 @@ def encode(x):
     return json.dumps(x, separators=(",", ":"))
 
 
+def members(data):
+    """The fields of a message as (number, its bytes with the tag, the payload of a length-delimited field)."""
+    at = 0
+    while at < len(data):
+        start = at
+        tag, at = take_varint(data, at)
+        payload = None
+        if tag & 7 == 2:
+            size, at = take_varint(data, at)
+            payload = data[at : at + size]
+            at += size
+        elif tag & 7 == 0:
+            _, at = take_varint(data, at)
+        else:
+            at += 8 if tag & 7 == 1 else 4
+        yield tag >> 3, data[start:at], payload
+
+
+def in_key_order(entries):
+    """Map entries ordered by key: protobuf gives their order no meaning, and the reference's changes per run."""
+    parts = [{number: payload for number, _, payload in members(entry)} for entry in entries]
+    return [lf(1, p.get(1, b"")) + lf(2, ordered_value(p.get(2, b""))) for p in sorted(parts, key=lambda p: p.get(1, b""))]
+
+
+def ordered_value(value):
+    """A Value whose maps are in key order."""
+    out = b""
+    for number, raw, payload in members(value):
+        if number == 6:
+            raw = lf(6, b"".join(lf(1, e) for e in in_key_order(e for _, _, e in members(payload))))
+        elif number == 9:
+            raw = lf(9, b"".join(lf(1, ordered_value(e)) for _, _, e in members(payload)))
+        out += raw
+    return out
+
+
+def ordered_document(document):
+    fields = list(members(document))
+    names = [raw for number, raw, _ in fields if number == 1]
+    return b"".join(names + [lf(2, e) for e in in_key_order(e for number, _, e in fields if number == 2)])
+
+
+def pipeline_documents(body):
+    """The documents of ExecutePipelineResponse frames in hex, without their create and update times."""
+    documents = []
+    while body:
+        compressed, size = struct.unpack(">BI", body[:5])
+        if compressed or len(body) < 5 + size:
+            raise ValueError(body[:64])
+        for number, _, document in members(body[5 : 5 + size]):
+            if number == 2:
+                documents.append(ordered_document(document).hex())
+        body = body[5 + size :]
+    return ",".join(documents)
+
+
 def send(host, method, path, data):
     if method == "GRPC":
-        raw = subprocess.check_output(
+        raw = subprocess.run(
             [
                 "curl",
                 "-sS",
@@ -1094,9 +1203,7 @@ def send(host, method, path, data):
                 "10",
                 "--http2-prior-knowledge",
                 "-D",
-                "-",
-                "-o",
-                os.devnull,
+                "/dev/stderr",
                 "-H",
                 "content-type: application/grpc",
                 "-H",
@@ -1108,13 +1215,18 @@ def send(host, method, path, data):
                 "http://" + host + path,
             ],
             input=struct.pack(">BI", 0, len(data)) + data,
+            capture_output=True,
+            check=True,
         )
         headers = {
             k.lower(): urllib.parse.unquote(v)
-            for k, sep, v in (line.partition(": ") for line in raw.decode().splitlines())
+            for k, sep, v in (line.partition(": ") for line in raw.stderr.decode().splitlines())
             if sep
         }
-        return int(headers["grpc-status"]), headers.get("grpc-message", "")
+        status = int(headers["grpc-status"])
+        if status == 0 and path.endswith("/ExecutePipeline"):
+            return status, pipeline_documents(raw.stdout)
+        return status, headers.get("grpc-message", "")
     conn = http.client.HTTPConnection(host, timeout=10)
     try:
         conn.request(

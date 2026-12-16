@@ -145,8 +145,8 @@ static inline bool femu_checked_vector_key_bytes(uint64_t dim_count, uint64_t ma
 void femu_encode_f64_number_key(double d, uint8_t out10[10]);
 void femu_encode_i64_number_key(int64_t i, uint8_t out10[10]);
 
-/* One maximal alias can wrap an entire stored value. Measurement bounds emission too. */
-enum { FEMU_PIPELINE_KEY_DEPTH = 750 + FEMU_MAX_NESTING_DEPTH };
+/* Each stage can wrap a value in 750 more levels. Measurement bounds emission too, and both recurse once per level. */
+enum { FEMU_PIPELINE_KEY_DEPTH = 4096 };
 /* Values that pipeline stages derive can share subtrees, so a short request can describe an exponential number of
  * nodes. A stored document has at most 1 MiB; a key over these bounds is refused before it is built. */
 enum { FEMU_VALUE_KEY_MAX_BYTES = 64 << 20, FEMU_VALUE_KEY_MAX_NODES = 1 << 23 };

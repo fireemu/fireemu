@@ -607,10 +607,21 @@ static bool fs_has_union(const femu_json_val_t *stages) {
   return false;
 }
 
+/* A branch's collection takes the same options as the outer pipeline's: none. */
+static bool fs_check_branch_source(fs_check_t *c, const femu_json_val_t *source) {
+  const femu_json_val_t *op = fs_jget(source, "name");
+  if (!op || op->kind != FEMU_JSON_STRING || !fs_stage_is(op->u.str_val, "collection") || fs_pipeline_empty_options(source, 2U))
+    return false;
+  const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(source, "options", NULL), false);
+  if (bad) return fs_pipeline_option_refusal(c->svc, c->arena, bad, op, c->status, c->reason, c->ct, c->out);
+  return fs_check_error(c, FEMU_SVC_ERR_UNIMPLEMENTED);
+}
+
 /* Reply with the first refusal of the stages after the source, or return false. */
 static bool fs_check_stages(fs_check_t *c, const femu_json_val_t *stages, unsigned depth) {
   size_t count = stages->u.array_val.count, left = FS_UNION_MAX_STAGES;
   const femu_json_val_t *steps = stages->u.array_val.items;
+  if (depth && fs_check_branch_source(c, &steps[0])) return true;
   if (!depth && fs_has_union(stages) && !fs_union_fits(stages, 0, &left))
     return fs_check_unsupported(c, "union nesting or plan size exceeds the local execution bound");
   for (size_t i = 1; i < count; ++i)
@@ -629,8 +640,9 @@ static bool fs_check_stages(fs_check_t *c, const femu_json_val_t *stages, unsign
     while (++at < count) if (fs_check_rest(c, &steps[at], &later)) break;
   }
   femu_slice_t message = later.name.len ? later.name : later.empty;
-  if (message.len && (!refused || c->negative || (!c->strict && *c->status == 501U)))
-    return fs_check_refuse(c, message, (femu_slice_t){0});
+  bool replaced = message.len && (!refused || c->negative || (!c->strict && *c->status == 501U));
+  if (replaced) c->negative = false; /* an outer pipeline sees only the refusal that is answered */
+  if (replaced) return fs_check_refuse(c, message, (femu_slice_t){0});
   return refused;
 }
 
