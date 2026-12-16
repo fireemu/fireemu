@@ -1511,7 +1511,7 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_sources(void) {
   for (size_t i = 0; i < 3; ++i) {
     snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"%s\"}]}]}}}", bad[i]);
     CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 400);
-    CHECK(!fsc_has(body, "/p/a/c"));
+    CHECK(!fsc_has(body, "/p/a/c") && fsc_has(body, "Invalid control character in pipeline input."));
   }
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);

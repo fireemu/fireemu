@@ -137,6 +137,8 @@ def generate(reference):
             message = error.get("message", "")
             if error.get("status") != "INVALID_ARGUMENT" or not message.startswith(REFUSALS):
                 continue
+            # The request's own database stands for the recorded one.
+            message = message.replace("projects/demo-fs-query-index/databases/entpipe1", "projects/~/databases/~")
             if stages and all(stage.get("options", {}) == {} for stage in stages):
                 rows.add((message, tuple(token for stage in stages for token in call(stage))))
     if not rows or not direct:

@@ -258,10 +258,10 @@ static bool fs_source_plan(fs_check_t *c, const femu_json_val_t *stages, unsigne
     return fs_check_unsupported(c, "union child input is not a supported collection");
   if (depth && fs_stage_is(name, "collection_group"))
     return fs_check_unsupported(c, "union collection group input is unobserved");
-  if (unions && (fs_stage_is(name, "documents") || search))
-    return fs_check_unsupported(c, "union parent input is not a supported collection");
   if (!depth && c->selector && (fs_stage_is(name, "database") || unions || search))
     return fs_check_unsupported(c, "pipeline consistency is unsupported for this input");
+  if (unions && (fs_stage_is(name, "documents") || search))
+    return fs_check_unsupported(c, "union parent input is not a supported collection");
   if (fs_stage_is(name, "collection_group")) {
     femu_slice_t id = fs_value_payload(fs_jget(stage, "args")->u.array_val.items + 1, "stringValue")->u.str_val;
     if (id.len > 1500) return fs_source_invalid(c, "The query kind is longer than 1500 bytes.");
