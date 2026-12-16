@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #if !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__aarch64__) && \
     !defined(__AARCH64EB__) && (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
@@ -123,6 +124,72 @@ static inline uint32_t femu_simd_first_json_special16(const uint8_t *p) {
     }
   }
   return 16U;
+#endif
+}
+
+/*
+ * Fast boolean predicates proved equivalent to `femu_simd_first_*16(p) != 16U`
+ * via pulse-superopt + PulseEquiv F* LRAT (solver-free replayable bundles in
+ * `verification/pulse-superopt/`).
+ */
+static inline uint32_t femu_simd_any_non_ascii16(const uint8_t *p) {
+#if !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && \
+    (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) && \
+    (defined(__aarch64__) || defined(__x86_64__))
+  uint64_t lo, hi;
+  memcpy(&lo, p, 8U);
+  memcpy(&hi, p + 8U, 8U);
+  return (((lo | hi) & 0x8080808080808080ULL) != 0ULL) ? 1U : 0U;
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  return _mm_movemask_epi8(v) != 0 ? 1U : 0U;
+#else
+  return femu_simd_first_non_ascii16(p) != 16U ? 1U : 0U;
+#endif
+}
+
+static inline uint32_t femu_simd_any_zero16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  return vmaxvq_u8(vceqzq_u8(v)) != 0U ? 1U : 0U;
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  return _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) != 0 ? 1U : 0U;
+#else
+  return femu_simd_first_zero16(p) != 16U ? 1U : 0U;
+#endif
+}
+
+static inline uint32_t femu_simd_any_zero_or_slash16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  uint8x16_t hits = vorrq_u8(vceqzq_u8(v), vceqq_u8(v, vdupq_n_u8(0x2FU)));
+  return vmaxvq_u8(hits) != 0U ? 1U : 0U;
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i hits = _mm_or_si128(_mm_cmpeq_epi8(v, _mm_setzero_si128()),
+                              _mm_cmpeq_epi8(v, _mm_set1_epi8(0x2F)));
+  return _mm_movemask_epi8(hits) != 0 ? 1U : 0U;
+#else
+  return femu_simd_first_zero_or_slash16(p) != 16U ? 1U : 0U;
+#endif
+}
+
+static inline uint32_t femu_simd_any_json_special16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  uint8x16_t ctrl = vcltq_u8(v, vdupq_n_u8(0x20U));
+  uint8x16_t quot = vceqq_u8(v, vdupq_n_u8(0x22U));
+  uint8x16_t bsls = vceqq_u8(v, vdupq_n_u8(0x5CU));
+  return vmaxvq_u8(vorrq_u8(ctrl, vorrq_u8(quot, bsls))) != 0U ? 1U : 0U;
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i ctrl = _mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8((char)0xE0)), _mm_setzero_si128());
+  __m128i quot = _mm_cmpeq_epi8(v, _mm_set1_epi8(0x22));
+  __m128i bsls = _mm_cmpeq_epi8(v, _mm_set1_epi8(0x5C));
+  return _mm_movemask_epi8(_mm_or_si128(ctrl, _mm_or_si128(quot, bsls))) != 0 ? 1U : 0U;
+#else
+  return femu_simd_first_json_special16(p) != 16U ? 1U : 0U;
 #endif
 }
 

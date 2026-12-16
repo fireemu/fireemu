@@ -281,9 +281,8 @@ static size_t encode_utf8_scalar(uint32_t cp, uint8_t out[4]) {
 static size_t scan_json_plain_run(const uint8_t *src, size_t len, size_t at) {
   size_t p = at;
   while (len - p >= 16U) {
-    uint32_t hit = femu_simd_first_json_special16(src + p);
-    if (hit < 16U) {
-      return p + (size_t)hit;
+    if (femu_simd_any_json_special16(src + p)) {
+      break;
     }
     p += 16U;
   }

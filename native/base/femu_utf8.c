@@ -10,9 +10,7 @@ bool femu_utf8_validate(_array const uint8_t *text, size_t size)
   {
 #ifndef C2PULSE
     while (size - at >= 16U) {
-      uint32_t hit = femu_simd_first_non_ascii16(text + at);
-      if (hit < 16U) {
-        at += (size_t)hit;
+      if (femu_simd_any_non_ascii16(text + at)) {
         break;
       }
       at += 16U;
@@ -42,10 +40,7 @@ static inline size_t femu_utf8_count_utf16_units(_array const uint8_t *text, siz
   {
 #ifndef C2PULSE
     while (size - at >= 16U) {
-      uint32_t hit = femu_simd_first_non_ascii16(text + at);
-      if (hit < 16U) {
-        at += (size_t)hit;
-        units += (size_t)hit;
+      if (femu_simd_any_non_ascii16(text + at)) {
         break;
       }
       at += 16U;
