@@ -198,10 +198,10 @@ static femu_codec_err_t measure_escaped_bytes_checked(femu_slice_t s, size_t *ou
   size_t extra_zeros = 0U;
   size_t at = 0U;
   while (s.len - at >= 16U) {
-    uint32_t hit = femu_simd_first_zero16(s.ptr + at);
-    if (hit == 16U) {
+    if (!femu_simd_any_zero16(s.ptr + at)) {
       at += 16U;
     } else {
+      uint32_t hit = femu_simd_first_zero16(s.ptr + at);
       extra_zeros += 1U;
       at += (size_t)hit + 1U;
     }
@@ -225,12 +225,12 @@ static size_t emit_escaped_bytes(uint8_t *dst, size_t cap, femu_slice_t s) {
   size_t written = 0U;
   size_t at = 0U;
   while (s.len - at >= 16U) {
-    uint32_t hit = femu_simd_first_zero16(s.ptr + at);
-    if (hit == 16U) {
+    if (!femu_simd_any_zero16(s.ptr + at)) {
       memcpy(dst + written, s.ptr + at, 16U);
       written += 16U;
       at += 16U;
     } else {
+      uint32_t hit = femu_simd_first_zero16(s.ptr + at);
       if (hit > 0U) {
         memcpy(dst + written, s.ptr + at, (size_t)hit);
         written += (size_t)hit;
@@ -268,10 +268,10 @@ static femu_codec_err_t measure_reference_segments_checked(femu_slice_t s, size_
   size_t extra = 0U;
   size_t at = 0U;
   while (s.len - at >= 16U) {
-    uint32_t hit = femu_simd_first_zero_or_slash16(s.ptr + at);
-    if (hit == 16U) {
+    if (!femu_simd_any_zero_or_slash16(s.ptr + at)) {
       at += 16U;
     } else {
+      uint32_t hit = femu_simd_first_zero_or_slash16(s.ptr + at);
       extra += 1U;
       at += (size_t)hit + 1U;
     }
@@ -295,12 +295,12 @@ static size_t emit_reference_segments(uint8_t *dst, size_t cap, femu_slice_t s) 
   size_t written = 0U;
   size_t at = 0U;
   while (s.len - at >= 16U) {
-    uint32_t hit = femu_simd_first_zero_or_slash16(s.ptr + at);
-    if (hit == 16U) {
+    if (!femu_simd_any_zero_or_slash16(s.ptr + at)) {
       memcpy(dst + written, s.ptr + at, 16U);
       written += 16U;
       at += 16U;
     } else {
+      uint32_t hit = femu_simd_first_zero_or_slash16(s.ptr + at);
       if (hit > 0U) {
         memcpy(dst + written, s.ptr + at, (size_t)hit);
         written += (size_t)hit;

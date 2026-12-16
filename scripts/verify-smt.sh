@@ -92,12 +92,17 @@ schedule_smt() {
 FEMU_SUMMARY_RE='^smt-summary:'
 # Use PulseEquiv (direct LLVM IR equivalence + F*-verified LRAT proofs) for SIMD scan kernels when installed
 # (12 checked proofs in ~4s cold / <0.3s cached vs ~55s for hand-written Z3 `verify_simd_equiv.smt2`).
-pequiv_root=${FEMU_PEQUIV_ROOT:-$HOME/work/pulse-equiv}
+pequiv_root=${FEMU_PEQUIV_ROOT:-${PULSE_EQUIV_ROOT:-$HOME/work/pulse-equiv}}
 if [ "${FEMU_NO_PEQUIV:-0}" != "1" ] && [ -f "$pequiv_root/tools/pequiv-suite.py" ] && [ -x "$pequiv_root/build/pair-checker" ] && [ -f "verification/pequiv.json" ]; then
   echo "[smt] Running PulseEquiv SIMD suite (verification/pequiv.json) ..."
   python3 "$pequiv_root/tools/pequiv-suite.py" verification/pequiv.json \
     --cache-dir build/pequiv-cache --report build/pequiv-report.json --markdown build/pequiv-summary.md
+elif [ "${FEMU_REQUIRE_PEQUIV:-0}" = "1" ]; then
+  echo "verify-smt: PulseEquiv is required here, and $pequiv_root has no build of it" >&2
+  exit 1
 else
+  # These proofs are older and cover the femu_simd_first_* scans only.
+  echo "[smt] No PulseEquiv: the femu_simd_any_* scans are not proved in this run" >&2
   schedule_smt "verification/smt/verify_simd_equiv.smt2" 5
 fi
 # 重い順に並べる（先に投入したジョブほど早く走り始める）。
