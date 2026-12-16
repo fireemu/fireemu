@@ -2802,6 +2802,10 @@ static FEMU_TEST_NOINLINE void test_firestore_refusals_stay_with_their_request(v
       free(json);
     }
 
+    CHECK(sf3_post(&c, "batchWrite", "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/qn/z\",\"fields\":{\"a\":{\"bytes_value\":\"YQ==\"},\"b\":{\"integerValue\":\"wrong\"}}}}]}", &body) == 400U);
+    if (!fsc_has(body, "fields[1]")) fprintf(stderr, "batch: %.*s\n", (int)body.len, (const char *)body.ptr);
+    CHECK(fsc_has(body, "fields[1]") && !fsc_has(body, "fields[0]"));
+
     /* A component that is no number is named in either spelling of the vector. */
     static const char *const spelled[] = {
       "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"double_value\":1},{\"stringValue\":\"x\"}]}}}}}",

@@ -26,12 +26,13 @@ static bool fill(femu_json_val_t *object, femu_json_member_t members[2], size_t 
   bool wanted = false;
   for (size_t i = 0U; i < 2U; i++) {
     uint8_t name = nondet_byte();
-    __CPROVER_assume(name < 4U);
+    __CPROVER_assume(name < 7U);
     bool null = nondet_byte() != 0U;
-    members[i].key = femu_slice_from_cstr(name == 0U ? json : name == 1U ? proto : name == 2U ? "nullValue" : "bogus");
+    static const char *const others[] = {"nullValue", "null_value", "bogus", "integerValue", "integer_value"};
+    members[i].key = femu_slice_from_cstr(name == 0U ? json : name == 1U ? proto : others[name - 2U]);
     members[i].value = null ? &null_value : payload;
     /* A null leaves a member of Value out; `nullValue` itself and a wrong name stay. */
-    if (i < count && (!null || name >= 2U)) {
+    if (i < count && (!null || (name >= 2U && name < 5U))) {
       set++;
       wanted = name < 2U;
     }

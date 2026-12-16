@@ -302,6 +302,27 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   CHECK(fsc_has(body, "\"dot_product\":{\"doubleValue\":9.0}") && fsc_has(body, "\"euclidean_distance\":{\"doubleValue\":4.0}") &&
         fsc_has(body, "\"cosine_distance\":{\"doubleValue\":0.4}"));
   /* Either spelling of a member and a null beside it are read at every depth. The keys of a map are user data. */
+  /* Every stage reads a field reference and an order in either spelling, beside a member left out with a null. */
+  static const char *const references[] = {"{\"fieldReferenceValue\":\"v\"}", "{\"field_reference_value\":\"v\"}",
+                                           "{\"fieldReferenceValue\":\"v\",\"booleanValue\":null}"};
+  for (size_t i = 0; i < sizeof(references) / sizeof(*references); ++i) {
+    for (int stage = 0; stage < 3; ++stage) {
+      const char *map = i == 1 ? "map_value" : "mapValue", *string = i == 1 ? "string_value" : "stringValue";
+      char order[320], select[256], body_text[1024];
+      snprintf(order, sizeof(order), "{\"name\":\"sort\",\"args\":[{\"%s\":{\"fields\":{\"expression\":%s,\"direction\":{\"%s\":\"ascending\"}}}}]}", map, references[i], string);
+      snprintf(select, sizeof(select), "{\"name\":\"%s\",\"args\":[{\"%s\":{\"fields\":{\"x\":%s}}}]}", stage == 2 ? "add_fields" : "select", map, references[i]);
+      snprintf(body_text, sizeof(body_text), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/near\"}]},%s%s%s]}}}",
+               stage == 1 ? order : select, stage > 1 ? "," : "", stage > 1 ? order : "");
+      uint16_t code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", body_text, &body);
+      if (code != 200U) fprintf(stderr, "reference %zu stage %d: %u %.*s\n", i, stage, code, (int)body.len, (const char *)body.ptr);
+      CHECK(code == 200U && fsc_has(body, stage == 1 ? "\"v\":" : "\"x\":"));
+    }
+  }
+  /* Only a stage reserves the tag's name among its outputs; a function of that name is judged as a function. */
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner",
+                "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/near\"}]},{\"name\":\"add_fields\",\"args\":[{\"mapValue\":{\"fields\":"
+                "{\"y\":{\"functionValue\":{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"q\"}}}}]}}}}}]}]}}}", &body) == 501U &&
+        !fsc_has(body, "is reserved"));
   static const struct { const char *value, *stored; } spelled[] = {
     {"{\"array_value\":{\"values\":[{\"integer_value\":\"1\",\"string_value\":null}]}}", "{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"}]}}"},
     {"{\"map_value\":{\"fields\":{\"string_value\":{\"mapValue\":{\"fields\":{\"z\":{\"boolean_value\":true}}}}}}}",

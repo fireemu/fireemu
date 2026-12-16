@@ -13464,14 +13464,11 @@ static const char *fs_batch_value_problem(const femu_json_val_t *value, size_t r
   const femu_json_member_t *member;
   if (fs_effective_value_keys(value, &member) == 1U) {
     const femu_json_val_t *payload = member->value;
-    /* BatchWrite rejects the bytes alias before the shared payload check. */
-    if (femu_slice_eq(member->key, femu_slice_from_cstr("bytes_value")))
-      return fs_json_unknown_value_problem(arena, &path, member->key, NULL);
-    if (femu_slice_eq(member->key, femu_slice_from_cstr("timestampValue")) && payload->kind == FEMU_JSON_STRING &&
+    if (fs_value_key_is(member->key, "timestampValue") && payload->kind == FEMU_JSON_STRING &&
         femu_fs_batch_zone_missing(payload->u.str_val.ptr, payload->u.str_val.len)) {
       return fs_value_zone_problem(arena, &path, NULL);
     }
-    if (femu_slice_eq(member->key, femu_slice_from_cstr("arrayValue")) && payload->kind == FEMU_JSON_OBJECT &&
+    if (fs_value_key_is(member->key, "arrayValue") && payload->kind == FEMU_JSON_OBJECT &&
         payload->u.object_val.count == 1U) {
       const femu_json_val_t *items = femu_json_object_get(payload, femu_slice_from_cstr("values"));
       if (items && items->kind == FEMU_JSON_STRING) {
