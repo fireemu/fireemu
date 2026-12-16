@@ -527,6 +527,24 @@ fn vector_map_from_json(
     }))
 }
 
+fn is_known_value_key(key: &str) -> bool {
+    matches!(
+        key,
+        "nullValue"
+            | "booleanValue"
+            | "integerValue"
+            | "doubleValue"
+            | "timestampValue"
+            | "stringValue"
+            | "bytesValue"
+            | "bytes_value"
+            | "referenceValue"
+            | "geoPointValue"
+            | "arrayValue"
+            | "mapValue"
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 fn value_from_json_at(
     v: &Value,
@@ -537,13 +555,33 @@ fn value_from_json_at(
     let Some(obj) = v.as_object() else {
         return err("a value must be an object with exactly one *Value key");
     };
-    if obj.len() != 1 {
-        return err("a value must have exactly one *Value key");
+    for key in obj.keys() {
+        if !is_known_value_key(key) {
+            return match path {
+                Some(path) => err(format!(
+                    "Invalid JSON payload received. Unknown name {} at '{}': Cannot find field.",
+                    Value::String(key.clone()),
+                    path.to_proto_path()
+                )),
+                None => err(format!("unknown value key {key:?}")),
+            };
+        }
     }
-    let (key, inner) = obj
-        .iter()
-        .next()
-        .map_or(("", &Value::Null), |(k, v)| (k.as_str(), v));
+    let mut selected: Option<(&str, &Value)> = None;
+    for (k, inner) in obj {
+        let key = k.as_str();
+        // ProtoJSON: null means unset/omitted for every field except google.protobuf.NullValue.
+        if inner.is_null() && key != "nullValue" {
+            continue;
+        }
+        if selected.is_some() {
+            return err("a value must have exactly one *Value key");
+        }
+        selected = Some((key, inner));
+    }
+    let Some((key, inner)) = selected else {
+        return Ok(pb::Value { value_type: None });
+    };
     let value_type = match key {
         "nullValue" => {
             let valid = match inner {
@@ -2455,5 +2493,163 @@ mod tests {
             &value.value_type,
             Some(pb::value::ValueType::MapValue(map)) if map.fields.contains_key("__type__")
         )
+    }
+
+    #[test]
+    fn value_from_json_treats_non_nullvalue_null_members_as_omitted() {
+        use pb::value::ValueType as V;
+
+        // PICT table (.coverage-ledger/firestore-value-null.tsv): 15 rows covering all 53 valid pairs
+        // and all 8 required seed cases.
+        let cases: &[(&str, &str, &str, bool)] = &[
+            ("one_non_null", "one", "none", true),
+            ("zero", "one", "none", false),
+            ("zero", "none", "with_null", true),
+            ("one_null_value", "one", "none", false),
+            ("one_null_value", "none", "none", false),
+            ("two", "none", "none", true),
+            ("one_non_null", "one", "with_null", true),
+            ("zero", "many", "none", false),
+            ("one_non_null", "none", "with_value", false),
+            ("two", "many", "with_null", false),
+            ("one_null_value", "many", "with_value", true),
+            ("two", "one", "with_value", true),
+            ("zero", "none", "with_value", true),
+            ("one_null_value", "none", "with_null", false),
+            ("one_non_null", "many", "none", true),
+        ];
+
+        for &(active_count, omitted_null_known, unknown_key, with_path) in cases {
+            let mut map = serde_json::Map::new();
+            match active_count {
+                "zero" => {}
+                "one_non_null" => {
+                    map.insert("integerValue".into(), json!("1"));
+                }
+                "one_null_value" => {
+                    map.insert("nullValue".into(), Value::Null);
+                }
+                "two" => {
+                    map.insert("integerValue".into(), json!("1"));
+                    map.insert("stringValue".into(), json!("x"));
+                }
+                other => panic!("unexpected active_count {other}"),
+            }
+            match omitted_null_known {
+                "none" => {}
+                "one" => {
+                    map.insert("booleanValue".into(), Value::Null);
+                }
+                "many" => {
+                    map.insert("booleanValue".into(), Value::Null);
+                    map.insert("doubleValue".into(), Value::Null);
+                }
+                other => panic!("unexpected omitted_null_known {other}"),
+            }
+            match unknown_key {
+                "none" => {}
+                "with_null" => {
+                    map.insert("fooValue".into(), Value::Null);
+                }
+                "with_value" => {
+                    map.insert("fooValue".into(), json!("bar"));
+                }
+                other => panic!("unexpected unknown_key {other}"),
+            }
+
+            let raw = Value::Object(map);
+            let doc = FieldPath::root("document");
+            let fields = doc.field("fields");
+            let field = fields.field("f");
+            let result = if with_path {
+                value_from_json_in(&raw, &field)
+            } else {
+                value_from_json(&raw)
+            };
+
+            if unknown_key != "none" {
+                let err = result.expect_err("unknown key must be rejected even when null");
+                if with_path {
+                    assert!(
+                        err.0.contains("Unknown name \"fooValue\""),
+                        "expected Unknown name diagnostic, got: {}",
+                        err.0
+                    );
+                } else {
+                    assert!(
+                        err.0.contains("unknown value key \"fooValue\""),
+                        "expected unknown value key diagnostic, got: {}",
+                        err.0
+                    );
+                }
+            } else if active_count == "two" {
+                let err = result.expect_err("two active keys must be rejected");
+                assert!(
+                    err.0.contains("exactly one *Value key"),
+                    "unexpected error: {}",
+                    err.0
+                );
+            } else if active_count == "zero" {
+                let parsed = result.expect("zero active keys produce an empty Value");
+                assert_eq!(parsed.value_type, None);
+            } else if active_count == "one_non_null" {
+                let parsed = result.expect("single active non-null key must succeed");
+                assert_eq!(parsed.value_type, Some(V::IntegerValue(1)));
+            } else if active_count == "one_null_value" {
+                let parsed = result.expect("nullValue: null must decode as NullValue(0)");
+                assert_eq!(parsed.value_type, Some(V::NullValue(0)));
+            }
+        }
+
+        // nullValue: null conflicts with another active key.
+        let conflict = value_from_json(&json!({"nullValue": null, "stringValue": "x"}))
+            .expect_err("nullValue + active key must conflict");
+        assert!(conflict.0.contains("exactly one *Value key"));
+
+        // Nested mapValue, arrayValue, and document fieldTransform increment.
+        let nested = value_from_json(&json!({
+            "mapValue": {
+                "fields": {
+                    "a": {"stringValue": "x", "integerValue": null},
+                    "b": {"arrayValue": {"values": [
+                        {"integerValue": "2", "stringValue": null},
+                        {"stringValue": null}
+                    ]}}
+                }
+            }
+        }))
+        .expect("nested null members should be omitted");
+        let Some(V::MapValue(map)) = nested.value_type else {
+            panic!("expected mapValue");
+        };
+        assert_eq!(
+            map.fields["a"].value_type,
+            Some(V::StringValue("x".into()))
+        );
+        let Some(V::ArrayValue(arr)) = &map.fields["b"].value_type else {
+            panic!("expected arrayValue");
+        };
+        assert_eq!(arr.values[0].value_type, Some(V::IntegerValue(2)));
+        assert_eq!(arr.values[1].value_type, None);
+
+        let write = write_from_json_for_test(&json!({
+            "transform": {
+                "document": "projects/demo/databases/(default)/documents/items/one",
+                "fieldTransforms": [{
+                    "fieldPath": "count",
+                    "increment": {"integerValue": "3", "stringValue": null}
+                }]
+            }
+        }))
+        .expect("transform value with omitted null member must parse");
+        assert!(matches!(
+            write.operation,
+            Some(pb::write::Operation::Transform(transform))
+                if matches!(
+                    &transform.field_transforms[0].transform_type,
+                    Some(pb::document_transform::field_transform::TransformType::Increment(v))
+                        if v.value_type == Some(V::IntegerValue(3))
+                )
+        ));
     }
 }

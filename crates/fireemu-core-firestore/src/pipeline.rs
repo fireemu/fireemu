@@ -448,6 +448,13 @@ fn check_options(
         };
         if !ok {
             return Err(option(match (name, key.as_str()) {
+                ("search", "query") => "must be an expression",
+                ("search", "offset" | "limit" | "retrieval_depth") => {
+                    "must be a non-negative integer"
+                }
+                ("search", "sort") => "must be an array",
+                ("search", "add_fields" | "select") => "must be a map",
+                ("search", "language_code" | "query_enhancement") => "must be a string",
                 ("find_nearest", "limit") => "must be a positive integer",
                 ("find_nearest", "distance_field") | ("unnest", "index_field") => {
                     "must be a field name"
@@ -619,5 +626,62 @@ mod tests {
             canonicalize(&[users(), sample]).unwrap_err(),
             PipelineError::Option { .. }
         ));
+    }
+
+    #[test]
+    fn search_known_option_value_errors_report_expected_type_or_range() {
+        let users = || stage("collection", vec![Arg::String("/users".into())]);
+        let query_expr = Arg::Function {
+            name: "document_matches".into(),
+            args: vec![Arg::String("coffee".into())],
+        };
+        let cases: &[(&str, Arg, &str)] = &[
+            ("query", Arg::Pipeline, "must be an expression"),
+            ("offset", Arg::Integer(-1), "must be a non-negative integer"),
+            ("limit", Arg::Integer(-1), "must be a non-negative integer"),
+            (
+                "retrieval_depth",
+                Arg::Integer(-1),
+                "must be a non-negative integer",
+            ),
+            (
+                "limit",
+                Arg::String("5".into()),
+                "must be a non-negative integer",
+            ),
+            ("sort", Arg::Integer(1), "must be an array"),
+            ("add_fields", Arg::Array(vec![]), "must be a map"),
+            ("select", Arg::String("a".into()), "must be a map"),
+            ("language_code", Arg::Integer(1), "must be a string"),
+            ("query_enhancement", Arg::Bool, "must be a string"),
+            ("unknown_option", Arg::Integer(1), "no such option"),
+        ];
+
+        for (key, bad_value, expected) in cases {
+            let mut search = stage("search", vec![]);
+            if *key != "query" {
+                search.options.push(("query".into(), query_expr.clone()));
+            }
+            search.options.push(((*key).into(), bad_value.clone()));
+            let err = canonicalize(&[users(), search]).expect_err("invalid option must fail");
+            assert_eq!(
+                err,
+                PipelineError::Option {
+                    stage: "search".into(),
+                    key: (*key).into(),
+                    expected,
+                }
+            );
+        }
+
+        // Non-negative boundary (0) is accepted for limit/offset/retrieval_depth.
+        let mut valid_search = stage("search", vec![]);
+        valid_search.options.push(("query".into(), query_expr));
+        valid_search.options.push(("limit".into(), Arg::Integer(0)));
+        valid_search.options.push(("offset".into(), Arg::Integer(0)));
+        valid_search
+            .options
+            .push(("retrieval_depth".into(), Arg::Integer(0)));
+        assert!(canonicalize(&[users(), valid_search]).is_ok());
     }
 }
