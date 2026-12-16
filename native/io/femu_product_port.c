@@ -105,6 +105,10 @@ static femu_conn_t *conn_of(const femu_server_t *srv, femu_conn_ref_t ref) {
 
 /* Before each frame, chunk or answer: a client that let more than the port's bound pile up unread is closed as too
  * slow (one message larger than the bound still goes out to a client that reads it). */
+size_t femu_product_port_ws_pending_limit(const femu_server_t *srv, const femu_conn_t *c) {
+  return c->product && c->product->mode == FEMU_PRODUCT_CONN_WEBSOCKET ? ops_max_pending(port_ops(srv, c)) : 0U;
+}
+
 static bool product_room(femu_server_t *srv, femu_conn_t *c) {
   if (!c->active) return false;
   if (c->wlen - c->wpos > ops_max_pending(port_ops(srv, c))) {
@@ -281,6 +285,10 @@ static void drain_owned_body(femu_server_t *srv, femu_conn_t *c) {
   if (next == body->len) femu_stream_owned_body_release(body, &srv->product_retained_initial_bytes[pc->port_index]);
 }
 
+void femu_product_port_resume_input(femu_server_t *srv, femu_conn_t *c) {
+  if (c->product->mode == FEMU_PRODUCT_CONN_HTTP1 && !c->product->in_handler && c->rlen > 0U) http1_drain(srv, c);
+}
+
 void femu_product_port_on_output_drained(femu_server_t *srv, femu_conn_t *c) {
   struct femu_product_conn *pc = c->product;
   if (pc->mode != FEMU_PRODUCT_CONN_STREAMING) return;
@@ -332,7 +340,7 @@ static femu_product_initial_result_t stream_begin_initial(
             (initial.len == 0U || product_room(srv, c));
   bool retain = false;
   if (ok && owned && initial.len != 0U) {
-    size_t queue_room = femu_server_conn_write_limit(c) - c->wlen;
+    size_t queue_limit = femu_server_conn_write_limit(c), queue_room = c->wlen < queue_limit ? queue_limit - c->wlen : 0U;
     size_t overhead = head.len + (chunked ? FEMU_STREAM_SIZE_LINE_CAP + 2U : 0U);
     retain = overhead > queue_room || initial.len > queue_room - overhead;
     if (retain) {
@@ -536,7 +544,7 @@ static bool ws_write_frame(femu_server_t *srv, femu_conn_t *c, uint8_t opcode, f
   if (!product_room(srv, c)) return false;
   uint8_t hdr[FEMU_WS_MAX_SERVER_HEADER];
   size_t hn = femu_ws_encode_header(hdr, sizeof(hdr), opcode, (uint64_t)payload.len);
-  return product_write(srv, c, hdr, hn) && (payload.len == 0U || product_write(srv, c, payload.ptr, payload.len));
+  return femu_server_queue_response(srv, c, femu_slice_from_bytes(hdr, hn), payload);
 }
 
 bool femu_product_ws_send(femu_server_t *srv, femu_conn_ref_t conn, uint8_t opcode, femu_slice_t payload) {
@@ -670,7 +678,7 @@ static void refuse_large_body(femu_server_t *srv, femu_conn_t *c, const femu_pro
 static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
   struct femu_product_conn *pc = c->product;
   const femu_product_ops_t *ops = port_ops(srv, c);
-  while (c->active && !c->close_after_write && pc->mode == FEMU_PRODUCT_CONN_HTTP1 && c->rlen > 0U) {
+  while (c->active && !c->close_after_write && !c->large_output && pc->mode == FEMU_PRODUCT_CONN_HTTP1 && c->rlen > 0U) {
     femu_http1_req_t req;
     bool database = ops == &femu_rtdb_product_ops;
     femu_wire_err_t we = femu_server_parse_http1(srv, c, database ? SIZE_MAX : ops_max_body(srv, ops), true, &req);
@@ -827,7 +835,8 @@ void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c) {
   uint8_t tmp[16384];
   size_t max_buf = (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET ? ops_ws_max(ops) : ops_max_body(srv, ops)) +
                    FEMU_HTTP1_MAX_HEADER_BYTES + 1024U;
-  for (size_t chunks = 0U; chunks < 8U && c->active && !c->close_after_write && !c->peer_eof; chunks++) {
+  /* The end of input is not read while requests wait behind a large answer: it would end the connection first. */
+  for (size_t chunks = 0U; chunks < 8U && c->active && !c->close_after_write && !c->peer_eof && !(c->large_output && c->rlen > 0U); chunks++) {
     ssize_t r = read(c->fd, tmp, sizeof(tmp));
     if (r < 0) {
       if (errno == EINTR) continue;

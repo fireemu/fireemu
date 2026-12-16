@@ -177,6 +177,10 @@ bool femu_product_port_on_accept(femu_server_t *srv, femu_conn_t *c, size_t port
 void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c);
 void femu_product_port_on_conn_close(femu_server_t *srv, femu_conn_t *c);
 void femu_product_port_on_output_drained(femu_server_t *srv, femu_conn_t *c);
+/* The output a WebSocket connection may have pending before its next frame; 0 for any other connection. */
+size_t femu_product_port_ws_pending_limit(const femu_server_t *srv, const femu_conn_t *c);
+/* A response over the queue limit is out: read the requests that waited behind it. */
+void femu_product_port_resume_input(femu_server_t *srv, femu_conn_t *c);
 void femu_product_port_tick(femu_server_t *srv);
 /* Replaces the monotonic millisecond clock the deadlines read (NULL restores it), so tests step time exactly. */
 void femu_product_port_set_clock(uint64_t (*now_ms)(void));
