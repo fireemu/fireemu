@@ -140,9 +140,6 @@ static inline uint32_t femu_simd_any_non_ascii16(const uint8_t *p) {
   memcpy(&lo, p, 8U);
   memcpy(&hi, p + 8U, 8U);
   return (((lo | hi) & 0x8080808080808080ULL) != 0ULL) ? 1U : 0U;
-#elif defined(FEMU_SIMD_BACKEND_SSE2)
-  __m128i v = _mm_loadu_si128((const __m128i *)p);
-  return _mm_movemask_epi8(v) != 0 ? 1U : 0U;
 #else
   return femu_simd_first_non_ascii16(p) != 16U ? 1U : 0U;
 #endif

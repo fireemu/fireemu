@@ -7,6 +7,9 @@
 #include "femu_json.h"
 #include "femu_slice.h"
 #include "femu_order_key.h"
+#ifndef CLOCK_UPTIME_RAW
+#define CLOCK_UPTIME_RAW CLOCK_MONOTONIC
+#endif
 static double now(void) { struct timespec t; clock_gettime(CLOCK_UPTIME_RAW, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
 static femu_arena_t arena;
 static void report(const char *name, int kind, const uint8_t *p, size_t n) {

@@ -242,7 +242,7 @@ On an 18-core macOS host, `FEMU_VERIFY_JOBS=3 make verify-tla` took 240.02 secon
 
 `make superopt BASE=<last release>` runs [pulse-superopt](https://pypi.org/project/pulse-superopt/) on the byte scans in `native/runtime/femu_simd_scan.h`. It needs `uv tool install pulse-superopt`, a built [PulseEquiv](https://github.com/t-k/pulse-equiv) (`PULSE_EQUIV_ROOT`, default `~/work/pulse-equiv`) and LLVM 22 (`FEMU_LLVM_BIN`).
 
-1. `make verify-smt` compiles the header as it is now and proves that the NEON, SSE2 and scalar forms of every scan are equal (`verification/pequiv.json`). Add a new scan there. The proof bundles that `pulse-opt` writes are not kept: each is tied to the hash of one build of the checker and covers the arm64 form only.
+1. `make verify-smt`, here with PulseEquiv required, compiles the header as it is now and proves that the NEON, SSE2 and scalar forms of every scan are equal (`verification/pequiv.json`). Add a new scan there. The proof bundles that `pulse-opt` writes are not kept: each is tied to the hash of one build of the checker and covers the arm64 form only.
 2. `scripts/superopt.sh search` looks for a better form of every scan and fails when it proves one.
 3. `scripts/superopt.sh bench` times the callers (JSON parsing, UTF-8 checks, order keys) against the base and fails when one is over 10% slower. A scan that wins alone can lose here: returning only whether there is a hit made ordinary JSON 50% slower, because every string ends in one.
 

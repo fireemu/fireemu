@@ -15,6 +15,8 @@ def main(old, new):
                 name, time = line.split()
                 times = best.setdefault(name, {})
                 times[program] = min(times.get(program, float("inf")), float(time))
+    if not best or any(len(times) != 2 or min(times.values()) <= 0 for times in best.values()):
+        sys.exit("compare-benches: the two programs did not time the same lines")
     slower = 0
     for name, times in best.items():
         ratio = times[new] / times[old]

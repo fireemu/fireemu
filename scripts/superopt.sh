@@ -18,8 +18,9 @@ need_tool() {
 
 search() {
   need_tool
-  found=0
+  found=0 scans=0
   for scan in $(sed -n 's/^static inline uint32_t \(femu_simd_[a-z0-9_]*\)(const uint8_t \*p) {$/\1/p' native/runtime/femu_simd_scan.h); do
+    scans=$((scans + 1))
     out=build/superopt/$scan log=build/superopt/$scan.log
     mkdir -p build/superopt
     pulse-opt suggest native/runtime/femu_simd_scan.h --fn "$scan" --objective pareto --force --out "$out" >"$log" 2>&1 ||
@@ -32,6 +33,7 @@ search() {
       grep VERIFIED "$log" || cat "$log"
     fi
   done
+  [ "$scans" -gt 0 ] || { echo "superopt: no scan found in the header" >&2; exit 1; }
   return "$found"
 }
 
@@ -40,11 +42,14 @@ build_bench() (
   cd "$1"
   make -j"${JOBS:-6}" build/femu_cli >build-bench.log 2>&1 || { tail -5 build-bench.log >&2; exit 1; }
   find build/obj -path '*/cli/*' -name '*.o' ! -name femu_cli.o >build/bench-objects.txt
+  [ -s build/bench-objects.txt ] || { echo "superopt: $1 built no objects" >&2; exit 1; }
   rm -f build/bench.a
-  xargs ar rcs build/bench.a <build/bench-objects.txt 2>/dev/null
+  xargs ar rcs build/bench.a <build/bench-objects.txt 2>build-bench-ar.log || { cat build-bench-ar.log >&2; exit 1; }
+  # The compiler and the flags of this tree's own objects.
+  recipe=$(make -n -B build/femu_cli | grep -m 1 -- ' -c ')
   # shellcheck disable=SC2046
-  ${CC:-/usr/bin/clang} -std=c11 -O3 -ffp-contract=off $(make -n -B build/femu_cli | tr ' ' '\n' | grep '^-I' | sort -u) \
-    "$2" build/bench.a -lz -o "$3"
+  ${recipe%% *} -std=c11 -O3 -ffp-contract=off $(printf '%s\n' "$recipe" | tr ' ' '\n' | grep '^-[ID]') \
+    "$2" build/bench.a -lz -lm -pthread -o "$3"
 )
 
 bench() {

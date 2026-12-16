@@ -206,10 +206,10 @@ static FEMU_TEST_NOINLINE void test_arena_lifecycle_and_checkpoints(void) {
 static FEMU_TEST_NOINLINE void test_simd_scans(void) {
   for (unsigned at = 0; at < 16U; ++at)
     for (unsigned byte = 0; byte < 256U; ++byte)
-      for (unsigned later = 0; later < 2U; ++later) {
-        uint8_t text[17];
+      for (unsigned later = 0; later < 3U; ++later) {
+        uint8_t text[16]; /* exactly the block, so that ASan sees a longer read */
         memset(text, 'a', sizeof(text));
-        if (later) text[15] = 0U;
+        if (later) text[15] = later == 1U ? 0U : 0x80U;
         text[at] = (uint8_t)byte;
         uint32_t zero = 16U, slash = 16U, special = 16U, high = 16U;
         for (uint32_t i = 16U; i-- > 0U;) {
@@ -225,7 +225,7 @@ static FEMU_TEST_NOINLINE void test_simd_scans(void) {
         CHECK(femu_simd_first_non_ascii16(text) == high && femu_simd_any_non_ascii16(text) == (high < 16U));
       }
   /* The units before and after a character at every place of two blocks. */
-  for (unsigned at = 0; at < 30U; ++at) {
+  for (unsigned at = 0; at <= 30U; ++at) {
     uint8_t text[34];
     memset(text, 'a', sizeof(text));
     memcpy(text + at, "\xf0\x9f\x98\x80", 4U);
@@ -234,6 +234,41 @@ static FEMU_TEST_NOINLINE void test_simd_scans(void) {
     text[at + 3U] = 'a';
     CHECK(!femu_utf8_validate(text, sizeof(text)) && !femu_utf8_utf16_units(text, sizeof(text), &units));
   }
+  /* A block cut inside a character. */
+  uint8_t cut[16];
+  memset(cut, 'a', sizeof(cut));
+  CHECK(femu_utf8_validate(cut, sizeof(cut)) && femu_utf8_validate(NULL, 0U));
+  cut[15] = 0xF0U;
+  CHECK(!femu_utf8_validate(cut, sizeof(cut)));
+}
+
+/* Every pair of NULs in a key of 40 bytes: each is written as 00 FF and nothing else changes. */
+static FEMU_TEST_NOINLINE void test_order_key_nul_pairs(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 65536U));
+  uint8_t text[40], want[80];
+  size_t frame = 0U;
+  for (size_t first = 0; first <= sizeof(text); ++first)
+    for (size_t second = first; second <= sizeof(text); ++second) {
+      for (size_t i = 0; i < sizeof(text); ++i) text[i] = (uint8_t)('A' + i);
+      if (first < sizeof(text)) text[first] = 0U;
+      if (second < sizeof(text)) text[second] = 0U;
+      size_t n = 0U;
+      for (size_t i = 0; i < sizeof(text); ++i) {
+        want[n++] = text[i];
+        if (!text[i]) want[n++] = 0xFFU;
+      }
+      femu_value_t value;
+      memset(&value, 0, sizeof(value));
+      value.kind = FEMU_VAL_BYTES;
+      value.u.slice_val = femu_slice_from_bytes(text, sizeof(text));
+      femu_slice_t key;
+      CHECK(femu_encode_order_key(&value, &arena, &key) == FEMU_CODEC_OK && key.len > n);
+      if (!frame) frame = key.len - n; /* the tag and the end */
+      CHECK(key.len - n == frame && memmem(key.ptr, key.len, want, n));
+      femu_arena_reset_state(&arena);
+    }
+  femu_arena_destroy(&arena);
 }
 
 static FEMU_TEST_NOINLINE void test_utf8_and_firestore_paths(void) {
@@ -31202,6 +31237,7 @@ void test_google_json(void);
   X(test_arena_lifecycle_and_checkpoints) \
   FEMU_TEST_SUITES_ARENA_ASAN(X) \
   X(test_simd_scans) \
+  X(test_order_key_nul_pairs) \
   X(test_utf8_and_firestore_paths) \
   X(test_proto_grpc_decode) \
   X(test_proto_groups_and_deep_utf8) \
