@@ -6,6 +6,7 @@
   X(test_large_responses_http1) \
   X(test_large_responses_http2) \
   X(test_large_responses_budget) \
+  X(test_large_responses_pipeline) \
   X(test_large_responses_database) \
   X(test_large_responses_event_stream)
 
@@ -256,6 +257,46 @@ static FEMU_TEST_NOINLINE void test_large_responses_budget(void) {
     size_t texts = kDocuments[i] * (size_t)LR_TEXT;
     CHECK(ended[i] && letters[i] >= texts && letters[i] - texts <= (i == 1 ? 0U : 100U));
   }
+  for (int turn = 0; turn < 100; ++turn) (void)femu_server_step(&srv, 0);
+  CHECK(srv.inflight_h2_data_bytes == 0U);
+  close(fd);
+  free(in.bytes);
+  femu_server_destroy(&srv);
+}
+
+/* ExecutePipeline over gRPC encodes a batch only when the client has room for it, so one batch is held at a time. */
+static FEMU_TEST_NOINLINE void test_large_responses_pipeline(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  lr_firestore(&srv, &profile);
+  srv.services.profile.firestore_enterprise = true;
+  lr_input_t in = {malloc(LR_ROOM), 0, false};
+  CHECK(in.bytes);
+  static const char kRequest[] = "\x0a\x1fprojects/p1/databases/(default)\x12\x18\x0a\x16\x0a\x14\x0a\x0a" "collection\x12\x06\x2a\x04/big";
+  uint8_t out[1024], message[128];
+  size_t length = sizeof(kRequest) - 1U, n = si_h2_preface(out);
+  femu_grpc_write_frame_header(message, 0U, (uint32_t)length);
+  memcpy(message + 5U, kRequest, length);
+  n += si_h2_call(out + n, 1U, "/google.firestore.v1.Firestore/ExecutePipeline", true, "application/grpc", "Bearer owner", false);
+  femu_h2_write_frame_header(out + n, (uint32_t)(length + 5U), FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, 1U);
+  memcpy(out + n + 9U, message, length + 5U);
+  n += 14U + length;
+  int fd = m7_connect_loopback(srv.bound_firestore_port);
+  m7_send_all(&srv, fd, (const char *)out, n);
+  size_t letters[3], bytes[3];
+  bool ended[3] = {false};
+  for (int turn = 0; turn < 300; ++turn) lr_read(&srv, fd, &in);
+  lr_frames(&in, letters, bytes, ended);
+  CHECK(!ended[0] && bytes[0] == 65535U && srv.inflight_h2_data_bytes > LR_TEXT && srv.inflight_h2_data_bytes < LR_TOTAL / 2);
+  femu_h2_write_frame_header(out, 6U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  memcpy(out + 9U, "\x00\x04\x7f\xff\xff\xff", 6U);
+  m7_send_all(&srv, fd, (const char *)out, 15U + lr_window(out + 15U, 0U, 0x7fff0000U - 65535U));
+  for (int turn = 0; turn < 200000 && !ended[0]; ++turn) {
+    lr_read(&srv, fd, &in);
+    CHECK(!in.ended && srv.inflight_h2_data_bytes < LR_TOTAL / 2);
+    if (turn % 200 == 199) lr_frames(&in, letters, bytes, ended);
+  }
+  CHECK(ended[0] && letters[0] == LR_TOTAL);
   for (int turn = 0; turn < 100; ++turn) (void)femu_server_step(&srv, 0);
   CHECK(srv.inflight_h2_data_bytes == 0U);
   close(fd);
