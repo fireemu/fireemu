@@ -181,11 +181,38 @@ static void lr_firestore(femu_server_t *srv, femu_profile_t *profile) {
   femu_arena_destroy(&arena);
 }
 
+/* Two answers of 10 MB that fit one by one: the second goes over the limit behind the first, and the third waits. */
+static void lr_piled_up(femu_server_t *srv) {
+  static const char *const kPaths[] = {FSC_DOCS "/big?pageSize=10", FSC_DOCS "/big?pageSize=10", FSC_DOCS "/big/none"};
+  enum { HALF = 10 * LR_TEXT };
+  lr_input_t in = {malloc(LR_ROOM), 0, false};
+  CHECK(in.bytes);
+  char request[1024];
+  size_t n = 0, at = 0, letters;
+  for (int i = 0; i < 3; ++i)
+    n += (size_t)snprintf(request + n, sizeof(request) - n, "GET %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\n\r\n", kPaths[i]);
+  int fd = m7_connect_loopback(srv->bound_firestore_port);
+  m7_send_all(srv, fd, request, n);
+  for (int turn = 0; turn < 500; ++turn) (void)femu_server_step(srv, 1);
+  const femu_conn_t *c = lr_conn(srv);
+  CHECK(c && c->large_output && c->rlen > 0U && c->wlen - c->wpos > femu_server_conn_write_limit(c));
+  for (int i = 0; i < 3; ++i) {
+    unsigned status = 0;
+    for (int turn = 0; turn < 200000 && !lr_answer(&in, &at, &status, &letters); ++turn) lr_read(srv, fd, &in);
+    CHECK(status == (i < 2 ? 200U : 404U) && (i < 2 ? letters >= HALF && letters - HALF <= 100U : letters == 0U));
+  }
+  CHECK(at == in.len && !in.ended);
+  close(fd);
+  for (int turn = 0; turn < 5000 && lr_conn(srv); ++turn) (void)femu_server_step(srv, 1);
+  free(in.bytes);
+}
+
 static FEMU_TEST_NOINLINE void test_large_responses_http1(void) {
   femu_server_t srv;
   femu_profile_t profile;
   lr_firestore(&srv, &profile);
   lr_rows(&srv, srv.bound_firestore_port, "firestore", FSC_DOCS "/big?pageSize=100", FSC_DOCS "/big/none", 404U);
+  lr_piled_up(&srv);
   femu_server_destroy(&srv);
 }
 
@@ -397,16 +424,17 @@ static size_t lr_letters(const lr_input_t *in) {
   return letters;
 }
 
-/* An event over the limit reaches an open event stream whole, and the events after it follow. */
+/* An event over the limit reaches an open event stream whole, and the events after it follow, also when the client has
+   read none of the large one yet. */
 static FEMU_TEST_NOINLINE void test_large_responses_event_stream(void) {
   enum { LR_PARTS = 18, LR_EVENT = (LR_TEXT + 16) * LR_PARTS + 2 };
   femu_server_t srv;
   femu_profile_t profile;
   rt5_daemon(&srv, &profile, FEMU_PROFILE_EMULATOR, false, false);
   uint16_t port = srv.bound_product_port[FEMU_PRODUCT_DATABASE];
-  lr_input_t in = {malloc(LR_ROOM), 0, false}, answer = {malloc(LR_ROOM), 0, false};
+  lr_input_t in = {malloc(LR_ROOM), 0, false}, answer = {malloc(LR_ROOM), 0, false}, late_in = {malloc(LR_ROOM), 0, false};
   char *body = malloc(LR_EVENT), head[256];
-  CHECK(in.bytes && answer.bytes && body);
+  CHECK(in.bytes && answer.bytes && late_in.bytes && body);
   size_t n = 0;
   for (unsigned i = 0; i < LR_PARTS; ++i) {
     n += (size_t)snprintf(body + n, LR_EVENT - n, "%c\"p%02u\":\"", i ? ',' : '{', i);
@@ -420,6 +448,9 @@ static FEMU_TEST_NOINLINE void test_large_responses_event_stream(void) {
   m7_send_all(&srv, stream, watch, sizeof(watch) - 1U);
   for (int turn = 0; turn < 5000 && !memmem(in.bytes, in.len, "\"data\":null", 11U); ++turn) lr_read(&srv, stream, &in);
   CHECK(memmem(in.bytes, in.len, "\"data\":null", 11U));
+  int late = m7_connect_loopback(port);
+  m7_send_all(&srv, late, watch, sizeof(watch) - 1U);
+  for (int turn = 0; turn < 5000 && !memmem(late_in.bytes, late_in.len, "\"data\":null", 11U); ++turn) lr_read(&srv, late, &late_in);
   int writer = m7_connect_loopback(port);
   m7_send_all(&srv, writer, head, (size_t)snprintf(head, sizeof(head),
       "PUT /copy.json?ns=demo-test&print=silent HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n", n));
@@ -434,10 +465,14 @@ static FEMU_TEST_NOINLINE void test_large_responses_event_stream(void) {
   size_t from = in.len;
   for (int turn = 0; turn < 5000 && !memmem(in.bytes + from, in.len - from, "\"path\":\"/s\",\"data\":7}", 21U); ++turn) lr_read(&srv, stream, &in);
   CHECK(memmem(in.bytes + from, in.len - from, "\"path\":\"/s\",\"data\":7}", 21U));
+  for (int turn = 0; turn < 200000 && !late_in.ended && !memmem(late_in.bytes + (late_in.len > 100U ? late_in.len - 100U : 0U), late_in.len > 100U ? 100U : late_in.len, "\"path\":\"/s\",\"data\":7}", 21U); ++turn) lr_read(&srv, late, &late_in);
+  CHECK(!late_in.ended && lr_letters(&late_in) == (size_t)LR_PARTS * LR_TEXT);
+  close(late);
   close(writer);
   close(stream);
   free(body);
   free(answer.bytes);
+  free(late_in.bytes);
   free(in.bytes);
   femu_server_destroy(&srv);
 }
