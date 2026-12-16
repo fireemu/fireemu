@@ -77,6 +77,10 @@ fi
 
 femu_verify_init cbmc build/cbmc-cache "$@"
 cache_helper=scripts/cbmc-cache-seed.py
+# Every proof started below inherits descriptor 9. A run directory counts as another active verifier until all the
+# processes that hold it are gone.
+exec 9>"$FEMU_SCRATCH/owner"
+python3 "$cache_helper" hold 9 || echo "[cbmc] could not lock the run directory" >&2
 cbmc_run=${FEMU_SCRATCH##*/}
 CBMC_ATTEMPT=""
 CBMC_STATE=1
@@ -182,7 +186,7 @@ esac
 
 CBMC_VER=$("$cbmc_bin" --version 2>/dev/null | tr '\n' ' ')
 cbmc_environment() {
-  python3 "$cache_helper" fingerprint "$cbmc_bin" "$cc_pre" "$ext_solver_bin"
+  python3 "$cache_helper" fingerprint "$cbmc_bin" "$cc_pre" "$ext_solver_bin" "$tmc_bin"
 }
 if [ -z "$CBMC_ATTEMPT" ] || ! CBMC_ENV_ID=$(cbmc_environment); then
   echo "[cbmc] tool identity unavailable; running proofs without reusable success markers" >&2
