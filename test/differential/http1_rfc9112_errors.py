@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -38,6 +39,45 @@ POLICY = {
 }
 # A well-formed Host the policy does not admit keeps the Host guard's 403, answered as the reference answers it.
 DISALLOWED = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+
+
+EXTRA = set(POLICY) | {"disallowed", "absolute", "forbidden", "pri", "short", "chunk_eof", "chunk", "trailer", "pipeline", "upgrade"}
+
+
+def probe(port, name, case):
+    end = b"Connection: close\r\n\r\n"
+    get = b"GET / HTTP/1.1\r\nHost: localhost\r\n"
+    post = b"POST / HTTP/1.1\r\nHost: localhost\r\n"
+    chunked = post + b"Transfer-Encoding: chunked\r\n" + end
+    requests = {key: value + end for key, value in POLICY.items()}
+    requests["coding"] += b"0\r\n\r\n"
+    requests.update(disallowed=DISALLOWED,
+                    absolute=f"GET http://127.0.0.1:{port}/ HTTP/1.1\r\nHost: example.com\r\n".encode() + end,
+                    forbidden=b"GET http://example.com/ HTTP/1.1\r\nHost: localhost\r\n" + end,
+                    pri=b"PRI" + get[3:] + end, short=post + b"Content-Length: 10\r\n" + end + b"hi",
+                    chunk_eof=chunked + b"4\r\nhi", chunk=chunked + b"Z\r\n",
+                    trailer=chunked + b"0\r\nBad Header: x\r\n\r\n",
+                    pipeline=get + b"Connection: Upgrade\r\nUpgrade: foo\r\n\r\n" + DISALLOWED)
+    path = b"/.ws?ns=demo-http&v=5" if name == "database" else b"/"
+    requests["upgrade"] = (b"GET " + path + b" HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n"
+                           b"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                           b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x89\x81abcdX")
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+        sock.sendall(requests[case])
+        if case in ("short", "chunk_eof"):
+            sock.shutdown(socket.SHUT_WR)
+        raw = b""
+        try:
+            while data := sock.recv(65536):
+                raw += data
+                if case == "upgrade" and b"\r\n\r\n" in raw and (not raw.startswith(b"HTTP/1.1 101") or b"\x8a\x019" in raw):
+                    break
+        except (TimeoutError, ConnectionResetError):
+            pass
+    statuses = [int(x) for x in re.findall(rb"HTTP/1\.[01] (\d{3})", raw)]
+    if 101 in statuses:
+        statuses.append("pong" if b"\x8a\x019" in raw else "no pong")
+    return statuses[:1] if case == "upgrade" and 101 not in statuses else statuses
 
 
 def request(port, section):
@@ -97,7 +137,7 @@ def observe(binary, reference, profile, rows, root):
             ports = {key: local_port(state["environment"][name], "http://" if key == "eventarc" else "")
                      for key, name in HOSTS.items()}
             ports.update(ui=ui, control=local_port(urlsplit(state["controlUrl"]).netloc))
-            answers = {(p, s): exchange(ports[p], request(p, s)) for p, s in rows}
+            answers = {(p, s): probe(ports[p], p, s) if s in EXTRA else exchange(ports[p], request(p, s)) for p, s in rows}
             for name, prefix in POLICY.items():
                 raw = prefix + b"Connection: close\r\n\r\n" + (b"0\r\n\r\n" if name == "coding" else b"")
                 answers[name] = exchange(ports["storage"], raw)
@@ -130,6 +170,46 @@ def summary(answer):
     return status, content_type, len(body), body_digest(body), closed
 
 
+def check_probe(port, case, left, right):
+    # Root endpoints return service-specific replies. Compare routing separately from protocol errors.
+    root = dict(auth=200, control=200, firestore=200, hub=200, ui=302, database=400, storage=501).get(port, 404)
+    native = rust = [400]
+    if case in ("disallowed", "forbidden"):
+        native = rust = [403]
+        if port == "logging" and case == "forbidden":
+            rust = [400]  # The reference logging handshake ignores absolute authorities.
+    elif case == "absolute":
+        native = rust = [root]
+        if port == "logging":
+            native, rust = [400], [403]
+    elif case == "upgrade":
+        native = rust = [101, "pong"] if port in ("database", "logging") else [root]
+    elif case == "pipeline":
+        if port != "logging":
+            native = rust = [root, 403]
+            if port in ("eventarc", "functions", "tasks"):
+                rust = [root]  # These adapters close after the refused upgrade.
+    elif case == "pri":
+        native = rust = [dict(database=405, logging=405, storage=501).get(port, 404)]
+        if port == "firestore":
+            native = [400]  # The Firestore REST dispatcher rejects the unknown method.
+    elif case == "coding":
+        native = [400 if port == "logging" else 501]  # RFC 9112 section 6.1.
+        if port == "pubsub":
+            rust = [404]
+    elif case in ("chunk", "chunk_eof", "short", "trailer"):
+        # Some Rust routes answer before consuming the body.
+        if port in ("eventarc", "functions", "hosting", "hub", "tasks"):
+            rust = [404]
+        elif port == "logging":
+            rust = [405]
+    elif case == "fragment" and port == "pubsub":
+        rust = [404]
+    elif (case == "invalid" and port in ("hub", "ui", "logging")) or (case == "multiple" and port == "logging"):
+        rust = [403]  # RFC 9112 section 3.2 requires a syntax error before admission.
+    assert (left, right) == (native, rust), (port, case, left, right, native, rust)
+
+
 def main(native, reference):
     with TABLE.open() as table:
         cases = list(csv.DictReader(table, delimiter="\t"))
@@ -153,6 +233,18 @@ def main(native, reference):
         assert left[0] == 403 and left == right, ("disallowed", summary(left), summary(right))
         for key in rows:
             left, right = (result[key] for result in results)
+            if key[1] in EXTRA:
+                check_probe(*key, left, right)
+                continue
+            if key[0] == "logging" and key[1] in {
+                    "6.3_length", "3.2_target", "5_value", "2.3_version", "6.3_coding",
+                    "6.3_conflict", "3.1_method", "5_del", "5_count"}:
+                # The reference checks the method and Upgrade before fully parsing the HTTP head.
+                assert left == (400, "text/plain", b"malformed handshake", True), (key, left)
+                status, message = ((405, b"the Logging emulator accepts GET only") if key[1] == "3.1_method"
+                                   else (400, b"expected a WebSocket upgrade"))
+                assert right == (status, "text/plain", message, True), (key, right)
+                continue
             if left != right or right[0] < 400:
                 differences += 1
                 if differences <= 10:

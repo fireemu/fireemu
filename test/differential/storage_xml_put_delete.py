@@ -539,6 +539,11 @@ def multipart_metadata(host, index, case):
     check(not issues, issues)
 
 
+def bucket_post(host, index, query):
+    status, _, raw = send(host, "POST", f"/{BUCKET}?{query}")
+    return [status, ET.fromstring(raw).findtext("Code")]
+
+
 def main():
     native, rust = [Path(arg).resolve() for arg in sys.argv[1:3]]
     multipart_cases(native, rust)
@@ -546,6 +551,14 @@ def main():
     payload_cases(native, rust)
     differences, total = [], 0
     for profile in ("emulator", "strict"):
+        # GCS XML multipart initiation and completion require an object. A part number belongs on a part PUT.
+        # https://cloud.google.com/storage/docs/xml-api/reference-headers
+        # Rust refuses the feature wholesale. We authenticate first in strict mode and reject the missing object otherwise.
+        queries = ["uploads", "uploadId=x", "partNumber=1"]
+        refusal = [403, "AccessDenied"] if profile == "strict" else [400, "InvalidArgument"]
+        for binary, reference, answer in ((native, False, refusal), (rust, True, [400, "NotImplemented"])):
+            replies = observe(binary, reference, profile, queries, bucket_post)
+            check(replies == [answer] * len(queries), (binary, profile, queries, replies))
         expected = observe(rust, True, profile, CASES, exercise)
         actual = observe(native, False, profile, CASES, exercise)
         total += len(CASES)

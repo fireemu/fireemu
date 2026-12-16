@@ -711,6 +711,10 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
       }
     }
     if (we == FEMU_WIRE_NEED_MORE) {
+      if (c->peer_eof && req.headers_complete) {
+        refuse(srv, c, 400U, "Bad Request", NULL, "Invalid request body.", false);
+        return;
+      }
       if (pc->request_since_ms == 0ULL) pc->request_since_ms = femu_product_now_ms();
       if (req.headers_complete && req.http_minor == 1U && req.expects_100_continue && !pc->expect_sent) {
         pc->expect_sent = true;
@@ -833,7 +837,7 @@ void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c) {
     }
     if (r == 0) {
       c->peer_eof = true;
-      if (ops == &femu_rtdb_product_ops && pc->mode == FEMU_PRODUCT_CONN_HTTP1) http1_drain(srv, c);
+      if (c->proto == FEMU_CONN_PROTO_HTTP1 && pc->mode == FEMU_PRODUCT_CONN_HTTP1) http1_drain(srv, c);
       break;
     }
     if ((size_t)r > max_buf - c->rlen) {

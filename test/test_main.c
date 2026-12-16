@@ -29783,7 +29783,11 @@ static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
   CHECK(RFC9112("GET http://[::1]:9/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
   /* The target's authority is the request's host (RFC 9112 section 3.2.2), so the Host guard sees it too. */
   CHECK(RFC9112("GET http://attacker.example/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
-  CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\nHost: attacker.example\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\nHost: attacker.example\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_slice_eq(req.headers[0].value, femu_slice_from_cstr("localhost")));
+  CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\nHost: bad host\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(femu_wire_sniff_connection_proto(femu_slice_from_cstr("PRI / HTTP/1.1\r\n")) == FEMU_CONN_PROTO_HTTP1);
   /* Userinfo is an error (RFC 9110 section 4.2.4); other schemes and an empty host (RFC 9110 section 4.2.1) are refused
    * with 400, before the Host policy. */
   CHECK(RFC9112("GET http://u@localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
@@ -30790,6 +30794,33 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
   const uint16_t ports[] = {srv.bound_firestore_port, srv.bound_storage_port, srv.bound_product_port[FEMU_PRODUCT_DATABASE]};
   for (size_t i = 0U; i < sizeof(ports) / sizeof(ports[0]); i++) {
     CHECK(ports[i] != 0U);
+    static const char *const partial[] = {
+        "Content-Length: 9\r\n\r\ntrue",
+        "Transfer-Encoding: chunked\r\n\r\n4\r\ntrue\r\n"};
+    for (size_t j = 0; j < 2; ++j) {
+      int fd = socket(AF_INET, SOCK_STREAM, 0);
+      struct sockaddr_in addr = {0};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(ports[i]);
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      CHECK(fd >= 0 && connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
+      int len = snprintf(req, sizeof(req), "PUT /cut.json?ns=demo-test HTTP/1.1\r\nHost: localhost\r\n%s", partial[j]);
+      CHECK(len > 0 && (size_t)len < sizeof(req) && write(fd, req, (size_t)len) == len);
+      CHECK(shutdown(fd, SHUT_WR) == 0 && femu_set_nonblocking_cloexec(fd));
+      size_t used = 0;
+      for (int spin = 0; spin < 200 && used < 12; ++spin) {
+        (void)femu_server_step(&srv, 1);
+        ssize_t count = read(fd, resp + used, sizeof(resp) - used);
+        if (count > 0) used += (size_t)count;
+        if (count == 0) break;
+      }
+      close(fd);
+      CHECK(used >= 12 && !memcmp(resp, "HTTP/1.1 400", 12));
+    }
+    if (ports[i] == srv.bound_product_port[FEMU_PRODUCT_DATABASE]) {
+      s3_send(&srv, ports[i], "GET", "/cut.json?ns=demo-test", NULL, NULL, 0U, resp, sizeof(resp));
+      CHECK(s3_is(resp, 200, "null"));
+    }
     char absolute[64];
     snprintf(absolute, sizeof(absolute), "http://127.0.0.1:%u?ns=demo-test&alt=media", (unsigned)ports[i]);
     s3_send(&srv, ports[i], "GET", "/?ns=demo-test&alt=media", NULL, NULL, 0U, want, sizeof(want));

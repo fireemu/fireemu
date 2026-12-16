@@ -7,15 +7,9 @@
 #include "pal.h"
 
 /* Ordered comparisons reject NaN at both bounds. */
-static inline bool femu_pipeline_percent_bounds(bool nonnegative, bool at_most_one)
-  _ensures(return == (nonnegative && at_most_one))
-{
-  return nonnegative && at_most_one;
-}
-
 #ifndef C2PULSE
 static inline bool femu_pipeline_percent_valid(double value) {
-  return femu_pipeline_percent_bounds(value >= 0.0, value <= 1.0);
+  return value >= 0.0 && value <= 1.0;
 }
 #endif
 

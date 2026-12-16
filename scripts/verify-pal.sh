@@ -166,7 +166,7 @@ verify_kernel "femu_wire" "native/wire/femu_wire.c" \
   femu_wire_has_strict_ctl femu_wire_has_header_ctl femu_wire_is_h2_preface24 femu_h2_write_frame_header femu_grpc_write_frame_header
 
 verify_kernel "femu_storage_http_budget" "native/io/femu_server.c" femu_storage_http_budget_target
-verify_kernel "femu_http1_unsupported" "native/wire/femu_wire.c" femu_http1_unsupported_coding
+verify_kernel "femu_http1_unsupported" "native/wire/femu_wire.c" femu_http1_unsupported_coding femu_http1_host_slot
 verify_kernel "femu_storage_chunk_progress" "native/wire/femu_wire.c" femu_http1_chunked_payload_progress
 
 verify_kernel "femu_wire_unary_metadata" "native/wire/femu_wire.c" \
@@ -200,7 +200,7 @@ verify_kernel "femu_storage_mpu" "native/services/femu_storage_mpu_pal.h" femu_m
 verify_kernel "femu_storage_marker" "native/services/femu_storage_marker_pal.h" femu_storage_marker_resume femu_storage_marker_span femu_storage_marker_slot
 verify_kernel "femu_fs_create_bytes" "native/services/femu_fs_create_bytes.h" femu_fs_create_bytes_step
 verify_kernel "femu_fs_create_collection" "native/services/femu_fs_create_collection_path.h" femu_fs_create_collection_slash_eligible
-verify_kernel "femu_pipeline" "native/services/femu_pipeline_pal.c" femu_pipeline_percent_bounds femu_pipeline_boundary femu_pipeline_last_segment femu_pipeline_batch_cut femu_pipeline_sat_add femu_pipeline_plain_name femu_pipeline_rows_fit femu_pipeline_week_offset
+verify_kernel "femu_pipeline" "native/services/femu_pipeline_pal.c" femu_pipeline_boundary femu_pipeline_last_segment femu_pipeline_batch_cut femu_pipeline_sat_add femu_pipeline_plain_name femu_pipeline_rows_fit femu_pipeline_week_offset
 
 # 12. femu_tx_pal.h + femu_storage_pal.h + femu_services.c (12 kernels)
 verify_kernel "femu_services" "native/services/femu_services.c" \

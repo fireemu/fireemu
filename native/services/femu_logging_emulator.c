@@ -30,6 +30,7 @@ static inline uint64_t log_first(uint64_t end, uint64_t capacity)
 #include "femu_logging_emulator.h"
 #include "femu_event_loop.h"
 #include "femu_ws.h"
+#include "femu_wire.h"
 #include "femu_crypto.h"
 #ifdef _WIN32
 #define send femu_win_send
@@ -448,36 +449,30 @@ static bool accept_key(const char *key, char out[29]) {
 }
 
 static bool upgrade(client_t *c, char *head, size_t len) {
-  if (memchr(head, 0, len)) goto malformed;
-  char *line = strstr(head, "\r\n");
-  if (!line || strpbrk(head, "\r\n") != line) goto malformed;
-  *line = 0;
-  char *space = strchr(head, ' ');
-  if (!space || !strchr(space + 1, ' ')) goto malformed;
-  *space = 0;
-  if (strcasecmp(head, "GET")) return refuse(c, "405 Method Not Allowed", "the Logging emulator accepts GET only");
-  char *host = NULL, *origin = NULL, *key = NULL;
-  bool websocket = false, hosts = false, origins = false;
-  for (line += 2; *line;) {
-    char *end = strstr(line, "\r\n");
-    if (!end || strpbrk(line, "\r\n") != end) goto malformed;
-    *end = 0;
-    if (!*line) break;
-    char *v = strchr(line, ':');
-    if (!v || v == line) goto malformed;
-    *v++ = 0;
-    for (char *p = line; *p; p++)
-      if (!isalnum((unsigned char)*p) && !strchr("!#$%&'*+-.^_`|~", *p)) goto malformed;
-    while (isspace((unsigned char)*v)) v++;
-    char *tail = end;
-    while (tail > v && isspace((unsigned char)tail[-1])) *--tail = 0;
-    if (!strcasecmp(line, "Host")) { hosts = host != NULL; host = v; }
+  femu_http1_req_t req;
+  uint8_t target[8194];
+  femu_http1_origin_t origin_buf = {target, sizeof(target), 0U};
+  femu_wire_err_t rc = femu_http1_parse_request_with_policy(
+      femu_slice_from_bytes((const uint8_t *)head, len), 0U, NULL, false, &origin_buf, &req);
+  if (rc == FEMU_WIRE_ERR_HOST_FORBIDDEN)
+    return refuse(c, "403 Forbidden", "the Logging emulator answers loopback Hosts only");
+  if (rc != FEMU_WIRE_OK) goto malformed;
+  if (!femu_slice_eq(req.method, femu_slice_from_cstr("GET")))
+    return refuse(c, "405 Method Not Allowed", "the Logging emulator accepts GET only");
+  char *origin = NULL, *key = NULL;
+  bool websocket = false, origins = false;
+  for (size_t i = 0; i < req.header_count; i++) {
+    /* The header slices and absolute authority belong to the mutable handshake buffer. */
+    char *line = (char *)req.headers[i].name.ptr;
+    char *v = (char *)req.headers[i].value.ptr;
+    line[req.headers[i].name.len] = 0;
+    v[req.headers[i].value.len] = 0;
+    if (!strcasecmp(line, "Host") && !local(v, false))
+      return refuse(c, "403 Forbidden", "the Logging emulator answers loopback Hosts only");
     if (!strcasecmp(line, "Origin")) { origins = origin != NULL; origin = v; }
     if (!strcasecmp(line, "Upgrade") && !strcasecmp(v, "websocket")) websocket = true;
     if (!strcasecmp(line, "Sec-WebSocket-Key")) key = v;
-    line = end + 2;
   }
-  if (hosts || (host && !local(host, false))) return refuse(c, "403 Forbidden", "the Logging emulator answers loopback Hosts only");
   if (origins || (origin && !local(origin, true))) return refuse(c, "403 Forbidden", "the Logging emulator answers loopback Origins only");
   if (!websocket) return refuse(c, "400 Bad Request", "expected a WebSocket upgrade");
   if (!key || !*key) return refuse(c, "400 Bad Request", "missing Sec-WebSocket-Key");
