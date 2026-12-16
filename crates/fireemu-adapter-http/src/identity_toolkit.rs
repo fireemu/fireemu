@@ -11662,7 +11662,7 @@ fn scan_json_value(attrs: &str, cursor: &mut usize, depth: usize) -> bool {
         Some(&b't') if attrs[*cursor..].starts_with("true") => {
             if bytes
                 .get(*cursor + 4)
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .is_some_and(|&b| !is_gson_bare_word_delimiter(b))
             {
                 return false;
             }
@@ -11672,7 +11672,7 @@ fn scan_json_value(attrs: &str, cursor: &mut usize, depth: usize) -> bool {
         Some(&b'f') if attrs[*cursor..].starts_with("false") => {
             if bytes
                 .get(*cursor + 5)
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .is_some_and(|&b| !is_gson_bare_word_delimiter(b))
             {
                 return false;
             }
@@ -11682,7 +11682,7 @@ fn scan_json_value(attrs: &str, cursor: &mut usize, depth: usize) -> bool {
         Some(&b'n') if attrs[*cursor..].starts_with("null") => {
             if bytes
                 .get(*cursor + 4)
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .is_some_and(|&b| !is_gson_bare_word_delimiter(b))
             {
                 return false;
             }
@@ -11780,9 +11780,12 @@ fn diagnose_gson_bare_word(attrs: &str, start: usize, troubleshooting_url: &str)
     if scan_json_number(word.as_bytes(), &mut num_cursor) && num_cursor == word.len() {
         return Some(format!("INVALID_CLAIMS : Not a JSON Object: {word}"));
     }
-    serde_json::to_string(word)
-        .ok()
-        .map(|quoted| format!("INVALID_CLAIMS : Not a JSON Object: {quoted}"))
+    serde_json::to_string(word).ok().map(|quoted| {
+        let escaped = quoted
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        format!("INVALID_CLAIMS : Not a JSON Object: {escaped}")
+    })
 }
 
 fn malformed_custom_attributes_message(attrs: &str) -> String {

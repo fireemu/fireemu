@@ -25325,6 +25325,18 @@ fn custom_attributes_bare_word_diagnostics_match_production_gson() {
         ("NaN", r#"INVALID_CLAIMS : Not a JSON Object: "NaN""#),
         ("Infinity", r#"INVALID_CLAIMS : Not a JSON Object: "Infinity""#),
         ("a\"b", r#"INVALID_CLAIMS : Not a JSON Object: "a\"b""#),
+        ("true-foo", r#"INVALID_CLAIMS : Not a JSON Object: "true-foo""#),
+        ("false.foo", r#"INVALID_CLAIMS : Not a JSON Object: "false.foo""#),
+        ("nullあ", r#"INVALID_CLAIMS : Not a JSON Object: "nullあ""#),
+        ("a\u{2028}b\u{2029}c", r#"INVALID_CLAIMS : Not a JSON Object: "a\u2028b\u2029c""#),
+        (
+            "true foo",
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 7 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        ),
+        (
+            "true:foo",
+            "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 6 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",
+        ),
         (
             "not json",
             "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Use JsonReader.setStrictness(Strictness.LENIENT) to accept malformed JSON at line 1 column 6 path $\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json",

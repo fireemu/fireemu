@@ -365,9 +365,6 @@ impl U256 {
     }
 
     fn shl(self, shift: u32) -> Self {
-        if shift == 0 {
-            return self;
-        }
         let word_shift = (shift / 64) as usize;
         let bit_shift = shift % 64;
         let mut out = [0_u64; 4];
@@ -394,9 +391,7 @@ impl U256 {
     fn cmp_scaled(a: Self, exp_a: i32, b: Self, exp_b: i32) -> std::cmp::Ordering {
         let len_a = a.bit_len();
         let len_b = b.bit_len();
-        if len_a == 0 || len_b == 0 {
-            return len_a.cmp(&len_b);
-        }
+        debug_assert!(len_a > 0 && len_b > 0);
         #[allow(clippy::cast_possible_wrap)]
         let top_a = (len_a as i32) + exp_a;
         #[allow(clippy::cast_possible_wrap)]
@@ -469,7 +464,7 @@ fn round_nearest_even(y: f64, cmp: impl Fn(u64, i32) -> std::cmp::Ordering) -> f
     }
 }
 
-#[allow(clippy::cast_precision_loss)] // Counts are far below 2^52; larger values stay finite.
+#[allow(clippy::cast_precision_loss)] // Used only for initial f64 seed; exact comparison uses the integer directly.
 fn exact_cbrt_usize(n: usize) -> f64 {
     if n == 0 {
         return 0.0;
@@ -477,9 +472,9 @@ fn exact_cbrt_usize(n: usize) -> f64 {
     if n == 1 {
         return 1.0;
     }
-    let x = n as f64;
-    let (sig_x, exp_x) = split_normal_f64(x);
-    let target = U256::from_u64(sig_x);
+    let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+    let target = U256::from_u64(n_u64);
+    let x = n_u64 as f64;
     let mut y = f64::from_bits(x.to_bits() / 3 + 0x2a9f_7893_e000_0000);
     for _ in 0..8 {
         y = (2.0 * y + x / (y * y)) / 3.0;
@@ -487,11 +482,11 @@ fn exact_cbrt_usize(n: usize) -> f64 {
     round_nearest_even(y, |sig, exp| {
         let s = U256::from_u64(sig);
         let cube = s.mul(s).mul(s);
-        U256::cmp_scaled(cube, exp * 3, target, exp_x)
+        U256::cmp_scaled(cube, exp * 3, target, 0)
     })
 }
 
-#[allow(clippy::cast_precision_loss)] // Counts are far below 2^52; larger values stay finite.
+#[allow(clippy::cast_precision_loss)] // Used only for initial f64 seed; exact comparison uses the integer directly.
 fn exact_pow_three_quarters_usize(count: usize) -> f64 {
     if count == 0 {
         return 0.0;
@@ -499,18 +494,17 @@ fn exact_pow_three_quarters_usize(count: usize) -> f64 {
     if count == 1 {
         return 1.0;
     }
-    let value = count as f64;
-    let (sig_x, exp_x) = split_normal_f64(value);
-    let sx = U256::from_u64(sig_x);
-    let target = sx.mul(sx).mul(sx);
-    let target_exp = exp_x * 3;
+    let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+    let sn = U256::from_u64(count_u64);
+    let target = sn.mul(sn).mul(sn);
+    let value = count_u64 as f64;
     let root = value.sqrt();
     let approx = root * root.sqrt();
     round_nearest_even(approx, |sig, exp| {
         let mantissa = U256::from_u64(sig);
         let sq = mantissa.mul(mantissa);
         let fourth = sq.mul(sq);
-        U256::cmp_scaled(fourth, exp * 4, target, target_exp)
+        U256::cmp_scaled(fourth, exp * 4, target, 0)
     })
 }
 type DocumentPostings = BTreeMap<usize, BTreeMap<usize, Vec<usize>>>;
@@ -1050,5 +1044,41 @@ mod weight_rounding_tests {
             h_adj, 0x202a_0e28_2429_9e29,
             "adjacency_weight 1..=10_000 checksum mismatch"
         );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn weights_above_2_pow_53_round_from_exact_integer() {
+        assert_eq!(
+            occurrence_weight(9_007_199_254_740_992).to_bits(),
+            0x40fe_7a64_c649_b77c
+        );
+        assert_eq!(
+            occurrence_weight(9_007_199_254_740_995).to_bits(),
+            0x40fe_7a64_c649_b77c
+        );
+        assert_eq!(
+            occurrence_weight(usize::MAX).to_bits(),
+            0x4138_30c3_91dc_efda
+        );
+
+        assert_eq!(
+            adjacency_weight(9_007_199_254_740_992).to_bits(),
+            0x4250_252c_8f36_7f01
+        );
+        assert_eq!(
+            adjacency_weight(9_007_199_254_740_993).to_bits(),
+            0x4250_252c_8f36_7f02
+        );
+        assert_eq!(
+            adjacency_weight(usize::MAX).to_bits(),
+            0x42d3_3333_3333_3333
+        );
+    }
+
+    #[test]
+    fn u256_shl_handles_exact_word_boundary() {
+        let shifted = super::U256::from_u64(0x1234_5678_9abc_def0).shl(64);
+        assert_eq!(shifted, super::U256([0, 0x1234_5678_9abc_def0, 0, 0]));
     }
 }
