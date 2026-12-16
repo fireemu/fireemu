@@ -5299,6 +5299,8 @@ static int cmp_nearest_cand(const void *a, const void *b) {
   return femu_slice_cmp(ca->name_order_key, cb->name_order_key);
 }
 
+static const char kCosineZero[] = "Cannot compute cosine distance against a vector with a magnitude of zero.";
+
 static femu_svc_err_t validate_find_nearest_clause(const femu_structured_query_t *query) {
   const femu_find_nearest_t *fn = &query->find_nearest;
   if (!fn->present) return FEMU_SVC_OK;
@@ -5334,13 +5336,6 @@ static femu_svc_err_t validate_find_nearest_clause(const femu_structured_query_t
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
       }
     }
-  }
-  bool q_all_zero = true;
-  for (size_t d = 0U; d < fn->query_dim_count; d++) {
-    if (fn->query_dims[d] != 0.0) q_all_zero = false;
-  }
-  if (fn->measure == FEMU_DIST_COSINE && q_all_zero) {
-    return FEMU_SVC_ERR_FAILED_PRECONDITION;
   }
   return FEMU_SVC_OK;
 }
@@ -6669,6 +6664,11 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
    * truncates to `find_nearest.limit`, and injects `distanceResultField` prior to `select`. */
   if (query->find_nearest.present) {
     const femu_find_nearest_t *fn = &query->find_nearest;
+    if (fn->measure == FEMU_DIST_COSINE && svc->profile.kind == FEMU_PROFILE_STRICT) {
+      size_t d = fn->query_dim_count;
+      while (d && fn->query_dims[d - 1] == 0.0) --d;
+      if (!d) return fs_record_error(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, kCosineZero);
+    }
     nearest_cand_t *ncands = NULL;
     size_t ncnt = 0U;
     if (staged_cnt > 0U) {
@@ -6687,8 +6687,9 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
         bool zero = true;
         for (size_t d = 0U; zero && d < fn->query_dim_count; d++) zero = vd[d] == 0.0;
         if (zero) {
+          if (svc->profile.kind != FEMU_PROFILE_STRICT) continue;
           free(ncands);
-          return FEMU_SVC_ERR_FAILED_PRECONDITION;
+          return fs_record_error(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, kCosineZero);
         }
         if (!femu_vector_cosine(vd, fn->query_dims, fn->query_dim_count, &dist)) continue;
       } else if (fn->measure == FEMU_DIST_EUCLIDEAN) {
@@ -8947,6 +8948,13 @@ static bool reply_svc_err_fmt(const femu_services_t *svc,
                                 "Operation is not implemented",
                                 message_first, out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_FAILED_PRECONDITION:
+      if (fs_err_text(svc, err, NULL) == kCosineZero) {
+        *out_status = 400;
+        *out_reason = "Bad Request";
+        *out_ct = "application/json";
+        *out_body = femu_slice_from_cstr("{\"error\":{\"code\":400,\"message\":\"Cannot compute cosine distance against a vector with a magnitude of zero.\",\"status\":\"FAILED_PRECONDITION\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"COSINE_DISTANCE_ON_ZERO_VECTOR\",\"domain\":\"firestore.googleapis.com\"}]}}");
+        return true;
+      }
       return reply_json_err_fmt(arena, 400U, "Bad Request", "FAILED_PRECONDITION",
                                 fs_err_text(svc, err, "Precondition failed"), message_first, out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_PERMISSION_DENIED:
@@ -14102,6 +14110,23 @@ static const char *fs_rq_order_direction(const femu_json_val_t *v, femu_arena_t 
   return (const char *)text.ptr;
 }
 
+static const char *fs_query_vector_problem(const femu_json_val_t *vector) {
+  const femu_json_val_t *array = fs_vector_array_payload(fs_jget(fs_jget(vector, "mapValue"), "fields"));
+  if (!array || array->kind != FEMU_JSON_OBJECT) return kFsQueryValueRefused;
+  const femu_json_val_t *values = fs_jget(array, "values");
+  if (!values || (values->kind == FEMU_JSON_ARRAY && !values->u.array_val.count))
+    return "Cannot have a zero length vector.";
+  if (values->kind != FEMU_JSON_ARRAY) return kFsQueryValueRefused;
+  const char *invalid = "findNearest query vector must contain between 1 and 2048 finite dimensions";
+  /* The decoder already rejected this nonempty vector. Numeric elements leave only NaN or excess width. */
+  for (size_t i = values->u.array_val.count; i; --i) {
+    const femu_json_val_t *item = values->u.array_val.items + (i - 1);
+    if (fs_jnull(fs_jget(item, "doubleValue")) && fs_jnull(fs_jget(item, "integerValue")))
+      return "invalid value: vector element is not a number";
+  }
+  return invalid;
+}
+
 static const char *fs_rq_find_nearest(const femu_json_val_t *v, femu_arena_t *arena) {
   static const char *const kKeys[] = {"vectorField", "queryVector", "distanceMeasure",
                                       "limit", "distanceResultField", "distanceThreshold"};
@@ -14111,7 +14136,15 @@ static const char *fs_rq_find_nearest(const femu_json_val_t *v, femu_arena_t *ar
   const char *refusal = fs_rq_field_reference(fs_jget(v, "vectorField"));
   if (refusal != NULL) return refusal;
   const femu_json_val_t *query_vector = fs_jget(v, "queryVector");
-  if (query_vector != NULL && (refusal = fs_rq_value(query_vector, arena)) != NULL) return refusal;
+  if (query_vector) {
+    femu_value_t decoded;
+    refusal = fs_rq_decode_value(query_vector, arena, &decoded);
+    if (refusal) return refusal == kFsQueryValueRefused ? fs_query_vector_problem(query_vector) : refusal;
+    if (decoded.kind == FEMU_VAL_VECTOR) {
+      for (size_t i = decoded.u.vector_val.count; i; --i)
+        if (!isfinite(decoded.u.vector_val.dims[i - 1])) return "findNearest query vector must contain between 1 and 2048 finite dimensions";
+    }
+  }
   refusal = fs_rq_enum(fs_jget(v, "distanceMeasure"), &kFsDistanceMeasure, "unknown distance measure",
                        "findNearest.distanceMeasure must be a string or enum number");
   if (refusal != NULL) return refusal;
@@ -19031,9 +19064,17 @@ static const char kPipelineStandardStrict[] =
     "Pipeline Operations are only available for Firestore databases in Enterprise edition.\n\n"
     "Please switch to an Enterprise edition database to take advantage of such functionality.";
 
-size_t femu_services_grpc_error_headers(const char *message, femu_http_header_t headers[2]) {
-  if (message == kPipelineEmptyEmulator || message == kPipelineEmptyStrict) {
-    const char *code = message == kPipelineEmptyStrict ? "FS_PIPE_UNSUPPORTED_STAGE" : "FS_PIPE_INVALID";
+size_t femu_services_grpc_error_headers(const char *path, uint32_t status, const char *message, femu_http_header_t headers[2]) {
+  if (message == kCosineZero) {
+    /* google.rpc.Status(FAILED_PRECONDITION) with firestore.googleapis.com ErrorInfo. */
+    headers[0] = (femu_http_header_t){femu_slice_from_cstr("grpc-status-details-bin"),
+        femu_slice_from_cstr("CAkSSUNhbm5vdCBjb21wdXRlIGNvc2luZSBkaXN0YW5jZSBhZ2FpbnN0IGEgdmVjdG9yIHdpdGggYSBtYWduaXR1ZGUgb2YgemVyby4aZgoodHlwZS5nb29nbGVhcGlzLmNvbS9nb29nbGUucnBjLkVycm9ySW5mbxI6Ch5DT1NJTkVfRElTVEFOQ0VfT05fWkVST19WRUNUT1ISGGZpcmVzdG9yZS5nb29nbGVhcGlzLmNvbQ")};
+    return 1U;
+  }
+  if (message != kPipelineStandardEmulator && message != kPipelineStandardStrict &&
+      !strcmp(path, "/google.firestore.v1.Firestore/ExecutePipeline") &&
+      (status == FEMU_GRPC_INVALID_ARGUMENT || status == FEMU_GRPC_UNIMPLEMENTED)) {
+    const char *code = status == FEMU_GRPC_INVALID_ARGUMENT ? "FS_PIPE_INVALID" : "FS_PIPE_UNSUPPORTED_STAGE";
     headers[0] = (femu_http_header_t){femu_slice_from_cstr("fireemu-code"), femu_slice_from_cstr(code)};
     return 1U;
   }

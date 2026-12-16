@@ -8137,6 +8137,7 @@ static FEMU_TEST_NOINLINE void run_pict_firestore_tx_agg_vector(void) {
         CHECK(gst == (rules_deny ? FEMU_GRPC_PERMISSION_DENIED : FEMU_GRPC_OK));
       }
     } else if (strcmp(feat, "FindNearestVector") == 0) {
+      svc.profile.kind = FEMU_PROFILE_STRICT;
       const bool expect_zero_cos_err = (!rules_deny && strcmp(dcase, "DimOrNormEdge") == 0);
       if (!is_grpc) {
         hreq.method = femu_slice_from_cstr("POST");
@@ -8436,7 +8437,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   resp[rlen] = '\0';
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
-  /* Zero query vector with `COSINE` -> `400` 1-element JSON array `[{"error":...}]` */
+  /* The emulator skips every candidate for a zero COSINE query. */
   static const char kZeroCos[] =
       "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"vecs\"}],"
       "\"findNearest\":{\"vectorField\":{\"fieldPath\":\"emb\"},"
@@ -8449,7 +8450,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   rlen = loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   resp[rlen] = '\0';
   const char *zb = strstr((const char *)resp, "\r\n\r\n");
-  CHECK(strstr((const char *)resp, "400 Bad Request") != NULL && zb != NULL && zb[4] == '[');
+  CHECK(strstr((const char *)resp, "200 OK") != NULL && zb && strstr(zb, "readTime") && !strstr(zb, "document"));
 
   /* `:runAggregationQuery` over `findNearest(EUCLIDEAN)` summing `distanceResultField` (`0.0 + 5.0 = 5.0`) */
   static const char kAggVec[] =
@@ -21112,7 +21113,7 @@ static void check_pipeline_empty_source(void) {
       CHECK(status == (strict ? 12U : 3U) && frames == NULL && length == 0U && !mutated);
       CHECK(message && strcmp(message, expected) == 0);
       femu_http_header_t headers[2];
-      CHECK(femu_services_grpc_error_headers(message, headers) == 1U);
+      CHECK(femu_services_grpc_error_headers("/google.firestore.v1.Firestore/ExecutePipeline", status, message, headers) == 1U);
       CHECK(fsc_is(headers[0].name, "fireemu-code"));
       CHECK(fsc_is(headers[0].value, strict ? "FS_PIPE_UNSUPPORTED_STAGE" : "FS_PIPE_INVALID"));
     }

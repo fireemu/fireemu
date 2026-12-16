@@ -46,18 +46,12 @@ static Error int_argument(const Env *env, Value arg) {
 }
 
 static Error invalid_suffix(const Env *env, const char *prefix, femu_slice_t suffix) {
-  size_t len = strlen(prefix);
-  if (suffix.len >= SIZE_MAX - len) return OOM;
-  char *message = femu_arena_alloc(env->arena, len + suffix.len + 1);
-  if (!message) return OOM;
-  memcpy(message, prefix, len);
-  if (suffix.len) memcpy(message + len, suffix.ptr, suffix.len);
-  message[len + suffix.len] = 0;
-  return invalid(env, message);
+  const char *message = femu_pipeline_suffix(env->arena, prefix, suffix);
+  return message ? invalid(env, message) : OOM;
 }
 
 static const Json *get(const Json *obj, const char *key) {
-  return femu_json_object_get(obj, femu_slice_from_cstr(key));
+  return femu_pipeline_get(obj, key);
 }
 
 static femu_slice_t str(const Json *obj, const char *key) {
@@ -1395,6 +1389,8 @@ static Error group_rows(const Env *env, const Json *fields, const Json *acc, Row
 static Error expand(const Env *env, const Json *args, const Json *options, Row **rows, size_t *n) {
   femu_slice_t alias = str(at(args, 1), "fieldReferenceValue");
   femu_slice_t index = str(get(options, "index_field"), "fieldReferenceValue");
+  if (get(at(args, 1), "stringValue")) return unobserved(env, "unnest alias type is unobserved");
+  if (get(get(options, "index_field"), "stringValue")) return unobserved(env, "unnest index field type is unobserved");
   if (!alias.len || length(args) != 2) return INVALID;
   if (!*n) return FEMU_SVC_OK;
   Value *values = femu_arena_calloc(env->arena, *n, sizeof(*values));
@@ -1403,7 +1399,7 @@ static Error expand(const Env *env, const Json *args, const Json *options, Row *
   for (size_t i = 0; i < *n; ++i) {
     bool missing;
     TRY(eval(env, &(*rows)[i], at(args, 0), 0, &values[i], &missing));
-    if (values[i].kind != FEMU_VAL_ARRAY && index.len) return UNSUPPORTED;
+    if (values[i].kind != FEMU_VAL_ARRAY && index.len) return unobserved(env, "unnest: index for a non-array value is unobserved; this behavior is not observed locally");
     if (missing) TRY(env->assign(&(*rows)[i].fields_map, alias, NULL, env->arena));
     else if (values[i].kind != FEMU_VAL_ARRAY) TRY(env->assign(&(*rows)[i].fields_map, alias, values + i, env->arena));
     size_t width = values[i].kind == FEMU_VAL_ARRAY ? values[i].u.array_val.count : 1;
@@ -1460,13 +1456,8 @@ static Error sample_type_error(const Env *env, const Json *value, const char *ex
   return invalid(env, message);
 }
 
-static Error sample(const Env *env, const Json *args, Row *rows, size_t *n, size_t stage, uint64_t *seed, bool *started) {
-  if (length(args) != 2) {
-    char *message = femu_arena_alloc(env->arena, 160);
-    if (!message) return OOM;
-    snprintf(message, 160, "Stage 'sample(size: int64 | double, mode: SampleMode)' takes [2..2] argument(s), received %zu.", length(args));
-    return invalid(env, message);
-  }
+Error femu_pipeline_sample_args(const Env *env, const Json *args, Value *result) {
+  if (length(args) != 2) return INVALID;
   const Json *arg = at(args, 0), *mode_arg = at(args, 1);
   if (!get(mode_arg, "stringValue")) return sample_type_error(env, mode_arg, "SampleMode to be STRING_VALUE");
   femu_slice_t mode = str(mode_arg, "stringValue");
@@ -1484,6 +1475,14 @@ static Error sample(const Env *env, const Json *args, Row *rows, size_t *n, size
     if (!femu_pipeline_percent_valid(number(size)))
       return invalid(env, "The 'size' parameter must be between 0.0 and 1.0.");
   }
+  *result = size;
+  return FEMU_SVC_OK;
+}
+
+static Error sample(const Env *env, const Json *args, Row *rows, size_t *n, size_t stage, uint64_t *seed, bool *started) {
+  Value size;
+  TRY(femu_pipeline_sample_args(env, args, &size));
+  bool documents = is(str(at(args, 1), "stringValue"), "documents");
   if (!*started) {
     uint64_t state = (env->daemon_seed ^ UINT64_C(0x53414d504c45)) +
                      (*env->sample_requests)++ * UINT64_C(0x9e3779b97f4a7c15);
@@ -1532,7 +1531,11 @@ static Error nearest(const Env *env, const Json *args, const Json *options, Row 
   Value query;
   size_t limit;
   TRY(literal(env, at(args, 1), &query));
+  if (query.kind != FEMU_VAL_VECTOR) return unobserved(env, "this nearest vector form is not observed locally");
+  if (!get(options, "limit")) return unobserved(env, "nearest without an observed limit is unsupported locally");
   TRY(amount(env, get(options, "limit"), &limit));
+  if (!get(get(options, "distance_field"), "fieldReferenceValue"))
+    return unobserved(env, "nearest without an observed distance field is unsupported locally");
   femu_slice_t alias = str(get(options, "distance_field"), "fieldReferenceValue");
   femu_slice_t measure = str(at(args, 2), "stringValue");
   bool dot = is(measure, "dot_product"), cosine = is(measure, "cosine");
@@ -1787,7 +1790,7 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
     } else if (is(option->key, "sort")) {
       if (!get(v, "arrayValue")) return invalid(env, "FS_TEXT_QUERY: sort must be an ordering array");
       const Json *order = get(get(v, "arrayValue"), "values");
-      if (length(order) != 1) return UNSUPPORTED;
+      if (length(order) != 1) return unobserved(env, "FS_TEXT_UNSUPPORTED: only one descending score ordering is supported");
       const Json *entry = aliases(at(order, 0));
       if (!entry) return invalid(env, "FS_TEXT_QUERY: sort entry must be an ordering map");
       if (entry->u.object_val.count != 2 || !score_call(get(entry, "expression"))) return UNSUPPORTED;
@@ -1810,7 +1813,9 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
       if (!get(v, "stringValue")) return invalid(env, "FS_TEXT_QUERY: language_code must be a language tag");
       if (!language_tag(str(v, "stringValue"))) return invalid_suffix(env, "Unsupported language_code: ", str(v, "stringValue"));
     } else if (is(option->key, "query_enhancement")) {
-      if (!is(str(v, "stringValue"), "disabled")) return UNSUPPORTED;
+      if (!is(str(v, "stringValue"), "disabled")) return unobserved(env, "FS_TEXT_UNSUPPORTED: query enhancement is not implemented; use disabled");
+    } else if (is(option->key, "select")) {
+      return unobserved(env, "FS_TEXT_UNSUPPORTED: search option \"select\"");
     } else if (!is(option->key, "query")) return UNSUPPORTED;
   }
   if (!depth) return invalid(env, "search(...): 'retrievalDepth' must be at least 1.");
@@ -1993,8 +1998,10 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       if (s != 1 || depth) return UNSUPPORTED;
       if (length(args)) return invalid(env, "FS_TEXT_QUERY: search has no positional arguments");
       if (!get(options, "query")) return invalid(env, "FS_TEXT_QUERY: search requires query");
+      if (!fn) return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string)");
       if (!is(str(fn, "name"), "document_matches") || has_options(fn) ||
-          length(get(fn, "args")) != 1) return UNSUPPORTED;
+          length(get(fn, "args")) != 1)
+        return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string) without function options");
       if (!get(at(get(fn, "args"), 0), "stringValue")) return invalid(env, "FS_TEXT_QUERY: document_matches requires a string");
       ++prefix;
       TRY(search(env, options, str(at(get(fn, "args"), 0), "stringValue"), rows, n));
@@ -2043,7 +2050,7 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
         Value map;
         bool missing;
         TRY(eval(env, row, arg, 0, &map, &missing));
-        if (map.kind != FEMU_VAL_MAP) return UNSUPPORTED;
+        if (map.kind != FEMU_VAL_MAP) return unobserved(env, "replace_with: non-map replacement; this behavior is not observed locally");
         if (full) *row = (Row){.fields_map = map};
         else for (size_t j = 0; j < map.u.map_val.count; ++j) {
           const femu_map_entry_t *entry = &map.u.map_val.entries[j];

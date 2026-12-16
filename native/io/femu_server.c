@@ -3067,7 +3067,7 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
   }
   femu_http_header_t headers[2];
   size_t header_count = grpc_appcheck_denial_header(st, grpc_status, headers);
-  if (header_count == 0U) header_count = femu_services_grpc_error_headers(msg, headers);
+  if (header_count == 0U) header_count = femu_services_grpc_error_headers(st->path, grpc_status, msg, headers);
   femu_arena_reset_state(&srv->scratch_arena);
   femu_slice_t frames;
   femu_slice_t message = femu_slice_from_bytes((const uint8_t *)msg_copy, msg_len);

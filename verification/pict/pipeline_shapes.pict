@@ -1,0 +1,4 @@
+Stage: where, add_fields, remove_fields, aggregate, distinct, unnest, replace_with, sample, union, find_nearest, search
+Fault: count, type, missing, wrong, range, unknown
+Transport: rest, grpc
+IF [Fault] IN {"missing", "wrong", "range"} THEN [Stage] IN {"unnest", "find_nearest", "search"};

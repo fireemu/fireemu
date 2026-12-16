@@ -991,7 +991,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
 
 /* Returns `true` if `grpc_path` matched a `google.firestore.v1.Firestore/<Method>` unary RPC */
 /* Returns the additional trailers described by a service-owned gRPC refusal message. */
-size_t femu_services_grpc_error_headers(const char *message, femu_http_header_t headers[2]);
+size_t femu_services_grpc_error_headers(const char *path, uint32_t status, const char *message, femu_http_header_t headers[2]);
 
 bool femu_services_dispatch_grpc_unary(femu_services_t *svc,
                                        femu_slice_t grpc_path,
