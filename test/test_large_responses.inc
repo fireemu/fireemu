@@ -183,10 +183,10 @@ static void lr_firestore(femu_server_t *srv, femu_profile_t *profile) {
   femu_arena_destroy(&arena);
 }
 
-/* Two answers of 10 MB that fit one by one: the second goes over the limit behind the first, and the third waits. */
+/* Two answers of 15 MB (Linux sockets take up to 10 MB of them unread) that fit one by one: the second goes over the limit behind the first, and the third waits. */
 static void lr_piled_up(femu_server_t *srv) {
-  static const char *const kPaths[] = {FSC_DOCS "/big?pageSize=10", FSC_DOCS "/big?pageSize=10", FSC_DOCS "/big/none"};
-  enum { HALF = 10 * LR_TEXT };
+  static const char *const kPaths[] = {FSC_DOCS "/big?pageSize=15", FSC_DOCS "/big?pageSize=15", FSC_DOCS "/big/none"};
+  enum { HALF = 15 * LR_TEXT };
   lr_input_t in = {malloc(LR_ROOM), 0, false};
   CHECK(in.bytes);
   char request[1024];
