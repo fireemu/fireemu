@@ -13,15 +13,11 @@ import sys
 import tempfile
 import time
 
+from fixed_ports import free_port
+
 ROOT = Path(__file__).resolve().parents[2]
 TABLE = ROOT / "verification/pict/network-hosts.tsv"
 SHOW_KEYS = {"network.allowNonLoopbackHosts", "network.allowedHosts"}
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def run_show(binary: Path, cfg: dict, workdir: Path) -> tuple[int, dict | None, str]:

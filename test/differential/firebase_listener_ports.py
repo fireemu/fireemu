@@ -12,13 +12,15 @@ from urllib.parse import urlsplit
 
 from functions_storage_endpoint import fixture, PROJECT, ROOT
 
+from fixed_ports import bind_fixed
+
 TABLE = ROOT / "verification/pict/firebase-listener-ports.tsv"
 KEYS = {"auth": "http", "firestore": "firestore", "functions": "functions"}
 
 
 def reserve(stack):
     sock = stack.enter_context(socket.socket())
-    sock.bind(("127.0.0.1", 0))
+    bind_fixed(sock)
     sock.listen()
     return sock
 

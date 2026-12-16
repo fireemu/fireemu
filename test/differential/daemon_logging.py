@@ -13,6 +13,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from fixed_ports import bind_fixed
+
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / "build/femu_cli"
 RUST = Path("/Users/tk/work/fireemu-fstar/docs.local/handoff/codex-takeover/ref-0793/reference/target/debug/fireemu")
@@ -230,9 +232,8 @@ def main():
             with daemon(binary) as desc:
                 assert ENV not in desc["environment"]
         with socket.socket() as guard:
-            guard.bind(("127.0.0.1", 0))
+            port = bind_fixed(guard)
             guard.listen()
-            port = guard.getsockname()[1]
             with daemon(binary, port, busy=True):
                 pass
         for options in ({"flag": port}, {"config": port}, {"firebase": {"port": port, "enabled": False}},

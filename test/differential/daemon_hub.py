@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 from cli_auth_file_roundtrip import running
 from config_show_functions import RUNNER, config_row, http_function
 
+from fixed_ports import bind_fixed
+
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/daemon_hub.tsv"
 PROJECT = "demo-hub-test"
 KEY = "FIREBASE_EMULATOR_HUB"
@@ -408,7 +410,7 @@ def main():
                     if exc.errno != errno.EADDRINUSE:
                         raise
             else:
-                sock.bind(("127.0.0.1", 0))
+                bind_fixed(sock)
             if mode == "busy":
                 with tempfile.TemporaryDirectory() as d:
                     result = subprocess.run([binaries[0], "exec", "--only", "auth", "--auth-port", "0", "--", "true"],

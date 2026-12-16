@@ -10,11 +10,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-
-def free_port():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from fixed_ports import free_port
 
 
 def start_live(binary, cfg_path, extra_args, tdir):

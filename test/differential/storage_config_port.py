@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 from storage_gcs_cancel_id import request
 from storage_max_object_bytes import BUCKET, launch_command
 
+from fixed_ports import bind_fixed
+
 
 TABLE = Path(__file__).resolve().parents[2] / "verification/pict/storage-config-port.tsv"
 NUMBER_TABLE = TABLE.with_name("firebase-port-number.tsv")
@@ -82,7 +84,7 @@ def run(binary, reference, root, config, firebase, selection, flags, send_flag=T
 
 def reserve(stack):
     sock = stack.enter_context(socket.socket())
-    sock.bind(("127.0.0.1", 0))
+    bind_fixed(sock)
     return sock
 
 
