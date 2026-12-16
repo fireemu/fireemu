@@ -535,7 +535,7 @@
     },
     "crates/fireemu-adapter-grpc/src/rules.rs": {
       "kind": "sha256",
-      "value": "f84bb45d22d81f16859c481d0145cebfac666eda22aac1eab8f0e344d5348d66"
+      "value": "837b9cd694863ee50c4cf83a6efffe26d1238e580500825809b44c9680449448"
     },
     "crates/fireemu-adapter-grpc/src/serve.rs": {
       "kind": "sha256",

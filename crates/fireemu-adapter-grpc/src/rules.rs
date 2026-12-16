@@ -2870,12 +2870,12 @@ mod tests {
             );
         }
 
-        // Slash in collection segment is also rejected.
+        // Slash in collection segment that would split into an even (document) path is also rejected.
         let bad_col = vec![
             "databases".to_owned(),
             "(default)".to_owned(),
             "documents".to_owned(),
-            "users/extra".to_owned(),
+            "users/extra/sub".to_owned(),
             "a".to_owned(),
         ];
         assert_eq!(rules_segments_to_path(&parent, &bad_col), None);
