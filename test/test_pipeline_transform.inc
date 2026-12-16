@@ -699,6 +699,65 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   femu_btree_destroy(&tree);
 }
 
+static size_t growth_pb_call(uint8_t *out, const char *name, const uint8_t *arg, size_t len, unsigned times) {
+  uint8_t call[1024];
+  size_t n = m5_pb_cstr(call, 1, name);
+  for (unsigned i = 0; i < times; ++i) n += m5_pb_bytes(call + n, 2, arg, len);
+  CHECK(n <= sizeof(call));
+  return m5_pb_bytes(out, 20, call, n);
+}
+
+/* {"name": value}, the argument of a select. */
+static size_t growth_pb_map(uint8_t *out, const char *name, const uint8_t *value, size_t len) {
+  uint8_t entry[1100], map[1200];
+  size_t n = m5_pb_cstr(entry, 1, name);
+  n += m5_pb_bytes(entry + n, 2, value, len);
+  CHECK(n <= sizeof(entry));
+  return m5_pb_bytes(out, 6, map, m5_pb_bytes(map, 1, entry, n));
+}
+
+static size_t growth_pb_stage(uint8_t *out, const char *name, const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len) {
+  uint8_t stage[1400];
+  size_t n = m5_pb_cstr(stage, 1, name);
+  n += m5_pb_bytes(stage + n, 2, a, a_len);
+  if (b) n += m5_pb_bytes(stage + n, 2, b, b_len);
+  CHECK(n <= sizeof(stage));
+  return m5_pb_bytes(out, 1, stage, n);
+}
+
+/* `rows` rows whose text or array doubles `times` times, over gRPC: the answer's allowance is for all its messages. */
+static void growth_over_grpc(femu_services_t *svc, femu_arena_t *arena, femu_i128_t now, unsigned rows, const char *function, unsigned times,
+                             unsigned want) {
+  uint8_t x[16], value[1300], call[1100], *stages = malloc(65536), *wrapped = malloc(65600), *request = malloc(65700), *frames = NULL;
+  CHECK(stages && wrapped && request);
+  size_t xn = m5_pb_cstr(x, 19, "x"), n = m5_pb_cstr(value, 5, "/pipe");
+  size_t at = growth_pb_stage(stages, "collection", value, n, NULL, 0);
+  uint8_t one[8];
+  size_t one_len = m5_pb_cstr(one, 17, "a");
+  n = growth_pb_map(value, "x", call, growth_pb_call(call, "array", one, one_len, rows));
+  at += growth_pb_stage(stages + at, "select", value, n, NULL, 0);
+  at += growth_pb_stage(stages + at, "unnest", x, xn, x, xn);
+  n = growth_pb_map(value, "x", call, growth_pb_call(call, function, x, xn, 2));
+  for (unsigned i = 0; i < times; ++i) at += growth_pb_stage(stages + at, "select", value, n, NULL, 0);
+  CHECK(at < 65536U);
+  n = m5_pb_cstr(request, 1, "projects/p1/databases/(default)");
+  n += m5_pb_bytes(request + n, 2, wrapped, m5_pb_bytes(wrapped, 1, stages, at));
+  uint32_t status = 99;
+  const char *message = NULL;
+  size_t size = 0, answers = 0;
+  bool mutated = false;
+  CHECK(femu_services_dispatch_grpc_framed(svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"), femu_slice_from_cstr("Bearer owner"),
+      femu_slice_from_bytes(request, n), now, arena, &status, &message, &frames, &size, &mutated));
+  for (size_t i = 0; i + 5 <= size; ++answers) i += 5 + ((size_t)frames[i+1] << 24 | (size_t)frames[i+2] << 16 | (size_t)frames[i+3] << 8 | frames[i+4]);
+  if (status != want) fprintf(stderr, "%u rows, %s x %u: %u %s\n", rows, function, times, status, message);
+  CHECK(status == want && (want ? !strcmp(message, FEMU_PIPELINE_TOO_LARGE) && !size : answers >= rows));
+  free(frames);
+  free(request);
+  free(wrapped);
+  free(stages);
+  femu_arena_reset_state(arena);
+}
+
 /* Each select stage refers to its input twice, so a value doubles with every stage while it shares its subtrees. */
 static FEMU_TEST_NOINLINE void test_fs_pipeline_growth(void) {
   femu_cow_btree_t tree;
@@ -750,6 +809,8 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_growth(void) {
   static const char text[] = GROWTH_SELECT("x", "{\"stringValue\":\"ab\"}");
   static const char texts[] = GROWTH_SELECT("x", GROWTH_CALL("string_concat", GROWTH_FIELD "," GROWTH_FIELD));
   static const char same[] = GROWTH_CALL("equal", GROWTH_FIELD "," GROWTH_FIELD);
+  static const char branch[] = ",{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]}]}}]}"
+      GROWTH_SELECT("x", "{\"stringValue\":\"ab\"}");
   char named[3200], wrap[1700], outer[1700];
   (void)snprintf(named, sizeof(named), ",{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x.%s\":" GROWTH_FIELD ",\"x.b\":" GROWTH_FIELD "}}}]}", name);
   (void)snprintf(outer, sizeof(outer), GROWTH_SELECT("%s", GROWTH_FIELD), deep);
@@ -757,6 +818,8 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_growth(void) {
   static const char sort_a[] = ",{\"name\":\"sort\",\"args\":[{\"mapValue\":{\"fields\":{\"direction\":{\"stringValue\":\"ascending\"},\"expression\":{\"fieldReferenceValue\":\"a\"}}}}]}";
   enum { NO_MORE = 0, COMPARE_OFTEN = 1 };
   const struct { const char *first, *each; unsigned times; const char *last; int more; unsigned code; const char *text; } together[] = {
+    {branch, texts, 10, none, NO_MORE, 200, "executionTime"},
+    {branch, texts, 40, none, NO_MORE, 501, FEMU_PIPELINE_TOO_LARGE},
     {"", pair, 10, "", COMPARE_OFTEN, 200, "{\"booleanValue\":true}"},
     {"", pair, 21, "", COMPARE_OFTEN, 501, FEMU_PIPELINE_TOO_LARGE},
     {pair, joined, 10, none, NO_MORE, 200, "executionTime"},
@@ -790,6 +853,11 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_growth(void) {
     femu_arena_reset_state(&arena);
   }
   free(long_request);
+  growth_over_grpc(&svc, &arena, now, 1, "array", 10, FEMU_GRPC_OK);
+  growth_over_grpc(&svc, &arena, now, 4, "array", 18, FEMU_GRPC_OK); /* about 33 MiB */
+  growth_over_grpc(&svc, &arena, now, 9, "array", 18, FEMU_GRPC_UNIMPLEMENTED);
+  growth_over_grpc(&svc, &arena, now, 1, "string_concat", 10, FEMU_GRPC_OK);
+  growth_over_grpc(&svc, &arena, now, 1, "string_concat", 40, FEMU_GRPC_UNIMPLEMENTED);
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);

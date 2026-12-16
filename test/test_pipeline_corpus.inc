@@ -21,7 +21,10 @@ static bool corpus_member(femu_slice_t *in, corpus_member_t *out) {
   out->payload = (femu_slice_t){0};
   if ((tag & 7) == 0) CHECK(corpus_varint(in, &(uint64_t){0}));
   else if ((tag & 7) == 2) CHECK(corpus_varint(in, &size));
-  else size = (tag & 7) == 1 ? 8 : 4;
+  else {
+    CHECK((tag & 7) == 1 || (tag & 7) == 5);
+    size = (tag & 7) == 1 ? 8 : 4;
+  }
   CHECK(size <= in->len);
   if ((tag & 7) == 2) out->payload = femu_slice_from_bytes(in->ptr, (size_t)size);
   in->ptr += size;
