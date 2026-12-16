@@ -25396,6 +25396,33 @@ fn custom_attributes_bare_word_diagnostics_match_production_gson() {
         assert_eq!(st, 400, "{input:?}");
         assert_eq!(body["error"]["message"], expected, "{input:?}");
     }
+
+    // Production accepts a leading UTF-8 BOM before a valid JSON object and reads it back verbatim,
+    // while enforcing the 1000-byte limit on the original UTF-8 byte length including the BOM.
+    let (st, _) = update("\u{feff}{\"admin\":true}");
+    assert_eq!(st, 200);
+    let (lst, lookup) = admin(
+        &s,
+        "POST",
+        &format!("{ADMIN}/accounts:lookup"),
+        &json!({"localId": ["bare-word-claims"]}),
+    );
+    assert_eq!(lst, 200);
+    assert_eq!(
+        lookup["users"][0]["customAttributes"],
+        "\u{feff}{\"admin\":true}"
+    );
+
+    let bom_1000 = format!("\u{feff}{{\"k\":\"{}\"}}", "v".repeat(1000 - 3 - 8));
+    assert_eq!(bom_1000.len(), 1000);
+    let (st, _) = update(&bom_1000);
+    assert_eq!(st, 200);
+
+    let bom_1001 = format!("\u{feff}{{\"k\":\"{}\"}}", "v".repeat(1001 - 3 - 8));
+    assert_eq!(bom_1001.len(), 1001);
+    let (st, body) = update(&bom_1001);
+    assert_eq!(st, 400);
+    assert_eq!(body["error"]["message"], "CLAIMS_TOO_LARGE");
 }
 
 #[test]

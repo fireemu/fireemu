@@ -11340,20 +11340,28 @@ fn parse_custom_claims(attrs: &str) -> Result<CustomClaims, JsonResponse> {
     if attrs.len() > MAX_CUSTOM_CLAIMS_BYTES {
         return Err(error(400, "CLAIMS_TOO_LARGE"));
     }
-    if attrs.trim().is_empty() {
+    // Gson's JsonReader skips a single leading UTF-8 BOM before tokenizing while production
+    // measures the size cap on and stores the original string.
+    let parse_input = attrs.strip_prefix('\u{feff}').unwrap_or(attrs);
+    if parse_input.trim().is_empty() {
         return Err(error(400, "INVALID_CLAIMS : Not a JSON Object: null"));
     }
-    let (parsed, source_text) = match fireemu_core_types::json::parse(attrs) {
+    let (parsed, source_text) = match fireemu_core_types::json::parse(parse_input) {
         Ok(JsonValue::Object(parsed)) => (parsed, attrs.to_owned()),
         Ok(_) => {
-            return Err(match serde_json::from_str::<Value>(attrs) {
+            return Err(match serde_json::from_str::<Value>(parse_input) {
                 Ok(value) => error(400, &format!("INVALID_CLAIMS : Not a JSON Object: {value}")),
-                Err(_) => error(400, &malformed_custom_attributes_message(attrs)),
+                Err(_) => error(400, &malformed_custom_attributes_message(parse_input)),
             });
         }
-        Err(_) => match parse_lenient_gson_object(attrs) {
+        Err(_) => match parse_lenient_gson_object(parse_input) {
             Some(pair) => pair,
-            None => return Err(error(400, &malformed_custom_attributes_message(attrs))),
+            None => {
+                return Err(error(
+                    400,
+                    &malformed_custom_attributes_message(parse_input),
+                ));
+            }
         },
     };
     let mut claims = CustomClaims::default();
@@ -11799,9 +11807,6 @@ fn malformed_custom_attributes_message(attrs: &str) -> String {
     {
         return FALLBACK.to_owned();
     }
-
-    // Gson's JsonReader skips a leading UTF-8 BOM before tokenizing and counting columns.
-    let attrs = attrs.strip_prefix('\u{feff}').unwrap_or(attrs);
 
     // 1. Trailing tokens after a valid JSON value (e.g. `{"a":1} trailing`, `1e400 x`).
     {
