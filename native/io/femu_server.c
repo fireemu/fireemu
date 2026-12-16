@@ -481,8 +481,8 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
   size_t limit = femu_server_conn_write_limit(c);
   size_t rem = c->wlen - c->wpos;
   /* One answer over a WebSocket is many frames, and its port has bounded what is pending before each of them. */
-  size_t frames_limit = c->product ? femu_product_port_ws_pending_limit(srv, c) : 0U;
-  if (frames_limit > limit) limit = frames_limit + len;
+  size_t frames_limit = femu_product_port_ws_pending_limit(srv, c);
+  if (frames_limit > limit) limit = len <= SIZE_MAX - frames_limit ? frames_limit + len : SIZE_MAX;
   /* The limit bounds what a client that does not read can pile up, not the size of one answer, which is already in
    * memory. HTTP/2 output is cut into frames before it comes here. */
   if (c->proto == FEMU_CONN_PROTO_HTTP1 && rem <= limit && len > limit - rem && len <= SIZE_MAX - rem) {

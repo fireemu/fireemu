@@ -106,7 +106,7 @@ static femu_conn_t *conn_of(const femu_server_t *srv, femu_conn_ref_t ref) {
 /* Before each frame, chunk or answer: a client that let more than the port's bound pile up unread is closed as too
  * slow (one message larger than the bound still goes out to a client that reads it). */
 size_t femu_product_port_ws_pending_limit(const femu_server_t *srv, const femu_conn_t *c) {
-  return c->product->mode == FEMU_PRODUCT_CONN_WEBSOCKET ? ops_max_pending(port_ops(srv, c)) : 0U;
+  return c->product && c->product->mode == FEMU_PRODUCT_CONN_WEBSOCKET ? ops_max_pending(port_ops(srv, c)) : 0U;
 }
 
 static bool product_room(femu_server_t *srv, femu_conn_t *c) {
@@ -544,7 +544,7 @@ static bool ws_write_frame(femu_server_t *srv, femu_conn_t *c, uint8_t opcode, f
   if (!product_room(srv, c)) return false;
   uint8_t hdr[FEMU_WS_MAX_SERVER_HEADER];
   size_t hn = femu_ws_encode_header(hdr, sizeof(hdr), opcode, (uint64_t)payload.len);
-  return product_write(srv, c, hdr, hn) && (payload.len == 0U || product_write(srv, c, payload.ptr, payload.len));
+  return femu_server_queue_response(srv, c, femu_slice_from_bytes(hdr, hn), payload);
 }
 
 bool femu_product_ws_send(femu_server_t *srv, femu_conn_ref_t conn, uint8_t opcode, femu_slice_t payload) {

@@ -9,7 +9,8 @@
   X(test_large_responses_pipeline) \
   X(test_large_responses_database) \
   X(test_large_responses_event_stream) \
-  X(test_large_responses_websocket)
+  X(test_large_responses_websocket) \
+  X(test_large_responses_websocket_bound)
 
 enum { LR_DOCUMENTS = 20, LR_TEXT = 1000000, LR_TOTAL = LR_DOCUMENTS * LR_TEXT, LR_ROOM = 3 * (LR_TOTAL + 100000) };
 
@@ -458,6 +459,7 @@ static FEMU_TEST_NOINLINE void test_large_responses_event_stream(void) {
   int late = m7_connect_loopback(port);
   m7_send_all(&srv, late, watch, sizeof(watch) - 1U);
   for (int turn = 0; turn < 5000 && !memmem(late_in.bytes, late_in.len, "\"data\":null", 11U); ++turn) lr_read(&srv, late, &late_in);
+  CHECK(memmem(late_in.bytes, late_in.len, "\"data\":null", 11U));
   int writer = m7_connect_loopback(port);
   m7_send_all(&srv, writer, head, (size_t)snprintf(head, sizeof(head),
       "PUT /copy.json?ns=demo-test&print=silent HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n", n));
@@ -474,6 +476,7 @@ static FEMU_TEST_NOINLINE void test_large_responses_event_stream(void) {
   CHECK(memmem(in.bytes + from, in.len - from, "\"path\":\"/s\",\"data\":7}", 21U));
   for (int turn = 0; turn < 200000 && !late_in.ended && !memmem(late_in.bytes + (late_in.len > 100U ? late_in.len - 100U : 0U), late_in.len > 100U ? 100U : late_in.len, "\"path\":\"/s\",\"data\":7}", 21U); ++turn) lr_read(&srv, late, &late_in);
   CHECK(!late_in.ended && lr_letters(&late_in) == (size_t)LR_PARTS * LR_TEXT);
+  CHECK(memmem(late_in.bytes + late_in.len - 100U, 100U, "\"path\":\"/s\",\"data\":7}", 21U));
   close(late);
   close(writer);
   close(stream);
@@ -490,13 +493,14 @@ static size_t lr_ws_letters(const lr_input_t *in, size_t *at) {
   for (;;) {
     const uint8_t *f = in->bytes + *at;
     size_t left = in->len - *at, head = 2U, len;
-    if (left < 4U) return letters;
+    if (left < 2U) return letters;
     len = f[1];
+    CHECK(f[0] == (0x80U | FEMU_WS_OP_TEXT) && len <= 126U);
     if (len == 126U) {
+      if (left < 4U) return letters;
       head = 4U;
       len = (size_t)f[2] << 8 | f[3];
     }
-    CHECK(f[0] == (0x80U | FEMU_WS_OP_TEXT) && len < 65536U);
     if (left - head < len) return letters;
     for (size_t i = 0; i < len; ++i) letters += f[head + i] == 'z';
     *at += head + len;
@@ -543,6 +547,7 @@ static FEMU_TEST_NOINLINE void test_large_responses_websocket(void) {
   for (int turn = 0; turn < 5000 && c->active && c->wlen <= held; ++turn) (void)femu_server_step(&srv, 1);
   CHECK(c->active && c->wlen > held);
   for (int turn = 0; turn < 200000 && !in.ended && c->wlen; ++turn) lr_read(&srv, fd, &in);
+  CHECK(in.len >= LR_TOTAL);
   for (int turn = 0; turn < 5000 && !memmem(in.bytes + in.len - 200U, 200U, "\"r\":2", 5U); ++turn) lr_read(&srv, fd, &in);
   CHECK(!in.ended && lr_ws_letters(&in, &at) == LR_TOTAL && at == in.len);
   CHECK(memmem(in.bytes + in.len - 400U, 400U, "\"d\":7", 5U) && memmem(in.bytes + in.len - 200U, 200U, "\"r\":2", 5U));
@@ -550,4 +555,49 @@ static FEMU_TEST_NOINLINE void test_large_responses_websocket(void) {
   close(fd);
   free(in.bytes);
   femu_server_destroy(&srv);
+}
+
+/* Frames fill a connection to exactly the bound of its port. The next frame, one byte or more, is still queued whole,
+   and reading goes on; the one after it is refused. */
+static FEMU_TEST_NOINLINE void test_large_responses_websocket_bound(void) {
+  enum { LR_FRAME = 1U << 20, LR_HEADER = 10 };
+  for (size_t last = 1U; last <= 10U; last += 9U) {
+    femu_server_t srv;
+    femu_profile_t profile;
+    rt5_daemon(&srv, &profile, FEMU_PROFILE_EMULATOR, false, false);
+    femu_product_ops_t ops = *srv.product_ops[FEMU_PRODUCT_DATABASE];
+    ops.max_pending_bytes = 0U; /* the default: 64 MiB */
+    srv.product_ops[FEMU_PRODUCT_DATABASE] = &ops;
+    static const char upgrade[] = "GET /.ws?v=5&ns=demo-test HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                                  "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    int fd = m7_connect_loopback(srv.bound_product_port[FEMU_PRODUCT_DATABASE]);
+    m7_send_all(&srv, fd, upgrade, sizeof(upgrade) - 1U);
+    char head[1024];
+    ssize_t got = -1;
+    for (int turn = 0; turn < 5000 && got <= 0; ++turn) {
+      (void)femu_server_step(&srv, 1);
+      got = read(fd, head, sizeof(head));
+    }
+    CHECK(got > 12 && !memcmp(head, "HTTP/1.1 101", 12U));
+    femu_conn_t *c = lr_conn(&srv);
+    femu_conn_ref_t conn = {.index = (size_t)(c - srv.conns), .gen = c->gen};
+    uint8_t *body = malloc(LR_FRAME);
+    CHECK(body);
+    memset(body, 'z', LR_FRAME);
+    const size_t bound = FEMU_PRODUCT_DEFAULT_MAX_PENDING_BYTES;
+    while (bound - (c->wlen - c->wpos) > 2U * LR_FRAME)
+      CHECK(femu_product_ws_send(&srv, conn, FEMU_WS_OP_TEXT, femu_slice_from_bytes(body, LR_FRAME - LR_HEADER)));
+    /* The socket is full, so what is queued from here on stays. */
+    while (c->wlen - c->wpos < bound) {
+      size_t left = bound - (c->wlen - c->wpos), part = left > 70000U ? 65536U : left > 200U ? left - 100U - 4U : left - 2U;
+      CHECK(femu_product_ws_send(&srv, conn, FEMU_WS_OP_TEXT, femu_slice_from_bytes(body, part)));
+    }
+    CHECK(c->wlen - c->wpos == bound);
+    CHECK(femu_product_ws_send(&srv, conn, FEMU_WS_OP_TEXT, femu_slice_from_bytes(body, last)));
+    CHECK(c->active && !c->large_output && c->wlen - c->wpos == bound + 2U + last);
+    CHECK(!femu_product_ws_send(&srv, conn, FEMU_WS_OP_TEXT, femu_slice_from_bytes(body, 1U)) && !c->active);
+    free(body);
+    close(fd);
+    femu_server_destroy(&srv);
+  }
 }

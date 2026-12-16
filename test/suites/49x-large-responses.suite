@@ -7,3 +7,4 @@ test_large_responses_pipeline
 test_large_responses_database
 test_large_responses_event_stream
 test_large_responses_websocket
+test_large_responses_websocket_bound
