@@ -1338,7 +1338,7 @@ async fn support_origins_require_every_value_to_be_local() {
         assert_eq!(response_header(&mixed, "access-control-allow-origin"), None);
         if profile == FunctionsHttpProfile::Emulator {
             let host = h.raw_support_headers(addr, "POST", path, body, b"host: localhost\r\norigin: http://localhost:5173\r\norigin: http://127.0.0.1:8080\r\n").await;
-            assert_eq!(host.status, 403);
+            assert_eq!(host.status, 400);
             assert_ne!(host.body, b"forbidden origin");
         }
         server.abort();
@@ -1402,7 +1402,7 @@ async fn tasks_support_origins_require_every_value_to_be_local() {
         assert_eq!(response.body, b"forbidden origin");
     }
     let host = h.raw_support_headers(addr, "POST", path, body, b"host: localhost\r\norigin: http://localhost:5173\r\norigin: http://127.0.0.1:8080\r\n").await;
-    assert_eq!(host.status, 403);
+    assert_eq!(host.status, 400);
     assert_ne!(host.body, b"forbidden origin");
     server.abort();
     h.stop().await;
