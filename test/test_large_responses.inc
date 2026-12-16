@@ -183,17 +183,27 @@ static void lr_firestore(femu_server_t *srv, femu_profile_t *profile) {
   femu_arena_destroy(&arena);
 }
 
-/* Two answers of 15 MB (Linux sockets take up to 10 MB of them unread) that fit one by one: the second goes over the limit behind the first, and the third waits. */
+/* Connects a client whose sockets hold little. Linux grows them to 10 MB, which would hide what the server still holds. */
+static int lr_connect_narrow(femu_server_t *srv, uint16_t port) {
+  const int room = 262144;
+  int fd = m7_connect_loopback(port);
+  for (int turn = 0; turn < 5000 && !lr_conn(srv); ++turn) (void)femu_server_step(srv, 1);
+  const femu_conn_t *c = lr_conn(srv);
+  CHECK(c && !setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &room, sizeof(room)) && !setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room)));
+  return fd;
+}
+
+/* Two answers of 10 MB that fit one by one: the second goes over the limit behind the first, and the third waits. */
 static void lr_piled_up(femu_server_t *srv) {
-  static const char *const kPaths[] = {FSC_DOCS "/big?pageSize=15", FSC_DOCS "/big?pageSize=15", FSC_DOCS "/big/none"};
-  enum { HALF = 15 * LR_TEXT };
+  static const char *const kPaths[] = {FSC_DOCS "/big?pageSize=10", FSC_DOCS "/big?pageSize=10", FSC_DOCS "/big/none"};
+  enum { HALF = 10 * LR_TEXT };
   lr_input_t in = {malloc(LR_ROOM), 0, false};
   CHECK(in.bytes);
   char request[1024];
   size_t n = 0, at = 0, letters;
   for (int i = 0; i < 3; ++i)
     n += (size_t)snprintf(request + n, sizeof(request) - n, "GET %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\n\r\n", kPaths[i]);
-  int fd = m7_connect_loopback(srv->bound_firestore_port);
+  int fd = lr_connect_narrow(srv, srv->bound_firestore_port);
   m7_send_all(srv, fd, request, n);
   for (int turn = 0; turn < 500; ++turn) (void)femu_server_step(srv, 1);
   const femu_conn_t *c = lr_conn(srv);
@@ -523,7 +533,7 @@ static FEMU_TEST_NOINLINE void test_large_responses_websocket(void) {
   static const char put[] = "{\"t\":\"d\",\"d\":{\"r\":2,\"a\":\"p\",\"b\":{\"p\":\"/big/s\",\"d\":7}}}";
   static const uint8_t mask[] = {1, 2, 3, 4};
   uint8_t frame[256];
-  int fd = m7_connect_loopback(port);
+  int fd = lr_connect_narrow(&srv, port);
   m7_send_all(&srv, fd, upgrade, sizeof(upgrade) - 1U);
   uint8_t *end = NULL;
   for (int turn = 0; turn < 5000 && !end; ++turn) {
@@ -546,7 +556,7 @@ static FEMU_TEST_NOINLINE void test_large_responses_websocket(void) {
   m7_send_all(&srv, fd, (const char *)frame + n / 2U, n - n / 2U);
   for (int turn = 0; turn < 5000 && c->active && c->wlen <= held; ++turn) (void)femu_server_step(&srv, 1);
   CHECK(c->active && c->wlen > held);
-  for (int turn = 0; turn < 200000 && !in.ended && c->wlen; ++turn) lr_read(&srv, fd, &in);
+  for (int turn = 0; turn < 200000 && !in.ended && (c->wlen || in.len < LR_TOTAL); ++turn) lr_read(&srv, fd, &in);
   CHECK(in.len >= LR_TOTAL);
   for (int turn = 0; turn < 5000 && !memmem(in.bytes + in.len - 200U, 200U, "\"r\":2", 5U); ++turn) lr_read(&srv, fd, &in);
   CHECK(!in.ended && lr_ws_letters(&in, &at) == LR_TOTAL && at == in.len);
