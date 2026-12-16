@@ -1785,6 +1785,51 @@ static femu_codec_err_t fs_decode_pb_value(femu_slice_t wire, femu_arena_t *aren
   return err;
 }
 
+/* A value as Firestore stores it: timestamps lose what is below a microsecond, at any depth. The whole
+ * tree is copied. False when the arena is exhausted. */
+static bool fs_stored_value(const femu_value_t *value, femu_arena_t *arena, femu_value_t *out) {
+  *out = *value;
+  if (value->kind == FEMU_VAL_TIMESTAMP) out->u.timestamp_val.nanos -= value->u.timestamp_val.nanos % 1000U;
+  if (value->kind == FEMU_VAL_ARRAY) {
+    size_t count = value->u.array_val.count;
+    femu_value_t *items = count ? femu_arena_calloc(arena, count, sizeof(*items)) : NULL;
+    if (count && !items) return false;
+    for (size_t i = 0; i < count; ++i)
+      if (!fs_stored_value(&value->u.array_val.items[i], arena, &items[i])) return false;
+    out->u.array_val.items = items;
+  }
+  if (value->kind == FEMU_VAL_MAP) {
+    size_t count = value->u.map_val.count;
+    femu_map_entry_t *entries = count ? femu_arena_calloc(arena, count, sizeof(*entries)) : NULL;
+    femu_value_t *values = count ? femu_arena_calloc(arena, count, sizeof(*values)) : NULL;
+    if (count && (!entries || !values)) return false;
+    for (size_t i = 0; i < count; ++i) {
+      if (!fs_stored_value(value->u.map_val.entries[i].value, arena, &values[i])) return false;
+      entries[i] = value->u.map_val.entries[i];
+      entries[i].value = &values[i];
+    }
+    out->u.map_val.entries = entries;
+  }
+  return true;
+}
+
+/* Whether fs_stored_value would change anything: most documents hold no such timestamp, and are not copied. */
+static bool fs_below_micros(const femu_value_t *value) {
+  if (value->kind == FEMU_VAL_TIMESTAMP) return value->u.timestamp_val.nanos % 1000U != 0U;
+  if (value->kind == FEMU_VAL_ARRAY)
+    for (size_t i = 0; i < value->u.array_val.count; ++i)
+      if (fs_below_micros(&value->u.array_val.items[i])) return true;
+  if (value->kind == FEMU_VAL_MAP)
+    for (size_t i = 0; i < value->u.map_val.count; ++i)
+      if (fs_below_micros(value->u.map_val.entries[i].value)) return true;
+  return false;
+}
+
+static bool fs_cut_to_micros(femu_value_t *value, femu_arena_t *arena) {
+  femu_value_t whole = *value;
+  return !fs_below_micros(&whole) || fs_stored_value(&whole, arena, value);
+}
+
 static bool json_to_value_depth(const femu_json_val_t *jv,
                                 femu_arena_t *arena,
                                 uint32_t depth,
@@ -2008,7 +2053,8 @@ static bool fs_pipeline_literal(const femu_json_val_t *jv, femu_arena_t *arena, 
   const char *saved = s_fs_map_detail;
   bool ok = json_to_value_depth(jv, arena, 0U, out, io_oom, true);
   s_fs_map_detail = saved;
-  return ok;
+  if (ok && !fs_cut_to_micros(out, arena)) *io_oom = true;
+  return ok && !*io_oom;
 }
 
 bool femu_fs_json_to_value(const femu_json_val_t *jv, femu_arena_t *arena, femu_value_t *out_val) {
@@ -4247,6 +4293,7 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
     return FEMU_SVC_ERR_OOM;
   }
   ndoc.fields_map = *fields_map;
+  if (!fs_cut_to_micros(&ndoc.fields_map, arena)) return FEMU_SVC_ERR_OOM;
   ndoc.create_time = ts;
   ndoc.update_time = ts;
 
@@ -4362,6 +4409,7 @@ static femu_svc_err_t fs_update_doc(femu_services_t *svc,
   } else {
     merged = *fields_map;
   }
+  if (!fs_cut_to_micros(&merged, arena)) return FEMU_SVC_ERR_OOM;
   if (fs_fields_refused(svc, arena, doc_name, &merged, true) || !validate_fields_map_write(&merged) ||
       !fs_document_within_size_limit(doc_name, &merged)) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -9489,12 +9537,18 @@ static bool apply_field_transforms_ast(const femu_field_transform_t *tfs,
       results[t] = res_v;
     } else if (tf->kind == FEMU_FT_APPEND_MISSING || tf->kind == FEMU_FT_REMOVE_ALL) {
       if (tf->operand.kind != FEMU_VAL_ARRAY) return false;
+      /* An element is compared, and kept, as it would be stored. */
+      femu_value_t operand = tf->operand;
+      if (!fs_cut_to_micros(&operand, arena)) {
+        if (out_oom != NULL) *out_oom = true;
+        return false;
+      }
       const femu_value_t *base_items =
           (old_v != NULL && old_v->kind == FEMU_VAL_ARRAY) ? old_v->u.array_val.items : NULL;
       size_t base_cnt =
           (old_v != NULL && old_v->kind == FEMU_VAL_ARRAY) ? old_v->u.array_val.count : 0U;
-      const femu_value_t *op_items = tf->operand.u.array_val.items;
-      size_t op_cnt = tf->operand.u.array_val.count;
+      const femu_value_t *op_items = operand.u.array_val.items;
+      size_t op_cnt = operand.u.array_val.count;
 
       size_t max_out = (tf->kind == FEMU_FT_APPEND_MISSING) ? (base_cnt + op_cnt) : base_cnt;
       femu_value_t *out_items = NULL;
@@ -11225,6 +11279,10 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         }
       } else {
         merged = op->update_fields;
+      }
+      if (!fs_cut_to_micros(&merged, arena)) {
+        femu_btree_destroy(out_final_tree);
+        return FEMU_SVC_ERR_OOM;
       }
 
       bool tf_oom = false;

@@ -18,6 +18,8 @@ REFUSALS = ("Stage 'collection_group(", "Stage 'documents(", "Expected collectio
             "The 'add_fields(...)' stage", "The 'distinct(...)' stage", "The 'aggregate(...)' stage", "The 'union(...)' stage",
             "Index field `", "Invalid empty property path", "The argument ", "map key", "map_set keys ", "Cannot join non-string types.",
             "The 'element_alias' argument", "log(...) base", "timestamp_trunc(...) given an invalid timezone", "timestamp_extract(...) given an invalid timezone")
+# A function's own refusal of a value: "abs(...) cannot be used on ...".
+VALUE_REFUSAL = re.compile(r"[a-z_0-9]+\(\.\.\.\) ")
 
 
 def plain(name):
@@ -135,7 +137,7 @@ def generate(reference):
             body = answer["body"]
             error = (body[0] if isinstance(body, list) else body).get("error", {})
             message = error.get("message", "")
-            if error.get("status") != "INVALID_ARGUMENT" or not message.startswith(REFUSALS):
+            if error.get("status") != "INVALID_ARGUMENT" or not (message.startswith(REFUSALS) or VALUE_REFUSAL.match(message)):
                 continue
             # The request's own database stands for the recorded one.
             message = message.replace("projects/demo-fs-query-index/databases/entpipe1", "projects/~/databases/~")

@@ -1350,8 +1350,23 @@ def expression_edges(profile):
             requests[f"edge map {label} {kind} distinct"] = pipeline(odd, stage("distinct", mapping({"x": call})))
             requests[f"edge map {label} {kind} group"] = pipeline(odd, stage("aggregate", mapping({"c": function("count")}), mapping({"x": call})))
             requests[f"edge map {label} {kind} catch"] = pipeline(odd, stage("select", mapping({"x": function("if_error", call, one)})))
+    # A key or a value that the function around the map binds.
+    bound = {"variableReferenceValue": "v"}
+    for label, body in {"key": function("map", bound, one), "value": function("map", text("k"), bound),
+                        "second key": function("map", text("k"), one, bound, two), "late literal": function("map", one, one, bound, two),
+                        "inner": function("map", text("k"), function("map", bound, one))}.items():
+        for name in ("array_transform", "array_filter"):
+            for of, values in (("text", array(text("a"), text("b"))), ("long", array(one)), ("none", array())):
+                probe(f"{name} map {label} {of}", function(name, values, text("v"), body))
+    unknown = function("no_such_function", one)
+    for label, fields in {"key then unknown": {"a": function("map", s, one), "b": unknown},
+                          "type then key": {"a": function("map", one, function("map", s, two))},
+                          "key then type": {"a": function("map", s, function("map", one, two))},
+                          "two": {"a": function("map", one, one), "b": function("map", s, one)}}.items():
+        for name in ("select", "add_fields", "distinct"):
+            requests[f"edge map order {label} {name}"] = pipeline(odd, stage(name, mapping(fields)))
     items = array(integer(10), integer(20), integer(30))
-    for at in (-4, -3, -1, 0, 2, 3, 4):
+    for at in (-(2**63), -4, -3, -1, 0, 2, 3, 4, 2**63 - 1):
         for name in ("array_get", "offset"):
             probe(f"{name} {at}", function(name, items, integer(at)))
         for name in ("array_first_n", "array_last_n", "maximum_n", "minimum_n"):
@@ -1363,6 +1378,42 @@ def expression_edges(profile):
         for name in ("round", "trunc", "pow", "log"):
             for value in (integer(1250), integer(-1250), double(12.5), double(-12.5), two):
                 probe(f"{name} {at} {next(iter(value.values()))}", function(name, value, integer(at)))
+    # Places around the limits of the two kinds of numbers.
+    for at in (-400, -309, -308, -20, -19, -18, -17, -16, -15, 1, 14, 15, 16, 300, 308, 309, 400):
+        for value in (integer(1250), integer(2**63 - 1), integer(-(2**63)), double(12.5), double(-1.005), double(1e300), double(5e-324),
+                      double("NaN"), double("Infinity"), double("-Infinity"), double(-0.0)):
+            for name in ("round", "trunc"):
+                probe(f"{name} {at} {next(iter(value.values()))}", function(name, value, integer(at)), (("rows", odd),))
+    # Every function of numbers, at the special values of both kinds.
+    numbers = {str(v): double(v) for v in ("NaN", "Infinity", "-Infinity", -0.0, 0.0, 5e-324, 1e300, 2.5, -2.5, 0.5, 710.5, -745.5)}
+    numbers.update({str(v): integer(v) for v in (2**63 - 1, -(2**63), 0, 2, -1, 7)})
+    on_row = (("rows", odd),)
+    for name in ("abs", "ceil", "floor", "round", "trunc", "sqrt", "exp", "ln", "log", "log10", "negate",
+                 "unix_seconds_to_timestamp", "unix_millis_to_timestamp", "unix_micros_to_timestamp"):
+        for label, value in numbers.items():
+            probe(f"{name} alone {label}", function(name, value), on_row)
+    for name in ("add", "subtract", "multiply", "divide", "mod", "pow", "log"):
+        for left, right in itertools.product(numbers, repeat=2):
+            probe(f"{name} of {left} {right}", function(name, numbers[left], numbers[right]), on_row)
+    for name in ("sum", "maximum", "minimum"):
+        for left, right in itertools.product(numbers, repeat=2):
+            probe(f"{name} of {left} {right}", function(name, array(numbers[left], numbers[right])), on_row)
+    ends = {f"{sec}.{nanos}": {"timestampValue": time} for sec, nanos, time in (
+        ("first", 0, "0001-01-01T00:00:00Z"), ("last", 9, "9999-12-31T23:59:59.999999999Z"), ("before 1970", 5, "1969-12-31T23:59:59.500000001Z"),
+        ("1970", 0, "1970-01-01T00:00:00Z"), ("now", 1, "2026-12-17T01:02:03.000001Z"))}
+    for seconds in (-62135596801, -62135596800, 253402300799, 253402300800):
+        for name, scale in (("seconds", 1), ("millis", 1000), ("micros", 1000000)):
+            for off in (-1, 0, 1, scale - 1):
+                probe(f"unix {name} {seconds} {off}", function(f"unix_{name}_to_timestamp", integer(seconds * scale + off)), on_row)
+    for label, instant_at in ends.items():
+        for name in ("seconds", "millis", "micros"):
+            probe(f"to unix {name} {label}", function(f"timestamp_to_unix_{name}", instant_at), on_row)
+        for unit in ("microsecond", "millisecond", "second", "minute", "hour", "day"):
+            for count in (-(2**63), -1, 0, 1, 2**63 - 1):
+                for name in ("timestamp_add", "timestamp_subtract"):
+                    probe(f"{name} {label} {unit} {count}", function(name, instant_at, text(unit), integer(count)), on_row)
+            for other, second in ends.items():
+                probe(f"timestamp_diff {label} {other} {unit}", function("timestamp_diff", instant_at, second, text(unit)), on_row)
     for key in ("k", "z", "", "kk"):
         for label, container in [("one", mapping({"k": one})), ("two", mapping({"a": two, "k": one})), ("empty", mapping({}))]:
             for name in ("get_field", "map_get"):
@@ -1668,7 +1719,7 @@ def collect(binary, reference):
                 for name, (method, path, data) in {**setup, **cases}.items():
                     request = data.hex() if method == "GRPC" else encode(data)
                     # Probes with their own document sets must retain requests also run against the common seeds.
-                    key = (probe if probe in (aggregate_recorded_shape, pipeline_sources, pipeline_expressions) else None, method, path, request)
+                    key = (probe if probe in (aggregate_recorded_shape, pipeline_sources, pipeline_expressions, expression_edges) else None, method, path, request)
                     if name not in setup and key in seen:
                         dropped += 1
                         continue
@@ -1677,6 +1728,9 @@ def collect(binary, reference):
                     if name in setup and status != 200:
                         raise RuntimeError((group, name, status, body))
                     rows[profile, group, name] = (method, path, request, status, normalize(body))
+                # The next service may be given the same port.
+                if host in OPEN:
+                    OPEN.pop(host).close()
             print(
                 profile,
                 group,
