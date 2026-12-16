@@ -1260,6 +1260,9 @@ def pipeline_expressions(profile):
             bad = function(inner, field_ref("z")) if inner == "not" else function(inner, field_ref("z"), ONE)
             probe(f"{op} row {inner} last", function(op, deciding, bad))
             probe(f"{op} row {inner} first", function(op, bad, deciding))
+            for order, expr in [("last", function(op, deciding, bad)), ("first", function(op, bad, deciding))]:
+                probes[f"operand where {op} {inner} {order}"] = pipeline(odd, stage("where", expr))
+                probes[f"operand sort {op} {inner} {order}"] = pipeline(odd, sort(expr))
     deep = ONE
     for _ in range(18):
         deep = {"arrayValue": {"values": [deep]}}

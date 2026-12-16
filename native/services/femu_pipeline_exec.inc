@@ -1245,7 +1245,8 @@ static bool fs_operand_slice(svc_buf_t *buf, femu_slice_t text) {
   return sbuf_put(buf, text.ptr, room + 1);
 }
 
-/* Diagnostic text is built from byte slices so even embedded NULs survive JSON quoting. */
+/* Diagnostic text is built from byte slices so even embedded NULs survive JSON quoting. It stops at FS_OPERAND_LIMIT,
+   so an operand of an unobserved form behind it is not looked for: the call is refused with the same status. */
 static bool fs_operand_text(svc_buf_t *buf, const femu_json_val_t *arg, femu_arena_t *arena, unsigned depth, bool grpc, bool *oom) {
   if (buf->len > FS_OPERAND_LIMIT) return true;
   if (depth > 32) return false;

@@ -21142,6 +21142,25 @@ static void check_pipeline_wire_errors(void) {
       CHECK(fsc_has(body, over ? "000...\\\" for function" : "000Z\\\" for function"));
       CHECK(!fsc_has(body, "END"));
     }
+    /* The text stops at 8,192 bytes: between characters, after a NUL as well, and without a quote for an array. */
+    static const struct {
+      const char *before, *end, *after, *shown;
+      unsigned digits;
+    } cuts[] = {
+      {"{\"stringValue\":\"", "YEND", "\"}", "00Y...\\\" for function", 8191},
+      {"{\"stringValue\":\"", "\xf0\x9f\x98\x80" "END", "\"}", "000...\\\" for function", 8189},
+      {"{\"stringValue\":\"\\u0000", "YEND", "\"}", "00Y...\\\" for function", 8190},
+      {"{\"arrayValue\":{\"values\":[{\"stringValue\":\"", "END", "\"}]}}", "000... for function", 8200},
+      {"{\"arrayValue\":{\"values\":[{\"stringValue\":\"", "", "\"},{\"stringValue\":\"END\"}]}}", "000... for function", 8200},
+    };
+    for (size_t i = 0; i < sizeof(cuts) / sizeof(*cuts); ++i) {
+      snprintf(request, sizeof(request),
+               "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},"
+               "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"exists\","
+               "\"args\":[%s%0*d%s%s]}}}}}]}]}}}", cuts[i].before, (int)cuts[i].digits, 0, cuts[i].end, cuts[i].after);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (strict ? 501U : 400U));
+      CHECK(fsc_has(body, cuts[i].shown) && !fsc_has(body, "END"));
+    }
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
       char expected[512];
       snprintf(expected, sizeof(expected), "[{\"error\":{\"code\":%u,\"message\":\"%s%s\",\"status\":\"%s\"}}]",
