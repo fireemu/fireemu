@@ -1293,4 +1293,62 @@ mod snapshot_tests {
             .unwrap();
         assert_eq!(search_term("before")[0].results.len(), 1);
     }
+
+    #[test]
+    fn restore_databases_invalidates_warm_text_search_cache() {
+        let (local, _, parent) = fixture();
+        for i in 1..40 {
+            seed_named(&local, &format!("d{i:02}"), "catalog widget", "body");
+        }
+        let saved = local.snapshot_databases();
+
+        let search_term = |term: &str| {
+            let mut plan = compiled(&parent);
+            plan.search.as_mut().unwrap().query =
+                SearchQuery::parse(term, fireemu_adapter_support::lexical::tokenize_query).unwrap();
+            execute(
+                &local,
+                &parent,
+                plan,
+                &allow_all_reads,
+                Unrecorded::OfficialEmulator,
+            )
+            .unwrap()
+        };
+        let cached = || {
+            local
+                .text_search_configuration()
+                .unwrap()
+                .unwrap()
+                .search_cache
+                .lock()
+                .unwrap()
+                .entry
+                .as_ref()
+                .and_then(|(_, index)| index.clone())
+        };
+
+        // Warm the cache (two hits).
+        assert_eq!(search_term("before")[0].results.len(), 1);
+        assert_eq!(search_term("before")[0].results.len(), 1);
+        let warm = cached().expect("second hit warms text search cache");
+
+        // Mutate target collection and warm again.
+        seed_named(&local, "d01", "before extra", "body");
+        assert_eq!(search_term("before")[0].results.len(), 2);
+        assert_eq!(search_term("before")[0].results.len(), 2);
+        let mutated_warm = cached().expect("second hit after edit warms cache");
+        assert!(!Arc::ptr_eq(&warm, &mutated_warm));
+
+        // Restoring the saved snapshot bumps epoch and must not serve stale cached results.
+        local.restore_databases(saved).unwrap();
+        assert_eq!(search_term("before")[0].results.len(), 1);
+        assert!(
+            cached().is_none(),
+            "first search after restore must miss stale cache"
+        );
+        assert_eq!(search_term("before")[0].results.len(), 1);
+        let after_restore = cached().expect("second hit after restore retains fresh cache");
+        assert!(!Arc::ptr_eq(&mutated_warm, &after_restore));
+    }
 }

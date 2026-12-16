@@ -2913,3 +2913,182 @@ async fn waiting_webchannel_writes_preserve_deadlines_and_reset_guards() {
         });
     }
 }
+
+/// Under production's `TokenSemantics::Firestore` contract (recorded in `AUTH-FS-CROSS`),
+/// revoking a user's Auth session does not terminate an already-open WebChannel listener while
+/// its ID token remains unexpired—in either streaming (`CI=0`) or forced-long-polling (`CI=1`)
+/// mode.
+#[tokio::test]
+async fn revoking_a_session_keeps_an_open_webchannel_listener_alive_in_both_modes() {
+    let rules_source = "rules_version = '2';\nservice cloud.firestore { match /databases/{d}/documents { match /private/{uid} { allow read, write: if request.auth != null && request.auth.uid == uid; } match /other/{id} { allow read, write: if true; } } }";
+    for long_polling in [false, true] {
+        let gateway = Gateway {
+            enforce_limits: true,
+            ctx: PlanningContext {
+                edition: FirestoreEdition::Standard,
+                api_mode: FirestoreApiMode::Native,
+                policy: IndexValidationPolicy::Production,
+            },
+            indexes: IndexSet::default(),
+        };
+        let start = LogicalInstant::from_unix_seconds(1_788_004_860);
+        let clock = Arc::new(Mutex::new(VirtualClock::new(start)));
+        let local = Arc::new(LocalBackend::new(gateway.clone(), clock.clone(), 7));
+        let auth = Arc::new(Mutex::new(AuthStore::new(
+            "demo-app",
+            SplitMix64::new(5),
+            TotpPolicy::default(),
+        )));
+        let (uid, token) = {
+            let mut store = auth.lock().unwrap();
+            let uid = store
+                .create_user_with_id(
+                    NewUser::email("primary@example.com"),
+                    Some("primary"),
+                    start,
+                )
+                .unwrap();
+            let token = encode_unsigned(&store.id_token_claims(&uid, None, start).unwrap());
+            (uid, token)
+        };
+        let enforcer = RulesEnforcer::new(
+            Arc::new(RulesetSlot::new(
+                LoadedRules::from_source(rules_source).unwrap(),
+            )),
+            auth.clone(),
+            clock.clone(),
+        )
+        .with_token_semantics(TokenSemantics::Firestore)
+        .with_token_acceptance(TokenAcceptance::Verified)
+        .with_listen_stream_lifetime(true);
+        let hub = Hub::new(Arc::new(RestState {
+            local: local.clone(),
+            gateway: Arc::new(gateway),
+            rules: Some(Arc::new(enforcer)),
+            app_check: None,
+            control_token: None,
+        }));
+        commit(&local, vec![set_write("private/primary", 1)]);
+        let doc_target = json!({
+            "database": DB,
+            "addTarget": {
+                "targetId": 11,
+                "documents": {
+                    "documents": [format!("{DB}/documents/private/primary")]
+                }
+            }
+        })
+        .to_string();
+        let (status, headers, _) = full(hub.handle(&ChannelRequest {
+            kind: StreamKind::Listen,
+            method: "POST".to_owned(),
+            params: params(&[("database", DB), ("VER", "8"), ("RID", "1")]),
+            authorization: Some(format!("Bearer {token}")),
+            app_check: Vec::new(),
+            origin: None,
+            body: form(&[
+                ("count", "1"),
+                ("ofs", "0"),
+                ("req0___data__", &doc_target),
+            ]),
+        }));
+        assert_eq!(status, 200);
+        let sid = headers
+            .into_iter()
+            .find(|(key, _)| *key == "x-http-session-id")
+            .map(|(_, value)| value)
+            .unwrap();
+
+        let revoke_at = LogicalInstant::from_unix_seconds(1_788_004_862);
+        if long_polling {
+            let initial = read_long_poll(&hub, &sid, 0).await;
+            let initial_aid = last_array_id(&initial);
+            clock.lock().unwrap().advance_to(revoke_at).unwrap();
+            auth.lock().unwrap().revoke_tokens(&uid, revoke_at).unwrap();
+            // Unrelated commit triggers refresh_all() on open listeners.
+            commit(&local, vec![set_write("other/b", 10)]);
+            // Subsequent update on the watched document must still be delivered without error.
+            commit(&local, vec![set_write("private/primary", 2)]);
+            let next = read_long_poll(&hub, &sid, initial_aid).await;
+            let payloads = response_payloads(&next);
+            assert!(
+                payloads.iter().all(|p| p.get("error").is_none()),
+                "long-polling listener must not terminate on revocation: {payloads:?}"
+            );
+            assert!(
+                payloads.iter().any(|p| {
+                    p.pointer("/documentChange/document/fields/revision/integerValue")
+                        == Some(&json!("2"))
+                }),
+                "long-polling listener must deliver post-revocation update: {payloads:?}"
+            );
+        } else {
+            let ChannelResponse::Stream { mut body, .. } = hub.handle(&ChannelRequest {
+                kind: StreamKind::Listen,
+                method: "GET".to_owned(),
+                params: params(&[
+                    ("SID", &sid),
+                    ("RID", "rpc"),
+                    ("AID", "0"),
+                    ("CI", "0"),
+                    ("TYPE", "xmlhttp"),
+                ]),
+                authorization: Some(format!("Bearer {token}")),
+                app_check: Vec::new(),
+                origin: None,
+                body: String::new(),
+            }) else {
+                panic!("expected streamed back channel");
+            };
+            let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(!first_chunk.is_empty());
+
+            clock.lock().unwrap().advance_to(revoke_at).unwrap();
+            auth.lock().unwrap().revoke_tokens(&uid, revoke_at).unwrap();
+            commit(&local, vec![set_write("other/b", 10)]);
+            commit(&local, vec![set_write("private/primary", 2)]);
+
+            let mut saw_update = false;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !saw_update && tokio::time::Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let chunk = tokio::time::timeout(remaining, body.next())
+                    .await
+                    .expect("streaming listener timed out waiting for post-revocation update")
+                    .expect("streaming listener closed unexpectedly after revocation")
+                    .unwrap();
+                for batch in chunks(std::str::from_utf8(&chunk).unwrap()) {
+                    for payload in response_payloads(&batch) {
+                        assert!(
+                            payload.get("error").is_none(),
+                            "streaming listener must not emit error on revocation: {payload:?}"
+                        );
+                        if payload.pointer("/documentChange/document/fields/revision/integerValue")
+                            == Some(&json!("2"))
+                        {
+                            saw_update = true;
+                        }
+                    }
+                }
+            }
+            assert!(
+                saw_update,
+                "streaming listener must deliver post-revocation document update"
+            );
+        }
+
+        let _ = hub.handle(&ChannelRequest {
+            kind: StreamKind::Listen,
+            method: "GET".to_owned(),
+            params: params(&[("SID", &sid), ("TYPE", "terminate")]),
+            authorization: None,
+            app_check: Vec::new(),
+            origin: None,
+            body: String::new(),
+        });
+    }
+}
