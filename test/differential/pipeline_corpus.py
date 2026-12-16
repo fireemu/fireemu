@@ -1083,6 +1083,9 @@ def pipeline_sources(profile):
         if name == "collection_group":
             for i, key in enumerate(["", "c/d", "__x__", "missing", "x" * 1501, ".", "..", "____", "x" * 1500]):
                 variants[f"id{i}"] = [ref(""), string_value(key)]
+            # the ancestor is checked and then ignored: production reads every collection of the id
+            for i, path in enumerate(("/p/a", "/p/b", "/p/none", "/c/a")):
+                variants[f"ancestor{i}"] = [ref(path), string_value("c")]
             variants["short"] = [ref("")]
             variants["bad id"] = [ref(""), ref("/c")]
         if name == "documents":
