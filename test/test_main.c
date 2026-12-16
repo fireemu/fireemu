@@ -21746,6 +21746,7 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc_depth(void) {
 }
 
 #include "test_pipeline_transform.inc"
+#include "test_pipeline_corpus.inc"
 
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_stage_order(void) {
   FILE *matrix = fopen("verification/pict/enterprise-pipeline-stage-order.tsv", "r");
@@ -31347,6 +31348,7 @@ void test_google_json(void);
   X(test_fs_enterprise_pipeline_collection) \
   X(test_fs_enterprise_pipeline_select) \
   X(test_fs_enterprise_pipeline_sort) \
+  X(test_pipeline_corpus) \
   X(test_fs_enterprise_pipeline_transform) \
   X(test_fs_pipeline_argument_shapes) \
   X(test_fs_enterprise_pipeline_stage_order) \

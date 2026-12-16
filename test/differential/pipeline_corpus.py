@@ -1,0 +1,971 @@
+"""Record Firestore probe responses. Run through scripts/with-port-lock.sh from the repo root.
+Pass --reference PATH to record, or add --check --cli PATH for a live comparison.
+Each profile/probe starts a fresh service. TSV columns are profile, probe, case, method,
+path, request, status and response. Setup writes are replayed in order. gRPC rows use
+hex protobuf requests and the status and decoded message trailers checked by the probes.
+Only time metadata varies. The default seed and request order reproduce random sorts.
+"""
+
+import argparse
+import csv
+import http.client
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from contextlib import contextmanager
+from pathlib import Path
+
+from firestore_create_collection_id import server
+from firestore_grpc_kindless_list import lf, vf
+
+DOCS = "/v1/projects/demo-n/databases/(default)/documents"
+OUTPUT = Path("test/data/firestore/pipeline.tsv")
+# JSON responses can contain two successive projections with 750 nested maps each.
+sys.setrecursionlimit(20000)
+
+
+def pipeline(*steps):
+    return "POST", DOCS + ":executePipeline", {"structuredPipeline": {"pipeline": {"stages": list(steps)}}}
+
+
+def stage(name, *args):
+    return {"name": name, "args": list(args)}
+
+
+def mapping(fields):
+    return {"mapValue": {"fields": fields}}
+
+
+def function(name, *args):
+    return {"functionValue": stage(name, *args)}
+
+
+def field_ref(path):
+    return {"fieldReferenceValue": path}
+
+
+def string_value(value):
+    return {"stringValue": value}
+
+
+ONE = {"integerValue": "1"}
+FIELD_N = field_ref("n")
+col = stage("collection", {"referenceValue": "/c"})
+empty = stage("collection", {"referenceValue": "/empty"})
+sel = stage("select", mapping({"n": FIELD_N}))
+
+
+def from_collection(*steps):
+    return pipeline(col, *steps)
+
+
+# Upper argument counts used by the 0.80.2 probe, including its fallback for variadic functions.
+ARITIES = {
+    0: "autogen_document_id rand current_document current_timestamp",
+    1: "namespace storage_size reverse length array_reverse array_length array_first array_last map_keys map_values map_entries document_id collection_id parent not exists is_absent is_error type unix_micros_to_timestamp unix_millis_to_timestamp unix_seconds_to_timestamp timestamp_to_unix_micros timestamp_to_unix_millis timestamp_to_unix_seconds to_lower to_upper char_length byte_length string_reverse abs minimum maximum sum negate floor ceil sqrt vector_length exp ln log10",
+    2: "has_ancestor replace_document_id coalesce cmp get_field offset string_concat equal not_equal less_than less_than_or_equal greater_than greater_than_or_equal array if_absent if_null if_error switch_on array_concat array_get maximum_n minimum_n array_index_of_all array_first_n array_last_n map_remove map_merge map_get map and or xor nor is_type array_contains array_contains_all array_contains_any equal_any not_equal_any like regex_contains regex_match regex_find regex_find_all concat starts_with ends_with string_contains string_index_of string_repeat trim ltrim rtrim split add subtract multiply divide mod round pow dot_product euclidean_distance cosine_distance log trunc",
+    3: "reference_slice array_filter conditional join array_slice array_index_of map_set timestamp_trunc timestamp_extract timestamp_add timestamp_subtract timestamp_diff string_replace_all string_replace_one substring",
+    4: "array_transform",
+}
+
+
+def pipeline_review5(profile):
+    requests = {}
+    opt = function("add", ONE, ONE)
+    opt["functionValue"]["options"] = {"k": ONE}
+    var = lambda k: {"variableReferenceValue": k}
+    order = lambda x, d="ascending": mapping({"expression": x, "direction": string_value(d)})
+
+    def run(key, steps):
+        requests[key] = pipeline(*steps)
+
+    pipe = stage("collection", {"referenceValue": "/pipe"})
+    select = lambda a: stage("select", mapping(a))
+    remove = stage("remove_fields", field_ref("unused"))
+    V = field_ref("v")
+    cases = {
+        "overlap": {"a": V, "a.b": V},
+        "identity": {"__name__": field_ref("__name__")},
+        "long": {"v." * 749 + "vv": V},
+        "quoted": {"\x60" + "v" * 1499 + "\x60": V},
+        "valid": {"a.b": V, "a.c": V},
+    }
+    cases.update(
+        recorded={"m": V, "m.r": V},
+        quotedLong={"`" + "v" * 1500 + "`": V},
+        quotedIdentity={"`__name__`": field_ref("`__name__`")},
+        duplicate={"a": V, "`a`": V},
+        badAlias={"a..b": V},
+    )
+    with Path("verification/pict/pipeline-review5.tsv").open() as table:
+        rows = list(csv.DictReader(table, delimiter="\t"))
+    for src, label in [(pipe, "full"), (empty, "empty")]:
+        for tail in [[], [remove]]:
+            mode = "remove" if tail else "plain"
+            for k, a in cases.items():
+                run(k + " " + label + " " + mode, [src, select(a), *tail])
+            run(
+                "badPath " + label + mode,
+                [src, *([sel] if tail else []), stage("remove_fields", field_ref("a..b"))],
+            )
+    for row in rows:
+        if row["Profile"] == profile:
+            assert "valid " + row["Source"] + " " + row["Tail"] in requests
+    for depth in [22, 750]:
+        run(
+            "deep" + str(depth), [pipe, select({".".join(["a"] * depth): V}), stage("sort", order(field_ref("a")))]
+        )
+    for sign in ["Infinity", "-Infinity"]:
+        run(
+            sign,
+            [
+                empty,
+                stage(
+                    "sort",
+                    order(
+                        mapping(
+                            {
+                                "__type__": string_value("__vector__"),
+                                "value": {"arrayValue": {"values": [{"doubleValue": sign}]}},
+                            }
+                        )
+                    ),
+                ),
+            ],
+        )
+    for k, x in [
+        ("options", opt),
+        ("var", var("x")),
+        ("score", function("score")),
+        ("nope_fn", function("nope_fn")),
+    ]:
+        for step in [
+            select({"s" if k == "score" else "x": x}),
+            stage("distinct", mapping({"x": x})),
+            stage("replace_with", x),
+            stage("unnest", x, field_ref("item")),
+            stage("sort", order(x)),
+        ]:
+            run(k + " " + step["name"], [col, step])
+    for name in ["AND", "Equal"]:
+        run(name, [col, select({"x": function(name, ONE, ONE)})])
+    run("oom64", [pipe, select({"k" + str(i): V for i in range(64)}), stage("remove_fields", field_ref("k0"))])
+    run("oom1", [col, sel, stage("remove_fields", FIELD_N)])
+    limit = stage("limit", {"booleanValue": True})
+    run("extra", [pipe, dict(limit, extra=1)])
+    run("up", [pipe, stage("sort", order(V, "up"))])
+    requests["selector"] = (
+        "POST",
+        DOCS + ":executePipeline",
+        {"newTransaction": {"readOnly": {}}, "structuredPipeline": {"pipeline": {"stages": [pipe, limit]}}},
+    )
+    for high, names in ARITIES.items():
+        for name in names.split():
+            for count in [0, high + 1]:
+                run("arity " + name + " " + str(count), [empty, select({"x": function(name, *([ONE] * count))})])
+    field = lf
+
+    def wire_stage(name, args):
+        return field(1, name.encode()) + b"".join(field(2, arg) for arg in args)
+
+    entry = lambda k, v: field(1, field(1, k) + field(2, v))
+    sort = wire_stage(
+        "sort", [field(6, entry(b"expression", field(19, b"v")) + entry(b"direction", field(17, b"up")))]
+    )
+    aliases = field(6, entry(b"n", field(19, b"n")))
+    remove = wire_stage("remove_fields", [field(19, b"n")])
+    project = wire_stage("select", [aliases])
+    for label, steps in [("project-remove", [project, remove]), ("remove-project", [remove, project])]:
+        msg = field(1, b"projects/demo-n/databases/(default)") + field(
+            2, field(1, b"".join(field(1, x) for x in [wire_stage("collection", [field(5, b"/c")]), *steps]))
+        )
+        requests["grpc " + label] = ("GRPC", "/google.firestore.v1.Firestore/ExecutePipeline", msg)
+    for key, s, extra in [
+        ("selector", wire_stage("limit", [b"\x08\x01"]), field(6, field(2, b""))),
+        ("up", sort, b""),
+    ]:
+        msg = (
+            field(1, b"projects/demo-n/databases/(default)")
+            + field(2, field(1, field(1, wire_stage("collection", [field(5, b"/pipe")])) + field(1, s)))
+            + extra
+        )
+        requests["grpc " + key] = ("GRPC", "/google.firestore.v1.Firestore/ExecutePipeline", msg)
+    return requests
+
+
+def pipeline_sort(profile):
+    requests = {}
+    nested = lambda *a: {"pipelineValue": {"stages": list(a)}}
+    opt = function("add", ONE, ONE)
+    opt["functionValue"]["options"] = {"x": ONE}
+    errors = {
+        "variable": function("add", {"variableReferenceValue": "x"}, ONE),
+        "nested": function("array", nested(col, stage("select", mapping({"x": ONE})))),
+        "map": mapping({"a": FIELD_N}),
+        "array": {"arrayValue": {"values": [FIELD_N]}},
+        "options": opt,
+        "unknown": function("nope", ONE),
+        "arity": function("add", ONE),
+    }
+    bad = function("abs", string_value("bad"))
+    expr = dict(
+        errors,
+        quotedAsc=field_ref("`__name__`"),
+        quoted=field_ref("`__name__`"),
+        name=field_ref("__name__"),
+        path=field_ref("a..b"),
+        rand=function("rand"),
+        autogen=function("autogen_document_id"),
+        add=function("add", FIELD_N, ONE),
+        if_error=function("if_error", bad, ONE),
+        is_error=function("is_error", bad),
+        normal=FIELD_N,
+    )
+    arr = {"arrayValue": {"values": [ONE]}}
+    var = lambda k: {"variableReferenceValue": k}
+    expr.update(
+        bound=function("array_transform", arr, string_value("x"), var("x")),
+        index=function("array_transform", arr, string_value("x"), string_value("i"), var("i")),
+        filtered=function("array_filter", arr, string_value("x"), function("equal", var("x"), ONE)),
+        badAlias=function("array_transform", arr, ONE, ONE),
+        wrongBinding=function("array_transform", arr, string_value("y"), var("x")),
+        literalFn={"arrayValue": {"values": [function("rand")]}},
+        emptyOptions={"functionValue": {"name": "add", "args": [ONE, ONE], "options": {}}},
+    )
+    deep = FIELD_N
+    for i in range(99):
+        deep = function("abs", deep)
+        if i >= 97:
+            expr["depth" + str(i + 3)] = deep
+    order = lambda x, d="ascending", **kw: mapping(dict(expression=x, direction=string_value(d), **kw))
+    sorts = {
+        k: stage("sort", order(v, "descending" if k in ("quoted", "name") else "ascending"))
+        for k, v in expr.items()
+    }
+    sorts.update(
+        zero=stage("sort"),
+        up=stage("sort", order(FIELD_N, "up")),
+        nul=stage("sort", order(FIELD_N, "up\0x")),
+        extra=stage("sort", order(FIELD_N, z=ONE)),
+    )
+
+    def run(key, steps):
+        requests[key] = pipeline(*steps)
+
+    rem = stage("remove_fields", field_ref("__name__"))
+    for k, s in sorts.items():
+        for pos, steps in {
+            "plain": [col, s],
+            "empty": [empty, s],
+            "union": [col, stage("union", nested(col, s))],
+            "where": [col, stage("where", function("equal", ONE, ONE)), s],
+            "limit": [col, s, stage("limit", ONE)],
+            "offset": [col, s, stage("offset", ONE)],
+            "select": [col, s, sel],
+            "remove": [col, s, rem],
+            "projected": [col, sel, s],
+            "removed": [col, rem, s],
+            "afterLimit": [col, stage("limit", ONE), s],
+            "afterOffset": [col, stage("offset", ONE), s],
+            "repeated": [col, sorts["normal"], s],
+            "branchThenSort": [col, stage("union", nested(col, s)), sorts["normal"]],
+            "removeThenSelect": [
+                col,
+                stage("remove_fields", FIELD_N),
+                s,
+                stage("limit", {"integerValue": "2"}),
+                stage("offset", ONE),
+                sel,
+            ],
+            "selectThenRemove": [
+                col,
+                sel,
+                s,
+                stage("limit", {"integerValue": "2"}),
+                stage("offset", ONE),
+                stage("remove_fields", FIELD_N),
+            ],
+            "missingAlias": [col, s, rem, stage("select", mapping({"nested.value": field_ref("absent")}))],
+            "combined": [
+                col,
+                s,
+                stage("limit", {"integerValue": "2"}),
+                stage("offset", ONE),
+                sel,
+                stage("remove_fields", field_ref("n")),
+            ],
+        }.items():
+            run(k + " " + pos, steps)
+    for k, x in errors.items():
+        for src, label in [(col, "full"), (empty, "empty")]:
+            for step in [
+                stage("where", x),
+                stage("select", mapping({"x": x})),
+                stage("add_fields", mapping({"x": x})),
+                stage("aggregate", mapping({"x": function("sum", x)}), mapping({})),
+            ]:
+                run(k + " in " + step["name"] + " " + label, [src, step])
+
+    return requests
+
+
+def pipeline_refusals_2(profile):
+    requests = {}
+    vec = lambda *v: mapping(
+        {"__type__": {"stringValue": "__vector__"}, "value": {"arrayValue": {"values": list(v)}}}
+    )
+    dotted_path = lambda c, n: ".".join([c] * n)
+    x = mapping({"__b__": ONE, "__a__": ONE})
+    y = mapping({"__b__": ONE, "__a__": ONE})
+    y["mapValue"]["extra"] = 1
+    requests["extra none"] = from_collection(stage("select", mapping({"x": x})))
+    requests["extra map"] = from_collection(stage("select", mapping({"x": y})))
+    z = stage("select", mapping({"x": x}))
+    z["extra"] = 1
+    requests["extra stage"] = from_collection(z)
+    requests["extra ok map"] = from_collection(
+        stage("select", {"mapValue": {"fields": {"n": FIELD_N}, "extra": 1}})
+    )
+    z = stage("select", mapping({"n": FIELD_N}))
+    z["extra"] = 1
+    requests["extra ok stage"] = from_collection(z)
+    BAD = {"timestampValue": "bad"}
+    for n, a in {
+        "distinct": [BAD, ONE],
+        "aggregate": [BAD],
+        "union": [BAD, ONE],
+        "sample": [BAD],
+        "unnest": [BAD],
+        "remove_fields": [],
+    }.items():
+        requests["arity " + n] = from_collection(stage(n, *a))
+    for g, h2 in {
+        "geo": {"geoPointValue": {"latitude": 200, "longitude": 0}},
+        "vec": vec(),
+        "bytes": {"bytesValue": "*"},
+        "int": {"integerValue": "x"},
+        "two": {"integerValue": "1", "stringValue": "a"},
+        "unk": {"fooValue": 1},
+    }.items():
+        requests["arity distinct " + g] = from_collection(stage("distinct", h2, ONE))
+    z = stage("distinct", ONE, ONE)
+    z["options"] = {"a": BAD}
+    requests["arity options"] = from_collection(z)
+    e = vec({"doubleValue": 1.0})
+    e["mapValue"]["fields"]["__extra__"] = ONE
+    requests["vec extra"] = from_collection(stage("select", mapping({"x": e})))
+    e = mapping({"__type__": ONE, "__extra__": ONE})
+    requests["tag bad extra"] = from_collection(stage("select", mapping({"x": e})))
+    T = lambda f: (
+        "POST",
+        DOCS + ":commit",
+        {
+            "writes": [
+                {
+                    "transform": {
+                        "document": DOCS[DOCS.index("projects") :] + "/c/t",
+                        "fieldTransforms": [{"fieldPath": f, "increment": ONE}],
+                    }
+                }
+            ]
+        },
+    )
+    for n, f in {
+        "name deep": "__name__." + dotted_path("a", 25),
+        "type deep": "__x__." + dotted_path("a", 25),
+        "late": dotted_path("a", 25) + ".__x__",
+    }.items():
+        requests["transform " + n] = T(f)
+    P = lambda n: {"fieldReferenceValue": n}
+    U = lambda a, b, *r: (
+        "POST",
+        DOCS + ":executePipeline",
+        {
+            "structuredPipeline": {
+                "pipeline": {"stages": a + [stage("union", {"pipelineValue": {"stages": b}})] + list(r)}
+            }
+        },
+    )
+    asc = lambda f, d="ascending": mapping({"direction": {"stringValue": d}, "expression": P(f)})
+    A = [{"name": "collection", "args": [{"referenceValue": "/a"}]}]
+    AB = [{"name": "collection", "args": [{"referenceValue": "/a-b"}]}]
+    requests["names"] = U(A, AB, stage("sort", asc("__name__")))
+    requests["names desc"] = U(A, AB, stage("sort", asc("__name__", "descending")))
+    W = {
+        "fn": function("ascending", P("n")),
+        "int": ONE,
+        "empty": mapping({}),
+        "no dir": mapping({"expression": P("n")}),
+        "no expr": mapping({"direction": {"stringValue": "ascending"}}),
+        "dir int": mapping({"direction": ONE, "expression": P("n")}),
+        "dir bad": mapping({"direction": {"stringValue": "up"}, "expression": P("n")}),
+        "extra": mapping({"direction": {"stringValue": "ascending"}, "expression": P("n"), "zz": ONE, "aa": ONE}),
+        "expr const": mapping({"direction": {"stringValue": "ascending"}, "expression": {"stringValue": "q"}}),
+        "expr fn": mapping(
+            {"direction": {"stringValue": "descending"}, "expression": function("add", P("n"), ONE)}
+        ),
+        "expr nope": mapping({"direction": {"stringValue": "ascending"}, "expression": function("nope", ONE)}),
+        "two dirs": mapping({"direction": {"stringValue": "up"}, "zz": ONE}),
+    }
+    for t, v in W.items():
+        requests["sort " + t] = from_collection(stage("sort", v))
+        requests["sort second " + t] = from_collection(stage("sort", asc("n"), v))
+        requests["sort after where " + t] = from_collection(
+            stage("where", function("equal", P("n"), ONE)), stage("sort", v)
+        )
+        requests["sort after limit " + t] = from_collection(stage("limit", ONE), stage("sort", v))
+    requests["sort none"] = from_collection(stage("sort"))
+    for t, r in {
+        "sort name": stage("sort", asc("__name__")),
+        "sort n": stage("sort", asc("n")),
+        "where": stage("where", function("equal", P("n"), ONE)),
+        "where name": stage("where", function("exists", P("__name__"))),
+        "distinct": stage("distinct", mapping({"n": P("n")})),
+        "aggregate": stage("aggregate", mapping({"k": function("count", P("__name__"))}), mapping({})),
+        "offset": stage("offset", ONE),
+        "limit": stage("limit", {"integerValue": "3"}),
+        "select": stage("select", mapping({"q": P("__name__"), "n": P("n")})),
+        "remove name": stage("remove_fields", P("__name__")),
+        "add": stage("add_fields", mapping({"q": P("n")})),
+    }.items():
+        requests["mix doc+sel " + t] = U([col], [col, sel], r)
+        requests["mix sel+doc " + t] = U([col, sel], [col], r)
+
+    return requests
+
+
+def deep_paths(profile):
+    requests = {}
+    R = DOCS[DOCS.index("projects") :]
+
+    def nest(n, v):
+        for _ in range(n):
+            v = {"mapValue": {"fields": {"v": v}}}
+        return v
+
+    def commit(*w):
+        return ("POST", DOCS + ":commit", {"writes": list(w)})
+
+    for n in (19, 20, 21, 31, 32, 33, 40, 200):
+        fp = ".".join(["v"] * n)
+        d = R + f"/deep/d{n}"
+        requests[f"seed {n}"] = commit({"update": {"name": d, "fields": {"k": {"integerValue": "1"}}}})
+        requests[f"mask del {n}"] = commit(
+            {"update": {"name": d, "fields": {}}, "updateMask": {"fieldPaths": [fp]}}
+        )
+        requests[f"mask set {n}"] = commit(
+            {
+                "update": {"name": d, "fields": {"v": nest(n - 1, {"integerValue": "7"})}},
+                "updateMask": {"fieldPaths": [fp]},
+            }
+        )
+        requests[f"time {n}"] = commit(
+            {
+                "transform": {
+                    "document": d,
+                    "fieldTransforms": [{"fieldPath": fp, "increment": {"integerValue": "1"}}],
+                }
+            }
+        )
+        requests[f"get {n}"] = ("GET", DOCS + f"/deep/d{n}?mask.fieldPaths={fp}", None)
+        requests[f"full {n}"] = ("GET", DOCS + f"/deep/d{n}", None)
+        for k, q in {
+            "select": {"select": {"fields": [{"fieldPath": fp}]}},
+            "order": {"orderBy": [{"field": {"fieldPath": fp}}]},
+            "where": {
+                "where": {
+                    "fieldFilter": {"field": {"fieldPath": fp}, "op": "EQUAL", "value": {"integerValue": "1"}}
+                }
+            },
+        }.items():
+            requests[f"{k} {n}"] = (
+                "POST",
+                DOCS + ":runQuery",
+                {"structuredQuery": {"from": [{"collectionId": "deep"}], **q}},
+            )
+    two = R + "/deep/two"
+    requests["two"] = commit(
+        {
+            "update": {"name": two, "fields": {"k": {"integerValue": "1"}}},
+            "updateMask": {"fieldPaths": [".".join(["v"] * 32 + ["a"]), ".".join(["v"] * 32 + ["b"])]},
+        }
+    )
+    for k, (a, b) in {
+        "doc+doc": ([col], [col]),
+        "doc+sel": ([col], [col, sel]),
+        "sel+doc": ([col, sel], [col]),
+        "sel+sel": ([col, sel], [col, sel]),
+    }.items():
+        requests["union " + k] = (
+            "POST",
+            DOCS + ":executePipeline",
+            {
+                "structuredPipeline": {
+                    "pipeline": {"stages": a + [{"name": "union", "args": [{"pipelineValue": {"stages": b}}]}]}
+                }
+            },
+        )
+    vec = lambda *v: mapping(
+        {"__type__": {"stringValue": "__vector__"}, "value": {"arrayValue": {"values": list(v)}}}
+    )
+    dotted_path = lambda c, n: ".".join([c] * n)
+    requests["r1 stale"] = from_collection(
+        stage(
+            "select",
+            mapping(
+                {
+                    "a": function("is_error", mapping({"__x__": ONE})),
+                    "b": function("divide", ONE, {"integerValue": "0"}),
+                }
+            ),
+        )
+    )
+    for n in (33, 100, 400, 750):
+        requests[f"r2 deep {n}"] = from_collection(stage("add_fields", mapping({dotted_path("a", n): FIELD_N})))
+    for n in (33, 100, 400, 750):
+        requests[f"r2 chain {n}"] = from_collection(
+            stage("add_fields", mapping({dotted_path("a", n): FIELD_N})),
+            stage("select", mapping({dotted_path("b", n): {"fieldReferenceValue": "a"}})),
+        )
+    requests["r2 sel 33"] = from_collection(stage("select", mapping({dotted_path("a", 33): FIELD_N})))
+    requests["r3 extra map"] = from_collection(stage("select", {"mapValue": {"fields": {}, "extra": 1}}))
+    requests["r3 map str"] = from_collection(stage("select", {"mapValue": "x"}))
+    requests["r3 order"] = from_collection(stage("select", mapping({"x": mapping({"__b__": ONE, "__a__": ONE})})))
+    requests["r4 -0"] = from_collection(stage("select", mapping({"x": vec({"doubleValue": -0.0})})))
+    requests["s1 where"] = from_collection(stage("where", function("equal", FIELD_N, ONE)), stage("select", ONE))
+    requests["s1 remove"] = from_collection(stage("remove_fields", FIELD_N), stage("select", ONE))
+    requests["s1 second"] = from_collection(stage("select", mapping({"n": FIELD_N})), stage("select", ONE))
+    requests["s2 agg"] = from_collection(stage("aggregate", mapping({"a": vec()})))
+    requests["s2 distinct"] = from_collection(stage("distinct", {"timestampValue": "bad"}, ONE))
+    requests["s3"] = from_collection(stage("select", mapping({})), stage("limit", {"booleanValue": True}))
+    requests["s4 null"] = from_collection({"name": None, "args": []})
+    requests["s4 empty"] = from_collection({"name": ""})
+    requests["s5"] = from_collection(
+        stage("select", mapping({dotted_path("v", 750) + ".a": FIELD_N, dotted_path("v", 750) + ".b": FIELD_N}))
+    )
+    requests["n1 where inf"] = from_collection(
+        stage("where", function("equal", FIELD_N, vec({"doubleValue": "Infinity"})))
+    )
+
+    return requests
+
+
+def plain_shapes(profile):
+    requests = {}
+    V2 = lambda vals: {
+        "mapValue": {
+            "fields": {"__type__": {"stringValue": "__vector__"}, "value": {"arrayValue": {"values": vals}}}
+        }
+    }
+    ad = lambda *a: {"name": "add_fields", "args": list(a)}
+    G = {"functionValue": {"name": "rand", "args": []}}
+    D = {"doubleValue": 1}
+    select = lambda a: {"name": "select", "args": [a]}
+    for k, step in {
+        "second": ad(mapping({"x": V2([D, FIELD_N, G])})),
+        "second2": ad(mapping({"x": V2([D, G, FIELD_N])})),
+        "arg2": {"name": "where", "args": [{"functionValue": {"name": "equal", "args": [D, V2([])]}}]},
+        "two": {"name": "distinct", "args": [mapping({"a": FIELD_N}), mapping({"x": V2([])})]},
+        "name-num": {"name": 5, "args": [mapping({"x": FIELD_N})]},
+        "noname": {"args": [mapping({"x": FIELD_N})]},
+        "sel-int": select({"integerValue": "1"}),
+        "sel-empty": select({"mapValue": {}}),
+        "sel-str": select({"mapValue": "x"}),
+        "sel-extra": select({"mapValue": {"fields": {"x": FIELD_N}, "y": 1}}),
+        "sel-fields-arr": select({"mapValue": {"fields": []}}),
+        "sel-nofields": select({"mapValue": {"y": 1}}),
+        "limit-str": {"name": "limit", "args": [{"stringValue": "1"}]},
+        "limit-bad": {"name": "limit", "args": [{"integerValue": "x"}]},
+        "limit-dbl": {"name": "limit", "args": [{"doubleValue": 1}]},
+    }.items():
+        requests[k] = from_collection(step)
+    return requests
+
+
+def plain_spelling(profile):
+    requests = {}
+
+    def V(k, v, sn, nul=False):
+        if sn:
+            k = {
+                "fieldReferenceValue": "field_reference_value",
+                "stringValue": "string_value",
+                "mapValue": "map_value",
+                "integerValue": "integer_value",
+            }.get(k, k)
+        d = {k: v}
+        if nul:
+            d["booleanValue"] = None
+        return d
+
+    for tag, sn, nul in (("camel", 0, 0), ("snake", 1, 0), ("null", 0, 1)):
+        reference = V("fieldReferenceValue", "n", sn, nul)
+        sel = {"name": "select", "args": [V("mapValue", {"fields": {"x": reference}}, sn)]}
+        srt = {
+            "name": "sort",
+            "args": [
+                V(
+                    "mapValue",
+                    {"fields": {"expression": reference, "direction": V("stringValue", "ascending", sn, nul)}},
+                    sn,
+                )
+            ],
+        }
+        requests["select " + tag] = from_collection(sel)
+        requests["sort " + tag] = from_collection(srt)
+        requests["both " + tag] = from_collection(srt, sel)
+        requests["remove " + tag] = from_collection({"name": "remove_fields", "args": [reference]})
+        requests["extsort " + tag] = from_collection(
+            {"name": "add_fields", "args": [{"mapValue": {"fields": {"y": reference}}}]}, srt
+        )
+        requests["fnsel " + tag] = from_collection(
+            {
+                "name": "add_fields",
+                "args": [
+                    {
+                        "mapValue": {
+                            "fields": {
+                                "y": {
+                                    "functionValue": {
+                                        "name": "select",
+                                        "args": [{"mapValue": {"fields": {"__type__": {"stringValue": "q"}}}}],
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ],
+            }
+        )
+        B2 = DOCS + ":batchWrite"
+        W = lambda f: {"writes": [{"update": {"name": DOCS[DOCS.index("projects") :] + "/c/z", "fields": f}}]}
+        requests["batch " + tag] = (
+            "POST",
+            B2,
+            W({"a": {"bytes_value" if sn else "bytesValue": "YQ=="}, "b": {"stringValue": 1}}),
+        )
+    return requests
+
+
+def aggregate_recorded_shape(profile):
+    requests = {}
+    agg = {
+        "name": "aggregate",
+        "args": [
+            {
+                "mapValue": {
+                    "fields": {"c": {"functionValue": {"name": "count", "args": [{"fieldReferenceValue": "n"}]}}}
+                }
+            }
+        ],
+    }
+    for n, x in (("absent", {}), ("options-null", {"options": None})):
+        for mode, stages in (("limit", [{"name": "limit", "args": [{"integerValue": "1"}]}]), ("plain", [])):
+            requests[mode + " " + n] = pipeline(col, *stages, {**agg, **x})
+    return requests
+
+
+def unary_malformed(profile):
+    D = "projects/demo-oneof/databases/(default)"
+
+    firestore = "google.firestore.v1.Firestore/"
+    admin = "google.firestore.admin.v1.FirestoreAdmin/"
+    operations = "google.longrunning.Operations/"
+    methods = (
+        [
+            firestore + x
+            for x in [
+                "GetDocument",
+                "ListDocuments",
+                "UpdateDocument",
+                "DeleteDocument",
+                "BatchGetDocuments",
+                "BeginTransaction",
+                "Commit",
+                "Rollback",
+                "RunQuery",
+                "ExecutePipeline",
+                "RunAggregationQuery",
+                "PartitionQuery",
+                "Write",
+                "Listen",
+                "ListCollectionIds",
+                "BatchWrite",
+                "CreateDocument",
+            ]
+        ]
+        + [operations + x for x in ["ListOperations", "GetOperation", "DeleteOperation", "CancelOperation"]]
+        + [
+            admin + x
+            for x in [
+                "CreateIndex",
+                "ListIndexes",
+                "GetIndex",
+                "DeleteIndex",
+                "GetField",
+                "UpdateField",
+                "ListFields",
+                "ExportDocuments",
+                "ImportDocuments",
+                "BulkDeleteDocuments",
+                "CreateDatabase",
+                "GetDatabase",
+                "ListDatabases",
+                "UpdateDatabase",
+                "DeleteDatabase",
+            ]
+        ]
+    )
+    BAD = {
+        "wire1": vf(1, 1),
+        "cut": b"\x0a\x05a",
+        "tag": b"\x80",
+        "len": b"\x0a\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01",
+        "wire2": lf(1, D) + vf(2, 1),
+        "nested8": lf(1, D + "/documents") + lf(8, b"\x08\x80"),
+    }
+    return {rpc + " " + n: ("GRPC", "/" + rpc, msg) for rpc in methods for n, msg in BAD.items()}
+
+
+PROBES = [
+    pipeline_review5,
+    pipeline_sort,
+    pipeline_refusals_2,
+    deep_paths,
+    plain_shapes,
+    plain_spelling,
+    aggregate_recorded_shape,
+    unary_malformed,
+]
+
+
+@contextmanager
+def enterprise(binary, profile, reference):
+    with tempfile.TemporaryDirectory() as tmp:
+        ready = Path(tmp, "ready")
+        config = Path(tmp, "config.json")
+        config.write_text(
+            json.dumps({"schemaVersion": 1, "profile": profile, "firestore": {"edition": "enterprise"}})
+        )
+        args = [
+            binary,
+            "up",
+            "--config",
+            config,
+            "--project",
+            "demo-n",
+            "--only",
+            "firestore",
+            "--ready-file",
+            ready,
+            "--firestore-port",
+            "0",
+            "--http-port",
+            "0",
+            "--owner-stdin",
+        ]
+        if reference:
+            args += ["--ui-port", "0", "--hub-port", "0", "--logging-port", "0"]
+        child = subprocess.Popen(args, cwd=tmp, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists():
+                if child.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(binary)
+                time.sleep(0.02)
+            yield json.loads(ready.read_text())["environment"]["FIRESTORE_EMULATOR_HOST"]
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def seeds(probe):
+    if probe == unary_malformed:
+        return {}
+    docs = [("c/a", "k", "1")]
+    if probe != aggregate_recorded_shape:
+        docs.extend([("c/a", "n", "2"), ("c/b", "n", "1")])
+    if probe == pipeline_review5:
+        docs.append(("pipe/a", "v", "42"))
+    if probe == pipeline_refusals_2:
+        docs.extend([("a?documentId=q", "n", "1"), ("a-b?documentId=q", "n", "1")])
+    return {
+        "seed " + path + " " + key: (
+            "POST" if "?" in path else "PATCH",
+            DOCS + "/" + path,
+            {"fields": {key: {"integerValue": value}}},
+        )
+        for path, key, value in docs
+    }
+
+
+def encode(x):
+    return json.dumps(x, separators=(",", ":"))
+
+
+def send(host, method, path, data):
+    if method == "GRPC":
+        raw = subprocess.check_output(
+            [
+                "curl",
+                "-sS",
+                "--max-time",
+                "10",
+                "--http2-prior-knowledge",
+                "-D",
+                "-",
+                "-o",
+                os.devnull,
+                "-H",
+                "content-type: application/grpc",
+                "-H",
+                "te: trailers",
+                "-H",
+                "Authorization: Bearer owner",
+                "--data-binary",
+                "@-",
+                "http://" + host + path,
+            ],
+            input=struct.pack(">BI", 0, len(data)) + data,
+        )
+        headers = {
+            k.lower(): urllib.parse.unquote(v)
+            for k, sep, v in (line.partition(": ") for line in raw.decode().splitlines())
+            if sep
+        }
+        return int(headers["grpc-status"]), headers.get("grpc-message", "")
+    conn = http.client.HTTPConnection(host, timeout=10)
+    try:
+        conn.request(
+            method, path, encode(data), {"Authorization": "Bearer owner", "Content-Type": "application/json"}
+        )
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read())
+    finally:
+        conn.close()
+
+
+def collect(binary, reference):
+    rows = {}
+    for profile in ("emulator", "strict"):
+        seen = set()
+        for probe in PROBES:
+            group = probe.__name__.replace("_", "-")
+            start = server if probe == unary_malformed else enterprise
+            with start(binary, profile, reference) as host:
+                setup = seeds(probe)
+                cases = probe(profile)
+                dropped = 0
+                for name, (method, path, data) in {**setup, **cases}.items():
+                    request = data.hex() if method == "GRPC" else encode(data)
+                    # Collection c has the same inputs across probes except for the aggregate probe.
+                    key = (probe == aggregate_recorded_shape, method, path, request)
+                    if name not in setup and key in seen:
+                        dropped += 1
+                        continue
+                    seen.add(key)
+                    status, body = send(host, method, path, data)
+                    if name in setup and status != 200:
+                        raise RuntimeError((group, name, status, body))
+                    rows[profile, group, name] = (method, path, request, status, normalize(body))
+            print(
+                profile,
+                group,
+                len(cases) - dropped,
+                "cases,",
+                dropped,
+                "duplicates,",
+                len(setup),
+                "setup",
+                flush=True,
+            )
+    return rows
+
+
+TIMES = {"executionTime", "commitTime", "readTime", "updateTime", "createTime"}
+
+
+def normalize(value):
+    if isinstance(value, list):
+        return [normalize(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: "@time"
+            if key in TIMES and isinstance(item, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:.]+Z", item)
+            else normalize(item)
+            for key, item in sorted(value.items())
+        }
+    return value
+
+
+# ~count:length:literal expands to count repetitions of the next length bytes.
+PATTERNS = ['{"mapValue":{"fields":{"' + key + '":' for key in "abv"] + [
+    '{"functionValue":{"name":"abs","args":[',
+    "]}}",
+    "}",
+    "a.",
+    "b.",
+    "v.",
+    "v",
+]
+RUNS = re.compile("|".join("(?:" + re.escape(p) + "){8,}" for p in PATTERNS))
+
+
+def compact(text):
+    if "~" in text:
+        raise ValueError(text)
+
+    def pack(match):
+        run = match.group()
+        unit = next(p for p in PATTERNS if run.startswith(p))
+        return f"~{len(run) // len(unit)}:{len(unit)}:{unit}"
+
+    return RUNS.sub(pack, text)
+
+
+def render(version, rows):
+    lines = [f"# {version}\t{len(rows)}"]
+    for key, (method, path, request, status, body) in rows.items():
+        lines.append(
+            "\t".join((*key, method, compact(path), compact(request), str(status), compact(encode(body))))
+        )
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference", default=os.environ.get("FEMU_FIREEMU_REFERENCE"), type=Path)
+    parser.add_argument("--cli", default=Path("build/femu_cli"), type=Path)
+    parser.add_argument("--output", default=OUTPUT, type=Path)
+    parser.add_argument("--check", action="store_true", help="compare the two live binaries without writing")
+    args = parser.parse_args()
+    if not args.reference:
+        parser.error("set FEMU_FIREEMU_REFERENCE or pass --reference")
+    ref = args.reference.resolve()
+    version = subprocess.check_output([ref, "--version"], text=True).strip()
+    rows = collect(ref, True)
+    if args.check:
+        actual = collect(args.cli.resolve(), False)
+        differences = 0
+        for key, expected in rows.items():
+            if encode(expected) != encode(actual[key]):
+                differences += 1
+                print(*key, "reference", encode(expected[3:]), "cli", encode(actual[key][3:]))
+        print(len(rows), "rows,", differences, "differences")
+        return int(bool(differences))
+    args.output.write_bytes(render(version, rows).encode())
+    print(args.output, len(rows), "rows")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
