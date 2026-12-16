@@ -6,13 +6,13 @@ uint8_t nondet_byte(void);
 int64_t nondet_int64(void);
 size_t nondet_size(void);
 
-/* Model lookup in a three-key fixture without passing a member array through
+/* `fixture_fields`: femu_services.c now includes the protobuf schema table named `fields`. Model lookup in a three-key fixture without passing a member array through
  * a union. CBMC 6.11 can lose that pointer when lowering the JSON union. */
-static femu_json_val_t fields, kind, value, text, array;
+static femu_json_val_t fixture_fields, kind, value, text, array;
 static bool has_type, has_value, has_string, has_array;
 
 const femu_json_val_t *femu_json_object_get(const femu_json_val_t *obj, femu_slice_t key) {
-  if (obj == &fields) {
+  if (obj == &fixture_fields) {
     if (has_type && femu_slice_eq(key, femu_slice_from_cstr("__type__"))) return &kind;
     if (has_value && femu_slice_eq(key, femu_slice_from_cstr("value"))) return &value;
   }
@@ -50,8 +50,8 @@ void proof_fs_scalar_payload(void) {
 
   size_t tag_count = nondet_byte(), data_count = nondet_byte(), field_count = nondet_byte();
   __CPROVER_assume(tag_count <= 2U && data_count <= 2U && field_count <= 3U);
-  fields.kind = kind.kind = value.kind = array.kind = FEMU_JSON_OBJECT;
-  fields.u.object_val.count = field_count;
+  fixture_fields.kind = kind.kind = value.kind = array.kind = FEMU_JSON_OBJECT;
+  fixture_fields.u.object_val.count = field_count;
   kind.u.object_val.count = tag_count;
   value.u.object_val.count = data_count;
   has_type = nondet_byte() != 0U;
@@ -62,5 +62,5 @@ void proof_fs_scalar_payload(void) {
   __CPROVER_assume((size_t)has_string <= tag_count && (size_t)has_array <= data_count);
   bool exact = field_count == 2U && tag_count == 1U && data_count == 1U &&
                has_type && has_value && has_string && has_array && sentinel;
-  assert(fs_vector_array_payload(&fields) == (exact ? &array : NULL));
+  assert(fs_vector_array_payload(&fixture_fields) == (exact ? &array : NULL));
 }

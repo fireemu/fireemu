@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "femu_diagnostic.h"
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
@@ -24,7 +25,7 @@
 #include <unistd.h>
 
 _Static_assert(FEMU_HUB_SLOT < FEMU_SERVER_MAX_PRODUCT_PORTS, "Hub needs a dedicated listener");
-#define HUB_VERSION "0.79.4"
+#define HUB_VERSION "0.80.0"
 
 static const char *host(const char *bind) {
   return *bind ? bind : "127.0.0.1";
@@ -99,7 +100,7 @@ void femu_hub_publish(femu_server_t *srv, const char *control_host, const char *
   if (n > 0 && (size_t)n < sizeof(body)) {
     reclaim_locator(path);
     if (!femu_ready_file_publish(&srv->hub_locator, path, femu_slice_from_cstr(body)))
-      fprintf(stderr, "note: cannot publish Hub locator at %s; discovery may point elsewhere\n", path);
+      femu_diagnostic_line("note: cannot publish Hub locator at %s; discovery may point elsewhere", path);
   }
 }
 

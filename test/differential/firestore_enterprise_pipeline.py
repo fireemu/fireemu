@@ -1,4 +1,4 @@
-import argparse, csv, json, pathlib, random, subprocess, tempfile, time, urllib.request, urllib.error
+import argparse, csv, hashlib, json, pathlib, random, subprocess, tempfile, time, urllib.request, urllib.error
 
 import firestore_enterprise_pipeline_options as options
 import firestore_enterprise_pipeline_remove as removal
@@ -70,7 +70,15 @@ def case(binary, profile):
             if cli_args.transform_only:
                 def patch(name, fields):
                     assert request(host, "PATCH", path + "/items/" + name, {"fields": fields})[0] == 200
-                return transform.cases(run, collection, patch)
+                results = transform.cases(run, collection, patch)
+                for op in ("regex_find", "regex_find_all"):
+                    for subject, pattern in (("aa", "a*"), ("aab", "a*"), ("aé", "a|$"), ("é界", "a*"), ("aaé界", "(a+)?"), ("éa", "(a+)?")):
+                        expr = transform.function(op, transform.string(subject), transform.string(pattern))
+                        response = run([transform.stage("select", transform.mapping(x=expr))])
+                        if response[0] != 200:
+                            raise AssertionError((op, subject, pattern, response))
+                        results[op, subject, pattern] = response
+                return results
             sort={'name':'sort','args':[{'mapValue':{'fields':{'direction':{'stringValue':'ascending'},'expression':{'fieldReferenceValue':'v'}}}}]}
             badsort={'name':'sort','args':[{'functionValue':{'name':'ascending','args':[{'fieldReferenceValue':'v'}]}}]}
             limit={'name':'limit','args':[{'integerValue':'1'}]}
@@ -422,11 +430,42 @@ def case(binary, profile):
                 try: child.wait(5)
                 except subprocess.TimeoutExpired: child.kill(); child.wait(5)
 
+def digest(response):
+    return hashlib.sha256(json.dumps(response, sort_keys=True).encode()).hexdigest()
+
+
+checks = known_total = 0
+pins = {"cases": {}, "reasons": {}}
+if cli_args.transform_only:
+    pins = json.loads(pathlib.Path(__file__).with_name("pipeline_transform_known_differences.json").read_text())
 for profile in ('emulator', 'strict'):
     reference, native = (case(binary, profile) for binary in BINARIES)
+    if reference.keys() != native.keys():
+        raise AssertionError(f"{profile}: different case sets")
+    known = pins["cases"].pop(profile, {})
+    matched = 0
     for k in reference:
-        print(profile, k, 'match' if reference[k] == native[k] else 'DIFF')
-        if reference[k] != native[k]:
-            print('RUST', json.dumps(reference[k], ensure_ascii=False))
-            print('C   ', json.dumps(native[k], ensure_ascii=False))
-    assert reference == native, "Enterprise REST pipeline results differ"
+        if reference[k] == native[k]:
+            print(profile, k, 'match')
+            continue
+        pin = known.pop(str(k), None)
+        if (pin and pins["reasons"][pin["reason"]].strip()
+                and digest(reference[k]) == pin["reference"] and digest(native[k]) == pin["native"]):
+            matched += 1
+            print(profile, k, 'known', pin["reason"])
+            continue
+        print(profile, k, 'DIFF')
+        print('RUST', json.dumps(reference[k]))
+        print('C   ', json.dumps(native[k]))
+        raise AssertionError("Enterprise REST pipeline results differ")
+    if known:
+        raise AssertionError(f"{profile}: stale differences {list(known)}")
+    if cli_args.transform_only:
+        checks += len(reference)
+        known_total += matched
+        print(f"{profile}: {len(reference)} cases, {matched} known differences")
+if pins["cases"]:
+    raise AssertionError("stale pipeline profiles")
+if cli_args.transform_only:
+    print(f"known differences: {known_total}")
+    print(f"{checks} checks, 0 failures")

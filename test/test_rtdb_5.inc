@@ -919,7 +919,7 @@ static void rt5_retarget(const char *token, const char *project, char *out, size
     char *at = strstr(in, k_from[k]);
     CHECK(at != NULL);
     *at = '\0';
-    snprintf(text, sizeof(text), "%s%s%s", in, to[k], at + strlen(k_from[k]));
+    CHECK((size_t)snprintf(text, sizeof(text), "%s%s%s", in, to[k], at + strlen(k_from[k])) < sizeof(text));
     snprintf(in, sizeof(in), "%s", text);
   }
   CHECK(femu_base64url_encode(femu_slice_from_cstr("{\"alg\":\"none\",\"typ\":\"JWT\"}"), &arena, &head) == FEMU_CRYPTO_OK);
@@ -1655,7 +1655,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_request_table(void) {
   size_t durations = 0U, decodes = 0U, differ = 0U;
   while (fgets(line, sizeof(line), fp) != NULL) {
     line[strcspn(line, "\n")] = '\0';
-    char *cols[4];
+    char *cols[4] = {0};
     size_t n = rt5_split(line, cols, 4U);
     CHECK(n == 3U || n == 4U);
     size_t in_len = rt5_hex_bytes(cols[1], in, sizeof(in));
@@ -1667,7 +1667,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_request_table(void) {
                                                  : err == FEMU_RTDB_DURATION_FORMAT;
       if (!same) {
         differ++;
-        if (differ < 10U) fprintf(stderr, "request-table: duration %s: want %s %s, got %d %lld\n", cols[1], cols[2], cols[3], (int)err, (long long)nanos);
+        if (differ < 10U) fprintf(stderr, "request-table: duration %s: want %s %s, got %d %lld\n", cols[1], cols[2], n == 4U ? cols[3] : "", (int)err, (long long)nanos);
       }
       durations++;
     } else {

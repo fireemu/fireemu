@@ -4,6 +4,7 @@ import argparse
 from collections import defaultdict
 import csv
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -21,19 +22,20 @@ PADDING = {"Ascii": " \t", "NoBreak": "\u00a0", "EmSpace": "\u2003", "Ideographi
 
 def value(case):
     padding = PADDING[case["Padding"]]
-    kept = padding if case["Padding"] == "ZeroWidth" else ""
+    whitespace = " \t" + PADDING["AllMultibyte"][1:]
+    left, right = padding.lstrip(whitespace), padding.rstrip(whitespace)
     form = case["Form"]
     if form == "Quoted":
         return f'"{padding}ok{padding}" # ignored', f"{padding}ok{padding}"
     if form == "LeadingQuote":
-        expected = "ok" if case["Padding"] == "Ascii" else f'{kept}"ok"{kept}'
+        expected = "ok" if not left else f'{left}"ok"{right}'
         return f'{padding}"ok"{padding} # ignored', expected
     if form == "Internal":
-        return f"{padding}one{padding}two{padding}", f"{kept}one{padding}two{kept}"
+        return f"{padding}one{padding}two{padding}", f"{left}one{padding}two{right}"
     if form == "Blank":
-        return f"{padding} # ignored", kept
+        return f"{padding} # ignored", left.rstrip(whitespace)
     comment = " # ignored" if form == "Comment" else ""
-    return f"{padding}ok{padding}{comment}", f"{kept}ok{kept}"
+    return f"{padding}ok{padding}{comment}", f"{left}ok{right}"
 
 
 def invoke(root, binary, reference, modules, portctl, profile, env_file, rows):
@@ -69,8 +71,13 @@ exports.readValues = onRequest((req, res) => {{
     argv = [sys.executable, str(portctl), "run", "--service", "functions-dotenv-space", "--range",
             "24500-24699", "--random", "--", sys.executable, "-c", launcher, *argv]
     log = root / "daemon.log"
+    env = os.environ.copy()
+    if reference:
+        env.setdefault("FIREEMU_RUNNER_NODE", str(modules.parent.parent / "tools/runner-node/index.mjs"))
+    else:
+        env.pop("FIREEMU_RUNNER_NODE", None)
     with log.open("wb") as diagnostic:
-        child = subprocess.Popen(argv, cwd=source, stdin=subprocess.PIPE, stdout=diagnostic,
+        child = subprocess.Popen(argv, env=env, cwd=source, stdin=subprocess.PIPE, stdout=diagnostic,
                                  stderr=subprocess.STDOUT)
         try:
             limit = time.monotonic() + 20
@@ -105,6 +112,7 @@ def main():
     parser.add_argument("--portctl", type=Path, required=True)
     parser.add_argument("--required-cases", action="store_true", help="Run the mandatory PICT cases")
     args = parser.parse_args()
+    pins = json.loads(Path(__file__).with_name("functions_dotenv_known_differences.json").read_text())
     groups = defaultdict(list)
     suffix = ".seed.tsv" if args.required_cases else ".tsv"
     with (ROOT / "verification/pict" / f"functions-dotenv-unquoted-space{suffix}").open() as matrix:
@@ -113,21 +121,31 @@ def main():
             groups[case["Profile"], case["File"]].append((number, case))
     with tempfile.TemporaryDirectory(prefix="functions-dotenv-space-") as scratch:
         root = Path(scratch)
-        failures = []
+        observed = []
+        fixtures = ["FOO=" + value(case)[0] + "\n" for case in rows]
+        expected = subprocess.check_output(
+            ["node", ROOT / "tools/schedule/env.cjs", args.node_modules.resolve().parent.parent],
+            input=json.dumps(fixtures), text=True).splitlines()
+        assert len(expected) == len(rows)
         for index, ((profile, env_file), cases) in enumerate(groups.items()):
             reference, native = [
                 invoke(root / f"run-{index}-{slot}", binary.resolve(), slot == 0, args.node_modules.resolve(),
                        args.portctl.resolve(), profile, env_file, cases)
                 for slot, binary in enumerate((args.reference, args.native))
             ]
-            for (_, case), rust, c in zip(cases, reference, native):
+            assert len(cases) == len(reference) == len(native)
+            for (number, case), rust, c in zip(cases, reference, native):
                 assert rust == value(case)[1], (case, rust)
+                assert expected[number - 1] == "OK\tFOO=" + c.encode().hex(), case
                 if c != rust:
-                    failures.append((case, rust, c))
-        for failure in failures:
-            print(json.dumps(failure))
-    print(f"Functions dotenv values matched in {len(rows) - len(failures)}/{len(rows)} rows")
-    return bool(failures)
+                    observed.append(case)
+    pinned = [item["case"] for item in pins if item["case"] in rows]
+    if any(not item["reason"].strip() for item in pins) or (not args.required_cases and len(pinned) != len(pins)):
+        raise SystemExit("Invalid or stale dotenv difference")
+    if sorted(observed, key=rows.index) != sorted(pinned, key=rows.index):
+        raise SystemExit("Unexpected or stale Rust dotenv differences")
+    print(f"Functions dotenv: {len(rows)} CLI matches, {len(observed)} known Rust differences")
+    return False
 
 
 if __name__ == "__main__":

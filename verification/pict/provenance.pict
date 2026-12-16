@@ -1,0 +1,3 @@
+container: object, array, mixed
+leaf: text, control, integer, decimal, empty, boolean, null
+depth: 1, 3, 31

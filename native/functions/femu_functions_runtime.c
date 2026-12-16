@@ -8,6 +8,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
+#include "femu_process_group.h"
 #include "femu_functions_pal.h"
 #include "femu_auth_blocking.h"
 #include "femu_functions.h"
@@ -1262,7 +1263,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
 #ifndef _WIN32
   if (pid == 0) {
     /* Dedicated worker process group so supervisor teardown kills all worker descendants cleanly. */
-    (void)setpgid(0, 0);
+    (void)femu_process_group_lead(0);
     (void)dup2(p_in[0], STDIN_FILENO);
     (void)dup2(p_out[1], STDOUT_FILENO);
     (void)dup2(p_err[1], STDERR_FILENO);
@@ -1280,9 +1281,9 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   for (size_t i = 0U; i < ecnt; i++) free(envp[i]);
   free(envp);
 
-  /* Also call `setpgid(pid, pid)` in parent to eliminate child startup race before signaling `-pgid`. */
+  /* Also set the group in the parent to eliminate child startup race before signaling `-pgid`. */
 #ifndef _WIN32
-  (void)setpgid(pid, pid);
+  (void)femu_process_group_lead(pid);
 #endif
 
   close(p_in[0]);
@@ -1774,6 +1775,18 @@ static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *r
   return rt_complete_attempt_inner(rt, true, rec, ok, failure, now_ms, status, has_response, history_timeout, history_error);
 }
 
+static void fn_db_diagnostic(fn_dynbuf_t *out, femu_slice_t field) {
+  size_t start = 0;
+  for (size_t i = 0; i < field.len; ++i) {
+    unsigned byte = field.ptr[i];
+    if (byte >= 32U && byte != 127U) continue;
+    if (i > start) fn_db_append(out, (const char *)field.ptr + start, i - start);
+    fn_db_printf(out, "\\x%02x", byte);
+    start = i + 1;
+  }
+  if (start < field.len) fn_db_append(out, (const char *)field.ptr + start, field.len - start);
+}
+
 /* Use the final registry so a manifest override replaces the discovery warnings too. */
 static bool rt_check_ignored(const femu_fn_registry_t *reg, bool report, femu_arena_t *arena,
                              char *error, size_t cap) {
@@ -1806,14 +1819,14 @@ static bool rt_check_ignored(const femu_fn_registry_t *reg, bool report, femu_ar
       if (fatal++ != 0U) fn_db_puts(out, "; ");
     } else {
       fn_db_puts(out, "warning: functions[");
-      fn_db_append(out, (const char *)fields[1].ptr, fields[1].len);
+      fn_db_diagnostic(out, fields[1]);
       fn_db_puts(out, "-");
     }
-    fn_db_append(out, (const char *)fields[2].ptr, fields[2].len);
+    fn_db_diagnostic(out, fields[2]);
     fn_db_puts(out, reject ? " (" : "]: function ignored (");
-    fn_db_append(out, (const char *)fields[3].ptr, fields[3].len);
+    fn_db_diagnostic(out, fields[3]);
     fn_db_puts(out, "): ");
-    fn_db_append(out, (const char *)fields[4].ptr, fields[4].len);
+    fn_db_diagnostic(out, fields[4]);
     if (!reject) fn_db_puts(out, "\n");
   }
   if (failures.oom || warnings.oom) {
@@ -5831,7 +5844,7 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
                rfc);
   femu_ps_service_t *svc = femu_ps_schedule_resources(rt_strict(rt), def->generation) == FEMU_PS_SCHEDULE_REGIONAL
                                ? femu_ps_port_service(rt->srv) : NULL;
-  char message_id[FEMU_PS_MESSAGE_ID_LEN + 1U];
+  char message_id[1U + 20U + 1U]; /* Prefix, full uint64_t decimal width and terminator. */
   uint64_t suffix = femu_ps_schedule_next(rt->schedule_suffix);
   if (svc != NULL && !ce.oom) {
     snprintf(message_id, sizeof(message_id), "2%016" PRIu64, suffix);
@@ -7557,7 +7570,7 @@ static void rt_task_strict_time_failure(fn_dynbuf_t *out, bool timestamp, bool d
   femu_google_format(messages[1], sizeof(messages[1]), FEMU_GOOGLE_INVALID, fields[1], "type.googleapis.com/google.protobuf.Duration",
                      FEMU_GOOGLE_LITERAL, femu_slice_from_cstr("Field 'dispatchDeadline', Illegal duration format; duration must end with 's'"));
   const bool invalid[2] = {timestamp, duration};
-  char message[448];
+  char message[sizeof(messages)];
   (void)snprintf(message, sizeof(message), "%s%s%s", timestamp ? messages[0] : "",
                  timestamp && duration ? "\n" : "", duration ? messages[1] : "");
   fn_db_puts(out, "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": ");
@@ -8262,7 +8275,7 @@ const char *femu_fn_eventarc_resolve_fn(const femu_fn_runtime_t *rt, const char 
     const char *ev_type = def->kind == FEMU_FN_TRIG_ALERT ? FEMU_FN_ALERT_EVENT : def->eventarc_event_type;
     const char *ch = def->kind == FEMU_FN_TRIG_ALERT ? FEMU_EA_GOOGLE_CHANNEL : def->eventarc_channel;
     if (strcmp(ev_type, parsed->event_type) != 0) continue;
-    char canon[512];
+    char canon[sizeof("projects//") + sizeof(rt->srv->project_id) + sizeof(def->eventarc_channel)];
     if (strcmp(ch, FEMU_EA_GOOGLE_CHANNEL) == 0) {
       snprintf(canon, sizeof(canon), "%s", FEMU_EA_GOOGLE_CHANNEL);
     } else if (strncmp(ch, "projects/", 9U) == 0) {
@@ -8272,7 +8285,7 @@ const char *femu_fn_eventarc_resolve_fn(const femu_fn_runtime_t *rt, const char 
     }
     if (strcmp(canon, parsed->match_channel) != 0) continue;
     if (!ea_filters_match_def(def, parsed)) continue;
-    char key[512];
+    char key[sizeof(def->region) + sizeof(def->name) + sizeof("--0-") + sizeof(def->eventarc_channel)];
     if (strcmp(ch, FEMU_EA_GOOGLE_CHANNEL) == 0) {
       snprintf(key, sizeof(key), "%s-%s-0", def->region, def->name);
     } else {

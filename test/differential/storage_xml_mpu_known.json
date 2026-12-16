@@ -1,0 +1,33 @@
+{
+  "reason": "Rust v0.80.0 does not implement XML multipart uploads. POST ?uploads cannot initiate a session there. Each native lifecycle continues against the Cloud Storage XML API contract after initiation.",
+  "differences": {
+    "combine/1/minimum/signed/strict": [501, 200],
+    "abort/10000/tiny/signed/strict": [501, 200],
+    "overwrite/1/tiny/wrongHash/strict": [501, 200],
+    "single/10001/tiny/signed/strict": [501, 200],
+    "single/1/tiny/unsigned/strict": [501, 200],
+    "reverse/1/below/expired/strict": [501, 200],
+    "combine/0/below/wrongHash/strict": [501, 200],
+    "overwrite/0/minimum/unsigned/strict": [501, 200],
+    "mismatch/10000/below/signed/strict": [501, 200],
+    "overwrite/10000/below/signed/strict": [501, 200],
+    "reverse/0/tiny/signed/strict": [501, 200],
+    "reverse/10001/minimum/wrongHash/strict": [501, 200],
+    "abort/10000/minimum/wrongHash/strict": [501, 200],
+    "combine/10000/tiny/signed/strict": [501, 200],
+    "single/10001/minimum/wrongHash/strict": [501, 200],
+    "mismatch/10001/minimum/wrongHash/strict": [501, 200],
+    "abort/1/minimum/expired/strict": [501, 200],
+    "single/1/tiny/unsigned/emulator": [501, 200],
+    "combine/1/below/unsigned/emulator": [501, 200],
+    "reverse/10000/minimum/unsigned/emulator": [501, 200],
+    "mismatch/1/tiny/unsigned/emulator": [501, 200],
+    "single/0/tiny/unsigned/emulator": [501, 200],
+    "overwrite/10001/below/expired/emulator": [501, 200],
+    "combine/10001/minimum/expired/emulator": [501, 200],
+    "abort/0/below/signed/emulator": [501, 200],
+    "single/10000/below/expired/emulator": [501, 200],
+    "mismatch/0/tiny/expired/emulator": [501, 200],
+    "abort/10001/below/unsigned/emulator": [501, 200]
+  }
+}

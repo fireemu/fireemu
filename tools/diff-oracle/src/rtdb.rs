@@ -2768,33 +2768,69 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
         })
         .collect();
     // FEMU_RTDB_REGEX_ANSWERS names a file that keeps the reference's answers from one run to the next (they
-    // depend on the reference alone): `<pattern in hex> TAB <0|1> TAB <answer or unanswered> TAB <through>`.
+    // depend on the reference alone): line 1 is `# oracle-sha256=<digest>` identifying this oracle binary, followed by
+    // `<pattern in hex> TAB <0|1> TAB <answer> TAB <through>`. Stale caches from another oracle binary are discarded,
+    // and any `unanswered` entries are always retried.
+    let oracle_id = {
+        use sha2::{Digest, Sha256};
+        let exe = std::env::current_exe().expect("the oracle's own path");
+        let bytes = std::fs::read(&exe).expect("read the oracle executable for cache identity");
+        hex(&Sha256::digest(&bytes))
+    };
+    let expected_header = format!("# oracle-sha256={oracle_id}");
     let cache_path = std::env::var("FEMU_RTDB_REGEX_ANSWERS").ok();
     let mut cached: std::collections::HashMap<(String, bool), (String, String)> = std::collections::HashMap::new();
-    if let Some(text) = cache_path.as_ref().and_then(|path| std::fs::read_to_string(path).ok()) {
-        for line in text.lines() {
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() == 4 {
-                cached.insert((cols[0].to_owned(), cols[1] == "1"), (cols[2].to_owned(), cols[3].to_owned()));
-            }
-        }
-    }
+    // Keep the same exclusive lock from identity validation through the final worker write. Otherwise a
+    // competing oracle can reset the header between validation and append, mixing two sets of answers.
     let sink = std::sync::Mutex::new(cache_path.as_ref().map(|path| {
-        std::fs::OpenOptions::new().create(true).append(true).open(path).expect("open the answers file")
+        use std::io::{Read, Seek};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("open the answers file");
+        file.lock().expect("lock the answers file");
+        let mut text = String::new();
+        file.read_to_string(&mut text).expect("read the answers file");
+        let mut lines = text.lines();
+        if lines.next() == Some(expected_header.as_str()) && text.ends_with('\n') {
+            for line in lines {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() == 4 && matches!(cols[1], "0" | "1") && cols[2] != "unanswered" {
+                    cached.insert((cols[0].to_owned(), cols[1] == "1"), (cols[2].to_owned(), cols[3].to_owned()));
+                }
+            }
+        } else {
+            if !text.is_empty() {
+                eprintln!("[diff-oracle] rtdb regex: ignoring stale or incomplete cache");
+            }
+            file.set_len(0).expect("discard stale answers");
+            file.rewind().expect("rewind the answers file");
+            writeln!(file, "{expected_header}").expect("write cache oracle identity header");
+        }
+        file
     }));
     let mut replies: Vec<Option<(&'static str, RegexThrough)>> = vec![None; jobs.len()];
     let mut known = vec![false; jobs.len()];
     for (i, job) in jobs.iter().enumerate() {
         if let Some((kind, through)) = cached.get(&(hex(job.pattern.as_bytes()), job.ci)) {
-            known[i] = true;
-            if kind != "unanswered" {
+            if !job.through || through != "-" {
+                known[i] = true;
                 replies[i] = Some((regex_static(kind), regex_through_of(through)));
             }
         }
     }
     let fresh: Vec<usize> = (0..jobs.len()).filter(|&i| !known[i]).collect();
     eprintln!("[diff-oracle] rtdb regex: {} literals, {} of them not yet answered by the reference", jobs.len(), fresh.len());
-    for (&i, reply) in fresh.iter().zip(regex_ask_workers(&jobs, &fresh, 6, 4 << 20, 20, &sink, false)) {
+    let workers = std::env::var("FEMU_RTDB_RULES_JOBS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(6)
+        .min(6);
+    for (&i, reply) in fresh.iter().zip(regex_ask_workers(&jobs, &fresh, workers, 4 << 20, 20, &sink, false)) {
         replies[i] = reply;
     }
     let stopped: Vec<usize> = fresh.iter().copied().filter(|&i| replies[i].is_none()).collect();
@@ -2802,7 +2838,8 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
     for (&i, reply) in stopped.iter().zip(regex_ask_workers(&jobs, &stopped, 1, 24 << 20, 120, &sink, true)) {
         replies[i] = reply;
     }
-    // A literal the reference cannot answer within 24 GiB and two minutes has no expected answer: C must not admit it.
+    drop(sink);
+    // An unanswered literal cannot contribute to a complete comparison.
     let unanswered: Vec<usize> = (0..jobs.len()).filter(|&i| replies[i].is_none()).collect();
     let expected: Vec<&'static str> = replies.iter().map(|reply| reply.map_or("unanswered", |(kind, _)| kind)).collect();
 
@@ -2859,18 +2896,29 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
     assert!(out.status.success(), "femu_cli diff-rtdb failed on the admissions: {:?}", out.status);
     let answers: Vec<String> = BufReader::new(&out.stdout[..]).lines().map(Result::unwrap).collect();
     assert_eq!(answers.len(), cases.len(), "femu_cli answered {} of {} admissions", answers.len(), cases.len());
+    // Permitted C `limit` refusals: `(pattern, case_insensitive, expected_reference_answer, reason)`.
+    // Any unpinned `limit` fails; any pin that no longer matches fails as stale.
+    const PERMITTED_C_LIMITS: &[(&str, bool, &str, &str)] = &[];
+    let mut matched_limit_pins = vec![false; PERMITTED_C_LIMITS.len()];
+    let find_limit_pin = |pattern: &str, ci: bool, want: &str| -> Option<usize> {
+        PERMITTED_C_LIMITS
+            .iter()
+            .position(|&(p, p_ci, p_want, reason)| p == pattern && p_ci == ci && p_want == want && !reason.trim().is_empty())
+    };
     let (mut divergences, mut loose, mut limited) = (0usize, 0usize, 0usize);
     for (((pattern, ci), want), got) in cases.iter().zip(&expected).zip(&answers) {
         // (Patterns are printed escaped: the generators put control characters in them.)
-        if *want == "unanswered" {
-            eprintln!("[diff-oracle] rtdb regex: the reference did not answer {pattern:?} (i: {ci}) within its bound; C: {got}");
-            assert_ne!(got, "ok", "C admits {pattern:?} (i: {ci}), which the reference could not answer");
+        assert!(matches!(got.as_str(), "ok" | "resource" | "case-range" | "grammar" | "invariant" | "limit"), "invalid RTDB regex C answer for {pattern:?} (i: {ci}): {got:?}");
+        if got == "limit" {
+            let pin_idx = find_limit_pin(pattern, *ci, want)
+                .unwrap_or_else(|| panic!("unpinned RTDB regex C limit on {pattern:?} (i: {ci}); reference: {want}"));
+            matched_limit_pins[pin_idx] = true;
+            limited += 1;
+            eprintln!("[diff-oracle] rtdb regex: pinned C bound on {pattern:?} (i: {ci}); reference: {want}");
             continue;
         }
-        if got == "limit" {
-            // A bound of the C implementation: a refusal the reference does not make (the strict side), listed.
-            limited += 1;
-            eprintln!("[diff-oracle] rtdb regex: C stops at its own bound on {pattern:?} (i: {ci}); reference: {want}");
+        if *want == "unanswered" {
+            eprintln!("[diff-oracle] rtdb regex: the reference did not answer {pattern:?} (i: {ci}) within its bound; C: {got}");
             continue;
         }
         if got != want {
@@ -2883,14 +2931,23 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
             }
         }
     }
-    assert_eq!(divergences, 0, "{divergences} RTDB regex admission divergences ({loose} admitted by C alone; {limited} more stopped by the C bounds)");
+    let stale_pins: Vec<_> = PERMITTED_C_LIMITS
+        .iter()
+        .zip(&matched_limit_pins)
+        .filter_map(|(pin, &used)| (!used).then_some((pin.0, pin.1, pin.2)))
+        .collect();
+    assert!(stale_pins.is_empty(), "stale RTDB regex C limit pins: {stale_pins:?}");
+    assert_eq!(divergences, 0, "{divergences} RTDB regex admission divergences ({loose} admitted by C alone; {limited} pinned C bounds)");
+
+    let matched = cases.len() - unanswered.len() - limited;
+    assert!(unanswered.is_empty(), "RTDB regex admission incomplete: {matched} matched, {limited} pinned, {} unresolved", unanswered.len());
 
     // The same answers through the crate's public interface.
     let (mut seam, mut other) = (0usize, 0usize);
     for (i, reply) in replies.iter().enumerate() {
         match reply {
             Some((_, RegexThrough::Answer(kind))) => {
-                if answers[i] == "limit" {
+                if answers[i] == "limit" && find_limit_pin(&cases[i].0, cases[i].1, kind).is_some() {
                     continue;
                 }
                 seam += 1;
@@ -2898,12 +2955,13 @@ pub fn run_diff_rtdb_regex(c_cli: &str) {
             }
             // The shape checks of the rules answered first.
             Some((_, RegexThrough::Other)) => other += 1,
-            _ => {}
+            Some((_, RegexThrough::NotAsked)) if !jobs[i].through => {}
+            _ => panic!("incomplete RTDB regex public-interface answer at index {i}"),
         }
     }
     let count = |kind: &str| expected.iter().filter(|want| **want == kind).count();
     println!(
-        "[diff-oracle] RTDB regex admission: {} literals ({} PICT rows, {} from the reference's tests, {} from the recorded rules files of which the official emulator loaded {loaded} and refused {refused}, {} at the guard, {random} random draws; {} admitted, {} resource, {} case-range, {} grammar, {} invariant) matched the reference's `regex_admission::check` 100% (0 divergences; {limited} refused by C at its own bound; {} more asked again under the large bound, {} left unanswered by the reference and not admitted by C); {seam} of them also matched through `Rules::compile` ({other} more were answered by the rules' shape checks first).",
+        "[diff-oracle] RTDB regex admission: {} literals ({} PICT rows, {} from the reference's tests, {} from the recorded rules files of which the official emulator loaded {loaded} and refused {refused}, {} at the guard, {random} random draws; {} admitted, {} resource, {} case-range, {} grammar, {} invariant); {matched} matched the reference's `regex_admission::check` (0 divergences; {limited} refused by C at its own bound; {} more asked again under the large bound, {} left unanswered by the reference and not admitted by C); {seam} of them also matched through `Rules::compile` ({other} more were answered by the rules' shape checks first).",
         cases.len(),
         sections[0].1,
         sections[1].1 - sections[0].1,

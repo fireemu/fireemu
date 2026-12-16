@@ -131,10 +131,55 @@ def run(case, via_make=False):
         assert not list((root / "build").iterdir())
 
 
+def run_milestone(failure):
+    """The report and the Linux build replace the bare diff-test, overlap, and start only after the sanitizer chain."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        scripts = root / "scripts"
+        scripts.mkdir()
+        shutil.copyfile(ROOT / "scripts/verify-all.sh", scripts / "verify-all.sh")
+        for layer in PROOFS:
+            (scripts / f"verify-{layer}.sh").write_text("exit 0\n")
+        (scripts / "with-port-lock.sh").write_text('FEMU_PORT_LOCK_HELD=1 exec "$@"\n')
+        meet = 'n=0\nuntil [ -e {}.started ]; do n=$((n+1)); [ "$n" -le 100 ] || exit 5; sleep 0.02; done\n'
+        (scripts / "run-full-report.sh").write_text(
+            'echo report >> called\n[ "$FEMU_PORT_LOCK_HELD" = 1 ] || exit 6\ntouch report.started\n'
+            + meet.format("linux") + '[ "$Fail" != report ]\n')
+        make = root / "make"
+        make.write_text('#!/bin/sh\necho "$1" >> called\ncase "$1" in verify-linux-gcc) touch linux.started\n'
+                        + meet.format("report") + ';; esac\n[ "$1" != "$Fail" ]\n')
+        make.chmod(0o755)
+        reference = root / "reference"
+        reference.write_text("#!/bin/sh\n")
+        reference.chmod(0o755)
+        env = dict(os.environ, Fail=failure, PATH=f"{directory}:{os.environ['PATH']}",
+                   FEMU_REFERENCE_REPO=directory, FEMU_FIREEMU_REFERENCE=str(reference), FEMU_VERIFY_OVERLAP_DIFF="1")
+        command = ["sh", "scripts/verify-all.sh", "--milestone"]
+        result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=30)
+        called = (root / "called").read_text().splitlines()
+        called.remove(PROGRAM)
+        last = ["report", "verify-linux-gcc"]
+        expected = CHAIN[:CHAIN.index(failure) + 1] if failure in CHAIN else CHAIN + last
+        assert called[:len(CHAIN)] + sorted(called[len(CHAIN):]) == expected, (failure, called)
+        statuses = dict(line.split()[:2] for line in result.stdout.splitlines()
+                        if line.startswith((*CHAIN, "diff-test", "report", "linux-gcc")))
+        wanted = {}
+        for layer in CHAIN + ["report", "linux-gcc"]:
+            target = "verify-linux-gcc" if layer == "linux-gcc" else layer
+            wanted[layer] = "SKIPPED" if target not in expected else "FAILED" if target == failure else "ok"
+        statuses.pop(PROGRAM, None)
+        assert statuses == wanted, (failure, statuses, result)
+        assert result.returncode == int(failure != "none"), (failure, result)
+        del env["FEMU_FIREEMU_REFERENCE"]
+        assert subprocess.run(command, cwd=root, env=env, capture_output=True).returncode == 1
+
+
 if __name__ == "__main__":
     with (ROOT / "verification/pict/verify-all-schedule.tsv").open() as table:
         cases = list(csv.DictReader(table, delimiter="\t"))
     for case in cases:
         run(case)
     run(cases[0], via_make=True)
-    print(f"All {len(cases)} verification schedules passed.")
+    for failure in ("none", "test-asan", "report", "verify-linux-gcc"):
+        run_milestone(failure)
+    print(f"All {len(cases)} verification schedules and 4 milestone schedules passed.")

@@ -21,6 +21,7 @@ bool femu_rtdb_coverage_fits(uint32_t count, uint32_t used, uint32_t bytes)
 }
 
 #ifndef C2PULSE
+#include "femu_rtdb_rules.h"
 #include "femu_rtdb_coverage.h"
 
 #include <math.h>
@@ -1489,7 +1490,6 @@ static bool units_call(eval_t *ev, const uint16_t *s, size_t n, femu_rtdb_rules_
     case FEMU_RTDB_RULES_M_TO_UPPER_CASE:
       return units_case(ev, s, n, m == FEMU_RTDB_RULES_M_TO_LOWER_CASE, out);
     default:
-      /* `matches` (a later slice) and anything else: an error. */
       return false;
   }
 }
@@ -1563,6 +1563,48 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
     uint64_t amount = text_len(object);
     for (size_t i = 0U; i < count; i++) amount += text_len(&args[i]);
     if (!charge(ev, amount)) return false;
+    if (m == FEMU_RTDB_RULES_M_MATCHES) {
+      if (count != 1U || args[0].kind != V_REGEX || !args[0].node) return false;
+      const femu_rtdb_rules_expr_t *pattern = args[0].node;
+      const uint8_t *src = args[0].text;
+      size_t len = pattern->text_len;
+      if (len > SIZE_MAX / sizeof(uint32_t) - 1U || !charge(ev, len)) return false;
+      uint32_t *codepoints = ev_alloc(ev, (len + 1U) * sizeof(uint32_t));
+      if (!codepoints) return false;
+      size_t count_cp = 0;
+      bool escaped = false, in_class = false;
+      for (size_t i = 0; i < len;) {
+        uint32_t c = utf8_next(src, len, &i);
+        /* The strict profile has no emulator-specific escapes, literal operators
+         * at the start of alternatives, POSIX classes or non-ASCII folding. */
+        if (!ev->who->jar_dialect) {
+          if (pattern->boolean && c > 127U) return false;
+          if (escaped) {
+            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                (c >= 'a' && c <= 'z' && c != 'd' && c != 'w') || (in_class && c == '\\')) return false;
+            escaped = false;
+          } else if (c == '\\') escaped = true;
+          else if (c == '[') {
+            if (i + 1U < len && src[i] == '[' && src[i+1] == ':') return false;
+            in_class = true;
+          } else if (c == ']') in_class = false;
+        } else {
+          if (escaped && (c == '\r' || c == 0x2028U || c == 0x2029U)) c = '\n';
+          escaped = !escaped && c == '\\';
+        }
+        codepoints[count_cp++] = c;
+      }
+      const uint16_t *units = NULL;
+      size_t n = 0;
+      bool matched = false;
+      uint64_t work = 0;
+      if (!units_of(ev, object, &units, &n) ||
+          !femu_rtdb_rules_regex_match(codepoints, count_cp, pattern->boolean, !ev->who->jar_dialect,
+                                       units, n, &matched, &work) ||
+          !charge(ev, work)) return false;
+      *out = v_bool(matched);
+      return true;
+    }
   }
   switch (object->kind) {
     case V_SNAP:
@@ -1639,7 +1681,6 @@ static bool call(eval_t *ev, const val_t *object, femu_rtdb_rules_method_t m, co
           return true;
         }
         default:
-          /* `matches` (a later slice) and anything else: an error. */
           return false;
       }
     }
@@ -1895,6 +1936,7 @@ static bool eval_inner(eval_t *ev, uint32_t index, val_t *out) {
       return true;
     case FEMU_RTDB_RULES_EXPR_REGEX:
       *out = v_of(V_REGEX);
+      out->text = node_text(ev, node);
       out->node = node;
       return true;
     case FEMU_RTDB_RULES_EXPR_ARRAY: {

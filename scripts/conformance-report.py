@@ -15,7 +15,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -252,31 +254,48 @@ def parse_conformance_json_esf(text: str):
 
 def parse_conformance_ws(text: str):
     m = re.search(
-        r"websocket:\s+(\d+)\s+RFC 6455 cases.*?,\s+(\d+)\s+mutants,\s+(?:\d+\s+PICT traces,\s+)?(\d+)\s+handshake keys;\s+(\d+)\s+failures",
+        r"websocket:\s+(\d+)\s+RFC 6455 cases.*?,\s+(\d+)\s+mutants,(?:\s+(\d+)\s+PICT traces,)?\s+(\d+)\s+handshake keys;\s+(\d+)\s+failures",
         text,
     )
     if not m:
         return None, None, None, ""
-    total = int(m.group(1)) + int(m.group(2)) + int(m.group(3))
-    return total, int(m.group(4)), 0, f"{m.group(1)} RFC + {m.group(2)} mutants + {m.group(3)} keys"
+    pict = int(m.group(3)) if m.group(3) else 0
+    total = int(m.group(1)) + int(m.group(2)) + pict + int(m.group(4))
+    pict_part = f" + {pict} PICT" if pict else ""
+    return total, int(m.group(5)), 0, f"{m.group(1)} RFC + {m.group(2)} mutants{pict_part} + {m.group(4)} keys"
+
+
+def parse_conformance_re2_exhaustive(text: str):
+    if not re.search(r"^re2:\s+107956\s+regexps\b", text, re.M):
+        return None, None, None, ""
+    return parse_conformance_re2(text)
 
 
 def parse_conformance_re2(text: str):
-    m = re.search(
-        r"re2:\s+(\d+)\s+regexps.*?,\s+(\d+)\s+pairs compared with RE2\s+\((\d+)\s+pinned differences.*?,\s+(\d+)\s+lines compared with the reference;\s+(\d+)\s+failures",
-        text,
+    main = re.findall(
+        r"^re2: (\d+) regexps.*?, (\d+) pairs compared with RE2 \((\d+) pinned differences.*?, (\d+) lines compared with the reference; (\d+) failures$",
+        text, re.M,
     )
-    if not m:
+    diagnostics = re.findall(r"^re2 diagnostics: (\d+) compile errors, (\d+) pinned runtime differences, (\d+) failures$", text, re.M)
+    classes = re.findall(r"^re2 classes: (\d+) single-character patterns compared on every scalar value, (\d+) differ$", text, re.M)
+    partial = re.findall(r"^re2 partial: (\d+) rows, (\d+) failures$", text, re.M)
+    if any(len(rows) != 1 for rows in (main, diagnostics, classes, partial)):
         return None, None, None, ""
-    cm = re.search(r"re2 classes:\s+(\d+)\s+single-character patterns", text)
-    class_n = int(cm.group(1)) if cm else 0
-    inputs = int(m.group(2)) + int(m.group(4))
-    return inputs, int(m.group(5)), int(m.group(3)), f"{m.group(1)} regexps, {class_n} Unicode classes"
+    regexps, pairs, pins, lines, failures = map(int, main[0])
+    errors, runtime_pins, diagnostic_failures = map(int, diagnostics[0])
+    class_n, class_failures = map(int, classes[0])
+    partial_n, partial_failures = map(int, partial[0])
+    # The final failure count already includes all three subsidiary summaries.
+    if (failures < partial_failures + class_failures + diagnostic_failures
+            or (partial_n, class_n, errors, runtime_pins) != (16, 281, 41, 3)
+            or not all((regexps, pairs, lines))):
+        return None, None, None, "inconsistent RE2 summaries"
+    return pairs + lines, failures, pins + runtime_pins, f"{regexps} regexps, {class_n} Unicode classes, {runtime_pins} runtime pins"
 
 
 def parse_conformance_utf8(text: str):
     m = re.search(
-        r"utf-8:\s+(\d+)\s+sequences stepped,\s+(\d+)\s+strings validated and measured in UTF-16;\s+(\d+)\s+failures",
+        r"utf-8:\s+(\d+)\s+sequences stepped,\s+(\d+)\s+strings validated and measured in UTF-16(?:\s*\([^)]*\))?;\s+(\d+)\s+failures",
         text,
     )
     if not m:
@@ -349,50 +368,50 @@ def parse_diff_pipeline_double(text: str):
 
 
 def parse_diff_test(text: str):
+    # One summary per subsystem of the default 'diff' command and its Make prerequisites.
+    # Capture only input counts. FieldTransforms and Storage print a verdict without a count.
+    oracle = r"\[diff-oracle\] "
+    verdict = r".*\(\d+ divergences?[;)]"
+    summaries = [
+        *(oracle + r"Verified (\d+) " + re.escape(label) + verdict for label in (
+            "all-pairs Protobuf", "malformed/overwritten Proto3", "UTF-8,", "stateful CoW B+Tree",
+            "f64 JSON", "JSON parse,", "SHA-256,",
+        )),
+        *(oracle + r"(\d+) " + label + r" .*matched .*100%\." for label in (
+            "RFC 3339", "HostGuard", "RE2", "CEL",
+        )),
+        oracle + r"FieldTransforms," + verdict,
+        oracle + r"Storage list " + verdict,
+        oracle + r"Cloud Functions .*\((\d+) differential cases\)" + verdict,
+        oracle + r"Pub/Sub names, .*\((\d+) cases:" + verdict,
+        oracle + r"Pub/Sub protobuf codec .*; (\d+) decode cases:" + verdict,
+        oracle + r"RTDB keys \((\d+) name_compare pairs, (\d+) byte keys\), paths \((\d+) parses, (\d+) joins\), "
+                 r"numbers \((\d+) pairs\), push ids \((\d+) runs\), server values \((\d+)\), multipath updates \((\d+)\)" + verdict,
+        *(oracle + r"RTDB " + label + r": (\d+) script lines" + verdict for label in ("tree", "hashes and queries", "JSON")),
+        oracle + r"RTDB regex admission: (\d+) literals" + verdict + r".*\d+ left unanswered by the reference",
+        r"\[diff-rtdb-rules\] (\d+) files:",
+        r"\[diff-rtdb-rules\] ok$",
+        r"RTDB optional concatenation: (\d+) Rules cases passed$",
+        r"RTDB counted expressions: (\d+) table rows and (\d+) seeded cases matched$",
+    ]
     total = 0
-    groups = 0
-    # 1. "[diff-oracle] Verified N ..."
-    for m in re.finditer(r"\[diff-oracle\]\s+Verified\s+(\d+)\b", text):
-        total += int(m.group(1))
-        groups += 1
-    # 2. "[diff-oracle] N <subsystem> ... matched ..."
-    for m in re.finditer(r"\[diff-oracle\]\s+(\d+)\s+.*?\bmatched\b", text):
-        total += int(m.group(1))
-        groups += 1
-    # 3. Cloud Functions (N differential cases), Pub/Sub (N cases: ...), Pub/Sub protobuf (N decode cases: ...)
-    for pat in (
-        r"\((\d+)\s+differential cases\)",
-        r"\((\d+)\s+cases:",
-        r";\s+(\d+)\s+decode cases:",
-        r"\[diff-oracle\]\s+RTDB tree:\s+(\d+)\s+script lines",
-        r"\[diff-oracle\]\s+RTDB hashes and queries:\s+(\d+)\s+script lines",
-        r"\[diff-oracle\]\s+RTDB JSON:\s+(\d+)\s+script lines",
-        r"\[diff-oracle\]\s+RTDB regex admission:\s+(\d+)\s+literals",
-        r"\[diff-rtdb-rules\]\s+(\d+)\s+files:",
-        r"RTDB optional concatenation:\s+(\d+)\s+Rules cases passed",
-    ):
-        for m in re.finditer(pat, text):
-            total += int(m.group(1))
-            groups += 1
-    # 4. RTDB keys/paths/numbers/push ids/server values/multipath updates
-    km = re.search(
-        r"\[diff-oracle\]\s+RTDB keys\s+\((\d+)\s+name_compare pairs,\s+(\d+)\s+byte keys\),\s+"
-        r"paths\s+\((\d+)\s+parses,\s+(\d+)\s+joins\),\s+numbers\s+\((\d+)\s+pairs\),\s+"
-        r"push ids\s+\((\d+)\s+runs\),\s+server values\s+\((\d+)\),\s+multipath updates\s+\((\d+)\)",
-        text,
-    )
-    if km:
-        total += sum(int(km.group(i)) for i in range(1, 9))
-        groups += 1
-    # 5. RTDB counted expressions
-    cm = re.search(r"RTDB counted expressions:\s+(\d+)\s+table rows and\s+(\d+)\s+seeded cases matched", text)
-    if cm:
-        total += int(cm.group(1)) + int(cm.group(2))
-        groups += 1
-    if groups == 0:
-        return None, None, None, ""
-    divs = sum(int(x) for x in re.findall(r"\((\d+)\s+divergences?\)", text))
-    return total, divs, 0, f"{groups} oracle groups"
+    for pattern in summaries:
+        rows = list(re.finditer("^" + pattern, text, re.M))
+        if len(rows) != 1:
+            return None, None, None, f"expected one summary for {pattern}, found {len(rows)}"
+        counts = list(map(int, rows[0].groups()))
+        if counts and not sum(counts):
+            return None, None, None, "empty differential subsystem"
+        total += sum(counts)
+    pipeline = re.findall(r"^Pipeline doubles: (\d+) cases, (\d+) differences", text, re.M)
+    query = re.findall(r"^(\d+) checks, (\d+) failures$", text, re.M)
+    if len(pipeline) != 1 or len(query) != 1 or not int(pipeline[0][0]) or not int(query[0][0]):
+        return None, None, None, "missing or duplicate pipeline/query prerequisite"
+    # Their inputs and known differences are reported by separate leaf targets.
+    divs = int(pipeline[0][1]) + int(query[0][1])
+    divs += sum(map(int, re.findall(r"\((\d+) divergences?[;)]", text)))
+    divs += sum(map(int, re.findall(r"(\d+) left unanswered by the reference", text)))
+    return total, divs, 0, f"{len(summaries)} oracle summaries"
 
 
 def parse_cases_differences(text: str):
@@ -413,20 +432,42 @@ def parse_conformance_h2frames(text: str):
 
 
 def parse_diff_pipeline_refusals(text: str):
-    rows = re.findall(r"^(?:emulator|strict)\s+\S+\s+(match|DIFF)\s*$", text, re.M)
-    if not rows:
+    rows = re.findall(r"^(emulator|strict) (\S+) (match|DIFF)$", text, re.M)
+    doubles = (.007814407348632812, -.007814407348632812, 1000000.0004882812, -1000000.0004882812,
+               1000000000000000.25, 5e-324, 2.**-24, 1e7, 2., -0.)
+    expected = {(p, str(d)) for p in ("emulator", "strict") for d in doubles}
+    if len(rows) != len(expected) or {(p, d) for p, d, _ in rows} != expected:
         return None, None, None, ""
-    diffs = sum(1 for r in rows if r == "DIFF")
-    return len(rows), diffs, 0, "emulator + strict profiles"
+    return len(rows), sum(verdict == "DIFF" for _, _, verdict in rows), 0, "emulator + strict profiles"
 
 
-def parse_diff_rtdb_0794(text: str):
-    matches = re.findall(r"^(strict|emulator):\s+(\d+)\s+RTDB comparisons,\s+(\d+)\s+differences", text, re.M)
-    if not matches:
-        return None, None, None, ""
+def parse_diff_rtdb_0800(text: str):
+    matches = re.findall(r"^(strict|emulator): (\d+) RTDB comparisons, (\d+) differences$", text, re.M)
+    # rtdb_0800.py: 18 fixed comparisons per profile plus 8/10 from ref0800.tsv. The 767- and
+    # 768-byte key writes are each seeded, written and read back (6 comparisons, formerly 2).
+    if sorted((profile, int(n)) for profile, n, _ in matches) != [("emulator", 28), ("strict", 26)]:
+        return None, None, None, "incomplete RTDB profile inventory"
     inputs = sum(int(m[1]) for m in matches)
     diffs = sum(int(m[2]) for m in matches)
     return inputs, diffs, 0, ", ".join(f"{m[0]}={m[1]}" for m in matches)
+
+
+def parse_diff_reload_supervisor(text: str):
+    summaries = {
+        "Startup diagnostics": ": 3 known differences, 0 unexpected",
+        "FIFO startup": " rejection, reload response and recovery passed",
+        "Search notes": ": 13 PICT rows, 0 differences",
+        "Enterprise text identifiers": ": 12 PICT rows, 0 differences",
+        "Stable reload": ": 6 PICT rows and 5 search results, 0 differences",
+        "Reload supervisor": ": 12 checks, 0 differences",
+        "TTL reload": ": 37 cases, 2 known differences, 0 unexpected",
+    }
+    lines = text.splitlines()
+    for prefix, suffix in summaries.items():
+        if [line for line in lines if line.startswith(prefix)] != [prefix + suffix]:
+            return None, None, None, f"expected exactly one valid {prefix} summary"
+    # Count diagnostic comparisons as inputs. FIFO is a native-only prerequisite.
+    return 3 + 13 + 12 + 6 + 5 + 12 + 37, 0, 3 + 2, ""
 
 
 def parse_diff_google_json(text: str):
@@ -464,14 +505,10 @@ def parse_conformance_h2spec(text: str):
     return int(m.group(1)), int(m.group(5)), int(m.group(3)), f"{m.group(4)} skipped by h2spec"
 
 
-def parse_diff_test_public_rest(text: str):
-    # Count executed python differential script invocations echoed by make/scripts.
-    # The recipes are silent (@), so count the scripts they run from the Makefile; set -e stops at the first failure.
-    if not text.strip():
-        return None, None, None, ""
+def expected_public_rest_scripts(makefile_path: Path = DEFAULT_MAKEFILE) -> list[str]:
     recipe, keep = [], False
-    for line in DEFAULT_MAKEFILE.read_text(encoding="utf-8").splitlines():
-        if re.match(r"^public-rest-(core|functions):", line):
+    for line in makefile_path.read_text(encoding="utf-8").splitlines():
+        if re.match(r"^public-rest-(core|functions|dotenv):", line):
             keep = True
             continue
         if keep and not line.startswith("\t"):
@@ -479,9 +516,26 @@ def parse_diff_test_public_rest(text: str):
         if keep:
             recipe.append(line)
     body = "\n".join(recipe)
-    loop = sum(len(m.split()) for m in re.findall(r"for name in ([^;]*);", body))
-    direct = len(re.findall(r"test/differential/[A-Za-z0-9_]+\.py", body))
-    return loop + direct, 0, 0, "public-rest-core + public-rest-functions scripts (counted from the Makefile recipes)"
+    expected: list[str] = []
+    for m in re.findall(r'echo "\[public-rest\] ok ([^"$]+)"', body):
+        expected.append(m.strip())
+    for m in re.findall(r"for name in ([^;]*);", body):
+        for name in m.split():
+            expected.append(f"{name}.py")
+    for m in re.findall(r"\brun_pr\s+(\S+)\s+", body):
+        expected.append(m.strip())
+    return expected
+
+
+def parse_diff_test_public_rest(text: str):
+    dotenv = re.findall(r"^Functions dotenv: 36 CLI matches, (\d+) known Rust differences$", text, re.M)
+    ran = Counter(re.findall(r"^\[public-rest\] ok (\S+)$", text, re.M))
+    expected = Counter(expected_public_rest_scripts())
+    if len(dotenv) != 1 or not expected or any(n != 1 for n in expected.values()):
+        return None, None, None, "expected one dotenv summary and unique public-rest invocation IDs"
+    if ran != expected:
+        return None, None, None, f"public-rest inventory mismatch: missing {expected - ran}, extra {ran - expected}"
+    return len(ran), 0, int(dotenv[0]), f"{len(ran)} executed public-rest scripts"
 
 
 def _regex_parser(pattern, inputs_of, diffs_of, known_of, detail_of=lambda m: ""):
@@ -499,10 +553,25 @@ parse_conformance_cel_programs = _regex_parser(
 parse_conformance_grpc_diag = _regex_parser(
     r"gRPC: (\d+) unary bodies, (\d+) raw or normalized",
     lambda m: int(m.group(1)), lambda m: int(m.group(2)), lambda m: 0)
+parse_conformance_data = _regex_parser(
+    r"(\d+) data files and (\d+) regeneration checks passed[\s\S]*?Hosting: (\d+) cases, (\d+) differences",
+    lambda m: sum(map(int, m.groups()[:3])), lambda m: int(m.group(4)), lambda m: 0,
+    lambda m: f"{m.group(1)} files, {m.group(2)} regenerated tables, {m.group(3)} MIME rows")
 parse_conformance_oracle_sources = _regex_parser(
     r"(\d+) source files and (\d+) oracle excerpts checked, (\d+) changes",
     lambda m: int(m.group(1)) + int(m.group(2)), lambda m: int(m.group(3)), lambda m: 0,
     lambda m: f"{m.group(1)} files, {m.group(2)} excerpts")
+parse_conformance_oracle_deps = _regex_parser(
+    r"oracle-deps:\s+(\d+)\s+crate pins checked across\s+(\d+)\s+lockfiles,\s+(\d+)\s+mismatches",
+    lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: 0,
+    lambda m: f"{m.group(2)} lockfiles")
+parse_conformance_ws_autobahn = _regex_parser(
+    r"ws-autobahn:\s+(\d+)\s+cases,\s+(\d+)\s+OK,\s+(\d+)\s+NON-STRICT\s+\((\d+)\s+pinned\),\s+(\d+)\s+INFORMATIONAL,\s+(\d+)\s+FAILED\s+\((\d+)\s+total pinned\),\s+(\d+)\s+problems",
+    lambda m: int(m.group(1)), lambda m: int(m.group(8)), lambda m: int(m.group(7)),
+    lambda m: f"{m.group(2)} OK, {m.group(3)} NON-STRICT, {m.group(5)} INFORMATIONAL")
+parse_conformance_proto_priority = _regex_parser(
+    r"(\d+) cases, \d+ observed differences, (\d+) known, (\d+) unexplained",
+    lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: int(m.group(2)))
 parse_conformance_proto_diag = _regex_parser(
     r"(\d+) cases, (\d+) invalid strings, (\d+) differences",
     lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: 0,
@@ -510,6 +579,11 @@ parse_conformance_proto_diag = _regex_parser(
 parse_conformance_toml_spec = _regex_parser(
     r"(\d+) valid, (\d+) invalid, (\d+) differences",
     lambda m: int(m.group(1)) + int(m.group(2)), lambda m: int(m.group(3)), lambda m: 0)
+# Reject cached partial runs, including --only and missing official fixtures.
+parse_conformance_sdk = _regex_parser(
+    r"sdk-interop:\s+(17)\s+scenarios\s+\((11)\s+official-fixture checks\),\s+(\d+)\s+pinned differences,\s+(\d+)\s+failures",
+    lambda m: int(m.group(1)), lambda m: int(m.group(4)), lambda m: int(m.group(3)),
+    lambda m: f"{m.group(2)} official-fixture checks")
 
 
 def parse_conformance_toml_library(text: str):
@@ -522,6 +596,12 @@ def parse_conformance_toml_library(text: str):
 
 
 PARSERS = {
+    "conformance_http1_framing": _regex_parser(
+        r"HTTP/1 framing: (\d+) inputs, (\d+) known, (\d+) unexplained",
+        lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: int(m.group(2))),
+    "conformance_own_grammars": _regex_parser(
+        r"Own grammars: (\d+) inputs, (\d+) known, (\d+) unexplained",
+        lambda m: int(m.group(1)), lambda m: int(m.group(3)), lambda m: int(m.group(2))),
     "conformance_urls": parse_conformance_urls,
     "conformance_origin": parse_conformance_origin,
     "checks_with_known": parse_checks_with_known,
@@ -536,6 +616,7 @@ PARSERS = {
     "conformance_json_esf": parse_conformance_json_esf,
     "conformance_ws": parse_conformance_ws,
     "conformance_re2": parse_conformance_re2,
+    "conformance_re2_exhaustive": parse_conformance_re2_exhaustive,
     "conformance_utf8": parse_conformance_utf8,
     "conformance_misc": parse_conformance_misc,
     "diff_proto_conformance": parse_diff_proto_conformance,
@@ -547,7 +628,8 @@ PARSERS = {
     "cases_differences": parse_cases_differences,
     "conformance_h2frames": parse_conformance_h2frames,
     "diff_pipeline_refusals": parse_diff_pipeline_refusals,
-    "diff_rtdb_0794": parse_diff_rtdb_0794,
+    "diff_rtdb_0800": parse_diff_rtdb_0800,
+    "diff_reload_supervisor": parse_diff_reload_supervisor,
     "diff_google_json": parse_diff_google_json,
     "diff_test_firestore_pipeline": parse_diff_test_firestore_pipeline,
     "diff_test_firestore_rest_h2c": parse_diff_test_firestore_rest_h2c,
@@ -555,10 +637,18 @@ PARSERS = {
     "diff_test_public_rest": parse_diff_test_public_rest,
     "conformance_cel_programs": parse_conformance_cel_programs,
     "conformance_grpc_diag": parse_conformance_grpc_diag,
+    "conformance_data": parse_conformance_data,
     "conformance_oracle_sources": parse_conformance_oracle_sources,
+    "conformance_oracle_deps": parse_conformance_oracle_deps,
+    "conformance_ws_autobahn": parse_conformance_ws_autobahn,
+    "conformance_proto_priority": parse_conformance_proto_priority,
     "conformance_proto_diag": parse_conformance_proto_diag,
     "conformance_toml_spec": parse_conformance_toml_spec,
     "conformance_toml_library": parse_conformance_toml_library,
+    "storage_xml_mpu_sdk": _regex_parser(
+        r"storage-xml-mpu-sdk: (\d+) scenarios, (\d+) failures",
+        lambda m: int(m.group(1)), lambda m: int(m.group(2)), lambda m: 0),
+    "conformance_sdk": parse_conformance_sdk,
 }
 
 
@@ -571,7 +661,7 @@ def check_prereqs(entry: dict, include_slow: bool, selected: set | None) -> str 
     for req in entry["requires"]:
         if req == "FEMU_FIREEMU_REFERENCE":
             val = os.environ.get("FEMU_FIREEMU_REFERENCE", "")
-            if not val or not os.access(val, os.X_OK):
+            if not val or not os.path.isfile(val) or not os.access(val, os.X_OK):
                 return "requires executable FEMU_FIREEMU_REFERENCE"
         elif req == "FEMU_REFERENCE_REPO":
             val = os.environ.get("FEMU_REFERENCE_REPO", "")
@@ -590,10 +680,117 @@ def git_info():
     return commit, short, dirty
 
 
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def worktree_sha256() -> str:
+    """Hash actual bytes and modes, including staged edits and non-ignored new files."""
+    files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT)
+    digest = hashlib.sha256()
+    for name in sorted(set(files.split(b"\0")) - {b""}):
+        path = ROOT / os.fsdecode(name)
+        digest.update(name + b"\0")
+        if path.is_symlink():
+            digest.update(b"link:" + os.fsencode(os.readlink(path)))
+        elif path.is_file():
+            digest.update(f"{path.stat().st_mode}:{file_sha256(path)}".encode())
+        elif path.exists():
+            raise ValueError(f"unsupported worktree entry: {name!r}")
+        else:
+            digest.update(b"deleted")
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def reference_commit(root: Path) -> str | None:
+    """Read a snapshot's revision without invoking Git in the reference checkout."""
+    git = root / ".git"
+    if git.is_file():
+        git = root / git.read_text().strip().removeprefix("gitdir: ")
+    if not (git / "HEAD").is_file():
+        return None
+    head = (git / "HEAD").read_text().strip()
+    if head.startswith("ref: "):
+        ref = head[5:]
+        if not ref.startswith("refs/") or ".." in Path(ref).parts:
+            raise ValueError("invalid reference HEAD")
+        if (git / "commondir").is_file():
+            git = git / (git / "commondir").read_text().strip()
+        if (git / ref).is_file():
+            head = (git / ref).read_text().strip()
+        else:
+            packed = git / "packed-refs"
+            lines = packed.read_text().splitlines() if packed.is_file() else []
+            head = next((line.split()[0] for line in lines if line.endswith(" " + ref)), None)
+            if head is None:
+                return None  # Unborn branch.
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+        raise ValueError("invalid reference revision")
+    return head
+
+
+def reference_sources(root: Path) -> dict:
+    """Include dirty and untracked inputs, even in a source export without Git metadata."""
+    digest = hashlib.sha256()
+
+    def visit(path: Path, ancestors: set, installed=False):
+        digest.update(os.fsencode(path.relative_to(root)) + b"\0")
+        if path.is_symlink():
+            digest.update(b"link\0" + os.fsencode(os.readlink(path)) + b"\0")
+            try:
+                identity = path.resolve(strict=True)
+            except (FileNotFoundError, NotADirectoryError):
+                digest.update(b"dangling\0")
+                return
+            # Node looks up imports relative to the real location, including through intermediate links.
+            digest.update(os.fsencode(identity) + b"\0")
+        else:
+            identity = None
+        if path.is_file():
+            digest.update(b"file\0" + file_sha256(path).encode())
+            return
+        if not path.is_dir():
+            raise ValueError("unsupported entry in reference sources")
+        digest.update(b"directory\0")
+        identity = identity or path.resolve(strict=True)
+        if identity in ancestors:
+            raise ValueError("cyclic directory link in reference sources")
+        parents = ancestors | {identity}
+        for child in sorted(path.iterdir()):
+            if not installed and child.name in {".git", ".worktree", "docs.local", "target", "node_modules", "__pycache__"}:
+                continue
+            visit(child, parents, installed)
+
+    visit(root, set())
+    modules = root / "conformance/node_modules"
+    if modules.is_symlink() or modules.exists():
+        visit(modules, set(), installed=True)
+    return {"path": str(root), "commit": reference_commit(root), "sha256": digest.hexdigest()}
+
+
+def reference_checkouts():
+    requested = os.environ.get("FEMU_REFERENCE_REPO")
+    # The Cargo path dependencies and the provenance checks have distinct defaults.
+    roots = [Path(requested)] if requested else [ROOT.parent / "firebase-emulator", Path.home() / "work/firebase-emulator"]
+    if not requested:
+        # run-diff-test.sh also looks beside the main checkout when it runs from a linked worktree.
+        common = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True)
+        if common.returncode == 0 and common.stdout.strip():
+            roots.append(Path(common.stdout.strip()).parent.parent / "firebase-emulator")
+    return [reference_sources(root) for root in dict.fromkeys(p.resolve() for p in roots) if root.is_dir()]
+
+
 def reference_info():
     ref = os.environ.get("FEMU_FIREEMU_REFERENCE", "")
-    if not ref or not os.access(ref, os.X_OK):
+    if not ref or not os.path.isfile(ref) or not os.access(ref, os.X_OK):
         return None, None
+    ref = str(Path(ref).resolve())
     try:
         ver = subprocess.check_output([ref, "--version"], text=True, stderr=subprocess.STDOUT, timeout=10).strip()
     except Exception:
@@ -601,8 +798,27 @@ def reference_info():
     return ref, ver
 
 
-def run_target(target: str, log_path: Path) -> tuple[int, str, float]:
+def log_meta_path(log_path: Path) -> Path:
+    return log_path.with_suffix(".meta.json")
+
+
+def log_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def evaluate_target_result(rc: int, inputs, diffs, detail: str) -> tuple[str, str]:
+    if rc != 0:
+        return "fail", f"exit {rc}" + (f"; {detail}" if detail else "")
+    if inputs is None:
+        return "fail", detail or "parser could not extract input count from output"
+    if diffs is None or diffs != 0:
+        return "fail", f"{diffs} unexpected difference(s)" + (f"; {detail}" if detail else "")
+    return "pass", detail
+
+
+def run_target(target: str, log_path: Path, provenance: dict) -> tuple[int, str, float]:
     env = dict(os.environ)
+    env.pop("PYTHONOPTIMIZE", None)
     env.setdefault("CARGO_BUILD_JOBS", "4")
     env.setdefault("JOBS", "4")
     # For diff-test inside the report, avoid duplicating reference-tier targets already run separately.
@@ -617,9 +833,19 @@ def run_target(target: str, log_path: Path) -> tuple[int, str, float]:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    if proc.returncode and ("EADDRNOTAVAIL" in proc.stdout or "Errno 49]" in proc.stdout or "Errno 99]" in proc.stdout):
+        print(f"{target}: EADDRNOTAVAIL", file=sys.stderr)
     elapsed = round(time.monotonic() - t0, 2)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(proc.stdout, encoding="utf-8")
+    meta = {
+        "target": target,
+        "exit_code": proc.returncode,
+        **provenance,
+        "elapsed_seconds": elapsed,
+        "log_sha256": log_sha256(proc.stdout),
+    }
+    log_meta_path(log_path).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return proc.returncode, proc.stdout, elapsed
 
 
@@ -633,7 +859,9 @@ def render_markdown(report: dict) -> str:
     lines.append("")
     lines.append(f"- Generated at (UTC): `{report['generated_at']}`")
     lines.append(f"- Git commit: `{report['git_commit_short']}` (`{report['git_commit']}`)" + (" (dirty)" if report["git_dirty"] else ""))
+    lines.append(f"- Worktree SHA-256: `{report['worktree_sha256']}`")
     if report["reference_version"]:
+        lines.append(f"- Reference SHA-256: `{report['reference_sha256']}`")
         lines.append(f"- Reference binary: `{report['reference_version']}` (`{report['reference_binary']}`)")
     else:
         lines.append("- Reference binary: not set (`FEMU_FIREEMU_REFERENCE` unset)")
@@ -652,8 +880,8 @@ def render_markdown(report: dict) -> str:
         status = r["status"]
         if status == "skipped" and r.get("skip_reason"):
             status = f"skipped ({r['skip_reason']})"
-        elif status == "pass" and r.get("detail"):
-            status = f"pass ({r['detail']})"
+        elif r.get("detail"):
+            status = f"{status} ({r['detail']})"
         elapsed = "-" if r["elapsed_seconds"] is None else f"{r['elapsed_seconds']:.2f}"
         oracle_cell = f"{r['oracle_name']} (`{r['oracle_version']}`)"
         lines.append(
@@ -700,8 +928,10 @@ def main() -> int:
 
     include_slow = args.include_slow or os.environ.get("REPORT_INCLUDE_SLOW", "0") == "1"
     selected = None
-    if args.targets:
+    if args.targets is not None:
         selected = {t.strip() for t in args.targets.split(",") if t.strip()}
+        if not selected:
+            ap.error("--targets requires at least one target")
         known_names = {e["target"] for e in manifest["targets"]}
         unknown = sorted(selected - known_names)
         if unknown:
@@ -710,6 +940,16 @@ def main() -> int:
 
     commit, short, dirty = git_info()
     ref_bin, ref_ver = reference_info()
+    provenance = {
+        "git_commit": commit,
+        "git_dirty": dirty,
+        "worktree_sha256": worktree_sha256(),
+        "reference_binary": ref_bin,
+        "reference_version": ref_ver,
+        "reference_sha256": file_sha256(Path(ref_bin)) if ref_bin else None,
+        "reference_repo": os.environ.get("FEMU_REFERENCE_REPO"),
+        "reference_sources": reference_checkouts(),
+    }
     generated_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
     results = []
@@ -738,55 +978,57 @@ def main() -> int:
             "log_file": rel_path(log_path),
         }
 
+        requested = selected is not None and name in selected
+        skip_reason = check_prereqs(entry, include_slow, selected)
+        if not skip_reason and args.from_logs and not log_path.is_file():
+            skip_reason = "no cached log"
+        if skip_reason:
+            if requested:
+                row["status"] = "fail"
+                row["detail"] = skip_reason
+                any_failed = True
+                print(f"FAIL {name:30} {skip_reason}", flush=True)
+            else:
+                row["skip_reason"] = skip_reason
+                print(f"SKIP {name:30} {skip_reason}", flush=True)
+            results.append(row)
+            continue
+
         if args.from_logs:
-            if not log_path.is_file():
-                row["skip_reason"] = "no cached log"
+            try:
+                meta = json.loads(log_meta_path(log_path).read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    raise ValueError("expected metadata object")
+                row["cached_reference"] = {k: meta.get(k) for k in provenance if k.startswith("reference_")}
+                out = log_path.read_text(encoding="utf-8")
+                for key, expected in {**provenance, "target": name, "log_sha256": log_sha256(out)}.items():
+                    if key not in meta or meta[key] != expected:
+                        raise ValueError(f"cached {key} mismatch")
+                rc, elapsed = meta.get("exit_code"), meta.get("elapsed_seconds")
+                if type(rc) is not int or type(elapsed) not in (float, int):
+                    raise ValueError("expected integer exit_code and numeric elapsed_seconds")
+            except (OSError, ValueError) as err:
+                row["status"] = "fail"
+                row["detail"] = f"invalid cached evidence: {err}"
+                print(f"FAIL {name:30} {row['detail']}", flush=True)
+                any_failed = True
                 results.append(row)
                 continue
-            text = log_path.read_text(encoding="utf-8")
-            inputs, diffs, known_diffs, detail = parser_fn(text)
-            if inputs is None:
-                row["status"] = "fail"
-                row["detail"] = "failed to parse target output from log"
-                any_failed = True
-            else:
-                row["inputs"] = inputs
-                row["diffs"] = diffs
-                row["known_diffs"] = known_diffs
-                row["detail"] = detail
-                row["status"] = "pass" if diffs == 0 else "fail"
-                if diffs != 0:
-                    any_failed = True
-            results.append(row)
-            continue
-
-        skip_reason = check_prereqs(entry, include_slow, selected)
-        if skip_reason is not None:
-            row["skip_reason"] = skip_reason
-            print(f"SKIP {name:30} {skip_reason}", flush=True)
-            results.append(row)
-            continue
-
-        print(f"RUN  {name:30} ...", flush=True)
-        rc, out, elapsed = run_target(name, log_path)
+        else:
+            print(f"RUN  {name:30} ...", flush=True)
+            rc, out, elapsed = run_target(name, log_path, provenance)
         inputs, diffs, known_diffs, detail = parser_fn(out)
         row["inputs"] = inputs
         row["diffs"] = diffs
         row["known_diffs"] = known_diffs
-        row["detail"] = detail
         row["elapsed_seconds"] = elapsed
-        if rc != 0:
-            row["status"] = "fail"
-            row["detail"] = f"exit {rc}" + (f"; {detail}" if detail else "")
+        status, final_detail = evaluate_target_result(rc, inputs, diffs, detail)
+        row["status"] = status
+        row["detail"] = final_detail
+        if status != "pass":
             any_failed = True
-            print(f"FAIL {name:30} exit={rc} ({elapsed:.2f}s) log={row['log_file']}", flush=True)
-        elif inputs is None:
-            row["status"] = "fail"
-            row["detail"] = "parser could not extract input count from output"
-            any_failed = True
-            print(f"FAIL {name:30} unparsed output ({elapsed:.2f}s) log={row['log_file']}", flush=True)
+            print(f"FAIL {name:30} {final_detail} ({elapsed:.2f}s) log={row['log_file']}", flush=True)
         else:
-            row["status"] = "pass"
             print(
                 f"PASS {name:30} inputs={inputs:,} diffs={diffs} known={known_diffs} ({elapsed:.2f}s)",
                 flush=True,
@@ -806,11 +1048,8 @@ def main() -> int:
     report = {
         "schema_version": 1,
         "generated_at": generated_at,
-        "git_commit": commit,
+        **provenance,
         "git_commit_short": short,
-        "git_dirty": dirty,
-        "reference_binary": ref_bin,
-        "reference_version": ref_ver,
         "summary": summary,
         "excluded_targets": manifest["excluded_targets"],
         "results": results,
@@ -828,4 +1067,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if os.environ.get("FEMU_PORT_LOCK_HELD") != "1" and not {"--check-manifest", "--from-logs"}.intersection(sys.argv):
+        os.execvp("sh", ["sh", str(ROOT / "scripts/with-port-lock.sh"), sys.executable, "-B", *sys.argv])
     sys.exit(main())

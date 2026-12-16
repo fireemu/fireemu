@@ -1,4 +1,4 @@
-"""Compare standalone Google JSON rendering with fireemu v0.79.4."""
+"""Compare standalone Google JSON rendering with fireemu v0.80.0."""
 import csv
 import ctypes as c
 import json

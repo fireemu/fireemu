@@ -1,18 +1,97 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+
+check_cbmc_registry_parity() {
+  python3 -B - <<'PY'
+import os
+import re
+import sys
+import subprocess
+from pathlib import Path
+
+makefile = Path("Makefile").read_text(encoding="utf-8")
+# Use the same shell registrations and Make recipes as execution, including loop
+# expansion, per-proof flags and command-line Make overrides.
+def inventory(command):
+    return subprocess.check_output(command, text=True).splitlines()
+
+source = Path("verification/cbmc/verify_http1_framing.c")
+proofs = set(re.findall(r"^\s*void\s+(proof_\w+)\s*\(\s*(?:void)?\s*\)\s*\{", source.read_text(), re.M))
+if not proofs:
+    sys.exit("[cbmc-parity] no HTTP/1 proofs found")
+
+harnesses = set()
+aggregate = {}
+for row in inventory(["sh", "scripts/verify-cbmc.sh", "--list-registry"]):
+    src, fn, args = row.split("\t")
+    if fn in harnesses:
+        sys.exit(f"[cbmc-parity] duplicate harness: {fn}")
+    harnesses.add(fn)
+    if src == str(source):
+        aggregate[fn] = args.split()
+
+standalone = {}
+for row in inventory(["make", "-s", "--no-print-directory", "list-http1-framing"]):
+    fn, *args = row.split()
+    if fn in standalone:
+        sys.exit(f"[cbmc-parity] duplicate standalone proof: {fn}")
+    standalone[fn] = args
+
+errors = []
+for fn in sorted(proofs | aggregate.keys() | standalone.keys()):
+    if fn not in proofs or fn not in aggregate or aggregate[fn] != standalone.get(fn):
+        errors.append(f"{fn}: in harness={fn in proofs}, aggregate={aggregate.get(fn)}, standalone={standalone.get(fn)}")
+
+# 2. Every standalone Makefile cbmc --function <fn> must be registered in scripts/verify-cbmc.sh.
+for m in re.finditer(r"--function\s+([A-Za-z_][A-Za-z0-9_]*)", makefile):
+    fn = m.group(1)
+    if fn not in harnesses:
+        errors.append(f"Makefile standalone CBMC function missing from scripts/verify-cbmc.sh: {fn}")
+
+# 3. Validate FEMU_CBMC_ONLY before running or touching cache state.
+only = os.environ.get("FEMU_CBMC_ONLY", "")
+if only:
+    wants = [w for w in only.split(",") if w]
+    if not wants:
+        errors.append(f"FEMU_CBMC_ONLY={only!r} selected 0 harnesses")
+    else:
+        missing_only = [w for w in wants if w not in harnesses]
+        if missing_only:
+            errors.append(f"FEMU_CBMC_ONLY matched no registered harness for: {', '.join(missing_only)}")
+
+if errors:
+    for err in errors:
+        print(f"[cbmc-parity] ERROR: {err}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+initialize_cbmc() {
+check_cbmc_registry_parity
+if [ "${1:-}" = "--check-registry" ]; then
+  exit 0
+fi
+
 . scripts/verify-lib.sh
 
 femu_verify_init cbmc build/cbmc-cache "$@"
 cache_helper=scripts/cbmc-cache-seed.py
 cbmc_run=${FEMU_SCRATCH##*/}
 CBMC_ATTEMPT=""
+CBMC_STATE=1
 if state=$(python3 "$cache_helper" begin "$cbmc_run"); then
   CBMC_ATTEMPT=${state%% *}
-  if [ "${state#* }" = 1 ]; then
-    echo "[cbmc] previous or concurrent attempt is incomplete; rerunning proofs" >&2
-    FEMU_NO_CACHE=1
-  fi
+  CBMC_STATE=${state#* }
+  case "$CBMC_STATE" in
+    0) ;;
+    2)
+      echo "[cbmc] the previous attempt was interrupted; reusing what the last completed one recorded" >&2
+      FEMU_TRUSTED_STAMPS="$FEMU_CACHE_DIR/seed-recorded" ;;
+    *)
+      echo "[cbmc] previous or concurrent attempt is incomplete; rerunning proofs" >&2
+      FEMU_NO_CACHE=1 ;;
+  esac
 else
   # Without the helper, old evidence must be ineligible before uncached proofs are run.
   if [ ! -L build ] && [ ! -L "$FEMU_CACHE_DIR" ]; then
@@ -183,6 +262,8 @@ run_cbmc() {
   "$cbmc_bin" $solver_flags $COMMON_FLAGS $INC_FLAGS $extra_cpp $cbmc_args --function "$fn" "$src"
 }
 
+FEMU_CBMC_MATCHED=","
+
 # harness <src> <fn> <heavy 0|1> <追加の-Dフラグ> <CBMC引数>
 harness() {
   src=$1
@@ -193,7 +274,7 @@ harness() {
 
   if [ -n "${FEMU_CBMC_ONLY:-}" ]; then
     case ",$FEMU_CBMC_ONLY," in
-      *",$fn,"*) ;;
+      *",$fn,"*) FEMU_CBMC_MATCHED="${FEMU_CBMC_MATCHED}${fn}," ;;
       *) return 0 ;;
     esac
   fi
@@ -236,6 +317,9 @@ harness() {
 }
 
 FEMU_SUMMARY_RE='^(\*\* [0-9]+ of [0-9]+ failed|(PASS|HIT|FAIL|UNKNOWN) )'
+}
+
+register_harnesses() {
 # femu-registry-begin: この行から femu-registry-end までは検証項目の登録だけ。各項目のキャッシュキーが自分の引数と入力を含むので、スクリプトIDからは外す（項目を1つ足しても他の項目の証跡は使える）。
 
 # 所要時間の長いものから投入する（全体の実時間は最長ハーネスで決まる）。
@@ -245,6 +329,9 @@ BTREE_SNAP_ARGS="--object-bits 12 --unwindset upsert_cow_rec:1,remove_cow_rec:1,
 STORAGE_CAPTURE_ARGS="--drop-unused-functions --slice-formula --max-field-sensitivity-array-size 8 --symex-cache-dereferences --object-bits 12 --unwind 4 --unwindset remove_cow_rec:1,node_release.0:3,node_release.1:2,femu_btree_range_scan.0:1,femu_btree_range_scan.2:3,advance_forward_leaf.0:1,advance_forward_leaf.1:2,segment_after.0:8,femu_btree_key_prefix_be64.0:9,strlen.0:7"
 
 # Start proofs with a measured median of at least one minute first. Keep the same solver and bounds for each entry.
+harness verification/cbmc/verify_auth_custom_attributes.c proof_auth_custom_attributes 0 "-DFEMU_SCALAR_SCANS" "--unwind 8 --unwindset __builtin___vsnprintf_chk.0:321,__builtin___vsnprintf_chk.1:321"
+harness verification/cbmc/verify_http1_framing.c proof_transfer_codings 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 11 --unwindset http1_quoted_string_end.0:1,http1_parameters_valid.0:2"
+harness verification/cbmc/verify_http1_framing.c proof_transfer_codings_quoted 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_remote_config.c proof_remote_config_slot 0 "" "--unwind 2"
 harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_version 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:36"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_remove_rebalance 0 "" \
@@ -252,13 +339,15 @@ harness verification/cbmc/verify_cow_btree.c proof_cow_btree_remove_rebalance 0 
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_backoff 0 "-Inative/pubsub" "--object-bits 12 --unwind 66"
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_ack_index 1 "-Inative/pubsub" "--object-bits 12 --unwind 9 --unwindset femu_ps_ct_equal.0:21"
 harness verification/cbmc/verify_rtdb_rules_eval.c proof_rtdb_rules_eval_write 0 "-DCBMC_RTDB_RULES_ABSTRACT_RUN" "--unwind 6 --unwindset femu_arena_init_bounded.0:17,strlen.0:10"
+harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_accepts 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
+harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_empty_match 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_optional_range_chain 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_split 0 "" "$BTREE_UPSERT_ARGS"
 harness verification/cbmc/verify_cel_report.c proof_cel_report 0 "" "--object-bits 14 --unwind 36"
 harness verification/cbmc/verify_cel_report.c proof_cel_render 0 "" "--object-bits 14 --unwind 5"
 harness verification/cbmc/verify_re2_diagnostic.c proof_re2_diagnostic 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_re2_diagnostic.c proof_re2_cause 0 "" "--object-bits 12 --unwind 5"
-harness verification/cbmc/verify_re2_cel.c proof_re2_sparse_and_nfa 0 "" "--object-bits 12 --unwind 5"
+harness verification/cbmc/verify_re2_cel.c proof_re2_sparse_and_nfa 0 "" "--object-bits 12 --unwind 5 --slice-formula --no-sat-preprocessor"
 harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_object 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:15"
 harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_config 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:11"
 # A strict SAML configuration and its creation sequence are published together.
@@ -305,6 +394,9 @@ harness verification/cbmc/verify_pipeline_grpc_map_entry.c proof_pipeline_grpc_m
 harness verification/cbmc/verify_pipeline_grpc_map_entry.c proof_pipeline_grpc_map_entry_fixture 0 "" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 16"
 harness verification/cbmc/verify_pipeline_grpc_map_entry.c proof_pipeline_grpc_map_entry_repeated 0 "" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 16"
 harness verification/cbmc/verify_pipeline_grpc_map_entry.c proof_pipeline_grpc_map_entry_empty 0 "" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 8"
+harness verification/cbmc/verify_unicode.c proof_unicode_utf8 0 "" "--drop-unused-functions --unwind 5"
+harness verification/cbmc/verify_unicode.c proof_unicode_tables 0 "" "--drop-unused-functions --slice-formula --unwind 6"
+harness verification/cbmc/verify_pipeline_week.c proof_pipeline_week 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_pipeline_remove.c proof_pipeline_remove 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 10"
 harness verification/cbmc/verify_pipeline_remove.c proof_pipeline_missing_child 0 "-DFEMU_SCALAR_SCANS -DFEMU_PROVE_MISSING_CHILD" "--drop-unused-functions --slice-formula --object-bits 16 --unwind 3"
 harness verification/cbmc/verify_fn_remote_config.c proof_fn_remote_config 0 "" "--unwind 8 --unsigned-overflow-check"
@@ -332,6 +424,7 @@ harness verification/cbmc/verify_hosting.c proof_hosting 0 "-Inative/hosting" "-
 harness verification/cbmc/verify_hub_policy.c proof_hub_policy 0 "-Inative/io" "--unwind 1"
 harness verification/cbmc/verify_ui_index.c proof_ui_index 0 "-Inative/ui" "--unwind 1"
 harness verification/cbmc/verify_ui_console.c proof_ui_console 0 "-Inative/ui" "--unwind 1"
+harness verification/cbmc/verify_storage_payload.c proof_storage_payload 0 "" "--unwind 68 --unsigned-overflow-check --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_storage_copy_empty.c proof_storage_copy_empty 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_storage_optional_text.c proof_storage_optional_text 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fn_subscription.c proof_fn_subscription 0 "" "--unsigned-overflow-check"
@@ -457,6 +550,8 @@ harness verification/cbmc/verify_functions_activity.c proof_functions_activity 0
 harness verification/cbmc/verify_functions_ui_history.c proof_functions_ui_history_retention 0 "" \
   "--object-bits 12 --unwind 5 --memory-leak-check --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_functions.c proof_functions_dotenv_space_width 0 "" "--object-bits 12 --unwind 6"
+harness verification/cbmc/verify_functions.c proof_functions_dotenv_skip 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6 --drop-unused-functions"
+harness verification/cbmc/verify_http_sig_fixture.c proof_http_sig_fixture 0 "" "--object-bits 12 --unwind 9 --drop-unused-functions"
 harness verification/cbmc/verify_functions.c proof_functions_outbox_and_pal_kernels 0 "" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_option_conversions 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_functions.c proof_functions_task_lease_due 0 "-DCBMC_LINK_FUNCTIONS_C" "--object-bits 12 --unwind 6"
@@ -590,6 +685,8 @@ harness verification/cbmc/verify_fs_map_key_policy.c proof_fs_map_key_policy 0 "
 harness verification/cbmc/verify_fs_reference_diagnostic.c proof_fs_reference_diagnostic 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_fs_exact_sum.c proof_fs_exact_sum 0 "" ""
 harness verification/cbmc/verify_storage_glob_cursor.c proof_storage_glob_cursor 0 "" "--unsigned-overflow-check"
+harness verification/cbmc/verify_storage_mpu.c proof_storage_mpu 0 "-Inative/pubsub -Inative/ui" "--unsigned-overflow-check"
+harness verification/cbmc/verify_storage_mpu.c proof_storage_mpu_xml 0 "-Inative/pubsub -Inative/ui" "--unwind 46 --unsigned-overflow-check"
 harness verification/cbmc/verify_storage_marker.c proof_storage_marker 0 "" "--unsigned-overflow-check"
 harness verification/cbmc/verify_functions_schedule_order.c proof_functions_schedule_order 0 "" "--object-bits 12 --unwind 5 --unsigned-overflow-check"
 harness verification/cbmc/verify_fs_create_bytes.c proof_fs_create_bytes 0 "" "--unwind 67 --unsigned-overflow-check"
@@ -704,8 +801,13 @@ harness verification/cbmc/verify_fs_webchannel.c proof_wc_parse_u64_bound 0 "-In
 harness verification/cbmc/verify_fs_webchannel.c proof_wc_frame 0 "-Inative/rtdb" "--object-bits 12 --unwind 8 --unwindset femu_arena_init_bounded.0:17"
 
 harness verification/cbmc/verify_http_drain.c proof_http_drain_take 0 "" "--unwind 2 --unsigned-overflow-check"
+harness verification/cbmc/verify_wc_chunk.c proof_wc_chunk 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 8 --unwindset strlen.0:32 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_wc_write.c proof_wc_write 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 8 --unwindset strlen.0:32 --drop-unused-functions --slice-formula"
+harness verification/cbmc/verify_wc_write.c proof_wc_write_reset 0 "-Inative/pubsub -Inative/ui -Inative/hosting" "--unwind 8 --unwindset strlen.0:32 --drop-unused-functions --slice-formula"
 harness verification/cbmc/verify_wc_listen_policy.c proof_wc_backchannel_cursor 0 "" "--unwind 2 --unsigned-overflow-check"
 harness verification/cbmc/verify_pubsub_named_control.c proof_pubsub_named_control_budget 0 "-Inative/pubsub" "--drop-unused-functions --slice-formula --unwind 2"
+harness verification/cbmc/verify_reload_delay.c proof_reload_delay 0 "" ""
+harness verification/cbmc/verify_rtdb_root.c proof_rtdb_root 0 "" ""
 harness verification/cbmc/verify_fs_rest_transaction.c proof_fs_rest_transaction 0 "" ""
 harness verification/cbmc/verify_wc_resume_policy.c proof_wc_resume_action 0 "" "--unwind 2"
 harness verification/cbmc/verify_wc_resume.c proof_wc_resume_cursor 0 "" "--unwind 2 --unsigned-overflow-check"
@@ -721,9 +823,61 @@ harness verification/cbmc/verify_host_guard.c proof_host_guard 0 "" "--unwind 32
 harness verification/cbmc/verify_fs_managed_export.c proof_fs_managed_export 0 "" "--unwind 22"
 harness verification/cbmc/verify_grpc_diag.c proof_grpc_diag 0 "" "--object-bits 12 --unwind 12"
 harness verification/cbmc/verify_grpc_diag.c proof_grpc_render 0 "" "--object-bits 12 --unwind 100 --unwindset __builtin___vsnprintf_chk.1:513"
+harness verification/cbmc/verify_pb_binary.c proof_pb_binary 0 "" "--unwind 4"
+harness verification/cbmc/verify_pb_binary.c proof_pb_fixed 0 "" "--unwind 9"
+harness verification/cbmc/verify_pb_binary.c proof_pb_merge 0 "" "--unwind 1 --unwindset merge.4:3,merge.1:2,emit.1:2"
+harness verification/cbmc/verify_grpc_diag.c proof_grpc_message_escape 0 "" "--object-bits 12 --unwind 4 --unwindset femu_arena_init_bounded.0:17"
+harness verification/cbmc/verify_auth_custom_attributes.c proof_auth_quote_keys 0 "-DFEMU_SCALAR_SCANS" "--unwind 8"
+harness verification/cbmc/verify_own_rtdb.c proof_own_rtdb 0 "-DFEMU_SCALAR_SCANS" "--unwind 4 --unwindset strlen.0:10,__builtin___vsnprintf_chk.1:201 --slice-formula"
+harness verification/cbmc/own_event.c main 0 "-DFEMU_SCALAR_SCANS" "--unwind 5 --unwindset __builtin___strcpy_chk.0:32 --drop-unused-functions --object-bits 12 --slice-formula"
+harness verification/cbmc/own_event.c proof_eventarc_leaf 0 "-DFEMU_SCALAR_SCANS" "--unwind 5 --unwindset __builtin___strcpy_chk.0:32,strchr.0:22 --drop-unused-functions --object-bits 12 --slice-formula"
+harness verification/cbmc/verify_hosting_date.c proof_hosting_date 0 "-Inative/hosting -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unwind 8"
+harness verification/cbmc/verify_http1_framing.c proof_content_length 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 7"
+harness verification/cbmc/verify_http1_framing.c proof_content_length_limit 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 27"
+harness verification/cbmc/verify_http1_framing.c proof_transfer_codings_quoted_comma 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 17"
+harness verification/cbmc/verify_http1_framing.c proof_unsupported_coding 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 2"
+harness verification/cbmc/verify_http1_framing.c proof_transfer_parameters 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
+harness verification/cbmc/verify_http1_framing.c proof_quoted_string 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
+harness verification/cbmc/verify_http1_framing.c proof_chunk_ext 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
+harness verification/cbmc/verify_http1_framing.c proof_absolute_form 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 16"
 # femu-registry-end
+}
+
+if [ "${1:-}" = "--list-registry" ]; then
+  harness() { printf '%s\t%s\t%s\n' "$1" "$2" "$5"; }
+  register_harnesses
+  exit 0
+fi
+initialize_cbmc "$@"
+register_harnesses
+if [ -n "${FEMU_CBMC_ONLY:-}" ]; then
+  old_ifs=$IFS
+  IFS=,
+  missing_only=""
+  for want in $FEMU_CBMC_ONLY; do
+    if [ -z "$want" ]; then
+      continue
+    fi
+    case "$FEMU_CBMC_MATCHED" in
+      *",$want,"*) ;;
+      *) missing_only="${missing_only:+$missing_only, }$want" ;;
+    esac
+  done
+  IFS=$old_ifs
+  if [ -n "$missing_only" ]; then
+    echo "[cbmc] ERROR: FEMU_CBMC_ONLY matched no registered harness for: $missing_only" >&2
+    exit 1
+  fi
+  if [ "$FEMU_JOB_COUNT" -eq 0 ]; then
+    echo "[cbmc] ERROR: FEMU_CBMC_ONLY='$FEMU_CBMC_ONLY' selected 0 harnesses" >&2
+    exit 1
+  fi
+fi
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
-if [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then
+# A selected run after an interrupted attempt leaves that attempt's other stamps unproved, so it records nothing.
+if [ -n "${FEMU_CBMC_ONLY:-}" ] && [ "$CBMC_STATE" != 0 ]; then
+  echo "[cbmc] selected proofs only: the cache stays marked as interrupted" >&2
+elif [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then
   python3 "$cache_helper" record "$CBMC_ENV_ID" "$CBMC_ATTEMPT" "$cbmc_run" ||
     echo "[cbmc] could not publish a reusable completion manifest" >&2
 fi

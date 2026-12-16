@@ -571,9 +571,15 @@ schedule_tlc ControlSessions "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ControlSessions no_tenancy OneOwnerPerKey
 # FirestoreのWebChannelのセッション（native/services/femu_fs_webchannel.c）。古いmap・終了後の書き込み・置き換えられた後方チャネル・未commitのAIDを受け入れると破れる。
 schedule_tlc FsWebChannel "$TLC_WORKERS_LIGHT"
+schedule_tlc FsWebChannelStream "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FsWebChannelStream stale OnlyOwner
 schedule_tlc FsWebChannelDocument "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelDocument keepData NoOldData
 schedule_tlc FirestoreRestTransaction "$TLC_WORKERS_LIGHT"
+schedule_tlc FirestoreRestHandoff "$TLC_WORKERS_LIGHT"
+schedule_tlc ReloadSupervisor "$TLC_WORKERS_LIGHT"
+schedule_tlc RegularRead "$TLC_WORKERS_LIGHT"
+schedule_tlc SearchNotes "$TLC_WORKERS_LIGHT"
 schedule_tlc PartitionQuerySnapshot "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PartitionQuerySnapshot clock-token StableContinuation
 schedule_tlc_violation PartitionQuerySnapshot observe-clock ClockUnchanged
@@ -589,6 +595,7 @@ schedule_tlc_violation FsWebChannelResume staleTicket SameResume
 schedule_tlc_violation FsWebChannelResume blocked NoPausedDispatch
 schedule_tlc_violation FsWebChannelResume budget BoundedBatch
 schedule_tlc FsHttpBodyDrain "$TLC_WORKERS_LIGHT"
+schedule_tlc HttpPipelineEof "$TLC_WORKERS_LIGHT"
 schedule_tlc FsBatchGetClock "$TLC_WORKERS_LIGHT"
 schedule_tlc FsWebChannelBody "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelBody end_at_head SessionEffects
@@ -651,6 +658,9 @@ schedule_tlc_violation AppCheckDebugManagement no_full_reservation CounterExact
 schedule_tlc_violation AppCheckDebugManagement rewind CounterExact
 
 # 再開可能アップロードのセッションの終端状態と応答（native/services/femu_storage.c）。拒否されたセッションを取り消せると状態が書き換わる。
+schedule_tlc StorageXmlMpu "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageXmlMpu stale CurrentParts
+schedule_tlc_violation StorageXmlMpu replay Once
 schedule_tlc StorageSessionLifecycle "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageSessionLifecycle cancel_finished DeniedStays
 # 制御APIのリセットと復元（native/io/femu_server.c）。servicesを先に動かし、失敗したら何も変えない。サーバのストアを先に動かすと半端な状態が残る。
@@ -941,6 +951,7 @@ schedule_tlc_violation NamedListen stale Resumable
 schedule_tlc SuiteImport "$TLC_WORKERS_LIGHT"
 schedule_tlc RemoteConfig "$TLC_WORKERS_LIGHT"
 schedule_tlc PictReceiptPublication "$TLC_WORKERS_LIGHT"
+schedule_tlc PortLock "$TLC_WORKERS_LIGHT"
 schedule_tlc VerifyAllSchedule "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation VerifyAllSchedule early Joined
 schedule_tlc_violation VerifyAllSchedule program Joined
@@ -951,6 +962,8 @@ schedule_tlc_violation H2RestGrpcMux double_resp RespondAtMostOnce
 schedule_tlc BlockingSigner "$TLC_WORKERS_LIGHT"
 schedule_tlc AppCheckBanner "$TLC_WORKERS_LIGHT"
 schedule_tlc GrpcDiag "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionWait "$TLC_WORKERS_LIGHT"
+schedule_tlc Re2Iteration "$TLC_WORKERS_LIGHT"
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
 if [ -n "$TLC_SHARED_CACHE" ]; then

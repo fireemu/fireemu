@@ -2927,9 +2927,9 @@ static const char *s3_repeat(unsigned slot, char ch, size_t n, const char *tail)
 static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_names(void) {
   char len222[260], len223[260];
   /* 63 + 1 + 63 + 1 + 63 + 1 + 30 = 222 characters, every component within 63. */
-  snprintf(len222, sizeof(len222), "%s.%s.%s.%s", s3_repeat(0, 'a', 63U, ""), s3_repeat(1, 'b', 63U, ""),
-           s3_repeat(2, 'c', 63U, ""), s3_repeat(3, 'd', 30U, ""));
-  snprintf(len223, sizeof(len223), "%se", len222);
+  CHECK((size_t)snprintf(len222, sizeof(len222), "%s.%s.%s.%s", s3_repeat(0, 'a', 63U, ""), s3_repeat(1, 'b', 63U, ""),
+           s3_repeat(2, 'c', 63U, ""), s3_repeat(3, 'd', 30U, "")) < sizeof(len222));
+  CHECK((size_t)snprintf(len223, sizeof(len223), "%se", len222) < sizeof(len223));
   const struct {
     const char *name;
     const char *want; /* NULL: a valid name */

@@ -1,4 +1,5 @@
 """Binary unary inputs to the C diagnostic driver and an in-memory tonic server."""
+import sys
 import csv
 import json
 import struct
@@ -42,7 +43,7 @@ def cases():
 def main():
     rows = list(cases())
     data = b"".join(f"{enc} {len(body)}\n".encode() + body for enc, body in rows)
-    oracle = subprocess.check_output(["build/grpc-oracle/debug/grpc-oracle"], input=data)
+    oracle = subprocess.check_output([sys.argv[1]], input=data)
     actual = subprocess.check_output(["build/conformance/grpc_diag_driver"], input=data)
     if len(rows) != len(oracle.splitlines()) or len(rows) != len(actual.splitlines()):
         raise SystemExit("missing or extra diagnostic rows")

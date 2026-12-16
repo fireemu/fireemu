@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "femu_diagnostic.h"
 #include "femu_cli_help.h"
 #include "femu_cli_doctor.h"
 #include "femu_cli_init.h"
@@ -27,6 +28,7 @@
 #include "femu_config_port_source.h"
 #include "femu_auth_signin_config.h"
 #include "femu_config.h"
+#include "femu_regular_file.h"
 #include "femu_cli_hub_clients.h"
 #include "femu_config_show.h"
 #include "femu_storage_config.h"
@@ -1013,26 +1015,37 @@ static int cmd_diff_wire(void) {
 }
 
 /* Reads a configuration document carrying `appCheck` (at most 1 MiB, no NUL byte). `NULL` on any failure. */
-static char *read_appcheck_config(const char *path) {
-  FILE *fp = fopen(path, "rb");
+static char *read_regular_config(const char *path, struct stat *info) {
+  FILE *fp = femu_open_regular(path, info);
   if (fp == NULL) return NULL;
   enum { k_max = 1024 * 1024 };
   char *buf = (char *)malloc((size_t)k_max + 1U);
-  size_t n = buf != NULL ? fread(buf, 1U, (size_t)k_max + 1U, fp) : 0U;
-  bool failed = buf == NULL || ferror(fp) || n > (size_t)k_max || memchr(buf, '\0', n) != NULL;
+  size_t n = buf != NULL ? femu_read_regular(buf, (size_t)k_max + 1U, fp) : 0U;
+  int error = 0;
+  if (!buf) error = ENOMEM;
+  else if (ferror(fp)) error = errno ? errno : EIO;
+  else if (n > (size_t)k_max) error = EFBIG;
+  else if (memchr(buf, '\0', n)) error = EINVAL;
+  else if (fstat(fileno(fp), info)) error = errno;
   fclose(fp);
-  if (failed) {
+  if (error) {
     free(buf);
+    errno = error;
     return NULL;
   }
   buf[n] = '\0';
   return buf;
 }
 
+static char *read_appcheck_config(const char *path) {
+  struct stat info;
+  return read_regular_config(path, &info);
+}
+
 /* --- `up --config` --- */
 
 static void print_config_note(void *ctx, const char *text) {
-  fprintf(stderr, "note: %s: %s\n", (const char *)ctx, text);
+  femu_diagnostic_line("note: %s: %s", (const char *)ctx, text);
 }
 
 /* A rules file a configuration names (read from the working directory when relative); `NULL` after printing
@@ -1041,7 +1054,7 @@ static void print_config_note(void *ctx, const char *text) {
 static char *read_compiled_rules(const char *path, size_t *out_len, bool production, femu_cel_ruleset_t **keep) {
   char *text = read_appcheck_config(path);
   if (text == NULL) {
-    fprintf(stderr, "error: %s: cannot read the rules file\n", path);
+    femu_diagnostic_line("error: %s: cannot read the rules file", path);
     return NULL;
   }
   *out_len = strlen(text);
@@ -1049,7 +1062,7 @@ static char *read_compiled_rules(const char *path, size_t *out_len, bool product
   uint32_t line = 0U, col = 0U;
   if (femu_cel_compile_lone(femu_slice_from_bytes((const uint8_t *)text, *out_len), production,
                             &compiled, &line, &col) != FEMU_CEL_OK) {
-    fprintf(stderr, "error: %s: does not compile (line %u, column %u)\n", path, (unsigned)line, (unsigned)col);
+    femu_diagnostic_line("error: %s: does not compile (line %u, column %u)", path, (unsigned)line, (unsigned)col);
     free(text);
     return NULL;
   }
@@ -1062,6 +1075,11 @@ static char *read_config_rules(const char *path, size_t *out_len) {
   return read_compiled_rules(path, out_len, false, NULL);
 }
 
+typedef struct {
+  femu_arena_t arena;
+  femu_json_val_t entries;
+} up_text_file_t;
+
 /* What `up` keeps alive for the server's lifetime. */
 typedef struct {
   femu_config_t config;
@@ -1070,6 +1088,11 @@ typedef struct {
   uint8_t *discovered_json;
   size_t discovered_len;
   bool no_config_discovery;
+  /* Hash the exact bytes accepted at startup, before releasing temporary sources. */
+  uint8_t database_digest[FEMU_FIREBASE_JSON_MAX_DATABASES][32];
+  uint8_t index_digest[FEMU_FIREBASE_JSON_MAX_DATABASES][32];
+  uint8_t config_index_digest[32];
+  uint8_t storage_digest[FEMU_STORAGE_RULE_TARGETS][32];
   char *firestore_rules;
   char *storage_rules;
   femu_storage_targets_t *storage_targets;
@@ -1086,9 +1109,28 @@ typedef struct {
   femu_ps_project_number_t *pubsub_numbers;
   femu_arena_t text_arena;
   const femu_json_val_t *text_indexes;
+  up_text_file_t text_files[FEMU_FIREBASE_JSON_MAX_DATABASES + 1U];
+  femu_json_val_t catalog;
 } up_owned_t;
 
+#define UP_REASON_CAP 16384U
+
+/* The source is bounded by 1 MiB. The decoded labels fit in the input length. Reserve extra space for the file name, repeated valid identifiers and cause. */
+static char *up_index_reason(femu_slice_t source, const char *path, char fallback[UP_REASON_CAP], size_t *cap) {
+  *cap = source.len + strlen(path) + UP_REASON_CAP;
+  char *reason = malloc(*cap);
+  if (!reason) {
+    *cap = UP_REASON_CAP;
+    reason = fallback;
+  }
+  reason[0] = '\0';
+  return reason;
+}
+#include "femu_cli_reload.inc"
+
 static void up_owned_free(up_owned_t *o) {
+  for (size_t i = 0; i <= FEMU_FIREBASE_JSON_MAX_DATABASES; ++i)
+    femu_arena_destroy(&o->text_files[i].arena);
   femu_arena_destroy(&o->text_arena);
   if (o->has_config) femu_config_destroy(&o->config);
   free(o->discovered_json);
@@ -1102,17 +1144,6 @@ static void up_owned_free(up_owned_t *o) {
   free(o->appcheck_config);
   free(o->pubsub_numbers);
   memset(o, 0, sizeof(*o));
-}
-
-static FILE *open_config_candidate(const char *path, struct stat *st) {
-  int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY);
-  if (fd < 0) return NULL;
-  if (!fstat(fd, st) && S_ISREG(st->st_mode)) {
-    FILE *fp = fdopen(fd, "rb");
-    if (fp) return fp;
-  }
-  close(fd);
-  return NULL;
 }
 
 static bool trusted_config_owner(uid_t owner) {
@@ -1129,10 +1160,10 @@ FILE *femu_discover_firebase(char *path, char *base, size_t cap) {
   strcpy(path, "firebase.json");
   strcpy(base, ".");
   for (;;) {
-    FILE *fp = open_config_candidate(path, &st);
+    FILE *fp = femu_open_regular(path, &st);
     if (fp) {
       if (trusted_config_owner(st.st_uid) && !(st.st_mode & S_IWOTH)) return fp;
-      fprintf(stderr, "warning: config discovery skipped %s because its owner or permissions are untrusted\n", path);
+      femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted", path);
       fclose(fp);
       return NULL;
     }
@@ -1158,8 +1189,8 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
     }
     return true;
   }
-  FILE *toml = open_config_candidate("fireemu.toml", &toml_stat);
-  FILE *json = open_config_candidate("fireemu.json", &json_stat);
+  FILE *toml = femu_open_regular("fireemu.toml", &toml_stat);
+  FILE *json = femu_open_regular("fireemu.json", &json_stat);
   bool firebase = !toml && !json;
   char base[FEMU_FIREBASE_JSON_MAX_PATH];
   if (firebase) json = femu_discover_firebase(o->firebase_json_path, base, sizeof(base));
@@ -1174,7 +1205,7 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
   const struct stat *st = toml ? &toml_stat : &json_stat;
   const char *name = firebase ? o->firebase_json_path : toml ? "fireemu.toml" : "fireemu.json";
   if (!firebase && (!trusted_config_owner(st->st_uid) || (st->st_mode & S_IWOTH))) {
-    fprintf(stderr, "warning: config discovery skipped %s because its owner or permissions are untrusted\n", name);
+    femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted", name);
     fclose(fp);
     return true;
   }
@@ -1183,7 +1214,7 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
   char err[512] = "out of memory";
   bool ok = false;
   if (data) {
-    size_t n = fread(data, 1, cap, fp);
+    size_t n = femu_read_regular(data, cap, fp);
     if (ferror(fp)) snprintf(err, sizeof err, "cannot read: I/O error");
     else if (firebase) {
       ok = femu_firebase_json_parse(femu_slice_from_bytes(data, n), name, base, &o->firebase_json,
@@ -1255,7 +1286,7 @@ static bool apply_up_config(femu_server_config_t *cfg, up_owned_t *o) {
   if (c->storage_settings != NULL) {
     /* The signing key files are read now, so an unusable one stops the start (the message names the file only). */
     if (!femu_storage_settings_load_keys(c->storage_settings, err, sizeof(err))) {
-      fprintf(stderr, "error: %s\n", err);
+      femu_diagnostic_line("error: %s", err);
       return false;
     }
     cfg->storage_settings = c->storage_settings;
@@ -1273,13 +1304,13 @@ static bool apply_up_config(femu_server_config_t *cfg, up_owned_t *o) {
 static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, up_owned_t *o) {
   char err[1400] = {0};
   if (strlen(path) >= sizeof(o->firebase_json_path)) {
-    fprintf(stderr, "error: %s: the path is too long\n", path);
+    femu_diagnostic_line("error: %s: the path is too long", path);
     return false;
   }
   if (!o->discovered_json) memcpy(o->firebase_json_path, path, strlen(path) + 1U);
   if (!o->discovered_json && !femu_firebase_json_load_network(o->firebase_json_path, o->config.allow_non_loopback_hosts, &o->firebase_json, print_config_note,
                                (void *)(uintptr_t)o->firebase_json_path, err, sizeof(err))) {
-    fprintf(stderr, "error: %s\n", err);
+    femu_diagnostic_line("error: %s", err);
     return false;
   }
   o->has_firebase_json = true;
@@ -1292,7 +1323,7 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
   cfg->functions_port = femu_config_overlay_port(cfg->functions_port, fb->has_functions_port, fb->functions_port);
   femu_profile_kind_t kind = cfg->profile != NULL ? cfg->profile->kind : FEMU_PROFILE_EMULATOR;
   if (!femu_firebase_json_check_profile(&o->firebase_json, kind, err, sizeof(err))) {
-    fprintf(stderr, "error: %s\n", err);
+    femu_diagnostic_line("error: %s", err);
     return false;
   }
   const femu_firebase_json_database_t *def = femu_firebase_json_database(&o->firebase_json, "(default)");
@@ -1325,7 +1356,7 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
   if (!femu_firebase_json_resolve_startup(firebase_path, fb, discovered, requested_project, o->config.auth_project,
                                          o->project, sizeof(o->project), o->storage_targets,
                                          start_database ? &o->rtdb : NULL, err, sizeof(err))) {
-    fprintf(stderr, "error: %s\n", err);
+    femu_diagnostic_line("error: %s", err);
     return false;
   }
   cfg->project_id = o->project;
@@ -1346,6 +1377,7 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
     char *text = read_compiled_rules(fb->storage[i].rules, &n, cfg->profile->lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION,
                                      &o->storage_targets->rules[i]);
     if (text == NULL) return false;
+    femu_sha256(femu_slice_from_cstr(text), o->storage_digest[i]);
     free(text);
   }
   cfg->storage_targets = o->storage_targets;
@@ -1353,18 +1385,26 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
 }
 
 /* Declares the databases `firebase.json` names in the services before anything is served. */
-static bool up_load_index_file(femu_server_t *srv, const char *database, const char *path) {
-  char err[512] = {0};
+static int up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot, uint8_t digest[32], const char *database, const char *path) {
+  char fallback[UP_REASON_CAP];
   char *text = read_appcheck_config(path);
   if (text == NULL) {
-    fprintf(stderr, "error: %s: cannot read the index file\n", path);
-    return false;
+    femu_diagnostic_line("error: %s: cannot read the index file", path);
+    return 2;
   }
-  bool ok = femu_fs_admin_configure_indexes(&srv->services, femu_slice_from_cstr(database), femu_slice_from_cstr(text), path,
-                                            err, sizeof(err));
+  femu_slice_t source = femu_slice_from_cstr(text);
+  size_t cap;
+  char *err = up_index_reason(source, path, fallback, &cap);
+  int status = up_configure_indexes(&srv->services, owner, slot, database, source, path, err, cap);
+  if (!status) femu_sha256(source, digest);
   free(text);
-  if (!ok) fprintf(stderr, "error: %s\n", err);
-  return ok;
+  if (status) {
+    fputs("error: ", stderr);
+    femu_diagnostic_text(err);
+    fputc('\n', stderr);
+  }
+  if (err != fallback) free(err);
+  return status;
 }
 
 static bool up_validate_database_rules(up_owned_t *o) {
@@ -1382,8 +1422,9 @@ static bool up_validate_database_rules(up_owned_t *o) {
     size_t len = 0U;
     bool ok = text && femu_rtdb_db_load_rules(tmp, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
     if (!ok) {
-      fprintf(stderr, "error: Failed to load initial Realtime Database rules:\n%s:%.*s\n", path, detail ? (int)len : 64,
-              detail ? detail : text ? "cannot load rules" : "cannot read rules file");
+      fputs("error: Failed to load initial Realtime Database rules:\n", stderr);
+      femu_diagnostic_line("%s:%.*s", path, detail ? (int)len : 64,
+                           detail ? detail : text ? "cannot load rules" : "cannot read rules file");
       free(text);
       all_ok = false;
     } else {
@@ -1405,15 +1446,18 @@ static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
     char *detail = NULL;
     size_t len = 0U;
     bool ok = db && text && femu_rtdb_db_load_rules(db, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
-    if (!ok) fprintf(stderr, "error: Failed to load initial Realtime Database rules:\n%s:%.*s\n", path, detail ? (int)len : 64,
-                     detail ? detail : text ? "cannot load rules" : "cannot read rules file");
+    if (!ok) {
+      fputs("error: Failed to load initial Realtime Database rules:\n", stderr);
+      femu_diagnostic_line("%s:%.*s", path, detail ? (int)len : 64,
+                           detail ? detail : text ? "cannot load rules" : "cannot read rules file");
+    }
     free(detail);
     if (!ok) return false;
   }
   return true;
 }
 
-static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
+static int up_declare_firebase_json(femu_server_t *srv, up_owned_t *o) {
   /* The configuration's `firestore.indexFile` is the default database's index file unless `firebase.json`'s default
    * entry names one (reference `config.rs` 4241, `daemon.rs` 2553). */
   const femu_firebase_json_database_t *def =
@@ -1421,16 +1465,17 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
   bool has_default_file = def != NULL && def->indexes[0] != '\0';
   bool configured = o->has_config && o->config.firestore_index_file[0] != '\0';
   if (femu_ui_use_config_index(configured, has_default_file)) {
-    if (!up_load_index_file(srv, "(default)", o->config.firestore_index_file)) return false;
+    int status = up_load_index_file(srv, o, FEMU_FIREBASE_JSON_MAX_DATABASES, o->config_index_digest, "(default)", o->config.firestore_index_file);
+    if (status) return status;
     srv->firestore_index_file = o->config.firestore_index_file;
   } else if (has_default_file) {
     srv->firestore_index_file = def->indexes;
   }
-  if (!o->has_firebase_json) return true;
+  if (!o->has_firebase_json) return 0;
   char err[512] = {0};
   if (!femu_firebase_json_declare(&o->firebase_json, &srv->services, err, sizeof(err))) {
-    fprintf(stderr, "error: %s\n", err);
-    return false;
+    femu_diagnostic_line("error: %s", err);
+    return 2;
   }
   /* Each named database's own rules (reference `daemon.rs` 2441-2459): the file its entry names, or none, in which case
    * the database has no ruleset (strict refuses its client requests; it never takes the (default) database's). A file
@@ -1442,16 +1487,17 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
     char *text = NULL;
     if (db->rules[0] != '\0') {
       text = read_config_rules(db->rules, &n);
-      if (text == NULL) return false;
+      if (text == NULL) return 2;
+      femu_sha256(femu_slice_from_cstr(text), o->database_digest[i]);
     }
     uint32_t line = 0U, col = 0U;
     femu_cel_err_t cerr = femu_services_declare_database_rules(
         &srv->services, femu_slice_from_cstr(db->database), femu_slice_from_bytes((const uint8_t *)text, n), &line, &col);
     free(text);
     if (cerr != FEMU_CEL_OK) {
-      fprintf(stderr, "error: %s: the rules of database %s cannot be loaded (line %u, column %u)\n",
+      femu_diagnostic_line("error: %s: the rules of database %s cannot be loaded (line %u, column %u)",
               db->rules[0] != '\0' ? db->rules : "firebase.json", db->database, (unsigned)line, (unsigned)col);
-      return false;
+      return 2;
     }
   }
   /* Each database's `firestore.indexes.json` (reference `daemon.rs` 2553 and 2627, `control.rs` `load_index_file`): its
@@ -1459,20 +1505,10 @@ static bool up_declare_firebase_json(femu_server_t *srv, const up_owned_t *o) {
   for (size_t i = 0U; i < o->firebase_json.database_count; i++) {
     const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
     if (db->indexes[0] == '\0') continue;
-    char *text = read_appcheck_config(db->indexes);
-    if (text == NULL) {
-      fprintf(stderr, "error: %s: cannot read the index file\n", db->indexes);
-      return false;
-    }
-    bool ok = femu_fs_admin_configure_indexes(&srv->services, femu_slice_from_cstr(db->database), femu_slice_from_cstr(text),
-                                              db->indexes, err, sizeof(err));
-    free(text);
-    if (!ok) {
-      fprintf(stderr, "error: %s\n", err);
-      return false;
-    }
+    int status = up_load_index_file(srv, o, i, o->index_digest[i], db->database, db->indexes);
+    if (status) return status;
   }
-  return true;
+  return 0;
 }
 
 #include "femu_cli_auth_artifact.inc"
@@ -1518,7 +1554,7 @@ static void warn_exposed_listener(const char *name, const char *host, uint16_t p
   if (!v4 && inet_pton(AF_INET6, host, &ip6) != 1) return;
   uint8_t first = v4 ? (uint8_t)(ntohl(ip4.s_addr) >> 24) : ip6.s6_addr[12];
   if (femu_peer_loopback(v4, !v4 && IN6_IS_ADDR_V4MAPPED(&ip6), !v4 && IN6_IS_ADDR_LOOPBACK(&ip6), first)) return;
-  fprintf(stderr, "warning: %s listens on %s%s%s:%u, reachable from other hosts without a credential (network.allowNonLoopbackHosts); the control API answers loopback peers only\n",
+  femu_diagnostic_line("warning: %s listens on %s%s%s:%u, reachable from other hosts without a credential (network.allowNonLoopbackHosts); the control API answers loopback peers only",
           name, v4 ? "" : "[", host, v4 ? "" : "]", (unsigned)port);
 }
 
@@ -1659,19 +1695,19 @@ static bool write_missing_indexes(const femu_server_t *srv, const char *file, bo
   size_t count = 0, added = 0;
   for (const femu_missing_report_t *r = srv->services.missing_reports; r; r = r->next) {
     if (r->dropped) {
-      fprintf(stderr, "warning: %" PRIu64 " missing Firestore index report(s) were dropped because the per-run report limit was exceeded\n", r->dropped);
+      femu_diagnostic_line("warning: %" PRIu64 " missing Firestore index report(s) were dropped because the per-run report limit was exceeded", r->dropped);
       continue;
     }
     if (!first) first = r;
     if ((!*file && strcmp(r->database, "(default)")) || strcmp(first->project, r->project) || strcmp(first->database, r->database)) {
-      fprintf(stderr, "error: --write-missing-indexes cannot merge missing indexes from database(s) (projects/%s/databases/%s) into %s; pass an explicit per-database file path via --write-missing-indexes=<file>\n", r->project, r->database, path);
+      femu_diagnostic_line("error: --write-missing-indexes cannot merge missing indexes from database(s) (projects/%s/databases/%s) into %s; pass an explicit per-database file path via --write-missing-indexes=<file>", r->project, r->database, path);
       return false;
     }
     count++;
   }
   if (!count) return true;
   if (!publish_indexes(path, first, count, &added)) {
-    fprintf(stderr, "error: writing missing Firestore indexes to %s failed: cannot merge or replace the index document\n", path);
+    femu_diagnostic_line("error: writing missing Firestore indexes to %s failed: cannot merge or replace the index document", path);
     return false;
   }
   if (added && !quiet) printf("wrote %zu missing Firestore index(es) to %s\n", added, path);
@@ -1684,7 +1720,7 @@ static bool load_text_index_document(up_owned_t *owned) {
   if (!femu_arena_init(&owned->text_arena, 65536)) return false;
   char detail[256];
   const char *why = femu_config_load_text_indexes(config, &owned->text_arena, &owned->text_indexes, detail, sizeof(detail));
-  if (why) fprintf(stderr, "error: %s: %s\n", path, why);
+  if (why) femu_diagnostic_line("error: %s: %s", path, why);
   return !why;
 }
 
@@ -1791,7 +1827,7 @@ static int cmd_up(int argc, char **argv) {
     cfg.hosting_document = femu_slice_from_bytes(owned.discovered_json, owned.discovered_len);
     if (firebase_json == NULL && config_path != NULL && owned.config.firebase_json[0] != '\0') {
       if (!femu_firebase_json_join(config_path, owned.config.firebase_json, referenced, sizeof(referenced))) {
-        fprintf(stderr, "error: %s: firebaseJson: the path is too long\n", config_path);
+        femu_diagnostic_line("error: %s: firebaseJson: the path is too long", config_path);
         up_owned_free(&owned);
         return 2;
       }
@@ -1880,7 +1916,7 @@ static int cmd_up(int argc, char **argv) {
       free(appcheck_config);
       appcheck_config = read_appcheck_config(argv[++i]);
       if (appcheck_config == NULL) {
-        fprintf(stderr, "femu_cli up: cannot read --app-check-config '%s'\n", argv[i]);
+        femu_diagnostic_line("femu_cli up: cannot read --app-check-config '%s'", argv[i]);
         return 2;
       }
       cfg.appcheck_config_json = appcheck_config;
@@ -1925,7 +1961,7 @@ static int cmd_up(int argc, char **argv) {
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
       debug = !strcmp(argv[i + 1], "debug");
       if (!femu_cli_verbosity(argv[++i], &log_quiet)) {
-        fprintf(stderr, "error: --log-verbosity \"%s\" is not one of quiet, silent, info, debug\n", argv[i]);
+        femu_diagnostic_line("error: --log-verbosity \"%s\" is not one of quiet, silent, info, debug", argv[i]);
         free(appcheck_config);
         up_owned_free(&owned);
         return 2;
@@ -1933,7 +1969,7 @@ static int cmd_up(int argc, char **argv) {
     } else if (strcmp(argv[i], "--clock-start") == 0 && i + 1 < argc) {
       size_t at;
       if (!femu_cli_clock_start(argv[++i], &cfg.clock_start, &at)) {
-        fprintf(stderr, "error: --clock-start: invalid RFC 3339 timestamp at byte %zu\n", at);
+        femu_diagnostic_line("error: --clock-start: invalid RFC 3339 timestamp at byte %zu", at);
         free(appcheck_config);
         up_owned_free(&owned);
         return 2;
@@ -1943,12 +1979,12 @@ static int cmd_up(int argc, char **argv) {
     } else {
       const char *arg = argv[i];
       if (!strcmp(arg, "--functions") || !strcmp(arg, "--import"))
-        fprintf(stderr, "error: %s needs a directory\n", arg);
+        femu_diagnostic_line("error: %s needs a directory", arg);
       else if (product_id < FEMU_PRODUCT_COUNT || femu_cli_project_flag(arg) || !strcmp(arg, "--ui-port") ||
                !strcmp(arg, "--config") || !strcmp(arg, "--firebase-json") || !strcmp(arg, "--ready-file") ||
                !strcmp(arg, "--log-verbosity") || !strcmp(arg, "--clock-start"))
-        fprintf(stderr, "error: %s needs a value\n", femu_cli_project_flag(arg) ? "--project" : arg);
-      else fprintf(stderr, "error: unknown argument %s (run `fireemu %s --help` for the options)\n", arg, argv[1]);
+        femu_diagnostic_line("error: %s needs a value", femu_cli_project_flag(arg) ? "--project" : arg);
+      else femu_diagnostic_line("error: unknown argument %s (run `fireemu %s --help` for the options)", arg, argv[1]);
       free(appcheck_config);
       up_owned_free(&owned);
       return 2;
@@ -2025,7 +2061,7 @@ static int cmd_up(int argc, char **argv) {
     char error[512];
     if (!access("firebase.json", F_OK) &&
         !femu_firebase_json_load("firebase.json", &owned.firebase_json, NULL, NULL, error, sizeof error)) {
-      fprintf(stderr, "error: %s\n", error);
+      femu_diagnostic_line("error: %s", error);
       free(appcheck_config);
       up_owned_free(&owned);
       return 1;
@@ -2257,7 +2293,7 @@ static int cmd_up(int argc, char **argv) {
     if (cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled) destination.sections |= ART_DATABASE;
   }
   if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir)) {
-    fprintf(stderr, "femu_cli up: unsupported export destination '%s': %s\n", export_dir, strerror(errno));
+    femu_diagnostic_line("femu_cli up: unsupported export destination '%s': %s", export_dir, strerror(errno));
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
     up_owned_free(&owned);
@@ -2271,7 +2307,7 @@ static int cmd_up(int argc, char **argv) {
                                                 &import_document, &import_accounts, &artifact_config)) {
     suite_close(&suite);
     femu_arena_destroy(&artifact_config.arena);
-    fprintf(stderr, "femu_cli up: cannot read export manifest or Auth data in '%s'\n", import_dir);
+    femu_diagnostic_line("femu_cli up: cannot read export manifest or Auth data in '%s'", import_dir);
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
     up_owned_free(&owned);
@@ -2288,8 +2324,7 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
 
-  int ready_error = 0;
-  cfg.ready_error = &ready_error;
+  cfg.defer_ready = true;
   femu_server_t srv;
   bool started = femu_server_init_with_suite_import(&srv, &cfg, import_document,
                                                     import_accounts ? &artifact_config.project : NULL,
@@ -2324,6 +2359,7 @@ static int cmd_up(int argc, char **argv) {
   srv.services.history_versions = owned.config.history_versions;
   srv.services.history_bytes = owned.config.history_bytes;
   srv.services.fs_text_indexes = owned.text_indexes;
+  srv.services.fs_lexical_note_pending = true;
   srv.services.fs_sample_seed_set = cfg.has_functions_seed;
   srv.services.fs_sample_seed = cfg.functions_seed;
   srv.services.auth_log_action_codes_active = srv.services.profile.auth_log_action_codes && !log_quiet;
@@ -2341,20 +2377,23 @@ static int cmd_up(int argc, char **argv) {
   }
   srv.clock_start_pinned = clock_start_pinned;
   bool loaded = up_load_database_rules(&srv, &owned);
-  if (!loaded || !up_declare_firebase_json(&srv, &owned)) {
+  int declaration_status = loaded ? up_declare_firebase_json(&srv, &owned) : 1;
+  if (declaration_status) {
     if (destination.parent >= 0) (void)close(destination.parent);
     femu_server_destroy(&srv);
     free(appcheck_config);
     up_owned_free(&owned);
-    return loaded ? 2 : 1;
+    return declaration_status;
   }
   if (!log_quiet) {
     up_banner(&srv, &cfg, &owned, &selection, config_path, firebase_json_flag, hub_port, write_indexes,
               !strcmp(argv[1], "__exec-daemon") ? "exec" : "up", debug);
     fflush(stdout);
   }
+  /* `exec` shares this stdout and starts its command when the file appears, so the file comes after the banner. */
+  int ready_error = cfg.ready_file != NULL && *cfg.ready_file ? femu_server_publish_ready(&srv, cfg.ready_file) : 0;
   if (ready_error) fprintf(stderr, "error: ready file: %s (os error %d)\n", strerror(ready_error), ready_error);
-  int rc = ready_error ? 1 : femu_server_run(&srv);
+  int rc = ready_error ? 1 : up_run_watched(&srv, &cfg, &owned);
   if (!log_quiet) femu_cli_announce_stop(srv.stop_signal);
   {
     const char *ack_path = getenv("FIREEMU_STOP_ACK_FILE");
@@ -2415,7 +2454,7 @@ static int cmd_test_world_config(int argc, char **argv) {
     char err[1024];
     char *label = femu_config_display_path(argv[2]);
     ok = femu_firebase_json_check_keys(&document, label ? label : "", err, sizeof(err));
-    if (!ok) fprintf(stderr, "error: %s\n", err);
+    if (!ok) femu_diagnostic_line("error: %s", err);
     free(label);
   }
   if (ok) {
@@ -2444,7 +2483,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "error: usage: fireemu --version\n");
       return 2;
     }
-    puts("fireemu 0.79.4");
+    puts("fireemu 0.80.0");
     return 0;
   }
   if (argc >= 2 && (strcmp(argv[1], "env") == 0 || strcmp(argv[1], "clock") == 0 ||

@@ -1,0 +1,4 @@
+Sign: none, plus, minus
+Number: integer, hex, fraction, infinity, nan
+Container: object, array
+Comma: absent, present

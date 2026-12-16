@@ -689,15 +689,16 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_backchannel(void) {
   CHECK(t.stream.count == 2U);
   /* Arrays pending: answered now, both in one chunk counted in UTF-16 units. */
   fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=0&CI=0", &conn_a);
-  CHECK(t.reply.action == FEMU_WC_REPLY_FULL && t.reply.status == 200U);
+  CHECK(t.reply.action == FEMU_WC_REPLY_HOLD && t.reply.streaming && t.reply.status == 200U);
   {
     const char *inner = "[[1,[\"echo\",[0]]],[2,[\"echo\",\"\xC3\xA9\xF0\x9F\x98\x80\"]]]";
     char frame[128];
     snprintf(frame, sizeof(frame), "%zu\n%s", femu_wc_utf16_units((const uint8_t *)inner, strlen(inner)), inner);
     CHECK(fswc_body_is(&t, frame));
   }
+  femu_wc_conn_closed(t.hub, &conn_a);
   /* Replay: a back channel that acknowledged only 1 gets 2 again, with the same id. */
-  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=1", &conn_a);
+  fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=1&CI=1", &conn_a);
   CHECK(t.reply.action == FEMU_WC_REPLY_FULL && fswc_body_has(&t, "\n[[2,"));
   /* The acknowledgement may name only committed arrays. */
   fswc_forward(&t, FEMU_WC_WRITE, sid, "3", "count=0", NULL);
@@ -746,6 +747,9 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_backchannel(void) {
   t.now += 1U;
   femu_wc_tick(t.hub, t.now);
   CHECK(t.sent.count == 5U && strcmp(t.sent.body[4], "14\n[[3,[\"noop\"]]]") == 0);
+  fswc_forward(&t, FEMU_WC_WRITE, sid, "3", "count=0", NULL);
+  CHECK(fswc_body_is(&t, "7\n[1,3,0]"));
+  femu_wc_conn_closed(t.hub, &conn_a);
   /* A newer back channel supersedes the held one: the old response ends empty and can commit nothing. */
   fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=3&CI=1", &conn_a);
   fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=3&CI=1", &conn_b);
@@ -1045,6 +1049,22 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_batch_and_wait(void) {
       fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=1&CI=1", &conn);
       CHECK(t.reply.action == FEMU_WC_REPLY_FULL && t.reply.body.len == 7U + 1U + 2U + 2097148U);
     }
+    fswc_close(&t);
+  }
+  /* A streaming reader must drain the last array on the next tick without a new write. */
+  {
+    fswc_t t;
+    fswc_open(&t, true, true);
+    femu_wc_session_t *s = fswc_quiet_session(&t, sid);
+    CHECK(fswc_push_len(&t, s, 1U, 2097146U));
+    CHECK(fswc_push_len(&t, s, 2U, 2097148U));
+    int conn = 0;
+    fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=0&CI=0", &conn);
+    CHECK(t.reply.action == FEMU_WC_REPLY_HOLD && t.sent.count == 0U);
+    femu_wc_tick(t.hub, t.now);
+    CHECK(t.sent.count == 1U && strstr(t.sent.body[0], "[[2,") != NULL);
+    femu_wc_tick(t.hub, t.now);
+    CHECK(t.sent.count == 1U);
     fswc_close(&t);
   }
   /* The long poll's wait (`TO`, in ms) is clamped to 1-60 s; without `CI=1` the keep-alive is 30 s. */
@@ -1580,6 +1600,26 @@ static void fswc_live_read(femu_server_t *srv, int fd, char *resp, size_t cap, s
   }
 }
 
+/* Steps the server until it holds a connection with `discard` request bytes still to come, or with `discard` 0 a paused
+ * back channel. Loopback delivery has no deadline on a loaded machine, so a fixed number of steps cannot stand for it;
+ * the caller then checks what is held. */
+static void fswc_live_hold(femu_server_t *srv, uint64_t discard) {
+  for (int turn = 0; turn < 5000; turn++) {
+    (void)femu_server_step(srv, 1);
+    for (size_t i = 0U; i < srv->max_conns; i++) {
+      const femu_conn_t *c = &srv->conns[i];
+      if (c->active && (discard != 0U ? c->wc_discard_remaining == discard : c->paused_webchannel)) return;
+    }
+  }
+}
+
+/* Reads the interim response to `Expect: 100-continue`. */
+static void fswc_live_continue(femu_server_t *srv, int fd, char *resp, size_t cap, size_t *got) {
+  static const char k_continue[] = "HTTP/1.1 100 Continue\r\n\r\n";
+  for (int turn = 0; turn < 5000 && *got < sizeof(k_continue) - 1U; turn++) fswc_live_read(srv, fd, resp, cap, got, 1, false);
+  CHECK(*got == sizeof(k_continue) - 1U && strcmp(resp, k_continue) == 0);
+}
+
 static void fswc_server_open(femu_server_t *srv, femu_profile_t *profile, bool strict) {
   femu_profile_init(profile);
   if (strict) femu_profile_set(profile, FEMU_PROFILE_STRICT);
@@ -1675,9 +1715,10 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_server_live(void) {
            FSWC_PATH, sid);
   int back = fswc_live_send(&srv, req);
   size_t back_got = 0U;
+  fswc_live_hold(&srv, 0U);
   fswc_live_read(&srv, back, resp, sizeof(resp), &back_got, 50, false);
   CHECK(back_got == 0U);
-  /* A forward map completes it with the stream's array (this slice's streams refuse with UNIMPLEMENTED). */
+  /* The empty Write handshake fails because it omits the database. */
   snprintf(req, sizeof(req),
            "POST %s&RID=2&SID=%s&AID=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:5173\r\n"
            "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 34\r\n\r\n"
@@ -1690,7 +1731,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_server_live(void) {
   close(fd);
   CHECK(fswc_live_status(fwd) == 200U);
   fswc_live_read(&srv, back, resp, sizeof(resp), &back_got, 2000, true);
-  CHECK(fswc_live_status(resp) == 200U && strstr(fswc_live_body(resp), "UNIMPLEMENTED") != NULL);
+  CHECK(fswc_live_status(resp) == 200U && strstr(fswc_live_body(resp), "the first Write request must name the database") != NULL);
   CHECK(strcasestr(resp, "Access-Control-Allow-Origin: http://localhost:5173\r\n") != NULL);
   /* The connection was resumed: the next request on it is answered (this one, without the session's origin, as an
    * unknown session). */
@@ -1715,10 +1756,11 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_server_live(void) {
     got = 0U;
     resp[0] = '\0';
     fd = fswc_live_send(&srv, req);
+    uint64_t target = (uint64_t)FEMU_WC_MAX_FORM_DRAIN_BYTES + i;
+    fswc_live_hold(&srv, target - sizeof("count=0") + 1U);
     fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 20, false);
     CHECK(got == 0U);
     size_t pending = 0U;
-    uint64_t target = (uint64_t)FEMU_WC_MAX_FORM_DRAIN_BYTES + i;
     for (size_t slot = 0U; slot < srv.max_conns; slot++) {
       const femu_conn_t *c = &srv.conns[slot];
       if (c->active && c->wc_discard_remaining == target - sizeof("count=0") + 1U) pending++;
@@ -1818,10 +1860,11 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_body_refusal_pict(void) {
              "Content-Length: %zu\r\n%s\r\n", FSWC_PATH, sid, declared, expect ? "Expect: 100-continue\r\n" : "");
     fd = fswc_live_send(&srv, req);
     got = 0U;
-    fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 20, false);
+    fswc_live_hold(&srv, declared);
     if (expect) {
-      CHECK(got == sizeof("HTTP/1.1 100 Continue\r\n\r\n") - 1U && strcmp(resp, "HTTP/1.1 100 Continue\r\n\r\n") == 0);
+      fswc_live_continue(&srv, fd, resp, sizeof(resp), &got);
     } else {
+      fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 20, false);
       CHECK(got == 0U);
     }
     femu_conn_t *pending = NULL;
@@ -1914,18 +1957,21 @@ static FEMU_TEST_NOINLINE void test_fs_http_body_refusal_pict(void) {
     size_t prefix = strcmp(arrival, "head") == 0 ? 0U : (strcmp(arrival, "split") == 0 ? 1U : 2U);
     if (prefix == 2U) strcat(req, "  ");
     int fd = fswc_live_send(&srv, req);
-    size_t got = 0U;
-    fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 20, false);
-    if (expect) CHECK(strcmp(resp, "HTTP/1.1 100 Continue\r\n\r\n") == 0);
-    else CHECK(got == 0U);
+    size_t got = 0U, refused = commit ? declared : (size_t)FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U;
+    fswc_live_hold(&srv, refused - (prefix == 2U ? prefix : 0U));
+    if (expect) {
+      fswc_live_continue(&srv, fd, resp, sizeof(resp), &got);
+    } else {
+      fswc_live_read(&srv, fd, resp, sizeof(resp), &got, 20, false);
+      CHECK(got == 0U);
+    }
     if (prefix == 1U) {
       m7_send_all(&srv, fd, "  ", prefix);
-      for (int turn = 0; turn < 20; turn++) (void)femu_server_step(&srv, 0);
+      fswc_live_hold(&srv, refused - prefix);
     }
     femu_conn_t *pending = NULL;
     for (size_t i = 0U; i < srv.max_conns; i++) {
-      if (srv.conns[i].active && srv.conns[i].wc_discard_remaining ==
-          (commit ? declared : (size_t)FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U) - prefix) {
+      if (srv.conns[i].active && srv.conns[i].wc_discard_remaining == refused - prefix) {
         CHECK(pending == NULL);
         pending = &srv.conns[i];
       }
@@ -2021,6 +2067,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_resume_pict(void) {
              FSWC_PATH, sid, buffered);
     int back_fd = fswc_live_send(&srv, req);
     got = 0U;
+    fswc_live_hold(&srv, 0U);
     fswc_live_read(&srv, back_fd, resp, sizeof(resp), &got, 20, false);
     CHECK(got == 0U);
     femu_conn_t *held = NULL;
@@ -2429,6 +2476,7 @@ static void fswc_listen_document_case(bool existing, bool deletion, bool held, b
   got = 0U;
   if (held) {
     fd = fswc_document_poll(&srv, sid, initial_count);
+    fswc_live_hold(&srv, 0U);
     fswc_live_read(&srv, fd, response, sizeof(response), &got, 20, false);
     CHECK(got == 0U);
     size_t waiting = 0U;

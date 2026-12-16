@@ -915,7 +915,7 @@ static int32_t register_precompiled_regex(femu_cel_ruleset_t *rs, femu_slice_t p
   femu_re2_prog_t prog;
   femu_re2_err_t rerr = femu_re2_compile(pat, &prog);
   if (rerr != FEMU_RE2_OK) {
-    return -1;
+    return rerr == FEMU_RE2_ERR_OOM ? -2 : -1;
   }
   uint32_t slot = rs->regex_count++;
   rs->regexes[slot] = prog;
@@ -1983,7 +1983,32 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs, femu_cel_r
     if (verdict == FEMU_CEL_ERR_RECURSION) {
       report_text(report, "%.*s", femu_slice_from_cstr("Recursive call is not allowed."));
     } else {
-      report_text(report, "Maximum allowed call depth of 20 is reached for [%.*s]", rs->fns[subject].name);
+      /* Follow the first deepest edge in declaration order through the caller of the forbidden call. */
+      uint8_t stack[sizeof report->message];
+      size_t used = 0;
+      for (uint32_t step = 0; step <= FEMU_CEL_MAX_CALL_DEPTH; ++step) {
+        femu_slice_t name = rs->fns[subject].name;
+        if (name.len > sizeof stack - used) break;
+        memcpy(stack + used, name.ptr, name.len);
+        used += name.len;
+        if (step == FEMU_CEL_MAX_CALL_DEPTH) {
+          report_text(report, "Maximum allowed call depth of 20 is reached for [%.*s] call stack.",
+                      femu_slice_from_bytes(stack, used));
+          break;
+        }
+        if (sizeof stack - used < 2U) break;
+        stack[used++] = '-';
+        stack[used++] = '>';
+        for (uint32_t next = 0; next < n; ++next) {
+          if (adj[(size_t)subject * n + next] && memo[next] + 1U == memo[subject]) {
+            subject = next;
+            break;
+          }
+        }
+      }
+      if (!report->complete) {
+        report_text(report, "%.*s", femu_slice_from_cstr("Maximum allowed call depth of 20 is reached."));
+      }
     }
   }
   free(adj);
@@ -3735,9 +3760,8 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       if (regex_slot < vm->rs->regex_count) {
         prog = &vm->rs->regexes[regex_slot];
       } else {
-        if (femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog) != FEMU_RE2_OK) {
-          return make_soft_err();
-        }
+        femu_re2_err_t compiled = femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog);
+        if (compiled != FEMU_RE2_OK) return compiled == FEMU_RE2_ERR_OOM ? make_hard_err() : make_soft_err();
         prog = &dyn_prog;
       }
       bool matched = false;
@@ -3755,9 +3779,8 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
         return make_soft_err();
       }
       femu_re2_prog_t dyn_prog;
-      if (femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog) != FEMU_RE2_OK) {
-        return make_soft_err();
-      }
+      femu_re2_err_t compiled = femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog);
+      if (compiled != FEMU_RE2_OK) return compiled == FEMU_RE2_ERR_OOM ? make_hard_err() : make_soft_err();
       femu_slice_t rep_out;
       femu_re2_err_t rerr = femu_re2_replace_all_wtf8(&dyn_prog, s, args[1].u.slice_v, vm->arena, &rep_out);
       femu_re2_destroy(&dyn_prog);
@@ -3778,9 +3801,8 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       if (regex_slot < vm->rs->regex_count) {
         prog = &vm->rs->regexes[regex_slot];
       } else {
-        if (femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog) != FEMU_RE2_OK) {
-          return make_soft_err();
-        }
+        femu_re2_err_t compiled = femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog);
+        if (compiled != FEMU_RE2_OK) return compiled == FEMU_RE2_ERR_OOM ? make_hard_err() : make_soft_err();
         prog = &dyn_prog;
       }
       femu_slice_t *parts = NULL;
@@ -4260,7 +4282,9 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     }
     if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("distance")) &&
         args[0].kind == FEMU_CEL_VAL_LATLNG) {
+      #if defined(__clang__)
       #pragma STDC FP_CONTRACT OFF
+      #endif
       /* Haversine distance in metres on a sphere of radius 6 371 000 m (`eval.rs:6979`) */
       const double k_rad_per_deg = 3.14159265358979323846 / 180.0;
       double lat1 = recv->u.latlng_v.latitude;

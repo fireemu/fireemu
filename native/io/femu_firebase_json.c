@@ -1,4 +1,5 @@
 #include "femu_firebase_json.h"
+#include "femu_regular_file.h"
 #include "femu_source_display.h"
 
 #ifndef _WIN32
@@ -325,12 +326,12 @@ static FILE *fbj_open_project_file(const char *path, bool discovered) {
     strcpy(cwd, ".");
   }
   if (writable && working) fbj_discovery_warning(cwd, FEMU_PROJECT_FILE_ABSENT);
-  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+  int fd = femu_open_nonblocking(path);
   if (fd < 0) return NULL;
   bool regular = fstat(fd, &file) == 0 && S_ISREG(file.st_mode);
   uint32_t action = femu_project_file_action(regular, discovered, inspected, writable, regular && (file.st_mode & S_IWOTH) != 0);
   FILE *fp = NULL;
-  if (action == FEMU_PROJECT_FILE_READ) fp = fdopen(fd, "rb");
+  if (action == FEMU_PROJECT_FILE_READ) fp = femu_regular_stream(fd);
   else if (action != FEMU_PROJECT_FILE_ABSENT) fbj_discovery_warning(cwd, action);
   if (fp == NULL) close(fd);
   return fp;
@@ -439,7 +440,7 @@ static bool resolve_project(const char *firebase_path, const femu_firebase_json_
   if (fp != NULL) {
     const size_t limit = discovered ? 16U * 1024U * 1024U : FEMU_FIREBASE_JSON_MAX_BYTES;
     uint8_t *text = (uint8_t *)femu_arena_alloc(&arena, limit + 1U);
-    size_t n = text == NULL ? 0U : fread(text, 1U, limit + 1U, fp);
+    size_t n = text == NULL ? 0U : femu_read_regular(text, limit + 1U, fp);
     int read_error = ferror(fp) ? errno : 0;
     fclose(fp);
     if (text == NULL) ok = fbj_fail(&c, ".firebaserc: out of memory");
@@ -938,14 +939,15 @@ bool femu_firebase_json_load_network(const char *path, bool allow, femu_firebase
     memcpy(base, path, n);
     base[n] = '\0';
   }
-  FILE *fp = fopen(path, "rb");
+  struct stat info;
+  FILE *fp = femu_open_regular(path, &info);
   if (fp == NULL) return fbj_fail(&c, "%s: cannot read: %s", path, strerror(errno));
   char *buf = (char *)malloc((size_t)FEMU_FIREBASE_JSON_MAX_BYTES + 1U);
   if (buf == NULL) {
     fclose(fp);
     return fbj_fail(&c, "%s: out of memory", path);
   }
-  size_t n = fread(buf, 1U, (size_t)FEMU_FIREBASE_JSON_MAX_BYTES + 1U, fp);
+  size_t n = femu_read_regular(buf, (size_t)FEMU_FIREBASE_JSON_MAX_BYTES + 1U, fp);
   bool read_failed = ferror(fp) != 0;
   fclose(fp);
   bool ok = read_failed ? fbj_fail(&c, "%s: cannot read: I/O error", path)

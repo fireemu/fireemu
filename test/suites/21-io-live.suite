@@ -5,3 +5,4 @@ test_m3_r1_review_regressions
 test_m3_r2_review_regressions
 test_m3_r3_review_regressions
 test_m3_r4_review_regressions
+test_http1_origin_live

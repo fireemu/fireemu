@@ -24,7 +24,11 @@ void proof_http1_errors(void) {
     cr |= bytes[i] == '\r';
   }
   bool target = len >= FEMU_HTTP1_MAX_HEADER_BYTES && spaces == 1 && !cr;
-  assert(status == (error != FEMU_WIRE_ERR_HEADER_TOO_LARGE ? 400 : target ? 414 : 431));
+  assert(status == (error == FEMU_WIRE_ERR_OOM                ? 500
+                    : error == FEMU_WIRE_ERR_UNSUPPORTED_CODING ? 501
+                    : error != FEMU_WIRE_ERR_HEADER_TOO_LARGE   ? 400
+                    : target                                    ? 414
+                                                                : 431));
 }
 
 /* Model the standard library function missing from CBMC on macOS. */

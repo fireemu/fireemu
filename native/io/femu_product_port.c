@@ -673,8 +673,7 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
   while (c->active && !c->close_after_write && pc->mode == FEMU_PRODUCT_CONN_HTTP1 && c->rlen > 0U) {
     femu_http1_req_t req;
     bool database = ops == &femu_rtdb_product_ops;
-    femu_wire_err_t we = femu_http1_parse_request_with_policy(
-        femu_slice_from_bytes(c->rbuf, c->rlen), database ? SIZE_MAX : ops_max_body(srv, ops), &srv->host_policy, true, &req);
+    femu_wire_err_t we = femu_server_parse_http1(srv, c, database ? SIZE_MAX : ops_max_body(srv, ops), true, &req);
     /* Reference `server.rs` `answer`: a page on another site is refused before any route, the WebSocket upgrade and
      * long polling included. */
     bool hub = ops == &femu_hub_ops;

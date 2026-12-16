@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "femu_storage_pal.h"
 #include "femu_clock.h"
 #include "femu_crypto.h"
 
@@ -284,9 +285,18 @@ femu_slice_t femu_storage_host_without_port(femu_slice_t host) {
   return name;
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static _Thread_local size_t escape_countdown;
+
+void femu_test_xml_escape_fail_at(size_t index) { escape_countdown = index; }
+#endif
+
 femu_slice_t femu_storage_xml_escape(femu_slice_t text, femu_arena_t *arena) {
   size_t n = 0U;
   for (size_t i = 0U; i < text.len; i++) n += text.ptr[i] == '&' ? 5U : ((text.ptr[i] == '<' || text.ptr[i] == '>') ? 4U : 1U);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (escape_countdown && --escape_countdown == 0) return femu_slice_from_bytes(NULL, 0U);
+#endif
   uint8_t *out = (uint8_t *)femu_arena_alloc(arena, n + 1U);
   if (out == NULL) return femu_slice_from_bytes(NULL, 0U);
   size_t o = 0U;
@@ -469,6 +479,7 @@ static femu_slice_t sx_canonical(femu_slice_t method, femu_slice_t path_raw, con
     sx_put_slice(&b, ev[i]);
   }
   sx_puts(&b, "\n");
+  femu_slice_t payload = femu_slice_from_cstr("UNSIGNED-PAYLOAD");
   femu_slice_t signed_names = femu_slice_from_bytes(NULL, 0U);
   (void)sx_first(q, "x-goog-signedheaders", &signed_names);
   size_t st = 0U;
@@ -494,18 +505,37 @@ static femu_slice_t sx_canonical(femu_slice_t method, femu_slice_t path_raw, con
       if (h->strip_host_port && femu_slice_eq(lname, femu_slice_from_cstr("host"))) {
         value = femu_storage_host_without_port(value);
       }
+      if (sx_ieq(lname, "x-goog-content-sha256")) payload = value;
       sx_collapsed(&b, value);
     }
     sx_puts(&b, "\n");
   }
   sx_puts(&b, "\n");
   sx_put_slice(&b, signed_names);
-  sx_puts(&b, "\nUNSIGNED-PAYLOAD");
+  sx_puts(&b, "\n");
+  sx_collapsed(&b, payload);
   if (b.oom) {
     *oom = true;
     return femu_slice_from_bytes(NULL, 0U);
   }
   return femu_slice_from_bytes(b.p, b.len);
+}
+
+/* Use the exact payload field covered by RSA, including on the portless host retry. */
+bool femu_storage_v4_body_matches(femu_slice_t canonical, femu_slice_t body) {
+  size_t start = canonical.len;
+  while (start != 0U && canonical.ptr[start - 1U] != '\n') start--;
+  if (start == 0U) return false;
+  femu_slice_t payload = femu_slice_from_bytes(canonical.ptr + start, canonical.len - start);
+  if (femu_slice_eq(payload, femu_slice_from_cstr("UNSIGNED-PAYLOAD"))) return true;
+  uint8_t digest[FEMU_SHA256_DIGEST_BYTES];
+  if (payload.len != 2U * sizeof(digest)) return false;
+  femu_sha256(body, digest);
+  for (size_t i = 0U; i < sizeof(digest); i++) {
+    if (!femu_storage_hex_matches(payload.ptr[2U * i], digest[i] >> 4U) ||
+        !femu_storage_hex_matches(payload.ptr[2U * i + 1U], digest[i] & 15U)) return false;
+  }
+  return true;
 }
 
 static femu_slice_t sx_string_to_sign(femu_slice_t date, femu_slice_t scope, femu_slice_t canonical, femu_arena_t *arena) {
@@ -584,7 +614,7 @@ femu_st_verdict_t femu_storage_verify_v4(const femu_storage_settings_t *keys,
   sx_headers_t h = {header, header_ctx, false};
   bool oom = false;
   femu_slice_t canonical = sx_canonical(method, path_raw, &q, &h, arena, &oom);
-  femu_slice_t algorithm, credential = femu_slice_from_bytes(NULL, 0U), date = femu_slice_from_bytes(NULL, 0U);
+  femu_slice_t algorithm = {0}, credential = femu_slice_from_bytes(NULL, 0U), date = femu_slice_from_bytes(NULL, 0U);
   bool has_algorithm = sx_first(&q, "x-goog-algorithm", &algorithm);
   bool has_credential = sx_first(&q, "x-goog-credential", &credential);
   bool has_date = sx_first(&q, "x-goog-date", &date);
@@ -618,7 +648,11 @@ femu_st_verdict_t femu_storage_verify_v4(const femu_storage_settings_t *keys,
     h.strip_host_port = true;
     femu_slice_t retry = sx_canonical(method, path_raw, &q, &h, arena, &oom);
     femu_slice_t retry_sign = oom ? retry : sx_string_to_sign(date, scope, retry, arena);
-    if (!oom && retry_sign.ptr != NULL && sx_verifies(keys, email, retry_sign, signature)) return FEMU_ST_VERDICT_VALID;
+    if (!oom && retry_sign.ptr != NULL && sx_verifies(keys, email, retry_sign, signature)) {
+      *canonical_request = retry;
+      *string_to_sign = retry_sign;
+      return FEMU_ST_VERDICT_VALID;
+    }
   }
   return FEMU_ST_VERDICT_MISMATCH;
 }

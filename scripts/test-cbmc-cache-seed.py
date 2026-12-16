@@ -6,6 +6,7 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 import time
@@ -156,6 +157,80 @@ def check_begin_during_publish(root):
     assert (target / STAMP).read_bytes() == SUCCESS
 
 
+def check_interrupted(root):
+    directory = cache(root)
+    recorded, changed, unrecorded = (f"proof_{name}@{'a' * 64}.ok" for name in ("recorded", "changed", "unrecorded"))
+    assert action(root, "begin", "run.first").stdout.split()[1] == "0"
+    (directory / recorded).write_bytes(SUCCESS)
+    # Nothing was ever completed here, so nothing counts.
+    assert action(root, "begin", "run.second").stdout.split()[1] == "1"
+    (directory / changed).write_bytes(SUCCESS)
+    attempt = action(root, "begin", "run.third").stdout.split()[0]
+    assert action(root, "record", "env-a", attempt, "run.third").returncode == 0
+    assert action(root, "begin", "run.interrupted").stdout.split()[1] == "0"
+    (directory / unrecorded).write_bytes(SUCCESS)
+    (directory / changed).write_bytes(OTHER_SUCCESS)
+    assert action(root, "begin", "run.next").stdout.split()[1] == "2"
+    assert (directory / "seed-recorded").read_text() == recorded + "\n"
+    # The shell side reuses exactly the listed stamps.
+    script = """
+set -eu
+. scripts/verify-lib.sh
+FEMU_LAYER=test FEMU_NO_CACHE=0 FEMU_SCRIPT_ID=x FEMU_CACHE_DIR=$1 FEMU_SCRATCH=$1 FEMU_TRUSTED_STAMPS=$1/list
+for label in listed other; do
+  stamp="$label@$(printf '%s\\n%s\\n' key x | femu_sha256_stdin).ok"
+  echo ok >"$1/$stamp"
+  [ "$label" = other ] || echo "$stamp" >"$1/list"
+done
+femu_run_job 1 listed key false
+femu_run_job 2 other key false
+cat "$1/001.rc" "$1/002.rc"
+"""
+    work = root / "jobs"
+    work.mkdir()
+    result = subprocess.run(["sh", "-c", script, "sh", str(work)], cwd=WORKSPACE, capture_output=True, text=True)
+    assert result.returncode == 0 and result.stdout.split() == ["0", "1"], result
+
+
+def check_registry(root):
+    """Exercise the production registries without running or caching a proof."""
+    scripts = root / "scripts"
+    scripts.mkdir()
+    launcher = scripts / "verify-cbmc.sh"
+    makefile = root / "Makefile"
+    source = root / "verification/cbmc/verify_http1_framing.c"
+    source.parent.mkdir(parents=True)
+    for file in (launcher, makefile, source):
+        shutil.copyfile(WORKSPACE / file.relative_to(root), file)
+    original = launcher.read_text()
+    rules = makefile.read_text()
+
+    def verify(*command, only="", valid=False):
+        result = subprocess.run(command or ["sh", str(launcher), "--check-registry"], cwd=root,
+                                capture_output=True, text=True, timeout=10, env=dict(os.environ, FEMU_CBMC_ONLY=only))
+        assert (result.returncode == 0) == valid, result
+        if not valid:
+            assert ("verify-all requires" if "scripts/verify-all.sh" in command else "[cbmc-parity]") in result.stderr, result
+
+    verify(only="proof_fs_charge_usage", valid=True)
+    verify(only="proof_functions_outbox_stage_commit", valid=True)
+    verify(only="proof_fs_charge_usage,proof_missing")
+    verify(only=",,,")
+    launcher.write_text(original.replace("http1_parameters_valid.0:2", "http1_parameters_valid.0:3"))
+    verify()
+    launcher.write_text("".join(line for line in original.splitlines(True) if " proof_transfer_parameters " not in line))
+    makefile.write_text(rules.replace(" proof_transfer_parameters:8", ""))
+    verify()
+    launcher.write_text(original)
+    makefile.write_text(rules)
+    verify("make", "verify-http1-framing", "HTTP1_FRAMING_PROOFS=")
+    verify("make", "verify-http1-framing", "HTTP1_FRAMING_STUBS=")
+    # Stop before the first build, even if the guard regresses.
+    aggregate = (WORKSPACE / "scripts/verify-all.sh").read_text().split("\nmkdir -p build", 1)[0]
+    (scripts / "verify-all.sh").write_text(aggregate + "\nexit 0\n")
+    verify("sh", "scripts/verify-all.sh", only="proof_content_length")
+
+
 def check_solver_selection(root):
     """A fixed SMT proof must keep its own solver even with an explicit SAT override."""
     scripts = root / "scripts"
@@ -165,7 +240,11 @@ def check_solver_selection(root):
     launcher = (WORKSPACE / "scripts/verify-cbmc.sh").read_text()
     start = launcher.index("\n", launcher.index("# femu-registry-begin")) + 1
     stop = launcher.index("# femu-registry-end", start)
-    registry = ('harness input.c proof_sat 0 "" ""\n'
+    source = root / "verification/cbmc/verify_http1_framing.c"
+    source.parent.mkdir(parents=True)
+    source.write_text("void proof_sat(void) {}\n")
+    (root / "Makefile").write_text("list-http1-framing:\n\t@echo proof_sat --unwind 2\n")
+    registry = ('harness verification/cbmc/verify_http1_framing.c proof_sat 0 "" "--unwind 2"\n'
                 'harness input.c proof_smt 0 "" "--z3"\n')
     (scripts / "verify-cbmc.sh").write_text(launcher[:start] + registry + launcher[stop:])
     (root / "input.c").write_text("void proof_sat(void) {}\nvoid proof_smt(void) {}\n")
@@ -179,7 +258,7 @@ echo '** 0 of 1 failed (1 iterations)'
         program.chmod(0o755)
     env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
                CBMC_EXE=str(root / "cbmc"), FEMU_VERIFY_NOCACHE="0", FEMU_VERIFY_JOBS="1",
-               FEMU_CBMC_SOLVER="cadical", FEMU_CBMC_SEED_FROM="")
+               FEMU_MODEL_CHECKER="cbmc", FEMU_CBMC_ONLY="", FEMU_CBMC_SOLVER="cadical", FEMU_CBMC_SEED_FROM="")
     log = root / "invocations"
 
     def check(expected):
@@ -201,6 +280,11 @@ echo '** 0 of 1 failed (1 iterations)'
 
 
 def main():
+    if not __debug__:
+        sys.exit("These tests require assertions")
+    with tempfile.TemporaryDirectory(prefix="femu-cbmc-registry-") as path:
+        check_registry(Path(path))
+    print("CBMC registry checks passed")
     with tempfile.TemporaryDirectory(prefix="femu-cbmc-solver-check-") as path:
         check_solver_selection(Path(path))
     print("SAT override and SMT solver cache isolation passed")
@@ -220,11 +304,14 @@ def main():
         record(root)
         older = action(root, "begin", "run.older").stdout.split()
         newer = action(root, "begin", "run.newer").stdout.split()
-        assert [older[1], newer[1]] == ["0", "1"]
+        assert [older[1], newer[1]] == ["0", "2"]
         assert action(root, "record", "env-a", older[0], "run.older").returncode == 1
         recovery = action(root, "begin", "run.recovery")
-        assert recovery.returncode == 0 and recovery.stdout.split()[1] == "1"
-    print("Earlier completion and cache-only recovery rejected")
+        assert recovery.returncode == 0 and recovery.stdout.split()[1] == "2"
+    print("Earlier completion rejected")
+    with tempfile.TemporaryDirectory(prefix="femu-cbmc-interrupted-check-") as path:
+        check_interrupted(Path(path))
+    print("After an interruption only unchanged stamps of the last completed attempt count")
     with tempfile.TemporaryDirectory(prefix="femu-cbmc-seed-lock-check-") as path:
         check_begin_during_publish(Path(path))
     print("A later begin waits for publication without withdrawing imported evidence")

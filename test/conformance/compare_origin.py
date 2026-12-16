@@ -31,7 +31,10 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DRIVER = os.path.join(ROOT, "build", "conformance", "misc_driver")
-ORACLE = os.path.join(ROOT, "tools", "conformance-oracle", "target", "release", "conformance-oracle")
+ORACLE = os.environ.get(
+    "FEMU_CONFORMANCE_ORACLE",
+    os.path.join(ROOT, "build", "conformance-oracle", "release", "conformance-oracle"),
+)
 WPT = os.path.join(ROOT, "build", "external", "wpt-url", "urltestdata.json")
 NODE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "url_whatwg.mjs")
 

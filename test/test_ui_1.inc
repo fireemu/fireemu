@@ -618,9 +618,9 @@ static FEMU_TEST_NOINLINE void test_ui_1_guard(void) {
   CHECK(ui1_is(g_ui1_resp, 403U, "{\"error\":{\"code\":403,\"message\":\"FORBIDDEN_ORIGIN\"}}"));
   ui1_send_ex(&srv, "OPTIONS", "/ui/", "localhost", NULL, NULL, 0U, UI1_RESP);
   CHECK(ui1_is(g_ui1_resp, 403U, NULL));
-  /* Two Host headers (reference `server.rs` 87-91): refused before the guard, with the short message. */
+  /* RFC 9112 section 3.2 rejects two Host fields before the UI guard. */
   ui1_send_ex(&srv, "GET", "/ui/", NULL, "Host: localhost\r\nHost: localhost\r\n", NULL, 0U, UI1_RESP);
-  CHECK(ui1_status(g_ui1_resp) == 403U && strstr(g_ui1_resp, "window.__FIREEMU__") == NULL);
+  CHECK(ui1_status(g_ui1_resp) == 400U && strstr(g_ui1_resp, "window.__FIREEMU__") == NULL);
   femu_server_destroy(&srv);
 }
 
@@ -705,9 +705,8 @@ static FEMU_TEST_NOINLINE void test_ui_1_guard_pict(void) {
     ui1_exchange(&srv, femu_ui_bound_port(&srv), (const uint8_t *)req, (size_t)n, UI1_RESP);
     unsigned want;
     bool get = method == 0;
-    /* The shared HTTP/1.1 parser refuses a request without Host as malformed (RFC 9112 3.2) before the port's
-       guards; the reference's server leaves it to the guard (403). Both refuse. */
-    if (target == 1 || host == 5) {
+    /* RFC 9112 section 3.2 rejects missing and repeated Host fields before the port guard. */
+    if (target == 1 || host >= 5) {
       want = 400U;
     } else if (method == 2 || origin >= 2 || host >= 3) {
       want = 403U;

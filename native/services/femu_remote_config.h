@@ -1,6 +1,7 @@
 #ifndef FEMU_REMOTE_CONFIG_H
 #define FEMU_REMOTE_CONFIG_H
 #include <stdint.h>
+#include <stdbool.h>
 #include "pal.h"
 
 #define FEMU_RC_LIMIT 300U
@@ -10,6 +11,19 @@ static inline uint32_t femu_rc_slot(uint64_t number)
   _ensures(return < 300)
 {
   return (uint32_t)((number - 1ULL) % 300ULL);
+}
+
+static inline bool femu_rc_hex_append(uint64_t value, uint8_t digit, _out uint64_t *next)
+  _requires(digit <= 15U)
+  _ensures(return == ((_specint)value * 16 + (_specint)digit <= 18446744073709551615))
+  _ensures((_specint)*next == (return ? (_specint)value * 16 + (_specint)digit : (_specint)value))
+{
+  if (value > UINT64_MAX / 16ULL) {
+    *next = value;
+    return false;
+  }
+  *next = value * 16ULL + (uint64_t)digit;
+  return true;
 }
 
 #if !defined(C2PULSE)

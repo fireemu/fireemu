@@ -5,3 +5,6 @@ test_m3_mutation_boundaries
 run_pict_virtual_clock_rfc3339
 run_pict_http_h2c_grpc_wire
 test_http1_chunked_request_body
+test_http1_rfc9112_framing
+test_http1_origin_ownership
+test_http1_host_value_status

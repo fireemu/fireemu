@@ -1,7 +1,13 @@
 """Compare HTTP/1 parser refusals. Usage: http1_rfc9112_errors.py NATIVE_CLI REFERENCE_CLI."""
 
+if not __debug__:
+    raise SystemExit("This comparison requires assertions. Disable Python optimization.")
+
+
 import csv
+import hashlib
 import http.client
+import json
 import os
 from pathlib import Path
 import socket
@@ -18,6 +24,18 @@ HOSTS = dict(auth="FIREBASE_AUTH_EMULATOR_HOST", firestore="FIRESTORE_EMULATOR_H
              storage="FIREBASE_STORAGE_EMULATOR_HOST", functions="FIREEMU_FUNCTIONS_HOST",
              database="FIREBASE_DATABASE_EMULATOR_HOST", pubsub="PUBSUB_EMULATOR_HOST",
              hosting="FIREEMU_HOSTING_HOST", hub="FIREBASE_EMULATOR_HUB")
+
+
+POLICY = {
+    "missing": b"GET / HTTP/1.1\r\n",
+    "multiple": b"GET / HTTP/1.1\r\nHost: localhost\r\nhOsT: localhost\r\n",
+    "fragment": b"GET /a#b HTTP/1.1\r\nHost: localhost\r\n",
+    "coding": b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n",
+    # Section 3.2: a Host value that is not uri-host [":" port] gets 400, like a missing or repeated one.
+    "invalid": b"GET / HTTP/1.1\r\nHost: local host\r\n",
+}
+# A well-formed Host the policy does not admit keeps the Host guard's 403, answered as the reference answers it.
+DISALLOWED = b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
 
 
 def request(port, section):
@@ -77,6 +95,10 @@ def observe(binary, reference, profile, rows, root):
             ports = {key: local_port(state["environment"][name]) for key, name in HOSTS.items()}
             ports.update(ui=ui, control=local_port(urlsplit(state["controlUrl"]).netloc))
             answers = {(p, s): exchange(ports[p], request(p, s)) for p, s in rows}
+            for name, prefix in POLICY.items():
+                raw = prefix + b"Connection: close\r\n\r\n" + (b"0\r\n\r\n" if name == "coding" else b"")
+                answers[name] = exchange(ports["storage"], raw)
+            answers["disallowed"] = exchange(ports["storage"], DISALLOWED)
         finally:
             child.stdin.close()
             try:
@@ -88,27 +110,56 @@ def observe(binary, reference, profile, rows, root):
         return answers
 
 
+POLICY_BODY_SHA256 = {
+    "missing": "d508db4027ac7c33cca4f2fbc6070a3a87bac0b1322cbac0610e43d469e29ec9",
+    "multiple": "a935484a100099e5b133efa7ceebbffc5f6b575aee53c97a10bda5100af2cde7",
+    "fragment": "cc8afc1a45a0ebcda37f1fde9f42d5213f57c92ab6c4172c4c182f666bd71701",
+    "coding": "cc8afc1a45a0ebcda37f1fde9f42d5213f57c92ab6c4172c4c182f666bd71701",
+    "invalid": "a935484a100099e5b133efa7ceebbffc5f6b575aee53c97a10bda5100af2cde7",
+}
+
+
+def body_digest(body):
+    return hashlib.sha256(body).hexdigest()
+
+
 def summary(answer):
     status, content_type, body, closed = answer
-    return status, content_type, len(body), closed
+    return status, content_type, len(body), body_digest(body), closed
 
 
 def main(native, reference):
     with TABLE.open() as table:
         cases = list(csv.DictReader(table, delimiter="\t"))
     differences = 0
+    policy = {}
+    policy_digests = {}
     for profile in ("emulator", "strict"):
         rows = [(r["Port"], r["Section"]) for r in cases if r["Profile"] == profile]
         results = []
         for index, binary in enumerate((native, reference)):
             with tempfile.TemporaryDirectory() as directory:
                 results.append(observe(Path(binary).resolve(), index, profile, rows, Path(directory)))
+        for name in POLICY:
+            left, right = (result[name] for result in results)
+            assert left == (501 if name == "coding" else 400, None, b"", True), (name, summary(left))
+            if left != right:
+                status, content_type, body, closed = right
+                policy[f"{profile}/{name}"] = [status, content_type, len(body), closed]
+                policy_digests[f"{profile}/{name}"] = body_digest(body)
+        left, right = (result["disallowed"] for result in results)
+        assert left[0] == 403 and left == right, ("disallowed", summary(left), summary(right))
         for key in rows:
             left, right = (result[key] for result in results)
             if left != right or right[0] < 400:
                 differences += 1
                 if differences <= 10:
                     print(profile, key, "native", summary(left), "reference", summary(right))
+    known = json.loads(Path(__file__).with_name("http1_policy_known.json").read_text())
+    expected_digests = {key: POLICY_BODY_SHA256[key.split("/")[1]] for key in policy}
+    assert policy == known["reference"] and all(known["reasons"][key.split("/")[1]].strip() for key in policy), policy
+    assert policy_digests == expected_digests, (policy_digests, expected_digests)
+    print(f"HTTP/1 policy: {2 * (len(POLICY) + 1)} cases, {len(policy)} known differences")
     print(len(cases), "cases,", differences, "differences")
     return int(bool(differences))
 

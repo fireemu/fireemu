@@ -1,6 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "femu_process_group.h"
 #include "femu_functions_python.h"
 #include <ctype.h>
 #include <errno.h>
@@ -97,7 +98,7 @@ static bool run_probe(const char *source, const char *python, const char *displa
   if (child < 0) goto done;
   if (!child) {
     const struct rlimit limit = {65536, 65536};
-    if (setpgid(0, 0) || setrlimit(RLIMIT_FSIZE, &limit)) _exit(126);
+    if (femu_process_group_lead(0) || setrlimit(RLIMIT_FSIZE, &limit)) _exit(126);
     if (dup2(input, 0) < 0 || dup2(output, 1) < 0 || dup2(diagnostic, 2) < 0 || chdir(source)) _exit(126);
     for (int fd = 3; fd < max_fd; ++fd)
       if (fd != failure[1]) close(fd);
@@ -110,7 +111,7 @@ static bool run_probe(const char *source, const char *python, const char *displa
   }
   close(failure[1]);
   failure[1] = -1;
-  setpgid(child, child);
+  (void)femu_process_group_lead(child);
   for (;;) {
     siginfo_t info = {0};
     int rc = waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT);
@@ -207,7 +208,10 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
              env->venv, bin, detail);
   } else {
     strcpy(env->interpreter, executable);
-    snprintf(env->venv, PATH_MAX, "%s/venv", absolute);
+    /* The longer executable path already fit in PATH_MAX. */
+    size_t len = strlen(absolute);
+    memcpy(env->venv, absolute, len);
+    memcpy(env->venv + len, "/venv", sizeof("/venv"));
     ok = true;
   }
 done:

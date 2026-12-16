@@ -1,0 +1,71 @@
+{
+  "reasons": {
+    "missing": "Both return 400. The Rust Host guard includes a JSON INVALID_ARGUMENT body while the native HTTP parser closes with an empty body.",
+    "multiple": "The pinned Host guard uses 403 for duplicate fields. RFC 9112 section 3.2 requires 400.",
+    "fragment": "Hyper drops the raw fragment and routes the request. Section 3.2 recommends rejecting invalid targets with 400.",
+    "coding": "Hyper removes chunked and routes the unsupported coding. Storage returns its generic text response instead of a parser refusal under section 6.1.",
+    "invalid": "Reference bug, RFC 9112 3.2 requires 400: the pinned Host guard answers 403 for a Host value that is not uri-host [\":\" port], as for a well-formed host it does not admit."
+  },
+  "reference": {
+    "emulator/missing": [
+      400,
+      "application/json; charset=utf-8",
+      94,
+      true
+    ],
+    "emulator/multiple": [
+      403,
+      "application/json; charset=utf-8",
+      515,
+      true
+    ],
+    "emulator/fragment": [
+      501,
+      "text/plain; charset=utf-8",
+      15,
+      true
+    ],
+    "emulator/coding": [
+      501,
+      "text/plain; charset=utf-8",
+      15,
+      true
+    ],
+    "emulator/invalid": [
+      403,
+      "application/json; charset=utf-8",
+      515,
+      true
+    ],
+    "strict/missing": [
+      400,
+      "application/json; charset=utf-8",
+      94,
+      true
+    ],
+    "strict/multiple": [
+      403,
+      "application/json; charset=utf-8",
+      515,
+      true
+    ],
+    "strict/fragment": [
+      501,
+      "text/plain; charset=utf-8",
+      15,
+      true
+    ],
+    "strict/coding": [
+      501,
+      "text/plain; charset=utf-8",
+      15,
+      true
+    ],
+    "strict/invalid": [
+      403,
+      "application/json; charset=utf-8",
+      515,
+      true
+    ]
+  }
+}

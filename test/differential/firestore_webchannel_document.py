@@ -1,4 +1,8 @@
-"""Compare a single Firestore document subscription over public CI=1 WebChannel."""
+"""Compare public Firestore WebChannel subscriptions and write streams in both delivery modes."""
+
+if not __debug__:
+    raise SystemExit("This comparison requires assertions. Disable Python optimization.")
+
 import argparse
 import base64
 import csv
@@ -54,19 +58,26 @@ def daemon(binary, profile, reference):
                         process.wait()
 
 
-def request(host, method, path, body=None, token="owner", content_type="application/json"):
+def request_raw(host, method, path, body=None, token="owner", content_type="application/json", origin=None):
     owned = not isinstance(host, http.client.HTTPConnection)
     connection = http.client.HTTPConnection(host, timeout=5) if owned else host
     try:
         headers = {"Content-Type": content_type}
+        if origin:
+            headers["Origin"] = origin
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         connection.request(method, path, body, headers)
         response = connection.getresponse()
-        return response.status, dict((key.lower(), val) for key, val in response.getheaders()), response.read()
+        return response.status, response.getheaders(), response.read()
     finally:
         if owned:
             connection.close()
+
+
+def request(host, method, path, body=None, token="owner", content_type="application/json", origin=None):
+    status, raw_headers, body = request_raw(host, method, path, body, token, content_type, origin)
+    return status, dict((key.lower(), val) for key, val in raw_headers), body
 
 
 def frames(body):
@@ -82,11 +93,14 @@ def frames(body):
 
 
 class Subscription:
-    def __init__(self, host, target, database=DATABASE, token="owner"):
+    def __init__(self, host, target, database=DATABASE, token="owner", rpc="Listen", origin=None):
+        self.origin = origin
+        self.channel = CHANNEL.replace("Listen", rpc)
         self.token = token
         self.host = host
         self.aid = 0
         self.offset = 1
+        self.poll_headers = []
         status, headers, body = self.http("POST", {"database": database, "VER": 8, "RID": 1}, target, 0)
         assert status == 200, (status, body)
         self.sid = headers["x-http-session-id"]
@@ -97,8 +111,8 @@ class Subscription:
         form = None if target is None else urlencode({
             "count": 1, "ofs": offset, "req0___data__": json.dumps(target, separators=(",", ":")),
         })
-        return request(self.host, method, CHANNEL + "?" + urlencode(params), form,
-                       token=self.token, content_type="application/x-www-form-urlencoded")
+        return request(self.host, method, self.channel + "?" + urlencode(params), form,
+                       token=self.token, origin=self.origin, content_type="application/x-www-form-urlencoded")
 
     def forward(self, target):
         status, _, body = self.http("POST", {"VER": 8, "RID": self.offset + 1, "SID": self.sid, "AID": self.aid},
@@ -107,9 +121,14 @@ class Subscription:
         self.offset += 1
 
     def poll(self):
-        status, _, body = self.http("GET", {"SID": self.sid, "RID": "rpc", "AID": self.aid,
-                                            "CI": 1, "TYPE": "xmlhttp", "TO": 100})
+        path = self.channel + "?" + urlencode({"SID": self.sid, "RID": "rpc", "AID": self.aid,
+                                               "CI": 1, "TYPE": "xmlhttp", "TO": 100})
+        status, raw_headers, body = request_raw(
+            self.host, "GET", path, None,
+            token=self.token, origin=self.origin, content_type="application/x-www-form-urlencoded",
+        )
         assert status == 200, (status, body)
+        self.poll_headers.append(normalize_headers(raw_headers, polling=True))
         out = []
         for aid, payload in frames(body):
             message, = payload
@@ -319,14 +338,6 @@ def check_resume_refusals(binary, profile, reference):
 def check_unsupported(binary):
     with daemon(binary, "emulator", False) as ready:
         host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
-        subscription = Subscription(host, add_target())
-        status, _, body = subscription.http("GET", {
-            "SID": subscription.sid, "RID": "rpc", "AID": 0, "CI": 0, "TYPE": "xmlhttp",
-        })
-        assert status == 200, (status, body)
-        [(_, [message])] = frames(body)
-        assert message["error"]["status"] == "UNIMPLEMENTED", message
-
         status, _, body = request(host, "PATCH", "/v1/" + DOCUMENT,
                                   json.dumps({"fields": {"n": {"integerValue": "17"}}}))
         assert status == 200, (status, body)
@@ -357,6 +368,163 @@ def malformed_maps(binary, profile, reference):
         return results
 
 
+@contextmanager
+def backchannel(sub, ci):
+    if ci == "1":
+        yield None
+        return
+    conn = http.client.HTTPConnection(sub.host, timeout=5)
+    try:
+        headers = {"Authorization": "Bearer owner"}
+        if sub.origin:
+            headers["Origin"] = sub.origin
+        conn.request("GET", sub.channel + "?" + urlencode({
+            "SID": sub.sid, "RID": "rpc", "AID": sub.aid, "CI": ci, "TYPE": "xmlhttp",
+        }), headers=headers)
+        response = conn.getresponse()
+        assert response.status == 200 and response.chunked
+        yield response
+    finally:
+        conn.close()
+
+
+def receive(sub, response):
+    if response is None:
+        return sub.poll()
+    size = int(response.readline())
+    messages = []
+    for aid, (item,) in json.loads(response.read(size)):
+        if item == "noop":
+            assert aid == sub.aid
+        else:
+            assert aid == sub.aid + 1
+            sub.aid = aid
+            messages.append(item)
+    return messages
+
+
+def snapshot(sub, response):
+    rows = []
+    deadline = time.monotonic() + 5
+    while not any(map(boundary, rows)):
+        assert time.monotonic() < deadline
+        rows.extend(receive(sub, response))
+    return rows
+
+
+def normalize_headers(raw_headers, polling=False):
+    # Hyper adds a wall-clock Date. For CI=1 finite polls, C frames with Content-Length + Connection: keep-alive
+    # while hyper frames with Transfer-Encoding: chunked; preserve all application/CORS headers and duplicates.
+    skip = {"date", "content-length", "transfer-encoding", "connection"} if polling else {"date"}
+    return sorted((name.lower(), value) for name, value in raw_headers if name.lower() not in skip)
+
+
+def stream_headers(response):
+    if response is None:
+        return []
+    return normalize_headers(response.getheaders())
+
+
+def poll_headers_summary(sub):
+    assert sub.poll_headers, "expected at least one CI=1 poll response"
+    unique = {tuple(h) for h in sub.poll_headers}
+    assert len(unique) == 1, f"inconsistent CI=1 poll headers: {sub.poll_headers}"
+    return sub.poll_headers[0]
+
+
+def delivered_change(rows):
+    change, = documents(rows, "documentChange")
+    doc = change["document"]
+    assert change["targetIds"] == [2] and doc["name"] == DOCUMENT
+    assert doc["fields"] == {"n": {"integerValue": "42"}}
+    return event_sequence(rows), change
+
+
+def stream_case(binary, reference, profile, ci, rpc, origin):
+    with daemon(binary, profile, reference) as ready:
+        host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+        sub = Subscription(host, add_target() if rpc == "Listen" else {"database": DATABASE}, rpc=rpc, origin=origin)
+        with backchannel(sub, ci) as response:
+            headers = stream_headers(response)
+            if rpc == "Listen":
+                initial = event_sequence(snapshot(sub, response))
+                set_value(host, 42)
+                change = delivered_change(snapshot(sub, response))
+                if ci == "1":
+                    headers = poll_headers_summary(sub)
+                return headers, initial, change
+            watcher = Subscription(host, add_target(), origin=origin)
+            with backchannel(watcher, "0") as watch:
+                watch_headers = stream_headers(watch)
+                snapshot(watcher, watch)
+                first, = receive(sub, response)
+                assert first["streamId"] and first["writeResults"] == []
+                sub.forward({"streamToken": first["streamToken"], "writes": [{"update": {
+                    "name": DOCUMENT, "fields": {"n": {"integerValue": "42"}}}}]})
+                changes = delivered_change(snapshot(watcher, watch))
+                second, = receive(sub, response)
+                assert second["streamToken"] != first["streamToken"]
+            status, _, body = request(host, "GET", "/v1/" + DOCUMENT)
+            assert status == 200
+            # Replace the reader without acknowledging the last array. Replay must keep its token.
+            sub.aid -= 1
+            replay, = sub.poll()
+            assert replay == second
+            if ci == "0":
+                assert response.read() == b""
+            raw = base64.b64decode(second["streamToken"])
+            alternate = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+            sub.forward({"streamToken": alternate})
+            ack, = sub.poll()
+            assert "streamToken" in ack and ack["writeResults"] == []
+            invalid = base64.b64encode(base64.b64decode(ack["streamToken"]) + b"extra").decode()
+            sub.forward({"streamToken": invalid})
+            failure, = sub.poll()
+            assert failure["error"]["status"] == "FAILED_PRECONDITION"
+            return (headers, poll_headers_summary(sub), watch_headers, changes, sorted(first), sorted(second), second["writeResults"], second["commitTime"],
+                    json.loads(body)["fields"], failure)
+
+
+def write_errors(binary, reference, profile):
+    with daemon(binary, profile, reference) as ready:
+        host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+        sub = Subscription(host, {}, rpc="Write")
+        with backchannel(sub, "0") as response:
+            (aid, (error,)), = json.loads(response.read(int(response.readline())))
+            assert aid == 1 and error["error"]["status"] == "INVALID_ARGUMENT"
+            status, _, data = sub.http("POST", {"SID": sub.sid, "RID": 2, "AID": 0}, {}, 1)
+            assert status == 200 and list(frames(data)) == [1, 1, 0]
+            assert sub.poll() == [error] and response.read() == b""
+        errors = [error]
+        for message in ({"writes": "invalid"}, {"streamToken": "!"}, {"streamId": "resume"}):
+            sub = Subscription(host, {"database": DATABASE, **message}, rpc="Write")
+            errors.extend(sub.poll())
+        sub = Subscription(host, {"database": DATABASE}, rpc="Write")
+        opening, = sub.poll()
+        sub.forward({"streamToken": opening["streamToken"], "writes": [{}]})
+        errors.extend(sub.poll())
+        assert len(errors) == 5 and all("error" in item for item in errors)
+        return stream_headers(response), errors
+
+
+def check_streams(native, reference):
+    for profile in ("emulator", "strict"):
+        errors = write_errors(native, False, profile)
+        if reference:
+            assert errors == write_errors(reference, True, profile), profile
+    with (Path(__file__).resolve().parents[2] / "verification/pict/wc_stream.tsv").open() as table:
+        rows = list(csv.DictReader(table, delimiter="\t"))
+        if len(rows) != 8 or len({tuple(row.values()) for row in rows}) != 8:
+            raise ValueError("Expected eight distinct WebChannel streaming cases")
+        for row in rows:
+            origin = {"absent": None, "loopback": "http://localhost:3000"}[row["Origin"]]
+            case = row["Profile"], row["CI"], row["RPC"], origin
+            actual = stream_case(native, False, *case)
+            if reference:
+                assert actual == stream_case(reference, True, *case), case
+            print("WebChannel", *case, "passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("native", type=Path)
@@ -374,6 +542,7 @@ def main():
         check_resume_refusals(args.native.resolve(), profile, False)
         if args.reference is not None:
             check_resume_refusals(args.reference.resolve(), profile, True)
+    check_streams(args.native.resolve(), args.reference.resolve() if args.reference else None)
     check_unsupported(args.native.resolve())
     check_resume(args.native.resolve(), args.reference.resolve() if args.reference is not None else None)
 

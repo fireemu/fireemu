@@ -5,6 +5,7 @@
 #   femu_verify_init <layer> <cache_dir> "$@"   # --no-cache / --force / FEMU_VERIFY_NOCACHE=1 を解釈
 #   femu_schedule <label> <digest|-> <cmd> [args...]   # digestが"-"ならキャッシュしない
 #   femu_finish "<成功時の要約>"
+# FEMU_TRUSTED_STAMPS（1行1ファイル名の一覧）を設定すると、そこに載っている証跡だけを使う。
 #
 # 成功証跡は <cache_dir>/<label>@<digest>.ok に置く。digestにはツールのバージョン・フラグ・
 # 入力の内容（プリプロセス後のCなど）をすべて含めること。キャッシュに入るのは成功だけで、
@@ -104,7 +105,8 @@ femu_run_job() {
     short_dig=$(printf '%.12s' "$digest")
   fi
 
-  if [ -n "$stamp" ] && [ "$FEMU_NO_CACHE" = "0" ] && [ -f "$stamp" ]; then
+  if [ -n "$stamp" ] && [ "$FEMU_NO_CACHE" = "0" ] && [ -f "$stamp" ] &&
+    { [ -z "${FEMU_TRUSTED_STAMPS:-}" ] || grep -qxF "${stamp##*/}" "$FEMU_TRUSTED_STAMPS"; }; then
     printf '[%s %s] %-52s CACHED (%s)\n' "$FEMU_LAYER" "$num" "$label" "$short_dig" >"$logf"
     echo 0 >"$rcf"
     return 0

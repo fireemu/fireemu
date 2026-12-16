@@ -83,11 +83,15 @@ typedef enum {
   FEMU_WIRE_ERR_H2_FRAME_SIZE,
   FEMU_WIRE_ERR_HPACK,
   FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL,
-  FEMU_WIRE_ERR_GRPC_BAD_FLAG
+  FEMU_WIRE_ERR_GRPC_BAD_FLAG,
+  FEMU_WIRE_ERR_UNSUPPORTED_CODING
 } femu_wire_err_t;
 
 /* Map a rejected request head to hyper's empty response after handling service-specific errors. */
 uint16_t femu_http1_parse_error_status(femu_wire_err_t error, femu_slice_t input, const char **reason);
+/* RFC 9110 section 7.2 and RFC 3986 section 3.2.2: whether a Host field value is `uri-host [ ":" port ]`. A value
+ * that is not is answered 400 (RFC 9112 section 3.2); one that is goes on to the Host policy, which may answer 403. */
+bool femu_http1_host_syntax_ok(femu_slice_t value);
 
 typedef enum {
   FEMU_CONN_PROTO_NEED_MORE = 0,
@@ -117,6 +121,16 @@ typedef struct {
   bool body_chunked;        /* Chunked framing was declared. Decode `body` only after a successful parse. */
   size_t chunked_decoded_len; /* Received payload bytes, including partial chunks on NEED_MORE. */
 } femu_http1_req_t;
+
+/* Caller-owned bytes for the one origin-form the parser builds instead of borrowing it from the input: an absolute-form
+ * target with an empty path and a query (`http://host?q`), routed as `/?q` (RFC 9112 section 3.2.2). The request's
+ * `target` and `path_raw` then point into `bytes`, so these bytes must outlive the request, and every copy of it, as
+ * the input buffer does; the request itself holds no pointer into itself and copies freely. */
+typedef struct {
+  uint8_t *bytes;
+  size_t cap;
+  size_t needed; /* Set by each parse: the bytes that request needed here (0 when it borrowed from the input). */
+} femu_http1_origin_t;
 
 typedef struct {
   size_t segment_count;
@@ -222,7 +236,7 @@ femu_wire_err_t femu_http1_parse_request(femu_slice_t buf,
 /* As `femu_http1_parse_request`, and when `accept_chunked` a request whose only body framing is a lone
  * `Transfer-Encoding: chunked` (no `Content-Length`, HTTP/1.1) is taken instead of refused. Its framing is validated
  * in full, the decoded size is held to `max_body_bytes`, and `body` is left as the raw framing with `body_chunked`
- * set. Every other use of `Transfer-Encoding` remains `FEMU_WIRE_ERR_SMUGGLING_HEADERS`. */
+ * set. Unsupported codings before final chunked return FEMU_WIRE_ERR_UNSUPPORTED_CODING. */
 femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
                                             size_t max_body_bytes,
                                             bool allow_single_label_host,
@@ -230,11 +244,15 @@ femu_wire_err_t femu_http1_parse_request_ex(femu_slice_t buf,
                                             femu_http1_req_t *out_req);
 
 /* As `femu_http1_parse_request_ex`, using a full `femu_host_policy_t` (`network.allowedHosts` +
- * `network.allowNonLoopbackHosts`). When `policy == NULL`, only default names/IPs are admitted. */
+ * `network.allowNonLoopbackHosts`). When `policy == NULL`, only default names/IPs are admitted. A target that needs
+ * its origin-form built (see `femu_http1_origin_t`) is written to `origin`; when `origin` is NULL or smaller than
+ * `origin->needed`, the parse returns FEMU_WIRE_ERR_OOM, and the caller may grow `origin` and parse again. The other
+ * two entry points pass no `origin`, so they answer such a target FEMU_WIRE_ERR_OOM; the listeners use this one. */
 femu_wire_err_t femu_http1_parse_request_with_policy(femu_slice_t buf,
                                                      size_t max_body_bytes,
                                                      const femu_host_policy_t *host_policy,
                                                      bool accept_chunked,
+                                                     femu_http1_origin_t *origin,
                                                      femu_http1_req_t *out_req);
 
 /* Decode chunked framing that `femu_http1_parse_request_ex` accepted into `dst` (at least `chunked_decoded_len`

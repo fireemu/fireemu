@@ -1,7 +1,1 @@
-{
-  "recursion-depth-chain-21-calls": {
-    "official": "Error compiling rules:\nL25:14 Maximum allowed call depth of 20 is reached for [h0->h1->h2->h3->h4->h5->h6->h7->h8->h9->h10->h11->h12->h13->h14->h15->h16->h17->h18->h19->h20] call stack.",
-    "rust": "Error compiling rules:\nL25:14 Maximum allowed call depth of 20 is reached for [h0]",
-    "reason": "The Rust v0.79.4 linter retains only the root name. Firebase Tools 15.28.2 reports the call chain and a call stack suffix."
-  }
-}
+{}

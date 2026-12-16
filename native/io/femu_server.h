@@ -75,7 +75,7 @@ typedef struct {
   uint16_t http_port;        /* Control HTTP/1.1 port (`0` = OS-assigned ephemeral) */
   uint16_t firestore_port;   /* Multiplexed HTTP/1.1 REST + `h2c` gRPC port (`0` = OS-assigned) */
   const char *project_id;    /* Default `"demo-fireemu"`, `1..=63` `[a-z0-9-]` */
-  int *ready_error;         /* CLI reports publication errors after the banner and skips the reactor. */
+  bool defer_ready;          /* Keep ready.json back until femu_server_publish_ready (the CLI's banner comes first) */
   const char *ready_file;    /* Optional atomic `ready.json` path */
   const char *control_token_override; /* Optional 64-hex token override (`--control-token`) */
   bool owner_stdin;          /* Shut down cleanly when `STDIN_FILENO` reaches EOF */
@@ -215,6 +215,7 @@ typedef struct {
   /* A unary call, or the head message of a `Write` stream, held while its write waits for another
    * transaction's locks (see `femu_conn_t`). */
   bool paused_tx_lock;
+  uint64_t pending_rest_tx;
   uint64_t tx_wait_owner;
   uint64_t tx_wait_deadline_ms;
   femu_i128_t tx_wait_virtual_start; /* the virtual clock when the wait began (the strict profile counts it too) */
@@ -238,6 +239,7 @@ typedef struct {
    * it is not consumed, and is dispatched again after a release or a poll until its wait ends at
    * `tx_wait_deadline_ms` (monotonic). `tx_wait_owner` names its wait record in the services. */
   bool paused_tx_lock;
+  uint64_t pending_rest_tx;
   uint64_t tx_wait_owner;
   uint64_t tx_wait_deadline_ms;
   femu_i128_t tx_wait_virtual_start; /* the virtual clock when the wait began (the strict profile counts it too) */
@@ -299,6 +301,9 @@ typedef struct {
   uint8_t *rbuf;
   size_t rlen;
   size_t rcap;
+  /* The origin-form an HTTP/1.1 request at the head of `rbuf` needs built (`femu_http1_origin_t`), allocated at the
+   * first such request and freed with the connection, so a parsed request and its copies stay valid as rbuf does. */
+  femu_http1_origin_t http1_origin;
 
   uint8_t *wbuf;
   size_t wpos;
@@ -367,6 +372,8 @@ typedef struct femu_server {
   bool storage_capability_published;
 
   femu_ready_file_t ready_file, hub_locator;
+  char *ready_pending;       /* The deferred descriptor. It holds the control token: wiped when published or destroyed. */
+  size_t ready_pending_len;
   const char *functions_source;
   bool clock_start_pinned;
   uint64_t ttl_sweep_interval_seconds;
@@ -452,6 +459,8 @@ bool femu_server_init_with_auth_import(femu_server_t *srv, const femu_server_con
 bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_config_t *cfg,
                                        femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings,
                                        bool (*restore)(femu_server_t *, void *), void *context);
+/* Publishes the ready.json that `defer_ready` kept back. Returns 0, or the errno of the failure. */
+int femu_server_publish_ready(femu_server_t *srv, const char *path);
 void femu_server_destroy(femu_server_t *srv);
 
 /* Run one non-blocking reactor turn (`timeout_ms`: `0` = non-blocking, `>0` = bounded wait).
@@ -499,6 +508,11 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
 bool femu_server_queue_conn(femu_server_t *srv, femu_conn_t *c, const uint8_t *bytes, size_t len);
 void femu_server_flush_conn(femu_server_t *srv, femu_conn_t *c);
 void femu_server_close_conn(femu_server_t *srv, femu_conn_t *c);
+
+/* Parse the HTTP/1.1 request at the head of `c->rbuf` with the server's Host policy, building an origin-form in the
+ * connection's own bytes (`c->http1_origin`). FEMU_WIRE_ERR_OOM means those bytes could not be allocated. */
+femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size_t max_body_bytes, bool accept_chunked,
+                                        femu_http1_req_t *req);
 void femu_server_process_h2c(femu_server_t *srv, femu_conn_t *c);
 
 /* --- gRPC stream routes (bidirectional and server streams of a product) ---

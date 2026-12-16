@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#include "femu_diagnostic.h"
 #include "femu_auth_signin_config.h"
 #include "femu_auth_password_policy.h"
 #include "femu_auth_totp.h"
@@ -81,6 +85,7 @@ static inline uint8_t femu_config_scheduler_refusal(bool catch_up_ok, bool virtu
 
 #ifndef C2PULSE
 #include "femu_toml_json.h"
+#include "femu_regular_file.h"
 #include <math.h>
 
 #include <errno.h>
@@ -421,6 +426,73 @@ static const char *text_definition(const femu_json_val_t *entry, femu_arena_t *a
 }
 #undef TEXT_ARGS
 
+/* Convert the search fields of an ordinary indexFile into READY definitions. Keep all zero-copy
+ * JSON slices in the generation arena so the caller can release its file buffer immediately. */
+const char *femu_config_file_text_indexes(femu_slice_t source, femu_slice_t project, const char *database,
+                                          bool exact, femu_arena_t *arena, femu_json_val_t *out, char diagnostic[128]) {
+  diagnostic[0] = 0;
+  if (!source.len) return "the file does not parse as JSON"; /* empty file: no zero-byte copy */
+  uint8_t *bytes = femu_arena_alloc(arena, source.len);
+  if (!bytes) return "out of memory";
+  memcpy(bytes, source.ptr, source.len);
+  femu_json_val_t root;
+  if (femu_json_parse(femu_slice_from_bytes(bytes, source.len), arena, &root) != FEMU_JSON_OK)
+    return "the file does not parse as JSON";
+  const femu_json_val_t *list = member(&root, "indexes");
+  size_t n = list && list->kind == FEMU_JSON_ARRAY ? list->u.array_val.count : 0;
+  if (n > 200) return "indexes exceeds the 200 configuration limit for the supported billing-disabled plan";
+  femu_json_val_t *items = femu_arena_calloc(arena, n, sizeof(*items));
+  if (n && !items) return "out of memory";
+  *out = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {items, 0}};
+  for (size_t i = 0; i < n; ++i) {
+    const femu_json_val_t *index = &list->u.array_val.items[i], *fields = member(index, "fields");
+    if (!fields || fields->kind != FEMU_JSON_ARRAY) continue;
+    size_t count = fields->u.array_val.count;
+    femu_json_val_t *selected = femu_arena_calloc(arena, count, sizeof(*selected));
+    if (count && !selected) return "out of memory";
+    size_t used = 0;
+    for (size_t j = 0; j < count; ++j) {
+      const femu_json_val_t *f = &fields->u.array_val.items[j], *spec = member(member(f, "searchConfig"), "textSpec");
+      if (spec && spec->kind == FEMU_JSON_OBJECT) selected[used++] = *f;
+    }
+    if (!used) continue;
+    const femu_json_val_t *group = member(index, "collectionGroup");
+    if (!group || group->kind != FEMU_JSON_STRING || !group->u.str_val.len) group = member(index, "collectionId");
+    if (!group || group->kind != FEMU_JSON_STRING || !group->u.str_val.len) return "missing collectionGroup";
+    /* The ordinary index loader validates collection IDs before text definitions in both profiles. */
+    char detail[128];
+    const char *problem = femu_fs_identifier_problem(group->u.str_val, detail);
+    if (problem) {
+      snprintf(diagnostic, 128U, "%s", problem);
+      return diagnostic;
+    }
+    size_t cap = project.len + strlen(database) + group->u.str_val.len + 80U;
+    char *path = femu_arena_alloc(arena, cap);
+    femu_json_val_t *name = femu_arena_alloc(arena, sizeof(*name)), *array = femu_arena_alloc(arena, sizeof(*array));
+    femu_json_member_t *members = femu_arena_calloc(arena, 5, sizeof(*members));
+    if (!path || !name || !array || !members) return "out of memory";
+    int len = snprintf(path, cap, "projects/%.*s/databases/%s/collectionGroups/%.*s/indexes/file-text-%zu",
+                       (int)project.len, (const char *)project.ptr, database,
+                       (int)group->u.str_val.len, (const char *)group->u.str_val.ptr, i);
+    if (len < 0 || (size_t)len >= cap) return "invalid index.name";
+    *name = (femu_json_val_t){.kind = FEMU_JSON_STRING, .u.str_val = femu_slice_from_cstr(path)};
+    *array = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {selected, used}};
+    static const char *const keys[] = {"apiScope", "fields", "name", "queryScope", "searchIndexOptions"};
+    const femu_json_val_t *values[] = {member(index, keys[0]), array, name, member(index, keys[3]), member(index, keys[4])};
+    size_t m = 0;
+    for (size_t j = 0; j < COUNT_OF(keys); ++j)
+      if (values[j] && values[j]->kind != FEMU_JSON_NULL)
+        members[m++] = (femu_json_member_t){femu_slice_from_cstr(keys[j]), values[j]};
+    femu_json_val_t entry = {.kind = FEMU_JSON_OBJECT, .u.object_val = {members, m}};
+    text_identity_t identity;
+    const char *why = text_definition(&entry, arena, &identity);
+    if (arena->allocation_failed) return "out of memory";
+    if (why && exact) return why;
+    if (!why) items[out->u.array_val.count++] = entry;
+  }
+  return NULL;
+}
+
 const char *femu_config_text_indexes(femu_slice_t json, femu_arena_t *arena, const femu_json_val_t **out) {
   femu_json_val_t root;
   *out = NULL;
@@ -458,21 +530,21 @@ const char *femu_config_load_text_indexes(const femu_config_t *cfg, femu_arena_t
   if (!cfg->profile.firestore_enterprise) return "text indexes need firestore.edition = enterprise";
   const char *path = cfg->firestore_text_index_file;
   struct stat st;
-  if (stat(path, &st) == 0) {
-    if (!S_ISREG(st.st_mode)) return "not a regular file";
-    FILE *file = fopen(path, "rb");
-    if (file) {
-      const size_t limit = 1048576U;
-      size_t cap = st.st_size >= 0 && (uint64_t)st.st_size < limit ? (size_t)st.st_size + 1 : limit + 1;
-      uint8_t *buf = femu_arena_alloc(arena, cap);
-      size_t n = buf ? fread(buf, 1, cap, file) : 0;
-      bool failed = ferror(file);
-      fclose(file);
-      if (!buf) return "out of memory";
-      if (failed || n == cap) return "cannot read complete text index file within 1 MiB";
-      return femu_config_text_indexes(femu_slice_from_bytes(buf, n), arena, out);
-    }
+  FILE *file = femu_open_regular(path, &st);
+  if (file) {
+    const size_t limit = 1048576U;
+    size_t cap = st.st_size >= 0 && (uint64_t)st.st_size < limit ? (size_t)st.st_size + 1 : limit + 1;
+    uint8_t *buf = femu_arena_alloc(arena, cap);
+    size_t n = buf ? femu_read_regular(buf, cap, file) : 0;
+    bool failed = ferror(file);
+    fclose(file);
+    if (!buf) return "out of memory";
+    if (failed) return "cannot read complete text index file";
+    if (n > limit) return "text index file exceeds 1 MiB";
+    if (n == cap) return "text index file grew while being read";
+    return femu_config_text_indexes(femu_slice_from_bytes(buf, n), arena, out);
   }
+  if (errno == EINVAL) return "not a regular file";
   int error = errno;
   snprintf(detail, capacity, "%s (os error %d)", strerror(error), error);
   return detail;
@@ -1057,7 +1129,7 @@ static bool read_schema_number(cfg_ctx_t *c, const femu_json_val_t *v, const cha
 static bool read_port(cfg_ctx_t *c, const femu_json_val_t *d, const char *name, bool *has, uint16_t *port) {
   const femu_json_val_t *v = member(d, name);
   if (v == NULL) return true;
-  uint64_t number;
+  uint64_t number = 0U;
   if (!read_schema_number(c, v, "daemon", name, 0U, UINT16_MAX, &number)) return false;
   *has = true;
   *port = (uint16_t)number;
@@ -3077,8 +3149,8 @@ static bool read_eventarc(cfg_ctx_t *c, const femu_json_val_t *root, femu_arena_
     for (size_t j = 0; j < 32U; ++j) {
       uint8_t hi = digest.ptr[j * 2U];
       uint8_t lo = digest.ptr[j * 2U + 1U];
-      uint8_t hv = (uint8_t)(hi >= 'a' ? (hi - 'a' + 10U) : (hi - '0'));
-      uint8_t lv = (uint8_t)(lo >= 'a' ? (lo - 'a' + 10U) : (lo - '0'));
+      uint8_t hv = (uint8_t)(hi >= 'a' ? (hi - 'a' + 10) : (hi - '0'));
+      uint8_t lv = (uint8_t)(lo >= 'a' ? (lo - 'a' + 10) : (lo - '0'));
       creds[i].digest[j] = (uint8_t)((hv << 4) | lv);
     }
     creds[i].has_cloud_platform = false;
@@ -3525,14 +3597,15 @@ static bool config_load_document(const char *path, cfg_ctx_t *c, femu_arena_t *i
     memset(c->cfg, 0, sizeof(*c->cfg));
     femu_profile_init(&c->cfg->profile);
   }
-  FILE *fp = fopen(path, "rb");
+  struct stat info;
+  FILE *fp = femu_open_regular(path, &info);
   if (fp == NULL) return cfg_fail(c, "cannot read: %s", strerror(errno));
   char *buf = (char *)malloc((size_t)FEMU_CONFIG_MAX_BYTES + 1U);
   if (buf == NULL) {
     fclose(fp);
     return cfg_fail(c, "out of memory");
   }
-  size_t n = fread(buf, 1U, (size_t)FEMU_CONFIG_MAX_BYTES + 1U, fp);
+  size_t n = femu_read_regular(buf, (size_t)FEMU_CONFIG_MAX_BYTES + 1U, fp);
   bool read_failed = ferror(fp) != 0;
   fclose(fp);
   bool ok = read_failed ? cfg_fail(c, "cannot read: I/O error")
@@ -3574,7 +3647,7 @@ static bool inspect_cli(const char *path, femu_config_t *out, femu_config_note_f
     char *label = femu_config_display_path(path);
     const char *message = detail.failed ? "out of memory" : (detail.ptr != NULL ? detail.ptr : err);
     const char *separator = message == err && err[0] == ':' ? "" : ": ";
-    fprintf(stderr, "error: %s%s%s%s\n", label == NULL ? "" : label, separator, message, hint);
+    femu_diagnostic_line("error: %s%s%s%s", label == NULL ? "" : label, separator, message, hint);
     free(label);
   }
   femu_ps_buf_free(&detail);

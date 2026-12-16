@@ -112,16 +112,18 @@ verify_kernel "femu_stream_initial" "native/io/femu_product_port.c" \
 verify_kernel "femu_stream_keepalive" "native/io/femu_product_port.c" \
   femu_stream_keepalive_due femu_stream_keepalive_mark femu_stream_keepalive_admit
 
-verify_kernel "femu_remote_config" "native/services/femu_remote_config.h" femu_rc_slot
+verify_kernel "femu_remote_config" "native/services/femu_remote_config.h" femu_rc_slot femu_rc_hex_append
 
 verify_kernel "femu_http_drain" "native/io/femu_server.c" \
   femu_http_drain_take femu_defer_control_request
 
-verify_kernel "femu_wc_listen_policy" "native/services/femu_fs_webchannel.c" femu_wc_backchannel_cursor
+verify_kernel "femu_wc_listen_policy" "native/services/femu_fs_webchannel.c" femu_wc_backchannel_cursor femu_wc_continue
 verify_kernel "femu_cel_diagnostic" "native/cel/femu_cel.h" femu_cel_primary_is_semicolon femu_cel_function_start
 verify_kernel "femu_fs_rest_json_syntax" "native/services/femu_fs_rest_json_syntax.h" \
   femu_fs_json_bare_letter femu_fs_json_digit femu_fs_json_frontend_ws femu_fs_json_missing_first_colon femu_fs_json_caret_start femu_fs_json_caret_end femu_fs_json_invalid_utf8_prefix
-verify_kernel "femu_fs_rest_transaction" "native/services/femu_services.c" femu_fs_rest_selectors_conflict
+verify_kernel "femu_fs_rest_transaction" "native/services/femu_services.c" femu_fs_rest_selectors_conflict femu_fs_rest_cancel_owned
+verify_kernel "femu_rtdb_root" "native/rtdb/femu_rtdb_root.h" femu_rtdb_root_key_fits
+verify_kernel "femu_cli_reload" "tools/femu_cli_reload.h" femu_reload_delay femu_reload_warn femu_reload_stable
 verify_kernel "femu_wc_document_resume_policy" "native/services/femu_services.c" femu_wc_resume_action
 verify_kernel "femu_wc_resume" "native/services/femu_fs_webchannel_server.c" \
   femu_wc_resume_next_slot
@@ -164,6 +166,7 @@ verify_kernel "femu_wire" "native/wire/femu_wire.c" \
   femu_wire_has_strict_ctl femu_wire_has_header_ctl femu_wire_is_h2_preface24 femu_h2_write_frame_header femu_grpc_write_frame_header
 
 verify_kernel "femu_storage_http_budget" "native/io/femu_server.c" femu_storage_http_budget_target
+verify_kernel "femu_http1_unsupported" "native/wire/femu_wire.c" femu_http1_unsupported_coding
 verify_kernel "femu_storage_chunk_progress" "native/wire/femu_wire.c" femu_http1_chunked_payload_progress
 
 verify_kernel "femu_wire_unary_metadata" "native/wire/femu_wire.c" \
@@ -193,10 +196,11 @@ verify_kernel "femu_fs_json_container" "native/services/femu_fs_json_container.h
 verify_kernel "femu_fs_reference_diagnostic" "native/services/femu_fs_reference_diagnostic.h" femu_fs_reference_error_kind
 verify_kernel "femu_fs_sum" "native/services/femu_fs_sum_pal.h" femu_fs_sum_add femu_fs_sum_fits_i64
 verify_kernel "femu_storage_glob_cursor" "native/services/femu_storage_glob_cursor.h" femu_storage_glob_cursor
+verify_kernel "femu_storage_mpu" "native/services/femu_storage_mpu_pal.h" femu_mpu_number femu_mpu_follows
 verify_kernel "femu_storage_marker" "native/services/femu_storage_marker_pal.h" femu_storage_marker_resume femu_storage_marker_span femu_storage_marker_slot
 verify_kernel "femu_fs_create_bytes" "native/services/femu_fs_create_bytes.h" femu_fs_create_bytes_step
 verify_kernel "femu_fs_create_collection" "native/services/femu_fs_create_collection_path.h" femu_fs_create_collection_slash_eligible
-verify_kernel "femu_pipeline" "native/services/femu_pipeline_pal.c" femu_pipeline_boundary femu_pipeline_last_segment femu_pipeline_batch_cut femu_pipeline_sat_add femu_pipeline_plain_name femu_pipeline_rows_fit
+verify_kernel "femu_pipeline" "native/services/femu_pipeline_pal.c" femu_pipeline_boundary femu_pipeline_last_segment femu_pipeline_batch_cut femu_pipeline_sat_add femu_pipeline_plain_name femu_pipeline_rows_fit femu_pipeline_week_offset
 
 # 12. femu_tx_pal.h + femu_storage_pal.h + femu_services.c (12 kernels)
 verify_kernel "femu_services" "native/services/femu_services.c" \
@@ -206,6 +210,7 @@ verify_kernel "femu_services" "native/services/femu_services.c" \
 
 verify_kernel "femu_auth_phone_digits" "native/services/femu_services.c" femu_auth_phone_digits
 
+verify_kernel "femu_storage_hex" "native/services/femu_storage_xml.c" femu_storage_hex_matches
 verify_kernel "femu_storage_targets" "native/services/femu_services.c" femu_storage_target_midpoint femu_storage_bucket_char
 verify_kernel "femu_storage_spill_bounds" "native/services/femu_services.c" \
   femu_storage_spill_range_ok femu_storage_spill_budget_admits
@@ -263,7 +268,7 @@ verify_kernel "femu_ps_dead_letter" "native/pubsub/femu_ps_dead_letter.c" \
 
 # 15. Realtime Database: femu_rtdb_key, femu_rtdb_path (+ femu_rtdb_limits.h), femu_rtdb_push_id (10 kernels)
 INC="$INC -Inative/rtdb"
-verify_kernel "femu_rtdb_regex_optional" "native/rtdb/femu_rtdb_rules_regex.c" femu_rtdb_rules_regex_optional_subsets femu_rtdb_rules_regex_finite_subsets femu_rtdb_rules_regex_run_target femu_rtdb_rules_regex_run_aligned femu_rtdb_rules_regex_tail_source
+verify_kernel "femu_rtdb_regex_optional" "native/rtdb/femu_rtdb_rules_regex.c" femu_rtdb_rules_regex_optional_subsets femu_rtdb_rules_regex_finite_subsets femu_rtdb_rules_regex_run_target femu_rtdb_rules_regex_run_aligned femu_rtdb_rules_regex_tail_source femu_rtdb_regex_contains
 verify_kernel "femu_rtdb_key" "native/rtdb/femu_rtdb_key.c" \
   femu_rtdb_key_byte_forbidden femu_rtdb_key_find_forbidden femu_rtdb_key_int_value femu_rtdb_int_key_cmp femu_rtdb_utf16_rank
 verify_kernel "femu_rtdb_path" "native/rtdb/femu_rtdb_path.c" \
@@ -364,6 +369,7 @@ verify_kernel "femu_auth_domain" "native/io/femu_auth_domain.h" femu_auth_domain
 verify_kernel "femu_auth_password_policy" "native/io/femu_auth_password_policy.h" femu_auth_password_min_len_ok femu_auth_password_max_len_ok
 verify_kernel "femu_storage_event" "native/services/femu_storage_event.h" femu_storage_event_previous femu_storage_event_default_disposition femu_storage_event_text femu_storage_public_firebase
 verify_kernel "femu_json_attributes" "native/json/femu_json_attributes.h" femu_attributes_fixed_fraction femu_attributes_tie_candidate
+verify_kernel "femu_auth_custom_attributes" "native/services/femu_auth_custom_attributes.h" femu_auth_attributes_column femu_auth_space_width
 verify_kernel "femu_auth_stored_json" "native/services/femu_auth_stored_json.h" femu_auth_stored_depth
 verify_kernel "femu_fs_partition_policy" "native/services/femu_fs_partition_policy.h" femu_fs_partition_precheck
 verify_kernel "femu_partition_grpc" "native/services/femu_partition_grpc.h" femu_partition_grpc_scope femu_partition_grpc_order femu_partition_unary_key
@@ -415,5 +421,6 @@ verify_kernel "femu_host_guard" "native/io/femu_host_guard.h" femu_host_port_ok 
 verify_kernel "femu_fs_managed_export" "native/services/femu_fs_managed_export.h" femu_leveldb_mask_crc femu_fs_managed_collection_limit_ok femu_fs_managed_parse_gcs femu_fs_managed_output_name_local
 
 verify_kernel "femu_grpc_diag" "native/wire/femu_grpc_diag.c" femu_grpc_end_class femu_grpc_tonic_escape femu_grpc_encoding_valid
+verify_kernel "femu_pb_binary" "native/codec/femu_pb_binary.c" femu_pb_scalar
 # femu-registry-end
 femu_finish "All ${KERNEL_TOTAL} C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)"

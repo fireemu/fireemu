@@ -32,6 +32,17 @@ static void test_cli_exec(void) {
     assert((femu_config_text_indexes(femu_slice_from_cstr(json), &scratch, &entries) == NULL) == (count == 25));
     femu_arena_destroy(&scratch);
   }
+  {
+    /* An empty index file is a JSON error, not an allocation failure or a zero-byte copy. */
+    femu_arena_t scratch;
+    assert(femu_arena_init(&scratch, 4096));
+    femu_json_val_t out;
+    char diagnostic[128] = {0};
+    const char *why = femu_config_file_text_indexes(femu_slice_from_bytes(NULL, 0), femu_slice_from_cstr("demo"), "(default)",
+                                                    false, &scratch, &out, diagnostic);
+    assert(why && strcmp(why, "the file does not parse as JSON") == 0);
+    femu_arena_destroy(&scratch);
+  }
   bool quiet;
   assert(femu_cli_verbosity("quiet", &quiet) && quiet);
   assert(femu_cli_verbosity("SILENT", &quiet) && quiet);

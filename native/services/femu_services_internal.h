@@ -51,10 +51,15 @@ static inline bool femu_sbuf_put(femu_sbuf_t *b, const void *src, size_t n) {
     return false;
   }
   size_t need = b->len + n;
+  /* No single allocation can support pointer differences beyond PTRDIFF_MAX. */
+  if (need > PTRDIFF_MAX) {
+    b->oom = true;
+    return false;
+  }
   if (need > b->cap) {
     size_t ncap = b->cap == 0U ? 256U : b->cap;
     while (ncap < need) {
-      if (ncap > SIZE_MAX / 2U) {
+      if (ncap > PTRDIFF_MAX / 2U) {
         ncap = need;
         break;
       }

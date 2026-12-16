@@ -1,0 +1,61 @@
+{
+  "reason": "4e31c2c7f compares hexadecimal body hashes case-insensitively. The native XML listener requires lowercase.",
+  "differences": {
+    "text/upper/port/mixed": [
+      [
+        200,
+        null,
+        null,
+        200
+      ],
+      [
+        403,
+        "SignatureDoesNotMatch",
+        "Access denied.",
+        404
+      ]
+    ],
+    "empty/upper/bare/lower": [
+      [
+        200,
+        null,
+        null,
+        200
+      ],
+      [
+        403,
+        "SignatureDoesNotMatch",
+        "Access denied.",
+        404
+      ]
+    ],
+    "binary/upper/bare/lower": [
+      [
+        200,
+        null,
+        null,
+        200
+      ],
+      [
+        403,
+        "SignatureDoesNotMatch",
+        "Access denied.",
+        404
+      ]
+    ]
+  },
+  "canonical_reason": "On a portless retry followed by a payload failure, 4e31c2c7f reports the initial Host with port. Native reports the verified Host.",
+  "port_retries": [
+    "binary/invalid/bare/lower",
+    "binary/part/bare/mixed",
+    "binary/wrong/bare/mixed",
+    "empty/blank/bare/mixed",
+    "empty/invalid/bare/lower",
+    "empty/streaming/bare/mixed",
+    "empty/wrong/bare/lower",
+    "text/blank/bare/lower",
+    "text/long/bare/mixed",
+    "text/short/bare/mixed",
+    "text/streaming/bare/mixed"
+  ]
+}

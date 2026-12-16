@@ -1231,11 +1231,13 @@ static void s2_sign(s2_url_t *u, const femu_rsa2048_key_t *key, const char *emai
                  "&X-Goog-SignedHeaders=%s",
                  enc_cred, date, expires, enc_names);
   char canonical[2048];
+  const char *payload = "UNSIGNED-PAYLOAD";
   size_t cat = (size_t)snprintf(canonical, sizeof(canonical), "%s\n%s\n%s\n", method, u->path, query);
   for (size_t i = 0U; i < header_count; i++) {
+    if (!strcmp(headers[i].name, "x-goog-content-sha256")) payload = headers[i].value;
     cat += (size_t)snprintf(canonical + cat, sizeof(canonical) - cat, "%s:%s\n", headers[i].name, headers[i].value);
   }
-  (void)snprintf(canonical + cat, sizeof(canonical) - cat, "\n%s\nUNSIGNED-PAYLOAD", names);
+  (void)snprintf(canonical + cat, sizeof(canonical) - cat, "\n%s\n%s", names, payload);
   uint8_t digest[FEMU_SHA256_DIGEST_BYTES];
   femu_sha256(femu_slice_from_cstr(canonical), digest);
   char to_sign[512];
@@ -1283,7 +1285,7 @@ static uint16_t s2_put(s2_env_t *s, const char *target, const s2_hdr_t *headers,
 static bool s2_exists(s2_env_t *s, const char *encoded_object) {
   s2_answer_t saved = g_s2;
   char target[512];
-  (void)snprintf(target, sizeof(target), "/%s/%s", SS_BUCKET, encoded_object);
+  CHECK((size_t)snprintf(target, sizeof(target), "/%s/%s", SS_BUCKET, encoded_object) < sizeof(target));
   uint16_t status = s2_send(s, "GET", target, NULL, 0U);
   g_s2 = saved;
   return status == 200U;
@@ -1323,6 +1325,24 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_signed_url_accepts(void) {
   s2_signed_put(&u, "signed put/a # image (1).png");
   CHECK(s2_put(&s, u.target, k_s2_sent, 3U, "png!") == 200U);
   CHECK(s2_exists(&s, "signed%20put%2Fa%20%23%20image%20%281%29.png"));
+  const char *hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+  char canonical[67];
+  (void)snprintf(canonical, sizeof(canonical), "x\n%s", hash);
+  for (size_t i = 2U; i < sizeof(canonical) - 1U; i++) {
+    canonical[i] ^= 1;
+    CHECK(!femu_storage_v4_body_matches(femu_slice_from_cstr(canonical), femu_slice_from_cstr("hello")));
+    canonical[i] ^= 1;
+  }
+  const s2_hdr_t signed_hash[] = {{"host", S2_HOST}, {"x-goog-content-sha256", hash}};
+  const s2_hdr_t sent_hash[] = {{"authorization", NULL}, {"x-goog-content-sha256", hash}};
+  s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", "up/hash", S2_DATE, "3600", signed_hash, 2U);
+  CHECK(s2_put(&s, u.target, sent_hash, 2U, "other") == 403U);
+  CHECK(s2_body_has("<Code>SignatureDoesNotMatch</Code><Message>Access denied.</Message>"));
+  CHECK(!s2_exists(&s, "up/hash"));
+  CHECK(s2_put(&s, u.target, sent_hash, 2U, "hello") == 200U);
+  CHECK(s2_put(&s, u.target, sent_hash, 2U, "other") == 403U);
+  CHECK(s2_send(&s, "GET", "/" SS_BUCKET "/up/hash", NULL, 0U) == 200U);
+  CHECK(s2_body_is("hello"));
   s2_close(&s);
 }
 

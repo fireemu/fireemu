@@ -1,0 +1,14 @@
+Mode	Count	Profile
+info	1	emulator
+info	2	emulator
+info	0	emulator
+info	1	strict
+debug	2	strict
+debug	1	emulator
+quiet	2	strict
+quiet	0	emulator
+debug	0	strict
+silent	1	emulator
+quiet	1	strict
+silent	0	strict
+silent	2	emulator

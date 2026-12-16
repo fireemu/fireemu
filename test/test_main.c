@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
@@ -19,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "femu_process_group.h"
 #include "../native/toml/femu_toml.h"
 #include "../tools/femu_cli_doctor.h"
 #include "../tools/femu_cli_loopback.h"
@@ -44,6 +48,7 @@
 #include "femu_server.h"
 #include "femu_control_sessions.h"
 #include "femu_storage_form.h"
+#include "femu_storage_xml.h"
 #include "femu_services.h"
 #include "femu_eventarc_channels.h"
 #include "femu_services_internal.h"
@@ -4708,6 +4713,177 @@ static femu_cel_err_t cel_compile_call_chain(int fn_count, int root, femu_cel_ru
 #define CEL_F FEMU_CEL_DECISION_DENY
 #define CEL_E FEMU_CEL_DECISION_SOFT_ERROR
 
+static FEMU_TEST_NOINLINE void test_re2_large_miss(void) {
+  static uint8_t input[700000];
+  memset(input, 'a', sizeof(input));
+  femu_re2_prog_t prog;
+  femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U] = {0};
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a.*b|z{900}"), &prog) == FEMU_RE2_OK);
+  clock_t start = clock();
+  CHECK(!femu_re2_find(&prog, femu_slice_from_bytes(input, sizeof(input)), groups));
+  CHECK(clock() - start < 2 * CLOCKS_PER_SEC);
+  femu_re2_destroy(&prog);
+}
+
+static FEMU_TEST_NOINLINE void test_regex_oom(void) {
+  extern _Thread_local bool femu_test_fail_scratch_alloc, femu_test_fail_compile_alloc;
+  extern femu_svc_err_t femu_test_pipeline_match(femu_arena_t *, femu_value_t *);
+  extern int femu_test_hosting_match(bool);
+  femu_arena_t arena;
+  femu_value_t result;
+  CHECK(femu_arena_init(&arena, 65536U));
+  femu_test_fail_scratch_alloc = true;
+  femu_svc_err_t rc = femu_test_pipeline_match(&arena, &result);
+  int glob = femu_test_hosting_match(false), regex = femu_test_hosting_match(true);
+  femu_test_fail_scratch_alloc = false;
+  femu_test_fail_compile_alloc = true;
+  femu_cel_ruleset_t *rs = NULL;
+  femu_cel_err_t literal = femu_cel_compile(femu_slice_from_cstr(
+      "service cloud.firestore { match /x { allow get: if 'x'.matches('x'); } }"), &rs, NULL, NULL);
+  /* The `|| true` forms would turn a soft error into an allow: an OOM must stay a hard error. */
+  const char *expressions[] = {"'x'.matches(id)", "'x'.split(id).size() == 2", "'x'.replace(id, 'y') == 'y'",
+                               "'x'.matches(id) || true", "'x'.split(id).size() == 2 || true",
+                               "'x'.replace(id, 'y') == 'y' || true"};
+  enum { EXPRESSIONS = sizeof(expressions) / sizeof(expressions[0]) };
+  femu_cel_decision_t decisions[2][EXPRESSIONS];
+  for (size_t i = 0; i < EXPRESSIONS; ++i)
+    decisions[0][i] = cel_probe_decision(&arena, expressions[i], FEMU_CEL_METHOD_GET);
+  femu_test_fail_compile_alloc = false;
+  femu_test_fail_scratch_alloc = true;
+  for (size_t i = 0; i < EXPRESSIONS; ++i)
+    decisions[1][i] = cel_probe_decision(&arena, expressions[i], FEMU_CEL_METHOD_GET);
+  femu_test_fail_scratch_alloc = false;
+  CHECK(rc == FEMU_SVC_ERR_OOM);
+  CHECK(glob == -1 && regex == -1);
+  CHECK(literal == FEMU_CEL_ERR_OOM);
+  for (size_t i = 0; i < EXPRESSIONS; ++i) {
+    CHECK(decisions[0][i] == FEMU_CEL_DECISION_HARD_ERROR);
+    CHECK(decisions[1][i] == FEMU_CEL_DECISION_HARD_ERROR);
+  }
+  CHECK(femu_test_hosting_match(false) == 1 && femu_test_hosting_match(true) == 1);
+  CHECK(femu_test_pipeline_match(&arena, &result) == FEMU_SVC_OK && result.kind == FEMU_VAL_BOOL && result.u.bool_val);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_pipeline_dense_regex(void) {
+  extern femu_svc_err_t femu_test_pipeline_find_all(femu_arena_t *, femu_slice_t, femu_value_t *);
+  static uint8_t input[100000];
+  memset(input, 'a', sizeof(input));
+  femu_arena_t arena;
+  femu_value_t result;
+  CHECK(femu_arena_init(&arena, 4096U));
+  extern femu_svc_err_t femu_test_pipeline_contains(femu_arena_t *, femu_value_t *);
+  extern _Thread_local bool femu_test_fail_iter_alloc;
+  femu_test_fail_iter_alloc = true;
+  femu_svc_err_t err = femu_test_pipeline_contains(&arena, &result);
+  femu_test_fail_iter_alloc = false;
+  CHECK(err == FEMU_SVC_ERR_OOM);
+  extern _Thread_local bool femu_test_fail_compile_alloc;
+  femu_test_fail_compile_alloc = true;
+  err = femu_test_pipeline_contains(&arena, &result);
+  femu_test_fail_compile_alloc = false;
+  CHECK(err == FEMU_SVC_ERR_OOM);
+  CHECK(femu_test_pipeline_contains(&arena, &result) == FEMU_SVC_OK);
+  CHECK(result.kind == FEMU_VAL_BOOL && result.u.bool_val);
+  clock_t start = clock();
+  CHECK(femu_test_pipeline_find_all(&arena, femu_slice_from_bytes(input, sizeof(input)), &result) == FEMU_SVC_OK);
+  CHECK(clock() - start < 2 * CLOCKS_PER_SEC);
+  CHECK(result.kind == FEMU_VAL_ARRAY && result.u.array_val.count == sizeof(input));
+  for (size_t i = 0; i < sizeof(input); ++i) {
+    const femu_value_t *v = &result.u.array_val.items[i];
+    CHECK(v->kind == FEMU_VAL_STRING && v->u.slice_val.len == 1U && v->u.slice_val.ptr[0] == 'a');
+  }
+  femu_arena_destroy(&arena);
+}
+
+static void check_re2_iteration(void) {
+  femu_re2_prog_t prog;
+  femu_re2_iter_t *it;
+  femu_slice_t g[FEMU_RE2_MAX_GROUPS + 1U] = {0};
+  bool found;
+  femu_slice_t text = femu_slice_from_cstr("éaaé");
+  CHECK(femu_re2_compile(femu_slice_from_cstr("(^é)|(a+)|"), &prog) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_init(&prog, text, 1, &it) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found);
+  CHECK(g[0].ptr == text.ptr + 2 && g[1].ptr == NULL && g[2].len == 2);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found);
+  CHECK(g[0].ptr == text.ptr + 6 && !g[0].len && !g[2].ptr);
+  for (int i = 0; i < 2; ++i) CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && !found);
+  femu_re2_iter_destroy(it);
+  femu_re2_destroy(&prog);
+
+  text = femu_slice_from_cstr("aé");
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a|$"), &prog) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_init(&prog, text, 0, &it) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found && g[0].len == 1);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found);
+  CHECK(g[0].ptr == text.ptr + text.len && !g[0].len);
+  femu_re2_iter_destroy(it);
+  femu_re2_destroy(&prog);
+
+  char run[513];
+  memset(run, 'a', 512);
+  run[512] = 0;
+  text = femu_slice_from_cstr(run);
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a.*b|(aa+?$)|a"), &prog) == FEMU_RE2_OK);
+  CHECK(femu_re2_find_from(&prog, text, 7, g) && g[1].len == 505);
+  femu_re2_destroy(&prog);
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a.*b|(a{3}$)|a"), &prog) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_init(&prog, text, 0, &it) == FEMU_RE2_OK);
+  for (size_t i = 0; i < 509; ++i) {
+    CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found);
+    CHECK(g[0].ptr == text.ptr + i && g[0].len == 1 && !g[1].ptr);
+  }
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found && g[1].len == 3);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && !found);
+  femu_re2_iter_destroy(it);
+  femu_re2_destroy(&prog);
+  /* An empty match in an empty text without storage is still a match, distinct from an unset group. */
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a*"), &prog) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_init(&prog, (femu_slice_t){0}, 0, &it) == FEMU_RE2_OK);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && found && g[0].ptr && g[0].len == 0);
+  CHECK(femu_re2_iter_next(it, g, &found) == FEMU_RE2_OK && !found);
+  femu_re2_iter_destroy(it);
+  femu_re2_destroy(&prog);
+}
+
+static FEMU_TEST_NOINLINE void test_re2_linear_search(void) {
+  check_re2_iteration();
+  char input[10001];
+  memset(input, 'a', sizeof(input) - 1U);
+  input[10000] = 0;
+  femu_slice_t text = femu_slice_from_cstr(input);
+  const char *patterns[] = {"(?:.*a){25}b", "a.*b|a"};
+  for (size_t k = 0; k < 2; ++k) {
+    femu_arena_t arena;
+    femu_re2_prog_t prog;
+    femu_slice_t result, *parts;
+    size_t count;
+    CHECK(femu_arena_init(&arena, 4096U));
+    CHECK(femu_re2_compile(femu_slice_from_cstr(patterns[k]), &prog) == FEMU_RE2_OK);
+    clock_t start = clock();
+    CHECK(femu_re2_replace_all(&prog, text, femu_slice_from_cstr("x"), &arena, &result) == FEMU_RE2_OK);
+    CHECK(clock() - start < CLOCKS_PER_SEC);
+    CHECK(result.len == text.len);
+    for (size_t i = 0; i < result.len; ++i) CHECK(result.ptr[i] == (k ? 'x' : 'a'));
+    start = clock();
+    CHECK(femu_re2_split(&prog, text, &arena, &parts, &count) == FEMU_RE2_OK);
+    CHECK(clock() - start < CLOCKS_PER_SEC);
+    CHECK(count == 1U);
+    if (k) CHECK(parts[0].len == 0U);
+    if (!k) CHECK(parts[0].len == text.len && memcmp(parts[0].ptr, input, text.len) == 0);
+    input[9999] = 'b';
+    femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U] = {0};
+    CHECK(femu_re2_find(&prog, text, groups));
+    CHECK(groups[0].ptr == text.ptr && groups[0].len == text.len);
+    CHECK(femu_re2_replace_all(&prog, text, femu_slice_from_cstr("x"), &arena, &result) == FEMU_RE2_OK);
+    CHECK(result.len == 1U && result.ptr[0] == 'x');
+    input[9999] = 'a';
+    femu_re2_destroy(&prog);
+    femu_arena_destroy(&arena);
+  }
+}
+
 /* Unicode classes and case folding as the reference's Rules engine reads them (Rust's char properties and
  * to_lowercase / to_uppercase, generated/femu_re2_unicode.h). Expected values from tools/conformance-oracle `regex`;
  * test/conformance/compare_re2.py compares 281 such patterns on every code point. */
@@ -5138,6 +5314,17 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
    * (`rules-programs.json`, `recursion-depth-chain` and `recursion-depth-chain-21-calls`). */
   {
     femu_cel_ruleset_t *rs = NULL;
+    char source[4096] = "service cloud.firestore { match /databases/{db}/documents { ";
+    for (int i = 0; i < 22; ++i) {
+      size_t used = strlen(source);
+      int written = snprintf(source + used, sizeof source - used,
+                             "function veryLongFunctionIdentifier%d() { return veryLongFunctionIdentifier%d(); } ", i, i+1);
+      CHECK(written > 0 && (size_t)written < sizeof source - used);
+    }
+    strcat(source, "function veryLongFunctionIdentifier22() { return true; } match /probe/{id} { allow get: if veryLongFunctionIdentifier0(); } } }");
+    femu_cel_report_t report;
+    CHECK(femu_cel_compile_report(femu_slice_from_cstr(source), false, &rs, &report) == FEMU_CEL_ERR_CALL_DEPTH);
+    CHECK(report.complete && strstr(report.message, "Maximum allowed call depth of 20") != NULL);
     CHECK(cel_compile_call_chain(22, 0, &rs) == FEMU_CEL_ERR_CALL_DEPTH);
     CHECK(cel_compile_call_chain(21, 0, &rs) == FEMU_CEL_OK);
     femu_slice_t segs[5] = {
@@ -5818,6 +6005,26 @@ static FEMU_TEST_NOINLINE void test_m4_mutation_boundary_edges(void) {
   CHECK(sp_cnt == 2U && femu_slice_eq(sp_parts[0], femu_slice_from_cstr("x")) &&
         femu_slice_eq(sp_parts[1], femu_slice_from_cstr("y")));
   femu_re2_destroy(&re_comma);
+
+  CHECK(femu_re2_compile(femu_slice_from_cstr("a{1,2}"), &re_cap) == FEMU_RE2_OK);
+  bool at_limit = false;
+  CHECK(femu_re2_is_full_match(&re_cap, femu_slice_from_cstr("aa"), &at_limit) == FEMU_RE2_OK && at_limit);
+  CHECK(femu_re2_is_full_match(&re_cap, femu_slice_from_cstr("aaa"), &at_limit) == FEMU_RE2_OK && !at_limit);
+  CHECK(femu_re2_replace_all(&re_cap, femu_slice_from_cstr("aaa"), femu_slice_from_cstr("<$0>"), &arena, &rep_out) == FEMU_RE2_OK);
+  CHECK(femu_slice_eq(rep_out, femu_slice_from_cstr("<aa><a>")));
+  femu_re2_destroy(&re_cap);
+
+  const char *nullable[] = {"(?:|a)*", "(?:a*?)+", "(?:a*?){2,}", "(?:a?\?)?"};
+  for (size_t i = 0; i < sizeof nullable / sizeof nullable[0]; ++i) {
+    CHECK(femu_re2_compile(femu_slice_from_cstr(nullable[i]), &re_empty) == FEMU_RE2_OK);
+    femu_slice_t aa = femu_slice_from_cstr("aa");
+    CHECK(femu_re2_replace_all(&re_empty, aa, femu_slice_from_cstr("X"), &arena, &rep_out) == FEMU_RE2_OK);
+    CHECK(femu_slice_eq(rep_out, femu_slice_from_cstr("XaXaX")));
+    CHECK(femu_re2_split(&re_empty, aa, &arena, &sp_parts, &sp_cnt) == FEMU_RE2_OK);
+    CHECK(sp_cnt == 3U && sp_parts[0].len == 0U && femu_slice_eq(sp_parts[1], femu_slice_from_cstr("a")) &&
+          femu_slice_eq(sp_parts[2], femu_slice_from_cstr("a")));
+    femu_re2_destroy(&re_empty);
+  }
 
   /* 2. `femu_cel` multi-block / multi-service `ALLOW` & `HARD_ERROR` short-circuiting,
    *    custom `expr_budget = 1`, `max_doc_reads = 1`, and custom `$(database)` path resolution */
@@ -8252,6 +8459,35 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
    *    `ReadOnly { readTime }` history lookup, & `270s` TTL expiry
    * ========================================================================= */
   static const char kBeginRw[] = "{\"options\":{\"readWrite\":{}}}";
+  /* The first response must cross the transaction delivery barrier before dispatching the second request. */
+  {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(fport);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(fd >= 0 && connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
+    n = snprintf(req, sizeof(req),
+                 "POST /v1/projects/demo-m5/databases/(default)/documents:beginTransaction HTTP/1.1\r\n"
+                 "Host: localhost\r\nContent-Length: %zu\r\n\r\n%s"
+                 "GET /v1/projects/demo-m5/databases/(default)/documents/missing/none HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                 sizeof(kBeginRw) - 1U, kBeginRw);
+    CHECK(n > 0 && (size_t)n < sizeof(req) && write(fd, req, (size_t)n) == n);
+    CHECK(shutdown(fd, SHUT_WR) == 0 && femu_set_nonblocking_cloexec(fd));
+    size_t got = 0;
+    bool eof = false;
+    for (int spin = 0; spin < 200 && !eof; ++spin) {
+      (void)femu_server_step(&srv, 1);
+      CHECK(got + 1 < sizeof(resp));
+      ssize_t count = read(fd, resp + got, sizeof(resp) - got - 1);
+      if (count > 0) got += (size_t)count;
+      else if (count == 0) eof = true;
+    }
+    close(fd);
+    resp[got] = 0;
+    const char *first = strstr((const char *)resp, "\"transaction\"");
+    CHECK(eof && first && strstr(first, "HTTP/1.1 404"));
+  }
   n = snprintf(req, sizeof(req),
                "POST /v1/projects/demo-m5/databases/(default)/documents:beginTransaction HTTP/1.1\r\n"
                "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
@@ -9081,12 +9317,12 @@ static FEMU_TEST_NOINLINE void test_m5_r2_review_regressions(void) {
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
 
   /* 3. Subcollection `Listen` (`rooms/r1/msgs`) surviving `st->data_buf` free + stale `resume_token` `RESET` (`4`)
-   *    AND malformed `StructuredQuery` wire-type (`wt=3` start-group) returning `grpc-status: 3` immediately! */
+   *    AND malformed `StructuredQuery` wire-type (`wt=3` start-group) returning `grpc-status: 13` immediately. */
   int lfd = m5_h2_open(&srv, fport);
   uint8_t l_rx[32768];
   size_t l_rx_len = 0U;
 
-  /* Malformed `RunQuery` on stream 1 (`StructuredQuery` containing wire-type 3 start-group `0x53`) -> `grpc-status: 3` */
+  /* Malformed `RunQuery` on stream 1 (`StructuredQuery` containing wire-type 3 start-group `0x53`) -> `grpc-status: 13` */
   m5_h2_open_grpc_stream(lfd, &srv, 1U, "/google.firestore.v1.Firestore/RunQuery", NULL);
   uint8_t bad_sq[4] = {0x53U}; /* field 10, wire-type 3 (unsupported start-group) */
   uint8_t bad_rq[96];
@@ -9095,7 +9331,7 @@ static FEMU_TEST_NOINLINE void test_m5_r2_review_regressions(void) {
   m5_h2_send_grpc_msg(lfd, &srv, 1U, bad_rq, brqn, true);
   m5_h2_stream_collect_t bcol;
   m5_h2_pump_collect(lfd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 0U, true, &bcol);
-  CHECK(bcol.got_end_stream && bcol.grpc_status == FEMU_GRPC_INVALID_ARGUMENT);
+  CHECK(bcol.got_end_stream && bcol.grpc_status == FEMU_GRPC_INTERNAL);
 
   /* Subcollection `Listen` on stream 3 (`parent = .../documents/rooms/r1`, `collection_id = "msgs"`) */
   m5_h2_open_grpc_stream(lfd, &srv, 3U, "/google.firestore.v1.Firestore/Listen", NULL);
@@ -15087,6 +15323,24 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     CHECK(strcmp(femu_fn_env_get(&env, "a_z.A/Z_09"), "low_ok") == 0);
     CHECK(strcmp(femu_fn_env_get(&env, "UNTERM"), "abc\\") == 0);
 
+    static const struct { const char *text; const char *expected; } examples[] = {
+        {"FOO=\xef\xbb\xbf", ""}, {"FOO=\xc2\x85", "\xc2\x85"}, {"FOO=\n#x", ""},
+        {"FOO='x' ", "x"}, {"FOO='x'y", "'x'y"}, {"FOO=\n'unclosed", NULL},
+        {"FOO=\n'hi'\n#", "hi"}, {"FOO=\n'hi'#", "hi"}, {"FOO= ", ""},
+        {"exportFOO='x'", "x"}, {"FOO", NULL}, {"FOO=\nnext", NULL},
+        {"FOO=\n\"x\\\"y\"", "x\"y"}, {"FOO=\n'abc\\'def'", "abc\\'def"},
+    };
+    for (size_t i = 0; i < sizeof(examples) / sizeof(examples[0]); i++) {
+      const char *text = examples[i].text;
+      bool accepted = femu_fn_dotenv_parse(text, strlen(text), true, false, &env, err, sizeof(err));
+      CHECK(accepted == (examples[i].expected != NULL));
+      if (accepted) CHECK(strcmp(femu_fn_env_get(&env, "FOO"), examples[i].expected) == 0);
+    }
+    static const char spaced[] = "export\nFOO\n=\n \t\n\"first\nsecond\" # tail\nBAR=\nNEXT=x";
+    CHECK(femu_fn_dotenv_parse(spaced, sizeof(spaced) - 1U, true, false, &env, err, sizeof(err)));
+    CHECK(strcmp(femu_fn_env_get(&env, "FOO"), "first\nsecond") == 0);
+    CHECK(strcmp(femu_fn_env_get(&env, "BAR"), "") == 0);
+    CHECK(strcmp(femu_fn_env_get(&env, "NEXT"), "x") == 0);
     static const char kValidDotenv[] =
         "# comment line\r\n"
         "export _AZ_09=first # inline comment\r\n"
@@ -16012,13 +16266,22 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "\"executed\":1") != NULL);
 
-  static const char kAwait10s[] = "{\"timeoutSeconds\":10}";
+  static const char kIdlePoll[] = "{\"timeoutSeconds\":1}";
   n = snprintf(req, 16384U,
                "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-               sizeof(kAwait10s) - 1U, kAwait10s);
-  rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
-  CHECK(rlen > 0U && strstr((const char *)resp, "\"idle\":true") != NULL);
+               sizeof(kIdlePoll) - 1U, kIdlePoll);
+  struct timespec start_idle, now_idle;
+  CHECK(clock_gettime(CLOCK_MONOTONIC, &start_idle) == 0);
+  for (;;) {
+    rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
+    CHECK(rlen > 0U);
+    /* Settled answers 200 with `idle: true`; outstanding work past the 1s poll answers 504 DEADLINE_EXCEEDED. */
+    if (strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "\"idle\":true") != NULL) break;
+    CHECK(strstr((const char *)resp, "504 Gateway Timeout") != NULL &&
+          strstr((const char *)resp, "DEADLINE_EXCEEDED") != NULL);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &now_idle) == 0 && now_idle.tv_sec - start_idle.tv_sec < 60);
+  }
 
   n = snprintf(req, 16384U,
                "GET /v1/projects/demo-r1/databases/(default)/documents/sched_caught_up/1 HTTP/1.1\r\n"
@@ -25898,6 +26161,14 @@ static uint16_t st_rules_route(femu_services_t *svc, femu_arena_t *arena, const 
 static femu_slice_t tsf_s(const char *text) { return femu_slice_from_cstr(text); }
 
 /* The form upload's pure parts (reference `parse_form_data`, `check_post_policy`). */
+#include "femu_storage_mpu_pal.h"
+static FEMU_TEST_NOINLINE void test_storage_mpu_boundaries(void) {
+  CHECK(!femu_mpu_number(0) && femu_mpu_number(1) && femu_mpu_number(10000) && !femu_mpu_number(10001));
+  CHECK(femu_mpu_follows(0, 2, 0) && femu_mpu_follows(2, 5, 5242880));
+  CHECK(!femu_mpu_follows(2, 5, 5242879) && !femu_mpu_follows(2, 2, 5242880));
+  CHECK(!femu_mpu_follows(5, 2, UINT64_MAX));
+}
+
 static FEMU_TEST_NOINLINE void test_storage_form_parse_and_policy(void) {
   femu_arena_t arena_store;
   CHECK(femu_arena_init(&arena_store, 1U << 16));
@@ -26100,6 +26371,272 @@ static void sp_world_init(sp_world_t *w, femu_services_t *svc, femu_arena_t *are
   w->svc = svc;
   w->arena = arena;
   w->project = "demo-p1";
+}
+
+static FEMU_TEST_NOINLINE void test_storage_mpu_lifecycle(void) {
+  femu_arena_t arena;
+  femu_cow_btree_t fs_store;
+  femu_services_t svc;
+  sp_world_t w;
+  sp_world_init(&w, &svc, &arena, &fs_store);
+  const char *path = "/bucket1/a&b";
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  for (size_t i = 1; i <= 3; i++) {
+    femu_test_xml_escape_fail_at(i);
+    CHECK(sp_text(&w, "POST", path, "uploads", NULL, NULL, "") == 500U);
+    CHECK(svc.retained_upload_bytes == 0 && !svc.uploads[0].upload_id[0]);
+  }
+#endif
+  femu_http_header_t meta[] = {
+      {femu_slice_from_cstr("Content-Type"), femu_slice_from_cstr("text/plain")},
+      {femu_slice_from_cstr("x-goog-meta-source"), femu_slice_from_cstr("one")},
+      {femu_slice_from_cstr("Content-Language"), femu_slice_from_cstr("en")}};
+  char oversized[257];
+  memset(oversized, 'x', 256);
+  oversized[256] = 0;
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, oversized, "") == 400U);
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, "bad\rvalue", "") == 400U);
+  oversized[255] = 0;
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, oversized, "") == 200U);
+  size_t session_bytes = svc.retained_upload_bytes;
+  femu_storage_clear_uploads(&svc);
+  svc.retained_upload_bytes = FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES - session_bytes + 1;
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, oversized, "") == 503U);
+  svc.retained_upload_bytes--;
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, oversized, "") == 200U);
+  CHECK(svc.retained_upload_bytes == FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES);
+  femu_storage_clear_uploads(&svc);
+  svc.retained_upload_bytes = 0;
+  femu_http_header_t invalid_range = {femu_slice_from_cstr("Content-Range"), femu_slice_from_cstr("invalid")};
+  CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/bucket1/o", "uploadType=resumable&name=rs", NULL, NULL, "") == 200U);
+  char resume[128];
+  snprintf(resume, sizeof(resume), "upload_id=%s", svc.uploads[0].upload_id);
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/other/o", resume, &invalid_range, 1, (femu_slice_t){0}) == 400U);
+  femu_storage_clear_uploads(&svc);
+  femu_http_header_t empty_key = {femu_slice_from_cstr("x-goog-meta-"), femu_slice_from_cstr("invalid")};
+  CHECK(sp_call(&w, "POST", path, "uploads", &empty_key, 1, (femu_slice_t){0}) == 400U);
+  char *large = malloc(FEMU_MAX_STORAGE_META_JSON_BYTES);
+  CHECK(large != NULL);
+  memset(large, 'a', FEMU_MAX_STORAGE_META_JSON_BYTES);
+  femu_http_header_t huge = {femu_slice_from_cstr("Cache-Control"), femu_slice_from_bytes((uint8_t *)large, FEMU_MAX_STORAGE_META_JSON_BYTES)};
+  huge.value.len -= strlen("{\"metadata\":{},\"cacheControl\":\"\"}");
+  CHECK(sp_call(&w, "POST", path, "uploads", &huge, 1, (femu_slice_t){0}) == 200U);
+  femu_storage_clear_uploads(&svc);
+  huge.value.len++;
+  CHECK(sp_call(&w, "POST", path, "uploads", &huge, 1, (femu_slice_t){0}) == 400U);
+  CHECK(sp_body_has(&w, "<Code>MetadataTooLarge</Code>"));
+  huge.name = meta[1].name;
+  huge.value.len = 8192 - strlen("source");
+  CHECK(sp_call(&w, "POST", path, "uploads", &huge, 1, (femu_slice_t){0}) == 200U);
+  femu_storage_clear_uploads(&svc);
+  huge.value.len++;
+  CHECK(sp_call(&w, "POST", path, "uploads", &huge, 1, (femu_slice_t){0}) == 400U);
+  free(large);
+  CHECK(sp_body_has(&w, "<Code>MetadataTooLarge</Code>"));
+  femu_http_header_t signed_meta[] = {
+      {femu_slice_from_cstr("Cache-Control"), femu_slice_from_cstr("public")},
+      {femu_slice_from_cstr("Content-Disposition"), femu_slice_from_cstr("inline")},
+      {femu_slice_from_cstr("Content-Encoding"), femu_slice_from_cstr("identity")},
+      meta[2], meta[0], meta[1], {femu_slice_from_cstr("x-goog-meta-a"), femu_slice_from_cstr("last")}};
+  const char *signed_start = "uploads&X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=sa%40p.iam.gserviceaccount.com%2F20231114%2Fauto"
+                             "%2Fstorage%2Fgoog4_request&X-Goog-Date=20231114T224640Z&X-Goog-Expires=900&X-Goog-Signature=abcdef"
+                             "&X-Goog-SignedHeaders=cache-control%3Bcontent-disposition%3Bcontent-encoding%3Bcontent-language%3Bhost%3Bx-goog-meta-a%3Bx-goog-meta-source";
+  svc.profile.kind = FEMU_PROFILE_STRICT;
+  CHECK(sp_call(&w, "POST", path, signed_start, signed_meta, 6, (femu_slice_t){0}) == 400U);
+  CHECK(sp_body_has(&w, "MalformedSecurityHeader") && sp_body_has(&w, "x-goog-meta-a"));
+  CHECK(sp_call(&w, "POST", path, signed_start, signed_meta, 7, (femu_slice_t){0}) == 200U);
+  svc.profile.kind = FEMU_PROFILE_EMULATOR;
+  CHECK(sp_body_has(&w, "<Key>a&amp;b</Key>"));
+  char query[128], part[160], tag[64];
+  snprintf(query, sizeof(query), "uploadId=%s", svc.uploads[0].upload_id);
+  snprintf(part, sizeof(part), "upload_id=%s", svc.uploads[0].upload_id);
+  CHECK(sp_text(&w, "PUT", "/upload/storage/v1/b/bucket1/o", part, NULL, NULL, "abc") == 404U);
+  CHECK(sp_call(&w, "PUT", "/upload/storage/v1/b/bucket1/o", part, &invalid_range, 1, (femu_slice_t){0}) == 404U);
+  svc.uploads[0].ac_bound = true;
+  CHECK(sp_text(&w, "GET", path, query, NULL, NULL, NULL) == 403U);
+  CHECK(sp_body_has(&w, "<Code>AccessDenied</Code>"));
+  svc.uploads[0].ac_bound = false;
+  snprintf(part, sizeof(part), "%s&partNumber=0", query);
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "invalid") == 400U);
+  snprintf(part, sizeof(part), "%s&partNumber=10001", query);
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "invalid") == 400U);
+  snprintf(part, sizeof(part), "%s&partNumber=2", query);
+  svc.profile.storage_max_object_bytes = 3;
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "long") == 400U);
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "old") == 200U);
+  svc.retained_upload_spill_bytes = 1073741824ULL;
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "abc") == 503U);
+  CHECK(sp_body_has(&w, "<Code>SlowDown</Code>") && sp_header(&w, "retry-after", tag, sizeof(tag)));
+  svc.retained_upload_spill_bytes = 3;
+  femu_http_header_t sha = {femu_slice_from_cstr("x-goog-content-sha256"),
+      femu_slice_from_cstr("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad0")};
+  CHECK(sp_call(&w, "PUT", path, part, &sha, 1, femu_slice_from_cstr("abc")) == 400U);
+  sha.value.len--;
+  CHECK(sp_call(&w, "PUT", path, part, &sha, 1, femu_slice_from_cstr("abc")) == 200U);
+  CHECK(sp_header(&w, "etag", tag, sizeof(tag)) && !strcmp(tag, "\"900150983cd24fb0d6963f7d28e17f72\""));
+  femu_http_header_t hash = {femu_slice_from_cstr("x-goog-content-sha256"), femu_slice_from_cstr("wrong")};
+  CHECK(sp_call(&w, "PUT", path, part, &hash, 1, femu_slice_from_cstr("bad")) == 400U);
+  hash.name = femu_slice_from_cstr("content-md5");
+  CHECK(sp_call(&w, "PUT", path, part, &hash, 1, femu_slice_from_cstr("bad")) == 400U);
+  CHECK(sp_body_has(&w, "InvalidDigest"));
+  hash.value = femu_slice_from_cstr("kAFQmDzST7DWlj99KOF/cg==");
+  CHECK(sp_call(&w, "PUT", path, part, &hash, 1, femu_slice_from_cstr("bad")) == 400U);
+  CHECK(sp_body_has(&w, "BadDigest"));
+  svc.profile.storage_max_object_bytes = 6;
+  snprintf(part, sizeof(part), "%s&partNumber=10000", query);
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "unused") == 200U);
+  CHECK(svc.retained_upload_spill_bytes == 12);
+  snprintf(part, sizeof(part), "%s&part-number-marker=10001", query);
+  CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 400U);
+  CHECK((size_t)snprintf(part, sizeof(part), "%s&part-number-marker=10000&max-parts=1001", query) < sizeof(part));
+  CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<MaxParts>1000</MaxParts>") && !sp_body_has(&w, "<Part>"));
+  snprintf(part, sizeof(part), "%s&max-parts=1", query);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  /* One upload with empty markers, then one part with a continuation marker. */
+  for (size_t i = 1; i <= 9; i++) {
+    femu_test_xml_escape_fail_at(i);
+    CHECK(sp_text(&w, "GET", "/bucket1", "uploads", NULL, NULL, NULL) == 500U);
+  }
+  for (size_t i = 1; i <= 12; i++) {
+    femu_test_xml_escape_fail_at(i);
+    CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 500U);
+  }
+#endif
+  CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<NextPartNumberMarker>2</NextPartNumberMarker>") && !sp_body_has(&w, "<PartNumber>10000"));
+  snprintf(part, sizeof(part), "%s&part-number-marker=2", query);
+  CHECK(sp_text(&w, "GET", path, part, NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<PartNumber>10000</PartNumber>") && !sp_body_has(&w, "<PartNumber>2"));
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, "<CompleteMultipartUpload/>") == 400U);
+  CHECK(sp_body_has(&w, "MalformedXML"));
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, "<CompleteMultipartUpload><Part><PartNumber>") == 400U);
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL,
+                "<CompleteMultipartUpload><Part><PartNumber>2</PartNumber>"
+                "<ETag>&quot;900150983cd24fb0d6963f7d28e17f72&quot;</ETag></Part>"
+                "<Part><PartNumber>2</PartNumber><ETag>wrong</ETag></Part></CompleteMultipartUpload>") == 400U);
+  CHECK(sp_body_has(&w, "InvalidPartOrder"));
+  const char *manifest = "<CompleteMultipartUpload><Part><PartNumber>2</PartNumber>"
+                         "<ETag>&quot;900150983cd24fb0d6963f7d28e17f72&quot;</ETag></Part></CompleteMultipartUpload>";
+  svc.profile.storage_max_object_bytes = 2;
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 400U);
+  CHECK(sp_body_has(&w, "EntityTooLarge"));
+  svc.profile.storage_max_object_bytes = 3;
+  svc.profile.storage_max_stored_bytes = 2;
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 402U);
+  CHECK(sp_body_has(&w, "<Code>storageCapacityExceeded</Code>"));
+  svc.profile.storage_max_stored_bytes = 0;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  size_t retained_before_completion = svc.retained_upload_bytes;
+  for (size_t i = 1; i <= 4; i++) {
+    femu_test_xml_escape_fail_at(i);
+    CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 500U);
+    CHECK(svc.retained_upload_bytes == retained_before_completion && svc.retained_upload_spill_bytes == 12);
+    CHECK(sp_text(&w, "GET", path, "", NULL, NULL, NULL) == 404U);
+  }
+#endif
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 200U);
+  CHECK(sp_header(&w, "x-goog-hash", tag, sizeof(tag)) && !strcmp(tag, "crc32c=Nks/tw=="));
+  CHECK(svc.retained_upload_spill_bytes == 0 && svc.retained_upload_bytes == 0);
+  CHECK(sp_text(&w, "POST", path, query, NULL, NULL, manifest) == 404U);
+  CHECK(sp_text(&w, "GET", path, "", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("abc")));
+  CHECK(sp_header(&w, "x-goog-hash", tag, sizeof(tag)) && !strstr(tag, "md5="));
+  CHECK(sp_header(&w, "x-goog-meta-a", tag, sizeof(tag)) && !strcmp(tag, "last"));
+  CHECK(sp_header(&w, "x-goog-meta-source", tag, sizeof(tag)) && !strcmp(tag, "one"));
+  CHECK(sp_header(&w, "etag", tag, sizeof(tag)) && strlen(tag) == 36 && strstr(tag, "-1"));
+  CHECK(sp_text(&w, "GET", "/storage/v1/b/bucket1/o/a%26b", "", NULL, NULL, NULL) == 200U);
+  CHECK(!sp_body_has(&w, "md5Hash") && sp_body_has(&w, "\"contentLanguage\":\"en\""));
+  CHECK(sp_body_has(&w, "\"cacheControl\":\"public\"") && sp_body_has(&w, "\"a\":\"last\""));
+  svc.profile.storage_max_object_bytes = 6000000;
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, NULL, "") == 200U);
+  snprintf(query, sizeof(query), "uploadId=%s", svc.uploads[0].upload_id);
+  snprintf(part, sizeof(part), "%s&partNumber=2", query);
+  CHECK(sp_text(&w, "PUT", path, part, NULL, NULL, "a") == 200U);
+  snprintf(part, sizeof(part), "%s&partNumber=1", query);
+  size_t minimum = 5242880;
+  uint8_t *data = calloc(minimum, 1);
+  CHECK(data != NULL);
+  data[minimum - 1] = 42;
+  for (size_t size = minimum - 1; size <= minimum; size++) {
+    CHECK(sp_call(&w, "PUT", path, part, NULL, 0, femu_slice_from_bytes(data, size)) == 200U);
+    CHECK(sp_header(&w, "etag", tag, sizeof(tag)));
+    char first_page[160];
+    snprintf(first_page, sizeof(first_page), "%s&max-parts=1", query);
+    CHECK(sp_text(&w, "GET", path, first_page, NULL, NULL, NULL) == 200U);
+    CHECK(sp_body_has(&w, "<PartNumber>1</PartNumber>") && !sp_body_has(&w, "<PartNumber>2</PartNumber>"));
+    char xml[384];
+    for (unsigned next = 1; next <= 2; next++) {
+      snprintf(xml, sizeof(xml), "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>%s</ETag></Part>"
+               "<Part><PartNumber>%u</PartNumber><ETag>%s</ETag></Part></CompleteMultipartUpload>",
+               tag, next, next == 1 ? tag : "\"0cc175b9c0f1b6a831c399e269772661\"");
+      CHECK(sp_text(&w, "POST", path, query, NULL, NULL, xml) == (next == 2 && size == minimum ? 200U : 400U));
+      if (next == 1) CHECK(sp_body_has(&w, "<Code>InvalidPartOrder</Code>"));
+      else if (size < minimum) CHECK(sp_body_has(&w, "<Code>InvalidArgument</Code>"));
+    }
+  }
+  CHECK(sp_text(&w, "GET", path, "", NULL, NULL, NULL) == 200U);
+  CHECK(w.body.len == minimum + 1 && !memcmp(w.body.ptr, data, minimum) && w.body.ptr[minimum] == 'a');
+  free(data);
+  for (unsigned i = 0; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+    CHECK(sp_text(&w, "POST", i == 0 ? "/bucket1/a/b" : i == 2 ? "/bucket1/a/c" : "/bucket1/z", "uploads", NULL, NULL, "") == 200U);
+  }
+  CHECK(sp_text(&w, "POST", path, "uploads", NULL, NULL, "") == 503U);
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&max-uploads=3", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<Key>a/b</Key>") && sp_body_has(&w, "<Key>a/c</Key>") && sp_body_has(&w, "<Key>z</Key>"));
+  CHECK(sp_body_has(&w, "<NextKeyMarker>z</NextKeyMarker>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&max-uploads=1", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<NextKeyMarker>a/b</NextKeyMarker>") && !sp_body_has(&w, "<Key>z</Key>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=a&delimiter=/", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<CommonPrefixes><Prefix>a/</Prefix>") && !sp_body_has(&w, "<Upload>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&key-marker=a/b&max-uploads=1001", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<MaxUploads>1000</MaxUploads>") && !sp_body_has(&w, "<Key>a/b</Key>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=a&delimiter=/&max-uploads=1", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<IsTruncated>false</IsTruncated>") && !sp_body_has(&w, "<NextKeyMarker>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=zz", NULL, NULL, NULL) == 200U);
+  CHECK(!sp_body_has(&w, "<Upload>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&delimiter=/&max-uploads=1", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<NextKeyMarker>a/</NextKeyMarker>") && sp_body_has(&w, "<IsTruncated>true</IsTruncated>"));
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=z&max-uploads=30", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<IsTruncated>false</IsTruncated>"));
+  const char *ids[FEMU_MAX_STORAGE_UPLOADS];
+  size_t count = 0;
+  for (size_t i = 1; i < FEMU_MAX_STORAGE_UPLOADS; i++) {
+    if (i == 2) continue;
+    size_t j = count++;
+    while (j && strcmp(ids[j - 1], svc.uploads[i].upload_id) > 0) {
+      ids[j] = ids[j - 1];
+      j--;
+    }
+    ids[j] = svc.uploads[i].upload_id;
+  }
+  femu_slice_t remaining = w.body;
+  for (size_t i = 0; i < count; i++) {
+    snprintf(query, sizeof(query), "<UploadId>%s</UploadId>", ids[i]);
+    while (remaining.len >= strlen(query) && memcmp(remaining.ptr, query, strlen(query))) {
+      remaining.ptr++;
+      remaining.len--;
+    }
+    CHECK(remaining.len >= strlen(query));
+  }
+  CHECK(sp_text(&w, "GET", "/bucket1", "uploads&prefix=z&max-uploads=29", NULL, NULL, NULL) == 200U);
+  CHECK(sp_body_has(&w, "<IsTruncated>true</IsTruncated>") && sp_body_has(&w, "<NextKeyMarker>z</NextKeyMarker>"));
+  snprintf(query, sizeof(query), "<UploadId>%s</UploadId>", ids[29]);
+  CHECK(!sp_body_has(&w, query));
+  snprintf(part, sizeof(part), "uploads&key-marker=z&upload-id-marker=%s&max-uploads=1", ids[15]);
+  CHECK(sp_text(&w, "GET", "/bucket1", part, NULL, NULL, NULL) == 200U);
+  snprintf(query, sizeof(query), "<UploadId>%s</UploadId>", ids[16]);
+  CHECK(sp_body_has(&w, query) && sp_body_has(&w, "<IsTruncated>true</IsTruncated>"));
+  snprintf(query, sizeof(query), "<NextUploadIdMarker>%s</NextUploadIdMarker>", ids[16]);
+  CHECK(sp_body_has(&w, query));
+  snprintf(query, sizeof(query), "uploadId=%s", svc.uploads[FEMU_MAX_STORAGE_UPLOADS - 1].upload_id);
+  CHECK(sp_text(&w, "DELETE", "/bucket1/z", query, NULL, NULL, NULL) == 204U);
+  CHECK(sp_text(&w, "DELETE", "/bucket1/z", query, NULL, NULL, NULL) == 404U);
+  femu_storage_clear_uploads(&svc);
+  CHECK(svc.retained_upload_bytes == 0);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&fs_store);
+  femu_arena_destroy(&arena);
 }
 
 static FEMU_TEST_NOINLINE void test_storage_port_firebase_dialect(void) {
@@ -26478,6 +27015,19 @@ static FEMU_TEST_NOINLINE void test_storage_port_rules_and_identity(void) {
   CHECK(sp_call(&w, "POST", "/v0/b/b1/o", "name=open%2Fbad.png", mp, 2U, femu_slice_from_cstr("--b\r\n\r\n--b--")) == 400U);
   CHECK(sp_ct_is(&w, "text/html; charset=utf-8"));
 
+  CHECK(sp_text(&w, "PUT", "/b1/part", "partNumber=1", NULL, NULL, "data") == 400U);
+  CHECK(sp_body_has(&w, "InvalidArgument"));
+  CHECK(sp_text(&w, "PUT", "/b1/part", "uploadId=", NULL, NULL, "data") == 404U);
+  CHECK(sp_body_has(&w, "NoSuchUpload"));
+  CHECK(sp_text(&w, "POST", "/b1", "uploads", NULL, NULL, "") == 400U);
+  CHECK(sp_body_has(&w, "InvalidArgument"));
+  CHECK(sp_text(&w, "PUT", "/b1/part", "uploadId=u&partNumber=1", NULL, NULL, "data") == 404U);
+  CHECK(sp_body_has(&w, "NoSuchUpload"));
+  CHECK(sp_text(&w, "POST", "/b1/part", "uploads", NULL, NULL, "") == 200U);
+  CHECK(sp_body_has(&w, "InitiateMultipartUploadResult"));
+  CHECK(sp_text(&w, "POST", "/b1/part", "uploadId=u", NULL, NULL, "") == 404U);
+  CHECK(sp_body_has(&w, "NoSuchUpload"));
+
   /* PUT /internal/setRules swaps the Storage ruleset. */
   CHECK(sp_text(&w, "PUT", "/internal/setRules", "", NULL, "application/json", "{") == 400U);
   CHECK(sp_body_has(&w, "Request body must be valid JSON"));
@@ -26740,7 +27290,10 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("gcs media")));
   CHECK(strcmp(sp_header(&w, "content-disposition", hv, sizeof(hv)), "attachment; filename*=g.txt") == 0);
   CHECK(sp_text(&w, "GET", "/download/storage/v1/b/b1/o/closed%2Fg.txt", "", NULL, NULL, NULL) == 200U);
+  CHECK(sp_text(&w, "PUT", "/b1/closed/g.txt", "uploads", NULL, NULL, "part") == 400U);
+  CHECK(sp_body_has(&w, "<Code>InvalidArgument</Code>"));
   CHECK(sp_text(&w, "GET", "/b1/closed/g.txt", "", NULL, NULL, NULL) == 200U);
+  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("gcs media")));
   CHECK(sp_text(&w, "GET", "/b1/closed/none.txt", "", NULL, NULL, NULL) == 404U);
   CHECK(sp_body_has(&w, "No such object: b1/closed/none.txt"));
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/closed%2Fg.txt", "generation=999999", NULL, NULL, NULL) == 404U);
@@ -29160,14 +29713,13 @@ static FEMU_TEST_NOINLINE void test_http1_chunked_request_body(void) {
   }
 #undef CH_HEAD
 
-  /* Only a lone `chunked` coding without a declared length is taken; anything else stays a smuggling refusal. */
+  /* Conflicting lengths and malformed framing remain 400 even when chunked is enabled. */
 #define SMUGGLE(headers) \
   CHECK(chunked_parse("PUT /b/x/o HTTP/1.1\r\nHost: localhost\r\n" headers "\r\n0\r\n\r\n", 16U, &req) == \
         FEMU_WIRE_ERR_SMUGGLING_HEADERS)
   SMUGGLE("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n");
   SMUGGLE("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n");
   SMUGGLE("Transfer-Encoding: gzip\r\n");
-  SMUGGLE("Transfer-Encoding: gzip, chunked\r\n");
   SMUGGLE("Transfer-Encoding: chunked, chunked\r\n");
   SMUGGLE("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n");
   SMUGGLE("Transfer-Encoding: identity\r\n");
@@ -29177,6 +29729,382 @@ static FEMU_TEST_NOINLINE void test_http1_chunked_request_body(void) {
                       &req) == FEMU_WIRE_OK);
   CHECK(chunked_parse("PUT /b/x/o HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 16U, &req) ==
         FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+}
+
+/* Each input is parsed from a heap copy of exactly its length, so a read past the end shows under ASan. The copy
+ * lives until the next call, as the parsed request points into it. */
+static uint8_t *rfc9112_input;
+
+static femu_wire_err_t rfc9112_parse(const char *raw, size_t len, femu_http1_req_t *req) {
+  free(rfc9112_input);
+  rfc9112_input = malloc(len > 0U ? len : 1U);
+  if (rfc9112_input == NULL) return FEMU_WIRE_ERR_INVALID_INPUT;
+  memcpy(rfc9112_input, raw, len);
+  static uint8_t origin_bytes[FEMU_HTTP1_MAX_HEADER_BYTES];
+  femu_http1_origin_t origin = {origin_bytes, sizeof(origin_bytes), 0U};
+  return femu_http1_parse_request_with_policy(femu_slice_from_bytes(rfc9112_input, len), 1U << 20U, NULL, true, &origin,
+                                              req);
+}
+
+#define RFC9112(raw) rfc9112_parse((raw), sizeof(raw) - 1U, &req)
+
+/* RFC 9112 message framing found by test/conformance/http1_framing.py: what the RFC requires taking or refusing. */
+static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
+  femu_http1_req_t req;
+  uint8_t decoded[64];
+
+  /* Section 2.2: a bare LF or CR in the head is refused as soon as it is seen, not waited past. */
+  CHECK(RFC9112("GET / HTTP/1.1\nHost: localhost\n\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\n\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\rX") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nX: a\rb") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r") == FEMU_WIRE_NEED_MORE);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\n\r") == FEMU_WIRE_NEED_MORE);
+  /* The body is content: bare LF there is data. */
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n\n\r") == FEMU_WIRE_OK);
+  /* Section 2.2: empty lines before the request line are ignored, and counted as consumed. */
+  CHECK(RFC9112("\r\n\r\nGET /a HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_slice_eq(req.target, femu_slice_from_cstr("/a")) && req.consumed_bytes == 40U);
+  CHECK(RFC9112("\r\n") == FEMU_WIRE_NEED_MORE);
+  CHECK(RFC9112("\r\n\r") == FEMU_WIRE_NEED_MORE);
+  CHECK(RFC9112("\nGET / HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+
+  /* Section 3.2.2: a server MUST accept the absolute-form; the target becomes its path and query. */
+  CHECK(RFC9112("GET http://localhost:8080/a/b?c=d HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_slice_eq(req.target, femu_slice_from_cstr("/a/b?c=d")) &&
+        femu_slice_eq(req.path_raw, femu_slice_from_cstr("/a/b")) &&
+        femu_slice_eq(req.query_raw, femu_slice_from_cstr("c=d")));
+  CHECK(RFC9112("GET HTTPS://LOCALHOST HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_slice_eq(req.target, femu_slice_from_cstr("/")) && femu_slice_eq(req.path_raw, femu_slice_from_cstr("/")));
+  CHECK(RFC9112("GET http://127.0.0.1/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112("GET http://[::1]:9/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  /* The target's authority is the request's host (RFC 9112 section 3.2.2), so the Host guard sees it too. */
+  CHECK(RFC9112("GET http://attacker.example/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  CHECK(RFC9112("GET http://localhost/x HTTP/1.1\r\nHost: attacker.example\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+  /* Userinfo is an error (RFC 9110 section 4.2.4); other schemes and an empty host (RFC 9110 section 4.2.1) are refused
+   * with 400, before the Host policy. */
+  CHECK(RFC9112("GET http://u@localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET ftp://localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET http:///x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET http://localhost?x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_slice_eq(req.target, femu_slice_from_cstr("/?x")));
+  CHECK(femu_slice_eq(req.path_raw, femu_slice_from_cstr("/")));
+  CHECK(femu_slice_eq(req.query_raw, femu_slice_from_cstr("x")));
+  CHECK(RFC9112("GET / HTTP/1.1\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\nhost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET / HTTP/1.0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112("GET /a#b HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET /a%23b HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  const char *why;
+  femu_wire_err_t coding = RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n");
+  CHECK(femu_http1_parse_error_status(coding, femu_slice_from_cstr(""), &why) == 501U);
+  CHECK(strcmp(why, "Not Implemented") == 0);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x ;a=1, chunked\r\n\r\n") ==
+        FEMU_WIRE_ERR_UNSUPPORTED_CODING);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x\t;a=\"a,b\", chunked\r\n\r\n") ==
+        FEMU_WIRE_ERR_UNSUPPORTED_CODING);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x;bad, chunked\r\n\r\n") ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x!, chunked\r\nContent-Length: 0\r\n\r\n") ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("PUT / HTTP/1.0\r\nTransfer-Encoding: x, chunked\r\n\r\n") == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x/, chunked\r\n\r\n") ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+
+  CHECK(RFC9112("GET http:/localhost/x HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  /* Section 3.2: octets outside US-ASCII are not part of any request-target. */
+  CHECK(RFC9112("GET /caf\xc3\xa9 HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET /a?\xff HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+
+  /* RFC 9110 section 8.6: Content-Length is 1*DIGIT, so any number of leading zeros; only overflow is refused. */
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0000000000000000000000005\r\n\r\nhello") ==
+        FEMU_WIRE_OK);
+  CHECK(req.body.len == 5U);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551616\r\n\r\n") ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 00000000000000000000018446744073709551616\r\n\r\n") ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+
+  /* RFC 9110 section 5.6.1: empty list elements are ignored, so these all say `chunked`. */
+#define TE_BODY "\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked," TE_BODY) == FEMU_WIRE_OK);
+  CHECK(femu_http1_dechunk(req.body, decoded) == 5U && memcmp(decoded, "hello", 5U) == 0);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: , chunked" TE_BODY) == FEMU_WIRE_OK);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: ,,chunked ,\t," TE_BODY) == FEMU_WIRE_OK);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding:\r\nTransfer-Encoding: chunked" TE_BODY) ==
+        FEMU_WIRE_OK);
+  /* Still one coding, and only `chunked`. */
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: ," TE_BODY) == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked,chunked" TE_BODY) ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: ," TE_BODY) ==
+        FEMU_WIRE_OK);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked;a=b" TE_BODY) ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chun ked" TE_BODY) ==
+        FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+#undef TE_BODY
+
+  /* Section 7.1: chunk-size is 1*HEXDIG; leading zeros are allowed however many, an overflowing value is not. */
+#define CHUNKED_HEAD "PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+  CHECK(RFC9112(CHUNKED_HEAD "00000000000000000000003\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_http1_dechunk(req.body, decoded) == 3U);
+  CHECK(RFC9112(CHUNKED_HEAD "0000000000000000000000\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112(CHUNKED_HEAD "10000000000000000\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "00000000010000000000000000\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  /* Section 7.1.1: *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] ). */
+  CHECK(RFC9112(CHUNKED_HEAD "3 ;a\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112(CHUNKED_HEAD "3\t; a = b \t;\tc\r\nabc\r\n0 ; d\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"b; \\\"c\\\\\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"\xe9\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(femu_http1_dechunk(req.body, decoded) == 3U && memcmp(decoded, "abc", 3U) == 0);
+  CHECK(RFC9112(CHUNKED_HEAD "3 \r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;=b\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a \r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=b \r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a@b\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=b=c\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"b\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"b\\\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"\x01\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"\\\x01\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3;a=\"b\"c\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "3g;b\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112(CHUNKED_HEAD "0;\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+#undef CHUNKED_HEAD
+
+  /* Section 9.6: `close` ends the connection after the response, wherever it is in the list. */
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close, keep-alive\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(!req.keep_alive);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n") ==
+        FEMU_WIRE_OK);
+  CHECK(!req.keep_alive);
+  CHECK(RFC9112("GET / HTTP/1.0\r\nConnection: close\r\nConnection: Keep-Alive\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(!req.keep_alive);
+  CHECK(RFC9112("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n") == FEMU_WIRE_OK && req.keep_alive);
+  CHECK(RFC9112("GET / HTTP/1.0\r\n\r\n") == FEMU_WIRE_OK && !req.keep_alive);
+  CHECK(RFC9112("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\n\r\n") == FEMU_WIRE_OK && req.keep_alive);
+
+  /* Boundaries the mutation run found untested. */
+  CHECK(RFC9112("\r") == FEMU_WIRE_NEED_MORE);
+  CHECK(RFC9112("\r\n\r") == FEMU_WIRE_NEED_MORE);
+  CHECK(RFC9112("GET /a\x80 HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET /a\x7f HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_CONTROL_CHAR);
+  CHECK(RFC9112("GET /a~ HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: /\r\n\r\n") == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: :\r\n\r\n") == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0/\r\n\r\n") == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0:\r\n\r\n") == FEMU_WIRE_ERR_SMUGGLING_HEADERS);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n0123456789") == FEMU_WIRE_OK &&
+        req.body.len == 9U);
+  /* 2^64 - 1 is a valid length, too large for this server; 2^64 is not a length. */
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551615\r\n\r\n") ==
+        FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18446744073709551609\r\n\r\n") ==
+        FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  CHECK(RFC9112("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: x, chunked\r\n\r\n0\r\n\r\n") ==
+        FEMU_WIRE_ERR_UNSUPPORTED_CODING);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "3;a ;b\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "3;a=\"\\ \\\t\\~\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "3;a=\"\\\x1f\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "3;a=\"\x1f\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("PUT / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "3;a=\" \t!\"\r\nabc\r\n0\r\n\r\n") == FEMU_WIRE_OK);
+  /* The shortest absolute-form targets: an empty host is invalid (RFC 9110 section 4.2.1). */
+  CHECK(RFC9112("GET http:// HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET https:// HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET http:/ HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET https:/ HTTP/1.1\r\nHost: localhost\r\n\r\n") == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(RFC9112("GET http://h HTTP/1.1\r\nHost: h\r\n\r\n") != FEMU_WIRE_ERR_BAD_REQUEST);
+  free(rfc9112_input);
+  rfc9112_input = NULL;
+}
+
+#undef RFC9112
+
+/* The origin-form built for `http://host?q` lives in caller-owned bytes, not in the request: a copy of the request
+ * keeps pointing at valid bytes after the original is gone, and the request stays small enough to copy and keep on
+ * the stack (the server holds several copies on one call path). Rows: verification/pict/http1-origin.tsv. */
+/* RFC 9112 section 3.2: a Host value that is not `uri-host [ ":" port ]` (RFC 3986 section 3.2.2) gets 400, as a missing
+ * or repeated Host does. Only a well-formed value the Host policy does not admit gets the policy's 403. Each pair below
+ * sits on the boundary between the two. */
+static FEMU_TEST_NOINLINE void test_http1_host_value_status(void) {
+  static const struct { const char *host; femu_wire_err_t rc; } rows[] = {
+      {"localhost", FEMU_WIRE_OK},
+      {"LOCALHOST:8080", FEMU_WIRE_OK},
+      {"127.0.0.1:9", FEMU_WIRE_OK},
+      {"[::1]:80", FEMU_WIRE_OK},
+      {"[1:2:3:4:5:6:7::]", FEMU_WIRE_OK},          /* Seven groups and `::`: an IPv6address. */
+      {"[1::2:3:4:5:6:7:8]", FEMU_WIRE_ERR_BAD_REQUEST}, /* `::` standing for no group is not. */
+      {"[::ffff:127.0.0.1]", FEMU_WIRE_OK},
+      {"[::ffff:127.0.0.01]", FEMU_WIRE_ERR_BAD_REQUEST}, /* dec-octet has no leading zero. */
+      {"[v1.x:y]", FEMU_WIRE_ERR_HOST_FORBIDDEN},    /* IPvFuture is well formed; the policy does not take it. */
+      {"[v.x]", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"[::g]", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"[::1", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"[::1]x", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"[::1]:8a", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"example.com", FEMU_WIRE_ERR_HOST_FORBIDDEN}, /* Well formed, not admitted by the default policy. */
+      {"example.com:80", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"localhost:99999", FEMU_WIRE_ERR_HOST_FORBIDDEN}, /* port = *DIGIT; the range is the policy's. */
+      {"localhost:", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"localhost:80a", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"localhost:80:1", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"local%20host", FEMU_WIRE_ERR_HOST_FORBIDDEN}, /* pct-encoded is reg-name; no DNS name decodes from it here. */
+      {"local%2", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"local%2g", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"a_b~c!$&'()*+,;=", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"a\"b", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"local host", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"a/b", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"user@localhost", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"b\xc3\xbc" "cher.de", FEMU_WIRE_ERR_BAD_REQUEST}, /* reg-name is ASCII; an IDN travels as its A-label. */
+      {"xn--bcher-kva.de", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"", FEMU_WIRE_ERR_HOST_FORBIDDEN},            /* An empty uri-host is well formed. */
+  };
+  for (size_t i = 0U; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    char raw[160];
+    int n = snprintf(raw, sizeof(raw), "GET / HTTP/1.1\r\nHost: %s\r\n\r\n", rows[i].host);
+    CHECK(n > 0 && (size_t)n < sizeof(raw));
+    femu_http1_req_t req;
+    femu_wire_err_t rc = femu_http1_parse_request_with_policy(femu_slice_from_bytes((const uint8_t *)raw, (size_t)n),
+                                                              1U << 20U, NULL, false, NULL, &req);
+    if (rc != rows[i].rc) fprintf(stderr, "host %s: got %d want %d\n", rows[i].host, (int)rc, (int)rows[i].rc);
+    CHECK(rc == rows[i].rc);
+    CHECK(femu_http1_host_syntax_ok(femu_slice_from_cstr(rows[i].host)) == (rows[i].rc != FEMU_WIRE_ERR_BAD_REQUEST));
+    if (rc == FEMU_WIRE_ERR_BAD_REQUEST) {
+      const char *why = NULL;
+      CHECK(femu_http1_parse_error_status(rc, femu_slice_from_bytes((const uint8_t *)raw, (size_t)n), &why) == 400U);
+    }
+  }
+  /* An absolute-form target names the host too (section 3.2.2), so its authority sits on the same boundary; an http or
+   * https URI also needs a non-empty host (RFC 9110 section 4.2.1). */
+  static const struct { const char *target; femu_wire_err_t rc; } targets[] = {
+      {"http://localhost/", FEMU_WIRE_OK},
+      {"http://localhost:80/", FEMU_WIRE_OK},
+      {"http://[::1]:80/", FEMU_WIRE_OK},
+      {"http://example.com/", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"http://[v1.x]/", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"http://localhost:/", FEMU_WIRE_ERR_HOST_FORBIDDEN},
+      {"http://localhost:80a/", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"http://[::1/", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"http://[::g]/", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"http://local%2g/", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"http:///", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"https://?x", FEMU_WIRE_ERR_BAD_REQUEST},
+      {"http://:80/", FEMU_WIRE_ERR_BAD_REQUEST},
+  };
+  static uint8_t origin_bytes[64];
+  for (size_t i = 0U; i < sizeof(targets) / sizeof(targets[0]); i++) {
+    char raw[160];
+    int n = snprintf(raw, sizeof(raw), "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", targets[i].target);
+    CHECK(n > 0 && (size_t)n < sizeof(raw));
+    femu_http1_origin_t origin = {origin_bytes, sizeof(origin_bytes), 0U};
+    femu_http1_req_t req;
+    femu_wire_err_t rc = femu_http1_parse_request_with_policy(femu_slice_from_bytes((const uint8_t *)raw, (size_t)n),
+                                                              1U << 20U, NULL, false, &origin, &req);
+    if (rc != targets[i].rc) fprintf(stderr, "target %s: got %d want %d\n", targets[i].target, (int)rc, (int)targets[i].rc);
+    CHECK(rc == targets[i].rc);
+  }
+  /* HTTP/1.0 may omit Host, but a Host it sends is judged the same way. */
+  femu_http1_req_t req;
+  CHECK(femu_http1_parse_request_with_policy(femu_slice_from_cstr("GET / HTTP/1.0\r\nHost: local host\r\n\r\n"), 1U << 20U,
+                                             NULL, false, NULL, &req) == FEMU_WIRE_ERR_BAD_REQUEST);
+  CHECK(femu_http1_parse_request_with_policy(femu_slice_from_cstr("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n"),
+                                             1U << 20U, NULL, false, NULL, &req) == FEMU_WIRE_ERR_HOST_FORBIDDEN);
+}
+
+static FEMU_TEST_NOINLINE void test_http1_origin_ownership(void) {
+  CHECK(sizeof(femu_http1_req_t) <= 4096U);
+  FILE *table = fopen("verification/pict/http1-origin.tsv", "r");
+  CHECK(table != NULL);
+  if (table == NULL) return;
+  char row[128], target[32], storage[16], after[16];
+  CHECK(fgets(row, sizeof(row), table) != NULL && strcmp(row, "Target\tStorage\tAfter\n") == 0);
+  size_t rows = 0U;
+  while (fgets(row, sizeof(row), table) != NULL) {
+    CHECK(sscanf(row, "%31s %15s %15s", target, storage, after) == 3);
+    static const struct { const char *name, *line, *target, *path, *query; size_t needed; } forms[] = {
+        {"origin", "/a?x=1", "/a?x=1", "/a", "x=1", 0U},
+        {"absolute_path", "http://localhost/a?x=1", "/a?x=1", "/a", "x=1", 0U},
+        {"absolute_query", "http://localhost?x=1", "/?x=1", "/", "x=1", 5U},
+        {"absolute_empty_query", "https://localhost?", "/?", "/", "", 2U},
+    };
+    size_t f = 0U;
+    while (f < sizeof(forms) / sizeof(forms[0]) && strcmp(forms[f].name, target) != 0) f++;
+    CHECK(f < sizeof(forms) / sizeof(forms[0]));
+    if (f == sizeof(forms) / sizeof(forms[0])) break;
+    char raw[128];
+    int n = snprintf(raw, sizeof(raw), "GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n", forms[f].line);
+    /* The input and the origin bytes are exact-size heap copies, so a read or write past either shows under ASan. */
+    uint8_t *input = malloc((size_t)n);
+    uint8_t *bytes = strcmp(storage, "none") == 0 ? NULL : malloc(strcmp(storage, "short") == 0 ? 1U : 16U);
+    femu_http1_req_t *req = malloc(sizeof(*req));
+    CHECK(input != NULL && req != NULL && (bytes != NULL || strcmp(storage, "none") == 0));
+    if (input == NULL || req == NULL) break;
+    memcpy(input, raw, (size_t)n);
+    femu_http1_origin_t origin = {bytes, strcmp(storage, "short") == 0 ? 1U : 16U, 99U};
+    femu_http1_origin_t *given = bytes == NULL ? NULL : &origin;
+    femu_wire_err_t rc =
+        femu_http1_parse_request_with_policy(femu_slice_from_bytes(input, (size_t)n), 1U << 20U, NULL, true, given, req);
+    bool built = forms[f].needed > 0U;
+    if (built && (bytes == NULL || origin.cap < forms[f].needed)) {
+      /* No room: refused before the head is judged, with the size to grow to when there is an origin to report it in. */
+      CHECK(rc == FEMU_WIRE_ERR_OOM && !req->headers_complete);
+      if (given != NULL) CHECK(origin.needed == forms[f].needed);
+      const char *why = NULL;
+      CHECK(femu_http1_parse_error_status(rc, femu_slice_from_bytes(input, (size_t)n), &why) == 500U &&
+            strcmp(why, "Internal Server Error") == 0);
+    } else {
+      CHECK(rc == FEMU_WIRE_OK);
+      if (given != NULL) CHECK(origin.needed == forms[f].needed);
+      /* A borrowed target points into the input, a built one into the caller's bytes, never into the request. */
+      const uint8_t *home = built ? bytes : input;
+      CHECK(req->target.ptr >= home && req->target.ptr + req->target.len <= home + (built ? origin.cap : (size_t)n));
+      femu_http1_req_t copy = *req;
+      if (strcmp(after, "copy_clobber") == 0) {
+        memset(req, 0xA5, sizeof(*req));
+      } else if (strcmp(after, "reparse_other") == 0) {
+        /* Parsing another request that borrows its target leaves the caller's bytes alone. */
+        static const char other[] = "GET /b HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        CHECK(femu_http1_parse_request_with_policy(femu_slice_from_cstr(other), 1U << 20U, NULL, true, given, req) ==
+              FEMU_WIRE_OK);
+        CHECK(femu_slice_eq(req->target, femu_slice_from_cstr("/b")));
+        if (given != NULL) CHECK(origin.needed == 0U);
+      }
+      CHECK(femu_slice_eq(copy.target, femu_slice_from_cstr(forms[f].target)));
+      CHECK(femu_slice_eq(copy.path_raw, femu_slice_from_cstr(forms[f].path)));
+      CHECK(femu_slice_eq(copy.query_raw, femu_slice_from_cstr(forms[f].query)));
+    }
+    free(req);
+    free(bytes);
+    free(input);
+    rows++;
+  }
+  CHECK(rows == 13U);
+  fclose(table);
+  /* The state a connection starts in (`femu_server_parse_http1`'s first parse): an origin with no bytes yet. A built
+   * origin-form is refused with the size to allocate, a borrowed one parses without touching it. */
+  static const struct { const char *raw; femu_wire_err_t rc; size_t needed; } empty[] = {
+      {"GET http://localhost?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", FEMU_WIRE_ERR_OOM, 5U},
+      {"GET https://localhost? HTTP/1.1\r\nHost: localhost\r\n\r\n", FEMU_WIRE_ERR_OOM, 2U},
+      {"GET http://localhost/a?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", FEMU_WIRE_OK, 0U},
+      {"GET /a?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", FEMU_WIRE_OK, 0U},
+  };
+  for (size_t i = 0U; i < sizeof(empty) / sizeof(empty[0]); i++) {
+    femu_http1_origin_t origin = {NULL, 0U, 99U};
+    femu_http1_req_t req;
+    CHECK(femu_http1_parse_request_with_policy(femu_slice_from_cstr(empty[i].raw), 1U << 20U, NULL, true, &origin,
+                                               &req) == empty[i].rc);
+    CHECK(origin.needed == empty[i].needed && origin.bytes == NULL && origin.cap == 0U);
+  }
 }
 
 static bool resp_has(const uint8_t *resp, const char *needle) { return strstr((const char *)resp, needle) != NULL; }
@@ -29845,6 +30773,41 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_rtdb_12b.inc"
 #include "test_rtdb_12.inc"
 #include "test_infra_s3.inc"
+
+/* An absolute-form target with an empty path and a query is the origin-form `/?query` (RFC 9112 section 3.2.2) on
+ * every listener: the shared Firestore port (`drain_http1_requests`), the Storage port and a product port
+ * (`femu_product_port.c`) answer it exactly as they answer `/?query`, the first such request allocating the
+ * connection's origin bytes, and two in a row on one connection reusing them. */
+static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
+  static char resp[8192], want[8192], req[512];
+  femu_server_t srv;
+  femu_server_config_t cfg;
+  s3_config(&cfg, true, false);
+  cfg.storage_port_enabled = true;
+  CHECK(femu_server_init(&srv, &cfg));
+  const uint16_t ports[] = {srv.bound_firestore_port, srv.bound_storage_port, srv.bound_product_port[FEMU_PRODUCT_DATABASE]};
+  for (size_t i = 0U; i < sizeof(ports) / sizeof(ports[0]); i++) {
+    CHECK(ports[i] != 0U);
+    char absolute[64];
+    snprintf(absolute, sizeof(absolute), "http://127.0.0.1:%u?ns=demo-test&alt=media", (unsigned)ports[i]);
+    s3_send(&srv, ports[i], "GET", "/?ns=demo-test&alt=media", NULL, NULL, 0U, want, sizeof(want));
+    s3_send(&srv, ports[i], "GET", absolute, NULL, NULL, 0U, resp, sizeof(resp));
+    CHECK(strncmp(want, "HTTP/1.1 ", 9U) == 0 && strncmp(want, "HTTP/1.1 500", 12U) != 0);
+    CHECK(strcmp(resp, want) == 0);
+    /* Two on one connection: the second reuses the bytes the first allocated. */
+    int n = snprintf(req, sizeof(req),
+                     "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 0\r\n\r\n"
+                     "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                     absolute, (unsigned)ports[i], absolute, (unsigned)ports[i]);
+    size_t got =
+        loopback_exchange(&srv, ports[i], (const uint8_t *)req, (size_t)n, (uint8_t *)resp, sizeof(resp) - 1U);
+    resp[got] = '\0';
+    const char *second = strstr(resp + 1, "HTTP/1.1 ");
+    size_t status_len = (size_t)(strchr(want, '\r') - want);
+    CHECK(strncmp(resp, want, status_len) == 0 && second != NULL && strncmp(second, want, status_len) == 0);
+  }
+  femu_server_destroy(&srv);
+}
 #include "test_rtdb_4.inc"
 #include "test_rtdb_5.inc"
 #include "test_rtdb_6.inc"
@@ -30150,6 +31113,10 @@ void test_google_json(void);
   X(run_pict_http_h2c_grpc_wire) \
   X(run_pict_re2_nfa_regex) \
   X(run_pict_cel_security_rules) \
+  X(test_re2_large_miss) \
+  X(test_regex_oom) \
+  X(test_pipeline_dense_regex) \
+  X(test_re2_linear_search) \
   X(test_re2_unicode_classes) \
   X(test_rules_report) \
   X(test_cel_reference_builtin_parity) \
@@ -30266,6 +31233,8 @@ void test_google_json(void);
   X(test_fs_conformance_query_refusal_reference_rows) \
   X(test_fs_conformance_listen_request_query) \
   X(test_fs_conformance_emulator_routes) \
+  X(test_storage_mpu_lifecycle) \
+  X(test_storage_mpu_boundaries) \
   X(test_storage_form_parse_and_policy) \
   X(test_storage_dedicated_ruleset) \
   X(test_storage_port_firebase_dialect) \
@@ -30288,6 +31257,10 @@ void test_google_json(void);
   X(test_appcheck_runner_reads_declared_callable_options) \
   X(test_appcheck_runner_esm_build_fails_closed) \
   X(test_http1_chunked_request_body) \
+  X(test_http1_rfc9112_framing) \
+  X(test_http1_origin_ownership) \
+  X(test_http1_host_value_status) \
+  X(test_http1_origin_live) \
   X(test_storage_port_chunked_uploads) \
   X(test_storage_port_set_rules_body_cap) \
   FEMU_TEST_SUITES_MUT_CORE(X) \

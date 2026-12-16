@@ -1,9 +1,11 @@
 """Verify real blocking requests with the Python worker's daemon-owned public key."""
 import csv
+import errno
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -97,7 +99,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(response)
 
-server = HTTPServer(("127.0.0.1", 0), Handler)
+try:
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+except OSError as error:
+    # The daemon may truncate worker stderr before the final traceback line.
+    Path(__file__).with_suffix(".bind-error").write_text(str(error.errno))
+    raise
 threading.Thread(target=server.serve_forever, daemon=True).start()
 writer = FrameWriter(sys.stdout.buffer)
 specs = [{"name":event, "entryPoint":event, "region":"us-central1", "generation":2,
@@ -115,6 +122,33 @@ while True:
 
 
 FRAMING = ("length", "chunked", "eof", "limit", "short", "unfinished", "broken", "empty", "array", "oversize", "missing_trailer_end")
+
+
+def startup_failure(driver, diagnostic):
+    # Keep daemon output private. Only return fixed stage names and recognized system errors.
+    worker = driver.with_suffix(".bind-error")
+    if worker.exists():
+        number = worker.read_text()
+        stage = "worker listener"
+        reason = errno.errorcode.get(int(number), "unknown") if number.isdecimal() else "unknown"
+    else:
+        stages = (("control listener:", "control listener"), ("Functions listener:", "Functions listener"),
+                  ("error: bind ", "daemon listener"), ("error: cannot bind ", "daemon listener"),
+                  ("cannot prepare blocking key", "blocking key generation"),
+                  ("App Check", "App Check initialization"),
+                  ("failed starting Functions runtime", "Functions runtime"),
+                  ("error: ready file:", "ready file"), ("failed to initialize server", "server initialization"))
+        stage = next((name for marker, name in stages if marker in diagnostic), "before readiness")
+        reason = next((errno.errorcode[n] for n in (errno.EADDRNOTAVAIL, errno.EADDRINUSE, errno.EMFILE, errno.ENFILE)
+                       if os.strerror(n) in diagnostic or f"(os error {n})" in diagnostic), "unknown")
+    # A separate bind samples current ephemeral port availability without retrying the failed launch.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as check:
+            check.bind(("127.0.0.1", 0))
+        availability = "ok"
+    except OSError as error:
+        availability = errno.errorcode.get(error.errno, "unknown")
+    return f"stage={stage}, error={reason}, loopback bind(0)={availability}"
 
 
 def probe(binary, root, row, framing=False):
@@ -150,8 +184,13 @@ exec "{sys.executable}" -B "$@"
     env = dict(os.environ, FIREEMU_RUNNER_PYTHON=str(driver), FIREEMU_AUTH_BLOCKING_JWKS="invalid")
     with subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as child:
+        startup_error = None
         try:
-            info = wait_ready(ready, child, binary.name)
+            try:
+                info = wait_ready(ready, child, binary.name)
+            except RuntimeError as error:
+                startup_error = error
+                raise
             port = int(info["environment"]["FIREBASE_AUTH_EMULATOR_HOST"].rpartition(":")[2])
             if framing:
                 statuses = {}
@@ -179,11 +218,13 @@ exec "{sys.executable}" -B "$@"
                 assert status == 200, (binary.name, status)
         finally:
             try:
-                output, _ = child.communicate(timeout=10)
+                output, diagnostic = child.communicate(timeout=10)
             except subprocess.TimeoutExpired:
                 child.terminate()
                 child.wait(timeout=5)
                 raise
+            if startup_error is not None:
+                raise RuntimeError(f"{startup_error}, {startup_failure(driver, diagnostic)}") from None
     kid, = re.findall(r"blocking tokens:  production \(RS256 kid ([0-9a-f]{16})\)", output)
     results = [json.loads(line) for line in driver.with_suffix(".results").read_text().splitlines()]
     assert len(results) == (7 if fixture else 5) and all(row[0] == kid for row in results)

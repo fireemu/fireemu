@@ -1,7 +1,10 @@
 mod cel_fuzz;
 mod google_json;
+mod own_grammars;
 mod json_esf;
 mod order_fuzz;
+mod query_fuzz;
+use query_fuzz::remote_config_conditions;
 mod proto_conformance;
 mod proto_diag;
 mod pubsub;
@@ -43,7 +46,7 @@ use fireemu_core_rules::regex::Regex as RulesRegex;
 use fireemu_core_rules::runtime::LoadedRules;
 use fireemu_core_rules::value::{AuthContext, RulesValue};
 use fireemu_core_session::clock::VirtualClock;
-use fireemu_core_session::host_guard::{admits as host_guard_admits_ref, HostPolicy};
+use fireemu_core_session::host_guard::{admits as host_guard_admits_ref, HostPolicy, HttpVersion};
 use fireemu_core_types::determinism::Clock;
 use fireemu_core_types::hash::{base64_standard, crc32c, Sha256};
 use fireemu_core_types::ids::{CollectionId, DatabaseId, DocumentId, ProjectId};
@@ -1543,7 +1546,7 @@ fn write_bench_fixtures_and_run_rust_bench(iters: u64) {
     let mut sink_wire: usize = 0;
     let t0 = Instant::now();
     for _ in 0..iters {
-        let _ = host_guard_admits_ref(&policy, false, [black_box(&b"127.0.0.1:8080"[..])]);
+        let _ = host_guard_admits_ref(&policy, HttpVersion::Http11, [black_box(&b"127.0.0.1:8080"[..])]);
         if let Ok((segs, cm)) = rest_split_and_decode_ref(black_box(raw_path.as_bytes())) {
             sink_wire = sink_wire.wrapping_add(segs.len() + cm.len());
         }
@@ -2073,7 +2076,9 @@ fn run_diff_wire(c_cli: &str) {
     for &(is_h2, single_lbl, hc, hbytes) in &host_samples {
         let policy = HostPolicy::new(Vec::new(), single_lbl);
         let iter: Vec<&[u8]> = (0..hc).map(|_| hbytes).collect();
-        let ref_ok = host_guard_admits_ref(&policy, is_h2, iter).is_ok();
+        // The standalone guard accepts HTTP/1.0. The framing suite checks mandatory Host on HTTP/1.1.
+        let version = if is_h2 { HttpVersion::Http2 } else { HttpVersion::Http10 };
+        let ref_ok = host_guard_admits_ref(&policy, version, iter).is_ok();
         let parts: Vec<&str> = lines[cursor].split('\t').collect();
         assert_eq!(
             parts[1] == "1",
@@ -3742,6 +3747,7 @@ fn main() {
     let c_cli = args.get(2).map(String::as_str).unwrap_or("./build/femu_cli");
 
     match mode {
+        "own-grammars" => own_grammars::run(c_cli),
         "google-json" => google_json::run(),
         "json-esf" => json_esf::run(),
         "proto-diag" => proto_diag::run(),
@@ -3773,6 +3779,7 @@ fn main() {
         "cel-programs" => cel_fuzz::run_programs(),
         "cel-fuzz" => cel_fuzz::run_diff_cel_fuzz(c_cli, args.get(3..).unwrap_or(&[])),
         "order-fuzz" => order_fuzz::run(c_cli, args.get(3..).unwrap_or(&[])),
+        "query-fuzz" => query_fuzz::run(),
         "btree-fuzz" => run_btree_fuzz(c_cli, args.get(3..).unwrap_or(&[])),
         "bench" => {
             let iters: u64 = args

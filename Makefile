@@ -1,3 +1,15 @@
+unexport PYTHONOPTIMIZE
+
+# Acquire before prerequisites, including the reference comparisons. Each verify-all
+# layer invokes make separately, so concurrent sanitizer and differential jobs queue here.
+PORT_GOALS := test test-% diff-% public-rest-% conformance conformance-% verify-all-serial bench
+# conformance-report takes the lock itself, and only for live runs (not --from-logs or --check-manifest).
+ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter-out conformance-report,$(filter $(PORT_GOALS),$(MAKECMDGOALS)))),)
+.NOTPARALLEL:
+.PHONY: $(MAKECMDGOALS)
+$(MAKECMDGOALS):
+	@sh scripts/with-port-lock.sh $(MAKE) --no-print-directory -j1 $@
+else
 # The system clang where there is one (what tmtc's source replays and the sanitizer builds use, so one object
 # tree serves them all); GCC builds clean too (make CC=gcc).
 ifeq ($(origin CC),default)
@@ -17,18 +29,10 @@ CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generat
 LDFLAGS ?= -lm
 LDFLAGS += -pthread
 LDLIBS += -lz
-# Enterprise lexical analysis and time zone calendars use ICU when available (native builds only).
-ICU_PKG = PKG_CONFIG_PATH="/opt/homebrew/opt/icu4c/lib/pkgconfig:/usr/local/opt/icu4c/lib/pkgconfig:$(PKG_CONFIG_PATH)" pkg-config
-ICU_HAVE ?= $(if $(findstring -target ,$(CC)),0,$(shell $(ICU_PKG) --exists icu-i18n 2>/dev/null && echo 1 || echo 0))
-ifeq ($(ICU_HAVE),1)
-ICU_CFLAGS := -DFEMU_HAVE_ICU=1 $(shell $(ICU_PKG) --cflags icu-i18n)
-ICU_LIBS := $(shell $(ICU_PKG) --libs icu-i18n icu-uc)
-CPPFLAGS += $(ICU_CFLAGS)
-LDLIBS += $(ICU_LIBS)
-endif
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_utf8.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
+CODEC_SRCS += native/codec/femu_pb_diag.c
 STORE_SRCS := native/store/femu_cow_btree.c
 JSON_SRCS := native/json/generated/FemuJsonEscape.c native/json/femu_json.c native/json/femu_serde_json.c
 JSON_SRCS += native/json/femu_json_esf.c
@@ -172,6 +176,9 @@ OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
 TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
 CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c)
 
+# Keep the haversine sum unfused on GCC as well as Clang.
+$(OBJ_ROOT)/test/native/cel/femu_cel.o $(OBJ_ROOT)/cli/native/cel/femu_cel.o: CFLAGS += -ffp-contract=off
+
 $(OBJ_ROOT)/test/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
@@ -203,7 +210,7 @@ build/femu_cli: $(CLI_OBJS)
 # External conformance drivers (test/conformance/<name>_driver.c) link the production library objects unchanged.
 CONFORMANCE_LIB_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS))
 .PRECIOUS: $(OBJ_ROOT)/cli/test/conformance/%_driver.o
--include $(patsubst %.c,$(OBJ_ROOT)/cli/%.d,$(wildcard test/conformance/*_driver.c))
+-include $(patsubst %.c,$(OBJ_ROOT)/cli/%.d,$(wildcard test/conformance/*_driver.c)) $(OBJ_ROOT)/cli/test/conformance/http_related.d
 build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFORMANCE_LIB_OBJS)
 	@mkdir -p build/conformance
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
@@ -211,11 +218,16 @@ build/conformance/%_driver: $(OBJ_ROOT)/cli/test/conformance/%_driver.o $(CONFOR
 # External conformance: third-party test suites (test/external/) as the spec oracle and the Rust reference code
 # paths (tools/conformance-oracle, versions pinned to the reference Cargo.lock) as the compatibility oracle.
 .PHONY: conformance conformance-urls conformance-origin conformance-disposition conformance-jwt conformance-tz diff-order-fuzz diff-btree-fuzz conformance-oracle conformance-toml conformance-hpack conformance-crypto conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-h2frames conformance-h2rules conformance-h2spec conformance-grpc conformance-grpc-java
+CONFORMANCE_ORACLE_TARGET_DIR ?= build/conformance-oracle
+WITH_ORACLE = python3 -B test/conformance/run_with_oracle.py "$(CONFORMANCE_ORACLE_TARGET_DIR)"
+WITH_DIFF_DEBUG = python3 -B test/conformance/run_with_oracle.py --diff debug "$(QUERY_ORACLE_DIR)"
+WITH_DIFF_RELEASE = python3 -B test/conformance/run_with_oracle.py --diff release "$(QUERY_ORACLE_DIR)"
+WITH_HTTP_SIG = python3 -B test/conformance/run_with_oracle.py --http-sig build/http-sig
 conformance-oracle:
-	cargo build --release --locked --quiet --manifest-path tools/conformance-oracle/Cargo.toml
+	$(WITH_ORACLE)
 
-conformance-toml: build/conformance/toml_driver build/femu_cli conformance-oracle
-	python3 -B test/conformance/compare_toml.py --mutants $(or $(TOML_MUTANTS),20000) --seed $(or $(TOML_MUTANT_SEED),1)
+conformance-toml: build/conformance/toml_driver build/femu_cli
+	$(WITH_ORACLE) python3 -B test/conformance/compare_toml.py --mutants $(or $(TOML_MUTANTS),20000) --seed $(or $(TOML_MUTANT_SEED),1)
 
 # hpack-test-case is fetched pinned by commit into build/external (network on first use).
 # An HPACK decoder independent of the server and of h2 (golang.org/x/net/http2/hpack, pinned in go.sum).
@@ -223,9 +235,9 @@ build/conformance/conformance-oracle-go: tools/conformance-oracle-go/main.go too
 	@mkdir -p build/conformance
 	cd tools/conformance-oracle-go && go build -mod=readonly -o ../../$@ .
 
-conformance-hpack: build/conformance/hpack_driver build/conformance/conformance-oracle-go conformance-oracle
+conformance-hpack: build/conformance/hpack_driver build/conformance/conformance-oracle-go
 	sh test/external/fetch.sh hpack-test-case
-	python3 -B test/conformance/compare_hpack.py --mutants $(or $(HPACK_MUTANTS),20000) --seed $(or $(HPACK_MUTANT_SEED),1)
+	$(WITH_ORACLE) python3 -B test/conformance/compare_hpack.py --mutants $(or $(HPACK_MUTANTS),20000) --seed $(or $(HPACK_MUTANT_SEED),1)
 
 # HTTP/2 frame rules (RFC 9113 sections 3 to 6) on the Firestore h2c listener, compared with the RFC and with the
 # Rust reference (FEMU_FIREEMU_REFERENCE, the fireemu executable). Differences are pinned in the script with reasons.
@@ -274,42 +286,43 @@ conformance-crypto: build/conformance/crypto_driver
 
 # JSON: JSONTestSuite (RFC 8259) and the reference's two readers (serde_json 1.0.157 and its core json.rs) on the
 # suite and on generated documents, and serde_json's number formatting on 200,000 doubles.
-conformance-json: build/conformance/json_driver conformance-oracle
+conformance-json: build/conformance/json_driver
 	sh test/external/fetch.sh JSONTestSuite
-	python3 -B test/conformance/compare_json.py --generated $(or $(JSON_GENERATED),5000) --seed $(or $(JSON_SEED),1)
+	$(WITH_ORACLE) python3 -B test/conformance/compare_json.py --generated $(or $(JSON_GENERATED),5000) --seed $(or $(JSON_SEED),1)
 
 # WebSocket frames (RFC 6455, cases after Autobahn's sections 1-7 and 9) and seeded mutants against the reference's
 # own decoder and assembler, plus the handshake key.
-conformance-ws: build/conformance/ws_driver conformance-oracle
-	python3 -B test/conformance/compare_ws.py --mutants $(or $(WS_MUTANTS),20000) --seed $(or $(WS_SEED),1)
+conformance-ws: build/conformance/ws_driver
+	$(WITH_ORACLE) python3 -B test/conformance/compare_ws.py --mutants $(or $(WS_MUTANTS),20000) --seed $(or $(WS_SEED),1)
 
 # Rules regex: RE2's search tests from the Go toolchain ($GOROOT/src/regexp/testdata, RE2_EXHAUSTIVE regexps from
 # re2-exhaustive.txt.bz2 as well) and the reference's engine, plus 281 single-character class and case-folding
 # patterns on every Unicode scalar value.
-conformance-re2: build/conformance/re2_driver conformance-oracle
-	python3 -B test/conformance/compare_re2.py --exhaustive $(or $(RE2_EXHAUSTIVE),3000)
+conformance-re2: build/conformance/re2_driver
+	cd verification/pict && pict-check re2_partial.pict re2_partial.seed.tsv re2_partial.tsv
+	$(WITH_ORACLE) python3 -B test/conformance/compare_re2.py --exhaustive $(or $(RE2_EXHAUSTIVE),3000)
 
-# UTF-8 primitives against Python's strict decoder: every sequence of up to three bytes and the four-byte forms.
+# UTF-8 primitives against Python's strict decoder and Rust's std::str::from_utf8 (Utf8Error valid_up_to/error_len).
 conformance-utf8: build/conformance/utf8_driver
-	python3 -B test/conformance/compare_utf8.py --random $(or $(UTF8_RANDOM),100000)
+	$(WITH_ORACLE) python3 -B test/conformance/compare_utf8.py --random $(or $(UTF8_RANDOM),100000)
 
 # RFC 3339 timestamps, Cloud Storage matchGlob patterns and Storage XML error text against the reference's modules
 # (tools/conformance-oracle `time` and `glob`) and the RFC 3339 / XML 1.0 rules.
-conformance-misc: build/conformance/misc_driver conformance-oracle
-	python3 -B test/conformance/compare_misc.py --count $(or $(MISC_COUNT),20000)
+conformance-misc: build/conformance/misc_driver
+	$(WITH_ORACLE) python3 -B test/conformance/compare_misc.py --count $(or $(MISC_COUNT),20000)
 
 # JWT (RFC 7515/7518 examples, Python hmac, the reference's decode_unsigned) through the crypto driver.
-conformance-jwt: build/conformance/crypto_driver conformance-oracle
-	python3 -B test/conformance/compare_jwt.py --random $(or $(JWT_RANDOM),4000) --seed $(or $(JWT_SEED),1)
-	python3 -B test/conformance/compare_jwt.py --pict verification/pict/jwt-tokens.tsv
+conformance-jwt: build/conformance/crypto_driver
+	$(WITH_ORACLE) python3 -B test/conformance/compare_jwt.py --random $(or $(JWT_RANDOM),4000) --seed $(or $(JWT_SEED),1)
+	$(WITH_ORACLE) python3 -B test/conformance/compare_jwt.py --pict verification/pict/jwt-tokens.tsv
 
 # Time zones: every bundled IANA zone, UTC to local and local to UTC, against CPython's zoneinfo on the same TZif bytes.
 conformance-tz: build/conformance/misc_driver
 	python3 -B test/conformance/compare_tz.py --random $(or $(TZ_RANDOM),60) --seed $(or $(TZ_SEED),1)
 
 # Storage Content-Disposition: RFC 5987 encoding of the file name and the reference's storage.rs values.
-conformance-disposition: build/conformance/misc_driver conformance-oracle
-	python3 -B test/conformance/compare_disposition.py --count $(or $(DISPOSITION_COUNT),3000)
+conformance-disposition: build/conformance/misc_driver
+	$(WITH_ORACLE) python3 -B test/conformance/compare_disposition.py --count $(or $(DISPOSITION_COUNT),3000)
 
 .PHONY: conformance-wpt-url
 conformance-wpt-url:
@@ -317,11 +330,11 @@ conformance-wpt-url:
 
 # Browser Origin policy: web-platform-tests' urltestdata.json and generated near-loopback origins, against the
 # WHATWG URL parser (Node) and the reference's origin_is_local.
-conformance-origin: build/conformance/misc_driver conformance-oracle conformance-wpt-url
-	python3 -B test/conformance/compare_origin.py --count $(or $(ORIGIN_COUNT),20000) --pict verification/pict/origin-values.tsv
+conformance-origin: build/conformance/misc_driver conformance-wpt-url
+	$(WITH_ORACLE) python3 -B test/conformance/compare_origin.py --count $(or $(ORIGIN_COUNT),20000) --pict verification/pict/origin-values.tsv
 
-conformance-urls: build/conformance/urls_driver conformance-oracle conformance-wpt-url
-	python3 -B test/conformance/compare_urls.py --count $(or $(URL_COUNT),30000) --seed $(or $(URL_SEED),793)
+conformance-urls: build/conformance/urls_driver conformance-wpt-url
+	$(WITH_ORACLE) python3 -B test/conformance/compare_urls.py --count $(or $(URL_COUNT),30000) --seed $(or $(URL_SEED),793)
 
 conformance: conformance-urls conformance-origin conformance-disposition conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-tz conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
 
@@ -355,6 +368,7 @@ test-random-sources:
 	sh scripts/check-random-sources.sh
 
 test: test-random-sources test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+	sh test/port-lock.sh
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	@$(MAKE) --no-print-directory test-cli-hub-clients
@@ -408,6 +422,7 @@ FUZZ_TARGETS += toml
 FUZZ_TARGETS += h2_conn
 FUZZ_TARGETS += fs_json_syntax rest_json
 FUZZ_OBJ_ROOT := build/obj/fuzz-$(notdir $(firstword $(SAN_CC)))
+$(SAN_OBJ_ROOT)/native/cel/femu_cel.o $(FUZZ_OBJ_ROOT)/native/cel/femu_cel.o: SAN_CFLAGS += -ffp-contract=off
 FUZZ_LIB_OBJS := $(patsubst %.c,$(FUZZ_OBJ_ROOT)/%.o,$(LIB_SRCS))
 
 $(FUZZ_OBJ_ROOT)/%.o: %.c
@@ -443,12 +458,19 @@ conformance-proto-grpc: build/femu_cli
 
 .PHONY: diff-proto-conformance
 diff-proto-conformance: build/femu_cli
-	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- proto-conformance ./build/femu_cli $(PROTO_ARGS)
+	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- proto-conformance ./build/femu_cli $(PROTO_ARGS)
 
-diff-test: build/femu_cli diff-pipeline-double $(if $(FEMU_FIREEMU_REFERENCE),diff-rtdb-0794 diff-pipeline-refusals)
+diff-test: build/femu_cli diff-pipeline-double $(if $(FEMU_FIREEMU_REFERENCE),diff-rtdb-0800 diff-pipeline-refusals diff-reload-supervisor)
 	sh scripts/run-diff-test.sh
 
-.PHONY: diff-pipeline-double diff-rtdb-0794 diff-pipeline-refusals
+.PHONY: diff-reload-supervisor
+conformance-reference: diff-reload-supervisor
+diff-reload-supervisor: build/femu_cli
+	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
+	python3 -B test/differential/reload_supervisor.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+
+.PHONY: diff-pipeline-double diff-rtdb-0800 diff-pipeline-refusals
 diff-pipeline-refusals: build/femu_cli
 	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" --double-only
 
@@ -459,21 +481,21 @@ build/pipeline-double: tools/conformance-oracle/src/pipeline_double.rs
 diff-pipeline-double: build/femu_cli build/pipeline-double
 	python3 -B test/differential/pipeline_double.py build/femu_cli build/pipeline-double $(PIPELINE_DOUBLE_ARGS)
 
-diff-rtdb-0794: build/femu_cli
-	python3 -B test/differential/rtdb_0794.py "$(FEMU_FIREEMU_REFERENCE)" build/femu_cli
+diff-rtdb-0800: build/femu_cli
+	python3 -B test/differential/rtdb_0800.py "$(FEMU_FIREEMU_REFERENCE)" build/femu_cli
 
 .PHONY: diff-cel-fuzz
 # Firestore value order on generated and nudged values, against the reference's canonical_cmp.
 diff-order-fuzz: build/femu_cli
-	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- order-fuzz ./build/femu_cli --seeds $(or $(ORDER_FUZZ_SEEDS),1,2,3,4,5) --pairs $(or $(ORDER_FUZZ_PAIRS),20000)
-	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- order-fuzz ./build/femu_cli --pict verification/pict/order-value-pairs.tsv
+	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- order-fuzz ./build/femu_cli --seeds $(or $(ORDER_FUZZ_SEEDS),1,2,3,4,5) --pairs $(or $(ORDER_FUZZ_PAIRS),20000)
+	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- order-fuzz ./build/femu_cli --pict verification/pict/order-value-pairs.tsv
 
 # The B-tree against a BTreeMap model with short, long-prefix and binary keys.
 diff-btree-fuzz: build/femu_cli
-	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- btree-fuzz ./build/femu_cli --seeds $(or $(BTREE_FUZZ_SEEDS),1,2,3,4,5) --steps $(or $(BTREE_FUZZ_STEPS),20000)
+	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- btree-fuzz ./build/femu_cli --seeds $(or $(BTREE_FUZZ_SEEDS),1,2,3,4,5) --steps $(or $(BTREE_FUZZ_STEPS),20000)
 
 diff-cel-fuzz: build/femu_cli
-	cargo run --release --manifest-path tools/diff-oracle/Cargo.toml -- cel-fuzz ./build/femu_cli --count $(or $(CEL_FUZZ_COUNT),5000) --seed $(or $(CEL_FUZZ_SEED),1)
+	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- cel-fuzz ./build/femu_cli --count $(or $(CEL_FUZZ_COUNT),5000) --seed $(or $(CEL_FUZZ_SEED),1)
 
 # The wire comparison uses the Rust daemon executable, separate from the core diff oracle.
 diff-test-firestore-pipeline: build/femu_cli
@@ -489,8 +511,14 @@ diff-test-firestore-rest-h2c: build/femu_cli
 
 # Use the same Rust checkout for the executable, fixtures and Functions SDK.
 # Interleave CLI checks between bursts of short-lived loopback connections so local ports can be reused.
-.PHONY: public-rest-ready public-rest-core public-rest-functions
-diff-test-public-rest: public-rest-core public-rest-functions
+.PHONY: public-rest-ready public-rest-core public-rest-functions public-rest-dotenv
+diff-test-public-rest: public-rest-dotenv public-rest-core public-rest-functions
+
+PORTCTL ?= $(HOME)/.agents/skills/port-registry/scripts/portctl.py
+public-rest-dotenv: public-rest-ready
+	pict-check verification/pict/functions-dotenv-unquoted-space.pict verification/pict/functions-dotenv-unquoted-space.seed.tsv verification/pict/functions-dotenv-unquoted-space.tsv
+	python3 -B test/differential/functions_dotenv_unquoted_space.py --native build/femu_cli --reference "$(PUBLIC_REST_REFERENCE)" --node-modules "$(FEMU_REFERENCE_REPO)/conformance/node_modules" --portctl "$(PORTCTL)"
+	@echo "[public-rest] ok functions_dotenv_unquoted_space.py"
 
 PUBLIC_REST_REFERENCE = $(or $(FEMU_FIREEMU_REFERENCE),$(FEMU_REFERENCE_REPO)/target/debug/fireemu)
 
@@ -500,101 +528,105 @@ public-rest-ready: build/femu_cli
 
 public-rest-core: public-rest-ready
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$(PUBLIC_REST_REFERENCE)"; \
+	queue_pr() { id="$$1"; shift; printf '%s\0' "$$id" "$$#" "$$@"; }; run_pr() { queue_pr "$$@"; }; \
 	FIREEMU_RUNNER_NODE="$${FIREEMU_RUNNER_NODE:-$$repo/tools/runner-node/index.mjs}"; export FIREEMU_RUNNER_NODE; \
 	python3 scripts/gen-config-show-schema.py --reference "$$repo" --check; \
-	for name in remote_config hosting cli_up_banner cli_output_all cli_hub_clients cli_doctor cli_init_help cli_exec cli_config cli_seed control_browser_refusal functions_control_headers firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_read_floor firestore_rules_compile_errors firestore_rest_parse_errors firestore_rest_json_syntax rest_json_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh named_listen named_db_scope firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_listen_unary firestore_rest_unary firestore_partition_unary firestore_grpc_partition firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors firestore_rest_path_escapes cli_only ui_functions_console ui_service_selection ui_pubsub_database exec_selected_hosts firebase_project_alias cli_port_flags cli_config_number cli_config_cap functions_isolation_config cli_toml_number cli_toml_text cli_mfa_toml cli_cors_toml clock_calendar_duration clock_calendar_target clock_preview named_calendar named_session_clock_advance cli_source_display config_show_views config_show_schema config_show_text config_show_appcheck cli_accounts_document cli_mfa_year storage_copy_generation storage_language storage_version_target storage_793_list storage_entry storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_disposition storage_form_upload storage_metadata_controls storage_xml_put_delete storage_raw_route storage_default_encoding storage_metadata_put storage_upload_empty storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection cli_auth_file_attributes cli_auth_attribute_numbers auth_attributes_text auth_attribute_precedence config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display auth_signin_config auth_authorized_domains auth_token_flags auth_require_api_key auth_multitenant_config auth_password_policy auth_totp_config firestore_listen_stream_lifetime firestore_location_limits auth_quota_config auth_blocking_config firestore_enforce_limits functions_blocking_token rules_denial_log auth_overrides auth_tenants auth_providers_seed auth_signup_quota auth_multi_api_key firestore_bulk_delete events_config network_hosts firestore_export_import ui_mint_token daemon_ui_port daemon_hub pubsub_rest_unsigned pubsub_named_control pubsub_project_reset pubsub_snapshot_clock http1_rfc9112_errors auth_provider_configs_emulator functions_blocking_signer; do \
-		FEMU_FUNCTIONS_SDK="$$repo/conformance/node_modules" python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
-	done; \
-	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --offset-only; \
-	python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --offset-only; \
-	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --sort-name-only; \
-	python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --sort-name-only; \
-	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --remove-only; \
-	python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --remove-only; \
-	python3 -B test/differential/auth_mfa_config_show.py build/femu_cli "$$rust" --show-only; \
-	python3 test/differential/firestore_batch_write.py build/femu_cli "$$rust" --conformance "$$repo/conformance"; \
-	python3 test/differential/firestore_query_diagnostics.py build/femu_cli "$$rust" "$$repo"; \
-	python3 test/differential/cli_auth_phone_accounts.py --native build/femu_cli --reference "$$rust"; \
-	python3 test/differential/auth_lookup_string_selectors.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/test_auth_batch_transport.py; \
-	python3 -B test/differential/test_pubsub_unsigned_transport.py; \
-	python3 -B test/differential/auth_mfa_import_display.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/auth_batch_row_shapes.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/auth_batch_millis.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/auth_batch_sanity.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/auth_batch_priority.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/auth_batch_options.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/auth_email_case.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/auth_admin_query.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/auth_email_links.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/cli_auth_file_defaults.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/cli_auth_updated_settings.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/cli_auth_file_providers.py build/femu_cli "$$rust"; \
-	python3 -B test/differential/cli_auth_activity_times.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/cli_auth_mfa_artifact.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/cli_auth_exact_sidecar.py --native build/femu_cli --reference "$$rust"; \
-	python3 -B test/differential/cli_auth_file_roundtrip.py --native build/femu_cli --reference "$$rust"; \
 	env -u MAKEFLAGS -u MFLAGS python3 -B scripts/gen-auth-lowercase.py --check --reference "$$repo"; \
-	python3 test/differential/auth_provider_display_types.py --native build/femu_cli --reference "$$rust"; \
-	python3 test/differential/auth_provider_display.py --native build/femu_cli --reference "$$rust"; \
-	python3 test/differential/auth_batch_primary_phones.py --native build/femu_cli --reference "$$rust"; \
-	python3 test/differential/cli_auth_shared_phone_writes.py --native build/femu_cli --reference "$$rust"; \
-	python3 test/differential/rtdb_filtered_events.py "$$rust" build/femu_cli; \
-	python3 test/differential/rtdb_ws.py "$$rust" build/femu_cli; \
-	python3 test/differential/rtdb_lp.py "$$rust" build/femu_cli; \
-	python3 test/differential/rtdb_coverage.py "$$rust" build/femu_cli; \
-	python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli
+	{ for name in remote_config hosting cli_up_banner cli_output_all cli_hub_clients cli_doctor cli_init_help cli_exec cli_config cli_seed control_browser_refusal functions_control_headers firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_read_floor firestore_rules_compile_errors firestore_http_boundaries firestore_rest_parse_errors firestore_rest_json_syntax rest_json_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh named_listen named_db_scope firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_listen_unary firestore_rest_unary firestore_partition_unary firestore_grpc_partition firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors firestore_rest_path_escapes cli_only ui_functions_console ui_service_selection ui_pubsub_database exec_selected_hosts firebase_project_alias cli_port_flags cli_config_number cli_config_cap functions_isolation_config cli_toml_number cli_toml_text cli_mfa_toml cli_cors_toml clock_calendar_duration clock_calendar_target clock_preview named_calendar named_session_clock_advance cli_source_display config_show_views config_show_schema config_show_text config_show_appcheck cli_accounts_document cli_mfa_year storage_copy_generation storage_language storage_version_target storage_793_list storage_entry storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_disposition storage_form_upload storage_metadata_controls storage_xml_put_delete storage_raw_route storage_default_encoding storage_metadata_put storage_upload_empty storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection cli_auth_file_attributes cli_auth_attribute_numbers auth_attributes_text auth_attribute_precedence config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display auth_signin_config auth_authorized_domains auth_token_flags auth_require_api_key auth_multitenant_config auth_password_policy auth_totp_config firestore_listen_stream_lifetime firestore_location_limits auth_quota_config auth_blocking_config firestore_enforce_limits functions_blocking_token rules_denial_log auth_overrides auth_tenants auth_providers_seed auth_signup_quota auth_multi_api_key firestore_bulk_delete events_config network_hosts firestore_export_import ui_mint_token daemon_ui_port daemon_hub pubsub_rest_unsigned pubsub_named_control pubsub_project_reset pubsub_snapshot_clock http1_rfc9112_errors auth_provider_configs_emulator functions_blocking_signer; do \
+		queue_pr "$$name.py" env FEMU_FUNCTIONS_SDK="$$repo/conformance/node_modules" python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
+	done; \
+	run_pr firestore_enterprise_pipeline.py#offset-only python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --offset-only; \
+	run_pr firestore_enterprise_pipeline_grpc.py#offset-only python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --offset-only; \
+	run_pr firestore_enterprise_pipeline.py#sort-name-only python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --sort-name-only; \
+	run_pr firestore_enterprise_pipeline_grpc.py#sort-name-only python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --sort-name-only; \
+	run_pr firestore_enterprise_pipeline.py#remove-only python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$$rust" --remove-only; \
+	run_pr firestore_enterprise_pipeline_grpc.py#remove-only python3 -B test/differential/firestore_enterprise_pipeline_grpc.py build/femu_cli "$$rust" --remove-only; \
+	run_pr auth_mfa_config_show.py python3 -B test/differential/auth_mfa_config_show.py build/femu_cli "$$rust" --show-only; \
+	run_pr firestore_batch_write.py python3 test/differential/firestore_batch_write.py build/femu_cli "$$rust" --conformance "$$repo/conformance"; \
+	run_pr firestore_query_diagnostics.py python3 test/differential/firestore_query_diagnostics.py build/femu_cli "$$rust" "$$repo"; \
+	run_pr cli_auth_phone_accounts.py python3 test/differential/cli_auth_phone_accounts.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_lookup_string_selectors.py python3 test/differential/auth_lookup_string_selectors.py --native build/femu_cli --reference "$$rust"; \
+	run_pr test_auth_batch_transport.py python3 -B test/differential/test_auth_batch_transport.py; \
+	run_pr test_pubsub_unsigned_transport.py python3 -B test/differential/test_pubsub_unsigned_transport.py; \
+	run_pr auth_mfa_import_display.py python3 -B test/differential/auth_mfa_import_display.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_batch_row_shapes.py python3 -B test/differential/auth_batch_row_shapes.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_batch_millis.py python3 -B test/differential/auth_batch_millis.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_batch_sanity.py python3 -B test/differential/auth_batch_sanity.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_batch_priority.py python3 -B test/differential/auth_batch_priority.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_batch_options.py python3 -B test/differential/auth_batch_options.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_email_case.py python3 -B test/differential/auth_email_case.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_admin_query.py python3 -B test/differential/auth_admin_query.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_email_links.py python3 -B test/differential/auth_email_links.py --native build/femu_cli --reference "$$rust"; \
+	run_pr cli_auth_file_defaults.py python3 -B test/differential/cli_auth_file_defaults.py --native build/femu_cli --reference "$$rust"; \
+	run_pr cli_auth_updated_settings.py python3 -B test/differential/cli_auth_updated_settings.py --native build/femu_cli --reference "$$rust"; \
+	run_pr cli_auth_file_providers.py python3 -B test/differential/cli_auth_file_providers.py build/femu_cli "$$rust"; \
+	run_pr cli_auth_activity_times.py python3 -B test/differential/cli_auth_activity_times.py --native build/femu_cli --reference "$$rust"; \
+	run_pr cli_auth_mfa_artifact.py python3 -B test/differential/cli_auth_mfa_artifact.py --native build/femu_cli --reference "$$rust"; \
+	run_pr cli_auth_exact_sidecar.py python3 -B test/differential/cli_auth_exact_sidecar.py --native build/femu_cli --reference "$$rust"; \
+	run_pr cli_auth_file_roundtrip.py python3 -B test/differential/cli_auth_file_roundtrip.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_provider_display_types.py python3 test/differential/auth_provider_display_types.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_provider_display.py python3 test/differential/auth_provider_display.py --native build/femu_cli --reference "$$rust"; \
+	run_pr auth_batch_primary_phones.py python3 test/differential/auth_batch_primary_phones.py --native build/femu_cli --reference "$$rust"; \
+	run_pr cli_auth_shared_phone_writes.py python3 test/differential/cli_auth_shared_phone_writes.py --native build/femu_cli --reference "$$rust"; \
+	run_pr rtdb_filtered_events.py python3 test/differential/rtdb_filtered_events.py "$$rust" build/femu_cli; \
+	run_pr rtdb_ws.py python3 test/differential/rtdb_ws.py "$$rust" build/femu_cli; \
+	run_pr rtdb_lp.py python3 test/differential/rtdb_lp.py "$$rust" build/femu_cli; \
+	run_pr rtdb_coverage.py python3 test/differential/rtdb_coverage.py "$$rust" build/femu_cli; \
+	run_pr tasks_get_lifecycle.py python3 test/differential/tasks_get_lifecycle.py "$$repo" --native build/femu_cli --reference "$$rust"; \
+	printf 'end\0'; } | python3 -B scripts/run-public-rest.py
 
 public-rest-functions: public-rest-ready
 	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$(PUBLIC_REST_REFERENCE)"; \
+	queue_pr() { id="$$1"; shift; printf '%s\0' "$$id" "$$#" "$$@"; }; run_pr() { queue_pr "$$@"; }; \
 	FIREEMU_RUNNER_NODE="$${FIREEMU_RUNNER_NODE:-$$repo/tools/runner-node/index.mjs}"; export FIREEMU_RUNNER_NODE; \
 	if command -v volta >/dev/null 2>&1; then real_node="$$(volta which node 2>/dev/null || true)"; if [ -n "$$real_node" ]; then PATH="$$(dirname "$$real_node"):$$PATH"; export PATH; fi; fi; \
-	FEMU_FUNCTIONS_SDK="$$repo/conformance/node_modules" python3 -B test/differential/daemon_logging.py build/femu_cli "$$rust"; \
-	python3 -B test/differential/hosting.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/eventarc.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	FIREEMU_REFERENCE="$$rust" python3 -B test/differential/functions_python.py; \
-	python3 test/differential/functions_outbox_records.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/firebase_listener_ports.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_storage_endpoint.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_control_failure_counters.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_selected_hosts.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_isolation.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_isolation_status.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_isolation_manifest.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_isolation_cold_clock.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_task_run_now.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_task_manual_state.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_retry_idle.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_json_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_provision.py build/femu_cli "$$rust"; \
-	python3 -B test/differential/functions_scheduled_topic.py build/femu_cli "$$rust"; \
-	python3 -B test/differential/functions_subscription.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_schedule_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_schedule_retry_display.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_public_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_publish_capacity.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_schedule_zone.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_schedule_limits.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_schedule_retry.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_scheduler_zone_config.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_firestore_mask.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_publish_check.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_retry_defaults.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_retry_gaps.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_clock_mode.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_unserved.py build/femu_cli "$$rust"; \
-	python3 -B test/differential/functions_products.py build/femu_cli "$$rust"; \
-	python3 -B test/differential/functions_remote_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_publish_ids.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_task_lookup.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_task_route.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_control_view.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_await_options.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_named_wait.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/storage_event_data.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_schedule_precision.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 -B test/differential/functions_schedule_order.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
-	python3 test/differential/functions_ui_history.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"
+	{ run_pr daemon_logging.py env FEMU_FUNCTIONS_SDK="$$repo/conformance/node_modules" python3 -B test/differential/daemon_logging.py build/femu_cli "$$rust"; \
+	run_pr hosting-functions-sdk python3 -B test/differential/hosting.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr eventarc.py python3 -B test/differential/eventarc.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_python.py env FIREEMU_REFERENCE="$$rust" python3 -B test/differential/functions_python.py; \
+	run_pr functions_outbox_records.py python3 test/differential/functions_outbox_records.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr firebase_listener_ports.py python3 -B test/differential/firebase_listener_ports.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_storage_endpoint.py python3 -B test/differential/functions_storage_endpoint.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_control_failure_counters.py python3 -B test/differential/functions_control_failure_counters.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_selected_hosts.py python3 -B test/differential/functions_selected_hosts.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_isolation.py python3 -B test/differential/functions_isolation.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_isolation_status.py python3 -B test/differential/functions_isolation_status.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_isolation_manifest.py python3 -B test/differential/functions_isolation_manifest.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_isolation_cold_clock.py python3 -B test/differential/functions_isolation_cold_clock.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_task_run_now.py python3 -B test/differential/functions_task_run_now.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_task_manual_state.py python3 -B test/differential/functions_task_manual_state.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_retry_idle.py python3 -B test/differential/functions_retry_idle.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_json_publish.py python3 -B test/differential/functions_json_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_provision.py python3 -B test/differential/functions_provision.py build/femu_cli "$$rust"; \
+	run_pr functions_scheduled_topic.py python3 -B test/differential/functions_scheduled_topic.py build/femu_cli "$$rust"; \
+	run_pr functions_subscription.py python3 -B test/differential/functions_subscription.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_schedule_publish.py python3 -B test/differential/functions_schedule_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_schedule_retry_display.py python3 -B test/differential/functions_schedule_retry_display.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_public_publish.py python3 -B test/differential/functions_public_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_publish_capacity.py python3 -B test/differential/functions_publish_capacity.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_schedule_zone.py python3 -B test/differential/functions_schedule_zone.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_schedule_limits.py python3 -B test/differential/functions_schedule_limits.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_schedule_retry.py python3 -B test/differential/functions_schedule_retry.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_scheduler_zone_config.py python3 -B test/differential/functions_scheduler_zone_config.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_firestore_mask.py python3 -B test/differential/functions_firestore_mask.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_publish_check.py python3 -B test/differential/functions_publish_check.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_retry_defaults.py python3 -B test/differential/functions_retry_defaults.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_retry_gaps.py python3 -B test/differential/functions_retry_gaps.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_clock_mode.py python3 -B test/differential/functions_clock_mode.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_unserved.py python3 -B test/differential/functions_unserved.py build/femu_cli "$$rust"; \
+	run_pr functions_products.py python3 -B test/differential/functions_products.py build/femu_cli "$$rust"; \
+	run_pr functions_remote_publish.py python3 -B test/differential/functions_remote_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_publish_ids.py python3 -B test/differential/functions_publish_ids.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_task_lookup.py python3 -B test/differential/functions_task_lookup.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_task_route.py python3 -B test/differential/functions_task_route.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_control_view.py python3 -B test/differential/functions_control_view.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_await_options.py python3 -B test/differential/functions_await_options.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_named_wait.py python3 -B test/differential/functions_named_wait.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr storage_event_data.py python3 -B test/differential/storage_event_data.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_schedule_precision.py python3 -B test/differential/functions_schedule_precision.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_schedule_order.py python3 -B test/differential/functions_schedule_order.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_ui_history.py python3 test/differential/functions_ui_history.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	printf 'end\0'; } | python3 -B scripts/run-public-rest.py
 
 bench: build/femu_cli
 	sh scripts/run-bench.sh
@@ -687,6 +719,11 @@ verify-all:
 	sh scripts/verify-all.sh $(VERIFY_ARGS)
 
 # The same gates one after another (plain make dependencies; useful when debugging a single failing layer).
+ifneq ($(filter verify-all-serial,$(MAKECMDGOALS)),)
+ifneq ($(FEMU_CBMC_ONLY),)
+$(error verify-all-serial requires the entire CBMC registry. Unset FEMU_CBMC_ONLY)
+endif
+endif
 verify-all-serial: test-cbmc-program verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test test-asan fuzz-replay diff-test
 
 clean:
@@ -705,7 +742,7 @@ WIN_OBJS := $(CLI_OBJS:$(OBJ_ROOT)/cli/%=$(WIN_ROOT)/%) $(WIN_ROOT)/native/os/fe
 -include $(wildcard $(WIN_OBJS:.o=.d))
 $(WIN_ROOT)/%.o: %.c native/os/femu_win32_compat.h
 	@mkdir -p $(dir $@)
-	$(WIN_CC) $(CFLAGS) $(filter-out $(ICU_CFLAGS),$(CPPFLAGS)) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
+	$(WIN_CC) $(CFLAGS) $(CPPFLAGS) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
 
 .PHONY: win32-link
 build/femu_cli.exe: $(WIN_OBJS) win32-link
@@ -743,8 +780,7 @@ build/conformance/google_json.so: native/json/femu_google_json.c native/json/fem
 .PHONY: conformance-google-json
 conformance: conformance-google-json
 conformance-google-json: build/conformance/google_json.so
-	CARGO_BUILD_JOBS=4 cargo build --locked --manifest-path tools/diff-oracle/Cargo.toml
-	python3 test/conformance/compare_google_json.py $< tools/diff-oracle/target/debug/femu-diff-oracle
+	$(WITH_DIFF_DEBUG) python3 test/conformance/compare_google_json.py $< @oracle@
 
 .PHONY: diff-google-json
 diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-google-json)
@@ -758,10 +794,9 @@ build/conformance/json_esf_driver: $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,test/confo
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
 conformance-json-esf: build/conformance/json_esf_driver
-	cargo build --locked -j4 --manifest-path tools/diff-oracle/Cargo.toml
 	pict verification/pict/json-esf-diagnostics.pict /e:verification/pict/json-esf-diagnostics.seed.tsv > build/conformance/json-esf.tsv
 	pict-check verification/pict/json-esf-diagnostics.pict verification/pict/json-esf-diagnostics.seed.tsv build/conformance/json-esf.tsv
-	python3 -B test/conformance/compare_json_esf.py
+	$(WITH_DIFF_DEBUG) python3 -B test/conformance/compare_json_esf.py @oracle@
 
 build/conformance/toml_raw_dump: $(OBJ_ROOT)/cli/test/conformance/toml_raw_dump.o $(CONFORMANCE_LIB_OBJS)
 	@mkdir -p build/conformance
@@ -791,11 +826,11 @@ build/conformance/toml_library_driver: $(OBJ_ROOT)/cli/test/conformance/toml_lib
 
 .PHONY: conformance-toml-library
 conformance: conformance-toml-library
-conformance-toml-library: build/conformance/toml_library_driver conformance-oracle
+conformance-toml-library: build/conformance/toml_library_driver
 	pict verification/pict/toml-library-diagnostics.pict /e:verification/pict/toml-library-diagnostics.seed.tsv > build/conformance/toml-library.tsv
 	pict-check verification/pict/toml-library-diagnostics.pict verification/pict/toml-library-diagnostics.seed.tsv build/conformance/toml-library.tsv
 	diff -u verification/pict/toml-library-diagnostics.tsv build/conformance/toml-library.tsv
-	python3 -B test/conformance/compare_toml_library.py
+	$(WITH_ORACLE) python3 -B test/conformance/compare_toml_library.py
 
 .PHONY: conformance-toml-spec
 conformance-toml-spec: build/conformance/toml_library_driver
@@ -815,9 +850,12 @@ check-toml-values:
 	pict-check verification/pict/toml-values.pict verification/pict/toml-values.seed.tsv build/conformance/toml-values.tsv
 	diff -u verification/pict/toml-values.tsv build/conformance/toml-values.tsv
 
-.PHONY: conformance-cel-programs conformance-oracle-sources
+.PHONY: conformance-cel-programs conformance-oracle-sources conformance-oracle-deps
 conformance-oracle-sources:
 	python3 -B test/conformance/check_oracle_sources.py
+
+conformance-oracle-deps:
+	python3 -B test/conformance/check_oracle_deps.py
 
 build/conformance/cel_program_driver: test/conformance/cel_program_driver.c $(filter-out $(OBJ_ROOT)/cli/tools/%,$(CLI_OBJS))
 	mkdir -p build/conformance
@@ -826,10 +864,9 @@ build/conformance/cel_program_driver: test/conformance/cel_program_driver.c $(fi
 conformance-cel-programs: build/conformance/cel_program_driver
 	cd test/external/cel-spec && shasum -a 256 -c SHA256SUMS && python3 extract.py | cmp - selected.json
 	cd verification/pict && pict-check rules_layers.pict rules_layers.seed.tsv rules_layers.tsv
-	cargo build --release --manifest-path tools/diff-oracle/Cargo.toml
-	python3 test/conformance/compare_cel_programs.py $< tools/diff-oracle/target/release/femu-diff-oracle
+	$(WITH_DIFF_RELEASE) python3 test/conformance/compare_cel_programs.py $< @oracle@
 
-conformance: conformance-oracle-sources conformance-cel-programs
+conformance: conformance-oracle-sources conformance-oracle-deps conformance-cel-programs
 
 .PHONY: conformance-proto-diag
 PROTO_DIAG_PY = uv run --with protobuf==7.37.0 --with hpack==4.2.0 python -B test/conformance/proto_diag.py
@@ -846,10 +883,10 @@ build/conformance/proto_diag: build/proto_schema.inc test/conformance/proto_diag
 	$(CC) $(CPPFLAGS) $(CFLAGS) -UNDEBUG -Ibuild $(filter %.c %.o,$^) -o $@
 
 conformance-proto-diag: build/conformance/proto_diag
+	cmp build/proto_schema.inc native/codec/femu_pb_schema.inc
 	pict verification/pict/proto_diag.pict /e:verification/pict/proto_diag.seed.tsv >build/proto_diag.tsv
 	pict-check verification/pict/proto_diag.pict verification/pict/proto_diag.seed.tsv build/proto_diag.tsv
-	cargo build --locked --release --manifest-path tools/diff-oracle/Cargo.toml
-	$(PROTO_DIAG_PY) $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)/release/femu-diff-oracle
+	$(WITH_DIFF_RELEASE) $(PROTO_DIAG_PY) @oracle@
 
 .PHONY: conformance-grpc-diag
 build/conformance/grpc_diag_driver: test/conformance/grpc_diag_driver.c native/wire/femu_grpc_diag.c native/wire/femu_grpc_diag.h native/wire/femu_wire.c native/wire/generated/FemuWireSpec.c $(BASE_SRCS)
@@ -857,8 +894,7 @@ build/conformance/grpc_diag_driver: test/conformance/grpc_diag_driver.c native/w
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
 
 conformance-grpc-diag: build/conformance/grpc_diag_driver
-	cargo build --locked --manifest-path tools/grpc-oracle/Cargo.toml --target-dir build/grpc-oracle
-	python3 -B test/conformance/grpc_diag.py
+	python3 -B test/conformance/run_with_oracle.py --grpc build/grpc-oracle python3 -B test/conformance/grpc_diag.py @oracle@
 
 # Aggregate conformance tiers and machine-generated conformance report.
 # - `conformance`: fast standalone spec/library suites (plus diff-pipeline-double; no VM or full public-rest matrix).
@@ -869,9 +905,30 @@ conformance-grpc-diag: build/conformance/grpc_diag_driver
 # - `conformance-all`: umbrella target covering every conformance and differential tier.
 # - `conformance-report`: checks test/conformance/report_manifest.json completeness against Makefile, runs
 #   eligible targets, and writes build/conformance-report.{md,json}.
+.PHONY: conformance-re2-exhaustive conformance-ws-autobahn
+conformance-re2-exhaustive: build/conformance/re2_driver
+	cd verification/pict && pict-check re2_partial.pict re2_partial.seed.tsv re2_partial.tsv
+	$(WITH_ORACLE) python3 -B test/conformance/compare_re2.py --exhaustive all
+
+conformance-ws-autobahn:
+	sh scripts/conformance-ws-autobahn.sh
+
 .PHONY: conformance-reference conformance-slow conformance-all conformance-report verify-all-conformance verify-all-full
 conformance: diff-pipeline-double
-conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0794 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
+conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0800 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
+conformance-slow: conformance-h2spec conformance-ws-autobahn conformance-re2-exhaustive diff-test-public-rest
+.PHONY: conformance-reference conformance-slow conformance-all conformance-report conformance-sdk verify-all-conformance verify-all-full
+conformance: diff-pipeline-double
+.PHONY: conformance-storage-xml-mpu-sdk
+conformance: conformance-storage-xml-mpu-sdk
+conformance-storage-xml-mpu-sdk: build/femu_cli
+	PYTHONDONTWRITEBYTECODE=1 uv run --no-project --no-build --python 3.12 test/sdk/storage_xml_mpu.py build/femu_cli
+
+conformance-sdk: build/femu_cli
+	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
+	python3 -B test/conformance/sdk_interop.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-sdk conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0800 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
 conformance-slow: conformance-h2spec diff-test-public-rest
 conformance-all: conformance conformance-reference conformance-slow
 
@@ -884,5 +941,159 @@ verify-all-conformance:
 verify-all-full:
 	sh scripts/verify-all.sh --all $(VERIFY_ARGS)
 
+# Everything a merge into main needs, each check once: see scripts/verify-all.sh --milestone.
+.PHONY: verify-milestone
+verify-milestone:
+	sh scripts/verify-all.sh --milestone $(VERIFY_ARGS)
+
 # The protobuf and gRPC framing library comparisons need no Rust binary.
 conformance: conformance-proto-diag conformance-grpc-diag
+
+OWN_GRAMMAR_OBJS := $(addprefix $(OBJ_ROOT)/cli/test/conformance/own_,auth.o event.o rtdb.o)
+-include $(OWN_GRAMMAR_OBJS:.o=.d)
+build/conformance/own_grammars_driver: $(OWN_GRAMMAR_OBJS)
+.PHONY: conformance-own-grammars
+conformance: conformance-own-grammars
+conformance-own-grammars: build/conformance/own_grammars_driver
+	$(WITH_DIFF_DEBUG) python3 test/conformance/compare_own_grammars.py $< @oracle@
+
+OWN_CBMC = PATH="/usr/bin:$$PATH" cbmc -DFEMU_SCALAR_SCANS $(CPPFLAGS) --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null
+.PHONY: verify-own-grammars
+verify-own-grammars:
+	$(OWN_CBMC) verification/cbmc/verify_auth_custom_attributes.c --function proof_auth_custom_attributes --unwind 8 --unwindset __builtin___vsnprintf_chk.0:321,__builtin___vsnprintf_chk.1:321
+	$(OWN_CBMC) verification/cbmc/verify_own_rtdb.c --function proof_own_rtdb --unwind 4 --unwindset strlen.0:10,__builtin___vsnprintf_chk.1:201 --slice-formula
+	$(OWN_CBMC) verification/cbmc/own_event.c --unwind 5 --unwindset __builtin___strcpy_chk.0:32 --drop-unused-functions --object-bits 12 --slice-formula
+	$(OWN_CBMC) verification/cbmc/own_event.c --function proof_eventarc_leaf --unwind 5 --unwindset __builtin___strcpy_chk.0:32,strchr.0:22 --drop-unused-functions --object-bits 12 --slice-formula
+.PHONY: conformance-proto-priority conformance-proto-binary
+conformance-reference: conformance-proto-priority
+conformance-slow: conformance-proto-binary
+
+conformance-proto-priority: build/femu_cli
+	pict-check verification/pict/proto_priority.pict verification/pict/proto_priority.seed.tsv verification/pict/proto_priority.tsv
+	PYTHONDONTWRITEBYTECODE=1 uv run --with hpack==4.2.0 python test/conformance/proto_grpc_conformance.py --priority
+
+conformance-proto-binary:
+	pict-check verification/pict/proto_binary.pict verification/pict/proto_binary.seed.tsv verification/pict/proto_binary.tsv
+	bash test/external/protobuf/prepare.sh
+
+.PHONY: conformance-unicode
+conformance: conformance-unicode
+conformance-unicode: build/conformance/unicode_driver build/conformance/query_driver
+	python3 scripts/generate-unicode.py --check
+	python3 -B test/conformance/compare_unicode.py
+
+build/conformance/unicode_driver: test/conformance/unicode_driver.c native/base/femu_unicode.h native/base/femu_unicode_data.inc native/base/femu_arena.c native/base/femu_slice.h
+	@mkdir -p build/conformance
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< native/base/femu_arena.c $(LDFLAGS) -o $@
+
+.PHONY: conformance-http-sig
+conformance: conformance-http-sig
+conformance-http-sig: build/conformance/http_sig_driver
+	$(WITH_HTTP_SIG) python3 test/conformance/http_sig.py
+
+build/conformance/http_sig_driver: test/conformance/http_sig_driver.c $(OBJ_ROOT)/cli/test/conformance/http_related.o native/hosting/femu_hosting.c native/hosting/femu_hosting_date.h $(filter-out $(OBJ_ROOT)/cli/tools/% $(OBJ_ROOT)/cli/native/hosting/femu_hosting.o $(OBJ_ROOT)/cli/native/services/femu_storage.o,$(CLI_OBJS))
+	mkdir -p build/conformance
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(filter %.o,$^) $(LDFLAGS) $(LDLIBS) -o $@
+
+.PHONY: verify-hosting-date
+verify-hosting-date:
+	mkdir -p build/conformance
+	$(CC) -std=c11 -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 -E -Inative/hosting verification/cbmc/verify_hosting_date.c > build/conformance/hosting_date.i
+	cbmc build/conformance/hosting_date.i --function proof_hosting_date --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null --unwind 8
+# Standalone provenance and library checks.
+PROVENANCE_REPO = $(or $(FEMU_REFERENCE_REPO),$(HOME)/work/firebase-emulator)
+.PHONY: conformance-managed conformance-seeded conformance-pretty conformance-character conformance-data conformance-schedule
+conformance: conformance-pretty conformance-character conformance-managed conformance-seeded conformance-schedule
+conformance-oracle-sources: conformance-data
+
+build/conformance/managed-journal: tools/managed-journal/main.go tools/managed-journal/go.mod tools/managed-journal/go.sum
+	@mkdir -p build/conformance
+	cd tools/managed-journal && go build -mod=readonly -o ../../$@ .
+
+conformance-managed: build/conformance/managed_driver build/conformance/managed-journal
+	python3 test/conformance/compare_managed.py "$(PROVENANCE_REPO)"
+
+conformance-seeded: build/conformance/seeded_driver
+	$(WITH_ORACLE) python3 test/conformance/compare_seeded.py
+
+build/conformance/seeded_driver: $(OBJ_ROOT)/cli/test/conformance/seeded_driver.o $(OBJ_ROOT)/cli/native/crypto/generated/FemuCrypto.o $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(BASE_SRCS) $(JSON_SRCS))
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+conformance-data:
+	python3 -B test/conformance/check_data_sources.py
+	python3 -B scripts/gen-content-types.py --check
+
+conformance-pretty: build/conformance/pretty_driver
+	$(WITH_ORACLE) python3 -B test/conformance/compare_pretty.py
+
+build/conformance/character_driver: $(OBJ_ROOT)/cli/test/conformance/character_driver.o $(filter-out %/femu_rtdb_rules_regex.o,$(CONFORMANCE_LIB_OBJS))
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+conformance-character: build/conformance/character_driver
+	java test/conformance/CharacterCheck.java
+
+conformance-schedule: build/femu_cli
+	mkdir -p build/schedule
+	cp "$(PROVENANCE_REPO)/crates/fireemu-core-functions/src/cron.rs" "$(PROVENANCE_REPO)/crates/fireemu-core-functions/src/env.rs" "$(PROVENANCE_REPO)/crates/fireemu-core-types/src/time.rs" tools/schedule/reference.rs build/schedule/
+	rustc --edition 2024 build/schedule/reference.rs -o build/schedule-oracle
+	cd tools/schedule && go build -mod=readonly -o ../../build/cron-oracle .
+	python3 test/conformance/compare_schedule.py build/femu_cli "$(PROVENANCE_REPO)"
+QUERY_OBJS := $(filter-out %/femu_fs_pipeline.o %/femu_remote_config_http.o,$(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS)))
+build/conformance/query_driver: test/conformance/query_driver.c native/base/femu_unicode.h native/base/femu_unicode_data.inc native/services/femu_fs_pipeline.c native/services/femu_remote_config_http.c $(QUERY_OBJS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(QUERY_OBJS) $(LDFLAGS) $(LDLIBS) -o $@
+
+.PHONY: diff-query-fuzz
+conformance: diff-query-fuzz
+diff-test: diff-query-fuzz
+QUERY_ORACLE_DIR ?= $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)
+diff-query-fuzz: build/femu_cli build/conformance/query_driver build/conformance/misc_driver
+	$(WITH_DIFF_DEBUG) python3 -B test/conformance/compare_query.py @oracle@ $(QUERY_FUZZ_INPUT)
+
+.PHONY: diff-query-transform
+conformance-reference: diff-query-transform
+diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-query-transform)
+diff-query-transform: build/femu_cli
+	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
+	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" --transform-only
+
+# RFC 9112 message framing and refusals: the product parser against hyper 1.11.0, httparse, llhttp 9.3.0 and an
+# RFC 9112 model, over the llhttp request corpus, PICT and named framing cases, and seeded mutations.
+.PHONY: conformance-http1-framing
+conformance: conformance-http1-framing
+conformance-http1-framing: build/conformance/http1_framing_driver
+	pict-check verification/pict/http1-framing.pict verification/pict/http1-framing.seed.tsv verification/pict/http1-framing.tsv
+	$(WITH_HTTP_SIG) python3 -B test/conformance/http1_framing.py
+
+build/conformance/http1_framing_driver: test/conformance/http1_framing_driver.c $(filter-out $(OBJ_ROOT)/cli/tools/%,$(CLI_OBJS))
+	mkdir -p build/conformance
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(filter %.o,$^) $(LDFLAGS) $(LDLIBS) -o $@
+# Bounded CBMC proofs for the RFC 9112 framing helpers of native/wire/femu_wire.c.
+HTTP1_FRAMING_PROOFS = proof_content_length:7 proof_content_length_limit:27 proof_transfer_codings:11 proof_transfer_codings_quoted:8 proof_transfer_codings_quoted_comma:17 proof_unsupported_coding:2 proof_transfer_parameters:8 proof_quoted_string:8 proof_chunk_ext:8 proof_absolute_form:16
+# proof_transfer_codings checks the list splitting over bytes without DQUOTE or `;`, so the nested quoted-string and
+# parameter loops run at most once there (their own proofs cover them); unwinding them fully inside the list loop ran for hours.
+# It also checks the exact element count and whether the last element is chunked against a byte-by-byte DFA of the list
+# rule; that roughly doubled its time (about 6.5 to 15 minutes on a loaded M-series machine).
+HTTP1_FRAMING_STUBS = --unwindset http1_quoted_string_end.0:1,http1_parameters_valid.0:2
+.PHONY: verify-http1-framing list-http1-framing prepare-http1-framing
+verify-http1-framing: prepare-http1-framing
+prepare-http1-framing:
+	sh scripts/verify-cbmc.sh --check-registry
+	mkdir -p build/conformance
+	$(CC) -std=c11 -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 -E -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/json -Inative/json/generated -Inative/wire -Inative/wire/generated -Inative/io verification/cbmc/verify_http1_framing.c > build/conformance/http1_framing.i
+verify-http1-framing list-http1-framing:
+	@set -e; for proof in $(HTTP1_FRAMING_PROOFS); do \
+	  extra=; case $${proof%%:*} in proof_transfer_codings) extra="$(HTTP1_FRAMING_STUBS)";; esac; \
+	  set -- "$${proof%%:*}" --unsigned-overflow-check --unwind "$${proof##*:}" $$extra; \
+	  if [ "$@" = list-http1-framing ]; then echo "$$*"; continue; fi; \
+	  cbmc build/conformance/http1_framing.i --function "$$@" --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null >build/conformance/http1_framing_$${proof%%:*}.log 2>&1 || { tail -40 build/conformance/http1_framing_$${proof%%:*}.log; exit 1; }; \
+	  echo "$${proof%%:*}: $$(tail -1 build/conformance/http1_framing_$${proof%%:*}.log)"; \
+	done
+
+endif # port-intensive goals
+
+.PHONY: verify-linux-gcc
+verify-linux-gcc:
+	sh scripts/verify-linux-gcc.sh

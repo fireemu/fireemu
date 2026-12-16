@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "femu_process_group.h"
 #include "femu_cli_exec.h"
 #include "femu_cli_hub_clients.h"
 #include "femu_appcheck.h"
@@ -654,7 +655,7 @@ static bool owner_closed(const execution *x) {
 
 #ifndef _WIN32
 static void child_setup(bool group) {
-  if (group && setpgid(0, 0)) {
+  if (group && femu_process_group_lead(0)) {
     perror("error: setpgid");
     _exit(1);
   }
@@ -766,7 +767,7 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
     fprintf(stderr, "error: cannot start %s: %s (os error %d)\n", args[0], strerror(error), error);
     _exit(1);
   }
-  if (group && setpgid(child, child)) {
+  if (group && femu_process_group_lead(child)) {
     int error = errno;
     /* The child also sets its group before exec. Accept EPERM only after confirming that group. */
     bool grouped = error == EPERM && getpgid(child) == child;

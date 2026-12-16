@@ -406,7 +406,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_pwhash_bcrypt(void) {
       "",
   };
   for (size_t i = 0U; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
-    if (SA3_BC("password123", kBad[i])) fprintf(stderr, "bcrypt accepted %s\n", kBad[i]);
+    if (SA3_BC("password123", kBad[i])) fprintf(stderr, "bcrypt accepted invalid case %zu\n", i);
     CHECK(!SA3_BC("password123", kBad[i]));
   }
 #undef SA3_BC
@@ -1142,6 +1142,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_custom_attributes(void) {
   sat_open(&e, SAC_EXACT);
   CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
                        "{\"localId\":\"ca\",\"email\":\"ca@example.com\",\"password\":\"password123\"}") == 200U);
+  CHECK(sa3_set_attributes(&e, "{a:\"\x7f\"}") == 200U);
+  CHECK(sa3_set_attributes(&e, "{a:\"\xc2\x80\"}") == 200U);
+  CHECK(sac_is(&e, sa3_set_attributes(&e, "{\"a\":1e400"), 400U, "EOFException: End of input at line 1 column 11 path $.a"));
+  CHECK(sac_is(&e, sa3_set_attributes(&e, "1e400 x"), 400U, "malformed JSON at line 1 column 8 path $"));
   CHECK(sa3_set_attributes(&e, "{\"role\":\"editor\",\"level\":3}") == 200U);
   CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "\"customAttributes\":\"{\\\"role\\\":\\\"editor\\\",\\\"level\\\":3}\""));
   CHECK(sa3_sign_in(&e, "ca", "password123", NULL) == 200U);
@@ -1196,20 +1200,20 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_custom_attributes(void) {
       {" {\n $a_1\t\nb",
        "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 3 column 2 path $.$a_1\\nSee "
        "https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
-      /* Every other malformed text gets the bounded generic refusal, which echoes nothing. */
-      {"", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      /* Gson reports the first missing delimiter or incomplete value. */
+      {"", "INVALID_CLAIMS : Not a JSON Object: null"},
       {"not json", "INVALID_CLAIMS : customAttributes must be a JSON object"},
       {"{", "INVALID_CLAIMS : customAttributes must be a JSON object"},
       {"{ ", "INVALID_CLAIMS : customAttributes must be a JSON object"},
       {"{1a b", "INVALID_CLAIMS : customAttributes must be a JSON object"},
       {"{a", "INVALID_CLAIMS : customAttributes must be a JSON object"},
-      {"{a:1", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{a:1", "INVALID_CLAIMS : java.io.EOFException: End of input at line 1 column 5 path $.a"},
       {"{a ", "INVALID_CLAIMS : customAttributes must be a JSON object"},
-      {"{a 1", "INVALID_CLAIMS : customAttributes must be a JSON object"},
-      {"{a \"b\"", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{a 1", "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 5 path $.a\\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
+      {"{a \"b\"", "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 5 path $.a\\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
       {"{\"a\":1,}", "INVALID_CLAIMS : customAttributes must be a JSON object"},
       {"{\"a\":\"\x01\"}", "INVALID_CLAIMS : customAttributes must be a JSON object"},
-      {"{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b", "INVALID_CLAIMS : customAttributes must be a JSON object"},
+      {"{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b", "INVALID_CLAIMS : com.google.gson.stream.MalformedJsonException: Expected ':' at line 1 column 69 path $.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"},
   };
   for (size_t i = 0U; i < sizeof(kRefused) / sizeof(kRefused[0]); i++) {
     if (!sa2_refused_with(&e, sa3_set_attributes(&e, kRefused[i].attributes), kRefused[i].refusal)) fprintf(stderr, "attributes row %zu\n", i);
@@ -1218,11 +1222,11 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_custom_attributes(void) {
   /* A name of 64 characters is still named; `user_id` is not reserved here. */
   CHECK(sac_is(&e, sa3_set_attributes(&e, "{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b"), 400U,
                "column 68 path $.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n"));
-  /* More than 1024 bytes of malformed text are not scanned. */
+  /* Check the original size before decoding any claims. */
   memset(text, ' ', 1040U);
   memcpy(text, "{a", 2U);
   memcpy(text + 1030, "b", 2U);
-  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, text), "INVALID_CLAIMS : customAttributes must be a JSON object"));
+  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, text), "CLAIMS_TOO_LARGE"));
   /* Nothing of the refusals was stored. */
   CHECK(sac_is(&e, sa3_lookup(&e, "\"ca\""), 200U, "vvvv\\\"}\"") && !sac_has(&e, "firebase"));
   CHECK(sa3_set_attributes(&e, "{\"user_id\":\"x\"}") == 200U);
@@ -1504,8 +1508,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_reader_edges(void) {
       {"{a0 b", "column 6 path $.a0\\n"},   {"{a9 b", "column 6 path $.a9\\n"},   {"{a z", "column 5 path $.a\\n"},
       {"{a Z", "column 5 path $.a\\n"},     {"{a A", "column 5 path $.a\\n"},     {"{a a", "column 5 path $.a\\n"},
       {"{a b\nc", "line 1 column 5 path $.a\\n"}, {"{a\nb\n", "line 2 column 2 path $.a\\n"},
-      {"{` b", NULL}, {"{{ b", NULL}, {"{@ b", NULL}, {"{[ b", NULL}, {"{0 b", NULL}, {"{a/ b", NULL}, {"{a: b", NULL},
-      {"{a `", NULL}, {"{a {", NULL}, {"{a @", NULL}, {"{a [", NULL}, {"{a 0", NULL},
+      {"{` b", NULL}, {"{{ b", NULL}, {"{@ b", NULL}, {"{[ b", NULL}, {"{0 b", NULL}, {"{a/ b", "column 4 path $.a\\n"}, {"{a: b", NULL},
+      {"{a `", "column 5 path $.a\\n"}, {"{a {", "column 5 path $.a\\n"}, {"{a @", "column 5 path $.a\\n"}, {"{a [", "column 5 path $.a\\n"}, {"{a 0", "column 5 path $.a\\n"},
   };
   for (size_t i = 0U; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
     uint16_t st = sa3_set_attributes(&e, kNames[i].attributes);
@@ -1514,15 +1518,15 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_reader_edges(void) {
     if (!ok) fprintf(stderr, "name row %zu\n", i);
     CHECK(ok);
   }
-  /* 1024 bytes of malformed text are scanned, 1025 are not. */
+  /* A malformed 1000-byte input is diagnosed, 1001 bytes exceeds the limit. */
   char text[1100];
   memset(text, ' ', sizeof(text));
   memcpy(text, "{a", 2U);
-  memcpy(text + 1023, "b", 2U);
-  CHECK(sac_is(&e, sa3_set_attributes(&e, text), 400U, "at line 1 column 1025 path $.a\\n"));
-  text[1023] = ' ';
-  memcpy(text + 1024, "b", 2U);
-  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, text), kGeneric));
+  memcpy(text + 999, "b", 2U);
+  CHECK(sac_is(&e, sa3_set_attributes(&e, text), 400U, "at line 1 column 1001 path $.a\\n"));
+  text[999] = ' ';
+  memcpy(text + 1000, "b", 2U);
+  CHECK(sa2_refused_with(&e, sa3_set_attributes(&e, text), "CLAIMS_TOO_LARGE"));
 
   /* A row's attributes of one byte are judged as any other. */
   CHECK(sac_is(&e, sac_owner_post(&e, kSa3BatchCreate, "{\"users\":[{\"localId\":\"one\",\"customAttributes\":\"7\"}]}"), 200U,

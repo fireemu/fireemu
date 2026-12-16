@@ -1138,6 +1138,7 @@ static size_t sf3_pb_query(uint8_t *sq, const char *field, uint64_t v, const cha
   size_t fn = fsc_pb_str(from, 0U, 2U, "qn");
   size_t n = fsc_pb_bytes(sq, 0U, 2U, from, fn);
   if (field != NULL) {
+    CHECK(strlen(field) <= sizeof(ref) - 2U); /* One tag and a one-byte length. */
     size_t rn = fsc_pb_str(ref, 0U, 2U, field);
     size_t vn = m5_pb_varint_field(value, 2U, v);           /* Value.integer_value */
     size_t ffn = fsc_pb_bytes(ff, 0U, 1U, ref, rn);         /* FieldFilter.field */
@@ -1147,6 +1148,7 @@ static size_t sf3_pb_query(uint8_t *sq, const char *field, uint64_t v, const cha
     n = fsc_pb_bytes(sq, n, 3U, filter, fin);
   }
   if (order != NULL) {
+    CHECK(strlen(order) <= sizeof(ref) - 2U); /* One tag and a one-byte length. */
     size_t rn = fsc_pb_str(ref, 0U, 2U, order);
     size_t on = fsc_pb_bytes(ord, 0U, 1U, ref, rn);
     on += m5_pb_varint_field(ord + on, 2U, 2U);             /* Order.direction = DESCENDING */
@@ -1221,7 +1223,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(voi
     n = fsc_pb_bytes(req, n, 2U, sq, sn);
     static const uint8_t k_bad[] = {0x08U, 0x80U};
     n = fsc_pb_bytes(req, n, 10U, k_bad, sizeof(k_bad));
-    CHECK(sf3_grpc(&c, "RunQuery", req, n, &msg, NULL) == 3U);
+    CHECK(sf3_grpc(&c, "RunQuery", req, n, &msg, NULL) == FEMU_GRPC_INTERNAL);
+    CHECK(msg && strcmp(msg, "failed to decode Protobuf message: ExplainOptions.analyze: RunQueryRequest.explain_options: invalid varint") == 0);
   }
   /* Count, over gRPC: `StructuredAggregationQuery { 1: query, 3: Aggregation { 1: Count {}, 7: alias } }`. */
   {
@@ -1853,7 +1856,7 @@ static bool sf3_pb_json_is(const char *type, const uint8_t *pb, size_t n, const 
   femu_arena_init(&a, 1U << 16);
   const char *got = femu_fs_admin_grpc_pb_to_json(type, femu_slice_from_bytes(pb, n), &a);
   bool ok = want == NULL ? got == NULL : (got != NULL && strcmp(got, want) == 0);
-  if (!ok) fprintf(stderr, "pb_to_json %s: got %s, want %s\n", type, got ? got : "(null)", want ? want : "(null)");
+  if (!ok) fprintf(stderr, "pb_to_json %s: got %s, want %s\n", type ? type : "(null)", got ? got : "(null)", want ? want : "(null)");
   femu_arena_destroy(&a);
   return ok;
 }
@@ -2507,9 +2510,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
   /* Malformed protobuf, and a name of the wrong wire type. */
   {
     static const uint8_t k_trunc[] = {0x0aU, 0x10U, 'p'};
-    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", k_trunc, sizeof(k_trunc), &msg, NULL) == 3U);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", k_trunc, sizeof(k_trunc), &msg, NULL) == 13U);
+    CHECK(msg && strcmp(msg, "failed to decode Protobuf message: GetDatabaseRequest.name: buffer underflow") == 0);
     static const uint8_t k_varint_name[] = {0x08U, 0x01U};
-    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", k_varint_name, sizeof(k_varint_name), &msg, NULL) == 3U);
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetDatabase", "owner", k_varint_name, sizeof(k_varint_name), &msg, NULL) == 13U);
+    CHECK(msg && strcmp(msg, "failed to decode Protobuf message: GetDatabaseRequest.name: invalid wire type: Varint (expected LengthDelimited)") == 0);
   }
   /* The managed infrastructure and WaitOperation are not served; another service is not this route's. */
   CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetBackup", "owner", req, 0U, &msg, NULL) == 12U);

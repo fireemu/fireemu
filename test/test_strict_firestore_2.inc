@@ -655,9 +655,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_database_lifecycle(
 static void sf2_index_of(sf_ctx_t *c, femu_slice_t op, char *index_path, size_t icap, char *op_path, size_t ocap) {
   char text[600];
   CHECK(sf2_json_str(op, "metadata", "index", &c->arena, text, sizeof(text)));
-  snprintf(index_path, icap, "/v1/%s", text);
+  CHECK((size_t)snprintf(index_path, icap, "/v1/%s", text) < icap);
   CHECK(sf2_json_str(op, NULL, "name", &c->arena, text, sizeof(text)));
-  snprintf(op_path, ocap, "/v1/%s", text);
+  CHECK((size_t)snprintf(op_path, ocap, "/v1/%s", text) < ocap);
 }
 
 /* Reference `admin/index_rest.rs` (`parse_index`, `create_index`, `route`, `operation_json`) and `indexes.rs` (the
@@ -678,7 +678,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_indexes(void) {
     CHECK(fsc_has(rb, "\"state\":\"INITIALIZING\""));
     sf2_index_of(&c, rb, index_path, sizeof(index_path), op_path, sizeof(op_path));
     CHECK(strncmp(index_path, "/v1/projects/p1/databases/(default)/collectionGroups/items/indexes/", 67U) == 0);
-    snprintf(first_id, sizeof(first_id), "%s", index_path + 67);
+    CHECK((size_t)snprintf(first_id, sizeof(first_id), "%s", index_path + 67) < sizeof(first_id));
     CHECK(strlen(first_id) == 12U && first_id[0] == 'C');
     CHECK(strncmp(op_path, "/v1/projects/p1/databases/(default)/operations/", 47U) == 0 && strlen(op_path) == 47U + 88U);
     /* The same definition again names the existing index. */
@@ -889,6 +889,22 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_configured_indexes(
                                            "i.json", err, sizeof(err)));
     if (strcmp(err, k_bad[i].want) != 0) fprintf(stderr, "case %zu: %s\n", i, err);
     CHECK(strcmp(err, k_bad[i].want) == 0);
+  }
+  /* A short fallback buffer must retain the cause even when the field cannot fit. */
+  {
+    char field[20001], doc[20200];
+    memset(field, 'x', sizeof(field) - 1);
+    field[sizeof(field) - 1] = 0;
+    snprintf(doc, sizeof(doc), "{\"fieldOverrides\":[{\"collectionGroup\":\"g\",\"fieldPath\":\"%s\",\"ttl\":true}]}", field);
+    CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc),
+                                           "i.json", err, sizeof(err)));
+    CHECK(strstr(err, "Must contain \"indexes\"") != NULL);
+    sf_ctx_t emulator;
+    sf_open(&emulator, FEMU_PROFILE_EMULATOR);
+    CHECK(!femu_fs_admin_configure_indexes(&emulator.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc),
+                                           "i.json", err, sizeof(err)));
+    CHECK(strstr(err, "segment 0 is 20000 bytes, maximum is 1500") != NULL);
+    sf_close(&emulator);
   }
   /* More than 200 indexes is over the plan's limit. */
   {
@@ -1641,7 +1657,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_query_refusal_edges(void)
   CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", SF2_DBS "/(default)/documents/c",
                 "mask.fieldPaths=a&mask.fieldPaths=b&currentDocument.exists=maybe", "owner", NULL, &rb) == 400U);
   CHECK(!fsc_has(rb, "property path"));
-  /* gRPC ListDocuments: valid mask paths beside a malformed field keep the generic text. */
+  /* gRPC ListDocuments: valid mask paths do not hide the wire error. */
   {
     uint8_t pb[256], mask[32];
     size_t mn = fsc_pb_str(mask, 0U, 1U, "a");
@@ -1654,8 +1670,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_query_refusal_edges(void)
     pn += mn;
     pn = fsc_pb_str(pb, pn, 3U, "not-a-varint");
     const char *msg = NULL;
-    CHECK(sf_grpc(&c, "ListDocuments", "Bearer owner", pb, pn, &msg) == 3U);
-    CHECK(msg != NULL && strcmp(msg, "Malformed ListDocumentsRequest") == 0);
+    CHECK(sf_grpc(&c, "ListDocuments", "Bearer owner", pb, pn, &msg) == FEMU_GRPC_INTERNAL);
+    CHECK(msg != NULL && strcmp(msg, "failed to decode Protobuf message: ListDocumentsRequest.page_size: invalid wire type: LengthDelimited (expected Varint)") == 0);
   }
   sf_close(&c);
 }
@@ -2009,7 +2025,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_edges(vo
   CHECK(defs[2].fields[1].mode == FEMU_FS_INDEX_VECTOR && defs[2].fields[1].dimension == 4294967295U);
   CHECK(defs[3].fields[1].dimension == 7U);
   CHECK(defs[4].fields[1].dimension == 0U && defs[5].fields[1].dimension == 0U && defs[6].fields[1].dimension == 0U);
-  /* An unknown scope is echoed up to 200 bytes. */
+  /* An unknown scope is echoed in full. */
   {
     char scope[202];
     memset(scope, 'S', 201U);
@@ -2021,7 +2037,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_edges(vo
     CHECK(!femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(doc), "f.json", err,
                                            sizeof(err)));
     char expect[300];
-    snprintf(expect, sizeof(expect), "unsupported queryScope %.*s", 200, scope);
+    snprintf(expect, sizeof(expect), "unsupported queryScope %s", scope);
     CHECK(strcmp(err, expect) == 0);
   }
   sf_close(&c);
@@ -2114,7 +2130,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   /* Index files: a refused definition (of a database after the first) and a missing file stop the start. */
   {
     const char *const a[] = SF2_UP("--config", cfg_emulator, "--firebase-json", fb_bad_idx);
-    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 2);
+    CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 1);
     CHECK(strcmp(errout, "error: index without collectionGroup\n") == 0);
     const char *const b[] = SF2_UP("--config", cfg_emulator, "--firebase-json", fb_missing_idx);
     CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
@@ -2201,7 +2217,27 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_configured_index_fields(v
   const char *invalid_ttl = "{\"indexes\":[],\"fieldOverrides\":[{\"collectionGroup\":\"items\",\"fieldPath\":\"__name__\",\"ttl\":true,\"indexes\":[]}]}";
   CHECK(femu_fs_admin_configure_indexes(&c.svc, db, femu_slice_from_cstr(valid_ttl), "indexes.json", err, sizeof(err)));
   CHECK(!femu_fs_admin_configure_indexes(&c.svc, db, femu_slice_from_cstr(invalid_ttl), "indexes.json", err, sizeof(err)));
-  CHECK(strstr(err, "invalid or conflicting TTL policy") != NULL);
+  CHECK(strcmp(err, "indexes.json: fieldOverride items.__name__: __name__ is the document name and can never hold a timestamp") == 0);
+  /* Check the complete service diagnostic independently of the CLI. */
+  {
+    char long_name[1502], document[4096], actual[4096], expected[4096];
+    memset(long_name, 'x', 1501U);
+    long_name[1501] = 0;
+    const char *causes[] = {"identifier is 1501 UTF-8 bytes, maximum is 1500", "segment 0 is 1501 bytes, maximum is 1500",
+                            "field path is 1501 bytes, maximum is 1500"};
+    sf_ctx_t emulator;
+    sf_open(&emulator, FEMU_PROFILE_EMULATOR);
+    for (size_t i = 0; i < 3; ++i) {
+      if (i == 2) long_name[1] = '.';
+      const char *group = i == 0 ? long_name : "items";
+      const char *field = i == 0 ? "end" : long_name;
+      snprintf(document, sizeof(document), "{\"fieldOverrides\":[{\"collectionGroup\":\"%s\",\"fieldPath\":\"%s\",\"ttl\":true}]}", group, field);
+      snprintf(expected, sizeof(expected), "indexes.json: fieldOverride %s.%s: %s", group, field, causes[i]);
+      CHECK(!femu_fs_admin_configure_indexes(&emulator.svc, db, femu_slice_from_cstr(document), "indexes.json", actual, sizeof(actual)));
+      CHECK(strcmp(actual, expected) == 0);
+    }
+    sf_close(&emulator);
+  }
   /* No mode at all. */
   CHECK(!sf2_cfg_one(&c, "{\"fieldPath\":\"a\"}", err, sizeof(err)));
   CHECK(strcmp(err, "index field a has no mode") == 0);

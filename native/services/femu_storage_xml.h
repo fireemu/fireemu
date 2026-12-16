@@ -72,8 +72,15 @@ femu_st_verdict_t femu_storage_verify_v4(const femu_storage_settings_t *keys,
                                          femu_slice_t *string_to_sign,
                                          femu_slice_t *canonical_request);
 
+/* Check the final field of a successfully verified canonical request against the decoded body. */
+bool femu_storage_v4_body_matches(femu_slice_t canonical, femu_slice_t body);
+
 /* `host_without_port`: an IPv6 literal keeps its brackets. */
 femu_slice_t femu_storage_host_without_port(femu_slice_t host);
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+void femu_test_xml_escape_fail_at(size_t index);
+#endif
 
 /* XML text escaping (`xml_escape`: `&`, `<`, `>`). */
 femu_slice_t femu_storage_xml_escape(femu_slice_t text, femu_arena_t *arena);

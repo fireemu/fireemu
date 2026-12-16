@@ -1,6 +1,7 @@
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include "femu_diagnostic.h"
 #include "femu_http_drain_policy.h"
 #include "femu_control_diagnostics.h"
 #include "femu_serde_json.h"
@@ -330,6 +331,7 @@ static void h2_stream_release_request_data(femu_server_t *srv, femu_h2_stream_t 
 }
 
 static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
+  if (st->pending_rest_tx) femu_services_cancel_rest_tx(&srv->services, st->pending_rest_tx);
   if (st->route != NULL) {
     /* Detached first, so the product's `on_end` cannot reach this stream through a reference any more. */
     const femu_grpc_stream_route_t *route = st->route;
@@ -391,6 +393,7 @@ static void storage_body_release(femu_server_t *srv, femu_conn_t *c) {
 
 static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   if (!c->active) return;
+  if (c->pending_rest_tx) femu_services_cancel_rest_tx(&srv->services, c->pending_rest_tx);
   if (srv != NULL && srv->fn_rt != NULL) {
     femu_fn_runtime_on_client_conn_closed(srv->fn_rt, c);
   }
@@ -413,6 +416,7 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
   free(c->h2_discard_hdr_buf);
   free(c->h2_hpack);
   free(c->rbuf);
+  free(c->http1_origin.bytes);
   storage_body_release(srv, c);
   free(c->wbuf);
   memset(c, 0, sizeof(*c));
@@ -507,7 +511,7 @@ static ssize_t socket_send_nosigpipe(int fd, const uint8_t *buf, size_t len) {
 
 static void flush_all_waiting_h2_streams(femu_server_t *srv, femu_conn_t *c);
 
-static void flush_pending_output(femu_server_t *srv, femu_conn_t *c) {
+static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume_pipeline) {
   for (;;) {
     while (c->wpos < c->wlen) {
       ssize_t w = socket_send_nosigpipe(c->fd, c->wbuf + c->wpos, c->wlen - c->wpos);
@@ -522,6 +526,7 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c) {
       }
       c->wpos += (size_t)w;
     }
+    c->pending_rest_tx = 0U;
     c->wpos = 0U;
     c->wlen = 0U;
     if (c->hosting_remaining) {
@@ -540,7 +545,7 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c) {
       if (!c->hosting_remaining) femu_fd_close_safe(&c->hosting_fd);
       continue;
     }
-    if (c->close_after_write || (c->peer_eof && !c->deferred_control && !c->paused_fn_proxy && !c->paused_await_idle)) {
+    if (c->close_after_write || (c->peer_eof && !resume_pipeline && !c->deferred_control && !c->paused_fn_proxy && !c->paused_await_idle)) {
       conn_close(srv, c);
       return;
     }
@@ -561,11 +566,16 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c) {
 static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c);
 
 static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
-  bool streaming = c->hosting_remaining != 0;
-  flush_pending_output(srv, c);
-  /* A pipelined request may already be in memory when the last file chunk is queued. */
-  if (streaming && c->active && !c->hosting_remaining && !c->close_after_write && c->rlen)
+  /* EOF ends input, but a file or transaction response can still block dispatch of buffered requests.
+   * After each barrier, drain once before honoring EOF. An incomplete tail cannot create a new barrier. */
+  for (;;) {
+    bool resume = (c->hosting_remaining || c->pending_rest_tx) && c->rlen && !c->paused_reentrant;
+    flush_pending_output(srv, c, resume);
+    if (!resume || !c->active || c->hosting_remaining || c->pending_rest_tx || c->close_after_write) return;
+    uint64_t generation = c->gen;
     drain_http1_buffer(srv, c);
+    if (!c->active || c->gen != generation) return;
+  }
 }
 
 bool femu_server_queue_conn(femu_server_t *srv, femu_conn_t *c, const uint8_t *bytes, size_t len) {
@@ -1073,7 +1083,7 @@ static bool init_appcheck(femu_server_t *srv, const femu_server_config_t *cfg) {
   char err[256] = {0};
   if (config_json != NULL &&
       !femu_appcheck_configure(srv->services.appcheck, femu_slice_from_cstr(config_json), err, sizeof(err))) {
-    fprintf(stderr, "femu_server_init: invalid appCheck configuration: %s\n", err);
+    femu_diagnostic_line("femu_server_init: invalid appCheck configuration: %s", err);
     return false;
   }
   if (cfg->appcheck_targets != NULL) {
@@ -2296,7 +2306,13 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     return;
   }
 
-  if (c->h2_active_rest_stream == NULL && femu_fs_webchannel_serve(srv, c, req)) return; /* femu_fs_webchannel_server.c */
+  if (c->h2_active_rest_stream == NULL) {
+    uint64_t before = srv->services.mutation_seq;
+    if (femu_fs_webchannel_serve(srv, c, req)) {
+      if (before != srv->services.mutation_seq) notify_active_h2_listen_streams(srv, c);
+      return;
+    }
+  }
 
   /* Scoped `DELETE /emulator/v1/projects/{project}/databases/{database}/documents` */
   if (pe == FEMU_WIRE_OK && femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")) &&
@@ -2446,6 +2462,9 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     }
     bool saved_remote_peer = srv->services.current_remote_peer;
     srv->services.current_remote_peer = c->remote_peer;
+    uint64_t minted = 0U;
+    uint64_t *previous_handoff = srv->services.rest_handoff;
+    srv->services.rest_handoff = &minted;
     bool handled_http1 = femu_services_dispatch_http1(&srv->services,
                                                       &dispatched_req,
                                                       femu_slice_from_cstr(srv->project_id),
@@ -2457,13 +2476,20 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                                                       extra,
                                                       &extra_cnt,
                                                       &rbody);
+    srv->services.rest_handoff = previous_handoff;
     srv->services.current_remote_peer = saved_remote_peer;
     memcpy(srv->services.auth_peer_ip, saved_peer_ip, sizeof(saved_peer_ip));
     c->paused_reentrant = prev_paused;
     if (tx_wait_settle(srv, tx_saved, tw_owner, tw_deadline, *tw_vstart)) {
       /* Held: the request stays unconsumed in `rbuf` (or `st`) and is dispatched again (`resume_deferred_requests`). */
+      femu_services_cancel_rest_tx(&srv->services, minted);
       *tw_paused = true;
       return;
+    }
+    if (minted) {
+      if (!handled_http1 || st_code != 200U) femu_services_cancel_rest_tx(&srv->services, minted);
+      else if (h2_st) h2_st->pending_rest_tx = minted;
+      else c->pending_rest_tx = minted;
     }
     if (close_dropped_request(srv, c)) return;
     if (handled_http1) {
@@ -2951,6 +2977,7 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
 
   if (st->is_rest) {
     /* Final DATA frame already carried END_STREAM; no gRPC trailers for REST responses. */
+    st->pending_rest_tx = 0U;
     h2_stream_free(srv, st);
     return;
   }
@@ -4726,8 +4753,23 @@ static bool remote_control_path(femu_slice_t path) {
          femu_slice_eq(path, femu_slice_from_cstr("/reset"));
 }
 
+femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size_t max_body_bytes, bool accept_chunked,
+                                        femu_http1_req_t *req) {
+  femu_slice_t input = femu_slice_from_bytes(c->rbuf, c->rlen);
+  femu_wire_err_t we = femu_http1_parse_request_with_policy(input, max_body_bytes, &srv->host_policy, accept_chunked,
+                                                            &c->http1_origin, req);
+  if (we != FEMU_WIRE_ERR_OOM || c->http1_origin.needed == 0U || c->http1_origin.bytes != NULL) return we;
+  /* Allocated once at the head limit, which bounds every origin-form, so the bytes never move while a request parsed
+   * from this connection, or a copy of one, still points into them. */
+  c->http1_origin.bytes = malloc(FEMU_HTTP1_MAX_HEADER_BYTES);
+  if (c->http1_origin.bytes == NULL) return FEMU_WIRE_ERR_OOM;
+  c->http1_origin.cap = FEMU_HTTP1_MAX_HEADER_BYTES;
+  return femu_http1_parse_request_with_policy(input, max_body_bytes, &srv->host_policy, accept_chunked,
+                                              &c->http1_origin, req);
+}
+
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
-  while (c->active && !c->close_after_write && !c->hosting_remaining && !c->paused_fn_proxy && !c->paused_await_idle &&
+  while (c->active && !c->close_after_write && !c->pending_rest_tx && !c->hosting_remaining && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->deferred_control && !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
     c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
     bool is_st_head = c->is_storage_port ||
@@ -4751,9 +4793,8 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     bool shared_storage_upload = is_st_head && srv->services.profile.storage_spill_object_bytes != 0U &&
                                  ((c->rlen >= 5U && memcmp(c->rbuf, "POST ", 5U) == 0) ||
                                   (c->rlen >= 4U && memcmp(c->rbuf, "PUT ", 4U) == 0));
-    femu_wire_err_t we = femu_http1_parse_request_with_policy(
-        femu_slice_from_bytes(c->rbuf, c->rlen), max_body, &srv->host_policy,
-        c->is_storage_port || c->hosting_slot || shared_storage_upload, &req);
+    femu_wire_err_t we =
+        femu_server_parse_http1(srv, c, max_body, c->is_storage_port || c->hosting_slot || shared_storage_upload, &req);
     /* A page on another site drives no route of this server, preflight included (reference `server.rs`, `serve.rs`
      * `has_forbidden_origin`, `storage_server.rs`): 403 as soon as the header block is in, before any route and before
      * the body (no `100 Continue`, no body limit), as hyper hands the request to the reference's service first. A body
@@ -5492,11 +5533,11 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                (ov->tenant_id.len > 0U && memchr(ov->tenant_id.ptr, '\\', ov->tenant_id.len) != NULL);
     if (bad) {
       if (ov->tenant_id.len > 0U) {
-        fprintf(stderr, "cannot apply auth.configOverrides[%zu] to %.*s/tenants/%.*s\n", i,
+        femu_diagnostic_line("cannot apply auth.configOverrides[%zu] to %.*s/tenants/%.*s", i,
                 (int)ov->project_id.len, (const char *)ov->project_id.ptr,
                 (int)ov->tenant_id.len, (const char *)ov->tenant_id.ptr);
       } else {
-        fprintf(stderr, "cannot apply auth.configOverrides[%zu] to %.*s\n", i,
+        femu_diagnostic_line("cannot apply auth.configOverrides[%zu] to %.*s", i,
                 (int)ov->project_id.len, (const char *)ov->project_id.ptr);
       }
       femu_server_destroy(srv);
@@ -5509,11 +5550,11 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                (ov->tenant_id.len > 0U && memchr(ov->tenant_id.ptr, '\\', ov->tenant_id.len) != NULL);
     if (bad) {
       if (ov->tenant_id.len > 0U) {
-        fprintf(stderr, "cannot apply auth.passwordPolicyOverrides[%zu] to %.*s/tenants/%.*s\n", i,
+        femu_diagnostic_line("cannot apply auth.passwordPolicyOverrides[%zu] to %.*s/tenants/%.*s", i,
                 (int)ov->project_id.len, (const char *)ov->project_id.ptr,
                 (int)ov->tenant_id.len, (const char *)ov->tenant_id.ptr);
       } else {
-        fprintf(stderr, "cannot apply auth.passwordPolicyOverrides[%zu] to %.*s\n", i,
+        femu_diagnostic_line("cannot apply auth.passwordPolicyOverrides[%zu] to %.*s", i,
                 (int)ov->project_id.len, (const char *)ov->project_id.ptr);
       }
       femu_server_destroy(srv);
@@ -5576,7 +5617,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   if (auth_accounts.ptr != NULL) {
     const char *refusal = femu_auth_artifact_import_accounts_at(&srv->services, auth_accounts, &srv->scratch_arena, start);
     if (refusal != NULL) {
-      fprintf(stderr, "femu_cli up: cannot import Auth accounts: %s\n", refusal);
+      femu_diagnostic_line("femu_cli up: cannot import Auth accounts: %s", refusal);
       femu_server_destroy(srv);
       return false;
     }
@@ -5638,6 +5679,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                                      &srv->bound_http_port, femu_tcp_listen_loopback, femu_fd_close_safe);
   if (srv->control_listen_fd < 0 ||
       !femu_event_loop_add(&srv->loop, srv->control_listen_fd, FEMU_EV_READ, TAG_LISTEN_CONTROL)) {
+    if (srv->control_listen_fd < 0) fprintf(stderr, "femu_server_init: control listener: %s\n", strerror(errno));
     femu_server_destroy(srv);
     return false;
   }
@@ -5666,6 +5708,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   if (!cfg->auth_disabled && (cfg->functions_selected || (cfg->functions_dir && *cfg->functions_dir)) &&
       srv->services.profile.kind == FEMU_PROFILE_STRICT && srv->services.profile.functions_auth_blocking_token_production &&
       !server_blocking_key(srv, cfg->has_functions_seed ? cfg->functions_seed : 42U)) {
+    fprintf(stderr, "femu_server_init: cannot prepare blocking key\n");
     femu_server_destroy(srv);
     return false;
   }
@@ -5675,6 +5718,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     if (srv->functions_listen_fd < 0 ||
         !femu_event_loop_add(
             &srv->loop, srv->functions_listen_fd, FEMU_EV_READ, TAG_LISTEN_FUNCTIONS)) {
+      if (srv->functions_listen_fd < 0) fprintf(stderr, "femu_server_init: Functions listener: %s\n", strerror(errno));
       femu_server_destroy(srv);
       return false;
     }
@@ -5749,7 +5793,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
         sizeof(fn_err));
     if (srv->fn_rt == NULL) {
       if (!srv->refused_function_count)
-        fprintf(stderr, "femu_server_init: failed starting Functions runtime: %s\n",
+        femu_diagnostic_line("femu_server_init: failed starting Functions runtime: %s",
                 fn_err[0] ? fn_err : "unknown error");
       femu_server_destroy(srv);
       return false;
@@ -5892,16 +5936,17 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     wipe_bytes(env, sizeof(env));
     wipe_bytes(storage_env, sizeof(storage_env));
     wipe_bytes(st_userinfo, sizeof(st_userinfo));
-    errno = 0;
-    bool published = !ready_requested || (dn > 0 && (size_t)dn < sizeof(desc) &&
-                     femu_ready_file_publish(&srv->ready_file, cfg->ready_file,
-                                             femu_slice_from_bytes((const uint8_t *)desc, (size_t)dn)));
-    int publish_error = errno;
+    bool published = !ready_requested;
+    if (ready_requested && dn > 0 && (size_t)dn < sizeof(desc)) {
+      srv->ready_pending = malloc((size_t)dn);
+      if (srv->ready_pending != NULL) {
+        memcpy(srv->ready_pending, desc, (size_t)dn);
+        srv->ready_pending_len = (size_t)dn;
+        published = cfg->defer_ready || femu_server_publish_ready(srv, cfg->ready_file) == 0;
+      }
+    }
     wipe_bytes(desc, sizeof(desc));
-    if (!published && cfg->ready_error) {
-      *cfg->ready_error = publish_error ? publish_error : EINVAL;
-      srv->stop_requested = true;
-    } else if (!published) {
+    if (!published) {
       femu_server_destroy(srv);
       return false;
     }
@@ -5910,8 +5955,26 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   return true;
 }
 
+static void drop_pending_ready(femu_server_t *srv) {
+  if (srv->ready_pending != NULL) wipe_bytes(srv->ready_pending, srv->ready_pending_len);
+  free(srv->ready_pending);
+  srv->ready_pending = NULL;
+  srv->ready_pending_len = 0U;
+}
+
+int femu_server_publish_ready(femu_server_t *srv, const char *path) {
+  if (srv == NULL || srv->ready_pending == NULL) return EINVAL;
+  errno = 0;
+  bool published = femu_ready_file_publish(&srv->ready_file, path,
+                                           femu_slice_from_bytes((const uint8_t *)srv->ready_pending, srv->ready_pending_len));
+  int error = published ? 0 : (errno ? errno : EINVAL);
+  drop_pending_ready(srv);
+  return error;
+}
+
 void femu_server_destroy(femu_server_t *srv) {
   if (srv == NULL) return;
+  drop_pending_ready(srv);
   femu_rc_destroy(srv);
   femu_ready_file_withdraw(&srv->ready_file);
   femu_ready_file_withdraw(&srv->hub_locator);

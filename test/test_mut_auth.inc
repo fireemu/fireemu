@@ -1250,7 +1250,7 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"e2\",\"email\":\"not-an-address\""), "email is invalid") == 0);
   /* displayName and photoUrl: both sides of the former 4096-byte boundary. */
   mauth_fill(a, 'n', 4096U);
-  snprintf(b, sizeof(b), "\"localId\":\"d0\",\"displayName\":\"%s\",\"photoUrl\":\"%s\"", a, a);
+  CHECK((size_t)snprintf(b, sizeof(b), "\"localId\":\"d0\",\"displayName\":\"%s\",\"photoUrl\":\"%s\"", a, a) < sizeof(b));
   CHECK(strcmp(mauth_import_one(m, b), "") == 0);
   mauth_fill(a, 'n', 4097U);
   snprintf(b, sizeof(b), "\"localId\":\"d1\",\"displayName\":\"%s\"", a);
@@ -1264,7 +1264,7 @@ static FEMU_TEST_NOINLINE void test_mut_auth_import_rows(void) {
   CHECK(strcmp(mauth_import_one(m, b), "") == 0);
   mauth_fill(a, 'v', 993U);
   snprintf(b, sizeof(b), "\"localId\":\"c2\",\"customAttributes\":\"{\\\"k\\\":\\\"%s\\\"}\"", a);
-  CHECK(strcmp(mauth_import_one(m, b), "limit exceeded: AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: 1001 exceeds maximum 1000 (InclusiveMaximum, BoundaryConformance)") == 0);
+  CHECK(strcmp(mauth_import_one(m, b), "CLAIMS_TOO_LARGE") == 0);
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"c3\",\"customAttributes\":\"{\\\"a\\\":1,\\\"sub\\\":\\\"x\\\"}\""),
                "FORBIDDEN_CLAIM : sub") == 0);
   CHECK(strcmp(mauth_import_one(m, "\"localId\":\"c4\",\"customAttributes\":\"{\\\"iss\\\":1}\""), "FORBIDDEN_CLAIM : iss") == 0);
@@ -1381,7 +1381,7 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_create_fields(void) {
   mauth_t *m = mauth_open();
   static char a[8192], b[16384];
   mauth_fill(a, 'n', 4096U);
-  snprintf(b, sizeof(b), "{\"localId\":\"n0\",\"displayName\":\"%s\",\"photoUrl\":\"%s\"}", a, a);
+  CHECK((size_t)snprintf(b, sizeof(b), "{\"localId\":\"n0\",\"displayName\":\"%s\",\"photoUrl\":\"%s\"}", a, a) < sizeof(b));
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1/accounts", b) == 200U);
   mauth_fill(a, 'n', 4097U);
   snprintf(b, sizeof(b), "{\"localId\":\"n1\",\"displayName\":\"%s\"}", a);

@@ -29,10 +29,11 @@ def main():
     reference = Path(os.environ.get("FEMU_REFERENCE_REPO", Path.home() / "work/firebase-emulator"))
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     upstream = {entry["oracle"] for entry in manifest["sources"].values()}
+    upstream.update(entry["oracle"] for entry in manifest["additional_sources"].values())
     if not upstream or upstream != set(manifest["copies"]):
         raise SystemExit("Every copied oracle must have an upstream source and a local digest")
     errors = []
-    for base, group in [(reference / "crates", "sources"), (ORACLE, "copies")]:
+    for base, group in [(reference / "crates", "sources"), (reference / "crates", "additional_sources"), (ORACLE, "copies")]:
         for path, entry in manifest[group].items():
             try:
                 if digest(base / path, entry["lines"]) != entry["sha256"]:

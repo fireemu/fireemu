@@ -17,6 +17,7 @@
 #include "femu_appcheck.h"
 #include "femu_fs_webchannel.h"
 #include "femu_server.h"
+#include "femu_fs_webchannel_write.h"
 #include "femu_http_drain_policy.h"
 
 #define WC_RESUME_BUDGET 64U
@@ -63,8 +64,26 @@ static femu_slice_t request_header(const femu_http1_req_t *req, const char *lowe
   return femu_slice_from_bytes(NULL, 0U);
 }
 
+static void send_part(femu_server_t *srv, femu_conn_t *c, bool keep_alive, const femu_wc_reply_t *reply) {
+  if (reply->body.len) {
+    char line[32];
+    int n = snprintf(line, sizeof(line), "%zx\r\n", reply->body.len);
+    // tmt:ignore[comparison-boundary,integer-threshold] A positive size_t needs 1..16 hex digits plus CRLF on supported targets.
+    if (n <= 0 || (size_t)n >= sizeof(line) ||
+        !femu_server_send_conn_raw(srv, c, (const uint8_t *)line, (size_t)n, false) ||
+        !femu_server_send_conn_raw(srv, c, reply->body.ptr, reply->body.len, false) ||
+        !femu_server_send_conn_raw(srv, c, (const uint8_t *)"\r\n", 2U, false)) {
+      femu_server_close_conn(srv, c);
+      return;
+    }
+  }
+  if (reply->action == FEMU_WC_REPLY_FULL &&
+      !femu_server_send_conn_raw(srv, c, (const uint8_t *)"0\r\n\r\n", 5U, !keep_alive))
+    femu_server_close_conn(srv, c);
+}
+
 /* `channel_http_response`: the reply with the data port's `cors_headers` (the loopback origin or `*`, credentials,
- * the methods, `Vary: Origin` with an origin, and the exposed session headers). */
+ * the methods, `Vary: origin` with an origin, and the exposed session headers). */
 static void send_reply(femu_server_t *srv, femu_conn_t *c, femu_slice_t origin, bool keep_alive,
                        const femu_wc_reply_t *reply) {
   femu_http_header_t h[8];
@@ -77,18 +96,44 @@ static void send_reply(femu_server_t *srv, femu_conn_t *c, femu_slice_t origin, 
   h[n++].value = femu_slice_from_cstr("GET, POST, PUT, PATCH, DELETE, OPTIONS");
   if (origin.len > 0U) {
     h[n].name = femu_slice_from_cstr("Vary");
-    h[n++].value = femu_slice_from_cstr("Origin");
+    h[n++].value = femu_slice_from_cstr("origin");
   }
   h[n].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
   h[n++].value = femu_slice_from_cstr("x-http-session-id, x-http-initial-response, content-type");
-  if (reply->session_id.len > 0U) {
-    h[n].name = femu_slice_from_cstr("X-HTTP-Session-Id");
-    h[n++].value = reply->session_id;
-  }
   femu_arena_t arena;
   if (!femu_arena_init(&arena, reply->body.len + 1024U)) {
     femu_server_close_conn(srv, c);
     return;
+  }
+  if (reply->streaming) {
+    const size_t capacity = origin.len + 1024U;
+    char *head = femu_arena_alloc(&arena, capacity);
+    if (!head) {
+      femu_arena_destroy(&arena);
+      femu_server_close_conn(srv, c);
+      return;
+    }
+    /* Serialize the same CORS headers for both reply types. Only a full reply may carry a session ID. */
+    int size = snprintf(head, capacity, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: %s\r\n", reply->content_type);
+    size_t used = size < 0 ? capacity : (size_t)size;
+    for (size_t i = 0U; i < n && used < capacity; i++) {
+      size = snprintf(head + used, capacity - used, "%.*s: %.*s\r\n", (int)h[i].name.len,
+                      (const char *)h[i].name.ptr, (int)h[i].value.len, (const char *)h[i].value.ptr);
+      used = size < 0 ? capacity : used + (size_t)size;
+    }
+    if (used <= capacity - 2U) memcpy(head + used, "\r\n", 2U);
+    if (used > capacity - 2U ||
+        !femu_server_send_conn_raw(srv, c, (uint8_t *)head, used + 2U, false)) {
+      femu_server_close_conn(srv, c);
+    } else {
+      send_part(srv, c, keep_alive, reply);
+    }
+    femu_arena_destroy(&arena);
+    return;
+  }
+  if (reply->session_id.len > 0U) {
+    h[n].name = femu_slice_from_cstr("X-HTTP-Session-Id");
+    h[n++].value = reply->session_id;
   }
   femu_slice_t wire;
   if (femu_http1_format_response(&arena, reply->status, reply->reason, reply->content_type, h, n, reply->body,
@@ -106,6 +151,10 @@ static void on_send(void *ctx, void *conn, uint64_t conn_gen, femu_slice_t origi
   wc_server_state_t *st = (wc_server_state_t *)ctx;
   femu_conn_t *c = (femu_conn_t *)conn;
   if (c == NULL || !c->active || c->gen != conn_gen || !c->paused_webchannel) return;
+  if (reply->action == FEMU_WC_REPLY_HOLD) {
+    send_part(st->srv, c, keep_alive, reply);
+    return;
+  }
   c->paused_webchannel = false;
   if (keep_alive && !c->close_after_write && c->rlen != 0U) {
     if (c->wc_resume_serial == UINT64_MAX) {
@@ -117,7 +166,8 @@ static void on_send(void *ctx, void *conn, uint64_t conn_gen, femu_slice_t origi
       st->pending_resumes++;
     }
   }
-  send_reply(st->srv, c, origin, keep_alive, reply);
+  if (reply->streaming) send_part(st->srv, c, keep_alive, reply);
+  else send_reply(st->srv, c, origin, keep_alive, reply);
 }
 
 static wc_server_state_t *state_of(femu_server_t *srv) {
@@ -162,6 +212,8 @@ bool femu_fs_webchannel_resume_pending(femu_server_t *srv) {
 /* The transport owns this state from opening until the last error or termination. */
 typedef struct {
   femu_grpc_listen_stream_t *stream;
+  femu_grpc_write_stream_t *write;
+  femu_grpc_appcheck_context_t check;
   uint8_t *opening_token;
   size_t opening_token_len;
   size_t opening_token_count;
@@ -270,21 +322,6 @@ static bool wc_listen_open(wc_server_state_t *st, femu_wc_session_t *s, const fe
 
 static bool wc_listen_access(void *ctx, femu_wc_session_t *s, const femu_wc_request_t *req, bool opening,
                              femu_arena_t *arena, uint32_t *code, const char **message) {
-  if (femu_wc_session_kind(s) != FEMU_WC_LISTEN) return true;
-  if (femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
-    femu_slice_t ci;
-    bool present = false;
-    if (!femu_wc_form_get_checked(req->query, "CI", arena, &present, &ci)) {
-      *code = FEMU_GRPC_RESOURCE_EXHAUSTED;
-      *message = "Out of memory";
-      return false;
-    }
-    if (!present || !femu_slice_eq(ci, femu_slice_from_cstr("1"))) {
-      *code = FEMU_GRPC_UNIMPLEMENTED;
-      *message = "WebChannel Listen requires CI=1";
-      return false;
-    }
-  }
   wc_listen_t *listen = (wc_listen_t *)femu_wc_session_stream_state(s);
   if (!opening && (!listen || !listen->app_bound)) return true;
   femu_slice_t values[2] = {0};
@@ -385,7 +422,6 @@ static bool wc_listen_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *
                               uint64_t now_ms, uint32_t *code, const char **message) {
   (void)code;
   (void)message;
-  if (femu_wc_session_kind(s) != FEMU_WC_LISTEN) return false; /* Keep the transport's unsupported status for Write. */
   wc_listen_t *listen = (wc_listen_t *)femu_wc_session_stream_state(s);
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) {
@@ -393,7 +429,31 @@ static bool wc_listen_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *
     return true;
   }
   wc_server_state_t *st = (wc_server_state_t *)ctx;
-  wc_listen_apply(st, hub, s, listen, &json, wc_now(st), now_ms, &arena);
+  if (femu_wc_session_kind(s) == FEMU_WC_WRITE) {
+    if (!listen->write) {
+      listen->write = femu_services_write_stream_create(&st->srv->services);
+      listen->check.operation = "Write";
+      listen->check.value = listen->opening_token;
+      listen->opening_token = NULL;
+      listen->check.value_len = listen->opening_token_len;
+      listen->check.value_count = listen->opening_token_count;
+      if (listen->write) femu_services_grpc_stream_bind_appcheck(NULL, listen->write, &listen->check);
+    }
+    uint8_t *payload = NULL;
+    size_t len = 0U;
+    uint32_t status = FEMU_GRPC_RESOURCE_EXHAUSTED;
+    const char *error = "Out of memory";
+    if (listen->write)
+      (void)femu_services_wc_write_step(&st->srv->services, listen->write, femu_wc_session_authorization(s),
+                                       json, wc_now(st), &arena, &status, &error, &payload, &len, NULL);
+    if (status == FEMU_GRPC_OK)
+      (void)femu_wc_session_push(hub, s, femu_slice_from_bytes(payload, len), now_ms);
+    else
+      femu_wc_session_fail(hub, s, status, error, now_ms);
+    free(payload);
+  } else {
+    wc_listen_apply(st, hub, s, listen, &json, wc_now(st), now_ms, &arena);
+  }
   femu_arena_destroy(&arena);
   return true; /* wc_listen_apply emits terminal errors while their arena is still alive. */
 }
@@ -403,6 +463,8 @@ static void wc_listen_closed(void *ctx, femu_wc_session_t *s) {
   wc_listen_t *listen = (wc_listen_t *)femu_wc_session_stream_state(s);
   if (!listen) return;
   femu_services_listen_stream_destroy(listen->stream);
+  femu_services_write_stream_destroy(listen->write);
+  free(listen->check.value);
   free(listen->opening_token);
   free(listen);
 }
@@ -435,6 +497,7 @@ void femu_fs_webchannel_abort(femu_server_t *srv) {
   if (!st) return;
   uint64_t now_ms = monotonic_ms();
   femu_wc_visit_sessions(st->hub, FEMU_WC_LISTEN, wc_abort_listen, &now_ms);
+  femu_wc_visit_sessions(st->hub, FEMU_WC_WRITE, wc_abort_listen, &now_ms);
 }
 
 void femu_fs_webchannel_notify(femu_server_t *srv, femu_i128_t now) {
@@ -508,6 +571,7 @@ bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_htt
   femu_wc_handle(hub, &r, monotonic_ms(), c, c->gen, req->keep_alive, &srv->scratch_arena, &reply);
   if (reply.action == FEMU_WC_REPLY_HOLD) {
     c->paused_webchannel = true;
+    if (reply.streaming) send_reply(srv, c, origin, req->keep_alive, &reply);
   } else {
     send_reply(srv, c, origin, req->keep_alive, &reply);
   }

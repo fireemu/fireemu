@@ -829,7 +829,8 @@ static bool fsa_record_db_op(femu_fs_admin_t *a, femu_slice_t project, femu_slic
     char tail[32], long_seed[300];
     (void)snprintf(long_seed, sizeof(long_seed), "%s/long", seed);
     fsa_opaque_id(long_seed, 18U, tail);
-    (void)snprintf(op->alias, sizeof(op->alias), "%s%s", op->id, tail);
+    memcpy(op->alias, op->id, 24U); /* Delete IDs have 24 characters. */
+    memcpy(op->alias + 24U, tail, 19U);
     (void)femu_sbuf_puts(&b, "{\"name\":\"");
     (void)femu_sbuf_puts(&b, prefix);
     (void)femu_sbuf_puts(&b, op->alias);
@@ -3994,19 +3995,32 @@ typedef struct {
   femu_slice_t collection;
 } fsa_ov_at_t;
 
+/* Keep the cause if the CLI has to fall back to a small buffer. */
+static bool fsa_override_problem(char *err, size_t cap, const fsa_ov_at_t *at, femu_slice_t path, bool deploy,
+                                 const char *problem) {
+  if (!err || !cap) return false;
+  int n;
+  if (!at)
+    n = snprintf(err, cap, "field override %.*s: %s", (int)path.len, (const char *)path.ptr, problem);
+  else if (deploy)
+    n = snprintf(err, cap, "%s: fieldOverrides[%zu] (%.*s.%.*s): %s", at->file, at->entry,
+                 (int)at->collection.len, (const char *)at->collection.ptr, (int)path.len, (const char *)path.ptr, problem);
+  else
+    n = snprintf(err, cap, "%s: fieldOverride %.*s.%.*s: %s", at->file, (int)at->collection.len,
+                 (const char *)at->collection.ptr, (int)path.len, (const char *)path.ptr, problem);
+  if (n < 0 || (size_t)n >= cap) snprintf(err, cap, "fieldOverride ...: %s", problem);
+  return false;
+}
+
 /* The mode of one index of a field override (`parse_field_overrides`): `deploy` is the strict profile's reading
  * (`IndexFileChecks::Deploy`, what `firebase deploy` checks), otherwise the emulator's. `false` with `err` set. */
 static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t path, bool deploy, const fsa_ov_at_t *at,
                                   femu_fs_sf_mode_t *out, char *err, size_t cap) {
-  int fp = (int)(path.len > 200U ? 200U : path.len);
   const femu_json_val_t *order0 = femu_json_object_get(index, femu_slice_from_cstr("order"));
   const femu_json_val_t *array0 = femu_json_object_get(index, femu_slice_from_cstr("arrayConfig"));
   if (deploy && (order0 == NULL) == (array0 == NULL)) {
-    return fsa_cfg_fail(err, cap,
-                        "%s: fieldOverrides[%zu] (%.*s.%.*s): Must contain exactly one of \"arrayConfig,order\" in each of "
-                        "its indexes",
-                        at->file, at->entry, (int)(at->collection.len > 200U ? 200U : at->collection.len),
-                        (const char *)at->collection.ptr, fp, (const char *)path.ptr);
+    return fsa_override_problem(err, cap, at, path, true,
+                                "Must contain exactly one of \"arrayConfig,order\" in each of its indexes");
   }
   femu_slice_t scope = femu_slice_from_cstr("COLLECTION");
   const femu_json_val_t *qs = femu_json_object_get(index, femu_slice_from_cstr("queryScope"));
@@ -4016,7 +4030,7 @@ static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t pat
   } else if (femu_slice_eq(scope, femu_slice_from_cstr("COLLECTION"))) {
     out->group = false;
   } else {
-    return fsa_cfg_fail(err, cap, "unsupported queryScope %.*s", (int)(scope.len > 200U ? 200U : scope.len),
+    return fsa_cfg_fail(err, cap, "unsupported queryScope %.*s", (int)scope.len,
                         (const char *)scope.ptr);
   }
   const femu_json_val_t *order = femu_json_object_get(index, femu_slice_from_cstr("order"));
@@ -4029,13 +4043,10 @@ static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t pat
     bool truthy = (order != NULL && order->kind != FEMU_JSON_STRING && fsa_json_truthy(order)) ||
                   (array != NULL && array->kind != FEMU_JSON_STRING && fsa_json_truthy(array));
     if (!deploy && truthy) {
-      return fsa_cfg_fail(err, cap, "field override %.*s: invalid order or arrayConfig", fp, (const char *)path.ptr);
+      return fsa_override_problem(err, cap, NULL, path, false, "invalid order or arrayConfig");
     }
     if (deploy || (!order_str && !array_str)) {
-      return fsa_cfg_fail(err, cap,
-                          "field override %.*s: searchConfig is only accepted in a composite index (indexes[].fields), not "
-                          "in a field override",
-                          fp, (const char *)path.ptr);
+      return fsa_override_problem(err, cap, NULL, path, false, "searchConfig is only accepted in a composite index (indexes[].fields), not in a field override");
     }
   }
   out->dimension = 0U;
@@ -4048,18 +4059,60 @@ static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t pat
   } else if (!order_str && !array_str && vector != NULL) {
     uint32_t dim = fsa_dimension(vector);
     if (dim < 1U || dim > 2048U) {
-      return fsa_cfg_fail(err, cap, "field override %.*s: vectorConfig.dimension must be an integer from 1 through 2048", fp,
-                          (const char *)path.ptr);
+      return fsa_override_problem(err, cap, NULL, path, false, "vectorConfig.dimension must be an integer from 1 through 2048");
     }
     const femu_json_val_t *flat = vector->kind == FEMU_JSON_OBJECT ? femu_json_object_get(vector, femu_slice_from_cstr("flat")) : NULL;
     if (flat == NULL || flat->kind != FEMU_JSON_OBJECT) {
-      return fsa_cfg_fail(err, cap, "field override %.*s: vectorConfig.flat is required", fp, (const char *)path.ptr);
+      return fsa_override_problem(err, cap, NULL, path, false, "vectorConfig.flat is required");
     }
     out->mode = FEMU_FS_INDEX_VECTOR;
     out->dimension = dim;
   } else {
-    return fsa_cfg_fail(err, cap, "field override %.*s: exactly one order, arrayConfig, or vectorConfig is required", fp,
-                        (const char *)path.ptr);
+    return fsa_override_problem(err, cap, NULL, path, false, "exactly one order, arrayConfig, or vectorConfig is required");
+  }
+  return true;
+}
+
+static const char *fsa_cfg_group_error(femu_slice_t group, char reason[128]) {
+  if (group.len && group.len <= FEMU_MAX_ID_UTF8_BYTES && memchr(group.ptr, '/', group.len)) return "identifier contains '/'";
+  return femu_fs_identifier_problem(group, reason);
+}
+
+/* All override keys, types and index modes have been checked before the TTL pass. */
+static bool fsa_cfg_ttl(const femu_json_val_t *list, const char *file, femu_arena_t *arena,
+                        femu_fs_ttl_catalog_t *policies, char *err, size_t cap) {
+  for (size_t i = 0; i < list->u.array_val.count; ++i) {
+    const femu_json_val_t *ov = &list->u.array_val.items[i];
+    const femu_json_val_t *ttl = femu_json_object_get(ov, femu_slice_from_cstr("ttl"));
+    if (!ttl || !ttl->u.bool_val) continue;
+    femu_slice_t group = femu_json_object_get(ov, femu_slice_from_cstr("collectionGroup"))->u.str_val;
+    femu_slice_t path = femu_json_object_get(ov, femu_slice_from_cstr("fieldPath"))->u.str_val;
+    if (fsa_eq("*", path))
+      return fsa_cfg_fail(err, cap, "%s: the wildcard field cannot carry a TTL policy (collection group %.*s)",
+                          file, (int)group.len, (const char *)group.ptr);
+    char reason[128] = {0};
+    femu_slice_t field;
+    const char *problem = fsa_cfg_group_error(group, reason);
+    if (!problem) {
+      if (!femu_services_config_field_path(path, arena, &field, reason, sizeof(reason))) problem = reason;
+      else if (fsa_eq("__name__", field)) problem = "__name__ is the document name and can never hold a timestamp";
+      else if (!fsa_ttl_set(policies, group, field, "", true)) {
+        for (size_t j = 0; j < policies->count; ++j) {
+          if (fsa_eq(policies->fields[j].group, group))
+            return fsa_cfg_fail(err, cap, "%s: fieldOverride %.*s.%.*s: collection group %s already has a TTL policy on field %s; a collection group may have at most one TTL field",
+                                file, (int)group.len, (const char *)group.ptr, (int)path.len, (const char *)path.ptr,
+                                policies->fields[j].group, policies->fields[j].field);
+        }
+        if (policies->count != FEMU_FS_MAX_TTL_FIELDS_PER_DATABASE) return fsa_cfg_fail(err, cap, "out of memory");
+        snprintf(reason, sizeof(reason), "this database already has %u TTL policies, which is the local maximum",
+                 (unsigned)FEMU_FS_MAX_TTL_FIELDS_PER_DATABASE);
+        problem = reason;
+      }
+    }
+    if (problem) {
+      fsa_ov_at_t at = {file, i, group};
+      return fsa_override_problem(err, cap, &at, path, false, problem);
+    }
   }
   return true;
 }
@@ -4090,26 +4143,14 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, boo
     }
     const femu_json_val_t *ttl = femu_json_object_get(ov, femu_slice_from_cstr("ttl"));
     if (ttl != NULL && ttl->kind != FEMU_JSON_BOOL) {
-      ok = fsa_cfg_fail(err, cap, "field override %.*s: ttl must be a boolean", (int)(path.len > 200U ? 200U : path.len),
-                        (const char *)path.ptr);
+      ok = fsa_override_problem(err, cap, NULL, path, false, "ttl must be a boolean");
       break;
-    }
-    if (ttl && ttl->u.bool_val) {
-      femu_slice_t field;
-      if (!fsa_collection_id_ok(group) || fsa_eq("*", path) || !femu_services_canonical_field_path(path, arena, &field) ||
-          !fsa_ttl_set(policies, group, field, "", true)) {
-        ok = fsa_cfg_fail(err, cap, "%s: invalid or conflicting TTL policy", file);
-        break;
-      }
     }
     const femu_json_val_t *indexes = femu_json_object_get(ov, femu_slice_from_cstr("indexes"));
     fsa_ov_at_t at = {file, i, group};
     if (deploy && (indexes == NULL || indexes->kind != FEMU_JSON_ARRAY)) {
-      ok = fsa_cfg_fail(err, cap,
-                        "%s: fieldOverrides[%zu] (%.*s.%.*s): Must contain \"indexes\" (an array, empty for a TTL-only "
-                        "override)",
-                        file, i, (int)(group.len > 200U ? 200U : group.len), (const char *)group.ptr,
-                        (int)(path.len > 200U ? 200U : path.len), (const char *)path.ptr);
+      ok = fsa_override_problem(err, cap, &at, path, true,
+                                "Must contain \"indexes\" (an array, empty for a TTL-only override)");
       break;
     }
     if (indexes == NULL || indexes->kind != FEMU_JSON_ARRAY) continue;
@@ -4124,8 +4165,7 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, boo
       femu_fs_sf_mode_t mode;
       const femu_json_val_t *ix = &indexes->u.array_val.items[j];
       if (ix->kind != FEMU_JSON_OBJECT) {
-        ok = fsa_cfg_fail(err, cap, "field override %.*s: exactly one order, arrayConfig, or vectorConfig is required",
-                          (int)(path.len > 200U ? 200U : path.len), (const char *)path.ptr);
+        ok = fsa_override_problem(err, cap, NULL, path, false, "exactly one order, arrayConfig, or vectorConfig is required");
         break;
       }
       ok = fsa_cfg_override_mode(ix, path, deploy, &at, &mode, err, cap);
@@ -4135,11 +4175,17 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, boo
       }
       if (ok && !dup) modes[nm++] = mode;
     }
-    if (ok && !fsa_collection_id_ok(group)) ok = fsa_cfg_fail(err, cap, "Invalid collection group id.");
     femu_slice_t canonical = femu_slice_from_cstr("");
-    bool wildcard = femu_slice_eq(path, femu_slice_from_cstr("*"));
-    if (ok && !wildcard && !femu_services_canonical_field_path(path, arena, &canonical)) {
-      ok = fsa_cfg_fail(err, cap, "Invalid field path: %.*s", (int)(path.len > 400U ? 400U : path.len), (const char *)path.ptr);
+    if (ok && ttl && ttl->u.bool_val) {
+      char reason[128] = {0};
+      const char *problem = fsa_cfg_group_error(group, reason);
+      if (problem) ok = fsa_cfg_fail(err, cap, "%s", problem);
+      else if (!fsa_eq("*", path) && !femu_services_config_field_path(path, arena, &canonical, reason, sizeof(reason)))
+        ok = fsa_cfg_fail(err, cap, "%s", reason);
+    } else if (ok) {
+      if (!fsa_collection_id_ok(group)) ok = fsa_cfg_fail(err, cap, "Invalid collection group id.");
+      else if (!fsa_eq("*", path) && !femu_services_canonical_field_path(path, arena, &canonical))
+        ok = fsa_cfg_fail(err, cap, "Invalid field path: %.*s", (int)(path.len > 400U ? 400U : path.len), (const char *)path.ptr);
     }
     if (!ok) {
       free(modes);
@@ -4152,6 +4198,7 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, boo
     m++;
     if (o[m - 1U].collection_group == NULL || o[m - 1U].field == NULL) ok = fsa_cfg_fail(err, cap, "out of memory");
   }
+  if (ok) ok = fsa_cfg_ttl(list, file, arena, policies, err, cap);
   if (!ok) {
     fsa_overrides_free(o, m);
     return false;
@@ -4167,6 +4214,15 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
                                      const char *path,
                                      char *err,
                                      size_t err_cap) {
+  return femu_fs_admin_configure_indexes_counted(svc, database, text, path, err, err_cap, NULL);
+}
+
+bool femu_fs_admin_configure_indexes_counted(femu_services_t *svc,
+                                     femu_slice_t database,
+                                     femu_slice_t text,
+                                     const char *path,
+                                     char *err,
+                                     size_t err_cap, size_t *search_count) {
   femu_fs_admin_t *a = fsa_of(svc);
   if (a == NULL) return fsa_cfg_fail(err, err_cap, "%s: out of memory", path);
   if (database.len >= FSA_ID_MAX) return fsa_cfg_fail(err, err_cap, "%s: the database id is too long", path);
@@ -4212,7 +4268,7 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
     if (femu_slice_eq(scope, femu_slice_from_cstr("COLLECTION_GROUP"))) {
       d.collection_group_scope = true;
     } else if (!femu_slice_eq(scope, femu_slice_from_cstr("COLLECTION"))) {
-      ok = fsa_cfg_fail(err, err_cap, "unsupported queryScope %.*s", (int)(scope.len > 200U ? 200U : scope.len),
+      ok = fsa_cfg_fail(err, err_cap, "unsupported queryScope %.*s", (int)scope.len,
                         (const char *)scope.ptr);
       break;
     }
@@ -4280,6 +4336,7 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
   slot->count = count;
   slot->overrides = overrides;
   slot->override_count = override_count;
+  if (search_count) *search_count = n - count;
   return true;
 }
 

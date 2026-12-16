@@ -479,7 +479,8 @@ bool auth_saml_config_handle(femu_services_t *svc, const femu_http1_req_t *req, 
     return saml_reply(out_status, out_reason, out_content_type);
   }
 
-  saml_row_t row;
+  /* Only updates reuse the sequence, and they require a successful lookup above. */
+  saml_row_t row = {0};
   if (found && !saml_read_row(id, current, &row)) return auth_reply_oom(arena, AUTH_OUT);
   if (get) {
     if (!saml_response(svc, project, &row, arena, out_body)) return auth_reply_oom(arena, AUTH_OUT);

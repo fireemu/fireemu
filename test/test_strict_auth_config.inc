@@ -65,7 +65,7 @@ static void sac_close(sac_env_t *e) {
 /* One request with optional headers (an `Authorization` value and an `Origin`). */
 static uint16_t sac_req(sac_env_t *e, const char *method, const char *path, const char *query, const char *auth,
                         const char *body) {
-  femu_http_header_t h[1];
+  femu_http_header_t h[1] = {0};
   size_t n = 0U;
   if (auth != NULL) h[n++] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr(auth)};
   return m6_dispatch_req(&e->svc, &e->arena, e->c.now, method, path, query, h, n, femu_slice_from_cstr(body), e->c.xh,

@@ -196,6 +196,13 @@ bool femu_fs_admin_configure_indexes(femu_services_t *svc,
                                      char *err,
                                      size_t err_cap);
 
+bool femu_fs_admin_configure_indexes_counted(femu_services_t *svc,
+                                     femu_slice_t database,
+                                     femu_slice_t text,
+                                     const char *path,
+                                     char *err,
+                                     size_t err_cap, size_t *search_count);
+
 /* The composite indexes configured for `database` (from its index file): `*out` points into the catalog until the next
  * configuration. 0 when there are none. */
 size_t femu_fs_admin_configured_indexes(const femu_services_t *svc,

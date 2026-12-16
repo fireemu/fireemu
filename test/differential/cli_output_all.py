@@ -1,4 +1,4 @@
-"""Compare both CLI streams and exit status against fireemu 0.79.3."""
+"""Compare both CLI streams and exit status against the Rust reference."""
 import argparse
 from collections import Counter
 from contextlib import contextmanager, nullcontext
@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from cli_doctor import doctor_reference
 
 ROOT = Path(__file__).resolve().parents[2]
 PROJECT = ["--project", "demo-output"]
@@ -112,7 +114,7 @@ def install(binary, directory, bundled):
     return program
 
 
-def observe(binary, rows, live):
+def observe(binary, rows, live, doctor=None):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         env = {k: v for k, v in os.environ.items() if "EMULATOR" not in k and not k.startswith(
@@ -133,11 +135,11 @@ def observe(binary, rows, live):
                         pass
                 else:
                     case_env = dict(env, FIRESTORE_EMULATOR_HOST="old.invalid:42") if shape == "warning" else env
-                    program = binary
+                    program = doctor if command == "doctor" and doctor else binary
                     if shape in INSTALLATIONS:
                         case_env = env.copy()
                         del case_env["FIREEMU_RUNNER_NODE"]
-                        program = install(binary, root / f"install-{i}", shape == "bundled")
+                        program = install(program, root / f"install-{i}", shape == "bundled")
                     proc = subprocess.run([program, *args], cwd=cwd, env=case_env, stdin=subprocess.DEVNULL,
                                           capture_output=True, timeout=20)
                     result = [proc.returncode, proc.stdout, proc.stderr]
@@ -207,7 +209,9 @@ def main():
                 rows.append(("clock", action[0], ["clock", *action, *PROJECT]))
             for arg in ("--json", "--shell"):
                 rows.append(("env", arg, ["env", arg, *PROJECT]))
-        actual, expected = [list(observe(path.resolve(), rows, state == "live")) for path in (opt.native, opt.reference)]
+        actual = list(observe(opt.native.resolve(), rows, state == "live"))
+        reference = opt.reference.resolve()
+        expected = list(observe(reference, rows, state == "live", doctor_reference(reference)))
         if len(rows) != len(actual) or len(rows) != len(expected):
             raise AssertionError("Missing CLI result")
         for (command, shape, args), left, right in zip(rows, actual, expected):
@@ -218,12 +222,19 @@ def main():
             if left == right:
                 matched[command] += 1
                 continue
-            key = f"{command}/{shape}"
+            key = f"{state}/{command}/{shape}"
             if key in known:
                 pin = known[key]
+                expected_text = left[1].replace(pin["native"], pin["rust"])
+                marker = pin.get("before")
+                if marker:
+                    assert expected_text.count(marker) == 1, key
+                    expected_text = expected_text.replace(marker, pin["rust_suffix"] + marker)
+                else:
+                    expected_text += pin["rust_suffix"]
                 if (pin["reason"] and pin["issue"] and left[0] == pin["native_status"] and right[0] == pin["rust_status"]
-                        and left[2] == right[2] == "" and left[1].count(pin["native"]) == 1
-                        and left[1].replace(pin["native"], pin["rust"]) + pin["rust_suffix"] == right[1]):
+                        and left[2] == right[2] and left[1].count(pin["native"]) == 1
+                        and expected_text == right[1]):
                     used.add(key)
                     continue
             failures += 1

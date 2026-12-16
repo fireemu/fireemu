@@ -111,10 +111,12 @@ void femu_ea_rfc3339(uint64_t nanos, char out[40]) {
   uint64_t frac = nanos % FEMU_EA_NANOS_PER_SECOND;
   struct tm tm_utc;
   memset(&tm_utc, 0, sizeof(tm_utc));
-  gmtime_r(&secs, &tm_utc);
-  snprintf(out, 40U, "%04d-%02d-%02dT%02d:%02d:%02d.%09lluZ",
-           tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
-           tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec, (unsigned long long)frac);
+  /* Unsigned 64-bit nanoseconds span 1970 through 2554, always a four-digit year. */
+  if (!gmtime_r(&secs, &tm_utc) || strftime(out, 40U, "%Y-%m-%dT%H:%M:%S", &tm_utc) != 19U) {
+    out[0] = '\0';
+    return;
+  }
+  snprintf(out + 19U, 21U, ".%09lluZ", (unsigned long long)frac);
 }
 
 static void put_indent(femu_ea_buf_t *b, int indent) {

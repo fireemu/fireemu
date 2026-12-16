@@ -662,6 +662,40 @@ def summary_h1(status, headers, raw):
     return {"status": status, "content_type": ct, "acao": acao, "body": body}
 
 
+def check_cancelled_transactions(port):
+    """A reset before any DATA must release a newly allocated slot, even with a frozen clock."""
+    client = H2Client(port, initial_window=0)
+    headers = [("authorization", "Bearer owner"), ("content-type", "application/json")]
+    query = {"from": [{"collectionId": "items"}]}
+    requests = [
+        ("beginTransaction", {}),
+        ("runQuery", {"structuredQuery": query, "newTransaction": {}}),
+        ("runAggregationQuery", {"structuredAggregationQuery": {
+            "structuredQuery": query, "aggregations": [{"count": {}, "alias": "total"}]}, "newTransaction": {}}),
+    ]
+    try:
+        # Exceed FEMU_MAX_ACTIVE_TX on each route so even a leak confined to one route exhausts the pool.
+        max_active_tx = 64
+        for index, (action, data) in enumerate(requests * (max_active_tx + 1)):
+            sid = 2 * index + 1
+            fields = [(":method", "POST"), (":scheme", "http"), (":path", DOCS + ":" + action),
+                      (":authority", f"127.0.0.1:{port}"), *headers]
+            block = b"".join(encode_hpack_literal(k, v) for k, v in fields)
+            client.s.sendall(h2_frame(HEADERS, END_HEADERS, sid, block) +
+                             h2_frame(DATA, END_STREAM, sid, json.dumps(data).encode()))
+            while True:
+                kind, flags, stream, payload = client._read_frame()
+                if stream != sid:
+                    continue
+                assert kind == HEADERS and flags & END_HEADERS, (action, index, kind)
+                status = first_header(client.dec.decode(payload), ":status")
+                assert status == "200", (action, index, status)
+                client.s.sendall(h2_frame(RST_STREAM, 0, sid, struct.pack(">I", 8)))
+                break
+    finally:
+        client.close()
+
+
 def run_protocol_checks(port, label):
     out = {}
     # 1. Flow-controlled large response (> 80 KiB) with 4096-byte initial window
@@ -808,6 +842,7 @@ def main():
             try:
                 seed_server(ref_port)
                 seed_server(nat_port)
+                check_cancelled_transactions(nat_port)
 
                 # Run PICT rows: compare native h2c vs reference h2c, and native h2c vs native HTTP/1.
                 for idx, row in enumerate(rows):

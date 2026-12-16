@@ -5,6 +5,7 @@
 #include "femu_functions_runtime.h"
 #include <stdarg.h>
 #include <ctype.h>
+#include "femu_unicode.h"
 #include "femu_tzdb_bundle.h"
 #include <strings.h>
 #include <limits.h>
@@ -337,36 +338,148 @@ static bool web_app(femu_slice_t id) {
 /* Some native SDKs gzip a JSON5 object with unquoted keys and single-quoted values. */
 static bool native_payload(femu_slice_t raw, femu_arena_t *arena, femu_json_val_t *input) {
   femu_sbuf_t b = {.arena=arena};
-  uint8_t quote = 0;
+  uint8_t quote = 0, previous = 0;
+  unsigned depth = 0;
+  if (raw.len > INT32_MAX) return false;
   for (size_t i = 0; i < raw.len; i++) {
     uint8_t c = raw.ptr[i];
     if (quote) {
       if (c == quote) {
         quote = 0;
-        femu_sbuf_put_byte(&b,34);
+        femu_sbuf_put_byte(&b, '"');
       } else if (c == '\\' && i+1 < raw.len) {
-        if (raw.ptr[i+1] != 39) femu_sbuf_put_byte(&b,c);
-        femu_sbuf_put_byte(&b,raw.ptr[++i]);
+        c = raw.ptr[++i];
+        if (c == '\r' || c == '\n') {
+          if (c == '\r' && i+1 < raw.len && raw.ptr[i+1] == '\n') i++;
+          continue;
+        }
+        if (c == 'x') {
+          if (raw.len - i < 3 || !isxdigit(raw.ptr[i+1]) || !isxdigit(raw.ptr[i+2])) return false;
+          put(&b, "\\u00");
+          femu_sbuf_put(&b, raw.ptr+i+1, 2);
+          i += 2;
+        } else if (c == 'v' || c == '0') {
+          if (c == '0' && i+1 < raw.len && isdigit(raw.ptr[i+1])) return false;
+          put(&b, c == 'v' ? "\\u000b" : "\\u0000");
+        } else {
+          if (!c || isdigit(c)) return false;
+          /* JSON5 identity escapes contribute the character without the backslash. */
+          if (strchr("\"\\bfnrtu", c)) femu_sbuf_put_byte(&b, '\\');
+          femu_sbuf_put_byte(&b, c);
+        }
       } else {
-        if (c == 34) femu_sbuf_put_byte(&b,'\\');
-        femu_sbuf_put_byte(&b,c);
+        if (c == '"') femu_sbuf_put_byte(&b, '\\');
+        femu_sbuf_put_byte(&b, c);
       }
-    } else if (c == 39 || c == 34) {
+      continue;
+    }
+    if (isspace(c)) {
+      femu_sbuf_put_byte(&b, c);
+      continue;
+    }
+    if (c == '/' || !c) return false;
+    if (c == '{' || c == '[') {
+      if (++depth > 32) return false;
+    } else if (c == '}' || c == ']') {
+      if (!depth) return false;
+      depth--;
+    }
+    if (c == 39 || c == '"') {
       quote = c;
-      femu_sbuf_put_byte(&b,34);
-    } else if (isalpha(c) || c == '_') {
-      size_t start = i;
-      while (i+1 < raw.len && (isalnum(raw.ptr[i+1]) || raw.ptr[i+1] == '_')) i++;
+      femu_sbuf_put_byte(&b, '"');
+    } else if (c == ',') {
       size_t next = i+1;
       while (next < raw.len && isspace(raw.ptr[next])) next++;
+      if (previous == ',' || previous == '{' || previous == '[') return false;
+      if (next == raw.len || (raw.ptr[next] != '}' && raw.ptr[next] != ']')) femu_sbuf_put_byte(&b, c);
+    } else if ((previous == '{' || previous == ',') &&
+               (isalpha(c) || c == '_' || c == '$' || c >= 128 || c == '\\')) {
+      size_t start = i, end = i;
+      while (end < raw.len) {
+        uint8_t ch = raw.ptr[end];
+        if (isalpha(ch) || ch == '_' || ch == '$' || (end > start && isdigit(ch))) {
+          end++;
+          continue;
+        }
+        int32_t cp;
+        int32_t pos = (int32_t)end;
+        if (ch == '\\' && raw.len-end >= 6 && raw.ptr[end+1] == 'u') {
+          cp = 0;
+          for (size_t j = end+2; j < end+6; j++) {
+            uint8_t h = raw.ptr[j];
+            int digit = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 :
+                        h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
+            if (digit < 0) return false;
+            cp = cp*16 + digit;
+          }
+          pos += 6;
+        } else if (ch >= 128) {
+          cp = fu_next(raw.ptr, &pos, (int32_t)raw.len);
+        } else break;
+        if (!(fu_prop(cp) & (end == start ? FU_Start : FU_Continue))) return false;
+        end = (size_t)pos;
+      }
+      if (end == start) return false;
+      size_t next = end;
+      while (next < raw.len && isspace(raw.ptr[next])) next++;
       bool key = next < raw.len && raw.ptr[next] == ':';
-      if (key) femu_sbuf_put_byte(&b,34);
-      femu_sbuf_put(&b,raw.ptr+start,i-start+1);
-      if (key) femu_sbuf_put_byte(&b,34);
-    } else femu_sbuf_put_byte(&b,c);
+      if (key) femu_sbuf_put_byte(&b, '"');
+      if (!key && ((end-start == 8 && !memcmp(raw.ptr+start, "Infinity", 8)) ||
+                   (end-start == 3 && !memcmp(raw.ptr+start, "NaN", 3)))) put(&b, "null");
+      else femu_sbuf_put(&b, raw.ptr+start, end-start);
+      if (key) femu_sbuf_put_byte(&b, '"');
+      i = end-1;
+    } else if ((!previous || previous == ':' || previous == '[' || previous == ',') &&
+               (isdigit(c) || c == '+' || c == '-' || c == '.' || c == 'N' || c == 'I')) {
+      bool negative = c == '-';
+      if (negative || c == '+') {
+        if (++i == raw.len) return false;
+        c = raw.ptr[i];
+      }
+      /* serde_json::Value maps non-finite floating point values to null. */
+      if (raw.len-i >= 8 && !memcmp(raw.ptr+i, "Infinity", 8)) {
+        put(&b, "null");
+        i += 7;
+      } else if (raw.len-i >= 3 && !memcmp(raw.ptr+i, "NaN", 3)) {
+        put(&b, "null");
+        i += 2;
+      } else if (c == '0' && raw.len-i >= 3 && (raw.ptr[i+1] == 'x' || raw.ptr[i+1] == 'X')) {
+        i += 2;
+        if (!isxdigit(raw.ptr[i])) return false;
+        uint64_t high = 0, low = 0;
+        do {
+          uint8_t ch = raw.ptr[i];
+          unsigned digit = isdigit(ch) ? ch-'0' : tolower(ch)-'a'+10;
+          if (!femu_rc_hex_append(high, (uint8_t)(low >> 60), &high)) return false;
+          low = (low << 4) | digit;
+        } while (++i < raw.len && isxdigit(raw.ptr[i]));
+        i--;
+        /* json5 parses signed i128 or unsigned u128, then visits large values as f64. */
+        if (negative && (high > (1ULL << 63) || (high == (1ULL << 63) && low))) return false;
+        if (high || (negative && low > (1ULL << 63))) {
+          double value = (double)(((__uint128_t)high << 64) | low);
+          femu_json_val_t number = {.kind = FEMU_JSON_DOUBLE, .u.double_val = negative ? -value : value};
+          json(&b, &number);
+        } else if (negative && !low) put(&b, "-0.0");
+        else print(&b, "%s%llu", negative ? "-" : "", (unsigned long long)low);
+      } else {
+        if (negative) femu_sbuf_put_byte(&b, '-');
+        if (c == '.') {
+          if (i+1 == raw.len || !isdigit(raw.ptr[i+1])) return false;
+          femu_sbuf_put_byte(&b, '0');
+        } else if (!isdigit(c)) return false;
+        size_t start = i;
+        while (i+1 < raw.len && isdigit(raw.ptr[i+1])) i++;
+        if (c != '.' && i+1 < raw.len && raw.ptr[i+1] == '.') i++;
+        femu_sbuf_put(&b, raw.ptr+start, i-start+1);
+        if (raw.ptr[i] == '.' && (i+1 == raw.len || !isdigit(raw.ptr[i+1]))) femu_sbuf_put_byte(&b, '0');
+      }
+    } else femu_sbuf_put_byte(&b, c);
+    previous = c;
   }
+  if (quote || depth) return false;
   femu_slice_t normalized;
-  return femu_sbuf_finish_arena(&b,&normalized) && !femu_json_parse(normalized,arena,input);
+  return femu_sbuf_finish_arena(&b,&normalized) && !femu_json_parse_preserve_number_kinds(normalized,arena,input);
 }
 
 static size_t headers(const femu_http1_req_t *req, const char *name);

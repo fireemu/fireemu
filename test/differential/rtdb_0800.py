@@ -1,7 +1,8 @@
-"""Compare RTDB import, refusal order and body transport with fireemu 0.79.4."""
+"""Compare RTDB import, refusal order and body transport with fireemu 0.80.0."""
 import csv
 import http.client
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -39,7 +40,8 @@ def exercise(address, profile):
             response = conn.getresponse()
             data = response.read()
             if response.status == 200 and method == "POST":
-                assert len(json.loads(data)["name"]) == 20
+                if len(json.loads(data)["name"]) != 20:
+                    raise AssertionError("Invalid push ID length")
                 data = send("GET", path)[1]
                 data = sorted(json.dumps(v, sort_keys=True) for v in json.loads(data).values())
             return response.status, data
@@ -48,13 +50,32 @@ def exercise(address, profile):
 
     for ns in imports:
         yield send("GET", "/.json?ns="+ns)
-    with open("verification/pict/ref0794.tsv") as table:
+    with open("verification/pict/ref0800.tsv") as table:
         for row in csv.DictReader(table, delimiter="\t"):
             if row["Profile"] == profile:
-                assert send("PUT", ROWS, '{"old":1}')[0] == 200
+                seed = send("PUT", ROWS, '{"old":1}')
+                if seed[0] != 200:
+                    raise AssertionError((profile, row, seed))
                 yield send(row["Method"], ROWS, bodies[row["Body"]])
                 if row["Method"] == "PUT" or row["Body"] not in ("duplicate", "wide"):
                     yield send("GET", ROWS)
+    root = f"/.json?ns={PROJECT}"
+    sentinel = {"sentinel": True}
+    for size, expected_status in ((767, 200), (768, 400)):
+        seeded = send("PUT", root, json.dumps(sentinel))
+        if seeded[0] != 200:
+            raise AssertionError((profile, size, seeded))
+        yield seeded
+        value = {"k" * size: 1}
+        written = send("PUT", root, json.dumps(value))
+        if written[0] != expected_status:
+            raise AssertionError((profile, size, written))
+        yield written
+        stored = send("GET", root)
+        expected = value if expected_status == 200 else sentinel
+        if stored[0] != 200 or json.loads(stored[1]) != expected:
+            raise AssertionError((profile, size, stored))
+        yield stored
     for headers in ({}, OWNER):
         yield send("PUT", SETTINGS, '{"rules":', headers)
     yield send("PUT", SETTINGS, '{"rules":{".read":true}}')
@@ -79,17 +100,29 @@ def rejected_imports(binary, profile):
             result = subprocess.run([binary, "up", "--config", str(config), "--project", PROJECT, "--only", "database",
                                      "--database-port", "0", "--owner-stdin", "--ready-file", str(ready),
                                      "--import", str(snapshot)], capture_output=True, input="", text=True, timeout=15)
-            assert result.returncode == 1 and not ready.exists(), result
+            if result.returncode != 1 or ready.exists():
+                raise AssertionError(result)
             yield result.stderr.replace(directory, "<root>")
 
 
-for profile in ("strict", "emulator"):
-    results = []
-    for binary, reference in zip(sys.argv[1:3], (True, False)):
-        with running(Path(binary).resolve(), reference, profile, None, imports) as address:
-            results.append(list(exercise(address, profile)))
-        results[-1].extend(rejected_imports(binary, profile))
-    assert len(results[0]) == len(results[1])
-    for index, (rust, native) in enumerate(zip(*results)):
-        assert rust == native, (profile, index, rust, native)
-    print(f"{profile}: {len(results[0])} RTDB comparisons, 0 differences")
+def main():
+    for profile in ("strict", "emulator"):
+        results = []
+        for binary, reference in zip(sys.argv[1:3], (True, False)):
+            with running(Path(binary).resolve(), reference, profile, None, imports) as address:
+                results.append(list(exercise(address, profile)))
+            results[-1].extend(rejected_imports(binary, profile))
+        if len(results[0]) != len(results[1]):
+            raise AssertionError((profile, len(results[0]), len(results[1])))
+        for index, (rust, native) in enumerate(zip(*results)):
+            if rust != native:
+                raise AssertionError((profile, index, rust, native))
+        print(f"{profile}: {len(results[0])} RTDB comparisons, 0 differences")
+
+
+if __name__ == "__main__":
+    # The shared daemon context manager uses assertions to validate readiness and wait for shutdown.
+    if sys.flags.optimize:
+        os.environ.pop("PYTHONOPTIMIZE", None)
+        os.execv(sys.executable, [sys.executable, "-B", __file__, *sys.argv[1:]])
+    main()

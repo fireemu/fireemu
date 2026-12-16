@@ -1,0 +1,11 @@
+Sequence	Number	Size	Access	Profile
+single	1	tiny	unsigned	emulator
+combine	1	minimum	signed	strict
+combine	1	below	unsigned	emulator
+abort	10000	tiny	signed	strict
+overwrite	1	tiny	wrongHash	strict
+reverse	10000	minimum	unsigned	emulator
+mismatch	1	tiny	unsigned	emulator
+single	0	tiny	unsigned	emulator
+single	10001	tiny	signed	strict
+single	1	tiny	unsigned	strict

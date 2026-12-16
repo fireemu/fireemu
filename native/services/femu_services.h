@@ -443,6 +443,7 @@ typedef struct {
   femu_grpc_listen_stream_t *listeners;
   uint64_t mutation_seq;
   uint64_t next_tx_id;
+  uint64_t *rest_handoff; /* Only set during synchronous REST dispatch. */
   uint64_t next_write_stream_seq;
   uint64_t history_versions, history_bytes;
   femu_fs_timeline_t *fs_timelines;
@@ -518,6 +519,8 @@ typedef struct {
   uint64_t fs_sample_seed;
   bool fs_sample_seed_set;
   const femu_json_val_t *fs_text_indexes;
+  /* Only the single-threaded server event loop may check and consume this one-time notice. */
+  bool fs_lexical_note_pending;
 
   /* Storage's note under strict `undeclaredBuckets: "warn"` (reference `daemon.rs` note_undeclared_bucket): where a
    * note line goes (standard error when `NULL`), and the buckets already noted, each once (`NoticeLimit`: a count one
@@ -609,8 +612,13 @@ bool femu_auth_seed_session_config(const femu_services_t *svc, femu_cow_btree_t 
  * profile. `false`: an invalid id, or the table is full. */
 bool femu_services_declare_database(femu_services_t *svc, femu_slice_t database_id);
 
+bool femu_services_config_field_path(femu_slice_t path, femu_arena_t *arena, femu_slice_t *out, char *reason, size_t cap);
+
 /* The shared property path diagnostic for an invalid Admin field, or NULL on allocation failure. */
 const char *femu_fs_admin_field_error(femu_arena_t *arena, femu_slice_t path);
+
+/* The Firestore identifier error, or NULL on success. A formatted error borrows diagnostic. */
+const char *femu_fs_identifier_problem(femu_slice_t collection, char diagnostic[128]);
 
 bool femu_services_valid_project_database(femu_slice_t project, femu_slice_t database);
 
@@ -718,6 +726,7 @@ void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project,
 
 /* Forgets the wait record of the request `owner` (it was answered, timed out, or its client went
  * away). */
+void femu_services_cancel_rest_tx(femu_services_t *svc, uint64_t id);
 void femu_services_tx_wait_cancel(femu_services_t *svc, uint64_t owner);
 /* How many transactions have a commit recorded as waiting for another's locks. */
 size_t femu_services_tx_wait_count(const femu_services_t *svc);

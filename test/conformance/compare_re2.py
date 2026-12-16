@@ -10,12 +10,14 @@ larger re2-exhaustive.txt.bz2). Each regexp and text pair lists where RE2 matche
 Only pairs both engines accept are compared with RE2; texts that are not UTF-8 are skipped (Rules strings are
 Unicode). Differences from RE2 are pinned with a reason in re2_known_differences.json.
 Compatibility: for every pattern and text, the compile verdict, the full match, replace_all and split() must equal
-the reference's.
+the reference's except for pinned Rust partial-match bugs. Each digest covers inputs and both complete outputs.
 
-usage: compare_re2.py [--exhaustive N]
+usage: compare_re2.py [--exhaustive N|all]
 """
 import argparse
 import bz2
+import csv
+import hashlib
 import json
 import os
 import subprocess
@@ -24,8 +26,12 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DRIVER = os.path.join(ROOT, "build", "conformance", "re2_driver")
-ORACLE = os.path.join(ROOT, "tools", "conformance-oracle", "target", "release", "conformance-oracle")
+ORACLE = os.environ.get(
+    "FEMU_CONFORMANCE_ORACLE",
+    os.path.join(ROOT, "build", "conformance-oracle", "release", "conformance-oracle"),
+)
 BASELINE = os.path.join(ROOT, "test", "conformance", "re2_known_differences.json")
+EXHAUSTIVE_BASELINE = os.path.join(ROOT, "test", "conformance", "re2_exhaustive_known_differences.json")
 
 
 def go_unquote(s):
@@ -62,10 +68,10 @@ def go_unquote(s):
     return bytes(out)
 
 
-def parse_search(lines, limit=None):
-    """[(pattern bytes, [(text bytes, full result, partial result)])] from RE2's search test format."""
-    out = []
+def iter_search(lines, limit=None):
+    """Yield (pattern bytes, [(text bytes, full result, partial result)]) from RE2's search test format."""
     strings = []
+    count = 0
     it = iter(lines)
     for line in it:
         line = line.rstrip("\n")
@@ -84,14 +90,48 @@ def parse_search(lines, limit=None):
         for text in strings:
             fields = next(it).rstrip("\n").split(";")
             results.append((text, fields[0], fields[1]))
-        out.append((pattern, results))
-        if limit is not None and len(out) >= limit:
+        yield (pattern, results)
+        count += 1
+        if limit is not None and count >= limit:
             break
-    return out
 
 
-def run(cmd, lines):
-    return subprocess.run(cmd, input="".join(lines), capture_output=True, text=True, check=True).stdout.splitlines()
+def parse_exhaustive_arg(value):
+    if value == "all":
+        return -1
+    n = int(value)
+    if n < -1:
+        raise argparse.ArgumentTypeError("expected 'all', -1, or a non-negative integer")
+    return n
+
+
+def run_batch(batch, tmp):
+    lines, index = [], []
+    for pattern, results in batch:
+        lines.append(f"P {pattern.hex() or '-'}\n")
+        index.append((pattern, None))
+        for text, full, partial in results:
+            lines.append(f"T {text.hex() or '-'}\n")
+            index.append((pattern, (text, full, partial)))
+    path = os.path.join(tmp, "cases.txt")
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    with open(path, encoding="utf-8") as f:
+        p_native = subprocess.Popen([DRIVER], stdin=f, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p_ref = subprocess.Popen([ORACLE, "regex", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        nat_out, nat_err = p_native.communicate()
+        ref_out, ref_err = p_ref.communicate()
+    if p_native.returncode != 0:
+        raise subprocess.CalledProcessError(p_native.returncode, [DRIVER], nat_out, nat_err)
+    if p_ref.returncode != 0:
+        raise subprocess.CalledProcessError(p_ref.returncode, [ORACLE, "regex", path], ref_out, ref_err)
+    native = nat_out.splitlines()
+    ref = json.loads(ref_out)["value"]
+    return index, native, ref
+
+
+def run(cmd, lines, *, timeout=None):
+    return subprocess.run(cmd, input="".join(lines), timeout=timeout, capture_output=True, text=True, check=True).stdout.splitlines()
 
 
 def checked_rows(index, native, ref):
@@ -187,21 +227,29 @@ def compare_diagnostics():
             ref_lines.append(f"P {encoded}\n")
     with open(os.path.join(ROOT, "test/conformance/re2_runtime_differences.json"), encoding="utf-8") as f:
         cases = json.load(f)
-    runtime = [("a?" * 20 + "b", "a" * 20), ("(a|aa)*b", "a" * 24)]
-    pins = {(case["pattern"], case["text"]): case for case in cases}
-    if len(pins) != len(cases) or set(pins) != set(runtime):
-        raise ValueError("missing, stale or duplicate RE2 runtime pins")
+    runtime = [
+        ("a?" * 20 + "b", "a" * 20),
+        ("(a|aa)*b", "a" * 24),
+        ("(?:.*a){25}b", "a" * 10_000),
+    ]
+    pins = {}
+    for case in cases:
+        ch, n = case["text_repeat"]
+        key = (case["pattern"], ch * n, case["operation"])
+        if key in pins or not case["why"].strip():
+            raise ValueError("duplicate or unexplained RE2 runtime pin")
+        pins[key] = case
     for pattern, text in runtime:
-        for tag, value in (("P", pattern), ("T", text)):
-            line = f"{tag} {value.encode().hex()}\n"
-            native_lines.append(line)
-            ref_lines.append(line)
-    native = run([DRIVER], native_lines)
+        lines = [f"P {pattern.encode().hex()}\n", f"T {text.encode().hex()}\n"]
+        native_lines.extend(lines)
+        ref_lines.extend(lines)
+    # Keep a timeout to catch regressions in unanchored search on the long runtime cases.
+    native = run([DRIVER], native_lines, timeout=180)
     with tempfile.NamedTemporaryFile("w", encoding="ascii") as f:
         f.writelines(ref_lines)
         f.flush()
         ref = json.loads(subprocess.run([ORACLE, "regex", f.name], capture_output=True, text=True,
-                                        check=True).stdout)["value"]
+                                        check=True, timeout=180).stdout)["value"]
     failures = 0
     for i, got, want in checked_rows(range(len(native_lines)), native, ref):
         if i < len(patterns):
@@ -211,100 +259,185 @@ def compare_diagnostics():
             if got == want == "compile ok":
                 continue
         else:
-            case = pins[runtime[(i - len(patterns)) // 2]]
-            if got != want and case["why"].strip() and got == case["native"] and want == case["reference"]:
-                continue
+            pat, txt = runtime[(i - len(patterns)) // 2]
+            expected = {"full": "0", "rep": txt.encode().hex(), "split": txt.encode().hex()}
+            native_fields = got.split(" ")
+            ref_fields = want.split(" ")
+            if len(native_fields) != len(expected) or len(ref_fields) != len(expected):
+                raise ValueError(f"incomplete RE2 runtime result for {pat}")
+            for op, actual, reference in zip(expected, native_fields, ref_fields):
+                pin = pins.pop((pat, txt, op), None)
+                if pin is None:
+                    if actual == reference == f"{op}={expected[op]}":
+                        continue
+                else:
+                    value = txt.encode().hex() if pin["native"] == "input_hex" else pin["native"]
+                    if actual != reference and actual == f"{op}={value}" and reference == f"{op}={pin['reference']}":
+                        continue
+                failures += 1
+                print(f"FAIL re2 runtime {pat} {op}: native {actual[:120]} / reference {reference[:120]}")
+            continue
         failures += 1
         print(f"FAIL re2 diagnostic {i}: native {got} / reference {want}")
+    if pins:
+        raise ValueError("stale RE2 runtime pins")
     print(f"re2 diagnostics: {len(patterns)} compile errors, {len(cases)} pinned runtime differences, {failures} failures")
+    return failures
+
+
+def check_partial():
+    """All bodies prefer empty at every offset, including after a previous empty match."""
+    failures = 0
+    with open("verification/pict/re2_partial.tsv", encoding="utf-8") as table:
+        rows = list(csv.DictReader(table, delimiter="\t"))
+    for row in rows:
+        body = {"emptyFirst": "|a", "lazyStar": "a*?", "lazyOptional": "a??"}[row["Body"]]
+        outer = {"star": "*", "plus": "+", "optional": "?", "twicePlus": "{2,}", "bounded": "{0,2}"}[row["Outer"]]
+        text = {"empty": "", "run": "aa", "mixed": "aba"}[row["Text"]]
+        pattern = f"(?:{body}){outer}"
+        result = run([DRIVER], [f"P {pattern.encode().hex()}\nT {text.encode().hex() or '-'}\n"])
+        rep = "0102" + "".join(c.encode().hex() + "0102" for c in text)
+        split = "".join("," + c.encode().hex() for c in text)
+        if len(result) != 2 or not result[1].endswith(f" rep={rep} split={split}"):
+            print("FAIL partial", row, result)
+            failures += 1
+    print(f"re2 partial: {len(rows)} rows, {failures} failures")
     return failures
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--exhaustive", type=int, default=0, help="also take this many regexps from re2-exhaustive.txt.bz2")
+    ap.add_argument(
+        "--exhaustive",
+        type=parse_exhaustive_arg,
+        default=0,
+        help="also take this many regexps from re2-exhaustive.txt.bz2 ('all' or -1 for every regexp)",
+    )
+    ap.add_argument("--batch-size", type=int, default=2000, help="regexps per driver/oracle batch")
     args = ap.parse_args()
     goroot = subprocess.run(["go", "env", "GOROOT"], capture_output=True, text=True, check=True).stdout.strip()
     testdata = os.path.join(goroot, "src", "regexp", "testdata")
-    with open(os.path.join(testdata, "re2-search.txt"), encoding="utf-8") as f:
-        tests = parse_search(f)
-    if args.exhaustive:
-        with bz2.open(os.path.join(testdata, "re2-exhaustive.txt.bz2"), "rt", encoding="utf-8") as f:
-            tests += parse_search(f, args.exhaustive)
-    lines, index = [], []
-    for pattern, results in tests:
-        lines.append(f"P {pattern.hex() or '-'}\n")
-        index.append((pattern, None))
-        for text, full, partial in results:
-            lines.append(f"T {text.hex() or '-'}\n")
-            index.append((pattern, (text, full, partial)))
-    with tempfile.TemporaryDirectory(prefix="re2-conf-") as tmp:
-        path = os.path.join(tmp, "cases.txt")
-        with open(path, "w", encoding="utf-8") as f:
-            f.writelines(lines)
-        with open(path, encoding="utf-8") as f:
-            native = subprocess.run([DRIVER], stdin=f, capture_output=True, text=True, check=True).stdout.splitlines()
-        ref = json.loads(subprocess.run([ORACLE, "regex", path], capture_output=True, text=True,
-                                        check=True).stdout)["value"]
-    with open(BASELINE, encoding="utf-8") as f:
+
+    def checked_patterns(stream, count, digest):
+        fingerprint = hashlib.sha256()
+
+        def lines():
+            for line in stream:
+                fingerprint.update(line.encode("utf-8"))
+                yield line
+
+        actual = 0
+        for item in iter_search(lines()):
+            actual += 1
+            yield item
+        if actual != count or fingerprint.hexdigest() != digest:
+            raise SystemExit(f"RE2 corpus changed: {actual} patterns (expected {count}), SHA-256 {fingerprint.hexdigest()}")
+
+    def all_tests():
+        with open(os.path.join(testdata, "re2-search.txt"), encoding="utf-8", newline="\n") as f:
+            yield from checked_patterns(f, 944, "b6876d87b65a31a3d909f58f7100d9f7b501dfd4c79c3e6a73c50868de434c9d")
+        if args.exhaustive != 0:
+            limit = None if args.exhaustive < 0 else args.exhaustive
+            with bz2.open(
+                os.path.join(testdata, "re2-exhaustive.txt.bz2"), "rt", encoding="utf-8", newline="\n"
+            ) as f:
+                if limit is None:
+                    yield from checked_patterns(f, 107012, "928b1d9f2428385e4fbce4354ca987c68a169f76f86394291988f4918513dafd")
+                else:
+                    yield from iter_search(f, limit)
+
+    with open(EXHAUSTIVE_BASELINE if args.exhaustive < 0 else BASELINE, encoding="utf-8") as f:
         base = json.load(f)
-    pinned = {(e["pattern"], e["text"]): e for e in base["cases"]}
-    seen = set()
+    observed = {"reference_differences": {}, "re2_differences": {}}
+
+    def record(group, pattern, text, got, want):
+        entry = observed[group].setdefault(pattern, [0, hashlib.sha256()])
+        entry[0] += 1
+        entry[1].update(json.dumps([text.hex(), got, want]).encode())
+
     failures = 0
+    total_regexps = 0
     compat = spec = skipped = refused = 0
-    compiled = None
-    for (pattern, case), got, want in checked_rows(index, native, ref):
-        if got != want:
-            failures += 1
-            what = "pattern" if case is None else f"text {case[0]!r}"
-            print(f"FAIL reference {pattern!r} {what}: server {got[:120]} / reference {want[:120]}")
-        compat += 1
-        if case is None:
-            compiled = got == "compile ok"
-            refused += not compiled
-            continue
-        text, full, partial = case
-        if not compiled or got != want:
-            continue
-        try:
-            text.decode("utf-8")
-        except UnicodeDecodeError:
-            skipped += 1
-            continue
-        if b"\x01" in text or b"\x02" in text:
-            skipped += 1
-            continue
-        fields = dict(f.split("=", 1) for f in got.split(" "))
-        problems = []
-        if fields["full"] != ("0" if full == "-" else "1"):
-            problems.append(f"full match {fields['full']}, RE2 {full}")
-        if not fields["rep"].startswith("E:"):
-            span = first_match(fields["rep"], text)
-            want_span = None if partial == "-" else tuple(int(x) for x in partial.split(" ")[0].split("-"))
-            if span != want_span:
-                problems.append(f"first match {span}, RE2 {want_span}")
-        spec += 1
-        key = (pattern.decode("utf-8", "replace"), text.decode("utf-8"))
-        if problems:
-            if key in pinned and pinned[key]["problem"] == "; ".join(problems):
-                seen.add(key)
+    batch = []
+
+    def process_batch(cur_batch, tmp):
+        nonlocal failures, compat, spec, skipped, refused
+        index, native, ref = run_batch(cur_batch, tmp)
+        compiled = None
+        for (pattern, case), got, want in checked_rows(index, native, ref):
+            pat_str = pattern.decode("utf-8", "replace")
+            if got != want:
+                if case is not None and got.split(" ", 1)[0] == want.split(" ", 1)[0]:
+                    record("reference_differences", pat_str, case[0], got, want)
+                else:
+                    failures += 1
+                    if failures <= 50:
+                        print(f"FAIL reference {pattern!r}: server {got[:120]} / reference {want[:120]}")
+            compat += 1
+            if case is None:
+                compiled = got == "compile ok"
+                refused += not compiled
                 continue
-            failures += 1
-            print(f"FAIL RE2 {key[0]!r} on {key[1]!r}: {'; '.join(problems)}")
-    for key, e in pinned.items():
-        if key not in seen:
-            failures += 1
-            print(f"STALE pinned difference {key}")
-        if not base.get("why", {}).get(e["why"], "").strip():
-            failures += 1
-            print(f"FAIL pinned difference {key} names an unknown reason {e['why']!r}")
+            text, full, partial = case
+            if not compiled:
+                continue
+            try:
+                text.decode("utf-8")
+            except UnicodeDecodeError:
+                skipped += 1
+                continue
+            if b"\x01" in text or b"\x02" in text:
+                skipped += 1
+                continue
+            fields = dict(f.split("=", 1) for f in got.split(" "))
+            problems = []
+            full_mismatch = fields["full"] != ("0" if full == "-" else "1")
+            if full_mismatch:
+                problems.append(f"full match {fields['full']}, RE2 {full}")
+            if not fields["rep"].startswith("E:"):
+                span = first_match(fields["rep"], text)
+                want_span = None if partial == "-" else tuple(int(x) for x in partial.split(" ")[0].split("-"))
+                if span != want_span:
+                    problems.append(f"first match {span}, RE2 {want_span}")
+            spec += 1
+            if problems:
+                if not full_mismatch and pat_str == r"\B" and want_span is not None and (
+                        0 < want_span[0] < len(text) and text[want_span[0]] & 0xC0 == 0x80):
+                    record("re2_differences", pat_str, text, got, partial)
+                else:
+                    failures += 1
+                    if failures <= 50:
+                        print(f"FAIL RE2 {pat_str!r} on {text!r}: {'; '.join(problems)}")
+
+    with tempfile.TemporaryDirectory(prefix="re2-conf-") as tmp:
+        for item in all_tests():
+            batch.append(item)
+            total_regexps += 1
+            if len(batch) >= args.batch_size:
+                process_batch(batch, tmp)
+                batch = []
+        if batch:
+            process_batch(batch, tmp)
+    pinned_total = 0
+    for group, results in observed.items():
+        pins = base[group]
+        for pattern in sorted(pins.keys() | results.keys()):
+            pin = pins.get(pattern, {})
+            count, digest = results.get(pattern, (0, hashlib.sha256()))
+            if (not count or count != pin.get("count") or digest.hexdigest() != pin.get("sha256")
+                    or not base["why"].get(pin.get("why"), "").strip()):
+                failures += 1
+                print(f"NEW/STALE/CHANGED {group} {pattern!r}: {count} rows")
+            pinned_total += count
+        print(f"{group}: {len(results)} patterns, {sum(v[0] for v in results.values())} rows")
+    failures += check_partial()
     failures += compare_diagnostics()
     class_failures = compare_classes()
     failures += class_failures
     print(f"re2 classes: {len(CLASS_PATTERNS)} single-character patterns compared on every scalar value, "
           f"{class_failures} differ")
-    print(f"re2: {len(tests)} regexps ({refused} refused by both engines), {spec} pairs compared with RE2 "
-          f"({len(seen)} pinned differences, {skipped} non-UTF-8 texts skipped), {compat} lines compared with the "
+    print(f"re2: {total_regexps} regexps ({refused} refused by both engines), {spec} pairs compared with RE2 "
+          f"({pinned_total} pinned differences, {skipped} non-UTF-8 texts skipped), {compat} lines compared with the "
           f"reference; {failures} failures")
     return 1 if failures else 0
 

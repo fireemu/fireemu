@@ -28,7 +28,10 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SUITE = os.path.join(ROOT, "build", "external", "JSONTestSuite")
 DRIVER = os.path.join(ROOT, "build", "conformance", "json_driver")
-ORACLE = os.path.join(ROOT, "tools", "conformance-oracle", "target", "release", "conformance-oracle")
+ORACLE = os.environ.get(
+    "FEMU_CONFORMANCE_ORACLE",
+    os.path.join(ROOT, "build", "conformance-oracle", "release", "conformance-oracle"),
+)
 BASELINE = os.path.join(ROOT, "test", "conformance", "json_known_differences.json")
 
 

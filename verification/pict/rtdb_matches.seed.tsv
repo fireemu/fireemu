@@ -1,0 +1,7 @@
+Pattern	Subject	Negated	Dialect
+ascii	ascii	no	strict
+complement	empty	no	emulator
+units	emoji	no	emulator
+count	pair	yes	strict
+range	ascii	no	emulator
+escape	newline	yes	strict
