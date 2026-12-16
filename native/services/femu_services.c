@@ -14165,7 +14165,7 @@ static const char *fs_rq_order_direction(const femu_json_val_t *v, femu_arena_t 
 }
 
 static const char *fs_query_vector_problem(const femu_json_val_t *vector) {
-  const femu_json_val_t *array = fs_vector_array_payload(fs_jget(fs_jget(vector, "mapValue"), "fields"));
+  const femu_json_val_t *array = fs_vector_array_payload(fs_jget(fs_value_payload(vector, "mapValue"), "fields"));
   if (!array || array->kind != FEMU_JSON_OBJECT) return kFsQueryValueRefused;
   const femu_json_val_t *values = fs_jget(array, "values");
   if (!values || (values->kind == FEMU_JSON_ARRAY && !values->u.array_val.count))
@@ -14175,7 +14175,7 @@ static const char *fs_query_vector_problem(const femu_json_val_t *vector) {
   /* The decoder already rejected this nonempty vector. Numeric elements leave only NaN or excess width. */
   for (size_t i = values->u.array_val.count; i; --i) {
     const femu_json_val_t *item = values->u.array_val.items + (i - 1);
-    if (fs_jnull(fs_jget(item, "doubleValue")) && fs_jnull(fs_jget(item, "integerValue")))
+    if (!fs_value_payload(item, "doubleValue") && !fs_value_payload(item, "integerValue"))
       return "invalid value: vector element is not a number";
   }
   return invalid;
@@ -18117,7 +18117,6 @@ static bool pb_parse_structured_query_counted(femu_slice_t pb,
     }
   }
   if (selectors) *selectors = from_cnt;
-  if (out->find_nearest.present) return true;
   if (from_cnt > 1U) return fs_decode_refuse("StructuredQuery.from cannot have more than one collection selector.");
 
   femu_query_order_t *ords = NULL;
@@ -18395,7 +18394,9 @@ static bool pb_parse_structured_query_counted(femu_slice_t pb,
       if (!has_lim) return fs_decode_refuse(FS_DECODE_NEAREST_LIMIT);
       femu_slice_t name = out->find_nearest.distance_result_field;
       if (name.len && femu_firestore_validate_field_name(name, false) != FEMU_PATH_OK && !fs_field_path_is_valid(name))
-        return fs_decode_refuse(fs_fmt(arena, "The distanceResultField.property.name \"%.*s\" is reserved.", (int)name.len, name.ptr));
+        return fs_decode_refuse(memchr(name.ptr, 0, name.len)
+                                    ? "The distanceResultField.property.name cannot contain a NUL character."
+                                    : fs_fmt(arena, "The distanceResultField.property.name \"%.*s\" is reserved.", (int)name.len, name.ptr));
     } else {
       uint32_t sn = 0U;
       if (FemuPbWire_pb_skip_payload((uint8_t *)(uintptr_t)owned.ptr, lim, wt, pos, lim, &sn) != 0U) {
@@ -22331,6 +22332,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
       }
       slot->has_q_arena = true;
       size_t selectors = 0U;
+      s_fs_decode_detail = s_fs_map_detail = NULL;
       bool decoded = !has_sq || pb_parse_structured_query_counted(sq_pb, parent_rel, &slot->q_arena, &slot->sq, &selectors, true);
       {
         uint32_t scope = femu_listen_query_scope(parent_valid, same_project, same_database, has_sq, selectors,
@@ -22350,6 +22352,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
           slot->sq.all_descendants = scope == FEMU_QUERY_DESCENDANTS;
         }
       }
+      const bool scope_refusal = query_refusal != NULL;
       /* A decoded filter refusal belongs to this target. Malformed wire data still ends the stream. */
       if (!decoded && !query_refusal) query_refusal = pb_query_reason(NULL);
       if (!decoded && !query_refusal) {
@@ -22359,8 +22362,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
         *out_grpc_msg = "Malformed StructuredQuery";
         return true;
       }
-      if (!query_refusal && slot->sq.find_nearest.present)
-        query_refusal = unsupported_nearest;
+      if (!scope_refusal && slot->sq.find_nearest.present) query_refusal = unsupported_nearest;
     }
 
     femu_fs_doc_t *docs = NULL;

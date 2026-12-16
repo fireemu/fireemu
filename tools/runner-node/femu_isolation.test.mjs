@@ -888,10 +888,12 @@ async function crashingWorkers(options, source) {
       if (msg.type === "clock:set") c.sendToParent({ type: "result", invocationId: msg.invocationId, ok: true });
     });
     const server = createServer((req, res) => {
-      if (!req.url.endsWith("?crash")) return res.end("ok");
+      if (req.url.endsWith("?drop")) return req.socket.destroy();
+      if (req.url.endsWith("?partial")) res.write("half");
+      else if (!req.url.endsWith("?crash")) return res.end("ok");
       reportExit = () => child.emit("exit", 33, null);
       server.close();
-      server.closeAllConnections();
+      setTimeout(() => server.closeAllConnections(), req.url.endsWith("?partial") ? 30 : 0);
     });
     servers.push(server);
     server.listen(0, "127.0.0.1", () => child.sendToParent({ type: "hello", httpPort: server.address().port, manifest }));
@@ -912,7 +914,7 @@ async function crashingWorkers(options, source) {
     gone, exit: () => reportExit(),
     get: query => new Promise(resolve => {
       const req = request({ host: "127.0.0.1", port: httpPort, path: "/p/us-central1/alpha" + query, agent: false },
-        res => { res.resume(); res.on("end", () => resolve(res.statusCode)); });
+        res => { res.resume(); res.on("end", () => resolve(res.statusCode)); res.on("error", () => resolve("cut")); });
       req.on("error", () => resolve("closed"));
       req.end();
     }),
@@ -927,14 +929,20 @@ test("a caller is told of a crash only when the dead worker can no longer be cho
   const fixture = await crashingWorkers({});
   try {
     assert.equal(await fixture.get(""), 200);
-    const crash = fixture.get("?crash");
-    const early = await Promise.race([crash, new Promise(r => setTimeout(r, 60, "waiting"))]);
-    assert.equal(early, "waiting");
-    fixture.exit();
-    assert.equal(await crash, 502);
+    // The exit may be reported long after the sockets close, and part of an answer may have been sent.
+    for (const [query, answer, delay] of [["?crash", 502, 60], ["?crash", 502, 600], ["?partial", "cut", 600]]) {
+      const crash = fixture.get(query);
+      const early = await Promise.race([crash, new Promise(r => setTimeout(r, delay, "waiting"))]);
+      assert.equal(early, "waiting", `${query} after ${delay} ms`);
+      fixture.exit();
+      assert.equal(await crash, answer);
+      assert.equal(await fixture.get(""), 200);
+    }
+    // A worker that only drops the connection stays alive, and its caller is answered without an exit.
+    const started = Date.now();
+    assert.equal(await fixture.get("?drop"), 502);
+    assert.ok(Date.now() - started < 3000);
     assert.equal(await fixture.get(""), 200);
-    // A worker that only drops the connection stays alive, and its caller is still answered.
-    assert.equal(await fixture.get("?crash"), 502);
   } finally {
     await fixture.close();
   }

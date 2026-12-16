@@ -2713,6 +2713,7 @@ static FEMU_TEST_NOINLINE void test_firestore_value_clock_and_query_reasons(void
         {"badName", "The distanceResultField.property.name \"__bad__\" is reserved."},
         {"limit", "FindNearest.limit must be a positive integer of no more than 1000"},
         {"scalar", "Query Value must be of type vector."},
+        {"nul", "The distanceResultField.property.name cannot contain a NUL character."},
     };
     for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); ++i) {
       const char *name = vectors[i].name;
@@ -2728,6 +2729,7 @@ static FEMU_TEST_NOINLINE void test_firestore_value_clock_and_query_reasons(void
         fn = fsc_pb_bytes(nearest, fn, 4U, limit, m5_pb_varint_field(limit, 1U, measure == 0U ? 0U : 1U));
       if (!strcmp(name, "badName")) fn = fsc_pb_str(nearest, fn, 5U, "__bad__");
       if (!strcmp(name, "reserved")) fn = fsc_pb_str(nearest, fn, 5U, "__name__");
+      if (!strcmp(name, "nul")) fn = fsc_pb_bytes(nearest, fn, 5U, "a\0b", 3U);
       size_t n = fsc_pb_bytes(sq, sf3_pb_query(sq, NULL, 0, NULL), 9U, nearest, fn);
       const char *reason = NULL;
       CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, n, -1), &reason, NULL) == 3U);
@@ -2800,6 +2802,19 @@ static FEMU_TEST_NOINLINE void test_firestore_refusals_stay_with_their_request(v
       free(json);
     }
 
+    /* A component that is no number is named in either spelling of the vector. */
+    static const char *const spelled[] = {
+      "{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"double_value\":1},{\"stringValue\":\"x\"}]}}}}}",
+      "{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[{\"doubleValue\":1},{\"string_value\":\"x\"}]}}}}}"};
+    for (int i = 0; i < 2; ++i) {
+      char json[640];
+      snprintf(json, sizeof(json), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"qn\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},"
+               "\"queryVector\":%s,\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":1}}}", spelled[i]);
+      CHECK(sf3_post(&c, "runQuery", json, &body) == 400U);
+      if (!fsc_has(body, "invalid value: vector element is not a number")) fprintf(stderr, "spelled %d/%d: %.*s\n", strict, i, (int)body.len, (const char *)body.ptr);
+      CHECK(fsc_has(body, "invalid value: vector element is not a number"));
+    }
+
     /* RunQuery leaves a text in the request's arena. A Write stream that fails without one does not answer it. */
     uint8_t from[64], order[32], ref[8], pb[256], req[512];
     size_t sn = sf3_pb_query(from, NULL, 0U, NULL);
@@ -2836,11 +2851,12 @@ static FEMU_TEST_NOINLINE void test_firestore_refusals_stay_with_their_request(v
     femu_services_write_stream_destroy(ws);
 
     /* Listen refuses findNearest whatever it holds, but a clause that is cut off is a broken message. */
-    for (int cut = 0; cut < 2; ++cut) {
+    for (int cut = 0; cut < 3; ++cut) {
       uint8_t sq[64], qt[128], tgt[160], lreq[256];
       size_t qn = sf3_pb_query(sq, NULL, 0U, NULL);
+      if (cut == 2) qn = fsc_pb_bytes(sq, qn, 3U, "\x80", 1U); /* a filter whose only tag never ends */
       sq[qn++] = 0x4aU;
-      sq[qn++] = cut ? 0x7fU : 0x00U;
+      sq[qn++] = cut == 1 ? 0x7fU : 0x00U;
       size_t tn = fsc_pb_str(qt, 0U, 1U, FSC_NAME);
       tn = fsc_pb_bytes(qt, tn, 2U, sq, qn);
       size_t gn = fsc_pb_bytes(tgt, 0U, 2U, qt, tn);

@@ -4,6 +4,7 @@ import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createServer, request } from "node:http";
+import { connect } from "node:net";
 
 // Use nanosecond timestamps and file identities to notice rapid writes and atomic renames.
 async function fingerprint(base) {
@@ -379,6 +380,29 @@ export async function supervise({
     return worker;
   }
 
+  // A crash closes the worker's sockets before its exit is reported. A caller that learns of the crash may ask
+  // again at once, so it learns only when the dead worker can no longer be chosen. A worker that still accepts
+  // connections merely dropped this one, and its caller need not wait for an exit.
+  async function crashSettled(worker) {
+    const within = ms => {
+      let timer;
+      return Promise.race([worker.exited, new Promise(resolve => { timer = setTimeout(resolve, ms); })])
+        .finally(() => clearTimeout(timer));
+    };
+    if (worker.failed) return;
+    await within(250);
+    if (worker.failed) return;
+    const accepts = await new Promise(resolve => {
+      const probe = connect({ host: "127.0.0.1", port: worker.port });
+      probe.once("connect", () => { probe.destroy(); resolve(true); });
+      probe.once("error", () => resolve(false));
+    });
+    if (accepts || worker.failed) return;
+    await within(5000);
+    // It neither accepts connections nor ends: replace it.
+    worker.fail(new Error("Functions worker stopped accepting connections"));
+  }
+
   async function acquire(name, opts) {
     if (stopped) throw new Error("Functions runtime is stopping");
     const spec = specs.get(name);
@@ -723,19 +747,16 @@ export async function supervise({
           headers: fwdHeaders,
           agent: false,
         }, upstream => {
-          upstream.on("error", () => res.destroy());
+          upstream.on("error", async () => {
+            await crashSettled(worker);
+            if (!stopped) res.destroy();
+          });
           if (aborted || stopped || worker.failed || res.destroyed) return upstream.destroy();
           res.writeHead(upstream.statusCode, upstream.rawHeaders);
           upstream.pipe(res);
         });
         proxy.on("error", async () => {
-          // A crash closes the worker's sockets before its exit is reported. A caller that has its answer
-          // may ask again at once, so answer when the dead worker can no longer be chosen.
-          if (!res.headersSent && !worker.failed) {
-            let timer;
-            await Promise.race([worker.exited, new Promise(resolve => { timer = setTimeout(resolve, 250); })]);
-            clearTimeout(timer);
-          }
+          await crashSettled(worker);
           if (aborted || stopped || res.destroyed || res.writableEnded) return;
           if (res.headersSent) {
             res.destroy();
