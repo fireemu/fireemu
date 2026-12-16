@@ -106,10 +106,18 @@ fn document_segments<'a>(parent: &Parent, segments: &'a [String]) -> Option<&'a 
 }
 
 /// Rules path segments → document path in the request's project. `None`: not a document
-/// path of this database (see [`document_segments`]), or an id the store cannot hold, which
-/// reads as a missing document.
+/// path of this database (see [`document_segments`]), or a segment containing `/` or empty
+/// (observed in production on 2026-12-16: an interpolated binding stays one segment and
+/// reads as a missing document rather than splitting on `/` into another nested path), or
+/// an id the store cannot hold.
 fn rules_segments_to_path(parent: &Parent, segments: &[String]) -> Option<DocumentPath> {
     let rest = document_segments(parent, segments)?;
+    if rest
+        .iter()
+        .any(|segment| segment.is_empty() || segment.contains('/'))
+    {
+        return None;
+    }
     DocumentPath::parse(&parent.project, &parent.database, &rest.join("/")).ok()
 }
 
@@ -2812,5 +2820,64 @@ mod tests {
         assert!(query_scope_contains(&nested.scope, &doc("a/b/c/d")));
         assert!(!query_scope_contains(&nested.scope, &doc("a/b/c/d/e/f")));
         assert!(!query_scope_contains(&nested.scope, &doc("a/c/c/d")));
+    }
+
+    #[test]
+    fn interpolated_slash_and_empty_segments_read_as_missing_not_nested_documents() {
+        use super::{document_segments, rules_segments_to_path};
+        use crate::decode::Parent;
+        use fireemu_core_firestore::path::DocumentPath;
+        use fireemu_core_types::ids::{DatabaseId, ProjectId};
+
+        let project = ProjectId::try_new("p").unwrap();
+        let database = DatabaseId::try_new("(default)").unwrap();
+        let parent = Parent {
+            project: project.clone(),
+            database: database.clone(),
+            document: None,
+        };
+        let make = |id: &str| {
+            vec![
+                "databases".to_owned(),
+                "(default)".to_owned(),
+                "documents".to_owned(),
+                "fsr8_slash_probe".to_owned(),
+                id.to_owned(),
+            ]
+        };
+
+        // Normal document id resolves to its document path.
+        let real = make("a");
+        assert!(document_segments(&parent, &real).is_some());
+        assert_eq!(
+            rules_segments_to_path(&parent, &real),
+            Some(DocumentPath::parse(&project, &database, "fsr8_slash_probe/a").unwrap())
+        );
+
+        // Observed in production (2026-12-16): segments containing `/` or empty stay a single
+        // document-path segment (no evaluation error, `!exists` allows) and never split on `/`
+        // to read a nested document like `fsr8_slash_probe/a/b/c`.
+        for bad_id in ["a/b", "a/b/c", "x/y/z", "", "a//b", "/a", "a/"] {
+            let segs = make(bad_id);
+            assert!(
+                document_segments(&parent, &segs).is_some(),
+                "{bad_id:?} stays a document path (no eval error)"
+            );
+            assert_eq!(
+                rules_segments_to_path(&parent, &segs),
+                None,
+                "{bad_id:?} must read as missing, never split into a nested path"
+            );
+        }
+
+        // Slash in collection segment is also rejected.
+        let bad_col = vec![
+            "databases".to_owned(),
+            "(default)".to_owned(),
+            "documents".to_owned(),
+            "users/extra".to_owned(),
+            "a".to_owned(),
+        ];
+        assert_eq!(rules_segments_to_path(&parent, &bad_col), None);
     }
 }
