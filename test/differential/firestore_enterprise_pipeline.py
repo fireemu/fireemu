@@ -79,6 +79,18 @@ def case(binary, profile):
                         transform.stage("where", {"function_value": transform.stage("greater_than", {"field_reference_value": "v"}, {"integer_value": "1"})})
                     ]}}})
                 results.update(transform.nearest(lambda method, suffix, body: request(host, method, path + suffix, body), grpc_run))
+                one, nan = {"doubleValue": 1}, {"doubleValue": "NaN"}
+                for label, elements in (("finite", [one]), ("infinite", [{"doubleValue": "Infinity"}]), ("empty", []),
+                                        ("nan", [one, nan]), ("wide", [one] * 2049), ("wide nan", [nan] * 2049)):
+                    vector = transform.mapping(__type__=transform.string("__vector__"), value={"arrayValue": {"values": elements}})
+                    for use, expr in (("literal", vector), ("length", transform.function("vector_length", vector)),
+                                      ("dot", transform.function("dot_product", vector, vector))):
+                        if label == "infinite" and use != "literal":
+                            continue  # Strict has only the plain literal on record.
+                        status, body = run([transform.stage("limit", {"integer_value": "1"}),
+                                            transform.stage("select", {"map_value": {"fields": {"x": expr}}})])
+                        # Strict says why a refusal is unrecorded in its own words.
+                        results["vector", label, use] = status, None if status == 501 else body
                 for op in ("regex_find", "regex_find_all"):
                     for subject, pattern in (("aa", "a*"), ("aab", "a*"), ("aé", "a|$"), ("é界", "a*"), ("aaé界", "(a+)?"), ("éa", "(a+)?")):
                         expr = transform.function(op, transform.string(subject), transform.string(pattern))
