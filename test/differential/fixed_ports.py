@@ -8,13 +8,15 @@ import random
 import socket
 
 RANGE = range(20000, 32000)
+_given = set()  # A test names several ports before its daemon binds one, so none may come twice.
 
 
 def bind_fixed(sock):
-    """Bind `sock` on 127.0.0.1 to a free port that nothing gets by chance, and return the port."""
-    for port in random.SystemRandom().sample(RANGE, 200):
+    """Bind `sock` on 127.0.0.1 to a free port that nothing gets by chance and this process has not had, and return the port."""
+    for port in random.SystemRandom().sample(sorted(set(RANGE) - _given), 200):
         try:
             sock.bind(("127.0.0.1", port))
+            _given.add(port)
             return port
         except OSError as error:
             if error.errno != errno.EADDRINUSE:
