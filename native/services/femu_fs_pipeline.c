@@ -99,11 +99,12 @@ bool femu_pipeline_extended(const Json *stages) {
       if (selected) return true;
       removed = true;
     } else if (is(name, "select")) {
-      if (removed) return true;
+      if (removed || selected) return true;
       selected = true;
       const Json *fields = aliases(at(get(step, "args"), 0));
       if (fields) for (size_t j = 0; j < fields->u.object_val.count; ++j)
-        if (document_name(fields->u.object_val.members[j].key) || !get(fields->u.object_val.members[j].value, "fieldReferenceValue")) return true;
+        if (document_name(fields->u.object_val.members[j].key) || document_name(str(fields->u.object_val.members[j].value, "fieldReferenceValue")) ||
+            !get(fields->u.object_val.members[j].value, "fieldReferenceValue")) return true;
     } else if (is(name, "where") || is(name, "add_fields") || is(name, "aggregate") ||
                is(name, "distinct") || is(name, "unnest") || is(name, "replace_with") ||
                is(name, "sample") || is(name, "union") || is(name, "find_nearest") || is(name, "search")) return true;
@@ -117,9 +118,10 @@ static Value boolean(bool b) { return (Value){.kind = FEMU_VAL_BOOL, .u.bool_val
 static bool numeric(Value v) { return v.kind == FEMU_VAL_INT64 || v.kind == FEMU_VAL_DOUBLE; }
 static double number(Value v) { return v.kind == FEMU_VAL_INT64 ? (double)v.u.int64_val : v.u.double_val; }
 
+/* Stages can nest a stored value deeper than a document may. */
 static Error key(const Env *env, const Value *v, femu_slice_t *out) {
-  femu_codec_err_t rc = femu_encode_order_key(v, env->arena, out);
-  return rc == FEMU_CODEC_OK ? FEMU_SVC_OK : rc == FEMU_CODEC_ERR_OOM ? OOM : INVALID;
+  femu_codec_err_t rc = femu_pipeline_order_key(v, env->arena, out);
+  return rc == FEMU_CODEC_OK ? FEMU_SVC_OK : rc == FEMU_CODEC_ERR_OOM || rc == FEMU_CODEC_ERR_KEY_TOO_LARGE ? OOM : INVALID;
 }
 
 static Error compare(const Env *env, const Value *a, const Value *b, int *order) {
@@ -1274,7 +1276,8 @@ static Error project(const Env *env, const Row *row, const Json *fields, bool gr
   if (!fields || fields->u.object_val.count > 64) return INVALID;
   for (size_t j = 0; j < fields->u.object_val.count; ++j) {
     const femu_json_member_t *item = &fields->u.object_val.members[j];
-    if (select && identity_name(item)) continue;
+    /* A selected or added document name stays the name of the row. */
+    if (!group && identity_name(item)) continue;
     Value v;
     bool absent;
     Error rc = eval(env, row, item->value, 0, &v, &absent);
@@ -1993,7 +1996,7 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
 static Error append_branch(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth) {
   const Json *source = at(stages, 0), *args = get(source, "args");
   femu_slice_t ref = str(at(args, 0), "referenceValue");
-  if (depth >= 8 || !is(str(source, "name"), "collection") || length(args) != 1 || get(source, "options"))
+  if (depth >= FEMU_PIPELINE_UNION_DEPTH || !is(str(source, "name"), "collection") || length(args) != 1 || get(source, "options"))
     return UNSUPPORTED;
   if (ref.len < 2 || ref.ptr[0] != '/' || memchr(ref.ptr + 1, '/', ref.len - 1)) return INVALID;
   Row *other = NULL;
@@ -2014,6 +2017,12 @@ static Error append_branch(const Env *env, const Json *stages, Row **rows, size_
   *n += count;
   *rows = both;
   return FEMU_SVC_OK;
+}
+
+static bool has_key(const Value *map, femu_slice_t key_name) {
+  for (size_t i = 0; i < map->u.map_val.count; ++i)
+    if (femu_slice_eq(map->u.map_val.entries[i].key, key_name)) return true;
+  return false;
 }
 
 static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth) {
@@ -2112,8 +2121,8 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
         if (full) *row = (Row){.fields_map = map};
         else for (size_t j = 0; j < map.u.map_val.count; ++j) {
           const femu_map_entry_t *entry = &map.u.map_val.entries[j];
-          if (keep && env->lookup(&row->fields_map, entry->key)) continue;
-          TRY(env->assign(&row->fields_map, entry->key, entry->value, env->arena));
+          if (keep && has_key(&row->fields_map, entry->key)) continue;
+          if (!femu_pipeline_set_key(&row->fields_map, entry->key, entry->value, env->arena)) return OOM;
         }
       }
     } else return UNSUPPORTED;

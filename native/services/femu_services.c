@@ -2478,10 +2478,14 @@ static bool fs_reverse_header(svc_buf_t *b, uint32_t tag, size_t size) {
   return true;
 }
 
+/* The expanded size of a derived value can be exponential in the request (FEMU_VALUE_KEY_MAX_NODES). */
+enum { FS_OUTPUT_VALUE_MAX_BYTES = 64 << 20 };
+
 static bool fs_output_tree(svc_buf_t *b, const femu_value_t *v, bool wire) {
   size_t start = b->len;
   fs_output_frame_t root = {0}, *frame = &root;
   for (;;) {
+    if (b->len - start > FS_OUTPUT_VALUE_MAX_BYTES) return false;
     bool map = v->kind == FEMU_VAL_MAP;
     if (!map && v->kind != FEMU_VAL_ARRAY) {
       size_t offset = b->len;
@@ -4241,7 +4245,7 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
   }
   femu_i128_t commit_ns = next_firestore_commit_ns(svc, vw.project_id, vw.database_id, now);
   femu_timestamp_t ts = i128_to_ts(commit_ns);
-  femu_fs_doc_t ndoc;
+  femu_fs_doc_t ndoc = {0};
   ndoc.name = svc_arena_dup(arena, doc_name);
   if (doc_name.len > 0U && ndoc.name.ptr == NULL) {
     return FEMU_SVC_ERR_OOM;
@@ -4372,7 +4376,7 @@ static femu_svc_err_t fs_update_doc(femu_services_t *svc,
 
   femu_i128_t commit_ns = next_firestore_commit_ns(svc, vw.project_id, vw.database_id, now);
   femu_timestamp_t ts = i128_to_ts(commit_ns);
-  femu_fs_doc_t ndoc;
+  femu_fs_doc_t ndoc = {0};
   ndoc.name = svc_arena_dup(arena, doc_name);
   if (doc_name.len > 0U && ndoc.name.ptr == NULL) {
     return FEMU_SVC_ERR_OOM;
@@ -15794,7 +15798,7 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
       }
       exists = true;
     }
-    femu_fs_doc_t ndoc;
+    femu_fs_doc_t ndoc = {0};
     ndoc.name = doc_name;
     ndoc.fields_map = mapped;
     ndoc.create_time = exists ? cur.create_time : ts;

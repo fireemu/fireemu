@@ -8,10 +8,13 @@ import re
 
 TABLE = Path(__file__).resolve().parents[1] / "native/services/femu_pipeline_shapes.inc"
 REFUSALS = ("The 'score' function", "Invalid property path ", "The field reference '",
-            "The request is invalid because the 'select(...)' stage", "Stage 'sort(", "Expected ordering[", "Order ", "Expected Order.direction ",
+            "The request is invalid because the '", "Stage 'sort(", "Expected ordering[", "Order ", "Expected Order.direction ",
             "Unsupported direction ", "The function '", "Stage 'aggregate(", "Stage 'distinct(", "Expected accumulators ", "Expected groups ",
             "Expected limit ", "Expected fields to be ", "Field __type__ ", "Vector ",
-            "Value type is not supported: ", "field name '", "The 'select(...)' stage requires")
+            "Value type is not supported: ", "field name '", "The 'select(...)' stage requires",
+            "Stage 'select':", "Stage 'add_fields':", "Stage 'distinct':", "Stage 'aggregate':", "Stage 'unnest':", "The nested field reference '",
+            "The 'add_fields(...)' stage", "The 'distinct(...)' stage", "The 'aggregate(...)' stage", "The 'union(...)' stage",
+            "Index field `", "Invalid empty property path")
 
 
 def plain(name):

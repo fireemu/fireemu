@@ -335,12 +335,15 @@ static size_t emit_reference_segments(uint8_t *dst, size_t cap, femu_slice_t s) 
 }
 
 static femu_codec_err_t measure_value_key_checked(const femu_value_t *v,
-                                                  uint32_t depth, uint32_t limit,
+                                                  uint32_t depth, uint32_t limit, uint32_t *nodes,
                                                   size_t *out_len) {
   if (v == NULL) {
     return FEMU_CODEC_ERR_INVALID_INPUT;
   }
+  if (*nodes == 0U) return FEMU_CODEC_ERR_KEY_TOO_LARGE;
+  --*nodes;
   uint64_t budget = max_key_budget();
+  if (budget > FEMU_VALUE_KEY_MAX_BYTES) budget = FEMU_VALUE_KEY_MAX_BYTES;
   switch (v->kind) {
     case FEMU_VAL_NULL:
     case FEMU_VAL_BOOL:
@@ -392,7 +395,7 @@ static femu_codec_err_t measure_value_key_checked(const femu_value_t *v,
       for (size_t i = 0U; i < v->u.array_val.count; i++) {
         size_t elem_len = 0U;
         femu_codec_err_t e =
-            measure_value_key_checked(&v->u.array_val.items[i], depth + 1U, limit, &elem_len);
+            measure_value_key_checked(&v->u.array_val.items[i], depth + 1U, limit, nodes, &elem_len);
         if (e != FEMU_CODEC_OK) return e;
         if (!femu_checked_add_u64(n, (uint64_t)elem_len, budget, &n)) {
           return FEMU_CODEC_ERR_KEY_TOO_LARGE;
@@ -425,7 +428,7 @@ static femu_codec_err_t measure_value_key_checked(const femu_value_t *v,
         femu_codec_err_t ke = measure_escaped_bytes_checked(v->u.map_val.entries[i].key, &klen);
         if (ke != FEMU_CODEC_OK) return ke;
         femu_codec_err_t ve =
-            measure_value_key_checked(v->u.map_val.entries[i].value, depth + 1U, limit, &vlen);
+            measure_value_key_checked(v->u.map_val.entries[i].value, depth + 1U, limit, nodes, &vlen);
         if (ve != FEMU_CODEC_OK) return ve;
         uint64_t entry_tot = 0ULL;
         if (!femu_checked_add_u64(1ULL, (uint64_t)klen, budget, &entry_tot) ||
@@ -559,7 +562,8 @@ static femu_codec_err_t encode_order_key(uint32_t limit, const femu_value_t *val
     return FEMU_CODEC_ERR_INVALID_INPUT;
   }
   size_t exact_len = 0U;
-  femu_codec_err_t merr = measure_value_key_checked(val, 0U, limit, &exact_len);
+  uint32_t nodes = FEMU_VALUE_KEY_MAX_NODES;
+  femu_codec_err_t merr = measure_value_key_checked(val, 0U, limit, &nodes, &exact_len);
   if (merr != FEMU_CODEC_OK) {
     return merr;
   }
