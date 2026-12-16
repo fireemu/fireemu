@@ -23,6 +23,8 @@
 #include <unistd.h>
 
 #include "femu_process_group.h"
+#include "femu_count_power.h"
+#include "femu_vector_distance.h"
 #include "../native/toml/femu_toml.h"
 #include "../tools/femu_cli_doctor.h"
 #include "../tools/femu_cli_loopback.h"

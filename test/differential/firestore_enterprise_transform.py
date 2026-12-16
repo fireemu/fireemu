@@ -20,8 +20,9 @@ def mapping(**fields):
     return {"mapValue": {"fields": fields}}
 
 
-def vector(n):
-    return mapping(__type__=string("__vector__"), value={"arrayValue": {"values": [{"doubleValue": float(n)}]}})
+def vector(*numbers):
+    values = [{"doubleValue": float(n)} for n in numbers]
+    return mapping(__type__=string("__vector__"), value={"arrayValue": {"values": values}})
 
 
 def stage(name, *args, **options):
@@ -33,6 +34,26 @@ def stage(name, *args, **options):
 
 def function(name, *args):
     return {"functionValue": stage(name, *args)}
+
+
+def nearest(call):
+    """Plain findNearest over decimal vectors: the order and every bit of the distances."""
+    tenths = random.Random(1216)
+    def draw():
+        return vector(*(tenths.randrange(-13, 14) / 10 for _ in range(3)))
+    result = {}
+    for i in range(40):
+        result["vector", i] = call("PATCH", f"/vectors/v{i:02}", {"fields": {"vec": draw()}})[0]
+    for measure in ("EUCLIDEAN", "COSINE", "DOT_PRODUCT"):
+        for i in range(3):
+            clause = {"vectorField": {"fieldPath": "vec"}, "queryVector": draw(), "distanceMeasure": measure,
+                      "limit": 40, "distanceResultField": "d"}
+            query = {"from": [{"collectionId": "vectors"}], "findNearest": clause}
+            result["nearest", measure, i] = call("POST", ":runQuery", {"structuredQuery": query})
+        for name, query_vector in (("far", vector(1e200, 3, 1e200)), ("wide", vector(1, 1))):
+            odd = {**clause, "queryVector": query_vector}
+            result["nearest-query", measure, name] = call("POST", ":runQuery", {"structuredQuery": {**query, "findNearest": odd}})
+    return result
 
 
 def cases(run, collection, patch):
@@ -98,6 +119,19 @@ def cases(run, collection, patch):
         ("timestamp_trunc", [function("unix_seconds_to_timestamp", integer(0)), string("day"), string("Asia/Tokyo")]),
     ):
         result["scalar", name] = run([stage("select", mapping(x=function(name, *args)))])
+    # A compiler that fuses the multiply and the add of a sum changes about one in six of these in the last bit.
+    tenths = random.Random(802)
+    for op in ("dot_product", "cosine_distance", "euclidean_distance"):
+        pairs = [[vector(*(tenths.randrange(1, 14) / 10 for _ in range(3))) for _ in range(2)] for _ in range(40)]
+        result["distance", op] = run([stage("select", mapping(**{f"x{i}": function(op, *pair) for i, pair in enumerate(pairs)}))])
+    # The stage refuses a zero vector on either side for every measure. A value that is no vector is another refusal.
+    sides = {"zero": vector(0, 0), "usual": vector(3, 4), "other": vector(1), "text": string("x"), "missing": field("absent")}
+    for measure in ("euclidean", "cosine", "dot_product"):
+        for row, query in (("usual", "usual"), ("zero", "usual"), ("usual", "zero"), ("zero", "zero"), ("other", "usual"),
+                           ("text", "usual"), ("missing", "usual"), ("zero", "other")):
+            result["nearest-side", measure, row, query] = run([
+                stage("add_fields", mapping(side=sides[row])),
+                stage("find_nearest", field("side"), sides[query], string(measure), limit=integer(1), distance_field=field("d"))])
     result["empty"] = run([stage("sample", integer(0), string("documents")), tests["aggregate"]])
     result["chain"] = run([tests["add_fields"], tests["remove_fields"], tests["where"], tests["aggregate"]])
     for n in random.Random(793).sample(range(-100, 100), 8):

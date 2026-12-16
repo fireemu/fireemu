@@ -4,6 +4,8 @@
 #include "femu_rtdb_json.h"
 
 #include "femu_unicode.h"
+#include "femu_count_power.h"
+#include "femu_vector_distance.h"
 #include "femu_calendar_zone.h"
 #include "femu_clock.h"
 #include <math.h>
@@ -25,6 +27,11 @@ typedef femu_pipeline_env_t Env;
 static Error invalid(const Env *env, const char *message) {
   if (env->detail) *env->detail = message;
   return INVALID;
+}
+
+static Error unobserved(const Env *env, const char *message) {
+  if (env->detail) *env->detail = message;
+  return UNSUPPORTED;
 }
 
 /* The shared formatter chooses the shortest round-tripping digits, including even ties and the nearest two digits for subnormals. */
@@ -758,17 +765,12 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
   if ((is(op, "dot_product") || is(op, "euclidean_distance") || is(op, "cosine_distance")) &&
       a.kind == FEMU_VAL_VECTOR && b.kind == FEMU_VAL_VECTOR) {
     if (!a.u.vector_val.count || a.u.vector_val.count != b.u.vector_val.count) return UNSUPPORTED;
-    double dot = 0, xx = 0, yy = 0, dist = 0;
-    for (size_t i = 0; i < a.u.vector_val.count; ++i) {
-      double x = a.u.vector_val.dims[i], y = b.u.vector_val.dims[i];
-      dot += x * y;
-      xx += x * x;
-      yy += y * y;
-      dist = hypot(dist, x - y);
-    }
-    if (is(op, "cosine_distance") && (!isfinite(xx * yy) || xx * yy <= 0)) return UNSUPPORTED;
-    double result = is(op, "dot_product") ? dot : is(op, "euclidean_distance") ? dist : 1 - dot / sqrt(xx * yy);
-    if (!isfinite(result)) return UNSUPPORTED;
+    const double *x = a.u.vector_val.dims, *y = b.u.vector_val.dims;
+    size_t count = a.u.vector_val.count;
+    double result;
+    if (!(is(op, "dot_product") ? femu_vector_dot(x, y, count, &result)
+          : is(op, "euclidean_distance") ? femu_vector_euclidean(x, y, count, &result)
+                                         : femu_vector_pipeline_cosine(x, y, count, &result))) return UNSUPPORTED;
     *out = real(result);
     return FEMU_SVC_OK;
   }
@@ -1519,6 +1521,13 @@ static int rank_cmp(const void *a, const void *b) {
   return (x->ordinal > y->ordinal) - (x->ordinal < y->ordinal);
 }
 
+static bool has_direction(const Value *vector) {
+  for (size_t i = 0; i < vector->u.vector_val.count; ++i) {
+    if (vector->u.vector_val.dims[i] != 0) return true;
+  }
+  return false;
+}
+
 static Error nearest(const Env *env, const Json *args, const Json *options, Row *rows, size_t *n) {
   Value query;
   size_t limit;
@@ -1537,23 +1546,20 @@ static Error nearest(const Env *env, const Json *args, const Json *options, Row 
     Value v;
     bool missing;
     TRY(eval(env, &rows[i], at(args, 0), 0, &v, &missing));
-    if (v.kind != FEMU_VAL_VECTOR || v.u.vector_val.count != query.u.vector_val.count) continue;
-    double d = 0, xx = 0, yy = 0;
-    bool left = false, right = false;
-    for (size_t j = 0; j < v.u.vector_val.count; ++j) {
-      double x = v.u.vector_val.dims[j], y = query.u.vector_val.dims[j];
-      left |= x != 0;
-      right |= y != 0;
-      if (dot || cosine) d += x * y;
-      else d = hypot(d, x - y);
-      if (cosine) { xx += x * x; yy += y * y; }
+    if (v.kind != FEMU_VAL_VECTOR) {
+      if (!env->strict) continue;
+      return unobserved(env, "find_nearest: non-vector field; this behavior is not observed locally");
     }
-    if (cosine && (!left || !right)) return UNSUPPORTED;
-    if (cosine) {
-      if (!isfinite(xx * yy) || xx * yy <= 0) return UNSUPPORTED;
-      d = 1 - d / sqrt(xx * yy);
+    if (v.u.vector_val.count != query.u.vector_val.count) continue;
+    const double *x = v.u.vector_val.dims, *y = query.u.vector_val.dims;
+    double d;
+    bool defined = has_direction(&v) && has_direction(&query) &&
+                   (dot ? femu_vector_dot(x, y, v.u.vector_val.count, &d)
+                    : cosine ? femu_vector_pipeline_cosine(x, y, v.u.vector_val.count, &d)
+                             : femu_vector_euclidean(x, y, v.u.vector_val.count, &d));
+    if (!defined) {
+      return unobserved(env, "find_nearest: non-finite or zero vector distance; this behavior is not observed locally");
     }
-    if (!isfinite(d)) return UNSUPPORTED;
     ranked[used++] = (Ranked){rows[i], dot ? -d : d, i};
   }
   qsort(ranked, used, sizeof(*ranked), rank_cmp);
@@ -1896,8 +1902,8 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
     }
     for (size_t t = 0; t < query.terms; ++t) {
       if (query.plain && !freq[t]) all = false;
-      score += 0.6 * cbrt((double)freq[t]);
-      score += 0.3 * pow((double)pairs[t], 0.75);
+      score += 0.6 * femu_cube_root((uint32_t)freq[t]);
+      score += 0.3 * femu_three_quarter_power((uint32_t)pairs[t]);
     }
     if (all || combined) ranked[hits++] = (Ranked){*r, -score, i};
   }
