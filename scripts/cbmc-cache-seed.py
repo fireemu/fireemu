@@ -18,6 +18,7 @@ STAMP = re.compile(r"proof_[A-Za-z0-9_]+@[a-f0-9]{64}\.ok")
 SUCCESS = re.compile(rb"\*\* 0 of [1-9][0-9]* failed(?: \([0-9]+ iterations?\))?\n")
 MANIFEST = "seed-manifest.json"
 ATTEMPT = "seed-attempt"
+RECORDED = "seed-recorded"
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -137,9 +138,9 @@ def has_run(directory, except_run=None):
     return any(name.startswith("run.") and name != except_run for name in os.listdir(directory))
 
 
-def manifest_at(directory, attempt):
+def last_manifest(directory):
     data = read_regular(directory, MANIFEST, 1024 * 1024)
-    if data is None or attempt is None:
+    if data is None:
         return None
     try:
         manifest = json.loads(data)
@@ -147,7 +148,28 @@ def manifest_at(directory, attempt):
         return None
     if not isinstance(manifest, dict) or not isinstance(manifest.get("stamps"), dict):
         return None
+    return manifest
+
+
+def manifest_at(directory, attempt):
+    manifest = last_manifest(directory)
+    if manifest is None or attempt is None:
+        return None
     return manifest if manifest.get("attempt") == attempt.decode("ascii", errors="replace") else None
+
+
+def list_recorded(directory):
+    """List the stamps that the last completed attempt recorded and nobody changed. False without such an attempt."""
+    manifest = last_manifest(directory)
+    if manifest is None:
+        return False
+    names = []
+    for name, expected in sorted(manifest["stamps"].items()):
+        data = read_regular(directory, name, 1024) if STAMP.fullmatch(name) else None
+        if data is not None and SUCCESS.fullmatch(data) and digest(data) == expected:
+            names.append(name + "\n")
+    publish(directory, RECORDED, "".join(names).encode(), replace=True)
+    return True
 
 
 def begin(directory, own_run):
@@ -155,10 +177,18 @@ def begin(directory, own_run):
         previous = read_regular(directory, ATTEMPT, 128)
         had_manifest = MANIFEST in os.listdir(directory)
         stale = (previous is not None or had_manifest) and manifest_at(directory, previous) is None
-        cold = stale or has_run(directory, own_run)
+        # 0: every stamp counts. 1: none does. 2: the latest attempt was interrupted, so only the stamps in RECORDED
+        # count. A stamp's name keys the tools, the flags and the whole translation unit, so what a completed attempt
+        # recorded stays proved; an interrupted one never confirmed that its tools stayed the same until its end.
+        if has_run(directory, own_run):
+            state = 1
+        elif not stale:
+            state = 0
+        else:
+            state = 2 if list_recorded(directory) else 1
         attempt = uuid.uuid4().hex
         publish(directory, ATTEMPT, attempt.encode(), replace=True)
-    print(attempt, int(cold))
+    print(attempt, state)
 
 
 def record(directory, identity, attempt, own_run):

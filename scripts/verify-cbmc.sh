@@ -79,12 +79,19 @@ femu_verify_init cbmc build/cbmc-cache "$@"
 cache_helper=scripts/cbmc-cache-seed.py
 cbmc_run=${FEMU_SCRATCH##*/}
 CBMC_ATTEMPT=""
+CBMC_STATE=1
 if state=$(python3 "$cache_helper" begin "$cbmc_run"); then
   CBMC_ATTEMPT=${state%% *}
-  if [ "${state#* }" = 1 ]; then
-    echo "[cbmc] previous or concurrent attempt is incomplete; rerunning proofs" >&2
-    FEMU_NO_CACHE=1
-  fi
+  CBMC_STATE=${state#* }
+  case "$CBMC_STATE" in
+    0) ;;
+    2)
+      echo "[cbmc] the previous attempt was interrupted; reusing what the last completed one recorded" >&2
+      FEMU_TRUSTED_STAMPS="$FEMU_CACHE_DIR/seed-recorded" ;;
+    *)
+      echo "[cbmc] previous or concurrent attempt is incomplete; rerunning proofs" >&2
+      FEMU_NO_CACHE=1 ;;
+  esac
 else
   # Without the helper, old evidence must be ineligible before uncached proofs are run.
   if [ ! -L build ] && [ ! -L "$FEMU_CACHE_DIR" ]; then
@@ -322,6 +329,9 @@ BTREE_SNAP_ARGS="--object-bits 12 --unwindset upsert_cow_rec:1,remove_cow_rec:1,
 STORAGE_CAPTURE_ARGS="--drop-unused-functions --slice-formula --max-field-sensitivity-array-size 8 --symex-cache-dereferences --object-bits 12 --unwind 4 --unwindset remove_cow_rec:1,node_release.0:3,node_release.1:2,femu_btree_range_scan.0:1,femu_btree_range_scan.2:3,advance_forward_leaf.0:1,advance_forward_leaf.1:2,segment_after.0:8,femu_btree_key_prefix_be64.0:9,strlen.0:7"
 
 # Start proofs with a measured median of at least one minute first. Keep the same solver and bounds for each entry.
+harness verification/cbmc/verify_auth_custom_attributes.c proof_auth_custom_attributes 0 "-DFEMU_SCALAR_SCANS" "--unwind 8 --unwindset __builtin___vsnprintf_chk.0:321,__builtin___vsnprintf_chk.1:321"
+harness verification/cbmc/verify_http1_framing.c proof_transfer_codings 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 11 --unwindset http1_quoted_string_end.0:1,http1_parameters_valid.0:2"
+harness verification/cbmc/verify_http1_framing.c proof_transfer_codings_quoted 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_remote_config.c proof_remote_config_slot 0 "" "--unwind 2"
 harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_version 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:36"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_remove_rebalance 0 "" \
@@ -818,15 +828,12 @@ harness verification/cbmc/verify_pb_binary.c proof_pb_fixed 0 "" "--unwind 9"
 harness verification/cbmc/verify_pb_binary.c proof_pb_merge 0 "" "--unwind 1 --unwindset merge.4:3,merge.1:2,emit.1:2"
 harness verification/cbmc/verify_grpc_diag.c proof_grpc_message_escape 0 "" "--object-bits 12 --unwind 4 --unwindset femu_arena_init_bounded.0:17"
 harness verification/cbmc/verify_auth_custom_attributes.c proof_auth_quote_keys 0 "-DFEMU_SCALAR_SCANS" "--unwind 8"
-harness verification/cbmc/verify_auth_custom_attributes.c proof_auth_custom_attributes 0 "-DFEMU_SCALAR_SCANS" "--unwind 8 --unwindset __builtin___vsnprintf_chk.0:321,__builtin___vsnprintf_chk.1:321"
 harness verification/cbmc/verify_own_rtdb.c proof_own_rtdb 0 "-DFEMU_SCALAR_SCANS" "--unwind 4 --unwindset strlen.0:10,__builtin___vsnprintf_chk.1:201 --slice-formula"
 harness verification/cbmc/own_event.c main 0 "-DFEMU_SCALAR_SCANS" "--unwind 5 --unwindset __builtin___strcpy_chk.0:32 --drop-unused-functions --object-bits 12 --slice-formula"
 harness verification/cbmc/own_event.c proof_eventarc_leaf 0 "-DFEMU_SCALAR_SCANS" "--unwind 5 --unwindset __builtin___strcpy_chk.0:32,strchr.0:22 --drop-unused-functions --object-bits 12 --slice-formula"
 harness verification/cbmc/verify_hosting_date.c proof_hosting_date 0 "-Inative/hosting -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_content_length 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 7"
 harness verification/cbmc/verify_http1_framing.c proof_content_length_limit 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 27"
-harness verification/cbmc/verify_http1_framing.c proof_transfer_codings 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 11 --unwindset http1_quoted_string_end.0:1,http1_parameters_valid.0:2"
-harness verification/cbmc/verify_http1_framing.c proof_transfer_codings_quoted 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_http1_framing.c proof_transfer_codings_quoted_comma 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 17"
 harness verification/cbmc/verify_http1_framing.c proof_unsupported_coding 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 2"
 harness verification/cbmc/verify_http1_framing.c proof_transfer_parameters 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
@@ -867,7 +874,10 @@ if [ -n "${FEMU_CBMC_ONLY:-}" ]; then
   fi
 fi
 femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
-if [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then
+# A selected run after an interrupted attempt leaves that attempt's other stamps unproved, so it records nothing.
+if [ -n "${FEMU_CBMC_ONLY:-}" ] && [ "$CBMC_STATE" != 0 ]; then
+  echo "[cbmc] selected proofs only: the cache stays marked as interrupted" >&2
+elif [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then
   python3 "$cache_helper" record "$CBMC_ENV_ID" "$CBMC_ATTEMPT" "$cbmc_run" ||
     echo "[cbmc] could not publish a reusable completion manifest" >&2
 fi
