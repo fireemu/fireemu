@@ -2053,7 +2053,7 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_grpc_batch_write_framing(void)
     uint32_t st = fsc_grpc(&e.svc, &e.arena, e.now, "BatchWrite", "Bearer owner", req, n, &msg, &framed, &flen, NULL);
     if ((st == 0U) != kExtra[i].ok) fprintf(stderr, "  batchWrite extra %zu: %u %s\n", i, (unsigned)st, msg != NULL ? msg : "");
     CHECK((st == 0U) == kExtra[i].ok);
-    if (!kExtra[i].ok) CHECK(msg != NULL && strcmp(msg, "Malformed BatchWriteRequest") == 0);
+    if (!kExtra[i].ok) CHECK(st == 13U && msg != NULL && strstr(msg, "failed to decode Protobuf message: BatchWriteRequest.") != NULL);
     free(framed);
   }
   /* A lone trailing byte is malformed. */

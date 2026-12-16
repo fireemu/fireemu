@@ -1264,7 +1264,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(voi
     n = fsc_pb_bytes(req, n, 2U, saq, sqn);
     static const uint8_t k_bad[] = {0x08U, 0x80U};
     n = fsc_pb_bytes(req, n, 8U, k_bad, sizeof(k_bad));
-    CHECK(sf3_grpc(&c, "RunAggregationQuery", req, n, &msg, NULL) == 3U);
+    CHECK(sf3_grpc(&c, "RunAggregationQuery", req, n, &msg, NULL) == 13U);
+    CHECK(msg != NULL && strstr(msg, "failed to decode Protobuf message: ExplainOptions.analyze") != NULL);
   }
   /* The shared zero-cap behavior has the same result and timestamp on the protobuf route. */
   {
@@ -2855,12 +2856,13 @@ static FEMU_TEST_NOINLINE void test_firestore_refusals_stay_with_their_request(v
     femu_services_write_stream_destroy(ws);
 
     /* Listen refuses findNearest whatever it holds, but a clause that is cut off is a broken message. */
-    for (int cut = 0; cut < 3; ++cut) {
+    for (int cut = 0; cut < 4; ++cut) {
       uint8_t sq[64], qt[128], tgt[160], lreq[256];
       size_t qn = sf3_pb_query(sq, NULL, 0U, NULL);
       if (cut == 2) qn = fsc_pb_bytes(sq, qn, 3U, "\x80", 1U); /* a filter whose only tag never ends */
       sq[qn++] = 0x4aU;
       sq[qn++] = cut == 1 ? 0x7fU : 0x00U;
+      if (cut == 3) qn = fsc_pb_bytes(sq, qn, 3U, "\x80", 1U); /* the same after the clause */
       size_t tn = fsc_pb_str(qt, 0U, 1U, FSC_NAME);
       tn = fsc_pb_bytes(qt, tn, 2U, sq, qn);
       size_t gn = fsc_pb_bytes(tgt, 0U, 2U, qt, tn);
@@ -2874,8 +2876,8 @@ static FEMU_TEST_NOINLINE void test_firestore_refusals_stay_with_their_request(v
       size_t flen = 0U;
       CHECK(femu_services_listen_stream_step(&c.svc, ls, femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(lreq, ln),
                                              c.now, &c.arena, &st, &msg, &framed, &flen));
-      CHECK(st == (cut ? 3U : 0U) && (cut || flen > 0U));
-      if (cut) CHECK(msg != NULL && !strcmp(msg, "Malformed StructuredQuery"));
+      CHECK(st == (cut ? 13U : 0U) && (cut || flen > 0U));
+      if (cut) CHECK(msg != NULL && strstr(msg, cut == 1 ? "StructuredQuery.find_nearest" : "StructuredQuery.r#where") != NULL);
       free(framed);
       femu_services_listen_stream_destroy(ls);
     }

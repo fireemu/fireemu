@@ -18681,14 +18681,6 @@ bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *
     if (!femu_slice_eq(path, femu_slice_from_cstr(roots[i].rpc))) continue;
     femu_pb_diag diag;
     if (femu_pb_diagnose(fields, roots[i].root, pb.ptr, pb.len, &diag) == PB_OK) return false;
-    /* These RPCs report all schema errors before authorization or semantic validation. */
-    if (diag.cause != PB_UTF8 && diag.cause != PB_END_GROUP && diag.cause != PB_DEPTH &&
-        strcmp(roots[i].rpc, "/google.firestore.v1.Firestore/Commit") != 0 &&
-        strcmp(roots[i].rpc, "/google.firestore.v1.Firestore/ListDocuments") != 0 &&
-        strcmp(roots[i].rpc, "/google.firestore.v1.Firestore/ListCollectionIds") != 0 &&
-        strcmp(roots[i].rpc, "/google.firestore.v1.Firestore/RunQuery") != 0 &&
-        strcmp(roots[i].rpc, "/google.firestore.v1.Firestore/PartitionQuery") != 0 &&
-        strcmp(roots[i].rpc, "/google.firestore.admin.v1.FirestoreAdmin/GetDatabase") != 0) return false;
     *status = diag.cause == PB_DEPTH ? FEMU_GRPC_INVALID_ARGUMENT : FEMU_GRPC_INTERNAL;
     char text[8192];
     *message = femu_pb_render(&diag, text, sizeof text) ? fs_fmt(arena, "%s", text) : NULL;
@@ -22353,8 +22345,14 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
       /* A decoded filter refusal belongs to this target. Malformed wire data still ends the stream. */
       if (!decoded && !query_refusal) query_refusal = pb_query_reason(NULL);
       if (!decoded && !query_refusal) {
+        const bool exhausted = slot->q_arena.allocation_failed;
         listen_target_clear(slot);
         sbuf_free(&wire);
+        if (exhausted) {
+          *out_grpc_status = FEMU_GRPC_INTERNAL;
+          *out_grpc_msg = "Out of memory";
+          return true;
+        }
         *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
         *out_grpc_msg = "Malformed StructuredQuery";
         return true;

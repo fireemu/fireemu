@@ -398,9 +398,12 @@ export async function supervise({
       probe.once("error", () => resolve(false));
     });
     if (accepts || worker.failed) return;
-    await within(5000);
-    // It neither accepts connections nor ends: replace it.
-    worker.fail(new Error("Functions worker stopped accepting connections"));
+    await within(2000);
+    // It neither accepts connections nor ends. Once it is killed, its exit takes the usual path.
+    if (worker.failed) return;
+    if (worker.detached) killWorkerGroup(worker.child);
+    else try { worker.child.kill("SIGKILL"); } catch {}
+    await worker.exited;
   }
 
   async function acquire(name, opts) {

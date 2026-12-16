@@ -271,6 +271,11 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"functionValue\":{\"name\":\"rand\",\"args\":[]}}]}}", "Value type is not supported: FUNCTION_VALUE"},
     {"\"__type__\":{\"integer_value\":\"1\"}", "Field __type__ must be a string; founds LONG."},
     {"\"__type__\":{\"geoPointValue\":{}}", "Field __type__ must be a string; founds GEO_POINT."},
+    {"\"__type__\":{\"map_value\":{}}", "Field __type__ must be a string; founds MAP."},
+    {"\"__type__\":{\"null_value\":\"NULL_VALUE\"}", "Field __type__ must be a string; founds NULL."},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"field_reference_value\":\"v\"}", "Value type is not supported: FIELD_REFERENCE_VALUE"},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"function_value\":{\"name\":\"rand\",\"args\":[]}}", "Value type is not supported: FUNCTION_VALUE"},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":\"Infinity\"}]}}", NULL},
     {"\"__type__\":{\"stringValue\":\"x\"},\"z\":{\"doubleValue\":1}", NULL},
     {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1}]}}", NULL},
   };
@@ -284,6 +289,18 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
       CHECK(tags[i].refusal ? code == 400U && fsc_has(body, tags[i].refusal) : code == 200U);
       if (!tags[i].refusal && place) CHECK(fsc_has(body, "\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":"));
     }
+  for (size_t width = 2048U; width <= 2049U; ++width) {
+    size_t capacity = width * 18U + 512U, at;
+    char *wide = (char *)malloc(capacity);
+    CHECK(wide != NULL);
+    at = (size_t)snprintf(wide, capacity, "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/nothing\"}]},{\"name\":\"add_fields\",\"args\":[{\"mapValue\":"
+                          "{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[");
+    for (size_t i = 0U; i < width; ++i) at += (size_t)snprintf(wide + at, capacity - at, "%s{\"doubleValue\":1}", i ? "," : "");
+    snprintf(wide + at, capacity - at, "]}}}}}}}}]}]}}}");
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", wide, &body) == (width > 2048U ? 400U : 200U));
+    if (width > 2048U) CHECK(fsc_has(body, "Vectors must be at most 2048 dimensions."));
+    free(wide);
+  }
   static const char *const named[] = {"select", "add_fields"};
   for (size_t i = 0; i < 2U; ++i) {
     char want[64];

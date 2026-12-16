@@ -558,6 +558,7 @@ public-rest-core: public-rest-ready
 	run_pr firestore_created_readtime.py python3 -B test/differential/firestore_created_readtime.py --c build/femu_cli --rust "$$rust"; \
 	run_pr firestore_batchget_clock.py python3 -B test/differential/firestore_batchget_clock.py --c build/femu_cli --rust "$$rust"; \
 	run_pr firestore_oneof.py python3 -B test/differential/firestore_oneof.py build/femu_cli "$$rust"; \
+	run_pr firestore_malformed_requests.py python3 -B test/differential/firestore_malformed_requests.py build/femu_cli "$$rust"; \
 	run_pr firestore_query_diagnostics.py python3 test/differential/firestore_query_diagnostics.py build/femu_cli "$$rust" "$$repo"; \
 	run_pr cli_auth_phone_accounts.py python3 test/differential/cli_auth_phone_accounts.py --native build/femu_cli --reference "$$rust"; \
 	run_pr auth_lookup_string_selectors.py python3 test/differential/auth_lookup_string_selectors.py --native build/femu_cli --reference "$$rust"; \

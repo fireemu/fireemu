@@ -9,7 +9,7 @@
 #   - 使ってよいのは日中だけ（利用者の決定）。FEMU_REMOTE_FROM（既定9）時から FEMU_REMOTE_UNTIL（既定20）時まで。
 #     終わりの時刻を過ぎたら実行を止める（timeoutで残り時間を上限にする）。開始時刻より前、または終わりまで
 #     FEMU_REMOTE_MIN_MINUTES（既定30）分を切っていたら始めず、終了コード75を返す（呼び出し側はMacで流す）。
-#   - Ubuntu側は、枠を取った後のビルドとtmtcを、systemd-runのscopeでメモリ上限（FEMU_REMOTE_MEM、既定24G）と
+#   - Ubuntu側は、枠を取った後のビルドとtmtcを、systemd-runのscopeでメモリ上限（FEMU_REMOTE_MEM、既定32G。ASanの再判定は全スイート3本で約18GB、/tmpのコピーが約7GBを使い、24Gでは止められた）と
 #     swapなしで走らせる（run-mutation.shのFEMU_MUT_MEMORY_MAX）。枠待ちの間はscopeに入らない。
 #     Ubuntu側の枠は FEMU_REMOTE_SLOTS（既定2）本。1本が-j 16で走る。Ubuntu機は利用者のほかの作業（vitest、
 #     Firebaseエミュレータ、ブラウザ）と共有なので、load averageが48を超えている間は始めずに待つ。
@@ -22,7 +22,7 @@ host=${FEMU_REMOTE_HOST:-ubuntu}
 from=${FEMU_REMOTE_FROM:-9}
 until_h=${FEMU_REMOTE_UNTIL:-20}
 min_left=${FEMU_REMOTE_MIN_MINUTES:-30}
-mem=${FEMU_REMOTE_MEM:-24G}
+mem=${FEMU_REMOTE_MEM:-32G}
 slots=${FEMU_REMOTE_SLOTS:-2}
 
 now_h=$(date +%H | sed 's/^0//')
