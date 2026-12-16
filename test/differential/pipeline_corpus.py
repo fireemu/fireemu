@@ -9,6 +9,7 @@ Only time metadata varies. The default seed and request order reproduce random s
 import argparse
 import base64
 import csv
+import hashlib
 import http.client
 import itertools
 import json
@@ -1542,6 +1543,36 @@ def edge_values():
     yield from ((f"more time {value}", typed("timestamp", value)) for value in ("2026-12-17 01:02:60Z", "2026-12-17T01:02:60z", "2026-12-17T01:0260ZZ", "2026-12-17T01:02:59Z"))
 
 
+# The recorded refusals of search hold for the exact options over one collection, whatever the word searched for.
+# A count of the wrong kind is left out: the reference says that the option does not exist (pipeline_transform_known_differences.json).
+def search_refusals(_profile):
+    find = lambda *words: function("document_matches", *map(string_value, words))
+    score, number = function("score"), lambda n: {"integerValue": str(n)}
+    order = lambda direction, by=score: typed("array", {"values": [mapping({"expression": by, "direction": string_value(direction)})]})
+    rank = mapping({"rank": score})
+    options = {
+        "depth zero": {"retrieval_depth": number(0)},
+        "depth and limit": {"retrieval_depth": number(0), "limit": number(1)}, "depth and language": {"retrieval_depth": number(0), "language_code": string_value("auto")},
+        "auto": {"language_code": string_value("auto")}, "not a language": {"language_code": string_value("not a language")}, "other language": {"language_code": string_value("no such one")},
+        "auto and limit": {"language_code": string_value("auto"), "limit": number(1)}, "ascending": {"sort": order("ascending"), "add_fields": rank}, "ascending alone": {"sort": order("ascending")},
+        "ascending named": {"sort": order("ascending"), "add_fields": mapping({"other": score})}, "ascending twice": {"sort": order("ascending"), "add_fields": mapping({"rank": score, "r": score})},
+        "by field": {"sort": order("descending", V), "add_fields": rank}, "unknown option": {"retrieval_depth": number(0), "x": number(1)},
+    }
+    nested = find("a")
+    for _ in range(15):
+        nested = function("or", nested)
+    requests = {}
+    for label, extra in options.items():
+        for word, query in {"word": find("fox"), "other word": find("东京 x"), "empty word": find(""), "two words": find("a", "b"), "either": function("or", find("cedar"), find("mango")), "quoted": function("or", string_value("\"\\\n\x01é"), function("and")), "number": function("or", {"integerValue": "1"}), "long": function("or", find("x" * 4097)), "deep": nested}.items():
+            requests[f"{label} {word}"] = pipeline(stage("collection", {"referenceValue": "/c"}), dict(stage("search"), options={"query": query, **extra}))
+        for source, path in {"nested": "/c/a/d", "reserved": "/__x__", "no slash": "c", "other": "/other"}.items():
+            requests[f"{label} from {source}"] = pipeline(stage("collection", {"referenceValue": path}), dict(stage("search"), options={"query": find("fox"), **extra}))
+        search = dict(stage("search"), options={"query": find("fox"), **extra})
+        requests[f"{label} then limit"] = pipeline(stage("collection", {"referenceValue": "/c"}), search, stage("limit", ONE))
+        requests[f"{label} without args"] = pipeline(stage("collection", {"referenceValue": "/c"}), {"name": "search", "options": search["options"]})
+    return requests | over_grpc(requests)
+
+
 def run_query(collection, **members):
     return "POST", DOCS + ":runQuery", {"structuredQuery": {"from": [{"collectionId": collection}], "select": {"fields": [{"fieldPath": "__name__"}]}, **members}}
 
@@ -1627,6 +1658,7 @@ PROBES = [
     expression_edges,
     stored_values,
     name_references,
+    search_refusals,
 ]
 
 
@@ -1916,6 +1948,16 @@ def render(version, rows):
     return "\n".join(lines) + "\n"
 
 
+def list_recording(recording):
+    """The data inventory names every recording with its hash (test/conformance/check_data_sources.py)."""
+    inventory = Path("test/conformance/oracle_sources.json")
+    sources = json.loads(inventory.read_text())
+    files = sources["data"]["files"]
+    files[str(OUTPUT)] = {"sha256": hashlib.sha256(recording).hexdigest()}
+    sources["data"]["files"] = dict(sorted(files.items()))
+    inventory.write_text(json.dumps(sources, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", default=os.environ.get("FEMU_FIREEMU_REFERENCE"), type=Path)
@@ -1937,7 +1979,10 @@ def main():
                 print(*key, "reference", encode(expected[3:]), "cli", encode(actual[key][3:]))
         print(len(rows), "rows,", differences, "differences")
         return int(bool(differences))
-    args.output.write_bytes(render(version, rows).encode())
+    recording = render(version, rows).encode()
+    args.output.write_bytes(recording)
+    if args.output == OUTPUT:
+        list_recording(recording)
     print(args.output, len(rows), "rows")
 
 
