@@ -2546,10 +2546,11 @@ static bool search_text_value(const Env *env, const Json *value, unsigned depth,
 static Error search_either(const Env *env, const Json *query) {
   static const char head[] = "search(...) only supports 'document_matches' or distance based searches like "
                              "lte(geo_distance(field(STRING), GEO_POINT), NUMBER) but got ";
-  SearchText out = {femu_arena_alloc(env->arena, SEARCH_TEXT_MAX + 1), 0, SEARCH_NODES_MAX};
-  if (!out.text) return OOM;
-  if (search_text_value(env, query, SEARCH_DEPTH_MAX, &out))
-    return invalid_suffix(env, head, femu_slice_from_bytes((const uint8_t *)out.text, out.len));
+  char *message = femu_arena_alloc(env->arena, sizeof(head) + SEARCH_TEXT_MAX);
+  if (!message) return OOM;
+  memcpy(message, head, sizeof(head));
+  SearchText out = {message + sizeof(head) - 1U, 0, SEARCH_NODES_MAX};
+  if (search_text_value(env, query, SEARCH_DEPTH_MAX, &out)) return invalid(env, message);
   return env->arena->allocation_failed ? OOM : unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string) without function options");
 }
 

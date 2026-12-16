@@ -1563,7 +1563,11 @@ def search_refusals(_profile):
         nested = function("or", nested)
     requests = {}
     for label, extra in options.items():
-        for word, query in {"word": find("fox"), "other word": find("东京 x"), "empty word": find(""), "two words": find("a", "b"), "either": function("or", find("cedar"), find("mango")), "quoted": function("or", string_value("\"\\\n\x01é"), function("and")), "number": function("or", {"integerValue": "1"}), "long": function("or", find("x" * 4097)), "deep": nested}.items():
+        for word, query in {"word": find("fox"), "other word": find("东京 x"), "empty word": find(""), "two words": find("a", "b"), "bad query": find("AND"), "open quote": find("\"a"), "either": function("or", find("cedar"), find("mango")), "quoted": function("or", string_value("\"\\\n\x01é"), function("and")), "number": function("or", {"integerValue": "1"}), "long": function("or", find("x" * 4097)), "deep": nested,
+               "past 1024": function("or", find("x" * 1025)), "longest string": function("or", find("x" * 4096)),
+               "past the text": function("or", find("x" * 4096), find("y" * 4096)), "delete and C1": function("or", string_value("\x7f\u0080\u009f")),
+               "no name": function("or", function("")), "63 arguments": function("or", *[string_value("a")] * 63),
+               "64 arguments": function("or", *[string_value("a")] * 64)}.items():
             requests[f"{label} {word}"] = pipeline(stage("collection", {"referenceValue": "/c"}), dict(stage("search"), options={"query": query, **extra}))
         for source, path in {"nested": "/c/a/d", "reserved": "/__x__", "no slash": "c", "other": "/other"}.items():
             requests[f"{label} from {source}"] = pipeline(stage("collection", {"referenceValue": path}), dict(stage("search"), options={"query": find("fox"), **extra}))
