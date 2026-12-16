@@ -448,7 +448,12 @@ static bool fs_check_count(fs_check_t *c, const femu_json_val_t *step, femu_slic
 
 static bool fs_check_operands(fs_check_t *c, const femu_json_val_t *step, femu_slice_t op) {
   femu_slice_t message = {0};
-  femu_svc_err_t error = fs_prepare_expressions(step, c->arena, c->strict, &c->sorts, &message);
+  fs_operand_check_t check = {.strict = c->strict, .grpc = c->grpc};
+  femu_svc_err_t error = fs_prepare_expressions(step, c->arena, c->strict, &c->sorts, &message, &check);
+  femu_slice_t wrong_type = check.wrong_type;
+  if (error == FEMU_SVC_ERR_INVALID_ARGUMENT && wrong_type.len && message.ptr && message.len &&
+      fs_shape_recorded(c->root, (const char *)message.ptr, c->grpc))
+    return fs_pipeline_error_detail(c->svc, c->arena, message, wrong_type, (femu_slice_t){0}, false, NULL, c->status, c->reason, c->ct, c->out);
   if (error == FEMU_SVC_OK) return false;
   if (error == FEMU_SVC_ERR_OOM) return fs_check_error(c, error);
   if (error == FEMU_SVC_ERR_UNIMPLEMENTED) {
@@ -558,7 +563,8 @@ static bool fs_check_distance_field(fs_check_t *c, const femu_json_val_t *step) 
   const femu_json_val_t *field = fs_jget(fs_jget(step, "options"), "distance_field");
   if (!field || !fs_value_payload(field, "fieldReferenceValue")) return false;
   femu_slice_t message = {0};
-  femu_svc_err_t err = fs_decode_operand(field, c->arena, &message, c->strict, false, NULL, 0, false);
+  fs_operand_check_t check = {.strict = c->strict, .grpc = c->grpc};
+  femu_svc_err_t err = fs_decode_operand(field, c->arena, &message, &check, NULL, 0, false);
   if (err == FEMU_SVC_OK) return false;
   return message.len ? fs_check_refuse(c, message, (femu_slice_t){0}) : fs_check_error(c, err);
 }

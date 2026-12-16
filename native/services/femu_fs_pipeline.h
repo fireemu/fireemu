@@ -13,11 +13,11 @@ typedef struct femu_pipeline_env {
   uint64_t *expression_rng;
   const struct pipeline_binding *binding;
   const char **detail;
-  femu_slice_t *wrong_number;
+  femu_slice_t *wrong_type;
   const struct fs_pipeline_order **sort_cursor;
   const femu_json_val_t *indexes;
   femu_slice_t project, database, collection;
-  bool strict, production_exact, sorting;
+  bool strict, production_exact, sorting, recorded_array_sum;
   bool *lexical_note_pending;
   femu_svc_err_t (*scan)(void *, const femu_json_val_t *, femu_fs_doc_t **, size_t *);
   const femu_value_t *(*lookup)(const femu_value_t *, femu_slice_t);
@@ -31,7 +31,9 @@ const femu_json_val_t *femu_pipeline_get(const femu_json_val_t *object, const ch
 const char *femu_pipeline_suffix(femu_arena_t *arena, const char *prefix, femu_slice_t suffix);
 femu_svc_err_t femu_pipeline_sample_args(const femu_pipeline_env_t *env, const femu_json_val_t *args, femu_value_t *size);
 femu_svc_err_t femu_pipeline_unknown_function(const femu_pipeline_env_t *env, femu_slice_t name);
-femu_svc_err_t femu_pipeline_wrong_number(const femu_pipeline_env_t *env, femu_slice_t op, femu_val_kind_t kind);
+const char *femu_pipeline_kind_name(femu_val_kind_t kind);
+femu_svc_err_t femu_pipeline_wrong_type(const femu_pipeline_env_t *env, const char *name, const char *expected, femu_val_kind_t kind);
+femu_svc_err_t femu_pipeline_constant_error(const femu_pipeline_env_t *env, const femu_json_val_t *expr);
 int femu_pipeline_name_cmp(femu_slice_t a, femu_slice_t b);
 femu_svc_err_t femu_pipeline_sort_value(const femu_pipeline_env_t *env, const femu_fs_doc_t *row,
                                         const femu_json_val_t *expr, femu_value_t *out);

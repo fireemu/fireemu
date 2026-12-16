@@ -7,6 +7,7 @@ Only time metadata varies. The default seed and request order reproduce random s
 """
 
 import argparse
+import base64
 import csv
 import http.client
 import itertools
@@ -742,6 +743,7 @@ SCALARS = {
     "doubleValue": lambda v: b"\x19" + struct.pack("<d", float(v)),
     "referenceValue": lambda v: lf(5, v),
     "stringValue": lambda v: lf(17, v),
+    "bytesValue": lambda v: lf(18, base64.b64decode(v)),
     "fieldReferenceValue": lambda v: lf(19, v),
     "variableReferenceValue": lambda v: lf(22, v),
 }
@@ -1138,6 +1140,304 @@ def pipeline_sources(profile):
     return cases
 
 
+ODD_FIELDS = {
+    "a`b": {"integerValue": "1"},
+    "a\\b": {"mapValue": {"fields": {"c`": {"integerValue": "2"}, "c": {"integerValue": "3"}}}},
+    "a.b": {"mapValue": {"fields": {"d": {"integerValue": "4"}}}},
+    "a": {"mapValue": {"fields": {"b": {"integerValue": "5"}, "`": {"integerValue": "6"}}}},
+    "s": string_value("x"),
+    "z": {"integerValue": "0"},
+    "u": {"nullValue": None},
+}
+
+
+def pipeline_expressions(profile):
+    """Operand types, null propagation, missing fields, and refusals before and during row evaluation."""
+    requests = {}
+
+    def run(key, *steps):
+        requests[key] = pipeline(*steps)
+
+    odd = stage("collection", {"referenceValue": "/odd"})
+    select = lambda fields: stage("select", mapping(fields))
+    constants = {
+        "s": string_value("x"),
+        "i": ONE,
+        "n": {"nullValue": None},
+        "a": {"arrayValue": {"values": [ONE]}},
+        "m": mapping({"k": ONE}),
+        "t": {"booleanValue": True},
+        "f": {"booleanValue": False},
+        "r": FIELD_N,
+    }
+    constants.update(x=field_ref("missing"), u=field_ref("u"), S=field_ref("s"))
+    sort = lambda value: stage("sort", mapping({"expression": value, "direction": string_value("ascending")}))
+    for name, valid in {"string_concat": "ss", "array_concat": "aa", "map_merge": "mm", "map_remove": "ms", "switch_on": "ti"}.items():
+        for kinds in dict.fromkeys([valid, "ii", "in", "ni", "ir", "ri", "fi", "sii", "fii", "tin", "ini", "min", "nmi",
+                                    valid[0] + "i", valid[0] + "n", valid[0] + "x", "x" + valid[1], "i" + valid[1]]):
+            call = function(name, *(constants[kind] for kind in kinds))
+            for label, source in [("rows", odd), ("none", empty)]:
+                run(f"{name} {kinds} {label}", source, select({"x": call}))
+    for name in "abs sqrt negate add subtract multiply divide mod".split():
+        unary = name in ARITIES[1].split()
+        for kinds in (["S", "u", "x", "m"] if unary else ["Si", "iS", "Su", "uS", "xS", "Sx", "in", "ns", "sn", "mi"]):
+            call = function(name, *(constants[kind] for kind in kinds))
+            run(f"sort {name} {kinds}", odd, sort(call))
+            run(f"catch {name} {kinds}", odd, sort(function("if_error", call, ONE)))
+    for names, kinds in [
+        ("array_length array_first array_last array_reverse map_keys map_values map_entries document_id collection_id parent not", "sinx"),
+        ("abs sqrt negate floor ceil exp ln log10 to_lower to_upper char_length byte_length string_reverse", "smnx"),
+        ("unix_micros_to_timestamp unix_millis_to_timestamp unix_seconds_to_timestamp timestamp_to_unix_micros timestamp_to_unix_millis timestamp_to_unix_seconds", "snx"),
+    ]:
+        for name, kind in itertools.product(names.split(), kinds):
+            call = function(name, constants[kind])
+            run(f"{name} {kind}", odd, select({"x": call}))
+            run(f"empty {name} {kind}", empty, select({"x": call}))
+    for name in "add subtract multiply divide mod pow round map_get array_get array_concat map_merge map_remove string_concat starts_with ends_with string_contains regex_match regex_find regex_find_all regex_contains like".split():
+        for kinds in ["si", "is", "ns", "sn", "xs", "mx"]:
+            call = function(name, *(constants[kind] for kind in kinds))
+            run(f"select {name} {kinds}", odd, select({"x": call}))
+        call = function(name, field_ref("s"), ONE)
+        run(f"where {name}", odd, stage("where", call))
+        run(f"distinct {name}", odd, stage("distinct", mapping({"x": call})))
+        run(f"aggregate {name}", odd, stage("aggregate", mapping({"x": function("sum", call)}), mapping({})))
+    # One representative per operand rule, including a valid unit or direction when checking a different position.
+    constants.update(d={"doubleValue": 0.5}, y={"bytesValue": "YQ=="}, v=VECTOR, h=string_value("day"),
+                     q=string_value("first"), T={"timestampValue": "1970-01-01T00:00:01Z"},
+                     g={"geoPointValue": {"latitude": 1.0, "longitude": 2.0}},
+                     R={"referenceValue": "projects/demo-n/databases/(default)/documents/c/a"})
+    for names, examples in [
+        ("namespace storage_size length reverse minimum maximum sum", "i n x"),
+        ("exists is_absent", "s i d t n y m a v"),
+        ("array_length", "y T g R v"),
+        ("to_upper to_lower", "y"),
+        ("and or xor nor", "ti fi it nt ni"),
+        ("array_contains array_contains_any array_contains_all equal_any not_equal_any", "si as an na ax xa"),
+        ("maximum_n minimum_n array_first_n array_last_n", "si as ns ad ax"),
+        ("array_slice", "sii asi ais ani"),
+        ("array_index_of_all", "si ai as ax"),
+        ("array_index_of", "siq aii aiS aiq"),
+        ("join", "sss ass ais asi ans"),
+        ("array_filter", "isi asi"),
+        ("array_transform", "aSii"),
+        ("map", "is ms Ss mS"),
+        ("map_set", "isi mii mni nsi msi"),
+        ("is_type", "ii iS"),
+        ("concat", "is si yi ai ns"),
+        ("get_field offset has_ancestor replace_document_id cmp", "si ni"),
+        ("reference_slice", "sii rii"),
+        ("string_repeat string_index_of trim ltrim rtrim split", "is si sn ys"),
+        ("string_replace_one string_replace_all substring", "iss sis ssi snn"),
+        ("timestamp_add timestamp_subtract", "ihi Tsi Ths Thn"),
+        ("timestamp_diff", "iTh Tih TTs"),
+        ("timestamp_trunc timestamp_extract", "ih Tsi Thi"),
+        ("log trunc round divide mod", "ii id di sn"),
+        ("dot_product cosine_distance euclidean_distance", "iv vi vn"),
+        ("vector_length", "i x"),
+        ("conditional", "isi nsi"),
+    ]:
+        for name, kinds in itertools.product(names.split(), examples.split()):
+            call = function(name, *(constants[kind] for kind in kinds))
+            run(f"types {name} {kinds}", odd, select({"x": call}))
+            if name in ("exists", "is_absent", "map", "map_set", "join", "is_type", "array_index_of", "timestamp_add", "array_contains_all"):
+                run(f"static {name} {kinds}", empty, select({"x": call}))
+    for name in ("exists", "is_absent"):
+        run(f"{name} embedded control", odd, select({"x": function(name, string_value("a\x00b\nc"))}))
+    # Syntax is checked in both branches. Evaluation only visits the selected branch.
+    for kind, inner in [("wrong", function("array_length", constants["s"])), ("unknown", function("string_concat", ONE, ONE))]:
+        for name, args in [
+            ("conditional", [constants["t"], ONE, inner]),
+            ("if_error", [inner, ONE]),
+            ("if_null", [ONE, inner]),
+            ("if_absent", [ONE, inner]),
+            ("coalesce", [ONE, inner]),
+            ("switch_on", [constants["f"], inner, ONE]),
+        ]:
+            for label, source in [("rows", odd), ("none", empty)]:
+                run(f"branch {name} {kind} {label}", source, select({"x": function(name, *args)}))
+    run("nested constant", empty, select({"x": function("map_merge", mapping({}), function("array", ONE))}))
+    run("nested sum", col, stage("aggregate", mapping({"x": function("sum", function("sum", FIELD_N))}), mapping({})))
+    table = Path(__file__).resolve().parents[2] / "verification/pict/pipeline_expression.tsv"
+    with table.open() as rows:
+        for row in csv.DictReader(rows, delimiter="\t"):
+            if row["Profile"] != profile:
+                continue
+            expr = function("array_concat", field_ref("s"), constants["n"])
+            op = row["Stage"]
+            step = {
+                "select": select({"x": expr}),
+                "where": stage("where", expr),
+                "sort": sort(expr),
+                "aggregate": stage("aggregate", mapping({"x": function("sum", expr)}), mapping({})),
+                "distinct": stage("distinct", mapping({"x": expr})),
+            }[op]
+            case = {f"pict {op} {row['Rows']}": pipeline(odd if row["Rows"] == "yes" else empty, step)}
+            requests.update(over_grpc(case) if row["Transport"] == "GRPC" else case)
+    probes = {}
+
+    def probe(label, expr):
+        for rows, source in [("rows", odd), ("none", empty)]:
+            probes[f"operand {label} {rows}"] = pipeline(source, select({"x": expr}))
+
+    for inner in ("document_id", "not", "string_concat"):
+        bad = function(inner, ONE, ONE) if inner == "string_concat" else function(inner, ONE)
+        for op, args in [
+            ("is_error", [bad]), ("if_error", [bad, ONE]),
+            ("and", [constants["f"], bad]), ("or", [constants["t"], bad]),
+            ("nor", [constants["t"], bad]), ("xor", [constants["t"], bad]),
+            ("conditional", [constants["t"], ONE, bad]), ("switch_on", [constants["f"], bad, ONE]),
+            ("coalesce", [ONE, bad]), ("if_null", [ONE, bad]), ("if_absent", [ONE, bad]),
+        ]:
+            probe(f"{op} {inner}", function(op, *args))
+    for op in ("and", "or", "nor", "xor"):
+        deciding = constants["f" if op == "and" else "t"]
+        for inner in ("not", "string_concat"):
+            bad = function(inner, field_ref("z")) if inner == "not" else function(inner, field_ref("z"), ONE)
+            probe(f"{op} row {inner} last", function(op, deciding, bad))
+            probe(f"{op} row {inner} first", function(op, bad, deciding))
+            for order, expr in [("last", function(op, deciding, bad)), ("first", function(op, bad, deciding))]:
+                probes[f"operand where {op} {inner} {order}"] = pipeline(odd, stage("where", expr))
+                probes[f"operand sort {op} {inner} {order}"] = pipeline(odd, sort(expr))
+    deep = ONE
+    for _ in range(18):
+        deep = {"arrayValue": {"values": [deep]}}
+    for op in ("exists", "is_absent"):
+        for label, value in [("del", string_value("a\x7fb")), ("c1", string_value("a\u0085b")),
+                             ("quote", string_value('a"b')), ("long", string_value("x" * 8192)), ("deep", deep)]:
+            probe(f"{op} {label}", function(op, value))
+    constants["b"] = string_value("bad")
+    for op, cases in [
+        ("split", "y"), ("array_contains_all", "in ni"), ("substring", "iin"),
+        ("array_get", "ad"), ("array_first_n", "ad"), ("timestamp_subtract", "ibi ihi"),
+        ("trunc", "id s"), ("map_set", "nii"),
+    ]:
+        for kinds in cases.split():
+            probe(f"{op} {kinds}", function(op, *(constants[k] for k in kinds)))
+    requests.update(probes)
+    requests.update(over_grpc(probes))
+    return {**requests, **over_grpc({k: v for k, v in requests.items() if k.startswith(("sort ", "where ", "types exists v", "types is_absent v"))})}
+
+
+def expression_edges(profile):
+    """Operand values at the edges of a rule: key types, positions, letters, literals inside a refused operand."""
+    requests = {}
+    odd = stage("collection", {"referenceValue": "/odd"})
+    null, yes, no = {"nullValue": None}, {"booleanValue": True}, {"booleanValue": False}
+    integer = lambda n: {"integerValue": str(n)}
+    double = lambda x: {"doubleValue": x}
+    array = lambda *items: {"arrayValue": {"values": list(items)}}
+    text = string_value
+    data = lambda encoded: {"bytesValue": encoded}
+    ref = {"referenceValue": "projects/demo-n/databases/(default)/documents/c/a"}
+    instant = {"timestampValue": "1970-01-01T00:00:01Z"}
+    point = {"geoPointValue": {"latitude": 1.0, "longitude": 2.0}}
+    s, u, missing, n = field_ref("s"), field_ref("u"), field_ref("missing"), field_ref("n")
+    one, two = integer(1), integer(2)
+
+    def probe(label, expr, sources=(("rows", odd), ("none", empty))):
+        for rows, source in sources:
+            requests[f"edge {label} {rows}"] = pipeline(source, stage("select", mapping({"x": expr})))
+
+    # Keys that only a row decides: the stages that group or order accept them where select does not.
+    keys = {"s": s, "u": u, "missing": missing, "i": one, "t": yes, "n": null, "d": double(0.5), "T": instant,
+            "y": data("YQ=="), "r": ref, "g": point, "a": array(one), "upper": function("to_upper", s),
+            "sum": function("add", one, one), "not": function("not", yes), "null": function("if_null", null, null)}
+    for label, key in keys.items():
+        for kind, args in [("only", [key, one]), ("second", [text("k"), one, key, two]), ("first", [key, one, text("k"), two]),
+                           ("absent value", [text("k"), missing, key, two])]:
+            call = function("map", *args)
+            requests[f"edge map {label} {kind} sort"] = pipeline(odd, stage("sort", mapping({"expression": call, "direction": text("ascending")})))
+            requests[f"edge map {label} {kind} distinct"] = pipeline(odd, stage("distinct", mapping({"x": call})))
+            requests[f"edge map {label} {kind} group"] = pipeline(odd, stage("aggregate", mapping({"c": function("count")}), mapping({"x": call})))
+            requests[f"edge map {label} {kind} catch"] = pipeline(odd, stage("select", mapping({"x": function("if_error", call, one)})))
+    items = array(integer(10), integer(20), integer(30))
+    for at in (-4, -3, -1, 0, 2, 3, 4):
+        for name in ("array_get", "offset"):
+            probe(f"{name} {at}", function(name, items, integer(at)))
+        for name in ("array_first_n", "array_last_n", "maximum_n", "minimum_n"):
+            probe(f"{name} {at}", function(name, items, integer(at)))
+        for start, count in ((0, at), (at, 1), (at, 2)):
+            probe(f"reference_slice {start} {count}", function("reference_slice", ref, integer(start), integer(count)))
+            probe(f"array_slice {start} {count}", function("array_slice", items, integer(start), integer(count)))
+            probe(f"substring {start} {count}", function("substring", text("abc"), integer(start), integer(count)))
+        for name in ("round", "trunc", "pow", "log"):
+            for value in (integer(1250), integer(-1250), double(12.5), double(-12.5), two):
+                probe(f"{name} {at} {next(iter(value.values()))}", function(name, value, integer(at)))
+    for key in ("k", "z", "", "kk"):
+        for label, container in [("one", mapping({"k": one})), ("two", mapping({"a": two, "k": one})), ("empty", mapping({}))]:
+            for name in ("get_field", "map_get"):
+                probe(f"{name} {label} {key}", function(name, container, text(key)))
+    for encoded in ("YQ==", "eg==", "QQ==", "Wg==", "YA==", "ew==", "QA==", "Ww==", "", "YXo=", "MWEy", "MTIz", "4w==", "YWI="):
+        for name in ("to_upper", "to_lower"):
+            probe(f"{name} bytes {encoded}", function(name, data(encoded)))
+    values = {"i": one, "d": double(0.5), "s": text("a"), "n": null, "t": yes, "a": array(one), "y": data("YQ==")}
+    for left, right in itertools.product(values, repeat=2):
+        both = array(values[left], values[right])
+        probe(f"join {left}{right}", function("join", both, text(",")))
+        probe(f"join {left}{right} null text", function("join", both, text(","), text("-")))
+        probe(f"join {left}{right} null delimiter", function("join", both, null))
+        for found in "isn":
+            probe(f"index_of_all {left}{right} {found}", function("array_index_of_all", both, values[found]))
+            for direction in ("first", "last", "first ", ""):
+                probe(f"index_of {left}{right} {found} {direction}", function("array_index_of", both, values[found], text(direction)))
+        for other in values:
+            probe(f"concat {left}{right}{other}", function("concat", values[left], values[right], values[other]))
+            probe(f"string_concat {left}{right}{other}", function("string_concat", values[left], values[right], values[other]))
+    truths = {"t": yes, "f": no, "n": null, "x": missing, "u": u, "i": one, "s": s}
+    for op in ("and", "or", "xor", "nor"):
+        for kinds in map("".join, itertools.product("tfnxi", repeat=3)):
+            probe(f"{op} {kinds}", function(op, *(truths[k] for k in kinds)), (("rows", odd),))
+        for kinds in map("".join, itertools.product("tfnxuis", repeat=2)):
+            call = function(op, *(truths[k] for k in kinds))
+            requests[f"edge {op} where {kinds}"] = pipeline(odd, stage("where", call))
+            requests[f"edge {op} catch {kinds}"] = pipeline(odd, stage("select", mapping({"x": function("if_error", call, text("caught"))})))
+        for kind in truths:
+            probe(f"{op} one {kind}", function(op, truths[kind]))
+    for name in ("null array boolean bytes timestamp geo_point number int32 int64 float64 decimal128 map reference string vector "
+                 "max_key min_key object_id regex bson_timestamp double NULL").split() + ["", "nul", "nulls"]:
+        for label, value in (("i", one), ("n", null), ("missing", missing)):
+            probe(f"is_type {name} {label}", function("is_type", value, text(name)))
+    units = ("microsecond millisecond second minute hour day week isoweek month quarter year isoyear dayofweek dayofyear "
+             "week(monday) week(sunday) days").split() + ["", "day,", "hour, day"]
+    for unit in units:
+        probe(f"trunc unit {unit}", function("timestamp_trunc", instant, text(unit)))
+        probe(f"extract part {unit}", function("timestamp_extract", instant, text(unit)))
+        probe(f"add unit {unit}", function("timestamp_add", instant, text(unit), one))
+        probe(f"diff unit {unit}", function("timestamp_diff", instant, instant, text(unit)))
+
+    def nested(depth, wrap):
+        value = one
+        for _ in range(depth):
+            value = wrap(value)
+        return value
+
+    operands = {
+        "false": no, "true": yes, "null": null, "zero": double(0.0), "minus zero": double(-0.0), "0.001": double(0.001),
+        "0.0009": double(0.0009), "1e7": double(1e7), "9999999": double(9999999.0), "-0.001": double(-0.001), "-1e7": double(-1e7),
+        "nan": double("NaN"), "infinity": double("Infinity"), "lowest": integer(-2**63), "time": instant, "point": point,
+        "bytes": data("YQ=="), "reference": ref, "map empty": mapping({}), "map one": mapping({"k": no}),
+        "map two": mapping({"k": one, "l": text("v")}), "array empty": array(), "array two": array(one, no),
+        "array mixed": array(text("a"), null, double(0.5), mapping({"k": one})), "call": function("add", one, n),
+        "call nested": function("add", function("multiply", n, two), one), "call none": function("current_timestamp"),
+        "array of unobserved": array(instant), "map of unobserved": mapping({"k": instant}), "array field": array(n, one),
+    }
+    for label, value in operands.items():
+        for op in ("exists", "is_absent"):
+            probe(f"{op} {label}", function(op, value))
+            requests[f"edge where {op} {label}"] = pipeline(odd, stage("where", function(op, value)))
+    for depth in (31, 32, 33, 34):
+        probe(f"exists array depth {depth}", function("exists", nested(depth, array)), (("none", empty),))
+    for depth in (14, 15, 16, 17, 18, 30, 31, 32, 33):
+        probe(f"add depth {depth}", function("string_concat", nested(depth, lambda v: function("add", v, one)), one))
+    for name in ("sum", "average", "minimum", "maximum", "count", "array_agg"):
+        for inner in ("sum", "maximum", "abs", "array_length"):
+            for label, value in (("n", n), ("s", s), ("missing", missing), ("one", one)):
+                requests[f"edge {name} of {inner} {label}"] = pipeline(
+                    col, stage("aggregate", mapping({"x": function(name, function(inner, value))}), mapping({})))
+    wire = {k: v for k, v in requests.items() if k.startswith(("edge exists", "edge is_absent", "edge where exists", "edge and where", "edge xor where"))}
+    return {**requests, **over_grpc(wire)}
+
+
 PROBES = [
     pipeline_review5,
     pipeline_sort,
@@ -1153,6 +1453,8 @@ PROBES = [
     pipeline_values,
     pipeline_branches,
     pipeline_sources,
+    pipeline_expressions,
+    expression_edges,
 ]
 
 
@@ -1232,6 +1534,8 @@ def seeds(probe):
     if probe == pipeline_values:
         writes["seed merge/a"] = ("PATCH", DOCS + "/merge/a", {"fields": MERGED})
         writes["seed vectors/a"] = ("PATCH", DOCS + "/vectors/a", {"fields": {"e": VECTOR}})
+    if probe in (pipeline_expressions, expression_edges):
+        writes = {"seed c/a n": writes["seed c/a n"], "seed odd/a": ("PATCH", DOCS + "/odd/a", {"fields": ODD_FIELDS})}
     return writes
 
 
@@ -1295,6 +1599,9 @@ def pipeline_documents(body):
     return ",".join(documents)
 
 
+OPEN = {}
+
+
 def send(host, method, path, data):
     if method == "GRPC":
         raw = subprocess.run(
@@ -1329,15 +1636,22 @@ def send(host, method, path, data):
         if status == 0 and path.endswith("/ExecutePipeline"):
             return status, pipeline_documents(raw.stdout)
         return status, headers.get("grpc-message", "")
-    conn = http.client.HTTPConnection(host, timeout=10)
+    # One connection per service: a new one for each request runs out of local ports.
+    conn = OPEN.get(host)
+    if conn is None:
+        for old in OPEN.values():
+            old.close()
+        OPEN.clear()
+        conn = OPEN[host] = http.client.HTTPConnection(host, timeout=10)
     try:
         conn.request(
             method, path, encode(data), {"Authorization": "Bearer owner", "Content-Type": "application/json"}
         )
         resp = conn.getresponse()
         return resp.status, json.loads(resp.read())
-    finally:
-        conn.close()
+    except BaseException:
+        OPEN.pop(host).close()
+        raise
 
 
 def collect(binary, reference):
@@ -1353,8 +1667,8 @@ def collect(binary, reference):
                 dropped = 0
                 for name, (method, path, data) in {**setup, **cases}.items():
                     request = data.hex() if method == "GRPC" else encode(data)
-                    # Collection c has the same inputs across probes except for the aggregate probe.
-                    key = (probe if probe in (aggregate_recorded_shape, pipeline_sources) else None, method, path, request)
+                    # Probes with their own document sets must retain requests also run against the common seeds.
+                    key = (probe if probe in (aggregate_recorded_shape, pipeline_sources, pipeline_expressions) else None, method, path, request)
                     if name not in setup and key in seen:
                         dropped += 1
                         continue

@@ -1,0 +1,4 @@
+Stage	Rows	Profile	Transport
+select	yes	emulator	REST
+sort	yes	strict	GRPC
+select	no	strict	REST
