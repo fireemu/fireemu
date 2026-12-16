@@ -12759,12 +12759,24 @@ static bool fs_json_keys_within(const femu_json_val_t *obj, const char *const *a
   return true;
 }
 
+static bool fs_resource_database(femu_slice_t resource, femu_slice_t *out_proj, femu_slice_t *out_db);
+
 /* These methods have no Security Rules method of their own. With a ruleset loaded only the owner
  * may call them, whatever the rules allow; without one, anyone may, unless requests without a
- * ruleset are refused (strict) (reference `rules.rs` require_owner). */
-static bool fs_owner_only_refuses(const femu_services_t *svc, bool admin_bypass) {
-  femu_slice_t def = femu_slice_from_cstr("(default)");
-  return (svc->active_rules != NULL || fs_unruled_refuses(svc, def)) && !admin_bypass;
+ * ruleset are refused (strict) (reference `rules.rs` require_owner). The reference asks only about the
+ * default database, so its emulator profile lists the collections of a named database that has rules
+ * of its own; here the rules of the database asked for count as well. */
+static bool fs_owner_only_refuses(const femu_services_t *svc, femu_slice_t database, bool admin_bypass) {
+  if (admin_bypass) return false;
+  return svc->active_rules != NULL || femu_services_firestore_ruleset(svc, database) != NULL ||
+         fs_unruled_refuses(svc, femu_slice_from_cstr("(default)")) || fs_unruled_refuses(svc, database);
+}
+
+/* The same for a gRPC message that names its database or a document in it. */
+static bool fs_owner_only_refuses_resource(const femu_services_t *svc, femu_slice_t resource, bool admin_bypass) {
+  femu_slice_t project, database = femu_slice_from_cstr("(default)");
+  (void)fs_resource_database(resource, &project, &database);
+  return fs_owner_only_refuses(svc, database, admin_bypass);
 }
 
 /* The listing a `ListCollectionIds` token belongs to: a cursor of collection ids within one
@@ -12873,7 +12885,7 @@ static bool rest_list_collection_ids(femu_services_t *svc,
   jbody.u.object_val.members = normalized;
   jbody.u.object_val.count = field_count;
   if (!fs_parent_doc_is_valid(parent_rel)) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
-  if (fs_owner_only_refuses(svc, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
+  if (fs_owner_only_refuses(svc, db, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
 
   int64_t requested = 0LL;
   size_t page_size = 0U;
@@ -13362,7 +13374,7 @@ static bool rest_partition_query(femu_services_t *svc,
              : !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(kKeys[0]))) {
     FS_PARTITION_REFUSE(kFsPayloadInvalid);
   }
-  if (fs_owner_only_refuses(svc, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
+  if (fs_owner_only_refuses(svc, db, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
   const femu_json_val_t *jsq = fs_rest_member(&jbody, "structuredQuery", "structured_query", strict);
   if (jsq == NULL) FS_PARTITION_REFUSE("Query is required.");
   fs_rest_query_counts_t counts;
@@ -13714,7 +13726,7 @@ static bool rest_batch_write(femu_services_t *svc,
     fs_google_problem(&message, FEMU_GOOGLE_UNKNOWN, NULL, NULL, FEMU_GOOGLE_RAW, unknown);
     return fs_reply_list_diagnostic(&message, "", out_status, out_reason, out_content_type, out_body);
   }
-  if (fs_owner_only_refuses(svc, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
+  if (fs_owner_only_refuses(svc, db, admin_bypass)) FS_LIST_FAIL(FEMU_SVC_ERR_PERMISSION_DENIED);
 
   const femu_json_val_t *jwrites = femu_json_object_get(&jbody, femu_slice_from_cstr("writes"));
   if (jwrites != NULL && jwrites->kind != FEMU_JSON_ARRAY) FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
@@ -18888,7 +18900,7 @@ static void grpc_list_collection_ids(femu_services_t *svc,
       return;
     }
   }
-  if (fs_owner_only_refuses(svc, admin_bypass)) {
+  if (fs_owner_only_refuses_resource(svc, parent, admin_bypass)) {
     grpc_fail(svc, FEMU_SVC_ERR_PERMISSION_DENIED, out_grpc_status, out_grpc_msg);
     return;
   }
@@ -19002,7 +19014,7 @@ static void grpc_partition_query(femu_services_t *svc,
       return;
     }
   }
-  if (fs_owner_only_refuses(svc, admin_bypass)) {
+  if (fs_owner_only_refuses_resource(svc, parent, admin_bypass)) {
     grpc_fail(svc, FEMU_SVC_ERR_PERMISSION_DENIED, out_grpc_status, out_grpc_msg);
     return;
   }
@@ -19202,7 +19214,7 @@ static void grpc_batch_write(femu_services_t *svc,
     if (f.number == 1U) database = f.bytes;
     if (f.number == 2U) wcnt++;
   }
-  if (fs_owner_only_refuses(svc, admin_bypass)) {
+  if (fs_owner_only_refuses_resource(svc, database, admin_bypass)) {
     grpc_fail(svc, FEMU_SVC_ERR_PERMISSION_DENIED, out_grpc_status, out_grpc_msg);
     return;
   }
@@ -19410,7 +19422,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     return true;
   /* The Standard pipeline refusal precedes opening the requested database. */
   if (femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline"))) {
-    if (fs_owner_only_refuses(svc, admin_bypass)) {
+    if (fs_owner_only_refuses_resource(svc, resource, admin_bypass)) {
       *out_grpc_status = svc_err_to_grpc_code(svc, FEMU_SVC_ERR_PERMISSION_DENIED, out_grpc_msg);
       return true;
     }

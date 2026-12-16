@@ -1455,14 +1455,22 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_sources(void) {
   CHECK(first && first->kind == FEMU_JSON_STRING && fsc_is(first->u.str_val, FSC_NAME "/c-/a"));
   const char *everything[] = {
     "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"database\"}]}}}",
-    "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/none\"}]},"
-    "{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"database\"}]}}]}]}}}"
+    "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"database\",\"args\":null}]}}}",
+    ("{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/none\"}]},"
+    "{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"database\"}]}}]}]}}}")
   };
-  for (size_t i = 0; i < 2; ++i) {
+  for (size_t i = 0; i < 3; ++i) {
     CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", everything[i], &body) == 200);
     CHECK(femu_json_parse(body, &arena, &result) == FEMU_JSON_OK && result.kind == FEMU_JSON_ARRAY && result.u.array_val.count);
     rows = femu_json_object_get(result.u.array_val.items, femu_slice_from_cstr("results"));
     CHECK(rows && rows->kind == FEMU_JSON_ARRAY && rows->u.array_val.count == 4);
+    static const char *const kOrder[] = {"/c/a", "/c-/a", "/p/a", "/p/a/c/z"};
+    for (size_t r = 0; r < 4; ++r) {
+      char name[128];
+      snprintf(name, sizeof(name), FSC_NAME "%s", kOrder[r]);
+      const femu_json_val_t *found = femu_json_object_get(rows->u.array_val.items + r, femu_slice_from_cstr("name"));
+      CHECK(found && found->kind == FEMU_JSON_STRING && fsc_is(found->u.str_val, name));
+    }
     CHECK(fsc_has(body, FSC_NAME "/p/a/c/z") && fsc_has(body, FSC_NAME "/c-/a"));
   }
   svc.profile.kind = FEMU_PROFILE_STRICT;
@@ -1492,6 +1500,7 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_sources(void) {
              (int)stamp->u.str_val.len, (const char *)stamp->u.str_val.ptr, sources[j]);
     CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (j == 3 ? 501 : 200));
     CHECK(fsc_has(body, j == 3 ? "pipeline consistency is unsupported for this input" : "\"integerValue\":\"3\""));
+    CHECK(!fsc_has(body, "\"integerValue\":\"4\"") && !fsc_has(body, "/c/a") && !fsc_has(body, "/c-/a"));
     snprintf(request, sizeof(request), "{\"newTransaction\":{\"readWrite\":{}},\"structuredPipeline\":{\"pipeline\":{\"stages\":[%s]}}}", sources[j]);
     CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (j == 3 ? 501 : 200));
     CHECK(fsc_has(body, j == 3 ? "pipeline consistency is unsupported for this input" : "/p/a/c/z"));

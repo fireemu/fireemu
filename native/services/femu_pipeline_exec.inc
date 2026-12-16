@@ -899,6 +899,17 @@ static const char *fs_stage_kind(const femu_json_val_t *arg, bool proto) {
   return proto ? "UNSET" : "null";
 }
 
+/* Whether `step` is a limit of another type, in a request recorded with that refusal. It precedes every other check of
+ * the stages; the others are answered in stage order. */
+static bool fs_limit_type_recorded(const femu_json_val_t *step, const femu_json_val_t *root, bool grpc, char message[128]) {
+  const femu_json_val_t *name = fs_jget(step, "name"), *args = fs_pipeline_member(step, "args", NULL);
+  if (!name || name->kind != FEMU_JSON_STRING || !fs_stage_is(name->u.str_val, "limit") || !args ||
+      args->kind != FEMU_JSON_ARRAY || args->u.array_val.count != 1U ||
+      fs_value_payload(args->u.array_val.items, "integerValue")) return false;
+  snprintf(message, 128U, "Expected limit to be INTEGER_VALUE, but was %s_VALUE.", fs_stage_kind(args->u.array_val.items, true));
+  return fs_shape_recorded(root, message, grpc);
+}
+
 /* Signature errors precede registry checks. Only recorded diagnostics carry a 400 in strict mode. */
 static bool fs_stage_problem(femu_services_t *svc, femu_arena_t *arena, const femu_json_val_t *step,
     bool signature, size_t stage_count, const femu_json_val_t *root, bool grpc, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
@@ -906,15 +917,9 @@ static bool fs_stage_problem(femu_services_t *svc, femu_arena_t *arena, const fe
   const femu_json_val_t *name = fs_jget(step, "name"), *args = fs_pipeline_member(step, "args", NULL);
   const femu_json_val_t *opts = fs_pipeline_member(step, "options", NULL);
   if (!name || name->kind != FEMU_JSON_STRING || (args && args->kind != FEMU_JSON_ARRAY)) return false;
-  /* A recorded type refusal of a limit precedes every other check. The others are answered in stage order. */
-  if (signature && fs_stage_is(name->u.str_val, "limit") && args && args->u.array_val.count == 1U &&
-      !fs_value_payload(args->u.array_val.items, "integerValue")) {
-    char message[128];
-    snprintf(message, sizeof(message), "Expected limit to be INTEGER_VALUE, but was %s_VALUE.", fs_stage_kind(args->u.array_val.items, true));
-
-    return fs_shape_recorded(root, message, grpc) &&
-        fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(message), femu_slice_from_cstr(""), false, status, reason, ct, out);
-  }
+  char message[128];
+  if (signature && fs_limit_type_recorded(step, root, grpc, message))
+    return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(message), femu_slice_from_cstr(""), false, status, reason, ct, out);
   const fs_stage_t *spec = fs_stage_lookup(name->u.str_val);
   if (!spec || (signature && !spec->signature)) return false;
   const char *op = spec->name;
@@ -1534,34 +1539,40 @@ static femu_svc_err_t fs_source_get(fs_pipeline_source_t *src, femu_slice_t name
   if (!load_stored_doc(tree, name, src->arena, exists, doc)) return FEMU_SVC_ERR_OOM;
   femu_svc_err_t err = check_firestore_rules_ex(src->svc, &path, FEMU_CEL_METHOD_GET, src->auth, src->admin, src->now,
       *exists ? &doc->fields_map : NULL, false, NULL, false, 0, false, 0, tree, NULL, FEMU_CEL_DOC_READS_SINGLE, budget, false, src->arena);
-  if (err != FEMU_SVC_OK) return err;
-  if (src->tx->entry && !tx_record_doc_read(src->tx->entry, name)) return FEMU_SVC_ERR_OOM;
+  return err;
+}
+
+/* Full names of the documents of a `documents` source. Every path is judged before any document is read. */
+static femu_svc_err_t fs_source_names(fs_pipeline_source_t *src, const femu_json_val_t *args, femu_slice_t *names) {
+  for (size_t i = 0; i < args->u.array_val.count; ++i) {
+    femu_slice_t path = fs_value_payload(args->u.array_val.items + i, "referenceValue")->u.str_val;
+    const char *name = fs_fmt(src->arena, "projects/%.*s/databases/%.*s/documents%.*s", (int)src->proj.len,
+        (const char *)src->proj.ptr, (int)src->db.len, (const char *)src->db.ptr, (int)path.len, (const char *)path.ptr);
+    if (!name) return FEMU_SVC_ERR_OOM;
+    names[i] = femu_slice_from_cstr(name);
+    if ((src->refusal = fs_doc_name_refusal(src->arena, names[i], true)) != NULL) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
   return FEMU_SVC_OK;
 }
 
 static femu_svc_err_t fs_source_documents(fs_pipeline_source_t *src, const femu_json_val_t *args, femu_fs_doc_t **docs, size_t *count) {
   svc_read_budget_t budget = {0};
   size_t n = args->u.array_val.count;
-  if (n > SIZE_MAX / sizeof(**docs)) return FEMU_SVC_ERR_OOM;
-  *docs = femu_arena_alloc(src->arena, n * sizeof(**docs));
-  if (!*docs) return FEMU_SVC_ERR_OOM;
+  *docs = femu_arena_calloc(src->arena, n, sizeof(**docs));
+  femu_slice_t *names = femu_arena_calloc(src->arena, n, sizeof(*names));
+  if (!*docs || !names) return FEMU_SVC_ERR_OOM;
   *count = 0;
+  femu_svc_err_t err = fs_source_names(src, args, names);
+  if (err != FEMU_SVC_OK) return err;
   for (size_t i = 0; i < n; ++i) {
-    femu_slice_t path = fs_value_payload(args->u.array_val.items + i, "referenceValue")->u.str_val;
-    const char *name = fs_fmt(src->arena, "projects/%.*s/databases/%.*s/documents%.*s", (int)src->proj.len,
-        (const char *)src->proj.ptr, (int)src->db.len, (const char *)src->db.ptr, (int)path.len, (const char *)path.ptr);
-    if (!name) return FEMU_SVC_ERR_OOM;
-    femu_slice_t full = femu_slice_from_cstr(name);
-    const char *error = fs_doc_name_refusal(src->arena, full, true);
-    if (error) {
-      src->refusal = error;
-      return FEMU_SVC_ERR_INVALID_ARGUMENT;
-    }
     bool exists = false;
-    femu_svc_err_t err = fs_source_get(src, full, &budget, *docs + *count, &exists);
+    err = fs_source_get(src, names[i], &budget, *docs + *count, &exists);
     if (err != FEMU_SVC_OK) return err;
     if (exists) ++*count;
   }
+  /* A source that fails leaves the caller's transaction as it was. */
+  for (size_t i = 0; src->tx->entry && i < n; ++i)
+    if (!tx_record_doc_read(src->tx->entry, names[i])) return FEMU_SVC_ERR_OOM;
   if (*count > 1) qsort(*docs, *count, sizeof(**docs), fs_source_name_cmp);
   return FEMU_SVC_OK;
 }
@@ -1603,7 +1614,7 @@ static bool fs_pipeline_internal(uint16_t *status, const char **reason, const ch
 static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
     femu_slice_t body, const femu_json_val_t *parsed_body, const femu_cel_auth_t *auth, bool admin, femu_i128_t now, femu_arena_t *arena,
     uint16_t *status, const char **reason, const char **ct, femu_slice_t *out, femu_grpc_producer_t *producer, fs_pipeline_tx_t *tx) {
-  if (fs_owner_only_refuses(svc, admin))
+  if (fs_owner_only_refuses(svc, db, admin))
     return reply_svc_err_stream(svc, FEMU_SVC_ERR_PERMISSION_DENIED, arena, status, reason, ct, out);
   femu_json_val_t root;
   if (parsed_body != NULL) {

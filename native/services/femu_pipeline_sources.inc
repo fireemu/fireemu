@@ -55,6 +55,22 @@ static bool fs_source_path(fs_check_t *c, femu_slice_t path, bool collection) {
   return collection && large && fs_source_invalid(c, large);
 }
 
+/* "____" passes the path check, as in the reference, and is refused when the id is read: the last one first. */
+static bool fs_source_ids(fs_check_t *c, femu_slice_t path) {
+  static const femu_slice_t kDunder = {(const uint8_t *)"____", 4};
+  size_t last = femu_pipeline_last_segment(path.ptr, path.len);
+  if (femu_slice_eq(femu_slice_from_bytes(path.ptr + last, path.len - last), kDunder))
+    return fs_source_invalid(c, "identifier matches reserved pattern __.*__");
+  for (size_t start = 1, at = 1, segment = 0; at < last; ++at) {
+    if (path.ptr[at] != '/') continue;
+    if (femu_slice_eq(femu_slice_from_bytes(path.ptr + start, at - start), kDunder))
+      return fs_source_invalid(c, fs_fmt(c->arena, "segment %zu: identifier matches reserved pattern __.*__", segment));
+    ++segment;
+    start = at + 1;
+  }
+  return false;
+}
+
 static bool fs_source_group_id(fs_check_t *c, femu_slice_t id) {
   if (!id.len) return fs_source_invalid(c, "The kind / collection group cannot be empty.");
   if (memchr(id.ptr, '/', id.len) || fs_source_reserved(id))
@@ -71,11 +87,13 @@ static bool fs_source_nested_reference(fs_check_t *c, femu_slice_t path) {
     return fs_source_invalid(c, fs_fmt(c->arena, "Document parent name \"%.*s\" lacks \"projects\" at index 0.", (int)path.len, s));
   if (path.len == 8 || s[8] != '/')
     return fs_source_invalid(c, fs_fmt(c->arena, "Document parent name \"%.*s\" lacks \"/\" at index 8.", (int)path.len, s));
-  const char *root = fs_fmt(c->arena, "projects/%.*s/databases/%.*s/documents",
-      (int)c->project.len, (const char *)c->project.ptr, (int)c->database.len, (const char *)c->database.ptr);
-  if (!root) return fs_check_error(c, FEMU_SVC_ERR_OOM);
-  size_t len = strlen(root);
-  bool inside = path.len >= len && !memcmp(s, root, len) && (path.len == len || s[len] == '/');
+  static const char kDocuments[] = "/documents";
+  femu_slice_t project, database;
+  bool inside = fs_resource_database(path, &project, &database) && femu_slice_eq(project, c->project) &&
+                femu_slice_eq(database, c->database);
+  size_t at = inside ? (size_t)(database.ptr - path.ptr) + database.len : 0, len = at + sizeof(kDocuments) - 1;
+  inside = inside && path.len >= len && !memcmp(s + at, kDocuments, sizeof(kDocuments) - 1) &&
+           (path.len == len || s[len] == '/');
   size_t start = len + 1, count = 0;
   for (size_t i = start; inside && i <= path.len; ++i) {
     if (i != path.len && s[i] != '/') continue;
@@ -103,7 +121,31 @@ static bool fs_source_literals(fs_check_t *c, const femu_json_val_t *items, size
   return false;
 }
 
-static bool fs_source_arguments(fs_check_t *c, const femu_json_val_t *items, size_t n, bool group, bool collection) {
+typedef struct {
+  femu_slice_t path;
+  size_t at;
+} fs_source_path_t;
+
+static int fs_source_path_cmp(const void *a, const void *b) {
+  const fs_source_path_t *x = a, *y = b;
+  int order = femu_slice_cmp(x->path, y->path);
+  return order ? order : (x->at > y->at) - (x->at < y->at);
+}
+
+/* The first argument that repeats an earlier one, or `n`. All are references. */
+static bool fs_source_repeated(femu_arena_t *arena, const femu_json_val_t *items, size_t n, size_t *out) {
+  fs_source_path_t *paths = femu_arena_calloc(arena, n, sizeof(*paths));
+  if (!paths) return false;
+  for (size_t i = 0; i < n; ++i) paths[i] = (fs_source_path_t){fs_value_payload(items + i, "referenceValue")->u.str_val, i};
+  qsort(paths, n, sizeof(*paths), fs_source_path_cmp);
+  *out = n;
+  for (size_t i = 1; i < n; ++i)
+    if (femu_slice_eq(paths[i].path, paths[i - 1].path) && paths[i].at < *out) *out = paths[i].at;
+  return true;
+}
+
+/* The types of the arguments. */
+static bool fs_source_types(fs_check_t *c, const femu_json_val_t *items, size_t n, bool group, bool collection) {
   for (size_t i = 0; i < n; ++i) {
     bool id = group && i == 1;
     const femu_json_val_t *v = fs_value_payload(items + i, id ? "stringValue" : "referenceValue");
@@ -114,13 +156,19 @@ static bool fs_source_arguments(fs_check_t *c, const femu_json_val_t *items, siz
           id ? "STRING" : "REFERENCE", fs_stage_kind(items + i, true)));
     }
   }
+  return false;
+}
+
+/* The paths and the collection id, of arguments whose types are right. */
+static bool fs_source_paths(fs_check_t *c, const femu_json_val_t *items, size_t n, bool group, bool collection) {
+  size_t repeated = n;
+  if (!group && n > 1 && !fs_source_repeated(c->arena, items, n, &repeated)) return fs_check_error(c, FEMU_SVC_ERR_OOM);
   for (size_t i = 0; i < n; ++i) {
     if (group && i == 1) return fs_source_group_id(c, fs_value_payload(items + i, "stringValue")->u.str_val);
     femu_slice_t path = fs_value_payload(items + i, "referenceValue")->u.str_val;
     if ((!group || path.len) && fs_source_path(c, path, collection)) return true;
-    for (size_t j = 0; j < i; ++j)
-      if (femu_slice_eq(path, fs_value_payload(items + j, "referenceValue")->u.str_val))
-        return fs_source_invalid(c, fs_fmt(c->arena, "Duplicate path '%.*s' specified in document stage.", (int)path.len, (const char *)path.ptr));
+    if (repeated == i)
+      return fs_source_invalid(c, fs_fmt(c->arena, "Duplicate path '%.*s' specified in document stage.", (int)path.len, (const char *)path.ptr));
   }
   return false;
 }
@@ -154,17 +202,35 @@ static bool fs_check_source(fs_check_t *c, const femu_json_val_t *stages, unsign
   size_t n = args ? args->u.array_val.count : 0;
   const femu_json_val_t *items = args ? args->u.array_val.items : NULL;
   if (fs_source_literals(c, items, n, depth != 0, collection)) return true;
-  if (collection && n == 1 && fs_source_arguments(c, items, n, false, true)) return true;
+  if (collection && n == 1 && (fs_source_types(c, items, n, false, true) || fs_source_paths(c, items, n, false, true)))
+    return true;
   for (size_t i = 1; i < stages->u.array_val.count; ++i)
     if (fs_check_late_source(c, stage + i)) return true;
   if (group && n != 2)
     return fs_source_invalid(c, fs_fmt(c->arena, "Stage 'collection_group(ancestor: Path, collection_id: String)' takes [2..2] argument(s), received %zu.", n));
   if (documents && !n)
     return fs_source_invalid(c, "Stage 'documents(paths: Path*)' takes [1..+∞) argument(s), received 0.");
-  for (size_t i = 1; i < stages->u.array_val.count; ++i)
+  if ((documents || group) && fs_source_types(c, items, n, group, false)) return true;
+  char message[128];
+  for (size_t i = 1; i < stages->u.array_val.count; ++i) {
+    if (collection && n == 1 && !depth && fs_limit_type_recorded(stage + i, c->root, c->grpc, message) &&
+        fs_source_ids(c, fs_value_payload(items, "referenceValue")->u.str_val)) return true;
     if (fs_check_signature(c, stage + i, depth ? 0 : stages->u.array_val.count)) return true;
+  }
   if (fs_source_registry(c, stage, op, collection, database, n)) return true;
-  if ((documents || group) && fs_source_arguments(c, items, n, group, false)) return true;
+  return false;
+}
+
+/* The reference opens the source only once it knows every later stage. */
+static bool fs_check_source_input(fs_check_t *c, const femu_json_val_t *stage) {
+  const femu_json_val_t *args = fs_pipeline_member(stage, "args", NULL);
+  femu_slice_t name = fs_jget(stage, "name")->u.str_val;
+  bool collection = fs_stage_is(name, "collection"), group = fs_stage_is(name, "collection_group");
+  bool documents = fs_stage_is(name, "documents");
+  size_t n = args ? args->u.array_val.count : 0;
+  const femu_json_val_t *items = args ? args->u.array_val.items : NULL;
+  if (collection && fs_source_ids(c, fs_value_payload(items, "referenceValue")->u.str_val)) return true;
+  if ((documents || group) && fs_source_paths(c, items, n, group, false)) return true;
   if (documents && c->strict) {
     for (size_t i = 0; i < n; ++i) {
       femu_slice_t path = fs_value_payload(items + i, "referenceValue")->u.str_val;

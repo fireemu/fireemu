@@ -619,6 +619,7 @@ static bool fs_check_stages(fs_check_t *c, const femu_json_val_t *stages, unsign
     return fs_check_unsupported(c, "union nesting or plan size exceeds the local execution bound");
   for (size_t i = 1; i < count; ++i)
     if (fs_check_registry(c, &steps[i])) return true;
+  if (fs_check_source_input(c, &steps[0])) return true;
   fs_check_later_t later = {0};
   bool refused = false;
   c->negative = false;
