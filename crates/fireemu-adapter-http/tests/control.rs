@@ -5476,9 +5476,9 @@ async fn the_realtime_route_is_a_post_of_the_default_project_on_a_local_host_onl
     // Another project: refused at once.
     let other = exchange(addr, format!("POST /v1/projects/other-app/namespaces/firebase:streamFetchInvalidations HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}")).await;
     assert!(other.starts_with("HTTP/1.1 404 "), "{other}");
-    // Two Host headers: the host guard refuses, as for every other route.
+    // Two Host headers: the host guard refuses with 400 per RFC 9112 §3.2.
     let hosts = exchange(addr, format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nHost: evil.example\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}")).await;
-    assert!(hosts.starts_with("HTTP/1.1 403 "), "{hosts}");
+    assert!(hosts.starts_with("HTTP/1.1 400 "), "{hosts}");
     // A foreign origin: refused.
     let origin = exchange(addr, format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}")).await;
     assert!(origin.starts_with("HTTP/1.1 403 "), "{origin}");

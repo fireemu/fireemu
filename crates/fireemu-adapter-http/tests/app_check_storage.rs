@@ -2652,7 +2652,7 @@ async fn the_storage_listener_refuses_a_rebound_host_under_every_app_check_mode(
             )
             .await;
             assert!(
-                twice.starts_with("HTTP/1.1 403"),
+                twice.starts_with("HTTP/1.1 400"),
                 "{mode:?} {path}: {twice}"
             );
         }

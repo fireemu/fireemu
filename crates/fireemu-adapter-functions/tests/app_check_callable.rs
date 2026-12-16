@@ -1950,7 +1950,7 @@ async fn a_repeated_host_is_still_refused_before_any_function_runs() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let h = start(true).await;
     for (hosts, expected) in [
-        (format!("host: {}\r\nhost: evil.example\r\n", h.addr), 403),
+        (format!("host: {}\r\nhost: evil.example\r\n", h.addr), 400),
         (format!("host: {}\r\n", h.addr), 200),
     ] {
         let request = format!(
@@ -1962,7 +1962,7 @@ async fn a_repeated_host_is_still_refused_before_any_function_runs() {
         stream.read_to_end(&mut raw).await.unwrap();
         let response = fireemu_adapter_functions::http::parse_response(&raw, "GET").unwrap();
         assert_eq!(response.status, expected, "{hosts:?}");
-        if expected == 403 {
+        if expected == 400 {
             assert_ne!(response.body, b"forbidden origin");
             assert_ne!(response.body, [] as [u8; 0]);
         }
@@ -1985,7 +1985,7 @@ async fn a_refusal_before_the_body_is_read_still_reaches_a_client_that_sends_its
                 .unwrap_or_else(|error| {
                     panic!("round {round}, a {body_len}-byte body: the response was lost: {error}")
                 });
-            assert_eq!(response.status, 403, "round {round}, {body_len} bytes");
+            assert_eq!(response.status, 400, "round {round}, {body_len} bytes");
             assert!(
                 !response.body.is_empty(),
                 "the Host guard explains its refusal"
@@ -2012,7 +2012,7 @@ async fn a_refused_chunked_body_of_the_largest_accepted_size_still_gets_its_answ
                 .unwrap_or_else(|error| {
                     panic!("round {round}, chunks of {chunk_len}: the response was lost: {error}")
                 });
-            assert_eq!(response.status, 403, "round {round}, chunks of {chunk_len}");
+            assert_eq!(response.status, 400, "round {round}, chunks of {chunk_len}");
             assert!(
                 !response.body.is_empty(),
                 "the Host guard explains its refusal"
