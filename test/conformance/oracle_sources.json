@@ -155,7 +155,7 @@
   },
   "data": {
     "review_revision": "33fe3b84d",
-    "reference_sha256": "f992d984f7e124f09978b6fb454217456e7091d1e3f0bfcf9a1dbbaffc643e8d",
+    "reference_sha256": "348bc0babde26a9d7c91b04fe24de2fd04b1c10c3bfe1ab3efcfddbfc3642a17",
     "files": {
       "test/data/firestore/fs-rules-main.rules": {
         "sha256": "b4ee29537b69d7a97178fe15083771dd2f66cddede3cc81af7bbd396e318c9c2"

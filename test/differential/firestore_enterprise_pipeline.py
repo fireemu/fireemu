@@ -287,9 +287,12 @@ def case(binary, profile):
                     result[f"chain_{i}"] = body
                 result["sort_first"] = run([sort, remove])
                 assert result["sort_first"][0] == 200
+                for i, invalid in enumerate(([], [{"integerValue": "1"}])):
+                    result[f"refused_{i}"] = run([empty, {"name": "remove_fields", "args": invalid}])
+                # No stored value is 32 levels deep, so the path removes nothing. C does not read a path that long.
+                deep = {"name": "remove_fields", "args": [{"fieldReferenceValue": ".".join(["v"] * 32)}]}
+                assert run([empty, deep])[0] == (501 if binary == BINARIES[1] else 200)
                 if binary == BINARIES[1]:
-                    for invalid in ([], [{"integerValue": "1"}], [{"fieldReferenceValue": ".".join(["v"] * 32)}]):
-                        assert run([empty, {"name": "remove_fields", "args": invalid}])[0] == 501
                     for unsupported in ([remove, select], [select, remove]):
                         assert run(unsupported)[0] == 501
                 return result
