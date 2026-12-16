@@ -6,7 +6,9 @@ and at the end the single field `end`, without which the queue is refused as tru
 
 Each comparison gets its own TMPDIR, because a daemon publishes $TMPDIR/hub-<project>.json. The ones in EXCLUSIVE bind
 or expect a product's default port, so they run alone after the others. FEMU_PUBLIC_REST_JOBS sets the concurrency
-(default 6; 1 keeps the queue's order). The output of a comparison is printed whole when it ends, followed by
+(default 6; 1 keeps the queue's order). A closed connection holds its local port for 30 s on macOS, which has 16,384
+of them, so no comparison starts while the system has more than SOCKETS_HELD TCP control blocks (a closed loopback
+connection leaves two; netstat does not list them). The output of a comparison is printed whole when it ends, followed by
 `[public-rest] ok ID`. After a failure nothing more is started, and the exit status is 1.
 """
 
@@ -22,6 +24,13 @@ EXCLUSIVE = {
     "daemon_hub.py", "daemon_logging.py", "daemon_ui_port.py", "firebase_listener_ports.py",
     "functions_storage_endpoint.py", "listener_selection.py", "storage_config_port.py", "storage_declared_bucket.py",
 }
+SOCKETS_HELD = 8000
+
+
+def sockets_held():
+    if sys.platform != "darwin":
+        return 0
+    return int(subprocess.check_output(["sysctl", "-n", "net.inet.tcp.pcbcount"]))
 
 
 def read_queue(data):
@@ -46,6 +55,7 @@ def read_queue(data):
 class Pool:
     def __init__(self, scratch):
         self.scratch, self.active, self.times, self.failed = scratch, {}, [], []
+        self.most_held, self.waited = 0, 0.0
 
     def start(self, name, command):
         home = Path(tempfile.mkdtemp(prefix="t.", dir=self.scratch))
@@ -74,10 +84,21 @@ class Pool:
                 return
             time.sleep(0.02)
 
+    def wait_for_ports(self):
+        started = time.monotonic()
+        while True:
+            held = sockets_held()
+            self.most_held = max(self.most_held, held)
+            if held <= SOCKETS_HELD:
+                break
+            time.sleep(0.5)
+        self.waited += time.monotonic() - started
+
     def run(self, jobs, limit):
         for name, command in jobs:
             while len(self.active) >= limit:
                 self.reap()
+            self.wait_for_ports()
             if self.failed:
                 break
             self.start(name, command)
@@ -116,7 +137,7 @@ def main():
         pool.stop()
     slowest = ", ".join(f"{name} {seconds:.0f}s" for seconds, name in sorted(pool.times, reverse=True)[:8])
     print(f"public-rest: {len(pool.times)} comparisons, {limit} at a time, {time.monotonic() - started:.0f}s "
-          f"(slowest: {slowest}; logs: {scratch})")
+          f"(slowest: {slowest}; at most {pool.most_held} sockets held at a start, {pool.waited:.0f}s waiting for fewer; logs: {scratch})")
     if pool.failed:
         print("run-public-rest: failed: " + " ".join(pool.failed), file=sys.stderr)
         return 1
