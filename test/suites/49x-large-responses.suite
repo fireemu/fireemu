@@ -3,3 +3,4 @@
 test_large_responses_http1
 test_large_responses_http2
 test_large_responses_database
+test_large_responses_event_stream

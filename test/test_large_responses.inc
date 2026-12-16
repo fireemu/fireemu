@@ -5,7 +5,8 @@
 #define FEMU_TEST_SUITES_LARGE_RESPONSES(X) \
   X(test_large_responses_http1) \
   X(test_large_responses_http2) \
-  X(test_large_responses_database)
+  X(test_large_responses_database) \
+  X(test_large_responses_event_stream)
 
 enum { LR_DOCUMENTS = 20, LR_TEXT = 1000000, LR_TOTAL = LR_DOCUMENTS * LR_TEXT, LR_ROOM = 3 * (LR_TOTAL + 100000) };
 
@@ -59,7 +60,7 @@ static femu_conn_t *lr_conn(femu_server_t *srv) {
 typedef struct {
   bool large[3];
   unsigned count;
-  char reader[16], input[16];
+  char reader[16], input[16], tail[16];
 } lr_row_t;
 
 static void lr_read_some(femu_server_t *srv, int fd, lr_input_t *in, size_t most) {
@@ -80,7 +81,7 @@ static void lr_hold(femu_server_t *srv, const lr_row_t *row) {
   for (int turn = 0; turn < 50; ++turn) (void)femu_server_step(srv, 0);
   unsigned first = 0;
   while (!row->large[first]) ++first;
-  CHECK(c->active && c->large_output && c->wlen > LR_TOTAL && c->wlen < LR_TOTAL + 100000 && (c->rlen > 0U) == (first + 1U < row->count));
+  CHECK(c->active && c->large_output && c->wlen > LR_TOTAL && c->wlen < LR_TOTAL + 100000 && (c->rlen > 0U) == (first + 1U < row->count || !strcmp(row->tail, "partial")));
 }
 
 /* The requests of one row, all sent at once. */
@@ -92,6 +93,8 @@ static void lr_pipelined(femu_server_t *srv, uint16_t port, const char *large, c
   for (unsigned i = 0; i < row->count; ++i)
     n += (size_t)snprintf(request + n, sizeof(request) - n, "GET %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\n%s\r\n",
                           row->large[i] ? large : small, close_header && i + 1U == row->count ? "Connection: close\r\n" : "");
+  bool partial = !strcmp(row->tail, "partial");
+  if (partial) n += (size_t)snprintf(request + n, sizeof(request) - n, "GET %s HTTP/1.1\r\nHost: loc", small);
   int fd = m7_connect_loopback(port);
   m7_send_all(srv, fd, request, n);
   if (half_closed) CHECK(shutdown(fd, SHUT_WR) == 0);
@@ -119,7 +122,8 @@ static void lr_pipelined(femu_server_t *srv, uint16_t port, const char *large, c
     for (int turn = 0; turn < 20; ++turn) (void)femu_server_step(srv, 0);
     const femu_conn_t *c = lr_conn(srv);
     CHECK(c && !c->large_output && c->wcap < LR_TOTAL);
-    n = (size_t)snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\n\r\n", small);
+    n = partial ? (size_t)snprintf(request, sizeof(request), "alhost\r\nAuthorization: Bearer owner\r\n\r\n")
+                : (size_t)snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\n\r\n", small);
     m7_send_all(srv, fd, request, n);
     for (int turn = 0; turn < 5000 && !lr_answer(in, &at, &status, &letters); ++turn) lr_read(srv, fd, in);
     CHECK(at == in->len && status == small_status);
@@ -137,8 +141,8 @@ static void lr_rows(femu_server_t *srv, uint16_t port, const char *port_name, co
   unsigned ran = 0;
   CHECK(table && in.bytes && fgets(line, sizeof(line), table));
   while (fgets(line, sizeof(line), table)) {
-    lr_row_t row = {{false}, 0, "", ""};
-    CHECK(sscanf(line, "%15s %7s %7s %7s %15s %15s", name, answer[0], answer[1], answer[2], row.reader, row.input) == 6);
+    lr_row_t row = {{false}, 0, "", "", ""};
+    CHECK(sscanf(line, "%15s %7s %7s %7s %15s %15s %15s", name, answer[0], answer[1], answer[2], row.reader, row.input, row.tail) == 7);
     if (strcmp(name, port_name)) continue;
     for (unsigned i = 0; i < 3 && strcmp(answer[i], "none"); ++i, ++row.count) row.large[i] = !strcmp(answer[i], "large");
     lr_pipelined(srv, port, large, small, small_status, &row, &in);
@@ -297,5 +301,56 @@ static FEMU_TEST_NOINLINE void test_large_responses_database(void) {
   free(body);
   free(in.bytes);
   lr_rows(&srv, port, "database", "/big.json?ns=demo-test", "/none.json?ns=demo-test", 200U);
+  femu_server_destroy(&srv);
+}
+
+static size_t lr_letters(const lr_input_t *in) {
+  size_t letters = 0;
+  for (size_t i = 0; i < in->len; ++i) letters += in->bytes[i] == 'z';
+  return letters;
+}
+
+/* An event over the limit reaches an open event stream whole, and the events after it follow. */
+static FEMU_TEST_NOINLINE void test_large_responses_event_stream(void) {
+  enum { LR_PARTS = 18, LR_EVENT = (LR_TEXT + 16) * LR_PARTS + 2 };
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_EMULATOR, false, false);
+  uint16_t port = srv.bound_product_port[FEMU_PRODUCT_DATABASE];
+  lr_input_t in = {malloc(LR_ROOM), 0, false}, answer = {malloc(LR_ROOM), 0, false};
+  char *body = malloc(LR_EVENT), head[256];
+  CHECK(in.bytes && answer.bytes && body);
+  size_t n = 0;
+  for (unsigned i = 0; i < LR_PARTS; ++i) {
+    n += (size_t)snprintf(body + n, LR_EVENT - n, "%c\"p%02u\":\"", i ? ',' : '{', i);
+    memset(body + n, 'z', LR_TEXT);
+    n += LR_TEXT;
+    body[n++] = '"';
+  }
+  body[n++] = '}';
+  static const char watch[] = "GET /copy.json?ns=demo-test HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n";
+  int stream = m7_connect_loopback(port);
+  m7_send_all(&srv, stream, watch, sizeof(watch) - 1U);
+  for (int turn = 0; turn < 5000 && !memmem(in.bytes, in.len, "\"data\":null", 11U); ++turn) lr_read(&srv, stream, &in);
+  CHECK(memmem(in.bytes, in.len, "\"data\":null", 11U));
+  int writer = m7_connect_loopback(port);
+  m7_send_all(&srv, writer, head, (size_t)snprintf(head, sizeof(head),
+      "PUT /copy.json?ns=demo-test&print=silent HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n", n));
+  for (size_t sent = 0; sent < n; sent += LR_TEXT) m7_send_all(&srv, writer, body + sent, n - sent < LR_TEXT ? n - sent : LR_TEXT);
+  for (int turn = 0; turn < 200000 && !answer.len; ++turn) lr_read(&srv, writer, &answer);
+  CHECK(answer.len > 12U && !memcmp(answer.bytes, "HTTP/1.1 204", 12U));
+  static const char small[] = "PUT /copy/s.json?ns=demo-test&print=silent HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n7";
+  for (int turn = 0; turn < 5000 && lr_letters(&in) < (size_t)LR_PARTS * LR_TEXT && !in.ended; ++turn)
+    for (int step = 0; step < 200; ++step) lr_read(&srv, stream, &in);
+  CHECK(!in.ended && lr_letters(&in) == (size_t)LR_PARTS * LR_TEXT);
+  m7_send_all(&srv, writer, small, sizeof(small) - 1U);
+  size_t from = in.len;
+  for (int turn = 0; turn < 5000 && !memmem(in.bytes + from, in.len - from, "\"path\":\"/s\",\"data\":7}", 21U); ++turn) lr_read(&srv, stream, &in);
+  CHECK(memmem(in.bytes + from, in.len - from, "\"path\":\"/s\",\"data\":7}", 21U));
+  close(writer);
+  close(stream);
+  free(body);
+  free(answer.bytes);
+  free(in.bytes);
   femu_server_destroy(&srv);
 }

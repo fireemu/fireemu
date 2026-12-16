@@ -831,7 +831,8 @@ void femu_product_port_on_readable(femu_server_t *srv, femu_conn_t *c) {
   uint8_t tmp[16384];
   size_t max_buf = (pc->mode == FEMU_PRODUCT_CONN_WEBSOCKET ? ops_ws_max(ops) : ops_max_body(srv, ops)) +
                    FEMU_HTTP1_MAX_HEADER_BYTES + 1024U;
-  for (size_t chunks = 0U; chunks < 8U && c->active && !c->close_after_write && !c->peer_eof; chunks++) {
+  /* The end of input is not read while requests wait behind a large answer: it would end the connection first. */
+  for (size_t chunks = 0U; chunks < 8U && c->active && !c->close_after_write && !c->peer_eof && !(c->large_output && c->rlen > 0U); chunks++) {
     ssize_t r = read(c->fd, tmp, sizeof(tmp));
     if (r < 0) {
       if (errno == EINTR) continue;

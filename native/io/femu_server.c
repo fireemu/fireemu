@@ -559,7 +559,7 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
       c->wbuf = NULL;
       c->wcap = 0U;
     }
-    if (c->close_after_write || (c->peer_eof && !resume_pipeline && !(large && c->product && c->rlen) && !c->deferred_control && !c->paused_fn_proxy && !c->paused_await_idle)) {
+    if (c->close_after_write || (c->peer_eof && !resume_pipeline && !c->deferred_control && !c->paused_fn_proxy && !c->paused_await_idle)) {
       conn_close(srv, c);
       return;
     }
@@ -567,8 +567,9 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
       femu_product_port_on_output_drained(srv, c);
       if (!c->active) return;
       if (large) {
+        uint64_t generation = c->gen;
         femu_product_port_resume_input(srv, c);
-        if (!c->active) return;
+        if (!c->active || c->gen != generation) return;
         continue;
       }
     }
@@ -588,7 +589,8 @@ static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
   /* EOF ends input, but a file or transaction response can still block dispatch of buffered requests.
    * After each barrier, drain once before honoring EOF. An incomplete tail cannot create a new barrier. */
   for (;;) {
-    bool resume = (output_holds_input(c) || c->pending_rest_tx) && c->rlen && !c->paused_reentrant;
+    /* A product port reads its own requests once its output is out. */
+    bool resume = !c->product && (output_holds_input(c) || c->pending_rest_tx) && c->rlen && !c->paused_reentrant;
     flush_pending_output(srv, c, resume);
     if (!resume || !c->active || output_holds_input(c) || c->pending_rest_tx || c->close_after_write) return;
     uint64_t generation = c->gen;
@@ -2833,7 +2835,8 @@ static bool h2_frame_fits(const femu_server_t *srv, size_t capacity) {
 
 /* The stream owns the frame. Stream cleanup returns its transport budget. A finished answer over the budget is sent
  * all the same: it is already in memory, and refusing it would lose a large read. It is not counted, so it does not
- * make the server refuse the request bodies of other streams. */
+ * make the server refuse the request bodies of other streams. A client that opens streams and reads none makes the
+ * server hold each answer, as the reference does; only the stream and connection limits bound that. */
 static void h2_stream_adopt_answer(femu_server_t *srv, femu_h2_stream_t *st, uint8_t *frame, size_t len, size_t capacity) {
   st->resp_wire = frame;
   st->resp_wire_len = len;

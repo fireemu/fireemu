@@ -1,7 +1,14 @@
-Port	First	Second	Third	Reader	Input
-firestore	large	none	none	at_once	stays_open
-database	large	none	none	at_once	stays_open
-firestore	large	large	small	late	stays_open
-firestore	large	large	small	late	half_closed
-database	large	large	small	late	half_closed
-firestore	small	large	large	in_pieces	close_header
+Port	First	Second	Third	Reader	Input	Tail
+firestore	large	none	none	at_once	stays_open	none
+database	large	none	none	at_once	stays_open	none
+firestore	large	large	small	late	stays_open	none
+firestore	large	large	small	late	half_closed	none
+database	large	large	small	late	half_closed	none
+firestore	small	large	large	in_pieces	close_header	none
+database	large	small	small	late	half_closed	none
+database	large	small	large	late	half_closed	none
+firestore	large	none	none	late	stays_open	partial
+database	large	none	none	late	stays_open	partial
+database	large	small	none	late	stays_open	partial
+database	large	none	none	late	half_closed	partial
+firestore	large	none	none	late	half_closed	partial
