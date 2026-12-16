@@ -85,8 +85,6 @@ def case(binary, profile):
                     vector = transform.mapping(__type__=transform.string("__vector__"), value={"arrayValue": {"values": elements}})
                     for use, expr in (("literal", vector), ("length", transform.function("vector_length", vector)),
                                       ("dot", transform.function("dot_product", vector, vector))):
-                        if label == "infinite" and use != "literal":
-                            continue  # Strict has only the plain literal on record.
                         status, body = run([transform.stage("limit", {"integer_value": "1"}),
                                             transform.stage("select", {"map_value": {"fields": {"x": expr}}})])
                         # Strict says why a refusal is unrecorded in its own words.
@@ -324,9 +322,9 @@ def case(binary, profile):
                 assert result["sort_first"][0] == 200
                 for i, invalid in enumerate(([], [{"integerValue": "1"}])):
                     result[f"refused_{i}"] = run([empty, {"name": "remove_fields", "args": invalid}])
-                # No stored value is 32 levels deep, so the path removes nothing. C does not read a path that long.
+                # No stored value is 32 levels deep, so the path removes nothing.
                 deep = {"name": "remove_fields", "args": [{"fieldReferenceValue": ".".join(["v"] * 32)}]}
-                assert run([empty, deep])[0] == (501 if binary == BINARIES[1] else 200)
+                assert run([empty, deep])[0] == 200
                 if binary == BINARIES[1]:
                     for unsupported in ([remove, select], [select, remove]):
                         assert run(unsupported)[0] == 501

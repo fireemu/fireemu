@@ -2200,37 +2200,45 @@ static bool plain_json_to_fs_value(const femu_json_val_t *jv,
 
 /* --- FieldPath & DocumentMask Helpers --- */
 
-static size_t split_field_path(femu_slice_t fp, femu_slice_t out_segs[32]) {
-  size_t cnt = 0U;
-  size_t i = 0U;
-  while (i < fp.len && cnt < 32U) {
-    if (fp.ptr[i] == '`') {
-      i++;
-      size_t st = i;
-      while (i < fp.len && fp.ptr[i] != '`') i++;
-      out_segs[cnt++] = femu_slice_from_bytes(fp.ptr + st, i - st);
-      if (i < fp.len && fp.ptr[i] == '`') i++;
-      if (i < fp.len && fp.ptr[i] == '.') i++;
-    } else {
-      size_t st = i;
-      while (i < fp.len && fp.ptr[i] != '.') i++;
-      out_segs[cnt++] = femu_slice_from_bytes(fp.ptr + st, i - st);
-      if (i < fp.len && fp.ptr[i] == '.') i++;
-    }
+/* A valid segment costs at least one byte plus its separator. Pipeline aliases can be deeper than stored documents. */
+enum { FS_PIPELINE_PATH_PARTS = (FEMU_MAX_FIELD_PATH_BYTES + 1U) / 2U };
+
+static femu_slice_t fs_next_field_segment(femu_slice_t fp, size_t *position) {
+  size_t i = *position;
+  bool quoted = fp.ptr[i] == '`';
+  if (quoted) ++i;
+  size_t start = i;
+  while (i < fp.len && fp.ptr[i] != (quoted ? '`' : '.')) ++i;
+  femu_slice_t segment = femu_slice_from_bytes(fp.ptr + start, i - start);
+  if (quoted && i < fp.len) ++i;
+  if (i < fp.len && fp.ptr[i] == '.') ++i;
+  *position = i;
+  return segment;
+}
+
+static size_t fs_split_segments(femu_slice_t fp, femu_slice_t *segments, size_t capacity) {
+  size_t count = 0U, i = 0U;
+  while (i < fp.len && count < capacity) {
+    segments[count] = fs_next_field_segment(fp, &i);
+    ++count;
   }
-  return cnt;
+  return count;
+}
+
+static size_t split_field_path(femu_slice_t fp, femu_slice_t out_segs[32]) {
+  return fs_split_segments(fp, out_segs, 32U);
 }
 
 static const femu_value_t *lookup_field_path(const femu_value_t *fields_map, femu_slice_t fp) {
-  femu_slice_t segs[32];
-  size_t scnt = split_field_path(fp, segs);
-  if (scnt == 0U) return NULL;
+  if (!fp.len) return NULL;
   const femu_value_t *cur = fields_map;
-  for (size_t s = 0U; s < scnt; s++) {
+  size_t position = 0;
+  while (position < fp.len) {
+    femu_slice_t segment = fs_next_field_segment(fp, &position);
     if (cur == NULL || cur->kind != FEMU_VAL_MAP) return NULL;
     const femu_value_t *found = NULL;
     for (size_t i = 0U; i < cur->u.map_val.count; i++) {
-      if (femu_slice_eq(cur->u.map_val.entries[i].key, segs[s])) {
+      if (femu_slice_eq(cur->u.map_val.entries[i].key, segment)) {
         found = cur->u.map_val.entries[i].value;
         break;
       }
@@ -2571,7 +2579,8 @@ bool femu_fs_roundtrip_pb_value(femu_slice_t wire, femu_arena_t *arena, femu_sli
 }
 
 static bool encode_pb_value_mode(svc_buf_t *b, const femu_value_t *fv, uint32_t depth, bool canonical) {
-  if (depth > FEMU_MAX_NESTING_DEPTH + 2U) return false;
+  /* Only pipeline results use canonical encoding. A projected value may sit below a full alias path. */
+  if (depth > FEMU_MAX_NESTING_DEPTH + 2U + (canonical ? FS_PIPELINE_PATH_PARTS : 0U)) return false;
   switch (fv->kind) {
     case FEMU_VAL_NULL:
       /* `11: null_value = 0` (`0x58, 0x00`) */
@@ -5248,16 +5257,15 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
 }
 
 static int cmp_field_path_canonical(femu_slice_t a, femu_slice_t b) {
-  femu_slice_t sa[32], sb[32];
-  size_t na = split_field_path(a, sa);
-  size_t nb = split_field_path(b, sb);
-  size_t mn = na < nb ? na : nb;
-  for (size_t i = 0U; i < mn; i++) {
-    int c = femu_slice_cmp(sa[i], sb[i]);
+  size_t left = 0U, right = 0U;
+  while (left < a.len && right < b.len) {
+    femu_slice_t x = fs_next_field_segment(a, &left);
+    femu_slice_t y = fs_next_field_segment(b, &right);
+    int c = femu_slice_cmp(x, y);
     if (c != 0) return c;
   }
-  if (na < nb) return -1;
-  if (na > nb) return 1;
+  if (left < a.len) return 1;
+  if (right < b.len) return -1;
   return 0;
 }
 
@@ -6210,20 +6218,16 @@ static bool fs_segment_is_simple_ident(femu_slice_t seg) {
 }
 
 static void fs_append_normalized_field_path(femu_sbuf_t *sb, femu_slice_t fp) {
-  femu_slice_t segs[32];
-  size_t n = split_field_path(fp, segs);
-  if (n == 0U) {
-    (void)femu_sbuf_put(sb, fp.ptr, fp.len);
-    return;
-  }
-  for (size_t i = 0U; i < n; i++) {
-    if (i != 0U) (void)femu_sbuf_put_byte(sb, '.');
-    if (fs_segment_is_simple_ident(segs[i])) {
-      (void)femu_sbuf_put(sb, segs[i].ptr, segs[i].len);
+  size_t position = 0U;
+  while (position < fp.len) {
+    if (position) (void)femu_sbuf_put_byte(sb, '.');
+    femu_slice_t segment = fs_next_field_segment(fp, &position);
+    if (fs_segment_is_simple_ident(segment)) {
+      (void)femu_sbuf_put(sb, segment.ptr, segment.len);
     } else {
       (void)femu_sbuf_put_byte(sb, '`');
-      for (size_t j = 0U; j < segs[i].len; j++) {
-        uint8_t b = segs[i].ptr[j];
+      for (size_t j = 0U; j < segment.len; j++) {
+        uint8_t b = segment.ptr[j];
         if (b == '`' || b == '\\') (void)femu_sbuf_put_byte(sb, '\\');
         (void)femu_sbuf_put_byte(sb, b);
       }
@@ -6899,10 +6903,6 @@ static femu_svc_err_t prepare_aggregation_query_plan(femu_services_t *svc,
       if (aggs[i].field_path.len == 0U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
       if (femu_slice_eq(aggs[i].field_path, femu_slice_from_cstr("__name__"))) {
         return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Aggregations are not supported for the property: __key__");
-      }
-      femu_slice_t segs[32];
-      if (split_field_path(aggs[i].field_path, segs) == 0U) {
-        return FEMU_SVC_ERR_INVALID_ARGUMENT;
       }
       bool seen_rf = false;
       for (size_t r = 0U; r < req_field_cnt; r++) {
@@ -18629,6 +18629,22 @@ bool femu_services_grpc_classify_bidi(femu_slice_t grpc_path,
   return false;
 }
 
+/* The database decoder appends the documents root before checking the path. */
+static void grpc_database_refusal(femu_arena_t *arena, femu_slice_t resource, const char *fallback,
+                                  uint32_t *status, const char **message) {
+  femu_slice_t project, database, relative;
+  *status = FEMU_GRPC_INVALID_ARGUMENT;
+  *message = fallback;
+  if (!parse_parent_resource_name(resource, &project, &database, &relative) || relative.len ||
+      !femu_fs_document_name_quotable(resource.len) || memchr(resource.ptr, 0, resource.len)) return;
+  *message = fs_fmt(arena, "Document name \"%.*s/documents\" lacks \"/\" at index %zu.",
+                    (int)resource.len, (const char *)resource.ptr, resource.len + sizeof("/documents") - 1U);
+  if (!*message) {
+    *status = FEMU_GRPC_INTERNAL;
+    *message = "Out of memory";
+  }
+}
+
 /* --- gRPC ListCollectionIds, ListDocuments and BatchWrite: the REST operations of the same names
  * (reference `service.rs`), decoded from and encoded to protobuf --- */
 
@@ -18769,6 +18785,13 @@ static void grpc_list_collection_ids(femu_services_t *svc,
       !fs_parent_doc_is_valid(parent_rel)) {
     *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
     *out_grpc_msg = "Invalid parent";
+    if (parse_database_resource_name(parent, &proj, &db) && femu_fs_document_name_quotable(parent.len) && !memchr(parent.ptr, 0, parent.len)) {
+      *out_grpc_msg = fs_fmt(arena, "invalid parent: %.*s", (int)parent.len, (const char *)parent.ptr);
+      if (!*out_grpc_msg) {
+        *out_grpc_status = FEMU_GRPC_INTERNAL;
+        *out_grpc_msg = "Out of memory";
+      }
+    }
     return;
   }
   size_t page_size = 0U;
@@ -19072,8 +19095,7 @@ static void grpc_batch_write(femu_services_t *svc,
   }
   femu_slice_t proj, db;
   if (!parse_database_resource_name(database, &proj, &db) || !fs_database_id_is_valid(db)) {
-    *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-    *out_grpc_msg = "Invalid database name";
+    grpc_database_refusal(arena, database, "Invalid database name", out_grpc_status, out_grpc_msg);
     return;
   }
   fs_write_op_t *ops = NULL;
@@ -19529,6 +19551,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         svc, doc_name, &fields, &auth, admin_bypass, now, arena, &created);
     if (err != FEMU_SVC_OK) {
       *out_grpc_status = svc_err_to_grpc_code(svc, err, out_grpc_msg);
+      if (err == FEMU_SVC_ERR_INVALID_ARGUMENT && !col_id.len) *out_grpc_msg = "identifier is empty";
       return true;
     }
     femu_slice_t pb_doc;
@@ -19696,6 +19719,14 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         arena);
     if (err != FEMU_SVC_OK) {
       *out_grpc_status = svc_err_to_grpc_code(svc, err, out_grpc_msg);
+      if (err == FEMU_SVC_ERR_INVALID_ARGUMENT && doc_name.len && !memchr(doc_name.ptr, 0, doc_name.len)) {
+        const char *detail = fs_doc_name_refusal(arena, doc_name, true);
+        if (detail) *out_grpc_msg = detail;
+        if (arena->allocation_failed) {
+          *out_grpc_status = FEMU_GRPC_INTERNAL;
+          *out_grpc_msg = "Out of memory";
+        }
+      }
       return true;
     }
     svc_buf_t wire;
@@ -19757,8 +19788,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     }
     femu_slice_t proj, db;
     if (!parse_database_resource_name(db_res, &proj, &db)) {
-      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = "Invalid database name";
+      grpc_database_refusal(arena, db_res, "Invalid database name", out_grpc_status, out_grpc_msg);
       return true;
     }
     uint8_t tok32[FEMU_TX_TOKEN_BYTES];
@@ -19823,8 +19853,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     }
     femu_slice_t proj, db;
     if (!parse_database_resource_name(db_res, &proj, &db) || tx_tok.len == 0U) {
-      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = "Invalid RollbackRequest";
+      grpc_database_refusal(arena, db_res, "Invalid RollbackRequest", out_grpc_status, out_grpc_msg);
       return true;
     }
     femu_svc_err_t re = tx_rollback(svc, proj, db, tx_tok, now);
@@ -19892,8 +19921,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
 
     femu_slice_t proj, db;
     if (!parse_database_resource_name(db_res, &proj, &db)) {
-      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = "Invalid database name";
+      grpc_database_refusal(arena, db_res, "Invalid database name", out_grpc_status, out_grpc_msg);
       return true;
     }
 
@@ -20065,8 +20093,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
 
     femu_slice_t proj, db;
     if (!parse_database_resource_name(db_res, &proj, &db)) {
-      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = "Invalid database name";
+      grpc_database_refusal(arena, db_res, "Invalid database name", out_grpc_status, out_grpc_msg);
       return true;
     }
 
@@ -20959,8 +20986,7 @@ static bool write_stream_step(bool web, femu_services_t *svc,
       return true;
     }
     if (wcnt > 0U || !parse_database_resource_name(db_res, &proj, &db)) {
-      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = "Write handshake requires database and empty writes";
+      grpc_database_refusal(arena, db_res, "Write handshake requires database and empty writes", out_grpc_status, out_grpc_msg);
       return true;
     }
     if (!grpc_stream_parent_ids(proj, db, arena, out_grpc_status, out_grpc_msg)) return true;
@@ -21894,8 +21920,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
   femu_slice_t proj, db;
   if (!ls->bound_db) {
     if (!parse_database_resource_name(db_res, &proj, &db)) {
-      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = "Listen requires database on first request";
+      grpc_database_refusal(arena, db_res, "Listen requires database on first request", out_grpc_status, out_grpc_msg);
       return true;
     }
     if (!grpc_stream_parent_ids(proj, db, arena, out_grpc_status, out_grpc_msg)) return true;

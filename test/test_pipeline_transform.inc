@@ -17,7 +17,25 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   const char *doc = "{\"fields\":{\"v\":{\"integerValue\":\"2\"},\"nested\":{\"mapValue\":{\"fields\":{\"x\":{\"booleanValue\":true}}}},\"a\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"4\"},{\"integerValue\":\"5\"}]}},\"vec\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1}]}}}}}}}";
   CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", doc, &body) == 200U);
   CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/b", "", "owner", doc, &body) == 200U);
+  for (unsigned snake = 0; snake < 2; ++snake) {
+    char request[768];
+    const char *values[] = {
+      snake ? "{\"timestamp_value\":\"2026-01-01T00:00:00\"}" : "{\"timestampValue\":\"2026-01-01T00:00:00\"}",
+      snake ? "{\"array_value\":{\"values\":\"q\"}}" : "{\"arrayValue\":{\"values\":\"q\"}}"
+    };
+    for (size_t i = 0; i < 2; ++i) {
+      snprintf(request, sizeof(request), "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/pipe/z\",\"fields\":{\"a\":{\"integerValue\":\"1\"},\"b\":%s}}}]}", values[i]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchWrite", "", "owner", request, &body) == 400U);
+      CHECK(fsc_has(body, i ? "value.array_value.values" : "value.timestamp_value"));
+    }
+    snprintf(request, sizeof(request), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"pipe\"}],\"findNearest\":{\"vectorField\":{\"fieldPath\":\"v\"},\"queryVector\":{\"%s\":{\"fields\":{\"__type__\":{\"%s\":\"__vector__\"},\"value\":{\"%s\":{\"values\":[{\"%s\":\"NaN\"}]}}}}},\"distanceMeasure\":\"EUCLIDEAN\",\"limit\":1}}}",
+             snake ? "map_value" : "mapValue", snake ? "string_value" : "stringValue",
+             snake ? "array_value" : "arrayValue", snake ? "double_value" : "doubleValue");
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner", request, &body) == 400U);
+    CHECK(fsc_has(body, "finite dimensions"));
+  }
   static const struct { const char *stage, *expected, *absent; } cases[] = {
+    {"{\"name\":\"remove_fields\",\"args\":[{\"fieldReferenceValue\":\"v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v.v\"}]}", "\"v\":", "error"},
     {"{\"name\":\"where\",\"args\":[{\"functionValue\":{\"name\":\"greater_than\",\"args\":[{\"fieldReferenceValue\":\"v\"},{\"integerValue\":\"2\"}]}}]}", "executionTime", "results"},
     {"{\"name\":\"add_fields\",\"args\":[{\"mapValue\":{\"fields\":{\"y\":{\"functionValue\":{\"name\":\"add\",\"args\":[{\"fieldReferenceValue\":\"v\"},{\"integerValue\":\"1\"}]}}}}}]},{\"name\":\"remove_fields\",\"args\":[{\"fieldReferenceValue\":\"nested\"}]}", "\"y\":{\"integerValue\":\"3\"}", "\"nested\""},
     {"{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{\"fields\":{\"n\":{\"functionValue\":{\"name\":\"sum\",\"args\":[{\"fieldReferenceValue\":\"v\"}]}}}}},{\"mapValue\":{}}]}", "\"n\":{\"integerValue\":\"4\"}", "createTime"},
@@ -34,10 +52,106 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     CHECK(snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},%s]}}}", cases[i].stage) > 0);
     unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
     if (!fsc_has(body, cases[i].expected)) fprintf(stderr, "Stage %zu returned %.*s\n", i, (int)body.len, body.ptr);
-    CHECK(code == (i == 9 ? 400U : 200U));
+    CHECK(code == (i == 10 ? 400U : 200U));
     CHECK(fsc_has(body, cases[i].expected) && !fsc_has(body, cases[i].absent));
   }
   static const struct { const char *stage, *text; unsigned strict, emulator; const char *alternate; } refusals[] = {
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{}}}]},{\"name\":\"limit\",\"args\":[{\"stringValue\":\"x\"}]}", "Expected limit to be INTEGER_VALUE, but was STRING_VALUE.", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{}}}]},{\"name\":\"limit\",\"args\":[{\"string_value\":\"x\"}]}", "Expected limit to be INTEGER_VALUE, but was STRING_VALUE.", 400, 400, NULL},
+    {"{\"name\":\"distinct\",\"args\":[{\"mapValue\":{\"fields\":{\"k\":{\"fieldReferenceValue\":\"v\"}}}}]},{\"name\":\"limit\",\"args\":[{\"stringValue\":\"x\"}]}", "Expected limit to be INTEGER_VALUE, but was STRING_VALUE.", 400, 400, NULL},
+    {"{\"name\":\"distinct\",\"args\":[{\"map_value\":{\"fields\":{\"k\":{\"field_reference_value\":\"v\"}}}}]},{\"name\":\"limit\",\"args\":[{\"string_value\":\"x\"}]}", "Expected limit to be INTEGER_VALUE, but was STRING_VALUE.", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"document_id\",\"args\":[{\"doubleValue\":1}]}}}}}]},{\"name\":\"limit\",\"args\":[{\"stringValue\":\"x\"}]}", "Expected limit to be INTEGER_VALUE, but was STRING_VALUE.", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"function_value\":{\"name\":\"document_id\",\"args\":[{\"double_value\":1}]}}}}}]},{\"name\":\"limit\",\"args\":[{\"string_value\":\"x\"}]}", "Expected limit to be INTEGER_VALUE, but was STRING_VALUE.", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"document_id\",\"args\":[{\"functionValue\":{\"name\":\"parent\",\"args\":[{\"functionValue\":{\"name\":\"parent\",\"args\":[{\"fieldReferenceValue\":\"__name__\"}]}}]}}]}}}}}]},{\"name\":\"limit\",\"args\":[{\"stringValue\":\"x\"}]}", "Expected limit to be INTEGER_VALUE, but was STRING_VALUE.", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"function_value\":{\"name\":\"document_id\",\"args\":[{\"function_value\":{\"name\":\"parent\",\"args\":[{\"function_value\":{\"name\":\"parent\",\"args\":[{\"field_reference_value\":\"__name__\"}]}}]}}]}}}}}]},{\"name\":\"limit\",\"args\":[{\"string_value\":\"x\"}]}", "Expected limit to be INTEGER_VALUE, but was STRING_VALUE.", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"integerValue\":\"1\"}}}}]}", "integerValue", 200, 200, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"integer_value\":\"1\"}}}}]}", "integerValue", 200, 200, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{}}}}]}", "exactly one", 501, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{}}}}]}", "exactly one", 501, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"fieldReferenceValue\":5}}}}]}", "field_reference_value", 501, 400, "Payload isn't valid"},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"field_reference_value\":5}}}}]}", "field_reference_value", 501, 400, "Payload isn't valid"},
+    {"{\"name\":\"sort\",\"args\":[{\"functionValue\":{\"name\":\"ascending\",\"args\":[{\"integerValue\":\"1\"}]}}]}", "ordering[0]", 501, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"function_value\":{\"name\":\"ascending\",\"args\":[{\"integer_value\":\"1\"}]}}]}", "ordering[0]", 501, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"functionValue\":{\"name\":\"ascending\",\"args\":[{\"fieldReferenceValue\":\"v\"}]}}]},{\"name\":\"limit\",\"args\":[{\"stringValue\":\"x\"}]}", "ordering[0]", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"function_value\":{\"name\":\"ascending\",\"args\":[{\"field_reference_value\":\"v\"}]}}]},{\"name\":\"limit\",\"args\":[{\"string_value\":\"x\"}]}", "ordering[0]", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"functionValue\":{\"name\":\"ascending\",\"args\":[{\"integerValue\":\"1\"}]}}]},{\"name\":\"limit\",\"args\":[{\"stringValue\":\"x\"}]}", "ordering[0]", 501, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"function_value\":{\"name\":\"ascending\",\"args\":[{\"integer_value\":\"1\"}]}}]},{\"name\":\"limit\",\"args\":[{\"string_value\":\"x\"}]}", "ordering[0]", 501, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"functionValue\":{\"name\":\"ascending\",\"args\":[{\"fieldReferenceValue\":\"__name__\"}]}}]},{\"name\":\"limit\",\"args\":[{\"stringValue\":\"x\"}]}", "ordering[0]", 501, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"function_value\":{\"name\":\"ascending\",\"args\":[{\"field_reference_value\":\"__name__\"}]}}]},{\"name\":\"limit\",\"args\":[{\"string_value\":\"x\"}]}", "ordering[0]", 501, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":\"Infinity\"}]}}}}}}}}]}", "Infinity", 200, 200, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[{\"double_value\":\"Infinity\"}]}}}}}}}}]}", "Infinity", 200, 200, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1},{\"doubleValue\":\"Infinity\"}]}}}}}}}}]}", "a literal of this shape", 501, 200, "executionTime"},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[{\"double_value\":1},{\"double_value\":\"Infinity\"}]}}}}}}}}]}", "a literal of this shape", 501, 200, "executionTime"},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":\"-Infinity\"}]}}}}}}}}]}", "-Infinity", 200, 200, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[{\"double_value\":\"-Infinity\"}]}}}}}}}}]}", "-Infinity", 200, 200, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1},{\"doubleValue\":\"-Infinity\"}]}}}}}}}}]}", "a literal of this shape", 501, 200, "executionTime"},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[{\"double_value\":1},{\"double_value\":\"-Infinity\"}]}}}}}}}}]}", "a literal of this shape", 501, 200, "executionTime"},
+    {"{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{\"fields\":{\"c\":{\"functionValue\":{\"name\":\"count\",\"args\":[{\"fieldReferenceValue\":\"v\"}]}}}}}]}", "received 1", 501, 400, NULL},
+    {"{\"name\":\"aggregate\",\"args\":[{\"map_value\":{\"fields\":{\"c\":{\"function_value\":{\"name\":\"count\",\"args\":[{\"field_reference_value\":\"v\"}]}}}}}]}", "received 1", 501, 400, NULL},
+    {"{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{\"fields\":{\"c\":{\"functionValue\":{\"name\":\"count\",\"args\":[{\"fieldReferenceValue\":\"v\"}]}}}}}],\"options\":null}", "received 1", 501, 400, NULL},
+    {"{\"name\":\"aggregate\",\"args\":[{\"map_value\":{\"fields\":{\"c\":{\"function_value\":{\"name\":\"count\",\"args\":[{\"field_reference_value\":\"v\"}]}}}}}],\"options\":null}", "received 1", 501, 400, NULL},
+    {"{\"name\":\"limit\",\"args\":[{\"integerValue\":\"1\"}]},{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{\"fields\":{\"c\":{\"functionValue\":{\"name\":\"count\",\"args\":[{\"fieldReferenceValue\":\"v\"}]}}}}}]}", "received 1", 400, 400, NULL},
+    {"{\"name\":\"limit\",\"args\":[{\"integer_value\":\"1\"}]},{\"name\":\"aggregate\",\"args\":[{\"map_value\":{\"fields\":{\"c\":{\"function_value\":{\"name\":\"count\",\"args\":[{\"field_reference_value\":\"v\"}]}}}}}]}", "received 1", 400, 400, NULL},
+    {"{\"name\":\"limit\",\"args\":[{\"integerValue\":\"1\"}]},{\"name\":\"aggregate\",\"args\":[{\"mapValue\":{\"fields\":{\"c\":{\"functionValue\":{\"name\":\"count\",\"args\":[{\"fieldReferenceValue\":\"v\"}]}}}}}],\"options\":null}", "received 1", 501, 400, NULL},
+    {"{\"name\":\"limit\",\"args\":[{\"integer_value\":\"1\"}]},{\"name\":\"aggregate\",\"args\":[{\"map_value\":{\"fields\":{\"c\":{\"function_value\":{\"name\":\"count\",\"args\":[{\"field_reference_value\":\"v\"}]}}}}}],\"options\":null}", "received 1", 501, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"fieldReferenceValue\":\"v\"}}}}}}}]}", "FIELD_REFERENCE_VALUE", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"field_reference_value\":\"v\"}}}}}}}]}", "FIELD_REFERENCE_VALUE", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"nullValue\":null}}}}}}}]}", "founds NULL", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"null_value\":null}}}}}}}]}", "founds NULL", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"referenceValue\":\"projects/p1/databases/(default)/documents/pipe/a\"}}}}}}}]}", "ENTITY_REF", 501, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"reference_value\":\"projects/p1/databases/(default)/documents/pipe/a\"}}}}}}}]}", "ENTITY_REF", 501, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"}]}}}}}}}}]}", "only contain", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[{\"integer_value\":\"1\"}]}}}}}}}}]}", "only contain", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"x\"}]}}}}}}}}]}", "only contain", 501, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[{\"string_value\":\"x\"}]}}}}}}}}]}", "only contain", 501, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":-0.0}]}}}}}}}}]}", "a literal of this shape is not observed locally", 501, 200, "executionTime"},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[{\"double_value\":-0.0}]}}}}}}}}]}", "a literal of this shape is not observed locally", 501, 200, "executionTime"},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"vector_length\",\"args\":[{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":\"Infinity\"}]}}}}}]}}}}}]}", "a literal of this shape is not observed locally", 501, 200, "executionTime"},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"function_value\":{\"name\":\"vector_length\",\"args\":[{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[{\"double_value\":\"Infinity\"}]}}}}}]}}}}}]}", "a literal of this shape is not observed locally", 501, 200, "executionTime"},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":\"Infinity\"}]}}}}}]}}}}}]}", "a literal of this shape is not observed locally", 501, 200, "executionTime"},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"array_value\":{\"values\":[{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[{\"double_value\":\"Infinity\"}]}}}}}]}}}}}]}", "a literal of this shape is not observed locally", 501, 200, "executionTime"},
+    {"{\"name\":\"select\",\"args\":[{\"integerValue\":\"1\"}]}", "map of aliases to expressions", 501, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"integer_value\":\"1\"}]}", "map of aliases to expressions", 501, 400, NULL},
+    {"{\"name\":\"limit\",\"args\":[{\"stringValue\":\"x\"}]}", "but was STRING_VALUE", 400, 400, NULL},
+    {"{\"name\":\"limit\",\"args\":[{\"string_value\":\"x\"}]}", "but was STRING_VALUE", 400, 400, NULL},
+    {"{\"name\":\"distinct\",\"args\":[{\"mapValue\":{\"fields\":{\"a\":{\"fieldReferenceValue\":\"v\"}}}},{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[]}}}}}}}}]}", "received 2", 501, 400, NULL},
+    {"{\"name\":\"distinct\",\"args\":[{\"map_value\":{\"fields\":{\"a\":{\"field_reference_value\":\"v\"}}}},{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[]}}}}}}}}]}", "received 2", 501, 400, NULL},
+    {"{\"name\":\"limit\",\"args\":[{\"doubleValue\":1}]}", "but was DOUBLE_VALUE", 400, 400, NULL},
+    {"{\"name\":\"limit\",\"args\":[{\"double_value\":1}]}", "but was DOUBLE_VALUE", 400, 400, NULL},
+    {"{\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"fieldReferenceValue\":\"v\"}}}}]}", "Unsupported stage:", 501, 400, NULL},
+    {"{\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"field_reference_value\":\"v\"}}}}]}", "Unsupported stage:", 501, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"mapValue\":{}}]}", "requires at least one field", 400, 400, NULL},
+    {"{\"name\":\"select\",\"args\":[{\"map_value\":{}}]}", "requires at least one field", 400, 400, NULL},
+    {"{\"name\":\"add_fields\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1},{\"fieldReferenceValue\":\"v\"}]}}}}}}}}]}", "a literal holding an expression", 501, 400, "FIELD_REFERENCE_VALUE"},
+    {"{\"name\":\"add_fields\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[{\"double_value\":1},{\"field_reference_value\":\"v\"}]}}}}}}}}]}", "a literal holding an expression", 501, 400, "FIELD_REFERENCE_VALUE"},
+    {"{\"name\":\"where\",\"args\":[{\"functionValue\":{\"name\":\"equal\",\"args\":[{\"doubleValue\":1},{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[]}}}}}]}}]}", "a malformed vector", 501, 400, "zero length"},
+    {"{\"name\":\"where\",\"args\":[{\"function_value\":{\"name\":\"equal\",\"args\":[{\"double_value\":1},{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"array_value\":{\"values\":[]}}}}}]}}]}", "a malformed vector", 501, 400, "zero length"},
+    {"{\"name\":\"add_fields\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{\"__foo__\":{\"stringValue\":\"x\"}}}}}}}]}", "production has not refused", 501, 400, "is reserved"},
+    {"{\"name\":\"add_fields\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"map_value\":{\"fields\":{\"__foo__\":{\"string_value\":\"x\"}}}}}}}]}", "production has not refused", 501, 400, "is reserved"},
+    {"{\"name\":\"add_fields\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"array\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"x\"}}}}]}]}}]}}}}}]}", "unsupported nested pipeline", 501, 501, NULL},
+    {"{\"name\":\"add_fields\",\"args\":[{\"map_value\":{\"fields\":{\"x\":{\"function_value\":{\"name\":\"array\",\"args\":[{\"pipeline_value\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"reference_value\":\"/pipe\"}]},{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"__type__\":{\"string_value\":\"x\"}}}}]}]}}]}}}}}]}", "unsupported nested pipeline", 501, 501, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"integerValue\":\"1\"}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"integer_value\":\"1\"}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"mapValue\":\"x\"}]}", "map_value", 501, 400, "Payload isn't valid"},
+    {"{\"name\":\"sort\",\"args\":[{\"map_value\":\"x\"}]}", "map_value", 501, 400, "Payload isn't valid"},
+    {"{\"name\":\"sort\",\"args\":[{\"mapValue\":{}}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"map_value\":{}}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"mapValue\":{\"fields\":[]}}]}", "map_value.fields", 501, 400, "Payload isn't valid"},
+    {"{\"name\":\"sort\",\"args\":[{\"map_value\":{\"fields\":[]}}]}", "map_value.fields", 501, 400, "Payload isn't valid"},
+    {"{\"name\":\"sort\",\"args\":[{\"mapValue\":{\"fields\":{\"direction\":{\"stringValue\":\"x\"}}}}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"map_value\":{\"fields\":{\"direction\":{\"string_value\":\"x\"}}}}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"mapValue\":{\"fields\":{\"direction\":{\"integerValue\":\"1\"},\"expression\":{\"fieldReferenceValue\":\"v\"}}}}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"map_value\":{\"fields\":{\"direction\":{\"integer_value\":\"1\"},\"expression\":{\"field_reference_value\":\"v\"}}}}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"mapValue\":{\"fields\":{\"direction\":{\"stringValue\":\"x\"},\"expression\":{\"integerValue\":\"1\"}}}}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"map_value\":{\"fields\":{\"direction\":{\"string_value\":\"x\"},\"expression\":{\"integer_value\":\"1\"}}}}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"mapValue\":{\"fields\":{\"direction\":{\"stringValue\":\"x\"},\"expression\":{\"fieldReferenceValue\":\"a..b\"}}}}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"map_value\":{\"fields\":{\"direction\":{\"string_value\":\"x\"},\"expression\":{\"field_reference_value\":\"a..b\"}}}}]}", "Invalid argument", 400, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"functionValue\":{\"name\":\"ascending\",\"args\":[{\"fieldReferenceValue\":\"v\"}]}}]},{\"name\":\"limit\",\"args\":[{\"integerValue\":\"1\"}]}", "ordering[0]", 501, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"function_value\":{\"name\":\"ascending\",\"args\":[{\"field_reference_value\":\"v\"}]}}]},{\"name\":\"limit\",\"args\":[{\"integer_value\":\"1\"}]}", "ordering[0]", 501, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"functionValue\":{\"name\":\"ascending\",\"args\":[{\"fieldReferenceValue\":\"v\"}]}}]},{\"name\":\"offset\",\"args\":[{\"stringValue\":\"x\"}]}", "ordering[0]", 501, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"function_value\":{\"name\":\"ascending\",\"args\":[{\"field_reference_value\":\"v\"}]}}]},{\"name\":\"offset\",\"args\":[{\"string_value\":\"x\"}]}", "ordering[0]", 501, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"functionValue\":{\"name\":\"ascending\",\"args\":[{\"fieldReferenceValue\":\"v\"}]}}]},{\"name\":\"limit\",\"args\":[{\"stringValue\":\"x\"},{\"stringValue\":\"x\"}]}", "ordering[0]", 501, 400, NULL},
+    {"{\"name\":\"sort\",\"args\":[{\"function_value\":{\"name\":\"ascending\",\"args\":[{\"field_reference_value\":\"v\"}]}}]},{\"name\":\"limit\",\"args\":[{\"string_value\":\"x\"},{\"string_value\":\"x\"}]}", "ordering[0]", 501, 400, NULL},
     {"{\"name\":\"sample\",\"args\":[{\"integerValue\":\"1\"},{\"stringValue\":\"documents\"},{\"stringValue\":\"extra\"}]}", "Stage 'sample(size: int64 | double, mode: SampleMode)' takes [2..2] argument(s), received 3.", 400, 400, NULL},
     {"{\"name\":\"sample\",\"args\":[{\"stringValue\":\"x\"}]}", "Stage 'sample(size: int64 | double, mode: SampleMode)' takes [2..2] argument(s), received 1.", 501, 400, NULL},
     {"{\"name\":\"distinct\",\"args\":[{\"stringValue\":\"x\"}]}", "Expected fields to be MAP_VALUE, but was STRING_VALUE.", 501, 400, NULL},
@@ -101,8 +215,10 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
       char request[1024];
       snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},%s]}}}", refusals[i].stage);
       unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
+      if (code != (strict ? refusals[i].strict : refusals[i].emulator)) fprintf(stderr, "%s returned %u %.*s\n", request, code, (int)body.len, body.ptr);
       CHECK(code == (strict ? refusals[i].strict : refusals[i].emulator));
       const char *expected = !strict && refusals[i].alternate ? refusals[i].alternate : refusals[i].text;
+      if (!fsc_has(body, expected)) fprintf(stderr, "Expected %s for %s, got %.*s\n", expected, request, (int)body.len, body.ptr);
       CHECK(fsc_has(body, expected));
       if (strstr(expected, "takes 3 argument")) CHECK(fsc_has(body, "this text is not observed locally"));
     }
@@ -202,7 +318,8 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
       unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
       if (code != want) fprintf(stderr, "%s row %zu: %u, %.*s\n", measures[m], i, code, (int)body.len, body.ptr);
       CHECK(code == want && fsc_has(body, "\"gap\"") == hit);
-      CHECK(want == 200U || fsc_has(body, row == 4U ? "find_nearest: non-vector field;" : "find_nearest: non-finite or zero vector distance;"));
+      if (row == 1U && svc.profile.kind == FEMU_PROFILE_STRICT) CHECK(fsc_has(body, "a literal of this shape is not observed locally"));
+      else CHECK(want == 200U || fsc_has(body, row == 4U ? "find_nearest: non-vector field;" : "find_nearest: non-finite or zero vector distance;"));
     }
   }
   svc.profile.kind = FEMU_PROFILE_EMULATOR;
@@ -529,7 +646,7 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
       step = "{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]}]}}]}";
       expected += 2;
     } else {
-      for (size_t k = 0; k < 9; ++k) {
+      for (size_t k = 0; k < sizeof(cases)/sizeof(*cases); ++k) {
         char prefix[64];
         CHECK(snprintf(prefix, sizeof(prefix), "{\"name\":\"%s\"", op) > 0);
         if (!strncmp(cases[k].stage, prefix, strlen(prefix))) step = cases[k].stage;
@@ -577,6 +694,71 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     CHECK(!mutated && status == 0 && framed && fsc_has(femu_slice_from_bytes(framed, size), "/pipe/a") == (threshold == 1));
     free(framed);
   }
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
+static FEMU_TEST_NOINLINE void test_fs_pipeline_argument_shapes(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  svc.profile.firestore_enterprise = true;
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t body;
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner",
+                "{\"fields\":{\"v\":{\"integerValue\":\"42\"}}}", &body) == 200U);
+  const char *format = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},%s]}}}";
+  char line[128], request[4096], stage[3072];
+  FILE *matrix = fopen("verification/pict/pipeline-refusal.tsv", "r");
+  CHECK(matrix && fgets(line, sizeof(line), matrix));
+  size_t tested = 0;
+  while (fgets(line, sizeof(line), matrix)) {
+    char op[16], spelling[16], profile[16];
+    CHECK(sscanf(line, "%15s %15s %15s", op, spelling, profile) == 3);
+    bool strict = !strcmp(profile, "strict"), snake = !strcmp(spelling, "snake");
+    bool limit = !strcmp(op, "limit"), select = !strcmp(op, "select");
+    CHECK(limit || select || !strcmp(op, "distinct"));
+    svc.profile.kind = strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+    const char *type = limit ? (snake ? "double_value" : "doubleValue") : (snake ? "integer_value" : "integerValue");
+    CHECK(snprintf(stage, sizeof(stage), "{\"name\":\"%s\",\"args\":[{\"%s\":1}]}", op, type) > 0);
+    CHECK(snprintf(request, sizeof(request), format, stage) > 0);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (strict && select ? 501U : 400U));
+    CHECK(fsc_has(body, limit ? "but was DOUBLE_VALUE." : select ? "got an integer" : "Expected fields to be MAP_VALUE"));
+    ++tested;
+  }
+  CHECK(!ferror(matrix) && tested && fclose(matrix) == 0);
+  for (unsigned depth = 31; depth <= 33; ++depth) {
+    char path[80];
+    for (unsigned i = 0; i < depth; ++i) {
+      path[2*i] = 'v';
+      path[2*i+1] = i+1 == depth ? '\0' : '.';
+    }
+    for (int add = 0; add < 2; ++add) {
+      CHECK(snprintf(stage, sizeof(stage), "{\"name\":\"%s\",\"args\":[{\"mapValue\":{\"fields\":{\"%s.a\":{\"fieldReferenceValue\":\"v\"},\"%s.b\":{\"fieldReferenceValue\":\"v\"}}}}]}", add ? "add_fields" : "select", path, path) > 0);
+      CHECK(snprintf(request, sizeof(request), format, stage) > 0);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
+      CHECK(fsc_has(body, "\"a\":{\"integerValue\":\"42\"}") && fsc_has(body, "\"b\":{\"integerValue\":\"42\"}"));
+      if (add) {
+        size_t used = strlen(stage);
+        CHECK(snprintf(stage + used, sizeof(stage) - used, ",{\"name\":\"remove_fields\",\"args\":[{\"field_reference_value\":\"%s.a\"}]},{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"gone\":{\"fieldReferenceValue\":\"%s.a\"},\"kept\":{\"fieldReferenceValue\":\"%s.b\"}}}}]}", path, path, path) > 0);
+        CHECK(snprintf(request, sizeof(request), format, stage) > 0);
+        CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
+        CHECK(!fsc_has(body, "\"gone\"") && fsc_has(body, "\"kept\":{\"integerValue\":\"42\"}"));
+      }
+    }
+  }
+  /* A single-byte segment and a dot use the entire path budget at 750 segments. */
+  char longest[1501];
+  for (size_t i = 0; i < 1500; ++i) longest[i] = i % 2 && i < 1499 ? '.' : 'v';
+  longest[1500] = '\0';
+  CHECK(snprintf(stage, sizeof(stage), "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"%s\":{\"fieldReferenceValue\":\"v\"}}}}]}", longest) > 0);
+  CHECK(snprintf(request, sizeof(request), format, stage) > 0);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 200U);
+  CHECK(fsc_has(body, "\"vv\":{\"integerValue\":\"42\"}"));
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);
