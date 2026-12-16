@@ -1530,6 +1530,16 @@ def edge_values():
         ("map in array", array(fields(a=array(typed("bytes", "+-"))))), ("vector", vector(double(1.0), double(2.5))),
         ("vector of integers", vector(typed("integer", "1"))), ("vector of NaN", vector(double("NaN"))), ("empty vector", vector()),
     ]
+    root = "projects/demo-n/databases/(default)/documents/"
+    # Only the shape of a stored reference counts: these may name what no document can be called.
+    yield from ((f"reference {label}", typed("reference", name)) for label, name in {
+        "dot id": root + "c/..", "reserved": root + "__x__/a", "line break": root + "c/a\nb", "line break in a collection": root + "c\nb", "bad project": "projects/BAD_P/databases/(default)/documents/c/a",
+        "bad database": "projects/p/databases/B D/documents/c/a", "no project": "projects//databases/d/documents/c/a", "no database": "projects/p/databases//documents/c/a", "wrong word": "projects/p/databases/d/document/c/a",
+        "slash first": "/" + root + "c/a", "slash last": root + "c/a/", "empty pair": root + "c/a//", "three": root + "c/a/b", "long id": root + "c/" + "x" * 1501, "102 levels": root + "/".join(["w"] * 204)}.items())
+    yield from ((f"more bytes {value!r}", typed("bytes", value)) for value in ("+_", "/-", "/_", "AA\r", "AA\n", "a*\n", "AAA", "A"))
+    broken, sound = typed("bytes", "AA\n"), typed("bytes", "AA")
+    yield from [("second item broken", array(sound, broken)), ("second key broken", fields(a=sound, b=broken)), ("two broken", array(fields(a=broken), broken))]
+    yield from ((f"more time {value}", typed("timestamp", value)) for value in ("2026-12-17 01:02:60Z", "2026-12-17T01:02:60z", "2026-12-17T01:0260ZZ", "2026-12-17T01:02:59Z"))
 
 
 def run_query(collection, **members):
@@ -1558,6 +1568,9 @@ def stored_values(_profile):
         cases[f"{label} IN"] = run_query("v", where=field_filter("v", "IN", typed("array", {"values": [value, typed("integer", "77")]})))
         for end in ("startAt", "endAt"):
             cases[f"{label} {end}"] = run_query("v", orderBy=[{"field": {"fieldPath": "v"}}], **{end: {"values": [value]}})
+        cases[f"{label} second"] = run_query("v", orderBy=[{"field": {"fieldPath": "v"}}, {"field": {"fieldPath": "n"}}], startAt={"values": [typed("null", None), value]})
+        removal = {"fieldPath": "u", "removeAllFromArray": {"values": [value]}}
+        cases[f"{label} remove"] = "POST", DOCS + ":commit", {"writes": [{"transform": {"document": f"{root}/commit/k{at:03}", "fieldTransforms": [removal]}}]}
     cases["order"] = run_query("v", orderBy=[{"field": {"fieldPath": "v"}}])
     return cases
 

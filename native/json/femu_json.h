@@ -185,6 +185,9 @@ femu_json_err_t femu_json_write(const femu_json_val_t *val,
                                 femu_arena_t *arena,
                                 femu_slice_t *out_json);
 
+/* The same for one string. */
+femu_json_err_t femu_json_write_string(femu_slice_t text, femu_arena_t *arena, femu_slice_t *out_json);
+
 /* Longest text `femu_json_format_f64` writes, NUL included (`-0.000012345678901234568` is 24 bytes). */
 #define FEMU_JSON_F64_MAX_BYTES 40U
 

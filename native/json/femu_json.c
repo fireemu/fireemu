@@ -1023,6 +1023,11 @@ static bool jw_write_escaped_str(json_writer_t *w, femu_slice_t s) {
   return jw_put_byte(w, '"');
 }
 
+static femu_json_err_t jw_write_str(json_writer_t *w, femu_slice_t s) {
+  if (!femu_utf8_validate(s.ptr, s.len)) return FEMU_JSON_ERR_INVALID_UTF8;
+  return jw_write_escaped_str(w, s) ? FEMU_JSON_OK : FEMU_JSON_ERR_OOM;
+}
+
 static femu_json_err_t jw_write_val_rec(json_writer_t *w, const femu_json_val_t *v, uint32_t depth) {
   if (depth > FEMU_JSON_HARD_MAX_DEPTH) {
     return FEMU_JSON_ERR_MAX_DEPTH;
@@ -1062,12 +1067,8 @@ static femu_json_err_t jw_write_val_rec(json_writer_t *w, const femu_json_val_t 
       }
       return jw_put_bytes(w, tmp, n) ? FEMU_JSON_OK : FEMU_JSON_ERR_OOM;
     }
-    case FEMU_JSON_STRING: {
-      if (!femu_utf8_validate(v->u.str_val.ptr, v->u.str_val.len)) {
-        return FEMU_JSON_ERR_INVALID_UTF8;
-      }
-      return jw_write_escaped_str(w, v->u.str_val) ? FEMU_JSON_OK : FEMU_JSON_ERR_OOM;
-    }
+    case FEMU_JSON_STRING:
+      return jw_write_str(w, v->u.str_val);
     case FEMU_JSON_ARRAY: {
       if (!jw_put_byte(w, '[')) return FEMU_JSON_ERR_OOM;
       for (size_t i = 0U; i < v->u.array_val.count; i++) {
@@ -1110,6 +1111,13 @@ static femu_json_err_t json_write(const femu_json_val_t *val, femu_arena_t *aren
 
 femu_json_err_t femu_json_write(const femu_json_val_t *val, femu_arena_t *arena, femu_slice_t *out_json) {
   return json_write(val, arena, out_json, false);
+}
+
+femu_json_err_t femu_json_write_string(femu_slice_t text, femu_arena_t *arena, femu_slice_t *out_json) {
+  json_writer_t w = {NULL, 0U, 0U, arena, false};
+  femu_json_err_t err = jw_write_str(&w, text);
+  if (err == FEMU_JSON_OK) *out_json = femu_slice_from_bytes(w.buf, w.len);
+  return err;
 }
 
 femu_json_err_t femu_json_write_attributes(const femu_json_val_t *val, femu_arena_t *arena, femu_slice_t *out_json) {

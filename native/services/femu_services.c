@@ -232,12 +232,8 @@ static bool sbuf_put_byte(svc_buf_t *b, uint8_t c) {
 }
 
 static bool sbuf_put_json_str(svc_buf_t *b, femu_slice_t s) {
-  femu_json_val_t jv;
-  memset(&jv, 0, sizeof(jv));
-  jv.kind = FEMU_JSON_STRING;
-  jv.u.str_val = s;
   femu_slice_t encoded;
-  if (femu_json_write(&jv, b->arena, &encoded) != FEMU_JSON_OK) {
+  if (femu_json_write_string(s, b->arena, &encoded) != FEMU_JSON_OK) {
     b->oom = true;
     return false;
   }
@@ -1563,18 +1559,23 @@ typedef struct {
 /* A field value holding a reference is checked after JSON conversion. Remember it while
  * walking so a malformed value elsewhere in the request keeps its earlier diagnostic. */
 static uint32_t fs_stored_reference_error(femu_slice_t reference) {
-  femu_doc_path_view_t view;
-  femu_path_err_t error = femu_firestore_parse_document_path(reference, &view);
-  bool improper = error == FEMU_PATH_ERR_ODD_SEGMENTS || error == FEMU_PATH_ERR_EMPTY_ID;
-  bool separator = false;
-  if (improper) {
-    /* The path parser validates the project and database before diagnosing the descendant. */
-    size_t database = fs_after_first(reference, sizeof("projects/") - 1U, "/databases/");
-    size_t relative = fs_after_first(reference, database, "/documents/");
-    // tmt:ignore[comparison-boundary:relative <= reference.len,comparison-margin:relative < ((unsigned long long)(reference.len) + 1ULL)] An empty suffix has no separator.
-    separator = relative < reference.len && memchr(reference.ptr + relative, '/', reference.len - relative) != NULL;
+  /* A stored reference may name what no document can be called, so only the shape counts:
+   * projects/P/databases/D/documents and then pairs, with nothing empty after "documents". */
+  static const char *const kFixed[] = {"projects", NULL, "databases", NULL, "documents"};
+  enum { RESOURCE_SEGMENTS = sizeof(kFixed) / sizeof(*kFixed) };
+  size_t segments = 0U, start = 0U;
+  bool missing = false, empty = false;
+  for (size_t i = 0U; i <= reference.len; ++i) {
+    if (i < reference.len && reference.ptr[i] != '/') continue;
+    femu_slice_t segment = femu_slice_from_bytes(reference.ptr + start, i - start);
+    if (segments >= RESOURCE_SEGMENTS) empty |= segment.len == 0U;
+    else if (kFixed[segments]) missing |= !femu_slice_eq(segment, femu_slice_from_cstr(kFixed[segments]));
+    else missing |= segment.len == 0U;
+    ++segments;
+    start = i + 1U;
   }
-  return femu_fs_reference_error_kind(error == FEMU_PATH_ERR_MISSING_PREFIX, improper, separator);
+  missing |= segments < RESOURCE_SEGMENTS + 2U;
+  return femu_fs_reference_error_kind(missing, empty || (segments - RESOURCE_SEGMENTS) % 2U != 0U, true);
 }
 
 static const char *fs_stored_reference_problem(fs_stored_value_diagnostic_t error, femu_arena_t *arena, bool *out_oom) {
@@ -6119,7 +6120,8 @@ static const char *fs_cursor_document_refusal(const femu_value_t *value, femu_ar
   if (slashes % 2U == 0U) return kNotDocument;
   bool cut;
   int n = fs_echo_len(name, &cut);
-  return fs_fmt(arena, "Document parent name \"%.*s%s\" lacks \"/\" at index %zu.", n, (const char *)name.ptr, cut ? "..." : "", name.len);
+  const char *text = fs_fmt(arena, "Document parent name \"%.*s%s\" lacks \"/\" at index %zu.", n, (const char *)name.ptr, cut ? "..." : "", name.len);
+  return text ? text : kNotDocument;
 }
 
 static bool fs_filter_is_leaf(const femu_query_filter_t *f) {
@@ -16035,28 +16037,6 @@ static bool fs_managed_retarget_value(const femu_value_t *in, femu_slice_t src_p
   return true;
 }
 
-static bool fs_managed_refs_valid(femu_arena_t *arena, const femu_value_t *v, unsigned depth) {
-  if (depth > 64U) return false;
-  switch (v->kind) {
-    case FEMU_VAL_REFERENCE: {
-      femu_doc_path_view_t vw;
-      return fs_parse_doc_name(arena, v->u.slice_val, &vw) == FEMU_PATH_OK;
-    }
-    case FEMU_VAL_ARRAY:
-      for (size_t i = 0U; i < v->u.array_val.count; i++) {
-        if (!fs_managed_refs_valid(arena, &v->u.array_val.items[i], depth + 1U)) return false;
-      }
-      return true;
-    case FEMU_VAL_MAP:
-      for (size_t i = 0U; i < v->u.map_val.count; i++) {
-        if (!fs_managed_refs_valid(arena, v->u.map_val.entries[i].value, depth + 1U)) return false;
-      }
-      return true;
-    default:
-      return true;
-  }
-}
-
 femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
                                             const femu_slice_t *src_projs, const femu_slice_t *src_dbs,
                                             const femu_slice_t *rel_paths, const femu_value_t *fields_maps,
@@ -16120,7 +16100,7 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
       }
     }
     if (fs_fields_refused(svc, arena, doc_name, &mapped, true) || !validate_fields_map_write(&mapped) ||
-        !fs_document_within_size_limit(doc_name, &mapped) || !fs_managed_refs_valid(arena, &mapped, 0U)) {
+        !fs_document_within_size_limit(doc_name, &mapped)) {
       femu_fs_managed_abort_delete(svc, out_staged);
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     }
