@@ -5,6 +5,7 @@
 #define FEMU_TEST_SUITES_LARGE_RESPONSES(X) \
   X(test_large_responses_http1) \
   X(test_large_responses_http2) \
+  X(test_large_responses_budget) \
   X(test_large_responses_database) \
   X(test_large_responses_event_stream)
 
@@ -215,6 +216,51 @@ static void lr_frames(const lr_input_t *in, size_t letters[3], size_t bytes[3], 
     }
     at += 9U + f.length;
   }
+}
+
+/* While a client reads nothing, an answer of up to 16 MiB counts in the shared budget and a larger one does not. */
+static FEMU_TEST_NOINLINE void test_large_responses_budget(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  lr_firestore(&srv, &profile);
+  lr_input_t in = {malloc(LR_ROOM), 0, false};
+  CHECK(in.bytes);
+  uint8_t out[1024];
+  size_t counted = 0;
+  int fd = m7_connect_loopback(srv.bound_firestore_port);
+  static const char *const kPaths[] = {FSC_DOCS "/big?pageSize=1", FSC_DOCS "/big?pageSize=100", FSC_DOCS "/big?pageSize=2"};
+  static const unsigned kDocuments[] = {1, LR_DOCUMENTS, 2};
+  for (uint32_t i = 0; i < 3; ++i) {
+    size_t n = i ? 0U : si_h2_preface(out);
+    n += si_h2_call(out + n, 1U + 2U * i, kPaths[i], false, "application/json", "Bearer owner", true);
+    m7_send_all(&srv, fd, (const char *)out, n);
+    for (int turn = 0; turn < 200; ++turn) (void)femu_server_step(&srv, 1);
+    size_t grown = srv.inflight_h2_data_bytes - counted, letters = kDocuments[i] * (size_t)LR_TEXT;
+    CHECK(i == 1 ? grown == 0U : grown > letters && grown < letters + 10000U);
+    counted += grown;
+  }
+  /* The windows open: all three arrive whole, and the budget is given back. */
+  femu_h2_write_frame_header(out, 6U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  memcpy(out + 9U, "\x00\x04\x7f\xff\xff\xff", 6U);
+  m7_send_all(&srv, fd, (const char *)out, 15U + lr_window(out + 15U, 0U, 0x7fff0000U - 65535U));
+  size_t letters[3], bytes[3];
+  bool ended[3] = {false};
+  for (int turn = 0; turn < 200000 && !(ended[0] && ended[1] && ended[2]); ++turn) {
+    lr_read(&srv, fd, &in);
+    CHECK(!in.ended);
+    if (turn % 200 == 199) lr_frames(&in, letters, bytes, ended);
+  }
+  lr_frames(&in, letters, bytes, ended);
+  /* A page that is not the last one also has a token, which may contain the letter. */
+  for (int i = 0; i < 3; ++i) {
+    size_t texts = kDocuments[i] * (size_t)LR_TEXT;
+    CHECK(ended[i] && letters[i] >= texts && letters[i] - texts <= (i == 1 ? 0U : 100U));
+  }
+  for (int turn = 0; turn < 100; ++turn) (void)femu_server_step(&srv, 0);
+  CHECK(srv.inflight_h2_data_bytes == 0U);
+  close(fd);
+  free(in.bytes);
+  femu_server_destroy(&srv);
 }
 
 /* A REST read, a unary gRPC read and a streaming gRPC query over one connection, each over the limit. */

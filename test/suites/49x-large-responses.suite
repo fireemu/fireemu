@@ -2,5 +2,6 @@
 # 名前順に実行されるので、速いグループほど番号を小さくする。
 test_large_responses_http1
 test_large_responses_http2
+test_large_responses_budget
 test_large_responses_database
 test_large_responses_event_stream
