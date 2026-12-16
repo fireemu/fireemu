@@ -8,6 +8,16 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.80.2] - 2026-12-16
+
+### Fixed
+
+- Identity Toolkit (`accounts:update`): `customAttributes` error diagnostics now scan RFC 8259 numeric lexemes without converting to `f64`, preserving Gson `EOFException` and `MalformedJsonException` line/column/path diagnostics even when a number exceeds IEEE 754 range (for example `{"a":1e400` and `1e400 x`).
+- Cloud Storage: V4 signed URL payload verification now requires lowercase 64-character hex (or `UNSIGNED-PAYLOAD`) for `x-goog-content-sha256` per Cloud Storage XML API documentation, rejecting uppercase hex with `403 SignatureDoesNotMatch`.
+- Cloud Storage: XML API object and form-upload routes (`GET`, `PUT`, `DELETE`, `POST`) carrying unimplemented multipart query parameters (`uploadId`, `partNumber`, `uploads`) now return `400 NotImplemented` without creating, overwriting, reading, or deleting regular objects of the same name.
+- HTTP/1.1 listeners: duplicate `Host` headers and syntactically invalid `Host` or absolute-form authority values (RFC 9112 §3.2, RFC 9110 §7.2) now return `400 Bad Request` instead of `403`, while syntactically valid policy-disallowed hosts keep `403`; absolute-form request-target authorities now supersede `Host` for both admission and downstream host selection across listeners.
+- HTTP/1.1 listeners: raw `#` fragments in request-targets now return `400 Bad Request` (preserving `%23`, including before Realtime Database target escaping), `Transfer-Encoding` ignores empty list elements (`chunked,`) while rejecting duplicate `chunked`, unknown transfer codings, non-chunked final codings, and TE+Content-Length conflicts with `400`, chunk-size extensions are validated per RFC 9112 §7.1.1, bare LF in chunk trailers fails promptly with `400` instead of hanging, and transport body read errors return `400` rather than `413`.
+
 ## [0.80.1] - 2026-12-15
 
 ### Fixed
@@ -1939,7 +1949,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.1...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.2...HEAD
+[0.80.2]: https://github.com/fireemu/fireemu/compare/v0.80.1...v0.80.2
 [0.80.1]: https://github.com/fireemu/fireemu/compare/v0.80.0...v0.80.1
 [0.80.0]: https://github.com/fireemu/fireemu/compare/v0.79.4...v0.80.0
 [0.79.4]: https://github.com/fireemu/fireemu/compare/v0.79.3...v0.79.4

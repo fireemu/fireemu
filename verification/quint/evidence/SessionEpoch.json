@@ -102,7 +102,7 @@
     },
     "crates/fireemu-core-session/src/host_guard.rs": {
       "kind": "sha256",
-      "value": "ddb15f264c56052292a9c1b1c45b3602eb880012e9c4b3149c3b8fd89f161570"
+      "value": "db2aaa29a7be39e4efeba25c10a99996eac2c2617c494e4fd9221b6efd8910d8"
     },
     "crates/fireemu-core-session/src/idle.rs": {
       "kind": "sha256",
