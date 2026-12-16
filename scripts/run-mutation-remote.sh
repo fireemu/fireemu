@@ -108,6 +108,7 @@ rsync -rlpD --checksum --delete --exclude=/build/ --exclude=/docs.local/ --exclu
   --filter=':- .gitignore' ./ "$host:$remote_dir/"
 
 secs=$(( left * 60 ))
+started=$(date +%s)
 echo "run-mutation-remote: ${host}:${remote_dir} で実行する（上限${left}分、メモリ${mem}）" >&2
 rc=0
 # 前面のsshを待つ間はTERMの処理が遅れるので、裏で走らせてwaitで待つ（waitはシグナルで抜ける）。
@@ -120,6 +121,14 @@ if [ -n "$out" ]; then
   else
     echo "run-mutation-remote: 結果のファイルが無い（rc=$rc）" >&2
   fi
+fi
+# tmtcは途中で止められても、そこまでの結果を書く。完了していない結果を、完了したものとして扱わせない。
+if [ -n "$out" ] && [ -f "$out" ] && ! python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])).get("evaluation") != "complete")' "$out" 2>/dev/null; then
+  echo "run-mutation-remote: 結果は完了していない（evaluationがcompleteではない）。残りを流し直すこと" >&2
+  if ssh -n -o BatchMode=yes "$host" "journalctl --user --since '@${started}' --no-pager 2>/dev/null | grep -q 'scope: Failed with result .oom-kill'" 2>/dev/null; then
+    echo "run-mutation-remote: 実行中にメモリ上限（${mem}）で止められたscopeがある" >&2
+  fi
+  [ "$rc" = 0 ] && rc=1
 fi
 [ "$rc" = 124 ] && echo "run-mutation-remote: ${until_h}時を過ぎたので止めた。残りはMacで流すこと" >&2
 exit "$rc"
