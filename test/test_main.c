@@ -2786,7 +2786,10 @@ static size_t loopback_exchange(femu_server_t *srv,
 
   size_t sent = 0U;
   size_t got = 0U;
-  for (int spin = 0; spin < 200; spin++) {
+  /* A loaded machine can use up any number of turns before the first byte arrives, so the silence is timed. */
+  uint64_t silent_until = 0U;
+  for (int spin = 0; spin < 200 || femu_product_now_ms() < silent_until; spin++) {
+    if (spin == 0) silent_until = femu_product_now_ms() + 5000U;
     (void)femu_server_step(srv, 1);
     if (sent < req_len) {
       ssize_t w = write(fd, req_bytes + sent, req_len - sent);
@@ -2795,7 +2798,8 @@ static size_t loopback_exchange(femu_server_t *srv,
     ssize_t r = read(fd, resp_buf + got, resp_cap - 1U - got);
     if (r > 0) {
       got += (size_t)r;
-    } else if (r == 0 && got > 0U) {
+      silent_until = 0U;
+    } else if (r == 0) {
       break;
     }
     if (sent == req_len && got > 0U) {
