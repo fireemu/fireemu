@@ -4725,6 +4725,8 @@ static FEMU_TEST_NOINLINE void test_re2_large_miss(void) {
   femu_re2_destroy(&prog);
 }
 
+static void check_regex_http(const char *condition, const char *fault, uint16_t expected);
+
 static FEMU_TEST_NOINLINE void test_regex_oom(void) {
   extern _Thread_local bool femu_test_fail_scratch_alloc, femu_test_fail_compile_alloc;
   extern femu_svc_err_t femu_test_pipeline_match(femu_arena_t *, femu_value_t *);
@@ -4745,21 +4747,31 @@ static FEMU_TEST_NOINLINE void test_regex_oom(void) {
                                "'x'.matches(id) || true", "'x'.split(id).size() == 2 || true",
                                "'x'.replace(id, 'y') == 'y' || true"};
   enum { EXPRESSIONS = sizeof(expressions) / sizeof(expressions[0]) };
-  femu_cel_decision_t decisions[2][EXPRESSIONS];
-  for (size_t i = 0; i < EXPRESSIONS; ++i)
-    decisions[0][i] = cel_probe_decision(&arena, expressions[i], FEMU_CEL_METHOD_GET);
   femu_test_fail_compile_alloc = false;
-  femu_test_fail_scratch_alloc = true;
-  for (size_t i = 0; i < EXPRESSIONS; ++i)
-    decisions[1][i] = cel_probe_decision(&arena, expressions[i], FEMU_CEL_METHOD_GET);
-  femu_test_fail_scratch_alloc = false;
+  FILE *cases = fopen("verification/pict/cel_regex_oom.tsv", "r");
+  char rules[256], fault[16];
+  CHECK(cases && fgets(rules, sizeof(rules), cases));
+  size_t i, rows = 0;
+  int later;
+  while (fscanf(cases, "%zu%d%15s", &i, &later, fault) == 3) {
+    CHECK(i < EXPRESSIONS && (later == 0 || later == 1));
+    snprintf(rules, sizeof(rules), "%s%s", expressions[i], later ? "; allow get: if true" : "");
+    femu_test_fail_compile_alloc = !strcmp(fault, "compile");
+    femu_test_fail_scratch_alloc = !strcmp(fault, "scratch");
+    CHECK(femu_test_fail_compile_alloc || femu_test_fail_scratch_alloc || !strcmp(fault, "none"));
+    femu_cel_decision_t got = cel_probe_decision(&arena, rules, FEMU_CEL_METHOD_GET);
+    femu_test_fail_compile_alloc = femu_test_fail_scratch_alloc = false;
+    /* Splitting the whole string drops trailing empty parts. */
+    femu_cel_decision_t normal = i == 1 && !later ? FEMU_CEL_DECISION_DENY : FEMU_CEL_DECISION_ALLOW;
+    CHECK(got == (!strcmp(fault, "none") ? normal : FEMU_CEL_DECISION_HARD_ERROR));
+    check_regex_http(rules, fault, got == FEMU_CEL_DECISION_ALLOW ? 404U : 403U);
+    rows++;
+  }
+  CHECK(feof(cases) && !ferror(cases) && rows == EXPRESSIONS * 6);
+  fclose(cases);
   CHECK(rc == FEMU_SVC_ERR_OOM);
   CHECK(glob == -1 && regex == -1);
   CHECK(literal == FEMU_CEL_ERR_OOM);
-  for (size_t i = 0; i < EXPRESSIONS; ++i) {
-    CHECK(decisions[0][i] == FEMU_CEL_DECISION_HARD_ERROR);
-    CHECK(decisions[1][i] == FEMU_CEL_DECISION_HARD_ERROR);
-  }
   CHECK(femu_test_hosting_match(false) == 1 && femu_test_hosting_match(true) == 1);
   CHECK(femu_test_pipeline_match(&arena, &result) == FEMU_SVC_OK && result.kind == FEMU_VAL_BOOL && result.u.bool_val);
   femu_arena_destroy(&arena);
@@ -30747,6 +30759,24 @@ static FEMU_TEST_NOINLINE void test_v0_answers_carry_no_cache_validators(void) {
 #include "test_strict_firestore_3.inc"
 #include "test_fs_rest_field_masks.inc"
 #include "test_strict_firestore_4.inc"
+
+/* The document is absent. A permitted request reaches the lookup (404), a denied one stops at 403. */
+static void check_regex_http(const char *condition, const char *fault, uint16_t expected) {
+  extern _Thread_local bool femu_test_fail_scratch_alloc, femu_test_fail_compile_alloc;
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  char source[512];
+  snprintf(source, sizeof(source), "rules_version = '2'; service cloud.firestore { match "
+           "/databases/{db}/documents/probe/{id} { allow get: if %s; } }", condition);
+  CHECK(femu_services_set_rules(&c.svc, femu_slice_from_cstr(source), NULL, NULL) == FEMU_CEL_OK);
+  femu_test_fail_compile_alloc = !strcmp(fault, "compile");
+  femu_test_fail_scratch_alloc = !strcmp(fault, "scratch");
+  uint16_t status = sf4_get(&c, NULL, "probe/x");
+  femu_test_fail_compile_alloc = femu_test_fail_scratch_alloc = false;
+  CHECK(status == expected);
+  sf_close(&c);
+}
+
 #include "test_strict_storage.inc"
 #include "test_strict_storage_2.inc"
 #include "test_strict_storage_3.inc"

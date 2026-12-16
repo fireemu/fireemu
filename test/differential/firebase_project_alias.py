@@ -129,7 +129,8 @@ def observe(binary, reference, row, custom=None):
                 while not ready.exists():
                     if child.poll() is not None:
                         error = log.read_text(errors="replace")
-                        assert child.returncode > 0 and "Sanitizer" not in error and not ready.exists(), (binary, row)
+                        if child.returncode <= 0 or 'Sanitizer' in error or ready.exists():
+                            raise AssertionError((binary, row))
                         if "cannot read ./.firebaserc:" in error:
                             return ("rejected", error.strip(), child.returncode)
                         if any(reason in error for reason in ("project id:", "invalid project id", "failed to initialize server")):
@@ -145,7 +146,8 @@ def observe(binary, reference, row, custom=None):
                     if row.get("Kind") == "fifo" and time.monotonic() + 12 > deadline:
                         child.terminate()
                         return ("blocked", "fifo")
-                    assert time.monotonic() < deadline, (binary, row)
+                    if time.monotonic() >= deadline:
+                        raise AssertionError((binary, row))
                     time.sleep(.005)
                 info = json.loads(ready.read_text())
                 for key in ("GCLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT"):
@@ -172,7 +174,8 @@ def observe(binary, reference, row, custom=None):
                     child.wait()
                     raise
                 if child.returncode == 0:
-                    assert not ready.exists()
+                    if ready.exists():
+                        raise AssertionError("Unexpected ready file")
 
 
 def main(native, reference):

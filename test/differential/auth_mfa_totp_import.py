@@ -150,7 +150,8 @@ def run(binary, profile, cases, reference, portctl):
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait(timeout=3)
-                assert not ready.exists() and proc.returncode == 0, log.read_text()
+                if ready.exists() or proc.returncode != 0:
+                    raise AssertionError(log.read_text())
 
 
 def main():

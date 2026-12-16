@@ -48,7 +48,8 @@ def check_darwin_locator(binary, root):
             deadline = time.monotonic() + 10
             while not ready.exists() and hub.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.05)
-            assert ready.exists(), hub.poll()
+            if not ready.exists():
+                raise AssertionError(hub.poll())
             result = subprocess.run([binary, "env", "--project", project, "--json"], cwd=root,
                                     env=env, capture_output=True, timeout=10, check=True)
             assert json.loads(result.stdout)["GCLOUD_PROJECT"] == project

@@ -73,7 +73,8 @@ def observe(folder, engine, case):
         ready = folder / "ready.json"
         result = subprocess.run(launch(*engine, config, ready, flags, None), cwd=folder, input=b"",
                                 capture_output=True, timeout=10)
-        assert result.returncode == 1 and not ready.exists(), (case, result.returncode)
+        if result.returncode != 1 or ready.exists():
+            raise AssertionError((case, result.returncode))
         assert (b"--import" if engine[1] else b"cannot import Auth accounts:") in result.stderr
         assert snapshot(source) == before and snapshot(target) == prior
         return None

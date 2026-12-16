@@ -58,12 +58,21 @@ def running(binary, reference, profile, portctl, imports=None):
                         raise RuntimeError(log.read_text())
                     time.sleep(0.02)
                 address = json.loads(ready.read_text())["environment"]["FIREBASE_DATABASE_EMULATOR_HOST"]
-                assert address.startswith("127.0.0.1:"), address
+                if not address.startswith('127.0.0.1:'):
+                    raise AssertionError(address)
                 yield address
             finally:
                 daemon.stdin.close()
-                assert daemon.wait(timeout=5) == 0, log.read_text()
-                assert not ready.exists(), log.read_text()
+                try:
+                    status = daemon.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    daemon.wait()
+                    raise
+                if status != 0:
+                    raise AssertionError(f"Daemon exited with status {status}\n{log.read_text()}")
+                if ready.exists():
+                    raise AssertionError(log.read_text())
 
 
 def request(address, method, path, body=None, headers=None, status=200):
@@ -72,7 +81,8 @@ def request(address, method, path, body=None, headers=None, status=200):
         connection.request(method, path, body, headers or {})
         response = connection.getresponse()
         received = response.read()
-        assert response.status == status, (method, path, response.status, received)
+        if response.status != status:
+            raise AssertionError((method, path, response.status, received))
         return received
     finally:
         connection.close()
@@ -80,7 +90,8 @@ def request(address, method, path, body=None, headers=None, status=200):
 
 def expect_event(response, expected, records):
     received = b"".join(response.readline() for _ in range(3))
-    assert received == expected, (expected, received)
+    if received != expected:
+        raise AssertionError((expected, received))
     records.append(received)
 
 
@@ -91,13 +102,15 @@ def expect_put(response, path, data, records):
 def open_stream(connection):
     connection.request("GET", STREAM, headers=SSE)
     response = connection.getresponse()
-    assert response.status == 200, response.status
+    if response.status != 200:
+        raise AssertionError(response.status)
     return response
 
 
 def expect_cancel(response, records):
     expect_event(response, b"event: cancel\ndata: Permission denied\n\n", records)
-    assert response.read() == b""
+    if response.read():
+        raise AssertionError("Unexpected data after cancellation")
 
 
 def exercise(address):
@@ -147,7 +160,8 @@ def main():
             reference = exercise(address)
         with running(args.native.resolve(), False, profile, args.portctl) as address:
             native = exercise(address)
-        assert reference == native, (profile, reference, native)
+        if reference != native:
+            raise AssertionError((profile, reference, native))
         print(f"{profile}: {len(native)} anonymous filtered SSE records match")
 
 

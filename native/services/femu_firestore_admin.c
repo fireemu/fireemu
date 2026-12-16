@@ -4,6 +4,7 @@
 #include "femu_fs_managed_export.h"
 #include "femu_fs_managed_export_codec.h"
 #include "femu_fs_index.h"
+#include "femu_fs_override_policy.h"
 #include "femu_fs_json_syntax.h"
 
 #include <inttypes.h>
@@ -4018,7 +4019,7 @@ static bool fsa_cfg_override_mode(const femu_json_val_t *index, femu_slice_t pat
                                   femu_fs_sf_mode_t *out, char *err, size_t cap) {
   const femu_json_val_t *order0 = femu_json_object_get(index, femu_slice_from_cstr("order"));
   const femu_json_val_t *array0 = femu_json_object_get(index, femu_slice_from_cstr("arrayConfig"));
-  if (deploy && (order0 == NULL) == (array0 == NULL)) {
+  if (femu_fs_override_missing_mode(deploy, order0 != NULL, array0 != NULL)) {
     return fsa_override_problem(err, cap, at, path, true,
                                 "Must contain exactly one of \"arrayConfig,order\" in each of its indexes");
   }
@@ -4164,10 +4165,6 @@ static bool fsa_cfg_overrides(const femu_json_val_t *root, const char *file, boo
     for (size_t j = 0U; ok && j < k; j++) {
       femu_fs_sf_mode_t mode;
       const femu_json_val_t *ix = &indexes->u.array_val.items[j];
-      if (ix->kind != FEMU_JSON_OBJECT) {
-        ok = fsa_override_problem(err, cap, NULL, path, false, "exactly one order, arrayConfig, or vectorConfig is required");
-        break;
-      }
       ok = fsa_cfg_override_mode(ix, path, deploy, &at, &mode, err, cap);
       bool dup = false;
       for (size_t q = 0U; ok && q < nm; q++) {

@@ -110,9 +110,8 @@ def observe(binary, reference, root, modules, functions_port, row):
             try:
                 deadline = time.monotonic() + 20
                 while not ready.exists():
-                    assert child.poll() is None and time.monotonic() < deadline, (
-                        binary.name, row, child.returncode, "missing ready file"
-                    )
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError((binary.name, row, child.returncode, 'missing ready file'))
                     time.sleep(.02)
                 ports = json.loads(ready.read_text())["environment"]
                 if row["Environment"] == "maximum":

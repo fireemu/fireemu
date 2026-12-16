@@ -146,7 +146,8 @@ def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe
         child = subprocess.Popen(args, cwd=root, env=environment, stdin=subprocess.PIPE, stdout=stream, stderr=stream)
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, binary.name)
-            assert ready.is_file(), (root / "daemon.log").read_text()
+            if not ready.is_file():
+                raise AssertionError((root / 'daemon.log').read_text())
             return observe(json.loads(ready.read_text()), root, rows)
         finally:
             (root / "release").touch(exist_ok=True)

@@ -152,7 +152,8 @@ def main(native, rust):
             try:
                 deadline = time.monotonic() + 20
                 while not ready.exists():
-                    assert child.poll() is None and time.monotonic() < deadline
+                    if child.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError("Daemon exited or timed out during startup")
                     time.sleep(.02)
                 url = json.loads(ready.read_text())["controlUrl"]
                 code, out, _ = compare("--connect", url)

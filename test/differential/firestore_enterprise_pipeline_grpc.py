@@ -120,7 +120,8 @@ def run(binary, reference, profile, kind, collection, caller, clock="2026-08-29T
         try:
             for _ in range(500):
                 if ready.exists(): break
-                assert child.poll() is None, (binary, child.returncode)
+                if child.poll() is not None:
+                    raise AssertionError((binary, child.returncode))
                 time.sleep(.02)
             host = json.loads(ready.read_text())['environment']['FIRESTORE_EMULATOR_HOST']
             documents = ([] if collection == 'Empty' else [('a', 2)] if collection == 'One' else [('a', 2), ('b', 1)])

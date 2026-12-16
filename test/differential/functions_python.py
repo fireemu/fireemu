@@ -365,7 +365,8 @@ def check_reload(isolated):
             except subprocess.TimeoutExpired:
                 child.terminate()
                 child.wait(timeout=4)
-        assert child.returncode == 0
+        if child.returncode != 0:
+            raise AssertionError("Daemon exited unsuccessfully")
 
 
 def check_daemon_reload(args, root, env):
@@ -379,7 +380,8 @@ def check_daemon_reload(args, root, env):
     def wait_for(condition):
         deadline = time.monotonic() + 20
         while not condition():
-            assert daemon.poll() is None and time.monotonic() < deadline, log.read_text()
+            if daemon.poll() is not None or time.monotonic() >= deadline:
+                raise AssertionError(log.read_text())
             time.sleep(0.05)
 
     def pid(label):
@@ -460,7 +462,8 @@ exec "{sys.executable}" -B "$@"
         env = dict(os.environ, FIREEMU_RUNNER_PYTHON=str(driver))
         result = subprocess.run(args, cwd=root, capture_output=True, text=True, timeout=25, env=env)
         assert result.returncode and "does not support the requested virtual clock" in result.stderr, result
-        assert not (root / "ready.json").exists()
+        if (root / 'ready.json').exists():
+            raise AssertionError("Unexpected ready file")
         check_daemon_reload(args, root, env)
 
 

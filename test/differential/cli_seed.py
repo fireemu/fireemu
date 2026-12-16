@@ -55,18 +55,21 @@ def main():
                 assert doc == json.loads(ready.read_text())
                 child = subprocess.run([binary, "exec", "--attach", "-P", "demo-seed-test", "--", "sh", "-c",
                                         'test -n "$FIREBASE_AUTH_EMULATOR_HOST" && exit 7'], cwd=root, timeout=10)
-                assert child.returncode == 7 and p.poll() is None
+                if child.returncode != 7 or p.poll() is not None:
+                    raise AssertionError("Expected exit status 7 with the parent still running")
             finally:
                 output = p.communicate(timeout=15)
                 assert p.returncode == 0, output
-        assert not seeded.exists() and not ready.exists()
+        if seeded.exists() or ready.exists():
+            raise AssertionError("Unexpected seed or ready file")
         for script, code in ((seed, 0), ("exit 3", 1)):
             result = subprocess.run([binary, "exec", *flags, "--seed", script, "--", "sh", "-c",
                                      "test -s seeded && touch ran"], cwd=root, timeout=15, capture_output=True)
             assert result.returncode == code, result
             assert (root / "ran").exists() == (code == 0)
             (root / "ran").unlink(missing_ok=True)
-            assert not seeded.exists() and not ready.exists()
+            if seeded.exists() or ready.exists():
+                raise AssertionError("Unexpected seed or ready file")
         seeded.write_text("keep")
         result = subprocess.run([binary, "exec", *flags, "--seed", "touch ran", "--", "true"], cwd=root, timeout=15)
         assert result.returncode == 1 and seeded.read_text() == "keep" and not (root / "ran").exists()

@@ -109,11 +109,13 @@ def running(binary, reference, config, flags, portctl, *, stop_signal=None, exit
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=3)
-        assert child.returncode in exit_codes, (child.returncode, log.read_text())
+        if child.returncode not in exit_codes:
+            raise AssertionError((child.returncode, log.read_text()))
         if killed:
             ready.unlink(missing_ok=True)
         else:
-            assert not ready.exists(), log.read_text()
+            if ready.exists():
+                raise AssertionError(log.read_text())
 
 
 def artifact(path):
@@ -170,7 +172,8 @@ def matrix_case(root, case, binaries, portctl, expected):
         ready = root / "ready.json"
         result = subprocess.run(launch(binaries[1], False, config, ready, flags, portctl),
                                 cwd=root, input=b"", capture_output=True, timeout=10)
-        assert result.returncode in (1, 2) and not ready.exists(), result.stderr.decode()
+        if result.returncode not in (1, 2) or ready.exists():
+            raise AssertionError(result.stderr.decode())
         if out.exists():
             assert list(out.iterdir()) == [out / "fixture.txt"]
             assert (out / "fixture.txt").read_text() == "preserve this fixture"
@@ -353,7 +356,8 @@ def existing_account_and_cleanup(root, native, portctl, reference=None):
     ready = root / "rejected-existing-ready.json"
     command = launch(native, False, config, ready, ["--export-on-exit", str(invalid)], portctl)
     result = subprocess.run(command, cwd=root, input=b"", capture_output=True, timeout=10)
-    assert result.returncode != 0 and not ready.exists()
+    if result.returncode == 0 or ready.exists():
+        raise AssertionError("Expected startup rejection without a ready file")
     assert str(invalid).encode() in result.stderr
     assert artifact(invalid) == original
 
@@ -446,7 +450,8 @@ def partial_write_failure(root, native, portctl):
         })
         assert status == 200 and "error" not in body
         output, _ = child.communicate(b"", timeout=8)
-        assert child.returncode == 1 and str(prior).encode() in output and os.strerror(errno.EFBIG).encode() in output, output
+        if child.returncode != 1 or str(prior).encode() not in output or os.strerror(errno.EFBIG).encode() not in output:
+            raise AssertionError(output)
         assert artifact(prior) == original
         assert not list(root.glob(".femu-auth-artifact-*"))
     finally:

@@ -420,6 +420,7 @@ harness verification/cbmc/verify_re2_cel.c proof_cel_kleene_and_budget 0 "" "--o
 harness verification/cbmc/verify_tx_agg.c proof_tx_agg_and_pal_kernels 0 "" "--object-bits 12 --unwind 4"
 harness verification/cbmc/verify_functions_storage_endpoint.c proof_functions_storage_endpoint 0 "" "--unwind 3 --unsigned-overflow-check"
 harness verification/cbmc/verify_ui_service_selection.c proof_ui_service_selection 0 "-Inative/ui" "--unwind 1"
+harness verification/cbmc/verify_fs_override.c proof_fs_override 0 "" "--unwind 1"
 harness verification/cbmc/verify_hosting.c proof_hosting 0 "-Inative/hosting" "--unwind 1"
 harness verification/cbmc/verify_hub_policy.c proof_hub_policy 0 "-Inative/io" "--unwind 1"
 harness verification/cbmc/verify_ui_index.c proof_ui_index 0 "-Inative/ui" "--unwind 1"

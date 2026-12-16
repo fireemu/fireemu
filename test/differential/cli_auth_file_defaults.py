@@ -59,7 +59,8 @@ def observe(root, engine, case):
         ready = root / "ready.json"
         result = subprocess.run(launch(*engine, config, ready, flags, None), cwd=root, input=b"",
                                 capture_output=True, timeout=10)
-        assert result.returncode == 1 and not ready.exists(), (case, result.returncode)
+        if result.returncode != 1 or ready.exists():
+            raise AssertionError((case, result.returncode))
         # A later failure to publish the output must not pass as a rejected input.
         if engine[1]:
             assert b"--import" in result.stderr and b"accounts.json" in result.stderr, (case, result.stderr)

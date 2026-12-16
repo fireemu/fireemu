@@ -227,7 +227,8 @@ def sample(binary, reference, sdk, root, profile, rows, enabled, scenario=exerci
         child = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=stream, stderr=stream)
         try:
             wait_for(lambda: ready.is_file() or child.poll() is not None, binary.name)
-            assert ready.is_file(), (root / "daemon.log").read_text()
+            if not ready.is_file():
+                raise AssertionError((root / 'daemon.log').read_text())
             return scenario(json.loads(ready.read_text()), rows, broker, enabled, root)
         finally:
             (root / "release").touch()

@@ -58,7 +58,8 @@ def start_runner(binary, directory, is_rust, *, appcheck=False, refusal=None, no
             while not output.is_file() and child.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.05)
             if refusal is not None:
-                assert child.poll() not in (None, 0) and not output.is_file(), log.read_text()
+                if child.poll() in (None, 0) or output.is_file():
+                    raise AssertionError(log.read_text())
                 assert refusal in log.read_text(), log.read_text()
                 return None
             assert output.is_file(), log.read_text()

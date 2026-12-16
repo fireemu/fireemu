@@ -77,7 +77,8 @@ def main():
             else:
                 refused += 1
                 assert expected[:2] == (1, b"") and expected[2].startswith(f"error: {path}: ".encode()), expected
-                assert outcome(reference, start) == expected and not ready.exists(), config
+                if outcome(reference, start) != expected or ready.exists():
+                    raise AssertionError(config)
                 commands = [display, start]
             for args in commands:
                 actual = outcome(native, args)

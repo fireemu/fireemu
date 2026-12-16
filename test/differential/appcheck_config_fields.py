@@ -53,7 +53,8 @@ def main():
                 path.write_text(text)
             for binary in (reference, native):
                 result = subprocess.run([binary, *start], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
-                assert result.returncode == 1 and not result.stdout and result.stderr and not ready.exists(), result
+                if result.returncode != 1 or result.stdout or (not result.stderr) or ready.exists():
+                    raise AssertionError(result)
         for profile, apps, message in cases():
             path.write_text(json.dumps(dict(schemaVersion=1, profile=profile, appCheck=dict(apps=apps))))
             display = ["config", "show", "--config", path, "--json"]
@@ -67,7 +68,8 @@ def main():
                 for binary in (reference, native):
                     result = subprocess.run([binary, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
                     actual = (result.returncode, result.stdout, result.stderr)
-                    assert not ready.exists()
+                    if ready.exists():
+                        raise AssertionError("Unexpected ready file")
                     if binary == reference:
                         assert actual == expected, (message, result.returncode, result.stderr)
                     elif actual != expected:

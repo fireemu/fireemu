@@ -91,7 +91,8 @@ def refuse(root, records, binary, reference, portctl):
     ready = root / "ready.json"
     command = launch(binary, reference, config, ready, ["--import", str(source), "--export-on-exit", str(output)], portctl)
     result = subprocess.run(command, cwd=root, input=b"", capture_output=True, timeout=15)
-    assert result.returncode != 0 and not ready.exists()
+    if result.returncode == 0 or ready.exists():
+        raise AssertionError("Expected startup rejection without a ready file")
     assert artifact(source) == before and (output / "keep.txt").read_text() == "unchanged"
     assert sorted(p.name for p in output.iterdir()) == ["keep.txt"]
 

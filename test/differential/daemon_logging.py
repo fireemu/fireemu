@@ -74,7 +74,8 @@ exports.probe.__trigger = {httpsTrigger:{}};
                 if ready.exists():
                     break
                 time.sleep(.05)
-            assert not busy and ready.exists(), cmd
+            if busy or not ready.exists():
+                raise AssertionError(cmd)
             desc = json.loads(ready.read_text())
             addr = desc["environment"].get(ENV)
             if binary == NATIVE:

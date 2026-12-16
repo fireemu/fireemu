@@ -60,7 +60,21 @@ static char *copy(femu_arena_t *a, femu_slice_t s) {
   return p;
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+_Thread_local const char *femu_test_hosting_string, *femu_test_hosting_fault;
+extern _Thread_local bool femu_test_fail_compile_alloc, femu_test_fail_scratch_alloc;
+#endif
+
 static char *str(femu_arena_t *a, const json *v) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_test_hosting_fault && femu_test_hosting_string && v && v->kind == FEMU_JSON_STRING &&
+      femu_slice_eq(v->u.str_val, femu_slice_from_cstr(femu_test_hosting_string))) {
+    femu_test_hosting_string = NULL;
+    if (!strcmp(femu_test_hosting_fault, "compile")) femu_test_fail_compile_alloc = true;
+    else if (!strcmp(femu_test_hosting_fault, "scratch")) femu_test_fail_scratch_alloc = true;
+    else return femu_arena_alloc(a, SIZE_MAX);
+  }
+#endif
   return v && v->kind == FEMU_JSON_STRING ? copy(a, v->u.str_val) : NULL;
 }
 
@@ -104,12 +118,12 @@ static bool ui_config(hosting *h, const site *s, const char *path) {
       h->url, dir, s->root >= 0 ? "true" : "false", config) < cap;
 }
 
-static const char *rule_pattern(femu_arena_t *a, const json *rule, bool *regex) {
-  const char *pattern = str(a, get(rule, "glob"));
-  if (!pattern || !*pattern) pattern = str(a, get(rule, "source"));
-  *regex = !pattern || !*pattern;
-  if (*regex) pattern = str(a, get(rule, "regex"));
-  return pattern && *pattern ? pattern : NULL;
+/* Missing, non-string and NUL-containing fields remain unusable even after an earlier request ran out of memory. */
+static bool rule_string(femu_arena_t *a, const json *v, const char **out) {
+  *out = str(a, v);
+  bool valid = v && v->kind == FEMU_JSON_STRING &&
+               (*out || !v->u.str_val.len || !memchr(v->u.str_val.ptr, 0, v->u.str_val.len));
+  return !femu_hosting_copy_failed(a->allocation_failed, *out != NULL, valid);
 }
 
 static bool valid_config(const json *v) {
@@ -382,6 +396,9 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
   femu_re2_prog_t re;
   femu_slice_t matches[FEMU_RE2_MAX_GROUPS + 1] = {0};
   femu_re2_err_t err = femu_re2_compile(femu_slice_from_cstr(pattern), &re);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_test_hosting_fault) femu_test_fail_compile_alloc = false;
+#endif
   if (err != FEMU_RE2_OK) return err == FEMU_RE2_ERR_OOM ? -1 : 0;
   bool ok = false;
   if (!regex && !groups) {
@@ -393,6 +410,9 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
     femu_re2_iter_destroy(it);
   }
   femu_re2_destroy(&re);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_test_hosting_fault) femu_test_fail_scratch_alloc = false;
+#endif
   if (err != FEMU_RE2_OK) return err == FEMU_RE2_ERR_OOM ? -1 : 0;
   if (!ok || !dest) return ok;
   size_t used = 0;
@@ -444,10 +464,13 @@ bool femu_hosting_header_valid(const char *key, const char *value) {
 }
 
 static int rule_matches(femu_arena_t *a, const json *rule, const char *path, char *out, size_t cap) {
-  bool regex;
-  const char *pattern = rule_pattern(a, rule, &regex);
-  const char *dest = out ? str(a, get(rule, "destination")) : NULL;
-  return pattern && (!out || dest) ? match_pattern(pattern, regex, path, dest, out, cap) : 0;
+  const char *pattern, *dest = NULL;
+  if (!rule_string(a, get(rule, "glob"), &pattern)) return -1;
+  if ((!pattern || !*pattern) && !rule_string(a, get(rule, "source"), &pattern)) return -1;
+  bool regex = !pattern || !*pattern;
+  if (regex && !rule_string(a, get(rule, "regex"), &pattern)) return -1;
+  if (out && !rule_string(a, get(rule, "destination"), &dest)) return -1;
+  return pattern && *pattern && (!out || dest) ? match_pattern(pattern, regex, path, dest, out, cap) : 0;
 }
 
 static const char *header(femu_arena_t *a, const femu_http1_req_t *req, const char *name) {
@@ -456,9 +479,24 @@ static const char *header(femu_arena_t *a, const femu_http1_req_t *req, const ch
   return p ? p : "";
 }
 
-static char *decode(femu_arena_t *a, const char *raw) {
-  char *out = femu_arena_alloc(a, strlen(raw) + 1);
-  if (!out) return NULL;
+static char *route_alloc(femu_arena_t *a, size_t size, const char *stage) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_test_hosting_string && !strcmp(stage, femu_test_hosting_string)) {
+    femu_test_hosting_string = NULL;
+    return femu_arena_alloc(a, SIZE_MAX);
+  }
+#else
+  (void)stage;
+#endif
+  return femu_arena_alloc(a, size);
+}
+
+static char *decode(femu_arena_t *a, const char *raw, const char *stage, bool *oom) {
+  char *out = route_alloc(a, strlen(raw) + 1, stage);
+  if (!out) {
+    *oom = true;
+    return NULL;
+  }
   char *p = out;
   while (*raw) {
     if (*raw == '%') {
@@ -481,12 +519,16 @@ static char *decode(femu_arena_t *a, const char *raw) {
 static int asset(femu_arena_t *a, const site *s, const char *path) {
   static const char *defaults[] = {"**/firebase-debug.log", "**/firebase-debug.*.log", ".firebase/*"};
   if (s->root < 0 || *path != '/') return -1;
-  char *relative = decode(a, path + 1);
+  bool oom = false;
+  char *relative = decode(a, path + 1, "asset", &oom);
+  if (oom) return -2;
   if (!relative || strchr(relative, ':')) return -1;
   while (*relative == '/') relative++;
   const json *ignore = get(s->config, "ignore");
   for (size_t i = 0; i < count(ignore) + 3; i++) {
-    const char *pattern = i < 3 ? defaults[i] : str(a, item(ignore, i-3));
+    const char *pattern;
+    if (i < 3) pattern = defaults[i];
+    else if (!rule_string(a, item(ignore, i-3), &pattern)) return -2;
     if (!pattern) {
       if (i >= 3 && item(ignore, i-3)->kind != FEMU_JSON_STRING) continue;
       return -1;
@@ -495,7 +537,7 @@ static int asset(femu_arena_t *a, const site *s, const char *path) {
     if (*pattern == '/' && s->path) {
       size_t len = strlen(s->path) + strlen(relative) + 2;
       char *absolute = femu_arena_alloc(a, len);
-      if (!absolute) return -1;
+      if (!absolute) return -2;
       snprintf(absolute, len, "%s/%s", s->path, relative);
       candidate = absolute;
     }
@@ -673,21 +715,31 @@ static bool custom(request *r, fields *f, const char *path, int status) {
     const json *entries = get(rule, "headers");
     for (size_t j = 0; j < count(entries); j++) {
       const json *entry = item(entries, j);
-      const char *key = str(r->arena, get(entry, "key"));
+      const char *key, *value;
+      if (!rule_string(r->arena, get(entry, "key"), &key)) return false;
       if (strict(r) && key) {
         if (!strcasecmp(key, "content-encoding")) continue;
         if (status == 304 && strcasecmp(key, "cache-control")) continue;
         if (!strcasecmp(key, "cache-control") && status == 200 &&
             femu_slice_eq(r->req->method, femu_slice_from_cstr("OPTIONS"))) continue;
       }
-      set(f, key, str(r->arena, get(entry, "value")));
+      if (!rule_string(r->arena, get(entry, "value"), &value)) return false;
+      set(f, key, value);
     }
   }
   return true;
 }
 
-static void respond(request *r, int status, fields *f, const char *body, size_t length, bool configured) {
+static void hosting_oom(request *r) {
   static const char error[] = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  if (r->conn->hosting_remaining) {
+    close(r->conn->hosting_fd);
+    r->conn->hosting_remaining = 0;
+  }
+  femu_server_send_conn_raw(r->srv, r->conn, (const uint8_t *)error, sizeof(error)-1, true);
+}
+
+static void respond(request *r, int status, fields *f, const char *body, size_t length, bool configured) {
   if (strict(r) && status != 503) {
     if (status != 304) set(f, "Accept-Ranges", "bytes");
     bool localized_file = get(get(r->site->config, "i18n"), "root") != NULL &&
@@ -696,7 +748,9 @@ static void respond(request *r, int status, fields *f, const char *body, size_t 
         "accept-language, x-country-code, x-fh-requested-host, accept-encoding" : "x-fh-requested-host, accept-encoding");
   }
   if (!configured && r->path) {
-    const char *path = strict(r) ? decode(r->arena, r->path) : r->path;
+    bool oom = false;
+    const char *path = strict(r) ? decode(r->arena, r->path, "response", &oom) : r->path;
+    if (oom) goto fail;
     if (path && !custom(r, f, path, status)) goto fail;
   }
   size_t bytes = r->head || !body ? 0 : length;
@@ -719,11 +773,7 @@ static void respond(request *r, int status, fields *f, const char *body, size_t 
   femu_server_send_conn_raw(r->srv, r->conn, (uint8_t *)wire, used + bytes, !r->req->keep_alive);
   return;
 fail:
-  if (r->conn->hosting_remaining) {
-    close(r->conn->hosting_fd);
-    r->conn->hosting_remaining = 0;
-  }
-  femu_server_send_conn_raw(r->srv, r->conn, (const uint8_t *)error, sizeof(error)-1, true);
+  hosting_oom(r);
 }
 
 static void message(request *r, int status, const char *type, const char *text) {
@@ -733,11 +783,13 @@ static void message(request *r, int status, const char *type, const char *text) 
 }
 
 static void redirect(request *r, int status, const char *target, bool configured) {
-  const char *query = configured && !strict(r) ? decode(r->arena, r->query) : r->query;
+  bool oom = false;
+  const char *query = configured && !strict(r) ? decode(r->arena, r->query, "query", &oom) : r->query;
+  if (oom) return hosting_oom(r);
   if (!query) return message(r, 400, NULL, "Malformed URL");
   size_t cap = 3 * (strlen(target) + strlen(query)) + 32;
   char *body = femu_arena_alloc(r->arena, cap);
-  if (!body) return message(r, 500, NULL, "");
+  if (!body) return hosting_oom(r);
   strcpy(body, "Redirecting to ");
   char *location = body + strlen(body), *p = location;
   const char *parts[] = {target, query};
@@ -784,6 +836,7 @@ static void file_response(request *r, int fd, const char *path, int status, bool
     }
     if (!data || used != len) {
       close(fd);
+      if (!data) return hosting_oom(r);
       return message(r, 500, NULL, "");
     }
     digest_tag(data, len, strict(r), tag);
@@ -839,7 +892,7 @@ static void file_response(request *r, int fd, const char *path, int status, bool
   set(&f, "Content-Type", type);
   if (status == 404 && !custom(r, &f, "/404.html", status)) {
     close(fd);
-    return message(r, 500, NULL, "");
+    return hosting_oom(r);
   }
   if (!data && !r->head && len) {
     r->conn->hosting_fd = fd;
@@ -968,7 +1021,8 @@ static size_t parse_accept_languages(const char *hdr, hosting_lang_t *out, size_
 }
 
 static int localized(request *r, const char *path) {
-  const char *root = str(r->arena, get(get(r->site->config, "i18n"), "root"));
+  const char *root;
+  if (!rule_string(r->arena, get(get(r->site->config, "i18n"), "root"), &root)) return -2;
   if (root && *root) {
     const char *languages = cookie(r, "firebase-language-override");
     bool override = *languages != 0;
@@ -1023,8 +1077,12 @@ static bool static_route(request *r) {
   bool clean = flag(config, "cleanUrls") == 1;
   int slash = flag(config, "trailingSlash");
   size_t cap = strlen(r->path) + 16;
-  char *path = femu_arena_alloc(r->arena, cap), *file = femu_arena_alloc(r->arena, cap);
-  if (!path || !file) return false;
+  char *path = route_alloc(r->arena, cap, "path");
+  char *file = route_alloc(r->arena, cap, "file");
+  if (!path || !file) {
+    hosting_oom(r);
+    return true;
+  }
   size_t n = 0;
   for (const char *p = r->path; *p; p++)
     if (*p != '/' || !n || path[n-1] != '/') path[n++] = *p;
@@ -1036,7 +1094,7 @@ static bool static_route(request *r) {
     if (!kind) strcpy(file, path);
     else snprintf(file, cap, "%.*s%s", (int)stem, path, kind == 1 ? "/index.html" : ".html");
     int fd = localized(r, file);
-    if (fd == -2) { message(r, 500, NULL, ""); return true; }
+    if (fd == -2) { hosting_oom(r); return true; }
     if (fd < 0) continue;
     bool html = n >= 5 && !strcmp(path + n - 5, ".html");
     int action = femu_hosting_redirect(clean && html, slash, trailing, kind);
@@ -1071,7 +1129,9 @@ static bool proxy_head(femu_server_t *srv, femu_conn_t *c, const char *path, boo
   request r = {srv, c, &req, &srv->hosting->sites[c->hosting_slot-1], &arena, path, NULL, false};
   fields f = {0};
   set(&f, "Vary", "Accept-Encoding, Authorization, Cookie");
-  const char *match = strict(&r) ? decode(&arena, path) : path;
+  bool oom = false;
+  const char *match = strict(&r) ? decode(&arena, path, "proxy", &oom) : path;
+  if (oom) { femu_arena_destroy(&arena); return false; }
   if (match && !custom(&r, &f, match, status)) { femu_arena_destroy(&arena); return false; }
   const char *line = (const char *)head.ptr, *end = line + head.len;
   char *out = malloc(head.len + 65536U);
@@ -1116,14 +1176,16 @@ done:
 
 static void forward(request *r, const json *rule) {
   femu_server_t *srv = r->srv;
-  if (!srv->fn_rt) return message(r, 503, NULL, "Hosting rewrite requires a registered local Functions runtime");
   const json *target = get(rule, "function");
   if (!target) target = get(rule, "run");
-  const char *id = str(r->arena, target);
-  if (!id) id = str(r->arena, get(target, "functionId"));
-  if (!id) id = str(r->arena, get(target, "serviceId"));
-  const char *region = str(r->arena, get(target, "region"));
-  if (!region) region = str(r->arena, get(rule, "region"));
+  const char *id, *region;
+  if (!rule_string(r->arena, target, &id) ||
+      (!id && !rule_string(r->arena, get(target, "functionId"), &id)) ||
+      (!id && !rule_string(r->arena, get(target, "serviceId"), &id)) ||
+      !rule_string(r->arena, get(target, "region"), &region) ||
+      (!region && !rule_string(r->arena, get(rule, "region"), &region)))
+    return hosting_oom(r);
+  if (!srv->fn_rt) return message(r, 503, NULL, "Hosting rewrite requires a registered local Functions runtime");
   if (!region) region = "us-central1";
   if (!id || !*id || strpbrk(id, "/\\?# \r\n") || strpbrk(region, "/\\?# \r\n"))
     return message(r, 400, NULL, "Invalid local rewrite target");
@@ -1150,7 +1212,7 @@ static void forward(request *r, const json *rule) {
   if (femu_http1_get_header(r->req, "host", &original))
     req.headers[kept++] = (femu_http_header_t){femu_slice_from_cstr("x-forwarded-host"), original};
   const char *sessions = femu_hosting_sessions(r->arena, r->req);
-  if (!sessions) return message(r, 500, NULL, "");
+  if (!sessions) return hosting_oom(r);
   if (*sessions)
     req.headers[kept++] = (femu_http_header_t){femu_slice_from_cstr("cookie"), femu_slice_from_cstr(sessions)};
   req.header_count = kept;
@@ -1214,7 +1276,7 @@ static void init(request *r, bool script) {
 
 static void missing(request *r) {
   int fd = localized(r, "/404.html");
-  if (fd == -2) return message(r, 500, NULL, "");
+  if (fd == -2) return hosting_oom(r);
   if (fd >= 0) return file_response(r, fd, "/404.html", 404, false);
   if (strict(r)) {
     static const char page[] = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>404 Not Found</title>\n</head>\n<body>\n<h1>404 Not Found</h1>\n<p>No file or rule of this local site answers the requested path.</p>\n</body>\n</html>\n";
@@ -1224,7 +1286,7 @@ static void missing(request *r) {
   }
   size_t cap = 6 * strlen(r->path) + 256 + r->req->method.len;
   char *body = femu_arena_alloc(r->arena, cap);
-  if (!body) return message(r, 500, NULL, "");
+  if (!body) return hosting_oom(r);
   char *out = body + sprintf(body, "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Error</title>\n</head>\n<body>\n<pre>Cannot %.*s ", (int)r->req->method.len, r->req->method.ptr);
   for (const char *p = r->path; *p; p++) {
     const char *escape = *p == '&' ? "&amp;" : *p == '<' ? "&lt;" : *p == '>' ? "&gt;" :
@@ -1350,7 +1412,9 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
                    copy(a, req->query_raw), femu_slice_eq(req->method, femu_slice_from_cstr("HEAD"))};
   request *r = &state;
   const json *v = r->site->config;
-  const char *decoded = r->path ? decode(a, r->path) : NULL;
+  bool oom = false;
+  const char *decoded = r->path ? decode(a, r->path, "request", &oom) : NULL;
+  if (oom) return hosting_oom(r);
   if (!decoded || !r->query || !femu_utf8_validate((const uint8_t *)decoded, strlen(decoded)))
     return message(r, 400, NULL, "Malformed URL");
   if (strict(r)) {
@@ -1360,7 +1424,7 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
       if (!is_plain_host(host)) return message(r, 400, NULL, "Malformed URL");
       size_t loc_cap = strlen(host) + strlen(dot_target) + strlen(r->query) + 16U;
       char *loc = femu_arena_alloc(a, loc_cap);
-      if (!loc) return message(r, 500, NULL, "");
+      if (!loc) return hosting_oom(r);
       if (r->query[0] != '\0' || memchr(req->target.ptr, '?', req->target.len) != NULL)
         snprintf(loc, loc_cap, "http://%s%s?%s", host, dot_target, r->query);
       else snprintf(loc, loc_cap, "http://%s%s", host, dot_target);
@@ -1388,7 +1452,7 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
     const json *rule = item(rules, i);
     char location[16384];
     int match = rule_matches(a, rule, decoded, location, sizeof(location));
-    if (match < 0) return message(r, 500, NULL, "");
+    if (match < 0) return hosting_oom(r);
     if (match) {
       const json *type = get(rule, "type");
       int code = type && type->kind == FEMU_JSON_INT64 && type->u.int64_val >= 300 && type->u.int64_val < 400
@@ -1398,7 +1462,7 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
   }
   if (strict(r) && femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
     int fd = localized(r, r->path);
-    if (fd == -2) return message(r, 500, NULL, "");
+    if (fd == -2) return hosting_oom(r);
     if (fd >= 0) {
       close(fd);
       fields f = {0};
@@ -1410,7 +1474,8 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
   }
   if (init_json || init_js) return init(r, init_js);
   if (static_route(r)) return;
-  const char *association = str(a, get(v, "appAssociation"));
+  const char *association;
+  if (!rule_string(a, get(v, "appAssociation"), &association)) return hosting_oom(r);
   if (strict(r) && association && !strcmp(association, "AUTO")) {
     const char *body = !strcmp(r->path, "/.well-known/assetlinks.json") ? "[]" :
         !strcmp(r->path, "/.well-known/apple-app-site-association") ? "{\"applinks\":{\"apps\":[],\"details\":[]}}" : NULL;
@@ -1426,12 +1491,13 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
   for (size_t i = 0; i < count(rules); i++) {
     const json *rule = item(rules, i);
     int match = rule_matches(a, rule, r->path, NULL, 0);
-    if (match < 0) return message(r, 500, NULL, "");
+    if (match < 0) return hosting_oom(r);
     if (!match) continue;
-    const char *dest = str(a, get(rule, "destination"));
+    const char *dest;
+    if (!rule_string(a, get(rule, "destination"), &dest)) return hosting_oom(r);
     if (dest) {
       int fd = asset(a, r->site, dest);
-      if (fd == -2) return message(r, 500, NULL, "");
+      if (fd == -2) return hosting_oom(r);
       if (fd >= 0) return file_response(r, fd, dest, !strcmp(dest, "/404.html") ? 404 : 200, true);
     } else if (get(rule, "function") || get(rule, "run")) return forward(r, rule);
     break;

@@ -150,6 +150,7 @@ static void exchange_request(femu_server_t *srv, const char *method, const char 
   response[n] = 0;
   if (atoi(response + 9) != expected) fprintf(stderr, "%s %s expected %d, got %.32s\n", method, path, expected, response);
   CHECK(atoi(response + 9) == expected);
+  if (expected == 500) CHECK(!strcmp(response, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
   CHECK(!extra || strstr(response, extra));
   char *separator = strstr(response, "\r\n\r\n");
   CHECK(separator && (!body || !strcmp(separator + 4, body)));
@@ -204,6 +205,87 @@ static void streaming_range(femu_server_t *srv, const char *tag) {
   close(pair[1]);
 }
 
+static void hosting_oom(femu_server_t *srv, struct femu_site *site) {
+  extern _Thread_local const char *femu_test_hosting_string, *femu_test_hosting_fault;
+  FILE *cases = fopen("verification/pict/hosting_oom.tsv", "r");
+  char line[128], route[24], fault[24], later[8];
+  CHECK(cases && fgets(line, sizeof(line), cases));
+  size_t rows = 0;
+  while (fscanf(cases, "%23s%23s%7s", route, fault, later) == 3) {
+    bool redirect = !strcmp(route, "redirects"), rewrite = !strcmp(route, "rewrites");
+    bool ignore = !strcmp(route, "ignore"), next = !strcmp(later, "yes");
+    const char *pattern = ignore ? "never" : redirect || rewrite ? "^/probe$" : "^/page[.]html$";
+    const char *path = redirect || rewrite ? "/probe" : "/page.html";
+    bool glob = !strcmp(fault, "glob"), source = !strcmp(fault, "source");
+    char doc[1024];
+    if (ignore) {
+      snprintf(doc, sizeof(doc), "{\"ignore\":[\"never\"%s]}", next ? ",\"other\"" : "");
+    } else {
+      const char *fields = redirect || rewrite ? "\"destination\":\"/page.html\"" :
+          "\"headers\":[{\"key\":\"X-Probe\",\"value\":\"first\"}]";
+      const char *fallback = redirect ? ",{\"source\":\"**\",\"destination\":\"/later\"}" :
+          rewrite ? ",{\"source\":\"**\",\"function\":\"probe\"}" :
+          ",{\"source\":\"**\",\"headers\":[{\"key\":\"X-Later\",\"value\":\"yes\"}]}";
+      const char *prefix = glob ? "\"glob\":\"/**\"," : source ? "\"source\":\"/**\"," : "";
+      snprintf(doc, sizeof(doc), "{\"%s\":[{%s\"regex\":\"%s\",%s}%s]}", route, prefix, pattern, fields, next ? fallback : "");
+    }
+    if (redirect || rewrite || ignore) {
+      strcpy(doc + strlen(doc) - 1, ",\"headers\":[{\"source\":\"**\",\"headers\":[{\"key\":\"X-Later\",\"value\":\"yes\"}]}]}");
+    }
+    femu_json_val_t config;
+    CHECK(femu_json_parse(femu_slice_from_cstr(doc), &srv->hosting->arena, &config) == FEMU_JSON_OK);
+    site->config = &config;
+    exchange_asset(srv, path, NULL, NULL, redirect ? 301 : 200,
+                   redirect ? "Location: /page.html" : rewrite || ignore ? NULL : "X-Probe: first", redirect ? NULL : "page.html");
+    femu_test_hosting_string = glob || source ? "/**" : !strcmp(fault, "destination") ? "/page.html" :
+        !strcmp(fault, "key") ? "X-Probe" : !strcmp(fault, "value") ? "first" : pattern;
+    femu_test_hosting_fault = fault;
+    exchange_asset(srv, path, NULL, NULL, 500, NULL, "");
+    CHECK(!femu_test_hosting_string);
+    femu_test_hosting_fault = NULL;
+    rows++;
+  }
+  CHECK(feof(cases) && !ferror(cases) && rows >= 16);
+  fclose(cases);
+  CHECK(srv->scratch_arena.allocation_failed);
+  femu_json_val_t config;
+  site->config = &config;
+  CHECK(femu_json_parse(femu_slice_from_cstr(
+      "{\"redirects\":[{\"glob\":1,\"source\":false,\"regex\":\"bad\\u0000value\",\"destination\":\"\"},"
+      "{\"glob\":\"\",\"source\":\"/**\",\"destination\":\"/ok\"}]}"), &srv->hosting->arena, &config) == FEMU_JSON_OK);
+  exchange_asset(srv, "/probe", NULL, NULL, 301, "Location: /ok", NULL);
+  const struct { const char *field, *value, *path; } faults[] = {
+    {"\"function\":\"fn\"", "fn", "/probe"},
+    {"\"run\":\"svc\"", "svc", "/probe"},
+    {"\"function\":{\"functionId\":\"fn\"}", "fn", "/probe"},
+    {"\"run\":{\"serviceId\":\"svc\"}", "svc", "/probe"},
+    {"\"function\":{\"functionId\":\"fn\",\"region\":\"eu\"}", "eu", "/probe"},
+    {"\"run\":\"svc\",\"region\":\"eu\"", "eu", "/probe"},
+    {NULL, "locale", "/page.html"}, {NULL, "path", "/page.html"}, {NULL, "file", "/page.html"},
+    {NULL, "asset", "/page.html"}, {NULL, "response", "/page.html"}, {NULL, "/404.html", "/absent"},
+    {NULL, "AUTO", "/.well-known/assetlinks.json"}
+  };
+  srv->services.profile.kind = FEMU_PROFILE_STRICT;
+  char doc[512];
+  for (size_t i = 0; i < sizeof(faults)/sizeof(faults[0]); i++) {
+    snprintf(doc, sizeof(doc), "{\"appAssociation\":\"AUTO\",\"i18n\":{\"root\":\"locale\"},\"headers\":[{\"source\":\"/404.html\"}],"
+             "\"rewrites\":[{\"source\":\"/probe\",%s}]}", faults[i].field ? faults[i].field : "\"function\":\"fn\"");
+    CHECK(femu_json_parse(femu_slice_from_cstr(doc), &srv->hosting->arena, &config) == FEMU_JSON_OK);
+    femu_test_hosting_string = faults[i].value;
+    femu_test_hosting_fault = "copy";
+    exchange_asset(srv, faults[i].path, NULL, NULL, 500, NULL, "");
+    CHECK(!femu_test_hosting_string);
+    femu_test_hosting_fault = NULL;
+  }
+  exchange_asset(srv, "/.well-known/assetlinks.json", NULL, NULL, 200, "application/json", "[]");
+  femu_test_hosting_string = "asset";
+  exchange_request(srv, "OPTIONS", "/page.html", NULL, NULL, NULL, NULL, 500, NULL, "");
+  CHECK(!femu_test_hosting_string);
+  exchange_request(srv, "OPTIONS", "/page.html", NULL, NULL, NULL, NULL, 200, "Allow: GET, HEAD, OPTIONS", "");
+  exchange_asset(srv, "/bad%zz", NULL, NULL, 400, NULL, "Malformed URL");
+  srv->services.profile.kind = FEMU_PROFILE_EMULATOR;
+}
+
 static void hosting_requests(int root) {
   femu_server_t *srv = calloc(1, sizeof(*srv));
   CHECK(srv && femu_event_loop_init(&srv->loop));
@@ -248,6 +330,8 @@ static void hosting_requests(int root) {
     for (int j = 0; j < (i == 3 ? 100 : 1); j++) CHECK(write(fd, files[i], strlen(files[i])) == (ssize_t)strlen(files[i]));
     close(fd);
   }
+  hosting_oom(srv, &site);
+  site.config = &config;
   exchange_asset(srv, "/page", NULL, NULL, 200, "X-Test: present", "page.html");
   exchange_asset(srv, "/page/", NULL, NULL, 301, "Location: /page\r\n", "Redirecting to /page");
   exchange_asset(srv, "/page.html", NULL, NULL, 301, "Location: /page\r\n", "Redirecting to /page");
