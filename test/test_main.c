@@ -4941,6 +4941,78 @@ static FEMU_TEST_NOINLINE void test_re2_unicode_classes(void) {
   }
 }
 
+/* Each expression's line and column, against a plain count from the start of the source. */
+static uint32_t check_rules_positions(femu_slice_t source) {
+  uint32_t *line = malloc((source.len + 1U) * sizeof(*line)), *column = malloc((source.len + 1U) * sizeof(*column));
+  CHECK(line && column);
+  uint32_t l = 1U, c = 1U;
+  for (size_t i = 0U; i <= source.len; i++) {
+    line[i] = l;
+    column[i] = c;
+    if (i == source.len) break;
+    if (source.ptr[i] == '\n') {
+      l++;
+      c = 1U;
+    } else if ((source.ptr[i] & 0xC0U) != 0x80U) {
+      c++;
+    }
+  }
+  femu_cel_ruleset_t *rules = NULL;
+  CHECK(femu_cel_compile(source, &rules, NULL, NULL) == FEMU_CEL_OK);
+  const femu_cel_coverage_t *coverage = femu_cel_coverage(rules, FEMU_CEL_SERVICE_FIRESTORE);
+  CHECK(coverage != NULL && coverage->size > 0U);
+  uint32_t size = coverage->size;
+  for (uint32_t i = 0U; i < size; i++) {
+    const femu_cel_position_t *p = &coverage->positions[i];
+    CHECK(p->start < source.len && p->line == line[p->start] && p->column == column[p->start]);
+  }
+  femu_cel_destroy(rules);
+  free(line);
+  free(column);
+  return size;
+}
+
+static FEMU_TEST_NOINLINE void test_rules_positions(void) {
+  /* Every place where the parser reads a token ahead and goes back, on one line and across lines, with characters
+   * of two, three and four bytes before and between the tokens. */
+  static const char *const conditions[] = {
+      "true", "!true", "-1 < 2", "- 1 < 2", "a.b.c", "a['\u3042']", "a[1:2]", "a[ 1 ]", "[1, 2, 3]", "[ ]", "{'k': 1, 'm': [2]}",
+      "{ }", "(a && b) || c", "a ? b : c", "a == 1 ? 'x' : 'y'", "a is string", "1 + 2 * 3 - 4 / 5 % 6 == 7", "a in ['\u00e9', '\U0001f600']",
+      "get(/databases/$(db)/documents/x/$(d)).data.v == 1", "f(a, 1)", "a.size() >= 0 && !(b.c.matches('x.*'))"};
+  static const char *const gaps[] = {" ", "\n", "\r\n", "\n\n  ", " /* \u3042\n\U0001f600 */ ", " // \u00e9 x\n\t", "\t"};
+  char source[4096];
+  for (size_t i = 0U; i < sizeof(conditions) / sizeof(conditions[0]); i++) {
+    for (size_t g = 0U; g < sizeof(gaps) / sizeof(gaps[0]); g++) {
+      for (int strings = 0; strings < 2; strings++) {
+        /* Replace each space outside a string by the gap. */
+        char spaced[2048];
+        size_t n = 0U;
+        bool quoted = false;
+        for (const char *q = conditions[i]; *q; q++) {
+          if (*q == '\'') quoted = !quoted;
+          if (*q == ' ' && !quoted) {
+            size_t len = strlen(gaps[g]);
+            CHECK(n + len + 1U < sizeof(spaced));
+            memcpy(spaced + n, gaps[g], len);
+            n += len;
+          } else {
+            CHECK(n + 2U < sizeof(spaced));
+            spaced[n++] = *q;
+          }
+        }
+        spaced[n] = '\0';
+        int len = snprintf(source, sizeof(source),
+            "rules_version = '2';%s%sservice cloud.firestore {%s"
+            "function f(a, b) { let x = a;%sreturn x == b; }%s"
+            "match /databases/{db}/documents {%smatch /c/{d} {%sallow get, list:%sif %s;%sallow write: if %s; } } }",
+            gaps[g], strings ? "/* \u3042\u3044 */" : "", gaps[g], gaps[g], gaps[g], gaps[g], gaps[g], gaps[g], spaced, gaps[g], spaced);
+        CHECK(len > 0 && (size_t)len < sizeof(source));
+        CHECK(check_rules_positions(femu_slice_from_cstr(source)) > 2U);
+      }
+    }
+  }
+}
+
 static FEMU_TEST_NOINLINE void test_rules_report(void) {
   femu_server_t *srv = calloc(1, sizeof(*srv));
   CHECK(srv != NULL);
@@ -31203,6 +31275,7 @@ void test_google_json(void);
   X(test_re2_linear_search) \
   X(test_re2_unicode_classes) \
   X(test_rules_report) \
+  X(test_rules_positions) \
   X(test_cel_reference_builtin_parity) \
   X(test_cel_diff_fuzz_regressions) \
   X(test_cel_lone_surrogates_and_split) \
