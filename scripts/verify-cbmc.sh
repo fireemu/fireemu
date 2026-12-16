@@ -76,6 +76,8 @@ fi
 . scripts/verify-lib.sh
 
 femu_verify_init cbmc build/cbmc-cache "$@"
+# A run directory whose process is gone does not count as another active verifier.
+echo $$ >"$FEMU_SCRATCH/pid"
 cache_helper=scripts/cbmc-cache-seed.py
 cbmc_run=${FEMU_SCRATCH##*/}
 CBMC_ATTEMPT=""
@@ -182,7 +184,7 @@ esac
 
 CBMC_VER=$("$cbmc_bin" --version 2>/dev/null | tr '\n' ' ')
 cbmc_environment() {
-  python3 "$cache_helper" fingerprint "$cbmc_bin" "$cc_pre" "$ext_solver_bin"
+  python3 "$cache_helper" fingerprint "$cbmc_bin" "$cc_pre" "$ext_solver_bin" "$tmc_bin"
 }
 if [ -z "$CBMC_ATTEMPT" ] || ! CBMC_ENV_ID=$(cbmc_environment); then
   echo "[cbmc] tool identity unavailable; running proofs without reusable success markers" >&2

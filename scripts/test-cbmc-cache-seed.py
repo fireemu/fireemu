@@ -3,6 +3,7 @@
 
 import csv
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -192,6 +193,31 @@ cat "$1/001.rc" "$1/002.rc"
     assert result.returncode == 0 and result.stdout.split() == ["0", "1"], result
 
 
+def check_abandoned(root):
+    """A crash leaves a run directory behind. It must not void every later run, but a live or unknown owner counts."""
+    directory = cache(root)
+    proofs = {f"proof_by_cbmc@{'a' * 64}.ok": SUCCESS, f"proof_by_tmc@{'b' * 64}.ok": b"PASS proof_by_tmc (bounded, unwind=8)\n",
+              f"proof_again@{'c' * 64}.ok": b"HIT proof_again (bounded, unwind=26)\n", f"main@{'d' * 64}.ok": b"PASS main (bounded, unwind=5)\n"}
+    for name, text in proofs.items():
+        (directory / name).write_bytes(text)
+    (directory / f"proof_failed@{'e' * 64}.ok").write_bytes(b"FAIL proof_failed (bounded, unwind=8)\n")
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    left = directory / "run.left"
+    left.mkdir()
+    for owner, active in ((str(gone.pid), False), (str(os.getpid()), True), ("", True), ("0", True), ("-1", True), (None, True)):
+        if owner is None:
+            (left / "pid").unlink()
+        else:
+            (left / "pid").write_text(owner + "\n")
+        state = action(root, "begin", "run.mine").stdout.split()
+        result = action(root, "record", "env-a", state[0], "run.mine")
+        assert result.returncode == int(active), (owner, result)
+        if not active:
+            assert set(json.loads((directory / "seed-manifest.json").read_text())["stamps"]) == set(proofs)
+            assert action(root, "begin", "run.mine").stdout.split()[1] == "0"
+
+
 def check_registry(root):
     """Exercise the production registries without running or caching a proof."""
     scripts = root / "scripts"
@@ -312,6 +338,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="femu-cbmc-interrupted-check-") as path:
         check_interrupted(Path(path))
     print("After an interruption only unchanged stamps of the last completed attempt count")
+    with tempfile.TemporaryDirectory(prefix="femu-cbmc-abandoned-check-") as path:
+        check_abandoned(Path(path))
+    print("A run left by a crash is ignored, a live or unknown owner is not; tmc proofs are recorded too")
     with tempfile.TemporaryDirectory(prefix="femu-cbmc-seed-lock-check-") as path:
         check_begin_during_publish(Path(path))
     print("A later begin waits for publication without withdrawing imported evidence")

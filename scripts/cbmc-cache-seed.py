@@ -14,8 +14,10 @@ import subprocess
 import sys
 import uuid
 
-STAMP = re.compile(r"proof_[A-Za-z0-9_]+@[a-f0-9]{64}\.ok")
-SUCCESS = re.compile(rb"\*\* 0 of [1-9][0-9]* failed(?: \([0-9]+ iterations?\))?\n")
+STAMP = re.compile(r"(?:proof_[A-Za-z0-9_]+|main)@[a-f0-9]{64}\.ok")
+# CBMC's summary, or that of tmc (HIT: proved earlier with the same input by the same tmc).
+SUCCESS = re.compile(rb"(?:\*\* 0 of [1-9][0-9]* failed(?: \([0-9]+ iterations?\))?"
+                     rb"|(?:PASS|HIT) (?:proof_[A-Za-z0-9_]+|main) \(bounded, unwind=[0-9]+\))\n")
 MANIFEST = "seed-manifest.json"
 ATTEMPT = "seed-attempt"
 RECORDED = "seed-recorded"
@@ -44,11 +46,10 @@ def hashlib_file(stream):
     return value.hexdigest()
 
 
-def fingerprint(cbmc, preprocessor, solver):
+def fingerprint(cbmc, preprocessor, solver, checker=""):
     tools = [cbmc, preprocessor]
     tools.extend(path for name in ("cc", "gcc", "clang", "sh") if (path := shutil.which(name)))
-    if solver:
-        tools.append(solver)
+    tools.extend(path for path in (solver, checker) if path)
     sdk = []
     if sys.platform == "darwin" and (xcrun := shutil.which("xcrun")):
         for flags in (["--show-sdk-path"], ["--show-sdk-version"], ["--find", "clang"]):
@@ -134,8 +135,30 @@ def state_lock(directory, *, shared=False):
         os.close(fd)
 
 
+def abandoned(directory, name):
+    """Whether the verifier that made this run directory is gone, as after a crash that left no time to remove it."""
+    try:
+        run = os.open(name, DIRECTORY, dir_fd=directory)
+    except OSError:
+        return False
+    try:
+        owner = read_regular(run, "pid", 32)
+    finally:
+        os.close(run)
+    if owner is None or not re.fullmatch(rb"[1-9][0-9]*\n", owner):
+        return False
+    try:
+        os.kill(int(owner), 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def has_run(directory, except_run=None):
-    return any(name.startswith("run.") and name != except_run for name in os.listdir(directory))
+    return any(name.startswith("run.") and name != except_run and not abandoned(directory, name)
+               for name in os.listdir(directory))
 
 
 def last_manifest(directory):
