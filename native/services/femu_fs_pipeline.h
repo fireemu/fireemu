@@ -25,6 +25,9 @@ typedef struct {
   bool (*literal)(const femu_json_val_t *, femu_arena_t *, femu_value_t *, bool *);
 } femu_pipeline_env_t;
 
+const femu_json_val_t *femu_pipeline_get(const femu_json_val_t *object, const char *key);
+const char *femu_pipeline_suffix(femu_arena_t *arena, const char *prefix, femu_slice_t suffix);
+femu_svc_err_t femu_pipeline_sample_args(const femu_pipeline_env_t *env, const femu_json_val_t *args, femu_value_t *size);
 bool femu_pipeline_extended(const femu_json_val_t *stages);
 femu_svc_err_t femu_pipeline_transform(const femu_pipeline_env_t *env, const femu_json_val_t *stages,
                                       femu_fs_doc_t **docs, size_t *count, bool *derived);

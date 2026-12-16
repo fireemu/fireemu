@@ -70,8 +70,15 @@ def case(binary, profile):
             if cli_args.transform_only:
                 def patch(name, fields):
                     assert request(host, "PATCH", path + "/items/" + name, {"fields": fields})[0] == 200
-                results = transform.cases(run, collection, patch)
-                results.update(transform.nearest(lambda method, suffix, body: request(host, method, path + suffix, body)))
+                def grpc_run(step):
+                    return transform.grpc_diagnostic(host, pathlib.Path(d), step)
+                results = transform.cases(run, collection, patch, grpc_run)
+                results["snake-source"] = request(host, "POST", path + ":executePipeline", {
+                    "structured_pipeline": {"pipeline": {"stages": [
+                        transform.stage("collection", {"reference_value": "/items", "pipeline_value": None}),
+                        transform.stage("where", {"function_value": transform.stage("greater_than", {"field_reference_value": "v"}, {"integer_value": "1"})})
+                    ]}}})
+                results.update(transform.nearest(lambda method, suffix, body: request(host, method, path + suffix, body), grpc_run))
                 for op in ("regex_find", "regex_find_all"):
                     for subject, pattern in (("aa", "a*"), ("aab", "a*"), ("aé", "a|$"), ("é界", "a*"), ("aaé界", "(a+)?"), ("éa", "(a+)?")):
                         expr = transform.function(op, transform.string(subject), transform.string(pattern))
