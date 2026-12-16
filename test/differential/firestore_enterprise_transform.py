@@ -63,8 +63,6 @@ def nearest(call, grpc_run):
             mixed = vector(*(["NaN"] if size == 1 else [1]*size))
             mixed["mapValue"]["fields"]["value"]["arrayValue"]["values"].insert(0, string("x"))
             odd = {**clause, "queryVector": mixed}
-            if size == 1:
-                mixed["mapValue"]["fields"]["value"]["arrayValue"]["values"][0]["doubleValue"] = None
             result["mixed", measure, size] = call("POST", ":runQuery", {"structuredQuery": {**query, "findNearest": odd}})
         result["zero-doc", measure] = call("POST", ":runQuery", {"structuredQuery": {**query, "from": [{"collectionId": "zeros"}]}})
     return result
