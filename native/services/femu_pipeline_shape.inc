@@ -68,6 +68,73 @@ static bool fs_shape_call(fs_shape_cursor_t *cursor, const femu_json_val_t *call
   return fs_shape_take(cursor, femu_slice_from_cstr(")"));
 }
 
+static bool fs_exact_text(fs_shape_cursor_t *cursor, femu_slice_t text, bool any_word) {
+  const char *token = *cursor->next;
+  if (!token) return false;
+  bool same = any_word && !strcmp(token, "*") ? text.len != 0U
+              : *token == '=' && femu_slice_eq(text, femu_slice_from_cstr(token + 1));
+  if (same) ++cursor->next;
+  return same;
+}
+
+/* A search option counts as written, unlike the shape of other stages. Parsed members are sorted by key. */
+static bool fs_exact_value(fs_shape_cursor_t *cursor, const femu_json_val_t *value) {
+  const char *kind = *cursor->next;
+  if (!kind || value->kind != FEMU_JSON_OBJECT || value->u.object_val.count != 1U) return false;
+  const femu_json_val_t *inner = femu_pipeline_get(value, kind);
+  if (!inner) return false;
+  ++cursor->next;
+  bool call = !strcmp(kind, "functionValue"), array = !strcmp(kind, "arrayValue");
+  if (call || array) {
+    const femu_json_val_t *name = fs_jget(inner, "name"), *items = fs_jget(inner, call ? "args" : "values");
+    const femu_json_val_t *options = call ? fs_jget(inner, "options") : NULL;
+    if (call && (!name || name->kind != FEMU_JSON_STRING || !fs_shape_take(cursor, name->u.str_val))) return false;
+    if (options && (options->kind != FEMU_JSON_OBJECT || options->u.object_val.count)) return false;
+    if (items && items->kind != FEMU_JSON_ARRAY) return false;
+    for (size_t i = 0; items && i < items->u.array_val.count; ++i)
+      if (!fs_exact_value(cursor, &items->u.array_val.items[i])) return false;
+    return fs_shape_take(cursor, femu_slice_from_cstr(call ? ")" : "]"));
+  }
+  if (!strcmp(kind, "mapValue")) {
+    const femu_json_val_t *fields = fs_jget(inner, "fields");
+    if (fields && fields->kind != FEMU_JSON_OBJECT) return false;
+    for (size_t i = 0; fields && i < fields->u.object_val.count; ++i)
+      if (!fs_exact_text(cursor, fields->u.object_val.members[i].key, false) ||
+          !fs_exact_value(cursor, fields->u.object_val.members[i].value)) return false;
+    return fs_shape_take(cursor, femu_slice_from_cstr("}"));
+  }
+  if (inner->kind == FEMU_JSON_INT64) {
+    char digits[24];
+    (void)snprintf(digits, sizeof(digits), "%lld", (long long)inner->u.int64_val);
+    return fs_exact_text(cursor, femu_slice_from_cstr(digits), false);
+  }
+  return inner->kind == FEMU_JSON_STRING && fs_exact_text(cursor, inner->u.str_val, true);
+}
+
+/* Whether production refused this search of one collection with this text, over this transport. */
+static bool fs_search_recorded(const femu_json_val_t *stages, const char *message, bool grpc) {
+  if (stages->u.array_val.count != 2U) return false;
+  const femu_json_val_t *source = &stages->u.array_val.items[0], *search = &stages->u.array_val.items[1];
+  const femu_json_val_t *args = fs_jget(source, "args"), *name = fs_jget(source, "name"), *unused = fs_jget(search, "args");
+  const femu_json_val_t *options = fs_jget(search, "options");
+  if (!name || name->kind != FEMU_JSON_STRING || !femu_slice_eq(name->u.str_val, femu_slice_from_cstr("collection")) || !fs_pipeline_empty_options(source, 2U) ||
+      !args || args->kind != FEMU_JSON_ARRAY || args->u.array_val.count != 1U || !options || options->kind != FEMU_JSON_OBJECT ||
+      (unused && (unused->kind != FEMU_JSON_ARRAY || unused->u.array_val.count))) return false;
+  const femu_json_val_t *path = femu_pipeline_get(args->u.array_val.items, "referenceValue");
+  if (!path || path->kind != FEMU_JSON_STRING || !path->u.str_val.len || path->u.str_val.ptr[0] != '/') return false;
+  femu_slice_t id = femu_slice_from_bytes(path->u.str_val.ptr + 1, path->u.str_val.len - 1U);
+  if (!id.len || memchr(id.ptr, '/', id.len) || femu_firestore_validate_id(id) != FEMU_PATH_OK) return false;
+  for (size_t i = 0; i < sizeof(fs_recorded_searches) / sizeof(*fs_recorded_searches); ++i) {
+    if (fs_recorded_searches[i].grpc != grpc || strcmp(message, fs_recorded_searches[i].message)) continue;
+    fs_shape_cursor_t cursor = {fs_recorded_searches[i].tokens, grpc};
+    size_t j = 0;
+    while (j < options->u.object_val.count && fs_exact_text(&cursor, options->u.object_val.members[j].key, false) &&
+           fs_exact_value(&cursor, options->u.object_val.members[j].value)) ++j;
+    if (j == options->u.object_val.count && fs_shape_take(&cursor, femu_slice_from_cstr("}"))) return true;
+  }
+  return false;
+}
+
 /* A missing message requests the recorded diagnostic for an unknown function. */
 static const char *fs_shape_match(const femu_json_val_t *root, const char *message, bool grpc) {
   if (!root) return NULL;
@@ -77,6 +144,7 @@ static const char *fs_shape_match(const femu_json_val_t *root, const char *messa
   if (!stages || stages->kind != FEMU_JSON_ARRAY || pipeline->u.object_val.count != 1U ||
       (options && options->kind != FEMU_JSON_OBJECT) || !fs_pipeline_empty_options(structured, 1U) ||
       root->u.object_val.count != (fs_jget(root, "database") ? 2U : 1U)) return NULL;
+  if (message && fs_search_recorded(stages, message, grpc)) return message;
   for (size_t i = 0; i < sizeof(fs_recorded_shapes)/sizeof(*fs_recorded_shapes); ++i) {
     const char *candidate = fs_recorded_shapes[i].message;
     if (message ? strcmp(message, candidate) != 0 :

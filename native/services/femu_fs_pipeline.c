@@ -2431,52 +2431,136 @@ static Error parse_search(const Env *env, femu_slice_t text, Query *query) {
   return FEMU_SVC_OK;
 }
 
-static Error search(const Env *env, const Json *options, femu_slice_t text, Row **rows, size_t *n) {
-  size_t offset = 0, limit = SIZE_MAX, depth = SIZE_MAX;
-  const Json *scores = NULL;
-  bool sort = false;
-  for (size_t i = 0; i < options->u.object_val.count; ++i) {
-    const femu_json_member_t *option = &options->u.object_val.members[i];
-    const Json *v = option->value;
-    if (is(option->key, "offset") || is(option->key, "limit") || is(option->key, "retrieval_depth")) {
-      size_t *target = is(option->key, "offset") ? &offset : is(option->key, "limit") ? &limit : &depth;
-      Error rc = amount(env, v, target);
-      if (rc == INVALID) return invalid(env, "FS_TEXT_QUERY: offset, limit and retrieval_depth must be nonnegative integers");
-      if (rc != FEMU_SVC_OK) return rc;
-    } else if (is(option->key, "sort")) {
-      if (!get(v, "arrayValue")) return invalid(env, "FS_TEXT_QUERY: sort must be an ordering array");
-      const Json *order = get(get(v, "arrayValue"), "values");
-      if (length(order) != 1) return unobserved(env, "FS_TEXT_UNSUPPORTED: only one descending score ordering is supported");
-      const Json *entry = aliases(at(order, 0));
-      if (!entry) return invalid(env, "FS_TEXT_QUERY: sort entry must be an ordering map");
-      if (entry->u.object_val.count != 2 || !score_call(get(entry, "expression"))) return UNSUPPORTED;
-      femu_slice_t dir = str(get(entry, "direction"), "stringValue");
-      if (is(dir, "ascending") || is(dir, "ASCENDING"))
-        return invalid(env, "search(...) with a document_matches query only supports sorting by score() in descending order.");
-      if (!is(dir, "descending") && !is(dir, "DESCENDING")) return UNSUPPORTED;
-      sort = true;
-    } else if (is(option->key, "add_fields")) {
-      scores = aliases(v);
-      if (!scores) return invalid(env, "FS_TEXT_QUERY: add_fields must be an alias map");
-      if (!scores->u.object_val.count) return invalid(env, "FS_TEXT_QUERY: add_fields must not be empty");
-      for (size_t j = 0; j < scores->u.object_val.count; ++j) {
-        const femu_json_member_t *m = &scores->u.object_val.members[j];
-        if (!m->key.len) return invalid(env, "FS_TEXT_QUERY: invalid score alias");
-        if (memchr(m->key.ptr, '.', m->key.len) || (m->key.len >= 2 && !memcmp(m->key.ptr, "__", 2)) ||
-            !score_call(m->value)) return UNSUPPORTED;
-      }
-    } else if (is(option->key, "language_code")) {
-      if (!get(v, "stringValue")) return invalid(env, "FS_TEXT_QUERY: language_code must be a language tag");
-      if (!language_tag(str(v, "stringValue"))) return invalid_suffix(env, "Unsupported language_code: ", str(v, "stringValue"));
-    } else if (is(option->key, "query_enhancement")) {
-      if (!is(str(v, "stringValue"), "disabled")) return unobserved(env, "FS_TEXT_UNSUPPORTED: query enhancement is not implemented; use disabled");
-    } else if (is(option->key, "select")) {
-      return unobserved(env, "FS_TEXT_UNSUPPORTED: search option \"select\"");
-    } else if (!is(option->key, "query")) return UNSUPPORTED;
+typedef struct {
+  size_t offset, limit, depth;
+  const Json *scores;
+  bool sort;
+} SearchOptions;
+
+static Error search_count(const Env *env, const Json *options, const char *key, size_t *out) {
+  const Json *value = get(options, key);
+  Error rc = value ? amount(env, value, out) : FEMU_SVC_OK;
+  return rc == INVALID ? invalid(env, "FS_TEXT_QUERY: offset, limit and retrieval_depth must be nonnegative integers") : rc;
+}
+
+static Error search_order(const Env *env, const Json *value) {
+  static const char unsupported[] = "FS_TEXT_UNSUPPORTED: only score().descending() is supported";
+  if (!get(value, "arrayValue")) return invalid(env, "FS_TEXT_QUERY: sort must be an ordering array");
+  const Json *order = get(get(value, "arrayValue"), "values");
+  if (length(order) != 1) return unobserved(env, "FS_TEXT_UNSUPPORTED: only one descending score ordering is supported");
+  const Json *entry = aliases(at(order, 0));
+  if (!entry) return invalid(env, "FS_TEXT_QUERY: sort entry must be an ordering map");
+  if (entry->u.object_val.count != 2 || !score_call(get(entry, "expression"))) return unobserved(env, unsupported);
+  femu_slice_t direction = str(get(entry, "direction"), "stringValue");
+  if (is(direction, "ascending") || is(direction, "ASCENDING"))
+    return invalid(env, "search(...) with a document_matches query only supports sorting by score() in descending order.");
+  return is(direction, "descending") || is(direction, "DESCENDING") ? FEMU_SVC_OK : unobserved(env, unsupported);
+}
+
+static Error search_scores(const Env *env, const Json *value, const Json **out) {
+  const Json *scores = aliases(value);
+  if (!scores) return invalid(env, "FS_TEXT_QUERY: add_fields must be an alias map");
+  if (!scores->u.object_val.count) return invalid(env, "FS_TEXT_QUERY: add_fields must not be empty");
+  for (size_t i = 0; i < scores->u.object_val.count; ++i) {
+    const femu_json_member_t *m = &scores->u.object_val.members[i];
+    if (!m->key.len) return invalid(env, "FS_TEXT_QUERY: invalid score alias");
+    if (memchr(m->key.ptr, '.', m->key.len) || (m->key.len >= 2 && !memcmp(m->key.ptr, "__", 2)))
+      return unobserved(env, "FS_TEXT_UNSUPPORTED: score aliases must be simple nonreserved top-level fields");
+    if (!score_call(m->value)) return unobserved(env, "FS_TEXT_UNSUPPORTED: add_fields supports only score()");
   }
-  if (!depth) return invalid(env, "search(...): 'retrievalDepth' must be at least 1.");
+  *out = scores;
+  return FEMU_SVC_OK;
+}
+
+/* The options after the query, in the order the reference checks them: the first fault is the one reported. */
+static Error search_options(const Env *env, const Json *options, SearchOptions *out) {
+  *out = (SearchOptions){.limit = SIZE_MAX, .depth = SIZE_MAX};
+  TRY(search_count(env, options, "offset", &out->offset));
+  TRY(search_count(env, options, "limit", &out->limit));
+  TRY(search_count(env, options, "retrieval_depth", &out->depth));
+  if (!out->depth) return invalid(env, "search(...): 'retrievalDepth' must be at least 1.");
+  const Json *order = get(options, "sort"), *scores = get(options, "add_fields");
+  const Json *language = get(options, "language_code"), *enhancement = get(options, "query_enhancement");
+  if (order) TRY(search_order(env, order));
+  out->sort = order != NULL;
+  if (scores) TRY(search_scores(env, scores, &out->scores));
+  if (language) {
+    if (!get(language, "stringValue")) return invalid(env, "FS_TEXT_QUERY: language_code must be a language tag");
+    femu_slice_t tag = str(language, "stringValue");
+    if (!language_tag(tag)) return invalid_suffix(env, "Unsupported language_code: ", tag);
+  }
+  if (enhancement && !is(str(enhancement, "stringValue"), "disabled"))
+    return unobserved(env, "FS_TEXT_UNSUPPORTED: query enhancement is not implemented; use disabled");
+  return FEMU_SVC_OK;
+}
+
+static Error search_option_names(const Env *env, const Json *options) {
+  static const char *const known[] = {"query", "offset", "limit", "retrieval_depth", "sort", "add_fields", "language_code", "query_enhancement"};
+  for (size_t i = 0; options && i < options->u.object_val.count; ++i) {
+    size_t j = 0;
+    while (j < sizeof(known) / sizeof(*known) && !is(options->u.object_val.members[i].key, known[j])) ++j;
+    if (j == sizeof(known) / sizeof(*known))
+      return is(options->u.object_val.members[i].key, "select") ? unobserved(env, "FS_TEXT_UNSUPPORTED: search option \"select\"") : UNSUPPORTED;
+  }
+  return FEMU_SVC_OK;
+}
+
+/* Calls and strings of a refused search query, as the recorded text spells them. */
+enum { SEARCH_TEXT_MAX = 8192, SEARCH_STRING_MAX = 4096, SEARCH_NAME_MAX = 64, SEARCH_NODES_MAX = 64, SEARCH_DEPTH_MAX = 16 };
+typedef struct {
+  char *text;
+  size_t len;
+  unsigned nodes;
+} SearchText;
+
+static bool search_text_put(SearchText *out, const void *bytes, size_t len) {
+  if (len > SEARCH_TEXT_MAX - out->len) return false;
+  if (len) memcpy(out->text + out->len, bytes, len);
+  out->len += len;
+  out->text[out->len] = 0;
+  return true;
+}
+
+static bool search_text_value(const Env *env, const Json *value, unsigned depth, SearchText *out) {
+  if (!depth || !out->nodes) return false;
+  --out->nodes;
+  const Json *call = get(value, "functionValue");
+  if (!call) {
+    femu_slice_t text = str(value, "stringValue"), quoted;
+    return get(value, "stringValue") && text.len <= SEARCH_STRING_MAX &&
+           femu_json_write_string(text, env->arena, &quoted) == FEMU_JSON_OK && search_text_put(out, quoted.ptr, quoted.len);
+  }
+  femu_slice_t name = str(call, "name");
+  if (has_options(call) || name.len > SEARCH_NAME_MAX) return false;
+  for (size_t i = 0; i < name.len; ++i) {
+    uint8_t c = name.ptr[i];
+    if (c != '_' && (c < '0' || c > '9') && ((c | 32) < 'a' || (c | 32) > 'z')) return false;
+  }
+  if (!search_text_put(out, name.ptr, name.len) || !search_text_put(out, "(", 1)) return false;
+  const Json *args = get(call, "args");
+  for (size_t i = 0; i < length(args); ++i)
+    if ((i && !search_text_put(out, ", ", 2)) || !search_text_value(env, at(args, i), depth - 1, out)) return false;
+  return search_text_put(out, ")", 1);
+}
+
+static Error search_either(const Env *env, const Json *query) {
+  static const char head[] = "search(...) only supports 'document_matches' or distance based searches like "
+                             "lte(geo_distance(field(STRING), GEO_POINT), NUMBER) but got ";
+  SearchText out = {femu_arena_alloc(env->arena, SEARCH_TEXT_MAX + 1), 0, SEARCH_NODES_MAX};
+  if (!out.text) return OOM;
+  if (search_text_value(env, query, SEARCH_DEPTH_MAX, &out))
+    return invalid_suffix(env, head, femu_slice_from_bytes((const uint8_t *)out.text, out.len));
+  return env->arena->allocation_failed ? OOM : unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string) without function options");
+}
+
+static Error search(const Env *env, const Json *options, femu_slice_t text, Row **rows, size_t *n) {
   Query query;
+  SearchOptions wanted;
   TRY(parse_search(env, text, &query));
+  TRY(search_options(env, options, &wanted));
+  size_t offset = wanted.offset, limit = wanted.limit, depth = wanted.depth;
+  const Json *scores = wanted.scores;
+  bool sort = wanted.sort;
   if (env->production_exact) {
     *env->detail = "FS_TEXT_UNOBSERVED: lexical search and ranking have no recorded production equivalence; productionExact refuses execution";
     return UNSUPPORTED;
@@ -2650,8 +2734,10 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       const Json *fn = get(get(options, "query"), "functionValue");
       if (s != 1 || depth) return UNSUPPORTED;
       if (length(args)) return invalid(env, "FS_TEXT_QUERY: search has no positional arguments");
+      TRY(search_option_names(env, options));
       if (!get(options, "query")) return invalid(env, "FS_TEXT_QUERY: search requires query");
       if (!fn) return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string)");
+      if (is(str(fn, "name"), "or")) return search_either(env, get(options, "query"));
       if (!is(str(fn, "name"), "document_matches") || has_options(fn) ||
           length(get(fn, "args")) != 1)
         return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string) without function options");

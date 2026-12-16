@@ -51,6 +51,55 @@ def value(arg):
         yield from call(inner)
 
 
+def exact(arg):
+    """A value of a search option, which counts as written. Protobuf keeps no map order, so keys are sorted."""
+    (kind, inner), = arg.items()
+    yield kind
+    if kind == "mapValue":
+        for key, child in sorted(inner.get("fields", {}).items()):
+            yield "=" + key
+            yield from exact(child)
+        yield "}"
+    elif kind == "arrayValue":
+        for child in inner.get("values", []):
+            yield from exact(child)
+        yield "]"
+    elif kind == "functionValue":
+        yield inner["name"]
+        for child in inner.get("args", []):
+            yield from exact(child)
+        yield ")"
+    elif isinstance(inner, str):
+        yield "=" + inner
+    else:
+        raise ValueError(arg)
+
+
+def searches(reference):
+    """The refused searches of one collection, per transport. The word that a lone document_matches looks for is free."""
+    requests = json.loads((reference / "conformance/fs-ent-text-refusal-requests.json").read_text())
+    production = json.loads((reference / "conformance/fs-ent-text-production.json").read_text())["programs"]
+    for program in requests["programs"]:
+        for step in program["steps"]:
+            answer = production[program["id"]]["steps"][step["id"]]
+            if step.get("transport") == "grpc":
+                refused, message = answer.get("transport") == "grpc" and answer.get("code") == 3, answer.get("message")
+            else:
+                body = answer.get("body")
+                error = (body[0] if isinstance(body, list) else body or {}).get("error", {})
+                refused, message = answer.get("status") == 400 and error.get("status") == "INVALID_ARGUMENT", error.get("message")
+            if not refused:
+                continue
+            collection, search = step["body"]["structuredPipeline"]["pipeline"]["stages"]
+            if collection["name"] != "collection" or search["name"] != "search" or search["args"] or collection.get("options"):
+                raise ValueError(step)
+            tokens = list(exact({"mapValue": {"fields": search["options"]}}))[1:]
+            lone = tokens.index("=query") + 1
+            if tokens[lone:lone + 3] == ["functionValue", "document_matches", "stringValue"] and tokens[lone + 4] == ")":
+                tokens[lone + 3] = "*"
+            yield message, step.get("transport") == "grpc", tuple(tokens)
+
+
 def functions(reference):
     """Resolve the reference's registry entries, including named module constants."""
     source = reference / "crates/fireemu-core-firestore/src/pipeline_exec"
@@ -188,6 +237,10 @@ def generate(reference):
             raise ValueError("NUL in fixture")
         pattern = ", ".join(json.dumps(token, ensure_ascii=False) for token in tokens)
         lines.append('  {' + json.dumps(message, ensure_ascii=False) + ', (const char *const[]){' + pattern + ', NULL}},')
+    lines += ["};", "static const struct { const char *message; bool grpc; const char *const *tokens; } fs_recorded_searches[] = {"]
+    for message, grpc, tokens in sorted(searches(reference)):
+        pattern = ", ".join(json.dumps(token, ensure_ascii=False) for token in tokens)
+        lines.append(f'  {{{json.dumps(message, ensure_ascii=False)}, {str(grpc).lower()}, (const char *const[]){{{pattern}, NULL}}}},')
     return "\n".join([*lines, "};", ""])
 
 

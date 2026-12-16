@@ -2001,8 +2001,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       if (wrong_type.len)
         return fs_pipeline_error_detail(svc, arena, femu_slice_from_cstr(detail), wrong_type, (femu_slice_t){0}, false, NULL, status, reason, ct, out);
       static const char coercion[] = "Cannot coerce Float64 (";
-      bool unobserved = (!strncmp(detail, "Unsupported language_code: ", 27) && strcmp(detail + 27, "auto") && strcmp(detail + 27, "not a language")) ||
-          !strncmp(detail, "FS_TEXT_QUERY: ", 15) || strncmp(detail, coercion, sizeof(coercion) - 1) == 0;
+      bool unobserved = !strncmp(detail, "FS_TEXT_QUERY: ", 15) || strncmp(detail, coercion, sizeof(coercion) - 1) == 0;
       if (strict_profile && !unobserved)
         unobserved = !fs_shape_recorded(shape_root, detail, producer != NULL);
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(detail), femu_slice_from_cstr(""), unobserved, status, reason, ct, out);

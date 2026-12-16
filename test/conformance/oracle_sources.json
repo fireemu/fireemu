@@ -180,6 +180,9 @@
         "sha256": "2a7518391ed00119d0ec5e5198a5540406d805b6181a84bdfdf8de64a9969964",
         "source": "crates/fireemu-core-firestore/tests/fixtures/lean-index-merge.corpus"
       },
+      "test/data/firestore/pipeline.tsv": {
+        "sha256": "6f280938727e52838b62832b53d618cdc348172e3682079937488864ef0636af"
+      },
       "test/data/pubsub/grpc-oracle.json": {
         "sha256": "22af6e4930248497366360e346fbe6c92c356150814d47cb355a23b3bad0cec1"
       },
