@@ -157,6 +157,41 @@ def check_begin_during_publish(root):
     assert (target / STAMP).read_bytes() == SUCCESS
 
 
+def check_interrupted(root):
+    directory = cache(root)
+    recorded, changed, unrecorded = (f"proof_{name}@{'a' * 64}.ok" for name in ("recorded", "changed", "unrecorded"))
+    assert action(root, "begin", "run.first").stdout.split()[1] == "0"
+    (directory / recorded).write_bytes(SUCCESS)
+    # Nothing was ever completed here, so nothing counts.
+    assert action(root, "begin", "run.second").stdout.split()[1] == "1"
+    (directory / changed).write_bytes(SUCCESS)
+    attempt = action(root, "begin", "run.third").stdout.split()[0]
+    assert action(root, "record", "env-a", attempt, "run.third").returncode == 0
+    assert action(root, "begin", "run.interrupted").stdout.split()[1] == "0"
+    (directory / unrecorded).write_bytes(SUCCESS)
+    (directory / changed).write_bytes(OTHER_SUCCESS)
+    assert action(root, "begin", "run.next").stdout.split()[1] == "2"
+    assert (directory / "seed-recorded").read_text() == recorded + "\n"
+    # The shell side reuses exactly the listed stamps.
+    script = """
+set -eu
+. scripts/verify-lib.sh
+FEMU_LAYER=test FEMU_NO_CACHE=0 FEMU_SCRIPT_ID=x FEMU_CACHE_DIR=$1 FEMU_SCRATCH=$1 FEMU_TRUSTED_STAMPS=$1/list
+for label in listed other; do
+  stamp="$label@$(printf '%s\\n%s\\n' key x | femu_sha256_stdin).ok"
+  echo ok >"$1/$stamp"
+  [ "$label" = other ] || echo "$stamp" >"$1/list"
+done
+femu_run_job 1 listed key false
+femu_run_job 2 other key false
+cat "$1/001.rc" "$1/002.rc"
+"""
+    work = root / "jobs"
+    work.mkdir()
+    result = subprocess.run(["sh", "-c", script, "sh", str(work)], cwd=WORKSPACE, capture_output=True, text=True)
+    assert result.returncode == 0 and result.stdout.split() == ["0", "1"], result
+
+
 def check_registry(root):
     """Exercise the production registries without running or caching a proof."""
     scripts = root / "scripts"
@@ -269,11 +304,14 @@ def main():
         record(root)
         older = action(root, "begin", "run.older").stdout.split()
         newer = action(root, "begin", "run.newer").stdout.split()
-        assert [older[1], newer[1]] == ["0", "1"]
+        assert [older[1], newer[1]] == ["0", "2"]
         assert action(root, "record", "env-a", older[0], "run.older").returncode == 1
         recovery = action(root, "begin", "run.recovery")
-        assert recovery.returncode == 0 and recovery.stdout.split()[1] == "1"
-    print("Earlier completion and cache-only recovery rejected")
+        assert recovery.returncode == 0 and recovery.stdout.split()[1] == "2"
+    print("Earlier completion rejected")
+    with tempfile.TemporaryDirectory(prefix="femu-cbmc-interrupted-check-") as path:
+        check_interrupted(Path(path))
+    print("After an interruption only unchanged stamps of the last completed attempt count")
     with tempfile.TemporaryDirectory(prefix="femu-cbmc-seed-lock-check-") as path:
         check_begin_during_publish(Path(path))
     print("A later begin waits for publication without withdrawing imported evidence")

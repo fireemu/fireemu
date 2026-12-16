@@ -5,6 +5,8 @@
 #   sh scripts/verify-all.sh --no-cache     すべて検証し直す（リリース前・ツール更新後）
 #   sh scripts/verify-all.sh --conformance  上記に加え、外部適合性検査（conformance、参照バイナリ指定時は conformance-reference）を実行
 #   sh scripts/verify-all.sh --all          上記に加え、時間がかかる VM/全製品E2E 適合性検査（conformance-slow）も実行
+#   sh scripts/verify-all.sh --milestone    mainへのマージ前の全検証。diff-testの代わりに適合レポート全項目（diff-testと公開RESTを含む）と
+#                                           Linux GCCのビルドを流す。どの試験も1回だけ流れる。FEMU_REFERENCE_REPOとFEMU_FIREEMU_REFERENCEが要る
 #
 # 形式検証（PICT / TLA+ / SMT / F* / PAL / CBMC）は互いに独立なので同時に走らせる。
 # The default build order is serial. An up-to-date CLI can also serve the differential oracle while sanitizer checks run.
@@ -19,17 +21,32 @@ fi
 pass_args=""
 with_conformance=${FEMU_VERIFY_CONFORMANCE:-0}
 with_slow=${FEMU_VERIFY_SLOW:-0}
+milestone=0
 for arg in "$@"; do
   case "$arg" in
     --no-cache|--force) pass_args="--no-cache" ;;
     --conformance) with_conformance=1 ;;
     --all) with_conformance=1; with_slow=1 ;;
+    --milestone) milestone=1 ;;
     *)
-      echo "Unknown option: $arg (supported: --no-cache, --conformance, --all)" >&2
+      echo "Unknown option: $arg (supported: --no-cache, --conformance, --all, --milestone)" >&2
       exit 1
       ;;
   esac
 done
+
+if [ "$milestone" = 1 ]; then
+  if [ "$with_conformance" = 1 ]; then
+    echo "--milestone already covers --conformance and --all." >&2
+    exit 1
+  fi
+  if [ ! -d "${FEMU_REFERENCE_REPO:-}" ] || [ ! -x "${FEMU_FIREEMU_REFERENCE:-}" ]; then
+    echo "--milestone needs FEMU_REFERENCE_REPO and FEMU_FIREEMU_REFERENCE." >&2
+    exit 1
+  fi
+  FEMU_PICT_CACHE=${FEMU_PICT_CACHE:-1}
+  export FEMU_PICT_CACHE
+fi
 
 mkdir -p build
 logs=$(mktemp -d build/verify-all.XXXXXX)
@@ -79,7 +96,7 @@ run_make_chain() {
   grep -q '^ok ' "$logs/test.status" || return 0
 
   diff_pid=""
-  if can_overlap_diff; then
+  if [ "$milestone" = 0 ] && can_overlap_diff; then
     run_layer diff-test make diff-test &
     diff_pid=$!
   fi
@@ -90,6 +107,11 @@ run_make_chain() {
   if [ -n "$diff_pid" ]; then
     # Always join the oracle, including when a sanitizer check failed.
     wait "$diff_pid"
+  elif [ "$milestone" = 1 ] && grep -q '^ok ' "$logs/$target.status"; then
+    run_layer linux-gcc make verify-linux-gcc &
+    linux_pid=$!
+    run_layer report sh scripts/with-port-lock.sh sh scripts/run-full-report.sh
+    wait "$linux_pid"
   elif grep -q '^ok ' "$logs/$target.status"; then
     run_layer diff-test make diff-test
   fi
@@ -128,6 +150,8 @@ for pid in $pids; do
 done
 pids=""
 
+last_layers="diff-test"
+if [ "$milestone" = 1 ]; then last_layers="report linux-gcc"; fi
 extra_layers=""
 if [ "$with_conformance" = 1 ]; then
   extra_layers="conformance"
@@ -140,7 +164,7 @@ if [ "$with_conformance" = 1 ]; then
 fi
 
 failed=0
-for name in verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test-cbmc-program test test-asan test-leaks fuzz-replay diff-test $extra_layers; do
+for name in verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test-cbmc-program test test-asan test-leaks fuzz-replay $last_layers $extra_layers; do
   if [ ! -f "$logs/$name.status" ]; then
     printf '%-14s SKIPPED (an earlier build step failed)\n' "$name"
     failed=1
