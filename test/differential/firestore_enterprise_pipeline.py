@@ -325,9 +325,9 @@ def case(binary, profile):
                 # No stored value is 32 levels deep, so the path removes nothing.
                 deep = {"name": "remove_fields", "args": [{"fieldReferenceValue": ".".join(["v"] * 32)}]}
                 assert run([empty, deep])[0] == 200
-                if binary == BINARIES[1]:
-                    for unsupported in ([remove, select], [select, remove]):
-                        assert run(unsupported)[0] == 501
+                for i, steps in enumerate(([remove, select], [select, remove], [sort, remove, select], [sort, select, remove])):
+                    result[f"projection_{i}"] = run(steps)
+                    assert result[f"projection_{i}"][0] == 200
                 return result
             if cli_args.sort_name_only:
                 for name, n in [("aa", 4), ("z", 3)]:

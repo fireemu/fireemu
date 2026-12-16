@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Style: camel, snake
+Position: plain, union, empty, where

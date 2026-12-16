@@ -35,7 +35,9 @@ femu_svc_err_t femu_pipeline_wrong_number(const femu_pipeline_env_t *env, femu_s
 int femu_pipeline_name_cmp(femu_slice_t a, femu_slice_t b);
 femu_svc_err_t femu_pipeline_sort_value(const femu_pipeline_env_t *env, const femu_fs_doc_t *row,
                                         const femu_json_val_t *expr, femu_value_t *out);
+femu_svc_err_t femu_pipeline_select_missing(femu_value_t *fields, femu_slice_t path, femu_arena_t *arena);
 bool femu_pipeline_extended(const femu_json_val_t *stages);
+uint64_t femu_pipeline_expression_seed(uint64_t seed, uint64_t request);
 femu_svc_err_t femu_pipeline_transform(const femu_pipeline_env_t *env, const femu_json_val_t *stages,
                                       femu_fs_doc_t **docs, size_t *count);
 #endif

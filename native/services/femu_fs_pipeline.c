@@ -84,14 +84,19 @@ static const Json *aliases(const Json *arg) {
 }
 
 bool femu_pipeline_extended(const Json *stages) {
-  bool sorted = false;
+  bool sorted = false, selected = false, removed = false;
   for (size_t i = 1; i < length(stages); ++i) {
     const Json *step = at(stages, i);
     femu_slice_t name = str(step, "name");
     if (is(name, "sort")) {
       if (sorted) return true;
       sorted = true;
+    } else if (is(name, "remove_fields")) {
+      if (selected) return true;
+      removed = true;
     } else if (is(name, "select")) {
+      if (removed) return true;
+      selected = true;
       const Json *fields = aliases(at(get(step, "args"), 0));
       if (fields) for (size_t j = 0; j < fields->u.object_val.count; ++j)
         if (!get(fields->u.object_val.members[j].value, "fieldReferenceValue")) return true;
@@ -885,7 +890,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   }
   femu_slice_t path = str(expr, "fieldReferenceValue");
   if (path.len) {
-    if (is(path, "__name__") && row->name.len) {
+    if ((is(path, "__name__") || is(path, "`__name__`")) && row->name.len) {
       *out = (Value){.kind = FEMU_VAL_REFERENCE, .u.slice_val = row->name};
       return FEMU_SVC_OK;
     }
@@ -903,7 +908,6 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   const Json *args = get(fn, "args");
   femu_slice_t op = str(fn, "name");
   size_t n = length(args);
-  if (has_options(fn)) return UNSUPPORTED;
   if (is(op, "score")) return invalid(env, "The 'score' function can only be used in the search(...) stage.");
   if (!n && is(op, "current_timestamp")) {
     *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = env->now};
@@ -1258,7 +1262,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   return FEMU_SVC_OK;
 }
 
-static Error project(const Env *env, const Row *row, const Json *fields, bool group, Value *map) {
+static Error project(const Env *env, const Row *row, const Json *fields, bool group, bool select, Value *map) {
   if (!fields || fields->u.object_val.count > 64) return INVALID;
   for (size_t j = 0; j < fields->u.object_val.count; ++j) {
     const femu_json_member_t *item = &fields->u.object_val.members[j];
@@ -1270,7 +1274,8 @@ static Error project(const Env *env, const Row *row, const Json *fields, bool gr
       return femu_pipeline_unknown_function(env, op);
     }
     if (rc != FEMU_SVC_OK) return rc;
-    TRY(env->assign(map, item->key, absent && !group ? NULL : &v, env->arena));
+    if (absent && select) TRY(femu_pipeline_select_missing(map, item->key, env->arena));
+    else TRY(env->assign(map, item->key, absent && !group ? NULL : &v, env->arena));
   }
   return FEMU_SVC_OK;
 }
@@ -1379,7 +1384,7 @@ static Error group_rows(const Env *env, const Json *fields, const Json *acc, Row
   }
   for (size_t i = 0; i < *n; ++i) {
     Value map = {.kind = FEMU_VAL_MAP};
-    TRY(project(env, &(*rows)[i], fields, true, &map));
+    TRY(project(env, &(*rows)[i], fields, true, false, &map));
     femu_slice_t k;
     TRY(key(env, &map, &k));
     size_t bucket = femu_crc32_ieee(k) % cap;
@@ -2020,7 +2025,6 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       if (is(op, "limit")) *n = cut;
       else if (cut) { *rows += cut; *n -= cut; }
     } else if (is(op, "sort")) {
-      if (!length(args)) return INVALID;
       TRY(env->sort(env, *rows, *n, args));
     } else if (is(op, "aggregate") || is(op, "distinct")) {
       bool aggregate = is(op, "aggregate");
@@ -2065,7 +2069,7 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       for (size_t i = 0; i < *n; ++i) {
         Row *r = &(*rows)[i];
         Value map = select ? (Value){.kind = FEMU_VAL_MAP} : r->fields_map;
-        TRY(project(env, r, fields, false, &map));
+        TRY(project(env, r, fields, false, select, &map));
         if (select) *r = (Row){0};
         r->fields_map = map;
       }
@@ -2102,9 +2106,11 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
   return FEMU_SVC_OK;
 }
 
+uint64_t femu_pipeline_expression_seed(uint64_t seed, uint64_t request) {
+  uint64_t state = (seed ^ UINT64_C(0x0045585052524e47)) + request * UINT64_C(0x9e3779b97f4a7c15);
+  return splitmix(&state);
+}
+
 Error femu_pipeline_transform(const Env *env, const Json *stages, Row **rows, size_t *count) {
-  uint64_t state = (env->daemon_seed ^ UINT64_C(0x0045585052524e47)) +
-                   *env->expression_rng * UINT64_C(0x9e3779b97f4a7c15);
-  *env->expression_rng = splitmix(&state);
   return transform(env, stages, rows, count, 0);
 }

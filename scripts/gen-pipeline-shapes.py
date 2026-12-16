@@ -8,7 +8,7 @@ import re
 
 TABLE = Path(__file__).resolve().parents[1] / "native/services/femu_pipeline_shapes.inc"
 REFUSALS = ("Stage 'sort(", "Expected ordering[", "Order ", "Expected Order.direction ",
-            "Unsupported direction ", "The function 'nope' ", "Stage 'aggregate(", "Stage 'distinct(", "Expected accumulators ", "Expected groups ",
+            "Unsupported direction ", "The function '", "Stage 'aggregate(", "Stage 'distinct(", "Expected accumulators ", "Expected groups ",
             "Expected limit ", "Expected fields to be ", "Field __type__ ", "Vector ",
             "Value type is not supported: ", "field name '", "The 'select(...)' stage requires")
 
