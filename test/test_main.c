@@ -21132,6 +21132,16 @@ static void check_pipeline_wire_errors(void) {
     CHECK(fsc_has(body, strict ? "fieldViolations" : "Payload isn't valid for request."));
     CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", "{}", &body) == 400U);
     CHECK(fsc_has(body, "\"Pipeline cannot be empty.\""));
+    char request[8704];
+    for (unsigned over = 0; over < 2; ++over) {
+      snprintf(request, sizeof(request),
+               "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/pipe\"}]},"
+               "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"functionValue\":{\"name\":\"exists\","
+               "\"args\":[{\"stringValue\":\"%08191d%s\"}]}}}}}]}]}}}", 0, over ? "\xe2\x82\xac" "END" : "Z");
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (strict ? 501U : 400U));
+      CHECK(fsc_has(body, over ? "000...\\\" for function" : "000Z\\\" for function"));
+      CHECK(!fsc_has(body, "END"));
+    }
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
       char expected[512];
       snprintf(expected, sizeof(expected), "[{\"error\":{\"code\":%u,\"message\":\"%s%s\",\"status\":\"%s\"}}]",

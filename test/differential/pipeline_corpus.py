@@ -7,7 +7,7 @@ Only time metadata varies. The default seed and request order reproduce random s
 """
 
 import argparse
-import itertools
+import base64
 import csv
 import http.client
 import itertools
@@ -743,6 +743,7 @@ SCALARS = {
     "doubleValue": lambda v: b"\x19" + struct.pack("<d", float(v)),
     "referenceValue": lambda v: lf(5, v),
     "stringValue": lambda v: lf(17, v),
+    "bytesValue": lambda v: lf(18, base64.b64decode(v)),
     "fieldReferenceValue": lambda v: lf(19, v),
     "variableReferenceValue": lambda v: lf(22, v),
 }
@@ -1237,6 +1238,45 @@ def pipeline_expressions(profile):
             }[op]
             case = {f"pict {op} {row['Rows']}": pipeline(odd if row["Rows"] == "yes" else empty, step)}
             requests.update(over_grpc(case) if row["Transport"] == "GRPC" else case)
+    probes = {}
+
+    def probe(label, expr):
+        for rows, source in [("rows", odd), ("none", empty)]:
+            probes[f"operand {label} {rows}"] = pipeline(source, select({"x": expr}))
+
+    for inner in ("document_id", "not", "string_concat"):
+        bad = function(inner, ONE, ONE) if inner == "string_concat" else function(inner, ONE)
+        for op, args in [
+            ("is_error", [bad]), ("if_error", [bad, ONE]),
+            ("and", [constants["f"], bad]), ("or", [constants["t"], bad]),
+            ("nor", [constants["t"], bad]), ("xor", [constants["t"], bad]),
+            ("conditional", [constants["t"], ONE, bad]), ("switch_on", [constants["f"], bad, ONE]),
+            ("coalesce", [ONE, bad]), ("if_null", [ONE, bad]), ("if_absent", [ONE, bad]),
+        ]:
+            probe(f"{op} {inner}", function(op, *args))
+    for op in ("and", "or", "nor", "xor"):
+        deciding = constants["f" if op == "and" else "t"]
+        for inner in ("not", "string_concat"):
+            bad = function(inner, field_ref("z")) if inner == "not" else function(inner, field_ref("z"), ONE)
+            probe(f"{op} row {inner} last", function(op, deciding, bad))
+            probe(f"{op} row {inner} first", function(op, bad, deciding))
+    deep = ONE
+    for _ in range(18):
+        deep = {"arrayValue": {"values": [deep]}}
+    for op in ("exists", "is_absent"):
+        for label, value in [("del", string_value("a\x7fb")), ("c1", string_value("a\u0085b")),
+                             ("quote", string_value('a"b')), ("long", string_value("x" * 8192)), ("deep", deep)]:
+            probe(f"{op} {label}", function(op, value))
+    constants["b"] = string_value("bad")
+    for op, cases in [
+        ("split", "y"), ("array_contains_all", "in ni"), ("substring", "iin"),
+        ("array_get", "ad"), ("array_first_n", "ad"), ("timestamp_subtract", "ibi ihi"),
+        ("trunc", "id s"), ("map_set", "nii"),
+    ]:
+        for kinds in cases.split():
+            probe(f"{op} {kinds}", function(op, *(constants[k] for k in kinds)))
+    requests.update(probes)
+    requests.update(over_grpc(probes))
     return {**requests, **over_grpc({k: v for k, v in requests.items() if k.startswith(("sort ", "where ", "types exists v", "types is_absent v"))})}
 
 

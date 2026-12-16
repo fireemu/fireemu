@@ -654,7 +654,10 @@ typedef enum {
 
 typedef enum {
   SCALAR, RECORDED_STRING, FLOAT_INPUT, GENERIC, VECTOR_INPUT, NEGATE, CONSTANT,
-  ACCESS, ARRAY_JOIN, MERGE, REMOVE, GET_MAP, CONTROL, ARRAY_COUNT, LOGIC, EXTREMA, SET_MAP, JOIN, INDEX, INDEX_ALL, CONTAINS, CONCAT, CALENDAR, SHIFT, DIFFERENCE, STRING_TEST
+  ACCESS, ARRAY_JOIN, ARRAY_COUNT, JOIN, INDEX, INDEX_ALL, CONTAINS,
+  MERGE, REMOVE, GET_MAP, SET_MAP,
+  CONTROL, LOGIC, EXTREMA, CONCAT, STRING_TEST,
+  CALENDAR, SHIFT, DIFFERENCE
 } Policy;
 
 typedef struct {
@@ -668,71 +671,121 @@ typedef struct {
 #define BINARY(name, policy, a, b) {name, policy, a, b, ANY_VALUE, NULL}
 #define TERNARY(name, policy, a, b, c) {name, policy, a, b, c, NULL}
 static const Signature signatures[] = {
-  BINARY("maximum_n", ARRAY_COUNT, ARRAY, INTEGER), BINARY("minimum_n", ARRAY_COUNT, ARRAY, INTEGER),
-  BINARY("array_index_of_all", INDEX_ALL, ARRAY, ANY_VALUE),
-  TERNARY("array_index_of", INDEX, ARRAY, ANY_VALUE, TEXT),
-  TERNARY("join", JOIN, ARRAY, TEXT, TEXT), BINARY("map_set", SET_MAP, MAP, TEXT),
-  BINARY("concat", CONCAT, ANY_VALUE, ANY_VALUE),
-  TERNARY("timestamp_trunc", CALENDAR, TIME, TEXT, TEXT), TERNARY("timestamp_extract", CALENDAR, TIME, TEXT, TEXT),
-  TERNARY("timestamp_add", SHIFT, TIME, TEXT, INTEGER), TERNARY("timestamp_subtract", SHIFT, TIME, TEXT, INTEGER),
-  TERNARY("timestamp_diff", DIFFERENCE, TIME, TIME, TEXT),
-  UNARY("namespace", GENERIC, REF), UNARY("storage_size", GENERIC, TEXT),
-  UNARY("reverse", GENERIC, REVERSIBLE), UNARY("length", GENERIC, SIZED),
-  BINARY("has_ancestor", GENERIC, REF, REF), BINARY("replace_document_id", GENERIC, REF, TEXT),
-  BINARY("get_field", GENERIC, MAP, TEXT), BINARY("offset", GENERIC, ARRAY, INTEGER),
-  BINARY("cmp", GENERIC, INTEGER, INTEGER), TERNARY("reference_slice", GENERIC, REF, INTEGER, INTEGER),
-  BINARY("string_concat", GENERIC, TEXT, TEXT),
-  UNARY("array_reverse", CONSTANT, ARRAY), UNARY("array_length", ACCESS, ARRAY),
-  {"array_first", ACCESS, ARRAY, ANY_VALUE, ANY_VALUE, "first"},
-  {"array_last", ACCESS, ARRAY, ANY_VALUE, ANY_VALUE, "last"},
-  BINARY("array_get", ACCESS, ARRAY, INTEGER), BINARY("array_concat", ARRAY_JOIN, ARRAY, ARRAY),
-  BINARY("array_first_n", ARRAY_COUNT, ARRAY, INTEGER), BINARY("array_last_n", ARRAY_COUNT, ARRAY, INTEGER),
-  TERNARY("array_slice", ARRAY_COUNT, ARRAY, INTEGER, INTEGER),
-  UNARY("map_keys", CONSTANT, MAP), UNARY("map_values", CONSTANT, MAP), UNARY("map_entries", CONSTANT, MAP),
-  BINARY("map_merge", MERGE, MAP, MAP), BINARY("map_remove", REMOVE, MAP, TEXT),
-  BINARY("map_get", GET_MAP, MAP, TEXT),
-  UNARY("document_id", CONSTANT, REF), UNARY("collection_id", CONSTANT, REF), UNARY("parent", CONSTANT, REF),
-  UNARY("not", CONSTANT, BOOL), UNARY("switch_on", CONTROL, BOOL), UNARY("conditional", CONTROL, BOOL),
+  UNARY("abs", SCALAR, NUMBER),
+  BINARY("add", SCALAR, NUMBER, NUMBER),
+  BINARY("array_concat", ARRAY_JOIN, ARRAY, ARRAY),
   BINARY("array_contains", LOGIC, ARRAY, ANY_VALUE),
-  BINARY("array_contains_all", CONTAINS, ARRAY, ARRAY), BINARY("array_contains_any", CONTAINS, ARRAY, ARRAY),
+  BINARY("array_contains_all", CONTAINS, ARRAY, ARRAY),
+  BINARY("array_contains_any", CONTAINS, ARRAY, ARRAY),
+  {"array_first", ACCESS, ARRAY, ANY_VALUE, ANY_VALUE, "first"},
+  BINARY("array_first_n", ARRAY_COUNT, ARRAY, INTEGER),
+  BINARY("array_get", ACCESS, ARRAY, INTEGER),
+  TERNARY("array_index_of", INDEX, ARRAY, ANY_VALUE, TEXT),
+  BINARY("array_index_of_all", INDEX_ALL, ARRAY, ANY_VALUE),
+  {"array_last", ACCESS, ARRAY, ANY_VALUE, ANY_VALUE, "last"},
+  BINARY("array_last_n", ARRAY_COUNT, ARRAY, INTEGER),
+  UNARY("array_length", ACCESS, ARRAY),
+  UNARY("array_reverse", CONSTANT, ARRAY),
+  TERNARY("array_slice", ARRAY_COUNT, ARRAY, INTEGER, INTEGER),
+  UNARY("byte_length", RECORDED_STRING, TEXT),
+  UNARY("ceil", SCALAR, NUMBER),
+  UNARY("char_length", SCALAR, TEXT),
+  BINARY("cmp", GENERIC, INTEGER, INTEGER),
+  UNARY("collection_id", CONSTANT, REF),
+  BINARY("concat", CONCAT, ANY_VALUE, ANY_VALUE),
+  UNARY("conditional", CONTROL, BOOL),
+  BINARY("cosine_distance", VECTOR_INPUT, VECTOR, VECTOR),
+  BINARY("divide", SCALAR, NUMBER, NUMBER),
+  UNARY("document_id", CONSTANT, REF),
+  BINARY("dot_product", VECTOR_INPUT, VECTOR, VECTOR),
+  BINARY("ends_with", STRING_TEST, TEXT, TEXT),
   {"equal_any", LOGIC, ANY_VALUE, ARRAY, ANY_VALUE, "eq_any"},
+  BINARY("euclidean_distance", VECTOR_INPUT, VECTOR, VECTOR),
+  UNARY("exp", FLOAT_INPUT, NUMBER),
+  UNARY("floor", SCALAR, NUMBER),
+  BINARY("get_field", GENERIC, MAP, TEXT),
+  BINARY("has_ancestor", GENERIC, REF, REF),
+  TERNARY("join", JOIN, ARRAY, TEXT, TEXT),
+  UNARY("length", GENERIC, SIZED),
+  BINARY("like", SCALAR, TEXT, TEXT),
+  UNARY("ln", FLOAT_INPUT, NUMBER),
+  BINARY("log", FLOAT_INPUT, NUMBER, NUMBER),
+  UNARY("log10", FLOAT_INPUT, NUMBER),
+  BINARY("ltrim", SCALAR, TEXT_BYTES, TEXT_BYTES),
+  UNARY("map_entries", CONSTANT, MAP),
+  BINARY("map_get", GET_MAP, MAP, TEXT),
+  UNARY("map_keys", CONSTANT, MAP),
+  BINARY("map_merge", MERGE, MAP, MAP),
+  BINARY("map_remove", REMOVE, MAP, TEXT),
+  BINARY("map_set", SET_MAP, MAP, TEXT),
+  UNARY("map_values", CONSTANT, MAP),
+  UNARY("maximum", EXTREMA, ARRAY),
+  BINARY("maximum_n", ARRAY_COUNT, ARRAY, INTEGER),
+  UNARY("minimum", EXTREMA, ARRAY),
+  BINARY("minimum_n", ARRAY_COUNT, ARRAY, INTEGER),
+  BINARY("mod", SCALAR, NUMBER, NUMBER),
+  BINARY("multiply", SCALAR, NUMBER, NUMBER),
+  UNARY("namespace", GENERIC, REF),
+  UNARY("negate", NEGATE, NUMBER),
+  UNARY("not", CONSTANT, BOOL),
   {"not_equal_any", LOGIC, ANY_VALUE, ARRAY, ANY_VALUE, "eq_any"},
-  UNARY("minimum", EXTREMA, ARRAY), UNARY("maximum", EXTREMA, ARRAY), UNARY("sum", EXTREMA, ARRAY),
-  UNARY("negate", NEGATE, NUMBER), UNARY("abs", SCALAR, NUMBER),
-  UNARY("ceil", SCALAR, NUMBER), UNARY("floor", SCALAR, NUMBER),
-  UNARY("sqrt", FLOAT_INPUT, NUMBER), UNARY("exp", FLOAT_INPUT, NUMBER),
-  UNARY("ln", FLOAT_INPUT, NUMBER), UNARY("log10", FLOAT_INPUT, NUMBER),
-  BINARY("log", FLOAT_INPUT, NUMBER, NUMBER), BINARY("trunc", FLOAT_INPUT, NUMBER, INTEGER),
-  BINARY("add", SCALAR, NUMBER, NUMBER), BINARY("subtract", SCALAR, NUMBER, NUMBER),
-  BINARY("multiply", SCALAR, NUMBER, NUMBER), BINARY("divide", SCALAR, NUMBER, NUMBER),
-  BINARY("mod", SCALAR, NUMBER, NUMBER), BINARY("pow", SCALAR, NUMBER, NUMBER),
+  BINARY("offset", GENERIC, ARRAY, INTEGER),
+  UNARY("parent", CONSTANT, REF),
+  BINARY("pow", SCALAR, NUMBER, NUMBER),
+  TERNARY("reference_slice", GENERIC, REF, INTEGER, INTEGER),
+  BINARY("regex_contains", SCALAR, TEXT, REGEX),
+  BINARY("regex_find", SCALAR, TEXT, REGEX),
+  BINARY("regex_find_all", SCALAR, TEXT, REGEX),
+  BINARY("regex_match", SCALAR, TEXT, REGEX),
+  BINARY("replace_document_id", GENERIC, REF, TEXT),
+  UNARY("reverse", GENERIC, REVERSIBLE),
   BINARY("round", SCALAR, NUMBER, INTEGER),
-  UNARY("to_lower", SCALAR, TEXT_BYTES), UNARY("to_upper", SCALAR, TEXT_BYTES),
-  UNARY("char_length", SCALAR, TEXT), UNARY("byte_length", RECORDED_STRING, TEXT),
-  UNARY("string_reverse", RECORDED_STRING, TEXT), BINARY("string_repeat", RECORDED_STRING, TEXT, INTEGER),
+  BINARY("rtrim", SCALAR, TEXT_BYTES, TEXT_BYTES),
+  BINARY("split", SCALAR, SPLIT_TEXT, SPLIT_TEXT),
+  UNARY("sqrt", FLOAT_INPUT, NUMBER),
+  BINARY("starts_with", STRING_TEST, TEXT, TEXT),
+  UNARY("storage_size", GENERIC, TEXT),
+  BINARY("string_concat", GENERIC, TEXT, TEXT),
+  BINARY("string_contains", STRING_TEST, TEXT, TEXT),
   BINARY("string_index_of", RECORDED_STRING, TEXT, TEXT),
-  TERNARY("string_replace_one", RECORDED_STRING, TEXT, TEXT, TEXT),
+  BINARY("string_repeat", RECORDED_STRING, TEXT, INTEGER),
   TERNARY("string_replace_all", RECORDED_STRING, TEXT, TEXT, TEXT),
-  BINARY("starts_with", STRING_TEST, TEXT, TEXT), BINARY("ends_with", STRING_TEST, TEXT, TEXT),
-  BINARY("string_contains", STRING_TEST, TEXT, TEXT), BINARY("like", SCALAR, TEXT, TEXT),
-  BINARY("regex_match", SCALAR, TEXT, REGEX), BINARY("regex_contains", SCALAR, TEXT, REGEX),
-  BINARY("regex_find", SCALAR, TEXT, REGEX), BINARY("regex_find_all", SCALAR, TEXT, REGEX),
-  BINARY("trim", SCALAR, TEXT_BYTES, TEXT_BYTES), BINARY("ltrim", SCALAR, TEXT_BYTES, TEXT_BYTES),
-  BINARY("rtrim", SCALAR, TEXT_BYTES, TEXT_BYTES), BINARY("split", SCALAR, SPLIT_TEXT, SPLIT_TEXT),
+  TERNARY("string_replace_one", RECORDED_STRING, TEXT, TEXT, TEXT),
+  UNARY("string_reverse", RECORDED_STRING, TEXT),
   TERNARY("substring", SCALAR, TEXT_BYTES, INTEGER, INTEGER),
-  UNARY("unix_micros_to_timestamp", SCALAR, INTEGER), UNARY("unix_millis_to_timestamp", SCALAR, INTEGER),
-  UNARY("unix_seconds_to_timestamp", SCALAR, INTEGER), UNARY("timestamp_to_unix_seconds", SCALAR, TIME),
-  UNARY("timestamp_to_unix_millis", SCALAR, TIME), UNARY("timestamp_to_unix_micros", SCALAR, TIME),
-  UNARY("vector_length", VECTOR_INPUT, VECTOR), BINARY("dot_product", VECTOR_INPUT, VECTOR, VECTOR),
-  BINARY("cosine_distance", VECTOR_INPUT, VECTOR, VECTOR), BINARY("euclidean_distance", VECTOR_INPUT, VECTOR, VECTOR),
+  BINARY("subtract", SCALAR, NUMBER, NUMBER),
+  UNARY("sum", EXTREMA, ARRAY),
+  UNARY("switch_on", CONTROL, BOOL),
+  TERNARY("timestamp_add", SHIFT, TIME, TEXT, INTEGER),
+  TERNARY("timestamp_diff", DIFFERENCE, TIME, TIME, TEXT),
+  TERNARY("timestamp_extract", CALENDAR, TIME, TEXT, TEXT),
+  TERNARY("timestamp_subtract", SHIFT, TIME, TEXT, INTEGER),
+  UNARY("timestamp_to_unix_micros", SCALAR, TIME),
+  UNARY("timestamp_to_unix_millis", SCALAR, TIME),
+  UNARY("timestamp_to_unix_seconds", SCALAR, TIME),
+  TERNARY("timestamp_trunc", CALENDAR, TIME, TEXT, TEXT),
+  UNARY("to_lower", SCALAR, TEXT_BYTES),
+  UNARY("to_upper", SCALAR, TEXT_BYTES),
+  BINARY("trim", SCALAR, TEXT_BYTES, TEXT_BYTES),
+  BINARY("trunc", FLOAT_INPUT, NUMBER, INTEGER),
+  UNARY("unix_micros_to_timestamp", SCALAR, INTEGER),
+  UNARY("unix_millis_to_timestamp", SCALAR, INTEGER),
+  UNARY("unix_seconds_to_timestamp", SCALAR, INTEGER),
+  UNARY("vector_length", VECTOR_INPUT, VECTOR),
 };
 #undef UNARY
 #undef BINARY
 #undef TERNARY
 
 static const Signature *signature(femu_slice_t op) {
-  for (size_t i = 0; i < sizeof(signatures) / sizeof(*signatures); ++i)
-    if (is(op, signatures[i].name)) return &signatures[i];
+  size_t lo = 0, hi = sizeof(signatures) / sizeof(*signatures);
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    int order = femu_slice_cmp(op, femu_slice_from_cstr(signatures[mid].name));
+    if (!order) return &signatures[mid];
+    if (order < 0) hi = mid;
+    else lo = mid + 1;
+  }
   return NULL;
 }
 
@@ -764,87 +817,98 @@ static Error refusal(const Env *env, const char *name, const char *reason) {
   return unobserved(env, text);
 }
 
-/* Check all eager arguments before propagating null. The first wrong argument supplies the diagnostic. */
-static Error check_arguments(const Env *env, const Signature *sig, const Value *v, const bool *absent, size_t n, bool *done) {
-  static const char *const labels[] = {
-    NULL, "Number", "Int64", "String", "String | Bytes", "String or Regex", "Array", "Map",
-    "Boolean", "Reference", "Timestamp", NULL, NULL, NULL, "String"
-  };
-  const char *name = sig->diagnostic ? sig->diagnostic : sig->name;
+static const char *const parameter_labels[] = {
+  NULL, "Number", "Int64", "String", "String | Bytes", "String or Regex", "Array", "Map",
+  "Boolean", "Reference", "Timestamp", NULL, NULL, NULL, "String"
+};
+
+typedef struct {
+  size_t wrong, first;
+  bool missing;
+  Parameter expected;
+} ArgumentIssues;
+
+static Error check_concat(const Env *env, const char *name, const Value *v, size_t n, bool *done) {
+  const char *label = NULL;
+  femu_val_kind_t kind = FEMU_VAL_NULL;
+  for (size_t i = 0; i < n; ++i) if (v[i].kind == FEMU_VAL_NULL) *done = true;
+  for (size_t i = 0; i < n; ++i) {
+    if (v[i].kind == FEMU_VAL_NULL) continue;
+    if (!label) {
+      kind = v[i].kind;
+      if (!accepts(REVERSIBLE, v[i]))
+        return env->strict ? refusal(env, name, "an argument that is no string, bytes or array") :
+            femu_pipeline_wrong_type(env, name, "STRING", kind);
+      label = kind == FEMU_VAL_STRING ? "STRING" : kind == FEMU_VAL_ARRAY ? "ARRAY" : "BYTES";
+    } else if (v[i].kind != kind) {
+      if (env->strict && (kind != FEMU_VAL_STRING || *done))
+        return refusal(env, name, "an argument of another type than the first");
+      return femu_pipeline_wrong_type(env, name, label, v[i].kind);
+    }
+  }
+  return FEMU_SVC_OK;
+}
+
+static Error check_index_all(const Env *env, const char *name, const Value *v) {
+  if (!accepts(ARRAY, v[0]) || !accepts(INTEGER, v[1])) return refusal(env, name, "unrecorded argument or element types");
+  for (size_t i = 0; i < v[0].u.array_val.count; ++i)
+    if (!accepts(INTEGER, v[0].u.array_val.items[i])) return refusal(env, name, "unrecorded argument or element types");
+  return FEMU_SVC_OK;
+}
+
+static Error check_time_unit(const Env *env, const char *name, Policy policy, const Value *v) {
+#define TIME_UNITS "microsecond, millisecond, second, minute, hour, day"
+#define CALENDAR_UNITS "week, week(monday), week(tuesday), week(wednesday), week(thursday), week(friday), week(saturday), week(sunday), isoweek, month, quarter, year, isoyear"
+  bool extract = !strcmp(name, "timestamp_extract");
+  const char *arg = policy != CALENDAR ? "unit" : extract ? "part" : "granularity";
+  const char *list = policy != CALENDAR ? TIME_UNITS :
+      extract ? TIME_UNITS "ofweek, day, dayofyear, " CALENDAR_UNITS : TIME_UNITS ", " CALENDAR_UNITS;
+#undef CALENDAR_UNITS
+#undef TIME_UNITS
+  Value unit = v[policy == DIFFERENCE ? 2 : 1];
+  for (const char *start = list; *start;) {
+    const char *end = strchr(start, ',');
+    size_t len = end ? (size_t)(end - start) : strlen(start);
+    if (accepts(TEXT, unit) && femu_slice_eq(unit.u.slice_val, femu_slice_from_bytes((const uint8_t *)start, len))) return FEMU_SVC_OK;
+    if (!end) break;
+    start = end + 2;
+  }
+  char *text = femu_arena_alloc(env->arena, 448);
+  if (!text) return OOM;
+  snprintf(text, 448, "The argument '%s' for function '%s' must be a literal of type string from the following list: [%s]", arg, name, list);
+  return invalid(env, text);
+}
+
+static Error scan_arguments(const Env *env, const Signature *sig, const Value *v, const bool *absent, size_t n,
+                            ArgumentIssues *issues, bool *done) {
   Policy policy = sig->policy;
-  *done = false;
-  if (policy == CONCAT) {
-    const char *label = NULL;
-    femu_val_kind_t kind = FEMU_VAL_NULL;
-    for (size_t i = 0; i < n; ++i) if (v[i].kind == FEMU_VAL_NULL) *done = true;
-    for (size_t i = 0; i < n; ++i) {
-      if (v[i].kind == FEMU_VAL_NULL) continue;
-      if (!label) {
-        kind = v[i].kind;
-        if (!accepts(REVERSIBLE, v[i]))
-          return env->strict ? refusal(env, name, "an argument that is no string, bytes or array") :
-              femu_pipeline_wrong_type(env, name, "STRING", kind);
-        label = kind == FEMU_VAL_STRING ? "STRING" : kind == FEMU_VAL_ARRAY ? "ARRAY" : "BYTES";
-      } else if (v[i].kind != kind) {
-        if (env->strict && (kind != FEMU_VAL_STRING || *done))
-          return refusal(env, name, "an argument of another type than the first");
-        return femu_pipeline_wrong_type(env, name, label, v[i].kind);
-      }
-    }
-    return FEMU_SVC_OK;
-  }
-  if (policy == INDEX_ALL && env->strict) {
-    if (!accepts(ARRAY, v[0]) || !accepts(INTEGER, v[1])) return refusal(env, name, "unrecorded argument or element types");
-    for (size_t i = 0; i < v[0].u.array_val.count; ++i)
-      if (!accepts(INTEGER, v[0].u.array_val.items[i])) return refusal(env, name, "unrecorded argument or element types");
-  }
-  if (policy == CALENDAR || policy == SHIFT || policy == DIFFERENCE) {
-    static const char units[] = "microsecond, millisecond, second, minute, hour, day";
-    static const char weeks[] = "week, week(monday), week(tuesday), week(wednesday), week(thursday), week(friday), week(saturday), week(sunday), isoweek, month, quarter, year, isoyear";
-    bool extract = !strcmp(name, "timestamp_extract");
-    const char *arg = policy != CALENDAR ? "unit" : extract ? "part" : "granularity";
-    const char *extra = policy != CALENDAR ? "" : extract ? "ofweek, day, dayofyear, " : ", ";
-    char list[256];
-    snprintf(list, sizeof(list), "%s%s%s", units, extra, policy == CALENDAR ? weeks : "");
-    Value unit = v[policy == DIFFERENCE ? 2 : 1];
-    bool valid = false;
-    for (const char *start = list; *start;) {
-      const char *end = strchr(start, ',');
-      size_t len = end ? (size_t)(end - start) : strlen(start);
-      if (accepts(TEXT, unit) && femu_slice_eq(unit.u.slice_val, femu_slice_from_bytes((const uint8_t *)start, len))) valid = true;
-      if (!end) break;
-      start = end + 2;
-    }
-    if (!valid) {
-      char *text = femu_arena_alloc(env->arena, 448);
-      if (!text) return OOM;
-      snprintf(text, 448, "The argument '%s' for function '%s' must be a literal of type string from the following list: [%s]", arg, name, list);
-      return invalid(env, text);
-    }
-    if (!strcmp(name, "timestamp_subtract")) name = "timestamp_sub";
-  }
-  size_t wrong = 0, first = 0;
-  bool missing = false;
-  Parameter expected = ANY_VALUE;
+  const char *name = sig->name;
   for (size_t i = 0; i < n; ++i) {
     Parameter p = !i ? sig->first : i == 1 || sig->third == ANY_VALUE ? sig->second : sig->third;
     if (policy == SET_MAP && i && !(i % 2)) continue;
     if (p == ANY_VALUE) {
-      if ((policy == INDEX || policy == INDEX_ALL) && absent && absent[i]) missing = true;
+      if ((policy == INDEX || policy == INDEX_ALL) && absent && absent[i]) issues->missing = true;
       continue;
     }
-    if (policy == CONTAINS && v[i].kind == FEMU_VAL_NULL && !wrong) {
+    if (policy == CONTAINS && v[i].kind == FEMU_VAL_NULL && !issues->wrong) {
       *done = true;
       if (env->strict && (!absent || !absent[i]) && (!i || !strcmp(name, "array_contains_all")))
         return refusal(env, name, "a null array argument");
       return FEMU_SVC_OK;
     }
-    if (v[i].kind == FEMU_VAL_NULL) missing = true;
+    if (v[i].kind == FEMU_VAL_NULL) issues->missing = true;
     else if (!accepts(p, v[i])) {
-      if (!wrong) { first = i; expected = p; }
-      ++wrong;
+      if (!issues->wrong) { issues->first = i; issues->expected = p; }
+      ++issues->wrong;
     }
   }
+  return FEMU_SVC_OK;
+}
+
+static Error check_index_or_join(const Env *env, const char *name, Policy policy, const Value *v, size_t n,
+                                ArgumentIssues issues, bool *done) {
+  size_t wrong = issues.wrong, first = issues.first;
+  bool missing = issues.missing;
   if (policy == INDEX && n == 3 && v[2].kind != FEMU_VAL_NULL &&
       (!accepts(TEXT, v[2]) || (!is(v[2].u.slice_val, "first") && !is(v[2].u.slice_val, "last")))) {
     if (env->strict && (missing || (wrong && !first))) return refusal(env, name, "ambiguous invalid arguments");
@@ -864,31 +928,37 @@ static Error check_arguments(const Env *env, const Signature *sig, const Value *
         first == 1 ? "delimiter type is unobserved" : "null replacement type is unobserved");
     if (invalid_element) return invalid(env, "Cannot join non-string types.");
   }
-  if (policy == SET_MAP && !wrong && missing && v[0].kind != FEMU_VAL_NULL && env->strict)
-    return refusal(env, name, "a missing key");
-  if (env->strict && policy == LOGIC && !strcmp(sig->name, "equal_any") && v[1].kind == FEMU_VAL_NULL && (!absent || !absent[1]))
-    return refusal(env, name, "a null array argument");
-  if (env->strict && policy == FLOAT_INPUT && absent && absent[0])
-    return refusal(env, name, "argument shape or special value is unobserved");
-  if (env->strict && !strcmp(name, "substring") && n == 3 && v[2].kind == FEMU_VAL_NULL)
-    return refusal(env, name, "a null length");
-  if (!wrong && !missing && !strcmp(name, "get_field")) {
+  return FEMU_SVC_OK;
+}
+
+static Error check_value_constraints(const Env *env, const Signature *sig, const Value *v, size_t n) {
+  const char *name = sig->name;
+  if (!strcmp(name, "get_field")) {
     for (size_t i = 0; i < v[0].u.map_val.count; ++i)
       if (femu_slice_eq(v[0].u.map_val.entries[i].key, v[1].u.slice_val)) return FEMU_SVC_OK;
     return refusal(env, name, "unrecorded argument shape");
   }
-  if (!wrong && !missing && n == 2 && (sig->first == TEXT_BYTES || sig->first == SPLIT_TEXT) &&
+  if (sig->first == SPLIT_TEXT && n == 1 && v[0].kind == FEMU_VAL_BYTES)
+    return env->strict ? refusal(env, name, "bytes and no delimiter") :
+        femu_pipeline_wrong_type(env, name, "String", FEMU_VAL_BYTES);
+  if (n == 2 && (sig->first == TEXT_BYTES || sig->first == SPLIT_TEXT) &&
       sig->second == sig->first && v[0].kind != v[1].kind) {
     if (env->strict) return refusal(env, name, sig->first == SPLIT_TEXT ?
         "an input and a delimiter of another type" : "an input and a set of another type");
-    return femu_pipeline_wrong_type(env, name, labels[sig->second], v[1].kind);
+    return femu_pipeline_wrong_type(env, name, parameter_labels[sig->second], v[1].kind);
   }
-  if (!wrong && !missing && !strcmp(name, "reference_slice") && (v[1].u.int64_val || v[2].u.int64_val <= 0))
+  if (!strcmp(name, "reference_slice") && (v[1].u.int64_val || v[2].u.int64_val <= 0))
     return refusal(env, name, "unrecorded argument shape");
-  if (!wrong && !missing && !strcmp(name, "offset") && (v[1].u.int64_val < 0 || (uint64_t)v[1].u.int64_val >= v[0].u.array_val.count))
+  if (!strcmp(name, "offset") && (v[1].u.int64_val < 0 || (uint64_t)v[1].u.int64_val >= v[0].u.array_val.count))
     return refusal(env, name, "unrecorded argument shape");
-  *done = wrong || missing;
-  if (!*done) return FEMU_SVC_OK;
+  return FEMU_SVC_OK;
+}
+
+static Error report_argument_issues(const Env *env, const char *name, Policy policy, const Value *v, size_t n,
+                                    ArgumentIssues issues) {
+  size_t wrong = issues.wrong, first = issues.first;
+  bool missing = issues.missing;
+  Parameter expected = issues.expected;
   if (policy == GENERIC || policy == EXTREMA) return refusal(env, name, "unrecorded argument shape");
   if (policy == VECTOR_INPUT) return refusal(env, name, "an unrecorded argument shape");
   if (policy == NEGATE) return refusal(env, name, "unrecorded input values");
@@ -921,13 +991,44 @@ static Error check_arguments(const Env *env, const Signature *sig, const Value *
       femu_slice_from_cstr(femu_pipeline_kind_name(v[first].kind)));
   if (expected == INTEGER && v[first].kind == FEMU_VAL_DOUBLE && policy != RECORDED_STRING && policy != FLOAT_INPUT) return int_argument(env, v[first]);
   if (policy == ARRAY_COUNT && first) return refusal(env, name, "unobserved integer argument");
-  const char *label = policy == SHIFT && !first ? "Timestamp or BsonTimestamp" : labels[expected];
+  const char *label = policy == SHIFT && !first ? "Timestamp or BsonTimestamp" : parameter_labels[expected];
   if (policy == FLOAT_INPUT && n == 1 && strcmp(name, "trunc") &&
       (!strcmp(name, "sqrt") || v[0].kind == FEMU_VAL_STRING)) {
     label = "Float";
     if (!strcmp(name, "log")) name = "ln";
   }
   return femu_pipeline_wrong_type(env, name, label, v[first].kind);
+}
+
+/* Arity is checked before evaluation. Literal constraints precede argument type errors. */
+static Error check_arguments(const Env *env, const Signature *sig, const Value *v, const bool *absent, size_t n, bool *done) {
+  const char *name = sig->diagnostic ? sig->diagnostic : sig->name;
+  Policy policy = sig->policy;
+  *done = false;
+  if (policy == CONCAT) return check_concat(env, name, v, n, done);
+  if (policy == INDEX_ALL && env->strict) TRY(check_index_all(env, name, v));
+  if (policy == CALENDAR || policy == SHIFT || policy == DIFFERENCE) {
+    TRY(check_time_unit(env, name, policy, v));
+    if (!strcmp(name, "timestamp_subtract")) name = "timestamp_sub";
+  }
+  ArgumentIssues issues = {0};
+  TRY(scan_arguments(env, sig, v, absent, n, &issues, done));
+  if (*done) return FEMU_SVC_OK;
+  if (policy == INDEX || policy == JOIN) {
+    TRY(check_index_or_join(env, name, policy, v, n, issues, done));
+    if (*done) return FEMU_SVC_OK;
+  }
+  if (policy == SET_MAP && !issues.wrong && issues.missing && v[0].kind != FEMU_VAL_NULL && env->strict)
+    return refusal(env, name, "a missing key");
+  if (env->strict && policy == LOGIC && !strcmp(sig->name, "equal_any") && v[1].kind == FEMU_VAL_NULL && (!absent || !absent[1]))
+    return refusal(env, name, "a null array argument");
+  if (env->strict && policy == FLOAT_INPUT && absent && absent[0])
+    return refusal(env, name, "argument shape or special value is unobserved");
+  if (env->strict && !strcmp(name, "substring") && n == 3 && v[2].kind == FEMU_VAL_NULL)
+    return refusal(env, name, "a null length");
+  *done = issues.wrong || issues.missing;
+  if (!*done) return check_value_constraints(env, sig, v, n);
+  return report_argument_issues(env, name, policy, v, n, issues);
 }
 
 static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, bool *missing) {
@@ -1187,19 +1288,67 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
 }
 
 /* Missing is separate from explicit null, including inside lazy conditional branches. */
+/* A single Value tag rules out the other variants without a schema lookup. */
+static const Json *operand_member(const Json *expr, const char *key, const char *alias) {
+  if (expr->kind != FEMU_JSON_OBJECT || expr->u.object_val.count != 1) return get(expr, key);
+  const femu_json_member_t *member = expr->u.object_val.members;
+  if (member->value->kind == FEMU_JSON_NULL) return NULL;
+  return is(member->key, key) || is(member->key, alias) ? member->value : NULL;
+}
+
+static Error eval(const Env *env, const Row *row, const Json *expr, unsigned depth, Value *out, bool *missing);
+
+static Error eval_logic(const Env *env, const Row *row, femu_slice_t op, const Json *args, unsigned depth, Value *out) {
+  bool conjunction = is(op, "and"), exclusive = is(op, "xor");
+  const char *name = conjunction ? "and" : exclusive ? "xor" : is(op, "nor") ? "nor" : "or";
+  bool unknown = false, parity = false, decided = false;
+  femu_val_kind_t wrong = FEMU_VAL_NULL;
+  Error failure = FEMU_SVC_OK;
+  Env inner = *env;
+  const char *ignored_detail = NULL;
+  femu_slice_t ignored_type = {0};
+  /* Nested errors precede the left-to-right Boolean type check. Strict mode also needs any deciding operand. */
+  for (size_t i = 0; i < length(args); ++i) {
+    Value value;
+    bool absent;
+    Error rc = eval(&inner, row, at(args, i), depth + 1, &value, &absent);
+    if (rc != FEMU_SVC_OK) {
+      if (rc == OOM || !env->strict || exclusive) return rc;
+      if (failure == FEMU_SVC_OK) failure = rc;
+      inner.detail = &ignored_detail;
+      inner.wrong_type = &ignored_type;
+    } else if (absent || value.kind == FEMU_VAL_NULL) unknown = true;
+    else if (value.kind != FEMU_VAL_BOOL) {
+      if (!decided && wrong == FEMU_VAL_NULL) wrong = value.kind;
+    } else if (exclusive) parity ^= value.u.bool_val;
+    else if (value.u.bool_val != conjunction) decided = true;
+  }
+  if (failure != FEMU_SVC_OK) {
+    if (!decided) return failure;
+    if (env->wrong_type) *env->wrong_type = (femu_slice_t){0};
+    return refusal(env, name, "an operand that fails beside one that decides the call");
+  }
+  if (wrong != FEMU_VAL_NULL) return femu_pipeline_wrong_type(env, name, "Boolean", wrong);
+  if (decided) *out = boolean(is(op, "or"));
+  else if (!unknown) *out = boolean(exclusive ? parity : conjunction || is(op, "nor"));
+  return FEMU_SVC_OK;
+}
+
 static Error eval(const Env *env, const Row *row, const Json *expr, unsigned depth, Value *out, bool *missing) {
   *missing = false;
   *out = (Value){0};
   if (!expr || depth > 32) return INVALID;
-  if (get(expr, "variableReferenceValue")) {
-    femu_slice_t name = str(expr, "variableReferenceValue");
+  const Json *variable = operand_member(expr, "variableReferenceValue", "variable_reference_value");
+  if (variable) {
+    femu_slice_t name = variable->kind == FEMU_JSON_STRING ? variable->u.str_val : (femu_slice_t){0};
     for (const Binding *binding = env->binding; binding; binding = binding->outer) {
       if (femu_slice_eq(name, binding->name)) { *out = binding->value; return FEMU_SVC_OK; }
     }
     *missing = true;
     return FEMU_SVC_OK;
   }
-  femu_slice_t path = str(expr, "fieldReferenceValue");
+  const Json *field = operand_member(expr, "fieldReferenceValue", "field_reference_value");
+  femu_slice_t path = field && field->kind == FEMU_JSON_STRING ? field->u.str_val : (femu_slice_t){0};
   if (path.len) {
     if ((is(path, "__name__") || is(path, "`__name__`")) && row->name.len) {
       *out = (Value){.kind = FEMU_VAL_REFERENCE, .u.slice_val = row->name};
@@ -1210,7 +1359,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     else *missing = true;
     return FEMU_SVC_OK;
   }
-  const Json *fn = get(expr, "functionValue");
+  const Json *fn = operand_member(expr, "functionValue", "function_value");
   if (!fn) {
     bool oom = false;
     if (env->literal(expr, env->arena, out, &oom)) return FEMU_SVC_OK;
@@ -1301,24 +1450,8 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     }
     return n % 2 ? eval(env, row, at(args, n - 1), depth + 1, out, missing) : refusal(env, "switch_on", "unrecorded control condition or default");
   }
-  if (n >= 2 && (is(op, "and") || is(op, "or") || is(op, "xor") || is(op, "nor"))) {
-    bool unknown = false, parity = false, conjunction = is(op, "and");
-    for (size_t i = 0; i < n; ++i) {
-      TRY(eval(env, row, at(args, i), depth + 1, &a, &absent));
-      if (absent || a.kind == FEMU_VAL_NULL) { unknown = true; continue; }
-      if (a.kind != FEMU_VAL_BOOL) {
-        const char *name = conjunction ? "and" : is(op, "or") ? "or" : is(op, "nor") ? "nor" : "xor";
-        return femu_pipeline_wrong_type(env, name, "Boolean", a.kind);
-      }
-      if (is(op, "xor")) parity ^= a.u.bool_val;
-      else if (a.u.bool_val != conjunction) {
-        *out = boolean(is(op, "nor") ? false : a.u.bool_val);
-        return FEMU_SVC_OK;
-      }
-    }
-    if (!unknown) *out = boolean(is(op, "xor") ? parity : conjunction || is(op, "nor"));
-    return FEMU_SVC_OK;
-  }
+  if (n >= 2 && (is(op, "and") || is(op, "or") || is(op, "xor") || is(op, "nor")))
+    return eval_logic(env, row, op, args, depth, out);
   TRY(eval(env, row, at(args, 0), depth + 1, &a, &absent));
   const Signature *sig = signature(op);
   bool variadic = is(op, "map_set") || is(op, "concat") || is(op, "array_concat") || is(op, "string_concat") || is(op, "map_merge") || is(op, "map_remove");

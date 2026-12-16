@@ -1162,7 +1162,7 @@ femu_svc_err_t femu_pipeline_wrong_type(const femu_pipeline_env_t *env, const ch
       fs_fmt(env->arena, "The function %s(...) requires `%s` but got `%s`.", name, expected, femu_pipeline_kind_name(kind));
   if (!text) return FEMU_SVC_ERR_OOM;
   if (env->wrong_type) *env->wrong_type = femu_slice_from_cstr(name);
-  *env->detail = text;
+  if (env->detail) *env->detail = text;
   return FEMU_SVC_ERR_INVALID_ARGUMENT;
 }
 
@@ -1236,14 +1236,24 @@ typedef struct {
   femu_slice_t wrong_type;
 } fs_operand_check_t;
 
+enum { FS_OPERAND_LIMIT = sizeof("The argument ") - 1 + 8192 + 2 };
+
+static bool fs_operand_slice(svc_buf_t *buf, femu_slice_t text) {
+  if (buf->len > FS_OPERAND_LIMIT) return true;
+  size_t room = FS_OPERAND_LIMIT - buf->len;
+  if (text.len <= room) return sbuf_put(buf, text.ptr, text.len);
+  return sbuf_put(buf, text.ptr, room + 1);
+}
+
 /* Diagnostic text is built from byte slices so even embedded NULs survive JSON quoting. */
 static bool fs_operand_text(svc_buf_t *buf, const femu_json_val_t *arg, femu_arena_t *arena, unsigned depth, bool grpc, bool *oom) {
+  if (buf->len > FS_OPERAND_LIMIT) return true;
   if (depth > 32) return false;
   const femu_json_val_t *s = fs_value_payload(arg, "stringValue");
   if (s && s->kind == FEMU_JSON_STRING)
-    return sbuf_put_byte(buf, '"') && sbuf_put(buf, s->u.str_val.ptr, s->u.str_val.len) && sbuf_put_byte(buf, '"');
+    return sbuf_put_byte(buf, '"') && fs_operand_slice(buf, s->u.str_val) && sbuf_put_byte(buf, '"');
   const femu_json_val_t *field = fs_value_payload(arg, "fieldReferenceValue");
-  if (field && field->kind == FEMU_JSON_STRING) return sbuf_put(buf, field->u.str_val.ptr, field->u.str_val.len);
+  if (field && field->kind == FEMU_JSON_STRING) return fs_operand_slice(buf, field->u.str_val);
   const femu_json_val_t *map = fs_value_payload(arg, "mapValue"), *array = fs_value_payload(arg, "arrayValue");
   const femu_json_val_t *fn = fs_value_payload(arg, "functionValue");
   if (map || array || fn) {
@@ -1253,14 +1263,15 @@ static bool fs_operand_text(svc_buf_t *buf, const femu_json_val_t *arg, femu_are
     if (items && items->kind != (map ? FEMU_JSON_OBJECT : FEMU_JSON_ARRAY)) return false;
     if (fn) {
       const femu_json_val_t *name = fs_jget(fn, "name");
-      if (!name || name->kind != FEMU_JSON_STRING || !sbuf_put(buf, name->u.str_val.ptr, name->u.str_val.len)) return false;
+      if (!name || name->kind != FEMU_JSON_STRING || !fs_operand_slice(buf, name->u.str_val)) return false;
     }
     if (!sbuf_put_byte(buf, map ? '{' : array ? '[' : '(')) return false;
     size_t count = !items ? 0 : map ? items->u.object_val.count : items->u.array_val.count;
     for (size_t i = 0; i < count; ++i) {
+      if (buf->len > FS_OPERAND_LIMIT) return true;
       if (i && !sbuf_puts(buf, ", ")) return false;
       const femu_json_member_t *member = map ? &items->u.object_val.members[i] : NULL;
-      if (member && (!sbuf_put(buf, member->key.ptr, member->key.len) || !sbuf_put_byte(buf, '='))) return false;
+      if (member && (!fs_operand_slice(buf, member->key) || !sbuf_put_byte(buf, '='))) return false;
       if (!fs_operand_text(buf, member ? member->value : &items->u.array_val.items[i], arena, depth + 1, grpc, oom)) return false;
     }
     return sbuf_put_byte(buf, map ? '}' : array ? ']' : ')');
@@ -1287,8 +1298,15 @@ static femu_svc_err_t fs_require_reference(const femu_json_val_t *arg, const cha
   sbuf_init(&buf, arena, 128);
   bool oom = false;
   (void)sbuf_puts(&buf, "The argument ");
-  if (fs_operand_text(&buf, arg, arena, 0, check->grpc, &oom)) (void)sbuf_puts(&buf, " for function '");
-  else {
+  if (fs_operand_text(&buf, arg, arena, 0, check->grpc, &oom)) {
+    if (buf.len > FS_OPERAND_LIMIT) {
+      bool quoted = fs_value_payload(arg, "stringValue") != NULL;
+      buf.len = FS_OPERAND_LIMIT - (quoted ? 1 : 0);
+      while (buf.len && (buf.buf[buf.len] & 0xc0) == 0x80) --buf.len;
+      (void)sbuf_puts(&buf, quoted ? "...\"" : "...");
+    }
+    (void)sbuf_puts(&buf, " for function '");
+  } else {
     femu_slice_t unused;
     if (oom || !sbuf_finish_arena(&buf, &unused)) return FEMU_SVC_ERR_OOM;
     if (check->strict) {
