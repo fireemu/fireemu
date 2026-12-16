@@ -250,6 +250,8 @@ static const struct { const char *message; const char *const *tokens; } fs_recor
   {"The 'aggregate(...)' stage cannot have overlapping field names: [v]", (const char *const[]){"collection", "referenceValue", ")", "aggregate", "mapValue", "*", "functionValue", "count", ")", "}", "mapValue", "*", "fieldReferenceValue", "*", "}", ")", NULL}},
   {"The 'aggregate(...)' stage requires at least one accumulator.", (const char *const[]){"collection", "referenceValue", ")", "aggregate", "mapValue", "}", "mapValue", "}", ")", NULL}},
   {"The 'distinct(...)' stage requires at least one field.", (const char *const[]){"collection", "referenceValue", ")", "distinct", "mapValue", "}", ")", NULL}},
+  {"The 'limit(...)' cannot have a negative value: -1", (const char *const[]){"collection", "referenceValue", ")", "limit", "integerValue", ")", NULL}},
+  {"The 'offset(...)' cannot have a negative value: -1", (const char *const[]){"collection", "referenceValue", ")", "offset", "integerValue", ")", NULL}},
   {"The 'score' function can only be used in the search(...) stage.", (const char *const[]){"collection", "referenceValue", ")", "select", "mapValue", "*", "functionValue", "score", ")", "}", ")", NULL}},
   {"The 'select(...)' stage requires at least one field.", (const char *const[]){"collection", "referenceValue", ")", "add_fields", "mapValue", "*", "fieldReferenceValue", "*", "}", ")", "select", "mapValue", "}", ")", NULL}},
   {"The 'select(...)' stage requires at least one field.", (const char *const[]){"collection", "referenceValue", ")", "add_fields", "mapValue", "*", "functionValue", "document_id", "integerValue", ")", "}", ")", "select", "mapValue", "}", ")", NULL}},

@@ -245,13 +245,9 @@ static bool fs_check_source_input(fs_check_t *c, const femu_json_val_t *stage) {
 static bool fs_source_plan(fs_check_t *c, const femu_json_val_t *stages, unsigned depth) {
   const femu_json_val_t *stage = stages->u.array_val.items;
   femu_slice_t name = fs_jget(stage, "name")->u.str_val;
-  bool search = false, unions = fs_has_union(stages);
-  for (size_t i = 1; i < stages->u.array_val.count; ++i)
-    if (fs_stage_is(fs_jget(stage + i, "name")->u.str_val, "search")) {
-      if (!fs_jget(fs_jget(stage + i, "options"), "query"))
-        return fs_source_invalid(c, "FS_TEXT_QUERY: search requires query");
-      search = true;
-    }
+  bool unions = fs_has_union(stages);
+  /* The walk of the stages has refused a search in any other place. */
+  bool search = stages->u.array_val.count > 1 && fs_stage_is(fs_jget(stage + 1, "name")->u.str_val, "search");
   if (fs_stage_is(name, "database") && (search || unions))
     return fs_check_unsupported(c, "database input with search or union is unsupported locally");
   if (depth && (fs_stage_is(name, "documents") || search))
