@@ -1,3 +1,4 @@
+# pict-order: 3
 Stage: where, add_fields, remove_fields, aggregate, distinct, unnest, replace_with, sample, union, find_nearest, search
 Fault: count, type, missing, wrong, range, unknown
 Transport: rest, grpc
