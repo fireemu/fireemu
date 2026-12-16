@@ -1769,7 +1769,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
                                 femu_arena_t *arena,
                                 uint32_t depth,
                                 femu_value_t *out_val,
-                                bool *io_oom) {
+                                bool *io_oom, bool tagged) {
   if (jv == NULL || jv->kind != FEMU_JSON_OBJECT || depth > FEMU_MAX_NESTING_DEPTH) {
     return false;
   }
@@ -1879,7 +1879,7 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
         return false;
       }
       for (size_t i = 0U; i < cnt; i++) {
-        if (!json_to_value_depth(&jvals->u.array_val.items[i], arena, depth + 1U, &items[i], io_oom)) {
+        if (!json_to_value_depth(&jvals->u.array_val.items[i], arena, depth + 1U, &items[i], io_oom, tagged)) {
           return false;
         }
       }
@@ -1906,9 +1906,9 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
       const femu_json_val_t *jv_arr = femu_json_object_get(jfields, femu_slice_from_cstr("value"));
       femu_value_t tv, av;
       if (jt != NULL && jv_arr != NULL &&
-          json_to_value_depth(jt, arena, 0U, &tv, io_oom) && tv.kind == FEMU_VAL_STRING &&
+          json_to_value_depth(jt, arena, 0U, &tv, io_oom, tagged) && tv.kind == FEMU_VAL_STRING &&
           femu_slice_eq(tv.u.slice_val, femu_slice_from_cstr("__vector__")) &&
-          json_to_value_depth(jv_arr, arena, 0U, &av, io_oom) && av.kind == FEMU_VAL_ARRAY) {
+          json_to_value_depth(jv_arr, arena, 0U, &av, io_oom, tagged) && av.kind == FEMU_VAL_ARRAY) {
         size_t dcnt = av.u.array_val.count;
         /* The size and NaN are judged where the vector is used, as for protobuf: one write or one query fails. */
         double *dims = dcnt ? (double *)femu_arena_alloc(arena, dcnt * sizeof(double)) : NULL;
@@ -1951,11 +1951,14 @@ static bool json_to_value_depth(const femu_json_val_t *jv,
         bool integer = fs_effective_value_keys(child, &only) == 1U &&
                        femu_slice_eq(fs_value_key(only->key), femu_slice_from_cstr("integerValue"));
         uint32_t reason = femu_fs_map_key_classify(k, integer);
+        /* Only a stored map reserves the name. A pipeline literal may carry any string there. */
+        if (reason == 4U && tagged && femu_slice_eq(k, femu_slice_from_cstr("__type__")) &&
+            fs_value_payload(child, "stringValue") != NULL) reason = 0U;
         if (reason) {
           fs_map_key_refusal(arena, reason, k);
           return false;
         }
-        if (!json_to_value_depth(jfields->u.object_val.members[i].value, arena, depth + 1U, &vs[i], io_oom)) {
+        if (!json_to_value_depth(jfields->u.object_val.members[i].value, arena, depth + 1U, &vs[i], io_oom, tagged)) {
           return false;
         }
         ents[i].key = svc_arena_dup(arena, k);
@@ -1978,11 +1981,15 @@ static bool fs_json_to_value_ex(const femu_json_val_t *jv,
                                 femu_arena_t *arena,
                                 femu_value_t *out_val,
                                 bool *io_oom) {
-  return json_to_value_depth(jv, arena, 0U, out_val, io_oom);
+  return json_to_value_depth(jv, arena, 0U, out_val, io_oom, false);
+}
+
+static bool fs_pipeline_literal(const femu_json_val_t *jv, femu_arena_t *arena, femu_value_t *out, bool *io_oom) {
+  return json_to_value_depth(jv, arena, 0U, out, io_oom, true);
 }
 
 bool femu_fs_json_to_value(const femu_json_val_t *jv, femu_arena_t *arena, femu_value_t *out_val) {
-  return json_to_value_depth(jv, arena, 0U, out_val, NULL);
+  return json_to_value_depth(jv, arena, 0U, out_val, NULL, false);
 }
 
 static bool write_value_json(svc_buf_t *b, const femu_value_t *fv) {

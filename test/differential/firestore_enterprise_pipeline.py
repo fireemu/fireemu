@@ -91,6 +91,29 @@ def case(binary, profile):
                                             transform.stage("select", {"map_value": {"fields": {"x": expr}}})])
                         # Strict says why a refusal is unrecorded in its own words.
                         results["vector", label, use] = status, None if status == 501 else body
+                # The type tag is judged before any document is read, so an empty collection refuses it too.
+                tag, array = transform.string("__vector__"), lambda *e: {"arrayValue": {"values": list(e)}}
+                whole, ref = {"integerValue": "1"}, {"fieldReferenceValue": "v"}
+                tagged = {
+                    "text": dict(__type__=tag, value=array(transform.string("x"))), "integer": dict(__type__=tag, value=array(whole)),
+                    "mixed": dict(__type__=tag, value=array(one, whole)), "missing": dict(__type__=tag), "scalar": dict(__type__=tag, value=one),
+                    "extra": dict(__type__=tag, value=array(one), z=one), "other tag": dict(__type__=transform.string("x"), z=one),
+                    "element reference": dict(__type__=tag, value=array(ref)), "value reference": dict(__type__=tag, value=ref)}
+                for kind, value in dict(null=None, boolean=True, integer="1", double=1, timestamp="2026-01-01T00:00:00Z", bytes="YQ==",
+                                        reference="projects/demo-pipeline/databases/(default)/documents/items/a",
+                                        geoPoint={"latitude": 1, "longitude": 2}, array={}, map={}).items():
+                    tagged["tag is " + kind] = dict(__type__={kind + "Value": value})
+                for label, fields in tagged.items():
+                    literal = transform.mapping(**fields)
+                    for place in ("/items", "/nothing"):
+                        for use, value in (("literal", literal), ("argument", transform.function("map_keys", literal)), ("nested", array(literal))):
+                            stages = [{"name": "collection", "args": [{"referenceValue": place}]},
+                                      transform.stage("add_fields", transform.mapping(x=value))]
+                            status, body = request(host, "POST", path + ":executePipeline", {"structuredPipeline": {"pipeline": {"stages": stages}}})
+                            results["tag", label, place, use] = status, None if status == 501 else body
+                for name in ("select", "add_fields"):
+                    status, body = run([transform.stage(name, transform.mapping(__type__=transform.string("x")))])
+                    results["tag", name] = status, None if status == 501 else body
                 for op in ("regex_find", "regex_find_all"):
                     for subject, pattern in (("aa", "a*"), ("aab", "a*"), ("aé", "a|$"), ("é界", "a*"), ("aaé界", "(a+)?"), ("éa", "(a+)?")):
                         expr = transform.function(op, transform.string(subject), transform.string(pattern))

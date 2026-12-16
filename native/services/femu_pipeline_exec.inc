@@ -388,6 +388,65 @@ static const char *fs_pipeline_geopoint_problem(const femu_json_val_t *value) {
 static const char *fs_pipeline_options_problem(const femu_json_val_t *object, femu_arena_t *arena, bool *oom);
 static const char *fs_pipeline_stage_args_problem(const femu_json_val_t *stage, femu_arena_t *arena, bool *oom);
 
+static const char *fs_pipeline_expression_kind(const femu_json_val_t *value) {
+  const femu_json_member_t *only = NULL;
+  if (fs_effective_value_keys(value, &only) != 1U) return NULL;
+  if (femu_slice_eq(only->key, femu_slice_from_cstr("fieldReferenceValue")) ||
+      femu_slice_eq(only->key, femu_slice_from_cstr("field_reference_value"))) return "FIELD_REFERENCE_VALUE";
+  if (femu_slice_eq(only->key, femu_slice_from_cstr("functionValue")) ||
+      femu_slice_eq(only->key, femu_slice_from_cstr("function_value"))) return "FUNCTION_VALUE";
+  return NULL;
+}
+
+/* A type tag holds a string, and the vector's tag announces exactly one array of doubles beside it. The
+ * rule belongs to the request, so a stage that sees no document applies it too (reference `vector_error`). */
+static const char *fs_pipeline_type_tag_problem(const femu_json_val_t *fields, femu_arena_t *arena, bool *oom) {
+  static const struct { const char *key, *name; } kTypes[] = {
+      {"nullValue", "NULL"}, {"booleanValue", "BOOLEAN"}, {"integerValue", "LONG"}, {"doubleValue", "DOUBLE"},
+      {"timestampValue", "TIMESTAMP"}, {"bytesValue", "BYTES"}, {"referenceValue", "ENTITY_REF"},
+      {"geoPointValue", "GEO_POINT"}, {"arrayValue", "ARRAY"}, {"mapValue", "MAP"}};
+  const femu_json_val_t *tag = femu_json_object_get(fields, femu_slice_from_cstr("__type__"));
+  if (!tag) return NULL;
+  const femu_json_val_t *text = fs_value_payload(tag, "stringValue");
+  if (text && !femu_slice_eq(text->u.str_val, femu_slice_from_cstr("__vector__"))) return NULL;
+  const femu_json_val_t *value = femu_json_object_get(fields, femu_slice_from_cstr("value"));
+  const femu_json_val_t *array = value ? fs_value_payload(value, "arrayValue") : NULL;
+  const femu_json_val_t *items = fs_pipeline_member(array, "values", NULL);
+  size_t count = items && items->kind == FEMU_JSON_ARRAY ? items->u.array_val.count : 0U;
+  const char *expression = NULL;
+  for (size_t i = 0U; i < fields->u.object_val.count && !expression; ++i)
+    expression = fs_pipeline_expression_kind(fields->u.object_val.members[i].value);
+  for (size_t i = 0U; i < count && !expression; ++i) expression = fs_pipeline_expression_kind(&items->u.array_val.items[i]);
+  const char *message = NULL;
+  if (expression) {
+    message = fs_fmt(arena, "Value type is not supported: %s", expression);
+  } else if (!text) {
+    const femu_json_member_t *only = NULL;
+    const char *name = "UNKNOWN";
+    (void)fs_effective_value_keys(tag, &only);
+    for (size_t i = 0U; i < sizeof(kTypes) / sizeof(kTypes[0]); ++i)
+      if (femu_slice_eq(fs_value_key(only->key), femu_slice_from_cstr(kTypes[i].key))) name = kTypes[i].name;
+    message = fs_fmt(arena, "Field __type__ must be a string; founds %s.", name);
+  }
+  if (expression || !text) {
+    if (!message) *oom = true;
+    return message;
+  }
+  if (!value) return "Vector map is missing key 'value'.";
+  if (!array) return "Vector value type must be an array.";
+  if (fields->u.object_val.count != 2U) return "Vector value map has extraneous entries.";
+  if (count == 0U) return "Cannot have a zero length vector.";
+  bool nan = false;
+  for (size_t i = 0U; i < count; ++i) {
+    const femu_json_val_t *number = fs_value_payload(&items->u.array_val.items[i], "doubleValue");
+    double parsed;
+    if (!number) return "Vector must only contain values of type 'double'";
+    nan = nan || (number->kind == FEMU_JSON_STRING && fs_parse_double_text(number->u.str_val, &parsed) && isnan(parsed));
+  }
+  if (nan) return "Vectors cannot contain NaN values.";
+  return count > FEMU_MAX_VECTOR_DIMENSIONS ? "Vectors must be at most 2048 dimensions." : NULL;
+}
+
 /* The transcoder leaves the shape of each Value map entry to the expression decoder.
  * A map field name is user data, even when it happens to spell a Value discriminator. */
 static const char *fs_pipeline_value_problem(const femu_json_val_t *value, femu_arena_t *arena, bool *oom) {
@@ -429,24 +488,26 @@ static const char *fs_pipeline_value_problem(const femu_json_val_t *value, femu_
     const char *error = fs_pipeline_value_problem(entry, arena, oom);
     if (error || *oom) return error;
   }
-  const femu_json_val_t *vector = map ? fs_vector_array_payload(items) : NULL;
-  const femu_json_val_t *elements = fs_pipeline_member(vector, "values", NULL);
-  if (!vector) return NULL;
-  if (!elements || elements->kind != FEMU_JSON_ARRAY || !elements->u.array_val.count) return "Cannot have a zero length vector.";
-  for (size_t i = 0U; i < elements->u.array_val.count; ++i) {
-    const femu_json_val_t *number = fs_value_payload(&elements->u.array_val.items[i], "doubleValue");
-    double parsed;
-    if (number && number->kind == FEMU_JSON_STRING && fs_parse_double_text(number->u.str_val, &parsed) && isnan(parsed))
-      return "Vectors cannot contain NaN values.";
-  }
-  return elements->u.array_val.count > FEMU_MAX_VECTOR_DIMENSIONS ? "Vectors must be at most 2048 dimensions." : NULL;
+  return map ? fs_pipeline_type_tag_problem(items, arena, oom) : NULL;
 }
 
 static const char *fs_pipeline_stage_args_problem(const femu_json_val_t *stage, femu_arena_t *arena, bool *oom) {
   const femu_json_val_t *args = fs_pipeline_member(stage, "args", NULL);
   if (!args || args->kind != FEMU_JSON_ARRAY) return NULL;
+  /* These stages take a map of output names, where the tag's name is reserved whatever it holds. */
+  const femu_json_val_t *name = fs_pipeline_member(stage, "name", NULL);
+  bool names = name && name->kind == FEMU_JSON_STRING && (femu_slice_eq(name->u.str_val, femu_slice_from_cstr("select")) ||
+                                                          femu_slice_eq(name->u.str_val, femu_slice_from_cstr("add_fields")));
   for (size_t i = 0U; i < args->u.array_val.count; ++i) {
-    const char *error = fs_pipeline_value_problem(&args->u.array_val.items[i], arena, oom);
+    const femu_json_val_t *arg = &args->u.array_val.items[i];
+    const femu_json_val_t *fields = names ? fs_pipeline_member(fs_value_payload(arg, "mapValue"), "fields", NULL) : NULL;
+    if (fields && fields->kind == FEMU_JSON_OBJECT && femu_json_object_get(fields, femu_slice_from_cstr("__type__"))) {
+      const char *message = fs_fmt(arena, "Stage '%.*s': field name '__type__' is reserved.", (int)name->u.str_val.len,
+                                   (const char *)name->u.str_val.ptr);
+      if (!message) *oom = true;
+      return message;
+    }
+    const char *error = fs_pipeline_value_problem(arg, arena, oom);
     if (error || *oom) return error;
   }
   return NULL;
@@ -659,7 +720,7 @@ static bool fs_stage_problem(femu_services_t *svc, femu_arena_t *arena, const fe
   } else {
     if (signature && !strcmp(op, "sample")) {
       const char *detail = NULL;
-      femu_pipeline_env_t env = {.arena = arena, .detail = &detail, .literal = fs_json_to_value_ex};
+      femu_pipeline_env_t env = {.arena = arena, .detail = &detail, .literal = fs_pipeline_literal};
       femu_value_t size;
       femu_svc_err_t err = femu_pipeline_sample_args(&env, args, &size);
       if (detail) {
@@ -1246,7 +1307,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       .project = proj, .database = db, .collection = collection, .production_exact = svc->profile.production_exact,
       .strict = svc->profile.kind == FEMU_PROFILE_STRICT,
       .scan = fs_pipeline_scan, .lookup = lookup_field_path, .assign = fs_pipeline_assign,
-      .remove = fs_pipeline_remove_field, .sort = fs_pipeline_order_stage, .literal = fs_json_to_value_ex
+      .remove = fs_pipeline_remove_field, .sort = fs_pipeline_order_stage, .literal = fs_pipeline_literal
     };
     err = femu_pipeline_transform(&env, stages, &docs, &count, &derived);
     if (detail && err == FEMU_SVC_ERR_UNIMPLEMENTED)

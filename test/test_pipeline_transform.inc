@@ -257,6 +257,41 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     if (strcmp(order, want)) fprintf(stderr, "nearest row %zu: %s, want %s\n", i, order, want);
     CHECK(!strcmp(order, want));
   }
+  char request[1024];
+  /* A literal's type tag is judged with the request: `/nothing` holds no document. */
+  static const struct { const char *fields, *refusal; } tags[] = {
+    {"\"__type__\":{\"stringValue\":\"__vector__\"}", "Vector map is missing key 'value'."},
+    {"\"__type__\":{\"string_value\":\"__vector__\"},\"value\":{\"doubleValue\":1}", "Vector value type must be an array."},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{}},\"z\":{\"doubleValue\":1}", "Vector value map has extraneous entries."},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{}}", "Cannot have a zero length vector."},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1},{\"integerValue\":\"1\"}]}}", "Vector must only contain values of type 'double'"},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":\"NaN\"},{\"stringValue\":\"x\"}]}}", "Vector must only contain values of type 'double'"},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":\"NaN\"},{\"doubleValue\":1}]}}", "Vectors cannot contain NaN values."},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"fieldReferenceValue\":\"v\"}", "Value type is not supported: FIELD_REFERENCE_VALUE"},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"functionValue\":{\"name\":\"rand\",\"args\":[]}}]}}", "Value type is not supported: FUNCTION_VALUE"},
+    {"\"__type__\":{\"integer_value\":\"1\"}", "Field __type__ must be a string; founds LONG."},
+    {"\"__type__\":{\"geoPointValue\":{}}", "Field __type__ must be a string; founds GEO_POINT."},
+    {"\"__type__\":{\"stringValue\":\"x\"},\"z\":{\"doubleValue\":1}", NULL},
+    {"\"__type__\":{\"stringValue\":\"__vector__\"},\"value\":{\"arrayValue\":{\"values\":[{\"doubleValue\":1}]}}", NULL},
+  };
+  for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); ++i)
+    for (int place = 0; place < 2; ++place) {
+      snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/%s\"}]},"
+               "{\"name\":\"add_fields\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":{\"mapValue\":{\"fields\":{%s}}}}}}]}]}}}", place ? "near" : "nothing", tags[i].fields);
+      uint32_t code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
+      if (code != (tags[i].refusal ? 400U : 200U) || (tags[i].refusal && !fsc_has(body, tags[i].refusal)))
+        fprintf(stderr, "tag row %zu: %u %.*s\n", i, code, (int)body.len, (const char *)body.ptr);
+      CHECK(tags[i].refusal ? code == 400U && fsc_has(body, tags[i].refusal) : code == 200U);
+      if (!tags[i].refusal && place) CHECK(fsc_has(body, "\"x\":{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":"));
+    }
+  static const char *const named[] = {"select", "add_fields"};
+  for (size_t i = 0; i < 2U; ++i) {
+    char want[64];
+    snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/nothing\"}]},"
+             "{\"name\":\"%s\",\"args\":[{\"mapValue\":{\"fields\":{\"__type__\":{\"stringValue\":\"x\"}}}}]}]}}}", named[i]);
+    snprintf(want, sizeof(want), "Stage '%s': field name '__type__' is reserved.", named[i]);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 400U && fsc_has(body, want));
+  }
   const char *window = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/near\"}]},{\"name\":\"limit\",\"args\":[{\"integer_value\":\"1\"}]},"
                        "{\"name\":\"select\",\"args\":[{\"map_value\":{\"fields\":{\"v\":{\"fieldReferenceValue\":\"v\"}}}}]}]}}}";
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", window, &body) == 200U && fsc_has(body, "{\"fields\":{\"v\":{\"mapValue\""));
