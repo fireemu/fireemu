@@ -1040,6 +1040,56 @@ def pipeline_branches(profile):
     return everywhere(requests)
 
 
+def pipeline_sources(profile):
+    def ref(path):
+        return {"referenceValue": path}
+
+    cases = {}
+    table = Path("verification/pict/pipeline_sources.tsv").read_text().splitlines()
+    for row in table[1:]:
+        mode, placement, transport, name = row.split()
+        if mode != profile:
+            continue
+        defaults = {
+            "collection": [ref("/p/a/c")],
+            "documents": [ref("/c/b"), ref("/missing/x"), ref("/c/a")],
+            "collection_group": [ref(""), string_value("c")],
+            "database": [],
+        }[name]
+        variants = {"valid": defaults, "none": [], "extra": defaults + [ref("/c/a")],
+                    "type": [string_value("/c")] + defaults[1:]}
+        if name != "database":
+            paths = ["", "/", "c", "/c", "/c/a", "/missing/a", "/c/", "//c", "/😀//c",
+                     "/😀/./c", "/../a", "/__x__", "/c/__x__/c", "/😀/a", "/😀",
+                     "/" + "a" * 1500, "/" + "a" * 1501, "/c/" + "a" * 1501 + "/c",
+                     "/c/a" * 100 + "/c", "/c/a" * 101 + "/c", "/p/a/c/z", "/c/__x__", "/c/.",
+                     "/c/..", "/__x__/a", "/c/" + "a" * 1501, "/p/a" * 101]
+            for i, path in enumerate(paths):
+                variants[f"path{i}"] = [ref(path)] + (defaults[1:] if name == "collection_group" else [])
+        if name == "collection_group":
+            for i, key in enumerate(["", "c/d", "__x__", "missing", "x" * 1501, ".", "..", "____"]):
+                variants[f"id{i}"] = [ref(""), string_value(key)]
+            variants["short"] = [ref("")]
+            variants["bad id"] = [ref(""), ref("/c")]
+        options = dict(stage(name, *defaults), options={"bad": string_value("x")})
+        requests = {name + " " + k: pipeline(stage(name, *args)) for k, args in variants.items()}
+        requests[name + " option"] = pipeline(options)
+        source = stage(name, *defaults)
+        requests[name + " with union"] = pipeline(source, stage("union", {"pipelineValue": {"stages": [empty]}}))
+        requests[name + " missing query"] = pipeline(source, stage("search"))
+        query = function("document_matches", string_value("test"))
+        requests[name + " with search"] = pipeline(source, dict(stage("search"), options={"query": query}))
+        if placement == "union":
+            requests = in_union(requests)
+        if name == "database" and (placement == "union" or transport != "gRPC"):
+            # Here the reference silently leaves out every nested document. A unit test holds what is right.
+            requests = {key: request for key, request in requests.items() if not key.endswith((" valid", " none"))}
+        if transport == "gRPC":
+            requests = over_grpc(requests)
+        cases.update(requests)
+    return cases
+
+
 PROBES = [
     pipeline_review5,
     pipeline_sort,
@@ -1054,6 +1104,7 @@ PROBES = [
     pipeline_names,
     pipeline_values,
     pipeline_branches,
+    pipeline_sources,
 ]
 
 
@@ -1117,6 +1168,8 @@ def seeds(probe):
         docs.extend([("c/a", "n", "2"), ("c/b", "n", "1")])
     if probe in (pipeline_review5, review5_elsewhere, pipeline_names, pipeline_values, pipeline_branches):
         docs.append(("pipe/a", "v", "42"))
+    if probe == pipeline_sources:
+        docs.append(("p/a/c/z", "n", "3"))
     if probe == pipeline_refusals_2:
         docs.extend([("a?documentId=q", "n", "1"), ("a-b?documentId=q", "n", "1")])
     writes = {
@@ -1252,7 +1305,7 @@ def collect(binary, reference):
                 for name, (method, path, data) in {**setup, **cases}.items():
                     request = data.hex() if method == "GRPC" else encode(data)
                     # Collection c has the same inputs across probes except for the aggregate probe.
-                    key = (probe == aggregate_recorded_shape, method, path, request)
+                    key = (probe if probe in (aggregate_recorded_shape, pipeline_sources) else None, method, path, request)
                     if name not in setup and key in seen:
                         dropped += 1
                         continue

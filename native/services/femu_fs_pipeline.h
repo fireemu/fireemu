@@ -19,7 +19,7 @@ typedef struct femu_pipeline_env {
   femu_slice_t project, database, collection;
   bool strict, production_exact, sorting;
   bool *lexical_note_pending;
-  femu_svc_err_t (*scan)(void *, femu_slice_t, femu_fs_doc_t **, size_t *);
+  femu_svc_err_t (*scan)(void *, const femu_json_val_t *, femu_fs_doc_t **, size_t *);
   const femu_value_t *(*lookup)(const femu_value_t *, femu_slice_t);
   femu_svc_err_t (*assign)(femu_value_t *, femu_slice_t, const femu_value_t *, femu_arena_t *);
   bool (*remove)(femu_fs_doc_t *, femu_slice_t, femu_arena_t *);

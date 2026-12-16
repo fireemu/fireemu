@@ -21082,8 +21082,8 @@ static void check_pipeline_transactions(void) {
   CHECK(femu_json_parse(body, &arena, &reply) == FEMU_JSON_OK && reply.kind == FEMU_JSON_ARRAY && reply.u.array_val.count == 1U);
   const femu_json_val_t *token = femu_json_object_get(&reply.u.array_val.items[0], femu_slice_from_cstr("transaction"));
   CHECK(token && token->kind == FEMU_JSON_STRING && token->u.str_val.len > 0U && token->u.str_val.len < 128U);
-  /* A reserved collection fails in the query engine after obtaining the snapshot. */
-  static const char reserved[] = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/.\"}]}]}},";
+  /* An invalid document ID fails during the batch read after obtaining the snapshot. */
+  static const char reserved[] = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"documents\",\"args\":[{\"referenceValue\":\"/../a\"}]}]}},";
   snprintf(request, sizeof(request), "%s\"transaction\":\"%.*s\",\"autoCommitTransaction\":true}", reserved,
            (int)token->u.str_val.len, (const char *)token->u.str_val.ptr);
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 400U);
@@ -31352,6 +31352,7 @@ void test_google_json(void);
   X(test_fs_enterprise_pipeline_select) \
   X(test_fs_enterprise_pipeline_sort) \
   X(test_pipeline_corpus) \
+  X(test_fs_pipeline_sources) \
   X(test_fs_enterprise_pipeline_transform) \
   X(test_fs_pipeline_argument_shapes) \
   X(test_fs_pipeline_growth) \

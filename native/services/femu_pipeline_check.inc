@@ -9,7 +9,8 @@ typedef struct {
   femu_services_t *svc;
   femu_arena_t *arena;
   const femu_json_val_t *root; /* matched against the recorded requests; NULL when no recording can match */
-  bool grpc, strict;
+  femu_slice_t project, database;
+  bool grpc, strict, selector;
   bool negative; /* the last refusal is a negative count, which an empty map precedes */
   const fs_pipeline_order_t **sorts;
   uint16_t *status;
@@ -607,27 +608,15 @@ static bool fs_has_union(const femu_json_val_t *stages) {
   return false;
 }
 
-/* A branch's collection takes the same options as the outer pipeline's: none. */
-static bool fs_check_branch_source(fs_check_t *c, const femu_json_val_t *source) {
-  const femu_json_val_t *op = fs_jget(source, "name");
-  if (!op || op->kind != FEMU_JSON_STRING || !fs_stage_is(op->u.str_val, "collection") || fs_pipeline_empty_options(source, 2U))
-    return false;
-  const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(source, "options", NULL), false);
-  if (bad) return fs_pipeline_option_refusal(c->svc, c->arena, bad, op, c->status, c->reason, c->ct, c->out);
-  return fs_check_error(c, FEMU_SVC_ERR_UNIMPLEMENTED);
-}
+#include "femu_pipeline_sources.inc"
 
 /* Reply with the first refusal of the stages after the source, or return false. */
 static bool fs_check_stages(fs_check_t *c, const femu_json_val_t *stages, unsigned depth) {
   size_t count = stages->u.array_val.count, left = FS_UNION_MAX_STAGES;
   const femu_json_val_t *steps = stages->u.array_val.items;
-  if (depth && fs_check_branch_source(c, &steps[0])) return true;
+  if (fs_check_source(c, stages, depth)) return true;
   if (!depth && fs_has_union(stages) && !fs_union_fits(stages, 0, &left))
     return fs_check_unsupported(c, "union nesting or plan size exceeds the local execution bound");
-  for (size_t i = 1; i < count; ++i)
-    if (fs_check_late_source(c, &steps[i])) return true;
-  for (size_t i = 1; i < count; ++i)
-    if (fs_check_signature(c, &steps[i], depth ? 0 : count)) return true;
   for (size_t i = 1; i < count; ++i)
     if (fs_check_registry(c, &steps[i])) return true;
   fs_check_later_t later = {0};
@@ -643,7 +632,7 @@ static bool fs_check_stages(fs_check_t *c, const femu_json_val_t *stages, unsign
   bool replaced = message.len && (!refused || c->negative || (!c->strict && *c->status == 501U));
   if (replaced) c->negative = false; /* an outer pipeline sees only the refusal that is answered */
   if (replaced) return fs_check_refuse(c, message, (femu_slice_t){0});
-  return refused;
+  return refused || fs_source_plan(c, stages, depth);
 }
 
 /* A checked pipeline of windows, removals, one selection and one ordering runs without a stage loop. */

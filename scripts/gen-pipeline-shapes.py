@@ -7,7 +7,9 @@ from pathlib import Path
 import re
 
 TABLE = Path(__file__).resolve().parents[1] / "native/services/femu_pipeline_shapes.inc"
-REFUSALS = ("The 'score' function", "Invalid property path ", "The field reference '",
+REFUSALS = ("Stage 'collection_group(", "Stage 'documents(", "Expected collection_name ", "Expected ancestor ",
+            "Expected collection_id ", "Expected paths[", "Document path name ", "Duplicate path ", "Collection id ",
+            "The kind / collection group ", "The query kind ", "The 'score' function", "Invalid property path ", "The field reference '",
             "The request is invalid because the '", "Stage 'sort(", "Expected ordering[", "Order ", "Expected Order.direction ",
             "Unsupported direction ", "The function '", "Stage 'aggregate(", "Stage 'distinct(", "Expected accumulators ", "Expected groups ",
             "Expected limit ", "Expected fields to be ", "Field __type__ ", "Vector ",
