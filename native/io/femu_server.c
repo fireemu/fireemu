@@ -434,9 +434,14 @@ static bool webchannel_input_paused(const femu_conn_t *c) {
   return c->paused_webchannel || c->wc_resume_pending || c->rc_stream_active;
 }
 
+/* A file or a large response is still being sent, so the next request of the connection waits. */
+static bool output_holds_input(const femu_conn_t *c) {
+  return c->hosting_remaining || c->large_output;
+}
+
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
   if (!srv || !c || !c->active || c->fd < 0) return;
-  bool paused = (c->hosting_remaining || c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c));
+  bool paused = (output_holds_input(c) || c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c));
   bool want_write = (c->wpos < c->wlen);
   bool want_read = !c->peer_eof && !c->close_after_write && !(paused && c->rlen > 0U);
   uint32_t mask = (want_read ? FEMU_EV_READ : 0U) | (want_write ? FEMU_EV_WRITE : 0U);
@@ -475,10 +480,12 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
   }
   size_t limit = femu_server_conn_write_limit(c);
   size_t rem = c->wlen - c->wpos;
-  /* A pipelined response can follow a large Storage response still queued on
-   * the shared socket. Keep the previous queue allowance while its bytes are
-   * pending, but apply the current response limit to the new response. */
-  if (c->proto == FEMU_CONN_PROTO_HTTP1 && rem > limit && len <= limit && c->storage_response_cap == 0U) {
+  /* The limit bounds what a client that does not read can pile up, not the size of one answer, which is already in
+   * memory. HTTP/2 output is cut into frames before it comes here. */
+  if (c->proto == FEMU_CONN_PROTO_HTTP1 && rem <= limit && len > limit - rem && len <= SIZE_MAX - rem) {
+    limit = rem + len;
+    c->large_output = true;
+  } else if (c->proto == FEMU_CONN_PROTO_HTTP1 && rem > limit && len <= limit && c->storage_response_cap == 0U) {
     limit = c->wcap;
   }
   if (c->wpos > 0U && len <= limit && (c->wlen > limit - len || rem + len > c->wcap)) {
@@ -545,13 +552,25 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
       if (!c->hosting_remaining) femu_fd_close_safe(&c->hosting_fd);
       continue;
     }
-    if (c->close_after_write || (c->peer_eof && !resume_pipeline && !c->deferred_control && !c->paused_fn_proxy && !c->paused_await_idle)) {
+    bool large = c->large_output;
+    c->large_output = false;
+    if (large) {
+      free(c->wbuf);
+      c->wbuf = NULL;
+      c->wcap = 0U;
+    }
+    if (c->close_after_write || (c->peer_eof && !resume_pipeline && !(large && c->product && c->rlen) && !c->deferred_control && !c->paused_fn_proxy && !c->paused_await_idle)) {
       conn_close(srv, c);
       return;
     }
     if (c->product != NULL) {
       femu_product_port_on_output_drained(srv, c);
       if (!c->active) return;
+      if (large) {
+        femu_product_port_resume_input(srv, c);
+        if (!c->active) return;
+        continue;
+      }
     }
     if (c->proto == FEMU_CONN_PROTO_H2C && c->h2_peer_conn_window > 0LL) {
       flush_all_waiting_h2_streams(srv, c);
@@ -569,9 +588,9 @@ static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
   /* EOF ends input, but a file or transaction response can still block dispatch of buffered requests.
    * After each barrier, drain once before honoring EOF. An incomplete tail cannot create a new barrier. */
   for (;;) {
-    bool resume = (c->hosting_remaining || c->pending_rest_tx) && c->rlen && !c->paused_reentrant;
+    bool resume = (output_holds_input(c) || c->pending_rest_tx) && c->rlen && !c->paused_reentrant;
     flush_pending_output(srv, c, resume);
-    if (!resume || !c->active || c->hosting_remaining || c->pending_rest_tx || c->close_after_write) return;
+    if (!resume || !c->active || output_holds_input(c) || c->pending_rest_tx || c->close_after_write) return;
     uint64_t generation = c->gen;
     drain_http1_buffer(srv, c);
     if (!c->active || c->gen != generation) return;
@@ -2807,10 +2826,25 @@ static bool encode_json_doc_to_pb(femu_arena_t *arena,
   return true;
 }
 
-/* The stream owns the frame on success. Stream cleanup returns its entire transport budget. */
+/* Whether the shared transport budget covers a frame. */
+static bool h2_frame_fits(const femu_server_t *srv, size_t capacity) {
+  return capacity <= 16U * 1024U * 1024U && femu_stream_initial_fits(srv->inflight_h2_data_bytes, capacity, FEMU_SERVER_MAX_H2_DATA_BYTES);
+}
+
+/* The stream owns the frame. Stream cleanup returns its transport budget. A finished answer over the budget is sent
+ * all the same: it is already in memory, and refusing it would lose a large read. It is not counted, so it does not
+ * make the server refuse the request bodies of other streams. */
+static void h2_stream_adopt_answer(femu_server_t *srv, femu_h2_stream_t *st, uint8_t *frame, size_t len, size_t capacity) {
+  st->resp_wire = frame;
+  st->resp_wire_len = len;
+  st->resp_wire_cap = capacity;
+  st->accounted_resp_bytes = h2_frame_fits(srv, capacity) ? capacity : 0U;
+  srv->inflight_h2_data_bytes += st->accounted_resp_bytes;
+}
+
+/* The stream owns the frame on success. A listener's output is held to the budget: it goes to its backlog instead. */
 static bool h2_stream_adopt_frame(femu_server_t *srv, femu_h2_stream_t *st, uint8_t *frame, size_t len, size_t capacity) {
-  if (capacity > 16U * 1024U * 1024U || !femu_stream_initial_fits(srv->inflight_h2_data_bytes, capacity, FEMU_SERVER_MAX_H2_DATA_BYTES))
-    return false;
+  if (!h2_frame_fits(srv, capacity)) return false;
   st->resp_wire = frame;
   st->resp_wire_len = len;
   st->resp_wire_cap = st->accounted_resp_bytes = capacity;
@@ -2903,9 +2937,8 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
     if (!femu_grpc_producer_next(st->response_producer, &frame, &len, &capacity)) {
       producer_status = FEMU_GRPC_INTERNAL;
       producer_error = "Out of memory";
-    } else if (!h2_stream_adopt_frame(srv, st, frame, len, capacity)) {
-      producer_status = FEMU_GRPC_RESOURCE_EXHAUSTED;
-      producer_error = "HTTP/2 response buffer limit exceeded";
+    } else {
+      h2_stream_adopt_answer(srv, st, frame, len, capacity);
     }
     if (producer_error != NULL) free(frame);
   }
@@ -3148,6 +3181,8 @@ static void queue_framed_grpc_or_wait_window(femu_server_t *srv,
       send_h2_rst_stream(srv, c, sid, FEMU_H2_FLOW_CONTROL_ERROR);
       return;
     }
+  } else if (st->resp_wire == NULL && !st->is_bidi) {
+    h2_stream_adopt_answer(srv, st, framed_heap, framed_len, framed_len);
   } else if (st->resp_wire == NULL) {
     if (!h2_stream_adopt_frame(srv, st, framed_heap, framed_len, framed_len)) {
       free(framed_heap);
@@ -3646,14 +3681,7 @@ static void queue_h2_rest_response(femu_server_t *srv,
   free(st->rest_req);
   st->rest_req = NULL;
 
-  if (body.len > 0U && !h2_stream_adopt_frame(srv, st, body_copy, body.len, body.len)) {
-    free(hdr_frames);
-    free(body_copy);
-    uint32_t sid = st->sid;
-    h2_stream_free(srv, st);
-    send_h2_rst_stream(srv, c, sid, FEMU_H2_FLOW_CONTROL_ERROR);
-    return;
-  }
+  if (body.len > 0U) h2_stream_adopt_answer(srv, st, body_copy, body.len, body.len);
   free(st->rest_resp_hdr);
   st->rest_resp_hdr = hdr_frames;
   st->rest_resp_hdr_len = hdr_frames_len;
@@ -4769,7 +4797,7 @@ femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size
 }
 
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
-  while (c->active && !c->close_after_write && !c->pending_rest_tx && !c->hosting_remaining && !c->paused_fn_proxy && !c->paused_await_idle &&
+  while (c->active && !c->close_after_write && !c->pending_rest_tx && !output_holds_input(c) && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->deferred_control && !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
     c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
     bool is_st_head = c->is_storage_port ||
@@ -5071,7 +5099,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
    * so peer `FIN` (`r == 0`) or `RST` (`r < 0`) is detected immediately and disarmed without spinning. */
   for (size_t chunks = 0U;
        chunks < 8U && c->active && !c->close_after_write && !c->peer_eof &&
-       !((c->hosting_remaining || c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c)) && c->rlen > 0U);
+       !((output_holds_input(c) || c->deferred_control || c->paused_fn_proxy || c->paused_await_idle || webchannel_input_paused(c)) && c->rlen > 0U);
        chunks++) {
     /* Reuse the retained Storage buffer without changing the socket read quantum. */
     bool direct = c->is_storage_port && c->wc_discard_remaining == 0U &&
@@ -5177,7 +5205,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
         }
       }
     }
-    if (c->hosting_remaining || c->paused_fn_proxy || c->paused_await_idle || c->paused_tx_lock || webchannel_input_paused(c)) {
+    if (output_holds_input(c) || c->paused_fn_proxy || c->paused_await_idle || c->paused_tx_lock || webchannel_input_paused(c)) {
       break;
     }
     if (c->proto == FEMU_CONN_PROTO_HTTP1) {

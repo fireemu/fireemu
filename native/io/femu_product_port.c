@@ -281,6 +281,10 @@ static void drain_owned_body(femu_server_t *srv, femu_conn_t *c) {
   if (next == body->len) femu_stream_owned_body_release(body, &srv->product_retained_initial_bytes[pc->port_index]);
 }
 
+void femu_product_port_resume_input(femu_server_t *srv, femu_conn_t *c) {
+  if (c->product->mode == FEMU_PRODUCT_CONN_HTTP1 && !c->product->in_handler && c->rlen > 0U) http1_drain(srv, c);
+}
+
 void femu_product_port_on_output_drained(femu_server_t *srv, femu_conn_t *c) {
   struct femu_product_conn *pc = c->product;
   if (pc->mode != FEMU_PRODUCT_CONN_STREAMING) return;
@@ -332,7 +336,7 @@ static femu_product_initial_result_t stream_begin_initial(
             (initial.len == 0U || product_room(srv, c));
   bool retain = false;
   if (ok && owned && initial.len != 0U) {
-    size_t queue_room = femu_server_conn_write_limit(c) - c->wlen;
+    size_t queue_limit = femu_server_conn_write_limit(c), queue_room = c->wlen < queue_limit ? queue_limit - c->wlen : 0U;
     size_t overhead = head.len + (chunked ? FEMU_STREAM_SIZE_LINE_CAP + 2U : 0U);
     retain = overhead > queue_room || initial.len > queue_room - overhead;
     if (retain) {
@@ -670,7 +674,7 @@ static void refuse_large_body(femu_server_t *srv, femu_conn_t *c, const femu_pro
 static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
   struct femu_product_conn *pc = c->product;
   const femu_product_ops_t *ops = port_ops(srv, c);
-  while (c->active && !c->close_after_write && pc->mode == FEMU_PRODUCT_CONN_HTTP1 && c->rlen > 0U) {
+  while (c->active && !c->close_after_write && !c->large_output && pc->mode == FEMU_PRODUCT_CONN_HTTP1 && c->rlen > 0U) {
     femu_http1_req_t req;
     bool database = ops == &femu_rtdb_product_ops;
     femu_wire_err_t we = femu_server_parse_http1(srv, c, database ? SIZE_MAX : ops_max_body(srv, ops), true, &req);

@@ -1,0 +1,301 @@
+/* Answers over the 16 MiB a connection may queue: they are sent whole, over every transport, and a client that does not
+   read piles up no more than one of them. test/test_main.c includes this file; each suite is listed in
+   FEMU_TEST_SUITES_LARGE_RESPONSES and in test/suites/49x-large-responses.suite. */
+
+#define FEMU_TEST_SUITES_LARGE_RESPONSES(X) \
+  X(test_large_responses_http1) \
+  X(test_large_responses_http2) \
+  X(test_large_responses_database)
+
+enum { LR_DOCUMENTS = 20, LR_TEXT = 1000000, LR_TOTAL = LR_DOCUMENTS * LR_TEXT, LR_ROOM = 3 * (LR_TOTAL + 100000) };
+
+/* What a connection received, and whether the server ended it. */
+typedef struct {
+  uint8_t *bytes;
+  size_t len;
+  bool ended;
+} lr_input_t;
+
+static void lr_read(femu_server_t *srv, int fd, lr_input_t *in) {
+  (void)femu_server_step(srv, 0);
+  for (;;) {
+    ssize_t n = read(fd, in->bytes + in->len, LR_ROOM - in->len);
+    if (n == 0) in->ended = true;
+    if (n <= 0) return;
+    in->len += (size_t)n;
+  }
+}
+
+/* The next whole HTTP/1 answer from `*at`: its status and the number of `z`, the only letter of the stored texts. */
+static bool lr_answer(const lr_input_t *in, size_t *at, unsigned *status, size_t *letters) {
+  const char *text = (const char *)in->bytes + *at;
+  const char *end = in->len > *at ? memmem(text, in->len - *at, "\r\n\r\n", 4U) : NULL;
+  if (!end) return false;
+  char head[2048];
+  size_t head_len = (size_t)(end + 4 - text);
+  CHECK(head_len < sizeof(head));
+  memcpy(head, text, head_len);
+  head[head_len] = 0;
+  const char *size = strcasestr(head, "content-length: ");
+  CHECK(sscanf(head, "HTTP/1.1 %u", status) == 1 && size);
+  size_t body = strtoul(size + 16, NULL, 10);
+  if (in->len - *at - head_len < body) return false;
+  *letters = 0;
+  for (size_t i = 0; i < body; ++i) *letters += end[4 + i] == 'z';
+  *at += head_len + body;
+  return true;
+}
+
+static femu_conn_t *lr_conn(femu_server_t *srv) {
+  femu_conn_t *found = NULL;
+  for (size_t i = 0; i < srv->max_conns; ++i)
+    if (srv->conns[i].active) {
+      CHECK(!found);
+      found = &srv->conns[i];
+    }
+  return found;
+}
+
+typedef struct {
+  bool large[3];
+  unsigned count;
+  char reader[16], input[16];
+} lr_row_t;
+
+static void lr_read_some(femu_server_t *srv, int fd, lr_input_t *in, size_t most) {
+  (void)femu_server_step(srv, 0);
+  ssize_t n = read(fd, in->bytes + in->len, most);
+  if (n == 0) in->ended = true;
+  if (n > 0) in->len += (size_t)n;
+}
+
+/* Without a read, at most one large answer is held and the requests behind it wait. */
+static void lr_hold(femu_server_t *srv, const lr_row_t *row) {
+  femu_conn_t *c = NULL;
+  for (int turn = 0; turn < 5000 && !(c && c->large_output); ++turn) {
+    (void)femu_server_step(srv, 1);
+    c = lr_conn(srv);
+  }
+  CHECK(c && c->large_output);
+  for (int turn = 0; turn < 50; ++turn) (void)femu_server_step(srv, 0);
+  unsigned first = 0;
+  while (!row->large[first]) ++first;
+  CHECK(c->active && c->large_output && c->wlen > LR_TOTAL && c->wlen < LR_TOTAL + 100000 && (c->rlen > 0U) == (first + 1U < row->count));
+}
+
+/* The requests of one row, all sent at once. */
+static void lr_pipelined(femu_server_t *srv, uint16_t port, const char *large, const char *small, unsigned small_status,
+                         const lr_row_t *row, lr_input_t *in) {
+  char request[2048];
+  size_t n = 0;
+  bool half_closed = !strcmp(row->input, "half_closed"), close_header = !strcmp(row->input, "close_header");
+  for (unsigned i = 0; i < row->count; ++i)
+    n += (size_t)snprintf(request + n, sizeof(request) - n, "GET %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\n%s\r\n",
+                          row->large[i] ? large : small, close_header && i + 1U == row->count ? "Connection: close\r\n" : "");
+  int fd = m7_connect_loopback(port);
+  m7_send_all(srv, fd, request, n);
+  if (half_closed) CHECK(shutdown(fd, SHUT_WR) == 0);
+  bool any = row->large[0] || row->large[1] || row->large[2];
+  if (!strcmp(row->reader, "late") && any) lr_hold(srv, row);
+  in->len = 0;
+  in->ended = false;
+  size_t at = 0, letters;
+  unsigned status, answers = 0;
+  bool pieces = !strcmp(row->reader, "in_pieces");
+  for (int turn = 0; turn < 200000 && answers < row->count; ++turn) {
+    if (pieces) lr_read_some(srv, fd, in, 50000U);
+    else lr_read(srv, fd, in);
+    while (answers < row->count && lr_answer(in, &at, &status, &letters)) {
+      CHECK(status == (row->large[answers] ? 200U : small_status) && letters == (row->large[answers] ? LR_TOTAL : 0U));
+      ++answers;
+    }
+  }
+  CHECK(answers == row->count && at == in->len);
+  if (half_closed || close_header) {
+    for (int turn = 0; turn < 5000 && !in->ended; ++turn) lr_read(srv, fd, in);
+    CHECK(in->ended && in->len == at);
+  } else {
+    /* The buffer of a large answer is given back, and the connection still serves. */
+    for (int turn = 0; turn < 20; ++turn) (void)femu_server_step(srv, 0);
+    const femu_conn_t *c = lr_conn(srv);
+    CHECK(c && !c->large_output && c->wcap < LR_TOTAL);
+    n = (size_t)snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer owner\r\n\r\n", small);
+    m7_send_all(srv, fd, request, n);
+    for (int turn = 0; turn < 5000 && !lr_answer(in, &at, &status, &letters); ++turn) lr_read(srv, fd, in);
+    CHECK(at == in->len && status == small_status);
+  }
+  close(fd);
+  for (int turn = 0; turn < 5000 && lr_conn(srv); ++turn) (void)femu_server_step(srv, 1);
+  CHECK(!lr_conn(srv));
+}
+
+/* Runs the rows of verification/pict/large-output-hold.tsv that name `port_name`. */
+static void lr_rows(femu_server_t *srv, uint16_t port, const char *port_name, const char *large, const char *small, unsigned small_status) {
+  FILE *table = fopen("verification/pict/large-output-hold.tsv", "r");
+  char line[256], name[16], answer[3][8];
+  lr_input_t in = {malloc(LR_ROOM), 0, false};
+  unsigned ran = 0;
+  CHECK(table && in.bytes && fgets(line, sizeof(line), table));
+  while (fgets(line, sizeof(line), table)) {
+    lr_row_t row = {{false}, 0, "", ""};
+    CHECK(sscanf(line, "%15s %7s %7s %7s %15s %15s", name, answer[0], answer[1], answer[2], row.reader, row.input) == 6);
+    if (strcmp(name, port_name)) continue;
+    for (unsigned i = 0; i < 3 && strcmp(answer[i], "none"); ++i, ++row.count) row.large[i] = !strcmp(answer[i], "large");
+    lr_pipelined(srv, port, large, small, small_status, &row, &in);
+    ++ran;
+  }
+  CHECK(ran >= 6U);
+  fclose(table);
+  free(in.bytes);
+}
+
+static void lr_firestore(femu_server_t *srv, femu_profile_t *profile) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  femu_profile_init(profile);
+  cfg.project_id = "p1";
+  cfg.profile = profile;
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  CHECK(femu_server_init(srv, &cfg));
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 4U << 20));
+  char *body = malloc(LR_TEXT + 64U), path[128];
+  CHECK(body);
+  size_t n = (size_t)snprintf(body, 64U, "{\"fields\":{\"t\":{\"stringValue\":\"");
+  memset(body + n, 'z', LR_TEXT);
+  memcpy(body + n + LR_TEXT, "\"}}}", 5U);
+  for (unsigned i = 0; i < LR_DOCUMENTS; ++i) {
+    femu_slice_t out;
+    snprintf(path, sizeof(path), FSC_DOCS "/big/d%u", i);
+    CHECK(fsc_req(&srv->services, &arena, cfg.clock_start, "PATCH", path, "", "owner", body, &out) == 200U);
+    femu_arena_reset_state(&arena);
+  }
+  free(body);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_large_responses_http1(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  lr_firestore(&srv, &profile);
+  lr_rows(&srv, srv.bound_firestore_port, "firestore", FSC_DOCS "/big?pageSize=100", FSC_DOCS "/big/none", 404U);
+  femu_server_destroy(&srv);
+}
+
+static size_t lr_window(uint8_t *out, uint32_t stream, uint32_t more) {
+  femu_h2_write_frame_header(out, 4U, FEMU_H2_FRAME_WINDOW_UPDATE, 0U, stream);
+  for (int i = 0; i < 4; ++i) out[9 + i] = (uint8_t)(more >> (24 - 8 * i));
+  return 13U;
+}
+
+/* The letters and bytes of DATA per stream (1, 3, 5), and which streams ended. */
+static void lr_frames(const lr_input_t *in, size_t letters[3], size_t bytes[3], bool ended[3]) {
+  size_t at = 0;
+  memset(letters, 0, 3 * sizeof(*letters));
+  memset(bytes, 0, 3 * sizeof(*bytes));
+  memset(ended, 0, 3 * sizeof(*ended));
+  while (in->len - at >= 9U) {
+    femu_h2_frame_hdr_t f;
+    CHECK(femu_h2_parse_frame_header(femu_slice_from_bytes(in->bytes + at, in->len - at), &f) == FEMU_WIRE_OK);
+    if (in->len - at - 9U < f.length) return;
+    CHECK(f.type != FEMU_H2_FRAME_RST_STREAM && f.type != FEMU_H2_FRAME_GOAWAY);
+    if (f.stream_id) {
+      size_t s = (f.stream_id - 1U) / 2U;
+      CHECK(s < 3U);
+      if (f.type == FEMU_H2_FRAME_DATA) {
+        bytes[s] += f.length;
+        for (size_t i = 0; i < f.length; ++i) letters[s] += in->bytes[at + 9U + i] == 'z';
+      }
+      if (f.flags & FEMU_H2_FLAG_END_STREAM) ended[s] = true;
+    }
+    at += 9U + f.length;
+  }
+}
+
+/* A REST read, a unary gRPC read and a streaming gRPC query over one connection, each over the limit. */
+static FEMU_TEST_NOINLINE void test_large_responses_http2(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  lr_firestore(&srv, &profile);
+  lr_input_t in = {malloc(LR_ROOM), 0, false};
+  CHECK(in.bytes);
+  static const char parent[] = "projects/p1/databases/(default)/documents";
+  uint8_t out[2048], message[256];
+  size_t n = si_h2_preface(out), m = 5U;
+  /* Windows for everything at once, so the server holds the answers and not the client. */
+  femu_h2_write_frame_header(out + 24U, 6U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  memcpy(out + n, "\x00\x04\x7f\xff\xff\xff", 6U);
+  n += 6U;
+  n += lr_window(out + n, 0U, 0x7fff0000U - 65535U);
+  n += si_h2_call(out + n, 1U, FSC_DOCS "/big?pageSize=100", false, "application/json", "Bearer owner", true);
+  n += si_h2_call(out + n, 3U, "/google.firestore.v1.Firestore/ListDocuments", true, "application/grpc", "Bearer owner", false);
+  message[m++] = 0x0aU;
+  message[m++] = (uint8_t)(sizeof(parent) - 1U);
+  memcpy(message + m, parent, sizeof(parent) - 1U);
+  m += sizeof(parent) - 1U;
+  size_t shared = m;
+  memcpy(message + m, "\x12\x03" "big\x18\x64", 7U);
+  m += 7U;
+  femu_grpc_write_frame_header(message, 0U, (uint32_t)(m - 5U));
+  femu_h2_write_frame_header(out + n, (uint32_t)m, FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, 3U);
+  memcpy(out + n + 9U, message, m);
+  n += 9U + m;
+  n += si_h2_call(out + n, 5U, "/google.firestore.v1.Firestore/RunQuery", true, "application/grpc", "Bearer owner", false);
+  memcpy(message + shared, "\x12\x07\x12\x05\x12\x03" "big", 9U);
+  m = shared + 9U;
+  femu_grpc_write_frame_header(message, 0U, (uint32_t)(m - 5U));
+  femu_h2_write_frame_header(out + n, (uint32_t)m, FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, 5U);
+  memcpy(out + n + 9U, message, m);
+  n += 9U + m;
+  CHECK(n <= sizeof(out));
+  int fd = m7_connect_loopback(srv.bound_firestore_port);
+  m7_send_all(&srv, fd, (const char *)out, n);
+  size_t letters[3], bytes[3], seen = 0;
+  bool ended[3] = {false};
+  for (int turn = 0; turn < 200000 && !(ended[0] && ended[1] && ended[2]); ++turn) {
+    lr_read(&srv, fd, &in);
+    CHECK(!in.ended);
+    if (in.len - seen > 5000000U || turn % 1000 == 999 || in.len > 3U * LR_TOTAL) {
+      lr_frames(&in, letters, bytes, ended);
+      seen = in.len;
+    }
+  }
+  lr_frames(&in, letters, bytes, ended);
+  for (int s = 0; s < 3; ++s) CHECK(ended[s] && letters[s] == LR_TOTAL && bytes[s] > LR_TOTAL);
+  /* Every byte of the shared budget is returned. */
+  for (int turn = 0; turn < 100; ++turn) (void)femu_server_step(&srv, 0);
+  CHECK(srv.inflight_h2_data_bytes == 0U);
+  close(fd);
+  free(in.bytes);
+  femu_server_destroy(&srv);
+}
+
+static FEMU_TEST_NOINLINE void test_large_responses_database(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_EMULATOR, false, false);
+  uint16_t port = srv.bound_product_port[FEMU_PRODUCT_DATABASE];
+  lr_input_t in = {malloc(LR_ROOM), 0, false};
+  char *body = malloc(LR_TEXT + 2U), head[256];
+  CHECK(in.bytes && body);
+  memset(body, 'z', LR_TEXT + 2U);
+  body[0] = body[LR_TEXT + 1U] = '"';
+  for (unsigned i = 0; i < LR_DOCUMENTS; ++i) {
+    int n = snprintf(head, sizeof(head), "PUT /big/d%u.json?ns=demo-test&print=silent HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: %u\r\n\r\n",
+                     i, (unsigned)LR_TEXT + 2U);
+    int fd = m7_connect_loopback(port);
+    m7_send_all(&srv, fd, head, (size_t)n);
+    m7_send_all(&srv, fd, body, LR_TEXT + 2U);
+    in.len = 0;
+    in.ended = false;
+    for (int turn = 0; turn < 200000 && !in.ended; ++turn) lr_read(&srv, fd, &in);
+    CHECK(in.ended && in.len > 12U && !memcmp(in.bytes, "HTTP/1.1 204", 12U));
+    close(fd);
+  }
+  for (int turn = 0; turn < 5000 && lr_conn(&srv); ++turn) (void)femu_server_step(&srv, 1);
+  free(body);
+  free(in.bytes);
+  lr_rows(&srv, port, "database", "/big.json?ns=demo-test", "/none.json?ns=demo-test", 200U);
+  femu_server_destroy(&srv);
+}

@@ -428,6 +428,10 @@ schedule_tlc ListenCoalescing "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenCoalescing Forget FinalValue
 schedule_tlc_violation ListenCoalescing Mix Snapshot
 schedule_tlc_violation ListenCoalescing Revive Cancelled
+schedule_tlc LargeOutputHold "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation LargeOutputHold PileUp Bounded
+schedule_tlc_violation LargeOutputHold ForgetInput Kept
+schedule_tlc_violation LargeOutputHold CloseAtEof AllAnswered
 schedule_tlc StorageUploadType "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageUploadType late RuleInput
 schedule_tlc_violation StorageUploadType stale FinalizedType

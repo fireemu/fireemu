@@ -30917,6 +30917,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_ui_1.inc"
 #include "test_arena_asan.inc"
 #include "test_fs_webchannel.inc"
+#include "test_large_responses.inc"
 
 /* A latest BatchGet returns a read time without reserving the next commit timestamp. */
 static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(void) {
@@ -31368,6 +31369,7 @@ void test_google_json(void);
   FEMU_TEST_SUITES_STRICT_FIRESTORE_5(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_6(X) \
   FEMU_TEST_SUITES_FS_WEBCHANNEL(X) \
+  FEMU_TEST_SUITES_LARGE_RESPONSES(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_2(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_3(X) \

@@ -298,6 +298,8 @@ typedef struct {
 
   size_t storage_body_reservation;
   size_t storage_response_cap;
+  /* One response over the queue limit is being sent. Later pipelined requests wait until it is out. */
+  bool large_output;
   uint8_t *rbuf;
   size_t rlen;
   size_t rcap;
