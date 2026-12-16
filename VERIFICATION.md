@@ -1365,7 +1365,11 @@ The server retains the validated checkpoint name in its dispatch frame before fl
 
 ### Enterprise pipeline source diagnostics
 
-The Enterprise pipeline source check treats an absent repeated stages field or JSON null like an empty array. PAL and CBMC verify the status for every stage count in both profiles. REST and gRPC comparisons cover the wire diagnostics, including the empty pipeline gRPC fireemu-code, and the collection-only success case. In protobuf an omitted and an empty repeated field share the same encoding.
+The Enterprise pipeline source check treats an absent repeated stages field or JSON null like an empty array. PAL and CBMC verify the status for every stage count in both profiles. REST and gRPC comparisons cover the wire diagnostics, including the empty pipeline gRPC fireemu-code, and all four source stages. In protobuf an omitted and an empty repeated field share the same encoding.
+
+The pipeline corpus crosses both profiles and transports with outer and union inputs. It checks parent paths, collection groups, explicit document reads, database scope, ordering and refusals. A database source returns every document at any depth, in name order. Version 0.80.2 of the reference does that only for the first source over gRPC and leaves nested documents out over REST and in union branches, so a unit test holds those two cases. When rules are active, ExecutePipeline requires an administrator even under an allow-all rule. Source paths containing control characters are rejected without echoing the path.
+
+`PipelineSources.tla` models admission, snapshot selection and read tracking for one found and one missing document under bounded writes. TLC checks that denied requests expose no rows, that reads stay on the selected snapshot and that a read-write transaction records missing documents. The model abstracts the authorization decision and the storage engine. It does not prove the C adapter, the rules evaluator, the diagnostic text or the arena accounting.
 
 ### Storage list cursors with matchGlob
 

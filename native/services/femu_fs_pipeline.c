@@ -1632,6 +1632,7 @@ static bool index_scope(const Env *env, femu_slice_t name) {
 }
 
 static const Json *search_fields(const Env *env) {
+  if (!env->collection.len) return NULL; /* a source of no single collection */
   for (size_t i = 0; i < length(env->indexes); ++i) {
     const Json *entry = at(env->indexes, i), *index = get(entry, "index");
     if (!index) index = entry;
@@ -1998,14 +1999,10 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
 static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth);
 
 static Error append_branch(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth) {
-  const Json *source = at(stages, 0), *args = get(source, "args");
-  femu_slice_t ref = str(at(args, 0), "referenceValue");
-  if (depth >= FEMU_PIPELINE_UNION_DEPTH || !is(str(source, "name"), "collection") || length(args) != 1)
-    return UNSUPPORTED;
-  if (ref.len < 2 || ref.ptr[0] != '/' || memchr(ref.ptr + 1, '/', ref.len - 1)) return INVALID;
+  if (depth >= FEMU_PIPELINE_UNION_DEPTH) return UNSUPPORTED;
   Row *other = NULL;
   size_t count = 0;
-  TRY(env->scan(env->source, femu_slice_from_bytes(ref.ptr + 1, ref.len - 1), &other, &count));
+  TRY(env->scan(env->source, at(stages, 0), &other, &count));
   TRY(transform(env, stages, &other, &count, depth + 1));
   if (!count) return FEMU_SVC_OK;
   if (!*n) {

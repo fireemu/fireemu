@@ -9,6 +9,7 @@ Only time metadata varies. The default seed and request order reproduce random s
 import argparse
 import csv
 import http.client
+import itertools
 import json
 import os
 import re
@@ -1040,6 +1041,103 @@ def pipeline_branches(profile):
     return everywhere(requests)
 
 
+def pipeline_sources(profile):
+    def ref(path):
+        return {"referenceValue": path}
+
+    cases = {}
+    table = Path("verification/pict/pipeline_sources.tsv").read_text().splitlines()
+    for row in table[1:]:
+        mode, placement, transport, name = row.split()
+        if mode != profile:
+            continue
+        defaults = {
+            "collection": [ref("/p/a/c")],
+            "documents": [ref("/c/b"), ref("/missing/x"), ref("/c/a")],
+            "collection_group": [ref(""), string_value("c")],
+            "database": [],
+        }[name]
+        variants = {"valid": defaults, "none": [], "extra": defaults + [ref("/c/a")],
+                    "type": [string_value("/c")] + defaults[1:]}
+        if name != "database":
+            paths = ["", "/", "c", "/c", "/c/a", "/missing/a", "/c/", "//c", "/😀//c",
+                     "/😀/./c", "/../a", "/__x__", "/c/__x__/c", "/😀/a", "/😀",
+                     "/" + "a" * 1500, "/" + "a" * 1501, "/c/" + "a" * 1501 + "/c",
+                     "/c/a" * 100 + "/c", "/c/a" * 101 + "/c", "/p/a/c/z", "/c/__x__", "/c/.",
+                     "/c/..", "/__x__/a", "/c/" + "a" * 1501, "/p/a" * 101,
+                     "/____", "/____/a/c", "/c/____", "/____/a", "/c/____/c", "/____/____/____",
+                     "/" + "a" * 1499, "/c/" + "a" * 1500,
+                     "/_", "/__", "/___", "/c/___", "/c/a/__x__", "/c/a/..", "/c/a/" + "a" * 1501, "/c/a/b/..", "/ｆ//c"]
+            # a nested strict pipeline reads these as full document names
+            here = DOCS[len("/v1/"):]
+            paths += [here, here + "/", here + "/c/a", here + "/cg/a", here + "/c", here + "x/c/a", here + "/__x__/a", here + "/c/__x__",
+                      here + "/c/a/__x__/b", here + "/c//a", here + "/c/a" * 100, here + "/c/a" * 101, here[:-len("/documents")],
+                      here.replace("(default)", "other") + "/c/a", here.replace("demo-n", "other") + "/c/a",
+                      here.replace("demo-n", "demo-fs-query-index").replace("(default)", "entpipe1"),
+                      here.replace("documents", "document") + "/c/a", "projects", "projects/", "project", "projectsx",
+                      "projects/demo-n", "projects/demo-n/databases", "projects/demo-n/databases/", "éprojects"]
+            for i, path in enumerate(paths):
+                variants[f"path{i}"] = [ref(path)] + (defaults[1:] if name == "collection_group" else [])
+        if name == "collection_group":
+            for i, key in enumerate(["", "c/d", "__x__", "missing", "x" * 1501, ".", "..", "____", "x" * 1500]):
+                variants[f"id{i}"] = [ref(""), string_value(key)]
+            variants["short"] = [ref("")]
+            variants["bad id"] = [ref(""), ref("/c")]
+        if name == "documents":
+            # which argument is named: the first that repeats an earlier one, unless one before it is wrong
+            a, b, d, e = (ref("/c/" + key) for key in "abde")
+            here = DOCS[len("/v1/"):]
+            several = [[a, a, b], [b, a, a], [b, a, d, a, b], [d, b, a, b, d, a], [e, d, b, a, d], [a, a, a], [b, a, b, a],
+                       [a, ref("/c")], [a, b, ref("/c/")], [a, a, ref("/c")], [a, ref("/c"), a], [a, ref("")],
+                       [a, string_value("/c/b")], [a, b, V], [a, ref("/c"), V], [V, a], [string_value("/c/a"), V],
+                       [ref("/c/aa"), a, ref("/c/a/d/x")], [a, ref("/c/a/d/x"), a], [a, ref(here + "/c/b")],
+                       [ref(here + "/c/b"), a], [ref(here + "/c/b"), ref(here + "/c/a"), ref(here + "/c/b")],
+                       [ref(here + "/c/a"), ref("projects")], [ref(here + "/c/a"), ref("project")]]
+            for i, args in enumerate(several):
+                variants[f"several{i}"] = args
+        wrong = {
+            "collection": [[ref("/____")], [ref("/____/a/c")], [ref("/c/")], [string_value("/c")], [],
+                           [ref("/c"), ref("/c")], [ref("/____"), ref("/c")]],
+            "documents": [[ref("/____/a")], [ref("/c/____")], [],
+                          [ref("/c")], [string_value("/c/a")], [ref("/c/a"), ref("/c/a")]],
+            "collection_group": [[ref("")], [], [ref(""), string_value("c/d")], [ref(""), ref("/c")], [ref("/c"), string_value("c")]],
+            "database": [[ref("/c/a")]],
+        }[name]
+        later = [stage("limit", string_value("x")), stage("limit"), stage("nothing"), stage("select", mapping({})),
+                 stage("select", mapping({"__x__": V})), stage("where", function("nothing")), stage("sort"),
+                 stage("limit", {"integerValue": "-1"}), dict(stage("limit", ONE), options={"k": ONE})]
+        options = dict(stage(name, *defaults), options={"bad": string_value("x")})
+        requests = {name + " " + k: pipeline(stage(name, *args)) for k, args in variants.items()}
+        for (i, args), (j, after) in itertools.product(enumerate(wrong), enumerate(later)):
+            requests[f"{name} wrong {i} before {j}"] = pipeline(stage(name, *args), after)
+        requests[name + " option"] = pipeline(options)
+        source = stage(name, *defaults)
+        requests[name + " with union"] = pipeline(source, stage("union", {"pipelineValue": {"stages": [empty]}}))
+        requests[name + " missing query"] = pipeline(source, stage("search"))
+        query = function("document_matches", string_value("test"))
+        requests[name + " late missing query"] = pipeline(source, stage("limit", ONE), stage("search"))
+        for (i, one), (j, other) in itertools.product(enumerate([stage("search"), dict(stage("search"), options={"query": query})]),
+                                                     enumerate([stage("limit", {"integerValue": "-1"}), stage("select", mapping({})),
+                                                                stage("select", mapping({"__x__": V})), stage("search")])):
+            requests[f"{name} search {i} before {j}"] = pipeline(source, one, other)
+            requests[f"{name} search {i} after {j}"] = pipeline(source, other, one)
+        requests[name + " late search"] = pipeline(source, stage("limit", ONE), dict(stage("search"), options={"query": query}))
+        if placement == "outer" and transport != "gRPC":
+            for key in [" none", " with union"] if name == "database" else [" with union"]:
+                method, path, body = requests[name + key]
+                requests[name + key + " in a transaction"] = method, path, dict(body, newTransaction={"readOnly": {}})
+        requests[name + " with search"] = pipeline(source, dict(stage("search"), options={"query": query}))
+        if placement == "union":
+            requests = in_union(requests)
+        if name == "database" and (placement == "union" or transport != "gRPC"):
+            # Here the reference silently leaves out every nested document. A unit test holds what is right.
+            requests = {key: request for key, request in requests.items() if not key.endswith((" valid", " none"))}
+        if transport == "gRPC":
+            requests = over_grpc(requests)
+        cases.update(requests)
+    return cases
+
+
 PROBES = [
     pipeline_review5,
     pipeline_sort,
@@ -1054,6 +1152,7 @@ PROBES = [
     pipeline_names,
     pipeline_values,
     pipeline_branches,
+    pipeline_sources,
 ]
 
 
@@ -1117,6 +1216,9 @@ def seeds(probe):
         docs.extend([("c/a", "n", "2"), ("c/b", "n", "1")])
     if probe in (pipeline_review5, review5_elsewhere, pipeline_names, pipeline_values, pipeline_branches):
         docs.append(("pipe/a", "v", "42"))
+    if probe == pipeline_sources:
+        docs.extend([("p/a/c/z", "n", "3"), ("c-/a", "n", "4")])
+        docs.extend([(f"p/{parent}/c/{name}", "n", "5") for parent in "ba" for name in ["x", "y", "w"]])
     if probe == pipeline_refusals_2:
         docs.extend([("a?documentId=q", "n", "1"), ("a-b?documentId=q", "n", "1")])
     writes = {
@@ -1252,7 +1354,7 @@ def collect(binary, reference):
                 for name, (method, path, data) in {**setup, **cases}.items():
                     request = data.hex() if method == "GRPC" else encode(data)
                     # Collection c has the same inputs across probes except for the aggregate probe.
-                    key = (probe == aggregate_recorded_shape, method, path, request)
+                    key = (probe if probe in (aggregate_recorded_shape, pipeline_sources) else None, method, path, request)
                     if name not in setup and key in seen:
                         dropped += 1
                         continue

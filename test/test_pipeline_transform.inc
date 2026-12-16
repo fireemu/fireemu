@@ -1416,3 +1416,104 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_argument_shapes(void) {
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);
 }
+
+static FEMU_TEST_NOINLINE void test_fs_pipeline_sources(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  svc.profile.firestore_enterprise = true;
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t body;
+  const char *doc = "{\"fields\":{\"n\":{\"integerValue\":\"3\"}}}";
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/p/a", "", "owner", doc, &body) == 200);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/p/a/c/z", "", "owner", doc, &body) == 200);
+  femu_json_val_t saved;
+  CHECK(femu_json_parse(body, &arena, &saved) == FEMU_JSON_OK);
+  const femu_json_val_t *stamp = femu_json_object_get(&saved, femu_slice_from_cstr("updateTime"));
+  CHECK(stamp && stamp->kind == FEMU_JSON_STRING);
+  now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 10, 0);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/p/a/c/z", "", "owner",
+                "{\"fields\":{\"n\":{\"integerValue\":\"4\"}}}", &body) == 200);
+  const char *sources[] = {
+    "{\"name\":\"collection\",\"args\":[{\"reference_value\":\"/p/a/c\"}]}",
+    "{\"name\":\"collection_group\",\"args\":[{\"referenceValue\":\"\"},{\"string_value\":\"c\"}]}",
+    "{\"name\":\"documents\",\"args\":[{\"referenceValue\":\"/p/a/c/z\"},{\"referenceValue\":\"/missing/doc\"}]}",
+    "{\"name\":\"database\"}"
+  };
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/c/a", "", "owner", doc, &body) == 200);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/c-/a", "", "owner", doc, &body) == 200);
+  const char *ordered = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"documents\",\"args\":[{\"referenceValue\":\"/c/a\"},{\"referenceValue\":\"/c-/a\"}]}]}}}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", ordered, &body) == 200);
+  femu_json_val_t result;
+  CHECK(femu_json_parse(body, &arena, &result) == FEMU_JSON_OK && result.kind == FEMU_JSON_ARRAY && result.u.array_val.count);
+  const femu_json_val_t *rows = femu_json_object_get(result.u.array_val.items, femu_slice_from_cstr("results"));
+  CHECK(rows && rows->kind == FEMU_JSON_ARRAY && rows->u.array_val.count == 2);
+  const femu_json_val_t *first = femu_json_object_get(rows->u.array_val.items, femu_slice_from_cstr("name"));
+  CHECK(first && first->kind == FEMU_JSON_STRING && fsc_is(first->u.str_val, FSC_NAME "/c-/a"));
+  const char *everything[] = {
+    "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"database\"}]}}}",
+    "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"database\",\"args\":null}]}}}",
+    ("{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/none\"}]},"
+    "{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"database\"}]}}]}]}}}")
+  };
+  for (size_t i = 0; i < 3; ++i) {
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", everything[i], &body) == 200);
+    CHECK(femu_json_parse(body, &arena, &result) == FEMU_JSON_OK && result.kind == FEMU_JSON_ARRAY && result.u.array_val.count);
+    rows = femu_json_object_get(result.u.array_val.items, femu_slice_from_cstr("results"));
+    CHECK(rows && rows->kind == FEMU_JSON_ARRAY && rows->u.array_val.count == 4);
+    static const char *const kOrder[] = {"/c/a", "/c-/a", "/p/a", "/p/a/c/z"};
+    for (size_t r = 0; r < 4; ++r) {
+      char name[128];
+      snprintf(name, sizeof(name), FSC_NAME "%s", kOrder[r]);
+      const femu_json_val_t *found = femu_json_object_get(rows->u.array_val.items + r, femu_slice_from_cstr("name"));
+      CHECK(found && found->kind == FEMU_JSON_STRING && fsc_is(found->u.str_val, name));
+    }
+    CHECK(fsc_has(body, FSC_NAME "/p/a/c/z") && fsc_has(body, FSC_NAME "/c-/a"));
+  }
+  svc.profile.kind = FEMU_PROFILE_STRICT;
+  const char *foreign = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/c\"}]},"
+      "{\"name\":\"union\",\"args\":[{\"pipelineValue\":{\"stages\":[{\"name\":\"documents\",\"args\":[{\"referenceValue\":\"projects/p/databases/d/documents/c/a\"}]}]}}]}]}}}";
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", foreign, &body) == 501);
+  CHECK(fsc_has(body, "a reference that names no document of the request's database"));
+  svc.profile.kind = FEMU_PROFILE_EMULATOR;
+  const char *matches[] = {
+    "/p/{id} { allow read: if true; }", "/p/{id}/c/{x} { allow read: if true; }",
+    "/{path=**}/c/{x} { allow read: if true; }", "/{path=**} { allow read: if resource.data.n == 3; }",
+    "/{path=**} { allow read: if resource.data.n == 2; }", "/{path=**} { allow read: if true; }"
+  };
+  const char *user = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1aWQiLCJ1c2VyX2lkIjoidWlkIiwiYXVkIjoicDEiLCJleHAiOjQxMDI0NDQ4MDB9.";
+  char request[512], rules[512];
+  for (size_t i = 0; i < sizeof(matches) / sizeof(*matches); ++i) {
+    snprintf(rules, sizeof(rules), "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents { match %s } }", matches[i]);
+    CHECK(femu_services_set_rules(&svc, femu_slice_from_cstr(rules), NULL, NULL) == FEMU_CEL_OK);
+    for (size_t j = 0; j < 4; ++j) {
+      snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[%s]}}}", sources[j]);
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", user, request, &body) == 403);
+      CHECK(!fsc_has(body, "results"));
+    }
+  }
+  for (size_t j = 0; j < 4; ++j) {
+    snprintf(request, sizeof(request), "{\"readTime\":\"%.*s\",\"structuredPipeline\":{\"pipeline\":{\"stages\":[%s]}}}",
+             (int)stamp->u.str_val.len, (const char *)stamp->u.str_val.ptr, sources[j]);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (j == 3 ? 501 : 200));
+    CHECK(fsc_has(body, j == 3 ? "pipeline consistency is unsupported for this input" : "\"integerValue\":\"3\""));
+    CHECK(!fsc_has(body, "\"integerValue\":\"4\"") && !fsc_has(body, "/c/a") && !fsc_has(body, "/c-/a"));
+    snprintf(request, sizeof(request), "{\"newTransaction\":{\"readWrite\":{}},\"structuredPipeline\":{\"pipeline\":{\"stages\":[%s]}}}", sources[j]);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == (j == 3 ? 501 : 200));
+    CHECK(fsc_has(body, j == 3 ? "pipeline consistency is unsupported for this input" : "/p/a/c/z"));
+  }
+  CHECK(svc.txs[0].query_count == 1 && svc.txs[1].query_count == 1);
+  CHECK(svc.txs[2].read_key_count == 2);
+  const char *bad[] = {"/p/a/c\\u0000hidden", "/p/a/c\\n", "/p/a/c\\u0080"};
+  for (size_t i = 0; i < 3; ++i) {
+    snprintf(request, sizeof(request), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"%s\"}]}]}}}", bad[i]);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body) == 400);
+    CHECK(!fsc_has(body, "/p/a/c") && fsc_has(body, "Invalid control character in pipeline input."));
+  }
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}

@@ -9,7 +9,8 @@ typedef struct {
   femu_services_t *svc;
   femu_arena_t *arena;
   const femu_json_val_t *root; /* matched against the recorded requests; NULL when no recording can match */
-  bool grpc, strict;
+  femu_slice_t project, database;
+  bool grpc, strict, selector;
   bool negative; /* the last refusal is a negative count, which an empty map precedes */
   const fs_pipeline_order_t **sorts;
   uint16_t *status;
@@ -39,10 +40,34 @@ static bool fs_check_error(fs_check_t *c, femu_svc_err_t err) {
   return reply_svc_err_stream(c->svc, err, c->arena, c->status, c->reason, c->ct, c->out);
 }
 
+/* `message` as the recordings spell it: the request's own database stands for the recorded one. A text naming another
+ * database traces to no recording: NULL. */
+static const char *fs_check_recorded_text(fs_check_t *c, femu_slice_t message) {
+  static const char kProjects[] = "projects/", kOwn[] = "projects/~/databases/~";
+  const char *text = (const char *)message.ptr, *found = strstr(text, kProjects);
+  if (!found) return text;
+  const char *own = fs_fmt(c->arena, "projects/%.*s/databases/%.*s", (int)c->project.len, (const char *)c->project.ptr,
+                           (int)c->database.len, (const char *)c->database.ptr);
+  size_t own_len = own ? strlen(own) : 0, used = 0;
+  /* Both ids have a byte at least, so no replacement is longer than what it replaces. */
+  char *out = own_len >= sizeof(kOwn) - 1U ? femu_arena_alloc(c->arena, message.len + 1U) : NULL;
+  if (!out) return NULL;
+  for (; found; found = strstr(text, kProjects)) {
+    if (strncmp(found, own, own_len) || !strchr("/\" ", found[own_len])) return NULL;
+    memcpy(out + used, text, (size_t)(found - text));
+    used += (size_t)(found - text);
+    memcpy(out + used, kOwn, sizeof(kOwn) - 1U);
+    used += sizeof(kOwn) - 1U;
+    text = found + own_len;
+  }
+  memcpy(out + used, text, strlen(text) + 1U);
+  return out;
+}
+
 /* Strict answers a refusal only where production was recorded giving it. */
 static bool fs_check_refuse(fs_check_t *c, femu_slice_t message, femu_slice_t field) {
-  bool recorded = message.len && !memchr(message.ptr, 0, message.len) &&
-      fs_shape_recorded(c->root, (const char *)message.ptr, c->grpc);
+  const char *text = message.len && !memchr(message.ptr, 0, message.len) ? fs_check_recorded_text(c, message) : NULL;
+  bool recorded = text && fs_shape_recorded(c->root, text, c->grpc);
   return fs_pipeline_invalid(c->svc, c->arena, message, field, !recorded, c->status, c->reason, c->ct, c->out);
 }
 
@@ -404,7 +429,7 @@ static bool fs_check_unnest(fs_check_t *c, const femu_json_val_t *step) {
   return fs_check_refuse(c, message, (femu_slice_t){0});
 }
 
-static bool fs_check_count(fs_check_t *c, const femu_json_val_t *step, femu_slice_t op, bool alone) {
+static bool fs_check_count(fs_check_t *c, const femu_json_val_t *step, femu_slice_t op) {
   const femu_json_val_t *arg = fs_jget(step, "args")->u.array_val.items, *number = fs_value_payload(arg, "integerValue");
   int64_t n = 0;
   if (!number) {
@@ -418,8 +443,7 @@ static bool fs_check_count(fs_check_t *c, const femu_json_val_t *step, femu_slic
   char message[128];
   snprintf(message, sizeof(message), "The '%.*s(...)' cannot have a negative value: %lld", (int)op.len, (const char *)op.ptr, (long long)n);
   c->negative = true;
-  return fs_pipeline_invalid(c->svc, c->arena, femu_slice_from_cstr(message), (femu_slice_t){0}, !c->root || n != -1 || !alone,
-                             c->status, c->reason, c->ct, c->out);
+  return fs_check_refuse(c, femu_slice_from_cstr(message), (femu_slice_t){0});
 }
 
 static bool fs_check_operands(fs_check_t *c, const femu_json_val_t *step, femu_slice_t op) {
@@ -543,8 +567,12 @@ static bool fs_check_stage(fs_check_t *c, const femu_json_val_t *stages, size_t 
   const femu_json_val_t *step = &stages->u.array_val.items[i];
   const femu_json_val_t *op = fs_jget(step, "name"), *params = fs_jget(step, "args");
   femu_slice_t name = op->u.str_val;
-  /* Their options are part of the query and are checked with it. */
-  if (fs_stage_is(name, "search")) return false;
+  /* The other options of these two are part of the query and are checked with it. */
+  if (fs_stage_is(name, "search")) {
+    if (i != 1) return fs_check_unsupported(c, "search must occur once immediately after collection");
+    return !fs_jget(fs_jget(step, "options"), "query") &&
+           fs_check_refuse(c, femu_slice_from_cstr("FS_TEXT_QUERY: search requires query"), (femu_slice_t){0});
+  }
   if (fs_stage_is(name, "find_nearest")) return fs_check_distance_field(c, step);
   bool select = fs_stage_is(name, "select"), names = fs_is_alias_stage(name);
   fs_aliases_t aliases = {0};
@@ -562,7 +590,7 @@ static bool fs_check_stage(fs_check_t *c, const femu_json_val_t *stages, size_t 
       return fs_check_unsupported(c, "replace_with mode is not observed locally");
   }
   if (fs_stage_is(name, "limit") || fs_stage_is(name, "offset"))
-    return fs_check_count(c, step, name, !depth && stages->u.array_val.count == 2U);
+    return fs_check_count(c, step, name);
   return fs_stage_is(name, "union") && fs_check_union(c, step, depth);
 }
 
@@ -572,7 +600,7 @@ static bool fs_check_rest(fs_check_t *c, const femu_json_val_t *step, fs_check_l
   if (!op || op->kind != FEMU_JSON_STRING || !params || params->kind != FEMU_JSON_ARRAY || !params->u.array_val.count) return false;
   femu_slice_t name = op->u.str_val;
   fs_aliases_t aliases;
-  if (fs_stage_is(name, "limit") || fs_stage_is(name, "offset")) return fs_check_count(c, step, name, false);
+  if (fs_stage_is(name, "limit") || fs_stage_is(name, "offset")) return fs_check_count(c, step, name);
   if (fs_is_alias_stage(name)) return fs_check_alias_stage(c, step, name, &aliases, later);
   if (!fs_stage_is(name, "select")) return false;
   if (fs_read_aliases(c, step, true, &aliases)) return true;
@@ -607,29 +635,18 @@ static bool fs_has_union(const femu_json_val_t *stages) {
   return false;
 }
 
-/* A branch's collection takes the same options as the outer pipeline's: none. */
-static bool fs_check_branch_source(fs_check_t *c, const femu_json_val_t *source) {
-  const femu_json_val_t *op = fs_jget(source, "name");
-  if (!op || op->kind != FEMU_JSON_STRING || !fs_stage_is(op->u.str_val, "collection") || fs_pipeline_empty_options(source, 2U))
-    return false;
-  const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(source, "options", NULL), false);
-  if (bad) return fs_pipeline_option_refusal(c->svc, c->arena, bad, op, c->status, c->reason, c->ct, c->out);
-  return fs_check_error(c, FEMU_SVC_ERR_UNIMPLEMENTED);
-}
+#include "femu_pipeline_sources.inc"
 
 /* Reply with the first refusal of the stages after the source, or return false. */
 static bool fs_check_stages(fs_check_t *c, const femu_json_val_t *stages, unsigned depth) {
   size_t count = stages->u.array_val.count, left = FS_UNION_MAX_STAGES;
   const femu_json_val_t *steps = stages->u.array_val.items;
-  if (depth && fs_check_branch_source(c, &steps[0])) return true;
+  if (fs_check_source(c, stages, depth)) return true;
   if (!depth && fs_has_union(stages) && !fs_union_fits(stages, 0, &left))
     return fs_check_unsupported(c, "union nesting or plan size exceeds the local execution bound");
   for (size_t i = 1; i < count; ++i)
-    if (fs_check_late_source(c, &steps[i])) return true;
-  for (size_t i = 1; i < count; ++i)
-    if (fs_check_signature(c, &steps[i], depth ? 0 : count)) return true;
-  for (size_t i = 1; i < count; ++i)
     if (fs_check_registry(c, &steps[i])) return true;
+  if (fs_check_source_input(c, &steps[0])) return true;
   fs_check_later_t later = {0};
   bool refused = false;
   c->negative = false;
@@ -643,7 +660,7 @@ static bool fs_check_stages(fs_check_t *c, const femu_json_val_t *stages, unsign
   bool replaced = message.len && (!refused || c->negative || (!c->strict && *c->status == 501U));
   if (replaced) c->negative = false; /* an outer pipeline sees only the refusal that is answered */
   if (replaced) return fs_check_refuse(c, message, (femu_slice_t){0});
-  return refused;
+  return refused || fs_source_plan(c, stages, depth);
 }
 
 /* A checked pipeline of windows, removals, one selection and one ordering runs without a stage loop. */

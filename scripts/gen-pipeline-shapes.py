@@ -7,10 +7,12 @@ from pathlib import Path
 import re
 
 TABLE = Path(__file__).resolve().parents[1] / "native/services/femu_pipeline_shapes.inc"
-REFUSALS = ("The 'score' function", "Invalid property path ", "The field reference '",
+REFUSALS = ("Stage 'collection_group(", "Stage 'documents(", "Expected collection_name ", "Expected ancestor ",
+            "Expected collection_id ", "Expected paths[", "Document path name ", "Duplicate path ", "Collection id ",
+            "The kind / collection group ", "The query kind ", "The 'score' function", "Invalid property path ", "The field reference '",
             "The request is invalid because the '", "Stage 'sort(", "Expected ordering[", "Order ", "Expected Order.direction ",
             "Unsupported direction ", "The function '", "Stage 'aggregate(", "Stage 'distinct(", "Expected accumulators ", "Expected groups ",
-            "Expected limit ", "Expected fields to be ", "Field __type__ ", "Vector ",
+            "Expected limit ", "The 'limit(...)' cannot ", "The 'offset(...)' cannot ", "Expected fields to be ", "Field __type__ ", "Vector ",
             "Value type is not supported: ", "field name '", "The 'select(...)' stage requires",
             "Stage 'select':", "Stage 'add_fields':", "Stage 'distinct':", "Stage 'aggregate':", "Stage 'unnest':", "The nested field reference '",
             "The 'add_fields(...)' stage", "The 'distinct(...)' stage", "The 'aggregate(...)' stage", "The 'union(...)' stage",
@@ -134,6 +136,8 @@ def generate(reference):
             message = error.get("message", "")
             if error.get("status") != "INVALID_ARGUMENT" or not message.startswith(REFUSALS):
                 continue
+            # The request's own database stands for the recorded one.
+            message = message.replace("projects/demo-fs-query-index/databases/entpipe1", "projects/~/databases/~")
             if stages and all(stage.get("options", {}) == {} for stage in stages):
                 rows.add((message, tuple(token for stage in stages for token in call(stage))))
     if not rows or not direct:
