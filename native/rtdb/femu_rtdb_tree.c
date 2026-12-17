@@ -71,6 +71,18 @@ _include_pulse(RtdbTreeDigits,
   let rec pow10_mono (a b: nat) : Lemma (requires a <= b) (ensures pow10 a <= pow10 b) (decreases b) =
     if a = b then () else pow10_mono a (b - 1)
   let pow10_18 () : Lemma (pow10 18 == 1000000000000000000) = assert_norm (pow10 18 == 1000000000000000000)
+  let pow10_succ (n: nat) : Lemma (pow10 (n + 1) == pow10 n * 10) = ()
+  let div_step (x: nat) (n: nat) : Lemma ((x / pow10 n) / 10 == x / pow10 (n + 1)) =
+    pow10_succ n;
+    FStar.Math.Lemmas.division_multiplication_lemma x (pow10 n) 10
+  let below_20 (x: nat) (n: nat) : Lemma (requires x < 18446744073709551616 /\ n >= 1 /\ x / pow10 n > 0)
+                                          (ensures n < 20 /\ pow10 n <= x) =
+    assert_norm (pow10 20 == 100000000000000000000);
+    if n >= 20 then (pow10_mono 20 n; FStar.Math.Lemmas.small_div x (pow10 n)) else ();
+    if x < pow10 n then FStar.Math.Lemmas.small_div x (pow10 n) else ()
+  let zero_div (x: nat) (n: nat) : Lemma (requires x / pow10 n == 0) (ensures x < pow10 n) =
+    FStar.Math.Lemmas.euclidean_division_definition x (pow10 n)
+  let digit (x: nat) (n: nat) (j: nat) : nat = if j < n then (x / pow10 (n - j - 1)) % 10 else 0
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
 
 /* Decodes the integer segment at the start of `seg` into `out`; its length, 0 when it is malformed. */
@@ -304,6 +316,145 @@ bool femu_rtdb_tree_is_empty(const femu_rtdb_tree_t *tree) {
   return tree->store.entry_count == 0U;
 }
 
+/* The eight bytes of `v`, least significant first (a record's number). */
+static void put_u64(_array uint8_t *out, uint64_t v)
+  _requires(out._length >= 8)
+  _ensures(out._length == _old(out._length))
+  _ensures(out[0] == v % 256 && out[1] == (v / 256) % 256 && out[2] == (v / 65536) % 256 &&
+           out[3] == (v / 16777216) % 256 && out[4] == (v / 4294967296) % 256 &&
+           out[5] == (v / 1099511627776) % 256 && out[6] == (v / 281474976710656) % 256 &&
+           out[7] == v / 72057594037927936)
+  _ensures(_forall(size_t j, (j >= 8 && j < out._length) ==> out[j] == _old(out[j])))
+{
+  out[0] = (uint8_t)(v % 256U);
+  out[1] = (uint8_t)((v / 256U) % 256U);
+  out[2] = (uint8_t)((v / 65536U) % 256U);
+  out[3] = (uint8_t)((v / 16777216U) % 256U);
+  out[4] = (uint8_t)((v / 4294967296U) % 256U);
+  out[5] = (uint8_t)((v / 1099511627776U) % 256U);
+  out[6] = (uint8_t)((v / 281474976710656U) % 256U);
+  out[7] = (uint8_t)(v / 72057594037927936U);
+}
+
+/* The number of the eight bytes at `in`, least significant first. */
+static uint64_t get_u64(_array const uint8_t *in)
+  _requires(in._length >= 8)
+  _ensures((_specint)return == (_specint)in[0] + 256 * (_specint)in[1] + 65536 * (_specint)in[2] +
+                               16777216 * (_specint)in[3] + 4294967296 * (_specint)in[4] +
+                               1099511627776 * (_specint)in[5] + 281474976710656 * (_specint)in[6] +
+                               72057594037927936 * (_specint)in[7])
+{
+  return (uint64_t)in[0] + (uint64_t)in[1] * 256U + (uint64_t)in[2] * 65536U + (uint64_t)in[3] * 16777216U +
+         (uint64_t)in[4] * 4294967296U + (uint64_t)in[5] * 1099511627776U + (uint64_t)in[6] * 281474976710656U +
+         (uint64_t)in[7] * 72057594037927936U;
+}
+
+/* The number of decimal digits of `index`: the least n with index < 10^n (1 for 0). */
+static size_t tree_index_digits(uint64_t index)
+  _ensures(return >= 1 && return <= 20)
+  _ensures((_Bool)_inline_pulse(UInt64.v $(index) < RtdbTreeDigits.pow10 (SizeT.v $(return))))
+  _ensures(return == 1 || (_Bool)_inline_pulse(SizeT.v $(return) >= 1 && RtdbTreeDigits.pow10 (SizeT.v $(return) - 1) <= UInt64.v $(index)))
+{
+  size_t n = 1U;
+  uint64_t rest = index / 10U;
+  _ghost_stmt(RtdbTreeDigits.div_step (UInt64.v $(index)) 0);
+  while (rest > 0U)
+    _invariant(n >= 1 && n <= 20)
+    _invariant((_Bool)_inline_pulse(UInt64.v $(rest) == UInt64.v $(index) / RtdbTreeDigits.pow10 (SizeT.v $(n))))
+    _invariant(n == 1 || (_Bool)_inline_pulse(SizeT.v $(n) >= 1 && RtdbTreeDigits.pow10 (SizeT.v $(n) - 1) <= UInt64.v $(index)))
+    _decreases(rest)
+  {
+    _ghost_stmt(RtdbTreeDigits.below_20 (UInt64.v $(index)) (SizeT.v $(n));
+                RtdbTreeDigits.div_step (UInt64.v $(index)) (SizeT.v $(n)));
+    rest = rest / 10U;
+    n = n + 1U;
+  }
+  _ghost_stmt(RtdbTreeDigits.zero_div (UInt64.v $(index)) (SizeT.v $(n)));
+  return n;
+}
+
+/* The decimal digits of `index` in `out` (at least 20 bytes), without leading zeros; the count. Digit j of an n-digit
+ * index is (index / 10^(n-1-j)) % 10 (RtdbTreeDigits.digit). */
+static size_t tree_index_key(uint64_t index, _array uint8_t *out)
+  _requires(out._length >= 20)
+  _ensures(out._length == _old(out._length))
+  _ensures(return >= 1 && return <= 20)
+  _ensures((_Bool)_inline_pulse(UInt64.v $(index) < RtdbTreeDigits.pow10 (SizeT.v $(return))))
+  _ensures(return == 1 || (_Bool)_inline_pulse(SizeT.v $(return) >= 1 && RtdbTreeDigits.pow10 (SizeT.v $(return) - 1) <= UInt64.v $(index)))
+  _ensures(_forall(size_t j, j < return ==>
+                   (_specint)out[j] == 48 + (_specint)_inline_pulse(RtdbTreeDigits.digit (UInt64.v $(index)) (SizeT.v $(return)) (SizeT.v $(j)))))
+  _ensures(_forall(size_t j, (j >= return && j < out._length) ==> out[j] == _old(out[j])))
+{
+  size_t n = tree_index_digits(index);
+  uint64_t rest = index;
+  size_t i = n;
+  while (i > 0U)
+    _invariant(i <= n && n >= 1 && n <= 20 && out._length == _old(out._length))
+    _invariant((_Bool)_inline_pulse(UInt64.v $(index) < RtdbTreeDigits.pow10 (SizeT.v $(n))))
+    _invariant(n == 1 || (_Bool)_inline_pulse(SizeT.v $(n) >= 1 && RtdbTreeDigits.pow10 (SizeT.v $(n) - 1) <= UInt64.v $(index)))
+    _invariant((_Bool)_inline_pulse(SizeT.v $(i) <= SizeT.v $(n) &&
+                                    UInt64.v $(rest) == UInt64.v $(index) / RtdbTreeDigits.pow10 (SizeT.v $(n) - SizeT.v $(i))))
+    _invariant(_forall(size_t j, (j >= i && j < n) ==>
+                       (_specint)out[j] == 48 + (_specint)_inline_pulse(RtdbTreeDigits.digit (UInt64.v $(index)) (SizeT.v $(n)) (SizeT.v $(j)))))
+    _invariant(_forall(size_t j, ((j < i || j >= n) && j < out._length) ==> out[j] == _old(out[j])))
+    _decreases(i)
+  {
+    _ghost_stmt(RtdbTreeDigits.div_step (UInt64.v $(index)) (SizeT.v $(n) - SizeT.v $(i)));
+    out[i - 1U] = (uint8_t)(48U + rest % 10U);
+    rest = rest / 10U;
+    i = i - 1U;
+  }
+  return n;
+}
+
+/* Whether the segment of `key` at `l` ends right before `m` (seg_length's contract at that place). The arguments are
+ * names or subscripts: PAL reads a parenthesized name before `-` or `+` as a cast. */
+#define TREE_SEG_IS_INT(key, key_len, l) (key_len - l >= 7 && key[l] == 1)
+#define TREE_NEXT_SEG(key, key_len, l, m)                                                                         \
+  ((TREE_SEG_IS_INT(key, key_len, l) ==> (_specint)m == (_specint)l + 8 + key[l + 5] * 256 + key[l + 6]) && \
+   (!TREE_SEG_IS_INT(key, key_len, l) ==>                                                                          \
+    (m >= l + 2 && key[m - 1] == 0 && _forall(size_t j, (l < j && j + 1 < m) ==> key[j] != 0))))
+/* Whether the segment of `key` at `l` reaches the end of `key` (its end is at or past `key_len`). */
+#define TREE_LAST_SEG(key, key_len, l)                                                                            \
+  ((TREE_SEG_IS_INT(key, key_len, l) ==> (_specint)l + 8 + key[l + 5] * 256 + key[l + 6] >= key_len) && \
+   (!TREE_SEG_IS_INT(key, key_len, l) ==> _forall(size_t j, (l < j && j + 1 < key_len) ==> key[j] != 0)))
+
+/* The lengths of the encoded paths of the proper ancestors of `key`, the root first; the count. Each is a prefix
+ * length of `key`: the root's 1, then each further one past the next segment, all below `key_len` (so below
+ * 2^32); the walk stops at `cap` or where the last segment reaches the end. */
+static size_t ancestor_lengths(_array const uint8_t *key, size_t key_len, _array uint32_t *lengths, size_t cap)
+  _requires(key._length == key_len && key_len < 4294967295 && lengths._length == cap)
+  _ensures(lengths._length == cap)
+  _ensures(return <= cap)
+  _ensures(return > 0 || cap == 0 || key_len <= 1)
+  _ensures(return == 0 || lengths[0] == 1)
+  _ensures(_forall(size_t i, i < return ==> (lengths[i] >= 1 && lengths[i] < key_len)))
+  _ensures(_forall(size_t i, (i + 1 < return) ==> lengths[i] < lengths[i + 1]))
+  _ensures(_forall(size_t i, (i + 1 < return) ==> TREE_NEXT_SEG(key, key_len, lengths[i], lengths[i + 1])))
+  _ensures((return > 0 && return < cap) ==> TREE_LAST_SEG(key, key_len, lengths[return - 1]))
+{
+  size_t count = 0U;
+  size_t at = 1U;
+  while (at < key_len && count < cap)
+    _invariant(count <= cap && at >= 1 && lengths._length == cap && key._length == key_len)
+    _invariant(count == 0 ==> at == 1)
+    _invariant(count > 0 ==> (lengths[count - 1] < at && lengths[0] == 1))
+    _invariant(_forall(size_t i, i < count ==> (lengths[i] >= 1 && lengths[i] < key_len)))
+    _invariant(_forall(size_t i, (i + 1 < count) ==> lengths[i] < lengths[i + 1]))
+    _invariant(_forall(size_t i, (i + 1 < count) ==> TREE_NEXT_SEG(key, key_len, lengths[i], lengths[i + 1])))
+    _invariant((count > 0 && at < key_len) ==> TREE_NEXT_SEG(key, key_len, lengths[count - 1], at))
+    _invariant((count > 0 && at >= key_len) ==> TREE_LAST_SEG(key, key_len, lengths[count - 1]))
+    _decreases(key_len - at)
+  {
+    lengths[count] = (uint32_t)at;
+    count = count + 1U;
+    size_t step = seg_length(key + at, key_len - at);
+    /* (Past the end the walk is over, as the sum would say.) */
+    at = step > key_len - at ? key_len : at + step;
+  }
+  return count;
+}
+
 #ifndef C2PULSE
 
 /* --- Allocation steps (the test hook fails a chosen one) --- */
@@ -403,20 +554,6 @@ static bool stored_key(const femu_rtdb_limits_t *limits, const femu_rtdb_path_t 
 
 enum { REC_CHILDREN = 0, REC_FALSE, REC_TRUE, REC_INT, REC_DOUBLE, REC_STRING };
 enum { REC_PRIO_NONE = 0, REC_PRIO_INT, REC_PRIO_DOUBLE, REC_PRIO_STRING };
-
-static void put_u64(uint8_t *out, uint64_t v) {
-  for (unsigned i = 0U; i < 8U; i++) {
-    out[i] = (uint8_t)(v >> (8U * i));
-  }
-}
-
-static uint64_t get_u64(const uint8_t *in) {
-  uint64_t v = 0U;
-  for (unsigned i = 0U; i < 8U; i++) {
-    v |= (uint64_t)in[i] << (8U * i);
-  }
-  return v;
-}
 
 static void put_number(uint8_t *out, femu_rtdb_number_t n) {
   uint64_t bits = 0U;
@@ -1126,11 +1263,7 @@ static bool fits_path_limit(const femu_rtdb_json_t *json, size_t depth, size_t b
   }
   if (json->kind == FEMU_RTDB_JSON_ARRAY) {
     for (size_t i = 0U; i < json->count; i++) {
-      /* The decimal digits of the index. */
-      size_t digits = 1U;
-      for (size_t rest = i / 10U; rest > 0U; rest /= 10U) {
-        digits++;
-      }
+      size_t digits = tree_index_digits((uint64_t)i); /* the decimal digits of the index */
       if (!fits_path_limit(json->items[i], depth + 1U, bytes + (depth > 0U ? 1U : 0U) + digits, limits)) {
         return false;
       }
@@ -1337,20 +1470,6 @@ static femu_rtdb_err_t build_child(build_t *b, const uint8_t *key, size_t key_le
   return err;
 }
 
-/* The decimal digits of `index` in `out` (20 bytes); the count. */
-static size_t index_key(size_t index, uint8_t *out) {
-  uint8_t reversed[20];
-  size_t n = 0U;
-  do {
-    reversed[n++] = (uint8_t)('0' + index % 10U);
-    index /= 10U;
-  } while (index > 0U);
-  for (size_t i = 0U; i < n; i++) {
-    out[i] = reversed[n - 1U - i];
-  }
-  return n;
-}
-
 /* A node with children: its record exists only for its priority; without children a priority is refused. */
 static femu_rtdb_err_t finish_children(build_t *b, size_t children, const femu_rtdb_priority_t *prio, bool *present) {
   *present = children > 0U;
@@ -1427,7 +1546,7 @@ static femu_rtdb_err_t build(build_t *b, const femu_rtdb_json_t *json, size_t de
     size_t children = 0U;
     for (size_t i = 0U; i < json->count; i++) {
       uint8_t digits[20];
-      size_t n = index_key(i, digits);
+      size_t n = tree_index_key((uint64_t)i, digits);
       femu_rtdb_err_t err = build_child(b, digits, n, json->items[i], depth, bytes, &children);
       if (err != FEMU_RTDB_OK) {
         return err;
@@ -1559,24 +1678,13 @@ static bool visit_graft(femu_slice_t key, femu_slice_t val, void *user) {
   return graft->err == FEMU_RTDB_OK;
 }
 
-/* The lengths of the encoded paths of the proper ancestors of `key`, the root first; the count. */
-static size_t ancestor_lengths(const uint8_t *key, size_t key_len, size_t *lengths, size_t cap) {
-  size_t count = 0U;
-  size_t at = 1U;
-  while (at < key_len && count < cap) {
-    lengths[count++] = at;
-    at += seg_length(key + at, key_len - at);
-  }
-  return count;
-}
-
 #define MAX_ANCESTORS (FEMU_RTDB_MAX_PATH_BYTES / 2U + 2U)
 
 /* `replace` (tree.rs:232): the location `key` of `store` holds the node at the root of `node` (nothing when `node`
  * is empty), pruned of empty parents. */
 static femu_rtdb_err_t apply_value(femu_cow_btree_t *store, const uint8_t *key, size_t key_len,
                                    const femu_cow_btree_t *node) {
-  size_t lengths[MAX_ANCESTORS];
+  uint32_t lengths[MAX_ANCESTORS]; /* (uint32_t: PAL's portable model has no size_t arrays) */
   size_t ancestors = ancestor_lengths(key, key_len, lengths, MAX_ANCESTORS);
   bool deleting = node->entry_count == 0U;
   femu_rtdb_err_t err = FEMU_RTDB_OK;

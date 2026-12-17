@@ -219,4 +219,95 @@ static inline void femu_rtdb_json_position(_array const uint8_t *text, size_t fr
   *column_at = c;
 }
 
+/* The syntax of a JSON number (RFC 8259): an optional minus, `0` or a digit run not starting with `0`, an optional
+ * fraction of at least one digit, an optional exponent with an optional sign and at least one digit. Where the
+ * number at `at` ends (-1 when the text there is not a number), and whether it has neither fraction nor exponent. */
+_include_pulse(RtdbJsonNumber,
+  module S = FStar.Seq
+  let byte (s: S.seq FStar.UInt8.t) (n: nat) (j: int) : int =
+    if j >= 0 && j < n && j < S.length s then FStar.UInt8.v (S.index s j) else (-1)
+  let is_digit (c: int) = 48 <= c && c <= 57
+  let rec digits_end (s: S.seq FStar.UInt8.t) (n: nat) (i: nat) : Tot nat (decreases (if n > i then n - i else 0)) =
+    if i < n && is_digit (byte s n i) then digits_end s n (i + 1) else i
+  let int_end (s: S.seq FStar.UInt8.t) (n: nat) (at: nat) : int =
+    let i = if byte s n at = 45 then at + 1 else at in
+    if byte s n i = 48 then i + 1 else if is_digit (byte s n i) then digits_end s n i else (-1)
+  let frac_end (s: S.seq FStar.UInt8.t) (n: nat) (i: int) : int =
+    if i < 0 then (-1)
+    else if byte s n i = 46 then (if is_digit (byte s n (i + 1)) then digits_end s n (i + 1) else (-1))
+    else i
+  let exp_end (s: S.seq FStar.UInt8.t) (n: nat) (i: int) : int =
+    if i < 0 then (-1)
+    else if byte s n i = 101 || byte s n i = 69 then
+      (let j = if byte s n (i + 1) = 43 || byte s n (i + 1) = 45 then i + 2 else i + 1 in
+       if is_digit (byte s n j) then digits_end s n j else (-1))
+    else i
+  let number_end (s: S.seq FStar.UInt8.t) (n: nat) (at: nat) : int = exp_end s n (frac_end s n (int_end s n at))
+  let integral (s: S.seq FStar.UInt8.t) (n: nat) (at: nat) =
+    let i = int_end s n at in i >= 0 && byte s n i <> 46 && byte s n i <> 101 && byte s n i <> 69
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#define FEMU_RTDB_JSON_DIGITS_END(text, len, i) \
+  ((_specint)_inline_pulse(RtdbJsonNumber.digits_end (reveal val_##text) (SizeT.v $(len)) (SizeT.v $(i))))
+#define FEMU_RTDB_JSON_NUMBER_END(text, len, at) \
+  ((_specint)_inline_pulse(RtdbJsonNumber.number_end (reveal val_##text) (SizeT.v $(len)) (SizeT.v $(at))))
+#define FEMU_RTDB_JSON_INTEGRAL(text, len, at) \
+  ((_Bool)_inline_pulse(RtdbJsonNumber.integral (reveal val_##text) (SizeT.v $(len)) (SizeT.v $(at))))
+
+/* The end of the run of decimal digits from `i`. */
+static inline size_t femu_rtdb_json_digits_end(_array const uint8_t *text, size_t len, size_t i)
+  _requires(i <= len && len <= text._length)
+  _ensures(i <= return && return <= len)
+  _ensures((_specint)return == FEMU_RTDB_JSON_DIGITS_END(text, len, i))
+{
+  size_t j = i;
+  while (j < len && text[j] >= 48U && text[j] <= 57U)
+    _invariant(i <= j && j <= len && len <= text._length)
+    _invariant(FEMU_RTDB_JSON_DIGITS_END(text, len, j) == FEMU_RTDB_JSON_DIGITS_END(text, len, i))
+    _decreases(len - j)
+  {
+    j = j + 1U;
+  }
+  return j;
+}
+
+/* Whether a JSON number starts at `at`; its end in `*end` and whether it has neither fraction nor exponent in
+ * `*integral` (both 0 when it is not a number). */
+static inline bool femu_rtdb_json_number_scan(_array const uint8_t *text, size_t len, size_t at, _out size_t *end,
+                                              _out bool *integral)
+  _requires(at <= len && len <= text._length)
+  _ensures(return == (FEMU_RTDB_JSON_NUMBER_END(text, len, at) >= 0))
+  _ensures(return ==> ((_specint)*end == FEMU_RTDB_JSON_NUMBER_END(text, len, at) && *end <= len &&
+                       *integral == FEMU_RTDB_JSON_INTEGRAL(text, len, at)))
+  _ensures(!return ==> (*end == 0 && !*integral))
+{
+  size_t i = at;
+  *end = 0U;
+  *integral = false;
+  if (i < len && text[i] == 45U) i = i + 1U;
+  if (i < len && text[i] == 48U) {
+    i = i + 1U;
+  } else if (i < len && text[i] >= 48U && text[i] <= 57U) {
+    i = femu_rtdb_json_digits_end(text, len, i);
+  } else {
+    return false;
+  }
+  bool whole = true;
+  if (i < len && text[i] == 46U) {
+    whole = false;
+    if (!(i + 1U < len && text[i + 1U] >= 48U && text[i + 1U] <= 57U)) return false;
+    i = femu_rtdb_json_digits_end(text, len, i + 1U);
+  }
+  if (i < len && (text[i] == 101U || text[i] == 69U)) {
+    whole = false;
+    size_t j = i + 1U;
+    if (j < len && (text[j] == 43U || text[j] == 45U)) j = j + 1U;
+    if (!(j < len && text[j] >= 48U && text[j] <= 57U)) return false;
+    i = femu_rtdb_json_digits_end(text, len, j);
+  }
+  *end = i;
+  *integral = whole;
+  return true;
+}
+
 #endif

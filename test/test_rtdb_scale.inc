@@ -394,7 +394,10 @@ static void test_rtdb_scale_rules_file(void) {
   rs_linear("rules file of an escaped key", rs_build_rules_escaped_key, rs_run_rules);
   rs_linear("rules file with a late error", rs_build_rules_late_error, rs_run_rules);
   rs_linear("rules file of a long regex", rs_build_rules_long_regex, rs_run_rules);
-  rs_linear("rules file of a regex of groups", rs_build_rules_regex_groups, rs_run_rules);
+  /* At 32 KiB: the copy of the whole pattern text at every group (quadratic) grew until a work guard stopped the
+     regex at about 128 KiB, so from there on its time no longer grew (380 ms at 1 MiB and at 4 MiB) and only a size
+     below the guard shows it (old code: 13 ms at 32 KiB, 241 ms at 128 KiB, ratio 18.6). */
+  rs_linear_from("rules file of a regex of groups", rs_build_rules_regex_groups, rs_run_rules, (size_t)32U * 1024U);
 }
 
 /* --- Regular expressions --- */

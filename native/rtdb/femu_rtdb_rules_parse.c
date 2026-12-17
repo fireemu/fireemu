@@ -1365,13 +1365,9 @@ static size_t rhino_end_of(const parser_t *p, const token_t *token, size_t end) 
     case TOK_NAME:
       return after_lookahead(p, end);
     case TOK_STR:
-    case TOK_STR_UNITS: {
+    case TOK_STR_UNITS:
       /* The closing quote ends it. */
-      uint32_t quote = p->chars[at];
-      size_t e = at + 1U;
-      while (e < p->n && p->chars[e] != quote) e += p->chars[e] == '\\' ? 2U : 1U;
-      return e + 1U < p->n ? e + 1U : p->n;
-    }
+      return femu_rtdb_lex_quoted_end(p->chars, p->n, at);
     case TOK_NUMBER:
     case TOK_REGEX: {
       /* A number runs over its digits, point and exponent. */

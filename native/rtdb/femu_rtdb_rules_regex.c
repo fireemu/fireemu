@@ -2068,23 +2068,8 @@ static bool java_alphabetic(uint16_t unit) {
 
 /* The last unit of the run of units that are all alphabetic or all not, the run `unit` is in. */
 static uint32_t java_alphabetic_run_end(uint16_t unit) {
-  const size_t count = sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]);
-  size_t lo = 0U, hi = count;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2U;
-    if (kFemuRtdbRulesJavaAlphabetic[mid].b < unit) {
-      lo = mid + 1U;
-    } else {
-      hi = mid;
-    }
-  }
-  if (lo == count) return 0xFFFFU;
-  if (kFemuRtdbRulesJavaAlphabetic[lo].a > unit) return (uint32_t)kFemuRtdbRulesJavaAlphabetic[lo].a - 1U;
-  uint32_t end = kFemuRtdbRulesJavaAlphabetic[lo].b;
-  while (lo + 1U < count && (uint32_t)kFemuRtdbRulesJavaAlphabetic[lo + 1U].a == end + 1U) {
-    end = kFemuRtdbRulesJavaAlphabetic[++lo].b;
-  }
-  return end;
+  return femu_rtdb_unit_run_end(kFemuRtdbRulesJavaAlphabetic,
+                                sizeof(kFemuRtdbRulesJavaAlphabetic) / sizeof(kFemuRtdbRulesJavaAlphabetic[0]), unit);
 }
 
 static uint16_t java_lower(uint16_t unit) {

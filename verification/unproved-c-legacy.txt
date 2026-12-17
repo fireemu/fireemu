@@ -2913,7 +2913,6 @@ native/rtdb/femu_rtdb_json.c	object_open
 native/rtdb/femu_rtdb_json.c	official_members
 native/rtdb/femu_rtdb_json.c	parser_alloc
 native/rtdb/femu_rtdb_json.c	path_is
-native/rtdb/femu_rtdb_json.c	peek_digit
 native/rtdb/femu_rtdb_json.c	peek_is
 native/rtdb/femu_rtdb_json.c	push_entry
 native/rtdb/femu_rtdb_json.c	push_key
@@ -2927,7 +2926,6 @@ native/rtdb/femu_rtdb_json.c	read_object
 native/rtdb/femu_rtdb_json.c	read_string
 native/rtdb/femu_rtdb_json.c	read_value
 native/rtdb/femu_rtdb_json.c	same_key
-native/rtdb/femu_rtdb_json.c	skip_digits
 native/rtdb/femu_rtdb_json.c	skip_whitespace
 native/rtdb/femu_rtdb_json.c	string_json
 native/rtdb/femu_rtdb_json.c	union_arrays
@@ -3399,9 +3397,6 @@ native/rtdb/femu_rtdb_rules_regex.c	interner_free
 native/rtdb/femu_rtdb_rules_regex.c	interner_key
 native/rtdb/femu_rtdb_rules_regex.c	interner_place
 native/rtdb/femu_rtdb_rules_regex.c	is_digit
-native/rtdb/femu_rtdb_rules_regex.c	java_alphabetic_run_end
-native/rtdb/femu_rtdb_rules_regex.c	java_lower
-native/rtdb/femu_rtdb_rules_regex.c	java_upper
 native/rtdb/femu_rtdb_rules_regex.c	mode_range
 native/rtdb/femu_rtdb_rules_regex.c	next_unit
 native/rtdb/femu_rtdb_rules_regex.c	optional_range
@@ -3495,7 +3490,6 @@ native/rtdb/femu_rtdb_server_value.c	femu_rtdb_sv_sibling_allowed
 native/rtdb/femu_rtdb_sse_query.h	femu_rtdb_query_copy_bounded
 native/rtdb/femu_rtdb_sse_query.h	femu_rtdb_sse_bound_text_len
 native/rtdb/femu_rtdb_sse_value.h	femu_rtdb_sse_equal
-native/rtdb/femu_rtdb_tree.c	ancestor_lengths
 native/rtdb/femu_rtdb_tree.c	apply_priority
 native/rtdb/femu_rtdb_tree.c	apply_value
 native/rtdb/femu_rtdb_tree.c	array_length
@@ -3531,9 +3525,7 @@ native/rtdb/femu_rtdb_tree.c	find_member
 native/rtdb/femu_rtdb_tree.c	finish_children
 native/rtdb/femu_rtdb_tree.c	first_key_in
 native/rtdb/femu_rtdb_tree.c	fits_path_limit
-native/rtdb/femu_rtdb_tree.c	get_u64
 native/rtdb/femu_rtdb_tree.c	has_descendants
-native/rtdb/femu_rtdb_tree.c	index_key
 native/rtdb/femu_rtdb_tree.c	info_at
 native/rtdb/femu_rtdb_tree.c	json_leaf
 native/rtdb/femu_rtdb_tree.c	json_new
@@ -3551,7 +3543,6 @@ native/rtdb/femu_rtdb_tree.c	prepare_priority
 native/rtdb/femu_rtdb_tree.c	priority_equal
 native/rtdb/femu_rtdb_tree.c	priority_of
 native/rtdb/femu_rtdb_tree.c	put_node
-native/rtdb/femu_rtdb_tree.c	put_u64
 native/rtdb/femu_rtdb_tree.c	rec_equal
 native/rtdb/femu_rtdb_tree.c	rec_read
 native/rtdb/femu_rtdb_tree.c	rec_write

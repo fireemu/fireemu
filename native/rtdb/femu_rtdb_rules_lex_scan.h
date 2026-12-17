@@ -68,6 +68,15 @@ _include_pulse(RtdbRulesLex,
     : Tot nat (decreases (if at < n then n - at else 0)) =
     let r = space_step s n at in
     if r < 0 || r = at || at >= n then 0 else if step_newline s n at = 1 then 1 else space_newline s n r
+  (* The first `q` from `e` on outside backslash escapes (a backslash takes the character after it), or a place at
+   * or past `n` when there is none. *)
+  let rec quote_close (s: S.seq FStar.UInt32.t) (n: nat) (q: int) (e: nat)
+    : Tot nat (decreases (if e < n then n - e else 0)) =
+    if e >= n then e else if ch s e = q then e else if ch s e = 92 then quote_close s n q (e + 2)
+    else quote_close s n q (e + 1)
+  (* Where the string literal opened by the quote at `at` ends: past its closing quote, `n` when that is missing. *)
+  let quoted_end (s: S.seq FStar.UInt32.t) (n: nat) (at: nat) : nat =
+    let e = quote_close s n (ch s at) (at + 1) in if e + 1 < n then e + 1 else n
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
 
 #define FEMU_RTDB_LEX_IN(c, lo, hi) ((c) >= (lo) && (c) <= (hi))
@@ -303,5 +312,27 @@ static inline size_t femu_rtdb_lex_space_end(_array const uint32_t *chars, size_
   *closed = true;
   return i;
 }
+
+/* Where the string literal opened by the quote at `at` ends: past its closing quote, `n` when that is missing (the
+ * place the official emulator's parser reports an error at a string). */
+static inline size_t femu_rtdb_lex_quoted_end(_array const uint32_t *chars, size_t n, size_t at)
+  _requires(chars._length == n && at < n)
+  _ensures((_Bool)_inline_pulse(SizeT.v $(return) = RtdbRulesLex.quoted_end (reveal val_chars) (SizeT.v $(n)) (SizeT.v $(at))))
+  _ensures(at < return && return <= n)
+{
+  uint32_t quote = chars[at];
+  size_t e = at + 1U;
+  while (e < n && chars[e] != quote)
+    _invariant(at < e && e <= n && chars._length == n && quote == chars[at])
+    _invariant((_Bool)_inline_pulse(RtdbRulesLex.quote_close (reveal val_chars) (SizeT.v $(n)) (FStar.UInt32.v $(quote)) (SizeT.v $(at) + 1) =
+                                    RtdbRulesLex.quote_close (reveal val_chars) (SizeT.v $(n)) (FStar.UInt32.v $(quote)) (SizeT.v $(e))))
+    _decreases(n - e)
+  {
+    if (chars[e] == 92U && n - e < 2U) return n;
+    e = e + (chars[e] == 92U ? 2U : 1U);
+  }
+  return e + 1U < n ? e + 1U : n;
+}
+
 
 #endif

@@ -1,4 +1,3 @@
-#include "femu_decimal_scan.h"
 #include "femu_rtdb_json.h"
 
 #include <math.h>
@@ -478,8 +477,6 @@ static bool at_end(const parser_t *p) { return p->at >= p->len; }
 
 static bool peek_is(const parser_t *p, uint8_t byte) { return !at_end(p) && p->text[p->at] == byte; }
 
-static bool peek_digit(const parser_t *p) { return !at_end(p) && p->text[p->at] >= '0' && p->text[p->at] <= '9'; }
-
 static void skip_whitespace(parser_t *p) {
   p->at = femu_json_skip_ws(p->text, p->len, p->at);
 }
@@ -619,10 +616,6 @@ static bool read_string(parser_t *p, bool key, const uint8_t **out, size_t *out_
   }
 }
 
-static void skip_digits(parser_t *p) {
-  p->at = femu_decimal_end(p->text, p->len, p->at);
-}
-
 /* The significant digits kept of a number's text. A decimal halfway between two doubles has fewer than 800
  * significant digits, so these digits and whether any digit dropped after them is not zero decide the rounding. */
 #define DECIMAL_DIGITS_KEPT 800U
@@ -701,36 +694,12 @@ static const femu_rtdb_json_t *string_json(parser_t *p, const uint8_t *text, siz
 
 static const femu_rtdb_json_t *read_number(parser_t *p) {
   size_t start = p->at;
-  bool integral = true;
-  if (peek_is(p, '-')) {
-    p->at++;
-  }
-  if (peek_is(p, '0')) {
-    p->at++;
-  } else if (peek_digit(p)) {
-    skip_digits(p);
-  } else {
+  size_t end = 0U;
+  bool integral = false;
+  if (!femu_rtdb_json_number_scan(p->text, p->len, start, &end, &integral)) {
     return NULL;
   }
-  if (peek_is(p, '.')) {
-    integral = false;
-    p->at++;
-    if (!peek_digit(p)) {
-      return NULL;
-    }
-    skip_digits(p);
-  }
-  if (peek_is(p, 'e') || peek_is(p, 'E')) {
-    integral = false;
-    p->at++;
-    if (peek_is(p, '+') || peek_is(p, '-')) {
-      p->at++;
-    }
-    if (!peek_digit(p)) {
-      return NULL;
-    }
-    skip_digits(p);
-  }
+  p->at = end;
   int64_t integer = 0;
   double value = 0.0;
   bool is_integer = integral && integer_value(p->text + start, p->at - start, &integer);
