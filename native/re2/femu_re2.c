@@ -1,11 +1,15 @@
 #include "femu_re2.h"
+#include "femu_re2_unicode.h"
 
 void femu_re2_bitset256_invert(_array uint64_t *words)
   _requires(words._length == 4)
+  _ensures(_forall(uint32_t i, i < 4 ==> words[i] == ~_old(words[i])))
 {
   uint32_t i = 0U;
   while (i < 4U)
     _invariant(i <= 4U && words._length == 4)
+    _invariant(_forall(uint32_t j, j < i ==> words[j] == ~_old(words[j])))
+    _invariant(_forall(uint32_t j, (i <= j && j < 4) ==> words[j] == _old(words[j])))
   {
     words[i] = ~words[i];
     i = i + 1U;
@@ -28,19 +32,58 @@ static bool re2_is_pair(uint32_t elem)
   return elem > 0xFFFFU && elem <= 0x10FFFFU;
 }
 
-#ifndef C2PULSE
+static bool uni_in(_array const femu_re2_uni_range_t *table, uint32_t count, uint32_t cp)
+  _requires(table._length == count)
+  _requires(_forall(uint32_t i, i < count ==> table[i].lo <= table[i].hi))
+  _requires(_forall(uint32_t i, _forall(uint32_t j, (i < j && j < count) ==> table[i].hi < table[j].lo)))
+  _ensures(!return == _forall(uint32_t i, i < count ==> (cp < table[i].lo || cp > table[i].hi)))
+{
+  uint32_t lo = 0U;
+  uint32_t hi = count;
+  while (lo < hi)
+    _invariant(lo <= hi && hi <= count)
+    _invariant(_forall(uint32_t i, i < lo ==> table[i].hi < cp))
+    _invariant(_forall(uint32_t i, (hi <= i && i < count) ==> cp < table[i].lo))
+  {
+    uint32_t mid = lo + (hi - lo) / 2U;
+    _assert(lo <= mid && mid < hi);
+    if (cp < table[mid].lo) {
+      _assert(_forall(uint32_t i, (mid <= i && i < count) ==> cp < table[i].lo));
+      hi = mid;
+    } else if (cp > table[mid].hi) {
+      _assert(_forall(uint32_t i, i <= mid ==> table[i].hi < cp));
+      lo = mid + 1U;
+    } else return true;
+  }
+  return false;
+}
 
-#include <stdlib.h>
-#include <string.h>
-
-#include "FemuRe2Spec.h"
-#include "femu_re2_unicode.h"
-
-#define FEMU_RE2_FLAG_ICASE   1U
-#define FEMU_RE2_FLAG_DOT_ALL 2U
-
-#include "femu_re2_groups.h"
-_Static_assert(sizeof(unicode_groups) / sizeof(unicode_groups[0]) <= 256U, "a class keeps its groups in 256 bits");
+static uint32_t uni_map_index(_array const femu_re2_uni_map_t *table, uint32_t count, uint32_t cp)
+  _requires(table._length == count)
+  _requires(_forall(uint32_t i, _forall(uint32_t j, (i < j && j < count) ==> table[i].cp < table[j].cp)))
+  _ensures(return <= count)
+  _ensures(return < count ==> table[return].cp == cp)
+  _ensures(return == count ==> _forall(uint32_t i, i < count ==> cp != table[i].cp))
+{
+  uint32_t lo = 0U;
+  uint32_t hi = count;
+  while (lo < hi)
+    _invariant(lo <= hi && hi <= count)
+    _invariant(_forall(uint32_t i, i < lo ==> table[i].cp < cp))
+    _invariant(_forall(uint32_t i, (hi <= i && i < count) ==> cp < table[i].cp))
+  {
+    uint32_t mid = lo + (hi - lo) / 2U;
+    _assert(lo <= mid && mid < hi);
+    if (cp < table[mid].cp) {
+      _assert(_forall(uint32_t i, (mid <= i && i < count) ==> cp < table[i].cp));
+      hi = mid;
+    } else if (cp > table[mid].cp) {
+      _assert(_forall(uint32_t i, i <= mid ==> table[i].cp < cp));
+      lo = mid + 1U;
+    } else return mid;
+  }
+  return count;
+}
 
 typedef enum {
   RE2_POSIX_ALNUM = 0,
@@ -59,72 +102,225 @@ typedef enum {
   RE2_POSIX_XDIGIT
 } re2_posix_kind_t;
 
-static uint32_t decode_utf8_cp(const uint8_t *p, size_t w) {
-  if (w == 1U) {
-    return (uint32_t)p[0];
-  }
-  if (w == 2U) {
-    return (((uint32_t)p[0] & 0x1FU) << 6U) | ((uint32_t)p[1] & 0x3FU);
-  }
-  if (w == 3U) {
-    return (((uint32_t)p[0] & 0x0FU) << 12U) |
-           (((uint32_t)p[1] & 0x3FU) << 6U) |
-           ((uint32_t)p[2] & 0x3FU);
-  }
-  return (((uint32_t)p[0] & 0x07U) << 18U) |
-         (((uint32_t)p[1] & 0x3FU) << 12U) |
-         (((uint32_t)p[2] & 0x3FU) << 6U) |
-         ((uint32_t)p[3] & 0x3FU);
+#ifndef FEMU_UTF8_IS2
+#define FEMU_UTF8_CONT(b) ((b) >= 128 && (b) <= 191)
+/* The well-formed sequences of two, three and four bytes (RFC 3629, section 4). */
+#define FEMU_UTF8_IS2(a, b) ((a) >= 194 && (a) <= 223 && FEMU_UTF8_CONT(b))
+#define FEMU_UTF8_IS3(a, b, c) \
+  ((a) >= 224 && (a) <= 239 && FEMU_UTF8_CONT(b) && FEMU_UTF8_CONT(c) && ((a) != 224 || (b) >= 160) && ((a) != 237 || (b) <= 159))
+#define FEMU_UTF8_IS4(a, b, c, d) \
+  ((a) >= 240 && (a) <= 244 && FEMU_UTF8_CONT(b) && FEMU_UTF8_CONT(c) && FEMU_UTF8_CONT(d) && ((a) != 240 || (b) >= 144) && \
+   ((a) != 244 || (b) <= 143))
+#endif
+
+static uint32_t decode_utf8_cp(_array const uint8_t *p, size_t w)
+  _requires(w >= 1 && w <= 4 && w <= p._length)
+  _requires(w == 1 ==> p[0] < 128)
+  _requires(w == 2 ==> FEMU_UTF8_IS2(p[0], p[1]))
+  _requires(w == 3 ==> FEMU_UTF8_IS3(p[0], p[1], p[2]))
+  _requires(w == 4 ==> FEMU_UTF8_IS4(p[0], p[1], p[2], p[3]))
+  _ensures(w == 1 ==> return == p[0])
+  _ensures(w == 2 ==> return == (p[0] - 192) * 64 + (p[1] - 128))
+  _ensures(w == 3 ==> return == (p[0] - 224) * 4096 + (p[1] - 128) * 64 + (p[2] - 128))
+  _ensures(w == 4 ==> return == (p[0] - 240) * 262144 + (p[1] - 128) * 4096 + (p[2] - 128) * 64 + (p[3] - 128))
+{
+  if (w == 1U) return p[0];
+  if (w == 2U) return ((uint32_t)p[0] - 192U) * 64U + ((uint32_t)p[1] - 128U);
+  if (w == 3U) return ((uint32_t)p[0] - 224U) * 4096U + ((uint32_t)p[1] - 128U) * 64U + ((uint32_t)p[2] - 128U);
+  return ((uint32_t)p[0] - 240U) * 262144U + ((uint32_t)p[1] - 128U) * 4096U + ((uint32_t)p[2] - 128U) * 64U + ((uint32_t)p[3] - 128U);
 }
 
-static size_t encode_utf8_cp(uint32_t cp, uint8_t out[4]) {
+static size_t encode_utf8_cp(uint32_t cp, _array uint8_t *out)
+  _requires(out._length >= 4 && cp <= 1114111 && (cp < 55296 || cp > 57343))
+  _ensures(return == (cp < 128 ? 1 : (cp < 2048 ? 2 : (cp < 65536 ? 3 : 4))))
+  _ensures(return == 1 ==> out[0] == cp)
+  _ensures(return == 2 ==> (out[0] == (192 + (cp / 64)) && out[1] == (128 + (cp % 64))))
+  _ensures(return == 3 ==> (out[0] == (224 + (cp / 4096)) && out[1] == (128 + ((cp / 64) % 64)) && out[2] == (128 + (cp % 64))))
+  _ensures(return == 4 ==> (out[0] == (240 + (cp / 262144)) && out[1] == (128 + ((cp / 4096) % 64)) && out[2] == (128 + ((cp / 64) % 64)) && out[3] == (128 + (cp % 64))))
+{
   if (cp <= 0x7FU) {
     out[0] = (uint8_t)cp;
     return 1U;
   }
   if (cp <= 0x7FFU) {
-    out[0] = (uint8_t)(0xC0U | (cp >> 6U));
-    out[1] = (uint8_t)(0x80U | (cp & 0x3FU));
+    out[0] = (uint8_t)(0xC0U + (cp / 64U));
+    out[1] = (uint8_t)(0x80U + (cp % 64U));
     return 2U;
   }
   if (cp <= 0xFFFFU) {
-    out[0] = (uint8_t)(0xE0U | (cp >> 12U));
-    out[1] = (uint8_t)(0x80U | ((cp >> 6U) & 0x3FU));
-    out[2] = (uint8_t)(0x80U | (cp & 0x3FU));
+    out[0] = (uint8_t)(0xE0U + (cp / 4096U));
+    out[1] = (uint8_t)(0x80U + ((cp / 64U) % 64U));
+    out[2] = (uint8_t)(0x80U + (cp % 64U));
     return 3U;
   }
-  out[0] = (uint8_t)(0xF0U | (cp >> 18U));
-  out[1] = (uint8_t)(0x80U | ((cp >> 12U) & 0x3FU));
-  out[2] = (uint8_t)(0x80U | ((cp >> 6U) & 0x3FU));
-  out[3] = (uint8_t)(0x80U | (cp & 0x3FU));
+  out[0] = (uint8_t)(0xF0U + (cp / 262144U));
+  out[1] = (uint8_t)(0x80U + ((cp / 4096U) % 64U));
+  out[2] = (uint8_t)(0x80U + ((cp / 64U) % 64U));
+  out[3] = (uint8_t)(0x80U + (cp % 64U));
   return 4U;
 }
 
-static bool uni_in(const femu_re2_uni_range_t *table, uint32_t count, uint32_t cp) {
-  uint32_t lo = 0U, hi = count;
-  while (lo < hi) {
-    uint32_t mid = lo + (hi - lo) / 2U;
-    if (cp < table[mid].lo) hi = mid;
-    else if (cp > table[mid].hi) lo = mid + 1U;
-    else return true;
+static bool posix_contains_ascii(uint32_t k, uint32_t cp)
+  _ensures(k == 0 ==> return == (((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) || (cp >= 48 && cp <= 57)))
+  _ensures(k == 1 ==> return == (((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122))))
+  _ensures(k == 2 ==> return == (cp <= 127))
+  _ensures(k == 3 ==> return == (cp == 32 || cp == 9))
+  _ensures(k == 4 ==> return == (cp < 32 || cp == 127))
+  _ensures(k == 5 ==> return == ((cp >= 48 && cp <= 57)))
+  _ensures(k == 6 ==> return == (cp >= 33 && cp <= 126))
+  _ensures(k == 7 ==> return == (cp >= 97 && cp <= 122))
+  _ensures(k == 8 ==> return == (cp >= 32 && cp <= 126))
+  _ensures(k == 9 ==> return == (cp >= 33 && cp <= 126 && !((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) && !(cp >= 48 && cp <= 57)))
+  _ensures(k == 10 ==> return == (cp == 32 || (cp >= 9 && cp <= 13)))
+  _ensures(k == 11 ==> return == (cp >= 65 && cp <= 90))
+  _ensures(k == 12 ==> return == (((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) || (cp >= 48 && cp <= 57) || cp == 95))
+  _ensures(k == 13 ==> return == ((cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 70) || (cp >= 97 && cp <= 102)))
+  _ensures(k >= 14 ==> !return)
+{
+  if (cp >= 128U) {
+    return false;
   }
+  if (k == RE2_POSIX_ALNUM) return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+  if (k == RE2_POSIX_ALPHA) return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+  if (k == RE2_POSIX_ASCII) return cp <= 127U;
+  if (k == RE2_POSIX_BLANK) return cp == ' ' || cp == '\t';
+  if (k == RE2_POSIX_CNTRL) return cp <= 0x1FU || cp == 0x7FU;
+  if (k == RE2_POSIX_DIGIT) return cp >= '0' && cp <= '9';
+  if (k == RE2_POSIX_GRAPH) return cp >= 0x21U && cp <= 0x7EU;
+  if (k == RE2_POSIX_LOWER) return cp >= 'a' && cp <= 'z';
+  if (k == RE2_POSIX_PRINT) return cp >= 0x20U && cp <= 0x7EU;
+  if (k == RE2_POSIX_PUNCT) return is_ascii_punct_cp(cp);
+  if (k == RE2_POSIX_SPACE) return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0BU || cp == 0x0CU;
+  if (k == RE2_POSIX_UPPER) return cp >= 'A' && cp <= 'Z';
+  if (k == RE2_POSIX_WORD) return cp == '_' || (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+  if (k == RE2_POSIX_XDIGIT) return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'F') || (cp >= 'a' && cp <= 'f');
   return false;
 }
 
-/* `c.to_lowercase()` / `c.to_uppercase()`: one to three code points written to `out`; returns how many. */
-static uint32_t uni_map(const femu_re2_uni_map_t *table, uint32_t count, uint32_t cp, uint32_t out[3]) {
-  uint32_t lo = 0U, hi = count;
-  while (lo < hi) {
-    uint32_t mid = lo + (hi - lo) / 2U;
-    if (cp < table[mid].cp) hi = mid;
-    else if (cp > table[mid].cp) lo = mid + 1U;
-    else {
-      for (uint32_t i = 0U; i < table[mid].len; i++) out[i] = table[mid].to[i];
-      return table[mid].len;
-    }
+static bool parse_hex_digit(uint32_t c, _out uint32_t *out)
+  _ensures(return == ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)))
+  _ensures(return ==> *out == (c <= 57 ? c - 48 : (c <= 70 ? c - 55 : c - 87)))
+{
+  if (c >= '0' && c <= '9') { *out = c - '0'; return true; }
+  if (c >= 'A' && c <= 'F') { *out = c - 'A' + 10U; return true; }
+  if (c >= 'a' && c <= 'f') { *out = c - 'a' + 10U; return true; }
+  *out = 0U;
+  return false;
+}
+
+static uint64_t re2_hex_step(uint64_t value, uint32_t digit)
+  _requires(digit <= 15)
+  _ensures(return == (value <= 1114111 ? value * 16 + digit : value))
+{
+  if (value > 0x10FFFFULL) return value;
+  return value * 16ULL + digit;
+}
+
+static bool re2_scalar(uint64_t value)
+  _ensures(return == (value <= 1114111 && (value < 55296 || value > 57343)))
+{
+  return value <= 0x10FFFFULL && !(value >= 0xD800ULL && value <= 0xDFFFULL);
+}
+
+static bool re2_octal_step(uint32_t value, uint32_t c, _out uint32_t *next)
+  _requires(value <= 7)
+  _ensures(return == (c >= 48 && c <= 55))
+  _ensures(*next == (return ? value * 8 + (c - 48) : value))
+{
+  *next = value;
+  if (c < '0' || c > '7') return false;
+  *next = value * 8U + (c - '0');
+  return true;
+}
+
+static size_t re2_digits_end(_array const uint32_t *cps, size_t len, size_t start)
+  _requires(cps._length == len && start <= len)
+  _ensures(start <= return && return <= len)
+  _ensures(_forall(size_t i, (start <= i && i < return) ==> (cps[i] >= 48 && cps[i] <= 57)))
+  _ensures(return < len ==> (cps[return] < 48 || cps[return] > 57))
+{
+  size_t at = start;
+  while (at < len && cps[at] >= '0' && cps[at] <= '9')
+    _invariant(start <= at && at <= len)
+    _invariant(_forall(size_t i, (start <= i && i < at) ==> (cps[i] >= 48 && cps[i] <= 57)))
+  {
+    at++;
   }
-  out[0] = cp;
-  return 1U;
+  return at;
+}
+
+static bool re2_class_ascii_item(uint32_t cp, bool icase, bool unfolded, bool long_s, bool kelvin, bool complement)
+  _ensures(return == (icase && (cp == 383 || cp == 8490) ? unfolded || (cp == 383 ? long_s : kelvin) : complement))
+{
+  if (icase && cp == 0x017FU) return unfolded || long_s;
+  if (icase && cp == 0x212AU) return unfolded || kelvin;
+  return complement;
+}
+
+static bool re2_lone_unit_at(_array const uint8_t *p, size_t len, size_t at, _out uint16_t *out_unit)
+  _requires(p._length == len && at <= len)
+  _ensures(return == (len - at >= 3 && p[at] == 237 && p[at + 1] >= 160 && p[at + 1] <= 191 && FEMU_UTF8_CONT(p[at + 2])))
+  _ensures(return ==> *out_unit == 55296 + (p[at + 1] - 160) * 64 + (p[at + 2] - 128))
+{
+  *out_unit = 0U;
+  if (len - at < 3U || p[at] != 0xEDU || p[at + 1U] < 0xA0U || p[at + 1U] > 0xBFU ||
+      p[at + 2U] < 0x80U || p[at + 2U] > 0xBFU) return false;
+  *out_unit = (uint16_t)(0xD800U + ((uint32_t)p[at + 1U] - 160U) * 64U + ((uint32_t)p[at + 2U] - 128U));
+  return true;
+}
+
+static bool re2_repeat_step(uint64_t value, uint64_t digit, _out uint64_t *next)
+  _requires(digit <= 9)
+  _ensures(return == ((_specint)value * 10 + (_specint)digit <= 18446744073709551615))
+  _ensures((_specint)*next == (return ? (_specint)value * 10 + (_specint)digit : 18446744073709551615))
+{
+  if (!femu_re2_digit_fits(value, digit)) {
+    *next = UINT64_MAX;
+    return false;
+  }
+  *next = value * 10ULL + digit;
+  return true;
+}
+
+#define RE2_ALNUM(c) (((c) >= 48 && (c) <= 57) || ((c) >= 65 && (c) <= 90) || ((c) >= 97 && (c) <= 122))
+
+static size_t re2_posix_name_end(_array const uint32_t *cps, size_t len, size_t start)
+  _requires(cps._length == len && start <= len)
+  _ensures(start <= return && return <= len)
+  _ensures(_forall(size_t i, (start <= i && i < return) ==> RE2_ALNUM(cps[i])))
+  _ensures(return < len ==> !RE2_ALNUM(cps[return]))
+{
+  size_t at = start;
+  while (at < len && RE2_ALNUM(cps[at]))
+    _invariant(start <= at && at <= len)
+    _invariant(_forall(size_t i, (start <= i && i < at) ==> RE2_ALNUM(cps[i])))
+  {
+    at++;
+  }
+  return at;
+}
+
+#ifndef C2PULSE
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "FemuRe2Spec.h"
+
+#define FEMU_RE2_FLAG_ICASE   1U
+#define FEMU_RE2_FLAG_DOT_ALL 2U
+
+#include "femu_re2_groups.h"
+_Static_assert(sizeof(unicode_groups) / sizeof(unicode_groups[0]) <= 256U, "a class keeps its groups in 256 bits");
+
+static uint32_t uni_map(const femu_re2_uni_map_t *table, uint32_t count, uint32_t cp, uint32_t out[3]) {
+  uint32_t index = uni_map_index(table, count, cp);
+  if (index == count) {
+    out[0] = cp;
+    return 1U;
+  }
+  for (uint32_t i = 0U; i < table[index].len; i++) out[i] = table[index].to[i];
+  return table[index].len;
 }
 
 static uint32_t uni_lower(uint32_t cp, uint32_t out[3]) {
@@ -141,43 +337,6 @@ static uint32_t uni_upper(uint32_t cp, uint32_t out[3]) {
     return 1U;
   }
   return uni_map(femu_re2_uni_upper_map, FEMU_RE2_UNI_UPPER_MAP_COUNT, cp, out);
-}
-
-static bool posix_contains_ascii(re2_posix_kind_t k, uint32_t cp) {
-  if (cp >= 128U) {
-    return false;
-  }
-  switch (k) {
-    case RE2_POSIX_ALNUM:
-      return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
-    case RE2_POSIX_ALPHA:
-      return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
-    case RE2_POSIX_ASCII:
-      return cp <= 127U;
-    case RE2_POSIX_BLANK:
-      return cp == ' ' || cp == '\t';
-    case RE2_POSIX_CNTRL:
-      return cp <= 0x1FU || cp == 0x7FU;
-    case RE2_POSIX_DIGIT:
-      return cp >= '0' && cp <= '9';
-    case RE2_POSIX_GRAPH:
-      return cp >= 0x21U && cp <= 0x7EU;
-    case RE2_POSIX_LOWER:
-      return cp >= 'a' && cp <= 'z';
-    case RE2_POSIX_PRINT:
-      return cp >= 0x20U && cp <= 0x7EU;
-    case RE2_POSIX_PUNCT:
-      return is_ascii_punct_cp(cp);
-    case RE2_POSIX_SPACE:
-      return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0BU || cp == 0x0CU;
-    case RE2_POSIX_UPPER:
-      return cp >= 'A' && cp <= 'Z';
-    case RE2_POSIX_WORD:
-      return FemuRe2Spec_re2_is_word_byte((uint8_t)cp);
-    case RE2_POSIX_XDIGIT:
-      return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'F') || (cp >= 'a' && cp <= 'f');
-  }
-  return false;
 }
 
 static bool posix_contains_folded(re2_posix_kind_t k, uint32_t cp, bool icase) {
@@ -220,20 +379,6 @@ static bool cp_in_range_folded(uint32_t lo, uint32_t hi, uint32_t cp, bool icase
 /* Lone UTF-16 surrogate units (`0xD800..0xDFFF`) are modeled as distinct elements above U+10FFFF
  * (matching `fireemu_core_rules::regex::LONE_ELEMENT_BASE`), so no scalar literal or range names them. */
 #define FEMU_RE2_LONE_BASE 0x110000U
-
-static bool re2_lone_unit_at(const uint8_t *p, size_t len, size_t at, uint16_t *out_unit) {
-  if (at + 3U > len) return false;
-  if (p[at] != 0xEDU || p[at + 1U] < 0xA0U || p[at + 1U] > 0xBFU ||
-      p[at + 2U] < 0x80U || p[at + 2U] > 0xBFU) {
-    return false;
-  }
-  if (out_unit != NULL) {
-    *out_unit = (uint16_t)(((uint32_t)(p[at] & 0x0FU) << 12U) |
-                           ((uint32_t)(p[at + 1U] & 0x3FU) << 6U) |
-                           (uint32_t)(p[at + 2U] & 0x3FU));
-  }
-  return true;
-}
 
 static size_t re2_step_elem(const uint8_t *p, size_t len, size_t at, bool allow_wtf8, uint32_t *out_elem) {
   if (allow_wtf8) {
@@ -296,14 +441,7 @@ static bool eval_class_match(const femu_re2_class_t *cls, uint32_t cp) {
   if (cp < 128U) {
     return femu_re2_bitset256_test(cls->ascii_bits, (uint8_t)cp);
   }
-  bool found = false;
-  if (cls->case_insensitive && (cp == 0x017FU || cp == 0x212AU)) {
-    /* The POSIX and `\w` items read these two as ASCII letters; ranges and Unicode classes see them below. */
-    found = cls->unfolded_nonascii || (cp == 0x017FU ? cls->fold_long_s : cls->fold_kelvin);
-  } else if (cls->ascii_complement) {
-    /* Complement of an ASCII-only class (`\D`, `\S`, `\W`, `[:^alpha:]`) */
-    found = true;
-  }
+  bool found = re2_class_ascii_item(cp, cls->case_insensitive, cls->unfolded_nonascii, cls->fold_long_s, cls->fold_kelvin, cls->ascii_complement);
   for (uint16_t i = 0U; !found && i < cls->range_count; i++) {
     if (cp_in_range_folded(cls->ranges[i].lo, cls->ranges[i].hi, cp, cls->case_insensitive)) {
       found = true;
@@ -388,20 +526,15 @@ static re2_ast_node_t *alloc_ast(re2_parser_t *p, re2_ast_kind_t kind) {
 }
 
 static size_t posix_class_width_cps(const uint32_t *cps, size_t len, size_t start) {
-  if (start + 4U > len || cps[start] != '[' || cps[start + 1U] != ':') {
+  if (len - start < 4U || cps[start] != '[' || cps[start + 1U] != ':') {
     return 0U;
   }
   size_t idx = start + 2U;
   if (idx < len && cps[idx] == '^') {
     idx++;
   }
-  while (idx < len) {
-    uint32_t c = cps[idx];
-    bool alnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-    if (!alnum) break;
-    idx++;
-  }
-  if (idx + 1U >= len || cps[idx] != ':' || cps[idx + 1U] != ']') {
+  idx = re2_posix_name_end(cps, len, idx);
+  if (len - idx < 2U || cps[idx] != ':' || cps[idx + 1U] != ']') {
     return 0U;
   }
   return (idx + 2U) - start;
@@ -509,13 +642,6 @@ typedef struct {
   uint32_t val; /* cp, named mask bit, or assert kind */
 } re2_esc_item_t;
 
-static bool parse_hex_digit(uint32_t c, uint32_t *out) {
-  if (c >= '0' && c <= '9') { *out = c - '0'; return true; }
-  if (c >= 'A' && c <= 'F') { *out = c - 'A' + 10U; return true; }
-  if (c >= 'a' && c <= 'f') { *out = c - 'a' + 10U; return true; }
-  return false;
-}
-
 /* Save expanded characters before the parser releases its decoding buffers. */
 static void re2_cause(femu_re2_diagnostic_t *detail, const char *prefix, const uint32_t *chars,
                       size_t count, const char *suffix) {
@@ -559,9 +685,8 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
       uint32_t val = 0U;
       for (uint32_t k = 0U; k < 2U && p->pos < p->len; k++) {
         uint32_t d = p->cps[p->pos];
-        if (d < '0' || d > '7') break;
+        if (!re2_octal_step(val, d, &val)) break;
         p->pos++;
-        val = val * 8U + (d - '0');
       }
       out->kind = ESC_CHAR;
       out->val = val;
@@ -581,9 +706,7 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
           if (!parse_hex_digit(p->cps[p->pos], &hv)) break;
           p->pos++;
           count++;
-          if (val <= 0x10FFFFULL) {
-            val = (val << 4U) | (uint64_t)hv;
-          }
+          val = re2_hex_step(val, hv);
         }
         if (p->pos >= p->len || p->cps[p->pos] != '}') {
           p->err = FEMU_RE2_ERR_SYNTAX;
@@ -605,10 +728,10 @@ static bool parse_escape_item(re2_parser_t *p, bool in_class, re2_esc_item_t *ou
             return false;
           }
           p->pos++;
-          val = (val << 4U) | (uint64_t)hv;
+          val = re2_hex_step(val, hv);
         }
       }
-      if (val > 0x10FFFFULL || (val >= 0xD800ULL && val <= 0xDFFFULL)) {
+      if (!re2_scalar(val)) {
         p->err = FEMU_RE2_ERR_SYNTAX;
         if (p->detail != NULL) p->detail->prefix = "\\x names no character";
         return false;
@@ -1097,19 +1220,14 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
     p->pos++;
     bool overflow = false;
     uint64_t mn = 0ULL;
-    size_t d1 = 0U;
-    while (p->pos < p->len && p->cps[p->pos] >= '0' && p->cps[p->pos] <= '9') {
+    size_t end1 = re2_digits_end(p->cps, p->len, p->pos);
+    bool empty1 = end1 == p->pos;
+    while (p->pos < end1) {
       uint64_t digit = p->cps[p->pos] - '0';
-      if (!femu_re2_digit_fits(mn, digit)) {
-        overflow = true;
-        mn = UINT64_MAX;
-      } else {
-        mn = mn * 10ULL + digit;
-      }
+      if (!re2_repeat_step(mn, digit, &mn)) overflow = true;
       p->pos++;
-      d1++;
     }
-    if (d1 == 0U) {
+    if (empty1) {
       /* Literal `'{'` when not followed by digits (`regex.rs:494`) */
       p->pos = save;
       return atom;
@@ -1118,20 +1236,15 @@ static re2_ast_node_t *parse_quantified(re2_parser_t *p, re2_ast_node_t *atom) {
     has_max = true;
     if (p->pos < p->len && p->cps[p->pos] == ',') {
       p->pos++;
-      size_t d2 = 0U;
+      size_t end2 = re2_digits_end(p->cps, p->len, p->pos);
+      bool empty2 = end2 == p->pos;
       mx = 0ULL;
-      while (p->pos < p->len && p->cps[p->pos] >= '0' && p->cps[p->pos] <= '9') {
+      while (p->pos < end2) {
         uint64_t digit = p->cps[p->pos] - '0';
-        if (!femu_re2_digit_fits(mx, digit)) {
-          overflow = true;
-          mx = UINT64_MAX;
-        } else {
-          mx = mx * 10ULL + digit;
-        }
+        if (!re2_repeat_step(mx, digit, &mx)) overflow = true;
         p->pos++;
-        d2++;
       }
-      if (d2 == 0U) {
+      if (empty2) {
         has_max = false;
       }
     }

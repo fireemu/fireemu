@@ -4,8 +4,8 @@ unexport PYTHONOPTIMIZE
 # layer invokes make separately, so concurrent sanitizer and differential jobs queue here.
 PORT_GOALS := test test-% diff-% public-rest-% conformance conformance-% verify-all-serial bench
 # conformance-report takes the lock itself, and only for live runs (not --from-logs or --check-manifest);
-# test-cbmc-program opens no port.
-ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter-out conformance-report test-cbmc-program,$(filter $(PORT_GOALS),$(MAKECMDGOALS)))),)
+# test-cbmc-program, test-report-script and test-re2-tables open no ports.
+ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter-out conformance-report test-cbmc-program test-report-script test-re2-tables,$(filter $(PORT_GOALS),$(MAKECMDGOALS)))),)
 # The long compilations run first, so a checkout that is still building does not hold up the others. Their lock is
 # the checkout's own. A failure here is reported by the build inside the port lock.
 PORT_PREBUILD = $(if $(filter test test-serial test-leaks,$@),build/test_main) $(if $(filter test-asan test-leaks,$@),build/test_main_asan) build/femu_cli
@@ -377,7 +377,15 @@ test-cli-hub-clients: build/femu_cli
 test-random-sources:
 	sh scripts/check-random-sources.sh
 
-test: check-proved-c check-cbmc-sources test-random-sources test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+.PHONY: test-report-script
+test-report-script:
+	python3 -B test/conformance/test_report.py
+
+.PHONY: test-re2-tables
+test-re2-tables:
+	python3 -B test/conformance/test_re2_tables.py
+
+test: test-report-script test-re2-tables check-proved-c check-cbmc-sources test-random-sources test-win32-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
 	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi

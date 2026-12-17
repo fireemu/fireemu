@@ -442,7 +442,7 @@ def parse_diff_pipeline_refusals(text: str):
 
 def parse_diff_rtdb_0800(text: str):
     matches = re.findall(r"^(strict|emulator): (\d+) RTDB comparisons, (\d+) differences$", text, re.M)
-    # rtdb_0800.py: 18 fixed comparisons per profile plus 8/10 from ref0800.tsv. The 767- and
+    # rtdb_0800.py: 19 fixed comparisons per profile plus 8/10 from ref0800.tsv. The 767- and
     # 768-byte key writes are each seeded, written and read back (6 comparisons, formerly 2).
     if sorted((profile, int(n)) for profile, n, _ in matches) != [("emulator", 29), ("strict", 27)]:
         return None, None, None, "incomplete RTDB profile inventory"
@@ -687,6 +687,35 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def hash_source_tree(digest, root: Path, path: Path, ancestors: set, installed=False):
+    digest.update(os.fsencode(path.relative_to(root)) + b"\0")
+    if path.is_symlink():
+        digest.update(b"link\0" + os.fsencode(os.readlink(path)) + b"\0")
+        try:
+            identity = path.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            digest.update(b"dangling\0")
+            return
+        # Node looks up imports relative to the real location, including through intermediate links.
+        digest.update(os.fsencode(identity) + b"\0")
+    else:
+        identity = None
+    if path.is_file():
+        digest.update(f"file:{path.stat().st_mode}:{file_sha256(path)}".encode())
+        return
+    if not path.is_dir():
+        raise ValueError("unsupported entry in source tree")
+    digest.update(b"directory\0")
+    identity = identity or path.resolve(strict=True)
+    if identity in ancestors:
+        raise ValueError("cyclic directory link in source tree")
+    parents = ancestors | {identity}
+    for child in sorted(path.iterdir()):
+        if not installed and child.name in {".git", ".worktree", "docs.local", "target", "node_modules", "__pycache__"}:
+            continue
+        hash_source_tree(digest, root, child, parents, installed)
+
+
 def worktree_sha256() -> str:
     """Hash actual bytes and modes, including staged edits and non-ignored new files."""
     files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT)
@@ -695,7 +724,7 @@ def worktree_sha256() -> str:
         path = ROOT / os.fsdecode(name)
         digest.update(name + b"\0")
         if path.is_symlink():
-            digest.update(b"link:" + os.fsencode(os.readlink(path)))
+            hash_source_tree(digest, ROOT, path, set(), installed=True)
         elif path.is_file():
             digest.update(f"{path.stat().st_mode}:{file_sha256(path)}".encode())
         elif path.exists():
@@ -737,38 +766,10 @@ def reference_sources(root: Path) -> dict:
     """Include dirty and untracked inputs, even in a source export without Git metadata."""
     digest = hashlib.sha256()
 
-    def visit(path: Path, ancestors: set, installed=False):
-        digest.update(os.fsencode(path.relative_to(root)) + b"\0")
-        if path.is_symlink():
-            digest.update(b"link\0" + os.fsencode(os.readlink(path)) + b"\0")
-            try:
-                identity = path.resolve(strict=True)
-            except (FileNotFoundError, NotADirectoryError):
-                digest.update(b"dangling\0")
-                return
-            # Node looks up imports relative to the real location, including through intermediate links.
-            digest.update(os.fsencode(identity) + b"\0")
-        else:
-            identity = None
-        if path.is_file():
-            digest.update(b"file\0" + file_sha256(path).encode())
-            return
-        if not path.is_dir():
-            raise ValueError("unsupported entry in reference sources")
-        digest.update(b"directory\0")
-        identity = identity or path.resolve(strict=True)
-        if identity in ancestors:
-            raise ValueError("cyclic directory link in reference sources")
-        parents = ancestors | {identity}
-        for child in sorted(path.iterdir()):
-            if not installed and child.name in {".git", ".worktree", "docs.local", "target", "node_modules", "__pycache__"}:
-                continue
-            visit(child, parents, installed)
-
-    visit(root, set())
+    hash_source_tree(digest, root, root, set())
     modules = root / "conformance/node_modules"
     if modules.is_symlink() or modules.exists():
-        visit(modules, set(), installed=True)
+        hash_source_tree(digest, root, modules, set(), installed=True)
     return {"path": str(root), "commit": reference_commit(root), "sha256": digest.hexdigest()}
 
 
