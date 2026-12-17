@@ -133,9 +133,11 @@ verify_kernel "femu_arena" "native/base/femu_arena.c" \
   femu_align_up_u64 femu_arena_next_chunk_cap femu_ckpt_keep_on_rollback femu_ckpt_keep_on_rebaseline femu_arena_zero_range \
   femu_arena_blocks_next_cap
 
-# 2. femu_slice.h + femu_utf8.c (4 kernels)
+# 2. femu_slice.h + femu_utf8.c
 verify_kernel "femu_utf8" "native/base/femu_utf8.c" \
-  femu_utf8_step femu_utf8_validate femu_utf8_count_utf16_units femu_utf8_utf16_units femu_is_dunder_reserved
+  femu_utf8_step femu_utf8_validate femu_utf8_count_utf16_units femu_utf8_utf16_units femu_is_dunder_reserved \
+  femu_utf8_control_byte femu_utf8_c1_pair femu_utf8_has_control femu_utf8_has_byte femu_kebab_byte femu_kebab_id \
+  femu_bytes_at femu_bytes_find femu_path_segments_next
 
 # 3. femu_order_key.{h,c} (6 kernels)
 verify_kernel "femu_order_key" "native/codec/femu_order_key.c" \

@@ -41,7 +41,6 @@ native/base/femu_utf8.c	femu_firestore_validate_field_name
 native/base/femu_utf8.c	femu_firestore_validate_id
 native/base/femu_utf8.c	femu_utf8_has_control_char
 native/base/femu_utf8.c	find_subslice
-native/base/femu_utf8.c	has_unicode_control
 native/base/femu_utf8.c	is_valid_database_id
 native/base/femu_utf8.c	is_valid_kebab_ascii_id
 native/cel/femu_cel.c	add_const
