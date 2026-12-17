@@ -890,7 +890,7 @@
     },
     "crates/fireemu-adapter-grpc/src/rest/pipeline_selector_tests.rs": {
       "kind": "sha256",
-      "value": "548e3f3a75a59789a39d39f4790a547ba999d1d540f0dd9ab24e947d593637e4"
+      "value": "e24173237bba8b8e0ac2fcc9a32c4ad7929440dd6f459bcf962fa48fdc34df4a"
     },
     "crates/fireemu-adapter-grpc/src/rest/transaction_tests.rs": {
       "kind": "sha256",
@@ -930,7 +930,7 @@
     },
     "crates/fireemu-adapter-grpc/src/service/tests/pipeline_exec_tests.rs": {
       "kind": "sha256",
-      "value": "cb1a3e102a68f78cb84a7dfc6ec5434bdf35256abf81443d31a277d8f4a7cf55"
+      "value": "706e5f594c22da5db6e718709e25ed7346eb255198103c59af63106cfe6daf8e"
     },
     "crates/fireemu-adapter-grpc/src/service/tests/pipeline_selector_tests.rs": {
       "kind": "sha256",

@@ -8,6 +8,15 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [0.80.4] - 2026-12-17
+
+### Fixed
+
+- Cloud Storage (`strict`): `matchGlob` combined with `delimiter` now evaluates patterns against folded entries (unfolded object names and trailing-delimiter prefixes) in both live and `versions=true` listings per Cloud Storage JSON API semantics, fixing `**/`, `**?`, and extension globs such as `**.txt`.
+- Firestore Security Rules (`emulator`): owner-only surfaces (`ListCollectionIds`, `PartitionQuery`, `BatchWrite`, and `ExecutePipeline` over both REST and gRPC) now check the target database's ruleset rather than only the `(default)` database's ruleset, refusing non-owner requests when only a named database has rules loaded.
+- Firestore Enterprise Pipeline: `database` inputs over REST and inside `union` branches (both REST and gRPC) now return documents from all nested subcollections under a single snapshot, preserving REST `executionTime` on empty databases, `in_scan_order` ordering, and `firestore.read` fault injection.
+- Firestore Enterprise Pipeline: `where(equal(...))` filter pushdowns now canonicalize scalar literals (including truncating timestamp literals to microseconds) consistently with `select` expressions across both `emulator` and `strict` profiles.
+
 ## [0.80.3] - 2026-12-16
 
 ### Fixed
@@ -1960,7 +1969,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.3...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v0.80.4...HEAD
+[0.80.4]: https://github.com/fireemu/fireemu/compare/v0.80.3...v0.80.4
 [0.80.3]: https://github.com/fireemu/fireemu/compare/v0.80.2...v0.80.3
 [0.80.2]: https://github.com/fireemu/fireemu/compare/v0.80.1...v0.80.2
 [0.80.1]: https://github.com/fireemu/fireemu/compare/v0.80.0...v0.80.1
